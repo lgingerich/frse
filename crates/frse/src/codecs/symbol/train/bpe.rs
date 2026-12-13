@@ -46,24 +46,37 @@ pub(super) const U12_CODE_BYTES: f64 = 1.5;
 /// merged because they were frequent in the training sample, which overstates their true rate.
 const TRAIN_HIT_DISCOUNT: f64 = 0.75;
 
-/// Candidate dictionary (`U8` in [`BpeWorkspace::u8_stash`] or `U12` in [`BpeWorkspace::active`])
-/// being evaluated, loaded in [`BpeWorkspace::index`], or selected as the winner.
+/// Which phrase table slot inside [`BpeWorkspace`] holds a candidate dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CandidateKind {
-    /// Keep the `U8`-native table stashed in `bpe.u8_stash`.
-    U8,
-    /// Promote the compacted `U12` table in `bpe.active`.
-    U12,
+pub(super) enum TableSlot {
+    /// `U8`-native table stashed in `bpe.u8_stash`.
+    U8Stash,
+    /// Active working table in `bpe.active` (`U12`, or `<= 256`-symbol `U8` promoted from `U12`).
+    Active,
 }
 
-impl CandidateKind {
-    #[inline]
-    pub(super) const fn width(self) -> SymbolWidth {
-        match self {
-            Self::U8 => SymbolWidth::U8,
-            Self::U12 => SymbolWidth::U12,
-        }
-    }
+/// Selected candidate pairing the [`TableSlot`] holding its phrases with the [`SymbolWidth`] used
+/// to encode them, allowing a `<= 256`-symbol `Active` table to win as `SymbolWidth::U8` without
+/// copying into `u8_stash` or rebuilding [`PhraseIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SelectedTable {
+    pub(super) slot: TableSlot,
+    pub(super) width: SymbolWidth,
+}
+
+impl SelectedTable {
+    pub(super) const U8_STASH: Self = Self {
+        slot: TableSlot::U8Stash,
+        width: SymbolWidth::U8,
+    };
+    pub(super) const ACTIVE_U8: Self = Self {
+        slot: TableSlot::Active,
+        width: SymbolWidth::U8,
+    };
+    pub(super) const ACTIVE_U12: Self = Self {
+        slot: TableSlot::Active,
+        width: SymbolWidth::U12,
+    };
 }
 
 /// Self-contained candidate phrase dictionary stored as a flat byte arena, phrase spans, and
@@ -103,18 +116,8 @@ impl CandidateTable {
         self.bytes.len() == self.spans.len()
     }
 
-    /// Replace `self` with a copy of all phrases from `src`, preserving `self`'s allocations.
-    pub(super) fn copy_all_from(&mut self, src: &Self) {
-        self.bytes.clear();
-        self.bytes.extend_from_slice(&src.bytes);
-        self.spans.clear();
-        self.spans.extend_from_slice(&src.spans);
-        self.usage.clear();
-        self.usage.extend_from_slice(&src.usage);
-    }
-
     /// Copy the phrases indexed by `selected` from `src` into `self` (replacing `self`).
-    pub(super) fn copy_selected_from(&mut self, src: &Self, selected: &[usize]) {
+    fn copy_selected_from(&mut self, src: &Self, selected: &[usize]) {
         self.clear();
         for &old_index in selected {
             let span = src.spans[old_index];
@@ -129,7 +132,7 @@ impl CandidateTable {
     ///
     /// Because phrases are appended monotonically to `bytes`, `write_offset <= old_offset` holds
     /// at every step, so `copy_within` never overwrites unread bytes.
-    pub(super) fn compact_sorted(&mut self, sorted_indices: &[usize]) {
+    fn compact_sorted(&mut self, sorted_indices: &[usize]) {
         let mut write_offset = 0usize;
         for (new_id, &old_index) in sorted_indices.iter().enumerate() {
             let span = self.spans[old_index];
@@ -453,10 +456,10 @@ impl PairTable {
 
 /// Reusable BPE / LPM-BPE training workspace owned by [`super::EncodeScratch`].
 #[derive(Debug)]
-pub(crate) struct BpeWorkspace {
+pub(super) struct BpeWorkspace {
     pub(super) index: PhraseIndex,
-    pub(super) index_build: IndexBuildScratch,
-    pub(super) loaded: Option<CandidateKind>,
+    index_build: IndexBuildScratch,
+    loaded: Option<TableSlot>,
     pub(super) loaded_single: [u16; 256],
     pub(super) pairs: PairTable,
     /// Dedicated L1d-resident open-addressed merge lookup table for `U8` `TokBPE`.
@@ -469,7 +472,7 @@ pub(crate) struct BpeWorkspace {
     merge_first_bits: Vec<u64>,
     merge_mask: u32,
     merge_hash_shift: u32,
-    pub(super) dedup: FlatPhraseSet,
+    dedup: FlatPhraseSet,
     pub(super) active: CandidateTable,
     /// Compact per-symbol byte lengths mirroring `active.spans` during training.
     pub(super) active_lens: Vec<u8>,
@@ -484,7 +487,7 @@ impl BpeWorkspace {
     /// Allocate the workspace starting at `U8` pair-table size (`32_768` slots); grows lazily to
     /// `131_072` slots only if a `U12` stage runs.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             index: PhraseIndex::with_buckets(SYMBOLS_MAX),
             index_build: IndexBuildScratch::new(),
@@ -505,24 +508,30 @@ impl BpeWorkspace {
         }
     }
 
-    /// Borrow the candidate table corresponding to `kind`.
+    /// Mark `self.index` / `short2` as not holding any finalized candidate slot.
     #[inline]
-    pub(super) fn candidate_table(&self, kind: CandidateKind) -> &CandidateTable {
-        match kind {
-            CandidateKind::U8 => &self.u8_stash,
-            CandidateKind::U12 => &self.active,
+    pub(super) fn invalidate_loaded(&mut self) {
+        self.loaded = None;
+    }
+
+    /// Borrow the candidate table stored in `slot`.
+    #[inline]
+    pub(super) fn candidate_table(&self, slot: TableSlot) -> &CandidateTable {
+        match slot {
+            TableSlot::U8Stash => &self.u8_stash,
+            TableSlot::Active => &self.active,
         }
     }
 
-    /// Ensure `self.index`, `self.loaded_single`, and `short2` hold `candidate`, skipping the
-    /// rebuild when `self.loaded == Some(candidate)`.
-    pub(super) fn ensure_loaded(&mut self, candidate: CandidateKind, short2: &mut Short2Scratch) {
-        if self.loaded == Some(candidate) {
+    /// Ensure `self.index`, `self.loaded_single`, and `short2` hold `slot`, skipping the rebuild
+    /// when `self.loaded == Some(slot)`.
+    pub(super) fn ensure_loaded(&mut self, slot: TableSlot, short2: &mut Short2Scratch) {
+        if self.loaded == Some(slot) {
             return;
         }
-        let table = match candidate {
-            CandidateKind::U8 => &self.u8_stash,
-            CandidateKind::U12 => &self.active,
+        let table = match slot {
+            TableSlot::U8Stash => &self.u8_stash,
+            TableSlot::Active => &self.active,
         };
         table.populate_single(&mut self.loaded_single);
         self.index.rebuild_from_phrases(
@@ -535,26 +544,133 @@ impl BpeWorkspace {
                 .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table.bytes))),
             table.bytes.as_slice(),
         );
-        self.loaded = Some(candidate);
+        self.loaded = Some(slot);
     }
 
-    /// Seed `self.active` with one single-byte symbol per present byte in ascending byte order.
-    pub(super) fn seed_single_byte_symbols(&mut self, present: [u64; 4]) {
-        self.active.clear();
+    /// Copy `selected` phrases from `self.active` into `self.u8_stash`, invalidating `loaded` if
+    /// `U8Stash` was cached.
+    pub(super) fn stash_u8_selected(&mut self, selected: &[usize]) {
+        if self.loaded == Some(TableSlot::U8Stash) {
+            self.loaded = None;
+        }
+        self.u8_stash.copy_selected_from(&self.active, selected);
+    }
+
+    /// Compact `self.active` in place to strictly ascending `sorted_indices`, invalidating
+    /// `loaded` if `Active` was cached.
+    pub(super) fn compact_active_sorted(&mut self, sorted_indices: &[usize]) {
+        if self.loaded == Some(TableSlot::Active) {
+            self.loaded = None;
+        }
+        self.active.compact_sorted(sorted_indices);
+    }
+
+    /// Seed `self.u8_stash` with one single-byte symbol per present byte in ascending byte order.
+    pub(super) fn seed_u8_stash_singles(&mut self, present: [u64; 4]) {
+        if self.loaded == Some(TableSlot::U8Stash) {
+            self.loaded = None;
+        }
+        self.u8_stash.clear();
         for byte in 0u8..=u8::MAX {
             if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-                let offset = self.active.bytes.len();
-                self.active.bytes.push(byte);
-                self.active.spans.push(PhraseSpan::new(offset, 1));
-                self.active.usage.push(1);
+                let offset = self.u8_stash.bytes.len();
+                self.u8_stash.bytes.push(byte);
+                self.u8_stash.spans.push(PhraseSpan::new(offset, 1));
+                self.u8_stash.usage.push(1);
             }
         }
         let present_count: u32 = present.iter().map(|word| word.count_ones()).sum();
         assert_eq!(
-            self.active.spans.len(),
+            self.u8_stash.spans.len(),
             present_count as usize,
             "one single-byte phrase per present byte"
         );
+    }
+
+    /// Reset `active`, `active_lens`, `dedup`, and `loaded_single`, seeding one mandatory
+    /// single-byte fallback phrase per set bit in `present` in ascending byte order
+    /// (`0..distinct_bytes`).
+    pub(super) fn seed_active_singles(&mut self, present: [u64; 4], distinct_bytes: usize) {
+        self.loaded = None;
+        self.active.clear();
+        self.active_lens.clear();
+        self.dedup.clear();
+        self.loaded_single.fill(TOKEN_SENTINEL);
+        for byte in 0u8..=u8::MAX {
+            if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
+                let hash = fnv64_parts(&[&[byte]]);
+                let (id, is_new) = self
+                    .dedup
+                    .insert_or_get(hash, &[&[byte]], 1, &mut self.active);
+                assert!(
+                    is_new,
+                    "single bytes are inserted once in ascending byte order"
+                );
+                self.active_lens.push(1);
+                self.loaded_single[usize::from(byte)] = id;
+            }
+        }
+        assert_eq!(
+            self.active.spans.len(),
+            distinct_bytes,
+            "one single-byte phrase per present byte"
+        );
+    }
+
+    /// Populate `short2` with every 2-byte phrase in `live_ids` (invalidating `loaded` because
+    /// `short2` holds a transient training subset).
+    pub(super) fn load_live_short2(&mut self, short2: &mut Short2Scratch, live_ids: &[u16]) {
+        self.loaded = None;
+        short2.clear();
+        for &id in live_ids {
+            let span = self.active.spans[usize::from(id)];
+            if span.len() == 2 {
+                let phrase = span.bytes(&self.active.bytes);
+                let key = u16::from(phrase[0]) | (u16::from(phrase[1]) << 8);
+                short2.insert(key, id);
+            }
+        }
+    }
+
+    /// Rebuild `self.index` + `short2` from transient `live_ids` (`live_ids.len() <= SYMBOLS_MAX`),
+    /// invalidating `loaded`.
+    pub(super) fn rebuild_live_index(&mut self, short2: &mut Short2Scratch, live_ids: &[u16]) {
+        self.loaded = None;
+        self.index.rebuild_from_phrases(
+            &mut self.index_build,
+            Some(short2),
+            live_ids.iter().map(|&id| {
+                let span = self.active.spans[usize::from(id)];
+                (id, narrow(span.offset()), span.bytes(&self.active.bytes))
+            }),
+            self.active.bytes.as_slice(),
+        );
+    }
+
+    /// Concatenate active symbols `(first, second)` encoded in `pair_key`, deduplicate via
+    /// `self.dedup`, and append to `self.active` / `self.active_lens` if new.
+    ///
+    /// Returns `(symbol_id, merged_len, is_new)`.
+    #[inline]
+    pub(super) fn materialize_pair(&mut self, pair_key: u32) -> (u16, usize, bool) {
+        let first = (pair_key >> 16) as usize;
+        let second = (pair_key & 0xFFFF) as usize;
+        let first_span = self.active.spans[first];
+        let second_span = self.active.spans[second];
+        let first_len = first_span.len();
+        let merged_len = first_len + second_span.len();
+        let mut tmp = [0u8; PHRASE_LEN_MAX as usize];
+        tmp[..first_len].copy_from_slice(first_span.bytes(&self.active.bytes));
+        tmp[first_len..merged_len].copy_from_slice(second_span.bytes(&self.active.bytes));
+        let phrase = &tmp[..merged_len];
+        let hash = fnv64_parts(&[phrase]);
+        let (new_id, is_new) =
+            self.dedup
+                .insert_or_get(hash, &[phrase], merged_len, &mut self.active);
+        if is_new {
+            self.active_lens.push(narrow(merged_len));
+        }
+        (new_id, merged_len, is_new)
     }
 
     fn clear_merge_table(&mut self) {
@@ -734,37 +850,14 @@ fn seed_token_stream(
     present: [u64; 4],
     distinct_bytes: usize,
 ) {
-    bpe.active.clear();
-    bpe.active_lens.clear();
-    bpe.dedup.clear();
-    let mut single_code = [TOKEN_SENTINEL; 256];
-    for byte in 0u8..=u8::MAX {
-        if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-            let hash = fnv64_parts(&[&[byte]]);
-            let (id, is_new) = bpe
-                .dedup
-                .insert_or_get(hash, &[&[byte]], 1, &mut bpe.active);
-            assert!(
-                is_new,
-                "single bytes are inserted once in ascending byte order"
-            );
-            bpe.active_lens.push(1);
-            single_code[usize::from(byte)] = id;
-        }
-    }
-    assert_eq!(
-        bpe.active.spans.len(),
-        distinct_bytes,
-        "one single-byte phrase per present byte"
-    );
-
+    bpe.seed_active_singles(present, distinct_bytes);
     bpe.token_buffer.clear();
     for &row in train_samples {
         if row.is_empty() {
             continue;
         }
         for &byte in row {
-            let code = single_code[usize::from(byte)];
+            let code = bpe.loaded_single[usize::from(byte)];
             assert_ne!(
                 code, TOKEN_SENTINEL,
                 "every byte in training samples was scanned into present"
@@ -829,28 +922,14 @@ fn materialize_pair_merges(bpe: &mut BpeWorkspace, add_budget: usize) -> usize {
     let cand_count = bpe.pairs.cands().len();
     bpe.prepare_merge_table(add_budget, cand_count);
     let mut added = 0usize;
-    let mut tmp = [0u8; PHRASE_LEN_MAX as usize];
     for cand_idx in 0..cand_count {
         if added >= add_budget || bpe.active.spans.len() >= POOL_CAP {
             break;
         }
         let key = bpe.pairs.cands()[cand_idx].1;
-        let first = (key >> 16) as usize;
-        let second = (key & 0xFFFF) as usize;
-        let first_span = bpe.active.spans[first];
-        let second_span = bpe.active.spans[second];
-        let first_len = first_span.len();
-        let merged_len = first_len + second_span.len();
-        tmp[..first_len].copy_from_slice(first_span.bytes(&bpe.active.bytes));
-        tmp[first_len..merged_len].copy_from_slice(second_span.bytes(&bpe.active.bytes));
-        let phrase = &tmp[..merged_len];
-        let hash = fnv64_parts(&[phrase]);
-        let (new_id, is_new) =
-            bpe.dedup
-                .insert_or_get(hash, &[phrase], merged_len, &mut bpe.active);
+        let (new_id, _, is_new) = bpe.materialize_pair(key);
         bpe.insert_pair_merge(key, new_id);
         if is_new {
-            bpe.active_lens.push(narrow(merged_len));
             added += 1;
         }
     }

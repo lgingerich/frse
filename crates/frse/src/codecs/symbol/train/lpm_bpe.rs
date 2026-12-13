@@ -14,7 +14,6 @@ use super::bpe::{
     multi_byte_net_gain, prune_selected_symbols,
 };
 use super::sample::TrainingSplit;
-use crate::util::bytes::fnv64_parts;
 use crate::util::narrow;
 
 /// Minimum progressive sample budget for early geometric `U12` rounds (`64 KiB`, `1/4` of the
@@ -30,6 +29,61 @@ pub(super) struct LpmBpeStage<'a> {
     pub(super) final_cap: u16,
     pub(super) rounds: u8,
     pub(super) projected_raw: u64,
+}
+
+/// Active greedy matcher tier determined by the maximum live phrase length.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LpmMatcherTier {
+    /// Round 0 (`max_live_len == 1`): direct 256-entry byte map.
+    Singles,
+    /// Round 1 (`max_live_len == 2`): 64K `short2` LUT + byte fallback.
+    UpToPairs,
+    /// Rounds 2+ (`max_live_len >= 3`): full `PhraseIndex` + `short2` LUT.
+    FullIndex,
+}
+
+impl LpmMatcherTier {
+    #[inline]
+    const fn advance(self, max_added_len: usize) -> Self {
+        match (self, max_added_len) {
+            (Self::FullIndex, _) | (_, 3..) => Self::FullIndex,
+            (Self::UpToPairs, _) | (_, 2) => Self::UpToPairs,
+            _ => Self::Singles,
+        }
+    }
+}
+
+/// Coupled matcher and sampling state carried across `Geo-LPM-BPE` rounds.
+struct LpmLoopState {
+    tier: LpmMatcherTier,
+    /// Once a progressive subsample round hits zero remaining slots or zero profitable merges,
+    /// switch all subsequent rounds to the full training split.
+    force_full: bool,
+    /// True iff `bpe.symbol_counts` already holds exact full-sample usage for the current
+    /// `live_ids`, allowing the final usage pass to be skipped.
+    counts_fresh: bool,
+}
+
+impl LpmLoopState {
+    /// Apply one round's outcome, returning `true` iff training has converged with fresh counts.
+    #[inline]
+    fn apply(&mut self, outcome: RoundOutcome) -> bool {
+        match outcome {
+            RoundOutcome::Added { max_added_len } => {
+                self.tier = self.tier.advance(max_added_len);
+                self.counts_fresh = false;
+                false
+            }
+            RoundOutcome::NeedFullSample => {
+                self.force_full = true;
+                false
+            }
+            RoundOutcome::DoneFresh => {
+                self.counts_fresh = true;
+                true
+            }
+        }
+    }
 }
 
 /// Outcome of one geometric LPM-BPE round.
@@ -62,11 +116,14 @@ pub(super) fn run_lpm_bpe_u12(
     );
 
     bpe.pairs.prepare(true);
-    bpe.loaded = None;
-    let mut live_ids = seed_single_bytes(bpe, stage.present, distinct_bytes);
-    let mut max_live_len = 1usize;
-    let mut counts_fresh = false;
-    let mut force_full = false;
+    bpe.seed_active_singles(stage.present, distinct_bytes);
+    let mut live_ids: Vec<u16> = Vec::with_capacity(SYMBOLS_MAX);
+    live_ids.extend(0..narrow::<u16, _>(distinct_bytes));
+    let mut state = LpmLoopState {
+        tier: LpmMatcherTier::Singles,
+        force_full: false,
+        counts_fresh: false,
+    };
 
     let full_scale = (stage.projected_raw as f64) / f64::from(stage.split.train_bytes);
     let rounds = usize::from(stage.rounds);
@@ -80,35 +137,26 @@ pub(super) fn run_lpm_bpe_u12(
         if bpe.active.spans.len() >= POOL_CAP {
             break;
         }
-        match run_lpm_round(
-            bpe,
-            short2,
-            &mut live_ids,
-            max_live_len,
-            stage,
-            RoundCtx {
-                round: narrow(round),
-                rounds: stage.rounds,
-                force_full,
-                full_scale,
-            },
-        ) {
-            RoundOutcome::Added { max_added_len } => {
-                max_live_len = max_live_len.max(max_added_len);
-                counts_fresh = false;
-            }
-            RoundOutcome::NeedFullSample => {
-                force_full = true;
-            }
-            RoundOutcome::DoneFresh => {
-                counts_fresh = true;
-                break;
-            }
+        let ctx = RoundCtx {
+            round: narrow(round),
+            rounds: stage.rounds,
+            force_full: state.force_full,
+            full_scale,
+        };
+        let outcome = run_lpm_round(bpe, short2, &mut live_ids, state.tier, stage, ctx);
+        if state.apply(outcome) {
+            break;
         }
     }
 
-    if !counts_fresh {
-        count_final_lpm_usage(bpe, short2, &live_ids, max_live_len, &stage.split.train);
+    if !state.counts_fresh {
+        scan_lpm::<false>(
+            bpe,
+            short2,
+            &live_ids,
+            state.tier,
+            LpmSampleSource::Full(&stage.split.train),
+        );
     }
     assert_eq!(
         bpe.symbol_counts.len(),
@@ -134,7 +182,7 @@ fn run_lpm_round(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     live_ids: &mut Vec<u16>,
-    max_live_len: usize,
+    tier: LpmMatcherTier,
     stage: &LpmBpeStage<'_>,
     ctx: RoundCtx,
 ) -> RoundOutcome {
@@ -158,13 +206,12 @@ fn run_lpm_round(
             .max(PROGRESSIVE_MIN_BYTES)
             .min(train_bytes)
     };
-    let (visited_bytes, visited_all) = scan_round_pairs(
+    let (visited_bytes, visited_all) = scan_lpm::<true>(
         bpe,
         short2,
         live_ids,
-        max_live_len,
-        stage.split,
-        round_budget,
+        tier,
+        LpmSampleSource::Budget(stage.split, round_budget),
     );
     let round_scale = if visited_all {
         ctx.full_scale
@@ -210,176 +257,137 @@ fn run_lpm_round(
     RoundOutcome::Added { max_added_len }
 }
 
-/// Seed mandatory single-byte fallback phrases into `bpe.active`, `bpe.dedup`, and
-/// `bpe.loaded_single`, returning their live symbol IDs (`0..distinct_bytes`).
-fn seed_single_bytes(bpe: &mut BpeWorkspace, present: [u64; 4], distinct_bytes: usize) -> Vec<u16> {
-    bpe.active.clear();
-    bpe.active_lens.clear();
-    bpe.dedup.clear();
-    bpe.loaded_single.fill(TOKEN_SENTINEL);
-    let mut live_ids = Vec::with_capacity(SYMBOLS_MAX);
-    for byte in 0u8..=u8::MAX {
-        if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-            let hash = fnv64_parts(&[&[byte]]);
-            let (id, is_new) = bpe
-                .dedup
-                .insert_or_get(hash, &[&[byte]], 1, &mut bpe.active);
-            assert!(
-                is_new,
-                "single bytes are inserted once in ascending byte order"
-            );
-            bpe.active_lens.push(1);
-            bpe.loaded_single[usize::from(byte)] = id;
-            live_ids.push(id);
-        }
-    }
-    assert_eq!(
-        bpe.active.spans.len(),
-        distinct_bytes,
-        "one single-byte phrase per present byte"
-    );
-    live_ids
+/// Statically-dispatched row stream fed to [`scan_lpm`].
+#[derive(Clone, Copy)]
+enum LpmSampleSource<'a> {
+    Budget(&'a TrainingSplit<'a>, usize),
+    Full(&'a [&'a [u8]]),
 }
 
-/// Populate `short2` with every 2-byte phrase in `live_ids` (used in Round 1 when no `>= 3`-byte
-/// phrases exist yet, avoiding a full `PhraseIndex` rebuild and `hash3` lookups).
-fn load_live_short2(bpe: &BpeWorkspace, short2: &mut Short2Scratch, live_ids: &[u16]) {
-    short2.clear();
-    for &id in live_ids {
-        let span = bpe.active.spans[usize::from(id)];
-        if span.len() == 2 {
-            let phrase = span.bytes(&bpe.active.bytes);
-            let key = u16::from(phrase[0]) | (u16::from(phrase[1]) << 8);
-            short2.insert(key, id);
+impl LpmSampleSource<'_> {
+    #[inline(always)]
+    fn for_each_row(self, mut visit: impl FnMut(&[u8])) -> (usize, bool) {
+        match self {
+            Self::Budget(split, budget) => split.for_each_train_budget(budget, visit),
+            Self::Full(samples) => {
+                for &row in samples {
+                    visit(row);
+                }
+                (0, true)
+            }
         }
     }
 }
 
-/// Rebuild `bpe.index` + `short2` from `live_ids` (`live_ids.len() <= SYMBOLS_MAX`).
-fn rebuild_live_index(bpe: &mut BpeWorkspace, short2: &mut Short2Scratch, live_ids: &[u16]) {
-    bpe.index.rebuild_from_phrases(
-        &mut bpe.index_build,
-        Some(short2),
-        live_ids.iter().map(|&id| {
-            let span = bpe.active.spans[usize::from(id)];
-            (id, narrow(span.offset()), span.bytes(&bpe.active.bytes))
-        }),
-        bpe.active.bytes.as_slice(),
-    );
+/// Greedy LPM matcher for rows when all live phrases have length `1..=2`, checking `short2_lut`
+/// before falling back to `single`.
+#[inline(always)]
+fn for_each_short2_match(
+    row: &[u8],
+    single: &[u16; 256],
+    short2_lut: &[u16],
+    mut on_token: impl FnMut(u16),
+) {
+    let mut pos = 0usize;
+    while pos < row.len() {
+        let (tok, step) = if pos + 1 < row.len() {
+            let key = usize::from(row[pos]) | (usize::from(row[pos + 1]) << 8);
+            let pair_code = short2_lut[key];
+            if pair_code != u16::MAX {
+                (pair_code, 2usize)
+            } else {
+                (single[usize::from(row[pos])], 1usize)
+            }
+        } else {
+            (single[usize::from(row[pos])], 1usize)
+        };
+        on_token(tok);
+        pos += step;
+    }
 }
 
-/// Parse up to `round_budget` unbiased bytes from `split.train` under the exact greedy LPM
-/// dictionary `live_ids`, counting per-symbol hits and adjacent pair frequencies.
-///
-/// Returns `(bytes_visited, visited_all)`.
-fn scan_round_pairs(
+/// Single 3-tier LPM scanner shared between per-round pair counting (`COUNT_PAIRS = true`) and
+/// final usage refresh (`COUNT_PAIRS = false`), keeping the tier branch hoisted outside the row
+/// loop with 100% static dispatch.
+fn scan_lpm<const COUNT_PAIRS: bool>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     live_ids: &[u16],
-    max_live_len: usize,
-    split: &TrainingSplit<'_>,
-    round_budget: usize,
+    tier: LpmMatcherTier,
+    source: LpmSampleSource<'_>,
 ) -> (usize, bool) {
     let cur_syms = bpe.active.spans.len();
-    bpe.reset_round_tables(cur_syms);
-
-    if max_live_len == 1 {
-        scan_round0_singles(bpe, split, round_budget)
-    } else if max_live_len == 2 {
-        load_live_short2(bpe, short2, live_ids);
-        scan_round1_short2(bpe, short2, split, round_budget)
+    if COUNT_PAIRS {
+        bpe.reset_round_tables(cur_syms);
     } else {
-        rebuild_live_index(bpe, short2, live_ids);
-        scan_round_index(bpe, short2, split, round_budget)
+        bpe.symbol_counts.clear();
+        bpe.symbol_counts.resize(cur_syms, 0);
     }
-}
 
-/// Round-0 fast path: all live phrases are 1-byte fallbacks, so LPM matching is a direct byte map.
-fn scan_round0_singles(
-    bpe: &mut BpeWorkspace,
-    split: &TrainingSplit<'_>,
-    round_budget: usize,
-) -> (usize, bool) {
-    let single = &bpe.loaded_single;
-    let counts = &mut bpe.symbol_counts;
-    let pairs = &mut bpe.pairs;
-    split.for_each_train_budget(round_budget, |row| {
-        let mut prev = TOKEN_SENTINEL;
-        for &byte in row {
-            let tok = single[usize::from(byte)];
-            counts[usize::from(tok)] += 1;
-            if prev != TOKEN_SENTINEL {
-                pairs.inc(prev, tok);
-            }
-            prev = tok;
-        }
-    })
-}
-
-/// Round-1 fast path: all live phrases have length `1..=2`, so LPM matching only checks `short2`.
-fn scan_round1_short2(
-    bpe: &mut BpeWorkspace,
-    short2: &Short2Scratch,
-    split: &TrainingSplit<'_>,
-    round_budget: usize,
-) -> (usize, bool) {
-    let single = &bpe.loaded_single;
-    let short2_lut = short2.lut();
-    let counts = &mut bpe.symbol_counts;
-    let pairs = &mut bpe.pairs;
-    split.for_each_train_budget(round_budget, |row| {
-        let mut pos = 0usize;
-        let mut prev = TOKEN_SENTINEL;
-        while pos < row.len() {
-            let (tok, step) = if pos + 1 < row.len() {
-                let key = usize::from(row[pos]) | (usize::from(row[pos + 1]) << 8);
-                let pair_code = short2_lut[key];
-                if pair_code != u16::MAX {
-                    (pair_code, 2usize)
-                } else {
-                    (single[usize::from(row[pos])], 1usize)
+    match tier {
+        LpmMatcherTier::Singles => {
+            let single = &bpe.loaded_single;
+            let counts = &mut bpe.symbol_counts;
+            let pairs = &mut bpe.pairs;
+            source.for_each_row(|row| {
+                let mut prev = TOKEN_SENTINEL;
+                for &byte in row {
+                    let tok = single[usize::from(byte)];
+                    counts[usize::from(tok)] += 1;
+                    if COUNT_PAIRS {
+                        if prev != TOKEN_SENTINEL {
+                            pairs.inc(prev, tok);
+                        }
+                        prev = tok;
+                    }
                 }
-            } else {
-                (single[usize::from(row[pos])], 1usize)
-            };
-            counts[usize::from(tok)] += 1;
-            if prev != TOKEN_SENTINEL {
-                // Both tokens have length `<= 2`, so their concatenation is `<= 4 <= PHRASE_LEN_MAX`.
-                pairs.inc(prev, tok);
-            }
-            prev = tok;
-            pos += step;
+            })
         }
-    })
-}
-
-/// General LPM pair-counting pass using the exact `PhraseIndex` + `short2` greedy matcher.
-fn scan_round_index(
-    bpe: &mut BpeWorkspace,
-    short2: &Short2Scratch,
-    split: &TrainingSplit<'_>,
-    round_budget: usize,
-) -> (usize, bool) {
-    let index = &bpe.index;
-    let table_bytes = bpe.active.bytes.as_slice();
-    let single = &bpe.loaded_single;
-    let short2_lut = short2.lut();
-    let counts = &mut bpe.symbol_counts;
-    let pairs = &mut bpe.pairs;
-    let phrase_len_max = usize::from(PHRASE_LEN_MAX);
-
-    split.for_each_train_budget(round_budget, |row| {
-        let mut prev = TOKEN_SENTINEL;
-        let mut prev_len = 0usize;
-        index.for_each_match_with_len(row, table_bytes, single, short2_lut, |len, code| {
-            counts[usize::from(code)] += 1;
-            if prev != TOKEN_SENTINEL && prev_len + len <= phrase_len_max {
-                pairs.inc(prev, code);
-            }
-            prev = code;
-            prev_len = len;
-        });
-    })
+        LpmMatcherTier::UpToPairs => {
+            bpe.load_live_short2(short2, live_ids);
+            let single = &bpe.loaded_single;
+            let short2_lut = short2.lut();
+            let counts = &mut bpe.symbol_counts;
+            let pairs = &mut bpe.pairs;
+            source.for_each_row(|row| {
+                let mut prev = TOKEN_SENTINEL;
+                for_each_short2_match(row, single, short2_lut, |tok| {
+                    counts[usize::from(tok)] += 1;
+                    if COUNT_PAIRS {
+                        if prev != TOKEN_SENTINEL {
+                            // Both tokens have length `<= 2`, so `len <= 4 <= PHRASE_LEN_MAX`.
+                            pairs.inc(prev, tok);
+                        }
+                        prev = tok;
+                    }
+                });
+            })
+        }
+        LpmMatcherTier::FullIndex => {
+            bpe.rebuild_live_index(short2, live_ids);
+            let index = &bpe.index;
+            let table_bytes = bpe.active.bytes.as_slice();
+            let single = &bpe.loaded_single;
+            let short2_lut = short2.lut();
+            let counts = &mut bpe.symbol_counts;
+            let pairs = &mut bpe.pairs;
+            let phrase_len_max = usize::from(PHRASE_LEN_MAX);
+            source.for_each_row(|row| {
+                let mut prev = TOKEN_SENTINEL;
+                let mut prev_len = 0usize;
+                index.for_each_match_with_len(row, table_bytes, single, short2_lut, |len, code| {
+                    counts[usize::from(code)] += 1;
+                    if COUNT_PAIRS {
+                        if prev != TOKEN_SENTINEL && prev_len + len <= phrase_len_max {
+                            pairs.inc(prev, code);
+                        }
+                        prev = code;
+                        prev_len = len;
+                    }
+                });
+            })
+        }
+    }
 }
 
 /// Count mandatory singles plus live multi-byte symbols that currently pass `multi_byte_net_gain`.
@@ -459,7 +467,6 @@ fn materialize_lpm_phrases(
     let cand_count = bpe.pairs.cands().len();
     let mut added = 0usize;
     let mut max_added_len = 0usize;
-    let mut tmp = [0u8; PHRASE_LEN_MAX as usize];
     for cand_idx in 0..cand_count {
         if added >= add_budget
             || bpe.active.spans.len() >= POOL_CAP
@@ -468,82 +475,12 @@ fn materialize_lpm_phrases(
             break;
         }
         let key = bpe.pairs.cands()[cand_idx].1;
-        let first = (key >> 16) as usize;
-        let second = (key & 0xFFFF) as usize;
-        let first_span = bpe.active.spans[first];
-        let second_span = bpe.active.spans[second];
-        let first_len = first_span.len();
-        let merged_len = first_len + second_span.len();
-        tmp[..first_len].copy_from_slice(first_span.bytes(&bpe.active.bytes));
-        tmp[first_len..merged_len].copy_from_slice(second_span.bytes(&bpe.active.bytes));
-        let phrase = &tmp[..merged_len];
-        let hash = fnv64_parts(&[phrase]);
-        let (new_id, is_new) =
-            bpe.dedup
-                .insert_or_get(hash, &[phrase], merged_len, &mut bpe.active);
+        let (new_id, merged_len, is_new) = bpe.materialize_pair(key);
         if is_new {
-            bpe.active_lens.push(narrow(merged_len));
             live_ids.push(new_id);
             max_added_len = max_added_len.max(merged_len);
             added += 1;
         }
     }
     (added, max_added_len)
-}
-
-/// Final exact LPM usage count pass over `samples` (called only when the last round added new
-/// phrases so `bpe.symbol_counts` needs refreshing before pruning).
-fn count_final_lpm_usage(
-    bpe: &mut BpeWorkspace,
-    short2: &mut Short2Scratch,
-    live_ids: &[u16],
-    max_live_len: usize,
-    samples: &[&[u8]],
-) {
-    let cur_syms = bpe.active.spans.len();
-    bpe.symbol_counts.clear();
-    bpe.symbol_counts.resize(cur_syms, 0);
-
-    if max_live_len == 1 {
-        let single = &bpe.loaded_single;
-        for &row in samples {
-            for &byte in row {
-                bpe.symbol_counts[usize::from(single[usize::from(byte)])] += 1;
-            }
-        }
-    } else if max_live_len == 2 {
-        load_live_short2(bpe, short2, live_ids);
-        let single = &bpe.loaded_single;
-        let short2_lut = short2.lut();
-        for &row in samples {
-            let mut pos = 0usize;
-            while pos < row.len() {
-                let (tok, step) = if pos + 1 < row.len() {
-                    let key = usize::from(row[pos]) | (usize::from(row[pos + 1]) << 8);
-                    let pair_code = short2_lut[key];
-                    if pair_code != u16::MAX {
-                        (pair_code, 2usize)
-                    } else {
-                        (single[usize::from(row[pos])], 1usize)
-                    }
-                } else {
-                    (single[usize::from(row[pos])], 1usize)
-                };
-                bpe.symbol_counts[usize::from(tok)] += 1;
-                pos += step;
-            }
-        }
-    } else {
-        rebuild_live_index(bpe, short2, live_ids);
-        let index = &bpe.index;
-        let table_bytes = bpe.active.bytes.as_slice();
-        let single = &bpe.loaded_single;
-        let short2_lut = short2.lut();
-        let counts = &mut bpe.symbol_counts;
-        for &row in samples {
-            index.for_each_match(row, table_bytes, single, short2_lut, |code| {
-                counts[usize::from(code)] += 1;
-            });
-        }
-    }
 }
