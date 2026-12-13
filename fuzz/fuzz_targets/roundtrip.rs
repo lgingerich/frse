@@ -10,8 +10,8 @@
 //! inputs.
 
 use frse::{
-    CodecConfig, CodecScratch, EncodeOptions, FrseBlock, FrseBlockRef, FrseCodec, ReadOptions,
-    SeedDictionary, verify_block_checksum,
+    CodecConfig, CompressionLevel, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder,
+    FrsePage,
 };
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
@@ -24,8 +24,6 @@ const ROW_SEPARATOR: u8 = 0x1E;
 const MAX_ROWS: usize = 2048;
 /// Longest synthetic row: longer than the 64-byte SIMD stride and the 16-byte phrase width.
 const MAX_ROW_LEN: usize = 200;
-/// Seed training is the slowest step, so it sees at most this many rows.
-const MAX_SEED_SAMPLE_ROWS: usize = 256;
 
 const ALPHABETS: [&[u8]; 5] = [
     b"0123456789",
@@ -57,7 +55,6 @@ struct Case {
     all_valid_bitmap: bool,
     config: CodecConfig,
     offset_width: OffsetWidth,
-    use_seed: bool,
     range: (u32, u32),
     indices: Vec<u32>,
 }
@@ -68,15 +65,15 @@ impl Case {
         let u = &mut Unstructured::new(header);
         // First, so a seed generator can choose it by setting bit 0 of byte 0.
         let literal: bool = u.arbitrary()?;
-        let symbols_max = u.int_in_range(CodecConfig::SYMBOLS_MAX_RANGE)?;
-        let train_rounds = u.int_in_range(CodecConfig::TRAIN_ROUNDS_RANGE)?;
+        let level = *u.choose(&[
+            CompressionLevel::Fast,
+            CompressionLevel::Balanced,
+            CompressionLevel::Best,
+        ])?;
         let config = CodecConfig::default()
-            .with_symbols_max(symbols_max)
-            .and_then(|config| config.with_train_rounds(train_rounds))
-            .expect("values come from the documented ranges")
+            .with_compression_level(level)
             .with_checksum(u.arbitrary()?);
         let offset_width = *u.choose(&[OffsetWidth::I32, OffsetWidth::U32, OffsetWidth::I64])?;
-        let use_seed = u.ratio(1, 4)?;
         let all_valid_bitmap = u.arbitrary()?;
 
         let null_one_in = *u.choose(&[0, 0, 64, 8, 2, 1])?;
@@ -109,7 +106,6 @@ impl Case {
             all_valid_bitmap,
             config,
             offset_width,
-            use_seed,
             range: (start, end),
             indices,
         })
@@ -142,181 +138,144 @@ impl Case {
         let expected = self.expected();
 
         // Every encode entry point must produce the same bytes for the same column.
-        let block = codec
-            .encode_with(frse::EncodeInput::slices(&row_slices).with_optional_validity(validity.as_deref()), frse::EncodeOptions::new())
+        let mut input = EncodeInput::slices(&row_slices);
+        if let Some(v) = validity.as_deref() {
+            input = input.with_validity(v);
+        }
+        let buf = codec
+            .encode_with(input)
             .expect("column is within block limits");
-        let wire = block.to_bytes();
-        let flat = self.encode_with(frse::EncodeInput::offsets(&codec, validity.as_deref()), frse::EncodeOptions::new());
+        let wire = buf.as_bytes();
+        let flat = self.encode_offsets(validity.as_deref());
         assert_eq!(
-            flat.to_bytes(),
+            flat.as_bytes(),
             wire,
-            "encode_offsets disagrees with encode_nullable"
+            "encode_offsets disagrees with encode_with(slices)"
         );
         if self.valid.iter().all(|&valid| valid) {
             let plain = codec
                 .encode(&row_slices)
                 .expect("column is within block limits");
             assert_eq!(
-                plain.to_bytes(),
+                plain.as_bytes(),
                 wire,
-                "encode disagrees with encode_nullable"
+                "encode disagrees with encode_with(slices)"
             );
         }
-        check_block(&block, &expected, &ReadOptions::new(), self);
-
-        if self.use_seed {
-            let sample: Vec<&[u8]> = expected
-                .iter()
-                .flatten()
-                .take(MAX_SEED_SAMPLE_ROWS)
-                .copied()
-                .collect();
-            let trained = SeedDictionary::train(&sample, &self.config);
-            // Read with the deserialized seed so its wire form is what decoding depends on.
-            let seed = SeedDictionary::from_bytes(&trained.to_bytes()).expect("seed round-trips");
-            assert_eq!(seed.fingerprint(), trained.fingerprint());
-            let seeded = self.encode_with(frse::EncodeInput::offsets(&codec, validity.as_deref()).with_validity(&trained), frse::EncodeOptions::new());
-            let mut scratch = CodecScratch::new();
-            let seeded_slices = codec
-                .encode_with(frse::EncodeInput::slices(&row_slices).with_optional_validity(validity.as_deref()), EncodeOptions::new()
-                        .with_seed(&trained)
-                        .with_scratch(&mut scratch))
-                .expect("column is within block limits");
-            assert_eq!(seeded.to_bytes(), seeded_slices.to_bytes());
-            check_block(
-                &seeded,
-                &expected,
-                &ReadOptions::new().with_seed(&seed),
-                self,
-            );
-        }
+        check_buf(&buf, &expected, &DecodeOptions::new(), self);
     }
 
-    fn encode_offsets(
-        &self,
-        codec: &FrseCodec,
-        validity: Option<&[u8]>,
-        seed: Option<&SeedDictionary>,
-    ) -> FrseBlock {
+    fn encode_offsets(&self, validity: Option<&[u8]>) -> FrseBuf<Vec<u8>> {
         let data = self.rows.concat();
         let mut ends = vec![0usize];
         ends.extend(self.rows.iter().scan(0, |end, row| {
             *end += row.len();
             Some(*end)
         }));
-        // A fresh scratch here and none in `encode_nullable` checks that scratch reuse is
-        // invisible.
-        let mut scratch = CodecScratch::new();
-        let mut options = EncodeOptions::new().with_scratch(&mut scratch);
-        if let Some(seed) = seed {
-            options = options.with_seed(seed);
-        }
+        // Use a reusable `FrseEncoder` here vs stateless `FrseCodec` in `check` to verify parity.
+        let mut encoder = FrseEncoder::with_config(self.config);
         let result = match self.offset_width {
             OffsetWidth::I32 => {
                 let offsets: Vec<i32> = ends.iter().map(|&end| end as i32).collect();
-                codec.encode_with(frse::EncodeInput::offsets(&data, &offsets).with_optional_validity(validity), options)
+                let mut input = EncodeInput::offsets(&data, &offsets);
+                if let Some(v) = validity {
+                    input = input.with_validity(v);
+                }
+                encoder.encode(input)
             }
             OffsetWidth::U32 => {
                 let offsets: Vec<u32> = ends.iter().map(|&end| end as u32).collect();
-                codec.encode_with(frse::EncodeInput::offsets(&data, &offsets).with_optional_validity(validity), options)
+                let mut input = EncodeInput::offsets(&data, &offsets);
+                if let Some(v) = validity {
+                    input = input.with_validity(v);
+                }
+                encoder.encode(input)
             }
             OffsetWidth::I64 => {
                 let offsets: Vec<i64> = ends.iter().map(|&end| end as i64).collect();
-                codec.encode_with(frse::EncodeInput::offsets(&data, &offsets).with_optional_validity(validity), options)
+                let mut input = EncodeInput::offsets(&data, &offsets);
+                if let Some(v) = validity {
+                    input = input.with_validity(v);
+                }
+                encoder.encode(input)
             }
         };
         result.expect("column is within block limits")
     }
 }
 
-/// Check the encoded block, its wire round trip and its borrowed view against `expected`.
-fn check_block(
-    block: &FrseBlock,
+/// Check the encoded buffer, its wire round trip and its trusted view against `expected`.
+fn check_buf(
+    buf: &FrseBuf<Vec<u8>>,
     expected: &[Option<&[u8]>],
-    options: &ReadOptions<'_>,
+    options: &DecodeOptions,
     case: &Case,
 ) {
-    let wire = block.to_bytes();
-    assert_eq!(block.compressed_bytes(), wire.len() as u64);
-    assert_eq!(
-        verify_block_checksum(&wire).expect("encoder output must pass checksum check"),
-        case.config.checksum()
-    );
-    let decoded = FrseBlock::from_bytes(&wire, options).expect("encoder output must parse");
-    assert_eq!(decoded.to_bytes(), wire, "wire form is not canonical");
-    assert_eq!(decoded.anchor_mode(), block.anchor_mode());
-    assert_eq!(decoded.residual_mode(), block.residual_mode());
+    let wire = buf.as_bytes();
+    assert_eq!(buf.compressed_bytes(), wire.len());
+    let page = FrsePage::open(wire, options).expect("encoder output must parse");
+    page.verify_checksum()
+        .expect("encoder output must pass checksum check");
+    assert_eq!(page.anchor_mode(), buf.as_page().anchor_mode());
+    assert_eq!(page.residual_mode(), buf.as_page().residual_mode());
 
-    check_decodes(block, expected, case);
-    check_decodes(&decoded, expected, case);
+    check_decodes(buf.as_page(), expected, case);
+    check_decodes(page, expected, case);
 
-    if let Some(export) = decoded.as_whole_dictionary() {
+    if let Some(export) = page.whole_dictionary() {
+        let mut val_buf = Vec::new();
         for (row_id, row) in (0u32..).zip(expected) {
             if let Some(row) = row {
                 let id = export.id_at(row_id).expect("row id in range");
-                assert_eq!(export.value(id).expect("id in dictionary"), *row);
+                export
+                    .dictionary_entry_into(id, &mut val_buf)
+                    .expect("id in dictionary");
+                assert_eq!(val_buf.as_slice(), *row);
             }
         }
     }
 
-    let block_ref = if case.config.checksum() {
-        FrseBlockRef::from_bytes_checksummed(&wire, options)
-    } else {
-        FrseBlockRef::from_bytes_trusted(&wire, options)
-    }
-    .expect("encoder output must open");
-    assert_eq!(block_ref.row_count() as usize, expected.len());
-    assert_eq!(block_ref.null_count(), decoded.null_count());
+    let trusted = FrsePage::open_trusted(wire).expect("encoder output must open_trusted");
+    assert_eq!(trusted.row_count() as usize, expected.len());
+    assert_eq!(trusted.has_nulls(), page.has_nulls());
     let mut exact = vec![0u8; longest_row(expected)];
     for (row_id, row) in (0u32..).zip(expected) {
-        assert_eq!(block_ref.is_valid(row_id).unwrap(), row.is_some());
+        assert_eq!(trusted.rows().is_valid(row_id).unwrap(), row.is_some());
         assert_eq!(
-            block_ref.rows().byte_len(row_id).unwrap() as usize,
+            trusted.rows().byte_len(row_id).unwrap() as usize,
             row.map_or(0, <[u8]>::len)
         );
-        let written = block_ref.decode().row_into(row_id, &mut exact).unwrap();
+        let written = trusted.decode().row_into(row_id, &mut exact).unwrap();
         assert_eq!(
             written.map(|len| &exact[..len as usize]),
             *row,
-            "FrseBlockRef row {row_id}"
+            "open_trusted row {row_id}"
         );
     }
-    if case.config.checksum() {
-        assert_eq!(
-            verify_block_checksum(block_ref.wire_bytes()),
-            Ok(true),
-            "checksummed block_ref must verify"
-        );
-    }
-    assert_eq!(block_ref.as_block().unwrap().to_bytes(), wire);
-    assert_eq!(block_ref.to_owned_block().unwrap().to_bytes(), wire);
 }
 
-/// Every decode path on `block` must return `expected`, with `NULL` rows as zero bytes.
-fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
-    assert_eq!(block.row_count() as usize, expected.len());
-    assert_eq!(
-        block.null_count() as usize,
-        expected.iter().filter(|row| row.is_none()).count()
-    );
+/// Every decode path on `page` must return `expected`, with `NULL` rows as zero bytes.
+fn check_decodes(page: FrsePage<'_>, expected: &[Option<&[u8]>], case: &Case) {
+    assert_eq!(page.row_count() as usize, expected.len());
+    assert_eq!(page.has_nulls(), expected.iter().any(Option::is_none));
     let bytes_of = |row_id: u32| expected[row_id as usize].unwrap_or_default();
 
     let mut output = Vec::new();
     let mut offsets = Vec::new();
-    block.decode().all(&mut output, &mut offsets);
+    page.decode().all(&mut output, &mut offsets);
     assert_rows(
         &output,
         &offsets,
-        (0..block.row_count()).map(bytes_of),
+        (0..page.row_count()).map(bytes_of),
         "decode_all",
     );
 
     // Dirty-buffer `decode().all_into` check: bulk decode preserves trailing slack bytes untouched.
-    let total_raw = block.total_raw_bytes() as usize;
+    let total_raw = page.total_raw_bytes() as usize;
     let padded_len = total_raw + 64;
     let mut dirty_out = vec![0xAAu8; padded_len];
-    let mut dirty_offsets = vec![u32::MAX; block.row_count() as usize + 1];
-    let written = block
+    let mut dirty_offsets = vec![u32::MAX; page.row_count() as usize + 1];
+    let written = page
         .decode()
         .all_into(&mut dirty_out, &mut dirty_offsets)
         .expect("buffers are sized to total_raw_bytes and row_count + 1");
@@ -330,13 +289,13 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
     assert_rows(
         &dirty_out,
         &dirty_offsets,
-        (0..block.row_count()).map(bytes_of),
+        (0..page.row_count()).map(bytes_of),
         "decode_all_into",
     );
 
     let (start, end) = case.range;
-    block
-        .decode().range(start..end, &mut output, &mut offsets)
+    page.decode()
+        .range(start..end, &mut output, &mut offsets)
         .unwrap();
     assert_rows(
         &output,
@@ -345,8 +304,8 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
         "decode_range",
     );
 
-    block
-        .decode().indices(&case.indices, &mut output, &mut offsets)
+    page.decode()
+        .indices(&case.indices, &mut output, &mut offsets)
         .unwrap();
     let selected = case.indices.iter().map(|&row_id| bytes_of(row_id));
     assert_rows(&output, &offsets, selected, "decode_indices");
@@ -355,25 +314,25 @@ fn check_decodes(block: &FrseBlock, expected: &[Option<&[u8]>], case: &Case) {
     let mut padded = vec![0u8; longest_row(expected) + 64];
     for (row_id, row) in (0u32..).zip(expected) {
         let len = row.map_or(0, <[u8]>::len);
-        assert_eq!(block.is_valid(row_id).unwrap(), row.is_some());
-        assert_eq!(block.rows().byte_len(row_id).unwrap() as usize, len);
+        assert_eq!(page.rows().is_valid(row_id).unwrap(), row.is_some());
+        assert_eq!(page.rows().byte_len(row_id).unwrap() as usize, len);
 
         assert_eq!(
-            block.decode().row(row_id, &mut row_buf).unwrap(),
+            page.decode().row(row_id, &mut row_buf).unwrap(),
             row.is_some()
         );
         assert_eq!(row_buf, bytes_of(row_id), "decode_row {row_id}");
 
         // Exactly `len` bytes must be enough, with no padding.
         let mut exact = vec![0u8; len];
-        let written = block.decode().row_into(row_id, &mut exact).unwrap();
+        let written = page.decode().row_into(row_id, &mut exact).unwrap();
         assert_eq!(
             written.map(|len| &exact[..len as usize]),
             *row,
             "decode_row_exact {row_id}"
         );
 
-        let written = block.decode().row_into(row_id, &mut padded).unwrap();
+        let written = page.decode().row_into(row_id, &mut padded).unwrap();
         assert_eq!(
             written.map(|len| &padded[..len as usize]),
             *row,
