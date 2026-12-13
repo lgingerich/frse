@@ -6,12 +6,14 @@
 //! - [`bitmap`]: 64-bit output selection bitmap and Arrow-compatible validity bitmap helpers.
 //! - [`indexed_packed`]: Zero-copy directory-indexed 64-element FoR packed `u32` view and writer.
 //! - [`input`]: Zero-copy columnar row input sources (`SliceRows`, `FlatRows<O>`, `ViewRows`).
+//! - [`sample`]: Deterministic strided row sampling and byte-proportional long-row tiling.
 //! - [`wire`]: Checked `WireReader`, `WireSink`/`CountingSink`, and compact `u32` array I/O.
 
 pub(crate) mod bitmap;
 pub(crate) mod bytes;
 pub(crate) mod indexed_packed;
 pub(crate) mod input;
+pub(crate) mod sample;
 pub(crate) mod wire;
 
 use std::fmt::Debug;

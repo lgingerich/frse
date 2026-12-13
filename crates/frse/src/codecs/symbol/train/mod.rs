@@ -27,6 +27,7 @@ use super::index::{PhraseIndex, Short2Scratch};
 use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
+use crate::util::sample::golden_coprime_step;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Minimum training sample budget (capped by available scanned raw bytes).
@@ -387,30 +388,6 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
         winner,
         split,
     ))
-}
-
-/// Golden-ratio step coprime to `n` (`n >= 1`) so visiting `(k * step) % n` covers `0..n`
-/// uniformly across start, middle, and end.
-pub(super) const fn golden_coprime_step(n: usize) -> usize {
-    let mut step = ((n as u64).wrapping_mul(2_654_435_761) >> 32) as usize;
-    if step == 0 {
-        step = 1;
-    }
-    while {
-        let (mut a, mut b) = (step, n);
-        while b != 0 {
-            let r = a % b;
-            a = b;
-            b = r;
-        }
-        a != 1
-    } {
-        step = (step + 1) % n;
-        if step == 0 {
-            step = 1;
-        }
-    }
-    step
 }
 
 /// 8 KiB L1d-resident exact bigram + unigram entropy check that fast-rejects incompressible

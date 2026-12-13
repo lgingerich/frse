@@ -23,8 +23,9 @@ use crate::codecs::symbol::{
 use crate::config::{
     CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
 };
-use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, coprime_stride, lcp_len};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len};
 use crate::util::input::RowSource;
+use crate::util::sample::{LongRowTiler, RowTilePlan, for_each_coprime_phase, visit_strided_rows};
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
@@ -590,100 +591,6 @@ fn estimate_stride8_strided<'a, R: RowSource<'a>>(
     ModeEstimate::new(wire as u64, AnchorMode::Stride8Prefix, res_mode)
 }
 
-/// Push one bounded `512 B` tile of a long row into `out`, recording `(row, init_tile)` in
-/// `long_rows` for round-robin top-up if the block has too few rows to fill `budget`.
-#[inline]
-fn push_initial_estimate_row<'a>(
-    row: &'a [u8],
-    row_index: usize,
-    tile_long: bool,
-    out: &mut Vec<&'a [u8]>,
-    long_rows: &mut Vec<(&'a [u8], u32)>,
-) -> usize {
-    if !tile_long || row.len() <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
-        out.push(row);
-        return row.len();
-    }
-    let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-    let init_tile = row_index.wrapping_mul(7) % tile_count;
-    let start = init_tile * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-    let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(row.len());
-    out.push(&row[start..end]);
-    long_rows.push((row, narrow(init_tile)));
-    end - start
-}
-
-/// Top up long rows with evenly-strided `512 B` tiles until `bytes >= budget` or every tile of
-/// every recorded long row is exhausted (e.g. a 1-row `10 MiB` blob).
-fn top_up_estimate_long_rows<'a>(
-    long_rows: &[(&'a [u8], u32)],
-    budget: usize,
-    bytes: &mut usize,
-    out: &mut Vec<&'a [u8]>,
-) {
-    if *bytes >= budget || long_rows.is_empty() {
-        return;
-    }
-    let tiles_needed = (budget - *bytes)
-        .div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX)
-        .max(1);
-    let tiles_per_row = tiles_needed.div_ceil(long_rows.len()).max(1);
-    let steps: Vec<(usize, usize)> = long_rows
-        .iter()
-        .map(|&(row, _)| {
-            let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-            let step = if tile_count <= 1 {
-                1
-            } else {
-                let mut s = coprime_stride((tile_count / tiles_per_row).max(1)) % tile_count;
-                while s == 0 || gcd_usize(s, tile_count) != 1 {
-                    s += 1;
-                    if s >= tile_count {
-                        s = 1;
-                    }
-                }
-                s
-            };
-            (tile_count, step)
-        })
-        .collect();
-
-    let mut offset_step = 1usize;
-    while *bytes < budget {
-        let mut added_any = false;
-        for (&(row, init_tile), &(tile_count, step)) in long_rows.iter().zip(&steps) {
-            if offset_step >= tile_count {
-                continue;
-            }
-            let tile_idx = (init_tile as usize + offset_step * step) % tile_count;
-            let start = tile_idx * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-            let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(row.len());
-            out.push(&row[start..end]);
-            *bytes += end - start;
-            added_any = true;
-            if *bytes >= budget {
-                break;
-            }
-        }
-        if !added_any {
-            break;
-        }
-        offset_step += 1;
-    }
-}
-
-#[inline]
-const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-/// Maximum strided bitmap passes before falling back to one final sweep over unvisited valid bits.
-const MAX_SPARSE_BITMAP_PASSES: usize = 8;
 /// Cap on empty `b""` rows visited during block-wide strided estimation so blocks made of millions
 /// of empty strings plus a rare blob stay `O(budget)` instead of scanning `O(N)`.
 const ESTIMATE_EMPTY_VISIT_CAP: usize = 65_536;
@@ -708,163 +615,6 @@ struct StridedStride8Sample<'a> {
     residual_scale: f64,
     anchor_scale: f64,
     is_full: bool,
-}
-
-/// Visit valid rows of `rows` in block-wide `coprime_stride` order (or bitmap-guided multi-pass
-/// order when `< 50%` valid) until `visit(row_index, row)` returns `true` (stop) or every valid
-/// row has been visited. Returns `true` iff every valid row was visited without early stop.
-fn visit_strided_valid_rows<'a, R: RowSource<'a>>(
-    rows: &R,
-    valid_count: usize,
-    target_rows: usize,
-    mut visit: impl FnMut(usize, &'a [u8]) -> bool,
-) -> bool {
-    let row_count = rows.len();
-    if valid_count == 0 || row_count == 0 {
-        return true;
-    }
-    if valid_count * 2 >= row_count {
-        let stride = if valid_count <= target_rows {
-            1
-        } else {
-            coprime_stride((row_count / target_rows).max(1))
-        };
-        let phase_step = (stride / 2).max(1);
-        for pass in 0..stride {
-            let phase = (pass * phase_step) % stride;
-            let mut idx = phase;
-            while idx < row_count {
-                if let Some(row) = rows.row_opt(idx)
-                    && visit(idx, row)
-                {
-                    return false;
-                }
-                idx += stride;
-            }
-        }
-        return true;
-    }
-    if let Some(bm) = rows.validity_bitmap() {
-        visit_sparse_bitmap_valid_rows(rows, bm, valid_count, target_rows, visit)
-    } else {
-        visit_sparse_scan_valid_rows(rows, valid_count, target_rows, visit)
-    }
-}
-
-/// Sparse-NULL bitmap-guided visitor: runs up to [`MAX_SPARSE_BITMAP_PASSES`] evenly-strided
-/// coprime phases across set bits using `count_ones()` whole-word skipping, then one fallback
-/// sweep over any unvisited phases so rare non-empty blobs are never missed.
-fn visit_sparse_bitmap_valid_rows<'a, R: RowSource<'a>>(
-    rows: &R,
-    bm: &[u8],
-    valid_count: usize,
-    target_rows: usize,
-    mut visit: impl FnMut(usize, &'a [u8]) -> bool,
-) -> bool {
-    let row_count = rows.len();
-    let stride = if valid_count <= target_rows {
-        1
-    } else {
-        coprime_stride((valid_count / target_rows).max(1))
-    };
-    let phase_step = (stride / 2).max(1);
-    let groups = row_count.div_ceil(CHUNK_ROWS);
-    let strided_passes = stride.min(MAX_SPARSE_BITMAP_PASSES);
-    let mut visited_phases = [0usize; MAX_SPARSE_BITMAP_PASSES];
-    for (pass, phase_slot) in visited_phases.iter_mut().enumerate().take(strided_passes) {
-        let phase = (pass * phase_step) % stride;
-        *phase_slot = phase;
-        let mut next_pick = phase;
-        let mut valid_idx = 0usize;
-        for g in 0..groups {
-            let mut word = crate::util::bitmap::validity_word(Some(bm), g, row_count);
-            let pop = word.count_ones() as usize;
-            if valid_idx + pop <= next_pick {
-                valid_idx += pop;
-                continue;
-            }
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                if valid_idx == next_pick {
-                    next_pick += stride;
-                    let idx = g * CHUNK_ROWS + bit;
-                    if let Some(row) = rows.row_opt(idx)
-                        && visit(idx, row)
-                    {
-                        return false;
-                    }
-                }
-                valid_idx += 1;
-            }
-        }
-    }
-    if stride <= MAX_SPARSE_BITMAP_PASSES {
-        return true;
-    }
-    let used_phases = &visited_phases[..strided_passes];
-    let mut valid_idx = 0usize;
-    for g in 0..groups {
-        let mut word = crate::util::bitmap::validity_word(Some(bm), g, row_count);
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
-            if !used_phases.contains(&(valid_idx % stride)) {
-                let idx = g * CHUNK_ROWS + bit;
-                if let Some(row) = rows.row_opt(idx)
-                    && visit(idx, row)
-                {
-                    return false;
-                }
-            }
-            valid_idx += 1;
-        }
-    }
-    true
-}
-
-/// Sparse-NULL fallback visitor for custom `RowSource`s without a packed validity bitmap:
-/// deterministic Bresenham pass plus one fallback pass over skipped valid rows.
-fn visit_sparse_scan_valid_rows<'a, R: RowSource<'a>>(
-    rows: &R,
-    valid_count: usize,
-    target_rows: usize,
-    mut visit: impl FnMut(usize, &'a [u8]) -> bool,
-) -> bool {
-    let row_count = rows.len();
-    let step = target_rows.clamp(1, valid_count);
-    let mut acc = valid_count - step;
-    let mut skipped_any = false;
-    for idx in 0..row_count {
-        let Some(row) = rows.row_opt(idx) else {
-            continue;
-        };
-        acc += step;
-        if acc >= valid_count {
-            acc -= valid_count;
-            if visit(idx, row) {
-                return false;
-            }
-        } else {
-            skipped_any = true;
-        }
-    }
-    if !skipped_any {
-        return true;
-    }
-    acc = valid_count - step;
-    for idx in 0..row_count {
-        let Some(row) = rows.row_opt(idx) else {
-            continue;
-        };
-        acc += step;
-        if acc >= valid_count {
-            acc -= valid_count;
-        } else if visit(idx, row) {
-            return false;
-        }
-    }
-    true
 }
 
 /// Collect a block-wide `coprime_stride` sample of valid rows from `rows` up to `budget` bytes
@@ -907,34 +657,37 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
         };
     }
 
-    let avg_len = exact_total_raw
-        .div_ceil(valid_count)
-        .clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    let mean_len = exact_total_raw.div_ceil(valid_count);
+    let avg_len = mean_len.clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
     let target_rows = budget.div_ceil(avg_len).clamp(1, valid_count);
+    let plan = RowTilePlan::for_budget(mean_len, budget);
     let mut out = Vec::with_capacity(target_rows.min(16_384) + 16);
-    let mut long_rows: Vec<(&'a [u8], u32)> = Vec::new();
+    let mut tiler = LongRowTiler::<()>::default();
     let mut bytes = 0usize;
     let mut visited_valid = 0usize;
     let mut visited_nonempty = 0usize;
     let mut visited_empty = 0usize;
     let mut pushed_empty = 0usize;
-    let visited_all_valid = visit_strided_valid_rows(rows, valid_count, target_rows, |idx, row| {
-        visited_valid += 1;
-        if row.is_empty() {
-            visited_empty += 1;
-            if pushed_empty < ESTIMATE_EMPTY_ROWS_CAP {
-                out.push(row);
-                pushed_empty += 1;
+    let visited_all_valid =
+        visit_strided_rows(rows, valid_count, target_rows, false, |_, idx, row| {
+            visited_valid += 1;
+            if row.is_empty() {
+                visited_empty += 1;
+                if pushed_empty < ESTIMATE_EMPTY_ROWS_CAP {
+                    out.push(row);
+                    pushed_empty += 1;
+                }
+                return visited_empty >= ESTIMATE_EMPTY_VISIT_CAP;
             }
-            return visited_empty >= ESTIMATE_EMPTY_VISIT_CAP;
-        }
-        visited_nonempty += 1;
-        bytes += push_initial_estimate_row(row, idx, true, &mut out, &mut long_rows);
-        bytes >= budget
-    });
+            visited_nonempty += 1;
+            bytes += tiler.push_row(row, idx, plan, (), |tile, ()| {
+                out.push(tile);
+            });
+            bytes >= budget
+        });
 
-    if bytes < budget && !long_rows.is_empty() {
-        top_up_estimate_long_rows(&long_rows, budget, &mut bytes, &mut out);
+    if bytes < budget && !tiler.is_empty() {
+        bytes += tiler.top_up(budget - bytes, |tile, ()| out.push(tile));
     }
     StridedRowSample {
         rows: out,
@@ -1003,21 +756,21 @@ fn collect_strided_prefix_residuals<'a, R: RowSource<'a>>(
     }
 
     let raw_cap = budget * 4;
-    let avg_len = exact_total_raw
-        .div_ceil(valid_count)
-        .clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    let mean_len = exact_total_raw.div_ceil(valid_count);
+    let avg_len = mean_len.clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
     // Prefix stripping shrinks rows, so aim for 2x target_rows per pass to fill residual budget in
     // one coprime pass.
     let target_rows = (budget * 2).div_ceil(avg_len).clamp(1, valid_count);
+    let plan = RowTilePlan::for_budget(mean_len, budget);
     let mut residuals = Vec::with_capacity(target_rows.min(16_384) + 16);
-    let mut long_res: Vec<(&'a [u8], u32)> = Vec::new();
+    let mut tiler = LongRowTiler::<()>::default();
     let mut raw_bytes = 0usize;
     let mut res_bytes = 0usize;
     let mut visited_valid = 0usize;
     let mut visited_nonempty = 0usize;
     let mut visited_empty = 0usize;
     let mut pushed_empty = 0usize;
-    let visited_all = visit_strided_valid_rows(rows, valid_count, target_rows, |idx, row| {
+    let visited_all = visit_strided_rows(rows, valid_count, target_rows, false, |_, idx, row| {
         visited_valid += 1;
         let res = strip(row);
         if res.is_empty() {
@@ -1031,7 +784,9 @@ fn collect_strided_prefix_residuals<'a, R: RowSource<'a>>(
         }
         visited_nonempty += 1;
         let prefix_len = row.len() - res.len();
-        let added = push_initial_estimate_row(res, idx, true, &mut residuals, &mut long_res);
+        let added = tiler.push_row(res, idx, plan, (), |tile, ()| {
+            residuals.push(tile);
+        });
         // Charge the prefix proportionally to the sampled fraction of `res` so long tiled
         // residuals preserve the exact `res_bytes / raw_bytes` ratio.
         raw_bytes += if res.len() == added {
@@ -1043,10 +798,8 @@ fn collect_strided_prefix_residuals<'a, R: RowSource<'a>>(
         res_bytes >= budget || raw_bytes >= raw_cap
     });
 
-    if res_bytes < budget && !long_res.is_empty() {
-        let before = res_bytes;
-        top_up_estimate_long_rows(&long_res, budget, &mut res_bytes, &mut residuals);
-        raw_bytes += res_bytes - before;
+    if res_bytes < budget && !tiler.is_empty() {
+        raw_bytes += tiler.top_up(budget - res_bytes, |tile, ()| residuals.push(tile));
     }
     StridedRowSample {
         rows: residuals,
@@ -1057,101 +810,14 @@ fn collect_strided_prefix_residuals<'a, R: RowSource<'a>>(
     }
 }
 
-/// Track a giant slice (`len > max_row_bytes`) partially tiled during `Stride8Prefix` estimation
-/// so 1-group multi-MiB blocks can top up evenly-strided `512 B` tiles without duplicates.
-struct GiantStride8Slice<'a> {
-    slice: &'a [u8],
-    init_tile: u32,
-    tile_count: u32,
-    step: u32,
-    next_k: u32,
-}
-
-fn push_capped_stride8_slice<'a>(
-    slice: &'a [u8],
-    row_index: usize,
-    max_row_bytes: usize,
-    out: &mut Vec<&'a [u8]>,
-    giants: &mut Vec<GiantStride8Slice<'a>>,
-) -> usize {
-    if slice.len() <= max_row_bytes {
-        out.push(slice);
-        return slice.len();
-    }
-    let tile_count = slice.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-    let tiles_to_take = (max_row_bytes / TRAINING_SAMPLE_CHUNK_BYTES_MAX).clamp(1, tile_count);
-    let init_tile = row_index.wrapping_mul(7) % tile_count;
-    let step = if tile_count <= 1 {
-        1
-    } else {
-        let mut s = coprime_stride((tile_count / tiles_to_take).max(1)) % tile_count;
-        while s == 0 || gcd_usize(s, tile_count) != 1 {
-            s += 1;
-            if s >= tile_count {
-                s = 1;
-            }
-        }
-        s
-    };
-    let mut added = 0usize;
-    for k in 0..tiles_to_take {
-        let tile_idx = (init_tile + k * step) % tile_count;
-        let start = tile_idx * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-        let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(slice.len());
-        out.push(&slice[start..end]);
-        added += end - start;
-    }
-    if tiles_to_take < tile_count {
-        giants.push(GiantStride8Slice {
-            slice,
-            init_tile: narrow(init_tile),
-            tile_count: narrow(tile_count),
-            step: narrow(step),
-            next_k: narrow(tiles_to_take),
-        });
-    }
-    added
-}
-
-fn top_up_giant_stride8_slices<'a>(
-    giants: &mut [GiantStride8Slice<'a>],
-    target_bytes: usize,
-    bytes: &mut usize,
-    out: &mut Vec<&'a [u8]>,
-) {
-    while *bytes < target_bytes {
-        let mut added_any = false;
-        for giant in giants.iter_mut() {
-            if giant.next_k >= giant.tile_count {
-                continue;
-            }
-            let tile_idx = ((giant.init_tile as usize)
-                + (giant.next_k as usize) * (giant.step as usize))
-                % (giant.tile_count as usize);
-            giant.next_k += 1;
-            let start = tile_idx * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-            let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(giant.slice.len());
-            out.push(&giant.slice[start..end]);
-            *bytes += end - start;
-            added_any = true;
-            if *bytes >= target_bytes {
-                break;
-            }
-        }
-        if !added_any {
-            break;
-        }
-    }
-}
-
 /// Incremental builder for block-wide strided `Stride8Prefix` estimation with giant-row tiling.
 struct Stride8SampleBuilder<'a> {
     anchors: Vec<&'a [u8]>,
     anchor_lens: Vec<u32>,
     prefix_lens: Vec<u32>,
     residuals: Vec<&'a [u8]>,
-    giant_anchors: Vec<GiantStride8Slice<'a>>,
-    giant_residuals: Vec<GiantStride8Slice<'a>>,
+    giant_anchors: LongRowTiler<'a>,
+    giant_residuals: LongRowTiler<'a>,
     true_visited_raw: u64,
     true_anchor_bytes: u64,
     true_res_bytes: u64,
@@ -1171,8 +837,8 @@ impl<'a> Stride8SampleBuilder<'a> {
             anchor_lens: Vec::with_capacity(cap.div_ceil(STRIDE8_ROWS)),
             prefix_lens: Vec::with_capacity(cap),
             residuals: Vec::with_capacity(cap),
-            giant_anchors: Vec::new(),
-            giant_residuals: Vec::new(),
+            giant_anchors: LongRowTiler::default(),
+            giant_residuals: LongRowTiler::default(),
             true_visited_raw: 0,
             true_anchor_bytes: 0,
             true_res_bytes: 0,
@@ -1187,7 +853,7 @@ impl<'a> Stride8SampleBuilder<'a> {
     }
 
     fn push_group<R: RowSource<'a>>(&mut self, rows: &R, start: usize, end: usize) {
-        let max_row_bytes = self.max_row_bytes as usize;
+        let max_group_bytes = self.max_row_bytes as usize;
         let mut group_rows: [Option<&'a [u8]>; STRIDE8_ROWS] = [None; STRIDE8_ROWS];
         let group_len = end - start;
         let mut anchor_slot: Option<(usize, &'a [u8])> = None;
@@ -1207,49 +873,51 @@ impl<'a> Stride8SampleBuilder<'a> {
             Some((i, row)) => (Some(i), row),
             None => (None, &b""[..]),
         };
+        let (group_prefix_lens, group_res, big_slices) =
+            split_stride8_group_residuals(&group_rows[..group_len], anchor_idx, anchor);
+        // Divide the per-group byte cap across only the long slices in this group so a single
+        // bimodal blob keeps up to `max_group_bytes` (no 8x penalty), while an all-giant group
+        // still caps total sampled bytes to `max_group_bytes`.
+        let slice_cap = if group_raw <= max_group_bytes {
+            max_group_bytes
+        } else {
+            (max_group_bytes / big_slices.max(1)).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX)
+        };
+
         self.anchor_lens.push(narrow(anchor.len()));
         self.true_anchor_bytes += anchor.len() as u64;
-        let added_anchor = push_capped_stride8_slice(
-            anchor,
-            start,
-            max_row_bytes,
-            &mut self.anchors,
-            &mut self.giant_anchors,
-        );
+        let anchors_out = &mut self.anchors;
+        let added_anchor =
+            self.giant_anchors
+                .push_capped(anchor, start, slice_cap, (), |tile, ()| {
+                    anchors_out.push(tile);
+                });
         self.sampled_anchor_bytes += added_anchor as u64;
 
-        let anchor_prefix_len = anchor.len().min(usize::from(u16::MAX));
-        let anchor_cap = &anchor[..anchor_prefix_len];
         let mut group_sampled_raw = added_anchor;
-        for (i, slot) in group_rows.iter().enumerate().take(group_len) {
-            let Some(row) = *slot else {
+        for i in 0..group_len {
+            if group_rows[i].is_none() {
                 self.prefix_lens.push(0);
                 continue;
-            };
-            let prefix_len = if anchor_idx == Some(i) {
-                anchor_prefix_len
-            } else {
-                let row_cap = &row[..row.len().min(usize::from(u16::MAX))];
-                lcp_len(anchor_cap, row_cap)
-            };
+            }
+            let prefix_len = group_prefix_lens[i];
             self.prefix_lens.push(narrow(prefix_len));
-            let res = &row[prefix_len..];
+            let res = group_res[i];
             self.true_res_bytes += res.len() as u64;
             if !res.is_empty() {
                 self.visited_nonempty_residuals += 1;
-                let added_res = push_capped_stride8_slice(
-                    res,
-                    start + i,
-                    max_row_bytes,
-                    &mut self.residuals,
-                    &mut self.giant_residuals,
-                );
+                let residuals_out = &mut self.residuals;
+                let added_res =
+                    self.giant_residuals
+                        .push_capped(res, start + i, slice_cap, (), |tile, ()| {
+                            residuals_out.push(tile);
+                        });
                 self.sampled_res_bytes += added_res as u64;
                 group_sampled_raw += added_res;
             } else if self.residuals.len() < ESTIMATE_EMPTY_ROWS_CAP {
                 self.residuals.push(res);
             }
-            group_sampled_raw += prefix_len.min(max_row_bytes);
+            group_sampled_raw += prefix_len.min(slice_cap);
         }
         self.sampled_effective_raw += group_sampled_raw as u64;
         if group_raw == 0 {
@@ -1282,22 +950,22 @@ impl<'a> Stride8SampleBuilder<'a> {
         } else {
             sampled_anchor
         };
-        if !self.giant_anchors.is_empty() {
-            top_up_giant_stride8_slices(
-                &mut self.giant_anchors,
-                anchor_budget,
-                &mut sampled_anchor,
-                &mut self.anchors,
-            );
+        if !self.giant_anchors.is_empty() && sampled_anchor < anchor_budget {
+            let anchors_out = &mut self.anchors;
+            sampled_anchor +=
+                self.giant_anchors
+                    .top_up(anchor_budget - sampled_anchor, |tile, ()| {
+                        anchors_out.push(tile);
+                    });
         }
         let res_budget = target_raw.saturating_sub(sampled_anchor);
         if !self.giant_residuals.is_empty() && sampled_res < res_budget {
-            top_up_giant_stride8_slices(
-                &mut self.giant_residuals,
-                res_budget,
-                &mut sampled_res,
-                &mut self.residuals,
-            );
+            let residuals_out = &mut self.residuals;
+            sampled_res += self
+                .giant_residuals
+                .top_up(res_budget - sampled_res, |tile, ()| {
+                    residuals_out.push(tile);
+                });
         }
         self.sampled_anchor_bytes = sampled_anchor as u64;
         self.sampled_res_bytes = sampled_res as u64;
@@ -1339,6 +1007,36 @@ impl<'a> Stride8SampleBuilder<'a> {
             is_full,
         }
     }
+}
+
+fn split_stride8_group_residuals<'a>(
+    group_rows: &[Option<&'a [u8]>],
+    anchor_idx: Option<usize>,
+    anchor: &'a [u8],
+) -> ([usize; STRIDE8_ROWS], [&'a [u8]; STRIDE8_ROWS], usize) {
+    let anchor_prefix_len = anchor.len().min(usize::from(u16::MAX));
+    let anchor_cap = &anchor[..anchor_prefix_len];
+    let mut prefix_lens = [0usize; STRIDE8_ROWS];
+    let mut residuals: [&'a [u8]; STRIDE8_ROWS] = [&b""[..]; STRIDE8_ROWS];
+    let mut big_slices = usize::from(anchor.len() > TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    for (i, slot) in group_rows.iter().enumerate() {
+        let Some(row) = *slot else {
+            continue;
+        };
+        let prefix_len = if anchor_idx == Some(i) {
+            anchor_prefix_len
+        } else {
+            let row_cap = &row[..row.len().min(usize::from(u16::MAX))];
+            lcp_len(anchor_cap, row_cap)
+        };
+        prefix_lens[i] = prefix_len;
+        let res = &row[prefix_len..];
+        residuals[i] = res;
+        if res.len() > TRAINING_SAMPLE_CHUNK_BYTES_MAX {
+            big_slices += 1;
+        }
+    }
+    (prefix_lens, residuals, big_slices)
 }
 
 fn collect_stride8_sample_full<'a, R: RowSource<'a>>(
@@ -1403,48 +1101,32 @@ fn collect_strided_stride8_sample<'a, R: RowSource<'a>>(
     }
 
     // Stride8 strips shared prefixes, so target ~1.5x raw budget to give residuals+anchors full
-    // training volume, capping each row's sampled tiles so >= 8 groups fit in `target_raw`.
+    // training volume, capping each group's sampled tiles so >= 8 groups fit in `target_raw`.
     let target_raw = budget + budget / 2;
     let raw_cap = target_raw * 4;
-    let max_row_bytes = (target_raw / (8 * STRIDE8_ROWS)).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    let max_group_bytes = (target_raw / 8).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX * STRIDE8_ROWS);
     let avg_group_bytes = exact_total_raw
         .div_ceil(total_groups)
-        .clamp(1, max_row_bytes * STRIDE8_ROWS);
+        .clamp(1, max_group_bytes);
     let target_groups = target_raw.div_ceil(avg_group_bytes).clamp(1, total_groups);
-    let stride = if total_groups <= target_groups {
-        1
-    } else {
-        coprime_stride((total_groups / target_groups).max(1))
-    };
-    let phase_step = (stride / 2).max(1);
     let bitmap = rows.validity_bitmap();
     let cap = (target_groups * STRIDE8_ROWS).min(32_768) + STRIDE8_ROWS;
     let empty_groups_cap = ESTIMATE_EMPTY_VISIT_CAP / STRIDE8_ROWS;
-    let mut builder = Stride8SampleBuilder::new(cap, max_row_bytes);
-    let mut visited_all = true;
+    let mut builder = Stride8SampleBuilder::new(cap, max_group_bytes);
 
-    'passes: for pass in 0..stride {
-        let phase = (pass * phase_step) % stride;
-        let mut g = phase;
-        while g < total_groups {
-            // Skip all-null 8-row groups in O(1) when sparse NULLs are present.
-            if let Some(bm) = bitmap
-                && valid_count * 2 < row_count
-                && bm.get(g).copied().unwrap_or(0) == 0
-            {
-                g += stride;
-                continue;
-            }
-            let start = g * STRIDE8_ROWS;
-            let end = (start + STRIDE8_ROWS).min(row_count);
-            builder.push_group(rows, start, end);
-            if builder.budget_reached(target_raw, raw_cap, empty_groups_cap) {
-                visited_all = false;
-                break 'passes;
-            }
-            g += stride;
+    let visited_all = for_each_coprime_phase(total_groups, target_groups, |_, g| {
+        // Skip all-null 8-row groups in O(1) when sparse NULLs are present.
+        if let Some(bm) = bitmap
+            && valid_count * 2 < row_count
+            && bm.get(g).copied().unwrap_or(0) == 0
+        {
+            return false;
         }
-    }
+        let start = g * STRIDE8_ROWS;
+        let end = (start + STRIDE8_ROWS).min(row_count);
+        builder.push_group(rows, start, end);
+        builder.budget_reached(target_raw, raw_cap, empty_groups_cap)
+    });
 
     builder.top_up_giants(target_raw);
     builder.finish(exact_total_raw, visited_all)
@@ -1756,8 +1438,8 @@ const CHUNKS_MAX: usize = 128;
 /// Row-count threshold below which small blocks inspect every row (exact when `<= SAMPLE_BYTES_MAX`,
 /// byte-capped tiled otherwise).
 const EXACT_SMALL_BLOCK_ROWS_MAX: usize = 512;
-/// Per-row byte cap for byte-mask scanning and tiled long-row inspection (`512 B`).
-const TILE_BYTES: usize = 512;
+/// Per-row byte cap for byte-mask scanning and tiled long-row inspection (shared with training tile size).
+const TILE_BYTES: usize = TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 /// Row length above which `Inspect` hashes/compares `(len, head, mid, tail)` instead of scanning
 /// the full payload (e.g. `10 MiB` blobs).
 const LONG_ROW_HASH_THRESHOLD: usize = 1024;
@@ -3877,11 +3559,11 @@ mod tests {
             buf.compressed_bytes()
         );
 
-        // Direct contract check on `visit_strided_valid_rows`: returns `true` iff every valid row
+        // Direct contract check on `visit_strided_rows`: returns `true` iff every valid row
         // was visited without early stop, and `false` on early stop.
         let src = SliceRows::new(&refs[..1000], Some(&validity[..125])).expect("rows");
         let mut visited = 0usize;
-        let all = visit_strided_valid_rows(&src, 1000, 16, |_, _| {
+        let all = visit_strided_rows(&src, 1000, 16, false, |_, _, _| {
             visited += 1;
             false
         });
@@ -3893,13 +3575,13 @@ mod tests {
         }
         let sparse_src = SliceRows::new(&refs[..1000], Some(&sparse_val)).expect("rows");
         let mut seen_all = [false; 100];
-        let visited_all = visit_strided_valid_rows(&sparse_src, 100, 4, |idx, _| {
+        let visited_all = visit_strided_rows(&sparse_src, 100, 4, false, |_, idx, _| {
             seen_all[idx] = true;
             false
         });
         assert!(visited_all && seen_all.iter().all(|&v| v));
         let mut stopped = 0usize;
-        let early = visit_strided_valid_rows(&sparse_src, 100, 4, |_, _| {
+        let early = visit_strided_rows(&sparse_src, 100, 4, false, |_, _, _| {
             stopped += 1;
             stopped >= 3
         });
@@ -4299,6 +3981,86 @@ mod tests {
             unique_bytes_est <= sample.estimated_total_raw_bytes(),
             "unique_bytes_estimate ({unique_bytes_est}) exceeded exact total raw ({})",
             sample.estimated_total_raw_bytes()
+        );
+    }
+
+    #[test]
+    fn bimodal_short_and_long_rows_preserve_byte_proportional_estimate_and_training() {
+        use crate::{EncodeInput, FrseEncoder};
+
+        let row_count = 10_000usize;
+        let blob_count = 100usize;
+        let short_owned: Vec<Vec<u8>> = (0..row_count)
+            .map(|i| format!("k_{i:06}").into_bytes())
+            .collect();
+        fn mix<'a>(short: &'a [Vec<u8>], blobs: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
+            short
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    if i % 100 == 0 {
+                        blobs[i / 100].as_slice()
+                    } else {
+                        s.as_slice()
+                    }
+                })
+                .collect()
+        }
+
+        // 1. 99% short 8 B ASCII + 1% 128 KiB random blobs: estimate stays within 10% of Raw.
+        let rand_blobs: Vec<Vec<u8>> = (0..blob_count)
+            .map(|i| {
+                make_pseudo_random_bytes(128 * 1024, (i as u64 + 11).wrapping_mul(GOLDEN_RATIO_64))
+            })
+            .collect();
+        let rand_refs = mix(&short_owned, &rand_blobs);
+        let mut enc = FrseEncoder::new();
+        let rand_est = enc.estimate(EncodeInput::slices(&rand_refs)).expect("est");
+        let rand_actual = enc
+            .encode(EncodeInput::slices(&rand_refs))
+            .expect("enc")
+            .compressed_bytes() as u64;
+        assert!(
+            rand_est.estimated_bytes().abs_diff(rand_actual) * 10 <= rand_actual,
+            "bimodal random estimate {} B drifted >10% from actual {} B",
+            rand_est.estimated_bytes(),
+            rand_actual
+        );
+
+        // 2. 99% short 8 B ASCII + 1% 64 KiB structured JSON blobs: symbol training devotes the
+        //    bulk of its budget to JSON (>3x compression) and estimate stays within 20%.
+        let json_blobs: Vec<Vec<u8>> = (0..blob_count)
+            .map(|i| {
+                let mut doc = format!("{{\"record_id\":{i:04},\"events\":[");
+                for j in 0.. {
+                    if doc.len() >= 64 * 1024 {
+                        break;
+                    }
+                    doc.push_str(&format!(
+                        "{{\"service\":\"checkout-api\",\"region\":\"us-east-1\",\"seq\":{}}},",
+                        i * 1000 + j
+                    ));
+                }
+                doc.push_str("{\"end\":true}]}");
+                doc.into_bytes()
+            })
+            .collect();
+        let json_refs = mix(&short_owned, &json_blobs);
+        let json_raw: usize = json_refs.iter().map(|r| r.len()).sum();
+        let json_est = enc.estimate(EncodeInput::slices(&json_refs)).expect("est");
+        let json_actual = enc
+            .encode(EncodeInput::slices(&json_refs))
+            .expect("enc")
+            .compressed_bytes() as u64;
+        assert!(
+            json_actual * 3 < json_raw as u64,
+            "got {json_actual} / {json_raw}"
+        );
+        assert!(
+            json_est.estimated_bytes().abs_diff(json_actual) * 5 <= json_actual,
+            "bimodal JSON estimate {} B drifted >20% from actual {} B",
+            json_est.estimated_bytes(),
+            json_actual
         );
     }
 }

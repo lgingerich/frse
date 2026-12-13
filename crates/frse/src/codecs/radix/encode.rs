@@ -71,8 +71,8 @@ pub(crate) const NIBBLE16_ENTROPY_BPC_MIN: f64 = 3.70;
 pub(crate) const RADIX64_ENTROPY_BIGRAMS_MIN: u32 = 2_048;
 /// Minimum uncorrected Shannon bigram entropy (bits/char) for `Radix64`.
 pub(crate) const RADIX64_ENTROPY_BPC_MIN: f64 = 4.75;
-/// Per-row byte cap for `RadixSample` byte-mask and entropy scanning (`TILE_BYTES`).
-const RADIX_SAMPLE_ROW_BYTES_MAX: usize = 512;
+/// Per-row byte cap for `RadixSample` byte-mask and entropy scanning (shared with training tile size).
+const RADIX_SAMPLE_ROW_BYTES_MAX: usize = crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 /// Total scanned payload byte cap for `RadixSample::from_source` (`128 KiB`).
 const RADIX_SAMPLE_BYTES_MAX: usize = 128 * 1024;
 /// Target row count for `RadixSample::from_source`.

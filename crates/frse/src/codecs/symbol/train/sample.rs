@@ -1,16 +1,19 @@
 //! Single-pass byte scanning and unbiased strided/tiled sampling for symbol dictionary training.
 
 use super::super::SYMBOLS_MAX;
-use super::golden_coprime_step;
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::util::bytes::coprime_stride;
 use crate::util::input::RowSource;
+use crate::util::sample::{
+    LongRowTiler, MIN_LONG_ROWS_PER_BUDGET, RowTilePlan, for_each_coprime_phase,
+    golden_coprime_step, visit_strided_rows,
+};
 use crate::util::{narrow, u64_to_usize};
 
 /// Minimum non-empty rows required for strictly row-disjoint train/validation splitting.
 /// Below this count (e.g. a few multi-kilobyte blobs), we fall back to tile-disjoint splitting so
 /// validation still receives slices.
-pub(super) const ROW_DISJOINT_MIN_ROWS: usize = 8;
+pub(super) const ROW_DISJOINT_MIN_ROWS: usize = MIN_LONG_ROWS_PER_BUDGET;
 
 /// What one pass over the training input (`rows` + `extra`) found.
 #[derive(Clone, Copy)]
@@ -181,8 +184,8 @@ impl<'a> TrainingSplit<'a> {
         let split_at = self.extra_train_start as usize;
         let rows_part = &self.train[..split_at];
         let extra_part = &self.train[split_at..];
-        let rows_bytes: usize = rows_part.iter().map(|s| s.len()).sum();
-        let extra_bytes: usize = extra_part.iter().map(|s| s.len()).sum();
+        let extra_bytes = self.extra_train_bytes as usize;
+        let rows_bytes = (self.train_bytes - self.extra_train_bytes) as usize;
         let (rows_budget, extra_budget) =
             proportional_split(budget, rows_bytes as u64, extra_bytes as u64);
 
@@ -293,68 +296,22 @@ fn sub_stride_slices<'a>(
     }
     let avg_len = (src_bytes / src.len()).max(1);
     let target_items = budget.div_ceil(avg_len).max(1);
-    let stride = if src.len() <= target_items {
-        1
-    } else {
-        coprime_stride(src.len() / target_items)
-    };
-    let phase_step = (stride / 2).max(1);
     let mut taken = 0usize;
-    for pass in 0..stride {
-        let phase = (pass * phase_step) % stride;
-        let mut idx = phase;
-        while idx < src.len() {
-            let slice = src[idx];
-            out.push(slice);
-            taken += slice.len();
-            if taken >= budget {
-                return taken;
-            }
-            idx += stride;
-        }
-    }
+    for_each_coprime_phase(src.len(), target_items, |_, idx| {
+        let slice = src[idx];
+        out.push(slice);
+        taken += slice.len();
+        taken >= budget
+    });
     taken
 }
 
-#[inline]
-const fn gcd(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-/// Return a stride across `0..tile_count` derived from `coprime_stride(raw_stride)` that is
-/// guaranteed coprime to `tile_count` (so `(init + k * step) % tile_count` visits all
-/// `tile_count` tiles without repetition).
-#[inline]
-fn tile_coprime_step(tile_count: usize, raw_stride: usize) -> usize {
-    assert!(tile_count >= 2, "multi-tile rows have at least 2 tiles");
-    let mut step = coprime_stride(raw_stride) % tile_count;
-    while step == 0 || gcd(step, tile_count) != 1 {
-        step += 1;
-        if step >= tile_count {
-            step = 1;
-        }
-    }
-    step
-}
-
-#[inline]
-fn row_tile(row: &[u8], tile_index: usize) -> &[u8] {
-    let start = tile_index * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-    let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(row.len());
-    &row[start..end]
-}
-
 /// Accumulator building the disjoint train/validation split while tracking long rows for
-/// evenly-strided round-robin top-up.
+/// byte-proportional initial tiling and duplicate-free round-robin top-up.
 struct SampleCollector<'a> {
     split: TrainingSplit<'a>,
-    /// Rows longer than one tile: `(row, init_tile, to_val)`.
-    long_rows: Vec<(&'a [u8], u32, bool)>,
+    /// Long rows (`> 512 B`) remembered with their row-disjoint `to_val` assignment.
+    tiler: LongRowTiler<'a, bool>,
     /// Rows (when `row_disjoint`) or tiles (when `!row_disjoint`) taken so far.
     taken: u32,
     /// Send every `val_stride`-th row/tile to `validation` (`0` disables validation splitting).
@@ -381,7 +338,7 @@ impl<'a> SampleCollector<'a> {
                 extra_val_start: 0,
                 extra_val_bytes: 0,
             },
-            long_rows: Vec::new(),
+            tiler: LongRowTiler::default(),
             taken: 0,
             val_stride: narrow(val_stride),
             row_disjoint,
@@ -394,30 +351,34 @@ impl<'a> SampleCollector<'a> {
     }
 
     #[inline]
-    fn is_validation_tile(&self, tile_index: usize) -> bool {
-        let stride = self.val_stride as usize;
+    fn is_validation_tile(val_stride: u32, tile_index: usize) -> bool {
+        let stride = val_stride as usize;
         stride > 0 && (tile_index % stride == stride - 1)
     }
 
-    /// Record one row's initial bounded (`<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`) tile into `split`,
-    /// remembering long rows (and their train/validation assignment) for evenly-strided top-up.
+    /// Record one row's initial byte-proportional tile(s) into `split`, remembering remaining
+    /// tiles of long rows (and their train/validation assignment) for evenly-strided top-up.
     #[inline]
-    fn take_initial_row_tile(&mut self, row: &'a [u8]) {
-        let current_taken = self.taken as usize;
-        self.taken += 1;
-        let to_val = self.is_validation_tile(current_taken);
-        if row.len() <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
-            self.split.push_slice(row, to_val);
-            return;
-        }
-        let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-        let init_tile = if tile_count <= 1 {
-            0
+    fn take_initial_row_tile(&mut self, row: &'a [u8], plan: RowTilePlan) {
+        let val_stride = self.val_stride;
+        let row_disjoint = self.row_disjoint;
+        let split = &mut self.split;
+        let taken = &mut self.taken;
+        let seed = *taken as usize;
+        if row_disjoint {
+            *taken += 1;
+            let row_to_val = Self::is_validation_tile(val_stride, seed);
+            self.tiler
+                .push_row(row, seed, plan, row_to_val, |tile, to_val| {
+                    split.push_slice(tile, to_val);
+                });
         } else {
-            current_taken.wrapping_mul(7) % tile_count
-        };
-        self.long_rows.push((row, narrow(init_tile), to_val));
-        self.split.push_slice(row_tile(row, init_tile), to_val);
+            self.tiler.push_row(row, seed, plan, false, |tile, _| {
+                let to_val = Self::is_validation_tile(val_stride, *taken as usize);
+                *taken += 1;
+                split.push_slice(tile, to_val);
+            });
+        }
     }
 
     /// Top up long rows up to `target_budget` by stepping each long row with a stride coprime to
@@ -425,71 +386,24 @@ impl<'a> SampleCollector<'a> {
     /// sampled end-to-end with zero tile repeats.
     fn top_up_long_row_tiles(&mut self, target_budget: usize) {
         let bytes_needed = target_budget.saturating_sub(self.split.total_bytes());
-        if bytes_needed == 0 || self.long_rows.is_empty() {
+        if bytes_needed == 0 || self.tiler.is_empty() {
             return;
         }
-        let total_tiles_needed = bytes_needed
-            .div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX)
-            .max(1);
-        let tiles_per_row = total_tiles_needed.div_ceil(self.long_rows.len()).max(1);
-        let steps: Vec<(usize, usize)> = self
-            .long_rows
-            .iter()
-            .map(|&(row, _, _)| {
-                let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-                let step = if tile_count <= 1 {
-                    1
-                } else {
-                    tile_coprime_step(tile_count, (tile_count / tiles_per_row).max(1))
-                };
-                (tile_count, step)
-            })
-            .collect();
-
-        let mut offset_step = 1usize;
-        while self.split.total_bytes() < target_budget {
-            let mut added_any = false;
-            for (&(row, init_tile, row_to_val), &(tile_count, step)) in
-                self.long_rows.iter().zip(&steps)
-            {
-                if offset_step >= tile_count {
-                    continue;
-                }
-                let tile_index = (init_tile as usize + offset_step * step) % tile_count;
-                let to_val = if self.row_disjoint {
-                    row_to_val
-                } else {
-                    let tile_to_val = self.is_validation_tile(self.taken as usize);
-                    self.taken += 1;
-                    tile_to_val
-                };
-                self.split.push_slice(row_tile(row, tile_index), to_val);
-                added_any = true;
-                if self.split.total_bytes() >= target_budget {
-                    break;
-                }
-            }
-            if !added_any {
-                break;
-            }
-            offset_step += 1;
-        }
+        let val_stride = self.val_stride;
+        let row_disjoint = self.row_disjoint;
+        let split = &mut self.split;
+        let taken = &mut self.taken;
+        self.tiler.top_up(bytes_needed, |tile, row_to_val| {
+            let to_val = if row_disjoint {
+                row_to_val
+            } else {
+                let tile_to_val = Self::is_validation_tile(val_stride, *taken as usize);
+                *taken += 1;
+                tile_to_val
+            };
+            split.push_slice(tile, to_val);
+        });
     }
-}
-
-/// Which rows `sample_source_into` steps through.
-#[derive(Debug, Clone, Copy)]
-enum StrideDomain {
-    /// Coprime-strided scan over `0..source.len()`, skipping `None`/empty slots. Used whenever at
-    /// least half the slots are valid non-empty rows (even if `has_nulls()` is true), avoiding an
-    /// `O(N)` full scan on sparse-NULL blocks.
-    AllRows { stride: u32 },
-    /// Deterministic Bresenham pass over valid non-empty rows (used when `< 50%` of slots are
-    /// valid non-empty).
-    ValidNonEmptyRows {
-        valid_nonempty: u32,
-        target_items: u32,
-    },
 }
 
 fn sample_source_into<'a, R: RowSource<'a>>(
@@ -500,145 +414,37 @@ fn sample_source_into<'a, R: RowSource<'a>>(
     hard_capacity: usize,
     collector: &mut SampleCollector<'a>,
 ) {
-    if source_valid_nonempty == 0 || target_budget <= collector.total_bytes() {
-        return;
-    }
-    let remaining_budget = target_budget - collector.total_bytes();
-    let chunk_average =
-        (source_raw / source_valid_nonempty).clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-    let target_items = remaining_budget.div_ceil(chunk_average).max(1);
-    let domain = if source_valid_nonempty * 2 >= source.len() {
-        let stride = if source_valid_nonempty <= target_items {
-            1
-        } else {
-            coprime_stride(source.len() / target_items)
-        };
-        StrideDomain::AllRows {
-            stride: narrow(stride),
-        }
-    } else {
-        StrideDomain::ValidNonEmptyRows {
-            valid_nonempty: narrow(source_valid_nonempty),
-            target_items: narrow(target_items),
-        }
-    };
-    sample_rows_strided(source, domain, target_budget, hard_capacity, collector);
-}
-
-fn sample_rows_strided<'a, R: RowSource<'a>>(
-    rows: &R,
-    domain: StrideDomain,
-    target_budget: usize,
-    hard_capacity: usize,
-    collector: &mut SampleCollector<'a>,
-) {
     assert!(
         target_budget <= hard_capacity,
         "the first pass may overshoot the budget up to hard_capacity"
     );
-    match domain {
-        StrideDomain::AllRows { stride } => {
-            let stride = stride as usize;
-            assert!(stride >= 1, "coprime_stride returns at least 1");
-            // Stepping through disjoint phases `p * (stride / 2) % stride` (guaranteed to visit
-            // all residues since `gcd(2k + 1, k) == 1`) fills the budget evenly without ever
-            // revisiting a row.
-            let phase_step = (stride / 2).max(1);
-            for pass in 0..stride {
-                let phase = (pass * phase_step) % stride;
-                let pass_capacity = if pass == 0 {
-                    hard_capacity
-                } else {
-                    target_budget
-                };
-                let mut row_index = phase;
-                while row_index < rows.len() {
-                    if let Some(row) = rows.row_opt(row_index)
-                        && !row.is_empty()
-                    {
-                        collector.take_initial_row_tile(row);
-                        if collector.total_bytes() >= pass_capacity {
-                            return;
-                        }
-                    }
-                    row_index += stride;
-                }
-                if collector.total_bytes() >= target_budget {
-                    break;
-                }
-            }
-        }
-        StrideDomain::ValidNonEmptyRows {
-            valid_nonempty,
-            target_items,
-        } => {
-            sample_valid_nonempty_rows(
-                rows,
-                valid_nonempty as usize,
-                target_items as usize,
-                target_budget,
-                hard_capacity,
-                collector,
-            );
-        }
+    if source_valid_nonempty == 0 || target_budget <= collector.total_bytes() {
+        return;
     }
-}
-
-/// Sample valid non-empty rows in a single deterministic Bresenham pass (with at most one fallback
-/// pass if skewed row lengths under-fill `target_budget`).
-fn sample_valid_nonempty_rows<'a, R: RowSource<'a>>(
-    rows: &R,
-    valid_nonempty: usize,
-    target_items: usize,
-    target_budget: usize,
-    hard_capacity: usize,
-    collector: &mut SampleCollector<'a>,
-) {
-    assert!(
-        valid_nonempty >= 1,
-        "train_impl returns early when no row has bytes"
-    );
-    let step = target_items.clamp(1, valid_nonempty);
-    let mut acc = valid_nonempty - step;
-    let mut skipped_any = false;
-    for row_index in 0..rows.len() {
-        let Some(row) = rows.row_opt(row_index) else {
-            continue;
-        };
-        if row.is_empty() {
-            continue;
-        }
-        acc += step;
-        if acc >= valid_nonempty {
-            acc -= valid_nonempty;
-            collector.take_initial_row_tile(row);
-            if collector.total_bytes() >= hard_capacity {
-                return;
-            }
-        } else {
-            skipped_any = true;
-        }
-    }
-    if collector.total_bytes() < target_budget && skipped_any {
-        acc = valid_nonempty - step;
-        for row_index in 0..rows.len() {
-            let Some(row) = rows.row_opt(row_index) else {
-                continue;
+    let remaining_budget = target_budget - collector.total_bytes();
+    let mean_len = source_raw / source_valid_nonempty;
+    let chunk_average = mean_len.clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    let target_items = remaining_budget.div_ceil(chunk_average).max(1);
+    let base_plan = RowTilePlan::for_budget(mean_len, remaining_budget);
+    visit_strided_rows(
+        source,
+        source_valid_nonempty,
+        target_items,
+        true,
+        |pass, _, row| {
+            let pass_capacity = if pass == 0 {
+                hard_capacity
+            } else {
+                target_budget
             };
-            if row.is_empty() {
-                continue;
+            if pass > 0 && collector.total_bytes() >= target_budget {
+                return true;
             }
-            acc += step;
-            if acc >= valid_nonempty {
-                acc -= valid_nonempty;
-                continue;
-            }
-            collector.take_initial_row_tile(row);
-            if collector.total_bytes() >= target_budget {
-                return;
-            }
-        }
-    }
+            let remaining_cap = pass_capacity.saturating_sub(collector.total_bytes());
+            collector.take_initial_row_tile(row, base_plan.capped_to_remaining(remaining_cap));
+            collector.total_bytes() >= pass_capacity
+        },
+    );
 }
 
 /// Compute `(validation_budget, val_stride, row_disjoint)` for a training/validation split.
@@ -725,7 +531,7 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: R
         rows_hard_cap,
         &mut collector,
     );
-    if collector.total_bytes() < rows_budget && !collector.long_rows.is_empty() {
+    if collector.total_bytes() < rows_budget && !collector.tiler.is_empty() {
         collector.top_up_long_row_tiles(rows_budget);
     }
 
@@ -734,7 +540,7 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: R
     let rows_train_bytes = collector.split.train_bytes;
     collector.split.extra_val_start = narrow(collector.split.validation.len());
     let rows_val_bytes = collector.split.validation_bytes;
-    collector.long_rows.clear();
+    collector.tiler.clear();
     if extra_budget > 0 {
         let extra_target = (collector.total_bytes() + extra_budget).max(combined_budget);
         sample_source_into(
@@ -745,7 +551,7 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: R
             extra_target + 4096,
             &mut collector,
         );
-        if collector.total_bytes() < extra_target && !collector.long_rows.is_empty() {
+        if collector.total_bytes() < extra_target && !collector.tiler.is_empty() {
             collector.top_up_long_row_tiles(extra_target);
         }
     }
