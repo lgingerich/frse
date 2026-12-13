@@ -152,8 +152,12 @@ pub(crate) enum SymbolProbeMode {
 pub(crate) struct SymbolProbeTargets<'a> {
     /// Residual rows whose per-row token offsets and total payload bytes are measured.
     pub(crate) rows: &'a [&'a [u8]],
-    /// Optional anchor slices concatenated as one contiguous stream for anchor-payload sizing.
+    /// Optional anchor slices encoded independently per slice (matching `encode_rows_uniform`).
     pub(crate) anchor_slices: &'a [&'a [u8]],
+    /// Optional `(active_slots, nonempty_rows)` describing the active-group row slots (including
+    /// NULLs and any capped empty rows) represented by `rows` so `residual_token_offsets` reflects
+    /// the true zero-token density. When `None`, `(rows.len(), scan.rows_valid_nonempty)` is used.
+    pub(crate) active_slot_counts: Option<(usize, usize)>,
     /// Whether payload bytes are measured in-sample or on the disjoint validation holdout.
     pub(crate) mode: SymbolProbeMode,
 }
@@ -163,13 +167,15 @@ pub(crate) struct SymbolProbeTargets<'a> {
 pub(crate) struct SymbolProbeResult {
     /// Exact `SymbolTable::wire_len()` of the trained table.
     pub(crate) table_wire_len: u32,
+    /// True iff the trained table contains at least one multi-byte phrase (`len_max > 1`).
+    pub(crate) has_multi_byte_phrases: bool,
     /// Packed payload byte length of `eval_rows` (`payload_byte_len(total_tokens)`).
     pub(crate) residual_payload_bytes: u64,
     /// Cumulative per-row token offsets over `eval_rows` (`eval_rows.len() + 1` entries, or empty
     /// when `eval_rows` is empty).
     pub(crate) residual_token_offsets: Vec<u32>,
-    /// Packed payload byte length of `eval_anchor_slices` concatenated as one contiguous slice
-    /// (matching `SymbolEncoder::encode`), or `0` when `eval_anchor_slices` is empty.
+    /// Packed payload byte length of `eval_anchor_slices` encoded independently per slice
+    /// (matching `SymbolEncoder::encode_rows_uniform`), or `0` when `eval_anchor_slices` is empty.
     pub(crate) anchor_payload_bytes: u64,
 }
 
@@ -743,101 +749,127 @@ fn measure_single_byte_probe_targets(
         .sum();
     SymbolProbeResult {
         table_wire_len: narrow(table_wire_len),
+        has_multi_byte_phrases: false,
         residual_payload_bytes,
         residual_token_offsets,
         anchor_payload_bytes,
     }
 }
 
-/// Count tokens across `slices` concatenated as one contiguous stream (matching anchor-payload
-/// encoding on the wire).
-fn count_concat_anchor_tokens(
+/// Maximum synthesized length of `residual_token_offsets` when interleaving zero-token entries
+/// (64 full 64-row FoR groups = `16 KiB` `Vec<u32>` cap). Prevents `O(N)` allocations when a few
+/// tiled long rows sit inside millions of empty or NULL rows while preserving exact zero density.
+const INTERLEAVED_TOKEN_OFFSETS_MAX: usize = 64 * 64;
+
+/// Count tokens across `slices`, encoding each slice independently (matching
+/// `SymbolEncoder::encode_rows_uniform` on the wire) with zero intermediate allocation.
+fn count_anchor_slices_tokens(
     index: &PhraseIndex,
     short2: &Short2Scratch,
     slices: &[&[u8]],
     table_bytes: &[u8],
     single: &[u16; 256],
 ) -> usize {
-    if slices.is_empty() {
-        return 0;
-    }
-    if slices.len() == 1 {
-        let slice = slices[0];
-        if slice.is_empty() {
-            return 0;
+    let mut tokens = 0usize;
+    for &slice in slices {
+        if !slice.is_empty() {
+            tokens += count_tokens_with(index, short2, slice, table_bytes, single);
         }
-        return count_tokens_with(index, short2, slice, table_bytes, single);
     }
-    let total_bytes: usize = slices.iter().map(|a| a.len()).sum();
-    if total_bytes == 0 {
-        return 0;
-    }
-    let mut flat = Vec::with_capacity(total_bytes);
-    for &anchor in slices {
-        flat.extend_from_slice(anchor);
-    }
-    count_tokens_with(index, short2, &flat, table_bytes, single)
+    tokens
 }
 
-/// Build cumulative token offsets over strictly unseen `val_rows`, interleaving exact proportional
-/// zero-token entries when `total_rows > nonempty_rows` (e.g. after `PrefixDictionary` or
-/// `Stride8Prefix` strips full prefixes) so `IndexedPackedU32` sees the true `0` minimum and empty
-/// row density.
+/// Build bounded cumulative token offsets from per-row `nonzero_tokens`, interleaving proportional
+/// zero-token entries when `total_slots > nonempty_slots` (for NULL rows and empty residuals) so
+/// `IndexedPackedU32` sees the true `0` minimum and zero-row density without unbounded allocations.
+fn build_interleaved_token_offsets(
+    nonzero_tokens: &[u32],
+    total_slots: usize,
+    nonempty_slots: usize,
+) -> Vec<u32> {
+    let empty_slots = total_slots.saturating_sub(nonempty_slots);
+    if empty_slots == 0 || nonempty_slots == 0 || nonzero_tokens.is_empty() {
+        let mut token_offsets = Vec::with_capacity(nonzero_tokens.len() + 1);
+        let mut acc = 0usize;
+        for &toks in nonzero_tokens {
+            token_offsets.push(narrow(acc));
+            acc += toks as usize;
+        }
+        token_offsets.push(narrow(acc));
+        return token_offsets;
+    }
+
+    let n = nonzero_tokens.len() as u128;
+    let raw_empty =
+        (n * (empty_slots as u128) + (nonempty_slots as u128) / 2) / (nonempty_slots as u128);
+    let raw_out_len = n + raw_empty;
+    let (out_len, keep_nonempty) = if raw_out_len <= INTERLEAVED_TOKEN_OFFSETS_MAX as u128 {
+        (raw_out_len as usize, nonzero_tokens.len())
+    } else {
+        let capped = INTERLEAVED_TOKEN_OFFSETS_MAX;
+        let keep = (((capped as u128) * n + raw_out_len / 2) / raw_out_len)
+            .clamp(1, nonzero_tokens.len().min(capped) as u128) as usize;
+        (capped, keep)
+    };
+
+    // Bresenham interleave of `keep_nonempty` evenly-strided entries from `nonzero_tokens` and
+    // `out_len - keep_nonempty` zero-token entries.
+    let mut token_offsets = Vec::with_capacity(out_len + 1);
+    let mut total = 0usize;
+    let mut acc = 0usize;
+    let mut emitted_nonempty = 0usize;
+    for _ in 0..out_len {
+        token_offsets.push(narrow(total));
+        acc += keep_nonempty;
+        if acc >= out_len && emitted_nonempty < keep_nonempty {
+            acc -= out_len;
+            let src_idx = (emitted_nonempty * nonzero_tokens.len()) / keep_nonempty;
+            total += nonzero_tokens[src_idx] as usize;
+            emitted_nonempty += 1;
+        }
+    }
+    while emitted_nonempty < keep_nonempty {
+        token_offsets.push(narrow(total));
+        let src_idx = (emitted_nonempty * nonzero_tokens.len()) / keep_nonempty;
+        total += nonzero_tokens[src_idx] as usize;
+        emitted_nonempty += 1;
+    }
+    token_offsets.push(narrow(total));
+    token_offsets
+}
+
+/// Build cumulative token offsets over strictly unseen `val_rows` and return `(token_offsets,
+/// exact_val_tokens)`. Exact `val_tokens` always sums all `val_rows` for payload scaling, while
+/// `token_offsets` interleaves proportional zero-token entries bounded to
+/// [`INTERLEAVED_TOKEN_OFFSETS_MAX`].
 fn build_validation_token_offsets(
     bpe: &BpeWorkspace,
     short2: &Short2Scratch,
     table_bytes: &[u8],
     val_rows: &[&[u8]],
-    total_rows: usize,
-    nonempty_rows: usize,
+    total_slots: usize,
+    nonempty_slots: usize,
 ) -> (Vec<u32>, usize) {
-    let empty_rows = total_rows.saturating_sub(nonempty_rows);
-    let val_empty = if empty_rows == 0 || nonempty_rows == 0 {
-        0
-    } else {
-        (val_rows.len() * empty_rows + nonempty_rows / 2) / nonempty_rows
-    };
-    let out_len = val_rows.len() + val_empty;
-    let mut token_offsets = Vec::with_capacity(out_len + 1);
-    let mut total_tokens = 0usize;
-    if val_empty == 0 {
+    let empty_slots = total_slots.saturating_sub(nonempty_slots);
+    if empty_slots == 0 || nonempty_slots == 0 {
+        let mut token_offsets = Vec::with_capacity(val_rows.len() + 1);
+        let mut total_tokens = 0usize;
         for &row in val_rows {
             token_offsets.push(narrow(total_tokens));
             total_tokens +=
                 count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
         }
-    } else {
-        // Bresenham interleave of `val_rows.len()` non-empty entries and `val_empty` zero entries.
-        let mut acc = 0usize;
-        let mut val_idx = 0usize;
-        for _ in 0..out_len {
-            token_offsets.push(narrow(total_tokens));
-            acc += val_rows.len();
-            if acc >= out_len && val_idx < val_rows.len() {
-                acc -= out_len;
-                total_tokens += count_tokens_with(
-                    &bpe.index,
-                    short2,
-                    val_rows[val_idx],
-                    table_bytes,
-                    &bpe.loaded_single,
-                );
-                val_idx += 1;
-            }
-        }
-        while val_idx < val_rows.len() {
-            token_offsets.push(narrow(total_tokens));
-            total_tokens += count_tokens_with(
-                &bpe.index,
-                short2,
-                val_rows[val_idx],
-                table_bytes,
-                &bpe.loaded_single,
-            );
-            val_idx += 1;
-        }
+        token_offsets.push(narrow(total_tokens));
+        return (token_offsets, total_tokens);
     }
-    token_offsets.push(narrow(total_tokens));
+    let mut row_tokens = Vec::with_capacity(val_rows.len());
+    let mut total_tokens = 0usize;
+    for &row in val_rows {
+        let toks = count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+        total_tokens += toks;
+        row_tokens.push(narrow(toks));
+    }
+    let token_offsets = build_interleaved_token_offsets(&row_tokens, total_slots, nonempty_slots);
     (token_offsets, total_tokens)
 }
 
@@ -863,6 +895,10 @@ fn measure_probe_residuals(
     }
     let table_bytes = &bpe.candidate_table(winner).bytes;
     let width = winner.width();
+    let scanned_nonempty = u64_to_usize(scan.rows_valid_nonempty);
+    let (total_slots, nonempty_slots) = targets
+        .active_slot_counts
+        .unwrap_or((targets.rows.len(), scanned_nonempty));
     if matches!(targets.mode, SymbolProbeMode::OutOfSample { .. })
         && let Some(s) = split
     {
@@ -877,8 +913,8 @@ fn measure_probe_residuals(
                 short2,
                 table_bytes,
                 val_rows,
-                targets.rows.len(),
-                u64_to_usize(scan.rows_valid_nonempty),
+                total_slots,
+                nonempty_slots,
             );
             let val_payload = symbol_payload_bytes(width, val_tokens);
             let scaled_payload = f64_to_usize(
@@ -886,6 +922,23 @@ fn measure_probe_residuals(
             ) as u64;
             return (token_offsets, scaled_payload);
         }
+    }
+    let needs_zero_interleave =
+        total_slots > targets.rows.len() || nonempty_slots != scanned_nonempty;
+    if needs_zero_interleave {
+        let mut nonzero_tokens = Vec::with_capacity(scanned_nonempty);
+        let mut total_tokens = 0usize;
+        for &row in targets.rows {
+            if !row.is_empty() {
+                let toks =
+                    count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+                total_tokens += toks;
+                nonzero_tokens.push(narrow(toks));
+            }
+        }
+        let token_offsets =
+            build_interleaved_token_offsets(&nonzero_tokens, total_slots, nonempty_slots);
+        return (token_offsets, symbol_payload_bytes(width, total_tokens));
     }
     let mut token_offsets = Vec::with_capacity(targets.rows.len() + 1);
     let mut total_tokens = 0usize;
@@ -923,7 +976,7 @@ fn measure_probe_anchors(
             (s.validation_extra(), scan.extra_raw)
         };
         if val_bytes > 0 && raw_bytes > 0 {
-            let anc_tokens = count_concat_anchor_tokens(
+            let anc_tokens = count_anchor_slices_tokens(
                 &bpe.index,
                 short2,
                 val_anc,
@@ -936,7 +989,7 @@ fn measure_probe_anchors(
             ) as u64;
         }
     }
-    let anc_tokens = count_concat_anchor_tokens(
+    let anc_tokens = count_anchor_slices_tokens(
         &bpe.index,
         short2,
         targets.anchor_slices,
@@ -963,12 +1016,15 @@ fn measure_probe_targets(
         return measure_single_byte_probe_targets(bpe.u8_stash.wire_len(), targets);
     }
     bpe.ensure_loaded(winner, short2);
-    let table_wire_len = bpe.candidate_table(winner).wire_len();
+    let candidate = bpe.candidate_table(winner);
+    let table_wire_len = candidate.wire_len();
+    let has_multi_byte_phrases = !candidate.all_single_byte();
     let (residual_token_offsets, residual_payload_bytes) =
         measure_probe_residuals(bpe, short2, winner, targets, scan, split);
     let anchor_payload_bytes = measure_probe_anchors(bpe, short2, winner, targets, scan, split);
     SymbolProbeResult {
         table_wire_len: narrow(table_wire_len),
+        has_multi_byte_phrases,
         residual_payload_bytes,
         residual_token_offsets,
         anchor_payload_bytes,
@@ -1159,11 +1215,11 @@ mod tests {
         let mut scratch = EncodeScratch::default();
         let (tbl, enc) =
             SymbolTable::train_scaled_with_extra(&rows, &extra, target, &cfg, &mut scratch);
-        let (mut ref_off, mut ref_pay, mut ref_anc) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ref_off, mut ref_pay, mut ref_anc_off, mut ref_anc) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         enc.encode_rows_uniform(&rows, scratch.short2_mut(), &mut ref_off, &mut ref_pay);
-        let flat: Vec<u8> = extra.iter().flat_map(|s| s.iter().copied()).collect();
-        if !flat.is_empty() {
-            enc.encode(&flat, scratch.short2_mut(), &mut ref_anc);
+        if !extra.is_empty() {
+            enc.encode_rows_uniform(&extra, scratch.short2_mut(), &mut ref_anc_off, &mut ref_anc);
         }
         let p = SymbolTable::probe_wire_sizes(
             &rows,
@@ -1173,6 +1229,7 @@ mod tests {
             SymbolProbeTargets {
                 rows,
                 anchor_slices: extra,
+                active_slot_counts: None,
                 mode: SymbolProbeMode::InSample,
             },
             &mut scratch,
@@ -1255,6 +1312,7 @@ mod tests {
                 SymbolProbeTargets {
                     rows: empty,
                     anchor_slices: &[],
+                    active_slot_counts: None,
                     mode: SymbolProbeMode::InSample,
                 },
                 &mut scratch,
@@ -1809,5 +1867,33 @@ mod tests {
             "promoted U8 table should compress 100-token hex pairs by >6x, got {} B",
             tbl.wire_len() + payload.len()
         );
+    }
+
+    #[test]
+    fn interleaved_token_offsets_stay_bounded_and_anchors_match_independently() {
+        // 1. Mostly-empty tiled long-row ratio (`32` tiles from `1` non-empty row in `1_000_000`
+        //    total slots): previously allocated ~57.6 MiB (`14.4M` u32s). Must stay bounded to
+        //    `<= INTERLEAVED_TOKEN_OFFSETS_MAX + 1` while preserving both 0 and nonzero deltas.
+        let tile_tokens = vec![128u32; 32];
+        let offsets = build_interleaved_token_offsets(&tile_tokens, 1_000_000, 1);
+        assert!(
+            offsets.len() <= INTERLEAVED_TOKEN_OFFSETS_MAX + 1,
+            "interleaved token offsets must stay bounded, got {}",
+            offsets.len()
+        );
+        let zero_deltas = offsets.windows(2).filter(|w| w[1] == w[0]).count();
+        let nonzero_deltas = offsets.windows(2).filter(|w| w[1] > w[0]).count();
+        assert!(zero_deltas > 0 && nonzero_deltas > 0);
+
+        // 2. Anchor slicing parity: `probe_wire_sizes` must encode each anchor independently (no
+        //    cross-anchor boundary phrase matching), matching `encode_rows_uniform`.
+        let rows_owned: Vec<Vec<u8>> = (0..256usize)
+            .map(|i| format!("aaabbb-common-phrase-aaabbb-row-{i:04}").into_bytes())
+            .collect();
+        let rows: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+        // Adjacent anchors `b"aaa"` and `b"bbb"` would form the trained phrase `"aaabbb"` if
+        // concatenated, producing fewer tokens than `encode_rows_uniform` emits on the wire.
+        let boundary_anchors: &[&[u8]] = &[b"aaa", b"bbb", b"aaa", b"bbb"];
+        assert_probe_matches(&rows, boundary_anchors, 16 * 1024, SymbolWidth::U8);
     }
 }

@@ -64,10 +64,20 @@ pub(crate) const fn validity_wire_len(
 
 /// Exact or scaled [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length
 /// for `full_count` values extrapolating from `values` (zero heap allocations). Returns the exact
-/// byte length when `values.count() == full_count`.
-fn estimate_indexed_packed_scaled(
+/// byte length when `values.count() == full_count` and `active_groups >= full_groups`.
+///
+/// - `has_nulls`: when `true` and `values.count() < full_count`, a constant non-zero sample
+///   (`first_value != Some(0)`) cannot collapse to `MODE_CONSTANT` (`5 B`), because `NULL` rows
+///   encode `0` on the wire.
+/// - `active_groups`: number of 64-element groups in the population `values` was drawn from
+///   (`<= full_count.div_ceil(PACKED_GROUP_SIZE)`). The remaining `full_groups - active_groups`
+///   all-NULL groups are priced as all-zero constant groups (`1 B` payload + `8 B` directory each)
+///   rather than scaling active-group bit widths across them.
+fn estimate_indexed_packed_scaled_with_nulls(
     values: &(impl PackedValues + ?Sized),
     full_count: usize,
+    has_nulls: bool,
+    active_groups: usize,
 ) -> usize {
     if full_count == 0 {
         return 0;
@@ -93,22 +103,46 @@ fn estimate_indexed_packed_scaled(
         write_packed_group(group, &mut sink);
         start = end;
     }
-    if all_equal {
+    let exact_full = sample_count == full_count;
+    let missed_null_breaks_constant =
+        has_nulls && !exact_full && first_value.is_some_and(|v| v != 0);
+    if all_equal && !missed_null_breaks_constant {
         return INDEXED_PACKED_CONSTANT_BYTES;
     }
-    let group_bytes = if sample_count == full_count {
+    if full_count <= PACKED_GROUP_SIZE {
+        let group_bytes = if exact_full {
+            u64_to_usize(sink.written_bytes())
+        } else if all_equal && missed_null_breaks_constant {
+            let first = first_value.expect("non-empty sample sets first_value");
+            packed_group_wire_len(full_count, 0..=first)
+        } else {
+            f64_to_usize(
+                ((sink.written_bytes() as f64) * (full_count as f64) / (sample_count as f64))
+                    .ceil(),
+            )
+        };
+        return 1 + group_bytes;
+    }
+    let full_groups = full_count.div_ceil(PACKED_GROUP_SIZE);
+    let active_groups = active_groups.min(full_groups);
+    let inactive_groups = full_groups - active_groups;
+    let group_bytes = if exact_full && inactive_groups == 0 {
         u64_to_usize(sink.written_bytes())
-    } else {
+    } else if inactive_groups == 0 {
         f64_to_usize(
             ((sink.written_bytes() as f64) * (full_count as f64) / (sample_count as f64)).ceil(),
         )
-    };
-    if full_count <= PACKED_GROUP_SIZE {
-        1 + group_bytes
     } else {
-        let full_groups = full_count.div_ceil(PACKED_GROUP_SIZE);
-        1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + group_bytes
-    }
+        let active_slots = active_groups
+            .saturating_mul(PACKED_GROUP_SIZE)
+            .min(full_count);
+        let active_bytes = f64_to_usize(
+            ((sink.written_bytes() as f64) * (active_slots as f64) / (sample_count as f64)).ceil(),
+        );
+        let inactive_bytes = inactive_groups * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0);
+        active_bytes + inactive_bytes
+    };
+    1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + group_bytes
 }
 
 /// Exact [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length for
@@ -117,7 +151,13 @@ fn estimate_indexed_packed_scaled(
 #[must_use]
 pub(crate) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
     let lens = PackedLens::new(offsets);
-    estimate_indexed_packed_scaled(&lens, lens.count())
+    let count = lens.count();
+    estimate_indexed_packed_scaled_with_nulls(
+        &lens,
+        count,
+        false,
+        count.div_ceil(PACKED_GROUP_SIZE),
+    )
 }
 
 /// Scaled `IndexedPackedU32` wire-length estimate for `full_count` values extrapolating from
@@ -127,16 +167,35 @@ pub(crate) fn estimate_indexed_packed_u32_slice_scaled(
     sample_values: &[u32],
     full_count: usize,
 ) -> usize {
-    estimate_indexed_packed_scaled(sample_values, full_count)
+    estimate_indexed_packed_scaled_with_nulls(
+        sample_values,
+        full_count,
+        false,
+        full_count.div_ceil(PACKED_GROUP_SIZE),
+    )
 }
 
-/// Scaled `IndexedPackedU32` wire-length estimate for `full_count` lengths extrapolating from
-/// sample prefix-sum `sample_offsets`. Returns the exact byte length when
-/// `sample_offsets.len() == full_count + 1`.
+/// Sparse-NULL-aware scaled `IndexedPackedU32` wire-length estimate for `full_count` values
+/// extrapolating from `sample_values` drawn from `active_groups` valid-bearing 64-element groups.
 #[must_use]
-pub(crate) fn estimate_indexed_packed_u32_lens_scaled(
+pub(crate) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
+    sample_values: &[u32],
+    full_count: usize,
+    has_nulls: bool,
+    active_groups: usize,
+) -> usize {
+    estimate_indexed_packed_scaled_with_nulls(sample_values, full_count, has_nulls, active_groups)
+}
+
+/// Sparse-NULL-aware scaled `IndexedPackedU32` wire-length estimate for `full_count` lengths
+/// extrapolating from sample prefix-sum `sample_offsets` drawn from `active_groups` valid-bearing
+/// 64-element groups.
+#[must_use]
+pub(crate) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
     sample_offsets: &[u32],
     full_count: usize,
+    has_nulls: bool,
+    active_groups: usize,
 ) -> usize {
     if full_count == 0 {
         return 0;
@@ -144,7 +203,12 @@ pub(crate) fn estimate_indexed_packed_u32_lens_scaled(
     if sample_offsets.len() <= 1 {
         return INDEXED_PACKED_CONSTANT_BYTES;
     }
-    estimate_indexed_packed_scaled(&PackedLens::new(sample_offsets), full_count)
+    estimate_indexed_packed_scaled_with_nulls(
+        &PackedLens::new(sample_offsets),
+        full_count,
+        has_nulls,
+        active_groups,
+    )
 }
 
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.

@@ -250,9 +250,14 @@ fn emit_skeleton_nibble16_into<'a, R: RowSource<'a>>(
 
 /// Count-only counterpart of [`emit_fast_residual_into`] for MDL sample estimation (zero payload
 /// allocation, sharing the exact same PFOR budget, algebraic floor, and Shannon bigram gate).
+///
+/// `entropy_fallback` is only consulted for `Nibble16` bigram entropy when `sample` has fewer than
+/// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Stride8Prefix` stripped residuals), never
+/// for `Radix4Candidate::discover` (which must inspect `sample`'s actual residual lengths).
 pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
+    entropy_fallback: Option<&RadixSample<'_>>,
     total_raw_bytes: usize,
 ) -> Option<(RadixWireCount, bool)> {
     let (candidate, sizes) = prepare_radix4(
@@ -284,7 +289,15 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
             (counted, high_entropy)
         }
         Radix4Candidate::Nibble16 { alphabet, .. } => {
-            let high_entropy = radix_entropy_stats(sample, alphabet.inverse())
+            let stats = radix_entropy_stats(sample, alphabet.inverse());
+            let effective_stats = if stats.bigrams < NIBBLE16_ENTROPY_BIGRAMS_MIN
+                && let Some(fb) = entropy_fallback
+            {
+                radix_entropy_stats(fb, alphabet.inverse())
+            } else {
+                stats
+            };
+            let high_entropy = effective_stats
                 .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN);
             let counted = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 alphabet.try_encode_row(row, sink)

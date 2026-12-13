@@ -20,7 +20,9 @@ use crate::block::encode::select::{
     AnchorChoice, FramedChoice, ModeEstimate, TrainedSymbol, WholeDictionaryCandidate,
     collect_anchor_sample, estimate_block_mode, select_anchor_mode,
 };
-use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
+use crate::block::encode::{
+    COMPACT_ANCHOR_MIN_BYTES, COMPACT_WHOLE_DICT_MIN_ENTRIES, effective_block_config,
+};
 use crate::block::layout::{
     BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_ANCHOR_FRONT_CODED, FLAG_ANCHOR_SYMBOL,
     FLAG_HAS_CHECKSUM, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, SLOT_ANCHOR_TABLE, SLOT_AUX_IDS,
@@ -473,8 +475,6 @@ fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
     Ok(WholeDictOutcome::Emitted)
 }
 
-const COMPACT_WHOLE_DICT_MIN_ENTRIES: usize = 16;
-
 /// Winning symbol-encoded representation chosen by scratch probing in
 /// [`probe_whole_dict_symbol_candidate`].
 #[derive(Clone, Copy)]
@@ -510,10 +510,12 @@ fn probe_whole_dict_symbol_candidate(
             SymbolProbeTargets {
                 rows: &flat_slices,
                 anchor_slices: &[],
+                active_slot_counts: None,
                 mode: SymbolProbeMode::InSample,
             },
             scratch,
-        ) {
+        ) && probe.has_multi_byte_phrases
+        {
             let tok_wire =
                 wire_cost::indexed_packed_u32_lens_wire_len(&probe.residual_token_offsets);
             let total = probe.table_wire_len as usize
@@ -540,10 +542,12 @@ fn probe_whole_dict_symbol_candidate(
             SymbolProbeTargets {
                 rows: &fc_slices,
                 anchor_slices: &[],
+                active_slot_counts: None,
                 mode: SymbolProbeMode::InSample,
             },
             scratch,
-        ) {
+        ) && probe.has_multi_byte_phrases
+        {
             let total = probe.table_wire_len as usize
                 + wire_cost::front_coded_symbol16_anchors_wire_len(
                     distinct,

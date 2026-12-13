@@ -25,6 +25,10 @@ use crate::config::CodecConfig;
 /// compaction on `WholeDictionary` or `Stride8Prefix` anchors.
 pub(in crate::block) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
 
+/// Fewest distinct `WholeDictionary` entries worth attempting `FrontCoded16` / `SymbolFlat` /
+/// `FrontCodedSymbol16` compaction (shared by planner and emitter).
+pub(in crate::block) const COMPACT_WHOLE_DICT_MIN_ENTRIES: usize = 16;
+
 /// How many times its own LCP-table wire bytes front coding must remove from a `WholeDictionary`
 /// table that also gets a `SymbolTable`: the symbol table already folds shared prefixes into
 /// multi-byte phrases, so front coding only pays when the prefixes are long.

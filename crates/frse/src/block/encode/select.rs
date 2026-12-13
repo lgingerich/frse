@@ -9,7 +9,9 @@ use super::anchor::{encode_prefix_dictionary_match, prefix_first_byte_buckets};
 use super::residual::{
     RadixWireCount, count_radix4_wire, count_radix64_wire, select_symbol_table_scaled,
 };
-use super::{COMPACT_ANCHOR_MIN_BYTES, FRONT_CODING_SAVING_RATIO_MIN};
+use super::{
+    COMPACT_ANCHOR_MIN_BYTES, COMPACT_WHOLE_DICT_MIN_ENTRIES, FRONT_CODING_SAVING_RATIO_MIN,
+};
 use crate::block::wire_cost;
 use crate::block::{AnchorMode, PREFIX_DICTIONARY_PREFIXES_MAX, ResidualMode, STRIDE8_ROWS};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
@@ -18,7 +20,9 @@ use crate::codecs::symbol::{
     EncodeScratch, SymbolEncoder, SymbolProbeMode, SymbolProbeResult, SymbolProbeTargets,
     SymbolTable,
 };
-use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
+use crate::config::{
+    CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
+};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, coprime_stride, lcp_len};
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -134,6 +138,19 @@ impl AnchorSample<'_> {
         self.block_valid_count < self.block_row_count
     }
 
+    /// Number of 64-row groups in the sampled population (`nonzero_groups` when bitmap-guided on
+    /// sparse-NULL blocks, else `row_count.div_ceil(CHUNK_ROWS)`).
+    fn active_group_count(&self) -> usize {
+        (self.population_chunks as usize).min(self.row_count().div_ceil(CHUNK_ROWS))
+    }
+
+    /// Total row slots covered by active (valid-bearing) 64-row groups.
+    fn active_slot_count(&self) -> usize {
+        self.active_group_count()
+            .saturating_mul(CHUNK_ROWS)
+            .min(self.row_count())
+    }
+
     /// Estimated total uncompressed byte volume of the sampled block (exact when `RowSource`
     /// reports `total_raw_bytes` or the full block was inspected).
     pub(in crate::block) fn estimated_total_raw_bytes(&self) -> usize {
@@ -222,7 +239,8 @@ pub(in crate::block) fn select_anchor_mode<'a>(
     let allow_whole_dictionary =
         whole_dictionary == WholeDictionaryCandidate::Included && config.allow_whole_dictionary();
     let sample_valid_len = sample.radix.rows.len();
-    if sample_valid_len == 0 || sample.estimated_total_raw_bytes() == 0 {
+    if sample_valid_len == 0 || sample.sampled_bytes == 0 || sample.estimated_total_raw_bytes() == 0
+    {
         return AnchorChoice::Framed(FramedChoice::Direct(None));
     }
 
@@ -282,13 +300,17 @@ pub(in crate::block) fn estimate_block_mode<'a, R: RowSource<'a>>(
 ) -> ModeEstimate {
     let row_count = sample.row_count();
     let exact_total_raw = sample.estimated_total_raw_bytes();
-    if sample.radix.rows.is_empty() || exact_total_raw == 0 {
+    if sample.valid_count() == 0 || exact_total_raw == 0 {
         return empty_mode_estimate(row_count);
     }
 
     let choice = select_anchor_mode(sample, config, WholeDictionaryCandidate::Included, scratch);
-    let row_lens_wire =
-        wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, row_count) as u64;
+    let row_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
+        &sample.slot_lens,
+        row_count,
+        sample.has_nulls(),
+        sample.active_group_count(),
+    ) as u64;
     let budget = SymbolTable::estimate_sample_budget(config);
 
     match choice {
@@ -333,6 +355,7 @@ fn estimate_direct_trained(
         sample,
         eval_slots: &sample.sample_slots,
         eval_slice: &sample.radix.rows,
+        active_slot_counts: None,
         row_count: narrow(row_count),
         eval_scale,
         row_lens_wire,
@@ -348,6 +371,7 @@ fn estimate_direct_trained(
         && let Some((radix_wire, radix_mode)) = estimate_framed_radix_best(
             &sample.radix.rows,
             &sample.radix,
+            None,
             sample.sampled_bytes as usize,
             row_count,
             eval_scale,
@@ -371,6 +395,22 @@ fn estimate_direct_trained(
     )
 }
 
+/// Active-group slot count corresponding to `visited_valid` sampled valid rows.
+fn represented_active_slot_counts(
+    sample: &AnchorSample<'_>,
+    visited_valid: usize,
+    visited_nonempty: usize,
+) -> (usize, usize) {
+    let active_slots = sample.active_slot_count();
+    let valid_count = sample.valid_count().max(1);
+    let represented_slots = f64_to_usize(
+        ((visited_valid as f64) * (active_slots as f64) / (valid_count as f64)).round(),
+    )
+    .max(visited_valid)
+    .max(visited_nonempty);
+    (represented_slots, visited_nonempty)
+}
+
 fn estimate_direct_strided<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &AnchorSample<'a>,
@@ -381,32 +421,48 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
 ) -> ModeEstimate {
     let row_count = sample.row_count();
     let exact_total_raw = sample.estimated_total_raw_bytes();
-    let (sampled_rows, sampled_raw, is_full) =
+    let sampled =
         collect_strided_estimate_rows(rows, sample.valid_count(), exact_total_raw, budget);
-    if sampled_raw == 0 {
-        return empty_mode_estimate(row_count);
+    if sampled.sampled_raw == 0 {
+        if exact_total_raw == 0 {
+            return empty_mode_estimate(row_count);
+        }
+        let raw_wire =
+            wire_cost::raw_residual_wire_len(AnchorMode::Direct, row_count, exact_total_raw);
+        return ModeEstimate::new(
+            row_lens_wire + raw_wire as u64,
+            AnchorMode::Direct,
+            ResidualMode::Raw,
+        );
     }
-    let eval_scale = if is_full {
+    let eval_scale = if sampled.is_full {
         1.0
     } else {
-        (exact_total_raw as f64) / (sampled_raw as f64)
+        (exact_total_raw as f64) / (sampled.sampled_raw as f64)
     };
+    let active_slot_counts = Some(represented_active_slot_counts(
+        sample,
+        sampled.visited_valid,
+        sampled.visited_nonempty,
+    ));
     let context = MdlProbeContext {
         sample,
         eval_slots: &sample.sample_slots,
-        eval_slice: &sampled_rows,
+        eval_slice: &sampled.rows,
+        active_slot_counts,
         row_count: narrow(row_count),
         eval_scale,
         row_lens_wire,
         full_block_eval: false,
         small_block: false,
-        want_estimate: !is_full,
+        want_estimate: !sampled.is_full,
         config,
     };
     let res = estimate_framed_residuals_wire(
-        &sampled_rows,
+        &sampled.rows,
         &[],
         Some(&sample.radix),
+        None,
         AnchorMode::Direct,
         &context,
         scratch,
@@ -429,40 +485,56 @@ fn estimate_prefix_dict_strided<'a, R: RowSource<'a>>(
 ) -> ModeEstimate {
     let row_count = sample.row_count();
     let exact_total_raw = sample.estimated_total_raw_bytes();
-    let (residuals, sampled_raw, is_full) = collect_strided_prefix_residuals(
+    let sampled = collect_strided_prefix_residuals(
         rows,
         prefixes,
         sample.valid_count(),
         exact_total_raw,
         budget,
     );
-    let eval_scale = if is_full || sampled_raw == 0 {
+    let prefix_raw_bytes: usize = prefixes.iter().map(|p| p.len()).sum();
+    let anchor_table_wire = wire_cost::flat_anchors_wire_len(prefixes.len() + 1, prefix_raw_bytes);
+    if sampled.sampled_raw == 0 && exact_total_raw > 0 {
+        let raw_wire = wire_cost::raw_residual_wire_len(
+            AnchorMode::PrefixDictionary,
+            row_count,
+            exact_total_raw,
+        );
+        let body = row_lens_wire + row_count as u64 + anchor_table_wire as u64 + raw_wire as u64;
+        return ModeEstimate::new(body, AnchorMode::PrefixDictionary, ResidualMode::Raw);
+    }
+    let eval_scale = if sampled.is_full || sampled.sampled_raw == 0 {
         1.0
     } else {
-        (exact_total_raw as f64) / (sampled_raw as f64)
+        (exact_total_raw as f64) / (sampled.sampled_raw as f64)
     };
+    let active_slot_counts = Some(represented_active_slot_counts(
+        sample,
+        sampled.visited_valid,
+        sampled.visited_nonempty,
+    ));
     let context = MdlProbeContext {
         sample,
         eval_slots: &sample.sample_slots,
-        eval_slice: &residuals,
+        eval_slice: &sampled.rows,
+        active_slot_counts,
         row_count: narrow(row_count),
         eval_scale,
         row_lens_wire,
         full_block_eval: false,
         small_block: false,
-        want_estimate: !is_full,
+        want_estimate: !sampled.is_full,
         config,
     };
     let res = estimate_framed_residuals_wire(
-        &residuals,
+        &sampled.rows,
         &[],
+        None,
         None,
         AnchorMode::PrefixDictionary,
         &context,
         scratch,
     );
-    let prefix_raw_bytes: usize = prefixes.iter().map(|p| p.len()).sum();
-    let anchor_table_wire = wire_cost::flat_anchors_wire_len(prefixes.len() + 1, prefix_raw_bytes);
     let body = row_lens_wire + row_count as u64 + anchor_table_wire as u64 + res.wire_len;
     ModeEstimate::new(body, AnchorMode::PrefixDictionary, res.mode)
 }
@@ -477,29 +549,44 @@ fn estimate_stride8_strided<'a, R: RowSource<'a>>(
 ) -> ModeEstimate {
     let row_count = sample.row_count();
     let exact_total_raw = sample.estimated_total_raw_bytes();
-    let (eval_slots, eval_valid, sampled_raw, is_full) =
-        collect_strided_stride8_groups(rows, sample.valid_count(), exact_total_raw, budget);
-    if sampled_raw == 0 {
-        return empty_mode_estimate(row_count);
+    let collected =
+        collect_strided_stride8_sample(rows, sample.valid_count(), exact_total_raw, budget);
+    if collected.true_visited_raw == 0 {
+        if exact_total_raw == 0 {
+            return empty_mode_estimate(row_count);
+        }
+        let raw_wire =
+            wire_cost::raw_residual_wire_len(AnchorMode::Direct, row_count, exact_total_raw);
+        return ModeEstimate::new(
+            row_lens_wire + raw_wire as u64,
+            AnchorMode::Direct,
+            ResidualMode::Raw,
+        );
     }
-    let eval_scale = if is_full {
-        1.0
-    } else {
-        (exact_total_raw as f64) / (sampled_raw as f64)
-    };
+    let active_slot_counts = Some(represented_active_slot_counts(
+        sample,
+        collected.visited_valid,
+        collected.visited_nonempty_residuals,
+    ));
     let context = MdlProbeContext {
         sample,
-        eval_slots: &eval_slots,
-        eval_slice: &eval_valid,
+        eval_slots: &sample.sample_slots,
+        eval_slice: &[],
+        active_slot_counts,
         row_count: narrow(row_count),
-        eval_scale,
+        eval_scale: collected.residual_scale,
         row_lens_wire,
         full_block_eval: false,
         small_block: false,
-        want_estimate: !is_full,
+        want_estimate: !collected.is_full,
         config,
     };
-    let (wire, res_mode, _) = estimate_stride8_wire_scaled(&context, Some(eval_scale), scratch);
+    let (wire, res_mode, _) = estimate_stride8_wire_from_sample(
+        &context,
+        collected.eval,
+        Some(collected.anchor_scale),
+        scratch,
+    );
     ModeEstimate::new(wire as u64, AnchorMode::Stride8Prefix, res_mode)
 }
 
@@ -595,7 +682,35 @@ const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-/// Visit valid rows of `rows` in block-wide `coprime_stride` order (or bitmap-guided Bresenham
+/// Maximum strided bitmap passes before falling back to one final sweep over unvisited valid bits.
+const MAX_SPARSE_BITMAP_PASSES: usize = 8;
+/// Cap on empty `b""` rows visited during block-wide strided estimation so blocks made of millions
+/// of empty strings plus a rare blob stay `O(budget)` instead of scanning `O(N)`.
+const ESTIMATE_EMPTY_VISIT_CAP: usize = 65_536;
+/// Cap on empty `&[]` slices materialized into strided estimate vectors (`64 KiB` max `Vec<&[u8]>`).
+const ESTIMATE_EMPTY_ROWS_CAP: usize = 4_096;
+
+/// Result of block-wide strided estimation sampling (`Direct` or `PrefixDictionary`).
+struct StridedRowSample<'a> {
+    rows: Vec<&'a [u8]>,
+    visited_valid: usize,
+    visited_nonempty: usize,
+    sampled_raw: usize,
+    is_full: bool,
+}
+
+/// Result of block-wide strided `Stride8Prefix` estimation sampling.
+struct StridedStride8Sample<'a> {
+    eval: Stride8EvalSample<'a>,
+    visited_valid: usize,
+    visited_nonempty_residuals: usize,
+    true_visited_raw: usize,
+    residual_scale: f64,
+    anchor_scale: f64,
+    is_full: bool,
+}
+
+/// Visit valid rows of `rows` in block-wide `coprime_stride` order (or bitmap-guided multi-pass
 /// order when `< 50%` valid) until `visit(row_index, row)` returns `true` (stop) or every valid
 /// row has been visited. Returns `true` iff every valid row was visited without early stop.
 fn visit_strided_valid_rows<'a, R: RowSource<'a>>(
@@ -605,6 +720,9 @@ fn visit_strided_valid_rows<'a, R: RowSource<'a>>(
     mut visit: impl FnMut(usize, &'a [u8]) -> bool,
 ) -> bool {
     let row_count = rows.len();
+    if valid_count == 0 || row_count == 0 {
+        return true;
+    }
     if valid_count * 2 >= row_count {
         let stride = if valid_count <= target_rows {
             1
@@ -626,20 +744,72 @@ fn visit_strided_valid_rows<'a, R: RowSource<'a>>(
         }
         return true;
     }
+    if let Some(bm) = rows.validity_bitmap() {
+        visit_sparse_bitmap_valid_rows(rows, bm, valid_count, target_rows, visit)
+    } else {
+        visit_sparse_scan_valid_rows(rows, valid_count, target_rows, visit)
+    }
+}
 
-    // Sparse-NULL fast path: walk set bits in the validity bitmap with Bresenham spacing.
-    let step = target_rows.clamp(1, valid_count.max(1));
-    let mut acc = valid_count.saturating_sub(step);
-    let bitmap = rows.validity_bitmap();
+/// Sparse-NULL bitmap-guided visitor: runs up to [`MAX_SPARSE_BITMAP_PASSES`] evenly-strided
+/// coprime phases across set bits using `count_ones()` whole-word skipping, then one fallback
+/// sweep over any unvisited phases so rare non-empty blobs are never missed.
+fn visit_sparse_bitmap_valid_rows<'a, R: RowSource<'a>>(
+    rows: &R,
+    bm: &[u8],
+    valid_count: usize,
+    target_rows: usize,
+    mut visit: impl FnMut(usize, &'a [u8]) -> bool,
+) -> bool {
+    let row_count = rows.len();
+    let stride = if valid_count <= target_rows {
+        1
+    } else {
+        coprime_stride((valid_count / target_rows).max(1))
+    };
+    let phase_step = (stride / 2).max(1);
     let groups = row_count.div_ceil(CHUNK_ROWS);
+    let strided_passes = stride.min(MAX_SPARSE_BITMAP_PASSES);
+    let mut visited_phases = [0usize; MAX_SPARSE_BITMAP_PASSES];
+    for (pass, phase_slot) in visited_phases.iter_mut().enumerate().take(strided_passes) {
+        let phase = (pass * phase_step) % stride;
+        *phase_slot = phase;
+        let mut next_pick = phase;
+        let mut valid_idx = 0usize;
+        for g in 0..groups {
+            let mut word = crate::util::bitmap::validity_word(Some(bm), g, row_count);
+            let pop = word.count_ones() as usize;
+            if valid_idx + pop <= next_pick {
+                valid_idx += pop;
+                continue;
+            }
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                if valid_idx == next_pick {
+                    next_pick += stride;
+                    let idx = g * CHUNK_ROWS + bit;
+                    if let Some(row) = rows.row_opt(idx)
+                        && visit(idx, row)
+                    {
+                        return false;
+                    }
+                }
+                valid_idx += 1;
+            }
+        }
+    }
+    if stride <= MAX_SPARSE_BITMAP_PASSES {
+        return true;
+    }
+    let used_phases = &visited_phases[..strided_passes];
+    let mut valid_idx = 0usize;
     for g in 0..groups {
-        let mut word = crate::util::bitmap::validity_word(bitmap, g, row_count);
+        let mut word = crate::util::bitmap::validity_word(Some(bm), g, row_count);
         while word != 0 {
             let bit = word.trailing_zeros() as usize;
             word &= word - 1;
-            acc += step;
-            if acc >= valid_count {
-                acc -= valid_count;
+            if !used_phases.contains(&(valid_idx % stride)) {
                 let idx = g * CHUNK_ROWS + bit;
                 if let Some(row) = rows.row_opt(idx)
                     && visit(idx, row)
@@ -647,33 +817,94 @@ fn visit_strided_valid_rows<'a, R: RowSource<'a>>(
                     return false;
                 }
             }
+            valid_idx += 1;
+        }
+    }
+    true
+}
+
+/// Sparse-NULL fallback visitor for custom `RowSource`s without a packed validity bitmap:
+/// deterministic Bresenham pass plus one fallback pass over skipped valid rows.
+fn visit_sparse_scan_valid_rows<'a, R: RowSource<'a>>(
+    rows: &R,
+    valid_count: usize,
+    target_rows: usize,
+    mut visit: impl FnMut(usize, &'a [u8]) -> bool,
+) -> bool {
+    let row_count = rows.len();
+    let step = target_rows.clamp(1, valid_count);
+    let mut acc = valid_count - step;
+    let mut skipped_any = false;
+    for idx in 0..row_count {
+        let Some(row) = rows.row_opt(idx) else {
+            continue;
+        };
+        acc += step;
+        if acc >= valid_count {
+            acc -= valid_count;
+            if visit(idx, row) {
+                return false;
+            }
+        } else {
+            skipped_any = true;
+        }
+    }
+    if !skipped_any {
+        return true;
+    }
+    acc = valid_count - step;
+    for idx in 0..row_count {
+        let Some(row) = rows.row_opt(idx) else {
+            continue;
+        };
+        acc += step;
+        if acc >= valid_count {
+            acc -= valid_count;
+        } else if visit(idx, row) {
+            return false;
         }
     }
     true
 }
 
 /// Collect a block-wide `coprime_stride` sample of valid rows from `rows` up to `budget` bytes
-/// (or every valid row verbatim when the entire block fits within `budget`).
+/// (or every valid row verbatim when both `exact_total_raw` and `valid_count` fit within `budget`).
 fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
     rows: &R,
     valid_count: usize,
     exact_total_raw: usize,
     budget: usize,
-) -> (Vec<&'a [u8]>, usize, bool) {
+) -> StridedRowSample<'a> {
     let row_count = rows.len();
     if valid_count == 0 || exact_total_raw == 0 {
-        return (Vec::new(), 0, true);
+        return StridedRowSample {
+            rows: Vec::new(),
+            visited_valid: 0,
+            visited_nonempty: 0,
+            sampled_raw: 0,
+            is_full: true,
+        };
     }
-    if exact_total_raw <= budget {
+    if exact_total_raw <= budget && valid_count <= budget {
         let mut out = Vec::with_capacity(valid_count);
         let mut bytes = 0usize;
+        let mut nonempty = 0usize;
         for idx in 0..row_count {
             if let Some(row) = rows.row_opt(idx) {
+                if !row.is_empty() {
+                    nonempty += 1;
+                }
                 out.push(row);
                 bytes += row.len();
             }
         }
-        return (out, bytes, true);
+        return StridedRowSample {
+            rows: out,
+            visited_valid: valid_count,
+            visited_nonempty: nonempty,
+            sampled_raw: bytes,
+            is_full: true,
+        };
     }
 
     let avg_len = exact_total_raw
@@ -683,7 +914,21 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
     let mut out = Vec::with_capacity(target_rows.min(16_384) + 16);
     let mut long_rows: Vec<(&'a [u8], u32)> = Vec::new();
     let mut bytes = 0usize;
+    let mut visited_valid = 0usize;
+    let mut visited_nonempty = 0usize;
+    let mut visited_empty = 0usize;
+    let mut pushed_empty = 0usize;
     let visited_all_valid = visit_strided_valid_rows(rows, valid_count, target_rows, |idx, row| {
+        visited_valid += 1;
+        if row.is_empty() {
+            visited_empty += 1;
+            if pushed_empty < ESTIMATE_EMPTY_ROWS_CAP {
+                out.push(row);
+                pushed_empty += 1;
+            }
+            return visited_empty >= ESTIMATE_EMPTY_VISIT_CAP;
+        }
+        visited_nonempty += 1;
         bytes += push_initial_estimate_row(row, idx, true, &mut out, &mut long_rows);
         bytes >= budget
     });
@@ -691,7 +936,40 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
     if bytes < budget && !long_rows.is_empty() {
         top_up_estimate_long_rows(&long_rows, budget, &mut bytes, &mut out);
     }
-    (out, bytes, visited_all_valid && bytes == exact_total_raw)
+    StridedRowSample {
+        rows: out,
+        visited_valid,
+        visited_nonempty,
+        sampled_raw: bytes,
+        is_full: visited_all_valid && bytes == exact_total_raw && visited_empty == pushed_empty,
+    }
+}
+
+fn collect_prefix_residuals_full<'a, R: RowSource<'a>>(
+    rows: &R,
+    valid_count: usize,
+    strip: impl Fn(&'a [u8]) -> &'a [u8],
+) -> StridedRowSample<'a> {
+    let mut residuals = Vec::with_capacity(valid_count);
+    let mut raw_bytes = 0usize;
+    let mut nonempty = 0usize;
+    for idx in 0..rows.len() {
+        if let Some(row) = rows.row_opt(idx) {
+            raw_bytes += row.len();
+            let res = strip(row);
+            if !res.is_empty() {
+                nonempty += 1;
+            }
+            residuals.push(res);
+        }
+    }
+    StridedRowSample {
+        rows: residuals,
+        visited_valid: valid_count,
+        visited_nonempty: nonempty,
+        sampled_raw: raw_bytes,
+        is_full: true,
+    }
 }
 
 /// Collect a block-wide `coprime_stride` sample of `PrefixDictionary`-stripped residuals from
@@ -703,7 +981,16 @@ fn collect_strided_prefix_residuals<'a, R: RowSource<'a>>(
     valid_count: usize,
     exact_total_raw: usize,
     budget: usize,
-) -> (Vec<&'a [u8]>, usize, bool) {
+) -> StridedRowSample<'a> {
+    if valid_count == 0 || exact_total_raw == 0 {
+        return StridedRowSample {
+            rows: Vec::new(),
+            visited_valid: 0,
+            visited_nonempty: 0,
+            sampled_raw: 0,
+            is_full: true,
+        };
+    }
     let buckets = prefix_first_byte_buckets(sorted_prefixes);
     let strip = |row: &'a [u8]| -> &'a [u8] {
         match encode_prefix_dictionary_match(row, sorted_prefixes, &buckets) {
@@ -711,33 +998,38 @@ fn collect_strided_prefix_residuals<'a, R: RowSource<'a>>(
             None => row,
         }
     };
-
-    let row_count = rows.len();
-    if exact_total_raw <= budget {
-        let mut residuals = Vec::with_capacity(valid_count);
-        let mut raw_bytes = 0usize;
-        for idx in 0..row_count {
-            if let Some(row) = rows.row_opt(idx) {
-                raw_bytes += row.len();
-                residuals.push(strip(row));
-            }
-        }
-        return (residuals, raw_bytes, true);
+    if exact_total_raw <= budget && valid_count <= budget {
+        return collect_prefix_residuals_full(rows, valid_count, strip);
     }
 
     let raw_cap = budget * 4;
     let avg_len = exact_total_raw
-        .div_ceil(valid_count.max(1))
+        .div_ceil(valid_count)
         .clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
     // Prefix stripping shrinks rows, so aim for 2x target_rows per pass to fill residual budget in
     // one coprime pass.
-    let target_rows = (budget * 2).div_ceil(avg_len).clamp(1, valid_count.max(1));
+    let target_rows = (budget * 2).div_ceil(avg_len).clamp(1, valid_count);
     let mut residuals = Vec::with_capacity(target_rows.min(16_384) + 16);
     let mut long_res: Vec<(&'a [u8], u32)> = Vec::new();
     let mut raw_bytes = 0usize;
     let mut res_bytes = 0usize;
+    let mut visited_valid = 0usize;
+    let mut visited_nonempty = 0usize;
+    let mut visited_empty = 0usize;
+    let mut pushed_empty = 0usize;
     let visited_all = visit_strided_valid_rows(rows, valid_count, target_rows, |idx, row| {
+        visited_valid += 1;
         let res = strip(row);
+        if res.is_empty() {
+            visited_empty += 1;
+            raw_bytes += row.len();
+            if pushed_empty < ESTIMATE_EMPTY_ROWS_CAP {
+                residuals.push(res);
+                pushed_empty += 1;
+            }
+            return raw_bytes >= raw_cap || visited_empty >= ESTIMATE_EMPTY_VISIT_CAP;
+        }
+        visited_nonempty += 1;
         let prefix_len = row.len() - res.len();
         let added = push_initial_estimate_row(res, idx, true, &mut residuals, &mut long_res);
         // Charge the prefix proportionally to the sampled fraction of `res` so long tiled
@@ -756,47 +1048,368 @@ fn collect_strided_prefix_residuals<'a, R: RowSource<'a>>(
         top_up_estimate_long_rows(&long_res, budget, &mut res_bytes, &mut residuals);
         raw_bytes += res_bytes - before;
     }
-    (
-        residuals,
-        raw_bytes,
-        visited_all && raw_bytes == exact_total_raw,
-    )
+    StridedRowSample {
+        rows: residuals,
+        visited_valid,
+        visited_nonempty,
+        sampled_raw: raw_bytes,
+        is_full: visited_all && raw_bytes == exact_total_raw && visited_empty == pushed_empty,
+    }
+}
+
+/// Track a giant slice (`len > max_row_bytes`) partially tiled during `Stride8Prefix` estimation
+/// so 1-group multi-MiB blocks can top up evenly-strided `512 B` tiles without duplicates.
+struct GiantStride8Slice<'a> {
+    slice: &'a [u8],
+    init_tile: u32,
+    tile_count: u32,
+    step: u32,
+    next_k: u32,
+}
+
+fn push_capped_stride8_slice<'a>(
+    slice: &'a [u8],
+    row_index: usize,
+    max_row_bytes: usize,
+    out: &mut Vec<&'a [u8]>,
+    giants: &mut Vec<GiantStride8Slice<'a>>,
+) -> usize {
+    if slice.len() <= max_row_bytes {
+        out.push(slice);
+        return slice.len();
+    }
+    let tile_count = slice.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    let tiles_to_take = (max_row_bytes / TRAINING_SAMPLE_CHUNK_BYTES_MAX).clamp(1, tile_count);
+    let init_tile = row_index.wrapping_mul(7) % tile_count;
+    let step = if tile_count <= 1 {
+        1
+    } else {
+        let mut s = coprime_stride((tile_count / tiles_to_take).max(1)) % tile_count;
+        while s == 0 || gcd_usize(s, tile_count) != 1 {
+            s += 1;
+            if s >= tile_count {
+                s = 1;
+            }
+        }
+        s
+    };
+    let mut added = 0usize;
+    for k in 0..tiles_to_take {
+        let tile_idx = (init_tile + k * step) % tile_count;
+        let start = tile_idx * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+        let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(slice.len());
+        out.push(&slice[start..end]);
+        added += end - start;
+    }
+    if tiles_to_take < tile_count {
+        giants.push(GiantStride8Slice {
+            slice,
+            init_tile: narrow(init_tile),
+            tile_count: narrow(tile_count),
+            step: narrow(step),
+            next_k: narrow(tiles_to_take),
+        });
+    }
+    added
+}
+
+fn top_up_giant_stride8_slices<'a>(
+    giants: &mut [GiantStride8Slice<'a>],
+    target_bytes: usize,
+    bytes: &mut usize,
+    out: &mut Vec<&'a [u8]>,
+) {
+    while *bytes < target_bytes {
+        let mut added_any = false;
+        for giant in giants.iter_mut() {
+            if giant.next_k >= giant.tile_count {
+                continue;
+            }
+            let tile_idx = ((giant.init_tile as usize)
+                + (giant.next_k as usize) * (giant.step as usize))
+                % (giant.tile_count as usize);
+            giant.next_k += 1;
+            let start = tile_idx * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+            let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(giant.slice.len());
+            out.push(&giant.slice[start..end]);
+            *bytes += end - start;
+            added_any = true;
+            if *bytes >= target_bytes {
+                break;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+}
+
+/// Incremental builder for block-wide strided `Stride8Prefix` estimation with giant-row tiling.
+struct Stride8SampleBuilder<'a> {
+    anchors: Vec<&'a [u8]>,
+    anchor_lens: Vec<u32>,
+    prefix_lens: Vec<u32>,
+    residuals: Vec<&'a [u8]>,
+    giant_anchors: Vec<GiantStride8Slice<'a>>,
+    giant_residuals: Vec<GiantStride8Slice<'a>>,
+    true_visited_raw: u64,
+    true_anchor_bytes: u64,
+    true_res_bytes: u64,
+    sampled_anchor_bytes: u64,
+    sampled_res_bytes: u64,
+    sampled_effective_raw: u64,
+    visited_valid: u32,
+    visited_nonempty_residuals: u32,
+    empty_groups_visited: u32,
+    max_row_bytes: u32,
+}
+
+impl<'a> Stride8SampleBuilder<'a> {
+    fn new(cap: usize, max_row_bytes: usize) -> Self {
+        Self {
+            anchors: Vec::with_capacity(cap.div_ceil(STRIDE8_ROWS)),
+            anchor_lens: Vec::with_capacity(cap.div_ceil(STRIDE8_ROWS)),
+            prefix_lens: Vec::with_capacity(cap),
+            residuals: Vec::with_capacity(cap),
+            giant_anchors: Vec::new(),
+            giant_residuals: Vec::new(),
+            true_visited_raw: 0,
+            true_anchor_bytes: 0,
+            true_res_bytes: 0,
+            sampled_anchor_bytes: 0,
+            sampled_res_bytes: 0,
+            sampled_effective_raw: 0,
+            visited_valid: 0,
+            visited_nonempty_residuals: 0,
+            empty_groups_visited: 0,
+            max_row_bytes: narrow(max_row_bytes),
+        }
+    }
+
+    fn push_group<R: RowSource<'a>>(&mut self, rows: &R, start: usize, end: usize) {
+        let max_row_bytes = self.max_row_bytes as usize;
+        let mut group_rows: [Option<&'a [u8]>; STRIDE8_ROWS] = [None; STRIDE8_ROWS];
+        let group_len = end - start;
+        let mut anchor_slot: Option<(usize, &'a [u8])> = None;
+        let mut group_raw = 0usize;
+        for (i, slot) in group_rows.iter_mut().enumerate().take(group_len) {
+            if let Some(row) = rows.row_opt(start + i) {
+                *slot = Some(row);
+                group_raw += row.len();
+                self.visited_valid += 1;
+                if anchor_slot.is_none() {
+                    anchor_slot = Some((i, row));
+                }
+            }
+        }
+        self.true_visited_raw += group_raw as u64;
+        let (anchor_idx, anchor) = match anchor_slot {
+            Some((i, row)) => (Some(i), row),
+            None => (None, &b""[..]),
+        };
+        self.anchor_lens.push(narrow(anchor.len()));
+        self.true_anchor_bytes += anchor.len() as u64;
+        let added_anchor = push_capped_stride8_slice(
+            anchor,
+            start,
+            max_row_bytes,
+            &mut self.anchors,
+            &mut self.giant_anchors,
+        );
+        self.sampled_anchor_bytes += added_anchor as u64;
+
+        let anchor_prefix_len = anchor.len().min(usize::from(u16::MAX));
+        let anchor_cap = &anchor[..anchor_prefix_len];
+        let mut group_sampled_raw = added_anchor;
+        for (i, slot) in group_rows.iter().enumerate().take(group_len) {
+            let Some(row) = *slot else {
+                self.prefix_lens.push(0);
+                continue;
+            };
+            let prefix_len = if anchor_idx == Some(i) {
+                anchor_prefix_len
+            } else {
+                let row_cap = &row[..row.len().min(usize::from(u16::MAX))];
+                lcp_len(anchor_cap, row_cap)
+            };
+            self.prefix_lens.push(narrow(prefix_len));
+            let res = &row[prefix_len..];
+            self.true_res_bytes += res.len() as u64;
+            if !res.is_empty() {
+                self.visited_nonempty_residuals += 1;
+                let added_res = push_capped_stride8_slice(
+                    res,
+                    start + i,
+                    max_row_bytes,
+                    &mut self.residuals,
+                    &mut self.giant_residuals,
+                );
+                self.sampled_res_bytes += added_res as u64;
+                group_sampled_raw += added_res;
+            } else if self.residuals.len() < ESTIMATE_EMPTY_ROWS_CAP {
+                self.residuals.push(res);
+            }
+            group_sampled_raw += prefix_len.min(max_row_bytes);
+        }
+        self.sampled_effective_raw += group_sampled_raw as u64;
+        if group_raw == 0 {
+            self.empty_groups_visited += 1;
+        }
+    }
+
+    fn budget_reached(&self, target_raw: usize, raw_cap: usize, empty_groups_cap: usize) -> bool {
+        u64_to_usize(self.sampled_anchor_bytes + self.sampled_res_bytes) >= target_raw
+            || u64_to_usize(self.sampled_effective_raw) >= raw_cap
+            || (self.empty_groups_visited as usize) >= empty_groups_cap
+    }
+
+    fn top_up_giants(&mut self, target_raw: usize) {
+        let mut sampled_anchor = u64_to_usize(self.sampled_anchor_bytes);
+        let mut sampled_res = u64_to_usize(self.sampled_res_bytes);
+        if sampled_anchor + sampled_res >= target_raw
+            || (self.giant_anchors.is_empty() && self.giant_residuals.is_empty())
+        {
+            return;
+        }
+        let total_true_payload = self.true_anchor_bytes + self.true_res_bytes;
+        let anchor_budget = if total_true_payload > 0 && !self.giant_anchors.is_empty() {
+            f64_to_usize(
+                ((target_raw as f64) * (self.true_anchor_bytes as f64)
+                    / (total_true_payload as f64))
+                    .round(),
+            )
+            .max(sampled_anchor)
+        } else {
+            sampled_anchor
+        };
+        if !self.giant_anchors.is_empty() {
+            top_up_giant_stride8_slices(
+                &mut self.giant_anchors,
+                anchor_budget,
+                &mut sampled_anchor,
+                &mut self.anchors,
+            );
+        }
+        let res_budget = target_raw.saturating_sub(sampled_anchor);
+        if !self.giant_residuals.is_empty() && sampled_res < res_budget {
+            top_up_giant_stride8_slices(
+                &mut self.giant_residuals,
+                res_budget,
+                &mut sampled_res,
+                &mut self.residuals,
+            );
+        }
+        self.sampled_anchor_bytes = sampled_anchor as u64;
+        self.sampled_res_bytes = sampled_res as u64;
+    }
+
+    fn finish(self, exact_total_raw: usize, visited_all: bool) -> StridedStride8Sample<'a> {
+        let true_visited_raw = u64_to_usize(self.true_visited_raw);
+        let untiled = self.sampled_anchor_bytes == self.true_anchor_bytes
+            && self.sampled_res_bytes == self.true_res_bytes;
+        let is_full = visited_all && true_visited_raw == exact_total_raw && untiled;
+        let group_scale = if is_full || true_visited_raw == 0 {
+            1.0
+        } else {
+            (exact_total_raw as f64) / (true_visited_raw as f64)
+        };
+        let residual_scale = if self.sampled_res_bytes > 0 {
+            group_scale * (self.true_res_bytes as f64) / (self.sampled_res_bytes as f64)
+        } else {
+            1.0
+        };
+        let anchor_scale = if self.sampled_anchor_bytes > 0 {
+            group_scale * (self.true_anchor_bytes as f64) / (self.sampled_anchor_bytes as f64)
+        } else {
+            1.0
+        };
+        StridedStride8Sample {
+            eval: Stride8EvalSample {
+                anchors: self.anchors,
+                anchor_lens: self.anchor_lens,
+                prefix_lens: self.prefix_lens,
+                residuals: self.residuals,
+                anchor_bytes: self.sampled_anchor_bytes,
+            },
+            visited_valid: self.visited_valid as usize,
+            visited_nonempty_residuals: self.visited_nonempty_residuals as usize,
+            true_visited_raw,
+            residual_scale,
+            anchor_scale,
+            is_full,
+        }
+    }
+}
+
+fn collect_stride8_sample_full<'a, R: RowSource<'a>>(
+    rows: &R,
+    valid_count: usize,
+) -> StridedStride8Sample<'a> {
+    let row_count = rows.len();
+    let mut slots = Vec::with_capacity(row_count);
+    let mut raw_bytes = 0usize;
+    for idx in 0..row_count {
+        if let Some(row) = rows.row_opt(idx) {
+            slots.push((true, row));
+            raw_bytes += row.len();
+        } else {
+            slots.push((false, &[]));
+        }
+    }
+    let eval = build_stride8_eval_sample(&slots, valid_count);
+    let visited_nonempty_residuals = eval.residuals.iter().filter(|r| !r.is_empty()).count();
+    StridedStride8Sample {
+        eval,
+        visited_valid: valid_count,
+        visited_nonempty_residuals,
+        true_visited_raw: raw_bytes,
+        residual_scale: 1.0,
+        anchor_scale: 1.0,
+        is_full: true,
+    }
 }
 
 /// Collect block-wide `coprime_stride` aligned 8-row groups from `rows` for `Stride8Prefix`
-/// estimation until sampled bytes reach `budget` (eliminating 64-row cluster leakage between
-/// training and validation groups while preserving exact 8-row LCP framing).
-fn collect_strided_stride8_groups<'a, R: RowSource<'a>>(
+/// estimation until sampled anchor + residual bytes reach `1.5 * budget`. Giant rows are tiled to
+/// keep `estimate()` strictly `O(budget)` while preserving exact `lcp_len`, `anchor_lens`, and
+/// `prefix_lens`.
+fn collect_strided_stride8_sample<'a, R: RowSource<'a>>(
     rows: &R,
     valid_count: usize,
     exact_total_raw: usize,
     budget: usize,
-) -> (Vec<SampleSlot<'a>>, Vec<&'a [u8]>, usize, bool) {
+) -> StridedStride8Sample<'a> {
     let row_count = rows.len();
     let total_groups = row_count.div_ceil(STRIDE8_ROWS);
     if total_groups == 0 || valid_count == 0 || exact_total_raw == 0 {
-        return (Vec::new(), Vec::new(), 0, true);
+        return StridedStride8Sample {
+            eval: Stride8EvalSample {
+                anchors: Vec::new(),
+                anchor_lens: Vec::new(),
+                prefix_lens: Vec::new(),
+                residuals: Vec::new(),
+                anchor_bytes: 0,
+            },
+            visited_valid: 0,
+            visited_nonempty_residuals: 0,
+            true_visited_raw: 0,
+            residual_scale: 1.0,
+            anchor_scale: 1.0,
+            is_full: true,
+        };
     }
-    if exact_total_raw <= budget {
-        let mut slots = Vec::with_capacity(row_count);
-        let mut valid = Vec::with_capacity(valid_count);
-        let mut raw_bytes = 0usize;
-        for idx in 0..row_count {
-            if let Some(row) = rows.row_opt(idx) {
-                slots.push((true, row));
-                valid.push(row);
-                raw_bytes += row.len();
-            } else {
-                slots.push((false, &[]));
-            }
-        }
-        return (slots, valid, raw_bytes, true);
+    if exact_total_raw <= budget && row_count <= budget {
+        return collect_stride8_sample_full(rows, valid_count);
     }
 
-    let avg_group_bytes = exact_total_raw.div_ceil(total_groups).max(1);
     // Stride8 strips shared prefixes, so target ~1.5x raw budget to give residuals+anchors full
-    // training volume.
+    // training volume, capping each row's sampled tiles so >= 8 groups fit in `target_raw`.
     let target_raw = budget + budget / 2;
+    let raw_cap = target_raw * 4;
+    let max_row_bytes = (target_raw / (8 * STRIDE8_ROWS)).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+    let avg_group_bytes = exact_total_raw
+        .div_ceil(total_groups)
+        .clamp(1, max_row_bytes * STRIDE8_ROWS);
     let target_groups = target_raw.div_ceil(avg_group_bytes).clamp(1, total_groups);
     let stride = if total_groups <= target_groups {
         1
@@ -805,17 +1418,15 @@ fn collect_strided_stride8_groups<'a, R: RowSource<'a>>(
     };
     let phase_step = (stride / 2).max(1);
     let bitmap = rows.validity_bitmap();
-    let mut slots = Vec::with_capacity((target_groups * STRIDE8_ROWS).min(32_768) + STRIDE8_ROWS);
-    let mut valid = Vec::with_capacity((target_groups * STRIDE8_ROWS).min(32_768) + STRIDE8_ROWS);
-    let mut raw_bytes = 0usize;
+    let cap = (target_groups * STRIDE8_ROWS).min(32_768) + STRIDE8_ROWS;
+    let empty_groups_cap = ESTIMATE_EMPTY_VISIT_CAP / STRIDE8_ROWS;
+    let mut builder = Stride8SampleBuilder::new(cap, max_row_bytes);
     let mut visited_all = true;
 
     'passes: for pass in 0..stride {
         let phase = (pass * phase_step) % stride;
         let mut g = phase;
         while g < total_groups {
-            let start = g * STRIDE8_ROWS;
-            let end = (start + STRIDE8_ROWS).min(row_count);
             // Skip all-null 8-row groups in O(1) when sparse NULLs are present.
             if let Some(bm) = bitmap
                 && valid_count * 2 < row_count
@@ -824,16 +1435,10 @@ fn collect_strided_stride8_groups<'a, R: RowSource<'a>>(
                 g += stride;
                 continue;
             }
-            for idx in start..end {
-                if let Some(row) = rows.row_opt(idx) {
-                    slots.push((true, row));
-                    valid.push(row);
-                    raw_bytes += row.len();
-                } else {
-                    slots.push((false, &[]));
-                }
-            }
-            if raw_bytes >= target_raw {
+            let start = g * STRIDE8_ROWS;
+            let end = (start + STRIDE8_ROWS).min(row_count);
+            builder.push_group(rows, start, end);
+            if builder.budget_reached(target_raw, raw_cap, empty_groups_cap) {
                 visited_all = false;
                 break 'passes;
             }
@@ -841,12 +1446,8 @@ fn collect_strided_stride8_groups<'a, R: RowSource<'a>>(
         }
     }
 
-    (
-        slots,
-        valid,
-        raw_bytes,
-        visited_all && raw_bytes == exact_total_raw,
-    )
+    builder.top_up_giants(target_raw);
+    builder.finish(exact_total_raw, visited_all)
 }
 
 impl ModeEstimate {
@@ -881,6 +1482,11 @@ fn prefilter_whole_dictionary(
     }
     let total_raw_estimate = sample.estimated_total_raw_bytes();
     let prefilter = estimate_whole_dictionary_prefilter(sample);
+    // Reject dictionaries predicted to exceed the emitter's `16 MiB` anchor-bytes abort cap before
+    // paying for an `O(N)` HashMap build or underestimating via fast-path.
+    if u64_to_usize(prefilter.unique_bytes_estimate) > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX {
+        return Ok(None);
+    }
     // Fast-path WholeDictionary only when the observed sample itself shows strong repetition
     // (`<= 50%` distinct valid rows) and the extrapolated dictionary is at most a quarter of
     // the raw bytes.
@@ -926,6 +1532,7 @@ fn estimate_whole_dictionary_fast_path(
         sample,
         eval_slots,
         eval_slice: eval_valid,
+        active_slot_counts: None,
         row_count: narrow(row_count),
         eval_scale,
         row_lens_wire: 0,
@@ -952,6 +1559,9 @@ fn select_anchor_mode_whole_dictionary_viable(
 ) -> bool {
     let row_count = sample.row_count();
     let distinct_estimate = u64_to_usize(prefilter.distinct_estimate);
+    if u64_to_usize(prefilter.unique_bytes_estimate) > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX {
+        return false;
+    }
     // Deduplication needs repeats, both in the sample and in the extrapolated block.
     if sample.unique_rows.len() >= sample.sampled_slots as usize {
         return false;
@@ -1017,12 +1627,17 @@ fn select_anchor_mode_evaluate<'a>(
     } else {
         config.with_probe_limits(1024, 3)
     };
-    let row_lens_wire =
-        wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, row_count);
+    let row_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
+        &sample.slot_lens,
+        row_count,
+        sample.has_nulls(),
+        sample.active_group_count(),
+    );
     let context = MdlProbeContext {
         sample,
         eval_slots: eval.slots,
         eval_slice: eval.valid,
+        active_slot_counts: None,
         row_count: narrow(row_count),
         eval_scale,
         row_lens_wire: row_lens_wire as u64,
@@ -1048,6 +1663,7 @@ fn select_anchor_mode_tournament<'a>(
         context.eval_slice,
         &[],
         direct_sample,
+        None,
         AnchorMode::Direct,
         context,
         scratch,
@@ -1762,9 +2378,13 @@ fn extrapolate_whole_dictionary_cardinality(sample: &AnchorSample<'_>) -> (usize
             .round()
             .clamp(observed_unique as f64, distinct_max as f64),
     );
+    let clamped_new = (distinct_estimate - observed_unique) as f64;
     let singleton_len_average = (sample.singleton_bytes as f64) / singletons;
-    let unique_bytes_estimate =
-        sample.unique_bytes as usize + f64_to_usize((new_estimate * singleton_len_average).round());
+    let mut unique_bytes_estimate =
+        sample.unique_bytes as usize + f64_to_usize((clamped_new * singleton_len_average).round());
+    if let Some(exact_raw) = sample.exact_total_raw_bytes {
+        unique_bytes_estimate = unique_bytes_estimate.min(exact_raw as usize);
+    }
     (distinct_estimate, unique_bytes_estimate)
 }
 
@@ -1844,6 +2464,7 @@ impl ResidualEstimate {
 fn estimate_framed_radix_best(
     residual_rows: &[&[u8]],
     radix_sample: &RadixSample<'_>,
+    radix4_entropy_fallback: Option<&RadixSample<'_>>,
     total_sample_bytes: usize,
     row_count: usize,
     scale: f64,
@@ -1853,6 +2474,7 @@ fn estimate_framed_radix_best(
     if let Some((wire_estimate, mode, high_entropy)) = estimate_framed_residuals_wire_radix4(
         residual_rows,
         radix_sample,
+        radix4_entropy_fallback,
         total_sample_bytes,
         row_count,
         scale,
@@ -1885,10 +2507,15 @@ fn estimate_framed_radix_best(
     None
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal MDL residual wire estimator across radix, symbol, and raw modes"
+)]
 fn estimate_framed_residuals_wire(
     residual_rows: &[&[u8]],
     extra_anchors: &[&[u8]],
     precomputed_sample: Option<&RadixSample<'_>>,
+    radix4_entropy_fallback: Option<&RadixSample<'_>>,
     anchor_mode: AnchorMode,
     context: &MdlProbeContext<'_>,
     scratch: &mut EncodeScratch,
@@ -1921,6 +2548,7 @@ fn estimate_framed_residuals_wire(
         && let Some((fast_radix_wire, fast_radix_mode)) = estimate_framed_radix_best(
             residual_rows,
             radix_sample,
+            radix4_entropy_fallback,
             total_sample_bytes,
             context.row_count as usize,
             scale,
@@ -1989,8 +2617,15 @@ fn estimate_framed_residuals_wire_symbol_stage(
     } else {
         SymbolProbeMode::InSample
     };
+    let active_slot_counts = context.active_slot_counts.or_else(|| {
+        (context.eval_slots.len() > residual_rows.len()).then(|| {
+            let nonempty = residual_rows.iter().filter(|row| !row.is_empty()).count();
+            (context.eval_slots.len(), nonempty)
+        })
+    });
     let Some(SymbolProbeResult {
         table_wire_len,
+        has_multi_byte_phrases,
         residual_payload_bytes,
         residual_token_offsets,
         anchor_payload_bytes,
@@ -2002,6 +2637,7 @@ fn estimate_framed_residuals_wire_symbol_stage(
         SymbolProbeTargets {
             rows: residual_rows,
             anchor_slices: extra_anchors,
+            active_slot_counts,
             mode: probe_mode,
         },
         scratch,
@@ -2009,9 +2645,14 @@ fn estimate_framed_residuals_wire_symbol_stage(
     else {
         return (None, ResidualSymbol::NotTrained);
     };
-    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled(
+    if !has_multi_byte_phrases {
+        return (None, ResidualSymbol::NotTrained);
+    }
+    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
         &residual_token_offsets,
         context.row_count as usize,
+        context.sample.has_nulls(),
+        context.sample.active_group_count(),
     );
     let wire = wire_cost::symbol_residual_total_wire_len(
         table_wire_len as usize,
@@ -2032,6 +2673,7 @@ fn estimate_framed_residuals_wire_symbol_stage(
 fn estimate_framed_residuals_wire_radix4(
     residual_rows: &[&[u8]],
     radix_sample: &RadixSample<'_>,
+    radix4_entropy_fallback: Option<&RadixSample<'_>>,
     total_sample_bytes: usize,
     row_count: usize,
     scale: f64,
@@ -2044,7 +2686,12 @@ fn estimate_framed_residuals_wire_radix4(
             exception_wire_bytes,
         },
         high_entropy,
-    ) = count_radix4_wire(&residual_rows, radix_sample, total_sample_bytes)?;
+    ) = count_radix4_wire(
+        &residual_rows,
+        radix_sample,
+        radix4_entropy_fallback,
+        total_sample_bytes,
+    )?;
     Some((
         wire_cost::radix_residual_wire_len(
             row_count,
@@ -2113,9 +2760,11 @@ fn estimate_framed_residuals_wire_symbol(
     let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
     encoder.count_rows_uniform(&residual_rows, scratch.short2_mut(), &mut token_offsets);
     let sample_payload = symbol_table.payload_byte_len(token_offsets[residual_rows.len()] as usize);
-    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled(
+    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
         &token_offsets,
         context.row_count as usize,
+        context.sample.has_nulls(),
+        context.sample.active_group_count(),
     );
     Some(wire_cost::symbol_residual_total_wire_len(
         symbol_table.wire_len(),
@@ -2124,9 +2773,12 @@ fn estimate_framed_residuals_wire_symbol(
     ))
 }
 
-/// Estimate compressed wire bytes of an anchor payload (scaled by `anchor_scale`, `1.0` for
-/// fixed dictionaries like `PrefixDictionary` or `scale` for `Stride8Prefix`), accounting for any
-/// `SymbolTable` overhead not already paid by the residual stream.
+/// Estimate symbol-compressed wire bytes of an anchor payload (including any `SymbolTable`
+/// overhead not already paid by the residual stream), scaled by `anchor_scale`.
+///
+/// Returns `None` when symbol compression is skipped or not viable (e.g. `small_block`,
+/// `raw_full < COMPACT_ANCHOR_MIN_BYTES`, single-byte-only dictionary, or uncovered byte), so
+/// callers never wrap raw bytes in `SymbolFlat` / `FrontCodedSymbol16` headers.
 fn estimate_anchor_payload_wire(
     anchor_slices: &[&[u8]],
     raw_sample_bytes: usize,
@@ -2134,14 +2786,11 @@ fn estimate_anchor_payload_wire(
     residual_estimate: &ResidualEstimate,
     context: &MdlProbeContext<'_>,
     scratch: &mut EncodeScratch,
-) -> usize {
-    if raw_sample_bytes == 0 {
-        return 0;
+) -> Option<usize> {
+    if raw_sample_bytes == 0 || context.small_block {
+        return None;
     }
     let raw_full = scale_bytes(raw_sample_bytes, anchor_scale);
-    if context.small_block {
-        return raw_full;
-    }
 
     let (trained, symbol_table_extra) = match &residual_estimate.symbol {
         ResidualSymbol::Probed {
@@ -2153,9 +2802,7 @@ fn estimate_anchor_payload_wire(
             } else {
                 *table_wire_len as usize
             };
-            let compressed_full =
-                extra + scale_bytes(u64_to_usize(*anchor_payload_bytes), anchor_scale);
-            return compressed_full.min(raw_full);
+            return Some(extra + scale_bytes(u64_to_usize(*anchor_payload_bytes), anchor_scale));
         }
         ResidualSymbol::Trained(existing) => {
             let extra = if residual_estimate.pays_symbol_table() {
@@ -2179,19 +2826,16 @@ fn estimate_anchor_payload_wire(
 
     encode_anchor_sample_with_choice(
         anchor_slices,
-        AnchorSampleScale {
-            raw_sample_bytes: narrow(raw_sample_bytes),
-            anchor_scale,
-            raw_full: narrow(raw_full),
-        },
+        anchor_scale,
         trained,
         symbol_table_extra,
         scratch,
     )
 }
 
-/// Standalone anchor-payload wire estimate (used by `WholeDictionary` and radix-residual framed
-/// modes where no residual symbol table exists).
+/// Standalone anchor-payload symbol wire estimate (used by `WholeDictionary` and radix-residual
+/// framed modes where no residual symbol table exists). Returns `None` when no multi-byte symbol
+/// table is viable.
 fn estimate_anchor_payload_wire_standalone(
     anchor_slices: &[&[u8]],
     anchor_scale: f64,
@@ -2199,9 +2843,9 @@ fn estimate_anchor_payload_wire_standalone(
     want_estimate: bool,
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
-) -> usize {
+) -> Option<usize> {
     if raw_full < COMPACT_ANCHOR_MIN_BYTES {
-        return raw_full;
+        return None;
     }
     let probe_mode = if want_estimate && anchor_scale > 1.0 {
         SymbolProbeMode::OutOfSample {
@@ -2210,7 +2854,12 @@ fn estimate_anchor_payload_wire_standalone(
     } else {
         SymbolProbeMode::InSample
     };
-    match SymbolTable::probe_wire_sizes(
+    let SymbolProbeResult {
+        table_wire_len,
+        has_multi_byte_phrases,
+        anchor_payload_bytes,
+        ..
+    } = SymbolTable::probe_wire_sizes(
         &anchor_slices,
         &[],
         raw_full,
@@ -2218,50 +2867,39 @@ fn estimate_anchor_payload_wire_standalone(
         SymbolProbeTargets {
             rows: &[],
             anchor_slices,
+            active_slot_counts: None,
             mode: probe_mode,
         },
         scratch,
-    ) {
-        Some(SymbolProbeResult {
-            table_wire_len,
-            anchor_payload_bytes,
-            ..
-        }) => {
-            let compressed_full = table_wire_len as usize
-                + scale_bytes(u64_to_usize(anchor_payload_bytes), anchor_scale);
-            compressed_full.min(raw_full)
-        }
-        None => raw_full,
+    )?;
+    if !has_multi_byte_phrases {
+        return None;
     }
-}
-
-struct AnchorSampleScale {
-    raw_sample_bytes: u64,
-    anchor_scale: f64,
-    raw_full: u64,
+    Some(table_wire_len as usize + scale_bytes(u64_to_usize(anchor_payload_bytes), anchor_scale))
 }
 
 fn encode_anchor_sample_with_choice(
     anchor_slices: &[&[u8]],
-    scale: AnchorSampleScale,
+    anchor_scale: f64,
     trained: &TrainedSymbol,
     symbol_table_extra: usize,
     scratch: &mut EncodeScratch,
-) -> usize {
+) -> Option<usize> {
     let (symbol_table, encoder) = trained;
-    let raw_full = u64_to_usize(scale.raw_full);
-    let mut flat = Vec::with_capacity(u64_to_usize(scale.raw_sample_bytes));
+    if encoder.is_empty() || !symbol_table.has_multi_byte_phrases() {
+        return None;
+    }
+    let mut token_count = 0usize;
     for &anchor in anchor_slices {
-        flat.extend_from_slice(anchor);
+        if !encoder.covers_all_bytes(anchor) {
+            return None;
+        }
+        if !anchor.is_empty() {
+            token_count += encoder.count_slice_tokens(anchor, scratch.short2_mut());
+        }
     }
-    if symbol_table.symbol_count() > 0 && encoder.covers_all_bytes(&flat) {
-        let token_count = encoder.count_slice_tokens(&flat, scratch.short2_mut());
-        let compressed_len = symbol_table.payload_byte_len(token_count);
-        let compressed_full = symbol_table_extra + scale_bytes(compressed_len, scale.anchor_scale);
-        compressed_full.min(raw_full)
-    } else {
-        raw_full
-    }
+    let compressed_len = symbol_table.payload_byte_len(token_count);
+    Some(symbol_table_extra + scale_bytes(compressed_len, anchor_scale))
 }
 
 /// Shared MDL probe context passed to per-mode candidate estimators.
@@ -2271,6 +2909,9 @@ struct MdlProbeContext<'a> {
     eval_slots: &'a [SampleSlot<'a>],
     /// Valid-only evaluation rows extracted from `eval_slots`.
     eval_slice: &'a [&'a [u8]],
+    /// Optional `(active_slots, nonempty_rows)` override for strided estimation where NULLs or
+    /// capped empty rows are tracked separately from `eval_slice`.
+    active_slot_counts: Option<(usize, usize)>,
     row_count: u32,
     eval_scale: f64,
     /// Estimated full-block row-length wire bytes.
@@ -2365,7 +3006,9 @@ fn estimate_whole_dictionary_wire(
     }
 
     let flat_wire = wire_cost::flat_anchors_wire_len(distinct_estimate, unique_bytes_estimate);
-    if unique_bytes_estimate < COMPACT_ANCHOR_MIN_BYTES || distinct_estimate < 2 {
+    if unique_bytes_estimate < COMPACT_ANCHOR_MIN_BYTES
+        || distinct_estimate < COMPACT_WHOLE_DICT_MIN_ENTRIES
+    {
         return flat_wire + mini_ids_wire;
     }
 
@@ -2448,13 +3091,15 @@ fn estimate_whole_dictionary_compact_anchor_wire(
     );
     if front_coding.is_some() {
         let fc = wire_cost::front_coded16_anchors_wire_len(distinct_estimate, target_payload_bytes);
-        let fc_sym = if context.config.allow_front_coded_symbol16() {
-            wire_cost::front_coded_symbol16_anchors_wire_len(distinct_estimate, anchor_payload_wire)
+        let fc_sym = if context.config.allow_front_coded_symbol16()
+            && let Some(payload_wire) = anchor_payload_wire
+        {
+            wire_cost::front_coded_symbol16_anchors_wire_len(distinct_estimate, payload_wire)
         } else {
             usize::MAX
         };
         fc.min(fc_sym)
-    } else {
+    } else if let Some(payload_wire) = anchor_payload_wire {
         let sample_anchor_lens: Vec<u32> = sorted_unique
             .iter()
             .map(|anchor| narrow(anchor.len()))
@@ -2463,7 +3108,9 @@ fn estimate_whole_dictionary_compact_anchor_wire(
             &sample_anchor_lens,
             distinct_estimate,
         );
-        wire_cost::symbol_flat_anchors_wire_len(tok_counts_est, anchor_payload_wire)
+        wire_cost::symbol_flat_anchors_wire_len(tok_counts_est, payload_wire)
+    } else {
+        usize::MAX
     }
 }
 
@@ -2585,11 +3232,13 @@ fn estimate_stride8_wire(
     context: &MdlProbeContext<'_>,
     scratch: &mut EncodeScratch,
 ) -> (usize, ResidualMode, Option<TrainedSymbol>) {
-    estimate_stride8_wire_scaled(context, None, scratch)
+    let eval = build_stride8_eval_sample(context.eval_slots, context.eval_slice.len());
+    estimate_stride8_wire_from_sample(context, eval, None, scratch)
 }
 
-fn estimate_stride8_wire_scaled(
+fn estimate_stride8_wire_from_sample(
     context: &MdlProbeContext<'_>,
+    eval: Stride8EvalSample<'_>,
     anchor_scale_override: Option<f64>,
     scratch: &mut EncodeScratch,
 ) -> (usize, ResidualMode, Option<TrainedSymbol>) {
@@ -2599,42 +3248,50 @@ fn estimate_stride8_wire_scaled(
         prefix_lens,
         residuals,
         anchor_bytes,
-    } = build_stride8_eval_sample(context.eval_slots, context.eval_slice.len());
+    } = eval;
     let anchor_bytes = u64_to_usize(anchor_bytes);
 
-    // When the whole block's alphabet fits in 4-bit nibbles (`<= 16` bytes), reuse the full
-    // `sample.radix` for bigram entropy so sparse non-empty Stride8 residuals don't suffer
-    // small-sample downward bias and trigger in-sample `Symbol` overfitting.
-    let stride8_radix =
+    // Discover `Radix4` on the actual stripped `residuals` (matching `page/encode.rs`) so
+    // unstripped row lengths never trigger a bogus `SkeletonNibble16` template. Only reuse
+    // `sample.radix` as a `Nibble16` bigram-entropy fallback when stripped residuals have too few
+    // bigrams.
+    let stride8_entropy_fallback =
         (context.sample.radix.distinct_bytes <= 16).then_some(&context.sample.radix);
     let residual_estimate = estimate_framed_residuals_wire(
         &residuals,
         &anchors,
-        stride8_radix,
+        None,
+        stride8_entropy_fallback,
         AnchorMode::Stride8Prefix,
         context,
         scratch,
     );
     let full_anchor_count = (context.row_count as usize).div_ceil(STRIDE8_ROWS);
-    let anchor_scale = anchor_scale_override.unwrap_or_else(|| {
-        let active_anchor_groups = (context.sample.population_chunks as usize)
-            .saturating_mul(CHUNK_ROWS / STRIDE8_ROWS)
-            .min(full_anchor_count);
-        (active_anchor_groups as f64) / (anchors.len().max(1) as f64)
-    });
+    let active_anchor_count = context
+        .sample
+        .active_group_count()
+        .saturating_mul(CHUNK_ROWS / STRIDE8_ROWS)
+        .min(full_anchor_count);
+    let anchor_scale = anchor_scale_override
+        .unwrap_or_else(|| (active_anchor_count as f64) / (anchors.len().max(1) as f64));
     let raw_anchor_full = scale_bytes(anchor_bytes, anchor_scale);
     let flat_anchor_wire = wire_cost::flat_anchors_wire_len(full_anchor_count, raw_anchor_full);
-    let anchor_table_wire = if raw_anchor_full >= COMPACT_ANCHOR_MIN_BYTES {
-        let anchor_payload_wire = estimate_anchor_payload_wire(
+    let anchor_table_wire = if raw_anchor_full >= COMPACT_ANCHOR_MIN_BYTES
+        && let Some(anchor_payload_wire) = estimate_anchor_payload_wire(
             &anchors,
             anchor_bytes,
             anchor_scale,
             &residual_estimate,
             context,
             scratch,
+        ) {
+        let active_anchor_groups = active_anchor_count.div_ceil(PACKED_GROUP_SIZE);
+        let tok_counts_est = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
+            &anchor_lens,
+            full_anchor_count,
+            context.sample.has_nulls(),
+            active_anchor_groups,
         );
-        let tok_counts_est =
-            wire_cost::estimate_indexed_packed_u32_slice_scaled(&anchor_lens, full_anchor_count);
         flat_anchor_wire.min(wire_cost::symbol_flat_anchors_wire_len(
             tok_counts_est,
             anchor_payload_wire,
@@ -2642,9 +3299,11 @@ fn estimate_stride8_wire_scaled(
     } else {
         flat_anchor_wire
     };
-    let prefix_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled(
+    let prefix_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
         &prefix_lens,
         context.row_count as usize,
+        context.sample.has_nulls(),
+        context.sample.active_group_count(),
     );
     let wire = u64_to_usize(context.row_lens_wire)
         + prefix_lens_wire
@@ -2681,6 +3340,7 @@ fn estimate_prefix_dictionary_wire(
         &residuals,
         &[],
         None,
+        None,
         AnchorMode::PrefixDictionary,
         context,
         scratch,
@@ -2716,7 +3376,18 @@ fn estimate_whole_dictionary_prefilter(sample: &AnchorSample<'_>) -> WholeDictio
     let (distinct_raw_estimate, unique_bytes_estimate) =
         extrapolate_whole_dictionary_cardinality(sample);
     let distinct_estimate = distinct_raw_estimate + usize::from(sample.has_nulls());
-    let constant_fraction = (sample.constant_chunks as f64) / (sample.chunk_count as f64);
+    // When bitmap-guided on sparse-NULL blocks, every inactive all-NULL 64-row group is a
+    // constant group (`0` packed payload bytes in `MiniBlockIds`).
+    let total_groups = row_count.div_ceil(CHUNK_ROWS);
+    let active_groups = sample.active_group_count();
+    let inactive_groups = total_groups - active_groups;
+    let sampled_const_frac = (sample.constant_chunks as f64) / (sample.chunk_count.max(1) as f64);
+    let constant_fraction = if total_groups == 0 {
+        1.0
+    } else {
+        ((inactive_groups as f64) + (active_groups as f64) * sampled_const_frac)
+            / (total_groups as f64)
+    };
     let bit_width = if distinct_estimate <= 1 {
         0usize
     } else {
@@ -3164,5 +3835,470 @@ mod tests {
         assert_eq!(sample.sampled_slots as usize, 10);
         assert_eq!(sample.unique_rows.len(), 2);
         assert_eq!(sample.estimated_total_raw_bytes(), 10 * blob_len);
+    }
+
+    fn make_pseudo_random_bytes(len: usize, mut seed: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (seed >> 56) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sparse_null_strided_visit_finds_rare_blob_and_reports_exact_visited_all() {
+        use crate::{CompressionLevel, EncodeInput, FrseEncoder, ResidualMode};
+
+        // 100K rows (60K NULL, 40K valid): row 0 = "", row 1 = 1 MiB blob, rows 2..40K = "".
+        // Under CompressionLevel::Fast, single-pass Bresenham previously skipped row 1 and
+        // returned Empty (~85 B) for a 1 MiB block.
+        let row_count = 100_000usize;
+        let valid_count = 40_000usize;
+        let blob = make_pseudo_random_bytes(1024 * 1024, 0xA11C_E551_DEAD_BEEFu64);
+        let mut refs: Vec<&[u8]> = vec![b""; row_count];
+        refs[1] = &blob;
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        for i in 0..valid_count {
+            validity[i / 8] |= 1u8 << (i % 8);
+        }
+
+        let input = EncodeInput::slices(&refs).with_validity(&validity);
+        let mut enc = FrseEncoder::with_config(
+            CodecConfig::default().with_compression_level(CompressionLevel::Fast),
+        );
+        let est = enc.estimate(input).expect("estimate");
+        let buf = enc.encode(input).expect("encode");
+        assert_ne!(est.residual_mode(), ResidualMode::Empty);
+        assert!(
+            est.estimated_bytes() >= 512 * 1024,
+            "sparse-NULL 1 MiB blob estimate must not collapse to Empty, got {} B (actual {} B)",
+            est.estimated_bytes(),
+            buf.compressed_bytes()
+        );
+
+        // Direct contract check on `visit_strided_valid_rows`: returns `true` iff every valid row
+        // was visited without early stop, and `false` on early stop.
+        let src = SliceRows::new(&refs[..1000], Some(&validity[..125])).expect("rows");
+        let mut visited = 0usize;
+        let all = visit_strided_valid_rows(&src, 1000, 16, |_, _| {
+            visited += 1;
+            false
+        });
+        assert!(all && visited == 1000);
+        // Sparse-NULL (< 50% valid): 100 valid in 1000 rows.
+        let mut sparse_val = vec![0u8; 125];
+        for i in 0..100 {
+            sparse_val[i / 8] |= 1u8 << (i % 8);
+        }
+        let sparse_src = SliceRows::new(&refs[..1000], Some(&sparse_val)).expect("rows");
+        let mut seen_all = [false; 100];
+        let visited_all = visit_strided_valid_rows(&sparse_src, 100, 4, |idx, _| {
+            seen_all[idx] = true;
+            false
+        });
+        assert!(visited_all && seen_all.iter().all(|&v| v));
+        let mut stopped = 0usize;
+        let early = visit_strided_valid_rows(&sparse_src, 100, 4, |_, _| {
+            stopped += 1;
+            stopped >= 3
+        });
+        assert!(!early && stopped == 3);
+    }
+
+    #[test]
+    fn mostly_empty_rows_with_single_blob_keep_strided_estimate_bounded() {
+        use crate::{EncodeInput, FrseEncoder, ResidualMode};
+
+        // 500K empty strings + 1 x 1 MiB blob: `collect_strided_estimate_rows` must cap empty
+        // slice materialization and empty-row visits rather than allocating 500K `&[]` entries.
+        let row_count = 500_000usize;
+        let blob = make_pseudo_random_bytes(1024 * 1024, 0x1234_5678_9ABC_DEF0u64);
+        let mut refs: Vec<&[u8]> = vec![b""; row_count];
+        refs[123_456] = &blob;
+        let src = SliceRows::new(&refs, None).expect("rows");
+        let budget = SymbolTable::estimate_sample_budget(&CodecConfig::default());
+        let sampled = collect_strided_estimate_rows(&src, row_count, blob.len(), budget);
+        assert!(
+            sampled.rows.len() <= ESTIMATE_EMPTY_ROWS_CAP + 4096,
+            "mostly-empty strided sample must cap empty slices, got {}",
+            sampled.rows.len()
+        );
+
+        let mut enc = FrseEncoder::new();
+        let est = enc.estimate(EncodeInput::slices(&refs)).expect("estimate");
+        assert_ne!(est.residual_mode(), ResidualMode::Empty);
+        assert!(
+            est.estimated_bytes() >= 512 * 1024,
+            "mostly-empty block with 1 MiB blob must not estimate Empty, got {} B",
+            est.estimated_bytes()
+        );
+    }
+
+    #[test]
+    fn sparse_clustered_nulls_and_single_null_fixed_len_wire_estimates_stay_accurate() {
+        use crate::{AnchorMode, EncodeInput, FrseEncoder};
+
+        // 1. 100K rows with 99% clustered NULLs (1,024 active valid rows in 16 active 64-row
+        //    groups at start; 1,547 all-NULL groups): both WholeDictionary MiniBlockIds and
+        //    Direct ROW_LENS must price inactive all-NULL groups as constant-zero groups.
+        let row_count = 100_000usize;
+        let active_rows = 1_024usize;
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        for i in 0..active_rows {
+            validity[i / 8] |= 1u8 << (i % 8);
+        }
+
+        // 1a. Low-cardinality WholeDictionary with 99% clustered NULLs.
+        let dict_vals: Vec<Vec<u8>> = (0..16)
+            .map(|k| format!("category-value-{k:02}-payload").into_bytes())
+            .collect();
+        let dict_refs: Vec<&[u8]> = (0..row_count)
+            .map(|i| {
+                if i < active_rows {
+                    dict_vals[i % dict_vals.len()].as_slice()
+                } else {
+                    b""
+                }
+            })
+            .collect();
+        let mut enc = FrseEncoder::new();
+        let dict_input = EncodeInput::slices(&dict_refs).with_validity(&validity);
+        let dict_est = enc.estimate(dict_input).expect("estimate");
+        let dict_buf = enc.encode(dict_input).expect("encode");
+        assert_eq!(
+            dict_buf.as_page().anchor_mode(),
+            AnchorMode::WholeDictionary
+        );
+        let actual_dict = dict_buf.compressed_bytes() as u64;
+        assert!(
+            dict_est.estimated_bytes().abs_diff(actual_dict) * 5 <= actual_dict,
+            "99% clustered-NULL WholeDictionary estimate {} B drifted >20% from actual {} B",
+            dict_est.estimated_bytes(),
+            actual_dict
+        );
+
+        // 1b. Variable-length Direct with 99% clustered NULLs (would overestimate ROW_LENS by 25x
+        //     if active-group bit widths were scaled across all 1,547 all-NULL groups).
+        let var_owned: Vec<Vec<u8>> = (0..active_rows)
+            .map(|i| {
+                let len = 16 + (i * 37) % 120;
+                make_pseudo_random_bytes(len, (i as u64 + 1).wrapping_mul(GOLDEN_RATIO_64))
+            })
+            .collect();
+        let var_refs: Vec<&[u8]> = (0..row_count)
+            .map(|i| {
+                if i < active_rows {
+                    var_owned[i].as_slice()
+                } else {
+                    b""
+                }
+            })
+            .collect();
+        let var_input = EncodeInput::slices(&var_refs).with_validity(&validity);
+        let var_est = enc.estimate(var_input).expect("estimate");
+        let var_buf = enc.encode(var_input).expect("encode");
+        let actual_var = var_buf.compressed_bytes() as u64;
+        assert!(
+            var_est.estimated_bytes().abs_diff(actual_var) * 5 <= actual_var,
+            "99% clustered-NULL Direct estimate {} B drifted >20% from actual {} B",
+            var_est.estimated_bytes(),
+            actual_var
+        );
+
+        // 2. Fixed-length 36 B rows with a single NULL missed by sampling: must not collapse
+        //    ROW_LENS to MODE_CONSTANT (5 B).
+        let fixed_sample = vec![36u32; 1024];
+        let row_lens_est = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
+            &fixed_sample,
+            65_536,
+            true,
+            1024,
+        );
+        assert!(
+            row_lens_est >= 8_000,
+            "nullable fixed-length ROW_LENS estimate must not collapse to 5 B, got {row_lens_est}"
+        );
+    }
+
+    #[test]
+    fn whole_dictionary_and_stride8_anchor_estimate_match_emitter_contracts() {
+        use crate::{AnchorMode, EncodeInput, FrseEncoder};
+
+        // 1. Incompressible anchors: `estimate_anchor_payload_wire_standalone` must return `None`
+        //    rather than `raw_full` so callers never apply a phantom SymbolFlat offset discount.
+        let rand_anchors: Vec<Vec<u8>> = (0..512usize)
+            .map(|i| make_pseudo_random_bytes(16, (i as u64 + 7).wrapping_mul(GOLDEN_RATIO_64)))
+            .collect();
+        let rand_refs: Vec<&[u8]> = rand_anchors.iter().map(Vec::as_slice).collect();
+        let mut scratch = EncodeScratch::default();
+        assert!(
+            estimate_anchor_payload_wire_standalone(
+                &rand_refs,
+                1.0,
+                512 * 16,
+                true,
+                &CodecConfig::default(),
+                &mut scratch,
+            )
+            .is_none(),
+            "incompressible random anchors must not pretend to produce a SymbolFlat payload"
+        );
+
+        // 2. Distinct < COMPACT_WHOLE_DICT_MIN_ENTRIES (8 distinct 4 KiB JSON docs = 32 KiB):
+        //    emitter always writes Flat, so estimate must match Flat rather than claiming 5.5x
+        //    symbol compression.
+        let docs: Vec<Vec<u8>> = (0..8usize)
+            .map(|id| {
+                let mut doc = format!("{{\"doc_id\":{id},\"items\":[");
+                while doc.len() < 4_000 {
+                    doc.push_str("{\"field\":\"repeated-json-value\",\"count\":42},");
+                }
+                doc.push_str("{\"done\":true}]}");
+                doc.into_bytes()
+            })
+            .collect();
+        let doc_refs: Vec<&[u8]> = (0..1_000usize)
+            .map(|i| docs[i % docs.len()].as_slice())
+            .collect();
+        let mut enc = FrseEncoder::new();
+        let doc_est = enc
+            .estimate(EncodeInput::slices(&doc_refs))
+            .expect("estimate");
+        let doc_buf = enc.encode(EncodeInput::slices(&doc_refs)).expect("encode");
+        assert_eq!(doc_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        let doc_actual = doc_buf.compressed_bytes() as u64;
+        assert!(
+            doc_est.estimated_bytes().abs_diff(doc_actual) * 5 <= doc_actual,
+            "distinct<16 WholeDictionary estimate {} B drifted >20% from actual {} B",
+            doc_est.estimated_bytes(),
+            doc_actual
+        );
+
+        // 3. >16 MiB unique dictionary (10K distinct 2 KiB strings = 20 MiB, repeated twice):
+        //    prefilter must reject WholeDictionary up front (matching anchor.rs's 16 MiB abort).
+        let unique_10k: Vec<Vec<u8>> = (0..10_000usize)
+            .map(|i| {
+                let mut s = format!("KEY-{i:06}-").into_bytes();
+                s.resize(2_048, b'a' + narrow::<u8, _>(i % 26));
+                s
+            })
+            .collect();
+        let big_dict_refs: Vec<&[u8]> = (0..20_000usize)
+            .map(|i| unique_10k[i % 10_000].as_slice())
+            .collect();
+        let big_src = SliceRows::new(&big_dict_refs, None).expect("rows");
+        let big_sample = collect_anchor_sample(&big_src);
+        let choice = select_anchor_mode(
+            &big_sample,
+            &CodecConfig::default(),
+            WholeDictionaryCandidate::Included,
+            &mut scratch,
+        );
+        assert!(
+            !matches!(choice, AnchorChoice::WholeDictionary { .. }),
+            ">16 MiB unique WholeDictionary must be rejected by prefilter/viability"
+        );
+    }
+
+    #[test]
+    fn sampled_bytes_zero_with_rare_tail_blob_skips_whole_dictionary_and_estimates_blob() {
+        use crate::{EncodeInput, FrseEncoder, ResidualMode};
+
+        // 257 rows: rows[0..256] = "", rows[256] = 200 KiB random blob.
+        // `collect_small_block_chunks` samples rows[0..256] (`sampled_bytes == 0`), while
+        // `exact_total_raw_bytes == 200 KiB`. Must not fast-path WholeDictionary or return ~128 B.
+        let blob = make_pseudo_random_bytes(200 * 1024, 0xFACE_B00C_1122_3344u64);
+        let mut refs: Vec<&[u8]> = vec![b""; 257];
+        refs[256] = &blob;
+        let src = SliceRows::new(&refs, None).expect("rows");
+        let sample = collect_anchor_sample(&src);
+        assert_eq!(sample.sampled_bytes, 0);
+        let mut scratch = EncodeScratch::default();
+        let choice = select_anchor_mode(
+            &sample,
+            &CodecConfig::default(),
+            WholeDictionaryCandidate::Included,
+            &mut scratch,
+        );
+        assert!(matches!(
+            choice,
+            AnchorChoice::Framed(FramedChoice::Direct(None))
+        ));
+
+        let mut enc = FrseEncoder::new();
+        let est = enc.estimate(EncodeInput::slices(&refs)).expect("estimate");
+        let buf = enc.encode(EncodeInput::slices(&refs)).expect("encode");
+        assert_ne!(est.residual_mode(), ResidualMode::Empty);
+        let actual = buf.compressed_bytes() as u64;
+        assert!(
+            est.estimated_bytes().abs_diff(actual) * 5 <= actual,
+            "rare tail blob estimate {} B drifted >20% from actual {} B",
+            est.estimated_bytes(),
+            actual
+        );
+    }
+
+    #[test]
+    fn stride8_sorted_hex_with_constant_prefix_discovers_nibble16_not_bogus_skeleton() {
+        use crate::{AnchorMode, EncodeInput, FrseEncoder, ResidualMode};
+
+        // Sorted 16-byte hex rows sharing a 4-byte constant prefix ("0000" + 12 hex digits):
+        // unstripped sample length histogram is 100% length-16, which previously caused
+        // `Radix4Candidate::discover` on stripped Stride8 residuals to try a bogus length-16
+        // skeleton and miss Nibble16.
+        let hex = b"0123456789abcdef";
+        let mut h = 0x517C_C1B7_2722_0A95u64;
+        let mut rows_owned: Vec<Vec<u8>> = (0..8_192usize)
+            .map(|_| {
+                let mut row = Vec::with_capacity(16);
+                row.extend_from_slice(b"0000");
+                for _ in 0..12 {
+                    h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    row.push(hex[((h >> 56) & 15) as usize]);
+                }
+                row
+            })
+            .collect();
+        rows_owned.sort_unstable();
+        let refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let src = SliceRows::new(&refs, None).expect("rows");
+        let sample = collect_anchor_sample(&src);
+        let mut scratch = EncodeScratch::default();
+        let row_lens_wire =
+            wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, refs.len())
+                as u64;
+        let budget = SymbolTable::estimate_sample_budget(&CodecConfig::default());
+        let est = estimate_stride8_strided(
+            &src,
+            &sample,
+            &CodecConfig::default(),
+            row_lens_wire,
+            budget,
+            &mut scratch,
+        );
+        assert_eq!(est.anchor_mode, AnchorMode::Stride8Prefix);
+        assert_eq!(
+            est.residual_mode,
+            ResidualMode::Nibble16,
+            "Stride8 estimate on stripped hex residuals must discover Nibble16, got {:?}",
+            est.residual_mode
+        );
+
+        let mut enc = FrseEncoder::new();
+        let full_est = enc.estimate(EncodeInput::slices(&refs)).expect("estimate");
+        let full_buf = enc.encode(EncodeInput::slices(&refs)).expect("encode");
+        let actual = full_buf.compressed_bytes() as u64;
+        assert!(
+            full_est.estimated_bytes().abs_diff(actual) * 5 <= actual,
+            "sorted hex estimate {} B drifted >20% from actual {} B",
+            full_est.estimated_bytes(),
+            actual
+        );
+    }
+
+    #[test]
+    fn nullable_direct_symbol_estimate_accounts_for_nulls_in_residual_token_offsets() {
+        use crate::{AnchorMode, EncodeInput, FrseEncoder, ResidualMode};
+
+        // 32,768 rows with 50% scattered NULLs: valid rows are fixed-length 72-byte structured
+        // strings (>64 B and >64 distinct ASCII bytes so Direct+Symbol wins naturally) encoding to
+        // constant-width Symbol tokens. Omitting NULLs from `residual_token_offsets` previously
+        // caused `SLOT_RESIDUALS` token counts to collapse to 5 B (MODE_CONSTANT).
+        let row_count = 32_768usize;
+        let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/!@#$%^&*()_";
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        let owned: Vec<Vec<u8>> = (0..row_count)
+            .map(|i| {
+                if i % 2 == 0 {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                    let a = alpha[i % alpha.len()] as char;
+                    let b = alpha[(i / alpha.len()) % alpha.len()] as char;
+                    let c = alpha[(i / (alpha.len() * alpha.len())) % alpha.len()] as char;
+                    format!(
+                        "[{a}{b}{c}] the quick brown fox jumps over the lazy dog; event payload tag!"
+                    )
+                    .into_bytes()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let input = EncodeInput::slices(&refs).with_validity(&validity);
+        let mut enc = FrseEncoder::new();
+        let est = enc.estimate(input).expect("estimate");
+        let buf = enc.encode(input).expect("encode");
+        assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
+        assert_eq!(buf.as_page().residual_mode(), ResidualMode::Symbol);
+        let actual = buf.compressed_bytes() as u64;
+        assert!(
+            est.estimated_bytes().abs_diff(actual) * 10 <= actual,
+            "50%-NULL Direct+Symbol estimate {} B drifted >10% from actual {} B",
+            est.estimated_bytes(),
+            actual
+        );
+    }
+
+    #[test]
+    fn stride8_giant_rows_stay_bounded_in_strided_estimation() {
+        // 16 x 1 MiB rows (2 Stride8 groups) sharing a 256-byte prefix: estimation must cap
+        // sampled bytes near `1.5 * budget` rather than scanning all 16 MiB verbatim.
+        let prefix = vec![b'P'; 256];
+        let owned: Vec<Vec<u8>> = (0..16usize)
+            .map(|i| {
+                let mut row = Vec::with_capacity(1024 * 1024);
+                row.extend_from_slice(&prefix);
+                let tail = make_pseudo_random_bytes(
+                    1024 * 1024 - 256,
+                    (i as u64 + 1).wrapping_mul(GOLDEN_RATIO_64),
+                );
+                row.extend_from_slice(&tail);
+                row
+            })
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let src = SliceRows::new(&refs, None).expect("rows");
+        let budget = SymbolTable::estimate_sample_budget(&CodecConfig::default());
+        let collected = collect_strided_stride8_sample(&src, refs.len(), 16 * 1024 * 1024, budget);
+        let sampled_payload: usize = collected
+            .eval
+            .anchors
+            .iter()
+            .map(|s| s.len())
+            .sum::<usize>()
+            + collected
+                .eval
+                .residuals
+                .iter()
+                .map(|s| s.len())
+                .sum::<usize>();
+        assert!(
+            sampled_payload <= budget * 2,
+            "giant Stride8 estimation sampled {sampled_payload} B (budget {budget} B)"
+        );
+        assert!(!collected.is_full);
+        assert!(collected.anchor_scale > 1.0 && collected.residual_scale > 1.0);
+    }
+
+    #[test]
+    fn extrapolate_whole_dictionary_unique_bytes_never_exceeds_exact_total_raw() {
+        // Clustered-NULL sample where linear unseen extrapolation exceeds `distinct_max`:
+        // `unique_bytes_estimate` must use clamped `(distinct_estimate - observed_unique)` and
+        // never exceed `exact_total_raw_bytes`.
+        let row_count = 4_096usize;
+        let owned: Vec<Vec<u8>> = (0..row_count)
+            .map(|i| format!("unique-record-identifier-{i:06}-padding-xyz").into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let src = SliceRows::new(&refs, None).expect("rows");
+        let sample = collect_anchor_sample(&src);
+        let (distinct_est, unique_bytes_est) = extrapolate_whole_dictionary_cardinality(&sample);
+        assert!(distinct_est <= sample.valid_count());
+        assert!(
+            unique_bytes_est <= sample.estimated_total_raw_bytes(),
+            "unique_bytes_estimate ({unique_bytes_est}) exceeded exact total raw ({})",
+            sample.estimated_total_raw_bytes()
+        );
     }
 }
