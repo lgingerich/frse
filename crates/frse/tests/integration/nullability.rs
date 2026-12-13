@@ -1,21 +1,8 @@
 use crate::roundtrip::verify_block_roundtrip_and_queries;
+use crate::{bit_is_set, build_validity};
 use frse::{
     AnchorMode, CodecConfig, DecodeOptions, FrseBuf, FrseCodec, FrseError, FrsePage, ResidualMode,
 };
-
-fn build_validity(mask: &[bool]) -> Vec<u8> {
-    let mut bytes = vec![0u8; mask.len().div_ceil(8)];
-    for (row_idx, &valid) in mask.iter().enumerate() {
-        if valid {
-            bytes[row_idx >> 3] |= 1u8 << (row_idx & 7);
-        }
-    }
-    bytes
-}
-
-fn bit_is_set(bitmap: &[u64], row_idx: usize) -> bool {
-    ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
-}
 
 fn assert_bitmap(
     rows: &[Option<&[u8]>],

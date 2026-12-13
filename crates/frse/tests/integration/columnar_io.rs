@@ -1,16 +1,5 @@
-type TestBlock = (&'static str, FrseBuf<Vec<u8>>, Vec<Option<Vec<u8>>>);
-
+use crate::{TestBlock, TestRng, build_validity};
 use frse::{AnchorMode, CodecConfig, FrseBuf, FrseCodec, FrseError, FrsePage, ResidualMode};
-
-fn build_validity(mask: &[bool]) -> Vec<u8> {
-    let mut bytes = vec![0u8; mask.len().div_ceil(8)];
-    for (row_idx, &valid) in mask.iter().enumerate() {
-        if valid {
-            bytes[row_idx >> 3] |= 1u8 << (row_idx & 7);
-        }
-    }
-    bytes
-}
 
 fn flatten_with_prefix<O>(
     rows: &[&[u8]],
@@ -326,18 +315,7 @@ fn german_string_views_encode_and_error_paths() {
 
 /// Build representative blocks spanning all 4 AnchorModes and all 6 ResidualModes (with NULLs).
 fn build_diverse_blocks() -> Vec<TestBlock> {
-    let mut rng_state = 0x1234_5678_9ABC_DEF0u64;
-    let mut next_u64 = || {
-        rng_state = rng_state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        rng_state
-    };
-    let mut next_hex = |len: usize| -> Vec<u8> {
-        (0..len)
-            .map(|_| b"0123456789abcdef"[(next_u64() >> 60) as usize])
-            .collect()
-    };
+    let mut rng = TestRng::new(0x1234_5678_9ABC_DEF0);
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let codec = FrseCodec::default();
     let mut blocks = Vec::new();
@@ -382,15 +360,15 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
                     b"N/A".to_vec()
                 } else {
                     let mut uuid = Vec::with_capacity(36);
-                    uuid.extend_from_slice(&next_hex(8));
+                    uuid.extend_from_slice(&rng.next_hex(8));
                     uuid.push(b'-');
-                    uuid.extend_from_slice(&next_hex(4));
+                    uuid.extend_from_slice(&rng.next_hex(4));
                     uuid.push(b'-');
-                    uuid.extend_from_slice(&next_hex(4));
+                    uuid.extend_from_slice(&rng.next_hex(4));
                     uuid.push(b'-');
-                    uuid.extend_from_slice(&next_hex(4));
+                    uuid.extend_from_slice(&rng.next_hex(4));
                     uuid.push(b'-');
-                    uuid.extend_from_slice(&next_hex(12));
+                    uuid.extend_from_slice(&rng.next_hex(12));
                     uuid
                 }
             })
@@ -417,7 +395,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
     // 3. Direct + Nibble16 (variable-length hex).
     {
         let storage: Vec<Vec<u8>> = (0..140usize)
-            .map(|row_idx| next_hex(10 + (row_idx % 35)))
+            .map(|row_idx| rng.next_hex(10 + (row_idx % 35)))
             .collect();
         let mask: Vec<bool> = (0..140).map(|row_idx| row_idx % 10 != 2).collect();
         let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
@@ -439,7 +417,7 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let storage: Vec<Vec<u8>> = (0..140usize)
             .map(|row_idx| {
                 (0..12 + (row_idx % 25))
-                    .map(|_| B64[((next_u64() >> 58) & 63) as usize])
+                    .map(|_| B64[((rng.next_u64() >> 58) & 63) as usize])
                     .collect()
             })
             .collect();
@@ -516,9 +494,9 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
             .map(|row_idx| {
                 vec![
                     u8::try_from(row_idx).unwrap(),
-                    (next_u64() >> 56) as u8,
-                    (next_u64() >> 56) as u8,
-                    (next_u64() >> 56) as u8,
+                    (rng.next_u64() >> 56) as u8,
+                    (rng.next_u64() >> 56) as u8,
+                    (rng.next_u64() >> 56) as u8,
                 ]
             })
             .collect();

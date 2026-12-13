@@ -1,4 +1,5 @@
 use crate::corpus::{Regime, generate_column};
+use crate::test_configs as configs;
 use frse::{
     AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseError, FrsePage,
     ResidualMode,
@@ -9,14 +10,6 @@ const FLAG_ALL_ASCII: u16 = 1 << 8;
 const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
 const FLAG_ANCHOR_FRONT_CODED: u16 = 1 << 10;
 const FLAG_ANCHOR_SYMBOL: u16 = 1 << 11;
-
-fn configs() -> [CodecConfig; 3] {
-    [
-        crate::test_config(256, 2),
-        crate::test_config(1024, 3),
-        crate::test_config(4096, 4),
-    ]
-}
 
 fn read_flags(wire: &[u8]) -> u16 {
     u16::from_le_bytes([wire[6], wire[7]])

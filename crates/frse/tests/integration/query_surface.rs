@@ -1,22 +1,7 @@
-type TestBlock = (&'static str, FrseBuf<Vec<u8>>, Vec<Option<Vec<u8>>>);
-
 use std::ops::Bound;
 
+use crate::{TestBlock, TestRng, bit_is_set, build_validity};
 use frse::{AnchorMode, FrseBuf, FrseCodec, FrseError, FrsePage, PageFilter, ResidualMode};
-
-fn build_validity(mask: &[bool]) -> Vec<u8> {
-    let mut bytes = vec![0u8; mask.len().div_ceil(8)];
-    for (row_idx, &valid) in mask.iter().enumerate() {
-        if valid {
-            bytes[row_idx >> 3] |= 1u8 << (row_idx & 7);
-        }
-    }
-    bytes
-}
-
-fn bit_is_set(bitmap: &[u64], row: usize) -> bool {
-    ((bitmap[row >> 6] >> (row & 63)) & 1) != 0
-}
 
 fn filter_with_mask<'a>(page: FrsePage<'a>, mask: Option<&'a [u64]>) -> PageFilter<'a> {
     let filter = page.filter();
@@ -79,18 +64,7 @@ fn assert_bitmap_masked(
 }
 
 fn build_query_blocks() -> Vec<TestBlock> {
-    let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next_u64 = || {
-        rng_state = rng_state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        rng_state
-    };
-    let mut next_hex = |len: usize| -> Vec<u8> {
-        (0..len)
-            .map(|_| b"0123456789abcdef"[(next_u64() >> 60) as usize])
-            .collect()
-    };
+    let mut rng = TestRng::new(0x9E37_79B9_7F4A_7C15);
     const BASE64_URL: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let codec = FrseCodec::default();
@@ -134,15 +108,15 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let storage: Vec<Vec<u8>> = (0..130usize)
             .map(|_| {
                 let mut uuid = Vec::with_capacity(36);
-                uuid.extend_from_slice(&next_hex(8));
+                uuid.extend_from_slice(&rng.next_hex(8));
                 uuid.push(b'-');
-                uuid.extend_from_slice(&next_hex(4));
+                uuid.extend_from_slice(&rng.next_hex(4));
                 uuid.push(b'-');
-                uuid.extend_from_slice(&next_hex(4));
+                uuid.extend_from_slice(&rng.next_hex(4));
                 uuid.push(b'-');
-                uuid.extend_from_slice(&next_hex(4));
+                uuid.extend_from_slice(&rng.next_hex(4));
                 uuid.push(b'-');
-                uuid.extend_from_slice(&next_hex(12));
+                uuid.extend_from_slice(&rng.next_hex(12));
                 uuid
             })
             .collect();
@@ -167,7 +141,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
     // 3. Direct + Nibble16 (dirty PFOR exception).
     {
         let mut storage: Vec<Vec<u8>> = (0..130usize)
-            .map(|row_idx| next_hex(18 + (row_idx % 15)))
+            .map(|row_idx| rng.next_hex(18 + (row_idx % 15)))
             .collect();
         storage[5] = b"ZZ_EXCEPTION_TAIL".to_vec();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
@@ -182,7 +156,7 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let storage: Vec<Vec<u8>> = (0..130usize)
             .map(|row_idx| {
                 (0..16 + (row_idx % 17))
-                    .map(|_| BASE64_URL[((next_u64() >> 58) & 63) as usize])
+                    .map(|_| BASE64_URL[((rng.next_u64() >> 58) & 63) as usize])
                     .collect()
             })
             .collect();

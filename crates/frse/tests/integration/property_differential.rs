@@ -1,19 +1,6 @@
+use crate::{bit_is_set, build_validity};
 use frse::{DecodeOptions, FrseCodec, FrsePage};
 use proptest::prelude::*;
-
-fn build_validity(mask: &[bool]) -> Vec<u8> {
-    let mut bytes = vec![0u8; mask.len().div_ceil(8)];
-    for (row_idx, &valid) in mask.iter().enumerate() {
-        if valid {
-            bytes[row_idx >> 3] |= 1u8 << (row_idx & 7);
-        }
-    }
-    bytes
-}
-
-fn bit_is_set(bitmap: &[u64], row_idx: usize) -> bool {
-    ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
-}
 
 /// Strategy producing columns exercising SIMD boundary lengths (0, 1, 7, 8, 12, 13, 15, 16, 17,
 /// 31, 32, 33, 48, 63, 64, 65), structured prefixes, hex/UUID + PFOR outliers, and arbitrary bytes.

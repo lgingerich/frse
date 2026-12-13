@@ -1,4 +1,5 @@
 use crate::corpus::{Regime, generate_column};
+use crate::test_configs;
 use frse::{
     AnchorMode, CodecConfig, DecodeOptions, FrseBuf, FrseCodec, FrsePage, ResidualMode, SymbolWidth,
 };
@@ -22,14 +23,6 @@ fn symbol_info(buf: &FrseBuf<Vec<u8>>) -> (u16, SymbolWidth) {
         SymbolWidth::U8
     };
     (count, width)
-}
-
-fn test_configs() -> [CodecConfig; 3] {
-    [
-        crate::test_config(256, 2),
-        crate::test_config(1024, 3),
-        crate::test_config(4096, 4),
-    ]
 }
 
 pub(crate) fn verify_block_roundtrip_and_queries(block: &FrseBuf<Vec<u8>>, rows: &[&[u8]]) {

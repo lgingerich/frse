@@ -35,6 +35,57 @@ mod row_bounds;
 mod wire_golden;
 mod wire_safety;
 
+/// Shared fixture tuple: `(label, encoded_buf, expected_rows)`.
+pub(crate) type TestBlock = (&'static str, frse::FrseBuf<Vec<u8>>, Vec<Option<Vec<u8>>>);
+
+/// Pack a boolean validity mask into an Arrow-compatible LSB-first byte bitmap.
+pub(crate) fn build_validity(mask: &[bool]) -> Vec<u8> {
+    let mut bytes = vec![0u8; mask.len().div_ceil(8)];
+    for (row_idx, &valid) in mask.iter().enumerate() {
+        if valid {
+            bytes[row_idx >> 3] |= 1u8 << (row_idx & 7);
+        }
+    }
+    bytes
+}
+
+/// Test whether `row_idx` is set in a 64-bit word bitmap.
+pub(crate) fn bit_is_set(bitmap: &[u64], row_idx: usize) -> bool {
+    ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
+}
+
+/// Standard 3-tier codec configurations exercised by roundtrip and wire-safety tests.
+pub(crate) fn test_configs() -> [frse::CodecConfig; 3] {
+    [
+        test_config(256, 2),
+        test_config(1024, 3),
+        test_config(4096, 4),
+    ]
+}
+
+/// Deterministic Knuth LCG PRNG for integration test fixtures.
+pub(crate) struct TestRng(u64);
+
+impl TestRng {
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0
+    }
+
+    pub(crate) fn next_hex(&mut self, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|_| b"0123456789abcdef"[(self.next_u64() >> 60) as usize])
+            .collect()
+    }
+}
+
 /// Build a [`frse::CodecConfig`] from values the test knows are in range.
 #[cfg(feature = "ablation")]
 fn test_config(symbols_max: u16, train_rounds: u8) -> frse::CodecConfig {
