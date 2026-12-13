@@ -1,12 +1,15 @@
-//! Unified deterministic in-place token-BPE symbol dictionary trainer and caller-owned
+//! Deterministic symbol dictionary trainer (`U8` `TokBPE` + `U12` `Geo-LPM-BPE`) and caller-owned
 //! [`EncodeScratch`] workspace.
 //!
 //! Submodules:
 //! - [`sample`]: Single-pass byte scanning, proportional `extra` budgeting, evenly-strided
-//!   long-row tiling, and unbiased U8/U12 sub-striding.
-//! - [`bpe`]: Flat in-place token-stream BPE (`TokBPE`), [`BpeWorkspace`], and [`CandidateTable`].
+//!   long-row tiling, and unbiased sub-striding.
+//! - [`bpe`]: Shared [`BpeWorkspace`] / [`CandidateTable`] / [`PairTable`] and `U8` flat in-place
+//!   token-stream BPE (`TokBPE`).
+//! - [`lpm_bpe`]: `U12` geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`).
 
 mod bpe;
+mod lpm_bpe;
 mod sample;
 
 use std::cmp::Reverse;
@@ -15,6 +18,7 @@ use std::sync::Arc;
 use bpe::{
     BYTES_PER_SLOT, BpeStageParams, BpeWorkspace, CandidateKind, CandidateTable, run_token_bpe,
 };
+use lpm_bpe::{LpmBpeStage, run_lpm_bpe_u12};
 use sample::{ByteScan, scan_present_bytes};
 use sample::{TrainingSplit, collect_training_and_validation_samples};
 
@@ -334,7 +338,7 @@ fn run_training_and_select<'a, R: RowSource<'a>, E: RowSource<'a>, T>(
 
 /// Golden-ratio step coprime to `n` (`n >= 1`) so visiting `(k * step) % n` covers `0..n`
 /// uniformly across start, middle, and end.
-const fn golden_coprime_step(n: usize) -> usize {
+pub(super) const fn golden_coprime_step(n: usize) -> usize {
     let mut step = ((n as u64).wrapping_mul(2_654_435_761) >> 32) as usize;
     if step == 0 {
         step = 1;
@@ -357,7 +361,7 @@ const fn golden_coprime_step(n: usize) -> usize {
 }
 
 /// 8 KiB L1d-resident exact bigram + unigram entropy check that fast-rejects incompressible
-/// 256-byte binary (random/encrypted/compressed) before running 10–14 rounds of `U12` TokBPE.
+/// 256-byte binary (random/encrypted/compressed) before running `U12` `Geo-LPM-BPE`.
 ///
 /// Steps across `samples` with [`golden_coprime_step`] so start, middle, end, and `extra` slices
 /// are all represented (immune to distribution-shift blocks with a random prefix).
@@ -473,7 +477,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>, E: RowSource<'a>>(
         stage_sample_budget(usize::from(schedule.symbols_max), scanned_raw).max(u8_budget);
     let split =
         collect_training_and_validation_samples(rows, extra, scan, projected_raw, u12_budget, true);
-    let (u8_train, u8_train_bytes) = split.sub_stride_u8_train(u8_budget);
+    let (u8_train, u8_train_bytes) = split.sub_stride_train(u8_budget);
     let u8_total_est = run_u8_stage(bpe, &u8_train, u8_train_bytes, scan.present, schedule);
     if !u12_beats_margin(
         u8_total_est,
@@ -502,7 +506,6 @@ fn run_u8_stage(
         final_cap: 256,
         rounds: schedule.bpe_rounds,
         train_scale,
-        is_u12: false,
     };
     let (u8_selected, u8_train_tokens) = run_token_bpe(bpe, &stage);
     assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
@@ -522,33 +525,46 @@ fn run_u12_and_select(
     schedule: StageSchedule,
 ) -> CandidateKind {
     let projected_raw = u64_to_usize(schedule.projected_raw);
-    let u12_train_scale = (schedule.projected_raw as f64) / f64::from(split.train_bytes);
-    let stage = BpeStageParams {
-        train_samples: &split.train,
+    let stage = LpmBpeStage {
+        split,
         present,
         distinct_bytes: schedule.distinct_bytes,
         final_cap: schedule.symbols_max,
         rounds: schedule.bpe_rounds,
-        train_scale: u12_train_scale,
-        is_u12: true,
+        projected_raw: schedule.projected_raw,
     };
-    let (mut active_wide_symbols, _) = run_token_bpe(bpe, &stage);
-    if active_wide_symbols.len() <= 256 {
-        return CandidateKind::U8;
-    }
+    let mut active_wide_symbols = run_lpm_bpe_u12(bpe, short2, &stage);
     active_wide_symbols.sort_unstable();
     bpe.active.compact_sorted(&active_wide_symbols);
     bpe.loaded = None;
 
     let (eval_samples, eval_scale, _has_holdout) = split.eval_samples(projected_raw);
-    let u12_total_est =
-        evaluate_candidate(bpe, short2, CandidateKind::U12, eval_samples, eval_scale);
     let u8_total_est = if schedule.distinct_bytes == 256 {
         let eval_bytes: usize = eval_samples.iter().map(|row| row.len()).sum();
         (bpe.u8_stash.wire_len() as u64) + f64_to_usize((eval_bytes as f64) * eval_scale) as u64
     } else {
         evaluate_candidate(bpe, short2, CandidateKind::U8, eval_samples, eval_scale)
     };
+    if bpe.active.spans.len() <= 256 {
+        // U12's larger sample and stepping-stone headroom can coalesce into `<= 256` long phrases
+        // that fit a `U8` table and beat `bpe.u8_stash`. Evaluate as `U8` and promote if better.
+        let wide_as_u8_est = evaluate_candidate_with_width(
+            bpe,
+            short2,
+            CandidateKind::U12,
+            SymbolWidth::U8,
+            eval_samples,
+            eval_scale,
+        );
+        if wide_as_u8_est < u8_total_est {
+            bpe.u8_stash.copy_all_from(&bpe.active);
+            bpe.loaded = None;
+        }
+        return CandidateKind::U8;
+    }
+
+    let u12_total_est =
+        evaluate_candidate(bpe, short2, CandidateKind::U12, eval_samples, eval_scale);
     if u12_beats_margin(
         u8_total_est,
         u12_total_est,
@@ -564,6 +580,24 @@ fn evaluate_candidate(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     candidate: CandidateKind,
+    eval_samples: &[&[u8]],
+    eval_scale: f64,
+) -> u64 {
+    evaluate_candidate_with_width(
+        bpe,
+        short2,
+        candidate,
+        candidate.width(),
+        eval_samples,
+        eval_scale,
+    )
+}
+
+fn evaluate_candidate_with_width(
+    bpe: &mut BpeWorkspace,
+    short2: &mut Short2Scratch,
+    candidate: CandidateKind,
+    width: SymbolWidth,
     eval_samples: &[&[u8]],
     eval_scale: f64,
 ) -> u64 {
@@ -607,9 +641,9 @@ fn evaluate_candidate(
         }
     }
     let table_wire = bpe.candidate_table(candidate).wire_len() as u64;
-    let payload_eval_bytes = match candidate {
-        CandidateKind::U8 => eval_tokens as u64,
-        CandidateKind::U12 => (eval_tokens as u64 * 3).div_ceil(2),
+    let payload_eval_bytes = match width {
+        SymbolWidth::U8 => eval_tokens as u64,
+        SymbolWidth::U12 => (eval_tokens as u64 * 3).div_ceil(2),
     };
     table_wire + f64_to_usize((payload_eval_bytes as f64) * eval_scale) as u64
 }
@@ -1282,7 +1316,7 @@ mod tests {
             "proportional extra budget must never starve extra anchors in U12 train"
         );
 
-        let (u8_train, u8_bytes) = split.sub_stride_u8_train(16 * 1024);
+        let (u8_train, u8_bytes) = split.sub_stride_train(16 * 1024);
         assert!(u8_bytes > 0);
         let extra_in_u8 = u8_train
             .iter()
@@ -1483,5 +1517,91 @@ mod tests {
         );
         assert_eq!(skewed_tbl.width(), SymbolWidth::U12);
         assert!(skewed_tbl.has_multi_byte_phrases());
+    }
+
+    #[test]
+    fn progressive_train_budget_covers_rows_and_extra_uniformly() {
+        let rows_owned: Vec<Vec<u8>> = (0..2000usize)
+            .map(|i| format!("row-{i:04}-payload-0123456789abcdef0123456789abcdef").into_bytes())
+            .collect();
+        let rows_vec: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let extra_owned: Vec<Vec<u8>> = (0..300usize)
+            .map(|i| format!("EXTRA-{i:04}-anchor-prefix-value-xyz").into_bytes())
+            .collect();
+        let extra_vec: Vec<&[u8]> = extra_owned.iter().map(Vec::as_slice).collect();
+
+        let rows = rows_vec.as_slice();
+        let extra = extra_vec.as_slice();
+        let scan = scan_present_bytes(&rows, &extra);
+        let raw = u64_to_usize(scan.scanned_raw());
+        let split =
+            collect_training_and_validation_samples(&rows, &extra, &scan, raw, 64 * 1024, true);
+
+        let mut seen_start = false;
+        let mut seen_end = false;
+        let mut seen_extra = false;
+        let (visited, all) = split.for_each_train_budget(16 * 1024, |slice| {
+            if slice.starts_with(b"row-0") {
+                seen_start = true;
+            } else if slice.starts_with(b"row-1") {
+                seen_end = true;
+            } else if slice.starts_with(b"EXTRA-") {
+                seen_extra = true;
+            }
+        });
+        assert!(!all && visited >= 16 * 1024 && visited < split.train_bytes as usize);
+        assert!(
+            seen_start && seen_end && seen_extra,
+            "progressive traversal must cover start, end, and extra slices"
+        );
+
+        let mut full_bytes = 0usize;
+        let (visited_full, all_full) =
+            split.for_each_train_budget(split.train_bytes as usize, |s| {
+                full_bytes += s.len();
+            });
+        assert!(all_full);
+        assert_eq!(visited_full, split.train_bytes as usize);
+        assert_eq!(full_bytes, split.train_bytes as usize);
+    }
+
+    #[test]
+    fn u12_coalesced_vocab_promotes_to_u8_when_under_256_symbols() {
+        // 100 random 16-byte hex tokens concatenated in pairs (256 KiB raw, 16-char alphabet):
+        // U8 alone chokes on 256 competing hex bigrams, while U12's stepping-stone headroom
+        // coalesces them into <= 256 long phrases and promotes the superior table as U8.
+        let hex = b"0123456789abcdef";
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let pool: Vec<Vec<u8>> = (0..100usize)
+            .map(|_| {
+                (0..16)
+                    .map(|_| hex[u64_to_usize(splitmix64(&mut rng)) & 15])
+                    .collect()
+            })
+            .collect();
+        let rows_owned: Vec<Vec<u8>> = (0..8_192usize)
+            .map(|i| {
+                let mut row = pool[i % 100].clone();
+                row.extend_from_slice(&pool[(i / 100) % 100]);
+                row
+            })
+            .collect();
+        let rows_vec: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let rows = rows_vec.as_slice();
+        let total_raw: usize = rows.iter().map(|r| r.len()).sum();
+
+        let mut scratch = EncodeScratch::default();
+        let (tbl, enc) =
+            SymbolTable::train_scaled(&rows, total_raw, &CodecConfig::default(), &mut scratch);
+        assert_eq!(tbl.width(), SymbolWidth::U8);
+        assert!(usize::from(tbl.symbol_count()) <= 256);
+        let mut payload = Vec::new();
+        let mut offsets = Vec::new();
+        enc.encode_rows_uniform(&rows, scratch.short2_mut(), &mut offsets, &mut payload);
+        assert!(
+            tbl.wire_len() + payload.len() < total_raw / 6,
+            "promoted U8 table should compress 100-token hex pairs by >6x, got {} B",
+            tbl.wire_len() + payload.len()
+        );
     }
 }

@@ -776,14 +776,14 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
             row
         })
         .collect();
-    // Duplicate several adjacent and non-adjacent rows so identical suffixes land on different
-    // residual token parities inside Stride8Prefix/Sym/U12.
+    // Duplicate several adjacent rows within their 8-row groups (preserving Stride8 group
+    // alignment) so identical suffixes land on varying odd/even U12 residual token parities.
     let sample0 = url_storage[10].clone();
-    url_storage.insert(11, sample0.clone());
-    url_storage.insert(12, sample0.clone());
+    url_storage[11] = sample0.clone();
+    url_storage[12] = sample0.clone();
     let sample1 = url_storage[75].clone();
-    url_storage.insert(76, sample1.clone());
-    url_storage.insert(77, sample1.clone());
+    url_storage[76] = sample1.clone();
+    url_storage[77] = sample1.clone();
     let url_refs: Vec<&[u8]> = url_storage.iter().map(Vec::as_slice).collect();
     let stride8_block = FrseCodec::with_config(crate::test_config(4096, 5))
         .encode(&url_refs)

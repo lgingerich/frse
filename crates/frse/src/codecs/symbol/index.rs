@@ -383,6 +383,31 @@ impl PhraseIndex {
         (1, single[usize::from(source[position])])
     }
 
+    /// Stream every greedy longest-match `(phrase_len, code)` pair in `source` through `on_match`,
+    /// using the 8-byte fast path while `>= 8` bytes remain and the tail matcher for the final
+    /// `< 8` bytes.
+    #[inline(always)]
+    pub(super) fn for_each_match_with_len<T: PhraseTail + ?Sized>(
+        &self,
+        source: &[u8],
+        tails: &T,
+        single: &[u16; 256],
+        short2_lut: &[u16],
+        mut on_match: impl FnMut(usize, u16),
+    ) {
+        let mut position = 0usize;
+        while position + 8 <= source.len() {
+            let (len, code) = self.match_fast8_lut(source, position, tails, single, short2_lut);
+            on_match(len, code);
+            position += len;
+        }
+        while position < source.len() {
+            let (len, code) = self.match_tail_lut(source, position, single, short2_lut);
+            on_match(len, code);
+            position += len;
+        }
+    }
+
     /// Stream every greedy longest-match code in `source` through `on_code`, using the 8-byte
     /// fast path while `>= 8` bytes remain and the tail matcher for the final `< 8` bytes.
     #[inline(always)]
@@ -394,17 +419,7 @@ impl PhraseIndex {
         short2_lut: &[u16],
         mut on_code: impl FnMut(u16),
     ) {
-        let mut position = 0usize;
-        while position + 8 <= source.len() {
-            let (len, code) = self.match_fast8_lut(source, position, tails, single, short2_lut);
-            on_code(code);
-            position += len;
-        }
-        while position < source.len() {
-            let (len, code) = self.match_tail_lut(source, position, single, short2_lut);
-            on_code(code);
-            position += len;
-        }
+        self.for_each_match_with_len(source, tails, single, short2_lut, |_, code| on_code(code));
     }
 }
 
@@ -642,7 +657,7 @@ impl Short2Scratch {
     /// Insert one `(key, code)` entry during trainer `PhraseIndex` rebuilds, recording `key` for
     /// sparse teardown.
     #[inline(always)]
-    fn insert(&mut self, key: u16, code: u16) {
+    pub(super) fn insert(&mut self, key: u16, code: u16) {
         if self.short2[usize::from(key)] == u16::MAX {
             self.used2.push(key);
         }

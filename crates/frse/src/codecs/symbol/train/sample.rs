@@ -1,6 +1,7 @@
 //! Single-pass byte scanning and unbiased strided/tiled sampling for symbol dictionary training.
 
 use super::super::SYMBOLS_MAX;
+use super::golden_coprime_step;
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::util::bytes::coprime_stride;
 use crate::util::input::RowSource;
@@ -110,6 +111,7 @@ pub(super) struct TrainingSplit<'a> {
     pub(super) validation: Vec<&'a [u8]>,
     pub(super) validation_bytes: u32,
     pub(super) extra_train_start: u32,
+    pub(super) extra_train_bytes: u32,
 }
 
 impl<'a> TrainingSplit<'a> {
@@ -151,11 +153,11 @@ impl<'a> TrainingSplit<'a> {
         }
     }
 
-    /// Build a `U8`-sized training slice by sub-striding `rows` and `extra` **independently**
+    /// Build a sub-budget training slice by sub-striding `rows` and `extra` **independently**
     /// from `self.train` (never `self.validation`), preserving proportional representation of
     /// `extra` with zero spatial bias.
-    pub(super) fn sub_stride_u8_train(&self, u8_budget: usize) -> (Vec<&'a [u8]>, u32) {
-        if (self.train_bytes as usize) <= u8_budget {
+    pub(super) fn sub_stride_train(&self, budget: usize) -> (Vec<&'a [u8]>, u32) {
+        if (self.train_bytes as usize) <= budget {
             return (self.train.clone(), self.train_bytes);
         }
         let split_at = self.extra_train_start as usize;
@@ -164,9 +166,9 @@ impl<'a> TrainingSplit<'a> {
         let rows_bytes: usize = rows_part.iter().map(|s| s.len()).sum();
         let extra_bytes: usize = extra_part.iter().map(|s| s.len()).sum();
         let (rows_budget, extra_budget) =
-            proportional_split(u8_budget, rows_bytes as u64, extra_bytes as u64);
+            proportional_split(budget, rows_bytes as u64, extra_bytes as u64);
 
-        let mut out = Vec::with_capacity(self.train.len().min(u8_budget / 8 + 16));
+        let mut out = Vec::with_capacity(self.train.len().min(budget / 8 + 16));
         let mut taken = sub_stride_slices(rows_part, rows_bytes, rows_budget, &mut out);
         taken += sub_stride_slices(extra_part, extra_bytes, extra_budget, &mut out);
         assert!(
@@ -175,6 +177,65 @@ impl<'a> TrainingSplit<'a> {
         );
         (out, narrow(taken))
     }
+
+    /// Visit a spatially-unbiased subset of `self.train` totaling at least `budget` bytes (or all
+    /// of `self.train` if `budget >= self.train_bytes`), striding `rows` and `extra` independently
+    /// with a golden-ratio coprime step and zero heap allocations.
+    ///
+    /// Returns `(bytes_visited, visited_all)`.
+    #[inline]
+    pub(super) fn for_each_train_budget(
+        &self,
+        budget: usize,
+        mut visit: impl FnMut(&[u8]),
+    ) -> (usize, bool) {
+        let total = self.train_bytes as usize;
+        if budget >= total {
+            for &row in &self.train {
+                visit(row);
+            }
+            return (total, true);
+        }
+        let split_at = self.extra_train_start as usize;
+        let rows_part = &self.train[..split_at];
+        let extra_part = &self.train[split_at..];
+        let extra_bytes = u64::from(self.extra_train_bytes);
+        let rows_bytes = u64::from(self.train_bytes - self.extra_train_bytes);
+        let (rows_budget, extra_budget) = proportional_split(budget, rows_bytes, extra_bytes);
+
+        let mut visited = visit_strided_budget(rows_part, rows_budget, &mut visit);
+        visited += visit_strided_budget(extra_part, extra_budget, &mut visit);
+        assert!(
+            visited > 0,
+            "a non-empty training split with positive budget always visits at least one byte"
+        );
+        (visited, visited >= total)
+    }
+}
+
+/// Visit slices from `src` in golden-ratio coprime order until at least `budget` bytes are seen.
+#[inline]
+fn visit_strided_budget(src: &[&[u8]], budget: usize, visit: &mut impl FnMut(&[u8])) -> usize {
+    if src.is_empty() || budget == 0 {
+        return 0;
+    }
+    let n = src.len();
+    let step = golden_coprime_step(n);
+    let mut idx = 0usize;
+    let mut taken = 0usize;
+    for _ in 0..n {
+        let row = src[idx];
+        visit(row);
+        taken += row.len();
+        if taken >= budget {
+            break;
+        }
+        idx += step;
+        if idx >= n {
+            idx -= n;
+        }
+    }
+    taken
 }
 
 /// Split `total_budget` proportionally between `rows_raw` and `extra_raw`, guaranteeing neither
@@ -298,6 +359,7 @@ impl<'a> SampleCollector<'a> {
                 ),
                 validation_bytes: 0,
                 extra_train_start: 0,
+                extra_train_bytes: 0,
             },
             long_rows: Vec::new(),
             taken: 0,
@@ -649,6 +711,7 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: R
 
     // 2. Sample `extra` up to its proportional `extra_budget` (plus any unused `rows_budget`).
     collector.split.extra_train_start = narrow(collector.split.train.len());
+    let rows_train_bytes = collector.split.train_bytes;
     collector.long_rows.clear();
     if extra_budget > 0 {
         let extra_target = (collector.total_bytes() + extra_budget).max(combined_budget);
@@ -664,6 +727,7 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: R
             collector.top_up_long_row_tiles(extra_target);
         }
     }
+    collector.split.extra_train_bytes = collector.split.train_bytes - rows_train_bytes;
 
     finalize_split(collector.split)
 }
@@ -673,6 +737,7 @@ fn finalize_split(mut split: TrainingSplit<'_>) -> TrainingSplit<'_> {
         std::mem::swap(&mut split.train, &mut split.validation);
         std::mem::swap(&mut split.train_bytes, &mut split.validation_bytes);
         split.extra_train_start = narrow(split.train.len());
+        split.extra_train_bytes = 0;
     }
     assert!(
         split.train_bytes > 0,

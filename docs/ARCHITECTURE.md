@@ -59,10 +59,11 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `codecs/symbol/`: Zero-escape dual-width (`U8` / `U12`) 16B-phrase engine:
     - `codecs/symbol/mod.rs`: `SymbolWidth`, `SymbolTable`, and fixed-size padded `table16`/`lens_pad` tables.
     - `codecs/symbol/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + 2-byte LUT (`short2`) phrase matcher.
-    - `codecs/symbol/train/`: Modular in-place token-BPE trainer with caller-owned `EncodeScratch` (`BpeWorkspace` + `Short2Scratch`):
-      - `train/mod.rs`: Two-stage `U8`-native-first vs `U12` tournament, exact `u12_wire_floor` skip, 8 KiB incompressible-binary bitset fast-reject, and zero-allocation `SymbolTable::probe_wire_sizes`.
-      - `train/sample.rs`: Single-pass `ByteScan`, proportional `extra` budgeting, evenly-strided long-row tiling, and unbiased U8/U12 sub-striding.
-      - `train/bpe.rs`: Flat in-place token-stream BPE (`TokBPE`), `BpeWorkspace`, and reusable `CandidateTable` value type.
+    - `codecs/symbol/train/`: Modular symbol dictionary trainer (`U8` `TokBPE` + `U12` `Geo-LPM-BPE`) with caller-owned `EncodeScratch` (`BpeWorkspace` + `Short2Scratch`):
+      - `train/mod.rs`: Two-stage `U8`-native-first vs `U12` tournament (including `<= 256`-symbol `U8` promotion when `U12` coalesces cleanly), exact `u12_wire_floor` skip, 8 KiB incompressible-binary bitset fast-reject, and zero-allocation `SymbolTable::probe_wire_sizes`.
+      - `train/sample.rs`: Single-pass `ByteScan`, proportional `extra` budgeting, evenly-strided long-row tiling, unbiased sub-striding, and zero-allocation golden-coprime progressive traversal (`for_each_train_budget`).
+      - `train/bpe.rs`: Shared `BpeWorkspace` / `CandidateTable` / `PairTable` and `U8` flat in-place token-stream BPE (`TokBPE`).
+      - `train/lpm_bpe.rs`: `U12` progressive geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) aligned with `PhraseIndex` + `Short2Scratch` greedy encoding, with Round-0 byte-bigram and Round-1 `short2`-only fast paths.
     - `codecs/symbol/encode.rs`: Greedy longest-match encoder (`SymbolEncoder`) appending directly into wire buffers.
     - `codecs/symbol/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA, exact-slice RA).
     - `codecs/symbol/wire.rs`: `SymbolTable` serialization, deserialization, and bounded stream validation.
