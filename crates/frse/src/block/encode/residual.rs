@@ -15,7 +15,8 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted,
     PforSizes, Radix4Candidate, Radix64Candidate, RadixExceptions, RadixSample, SkeletonTemplate,
     count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions_into,
-    radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet, skeleton_entropy_stats,
+    nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
+    skeleton_beats_ceiling, skeleton_entropy_stats,
 };
 use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
@@ -198,31 +199,6 @@ fn emit_nibble16_into<'a, R: RowSource<'a>>(
         all_fit,
         builder,
     )
-}
-
-/// Exact zero-allocation wire-byte check determining whether `Nibble16` with `alphabet` fits
-/// within the PFOR exception budget and strictly beats `sizes.ceiling_bytes`.
-fn nibble16_beats_ceiling<'a, R: RowSource<'a>>(
-    rows: &R,
-    sizes: &PforSizes,
-    alphabet: &Alphabet16,
-) -> bool {
-    count_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))
-        .is_some()
-}
-
-/// Exact zero-allocation wire-byte check determining whether `SkeletonNibble16` fits within the
-/// PFOR exception budget and strictly beats `sizes.ceiling_bytes`.
-fn skeleton_beats_ceiling<'a, R: RowSource<'a>>(
-    rows: &R,
-    sizes: &PforSizes,
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
-) -> bool {
-    count_with_pfor_exceptions(rows, sizes, |row, sink| {
-        skeleton.try_encode_row(row, alphabet, sink)
-    })
-    .is_some()
 }
 
 /// Emit `rows` directly as `SkeletonNibble16` with a pre-discovered alphabet and skeleton template.
@@ -562,7 +538,7 @@ pub(in crate::block) enum ResidualFraming {
 
 impl ResidualFraming {
     #[inline]
-    pub(crate) const fn anchor_mode(self) -> AnchorMode {
+    const fn anchor_mode(self) -> AnchorMode {
         match self {
             Self::Direct => AnchorMode::Direct,
             Self::Stride8Prefix => AnchorMode::Stride8Prefix,

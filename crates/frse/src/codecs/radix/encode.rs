@@ -741,6 +741,31 @@ pub(crate) fn count_with_pfor_exceptions<'a, R: RowSource<'a>>(
     })
 }
 
+/// Exact wire-byte check determining whether `Nibble16` with `alphabet` fits within the PFOR
+/// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
+pub(crate) fn nibble16_beats_ceiling<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    alphabet: &Alphabet16,
+) -> bool {
+    count_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))
+        .is_some()
+}
+
+/// Exact wire-byte check determining whether `SkeletonNibble16` fits within the PFOR exception
+/// budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
+pub(crate) fn skeleton_beats_ceiling<'a, R: RowSource<'a>>(
+    rows: &R,
+    sizes: &PforSizes,
+    alphabet: &Alphabet16,
+    skeleton: &SkeletonTemplate,
+) -> bool {
+    count_with_pfor_exceptions(rows, sizes, |row, sink| {
+        skeleton.try_encode_row(row, alphabet, sink)
+    })
+    .is_some()
+}
+
 /// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
 /// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
 ///

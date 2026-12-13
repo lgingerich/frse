@@ -261,7 +261,7 @@ impl PhraseIndex {
     /// Match a `len >= 3` phrase at `source[position..]` where `source.len() - position >= 8` and
     /// `word` holds `source[position..position+8]`.
     #[inline(always)]
-    pub(super) fn match_fast8<T: PhraseTail + ?Sized>(
+    fn match_fast8<T: PhraseTail + ?Sized>(
         &self,
         word: u64,
         source: &[u8],
@@ -301,7 +301,7 @@ impl PhraseIndex {
     /// Match a `len >= 3` phrase in the `< 8`-byte tail where `remaining >= 3` and
     /// `word = read_le_prefix8(&source[position..])`.
     #[inline(always)]
-    pub(super) fn match_tail(&self, word: u64, remaining: usize) -> Option<(usize, u16)> {
+    fn match_tail(&self, word: u64, remaining: usize) -> Option<(usize, u16)> {
         let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
         if ((self.bucket_nonempty[bucket >> 6] >> (bucket & 63)) & 1) == 0 {
             return None;
@@ -501,16 +501,16 @@ impl PhraseIndexBuilder<'_> {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct HashSlot {
     /// Leading `min(len, 8)` bytes of the symbol (little-endian, high bytes zero).
-    pub(super) word: u64,
+    word: u64,
     /// Offset in `table_bytes` (only read by trainer when `len > 8`; unused by
     /// `SymbolTable::table16`).
-    pub(super) offset: u32,
-    pub(super) code: u16,
+    offset: u32,
+    code: u16,
     /// Exact phrase length (`0` = empty slot; `3..=16` = occupied).
-    pub(super) len: u8,
+    len: u8,
     /// On `slots[3]`: whether this bucket has lossless overflow entries in `overflow_span[bucket]`
     /// (a `bool` is one byte, so the slot stays 16 bytes).
-    pub(super) has_overflow: bool,
+    has_overflow: bool,
 }
 
 /// One bucket's run of slots in [`PhraseIndex::overflow`]: `count` slots from `start`.
@@ -556,12 +556,12 @@ impl PhraseTail for [[u8; 16]] {
 }
 
 #[inline(always)]
-pub(super) fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
+fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
     ((prefix3.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize
 }
 
 #[inline(always)]
-pub(super) fn read_le_prefix8(slice: &[u8]) -> u64 {
+fn read_le_prefix8(slice: &[u8]) -> u64 {
     if slice.len() >= 8 {
         u64::from_le_bytes([
             slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],

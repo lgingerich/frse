@@ -29,14 +29,14 @@ const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
 /// Exact wire bytes of the fixed 80-byte header + 8-slot section directory.
 #[inline]
 #[must_use]
-pub(crate) const fn header_and_dir_wire_len() -> usize {
+pub(in crate::block) const fn header_and_dir_wire_len() -> usize {
     HEADER_AND_DIR_BYTES
 }
 
 /// Exact wire bytes of the optional trailing CRC32C checksum (`4` when enabled, `0` otherwise).
 #[inline]
 #[must_use]
-pub(crate) const fn checksum_wire_len(has_checksum: bool) -> usize {
+pub(in crate::block) const fn checksum_wire_len(has_checksum: bool) -> usize {
     if has_checksum { CHECKSUM_BYTES } else { 0 }
 }
 
@@ -46,7 +46,7 @@ pub(crate) const fn checksum_wire_len(has_checksum: bool) -> usize {
 /// (`FLAG_ALL_NULL` omits the bitmap).
 #[inline]
 #[must_use]
-pub(crate) const fn validity_wire_len(
+pub(in crate::block) const fn validity_wire_len(
     row_count: usize,
     null_count: usize,
     store_validity: bool,
@@ -149,7 +149,7 @@ fn estimate_indexed_packed_scaled_with_nulls(
 /// element lengths derived from monotonic prefix-sum `offsets` (`offsets.len() == count + 1`,
 /// zero heap allocations).
 #[must_use]
-pub(crate) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
+pub(in crate::block) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
     let lens = PackedLens::new(offsets);
     let count = lens.count();
     estimate_indexed_packed_scaled_with_nulls(
@@ -163,7 +163,7 @@ pub(crate) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
 /// Scaled `IndexedPackedU32` wire-length estimate for `full_count` values extrapolating from
 /// `sample_values`. Returns the exact byte length when `sample_values.len() == full_count`.
 #[must_use]
-pub(crate) fn estimate_indexed_packed_u32_slice_scaled(
+pub(in crate::block) fn estimate_indexed_packed_u32_slice_scaled(
     sample_values: &[u32],
     full_count: usize,
 ) -> usize {
@@ -178,7 +178,7 @@ pub(crate) fn estimate_indexed_packed_u32_slice_scaled(
 /// Sparse-NULL-aware scaled `IndexedPackedU32` wire-length estimate for `full_count` values
 /// extrapolating from `sample_values` drawn from `active_groups` valid-bearing 64-element groups.
 #[must_use]
-pub(crate) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
+pub(in crate::block) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
     sample_values: &[u32],
     full_count: usize,
     has_nulls: bool,
@@ -191,7 +191,7 @@ pub(crate) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
 /// extrapolating from sample prefix-sum `sample_offsets` drawn from `active_groups` valid-bearing
 /// 64-element groups.
 #[must_use]
-pub(crate) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
+pub(in crate::block) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
     sample_offsets: &[u32],
     full_count: usize,
     has_nulls: bool,
@@ -213,7 +213,7 @@ pub(crate) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
 
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
 #[must_use]
-pub(crate) const fn estimate_indexed_packed_u32_range(
+pub(in crate::block) const fn estimate_indexed_packed_u32_range(
     count: usize,
     values: RangeInclusive<u32>,
 ) -> usize {
@@ -253,14 +253,17 @@ pub(crate) const fn estimate_indexed_packed_u32_range(
 #[cfg(test)]
 #[inline]
 #[must_use]
-pub(crate) const fn mini_block_ids_wire_len(row_count: usize, packed_data_len: usize) -> usize {
+pub(in crate::block) const fn mini_block_ids_wire_len(
+    row_count: usize,
+    packed_data_len: usize,
+) -> usize {
     let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
     MINI_BLOCK_HEADER_BYTES + group_count * (2 * size_of::<u32>()) + packed_data_len
 }
 
 /// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
 #[must_use]
-pub(crate) fn estimate_mini_block_ids_wire(
+pub(in crate::block) fn estimate_mini_block_ids_wire(
     row_count: usize,
     bit_width: usize,
     constant_fraction: f64,
@@ -301,7 +304,7 @@ pub(crate) fn estimate_mini_block_ids_wire(
 /// `n_anchors (4) + offsets ((n_anchors + 1) * 4) + data_bytes`.
 #[inline]
 #[must_use]
-pub(crate) const fn flat_anchors_wire_len(n_anchors: usize, data_bytes: usize) -> usize {
+pub(in crate::block) const fn flat_anchors_wire_len(n_anchors: usize, data_bytes: usize) -> usize {
     size_of::<u32>() + (n_anchors + 1) * size_of::<u32>() + data_bytes
 }
 
@@ -309,7 +312,7 @@ pub(crate) const fn flat_anchors_wire_len(n_anchors: usize, data_bytes: usize) -
 /// `n_anchors (4) + group_offsets ((ceil(n_anchors / 16) + 1) * 4) + fc_payload_bytes`.
 #[inline]
 #[must_use]
-pub(crate) const fn front_coded16_anchors_wire_len(
+pub(in crate::block) const fn front_coded16_anchors_wire_len(
     n_anchors: usize,
     fc_payload_bytes: usize,
 ) -> usize {
@@ -321,7 +324,7 @@ pub(crate) const fn front_coded16_anchors_wire_len(
 /// `n_anchors (4) + tok_counts_wire_len (4) + tok_counts_wire + symbol_stream_bytes`.
 #[inline]
 #[must_use]
-pub(crate) const fn symbol_flat_anchors_wire_len(
+pub(in crate::block) const fn symbol_flat_anchors_wire_len(
     tok_counts_wire_len: usize,
     symbol_stream_bytes: usize,
 ) -> usize {
@@ -333,7 +336,7 @@ pub(crate) const fn symbol_flat_anchors_wire_len(
 /// + group_token_offsets ((ceil(n_anchors / 16) + 1) * 4) + symbol_stream_bytes`.
 #[inline]
 #[must_use]
-pub(crate) const fn front_coded_symbol16_anchors_wire_len(
+pub(in crate::block) const fn front_coded_symbol16_anchors_wire_len(
     n_anchors: usize,
     symbol_stream_bytes: usize,
 ) -> usize {
@@ -353,7 +356,7 @@ pub(crate) const fn front_coded_symbol16_anchors_wire_len(
 /// stored at the start of `[7] RESIDUALS` for `Radix` modes and `PrefixDictionary + Raw`.
 #[inline]
 #[must_use]
-pub(crate) const fn group_offsets_wire_len(row_count: usize) -> usize {
+pub(in crate::block) const fn group_offsets_wire_len(row_count: usize) -> usize {
     row_count.div_ceil(PACKED_GROUP_SIZE) * size_of::<u32>()
 }
 
@@ -361,7 +364,7 @@ pub(crate) const fn group_offsets_wire_len(row_count: usize) -> usize {
 /// `[7] RESIDUALS`: `meta_bytes + 4 * G + packed_payload_bytes + exception_wire_bytes`.
 #[inline]
 #[must_use]
-pub(crate) const fn radix_residual_wire_len(
+pub(in crate::block) const fn radix_residual_wire_len(
     row_count: usize,
     meta_bytes: usize,
     packed_payload_bytes: usize,
@@ -374,7 +377,7 @@ pub(crate) const fn radix_residual_wire_len(
 /// `4 * G + total_residual_bytes` under `PrefixDictionary`, else `total_residual_bytes`.
 #[inline]
 #[must_use]
-pub(crate) const fn raw_residual_wire_len(
+pub(in crate::block) const fn raw_residual_wire_len(
     anchor_mode: AnchorMode,
     row_count: usize,
     total_residual_bytes: usize,
@@ -401,7 +404,7 @@ const fn symbol_residual_section_wire_len(
 /// `symbol_table_wire_len + 4 + stream_bytes + tok_counts_wire_len`.
 #[inline]
 #[must_use]
-pub(crate) const fn symbol_residual_total_wire_len(
+pub(in crate::block) const fn symbol_residual_total_wire_len(
     symbol_table_wire_len: usize,
     stream_bytes: usize,
     tok_counts_wire_len: usize,

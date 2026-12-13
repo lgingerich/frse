@@ -2,6 +2,8 @@
 //! emitting the 80-byte directory-indexed `FRSE` (`version = 1`) wire format directly into
 //! [`FrseBuf<Vec<u8>>`] or a caller-owned `Vec<u8>`.
 
+use std::sync::Arc;
+
 use super::{FrseBuf, FrsePage};
 use crate::block::anchor_view::{
     build_front_coded16_groups, write_flat_anchors_from_offsets,
@@ -12,13 +14,14 @@ use crate::block::encode::anchor::{
     Stride8Residuals, deduplicate_whole_dictionary_rows, encode_prefix_dictionary_row_anchors,
     encode_stride8_prefix_anchors,
 };
+use crate::block::encode::estimate::{ModeEstimate, estimate_block_mode};
+use crate::block::encode::inspect::collect_anchor_sample;
 use crate::block::encode::residual::{
     EmittedResidual, FastResidual, ResidualFraming, emit_fast_residual_into,
     emit_symbol_or_radix_or_raw_into, select_symbol_table,
 };
 use crate::block::encode::select::{
-    AnchorChoice, FramedChoice, ModeEstimate, TrainedSymbol, WholeDictionaryCandidate,
-    collect_anchor_sample, estimate_block_mode, select_anchor_mode,
+    AnchorChoice, FramedChoice, TrainedSymbol, WholeDictionaryCandidate, select_anchor_mode,
 };
 use crate::block::encode::{
     COMPACT_ANCHOR_MIN_BYTES, COMPACT_WHOLE_DICT_MIN_ENTRIES, effective_block_config,
@@ -32,9 +35,7 @@ use crate::block::wire_cost;
 use crate::block::{AnchorMode, EncodeInput, EncodeSource, FrseCodec, ResidualMode};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
-use crate::codecs::symbol::{
-    EncodeScratch, SymbolEncoder, SymbolProbeMode, SymbolProbeTargets, SymbolTable,
-};
+use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::{
@@ -475,141 +476,161 @@ fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
     Ok(WholeDictOutcome::Emitted)
 }
 
-/// Winning symbol-encoded representation chosen by scratch probing in
-/// [`probe_whole_dict_symbol_candidate`].
-#[derive(Clone, Copy)]
-enum WholeDictSymbolKind {
-    SymbolFlat,
-    FrontCodedSymbol16,
+/// Materialized symbol-encoded `WholeDictionary` anchor winner returned by
+/// [`select_whole_dict_symbol_winner`] with zero redundant re-training.
+enum WholeDictSymbolWinner {
+    SymbolFlat(Arc<SymbolTable>, SymbolEncoder),
+    FrontCodedSymbol16(Arc<SymbolTable>, SymbolEncoder),
 }
 
-/// Probe `SymbolFlat` vs `FrontCodedSymbol16` directly in `scratch` (no `SymbolTable` /
-/// `SymbolEncoder` / stream allocation) and return the winning representation and its exact wire
-/// byte total.
-fn probe_whole_dict_symbol_candidate(
-    anchor_offsets: &[u32],
-    anchor_data: &[u8],
-    fc_group_offsets: &[u32],
-    fc_payload: &[u8],
+/// Encode `flat_rows` via `encoder` and emit optional `SLOT_SYMBOL_TABLE` + `SLOT_ANCHOR_TABLE`
+/// (`SymbolFlat`) into `builder`. When `max_wire_bytes` is `Some(limit)`, rolls back to a
+/// checkpoint and returns `Ok(false)` if emitted bytes exceed `limit`.
+fn emit_symbol_flat_anchors_into(
+    flat_rows: &FlatRows<'_, u32>,
+    symbol_table: Option<&SymbolTable>,
+    encoder: &SymbolEncoder,
+    max_wire_bytes: Option<usize>,
+    scratch: &mut EncodeScratch,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<bool, FrseError> {
+    let cp = builder.checkpoint();
+    let mut tok_offsets = Vec::with_capacity(flat_rows.len() + 1);
+    let mut sym_stream = Vec::new();
+    encoder.encode_rows_uniform(
+        flat_rows,
+        scratch.short2_mut(),
+        &mut tok_offsets,
+        &mut sym_stream,
+    );
+    let sym_len = if let Some(table) = symbol_table {
+        let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
+        table.write_wire(builder.buf_mut());
+        let len = builder.buf_mut().len() - sym_start;
+        builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
+        len
+    } else {
+        0
+    };
+    let anc_start = builder.begin_section(SLOT_ANCHOR_TABLE);
+    write_symbol_flat_anchors(&tok_offsets, &sym_stream, builder.buf_mut());
+    let anc_len = builder.buf_mut().len() - anc_start;
+    if max_wire_bytes.is_some_and(|limit| sym_len + anc_len > limit) {
+        builder.rollback(cp);
+        return Ok(false);
+    }
+    builder.finish_section(SLOT_ANCHOR_TABLE, anc_start)?;
+    Ok(true)
+}
+
+/// Probe `SymbolFlat` vs `FrontCodedSymbol16` directly in `scratch` over `FlatRows` (zero
+/// `Vec<&[u8]>` copies) and materialize only the candidate that beats `baseline_limit_x100`
+/// (and any prior `SymbolFlat` candidate by `front_coded_symbol16_margin_percent`), eliminating
+/// redundant third-pass re-training.
+fn select_whole_dict_symbol_winner(
+    flat: (&[u32], &[u8]),
+    front_coded: (&[u32], &[u8]),
+    baseline_limit_x100: usize,
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
-) -> Option<(WholeDictSymbolKind, usize)> {
+) -> Option<WholeDictSymbolWinner> {
+    let (anchor_offsets, anchor_data) = flat;
+    let (fc_group_offsets, fc_payload) = front_coded;
     let distinct = anchor_offsets.len() - 1;
-    let mut best: Option<(WholeDictSymbolKind, usize)> = None;
+    let mut sym_flat_total: Option<usize> = None;
+    let mut winner: Option<WholeDictSymbolWinner> = None;
 
-    if let Ok(flat_rows) = FlatRows::new_at(anchor_data, anchor_offsets, None, 0) {
-        let flat_slices: Vec<&[u8]> = anchor_offsets
-            .windows(2)
-            .map(|w| &anchor_data[w[0] as usize..w[1] as usize])
-            .collect();
-        if let Some(probe) = SymbolTable::probe_wire_sizes(
+    if let Ok(flat_rows) = FlatRows::new_at(anchor_data, anchor_offsets, None, 0)
+        && let Some((table, encoder)) = SymbolTable::probe_and_materialize_if(
             &flat_rows,
-            &[],
             anchor_data.len(),
             config,
-            SymbolProbeTargets {
-                rows: &flat_slices,
-                anchor_slices: &[],
-                active_slot_counts: None,
-                mode: SymbolProbeMode::InSample,
-            },
             scratch,
-        ) && probe.has_multi_byte_phrases
-        {
-            let tok_wire =
-                wire_cost::indexed_packed_u32_lens_wire_len(&probe.residual_token_offsets);
-            let total = probe.table_wire_len as usize
-                + wire_cost::symbol_flat_anchors_wire_len(
-                    tok_wire,
-                    u64_to_usize(probe.residual_payload_bytes),
-                );
-            best = Some((WholeDictSymbolKind::SymbolFlat, total));
-        }
+            |probe| {
+                if !probe.has_multi_byte_phrases {
+                    return false;
+                }
+                let tok_wire =
+                    wire_cost::indexed_packed_u32_lens_wire_len(&probe.residual_token_offsets);
+                let total = probe.table_wire_len as usize
+                    + wire_cost::symbol_flat_anchors_wire_len(
+                        tok_wire,
+                        u64_to_usize(probe.residual_payload_bytes),
+                    );
+                sym_flat_total = Some(total);
+                total * 100 <= baseline_limit_x100
+            },
+        )
+    {
+        winner = Some(WholeDictSymbolWinner::SymbolFlat(table, encoder));
     }
 
     if config.allow_front_coded_symbol16()
         && let Ok(fc_rows) = FlatRows::new_at(fc_payload, fc_group_offsets, None, 0)
     {
-        let fc_slices: Vec<&[u8]> = fc_group_offsets
-            .windows(2)
-            .map(|w| &fc_payload[w[0] as usize..w[1] as usize])
-            .collect();
-        if let Some(probe) = SymbolTable::probe_wire_sizes(
+        let fc_sym_max_pct = 100 - config.front_coded_symbol16_margin_percent();
+        if let Some((table, encoder)) = SymbolTable::probe_and_materialize_if(
             &fc_rows,
-            &[],
             fc_payload.len(),
             config,
-            SymbolProbeTargets {
-                rows: &fc_slices,
-                anchor_slices: &[],
-                active_slot_counts: None,
-                mode: SymbolProbeMode::InSample,
-            },
             scratch,
-        ) && probe.has_multi_byte_phrases
-        {
-            let total = probe.table_wire_len as usize
-                + wire_cost::front_coded_symbol16_anchors_wire_len(
-                    distinct,
-                    u64_to_usize(probe.residual_payload_bytes),
-                );
-            let fc_sym_max_pct = 100 - config.front_coded_symbol16_margin_percent();
-            if best.is_none_or(|(_, prev)| total * 100 <= prev * fc_sym_max_pct) {
-                best = Some((WholeDictSymbolKind::FrontCodedSymbol16, total));
-            }
+            |probe| {
+                if !probe.has_multi_byte_phrases {
+                    return false;
+                }
+                let total = probe.table_wire_len as usize
+                    + wire_cost::front_coded_symbol16_anchors_wire_len(
+                        distinct,
+                        u64_to_usize(probe.residual_payload_bytes),
+                    );
+                total * 100 <= baseline_limit_x100
+                    && sym_flat_total.is_none_or(|prev| total * 100 <= prev * fc_sym_max_pct)
+            },
+        ) {
+            winner = Some(WholeDictSymbolWinner::FrontCodedSymbol16(table, encoder));
         }
     }
-    best
+    winner
 }
 
-/// Materialize and emit the single winning symbol-encoded `WholeDictionary` anchor representation
+/// Emit the already-materialized winning symbol-encoded `WholeDictionary` anchor representation
 /// (`SLOT_SYMBOL_TABLE` + `SLOT_ANCHOR_TABLE`) directly into `builder`.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal direct-to-builder WholeDictionary symbol anchor emitter"
 )]
 fn emit_whole_dict_symbol_winner_into(
-    kind: WholeDictSymbolKind,
+    winner: WholeDictSymbolWinner,
     anchor_offsets: &[u32],
     anchor_data: &[u8],
     fc_group_offsets: &[u32],
     fc_payload: &[u8],
-    config: &CodecConfig,
     scratch: &mut EncodeScratch,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<u16>, FrseError> {
-    let empty: &[&[u8]] = &[];
     let distinct = anchor_offsets.len() - 1;
-    match kind {
-        WholeDictSymbolKind::SymbolFlat => {
+    match winner {
+        WholeDictSymbolWinner::SymbolFlat(sym_table, sym_encoder) => {
             let Ok(flat_rows) = FlatRows::new_at(anchor_data, anchor_offsets, None, 0) else {
                 return Ok(None);
             };
-            let (sym_table, sym_encoder) = select_symbol_table(&flat_rows, &empty, config, scratch);
             if sym_encoder.is_empty() || !sym_table.has_multi_byte_phrases() {
                 return Ok(None);
             }
-            let mut tok_offsets = Vec::with_capacity(distinct + 1);
-            let mut sym_stream = Vec::new();
-            sym_encoder.encode_rows_uniform(
+            emit_symbol_flat_anchors_into(
                 &flat_rows,
-                scratch.short2_mut(),
-                &mut tok_offsets,
-                &mut sym_stream,
-            );
-            let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
-            sym_table.write_wire(builder.buf_mut());
-            builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
-            let anc_start = builder.begin_section(SLOT_ANCHOR_TABLE);
-            write_symbol_flat_anchors(&tok_offsets, &sym_stream, builder.buf_mut());
-            builder.finish_section(SLOT_ANCHOR_TABLE, anc_start)?;
+                Some(&sym_table),
+                &sym_encoder,
+                None,
+                scratch,
+                builder,
+            )?;
             Ok(Some(FLAG_ANCHOR_SYMBOL))
         }
-        WholeDictSymbolKind::FrontCodedSymbol16 => {
+        WholeDictSymbolWinner::FrontCodedSymbol16(fc_table, fc_encoder) => {
             let Ok(fc_rows) = FlatRows::new_at(fc_payload, fc_group_offsets, None, 0) else {
                 return Ok(None);
             };
-            let (fc_table, fc_encoder) = select_symbol_table(&fc_rows, &empty, config, scratch);
             if fc_encoder.is_empty() || !fc_table.has_multi_byte_phrases() {
                 return Ok(None);
             }
@@ -656,35 +677,31 @@ fn emit_whole_dict_anchors_into(
         return Ok(0);
     }
 
+    let compact_max_pct = 100 - config.anchor_compact_margin_percent();
+    let sym_over_fc_max_pct = 100 - config.anchor_symbol_over_fc_margin_percent();
     let (fc_group_offsets, fc_payload) = build_front_coded16_groups(anchor_offsets, anchor_data);
     let fc_size = wire_cost::front_coded16_anchors_wire_len(distinct, fc_payload.len());
-    let fc_qualifies = fc_size * 100 <= flat_size * 88;
-    let best_sym = probe_whole_dict_symbol_candidate(
+    let fc_qualifies = fc_size * 100 <= flat_size * compact_max_pct;
+    let baseline_limit_x100 = if fc_qualifies {
+        fc_size * sym_over_fc_max_pct
+    } else {
+        flat_size * compact_max_pct
+    };
+    if let Some(winner) = select_whole_dict_symbol_winner(
+        (anchor_offsets, anchor_data),
+        (&fc_group_offsets, &fc_payload),
+        baseline_limit_x100,
+        config,
+        scratch,
+    ) && let Some(flags) = emit_whole_dict_symbol_winner_into(
+        winner,
         anchor_offsets,
         anchor_data,
         &fc_group_offsets,
         &fc_payload,
-        config,
         scratch,
-    );
-
-    let sym_wins = match best_sym {
-        Some((kind, sym_total)) if fc_qualifies && sym_total * 100 <= fc_size * 92 => Some(kind),
-        Some((kind, sym_total)) if !fc_qualifies && sym_total * 100 <= flat_size * 88 => Some(kind),
-        _ => None,
-    };
-    if let Some(kind) = sym_wins
-        && let Some(flags) = emit_whole_dict_symbol_winner_into(
-            kind,
-            anchor_offsets,
-            anchor_data,
-            &fc_group_offsets,
-            &fc_payload,
-            config,
-            scratch,
-            builder,
-        )?
-    {
+        builder,
+    )? {
         return Ok(flags);
     }
 
@@ -713,55 +730,55 @@ fn emit_stride8_anchor_section(
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<u16, FrseError> {
     let flat_size = wire_cost::flat_anchors_wire_len(anchor_offsets.len() - 1, anchor_data.len());
+    let compact_max_pct = 100 - config.anchor_compact_margin_percent();
+    let max_compact_wire = (flat_size * compact_max_pct) / 100;
     if anchor_data.len() >= COMPACT_ANCHOR_MIN_BYTES
         && let Ok(flat_rows) = FlatRows::new_at(anchor_data, anchor_offsets, None, 0)
     {
-        let cp = builder.checkpoint();
         if let Some(encoder) = shared_encoder {
-            if !encoder.is_empty() && encoder.covers_all_bytes(anchor_data) {
-                let mut tok_offsets = Vec::with_capacity(anchor_offsets.len());
-                let mut sym_stream = Vec::new();
-                encoder.encode_rows_uniform(
+            if !encoder.is_empty()
+                && encoder.covers_all_bytes(anchor_data)
+                && emit_symbol_flat_anchors_into(
                     &flat_rows,
-                    scratch.short2_mut(),
-                    &mut tok_offsets,
-                    &mut sym_stream,
-                );
-                let anc_start = builder.begin_section(SLOT_ANCHOR_TABLE);
-                write_symbol_flat_anchors(&tok_offsets, &sym_stream, builder.buf_mut());
-                let sym_wire_len = builder.buf_mut().len() - anc_start;
-                if sym_wire_len * 100 <= flat_size * 88 {
-                    builder.finish_section(SLOT_ANCHOR_TABLE, anc_start)?;
-                    // Symbol table is shared with ResidualMode::Symbol (do not emit twice).
-                    return Ok(FLAG_ANCHOR_SYMBOL);
-                }
-                builder.rollback(cp);
+                    None,
+                    encoder,
+                    Some(max_compact_wire),
+                    scratch,
+                    builder,
+                )?
+            {
+                // Symbol table is shared with ResidualMode::Symbol (do not emit twice).
+                return Ok(FLAG_ANCHOR_SYMBOL);
             }
-        } else {
-            let empty: &[&[u8]] = &[];
-            let (sym_table, sym_encoder) = select_symbol_table(&flat_rows, &empty, config, scratch);
-            if !sym_encoder.is_empty() && sym_table.has_multi_byte_phrases() {
-                let mut tok_offsets = Vec::with_capacity(anchor_offsets.len());
-                let mut sym_stream = Vec::new();
-                sym_encoder.encode_rows_uniform(
-                    &flat_rows,
-                    scratch.short2_mut(),
-                    &mut tok_offsets,
-                    &mut sym_stream,
-                );
-                let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
-                sym_table.write_wire(builder.buf_mut());
-                let sym_len = builder.buf_mut().len() - sym_start;
-                builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
-                let anc_start = builder.begin_section(SLOT_ANCHOR_TABLE);
-                write_symbol_flat_anchors(&tok_offsets, &sym_stream, builder.buf_mut());
-                let anc_len = builder.buf_mut().len() - anc_start;
-                if (sym_len + anc_len) * 100 <= flat_size * 88 {
-                    builder.finish_section(SLOT_ANCHOR_TABLE, anc_start)?;
-                    return Ok(FLAG_ANCHOR_SYMBOL);
+        } else if let Some((sym_table, sym_encoder)) = SymbolTable::probe_and_materialize_if(
+            &flat_rows,
+            anchor_data.len(),
+            config,
+            scratch,
+            |probe| {
+                if !probe.has_multi_byte_phrases {
+                    return false;
                 }
-                builder.rollback(cp);
-            }
+                let tok_wire =
+                    wire_cost::indexed_packed_u32_lens_wire_len(&probe.residual_token_offsets);
+                let total = probe.table_wire_len as usize
+                    + wire_cost::symbol_flat_anchors_wire_len(
+                        tok_wire,
+                        u64_to_usize(probe.residual_payload_bytes),
+                    );
+                total * 100 <= flat_size * compact_max_pct
+            },
+        ) && !sym_encoder.is_empty()
+            && emit_symbol_flat_anchors_into(
+                &flat_rows,
+                Some(&sym_table),
+                &sym_encoder,
+                Some(max_compact_wire),
+                scratch,
+                builder,
+            )?
+        {
+            return Ok(FLAG_ANCHOR_SYMBOL);
         }
     }
     let start = builder.begin_section(SLOT_ANCHOR_TABLE);

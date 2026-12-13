@@ -6,14 +6,19 @@
 //!    bytes (`SkeletonNibble16`, `Nibble16`, `Radix64`, `Symbol`, `Raw`, or `Empty`).
 //!
 //! Submodules:
-//! - [`select`]: Contiguous 64-row chunk sampling, Chao2 cardinality extrapolation, prefix mining,
-//!   and holdout MDL selection across Stage 1 and Stage 2.
+//! - [`inspect`]: Contiguous 64-row stratified chunk sampling (`AnchorSample`) and Chao2
+//!   cardinality extrapolation.
+//! - [`select`]: Holdout MDL mode selection across Stage 1 and Stage 2 plus LCP-interval prefix
+//!   mining.
+//! - [`estimate`]: Block-wide strided wire-size estimation powering [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
 //! - [`anchor`]: Stage 1 builders (`WholeDictionary` + front-coding, `Stride8Prefix`,
 //!   `PrefixDictionary`, and standalone anchor compression).
 //! - [`residual`]: Stage 2 builders (`Direct`, radix 4-bit/6-bit packing, symbol training, and
 //!   MDL residual selection).
 
 pub(in crate::block) mod anchor;
+pub(in crate::block) mod estimate;
+pub(in crate::block) mod inspect;
 pub(in crate::block) mod residual;
 pub(in crate::block) mod select;
 
@@ -49,9 +54,8 @@ pub(in crate::block) fn effective_block_config(
 
 #[cfg(test)]
 mod tests {
-    use super::select::{
-        AnchorChoice, WholeDictionaryCandidate, collect_anchor_sample, select_anchor_mode,
-    };
+    use super::inspect::{collect_anchor_sample, smooth_chunk_count, stratified_chunk_start};
+    use super::select::{AnchorChoice, WholeDictionaryCandidate, select_anchor_mode};
     use super::*;
     use crate::util::input::SliceRows;
     use crate::{AnchorMode, DecodeOptions, FrseCodec, FrsePage};
@@ -72,10 +76,10 @@ mod tests {
         // Case 1: tournament-selected WholeDictionary (`fallback: Some(_)`).
         // Case 2: prefilter fast-path WholeDictionary (`fallback: None`).
         for (row_count, pool, expect_fallback) in [(4096usize, 300usize, true), (4096, 4, false)] {
-            let c_eff = select::smooth_chunk_count(row_count, row_count, row_count * 12);
+            let c_eff = smooth_chunk_count(row_count, row_count, row_count * 12);
             let mut sampled = vec![false; row_count];
             for k in 0..c_eff {
-                let s = select::stratified_chunk_start(row_count, c_eff, k);
+                let s = stratified_chunk_start(row_count, c_eff, k);
                 sampled[s..s + 64].fill(true);
             }
             let mut seq = 0usize;

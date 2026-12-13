@@ -171,19 +171,19 @@ impl<'a> WholeDictionaryDedup<'a> {
     }
 }
 
-/// Check whether `WholeDictionary` has diverged past raw bytes on the prefix seen so far.
+/// True iff the lower bound on `WholeDictionary` wire bytes (`unique_bytes` + bit-packed IDs
+/// floor over valid rows) already meets or exceeds `seen_raw_bytes`.
 ///
-/// Triggers once at least [`WHOLE_DICTIONARY_FALLBACK_ROWS_MIN`] valid rows have been seen and
-/// `unique_bytes + mini_ids_floor >= seen_raw_bytes`, where `mini_ids_floor` lower-bounds the
-/// bit-packed ID stream over valid rows (`(seen_valid * ceil(log2(distinct))) / 8`).
+/// Shared between the mid-dedup wire-divergence abort (once `seen_valid >=
+/// WHOLE_DICTIONARY_FALLBACK_ROWS_MIN`) and the post-loop small-block guard.
 #[inline]
-fn whole_dictionary_wire_diverged(
+fn whole_dictionary_exceeds_raw(
     seen_valid: usize,
     distinct: usize,
     unique_bytes: usize,
     seen_raw_bytes: usize,
 ) -> bool {
-    if seen_valid < WHOLE_DICTIONARY_FALLBACK_ROWS_MIN || seen_raw_bytes == 0 || distinct < 2 {
+    if seen_valid == 0 || seen_raw_bytes == 0 || distinct < 2 {
         return false;
     }
     let bit_width = (distinct - 1).ilog2() as usize + 1;
@@ -226,12 +226,13 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
                 let next_unique_bytes = unique_bytes + row.len();
                 let next_distinct = unique_rows.len() + 1;
                 if next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
-                    || whole_dictionary_wire_diverged(
-                        seen_valid,
-                        next_distinct,
-                        next_unique_bytes,
-                        total_raw as usize,
-                    )
+                    || (seen_valid >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
+                        && whole_dictionary_exceeds_raw(
+                            seen_valid,
+                            next_distinct,
+                            next_unique_bytes,
+                            total_raw as usize,
+                        ))
                 {
                     return None;
                 }
@@ -250,12 +251,12 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
     // Catch small-block (`seen_valid < 512`) false positives where `SampleRowKey` long-row
     // fingerprinting collided in the prefilter fast-path: abort if the exact dictionary already
     // fails to beat raw bytes.
-    if seen_valid > 0
-        && total_raw > 0
-        && unique_rows.len() >= 2
-        && unique_bytes + (seen_valid * ((unique_rows.len() - 1).ilog2() as usize + 1)) / 8
-            >= total_raw as usize
-    {
+    if whole_dictionary_exceeds_raw(
+        seen_valid,
+        unique_rows.len(),
+        unique_bytes,
+        total_raw as usize,
+    ) {
         return None;
     }
     // `seen_values` drops on return, freeing dedup memory before MiniBlockIds / SymbolTable.
@@ -289,6 +290,59 @@ pub(in crate::block) struct Stride8Anchors {
     pub(in crate::block) all_ascii: bool,
 }
 
+/// Compute one row's `u16`-capped shared prefix length against its `Stride8Prefix` group anchor
+/// (`anchor_cap = &anchor[..anchor.len().min(u16::MAX as usize)]`).
+///
+/// Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared prefix is still a
+/// prefix, and any trailing bytes go to the residual.
+#[inline(always)]
+pub(super) fn stride8_row_prefix_len(anchor_cap: &[u8], row: &[u8], is_anchor: bool) -> usize {
+    if is_anchor {
+        anchor_cap.len()
+    } else {
+        lcp_len(anchor_cap, &row[..row.len().min(usize::from(u16::MAX))])
+    }
+}
+
+/// Visit one `Stride8Prefix` group (up to [`STRIDE8_ROWS`] rows), resolving the group's first
+/// valid anchor (`b""` for all-NULL groups) and passing `(slot_idx, row_opt, is_anchor,
+/// prefix_len)` to `on_row` with zero allocation.
+#[inline(always)]
+pub(super) fn for_each_stride8_group_row<'a>(
+    group_len: usize,
+    mut get_row: impl FnMut(usize) -> Option<&'a [u8]>,
+    on_anchor: impl FnOnce(&'a [u8]),
+    mut on_row: impl FnMut(usize, Option<&'a [u8]>, bool, usize),
+) {
+    let mut group_rows: [Option<&'a [u8]>; STRIDE8_ROWS] = [None; STRIDE8_ROWS];
+    let mut anchor_slot: Option<(usize, &'a [u8])> = None;
+    for (i, slot) in group_rows.iter_mut().enumerate().take(group_len) {
+        if let Some(row) = get_row(i) {
+            *slot = Some(row);
+            if anchor_slot.is_none() {
+                anchor_slot = Some((i, row));
+            }
+        }
+    }
+    let (anchor_idx, anchor) = match anchor_slot {
+        Some((i, row)) => (Some(i), row),
+        // An all-NULL 8-row group uses the empty anchor "".
+        None => (None, &b""[..]),
+    };
+    on_anchor(anchor);
+    let anchor_cap = &anchor[..anchor.len().min(usize::from(u16::MAX))];
+    for (i, &slot) in group_rows.iter().enumerate().take(group_len) {
+        match slot {
+            Some(row) => {
+                let is_anchor = anchor_idx == Some(i);
+                let prefix_len = stride8_row_prefix_len(anchor_cap, row, is_anchor);
+                on_row(i, Some(row), is_anchor, prefix_len);
+            }
+            None => on_row(i, None, false, 0),
+        }
+    }
+}
+
 /// Pick each 8-row group's anchor, every row's shared prefix length with it, and fused
 /// `row_out_offsets` in a single pass over `rows`.
 pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
@@ -308,44 +362,29 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
 
     for group_index in 0..anchor_count {
         let base_row = group_index * STRIDE8_ROWS;
-        let end = (base_row + STRIDE8_ROWS).min(row_count);
-        let (anchor_row_index, anchor): (Option<usize>, &[u8]) = match (base_row..end)
-            .find_map(|row_index| rows.row_opt(row_index).map(|r| (row_index, r)))
-        {
-            Some((row_index, row)) => (Some(row_index), row),
-            // An all-NULL 8-row group uses the empty anchor "".
-            None => (None, &[]),
-        };
-        anchor_data.extend_from_slice(anchor);
-        anchor_offsets.push(narrow(anchor_data.len()));
-
-        for row_index in base_row..end {
-            let Some(row) = (if anchor_row_index == Some(row_index) {
-                Some(anchor)
-            } else {
-                rows.row_opt(row_index)
-            }) else {
-                prefix_lens.push(0u16);
+        let group_len = (row_count - base_row).min(STRIDE8_ROWS);
+        for_each_stride8_group_row(
+            group_len,
+            |i| rows.row_opt(base_row + i),
+            |anchor| {
+                anchor_data.extend_from_slice(anchor);
+                anchor_offsets.push(narrow(anchor_data.len()));
+            },
+            |_, row_opt, _, prefix_len| {
+                let Some(row) = row_opt else {
+                    prefix_lens.push(0u16);
+                    row_out_offsets.push(running_offset);
+                    return;
+                };
+                running_offset += narrow::<u32, _>(row.len());
                 row_out_offsets.push(running_offset);
-                continue;
-            };
-            running_offset += narrow::<u32, _>(row.len());
-            row_out_offsets.push(running_offset);
-            if all_ascii && !row.is_ascii() {
-                all_ascii = false;
-            }
-            // Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared
-            // prefix is still a prefix, and the remaining bytes go to the residual.
-            let prefix_len = if anchor_row_index == Some(row_index) {
-                anchor.len().min(usize::from(u16::MAX))
-            } else {
-                let anchor_cap = &anchor[..anchor.len().min(usize::from(u16::MAX))];
-                let row_cap = &row[..row.len().min(usize::from(u16::MAX))];
-                lcp_len(anchor_cap, row_cap)
-            };
-            prefix_lens.push(narrow(prefix_len));
-            total_residual_bytes += row.len() - prefix_len;
-        }
+                if all_ascii && !row.is_ascii() {
+                    all_ascii = false;
+                }
+                prefix_lens.push(narrow(prefix_len));
+                total_residual_bytes += row.len() - prefix_len;
+            },
+        );
     }
     assert_eq!(prefix_lens.len(), row_count, "one prefix length per row");
     assert_eq!(

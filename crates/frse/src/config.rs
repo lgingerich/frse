@@ -303,6 +303,26 @@ impl CodecConfig {
         }
     }
 
+    /// Required wire-byte savings percentage for anchor compaction (`FrontCoded16` or `SymbolFlat`
+    /// over `Flat`) to justify anchor decode indirection.
+    #[inline]
+    pub(crate) const fn anchor_compact_margin_percent(&self) -> usize {
+        match self.compression_level {
+            CompressionLevel::Fast | CompressionLevel::Balanced => 12,
+            CompressionLevel::Best => 0,
+        }
+    }
+
+    /// Required wire-byte savings percentage for symbol-encoded anchors (`SymbolFlat` /
+    /// `FrontCodedSymbol16`) to beat a qualifying `FrontCoded16` anchor table.
+    #[inline]
+    pub(crate) const fn anchor_symbol_over_fc_margin_percent(&self) -> usize {
+        match self.compression_level {
+            CompressionLevel::Fast | CompressionLevel::Balanced => 8,
+            CompressionLevel::Best => 0,
+        }
+    }
+
     /// Enable or disable Stage 1 `WholeDictionary` selection (benchmark ablation alias for
     /// [`Self::with_whole_dictionary`]).
     #[cfg(feature = "ablation")]
@@ -388,8 +408,9 @@ pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
 /// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
 ///
 /// Long rows are chunked into `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX` pieces (analogous to FSST's
-/// 512-byte sample chunking) so per-thread training scratch (`token_buffer`) remains strictly
-/// bounded (`<= 1 KiB`) even when a column contains multi-megabyte blobs.
+/// 512-byte sample chunking) so caller-owned [`EncodeScratch`](crate::codecs::symbol::EncodeScratch)
+/// training buffers stay strictly bounded (zero hidden thread-local storage) even when a column
+/// contains multi-megabyte blobs.
 pub(crate) const TRAINING_SAMPLE_CHUNK_BYTES_MAX: usize = 512;
 
 /// Minimum valid rows seen before mid-encode `WholeDictionary` wire-divergence fallback activates.
@@ -479,30 +500,32 @@ mod tests {
 
     #[test]
     fn compression_level_presets_match_spec() {
-        let fast = CodecConfig::default().with_compression_level(CompressionLevel::Fast);
-        assert_eq!(fast.compression_level(), CompressionLevel::Fast);
-        assert_eq!(fast.symbols_max(), 256);
-        assert_eq!(fast.train_rounds(), 2);
-        assert!(!fast.allow_front_coded_symbol16());
-        assert_eq!(fast.indirection_margin_percent(), 5);
-
-        let balanced = CodecConfig::default();
-        assert_eq!(balanced.compression_level(), CompressionLevel::Balanced);
-        assert_eq!(balanced.symbols_max(), 4096);
-        assert_eq!(balanced.train_rounds(), 4);
-        assert!(balanced.allow_front_coded_symbol16());
-        assert_eq!(balanced.front_coded_symbol16_margin_percent(), 10);
-        assert_eq!(balanced.indirection_margin_percent(), 3);
-        assert_eq!(balanced.u12_margin_percent(), 3);
-
-        let best = CodecConfig::default().with_compression_level(CompressionLevel::Best);
-        assert_eq!(best.compression_level(), CompressionLevel::Best);
-        assert_eq!(best.symbols_max(), 4096);
-        assert_eq!(best.train_rounds(), 5);
-        assert!(best.allow_front_coded_symbol16());
-        assert_eq!(best.front_coded_symbol16_margin_percent(), 0);
-        assert_eq!(best.indirection_margin_percent(), 0);
-        assert_eq!(best.u12_margin_percent(), 0);
+        let cases = [
+            (CompressionLevel::Fast, 256u16, 2u8, false, 100, 5, 5, 12, 8),
+            (CompressionLevel::Balanced, 4096, 4, true, 10, 3, 3, 12, 8),
+            (CompressionLevel::Best, 4096, 5, true, 0, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            CodecConfig::default().compression_level(),
+            CompressionLevel::Balanced
+        );
+        for (level, syms, rounds, fc, fc_pct, ind, u12, anc_cmp, anc_fc) in cases {
+            let cfg = CodecConfig::default().with_compression_level(level);
+            assert_eq!(
+                (
+                    cfg.compression_level(),
+                    cfg.symbols_max(),
+                    cfg.train_rounds(),
+                    cfg.allow_front_coded_symbol16(),
+                    cfg.front_coded_symbol16_margin_percent(),
+                    cfg.indirection_margin_percent(),
+                    cfg.u12_margin_percent(),
+                    cfg.anchor_compact_margin_percent(),
+                    cfg.anchor_symbol_over_fc_margin_percent(),
+                ),
+                (level, syms, rounds, fc, fc_pct, ind, u12, anc_cmp, anc_fc)
+            );
+        }
     }
 
     #[test]

@@ -18,7 +18,8 @@ pub(crate) use encode::{
     DirectPforSink, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted, PforSizes,
     RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate, RadixSample,
     count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions_into,
-    radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet, skeleton_entropy_stats,
+    nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
+    skeleton_beats_ceiling, skeleton_entropy_stats,
 };
 #[cfg(test)]
 pub(crate) use encode::{

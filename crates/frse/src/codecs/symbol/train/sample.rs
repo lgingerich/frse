@@ -14,6 +14,8 @@ use crate::util::{narrow, u64_to_usize};
 /// Below this count (e.g. a few multi-kilobyte blobs), we fall back to tile-disjoint splitting so
 /// validation still receives slices.
 pub(super) const ROW_DISJOINT_MIN_ROWS: usize = MIN_LONG_ROWS_PER_BUDGET;
+/// Maximum byte budget allocated to the disjoint out-of-sample validation holdout.
+pub(super) const VALIDATION_BUDGET_MAX: usize = 16 * 1024;
 
 /// What one pass over the training input (`rows` + `extra`) found.
 #[derive(Clone, Copy)]
@@ -467,9 +469,9 @@ fn validation_split_plan(
         // Input is already smaller than the training budget: keep validation compact (~1/12) so
         // `U12` is not starved of training vocabulary while still gating overfitting on a
         // row-disjoint holdout.
-        (scanned_raw / 12).clamp(2 * 1024, 16 * 1024)
+        (scanned_raw / 12).clamp(2 * 1024, VALIDATION_BUDGET_MAX)
     } else {
-        (train_budget / 4).clamp(4 * 1024, 16 * 1024)
+        (train_budget / 4).clamp(4 * 1024, VALIDATION_BUDGET_MAX)
     };
     let combined_budget = train_budget + validation_budget;
     let stride = coprime_stride((combined_budget / validation_budget).max(4));

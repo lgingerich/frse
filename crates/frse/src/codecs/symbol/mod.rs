@@ -65,9 +65,10 @@ pub(crate) use query::{
     symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
-pub(crate) use train::{EncodeScratch, SymbolProbeMode, SymbolProbeResult, SymbolProbeTargets};
+pub(crate) use train::{EncodeScratch, SymbolProbeKind, SymbolProbeResult};
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
+use crate::util::u64_to_usize;
 
 /// Masks for matching `0..=8` leading bytes of a little-endian `u64` in 1 cycle.
 pub(super) const LEN_MASK: [u64; 9] = [
@@ -106,6 +107,19 @@ pub enum SymbolWidth {
     U8,
     /// Packed 12-bit codes (`0..4096`, 3 bytes per 2 codes), zero escapes.
     U12,
+}
+
+impl SymbolWidth {
+    /// Packed payload byte length for `total_tokens` continuous symbols (`1 B/token` for `U8`,
+    /// `ceil(1.5 * total_tokens)` for `U12`, written without intermediate multiplication overflow).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn payload_byte_len(self, total_tokens: u64) -> u64 {
+        match self {
+            Self::U8 => total_tokens,
+            Self::U12 => total_tokens + total_tokens.div_ceil(2),
+        }
+    }
 }
 
 /// Minimum power-of-two table capacity covering `symbol_count` symbols for zero-bounds-check
@@ -308,12 +322,8 @@ impl SymbolTable {
     /// Packed payload byte length for `total_tokens` continuous symbols.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn payload_byte_len(&self, total_tokens: usize) -> usize {
-        match self.width {
-            SymbolWidth::U8 => total_tokens,
-            // `ceil(1.5 * total_tokens)` (12 bits per token), written so it cannot overflow.
-            SymbolWidth::U12 => total_tokens + total_tokens.div_ceil(2),
-        }
+    pub(crate) fn payload_byte_len(&self, total_tokens: usize) -> usize {
+        u64_to_usize(self.width.payload_byte_len(total_tokens as u64))
     }
 
     /// Fixed 256-entry padded decode tables for zero-bounds-check `U8` lookup (non-empty `U8`

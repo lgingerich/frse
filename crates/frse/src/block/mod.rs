@@ -17,7 +17,7 @@ mod encode;
 mod layout;
 mod like;
 mod page;
-pub(crate) mod wire_cost;
+pub(in crate::block) mod wire_cost;
 
 pub use layout::DecodeOptions;
 pub use page::{

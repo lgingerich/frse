@@ -19,7 +19,7 @@ use bpe::{
     BYTES_PER_SLOT, BpeStageParams, BpeWorkspace, CandidateKind, CandidateTable, run_token_bpe,
 };
 use lpm_bpe::{LpmBpeStage, run_lpm_bpe_u12};
-use sample::{ByteScan, scan_present_bytes};
+use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
 use sample::{TrainingSplit, collect_training_and_validation_samples};
 
 use super::encode::SymbolEncoder;
@@ -44,8 +44,14 @@ const INCOMPRESSIBLE_H0_MIN: f64 = 7.85;
 /// Minimum distinct bigrams out of `INCOMPRESSIBLE_BIGRAMS_TARGET` required for fast-reject.
 const INCOMPRESSIBLE_DISTINCT_BIGRAMS_MIN: usize = 14_100;
 
+/// Validation headroom added on top of the full training sample budget in
+/// [`SymbolTable::estimate_sample_budget`] so `scanned_raw > train_budget` always triggers the
+/// full disjoint holdout (strictly exceeding [`VALIDATION_BUDGET_MAX`]).
+const ESTIMATE_VALIDATION_HEADROOM: usize = 2 * VALIDATION_BUDGET_MAX;
+
 // `P_12_min` below divides `total_raw_bytes` by 16 because no phrase exceeds `PHRASE_LEN_MAX`.
 const _: () = assert!(PHRASE_LEN_MAX as u64 == 16);
+const _: () = assert!(ESTIMATE_VALIDATION_HEADROOM > VALIDATION_BUDGET_MAX);
 
 /// Caller-owned reusable encoder scratch holding [`BpeWorkspace`] and [`Short2Scratch`].
 ///
@@ -69,7 +75,7 @@ impl EncodeScratch {
 
     /// Lazily initialize and borrow both [`BpeWorkspace`] and [`Short2Scratch`] mutably.
     #[inline]
-    pub(crate) fn bpe_and_short2_mut(&mut self) -> (&mut BpeWorkspace, &mut Short2Scratch) {
+    fn bpe_and_short2_mut(&mut self) -> (&mut BpeWorkspace, &mut Short2Scratch) {
         let bpe = self
             .bpe
             .get_or_insert_with(|| Box::new(BpeWorkspace::new()));
@@ -109,18 +115,14 @@ fn stage_sample_budget(final_cap: usize, scanned_raw: usize) -> usize {
 /// Any `U12` table has at least 257 symbols (`D` single-byte + `257 - D` multi-byte of length
 /// `>= 2`), costing at least `W_12_min = 4 + 2*D + 3*(257 - D)` bytes on the wire.
 #[inline]
-pub(super) const fn u12_wire_floor(
-    total_raw_bytes: u64,
-    valid_nonempty: u64,
-    distinct_bytes: usize,
-) -> u64 {
+const fn u12_wire_floor(total_raw_bytes: u64, valid_nonempty: u64, distinct_bytes: usize) -> u64 {
     let min_from_bytes = total_raw_bytes.div_ceil(PHRASE_LEN_MAX as u64);
     let min_tokens = if valid_nonempty > min_from_bytes {
         valid_nonempty
     } else {
         min_from_bytes
     };
-    let p12_min = (min_tokens * 3).div_ceil(2);
+    let p12_min = SymbolWidth::U12.payload_byte_len(min_tokens);
     let d = distinct_bytes as u64;
     let w12_min = 4 + 2 * d + 3 * (257 - d);
     p12_min + w12_min
@@ -128,66 +130,84 @@ pub(super) const fn u12_wire_floor(
 
 /// True iff `u8_total` exceeds `u12_total` by strictly more than `margin_percent`%.
 #[inline]
-pub(super) const fn u12_beats_margin(u8_total: u64, u12_total: u64, margin_percent: usize) -> bool {
+const fn u12_beats_margin(u8_total: u64, u12_total: u64, margin_percent: usize) -> bool {
     (u8_total as u128) * 100 > (u12_total as u128) * (100 + margin_percent as u128)
 }
 
-/// How [`SymbolTable::probe_wire_sizes`] measures payload bytes after training.
+/// How [`SymbolTable::probe_wire_sizes`] and [`SymbolTable::probe_and_materialize_if`] measure
+/// payload bytes after training on `(rows, extra)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SymbolProbeMode {
-    /// Measure exact wire sizes over all `targets` (used when `targets` IS the full input, e.g.
-    /// `WholeDictionary` anchor compaction).
-    InSample,
-    /// Measure payload bytes strictly on the row-disjoint validation holdout and scale back to
-    /// `targets`' raw byte volume whenever subsampling (`projected_raw > scanned_raw`), preventing
-    /// in-sample memorization bias during block-size estimation.
-    OutOfSample {
-        /// Whether `targets.anchor_slices` is itself a subsample of a larger anchor stream (e.g.
-        /// `Stride8Prefix`), versus a fixed dictionary written verbatim (`PrefixDictionary`).
+pub(crate) enum SymbolProbeKind {
+    /// Measure per-row token offsets and total payload bytes over `rows`, plus independent
+    /// per-slice anchor payload bytes over `extra`.
+    ResidualsAndExtra {
+        /// Measure payload bytes strictly on the row-disjoint validation holdout and scale back to
+        /// scanned raw bytes, preventing in-sample memorization bias during block-size estimation.
+        out_of_sample: bool,
+        /// Whether `extra` is itself a subsample of a larger anchor stream (`Stride8Prefix`),
+        /// versus a fixed dictionary written verbatim.
         anchors_subsampled: bool,
+        /// Optional `(active_slots, nonempty_rows)` describing active-group row slots (including
+        /// NULLs and capped empty rows) represented by `rows` so `residual_token_offsets` reflects
+        /// true zero-token density.
+        active_slot_counts: Option<(usize, usize)>,
+    },
+    /// Measure independent per-slice anchor payload bytes directly over `rows` (with `extra`
+    /// empty, used by standalone `WholeDictionary` and radix-residual anchor probes).
+    AnchorsOnly {
+        /// Measure payload bytes strictly on `rows`' disjoint validation holdout and scale back to
+        /// scanned raw bytes.
+        out_of_sample: bool,
     },
 }
 
-/// Target slices and evaluation mode for [`SymbolTable::probe_wire_sizes`].
-#[derive(Clone, Copy)]
-pub(crate) struct SymbolProbeTargets<'a> {
-    /// Residual rows whose per-row token offsets and total payload bytes are measured.
-    pub(crate) rows: &'a [&'a [u8]],
-    /// Optional anchor slices encoded independently per slice (matching `encode_rows_uniform`).
-    pub(crate) anchor_slices: &'a [&'a [u8]],
-    /// Optional `(active_slots, nonempty_rows)` describing the active-group row slots (including
-    /// NULLs and any capped empty rows) represented by `rows` so `residual_token_offsets` reflects
-    /// the true zero-token density. When `None`, `(rows.len(), scan.rows_valid_nonempty)` is used.
-    pub(crate) active_slot_counts: Option<(usize, usize)>,
-    /// Whether payload bytes are measured in-sample or on the disjoint validation holdout.
-    pub(crate) mode: SymbolProbeMode,
+impl SymbolProbeKind {
+    /// In-sample per-row probe over `rows` with no `extra` slices (e.g. exact `WholeDictionary`
+    /// and `Stride8Prefix` anchor compaction).
+    #[inline]
+    pub(crate) const fn in_sample_rows() -> Self {
+        Self::ResidualsAndExtra {
+            out_of_sample: false,
+            anchors_subsampled: false,
+            active_slot_counts: None,
+        }
+    }
+
+    #[inline]
+    const fn keep_validation(self) -> bool {
+        match self {
+            Self::ResidualsAndExtra { out_of_sample, .. } | Self::AnchorsOnly { out_of_sample } => {
+                out_of_sample
+            }
+        }
+    }
 }
 
 /// Result of a scratch-resident symbol wire-size probe (no `SymbolTable` / `SymbolEncoder`
-/// allocation).
+/// allocation unless explicitly materialized).
 pub(crate) struct SymbolProbeResult {
     /// Exact `SymbolTable::wire_len()` of the trained table.
     pub(crate) table_wire_len: u32,
     /// True iff the trained table contains at least one multi-byte phrase (`len_max > 1`).
     pub(crate) has_multi_byte_phrases: bool,
-    /// Packed payload byte length of `eval_rows` (`payload_byte_len(total_tokens)`).
+    /// Packed payload byte length of `rows` (`SymbolWidth::payload_byte_len(total_tokens)`).
     pub(crate) residual_payload_bytes: u64,
-    /// Cumulative per-row token offsets over `eval_rows` (`eval_rows.len() + 1` entries, or empty
-    /// when `eval_rows` is empty).
+    /// Cumulative per-row token offsets over `rows` (`rows.len() + 1` entries, or empty for
+    /// [`SymbolProbeKind::AnchorsOnly`]).
     pub(crate) residual_token_offsets: Vec<u32>,
-    /// Packed payload byte length of `eval_anchor_slices` encoded independently per slice
-    /// (matching `SymbolEncoder::encode_rows_uniform`), or `0` when `eval_anchor_slices` is empty.
+    /// Packed payload byte length of independently encoded anchor slices (matching
+    /// `SymbolEncoder::encode_rows_uniform`), or `0` when no anchors are probed.
     pub(crate) anchor_payload_bytes: u64,
 }
 
 impl SymbolTable {
     /// Byte budget for an unbiased block-wide sample feeding [`FrseEncoder::estimate`]: the full
-    /// stage training budget (`BYTES_PER_SLOT * symbols_max`) plus `32 KiB` validation headroom
-    /// (`> 16 KiB` max validation budget so `scanned_raw > train_budget` always triggers the full
-    /// disjoint holdout).
+    /// stage training budget (`BYTES_PER_SLOT * symbols_max`) plus
+    /// [`ESTIMATE_VALIDATION_HEADROOM`] (`2 * VALIDATION_BUDGET_MAX`) so `scanned_raw >
+    /// train_budget` always triggers the full disjoint holdout.
     #[inline]
     pub(crate) fn estimate_sample_budget(config: &CodecConfig) -> usize {
-        BYTES_PER_SLOT * usize::from(config.symbols_max()) + 32 * 1024
+        BYTES_PER_SLOT * usize::from(config.symbols_max()) + ESTIMATE_VALIDATION_HEADROOM
     }
 
     /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
@@ -227,9 +247,8 @@ impl SymbolTable {
         Self::train_impl(rows, extra, options, scratch)
     }
 
-    /// Train a zero-escape dictionary directly inside `scratch` and measure wire sizes for
-    /// `targets` without constructing `Arc<SymbolTable>`, `SymbolEncoder`, or an owned
-    /// `PhraseIndex`.
+    /// Train a zero-escape dictionary directly inside `scratch` and measure wire sizes per `kind`
+    /// without constructing `Arc<SymbolTable>`, `SymbolEncoder`, or an owned `PhraseIndex`.
     ///
     /// Returns `None` when the training input contains zero bytes (matching an empty
     /// [`SymbolTable`]).
@@ -239,13 +258,13 @@ impl SymbolTable {
         extra: &[&'a [u8]],
         target_raw_bytes: usize,
         config: &CodecConfig,
-        targets: SymbolProbeTargets<'_>,
+        kind: SymbolProbeKind,
         scratch: &mut EncodeScratch,
     ) -> Option<SymbolProbeResult> {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
-            keep_validation: matches!(targets.mode, SymbolProbeMode::OutOfSample { .. }),
+            keep_validation: kind.keep_validation(),
         };
         run_training_and_select(
             rows,
@@ -253,9 +272,56 @@ impl SymbolTable {
             options,
             scratch,
             |bpe, short2, scan, _distinct, winner, split| {
-                measure_probe_targets(bpe, short2, winner, targets, scan, split.as_ref())
+                measure_probe_targets(bpe, short2, winner, rows, extra, kind, scan, split.as_ref())
             },
         )
+    }
+
+    /// Train a zero-escape dictionary directly inside `scratch`, measure in-sample wire sizes over
+    /// `rows`, and materialize `(Arc<SymbolTable>, SymbolEncoder)` directly from `scratch` iff
+    /// `should_materialize(&probe)` returns `true` (eliminating redundant re-training).
+    #[must_use]
+    pub(crate) fn probe_and_materialize_if<'a, R: RowSource<'a>>(
+        rows: &R,
+        target_raw_bytes: usize,
+        config: &CodecConfig,
+        scratch: &mut EncodeScratch,
+        should_materialize: impl FnOnce(&SymbolProbeResult) -> bool,
+    ) -> Option<(Arc<Self>, SymbolEncoder)> {
+        let empty: &[&'a [u8]] = &[];
+        let kind = SymbolProbeKind::in_sample_rows();
+        let options = TrainOptions {
+            target_raw_bytes: target_raw_bytes as u64,
+            config,
+            keep_validation: false,
+        };
+        run_training_and_select(
+            rows,
+            &empty,
+            options,
+            scratch,
+            |bpe, short2, scan, distinct_bytes, winner, split| {
+                let probe = measure_probe_targets(
+                    bpe,
+                    short2,
+                    winner,
+                    rows,
+                    empty,
+                    kind,
+                    scan,
+                    split.as_ref(),
+                );
+                should_materialize(&probe).then(|| {
+                    let (symbol_table, encoder) = materialize_winner(bpe, winner);
+                    assert!(
+                        usize::from(symbol_table.symbol_count()) >= distinct_bytes,
+                        "every present byte keeps its single-byte fallback, so encoding needs no escapes"
+                    );
+                    (symbol_table, encoder)
+                })
+            },
+        )
+        .flatten()
     }
 
     fn train_impl<'a, R: RowSource<'a>, E: RowSource<'a>>(
@@ -673,10 +739,7 @@ fn evaluate_candidate_with_width(
         }
     }
     let table_wire = bpe.candidate_table(candidate).wire_len() as u64;
-    let payload_eval_bytes = match width {
-        SymbolWidth::U8 => eval_tokens as u64,
-        SymbolWidth::U12 => (eval_tokens as u64 * 3).div_ceil(2),
-    };
+    let payload_eval_bytes = width.payload_byte_len(eval_tokens as u64);
     table_wire + f64_to_usize((payload_eval_bytes as f64) * eval_scale) as u64
 }
 
@@ -703,33 +766,43 @@ fn count_tokens_with(
 
 /// Exact wire-size probe for a single-byte-only `U8` table (1 token == 1 raw byte), avoiding
 /// `PhraseIndex` / `short2` setup entirely.
-fn measure_single_byte_probe_targets(
+fn measure_single_byte_probe_targets<'a, R: RowSource<'a>>(
     table_wire_len: usize,
-    targets: SymbolProbeTargets<'_>,
+    rows: &R,
+    kind: SymbolProbeKind,
+    scan: &ByteScan,
 ) -> SymbolProbeResult {
-    let (residual_token_offsets, residual_payload_bytes) = if targets.rows.is_empty() {
-        (Vec::new(), 0u64)
-    } else {
-        let mut token_offsets = Vec::with_capacity(targets.rows.len() + 1);
-        let mut total_bytes = 0usize;
-        for &row in targets.rows {
-            token_offsets.push(narrow(total_bytes));
-            total_bytes += row.len();
+    match kind {
+        SymbolProbeKind::AnchorsOnly { .. } => SymbolProbeResult {
+            table_wire_len: narrow(table_wire_len),
+            has_multi_byte_phrases: false,
+            residual_payload_bytes: 0,
+            residual_token_offsets: Vec::new(),
+            anchor_payload_bytes: scan.rows_raw,
+        },
+        SymbolProbeKind::ResidualsAndExtra { .. } => {
+            let (residual_token_offsets, residual_payload_bytes) = if rows.len() == 0 {
+                (Vec::new(), 0u64)
+            } else {
+                let mut token_offsets = Vec::with_capacity(rows.len() + 1);
+                let mut total_bytes = 0usize;
+                for idx in 0..rows.len() {
+                    token_offsets.push(narrow(total_bytes));
+                    if let Some(row) = rows.row_opt(idx) {
+                        total_bytes += row.len();
+                    }
+                }
+                token_offsets.push(narrow(total_bytes));
+                (token_offsets, total_bytes as u64)
+            };
+            SymbolProbeResult {
+                table_wire_len: narrow(table_wire_len),
+                has_multi_byte_phrases: false,
+                residual_payload_bytes,
+                residual_token_offsets,
+                anchor_payload_bytes: scan.extra_raw,
+            }
         }
-        token_offsets.push(narrow(total_bytes));
-        (token_offsets, total_bytes as u64)
-    };
-    let anchor_payload_bytes: u64 = targets
-        .anchor_slices
-        .iter()
-        .map(|slice| slice.len() as u64)
-        .sum();
-    SymbolProbeResult {
-        table_wire_len: narrow(table_wire_len),
-        has_multi_byte_phrases: false,
-        residual_payload_bytes,
-        residual_token_offsets,
-        anchor_payload_bytes,
     }
 }
 
@@ -850,35 +923,29 @@ fn build_validation_token_offsets(
     (token_offsets, total_tokens)
 }
 
-#[inline]
-const fn symbol_payload_bytes(width: SymbolWidth, tokens: usize) -> u64 {
-    let t = tokens as u64;
-    match width {
-        SymbolWidth::U8 => t,
-        SymbolWidth::U12 => t + t.div_ceil(2),
-    }
-}
-
-fn measure_probe_residuals(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal probe helper measuring residual token offsets and payload bytes directly on RowSource"
+)]
+fn measure_probe_residuals<'a, R: RowSource<'a>>(
     bpe: &BpeWorkspace,
     short2: &Short2Scratch,
     winner: CandidateKind,
-    targets: SymbolProbeTargets<'_>,
+    rows: &R,
+    out_of_sample: bool,
+    active_slot_counts: Option<(usize, usize)>,
     scan: &ByteScan,
     split: Option<&TrainingSplit<'_>>,
 ) -> (Vec<u32>, u64) {
-    if targets.rows.is_empty() {
+    let row_count = rows.len();
+    if row_count == 0 {
         return (Vec::new(), 0u64);
     }
     let table_bytes = &bpe.candidate_table(winner).bytes;
     let width = winner.width();
     let scanned_nonempty = u64_to_usize(scan.rows_valid_nonempty);
-    let (total_slots, nonempty_slots) = targets
-        .active_slot_counts
-        .unwrap_or((targets.rows.len(), scanned_nonempty));
-    if matches!(targets.mode, SymbolProbeMode::OutOfSample { .. })
-        && let Some(s) = split
-    {
+    let (total_slots, nonempty_slots) = active_slot_counts.unwrap_or((row_count, scanned_nonempty));
+    if out_of_sample && let Some(s) = split {
         let (val_rows, val_bytes) = s.validation_rows();
         if val_bytes > 0 {
             assert!(
@@ -893,20 +960,21 @@ fn measure_probe_residuals(
                 total_slots,
                 nonempty_slots,
             );
-            let val_payload = symbol_payload_bytes(width, val_tokens);
+            let val_payload = width.payload_byte_len(val_tokens as u64);
             let scaled_payload = f64_to_usize(
                 ((val_payload as f64) * (scan.rows_raw as f64) / (val_bytes as f64)).round(),
             ) as u64;
             return (token_offsets, scaled_payload);
         }
     }
-    let needs_zero_interleave =
-        total_slots > targets.rows.len() || nonempty_slots != scanned_nonempty;
+    let needs_zero_interleave = total_slots > row_count || nonempty_slots != scanned_nonempty;
     if needs_zero_interleave {
         let mut nonzero_tokens = Vec::with_capacity(scanned_nonempty);
         let mut total_tokens = 0usize;
-        for &row in targets.rows {
-            if !row.is_empty() {
+        for idx in 0..row_count {
+            if let Some(row) = rows.row_opt(idx)
+                && !row.is_empty()
+            {
                 let toks =
                     count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
                 total_tokens += toks;
@@ -915,90 +983,161 @@ fn measure_probe_residuals(
         }
         let token_offsets =
             build_interleaved_token_offsets(&nonzero_tokens, total_slots, nonempty_slots);
-        return (token_offsets, symbol_payload_bytes(width, total_tokens));
+        return (token_offsets, width.payload_byte_len(total_tokens as u64));
     }
-    let mut token_offsets = Vec::with_capacity(targets.rows.len() + 1);
+    let mut token_offsets = Vec::with_capacity(row_count + 1);
     let mut total_tokens = 0usize;
-    for &row in targets.rows {
+    for idx in 0..row_count {
         token_offsets.push(narrow(total_tokens));
-        total_tokens += count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+        if let Some(row) = rows.row_opt(idx) {
+            total_tokens +=
+                count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+        }
     }
     token_offsets.push(narrow(total_tokens));
-    (token_offsets, symbol_payload_bytes(width, total_tokens))
+    (token_offsets, width.payload_byte_len(total_tokens as u64))
 }
 
-fn measure_probe_anchors(
+fn scale_validation_anchor_payload(
     bpe: &BpeWorkspace,
     short2: &Short2Scratch,
     winner: CandidateKind,
-    targets: SymbolProbeTargets<'_>,
+    val_anc: &[&[u8]],
+    val_bytes: usize,
+    raw_bytes: u64,
+) -> u64 {
+    let table_bytes = &bpe.candidate_table(winner).bytes;
+    let anc_tokens =
+        count_anchor_slices_tokens(&bpe.index, short2, val_anc, table_bytes, &bpe.loaded_single);
+    let val_payload = winner.width().payload_byte_len(anc_tokens as u64);
+    f64_to_usize(((val_payload as f64) * (raw_bytes as f64) / (val_bytes as f64)).round()) as u64
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal probe helper measuring independent anchor slice payload bytes"
+)]
+fn measure_probe_anchors<'a, R: RowSource<'a>>(
+    bpe: &BpeWorkspace,
+    short2: &Short2Scratch,
+    winner: CandidateKind,
+    rows: &R,
+    extra: &[&[u8]],
+    kind: SymbolProbeKind,
     scan: &ByteScan,
     split: Option<&TrainingSplit<'_>>,
 ) -> u64 {
-    if targets.anchor_slices.is_empty() {
-        return 0u64;
-    }
     let table_bytes = &bpe.candidate_table(winner).bytes;
     let width = winner.width();
-    if matches!(
-        targets.mode,
-        SymbolProbeMode::OutOfSample {
-            anchors_subsampled: true
+    match kind {
+        SymbolProbeKind::AnchorsOnly { out_of_sample } => {
+            if out_of_sample && let Some(s) = split {
+                let (val_anc, val_bytes) = s.validation_rows();
+                if val_bytes > 0 && scan.rows_raw > 0 {
+                    return scale_validation_anchor_payload(
+                        bpe,
+                        short2,
+                        winner,
+                        val_anc,
+                        val_bytes,
+                        scan.rows_raw,
+                    );
+                }
+            }
+            let mut anc_tokens = 0usize;
+            for idx in 0..rows.len() {
+                if let Some(slice) = rows.row_opt(idx)
+                    && !slice.is_empty()
+                {
+                    anc_tokens += count_tokens_with(
+                        &bpe.index,
+                        short2,
+                        slice,
+                        table_bytes,
+                        &bpe.loaded_single,
+                    );
+                }
+            }
+            width.payload_byte_len(anc_tokens as u64)
         }
-    ) && let Some(s) = split
-    {
-        let ((val_anc, val_bytes), raw_bytes) = if targets.rows.is_empty() {
-            (s.validation_rows(), scan.rows_raw)
-        } else {
-            (s.validation_extra(), scan.extra_raw)
-        };
-        if val_bytes > 0 && raw_bytes > 0 {
+        SymbolProbeKind::ResidualsAndExtra {
+            out_of_sample,
+            anchors_subsampled,
+            ..
+        } => {
+            if extra.is_empty() {
+                return 0u64;
+            }
+            if out_of_sample
+                && anchors_subsampled
+                && let Some(s) = split
+            {
+                let (val_anc, val_bytes) = s.validation_extra();
+                if val_bytes > 0 && scan.extra_raw > 0 {
+                    return scale_validation_anchor_payload(
+                        bpe,
+                        short2,
+                        winner,
+                        val_anc,
+                        val_bytes,
+                        scan.extra_raw,
+                    );
+                }
+            }
             let anc_tokens = count_anchor_slices_tokens(
                 &bpe.index,
                 short2,
-                val_anc,
+                extra,
                 table_bytes,
                 &bpe.loaded_single,
             );
-            let val_payload = symbol_payload_bytes(width, anc_tokens);
-            return f64_to_usize(
-                ((val_payload as f64) * (raw_bytes as f64) / (val_bytes as f64)).round(),
-            ) as u64;
+            width.payload_byte_len(anc_tokens as u64)
         }
     }
-    let anc_tokens = count_anchor_slices_tokens(
-        &bpe.index,
-        short2,
-        targets.anchor_slices,
-        table_bytes,
-        &bpe.loaded_single,
-    );
-    symbol_payload_bytes(width, anc_tokens)
 }
 
-/// Measure wire sizes for `targets` directly in `bpe` + `short2`, skipping `PhraseIndex` rebuild
-/// when the winning candidate is already loaded or has only single-byte phrases.
-///
-/// Under [`SymbolProbeMode::OutOfSample`], residual/anchor payload bytes are evaluated strictly on
-/// `split`'s row-disjoint validation holdout and scaled back to `targets`' raw byte volume.
-fn measure_probe_targets(
+/// Measure wire sizes directly in `bpe` + `short2` over `(rows, extra)`, skipping `PhraseIndex`
+/// rebuild when the winning candidate is already loaded or has only single-byte phrases.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scratch probe dispatcher over RowSource and extra slices"
+)]
+fn measure_probe_targets<'a, R: RowSource<'a>>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     winner: CandidateKind,
-    targets: SymbolProbeTargets<'_>,
+    rows: &R,
+    extra: &[&[u8]],
+    kind: SymbolProbeKind,
     scan: &ByteScan,
     split: Option<&TrainingSplit<'_>>,
 ) -> SymbolProbeResult {
     if winner == CandidateKind::U8 && bpe.u8_stash.all_single_byte() {
-        return measure_single_byte_probe_targets(bpe.u8_stash.wire_len(), targets);
+        return measure_single_byte_probe_targets(bpe.u8_stash.wire_len(), rows, kind, scan);
     }
     bpe.ensure_loaded(winner, short2);
     let candidate = bpe.candidate_table(winner);
     let table_wire_len = candidate.wire_len();
     let has_multi_byte_phrases = !candidate.all_single_byte();
-    let (residual_token_offsets, residual_payload_bytes) =
-        measure_probe_residuals(bpe, short2, winner, targets, scan, split);
-    let anchor_payload_bytes = measure_probe_anchors(bpe, short2, winner, targets, scan, split);
+    let (residual_token_offsets, residual_payload_bytes) = match kind {
+        SymbolProbeKind::ResidualsAndExtra {
+            out_of_sample,
+            active_slot_counts,
+            ..
+        } => measure_probe_residuals(
+            bpe,
+            short2,
+            winner,
+            rows,
+            out_of_sample,
+            active_slot_counts,
+            scan,
+            split,
+        ),
+        SymbolProbeKind::AnchorsOnly { .. } => (Vec::new(), 0u64),
+    };
+    let anchor_payload_bytes =
+        measure_probe_anchors(bpe, short2, winner, rows, extra, kind, scan, split);
     SymbolProbeResult {
         table_wire_len: narrow(table_wire_len),
         has_multi_byte_phrases,
@@ -1203,12 +1342,7 @@ mod tests {
             extra,
             target,
             &cfg,
-            SymbolProbeTargets {
-                rows,
-                anchor_slices: extra,
-                active_slot_counts: None,
-                mode: SymbolProbeMode::InSample,
-            },
+            SymbolProbeKind::in_sample_rows(),
             &mut scratch,
         )
         .expect("probe");
@@ -1286,12 +1420,7 @@ mod tests {
                 &[],
                 0,
                 &CodecConfig::default(),
-                SymbolProbeTargets {
-                    rows: empty,
-                    anchor_slices: &[],
-                    active_slot_counts: None,
-                    mode: SymbolProbeMode::InSample,
-                },
+                SymbolProbeKind::in_sample_rows(),
                 &mut scratch,
             )
             .is_none()
