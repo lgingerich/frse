@@ -1,13 +1,10 @@
 //! `apis` mode: public query APIs that the `queries` mode does not time.
 //!
-//! Covers the scalar per-row calls (`eq`, `lt`, `contains`, `row_eq`, `compare_rows`),
-//! `might_contain_prefix`, the block filters `filter_ends_with`, `filter_between`,
-//! `filter_contains_ignore_ascii_case`, and `hash_all_with`, and `filter_in` at several needle counts
-//! (a linear scan up to 8 needles, binary search up to 64, SipHash above), both as `filter_in`,
-//! which prepares the needles on every block, and as `filter_in_set` with one `InSet` prepared
-//! outside the timed loop. `filter_eq` and
-//! `filter_starts_with` are repeated here so that `--block-kb 4` shows per-call costs, such as a
-//! needle buffer allocated per call, that 1 MiB blocks hide.
+//! Covers scalar per-row calls (`eq`, `ne`, `byte_len`), `might_contain_prefix`, block filters
+//! (`filter_eq`, `filter_starts_with`, `filter_ends_with`, `filter_between`,
+//! `filter_contains_ignore_ascii_case`, `filter_lt`), and `filter_in` across needle counts
+//! (`4..=200`). `filter_eq` and `filter_starts_with` are repeated here so that `--block-kb 4`
+//! exposes per-call costs that 1 MiB blocks hide.
 //!
 //! Each cell is the best of [`ROUNDS`] timed rounds, which removes most run-to-run noise. Code
 //! layout still moves cells between builds (up to about ±9% on unchanged source), so compare two
@@ -20,7 +17,8 @@ use std::time::Instant;
 use frse::{FrseBuf, FrseCodec};
 
 use crate::corpus::{Regime, generate_column};
-use crate::pick_query_probes;
+use crate::parse_block_kb;
+use crate::queries::pick_query_probes;
 
 /// Timed rounds per cell; the cell reports the fastest.
 const ROUNDS: usize = 5;
@@ -88,14 +86,7 @@ struct RegimeRates {
 
 /// Entrypoint for `cargo bench --bench frse -- apis [--block-kb N]`.
 pub fn run_apis(args: &[String]) {
-    let block_kb: usize =
-        args.windows(2)
-            .find(|pair| pair[0] == "--block-kb")
-            .map_or(1024, |pair| {
-                pair[1]
-                    .parse()
-                    .unwrap_or_else(|err| panic!("--block-kb takes a number: {err}"))
-            });
+    let block_kb = parse_block_kb(args, 1024);
     println!(
         "=== Public query APIs not timed by `queries` ({} MiB/regime, {block_kb} KiB blocks, \
          best of {ROUNDS} rounds) ===",
@@ -143,16 +134,11 @@ fn print_tables(results: &[RegimeRates]) {
         print_row(regime.name(), &rates.filters);
     }
     let counts: Vec<String> = IN_NEEDLE_COUNTS.iter().map(usize::to_string).collect();
-    for (title, rates_of) in [(
-        "`filter_in`",
-        (|rates| &rates.filter_in) as fn(&RegimeRates) -> &[f64],
-    )] {
-        println!("\n{title} by needle count (effective GB/s)");
-        println!("| Regime | {} |", counts.join(" | "));
-        println!("|---|{}", "---:|".repeat(IN_NEEDLE_COUNTS.len()));
-        for (regime, rates) in Regime::ALL.iter().zip(results) {
-            print_row(regime.name(), rates_of(rates));
-        }
+    println!("\n`filter_in` by needle count (effective GB/s)");
+    println!("| Regime | {} |", counts.join(" | "));
+    println!("|---|{}", "---:|".repeat(IN_NEEDLE_COUNTS.len()));
+    for (regime, rates) in Regime::ALL.iter().zip(results) {
+        print_row(regime.name(), &rates.filter_in);
     }
 }
 

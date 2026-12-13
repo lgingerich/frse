@@ -47,13 +47,6 @@ unsafe extern "C" {
         out_buf: *mut u8,
         out_cap: usize,
     ) -> usize;
-    fn off_fsst8_bench_random_access(
-        block: *const OffFsst8Block,
-        row_ids: *const u32,
-        num_queries: usize,
-        scratch: *mut u8,
-        scratch_cap: usize,
-    ) -> u64;
     fn off_fsst8_free(block: *mut OffFsst8Block);
 
     fn off_fsst12_encode(
@@ -79,13 +72,6 @@ unsafe extern "C" {
         out_buf: *mut u8,
         out_cap: usize,
     ) -> usize;
-    fn off_fsst12_bench_random_access(
-        block: *const OffFsst12Block,
-        row_ids: *const u32,
-        num_queries: usize,
-        scratch: *mut u8,
-        scratch_cap: usize,
-    ) -> u64;
     fn off_fsst12_free(block: *mut OffFsst12Block);
 
     fn off_onpair_encode(
@@ -105,12 +91,6 @@ unsafe extern "C" {
         row_id: usize,
         out_buf: *mut u8,
     ) -> usize;
-    fn off_onpair_bench_random_access(
-        block: *const OffOnPairBlock,
-        row_ids: *const u32,
-        num_queries: usize,
-        scratch: *mut u8,
-    ) -> u64;
     fn off_onpair_contains_count(
         block: *const OffOnPairBlock,
         needle: *const u8,
@@ -214,22 +194,6 @@ impl OfficialFsst8 {
             unsafe { off_fsst8_decode_row(self.ptr.as_ptr(), row_id, out.as_mut_ptr(), capacity) };
         out.truncate(len);
     }
-
-    pub fn bench_random_access(&self, row_ids: &[u32], scratch: &mut Vec<u8>) -> u64 {
-        let capacity = self.max_row_len + 64;
-        if scratch.len() < capacity {
-            scratch.resize(capacity, 0);
-        }
-        unsafe {
-            off_fsst8_bench_random_access(
-                self.ptr.as_ptr(),
-                row_ids.as_ptr(),
-                row_ids.len(),
-                scratch.as_mut_ptr(),
-                capacity,
-            )
-        }
-    }
 }
 
 impl Drop for OfficialFsst8 {
@@ -307,22 +271,6 @@ impl OfficialFsst12 {
             unsafe { off_fsst12_decode_row(self.ptr.as_ptr(), row_id, out.as_mut_ptr(), capacity) };
         out.truncate(len);
     }
-
-    pub fn bench_random_access(&self, row_ids: &[u32], scratch: &mut Vec<u8>) -> u64 {
-        let capacity = self.max_row_len + 64;
-        if scratch.len() < capacity {
-            scratch.resize(capacity, 0);
-        }
-        unsafe {
-            off_fsst12_bench_random_access(
-                self.ptr.as_ptr(),
-                row_ids.as_ptr(),
-                row_ids.len(),
-                scratch.as_mut_ptr(),
-                capacity,
-            )
-        }
-    }
 }
 
 impl Drop for OfficialFsst12 {
@@ -383,21 +331,6 @@ impl OfficialOnPair {
         }
         let len = unsafe { off_onpair_decode_row(self.ptr.as_ptr(), row_id, out.as_mut_ptr()) };
         out.truncate(len);
-    }
-
-    pub fn bench_random_access(&self, row_ids: &[u32], scratch: &mut Vec<u8>) -> u64 {
-        let capacity = self.max_row_len + 64;
-        if scratch.len() < capacity {
-            scratch.resize(capacity, 0);
-        }
-        unsafe {
-            off_onpair_bench_random_access(
-                self.ptr.as_ptr(),
-                row_ids.as_ptr(),
-                row_ids.len(),
-                scratch.as_mut_ptr(),
-            )
-        }
     }
 
     pub fn contains_count(&self, needle: &[u8]) -> usize {

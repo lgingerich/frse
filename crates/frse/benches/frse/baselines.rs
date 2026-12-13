@@ -34,21 +34,6 @@ impl BaselineKind {
         Self::DeltaByteArrayZstd3,
         Self::DeltaLengthByteArrayZstd3,
     ];
-
-    /// Short display label.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::RleDictionary => "RLE_DICT",
-            Self::DeltaByteArray => "DELTA_BA",
-            Self::DeltaLengthByteArray => "DELTA_LEN",
-            Self::PlainLz4 => "PLAIN+LZ4",
-            Self::PlainZstd3 => "PLAIN+Zstd3",
-            Self::RleDictZstd3 => "RLE_DICT+Zstd3",
-            Self::DeltaByteArrayZstd3 => "DELTA_BA+Zstd3",
-            Self::DeltaLengthByteArrayZstd3 => "DELTA_LEN+Zstd3",
-        }
-    }
 }
 
 /// Static-dispatch container for an encoded Parquet/block baseline.

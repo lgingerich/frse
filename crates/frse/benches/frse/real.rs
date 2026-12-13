@@ -11,7 +11,6 @@
 //! - `--block-kb <N>` (default: `1024`; e.g. `64` for 64 KiB Parquet pages)
 //! - `--cap-mb <N>` / `--full` (default: 4 MiB uncompressed per column)
 //! - `--max-symbols <N>` / `--train-rounds <N>` (for clean `U8` vs `U12` ablations)
-//! - `--seed` (train `SeedDictionary` on block 0 and evaluate blocks `1..N`)
 //! - `--queries` (execute real Public BI SQL predicates + late-materialization `take` sweep)
 //! - `--filter <substr>` and `--csv <path>`
 
@@ -28,6 +27,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::baselines::{BaselineBlock, BaselineKind};
 use crate::corpus::{Regime, generate_column};
+use crate::{parse_block_kb, sweep_config};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Metric {
@@ -312,14 +312,12 @@ fn bench_frse(
     blocks: &[NullableBlock<'_>],
     raw_bytes: usize,
     config: CodecConfig,
-    use_seed: bool,
     out: &mut Vec<u8>,
     offsets: &mut Vec<u32>,
     row_buf: &mut Vec<u8>,
     checksum: &mut u64,
 ) -> Result<FrseRealOutcome, String> {
     let codec = FrseCodec::with_config(config);
-    let _ = use_seed;
 
     let t0 = Instant::now();
     let mut encoded = Vec::with_capacity(blocks.len());
@@ -996,7 +994,6 @@ pub fn run_official_synth() {
             &blocks,
             raw_bytes,
             config,
-            false,
             &mut out,
             &mut offsets,
             &mut row_buf,
@@ -1006,84 +1003,7 @@ pub fn run_official_synth() {
             continue;
         };
 
-        let delta_len_zstd3 = bench_parquet_baseline(
-            BaselineKind::DeltaLengthByteArrayZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            true,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let plain_zstd3 = bench_parquet_baseline(
-            BaselineKind::PlainZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let rle_dict_zstd3 = bench_parquet_baseline(
-            BaselineKind::RleDictZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let delta_ba_zstd3 = bench_parquet_baseline(
-            BaselineKind::DeltaByteArrayZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let plain_lz4 = bench_parquet_baseline(
-            BaselineKind::PlainLz4,
-            &blocks,
-            raw_bytes,
-            false,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let fsst8 = bench_official_fsst8(
-            &blocks,
-            raw_bytes,
-            false,
-            true,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let optfsst8 = bench_official_fsst8(
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let fsst12 = bench_official_fsst12(&blocks, raw_bytes, false);
-        let optfsst12 = bench_official_fsst12(&blocks, raw_bytes, true);
-        let onpair16 = bench_official_onpair(
+        let b = run_all_baselines(
             &blocks,
             raw_bytes,
             &mut out,
@@ -1102,11 +1022,11 @@ pub fn run_official_synth() {
             frse.enc_mbps,
             frse.rb_gbps,
             frse.ra_ns,
-            delta_len_zstd3.cf,
-            plain_zstd3.cf,
-            fsst8.cf,
-            optfsst12.cf,
-            onpair16.cf,
+            b.delta_len_zstd3.cf,
+            b.plain_zstd3.cf,
+            b.fsst8.cf,
+            b.optfsst12.cf,
+            b.onpair16.cf,
             mode,
         );
 
@@ -1119,16 +1039,16 @@ pub fn run_official_synth() {
             raw_bytes,
             mode,
             frse,
-            delta_len_zstd3,
-            plain_zstd3,
-            rle_dict_zstd3,
-            delta_ba_zstd3,
-            plain_lz4,
-            fsst8,
-            optfsst8,
-            fsst12,
-            optfsst12,
-            onpair16,
+            delta_len_zstd3: b.delta_len_zstd3,
+            plain_zstd3: b.plain_zstd3,
+            rle_dict_zstd3: b.rle_dict_zstd3,
+            delta_ba_zstd3: b.delta_ba_zstd3,
+            plain_lz4: b.plain_lz4,
+            fsst8: b.fsst8,
+            optfsst8: b.optfsst8,
+            fsst12: b.fsst12,
+            optfsst12: b.optfsst12,
+            onpair16: b.onpair16,
         });
     }
 
@@ -1152,17 +1072,112 @@ pub fn run_official_synth() {
     let _ = black_box(checksum);
 }
 
+struct BaselineMetrics {
+    delta_len_zstd3: Metric,
+    plain_zstd3: Metric,
+    rle_dict_zstd3: Metric,
+    delta_ba_zstd3: Metric,
+    plain_lz4: Metric,
+    fsst8: Metric,
+    optfsst8: Metric,
+    fsst12: Metric,
+    optfsst12: Metric,
+    onpair16: Metric,
+}
+
+fn run_all_baselines(
+    blocks: &[NullableBlock<'_>],
+    raw_bytes: usize,
+    out: &mut Vec<u8>,
+    offsets: &mut Vec<u32>,
+    row_buf: &mut Vec<u8>,
+    checksum: &mut u64,
+) -> BaselineMetrics {
+    let delta_len_zstd3 = bench_parquet_baseline(
+        BaselineKind::DeltaLengthByteArrayZstd3,
+        blocks,
+        raw_bytes,
+        true,
+        true,
+        out,
+        offsets,
+        row_buf,
+        checksum,
+    );
+    let plain_zstd3 = bench_parquet_baseline(
+        BaselineKind::PlainZstd3,
+        blocks,
+        raw_bytes,
+        true,
+        false,
+        out,
+        offsets,
+        row_buf,
+        checksum,
+    );
+    let rle_dict_zstd3 = bench_parquet_baseline(
+        BaselineKind::RleDictZstd3,
+        blocks,
+        raw_bytes,
+        true,
+        false,
+        out,
+        offsets,
+        row_buf,
+        checksum,
+    );
+    let delta_ba_zstd3 = bench_parquet_baseline(
+        BaselineKind::DeltaByteArrayZstd3,
+        blocks,
+        raw_bytes,
+        true,
+        false,
+        out,
+        offsets,
+        row_buf,
+        checksum,
+    );
+    let plain_lz4 = bench_parquet_baseline(
+        BaselineKind::PlainLz4,
+        blocks,
+        raw_bytes,
+        false,
+        false,
+        out,
+        offsets,
+        row_buf,
+        checksum,
+    );
+    let fsst8 = bench_official_fsst8(
+        blocks, raw_bytes, false, true, out, offsets, row_buf, checksum,
+    );
+    let optfsst8 = bench_official_fsst8(
+        blocks, raw_bytes, true, false, out, offsets, row_buf, checksum,
+    );
+    let fsst12 = bench_official_fsst12(blocks, raw_bytes, false);
+    let optfsst12 = bench_official_fsst12(blocks, raw_bytes, true);
+    let onpair16 = bench_official_onpair(blocks, raw_bytes, out, offsets, row_buf, checksum);
+    BaselineMetrics {
+        delta_len_zstd3,
+        plain_zstd3,
+        rle_dict_zstd3,
+        delta_ba_zstd3,
+        plain_lz4,
+        fsst8,
+        optfsst8,
+        fsst12,
+        optfsst12,
+        onpair16,
+    }
+}
+
 /// Entrypoint for `cargo bench --bench frse -- real [options]`.
 pub fn run_real(args: &[String]) {
     let split_arg = args
         .windows(2)
         .find(|p| p[0] == "--split")
         .map_or("dev", |p| p[1].as_str());
-    let block_kb: usize = args
-        .windows(2)
-        .find(|p| p[0] == "--block-kb")
-        .and_then(|p| p[1].parse().ok())
-        .unwrap_or(1024);
+    let block_kb = parse_block_kb(args, 1024);
     let full_cap = args.iter().any(|arg| arg == "--full");
     let cap_mb: usize = args
         .windows(2)
@@ -1184,7 +1199,6 @@ pub fn run_real(args: &[String]) {
         .find(|p| p[0] == "--train-rounds")
         .and_then(|p| p[1].parse().ok())
         .unwrap_or(4);
-    let use_seed = args.iter().any(|arg| arg == "--seed");
     let use_checksum = args.iter().any(|arg| arg == "--checksum");
     let no_whole_dict = args.iter().any(|arg| arg == "--no-whole-dict");
     let no_prefix = args.iter().any(|arg| arg == "--no-prefix");
@@ -1199,34 +1213,13 @@ pub fn run_real(args: &[String]) {
         .find(|p| p[0] == "--csv")
         .map(|p| p[1].clone());
 
-    #[cfg(feature = "ablation")]
-    let Ok(mut config) = CodecConfig::default()
-        .with_symbols_max(symbols_max)
-        .and_then(|cfg| cfg.with_train_rounds(train_rounds))
-    else {
-        eprintln!("Invalid CodecConfig: symbols_max={symbols_max}, train_rounds={train_rounds}");
-        return;
-    };
-    #[cfg(not(feature = "ablation"))]
-    let mut config = {
-        let level = if symbols_max <= 256 {
-            frse::CompressionLevel::Fast
-        } else if train_rounds >= 5 {
-            frse::CompressionLevel::Best
-        } else {
-            frse::CompressionLevel::Balanced
-        };
-        CodecConfig::default().with_compression_level(level)
-    };
-    config = config.with_checksum(use_checksum);
+    let config = sweep_config(symbols_max, train_rounds).with_checksum(use_checksum);
 
     #[cfg(feature = "ablation")]
-    {
-        config = config
-            .with_whole_dictionary_enabled(!no_whole_dict)
-            .with_prefix_framing_enabled(!no_prefix)
-            .with_radix_enabled(!no_radix);
-    }
+    let config = config
+        .with_whole_dictionary_enabled(!no_whole_dict)
+        .with_prefix_framing_enabled(!no_prefix)
+        .with_radix_enabled(!no_radix);
     #[cfg(not(feature = "ablation"))]
     if no_whole_dict || no_prefix || no_radix {
         eprintln!(
@@ -1281,7 +1274,7 @@ pub fn run_real(args: &[String]) {
     println!(
         concat!(
             "=== FRSE REAL CORPUS ({} cols, split={}, block={} KiB, cap={} MiB, ",
-            "max_syms={}, rounds={}, seed={}) ==="
+            "max_syms={}, rounds={}) ==="
         ),
         files.len(),
         split_arg,
@@ -1293,7 +1286,6 @@ pub fn run_real(args: &[String]) {
         },
         symbols_max,
         train_rounds,
-        use_seed,
     );
 
     let mut out = Vec::with_capacity(2 * 1024 * 1024);
@@ -1345,7 +1337,6 @@ pub fn run_real(args: &[String]) {
             &blocks,
             raw_bytes,
             config,
-            use_seed,
             &mut out,
             &mut offsets,
             &mut row_buf,
@@ -1358,84 +1349,7 @@ pub fn run_real(args: &[String]) {
             }
         };
 
-        let delta_len_zstd3 = bench_parquet_baseline(
-            BaselineKind::DeltaLengthByteArrayZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            true,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let plain_zstd3 = bench_parquet_baseline(
-            BaselineKind::PlainZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let rle_dict_zstd3 = bench_parquet_baseline(
-            BaselineKind::RleDictZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let delta_ba_zstd3 = bench_parquet_baseline(
-            BaselineKind::DeltaByteArrayZstd3,
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let plain_lz4 = bench_parquet_baseline(
-            BaselineKind::PlainLz4,
-            &blocks,
-            raw_bytes,
-            false,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let fsst8 = bench_official_fsst8(
-            &blocks,
-            raw_bytes,
-            false,
-            true,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let optfsst8 = bench_official_fsst8(
-            &blocks,
-            raw_bytes,
-            true,
-            false,
-            &mut out,
-            &mut offsets,
-            &mut row_buf,
-            &mut checksum,
-        );
-        let fsst12 = bench_official_fsst12(&blocks, raw_bytes, false);
-        let optfsst12 = bench_official_fsst12(&blocks, raw_bytes, true);
-        let onpair16 = bench_official_onpair(
+        let b = run_all_baselines(
             &blocks,
             raw_bytes,
             &mut out,
@@ -1457,10 +1371,10 @@ pub fn run_real(args: &[String]) {
             frse.enc_mbps,
             frse.rb_gbps,
             frse.ra_ns,
-            delta_len_zstd3.cf,
-            plain_zstd3.cf,
-            fsst8.cf,
-            onpair16.cf,
+            b.delta_len_zstd3.cf,
+            b.plain_zstd3.cf,
+            b.fsst8.cf,
+            b.onpair16.cf,
             mode,
         );
 
@@ -1473,16 +1387,16 @@ pub fn run_real(args: &[String]) {
             raw_bytes,
             mode,
             frse,
-            delta_len_zstd3,
-            plain_zstd3,
-            rle_dict_zstd3,
-            delta_ba_zstd3,
-            plain_lz4,
-            fsst8,
-            optfsst8,
-            fsst12,
-            optfsst12,
-            onpair16,
+            delta_len_zstd3: b.delta_len_zstd3,
+            plain_zstd3: b.plain_zstd3,
+            rle_dict_zstd3: b.rle_dict_zstd3,
+            delta_ba_zstd3: b.delta_ba_zstd3,
+            plain_lz4: b.plain_lz4,
+            fsst8: b.fsst8,
+            optfsst8: b.optfsst8,
+            fsst12: b.fsst12,
+            optfsst12: b.optfsst12,
+            onpair16: b.onpair16,
         });
     }
 
