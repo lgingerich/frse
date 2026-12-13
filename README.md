@@ -39,36 +39,36 @@ The API is organized into three layers: **Core Encode/Decode**, **Compressed-Dom
 
 ### 1. Core Encode & Decode
 
-Most callers only need `FrseCodec`, `FrseBlock`, `ReadOptions`, and `block.decode()`:
+Most callers only need `FrseCodec`, `FrseBuf`, `FrsePage`, `DecodeOptions`, and `page.decode()`:
 
 ```rust
-use frse::{FrseBlock, FrseCodec, ReadOptions};
+use frse::{DecodeOptions, FrseCodec, FrsePage};
 
-// Encode a column of strings into a self-describing block.
+// Encode a column of strings into a self-describing page.
 let rows: &[&[u8]] = &[
     b"https://shop.example.com/checkout/cart",
     b"https://shop.example.com/checkout/pay",
     b"https://shop.example.com/products/4410",
 ];
-let block = FrseCodec::default().encode(rows)?;
-let wire: Vec<u8> = block.to_bytes();
+let buf = FrseCodec::default().encode(rows)?;
+let wire: &[u8] = buf.as_bytes();
 
-// Deserialize (enforce row / byte ceilings on untrusted inputs via ReadOptions).
-let block = FrseBlock::from_bytes(&wire, &ReadOptions::default())?;
+// Zero-copy open (enforce row / byte ceilings on untrusted inputs via DecodeOptions).
+let page = FrsePage::open(wire, &DecodeOptions::default())?;
 
-// Full-block decode into reusable flat buffers.
+// Full-page decode into reusable flat buffers.
 let (mut data, mut offsets) = (Vec::new(), Vec::new());
-block.decode().all(&mut data, &mut offsets);
+page.decode().all(&mut data, &mut offsets);
 
-// Strict O(1) random access for a single row (no block scan).
+// Strict O(1) random access for a single row (no page scan).
 let mut row = Vec::new();
-block.decode().row(1, &mut row)?;
+page.decode().row(1, &mut row)?;
 assert_eq!(row, b"https://shop.example.com/checkout/pay");
 ```
 
 ### 2. Compressed-Domain Queries & Pruning
 
-Filter, compare, and prune directly on compressed blocks without decoding:
+Filter, compare, and prune directly on compressed pages without decoding:
 
 ```rust
 use frse::FrseCodec;
@@ -85,29 +85,30 @@ let url = codec.encode(&[
 // WHERE country IN ('US', 'CA') AND url LIKE 'https://shop.example.com/checkout/%'
 // Filters write 64-bit bitmaps; pass upstream bitmaps via `with_selection_mask`.
 let (mut in_country, mut hits) = (Vec::new(), Vec::new());
-country.filter().in_values(&[b"US", b"CA"], &mut in_country)?;
-url.filter()
+country.as_page().filter().in_values(&[b"US", b"CA"], &mut in_country)?;
+url.as_page()
+    .filter()
     .with_selection_mask(&in_country)
     .starts_with(b"https://shop.example.com/checkout/", &mut hits)?;
 assert_eq!(hits[0], 0b1001); // rows 0 and 3
 
 // Case-insensitive (`ILIKE`), range (`lt`/`le`/`gt`/`ge`/`between`), `IS [NOT] NULL`,
-// reusable `InSet`, block pruning (`block.prune()`), and scalar lookups (`block.rows()`):
+// page pruning (`page.prune()`), and scalar lookups (`page.rows()`):
 let mut ci_hits = Vec::new();
-url.filter().ignore_ascii_case().contains(b"CHECKOUT", &mut ci_hits)?;
-assert!(url.prune().might_contain_prefix(b"https://shop.example.com/"));
-assert!(url.rows().ends_with(3, b"/pay")?);
+url.as_page().filter().ignore_ascii_case().contains(b"CHECKOUT", &mut ci_hits)?;
+assert!(url.as_page().prune().might_contain_prefix(b"https://shop.example.com/"));
+assert!(url.as_page().rows().eq(3, b"https://shop.example.com/checkout/pay")?);
 ```
 
 ### 3. Lower-Level & Engine Integration
 
 For columnar engines (Arrow, Vortex, DuckDB, DataFusion), `mmap` page caches, and memory-pooled runtimes:
 
-- **Zero-staging flat buffers & SQL `NULL`s:** `EncodeInput::offsets(values, offsets).with_optional_validity(nulls)` encodes directly from `i32` / `u32` / `i64` offset arrays without staging `&[&[u8]]`.
-- **Zero-copy cold-page views (`FrseBlockRef`):** `FrseBlockRef::from_bytes_trusted` / `from_bytes_checksummed` open borrowed `mmap` pages in `O(1)` for header inspection, `total_raw_bytes()`, and radix pruning before materializing via `as_block()`.
-- **Shared cross-page dictionaries (`SeedDictionary`):** train once per column (`SeedDictionary::train`) and share across small pages via `EncodeOptions::with_seed` / `ReadOptions::with_seed`.
-- **Direct dictionary export (`WholeDictionaryExport`):** `block.as_whole_dictionary()` exposes sorted dictionary bytes and `u32` IDs without expanding rows.
-- **Explicit scratch & slice targets:** `CodecScratch` (via `EncodeOptions::with_scratch` / `BlockDecoder::with_scratch`), `decode().all_into` / `row_into` / `range` / `indices`, `release_thread_scratch()`, and `verify_block_checksum()`.
+- **Zero-staging flat buffers, views & SQL `NULL`s:** `EncodeInput::offsets(values, offsets)` and `EncodeInput::views(views, buffers)` (with `.with_validity(nulls)`) encode directly from Arrow/DuckDB buffers without staging `&[&[u8]]`.
+- **Zero-copy `FrsePage` & generic `FrseBuf<B>`:** `FrsePage::open_trusted(bytes)` opens trusted or `mmap`'d pages in `O(1)` with zero allocation; `FrsePage::open(bytes, &opts)` validates untrusted wire bytes in `O(wire_bytes)` with optional CRC32C verification (`page.verify_checksum()`).
+- **Reusable encoder (`FrseEncoder`):** `FrseEncoder::encode` / `encode_into` reuse caller-owned scratch across pages with zero hidden encoder TLS; `FrseEncoder::estimate` returns a `SizeEstimate` without emitting the wire page.
+- **Direct dictionary export (`WholeDictView`):** `page.whole_dictionary()` exposes sorted dictionary entries and `u32` IDs without expanding rows.
+- **Slice targets & late materialization:** `decode().all_into` / `row_into` / `range` / `append_range` / `indices` / `mask` / `mask_range`.
 
 ### Apache Arrow
 
@@ -116,11 +117,11 @@ The companion [`frse-arrow`](crates/frse-arrow) crate encodes and decodes `Strin
 ```rust
 use arrow_array::StringArray;
 use frse::FrseCodec;
-use frse_arrow::{FrseBlockArrowExt, FrseCodecArrowExt};
+use frse_arrow::{FrseCodecArrowExt, FrsePageArrowExt};
 
 let input = StringArray::from(vec![Some("alpha"), None, Some("beta")]);
-let block = FrseCodec::default().encode_arrow(&input)?;
-let roundtrip = block.to_string_array()?;
+let buf = FrseCodec::default().encode_arrow(&input)?;
+let roundtrip = buf.to_string_array()?;
 assert_eq!(roundtrip, input);
 ```
 

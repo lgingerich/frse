@@ -158,7 +158,7 @@ FRSE's general-purpose compressor ([`src/codecs/symbol/`](../crates/frse/src/cod
 
 1. **Strictly Zero Escapes:** Before training starts, a single pass records every distinct byte present in the block into a 256-bit mask and guarantees a 1-byte symbol for each of them. Because *every* byte is representable as a symbol, there is **no escape code** and **no escape branch** in the encoder or decoder.
 2. **16-Byte Phrases (`u8x16` Single-Register Loads/Stores):** Phrases grow up to 16 bytes so every phrase fits in a single 128-bit SIMD register.
-3. **4-Round Conflict-Aware Pair-Merge Trainer ([`src/codecs/symbol/train.rs`](../crates/frse/src/codecs/symbol/train.rs)):**
+3. **4-Round Conflict-Aware Pair-Merge Trainer ([`src/codecs/symbol/train/`](../crates/frse/src/codecs/symbol/train/mod.rs)):**
    - Starts from present 1-byte symbols (`len = 1`). Each round can double maximum phrase length (`1 → 2 → 4 → 8 → 16`, hence `4` default rounds via `CodecConfig::train_rounds`, valid range `1..=5`).
    - Tokenizes a sample using a shared 4-way cache-line `PhraseIndex`, counts single-symbol and adjacent-pair occurrences, and ranks candidates by byte savings `count * (len - 1)` in a deterministic max-heap.
    - **Conflict-aware lazy revalidation:** When merging pair `(A, B)` with count `live`, `A` and `B`'s remaining counts are immediately decremented by `live`, preventing redundant sub-phrases from hogging dictionary slots.
@@ -382,9 +382,9 @@ Two codecs pack sub-byte-aligned units continuously in little-endian bit order:
 
 ## 5. Decoding: Why It Is Much More Than Reversing Encoding
 
-*(For the exact `FRSE` v1 binary header, `flags` / `ext_flags`, section order, canonical validation rules, and golden vectors written by [`FrseBlock::to_bytes()`](../crates/frse/src/block/wire.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
+*(For the exact `FRSE` v1 80-byte binary header, section directory, canonical validation rules, and golden vectors defined in [`src/block/layout.rs`](../crates/frse/src/block/layout.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
 
-A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/block/wire.rs`](../crates/frse/src/block/wire.rs), [`src/block/decode/`](../crates/frse/src/block/decode/mod.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **wire deserialization (`from_bytes` / `FrseBlockRef`)** and **materialization (`decode_all` / `decode_range` / `decode_indices` / `decode_row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
+A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/block/layout.rs`](../crates/frse/src/block/layout.rs), [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **zero-copy wire opening (`FrsePage::open` / `open_trusted`)** and **materialization (`decode().all` / `range` / `indices` / `row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
 
 ### A. What Happens Upfront in `FrseBlock::from_bytes()`
 
@@ -400,7 +400,7 @@ Deserializing from wire bytes does more than parse fields — it **validates unt
    - `lens_pad: Vec<u8>` of length `256` (`U8`) or `4096` (`U12`)
    - Payload buffers are padded with trailing zeros.
    Because the table length matches the full bit-width of the code (`u8` → `256`, 12-bit mask `0xFFF` → `4096`), Rust/LLVM statically proves every table lookup is in bounds without emitting bounds checks.
-4. **Hardened Single-Pass Canonical Validation:** Before allocating, `WireReader` checks buffer bounds, `ReadOptions` limits, and integer overflows. Every FOR group's minimal bit width, symbol code, decoded length, mini-block ID, radix digit, padding bit, and `WholeDictionary` strict-sortedness invariant is verified inline during reading, guaranteeing canonical wire length by construction. For checksum-verified or trusted pages, [`FrseBlockRef`](../crates/frse/src/block/block_ref.rs) defers full materialization behind an explicit `as_block()` boundary (`OnceLock<FrseBlock>`).
+4. **Hardened Single-Pass Canonical Validation:** Before allocating, `WireReader` checks buffer bounds, `DecodeOptions` limits, and integer overflows. Every FOR group's minimal bit width, symbol code, decoded length, mini-block ID, radix digit, padding bit, and `WholeDictionary` strict-sortedness invariant is verified inline during reading, guaranteeing canonical wire length by construction. For trusted pages, [`FrsePage::open_trusted`](../crates/frse/src/block/page/mod.rs) opens the borrowed wire slice in `O(1)` with zero allocation.
 
 ---
 
@@ -474,7 +474,7 @@ Instead of unpacking nibbles or 6-bit fields character-by-character, all three r
 
 #### 6. Two-Pass PFOR Patching & Exponential Constant-Run Doubling
 - **Deferred PFOR exception patching:** During the uniform SIMD decode loop of `Nibble16`, `SkeletonNibble16`, or `Radix64`, an exception or `NULL` row simply has `ps == pe` (0 compressed bytes) and is skipped without touching `RadixExceptions`. Once all rows finish, the post-pass iterates only the few outlier entries and copies their raw bytes into place.
-- **`WholeDictionary` constant-run doubling:** When a 64-row mini-block is `GroupKind::Constant(c)`, [`src/block/decode/whole_dictionary.rs`](../crates/frse/src/block/decode/whole_dictionary.rs) copies the string once and then uses `copy_within` doubling (`1 → 2 → 4 → 8 → 16 → 32 → 64`), filling 64 rows in `6` vectorized copies instead of `64`.
+- **`WholeDictionary` constant-run doubling:** When a 64-row mini-block is `GroupKind::Constant(c)`, [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs) copies the string once and then uses `copy_within` doubling (`1 → 2 → 4 → 8 → 16 → 32 → 64`), filling 64 rows in `6` vectorized copies instead of `64`.
 
 ---
 
@@ -486,15 +486,15 @@ Random access takes a specialized low-latency path rather than reusing the bulk 
 2. **`Direct + Symbol` ultra-fast path:** Reads `[offsets[row_id]..offsets[row_id + 1]]` and runs `symbol_table.decode_ra_tokens` directly into `dst`.
 3. **`PrefixFrame + Residual`:** Copies the prefix in 1 hop (`anchor_id = row_id >> 3` or `row_anchors[row_id]`), then decodes only row `row_id`'s residual into `&mut dst[plen..]`.
 4. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
-5. **Vectorized range & take (`decode_range`, `decode_indices` in [`src/block/decode/columnar.rs`](../crates/frse/src/block/decode/columnar.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and prefix cursors once across a batch or selection vector for Arrow/columnar late materialization.
+5. **Vectorized range & take (`range`, `indices`, `mask` in [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and prefix cursors once across a batch or selection vector for Arrow/columnar late materialization.
 
 ---
 
 ### D. Skipping Decoding Altogether (Compressed-Domain Queries & Pruning)
 
-Because Stage 1 and Stage 2 preserve algebraic structure, [`src/block/query/`](../crates/frse/src/block/query/mod.rs) evaluates analytical predicates directly on compressed blocks without materializing rows (all obeying SQL three-valued logic for `NULL`s and accepting `selection_mask: Option<&[u64]>` pushdown):
+Because Stage 1 and Stage 2 preserve algebraic structure, [`src/block/page/filter.rs`](../crates/frse/src/block/page/filter.rs) evaluates analytical predicates directly on compressed pages without materializing rows (all obeying SQL three-valued logic for `NULL`s and accepting `selection_mask: Option<&[u64]>` pushdown):
 
-- **Block-level pruning ([`src/block/query/prune.rs`](../crates/frse/src/block/query/prune.rs)):** `might_contain`, `might_contain_range`, `might_contain_prefix`, and `might_contain_substring` combine lazily cached `(value_min, value_max)` zone maps with `O(1)` `RadixResidual` alphabet/skeleton rejection (zero false negatives).
+- **Page-level pruning ([`src/block/page/prune.rs`](../crates/frse/src/block/page/prune.rs)):** `might_contain`, `might_contain_range`, and `might_contain_prefix` combine `O(log D)` `WholeDictionary` binary search with `O(1)` `Radix` alphabet/skeleton rejection (zero false negatives; exact `(min, max)` bounds are computed on demand via `FrsePage::compute_min_max()`).
 - **`byte_len(row_id)` & `is_valid(row_id)`:** Strict `O(1)`.
 - **`eq` / `ne` / `filter_eq` / `filter_ne` / `filter_in` / `filter_in_set`:** `O(1)` length reject → 1-hop anchor prefix short-circuit → compressed token/nibble comparison (or direct dictionary ID comparison on `WholeDictionary`), with a reusable `InSet` for repeated multi-needle queries.
 - **`starts_with` / `ends_with` / `lt` / `le` / `gt` / `ge` / `filter_between`:** Evaluates anchor prefixes once per unique anchor, then uses precomputed 3-way first-token **`Verdict::{Accept, Reject, Undecided}`** tables on `Symbol` (and backward `O(suffix_len)` early exits for `ends_with`) so most rows are decided in a single table lookup.

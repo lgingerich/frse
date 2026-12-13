@@ -43,12 +43,10 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `crates/frse-arrow/`: Separate workspace crate exposing idiomatic extension traits (`ArrowByteArray`, `FrseEncoderArrowExt`, `FrseCodecArrowExt`, `FrsePageArrowExt`) and `FrseArrowError` for `arrow-array` / `arrow-buffer` encode/decode (`StringArray`, `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, `StringViewArray`, `BinaryViewArray`, range/indices/mask decode, and `WholeDictionary` `DictionaryArray<UInt32Type>` export, including sliced `NullBuffer` handling; isolates audited `new_unchecked` constructors behind single-pass UTF-8/view validation).
 - **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):
   - `util/mod.rs`: Module facade and checked integer narrowing/widening helpers (`narrow`, `u64_to_usize`, `f64_to_usize`, `shrink_if_oversized`).
-  - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, `mask_popcount`, linear-time Crochemore-Perrin Two-Way `find_substring_position`, ASCII case-insensitive helpers, `next_prefix_upper_bound`).
-  - `util/scratch.rs`: Thread-local reusable buffers for decode/query scratch (`with_query_scratch`, `with_scratch`, `with_lazy_scratch` take/use/put-back slots, re-entrancy and unwind safe; encoder scratch is owned by `FrseEncoder` with zero encoder TLS).
-  - `util/crc32c.rs`: Hardware-accelerated Castagnoli CRC32C (`0x82F63B78`) wrapper over `::crc32c`.
+  - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, `mask_popcount`, linear-time Crochemore-Perrin Two-Way substring search, `next_prefix_upper_bound`).
   - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-row helpers (`init_bitmap`, `ActiveRows`, `is_valid_bit`, `normalize_validity_at`, `copy_validity_range`, `copy_validity_indices`, etc.).
-  - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`), checked `WireReader` cursor, and 64-element Frame-of-Reference packed `u16`/`u32` group primitives.
-  - `util/indexed_packed.rs`: Zero-copy directory-indexed 64-element FoR `IndexedPackedU32<'a>` view (`O(1)` open, `O(1)` `value_at` / `offset_at` / `group_cum`) and direct writers (`write_indexed_packed_u32_constant`, `write_indexed_packed_u32_lens`, `write_indexed_packed_u16`).
+  - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`), checked `WireReader` cursor, and 64-element Frame-of-Reference packed `u32` group primitives.
+  - `util/indexed_packed.rs`: Zero-copy directory-indexed 64-element FoR `IndexedPackedU32<'a>` view (`O(1)` open, `O(1)` `value_at` / `offset_at` / `group_cum`) and direct writers (`write_indexed_packed`, `write_indexed_packed_u32_constant`, `write_indexed_packed_u32_lens`).
   - `util/input.rs`: Sealed `ColumnOffset` (`i32`/`u32`/`i64`), zero-copy `RowSource<'a>` trait, `SliceRows`, `FlatRows`, and `ViewRows` (`EncodeInput::views`, 16-byte German-string views).
 - **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
   - `codecs/mod.rs`: Codec tier facade.
@@ -87,8 +85,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `block/page/filter.rs`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown.
     - `block/page/prune.rs`: `PagePruner` (`might_contain*`) and `FrsePage::compute_min_max`.
     - `block/page/rows.rs`: `PageRows` `O(1)` / early-exit single-row predicates (`is_valid`, `byte_len`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `starts_with`, `ends_with`, `contains`, `compare_rows`, `hash_all_with`).
-  - `block/query/`:
-    - `block/query/mod.rs` & `block/query/filter/like.rs`: Shared SQL `LIKE` / `ILIKE` pattern parser and linear-time matcher.
+  - `block/like.rs`: Shared SQL `LIKE` / `ILIKE` pattern parser and linear-time matcher.
 
 ## Design Tradeoffs
 

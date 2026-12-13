@@ -11,7 +11,7 @@ uv run main.py   # encodes 10 kinds of string columns and verifies every row dec
 
 | Concept | Python | Rust |
 |---|---|---|
-| Block: frame + residual, `O(1)` row decode | [`frse_block.py`](frse_block.py) | [`src/block/mod.rs`](../../crates/frse/src/block/mod.rs), [`src/block/decode/`](../../crates/frse/src/block/decode/mod.rs) |
+| Block: frame + residual, `O(1)` row decode | [`frse_block.py`](frse_block.py) | [`src/block/mod.rs`](../../crates/frse/src/block/mod.rs), [`src/block/page/decode.rs`](../../crates/frse/src/block/page/decode.rs) |
 | Choosing the frame and residual from a sample | [`selection.py`](selection.py) | [`src/block/encode/select.rs`](../../crates/frse/src/block/encode/select.rs) |
 | Encoding residuals | [`residual.py`](residual.py) | [`src/block/encode/residual.rs`](../../crates/frse/src/block/encode/residual.rs) |
 | Phrase compression (`Symbol`) | [`symbol.py`](symbol.py) | [`src/codecs/symbol/`](../../crates/frse/src/codecs/symbol/mod.rs) |

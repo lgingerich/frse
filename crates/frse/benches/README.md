@@ -40,23 +40,27 @@ cargo bench --bench frse -- queries
 cargo bench --bench frse -- selectivity
 cargo bench --bench frse -- selectivity --block-kb 64
 
-# CodecConfig (symbols_max / train_rounds) sweep & cross-page SeedDictionary (@ 64 KB pages)
+# CodecConfig sweep (@ 64 KB pages)
 cargo bench --bench frse -- configs
 
-# Public query APIs that `queries` skips: scalar row calls, ends_with / between / ILIKE filters,
-# hash_all, might_contain_prefix, and filter_in / filter_in_set (one InSet per query) at 4..200
+# Public query APIs that `queries` skips: scalar row calls (`eq`, `ne`, `byte_len`),
+# `might_contain_prefix`, block filters (`filter_eq`, `filter_starts_with`, `filter_ends_with`,
+# `filter_between`, `filter_contains_ignore_ascii_case`, `filter_lt`), and `filter_in` at 4..200
 # needles (best of 5 rounds per cell).
 # Small blocks expose per-call costs that 1 MiB blocks hide.
 cargo bench --bench frse -- apis
 cargo bench --bench frse -- apis --block-kb 4
 
+# 4D adversarial stress matrix (size, row length, nullability, entropy, skew)
+cargo bench --bench frse -- stress_4d
+
 # frse-arrow (crates/frse-arrow/benches/arrow.rs): encode_arrow, decode_all, and every
-# FrseBlockArrowExt decode (binary/string/view/dictionary arrays, range and take) on the same
+# FrsePageArrowExt decode (binary/string/view/dictionary arrays, range and take) on the same
 # 8 synthetic regimes. `-` marks a decode the regime can't do (non-UTF-8 rows, no dictionary).
 cargo bench -p frse-arrow --bench arrow
 cargo bench -p frse-arrow --bench arrow -- --block-kb 4
 
-# Run official_synth, queries, configs, and apis in sequence
+# Run official_synth, queries, selectivity, configs, and apis in sequence
 cargo bench --bench frse -- all
 ```
 
