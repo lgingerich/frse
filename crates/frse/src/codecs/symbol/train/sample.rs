@@ -112,9 +112,27 @@ pub(super) struct TrainingSplit<'a> {
     pub(super) validation_bytes: u32,
     pub(super) extra_train_start: u32,
     pub(super) extra_train_bytes: u32,
+    pub(super) extra_val_start: u32,
+    pub(super) extra_val_bytes: u32,
 }
 
 impl<'a> TrainingSplit<'a> {
+    /// Strictly unseen validation slices drawn from `rows` and their raw byte total.
+    #[inline]
+    pub(super) fn validation_rows(&self) -> (&[&'a [u8]], usize) {
+        let end = self.extra_val_start as usize;
+        (
+            &self.validation[..end],
+            (self.validation_bytes - self.extra_val_bytes) as usize,
+        )
+    }
+
+    /// Strictly unseen validation slices drawn from `extra` and their raw byte total.
+    #[inline]
+    pub(super) fn validation_extra(&self) -> (&[&'a [u8]], usize) {
+        let start = self.extra_val_start as usize;
+        (&self.validation[start..], self.extra_val_bytes as usize)
+    }
     /// The samples that judge candidate tables, their raw-byte scale up to `total_raw`, and
     /// whether they are a disjoint holdout (else the training samples judge themselves).
     pub(super) fn eval_samples(&self, total_raw: usize) -> (&[&'a [u8]], f64, bool) {
@@ -360,6 +378,8 @@ impl<'a> SampleCollector<'a> {
                 validation_bytes: 0,
                 extra_train_start: 0,
                 extra_train_bytes: 0,
+                extra_val_start: 0,
+                extra_val_bytes: 0,
             },
             long_rows: Vec::new(),
             taken: 0,
@@ -712,6 +732,8 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: R
     // 2. Sample `extra` up to its proportional `extra_budget` (plus any unused `rows_budget`).
     collector.split.extra_train_start = narrow(collector.split.train.len());
     let rows_train_bytes = collector.split.train_bytes;
+    collector.split.extra_val_start = narrow(collector.split.validation.len());
+    let rows_val_bytes = collector.split.validation_bytes;
     collector.long_rows.clear();
     if extra_budget > 0 {
         let extra_target = (collector.total_bytes() + extra_budget).max(combined_budget);
@@ -728,6 +750,7 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>, E: R
         }
     }
     collector.split.extra_train_bytes = collector.split.train_bytes - rows_train_bytes;
+    collector.split.extra_val_bytes = collector.split.validation_bytes - rows_val_bytes;
 
     finalize_split(collector.split)
 }
@@ -738,6 +761,8 @@ fn finalize_split(mut split: TrainingSplit<'_>) -> TrainingSplit<'_> {
         std::mem::swap(&mut split.train_bytes, &mut split.validation_bytes);
         split.extra_train_start = narrow(split.train.len());
         split.extra_train_bytes = 0;
+        split.extra_val_start = 0;
+        split.extra_val_bytes = 0;
     }
     assert!(
         split.train_bytes > 0,

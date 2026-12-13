@@ -18,7 +18,7 @@ use crate::block::encode::residual::{
 };
 use crate::block::encode::select::{
     AnchorChoice, FramedChoice, ModeEstimate, TrainedSymbol, WholeDictionaryCandidate,
-    collect_anchor_sample, estimate_anchor_mode, select_anchor_mode,
+    collect_anchor_sample, estimate_block_mode, select_anchor_mode,
 };
 use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
 use crate::block::layout::{
@@ -30,7 +30,9 @@ use crate::block::wire_cost;
 use crate::block::{AnchorMode, EncodeInput, EncodeSource, FrseCodec, ResidualMode};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
-use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolProbeTargets, SymbolTable};
+use crate::codecs::symbol::{
+    EncodeScratch, SymbolEncoder, SymbolProbeMode, SymbolProbeTargets, SymbolTable,
+};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::{
@@ -274,7 +276,7 @@ fn estimate_source<'a, R: RowSource<'a>>(
         body_wire_bytes,
         anchor_mode,
         residual_mode,
-    } = estimate_anchor_mode(&sample, &effective_config, scratch);
+    } = estimate_block_mode(rows, &sample, &effective_config, scratch);
     SizeEstimate {
         estimated_bytes: framing_overhead + body_wire_bytes,
         anchor_mode,
@@ -508,6 +510,7 @@ fn probe_whole_dict_symbol_candidate(
             SymbolProbeTargets {
                 rows: &flat_slices,
                 anchor_slices: &[],
+                mode: SymbolProbeMode::InSample,
             },
             scratch,
         ) {
@@ -537,6 +540,7 @@ fn probe_whole_dict_symbol_candidate(
             SymbolProbeTargets {
                 rows: &fc_slices,
                 anchor_slices: &[],
+                mode: SymbolProbeMode::InSample,
             },
             scratch,
         ) {
@@ -1188,6 +1192,184 @@ mod tests {
             url_est.estimated_bytes(),
             url_est.anchor_mode(),
             url_est.residual_mode()
+        );
+    }
+
+    #[test]
+    fn frse_encoder_estimate_is_unbiased_on_prose_and_unique_blocks() {
+        let mut encoder = FrseEncoder::with_config(
+            CodecConfig::default()
+                .with_compression_level(crate::CompressionLevel::Best)
+                .with_whole_dictionary(false)
+                .with_store_validity(false),
+        );
+
+        let vocab: Vec<String> = (0..1800usize).map(|i| format!("word{i:04}")).collect();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let prose: Vec<Vec<u8>> = (0..12_000usize)
+            .map(|_| {
+                let mut s = Vec::with_capacity(110);
+                for w in 0..12 {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let idx = ((rng >> 33) as usize) % vocab.len();
+                    if w > 0 {
+                        s.push(b' ');
+                    }
+                    s.extend_from_slice(vocab[idx].as_bytes());
+                }
+                s
+            })
+            .collect();
+        let prose_slices: Vec<&[u8]> = prose.iter().map(Vec::as_slice).collect();
+        let prose_est = encoder
+            .estimate(EncodeInput::slices(&prose_slices))
+            .expect("prose est");
+        let prose_buf = encoder
+            .encode(EncodeInput::slices(&prose_slices))
+            .expect("prose enc");
+        let prose_actual = prose_buf.compressed_bytes() as u64;
+        assert_eq!(prose_est.anchor_mode(), prose_buf.as_page().anchor_mode());
+        assert_eq!(prose_est.residual_mode(), ResidualMode::Symbol);
+        assert!(
+            prose_est.estimated_bytes().abs_diff(prose_actual) * 100 <= prose_actual * 8,
+            "prose estimate {} must track actual {prose_actual} within 8%",
+            prose_est.estimated_bytes(),
+        );
+
+        // High-cardinality unique search-like tokens (~800 KiB): out-of-sample scoring must
+        // prevent optimistic memorization bias.
+        let unique: Vec<Vec<u8>> = (0..16_384usize)
+            .map(|i| {
+                let a = (i as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                let b = a.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                format!(
+                    "q-{:02}-{} {:04x}-{:04x}-{:08x}",
+                    i % 37,
+                    vocab[i % 900],
+                    (a >> 48) & 0xffff,
+                    (b >> 48) & 0xffff,
+                    (a ^ b) & 0xffff_ffff
+                )
+                .into_bytes()
+            })
+            .collect();
+        let unique_slices: Vec<&[u8]> = unique.iter().map(Vec::as_slice).collect();
+        let unique_est = encoder
+            .estimate(EncodeInput::slices(&unique_slices))
+            .expect("unique est");
+        let unique_buf = encoder
+            .encode(EncodeInput::slices(&unique_slices))
+            .expect("unique enc");
+        let unique_actual = unique_buf.compressed_bytes() as u64;
+        assert!(
+            unique_est.estimated_bytes() * 100 >= unique_actual * 92
+                && unique_est.estimated_bytes() * 100 <= unique_actual * 108,
+            "unique estimate {} must stay within +/-8% of actual {unique_actual}",
+            unique_est.estimated_bytes(),
+        );
+    }
+
+    #[test]
+    fn frse_encoder_estimate_rejects_random_binary_overfitting() {
+        let mut encoder = FrseEncoder::with_config(
+            CodecConfig::default()
+                .with_compression_level(crate::CompressionLevel::Best)
+                .with_whole_dictionary(false)
+                .with_store_validity(false),
+        );
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let random_rows: Vec<Vec<u8>> = (0..8_192usize)
+            .map(|_| {
+                let mut row = Vec::with_capacity(64);
+                for _ in 0..8 {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    row.extend_from_slice(&rng.to_le_bytes());
+                }
+                row
+            })
+            .collect();
+        let random_slices: Vec<&[u8]> = random_rows.iter().map(Vec::as_slice).collect();
+        let random_est = encoder
+            .estimate(EncodeInput::slices(&random_slices))
+            .expect("random est");
+        let random_buf = encoder
+            .encode(EncodeInput::slices(&random_slices))
+            .expect("random enc");
+        let random_actual = random_buf.compressed_bytes() as u64;
+        assert_eq!(random_est.residual_mode(), ResidualMode::Raw);
+        assert!(
+            random_est.estimated_bytes().abs_diff(random_actual) * 100 <= random_actual * 5,
+            "random binary estimate {} must stay within 5% of actual {random_actual}",
+            random_est.estimated_bytes(),
+        );
+    }
+
+    #[test]
+    fn frse_encoder_estimate_handles_prefix_empty_residuals_stride8_and_sparse_nulls() {
+        let mut encoder = FrseEncoder::with_config(
+            CodecConfig::default()
+                .with_whole_dictionary(false)
+                .with_store_validity(false),
+        );
+
+        // PrefixDictionary with 50% empty residuals (exact prefix matches) + 50% varied suffixes.
+        let prefixed: Vec<Vec<u8>> = (0..8_192usize)
+            .map(|i| {
+                let base = format!("https://cdn-{:02}.example.com/static/assets/v2/", i % 8);
+                if i % 2 == 0 {
+                    base.into_bytes()
+                } else {
+                    format!("{base}img_{:05}_thumb_{:02}.webp", i, i % 97).into_bytes()
+                }
+            })
+            .collect();
+        let prefixed_slices: Vec<&[u8]> = prefixed.iter().map(Vec::as_slice).collect();
+        let pref_est = encoder
+            .estimate(EncodeInput::slices(&prefixed_slices))
+            .expect("prefix est");
+        let pref_buf = encoder
+            .encode(EncodeInput::slices(&prefixed_slices))
+            .expect("prefix enc");
+        let pref_actual = pref_buf.compressed_bytes() as u64;
+        assert_eq!(pref_est.anchor_mode(), pref_buf.as_page().anchor_mode());
+        assert!(
+            pref_est.estimated_bytes().abs_diff(pref_actual) * 100 <= pref_actual * 12,
+            "prefix estimate {} ({:?}/{:?}) must track actual {pref_actual}",
+            pref_est.estimated_bytes(),
+            pref_est.anchor_mode(),
+            pref_est.residual_mode(),
+        );
+
+        // 98% sparse NULLs across 32,768 rows.
+        let n = 32_768usize;
+        let mut validity = vec![0u8; n.div_ceil(8)];
+        let sparse_storage: Vec<Vec<u8>> = (0..n)
+            .map(|i| {
+                if i % 50 == 0 {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                    format!(
+                        "event-log/region-{:02}/shard-{:03}/payload-{i:06}",
+                        i % 16,
+                        i % 128
+                    )
+                    .into_bytes()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let sparse_slices: Vec<&[u8]> = sparse_storage.iter().map(Vec::as_slice).collect();
+        let sparse_input = EncodeInput::slices(&sparse_slices).with_validity(&validity);
+        let sparse_est = encoder.estimate(sparse_input).expect("sparse est");
+        let sparse_buf = encoder
+            .encode(EncodeInput::slices(&sparse_slices).with_validity(&validity))
+            .expect("sparse enc");
+        let sparse_actual = sparse_buf.compressed_bytes() as u64;
+        assert_eq!(sparse_est.anchor_mode(), sparse_buf.as_page().anchor_mode());
+        assert!(
+            sparse_est.estimated_bytes().abs_diff(sparse_actual) * 100 <= sparse_actual * 15,
+            "sparse-null estimate {} must track actual {sparse_actual}",
+            sparse_est.estimated_bytes(),
         );
     }
 }

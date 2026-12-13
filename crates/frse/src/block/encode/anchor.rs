@@ -429,7 +429,7 @@ pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a
 
 /// Index of the longest prefix in `sorted_prefixes` that `row` starts with, looked up in the
 /// row's first-byte bucket. The prefixes are prefix-free, so at most one matches.
-fn encode_prefix_dictionary_match(
+pub(in crate::block) fn encode_prefix_dictionary_match(
     row: &[u8],
     sorted_prefixes: &[&[u8]],
     buckets: &[(u8, u8); 256],
@@ -452,7 +452,7 @@ fn encode_prefix_dictionary_match(
 
 /// O(1) first-byte bucket table indexing `sorted_prefixes`: bucket `b` is the index range of the
 /// prefixes starting with byte `b` (sorted prefixes sharing a first byte are contiguous).
-fn prefix_first_byte_buckets(sorted_prefixes: &[&[u8]]) -> [(u8, u8); 256] {
+pub(in crate::block) fn prefix_first_byte_buckets(sorted_prefixes: &[&[u8]]) -> [(u8, u8); 256] {
     // The capacity keeps every bucket bound in `u8`.
     assert!(
         sorted_prefixes.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
