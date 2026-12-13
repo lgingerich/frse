@@ -540,7 +540,7 @@ impl<'a> PageDecoder<'a> {
         }
     }
 
-    pub(super) fn decode_valid_row_into(&self, row_id: usize, target: &mut [u8]) {
+    fn decode_valid_row_into(&self, row_id: usize, target: &mut [u8]) {
         match self.page.layout {
             ValidatedLayout::WholeDictionary {
                 header,

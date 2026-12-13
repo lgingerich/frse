@@ -179,11 +179,7 @@ impl<'a> TrainingSplit<'a> {
 
 /// Split `total_budget` proportionally between `rows_raw` and `extra_raw`, guaranteeing neither
 /// non-empty side is starved to 0 bytes when `total_budget >= 2`.
-pub(super) fn proportional_split(
-    total_budget: usize,
-    rows_raw: u64,
-    extra_raw: u64,
-) -> (usize, usize) {
+fn proportional_split(total_budget: usize, rows_raw: u64, extra_raw: u64) -> (usize, usize) {
     if extra_raw == 0 {
         return (total_budget, 0);
     }

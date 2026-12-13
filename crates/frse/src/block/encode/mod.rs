@@ -20,7 +20,6 @@ pub(in crate::block) mod select;
 use select::SMALL_BLOCK_BYTES_MAX;
 
 use crate::config::CodecConfig;
-use crate::util::input::RowSource;
 
 /// Fewest anchor bytes worth attempting `FrontCoded16` / `SymbolFlat` / `FrontCodedSymbol16`
 /// compaction on `WholeDictionary` or `Stride8Prefix` anchors.
@@ -30,10 +29,6 @@ pub(in crate::block) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
 /// table that also gets a `SymbolTable`: the symbol table already folds shared prefixes into
 /// multi-byte phrases, so front coding only pays when the prefixes are long.
 pub(super) const FRONT_CODING_SAVING_RATIO_MIN: usize = 3;
-
-pub(in crate::block) fn collect_row_offsets<'a, R: RowSource<'a>>(rows: &R) -> (Vec<u32>, usize) {
-    rows.collect_row_offsets()
-}
 
 /// Cap symbol training rounds to 2 on blocks below [`SMALL_BLOCK_BYTES_MAX`] so small blocks do
 /// not spend multi-round training overhead on tiny inputs.

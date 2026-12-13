@@ -101,7 +101,7 @@ impl FrseError {
         Self::IdOutOfBounds { id }
     }
 
-    pub(crate) const fn range_out_of_bounds(range: &Range<u32>) -> Self {
+    const fn range_out_of_bounds(range: &Range<u32>) -> Self {
         Self::RangeOutOfBounds {
             start: range.start,
             end: range.end,

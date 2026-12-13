@@ -17,9 +17,9 @@ use crate::util::{low_u32, narrow};
 /// process one mini-block group per `u64` bitmap word.
 pub(crate) const MINI_BLOCK_ROWS: usize = 64;
 /// Base-2 logarithm of [`MINI_BLOCK_ROWS`] (`row_id >> MINI_BLOCK_ROW_SHIFT` gives `group_index`).
-pub(crate) const MINI_BLOCK_ROW_SHIFT: usize = 6;
+const MINI_BLOCK_ROW_SHIFT: usize = 6;
 /// Bitmask for a row's lane inside its [`MINI_BLOCK_ROWS`]-row group (`MINI_BLOCK_ROWS - 1`).
-pub(crate) const MINI_BLOCK_ROW_MASK: usize = MINI_BLOCK_ROWS - 1;
+const MINI_BLOCK_ROW_MASK: usize = MINI_BLOCK_ROWS - 1;
 
 const _: () = assert!(MINI_BLOCK_ROWS == (1usize << MINI_BLOCK_ROW_SHIFT));
 const _: () = assert!(MINI_BLOCK_ROW_MASK == MINI_BLOCK_ROWS - 1);
@@ -88,7 +88,7 @@ const PACKED_GROUP: u32 = u32::MAX;
 
 /// Bit 31 of `group_constant[g]` marks a `Sparse` group whose `base_id` is in bits `0..31` and
 /// whose 8-byte `u64` exception bitmask is stored inline at `packed_data[group_offsets[g]..+8]`.
-pub(crate) const SPARSE_FLAG: u32 = 1u32 << 31;
+const SPARSE_FLAG: u32 = 1u32 << 31;
 
 // Proof that bit 31 of every valid dictionary ID is 0 under `BLOCK_UNCOMPRESSED_BYTES_MAX` (4 GiB):
 // Packing the maximum number of distinct byte strings into 4 GiB uses all strings of length 0..=3

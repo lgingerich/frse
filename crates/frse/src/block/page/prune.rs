@@ -6,7 +6,7 @@ use std::ops::Bound;
 use super::{FrsePage, ParsedRadixMeta, with_page_symbol_table};
 use crate::block::anchor_view::AnchorView;
 use crate::block::layout::{AnchorEncoding, ResidualLayout, SectionSpan, ValidatedLayout};
-use crate::block::query::LikePattern;
+use crate::block::like::LikePattern;
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::next_prefix_upper_bound;

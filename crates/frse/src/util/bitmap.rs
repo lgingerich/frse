@@ -234,7 +234,7 @@ pub(crate) fn normalize_validity_at(
 /// Count `NULL` (`0`) bits in a validity bitmap of at least `ceil(row_count / 8)` bytes,
 /// masking off any trailing padding bits past `row_count`, using word-wise `u64` popcount.
 #[inline]
-pub(crate) fn count_null_bits(validity: &[u8], row_count: u32) -> u32 {
+fn count_null_bits(validity: &[u8], row_count: u32) -> u32 {
     if row_count == 0 {
         return 0;
     }

@@ -326,7 +326,7 @@ pub(crate) const fn raw_residual_wire_len(
 /// `stream_len (4) + stream_bytes + tok_counts_wire_len`.
 #[inline]
 #[must_use]
-pub(crate) const fn symbol_residual_section_wire_len(
+const fn symbol_residual_section_wire_len(
     stream_bytes: usize,
     tok_counts_wire_len: usize,
 ) -> usize {

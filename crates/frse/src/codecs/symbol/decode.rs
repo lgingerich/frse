@@ -463,7 +463,7 @@ impl SymbolTable {
     /// Decode a `U8` token slice into `target` using 128B batched SIMD windows, falling back to
     /// 16B stores and then exact copies near the end.
     #[inline(always)]
-    pub(crate) fn decode_u8_simd<S: Simd>(&self, simd: S, compressed: &[u8], target: &mut [u8]) {
+    fn decode_u8_simd<S: Simd>(&self, simd: S, compressed: &[u8], target: &mut [u8]) {
         let _ = self.decode_u8_stream::<true, false, _>(SimdEmitter(simd), compressed, 0, target);
     }
 }

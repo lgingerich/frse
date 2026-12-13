@@ -43,7 +43,7 @@ pub(crate) const NO_DIGIT: u8 = u8::MAX;
 pub(crate) const NIBBLE_DIGIT_MASK: u8 = 0x0F;
 /// Mask of one 6-bit `Radix64` digit. Digits pack least significant bits first, so
 /// `packed_byte & RADIX64_DIGIT_MASK` is the first digit of a packed group.
-pub(crate) const RADIX64_DIGIT_MASK: u8 = 0x3F;
+const RADIX64_DIGIT_MASK: u8 = 0x3F;
 
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
@@ -647,16 +647,6 @@ impl SkeletonTemplate {
         Ok((total_len, constant_mask))
     }
 
-    /// Validate and skip a serialized `SkeletonTemplate` without constructing its SIMD scatter
-    /// tables.
-    #[cfg(test)]
-    pub(crate) fn skip_wire(reader: &mut WireReader<'_>) -> Result<(), FrseError> {
-        let (_total_len, constant_mask) = Self::read_wire_header(reader)?;
-        let constant_count = constant_mask.count_ones() as usize;
-        let _ = reader.read_bytes(constant_count)?;
-        Ok(())
-    }
-
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
         let (total_len, constant_mask) = Self::read_wire_header(reader)?;
         let mut template_bytes = [0u8; 64];
@@ -1119,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn skeleton_skip_wire_matches_read_wire_on_valid_and_invalid_inputs() {
+    fn skeleton_read_wire_roundtrips_and_rejects_invalid_inputs() {
         for &(total_len, variable_len) in &[(1usize, 1usize), (16, 12), (36, 32), (64, 56)] {
             let (template_bytes, constant_mask) = spread_constant_template(total_len, variable_len);
             let skeleton =
@@ -1128,19 +1118,14 @@ mod tests {
             skeleton.write_wire(&mut wire);
             wire.push(0xAA);
 
-            let (mut rc, mut sc) = (WireReader::new(&wire), WireReader::new(&wire));
+            let mut rc = WireReader::new(&wire);
             let decoded = SkeletonTemplate::read_wire(&mut rc).expect("read_wire");
-            SkeletonTemplate::skip_wire(&mut sc).expect("skip_wire");
             assert_eq!(
-                (decoded.total_len(), decoded.constant_mask(), sc.position()),
-                (
-                    skeleton.total_len(),
-                    skeleton.constant_mask(),
-                    rc.position()
-                )
+                (decoded.total_len(), decoded.constant_mask()),
+                (skeleton.total_len(), skeleton.constant_mask())
             );
-            assert_eq!(sc.read_u8().expect("sentinel"), 0xAA);
-            sc.finish().expect("no extra bytes");
+            assert_eq!(rc.read_u8().expect("sentinel"), 0xAA);
+            rc.finish().expect("no extra bytes");
         }
 
         // Invalid headers: len 0, len 65, mask bit past len, all-constant len 8 & 64.
@@ -1154,9 +1139,7 @@ mod tests {
             let mut bad = vec![len];
             bad.extend_from_slice(&mask.to_le_bytes());
             bad.resize(bad.len() + extra, b'-');
-            let re = SkeletonTemplate::read_wire(&mut WireReader::new(&bad)).expect_err("read");
-            let se = SkeletonTemplate::skip_wire(&mut WireReader::new(&bad)).expect_err("skip");
-            assert_eq!(re, se);
+            assert!(SkeletonTemplate::read_wire(&mut WireReader::new(&bad)).is_err());
         }
 
         // Truncated header and truncated constant bytes.
@@ -1166,10 +1149,6 @@ mod tests {
         for t in [0, 1, 8, 9, full.len() - 1] {
             assert!(matches!(
                 SkeletonTemplate::read_wire(&mut WireReader::new(&full[..t])),
-                Err(FrseError::Truncated { .. })
-            ));
-            assert!(matches!(
-                SkeletonTemplate::skip_wire(&mut WireReader::new(&full[..t])),
                 Err(FrseError::Truncated { .. })
             ));
         }

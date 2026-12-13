@@ -423,7 +423,6 @@ mod tests {
 
     #[test]
     fn write_wire_counting_sink_matches_vec_len() {
-        use crate::util::bytes::SipHasher24;
         use crate::util::wire::CountingSink;
 
         let empty = SymbolTable::empty();
@@ -439,12 +438,6 @@ mod tests {
             let mut counter = CountingSink::default();
             table.write_wire(&mut counter);
             assert_eq!(counter.written_bytes(), wire.len() as u64);
-
-            let mut direct_hash = SipHasher24::with_frse_keys();
-            table.write_wire(&mut direct_hash);
-            let mut vec_hash = SipHasher24::with_frse_keys();
-            vec_hash.write(&wire);
-            assert_eq!(direct_hash.finish(), vec_hash.finish());
         }
     }
 }

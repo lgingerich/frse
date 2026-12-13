@@ -1,11 +1,9 @@
-//! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a and SipHash-2-4-128 hashing,
-//! byte-mask popcount, linear-time Two-Way substring search, and ASCII case-insensitive helpers).
+//! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a hashing, byte-mask popcount,
+//! linear-time Two-Way substring search, and prefix upper-bound helpers).
 
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
 use crate::config::BLOCK_ROWS_MAX;
-#[cfg(test)]
-use crate::util::wire::WireSink;
 use crate::util::{narrow, u64_to_usize};
 
 /// Multiplier for 32-bit Fibonacci (multiplicative) hashing: Knuth's `2_654_435_761`, a prime
@@ -103,147 +101,6 @@ pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
         }
     }
     hash | 1
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn sipround(state0: &mut u64, state1: &mut u64, state2: &mut u64, state3: &mut u64) {
-    *state0 = state0.wrapping_add(*state1);
-    *state1 = state1.rotate_left(13);
-    *state1 ^= *state0;
-    *state0 = state0.rotate_left(32);
-    *state2 = state2.wrapping_add(*state3);
-    *state3 = state3.rotate_left(16);
-    *state3 ^= *state2;
-    *state0 = state0.wrapping_add(*state3);
-    *state3 = state3.rotate_left(21);
-    *state3 ^= *state0;
-    *state2 = state2.wrapping_add(*state1);
-    *state1 = state1.rotate_left(17);
-    *state1 ^= *state2;
-    *state2 = state2.rotate_left(32);
-}
-
-/// Streaming keyed SipHash-2-4-128 (Aumasson & Bernstein 128-bit variant, little-endian `u128`)
-/// over bytes fed in any number of pieces, so a wire image can be hashed as it is written.
-#[cfg(test)]
-pub(crate) struct SipHasher24 {
-    state: [u64; 4],
-    /// Bytes of the current incomplete 8-byte word, little-endian from the low byte.
-    pending: u64,
-    /// Number of bytes in `pending` (`0..8`).
-    pending_len: u8,
-    total_len: u64,
-}
-
-#[cfg(test)]
-impl SipHasher24 {
-    pub(crate) fn new(key0: u64, key1: u64) -> Self {
-        Self {
-            state: [
-                0x736f_6d65_7073_6575u64 ^ key0,
-                0x646f_7261_6e64_6f6du64 ^ key1 ^ 0xee,
-                0x6c79_6765_6e65_7261u64 ^ key0,
-                0x7465_6462_7974_6573u64 ^ key1,
-            ],
-            pending: 0,
-            pending_len: 0,
-            total_len: 0,
-        }
-    }
-
-    /// A hasher keyed with the fixed FRSE domain keys used for seed-dictionary fingerprints.
-    pub(crate) fn with_frse_keys() -> Self {
-        const FRSE_SIP_KEY0: u64 = 0x4652_5345_5359_4d31; // "FRSESYM1"
-        const FRSE_SIP_KEY1: u64 = 0x5345_4544_4449_4354; // "SEEDDICT"
-        Self::new(FRSE_SIP_KEY0, FRSE_SIP_KEY1)
-    }
-
-    #[inline(always)]
-    fn rounds(&mut self, count: usize) {
-        let [state0, state1, state2, state3] = &mut self.state;
-        for _ in 0..count {
-            sipround(state0, state1, state2, state3);
-        }
-    }
-
-    #[inline(always)]
-    fn compress(&mut self, word: u64) {
-        self.state[3] ^= word;
-        self.rounds(2);
-        self.state[0] ^= word;
-    }
-
-    /// Feed `bytes` to the hash.
-    pub(crate) fn write(&mut self, bytes: &[u8]) {
-        // SipHash folds in the length mod 256, so wrapping is the specified behavior.
-        self.total_len = self.total_len.wrapping_add(narrow(bytes.len()));
-        let mut rest = bytes;
-        if self.pending_len > 0 {
-            let fill = (8 - usize::from(self.pending_len)).min(rest.len());
-            let (head, tail) = rest.split_at(fill);
-            self.push_pending(head);
-            rest = tail;
-            if self.pending_len < 8 {
-                return;
-            }
-            self.compress(self.pending);
-            self.pending = 0;
-            self.pending_len = 0;
-        }
-        let (chunks, tail) = rest.as_chunks::<8>();
-        for chunk in chunks {
-            self.compress(u64::from_le_bytes(*chunk));
-        }
-        self.push_pending(tail);
-    }
-
-    /// Append up to `8 - pending_len` bytes to the incomplete word.
-    fn push_pending(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            assert!(
-                self.pending_len < 8,
-                "the pending word holds at most 7 bytes"
-            );
-            self.pending |= u64::from(byte) << (u32::from(self.pending_len) * 8);
-            self.pending_len += 1;
-        }
-    }
-
-    /// The 128-bit hash of every byte written so far.
-    #[must_use]
-    pub(crate) fn finish(mut self) -> u128 {
-        let last_word = ((self.total_len & 0xff) << 56) | self.pending;
-        self.compress(last_word);
-
-        self.state[2] ^= 0xee;
-        self.rounds(4);
-        let hash_low = self.state.iter().fold(0, |hash, &word| hash ^ word);
-
-        self.state[1] ^= 0xdd;
-        self.rounds(4);
-        let hash_high = self.state.iter().fold(0, |hash, &word| hash ^ word);
-
-        u128::from(hash_low) | (u128::from(hash_high) << 64)
-    }
-}
-
-#[cfg(test)]
-impl WireSink for SipHasher24 {
-    #[inline]
-    fn push_byte(&mut self, byte: u8) {
-        self.write(&[byte]);
-    }
-
-    #[inline]
-    fn extend_bytes(&mut self, slice: &[u8]) {
-        self.write(slice);
-    }
-
-    #[inline]
-    fn written_bytes(&self) -> u64 {
-        self.total_len
-    }
 }
 
 /// Population count of a 256-bit byte-presence bitmask.
@@ -567,7 +424,7 @@ enum VerifyStep {
 /// one branchless 64B-unrolled kernel. Falls back to Crochemore-Perrin Two-Way if adversarial
 /// false-positive verifications exceed a linear budget, guaranteeing `O(n + m)` worst-case time.
 #[derive(Clone, Copy)]
-pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
+struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     simd: S,
     needle: &'a [u8],
     first: u8,
@@ -803,11 +660,10 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     }
 }
 
-/// First byte offset of `needle` inside `haystack`, or `None`.
 #[cfg(test)]
 #[inline]
 #[must_use]
-pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -823,13 +679,6 @@ pub(crate) fn find_substring_position(haystack: &[u8], needle: &[u8]) -> Option<
 #[must_use]
 pub(crate) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
     find_substring_position(haystack, needle).is_some()
-}
-
-/// ASCII case-insensitive equality (`left.eq_ignore_ascii_case(right)`).
-#[inline]
-#[must_use]
-pub(crate) fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
-    left.eq_ignore_ascii_case(right)
 }
 
 /// Compute the lexicographically smallest byte string strictly greater than every string starting
@@ -1025,99 +874,6 @@ mod tests {
             for prime in [2, 3, 5] {
                 assert_ne!(stride % prime, 0, "raw {raw} -> {stride}");
             }
-        }
-    }
-
-    /// SipHash-2-4-128 of `pieces` written in order, with the reference key `k = 00..0f`.
-    fn sip_hash(pieces: &[&[u8]]) -> [u8; 16] {
-        let mut hasher = SipHasher24::new(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
-        for piece in pieces {
-            hasher.write(piece);
-        }
-        hasher.finish().to_le_bytes()
-    }
-
-    #[test]
-    fn siphash24_128_reference_vectors() {
-        // Official SipHash-2-4-128 test vectors (Aumasson & Bernstein, k = 00..0f, msg =
-        // 00..len-1).
-        let expected: [[u8; 16]; 4] = [
-            [
-                0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6, 0x6d, 0xf6, 0x72, 0x14, 0xc7, 0x55,
-                0x02, 0x93,
-            ],
-            [
-                0xda, 0x87, 0xc1, 0xd8, 0x6b, 0x99, 0xaf, 0x44, 0x34, 0x76, 0x59, 0x11, 0x9b, 0x22,
-                0xfc, 0x45,
-            ],
-            [
-                0x81, 0x77, 0x22, 0x8d, 0xa4, 0xa4, 0x5d, 0xc7, 0xfc, 0xa3, 0x8b, 0xde, 0xf6, 0x0a,
-                0xff, 0xe4,
-            ],
-            [
-                0x9c, 0x70, 0xb6, 0x0c, 0x52, 0x67, 0xa9, 0x4e, 0x5f, 0x33, 0xb6, 0xb0, 0x29, 0x85,
-                0xed, 0x51,
-            ],
-        ];
-        let input_buffer: Vec<u8> = (0u8..64).collect();
-        for (len, expected_bytes) in expected.iter().enumerate() {
-            let input = &input_buffer[..len];
-            assert_eq!(
-                &sip_hash(&[input]),
-                expected_bytes,
-                "siphash24-128 mismatch at len={len}"
-            );
-        }
-    }
-
-    #[test]
-    fn siphash24_128_full_word_and_multi_word_lengths() {
-        // Full-word, word-plus-tail, and multi-word lengths, from the same reference algorithm.
-        let input_buffer: Vec<u8> = (0u8..64).collect();
-        let longer: [(usize, [u8; 16]); 3] = [
-            (
-                8,
-                [
-                    0x3b, 0x62, 0xa9, 0xba, 0x62, 0x58, 0xf5, 0x61, 0x0f, 0x83, 0xe2, 0x64, 0xf3,
-                    0x14, 0x97, 0xb4,
-                ],
-            ),
-            (
-                15,
-                [
-                    0x54, 0x93, 0xe9, 0x99, 0x33, 0xb0, 0xa8, 0x11, 0x7e, 0x08, 0xec, 0x0f, 0x97,
-                    0xcf, 0xc3, 0xd9,
-                ],
-            ),
-            (
-                63,
-                [
-                    0x51, 0x50, 0xd1, 0x77, 0x2f, 0x50, 0x83, 0x4a, 0x50, 0x3e, 0x06, 0x9a, 0x97,
-                    0x3f, 0xbd, 0x7c,
-                ],
-            ),
-        ];
-        for (len, expected_bytes) in &longer {
-            assert_eq!(
-                &sip_hash(&[&input_buffer[..*len]]),
-                expected_bytes,
-                "siphash24-128 mismatch at len={len}"
-            );
-        }
-    }
-
-    #[test]
-    fn siphash24_128_streaming_split_anywhere_matches_one_piece() {
-        let input_buffer: Vec<u8> = (0u8..64).collect();
-        for len in 0..=input_buffer.len() {
-            let input = &input_buffer[..len];
-            let whole = sip_hash(&[input]);
-            for split in 0..=len {
-                let (head, tail) = input.split_at(split);
-                assert_eq!(sip_hash(&[head, tail]), whole, "len={len} split={split}");
-            }
-            let bytes: Vec<&[u8]> = input.chunks(1).collect();
-            assert_eq!(sip_hash(&bytes), whole, "len={len} byte by byte");
         }
     }
 

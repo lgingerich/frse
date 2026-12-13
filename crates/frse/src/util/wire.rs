@@ -89,8 +89,7 @@ pub(crate) trait WireSink {
     /// # Panics
     ///
     /// Panics on sinks that do not support random-access patching (counting sinks check
-    /// [`Self::is_counting`] first; streaming sinks like `SipHasher24` are only used for
-    /// flat writers such as `SymbolTable::write_wire`).
+    /// [`Self::is_counting`] first).
     #[inline]
     fn reserve_u32_le(&mut self) -> usize {
         unreachable!("reserve_u32_le is only valid on a patchable WireSink such as Vec<u8>");
@@ -189,7 +188,7 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
-    pub(crate) fn slice_from(&self, start: usize) -> &'a [u8] {
+    fn slice_from(&self, start: usize) -> &'a [u8] {
         &self.bytes[start..self.position()]
     }
 
@@ -200,7 +199,7 @@ impl<'a> WireReader<'a> {
 
     /// Verify that at least `len` bytes remain without advancing the cursor.
     #[inline]
-    pub(crate) fn ensure_remaining(&self, len: usize) -> Result<(), FrseError> {
+    fn ensure_remaining(&self, len: usize) -> Result<(), FrseError> {
         let Some(end) = self.position().checked_add(len) else {
             return Err(FrseError::CorruptBlock {
                 detail: "wire offset overflow",
@@ -479,60 +478,6 @@ impl GroupStats {
     }
 }
 
-/// Largest wire size of one group of `group_len` values that all lie in `values`.
-///
-/// A group's local minimum `low` sets its base width (`0`, `1`, `2`, or `4` bytes) and its widest
-/// delta (`value_max - low`). Within one base-width tier the smallest `low` has the widest delta,
-/// so the worst case is at `value_min` or at a tier start (`1`, `256`, `65_536`) inside the range.
-/// Sparse FOR is only chosen when strictly smaller than dense, so the dense size bounds both.
-#[cfg(test)]
-const fn packed_group_wire_bytes_bound(group_len: usize, values: RangeInclusive<u32>) -> usize {
-    const TIER_STARTS: [u32; 3] = [1, 256, 65_536];
-    let value_min = *values.start();
-    let value_max = *values.end();
-    let mut bound = packed_group_wire_len(group_len, value_min..=value_max);
-    let mut index = 0;
-    while index < TIER_STARTS.len() {
-        let low = TIER_STARTS[index];
-        // The tier starts strictly inside the range (`value_min < low <= value_max`).
-        if value_min < low && low <= value_max {
-            let bytes = packed_group_wire_len(group_len, low..=value_max);
-            if bytes > bound {
-                bound = bytes;
-            }
-        }
-        index += 1;
-    }
-    bound
-}
-
-/// Upper bound on the `PackedU32` wire bytes of any `count` values in `values`.
-///
-/// Tight: each 64-element group is charged the largest size a group in that range can take (see
-/// [`packed_group_wire_bytes_bound`]). A group of two or more values holding that worst-case `low`
-/// and `value_max` reaches it unless Sparse FOR is smaller.
-#[cfg(test)]
-#[inline]
-#[must_use]
-pub(crate) const fn estimate_packed_u32_range(count: usize, values: RangeInclusive<u32>) -> usize {
-    if count == 0 {
-        return 0;
-    }
-    if count <= PACKED_GROUP_SIZE {
-        return packed_group_wire_bytes_bound(count, values);
-    }
-    let value_min = *values.start();
-    let value_max = *values.end();
-    let full_groups = count / PACKED_GROUP_SIZE;
-    let remainder = count % PACKED_GROUP_SIZE;
-    let mut total = PACKED_PAYLOAD_LEN_BYTES
-        + full_groups * packed_group_wire_bytes_bound(PACKED_GROUP_SIZE, value_min..=value_max);
-    if remainder > 0 {
-        total += packed_group_wire_bytes_bound(remainder, value_min..=value_max);
-    }
-    total
-}
-
 /// Values a packed array stores, handed to the writers and estimators one group at a time as
 /// `u32`s, so the `u32`, `u16`, and length-of-offsets forms share one code path.
 pub(crate) trait PackedValues {
@@ -612,7 +557,9 @@ impl PackedValues for PackedLens<'_> {
             .iter_mut()
             .zip(self.prefix_offsets[range.start..=range.end].windows(2))
         {
-            *target = pair[1] - pair[0];
+            *target = pair[1]
+                .checked_sub(pair[0])
+                .expect("prefix-sum offsets must be monotonic");
         }
         group
     }
@@ -1395,233 +1342,6 @@ fn borrow_packed_groups_raw<'a>(
     reader.read_bytes(payload_len)
 }
 
-/// Zero-copy borrowed view over a serialized `PackedU32` wire array (`O(1)` open, zero allocation
-/// for `sum()`/`unpack_into()`/`for_each_group()`, and optional `O(G)` [`Self::group_offsets`]
-/// indexing for `O(1)` group-level random access via [`Self::unpack_group_at`]).
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BorrowedPackedU32<'a> {
-    count: u32,
-    raw: &'a [u8],
-}
-
-#[cfg(test)]
-impl<'a> BorrowedPackedU32<'a> {
-    /// Borrow a `PackedU32` array of `count` elements from `reader` in strict `O(1)` time.
-    pub(crate) fn borrow(reader: &mut WireReader<'a>, count: u32) -> Result<Self, FrseError> {
-        let raw = borrow_packed_groups_raw(reader, count as usize, PackedWidth::U32)?;
-        Ok(Self { count, raw })
-    }
-
-    /// Number of elements, widened once for indexing.
-    #[inline(always)]
-    const fn len(&self) -> usize {
-        self.count as usize
-    }
-
-    /// Compute the exact `u32` sum of all elements with **zero heap allocation**, checking for
-    /// truncation, structural corruption, and 32-bit overflow.
-    pub(crate) fn sum(&self) -> Result<u32, FrseError> {
-        if self.count == 0 {
-            return Ok(0);
-        }
-        let mut reader = WireReader::new(self.raw);
-        let mut total = 0u32;
-        let mut remaining = self.len();
-        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-        while remaining > 0 {
-            let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-            let group_len = remaining.min(PACKED_GROUP_SIZE);
-            let group = parse_group(&mut reader, group_len, remaining_groups, PackedWidth::U32)?;
-            if group.bit_width == 0 {
-                let run_elems = remaining.min(group.run_groups * PACKED_GROUP_SIZE);
-                let group_sum = group.value_min.checked_mul(narrow(run_elems)).ok_or(
-                    FrseError::CorruptBlock {
-                        detail: "compact length prefix-sum overflow",
-                    },
-                )?;
-                total = total
-                    .checked_add(group_sum)
-                    .ok_or(FrseError::CorruptBlock {
-                        detail: "compact length prefix-sum overflow",
-                    })?;
-                remaining -= run_elems;
-            } else {
-                unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
-                for &value in &group_buffer[..group_len] {
-                    total = total.checked_add(value).ok_or(FrseError::CorruptBlock {
-                        detail: "compact length prefix-sum overflow",
-                    })?;
-                }
-                remaining -= group_len;
-            }
-        }
-        reader.finish()?;
-        Ok(total)
-    }
-
-    /// Stream every group's unpacked values into `visit` with **zero heap allocation**.
-    pub(crate) fn for_each_group(&self, mut visit: impl FnMut(&[u32])) -> Result<(), FrseError> {
-        try_for_each_packed_group(self.raw, self.len(), PackedWidth::U32, |group| {
-            visit(group);
-            Ok(())
-        })
-    }
-
-    /// Unpack all elements into `out[..self.count]` with **zero heap allocation**, checking
-    /// truncation and canonical encoding.
-    pub(crate) fn unpack_into(&self, out: &mut [u32]) -> Result<(), FrseError> {
-        assert!(
-            out.len() >= self.len(),
-            "callers provide an output slice of at least self.count elements"
-        );
-        let mut offset = 0usize;
-        self.for_each_group(|group| {
-            let end = offset + group.len();
-            out[offset..end].copy_from_slice(group);
-            offset = end;
-        })?;
-        assert_eq!(offset, self.len(), "for_each_group visits every element");
-        Ok(())
-    }
-
-    /// Read the first element in `O(1)` time with zero heap allocation (`None` if empty).
-    pub(crate) fn first(&self) -> Result<Option<u32>, FrseError> {
-        if self.count == 0 {
-            return Ok(None);
-        }
-        let mut reader = WireReader::new(self.raw);
-        let group_len = self.len().min(PACKED_GROUP_SIZE);
-        let remaining_groups = self.len().div_ceil(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut reader, group_len, remaining_groups, PackedWidth::U32)?;
-        if group.bit_width == 0 {
-            return Ok(Some(group.value_min));
-        }
-        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-        unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
-        Ok(Some(group_buffer[0]))
-    }
-
-    /// Read the first and last elements in `O(1 + count / 64)` time with zero heap allocation
-    /// (`None` if empty). Intermediate groups are skipped via their header without unpacking.
-    pub(crate) fn first_and_last(&self) -> Result<Option<(u32, u32)>, FrseError> {
-        if self.count == 0 {
-            return Ok(None);
-        }
-        let mut reader = WireReader::new(self.raw);
-        let mut remaining = self.len();
-        let mut group_buffer = [0u32; PACKED_GROUP_SIZE];
-
-        let first_group_len = remaining.min(PACKED_GROUP_SIZE);
-        let first_remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-        let first_group = parse_group(
-            &mut reader,
-            first_group_len,
-            first_remaining_groups,
-            PackedWidth::U32,
-        )?;
-        let first_bit_width = first_group.bit_width;
-        let first_value_min = first_group.value_min;
-        let first_run_elems = remaining.min(first_group.run_groups * PACKED_GROUP_SIZE);
-        let first = if first_bit_width == 0 {
-            first_value_min
-        } else {
-            unpack_group_checked(
-                first_group,
-                first_group_len,
-                PackedWidth::U32,
-                &mut group_buffer,
-            )?;
-            group_buffer[0]
-        };
-        remaining -= first_run_elems;
-        if remaining == 0 {
-            reader.finish()?;
-            let last = if first_bit_width == 0 {
-                first_value_min
-            } else {
-                group_buffer[first_group_len - 1]
-            };
-            return Ok(Some((first, last)));
-        }
-
-        while remaining > PACKED_GROUP_SIZE {
-            let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-            let group = parse_group(
-                &mut reader,
-                PACKED_GROUP_SIZE,
-                remaining_groups,
-                PackedWidth::U32,
-            )?;
-            let run_elems = remaining.min(group.run_groups * PACKED_GROUP_SIZE);
-            remaining -= run_elems;
-            if remaining == 0 {
-                reader.finish()?;
-                return Ok(Some((first, group.value_min)));
-            }
-        }
-        let last_group = parse_group(&mut reader, remaining, 1, PackedWidth::U32)?;
-        reader.finish()?;
-        let last = if last_group.bit_width == 0 {
-            last_group.value_min
-        } else {
-            unpack_group_checked(last_group, remaining, PackedWidth::U32, &mut group_buffer)?;
-            group_buffer[remaining - 1]
-        };
-        Ok(Some((first, last)))
-    }
-
-    /// Build the `ceil(count / 64)` group byte-offset index for `O(1)` random access via
-    /// [`Self::unpack_group_at`].
-    pub(crate) fn group_offsets(&self) -> Result<Vec<u32>, FrseError> {
-        let group_count = self.len().div_ceil(PACKED_GROUP_SIZE);
-        // Cap initial reservation to `raw.len()` so malformed tiny payloads with huge `count`
-        // fail in `parse_group` before allocating `O(count / 64)` memory.
-        let mut group_byte_offsets = Vec::with_capacity(group_count.min(self.raw.len()));
-        let mut reader = WireReader::new(self.raw);
-        let mut remaining = self.len();
-        while remaining > 0 {
-            let offset = u32::try_from(reader.position()).map_err(|_| FrseError::CorruptBlock {
-                detail: "packed integer group offset overflow",
-            })?;
-            let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
-            let group_len = remaining.min(PACKED_GROUP_SIZE);
-            // Validate and skip the group (or constant run); record `offset` for every covered
-            // group so `unpack_group_at` can decode any group in the run directly.
-            let group = parse_group(&mut reader, group_len, remaining_groups, PackedWidth::U32)?;
-            for _ in 0..group.run_groups {
-                group_byte_offsets.push(offset);
-            }
-            let run_elems = remaining.min(group.run_groups * PACKED_GROUP_SIZE);
-            remaining -= run_elems;
-        }
-        reader.finish()?;
-        Ok(group_byte_offsets)
-    }
-
-    /// Unpack the `group_index`-th 64-element group starting at `group_byte_start` (from
-    /// [`Self::group_offsets`]) into `out` and return its valid length (`1..=PACKED_GROUP_SIZE`),
-    /// validating canonical encoding.
-    pub(crate) fn unpack_group_at(
-        &self,
-        group_index: usize,
-        group_byte_start: u32,
-        out: &mut [u32; PACKED_GROUP_SIZE],
-    ) -> Result<usize, FrseError> {
-        let group_start_element = group_index * PACKED_GROUP_SIZE;
-        assert!(
-            group_start_element < self.len(),
-            "callers bounds-check group_index against the array group count"
-        );
-        let group_len = (self.len() - group_start_element).min(PACKED_GROUP_SIZE);
-        let total_groups = self.len().div_ceil(PACKED_GROUP_SIZE);
-        let mut reader = WireReader::new(&self.raw[group_byte_start as usize..]);
-        let group = parse_group(&mut reader, group_len, total_groups, PackedWidth::U32)?;
-        unpack_group_checked(group, group_len, PackedWidth::U32, out)?;
-        Ok(group_len)
-    }
-}
-
 /// Walk all `count` packed elements in `raw`, unpacking each `1..=64`-element group into a stack
 /// buffer and passing it to `on_group` (short-circuiting on `Err`).
 #[inline]
@@ -1834,30 +1554,6 @@ mod tests {
             };
             assert_eq!(decoded, values);
             assert!(reader.finish().is_ok());
-
-            // Verify BorrowedPackedU32 sum(), unpack_into(), and unpack_group() match every element.
-            let mut b_reader = WireReader::new(&buffer);
-            let Ok(borrowed) = BorrowedPackedU32::borrow(
-                &mut b_reader,
-                u32::try_from(values.len()).expect("test sizes fit u32"),
-            ) else {
-                panic!("BorrowedPackedU32::borrow should succeed");
-            };
-            assert!(b_reader.finish().is_ok());
-            if let Some(expected_sum) = values.iter().try_fold(0u32, |acc, &v| acc.checked_add(v)) {
-                assert_eq!(borrowed.sum().ok(), Some(expected_sum));
-            }
-            let mut unpacked = vec![0u32; values.len()];
-            borrowed.unpack_into(&mut unpacked).expect("unpack_into");
-            assert_eq!(unpacked, values);
-            let group_offsets = borrowed.group_offsets().expect("group_offsets");
-            let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-            for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
-                let len = borrowed
-                    .unpack_group_at(group_index, group_offsets[group_index], &mut group_buf)
-                    .expect("unpack_group_at");
-                assert_eq!(&group_buf[..len], chunk);
-            }
         }
     }
 
@@ -1887,74 +1583,6 @@ mod tests {
             let decoded = read_packed_u32_slice(&mut reader, values.len()).expect("roundtrip");
             assert_eq!(decoded, values, "failed at bit_width={bit_width}");
             assert!(reader.finish().is_ok());
-
-            let mut b_reader = WireReader::new(&buffer);
-            let borrowed = BorrowedPackedU32::borrow(
-                &mut b_reader,
-                u32::try_from(values.len()).expect("test sizes fit u32"),
-            )
-            .expect("borrow");
-            let group_offsets = borrowed.group_offsets().expect("group_offsets");
-            let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-            for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
-                let len = borrowed
-                    .unpack_group_at(group_index, group_offsets[group_index], &mut group_buf)
-                    .expect("unpack_group_at");
-                assert_eq!(
-                    &group_buf[..len],
-                    chunk,
-                    "unpack_group_at bit_width={bit_width} group={group_index}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn packed_u32_range_estimate_is_an_upper_bound_on_written_bytes() {
-        // Values where a group's base width (0/1/2/4 bytes) or delta bit width changes.
-        const EDGES: [u32; 15] = [
-            0,
-            1,
-            2,
-            127,
-            128,
-            255,
-            256,
-            257,
-            65_535,
-            65_536,
-            65_537,
-            1 << 24,
-            1 << 31,
-            u32::MAX - 1,
-            u32::MAX,
-        ];
-        for &value_min in &EDGES {
-            for &value_max in EDGES.iter().filter(|&&value| value >= value_min) {
-                // Every group alternates `low` and `high`, so its local range is `[low, high]`.
-                for &low in EDGES
-                    .iter()
-                    .filter(|&&value| (value_min..=value_max).contains(&value))
-                {
-                    for &high in EDGES
-                        .iter()
-                        .filter(|&&value| (low..=value_max).contains(&value))
-                    {
-                        for count in [1usize, 2, 63, 64, 65, 130] {
-                            let values: Vec<u32> = (0..count)
-                                .map(|index| if index % 2 == 0 { low } else { high })
-                                .collect();
-                            let estimate = estimate_packed_u32_range(count, value_min..=value_max);
-                            let written = packed_u32_slice_wire_len(&values);
-                            assert!(
-                                estimate >= written,
-                                "range [{value_min}, {value_max}] count={count} \
-                                 group [{low}, {high}]: estimate {estimate} < written {written}"
-                            );
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -2105,32 +1733,6 @@ mod tests {
         assert_eq!(decoded, values);
         assert!(reader.finish().is_ok());
 
-        // Zero-copy BorrowedPackedU32::unpack_into() and unpack_group() parity across every index.
-        let mut borrow_reader = WireReader::new(&buffer);
-        let borrowed = BorrowedPackedU32::borrow(
-            &mut borrow_reader,
-            u32::try_from(values.len()).expect("test sizes fit u32"),
-        )
-        .expect("sparse borrow");
-        assert!(borrow_reader.finish().is_ok());
-        let mut unpacked = vec![0u32; values.len()];
-        borrowed
-            .unpack_into(&mut unpacked)
-            .expect("sparse unpack_into");
-        assert_eq!(unpacked, values);
-        let group_offsets = borrowed.group_offsets().expect("sparse group_offsets");
-        let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-        for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
-            let len = borrowed
-                .unpack_group_at(group_index, group_offsets[group_index], &mut group_buf)
-                .expect("sparse unpack_group_at");
-            assert_eq!(
-                &group_buf[..len],
-                chunk,
-                "borrowed mismatch at group {group_index}"
-            );
-        }
-
         // Prefix-sum `read_packed_u32_lens` roundtrip.
         let mut offsets = Vec::with_capacity(values.len() + 1);
         offsets.push(0u32);
@@ -2260,14 +1862,6 @@ mod tests {
         let mut counter = CountingSink::default();
         write_packed_u32_slice(&zeros, &mut counter);
         assert_eq!(counter.written_bytes(), 7);
-        let borrowed =
-            BorrowedPackedU32::borrow(&mut WireReader::new(&wire), 65_536).expect("borrow");
-        assert_eq!(borrowed.sum().expect("sum"), 0);
-        assert_eq!(borrowed.first().expect("first"), Some(0));
-        assert_eq!(
-            borrowed.first_and_last().expect("first_and_last"),
-            Some((0, 0))
-        );
         let offsets = read_packed_u32_lens(&mut WireReader::new(&wire), 65_536).expect("lens");
         assert_eq!(offsets.len(), 65_537);
         assert_eq!(offsets[65_536], 0);
@@ -2292,21 +1886,6 @@ mod tests {
         let dec =
             read_packed_u32_slice(&mut WireReader::new(&mwire), mixed.len()).expect("roundtrip");
         assert_eq!(dec, mixed);
-        let mb = BorrowedPackedU32::borrow(&mut WireReader::new(&mwire), narrow(mixed.len()))
-            .expect("borrow");
-        assert_eq!(mb.sum().expect("sum"), mixed.iter().sum::<u32>());
-        assert_eq!(
-            mb.first_and_last().expect("first_and_last"),
-            Some((0, 100_000))
-        );
-        let goffs = mb.group_offsets().expect("group_offsets");
-        let mut gbuf = [0u32; PACKED_GROUP_SIZE];
-        for (gi, &off) in goffs.iter().enumerate() {
-            let glen = mb
-                .unpack_group_at(gi, off, &mut gbuf)
-                .expect("unpack_group_at");
-            assert_eq!(&gbuf[..glen], &mixed[gi * 64..gi * 64 + glen]);
-        }
 
         // 3. Rejection of malformed constant runs:
         // Non-canonical run of 2 zeros (2 B == 2 separate 1-B groups).
@@ -2370,8 +1949,5 @@ mod tests {
         assert!(read_packed_u16_slice(&mut WireReader::new(&forged), huge_count).is_err());
         assert!(read_packed_u32_slice(&mut WireReader::new(&forged), huge_count).is_err());
         assert!(read_packed_u32_lens(&mut WireReader::new(&forged), huge_count).is_err());
-        let borrowed = BorrowedPackedU32::borrow(&mut WireReader::new(&forged), narrow(huge_count))
-            .expect("borrow");
-        assert!(borrowed.group_offsets().is_err());
     }
 }

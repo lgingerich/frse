@@ -13,8 +13,8 @@
 use crate::errors::FrseError;
 use crate::util::narrow;
 use crate::util::wire::{
-    PACKED_GROUP_SIZE, PackedWidth, WireReader, parse_group, unpack_group_checked,
-    write_packed_group,
+    PACKED_GROUP_SIZE, PackedLens, PackedValues, PackedWidth, WireReader, parse_group,
+    unpack_group_checked, write_packed_group,
 };
 
 const MODE_CONSTANT: u8 = 0;
@@ -33,26 +33,45 @@ pub(crate) fn write_indexed_packed_u32_constant(value: u32, count: usize, out: &
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Write `values` in canonical [`IndexedPackedU32`] wire format into `out`.
+/// Write `values` (`&[u32]`, `&[u16]`, or [`PackedLens`]) in canonical [`IndexedPackedU32`]
+/// wire format into `out`.
 ///
 /// # Panics
 /// Panics if the sum of `values` exceeds `u32::MAX` (in FRSE, block lengths and token counts are
 /// bounded by `u32::MAX`).
-#[cfg(test)]
-pub(crate) fn write_indexed_packed_u32(values: &[u32], out: &mut Vec<u8>) {
-    let count = values.len();
+pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &mut Vec<u8>) {
+    let count = values.count();
     if count == 0 {
         return;
     }
-    let first = values[0];
-    if values.iter().all(|&v| v == first) {
-        out.push(MODE_CONSTANT);
-        out.extend_from_slice(&first.to_le_bytes());
+    let mut group_buf = [0u32; PACKED_GROUP_SIZE];
+    let first_end = count.min(PACKED_GROUP_SIZE);
+    let first_group = values.group(0..first_end, &mut group_buf);
+    let first = first_group[0];
+    let mut all_equal = first_group.iter().all(|&v| v == first);
+    if all_equal && count > PACKED_GROUP_SIZE {
+        let mut start = PACKED_GROUP_SIZE;
+        while start < count {
+            let end = (start + PACKED_GROUP_SIZE).min(count);
+            if values
+                .group(start..end, &mut group_buf)
+                .iter()
+                .any(|&v| v != first)
+            {
+                all_equal = false;
+                break;
+            }
+            start = end;
+        }
+    }
+    if all_equal {
+        write_indexed_packed_u32_constant(first, count, out);
         return;
     }
     if count <= PACKED_GROUP_SIZE {
+        let group = values.group(0..count, &mut group_buf);
         out.push(MODE_SINGLE_GROUP);
-        write_packed_group(values, out);
+        write_packed_group(group, out);
         return;
     }
     let group_count = count.div_ceil(PACKED_GROUP_SIZE);
@@ -61,66 +80,21 @@ pub(crate) fn write_indexed_packed_u32(values: &[u32], out: &mut Vec<u8>) {
     out.resize(dir_start + group_count * DIR_ENTRY_BYTES, 0);
     let payload_start = out.len();
     let mut cumulative_sum = 0u32;
-    for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
+    for group_index in 0..group_count {
+        let start = group_index * PACKED_GROUP_SIZE;
+        let end = (start + PACKED_GROUP_SIZE).min(count);
         let wire_offset = u32::try_from(out.len() - payload_start)
             .expect("indexed packed u32 payload fits in u32");
         let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
         out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
         out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
-        write_packed_group(chunk, out);
-        for &v in chunk {
+        let group = values.group(start..end, &mut group_buf);
+        write_packed_group(group, out);
+        for &v in group {
             cumulative_sum = cumulative_sum
                 .checked_add(v)
                 .expect("indexed packed u32 cumulative sum fits in u32");
         }
-    }
-}
-
-/// Write `u16` `values` in canonical [`IndexedPackedU32`] wire format into `out` without widening
-/// the full input slice into a `Vec<u32>`.
-///
-/// # Panics
-/// Panics if the sum of `values` exceeds `u32::MAX`.
-pub(crate) fn write_indexed_packed_u16(values: &[u16], out: &mut Vec<u8>) {
-    let count = values.len();
-    if count == 0 {
-        return;
-    }
-    let first = values[0];
-    if values.iter().all(|&v| v == first) {
-        out.push(MODE_CONSTANT);
-        out.extend_from_slice(&u32::from(first).to_le_bytes());
-        return;
-    }
-    let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-    if count <= PACKED_GROUP_SIZE {
-        for (dst, &v) in group_buf[..count].iter_mut().zip(values) {
-            *dst = u32::from(v);
-        }
-        out.push(MODE_SINGLE_GROUP);
-        write_packed_group(&group_buf[..count], out);
-        return;
-    }
-    let group_count = count.div_ceil(PACKED_GROUP_SIZE);
-    out.push(MODE_INDEXED);
-    let dir_start = out.len();
-    out.resize(dir_start + group_count * DIR_ENTRY_BYTES, 0);
-    let payload_start = out.len();
-    let mut cumulative_sum = 0u32;
-    for (group_index, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
-        let wire_offset = u32::try_from(out.len() - payload_start)
-            .expect("indexed packed u32 payload fits in u32");
-        let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
-        out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
-        out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
-        for (dst, &v) in group_buf[..chunk.len()].iter_mut().zip(chunk) {
-            let widened = u32::from(v);
-            *dst = widened;
-            cumulative_sum = cumulative_sum
-                .checked_add(widened)
-                .expect("indexed packed u32 cumulative sum fits in u32");
-        }
-        write_packed_group(&group_buf[..chunk.len()], out);
     }
 }
 
@@ -129,68 +103,9 @@ pub(crate) fn write_indexed_packed_u16(values: &[u16], out: &mut Vec<u8>) {
 ///
 /// # Panics
 /// Panics if `offsets` is empty or non-monotonic.
+#[inline]
 pub(crate) fn write_indexed_packed_u32_lens(offsets: &[u32], out: &mut Vec<u8>) {
-    assert!(
-        !offsets.is_empty(),
-        "prefix-sum offsets must contain at least offsets[0]"
-    );
-    let count = offsets.len() - 1;
-    if count == 0 {
-        return;
-    }
-    let first_len = offsets[1]
-        .checked_sub(offsets[0])
-        .expect("prefix-sum offsets must be monotonic");
-    let mut all_equal = true;
-    for pair in offsets[1..].windows(2) {
-        let len = pair[1]
-            .checked_sub(pair[0])
-            .expect("prefix-sum offsets must be monotonic");
-        if len != first_len {
-            all_equal = false;
-            break;
-        }
-    }
-    if all_equal {
-        out.push(MODE_CONSTANT);
-        out.extend_from_slice(&first_len.to_le_bytes());
-        return;
-    }
-    let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-    if count <= PACKED_GROUP_SIZE {
-        for (dst, pair) in group_buf[..count].iter_mut().zip(offsets.windows(2)) {
-            *dst = pair[1] - pair[0];
-        }
-        out.push(MODE_SINGLE_GROUP);
-        write_packed_group(&group_buf[..count], out);
-        return;
-    }
-    let group_count = count.div_ceil(PACKED_GROUP_SIZE);
-    out.push(MODE_INDEXED);
-    let dir_start = out.len();
-    out.resize(dir_start + group_count * DIR_ENTRY_BYTES, 0);
-    let payload_start = out.len();
-    let base_offset = offsets[0];
-    for group_index in 0..group_count {
-        let start = group_index * PACKED_GROUP_SIZE;
-        let end = (start + PACKED_GROUP_SIZE).min(count);
-        let group_len = end - start;
-        let wire_offset = u32::try_from(out.len() - payload_start)
-            .expect("indexed packed u32 payload fits in u32");
-        let cumulative_sum = offsets[start] - base_offset;
-        let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
-        out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
-        out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
-        for (dst, pair) in group_buf[..group_len]
-            .iter_mut()
-            .zip(offsets[start..=end].windows(2))
-        {
-            *dst = pair[1]
-                .checked_sub(pair[0])
-                .expect("prefix-sum offsets must be monotonic");
-        }
-        write_packed_group(&group_buf[..group_len], out);
-    }
+    write_indexed_packed(&PackedLens::new(offsets), out);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -415,7 +330,7 @@ impl<'a> IndexedPackedU32<'a> {
     /// Return the exact sum of all elements in `O(1)` time (unpacking at most the final group).
     #[inline]
     #[must_use]
-    pub(crate) fn total_sum(&self) -> u32 {
+    fn total_sum(&self) -> u32 {
         match self.mode {
             IndexedMode::Empty => 0,
             IndexedMode::Constant(val) => self.count * val,
@@ -551,7 +466,7 @@ mod tests {
 
     fn verify_roundtrip(values: &[u32]) {
         let mut wire = Vec::new();
-        write_indexed_packed_u32(values, &mut wire);
+        write_indexed_packed(values, &mut wire);
 
         let count = u32::try_from(values.len()).expect("test length fits u32");
         let expected_sum: u32 = values.iter().copied().sum();
@@ -599,7 +514,7 @@ mod tests {
         if values.iter().all(|&v| v <= u32::from(u16::MAX)) {
             let u16_values: Vec<u16> = values.iter().map(|&v| narrow(v)).collect();
             let mut u16_wire = Vec::new();
-            write_indexed_packed_u16(&u16_values, &mut u16_wire);
+            write_indexed_packed(u16_values.as_slice(), &mut u16_wire);
             assert_eq!(u16_wire, wire);
         }
     }
@@ -637,7 +552,7 @@ mod tests {
         for count in [1usize, 64, 65, 1024, 65_536] {
             let values = vec![66u32; count];
             let mut wire = Vec::new();
-            write_indexed_packed_u32(&values, &mut wire);
+            write_indexed_packed(values.as_slice(), &mut wire);
             assert_eq!(wire.len(), 5, "constant run of {count} must be 5 bytes");
             assert_eq!(wire[0], MODE_CONSTANT);
             verify_roundtrip(&values);
@@ -652,7 +567,7 @@ mod tests {
         ));
 
         let mut const_wire = Vec::new();
-        write_indexed_packed_u32(&[7u32; 100], &mut const_wire);
+        write_indexed_packed([7u32; 100].as_slice(), &mut const_wire);
         const_wire.push(0);
         assert!(matches!(
             IndexedPackedU32::validate(&const_wire, 100, u32::MAX),
@@ -660,14 +575,14 @@ mod tests {
         ));
 
         let mut overflow_const = Vec::new();
-        write_indexed_packed_u32(&[u32::MAX; 2], &mut overflow_const);
+        write_indexed_packed([u32::MAX; 2].as_slice(), &mut overflow_const);
         assert!(matches!(
             IndexedPackedU32::validate(&overflow_const, 2, u32::MAX),
             Err(FrseError::CorruptBlock { .. })
         ));
 
         let mut ok_const = Vec::new();
-        write_indexed_packed_u32(&[10u32; 10], &mut ok_const);
+        write_indexed_packed([10u32; 10].as_slice(), &mut ok_const);
         assert!(matches!(
             IndexedPackedU32::validate(&ok_const, 10, 99),
             Err(FrseError::LimitExceeded { .. })
@@ -694,7 +609,7 @@ mod tests {
     fn untrusted_rejects_corrupt_indexed_directory_and_trailing_bytes() {
         let values: Vec<u32> = (0u32..130).map(|i| i + 1).collect();
         let mut wire = Vec::new();
-        write_indexed_packed_u32(&values, &mut wire);
+        write_indexed_packed(values.as_slice(), &mut wire);
 
         let mut bad_cum = wire.clone();
         bad_cum[1 + 8 + 4] ^= 1;

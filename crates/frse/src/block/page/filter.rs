@@ -8,6 +8,7 @@
 //! - Unified `<= 16B` exact and `> 16B` 16-byte-window `NfaFilter` compressed-domain prefilter
 //!   for `Symbol` residuals.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
@@ -22,7 +23,7 @@ use crate::block::anchor_view::{AnchorView, FlatAnchorView};
 use crate::block::layout::{
     AnchorEncoding, BlockHeader, PrefixLayout, ResidualLayout, SectionSpan, ValidatedLayout,
 };
-use crate::block::query::{CompiledLikeMatcher, LikePattern, LikePreFilter};
+use crate::block::like::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::radix::{
     NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet, Radix64SimdRegisters, RadixExceptions,
@@ -31,9 +32,9 @@ use crate::codecs::radix::{
 };
 use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
 use crate::codecs::symbol::{
-    NeedleHeads, SymbolTable, VERDICT_SCRATCH, Verdict, symbol_early_exit_compare,
-    symbol_early_exit_ends_with, symbol_early_exit_ends_with_ignore_ascii_case,
-    symbol_early_exit_eq, symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
+    NeedleHeads, SymbolTable, Verdict, symbol_early_exit_compare, symbol_early_exit_ends_with,
+    symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
+    symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
 use crate::errors::FrseError;
@@ -41,13 +42,53 @@ use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, init_bitmap, set_bit,
     word_tail_mask,
 };
-use crate::util::bytes::{PreparedSubstring, ascii_eq_ignore_case, next_prefix_upper_bound};
+use crate::util::bytes::{PreparedSubstring, next_prefix_upper_bound};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
-use crate::util::scratch::{with_query_scratch, with_scratch};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
+
+/// Per-thread reusable scratch buffers for [`PageFilter`] calls.
+///
+/// Every slot uses [`Cell::take`] / [`Cell::set`] so re-entrant and unwinding calls are safe.
+struct QueryScratch {
+    packed_needle: Cell<Vec<u8>>,
+    nfa_mask: Cell<Vec<u64>>,
+    nfa_start: Cell<Vec<u8>>,
+    range_mask: Cell<Vec<u64>>,
+    verdicts: Cell<Vec<Verdict>>,
+}
+
+impl QueryScratch {
+    const fn new() -> Self {
+        Self {
+            packed_needle: Cell::new(Vec::new()),
+            nfa_mask: Cell::new(Vec::new()),
+            nfa_start: Cell::new(Vec::new()),
+            range_mask: Cell::new(Vec::new()),
+            verdicts: Cell::new(Vec::new()),
+        }
+    }
+}
+
+thread_local! {
+    static QUERY_SCRATCH: QueryScratch = const { QueryScratch::new() };
+}
+
+#[inline]
+fn with_query_scratch<T, R>(
+    select: impl FnOnce(&QueryScratch) -> &Cell<Vec<T>>,
+    body: impl FnOnce(&mut Vec<T>) -> R,
+) -> R {
+    QUERY_SCRATCH.with(|scratch| {
+        let cell = select(scratch);
+        let mut buffer = cell.take();
+        let result = body(&mut buffer);
+        cell.set(buffer);
+        result
+    })
+}
 
 /// Vectorized compressed-domain bitmap filter view returned by [`FrsePage::filter`].
 #[derive(Debug, Clone, Copy)]
@@ -444,54 +485,57 @@ fn scan_direct_symbol_verdicts(
     let lens = IndexedPackedU32::open_trusted(row_lens_span.slice(page.bytes), num_rows)?;
     let sym_view = SymbolPayloadView::open_trusted(payload_span.slice(page.bytes), num_rows)?;
     with_page_symbol_table(symbol_table_span.slice(page.bytes), |table| {
-        with_scratch(&VERDICT_SCRATCH, |vbuf| {
-            build_verdicts(table, vbuf);
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-                let mut active = active_word(page, selection_mask, g);
-                if active == 0 {
-                    continue;
-                }
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-                let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                tok_offsets[0] = sym_view.tok_counts.group_cum(g) as usize;
-                for i in 0..glen {
-                    tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
-                }
-                let mut bits = 0u64;
-                while active != 0 {
-                    let lane = active.trailing_zeros() as usize;
-                    active &= active - 1;
-                    let rlen = rlen_buf[lane];
-                    if let Some(decided) = precheck(rlen) {
-                        if decided {
-                            bits |= 1u64 << lane;
-                        }
+        with_query_scratch(
+            |s| &s.verdicts,
+            |vbuf| {
+                build_verdicts(table, vbuf);
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                    let mut active = active_word(page, selection_mask, g);
+                    if active == 0 {
                         continue;
                     }
-                    let tstart = tok_offsets[lane];
-                    let tend = tok_offsets[lane + 1];
-                    let probe_idx = match probe {
-                        TokenProbe::First => tstart,
-                        TokenProbe::Last => tend - 1,
-                    };
-                    let code = table.token_at(sym_view.stream, probe_idx);
-                    let matched = match vbuf[code] {
-                        Verdict::Reject => false,
-                        Verdict::Accept => true,
-                        Verdict::Undecided => {
-                            check_undecided(table, sym_view.stream, rlen, tstart..tend)
-                        }
-                    };
-                    if matched {
-                        bits |= 1u64 << lane;
+                    let glen = lens.unpack_group(g, &mut rlen_buf);
+                    let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
+                    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+                    tok_offsets[0] = sym_view.tok_counts.group_cum(g) as usize;
+                    for i in 0..glen {
+                        tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
                     }
+                    let mut bits = 0u64;
+                    while active != 0 {
+                        let lane = active.trailing_zeros() as usize;
+                        active &= active - 1;
+                        let rlen = rlen_buf[lane];
+                        if let Some(decided) = precheck(rlen) {
+                            if decided {
+                                bits |= 1u64 << lane;
+                            }
+                            continue;
+                        }
+                        let tstart = tok_offsets[lane];
+                        let tend = tok_offsets[lane + 1];
+                        let probe_idx = match probe {
+                            TokenProbe::First => tstart,
+                            TokenProbe::Last => tend - 1,
+                        };
+                        let code = table.token_at(sym_view.stream, probe_idx);
+                        let matched = match vbuf[code] {
+                            Verdict::Reject => false,
+                            Verdict::Accept => true,
+                            Verdict::Undecided => {
+                                check_undecided(table, sym_view.stream, rlen, tstart..tend)
+                            }
+                        };
+                        if matched {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word = bits;
                 }
-                *out_word = bits;
-            }
-        });
+            },
+        );
     });
     Ok(())
 }
@@ -673,7 +717,7 @@ fn filter_eq_ci(
             ids,
             selection_mask,
             out,
-            |entry| entry.len() == needle.len() && ascii_eq_ignore_case(entry, needle),
+            |entry| entry.len() == needle.len() && entry.eq_ignore_ascii_case(needle),
         ),
         ValidatedLayout::Framed {
             header, row_lens, ..
@@ -713,7 +757,7 @@ fn filter_eq_ci(
             selection_mask,
             out,
             Some(needle.len()..needle.len() + 1),
-            |row| ascii_eq_ignore_case(row, needle),
+            |row| row.eq_ignore_ascii_case(needle),
         ),
     }
 }
@@ -1001,7 +1045,7 @@ fn filter_in_values(
             |entry| {
                 needles
                     .iter()
-                    .any(|&n| entry.len() == n.len() && ascii_eq_ignore_case(entry, n))
+                    .any(|&n| entry.len() == n.len() && entry.eq_ignore_ascii_case(n))
             },
         ),
         ValidatedLayout::Framed {
@@ -1034,7 +1078,7 @@ fn filter_in_values(
                     if ignore_ascii_case {
                         needles
                             .iter()
-                            .any(|&n| row.len() == n.len() && ascii_eq_ignore_case(row, n))
+                            .any(|&n| row.len() == n.len() && row.eq_ignore_ascii_case(n))
                     } else {
                         needles.contains(&row)
                     }
@@ -1186,7 +1230,7 @@ fn filter_starts_with(
             selection_mask,
             out,
             |entry| {
-                entry.len() >= prefix.len() && ascii_eq_ignore_case(&entry[..prefix.len()], prefix)
+                entry.len() >= prefix.len() && entry[..prefix.len()].eq_ignore_ascii_case(prefix)
             },
         ),
         ValidatedLayout::Framed {
@@ -1215,7 +1259,7 @@ fn filter_starts_with(
             Some(prefix.len()..usize::MAX),
             |row| {
                 if ignore_ascii_case {
-                    ascii_eq_ignore_case(&row[..prefix.len()], prefix)
+                    row[..prefix.len()].eq_ignore_ascii_case(prefix)
                 } else {
                     row.starts_with(prefix)
                 }
@@ -1341,7 +1385,7 @@ fn filter_ends_with(
             |entry| {
                 entry.len() >= suffix.len()
                     && if ignore_ascii_case {
-                        ascii_eq_ignore_case(&entry[entry.len() - suffix.len()..], suffix)
+                        entry[entry.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
                     } else {
                         entry.ends_with(suffix)
                     }
@@ -1373,7 +1417,7 @@ fn filter_ends_with(
             Some(suffix.len()..usize::MAX),
             |row| {
                 if ignore_ascii_case {
-                    ascii_eq_ignore_case(&row[row.len() - suffix.len()..], suffix)
+                    row[row.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
                 } else {
                     row.ends_with(suffix)
                 }

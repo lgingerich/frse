@@ -121,7 +121,7 @@ impl SymbolEncoder {
     /// True iff all 256 byte values have a single-byte fallback code.
     #[inline]
     #[must_use]
-    pub(crate) fn covers_all_possible_bytes(&self) -> bool {
+    fn covers_all_possible_bytes(&self) -> bool {
         self.covered_mask == [u64::MAX; 4]
     }
 

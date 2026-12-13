@@ -47,7 +47,6 @@ use std::ops::Range;
 use super::{AnchorMode, ResidualMode, WIRE_MAGIC, WIRE_VERSION};
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
 use crate::errors::FrseError;
-use crate::util::crc32c::crc32c;
 use crate::util::{narrow, u64_to_usize};
 
 /// Options controlling validated deserialization ([`FrsePage::open`](crate::FrsePage::open)
@@ -147,16 +146,16 @@ impl DecodeOptions {
 
 /// Maximum serialized byte length of a single zero-copy `FRSE` wire block (`u32::MAX`, 4 GiB),
 /// ensuring all directory offsets and lengths fit in `u32`.
-pub(crate) const BLOCK_WIRE_BYTES_MAX: u32 = u32::MAX;
+const BLOCK_WIRE_BYTES_MAX: u32 = u32::MAX;
 
 /// Fixed byte length of the `FRSE` header (`0..16`).
-pub(crate) const WIRE_HEADER_LEN: usize = 16;
+const WIRE_HEADER_LEN: usize = 16;
 
 /// Number of fixed section directory slots.
-pub(crate) const SECTION_SLOTS: usize = 8;
+const SECTION_SLOTS: usize = 8;
 
 /// Fixed byte length of the section directory (`16..80`).
-pub(crate) const SECTION_DIR_LEN: usize = SECTION_SLOTS * 8;
+const SECTION_DIR_LEN: usize = SECTION_SLOTS * 8;
 
 /// Combined byte length of the fixed header and section directory (`80` bytes).
 pub(crate) const HEADER_AND_DIR_BYTES: usize = WIRE_HEADER_LEN + SECTION_DIR_LEN;
@@ -177,9 +176,9 @@ pub(crate) const SLOT_EXCEPTIONS: usize = 6;
 pub(crate) const SLOT_RESIDUALS: usize = 7;
 
 /// Header `flags: u16` bit layout.
-pub(crate) const FLAG_ANCHOR_MASK: u16 = 0x0003;
-pub(crate) const FLAG_RESIDUAL_SHIFT: u32 = 2;
-pub(crate) const FLAG_RESIDUAL_MASK: u16 = 0x0007 << FLAG_RESIDUAL_SHIFT;
+const FLAG_ANCHOR_MASK: u16 = 0x0003;
+const FLAG_RESIDUAL_SHIFT: u32 = 2;
+const FLAG_RESIDUAL_MASK: u16 = 0x0007 << FLAG_RESIDUAL_SHIFT;
 pub(crate) const FLAG_HAS_NULLS: u16 = 1 << 5;
 pub(crate) const FLAG_ALL_NULL: u16 = 1 << 6;
 pub(crate) const FLAG_HAS_EXCEPTIONS: u16 = 1 << 7;
@@ -187,7 +186,7 @@ pub(crate) const FLAG_ALL_ASCII: u16 = 1 << 8;
 pub(crate) const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
 pub(crate) const FLAG_ANCHOR_FRONT_CODED: u16 = 1 << 10;
 pub(crate) const FLAG_ANCHOR_SYMBOL: u16 = 1 << 11;
-pub(crate) const FLAG_RESERVED_MASK: u16 = !0x0FFF;
+const FLAG_RESERVED_MASK: u16 = !0x0FFF;
 
 /// Physical wire representation of `[3] ANCHOR_TABLE`, selected by bits 10..=11 of
 /// [`BlockHeader::flags`].
@@ -299,7 +298,7 @@ impl BlockHeader {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn anchor_front_coded(self) -> bool {
+    const fn anchor_front_coded(self) -> bool {
         (self.flags & FLAG_ANCHOR_FRONT_CODED) != 0
     }
 
@@ -321,7 +320,7 @@ impl BlockHeader {
     }
 
     /// Encode this header and its 8-slot section directory into an 80-byte buffer.
-    pub(crate) fn write_header_and_dir(
+    fn write_header_and_dir(
         self,
         dir: &[SectionSpan; SECTION_SLOTS],
         out: &mut [u8; HEADER_AND_DIR_BYTES],
@@ -439,7 +438,7 @@ impl ValidatedLayout {
             bytes[body_len + 2],
             bytes[body_len + 3],
         ]);
-        let actual = crc32c(&bytes[..body_len]);
+        let actual = ::crc32c::crc32c(&bytes[..body_len]);
         if actual != expected {
             return Err(FrseError::ChecksumMismatch { expected, actual });
         }
@@ -1129,7 +1128,7 @@ impl<'a> WireBlockBuilder<'a> {
         header.write_header_and_dir(&self.dir, &mut header_bytes);
         self.buf[..HEADER_AND_DIR_BYTES].copy_from_slice(&header_bytes);
         if header.has_checksum() {
-            let sum = crc32c(self.buf);
+            let sum = ::crc32c::crc32c(self.buf);
             self.buf.extend_from_slice(&sum.to_le_bytes());
         }
         Ok(())

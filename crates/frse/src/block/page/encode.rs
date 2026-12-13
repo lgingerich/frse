@@ -20,7 +20,7 @@ use crate::block::encode::select::{
     AnchorChoice, FramedChoice, ModeEstimate, TrainedSymbol, WholeDictionaryCandidate,
     collect_anchor_sample, estimate_anchor_mode, select_anchor_mode,
 };
-use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, collect_row_offsets, effective_block_config};
+use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
 use crate::block::layout::{
     BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_ANCHOR_FRONT_CODED, FLAG_ANCHOR_SYMBOL,
     FLAG_HAS_CHECKSUM, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, SLOT_ANCHOR_TABLE, SLOT_AUX_IDS,
@@ -34,7 +34,7 @@ use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolProbeTargets, Sy
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::{
-    write_indexed_packed_u16, write_indexed_packed_u32_constant, write_indexed_packed_u32_lens,
+    write_indexed_packed, write_indexed_packed_u32_constant, write_indexed_packed_u32_lens,
 };
 use crate::util::input::{FlatRows, OffsetSlice, RowSource, SliceRows, ViewRows};
 use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
@@ -784,7 +784,7 @@ fn encode_stride8_prefix_into<'a, R: RowSource<'a>>(
     let null_count = push_optional_validity(&rows, config, &mut builder)?;
     emit_row_lens_section(&row_out_offsets, &mut builder)?;
     let aux_start = builder.begin_section(SLOT_AUX_IDS);
-    write_indexed_packed_u16(&prefix_lens, builder.buf_mut());
+    write_indexed_packed(prefix_lens.as_slice(), builder.buf_mut());
     builder.finish_section(SLOT_AUX_IDS, aux_start)?;
 
     let residual_view = Stride8Residuals {
@@ -922,7 +922,7 @@ fn encode_direct_into<'a, R: RowSource<'a>>(
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
-    let (row_out_offsets, total_raw_bytes) = collect_row_offsets(&rows);
+    let (row_out_offsets, total_raw_bytes) = rows.collect_row_offsets();
     if total_raw_bytes == 0 {
         return finish_zero_payload_into(rows, config, out);
     }

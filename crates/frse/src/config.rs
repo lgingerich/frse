@@ -398,14 +398,6 @@ pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 512;
 /// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding.
 pub(crate) const WHOLE_DICTIONARY_ANCHOR_BYTES_MAX: usize = 16 * 1024 * 1024;
 
-/// Maximum rows decoded per streaming scratch batch in internal scans (`hash_all_with` and
-/// `compute_zone_map_framed`).
-pub(crate) const STREAM_BATCH_ROWS: usize = 2048;
-
-/// Maximum uncompressed bytes decoded per streaming scratch batch in internal scans
-/// (`hash_all_with` and `compute_zone_map_framed`).
-pub(crate) const STREAM_BATCH_BYTES: usize = 65_536;
-
 /// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained in
 /// finished [`FrseBuf`](crate::FrseBuf) / encoder buffers.
 pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
@@ -423,10 +415,7 @@ const _: () = assert!(
         .is_some()
 );
 // `DECODE_BUFFER_PADDING` is checked where its size matters: against the widest SIMD store at
-// each use site (`codecs/symbol/mod.rs`, `block/decode/framed.rs`,
-// `block/decode/whole_dictionary.rs`).
-const _: () = assert!(STREAM_BATCH_ROWS > 0);
-const _: () = assert!(STREAM_BATCH_BYTES > 0);
+// each use site (`codecs/symbol/mod.rs`, `block/page/decode.rs`).
 const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() >= 256);
 const _: () =
     assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= *CodecConfig::SYMBOLS_MAX_RANGE.end());

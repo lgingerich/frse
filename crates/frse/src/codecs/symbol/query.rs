@@ -5,20 +5,12 @@
 //! The `& (N - 1)` code masks here follow the trust requirement in `decode.rs`: they elide bounds
 //! checks and are only correct on validated streams (every code `< symbol_count`).
 
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{SymbolTable, SymbolWidth, u12_byte_offset};
-use crate::util::bytes::ascii_eq_ignore_case;
 use crate::util::{narrow, u64_to_usize};
-
-thread_local! {
-    /// One [`Verdict`] per symbol table slot, reused across filter calls on a thread (see
-    /// [`crate::util::scratch`]).
-    pub(crate) static VERDICT_SCRATCH: Cell<Vec<Verdict>> = const { Cell::new(Vec::new()) };
-}
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,7 +525,7 @@ impl SymbolTable {
         {
             let phrase = self.phrase(symbol_index);
             *slot = if phrase.len() > target.len()
-                || !ascii_eq_ignore_case(phrase, &target[..phrase.len()])
+                || !phrase.eq_ignore_ascii_case(&target[..phrase.len()])
             {
                 Verdict::Reject
             } else if phrase.len() == target.len() {
@@ -587,7 +579,7 @@ impl SymbolTable {
         {
             let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(prefix.len());
-            *slot = if !ascii_eq_ignore_case(&phrase[..check_len], &prefix[..check_len]) {
+            *slot = if !phrase[..check_len].eq_ignore_ascii_case(&prefix[..check_len]) {
                 Verdict::Reject
             } else if phrase.len() >= prefix.len() {
                 Verdict::Accept
@@ -642,10 +634,9 @@ impl SymbolTable {
         {
             let phrase = self.phrase(symbol_index);
             let check_len = phrase.len().min(suffix.len());
-            *slot = if !ascii_eq_ignore_case(
-                &phrase[phrase.len() - check_len..],
-                &suffix[suffix.len() - check_len..],
-            ) {
+            *slot = if !phrase[phrase.len() - check_len..]
+                .eq_ignore_ascii_case(&suffix[suffix.len() - check_len..])
+            {
                 Verdict::Reject
             } else if phrase.len() >= suffix.len() {
                 Verdict::Accept
@@ -1065,7 +1056,7 @@ fn try_for_each_symbol_phrase_reverse<T>(
 #[inline(always)]
 fn slices_eq<const IGNORE_ASCII_CASE: bool>(left: &[u8], right: &[u8]) -> bool {
     if IGNORE_ASCII_CASE {
-        ascii_eq_ignore_case(left, right)
+        left.eq_ignore_ascii_case(right)
     } else {
         left == right
     }
@@ -1438,7 +1429,7 @@ mod tests {
     ) -> (u64, u8) {
         let eq = |left: &[u8], right: &[u8]| {
             if ignore_ascii_case {
-                ascii_eq_ignore_case(left, right)
+                left.eq_ignore_ascii_case(right)
             } else {
                 left == right
             }

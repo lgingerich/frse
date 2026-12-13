@@ -43,7 +43,7 @@ const FRONT_CODE_GROUP_MASK: u32 = 15;
 /// # Panics
 /// Panics if `anchors.len()` or total anchor bytes exceed `u32::MAX`.
 #[cfg(test)]
-pub(crate) fn write_flat_anchors(anchors: &[&[u8]], out: &mut Vec<u8>) {
+fn write_flat_anchors(anchors: &[&[u8]], out: &mut Vec<u8>) {
     let count = u32::try_from(anchors.len()).expect("anchor count fits in u32");
     out.extend_from_slice(&count.to_le_bytes());
     let mut offset = 0u32;

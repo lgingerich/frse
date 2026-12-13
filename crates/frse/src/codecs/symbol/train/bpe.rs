@@ -146,7 +146,7 @@ impl CandidateTable {
     }
 
     /// Populate `single` (`byte -> code`) for every 1-byte phrase in `self`.
-    pub(super) fn populate_single(&self, single: &mut [u16; 256]) {
+    fn populate_single(&self, single: &mut [u16; 256]) {
         single.fill(u16::MAX);
         for (id, span) in self.spans.iter().enumerate() {
             if span.len() == 1 {

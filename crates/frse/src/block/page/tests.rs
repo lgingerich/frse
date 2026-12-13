@@ -4,7 +4,7 @@ use crate::block::layout::{
     FLAG_ALL_ASCII, HEADER_AND_DIR_BYTES, SLOT_ANCHOR_TABLE, SLOT_RESIDUALS, SLOT_ROW_LENS,
     SLOT_VALIDITY,
 };
-use crate::block::query::CompiledLikeMatcher;
+use crate::block::like::CompiledLikeMatcher;
 use crate::{
     AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseError, FrsePage,
     ResidualMode,
@@ -919,7 +919,7 @@ fn open_untrusted_rejects_corrupt_inner_sections() {
 fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_len() {
     use crate::block::layout::{BlockHeader, SLOT_RADIX_META, WireBlockBuilder};
     use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
-    use crate::util::indexed_packed::write_indexed_packed_u32;
+    use crate::util::indexed_packed::write_indexed_packed;
 
     // Craft a Direct + SkeletonNibble16 page with 2 valid rows:
     // row 0 has length 4 ("a-00"), row 1 has length 0 (canonical empty row, NO exception).
@@ -933,7 +933,7 @@ fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_l
     skeleton.write_wire(&mut meta_wire);
 
     let mut row_lens_wire = Vec::new();
-    write_indexed_packed_u32(&[4, 0], &mut row_lens_wire);
+    write_indexed_packed([4u32, 0].as_slice(), &mut row_lens_wire);
 
     // 1 group (offset = 0) + 1 packed byte for row 0 ("00" -> 0x00).
     let mut res_wire = Vec::new();
@@ -966,7 +966,7 @@ fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_l
 
     // Non-empty clean row whose length != template total_len (2 != 4) must still be rejected.
     let mut bad_lens = Vec::new();
-    write_indexed_packed_u32(&[4, 2], &mut bad_lens);
+    write_indexed_packed([4u32, 2].as_slice(), &mut bad_lens);
     let mut bad_res = Vec::new();
     bad_res.extend_from_slice(&0u32.to_le_bytes());
     bad_res.extend_from_slice(&[0x00, 0x00]);
