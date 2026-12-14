@@ -7,6 +7,7 @@ use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bitmap::BITMAP_WORD_BITS;
 use crate::util::bytes::mask_popcount;
 use crate::util::input::RowSource;
+use crate::util::sample::golden_coprime_step;
 #[cfg(test)]
 use crate::util::shrink_if_oversized;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -14,10 +15,11 @@ use crate::util::{narrow, u64_to_usize};
 
 // Discovery thresholds. Percentages compare `count * 100` against `total * PERCENT`.
 
-/// Shortest row length `SkeletonNibble16` is tried for: shorter rows have too few positions to
-/// split into at least [`SKELETON_CONSTANTS_MIN`] delimiters and [`SKELETON_VARIABLES_MIN`]
-/// packed positions.
-const SKELETON_LEN_MIN: usize = 12;
+/// Shortest row length `SkeletonNibble16` is tried for: derived directly from
+/// [`SKELETON_CONSTANTS_MIN`] + [`SKELETON_VARIABLES_MIN`] (`3 + 5 = 8`), so stripped bodies
+/// after `const_prefix` removal (e.g. `"15:30:45Z"` or `"{:03x}-{:04x}_Z"`) still unlock
+/// 4-bit skeleton packing whenever they have enough constants and variable nibbles.
+const SKELETON_LEN_MIN: usize = SKELETON_CONSTANTS_MIN + SKELETON_VARIABLES_MIN;
 /// Share of sampled rows one row length must hold before a skeleton is tried, and share that
 /// must match the discovered delimiters. A loose prefilter, below the 93.75% that the 1/16 PFOR
 /// row budget needs, so sampling noise does not reject a viable skeleton; the encoder's exact
@@ -43,7 +45,8 @@ pub(crate) const RADIX64_DISTINCT_BYTES_MAX: u32 = 96;
 /// `valid_count / PFOR_ROWS_DIVISOR` outliers, the same row budget
 /// [`encode_with_pfor_exceptions_into`] enforces, so PFOR alphabets need at least this many valid
 /// rows to admit one exception.
-const PFOR_ROWS_DIVISOR: usize = 16;
+/// Minimum valid row count needed to admit at least one PFOR exception (`1/16` budget).
+pub(crate) const PFOR_ROWS_DIVISOR: usize = 16;
 const _: () = assert!(PFOR_ROWS_DIVISOR as u64 == ExceptionBudget::VALID_ROWS_DIVISOR);
 /// Share of sampled rows a top-K alphabet (or a skeleton with one) must cover when the sample
 /// does not fit the alphabet exactly. The rest become PFOR exceptions, which may take at most
@@ -181,14 +184,28 @@ impl EntropyAccumulator {
 
 /// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over
 /// `sample.rows` mapped through `inverse` (`Alphabet16` or `Alphabet64`).
+///
+/// Steps across `sample.rows` using [`golden_coprime_step`] so distribution shifts (e.g., first
+/// half high-entropy hex + second half low-entropy/structured) cannot fool the entropy gate.
 #[must_use]
 pub(crate) fn radix_entropy_stats(
     sample: &RadixSample<'_>,
     inverse: &[u8; 256],
 ) -> RadixEntropyStats {
     let mut acc = EntropyAccumulator::new();
+    let n = sample.rows.len();
+    if n == 0 {
+        return acc.finish();
+    }
+    let step = golden_coprime_step(n);
+    let mut idx = 0usize;
     let mut prev_row: Option<&[u8]> = None;
-    for &row in &sample.rows {
+    for _ in 0..n {
+        let row = sample.rows[idx];
+        idx += step;
+        if idx >= n {
+            idx -= n;
+        }
         // Skip consecutive whole-row repeats (Stage 1 WholeDictionary / RLE territory) so sorted
         // runs of random tokens don't trip the 8-gram multi-token repetition guard.
         if prev_row == Some(row) {
@@ -207,6 +224,9 @@ pub(crate) fn radix_entropy_stats(
 
 /// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over the
 /// extracted variable digits of skeleton-matching rows in `sample.rows`.
+///
+/// Steps across `sample.rows` using [`golden_coprime_step`] so distribution shifts cannot fool
+/// the entropy gate.
 #[must_use]
 pub(crate) fn skeleton_entropy_stats(
     sample: &RadixSample<'_>,
@@ -214,12 +234,23 @@ pub(crate) fn skeleton_entropy_stats(
     alphabet: &Alphabet16,
 ) -> RadixEntropyStats {
     let mut acc = EntropyAccumulator::new();
+    let n = sample.rows.len();
+    if n == 0 {
+        return acc.finish();
+    }
     let total_len = usize::from(skeleton.total_len);
     let var_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
     let mut var_buf = [0u8; 64];
     let inverse = alphabet.inverse();
+    let step = golden_coprime_step(n);
+    let mut idx = 0usize;
     let mut prev_row: Option<&[u8]> = None;
-    for &row in &sample.rows {
+    for _ in 0..n {
+        let row = sample.rows[idx];
+        idx += step;
+        if idx >= n {
+            idx -= n;
+        }
         if prev_row == Some(row) {
             continue;
         }
@@ -893,12 +924,71 @@ pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     })
 }
 
+/// Reusable row-level radix telemetry accumulator (byte mask, tail byte mask, and 0..=64 length
+/// histogram) shared by [`RadixSampleBuilder`] and `AnchorSampleTally`.
+pub(crate) struct RadixTelemetry {
+    pub(crate) byte_mask: [u64; 4],
+    pub(crate) byte_mask_saturated: bool,
+    pub(crate) tail_byte_mask: [u64; 4],
+    pub(crate) length_histogram: [u16; 65],
+}
+
+impl RadixTelemetry {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            byte_mask: [0u64; 4],
+            byte_mask_saturated: false,
+            tail_byte_mask: [0u64; 4],
+            length_histogram: [0u16; 65],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Update `byte_mask` (with 64-byte chunked saturation once distinct bytes exceed
+    /// `max_distinct`, capped at `max_row_bytes` per row), `tail_byte_mask` (last 8 bytes of
+    /// non-empty rows), and `length_histogram` for one valid row. Returns the number of bytes
+    /// scanned.
+    #[inline]
+    pub(crate) fn record_row(
+        &mut self,
+        row: &[u8],
+        max_row_bytes: usize,
+        max_distinct: u32,
+    ) -> usize {
+        if row.len() <= 64 {
+            self.length_histogram[row.len()] += 1;
+        }
+        if !row.is_empty() {
+            let tail_start = row.len().saturating_sub(TAIL_MASK_BYTES);
+            for &byte in &row[tail_start..] {
+                self.tail_byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+            }
+        }
+        let scan_len = row.len().min(max_row_bytes);
+        if !self.byte_mask_saturated {
+            for chunk in row[..scan_len].chunks(64) {
+                for &byte in chunk {
+                    self.byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+                }
+                if mask_popcount(self.byte_mask) > max_distinct {
+                    self.byte_mask_saturated = true;
+                    break;
+                }
+            }
+        }
+        scan_len
+    }
+}
+
 /// Running byte-budgeted state for [`RadixSample::from_source`].
 struct RadixSampleBuilder<'a> {
     rows: Vec<&'a [u8]>,
-    length_histogram: [u16; 65],
-    byte_mask: [u64; 4],
-    byte_mask_saturated: bool,
+    telemetry: RadixTelemetry,
     scanned_bytes: u32,
 }
 
@@ -906,32 +996,23 @@ impl<'a> RadixSampleBuilder<'a> {
     fn new(capacity: usize) -> Self {
         Self {
             rows: Vec::with_capacity(capacity),
-            length_histogram: [0u16; 65],
-            byte_mask: [0u64; 4],
-            byte_mask_saturated: false,
+            telemetry: RadixTelemetry::new(),
             scanned_bytes: 0,
         }
     }
 
     fn reset(&mut self) {
         self.rows.clear();
-        self.length_histogram = [0u16; 65];
-        self.byte_mask = [0u64; 4];
-        self.byte_mask_saturated = false;
+        self.telemetry.reset();
         self.scanned_bytes = 0;
     }
 
     #[inline]
     fn push(&mut self, row: &'a [u8]) {
         self.rows.push(row);
-        let scan_len = RadixSample::record_row_telemetry(
-            row,
-            RADIX_SAMPLE_ROW_BYTES_MAX,
-            RADIX64_DISTINCT_BYTES_MAX,
-            &mut self.byte_mask,
-            &mut self.byte_mask_saturated,
-            &mut self.length_histogram,
-        );
+        let scan_len =
+            self.telemetry
+                .record_row(row, RADIX_SAMPLE_ROW_BYTES_MAX, RADIX64_DISTINCT_BYTES_MAX);
         self.scanned_bytes += narrow::<u32, _>(scan_len);
     }
 
@@ -941,7 +1022,12 @@ impl<'a> RadixSampleBuilder<'a> {
     }
 
     fn finish(self) -> RadixSample<'a> {
-        RadixSample::from_telemetry(self.rows, self.byte_mask, self.length_histogram)
+        RadixSample::from_telemetry(
+            self.rows,
+            self.telemetry.byte_mask,
+            self.telemetry.tail_byte_mask,
+            self.telemetry.length_histogram,
+        )
     }
 }
 
@@ -1001,6 +1087,10 @@ fn backfill_sparse_radix_sample<'a, R: RowSource<'a>>(
     }
 }
 
+/// Number of trailing bytes per non-empty sampled row accumulated into `tail_byte_mask` for
+/// the prefix-invariant radix prefilter.
+const TAIL_MASK_BYTES: usize = 8;
+
 /// Fused sample telemetry reused across anchor selection and radix discovery (zero redundant
 /// sampling passes). Samples exclusively non-null rows so high-NULL columns still discover
 /// algebraic radix formats cleanly.
@@ -1008,38 +1098,32 @@ pub(crate) struct RadixSample<'a> {
     pub(crate) rows: Vec<&'a [u8]>,
     pub(crate) byte_mask: [u64; 4],
     pub(crate) distinct_bytes: u32,
+    /// 256-bit presence mask over the last [`TAIL_MASK_BYTES`] (8) bytes of every non-empty
+    /// sampled row, invariant to arbitrary URL/ARN/path prefixes.
+    pub(crate) tail_byte_mask: [u64; 4],
     pub(crate) length_histogram: [u16; 65],
 }
 
 impl<'a> RadixSample<'a> {
-    /// Update `byte_mask` (with 64-byte chunked saturation once distinct bytes exceed
-    /// `max_distinct`, capped at `max_row_bytes` per row) and `length_histogram` for one valid
-    /// row. Returns the number of bytes scanned.
+    /// Distinct bytes observed across the last 8 bytes of non-empty sampled rows.
     #[inline]
-    pub(crate) fn record_row_telemetry(
-        row: &[u8],
-        max_row_bytes: usize,
-        max_distinct: u32,
-        byte_mask: &mut [u64; 4],
-        byte_mask_saturated: &mut bool,
-        length_histogram: &mut [u16; 65],
-    ) -> usize {
-        if row.len() <= 64 {
-            length_histogram[row.len()] += 1;
-        }
-        let scan_len = row.len().min(max_row_bytes);
-        if !*byte_mask_saturated {
-            for chunk in row[..scan_len].chunks(64) {
-                for &byte in chunk {
-                    byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-                }
-                if mask_popcount(*byte_mask) > max_distinct {
-                    *byte_mask_saturated = true;
-                    break;
-                }
-            }
-        }
-        scan_len
+    #[must_use]
+    pub(crate) fn tail_distinct_bytes(&self) -> u32 {
+        mask_popcount(self.tail_byte_mask)
+    }
+
+    /// True iff `tail_distinct_bytes()` admits any Radix residual (clean `<= 64` when PFOR has 0
+    /// row budget, or `<= RADIX64_DISTINCT_BYTES_MAX` = 96 when `valid_count >= 16` admits PFOR
+    /// exceptions).
+    #[inline]
+    #[must_use]
+    pub(crate) fn tail_admits_radix(&self, valid_count: usize) -> bool {
+        let cap = if valid_count < PFOR_ROWS_DIVISOR {
+            64
+        } else {
+            RADIX64_DISTINCT_BYTES_MAX
+        };
+        self.tail_distinct_bytes() <= cap
     }
 
     /// Build a [`RadixSample`] from pre-accumulated row slices and telemetry.
@@ -1047,6 +1131,7 @@ impl<'a> RadixSample<'a> {
     pub(crate) fn from_telemetry(
         rows: Vec<&'a [u8]>,
         byte_mask: [u64; 4],
+        tail_byte_mask: [u64; 4],
         length_histogram: [u16; 65],
     ) -> Self {
         let distinct_bytes = mask_popcount(byte_mask);
@@ -1062,6 +1147,7 @@ impl<'a> RadixSample<'a> {
             rows,
             byte_mask,
             distinct_bytes,
+            tail_byte_mask,
             length_histogram,
         }
     }
@@ -1077,6 +1163,7 @@ impl<'a> RadixSample<'a> {
                 rows: Vec::new(),
                 byte_mask: [0u64; 4],
                 distinct_bytes: 0,
+                tail_byte_mask: [0u64; 4],
                 length_histogram: [0u16; 65],
             };
         }
@@ -1140,6 +1227,7 @@ pub(crate) enum Radix4Candidate {
 }
 
 /// Sample-discovered 6-bit (`Radix64`) candidate (zero full-block scan until committed).
+#[derive(Clone)]
 pub(crate) struct Radix64Candidate {
     pub(crate) alphabet: Box<Alphabet64>,
     pub(crate) high_entropy: bool,
@@ -1555,4 +1643,103 @@ fn top_k_mask<const K: usize>(counts: &[u32; 256]) -> [u64; 4] {
         "at most K distinct bytes are taken"
     );
     mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_distinct_bytes_filters_wide_alphabet_tails() {
+        // Wide binary tails (> 64 distinct bytes in last 8 bytes) -> reject Radix immediately.
+        let wide_storage: Vec<Vec<u8>> = (0..128u16)
+            .map(|i| {
+                (0..16u16)
+                    .map(|j| ((i * 13 + j * 29) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+        let wide_refs: Vec<&[u8]> = wide_storage.iter().map(Vec::as_slice).collect();
+        let wide_sample = RadixSample::from_rows(&wide_refs);
+        assert!(wide_sample.tail_distinct_bytes() > 64);
+        assert!(!wide_sample.tail_admits_radix(wide_refs.len()));
+
+        // Multi-prefix URLs with hex tails: full-row distinct bytes include URL chars, while the
+        // last 8 tail bytes have <= 16 distinct hex digits -> admits Radix!
+        let hex_url_storage: Vec<Vec<u8>> = (0..128usize)
+            .map(|i| format!("https://UPPER-Host_{i:02}.Example.ORG/Path/{i:016x}").into_bytes())
+            .collect();
+        let hex_url_refs: Vec<&[u8]> = hex_url_storage.iter().map(Vec::as_slice).collect();
+        let hex_sample = RadixSample::from_rows(&hex_url_refs);
+        assert!(hex_sample.tail_distinct_bytes() <= 16);
+        assert!(hex_sample.tail_admits_radix(hex_url_refs.len()));
+    }
+
+    #[test]
+    fn distribution_shift_entropy_uses_golden_coprime_step() {
+        // First half: 256 rows of uniform random 64-hex (high entropy ~4.0 bpc).
+        // Second half: 256 rows of low-entropy `"0000...1111"` (alternating constant nibbles).
+        // Because `radix_entropy_stats` traverses `sample.rows` via `golden_coprime_step`, it sees
+        // BOTH halves before hitting `ENTROPY_BIGRAMS_CAP` and does NOT fast-path as high entropy.
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut storage: Vec<Vec<u8>> = Vec::with_capacity(512);
+        for _ in 0..256 {
+            let mut row = Vec::with_capacity(64);
+            for _ in 0..64 {
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                row.push(b"0123456789abcdef"[(rng >> 60) as usize]);
+            }
+            storage.push(row);
+        }
+        for i in 0u8..=255 {
+            let mut row = vec![b'0'; 64];
+            row[63] = b'0' + (i & 7);
+            storage.push(row);
+        }
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let sample = RadixSample::from_rows(&refs);
+        let alphabet = Alphabet16::from_mask(sample.byte_mask);
+        let stats = radix_entropy_stats(&sample, alphabet.inverse());
+        assert!(
+            !stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
+            "distribution-shifted block must not pass high-entropy gate: {stats:?}"
+        );
+
+        // Same check for `skeleton_entropy_stats` on shifted UUIDs (first half random UUIDv4,
+        // second half all-zeros UUID with varying final nibble).
+        let mut uuid_storage: Vec<Vec<u8>> = Vec::with_capacity(512);
+        for _ in 0..256 {
+            let mut row = Vec::with_capacity(36);
+            for pos in 0..36 {
+                if matches!(pos, 8 | 13 | 18 | 23) {
+                    row.push(b'-');
+                } else {
+                    rng = rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    row.push(b"0123456789abcdef"[(rng >> 60) as usize]);
+                }
+            }
+            uuid_storage.push(row);
+        }
+        for i in 0..256 {
+            uuid_storage.push(format!("00000000-0000-0000-0000-0000000000{:02x}", i).into_bytes());
+        }
+        let uuid_refs: Vec<&[u8]> = uuid_storage.iter().map(Vec::as_slice).collect();
+        let uuid_sample = RadixSample::from_rows(&uuid_refs);
+        let Some(Radix4Candidate::SkeletonNibble16 {
+            alphabet: skel_alphabet,
+            skeleton,
+        }) = Radix4Candidate::discover(&uuid_sample, &uuid_refs.as_slice())
+        else {
+            panic!("expected SkeletonNibble16 discovery on UUID fixture");
+        };
+        let sk_stats = skeleton_entropy_stats(&uuid_sample, &skeleton, &skel_alphabet);
+        assert!(
+            !sk_stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
+            "distribution-shifted UUIDs must not pass high-entropy gate: {sk_stats:?}"
+        );
+    }
 }

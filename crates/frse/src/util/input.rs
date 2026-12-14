@@ -102,6 +102,13 @@ pub(crate) trait RowSource<'a> {
         None
     }
 
+    /// True iff row `index` begins at byte 0 of an original row (as opposed to a mid-row tile
+    /// emitted by subsampled estimation). Always `true` for real columnar inputs.
+    #[inline(always)]
+    fn row_is_head(&self, _index: usize) -> bool {
+        true
+    }
+
     /// Materialize 0-based cumulative `u32` byte offsets (`len() + 1` entries) and total raw byte
     /// length across valid rows (`NULL` rows contribute length `0`).
     fn collect_row_offsets(&self) -> (Vec<u32>, usize) {

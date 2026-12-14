@@ -49,10 +49,29 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &mut [u8],
     ) -> usize {
-        if tokens.is_empty() || self.symbol_count == 0 {
+        if tokens.is_empty() || self.body_count == 0 {
             return 0;
         }
-        let decoded_len = self.decode_stream::<EXACT, _>(ScalarEmitter, payload, tokens, target);
+        let (written_prefix, rest_tokens) = if self.has_long_prefixes() {
+            let tok0 = self.token_at(payload, tokens.start);
+            let body_count = usize::from(self.body_count);
+            if tok0 >= body_count {
+                let prefix = self.long_prefix(tok0 - body_count);
+                target[..prefix.len()].copy_from_slice(prefix);
+                (prefix.len(), tokens.start + 1..tokens.end)
+            } else {
+                (0, tokens)
+            }
+        } else {
+            (0, tokens)
+        };
+        let decoded_len = written_prefix
+            + self.decode_stream::<EXACT, _>(
+                ScalarEmitter,
+                payload,
+                rest_tokens,
+                &mut target[written_prefix..],
+            );
         if !EXACT {
             assert!(
                 decoded_len + usize::from(PHRASE_LEN_MAX) <= target.len(),
@@ -66,6 +85,30 @@ impl SymbolTable {
     /// stopping early as soon as `target` is filled and never writing past `target.len()`.
     ///
     /// Returns the number of bytes written (`target.len()` whenever the token range decodes to at
+    /// Emit optional token-0 `LongPrefix` into `target`, returning `(bytes_written, remaining_tokens)`.
+    #[inline]
+    fn decode_prefix_long_token0(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &mut [u8],
+    ) -> (usize, Range<usize>) {
+        if !self.has_long_prefixes() {
+            return (0, tokens);
+        }
+        let tok0 = self.token_at(payload, tokens.start);
+        let body_count = usize::from(self.body_count);
+        if tok0 < body_count {
+            return (0, tokens);
+        }
+        let prefix = self.long_prefix(tok0 - body_count);
+        let take = prefix.len().min(target.len());
+        target[..take].copy_from_slice(&prefix[..take]);
+        (take, tokens.start + 1..tokens.end)
+    }
+
+    /// Decode the first `target.len()` bytes of `tokens` directly into `target` (stopping as soon
+    /// as `target` is full; caller must ensure the decoded bytes of `tokens` have length at
     /// least `target.len()` bytes). Used by `Delta16` backward-skip random access so reconstructing
     /// a `k`-byte prefix touches only the tokens covering those `k` bytes.
     #[inline]
@@ -75,58 +118,87 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &mut [u8],
     ) -> usize {
-        if tokens.is_empty() || target.is_empty() || self.symbol_count == 0 {
+        if tokens.is_empty() || target.is_empty() || self.body_count == 0 {
             return 0;
         }
-        match self.width {
+        let (written_prefix, rest_tokens) = self.decode_prefix_long_token0(payload, tokens, target);
+        let target_rest = &mut target[written_prefix..];
+        if target_rest.is_empty() || rest_tokens.is_empty() {
+            return written_prefix;
+        }
+        let body_written = match self.width {
             SymbolWidth::U8 => {
                 let (table, lens) = self.tables_u8();
-                let compressed = &payload[tokens];
-                let mut token_index = 0usize;
-                let mut position = 0usize;
-                while token_index < compressed.len() && position + 16 <= target.len() {
-                    let code = usize::from(compressed[token_index]);
-                    target[position..position + 16].copy_from_slice(&table[code]);
-                    position += usize::from(lens[code]);
-                    token_index += 1;
-                }
-                while token_index < compressed.len() && position < target.len() {
-                    let code = usize::from(compressed[token_index]);
-                    let len = usize::from(lens[code]);
-                    let take = len.min(target.len() - position);
-                    target[position..position + take].copy_from_slice(&table[code][..take]);
-                    position += take;
-                    token_index += 1;
-                }
-                position
+                decode_prefix_u8_body(&payload[rest_tokens], table, lens, target_rest)
             }
             SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
                 let (table, lens) = self.tables_array::<N>();
-                let mask = N - 1;
-                let mut token_index = tokens.start;
-                let token_end = tokens.end;
-                let mut position = 0usize;
-                while token_index < token_end && position + 16 <= target.len() {
-                    let code = read_u12_token(payload, token_index) & mask;
-                    target[position..position + 16].copy_from_slice(&table[code]);
-                    position += usize::from(lens[code]);
-                    token_index += 1;
-                }
-                while token_index < token_end && position < target.len() {
-                    let code = read_u12_token(payload, token_index) & mask;
-                    let len = usize::from(lens[code]);
-                    let take = len.min(target.len() - position);
-                    target[position..position + take].copy_from_slice(&table[code][..take]);
-                    position += take;
-                    token_index += 1;
-                }
-                position
+                decode_prefix_u12_body::<N>(payload, rest_tokens, table, lens, target_rest)
             }),
-        }
+        };
+        written_prefix + body_written
     }
+}
 
-    /// Decode token range `tokens` from `payload` into `target` using 128B batched SIMD windows,
-    /// falling back to 16B stores and then exact copies near the end.
+#[inline]
+fn decode_prefix_u8_body(
+    compressed: &[u8],
+    table: &[[u8; 16]; 256],
+    lens: &[u8; 256],
+    target: &mut [u8],
+) -> usize {
+    let mut token_index = 0usize;
+    let mut position = 0usize;
+    while token_index < compressed.len() && position + 16 <= target.len() {
+        let code = usize::from(compressed[token_index]);
+        target[position..position + 16].copy_from_slice(&table[code]);
+        position += usize::from(lens[code]);
+        token_index += 1;
+    }
+    while token_index < compressed.len() && position < target.len() {
+        let code = usize::from(compressed[token_index]);
+        let len = usize::from(lens[code]);
+        let take = len.min(target.len() - position);
+        target[position..position + take].copy_from_slice(&table[code][..take]);
+        position += take;
+        token_index += 1;
+    }
+    position
+}
+
+#[inline]
+fn decode_prefix_u12_body<const N: usize>(
+    payload: &[u8],
+    tokens: Range<usize>,
+    table: &[[u8; 16]; N],
+    lens: &[u8; N],
+    target: &mut [u8],
+) -> usize {
+    let mask = N - 1;
+    let mut token_index = tokens.start;
+    let token_end = tokens.end;
+    let mut position = 0usize;
+    while token_index < token_end && position + 16 <= target.len() {
+        let code = read_u12_token(payload, token_index) & mask;
+        target[position..position + 16].copy_from_slice(&table[code]);
+        position += usize::from(lens[code]);
+        token_index += 1;
+    }
+    while token_index < token_end && position < target.len() {
+        let code = read_u12_token(payload, token_index) & mask;
+        let len = usize::from(lens[code]);
+        let take = len.min(target.len() - position);
+        target[position..position + take].copy_from_slice(&table[code][..take]);
+        position += take;
+        token_index += 1;
+    }
+    position
+}
+
+impl SymbolTable {
+    /// Decode a contiguous span of body-only tokens (`code < body_count`) from `payload` into
+    /// `target` using 128B batched SIMD windows, falling back to 16B stores and then exact copies
+    /// near the end.
     #[inline(always)]
     pub(crate) fn decode_tokens_simd<S: Simd>(
         &self,
@@ -135,6 +207,37 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &mut [u8],
     ) {
+        let _ = self.decode_stream::<true, _>(SimdEmitter(simd), payload, tokens, target);
+    }
+
+    /// Decode one row's token range `tokens` from `payload` into `target` using SIMD, handling an
+    /// optional token-0 `LongPrefix` when `self.has_long_prefixes()` is true.
+    #[inline(always)]
+    pub(crate) fn decode_row_tokens_simd<S: Simd>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &mut [u8],
+    ) {
+        if tokens.is_empty() || self.body_count == 0 {
+            return;
+        }
+        if self.has_long_prefixes() {
+            let tok0 = self.token_at(payload, tokens.start);
+            let body_count = usize::from(self.body_count);
+            if tok0 >= body_count {
+                let prefix = self.long_prefix(tok0 - body_count);
+                target[..prefix.len()].copy_from_slice(prefix);
+                let _ = self.decode_stream::<true, _>(
+                    SimdEmitter(simd),
+                    payload,
+                    tokens.start + 1..tokens.end,
+                    &mut target[prefix.len()..],
+                );
+                return;
+            }
+        }
         let _ = self.decode_stream::<true, _>(SimdEmitter(simd), payload, tokens, target);
     }
 
@@ -158,7 +261,7 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &mut [u8],
     ) -> usize {
-        if tokens.is_empty() || self.symbol_count == 0 {
+        if tokens.is_empty() || self.body_count == 0 {
             return 0;
         }
         match self.width {
@@ -178,7 +281,7 @@ impl SymbolTable {
         compressed: &[u8],
         target: &mut [u8],
     ) -> usize {
-        if compressed.is_empty() || self.symbol_count == 0 {
+        if compressed.is_empty() || self.body_count == 0 {
             return 0;
         }
         let (table, lens) = self.tables_u8();
@@ -296,7 +399,8 @@ impl SymbolTable {
         position
     }
 
-    /// 4-quarter batched zero-bounds-check `fearless_simd` decoder for `U8` and `U12`.
+    /// 4-quarter batched zero-bounds-check `fearless_simd` decoder for `U8` and `U12` body-only
+    /// streams (`!self.has_long_prefixes()`).
     #[inline(always)]
     pub(crate) fn decode_four_quarter<S: Simd>(
         &self,
@@ -304,7 +408,11 @@ impl SymbolTable {
         payload: &[u8],
         quarters: [(Range<usize>, &mut [u8]); 4],
     ) {
-        if self.symbol_count == 0 || quarters.iter().all(|(tokens, _)| tokens.is_empty()) {
+        assert!(
+            !self.has_long_prefixes(),
+            "decode_four_quarter requires a body-only SymbolTable without LongPrefix tokens"
+        );
+        if self.body_count == 0 || quarters.iter().all(|(tokens, _)| tokens.is_empty()) {
             return;
         }
         match self.width {

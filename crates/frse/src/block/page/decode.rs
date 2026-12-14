@@ -8,9 +8,10 @@ use std::ops::{ControlFlow, Range};
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use super::{
-    FrsePage, PageValidity, ParsedRadixMeta, RadixGroupCtx, RadixPayloadView, SymbolPayloadView,
-    compute_radix_group_spans, decode_radix_row_prefix, delta16_backward_walk,
-    whole_dict_flat_payload, with_page_radix_exceptions, with_page_symbol_table,
+    FrsePage, PageValidity, ParsedRadixMeta, RadixGroupCtx, RadixMultiPrefixView, RadixPayloadView,
+    RawPayloadView, SymbolPayloadView, compute_radix_group_spans, decode_radix_row_prefix,
+    delta16_backward_walk, whole_dict_flat_payload, with_page_radix_exceptions,
+    with_page_symbol_table,
 };
 use crate::block::layout::{FramedLayout, ResidualLayout, SectionSpan, ValidatedLayout};
 use crate::block::{DELTA16_GROUP_SIZE, ResidualMode};
@@ -554,21 +555,10 @@ impl<'a> PageDecoder<'a> {
                     framed.header.num_rows,
                 )
                 .expect("trusted row_lens");
-                match framed.delta16_prefix_lens {
-                    None => decode_direct_valid_row(
-                        self.page,
-                        row_id,
-                        row_lens,
-                        framed.residuals,
-                        target,
-                    ),
+                match framed.delta16_prefix_lens() {
+                    None => decode_direct_valid_row(self.page, framed, row_id, row_lens, target),
                     Some(aux_span) => decode_delta16_valid_row(
-                        self.page,
-                        row_id,
-                        row_lens,
-                        aux_span,
-                        framed.residuals,
-                        target,
+                        self.page, framed, row_id, row_lens, aux_span, target,
                     ),
                 }
             }
@@ -611,23 +601,47 @@ fn unpack_all_offsets(view: &IndexedPackedU32<'_>, count: usize, offsets: &mut V
 
 fn decode_direct_valid_row(
     page: FrsePage<'_>,
+    framed: FramedLayout,
     row_id: usize,
     row_lens: IndexedPackedU32<'_>,
-    residuals: ResidualLayout,
     target: &mut [u8],
 ) {
     let num_rows = page.row_count();
-    match residuals {
+    let cp = framed.const_prefix_slice(page.bytes);
+    let cp_len: u32 = narrow(cp.len());
+    if !cp.is_empty() {
+        target[..cp.len()].copy_from_slice(cp);
+        if target.len() == cp.len() {
+            return;
+        }
+    }
+    match framed.residuals {
         ResidualLayout::Empty => {}
         ResidualLayout::Raw { payload } => {
-            let off = row_lens.offset_at(row_id) as usize;
-            let raw = payload.slice(page.bytes);
-            target.copy_from_slice(&raw[off..off + target.len()]);
+            let body_target = &mut target[cp.len()..];
+            if cp.is_empty() {
+                let off = row_lens.offset_at(row_id) as usize;
+                let raw = payload.slice(page.bytes);
+                body_target.copy_from_slice(&raw[off..off + body_target.len()]);
+            } else {
+                let raw_view =
+                    RawPayloadView::open_trusted(framed, page.bytes, payload).expect("trusted raw");
+                let g = row_id >> BITMAP_WORD_SHIFT;
+                let lane = row_id & BITMAP_WORD_MASK;
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                let _ = row_lens.unpack_group(g, &mut rlen_buf);
+                let mut off = raw_view.group_offset(g, row_lens, None);
+                for &rl in &rlen_buf[..lane] {
+                    off += RawPayloadView::row_res_len(rl, cp_len, 0);
+                }
+                body_target.copy_from_slice(&raw_view.data[off..off + body_target.len()]);
+            }
         }
         ResidualLayout::Symbol {
             symbol_table,
             payload,
         } => {
+            let body_target = &mut target[cp.len()..];
             let sym_view = SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)
                 .expect("trusted symbol payload");
             let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_id);
@@ -635,50 +649,90 @@ fn decode_direct_valid_row(
                 let _ = table.decode_random_access_tokens::<true>(
                     sym_view.stream,
                     tok_start as usize..(tok_start + tok_len) as usize,
-                    target,
+                    body_target,
                 );
             });
         }
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => {
-            let parsed_meta =
-                ParsedRadixMeta::parse(mode, meta.slice(page.bytes)).expect("trusted meta");
-            let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)
-                .expect("trusted radix");
-            with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-                let ctx = RadixGroupCtx {
-                    radix_view,
-                    meta: &parsed_meta,
-                    exceptions: exc,
-                    validity: page.page_validity(),
-                    row_count: num_rows as usize,
-                };
-                let g = row_id >> BITMAP_WORD_SHIFT;
-                let lane = row_id & BITMAP_WORD_MASK;
-                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                let _ = row_lens.unpack_group(g, &mut rlen_buf);
-                let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-                compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-                decode_radix_row_prefix(ctx, row_id, spans[lane], target);
-            })
-            .expect("trusted radix exceptions");
+        ResidualLayout::Radix { .. } => {
+            decode_direct_valid_radix_row(page, framed, row_id, row_lens, cp, target);
         }
     }
 }
 
+fn decode_direct_valid_radix_row(
+    page: FrsePage<'_>,
+    framed: FramedLayout,
+    row_id: usize,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    target: &mut [u8],
+) {
+    let ResidualLayout::Radix {
+        mode,
+        meta,
+        exceptions,
+        payload,
+    } = framed.residuals
+    else {
+        unreachable!("decode_direct_valid_radix_row called on non-Radix layout");
+    };
+    let num_rows = page.row_count();
+    let cp_len: u32 = narrow(cp.len());
+    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes)).expect("trusted meta");
+    let radix_view =
+        RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows).expect("trusted radix");
+    let rmp = framed.radix_multi_prefix().map(|span| {
+        RadixMultiPrefixView::open_trusted(span.slice(page.bytes), num_rows).expect("trusted rmp")
+    });
+    with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
+        let ctx = RadixGroupCtx {
+            radix_view,
+            meta: &parsed_meta,
+            exceptions: exc,
+            validity: page.page_validity(),
+            row_count: num_rows as usize,
+        };
+        let g = row_id >> BITMAP_WORD_SHIFT;
+        let lane = row_id & BITMAP_WORD_MASK;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
+        let tail_target = if let Some(rmp_view) = rmp {
+            let _ = rmp_view.unpack_ids_group(g, &mut id_buf);
+            super::fill_rmp_res_lens(rmp_view, &rlen_buf[..glen], &id_buf, &mut res_lens);
+            let pref = rmp_view.prefix(id_buf[lane] as usize);
+            target[..pref.len()].copy_from_slice(pref);
+            &mut target[pref.len()..]
+        } else {
+            super::fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
+            &mut target[cp.len()..]
+        };
+        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
+        compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+        decode_radix_row_prefix(ctx, row_id, spans[lane], tail_target);
+    })
+    .expect("trusted radix exceptions");
+}
+
 fn decode_delta16_valid_row(
     page: FrsePage<'_>,
+    framed: FramedLayout,
     row_id: usize,
     row_lens: IndexedPackedU32<'_>,
     aux_span: SectionSpan,
-    residuals: ResidualLayout,
     target: &mut [u8],
 ) {
     let num_rows = page.row_count();
+    let cp = framed.const_prefix_slice(page.bytes);
+    let cp_len: u32 = narrow(cp.len());
+    if !cp.is_empty() {
+        target[..cp.len()].copy_from_slice(cp);
+        if target.len() == cp.len() {
+            return;
+        }
+    }
+    let body_target = &mut target[cp.len()..];
     let plens = IndexedPackedU32::open_trusted(aux_span.slice(page.bytes), num_rows)
         .expect("trusted Delta16 prefix_lens");
     let g = row_id >> BITMAP_WORD_SHIFT;
@@ -688,17 +742,22 @@ fn decode_delta16_valid_row(
     let glen = row_lens.unpack_group(g, &mut rlen_buf);
     let _ = plens.unpack_group(g, &mut plen_buf);
 
-    match residuals {
+    match framed.residuals {
         ResidualLayout::Empty => {}
-        ResidualLayout::Raw { payload } => decode_delta16_row_raw(
-            payload.slice(page.bytes),
-            (row_lens.group_cum(g) - plens.group_cum(g)) as usize,
-            glen,
-            &rlen_buf,
-            &plen_buf,
-            lane,
-            target,
-        ),
+        ResidualLayout::Raw { payload } => {
+            let raw_view =
+                RawPayloadView::open_trusted(framed, page.bytes, payload).expect("trusted raw");
+            decode_delta16_row_raw(
+                raw_view.data,
+                raw_view.group_offset(g, row_lens, Some(plens)),
+                cp_len,
+                glen,
+                &rlen_buf,
+                &plen_buf,
+                lane,
+                body_target,
+            );
+        }
         ResidualLayout::Symbol {
             symbol_table,
             payload,
@@ -706,12 +765,13 @@ fn decode_delta16_valid_row(
             symbol_table.slice(page.bytes),
             SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)
                 .expect("trusted symbol payload"),
+            cp_len,
             g,
             glen,
             &rlen_buf,
             &plen_buf,
             lane,
-            target,
+            body_target,
         ),
         ResidualLayout::Radix {
             mode,
@@ -719,7 +779,18 @@ fn decode_delta16_valid_row(
             exceptions,
             payload,
         } => decode_delta16_row_radix(
-            page, g, glen, &rlen_buf, &plen_buf, lane, mode, meta, exceptions, payload, target,
+            page,
+            cp_len,
+            g,
+            glen,
+            &rlen_buf,
+            &plen_buf,
+            lane,
+            mode,
+            meta,
+            exceptions,
+            payload,
+            body_target,
         ),
     }
 }
@@ -730,6 +801,7 @@ fn decode_delta16_valid_row(
 )]
 fn decode_delta16_row_radix(
     page: FrsePage<'_>,
+    cp_len: u32,
     g: usize,
     glen: usize,
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
@@ -748,7 +820,11 @@ fn decode_delta16_row_radix(
         RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows).expect("trusted radix");
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     for i in 0..glen {
-        res_lens[i] = rlen_buf[i] - plen_buf[i];
+        res_lens[i] = narrow(RawPayloadView::row_res_len(
+            rlen_buf[i],
+            cp_len,
+            plen_buf[i],
+        ));
     }
     with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
         let ctx = RadixGroupCtx {
@@ -768,6 +844,7 @@ fn decode_delta16_row_radix(
             delta16_fill_prefix_radix(
                 ctx,
                 base,
+                cp_len,
                 rlen_buf,
                 plen_buf,
                 &spans,
@@ -786,6 +863,7 @@ fn decode_delta16_row_radix(
 fn decode_delta16_row_raw(
     raw: &[u8],
     group_byte_base: usize,
+    cp_len: u32,
     glen: usize,
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     plen_buf: &[u32; PACKED_GROUP_SIZE],
@@ -796,7 +874,8 @@ fn decode_delta16_row_raw(
     let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
     raw_offs[0] = group_byte_base;
     for i in 0..glen {
-        raw_offs[i + 1] = raw_offs[i] + (rlen_buf[i] - plen_buf[i]) as usize;
+        raw_offs[i + 1] =
+            raw_offs[i] + RawPayloadView::row_res_len(rlen_buf[i], cp_len, plen_buf[i]);
     }
     if target.len() > plen {
         target[plen..].copy_from_slice(&raw[raw_offs[lane]..raw_offs[lane + 1]]);
@@ -804,6 +883,7 @@ fn decode_delta16_row_raw(
     if plen > 0 {
         delta16_fill_prefix_raw(
             raw,
+            cp_len,
             rlen_buf,
             plen_buf,
             &raw_offs,
@@ -820,6 +900,7 @@ fn decode_delta16_row_raw(
 fn decode_delta16_row_symbol(
     symbol_table: &[u8],
     sym_view: SymbolPayloadView<'_>,
+    cp_len: u32,
     g: usize,
     glen: usize,
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
@@ -847,6 +928,7 @@ fn decode_delta16_row_symbol(
             delta16_fill_prefix_symbol(
                 table,
                 sym_view.stream,
+                cp_len,
                 rlen_buf,
                 plen_buf,
                 &tok_offs,
@@ -857,9 +939,14 @@ fn decode_delta16_row_symbol(
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16+Raw backward-skip prefix decoder"
+)]
 #[inline]
 fn delta16_fill_prefix_raw(
     raw: &[u8],
+    cp_len: u32,
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     plen_buf: &[u32; PACKED_GROUP_SIZE],
     raw_offs: &[usize; PACKED_GROUP_SIZE + 1],
@@ -867,7 +954,7 @@ fn delta16_fill_prefix_raw(
     prefix_target: &mut [u8],
 ) {
     let plen = prefix_target.len();
-    let _ = delta16_backward_walk(rlen_buf, plen_buf, lane, plen, |k, pk, needed| {
+    let _ = delta16_backward_walk(rlen_buf, plen_buf, cp_len, lane, plen, |k, pk, needed| {
         let take = needed - pk;
         prefix_target[pk..needed].copy_from_slice(&raw[raw_offs[k]..raw_offs[k] + take]);
         ControlFlow::Continue(())
@@ -882,6 +969,7 @@ fn delta16_fill_prefix_raw(
 fn delta16_fill_prefix_symbol(
     table: &SymbolTable,
     stream: &[u8],
+    cp_len: u32,
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     plen_buf: &[u32; PACKED_GROUP_SIZE],
     tok_offs: &[usize; PACKED_GROUP_SIZE + 1],
@@ -889,7 +977,7 @@ fn delta16_fill_prefix_symbol(
     prefix_target: &mut [u8],
 ) {
     let plen = prefix_target.len();
-    let _ = delta16_backward_walk(rlen_buf, plen_buf, lane, plen, |k, pk, needed| {
+    let _ = delta16_backward_walk(rlen_buf, plen_buf, cp_len, lane, plen, |k, pk, needed| {
         let _ = table.decode_prefix_exact(
             stream,
             tok_offs[k]..tok_offs[k + 1],
@@ -907,6 +995,7 @@ fn delta16_fill_prefix_symbol(
 fn delta16_fill_prefix_radix(
     ctx: RadixGroupCtx<'_>,
     group_base: usize,
+    cp_len: u32,
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     plen_buf: &[u32; PACKED_GROUP_SIZE],
     spans: &[(usize, usize); PACKED_GROUP_SIZE],
@@ -914,7 +1003,7 @@ fn delta16_fill_prefix_radix(
     prefix_target: &mut [u8],
 ) {
     let plen = prefix_target.len();
-    let _ = delta16_backward_walk(rlen_buf, plen_buf, lane, plen, |k, pk, needed| {
+    let _ = delta16_backward_walk(rlen_buf, plen_buf, cp_len, lane, plen, |k, pk, needed| {
         decode_radix_row_prefix(
             ctx,
             group_base + k,
@@ -1166,16 +1255,17 @@ fn decode_framed_range(
 ) -> Result<u32, FrseError> {
     let num_rows = framed.header.num_rows;
     let row_lens = IndexedPackedU32::open_trusted(framed.row_lens.slice(page.bytes), num_rows)?;
+    let cp = framed.const_prefix_slice(page.bytes);
     let r = (range.start as usize)..(range.end as usize);
 
     match framed.residuals {
         ResidualLayout::Empty => Ok(0),
         ResidualLayout::Raw { payload } => decode_framed_raw_range(
             page.bytes,
-            num_rows,
+            framed,
             payload,
             row_lens,
-            framed.delta16_prefix_lens,
+            cp,
             r,
             output,
             row_offsets,
@@ -1189,7 +1279,8 @@ fn decode_framed_range(
             symbol_table,
             payload,
             row_lens,
-            framed.delta16_prefix_lens,
+            framed.delta16_prefix_lens(),
+            cp,
             r,
             output,
             row_offsets,
@@ -1201,18 +1292,23 @@ fn decode_framed_range(
             payload,
         } => decode_framed_radix_range(
             page,
-            num_rows,
+            framed,
             mode,
             meta,
             exceptions,
             payload,
             row_lens,
-            framed.delta16_prefix_lens,
+            cp,
             r,
             output,
             row_offsets,
         ),
     }
+}
+
+struct RangeOut<'a> {
+    output: &'a mut [u8],
+    row_offsets: &'a mut [u32],
 }
 
 #[expect(
@@ -1221,29 +1317,33 @@ fn decode_framed_range(
 )]
 fn decode_framed_raw_range(
     bytes: &[u8],
-    num_rows: u32,
+    framed: FramedLayout,
     payload: SectionSpan,
     row_lens: IndexedPackedU32<'_>,
-    aux: Option<SectionSpan>,
+    cp: &[u8],
     r: Range<usize>,
     output: &mut [u8],
     row_offsets: &mut [u32],
 ) -> Result<u32, FrseError> {
-    let raw = payload.slice(bytes);
-    if let Some(aux) = aux {
-        let plens = IndexedPackedU32::open_trusted(aux.slice(bytes), num_rows)?;
+    let raw_view = RawPayloadView::open_trusted(framed, bytes, payload)?;
+    if let Some(aux) = framed.delta16_prefix_lens() {
+        let plens = IndexedPackedU32::open_trusted(aux.slice(bytes), framed.header.num_rows)?;
         Ok(decode_delta16_raw_range(
-            raw,
+            raw_view,
             row_lens,
             plens,
+            cp,
             r,
-            output,
-            row_offsets,
+            RangeOut {
+                output,
+                row_offsets,
+            },
         ))
     } else {
         Ok(decode_direct_raw_range(
-            raw,
+            raw_view,
             row_lens,
+            cp,
             r,
             output,
             row_offsets,
@@ -1262,6 +1362,7 @@ fn decode_framed_symbol_range(
     payload: SectionSpan,
     row_lens: IndexedPackedU32<'_>,
     aux: Option<SectionSpan>,
+    cp: &[u8],
     r: Range<usize>,
     output: &mut [u8],
     row_offsets: &mut [u32],
@@ -1275,6 +1376,7 @@ fn decode_framed_symbol_range(
             sym_view,
             row_lens,
             plens,
+            cp,
             r,
             output,
             row_offsets,
@@ -1284,9 +1386,12 @@ fn decode_framed_symbol_range(
             tbl,
             sym_view,
             row_lens,
+            cp,
             r,
-            output,
-            row_offsets,
+            RangeOut {
+                output,
+                row_offsets,
+            },
         ))
     }
 }
@@ -1297,21 +1402,29 @@ fn decode_framed_symbol_range(
 )]
 fn decode_framed_radix_range(
     page: FrsePage<'_>,
-    num_rows: u32,
+    framed: FramedLayout,
     mode: ResidualMode,
     meta: SectionSpan,
     exceptions: Option<SectionSpan>,
     payload: SectionSpan,
     row_lens: IndexedPackedU32<'_>,
-    aux_span: Option<SectionSpan>,
+    cp: &[u8],
     range: Range<usize>,
     output: &mut [u8],
     row_offsets: &mut [u32],
 ) -> Result<u32, FrseError> {
+    let num_rows = framed.header.num_rows;
     let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
     let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-    let plens = match aux_span {
+    let plens = match framed.delta16_prefix_lens() {
         Some(span) => Some(IndexedPackedU32::open_trusted(
+            span.slice(page.bytes),
+            num_rows,
+        )?),
+        None => None,
+    };
+    let rmp = match framed.radix_multi_prefix() {
+        Some(span) => Some(RadixMultiPrefixView::open_trusted(
             span.slice(page.bytes),
             num_rows,
         )?),
@@ -1325,26 +1438,49 @@ fn decode_framed_radix_range(
             validity: page.page_validity(),
             row_count: num_rows as usize,
         };
+        let out = RangeOut {
+            output,
+            row_offsets,
+        };
         match plens {
-            None => decode_direct_radix_range(ctx, row_lens, range, output, row_offsets),
-            Some(plens) => {
-                decode_delta16_radix_range(ctx, row_lens, plens, range, output, row_offsets)
-            }
+            None => decode_direct_radix_range(ctx, row_lens, cp, rmp, range, out),
+            Some(plens) => decode_delta16_radix_range(ctx, row_lens, plens, cp, range, out),
         }
     })
 }
 
 fn decode_direct_raw_range(
-    raw: &[u8],
+    raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
     range: Range<usize>,
     output: &mut [u8],
     row_offsets: &mut [u32],
 ) -> u32 {
-    let raw_start = row_lens.offset_at(range.start) as usize;
-    let raw_end = row_lens.offset_at(range.end) as usize;
-    output[..raw_end - raw_start].copy_from_slice(&raw[raw_start..raw_end]);
-    let mut write_off = 0u32;
+    if cp.is_empty() {
+        let raw_start = row_lens.offset_at(range.start) as usize;
+        let raw_end = row_lens.offset_at(range.end) as usize;
+        output[..raw_end - raw_start].copy_from_slice(&raw_view.data[raw_start..raw_end]);
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        let mut row = range.start;
+        let mut len_buf = [0u32; PACKED_GROUP_SIZE];
+        while row < range.end {
+            let g = row >> 6;
+            let lane = row & 63;
+            let glen = row_lens.unpack_group(g, &mut len_buf);
+            let take = (glen - lane).min(range.end - row);
+            for &rlen in &len_buf[lane..lane + take] {
+                write_off += rlen;
+                out_row += 1;
+                row_offsets[out_row] = write_off;
+            }
+            row += take;
+        }
+        return write_off;
+    }
+    let cp_len: u32 = narrow(cp.len());
+    let mut write_off = 0usize;
     let mut out_row = 0usize;
     let mut row = range.start;
     let mut len_buf = [0u32; PACKED_GROUP_SIZE];
@@ -1352,29 +1488,48 @@ fn decode_direct_raw_range(
         let g = row >> 6;
         let lane = row & 63;
         let glen = row_lens.unpack_group(g, &mut len_buf);
+        let mut raw_pos = raw_view.group_offset(g, row_lens, None);
+        for &rl in &len_buf[..lane] {
+            raw_pos += RawPayloadView::row_res_len(rl, cp_len, 0);
+        }
         let take = (glen - lane).min(range.end - row);
-        for &rlen in &len_buf[lane..lane + take] {
-            write_off += rlen;
+        for &rlen_u32 in &len_buf[lane..lane + take] {
+            let rlen = rlen_u32 as usize;
+            if rlen > 0 {
+                output[write_off..write_off + cp.len()].copy_from_slice(cp);
+                let body_len = rlen - cp.len();
+                if body_len > 0 {
+                    output[write_off + cp.len()..write_off + rlen]
+                        .copy_from_slice(&raw_view.data[raw_pos..raw_pos + body_len]);
+                    raw_pos += body_len;
+                }
+                write_off += rlen;
+            }
             out_row += 1;
-            row_offsets[out_row] = write_off;
+            row_offsets[out_row] = narrow(write_off);
         }
         row += take;
     }
-    write_off
+    narrow(write_off)
 }
 
 fn decode_delta16_raw_range(
-    raw: &[u8],
+    raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
+    cp: &[u8],
     range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
+    out: RangeOut<'_>,
 ) -> u32 {
+    let RangeOut {
+        output,
+        row_offsets,
+    } = out;
+    let cp_len: u32 = narrow(cp.len());
     let mut write_off = 0usize;
     let mut out_row = 0usize;
     let mut row = range.start;
-    let mut prev_out_start: Option<usize> = None;
+    let mut prev_body_start: Option<usize> = None;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
@@ -1384,45 +1539,27 @@ fn decode_delta16_raw_range(
         let lane = row & 63;
         let glen = row_lens.unpack_group(g, &mut rlen_buf);
         let _ = plens.unpack_group(g, &mut plen_buf);
-        raw_offs[0] = (row_lens.group_cum(g) - plens.group_cum(g)) as usize;
+        raw_offs[0] = raw_view.group_offset(g, row_lens, Some(plens));
         for i in 0..glen {
-            raw_offs[i + 1] = raw_offs[i] + (rlen_buf[i] - plen_buf[i]) as usize;
+            raw_offs[i + 1] =
+                raw_offs[i] + RawPayloadView::row_res_len(rlen_buf[i], cp_len, plen_buf[i]);
         }
         let take = (glen - lane).min(range.end - row);
-        for offset in 0..take {
-            let idx = lane + offset;
+        for idx in lane..lane + take {
             if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
-                prev_out_start = None;
+                prev_body_start = None;
             }
-            let rlen = rlen_buf[idx] as usize;
-            if rlen == 0 {
-                out_row += 1;
-                row_offsets[out_row] = narrow(write_off);
-                continue;
-            }
-            let plen = plen_buf[idx] as usize;
-            let res_len = rlen - plen;
-            let row_start = write_off;
-            if plen > 0 {
-                if let Some(pstart) = prev_out_start {
-                    output.copy_within(pstart..pstart + plen, row_start);
-                } else {
-                    delta16_fill_prefix_raw(
-                        raw,
-                        &rlen_buf,
-                        &plen_buf,
-                        &raw_offs,
-                        idx,
-                        &mut output[row_start..row_start + plen],
-                    );
-                }
-            }
-            if res_len > 0 {
-                output[row_start + plen..row_start + rlen]
-                    .copy_from_slice(&raw[raw_offs[idx]..raw_offs[idx + 1]]);
-            }
-            prev_out_start = Some(row_start);
-            write_off = row_start + rlen;
+            write_off = decode_delta16_raw_lane(
+                raw_view.data,
+                cp,
+                &rlen_buf,
+                &plen_buf,
+                &raw_offs,
+                idx,
+                &mut prev_body_start,
+                write_off,
+                output,
+            );
             out_row += 1;
             row_offsets[out_row] = narrow(write_off);
         }
@@ -1431,14 +1568,70 @@ fn decode_delta16_raw_range(
     narrow(write_off)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16+Raw single-lane decoder"
+)]
+#[inline]
+fn decode_delta16_raw_lane(
+    raw: &[u8],
+    cp: &[u8],
+    rlen_buf: &[u32; PACKED_GROUP_SIZE],
+    plen_buf: &[u32; PACKED_GROUP_SIZE],
+    raw_offs: &[usize; PACKED_GROUP_SIZE + 1],
+    idx: usize,
+    prev_body_start: &mut Option<usize>,
+    write_off: usize,
+    output: &mut [u8],
+) -> usize {
+    let rlen = rlen_buf[idx] as usize;
+    if rlen == 0 {
+        return write_off;
+    }
+    let row_start = write_off;
+    if !cp.is_empty() {
+        output[row_start..row_start + cp.len()].copy_from_slice(cp);
+    }
+    let body_start = row_start + cp.len();
+    let body_len = rlen - cp.len();
+    if body_len > 0 {
+        let plen = plen_buf[idx] as usize;
+        if plen > 0 {
+            if let Some(pstart) = *prev_body_start {
+                output.copy_within(pstart..pstart + plen, body_start);
+            } else {
+                delta16_fill_prefix_raw(
+                    raw,
+                    narrow(cp.len()),
+                    rlen_buf,
+                    plen_buf,
+                    raw_offs,
+                    idx,
+                    &mut output[body_start..body_start + plen],
+                );
+            }
+        }
+        if body_len > plen {
+            output[body_start + plen..row_start + rlen]
+                .copy_from_slice(&raw[raw_offs[idx]..raw_offs[idx + 1]]);
+        }
+        *prev_body_start = Some(body_start);
+    }
+    row_start + rlen
+}
+
 fn decode_direct_symbol_range(
     symbol_table_section: &[u8],
     sym_view: SymbolPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
     range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
+    out: RangeOut<'_>,
 ) -> u32 {
+    let RangeOut {
+        output,
+        row_offsets,
+    } = out;
     let mut write_off = 0u32;
     let mut out_row = 0usize;
     let mut row = range.start;
@@ -1459,45 +1652,122 @@ fn decode_direct_symbol_range(
     if total_out == 0 {
         return 0;
     }
-    let row_count = range.end - range.start;
-    let tok_start = sym_view.tok_counts.offset_at(range.start) as usize;
-    let tok_end = sym_view.tok_counts.offset_at(range.end) as usize;
     with_page_symbol_table(symbol_table_section, |table| {
         dispatch!(Level::new(), simd => {
-            if row_count >= 16 && total_out >= 512 {
-                let q1 = row_count / 4;
-                let q2 = row_count / 2;
-                let q3 = (row_count * 3) / 4;
-                let o1 = row_offsets[q1] as usize;
-                let o2 = row_offsets[q2] as usize;
-                let o3 = row_offsets[q3] as usize;
-                let t1 = sym_view.tok_counts.offset_at(range.start + q1) as usize;
-                let t2 = sym_view.tok_counts.offset_at(range.start + q2) as usize;
-                let t3 = sym_view.tok_counts.offset_at(range.start + q3) as usize;
-                let (first_half, second_half) = output[..total_out].split_at_mut(o2);
-                let (out0, out1) = first_half.split_at_mut(o1);
-                let (out2, out3) = second_half.split_at_mut(o3 - o2);
-                table.decode_four_quarter(
+            if cp.is_empty() && !table.has_long_prefixes() {
+                decode_direct_symbol_plain(
                     simd,
-                    sym_view.stream,
-                    [
-                        (tok_start..t1, out0),
-                        (t1..t2, out1),
-                        (t2..t3, out2),
-                        (t3..tok_end, out3),
-                    ],
+                    table,
+                    sym_view,
+                    range,
+                    &mut output[..total_out],
+                    row_offsets,
                 );
             } else {
-                table.decode_tokens_simd(
+                decode_direct_symbol_prefixed(
                     simd,
-                    sym_view.stream,
-                    tok_start..tok_end,
-                    &mut output[..total_out],
+                    table,
+                    sym_view,
+                    cp,
+                    range,
+                    RangeOut {
+                        output,
+                        row_offsets,
+                    },
                 );
             }
         });
     });
     write_off
+}
+
+#[inline]
+fn decode_direct_symbol_plain<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    range: Range<usize>,
+    output: &mut [u8],
+    row_offsets: &[u32],
+) {
+    let row_count = range.end - range.start;
+    let tok_start = sym_view.tok_counts.offset_at(range.start) as usize;
+    let tok_end = sym_view.tok_counts.offset_at(range.end) as usize;
+    if row_count >= 16 && output.len() >= 512 {
+        let q1 = row_count / 4;
+        let q2 = row_count / 2;
+        let q3 = (row_count * 3) / 4;
+        let o1 = row_offsets[q1] as usize;
+        let o2 = row_offsets[q2] as usize;
+        let o3 = row_offsets[q3] as usize;
+        let t1 = sym_view.tok_counts.offset_at(range.start + q1) as usize;
+        let t2 = sym_view.tok_counts.offset_at(range.start + q2) as usize;
+        let t3 = sym_view.tok_counts.offset_at(range.start + q3) as usize;
+        let (first_half, second_half) = output.split_at_mut(o2);
+        let (out0, out1) = first_half.split_at_mut(o1);
+        let (out2, out3) = second_half.split_at_mut(o3 - o2);
+        table.decode_four_quarter(
+            simd,
+            sym_view.stream,
+            [
+                (tok_start..t1, out0),
+                (t1..t2, out1),
+                (t2..t3, out2),
+                (t3..tok_end, out3),
+            ],
+        );
+    } else {
+        table.decode_tokens_simd(simd, sym_view.stream, tok_start..tok_end, output);
+    }
+}
+
+#[inline]
+fn decode_direct_symbol_prefixed<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) {
+    let RangeOut {
+        output,
+        row_offsets,
+    } = out;
+    let mut cur_row = range.start;
+    let mut out_idx = 0usize;
+    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+    while cur_row < range.end {
+        let g = cur_row >> 6;
+        let lane = cur_row & 63;
+        let glen = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
+        let mut tok_pos = sym_view.tok_counts.group_cum(g) as usize;
+        for &tc in &tcnt_buf[..lane] {
+            tok_pos += tc as usize;
+        }
+        let take = (glen - lane).min(range.end - cur_row);
+        for &tc in &tcnt_buf[lane..lane + take] {
+            let row_start = row_offsets[out_idx] as usize;
+            let row_end = row_offsets[out_idx + 1] as usize;
+            let tok_end = tok_pos + tc as usize;
+            if row_end > row_start {
+                if !cp.is_empty() {
+                    output[row_start..row_start + cp.len()].copy_from_slice(cp);
+                }
+                if row_end > row_start + cp.len() {
+                    table.decode_row_tokens_simd(
+                        simd,
+                        sym_view.stream,
+                        tok_pos..tok_end,
+                        &mut output[row_start + cp.len()..row_end],
+                    );
+                }
+            }
+            tok_pos = tok_end;
+            out_idx += 1;
+        }
+        cur_row += take;
+    }
 }
 
 #[expect(
@@ -1509,6 +1779,7 @@ fn decode_delta16_symbol_range(
     sym_view: SymbolPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
+    cp: &[u8],
     range: Range<usize>,
     output: &mut [u8],
     row_offsets: &mut [u32],
@@ -1537,10 +1808,12 @@ fn decode_delta16_symbol_range(
 
                 if lane == 0
                     && take == PACKED_GROUP_SIZE
+                    && !table.has_long_prefixes()
                     && decode_delta16_symbol_4q(
                         simd,
                         table,
                         sym_view.stream,
+                        cp,
                         &rlen_buf,
                         &plen_buf,
                         &tok_offs,
@@ -1557,6 +1830,7 @@ fn decode_delta16_symbol_range(
                     simd,
                     table,
                     sym_view.stream,
+                    cp,
                     &rlen_buf,
                     &plen_buf,
                     &tok_offs,
@@ -1587,6 +1861,7 @@ fn decode_delta16_symbol_4q<S: Simd>(
     simd: S,
     table: &SymbolTable,
     stream: &[u8],
+    cp: &[u8],
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     plen_buf: &[u32; PACKED_GROUP_SIZE],
     tok_offs: &[usize; PACKED_GROUP_SIZE + 1],
@@ -1595,11 +1870,12 @@ fn decode_delta16_symbol_4q<S: Simd>(
     row_offsets: &mut [u32],
     cursor: &mut Delta16DecodeCursor,
 ) -> bool {
+    let cp_len: u32 = narrow(cp.len());
     let q_bytes = [
-        quarter_suffix_bytes(rlen_buf, plen_buf, 0),
-        quarter_suffix_bytes(rlen_buf, plen_buf, 16),
-        quarter_suffix_bytes(rlen_buf, plen_buf, 32),
-        quarter_suffix_bytes(rlen_buf, plen_buf, 48),
+        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 0),
+        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 16),
+        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 32),
+        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 48),
     ];
     let total_suf = q_bytes[0] + q_bytes[1] + q_bytes[2] + q_bytes[3];
     if total_suf < DELTA16_SYMBOL_4Q_BYTES_MIN {
@@ -1622,10 +1898,10 @@ fn decode_delta16_symbol_4q<S: Simd>(
     let mut suf_pos = 0usize;
     let mut write_off = u64_to_usize(cursor.write_off);
     let mut out_row = u64_to_usize(cursor.out_row);
-    let mut prev_out_start = cursor.prev_out_start.map(u64_to_usize);
+    let mut prev_body_start = cursor.prev_out_start.map(u64_to_usize);
     for idx in 0..PACKED_GROUP_SIZE {
         if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
-            prev_out_start = None;
+            prev_body_start = None;
         }
         let rlen = rlen_buf[idx] as usize;
         if rlen == 0 {
@@ -1633,26 +1909,34 @@ fn decode_delta16_symbol_4q<S: Simd>(
             row_offsets[out_row] = narrow(write_off);
             continue;
         }
-        let plen = plen_buf[idx] as usize;
-        let res_len = rlen - plen;
         let row_start = write_off;
-        if plen > 0 {
-            let pstart = prev_out_start.expect("aligned Delta16 group chains off previous row");
-            output.copy_within(pstart..pstart + plen, row_start);
+        if !cp.is_empty() {
+            output[row_start..row_start + cp.len()].copy_from_slice(cp);
         }
-        if res_len > 0 {
-            output[row_start + plen..row_start + rlen]
-                .copy_from_slice(&suf_scratch[suf_pos..suf_pos + res_len]);
-            suf_pos += res_len;
+        let body_start = row_start + cp.len();
+        let body_len = rlen - cp.len();
+        if body_len > 0 {
+            let plen = plen_buf[idx] as usize;
+            let res_len = body_len - plen;
+            if plen > 0 {
+                let pstart =
+                    prev_body_start.expect("aligned Delta16 group chains off previous row");
+                output.copy_within(pstart..pstart + plen, body_start);
+            }
+            if res_len > 0 {
+                output[body_start + plen..row_start + rlen]
+                    .copy_from_slice(&suf_scratch[suf_pos..suf_pos + res_len]);
+                suf_pos += res_len;
+            }
+            prev_body_start = Some(body_start);
         }
-        prev_out_start = Some(row_start);
         write_off = row_start + rlen;
         out_row += 1;
         row_offsets[out_row] = narrow(write_off);
     }
     cursor.write_off = write_off as u64;
     cursor.out_row = out_row as u64;
-    cursor.prev_out_start = prev_out_start.map(|v| v as u64);
+    cursor.prev_out_start = prev_body_start.map(|v| v as u64);
     true
 }
 
@@ -1664,6 +1948,7 @@ fn decode_delta16_symbol_lanes<S: Simd>(
     simd: S,
     table: &SymbolTable,
     stream: &[u8],
+    cp: &[u8],
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     plen_buf: &[u32; PACKED_GROUP_SIZE],
     tok_offs: &[usize; PACKED_GROUP_SIZE + 1],
@@ -1672,12 +1957,13 @@ fn decode_delta16_symbol_lanes<S: Simd>(
     row_offsets: &mut [u32],
     cursor: &mut Delta16DecodeCursor,
 ) {
+    let cp_len: u32 = narrow(cp.len());
     let mut write_off = u64_to_usize(cursor.write_off);
     let mut out_row = u64_to_usize(cursor.out_row);
-    let mut prev_out_start = cursor.prev_out_start.map(u64_to_usize);
+    let mut prev_body_start = cursor.prev_out_start.map(u64_to_usize);
     for idx in lanes {
         if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
-            prev_out_start = None;
+            prev_body_start = None;
         }
         let rlen = rlen_buf[idx] as usize;
         if rlen == 0 {
@@ -1685,51 +1971,60 @@ fn decode_delta16_symbol_lanes<S: Simd>(
             row_offsets[out_row] = narrow(write_off);
             continue;
         }
-        let plen = plen_buf[idx] as usize;
-        let res_len = rlen - plen;
         let row_start = write_off;
-        if plen > 0 {
-            if let Some(pstart) = prev_out_start {
-                output.copy_within(pstart..pstart + plen, row_start);
-            } else {
-                delta16_fill_prefix_symbol(
-                    table,
+        if !cp.is_empty() {
+            output[row_start..row_start + cp.len()].copy_from_slice(cp);
+        }
+        let body_start = row_start + cp.len();
+        let body_len = rlen - cp.len();
+        if body_len > 0 {
+            let plen = plen_buf[idx] as usize;
+            let res_len = body_len - plen;
+            if plen > 0 {
+                if let Some(pstart) = prev_body_start {
+                    output.copy_within(pstart..pstart + plen, body_start);
+                } else {
+                    delta16_fill_prefix_symbol(
+                        table,
+                        stream,
+                        cp_len,
+                        rlen_buf,
+                        plen_buf,
+                        tok_offs,
+                        idx,
+                        &mut output[body_start..body_start + plen],
+                    );
+                }
+            }
+            if res_len > 0 {
+                table.decode_row_tokens_simd(
+                    simd,
                     stream,
-                    rlen_buf,
-                    plen_buf,
-                    tok_offs,
-                    idx,
-                    &mut output[row_start..row_start + plen],
+                    tok_offs[idx]..tok_offs[idx + 1],
+                    &mut output[body_start + plen..row_start + rlen],
                 );
             }
+            prev_body_start = Some(body_start);
         }
-        if res_len > 0 {
-            table.decode_tokens_simd(
-                simd,
-                stream,
-                tok_offs[idx]..tok_offs[idx + 1],
-                &mut output[row_start + plen..],
-            );
-        }
-        prev_out_start = Some(row_start);
         write_off = row_start + rlen;
         out_row += 1;
         row_offsets[out_row] = narrow(write_off);
     }
     cursor.write_off = write_off as u64;
     cursor.out_row = out_row as u64;
-    cursor.prev_out_start = prev_out_start.map(|v| v as u64);
+    cursor.prev_out_start = prev_body_start.map(|v| v as u64);
 }
 
 #[inline(always)]
 fn quarter_suffix_bytes(
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     plen_buf: &[u32; PACKED_GROUP_SIZE],
+    cp_len: u32,
     start: usize,
 ) -> usize {
     let mut sum = 0usize;
     for i in start..start + DELTA16_GROUP_SIZE {
-        sum += (rlen_buf[i] - plen_buf[i]) as usize;
+        sum += RawPayloadView::row_res_len(rlen_buf[i], cp_len, plen_buf[i]);
     }
     sum
 }
@@ -1737,38 +2032,62 @@ fn quarter_suffix_bytes(
 fn decode_direct_radix_range(
     ctx: RadixGroupCtx<'_>,
     row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    rmp: Option<RadixMultiPrefixView<'_>>,
     range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
+    out: RangeOut<'_>,
 ) -> u32 {
+    let RangeOut {
+        output,
+        row_offsets,
+    } = out;
+    let cp_len: u32 = narrow(cp.len());
     dispatch!(Level::new(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
         let mut write_off = 0usize;
         let mut out_row = 0usize;
         let mut row = range.start;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
 
         while row < range.end {
             let g = row >> 6;
             let lane = row & 63;
             let glen = row_lens.unpack_group(g, &mut rlen_buf);
-            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+            if let Some(rmp_view) = rmp {
+                let _ = rmp_view.unpack_ids_group(g, &mut id_buf);
+                super::fill_rmp_res_lens(rmp_view, &rlen_buf[..glen], &id_buf, &mut res_lens);
+            } else {
+                super::fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
+            }
+            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
             let take = (glen - lane).min(range.end - row);
             for offset in 0..take {
                 let row_id = row + offset;
                 let idx = lane + offset;
                 let rlen = rlen_buf[idx] as usize;
                 if rlen > 0 {
-                    decode_radix_row_dispatch(
-                        simd,
-                        ctx,
-                        &regs,
-                        row_id,
-                        spans[idx],
-                        rlen,
-                        &mut output[write_off..],
-                    );
+                    let pref = match rmp {
+                        Some(rmp_view) => rmp_view.prefix(id_buf[idx] as usize),
+                        None => cp,
+                    };
+                    if !pref.is_empty() {
+                        output[write_off..write_off + pref.len()].copy_from_slice(pref);
+                    }
+                    let res_len = res_lens[idx] as usize;
+                    if res_len > 0 {
+                        decode_radix_row_dispatch(
+                            simd,
+                            ctx,
+                            &regs,
+                            row_id,
+                            spans[idx],
+                            res_len,
+                            &mut output[write_off + pref.len()..],
+                        );
+                    }
                     write_off += rlen;
                 }
                 out_row += 1;
@@ -1784,16 +2103,21 @@ fn decode_delta16_radix_range(
     ctx: RadixGroupCtx<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
+    cp: &[u8],
     range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
+    out: RangeOut<'_>,
 ) -> u32 {
+    let RangeOut {
+        output,
+        row_offsets,
+    } = out;
+    let cp_len: u32 = narrow(cp.len());
     dispatch!(Level::new(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
         let mut write_off = 0usize;
         let mut out_row = 0usize;
         let mut row = range.start;
-        let mut prev_out_start: Option<usize> = None;
+        let mut prev_body_start: Option<usize> = None;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
@@ -1805,53 +2129,34 @@ fn decode_delta16_radix_range(
             let glen = row_lens.unpack_group(g, &mut rlen_buf);
             let _ = plens.unpack_group(g, &mut plen_buf);
             for i in 0..glen {
-                res_lens[i] = rlen_buf[i] - plen_buf[i];
+                res_lens[i] = narrow(RawPayloadView::row_res_len(
+                    rlen_buf[i],
+                    cp_len,
+                    plen_buf[i],
+                ));
             }
             compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
             let base = g * PACKED_GROUP_SIZE;
             let take = (glen - lane).min(range.end - row);
-            for offset in 0..take {
-                let idx = lane + offset;
+            for idx in lane..lane + take {
                 if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
-                    prev_out_start = None;
+                    prev_body_start = None;
                 }
-                let rlen = rlen_buf[idx] as usize;
-                if rlen == 0 {
-                    out_row += 1;
-                    row_offsets[out_row] = narrow(write_off);
-                    continue;
-                }
-                let plen = plen_buf[idx] as usize;
-                let res_len = res_lens[idx] as usize;
-                let row_start = write_off;
-                if plen > 0 {
-                    if let Some(pstart) = prev_out_start {
-                        output.copy_within(pstart..pstart + plen, row_start);
-                    } else {
-                        delta16_fill_prefix_radix(
-                            ctx,
-                            base,
-                            &rlen_buf,
-                            &plen_buf,
-                            &spans,
-                            idx,
-                            &mut output[row_start..row_start + plen],
-                        );
-                    }
-                }
-                if res_len > 0 {
-                    decode_radix_row_dispatch(
-                        simd,
-                        ctx,
-                        &regs,
-                        base + idx,
-                        spans[idx],
-                        res_len,
-                        &mut output[row_start + plen..],
-                    );
-                }
-                prev_out_start = Some(row_start);
-                write_off = row_start + rlen;
+                write_off = decode_delta16_radix_lane(
+                    simd,
+                    ctx,
+                    &regs,
+                    base,
+                    idx,
+                    cp,
+                    &rlen_buf,
+                    &plen_buf,
+                    &res_lens,
+                    &spans,
+                    &mut prev_body_start,
+                    write_off,
+                    output,
+                );
                 out_row += 1;
                 row_offsets[out_row] = narrow(write_off);
             }
@@ -1859,6 +2164,71 @@ fn decode_delta16_radix_range(
         }
         narrow(write_off)
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16+Radix single-lane SIMD helper"
+)]
+#[inline]
+fn decode_delta16_radix_lane<S: Simd>(
+    simd: S,
+    ctx: RadixGroupCtx<'_>,
+    regs: &RadixRegs<S>,
+    base: usize,
+    idx: usize,
+    cp: &[u8],
+    rlen_buf: &[u32; PACKED_GROUP_SIZE],
+    plen_buf: &[u32; PACKED_GROUP_SIZE],
+    res_lens: &[u32; PACKED_GROUP_SIZE],
+    spans: &[(usize, usize); PACKED_GROUP_SIZE],
+    prev_body_start: &mut Option<usize>,
+    write_off: usize,
+    output: &mut [u8],
+) -> usize {
+    let rlen = rlen_buf[idx] as usize;
+    if rlen == 0 {
+        return write_off;
+    }
+    let row_start = write_off;
+    if !cp.is_empty() {
+        output[row_start..row_start + cp.len()].copy_from_slice(cp);
+    }
+    let body_start = row_start + cp.len();
+    let body_len = rlen - cp.len();
+    if body_len > 0 {
+        let plen = plen_buf[idx] as usize;
+        let res_len = res_lens[idx] as usize;
+        if plen > 0 {
+            if let Some(pstart) = *prev_body_start {
+                output.copy_within(pstart..pstart + plen, body_start);
+            } else {
+                delta16_fill_prefix_radix(
+                    ctx,
+                    base,
+                    narrow(cp.len()),
+                    rlen_buf,
+                    plen_buf,
+                    spans,
+                    idx,
+                    &mut output[body_start..body_start + plen],
+                );
+            }
+        }
+        if res_len > 0 {
+            decode_radix_row_dispatch(
+                simd,
+                ctx,
+                regs,
+                base + idx,
+                spans[idx],
+                res_len,
+                &mut output[body_start + plen..],
+            );
+        }
+        *prev_body_start = Some(body_start);
+    }
+    row_start + rlen
 }
 
 enum RadixRegs<S: Simd> {
@@ -2154,7 +2524,8 @@ fn decode_indices_framed(
 ) -> Result<(), FrseError> {
     let num_rows = framed.header.num_rows;
     let lens = IndexedPackedU32::open_trusted(framed.row_lens.slice(bytes), num_rows)?;
-    let plens = match framed.delta16_prefix_lens {
+    let cp = framed.const_prefix_slice(bytes);
+    let plens = match framed.delta16_prefix_lens() {
         Some(span) => Some(IndexedPackedU32::open_trusted(span.slice(bytes), num_rows)?),
         None => None,
     };
@@ -2163,15 +2534,19 @@ fn decode_indices_framed(
             row_offsets.resize(row_ids.len() + 1, 0);
             Ok(())
         }
-        ResidualLayout::Raw { payload } => decode_indices_raw(
-            validity,
-            lens,
-            plens,
-            payload.slice(bytes),
-            row_ids,
-            output,
-            row_offsets,
-        ),
+        ResidualLayout::Raw { payload } => {
+            let raw_view = RawPayloadView::open_trusted(framed, bytes, payload)?;
+            decode_indices_raw(
+                validity,
+                lens,
+                plens,
+                cp,
+                raw_view,
+                row_ids,
+                output,
+                row_offsets,
+            )
+        }
         ResidualLayout::Symbol {
             symbol_table,
             payload,
@@ -2182,6 +2557,7 @@ fn decode_indices_framed(
                     validity,
                     lens,
                     plens,
+                    cp,
                     sym_view,
                     table,
                     row_ids,
@@ -2190,32 +2566,72 @@ fn decode_indices_framed(
                 )
             })
         }
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => {
-            let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(bytes))?;
-            let radix_view = RadixPayloadView::open_trusted(payload.slice(bytes), num_rows)?;
-            with_page_radix_exceptions(exceptions, bytes, num_rows as usize, |exc| {
-                decode_indices_radix(
-                    RadixGroupCtx {
-                        radix_view,
-                        meta: &parsed_meta,
-                        exceptions: exc,
-                        validity,
-                        row_count: num_rows as usize,
-                    },
-                    lens,
-                    plens,
-                    row_ids,
-                    output,
-                    row_offsets,
-                )
-            })?
-        }
+        ResidualLayout::Radix { .. } => decode_indices_radix_layout(
+            bytes,
+            validity,
+            framed,
+            lens,
+            plens,
+            cp,
+            row_ids,
+            output,
+            row_offsets,
+        ),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Framed Radix gather dispatcher"
+)]
+fn decode_indices_radix_layout(
+    bytes: &[u8],
+    validity: PageValidity<'_>,
+    framed: FramedLayout,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    cp: &[u8],
+    row_ids: &[u32],
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+) -> Result<(), FrseError> {
+    let ResidualLayout::Radix {
+        mode,
+        meta,
+        exceptions,
+        payload,
+    } = framed.residuals
+    else {
+        unreachable!("decode_indices_radix_layout called on non-Radix layout");
+    };
+    let num_rows = framed.header.num_rows;
+    let rmp = match framed.radix_multi_prefix() {
+        Some(span) => Some(RadixMultiPrefixView::open_trusted(
+            span.slice(bytes),
+            num_rows,
+        )?),
+        None => None,
+    };
+    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(bytes))?;
+    let radix_view = RadixPayloadView::open_trusted(payload.slice(bytes), num_rows)?;
+    with_page_radix_exceptions(exceptions, bytes, num_rows as usize, |exc| {
+        decode_indices_radix(
+            RadixGroupCtx {
+                radix_view,
+                meta: &parsed_meta,
+                exceptions: exc,
+                validity,
+                row_count: num_rows as usize,
+            },
+            lens,
+            plens,
+            cp,
+            rmp,
+            row_ids,
+            output,
+            row_offsets,
+        )
+    })?
 }
 
 #[expect(
@@ -2226,11 +2642,13 @@ fn decode_indices_raw(
     validity: PageValidity<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
-    raw: &[u8],
+    cp: &[u8],
+    raw_view: RawPayloadView<'_>,
     row_ids: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
+    let cp_len: u32 = narrow(cp.len());
     let mut cached_group = usize::MAX;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
@@ -2246,16 +2664,13 @@ fn decode_indices_raw(
             let glen = lens.unpack_group(g, &mut rlen_buf);
             if let Some(p) = plens {
                 let _ = p.unpack_group(g, &mut plen_buf);
-                raw_offs[0] = (lens.group_cum(g) - p.group_cum(g)) as usize;
-                for i in 0..glen {
-                    raw_offs[i + 1] = raw_offs[i] + (rlen_buf[i] - plen_buf[i]) as usize;
-                }
             } else {
                 plen_buf[..glen].fill(0);
-                raw_offs[0] = lens.group_cum(g) as usize;
-                for i in 0..glen {
-                    raw_offs[i + 1] = raw_offs[i] + rlen_buf[i] as usize;
-                }
+            }
+            raw_offs[0] = raw_view.group_offset(g, lens, plens);
+            for i in 0..glen {
+                raw_offs[i + 1] =
+                    raw_offs[i] + RawPayloadView::row_res_len(rlen_buf[i], cp_len, plen_buf[i]);
             }
             cached_group = g;
         }
@@ -2266,19 +2681,25 @@ fn decode_indices_raw(
         if rlen > 0 {
             let base = output.len();
             output.resize(base + rlen, 0);
+            if !cp.is_empty() {
+                output[base..base + cp.len()].copy_from_slice(cp);
+            }
+            let body_base = base + cp.len();
+            let body_len = rlen - cp.len();
             if plen > 0 {
                 delta16_fill_prefix_raw(
-                    raw,
+                    raw_view.data,
+                    cp_len,
                     &rlen_buf,
                     &plen_buf,
                     &raw_offs,
                     lane,
-                    &mut output[base..base + plen],
+                    &mut output[body_base..body_base + plen],
                 );
             }
-            if rlen > plen {
-                output[base + plen..base + rlen]
-                    .copy_from_slice(&raw[raw_offs[lane]..raw_offs[lane + 1]]);
+            if body_len > plen {
+                output[body_base + plen..base + rlen]
+                    .copy_from_slice(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]]);
             }
         }
         row_offsets.push(next);
@@ -2322,6 +2743,7 @@ fn decode_indices_symbol(
     validity: PageValidity<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
+    cp: &[u8],
     sym_view: SymbolPayloadView<'_>,
     table: &SymbolTable,
     row_ids: &[u32],
@@ -2336,6 +2758,7 @@ fn decode_indices_symbol(
     }
     output.resize(base_len + total_bytes, 0);
 
+    let cp_len: u32 = narrow(cp.len());
     let mut cached_group = usize::MAX;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
@@ -2364,40 +2787,93 @@ fn decode_indices_symbol(
             cached_group = g;
         }
         let lane = row_idx & 63;
+        if !cp.is_empty() {
+            output[start..start + cp.len()].copy_from_slice(cp);
+        }
+        let body_start = start + cp.len();
         let plen = plen_buf[lane] as usize;
         if plen > 0 {
             delta16_fill_prefix_symbol(
                 table,
                 sym_view.stream,
+                cp_len,
                 &rlen_buf,
                 &plen_buf,
                 &tok_offs,
                 lane,
-                &mut output[start..start + plen],
+                &mut output[body_start..body_start + plen],
             );
         }
-        if end - start > plen {
+        if end - body_start > plen {
             let _ = table.decode_random_access_tokens::<true>(
                 sym_view.stream,
                 tok_offs[lane]..tok_offs[lane + 1],
-                &mut output[start + plen..end],
+                &mut output[body_start + plen..end],
             );
         }
     }
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Radix gather group unpacker"
+)]
+#[inline]
+fn unpack_radix_gather_group(
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    cp_len: u32,
+    rmp: Option<RadixMultiPrefixView<'_>>,
+    g: usize,
+    rlen_buf: &mut [u32; PACKED_GROUP_SIZE],
+    plen_buf: &mut [u32; PACKED_GROUP_SIZE],
+    id_buf: &mut [u32; PACKED_GROUP_SIZE],
+    res_lens: &mut [u32; PACKED_GROUP_SIZE],
+    spans: &mut [(usize, usize); PACKED_GROUP_SIZE],
+) {
+    let glen = lens.unpack_group(g, rlen_buf);
+    if let Some(rmp_view) = rmp {
+        let _ = rmp_view.unpack_ids_group(g, id_buf);
+        plen_buf[..glen].fill(0);
+        super::fill_rmp_res_lens(rmp_view, &rlen_buf[..glen], id_buf, res_lens);
+    } else {
+        if let Some(p) = plens {
+            let _ = p.unpack_group(g, plen_buf);
+        } else {
+            plen_buf[..glen].fill(0);
+        }
+        for i in 0..glen {
+            res_lens[i] = narrow(RawPayloadView::row_res_len(
+                rlen_buf[i],
+                cp_len,
+                plen_buf[i],
+            ));
+        }
+    }
+    compute_radix_group_spans(ctx, g, res_lens, spans);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal hoisted Radix gather decoder"
+)]
 fn decode_indices_radix(
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
+    cp: &[u8],
+    rmp: Option<RadixMultiPrefixView<'_>>,
     row_ids: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
+    let cp_len: u32 = narrow(cp.len());
     let mut cached_group = usize::MAX;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut id_buf = [0u32; PACKED_GROUP_SIZE];
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
     for &id in row_ids {
@@ -2408,16 +2884,19 @@ fn decode_indices_radix(
         }
         let g = row_idx >> 6;
         if g != cached_group {
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            if let Some(p) = plens {
-                let _ = p.unpack_group(g, &mut plen_buf);
-            } else {
-                plen_buf[..glen].fill(0);
-            }
-            for i in 0..glen {
-                res_lens[i] = rlen_buf[i] - plen_buf[i];
-            }
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+            unpack_radix_gather_group(
+                ctx,
+                lens,
+                plens,
+                cp_len,
+                rmp,
+                g,
+                &mut rlen_buf,
+                &mut plen_buf,
+                &mut id_buf,
+                &mut res_lens,
+                &mut spans,
+            );
             cached_group = g;
         }
         let lane = row_idx & 63;
@@ -2427,23 +2906,33 @@ fn decode_indices_radix(
         if rlen > 0 {
             let base = output.len();
             output.resize(base + rlen, 0);
+            let pref = match rmp {
+                Some(rmp_view) => rmp_view.prefix(id_buf[lane] as usize),
+                None => cp,
+            };
+            if !pref.is_empty() {
+                output[base..base + pref.len()].copy_from_slice(pref);
+            }
+            let body_base = base + pref.len();
+            let body_len = rlen - pref.len();
             if plen > 0 {
                 delta16_fill_prefix_radix(
                     ctx,
                     g * PACKED_GROUP_SIZE,
+                    cp_len,
                     &rlen_buf,
                     &plen_buf,
                     &spans,
                     lane,
-                    &mut output[base..base + plen],
+                    &mut output[body_base..body_base + plen],
                 );
             }
-            if rlen > plen {
+            if body_len > plen {
                 decode_radix_row_prefix(
                     ctx,
                     row_idx,
                     spans[lane],
-                    &mut output[base + plen..base + rlen],
+                    &mut output[body_base + plen..base + rlen],
                 );
             }
         }

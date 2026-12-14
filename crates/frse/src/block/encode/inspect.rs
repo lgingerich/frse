@@ -7,8 +7,11 @@ use std::hash::{Hash, Hasher};
 use super::anchor::for_each_delta16_group_row;
 use crate::block::DELTA16_GROUP_SIZE;
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
-use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample};
+use crate::codecs::radix::{
+    PFOR_ROWS_DIVISOR, RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry,
+};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{f64_to_usize, narrow};
@@ -88,9 +91,33 @@ pub(in crate::block) struct AnchorSample<'a> {
     /// Exact `Delta16` telemetry over all aligned 16-row groups in the sample.
     pub(super) delta16_stripped_bytes: u32,
     pub(super) delta16_prefix_len_max: u32,
+    /// Candidate constant prefix (exact LCP across all non-empty valid sampled rows).
+    pub(in crate::block) sample_const_prefix: &'a [u8],
+    /// Number of non-empty valid rows seen in the sample.
+    pub(in crate::block) sampled_nonempty_count: u32,
 }
 
 impl AnchorSample<'_> {
+    /// Distinct bytes across the last 8 bytes of non-empty sampled rows (prefix-invariant radix
+    /// prefilter).
+    #[inline]
+    #[must_use]
+    pub(in crate::block) fn tail_distinct_bytes(&self) -> u32 {
+        self.radix.tail_distinct_bytes()
+    }
+
+    /// True iff `tail_distinct_bytes()` admits a 4-bit or 6-bit Radix encoding (including PFOR
+    /// exceptions when `valid_count >= PFOR_ROWS_DIVISOR`).
+    #[inline]
+    #[must_use]
+    pub(in crate::block) fn tail_admits_radix(&self) -> bool {
+        let cap = if self.valid_count() < PFOR_ROWS_DIVISOR {
+            64
+        } else {
+            RADIX64_DISTINCT_BYTES_MAX
+        };
+        self.tail_distinct_bytes() <= cap
+    }
     /// Rows in the sampled block, including NULL rows.
     pub(super) fn row_count(&self) -> usize {
         self.block_row_count as usize
@@ -167,7 +194,12 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
     let radix = if rows.has_nulls() && sample_short_of_valid_rows {
         RadixSample::from_source(rows)
     } else {
-        RadixSample::from_telemetry(radix_rows, tally.byte_mask, tally.length_histogram)
+        RadixSample::from_telemetry(
+            radix_rows,
+            tally.telemetry.byte_mask,
+            tally.telemetry.tail_byte_mask,
+            tally.telemetry.length_histogram,
+        )
     };
 
     AnchorSample {
@@ -191,6 +223,8 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
         singleton_bytes: incidence.singleton_bytes,
         delta16_stripped_bytes: tally.delta16_stripped_bytes,
         delta16_prefix_len_max: tally.delta16_prefix_len_max,
+        sample_const_prefix: tally.const_prefix.unwrap_or(&[]),
+        sampled_nonempty_count: tally.nonempty_count,
     }
 }
 
@@ -539,9 +573,7 @@ impl Hash for SampleRowKey<'_> {
 /// Byte totals fit `u32`: they sum distinct rows of one block, which holds at most
 /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX) bytes.
 struct AnchorSampleTally<'a> {
-    byte_mask: [u64; 4],
-    byte_mask_saturated: bool,
-    length_histogram: [u16; 65],
+    telemetry: RadixTelemetry,
     sampled_bytes: u32,
     /// Distinct row -> (last chunk id, chunk incidence count). Uses randomized SipHash and
     /// bounded `(len, head, mid, tail)` keys for rows `> 1 KiB`.
@@ -553,6 +585,8 @@ struct AnchorSampleTally<'a> {
     chunk_exception_rates: Vec<f32>,
     delta16_stripped_bytes: u32,
     delta16_prefix_len_max: u32,
+    const_prefix: Option<&'a [u8]>,
+    nonempty_count: u32,
 }
 
 /// Chunk-incidence counts of the distinct sample rows (Chao2 inputs).
@@ -568,9 +602,7 @@ struct ChunkIncidence {
 impl<'a> AnchorSampleTally<'a> {
     fn new(valid_capacity: usize, chunk_capacity: usize) -> Self {
         Self {
-            byte_mask: [0; 4],
-            byte_mask_saturated: false,
-            length_histogram: [0; 65],
+            telemetry: RadixTelemetry::new(),
             sampled_bytes: 0,
             unique_map: HashMap::with_capacity(valid_capacity),
             unique_rows: Vec::with_capacity(valid_capacity),
@@ -579,6 +611,8 @@ impl<'a> AnchorSampleTally<'a> {
             chunk_exception_rates: Vec::with_capacity(chunk_capacity),
             delta16_stripped_bytes: 0,
             delta16_prefix_len_max: 0,
+            const_prefix: None,
+            nonempty_count: 0,
         }
     }
 
@@ -627,14 +661,22 @@ impl<'a> AnchorSampleTally<'a> {
     fn add_valid_row(&mut self, row: &'a [u8], chunk_id: u16) {
         let row_len: u32 = narrow(row.len());
         self.sampled_bytes += row_len;
-        RadixSample::record_row_telemetry(
+        self.telemetry.record_row(
             row,
             TRAINING_SAMPLE_CHUNK_BYTES_MAX,
             RADIX64_DISTINCT_BYTES_MAX,
-            &mut self.byte_mask,
-            &mut self.byte_mask_saturated,
-            &mut self.length_histogram,
         );
+        if !row.is_empty() {
+            self.nonempty_count += 1;
+            match self.const_prefix {
+                None => self.const_prefix = Some(row),
+                Some(cp) if !cp.is_empty() => {
+                    let lcp = lcp_len(cp, row);
+                    self.const_prefix = Some(&cp[..lcp]);
+                }
+                Some(_) => {}
+            }
+        }
         let key = SampleRowKey(row);
         match self.unique_map.get_mut(&key) {
             Some(entry) => {

@@ -17,13 +17,20 @@ fn symbol_info(buf: &FrseBuf<Vec<u8>>) -> (u16, SymbolWidth) {
     if len < 4 {
         return (0, SymbolWidth::U8);
     }
-    let count = u16::from_le_bytes([wire[off], wire[off + 1]]);
-    let width = if wire[off + 2] == 1 {
+    let body_count = u16::from_le_bytes([wire[off], wire[off + 1]]);
+    let width_tag = wire[off + 2];
+    let has_long_prefixes = (width_tag & 0x80) != 0;
+    let prefix_count = if has_long_prefixes && len >= 6 {
+        u16::from_le_bytes([wire[off + 3], wire[off + 4]])
+    } else {
+        0
+    };
+    let width = if (width_tag & 0x7F) == 1 {
         SymbolWidth::U12
     } else {
         SymbolWidth::U8
     };
-    (count, width)
+    (body_count + prefix_count, width)
 }
 
 pub(crate) fn verify_block_roundtrip_and_queries(block: &FrseBuf<Vec<u8>>, rows: &[&[u8]]) {
@@ -926,9 +933,8 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
             .collect()
     };
 
-    // 1. Constant hex-alphabet prefix -> Delta16 + Nibble16 + PFOR exceptions.
-    // (In Phase 1, Delta16 group leaders live in-stream so prefixes using the same <=16-byte
-    // alphabet let Nibble16 keep exception rate under 1/16.)
+    // 1. Constant 32-byte prefix -> `Direct + const_prefix + Nibble16 + PFOR exceptions`
+    //    (0 B/row prefix overhead with O(1) random access).
     let prefix = "0123456789abcdef0123456789abcdef";
     let pdict_storage: Vec<Vec<u8>> = (0..512usize)
         .map(|row_idx| match row_idx {
@@ -941,16 +947,20 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
     let pdict_refs: Vec<&[u8]> = pdict_storage.iter().map(Vec::as_slice).collect();
     for slice in [&pdict_refs[..], &pdict_refs[..24]] {
         let block = FrseCodec::default().encode(slice).unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Delta16);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Direct);
         assert_eq!(block.as_page().residual_mode(), ResidualMode::Nibble16);
+        assert!(crate::section_span(block.as_bytes(), 3).is_some());
         assert!(has_radix_exceptions(&block));
         verify_block_roundtrip_and_queries(&block, slice);
     }
 
-    // 2. Per-16-row varying sorted hex-alphabet prefix -> Delta16 + Nibble16 + PFOR exceptions.
+    // 2. Per-16-row varying hex-alphabet prefix (no shared leading const_prefix across groups) ->
+    //    `Delta16 + Nibble16 + PFOR exceptions` on both 512-row and 24-row blocks.
     let stride8_storage: Vec<Vec<u8>> = (0..512usize)
         .map(|row_idx| {
-            let group_prefix = format!("abcdef0123456789{:08x}01234567", row_idx / 16);
+            let g = u32::try_from(row_idx / 16).unwrap();
+            let tag = g.wrapping_mul(0x9E37_79B9) ^ 0x1357_9BDF;
+            let group_prefix = format!("{tag:08x}abcdef012345678901234567");
             match row_idx {
                 12 | 155 | 295 | 445 => format!("{group_prefix}N/A!err_{row_idx}").into_bytes(),
                 65 | 385 => format!("{group_prefix}CORRUPT?").into_bytes(),

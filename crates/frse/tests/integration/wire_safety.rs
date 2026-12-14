@@ -460,12 +460,16 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         assert_eq!(&out[offs[idx] as usize..offs[idx + 1] as usize], *want);
     }
 
-    // B. Recursive Delta16 embedded dict_page (large shared-prefix URL dictionary + NULLs).
+    // B. Recursive Delta16 embedded dict_page (large variable-length shared-prefix URL dictionary + NULLs).
+    let tiers = ["cold", "archive", "hot-shard", "eu-west-replica"];
     let sym_dict_values: Vec<Vec<u8>> = (0..64)
         .map(|i| {
             format!(
-                "https://storage.example.net/tenant-prod-01/warehouse/events/2026/12/\
-                 part_{i:04}_payload.parquet"
+                "https://storage.example.net/tenant-{:02}/warehouse/events/2026/{:02}/\
+                 part_{i:04}_{}.parquet",
+                i / 8,
+                (i / 4) + 1,
+                tiers[i % tiers.len()],
             )
             .into_bytes()
         })

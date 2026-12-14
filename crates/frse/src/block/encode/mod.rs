@@ -17,6 +17,7 @@
 pub(in crate::block) mod anchor;
 pub(in crate::block) mod estimate;
 pub(in crate::block) mod inspect;
+pub(in crate::block) mod radix_prefix;
 pub(in crate::block) mod residual;
 pub(in crate::block) mod select;
 

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::COMPACT_ANCHOR_MIN_BYTES;
-use super::anchor::for_each_delta16_group_row;
+use super::anchor::{for_each_delta16_group_row, for_each_delta16_group_row_stripped};
 use super::inspect::{
     AnchorSample, CHUNK_ROWS, SampleSlot, extrapolate_whole_dictionary_cardinality, scale_bytes,
 };
@@ -16,16 +16,24 @@ use crate::block::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::codecs::radix::{RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolProbeResult, SymbolTable};
 use crate::config::{CodecConfig, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX};
+use crate::util::input::RowSource;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Owned `(SymbolTable, SymbolEncoder)` trained during full-block MDL probing that can be reused
 /// directly by the final block encoder without re-training.
 pub(in crate::block) type TrainedSymbol = (Arc<SymbolTable>, Box<SymbolEncoder>);
 
+/// Pre-trained symbol table tagged with the exact `const_prefix` length it was trained on so the
+/// final emitter only reuses it when the full-block verified `const_prefix` matches.
+pub(in crate::block) struct TrainedFramedSymbol {
+    pub(in crate::block) cp_len: u32,
+    pub(in crate::block) trained: TrainedSymbol,
+}
+
 /// Selected framed (non-`WholeDictionary`) anchor mode for a block.
 pub(in crate::block) enum FramedChoice {
-    Delta16(Option<TrainedSymbol>),
-    Direct(Option<TrainedSymbol>),
+    Delta16(Option<TrainedFramedSymbol>),
+    Direct(Option<TrainedFramedSymbol>),
 }
 
 /// Selected anchor framing mode for a block.
@@ -103,14 +111,16 @@ pub(super) enum ActiveSlotAccounting {
 }
 
 impl ActiveSlotAccounting {
-    fn resolve(self, residual_rows: &[&[u8]]) -> Option<(usize, usize)> {
+    fn resolve_source<'a, R: RowSource<'a>>(self, residual_rows: &R) -> Option<(usize, usize)> {
         match self {
             Self::Explicit {
                 total_slots,
                 nonempty_slots,
             } => Some((total_slots as usize, nonempty_slots as usize)),
             Self::WindowSlots(slots) if (slots as usize) > residual_rows.len() => {
-                let nonempty = residual_rows.iter().filter(|row| !row.is_empty()).count();
+                let nonempty = (0..residual_rows.len())
+                    .filter(|&i| residual_rows.row_opt(i).is_some_and(|r| !r.is_empty()))
+                    .count();
                 Some((slots as usize, nonempty))
             }
             Self::WindowSlots(_) => None,
@@ -376,6 +386,180 @@ fn select_anchor_mode_evaluate(
     select_anchor_mode_tournament(&context, eval, candidates, Some(&sample.radix), scratch)
 }
 
+/// Candidate `const_prefix` classification for the framed MDL tournament.
+struct TournamentConstPrefix<'a> {
+    /// Non-empty when `cp` clears the standard break-even threshold (`cp.len() >= 2` and
+    /// `est_nonempty * cp.len() > 4 + cp.len() + 16`), so both `Direct` and `Delta16` may strip it.
+    standard: &'a [u8],
+    /// Non-empty when `standard` is empty (`cp.len() == 1` or small block), yet stripping `cp`
+    /// might unlock a `Radix` alphabet on `Direct` (never fed to `Symbol` or `Delta16`).
+    radix_only: &'a [u8],
+}
+
+/// Classify the sample's `const_prefix` so `Direct` and `Delta16` compete on equal footing
+/// (matching `encode_direct_appending` and `encode_delta16_appending`).
+fn tournament_const_prefix<'a>(
+    sample: &AnchorSample<'a>,
+    config: &CodecConfig,
+) -> TournamentConstPrefix<'a> {
+    if !config.allow_prefix_framing() || sample.sample_const_prefix.is_empty() {
+        return TournamentConstPrefix {
+            standard: &[],
+            radix_only: &[],
+        };
+    }
+    let cp = sample.sample_const_prefix;
+    let est_nonempty = if sample.sampled_valid_count > 0 {
+        f64_to_usize(
+            ((sample.sampled_nonempty_count as f64) * (sample.valid_count() as f64)
+                / (sample.sampled_valid_count as f64))
+                .round(),
+        )
+    } else {
+        0
+    };
+    let clears_standard =
+        cp.len() >= 2 && est_nonempty.saturating_mul(cp.len()) > 4 + cp.len() + 16;
+    if clears_standard {
+        TournamentConstPrefix {
+            standard: cp,
+            radix_only: &[],
+        }
+    } else if config.allow_radix() && sample.radix.tail_admits_radix(sample.valid_count()) {
+        TournamentConstPrefix {
+            standard: &[],
+            radix_only: cp,
+        }
+    } else {
+        TournamentConstPrefix {
+            standard: &[],
+            radix_only: &[],
+        }
+    }
+}
+
+/// Probe ONLY Radix on rows stripped by a 1-byte (or small-block) `const_prefix` so `"/" + uuid`
+/// competes fairly without stripping 1 byte from `Symbol`. Returns `(total_wire, high_entropy)`.
+fn probe_radix_only_const_prefix(
+    context: &MdlProbeContext<'_>,
+    valid_rows: &[&[u8]],
+    rcp_len: usize,
+) -> Option<(usize, bool)> {
+    let rcp_rows: Vec<&[u8]> = valid_rows
+        .iter()
+        .map(|&row| {
+            if row.len() <= rcp_len {
+                &b""[..]
+            } else {
+                &row[rcp_len..]
+            }
+        })
+        .collect();
+    let rcp_sample_bytes: usize = rcp_rows.iter().map(|r| r.len()).sum();
+    if rcp_sample_bytes == 0 {
+        return None;
+    }
+    let rcp_sample = RadixSample::from_source(&rcp_rows.as_slice());
+    let mut rcp_best_wire = usize::MAX;
+    let mut rcp_best_mode = ResidualMode::Raw;
+    let mut rcp_best_exc = false;
+    let fast = estimate_framed_radix_best(
+        &rcp_rows.as_slice(),
+        &rcp_sample,
+        None,
+        rcp_sample_bytes,
+        context.row_count as usize,
+        context.sample.valid_count(),
+        context.eval_scale,
+        &mut rcp_best_wire,
+        &mut rcp_best_mode,
+        &mut rcp_best_exc,
+    );
+    let (cand_res_wire, cand_high_entropy) = match fast {
+        Some((wire, _, _)) => (u64_to_usize(wire), true),
+        None => (rcp_best_wire, false),
+    };
+    (cand_res_wire < usize::MAX).then(|| {
+        (
+            u64_to_usize(context.row_lens_wire) + (4 + rcp_len) + cand_res_wire,
+            cand_high_entropy,
+        )
+    })
+}
+
+struct DirectTournamentProbe {
+    cp_len: u32,
+    cp_overhead: u32,
+    wire: u64,
+    is_high_entropy_radix: bool,
+    trained: Option<TrainedFramedSymbol>,
+}
+
+fn probe_direct_tournament(
+    context: &MdlProbeContext<'_>,
+    eval_valid: &[&[u8]],
+    direct_sample: Option<&RadixSample<'_>>,
+    scratch: &mut EncodeScratch,
+) -> DirectTournamentProbe {
+    let tcp = tournament_const_prefix(context.sample, context.config);
+    let cp_len = tcp.standard.len();
+    let cp_overhead = if cp_len > 0 { 4 + cp_len } else { 0 };
+    let stripped_direct: Vec<&[u8]>;
+    let (direct_rows, direct_radix_sample): (&[&[u8]], Option<&RadixSample<'_>>) = if cp_len > 0 {
+        stripped_direct = eval_valid
+            .iter()
+            .map(|&row| {
+                if row.len() <= cp_len {
+                    &b""[..]
+                } else {
+                    &row[cp_len..]
+                }
+            })
+            .collect();
+        (stripped_direct.as_slice(), None)
+    } else {
+        (eval_valid, direct_sample)
+    };
+    let direct_estimate = estimate_framed_residuals_wire(
+        &direct_rows,
+        direct_radix_sample,
+        None,
+        context.config.allow_prefix_framing(),
+        context,
+        scratch,
+    );
+    let mut direct_wire =
+        u64_to_usize(context.row_lens_wire) + cp_overhead + u64_to_usize(direct_estimate.wire_len);
+    let mut direct_is_high_entropy_radix = direct_estimate.is_high_entropy_radix();
+    let mut direct_trained = context
+        .policy
+        .materialize_symbol()
+        .then(|| direct_estimate.into_trained_symbol())
+        .flatten()
+        .map(|trained| TrainedFramedSymbol {
+            cp_len: narrow(cp_len),
+            trained,
+        });
+
+    if !tcp.radix_only.is_empty()
+        && let Some((rcp_wire, high_ent)) =
+            probe_radix_only_const_prefix(context, eval_valid, tcp.radix_only.len())
+        && rcp_wire < direct_wire
+    {
+        direct_wire = rcp_wire;
+        direct_is_high_entropy_radix = high_ent;
+        direct_trained = None;
+    }
+
+    DirectTournamentProbe {
+        cp_len: narrow(cp_len),
+        cp_overhead: narrow(cp_overhead),
+        wire: direct_wire as u64,
+        is_high_entropy_radix: direct_is_high_entropy_radix,
+        trained: direct_trained,
+    }
+}
+
 fn select_anchor_mode_tournament(
     context: &MdlProbeContext<'_>,
     eval: EvalWindow<'_>,
@@ -383,18 +567,13 @@ fn select_anchor_mode_tournament(
     direct_sample: Option<&RadixSample<'_>>,
     scratch: &mut EncodeScratch,
 ) -> AnchorChoice {
-    let direct_estimate =
-        estimate_framed_residuals_wire(eval.valid, direct_sample, None, context, scratch);
-    let direct_wire = u64_to_usize(context.row_lens_wire) + u64_to_usize(direct_estimate.wire_len);
-    let direct_is_high_entropy_radix = direct_estimate.is_high_entropy_radix();
-    let direct_trained = context
-        .policy
-        .materialize_symbol()
-        .then(|| direct_estimate.into_trained_symbol())
-        .flatten();
+    let direct = probe_direct_tournament(context, eval.valid, direct_sample, scratch);
+    let direct_wire = u64_to_usize(direct.wire);
+    let cp_len = direct.cp_len as usize;
+    let cp_overhead = direct.cp_overhead as usize;
 
-    let mut best_framed = FramedChoice::Direct(direct_trained);
-    let mut best_wire = direct_wire as u64;
+    let mut best_framed = FramedChoice::Direct(direct.trained);
+    let mut best_wire = direct.wire;
     let prefix_percent_max = if context.policy.skip_symbol() {
         SMALL_BLOCK_PREFIX_FRAME_WIRE_PERCENT_MAX
     } else {
@@ -407,18 +586,22 @@ fn select_anchor_mode_tournament(
             context,
             &prefilter,
             direct_wire,
-            direct_is_high_entropy_radix,
+            direct.is_high_entropy_radix,
             scratch,
         )
     });
 
     if candidates.delta16 {
-        let (wire, _, trained) = estimate_delta16_wire(context, eval, scratch);
-        // Charge the extra 4-byte compact directory entry for `SLOT_AUX` vs `Direct`.
-        let delta16_cmp_wire = wire + 4;
+        let (wire, _, trained) = estimate_delta16_wire(context, eval, cp_len, scratch);
+        // Charge the extra 4-byte compact directory entry for `SLOT_AUX` vs `Direct`, plus the
+        // same `cp_overhead` when `const_prefix` was stripped.
+        let delta16_cmp_wire = wire + cp_overhead + 4;
         if delta16_cmp_wire <= prefix_ceiling && (delta16_cmp_wire as u64) < best_wire {
             best_wire = delta16_cmp_wire as u64;
-            best_framed = FramedChoice::Delta16(trained);
+            best_framed = FramedChoice::Delta16(trained.map(|t| TrainedFramedSymbol {
+                cp_len: direct.cp_len,
+                trained: t,
+            }));
         }
     }
 
@@ -554,17 +737,21 @@ impl ResidualEstimate {
     clippy::too_many_arguments,
     reason = "internal radix probe updating running best wire size, mode, and exception flag"
 )]
-pub(super) fn estimate_framed_radix_best(
-    residual_rows: &[&[u8]],
+pub(super) fn estimate_framed_radix_best<'a, R: RowSource<'a>>(
+    residual_rows: &R,
     radix_sample: &RadixSample<'_>,
     radix4_entropy_fallback: Option<&RadixSample<'_>>,
     total_sample_bytes: usize,
     row_count: usize,
+    valid_count: usize,
     scale: f64,
     best_wire: &mut usize,
     best_mode: &mut ResidualMode,
     best_has_exceptions: &mut bool,
 ) -> Option<(u64, ResidualMode, bool)> {
+    if !radix_sample.tail_admits_radix(valid_count) {
+        return None;
+    }
     if let Some((wire_estimate, mode, has_exc, high_entropy)) =
         estimate_framed_residuals_wire_radix4(
             residual_rows,
@@ -608,15 +795,19 @@ pub(super) fn estimate_framed_radix_best(
 
 /// Estimate full-block residual wire bytes from a sample across `Radix4`, `Radix64`, `Symbol`,
 /// and `Raw`, matching the serialized wire layout byte-for-byte.
-pub(super) fn estimate_framed_residuals_wire(
-    residual_rows: &[&[u8]],
+pub(super) fn estimate_framed_residuals_wire<'a, R: RowSource<'a>>(
+    residual_rows: &R,
     precomputed_sample: Option<&RadixSample<'_>>,
     radix4_entropy_fallback: Option<&RadixSample<'_>>,
+    mine_long_prefixes: bool,
     context: &MdlProbeContext<'_>,
     scratch: &mut EncodeScratch,
 ) -> ResidualEstimate {
     let scale = context.eval_scale;
-    let total_sample_bytes: usize = residual_rows.iter().map(|row| row.len()).sum();
+    let total_sample_bytes: usize = (0..residual_rows.len())
+        .filter_map(|i| residual_rows.row_opt(i))
+        .map(<[u8]>::len)
+        .sum();
     if total_sample_bytes == 0 {
         return ResidualEstimate::without_symbol(0, ResidualMode::Empty, false);
     }
@@ -625,13 +816,17 @@ pub(super) fn estimate_framed_residuals_wire(
     let radix_sample = match precomputed_sample {
         Some(sample) => sample,
         None => {
-            owned_sample = RadixSample::from_source(&residual_rows);
+            owned_sample = RadixSample::from_source(residual_rows);
             &owned_sample
         }
     };
 
     // 1. Raw baseline.
-    let mut best_wire = wire_cost::raw_residual_wire_len(scale_bytes(total_sample_bytes, scale));
+    let mut best_wire = wire_cost::raw_residual_wire_len(
+        context.row_count as usize,
+        scale_bytes(total_sample_bytes, scale),
+        false,
+    );
     let mut best_mode = ResidualMode::Raw;
     let mut best_has_exceptions = false;
 
@@ -643,6 +838,7 @@ pub(super) fn estimate_framed_residuals_wire(
             radix4_entropy_fallback,
             total_sample_bytes,
             context.row_count as usize,
+            context.sample.valid_count(),
             scale,
             &mut best_wire,
             &mut best_mode,
@@ -659,6 +855,7 @@ pub(super) fn estimate_framed_residuals_wire(
     let (symbol_wire, symbol) = estimate_framed_residuals_wire_symbol_stage(
         residual_rows,
         total_sample_bytes,
+        mine_long_prefixes,
         context,
         scratch,
     );
@@ -678,18 +875,20 @@ pub(super) fn estimate_framed_residuals_wire(
     }
 }
 
-fn estimate_framed_residuals_wire_symbol_stage(
-    residual_rows: &[&[u8]],
+fn estimate_framed_residuals_wire_symbol_stage<'a, R: RowSource<'a>>(
+    residual_rows: &R,
     total_sample_bytes: usize,
+    mine_long_prefixes: bool,
     context: &MdlProbeContext<'_>,
     scratch: &mut EncodeScratch,
 ) -> (Option<usize>, ResidualSymbol) {
     let target_residual_bytes = scale_bytes(total_sample_bytes, context.eval_scale);
     if context.policy.materialize_symbol() {
         let trained = select_symbol_table_scaled(
-            &residual_rows,
+            residual_rows,
             target_residual_bytes,
             context.config,
+            mine_long_prefixes,
             scratch,
         );
         let wire = estimate_framed_residuals_wire_symbol(
@@ -703,16 +902,17 @@ fn estimate_framed_residuals_wire_symbol_stage(
     }
     let out_of_sample =
         context.policy.out_of_sample() && target_residual_bytes > total_sample_bytes;
-    let active_slot_counts = context.slot_accounting.resolve(residual_rows);
+    let active_slot_counts = context.slot_accounting.resolve_source(residual_rows);
     let Some(SymbolProbeResult {
         table_wire_len,
         has_multi_byte_phrases,
         residual_payload_bytes,
         residual_token_offsets,
     }) = SymbolTable::probe_wire_sizes(
-        &residual_rows,
+        residual_rows,
         target_residual_bytes,
         context.config,
+        mine_long_prefixes,
         out_of_sample,
         active_slot_counts,
         scratch,
@@ -737,8 +937,8 @@ fn estimate_framed_residuals_wire_symbol_stage(
     (Some(wire), ResidualSymbol::Probed)
 }
 
-fn estimate_framed_residuals_wire_radix4(
-    residual_rows: &[&[u8]],
+fn estimate_framed_residuals_wire_radix4<'a, R: RowSource<'a>>(
+    residual_rows: &R,
     radix_sample: &RadixSample<'_>,
     radix4_entropy_fallback: Option<&RadixSample<'_>>,
     total_sample_bytes: usize,
@@ -754,7 +954,7 @@ fn estimate_framed_residuals_wire_radix4(
         },
         high_entropy,
     ) = count_radix4_wire(
-        &residual_rows,
+        residual_rows,
         radix_sample,
         radix4_entropy_fallback,
         total_sample_bytes,
@@ -778,8 +978,8 @@ struct Radix64Estimate {
     high_entropy: bool,
 }
 
-fn estimate_framed_residuals_wire_radix64(
-    residual_rows: &[&[u8]],
+fn estimate_framed_residuals_wire_radix64<'a, R: RowSource<'a>>(
+    residual_rows: &R,
     radix_sample: &RadixSample<'_>,
     total_sample_bytes: usize,
     row_count: usize,
@@ -793,7 +993,7 @@ fn estimate_framed_residuals_wire_radix64(
         exception_wire_bytes,
         ..
     } = count_radix64_wire(
-        &residual_rows,
+        residual_rows,
         total_sample_bytes,
         total_sample_bytes,
         candidate,
@@ -812,8 +1012,8 @@ fn estimate_framed_residuals_wire_radix64(
 
 /// Full-block wire estimate of `residual_rows` encoded with `trained`'s symbol table, or `None`
 /// when the table has no multi-byte phrases.
-pub(super) fn estimate_framed_residuals_wire_symbol(
-    residual_rows: &[&[u8]],
+pub(super) fn estimate_framed_residuals_wire_symbol<'a, R: RowSource<'a>>(
+    residual_rows: &R,
     trained: &TrainedSymbol,
     sample: &AnchorSample<'_>,
     eval_scale: f64,
@@ -824,7 +1024,7 @@ pub(super) fn estimate_framed_residuals_wire_symbol(
         return None;
     }
     let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
-    encoder.count_rows_uniform(&residual_rows, scratch.short2_mut(), &mut token_offsets);
+    encoder.count_rows_uniform(residual_rows, scratch.short2_mut(), &mut token_offsets);
     let sample_payload = symbol_table.payload_byte_len(token_offsets[residual_rows.len()] as usize);
     let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
         &token_offsets,
@@ -905,9 +1105,10 @@ fn flat_dict_page_wire_len(
             ResidualMode::Empty
         },
         row_count: narrow(distinct_estimate),
+        prefix: wire_cost::FramedPrefixSpec::None,
         has_validity_section: false,
-        has_const_prefix: false,
         has_exceptions: false,
+        has_raw_payload: unique_bytes_estimate > 0,
     });
     let flat_wire =
         wire_cost::header_and_dir_wire_len(flat_slots) + dict_row_lens_wire + unique_bytes_estimate;
@@ -1051,9 +1252,10 @@ fn estimate_dict_page_delta16_raw<'a>(
                 ResidualMode::Empty
             },
             row_count: narrow(distinct_estimate),
+            prefix: wire_cost::FramedPrefixSpec::None,
             has_validity_section: false,
-            has_const_prefix: false,
             has_exceptions: false,
+            has_raw_payload: suffix_full_bytes > 0,
         });
         wire_cost::header_and_dir_wire_len(slots)
             + dict_row_lens_wire
@@ -1113,6 +1315,7 @@ fn estimate_dict_page_symbol_wire(
         &probe_rows.as_slice(),
         target_payload_bytes,
         config,
+        !is_delta16 && config.allow_prefix_framing(),
         out_of_sample && scale > 1.0,
         None,
         scratch,
@@ -1139,9 +1342,10 @@ fn estimate_dict_page_symbol_wire(
         },
         residual_mode: ResidualMode::Symbol,
         row_count: narrow(distinct_estimate),
+        prefix: wire_cost::FramedPrefixSpec::None,
         has_validity_section: false,
-        has_const_prefix: false,
         has_exceptions: false,
+        has_raw_payload: false,
     });
     Some(wire_cost::header_and_dir_wire_len(slots) + dict_row_lens_wire + d16_plen_wire + sym_res)
 }
@@ -1155,19 +1359,25 @@ pub(super) struct Delta16EvalSample<'a> {
 pub(super) fn build_delta16_eval_sample<'a>(
     eval_slots: &[SampleSlot<'a>],
     valid_capacity: usize,
+    cp_len: usize,
 ) -> Delta16EvalSample<'a> {
     let slot_len = eval_slots.len();
     let mut prefix_lens: Vec<u32> = Vec::with_capacity(slot_len);
     let mut residuals: Vec<&'a [u8]> = Vec::with_capacity(valid_capacity);
 
     for group in eval_slots.chunks(DELTA16_GROUP_SIZE) {
-        for_each_delta16_group_row(
+        for_each_delta16_group_row_stripped(
             group.len(),
+            cp_len,
             |i| group[i].0.then_some(group[i].1),
             |_, row_opt, prefix_len| {
                 prefix_lens.push(narrow(prefix_len));
                 if let Some(row) = row_opt {
-                    residuals.push(&row[prefix_len..]);
+                    if row.len() <= cp_len {
+                        residuals.push(&[]);
+                    } else {
+                        residuals.push(&row[cp_len + prefix_len..]);
+                    }
                 }
             },
         );
@@ -1181,9 +1391,10 @@ pub(super) fn build_delta16_eval_sample<'a>(
 fn estimate_delta16_wire(
     context: &MdlProbeContext<'_>,
     eval: EvalWindow<'_>,
+    cp_len: usize,
     scratch: &mut EncodeScratch,
 ) -> (usize, ResidualMode, Option<TrainedSymbol>) {
-    let eval_sample = build_delta16_eval_sample(eval.slots, eval.valid.len());
+    let eval_sample = build_delta16_eval_sample(eval.slots, eval.valid.len(), cp_len);
     let (wire, mode, _, trained) = estimate_delta16_wire_from_sample(context, eval_sample, scratch);
     (wire, mode, trained)
 }
@@ -1199,9 +1410,10 @@ pub(super) fn estimate_delta16_wire_from_sample(
     let delta16_entropy_fallback =
         (context.sample.radix.distinct_bytes <= 16).then_some(&context.sample.radix);
     let residual_estimate = estimate_framed_residuals_wire(
-        &eval.residuals,
+        &eval.residuals.as_slice(),
         None,
         delta16_entropy_fallback,
+        false,
         context,
         scratch,
     );

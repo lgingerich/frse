@@ -1,6 +1,6 @@
 //! Single-pass byte scanning and unbiased strided/tiled sampling for symbol dictionary training.
 
-use super::super::SYMBOLS_MAX;
+use super::super::{LONG_PREFIX_LEN_MAX, SYMBOLS_MAX};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::util::bytes::coprime_stride;
 use crate::util::input::RowSource;
@@ -9,6 +9,10 @@ use crate::util::sample::{
     golden_coprime_step, visit_strided_rows,
 };
 use crate::util::{narrow, u64_to_usize};
+
+/// Maximum true row heads retained per split (`train_heads` / `val_heads`) for `O(M log M)`
+/// `LongPrefix` mining and validation pruning.
+pub(super) const LONG_PREFIX_HEADS_MAX: usize = 4_096;
 
 /// Minimum non-empty rows required for strictly row-disjoint train/validation splitting.
 /// Below this count (e.g. a few multi-kilobyte blobs), we fall back to tile-disjoint splitting so
@@ -87,24 +91,45 @@ pub(super) fn scan_present_bytes<'a, R: RowSource<'a>>(rows: &R) -> ByteScan {
 /// Disjoint training and out-of-sample validation slices collected for symbol dictionary training.
 pub(super) struct TrainingSplit<'a> {
     pub(super) train: Vec<&'a [u8]>,
+    /// True iff `train[i]` starts at byte offset `0` of an original input row (never a mid-row
+    /// `LongRowTiler` tile).
+    pub(super) train_is_head: Vec<bool>,
     pub(super) train_bytes: u32,
     pub(super) validation: Vec<&'a [u8]>,
+    /// True iff `validation[i]` starts at byte offset `0` of an original input row.
+    pub(super) validation_is_head: Vec<bool>,
     pub(super) validation_bytes: u32,
+    /// Up to [`LONG_PREFIX_HEADS_MAX`] true row heads `(head_slice <= 272 B, source_row_idx)` from
+    /// the training half for `LongPrefix` mining. Never contains mid-row tiles.
+    pub(super) train_heads: Vec<(&'a [u8], u32)>,
+    /// Up to [`LONG_PREFIX_HEADS_MAX`] true row heads from the disjoint validation holdout for
+    /// `LongPrefix` validation pruning. Never contains mid-row tiles.
+    pub(super) val_heads: Vec<(&'a [u8], u32)>,
+    /// Total row count (`rows.len()`) of the source passed to sampling, used to compute true
+    /// spatial row-index spans for `LongPrefix` chunk-extrapolation gating.
+    pub(super) source_row_count: u32,
 }
 
 impl<'a> TrainingSplit<'a> {
-    /// Strictly unseen validation slices drawn from `rows` and their raw byte total.
+    /// Strictly unseen validation slices drawn from `rows`, their row-head flags, and their raw
+    /// byte total.
     #[inline]
-    pub(super) fn validation_rows(&self) -> (&[&'a [u8]], usize) {
-        (self.validation.as_slice(), self.validation_bytes as usize)
+    pub(super) fn validation_rows(&self) -> (&[&'a [u8]], &[bool], usize) {
+        (
+            self.validation.as_slice(),
+            self.validation_is_head.as_slice(),
+            self.validation_bytes as usize,
+        )
     }
 
-    /// The samples that judge candidate tables, their raw-byte scale up to `total_raw`, and
-    /// whether they are a disjoint holdout (else the training samples judge themselves).
-    pub(super) fn eval_samples(&self, total_raw: usize) -> (&[&'a [u8]], f64, bool) {
+    /// The samples that judge candidate tables, their row-head flags, their raw-byte scale up to
+    /// `total_raw`, and whether they are a disjoint holdout (else the training samples judge
+    /// themselves).
+    pub(super) fn eval_samples(&self, total_raw: usize) -> (&[&'a [u8]], &[bool], f64, bool) {
         if self.validation_bytes > 0 {
             (
                 self.validation.as_slice(),
+                self.validation_is_head.as_slice(),
                 (total_raw as f64) / f64::from(self.validation_bytes),
                 true,
             )
@@ -115,6 +140,7 @@ impl<'a> TrainingSplit<'a> {
             );
             (
                 self.train.as_slice(),
+                self.train_is_head.as_slice(),
                 (total_raw as f64) / f64::from(self.train_bytes),
                 false,
             )
@@ -126,30 +152,57 @@ impl<'a> TrainingSplit<'a> {
     }
 
     #[inline]
-    fn push_slice(&mut self, slice: &'a [u8], to_val: bool) {
+    fn push_slice(&mut self, slice: &'a [u8], to_val: bool, is_head: bool) {
         let slice_bytes: u32 = narrow(slice.len());
         if to_val {
             self.validation.push(slice);
+            self.validation_is_head.push(is_head);
             self.validation_bytes += slice_bytes;
         } else {
             self.train.push(slice);
+            self.train_is_head.push(is_head);
             self.train_bytes += slice_bytes;
         }
     }
 
-    /// Build a sub-budget training slice by sub-striding `self.train` (never `self.validation`)
-    /// with zero spatial bias.
-    pub(super) fn sub_stride_train(&self, budget: usize) -> (Vec<&'a [u8]>, u32) {
-        if (self.train_bytes as usize) <= budget {
-            return (self.train.clone(), self.train_bytes);
+    #[inline]
+    fn push_head(&mut self, row: &'a [u8], row_idx: u32, to_val: bool) {
+        let head = &row[..row.len().min(LONG_PREFIX_LEN_MAX)];
+        if to_val {
+            if self.val_heads.len() < LONG_PREFIX_HEADS_MAX {
+                self.val_heads.push((head, row_idx));
+            }
+        } else if self.train_heads.len() < LONG_PREFIX_HEADS_MAX {
+            self.train_heads.push((head, row_idx));
         }
-        let mut out = Vec::with_capacity(self.train.len().min(budget / 8 + 16));
-        let taken = sub_stride_slices(&self.train, self.train_bytes as usize, budget, &mut out);
+    }
+
+    /// Build a sub-budget training slice by sub-striding `self.train` (never `self.validation`)
+    /// with zero spatial bias, preserving `is_head` per slice.
+    pub(super) fn sub_stride_train(&self, budget: usize) -> (Vec<&'a [u8]>, Vec<bool>, u32) {
+        if (self.train_bytes as usize) <= budget {
+            return (
+                self.train.clone(),
+                self.train_is_head.clone(),
+                self.train_bytes,
+            );
+        }
+        let cap = self.train.len().min(budget / 8 + 16);
+        let mut out = Vec::with_capacity(cap);
+        let mut out_heads = Vec::with_capacity(cap);
+        let taken = sub_stride_slices(
+            &self.train,
+            &self.train_is_head,
+            self.train_bytes as usize,
+            budget,
+            &mut out,
+            &mut out_heads,
+        );
         assert!(
             taken > 0,
             "sub-striding a non-empty training split always yields at least one byte"
         );
-        (out, narrow(taken))
+        (out, out_heads, narrow(taken))
     }
 
     /// Visit a spatially-unbiased subset of `self.train` totaling at least `budget` bytes (or all
@@ -208,15 +261,18 @@ fn visit_strided_budget(src: &[&[u8]], budget: usize, visit: &mut impl FnMut(&[u
 /// using disjoint coprime phases so slices are drawn evenly across the entire range.
 fn sub_stride_slices<'a>(
     src: &[&'a [u8]],
+    src_is_head: &[bool],
     src_bytes: usize,
     budget: usize,
     out: &mut Vec<&'a [u8]>,
+    out_is_head: &mut Vec<bool>,
 ) -> usize {
     if src.is_empty() || budget == 0 {
         return 0;
     }
     if src_bytes <= budget {
         out.extend_from_slice(src);
+        out_is_head.extend_from_slice(src_is_head);
         return src_bytes;
     }
     let avg_len = (src_bytes / src.len()).max(1);
@@ -225,6 +281,7 @@ fn sub_stride_slices<'a>(
     for_each_coprime_phase(src.len(), target_items, |_, idx| {
         let slice = src[idx];
         out.push(slice);
+        out_is_head.push(src_is_head[idx]);
         taken += slice.len();
         taken >= budget
     });
@@ -235,8 +292,8 @@ fn sub_stride_slices<'a>(
 /// byte-proportional initial tiling and duplicate-free round-robin top-up.
 struct SampleCollector<'a> {
     split: TrainingSplit<'a>,
-    /// Long rows (`> 512 B`) remembered with their row-disjoint `to_val` assignment.
-    tiler: LongRowTiler<'a, bool>,
+    /// Long rows (`> 512 B`) remembered with their `(row_to_val, row_is_head)` assignment.
+    tiler: LongRowTiler<'a, (bool, bool)>,
     /// Rows (when `row_disjoint`) or tiles (when `!row_disjoint`) taken so far.
     taken: u32,
     /// Send every `val_stride`-th row/tile to `validation` (`0` disables validation splitting).
@@ -247,17 +304,27 @@ struct SampleCollector<'a> {
 }
 
 impl<'a> SampleCollector<'a> {
-    fn new(target_items: usize, val_stride: usize, row_disjoint: bool) -> Self {
+    fn new(
+        target_items: usize,
+        val_stride: usize,
+        row_disjoint: bool,
+        source_row_count: u32,
+    ) -> Self {
+        let train_cap = target_items.min(SYMBOLS_MAX) + 16;
+        let val_cap = target_items
+            .checked_div(val_stride)
+            .map_or(0, |n| n.min(SYMBOLS_MAX) + 16);
         Self {
             split: TrainingSplit {
-                train: Vec::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
+                train: Vec::with_capacity(train_cap),
+                train_is_head: Vec::with_capacity(train_cap),
                 train_bytes: 0,
-                validation: Vec::with_capacity(
-                    target_items
-                        .checked_div(val_stride)
-                        .map_or(0, |n| n.min(SYMBOLS_MAX) + 16),
-                ),
+                validation: Vec::with_capacity(val_cap),
+                validation_is_head: Vec::with_capacity(val_cap),
                 validation_bytes: 0,
+                train_heads: Vec::new(),
+                val_heads: Vec::new(),
+                source_row_count,
             },
             tiler: LongRowTiler::default(),
             taken: 0,
@@ -280,7 +347,13 @@ impl<'a> SampleCollector<'a> {
     /// Record one row's initial byte-proportional tile(s) into `split`, remembering remaining
     /// tiles of long rows (and their train/validation assignment) for evenly-strided top-up.
     #[inline]
-    fn take_initial_row_tile(&mut self, row: &'a [u8], plan: RowTilePlan) {
+    fn take_initial_row_tile(
+        &mut self,
+        row: &'a [u8],
+        row_idx: u32,
+        source_is_head: bool,
+        plan: RowTilePlan,
+    ) {
         let val_stride = self.val_stride;
         let row_disjoint = self.row_disjoint;
         let split = &mut self.split;
@@ -289,16 +362,33 @@ impl<'a> SampleCollector<'a> {
         if row_disjoint {
             *taken += 1;
             let row_to_val = Self::is_validation_tile(val_stride, seed);
-            self.tiler
-                .push_row(row, seed, plan, row_to_val, |tile, to_val| {
-                    split.push_slice(tile, to_val);
-                });
+            if source_is_head {
+                split.push_head(row, row_idx, row_to_val);
+            }
+            self.tiler.push_row(
+                row,
+                seed,
+                plan,
+                (row_to_val, source_is_head),
+                |tile, (to_val, src_head), tile_is_head| {
+                    split.push_slice(tile, to_val, src_head && tile_is_head);
+                },
+            );
         } else {
-            self.tiler.push_row(row, seed, plan, false, |tile, _| {
-                let to_val = Self::is_validation_tile(val_stride, *taken as usize);
-                *taken += 1;
-                split.push_slice(tile, to_val);
-            });
+            if source_is_head {
+                split.push_head(row, row_idx, false);
+            }
+            self.tiler.push_row(
+                row,
+                seed,
+                plan,
+                (false, source_is_head),
+                |tile, (_, src_head), tile_is_head| {
+                    let to_val = Self::is_validation_tile(val_stride, *taken as usize);
+                    *taken += 1;
+                    split.push_slice(tile, to_val, src_head && tile_is_head);
+                },
+            );
         }
     }
 
@@ -314,16 +404,19 @@ impl<'a> SampleCollector<'a> {
         let row_disjoint = self.row_disjoint;
         let split = &mut self.split;
         let taken = &mut self.taken;
-        self.tiler.top_up(bytes_needed, |tile, row_to_val| {
-            let to_val = if row_disjoint {
-                row_to_val
-            } else {
-                let tile_to_val = Self::is_validation_tile(val_stride, *taken as usize);
-                *taken += 1;
-                tile_to_val
-            };
-            split.push_slice(tile, to_val);
-        });
+        self.tiler.top_up(
+            bytes_needed,
+            |tile, (row_to_val, src_head), tile_is_head| {
+                let to_val = if row_disjoint {
+                    row_to_val
+                } else {
+                    let tile_to_val = Self::is_validation_tile(val_stride, *taken as usize);
+                    *taken += 1;
+                    tile_to_val
+                };
+                split.push_slice(tile, to_val, src_head && tile_is_head);
+            },
+        );
     }
 }
 
@@ -352,7 +445,7 @@ fn sample_source_into<'a, R: RowSource<'a>>(
         source_valid_nonempty,
         target_items,
         true,
-        |pass, _, row| {
+        |pass, row_idx, row| {
             let pass_capacity = if pass == 0 {
                 hard_capacity
             } else {
@@ -362,7 +455,12 @@ fn sample_source_into<'a, R: RowSource<'a>>(
                 return true;
             }
             let remaining_cap = pass_capacity.saturating_sub(collector.total_bytes());
-            collector.take_initial_row_tile(row, base_plan.capped_to_remaining(remaining_cap));
+            collector.take_initial_row_tile(
+                row,
+                narrow(row_idx),
+                source.row_is_head(row_idx),
+                base_plan.capped_to_remaining(remaining_cap),
+            );
             collector.total_bytes() >= pass_capacity
         },
     );
@@ -430,7 +528,8 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
     let target_items = combined_budget.div_ceil(chunk_average).max(1);
     let hard_cap = combined_budget + 4096;
 
-    let mut collector = SampleCollector::new(target_items, val_stride, row_disjoint);
+    let mut collector =
+        SampleCollector::new(target_items, val_stride, row_disjoint, narrow(rows.len()));
     sample_source_into(
         rows,
         scanned_raw,
@@ -449,7 +548,9 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
 fn finalize_split(mut split: TrainingSplit<'_>) -> TrainingSplit<'_> {
     if split.train.is_empty() && !split.validation.is_empty() {
         std::mem::swap(&mut split.train, &mut split.validation);
+        std::mem::swap(&mut split.train_is_head, &mut split.validation_is_head);
         std::mem::swap(&mut split.train_bytes, &mut split.validation_bytes);
+        std::mem::swap(&mut split.train_heads, &mut split.val_heads);
     }
     assert!(
         split.train_bytes > 0,

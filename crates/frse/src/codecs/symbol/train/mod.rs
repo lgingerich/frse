@@ -9,6 +9,7 @@
 //! - [`lpm_bpe`]: `U12` geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`).
 
 mod bpe;
+mod long_prefix;
 mod lpm_bpe;
 mod sample;
 
@@ -19,13 +20,17 @@ use bpe::{
     BYTES_PER_SLOT, BpeStageParams, BpeWorkspace, CandidateTable, SelectedTable, TableSlot,
     run_token_bpe,
 };
+use long_prefix::{
+    LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, MinedCandidates, SliceLongPrefixMatcher,
+    mine_branch_intervals, strip_train_samples, validation_prune,
+};
 use lpm_bpe::{LpmBpeStage, run_lpm_bpe_u12};
 use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
 use sample::{TrainingSplit, collect_training_and_validation_samples};
 
 use super::encode::SymbolEncoder;
 use super::index::{PhraseIndex, Short2Scratch};
-use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
+use super::{LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
@@ -111,17 +116,31 @@ fn stage_sample_budget(final_cap: usize, scanned_raw: usize) -> usize {
 
 /// Exact theoretical lower bound `P_12_min + W_12_min` on any `U12` table + payload wire bytes.
 ///
-/// Every valid non-empty row emits at least 1 token, and no phrase exceeds `PHRASE_LEN_MAX = 16`
-/// bytes, so `P_12_min = ceil(1.5 * max(valid_nonempty, ceil(total_raw_bytes / 16)))`.
+/// Every valid non-empty row emits at least 1 token. Without `LongPrefix` mining, no phrase
+/// exceeds `PHRASE_LEN_MAX = 16` bytes, so `min_tokens = max(valid_nonempty, ceil(raw / 16))`.
+/// With `LongPrefix` mining enabled, token 0 of each row may cover up to `LONG_PREFIX_LEN_MAX`
+/// (272) bytes and each subsequent token up to 16 bytes, so
+/// `min_tokens = valid_nonempty + ceil(max(0, raw - valid_nonempty * 272) / 16)`.
 /// Any `U12` table has at least 257 symbols (`D` single-byte + `257 - D` multi-byte of length
 /// `>= 2`), costing at least `W_12_min = 4 + 2*D + 3*(257 - D)` bytes on the wire.
 #[inline]
-const fn u12_wire_floor(total_raw_bytes: u64, valid_nonempty: u64, distinct_bytes: usize) -> u64 {
-    let min_from_bytes = total_raw_bytes.div_ceil(PHRASE_LEN_MAX as u64);
-    let min_tokens = if valid_nonempty > min_from_bytes {
-        valid_nonempty
+const fn u12_wire_floor(
+    total_raw_bytes: u64,
+    valid_nonempty: u64,
+    distinct_bytes: usize,
+    mine_long_prefixes: bool,
+) -> u64 {
+    let min_tokens = if mine_long_prefixes {
+        let lp_covered = valid_nonempty.saturating_mul(LONG_PREFIX_LEN_MAX as u64);
+        let remainder = total_raw_bytes.saturating_sub(lp_covered);
+        valid_nonempty + remainder.div_ceil(PHRASE_LEN_MAX as u64)
     } else {
-        min_from_bytes
+        let min_from_bytes = total_raw_bytes.div_ceil(PHRASE_LEN_MAX as u64);
+        if valid_nonempty > min_from_bytes {
+            valid_nonempty
+        } else {
+            min_from_bytes
+        }
     };
     let p12_min = SymbolWidth::U12.payload_byte_len(min_tokens);
     let d = distinct_bytes as u64;
@@ -161,17 +180,22 @@ impl SymbolTable {
 
     /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
     /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
+    ///
+    /// Set `mine_long_prefixes` to `true` on `Direct` blocks when prefix framing is enabled, and
+    /// `false` on `Delta16` residuals or when prefix framing is disabled.
     #[must_use]
     pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
         rows: &R,
         target_raw_bytes: usize,
         config: &CodecConfig,
+        mine_long_prefixes: bool,
         scratch: &mut EncodeScratch,
     ) -> (Arc<Self>, SymbolEncoder) {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
             keep_validation: false,
+            mine_long_prefixes,
         };
         Self::train_impl(rows, options, scratch)
     }
@@ -183,10 +207,15 @@ impl SymbolTable {
     /// Returns `None` when the training input contains zero bytes (matching an empty
     /// [`SymbolTable`]).
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal wire-size probe taking source, config, probe flags, and reusable scratch"
+    )]
     pub(crate) fn probe_wire_sizes<'a, R: RowSource<'a>>(
         rows: &R,
         target_raw_bytes: usize,
         config: &CodecConfig,
+        mine_long_prefixes: bool,
         out_of_sample: bool,
         active_slot_counts: Option<(usize, usize)>,
         scratch: &mut EncodeScratch,
@@ -195,6 +224,7 @@ impl SymbolTable {
             target_raw_bytes: target_raw_bytes as u64,
             config,
             keep_validation: out_of_sample,
+            mine_long_prefixes,
         };
         run_training_and_select(
             rows,
@@ -227,7 +257,7 @@ impl SymbolTable {
             |bpe, _short2, _scan, distinct_bytes, winner, _split| {
                 let (symbol_table, encoder) = materialize_winner(bpe, winner);
                 assert!(
-                    usize::from(symbol_table.symbol_count()) >= distinct_bytes,
+                    usize::from(symbol_table.body_count()) >= distinct_bytes,
                     "every present byte keeps its single-byte fallback, so encoding needs no escapes"
                 );
                 (symbol_table, encoder)
@@ -244,6 +274,8 @@ struct TrainOptions<'a> {
     /// Collect a disjoint validation holdout even when `U12` is ruled out, so out-of-sample probe
     /// scoring never measures `U8` payloads in-sample either.
     keep_validation: bool,
+    /// Enable single-turn row-head `LongPrefix` (`17..=272 B`) mining and validation pruning.
+    mine_long_prefixes: bool,
 }
 
 /// Immutable schedule derived from [`ByteScan`] and [`CodecConfig`].
@@ -251,6 +283,7 @@ struct TrainOptions<'a> {
 struct StageSchedule {
     scanned_raw: u64,
     projected_raw: u64,
+    projected_valid_nonempty: u64,
     u12_floor: u64,
     distinct_bytes: u16,
     symbols_max: u16,
@@ -258,6 +291,7 @@ struct StageSchedule {
     margin_percent: u8,
     allow_u12: bool,
     keep_validation: bool,
+    mine_long_prefixes: bool,
 }
 
 /// RAII guard restoring `short2` to all `u16::MAX` and invalidating `bpe`'s cached loaded slot
@@ -293,13 +327,19 @@ fn build_schedule(scan: &ByteScan, options: &TrainOptions<'_>) -> StageSchedule 
         .sum();
     let symbols_max = usize::from(options.config.symbols_max());
     let margin_percent = options.config.u12_margin_percent();
-    let u12_floor = u12_wire_floor(projected_raw, projected_valid_nonempty, distinct_bytes);
+    let u12_floor = u12_wire_floor(
+        projected_raw,
+        projected_valid_nonempty,
+        distinct_bytes,
+        options.mine_long_prefixes,
+    );
     let u8_singles_wire = 4 + 2 * (distinct_bytes as u64) + projected_raw;
     let allow_u12 =
         symbols_max > 256 && u12_beats_margin(u8_singles_wire, u12_floor, margin_percent);
     StageSchedule {
         scanned_raw,
         projected_raw,
+        projected_valid_nonempty,
         u12_floor,
         distinct_bytes: narrow(distinct_bytes),
         symbols_max: narrow(symbols_max),
@@ -307,6 +347,7 @@ fn build_schedule(scan: &ByteScan, options: &TrainOptions<'_>) -> StageSchedule 
         margin_percent: narrow(margin_percent),
         allow_u12,
         keep_validation: options.keep_validation,
+        mine_long_prefixes: options.mine_long_prefixes,
     }
 }
 
@@ -429,7 +470,9 @@ fn train_and_select_winner<'a, R: RowSource<'a>>(
         if is_incompressible_binary(&split.train) {
             return (SelectedTable::U8_STASH, Some(split));
         }
-        let winner = run_u12_and_select(bpe, short2, &split, scan.present, schedule);
+        let mined = maybe_mine_long_prefixes(&split, schedule);
+        let winner =
+            run_u12_and_select(bpe, short2, &split, scan.present, schedule, mined.as_ref());
         return (winner, Some(split));
     }
 
@@ -439,9 +482,20 @@ fn train_and_select_winner<'a, R: RowSource<'a>>(
             scan,
             projected_raw,
             u8_budget,
-            schedule.keep_validation,
+            schedule.keep_validation || schedule.mine_long_prefixes,
         );
-        let _ = run_u8_stage(bpe, &split.train, split.train_bytes, scan.present, schedule);
+        let mined = maybe_mine_long_prefixes(&split, schedule);
+        let _ = run_u8_stage(
+            bpe,
+            short2,
+            &split.train,
+            &split.train_is_head,
+            split.train_bytes,
+            &split,
+            scan.present,
+            schedule,
+            mined.as_ref(),
+        );
         return (SelectedTable::U8_STASH, Some(split));
     }
 
@@ -451,8 +505,19 @@ fn train_and_select_winner<'a, R: RowSource<'a>>(
         stage_sample_budget(usize::from(schedule.symbols_max), scanned_raw).max(u8_budget);
     let split =
         collect_training_and_validation_samples(rows, scan, projected_raw, u12_budget, true);
-    let (u8_train, u8_train_bytes) = split.sub_stride_train(u8_budget);
-    let u8_total_est = run_u8_stage(bpe, &u8_train, u8_train_bytes, scan.present, schedule);
+    let mined = maybe_mine_long_prefixes(&split, schedule);
+    let (u8_train, u8_train_is_head, u8_train_bytes) = split.sub_stride_train(u8_budget);
+    let u8_total_est = run_u8_stage(
+        bpe,
+        short2,
+        &u8_train,
+        &u8_train_is_head,
+        u8_train_bytes,
+        &split,
+        scan.present,
+        schedule,
+        mined.as_ref(),
+    );
     if !u12_beats_margin(
         u8_total_est,
         schedule.u12_floor,
@@ -460,59 +525,251 @@ fn train_and_select_winner<'a, R: RowSource<'a>>(
     ) {
         return (SelectedTable::U8_STASH, Some(split));
     }
-    let winner = run_u12_and_select(bpe, short2, &split, scan.present, schedule);
+    let winner = run_u12_and_select(bpe, short2, &split, scan.present, schedule, mined.as_ref());
     (winner, Some(split))
+}
+
+fn maybe_mine_long_prefixes<'a>(
+    split: &TrainingSplit<'a>,
+    schedule: StageSchedule,
+) -> Option<MinedCandidates<'a>> {
+    if !schedule.mine_long_prefixes || split.train_heads.is_empty() {
+        return None;
+    }
+    let mined = mine_branch_intervals(&split.train_heads, split.source_row_count);
+    (!mined.is_empty()).then_some(mined)
+}
+
+#[inline]
+fn eval_heads_and_scale<'a>(
+    split: &'a TrainingSplit<'a>,
+    schedule: StageSchedule,
+) -> (&'a [(&'a [u8], u32)], f64) {
+    let heads = if !split.val_heads.is_empty() {
+        split.val_heads.as_slice()
+    } else {
+        split.train_heads.as_slice()
+    };
+    let scale = if heads.is_empty() {
+        1.0
+    } else {
+        ((schedule.projected_valid_nonempty as f64) / (heads.len() as f64)).max(1.0)
+    };
+    (heads, scale)
+}
+
+#[inline]
+fn train_heads_scale(split: &TrainingSplit<'_>, schedule: StageSchedule) -> f64 {
+    if split.train_heads.is_empty() {
+        return 1.0;
+    }
+    ((schedule.projected_valid_nonempty as f64) / (split.train_heads.len() as f64)).max(1.0)
+}
+
+/// Prune `candidates` against `slot`'s loaded body table on `split`'s validation/training heads
+/// and store the surviving `LongPrefix`es onto `slot`.
+fn prune_and_attach_long_prefixes<'a>(
+    bpe: &mut BpeWorkspace,
+    short2: &mut Short2Scratch,
+    slot: TableSlot,
+    candidates: &[&'a [u8]],
+    split: &TrainingSplit<'a>,
+    schedule: StageSchedule,
+) {
+    let token_bytes = match slot {
+        TableSlot::U8Stash => 1.0,
+        TableSlot::Active => 1.5,
+    };
+    bpe.ensure_loaded(slot, short2);
+    let (eval_heads, eval_row_scale) = eval_heads_and_scale(split, schedule);
+    let surviving = {
+        let table_bytes = bpe.candidate_table(slot).bytes.as_slice();
+        let index = &bpe.index;
+        let single = &bpe.loaded_single;
+        validation_prune(candidates, eval_heads, eval_row_scale, token_bytes, |p| {
+            count_tokens_with(index, short2, p, table_bytes, single)
+        })
+    };
+    match slot {
+        TableSlot::U8Stash => bpe.u8_stash.set_long_prefixes(&surviving),
+        TableSlot::Active => bpe.active.set_long_prefixes(&surviving),
+    }
 }
 
 /// Train the clean `U8`-native candidate into `bpe.u8_stash`, returning estimated full-block `U8`
 /// total wire bytes (`table + projected payload`).
-fn run_u8_stage(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal U8 stage carrying split, head flags, and optional mined LongPrefix candidates"
+)]
+fn run_u8_stage<'a>(
     bpe: &mut BpeWorkspace,
-    u8_train: &[&[u8]],
+    short2: &mut Short2Scratch,
+    u8_train: &[&'a [u8]],
+    u8_train_is_head: &[bool],
     u8_train_bytes: u32,
+    split: &TrainingSplit<'a>,
     present: [u64; 4],
     schedule: StageSchedule,
+    mined: Option<&MinedCandidates<'a>>,
 ) -> u64 {
     let train_scale = (schedule.projected_raw as f64) / f64::from(u8_train_bytes);
-    let stage = BpeStageParams {
-        train_samples: u8_train,
-        present,
-        distinct_bytes: schedule.distinct_bytes,
-        final_cap: 256,
-        rounds: schedule.bpe_rounds,
-        train_scale,
+    let is_subsampled_probe = schedule.projected_raw > schedule.scanned_raw;
+    let u8_max_lp =
+        LONG_PREFIX_CAP_U8.min(256usize.saturating_sub(usize::from(schedule.distinct_bytes)));
+    let u8_cands: Vec<&'a [u8]> = if let Some(m) = mined
+        && u8_max_lp > 0
+        && !split.train_heads.is_empty()
+    {
+        let train_row_scale = train_heads_scale(split, schedule);
+        m.select(u8_max_lp, train_row_scale, is_subsampled_probe, 1.0)
+    } else {
+        Vec::new()
     };
-    let (u8_selected, u8_train_tokens) = run_token_bpe(bpe, &stage);
-    assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
-    bpe.stash_u8_selected(&u8_selected);
-    let u8_table_wire = bpe.u8_stash.wire_len() as u64;
-    let u8_payload_est = f64_to_usize((u8_train_tokens as f64) * train_scale) as u64;
-    u8_table_wire + u8_payload_est
+
+    if u8_cands.is_empty() {
+        let stage = BpeStageParams {
+            train_samples: u8_train,
+            present,
+            distinct_bytes: schedule.distinct_bytes,
+            final_cap: 256,
+            rounds: schedule.bpe_rounds,
+            train_scale,
+        };
+        let (u8_selected, u8_train_tokens) = run_token_bpe(bpe, &stage);
+        assert!(u8_selected.len() <= 256, "U8 symbol codes are one byte");
+        bpe.stash_u8_selected(&u8_selected);
+        return (bpe.u8_stash.wire_len() as u64)
+            + f64_to_usize((u8_train_tokens as f64) * train_scale) as u64;
+    }
+
+    let (stripped_train, stripped_bytes) =
+        strip_train_samples(u8_train, u8_train_is_head, &u8_cands);
+    let body_cap: u16 = narrow(256 - u8_cands.len());
+    if stripped_bytes == 0 {
+        bpe.seed_u8_stash_singles(present);
+    } else {
+        let stage = BpeStageParams {
+            train_samples: &stripped_train,
+            present,
+            distinct_bytes: schedule.distinct_bytes,
+            final_cap: body_cap,
+            rounds: schedule.bpe_rounds,
+            train_scale,
+        };
+        let (u8_selected, _) = run_token_bpe(bpe, &stage);
+        assert!(
+            u8_selected.len() <= usize::from(body_cap),
+            "U8 body symbols + reserved LongPrefixes must fit 256 codes"
+        );
+        bpe.stash_u8_selected(&u8_selected);
+    }
+
+    prune_and_attach_long_prefixes(bpe, short2, TableSlot::U8Stash, &u8_cands, split, schedule);
+    assert!(
+        bpe.u8_stash.total_symbol_count() <= 256,
+        "U8 body + surviving LongPrefix count must fit in 256"
+    );
+
+    let lp_matcher =
+        SliceLongPrefixMatcher::from_table(&bpe.u8_stash.lp_offsets, &bpe.u8_stash.lp_bytes);
+    let mut u8_train_tokens = 0usize;
+    for (&row, &is_head) in u8_train.iter().zip(u8_train_is_head) {
+        u8_train_tokens +=
+            count_row_tokens_with_lp(bpe, short2, &bpe.u8_stash.bytes, row, is_head, &lp_matcher);
+    }
+    (bpe.u8_stash.wire_len() as u64) + f64_to_usize((u8_train_tokens as f64) * train_scale) as u64
+}
+
+fn train_u12_active_candidate<'a>(
+    bpe: &mut BpeWorkspace,
+    short2: &mut Short2Scratch,
+    split: &TrainingSplit<'a>,
+    present: [u64; 4],
+    schedule: StageSchedule,
+    u12_cands: &[&'a [u8]],
+) {
+    if u12_cands.is_empty() {
+        let stage = LpmBpeStage {
+            split,
+            present,
+            distinct_bytes: schedule.distinct_bytes,
+            final_cap: schedule.symbols_max,
+            rounds: schedule.bpe_rounds,
+            projected_raw: schedule.projected_raw,
+        };
+        let mut active_wide_symbols = run_lpm_bpe_u12(bpe, short2, &stage);
+        active_wide_symbols.sort_unstable();
+        bpe.compact_active_sorted(&active_wide_symbols);
+        return;
+    }
+    let (stripped_train, stripped_bytes) =
+        strip_train_samples(&split.train, &split.train_is_head, u12_cands);
+    let body_cap: u16 = narrow(usize::from(schedule.symbols_max) - u12_cands.len());
+    if stripped_bytes == 0 {
+        bpe.seed_active_singles(present, usize::from(schedule.distinct_bytes));
+    } else {
+        let stripped_split = TrainingSplit {
+            train_is_head: vec![false; stripped_train.len()],
+            train: stripped_train,
+            train_bytes: narrow(stripped_bytes),
+            validation: Vec::new(),
+            validation_is_head: Vec::new(),
+            validation_bytes: 0,
+            train_heads: Vec::new(),
+            val_heads: Vec::new(),
+            source_row_count: 0,
+        };
+        // Preserve the exact row-level sampling ratio `projected_raw / split.train_bytes` on the
+        // stripped remainder so body BPE break-even thresholds stay unbiased.
+        let stripped_projected: u64 = narrow(
+            ((u128::from(schedule.projected_raw) * (stripped_bytes as u128))
+                / u128::from(split.train_bytes))
+            .max(stripped_bytes as u128),
+        );
+        let stage = LpmBpeStage {
+            split: &stripped_split,
+            present,
+            distinct_bytes: schedule.distinct_bytes,
+            final_cap: body_cap,
+            rounds: schedule.bpe_rounds,
+            projected_raw: stripped_projected,
+        };
+        let mut active_wide_symbols = run_lpm_bpe_u12(bpe, short2, &stage);
+        active_wide_symbols.sort_unstable();
+        bpe.compact_active_sorted(&active_wide_symbols);
+    }
+    prune_and_attach_long_prefixes(bpe, short2, TableSlot::Active, u12_cands, split, schedule);
 }
 
 /// Train a dedicated `U12` table on `split.train`, compact it into `bpe.active`, and accept it
 /// iff it beats `bpe.u8_stash` by strictly more than `schedule.margin_percent`% on `eval_samples`.
-fn run_u12_and_select(
+fn run_u12_and_select<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
-    split: &TrainingSplit<'_>,
+    split: &TrainingSplit<'a>,
     present: [u64; 4],
     schedule: StageSchedule,
+    mined: Option<&MinedCandidates<'a>>,
 ) -> SelectedTable {
     let projected_raw = u64_to_usize(schedule.projected_raw);
-    let stage = LpmBpeStage {
-        split,
-        present,
-        distinct_bytes: schedule.distinct_bytes,
-        final_cap: schedule.symbols_max,
-        rounds: schedule.bpe_rounds,
-        projected_raw: schedule.projected_raw,
+    let is_subsampled_probe = schedule.projected_raw > schedule.scanned_raw;
+    let u12_max_lp = LONG_PREFIX_CAP_U12.min(
+        usize::from(schedule.symbols_max).saturating_sub(usize::from(schedule.distinct_bytes)),
+    );
+    let u12_cands: Vec<&'a [u8]> = if let Some(m) = mined
+        && u12_max_lp > 0
+        && !split.train_heads.is_empty()
+    {
+        let train_row_scale = train_heads_scale(split, schedule);
+        m.select(u12_max_lp, train_row_scale, is_subsampled_probe, 1.5)
+    } else {
+        Vec::new()
     };
-    let mut active_wide_symbols = run_lpm_bpe_u12(bpe, short2, &stage);
-    active_wide_symbols.sort_unstable();
-    bpe.compact_active_sorted(&active_wide_symbols);
 
-    let (eval_samples, eval_scale, _has_holdout) = split.eval_samples(projected_raw);
+    train_u12_active_candidate(bpe, short2, split, present, schedule, &u12_cands);
+
+    let (eval_samples, eval_is_head, eval_scale, _has_holdout) = split.eval_samples(projected_raw);
     let u8_total_est = if schedule.distinct_bytes == 256 {
         let eval_bytes: usize = eval_samples.iter().map(|row| row.len()).sum();
         (bpe.u8_stash.wire_len() as u64) + f64_to_usize((eval_bytes as f64) * eval_scale) as u64
@@ -522,18 +779,17 @@ fn run_u12_and_select(
             short2,
             SelectedTable::U8_STASH,
             eval_samples,
+            eval_is_head,
             eval_scale,
         )
     };
-    if bpe.active.spans.len() <= 256 {
-        // U12's larger sample and stepping-stone headroom can coalesce into `<= 256` long phrases
-        // that fit a `U8` table and beat `bpe.u8_stash`. Evaluate as `U8` directly in `bpe.active`
-        // (zero copy or `PhraseIndex` rebuild) and promote if better.
+    if bpe.active.total_symbol_count() <= 256 {
         let wide_as_u8_est = evaluate_candidate(
             bpe,
             short2,
             SelectedTable::ACTIVE_U8,
             eval_samples,
+            eval_is_head,
             eval_scale,
         );
         return if wide_as_u8_est < u8_total_est {
@@ -548,6 +804,7 @@ fn run_u12_and_select(
         short2,
         SelectedTable::ACTIVE_U12,
         eval_samples,
+        eval_is_head,
         eval_scale,
     );
     if u12_beats_margin(
@@ -566,30 +823,49 @@ fn evaluate_candidate(
     short2: &mut Short2Scratch,
     candidate: SelectedTable,
     eval_samples: &[&[u8]],
+    eval_is_head: &[bool],
     eval_scale: f64,
 ) -> u64 {
     bpe.ensure_loaded(candidate.slot, short2);
     let mut eval_tokens = 0usize;
     match candidate.slot {
         TableSlot::U8Stash => {
-            for &row in eval_samples {
-                eval_tokens += count_tokens_with(
-                    &bpe.index,
+            let lp_matcher = SliceLongPrefixMatcher::from_table(
+                &bpe.u8_stash.lp_offsets,
+                &bpe.u8_stash.lp_bytes,
+            );
+            for (&row, &is_head) in eval_samples.iter().zip(eval_is_head) {
+                eval_tokens += count_row_tokens_with_lp(
+                    bpe,
                     short2,
-                    row,
                     &bpe.u8_stash.bytes,
-                    &bpe.loaded_single,
+                    row,
+                    is_head,
+                    &lp_matcher,
                 );
             }
         }
         TableSlot::Active => {
             if !eval_samples.is_empty() {
+                let lp_matcher = SliceLongPrefixMatcher::from_table(
+                    &bpe.active.lp_offsets,
+                    &bpe.active.lp_bytes,
+                );
                 // Record greedy hit counts during evaluation for free so `build_final_table`
                 // packs hot greedy phrases into the first cache lines of `table16`/`lens_pad`.
                 bpe.active.usage.fill(0);
-                for &row in eval_samples {
+                for (&row, &is_head) in eval_samples.iter().zip(eval_is_head) {
+                    let body = if is_head
+                        && !lp_matcher.is_empty()
+                        && let Some((plen, _)) = lp_matcher.match_row(row)
+                    {
+                        eval_tokens += 1;
+                        &row[plen..]
+                    } else {
+                        row
+                    };
                     bpe.index.for_each_match(
-                        row,
+                        body,
                         bpe.active.bytes.as_slice(),
                         &bpe.loaded_single,
                         short2.lut(),
@@ -610,6 +886,32 @@ fn evaluate_candidate(
     let table_wire = bpe.candidate_table(candidate.slot).wire_len() as u64;
     let payload_eval_bytes = candidate.width.payload_byte_len(eval_tokens as u64);
     table_wire + f64_to_usize((payload_eval_bytes as f64) * eval_scale) as u64
+}
+
+/// Count greedy longest-match tokens for `source` directly against `bpe`'s loaded index and
+/// `short2`, matching an optional token-0 `LongPrefix` first when `is_head` is true.
+#[inline(always)]
+fn count_row_tokens_with_lp(
+    bpe: &BpeWorkspace,
+    short2: &Short2Scratch,
+    table_bytes: &[u8],
+    source: &[u8],
+    is_head: bool,
+    lp_matcher: &SliceLongPrefixMatcher<'_>,
+) -> usize {
+    if is_head
+        && !lp_matcher.is_empty()
+        && let Some((plen, _)) = lp_matcher.match_row(source)
+    {
+        return 1 + count_tokens_with(
+            &bpe.index,
+            short2,
+            &source[plen..],
+            table_bytes,
+            &bpe.loaded_single,
+        );
+    }
+    count_tokens_with(&bpe.index, short2, source, table_bytes, &bpe.loaded_single)
 }
 
 /// Count greedy longest-match tokens for `source` directly against `index` and `short2`.
@@ -729,11 +1031,17 @@ fn build_interleaved_token_offsets(
 /// exact_val_tokens)`. Exact `val_tokens` always sums all `val_rows` for payload scaling, while
 /// `token_offsets` interleaves proportional zero-token entries bounded to
 /// [`INTERLEAVED_TOKEN_OFFSETS_MAX`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal probe helper measuring validation token offsets with optional LongPrefix matcher"
+)]
 fn build_validation_token_offsets(
     bpe: &BpeWorkspace,
     short2: &Short2Scratch,
     table_bytes: &[u8],
     val_rows: &[&[u8]],
+    val_is_head: &[bool],
+    lp_matcher: &SliceLongPrefixMatcher<'_>,
     total_slots: usize,
     nonempty_slots: usize,
 ) -> (Vec<u32>, usize) {
@@ -741,18 +1049,18 @@ fn build_validation_token_offsets(
     if empty_slots == 0 || nonempty_slots == 0 {
         let mut token_offsets = Vec::with_capacity(val_rows.len() + 1);
         let mut total_tokens = 0usize;
-        for &row in val_rows {
+        for (&row, &is_head) in val_rows.iter().zip(val_is_head) {
             token_offsets.push(narrow(total_tokens));
             total_tokens +=
-                count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+                count_row_tokens_with_lp(bpe, short2, table_bytes, row, is_head, lp_matcher);
         }
         token_offsets.push(narrow(total_tokens));
         return (token_offsets, total_tokens);
     }
     let mut row_tokens = Vec::with_capacity(val_rows.len());
     let mut total_tokens = 0usize;
-    for &row in val_rows {
-        let toks = count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+    for (&row, &is_head) in val_rows.iter().zip(val_is_head) {
+        let toks = count_row_tokens_with_lp(bpe, short2, table_bytes, row, is_head, lp_matcher);
         total_tokens += toks;
         row_tokens.push(narrow(toks));
     }
@@ -778,42 +1086,81 @@ fn measure_probe_residuals<'a, R: RowSource<'a>>(
     if row_count == 0 {
         return (Vec::new(), 0u64);
     }
-    let table_bytes = &bpe.candidate_table(winner.slot).bytes;
+    let candidate = bpe.candidate_table(winner.slot);
+    let table_bytes = &candidate.bytes;
+    let lp_matcher = SliceLongPrefixMatcher::from_table(&candidate.lp_offsets, &candidate.lp_bytes);
     let width = winner.width;
     let scanned_nonempty = u64_to_usize(scan.rows_valid_nonempty);
     let (total_slots, nonempty_slots) = active_slot_counts.unwrap_or((row_count, scanned_nonempty));
-    if out_of_sample && let Some(s) = split {
-        let (val_rows, val_bytes) = s.validation_rows();
-        if val_bytes > 0 {
-            assert!(
-                val_bytes <= u64_to_usize(scan.rows_raw),
-                "validation rows are a strict subset of scanned rows"
-            );
-            let (token_offsets, val_tokens) = build_validation_token_offsets(
-                bpe,
-                short2,
-                table_bytes,
-                val_rows,
-                total_slots,
-                nonempty_slots,
-            );
-            let val_payload = width.payload_byte_len(val_tokens as u64);
-            let scaled_payload = f64_to_usize(
-                ((val_payload as f64) * (scan.rows_raw as f64) / (val_bytes as f64)).round(),
-            ) as u64;
-            return (token_offsets, scaled_payload);
-        }
+    if out_of_sample
+        && let Some(s) = split
+        && let (val_rows, val_is_head, val_bytes) = s.validation_rows()
+        && val_bytes > 0
+    {
+        assert!(
+            val_bytes <= u64_to_usize(scan.rows_raw),
+            "validation rows are a strict subset of scanned rows"
+        );
+        let (token_offsets, val_tokens) = build_validation_token_offsets(
+            bpe,
+            short2,
+            table_bytes,
+            val_rows,
+            val_is_head,
+            &lp_matcher,
+            total_slots,
+            nonempty_slots,
+        );
+        let val_payload = width.payload_byte_len(val_tokens as u64);
+        let scaled_payload = f64_to_usize(
+            ((val_payload as f64) * (scan.rows_raw as f64) / (val_bytes as f64)).round(),
+        ) as u64;
+        return (token_offsets, scaled_payload);
     }
-    let needs_zero_interleave = total_slots > row_count || nonempty_slots != scanned_nonempty;
-    if needs_zero_interleave {
+    measure_probe_in_sample(
+        bpe,
+        short2,
+        table_bytes,
+        rows,
+        &lp_matcher,
+        width,
+        scanned_nonempty,
+        total_slots,
+        nonempty_slots,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal in-sample probe token counter"
+)]
+fn measure_probe_in_sample<'a, R: RowSource<'a>>(
+    bpe: &BpeWorkspace,
+    short2: &Short2Scratch,
+    table_bytes: &[u8],
+    rows: &R,
+    lp_matcher: &SliceLongPrefixMatcher<'_>,
+    width: SymbolWidth,
+    scanned_nonempty: usize,
+    total_slots: usize,
+    nonempty_slots: usize,
+) -> (Vec<u32>, u64) {
+    let row_count = rows.len();
+    if total_slots > row_count || nonempty_slots != scanned_nonempty {
         let mut nonzero_tokens = Vec::with_capacity(scanned_nonempty);
         let mut total_tokens = 0usize;
         for idx in 0..row_count {
             if let Some(row) = rows.row_opt(idx)
                 && !row.is_empty()
             {
-                let toks =
-                    count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+                let toks = count_row_tokens_with_lp(
+                    bpe,
+                    short2,
+                    table_bytes,
+                    row,
+                    rows.row_is_head(idx),
+                    lp_matcher,
+                );
                 total_tokens += toks;
                 nonzero_tokens.push(narrow(toks));
             }
@@ -827,8 +1174,14 @@ fn measure_probe_residuals<'a, R: RowSource<'a>>(
     for idx in 0..row_count {
         token_offsets.push(narrow(total_tokens));
         if let Some(row) = rows.row_opt(idx) {
-            total_tokens +=
-                count_tokens_with(&bpe.index, short2, row, table_bytes, &bpe.loaded_single);
+            total_tokens += count_row_tokens_with_lp(
+                bpe,
+                short2,
+                table_bytes,
+                row,
+                rows.row_is_head(idx),
+                lp_matcher,
+            );
         }
     }
     token_offsets.push(narrow(total_tokens));
@@ -884,28 +1237,32 @@ fn materialize_winner(
 ) -> (Arc<SymbolTable>, SymbolEncoder) {
     let table = bpe.candidate_table(winner.slot);
     if winner.width == SymbolWidth::U8 {
-        assert!(table.spans.len() <= 256, "U8 symbol codes are one byte");
+        assert!(
+            table.total_symbol_count() <= 256,
+            "U8 symbol codes are one byte"
+        );
     }
     build_final_table(table, winner.width)
 }
 
-/// Build the final `SymbolTable` and `SymbolEncoder` from `table`, ordering symbols by descending
-/// training usage (deterministic tie-break by index) so hot phrases pack into the first cache
-/// lines of `table16` / `lens_pad`.
+/// Build the final `SymbolTable` and `SymbolEncoder` from `table`, ordering body symbols by
+/// descending training usage (deterministic tie-break by index) so hot phrases pack into the first
+/// cache lines of `table16` / `lens_pad`, and preserving any surviving token-0 `LongPrefix` tier.
 fn build_final_table(
     table: &CandidateTable,
     width: SymbolWidth,
 ) -> (Arc<SymbolTable>, SymbolEncoder) {
-    let symbol_count = table.spans.len();
+    let body_count = table.spans.len();
+    let total_count = table.total_symbol_count();
     assert_eq!(
         table.usage.len(),
-        symbol_count,
+        body_count,
         "usage holds one count per phrase, so ordering by it ranks the right phrases"
     );
-    let mut ordered: Vec<usize> = (0..symbol_count).collect();
+    let mut ordered: Vec<usize> = (0..body_count).collect();
     ordered.sort_unstable_by_key(|&index| (Reverse(table.usage[index]), index));
 
-    let table_capacity = symbol_table_capacity(width, symbol_count);
+    let table_capacity = symbol_table_capacity(width, total_count);
     let mut lens_pad = vec![0u8; table_capacity];
     let mut table16 = vec![[0u8; 16]; table_capacity];
     let mut len_max = 0u8;
@@ -918,12 +1275,13 @@ fn build_final_table(
         len_max = len_max.max(lens_pad[target_id]);
     }
 
-    let symbol_table = Arc::new(SymbolTable::new(
+    let symbol_table = Arc::new(SymbolTable::new_with_long_prefixes(
         width,
         lens_pad,
         table16,
-        narrow(symbol_count),
+        narrow(body_count),
         len_max,
+        (table.lp_offsets.clone(), table.lp_bytes.clone()),
     ));
     symbol_table.assert_wire_rules();
     let encoder = SymbolEncoder::from_symbol_table(Arc::clone(&symbol_table));
@@ -1047,18 +1405,32 @@ mod tests {
         );
         let mut scratch = EncodeScratch::default();
         let (tbl, _enc) =
-            SymbolTable::train_scaled(&src2, raw2, &CodecConfig::default(), &mut scratch);
+            SymbolTable::train_scaled(&src2, raw2, &CodecConfig::default(), false, &mut scratch);
         assert!(tbl.symbol_count() > 0 && s2.iter().all(|row| tbl.might_contain_bytes(row)));
     }
 
-    fn assert_probe_matches(rows: &[&[u8]], target: usize, want_w: SymbolWidth) {
+    fn assert_probe_matches(
+        rows: &[&[u8]],
+        target: usize,
+        mine_long_prefixes: bool,
+        want_w: SymbolWidth,
+    ) {
         let cfg = CodecConfig::default();
         let mut scratch = EncodeScratch::default();
-        let (tbl, enc) = SymbolTable::train_scaled(&rows, target, &cfg, &mut scratch);
+        let (tbl, enc) =
+            SymbolTable::train_scaled(&rows, target, &cfg, mine_long_prefixes, &mut scratch);
         let (mut ref_off, mut ref_pay) = (Vec::new(), Vec::new());
         enc.encode_rows_uniform(&rows, scratch.short2_mut(), &mut ref_off, &mut ref_pay);
-        let p = SymbolTable::probe_wire_sizes(&rows, target, &cfg, false, None, &mut scratch)
-            .expect("probe");
+        let p = SymbolTable::probe_wire_sizes(
+            &rows,
+            target,
+            &cfg,
+            mine_long_prefixes,
+            false,
+            None,
+            &mut scratch,
+        )
+        .expect("probe");
         assert_eq!(
             (
                 p.table_wire_len as usize,
@@ -1083,7 +1455,8 @@ mod tests {
             })
             .collect();
         let u8_r: Vec<&[u8]> = u8_s.iter().map(Vec::as_slice).collect();
-        assert_probe_matches(&u8_r, 8 * 1024, SymbolWidth::U8);
+        assert_probe_matches(&u8_r, 8 * 1024, false, SymbolWidth::U8);
+        assert_probe_matches(&u8_r, 8 * 1024, true, SymbolWidth::U8);
 
         let vocab: Vec<Vec<u8>> = (0..320usize)
             .map(|id| {
@@ -1106,7 +1479,7 @@ mod tests {
             })
             .collect();
         let u12_r: Vec<&[u8]> = u12_s.iter().map(Vec::as_slice).collect();
-        assert_probe_matches(&u12_r, 512 * 1024, SymbolWidth::U12);
+        assert_probe_matches(&u12_r, 512 * 1024, false, SymbolWidth::U12);
 
         let empty: &[&[u8]] = &[b"", b""];
         let mut scratch = EncodeScratch::default();
@@ -1115,6 +1488,7 @@ mod tests {
                 &empty,
                 0,
                 &CodecConfig::default(),
+                true,
                 false,
                 None,
                 &mut scratch,
@@ -1269,8 +1643,13 @@ mod tests {
         let rows = rows_vec.as_slice();
         let total_raw: usize = rows.iter().map(|r| r.len()).sum();
         let mut scratch = EncodeScratch::default();
-        let (tbl, _enc) =
-            SymbolTable::train_scaled(&rows, total_raw * 4, &CodecConfig::default(), &mut scratch);
+        let (tbl, _enc) = SymbolTable::train_scaled(
+            &rows,
+            total_raw * 4,
+            &CodecConfig::default(),
+            false,
+            &mut scratch,
+        );
         assert_eq!(tbl.width(), SymbolWidth::U12);
         assert!(
             usize::from(tbl.symbol_count()) >= 3900,
@@ -1310,7 +1689,7 @@ mod tests {
     #[test]
     fn u12_break_even_gate_skips_short_rows_and_high_compression_blocks() {
         // 1. Short-row 1M x 2B block: P_12_min = ceil(1.5 * 1M) = 1.5M, so U8 at ~1.0M skips U12.
-        let floor_short = u12_wire_floor(2_000_000, 1_000_000, 64);
+        let floor_short = u12_wire_floor(2_000_000, 1_000_000, 64, false);
         assert_eq!(floor_short, 1_500_000 + (4 + 128 + 3 * 193));
         assert!(!u12_beats_margin(1_050_000, floor_short, 3));
         assert!(!u12_beats_margin(1_500_000, floor_short, 0));
@@ -1318,7 +1697,7 @@ mod tests {
         // 2. High-compression 1 MiB block: P_12_min = ceil(1.5 * ceil(1 MiB / 16)) = 98,304 B.
         //    When U8 already achieves <= 100 KiB total, U12 cannot clear even 0% or 3% margin.
         let raw_1mib = 1024 * 1024u64;
-        let floor_1mib = u12_wire_floor(raw_1mib, 8_192, 64);
+        let floor_1mib = u12_wire_floor(raw_1mib, 8_192, 64, false);
         assert_eq!(floor_1mib, 98_304 + (4 + 128 + 3 * 193));
         assert!(!u12_beats_margin(100_000, floor_1mib, 3));
         //    When U8 is 300 KiB, U12 is allowed to compete.
@@ -1342,7 +1721,7 @@ mod tests {
         let raw = u64_to_usize(scan.scanned_raw());
         let split = collect_training_and_validation_samples(&rows, &scan, raw, 64 * 1024, true);
 
-        let (u8_train, u8_bytes) = split.sub_stride_train(16 * 1024);
+        let (u8_train, _u8_heads, u8_bytes) = split.sub_stride_train(16 * 1024);
         assert!(u8_bytes > 0);
         // U8 train must remain strictly disjoint from U12 validation.
         let val_set: HashSet<&[u8]> = split.validation.iter().copied().collect();
@@ -1484,6 +1863,7 @@ mod tests {
             &random_refs.as_slice(),
             random_raw,
             &CodecConfig::default(),
+            true,
             &mut scratch,
         );
         assert_eq!(random_tbl.width(), SymbolWidth::U8);
@@ -1509,6 +1889,7 @@ mod tests {
                     &refs.as_slice(),
                     raw,
                     &CodecConfig::default(),
+                    false,
                     &mut scratch,
                 );
                 assert_eq!(tbl.width(), SymbolWidth::U12);
@@ -1526,6 +1907,7 @@ mod tests {
             &skewed_refs.as_slice(),
             skewed_raw * 4,
             &CodecConfig::default(),
+            false,
             &mut scratch,
         );
         assert_eq!(skewed_tbl.width(), SymbolWidth::U12);
@@ -1595,8 +1977,13 @@ mod tests {
         let total_raw: usize = rows.iter().map(|r| r.len()).sum();
 
         let mut scratch = EncodeScratch::default();
-        let (tbl, enc) =
-            SymbolTable::train_scaled(&rows, total_raw, &CodecConfig::default(), &mut scratch);
+        let (tbl, enc) = SymbolTable::train_scaled(
+            &rows,
+            total_raw,
+            &CodecConfig::default(),
+            false,
+            &mut scratch,
+        );
         assert_eq!(tbl.width(), SymbolWidth::U8);
         assert!(usize::from(tbl.symbol_count()) <= 256);
         let mut payload = Vec::new();

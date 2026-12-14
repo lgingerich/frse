@@ -68,23 +68,147 @@ fn arbitrary_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
             ]),
             0..96
         ),
+        // 4. Shared `const_prefix` with exact-prefix matches, valid empty strings, NULLs, and
+        //    mixed tails (triggers `const_prefix` with `ALLOWS_EMPTY ∈ {0,1}` × Direct/Delta16 ×
+        //    Raw/Symbol/Radix).
+        (
+            prop::sample::select(vec![
+                b"https://const-prefix.example.org/api/".to_vec(),
+                b"urn:uuid:".to_vec(),
+                b"0x".to_vec(),
+                b"/".to_vec(),
+            ]),
+            prop::collection::vec(
+                prop::option::weighted(
+                    0.85,
+                    prop_oneof![
+                        2 => Just(None), // valid empty ""
+                        2 => Just(Some(Vec::new())), // exact const_prefix match (body_len == 0)
+                        6 => prop::collection::vec(
+                            prop::sample::select(b"0123456789abcdef".to_vec()),
+                            1..36
+                        ).prop_map(Some),
+                        3 => prop::collection::vec(any::<u8>(), 1..24).prop_map(Some),
+                    ],
+                ),
+                4..96,
+            ),
+        )
+            .prop_map(|(cp, items)| {
+                items
+                    .into_iter()
+                    .map(|opt_row| {
+                        opt_row.map(|opt_body| match opt_body {
+                            None => Vec::new(),
+                            Some(body) => {
+                                let mut row = cp.clone();
+                                row.extend_from_slice(&body);
+                                row
+                            }
+                        })
+                    })
+                    .collect()
+            }),
+        // 5. Nested `LongPrefix` (`17..=72 B`) + unmatched + empty + NULLs (exercises `SymbolTable`
+        //    token-0 `LongPrefix` mining, pruning, decode, and NFA/Verdict queries).
+        prop::collection::vec(
+            (
+                0u8..6,
+                prop::option::weighted(
+                    0.85,
+                    prop::collection::vec(
+                        prop::sample::select(b"abcdefghijklmnopqrstuvwxyz0123456789/_-".to_vec()),
+                        0..32
+                    )
+                ),
+            ),
+            8..110
+        )
+        .prop_map(|items| {
+            let prefixes = [
+                b"https://service.example.org/v1/".as_slice(),
+                b"https://service.example.org/v1/orders/us-east-1/".as_slice(),
+                b"https://service.example.org/v2/catalog/eu-west-1/".as_slice(),
+                b"arn:aws:lambda:us-west-2:123456789012:function:".as_slice(),
+                b"unmatched_".as_slice(),
+                b"".as_slice(),
+            ];
+            items
+                .into_iter()
+                .map(|(pidx, opt_tail)| {
+                    opt_tail.map(|mut tail| {
+                        let mut row = prefixes[pidx as usize].to_vec();
+                        row.append(&mut tail);
+                        row
+                    })
+                })
+                .collect()
+        }),
+        // 6. `RadixMultiPrefix` (multiple URL/ARN prefixes + hex/Base64url tails + outliers +
+        //    NULLs + valid empty rows).
+        (
+            any::<bool>(),
+            prop::collection::vec(
+                (
+                    0u8..5,
+                    prop::option::weighted(0.88, prop::collection::vec(any::<u8>(), 16..33)),
+                    any::<bool>(),
+                ),
+                16..110,
+            ),
+        )
+            .prop_map(|(use_b64, items)| {
+                let prefixes = [
+                    b"https://s3.us-east-1.example.org/obj/".as_slice(),
+                    b"https://s3.eu-west-1.example.org/obj/".as_slice(),
+                    b"arn:aws:s3:::prod-lake/blob/".as_slice(),
+                    b"gs://archive-bucket/sha/".as_slice(),
+                    b"".as_slice(),
+                ];
+                let alpha: &[u8] = if use_b64 {
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                } else {
+                    b"0123456789abcdef"
+                };
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (pidx, opt_seed, dirty))| {
+                        opt_seed.map(|seed| {
+                            if pidx == 4 && idx % 17 == 0 {
+                                return Vec::new();
+                            }
+                            let mut row = prefixes[pidx as usize].to_vec();
+                            if dirty && idx % 29 == 0 {
+                                row.extend_from_slice(b"OUTLIER!?");
+                            } else {
+                                for b in seed {
+                                    row.push(alpha[(b as usize) % alpha.len()]);
+                                }
+                            }
+                            row
+                        })
+                    })
+                    .collect()
+            }),
     ]
 }
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 48,
+        cases: 64,
         ..ProptestConfig::default()
     })]
 
     /// Differential property test: compare FRSE
     /// encode/decode/wire/ref/range/indices/filters/pruning against naive `Vec<Option<Vec<u8>>>`
-    /// ground truth.
+    /// ground truth across both `store_validity(true)` and `store_validity(false)`.
     #[test]
     fn differential_roundtrip_columnar_ref_and_queries(
         column in arbitrary_column(),
         checksum in any::<bool>(),
         use_u8_only in any::<bool>(),
+        store_validity in any::<bool>(),
         probe in prop::collection::vec(any::<u8>(), 0..20),
     ) {
         let raw_slices: Vec<&[u8]> = column
@@ -96,13 +220,26 @@ proptest! {
         let validity_bytes = build_validity(&mask);
 
         let config = crate::test_config(if use_u8_only { 256 } else { 1024 }, 2)
-            .with_checksum(checksum);
+            .with_checksum(checksum)
+            .with_store_validity(store_validity);
         let codec = FrseCodec::with_config(config);
         let mut input = frse::EncodeInput::slices(&raw_slices);
         if has_any_null {
             input = input.with_validity(validity_bytes.as_slice());
         }
         let buf = codec.encode_with(input).unwrap();
+
+        // When `store_validity(false)`, NULLs are stored as valid empty `b""` (except all-NULL
+        // blocks without validity still decode every row as valid `b""`).
+        let expected_col: Vec<Option<Vec<u8>>> = if store_validity {
+            column
+        } else {
+            column
+                .into_iter()
+                .map(|opt| Some(opt.unwrap_or_default()))
+                .collect()
+        };
+        let expected_has_nulls = store_validity && has_any_null;
 
         // 1. Wire roundtrip + exact accounting + trusted/checksummed/untrusted parity.
         let wire = buf.as_bytes();
@@ -112,17 +249,17 @@ proptest! {
         if checksum {
             trusted.verify_checksum().unwrap();
         }
-        prop_assert_eq!(trusted.row_count() as usize, column.len());
-        prop_assert_eq!(trusted.has_nulls(), has_any_null);
+        prop_assert_eq!(trusted.row_count() as usize, expected_col.len());
+        prop_assert_eq!(trusted.has_nulls(), expected_has_nulls);
 
         // 2. Sequential decode_all, range, indices, exact RA.
         let mut decoded_data = Vec::new();
         let mut offsets = Vec::new();
         roundtrip.decode().all(&mut decoded_data, &mut offsets);
-        prop_assert_eq!(offsets.len(), column.len() + 1);
+        prop_assert_eq!(offsets.len(), expected_col.len() + 1);
 
         let mut row_buf = Vec::new();
-        for (row_idx, expected_opt) in (0u32..).zip(&column) {
+        for (row_idx, expected_opt) in (0u32..).zip(&expected_col) {
             prop_assert_eq!(roundtrip.rows().is_valid(row_idx).unwrap(), expected_opt.is_some());
             let row = row_idx as usize;
             let actual = &decoded_data[offsets[row] as usize..offsets[row + 1] as usize];
@@ -156,8 +293,8 @@ proptest! {
             }
         }
 
-        if !column.is_empty() {
-            let num_rows = u32::try_from(column.len()).unwrap();
+        if !expected_col.is_empty() {
+            let num_rows = u32::try_from(expected_col.len()).unwrap();
             let mid = num_rows / 2;
             let mut range_data = Vec::new();
             let mut range_offsets = Vec::new();
@@ -167,7 +304,7 @@ proptest! {
             for (local_idx, row_idx) in (mid..num_rows).enumerate() {
                 let (start, end) = (range_offsets[local_idx], range_offsets[local_idx + 1]);
                 let actual = &range_data[start as usize..end as usize];
-                prop_assert_eq!(actual, column[row_idx as usize].as_deref().unwrap_or(&[]));
+                prop_assert_eq!(actual, expected_col[row_idx as usize].as_deref().unwrap_or(&[]));
             }
 
             let indices: Vec<u32> = vec![num_rows - 1, 0, mid, 0];
@@ -179,25 +316,33 @@ proptest! {
             for (local_idx, &row_id) in indices.iter().enumerate() {
                 let actual = &indexed_data
                     [indexed_offsets[local_idx] as usize..indexed_offsets[local_idx + 1] as usize];
-                prop_assert_eq!(actual, column[row_id as usize].as_deref().unwrap_or(&[]));
+                prop_assert_eq!(actual, expected_col[row_id as usize].as_deref().unwrap_or(&[]));
             }
         }
 
         // 3. Zone-map / pruning zero-false-negative invariant.
-        let true_min = column.iter().filter_map(Option::as_deref).min();
-        let true_max = column.iter().filter_map(Option::as_deref).max();
+        let true_min = expected_col.iter().filter_map(Option::as_deref).min();
+        let true_max = expected_col.iter().filter_map(Option::as_deref).max();
         let expected_mm = true_min
             .zip(true_max)
             .map(|(lo, hi)| (lo.to_vec(), hi.to_vec()));
         prop_assert_eq!(roundtrip.compute_min_max(), expected_mm);
-        for row in column.iter().filter_map(Option::as_deref) {
+        for row in expected_col.iter().filter_map(Option::as_deref) {
             prop_assert!(roundtrip.prune().might_contain(row));
             prop_assert!(trusted.prune().might_contain(row));
             prop_assert!(trusted.prune().might_contain_prefix(&row[..row.len() / 2]));
+            let mut sub_like = vec![b'%'];
+            for &b in &row[row.len() / 2..] {
+                if matches!(b, b'%' | b'_' | b'\\') {
+                    sub_like.push(b'\\');
+                }
+                sub_like.push(b);
+            }
+            prop_assert!(trusted.prune().might_contain_like(&sub_like));
         }
 
         // 4. Filter operators with & without selection_mask match naive ground truth.
-        let word_count = column.len().div_ceil(64);
+        let word_count = expected_col.len().div_ceil(64);
         let alternating_mask = vec![0x5555_AAAA_5555_AAAAu64; word_count];
         let mut bitmap = Vec::new();
         for selection_mask in [None, Some(alternating_mask.as_slice())] {
@@ -216,7 +361,7 @@ proptest! {
             filter
                 .eq(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 prop_assert_eq!(
                     bit_is_set(&bitmap, row_idx),
                     is_allowed(row_idx) && opt_row.as_deref() == Some(probe.as_slice())
@@ -225,7 +370,7 @@ proptest! {
             filter
                 .ne(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 prop_assert_eq!(
                     bit_is_set(&bitmap, row_idx),
                     is_allowed(row_idx)
@@ -235,7 +380,7 @@ proptest! {
             filter
                 .lt(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 prop_assert_eq!(
                     bit_is_set(&bitmap, row_idx),
                     is_allowed(row_idx)
@@ -245,7 +390,7 @@ proptest! {
             filter
                 .le(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 prop_assert_eq!(
                     bit_is_set(&bitmap, row_idx),
                     is_allowed(row_idx)
@@ -255,7 +400,7 @@ proptest! {
             filter
                 .starts_with(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 prop_assert_eq!(
                     bit_is_set(&bitmap, row_idx),
                     is_allowed(row_idx)
@@ -265,7 +410,7 @@ proptest! {
             filter
                 .ends_with(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 prop_assert_eq!(
                     bit_is_set(&bitmap, row_idx),
                     is_allowed(row_idx)
@@ -275,7 +420,7 @@ proptest! {
             filter
                 .contains(&probe, &mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 let expected_match = is_allowed(row_idx)
                     && opt_row.as_deref().is_some_and(|row| {
                         probe.is_empty()
@@ -286,7 +431,7 @@ proptest! {
             filter
                 .is_null(&mut bitmap)
                 .expect("selection mask covers every row");
-            for (row_idx, opt_row) in column.iter().enumerate() {
+            for (row_idx, opt_row) in expected_col.iter().enumerate() {
                 prop_assert_eq!(
                     bit_is_set(&bitmap, row_idx),
                     is_allowed(row_idx) && opt_row.is_none()

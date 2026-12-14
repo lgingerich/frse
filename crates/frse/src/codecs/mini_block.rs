@@ -540,6 +540,15 @@ fn check_packed_group_padding(
 pub(crate) const INDEXED_HEADER_BYTES: usize = 4;
 
 impl MiniBlockIds {
+    /// Exact serialized byte length produced by [`Self::write_indexed_wire`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn indexed_wire_len(&self) -> usize {
+        INDEXED_HEADER_BYTES
+            + self.group_constant.len() * 2 * size_of::<u32>()
+            + self.packed_data.len()
+    }
+
     /// Serialize this `MiniBlockIds` array in the zero-copy fixed-stride indexed wire format:
     /// `[bit_width: u8][0, 0, 0][group_constant: u32 * G][group_offsets: u32 * G][packed_data]`.
     ///

@@ -88,12 +88,22 @@ pub(super) const LEN_MASK: [u64; 9] = [
 /// fits the trainer's fixed-size tables.
 pub(super) const SYMBOLS_MAX: usize = *CodecConfig::SYMBOLS_MAX_RANGE.end() as usize;
 
-/// Maximum byte length of a single phrase (`16` bytes -> single 128-bit `u8x16` load/store).
+/// Maximum byte length of a single body phrase (`16` bytes -> single 128-bit `u8x16` load/store).
 pub(crate) const PHRASE_LEN_MAX: u8 = 16;
+
+/// Minimum byte length of a token-0 `LongPrefix` phrase (`17` bytes, strictly longer than body
+/// `table16` phrases).
+pub(crate) const LONG_PREFIX_LEN_MIN: usize = 17;
+
+/// Maximum byte length of a token-0 `LongPrefix` phrase (`17 + 255 = 272` bytes, encoded as a
+/// single `u8` `len - 17` on the wire).
+pub(crate) const LONG_PREFIX_LEN_MAX: usize = LONG_PREFIX_LEN_MIN + (u8::MAX as usize);
 
 const _: () = assert!(SYMBOLS_MAX == (1usize << 12));
 const _: () = assert!(SYMBOLS_MAX.is_power_of_two());
 const _: () = assert!(PHRASE_LEN_MAX as usize == 16);
+const _: () = assert!(LONG_PREFIX_LEN_MIN == (PHRASE_LEN_MAX as usize) + 1);
+const _: () = assert!(LONG_PREFIX_LEN_MAX == 272);
 // 4-phrase unrolled SIMD decode writes up to `4 * PHRASE_LEN_MAX` bytes within output tail padding.
 const _: () = assert!(DECODE_BUFFER_PADDING as usize >= 4 * (PHRASE_LEN_MAX as usize));
 
@@ -168,23 +178,35 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
 
 /// Zero-escape phrase dictionary with power-of-two padded 16B-stride L1d decode tables (`256` for
 /// `U8`, `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`) enabling zero-bounds-check safe-Rust
-/// indexing.
+/// indexing, plus an optional token-0 `LongPrefix` tier (`17..=272 B` phrases at codes
+/// `body_count..(body_count + prefix_count)`).
 ///
-/// Fields are private: every table is built by [`SymbolTable::new`], which asserts the shape
-/// invariants the decode tables rely on.
+/// Fields are private: every table is built by [`SymbolTable::new`] or
+/// [`SymbolTable::new_with_long_prefixes`], which assert the shape invariants the decode tables
+/// rely on.
 #[derive(Debug)]
 pub(crate) struct SymbolTable {
     width: SymbolWidth,
-    /// Power-of-two padded phrase lengths (`0` when empty) for zero-bounds-check lookup.
+    /// Power-of-two padded body phrase lengths (`0` when empty) for zero-bounds-check lookup.
+    /// Sized to `symbol_table_capacity(width, body_count + prefix_count)`.
     lens_pad: Vec<u8>,
-    /// Power-of-two padded 16B-stride phrase entries (`0` when empty).
+    /// Power-of-two padded 16B-stride body phrase entries (`0` when empty).
+    /// Sized to `symbol_table_capacity(width, body_count + prefix_count)`.
     table16: Vec<[u8; 16]>,
-    /// Number of active symbols (`<= 256` for `U8`, `<= SYMBOLS_MAX` for `U12`).
-    symbol_count: u16,
-    /// Maximum phrase length present in this dictionary (`0` if empty, else `1..=16`).
+    /// Number of active body phrases in `table16` (`0..body_count`, lengths `1..=16`).
+    body_count: u16,
+    /// Number of active token-0 `LongPrefix` phrases (`body_count..symbol_count`, lengths
+    /// `17..=272`). Always `0` when `body_count == 0`.
+    prefix_count: u16,
+    /// Monotonic byte offsets (`len == prefix_count + 1` when `prefix_count > 0`, empty when `0`)
+    /// indexing `prefix_bytes`.
+    prefix_offsets: Vec<u32>,
+    /// Contiguous raw bytes of all `LongPrefix` phrases (empty when `prefix_count == 0`).
+    prefix_bytes: Vec<u8>,
+    /// Maximum body phrase length present in `table16` (`0` if empty, else `1..=16`).
     len_max: u8,
     /// Lazily computed 256-bit presence bitmask of every byte occurring in at least one active
-    /// phrase.
+    /// body or `LongPrefix` phrase.
     present_bytes: OnceLock<[u64; 4]>,
 }
 
@@ -199,7 +221,10 @@ impl Clone for SymbolTable {
             width: self.width,
             lens_pad: self.lens_pad.clone(),
             table16: self.table16.clone(),
-            symbol_count: self.symbol_count,
+            body_count: self.body_count,
+            prefix_count: self.prefix_count,
+            prefix_offsets: self.prefix_offsets.clone(),
+            prefix_bytes: self.prefix_bytes.clone(),
             len_max: self.len_max,
             present_bytes,
         }
@@ -209,16 +234,18 @@ impl Clone for SymbolTable {
 impl PartialEq for SymbolTable {
     fn eq(&self, other: &Self) -> bool {
         self.width == other.width
-            && self.symbol_count == other.symbol_count
+            && self.body_count == other.body_count
+            && self.prefix_count == other.prefix_count
             && self.len_max == other.len_max
             && self.lens_pad == other.lens_pad
             && self.table16 == other.table16
+            && self.prefix_offsets == other.prefix_offsets
+            && self.prefix_bytes == other.prefix_bytes
     }
 }
 
 impl Eq for SymbolTable {}
 
-/// Borrowed compressed symbol token stream paired with its [`SymbolTable`] and per-row token
 /// Byte offset of `U12` token `token_index` in a packed payload (12 bits per token).
 ///
 /// Floor division on purpose: an odd token starts at the high nibble of the byte this returns.
@@ -228,13 +255,7 @@ pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
 }
 
 impl SymbolTable {
-    /// The one constructor. Asserts the O(1) shape invariants: at most `SYMBOLS_MAX` symbols
-    /// (256 for `U8`), both tables padded to the width's capacity tier, and `len_max` in
-    /// `1..=16` exactly when the table is non-empty.
-    ///
-    /// The per-phrase rules (no empty phrase, `len_max` equals the real maximum) cost a scan of
-    /// the table: the wire reader already rejects violations with typed errors, and the trainer
-    /// asserts them via `assert_wire_rules`, so they are not repeated here.
+    /// Construct a body-only `SymbolTable` (no `LongPrefix` tier).
     #[must_use]
     pub(crate) fn new(
         width: SymbolWidth,
@@ -243,15 +264,67 @@ impl SymbolTable {
         symbol_count: u16,
         len_max: u8,
     ) -> Self {
-        let count = usize::from(symbol_count);
+        Self::new_with_long_prefixes(
+            width,
+            lens_pad,
+            table16,
+            symbol_count,
+            len_max,
+            (Vec::new(), Vec::new()),
+        )
+    }
+
+    /// Construct a `SymbolTable` with an optional token-0 `LongPrefix` tier (`17..=272 B`).
+    ///
+    /// Asserts the O(1) shape invariants: total `body_count + prefix_count <= SYMBOLS_MAX`
+    /// (`<= 256` for `U8`), `table16`/`lens_pad` padded to `symbol_table_capacity(width,
+    /// body_count + prefix_count)`, `len_max` in `1..=16` iff `body_count > 0`, and
+    /// `prefix_count > 0` only when `body_count > 0` with valid monotonic `prefix_offsets`.
+    #[must_use]
+    pub(crate) fn new_with_long_prefixes(
+        width: SymbolWidth,
+        lens_pad: Vec<u8>,
+        table16: Vec<[u8; 16]>,
+        body_count: u16,
+        len_max: u8,
+        long_prefixes: (Vec<u32>, Vec<u8>),
+    ) -> Self {
+        let (prefix_offsets, prefix_bytes) = long_prefixes;
+        let prefix_count = if prefix_offsets.is_empty() {
+            assert!(
+                prefix_bytes.is_empty(),
+                "prefix_bytes must be empty when prefix_offsets is empty"
+            );
+            0usize
+        } else {
+            assert!(
+                prefix_offsets.len() >= 2,
+                "non-empty prefix_offsets must have at least one prefix"
+            );
+            assert_eq!(prefix_offsets[0], 0, "prefix_offsets must start at 0");
+            assert_eq!(
+                *prefix_offsets.last().expect("non-empty prefix_offsets") as usize,
+                prefix_bytes.len(),
+                "prefix_offsets last entry must match prefix_bytes length"
+            );
+            prefix_offsets.len() - 1
+        };
+        let body = usize::from(body_count);
+        if prefix_count > 0 {
+            assert!(
+                body > 0,
+                "a SymbolTable with long prefixes must have at least one body symbol"
+            );
+        }
+        let total_count = body + prefix_count;
         assert!(
-            count <= SYMBOLS_MAX,
+            total_count <= SYMBOLS_MAX,
             "a symbol table holds at most SYMBOLS_MAX phrases"
         );
         if width == SymbolWidth::U8 {
-            assert!(count <= 256, "U8 symbol codes are one byte");
+            assert!(total_count <= 256, "U8 symbol codes are one byte");
         }
-        let capacity = symbol_table_capacity(width, count);
+        let capacity = symbol_table_capacity(width, total_count);
         assert_eq!(
             lens_pad.len(),
             capacity,
@@ -267,7 +340,7 @@ impl SymbolTable {
             "a symbol phrase fits one 16-byte table entry"
         );
         assert_eq!(
-            count == 0,
+            body == 0,
             len_max == 0,
             "len_max is 0 exactly when the table is empty"
         );
@@ -275,7 +348,10 @@ impl SymbolTable {
             width,
             lens_pad,
             table16,
-            symbol_count,
+            body_count,
+            prefix_count: crate::util::narrow(prefix_count),
+            prefix_offsets,
+            prefix_bytes,
             len_max,
             present_bytes: OnceLock::new(),
         }
@@ -294,25 +370,47 @@ impl SymbolTable {
         self.width
     }
 
-    /// Number of active symbols.
+    /// Number of active `1..=16 B` body phrases (`0..body_count`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn body_count(&self) -> u16 {
+        self.body_count
+    }
+
+    /// Number of active `17..=272 B` token-0 `LongPrefix` phrases (`body_count..symbol_count`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn prefix_count(&self) -> u16 {
+        self.prefix_count
+    }
+
+    /// True iff this dictionary carries one or more token-0 `LongPrefix` phrases.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_long_prefixes(&self) -> bool {
+        self.prefix_count > 0
+    }
+
+    /// Total number of active symbols (`body_count + prefix_count`).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn symbol_count(&self) -> u16 {
-        self.symbol_count
+        self.body_count + self.prefix_count
     }
 
-    /// True iff this dictionary contains at least one multi-byte phrase (`len_max > 1`).
+    /// True iff this dictionary contains at least one multi-byte phrase (`len_max > 1` or any
+    /// `LongPrefix`).
     ///
-    /// An empty (`len_max == 0`) or single-byte-only (`len_max == 1`) dictionary can never shrink
-    /// raw bytes, so callers can skip symbol encoding immediately.
+    /// An empty (`len_max == 0`) or single-byte-only (`len_max == 1`, `prefix_count == 0`)
+    /// dictionary can never shrink raw bytes, so callers can skip symbol encoding immediately.
     #[inline(always)]
     #[must_use]
     pub(crate) const fn has_multi_byte_phrases(&self) -> bool {
-        self.len_max > 1
+        self.len_max > 1 || self.prefix_count > 0
     }
 
     /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or a power-of-two tier
-    /// in `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`).
+    /// in `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`, covering `symbol_count()`).
     #[inline(always)]
     #[must_use]
     pub(crate) fn table_capacity(&self) -> usize {
@@ -348,7 +446,7 @@ impl SymbolTable {
         (table, lens)
     }
 
-    /// Borrow the exact byte slice for symbol `symbol_index` (`symbol_index < self.symbol_count`).
+    /// Borrow the exact byte slice for body symbol `symbol_index` (`symbol_index < self.body_count`).
     /// `usize`: a per-value helper whose argument only indexes the decode tables.
     #[inline(always)]
     #[must_use]
@@ -357,7 +455,7 @@ impl SymbolTable {
         &self.table16[symbol_index][..len]
     }
 
-    /// Exact byte length of symbol `symbol_index` (`symbol_index < self.symbol_count`) without
+    /// Exact byte length of body symbol `symbol_index` (`symbol_index < self.body_count`) without
     /// slicing into `table16`.
     #[inline(always)]
     #[must_use]
@@ -365,16 +463,60 @@ impl SymbolTable {
         usize::from(self.lens_pad[symbol_index])
     }
 
-    /// True iff every byte across all active phrases in this dictionary is ASCII (`<= 0x7F`).
+    /// Borrow the exact byte slice for `LongPrefix` `prefix_index` (`0..self.prefix_count`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn long_prefix(&self, prefix_index: usize) -> &[u8] {
+        let start = self.prefix_offsets[prefix_index] as usize;
+        let end = self.prefix_offsets[prefix_index + 1] as usize;
+        &self.prefix_bytes[start..end]
+    }
+
+    /// Borrow the exact byte slice for any active symbol `symbol_index` (`0..self.symbol_count()`),
+    /// spanning both `table16` body phrases (`0..body_count`) and token-0 `LongPrefix`es
+    /// (`body_count..symbol_count`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn any_phrase(&self, symbol_index: usize) -> &[u8] {
+        let body = usize::from(self.body_count);
+        if symbol_index < body {
+            self.phrase(symbol_index)
+        } else {
+            self.long_prefix(symbol_index - body)
+        }
+    }
+
+    /// Exact byte length of any active symbol `symbol_index` (`0..self.symbol_count()`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn any_phrase_len(&self, symbol_index: usize) -> usize {
+        let body = usize::from(self.body_count);
+        if symbol_index < body {
+            self.phrase_len(symbol_index)
+        } else {
+            let pi = symbol_index - body;
+            (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize
+        }
+    }
+
+    /// True iff every byte across all `LongPrefix` entries is ASCII (`<= 0x7F`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn prefix_bytes_is_ascii(&self) -> bool {
+        self.prefix_bytes.is_ascii()
+    }
+
+    /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).
     ///
     /// Active entries zero-pad unused tail bytes in `table16`, so a single contiguous SIMD
-    /// `is_ascii()` scan over `table16[..symbol_count]` is exact.
+    /// `is_ascii()` scan over `table16[..body_count]` plus `prefix_bytes` is exact.
     #[inline]
     #[must_use]
     pub(crate) fn is_ascii(&self) -> bool {
-        self.table16[..usize::from(self.symbol_count)]
+        self.table16[..usize::from(self.body_count)]
             .as_flattened()
             .is_ascii()
+            && self.prefix_bytes.is_ascii()
     }
 
     /// Alias for [`Self::is_ascii`]: true iff every byte in every active phrase is ASCII.
@@ -384,14 +526,20 @@ impl SymbolTable {
         self.is_ascii()
     }
 
-    /// Build a 4096-bit stack bitset where bit `code` is `1` iff active phrase `code` contains
-    /// any non-ASCII byte (`> 0x7F`).
+    /// Build a 4096-bit stack bitset where bit `code` is `1` iff active symbol `code` (body or
+    /// `LongPrefix`) contains any non-ASCII byte (`> 0x7F`).
     #[must_use]
     pub(crate) fn non_ascii_symbol_bitset(&self) -> [u64; 64] {
         let mut bits = [0u64; 64];
-        let count = usize::from(self.symbol_count);
-        for (code, entry) in self.table16[..count].iter().enumerate() {
+        let body = usize::from(self.body_count);
+        for (code, entry) in self.table16[..body].iter().enumerate() {
             if !entry.is_ascii() {
+                bits[code >> 6] |= 1u64 << (code & 63);
+            }
+        }
+        for pi in 0..usize::from(self.prefix_count) {
+            if !self.long_prefix(pi).is_ascii() {
+                let code = body + pi;
                 bits[code >> 6] |= 1u64 << (code & 63);
             }
         }
@@ -399,7 +547,7 @@ impl SymbolTable {
     }
 
     /// Lazily computed 256-bit presence bitmask of every byte appearing in at least one active
-    /// phrase of this dictionary.
+    /// phrase (body or `LongPrefix`) of this dictionary.
     #[inline]
     #[must_use]
     pub(crate) fn present_bytes(&self) -> &[u64; 4] {
@@ -407,7 +555,8 @@ impl SymbolTable {
             compute_present_bytes(
                 &self.table16,
                 &self.lens_pad,
-                usize::from(self.symbol_count),
+                usize::from(self.body_count),
+                &self.prefix_bytes,
             )
         })
     }
@@ -454,12 +603,20 @@ impl SymbolTable {
     }
 }
 
-fn compute_present_bytes(table16: &[[u8; 16]], lens_pad: &[u8], count: usize) -> [u64; 4] {
+fn compute_present_bytes(
+    table16: &[[u8; 16]],
+    lens_pad: &[u8],
+    body_count: usize,
+    prefix_bytes: &[u8],
+) -> [u64; 4] {
     let mut present_bytes = [0u64; 4];
-    for (phrase, &phrase_len) in table16[..count].iter().zip(&lens_pad[..count]) {
+    for (phrase, &phrase_len) in table16[..body_count].iter().zip(&lens_pad[..body_count]) {
         for &byte in &phrase[..usize::from(phrase_len)] {
             present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
         }
+    }
+    for &byte in prefix_bytes {
+        present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
     }
     present_bytes
 }

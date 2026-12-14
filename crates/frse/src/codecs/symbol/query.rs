@@ -127,6 +127,11 @@ const START_HIT: u8 = 2;
 pub(crate) struct NfaFilter<'a> {
     nfa_masks: &'a [u64],
     start_flags: &'a [u8],
+    /// Per-byte bitmask of matching positions in the tracked `<= 16`-byte pattern (used by
+    /// [`Self::eval_tail_state`] for `const_prefix` boundary crossings).
+    char_mask: [u32; 256],
+    /// Mask of non-accepting active suffix bits (`(1 << (pattern_len - 1)) - 1`).
+    state_mask: u32,
     /// Bytes of the tracked pattern: the needle's last `<= 16` bytes.
     pattern_len: u8,
     /// True when no symbol in the table can start or contain the pattern (`emit == 0 && hit == 0`
@@ -135,6 +140,28 @@ pub(crate) struct NfaFilter<'a> {
 }
 
 impl NfaFilter<'_> {
+    /// Advance the Shift-And NFA byte-by-byte through `prefix` starting from state `0`, returning
+    /// the resulting suffix state (`& state_mask`) to pass as `init_state` to
+    /// [`Self::scan_tokens_find`] / [`Self::scan_tokens`].
+    ///
+    /// Callers must check whether `prefix` itself contains the full needle (or tracked pattern)
+    /// before calling this helper; `eval_tail_state` only tracks active partial matches crossing
+    /// out of `prefix`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn eval_tail_state(&self, prefix: &[u8]) -> u32 {
+        if self.pattern_len <= 1 || prefix.is_empty() {
+            return 0;
+        }
+        let tail_start = prefix
+            .len()
+            .saturating_sub(usize::from(self.pattern_len) - 1);
+        let mut state = 0u32;
+        for &byte in &prefix[tail_start..] {
+            state = (((state << 1) | 1) & self.char_mask[usize::from(byte)]) & self.state_mask;
+        }
+        state
+    }
     #[inline(always)]
     fn step(transition: u64, state: &mut u32, hit: &mut u32) {
         *hit |= ((transition >> 56) as u32) | (*state & ((transition >> 32) as u32) & 0xFFFF);
@@ -464,11 +491,8 @@ impl SymbolTable {
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
         let target_head = head_be(target);
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
+        let body_count = usize::from(self.body_count);
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             let is_prefix = phrase_len <= target.len()
                 && (phrase ^ target_head) & high_bytes_mask(phrase_len) == 0;
@@ -479,6 +503,17 @@ impl SymbolTable {
             } else {
                 Verdict::Undecided
             };
+        }
+        for pi in 0..usize::from(self.prefix_count) {
+            let phrase = self.long_prefix(pi);
+            verdicts[body_count + pi] =
+                if phrase.len() > target.len() || phrase != &target[..phrase.len()] {
+                    Verdict::Reject
+                } else if phrase.len() == target.len() {
+                    Verdict::Accept
+                } else {
+                    Verdict::Undecided
+                };
         }
         verdicts
     }
@@ -494,9 +529,9 @@ impl SymbolTable {
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
-            .take(usize::from(self.symbol_count))
+            .take(usize::from(self.symbol_count()))
         {
-            let phrase = self.phrase(symbol_index);
+            let phrase = self.any_phrase(symbol_index);
             *slot = if phrase.len() > target.len()
                 || !phrase.eq_ignore_ascii_case(&target[..phrase.len()])
             {
@@ -519,16 +554,24 @@ impl SymbolTable {
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
         let prefix_head = head_be(prefix);
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
+        let body_count = usize::from(self.body_count);
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             let check_len = phrase_len.min(prefix.len());
             *slot = if (phrase ^ prefix_head) & high_bytes_mask(check_len) != 0 {
                 Verdict::Reject
             } else if phrase_len >= prefix.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            };
+        }
+        for pi in 0..usize::from(self.prefix_count) {
+            let phrase = self.long_prefix(pi);
+            let check_len = phrase.len().min(prefix.len());
+            verdicts[body_count + pi] = if phrase[..check_len] != prefix[..check_len] {
+                Verdict::Reject
+            } else if phrase.len() >= prefix.len() {
                 Verdict::Accept
             } else {
                 Verdict::Undecided
@@ -548,9 +591,9 @@ impl SymbolTable {
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
-            .take(usize::from(self.symbol_count))
+            .take(usize::from(self.symbol_count()))
         {
-            let phrase = self.phrase(symbol_index);
+            let phrase = self.any_phrase(symbol_index);
             let check_len = phrase.len().min(prefix.len());
             *slot = if !phrase[..check_len].eq_ignore_ascii_case(&prefix[..check_len]) {
                 Verdict::Reject
@@ -572,11 +615,8 @@ impl SymbolTable {
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
         let suffix_tail = tail_be(suffix);
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
+        let body_count = usize::from(self.body_count);
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             // Right-align the phrase: a phrase is never empty, so the shift is below 128.
             let phrase_tail = phrase >> (8 * (PHRASE_BYTES - phrase_len));
@@ -588,6 +628,19 @@ impl SymbolTable {
             } else {
                 Verdict::Undecided
             };
+        }
+        // A single-token row can have a LongPrefix as both its first and last token.
+        for pi in 0..usize::from(self.prefix_count) {
+            let phrase = self.long_prefix(pi);
+            let check_len = phrase.len().min(suffix.len());
+            verdicts[body_count + pi] =
+                if phrase[phrase.len() - check_len..] != suffix[suffix.len() - check_len..] {
+                    Verdict::Reject
+                } else if phrase.len() >= suffix.len() {
+                    Verdict::Accept
+                } else {
+                    Verdict::Undecided
+                };
         }
         verdicts
     }
@@ -603,9 +656,9 @@ impl SymbolTable {
         for (symbol_index, slot) in verdicts
             .iter_mut()
             .enumerate()
-            .take(usize::from(self.symbol_count))
+            .take(usize::from(self.symbol_count()))
         {
-            let phrase = self.phrase(symbol_index);
+            let phrase = self.any_phrase(symbol_index);
             let check_len = phrase.len().min(suffix.len());
             *slot = if !phrase[phrase.len() - check_len..]
                 .eq_ignore_ascii_case(&suffix[suffix.len() - check_len..])
@@ -635,15 +688,18 @@ impl SymbolTable {
         let verdicts = self.reset_verdicts(buffer);
         let bound_head = head_be(bound);
         let bound_len = bound.len();
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
+        let body_count = usize::from(self.body_count);
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             let mask = high_bytes_mask(phrase_len.min(bound_len));
             let order = (phrase & mask).cmp(&(bound_head & mask));
             *slot = classify(order, phrase_len, bound_len);
+        }
+        for pi in 0..usize::from(self.prefix_count) {
+            let phrase = self.long_prefix(pi);
+            let check_len = phrase.len().min(bound_len);
+            let order = phrase[..check_len].cmp(&bound[..check_len]);
+            verdicts[body_count + pi] = classify(order, phrase.len(), bound_len);
         }
         verdicts
     }
@@ -700,11 +756,8 @@ impl SymbolTable {
     ) {
         let bound_head = head_be(bound);
         let bound_len = bound.len();
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
+        let body_count = usize::from(self.body_count);
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
             if *slot == Verdict::Reject {
                 continue;
             }
@@ -715,6 +768,26 @@ impl SymbolTable {
                 Ordering::Greater => Verdict::Reject,
                 Ordering::Equal if phrase_len > bound_len => Verdict::Reject,
                 Ordering::Equal if phrase_len == bound_len && !inclusive => Verdict::Reject,
+                Ordering::Equal => Verdict::Undecided,
+            };
+            *slot = match (*slot, upper_verdict) {
+                (_, Verdict::Reject) => Verdict::Reject,
+                (Verdict::Accept, Verdict::Accept) => Verdict::Accept,
+                _ => Verdict::Undecided,
+            };
+        }
+        for pi in 0..usize::from(self.prefix_count) {
+            let slot = &mut verdicts[body_count + pi];
+            if *slot == Verdict::Reject {
+                continue;
+            }
+            let phrase = self.long_prefix(pi);
+            let check_len = phrase.len().min(bound_len);
+            let upper_verdict = match phrase[..check_len].cmp(&bound[..check_len]) {
+                Ordering::Less => Verdict::Accept,
+                Ordering::Greater => Verdict::Reject,
+                Ordering::Equal if phrase.len() > bound_len => Verdict::Reject,
+                Ordering::Equal if phrase.len() == bound_len && !inclusive => Verdict::Reject,
                 Ordering::Equal => Verdict::Undecided,
             };
             *slot = match (*slot, upper_verdict) {
@@ -779,11 +852,8 @@ impl SymbolTable {
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
         let heads = &*heads.0;
-        for (symbol_index, slot) in verdicts
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count))
-        {
+        let body_count = usize::from(self.body_count);
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             let mask = high_bytes_mask(phrase_len);
             let phrase = phrase & mask;
@@ -798,6 +868,20 @@ impl SymbolTable {
                 .any(|needle| usize::from(needle.len) >= phrase_len);
             if is_prefix {
                 *slot = Verdict::Undecided;
+            }
+        }
+        // LongPrefix phrases are >= 17 bytes, so any matching target has `needle.len == 16` and
+        // exact 16-byte head equality. Returning `Undecided` defers full comparison to the row
+        // check with zero false negatives.
+        for pi in 0..usize::from(self.prefix_count) {
+            let p_head = head_be(self.long_prefix(pi));
+            let run_start = heads.partition_point(|needle| needle.head < p_head);
+            let is_prefix = heads[run_start..]
+                .iter()
+                .take_while(|needle| needle.head == p_head)
+                .any(|needle| usize::from(needle.len) == PHRASE_BYTES);
+            if is_prefix {
+                verdicts[body_count + pi] = Verdict::Undecided;
             }
         }
         verdicts
@@ -858,6 +942,8 @@ impl SymbolTable {
             return NfaFilter {
                 nfa_masks,
                 start_flags,
+                char_mask,
+                state_mask: 0,
                 pattern_len: 0,
                 no_start_symbols: false,
             };
@@ -865,11 +951,11 @@ impl SymbolTable {
         let accept_bit = 1u32 << (pattern_len - 1);
         let state_mask = accept_bit - 1;
 
-        let symbol_count = usize::from(self.symbol_count);
+        let symbol_count = usize::from(self.symbol_count());
         let mut any_start_symbol = false;
         for symbol_index in 0..symbol_count {
             let (mask, start_flag) = build_symbol_nfa_entry(
-                self.phrase(symbol_index),
+                self.any_phrase(symbol_index),
                 &char_mask,
                 pattern_len,
                 accept_bit,
@@ -883,6 +969,8 @@ impl SymbolTable {
         NfaFilter {
             nfa_masks,
             start_flags,
+            char_mask,
+            state_mask,
             pattern_len: narrow(pattern_len),
             no_start_symbols: !any_start_symbol,
         }
@@ -891,7 +979,8 @@ impl SymbolTable {
 
 /// Bit-parallel `O(phrase.len())` construction of one symbol's packed NFA transition word and
 /// `start_flags` class from `char_mask` (works identically for exact and ASCII case-insensitive
-/// patterns, `1 <= pattern_len <= 16`, `1 <= phrase.len() <= 16`).
+/// patterns, `1 <= pattern_len <= 16`, and arbitrary phrase lengths `1..=272` including
+/// `LongPrefix`es).
 #[inline(always)]
 fn build_symbol_nfa_entry(
     phrase: &[u8],
@@ -910,10 +999,15 @@ fn build_symbol_nfa_entry(
         state_zero = ((state_zero << 1) | 1) & cm;
         hit_inside |= state_zero & accept_bit;
         if alive != 0 {
-            // Phrases are at most 16 bytes, so `shift` is in `1..=16 < 32`.
             let shift = byte_index + 1;
-            alive &= cm >> shift;
-            finish_mask |= alive & (accept_bit >> shift);
+            if shift < pattern_len {
+                // `shift` is in `1..pattern_len <= 15 < 32`.
+                alive &= cm >> shift;
+                finish_mask |= alive & (accept_bit >> shift);
+            } else {
+                // Any incoming partial match has already either finished or died before `shift`.
+                alive = 0;
+            }
         }
     }
     let emit = state_zero & state_mask;
@@ -955,9 +1049,14 @@ enum CaseMatch {
 fn try_for_each_symbol_phrase<T>(
     symbol_table: &SymbolTable,
     payload: &[u8],
-    tokens: Range<usize>,
+    mut tokens: Range<usize>,
     mut visitor: impl FnMut(&[u8]) -> ControlFlow<T>,
 ) -> ControlFlow<T> {
+    if symbol_table.has_long_prefixes() && !tokens.is_empty() {
+        let code0 = symbol_table.token_at(payload, tokens.start);
+        visitor(symbol_table.any_phrase(code0))?;
+        tokens.start += 1;
+    }
     match symbol_table.width {
         SymbolWidth::U8 => {
             for &code in &payload[tokens] {
@@ -1002,9 +1101,18 @@ fn try_for_each_symbol_phrase_reverse<T>(
     tokens: Range<usize>,
     mut visitor: impl FnMut(&[u8]) -> ControlFlow<T>,
 ) -> ControlFlow<T> {
+    if tokens.is_empty() {
+        return ControlFlow::Continue(());
+    }
+    let has_lp = symbol_table.has_long_prefixes();
+    let body_range = if has_lp {
+        tokens.start + 1..tokens.end
+    } else {
+        tokens.clone()
+    };
     match symbol_table.width {
         SymbolWidth::U8 => {
-            for &code in payload[tokens].iter().rev() {
+            for &code in payload[body_range].iter().rev() {
                 visitor(symbol_table.phrase(usize::from(code)))?;
             }
         }
@@ -1012,12 +1120,16 @@ fn try_for_each_symbol_phrase_reverse<T>(
             let Range {
                 start: token_start,
                 end: mut token_index,
-            } = tokens;
+            } = body_range;
             while token_index > token_start {
                 token_index -= 1;
                 visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
             }
         }
+    }
+    if has_lp {
+        let code0 = symbol_table.token_at(payload, tokens.start);
+        visitor(symbol_table.any_phrase(code0))?;
     }
     ControlFlow::Continue(())
 }

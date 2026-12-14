@@ -364,7 +364,8 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
 
     /// Emit `row` verbatim when `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`, or emit `initial_tiles`
     /// evenly-strided `512 B` tiles according to `plan` and record any remaining tiles for
-    /// [`Self::top_up`]. Returns total bytes emitted.
+    /// [`Self::top_up`]. The third callback argument is `true` iff the emitted slice begins at
+    /// byte offset `0` of `row` (a true row head). Returns total bytes emitted.
     #[inline]
     pub(crate) fn push_row(
         &mut self,
@@ -372,10 +373,10 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         seed: usize,
         plan: RowTilePlan,
         tag: T,
-        mut emit: impl FnMut(&'a [u8], T),
+        mut emit: impl FnMut(&'a [u8], T, bool),
     ) -> usize {
         if row.len() <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
-            emit(row, tag);
+            emit(row, tag, true);
             return row.len();
         }
         let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
@@ -388,7 +389,7 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         let initial_tiles = (row.len() / unit).clamp(1, max_tiles.min(tile_count));
         if initial_tiles == 1 {
             let tile = row_tile(row, init_tile);
-            emit(tile, tag);
+            emit(tile, tag, init_tile == 0);
             self.entries.push(LongRowEntry {
                 row,
                 init_tile: narrow(init_tile),
@@ -404,7 +405,7 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         for k in 0..initial_tiles {
             let tile_idx = (init_tile + k * step) % tile_count;
             let tile = row_tile(row, tile_idx);
-            emit(tile, tag);
+            emit(tile, tag, tile_idx == 0);
             added += tile.len();
         }
         if initial_tiles < tile_count {
@@ -421,18 +422,18 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
     }
 
     /// Emit `row` directly if `<= max_bytes`, otherwise emit `floor(max_bytes / 512)` evenly-strided
-    /// `512 B` tiles and record remaining tiles for [`Self::top_up`]. Used by `Stride8Prefix` where
-    /// normal rows stay whole up to `max_bytes` and only giant rows are tiled.
+    /// `512 B` tiles and record remaining tiles for [`Self::top_up`]. The third callback argument
+    /// is `true` iff the emitted slice begins at byte offset `0` of `row`.
     pub(crate) fn push_capped(
         &mut self,
         row: &'a [u8],
         seed: usize,
         max_bytes: usize,
         tag: T,
-        mut emit: impl FnMut(&'a [u8], T),
+        mut emit: impl FnMut(&'a [u8], T, bool),
     ) -> usize {
         if row.len() <= max_bytes {
-            emit(row, tag);
+            emit(row, tag, true);
             return row.len();
         }
         let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
@@ -447,7 +448,7 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         for k in 0..initial_tiles {
             let tile_idx = (init_tile + k * step) % tile_count;
             let tile = row_tile(row, tile_idx);
-            emit(tile, tag);
+            emit(tile, tag, tile_idx == 0);
             added += tile.len();
         }
         if initial_tiles < tile_count {
@@ -464,11 +465,13 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
     }
 
     /// Round-robin emit remaining unseen `512 B` tiles across recorded long rows until at least
-    /// `bytes_needed` bytes are emitted or every tile is exhausted. Returns total bytes emitted.
+    /// `bytes_needed` bytes are emitted or every tile is exhausted. The third callback argument is
+    /// `true` iff the emitted slice begins at byte offset `0` of `entry.row`. Returns total bytes
+    /// emitted.
     pub(crate) fn top_up(
         &mut self,
         bytes_needed: usize,
-        mut emit: impl FnMut(&'a [u8], T),
+        mut emit: impl FnMut(&'a [u8], T, bool),
     ) -> usize {
         if bytes_needed == 0 || self.entries.is_empty() {
             return 0;
@@ -500,7 +503,7 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
                     % (entry.tile_count as usize);
                 entry.next_k += 1;
                 let tile = row_tile(entry.row, tile_idx);
-                emit(tile, entry.tag);
+                emit(tile, entry.tag, tile_idx == 0);
                 added += tile.len();
                 added_any = true;
                 if added >= bytes_needed {

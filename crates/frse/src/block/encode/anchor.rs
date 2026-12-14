@@ -15,11 +15,134 @@ use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::narrow;
 
+/// Zero-allocation `RowSource` view stripping a verified constant prefix of length `cp_len` from
+/// every valid non-empty row (`row.len() == 0` and exact `const_prefix` rows yield `b""`).
+pub(in crate::block) struct ConstPrefixStripped<'b, R> {
+    pub(in crate::block) rows: &'b R,
+    pub(in crate::block) cp_len: usize,
+}
+
+impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for ConstPrefixStripped<'b, R>
+where
+    'a: 'b,
+{
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    #[inline(always)]
+    fn has_nulls(&self) -> bool {
+        self.rows.has_nulls()
+    }
+    #[inline(always)]
+    fn null_count(&self) -> usize {
+        self.rows.null_count()
+    }
+    #[inline(always)]
+    fn row(&self, index: usize) -> &'b [u8] {
+        match self.row_opt(index) {
+            Some(row) => row,
+            None => &[],
+        }
+    }
+    #[inline(always)]
+    fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
+        let row = self.rows.row_opt(index)?;
+        if row.len() <= self.cp_len {
+            Some(&[])
+        } else {
+            Some(&row[self.cp_len..])
+        }
+    }
+    #[inline(always)]
+    fn validity_bitmap(&self) -> Option<&[u8]> {
+        self.rows.validity_bitmap()
+    }
+    #[inline(always)]
+    fn row_is_head(&self, index: usize) -> bool {
+        self.rows.row_is_head(index)
+    }
+}
+
+/// Verified full-block global constant prefix across all non-empty valid rows.
+#[derive(Clone, Copy)]
+pub(in crate::block) struct ExactConstPrefix<'a> {
+    pub(in crate::block) cp: &'a [u8],
+    pub(in crate::block) nonempty_rows: u32,
+    pub(in crate::block) has_valid_empty: bool,
+}
+
+impl ExactConstPrefix<'_> {
+    pub(in crate::block) const EMPTY: Self = Self {
+        cp: &[],
+        nonempty_rows: 0,
+        has_valid_empty: false,
+    };
+
+    /// Standard break-even threshold (4 B directory entry + `cp.len()` bytes + 16 B margin,
+    /// requiring `cp.len() >= 2`).
+    #[inline]
+    #[must_use]
+    pub(in crate::block) fn clears_standard_threshold(&self) -> bool {
+        let len = self.cp.len();
+        len >= 2 && (self.nonempty_rows as usize).saturating_mul(len) > 4 + len + 16
+    }
+
+    /// Whether `FLAG_CONST_PREFIX_ALLOWS_EMPTY` must be set for `rows` under `store_validity`.
+    #[inline]
+    #[must_use]
+    pub(in crate::block) const fn allows_empty(
+        &self,
+        has_nulls: bool,
+        store_validity: bool,
+    ) -> bool {
+        self.has_valid_empty || (!store_validity && has_nulls)
+    }
+}
+
+/// Verify and refine `candidate_cp` (from `AnchorSample::sample_const_prefix`) to the exact global
+/// LCP across all valid non-empty rows in `rows`, exiting immediately if any row drops the LCP to 0.
+pub(in crate::block) fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
+    rows: &R,
+    candidate_cp: &'a [u8],
+) -> ExactConstPrefix<'a> {
+    if candidate_cp.is_empty() {
+        return ExactConstPrefix::EMPTY;
+    }
+    let mut cp = candidate_cp;
+    let mut nonempty_rows = 0u32;
+    let mut has_valid_empty = false;
+    for row_index in 0..rows.len() {
+        let Some(row) = rows.row_opt(row_index) else {
+            continue;
+        };
+        if row.is_empty() {
+            has_valid_empty = true;
+            continue;
+        }
+        nonempty_rows += 1;
+        let common = lcp_len(cp, row);
+        if common == 0 {
+            return ExactConstPrefix::EMPTY;
+        }
+        cp = &cp[..common];
+    }
+    if nonempty_rows == 0 {
+        return ExactConstPrefix::EMPTY;
+    }
+    ExactConstPrefix {
+        cp,
+        nonempty_rows,
+        has_valid_empty,
+    }
+}
+
 /// Zero-allocation `RowSource` view of `Delta16` residual suffixes
-/// (`&rows.row(i)[prefix_lens[i]..]`).
+/// (`&rows.row(i)[cp_len + prefix_lens[i]..]`, yielding `&[]` for rows with `row.len() <= cp_len`).
 pub(in crate::block) struct Delta16Residuals<'b, R> {
     pub(in crate::block) rows: &'b R,
     pub(in crate::block) prefix_lens: &'b [u32],
+    pub(in crate::block) cp_len: usize,
 }
 
 impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for Delta16Residuals<'b, R>
@@ -48,7 +171,11 @@ where
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
         let row = self.rows.row_opt(index)?;
-        Some(&row[self.prefix_lens[index] as usize..])
+        if row.len() <= self.cp_len {
+            Some(&[])
+        } else {
+            Some(&row[self.cp_len + self.prefix_lens[index] as usize..])
+        }
     }
     #[inline(always)]
     fn validity_bitmap(&self) -> Option<&[u8]> {
@@ -231,24 +358,27 @@ pub(in crate::block) struct Delta16Anchors {
     pub(in crate::block) all_ascii: bool,
 }
 
-/// Visit one `Delta16` group (up to [`DELTA16_GROUP_SIZE`] rows), chaining `prev` across non-empty
-/// rows (`row_len > 0`; NULL and empty rows emit `plen = 0` without updating `prev`) and passing
-/// `(slot_idx, row_opt, prefix_len)` to `on_row` with zero allocation.
+/// Visit one `Delta16` group (up to [`DELTA16_GROUP_SIZE`] rows), chaining `prev` across rows
+/// with `body_len > 0` (`row.len() > cp_len`; NULL, empty, and exact `const_prefix` rows emit
+/// `plen = 0` without updating `prev`) and passing `(slot_idx, row_opt, body_prefix_len)` to
+/// `on_row` with zero allocation.
 #[inline(always)]
-pub(super) fn for_each_delta16_group_row<'a>(
+pub(super) fn for_each_delta16_group_row_stripped<'a>(
     group_len: usize,
+    cp_len: usize,
     mut get_row: impl FnMut(usize) -> Option<&'a [u8]>,
     mut on_row: impl FnMut(usize, Option<&'a [u8]>, usize),
 ) {
-    let mut prev: Option<&'a [u8]> = None;
+    let mut prev_body: Option<&'a [u8]> = None;
     for i in 0..group_len {
         match get_row(i) {
-            Some(row) if !row.is_empty() => {
-                let prefix_len = match prev {
-                    Some(prev_row) => lcp_len(prev_row, row),
+            Some(row) if row.len() > cp_len => {
+                let body = &row[cp_len..];
+                let prefix_len = match prev_body {
+                    Some(prev) => lcp_len(prev, body),
                     None => 0,
                 };
-                prev = Some(row);
+                prev_body = Some(body);
                 on_row(i, Some(row), prefix_len);
             }
             other => {
@@ -258,10 +388,22 @@ pub(super) fn for_each_delta16_group_row<'a>(
     }
 }
 
-/// Compute per-row `Delta16` shared prefix lengths, fused `row_out_offsets`, total residual bytes,
-/// and `all_ascii` in a single pass over `rows`.
+/// Visit one `Delta16` group (up to [`DELTA16_GROUP_SIZE`] rows) with `cp_len == 0`.
+#[inline(always)]
+pub(super) fn for_each_delta16_group_row<'a>(
+    group_len: usize,
+    get_row: impl FnMut(usize) -> Option<&'a [u8]>,
+    on_row: impl FnMut(usize, Option<&'a [u8]>, usize),
+) {
+    for_each_delta16_group_row_stripped(group_len, 0, get_row, on_row);
+}
+
+/// Compute per-row `Delta16` shared prefix lengths (over post-`const_prefix` bodies), fused
+/// `row_out_offsets` (original full decoded lengths), total residual bytes, and `all_ascii` in a
+/// single pass over `rows`.
 pub(in crate::block) fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(
     rows: &R,
+    cp_len: usize,
 ) -> Delta16Anchors {
     let row_count = rows.len();
     let group_count = row_count.div_ceil(DELTA16_GROUP_SIZE);
@@ -275,8 +417,9 @@ pub(in crate::block) fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(
     for group_index in 0..group_count {
         let base_row = group_index * DELTA16_GROUP_SIZE;
         let group_len = (row_count - base_row).min(DELTA16_GROUP_SIZE);
-        for_each_delta16_group_row(
+        for_each_delta16_group_row_stripped(
             group_len,
+            cp_len,
             |i| rows.row_opt(base_row + i),
             |_, row_opt, prefix_len| {
                 let Some(row) = row_opt else {
@@ -290,7 +433,9 @@ pub(in crate::block) fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(
                     all_ascii = false;
                 }
                 prefix_lens.push(narrow(prefix_len));
-                total_residual_bytes += row.len() - prefix_len;
+                if row.len() > cp_len {
+                    total_residual_bytes += row.len() - cp_len - prefix_len;
+                }
             },
         );
     }

@@ -79,13 +79,18 @@ impl SelectedTable {
     };
 }
 
-/// Self-contained candidate phrase dictionary stored as a flat byte arena, phrase spans, and
-/// per-phrase training usage counts.
+/// Self-contained candidate phrase dictionary stored as a flat byte arena, phrase spans,
+/// per-phrase training usage counts, and optional surviving token-0 `LongPrefix` phrases.
 #[derive(Debug)]
 pub(super) struct CandidateTable {
     pub(super) bytes: Vec<u8>,
     pub(super) spans: Vec<PhraseSpan>,
     pub(super) usage: Vec<u64>,
+    /// Monotonic byte offsets (`len == prefix_count + 1` when non-empty, empty when 0) into
+    /// `lp_bytes`.
+    pub(super) lp_offsets: Vec<u32>,
+    /// Contiguous bytes of surviving token-0 `LongPrefix` phrases (`17..=272 B`).
+    pub(super) lp_bytes: Vec<u8>,
 }
 
 impl CandidateTable {
@@ -94,6 +99,8 @@ impl CandidateTable {
             bytes: Vec::with_capacity(byte_cap),
             spans: Vec::with_capacity(span_cap),
             usage: Vec::with_capacity(span_cap),
+            lp_offsets: Vec::new(),
+            lp_bytes: Vec::new(),
         }
     }
 
@@ -102,18 +109,53 @@ impl CandidateTable {
         self.bytes.clear();
         self.spans.clear();
         self.usage.clear();
+        self.lp_offsets.clear();
+        self.lp_bytes.clear();
     }
 
-    /// Exact `SymbolTable::write_wire` byte length (`4B` header + `1B` len/symbol + phrase bytes).
+    #[inline]
+    pub(super) fn prefix_count(&self) -> usize {
+        self.lp_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(super) fn total_symbol_count(&self) -> usize {
+        self.spans.len() + self.prefix_count()
+    }
+
+    /// Replace surviving token-0 `LongPrefix`es on this candidate table.
+    pub(super) fn set_long_prefixes(&mut self, prefixes: &[&[u8]]) {
+        self.lp_offsets.clear();
+        self.lp_bytes.clear();
+        if prefixes.is_empty() {
+            return;
+        }
+        self.lp_offsets.reserve(prefixes.len() + 1);
+        let mut off = 0u32;
+        self.lp_offsets.push(0);
+        for &p in prefixes {
+            self.lp_bytes.extend_from_slice(p);
+            off += narrow::<u32, _>(p.len());
+            self.lp_offsets.push(off);
+        }
+    }
+
+    /// Exact `SymbolTable::write_wire` byte length (`4B` header + optional `LongPrefix` tier +
+    /// `1B` len/body-symbol + body phrase bytes).
     #[inline]
     pub(super) fn wire_len(&self) -> usize {
-        4 + self.spans.len() + self.bytes.len()
+        let lp_wire = if self.lp_offsets.is_empty() {
+            0
+        } else {
+            size_of::<u16>() + self.prefix_count() + self.lp_bytes.len()
+        };
+        4 + lp_wire + self.spans.len() + self.bytes.len()
     }
 
-    /// `true` when every phrase in `self` is a 1-byte fallback (zero multi-byte phrases).
+    /// `true` when every phrase in `self` is a 1-byte fallback and no `LongPrefix`es exist.
     #[inline]
     pub(super) fn all_single_byte(&self) -> bool {
-        self.bytes.len() == self.spans.len()
+        self.bytes.len() == self.spans.len() && self.lp_offsets.is_empty()
     }
 
     /// Copy the phrases indexed by `selected` from `src` into `self` (replacing `self`).
