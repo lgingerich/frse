@@ -1278,15 +1278,19 @@ fn compact_whole_dictionary_with_nulls_and_non_ascii_and_delta16_symbol() {
     assert!(!page.is_ascii());
     assert!(page.has_nulls());
 
-    // Delta16 with Symbol residuals on clustered/sorted URL paths.
+    // Delta16 with Symbol residuals on clustered/sorted variable-length URL paths.
+    let envs = ["prod", "staging", "analytics", "ml-pipeline"];
+    let slugs = ["events", "clicks", "metrics", "audit-trail", "sessions"];
     let d16_storage: Vec<String> = (0..2400)
         .map(|i| {
             format!(
-                "https://storage.googleapis.com/org-{:03}/bucket-{:03}/partition-{:02}/part-{:05}-of-02400.parquet",
+                "https://storage.googleapis.com/org-{:03}-{}/bucket-{:03}/partition-{:02}/part-{:05}-{}.parquet",
                 i / 8,
+                envs[(i / 8) % envs.len()],
                 (i / 8) % 97,
                 (i / 8) % 16,
-                i
+                i,
+                slugs[i % slugs.len()]
             )
         })
         .collect();

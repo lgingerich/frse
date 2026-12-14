@@ -7,10 +7,13 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
+use super::inspect::{AnchorSample, CHUNK_ROWS, scale_bytes};
 use super::residual::{
-    DeferredRadix, EmittedResidual, FastResidual, deferred_radix_beats_ceiling,
-    emit_or_defer_radix4_into, try_emit_deferred_radix_into, try_emit_radix64_into,
+    DeferredRadix, EmittedResidual, FastResidual, RadixWireCount, count_radix4_wire,
+    count_radix64_wire, deferred_radix_beats_ceiling, emit_or_defer_radix4_into,
+    try_emit_deferred_radix_into, try_emit_radix64_into,
 };
+use crate::block::ResidualMode;
 use crate::block::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
 use crate::block::page::write_radix_multi_prefix;
 use crate::block::wire_cost;
@@ -136,6 +139,227 @@ where
     fn validity_bitmap(&self) -> Option<&[u8]> {
         self.rows.validity_bitmap()
     }
+}
+
+/// Sample-based zero-BPE wire-size estimate for `FLAG_RADIX_MULTI_PREFIX` (`[5] AUX` prefix table
+/// + `MiniBlockIds` + `Radix` tails), shared by Tier 1 planning and `estimate.rs`.
+#[derive(Clone, Copy)]
+pub(super) struct RadixMultiPrefixEstimate {
+    /// Wire bytes of `[5] AUX` (`prefix_table + MiniBlockIds`, excluding the 4-byte dir entry).
+    pub(super) aux_wire_bytes: u64,
+    /// Wire bytes of `[2] RADIX_META + [6] EXCEPTIONS + [7] RESIDUALS`.
+    pub(super) residual_wire_bytes: u64,
+    pub(super) mode: ResidualMode,
+    pub(super) has_exceptions: bool,
+    pub(super) high_entropy: bool,
+}
+
+/// Maximum sampled 64-row chunks evaluated during `RadixMultiPrefix` sizing (`<= 512` rows).
+const ESTIMATE_RMP_CHUNKS_MAX: usize = 8;
+
+struct RmpSampleTails<'a> {
+    tail_rows: Vec<&'a [u8]>,
+    chunk_exc_rates: Vec<f32>,
+    const_chunks: u32,
+    sampled_chunks: u32,
+    used_empty: bool,
+    sample_raw_bytes: u64,
+    sample_tail_bytes: u64,
+}
+
+fn match_rmp_chunk<'a>(
+    chunk: &[(bool, &'a [u8])],
+    kept: &[&[u8]],
+    matcher: &MultiPrefixMatcher<'_>,
+    out: &mut RmpSampleTails<'a>,
+) {
+    let mut chunk_ids = [0u32; CHUNK_ROWS];
+    let mut all_same = true;
+    let mut majority = 0u32;
+    let mut balance = 0i32;
+    for (lane, &(valid, row)) in chunk.iter().enumerate() {
+        let id = if !valid || row.is_empty() {
+            out.used_empty = true;
+            if valid {
+                out.tail_rows.push(&[]);
+            }
+            0u32
+        } else {
+            out.sample_raw_bytes += row.len() as u64;
+            match matcher.match_row(row) {
+                Some(matched_id) => {
+                    let tail = &row[kept[matched_id as usize - 1].len()..];
+                    out.sample_tail_bytes += tail.len() as u64;
+                    out.tail_rows.push(tail);
+                    matched_id
+                }
+                None => {
+                    out.used_empty = true;
+                    out.sample_tail_bytes += row.len() as u64;
+                    out.tail_rows.push(row);
+                    0u32
+                }
+            }
+        };
+        chunk_ids[lane] = id;
+        if lane == 0 {
+            majority = id;
+            balance = 1;
+        } else {
+            all_same &= id == chunk_ids[0];
+            if balance == 0 {
+                majority = id;
+                balance = 1;
+            } else if id == majority {
+                balance += 1;
+            } else {
+                balance -= 1;
+            }
+        }
+    }
+    if all_same {
+        out.const_chunks += 1;
+    } else {
+        let exc = chunk_ids[..chunk.len()]
+            .iter()
+            .filter(|&&id| id != majority)
+            .count();
+        out.chunk_exc_rates
+            .push((exc as f32) / (chunk.len() as f32));
+    }
+}
+
+fn collect_rmp_sample_tails<'a>(
+    sample: &AnchorSample<'a>,
+    kept: &[&[u8]],
+    matcher: &MultiPrefixMatcher<'_>,
+) -> RmpSampleTails<'a> {
+    let total_sampled_chunks = sample.sample_slots.len().div_ceil(CHUNK_ROWS);
+    let chunk_stride = (total_sampled_chunks / ESTIMATE_RMP_CHUNKS_MAX).max(1);
+    let mut out = RmpSampleTails {
+        tail_rows: Vec::with_capacity(
+            sample
+                .sample_slots
+                .len()
+                .min(ESTIMATE_RMP_CHUNKS_MAX * CHUNK_ROWS),
+        ),
+        chunk_exc_rates: Vec::with_capacity(ESTIMATE_RMP_CHUNKS_MAX),
+        const_chunks: 0,
+        sampled_chunks: 0,
+        used_empty: false,
+        sample_raw_bytes: 0,
+        sample_tail_bytes: 0,
+    };
+    for (chunk_idx, chunk) in sample.sample_slots.chunks(CHUNK_ROWS).enumerate() {
+        if chunk_idx % chunk_stride != 0 || (out.sampled_chunks as usize) >= ESTIMATE_RMP_CHUNKS_MAX
+        {
+            continue;
+        }
+        out.sampled_chunks += 1;
+        match_rmp_chunk(chunk, kept, matcher, &mut out);
+    }
+    out
+}
+
+fn score_rmp_tails(
+    tails: &RmpSampleTails<'_>,
+    valid_count: usize,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    aux_wire_bytes: usize,
+) -> Option<RadixMultiPrefixEstimate> {
+    let tail_slice = tails.tail_rows.as_slice();
+    let tail_sample = RadixSample::from_source(&tail_slice);
+    if !tail_sample.tail_admits_radix(valid_count) {
+        return None;
+    }
+    let sample_tail_bytes = u64_to_usize(tails.sample_tail_bytes);
+    let scale = (target_raw_bytes as f64) / (tails.sample_raw_bytes as f64);
+    let (
+        RadixWireCount {
+            mode,
+            meta_bytes,
+            payload_bytes,
+            exception_wire_bytes,
+        },
+        high_entropy,
+    ) = if let Some(r4) = count_radix4_wire(&tail_slice, &tail_sample, None, sample_tail_bytes) {
+        r4
+    } else {
+        let cand = discover_radix64_sample(&tail_sample)?;
+        let high_ent = cand.high_entropy;
+        let r64 = count_radix64_wire(&tail_slice, sample_tail_bytes, sample_tail_bytes, cand)?;
+        (r64, high_ent)
+    };
+    let residual_wire_bytes = wire_cost::radix_residual_wire_len(
+        target_row_count,
+        meta_bytes as usize,
+        scale_bytes(u64_to_usize(payload_bytes), scale),
+        scale_bytes(u64_to_usize(exception_wire_bytes), scale),
+    );
+    Some(RadixMultiPrefixEstimate {
+        aux_wire_bytes: aux_wire_bytes as u64,
+        residual_wire_bytes: residual_wire_bytes as u64,
+        mode,
+        has_exceptions: exception_wire_bytes > 0,
+        high_entropy,
+    })
+}
+
+/// Discover and size `FLAG_RADIX_MULTI_PREFIX` directly over `sample` using `CountingPforSink`
+/// (zero BPE, zero full-block scan).
+pub(super) fn estimate_radix_multi_prefix_sample(
+    sample: &AnchorSample<'_>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+) -> Option<RadixMultiPrefixEstimate> {
+    if sample.valid_count() < DISCOVER_ROWS_MIN || !sample.tail_admits_radix() {
+        return None;
+    }
+    let (kept, tail_mask) = discover_candidate_prefixes(&sample.radix)?;
+    let matcher = MultiPrefixMatcher::new(&kept, tail_mask);
+    let tails = collect_rmp_sample_tails(sample, &kept, &matcher);
+
+    let prefix_count = kept.len() + usize::from(tails.used_empty);
+    if (!tails.used_empty && kept.len() < 2)
+        || prefix_count < 2
+        || tails.sample_tail_bytes == 0
+        || tails.sample_raw_bytes == 0
+    {
+        return None;
+    }
+
+    let total_prefix_bytes: usize = kept.iter().map(|p| p.len()).sum();
+    let prefix_table_wire =
+        wire_cost::radix_multi_prefix_table_wire_len(prefix_count, total_prefix_bytes);
+    let bit_width = (prefix_count - 1).ilog2() as usize + 1;
+    let total_groups = target_row_count.div_ceil(CHUNK_ROWS);
+    let active_groups = if target_row_count == sample.row_count() {
+        sample.active_group_count()
+    } else {
+        total_groups
+    };
+    let constant_fraction = if total_groups == 0 {
+        1.0
+    } else {
+        let inactive = (total_groups - active_groups) as f64;
+        let sampled_const = f64::from(tails.const_chunks) / f64::from(tails.sampled_chunks.max(1));
+        (inactive + (active_groups as f64) * sampled_const) / (total_groups as f64)
+    };
+    let aux_wire_bytes = prefix_table_wire
+        + wire_cost::estimate_mini_block_ids_wire(
+            target_row_count,
+            bit_width,
+            constant_fraction,
+            &tails.chunk_exc_rates,
+        );
+    score_rmp_tails(
+        &tails,
+        sample.valid_count(),
+        target_row_count,
+        target_raw_bytes,
+        aux_wire_bytes,
+    )
 }
 
 /// Discover multi-prefix buckets backward from the tail on `sample`, assign prefixes across

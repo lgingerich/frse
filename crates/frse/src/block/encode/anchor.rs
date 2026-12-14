@@ -388,16 +388,6 @@ pub(super) fn for_each_delta16_group_row_stripped<'a>(
     }
 }
 
-/// Visit one `Delta16` group (up to [`DELTA16_GROUP_SIZE`] rows) with `cp_len == 0`.
-#[inline(always)]
-pub(super) fn for_each_delta16_group_row<'a>(
-    group_len: usize,
-    get_row: impl FnMut(usize) -> Option<&'a [u8]>,
-    on_row: impl FnMut(usize, Option<&'a [u8]>, usize),
-) {
-    for_each_delta16_group_row_stripped(group_len, 0, get_row, on_row);
-}
-
 /// Compute per-row `Delta16` shared prefix lengths (over post-`const_prefix` bodies), fused
 /// `row_out_offsets` (original full decoded lengths), total residual bytes, and `all_ascii` in a
 /// single pass over `rows`.
@@ -553,7 +543,12 @@ mod tests {
             Some(b"https://example.com/abc"),
         ];
         let mut plens = Vec::new();
-        for_each_delta16_group_row(rows.len(), |i| rows[i], |_, _, plen| plens.push(plen));
+        for_each_delta16_group_row_stripped(
+            rows.len(),
+            0,
+            |i| rows[i],
+            |_, _, plen| plens.push(plen),
+        );
         assert_eq!(plens, vec![0, 0, 0, 0, 0, 21, 22]);
     }
 }

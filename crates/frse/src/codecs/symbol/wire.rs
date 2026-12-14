@@ -9,8 +9,8 @@ use super::{
     SymbolWidth, symbol_table_capacity, u12_byte_offset,
 };
 use crate::errors::FrseError;
-use crate::util::wire::{CountingSink, WireReader, WireSink};
-use crate::util::{narrow, u64_to_usize};
+use crate::util::narrow;
+use crate::util::wire::{WireReader, WireSink};
 
 /// Bit 7 of `width_tag` signals a token-0 `LongPrefix` tier (`17..=272 B`) immediately after
 /// `width_tag`. When cleared (`0`), the wire encoding is byte-for-byte identical to body-only
@@ -42,11 +42,12 @@ impl SymbolTable {
     }
 
     /// Exact serialized byte length of this dictionary on the wire.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn wire_len(&self) -> usize {
-        let mut sink = CountingSink::default();
+        let mut sink = crate::util::wire::CountingSink::default();
         self.write_wire(&mut sink);
-        u64_to_usize(sink.written_bytes())
+        crate::util::u64_to_usize(sink.written_bytes())
     }
 
     /// Assert the rules [`Self::reload_from_wire`] enforces, so no writer emits a table its reader

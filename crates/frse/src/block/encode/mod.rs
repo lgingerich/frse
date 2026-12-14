@@ -8,11 +8,14 @@
 //! Submodules:
 //! - [`inspect`]: Contiguous 64-row stratified chunk sampling (`AnchorSample`) and Chao2
 //!   cardinality extrapolation.
-//! - [`select`]: Sample-based MDL mode selection across Stage 1 and Stage 2.
-//! - [`estimate`]: Block-wide strided wire-size estimation powering [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
-//! - [`anchor`]: Stage 1 builders (`WholeDictionary` deduplication and `Delta16` prefix deltas).
-//! - [`residual`]: Stage 2 builders (radix 4-bit/6-bit packing, symbol training, and MDL residual
-//!   selection).
+//! - [`select`]: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`) across Stage 1 and
+//!   Tier-1 prefix-aware `Radix`.
+//! - [`estimate`]: Block-wide wire-size estimation powering [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
+//! - [`anchor`]: Stage 1 builders (`WholeDictionary` deduplication, `const_prefix` verification,
+//!   and `Delta16` prefix deltas).
+//! - [`radix_prefix`]: Backward-from-tail prefix discovery and emission for `RadixMultiPrefix`.
+//! - [`residual`]: Stage 2 builders (radix 4-bit/6-bit packing, single-turn symbol training, and
+//!   exact checkpoint-rollback residual selection).
 
 pub(in crate::block) mod anchor;
 pub(in crate::block) mod estimate;
@@ -45,13 +48,13 @@ pub(in crate::block) fn effective_block_config(
 #[cfg(test)]
 mod tests {
     use super::inspect::{collect_anchor_sample, smooth_chunk_count, stratified_chunk_start};
-    use super::select::{AnchorChoice, WholeDictionaryCandidate, select_anchor_mode};
+    use super::select::{BlockPlan, WholeDictionaryCandidate, plan_block};
     use super::*;
     use crate::util::input::SliceRows;
     use crate::{AnchorMode, DecodeOptions, FrseCodec, FrsePage};
 
     #[test]
-    fn whole_dictionary_abort_dispatches_tournament_and_prefilter_fallbacks() {
+    fn whole_dictionary_mid_encode_abort_falls_back_cleanly_to_framed() {
         let config = CodecConfig::default();
         let codec = FrseCodec::with_config(config);
         let mk_row = |mut h: u64| -> Vec<u8> {
@@ -63,9 +66,10 @@ mod tests {
                 .collect()
         };
 
-        // Case 1: tournament-selected WholeDictionary (`fallback: Some(_)`).
-        // Case 2: prefilter fast-path WholeDictionary (`fallback: None`).
-        for (row_count, pool, expect_fallback) in [(4096usize, 300usize, true), (4096, 4, false)] {
+        // Construct blocks whose sampled 64-row chunks repeat strongly (causing Tier 0 to select
+        // WholeDictionary), while unsampled rows are all distinct (triggering mid-encode abort and
+        // clean re-planning with WholeDictionaryCandidate::Excluded).
+        for (row_count, pool) in [(4096usize, 300usize), (4096, 4)] {
             let c_eff = smooth_chunk_count(row_count, row_count, row_count * 12);
             let mut sampled = vec![false; row_count];
             for k in 0..c_eff {
@@ -88,16 +92,10 @@ mod tests {
                 .collect();
             let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
             let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
-            let mut scratch = crate::codecs::symbol::EncodeScratch::default();
-            assert!(matches!(
-                select_anchor_mode(
-                    &sample,
-                    &config,
-                    WholeDictionaryCandidate::Included,
-                    &mut scratch,
-                ),
-                AnchorChoice::WholeDictionary { fallback } if fallback.is_some() == expect_fallback
-            ));
+            assert_eq!(
+                plan_block(&sample, &config, WholeDictionaryCandidate::Included),
+                BlockPlan::WholeDictionary
+            );
             let buf = codec.encode(&refs).expect("encode");
             assert_ne!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
             let decoded = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("wire");

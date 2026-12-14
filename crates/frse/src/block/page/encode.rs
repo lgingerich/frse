@@ -15,13 +15,11 @@ use crate::block::encode::radix_prefix::{
     try_replace_with_deferred_radix_multi_prefix,
 };
 use crate::block::encode::residual::{
-    DeferredRadix, EmittedResidual, FastResidual, emit_fast_residual_into,
-    emit_or_defer_radix4_into, emit_or_defer_radix64_into, emit_raw_into,
+    DeferredRadix, EmittedResidual, FastResidual, emit_deferred_radix_or_raw_into,
+    emit_fast_residual_into, emit_or_defer_radix4_into, emit_or_defer_radix64_into, emit_raw_into,
     emit_symbol_or_radix_or_raw_into, select_symbol_table,
 };
-use crate::block::encode::select::{
-    AnchorChoice, FramedChoice, TrainedFramedSymbol, WholeDictionaryCandidate, select_anchor_mode,
-};
+use crate::block::encode::select::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block};
 use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
 use crate::block::layout::{
     BlockHeader, BuilderCheckpoint, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY,
@@ -283,7 +281,7 @@ fn estimate_source<'a, R: RowSource<'a>>(
         body_wire_bytes,
         anchor_mode,
         residual_mode,
-        has_const_prefix,
+        prefix,
         has_exceptions,
     } = estimate_block_mode(rows, &sample, &effective_config, scratch);
     let section_count = match anchor_mode {
@@ -293,11 +291,7 @@ fn estimate_source<'a, R: RowSource<'a>>(
                 anchor_mode,
                 residual_mode,
                 row_count: narrow(row_count),
-                prefix: if has_const_prefix {
-                    wire_cost::FramedPrefixSpec::ConstPrefix
-                } else {
-                    wire_cost::FramedPrefixSpec::None
-                },
+                prefix,
                 has_validity_section,
                 has_exceptions,
                 has_raw_payload: residual_mode == ResidualMode::Raw,
@@ -327,35 +321,30 @@ fn encode_source_into<'a, R: RowSource<'a>>(
 
     let sample = collect_anchor_sample(&rows);
     let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
-    let (rows, choice) = match select_anchor_mode(
+    let (rows, framed_plan) = match plan_block(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Included,
-        scratch,
     ) {
-        AnchorChoice::WholeDictionary { fallback } => {
+        BlockPlan::WholeDictionary => {
             match encode_whole_dictionary_into(rows, &effective_config, scratch, out)? {
                 WholeDictOutcome::Emitted => return Ok(()),
                 WholeDictOutcome::Fallback(rows) => {
-                    let framed = match fallback {
-                        Some(framed) => framed,
-                        None => match select_anchor_mode(
-                            &sample,
-                            &effective_config,
-                            WholeDictionaryCandidate::Excluded,
-                            scratch,
-                        ) {
-                            AnchorChoice::Framed(framed) => framed,
-                            AnchorChoice::WholeDictionary { .. } => {
-                                unreachable!("WholeDictionary disabled on fallback selection")
-                            }
-                        },
+                    let framed = match plan_block(
+                        &sample,
+                        &effective_config,
+                        WholeDictionaryCandidate::Excluded,
+                    ) {
+                        BlockPlan::Framed(framed) => framed,
+                        BlockPlan::WholeDictionary => {
+                            unreachable!("WholeDictionary disabled on fallback selection")
+                        }
                     };
                     (rows, framed)
                 }
             }
         }
-        AnchorChoice::Framed(framed) => (rows, framed),
+        BlockPlan::Framed(framed) => (rows, framed),
     };
 
     let mut ctx = FramedEmitCtx {
@@ -363,7 +352,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
         extra_flags: 0,
         scratch,
     };
-    encode_framed_choice_appending(rows, choice, &sample, &mut ctx, out)
+    encode_framed_plan_appending(rows, framed_plan, &sample, &mut ctx, out)
 }
 
 struct FramedEmitCtx<'a> {
@@ -383,14 +372,13 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
 ) -> Result<(), FrseError> {
     let sample = collect_anchor_sample(&rows);
     let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
-    let choice = match select_anchor_mode(
+    let plan = match plan_block(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Excluded,
-        scratch,
     ) {
-        AnchorChoice::Framed(framed) => framed,
-        AnchorChoice::WholeDictionary { .. } => {
+        BlockPlan::Framed(framed) => framed,
+        BlockPlan::WholeDictionary => {
             unreachable!("WholeDictionary excluded for framed encoding")
         }
     };
@@ -399,22 +387,26 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
         extra_flags,
         scratch,
     };
-    encode_framed_choice_appending(rows, choice, &sample, &mut ctx, out)
+    encode_framed_plan_appending(rows, plan, &sample, &mut ctx, out)
 }
 
-fn encode_framed_choice_appending<'a, R: RowSource<'a>>(
+fn encode_framed_plan_appending<'a, R: RowSource<'a>>(
     rows: R,
-    choice: FramedChoice,
+    plan: FramedPlan,
     sample: &AnchorSample<'a>,
     ctx: &mut FramedEmitCtx<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
-    match choice {
-        FramedChoice::Delta16(trained_symbol) => {
-            encode_delta16_appending(rows, sample, ctx, trained_symbol, out)
+    match plan {
+        FramedPlan::RadixFast(radix) if radix.anchor_mode == AnchorMode::Delta16 => {
+            encode_delta16_appending(rows, sample, ctx, false, out)
         }
-        FramedChoice::Direct(trained_symbol) => {
-            encode_direct_appending(rows, sample, ctx, trained_symbol, out)
+        FramedPlan::RadixFast(_) => encode_direct_appending(rows, sample, ctx, false, out),
+        FramedPlan::Delta16 { skip_symbol } => {
+            encode_delta16_appending(rows, sample, ctx, skip_symbol, out)
+        }
+        FramedPlan::Direct { skip_symbol } => {
+            encode_direct_appending(rows, sample, ctx, skip_symbol, out)
         }
     }
 }
@@ -669,7 +661,7 @@ fn encode_delta16_appending<'a, R: RowSource<'a>>(
     rows: R,
     sample: &AnchorSample<'a>,
     ctx: &mut FramedEmitCtx<'_>,
-    trained_symbol: Option<TrainedFramedSymbol>,
+    skip_symbol: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
@@ -700,9 +692,6 @@ fn encode_delta16_appending<'a, R: RowSource<'a>>(
     let allows_empty =
         !cp.is_empty() && exact_cp.allows_empty(rows.has_nulls(), ctx.config.store_validity());
     let raw_group_offsets = !cp.is_empty() && (null_count > 0 || allows_empty);
-    let matched_trained = trained_symbol
-        .filter(|t| t.cp_len as usize == cp.len())
-        .map(|t| t.trained);
     let residual_view = Delta16Residuals {
         rows: &rows,
         prefix_lens: &prefix_lens,
@@ -717,8 +706,8 @@ fn encode_delta16_appending<'a, R: RowSource<'a>>(
             total_res,
             raw_group_offsets,
             false,
+            skip_symbol,
             ctx,
-            matched_trained,
             &mut builder,
         )?
     };
@@ -1001,7 +990,7 @@ fn emit_direct_stage2_fallback<'a, R: RowSource<'a>>(
     rows: &R,
     plan: &DirectConstPrefixPlan<'a>,
     total_raw_bytes: usize,
-    trained_symbol: Option<TrainedFramedSymbol>,
+    skip_symbol: bool,
     deferred_radix: Option<DeferredRadix>,
     ctx: &mut FramedEmitCtx<'_>,
     builder: &mut WireBlockBuilder<'_>,
@@ -1015,11 +1004,17 @@ fn emit_direct_stage2_fallback<'a, R: RowSource<'a>>(
         };
         let mut em = if plan.body_bytes == 0 {
             emit_raw_into(&stripped, 0, plan.raw_group_offsets, builder)?
+        } else if skip_symbol {
+            emit_deferred_radix_or_raw_into(
+                &stripped,
+                plan.body_bytes,
+                plan.raw_group_offsets,
+                deferred_radix,
+                builder,
+            )?
         } else {
-            let trained = match trained_symbol {
-                Some(t) if t.cp_len as usize == plan.cp.len() => t.trained,
-                _ => select_symbol_table(&stripped, ctx.config, mine_long_prefixes, ctx.scratch),
-            };
+            let trained =
+                select_symbol_table(&stripped, ctx.config, mine_long_prefixes, ctx.scratch);
             emit_symbol_or_radix_or_raw_into(
                 &stripped,
                 plan.body_bytes,
@@ -1033,19 +1028,20 @@ fn emit_direct_stage2_fallback<'a, R: RowSource<'a>>(
         em.all_ascii &= plan.cp.is_ascii();
         return Ok((em, Some(plan.allows_empty)));
     }
-    let trained = match trained_symbol {
-        Some(t) if t.cp_len == 0 => t.trained,
-        _ => select_symbol_table(rows, ctx.config, mine_long_prefixes, ctx.scratch),
+    let em = if skip_symbol {
+        emit_deferred_radix_or_raw_into(rows, total_raw_bytes, false, deferred_radix, builder)?
+    } else {
+        let trained = select_symbol_table(rows, ctx.config, mine_long_prefixes, ctx.scratch);
+        emit_symbol_or_radix_or_raw_into(
+            rows,
+            total_raw_bytes,
+            false,
+            trained,
+            deferred_radix,
+            ctx.scratch,
+            builder,
+        )?
     };
-    let em = emit_symbol_or_radix_or_raw_into(
-        rows,
-        total_raw_bytes,
-        false,
-        trained,
-        deferred_radix,
-        ctx.scratch,
-        builder,
-    )?;
     Ok((em, None))
 }
 
@@ -1077,7 +1073,7 @@ fn encode_direct_appending<'a, R: RowSource<'a>>(
     rows: R,
     sample: &AnchorSample<'a>,
     ctx: &mut FramedEmitCtx<'_>,
-    trained_symbol: Option<TrainedFramedSymbol>,
+    skip_symbol: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
@@ -1103,7 +1099,7 @@ fn encode_direct_appending<'a, R: RowSource<'a>>(
         total_raw_bytes,
         branch_cp,
         branch_base_len,
-        trained_symbol,
+        skip_symbol,
         ctx,
         &mut builder,
     )?;
@@ -1133,7 +1129,7 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
     total_raw_bytes: usize,
     branch_cp: BuilderCheckpoint,
     branch_base_len: usize,
-    trained_symbol: Option<TrainedFramedSymbol>,
+    skip_symbol: bool,
     ctx: &mut FramedEmitCtx<'_>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<(EmittedResidual, Option<bool>, bool), FrseError> {
@@ -1161,7 +1157,7 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
         rows,
         plan,
         total_raw_bytes,
-        trained_symbol,
+        skip_symbol,
         deferred_radix,
         ctx,
         builder,
@@ -1233,8 +1229,8 @@ fn emit_framed_residuals_into<'a, R: RowSource<'a>>(
     total_residual_bytes: usize,
     raw_group_offsets: bool,
     mine_long_prefixes: bool,
+    skip_symbol: bool,
     ctx: &mut FramedEmitCtx<'_>,
-    trained_symbol: Option<crate::block::encode::select::TrainedSymbol>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
     if total_residual_bytes == 0 {
@@ -1258,10 +1254,16 @@ fn emit_framed_residuals_into<'a, R: RowSource<'a>>(
     } else {
         None
     };
-    let trained = match trained_symbol {
-        Some(trained) => trained,
-        None => select_symbol_table(residuals, ctx.config, mine_long_prefixes, ctx.scratch),
-    };
+    if skip_symbol {
+        return emit_deferred_radix_or_raw_into(
+            residuals,
+            total_residual_bytes,
+            raw_group_offsets,
+            deferred_radix,
+            builder,
+        );
+    }
+    let trained = select_symbol_table(residuals, ctx.config, mine_long_prefixes, ctx.scratch);
     emit_symbol_or_radix_or_raw_into(
         residuals,
         total_residual_bytes,

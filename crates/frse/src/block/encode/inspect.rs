@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use super::anchor::for_each_delta16_group_row;
-use crate::block::DELTA16_GROUP_SIZE;
+use super::anchor::for_each_delta16_group_row_stripped;
+use crate::block::{DELTA16_GROUP_SIZE, wire_cost};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{
     PFOR_ROWS_DIVISOR, RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry,
@@ -88,13 +88,31 @@ pub(in crate::block) struct AnchorSample<'a> {
     singleton_count: u32,
     doubleton_count: u32,
     singleton_bytes: u32,
-    /// Exact `Delta16` telemetry over all aligned 16-row groups in the sample.
-    pub(super) delta16_stripped_bytes: u32,
-    pub(super) delta16_prefix_len_max: u32,
     /// Candidate constant prefix (exact LCP across all non-empty valid sampled rows).
     pub(in crate::block) sample_const_prefix: &'a [u8],
+    /// Length of `sample_const_prefix` when it clears the standard wire break-even threshold
+    /// (`cp.len() >= 2 && est_nonempty * cp.len() > 4 + cp.len() + 16`), else `0`.
+    pub(super) standard_cp_len: u32,
     /// Number of non-empty valid rows seen in the sample.
     pub(in crate::block) sampled_nonempty_count: u32,
+    /// First-order Shannon entropy `H_0` (bits/byte) over post-`standard_cp_len` body bytes.
+    pub(super) body_entropy_bits: f64,
+    /// Distinct byte values observed in the post-`standard_cp_len` body byte histogram.
+    pub(super) body_distinct_bytes: u32,
+    /// Total post-`standard_cp_len` body bytes across valid sampled rows.
+    pub(super) sampled_body_bytes: u32,
+    /// Valid sampled rows with non-empty post-`standard_cp_len` body (`row.len() > standard_cp_len`).
+    pub(super) sampled_nonempty_body_rows: u32,
+    /// Exact post-`standard_cp_len` `Delta16` prefix bytes stripped across sampled 16-row groups.
+    pub(super) delta16_saved_bytes: u32,
+    /// Exact post-`standard_cp_len` `Delta16` suffix bytes remaining (`sampled_body_bytes - delta16_saved_bytes`).
+    pub(super) delta16_body_bytes: u32,
+    /// Valid sampled rows with `row.len() > standard_cp_len` whose post-`Delta16` suffix is empty
+    /// (exact repeats of the previous non-empty row in the same 16-row group).
+    pub(super) delta16_zero_suffix_rows: u32,
+    /// Full-block scaled `IndexedPackedU32` wire bytes for post-`standard_cp_len` `Delta16`
+    /// `prefix_lens`.
+    pub(super) delta16_plen_wire_scaled: u64,
 }
 
 impl AnchorSample<'_> {
@@ -157,6 +175,204 @@ impl AnchorSample<'_> {
         let scale_valid = (self.block_valid_count as f64) / (self.sampled_valid_count as f64);
         scale_bytes(self.sampled_bytes as usize, scale_valid)
     }
+
+    /// True iff `Inspect` visited every row of the block and knows the exact total raw byte count.
+    #[inline]
+    pub(super) fn is_full_block(&self) -> bool {
+        (self.sampled_slots as usize) >= self.row_count() && self.exact_total_raw_bytes.is_some()
+    }
+
+    /// Estimated non-empty valid rows across the full block.
+    #[inline]
+    pub(super) fn estimated_nonempty_rows(&self) -> usize {
+        scale_valid_count(
+            self.sampled_nonempty_count,
+            self.sampled_valid_count,
+            self.valid_count(),
+        )
+    }
+
+    /// Estimated valid rows with non-empty post-`standard_cp_len` body across the full block.
+    #[inline]
+    pub(super) fn estimated_nonempty_body_rows(&self) -> usize {
+        scale_valid_count(
+            self.sampled_nonempty_body_rows,
+            self.sampled_valid_count,
+            self.valid_count(),
+        )
+    }
+
+    /// Estimated full-block `[4] ROW_LENS` (`IndexedPackedU32`) wire length.
+    #[inline]
+    pub(super) fn estimated_row_lens_wire(&self) -> usize {
+        wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
+            &self.slot_lens,
+            self.row_count(),
+            self.has_nulls(),
+            self.active_group_count(),
+        )
+    }
+
+    /// Estimated full-block `MiniBlockIds` wire length using sampled 64-row constant runs and
+    /// Boyer-Moore sparse exception rates (capturing sorted runs and clustered NULLs).
+    pub(super) fn estimate_whole_dict_ids_wire(&self, distinct_estimate: usize) -> usize {
+        let row_count = self.row_count();
+        let total_groups = row_count.div_ceil(CHUNK_ROWS);
+        let active_groups = self.active_group_count();
+        let inactive_groups = total_groups - active_groups;
+        let sampled_const_frac = (self.constant_chunks as f64) / (self.chunk_count.max(1) as f64);
+        let constant_fraction = if total_groups == 0 {
+            1.0
+        } else {
+            ((inactive_groups as f64) + (active_groups as f64) * sampled_const_frac)
+                / (total_groups as f64)
+        };
+        let bit_width = if distinct_estimate <= 1 {
+            0usize
+        } else {
+            (distinct_estimate - 1).ilog2() as usize + 1
+        };
+        wire_cost::estimate_mini_block_ids_wire(
+            row_count,
+            bit_width,
+            constant_fraction,
+            &self.chunk_exception_rates,
+        )
+    }
+}
+
+#[inline]
+fn scale_valid_count(sampled_count: u32, sampled_valid: u32, block_valid: usize) -> usize {
+    if sampled_valid == 0 {
+        return 0;
+    }
+    f64_to_usize(((sampled_count as f64) * (block_valid as f64) / (sampled_valid as f64)).round())
+        .min(block_valid)
+}
+
+/// Post-`standard_cp_len` body byte entropy and `Delta16` telemetry accumulated in a single pass
+/// over the already-sampled L2-resident `sample_slots`.
+struct PostPrefixStats {
+    body_entropy_bits: f64,
+    body_distinct_bytes: u32,
+    sampled_body_bytes: u32,
+    sampled_nonempty_body_rows: u32,
+    delta16_saved_bytes: u32,
+    delta16_body_bytes: u32,
+    delta16_zero_suffix_rows: u32,
+    delta16_plen_wire_scaled: u64,
+}
+
+#[inline]
+fn shannon_entropy_bits(byte_counts: &[u32; 256], hist_total: usize) -> (f64, u32) {
+    if hist_total == 0 {
+        return (0.0, 0);
+    }
+    let inv_total = 1.0 / (hist_total as f64);
+    let mut distinct = 0u32;
+    let mut entropy = 0.0f64;
+    for &count in byte_counts {
+        if count > 0 {
+            distinct += 1;
+            let p = f64::from(count) * inv_total;
+            entropy -= p * p.log2();
+        }
+    }
+    (entropy, distinct)
+}
+
+fn compute_post_prefix_stats(
+    sample_slots: &[SampleSlot<'_>],
+    cp_len: usize,
+    row_count: usize,
+    has_nulls: bool,
+    active_groups: usize,
+) -> PostPrefixStats {
+    let mut byte_counts = [0u32; 256];
+    let mut hist_total = 0usize;
+    let mut sampled_body_bytes = 0u32;
+    let mut sampled_nonempty_body_rows = 0u32;
+    let mut delta16_saved_bytes = 0u32;
+    let mut delta16_body_bytes = 0u32;
+    let mut delta16_zero_suffix_rows = 0u32;
+    let mut d16_plens = Vec::with_capacity(sample_slots.len());
+
+    for group in sample_slots.chunks(DELTA16_GROUP_SIZE) {
+        for_each_delta16_group_row_stripped(
+            group.len(),
+            cp_len,
+            |i| group[i].0.then_some(group[i].1),
+            |_, row_opt, plen| {
+                d16_plens.push(narrow(plen));
+                let Some(row) = row_opt else {
+                    return;
+                };
+                if row.len() <= cp_len {
+                    return;
+                }
+                let body = &row[cp_len..];
+                let suffix_len = body.len() - plen;
+                sampled_body_bytes += narrow::<u32, _>(body.len());
+                sampled_nonempty_body_rows += 1;
+                delta16_saved_bytes += narrow::<u32, _>(plen);
+                delta16_body_bytes += narrow::<u32, _>(suffix_len);
+                delta16_zero_suffix_rows += u32::from(suffix_len == 0);
+                if hist_total < SAMPLE_BYTES_MAX {
+                    let take = body
+                        .len()
+                        .min(TRAINING_SAMPLE_CHUNK_BYTES_MAX)
+                        .min(SAMPLE_BYTES_MAX - hist_total);
+                    for &b in &body[..take] {
+                        byte_counts[usize::from(b)] += 1;
+                    }
+                    hist_total += take;
+                }
+            },
+        );
+    }
+
+    let (body_entropy_bits, body_distinct_bytes) = shannon_entropy_bits(&byte_counts, hist_total);
+    let delta16_plen_wire_scaled = if delta16_saved_bytes > 0 {
+        wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
+            &d16_plens,
+            row_count,
+            has_nulls,
+            active_groups,
+        ) as u64
+    } else {
+        0
+    };
+
+    PostPrefixStats {
+        body_entropy_bits,
+        body_distinct_bytes,
+        sampled_body_bytes,
+        sampled_nonempty_body_rows,
+        delta16_saved_bytes,
+        delta16_body_bytes,
+        delta16_zero_suffix_rows,
+        delta16_plen_wire_scaled,
+    }
+}
+
+#[inline]
+fn resolve_standard_cp_len(
+    sample_const_prefix: &[u8],
+    sampled_nonempty_count: u32,
+    sampled_valid_count: usize,
+    valid_count: usize,
+) -> usize {
+    let est_nonempty = scale_valid_count(
+        sampled_nonempty_count,
+        narrow(sampled_valid_count),
+        valid_count,
+    );
+    let cp = sample_const_prefix.len();
+    if cp >= 2 && est_nonempty.saturating_mul(cp) > 4 + cp + 16 {
+        cp
+    } else {
+        0
+    }
 }
 
 /// Unified `Inspect` pass: collects full-block exact samples for small blocks
@@ -177,21 +393,10 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
         .map(|&(valid, row)| if valid { narrow(row.len()) } else { 0 })
         .collect();
     let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
-    let mut tally = AnchorSampleTally::new(radix_rows.len(), chunk_count);
-    for (chunk_index, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
-        tally.add_chunk(chunk, narrow(chunk_index));
-    }
-    let incidence = tally.incidence();
-    assert!(
-        tally.unique_rows.len() <= sampled_valid_count,
-        "distinct rows are drawn from the valid sample rows"
-    );
+    let (tally, incidence) = tally_sample_chunks(&sample_slots, sampled_valid_count, chunk_count);
 
-    // On very sparse-valid blocks (>90% NULLs), backfill `radix` from `RadixSample::from_source`
-    // if the chunk sample still found too few valid rows.
     let valid_count = rows.len() - rows.null_count();
-    let sample_short_of_valid_rows = radix_rows.len() < valid_count.min(64);
-    let radix = if rows.has_nulls() && sample_short_of_valid_rows {
+    let radix = if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
         RadixSample::from_source(rows)
     } else {
         RadixSample::from_telemetry(
@@ -201,6 +406,21 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
             tally.telemetry.length_histogram,
         )
     };
+    let sample_const_prefix = tally.const_prefix.unwrap_or(&[]);
+    let standard_cp_len = resolve_standard_cp_len(
+        sample_const_prefix,
+        tally.nonempty_count,
+        sampled_valid_count,
+        valid_count,
+    );
+    let active_groups = (population_chunks as usize).min(rows.len().div_ceil(CHUNK_ROWS));
+    let post = compute_post_prefix_stats(
+        &sample_slots,
+        standard_cp_len,
+        rows.len(),
+        valid_count < rows.len(),
+        active_groups,
+    );
 
     AnchorSample {
         radix,
@@ -221,11 +441,35 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
         singleton_count: incidence.singleton_count,
         doubleton_count: incidence.doubleton_count,
         singleton_bytes: incidence.singleton_bytes,
-        delta16_stripped_bytes: tally.delta16_stripped_bytes,
-        delta16_prefix_len_max: tally.delta16_prefix_len_max,
-        sample_const_prefix: tally.const_prefix.unwrap_or(&[]),
+        sample_const_prefix,
+        standard_cp_len: narrow(standard_cp_len),
         sampled_nonempty_count: tally.nonempty_count,
+        body_entropy_bits: post.body_entropy_bits,
+        body_distinct_bytes: post.body_distinct_bytes,
+        sampled_body_bytes: post.sampled_body_bytes,
+        sampled_nonempty_body_rows: post.sampled_nonempty_body_rows,
+        delta16_saved_bytes: post.delta16_saved_bytes,
+        delta16_body_bytes: post.delta16_body_bytes,
+        delta16_zero_suffix_rows: post.delta16_zero_suffix_rows,
+        delta16_plen_wire_scaled: post.delta16_plen_wire_scaled,
     }
+}
+
+fn tally_sample_chunks<'a>(
+    sample_slots: &[SampleSlot<'a>],
+    sampled_valid_count: usize,
+    chunk_count: usize,
+) -> (AnchorSampleTally<'a>, ChunkIncidence) {
+    let mut tally = AnchorSampleTally::new(sampled_valid_count, chunk_count);
+    for (chunk_index, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
+        tally.add_chunk(chunk, narrow(chunk_index));
+    }
+    let incidence = tally.incidence();
+    assert!(
+        tally.unique_rows.len() <= sampled_valid_count,
+        "distinct rows are drawn from the valid sample rows"
+    );
+    (tally, incidence)
 }
 
 /// Rows sampled by [`collect_aligned_chunks`].
@@ -583,8 +827,6 @@ struct AnchorSampleTally<'a> {
     unique_bytes: u32,
     constant_chunks: u32,
     chunk_exception_rates: Vec<f32>,
-    delta16_stripped_bytes: u32,
-    delta16_prefix_len_max: u32,
     const_prefix: Option<&'a [u8]>,
     nonempty_count: u32,
 }
@@ -609,8 +851,6 @@ impl<'a> AnchorSampleTally<'a> {
             unique_bytes: 0,
             constant_chunks: 0,
             chunk_exception_rates: Vec::with_capacity(chunk_capacity),
-            delta16_stripped_bytes: 0,
-            delta16_prefix_len_max: 0,
             const_prefix: None,
             nonempty_count: 0,
         }
@@ -654,7 +894,6 @@ impl<'a> AnchorSampleTally<'a> {
             self.chunk_exception_rates
                 .push((exception_count as f32) / (chunk.len() as f32));
         }
-        self.add_delta16_chunk(chunk);
     }
 
     /// Add one valid row of chunk `chunk_id` to the byte, length, and distinct-row tallies.
@@ -690,21 +929,6 @@ impl<'a> AnchorSampleTally<'a> {
                 self.unique_rows.push(row);
                 self.unique_bytes += row_len;
             }
-        }
-    }
-
-    /// Accumulate exact 16-row `Delta16` LCP telemetry for one aligned sample chunk.
-    fn add_delta16_chunk(&mut self, chunk: &[SampleSlot<'_>]) {
-        for group in chunk.chunks(DELTA16_GROUP_SIZE) {
-            for_each_delta16_group_row(
-                group.len(),
-                |i| group[i].0.then_some(group[i].1),
-                |_, _, prefix_len| {
-                    let prefix_len_u32: u32 = narrow(prefix_len);
-                    self.delta16_prefix_len_max = self.delta16_prefix_len_max.max(prefix_len_u32);
-                    self.delta16_stripped_bytes += prefix_len_u32;
-                },
-            );
         }
     }
 

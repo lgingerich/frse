@@ -4,7 +4,8 @@
 //! - Learned zero-escape phrase symbol tables (`Symbol`, `U8` / `U12`).
 //! - Uncompressed literal fallback (`Raw`).
 
-use super::select::TrainedSymbol;
+use std::sync::Arc;
+
 use crate::block::ResidualMode;
 use crate::block::layout::{
     BuilderCheckpoint, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE,
@@ -31,25 +32,8 @@ pub(in crate::block) fn select_symbol_table<'a, R: RowSource<'a>>(
     config: &CodecConfig,
     mine_long_prefixes: bool,
     scratch: &mut EncodeScratch,
-) -> TrainedSymbol {
-    select_symbol_table_scaled(residuals, 0, config, mine_long_prefixes, scratch)
-}
-
-pub(super) fn select_symbol_table_scaled<'a, R: RowSource<'a>>(
-    residuals: &R,
-    target_raw_bytes: usize,
-    config: &CodecConfig,
-    mine_long_prefixes: bool,
-    scratch: &mut EncodeScratch,
-) -> TrainedSymbol {
-    let (symbol_table, encoder) = SymbolTable::train_scaled(
-        residuals,
-        target_raw_bytes,
-        config,
-        mine_long_prefixes,
-        scratch,
-    );
-    (symbol_table, Box::new(encoder))
+) -> (Arc<SymbolTable>, SymbolEncoder) {
+    SymbolTable::train(residuals, config, mine_long_prefixes, scratch)
 }
 
 /// Exact wire-byte components of a count-only radix sizing probe (no payload allocation).
@@ -236,7 +220,7 @@ fn emit_skeleton_nibble16_into<'a, R: RowSource<'a>>(
 /// allocation, sharing the exact same PFOR budget, algebraic floor, and Shannon bigram gate).
 ///
 /// `entropy_fallback` is only consulted for `Nibble16` bigram entropy when `sample` has fewer than
-/// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Stride8Prefix` stripped residuals), never
+/// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Delta16` stripped residuals), never
 /// for `Radix4Candidate::discover` (which must inspect `sample`'s actual residual lengths).
 pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
     rows: &R,
@@ -755,6 +739,33 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
     Ok(Some(sym_len + res_len))
 }
 
+/// Emit deferred low-entropy `Radix` (when strictly beating `Raw`) or fall back directly to `Raw`
+/// without training a `SymbolTable` (used on tiny blocks where symbol-table wire overhead cannot
+/// amortize).
+pub(in crate::block) fn emit_deferred_radix_or_raw_into<'a, R: RowSource<'a>>(
+    residuals: &R,
+    total_residual_bytes: usize,
+    raw_group_offsets: bool,
+    deferred_radix: Option<DeferredRadix>,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<EmittedResidual, FrseError> {
+    let raw_wire =
+        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw_group_offsets);
+    if let Some(deferred) = deferred_radix
+        && let Some(emitted) = try_emit_deferred_radix_into(
+            residuals,
+            total_residual_bytes,
+            raw_wire,
+            deferred,
+            None,
+            builder,
+        )?
+    {
+        return Ok(emitted);
+    }
+    emit_raw_into(residuals, total_residual_bytes, raw_group_offsets, builder)
+}
+
 /// MDL residual emitter across `Symbol`, deferred `SkeletonNibble16`/`Nibble16`/`Radix64`, and
 /// `Raw`, streaming directly into `builder` with LIFO checkpoint rollback on loss.
 #[expect(
@@ -765,7 +776,7 @@ pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     raw_group_offsets: bool,
-    trained: TrainedSymbol,
+    trained: (Arc<SymbolTable>, SymbolEncoder),
     deferred_radix: Option<DeferredRadix>,
     scratch: &mut EncodeScratch,
     builder: &mut WireBlockBuilder<'_>,

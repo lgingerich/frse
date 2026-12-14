@@ -20,9 +20,12 @@ use bpe::{
     BYTES_PER_SLOT, BpeStageParams, BpeWorkspace, CandidateTable, SelectedTable, TableSlot,
     run_token_bpe,
 };
+pub(crate) use long_prefix::{
+    LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, estimate_sample_savings,
+};
 use long_prefix::{
-    LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, MinedCandidates, SliceLongPrefixMatcher,
-    mine_branch_intervals, strip_train_samples, validation_prune,
+    MinedCandidates, SliceLongPrefixMatcher, mine_branch_intervals, strip_train_samples,
+    validation_prune,
 };
 use lpm_bpe::{LpmBpeStage, run_lpm_bpe_u12};
 use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
@@ -178,11 +181,29 @@ impl SymbolTable {
         BYTES_PER_SLOT * usize::from(config.symbols_max()) + ESTIMATE_VALIDATION_HEADROOM
     }
 
-    /// Train a zero-escape dictionary on `rows`, scaling symbol capacity and `U8` vs `U12` wire
-    /// amortization to `target_raw_bytes` when `rows` is a subsample of a larger block.
+    /// Train a zero-escape dictionary on full-block `rows` (called at most once per framed page).
     ///
     /// Set `mine_long_prefixes` to `true` on `Direct` blocks when prefix framing is enabled, and
     /// `false` on `Delta16` residuals or when prefix framing is disabled.
+    #[must_use]
+    pub(crate) fn train<'a, R: RowSource<'a>>(
+        rows: &R,
+        config: &CodecConfig,
+        mine_long_prefixes: bool,
+        scratch: &mut EncodeScratch,
+    ) -> (Arc<Self>, SymbolEncoder) {
+        let options = TrainOptions {
+            target_raw_bytes: 0,
+            config,
+            keep_validation: false,
+            mine_long_prefixes,
+        };
+        Self::train_impl(rows, options, scratch)
+    }
+
+    /// Test-only helper scaling symbol capacity and `U8` vs `U12` wire amortization to an explicit
+    /// `target_raw_bytes`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
         rows: &R,

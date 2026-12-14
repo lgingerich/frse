@@ -14,9 +14,9 @@ use crate::util::bytes::lcp_len;
 use crate::util::{f64_to_usize, narrow};
 
 /// Maximum `LongPrefix`es reserved for `U8` (`<= 48` leaves `>= 208` slots for singles + body).
-pub(super) const LONG_PREFIX_CAP_U8: usize = 48;
+pub(crate) const LONG_PREFIX_CAP_U8: usize = 48;
 /// Maximum `LongPrefix`es reserved for `U12` (`<= 512` leaves `>= 3584` slots for singles + body).
-pub(super) const LONG_PREFIX_CAP_U12: usize = 512;
+pub(crate) const LONG_PREFIX_CAP_U12: usize = 512;
 /// Minimum sampled row-head occurrences for a `LongPrefix` candidate (`1 + len >= 18 B` wire cost).
 const MIN_PREFIX_HITS: usize = 3;
 /// Conservative pre-BPE body density (bytes per token) used only to rank candidates before body
@@ -70,16 +70,32 @@ impl<'a> MinedCandidates<'a> {
         is_subsampled_probe: bool,
         token_bytes: f64,
     ) -> Vec<&'a [u8]> {
+        let min_span = if is_subsampled_probe && self.source_row_count >= 32 {
+            narrow((self.source_row_count as usize / 4).clamp(16, 48))
+        } else {
+            0
+        };
+        self.select_with_coverage(max_prefixes, row_scale, min_span, token_bytes)
+            .0
+    }
+
+    /// Select up to `max_prefixes` candidates with `iv.span >= min_span`, returning
+    /// `(selected_prefixes, sample_saved_bytes, sample_matched_rows)`.
+    fn select_with_coverage(
+        &self,
+        max_prefixes: usize,
+        row_scale: f64,
+        min_span: u32,
+        token_bytes: f64,
+    ) -> (Vec<&'a [u8]>, usize, usize) {
         if max_prefixes == 0 || self.intervals.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0, 0);
         }
-        let use_span_gate = is_subsampled_probe && self.source_row_count >= 32;
-        let min_global_span: u32 = narrow((self.source_row_count as usize / 4).clamp(16, 48));
         let mut covered_len = vec![0u16; self.slices.len()];
         let mut heap: BinaryHeap<(usize, Reverse<u32>)> =
             BinaryHeap::with_capacity(self.intervals.len());
         for (ci, iv) in self.intervals.iter().enumerate() {
-            if use_span_gate && iv.span < min_global_span {
+            if iv.span < min_span {
                 continue;
             }
             let count = (iv.end - iv.start) as f64;
@@ -118,7 +134,63 @@ impl<'a> MinedCandidates<'a> {
                 }
             }
         }
-        selected
+        let mut sample_saved_bytes = 0usize;
+        let mut sample_matched_rows = 0usize;
+        for &len in &covered_len {
+            if len > 0 {
+                sample_saved_bytes += usize::from(len);
+                sample_matched_rows += 1;
+            }
+        }
+        (selected, sample_saved_bytes, sample_matched_rows)
+    }
+}
+
+/// Fast zero-BPE algebraic estimate of `Direct + Symbol(LongPrefix)` wire overhead and stripped
+/// bytes across a full block, produced by [`estimate_sample_savings`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LongPrefixSavingsEstimate {
+    /// Estimated `LongPrefix` table bytes plus emitted token-0 bytes across the full block.
+    pub(crate) wire_bytes: u64,
+    /// Estimated raw body bytes stripped by matched `LongPrefix`es across the full block.
+    pub(crate) saved_bytes: u64,
+}
+
+/// Estimate `Direct + Symbol(LongPrefix)` wire cost and bytes stripped on `sample_heads` (zero
+/// BPE, `< 50 µs` via 4-byte head frequency prefilter + lexicographic sort + monotone LCP stack).
+///
+/// Each element of `sample_heads` pairs a non-empty post-`const_prefix` body slice with its
+/// sampled chunk index. When `require_multi_chunk` is true (subsampled multi-chunk blocks),
+/// prefixes confined to a single 64-row chunk (`span == 0`) are excluded so localized `Delta16`
+/// runs do not fabricate block-wide `LongPrefix` savings.
+#[must_use]
+pub(crate) fn estimate_sample_savings(
+    sample_heads: &[(&[u8], u32)],
+    require_multi_chunk: bool,
+    full_nonempty_rows: usize,
+    max_prefixes: usize,
+    token_bytes: f64,
+) -> LongPrefixSavingsEstimate {
+    if sample_heads.len() < MIN_PREFIX_HITS || max_prefixes == 0 || full_nonempty_rows == 0 {
+        return LongPrefixSavingsEstimate::default();
+    }
+    let mined = mine_branch_intervals(sample_heads, 0);
+    if mined.is_empty() {
+        return LongPrefixSavingsEstimate::default();
+    }
+    let row_scale = ((full_nonempty_rows as f64) / (sample_heads.len() as f64)).max(1.0);
+    let min_span = u32::from(require_multi_chunk);
+    let (selected, sample_saved_bytes, sample_matched_rows) =
+        mined.select_with_coverage(max_prefixes, row_scale, min_span, token_bytes);
+    if selected.is_empty() || sample_saved_bytes == 0 {
+        return LongPrefixSavingsEstimate::default();
+    }
+    let table_wire: usize = size_of::<u16>() + selected.iter().map(|p| 1 + p.len()).sum::<usize>();
+    let token_wire = f64_to_usize(((sample_matched_rows as f64) * row_scale * token_bytes).round());
+    let saved_bytes = f64_to_usize(((sample_saved_bytes as f64) * row_scale).round());
+    LongPrefixSavingsEstimate {
+        wire_bytes: (table_wire + token_wire) as u64,
+        saved_bytes: saved_bytes as u64,
     }
 }
 

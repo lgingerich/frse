@@ -65,7 +65,10 @@ pub(crate) use query::{
     symbol_early_exit_eq, symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
-pub(crate) use train::{EncodeScratch, SymbolProbeResult};
+pub(crate) use train::{
+    EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
+    SymbolProbeResult, estimate_sample_savings,
+};
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 use crate::util::u64_to_usize;

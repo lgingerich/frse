@@ -41,17 +41,10 @@ pub(in crate::block) const fn whole_dict_section_count(has_validity_section: boo
 }
 
 /// Mutually exclusive optional prefix-framing section on a `Framed` block.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::block) enum FramedPrefixSpec {
     None,
     ConstPrefix,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "exercised by wire_cost parity tests and Phase 3 estimator"
-        )
-    )]
     RadixMultiPrefix,
 }
 
@@ -323,16 +316,17 @@ pub(in crate::block) fn estimate_mini_block_ids_wire(
     if bit_width == 0 || group_count == 0 {
         return fixed_dir;
     }
-    let dense_group_bytes = packed_group_bytes(MINI_BLOCK_ROWS, bit_width);
-    let nonconstant_bytes_average = if chunk_exception_rates.is_empty() {
+    let group_rows = row_count.min(MINI_BLOCK_ROWS);
+    let dense_group_bytes = packed_group_bytes(group_rows, bit_width);
+    let nonconstant_bytes_average = if chunk_exception_rates.is_empty() || group_rows <= 1 {
         dense_group_bytes as f64
     } else {
         let mut sum_bytes = 0.0f64;
         for &exception_rate in chunk_exception_rates {
             let exception_count = f64_to_usize(
-                ((MINI_BLOCK_ROWS as f64) * f64::from(exception_rate))
+                ((group_rows as f64) * f64::from(exception_rate))
                     .round()
-                    .clamp(1.0, (MINI_BLOCK_ROWS - 1) as f64),
+                    .clamp(1.0, (group_rows - 1) as f64),
             );
             let sparse_bytes = sparse_group_wire_len(exception_count, bit_width);
             sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
@@ -772,17 +766,19 @@ mod tests {
     fn check_delta16_workloads(cov: &mut ModeCoverage, rng: &mut u64) {
         let no_wd = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
 
+        // Sorted variable-length multi-level warehouse paths with >64 unique directory prefixes
+        // so `const_prefix + Delta16 + Symbol` beats `SkeletonNibble16`, `RadixMultiPrefix`, and
+        // `Direct + LongPrefix`.
+        let datasets = ["events", "orders", "inventory", "clickstream", "audit-log"];
         let mut sorted_paths: Vec<Vec<u8>> = (0..512u32)
             .map(|i| {
-                let mut tail = [0u8; 16];
-                for b in &mut tail {
-                    *b = b"0123456789abcdef"[((lcg_next(rng) >> 60) as usize) & 15];
-                }
-                let g = i / 16;
-                let h = g.wrapping_mul(0x9e37_79b9);
+                let tenant = i / 8;
+                let schema = (i / 4) % 128;
+                let table = i / 2;
+                let ds = datasets[(i as usize) % datasets.len()];
+                let h = (lcg_next(rng) >> 32) as u32;
                 format!(
-                    "/var/lib/warehouse/tenant-{g:04}-org-{h:08x}/segment-2026-{g:04}/{}",
-                    std::str::from_utf8(&tail).expect("ascii")
+                    "/var/lib/warehouse/tenant-{tenant:04}/schema-{schema:03}/table-{table:03}/{ds}-part-{i}-leaf-{h:08x}.parquet"
                 )
                 .into_bytes()
             })

@@ -388,6 +388,12 @@ pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 512;
 /// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding.
 pub(crate) const WHOLE_DICTIONARY_ANCHOR_BYTES_MAX: usize = 16 * 1024 * 1024;
 
+/// Maximum estimated distinct entries admitted by Stage-1 `WholeDictionary` planning (`1 << 20`,
+/// derived as `WHOLE_DICTIONARY_ANCHOR_BYTES_MAX / 16` = 1M 16-byte strings / 20-bit IDs).
+pub(crate) const WHOLE_DICTIONARY_MAX_DISTINCT: usize = WHOLE_DICTIONARY_ANCHOR_BYTES_MAX / 16;
+
+const _: () = assert!(WHOLE_DICTIONARY_MAX_DISTINCT == (1usize << 20));
+
 /// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained in
 /// finished [`FrseBuf`](crate::FrseBuf) / encoder buffers.
 pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;

@@ -200,13 +200,6 @@ impl SymbolEncoder {
         }
     }
 
-    /// True if no dictionary symbols were trained for this encoder.
-    #[inline]
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.symbol_table.body_count() == 0
-    }
-
     /// Encode a single contiguous slice `source` into `out` (clears `out` first), reusing
     /// `short2` with zero heap allocation.
     #[cfg(test)]
@@ -254,61 +247,6 @@ impl SymbolEncoder {
         if source.is_empty() {
             assert!(out.is_empty(), "an empty source encodes to no tokens");
         }
-    }
-
-    /// Record per-row token offsets without materializing an encoded payload buffer.
-    pub(crate) fn count_rows_uniform<'a, R: RowSource<'a>>(
-        &self,
-        rows: &R,
-        short2: &mut Short2Scratch,
-        row_token_offsets: &mut Vec<u32>,
-    ) {
-        assert!(
-            row_token_offsets.is_empty(),
-            "callers pass a fresh offsets buffer so offsets start at token 0"
-        );
-        let guard = short2.load_short2(&self.short2_entries);
-        let lut: &[u16] = guard.lut();
-        let mut total_tokens = 0u32;
-        if self.long_prefixes.is_empty() {
-            for row_index in 0..rows.len() {
-                row_token_offsets.push(total_tokens);
-                if let Some(row) = rows.row_opt(row_index) {
-                    total_tokens += narrow::<u32, _>(self.count_tokens_with_lut(row, lut));
-                }
-            }
-        } else {
-            for row_index in 0..rows.len() {
-                row_token_offsets.push(total_tokens);
-                if let Some(row) = rows.row_opt(row_index) {
-                    let row_toks = if let Some((plen, _)) =
-                        self.long_prefixes.match_row(&self.symbol_table, row)
-                    {
-                        1 + self.count_tokens_with_lut(&row[plen..], lut)
-                    } else {
-                        self.count_tokens_with_lut(row, lut)
-                    };
-                    total_tokens += narrow::<u32, _>(row_toks);
-                }
-            }
-        }
-        row_token_offsets.push(total_tokens);
-    }
-
-    #[inline(always)]
-    fn count_tokens_with_lut(&self, source: &[u8], short2: &[u16]) -> usize {
-        let mut tokens = 0usize;
-        self.index.for_each_match(
-            source,
-            self.symbol_table.table16.as_slice(),
-            &self.single,
-            short2,
-            |code| {
-                let _ = self.checked_code(code);
-                tokens += 1;
-            },
-        );
-        tokens
     }
 
     /// Batch-encode all rows of a uniform `Symbol` block using the unified 1-load direct
@@ -567,7 +505,7 @@ mod tests {
         let slice = rows.as_slice();
         let mut scratch = super::super::EncodeScratch::default();
         let (_table, encoder) =
-            SymbolTable::train_scaled(&slice, 0, &CodecConfig::default(), true, &mut scratch);
+            SymbolTable::train(&slice, &CodecConfig::default(), true, &mut scratch);
 
         let (mut offsets, mut payload) = (Vec::new(), Vec::new());
         encoder.encode_rows_uniform(&slice, scratch.short2_mut(), &mut offsets, &mut payload);
