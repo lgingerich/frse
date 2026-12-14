@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use super::anchor::for_each_stride8_group_row;
-use crate::block::STRIDE8_ROWS;
+use super::anchor::for_each_delta16_group_row;
+use crate::block::DELTA16_GROUP_SIZE;
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
@@ -17,7 +17,7 @@ use crate::util::{f64_to_usize, narrow};
 pub(super) type SampleSlot<'a> = (bool, &'a [u8]);
 
 /// Rows per contiguous sample chunk: matches `MINI_BLOCK_ROWS`, `PACKED_GROUP_SIZE`, and
-/// `8 * STRIDE8_ROWS` 1:1 on the wire.
+/// `4 * DELTA16_GROUP_SIZE` 1:1 on the wire.
 pub(super) const CHUNK_ROWS: usize = 64;
 /// Minimum stratified chunk count for `row_count > EXACT_SMALL_BLOCK_ROWS_MAX` (always even).
 const CHUNKS_MIN: usize = 2;
@@ -40,7 +40,7 @@ pub(super) const GOLDEN_RATIO_64: u64 = 0x9E37_79B9_7F4A_7C15;
 const _: () = assert!(
     CHUNK_ROWS == MINI_BLOCK_ROWS
         && CHUNK_ROWS == PACKED_GROUP_SIZE
-        && CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS)
+        && CHUNK_ROWS.is_multiple_of(DELTA16_GROUP_SIZE)
 );
 const _: () = assert!(CHUNKS_MIN.is_multiple_of(2) && CHUNKS_MAX.is_multiple_of(2));
 // Chunk ids, per-row chunk incidence counts, and length histograms are `u16`.
@@ -85,10 +85,9 @@ pub(in crate::block) struct AnchorSample<'a> {
     singleton_count: u32,
     doubleton_count: u32,
     singleton_bytes: u32,
-    /// Exact `Stride8Prefix` telemetry over all aligned 8-row groups in the sample.
-    pub(super) stride8_groups: u32,
-    pub(super) stride8_non_anchor_lcp: u32,
-    pub(super) stride8_prefix_len_max: u16,
+    /// Exact `Delta16` telemetry over all aligned 16-row groups in the sample.
+    pub(super) delta16_stripped_bytes: u32,
+    pub(super) delta16_prefix_len_max: u32,
 }
 
 impl AnchorSample<'_> {
@@ -190,9 +189,8 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
         singleton_count: incidence.singleton_count,
         doubleton_count: incidence.doubleton_count,
         singleton_bytes: incidence.singleton_bytes,
-        stride8_groups: tally.stride8_groups,
-        stride8_non_anchor_lcp: tally.stride8_non_anchor_lcp,
-        stride8_prefix_len_max: tally.stride8_prefix_len_max,
+        delta16_stripped_bytes: tally.delta16_stripped_bytes,
+        delta16_prefix_len_max: tally.delta16_prefix_len_max,
     }
 }
 
@@ -553,9 +551,8 @@ struct AnchorSampleTally<'a> {
     unique_bytes: u32,
     constant_chunks: u32,
     chunk_exception_rates: Vec<f32>,
-    stride8_groups: u32,
-    stride8_non_anchor_lcp: u32,
-    stride8_prefix_len_max: u16,
+    delta16_stripped_bytes: u32,
+    delta16_prefix_len_max: u32,
 }
 
 /// Chunk-incidence counts of the distinct sample rows (Chao2 inputs).
@@ -580,9 +577,8 @@ impl<'a> AnchorSampleTally<'a> {
             unique_bytes: 0,
             constant_chunks: 0,
             chunk_exception_rates: Vec::with_capacity(chunk_capacity),
-            stride8_groups: 0,
-            stride8_non_anchor_lcp: 0,
-            stride8_prefix_len_max: 0,
+            delta16_stripped_bytes: 0,
+            delta16_prefix_len_max: 0,
         }
     }
 
@@ -624,7 +620,7 @@ impl<'a> AnchorSampleTally<'a> {
             self.chunk_exception_rates
                 .push((exception_count as f32) / (chunk.len() as f32));
         }
-        self.add_stride8_chunk(chunk);
+        self.add_delta16_chunk(chunk);
     }
 
     /// Add one valid row of chunk `chunk_id` to the byte, length, and distinct-row tallies.
@@ -655,23 +651,16 @@ impl<'a> AnchorSampleTally<'a> {
         }
     }
 
-    /// Accumulate exact 8-row `Stride8Prefix` LCP telemetry for one aligned sample chunk.
-    fn add_stride8_chunk(&mut self, chunk: &[SampleSlot<'_>]) {
-        for group in chunk.chunks(STRIDE8_ROWS) {
-            self.stride8_groups += 1;
-            for_each_stride8_group_row(
+    /// Accumulate exact 16-row `Delta16` LCP telemetry for one aligned sample chunk.
+    fn add_delta16_chunk(&mut self, chunk: &[SampleSlot<'_>]) {
+        for group in chunk.chunks(DELTA16_GROUP_SIZE) {
+            for_each_delta16_group_row(
                 group.len(),
                 |i| group[i].0.then_some(group[i].1),
-                |_| {},
-                |_, row_opt, is_anchor, prefix_len| {
-                    if row_opt.is_none() {
-                        return;
-                    }
-                    let prefix_len_u16: u16 = narrow(prefix_len);
-                    self.stride8_prefix_len_max = self.stride8_prefix_len_max.max(prefix_len_u16);
-                    if !is_anchor {
-                        self.stride8_non_anchor_lcp += u32::from(prefix_len_u16);
-                    }
+                |_, _, prefix_len| {
+                    let prefix_len_u32: u32 = narrow(prefix_len);
+                    self.delta16_prefix_len_max = self.delta16_prefix_len_max.max(prefix_len_u32);
+                    self.delta16_stripped_bytes += prefix_len_u32;
                 },
             );
         }

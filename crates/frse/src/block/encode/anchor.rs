@@ -1,15 +1,13 @@
-//! Stage 1 (cross-row anchor framing) block encoders:
+//! Stage 1 (cross-row framing) block encoders:
 //! - [`AnchorMode::WholeDictionary`](crate::AnchorMode::WholeDictionary): lexicographically sorted
-//!   deduplicated dictionary with optional front-coding / symbol compression and 64-row mini-block
-//!   IDs.
-//! - [`AnchorMode::Stride8Prefix`](crate::AnchorMode::Stride8Prefix): 1-hop sorted prefix sharing.
-//! - [`AnchorMode::PrefixDictionary`](crate::AnchorMode::PrefixDictionary): unsorted top-255 shared
-//!   prefixes.
+//!   deduplicated dictionary (encoded recursively as a framed `dict_page`) + 64-row mini-block IDs.
+//! - [`AnchorMode::Delta16`](crate::AnchorMode::Delta16): in-stream 16-row front-coded prefix
+//!   delta framing (`plen = lcp(prev, row)` + suffix coded directly in Stage 2 residuals).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use crate::block::{PREFIX_DICTIONARY_PREFIXES_MAX, STRIDE8_ROWS};
+use crate::block::DELTA16_GROUP_SIZE;
 use crate::config::{
     DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
 };
@@ -17,14 +15,14 @@ use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::narrow;
 
-/// Zero-allocation `RowSource` view of `Stride8Prefix` residuals
+/// Zero-allocation `RowSource` view of `Delta16` residual suffixes
 /// (`&rows.row(i)[prefix_lens[i]..]`).
-pub(in crate::block) struct Stride8Residuals<'b, R> {
+pub(in crate::block) struct Delta16Residuals<'b, R> {
     pub(in crate::block) rows: &'b R,
-    pub(in crate::block) prefix_lens: &'b [u16],
+    pub(in crate::block) prefix_lens: &'b [u32],
 }
 
-impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for Stride8Residuals<'b, R>
+impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for Delta16Residuals<'b, R>
 where
     'a: 'b,
 {
@@ -50,51 +48,7 @@ where
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
         let row = self.rows.row_opt(index)?;
-        Some(&row[usize::from(self.prefix_lens[index])..])
-    }
-    #[inline(always)]
-    fn validity_bitmap(&self) -> Option<&[u8]> {
-        self.rows.validity_bitmap()
-    }
-}
-
-/// Zero-allocation `RowSource` view of `PrefixDictionary` residuals.
-pub(in crate::block) struct PrefixDictionaryResiduals<'b, R> {
-    pub(in crate::block) rows: &'b R,
-    pub(in crate::block) row_anchors: &'b [u8],
-    pub(in crate::block) anchor_offsets: &'b [u32],
-}
-
-impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for PrefixDictionaryResiduals<'b, R>
-where
-    'a: 'b,
-{
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-    #[inline(always)]
-    fn has_nulls(&self) -> bool {
-        self.rows.has_nulls()
-    }
-    #[inline(always)]
-    fn null_count(&self) -> usize {
-        self.rows.null_count()
-    }
-    #[inline(always)]
-    fn row(&self, index: usize) -> &'b [u8] {
-        match self.row_opt(index) {
-            Some(row) => row,
-            None => &[],
-        }
-    }
-    #[inline(always)]
-    fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
-        let row = self.rows.row_opt(index)?;
-        let anchor_id = usize::from(self.row_anchors[index]);
-        let prefix_len =
-            (self.anchor_offsets[anchor_id + 1] - self.anchor_offsets[anchor_id]) as usize;
-        Some(&row[prefix_len..])
+        Some(&row[self.prefix_lens[index] as usize..])
     }
     #[inline(always)]
     fn validity_bitmap(&self) -> Option<&[u8]> {
@@ -215,14 +169,12 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
             ids.push(anchor_id);
             continue;
         };
-        // The source checked every row and their total against the `u32` block byte limit.
         let row_len: u32 = narrow(row.len());
         total_raw += row_len;
         seen_valid += 1;
         let anchor_id = match seen_values.entry(row) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
-                // Both lengths are within the `u32` block byte limit, so the sum cannot overflow.
                 let next_unique_bytes = unique_bytes + row.len();
                 let next_distinct = unique_rows.len() + 1;
                 if next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
@@ -248,9 +200,6 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
         };
         ids.push(anchor_id);
     }
-    // Catch small-block (`seen_valid < 512`) false positives where `SampleRowKey` long-row
-    // fingerprinting collided in the prefilter fast-path: abort if the exact dictionary already
-    // fails to beat raw bytes.
     if whole_dictionary_exceeds_raw(
         seen_valid,
         unique_rows.len(),
@@ -259,7 +208,6 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
     ) {
         return None;
     }
-    // `seen_values` drops on return, freeing dedup memory before MiniBlockIds / SymbolTable.
     Some(WholeDictionaryDedup {
         unique_rows,
         unique_bytes: narrow(unique_bytes),
@@ -268,91 +216,55 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
     })
 }
 
-/// Owned concatenated anchor bytes and their prefix-sum offsets.
-pub(in crate::block) struct AnchorBytesOwned {
-    pub(in crate::block) data: Vec<u8>,
-    pub(in crate::block) byte_offsets: Vec<u32>,
-}
-
-/// [`encode_stride8_prefix_anchors`] result.
-pub(in crate::block) struct Stride8Anchors {
-    /// One anchor per 8-row group: the group's first valid row (empty when all are NULL).
-    pub(in crate::block) anchors: AnchorBytesOwned,
-    /// Per-row shared prefix length with the row's group anchor (0 for NULL rows).
-    pub(in crate::block) prefix_lens: Vec<u16>,
+/// [`encode_delta16_prefix_lens`] result.
+pub(in crate::block) struct Delta16Anchors {
+    /// Per-row shared prefix length with the previous non-empty row in the same 16-row group
+    /// (`0` for NULL, empty, and group-leader rows).
+    pub(in crate::block) prefix_lens: Vec<u32>,
     /// Prefix-sum decoded row output offsets (`row_count + 1`).
     pub(in crate::block) row_out_offsets: Vec<u32>,
     /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
     pub(in crate::block) total_raw_bytes: u64,
-    /// Bytes left for the residuals after removing every row's shared prefix.
+    /// Bytes left for Stage 2 residuals (`sum(row_len - plen)`).
     pub(in crate::block) total_residual_bytes: u64,
     /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
     pub(in crate::block) all_ascii: bool,
 }
 
-/// Compute one row's `u16`-capped shared prefix length against its `Stride8Prefix` group anchor
-/// (`anchor_cap = &anchor[..anchor.len().min(u16::MAX as usize)]`).
-///
-/// Prefix lengths are stored as `u16`. Clamping is lossless: a shorter shared prefix is still a
-/// prefix, and any trailing bytes go to the residual.
+/// Visit one `Delta16` group (up to [`DELTA16_GROUP_SIZE`] rows), chaining `prev` across non-empty
+/// rows (`row_len > 0`; NULL and empty rows emit `plen = 0` without updating `prev`) and passing
+/// `(slot_idx, row_opt, prefix_len)` to `on_row` with zero allocation.
 #[inline(always)]
-pub(super) fn stride8_row_prefix_len(anchor_cap: &[u8], row: &[u8], is_anchor: bool) -> usize {
-    if is_anchor {
-        anchor_cap.len()
-    } else {
-        lcp_len(anchor_cap, &row[..row.len().min(usize::from(u16::MAX))])
-    }
-}
-
-/// Visit one `Stride8Prefix` group (up to [`STRIDE8_ROWS`] rows), resolving the group's first
-/// valid anchor (`b""` for all-NULL groups) and passing `(slot_idx, row_opt, is_anchor,
-/// prefix_len)` to `on_row` with zero allocation.
-#[inline(always)]
-pub(super) fn for_each_stride8_group_row<'a>(
+pub(super) fn for_each_delta16_group_row<'a>(
     group_len: usize,
     mut get_row: impl FnMut(usize) -> Option<&'a [u8]>,
-    on_anchor: impl FnOnce(&'a [u8]),
-    mut on_row: impl FnMut(usize, Option<&'a [u8]>, bool, usize),
+    mut on_row: impl FnMut(usize, Option<&'a [u8]>, usize),
 ) {
-    let mut group_rows: [Option<&'a [u8]>; STRIDE8_ROWS] = [None; STRIDE8_ROWS];
-    let mut anchor_slot: Option<(usize, &'a [u8])> = None;
-    for (i, slot) in group_rows.iter_mut().enumerate().take(group_len) {
-        if let Some(row) = get_row(i) {
-            *slot = Some(row);
-            if anchor_slot.is_none() {
-                anchor_slot = Some((i, row));
+    let mut prev: Option<&'a [u8]> = None;
+    for i in 0..group_len {
+        match get_row(i) {
+            Some(row) if !row.is_empty() => {
+                let prefix_len = match prev {
+                    Some(prev_row) => lcp_len(prev_row, row),
+                    None => 0,
+                };
+                prev = Some(row);
+                on_row(i, Some(row), prefix_len);
             }
-        }
-    }
-    let (anchor_idx, anchor) = match anchor_slot {
-        Some((i, row)) => (Some(i), row),
-        // An all-NULL 8-row group uses the empty anchor "".
-        None => (None, &b""[..]),
-    };
-    on_anchor(anchor);
-    let anchor_cap = &anchor[..anchor.len().min(usize::from(u16::MAX))];
-    for (i, &slot) in group_rows.iter().enumerate().take(group_len) {
-        match slot {
-            Some(row) => {
-                let is_anchor = anchor_idx == Some(i);
-                let prefix_len = stride8_row_prefix_len(anchor_cap, row, is_anchor);
-                on_row(i, Some(row), is_anchor, prefix_len);
+            other => {
+                on_row(i, other, 0);
             }
-            None => on_row(i, None, false, 0),
         }
     }
 }
 
-/// Pick each 8-row group's anchor, every row's shared prefix length with it, and fused
-/// `row_out_offsets` in a single pass over `rows`.
-pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
+/// Compute per-row `Delta16` shared prefix lengths, fused `row_out_offsets`, total residual bytes,
+/// and `all_ascii` in a single pass over `rows`.
+pub(in crate::block) fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(
     rows: &R,
-) -> Stride8Anchors {
+) -> Delta16Anchors {
     let row_count = rows.len();
-    let anchor_count = row_count.div_ceil(STRIDE8_ROWS);
-    let mut anchor_data = Vec::with_capacity(anchor_count * 16 + DECODE_BUFFER_PADDING as usize);
-    let mut anchor_offsets = Vec::with_capacity(anchor_count + 1);
-    anchor_offsets.push(0u32);
+    let group_count = row_count.div_ceil(DELTA16_GROUP_SIZE);
     let mut prefix_lens = Vec::with_capacity(row_count);
     let mut row_out_offsets = Vec::with_capacity(row_count + 1);
     row_out_offsets.push(0u32);
@@ -360,19 +272,15 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
     let mut total_residual_bytes = 0usize;
     let mut all_ascii = true;
 
-    for group_index in 0..anchor_count {
-        let base_row = group_index * STRIDE8_ROWS;
-        let group_len = (row_count - base_row).min(STRIDE8_ROWS);
-        for_each_stride8_group_row(
+    for group_index in 0..group_count {
+        let base_row = group_index * DELTA16_GROUP_SIZE;
+        let group_len = (row_count - base_row).min(DELTA16_GROUP_SIZE);
+        for_each_delta16_group_row(
             group_len,
             |i| rows.row_opt(base_row + i),
-            |anchor| {
-                anchor_data.extend_from_slice(anchor);
-                anchor_offsets.push(narrow(anchor_data.len()));
-            },
-            |_, row_opt, _, prefix_len| {
+            |_, row_opt, prefix_len| {
                 let Some(row) = row_opt else {
-                    prefix_lens.push(0u16);
+                    prefix_lens.push(0u32);
                     row_out_offsets.push(running_offset);
                     return;
                 };
@@ -387,133 +295,13 @@ pub(in crate::block) fn encode_stride8_prefix_anchors<'a, R: RowSource<'a>>(
         );
     }
     assert_eq!(prefix_lens.len(), row_count, "one prefix length per row");
-    assert_eq!(
-        anchor_offsets.len(),
-        anchor_count + 1,
-        "one anchor per 8-row group plus the end offset"
-    );
-    Stride8Anchors {
-        anchors: AnchorBytesOwned {
-            data: anchor_data,
-            byte_offsets: anchor_offsets,
-        },
+    Delta16Anchors {
         prefix_lens,
         row_out_offsets,
         total_raw_bytes: u64::from(running_offset),
         total_residual_bytes: total_residual_bytes as u64,
         all_ascii,
     }
-}
-
-/// [`encode_prefix_dictionary_row_anchors`] result.
-pub(in crate::block) struct PrefixDictRowAnchors {
-    /// Per-row anchor id (`0` = no prefix or NULL, `i + 1` = `sorted_prefixes[i]`).
-    pub(in crate::block) row_anchors: Vec<u8>,
-    /// Prefix-sum decoded row output offsets (`row_count + 1`).
-    pub(in crate::block) row_out_offsets: Vec<u32>,
-    /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
-    pub(in crate::block) total_raw_bytes: u64,
-    /// Bytes left for the residuals after removing the matched prefixes.
-    pub(in crate::block) total_residual_bytes: u64,
-    /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
-    pub(in crate::block) all_ascii: bool,
-}
-
-/// Each row's `PrefixDictionary` anchor id (`0` = no prefix or NULL, `i + 1` =
-/// `sorted_prefixes[i]`), fused `row_out_offsets`, and the residual bytes left after removing the
-/// matched prefixes.
-pub(in crate::block) fn encode_prefix_dictionary_row_anchors<'a, R: RowSource<'a>>(
-    rows: &R,
-    sorted_prefixes: &[&[u8]],
-) -> PrefixDictRowAnchors {
-    let buckets = prefix_first_byte_buckets(sorted_prefixes);
-    let row_count = rows.len();
-    let mut row_anchors = Vec::with_capacity(row_count);
-    let mut row_out_offsets = Vec::with_capacity(row_count + 1);
-    row_out_offsets.push(0u32);
-    let mut running_offset = 0u32;
-    let mut total_residual_bytes = 0usize;
-    let mut all_ascii = true;
-    for row_index in 0..row_count {
-        let Some(row) = rows.row_opt(row_index) else {
-            row_anchors.push(0u8);
-            row_out_offsets.push(running_offset);
-            continue;
-        };
-        running_offset += narrow::<u32, _>(row.len());
-        row_out_offsets.push(running_offset);
-        if all_ascii && !row.is_ascii() {
-            all_ascii = false;
-        }
-        match encode_prefix_dictionary_match(row, sorted_prefixes, &buckets) {
-            Some(prefix_index) => {
-                row_anchors.push(narrow(prefix_index + 1));
-                total_residual_bytes += row.len() - sorted_prefixes[prefix_index].len();
-            }
-            None => {
-                row_anchors.push(0u8);
-                total_residual_bytes += row.len();
-            }
-        }
-    }
-    assert_eq!(row_anchors.len(), row_count, "one anchor id per row");
-    PrefixDictRowAnchors {
-        row_anchors,
-        row_out_offsets,
-        total_raw_bytes: u64::from(running_offset),
-        total_residual_bytes: total_residual_bytes as u64,
-        all_ascii,
-    }
-}
-
-/// Index of the longest prefix in `sorted_prefixes` that `row` starts with, looked up in the
-/// row's first-byte bucket. The prefixes are prefix-free, so at most one matches.
-pub(in crate::block) fn encode_prefix_dictionary_match(
-    row: &[u8],
-    sorted_prefixes: &[&[u8]],
-    buckets: &[(u8, u8); 256],
-) -> Option<usize> {
-    let &first_byte = row.first()?;
-    let (start, end) = buckets[usize::from(first_byte)];
-    let (bucket_start, bucket_end) = (usize::from(start), usize::from(end));
-    if bucket_start >= bucket_end {
-        return None;
-    }
-    if bucket_end - bucket_start == 1 {
-        return row
-            .starts_with(sorted_prefixes[bucket_start])
-            .then_some(bucket_start);
-    }
-    let bucket = &sorted_prefixes[bucket_start..bucket_end];
-    let position = bucket.partition_point(|&prefix| prefix <= row);
-    (position > 0 && row.starts_with(bucket[position - 1])).then(|| bucket_start + position - 1)
-}
-
-/// O(1) first-byte bucket table indexing `sorted_prefixes`: bucket `b` is the index range of the
-/// prefixes starting with byte `b` (sorted prefixes sharing a first byte are contiguous).
-pub(in crate::block) fn prefix_first_byte_buckets(sorted_prefixes: &[&[u8]]) -> [(u8, u8); 256] {
-    // The capacity keeps every bucket bound in `u8`.
-    assert!(
-        sorted_prefixes.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
-        "mine_frequent_prefixes keeps at most PREFIX_DICTIONARY_PREFIXES_MAX prefixes"
-    );
-    assert!(
-        sorted_prefixes.iter().all(|prefix| !prefix.is_empty()),
-        "mined prefixes are at least MINED_PREFIX_LEN_MIN bytes; anchor 0 is the only empty one"
-    );
-    let mut buckets = [(0u8, 0u8); 256];
-    let mut covered = 0usize;
-    for bucket in sorted_prefixes.chunk_by(|left, right| left[0] == right[0]) {
-        let end = covered + bucket.len();
-        buckets[usize::from(bucket[0][0])] = (narrow(covered), narrow(end));
-        covered = end;
-    }
-    assert_eq!(
-        covered,
-        sorted_prefixes.len(),
-        "chunk_by covers every prefix"
-    );
-    buckets
 }
 
 #[cfg(test)]
@@ -606,5 +394,21 @@ mod tests {
             row_count: distinct * 2,
         };
         assert!(deduplicate_whole_dictionary_rows(&big).is_none());
+    }
+
+    #[test]
+    fn delta16_skips_empty_and_null_rows_without_breaking_chain() {
+        let rows: &[Option<&[u8]>] = &[
+            None,
+            Some(b""),
+            Some(b"https://example.com/a"),
+            None,
+            Some(b""),
+            Some(b"https://example.com/ab"),
+            Some(b"https://example.com/abc"),
+        ];
+        let mut plens = Vec::new();
+        for_each_delta16_group_row(rows.len(), |i| rows[i], |_, _, plen| plens.push(plen));
+        assert_eq!(plens, vec![0, 0, 0, 0, 0, 21, 22]);
     }
 }

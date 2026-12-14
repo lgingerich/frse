@@ -1,17 +1,15 @@
 //! Zero-copy `O(1)` per-row metadata and predicate view ([`PageRows`]).
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use super::{
-    FramedPrefixView, FrsePage, ParsedRadixMeta, PrefixCursor, RadixGroupCtx, RadixPayloadView,
-    RawPayloadView, SymbolPayloadView, compute_radix_group_spans, with_page_radix_exceptions,
-    with_page_symbol_table,
+    FrsePage, ParsedRadixMeta, RadixGroupCtx, RadixPayloadView, SymbolPayloadView,
+    compute_radix_group_spans, delta16_backward_walk, radix_row_starts_with,
+    with_page_radix_exceptions, with_page_symbol_table,
 };
-use crate::block::anchor_view::AnchorView;
-use crate::block::layout::{ResidualLayout, ValidatedLayout};
+use crate::block::layout::{ResidualLayout, SectionSpan, ValidatedLayout};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
-use crate::codecs::radix::PackedAlphabet;
-use crate::codecs::symbol::symbol_early_exit_eq;
+use crate::codecs::symbol::{symbol_early_exit_eq, symbol_early_exit_starts_with};
 use crate::errors::FrseError;
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT};
 use crate::util::indexed_packed::IndexedPackedU32;
@@ -56,29 +54,24 @@ impl<'a> PageRows<'a> {
         match self.page.layout {
             ValidatedLayout::WholeDictionary {
                 header,
-                symbol_table,
-                anchors,
+                dict_page: dict_span,
+                dict_layout,
                 ids,
                 ..
             } => {
-                let anchor_view = AnchorView::open_trusted(
-                    header.anchor_encoding(),
-                    anchors.slice(self.page.bytes),
-                    symbol_table.map(|s| s.slice(self.page.bytes)),
-                )?;
                 let ids_view = MiniBlockIdsView::open_trusted(
                     ids.slice(self.page.bytes),
                     header.num_rows,
-                    anchor_view.len(),
+                    dict_layout.header.num_rows,
                 )?;
-                Ok(anchor_view.entry_len(ids_view.id_at(row_id as usize)))
+                let dict_id = ids_view.id_at(row_id as usize);
+                let dict_page = self.page.dict_page(dict_span, dict_layout);
+                dict_page.rows().byte_len(dict_id)
             }
-            ValidatedLayout::Framed {
-                header, row_lens, ..
-            } => {
+            ValidatedLayout::Framed(framed) => {
                 let lens = IndexedPackedU32::open_trusted(
-                    row_lens.slice(self.page.bytes),
-                    header.num_rows,
+                    framed.row_lens.slice(self.page.bytes),
+                    framed.header.num_rows,
                 )?;
                 Ok(lens.value_at(row_id as usize))
             }
@@ -118,24 +111,31 @@ impl<'a> PageRows<'a> {
         match self.page.layout {
             ValidatedLayout::WholeDictionary {
                 header,
-                symbol_table,
-                anchors,
+                dict_page: dict_span,
+                dict_layout,
                 ids,
                 ..
             } => {
-                let anchor_view =
-                    self.page
-                        .open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
+                let dict_count = dict_layout.header.num_rows;
                 let ids_view = MiniBlockIdsView::open_trusted(
                     ids.slice(self.page.bytes),
                     header.num_rows,
-                    anchor_view.len(),
+                    dict_count,
+                )?;
+                let dict_page = self.page.dict_page(dict_span, dict_layout);
+                let dict_lens_view = IndexedPackedU32::open_trusted(
+                    dict_layout.row_lens.slice(dict_page.bytes),
+                    dict_count,
                 )?;
                 let mut dict_lens = Vec::new();
-                let use_table =
-                    anchor_view.as_flat().is_none() && len >= anchor_view.len() as usize;
+                let use_table = len >= (dict_count as usize / 2).max(16);
                 if use_table {
-                    anchor_view.materialize_lens(&mut dict_lens);
+                    dict_lens.resize(dict_count as usize, 0);
+                    unpack_packed_u32_range(
+                        &dict_lens_view,
+                        0..dict_count as usize,
+                        &mut dict_lens,
+                    );
                 }
                 let (mut row, end, mut out_pos) =
                     (range.start as usize, range.end as usize, 0usize);
@@ -150,19 +150,17 @@ impl<'a> PageRows<'a> {
                         *dst = if use_table {
                             dict_lens[id as usize]
                         } else {
-                            anchor_view.entry_len(id)
+                            dict_lens_view.value_at(id as usize)
                         };
                     }
                     row += take;
                     out_pos += take;
                 }
             }
-            ValidatedLayout::Framed {
-                header, row_lens, ..
-            } => {
+            ValidatedLayout::Framed(framed) => {
                 let lens = IndexedPackedU32::open_trusted(
-                    row_lens.slice(self.page.bytes),
-                    header.num_rows,
+                    framed.row_lens.slice(self.page.bytes),
+                    framed.header.num_rows,
                 )?;
                 unpack_packed_u32_range(&lens, range.start as usize..range.end as usize, output);
             }
@@ -170,7 +168,7 @@ impl<'a> PageRows<'a> {
         Ok(())
     }
 
-    /// SQL equality `row[row_id] = needle` (`false` for `NULL` rows) in `O(1)` / early-exit time.
+    /// SQL equality `row[row_id] = needle` (`false` for `NULL` rows) in `O(|row|)` / early-exit time.
     ///
     /// # Errors
     /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= page.row_count()`.
@@ -186,51 +184,40 @@ impl<'a> PageRows<'a> {
         match self.page.layout {
             ValidatedLayout::WholeDictionary {
                 header,
-                symbol_table,
-                anchors,
+                dict_page: dict_span,
+                dict_layout,
                 ids,
                 ..
             } => {
-                let anchor_view = AnchorView::open_trusted(
-                    header.anchor_encoding(),
-                    anchors.slice(self.page.bytes),
-                    symbol_table.map(|s| s.slice(self.page.bytes)),
-                )?;
                 let ids_view = MiniBlockIdsView::open_trusted(
                     ids.slice(self.page.bytes),
                     header.num_rows,
-                    anchor_view.len(),
+                    dict_layout.header.num_rows,
                 )?;
-                Ok(anchor_view.entry_eq(ids_view.id_at(row_idx), needle))
+                let dict_id = ids_view.id_at(row_idx);
+                self.page
+                    .dict_page(dict_span, dict_layout)
+                    .rows()
+                    .eq(dict_id, needle)
             }
-            ValidatedLayout::Framed {
-                header,
-                prefix,
-                row_lens,
-                residuals,
-                ..
-            } => {
+            ValidatedLayout::Framed(framed) => {
                 let lens = IndexedPackedU32::open_trusted(
-                    row_lens.slice(self.page.bytes),
-                    header.num_rows,
+                    framed.row_lens.slice(self.page.bytes),
+                    framed.header.num_rows,
                 )?;
                 let rlen = lens.value_at(row_idx) as usize;
                 if rlen != needle.len() {
                     return Ok(false);
                 }
-                let prefix_view =
-                    FramedPrefixView::open_trusted(prefix, self.page.bytes, header.num_rows);
-                let plen = prefix_view.row_prefix_len(row_idx);
-                let mut pfx_cursor = PrefixCursor::new();
-                let pfx = pfx_cursor.row_prefix(prefix_view, row_idx, plen, None);
-                if !needle.starts_with(pfx) {
-                    return Ok(false);
-                }
-                let remaining = &needle[plen..];
-                if remaining.is_empty() {
+                if rlen == 0 {
                     return Ok(true);
                 }
-                eq_framed_residual(self.page, row_id, lens, prefix_view, residuals, remaining)
+                match framed.delta16_prefix_lens {
+                    None => eq_direct_residual(self.page, row_id, lens, framed.residuals, needle),
+                    Some(aux_span) => {
+                        eq_delta16(self.page, row_id, lens, aux_span, framed.residuals, needle)
+                    }
+                }
             }
         }
     }
@@ -251,39 +238,36 @@ impl<'a> PageRows<'a> {
     }
 }
 
-fn eq_framed_residual(
+fn eq_direct_residual(
     page: FrsePage<'_>,
     row_id: u32,
     lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
     residuals: ResidualLayout,
-    remaining: &[u8],
+    needle: &[u8],
 ) -> Result<bool, FrseError> {
     let row_idx = row_id as usize;
     let num_rows = page.row_count();
     match residuals {
         ResidualLayout::Empty => Ok(false),
         ResidualLayout::Raw { payload } => {
-            let raw_view =
-                RawPayloadView::open_trusted(prefix_view, payload.slice(page.bytes), num_rows)?;
-            let off = raw_view.row_offset(lens, prefix_view, row_idx);
-            Ok(&raw_view.payload[off..off + remaining.len()] == remaining)
+            let off = lens.offset_at(row_idx) as usize;
+            let raw = payload.slice(page.bytes);
+            Ok(&raw[off..off + needle.len()] == needle)
         }
         ResidualLayout::Symbol {
             symbol_table,
             payload,
         } => {
             let sym_view = SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-            let tok_start = sym_view.tok_counts.offset_at(row_idx) as usize;
-            let tok_len = sym_view.tok_counts.value_at(row_idx) as usize;
+            let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_idx);
             Ok(with_page_symbol_table(
                 symbol_table.slice(page.bytes),
                 |table| {
                     symbol_early_exit_eq(
                         table,
                         sym_view.stream,
-                        tok_start..tok_start + tok_len,
-                        remaining,
+                        tok_start as usize..(tok_start + tok_len) as usize,
+                        needle,
                     )
                 },
             ))
@@ -293,84 +277,206 @@ fn eq_framed_residual(
             meta,
             exceptions,
             payload,
-        } => eq_framed_radix(
-            page,
-            row_id,
-            lens,
-            prefix_view,
+        } => {
+            let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
+            let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
+            with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
+                let ctx = RadixGroupCtx {
+                    radix_view,
+                    meta: &parsed_meta,
+                    exceptions: exc,
+                    validity: page.page_validity(),
+                    row_count: num_rows as usize,
+                };
+                let g = row_idx >> BITMAP_WORD_SHIFT;
+                let lane = row_idx & BITMAP_WORD_MASK;
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                let _ = lens.unpack_group(g, &mut rlen_buf);
+                let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
+                compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+                radix_row_starts_with(ctx, row_idx, spans[lane], needle)
+            })
+        }
+    }
+}
+
+fn eq_delta16(
+    page: FrsePage<'_>,
+    row_id: u32,
+    lens: IndexedPackedU32<'_>,
+    aux_span: SectionSpan,
+    residuals: ResidualLayout,
+    needle: &[u8],
+) -> Result<bool, FrseError> {
+    let num_rows = page.row_count();
+    let plens = IndexedPackedU32::open_trusted(aux_span.slice(page.bytes), num_rows)?;
+    let row_idx = row_id as usize;
+    let g = row_idx >> BITMAP_WORD_SHIFT;
+    let lane = row_idx & BITMAP_WORD_MASK;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let glen = lens.unpack_group(g, &mut rlen_buf);
+    let _ = plens.unpack_group(g, &mut plen_buf);
+
+    match residuals {
+        ResidualLayout::Empty => Ok(false),
+        ResidualLayout::Raw { payload } => Ok(eq_delta16_raw(
+            payload.slice(page.bytes),
+            (lens.group_cum(g) - plens.group_cum(g)) as usize,
+            glen,
+            &rlen_buf,
+            &plen_buf,
+            lane,
+            needle,
+        )),
+        ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } => eq_delta16_symbol(
+            symbol_table.slice(page.bytes),
+            SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?,
+            g,
+            glen,
+            &rlen_buf,
+            &plen_buf,
+            lane,
+            needle,
+        ),
+        ResidualLayout::Radix {
             mode,
             meta,
             exceptions,
             payload,
-            remaining,
+        } => eq_delta16_radix(
+            page, g, glen, lane, &rlen_buf, &plen_buf, mode, meta, exceptions, payload, needle,
         ),
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal single-row radix equality helper"
+    reason = "internal helper checking Delta16+Raw single-row equality via backward-skip walk"
 )]
-fn eq_framed_radix(
+fn eq_delta16_raw(
+    raw: &[u8],
+    group_byte_base: usize,
+    glen: usize,
+    rlens: &[u32; PACKED_GROUP_SIZE],
+    plens: &[u32; PACKED_GROUP_SIZE],
+    lane: usize,
+    needle: &[u8],
+) -> bool {
+    let plen = plens[lane] as usize;
+    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    raw_offs[0] = group_byte_base;
+    for i in 0..glen {
+        raw_offs[i + 1] = raw_offs[i] + (rlens[i] - plens[i]) as usize;
+    }
+    if raw[raw_offs[lane]..raw_offs[lane + 1]] != needle[plen..] {
+        return false;
+    }
+    delta16_backward_walk(rlens, plens, lane, plen, |k, pk, needed| {
+        let take = needed - pk;
+        if raw[raw_offs[k]..raw_offs[k] + take] == needle[pk..needed] {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(false)
+        }
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper checking Delta16+Symbol single-row equality via backward-skip walk"
+)]
+fn eq_delta16_symbol(
+    symbol_table: &[u8],
+    sym_view: SymbolPayloadView<'_>,
+    g: usize,
+    glen: usize,
+    rlens: &[u32; PACKED_GROUP_SIZE],
+    plens: &[u32; PACKED_GROUP_SIZE],
+    lane: usize,
+    needle: &[u8],
+) -> Result<bool, FrseError> {
+    let plen = plens[lane] as usize;
+    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+    let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    tok_offs[0] = sym_view.tok_counts.group_cum(g) as usize;
+    for i in 0..glen {
+        tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
+    }
+    Ok(with_page_symbol_table(symbol_table, |table| {
+        if !symbol_early_exit_eq(
+            table,
+            sym_view.stream,
+            tok_offs[lane]..tok_offs[lane + 1],
+            &needle[plen..],
+        ) {
+            return false;
+        }
+        delta16_backward_walk(rlens, plens, lane, plen, |k, pk, needed| {
+            if symbol_early_exit_starts_with(
+                table,
+                sym_view.stream,
+                tok_offs[k]..tok_offs[k + 1],
+                &needle[pk..needed],
+            ) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(false)
+            }
+        })
+    }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16+Radix single-row equality helper"
+)]
+fn eq_delta16_radix(
     page: FrsePage<'_>,
-    row_id: u32,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
+    g: usize,
+    glen: usize,
+    lane: usize,
+    rlen_buf: &[u32; PACKED_GROUP_SIZE],
+    plen_buf: &[u32; PACKED_GROUP_SIZE],
     mode: crate::block::ResidualMode,
-    meta: crate::block::layout::SectionSpan,
-    exceptions: Option<crate::block::layout::SectionSpan>,
-    payload: crate::block::layout::SectionSpan,
-    remaining: &[u8],
+    meta: SectionSpan,
+    exceptions: Option<SectionSpan>,
+    payload: SectionSpan,
+    needle: &[u8],
 ) -> Result<bool, FrseError> {
     let num_rows = page.row_count();
-    let row_idx = row_id as usize;
     let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
     let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
+    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+    for i in 0..glen {
+        res_lens[i] = rlen_buf[i] - plen_buf[i];
+    }
+    let plen = plen_buf[lane] as usize;
+    let base = g * PACKED_GROUP_SIZE;
     with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-        if let Some(raw_exc) = exc.and_then(|e| e.get(row_id)) {
-            return raw_exc == remaining;
-        }
-        let group_index = row_idx >> BITMAP_WORD_SHIFT;
-        let lane = row_idx & BITMAP_WORD_MASK;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let glen = lens.unpack_group(group_index, &mut rlen_buf);
-        prefix_view.unpack_group_prefix_lens(group_index, glen, &mut plen_buf);
-        for i in 0..glen {
-            res_lens[i] = rlen_buf[i] - plen_buf[i];
-        }
+        let ctx = RadixGroupCtx {
+            radix_view,
+            meta: &parsed_meta,
+            exceptions: exc,
+            validity: page.page_validity(),
+            row_count: num_rows as usize,
+        };
         let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        compute_radix_group_spans(
-            RadixGroupCtx {
-                radix_view,
-                meta: &parsed_meta,
-                exceptions: exc,
-                validity: page.page_validity(),
-                row_count: num_rows as usize,
-            },
-            group_index,
-            &res_lens,
-            &mut spans,
-        );
-        let (pstart, pend) = spans[lane];
-        let packed = &radix_view.payload[pstart..pend];
-        match &parsed_meta {
-            ParsedRadixMeta::Nibble16 { alphabet } => remaining
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b),
-            ParsedRadixMeta::Radix64 { alphabet } => remaining
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b),
-            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-                let mut buf = [0u8; 64];
-                let tlen = usize::from(skeleton.total_len());
-                skeleton.decode_row_scalar(packed, alphabet, &mut buf[..tlen]);
-                &buf[..tlen] == remaining
-            }
+        compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+        if !radix_row_starts_with(ctx, base + lane, spans[lane], &needle[plen..]) {
+            return false;
         }
+        delta16_backward_walk(rlen_buf, plen_buf, lane, plen, |k, pk, needed| {
+            if radix_row_starts_with(ctx, base + k, spans[k], &needle[pk..needed]) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(false)
+            }
+        })
     })
 }
 

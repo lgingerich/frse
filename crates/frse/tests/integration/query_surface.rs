@@ -188,16 +188,19 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
+        assert!(matches!(
+            block.as_page().anchor_mode(),
+            AnchorMode::Direct | AnchorMode::Delta16
+        ));
         let expected = storage
             .into_iter()
             .zip(mask)
             .map(|(value, is_valid)| is_valid.then_some(value))
             .collect();
-        blocks.push(("PrefixDictionary/Sym", block, expected));
+        blocks.push(("Framed/Sym", block, expected));
     }
 
-    // 6. Stride8Prefix + Symbol (nullable).
+    // 6. Delta16 + Symbol (nullable).
     {
         let storage: Vec<Vec<u8>> = (0..320usize)
             .map(|row_idx| {
@@ -217,13 +220,13 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Delta16);
         let expected = storage
             .into_iter()
             .zip(mask)
             .map(|(value, is_valid)| is_valid.then_some(value))
             .collect();
-        blocks.push(("Stride8Prefix/Sym", block, expected));
+        blocks.push(("Delta16/Sym", block, expected));
     }
 
     // 7. Direct + Symbol (mixed case + UTF-8).
@@ -1027,10 +1030,7 @@ fn compressed_prefix_suffix_paths_on_dirty_radix_and_prefix_symbol() {
     psym[15] = None;
     let psym_b = encode_nullable_rows(&codec, &psym);
     let psym_p = psym_b.as_page();
-    assert!(matches!(
-        psym_p.anchor_mode(),
-        AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary
-    ));
+    assert_eq!(psym_p.anchor_mode(), AnchorMode::Delta16);
     assert_eq!(psym_p.residual_mode(), ResidualMode::Symbol);
     let (probe, pfx) = (
         psym[2].as_deref().unwrap(),

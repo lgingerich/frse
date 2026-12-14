@@ -327,6 +327,26 @@ impl<'a> IndexedPackedU32<'a> {
         }
     }
 
+    /// Return `(offset, value)` at `index` (`index < self.len()`) in a single group unpack.
+    #[inline]
+    #[must_use]
+    pub(crate) fn offset_and_len_at(&self, index: usize) -> (u32, u32) {
+        assert!(index < self.count as usize, "index out of bounds");
+        match self.mode {
+            IndexedMode::Empty => unreachable!("index < 0 is impossible"),
+            IndexedMode::Constant(val) => (narrow::<u32, _>(index) * val, val),
+            IndexedMode::SingleGroup(_) | IndexedMode::Indexed { .. } => {
+                let group_index = index / PACKED_GROUP_SIZE;
+                let lane = index % PACKED_GROUP_SIZE;
+                let base = self.group_cum(group_index);
+                let mut buf = [0u32; PACKED_GROUP_SIZE];
+                self.unpack_group(group_index, &mut buf);
+                let partial: u32 = buf[..lane].iter().copied().sum();
+                (base + partial, buf[lane])
+            }
+        }
+    }
+
     /// Return the exact sum of all elements in `O(1)` time (unpacking at most the final group).
     #[inline]
     #[must_use]
@@ -486,6 +506,11 @@ mod tests {
             for (idx, &expected) in values.iter().enumerate() {
                 assert_eq!(view.value_at(idx), expected, "value_at({idx})");
                 assert_eq!(view.offset_at(idx), running, "offset_at({idx})");
+                assert_eq!(
+                    view.offset_and_len_at(idx),
+                    (running, expected),
+                    "offset_and_len_at({idx})"
+                );
                 running += expected;
             }
             assert_eq!(view.offset_at(values.len()), expected_sum);

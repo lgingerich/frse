@@ -517,16 +517,19 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
+        assert!(matches!(
+            block.as_page().anchor_mode(),
+            AnchorMode::Direct | AnchorMode::Delta16
+        ));
         let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
             .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&block, &expected, "prefix_dict_nullable");
+        verify_nullable_block_full(&block, &expected, "framed_prefix_nullable");
     }
 
-    // 7. Stride8Prefix + Symbol with NULLs (including NULL at group anchor row row_idx % 8 == 0!).
+    // 7. Delta16 + Symbol with NULLs (including NULL at group leader rows row_idx % 16 == 0!).
     {
         let storage: Vec<Vec<u8>> = (0..640usize)
             .map(|row_idx| {
@@ -540,7 +543,7 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
                 .into_bytes()
             })
             .collect();
-        // Make row 0, 8, 16 (anchor rows!) NULL as well as interior rows.
+        // Make row 0, 8, 16 (group leaders!) NULL as well as interior rows.
         let mask: Vec<bool> = (0..640)
             .map(|row_idx| row_idx % 8 != 0 && row_idx % 11 != 3)
             .collect();
@@ -549,13 +552,13 @@ fn nullable_all_anchor_and_residual_modes_and_null_vs_empty() {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Delta16);
         let expected: Vec<Option<&[u8]>> = row_refs
             .iter()
             .zip(&mask)
             .map(|(&row, &is_valid)| is_valid.then_some(row))
             .collect();
-        verify_nullable_block_full(&block, &expected, "stride8_prefix_nullable");
+        verify_nullable_block_full(&block, &expected, "delta16_nullable");
     }
 
     // 8. PFOR exception budget exclusion: 35% NULLs (> 6.25%!) in SkeletonNibble16, Nibble16,
@@ -716,8 +719,7 @@ fn rejects_malformed_validity_bitmaps_on_encode_and_wire() {
     let wire = block.as_bytes().to_vec();
     let flags = u16::from_le_bytes([wire[6], wire[7]]);
     assert_ne!(flags & (1 << 5), 0); // FLAG_HAS_NULLS set
-    let val_off = u32::from_le_bytes(wire[16..20].try_into().unwrap()) as usize;
-    let val_len = u32::from_le_bytes(wire[20..24].try_into().unwrap()) as usize;
+    let (val_off, val_len) = crate::section_span(&wire, 0).expect("SLOT_VALIDITY present");
     assert_eq!(val_len, 2);
 
     // 1. Set dirty trailing bit (bit 1 of byte 1, row index 9 >= num_rows=9).

@@ -17,8 +17,6 @@ pub(crate) struct SymbolEncoder {
     symbol_table: Arc<SymbolTable>,
     /// Single-byte direct map (`byte -> code`). Valid for every byte present in the block.
     single: [u16; 256],
-    /// 256-bit bitmap of bytes with a single-byte fallback code in `single`.
-    covered_mask: [u64; 4],
     /// Raw 2-byte symbol list `(key16, code)` for sparse setup/teardown of the 64K LUT.
     short2_entries: Vec<(u16, u16)>,
     index: PhraseIndex,
@@ -30,7 +28,6 @@ impl SymbolEncoder {
         Self {
             symbol_table: Arc::new(SymbolTable::empty()),
             single: [u16::MAX; 256],
-            covered_mask: [0; 4],
             short2_entries: Vec::new(),
             index: PhraseIndex::empty(),
         }
@@ -43,14 +40,12 @@ impl SymbolEncoder {
             return Self {
                 symbol_table,
                 single: [u16::MAX; 256],
-                covered_mask: [0; 4],
                 short2_entries: Vec::new(),
                 index: PhraseIndex::empty(),
             };
         }
         let symbol_count = usize::from(symbol_table.symbol_count);
         let mut single = [u16::MAX; 256];
-        let mut covered_mask = [0u64; 4];
         let mut short2_entries: Vec<(u16, u16)> = if symbol_table.has_multi_byte_phrases() {
             Vec::with_capacity(symbol_count.min(512))
         } else {
@@ -64,7 +59,6 @@ impl SymbolEncoder {
                 1 => {
                     let byte = entry[0];
                     single[usize::from(byte)] = symbol_id;
-                    covered_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
                 }
                 2 => {
                     let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
@@ -105,7 +99,6 @@ impl SymbolEncoder {
         Self {
             symbol_table,
             single,
-            covered_mask,
             short2_entries,
             index,
         }
@@ -116,23 +109,6 @@ impl SymbolEncoder {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.symbol_table.symbol_count == 0
-    }
-
-    /// True iff all 256 byte values have a single-byte fallback code.
-    #[inline]
-    #[must_use]
-    fn covers_all_possible_bytes(&self) -> bool {
-        self.covered_mask == [u64::MAX; 4]
-    }
-
-    /// True iff every byte in `source` has a single-byte fallback code in this encoder.
-    #[inline]
-    #[must_use]
-    pub(crate) fn covers_all_bytes(&self, source: &[u8]) -> bool {
-        self.covers_all_possible_bytes()
-            || source
-                .iter()
-                .all(|&byte| self.single[usize::from(byte)] != u16::MAX)
     }
 
     /// Encode a single contiguous slice `source` into `out` (clears `out` first), reusing
@@ -162,17 +138,6 @@ impl SymbolEncoder {
         if source.is_empty() {
             assert!(out.is_empty(), "an empty source encodes to no tokens");
         }
-    }
-
-    /// Count tokens for a single slice without allocating an output payload buffer.
-    #[inline]
-    pub(crate) fn count_slice_tokens(&self, source: &[u8], short2: &mut Short2Scratch) -> usize {
-        if source.is_empty() {
-            return 0;
-        }
-        let guard = short2.load_short2(&self.short2_entries);
-        let lut: &[u16] = guard.lut();
-        self.count_tokens_with_lut(source, lut)
     }
 
     /// Record per-row token offsets without materializing an encoded payload buffer.

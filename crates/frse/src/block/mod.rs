@@ -1,18 +1,16 @@
 //! Core FRSE columnar string page ([`FrseCodec`], [`FrseBuf`], [`FrsePage`]) orchestrating
-//! 1-hop anchor framing, uniform residual coding, 80-byte directory-indexed wire serialization,
-//! SIMD decoding, and compressed-domain queries.
+//! Stage 1 framing (`WholeDictionary`, `Delta16`, `Direct`), uniform Stage 2 residual coding,
+//! compact `16 + 4*k`-byte directory-indexed wire serialization, SIMD decoding, and
+//! compressed-domain queries.
 //!
 //! Submodules:
-//! - [`layout`]: 80-byte `FRSE` (`version = 1`) wire header, section directory, [`DecodeOptions`],
-//!   and `Copy` layout state machine.
-//! - [`anchor_view`]: Zero-copy borrowed anchor table views (`Flat`, `FrontCoded16`,
-//!   `SymbolFlat`, `FrontCodedSymbol16`).
+//! - [`layout`]: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire header, section directory,
+//!   [`DecodeOptions`], and `Copy` layout state machine.
 //! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
 //! - [`page`]: Zero-copy [`FrsePage`], generic buffer owner [`FrseBuf`], [`PageDecoder`],
 //!   [`PageFilter`], [`PagePruner`], [`PageRows`], and [`WholeDictView`].
 //! - [`like`]: Shared SQL `LIKE` / `ILIKE` pattern parser and matcher.
 
-mod anchor_view;
 mod encode;
 mod layout;
 mod like;
@@ -32,13 +30,10 @@ use crate::util::input::{ColumnOffset, OffsetSlice, erase_offsets};
 pub(super) const WIRE_MAGIC: [u8; 4] = *b"FRSE";
 pub(super) const WIRE_VERSION: u8 = 1;
 
-/// Rows per `Stride8Prefix` anchor group: row `r` uses anchor `r >> 3`.
-const STRIDE8_ROWS: usize = 8;
-
-/// Most mined prefixes a `PrefixDictionary` anchor table holds. Rows store their anchor id in one
-/// byte and anchor `0` is the empty prefix, so at most `u8::MAX` mined prefixes fit.
-const PREFIX_DICTIONARY_PREFIXES_MAX: usize = 255;
-const _: () = assert!(PREFIX_DICTIONARY_PREFIXES_MAX <= u8::MAX as usize);
+/// Rows per in-stream `Delta16` restart group (`16` rows, dividing `PACKED_GROUP_SIZE = 64`
+/// evenly into 4 independent quarters).
+pub(super) const DELTA16_GROUP_SIZE: usize = 16;
+const _: () = assert!(crate::util::wire::PACKED_GROUP_SIZE.is_multiple_of(DELTA16_GROUP_SIZE));
 
 /// Top-level configurable codec entry point (core API).
 ///
@@ -188,16 +183,16 @@ impl FrseCodec {
 pub enum ResidualMode {
     /// Zero-length residuals (`WholeDictionary`, empty block, or all-empty residuals).
     Empty = 0,
-    /// Fixed-length delimiter skeleton template + 4-bit nibble-packed variable positions.
-    SkeletonNibble16 = 1,
-    /// 4-bit nibble-packed 16-character alphabet (`|Σ| <= 16`, 2.0x).
-    Nibble16 = 2,
-    /// 6-bit packed 64-character alphabet (`|Σ| <= 64`, 1.33x, Base64/Base62/ULID/JWT).
-    Radix64 = 3,
-    /// Zero-escape phrase dictionary codes (`SymbolWidth::U8` or `SymbolWidth::U12`).
-    Symbol = 4,
     /// Uncompressed literal bytes.
-    Raw = 5,
+    Raw = 1,
+    /// Zero-escape phrase dictionary codes (`SymbolWidth::U8` or `SymbolWidth::U12`).
+    Symbol = 2,
+    /// Fixed-length delimiter skeleton template + 4-bit nibble-packed variable positions.
+    SkeletonNibble16 = 3,
+    /// 4-bit nibble-packed 16-character alphabet (`|Σ| <= 16`, 2.0x).
+    Nibble16 = 4,
+    /// 6-bit packed 64-character alphabet (`|Σ| <= 64`, 1.33x, Base64/Base62/ULID/JWT).
+    Radix64 = 5,
 }
 
 impl ResidualMode {
@@ -205,11 +200,11 @@ impl ResidualMode {
     pub(super) fn from_tag(tag: u8) -> Result<Self, FrseError> {
         match tag {
             0 => Ok(Self::Empty),
-            1 => Ok(Self::SkeletonNibble16),
-            2 => Ok(Self::Nibble16),
-            3 => Ok(Self::Radix64),
-            4 => Ok(Self::Symbol),
-            5 => Ok(Self::Raw),
+            1 => Ok(Self::Raw),
+            2 => Ok(Self::Symbol),
+            3 => Ok(Self::SkeletonNibble16),
+            4 => Ok(Self::Nibble16),
+            5 => Ok(Self::Radix64),
             _ => Err(FrseError::InvalidTag {
                 field: "ResidualMode",
                 tag,
@@ -223,29 +218,12 @@ impl ResidualMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnchorMode {
-    /// Whole-value dictionary (lexicographically sorted, optionally compressed anchor table +
-    /// `O(1)` 64-row RLE/bit-packed IDs).
+    /// Whole-value dictionary (recursive sorted-unique framed dictionary page + `O(1)` 64-row
+    /// RLE/bit-packed `MiniBlockIds`).
     WholeDictionary = 0,
-    /// Stride-8 local prefix frame (every 8th row is an anchor; others share prefix + residual).
-    Stride8Prefix = 1,
-    /// Global prefix dictionary (up to 255 frequent shared prefixes + anchor `0 = ""`, 1B/row).
-    PrefixDictionary = 2,
-    /// Identity frame (no prefix anchors; direct uniform residual coding).
-    Direct = 3,
-}
-
-impl AnchorMode {
-    #[inline]
-    pub(super) fn from_tag(tag: u8) -> Result<Self, FrseError> {
-        match tag {
-            0 => Ok(Self::WholeDictionary),
-            1 => Ok(Self::Stride8Prefix),
-            2 => Ok(Self::PrefixDictionary),
-            3 => Ok(Self::Direct),
-            _ => Err(FrseError::InvalidTag {
-                field: "AnchorMode",
-                tag,
-            }),
-        }
-    }
+    /// In-stream 16-row front-coded prefix delta frame (`plen = lcp(prev, row)` + suffix coded
+    /// directly in Stage 2 residuals).
+    Delta16 = 1,
+    /// Identity frame (no prefix delta; direct uniform residual coding).
+    Direct = 2,
 }

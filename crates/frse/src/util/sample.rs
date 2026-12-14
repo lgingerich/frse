@@ -362,11 +362,6 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         self.entries.is_empty()
     }
 
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     /// Emit `row` verbatim when `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`, or emit `initial_tiles`
     /// evenly-strided `512 B` tiles according to `plan` and record any remaining tiles for
     /// [`Self::top_up`]. Returns total bytes emitted.

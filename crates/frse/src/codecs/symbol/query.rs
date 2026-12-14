@@ -127,41 +127,14 @@ const START_HIT: u8 = 2;
 pub(crate) struct NfaFilter<'a> {
     nfa_masks: &'a [u64],
     start_flags: &'a [u8],
-    char_mask: [u32; 256],
     /// Bytes of the tracked pattern: the needle's last `<= 16` bytes.
     pattern_len: u8,
-    state_mask: u32,
     /// True when no symbol in the table can start or contain the pattern (`emit == 0 && hit == 0`
     /// for every symbol), so any scan starting at `state == 0` is guaranteed to return `None`.
     no_start_symbols: bool,
 }
 
 impl NfaFilter<'_> {
-    /// Compute the exact NFA state after `prefix`, which is known not to contain the pattern
-    /// already (scans at most `NFA_PATTERN_LEN_MAX - 1` tail bytes).
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn eval_tail_state(&self, prefix: &[u8]) -> u32 {
-        if self.pattern_len <= 1 || prefix.is_empty() {
-            return 0;
-        }
-        // The final `& char_mask[last] & state_mask` zeros the result unless the last byte
-        // matches at least one prefix position of `pattern`.
-        if (self.char_mask[usize::from(prefix[prefix.len() - 1])] & self.state_mask) == 0 {
-            return 0;
-        }
-        // Only the last `pattern_len - 1` bytes can start a match that ends past `prefix`; a
-        // shorter prefix is scanned whole (saturating to 0 is the intended clamp).
-        let start = prefix
-            .len()
-            .saturating_sub(usize::from(self.pattern_len) - 1);
-        let mut state = 0u32;
-        for &byte in &prefix[start..] {
-            state = ((state << 1) | 1) & self.char_mask[usize::from(byte)];
-        }
-        state & self.state_mask
-    }
-
     #[inline(always)]
     fn step(transition: u64, state: &mut u32, hit: &mut u32) {
         *hit |= ((transition >> 56) as u32) | (*state & ((transition >> 32) as u32) & 0xFFFF);
@@ -885,9 +858,7 @@ impl SymbolTable {
             return NfaFilter {
                 nfa_masks,
                 start_flags,
-                char_mask,
                 pattern_len: 0,
-                state_mask: 0,
                 no_start_symbols: false,
             };
         }
@@ -912,9 +883,7 @@ impl SymbolTable {
         NfaFilter {
             nfa_masks,
             start_flags,
-            char_mask,
             pattern_len: narrow(pattern_len),
-            state_mask,
             no_start_symbols: !any_start_symbol,
         }
     }
@@ -1213,6 +1182,36 @@ pub(crate) fn symbol_early_exit_ends_with_ignore_ascii_case(
     symbol_early_exit_ends_with_inner::<true>(symbol_table, payload, tokens, suffix)
 }
 
+/// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`, returning
+/// both the [`Ordering`] and the exact longest common prefix length with `bound`.
+#[inline]
+pub(crate) fn symbol_early_exit_compare_lcp(
+    symbol_table: &SymbolTable,
+    payload: &[u8],
+    tokens: Range<usize>,
+    bound: &[u8],
+) -> (Ordering, usize) {
+    let mut bound_position = 0usize;
+    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
+        let remaining = bound.len() - bound_position;
+        let check = phrase.len().min(remaining);
+        let p_slice = &phrase[..check];
+        let b_slice = &bound[bound_position..bound_position + check];
+        if p_slice != b_slice {
+            let lcp = crate::util::bytes::lcp_len(p_slice, b_slice);
+            return ControlFlow::Break((p_slice[lcp].cmp(&b_slice[lcp]), bound_position + lcp));
+        }
+        bound_position += check;
+        if phrase.len() > remaining {
+            return ControlFlow::Break((Ordering::Greater, bound_position));
+        }
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(res) => res,
+        ControlFlow::Continue(()) => (bound_position.cmp(&bound.len()), bound_position),
+    }
+}
+
 /// Early-exit lexicographic comparison over a compressed `Symbol` token range
 /// `tokens`.
 #[inline]
@@ -1222,23 +1221,7 @@ pub(crate) fn symbol_early_exit_compare(
     tokens: Range<usize>,
     bound: &[u8],
 ) -> Ordering {
-    let mut bound_position = 0usize;
-    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
-        let remaining = bound.len() - bound_position;
-        let check = phrase.len().min(remaining);
-        let ordering = phrase[..check].cmp(&bound[bound_position..bound_position + check]);
-        if ordering != Ordering::Equal {
-            return ControlFlow::Break(ordering);
-        }
-        bound_position += check;
-        if phrase.len() > remaining {
-            return ControlFlow::Break(Ordering::Greater);
-        }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(ordering) => ordering,
-        ControlFlow::Continue(()) => bound_position.cmp(&bound.len()),
-    }
+    symbol_early_exit_compare_lcp(symbol_table, payload, tokens, bound).0
 }
 
 #[cfg(test)]
@@ -1488,15 +1471,14 @@ mod tests {
     proptest! {
         /// Bit-parallel `build_symbol_nfa_entry` matches the brute-force slice reference
         /// bit-for-bit across exact and ASCII case-insensitive patterns (`1..=16` bytes) and
-        /// phrases (`1..=16` bytes), and `eval_tail_state` agrees with full Shift-And.
+        /// phrases (`1..=16` bytes).
         #[test]
-        fn nfa_entry_builder_and_tail_state_match_reference(
+        fn nfa_entry_builder_matches_reference(
             phrases in prop::collection::vec(
                 prop::collection::vec(prop::sample::select(vec![b'a', b'A', b'b', b'B', b'c', b'0']), 1..17),
                 1..24,
             ),
             pattern in prop::collection::vec(prop::sample::select(vec![b'a', b'A', b'b', b'B', b'c']), 1..17),
-            prefix in prop::collection::vec(prop::sample::select(vec![b'a', b'A', b'b', b'B', b'c', b'z']), 0..24),
         ) {
             let table = table_of(&phrases);
             let mut masks = Vec::new();
@@ -1513,12 +1495,6 @@ mod tests {
                     prop_assert_eq!(nfa.nfa_masks[index], expected_mask);
                     prop_assert_eq!(nfa.start_flags[index], expected_start);
                 }
-                // Verify `eval_tail_state` (including its last-byte shortcut) against full scan.
-                let mut ref_state = 0u32;
-                for &byte in &prefix {
-                    ref_state = ((ref_state << 1) | 1) & nfa.char_mask[usize::from(byte)];
-                }
-                prop_assert_eq!(nfa.eval_tail_state(&prefix), ref_state & nfa.state_mask);
             }
         }
     }

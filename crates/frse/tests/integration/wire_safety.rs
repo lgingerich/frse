@@ -5,11 +5,11 @@ use frse::{
     ResidualMode,
 };
 
+const FLAG_PREFIX_DELTA16: u16 = 1 << 1;
 const FLAG_HAS_EXCEPTIONS: u16 = 1 << 7;
 const FLAG_ALL_ASCII: u16 = 1 << 8;
 const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
-const FLAG_ANCHOR_FRONT_CODED: u16 = 1 << 10;
-const FLAG_ANCHOR_SYMBOL: u16 = 1 << 11;
+const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
 
 fn read_flags(wire: &[u8]) -> u16 {
     u16::from_le_bytes([wire[6], wire[7]])
@@ -123,11 +123,11 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>)> {
         .collect();
     let pdict_refs: Vec<&[u8]> = pdict_storage.iter().map(Vec::as_slice).collect();
     let pdict_block = FrseCodec::default().encode(&pdict_refs).unwrap();
-    assert_eq!(
+    assert!(matches!(
         pdict_block.as_page().anchor_mode(),
-        AnchorMode::PrefixDictionary
-    );
-    wires.push(("PrefixDictionary/Sym".to_string(), pdict_block.into_inner()));
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
+    wires.push(("Framed/Sym".to_string(), pdict_block.into_inner()));
 
     wires
 }
@@ -177,26 +177,26 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         b"".as_slice(),
         b"FRSE",
         b"FRSE\x01\x00\x00\x00\x00\x00",
-        &[0u8; 79],
+        &[0u8; 15],
     ] {
         assert_eq!(
             FrsePage::open(short, &opts).err(),
             Some(FrseError::Truncated {
-                expected: 80,
+                expected: 16,
                 actual: short.len() as u64
             })
         );
         assert_eq!(
             FrsePage::open_trusted(short).err(),
             Some(FrseError::Truncated {
-                expected: 80,
+                expected: 16,
                 actual: short.len() as u64
             })
         );
     }
 
     let valid = FrseCodec::default().encode(&[]).unwrap().into_inner();
-    assert_eq!(valid.len(), 80);
+    assert_eq!(valid.len(), 16);
 
     // Bad magic must fail with InvalidHeader.
     for bad_magic in [b"FRS0", b"BAD!"] {
@@ -226,22 +226,22 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         );
     }
 
-    // Non-zero reserved byte (byte 5 != 0) must fail with InvalidHeader.
-    for bad_reserved in [1u8, 0x80u8, 0xFFu8] {
+    // Non-zero section_mask (byte 5 != 0) on a 16-byte buffer must fail with Truncated.
+    for bad_mask in [1u8, 0x80u8, 0xFFu8] {
         let mut wire = valid.clone();
-        wire[5] = bad_reserved;
-        assert_eq!(
-            FrsePage::open(&wire, &opts).err(),
-            Some(FrseError::InvalidHeader)
-        );
-        assert_eq!(
-            FrsePage::open_trusted(&wire).err(),
-            Some(FrseError::InvalidHeader)
-        );
+        wire[5] = bad_mask;
+        assert!(matches!(
+            FrsePage::open(&wire, &opts),
+            Err(FrseError::Truncated { .. })
+        ));
+        assert!(matches!(
+            FrsePage::open_trusted(&wire),
+            Err(FrseError::Truncated { .. })
+        ));
     }
 
-    // Reserved flag bits (bits 12..=15) must fail with InvalidHeader.
-    for bit in 12u16..16 {
+    // Reserved flag bits (bits 14..=15) must fail with InvalidHeader.
+    for bit in 14u16..16 {
         let mut wire = valid.clone();
         set_flag(&mut wire, 1u16 << bit);
         assert_eq!(
@@ -260,14 +260,14 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     assert!(FrsePage::open(&bad_exc, &opts).is_err());
     assert!(FrsePage::open_trusted(&bad_exc).is_err());
 
-    // FLAG_ANCHOR_FRONT_CODED on a non-WholeDictionary block must be rejected.
-    let mut bad_fc = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
-        .encode(&[b"apple", b"zebra"])
-        .unwrap()
-        .into_inner();
-    set_flag(&mut bad_fc, FLAG_ANCHOR_FRONT_CODED);
-    assert!(FrsePage::open(&bad_fc, &opts).is_err());
-    assert!(FrsePage::open_trusted(&bad_fc).is_err());
+    // FLAG_SORTED_UNIQUE on an unsorted Framed block must be rejected by open().
+    let mut bad_sorted =
+        FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+            .encode(&[b"zebra", b"apple"])
+            .unwrap()
+            .into_inner();
+    set_flag(&mut bad_sorted, FLAG_SORTED_UNIQUE);
+    assert!(FrsePage::open(&bad_sorted, &opts).is_err());
 
     // Trailing bytes must be rejected explicitly.
     let mut with_trailing = valid;
@@ -284,7 +284,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
 fn rejects_oom_and_overflow_bombs() {
     let opts = DecodeOptions::default();
 
-    // 1. Direct Raw block claiming 2 billion rows in an 80-byte buffer -> must reject without OOM.
+    // 1. Direct Raw block claiming 2 billion rows in a tiny buffer -> must reject without OOM.
     let mut bomb = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
         .encode(&[b"ab"])
         .unwrap()
@@ -292,10 +292,10 @@ fn rejects_oom_and_overflow_bombs() {
     bomb[8..12].copy_from_slice(&2_000_000_000u32.to_le_bytes());
     assert!(FrsePage::open(&bomb, &opts).is_err());
 
-    // 2. Forged directory slot pointing past end of buffer -> rejected.
+    // 2. Forged directory entry length pointing past end of buffer -> rejected.
     let mut bad_slot = FrseCodec::default().encode(&[b"ab"]).unwrap().into_inner();
-    // Corrupt slot 3 (ANCHOR_TABLE, bytes 40..48) length to 1_000_000_000.
-    bad_slot[44..48].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+    // Corrupt first present section length (bytes 16..20) to 1_000_000_000.
+    bad_slot[16..20].copy_from_slice(&1_000_000_000u32.to_le_bytes());
     assert!(FrsePage::open(&bad_slot, &opts).is_err());
     assert!(FrsePage::open_trusted(&bad_slot).is_err());
 
@@ -423,13 +423,13 @@ fn checksum_detects_single_bit_corruption() {
     }
 }
 
-/// Front-coded `WholeDictionary` (`FLAG_ANCHOR_FRONT_CODED`):
-/// roundtrips byte-exact for both raw-suffix and Symbol-compressed-suffix variants.
+/// Recursive `WholeDictionary` (`SLOT_DICT_PAGE` embedded `Framed` page):
+/// roundtrips byte-exact for both flat `Direct + Raw` (< 512 B) and compressed `Delta16` variants.
 #[test]
 fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
     let opts = DecodeOptions::default();
 
-    // A. Small shared-prefix WholeDictionary (raw suffixes, no SymbolTable).
+    // A. Small shared-prefix WholeDictionary (< 512 B fast path -> flat Direct + Raw dict_page).
     let raw_dict_values: &[&[u8]] = &[
         b"https://cdn.example.org/assets/v1/alpha",
         b"https://cdn.example.org/assets/v1/beta",
@@ -440,12 +440,16 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         .collect();
     let raw_buf = FrseCodec::default().encode(&raw_rows).unwrap();
     assert_eq!(raw_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
-    let raw_wire = raw_buf.as_bytes();
-    assert_eq!(
-        read_flags(raw_wire) & FLAG_ANCHOR_SYMBOL,
-        0,
-        "expected raw suffixes (no SymbolTable) on tiny WholeDictionary"
+    assert!(
+        raw_buf
+            .as_page()
+            .whole_dictionary()
+            .unwrap()
+            .flat_bytes_range()
+            .is_some(),
+        "expected flat Direct+Raw embedded dict_page on tiny WholeDictionary"
     );
+    let raw_wire = raw_buf.as_bytes();
     let raw_re = FrsePage::open(raw_wire, &opts).unwrap();
     let raw_trusted = FrsePage::open_trusted(raw_wire).unwrap();
     assert_eq!(raw_re.total_raw_bytes(), raw_trusted.total_raw_bytes());
@@ -456,7 +460,7 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         assert_eq!(&out[offs[idx] as usize..offs[idx + 1] as usize], *want);
     }
 
-    // B. Front-coded Symbol-compressed suffixes (large shared-prefix URL dictionary + NULLs).
+    // B. Recursive Delta16 embedded dict_page (large shared-prefix URL dictionary + NULLs).
     let sym_dict_values: Vec<Vec<u8>> = (0..64)
         .map(|i| {
             format!(
@@ -481,15 +485,18 @@ fn front_coded_whole_dictionary_roundtrip_and_wire_safety() {
         .unwrap();
     assert_eq!(sym_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
     let sym_wire = sym_buf.as_bytes();
+    let (dict_off, dict_len) =
+        crate::section_span(sym_wire, 1).expect("SLOT_DICT_PAGE must be present");
+    let dict_wire = &sym_wire[dict_off..dict_off + dict_len];
     assert_ne!(
-        read_flags(sym_wire) & FLAG_ANCHOR_FRONT_CODED,
+        read_flags(dict_wire) & FLAG_PREFIX_DELTA16,
         0,
-        "expected FLAG_ANCHOR_FRONT_CODED on large shared-prefix WholeDictionary"
+        "expected embedded Delta16 dict_page on large shared-prefix WholeDictionary"
     );
     assert_ne!(
-        read_flags(sym_wire) & FLAG_ANCHOR_SYMBOL,
+        read_flags(dict_wire) & FLAG_SORTED_UNIQUE,
         0,
-        "expected Symbol-compressed front-coded suffixes"
+        "expected FLAG_SORTED_UNIQUE on embedded dict_page"
     );
     let sym_re = FrsePage::open(sym_wire, &opts).unwrap();
     let sym_trusted = FrsePage::open_trusted(sym_wire).unwrap();

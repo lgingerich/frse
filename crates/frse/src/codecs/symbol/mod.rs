@@ -60,12 +60,12 @@ use std::sync::OnceLock;
 
 pub(crate) use encode::SymbolEncoder;
 pub(crate) use query::{
-    NeedleHeads, Verdict, symbol_early_exit_compare, symbol_early_exit_ends_with,
-    symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
-    symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
+    NeedleHeads, Verdict, symbol_early_exit_compare, symbol_early_exit_compare_lcp,
+    symbol_early_exit_ends_with, symbol_early_exit_ends_with_ignore_ascii_case,
+    symbol_early_exit_eq, symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_starts_with,
     symbol_early_exit_starts_with_ignore_ascii_case,
 };
-pub(crate) use train::{EncodeScratch, SymbolProbeKind, SymbolProbeResult};
+pub(crate) use train::{EncodeScratch, SymbolProbeResult};
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 use crate::util::u64_to_usize;

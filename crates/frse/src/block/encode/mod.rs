@@ -1,20 +1,18 @@
 //! Two-stage FRSE block encoding pipeline:
 //!
-//! 1. **Stage 1 — Anchor framing ([`anchor`]):** Cross-row deduplication and 1-hop prefix
-//!    stripping (`WholeDictionary`, `Stride8Prefix`, `PrefixDictionary`, or `Direct`).
+//! 1. **Stage 1 — Anchor framing ([`anchor`]):** Cross-row deduplication and in-stream prefix
+//!    delta stripping (`WholeDictionary`, `Delta16`, or `Direct`).
 //! 2. **Stage 2 — Residual coding ([`residual`]):** Uniform within-row encoding of the leftover
 //!    bytes (`SkeletonNibble16`, `Nibble16`, `Radix64`, `Symbol`, `Raw`, or `Empty`).
 //!
 //! Submodules:
 //! - [`inspect`]: Contiguous 64-row stratified chunk sampling (`AnchorSample`) and Chao2
 //!   cardinality extrapolation.
-//! - [`select`]: Holdout MDL mode selection across Stage 1 and Stage 2 plus LCP-interval prefix
-//!   mining.
+//! - [`select`]: Sample-based MDL mode selection across Stage 1 and Stage 2.
 //! - [`estimate`]: Block-wide strided wire-size estimation powering [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
-//! - [`anchor`]: Stage 1 builders (`WholeDictionary` + front-coding, `Stride8Prefix`,
-//!   `PrefixDictionary`, and standalone anchor compression).
-//! - [`residual`]: Stage 2 builders (`Direct`, radix 4-bit/6-bit packing, symbol training, and
-//!   MDL residual selection).
+//! - [`anchor`]: Stage 1 builders (`WholeDictionary` deduplication and `Delta16` prefix deltas).
+//! - [`residual`]: Stage 2 builders (radix 4-bit/6-bit packing, symbol training, and MDL residual
+//!   selection).
 
 pub(in crate::block) mod anchor;
 pub(in crate::block) mod estimate;
@@ -26,18 +24,9 @@ use select::SMALL_BLOCK_BYTES_MAX;
 
 use crate::config::CodecConfig;
 
-/// Fewest anchor bytes worth attempting `FrontCoded16` / `SymbolFlat` / `FrontCodedSymbol16`
-/// compaction on `WholeDictionary` or `Stride8Prefix` anchors.
+/// Fewest dictionary bytes worth attempting compressed framed encoding on `WholeDictionary`'s
+/// embedded `dict_page` instead of zero-copy `Direct + Raw`.
 pub(in crate::block) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
-
-/// Fewest distinct `WholeDictionary` entries worth attempting `FrontCoded16` / `SymbolFlat` /
-/// `FrontCodedSymbol16` compaction (shared by planner and emitter).
-pub(in crate::block) const COMPACT_WHOLE_DICT_MIN_ENTRIES: usize = 16;
-
-/// How many times its own LCP-table wire bytes front coding must remove from a `WholeDictionary`
-/// table that also gets a `SymbolTable`: the symbol table already folds shared prefixes into
-/// multi-byte phrases, so front coding only pays when the prefixes are long.
-pub(super) const FRONT_CODING_SAVING_RATIO_MIN: usize = 3;
 
 /// Cap symbol training rounds to 2 on blocks below [`SMALL_BLOCK_BYTES_MAX`] so small blocks do
 /// not spend multi-round training overhead on tiny inputs.

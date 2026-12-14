@@ -318,38 +318,6 @@ impl SymbolTable {
         }
         Ok(decoded)
     }
-
-    /// Validate that every code in `0..total_tokens` of `payload` is `< self.symbol_count` and
-    /// (when `non_ascii_bits` is `Some`) does not reference any non-ASCII symbol.
-    pub(crate) fn validate_all_stream_codes(
-        &self,
-        payload: &[u8],
-        total_tokens: usize,
-        non_ascii_bits: Option<&[u64; 64]>,
-    ) -> Result<(), FrseError> {
-        if total_tokens == 0 {
-            return Ok(());
-        }
-        const EMPTY_BITS: [u64; 64] = [0u64; 64];
-        match (self.width, non_ascii_bits) {
-            (SymbolWidth::U8, None) => {
-                if usize::from(self.symbol_count) == 256 {
-                    return Ok(());
-                }
-                let _ = self.validate_tokens_u8::<false>(&payload[..total_tokens], &EMPTY_BITS)?;
-            }
-            (SymbolWidth::U8, Some(bits)) => {
-                let _ = self.validate_tokens_u8::<true>(&payload[..total_tokens], bits)?;
-            }
-            (SymbolWidth::U12, None) => {
-                let _ = self.validate_tokens_u12::<false>(payload, 0..total_tokens, &EMPTY_BITS)?;
-            }
-            (SymbolWidth::U12, Some(bits)) => {
-                let _ = self.validate_tokens_u12::<true>(payload, 0..total_tokens, bits)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// A serialized dictionary's validated wire slices, borrowed before any decode table exists.

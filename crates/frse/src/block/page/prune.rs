@@ -3,9 +3,11 @@
 
 use std::ops::Bound;
 
-use super::{FrsePage, ParsedRadixMeta, with_page_symbol_table};
-use crate::block::anchor_view::AnchorView;
-use crate::block::layout::{AnchorEncoding, ResidualLayout, SectionSpan, ValidatedLayout};
+use super::{
+    FrsePage, ParsedRadixMeta, sorted_binary_search, sorted_partition_point_le,
+    sorted_partition_point_lt, with_page_symbol_table,
+};
+use crate::block::layout::{FramedLayout, ResidualLayout, SectionSpan, ValidatedLayout};
 use crate::block::like::LikePattern;
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::util::bitmap::is_valid_bit;
@@ -42,61 +44,57 @@ impl<'a> PagePruner<'a> {
         }
         match self.page.layout {
             ValidatedLayout::WholeDictionary {
-                header,
-                symbol_table,
-                anchors,
+                dict_page: dict_span,
+                dict_layout,
                 ..
             } => {
-                let Ok(view) =
-                    self.page
-                        .open_anchors(header.anchor_encoding(), symbol_table, anchors)
-                else {
+                if dict_layout.header.num_rows == 0 {
+                    return false;
+                }
+                let dict_page = self.page.dict_page(dict_span, dict_layout);
+                // Safe conservative fallback to `true` on malformed trusted buffers.
+                sorted_binary_search(dict_page, needle).map_or(true, |r| r.is_ok())
+            }
+            ValidatedLayout::Framed(framed) => self.framed_might_contain(framed, needle),
+        }
+    }
+
+    fn framed_might_contain(&self, framed: FramedLayout, needle: &[u8]) -> bool {
+        let is_delta16 = framed.delta16_prefix_lens.is_some();
+        match framed.residuals {
+            ResidualLayout::Empty => needle.is_empty(),
+            ResidualLayout::Radix {
+                mode,
+                meta,
+                exceptions: None,
+                ..
+            } => {
+                let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)) else {
                     return true;
                 };
-                if view.is_empty() {
-                    return false;
-                }
-                if let Some(flat) = view.as_flat()
-                    && (needle < flat.entry(0) || needle > flat.entry(flat.len() - 1))
-                {
-                    return false;
-                }
-                view.binary_search(needle).is_ok()
-            }
-            ValidatedLayout::Framed {
-                prefix: None,
-                residuals,
-                ..
-            } => match residuals {
-                ResidualLayout::Empty => needle.is_empty(),
-                ResidualLayout::Radix {
-                    mode,
-                    meta,
-                    exceptions: None,
-                    ..
-                } => {
-                    let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes))
-                    else {
-                        return true;
-                    };
-                    match &parsed {
-                        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(needle),
-                        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(needle),
-                        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                match &parsed {
+                    ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(needle),
+                    ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(needle),
+                    ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                        if is_delta16 {
+                            // Under Delta16, `skeleton` describes suffixes only; check byte-set
+                            // membership across alphabet + constant template bytes.
+                            needle
+                                .iter()
+                                .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
+                        } else {
                             needle.is_empty() || skeleton.matches_row(needle, alphabet)
                         }
                     }
                 }
-                ResidualLayout::Symbol { symbol_table, .. } if !needle.is_empty() => {
-                    with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
-                        table.might_contain_bytes(needle)
-                    })
-                }
-                _ => true,
-            },
-            ValidatedLayout::Framed {
-                prefix: Some(_), ..
-            } => true,
+            }
+            ResidualLayout::Symbol { symbol_table, .. } if !needle.is_empty() => {
+                // Sound for both Direct and Delta16: every byte of every row appears in RESIDUALS.
+                with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
+                    table.might_contain_bytes(needle)
+                })
+            }
+            _ => true,
         }
     }
 
@@ -111,45 +109,36 @@ impl<'a> PagePruner<'a> {
         }
         match self.page.layout {
             ValidatedLayout::WholeDictionary {
-                header,
-                symbol_table,
-                anchors,
+                dict_page: dict_span,
+                dict_layout,
                 ..
             } => {
-                let Ok(view) =
-                    self.page
-                        .open_anchors(header.anchor_encoding(), symbol_table, anchors)
-                else {
-                    return true;
-                };
-                if view.is_empty() {
+                let count = dict_layout.header.num_rows;
+                if count == 0 {
                     return false;
                 }
-                if let Some(flat) = view.as_flat() {
-                    let min_val = flat.entry(0);
-                    let max_val = flat.entry(flat.len() - 1);
-                    if !bounds_overlap_min_max(lower, upper, min_val, max_val) {
-                        return false;
-                    }
-                }
+                let dict_page = self.page.dict_page(dict_span, dict_layout);
                 let start = match lower {
-                    Bound::Unbounded => 0,
-                    Bound::Included(lo) => view.partition_point(|e| e < lo),
-                    Bound::Excluded(lo) => view.partition_point(|e| e <= lo),
+                    Bound::Unbounded => Ok(0),
+                    Bound::Included(lo) => sorted_partition_point_lt(dict_page, lo),
+                    Bound::Excluded(lo) => sorted_partition_point_le(dict_page, lo),
                 };
                 let end = match upper {
-                    Bound::Unbounded => view.len(),
-                    Bound::Included(hi) => view.partition_point(|e| e <= hi),
-                    Bound::Excluded(hi) => view.partition_point(|e| e < hi),
+                    Bound::Unbounded => Ok(count),
+                    Bound::Included(hi) => sorted_partition_point_le(dict_page, hi),
+                    Bound::Excluded(hi) => sorted_partition_point_lt(dict_page, hi),
                 };
-                start < end
+                match (start, end) {
+                    (Ok(s), Ok(e)) => s < e,
+                    // Conservative fallback on malformed trusted buffers.
+                    _ => true,
+                }
             }
-            ValidatedLayout::Framed {
-                prefix: None,
+            ValidatedLayout::Framed(FramedLayout {
                 residuals: ResidualLayout::Empty,
                 ..
-            } => bounds_overlap_min_max(lower, upper, b"", b""),
-            ValidatedLayout::Framed { .. } => true,
+            }) => bounds_overlap_min_max(lower, upper, b"", b""),
+            ValidatedLayout::Framed(_) => true,
         }
     }
 
@@ -167,78 +156,65 @@ impl<'a> PagePruner<'a> {
         }
         match self.page.layout {
             ValidatedLayout::WholeDictionary {
-                header,
-                symbol_table,
-                anchors,
+                dict_page: dict_span,
+                dict_layout,
                 ..
-            } => self.whole_dict_might_contain_prefix(
-                header.anchor_encoding(),
-                symbol_table,
-                anchors,
-                prefix,
-            ),
-            ValidatedLayout::Framed {
-                prefix: None,
-                residuals,
+            } => {
+                let count = dict_layout.header.num_rows;
+                if count == 0 {
+                    return false;
+                }
+                let dict_page = self.page.dict_page(dict_span, dict_layout);
+                let mut upper_buf = Vec::new();
+                let start = sorted_partition_point_lt(dict_page, prefix);
+                let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
+                    Some(hi) => sorted_partition_point_lt(dict_page, hi),
+                    None => Ok(count),
+                };
+                match (start, end) {
+                    (Ok(s), Ok(e)) => s < e,
+                    // Conservative fallback on malformed trusted buffers.
+                    _ => true,
+                }
+            }
+            ValidatedLayout::Framed(framed) => self.framed_might_contain_prefix(framed, prefix),
+        }
+    }
+
+    fn framed_might_contain_prefix(&self, framed: FramedLayout, prefix: &[u8]) -> bool {
+        let is_delta16 = framed.delta16_prefix_lens.is_some();
+        match framed.residuals {
+            ResidualLayout::Empty => false,
+            ResidualLayout::Radix {
+                mode,
+                meta,
+                exceptions: None,
                 ..
-            } => match residuals {
-                ResidualLayout::Empty => false,
-                ResidualLayout::Radix {
-                    mode,
-                    meta,
-                    exceptions: None,
-                    ..
-                } => {
-                    let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes))
-                    else {
-                        return true;
-                    };
-                    match &parsed {
-                        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(prefix),
-                        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(prefix),
-                        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            } => {
+                let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)) else {
+                    return true;
+                };
+                match &parsed {
+                    ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(prefix),
+                    ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(prefix),
+                    ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                        if is_delta16 {
+                            prefix
+                                .iter()
+                                .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
+                        } else {
                             skeleton.matches_prefix(prefix, alphabet)
                         }
                     }
                 }
-                ResidualLayout::Symbol { symbol_table, .. } => {
-                    with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
-                        table.might_contain_bytes(prefix)
-                    })
-                }
-                _ => true,
-            },
-            ValidatedLayout::Framed {
-                prefix: Some(_), ..
-            } => true,
+            }
+            ResidualLayout::Symbol { symbol_table, .. } => {
+                with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
+                    table.might_contain_bytes(prefix)
+                })
+            }
+            _ => true,
         }
-    }
-
-    fn whole_dict_might_contain_prefix(
-        &self,
-        encoding: AnchorEncoding,
-        symbol_table: Option<SectionSpan>,
-        anchors: SectionSpan,
-        prefix: &[u8],
-    ) -> bool {
-        let Ok(view) = self.page.open_anchors(encoding, symbol_table, anchors) else {
-            return true;
-        };
-        if view.is_empty() {
-            return false;
-        }
-        let mut upper_buf = Vec::new();
-        let upper = match next_prefix_upper_bound(prefix, &mut upper_buf) {
-            Some(hi) => Bound::Excluded(hi),
-            None => Bound::Unbounded,
-        };
-        let start = view.partition_point(|e| e < prefix);
-        let end = match upper {
-            Bound::Unbounded => view.len(),
-            Bound::Excluded(hi) => view.partition_point(|e| e < hi),
-            Bound::Included(_) => unreachable!(),
-        };
-        start < end
     }
 
     /// Zero-false-negative substring pruning helper used by [`Self::might_contain_like`].
@@ -253,41 +229,52 @@ impl<'a> PagePruner<'a> {
             return false;
         }
         match self.page.layout {
-            ValidatedLayout::WholeDictionary { .. } => true,
-            ValidatedLayout::Framed {
-                prefix: None,
-                residuals,
+            ValidatedLayout::WholeDictionary {
+                dict_page: dict_span,
+                dict_layout,
                 ..
-            } => match residuals {
-                ResidualLayout::Empty => false,
-                ResidualLayout::Radix {
-                    mode,
-                    meta,
-                    exceptions: None,
-                    ..
-                } => {
-                    let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes))
-                    else {
-                        return true;
-                    };
-                    match &parsed {
-                        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(needle),
-                        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(needle),
-                        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            } => self
+                .page
+                .dict_page(dict_span, dict_layout)
+                .prune()
+                .might_contain_substring(needle),
+            ValidatedLayout::Framed(framed) => self.framed_might_contain_substring(framed, needle),
+        }
+    }
+
+    fn framed_might_contain_substring(&self, framed: FramedLayout, needle: &[u8]) -> bool {
+        let is_delta16 = framed.delta16_prefix_lens.is_some();
+        match framed.residuals {
+            ResidualLayout::Empty => false,
+            ResidualLayout::Radix {
+                mode,
+                meta,
+                exceptions: None,
+                ..
+            } => {
+                let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)) else {
+                    return true;
+                };
+                match &parsed {
+                    ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(needle),
+                    ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(needle),
+                    ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                        if is_delta16 {
+                            needle
+                                .iter()
+                                .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
+                        } else {
                             skeleton.might_contain_substring(needle, alphabet)
                         }
                     }
                 }
-                ResidualLayout::Symbol { symbol_table, .. } => {
-                    with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
-                        table.might_contain_bytes(needle)
-                    })
-                }
-                _ => true,
-            },
-            ValidatedLayout::Framed {
-                prefix: Some(_), ..
-            } => true,
+            }
+            ResidualLayout::Symbol { symbol_table, .. } => {
+                with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
+                    table.might_contain_bytes(needle)
+                })
+            }
+            _ => true,
         }
     }
 
@@ -342,67 +329,63 @@ pub(super) fn compute_min_max(page: FrsePage<'_>) -> Option<(Vec<u8>, Vec<u8>)> 
     match page.layout {
         ValidatedLayout::WholeDictionary {
             header,
-            symbol_table,
-            anchors,
+            dict_page,
+            dict_layout,
             ids,
             ..
-        } => compute_min_max_whole_dict(page, header, symbol_table, anchors, ids),
-        ValidatedLayout::Framed {
-            prefix: None,
+        } => compute_min_max_whole_dict(page, header, dict_page, dict_layout, ids),
+        ValidatedLayout::Framed(FramedLayout {
             residuals: ResidualLayout::Empty,
             ..
-        } => Some((Vec::new(), Vec::new())),
-        ValidatedLayout::Framed { .. } => compute_min_max_framed(page, row_count),
+        }) => Some((Vec::new(), Vec::new())),
+        ValidatedLayout::Framed(_) => compute_min_max_framed(page, row_count),
     }
 }
 
 fn compute_min_max_whole_dict(
     page: FrsePage<'_>,
     header: crate::block::layout::BlockHeader,
-    symbol_table: Option<crate::block::layout::SectionSpan>,
-    anchors: crate::block::layout::SectionSpan,
-    ids: crate::block::layout::SectionSpan,
+    dict_span: SectionSpan,
+    dict_layout: FramedLayout,
+    ids: SectionSpan,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let anchor_view = AnchorView::open_trusted(
-        header.anchor_encoding(),
-        anchors.slice(page.bytes),
-        symbol_table.map(|s| s.slice(page.bytes)),
-    )
-    .ok()?;
-    if anchor_view.is_empty() {
+    let dict_count = dict_layout.header.num_rows;
+    if dict_count == 0 {
         return None;
     }
-    if !header.has_nulls() {
-        return Some((
-            anchor_view.entry_to_vec(0),
-            anchor_view.entry_to_vec(anchor_view.len() - 1),
-        ));
-    }
-    let ids_view =
-        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())
-            .ok()?;
-    let validity = page.validity_bitmap();
-    let mut min_id = u32::MAX;
-    let mut max_id = 0u32;
-    let mut found = false;
-    let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-    for g in 0..ids_view.group_count() {
-        let base = g * MINI_BLOCK_ROWS;
-        let glen = ids_view.unpack_group(g, &mut id_buf);
-        for (lane, &id) in id_buf[..glen].iter().enumerate() {
-            if is_valid_bit(validity, base + lane) {
-                min_id = min_id.min(id);
-                max_id = max_id.max(id);
-                found = true;
+    let dict_page = page.dict_page(dict_span, dict_layout);
+    let (min_id, max_id) = if !header.has_nulls() {
+        (0, dict_count - 1)
+    } else {
+        let ids_view =
+            MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, dict_count)
+                .ok()?;
+        let validity = page.validity_bitmap();
+        let mut min_id = u32::MAX;
+        let mut max_id = 0u32;
+        let mut found = false;
+        let mut id_buf = [0u32; MINI_BLOCK_ROWS];
+        for g in 0..ids_view.group_count() {
+            let base = g * MINI_BLOCK_ROWS;
+            let glen = ids_view.unpack_group(g, &mut id_buf);
+            for (lane, &id) in id_buf[..glen].iter().enumerate() {
+                if is_valid_bit(validity, base + lane) {
+                    min_id = min_id.min(id);
+                    max_id = max_id.max(id);
+                    found = true;
+                }
             }
         }
-    }
-    found.then(|| {
-        (
-            anchor_view.entry_to_vec(min_id),
-            anchor_view.entry_to_vec(max_id),
-        )
-    })
+        if !found {
+            return None;
+        }
+        (min_id, max_id)
+    };
+    let mut min_val = Vec::new();
+    let mut max_val = Vec::new();
+    dict_page.decode().row(min_id, &mut min_val).ok()?;
+    dict_page.decode().row(max_id, &mut max_val).ok()?;
+    Some((min_val, max_val))
 }
 
 fn compute_min_max_framed(page: FrsePage<'_>, row_count: usize) -> Option<(Vec<u8>, Vec<u8>)> {

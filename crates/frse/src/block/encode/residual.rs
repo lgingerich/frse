@@ -5,12 +5,12 @@
 //! - Uncompressed literal fallback (`Raw`).
 
 use super::select::TrainedSymbol;
+use crate::block::ResidualMode;
 use crate::block::layout::{
     BuilderCheckpoint, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE,
     WireBlockBuilder,
 };
 use crate::block::wire_cost;
-use crate::block::{AnchorMode, ResidualMode};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted,
     PforSizes, Radix4Candidate, Radix64Candidate, RadixExceptions, RadixSample, SkeletonTemplate,
@@ -23,27 +23,24 @@ use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::write_indexed_packed_u32_lens;
 use crate::util::input::RowSource;
-use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
-pub(in crate::block) fn select_symbol_table<'a, R: RowSource<'a>, E: RowSource<'a>>(
+pub(in crate::block) fn select_symbol_table<'a, R: RowSource<'a>>(
     residuals: &R,
-    extra: &E,
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
 ) -> TrainedSymbol {
-    select_symbol_table_scaled(residuals, extra, 0, config, scratch)
+    select_symbol_table_scaled(residuals, 0, config, scratch)
 }
 
-pub(super) fn select_symbol_table_scaled<'a, R: RowSource<'a>, E: RowSource<'a>>(
+pub(super) fn select_symbol_table_scaled<'a, R: RowSource<'a>>(
     residuals: &R,
-    extra: &E,
     target_raw_bytes: usize,
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
 ) -> TrainedSymbol {
     let (symbol_table, encoder) =
-        SymbolTable::train_scaled_with_extra(residuals, extra, target_raw_bytes, config, scratch);
+        SymbolTable::train_scaled(residuals, target_raw_bytes, config, scratch);
     (symbol_table, Box::new(encoder))
 }
 
@@ -124,9 +121,6 @@ pub(in crate::block) struct EmittedResidual {
     pub(in crate::block) has_exceptions: bool,
     /// Exact `all_ascii` over the residual rows (used by `Direct` to skip a standalone ASCII scan).
     pub(in crate::block) all_ascii: bool,
-    /// Live `SymbolEncoder` when Stage 2 emitted `ResidualMode::Symbol`, reused by `Stride8Prefix`
-    /// anchor encoding with zero `PhraseIndex` rebuilds.
-    pub(in crate::block) symbol_encoder: Option<Box<SymbolEncoder>>,
 }
 
 /// Emit `SLOT_RADIX_META`, `SLOT_RESIDUALS` (`[group_offsets][packed_payload]`), and optional
@@ -177,7 +171,6 @@ fn emit_radix_sections_into<'a, R: RowSource<'a>>(
         mode,
         has_exceptions,
         all_ascii: meta_ascii && exc_ascii,
-        symbol_encoder: None,
     }))
 }
 
@@ -476,7 +469,6 @@ pub(in crate::block) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: Option<&RadixSample<'_>>,
     total_residual_bytes: usize,
-    framing: ResidualFraming,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<FastResidual, FrseError> {
     if total_residual_bytes == 0 {
@@ -484,14 +476,9 @@ pub(in crate::block) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
             mode: ResidualMode::Empty,
             has_exceptions: false,
             all_ascii: true,
-            symbol_encoder: None,
         }));
     }
-    let raw_wire = wire_cost::raw_residual_wire_len(
-        framing.anchor_mode(),
-        residuals.len(),
-        total_residual_bytes,
-    );
+    let raw_wire = wire_cost::raw_residual_wire_len(total_residual_bytes);
     let owned_sample;
     let sample = match sample {
         Some(sample) => sample,
@@ -522,28 +509,6 @@ pub(in crate::block) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
     )? {
         Some(emitted) => Ok(FastResidual::Emitted(emitted)),
         None => Ok(FastResidual::Deferred(None)),
-    }
-}
-
-/// How residuals relate to their rows, which decides whether `Raw` residuals store offsets.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::block) enum ResidualFraming {
-    /// Each residual is its whole row (`Direct`: `Raw` reuses `row_out_offsets`).
-    Direct,
-    /// Residuals follow a `Stride8Prefix` anchor (`Raw` computes group spans from `row_lens - prefix_lens`).
-    Stride8Prefix,
-    /// Residuals follow a `PrefixDictionary` anchor (`Raw` stores `4 * G` group offsets).
-    PrefixDictionary,
-}
-
-impl ResidualFraming {
-    #[inline]
-    const fn anchor_mode(self) -> AnchorMode {
-        match self {
-            Self::Direct => AnchorMode::Direct,
-            Self::Stride8Prefix => AnchorMode::Stride8Prefix,
-            Self::PrefixDictionary => AnchorMode::PrefixDictionary,
-        }
     }
 }
 
@@ -676,25 +641,16 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
 
 /// MDL residual emitter across `Symbol`, deferred `SkeletonNibble16`/`Nibble16`/`Radix64`, and
 /// `Raw`, streaming directly into `builder` with LIFO checkpoint rollback on loss.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Stage 2 MDL residual emitter sharing trained table, deferred radix, scratch, and builder"
-)]
 pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     trained: TrainedSymbol,
     deferred_radix: Option<DeferredRadix>,
-    framing: ResidualFraming,
     scratch: &mut EncodeScratch,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
     let (symbol_table, encoder) = trained;
-    let raw_wire = wire_cost::raw_residual_wire_len(
-        framing.anchor_mode(),
-        residuals.len(),
-        total_residual_bytes,
-    );
+    let raw_wire = wire_cost::raw_residual_wire_len(total_residual_bytes);
     let cp = builder.checkpoint();
     let mut symbol_wire = None;
     // An empty or single-byte-only symbol table can never shrink raw bytes.
@@ -733,69 +689,39 @@ pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
             mode: ResidualMode::Symbol,
             has_exceptions: false,
             all_ascii: symbol_table.is_ascii(),
-            symbol_encoder: Some(encoder),
         });
     }
-    emit_raw_into(residuals, total_residual_bytes, framing, builder)
+    emit_raw_into(residuals, total_residual_bytes, builder)
 }
 
-/// Stream raw literal residuals directly into `SLOT_RESIDUALS` in `builder`, reserving `4 * G`
-/// group-offset bytes up front for `PrefixDictionary` and fusing `all_ascii`.
+/// Stream raw literal residuals directly into `SLOT_RESIDUALS` in `builder`, fusing `all_ascii`.
 fn emit_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
-    framing: ResidualFraming,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
     let res_start = builder.begin_section(SLOT_RESIDUALS);
     let mut all_ascii = true;
     let buf = builder.buf_mut();
-    if framing == ResidualFraming::PrefixDictionary {
-        let group_count = residuals.len().div_ceil(PACKED_GROUP_SIZE);
-        let dir_bytes = group_count * size_of::<u32>();
-        buf.reserve(dir_bytes + total_residual_bytes);
-        buf.resize(res_start + dir_bytes, 0);
-        let payload_start = buf.len();
-        for row_index in 0..residuals.len() {
-            if row_index.is_multiple_of(PACKED_GROUP_SIZE) {
-                let off: u32 = narrow(buf.len() - payload_start);
-                let pos = res_start + (row_index / PACKED_GROUP_SIZE) * size_of::<u32>();
-                buf[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+    buf.reserve(total_residual_bytes);
+    for row_index in 0..residuals.len() {
+        if let Some(row) = residuals.row_opt(row_index) {
+            if all_ascii && !row.is_ascii() {
+                all_ascii = false;
             }
-            if let Some(row) = residuals.row_opt(row_index) {
-                if all_ascii && !row.is_ascii() {
-                    all_ascii = false;
-                }
-                buf.extend_from_slice(row);
-            }
+            buf.extend_from_slice(row);
         }
-        assert_eq!(
-            buf.len() - payload_start,
-            total_residual_bytes,
-            "Raw keeps every byte"
-        );
-    } else {
-        buf.reserve(total_residual_bytes);
-        for row_index in 0..residuals.len() {
-            if let Some(row) = residuals.row_opt(row_index) {
-                if all_ascii && !row.is_ascii() {
-                    all_ascii = false;
-                }
-                buf.extend_from_slice(row);
-            }
-        }
-        assert_eq!(
-            buf.len() - res_start,
-            total_residual_bytes,
-            "Raw keeps every byte"
-        );
     }
+    assert_eq!(
+        buf.len() - res_start,
+        total_residual_bytes,
+        "Raw keeps every byte"
+    );
     builder.finish_section(SLOT_RESIDUALS, res_start)?;
     Ok(EmittedResidual {
         mode: ResidualMode::Raw,
         has_exceptions: false,
         all_ascii,
-        symbol_encoder: None,
     })
 }
 
@@ -824,7 +750,7 @@ mod tests {
             };
             let predicted = radix64_beats_ceiling(&source, &sizes, alphabet);
             let mut wire = Vec::new();
-            let mut builder = WireBlockBuilder::new_in(&mut wire, 128);
+            let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
             let encoded = emit_radix64_into(&source, &sizes, alphabet, &mut builder).expect("emit");
             assert_eq!(predicted, encoded.is_some(), "ceiling={ceiling}");
             if encoded.is_some() {
@@ -885,7 +811,8 @@ mod tests {
             ceiling_bytes: u64::MAX,
         };
         let mut probe_wire = Vec::new();
-        let mut probe_builder = WireBlockBuilder::new_in(&mut probe_wire, 128);
+        let reserved_hdr = crate::block::layout::header_and_dir_bytes(4);
+        let mut probe_builder = WireBlockBuilder::new_in(&mut probe_wire, 128, 4);
         let group_dir = wire_cost::group_offsets_wire_len(src.len());
         let emitted = emit_radix64_into(&src, &probe, &alphabet, &mut probe_builder).expect("emit");
         assert!(matches!(
@@ -895,10 +822,9 @@ mod tests {
                 ..
             })
         ));
-        // `probe_wire.len() - 80` = meta (64) + group_dir + payload + exceptions; subtract
-        // `group_dir` because `sizes.meta_bytes` in this unit test excludes `group_dir`.
-        let exact_wire =
-            (probe_wire.len() - crate::block::layout::HEADER_AND_DIR_BYTES) - group_dir;
+        // `probe_wire.len() - reserved_hdr` = meta (64) + group_dir + payload + exceptions;
+        // subtract `group_dir` because `sizes.meta_bytes` in this unit test excludes `group_dir`.
+        let exact_wire = (probe_wire.len() - reserved_hdr) - group_dir;
         let body_lower = 31 * (16usize * 6).div_ceil(8) + 8 + Alphabet64::WIRE_LEN;
         let mut ceilings = vec![0, Alphabet64::WIRE_LEN, Alphabet64::WIRE_LEN + 20];
         ceilings.extend((body_lower - 1)..=(exact_wire + 1));
@@ -956,16 +882,9 @@ mod tests {
             stats.entropy_bpc
         );
         let mut wire = Vec::new();
-        let mut builder = WireBlockBuilder::new_in(&mut wire, 128);
+        let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
         assert!(matches!(
-            emit_fast_residual_into(
-                &src,
-                Some(&sample),
-                total_raw,
-                ResidualFraming::Direct,
-                &mut builder,
-            )
-            .expect("emit"),
+            emit_fast_residual_into(&src, Some(&sample), total_raw, &mut builder).expect("emit"),
             FastResidual::Emitted(EmittedResidual {
                 mode: ResidualMode::Nibble16,
                 ..
@@ -1003,16 +922,9 @@ mod tests {
             stats.entropy_bpc
         );
         let mut wire = Vec::new();
-        let mut builder = WireBlockBuilder::new_in(&mut wire, 128);
+        let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
         assert!(matches!(
-            emit_fast_residual_into(
-                &src,
-                Some(&sample),
-                total_raw,
-                ResidualFraming::Direct,
-                &mut builder,
-            )
-            .expect("emit"),
+            emit_fast_residual_into(&src, Some(&sample), total_raw, &mut builder).expect("emit"),
             FastResidual::Deferred(Some(DeferredRadix::Nibble16 { .. }))
         ));
 
@@ -1058,16 +970,9 @@ mod tests {
             stats.entropy_bpc
         );
         let mut wire = Vec::new();
-        let mut builder = WireBlockBuilder::new_in(&mut wire, 128);
+        let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
         assert!(matches!(
-            emit_fast_residual_into(
-                &src,
-                Some(&sample),
-                total_raw,
-                ResidualFraming::Direct,
-                &mut builder,
-            )
-            .expect("emit"),
+            emit_fast_residual_into(&src, Some(&sample), total_raw, &mut builder).expect("emit"),
             FastResidual::Deferred(Some(DeferredRadix::Nibble16 { .. }))
         ));
 
@@ -1304,7 +1209,7 @@ mod tests {
         let sample = RadixSample::from_source(&src);
         if let Some(cand) = discover_radix64_sample(&sample) {
             let mut wire = Vec::new();
-            let mut builder = WireBlockBuilder::new_in(&mut wire, 128);
+            let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
             assert!(
                 try_emit_radix64_into(&src, 16_384 * 3, 16_384 * 3, cand, &mut builder)
                     .expect("emit")
