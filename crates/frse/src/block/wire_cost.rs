@@ -40,6 +40,32 @@ pub(in crate::block) const fn whole_dict_section_count(has_validity_section: boo
     2 + (has_validity_section as usize)
 }
 
+/// Exact wire bytes of an uncompressed zero-copy `Direct + Raw`/`Empty` embedded `dict_page`
+/// (`FLAG_SORTED_UNIQUE`, no validity bitmap, no checksum).
+#[inline]
+#[must_use]
+pub(in crate::block) const fn flat_dict_page_wire_len(
+    row_count: u32,
+    row_lens_wire: usize,
+    unique_bytes: usize,
+) -> usize {
+    let raw_nonempty = unique_bytes > 0;
+    let slots = framed_section_count(FramedSectionSpec {
+        anchor_mode: AnchorMode::Direct,
+        residual_mode: if raw_nonempty {
+            ResidualMode::Raw
+        } else {
+            ResidualMode::Empty
+        },
+        row_count,
+        prefix: FramedPrefixSpec::None,
+        has_validity_section: false,
+        has_exceptions: false,
+        has_raw_payload: raw_nonempty,
+    });
+    header_and_dir_wire_len(slots) + row_lens_wire + unique_bytes
+}
+
 /// Mutually exclusive optional prefix-framing section on a `Framed` block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::block) enum FramedPrefixSpec {

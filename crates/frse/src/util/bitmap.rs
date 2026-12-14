@@ -91,7 +91,7 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_index: usize, row_coun
             } else {
                 let mut tail_bytes = [0u8; 8];
                 // `base < row_count` and every block stores exactly `ceil(row_count / 8)` validity
-                // bytes (`normalize_validity`, `FrseBlock::from_bytes`), so
+                // bytes (`normalize_validity_at`, `ValidatedLayout::parse`), so
                 // `byte_offset < validity_bytes.len()`.
                 let available = (validity_bytes.len() - byte_offset).min(8);
                 tail_bytes[..available]

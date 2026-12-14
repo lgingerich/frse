@@ -67,7 +67,8 @@ pub(crate) use query::{
 };
 pub(crate) use train::{
     BranchInterval, EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12,
-    LongPrefixSavingsEstimate, SymbolProbeResult, estimate_sample_savings, mine_branch_intervals,
+    LongPrefixSavingsEstimate, SymbolProbeOptions, SymbolProbeResult, estimate_sample_savings,
+    mine_branch_intervals,
 };
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};

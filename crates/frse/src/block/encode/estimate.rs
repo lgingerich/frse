@@ -11,10 +11,9 @@
 
 use super::anchor::for_each_delta16_group_row_stripped;
 use super::inspect::{
-    AnchorSample, CHUNK_ROWS, collect_anchor_sample, extrapolate_whole_dictionary_cardinality,
-    scale_bytes,
+    AnchorSample, collect_anchor_sample, extrapolate_whole_dictionary_cardinality, scale_bytes,
 };
-use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_sample};
+use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_sample_with_kept};
 use super::select::{
     BlockPlan, FramedPlan, RadixCountScale, WholeDictionaryCandidate, estimate_best_radix_count,
     plan_block, plan_block_scaled,
@@ -23,7 +22,7 @@ use super::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
 use crate::block::wire_cost::{self, FramedPrefixSpec, FramedSectionSpec};
 use crate::block::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::codecs::radix::RadixSample;
-use crate::codecs::symbol::{EncodeScratch, SymbolProbeResult, SymbolTable};
+use crate::codecs::symbol::{EncodeScratch, SymbolProbeOptions, SymbolProbeResult, SymbolTable};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
 use crate::util::bytes::lcp_len;
 use crate::util::input::{RowSource, SliceRows};
@@ -135,6 +134,21 @@ pub(in crate::block) fn estimate_block_mode<'a, R: RowSource<'a>>(
     }
 }
 
+/// Exact total framed wire bytes (header + directory + body) for a framed `ModeEstimate`
+/// excluding validity and checksum, used for apples-to-apples comparisons across slot counts.
+fn framed_total_wire(row_count: u32, estimate: ModeEstimate) -> u64 {
+    let slots = wire_cost::framed_section_count(FramedSectionSpec {
+        anchor_mode: estimate.anchor_mode,
+        residual_mode: estimate.residual_mode,
+        row_count,
+        prefix: estimate.prefix,
+        has_validity_section: false,
+        has_exceptions: estimate.has_exceptions,
+        has_raw_payload: estimate.residual_mode == ResidualMode::Raw,
+    });
+    (wire_cost::header_and_dir_wire_len(slots) as u64) + estimate.body_wire_bytes
+}
+
 fn estimate_compact_dict_page_wire(
     sample: &AnchorSample<'_>,
     target: EstimateTarget,
@@ -172,16 +186,7 @@ fn estimate_compact_dict_page_wire(
         &dict_config,
         scratch,
     );
-    let compact_slots = wire_cost::framed_section_count(FramedSectionSpec {
-        anchor_mode: dict_est.anchor_mode,
-        residual_mode: dict_est.residual_mode,
-        row_count: target.row_count,
-        prefix: dict_est.prefix,
-        has_validity_section: false,
-        has_exceptions: dict_est.has_exceptions,
-        has_raw_payload: dict_est.residual_mode == ResidualMode::Raw,
-    });
-    wire_cost::header_and_dir_wire_len(compact_slots) + u64_to_usize(dict_est.body_wire_bytes)
+    u64_to_usize(framed_total_wire(target.row_count, dict_est))
 }
 
 /// Estimate `WholeDictionary` (`MiniBlockIds` + recursive sorted-unique `dict_page`), mirroring
@@ -195,29 +200,12 @@ fn estimate_whole_dictionary(
     let (est_distinct_valid, est_unique_bytes) = extrapolate_whole_dictionary_cardinality(sample);
     let est_distinct = est_distinct_valid + usize::from(sample.has_nulls());
     let mini_ids_wire = sample.estimate_whole_dict_ids_wire(est_distinct);
-
-    let sample_unique_lens: Vec<u32> = sample
-        .unique_rows
-        .iter()
-        .map(|row| narrow(row.len()))
-        .collect();
-    let dict_row_lens_wire =
-        wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample_unique_lens, est_distinct);
-    let flat_slots = wire_cost::framed_section_count(FramedSectionSpec {
-        anchor_mode: AnchorMode::Direct,
-        residual_mode: if est_unique_bytes > 0 {
-            ResidualMode::Raw
-        } else {
-            ResidualMode::Empty
-        },
-        row_count: narrow(est_distinct),
-        prefix: FramedPrefixSpec::None,
-        has_validity_section: false,
-        has_exceptions: false,
-        has_raw_payload: est_unique_bytes > 0,
-    });
-    let flat_dict_page_wire =
-        wire_cost::header_and_dir_wire_len(flat_slots) + dict_row_lens_wire + est_unique_bytes;
+    let dict_row_lens_wire = sample.estimate_unique_row_lens_wire(est_distinct);
+    let flat_dict_page_wire = wire_cost::flat_dict_page_wire_len(
+        narrow(est_distinct),
+        dict_row_lens_wire,
+        est_unique_bytes,
+    );
 
     let dict_page_wire =
         if est_unique_bytes < COMPACT_ANCHOR_MIN_BYTES || sample.unique_rows.is_empty() {
@@ -285,12 +273,31 @@ fn estimate_framed_from_plan<'a, R: RowSource<'a>>(
     }
 }
 
+/// Context for unified `Direct` / `Delta16` residual evaluation across `Raw`, `Radix`,
+/// `RadixMultiPrefix` (`Direct` only), and out-of-sample `Symbol`.
+struct FramedEvalCtx<'a> {
+    sample: &'a AnchorSample<'a>,
+    target: EstimateTarget,
+    anchor_mode: AnchorMode,
+    prefix: FramedPrefixSpec,
+    base_wire: u64,
+    row_lens_wire: u64,
+    sample_res_bytes: u64,
+    target_res_bytes: u64,
+    eval_scale: f64,
+    raw_group_offsets: bool,
+    skip_symbol: bool,
+    is_exact_full: bool,
+    visited_valid: u32,
+    visited_nonempty: u32,
+}
+
 /// Active-group slot accounting corresponding to `visited_valid` sampled valid rows.
 fn represented_slot_counts(
     sample: &AnchorSample<'_>,
     visited_valid: usize,
     visited_nonempty: usize,
-) -> Option<(usize, usize)> {
+) -> Option<(u32, u32)> {
     let active_slots = sample.active_slot_count();
     let valid_count = sample.valid_count().max(1);
     let represented_slots = f64_to_usize(
@@ -298,26 +305,16 @@ fn represented_slot_counts(
     )
     .max(visited_valid)
     .max(visited_nonempty);
-    Some((represented_slots, visited_nonempty))
+    Some((narrow(represented_slots), narrow(visited_nonempty)))
 }
 
-/// One out-of-sample (when `out_of_sample` is true) `SymbolTable::probe_wire_sizes` call returning
-/// total `[1] SYMBOL_TABLE + [7] RESIDUALS` wire bytes, or `None` when the table has no multi-byte
-/// phrases.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal single-probe symbol estimator sharing target sizing and null accounting"
-)]
+/// One out-of-sample (when `!ctx.is_exact_full && target > sample`) `SymbolTable::probe_wire_sizes`
+/// call returning total `[1] SYMBOL_TABLE + [7] RESIDUALS` wire bytes, or `None` when the table
+/// has no multi-byte phrases.
 fn probe_symbol_wire<'a, R: RowSource<'a>>(
     residual_rows: &R,
-    target_residual_bytes: usize,
-    eval_scale: f64,
-    target_row_count: usize,
-    sample: &AnchorSample<'_>,
-    active_slot_counts: Option<(usize, usize)>,
+    ctx: &FramedEvalCtx<'_>,
     config: &CodecConfig,
-    mine_long_prefixes: bool,
-    out_of_sample: bool,
     scratch: &mut EncodeScratch,
 ) -> Option<u64> {
     let SymbolProbeResult {
@@ -327,66 +324,143 @@ fn probe_symbol_wire<'a, R: RowSource<'a>>(
         residual_token_offsets,
     } = SymbolTable::probe_wire_sizes(
         residual_rows,
-        target_residual_bytes,
         config,
-        mine_long_prefixes,
-        out_of_sample,
-        active_slot_counts,
+        SymbolProbeOptions {
+            target_raw_bytes: ctx.target_res_bytes,
+            mine_long_prefixes: ctx.anchor_mode == AnchorMode::Direct
+                && config.allow_prefix_framing(),
+            out_of_sample: !ctx.is_exact_full && ctx.target_res_bytes > ctx.sample_res_bytes,
+            active_slot_counts: represented_slot_counts(
+                ctx.sample,
+                ctx.visited_valid as usize,
+                ctx.visited_nonempty as usize,
+            ),
+        },
         scratch,
     )?;
     if !has_multi_byte_phrases {
         return None;
     }
-    let active_groups = if target_row_count == sample.row_count() {
-        sample.active_group_count()
-    } else {
-        target_row_count.div_ceil(CHUNK_ROWS)
-    };
     let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
         &residual_token_offsets,
-        target_row_count,
-        sample.has_nulls(),
-        active_groups,
+        ctx.target.rows(),
+        ctx.sample.has_nulls(),
+        ctx.sample.active_groups_for(ctx.target.rows()),
     );
     Some(wire_cost::symbol_residual_total_wire_len(
         table_wire_len as usize,
-        scale_bytes(u64_to_usize(residual_payload_bytes), eval_scale),
+        scale_bytes(u64_to_usize(residual_payload_bytes), ctx.eval_scale),
         offsets_wire,
     ) as u64)
 }
 
-/// Track best framed candidate comparing total wire bytes (including compact directory slot count)
-/// so candidates with different section counts (`Raw` vs `Symbol` vs `ConstPrefix` vs
-/// `RadixMultiPrefix`) compete byte-for-byte.
-struct FramedBest {
-    compare_wire: u64,
-    estimate: ModeEstimate,
+fn consider_framed_radix<'a, R: RowSource<'a>>(
+    residual_rows: &R,
+    radix_sample: Option<&RadixSample<'a>>,
+    ctx: &FramedEvalCtx<'a>,
+    config: &CodecConfig,
+    consider: &mut impl FnMut(ModeEstimate),
+) {
+    let owned_rs;
+    let rs = match radix_sample {
+        Some(s) => s,
+        None => {
+            owned_rs = RadixSample::from_source(residual_rows);
+            &owned_rs
+        }
+    };
+    let entropy_fallback = (ctx.anchor_mode == AnchorMode::Delta16
+        && ctx.sample.radix.distinct_bytes <= 16)
+        .then_some(&ctx.sample.radix);
+    if let Some(rc) = estimate_best_radix_count(
+        residual_rows,
+        rs,
+        entropy_fallback,
+        RadixCountScale {
+            sample_bytes: ctx.sample_res_bytes,
+            target_row_count: ctx.target.row_count,
+            valid_count: narrow(ctx.sample.valid_count()),
+            scale: ctx.eval_scale,
+        },
+    ) {
+        consider(ModeEstimate::new(
+            ctx.base_wire + rc.wire_len,
+            ctx.anchor_mode,
+            rc.mode,
+            ctx.prefix,
+            rc.has_exceptions,
+        ));
+    }
+    if ctx.anchor_mode == AnchorMode::Direct
+        && config.allow_prefix_framing()
+        && let Some((
+            RadixMultiPrefixEstimate {
+                aux_wire_bytes,
+                radix,
+            },
+            _,
+        )) = estimate_radix_multi_prefix_sample_with_kept(
+            ctx.sample,
+            ctx.target.rows(),
+            ctx.target.bytes(),
+        )
+    {
+        consider(ModeEstimate::new(
+            ctx.row_lens_wire + aux_wire_bytes + radix.wire_len,
+            AnchorMode::Direct,
+            radix.mode,
+            FramedPrefixSpec::RadixMultiPrefix,
+            radix.has_exceptions,
+        ));
+    }
 }
 
-impl FramedBest {
-    fn new(target_row_count: usize, estimate: ModeEstimate) -> Self {
-        let slots = wire_cost::framed_section_count(FramedSectionSpec {
-            anchor_mode: estimate.anchor_mode,
-            residual_mode: estimate.residual_mode,
-            row_count: narrow(target_row_count),
-            prefix: estimate.prefix,
-            has_validity_section: false,
-            has_exceptions: estimate.has_exceptions,
-            has_raw_payload: estimate.residual_mode == ResidualMode::Raw,
-        });
-        Self {
-            compare_wire: (wire_cost::header_and_dir_wire_len(slots) as u64)
-                + estimate.body_wire_bytes,
-            estimate,
+/// Evaluate `Raw`, `Radix` (+ `RadixMultiPrefix` for `Direct`), and `Symbol` over `residual_rows`
+/// and return the lowest-wire [`ModeEstimate`] comparing total framed wire bytes (including
+/// directory slot-count deltas).
+fn evaluate_framed_residuals<'a, R: RowSource<'a>>(
+    residual_rows: &R,
+    radix_sample: Option<&RadixSample<'a>>,
+    ctx: &FramedEvalCtx<'a>,
+    config: &CodecConfig,
+    scratch: &mut EncodeScratch,
+) -> ModeEstimate {
+    let raw_wire = wire_cost::raw_residual_wire_len(
+        ctx.target.rows(),
+        u64_to_usize(ctx.target_res_bytes),
+        ctx.raw_group_offsets,
+    ) as u64;
+    let mut best_est = ModeEstimate::new(
+        ctx.base_wire + raw_wire,
+        ctx.anchor_mode,
+        ResidualMode::Raw,
+        ctx.prefix,
+        false,
+    );
+    let mut best_wire = framed_total_wire(ctx.target.row_count, best_est);
+    let mut consider = |cand: ModeEstimate| {
+        let w = framed_total_wire(ctx.target.row_count, cand);
+        if w < best_wire {
+            best_wire = w;
+            best_est = cand;
         }
-    }
+    };
 
-    fn consider(&mut self, target_row_count: usize, estimate: ModeEstimate) {
-        let cand = Self::new(target_row_count, estimate);
-        if cand.compare_wire < self.compare_wire {
-            *self = cand;
-        }
+    if config.allow_radix() {
+        consider_framed_radix(residual_rows, radix_sample, ctx, config, &mut consider);
     }
+    if !ctx.skip_symbol
+        && let Some(sym_wire) = probe_symbol_wire(residual_rows, ctx, config, scratch)
+    {
+        consider(ModeEstimate::new(
+            ctx.base_wire + sym_wire,
+            ctx.anchor_mode,
+            ResidualMode::Symbol,
+            ctx.prefix,
+            false,
+        ));
+    }
+    best_est
 }
 
 /// Refine `sample.sample_const_prefix` across all sampled true row heads, returning `(cp_len,
@@ -427,28 +501,6 @@ fn refine_estimate_const_prefix(
     }
 }
 
-fn strip_sampled_rows_cp<'a>(
-    sampled: &StridedRowSample<'a>,
-    cp_len: usize,
-) -> (Vec<&'a [u8]>, usize) {
-    let mut stripped_bytes = 0usize;
-    let stripped = sampled
-        .rows
-        .iter()
-        .zip(&sampled.is_head)
-        .map(|(&row, &head)| {
-            let s = if head && row.len() >= cp_len {
-                &row[cp_len..]
-            } else {
-                row
-            };
-            stripped_bytes += s.len();
-            s
-        })
-        .collect();
-    (stripped, stripped_bytes)
-}
-
 fn estimate_direct_sampled_zero(
     row_count: usize,
     exact_total_raw: usize,
@@ -467,105 +519,28 @@ fn estimate_direct_sampled_zero(
     )
 }
 
-struct DirectRadixContext<'a> {
-    sample: &'a AnchorSample<'a>,
-    radix_sample: Option<&'a RadixSample<'a>>,
-    target: EstimateTarget,
-    eval_sampled_raw: u64,
-    eval_target_raw: u64,
-    eval_scale: f64,
-    row_lens_wire: u64,
-    cp_len: u32,
-    prefix: FramedPrefixSpec,
-}
-
-fn consider_direct_radix_estimates<'a>(
-    sampled_source: &SampledRowsWithHeads<'a, '_>,
-    ctx: &DirectRadixContext<'a>,
-    config: &CodecConfig,
-    best: &mut FramedBest,
-) {
-    let owned_rs;
-    let rs = match ctx.radix_sample {
-        Some(s) => s,
-        None => {
-            owned_rs = RadixSample::from_source(sampled_source);
-            &owned_rs
-        }
-    };
-    if let Some(rc) = estimate_best_radix_count(
-        sampled_source,
-        rs,
-        None,
-        RadixCountScale {
-            sample_bytes: ctx.eval_sampled_raw,
-            target_row_count: ctx.target.row_count,
-            valid_count: narrow(ctx.sample.valid_count()),
-            scale: ctx.eval_scale,
-        },
-    ) {
-        best.consider(
-            ctx.target.rows(),
-            ModeEstimate::new(
-                ctx.row_lens_wire + u64::from(ctx.cp_len) + rc.wire_len,
-                AnchorMode::Direct,
-                rc.mode,
-                ctx.prefix,
-                rc.has_exceptions,
-            ),
-        );
-    }
-    if config.allow_prefix_framing()
-        && let Some(RadixMultiPrefixEstimate {
-            aux_wire_bytes,
-            residual_wire_bytes,
-            mode,
-            has_exceptions,
-            ..
-        }) =
-            estimate_radix_multi_prefix_sample(ctx.sample, ctx.target.rows(), ctx.target.bytes())
-    {
-        best.consider(
-            ctx.target.rows(),
-            ModeEstimate::new(
-                ctx.row_lens_wire + aux_wire_bytes + residual_wire_bytes,
-                AnchorMode::Direct,
-                mode,
-                FramedPrefixSpec::RadixMultiPrefix,
-                has_exceptions,
-            ),
-        );
-    }
-}
-
-struct DirectEvalPrep<'a> {
-    stripped_rows: Vec<&'a [u8]>,
-    cp_len: u32,
-    prefix: FramedPrefixSpec,
-    eval_sampled_raw: u64,
-    eval_target_raw: u64,
-    has_valid_empty: bool,
-}
-
-fn prepare_direct_eval<'a>(
+fn strip_direct_cp_sample<'a>(
     sampled: &StridedRowSample<'a>,
-    sample: &AnchorSample<'a>,
+    sample: &AnchorSample<'_>,
     target: EstimateTarget,
-    config: &CodecConfig,
-) -> DirectEvalPrep<'a> {
-    let (cp_len, est_nonempty, has_valid_empty) =
-        refine_estimate_const_prefix(sampled, sample, config);
-    if cp_len == 0 {
-        return DirectEvalPrep {
-            stripped_rows: Vec::new(),
-            cp_len: 0,
-            prefix: FramedPrefixSpec::None,
-            eval_sampled_raw: sampled.sampled_raw,
-            eval_target_raw: target.raw_bytes,
-            has_valid_empty,
-        };
-    }
-    let (stripped_rows, stripped_bytes) = strip_sampled_rows_cp(sampled, cp_len);
+    cp_len: usize,
+    est_nonempty: usize,
+) -> (Vec<&'a [u8]>, u64, u64) {
+    let mut stripped_bytes = 0usize;
+    let stripped = sampled
+        .rows
+        .iter()
+        .zip(&sampled.is_head)
+        .map(|(&row, &head)| {
+            let s = if head && row.len() >= cp_len {
+                &row[cp_len..]
+            } else {
+                row
+            };
+            stripped_bytes += s.len();
+            s
+        })
+        .collect();
     let est_full_nonempty = if target.rows() == sample.row_count() {
         est_nonempty
     } else {
@@ -574,82 +549,10 @@ fn prepare_direct_eval<'a>(
                 .round(),
         )
     };
-    let eval_target_raw = target
+    let target_body = target
         .bytes()
         .saturating_sub(est_full_nonempty.saturating_mul(cp_len)) as u64;
-    DirectEvalPrep {
-        stripped_rows,
-        cp_len: narrow(cp_len),
-        prefix: FramedPrefixSpec::ConstPrefix,
-        eval_sampled_raw: stripped_bytes as u64,
-        eval_target_raw,
-        has_valid_empty,
-    }
-}
-
-fn consider_direct_symbol_estimate<'a>(
-    sampled_source: &SampledRowsWithHeads<'a, '_>,
-    sampled: &StridedRowSample<'a>,
-    ctx: &DirectRadixContext<'a>,
-    config: &CodecConfig,
-    scratch: &mut EncodeScratch,
-    best: &mut FramedBest,
-) {
-    let eval_sampled_raw = u64_to_usize(ctx.eval_sampled_raw);
-    let eval_target_raw = u64_to_usize(ctx.eval_target_raw);
-    let is_exact_full = sampled.is_full && ctx.target.rows() == ctx.sample.row_count();
-    let slot_counts = represented_slot_counts(
-        ctx.sample,
-        sampled.visited_valid as usize,
-        sampled.visited_nonempty as usize,
-    );
-    if let Some(sym_wire) = probe_symbol_wire(
-        sampled_source,
-        eval_target_raw,
-        ctx.eval_scale,
-        ctx.target.rows(),
-        ctx.sample,
-        slot_counts,
-        config,
-        config.allow_prefix_framing(),
-        !is_exact_full && eval_target_raw > eval_sampled_raw,
-        scratch,
-    ) {
-        best.consider(
-            ctx.target.rows(),
-            ModeEstimate::new(
-                ctx.row_lens_wire + u64::from(ctx.cp_len) + sym_wire,
-                AnchorMode::Direct,
-                ResidualMode::Symbol,
-                ctx.prefix,
-                false,
-            ),
-        );
-    }
-}
-
-fn direct_raw_baseline(
-    prep: &DirectEvalPrep<'_>,
-    sample: &AnchorSample<'_>,
-    target: EstimateTarget,
-    row_lens_wire: u64,
-) -> FramedBest {
-    let raw_group_offsets = prep.cp_len > 0 && (sample.has_nulls() || prep.has_valid_empty);
-    let raw_wire = wire_cost::raw_residual_wire_len(
-        target.rows(),
-        u64_to_usize(prep.eval_target_raw),
-        raw_group_offsets,
-    ) as u64;
-    FramedBest::new(
-        target.rows(),
-        ModeEstimate::new(
-            row_lens_wire + u64::from(prep.cp_len) + raw_wire,
-            AnchorMode::Direct,
-            ResidualMode::Raw,
-            prep.prefix,
-            false,
-        ),
-    )
+    (stripped, stripped_bytes as u64, target_body)
 }
 
 fn estimate_direct_strided<'a, R: RowSource<'a>>(
@@ -670,10 +573,23 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
     if sampled.sampled_raw == 0 {
         return estimate_direct_sampled_zero(target.rows(), target.bytes(), row_lens_wire);
     }
-    let prep = prepare_direct_eval(&sampled, sample, target, config);
-    if prep.cp_len > 0 && prep.eval_sampled_raw == 0 {
+    let (cp_len, est_nonempty, has_valid_empty) =
+        refine_estimate_const_prefix(&sampled, sample, config);
+    let (stripped_rows, prefix, sample_res_bytes, target_res_bytes) = if cp_len == 0 {
+        (
+            Vec::new(),
+            FramedPrefixSpec::None,
+            sampled.sampled_raw,
+            target.raw_bytes,
+        )
+    } else {
+        let (stripped, bytes, target_body) =
+            strip_direct_cp_sample(&sampled, sample, target, cp_len, est_nonempty);
+        (stripped, FramedPrefixSpec::ConstPrefix, bytes, target_body)
+    };
+    if cp_len > 0 && sample_res_bytes == 0 {
         return ModeEstimate::new(
-            row_lens_wire + u64::from(prep.cp_len),
+            row_lens_wire + (cp_len as u64),
             AnchorMode::Direct,
             ResidualMode::Raw,
             FramedPrefixSpec::ConstPrefix,
@@ -681,46 +597,43 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
         );
     }
 
-    let eval_rows_slice = if prep.cp_len > 0 {
-        prep.stripped_rows.as_slice()
-    } else {
-        sampled.rows.as_slice()
-    };
-    let eval_scale = if sampled.is_full && target.rows() == sample.row_count() {
+    let is_exact_full = sampled.is_full && target.rows() == sample.row_count();
+    let eval_scale = if is_exact_full {
         1.0
     } else {
-        (prep.eval_target_raw as f64) / (prep.eval_sampled_raw.max(1) as f64)
+        (target_res_bytes as f64) / (sample_res_bytes.max(1) as f64)
     };
-    let mut best = direct_raw_baseline(&prep, sample, target, row_lens_wire);
     let sampled_source = SampledRowsWithHeads {
-        rows: eval_rows_slice,
+        rows: if cp_len > 0 {
+            stripped_rows.as_slice()
+        } else {
+            sampled.rows.as_slice()
+        },
         is_head: &sampled.is_head,
     };
-    let ctx = DirectRadixContext {
+    let ctx = FramedEvalCtx {
         sample,
-        radix_sample: (prep.cp_len == 0).then_some(&sample.radix),
         target,
-        eval_sampled_raw: prep.eval_sampled_raw,
-        eval_target_raw: prep.eval_target_raw,
-        eval_scale,
+        anchor_mode: AnchorMode::Direct,
+        prefix,
+        base_wire: row_lens_wire + (cp_len as u64),
         row_lens_wire,
-        cp_len: prep.cp_len,
-        prefix: prep.prefix,
+        sample_res_bytes,
+        target_res_bytes,
+        eval_scale,
+        raw_group_offsets: cp_len > 0 && (sample.has_nulls() || has_valid_empty),
+        skip_symbol,
+        is_exact_full,
+        visited_valid: sampled.visited_valid,
+        visited_nonempty: sampled.visited_nonempty,
     };
-    if config.allow_radix() {
-        consider_direct_radix_estimates(&sampled_source, &ctx, config, &mut best);
-    }
-    if !skip_symbol {
-        consider_direct_symbol_estimate(
-            &sampled_source,
-            &sampled,
-            &ctx,
-            config,
-            scratch,
-            &mut best,
-        );
-    }
-    best.estimate
+    evaluate_framed_residuals(
+        &sampled_source,
+        (cp_len == 0).then_some(&sample.radix),
+        &ctx,
+        config,
+        scratch,
+    )
 }
 
 /// Determine verified `const_prefix` length for `Delta16` estimation, mirroring
@@ -763,88 +676,6 @@ fn resolve_delta16_estimate_cp_len<'a, R: RowSource<'a>>(
     }
 }
 
-struct Delta16EvalSpec {
-    target: EstimateTarget,
-    base_wire: u64,
-    prefix: FramedPrefixSpec,
-    skip_symbol: bool,
-    sample_res_bytes: u64,
-    target_res_bytes: u64,
-}
-
-fn consider_delta16_radix_and_symbol<'a>(
-    collected: &StridedDelta16Sample<'a>,
-    sample: &AnchorSample<'a>,
-    spec: Delta16EvalSpec,
-    config: &CodecConfig,
-    scratch: &mut EncodeScratch,
-    best: &mut FramedBest,
-) {
-    let residuals_slice = collected.residuals.as_slice();
-    if config.allow_radix() {
-        // Discover `Radix4` on the actual stripped suffixes so unstripped row lengths never
-        // trigger a bogus `SkeletonNibble16` template.
-        let suffix_sample = RadixSample::from_source(&residuals_slice);
-        let entropy_fallback = (sample.radix.distinct_bytes <= 16).then_some(&sample.radix);
-        if let Some(rc) = estimate_best_radix_count(
-            &residuals_slice,
-            &suffix_sample,
-            entropy_fallback,
-            RadixCountScale {
-                sample_bytes: spec.sample_res_bytes,
-                target_row_count: spec.target.row_count,
-                valid_count: narrow(sample.valid_count()),
-                scale: collected.residual_scale,
-            },
-        ) {
-            best.consider(
-                spec.target.rows(),
-                ModeEstimate::new(
-                    spec.base_wire + rc.wire_len,
-                    AnchorMode::Delta16,
-                    rc.mode,
-                    spec.prefix,
-                    rc.has_exceptions,
-                ),
-            );
-        }
-    }
-
-    if !spec.skip_symbol {
-        let target_res_bytes = u64_to_usize(spec.target_res_bytes);
-        let sample_res_bytes = u64_to_usize(spec.sample_res_bytes);
-        let is_exact_full = collected.is_full && spec.target.rows() == sample.row_count();
-        let slot_counts = represented_slot_counts(
-            sample,
-            collected.visited_valid as usize,
-            collected.visited_nonempty_residuals as usize,
-        );
-        if let Some(sym_wire) = probe_symbol_wire(
-            &residuals_slice,
-            target_res_bytes,
-            collected.residual_scale,
-            spec.target.rows(),
-            sample,
-            slot_counts,
-            config,
-            false,
-            !is_exact_full && target_res_bytes > sample_res_bytes,
-            scratch,
-        ) {
-            best.consider(
-                spec.target.rows(),
-                ModeEstimate::new(
-                    spec.base_wire + sym_wire,
-                    AnchorMode::Delta16,
-                    ResidualMode::Symbol,
-                    spec.prefix,
-                    false,
-                ),
-            );
-        }
-    }
-}
-
 fn estimate_delta16_strided<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &AnchorSample<'a>,
@@ -872,21 +703,15 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
         return estimate_direct_sampled_zero(target.rows(), target.bytes(), row_lens_wire);
     }
 
-    let active_groups = if target.rows() == sample.row_count() {
-        sample.active_group_count()
-    } else {
-        target.rows().div_ceil(CHUNK_ROWS)
-    };
     let prefix_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
         &collected.prefix_lens,
         target.rows(),
         sample.has_nulls(),
-        active_groups,
+        sample.active_groups_for(target.rows()),
     ) as u64;
     let base_wire = row_lens_wire + (cp_len as u64) + prefix_lens_wire;
 
     let sample_res_bytes: usize = collected.residuals.iter().map(|r| r.len()).sum();
-    let target_res_bytes = scale_bytes(sample_res_bytes, collected.residual_scale);
     if sample_res_bytes == 0 {
         let mode = if cp_len > 0 {
             ResidualMode::Raw
@@ -896,36 +721,26 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
         return ModeEstimate::new(base_wire, AnchorMode::Delta16, mode, prefix, false);
     }
 
-    let raw_group_offsets = cp_len > 0
-        && (sample.has_nulls() || collected.visited_nonempty_residuals < collected.visited_valid);
-    let raw_res_wire =
-        wire_cost::raw_residual_wire_len(target.rows(), target_res_bytes, raw_group_offsets) as u64;
-    let mut best = FramedBest::new(
-        target.rows(),
-        ModeEstimate::new(
-            base_wire + raw_res_wire,
-            AnchorMode::Delta16,
-            ResidualMode::Raw,
-            prefix,
-            false,
-        ),
-    );
-    consider_delta16_radix_and_symbol(
-        &collected,
+    let target_res_bytes = scale_bytes(sample_res_bytes, collected.residual_scale) as u64;
+    let ctx = FramedEvalCtx {
         sample,
-        Delta16EvalSpec {
-            target,
-            base_wire,
-            prefix,
-            skip_symbol,
-            sample_res_bytes: sample_res_bytes as u64,
-            target_res_bytes: target_res_bytes as u64,
-        },
-        config,
-        scratch,
-        &mut best,
-    );
-    best.estimate
+        target,
+        anchor_mode: AnchorMode::Delta16,
+        prefix,
+        base_wire,
+        row_lens_wire,
+        sample_res_bytes: sample_res_bytes as u64,
+        target_res_bytes,
+        eval_scale: collected.residual_scale,
+        raw_group_offsets: cp_len > 0
+            && (sample.has_nulls()
+                || collected.visited_nonempty_residuals < collected.visited_valid),
+        skip_symbol,
+        is_exact_full: collected.is_full && target.rows() == sample.row_count(),
+        visited_valid: collected.visited_valid,
+        visited_nonempty: collected.visited_nonempty_residuals,
+    };
+    evaluate_framed_residuals(&collected.residuals.as_slice(), None, &ctx, config, scratch)
 }
 
 // ================================================================================================
@@ -967,6 +782,7 @@ impl<'a, 'b> RowSource<'a> for SampledRowsWithHeads<'a, 'b> {
 }
 
 /// Result of block-wide strided `Direct` estimation sampling.
+#[derive(Default)]
 struct StridedRowSample<'a> {
     rows: Vec<&'a [u8]>,
     is_head: Vec<bool>,
@@ -987,34 +803,6 @@ struct StridedDelta16Sample<'a> {
     is_full: bool,
 }
 
-fn collect_full_estimate_rows<'a, R: RowSource<'a>>(
-    rows: &R,
-    valid_count: usize,
-) -> StridedRowSample<'a> {
-    let mut out = Vec::with_capacity(valid_count);
-    let mut is_head = Vec::with_capacity(valid_count);
-    let mut bytes = 0u64;
-    let mut nonempty = 0u32;
-    for idx in 0..rows.len() {
-        if let Some(row) = rows.row_opt(idx) {
-            if !row.is_empty() {
-                nonempty += 1;
-            }
-            out.push(row);
-            is_head.push(rows.row_is_head(idx));
-            bytes += row.len() as u64;
-        }
-    }
-    StridedRowSample {
-        rows: out,
-        is_head,
-        visited_valid: narrow(valid_count),
-        visited_nonempty: nonempty,
-        sampled_raw: bytes,
-        is_full: true,
-    }
-}
-
 /// Collect a block-wide `coprime_stride` sample of valid rows from `rows` up to `budget` bytes
 /// (or every valid row verbatim when both `exact_total_raw` and `valid_count` fit within `budget`).
 fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
@@ -1025,30 +813,39 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
 ) -> StridedRowSample<'a> {
     if valid_count == 0 || exact_total_raw == 0 {
         return StridedRowSample {
-            rows: Vec::new(),
-            is_head: Vec::new(),
-            visited_valid: 0,
-            visited_nonempty: 0,
-            sampled_raw: 0,
             is_full: true,
+            ..Default::default()
         };
     }
     if exact_total_raw <= budget && valid_count <= budget {
-        return collect_full_estimate_rows(rows, valid_count);
+        let mut s = StridedRowSample {
+            rows: Vec::with_capacity(valid_count),
+            is_head: Vec::with_capacity(valid_count),
+            visited_valid: narrow(valid_count),
+            is_full: true,
+            ..Default::default()
+        };
+        for idx in 0..rows.len() {
+            if let Some(row) = rows.row_opt(idx) {
+                s.visited_nonempty += u32::from(!row.is_empty());
+                s.rows.push(row);
+                s.is_head.push(rows.row_is_head(idx));
+                s.sampled_raw += row.len() as u64;
+            }
+        }
+        return s;
     }
 
     let mean_len = exact_total_raw.div_ceil(valid_count);
-    let avg_len = mean_len.clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-    let target_rows = budget.div_ceil(avg_len).clamp(1, valid_count);
+    let target_rows = budget
+        .div_ceil(mean_len.clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX))
+        .clamp(1, valid_count);
     let plan = RowTilePlan::for_budget(mean_len, budget);
-    let mut out = Vec::with_capacity(target_rows.min(16_384) + 16);
-    let mut is_head = Vec::with_capacity(target_rows.min(16_384) + 16);
+    let cap = target_rows.min(16_384) + 16;
+    let (mut out, mut is_head) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
     let mut tiler = LongRowTiler::<bool>::default();
-    let mut bytes = 0usize;
-    let mut visited_valid = 0usize;
-    let mut visited_nonempty = 0usize;
-    let mut visited_empty = 0usize;
-    let mut pushed_empty = 0usize;
+    let (mut bytes, mut visited_valid, mut visited_nonempty, mut visited_empty, mut pushed_empty) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     let visited_all_valid =
         visit_strided_rows(rows, valid_count, target_rows, false, |_, idx, row| {
             visited_valid += 1;
@@ -1069,7 +866,6 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
             });
             bytes >= budget
         });
-
     if bytes < budget && !tiler.is_empty() {
         bytes += tiler.top_up(budget - bytes, |tile, head, tile_is_head| {
             out.push(tile);
@@ -1086,59 +882,7 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
     }
 }
 
-fn collect_delta16_sample_full<'a, R: RowSource<'a>>(
-    rows: &R,
-    valid_count: usize,
-    target_raw_bytes: usize,
-    cp_len: usize,
-) -> StridedDelta16Sample<'a> {
-    let row_count = rows.len();
-    let mut prefix_lens = Vec::with_capacity(row_count);
-    let mut residuals = Vec::with_capacity(valid_count);
-    let mut raw_bytes = 0usize;
-    let mut nonempty_res = 0usize;
-    let total_groups = row_count.div_ceil(DELTA16_GROUP_SIZE);
-    for g in 0..total_groups {
-        let start = g * DELTA16_GROUP_SIZE;
-        let group_len = (start + DELTA16_GROUP_SIZE).min(row_count) - start;
-        for_each_delta16_group_row_stripped(
-            group_len,
-            cp_len,
-            |i| rows.row_opt(start + i),
-            |_, row_opt, plen| {
-                prefix_lens.push(narrow(plen));
-                if let Some(row) = row_opt {
-                    raw_bytes += row.len();
-                    let res = if row.len() <= cp_len {
-                        &b""[..]
-                    } else {
-                        &row[cp_len + plen..]
-                    };
-                    if !res.is_empty() {
-                        nonempty_res += 1;
-                    }
-                    residuals.push(res);
-                }
-            },
-        );
-    }
-    let residual_scale = if raw_bytes > 0 && target_raw_bytes > raw_bytes {
-        (target_raw_bytes as f64) / (raw_bytes as f64)
-    } else {
-        1.0
-    };
-    StridedDelta16Sample {
-        prefix_lens,
-        residuals,
-        visited_valid: narrow(valid_count),
-        visited_nonempty_residuals: narrow(nonempty_res),
-        true_visited_raw: raw_bytes as u64,
-        residual_scale,
-        is_full: target_raw_bytes <= raw_bytes,
-    }
-}
-
-/// Mutable accumulator for strided `Delta16` estimation across sampled 16-row groups.
+/// Mutable accumulator for full or strided `Delta16` estimation across 16-row groups.
 struct Delta16SampleAccum<'a> {
     prefix_lens: Vec<u32>,
     residuals: Vec<&'a [u8]>,
@@ -1174,6 +918,7 @@ impl<'a> Delta16SampleAccum<'a> {
         start: usize,
         cp_len: usize,
         max_group_bytes: usize,
+        full_block: bool,
     ) {
         let group_len = (start + DELTA16_GROUP_SIZE).min(rows.len()) - start;
         let mut group_raw = 0usize;
@@ -1230,7 +975,7 @@ impl<'a> Delta16SampleAccum<'a> {
                 );
                 self.sampled_res_bytes += added as u64;
                 group_sampled_raw += added;
-            } else if self.residuals.len() < ESTIMATE_EMPTY_ROWS_CAP {
+            } else if full_block || self.residuals.len() < ESTIMATE_EMPTY_ROWS_CAP {
                 self.residuals.push(res);
             }
             group_sampled_raw += plen.min(slice_cap);
@@ -1255,7 +1000,7 @@ impl<'a> Delta16SampleAccum<'a> {
         }
         let true_raw = u64_to_usize(self.true_visited_raw);
         let untiled = self.sampled_res_bytes == self.true_res_bytes;
-        let is_full = visited_all && true_raw == target_raw_bytes && untiled;
+        let is_full = visited_all && untiled && target_raw_bytes <= true_raw;
         let group_scale = if is_full || true_raw == 0 {
             1.0
         } else {
@@ -1303,19 +1048,19 @@ fn collect_strided_delta16_sample<'a, R: RowSource<'a>>(
         };
     }
     if source_raw_bytes <= budget && row_count <= budget {
-        return collect_delta16_sample_full(rows, valid_count, target_raw_bytes, cp_len);
+        let mut acc = Delta16SampleAccum::new(row_count);
+        for g in 0..total_groups {
+            acc.ingest_group(rows, g * DELTA16_GROUP_SIZE, cp_len, usize::MAX, true);
+        }
+        return acc.finish(true, target_raw_bytes, usize::MAX);
     }
 
-    let target_budget = budget;
-    let raw_cap = target_budget * 4;
-    let max_group_bytes =
-        (target_budget / 8).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX * DELTA16_GROUP_SIZE);
+    let raw_cap = budget * 4;
+    let max_group_bytes = (budget / 8).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX * DELTA16_GROUP_SIZE);
     let avg_group_bytes = source_raw_bytes
         .div_ceil(total_groups)
         .clamp(1, max_group_bytes);
-    let target_groups = target_budget
-        .div_ceil(avg_group_bytes)
-        .clamp(1, total_groups);
+    let target_groups = budget.div_ceil(avg_group_bytes).clamp(1, total_groups);
     let bitmap = rows.validity_bitmap();
     let cap = (target_groups * DELTA16_GROUP_SIZE).min(32_768) + DELTA16_GROUP_SIZE;
     let empty_groups_cap = (ESTIMATE_EMPTY_VISIT_CAP / DELTA16_GROUP_SIZE) as u64;
@@ -1331,13 +1076,13 @@ fn collect_strided_delta16_sample<'a, R: RowSource<'a>>(
                 return false;
             }
         }
-        acc.ingest_group(rows, g * DELTA16_GROUP_SIZE, cp_len, max_group_bytes);
-        u64_to_usize(acc.sampled_res_bytes) >= target_budget
+        acc.ingest_group(rows, g * DELTA16_GROUP_SIZE, cp_len, max_group_bytes, false);
+        u64_to_usize(acc.sampled_res_bytes) >= budget
             || u64_to_usize(acc.sampled_effective_raw) >= raw_cap
             || acc.empty_groups_visited >= empty_groups_cap
     });
 
-    acc.finish(visited_all, target_raw_bytes, target_budget)
+    acc.finish(visited_all, target_raw_bytes, budget)
 }
 
 #[cfg(test)]

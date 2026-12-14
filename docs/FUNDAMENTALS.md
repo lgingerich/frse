@@ -8,94 +8,81 @@ This guide explains **how FRSE (*Framed Residual String Encoding*) works from fi
 
 ## 1. The Core Idea: `AnchorMode × ResidualMode`
 
-Every [`FrseBlock`](../crates/frse/src/block/mod.rs) compresses a column of arbitrary byte strings (with optional SQL `NULL`s) by factoring the problem into **two orthogonal, block-uniform stages**:
+Every [`FrsePage`](../crates/frse/src/block/page/mod.rs) compresses a column of arbitrary byte strings (with optional SQL `NULL`s) by factoring the problem into **two orthogonal, block-uniform stages**:
 
-1. **Stage 1 — 1-Hop Anchor Frame (`AnchorMode`):** Removes *cross-row* redundancy (duplicate whole rows, shared sorted prefixes, or shared global prefixes) while guaranteeing **at most 1 lookup hop** to reconstruct any row.
-2. **Stage 2 — Uniform Block Residual Codec (`ResidualMode`):** Removes *within-row* redundancy from whatever bytes remain after Stage 1 (the *residuals*), using **one uniform codec for the entire block**.
+1. **Stage 1 — Anchor & Prefix Framing (`AnchorMode` + prefix flags):** Removes *cross-row* redundancy (duplicate whole rows via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, page-wide `const_prefix`, or multi-bucket `RadixMultiPrefix`) while keeping random access `O(1)` or bounded to a 16-row restart group.
+2. **Stage 2 — Uniform Block Residual Codec (`ResidualMode`):** Removes *within-row* redundancy from whatever bytes remain after Stage 1 (the *residuals*), using **one uniform codec for the entire page**.
 
 ```mermaid
 flowchart LR
-    Rows["Input String Rows<br/>rows[0..N] + optional NULL bitmap"] --> Sample["Contiguous 32-Row Chunk Sample<br/>(&le; 512 rows, 8-row aligned)"]
+    Rows["Input String Rows<br/>rows[0..N] + optional NULL bitmap"] --> Sample["Stratified 64-Row Chunk Sample<br/>(&le; 128 KiB, bitmap-guided on sparse NULLs)"]
     Sample --> S1
 
-    subgraph S1["Stage 1: 1-Hop Anchor Frame (AnchorMode, 2 bits)"]
+    subgraph S1["Stage 1: Anchor & Prefix Framing (AnchorMode, 2 bits)"]
         direction TB
-        WD["0: WholeDictionary<br/>Sorted table + 64-row MiniBlockIds"]
-        S8["1: Stride8Prefix<br/>Anchor every 8th row + per-row prefix_len"]
-        PD["2: PrefixDictionary<br/>Up to 255 global prefixes + 1B anchor ID"]
-        DR["3: Direct<br/>Identity frame (zero framing overhead)"]
+        DR["0: Direct<br/>Identity frame (+ optional const_prefix / RadixMultiPrefix)"]
+        D16["1: Delta16<br/>16-row restart-group prefix_lens (+ optional const_prefix)"]
+        WD["2: WholeDictionary<br/>Recursive sorted-unique DICT_PAGE + 64-row MiniBlockIds"]
     end
 
     WD -->|"0 residual bytes"| E0["0: Empty (0 bits/char)"]
 
-    S8 -->|"Residuals<br/>row[plen..]"| S2
-    PD -->|"Residuals<br/>row[anchor.len..]"| S2
-    DR -->|"Full rows"| S2
+    DR -->|"Full rows or<br/>post-prefix tails"| S2
+    D16 -->|"Suffixes<br/>row[cp+plen..]"| S2
 
     subgraph S2["Stage 2: Uniform Residual Codec (ResidualMode, 3 bits)"]
         direction TB
         SK["1: SkeletonNibble16 (&lt; 4 b/c)<br/>Fixed delimiters + 4-bit variable alphabet"]
         N16["2: Nibble16 (4 b/c = 2.0x)<br/>4-bit packed |&Sigma;| &le; 16 alphabet"]
         R64["3: Radix64 (6 b/c = 1.33x)<br/>6-bit packed |&Sigma;| &le; 64 alphabet"]
-        SYM["4: Symbol (variable b/c)<br/>Zero-escape U8 / U12 16B phrase table"]
+        SYM["4: Symbol (variable b/c)<br/>Zero-escape U8 / U12 16B phrases + Token-0 LongPrefix"]
         RAW["5: Raw (8 b/c)<br/>Uncompressed literal fallback"]
     end
 
-    SK -.->|"Optional bit 7"| PFOR["PFOR RadixExceptions<br/>Sorted (row_id, raw_residual) sidecar"]
-    N16 -.->|"Optional bit 7"| PFOR
-    R64 -.->|"Optional bit 7"| PFOR
+    SK -.->|"FLAG_HAS_EXCEPTIONS"| PFOR["PFOR RadixExceptions<br/>Sorted (row_id, raw_residual) sidecar"]
+    N16 -.->|"FLAG_HAS_EXCEPTIONS"| PFOR
+    R64 -.->|"FLAG_HAS_EXCEPTIONS"| PFOR
 
-    E0 --> Wire["FRSE v1 Wire Format<br/>11B Header + Optional NULLs + Anchors + Residuals + Optional CRC32C"]
+    E0 --> Wire["FRSE v1 Wire Format<br/>16 + 4*k Header/Dir + Sections + Optional CRC32C"]
     S2 --> Wire
 ```
 
 ### Why This Design Works So Well
 
-- **Block uniformity eliminates inner-loop branches:** Because every row in a block uses the same Stage 1 frame and the same Stage 2 codec, SIMD decode loops run straight-line vector instructions with zero per-row mode dispatch.
-- **Strict `O(1)` random access (`<= 1` hop):** Unlike delta chains (where row `i` depends on row `i-1`) or whole-block LZ/Zstd wrappers (where reading row `i` forces decompressing rows `0..i`), any row in FRSE is reconstructed by at most one anchor lookup plus decoding that single row's residual.
-- **100% safe, portable SIMD:** The entire `frse` and `frse-arrow` library enforces `#![deny(unsafe_code)]` and uses `fearless_simd` for portable vectorization across architectures.
-- **Contiguous chunk sampling + holdout MDL:** Before choosing modes, the encoder collects up to 512 rows as `<= 16` contiguous 32-row chunks (each containing 4 aligned 8-row `Stride8` groups). Contiguous chunks observe both local prefix correlation and constant/sparse mini-blocks faithfully, feeding Chao2 cardinality extrapolation, prefix mining, radix discovery, and a holdout split-sample MDL wire-byte tournament in a single pass.
+- **Block uniformity eliminates inner-loop branches:** Because every row in a page uses the same Stage 1 frame and the same Stage 2 codec, SIMD decode loops run straight-line vector instructions with zero per-row mode dispatch.
+- **Fast `O(1)` / bounded-group random access:** `Direct` and `WholeDictionary` (with flat `DICT_PAGE`) resolve any row in `O(1)`, and `Delta16` reconstructs any row within its 16-row restart group in `O(|row_r|)` via backward-skip reconstruction without decoding unrelated bytes.
+- **100% safe, portable SIMD:** The entire `frse` library enforces `#![deny(unsafe_code)]` and uses `fearless_simd` for portable vectorization across architectures.
+- **Unified stratified sampling + zero-BPE 3-tier planning:** Before choosing modes, the encoder collects one byte-budgeted (`<= 128 KiB`) stratified 64-row sample (`Inspect`, bitmap-guided when `valid_count * 2 < N`). That single pass feeds Chao2 cardinality extrapolation, post-`const_prefix` entropy and `Delta16` telemetry, `RadixSample` discovery, and a `< 50 µs` zero-BPE 3-tier algebraic planner—training **at most one** `SymbolTable` per framed page.
 
 ---
 
-## 2. Stage 1: 1-Hop Anchor Frame (`AnchorMode`)
+## 2. Stage 1: Anchor & Prefix Framing (`AnchorMode`)
 
-Stage 1 ([`src/block/encode/select.rs`](../crates/frse/src/block/encode/select.rs)) runs exact zero-false-negative pre-filters over the chunk sample (for blocks with `num_rows >= 16`; smaller blocks go straight to `Direct`), then holds a **holdout MDL wire-byte tournament** between `Direct` and every viable anchor candidate (`WholeDictionary`, `Stride8Prefix`, `PrefixDictionary`).
+Stage 1 ([`src/block/encode/select.rs`](../crates/frse/src/block/encode/select.rs)) runs a `< 50 µs` zero-BPE 3-tier algebraic planner over [`AnchorSample`](../crates/frse/src/block/encode/inspect.rs): **Tier 0** (`WholeDictionary`), **Tier 1** (tail-filtered prefix-aware `Radix` across `Direct`, `const_prefix`, `RadixMultiPrefix`, and `Delta16`), and **Tier 2** (`Delta16` vs `Direct` + exact wire-floor `skip_symbol`).
 
-| Tag | Mode | Best For | Pre-Filter / Selection | Per-Row Metadata | Residual Stage |
+| Tag | Mode | Best For | Selection Tier | Per-Row Metadata | Residual Stage |
 | :-: | :--- | :--- | :--- | :--- | :--- |
-| `0` | **`WholeDictionary`** | Low-cardinality enums, status codes, countries, repeated tags, high-NULL columns | Fast-path when values repeat and dictionary RAM `<= 25%` of raw bytes; otherwise enters MDL tournament when values repeat and either dictionary RAM `<= 65%` of raw or extrapolated `distinct * 2 <= num_rows` | 64-row `MiniBlockIds`: constant RLE, sparse (`base_id + exc_mask`), or `ceil(log2(distinct))`-bit packed ID | Always `Empty` |
-| `1` | **`Stride8Prefix`** | Sorted / locally clustered keys, timestamps, file paths | Viable when observed 8-row non-anchor LCP bytes exceed the estimated `prefix_lens` + anchor-offset metadata; competes in MDL tournament | `prefix_lens`: 64-element FOR `packed_u16` | Any Stage 2 mode |
-| `2` | **`PrefixDictionary`** | Unsorted URLs, ARNs, S3 URIs, namespaced identifiers | Mined on holdout-training chunks via 4-byte head pre-filter + LCP intervals (up to 255 prefix-free prefixes); competes in MDL tournament | `row_anchors`: `1B/row` (`u8` ID; `0 = ""`) | Any Stage 2 mode |
-| `3` | **`Direct`** | High-entropy IDs, UUIDs, prose, JSON, short or unprefixed strings | Baseline in the MDL tournament (and default when `num_rows < 16` or no anchor candidate passes pre-filtering) | None (0 bytes) | Any Stage 2 mode |
+| `0` | **`Direct`** | Unsorted URLs/ARNs, UUIDs, hex/Base64 tokens, prose, JSON, short or unprefixed strings | Tier 1 (`RadixFast` with optional `const_prefix` or `RadixMultiPrefix`) or Tier 2 (`Symbol` with Token-0 `LongPrefix` / `Raw`) | None (`0 B`), or `MiniBlockIds` prefix IDs under `FLAG_RADIX_MULTI_PREFIX` | Any Stage 2 mode |
+| `1` | **`Delta16`** | Sorted / locally clustered keys, URLs, timestamps, file paths, recursive `dict_page`s | Tier 1 (`Delta16 + Radix`) or Tier 2 (`Delta16 + Symbol/Raw`, beating `Direct + LongPrefix` by margin) | `[5] AUX`: 16-row restart-group `prefix_lens` (`IndexedPackedU32`) | Any Stage 2 mode |
+| `2` | **`WholeDictionary`** | Low-cardinality enums, status codes, countries, repeated tags, high-NULL columns | Tier 0: cardinality/byte/uniqueness caps + recursive `W_wd < W_framed * 0.96` | `[2] DICT_IDS`: 64-row `MiniBlockIds` (constant RLE, inline sparse, or bit-packed) | Always `Empty` |
 
 ### Details on Each Stage 1 Option
 
-#### `0: WholeDictionary` — Whole-Value Dictionary + `MiniBlockIds`
-- **How it works:** Every unique non-null string in the block is stored once in a strictly lexicographically sorted [`AnchorTable`](../crates/frse/src/block/mod.rs), and rows are represented by integer dictionary IDs. (If `WholeDictionary` exceeds its cardinality or byte budget mid-encode, the encoder cleanly falls back to re-running Stage 1 selection with `WholeDictionary` excluded.)
-- **64-row `MiniBlockIds` ([`src/codecs/mini_block.rs`](../crates/frse/src/codecs/mini_block.rs)):** Row IDs are grouped into 64-row mini-blocks. Each group is stored as one of three kinds:
+#### `0: Direct` — Identity Frame (+ Optional `const_prefix` or `RadixMultiPrefix`)
+- **How it works:** Passes rows straight into Stage 2 with zero per-row prefix metadata, optionally stripping a verified page-wide `[3] CONST_PREFIX` (`FLAG_HAS_CONST_PREFIX`, with `FLAG_CONST_PREFIX_ALLOWS_EMPTY` when valid-empty/NULL rows coexist) or pairing with `FLAG_RADIX_MULTI_PREFIX` (`[5] AUX` storing `2..=256` mined row-head/outlier prefixes + `MiniBlockIds` for `Radix` tails).
+- **Unsorted hot prefixes (`LongPrefix`):** When `Direct` pairs with `Symbol`, unsorted shared prefixes (`17..=272 B`, e.g. `https://api.example.com/v1/`, `arn:aws:s3:::`) are mined directly into `SymbolTable`'s Token-0 `LongPrefix` tier (`HAS_LONG_PREFIXES_FLAG = 0x80`) with zero separate anchor-ID section.
+
+#### `1: Delta16` — 16-Row Restart-Group Prefix Frame (+ Optional `const_prefix`)
+- **How it works:** Divides rows into independent 16-row groups (`DELTA16_GROUP_SIZE = 16`, 4 groups per 64-row SIMD quarter). Within each group, the first non-empty row is a standalone leader (`plen = 0`), and each subsequent valid row records `plen = lcp_len(prev_nonempty_body, cur_body)` in `[5] AUX` (`IndexedPackedU32`) while emitting only its suffix `cur_body[plen..]` to Stage 2.
+- **Bounded-group random access (`O(|row_r|)`):** To decode row `r` inside group `[g0..g0+16)`, FRSE walks backward over `prefix_lens` within those `<= 16` rows, decoding only the minimal suffix slices that actually contribute bytes to `row[r]` (never materializing discarded tails of earlier rows).
+
+#### `2: WholeDictionary` — Recursive Sorted-Unique `DICT_PAGE` + `MiniBlockIds`
+- **How it works:** Every unique non-null string in the page is deduplicated and sorted into an embedded recursive `Framed` [`FrsePage`](../crates/frse/src/block/page/mod.rs) in `[1] DICT_PAGE` (`FLAG_SORTED_UNIQUE`, nesting depth `<= 1`, no inner validity/checksum), paired with 64-row `MiniBlockIds` in `[2] DICT_IDS`. (If `WholeDictionary` exceeds its cardinality or byte budget mid-encode, the encoder cleanly falls back to Tier 1/2 with `WholeDictionary` excluded.)
+- **64-row `MiniBlockIds` ([`src/codecs/mini_block.rs`](../crates/frse/src/codecs/mini_block.rs)):** Row IDs are grouped into 64-row mini-blocks:
   - `GroupKind::Constant(id)` — all 64 rows share one ID (RLE in 1–4 bytes total),
-  - `GroupKind::Sparse { base_id, exc_mask }` — most rows share `base_id` and only the lanes set in the 64-bit `exc_mask` store bit-packed exception IDs (selected canonically only when strictly smaller than `Packed`), or
+  - `GroupKind::Sparse { base_id, exc_mask }` — most rows share `base_id` and only the lanes set in the inline 64-bit `exc_mask` store bit-packed exception IDs (selected canonically only when strictly smaller than `Packed`), or
   - `GroupKind::Packed` — bit-packed using the exact minimal `bit_width = ceil(log2(distinct))`.
-- **Self-compressing sorted anchor table:** Because anchors are strictly sorted, `WholeDictionary` can optionally apply wire-only adjacent-LCP front-coding (`EXT_ANCHOR_FRONT_CODED`) and/or `Symbol` compression (including an external `SeedDictionary`) whenever doing so strictly shrinks wire bytes. On load, the table is reconstructed flat in memory for `O(1)` lookup and `O(log D)` binary search.
-
-#### `1: Stride8Prefix` — Local Stride-8 Prefix Frame
-- **How it works:** Every 8th row (`row 0, 8, 16, ...`) is stored in full inside the `AnchorTable`. Any row `r` references its local anchor `anchor_id = r >> 3` directly by bit-shift — no anchor-ID array is needed.
-- **Per-row split:** Row `r` computes `plen = lcp_len(anchor, row).min(u16::MAX)`. The prefix `row[..plen]` is dropped, `plen` is recorded in `prefix_lens`, and the suffix `row[plen..]` becomes row `r`'s residual. (For the anchor row itself, `plen = anchor.len()` so its residual is empty unless `anchor.len() > 65535`.)
-- **Shared dictionary compression:** Both the anchors and residuals share a single `SymbolTable` when Stage 2 uses `Symbol` (or when compressing the anchor table alone beats its own dictionary overhead).
-
-#### `2: PrefixDictionary` — Global Prefix Dictionary
-- **How it works:** Designed for *unsorted* columns where adjacent rows don't share prefixes, but a few dozen global prefixes dominate (e.g., `https://api.example.com/v1/`, `arn:aws:s3:::`, `/var/log/nginx/`).
-- **Exact LCP-interval mining (`mine_frequent_prefixes` in [`src/block/encode/select.rs`](../crates/frse/src/block/encode/select.rs)):**
-  1. **Zero-false-negative 4-byte head pre-filter:** Hashes the first 4 bytes of sampled rows into a small stack table; if no 4-byte bucket reaches the minimum support threshold, mining aborts in `O(m)` without sorting or allocating.
-  2. **Monotone stack over sorted sample:** Sorts the mining slice and scans adjacent LCPs to enumerate maximal frequent prefix intervals.
-  3. **Prefix-free greedy selection:** Picks up to **255** prefix-free strings (none is a prefix of another) and sorts them lexicographically. At encode time (`encode_prefix_dictionary` in [`src/block/encode/anchor.rs`](../crates/frse/src/block/encode/anchor.rs)), a 256-slot first-byte bucket table maps each row's leading byte directly to a tiny subrange of candidate prefixes.
-- **Zero-sentinel indexing:** Anchor `0` is *always* the empty string `""`. Each row stores just 1 byte (`row_anchors[r] in 0..=255`). Because a row always matches the *entire* chosen prefix (never a partial slice of it), `PrefixDictionary` needs **no `prefix_lens` array**.
-
-#### `3: Direct` — Identity Frame
-- **How it works:** Does not split rows at all (`prefix = None`). Every full row passes straight into Stage 2 with zero anchor table and zero per-row prefix metadata.
-
-> **Unified Runtime Abstraction:** Both `Stride8Prefix` and `PrefixDictionary` compile down to a single [`PrefixFrame`](../crates/frse/src/block/mod.rs) (`AnchorTable` + `PrefixIndex::{Stride8, Dictionary}`), so bulk SIMD decoding, `O(1)` random access, and compressed-domain queries all share one code path.
+- **Recursive dictionary compression:** Small or incompressible dictionaries (`< 512 B` or failing `anchor_compact_margin_percent()`) stay zero-copy flat `Direct + Raw` (enabling zero-copy `WholeDictView::flat_bytes_range()` and `O(log D)` binary search). Larger structured dictionaries recursively reuse the full `Framed` codec (`const_prefix`, `Delta16`, `Radix`, `Symbol` + `LongPrefix`) with zero duplicate anchor-codec code.
 
 ---
 
@@ -167,7 +154,7 @@ FRSE's general-purpose compressor ([`src/codecs/symbol/`](../crates/frse/src/cod
    - **`SymbolWidth::U8`** (`<= 256` symbols, `1 byte/token`): `table16` is `256 × 16B = 4 KB` (fits comfortably inside L1 data cache).
    - **`SymbolWidth::U12`** (`<= 4096` symbols, `1.5 bytes/token`): `table16` is `4096 × 16B = 64 KB` (L2-resident), packing 2 tokens into 3 bytes **continuously across row boundaries** with zero per-row alignment padding (`offsets` stores *token* indices, not byte offsets).
    - `U8` is preferred (and `U12` is skipped entirely when `config.symbols_max() <= 256`) unless `U12` strictly beats `U8`'s estimated total wire bytes (dictionary + payload) by the gating margin.
-5. **Optional Cross-Page `SeedDictionary`:** For many small pages (e.g., 64 KB Parquet pages), a single column-level `SeedDictionary` can be pretrained once and passed via `EncodeOptions::with_seed`. `U12` seeds include universal 256-byte coverage so unseen bytes on later pages never force fallback. On the wire, a seeded block writes only a **16-byte SipHash-2-4-128 fingerprint** instead of an inline dictionary.
+5. **Token-0 `LongPrefix` Tier (`17..=272 B`):** On `Direct` pages with prefix framing enabled, [`src/codecs/symbol/train/long_prefix.rs`](../crates/frse/src/codecs/symbol/train/long_prefix.rs) mines frequent unsorted row-head prefixes via a 4-byte prefilter + sorted LCP monotone stack, strips them before body BPE runs, and validation-prunes them after BPE against actual body-token costs. Surviving prefixes occupy codes `body_count..symbol_count` and are valid only as Token 0 of a row, giving `Direct + Symbol` strong unsorted-URL/ARN compression with zero separate anchor-ID section.
 
 #### `5: Raw` — Uncompressed Fallback
 Stores literal residual bytes verbatim with zero compression overhead whenever no other mode strictly reduces wire size.
@@ -183,16 +170,15 @@ Real-world structured columns are rarely 100% clean — a UUID column has occasi
 
 | Stage 1 \ Stage 2 | `Empty` | `SkeletonNibble16` | `Nibble16` | `Radix64` | `Symbol (U8/U12)` | `Raw` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`WholeDictionary`** | Always | — | — | — | *(optional on anchors)* | — |
-| **`Stride8Prefix`** | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (shared table) | Allowed |
-| **`PrefixDictionary`** | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (shared table) | Allowed |
-| **`Direct`** | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed | Allowed |
+| **`Direct`** *(+ optional `const_prefix` or `RadixMultiPrefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+ `LongPrefix`) | Allowed |
+| **`Delta16`** *(+ optional `const_prefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed | Allowed |
+| **`WholeDictionary`** | Always | — | — | — | *(recursive `DICT_PAGE`)* | — |
 
 ---
 
 ## 4. Visual Examples: Strings Going Through the Encoding Pipeline
 
-### Example A: Unsorted URLs → `PrefixDictionary` + `Symbol (U8)`
+### Example A: Unsorted URLs → `Direct` + `Symbol (U8 + Token-0 LongPrefix)`
 
 Suppose a block contains unsorted API/CDN URLs (illustrative slice of a larger block):
 
@@ -203,47 +189,47 @@ Row 2: "https://api.example.com/v1/orders/99"   (36 B)
 Row 3: "http://localhost/health"                (23 B)
 ```
 
-#### Step 1 — Stage 1 (`PrefixDictionary`): Mine Prefix-Free Anchors & Split Rows
+#### Step 1 — Stage 1 (`Direct`) + `LongPrefix` Mining
 
-Adjacent rows don't share long prefixes (Row 0 vs Row 1 diverges at char 8), so `Stride8Prefix` is outscored. `PrefixDictionary` sorts the mining sample, mines LCP intervals, and builds a prefix-free anchor table with **`anchor 0 = ""`**:
+Adjacent rows diverge early (so `Delta16` does not win), and there is no single page-wide `const_prefix` covering all four rows (`https://` vs `http://`). Tier 2 selects `Direct`, and `SymbolTable::train` mines frequent `17..=272 B` row-head prefixes before running body BPE:
 
 ```text
-AnchorTable (sorted, prefix-free):
-  ID 0: ""                             (0 B — always empty, no sentinel needed)
-  ID 1: "https://api.example.com/v1/"  (27 B)
-  ID 2: "https://cdn.example.com/"     (24 B)
+Mined Token-0 LongPrefix Tier (codes body_count..symbol_count):
+  LP 0: "https://api.example.com/v1/"  (27 B)
+  LP 1: "https://cdn.example.com/"     (24 B)
 
-Per-Row Split (first-byte bucket + binary search over sorted anchors):
-  Row 0 ──► anchor_id = 1 ──► residual = "users/42"                (8 B)
-  Row 1 ──► anchor_id = 2 ──► residual = "img/logo.png"            (12 B)
-  Row 2 ──► anchor_id = 1 ──► residual = "orders/99"               (9 B)
-  Row 3 ──► anchor_id = 0 ──► residual = "http://localhost/health" (23 B)
+Stripped Remainders Fed to Body BPE:
+  Row 0 ──► [LP 0] + "users/42"                 (8 B)
+  Row 1 ──► [LP 1] + "img/logo.png"             (12 B)
+  Row 2 ──► [LP 0] + "orders/99"                (9 B)
+  Row 3 ──►          "http://localhost/health"  (23 B — no LP match)
 ```
 
-Notice what we store for Stage 1: just `row_anchors = [1, 2, 1, 0]` (**1 byte per row** — no `prefix_lens` array).
+#### Step 2 — Stage 2 (`Symbol U8`): Train Body Phrase Table & Tokenize
 
-#### Step 2 — Stage 2 (`Symbol U8`): Train Shared Phrase Table & Tokenize
-
-Stage 2 trains one `SymbolTable` over *both* the residuals and the anchor strings (so the same table compresses the `AnchorTable` on the wire too):
+Body BPE trains `1..=16 B` phrases on the stripped remainders (then validation-prunes `LongPrefix` entries against actual body-token costs):
 
 ```text
 Trained SymbolTable (U8, illustrative subset — every present single byte also has a code):
-  0x00: "users/"    0x01: "orders/"   0x02: "https://"
-  0x03: ".example.com/"  0x04: ".png" 0x05: "http://localhost"
-  0x06: "42"        0x07: "99"        0x08: "img/"  ... (+ all single bytes)
+  Body codes (0..body_count):
+    0x00: "users/"    0x01: "orders/"   0x02: ".png"
+    0x03: "http://localhost"  0x04: "42"  0x05: "99"  0x06: "img/" ... (+ all single bytes)
+  Token-0 LongPrefix codes (body_count..symbol_count):
+    0xF0: "https://api.example.com/v1/"
+    0xF1: "https://cdn.example.com/"
 
-Greedy Longest-Match Encoding of Residuals:
-  Row 0: "users/42"                ──► [0x00, 0x06]             (2 B, was 8 B)
-  Row 1: "img/logo.png"            ──► [0x08, 'l','o','g','o', 0x04] (6 B, was 12 B)
-  Row 2: "orders/99"               ──► [0x01, 0x07]             (2 B, was 9 B)
-  Row 3: "http://localhost/health" ──► [0x05, '/', 'h', ...]    (8 B, was 23 B)
+Greedy Longest-Match Encoding (Token 0 checks LongPrefix first, then body phrases):
+  Row 0 ──► [0xF0, 0x00, 0x04]                    (3 B, was 35 B)
+  Row 1 ──► [0xF1, 0x06, 'l','o','g','o', 0x02]   (7 B, was 36 B)
+  Row 2 ──► [0xF0, 0x01, 0x05]                    (3 B, was 36 B)
+  Row 3 ──► [0x03, '/', 'h', ...]                 (8 B, was 23 B)
 
 Continuous Token Stream & Offsets:
-  payload: [0x00, 0x06 | 0x08, ..., 0x04 | 0x01, 0x07 | 0x05, ...]
-  offsets: [0, 2, 8, 10, 18]   (stored on wire as FOR-packed counts: [2, 6, 2, 8])
+  payload: [0xF0, 0x00, 0x04 | 0xF1, 0x06, ..., 0x02 | 0xF0, 0x01, 0x05 | 0x03, ...]
+  offsets: [0, 3, 10, 13, 21]   (stored on wire via IndexedPackedU32 counts: [3, 7, 3, 8])
 ```
 
-And on the wire, `AnchorTable` (`"https://api.example.com/v1/https://cdn.example.com/"`) is **also** `Symbol`-encoded with the exact same `SymbolTable` (`flags` bit 2 `anchor_compressed = 1`).
+No separate anchor table or per-row anchor-ID array is needed: every matched row pays a single token-0 code for its full `17..=272 B` prefix.
 
 ---
 
@@ -298,34 +284,30 @@ Every valid 36-byte UUID shrinks to **16 bytes** (`2.25x`), while `"N/A"` costs 
 
 ---
 
-### Example C: Sorted Keys → `Stride8Prefix` + `Nibble16`
+### Example C: Sorted Keys → `Delta16` + `Nibble16`
 
 Suppose a sorted column contains timestamped hex event IDs:
 
 ```text
-Row 0: "2026-04-01T12:00:00Z/00a1f9"   (27 B)  <-- Anchor 0 (row 0 = group 0 * 8)
-Row 1: "2026-04-01T12:00:00Z/00a20b"   (27 B)
-Row 2: "2026-04-01T12:00:00Z/00a214"   (27 B)
+Row 0:  "2026-04-01T12:00:00Z/00a1f9"   (27 B)  <-- Group 0 leader (row 0 = group 0 * 16)
+Row 1:  "2026-04-01T12:00:00Z/00a20b"   (27 B)
+Row 2:  "2026-04-01T12:00:00Z/00a214"   (27 B)
 ...
-Row 8: "2026-04-01T12:00:01Z/9f0012"   (27 B)  <-- Anchor 1 (row 8 = group 1 * 8)
+Row 16: "2026-04-01T12:00:01Z/9f0012"   (27 B)  <-- Group 1 leader (row 16 = group 1 * 16)
 ```
 
-#### Step 1 — Stage 1 (`Stride8Prefix`)
-Adjacent rows share ~24 bytes of prefix, so `Stride8Prefix` wins the MDL tournament:
+#### Step 1 — Stage 1 (`Delta16` + optional `const_prefix`)
+Adjacent rows share ~24 bytes of prefix (and if every row shares `"2026-04-01T12:00:"`, `[3] CONST_PREFIX` strips that globally first). Within each 16-row restart group, `Delta16` stores `plen = lcp_len(prev_row, cur_row)` in `[5] AUX`:
 
 ```text
-AnchorTable:
-  Anchor 0 (for rows 0..7):  "2026-04-01T12:00:00Z/00a1f9"
-  Anchor 1 (for rows 8..15): "2026-04-01T12:00:01Z/9f0012"
-
-Per-Row Split (anchor_id = row_id >> 3):
-  Row 0: plen = 27 ──► residual = ""      (0 B — exact anchor!)
-  Row 1: plen = 24 ──► residual = "20b"   (3 B)
-  Row 2: plen = 24 ──► residual = "214"   (3 B)
+Per-Row Split (group leader at row % 16 == 0 has plen = 0):
+  Row 0:  plen = 0  ──► suffix = "2026-04-01T12:00:00Z/00a1f9" (27 B — group leader)
+  Row 1:  plen = 24 ──► suffix = "20b"                         (3 B)
+  Row 2:  plen = 24 ──► suffix = "214"                         (3 B)
 ```
 
 #### Step 2 — Stage 2 (`Nibble16`)
-Every residual character belongs to `0-9a-f` (`|Σ| <= 16`). `Nibble16` packs 2 hex digits per byte (`"20b"` → 2 bytes: `0x02, 0x0B`; `"214"` → 2 bytes: `0x12, 0x04`). Total residual size drops by **2.0x** on top of the prefix removal.
+Every remaining suffix character belongs to `0-9a-f` (after stripping any global `const_prefix`, or in `Radix64` across leaders + suffixes). `Nibble16` packs 2 hex digits per byte (`"20b"` → 2 bytes: `0x02, 0x0B`; `"214"` → 2 bytes: `0x12, 0x04`). Total residual size drops by **2.0x** on top of the prefix removal.
 
 ---
 
@@ -334,7 +316,7 @@ Every residual character belongs to `0-9a-f` (`|Σ| <= 16`). `Nibble16` packs 2 
 Suppose a 128-row status column has only 3 distinct values (`"ERROR"`, `"OK"`, `"PENDING"` — sorted lexicographically), with rows `0..63` all `"OK"` and rows `64..127` mixed:
 
 ```text
-AnchorTable (strictly sorted, distinct = 3, bit_width = ceil(log2(3)) = 2 bits):
+DICT_PAGE (strictly sorted, distinct = 3, bit_width = ceil(log2(3)) = 2 bits):
   ID 0: "ERROR"
   ID 1: "OK"
   ID 2: "PENDING"
@@ -382,25 +364,20 @@ Two codecs pack sub-byte-aligned units continuously in little-endian bit order:
 
 ## 5. Decoding: Why It Is Much More Than Reversing Encoding
 
-*(For the exact `FRSE` v1 80-byte binary header, section directory, canonical validation rules, and golden vectors defined in [`src/block/layout.rs`](../crates/frse/src/block/layout.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
+*(For the exact `FRSE` v1 compact `16 + 4*k`-byte binary header, bitmask section directory, canonical validation rules, and golden vectors defined in [`src/block/layout.rs`](../crates/frse/src/block/layout.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
 
 A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/block/layout.rs`](../crates/frse/src/block/layout.rs), [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **zero-copy wire opening (`FrsePage::open` / `open_trusted`)** and **materialization (`decode().all` / `range` / `indices` / `row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
 
-### A. What Happens Upfront in `FrseBlock::from_bytes()`
+### A. What Happens Upfront in `FrsePage::open()` vs `open_trusted()`
 
-Deserializing from wire bytes does more than parse fields — it **validates untrusted input in a single pass** and **precomputes SIMD-friendly runtime tables**:
+Opening a page from wire bytes never copies payload sections:
 
-1. **Eager Anchor Materialization + `+64B` Tail Padding:** If `anchor_compressed` or `EXT_ANCHOR_FRONT_CODED` is set, the anchor table is validated and reconstructed once into flat `anchors.data` with `+64B` trailing zero bytes. That guarantees `decode_row` never has to decompress an anchor table per lookup, and SIMD loads (`u8x16`/`u8x32`) can safely over-read past short anchors. Uncompressed anchors keep no duplicate wire buffer; `WholeDictionary` anchor hashes and zone-map `(min, max)` bounds are computed lazily via `OnceLock`.
-2. **Reconstructing Omitted Offset Tables (Without Redundant RAM):**
-   - For `Framed` blocks, `row_out_offsets` is prefix-summed from `row_lens` (no separate `row_lens` vector is kept in RAM; `len(r) == row_out_offsets[r + 1] - row_out_offsets[r]`).
-   - `Direct + Raw` reuses `row_out_offsets` directly (`offsets: None`), and clean `SkeletonNibble16` (`exceptions.is_none()`) computes `r * packed_len` arithmetically (`offsets: None`). For `Nibble16`, dirty `SkeletonNibble16`, and `Radix64`, per-row compressed offsets are reconstructed deterministically from `row_out_offsets`, prefix lengths, and `RadixExceptions` (saving wire space while giving `O(1)` random access).
-   - For `WholeDictionary`, `from_bytes` computes `group_out_offsets` (1 `u32` per 64-row group, *not* per row) so memory stays strictly **`O(wire_bytes)`** even if an attacker crafts a tiny wire block with millions of constant-run rows.
-3. **Power-of-2 Padded `table16` Decode Tables:** `SymbolTable` expands variable-length phrases into fixed-stride arrays:
-   - `table16: Vec<[u8; 16]>` of length `256` (`U8`) or `4096` (`U12`)
-   - `lens_pad: Vec<u8>` of length `256` (`U8`) or `4096` (`U12`)
-   - Payload buffers are padded with trailing zeros.
-   Because the table length matches the full bit-width of the code (`u8` → `256`, 12-bit mask `0xFFF` → `4096`), Rust/LLVM statically proves every table lookup is in bounds without emitting bounds checks.
-4. **Hardened Single-Pass Canonical Validation:** Before allocating, `WireReader` checks buffer bounds, `DecodeOptions` limits, and integer overflows. Every FOR group's minimal bit width, symbol code, decoded length, mini-block ID, radix digit, padding bit, and `WholeDictionary` strict-sortedness invariant is verified inline during reading, guaranteeing canonical wire length by construction. For trusted pages, [`FrsePage::open_trusted`](../crates/frse/src/block/page/mod.rs) opens the borrowed wire slice in `O(1)` with zero allocation.
+1. **Zero-Copy `ValidatedLayout` (`O(1)` in `open_trusted`):** Parses the `16 + 4*k`-byte header and bitmask section directory into a `Copy` `ValidatedLayout` pointing directly into the borrowed wire slice (zero heap allocation, suitable for `mmap` and `Arc<[u8]>` page caches).
+2. **Hardened Single-Pass Canonical Validation (`FrsePage::open`):** On untrusted wire bytes, [`src/block/page/validate.rs`](../crates/frse/src/block/page/validate.rs) verifies `DecodeOptions` ceilings, section bounds, nesting depth `<= 1` on `WholeDictionary`'s embedded `DICT_PAGE`, `FLAG_SORTED_UNIQUE` strict lexicographic ordering, every `IndexedPackedU32` group's minimal bit width, every symbol code (enforcing Token-0-only `LongPrefix` placement), decoded lengths, `MiniBlockIds`, radix digits/padding bits, and optional CRC32C—keeping validation memory strictly `O(wire_bytes)`.
+3. **Directory-Indexed `O(1)` Offsets (`IndexedPackedU32` & Group Offsets):**
+   - `[4] ROW_LENS` and `[5] AUX` (`Delta16` `prefix_lens`) use zero-copy `IndexedPackedU32<'a>` views with per-64-row cumulative group sums, giving `O(1)` `byte_len(row_id)` and `O(1)` group jumps without materializing an `O(N)` offset array on open.
+   - `Radix` (`Nibble16`, `SkeletonNibble16`, `Radix64`) and `const_prefix + Raw` with empty/NULL rows store a compact `u32` per-64-row `group_offsets` directory at the start of `[7] RESIDUALS` so random access and 4-quarter SIMD splits jump straight to any 64-row group in `O(1)`.
+4. **Power-of-2 Padded `table16` Decode Tables:** When materializing or filtering a `Symbol` page, `SymbolTable` expands body phrases into fixed-stride arrays (`table16: Vec<[u8; 16]>` and `lens_pad: Vec<u8>` of power-of-two capacity `256` for `U8`, `512`/`1024`/`2048`/`4096` for `U12`) so Rust/LLVM statically elides per-token bounds checks via `& (N - 1)`.
 
 ---
 
@@ -424,7 +401,7 @@ Output buffer `out`:
           (4x memory-level parallelism, zero data hazards between quarters)
 ```
 
-This 4-quarter pattern runs across **all** major decode paths: `WholeDictionary`, `Direct + Symbol (U8/U12)`, `Direct + Nibble16 / SkeletonNibble16 / Radix64`, and `PrefixFrame + Symbol (U8/U12)`.
+This 4-quarter pattern runs across **all** major decode paths: `WholeDictionary`, `Direct + Symbol (U8/U12)`, `Direct + Nibble16 / SkeletonNibble16 / Radix64`, and `Delta16` (where each 64-row group splits cleanly into 4 independent 16-row restart groups).
 
 #### 2. Overlapping Fixed-Width SIMD Over-Stores ("Store 16, Advance by `len`")
 When decoding a `Symbol` token of length 1..16 (or copying a `WholeDictionary` anchor or prefix), branching on length or calling variable-size `memcpy` is slow. Instead, `out` is allocated with `+64B` (`DECODE_BUFFER_PADDING`) tail padding and every token executes a **single unconditional 16-byte SIMD store**:
@@ -441,7 +418,7 @@ Suppose token 0 = "http" (len = 4), token 1 = "s://" (len = 4):
           pos += 4 ─────────────────▲
 ```
 
-The same trick applies to `WholeDictionary` (`copy_anchor_simd16` / `simd32` / `simd64` selected once per 64-row group based on `anchors.max_len`) and `PrefixFrame` (`copy_prefix_simd` writes 32 or 64 bytes in 1–2 `u8x32` stores).
+The same trick applies to `WholeDictionary` (`copy_anchor_simd16` / `simd32` / `simd64` selected once per 64-row group based on `max_len`) and `const_prefix` / `RadixMultiPrefix` copies.
 
 #### 3. Batched Safe Output Windows (Zero Bounds Checks Without `unsafe`)
 In safe Rust, indexing `dst[p..p + 16]` inside an inner loop normally emits a bounds check on every token. FRSE eliminates those checks cleanly:
@@ -478,15 +455,16 @@ Instead of unpacking nibbles or 6-bit fields character-by-character, all three r
 
 ---
 
-### C. Strict `O(1)` Random Access & Vectorized Late Materialization
+### C. Fast `O(1)` / Bounded-Group Random Access & Vectorized Late Materialization
 
 Random access takes a specialized low-latency path rather than reusing the bulk 4-quarter machinery:
 
-1. **`WholeDictionary`:** 1 branchless `MiniBlockIds::get(row_id)` lookup (`g = row_id >> 6`; constant, sparse `popcount`, or single `u64` shift-and-mask) + 1 padded copy from `anchors.data`.
-2. **`Direct + Symbol` ultra-fast path:** Reads `[offsets[row_id]..offsets[row_id + 1]]` and runs `symbol_table.decode_ra_tokens` directly into `dst`.
-3. **`PrefixFrame + Residual`:** Copies the prefix in 1 hop (`anchor_id = row_id >> 3` or `row_anchors[row_id]`), then decodes only row `row_id`'s residual into `&mut dst[plen..]`.
-4. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
-5. **Vectorized range & take (`range`, `indices`, `mask` in [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and prefix cursors once across a batch or selection vector for Arrow/columnar late materialization.
+1. **`WholeDictionary`:** 1 branchless `MiniBlockIdsView::get(row_id)` lookup (`g = row_id >> 6`; constant, inline-sparse `popcount`, or single `u64` shift-and-mask) + 1 lookup into the embedded `DICT_PAGE` (`O(1)` zero-copy slice when flat).
+2. **`Direct + Symbol` ultra-fast path:** Reads `[tok_start..tok_end]` from the `IndexedPackedU32` token-offset directory and runs `symbol_table.decode_ra_tokens` directly into `dst` (handling optional `const_prefix` or Token-0 `LongPrefix`).
+3. **`Delta16` backward-skip reconstruction (`O(|row_r|)`):** Within row `r`'s 16-row restart group, walks `prefix_lens` backward to find the minimal suffix segments contributing bytes to `row[r]` and decodes only those segments straight into their target spans in `dst`.
+4. **`RadixMultiPrefix + Radix`:** Looks up `prefix_id = MiniBlockIdsView::get(row_id)` in `O(1)`, copies `prefixes[prefix_id]`, and decodes row `row_id`'s radix tail directly into `&mut dst[plen..]`.
+5. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
+6. **Vectorized range & take (`range`, `indices`, `mask` in [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.
 
 ---
 

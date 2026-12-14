@@ -135,8 +135,8 @@ row[i]  =  Stage 1: AnchorPrefix(i)  ||  Stage 2: Residual(i)
            cross-row redundancy          within-row redundancy
 ```
 
-- **Stage 1 (`AnchorMode`) — Cross-row structure:** Factors out what rows share with *other* rows (repeated whole values, sorted run prefixes, or unsorted frequent prefixes), using at most **1 lookup hop** so random access stays `O(1)`.
-- **Stage 2 (`ResidualMode`) — Within-row structure:** Packs whatever bytes remain in each row using one of **3 codec families**: bounded-alphabet SIMD bit-packing (**Radix**), learned zero-escape phrase compression (**Symbol**), or uncompressed (**Raw** / **Empty**).
+- **Stage 1 (`AnchorMode`) — Cross-row structure:** Factors out what rows share with *other* rows (repeated whole values via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, global `const_prefix`, or `RadixMultiPrefix`), keeping random access `O(1)` or bounded to a 16-row restart group.
+- **Stage 2 (`ResidualMode`) — Within-row structure:** Packs whatever bytes remain in each row using one of **3 codec families**: bounded-alphabet SIMD bit-packing (**Radix**), learned zero-escape phrase compression (**Symbol**, with an optional Token-0 `LongPrefix` tier for `17..=272 B` hot prefixes), or uncompressed (**Raw** / **Empty**).
 
 ### Worked examples
 
@@ -145,8 +145,8 @@ column / rows                                 Stage 1 (AnchorMode)              
 ────────────────────────────────────────────  ────────────────────────────────────  ──────────────────────────────────────
 country: "US", "DE", "US", "CA"          ──▶  WholeDictionary: ["CA","DE","US"]     Empty (rows are compact integer IDs)
 
-urls:    https://shop.example.com/cart   ──▶  PrefixDictionary (or Stride8Prefix)   Symbol (learned phrase codes on
-         https://shop.example.com/pay         shared: "https://shop.example.com/"   "cart", "pay", "products/4410")
+urls:    https://shop.example.com/cart   ──▶  Direct + const_prefix (or Delta16)    Symbol (learned phrase codes + Token-0
+         https://shop.example.com/pay         shared: "https://shop.example.com/"   LongPrefix on "cart", "pay", ...)
 
 uuid:    3f2a9c1e-7b4d-4e21-9a0c-5d8e... ──▶  Direct (no shared prefix)             SkeletonNibble16 (fixed '-' + 4b/hex)
 
@@ -155,24 +155,23 @@ wallet:  5eykt4UsFv8P8NJdTREpY1vzqKqZKv  ──▶  Direct (no shared prefix)   
 
 ### The `AnchorMode × ResidualMode` matrix
 
-Every block takes one of two physical layouts—**`WholeDictionary`** (whole-string deduplication; Stage 2 is always `Empty`) or **`Framed`** (`Stride8Prefix`, `PrefixDictionary`, or `Direct` paired with any Stage 2 residual family):
+Every page takes one of two physical layouts—**`WholeDictionary`** (whole-string deduplication into a recursive sorted-unique `DICT_PAGE`; Stage 2 is always `Empty`) or **`Framed`** (`Direct` or `Delta16`, optionally combined with `const_prefix` or `RadixMultiPrefix`, paired with any Stage 2 residual family):
 
 | Stage 1: Anchor Frame (cross-row) | Stage 2: Residual Family (within-row) | Best for |
 |---|---|---|
-| **`WholeDictionary`** *(sorted + front-coded/Symbol-compressed entries, 64-row RLE/bitpacked/sparse IDs)* | **`Empty`** | Repeated strings (`country`, `status`, tags, foreign keys) |
-| **`Stride8Prefix`** *(every 8th row is an anchor; 1-hop sorted prefix)* | **Radix** / **Symbol** / **Raw** | Sorted keys, URLs, file paths, timestamps |
-| **`PrefixDictionary`** *(up to 255 mined hot prefixes, 1 byte/row)* | **Radix** / **Symbol** / **Raw** | Unsorted URLs, paths, ARNs, namespaces |
-| **`Direct`** *(no prefix framing)* | **Radix** (`SkeletonNibble16`, `Nibble16`, `Radix64`) | UUIDs, ISO dates, hex hashes, Base58/Base62/Base64 tokens |
-| **`Direct`** *(no prefix framing)* | **Symbol** (`U8` / `U12` zero-escape phrases) | Free text, JSON, logs, descriptions |
+| **`WholeDictionary`** *(recursive sorted-unique `DICT_PAGE`, 64-row RLE/bitpacked/sparse `MiniBlockIds`)* | **`Empty`** | Repeated strings (`country`, `status`, tags, foreign keys) |
+| **`Delta16`** *(+ optional `const_prefix`; 16-row restart groups)* | **Radix** / **Symbol** / **Raw** | Sorted keys, URLs, file paths, timestamps |
+| **`Direct`** *(+ optional `const_prefix` or `RadixMultiPrefix`)* | **Radix** (`SkeletonNibble16`, `Nibble16`, `Radix64`) | UUIDs, ISO dates, hex hashes, multi-prefix IDs, Base58/Base62/Base64 tokens |
+| **`Direct`** *(+ optional `const_prefix`)* | **Symbol** (`U8` / `U12` phrases + Token-0 `LongPrefix`) | Unsorted URLs, ARNs, free text, JSON, logs, descriptions |
 | **`Direct`** *(no prefix framing)* | **Raw** | Incompressible binary / arbitrary high-entropy UTF-8 |
 
 > [!TIP]
-> **Don't confuse the three "dictionaries":**
-> - **`WholeDictionary`** (Stage 1) deduplicates *entire repeated strings* (like Parquet `RLE_DICTIONARY`).
-> - **`PrefixDictionary`** (Stage 1) stores *shared leading prefixes* across unsorted rows (`https://.../`).
-> - **`Symbol`** (Stage 2) is a *substring phrase table* (like FSST / OnPair) that compresses individual rows byte-by-byte.
+> **Disambiguating the prefix & dictionary mechanisms:**
+> - **`WholeDictionary`** (Stage 1) deduplicates *entire repeated strings* into a recursive `DICT_PAGE` (like Parquet `RLE_DICTIONARY`).
+> - **`const_prefix` / `Delta16` / `RadixMultiPrefix`** (Stage 1) strip *page-wide*, *local adjacent (16-row)*, or *multi-bucket radix* prefixes.
+> - **`Symbol` + `LongPrefix`** (Stage 2) is a *substring phrase table* (`1..=16 B` body phrases plus `17..=272 B` Token-0 hot prefixes) that compresses individual rows byte-by-byte.
 
-The encoder selects both stages automatically via holdout MDL wire-byte scoring on a contiguous sample of the block. For a readable pure-Python implementation of both stages and the core algorithms, see the [Python reference](docs/python_reference) alongside [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The encoder selects both stages via a `< 50 µs` zero-BPE 3-tier algebraic planner over a stratified 64-row sample, running at most one `SymbolTable::train` per framed page. For a readable pure-Python reference of the core two-stage concepts, see the [Python reference](docs/python_reference) alongside [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Development
 

@@ -330,69 +330,26 @@ impl SymbolTable {
         Ok(())
     }
 
-    /// Validate a single row's `U8` token slice against `symbol_count` (token 0) and `body_count`
-    /// (tokens `1..`) plus `non_ascii_bits` when `CHECK_NON_ASCII` is `true`, returning the exact
-    /// decoded byte length.
     #[inline(always)]
-    pub(crate) fn validate_tokens_u8<const CHECK_NON_ASCII: bool>(
+    fn validate_token0_code<const CHECK_NON_ASCII: bool>(
         &self,
-        compressed: &[u8],
+        code: usize,
+        symbol_count: usize,
         non_ascii_bits: &[u64; 64],
     ) -> Result<u64, FrseError> {
-        let body_count = usize::from(self.body_count);
-        let symbol_count = usize::from(self.symbol_count());
-        if self.prefix_count == 0 && body_count == 256 && !CHECK_NON_ASCII {
-            let (_, lens) = self.tables_u8();
-            let mut decoded = 0u64;
-            for &code in compressed {
-                decoded += u64::from(lens[usize::from(code)]);
-            }
-            return Ok(decoded);
+        if code >= symbol_count {
+            return Err(FrseError::CorruptBlock {
+                detail: "symbol code out of dictionary bounds",
+            });
         }
-        if compressed.is_empty() {
-            return Ok(0);
+        if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
+            return Err(FrseError::CorruptBlock {
+                detail: "all_ascii flag set with non-ASCII symbol phrase",
+            });
         }
-        let mut decoded = 0u64;
-        let tail = if self.prefix_count > 0 {
-            let idx0 = usize::from(compressed[0]);
-            if idx0 >= symbol_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: "symbol code out of dictionary bounds",
-                });
-            }
-            if CHECK_NON_ASCII && (non_ascii_bits[idx0 >> 6] & (1u64 << (idx0 & 63))) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "all_ascii flag set with non-ASCII symbol phrase",
-                });
-            }
-            decoded += self.any_phrase_len(idx0) as u64;
-            &compressed[1..]
-        } else {
-            compressed
-        };
-        for &code in tail {
-            let idx = usize::from(code);
-            if idx >= body_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: if idx < symbol_count {
-                        "long prefix token is only valid as token 0 of a row"
-                    } else {
-                        "symbol code out of dictionary bounds"
-                    },
-                });
-            }
-            if CHECK_NON_ASCII && (non_ascii_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "all_ascii flag set with non-ASCII symbol phrase",
-                });
-            }
-            decoded += self.phrase_len(idx) as u64;
-        }
-        Ok(decoded)
+        Ok(self.any_phrase_len(code) as u64)
     }
 
-    /// Validate a single row's `U12` token range `tokens` in `payload` against `symbol_count`
-    /// (token 0) and `body_count` (tokens `1..`) plus `non_ascii_bits` when `CHECK_NON_ASCII` is
     #[inline(always)]
     fn validate_body_code<const CHECK_NON_ASCII: bool>(
         &self,
@@ -418,6 +375,52 @@ impl SymbolTable {
         Ok(u64::from(self.lens_pad[code]))
     }
 
+    /// Validate a single row's `U8` token slice against `symbol_count` (token 0) and `body_count`
+    /// (tokens `1..`) plus `non_ascii_bits` when `CHECK_NON_ASCII` is `true`, returning the exact
+    /// decoded byte length.
+    #[inline(always)]
+    pub(crate) fn validate_tokens_u8<const CHECK_NON_ASCII: bool>(
+        &self,
+        compressed: &[u8],
+        non_ascii_bits: &[u64; 64],
+    ) -> Result<u64, FrseError> {
+        let body_count = usize::from(self.body_count);
+        let symbol_count = usize::from(self.symbol_count());
+        if self.prefix_count == 0 && body_count == 256 && !CHECK_NON_ASCII {
+            let (_, lens) = self.tables_u8();
+            let mut decoded = 0u64;
+            for &code in compressed {
+                decoded += u64::from(lens[usize::from(code)]);
+            }
+            return Ok(decoded);
+        }
+        if compressed.is_empty() {
+            return Ok(0);
+        }
+        let mut decoded = 0u64;
+        let tail = if self.prefix_count > 0 {
+            decoded += self.validate_token0_code::<CHECK_NON_ASCII>(
+                usize::from(compressed[0]),
+                symbol_count,
+                non_ascii_bits,
+            )?;
+            &compressed[1..]
+        } else {
+            compressed
+        };
+        for &code in tail {
+            decoded += self.validate_body_code::<CHECK_NON_ASCII>(
+                usize::from(code),
+                body_count,
+                symbol_count,
+                non_ascii_bits,
+            )?;
+        }
+        Ok(decoded)
+    }
+
+    /// Validate a single row's `U12` token range `tokens` in `payload` against `symbol_count`
+    /// (token 0) and `body_count` (tokens `1..`) plus `non_ascii_bits` when `CHECK_NON_ASCII` is
     /// `true`, returning the exact decoded byte length.
     #[inline(always)]
     pub(crate) fn validate_tokens_u12<const CHECK_NON_ASCII: bool>(
@@ -438,27 +441,20 @@ impl SymbolTable {
         let mut decoded = 0u64;
         if self.prefix_count > 0 {
             let code0 = read_u12_token(payload, token_index);
-            if code0 >= symbol_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: "symbol code out of dictionary bounds",
-                });
-            }
-            if CHECK_NON_ASCII && (non_ascii_bits[code0 >> 6] & (1u64 << (code0 & 63))) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "all_ascii flag set with non-ASCII symbol phrase",
-                });
-            }
-            decoded += self.any_phrase_len(code0) as u64;
+            decoded +=
+                self.validate_token0_code::<CHECK_NON_ASCII>(code0, symbol_count, non_ascii_bits)?;
             token_index += 1;
         }
-        if token_index < token_end && (token_index & 1) != 0 {
-            let code = read_u12_token(payload, token_index);
-            decoded += self.validate_body_code::<CHECK_NON_ASCII>(
+        let body = |code| {
+            self.validate_body_code::<CHECK_NON_ASCII>(
                 code,
                 body_count,
                 symbol_count,
                 non_ascii_bits,
-            )?;
+            )
+        };
+        if token_index < token_end && (token_index & 1) != 0 {
+            decoded += body(read_u12_token(payload, token_index))?;
             token_index += 1;
         }
         let pairs = (token_end - token_index) / 2;
@@ -467,29 +463,13 @@ impl SymbolTable {
             let (triples, _) = payload[byte_start..byte_start + pairs * 3].as_chunks::<3>();
             for triple in triples {
                 let (code0, code1) = unpack_u12_pair(*triple);
-                decoded += self.validate_body_code::<CHECK_NON_ASCII>(
-                    code0,
-                    body_count,
-                    symbol_count,
-                    non_ascii_bits,
-                )?;
-                decoded += self.validate_body_code::<CHECK_NON_ASCII>(
-                    code1,
-                    body_count,
-                    symbol_count,
-                    non_ascii_bits,
-                )?;
+                decoded += body(code0)?;
+                decoded += body(code1)?;
             }
             token_index += pairs * 2;
         }
         if token_index < token_end {
-            let code = read_u12_token(payload, token_index);
-            decoded += self.validate_body_code::<CHECK_NON_ASCII>(
-                code,
-                body_count,
-                symbol_count,
-                non_ascii_bits,
-            )?;
+            decoded += body(read_u12_token(payload, token_index))?;
         }
         Ok(decoded)
     }

@@ -14,27 +14,17 @@ use crate::block::layout::{
 use crate::block::wire_cost;
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted,
-    PforSizes, Radix4Candidate, Radix64Candidate, RadixExceptions, RadixSample, SkeletonTemplate,
+    PforSizes, Radix4Candidate, Radix64Candidate, RadixExceptions, RadixSample,
     count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions_into,
     nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
     skeleton_beats_ceiling, skeleton_entropy_stats,
 };
 use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolTable};
-use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::write_indexed_packed_u32_lens;
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
-
-pub(in crate::block) fn select_symbol_table<'a, R: RowSource<'a>>(
-    residuals: &R,
-    config: &CodecConfig,
-    mine_long_prefixes: bool,
-    scratch: &mut EncodeScratch,
-) -> (Arc<SymbolTable>, SymbolEncoder) {
-    SymbolTable::train(residuals, config, mine_long_prefixes, scratch)
-}
 
 /// Exact wire-byte components of a count-only radix sizing probe (no payload allocation).
 #[derive(Clone, Copy)]
@@ -45,37 +35,67 @@ pub(super) struct RadixWireCount {
     pub(super) exception_wire_bytes: u64,
 }
 
-/// Exact algebraic byte savings for `Nibble16`: each row of length `L` packs to
-/// `ceil(L / 2) == L - floor(L / 2)`, saving `floor(L / 2)` bytes/row (`L <= 1` saves `0 B`).
-#[inline]
-fn exact_nibble16_saving<'a, R: RowSource<'a>>(rows: &R) -> usize {
-    (0..rows.len())
-        .filter_map(|i| rows.row_opt(i))
-        .map(|row| row.len() >> 1)
-        .sum()
+/// Wire budget passed to direct radix emitters (`total_bytes`, `ceiling_bytes`, and any extra
+/// prefix/aux metadata charged against `ceiling_bytes`).
+#[derive(Clone, Copy)]
+pub(in crate::block) struct RadixBudget {
+    pub(in crate::block) total_bytes: u64,
+    pub(in crate::block) ceiling_bytes: u64,
+    pub(in crate::block) extra_meta_bytes: u32,
 }
 
-/// Exact algebraic byte savings for `Radix64`: each row of length `L` packs to
-/// `ceil(6L / 8) == L - floor(L / 4)`, saving `floor(L / 4)` bytes/row (`L <= 3` saves `0 B`).
+impl RadixBudget {
+    #[inline]
+    pub(in crate::block) fn new(
+        total_bytes: usize,
+        ceiling_bytes: usize,
+        extra_meta_bytes: usize,
+    ) -> Self {
+        Self {
+            total_bytes: total_bytes as u64,
+            ceiling_bytes: ceiling_bytes as u64,
+            extra_meta_bytes: narrow(extra_meta_bytes),
+        }
+    }
+}
+
+/// Raw residual byte volume and group-offset layout passed to Stage-2 emitters.
+#[derive(Clone, Copy)]
+pub(in crate::block) struct RawResidualSpec {
+    pub(in crate::block) total_bytes: u64,
+    pub(in crate::block) group_offsets: bool,
+}
+
+/// Pre-discovered high-entropy Radix candidate forwarded from Tier 1 into emission so hot radix
+/// pages emit in one pass without re-running sample discovery or bigram/8-gram entropy checks.
+pub(in crate::block) enum PrebuiltRadix {
+    Radix4(Radix4Candidate),
+    Radix64(Radix64Candidate),
+}
+
+/// Exact algebraic byte savings for a packed radix width: `shift = 1` for `Nibble16`
+/// (`sum(floor(L / 2))`, `L <= 1` saves `0 B`), `shift = 2` for `Radix64` (`sum(floor(L / 4))`,
+/// `L <= 3` saves `0 B`).
 #[inline]
-fn exact_radix64_saving<'a, R: RowSource<'a>>(rows: &R) -> usize {
+fn exact_radix_saving<'a, R: RowSource<'a>>(rows: &R, shift: u32) -> usize {
     (0..rows.len())
         .filter_map(|i| rows.row_opt(i))
-        .map(|row| row.len() >> 2)
+        .map(|row| row.len() >> shift)
         .sum()
 }
 
 /// Compute [`PforSizes`] for a pre-discovered [`Radix4Candidate`], enforcing the exact algebraic
-/// `Nibble16` saving floor and charging `extra_meta_bytes` against `ceiling_bytes`.
+/// `Nibble16` saving floor and charging `budget.extra_meta_bytes` against `budget.ceiling_bytes`.
 fn build_radix4_pfor_sizes<'a, R: RowSource<'a>>(
     rows: &R,
     candidate: &Radix4Candidate,
-    total_raw_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
+    budget: RadixBudget,
 ) -> Option<PforSizes> {
+    let total_raw_bytes = u64_to_usize(budget.total_bytes);
+    let ceiling_bytes = u64_to_usize(budget.ceiling_bytes);
+    let extra_meta_bytes = budget.extra_meta_bytes as usize;
     let group_offsets = wire_cost::group_offsets_wire_len(rows.len());
-    match candidate {
+    let (payload_estimate, meta_bytes) = match candidate {
         Radix4Candidate::SkeletonNibble16 { skeleton, .. } => {
             let valid_count = rows.len() - rows.null_count();
             let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
@@ -84,15 +104,10 @@ fn build_radix4_pfor_sizes<'a, R: RowSource<'a>>(
             if meta_bytes >= ceiling_bytes {
                 return None;
             }
-            Some(PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: narrow((valid_count * per_row).min(total_raw_bytes)),
-                meta_bytes: narrow(meta_bytes),
-                ceiling_bytes: narrow(ceiling_bytes),
-            })
+            ((valid_count * per_row).min(total_raw_bytes), meta_bytes)
         }
         Radix4Candidate::Nibble16 { .. } => {
-            let max_saving = exact_nibble16_saving(rows);
+            let max_saving = exact_radix_saving(rows, 1);
             let meta_bytes = extra_meta_bytes + Alphabet16::WIRE_LEN + group_offsets;
             let min_payload = total_raw_bytes - max_saving;
             // Exact algebraic viability: `sum(L / 2) > Alphabet16::WIRE_LEN` against raw tails
@@ -100,65 +115,111 @@ fn build_radix4_pfor_sizes<'a, R: RowSource<'a>>(
             if max_saving <= Alphabet16::WIRE_LEN || min_payload + meta_bytes >= ceiling_bytes {
                 return None;
             }
-            Some(PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: narrow(min_payload),
-                meta_bytes: narrow(meta_bytes),
-                ceiling_bytes: narrow(ceiling_bytes),
-            })
+            (min_payload, meta_bytes)
         }
-    }
+    };
+    Some(PforSizes {
+        total_raw_bytes: narrow(total_raw_bytes),
+        payload_estimate: narrow(payload_estimate),
+        meta_bytes: narrow(meta_bytes),
+        ceiling_bytes: narrow(ceiling_bytes),
+    })
 }
 
 /// Discover a viable `Radix4` candidate (`SkeletonNibble16` or `Nibble16`), enforce the exact
-/// algebraic `Nibble16` floor, and build its [`PforSizes`] charging `extra_meta_bytes` (such as
-/// `SLOT_AUX` for `RadixMultiPrefix` or `SLOT_CONST_PREFIX` in radix-unlock mode) against
-/// `ceiling_bytes`.
-pub(super) fn prepare_radix4<'a, R: RowSource<'a>>(
+/// algebraic `Nibble16` floor, and build its [`PforSizes`].
+fn prepare_radix4<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
-    total_raw_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
+    budget: RadixBudget,
 ) -> Option<(Radix4Candidate, PforSizes)> {
     let candidate = Radix4Candidate::discover(sample, rows)?;
-    let sizes = build_radix4_pfor_sizes(
-        rows,
-        &candidate,
-        total_raw_bytes,
-        ceiling_bytes,
-        extra_meta_bytes,
-    )?;
+    let sizes = build_radix4_pfor_sizes(rows, &candidate, budget)?;
     Some((candidate, sizes))
 }
 
-/// Emit a pre-discovered high-entropy [`Radix4Candidate`] directly into `builder` without
-/// re-running sample discovery or bigram entropy checks. Passes `all_fit = false` because the
-/// candidate was discovered on a sample rather than an exact full-block scan; rolls back and
-/// returns `Ok(None)` if full-block PFOR exceptions exceed `ceiling_bytes`.
-pub(in crate::block) fn try_emit_prebuilt_radix4_into<'a, R: RowSource<'a>>(
-    rows: &R,
+/// Check the unified Shannon bigram + 8-gram high-entropy gate for a `Radix4Candidate`.
+fn radix4_is_high_entropy(
     candidate: &Radix4Candidate,
-    total_raw_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<EmittedResidual>, FrseError> {
-    let Some(sizes) = build_radix4_pfor_sizes(
-        rows,
-        candidate,
-        total_raw_bytes,
-        ceiling_bytes,
-        extra_meta_bytes,
-    ) else {
-        return Ok(None);
-    };
-    match candidate {
+    sample: &RadixSample<'_>,
+    entropy_fallback: Option<&RadixSample<'_>>,
+) -> bool {
+    let stats = match candidate {
         Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-            emit_skeleton_nibble16_into(rows, &sizes, alphabet, skeleton, builder)
+            skeleton_entropy_stats(sample, skeleton, alphabet)
         }
         Radix4Candidate::Nibble16 { alphabet, .. } => {
-            emit_nibble16_into(rows, &sizes, alphabet, false, builder)
+            let primary = radix_entropy_stats(sample, alphabet.inverse());
+            if primary.bigrams < NIBBLE16_ENTROPY_BIGRAMS_MIN
+                && let Some(fb) = entropy_fallback
+            {
+                radix_entropy_stats(fb, alphabet.inverse())
+            } else {
+                primary
+            }
+        }
+    };
+    stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN)
+}
+
+/// Emit a [`Radix4Candidate`] directly into `builder`; `trust_all_fit` is false when `candidate`
+/// came from a sample rather than an exact full-block scan.
+fn emit_radix4_candidate_into<'a, R: RowSource<'a>>(
+    rows: &R,
+    candidate: &Radix4Candidate,
+    sizes: &PforSizes,
+    trust_all_fit: bool,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<Option<EmittedResidual>, FrseError> {
+    match candidate {
+        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => emit_radix_sections_into(
+            rows,
+            sizes,
+            RadixSectionMeta {
+                mode: ResidualMode::SkeletonNibble16,
+                meta_ascii: alphabet.is_ascii() && skeleton.is_ascii(),
+                assert_no_exceptions: false,
+            },
+            |out| {
+                alphabet.write_wire(out);
+                skeleton.write_wire(out);
+            },
+            |row, sink| skeleton.try_encode_row(row, alphabet, sink),
+            builder,
+        ),
+        Radix4Candidate::Nibble16 { alphabet, all_fit } => emit_radix_sections_into(
+            rows,
+            sizes,
+            RadixSectionMeta {
+                mode: ResidualMode::Nibble16,
+                meta_ascii: alphabet.is_ascii(),
+                assert_no_exceptions: trust_all_fit && *all_fit,
+            },
+            |out| alphabet.write_wire(out),
+            |row, sink| alphabet.try_encode_row(row, sink),
+            builder,
+        ),
+    }
+}
+
+/// Emit a pre-discovered high-entropy [`PrebuiltRadix`] directly into `builder` without
+/// re-running sample discovery or bigram entropy checks. Rolls back and returns `Ok(None)` if
+/// full-block PFOR exceptions exceed `budget.ceiling_bytes`.
+pub(in crate::block) fn try_emit_prebuilt_radix_into<'a, R: RowSource<'a>>(
+    rows: &R,
+    prebuilt: PrebuiltRadix,
+    budget: RadixBudget,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<Option<EmittedResidual>, FrseError> {
+    match prebuilt {
+        PrebuiltRadix::Radix4(candidate) => {
+            let Some(sizes) = build_radix4_pfor_sizes(rows, &candidate, budget) else {
+                return Ok(None);
+            };
+            emit_radix4_candidate_into(rows, &candidate, &sizes, false, builder)
+        }
+        PrebuiltRadix::Radix64(candidate) => {
+            try_emit_radix64_into(rows, budget, candidate, builder)
         }
     }
 }
@@ -171,21 +232,22 @@ pub(in crate::block) struct EmittedResidual {
     pub(in crate::block) all_ascii: bool,
 }
 
+#[derive(Clone, Copy)]
+struct RadixSectionMeta {
+    mode: ResidualMode,
+    meta_ascii: bool,
+    assert_no_exceptions: bool,
+}
+
 /// Emit `SLOT_RADIX_META`, `SLOT_RESIDUALS` (`[group_offsets][packed_payload]`), and optional
 /// `SLOT_EXCEPTIONS` directly into `builder`, rolling back via checkpoint if encoding fails or
 /// exceeds `sizes.ceiling_bytes`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal direct-to-builder radix section emitter"
-)]
 fn emit_radix_sections_into<'a, R: RowSource<'a>>(
     rows: &R,
     sizes: &PforSizes,
-    mode: ResidualMode,
-    meta_ascii: bool,
+    meta: RadixSectionMeta,
     write_meta: impl FnOnce(&mut Vec<u8>),
     try_encode_row: impl FnMut(&[u8], &mut crate::codecs::radix::DirectPforSink<'_>) -> bool,
-    assert_no_exceptions: bool,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let cp = builder.checkpoint();
@@ -202,7 +264,7 @@ fn emit_radix_sections_into<'a, R: RowSource<'a>>(
     };
     builder.finish_section(SLOT_RESIDUALS, res_start)?;
 
-    if assert_no_exceptions {
+    if meta.assert_no_exceptions {
         assert!(
             exceptions.is_none(),
             "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
@@ -216,109 +278,54 @@ fn emit_radix_sections_into<'a, R: RowSource<'a>>(
         builder.finish_section(SLOT_EXCEPTIONS, exc_start)?;
     }
     Ok(Some(EmittedResidual {
-        mode,
+        mode: meta.mode,
         has_exceptions,
-        all_ascii: meta_ascii && exc_ascii,
+        all_ascii: meta.meta_ascii && exc_ascii,
     }))
-}
-
-/// Emit `rows` directly as `Nibble16` with a pre-discovered [`Alphabet16`] alphabet.
-fn emit_nibble16_into<'a, R: RowSource<'a>>(
-    rows: &R,
-    sizes: &PforSizes,
-    alphabet: &Alphabet16,
-    all_fit: bool,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<EmittedResidual>, FrseError> {
-    emit_radix_sections_into(
-        rows,
-        sizes,
-        ResidualMode::Nibble16,
-        alphabet.is_ascii(),
-        |out| alphabet.write_wire(out),
-        |row, sink| alphabet.try_encode_row(row, sink),
-        all_fit,
-        builder,
-    )
-}
-
-/// Emit `rows` directly as `SkeletonNibble16` with a pre-discovered alphabet and skeleton template.
-fn emit_skeleton_nibble16_into<'a, R: RowSource<'a>>(
-    rows: &R,
-    sizes: &PforSizes,
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<EmittedResidual>, FrseError> {
-    emit_radix_sections_into(
-        rows,
-        sizes,
-        ResidualMode::SkeletonNibble16,
-        alphabet.is_ascii() && skeleton.is_ascii(),
-        |out| {
-            alphabet.write_wire(out);
-            skeleton.write_wire(out);
-        },
-        |row, sink| skeleton.try_encode_row(row, alphabet, sink),
-        false,
-        builder,
-    )
 }
 
 /// Count-only counterpart of [`emit_fast_residual_into`] for MDL sample estimation, returning
 /// `(wire_count, high_entropy, candidate)` so Tier-1 planning can forward the already-discovered
 /// `Radix4Candidate` directly into emission without re-running discovery or entropy scoring.
+///
+/// `entropy_fallback` is only consulted for `Nibble16` bigram entropy when `sample` has fewer than
+/// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Delta16` stripped residuals), never
+/// for `Radix4Candidate::discover` (which must inspect `sample`'s actual residual lengths).
 pub(super) fn count_radix4_wire_with_candidate<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
     entropy_fallback: Option<&RadixSample<'_>>,
     total_raw_bytes: usize,
 ) -> Option<(RadixWireCount, bool, Radix4Candidate)> {
-    let (candidate, sizes) = prepare_radix4(
-        rows,
-        sample,
+    let budget = RadixBudget::new(
         total_raw_bytes,
         total_raw_bytes + wire_cost::group_offsets_wire_len(rows.len()),
         0,
-    )?;
-    let (fixed_meta, mode) = match &candidate {
-        Radix4Candidate::SkeletonNibble16 { skeleton, .. } => (
-            Alphabet16::WIRE_LEN + skeleton.wire_len(),
-            ResidualMode::SkeletonNibble16,
-        ),
-        Radix4Candidate::Nibble16 { .. } => (Alphabet16::WIRE_LEN, ResidualMode::Nibble16),
-    };
+    );
+    let (candidate, sizes) = prepare_radix4(rows, sample, budget)?;
+    let high_entropy = radix4_is_high_entropy(&candidate, sample, entropy_fallback);
     let (
+        fixed_meta,
+        mode,
         PforCounted {
             payload_bytes,
             exception_wire_bytes,
         },
-        high_entropy,
     ) = match &candidate {
-        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-            let high_entropy = skeleton_entropy_stats(sample, skeleton, alphabet)
-                .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN);
-            let counted = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => (
+            Alphabet16::WIRE_LEN + skeleton.wire_len(),
+            ResidualMode::SkeletonNibble16,
+            count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 skeleton.try_encode_row(row, alphabet, sink)
-            })?;
-            (counted, high_entropy)
-        }
-        Radix4Candidate::Nibble16 { alphabet, .. } => {
-            let stats = radix_entropy_stats(sample, alphabet.inverse());
-            let effective_stats = if stats.bigrams < NIBBLE16_ENTROPY_BIGRAMS_MIN
-                && let Some(fb) = entropy_fallback
-            {
-                radix_entropy_stats(fb, alphabet.inverse())
-            } else {
-                stats
-            };
-            let high_entropy = effective_stats
-                .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN);
-            let counted = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
+            })?,
+        ),
+        Radix4Candidate::Nibble16 { alphabet, .. } => (
+            Alphabet16::WIRE_LEN,
+            ResidualMode::Nibble16,
+            count_with_pfor_exceptions(rows, &sizes, |row, sink| {
                 alphabet.try_encode_row(row, sink)
-            })?;
-            (counted, high_entropy)
-        }
+            })?,
+        ),
     };
     Some((
         RadixWireCount {
@@ -332,36 +339,21 @@ pub(super) fn count_radix4_wire_with_candidate<'a, R: RowSource<'a>>(
     ))
 }
 
-/// Count-only counterpart of [`emit_fast_residual_into`] for MDL sample estimation (zero payload
-/// allocation, sharing the exact same PFOR budget, algebraic floor, and Shannon bigram gate).
-///
-/// `entropy_fallback` is only consulted for `Nibble16` bigram entropy when `sample` has fewer than
-/// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Delta16` stripped residuals), never
-/// for `Radix4Candidate::discover` (which must inspect `sample`'s actual residual lengths).
-pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
-    rows: &R,
-    sample: &RadixSample<'_>,
-    entropy_fallback: Option<&RadixSample<'_>>,
-    total_raw_bytes: usize,
-) -> Option<(RadixWireCount, bool)> {
-    count_radix4_wire_with_candidate(rows, sample, entropy_fallback, total_raw_bytes)
-        .map(|(wire, high_ent, _)| (wire, high_ent))
-}
-
 /// Check the exact zero-false-negative Radix64 algebraic floor (`sum(L / 4)`) against
-/// `ceiling_bytes` (charging `extra_meta_bytes`), refine `candidate` over `rows`, and build
-/// [`PforSizes`].
-pub(super) fn prepare_radix64<'a, R: RowSource<'a>>(
+/// `budget.ceiling_bytes` (charging `budget.extra_meta_bytes`), refine `candidate` over `rows`,
+/// and build [`PforSizes`].
+fn prepare_radix64<'a, R: RowSource<'a>>(
     rows: &R,
-    total_raw_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
+    budget: RadixBudget,
     candidate: Radix64Candidate,
 ) -> Option<(Box<Alphabet64>, PforSizes)> {
-    let max_saving = exact_radix64_saving(rows);
+    let total_raw_bytes = u64_to_usize(budget.total_bytes);
+    let ceiling_bytes = u64_to_usize(budget.ceiling_bytes);
+    let max_saving = exact_radix_saving(rows, 2);
     let min_payload = total_raw_bytes - max_saving;
-    let meta_bytes =
-        extra_meta_bytes + Alphabet64::WIRE_LEN + wire_cost::group_offsets_wire_len(rows.len());
+    let meta_bytes = (budget.extra_meta_bytes as usize)
+        + Alphabet64::WIRE_LEN
+        + wire_cost::group_offsets_wire_len(rows.len());
     // Exact algebraic viability: `ceil(6L / 8) == L - floor(L / 4)`, so every valid row saves
     // `floor(L / 4)` bytes (`L <= 3` saves `0 B`) and every exception saves `<= 0 B`.
     if max_saving <= Alphabet64::WIRE_LEN || min_payload + meta_bytes >= ceiling_bytes {
@@ -378,7 +370,7 @@ pub(super) fn prepare_radix64<'a, R: RowSource<'a>>(
 }
 
 /// Emit `rows` directly as `Radix64` with a pre-refined [`Alphabet64`] alphabet.
-pub(super) fn emit_radix64_into<'a, R: RowSource<'a>>(
+fn emit_radix64_into<'a, R: RowSource<'a>>(
     rows: &R,
     sizes: &PforSizes,
     alphabet: &Alphabet64,
@@ -387,32 +379,26 @@ pub(super) fn emit_radix64_into<'a, R: RowSource<'a>>(
     emit_radix_sections_into(
         rows,
         sizes,
-        ResidualMode::Radix64,
-        alphabet.is_ascii(),
+        RadixSectionMeta {
+            mode: ResidualMode::Radix64,
+            meta_ascii: alphabet.is_ascii(),
+            assert_no_exceptions: false,
+        },
         |out| alphabet.write_wire(out),
         |row, sink| alphabet.try_encode_row(row, sink),
-        false,
         builder,
     )
 }
 
 /// Emit `rows` directly as `Radix64` (with optional PFOR sparse exceptions) when total wire
-/// bytes strictly beat `ceiling_bytes`.
-pub(in crate::block) fn try_emit_radix64_into<'a, R: RowSource<'a>>(
+/// bytes strictly beat `budget.ceiling_bytes`.
+fn try_emit_radix64_into<'a, R: RowSource<'a>>(
     rows: &R,
-    total_raw_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
+    budget: RadixBudget,
     candidate: Radix64Candidate,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
-    let Some((alphabet, sizes)) = prepare_radix64(
-        rows,
-        total_raw_bytes,
-        ceiling_bytes,
-        extra_meta_bytes,
-        candidate,
-    ) else {
+    let Some((alphabet, sizes)) = prepare_radix64(rows, budget, candidate) else {
         return Ok(None);
     };
     emit_radix64_into(rows, &sizes, &alphabet, builder)
@@ -430,13 +416,12 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
         total_raw_bytes <= ceiling_bytes,
         "callers pass a ceiling at least as large as total_raw_bytes"
     );
-    let (alphabet, sizes) = prepare_radix64(
-        rows,
+    let budget = RadixBudget::new(
         total_raw_bytes,
         ceiling_bytes + wire_cost::group_offsets_wire_len(rows.len()),
         0,
-        candidate,
-    )?;
+    );
+    let (alphabet, sizes) = prepare_radix64(rows, budget, candidate)?;
     let PforCounted {
         payload_bytes,
         exception_wire_bytes,
@@ -452,16 +437,9 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
 /// A radix candidate deferred from [`emit_fast_residual_into`] to compete against `Symbol` by exact
 /// wire size in [`emit_symbol_or_radix_or_raw_into`].
 pub(in crate::block) enum DeferredRadix {
-    /// Low-entropy `SkeletonNibble16` whose variable digits may lose to `Symbol`.
-    SkeletonNibble16 {
-        alphabet: Box<Alphabet16>,
-        skeleton: Box<SkeletonTemplate>,
-        sizes: PforSizes,
-    },
-    /// Low-entropy `Nibble16` that may lose to `Symbol`.
-    Nibble16 {
-        alphabet: Box<Alphabet16>,
-        all_fit: bool,
+    /// Low-entropy `SkeletonNibble16` or `Nibble16` that may lose to `Symbol`.
+    Radix4 {
+        candidate: Radix4Candidate,
         sizes: PforSizes,
     },
     /// Low-entropy `Radix64` that may lose to `Symbol`.
@@ -479,96 +457,60 @@ pub(in crate::block) enum FastResidual {
     Deferred(Option<DeferredRadix>),
 }
 
-pub(in crate::block) fn emit_or_defer_radix4_into<'a, R: RowSource<'a>>(
+/// Emit or defer `Radix4` (`!is_radix64`) or `Radix64` (`is_radix64`) directly into `builder`.
+pub(in crate::block) fn emit_or_defer_radix_step<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: &RadixSample<'_>,
-    total_residual_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<FastResidual>, FrseError> {
-    let Some((candidate, sizes)) = prepare_radix4(
-        residuals,
-        sample,
-        total_residual_bytes,
-        ceiling_bytes,
-        extra_meta_bytes,
-    ) else {
-        return Ok(None);
-    };
-    match candidate {
-        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-            if skeleton_entropy_stats(sample, &skeleton, &alphabet)
-                .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN)
-            {
-                if let Some(emitted) =
-                    emit_skeleton_nibble16_into(residuals, &sizes, &alphabet, &skeleton, builder)?
-                {
-                    return Ok(Some(FastResidual::Emitted(emitted)));
-                }
-                Ok(None)
-            } else {
-                Ok(Some(FastResidual::Deferred(Some(
-                    DeferredRadix::SkeletonNibble16 {
-                        alphabet,
-                        skeleton,
-                        sizes,
-                    },
-                ))))
-            }
-        }
-        Radix4Candidate::Nibble16 { alphabet, all_fit } => {
-            if radix_entropy_stats(sample, alphabet.inverse())
-                .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN)
-            {
-                if let Some(emitted) =
-                    emit_nibble16_into(residuals, &sizes, &alphabet, all_fit, builder)?
-                {
-                    return Ok(Some(FastResidual::Emitted(emitted)));
-                }
-                Ok(None)
-            } else {
-                Ok(Some(FastResidual::Deferred(Some(
-                    DeferredRadix::Nibble16 {
-                        alphabet,
-                        all_fit,
-                        sizes,
-                    },
-                ))))
-            }
-        }
-    }
-}
-
-/// Emit `residuals` directly as high-entropy `Radix64` or return a deferred low-entropy `Radix64`
-/// candidate.
-pub(in crate::block) fn emit_or_defer_radix64_into<'a, R: RowSource<'a>>(
-    residuals: &R,
-    sample: &RadixSample<'_>,
-    total_residual_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
+    budget: RadixBudget,
+    is_radix64: bool,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<FastResidual, FrseError> {
-    let Some(candidate) = discover_radix64_sample(sample) else {
+    if is_radix64 {
+        let Some(candidate) = discover_radix64_sample(sample) else {
+            return Ok(FastResidual::Deferred(None));
+        };
+        if !candidate.high_entropy {
+            return Ok(FastResidual::Deferred(Some(DeferredRadix::Radix64 {
+                candidate,
+                extra_meta_bytes: budget.extra_meta_bytes,
+            })));
+        }
+        return Ok(
+            match try_emit_radix64_into(residuals, budget, candidate, builder)? {
+                Some(emitted) => FastResidual::Emitted(emitted),
+                None => FastResidual::Deferred(None),
+            },
+        );
+    }
+    let Some((candidate, sizes)) = prepare_radix4(residuals, sample, budget) else {
         return Ok(FastResidual::Deferred(None));
     };
-    if !candidate.high_entropy {
-        return Ok(FastResidual::Deferred(Some(DeferredRadix::Radix64 {
-            candidate,
-            extra_meta_bytes: narrow(extra_meta_bytes),
-        })));
+    if radix4_is_high_entropy(&candidate, sample, None) {
+        return Ok(
+            match emit_radix4_candidate_into(residuals, &candidate, &sizes, true, builder)? {
+                Some(emitted) => FastResidual::Emitted(emitted),
+                None => FastResidual::Deferred(None),
+            },
+        );
     }
-    match try_emit_radix64_into(
-        residuals,
-        total_residual_bytes,
-        ceiling_bytes,
-        extra_meta_bytes,
+    Ok(FastResidual::Deferred(Some(DeferredRadix::Radix4 {
         candidate,
-        builder,
-    )? {
-        Some(emitted) => Ok(FastResidual::Emitted(emitted)),
-        None => Ok(FastResidual::Deferred(None)),
+        sizes,
+    })))
+}
+
+/// Try `Radix4` first and fall through to `Radix64` when no `Radix4` candidate emits or defers.
+pub(in crate::block) fn emit_or_defer_radix_into<'a, R: RowSource<'a>>(
+    residuals: &R,
+    sample: &RadixSample<'_>,
+    budget: RadixBudget,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<FastResidual, FrseError> {
+    match emit_or_defer_radix_step(residuals, sample, budget, false, builder)? {
+        FastResidual::Deferred(None) => {
+            emit_or_defer_radix_step(residuals, sample, budget, true, builder)
+        }
+        result => Ok(result),
     }
 }
 
@@ -577,10 +519,10 @@ pub(in crate::block) fn emit_or_defer_radix64_into<'a, R: RowSource<'a>>(
 pub(in crate::block) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: Option<&RadixSample<'_>>,
-    total_residual_bytes: usize,
-    raw_group_offsets: bool,
+    raw: RawResidualSpec,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<FastResidual, FrseError> {
+    let total_residual_bytes = u64_to_usize(raw.total_bytes);
     if total_residual_bytes == 0 {
         return Ok(FastResidual::Emitted(EmittedResidual {
             mode: ResidualMode::Empty,
@@ -589,7 +531,7 @@ pub(in crate::block) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
         }));
     }
     let ceiling_bytes =
-        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw_group_offsets);
+        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw.group_offsets);
     let owned_sample;
     let sample = match sample {
         Some(sample) => sample,
@@ -602,35 +544,19 @@ pub(in crate::block) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
     if !sample.tail_admits_radix(valid_count) {
         return Ok(FastResidual::Deferred(None));
     }
-    if let Some(result) = emit_or_defer_radix4_into(
-        residuals,
-        sample,
-        total_residual_bytes,
-        ceiling_bytes,
-        0,
-        builder,
-    )? {
-        return Ok(result);
-    }
-    emit_or_defer_radix64_into(
-        residuals,
-        sample,
-        total_residual_bytes,
-        ceiling_bytes,
-        0,
-        builder,
-    )
+    let budget = RadixBudget::new(total_residual_bytes, ceiling_bytes, 0);
+    emit_or_defer_radix_into(residuals, sample, budget, builder)
 }
 
-/// Check `beats_ceiling` when `symbol_cp` is `Some` (rolling back `builder` before emitting),
-/// or emit directly when `symbol_cp` is `None`.
-fn replace_symbol_with_radix(
-    symbol_cp: Option<BuilderCheckpoint>,
+/// Check `beats_ceiling` when `rollback_cp` is `Some` (rolling back `builder` before emitting),
+/// or emit directly when `rollback_cp` is `None`.
+fn replace_branch_with_radix(
+    rollback_cp: Option<BuilderCheckpoint>,
     builder: &mut WireBlockBuilder<'_>,
     beats_ceiling: impl FnOnce() -> bool,
     emit: impl FnOnce(&mut WireBlockBuilder<'_>) -> Result<Option<EmittedResidual>, FrseError>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
-    match symbol_cp {
+    match rollback_cp {
         None => emit(builder),
         Some(cp) if beats_ceiling() => {
             builder.rollback(cp);
@@ -642,115 +568,62 @@ fn replace_symbol_with_radix(
     }
 }
 
-/// Try a deferred radix candidate against `ceiling` (the emitted `Symbol` wire size when
-/// `symbol_cp` is `Some`, or `raw_wire` when `None`), rolling `builder` back before emitting the
+/// Try a deferred radix candidate against `ceiling` (the already-emitted branch wire size when
+/// `rollback_cp` is `Some`, or `raw_wire` when `None`), rolling `builder` back before emitting the
 /// winning radix sections so both payloads are never live simultaneously.
 pub(super) fn try_emit_deferred_radix_into<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     ceiling: usize,
     deferred_radix: DeferredRadix,
-    symbol_cp: Option<BuilderCheckpoint>,
+    rollback_cp: Option<BuilderCheckpoint>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
     match deferred_radix {
-        DeferredRadix::SkeletonNibble16 {
-            alphabet,
-            skeleton,
+        DeferredRadix::Radix4 {
+            candidate,
             mut sizes,
         } => {
-            if u64_to_usize(sizes.meta_bytes) >= ceiling {
+            let floor = match candidate {
+                Radix4Candidate::SkeletonNibble16 { .. } => sizes.meta_bytes,
+                Radix4Candidate::Nibble16 { .. } => sizes.payload_estimate + sizes.meta_bytes,
+            };
+            if u64_to_usize(floor) >= ceiling {
                 return Ok(None);
             }
             sizes.ceiling_bytes = narrow(ceiling);
-            replace_symbol_with_radix(
-                symbol_cp,
+            replace_branch_with_radix(
+                rollback_cp,
                 builder,
-                || skeleton_beats_ceiling(residuals, &sizes, &alphabet, &skeleton),
-                |b| emit_skeleton_nibble16_into(residuals, &sizes, &alphabet, &skeleton, b),
-            )
-        }
-        DeferredRadix::Nibble16 {
-            alphabet,
-            all_fit,
-            mut sizes,
-        } => {
-            if u64_to_usize(sizes.payload_estimate + sizes.meta_bytes) >= ceiling {
-                return Ok(None);
-            }
-            sizes.ceiling_bytes = narrow(ceiling);
-            replace_symbol_with_radix(
-                symbol_cp,
-                builder,
-                || nibble16_beats_ceiling(residuals, &sizes, &alphabet),
-                |b| emit_nibble16_into(residuals, &sizes, &alphabet, all_fit, b),
+                || match &candidate {
+                    Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
+                        skeleton_beats_ceiling(residuals, &sizes, alphabet, skeleton)
+                    }
+                    Radix4Candidate::Nibble16 { alphabet, .. } => {
+                        nibble16_beats_ceiling(residuals, &sizes, alphabet)
+                    }
+                },
+                |b| emit_radix4_candidate_into(residuals, &candidate, &sizes, true, b),
             )
         }
         DeferredRadix::Radix64 {
             candidate,
             extra_meta_bytes,
         } => {
-            let Some((alphabet, sizes)) = prepare_radix64(
-                residuals,
-                total_residual_bytes,
-                ceiling,
-                extra_meta_bytes as usize,
-                candidate,
-            ) else {
+            let budget = RadixBudget {
+                total_bytes: total_residual_bytes as u64,
+                ceiling_bytes: ceiling as u64,
+                extra_meta_bytes,
+            };
+            let Some((alphabet, sizes)) = prepare_radix64(residuals, budget, candidate) else {
                 return Ok(None);
             };
-            replace_symbol_with_radix(
-                symbol_cp,
+            replace_branch_with_radix(
+                rollback_cp,
                 builder,
                 || radix64_beats_ceiling(residuals, &sizes, &alphabet),
                 |b| emit_radix64_into(residuals, &sizes, &alphabet, b),
             )
-        }
-    }
-}
-
-/// Evaluate whether `deferred_radix` strictly beats `ceiling` without emitting into `builder`.
-pub(super) fn deferred_radix_beats_ceiling<'a, R: RowSource<'a>>(
-    residuals: &R,
-    total_residual_bytes: usize,
-    ceiling: usize,
-    deferred_radix: &mut DeferredRadix,
-) -> bool {
-    match deferred_radix {
-        DeferredRadix::SkeletonNibble16 {
-            alphabet,
-            skeleton,
-            sizes,
-        } => {
-            if u64_to_usize(sizes.meta_bytes) >= ceiling {
-                return false;
-            }
-            sizes.ceiling_bytes = narrow(ceiling);
-            skeleton_beats_ceiling(residuals, sizes, alphabet, skeleton)
-        }
-        DeferredRadix::Nibble16 {
-            alphabet, sizes, ..
-        } => {
-            if u64_to_usize(sizes.payload_estimate + sizes.meta_bytes) >= ceiling {
-                return false;
-            }
-            sizes.ceiling_bytes = narrow(ceiling);
-            nibble16_beats_ceiling(residuals, sizes, alphabet)
-        }
-        DeferredRadix::Radix64 {
-            candidate,
-            extra_meta_bytes,
-        } => {
-            let Some((alphabet, sizes)) = prepare_radix64(
-                residuals,
-                total_residual_bytes,
-                ceiling,
-                *extra_meta_bytes as usize,
-                candidate.clone(),
-            ) else {
-                return false;
-            };
-            radix64_beats_ceiling(residuals, &sizes, &alphabet)
         }
     }
 }
@@ -802,55 +675,25 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
     Ok(Some(sym_len + res_len))
 }
 
-/// Emit deferred low-entropy `Radix` (when strictly beating `Raw`) or fall back directly to `Raw`
-/// without training a `SymbolTable` (used on tiny blocks where symbol-table wire overhead cannot
-/// amortize).
-pub(in crate::block) fn emit_deferred_radix_or_raw_into<'a, R: RowSource<'a>>(
-    residuals: &R,
-    total_residual_bytes: usize,
-    raw_group_offsets: bool,
-    deferred_radix: Option<DeferredRadix>,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<EmittedResidual, FrseError> {
-    let raw_wire =
-        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw_group_offsets);
-    if let Some(deferred) = deferred_radix
-        && let Some(emitted) = try_emit_deferred_radix_into(
-            residuals,
-            total_residual_bytes,
-            raw_wire,
-            deferred,
-            None,
-            builder,
-        )?
-    {
-        return Ok(emitted);
-    }
-    emit_raw_into(residuals, total_residual_bytes, raw_group_offsets, builder)
-}
-
-/// MDL residual emitter across `Symbol`, deferred `SkeletonNibble16`/`Nibble16`/`Radix64`, and
-/// `Raw`, streaming directly into `builder` with LIFO checkpoint rollback on loss.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal MDL residual emitter taking trained symbol, deferred radix, scratch, and builder"
-)]
+/// MDL residual emitter across optional `Symbol`, deferred `SkeletonNibble16`/`Nibble16`/`Radix64`,
+/// and `Raw`, streaming directly into `builder` with LIFO checkpoint rollback on loss.
 pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
-    total_residual_bytes: usize,
-    raw_group_offsets: bool,
-    trained: (Arc<SymbolTable>, SymbolEncoder),
+    raw: RawResidualSpec,
+    trained: Option<(Arc<SymbolTable>, SymbolEncoder)>,
     deferred_radix: Option<DeferredRadix>,
     scratch: &mut EncodeScratch,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
-    let (symbol_table, encoder) = trained;
+    let total_residual_bytes = u64_to_usize(raw.total_bytes);
     let raw_wire =
-        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw_group_offsets);
+        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw.group_offsets);
     let cp = builder.checkpoint();
-    let mut symbol_wire = None;
+    let mut symbol_emitted: Option<(usize, bool)> = None;
     // An empty or single-byte-only symbol table can never shrink raw bytes.
-    if symbol_table.has_multi_byte_phrases() {
+    if let Some((symbol_table, encoder)) = trained
+        && symbol_table.has_multi_byte_phrases()
+    {
         if let Some(emitted_wire) = emit_symbol_sections_direct(
             &symbol_table,
             &encoder,
@@ -859,13 +702,13 @@ pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
             scratch,
             builder,
         )? {
-            symbol_wire = Some(emitted_wire);
+            symbol_emitted = Some((emitted_wire, symbol_table.is_ascii()));
         } else {
             builder.rollback(cp);
         }
     }
 
-    let ceiling = symbol_wire.unwrap_or(raw_wire);
+    let ceiling = symbol_emitted.map_or(raw_wire, |(wire, _)| wire);
     assert!(ceiling <= raw_wire, "a kept Symbol beats Raw");
     if let Some(deferred) = deferred_radix
         && let Some(emitted) = try_emit_deferred_radix_into(
@@ -873,21 +716,21 @@ pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
             total_residual_bytes,
             ceiling,
             deferred,
-            symbol_wire.is_some().then_some(cp),
+            symbol_emitted.is_some().then_some(cp),
             builder,
         )?
     {
         return Ok(emitted);
     }
 
-    if symbol_wire.is_some() {
+    if let Some((_, all_ascii)) = symbol_emitted {
         return Ok(EmittedResidual {
             mode: ResidualMode::Symbol,
             has_exceptions: false,
-            all_ascii: symbol_table.is_ascii(),
+            all_ascii,
         });
     }
-    emit_raw_into(residuals, total_residual_bytes, raw_group_offsets, builder)
+    emit_raw_into(residuals, total_residual_bytes, raw.group_offsets, builder)
 }
 
 /// Stream raw literal residuals directly into `SLOT_RESIDUALS` in `builder`, fusing `all_ascii`.
@@ -910,51 +753,42 @@ pub(in crate::block) fn emit_raw_into<'a, R: RowSource<'a>>(
         });
     }
     let res_start = builder.begin_section(SLOT_RESIDUALS);
-    let mut all_ascii = true;
+    let row_count = residuals.len();
+    let dir_bytes = if raw_group_offsets {
+        wire_cost::group_offsets_wire_len(row_count)
+    } else {
+        0
+    };
     let buf = builder.buf_mut();
+    buf.reserve(dir_bytes + total_residual_bytes);
     if raw_group_offsets {
-        let row_count = residuals.len();
-        let group_count = row_count.div_ceil(PACKED_GROUP_SIZE);
-        let dir_bytes = group_count * size_of::<u32>();
-        buf.reserve(dir_bytes + total_residual_bytes);
         buf.resize(res_start + dir_bytes, 0);
-        let mut data_written = 0usize;
-        for group_index in 0..group_count {
+    }
+    let mut all_ascii = true;
+    let mut data_written = 0usize;
+    let step = if raw_group_offsets {
+        PACKED_GROUP_SIZE
+    } else {
+        row_count.max(1)
+    };
+    for (group_index, start) in (0..row_count).step_by(step).enumerate() {
+        if raw_group_offsets {
             let off_pos = res_start + group_index * size_of::<u32>();
             buf[off_pos..off_pos + size_of::<u32>()]
                 .copy_from_slice(&narrow::<u32, _>(data_written).to_le_bytes());
-            let start = group_index * PACKED_GROUP_SIZE;
-            let end = (start + PACKED_GROUP_SIZE).min(row_count);
-            for row_index in start..end {
-                if let Some(row) = residuals.row_opt(row_index) {
-                    if all_ascii && !row.is_ascii() {
-                        all_ascii = false;
-                    }
-                    buf.extend_from_slice(row);
-                    data_written += row.len();
-                }
-            }
         }
-        assert_eq!(
-            data_written, total_residual_bytes,
-            "Raw with group_offsets keeps every byte"
-        );
-    } else {
-        buf.reserve(total_residual_bytes);
-        for row_index in 0..residuals.len() {
+        let end = (start + step).min(row_count);
+        for row_index in start..end {
             if let Some(row) = residuals.row_opt(row_index) {
                 if all_ascii && !row.is_ascii() {
                     all_ascii = false;
                 }
                 buf.extend_from_slice(row);
+                data_written += row.len();
             }
         }
-        assert_eq!(
-            buf.len() - res_start,
-            total_residual_bytes,
-            "Raw keeps every byte"
-        );
     }
+    assert_eq!(data_written, total_residual_bytes, "Raw keeps every byte");
     builder.finish_section(SLOT_RESIDUALS, res_start)?;
     Ok(EmittedResidual {
         mode: ResidualMode::Raw,
@@ -1122,8 +956,16 @@ mod tests {
         let mut wire = Vec::new();
         let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
         assert!(matches!(
-            emit_fast_residual_into(&src, Some(&sample), total_raw, false, &mut builder)
-                .expect("emit"),
+            emit_fast_residual_into(
+                &src,
+                Some(&sample),
+                RawResidualSpec {
+                    total_bytes: total_raw as u64,
+                    group_offsets: false,
+                },
+                &mut builder,
+            )
+            .expect("emit"),
             FastResidual::Emitted(EmittedResidual {
                 mode: ResidualMode::Nibble16,
                 ..
@@ -1163,9 +1005,20 @@ mod tests {
         let mut wire = Vec::new();
         let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
         assert!(matches!(
-            emit_fast_residual_into(&src, Some(&sample), total_raw, false, &mut builder)
-                .expect("emit"),
-            FastResidual::Deferred(Some(DeferredRadix::Nibble16 { .. }))
+            emit_fast_residual_into(
+                &src,
+                Some(&sample),
+                RawResidualSpec {
+                    total_bytes: total_raw as u64,
+                    group_offsets: false,
+                },
+                &mut builder,
+            )
+            .expect("emit"),
+            FastResidual::Deferred(Some(DeferredRadix::Radix4 {
+                candidate: Radix4Candidate::Nibble16 { .. },
+                ..
+            }))
         ));
 
         let buf = crate::FrseCodec::default().encode(&refs).expect("encode");
@@ -1212,9 +1065,20 @@ mod tests {
         let mut wire = Vec::new();
         let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
         assert!(matches!(
-            emit_fast_residual_into(&src, Some(&sample), total_raw, false, &mut builder)
-                .expect("emit"),
-            FastResidual::Deferred(Some(DeferredRadix::Nibble16 { .. }))
+            emit_fast_residual_into(
+                &src,
+                Some(&sample),
+                RawResidualSpec {
+                    total_bytes: total_raw as u64,
+                    group_offsets: false,
+                },
+                &mut builder,
+            )
+            .expect("emit"),
+            FastResidual::Deferred(Some(DeferredRadix::Radix4 {
+                candidate: Radix4Candidate::Nibble16 { .. },
+                ..
+            }))
         ));
 
         let buf = crate::FrseCodec::default().encode(&refs).expect("encode");
@@ -1452,9 +1316,14 @@ mod tests {
             let mut wire = Vec::new();
             let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
             assert!(
-                try_emit_radix64_into(&src, 16_384 * 3, 16_384 * 3, 0, cand, &mut builder)
-                    .expect("emit")
-                    .is_none(),
+                try_emit_radix64_into(
+                    &src,
+                    RadixBudget::new(16_384 * 3, 16_384 * 3, 0),
+                    cand,
+                    &mut builder,
+                )
+                .expect("emit")
+                .is_none(),
                 "3B_base64_16k must be rejected by exact sum(L/4) floor"
             );
         }
@@ -1504,8 +1373,12 @@ mod tests {
         let src = SliceRows::new(&refs, Some(&validity)).expect("valid rows");
         let total_raw_bytes = uuid_count * 36;
         let sample = RadixSample::from_source(&src);
-        let (candidate, sizes) = prepare_radix4(&src, &sample, total_raw_bytes, usize::MAX, 0)
-            .expect("sparse UUID sample should discover SkeletonNibble16");
+        let (candidate, sizes) = prepare_radix4(
+            &src,
+            &sample,
+            RadixBudget::new(total_raw_bytes, usize::MAX, 0),
+        )
+        .expect("sparse UUID sample should discover SkeletonNibble16");
         assert!(
             matches!(candidate, Radix4Candidate::SkeletonNibble16 { .. }),
             "expected SkeletonNibble16 candidate"

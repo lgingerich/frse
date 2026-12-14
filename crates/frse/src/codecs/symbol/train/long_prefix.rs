@@ -183,10 +183,7 @@ impl<'a> MinedCandidates<'a> {
             if iv.span < min_span || self.fails_parent_branch_guard(iv) {
                 continue;
             }
-            let count = (iv.end - iv.start) as f64;
-            let tokens_saved = (est_body_tokens(iv.height) - 1.0).max(1.0);
-            let gain =
-                count * row_scale * tokens_saved * token_bytes - (1.0 + f64::from(iv.height));
+            let gain = marginal_gain(iv, &covered_len, row_scale, token_bytes);
             if gain > 0.0 {
                 let q = f64_to_usize(gain * 1024.0);
                 if q > 0 {
@@ -211,22 +208,17 @@ impl<'a> MinedCandidates<'a> {
                 heap.push((cur_q, Reverse(ci_u32)));
                 continue;
             }
-            let prefix = &self.slices[iv.start as usize][..usize::from(iv.height)];
-            selected.push(prefix);
+            selected.push(&self.slices[iv.start as usize][..usize::from(iv.height)]);
             for slot in &mut covered_len[iv.start as usize..iv.end as usize] {
-                if iv.height > *slot {
-                    *slot = iv.height;
-                }
+                *slot = (*slot).max(iv.height);
             }
         }
-        let mut sample_saved_bytes = 0usize;
-        let mut sample_matched_rows = 0usize;
-        for &len in &covered_len {
-            if len > 0 {
-                sample_saved_bytes += usize::from(len);
-                sample_matched_rows += 1;
-            }
-        }
+        let (sample_saved_bytes, sample_matched_rows) = covered_len
+            .iter()
+            .filter(|&&len| len > 0)
+            .fold((0usize, 0usize), |(b, n), &len| {
+                (b + usize::from(len), n + 1)
+            });
         if sample_matched_rows * 100
             < (self.sampled_nonempty_count as usize) * LONG_PREFIX_MIN_COVERAGE_PERCENT
         {
@@ -484,27 +476,12 @@ fn drop_failing_leaves(
     );
 }
 
-struct PruneScoreParams {
-    eval_count: u32,
-    row_scale: f64,
-    token_bytes: f64,
-}
-
-#[inline]
-fn best_alive_parent(candidates: &[&[u8]], alive_map: &[usize], p: &[u8]) -> Option<usize> {
-    alive_map
-        .iter()
-        .copied()
-        .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
-        .max_by_key(|&j| candidates[j].len())
-}
-
 fn finalize_pruned_prefixes<'a>(
     candidates: &[&'a [u8]],
     alive_map: &[usize],
     body_tokens: &[usize],
     hits: &[u32],
-    params: PruneScoreParams,
+    (eval_count, row_scale, token_bytes): (usize, f64, f64),
 ) -> (Vec<&'a [u8]>, f64) {
     let mut total_hits = 0usize;
     let mut total_savings = 0.0f64;
@@ -514,13 +491,12 @@ fn finalize_pruned_prefixes<'a>(
         let p = candidates[i];
         let extra = body_tokens[i].saturating_sub(1);
         total_hits += hits[i] as usize;
-        total_savings +=
-            f64::from(hits[i]) * params.row_scale * (extra as f64) * params.token_bytes;
+        total_savings += f64::from(hits[i]) * row_scale * (extra as f64) * token_bytes;
         total_wire += 1.0 + (p.len() as f64);
         surviving.push(p);
     }
     let net_savings = total_savings - total_wire;
-    if total_hits * 100 < (params.eval_count as usize) * LONG_PREFIX_MIN_COVERAGE_PERCENT
+    if total_hits * 100 < eval_count * LONG_PREFIX_MIN_COVERAGE_PERCENT
         || net_savings < LONG_PREFIX_NET_SAVINGS_MIN_BYTES
     {
         return (Vec::new(), 0.0);
@@ -578,9 +554,14 @@ pub(super) fn validation_prune<'a>(
         let mut any_failing = false;
         for &i in &alive_map {
             let p = candidates[i];
-            let extra_tokens = match best_alive_parent(candidates, &alive_map, p) {
-                Some(parent) => {
-                    let delta = &p[candidates[parent].len()..];
+            let parent = alive_map
+                .iter()
+                .copied()
+                .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
+                .max_by_key(|&j| candidates[j].len());
+            let extra_tokens = match parent {
+                Some(j) => {
+                    let delta = &p[candidates[j].len()..];
                     capped_body_tokens(count_body_tokens(delta), delta.len())
                 }
                 None => body_tokens[i].saturating_sub(1),
@@ -603,10 +584,6 @@ pub(super) fn validation_prune<'a>(
         &alive_map,
         &body_tokens,
         &hits,
-        PruneScoreParams {
-            eval_count: narrow(eval_heads.len()),
-            row_scale,
-            token_bytes,
-        },
+        (eval_heads.len(), row_scale, token_bytes),
     )
 }
