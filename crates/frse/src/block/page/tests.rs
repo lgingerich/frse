@@ -3249,3 +3249,224 @@ fn radix_multi_prefix_wire_corruption_rejected() {
         ));
     }
 }
+
+#[test]
+fn radix_multi_prefix_handles_stress_urls() {
+    use crate::block::layout::ValidatedLayout;
+
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let next_u64 = |state: &mut u64| -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    };
+
+    // `gen_urls` shape (4 variable-length hosts + `pDD/item_XXXXXXXX?v=D`), unsorted + sorted.
+    const HOSTS: [&str; 4] = [
+        "https://api.analytics.example.com/v2/events/",
+        "https://cdn.static.example.org/assets/2026/",
+        "https://storage.us-east-1.cloud.internal/buckets/prod/",
+        "https://metrics.telemetry.example.net/ingest/traces/",
+    ];
+    for sorted in [false, true] {
+        let mut urls: Vec<Vec<u8>> = (0..1_024u32)
+            .map(|i| {
+                let host = HOSTS[(next_u64(&mut rng) >> 62) as usize];
+                let part = ((next_u64(&mut rng) >> 59) as usize) % 32;
+                let id =
+                    u32::try_from(next_u64(&mut rng) & 0xFFFF_FFFF).expect("masked to u32") ^ i;
+                let v = ((next_u64(&mut rng) >> 60) as usize) % 9;
+                format!("{host}p{part:02}/item_{id:08x}?v={v}").into_bytes()
+            })
+            .collect();
+        if sorted {
+            urls.sort();
+        }
+        let refs: Vec<&[u8]> = urls.iter().map(Vec::as_slice).collect();
+        let buf = assert_full_parity(
+            &refs,
+            None,
+            CodecConfig::default(),
+            &[
+                b"https://api.analytics.example.com/v2/events/",
+                b"/item_",
+                refs[0],
+                refs[513],
+                b"missing_url",
+            ],
+            &[b"https://cdn.static.example.org/%?v=%", b"%item_%"],
+        );
+        let ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
+            panic!("expected Framed for gen_urls (sorted={sorted})");
+        };
+        assert!(
+            framed.header.radix_multi_prefix(),
+            "gen_urls (sorted={sorted}) must select RadixMultiPrefix, got anchor={:?} res={:?} cp={} flags={:#x} bytes={}",
+            framed.header.anchor_mode,
+            framed.header.residual_mode,
+            framed.header.has_const_prefix(),
+            framed.header.flags,
+            buf.compressed_bytes(),
+        );
+        assert_eq!(framed.header.anchor_mode, AnchorMode::Direct);
+        assert_eq!(framed.header.residual_mode, ResidualMode::SkeletonNibble16);
+        assert!(!framed.header.has_exceptions());
+    }
+}
+
+#[test]
+fn radix_multi_prefix_handles_periodic_stride64() {
+    use crate::block::layout::ValidatedLayout;
+
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    // `periodic_stride64` shape: 63/64 12B random hex + 1/64 repeated JSON outlier row.
+    let json_outlier = br#"{"ts":1712345678,"lvl":"INFO","svc":"auth-gateway","msg":"request completed","dur_ms":42,"ok":true,"trace":"abcd1234ef56"}"#;
+    let periodic: Vec<Vec<u8>> = (0..2_048usize)
+        .map(|i| {
+            if i % 64 == 0 {
+                json_outlier.to_vec()
+            } else {
+                make_lcg_hex(&mut rng, 12)
+            }
+        })
+        .collect();
+    let p_refs: Vec<&[u8]> = periodic.iter().map(Vec::as_slice).collect();
+    let p_buf = assert_full_parity(
+        &p_refs,
+        None,
+        CodecConfig::default(),
+        &[json_outlier.as_slice(), p_refs[1], p_refs[64], b"missing"],
+        &[b"%auth-gateway%", b"{\"ts\":%"],
+    );
+    let ValidatedLayout::Framed(pf) = &p_buf.as_page().layout else {
+        panic!("expected Framed for periodic_stride64");
+    };
+    assert!(
+        pf.header.radix_multi_prefix(),
+        "periodic_stride64 must isolate repeated JSON outlier via RadixMultiPrefix"
+    );
+    assert_eq!(pf.header.anchor_mode, AnchorMode::Direct);
+    assert_eq!(pf.header.residual_mode, ResidualMode::Nibble16);
+    assert!(
+        !pf.header.has_exceptions(),
+        "periodic_stride64 must encode with 0 PFOR exceptions"
+    );
+}
+
+fn assert_symbol_range_parity(label: &str, page: FrsePage<'_>, expected: &[&[u8]], val: &[u8]) {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    for range in [
+        0..512u32,
+        3..275,
+        16..500,
+        17..499,
+        63..200,
+        100..112,
+        500..512,
+    ] {
+        page.decode()
+            .range(range.clone(), &mut data, &mut offsets)
+            .expect("range decode");
+        assert_eq!(offsets.len(), (range.end - range.start) as usize + 1);
+        for (local, abs_row) in (range.start as usize..range.end as usize).enumerate() {
+            let got = &data[offsets[local] as usize..offsets[local + 1] as usize];
+            let want = if ((val[abs_row >> 3] >> (abs_row & 7)) & 1) != 0 {
+                expected[abs_row]
+            } else {
+                &b""[..]
+            };
+            assert_eq!(got, want, "{label} range={range:?} row={abs_row}");
+        }
+    }
+}
+
+#[test]
+fn symbol_decode_4q_const_prefix_unaligned_ranges() {
+    use crate::block::layout::ValidatedLayout;
+
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+    let cp = "https://shared-const-prefix.internal.example/v3/stream/";
+    let mut cp_storage: Vec<Vec<u8>> = Vec::with_capacity(512);
+    let mut validity = vec![0xFFu8; 512usize.div_ceil(8)];
+    for i in 0..512usize {
+        if i % 31 == 0 {
+            cp_storage.push(Vec::new());
+            validity[i >> 3] &= !(1u8 << (i & 7));
+        } else if i % 47 == 0 {
+            cp_storage.push(Vec::new());
+        } else if i % 53 == 0 {
+            cp_storage.push(cp.as_bytes().to_vec());
+        } else {
+            cp_storage.push(
+                format!(
+                    "{cp}event_{}_region_{}_user_{:05}_note_{}",
+                    ["click", "view", "buy", "cancel"][i % 4],
+                    ["us-east", "eu-west", "ap-south"][(i * 3) % 3],
+                    (i * 19) % 4096,
+                    ["alpha", "bravo", "charlie", "delta"][(i * 7) % 4]
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    let cp_refs: Vec<&[u8]> = cp_storage.iter().map(Vec::as_slice).collect();
+    let cp_buf = FrseCodec::with_config(no_wd)
+        .encode_with(EncodeInput::slices(&cp_refs).with_validity(&validity))
+        .expect("encode cp+Direct+Symbol");
+    let ValidatedLayout::Framed(cf) = &cp_buf.as_page().layout else {
+        panic!("expected Framed");
+    };
+    assert_eq!(cf.header.anchor_mode, AnchorMode::Direct);
+    assert!(cf.header.has_const_prefix());
+    assert_eq!(cf.header.residual_mode, ResidualMode::Symbol);
+    assert_symbol_range_parity("cp_direct_symbol", cp_buf.as_page(), &cp_refs, &validity);
+}
+
+#[test]
+fn symbol_decode_4q_delta16_unaligned_ranges() {
+    use crate::block::layout::ValidatedLayout;
+
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+    let tails = [
+        "summary_report.parquet",
+        "metrics_rollup_hourly.json",
+        "events_stream_v2.arrow",
+        "audit_snapshot.csv",
+    ];
+    let mut d16_storage: Vec<Vec<u8>> = (0..512usize)
+        .map(|i| {
+            let grp = i / 8;
+            let tail = tails[(i * 7 + grp) % tails.len()];
+            format!(
+                "/var/warehouse/prod/org-{grp:03}_cluster-{:02}/workspace-{grp:03}/partition-{:02}/leaf-{}_{tail}",
+                (grp * 13) % 97,
+                i % 8,
+                if i % 5 == 0 { i - (i % 4) } else { i }
+            )
+            .into_bytes()
+        })
+        .collect();
+    d16_storage.sort();
+    let mut d16_validity = vec![0xFFu8; 512usize.div_ceil(8)];
+    for i in (0..512usize).step_by(37) {
+        d16_storage[i].clear();
+        d16_validity[i >> 3] &= !(1u8 << (i & 7));
+    }
+    let d16_refs: Vec<&[u8]> = d16_storage.iter().map(Vec::as_slice).collect();
+    let d16_buf = FrseCodec::with_config(no_wd)
+        .encode_with(EncodeInput::slices(&d16_refs).with_validity(&d16_validity))
+        .expect("encode Delta16+Symbol");
+    let ValidatedLayout::Framed(df) = &d16_buf.as_page().layout else {
+        panic!("expected Framed");
+    };
+    assert_eq!(df.header.anchor_mode, AnchorMode::Delta16);
+    assert_eq!(df.header.residual_mode, ResidualMode::Symbol);
+    assert_symbol_range_parity(
+        "delta16_symbol",
+        d16_buf.as_page(),
+        &d16_refs,
+        &d16_validity,
+    );
+}

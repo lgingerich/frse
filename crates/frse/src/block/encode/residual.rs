@@ -65,6 +65,51 @@ fn exact_radix64_saving<'a, R: RowSource<'a>>(rows: &R) -> usize {
         .sum()
 }
 
+/// Compute [`PforSizes`] for a pre-discovered [`Radix4Candidate`], enforcing the exact algebraic
+/// `Nibble16` saving floor and charging `extra_meta_bytes` against `ceiling_bytes`.
+fn build_radix4_pfor_sizes<'a, R: RowSource<'a>>(
+    rows: &R,
+    candidate: &Radix4Candidate,
+    total_raw_bytes: usize,
+    ceiling_bytes: usize,
+    extra_meta_bytes: usize,
+) -> Option<PforSizes> {
+    let group_offsets = wire_cost::group_offsets_wire_len(rows.len());
+    match candidate {
+        Radix4Candidate::SkeletonNibble16 { skeleton, .. } => {
+            let valid_count = rows.len() - rows.null_count();
+            let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
+            let meta_bytes =
+                extra_meta_bytes + Alphabet16::WIRE_LEN + skeleton.wire_len() + group_offsets;
+            if meta_bytes >= ceiling_bytes {
+                return None;
+            }
+            Some(PforSizes {
+                total_raw_bytes: narrow(total_raw_bytes),
+                payload_estimate: narrow((valid_count * per_row).min(total_raw_bytes)),
+                meta_bytes: narrow(meta_bytes),
+                ceiling_bytes: narrow(ceiling_bytes),
+            })
+        }
+        Radix4Candidate::Nibble16 { .. } => {
+            let max_saving = exact_nibble16_saving(rows);
+            let meta_bytes = extra_meta_bytes + Alphabet16::WIRE_LEN + group_offsets;
+            let min_payload = total_raw_bytes - max_saving;
+            // Exact algebraic viability: `sum(L / 2) > Alphabet16::WIRE_LEN` against raw tails
+            // and `min_payload + meta_bytes < ceiling_bytes` against the overall ceiling.
+            if max_saving <= Alphabet16::WIRE_LEN || min_payload + meta_bytes >= ceiling_bytes {
+                return None;
+            }
+            Some(PforSizes {
+                total_raw_bytes: narrow(total_raw_bytes),
+                payload_estimate: narrow(min_payload),
+                meta_bytes: narrow(meta_bytes),
+                ceiling_bytes: narrow(ceiling_bytes),
+            })
+        }
+    }
+}
+
 /// Discover a viable `Radix4` candidate (`SkeletonNibble16` or `Nibble16`), enforce the exact
 /// algebraic `Nibble16` floor, and build its [`PforSizes`] charging `extra_meta_bytes` (such as
 /// `SLOT_AUX` for `RadixMultiPrefix` or `SLOT_CONST_PREFIX` in radix-unlock mode) against
@@ -77,41 +122,45 @@ pub(super) fn prepare_radix4<'a, R: RowSource<'a>>(
     extra_meta_bytes: usize,
 ) -> Option<(Radix4Candidate, PforSizes)> {
     let candidate = Radix4Candidate::discover(sample, rows)?;
-    let group_offsets = wire_cost::group_offsets_wire_len(rows.len());
-    let sizes = match &candidate {
-        Radix4Candidate::SkeletonNibble16 { skeleton, .. } => {
-            let valid_count = rows.len() - rows.null_count();
-            let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
-            let meta_bytes =
-                extra_meta_bytes + Alphabet16::WIRE_LEN + skeleton.wire_len() + group_offsets;
-            if meta_bytes >= ceiling_bytes {
-                return None;
-            }
-            PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: narrow((valid_count * per_row).min(total_raw_bytes)),
-                meta_bytes: narrow(meta_bytes),
-                ceiling_bytes: narrow(ceiling_bytes),
-            }
-        }
-        Radix4Candidate::Nibble16 { .. } => {
-            let max_saving = exact_nibble16_saving(rows);
-            let meta_bytes = extra_meta_bytes + Alphabet16::WIRE_LEN + group_offsets;
-            let min_payload = total_raw_bytes - max_saving;
-            // Exact algebraic viability: `sum(L / 2) > Alphabet16::WIRE_LEN` against raw tails
-            // and `min_payload + meta_bytes < ceiling_bytes` against the overall ceiling.
-            if max_saving <= Alphabet16::WIRE_LEN || min_payload + meta_bytes >= ceiling_bytes {
-                return None;
-            }
-            PforSizes {
-                total_raw_bytes: narrow(total_raw_bytes),
-                payload_estimate: narrow(min_payload),
-                meta_bytes: narrow(meta_bytes),
-                ceiling_bytes: narrow(ceiling_bytes),
-            }
-        }
-    };
+    let sizes = build_radix4_pfor_sizes(
+        rows,
+        &candidate,
+        total_raw_bytes,
+        ceiling_bytes,
+        extra_meta_bytes,
+    )?;
     Some((candidate, sizes))
+}
+
+/// Emit a pre-discovered high-entropy [`Radix4Candidate`] directly into `builder` without
+/// re-running sample discovery or bigram entropy checks. Passes `all_fit = false` because the
+/// candidate was discovered on a sample rather than an exact full-block scan; rolls back and
+/// returns `Ok(None)` if full-block PFOR exceptions exceed `ceiling_bytes`.
+pub(in crate::block) fn try_emit_prebuilt_radix4_into<'a, R: RowSource<'a>>(
+    rows: &R,
+    candidate: &Radix4Candidate,
+    total_raw_bytes: usize,
+    ceiling_bytes: usize,
+    extra_meta_bytes: usize,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<Option<EmittedResidual>, FrseError> {
+    let Some(sizes) = build_radix4_pfor_sizes(
+        rows,
+        candidate,
+        total_raw_bytes,
+        ceiling_bytes,
+        extra_meta_bytes,
+    ) else {
+        return Ok(None);
+    };
+    match candidate {
+        Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
+            emit_skeleton_nibble16_into(rows, &sizes, alphabet, skeleton, builder)
+        }
+        Radix4Candidate::Nibble16 { alphabet, .. } => {
+            emit_nibble16_into(rows, &sizes, alphabet, false, builder)
+        }
+    }
 }
 
 /// Summary returned after Stage 2 directly emits its residual sections into [`WireBlockBuilder`].
@@ -216,18 +265,15 @@ fn emit_skeleton_nibble16_into<'a, R: RowSource<'a>>(
     )
 }
 
-/// Count-only counterpart of [`emit_fast_residual_into`] for MDL sample estimation (zero payload
-/// allocation, sharing the exact same PFOR budget, algebraic floor, and Shannon bigram gate).
-///
-/// `entropy_fallback` is only consulted for `Nibble16` bigram entropy when `sample` has fewer than
-/// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Delta16` stripped residuals), never
-/// for `Radix4Candidate::discover` (which must inspect `sample`'s actual residual lengths).
-pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
+/// Count-only counterpart of [`emit_fast_residual_into`] for MDL sample estimation, returning
+/// `(wire_count, high_entropy, candidate)` so Tier-1 planning can forward the already-discovered
+/// `Radix4Candidate` directly into emission without re-running discovery or entropy scoring.
+pub(super) fn count_radix4_wire_with_candidate<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
     entropy_fallback: Option<&RadixSample<'_>>,
     total_raw_bytes: usize,
-) -> Option<(RadixWireCount, bool)> {
+) -> Option<(RadixWireCount, bool, Radix4Candidate)> {
     let (candidate, sizes) = prepare_radix4(
         rows,
         sample,
@@ -248,12 +294,12 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
             exception_wire_bytes,
         },
         high_entropy,
-    ) = match candidate {
+    ) = match &candidate {
         Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => {
-            let high_entropy = skeleton_entropy_stats(sample, &skeleton, &alphabet)
+            let high_entropy = skeleton_entropy_stats(sample, skeleton, alphabet)
                 .is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN);
             let counted = count_with_pfor_exceptions(rows, &sizes, |row, sink| {
-                skeleton.try_encode_row(row, &alphabet, sink)
+                skeleton.try_encode_row(row, alphabet, sink)
             })?;
             (counted, high_entropy)
         }
@@ -282,7 +328,24 @@ pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
             exception_wire_bytes,
         },
         high_entropy,
+        candidate,
     ))
+}
+
+/// Count-only counterpart of [`emit_fast_residual_into`] for MDL sample estimation (zero payload
+/// allocation, sharing the exact same PFOR budget, algebraic floor, and Shannon bigram gate).
+///
+/// `entropy_fallback` is only consulted for `Nibble16` bigram entropy when `sample` has fewer than
+/// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Delta16` stripped residuals), never
+/// for `Radix4Candidate::discover` (which must inspect `sample`'s actual residual lengths).
+pub(super) fn count_radix4_wire<'a, R: RowSource<'a>>(
+    rows: &R,
+    sample: &RadixSample<'_>,
+    entropy_fallback: Option<&RadixSample<'_>>,
+    total_raw_bytes: usize,
+) -> Option<(RadixWireCount, bool)> {
+    count_radix4_wire_with_candidate(rows, sample, entropy_fallback, total_raw_bytes)
+        .map(|(wire, high_ent, _)| (wire, high_ent))
 }
 
 /// Check the exact zero-false-negative Radix64 algebraic floor (`sum(L / 4)`) against
@@ -335,7 +398,7 @@ pub(super) fn emit_radix64_into<'a, R: RowSource<'a>>(
 
 /// Emit `rows` directly as `Radix64` (with optional PFOR sparse exceptions) when total wire
 /// bytes strictly beat `ceiling_bytes`.
-pub(super) fn try_emit_radix64_into<'a, R: RowSource<'a>>(
+pub(in crate::block) fn try_emit_radix64_into<'a, R: RowSource<'a>>(
     rows: &R,
     total_raw_bytes: usize,
     ceiling_bytes: usize,

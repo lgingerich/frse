@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use super::super::{LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN};
+use super::super::{LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX};
 use crate::util::bytes::lcp_len;
 use crate::util::{f64_to_usize, narrow};
 
@@ -17,11 +17,47 @@ use crate::util::{f64_to_usize, narrow};
 pub(crate) const LONG_PREFIX_CAP_U8: usize = 48;
 /// Maximum `LongPrefix`es reserved for `U12` (`<= 512` leaves `>= 3584` slots for singles + body).
 pub(crate) const LONG_PREFIX_CAP_U12: usize = 512;
-/// Minimum sampled row-head occurrences for a `LongPrefix` candidate (`1 + len >= 18 B` wire cost).
-const MIN_PREFIX_HITS: usize = 3;
-/// Conservative pre-BPE body density (bytes per token) used only to rank candidates before body
-/// BPE runs; post-BPE validation pruning replaces this with exact body-token counts.
-const PRE_BPE_BYTES_PER_TOKEN: f64 = 5.0;
+/// Upper length bound for the 16-byte parent-branch guard: prefixes of `17..=24 B` are rejected
+/// when their 16-byte prefix occurs `>= 3x` as often, preserving intact `table16` phrases.
+const PARENT_BRANCH_GUARD_LEN_MAX: usize = 24;
+/// Minimum branching fanout (`count(p[..16]) / count(p)`) triggering the 16-byte parent-branch guard.
+const PARENT_BRANCH_FANOUT_MIN: usize = 3;
+/// Minimum percentage of non-empty sampled rows covered by the selected `LongPrefix` set so prose
+/// columns with 1–5% repeated sentence openings do not activate the `LongPrefix` tier.
+const LONG_PREFIX_MIN_COVERAGE_PERCENT: usize = 15;
+/// Minimum validation-scaled net byte savings required to emit the `LongPrefix` tier.
+pub(super) const LONG_PREFIX_NET_SAVINGS_MIN_BYTES: f64 = 64.0;
+/// Minimum validation-scaled net byte savings as a fraction of estimated `Symbol` wire bytes.
+pub(super) const LONG_PREFIX_NET_SAVINGS_MIN_RATIO: f64 = 0.02;
+
+/// Per-prefix minimum sampled hit floor for `SymbolTable` `LongPrefix` candidates:
+/// `(sampled_nonempty / 128).max(4)` for small samples (`<= 256` non-empty rows) and
+/// `(sampled_nonempty / 128).max(8)` for larger samples (`> 256`), blocking low-hit
+/// `16B_token + next_char` noise while scaling linearly on multi-thousand-row blocks.
+#[inline]
+pub(super) const fn long_prefix_min_hits(sampled_nonempty: usize) -> usize {
+    let floor = if sampled_nonempty <= 256 { 4 } else { 8 };
+    let scaled = sampled_nonempty / 128;
+    if scaled > floor { scaled } else { floor }
+}
+
+/// Conservative upper bound on body-only tokens needed to encode a repeated prefix fragment of
+/// length `len`: because `LongPrefix` strips candidates before body BPE runs, the body table never
+/// learns their substrings and over-counts `actual_body_tokens`. Repeated `<= 24 B` prefixes pack
+/// into at most `ceil(len / 8)` (2–3) body phrases and longer prefixes into `ceil(len / 6)`.
+#[inline]
+pub(super) const fn capped_body_tokens(actual_body_tokens: usize, len: usize) -> usize {
+    let cap = if len <= PARENT_BRANCH_GUARD_LEN_MAX {
+        len.div_ceil(8)
+    } else {
+        len.div_ceil(6)
+    };
+    if actual_body_tokens < cap {
+        actual_body_tokens
+    } else {
+        cap
+    }
+}
 
 #[inline(always)]
 const fn mix_head8(head8: u64) -> u32 {
@@ -30,8 +66,10 @@ const fn mix_head8(head8: u64) -> u32 {
     head4.wrapping_mul(0x9E37_79B1) >> 16
 }
 
+/// Maximal right-branching LCP interval `[start..end)` of shared length `height` inside
+/// [`MinedCandidates::slices`].
 #[derive(Debug, Clone, Copy)]
-struct BranchInterval {
+pub(crate) struct BranchInterval {
     start: u32,
     end: u32,
     height: u16,
@@ -41,18 +79,71 @@ struct BranchInterval {
     span: u32,
 }
 
-/// Lex-sorted surviving row heads and maximal right-branching intervals (`height >= 17`,
-/// `count >= 3`) produced once per training call by [`mine_branch_intervals`].
-pub(super) struct MinedCandidates<'a> {
+impl BranchInterval {
+    #[inline(always)]
+    pub(crate) const fn start(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn end(self) -> usize {
+        self.end as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn height(self) -> usize {
+        self.height as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn count(self) -> usize {
+        (self.end - self.start) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn span(self) -> usize {
+        self.span as usize
+    }
+}
+
+/// Lex-sorted surviving row heads and maximal right-branching intervals produced by
+/// [`mine_branch_intervals`] (shared by `SymbolTable` `LongPrefix` and `RadixMultiPrefix`).
+pub(crate) struct MinedCandidates<'a> {
     slices: Vec<&'a [u8]>,
     intervals: Vec<BranchInterval>,
     source_row_count: u32,
+    sampled_nonempty_count: u32,
 }
 
 impl<'a> MinedCandidates<'a> {
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.intervals.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn slices(&self) -> &[&'a [u8]] {
+        &self.slices
+    }
+
+    #[inline]
+    pub(crate) fn intervals(&self) -> &[BranchInterval] {
+        &self.intervals
+    }
+
+    /// True iff `iv` is a `17..=24 B` candidate whose 16-byte prefix occurs `>= 3x` as often in
+    /// the sorted sample (indicating byte 16 is a branching boundary better served by `table16`).
+    fn fails_parent_branch_guard(&self, iv: BranchInterval) -> bool {
+        let h = usize::from(iv.height);
+        if !(LONG_PREFIX_LEN_MIN..=PARENT_BRANCH_GUARD_LEN_MAX).contains(&h) {
+            return false;
+        }
+        let p16 = &self.slices[iv.start as usize][..usize::from(PHRASE_LEN_MAX)];
+        let start = iv.start as usize;
+        let end = iv.end as usize;
+        let lo = self.slices[..start].partition_point(|s| &s[..16] < p16);
+        let hi = end + self.slices[end..].partition_point(|s| &s[..16] <= p16);
+        (hi - lo) >= PARENT_BRANCH_FANOUT_MIN * (end - start)
     }
 
     /// Greedily select up to `max_prefixes` candidates by marginal net wire byte gain, accounting
@@ -80,7 +171,8 @@ impl<'a> MinedCandidates<'a> {
     }
 
     /// Select up to `max_prefixes` candidates with `iv.span >= min_span`, returning
-    /// `(selected_prefixes, sample_saved_bytes, sample_matched_rows)`.
+    /// `(selected_prefixes, sample_saved_bytes, sample_matched_rows)`. Returns empty when the
+    /// surviving set covers `< 15%` of `sampled_nonempty_count`.
     fn select_with_coverage(
         &self,
         max_prefixes: usize,
@@ -94,8 +186,8 @@ impl<'a> MinedCandidates<'a> {
         let mut covered_len = vec![0u16; self.slices.len()];
         let mut heap: BinaryHeap<(usize, Reverse<u32>)> =
             BinaryHeap::with_capacity(self.intervals.len());
-        for (ci, iv) in self.intervals.iter().enumerate() {
-            if iv.span < min_span {
+        for (ci, &iv) in self.intervals.iter().enumerate() {
+            if iv.span < min_span || self.fails_parent_branch_guard(iv) {
                 continue;
             }
             let count = (iv.end - iv.start) as f64;
@@ -142,6 +234,11 @@ impl<'a> MinedCandidates<'a> {
                 sample_matched_rows += 1;
             }
         }
+        if sample_matched_rows * 100
+            < (self.sampled_nonempty_count as usize) * LONG_PREFIX_MIN_COVERAGE_PERCENT
+        {
+            return (Vec::new(), 0, 0);
+        }
         (selected, sample_saved_bytes, sample_matched_rows)
     }
 }
@@ -171,10 +268,17 @@ pub(crate) fn estimate_sample_savings(
     max_prefixes: usize,
     token_bytes: f64,
 ) -> LongPrefixSavingsEstimate {
-    if sample_heads.len() < MIN_PREFIX_HITS || max_prefixes == 0 || full_nonempty_rows == 0 {
+    let min_hits = long_prefix_min_hits(sample_heads.len());
+    if sample_heads.len() < min_hits || max_prefixes == 0 || full_nonempty_rows == 0 {
         return LongPrefixSavingsEstimate::default();
     }
-    let mined = mine_branch_intervals(sample_heads, 0);
+    let mined = mine_branch_intervals(
+        sample_heads,
+        0,
+        LONG_PREFIX_LEN_MIN,
+        LONG_PREFIX_LEN_MAX,
+        min_hits,
+    );
     if mined.is_empty() {
         return LongPrefixSavingsEstimate::default();
     }
@@ -198,8 +302,10 @@ pub(crate) fn estimate_sample_savings(
 fn est_body_tokens(len: u16) -> f64 {
     if len == 0 {
         0.0
+    } else if usize::from(len) <= PARENT_BRANCH_GUARD_LEN_MAX {
+        (f64::from(len) / 8.0).max(1.0)
     } else {
-        (f64::from(len) / PRE_BPE_BYTES_PER_TOKEN).max(1.0)
+        (f64::from(len) / 6.0).max(1.0)
     }
 }
 
@@ -217,16 +323,21 @@ fn marginal_gain(iv: BranchInterval, covered_len: &[u16], row_scale: f64, token_
     saved_tokens * row_scale * token_bytes - (1.0 + f64::from(h))
 }
 
-fn filter_frequent_head4<'a>(train_heads: &[(&'a [u8], u32)]) -> Vec<(&'a [u8], u32)> {
+fn filter_frequent_head4<'a>(
+    train_heads: &[(&'a [u8], u32)],
+    min_len: usize,
+    max_len: usize,
+    min_hits: usize,
+) -> Vec<(&'a [u8], u32)> {
     let mut heads4: Vec<(u32, u32)> = Vec::new();
     for (pos, &(row, _)) in train_heads.iter().enumerate() {
-        if let Some(chunk) = row.first_chunk::<4>()
-            && row.len() >= LONG_PREFIX_LEN_MIN
+        if row.len() >= min_len
+            && let Some(chunk) = row.first_chunk::<4>()
         {
             heads4.push((u32::from_le_bytes(*chunk), narrow(pos)));
         }
     }
-    if heads4.len() < MIN_PREFIX_HITS {
+    if heads4.len() < min_hits {
         return Vec::new();
     }
     heads4.sort_unstable_by_key(|&(h4, _)| h4);
@@ -239,10 +350,10 @@ fn filter_frequent_head4<'a>(train_heads: &[(&'a [u8], u32)]) -> Vec<(&'a [u8], 
         while run_end < heads4.len() && heads4[run_end].0 == key {
             run_end += 1;
         }
-        if run_end - run_start >= MIN_PREFIX_HITS {
+        if run_end - run_start >= min_hits {
             for &(_, pos) in &heads4[run_start..run_end] {
                 let (row, row_idx) = train_heads[pos as usize];
-                tagged.push((&row[..row.len().min(LONG_PREFIX_LEN_MAX)], row_idx));
+                tagged.push((&row[..row.len().min(max_len)], row_idx));
             }
         }
         run_start = run_end;
@@ -251,19 +362,34 @@ fn filter_frequent_head4<'a>(train_heads: &[(&'a [u8], u32)]) -> Vec<(&'a [u8], 
 }
 
 /// Run the 4-byte head frequency prefilter, lexicographic sort, and monotone-stack maximal LCP
-/// extraction over `train_heads` (`<= 4,096` true row heads tagged with true `source_row_idx`).
-/// Exits in `< 20 µs` with an empty result when fewer than 3 rows share a 4-byte head and length
-/// `>= 17`.
-pub(super) fn mine_branch_intervals<'a>(
+/// extraction over `train_heads` (`<= 4,096` true row heads tagged with `source_row_idx`).
+///
+/// Parameterized by `(min_len, max_len, min_hits)` so both `SymbolTable` `LongPrefix` (`min_len =
+/// 17`, `max_len = 272`) and `RadixMultiPrefix` (`min_len = 4`, `max_len = 512`) share one miner.
+pub(crate) fn mine_branch_intervals<'a>(
     train_heads: &[(&'a [u8], u32)],
     source_row_count: u32,
+    min_len: usize,
+    max_len: usize,
+    min_hits: usize,
 ) -> MinedCandidates<'a> {
-    let mut tagged = filter_frequent_head4(train_heads);
-    if tagged.len() < MIN_PREFIX_HITS {
+    assert!(
+        min_len >= 4,
+        "4-byte head prefilter requires min_len >= 4 bytes"
+    );
+    assert!(max_len >= min_len, "max_len must be at least min_len");
+    assert!(
+        min_hits >= 2,
+        "a repeated prefix interval requires at least 2 hits"
+    );
+    let sampled_nonempty_count: u32 = narrow(train_heads.len());
+    let mut tagged = filter_frequent_head4(train_heads, min_len, max_len, min_hits);
+    if tagged.len() < min_hits {
         return MinedCandidates {
             slices: Vec::new(),
             intervals: Vec::new(),
             source_row_count,
+            sampled_nonempty_count,
         };
     }
 
@@ -284,8 +410,7 @@ pub(super) fn mine_branch_intervals<'a>(
             }
             stack.pop();
             let end: u32 = narrow(i + 1);
-            if usize::from(s_h) >= LONG_PREFIX_LEN_MIN && (end - s_left) as usize >= MIN_PREFIX_HITS
-            {
+            if usize::from(s_h) >= min_len && (end - s_left) as usize >= min_hits {
                 let mut min_idx = u32::MAX;
                 let mut max_idx = 0u32;
                 for &(_, row_idx) in &tagged[s_left as usize..end as usize] {
@@ -301,9 +426,7 @@ pub(super) fn mine_branch_intervals<'a>(
             }
             left = s_left;
         }
-        if usize::from(cur_lcp) >= LONG_PREFIX_LEN_MIN
-            && stack.last().is_none_or(|&(_, s_h)| s_h < cur_lcp)
-        {
+        if usize::from(cur_lcp) >= min_len && stack.last().is_none_or(|&(_, s_h)| s_h < cur_lcp) {
             stack.push((left, cur_lcp));
         }
     }
@@ -312,6 +435,7 @@ pub(super) fn mine_branch_intervals<'a>(
         slices,
         intervals,
         source_row_count,
+        sampled_nonempty_count,
     }
 }
 
@@ -461,22 +585,70 @@ fn drop_failing_leaves(
     );
 }
 
-/// Post-BPE validation pruner (zero retraining): computes exact body-token counts for every
-/// candidate `LongPrefix`, iteratively drops failing leaves so their hits re-attribute to shorter
-/// surviving ancestors before those ancestors are judged, and finally checks whole-tier wire
-/// break-even (including the 2-byte `prefix_count` header).
+struct PruneScoreParams {
+    eval_count: u32,
+    row_scale: f64,
+    token_bytes: f64,
+}
+
+#[inline]
+fn best_alive_parent(candidates: &[&[u8]], alive_map: &[usize], p: &[u8]) -> Option<usize> {
+    alive_map
+        .iter()
+        .copied()
+        .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
+        .max_by_key(|&j| candidates[j].len())
+}
+
+fn finalize_pruned_prefixes<'a>(
+    candidates: &[&'a [u8]],
+    alive_map: &[usize],
+    body_tokens: &[usize],
+    hits: &[u32],
+    params: PruneScoreParams,
+) -> (Vec<&'a [u8]>, f64) {
+    let mut total_hits = 0usize;
+    let mut total_savings = 0.0f64;
+    let mut total_wire = size_of::<u16>() as f64;
+    let mut surviving = Vec::with_capacity(alive_map.len());
+    for &i in alive_map {
+        let p = candidates[i];
+        let extra = body_tokens[i].saturating_sub(1);
+        total_hits += hits[i] as usize;
+        total_savings +=
+            f64::from(hits[i]) * params.row_scale * (extra as f64) * params.token_bytes;
+        total_wire += 1.0 + (p.len() as f64);
+        surviving.push(p);
+    }
+    let net_savings = total_savings - total_wire;
+    if total_hits * 100 < (params.eval_count as usize) * LONG_PREFIX_MIN_COVERAGE_PERCENT
+        || net_savings < LONG_PREFIX_NET_SAVINGS_MIN_BYTES
+    {
+        return (Vec::new(), 0.0);
+    }
+    (surviving, net_savings)
+}
+
+/// Post-BPE validation pruner (zero retraining): computes capped body-token counts for every
+/// candidate `LongPrefix` (breaking the pre-BPE stripping self-fulfilling prophecy), iteratively
+/// drops failing leaves so their hits re-attribute to shorter surviving ancestors before those
+/// ancestors are judged, enforces the `>= 15%` coverage and `>= 64 B` net-savings floor, and
+/// returns `(surviving_prefixes, net_savings_bytes)`.
 pub(super) fn validation_prune<'a>(
     candidates: &[&'a [u8]],
     eval_heads: &[(&[u8], u32)],
     row_scale: f64,
     token_bytes: f64,
     mut count_body_tokens: impl FnMut(&[u8]) -> usize,
-) -> Vec<&'a [u8]> {
+) -> (Vec<&'a [u8]>, f64) {
     if candidates.is_empty() || eval_heads.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0.0);
     }
     let m = candidates.len();
-    let body_tokens: Vec<usize> = candidates.iter().map(|&p| count_body_tokens(p)).collect();
+    let body_tokens: Vec<usize> = candidates
+        .iter()
+        .map(|&p| capped_body_tokens(count_body_tokens(p), p.len()))
+        .collect();
     let mut alive = vec![true; m];
     let mut alive_slices: Vec<&[u8]> = Vec::with_capacity(m);
     let mut alive_map: Vec<usize> = Vec::with_capacity(m);
@@ -493,7 +665,7 @@ pub(super) fn validation_prune<'a>(
             }
         }
         if alive_slices.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0.0);
         }
         let matcher = SliceLongPrefixMatcher::from_slices(&alive_slices);
         hits.fill(0);
@@ -507,13 +679,11 @@ pub(super) fn validation_prune<'a>(
         let mut any_failing = false;
         for &i in &alive_map {
             let p = candidates[i];
-            let best_parent = alive_map
-                .iter()
-                .copied()
-                .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
-                .max_by_key(|&j| candidates[j].len());
-            let extra_tokens = match best_parent {
-                Some(parent) => count_body_tokens(&p[candidates[parent].len()..]),
+            let extra_tokens = match best_alive_parent(candidates, &alive_map, p) {
+                Some(parent) => {
+                    let delta = &p[candidates[parent].len()..];
+                    capped_body_tokens(count_body_tokens(delta), delta.len())
+                }
                 None => body_tokens[i].saturating_sub(1),
             };
             let scaled_savings =
@@ -529,19 +699,15 @@ pub(super) fn validation_prune<'a>(
         drop_failing_leaves(candidates, &alive_map, &failing, &mut alive);
     }
 
-    // Whole-tier wire break-even check (accounting for the 2-byte `prefix_count` header).
-    let mut total_savings = 0.0f64;
-    let mut total_wire = size_of::<u16>() as f64;
-    let mut surviving = Vec::with_capacity(alive_map.len());
-    for &i in &alive_map {
-        let p = candidates[i];
-        let extra = body_tokens[i].saturating_sub(1);
-        total_savings += f64::from(hits[i]) * row_scale * (extra as f64) * token_bytes;
-        total_wire += 1.0 + (p.len() as f64);
-        surviving.push(p);
-    }
-    if total_savings <= total_wire {
-        return Vec::new();
-    }
-    surviving
+    finalize_pruned_prefixes(
+        candidates,
+        &alive_map,
+        &body_tokens,
+        &hits,
+        PruneScoreParams {
+            eval_count: narrow(eval_heads.len()),
+            row_scale,
+            token_bytes,
+        },
+    )
 }

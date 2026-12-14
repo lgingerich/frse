@@ -210,6 +210,28 @@ impl SymbolTable {
         let _ = self.decode_stream::<true, _>(SimdEmitter(simd), payload, tokens, target);
     }
 
+    /// Decode a contiguous span of tokens that may include self-delimiting token-0 `LongPrefix`
+    /// codes (`code >= body_count`) from `payload` into `target` using SIMD 16B/128B fast paths
+    /// without consulting per-row token counts.
+    #[inline(always)]
+    pub(crate) fn decode_tokens_long_prefix_simd<S: Simd>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &mut [u8],
+    ) {
+        if tokens.is_empty() || self.body_count == 0 {
+            return;
+        }
+        match self.width {
+            SymbolWidth::U8 => self.decode_u8_lp_simd(simd, &payload[tokens], target),
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                self.decode_u12_lp_tier_simd::<S, N>(simd, payload, tokens, target);
+            }),
+        }
+    }
+
     /// Decode one row's token range `tokens` from `payload` into `target` using SIMD, handling an
     /// optional token-0 `LongPrefix` when `self.has_long_prefixes()` is true.
     #[inline(always)]
@@ -540,6 +562,233 @@ impl SymbolTable {
         }
     }
 
+    /// 4-quarter batched `fearless_simd` decoder for `U8` and `U12` streams carrying self-delimiting
+    /// token-0 `LongPrefix` codes (`code >= body_count`) without consulting per-row token counts.
+    #[inline(always)]
+    pub(crate) fn decode_four_quarter_long_prefix<S: Simd>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        quarters: [(Range<usize>, &mut [u8]); 4],
+    ) {
+        if self.body_count == 0 || quarters.iter().all(|(tokens, _)| tokens.is_empty()) {
+            return;
+        }
+        match self.width {
+            SymbolWidth::U8 => self.decode_four_quarter_lp_u8(simd, payload, quarters),
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                self.decode_four_quarter_lp_u12_tier::<S, N>(simd, payload, quarters)
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn decode_four_quarter_lp_u8<S: Simd>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        [
+            (tokens0, quarter_out0),
+            (tokens1, quarter_out1),
+            (tokens2, quarter_out2),
+            (tokens3, quarter_out3),
+        ]: [(Range<usize>, &mut [u8]); 4],
+    ) {
+        let (table, lens) = self.tables_u8();
+        let (compressed0, compressed1, compressed2, compressed3) = (
+            &payload[tokens0],
+            &payload[tokens1],
+            &payload[tokens2],
+            &payload[tokens3],
+        );
+        let (decoded_tokens, [out_offset0, out_offset1, out_offset2, out_offset3]) =
+            decode_four_quarter_lp_quads::<S, 256, 4, 4>(
+                simd,
+                LpTables {
+                    sym: self,
+                    table,
+                    lens,
+                },
+                [compressed0, compressed1, compressed2, compressed3],
+                [
+                    &mut *quarter_out0,
+                    &mut *quarter_out1,
+                    &mut *quarter_out2,
+                    &mut *quarter_out3,
+                ],
+                |[chunk0, chunk1, chunk2, chunk3]| {
+                    [
+                        unpack_u8_quad(*chunk0),
+                        unpack_u8_quad(*chunk1),
+                        unpack_u8_quad(*chunk2),
+                        unpack_u8_quad(*chunk3),
+                    ]
+                },
+            );
+
+        for (compressed, quarter_out, out_offset) in [
+            (compressed0, quarter_out0, out_offset0),
+            (compressed1, quarter_out1, out_offset1),
+            (compressed2, quarter_out2, out_offset2),
+            (compressed3, quarter_out3, out_offset3),
+        ] {
+            self.decode_u8_lp_simd(
+                simd,
+                &compressed[decoded_tokens..],
+                &mut quarter_out[out_offset..],
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn decode_four_quarter_lp_u12_tier<S: Simd, const N: usize>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        [
+            (tokens0, quarter_out0),
+            (tokens1, quarter_out1),
+            (tokens2, quarter_out2),
+            (tokens3, quarter_out3),
+        ]: [(Range<usize>, &mut [u8]); 4],
+    ) {
+        let (table, lens) = self.tables_array::<N>();
+        let (shift0, shift1, shift2, shift3) = (
+            (tokens0.start & 1) * 4,
+            (tokens1.start & 1) * 4,
+            (tokens2.start & 1) * 4,
+            (tokens3.start & 1) * 4,
+        );
+        let streams = [
+            u12_quad_stream(payload, tokens0.start, tokens0.end),
+            u12_quad_stream(payload, tokens1.start, tokens1.end),
+            u12_quad_stream(payload, tokens2.start, tokens2.end),
+            u12_quad_stream(payload, tokens3.start, tokens3.end),
+        ];
+        let (decoded_tokens, [out_offset0, out_offset1, out_offset2, out_offset3]) =
+            decode_four_quarter_lp_quads::<S, N, 8, 6>(
+                simd,
+                LpTables {
+                    sym: self,
+                    table,
+                    lens,
+                },
+                streams,
+                [
+                    &mut *quarter_out0,
+                    &mut *quarter_out1,
+                    &mut *quarter_out2,
+                    &mut *quarter_out3,
+                ],
+                |[chunk0, chunk1, chunk2, chunk3]| {
+                    [
+                        unpack_u12_quad::<N>(*chunk0, shift0),
+                        unpack_u12_quad::<N>(*chunk1, shift1),
+                        unpack_u12_quad::<N>(*chunk2, shift2),
+                        unpack_u12_quad::<N>(*chunk3, shift3),
+                    ]
+                },
+            );
+
+        for (tokens, quarter_out, out_offset) in [
+            (tokens0, quarter_out0, out_offset0),
+            (tokens1, quarter_out1, out_offset1),
+            (tokens2, quarter_out2, out_offset2),
+            (tokens3, quarter_out3, out_offset3),
+        ] {
+            self.decode_u12_lp_tier_simd::<S, N>(
+                simd,
+                payload,
+                tokens.start + decoded_tokens..tokens.end,
+                &mut quarter_out[out_offset..],
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn decode_u8_lp_simd<S: Simd>(&self, simd: S, compressed: &[u8], target: &mut [u8]) {
+        let (table, lens) = self.tables_u8();
+        let tables = LpTables {
+            sym: self,
+            table,
+            lens,
+        };
+        let body_count = usize::from(self.body_count);
+        let mut token_index = 0usize;
+        let mut position = 0usize;
+        while let Some(chunk) = compressed
+            .get(token_index..)
+            .and_then(|slice| slice.first_chunk::<4>())
+        {
+            let codes = unpack_u8_quad(*chunk);
+            if quad_max(codes) < body_count
+                && let Some(window) = target
+                    .get_mut(position..)
+                    .and_then(|slice| slice.first_chunk_mut::<128>())
+            {
+                position += emit_four_tokens_128(SimdEmitter(simd), codes, table, lens, window);
+            } else {
+                for code in codes {
+                    emit_token_or_lp(simd, tables, code, target, &mut position);
+                }
+            }
+            token_index += 4;
+        }
+        for &code in &compressed[token_index..] {
+            emit_token_or_lp(simd, tables, usize::from(code), target, &mut position);
+        }
+    }
+
+    #[inline(always)]
+    fn decode_u12_lp_tier_simd<S: Simd, const N: usize>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        Range {
+            start: mut token_index,
+            end: token_end,
+        }: Range<usize>,
+        target: &mut [u8],
+    ) {
+        let (table, lens) = self.tables_array::<N>();
+        let tables = LpTables {
+            sym: self,
+            table,
+            lens,
+        };
+        let body_count = usize::from(self.body_count);
+        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
+        let mask = N - 1;
+        let bit_shift = (token_index & 1) * 4;
+        let mut byte_offset = u12_byte_offset(token_index);
+        let mut position = 0usize;
+        while token_index + 4 <= token_end
+            && let Some(chunk) = payload
+                .get(byte_offset..)
+                .and_then(|slice| slice.first_chunk::<8>())
+        {
+            let codes = unpack_u12_quad::<N>(*chunk, bit_shift);
+            if quad_max(codes) < body_count
+                && let Some(window) = target
+                    .get_mut(position..)
+                    .and_then(|slice| slice.first_chunk_mut::<128>())
+            {
+                position += emit_four_tokens_128(SimdEmitter(simd), codes, table, lens, window);
+            } else {
+                for code in codes {
+                    emit_token_or_lp(simd, tables, code, target, &mut position);
+                }
+            }
+            byte_offset += 6;
+            token_index += 4;
+        }
+        while token_index < token_end {
+            let code = read_u12_token(payload, token_index) & mask;
+            emit_token_or_lp(simd, tables, code, target, &mut position);
+            token_index += 1;
+        }
+    }
+
     /// Decode a `U8` token slice into `target` using 128B batched SIMD windows, falling back to
     /// 16B stores and then exact copies near the end.
     #[inline(always)]
@@ -703,6 +952,158 @@ fn four_quarter_chunks<const W: usize>(
         }
         _ => None,
     }
+}
+
+/// Borrowed `SymbolTable` + power-of-two padded decode arrays for `LongPrefix`-aware SIMD loops.
+#[derive(Clone, Copy)]
+struct LpTables<'a, const N: usize> {
+    sym: &'a SymbolTable,
+    table: &'a [[u8; 16]; N],
+    lens: &'a [u8; N],
+}
+
+#[inline(always)]
+fn quad_max(codes: [usize; 4]) -> usize {
+    codes[0].max(codes[1]).max(codes[2]).max(codes[3])
+}
+
+/// Emit one token that may be either a `table16` body phrase (`code < body_count`) or a
+/// self-delimiting token-0 `LongPrefix` (`code >= body_count`).
+#[inline(always)]
+fn emit_token_or_lp<S: Simd, const N: usize>(
+    simd: S,
+    tables: LpTables<'_, N>,
+    code: usize,
+    out: &mut [u8],
+    pos: &mut usize,
+) {
+    let body_count = usize::from(tables.sym.body_count);
+    if code < body_count {
+        if let Some(dst) = out
+            .get_mut(*pos..)
+            .and_then(|slice| slice.first_chunk_mut::<16>())
+        {
+            u8x16::from_slice(simd, &tables.table[code]).store_slice(dst);
+            *pos += usize::from(tables.lens[code]);
+        } else {
+            let len = usize::from(tables.lens[code]);
+            out[*pos..*pos + len].copy_from_slice(&tables.table[code][..len]);
+            *pos += len;
+        }
+    } else {
+        let prefix = tables.sym.long_prefix(code - body_count);
+        out[*pos..*pos + prefix.len()].copy_from_slice(prefix);
+        *pos += prefix.len();
+    }
+}
+
+/// Each quarter's 16-byte output window at its offset, or `None` once any quarter has fewer
+/// than 16 bytes left.
+#[inline(always)]
+fn four_quarter_chunks16(
+    [out0, out1, out2, out3]: [&mut [u8]; 4],
+    [offset0, offset1, offset2, offset3]: [usize; 4],
+) -> Option<[&mut [u8; 16]; 4]> {
+    match (
+        out0.get_mut(offset0..)
+            .and_then(|slice| slice.first_chunk_mut::<16>()),
+        out1.get_mut(offset1..)
+            .and_then(|slice| slice.first_chunk_mut::<16>()),
+        out2.get_mut(offset2..)
+            .and_then(|slice| slice.first_chunk_mut::<16>()),
+        out3.get_mut(offset3..)
+            .and_then(|slice| slice.first_chunk_mut::<16>()),
+    ) {
+        (Some(w0), Some(w1), Some(w2), Some(w3)) => Some([w0, w1, w2, w3]),
+        _ => None,
+    }
+}
+
+/// Emit one token step across all 4 quarters, using interleaved 16B SIMD stores when all 4
+/// codes are body phrases (`< body_count`) and all 4 outputs have 16B headroom, and handling
+/// `LongPrefix` / tail tokens per-quarter otherwise.
+#[inline(always)]
+fn emit_step_four_quarter_lp<S: Simd, const N: usize>(
+    simd: S,
+    tables: LpTables<'_, N>,
+    step_codes: [usize; 4],
+    [out0, out1, out2, out3]: [&mut [u8]; 4],
+    offsets: &mut [usize; 4],
+) {
+    let body_count = usize::from(tables.sym.body_count);
+    if quad_max(step_codes) < body_count
+        && let Some([w0, w1, w2, w3]) =
+            four_quarter_chunks16([&mut *out0, &mut *out1, &mut *out2, &mut *out3], *offsets)
+    {
+        u8x16::from_slice(simd, &tables.table[step_codes[0]]).store_slice(w0);
+        u8x16::from_slice(simd, &tables.table[step_codes[1]]).store_slice(w1);
+        u8x16::from_slice(simd, &tables.table[step_codes[2]]).store_slice(w2);
+        u8x16::from_slice(simd, &tables.table[step_codes[3]]).store_slice(w3);
+        offsets[0] += usize::from(tables.lens[step_codes[0]]);
+        offsets[1] += usize::from(tables.lens[step_codes[1]]);
+        offsets[2] += usize::from(tables.lens[step_codes[2]]);
+        offsets[3] += usize::from(tables.lens[step_codes[3]]);
+        return;
+    }
+    emit_token_or_lp(simd, tables, step_codes[0], out0, &mut offsets[0]);
+    emit_token_or_lp(simd, tables, step_codes[1], out1, &mut offsets[1]);
+    emit_token_or_lp(simd, tables, step_codes[2], out2, &mut offsets[2]);
+    emit_token_or_lp(simd, tables, step_codes[3], out3, &mut offsets[3]);
+}
+
+/// Run the batched 4-quarter `LongPrefix`-aware SIMD loop across four disjoint streams until any
+/// quarter runs out of `W`-byte 4-token chunks. Pure body-only quads hit the zero-bounds-check
+/// 128B-window SIMD path; mixed quads interleave all 4 quarters token-by-token so `LongPrefix`
+/// copies in one quarter never stall the other three.
+#[inline(always)]
+fn decode_four_quarter_lp_quads<S: Simd, const N: usize, const W: usize, const STRIDE: usize>(
+    simd: S,
+    tables: LpTables<'_, N>,
+    streams: [&[u8]; 4],
+    [out0, out1, out2, out3]: [&mut [u8]; 4],
+    unpack: impl Fn([&[u8; W]; 4]) -> [[usize; 4]; 4],
+) -> (usize, [usize; 4]) {
+    let body_count = usize::from(tables.sym.body_count);
+    let mut quad_count = 0usize;
+    let mut offsets = [0usize; 4];
+
+    while let Some(chunks) = four_quarter_chunks::<W>(streams, [quad_count * STRIDE; 4]) {
+        let codes = unpack(chunks);
+        let max_code = quad_max(codes[0])
+            .max(quad_max(codes[1]))
+            .max(quad_max(codes[2]))
+            .max(quad_max(codes[3]));
+        if max_code < body_count
+            && let Some(windows) =
+                four_quarter_windows([&mut *out0, &mut *out1, &mut *out2, &mut *out3], offsets)
+        {
+            let advance = emit_four_tokens_four_quarter_128_simd(
+                simd,
+                codes,
+                tables.table,
+                tables.lens,
+                windows,
+            );
+            offsets[0] += advance[0];
+            offsets[1] += advance[1];
+            offsets[2] += advance[2];
+            offsets[3] += advance[3];
+            quad_count += 1;
+            continue;
+        }
+        for k in 0..4 {
+            emit_step_four_quarter_lp(
+                simd,
+                tables,
+                [codes[0][k], codes[1][k], codes[2][k], codes[3][k]],
+                [&mut *out0, &mut *out1, &mut *out2, &mut *out3],
+                &mut offsets,
+            );
+        }
+        quad_count += 1;
+    }
+
+    (quad_count * 4, offsets)
 }
 
 /// Each quarter's 128-byte output window at its offset, or `None` once any quarter has fewer
@@ -917,6 +1318,159 @@ mod tests {
                     // Sentinel bytes past `prefix_len` must remain untouched.
                     assert!(prefix_buf[prefix_len..].iter().all(|&b| b == 0xCC));
                 }
+            }
+        }
+    }
+
+    struct LpStreamFixture {
+        table: SymbolTable,
+        payload: Vec<u8>,
+        expected: Vec<u8>,
+        row_tok_ends: Vec<u32>,
+        row_byte_ends: Vec<u32>,
+        tok_count: u32,
+    }
+
+    fn build_lp_stream_fixture(
+        width: SymbolWidth,
+        body_count: usize,
+        lp_list: &[&[u8]],
+    ) -> LpStreamFixture {
+        let phrases: Vec<Vec<u8>> = (0..body_count)
+            .map(|i| {
+                (0..(i % 16) + 1)
+                    .map(|j| b'a' + narrow::<u8, _>((i * 7 + j * 5) % 26))
+                    .collect()
+            })
+            .collect();
+        let cap = symbol_table_capacity(width, body_count + lp_list.len());
+        let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
+        for (i, p) in phrases.iter().enumerate() {
+            lens_pad[i] = narrow(p.len());
+            table16[i][..p.len()].copy_from_slice(p);
+        }
+        let mut lp_offsets = vec![0u32];
+        let mut lp_bytes = Vec::new();
+        for &p in lp_list {
+            lp_bytes.extend_from_slice(p);
+            lp_offsets.push(narrow(lp_bytes.len()));
+        }
+        let table = SymbolTable::new_with_long_prefixes(
+            width,
+            lens_pad,
+            table16,
+            narrow(body_count),
+            16,
+            (lp_offsets, lp_bytes),
+        );
+
+        let mut codes = Vec::new();
+        let mut row_tok_ends = vec![0u32];
+        let mut row_byte_ends = vec![0u32];
+        let mut expected = Vec::new();
+        for r in 0..160usize {
+            if r % 4 != 3 {
+                let lp_idx = r % lp_list.len();
+                codes.push(body_count + lp_idx);
+                expected.extend_from_slice(lp_list[lp_idx]);
+            }
+            let body_toks = match r % 5 {
+                0 => 0,  // exact LongPrefix-only row
+                1 => 1,  // 1 LP + 1 body
+                2 => 3,  // short row
+                3 => 18, // long body-only run triggering 128B quads
+                _ => 7,
+            };
+            for t in 0..body_toks {
+                let c = (r * 13 + t * 7) % body_count;
+                codes.push(c);
+                expected.extend_from_slice(&phrases[c]);
+            }
+            row_tok_ends.push(narrow(codes.len()));
+            row_byte_ends.push(narrow(expected.len()));
+        }
+        let payload = pack_test_codes(width, &codes);
+        LpStreamFixture {
+            table,
+            payload,
+            expected,
+            row_tok_ends,
+            row_byte_ends,
+            tok_count: narrow(codes.len()),
+        }
+    }
+
+    fn pack_test_codes(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
+        match width {
+            SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
+            SymbolWidth::U12 => {
+                let mut bytes = Vec::with_capacity(codes.len() * 3 / 2 + 2);
+                let mut iter = codes.iter().copied();
+                while let Some(c0) = iter.next() {
+                    if let Some(c1) = iter.next() {
+                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
+                        bytes.push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
+                        bytes.push(narrow::<u8, _>(c1 >> 4));
+                    } else {
+                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
+                        bytes.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
+                    }
+                }
+                bytes
+            }
+        }
+    }
+
+    #[test]
+    fn four_quarter_long_prefix_matches_reference_u8_and_u12() {
+        let lp_list: [&[u8]; 3] = [
+            b"https://service.example.org/v1/",
+            b"arn:aws:lambda:us-west-2:123456789012:function:",
+            &[b'Q'; 96],
+        ];
+        for (width, body_count) in [(SymbolWidth::U8, 48usize), (SymbolWidth::U12, 300usize)] {
+            let fx = build_lp_stream_fixture(width, body_count, &lp_list);
+            let tok_count = fx.tok_count as usize;
+            let mut single_out = vec![0xA5u8; fx.expected.len()];
+            dispatch!(Level::new(), simd => {
+                fx.table.decode_tokens_long_prefix_simd(
+                    simd,
+                    &fx.payload,
+                    0..tok_count,
+                    &mut single_out,
+                );
+            });
+            assert_eq!(single_out, fx.expected);
+
+            for shift in [0usize, 1, 2, 3] {
+                let (q1, q2, q3) = (40 + shift, 80 + shift, 120 + shift);
+                let mut q_out = vec![0x5Au8; fx.expected.len()];
+                let (o1, o2, o3) = (
+                    fx.row_byte_ends[q1] as usize,
+                    fx.row_byte_ends[q2] as usize,
+                    fx.row_byte_ends[q3] as usize,
+                );
+                let (t1, t2, t3) = (
+                    fx.row_tok_ends[q1] as usize,
+                    fx.row_tok_ends[q2] as usize,
+                    fx.row_tok_ends[q3] as usize,
+                );
+                let (first_half, second_half) = q_out.split_at_mut(o2);
+                let (out0, out1) = first_half.split_at_mut(o1);
+                let (out2, out3) = second_half.split_at_mut(o3 - o2);
+                dispatch!(Level::new(), simd => {
+                    fx.table.decode_four_quarter_long_prefix(
+                        simd,
+                        &fx.payload,
+                        [
+                            (0..t1, out0),
+                            (t1..t2, out1),
+                            (t2..t3, out2),
+                            (t3..tok_count, out3),
+                        ],
+                    );
+                });
+                assert_eq!(q_out, fx.expected, "width={width:?} shift={shift}");
             }
         }
     }

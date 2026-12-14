@@ -110,6 +110,9 @@ pub(in crate::block) struct AnchorSample<'a> {
     /// Valid sampled rows with `row.len() > standard_cp_len` whose post-`Delta16` suffix is empty
     /// (exact repeats of the previous non-empty row in the same 16-row group).
     pub(super) delta16_zero_suffix_rows: u32,
+    /// Valid sampled rows with `plen > 0 && suffix_len > 0` (rows cut mid-string by `Delta16`,
+    /// excluding group leaders and exact-duplicate zero-suffix rows).
+    pub(super) delta16_split_rows: u32,
     /// Full-block scaled `IndexedPackedU32` wire bytes for post-`standard_cp_len` `Delta16`
     /// `prefix_lens`.
     pub(super) delta16_plen_wire_scaled: u64,
@@ -260,6 +263,7 @@ struct PostPrefixStats {
     delta16_saved_bytes: u32,
     delta16_body_bytes: u32,
     delta16_zero_suffix_rows: u32,
+    delta16_split_rows: u32,
     delta16_plen_wire_scaled: u64,
 }
 
@@ -295,6 +299,7 @@ fn compute_post_prefix_stats(
     let mut delta16_saved_bytes = 0u32;
     let mut delta16_body_bytes = 0u32;
     let mut delta16_zero_suffix_rows = 0u32;
+    let mut delta16_split_rows = 0u32;
     let mut d16_plens = Vec::with_capacity(sample_slots.len());
 
     for group in sample_slots.chunks(DELTA16_GROUP_SIZE) {
@@ -317,6 +322,7 @@ fn compute_post_prefix_stats(
                 delta16_saved_bytes += narrow::<u32, _>(plen);
                 delta16_body_bytes += narrow::<u32, _>(suffix_len);
                 delta16_zero_suffix_rows += u32::from(suffix_len == 0);
+                delta16_split_rows += u32::from(plen > 0 && suffix_len > 0);
                 if hist_total < SAMPLE_BYTES_MAX {
                     let take = body
                         .len()
@@ -351,6 +357,7 @@ fn compute_post_prefix_stats(
         delta16_saved_bytes,
         delta16_body_bytes,
         delta16_zero_suffix_rows,
+        delta16_split_rows,
         delta16_plen_wire_scaled,
     }
 }
@@ -396,16 +403,7 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
     let (tally, incidence) = tally_sample_chunks(&sample_slots, sampled_valid_count, chunk_count);
 
     let valid_count = rows.len() - rows.null_count();
-    let radix = if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
-        RadixSample::from_source(rows)
-    } else {
-        RadixSample::from_telemetry(
-            radix_rows,
-            tally.telemetry.byte_mask,
-            tally.telemetry.tail_byte_mask,
-            tally.telemetry.length_histogram,
-        )
-    };
+    let radix = build_radix_sample(rows, radix_rows, &tally.telemetry, valid_count);
     let sample_const_prefix = tally.const_prefix.unwrap_or(&[]);
     let standard_cp_len = resolve_standard_cp_len(
         sample_const_prefix,
@@ -451,7 +449,26 @@ pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) ->
         delta16_saved_bytes: post.delta16_saved_bytes,
         delta16_body_bytes: post.delta16_body_bytes,
         delta16_zero_suffix_rows: post.delta16_zero_suffix_rows,
+        delta16_split_rows: post.delta16_split_rows,
         delta16_plen_wire_scaled: post.delta16_plen_wire_scaled,
+    }
+}
+
+fn build_radix_sample<'a, R: RowSource<'a>>(
+    rows: &R,
+    radix_rows: Vec<&'a [u8]>,
+    telemetry: &RadixTelemetry,
+    valid_count: usize,
+) -> RadixSample<'a> {
+    if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
+        RadixSample::from_source(rows)
+    } else {
+        RadixSample::from_telemetry(
+            radix_rows,
+            telemetry.byte_mask,
+            telemetry.tail_byte_mask,
+            telemetry.length_histogram,
+        )
     }
 }
 

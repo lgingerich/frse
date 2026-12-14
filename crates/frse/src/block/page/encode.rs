@@ -12,14 +12,18 @@ use crate::block::encode::estimate::{ModeEstimate, estimate_block_mode};
 use crate::block::encode::inspect::{AnchorSample, collect_anchor_sample};
 use crate::block::encode::radix_prefix::{
     DeferredRadixMultiPrefix, RadixMultiPrefixResult, try_discover_and_emit_radix_multi_prefix,
-    try_replace_with_deferred_radix_multi_prefix,
+    try_emit_radix_multi_prefix_with_kept, try_replace_with_deferred_radix_multi_prefix,
 };
 use crate::block::encode::residual::{
     DeferredRadix, EmittedResidual, FastResidual, emit_deferred_radix_or_raw_into,
     emit_fast_residual_into, emit_or_defer_radix4_into, emit_or_defer_radix64_into, emit_raw_into,
-    emit_symbol_or_radix_or_raw_into, select_symbol_table,
+    emit_symbol_or_radix_or_raw_into, select_symbol_table, try_emit_prebuilt_radix4_into,
+    try_emit_radix64_into,
 };
-use crate::block::encode::select::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block};
+use crate::block::encode::select::{
+    BlockPlan, FramedPlan, PrebuiltRadix, PrebuiltRadixPlan, WholeDictionaryCandidate,
+    plan_block_for_encode,
+};
 use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
 use crate::block::layout::{
     BlockHeader, BuilderCheckpoint, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY,
@@ -321,30 +325,32 @@ fn encode_source_into<'a, R: RowSource<'a>>(
 
     let sample = collect_anchor_sample(&rows);
     let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
-    let (rows, framed_plan) = match plan_block(
+    let (plan, prebuilt_radix) = plan_block_for_encode(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Included,
-    ) {
+    );
+    let (rows, framed_plan, prebuilt_radix) = match plan {
         BlockPlan::WholeDictionary => {
             match encode_whole_dictionary_into(rows, &effective_config, scratch, out)? {
                 WholeDictOutcome::Emitted => return Ok(()),
                 WholeDictOutcome::Fallback(rows) => {
-                    let framed = match plan_block(
+                    let (fb_plan, fb_prebuilt) = plan_block_for_encode(
                         &sample,
                         &effective_config,
                         WholeDictionaryCandidate::Excluded,
-                    ) {
+                    );
+                    let framed = match fb_plan {
                         BlockPlan::Framed(framed) => framed,
                         BlockPlan::WholeDictionary => {
                             unreachable!("WholeDictionary disabled on fallback selection")
                         }
                     };
-                    (rows, framed)
+                    (rows, framed, fb_prebuilt)
                 }
             }
         }
-        BlockPlan::Framed(framed) => (rows, framed),
+        BlockPlan::Framed(framed) => (rows, framed, prebuilt_radix),
     };
 
     let mut ctx = FramedEmitCtx {
@@ -352,7 +358,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
         extra_flags: 0,
         scratch,
     };
-    encode_framed_plan_appending(rows, framed_plan, &sample, &mut ctx, out)
+    encode_framed_plan_appending(rows, framed_plan, prebuilt_radix, &sample, &mut ctx, out)
 }
 
 struct FramedEmitCtx<'a> {
@@ -372,11 +378,12 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
 ) -> Result<(), FrseError> {
     let sample = collect_anchor_sample(&rows);
     let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
-    let plan = match plan_block(
+    let (raw_plan, prebuilt_radix) = plan_block_for_encode(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Excluded,
-    ) {
+    );
+    let plan = match raw_plan {
         BlockPlan::Framed(framed) => framed,
         BlockPlan::WholeDictionary => {
             unreachable!("WholeDictionary excluded for framed encoding")
@@ -387,27 +394,58 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
         extra_flags,
         scratch,
     };
-    encode_framed_plan_appending(rows, plan, &sample, &mut ctx, out)
+    encode_framed_plan_appending(rows, plan, prebuilt_radix, &sample, &mut ctx, out)
 }
 
 fn encode_framed_plan_appending<'a, R: RowSource<'a>>(
     rows: R,
     plan: FramedPlan,
+    prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
     sample: &AnchorSample<'a>,
     ctx: &mut FramedEmitCtx<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     match plan {
         FramedPlan::RadixFast(radix) if radix.anchor_mode == AnchorMode::Delta16 => {
-            encode_delta16_appending(rows, sample, ctx, false, out)
+            encode_delta16_appending(rows, sample, ctx, false, prebuilt_radix, out)
         }
-        FramedPlan::RadixFast(_) => encode_direct_appending(rows, sample, ctx, false, out),
+        FramedPlan::RadixFast(_) => {
+            encode_direct_appending(rows, sample, ctx, false, prebuilt_radix, out)
+        }
         FramedPlan::Delta16 { skip_symbol } => {
-            encode_delta16_appending(rows, sample, ctx, skip_symbol, out)
+            encode_delta16_appending(rows, sample, ctx, skip_symbol, None, out)
         }
         FramedPlan::Direct { skip_symbol } => {
-            encode_direct_appending(rows, sample, ctx, skip_symbol, out)
+            encode_direct_appending(rows, sample, ctx, skip_symbol, None, out)
         }
+    }
+}
+
+fn try_emit_prebuilt_radix_into<'a, R: RowSource<'a>>(
+    residuals: &R,
+    prebuilt: PrebuiltRadix,
+    total_residual_bytes: usize,
+    ceiling_bytes: usize,
+    extra_meta_bytes: usize,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<Option<EmittedResidual>, FrseError> {
+    match prebuilt {
+        PrebuiltRadix::Radix4(candidate) => try_emit_prebuilt_radix4_into(
+            residuals,
+            &candidate,
+            total_residual_bytes,
+            ceiling_bytes,
+            extra_meta_bytes,
+            builder,
+        ),
+        PrebuiltRadix::Radix64(candidate) => try_emit_radix64_into(
+            residuals,
+            total_residual_bytes,
+            ceiling_bytes,
+            extra_meta_bytes,
+            candidate,
+            builder,
+        ),
     }
 }
 
@@ -657,11 +695,57 @@ fn delta16_const_prefix<'a, R: RowSource<'a>>(
     (exact_cp, cp)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16 residual dispatch helper"
+)]
+fn emit_delta16_residuals_into<'a, R: RowSource<'a>>(
+    residual_view: &Delta16Residuals<'_, R>,
+    cp_len: usize,
+    total_res: usize,
+    raw_group_offsets: bool,
+    skip_symbol: bool,
+    prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
+    ctx: &mut FramedEmitCtx<'_>,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<EmittedResidual, FrseError> {
+    if total_res == 0 && cp_len > 0 {
+        return emit_raw_into(residual_view, 0, raw_group_offsets, builder);
+    }
+    if let Some(PrebuiltRadixPlan::Delta16 {
+        expected_cp_len,
+        radix,
+    }) = prebuilt_radix
+        && cp_len == expected_cp_len as usize
+        && let Some(emitted) = try_emit_prebuilt_radix_into(
+            residual_view,
+            radix,
+            total_res,
+            wire_cost::raw_residual_wire_len(residual_view.len(), total_res, raw_group_offsets),
+            0,
+            builder,
+        )?
+    {
+        return Ok(emitted);
+    }
+    emit_framed_residuals_into(
+        residual_view,
+        None,
+        total_res,
+        raw_group_offsets,
+        false,
+        skip_symbol,
+        ctx,
+        builder,
+    )
+}
+
 fn encode_delta16_appending<'a, R: RowSource<'a>>(
     rows: R,
     sample: &AnchorSample<'a>,
     ctx: &mut FramedEmitCtx<'_>,
     skip_symbol: bool,
+    prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
@@ -697,20 +781,16 @@ fn encode_delta16_appending<'a, R: RowSource<'a>>(
         prefix_lens: &prefix_lens,
         cp_len: cp.len(),
     };
-    let emitted = if total_res == 0 && !cp.is_empty() {
-        emit_raw_into(&residual_view, 0, raw_group_offsets, &mut builder)?
-    } else {
-        emit_framed_residuals_into(
-            &residual_view,
-            None,
-            total_res,
-            raw_group_offsets,
-            false,
-            skip_symbol,
-            ctx,
-            &mut builder,
-        )?
-    };
+    let emitted = emit_delta16_residuals_into(
+        &residual_view,
+        cp.len(),
+        total_res,
+        raw_group_offsets,
+        skip_symbol,
+        prebuilt_radix,
+        ctx,
+        &mut builder,
+    )?;
 
     let mut flags =
         base_flags(null_count, row_count, all_ascii, ctx.config.checksum()) | ctx.extra_flags;
@@ -936,7 +1016,7 @@ fn try_direct_radix_fast_paths<'a, R: RowSource<'a>>(
     let mut deferred_rmp = None;
     if allow_prefix_framing {
         let rmp_ceiling = direct_rmp_ceiling(plan, row_count, total_raw_bytes);
-        match try_discover_and_emit_radix_multi_prefix(rows, &sample.radix, rmp_ceiling, builder)? {
+        match try_discover_and_emit_radix_multi_prefix(rows, sample, rmp_ceiling, builder)? {
             RadixMultiPrefixResult::Emitted(emitted) => {
                 return Ok(DirectRadixFastOutcome::Emitted {
                     emitted,
@@ -1069,11 +1149,75 @@ fn build_direct_const_prefix_plan<'a, R: RowSource<'a>>(
     }
 }
 
+/// Fast-path emission using the pre-discovered Tier-1 `Direct` Radix candidate, avoiding
+/// redundant `detect_exact_const_prefix`, `Radix4Candidate::discover`, entropy checks, and
+/// `RadixMultiPrefix` discovery. Returns `Ok(None)` (leaving `builder` rolled back) if the full
+/// block diverges from the sample.
+fn try_emit_prebuilt_direct_radix<'a, R: RowSource<'a>>(
+    rows: &R,
+    sample: &AnchorSample<'a>,
+    prebuilt: PrebuiltRadixPlan<'a>,
+    (null_count, total_raw_bytes): (u32, usize),
+    config: &CodecConfig,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<Option<(EmittedResidual, Option<bool>, bool)>, FrseError> {
+    match prebuilt {
+        PrebuiltRadixPlan::DirectPlain(radix) => {
+            if let Some(emitted) = try_emit_prebuilt_radix_into(
+                rows,
+                radix,
+                total_raw_bytes,
+                total_raw_bytes,
+                0,
+                builder,
+            )? {
+                return Ok(Some((emitted, None, false)));
+            }
+        }
+        PrebuiltRadixPlan::DirectMultiPrefix { kept } => {
+            if let RadixMultiPrefixResult::Emitted(emitted) =
+                try_emit_radix_multi_prefix_with_kept(rows, &kept, total_raw_bytes, builder)?
+            {
+                return Ok(Some((emitted, None, true)));
+            }
+        }
+        PrebuiltRadixPlan::DirectConstPrefix {
+            expected_cp_len,
+            radix,
+        } => {
+            let plan =
+                build_direct_const_prefix_plan(rows, sample, config, null_count, total_raw_bytes);
+            if plan.cp.len() == expected_cp_len as usize && plan.body_bytes > 0 {
+                let (radix_ceiling, radix_extra_meta) =
+                    direct_radix_ceiling(&plan, rows.len(), total_raw_bytes);
+                let stripped = ConstPrefixStripped {
+                    rows,
+                    cp_len: plan.cp.len(),
+                };
+                if let Some(mut emitted) = try_emit_prebuilt_radix_into(
+                    &stripped,
+                    radix,
+                    plan.body_bytes,
+                    radix_ceiling,
+                    radix_extra_meta,
+                    builder,
+                )? {
+                    let used_cp = emit_optional_direct_cp(&plan, &mut emitted, builder)?;
+                    return Ok(Some((emitted, used_cp, false)));
+                }
+            }
+        }
+        PrebuiltRadixPlan::Delta16 { .. } => {}
+    }
+    Ok(None)
+}
+
 fn encode_direct_appending<'a, R: RowSource<'a>>(
     rows: R,
     sample: &AnchorSample<'a>,
     ctx: &mut FramedEmitCtx<'_>,
     skip_symbol: bool,
+    prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
@@ -1087,22 +1231,33 @@ fn encode_direct_appending<'a, R: RowSource<'a>>(
     let null_count = push_optional_validity(&rows, ctx.config, &mut builder)?;
     emit_row_lens_section(&row_out_offsets, &mut builder)?;
 
-    let branch_cp = builder.checkpoint();
-    let branch_base_len = builder.buf_mut().len();
-    let plan =
-        build_direct_const_prefix_plan(&rows, sample, ctx.config, null_count, total_raw_bytes);
-
-    let (emitted, used_cp, used_rmp) = emit_direct_payload_and_prefix(
-        &rows,
-        sample,
-        &plan,
-        total_raw_bytes,
-        branch_cp,
-        branch_base_len,
-        skip_symbol,
-        ctx,
-        &mut builder,
-    )?;
+    let (emitted, used_cp, used_rmp) = if let Some(prebuilt) = prebuilt_radix
+        && let Some(done) = try_emit_prebuilt_direct_radix(
+            &rows,
+            sample,
+            prebuilt,
+            (null_count, total_raw_bytes),
+            ctx.config,
+            &mut builder,
+        )? {
+        done
+    } else {
+        let branch_cp = builder.checkpoint();
+        let branch_base_len = builder.buf_mut().len();
+        let plan =
+            build_direct_const_prefix_plan(&rows, sample, ctx.config, null_count, total_raw_bytes);
+        emit_direct_payload_and_prefix(
+            &rows,
+            sample,
+            &plan,
+            total_raw_bytes,
+            branch_cp,
+            branch_base_len,
+            skip_symbol,
+            ctx,
+            &mut builder,
+        )?
+    };
 
     finish_direct_header(
         builder,

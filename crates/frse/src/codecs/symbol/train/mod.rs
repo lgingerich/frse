@@ -21,11 +21,12 @@ use bpe::{
     run_token_bpe,
 };
 pub(crate) use long_prefix::{
-    LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, estimate_sample_savings,
+    BranchInterval, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
+    MinedCandidates, estimate_sample_savings, mine_branch_intervals,
 };
 use long_prefix::{
-    MinedCandidates, SliceLongPrefixMatcher, mine_branch_intervals, strip_train_samples,
-    validation_prune,
+    LONG_PREFIX_NET_SAVINGS_MIN_BYTES, LONG_PREFIX_NET_SAVINGS_MIN_RATIO, SliceLongPrefixMatcher,
+    long_prefix_min_hits, strip_train_samples, validation_prune,
 };
 use lpm_bpe::{LpmBpeStage, run_lpm_bpe_u12};
 use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
@@ -33,7 +34,10 @@ use sample::{TrainingSplit, collect_training_and_validation_samples};
 
 use super::encode::SymbolEncoder;
 use super::index::{PhraseIndex, Short2Scratch};
-use super::{LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
+use super::{
+    LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
+    symbol_table_capacity,
+};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
@@ -557,7 +561,14 @@ fn maybe_mine_long_prefixes<'a>(
     if !schedule.mine_long_prefixes || split.train_heads.is_empty() {
         return None;
     }
-    let mined = mine_branch_intervals(&split.train_heads, split.source_row_count);
+    let min_hits = long_prefix_min_hits(split.train_heads.len());
+    let mined = mine_branch_intervals(
+        &split.train_heads,
+        split.source_row_count,
+        LONG_PREFIX_LEN_MIN,
+        LONG_PREFIX_LEN_MAX,
+        min_hits,
+    );
     (!mined.is_empty()).then_some(mined)
 }
 
@@ -587,8 +598,9 @@ fn train_heads_scale(split: &TrainingSplit<'_>, schedule: StageSchedule) -> f64 
     ((schedule.projected_valid_nonempty as f64) / (split.train_heads.len() as f64)).max(1.0)
 }
 
-/// Prune `candidates` against `slot`'s loaded body table on `split`'s validation/training heads
-/// and store the surviving `LongPrefix`es onto `slot`.
+/// Prune `candidates` against `slot`'s loaded body table on `split`'s validation/training heads,
+/// verify the surviving set clears the whole-tier `>= 2.0%` (and `>= 64 B`) net wire savings gate
+/// against estimated `Symbol` wire bytes, and store the surviving `LongPrefix`es onto `slot`.
 fn prune_and_attach_long_prefixes<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
@@ -597,13 +609,13 @@ fn prune_and_attach_long_prefixes<'a>(
     split: &TrainingSplit<'a>,
     schedule: StageSchedule,
 ) {
-    let token_bytes = match slot {
-        TableSlot::U8Stash => 1.0,
-        TableSlot::Active => 1.5,
+    let (width, token_bytes) = match slot {
+        TableSlot::U8Stash => (SymbolWidth::U8, 1.0),
+        TableSlot::Active => (SymbolWidth::U12, 1.5),
     };
     bpe.ensure_loaded(slot, short2);
     let (eval_heads, eval_row_scale) = eval_heads_and_scale(split, schedule);
-    let surviving = {
+    let (surviving, net_savings) = {
         let table_bytes = bpe.candidate_table(slot).bytes.as_slice();
         let index = &bpe.index;
         let single = &bpe.loaded_single;
@@ -611,9 +623,28 @@ fn prune_and_attach_long_prefixes<'a>(
             count_tokens_with(index, short2, p, table_bytes, single)
         })
     };
+    let keep = if !surviving.is_empty() && net_savings >= LONG_PREFIX_NET_SAVINGS_MIN_BYTES {
+        let (eval_samples, eval_is_head, eval_scale, _) =
+            split.eval_samples(u64_to_usize(schedule.projected_raw));
+        let lp_matcher = SliceLongPrefixMatcher::from_slices(&surviving);
+        let table_bytes = bpe.candidate_table(slot).bytes.as_slice();
+        let mut eval_tokens = 0usize;
+        for (&row, &is_head) in eval_samples.iter().zip(eval_is_head) {
+            eval_tokens +=
+                count_row_tokens_with_lp(bpe, short2, table_bytes, row, is_head, &lp_matcher);
+        }
+        let lp_table_bytes =
+            size_of::<u16>() + surviving.iter().map(|p| 1 + p.len()).sum::<usize>();
+        let est_sym_wire = (bpe.candidate_table(slot).wire_len() + lp_table_bytes) as f64
+            + (width.payload_byte_len(eval_tokens as u64) as f64) * eval_scale;
+        net_savings >= est_sym_wire * LONG_PREFIX_NET_SAVINGS_MIN_RATIO
+    } else {
+        false
+    };
+    let final_prefixes: &[&[u8]] = if keep { &surviving } else { &[] };
     match slot {
-        TableSlot::U8Stash => bpe.u8_stash.set_long_prefixes(&surviving),
-        TableSlot::Active => bpe.active.set_long_prefixes(&surviving),
+        TableSlot::U8Stash => bpe.u8_stash.set_long_prefixes(final_prefixes),
+        TableSlot::Active => bpe.active.set_long_prefixes(final_prefixes),
     }
 }
 
@@ -2032,5 +2063,108 @@ mod tests {
         let zero_deltas = offsets.windows(2).filter(|w| w[1] == w[0]).count();
         let nonzero_deltas = offsets.windows(2).filter(|w| w[1] > w[0]).count();
         assert!(zero_deltas > 0 && nonzero_deltas > 0);
+    }
+
+    #[test]
+    fn long_prefix_guards_block_hex_token_pairs() {
+        // `hex_token_pairs_32B`: 100 random 16B hex tokens concatenated in pairs (8,192 rows).
+        // With `mine_long_prefixes = true`, per-prefix min_hits + 16B parent-branch guard must
+        // prevent 17B `pool[k] + next_char` noise from shattering `table16` (>10x ratio).
+        let hex = b"0123456789abcdef";
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let pool: Vec<Vec<u8>> = (0..100usize)
+            .map(|_| {
+                (0..16)
+                    .map(|_| hex[u64_to_usize(splitmix64(&mut rng)) & 15])
+                    .collect()
+            })
+            .collect();
+        let hex_owned: Vec<Vec<u8>> = (0..8_192usize)
+            .map(|i| {
+                let mut row = pool[i % 100].clone();
+                row.extend_from_slice(&pool[(i / 100) % 100]);
+                row
+            })
+            .collect();
+        let hex_refs: Vec<&[u8]> = hex_owned.iter().map(Vec::as_slice).collect();
+        let hex_raw: usize = hex_refs.iter().map(|r| r.len()).sum();
+        let mut scratch = EncodeScratch::default();
+        let (hex_tbl, _) = SymbolTable::train(
+            &hex_refs.as_slice(),
+            &CodecConfig::default(),
+            true,
+            &mut scratch,
+        );
+        assert_eq!(
+            hex_tbl.prefix_count(),
+            0,
+            "16B hex token pairs must not mine 17B+ LongPrefixes"
+        );
+        assert_eq!(hex_tbl.width(), SymbolWidth::U8);
+        let hex_buf = crate::FrseCodec::default()
+            .encode(&hex_refs)
+            .expect("encode hex_token_pairs");
+        assert!(
+            hex_buf.compressed_bytes() * 10 < hex_raw,
+            "hex_token_pairs_32B must exceed 10x compression, got {} / {} ({:.2}x)",
+            hex_raw,
+            hex_buf.compressed_bytes(),
+            (hex_raw as f64) / (hex_buf.compressed_bytes() as f64)
+        );
+    }
+
+    #[test]
+    fn long_prefix_guards_block_sparse_prose() {
+        // Sparse prose where only 4% of rows share a 28-byte opening must not activate
+        // `LongPrefix` (blocked by the >= 15% row-coverage gate).
+        let words = [
+            "analytics",
+            "warehouse",
+            "columnar",
+            "storage",
+            "query",
+            "vectorized",
+            "pipeline",
+            "latency",
+            "throughput",
+            "compression",
+            "encoding",
+            "partition",
+            "scheduler",
+            "execution",
+            "predicate",
+            "projection",
+            "parquet",
+            "catalog",
+            "snapshot",
+            "streaming",
+        ];
+        let mut rng = 0x1234_ABCD_9876_5432u64;
+        let prose_owned: Vec<Vec<u8>> = (0..2_048usize)
+            .map(|i| {
+                let w0 = words[u64_to_usize(splitmix64(&mut rng)) % words.len()];
+                let w1 = words[u64_to_usize(splitmix64(&mut rng)) % words.len()];
+                let w2 = words[u64_to_usize(splitmix64(&mut rng)) % words.len()];
+                let w3 = words[u64_to_usize(splitmix64(&mut rng)) % words.len()];
+                if i % 25 == 0 {
+                    format!("In accordance with section 4: {w0} {w1} {i}").into_bytes()
+                } else {
+                    format!("{w0} {w1} {w2} {w3} {i}").into_bytes()
+                }
+            })
+            .collect();
+        let prose_refs: Vec<&[u8]> = prose_owned.iter().map(Vec::as_slice).collect();
+        let mut scratch = EncodeScratch::default();
+        let (prose_tbl, _) = SymbolTable::train(
+            &prose_refs.as_slice(),
+            &CodecConfig::default(),
+            true,
+            &mut scratch,
+        );
+        assert_eq!(
+            prose_tbl.prefix_count(),
+            0,
+            "4% opening overlap in prose must stay below 15% LongPrefix coverage gate"
+        );
     }
 }

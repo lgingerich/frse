@@ -30,9 +30,17 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
-/// Minimum decoded suffix bytes in a full 64-row `Delta16 + Symbol` group to dispatch the 4-way
-/// SIMD `decode_four_quarter` batch path into scratch.
-const DELTA16_SYMBOL_4Q_BYTES_MIN: usize = 256;
+/// Minimum decoded suffix bytes to amortize 4-quarter SIMD dispatch (`decode_four_quarter`).
+const SYMBOL_4Q_MIN_BYTES: usize = 512;
+/// Target per-tile scratch byte cap for tiled 4-quarter symbol suffix decoding (`const_prefix +
+/// Direct + Symbol` and `Delta16 + Symbol`): keeps `<= 1 MiB` pages in a single 4-quarter pass
+/// while bounding peak scratch memory and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB
+/// pages.
+const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 1024 * 1024;
+/// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`16K * 8 B = 128 KiB` for
+/// `tile_rlens` + `tile_plens`, keeping metadata L2-hot on 122K-row+ groups while decoding all
+/// `<= 16K`-row pages in one pass).
+const DELTA16_TILE_ROWS_MAX: usize = 16_384;
 
 /// Zero-copy decoding view returned by [`FrsePage::decode`].
 #[derive(Debug, Clone, Copy)]
@@ -1620,6 +1628,35 @@ fn decode_delta16_raw_lane(
     row_start + rlen
 }
 
+#[inline(always)]
+fn decode_symbol_four_quarter<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    stream: &[u8],
+    quarters: [(Range<usize>, &mut [u8]); 4],
+) {
+    if table.has_long_prefixes() {
+        table.decode_four_quarter_long_prefix(simd, stream, quarters);
+    } else {
+        table.decode_four_quarter(simd, stream, quarters);
+    }
+}
+
+#[inline(always)]
+fn decode_symbol_span<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    stream: &[u8],
+    tokens: Range<usize>,
+    target: &mut [u8],
+) {
+    if table.has_long_prefixes() {
+        table.decode_tokens_long_prefix_simd(simd, stream, tokens, target);
+    } else {
+        table.decode_tokens_simd(simd, stream, tokens, target);
+    }
+}
+
 fn decode_direct_symbol_range(
     symbol_table_section: &[u8],
     sym_view: SymbolPayloadView<'_>,
@@ -1633,6 +1670,7 @@ fn decode_direct_symbol_range(
         row_offsets,
     } = out;
     let mut write_off = 0u32;
+    let mut nonempty_rows = 0usize;
     let mut out_row = 0usize;
     let mut row = range.start;
     let mut len_buf = [0u32; PACKED_GROUP_SIZE];
@@ -1642,6 +1680,7 @@ fn decode_direct_symbol_range(
         let glen = row_lens.unpack_group(g, &mut len_buf);
         let take = (glen - lane).min(range.end - row);
         for &rlen in &len_buf[lane..lane + take] {
+            nonempty_rows += usize::from(rlen > 0);
             write_off += rlen;
             out_row += 1;
             row_offsets[out_row] = write_off;
@@ -1654,7 +1693,7 @@ fn decode_direct_symbol_range(
     }
     with_page_symbol_table(symbol_table_section, |table| {
         dispatch!(Level::new(), simd => {
-            if cp.is_empty() && !table.has_long_prefixes() {
+            if cp.is_empty() {
                 decode_direct_symbol_plain(
                     simd,
                     table,
@@ -1664,17 +1703,33 @@ fn decode_direct_symbol_range(
                     row_offsets,
                 );
             } else {
-                decode_direct_symbol_prefixed(
-                    simd,
-                    table,
-                    sym_view,
-                    cp,
-                    range,
-                    RangeOut {
-                        output,
-                        row_offsets,
-                    },
-                );
+                let row_count = range.end - range.start;
+                let total_suf = total_out - nonempty_rows * cp.len();
+                if row_count >= 16 && total_suf >= SYMBOL_4Q_MIN_BYTES {
+                    decode_direct_symbol_cp_4q(
+                        simd,
+                        table,
+                        sym_view,
+                        cp,
+                        range,
+                        RangeOut {
+                            output,
+                            row_offsets,
+                        },
+                    );
+                } else {
+                    decode_direct_symbol_prefixed(
+                        simd,
+                        table,
+                        sym_view,
+                        cp,
+                        range,
+                        RangeOut {
+                            output,
+                            row_offsets,
+                        },
+                    );
+                }
             }
         });
     });
@@ -1693,7 +1748,7 @@ fn decode_direct_symbol_plain<S: Simd>(
     let row_count = range.end - range.start;
     let tok_start = sym_view.tok_counts.offset_at(range.start) as usize;
     let tok_end = sym_view.tok_counts.offset_at(range.end) as usize;
-    if row_count >= 16 && output.len() >= 512 {
+    if row_count >= 16 && output.len() >= SYMBOL_4Q_MIN_BYTES {
         let q1 = row_count / 4;
         let q2 = row_count / 2;
         let q3 = (row_count * 3) / 4;
@@ -1706,8 +1761,9 @@ fn decode_direct_symbol_plain<S: Simd>(
         let (first_half, second_half) = output.split_at_mut(o2);
         let (out0, out1) = first_half.split_at_mut(o1);
         let (out2, out3) = second_half.split_at_mut(o3 - o2);
-        table.decode_four_quarter(
+        decode_symbol_four_quarter(
             simd,
+            table,
             sym_view.stream,
             [
                 (tok_start..t1, out0),
@@ -1717,8 +1773,155 @@ fn decode_direct_symbol_plain<S: Simd>(
             ],
         );
     } else {
-        table.decode_tokens_simd(simd, sym_view.stream, tok_start..tok_end, output);
+        decode_symbol_span(simd, table, sym_view.stream, tok_start..tok_end, output);
     }
+}
+
+#[inline]
+fn cp_range_suffix_bytes(row_offsets: &[u32], cp_len: usize, rows: Range<usize>) -> usize {
+    let mut nonempty = 0usize;
+    for i in rows.clone() {
+        nonempty += usize::from(row_offsets[i + 1] > row_offsets[i]);
+    }
+    (row_offsets[rows.end] - row_offsets[rows.start]) as usize - nonempty * cp_len
+}
+
+fn decode_direct_symbol_cp_4q<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) {
+    let RangeOut {
+        output,
+        row_offsets,
+    } = out;
+    let row_count = range.end - range.start;
+    let cp_len = cp.len();
+    let mut suf_scratch = Vec::new();
+    let mut tile_start = 0usize;
+
+    while tile_start < row_count {
+        let mut tile_end = tile_start;
+        let mut tile_suf = 0usize;
+        while tile_end < row_count {
+            let rlen = (row_offsets[tile_end + 1] - row_offsets[tile_end]) as usize;
+            let body = rlen.saturating_sub(cp_len);
+            tile_suf += body;
+            tile_end += 1;
+            if tile_suf >= SYMBOL_SCRATCH_TILE_BYTES_MAX && row_count - tile_end >= 16 {
+                break;
+            }
+        }
+        decode_cp_tile_suffixes(
+            simd,
+            table,
+            sym_view,
+            cp_len,
+            range.start,
+            tile_start..tile_end,
+            tile_suf,
+            row_offsets,
+            &mut suf_scratch,
+        );
+        scatter_cp_tile(
+            cp,
+            tile_start..tile_end,
+            &suf_scratch[..tile_suf],
+            output,
+            row_offsets,
+        );
+        tile_start = tile_end;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal tiled const_prefix+Direct+Symbol 4-quarter suffix decoder"
+)]
+fn decode_cp_tile_suffixes<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    cp_len: usize,
+    base_row: usize,
+    tile: Range<usize>,
+    tile_suf: usize,
+    row_offsets: &[u32],
+    suf_scratch: &mut Vec<u8>,
+) {
+    if tile_suf == 0 {
+        return;
+    }
+    suf_scratch.resize(tile_suf, 0);
+    let tile_len = tile.end - tile.start;
+    let tok_start = sym_view.tok_counts.offset_at(base_row + tile.start) as usize;
+    let tok_end = sym_view.tok_counts.offset_at(base_row + tile.end) as usize;
+    if tile_len >= 16 && tile_suf >= SYMBOL_4Q_MIN_BYTES {
+        let q1 = tile.start + tile_len / 4;
+        let q2 = tile.start + tile_len / 2;
+        let q3 = tile.start + (tile_len * 3) / 4;
+        let s0_len = cp_range_suffix_bytes(row_offsets, cp_len, tile.start..q1);
+        let s1_len = cp_range_suffix_bytes(row_offsets, cp_len, q1..q2);
+        let s2_len = cp_range_suffix_bytes(row_offsets, cp_len, q2..q3);
+        let t1 = sym_view.tok_counts.offset_at(base_row + q1) as usize;
+        let t2 = sym_view.tok_counts.offset_at(base_row + q2) as usize;
+        let t3 = sym_view.tok_counts.offset_at(base_row + q3) as usize;
+        let (first_half, second_half) = suf_scratch[..tile_suf].split_at_mut(s0_len + s1_len);
+        let (s0, s1) = first_half.split_at_mut(s0_len);
+        let (s2, s3) = second_half.split_at_mut(s2_len);
+        decode_symbol_four_quarter(
+            simd,
+            table,
+            sym_view.stream,
+            [
+                (tok_start..t1, s0),
+                (t1..t2, s1),
+                (t2..t3, s2),
+                (t3..tok_end, s3),
+            ],
+        );
+    } else {
+        decode_symbol_span(
+            simd,
+            table,
+            sym_view.stream,
+            tok_start..tok_end,
+            &mut suf_scratch[..tile_suf],
+        );
+    }
+}
+
+#[inline]
+fn scatter_cp_tile(
+    cp: &[u8],
+    tile: Range<usize>,
+    suf_bytes: &[u8],
+    output: &mut [u8],
+    row_offsets: &[u32],
+) {
+    let cp_len = cp.len();
+    let mut suf_pos = 0usize;
+    for i in tile {
+        let row_start = row_offsets[i] as usize;
+        let row_end = row_offsets[i + 1] as usize;
+        if row_end > row_start {
+            output[row_start..row_start + cp_len].copy_from_slice(cp);
+            let body_len = row_end - row_start - cp_len;
+            if body_len > 0 {
+                output[row_start + cp_len..row_end]
+                    .copy_from_slice(&suf_bytes[suf_pos..suf_pos + body_len]);
+                suf_pos += body_len;
+            }
+        }
+    }
+    assert_eq!(
+        suf_pos,
+        suf_bytes.len(),
+        "const_prefix tile scatter must consume every decoded suffix byte"
+    );
 }
 
 #[inline]
@@ -1772,7 +1975,77 @@ fn decode_direct_symbol_prefixed<S: Simd>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal Delta16+Symbol 4-quarter SIMD range decoder"
+    reason = "internal Delta16+Symbol whole-range 4-quarter SIMD tile loop"
+)]
+#[inline]
+fn decode_delta16_symbol_tiles<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    output: &mut [u8],
+    row_offsets: &mut [u32],
+    cursor: &mut Delta16DecodeCursor,
+) {
+    let mut tile_rlens = Vec::new();
+    let mut tile_plens = Vec::new();
+    let mut suf_scratch = Vec::new();
+    let mut row = range.start;
+    while row < range.end {
+        if range.end - row < PACKED_GROUP_SIZE {
+            decode_delta16_symbol_range_lanes(
+                simd,
+                table,
+                sym_view,
+                row_lens,
+                plens,
+                cp,
+                row..range.end,
+                output,
+                row_offsets,
+                cursor,
+            );
+            break;
+        }
+        let (next_row, tile_suf) = unpack_delta16_tile_meta(
+            row_lens,
+            plens,
+            narrow(cp.len()),
+            row..range.end,
+            &mut tile_rlens,
+            &mut tile_plens,
+        );
+        decode_delta16_tile_suffixes(
+            simd,
+            table,
+            sym_view,
+            narrow(cp.len()),
+            row,
+            &tile_rlens,
+            &tile_plens,
+            tile_suf,
+            &mut suf_scratch,
+        );
+        assemble_delta16_tile(
+            row,
+            cp,
+            &tile_rlens,
+            &tile_plens,
+            &suf_scratch[..tile_suf],
+            output,
+            row_offsets,
+            cursor,
+        );
+        row = next_row;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16+Symbol whole-range 4-quarter SIMD decoder"
 )]
 fn decode_delta16_symbol_range(
     symbol_table_section: &[u8],
@@ -1787,60 +2060,50 @@ fn decode_delta16_symbol_range(
     with_page_symbol_table(symbol_table_section, |table| {
         dispatch!(Level::new(), simd => {
             let mut cursor = Delta16DecodeCursor::default();
-            let mut row = range.start;
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-            let mut suf_scratch = Vec::new();
-
-            while row < range.end {
-                let g = row >> 6;
-                let lane = row & 63;
-                let glen = row_lens.unpack_group(g, &mut rlen_buf);
-                let _ = plens.unpack_group(g, &mut plen_buf);
-                let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-                tok_offs[0] = sym_view.tok_counts.group_cum(g) as usize;
-                for i in 0..glen {
-                    tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
-                }
-                let take = (glen - lane).min(range.end - row);
-
-                if lane == 0
-                    && take == PACKED_GROUP_SIZE
-                    && !table.has_long_prefixes()
-                    && decode_delta16_symbol_4q(
-                        simd,
-                        table,
-                        sym_view.stream,
-                        cp,
-                        &rlen_buf,
-                        &plen_buf,
-                        &tok_offs,
-                        &mut suf_scratch,
-                        output,
-                        row_offsets,
-                        &mut cursor,
-                    )
-                {
-                    row += take;
-                    continue;
-                }
-                decode_delta16_symbol_lanes(
+            if range.end - range.start < PACKED_GROUP_SIZE {
+                decode_delta16_symbol_range_lanes(
                     simd,
                     table,
-                    sym_view.stream,
+                    sym_view,
+                    row_lens,
+                    plens,
                     cp,
-                    &rlen_buf,
-                    &plen_buf,
-                    &tok_offs,
-                    lane..lane + take,
+                    range,
                     output,
                     row_offsets,
                     &mut cursor,
                 );
-                row += take;
+                return narrow(u64_to_usize(cursor.write_off));
             }
+            // Peel any unaligned leading partial 16-row group (<= 15 rows) via the backward-skip
+            // lane path so every subsequent tile begins on a `DELTA16_GROUP_SIZE` leader boundary.
+            let aligned_start = range.start.next_multiple_of(DELTA16_GROUP_SIZE).min(range.end);
+            if aligned_start > range.start {
+                decode_delta16_symbol_range_lanes(
+                    simd,
+                    table,
+                    sym_view,
+                    row_lens,
+                    plens,
+                    cp,
+                    range.start..aligned_start,
+                    output,
+                    row_offsets,
+                    &mut cursor,
+                );
+            }
+            decode_delta16_symbol_tiles(
+                simd,
+                table,
+                sym_view,
+                row_lens,
+                plens,
+                cp,
+                aligned_start..range.end,
+                output,
+                row_offsets,
+                &mut cursor,
+            );
             narrow(u64_to_usize(cursor.write_off))
         })
     })
@@ -1853,70 +2116,154 @@ struct Delta16DecodeCursor {
     prev_out_start: Option<u64>,
 }
 
+/// Unpack `row_lens` and `plens` for one L2-bounded tile starting at `rows.start` (aligned to
+/// `DELTA16_GROUP_SIZE`), returning `(next_row, total_suffix_bytes)`. Stops at a 64-row group
+/// boundary (a multiple of `DELTA16_GROUP_SIZE`) or `rows.end`, absorbing any trailing `< 64`-row
+/// tail when within the scratch cap.
+fn unpack_delta16_tile_meta(
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp_len: u32,
+    rows: Range<usize>,
+    tile_rlens: &mut Vec<u32>,
+    tile_plens: &mut Vec<u32>,
+) -> (usize, usize) {
+    tile_rlens.clear();
+    tile_plens.clear();
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut cur = rows.start;
+    let mut tile_suf = 0usize;
+    while cur < rows.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+        let _ = plens.unpack_group(g, &mut plen_buf);
+        let take = (glen - lane).min(rows.end - cur);
+        let rslice = &rlen_buf[lane..lane + take];
+        let pslice = &plen_buf[lane..lane + take];
+        tile_rlens.extend_from_slice(rslice);
+        tile_plens.extend_from_slice(pslice);
+        for (&rl, &pl) in rslice.iter().zip(pslice) {
+            tile_suf += RawPayloadView::row_res_len(rl, cp_len, pl);
+        }
+        cur += take;
+        let at_cap = tile_rlens.len() >= DELTA16_TILE_ROWS_MAX
+            || (tile_rlens.len() >= PACKED_GROUP_SIZE && tile_suf >= SYMBOL_SCRATCH_TILE_BYTES_MAX);
+        if at_cap && rows.end - cur >= PACKED_GROUP_SIZE {
+            break;
+        }
+    }
+    (cur, tile_suf)
+}
+
+#[inline]
+fn delta16_slice_suffix_bytes(rlens: &[u32], plens: &[u32], cp_len: u32) -> usize {
+    let mut sum = 0usize;
+    for (&rl, &pl) in rlens.iter().zip(plens) {
+        sum += RawPayloadView::row_res_len(rl, cp_len, pl);
+    }
+    sum
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal Delta16+Symbol 4-quarter aligned 64-row SIMD fast path"
+    reason = "internal Delta16+Symbol whole-tile 4-quarter suffix decoder"
 )]
-fn decode_delta16_symbol_4q<S: Simd>(
+fn decode_delta16_tile_suffixes<S: Simd>(
     simd: S,
     table: &SymbolTable,
-    stream: &[u8],
-    cp: &[u8],
-    rlen_buf: &[u32; PACKED_GROUP_SIZE],
-    plen_buf: &[u32; PACKED_GROUP_SIZE],
-    tok_offs: &[usize; PACKED_GROUP_SIZE + 1],
+    sym_view: SymbolPayloadView<'_>,
+    cp_len: u32,
+    tile_start: usize,
+    tile_rlens: &[u32],
+    tile_plens: &[u32],
+    tile_suf: usize,
     suf_scratch: &mut Vec<u8>,
+) {
+    if tile_suf == 0 {
+        return;
+    }
+    suf_scratch.resize(tile_suf, 0);
+    let tile_len = tile_rlens.len();
+    let tok_start = sym_view.tok_counts.offset_at(tile_start) as usize;
+    let tok_end = sym_view.tok_counts.offset_at(tile_start + tile_len) as usize;
+    if tile_suf >= SYMBOL_4Q_MIN_BYTES && tile_len >= PACKED_GROUP_SIZE {
+        let q1 = (tile_len / 4) & !(DELTA16_GROUP_SIZE - 1);
+        let q2 = (tile_len / 2) & !(DELTA16_GROUP_SIZE - 1);
+        let q3 = ((tile_len * 3) / 4) & !(DELTA16_GROUP_SIZE - 1);
+        let s0_len = delta16_slice_suffix_bytes(&tile_rlens[..q1], &tile_plens[..q1], cp_len);
+        let s1_len = delta16_slice_suffix_bytes(&tile_rlens[q1..q2], &tile_plens[q1..q2], cp_len);
+        let s2_len = delta16_slice_suffix_bytes(&tile_rlens[q2..q3], &tile_plens[q2..q3], cp_len);
+        let t1 = sym_view.tok_counts.offset_at(tile_start + q1) as usize;
+        let t2 = sym_view.tok_counts.offset_at(tile_start + q2) as usize;
+        let t3 = sym_view.tok_counts.offset_at(tile_start + q3) as usize;
+        let (first_half, second_half) = suf_scratch[..tile_suf].split_at_mut(s0_len + s1_len);
+        let (s0, s1) = first_half.split_at_mut(s0_len);
+        let (s2, s3) = second_half.split_at_mut(s2_len);
+        decode_symbol_four_quarter(
+            simd,
+            table,
+            sym_view.stream,
+            [
+                (tok_start..t1, s0),
+                (t1..t2, s1),
+                (t2..t3, s2),
+                (t3..tok_end, s3),
+            ],
+        );
+    } else {
+        decode_symbol_span(
+            simd,
+            table,
+            sym_view.stream,
+            tok_start..tok_end,
+            &mut suf_scratch[..tile_suf],
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16+Symbol tight L1d-streaming assembly loop"
+)]
+fn assemble_delta16_tile(
+    tile_start: usize,
+    cp: &[u8],
+    tile_rlens: &[u32],
+    tile_plens: &[u32],
+    suf_bytes: &[u8],
     output: &mut [u8],
     row_offsets: &mut [u32],
     cursor: &mut Delta16DecodeCursor,
-) -> bool {
-    let cp_len: u32 = narrow(cp.len());
-    let q_bytes = [
-        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 0),
-        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 16),
-        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 32),
-        quarter_suffix_bytes(rlen_buf, plen_buf, cp_len, 48),
-    ];
-    let total_suf = q_bytes[0] + q_bytes[1] + q_bytes[2] + q_bytes[3];
-    if total_suf < DELTA16_SYMBOL_4Q_BYTES_MIN {
-        return false;
-    }
-    suf_scratch.resize(total_suf, 0);
-    let (first_half, second_half) = suf_scratch.split_at_mut(q_bytes[0] + q_bytes[1]);
-    let (s0, s1) = first_half.split_at_mut(q_bytes[0]);
-    let (s2, s3) = second_half.split_at_mut(q_bytes[2]);
-    table.decode_four_quarter(
-        simd,
-        stream,
-        [
-            (tok_offs[0]..tok_offs[16], s0),
-            (tok_offs[16]..tok_offs[32], s1),
-            (tok_offs[32]..tok_offs[48], s2),
-            (tok_offs[48]..tok_offs[64], s3),
-        ],
+) {
+    assert!(
+        tile_start.is_multiple_of(DELTA16_GROUP_SIZE),
+        "Delta16 bulk tile must begin on a DELTA16_GROUP_SIZE leader boundary"
     );
+    let cp_len = cp.len();
     let mut suf_pos = 0usize;
     let mut write_off = u64_to_usize(cursor.write_off);
     let mut out_row = u64_to_usize(cursor.out_row);
     let mut prev_body_start = cursor.prev_out_start.map(u64_to_usize);
-    for idx in 0..PACKED_GROUP_SIZE {
+    for (idx, (&rlen_u32, &plen_u32)) in tile_rlens.iter().zip(tile_plens).enumerate() {
         if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
             prev_body_start = None;
         }
-        let rlen = rlen_buf[idx] as usize;
+        let rlen = rlen_u32 as usize;
         if rlen == 0 {
             out_row += 1;
             row_offsets[out_row] = narrow(write_off);
             continue;
         }
         let row_start = write_off;
-        if !cp.is_empty() {
-            output[row_start..row_start + cp.len()].copy_from_slice(cp);
+        if cp_len > 0 {
+            output[row_start..row_start + cp_len].copy_from_slice(cp);
         }
-        let body_start = row_start + cp.len();
-        let body_len = rlen - cp.len();
+        let body_start = row_start + cp_len;
+        let body_len = rlen - cp_len;
         if body_len > 0 {
-            let plen = plen_buf[idx] as usize;
+            let plen = plen_u32 as usize;
             let res_len = body_len - plen;
             if plen > 0 {
                 let pstart =
@@ -1925,7 +2272,7 @@ fn decode_delta16_symbol_4q<S: Simd>(
             }
             if res_len > 0 {
                 output[body_start + plen..row_start + rlen]
-                    .copy_from_slice(&suf_scratch[suf_pos..suf_pos + res_len]);
+                    .copy_from_slice(&suf_bytes[suf_pos..suf_pos + res_len]);
                 suf_pos += res_len;
             }
             prev_body_start = Some(body_start);
@@ -1934,10 +2281,63 @@ fn decode_delta16_symbol_4q<S: Simd>(
         out_row += 1;
         row_offsets[out_row] = narrow(write_off);
     }
+    assert_eq!(
+        suf_pos,
+        suf_bytes.len(),
+        "Delta16 tile assembly must consume every decoded suffix byte"
+    );
     cursor.write_off = write_off as u64;
     cursor.out_row = out_row as u64;
     cursor.prev_out_start = prev_body_start.map(|v| v as u64);
-    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Delta16+Symbol small/unaligned per-lane range decoder"
+)]
+fn decode_delta16_symbol_range_lanes<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    output: &mut [u8],
+    row_offsets: &mut [u32],
+    cursor: &mut Delta16DecodeCursor,
+) {
+    let mut row = range.start;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+        let _ = plens.unpack_group(g, &mut plen_buf);
+        let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
+        tok_offs[0] = sym_view.tok_counts.group_cum(g) as usize;
+        for i in 0..glen {
+            tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
+        }
+        let take = (glen - lane).min(range.end - row);
+        decode_delta16_symbol_lanes(
+            simd,
+            table,
+            sym_view.stream,
+            cp,
+            &rlen_buf,
+            &plen_buf,
+            &tok_offs,
+            lane..lane + take,
+            output,
+            row_offsets,
+            cursor,
+        );
+        row += take;
+    }
 }
 
 #[expect(
@@ -2013,20 +2413,6 @@ fn decode_delta16_symbol_lanes<S: Simd>(
     cursor.write_off = write_off as u64;
     cursor.out_row = out_row as u64;
     cursor.prev_out_start = prev_body_start.map(|v| v as u64);
-}
-
-#[inline(always)]
-fn quarter_suffix_bytes(
-    rlen_buf: &[u32; PACKED_GROUP_SIZE],
-    plen_buf: &[u32; PACKED_GROUP_SIZE],
-    cp_len: u32,
-    start: usize,
-) -> usize {
-    let mut sum = 0usize;
-    for i in start..start + DELTA16_GROUP_SIZE {
-        sum += RawPayloadView::row_res_len(rlen_buf[i], cp_len, plen_buf[i]);
-    }
-    sum
 }
 
 fn decode_direct_radix_range(

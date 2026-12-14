@@ -253,6 +253,40 @@ pub(in crate::block) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
     )
 }
 
+/// Exact wire bytes of a `Delta16 + Symbol` `IndexedPackedU32` token-count floor.
+///
+/// When `has_zero_suffix_rows` is true, every active 64-row group mixes `Delta16` leaders
+/// (`>= 1` token) with zero-suffix duplicate rows (`0` tokens), ruling out `mode = 0` (`Constant`)
+/// and requiring at least a `0..=1` FoR group per active group plus a `0..=0` group per inactive
+/// all-NULL group.
+#[inline]
+#[must_use]
+pub(in crate::block) const fn delta16_symbol_tok_counts_floor(
+    row_count: usize,
+    active_groups: usize,
+    has_zero_suffix_rows: bool,
+) -> usize {
+    if row_count == 0 {
+        return 0;
+    }
+    if !has_zero_suffix_rows {
+        return INDEXED_PACKED_CONSTANT_BYTES;
+    }
+    if row_count <= PACKED_GROUP_SIZE {
+        return 1 + packed_group_wire_len(row_count, 0..=1);
+    }
+    let full_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
+    let active = if active_groups < full_groups {
+        active_groups
+    } else {
+        full_groups
+    };
+    let inactive = full_groups - active;
+    1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
+        + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
+        + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
+}
+
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
 #[must_use]
 pub(in crate::block) const fn estimate_indexed_packed_u32_range(

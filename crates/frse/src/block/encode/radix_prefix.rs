@@ -1,8 +1,16 @@
-//! Backward-from-tail prefix discovery and full-block emission for `FLAG_RADIX_MULTI_PREFIX`
-//! (`Direct` + `[5] AUX` prefix table + `MiniBlockIds` + `Radix` tails).
+//! Row-head LCP and repeated-outlier prefix discovery plus full-block emission for
+//! `FLAG_RADIX_MULTI_PREFIX` (`Direct` + `[5] AUX` prefix table + `MiniBlockIds` + `Radix` tails).
 //!
 //! Runs with zero BPE in `< 50 µs` on sampled non-empty rows whenever the tail byte alphabet admits
-//! Radix coding (`SkeletonNibble16`, `Nibble16`, or `Radix64`).
+//! Radix coding (`SkeletonNibble16`, `Nibble16`, or `Radix64`):
+//! - **Case A (Multi-prefix host/path + radix/skeleton tail):** Reuses
+//!   [`mine_branch_intervals`] (`min_len = 4`) to extract `2..=128` disjoint/nested row-head
+//!   prefixes covering `>= 85%` of non-empty sampled rows (e.g., multi-host URLs/ARNs paired with
+//!   `SkeletonNibble16`, `Nibble16`, or `Radix64` tails).
+//! - **Case B (Radix majority + repeated non-radix outliers):** When `>= 75%` of sampled rows fit
+//!   a 16- or 64-byte radix alphabet and the remaining non-radix rows collapse into `1..=32`
+//!   repeated strings (e.g., periodic JSON rows inside hex IDs), places those outlier strings at
+//!   prefix IDs `1..=K` (stripping them to `""`) and ID `0 = ""` for all radix rows.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -18,54 +26,39 @@ use crate::block::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
 use crate::block::page::write_radix_multi_prefix;
 use crate::block::wire_cost;
 use crate::codecs::mini_block::MiniBlockIds;
-use crate::codecs::radix::{Radix4Candidate, RadixSample, discover_radix64_sample};
+use crate::codecs::radix::{PFOR_ROWS_DIVISOR, RadixSample, discover_radix64_sample};
+use crate::codecs::symbol::{BranchInterval, mine_branch_intervals};
+use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::errors::FrseError;
+use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
 use crate::util::{narrow, u64_to_usize};
 
-/// Maximum strided non-empty rows scanned during backward-from-tail prefix discovery.
+/// Maximum strided non-empty rows scanned during prefix discovery.
 const DISCOVER_ROWS_MAX: usize = 512;
 /// Minimum non-empty sampled rows needed to justify multi-prefix discovery.
 const DISCOVER_ROWS_MIN: usize = 4;
-/// Trailing byte window inspected for tail alphabet discovery.
-const TAIL_HIST_BYTES: usize = 8;
-/// Wider trailing window inspected for constant skeleton delimiters (`-`, `:`, `.`, `_`).
-const TAIL_PUNCT_BYTES: usize = 16;
+/// Minimum row-head LCP length mined for Case A (`mine_branch_intervals` 4-byte head prefilter).
+const MULTI_PREFIX_LEN_MIN: usize = 4;
 /// Maximum kept non-empty prefix buckets (leaving room for optional entry 0 `b""`).
 const MULTI_PREFIX_CANDIDATES_MAX: usize = 128;
 /// Maximum byte length of any single discovered prefix (prevents giant-blob prefix bloat).
 const MULTI_PREFIX_LEN_MAX: usize = 512;
-/// Minimum stripped tail length required for a row to count as matching a discovered prefix.
-const MULTI_PREFIX_MIN_TAIL_BYTES: usize = 4;
-/// Minimum sample coverage percentage (`>= 90%`) required for discovered prefixes.
-const MULTI_PREFIX_COVERAGE_PERCENT_MIN: usize = 90;
-/// Minimum tail-byte histogram coverage (`>= 92%`) for a candidate 16- or 64-byte tail alphabet.
-const TAIL_ALPHABET_COVERAGE_PERCENT_MIN: usize = 92;
-/// Maximum distinct lengths probed directly before falling back to backward-walk lookup.
-const DIRECT_LEN_PROBE_MAX: usize = 4;
-/// Punctuation candidates checked for skeleton-delimited 4-bit tails (e.g., UUID `-`, MAC `:`).
-const SKELETON_PUNCT_CANDIDATES: [u8; 4] = *b"-:._";
-/// Maximum extra skeleton punctuation bytes added to a 16-char tail alphabet.
-const SKELETON_PUNCT_MAX: usize = 2;
+/// Minimum Case-A row coverage percentage (`>= 85%`) of non-empty sampled rows.
+const MULTI_PREFIX_COVERAGE_PERCENT_MIN: usize = 85;
+/// Minimum child-row retention (`>= 85%`) when replacing a parent LCP node with its children.
+const FRONTIER_CHILD_COVERAGE_PERCENT_MIN: usize = 85;
+/// Minimum Case-B radix-matching majority percentage (`>= 75%`) of non-empty sampled rows.
+const OUTLIER_RADIX_MAJORITY_PERCENT_MIN: usize = 75;
+/// Maximum repeated non-radix outlier strings promoted to Case-B prefixes.
+const OUTLIER_PREFIX_MAX: usize = 32;
+/// Maximum sampled 64-row chunks evaluated during `RadixMultiPrefix` sizing (`<= 512` rows).
+const ESTIMATE_RMP_CHUNKS_MAX: usize = 8;
 
 #[inline(always)]
-fn mask_has(mask: &[u64; 4], byte: u8) -> bool {
-    (mask[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
-}
-
-#[inline(always)]
-fn mask_set(mask: &mut [u64; 4], byte: u8) {
-    mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-}
-
-#[inline(always)]
-fn backward_prefix_end(row: &[u8], tail_mask: &[u64; 4]) -> usize {
-    let mut pos = row.len();
-    while pos > 0 && mask_has(tail_mask, row[pos - 1]) {
-        pos -= 1;
-    }
-    pos
+const fn mix_head4(head4: u32) -> u32 {
+    head4.wrapping_mul(0x9E37_79B1) >> 16
 }
 
 /// Full-block prefix assignment ready for `FLAG_RADIX_MULTI_PREFIX` emission.
@@ -84,7 +77,8 @@ pub(in crate::block) struct DeferredRadixMultiPrefix<'a> {
     deferred_radix: DeferredRadix,
 }
 
-/// Outcome of [`try_discover_and_emit_radix_multi_prefix`].
+/// Outcome of [`try_discover_and_emit_radix_multi_prefix`] /
+/// [`try_emit_radix_multi_prefix_with_kept`].
 pub(in crate::block) enum RadixMultiPrefixResult<'a> {
     /// High-entropy `RadixMultiPrefix` already emitted (`SLOT_AUX`, `SLOT_RADIX_META`,
     /// `SLOT_RESIDUALS`, optional `SLOT_EXCEPTIONS`) into the builder.
@@ -153,9 +147,6 @@ pub(super) struct RadixMultiPrefixEstimate {
     pub(super) has_exceptions: bool,
     pub(super) high_entropy: bool,
 }
-
-/// Maximum sampled 64-row chunks evaluated during `RadixMultiPrefix` sizing (`<= 512` rows).
-const ESTIMATE_RMP_CHUNKS_MAX: usize = 8;
 
 struct RmpSampleTails<'a> {
     tail_rows: Vec<&'a [u8]>,
@@ -307,17 +298,18 @@ fn score_rmp_tails(
 }
 
 /// Discover and size `FLAG_RADIX_MULTI_PREFIX` directly over `sample` using `CountingPforSink`
-/// (zero BPE, zero full-block scan).
-pub(super) fn estimate_radix_multi_prefix_sample(
-    sample: &AnchorSample<'_>,
+/// (zero BPE, zero full-block scan), also returning the discovered non-empty prefixes so Tier-1
+/// emission skips redundant discovery.
+pub(super) fn estimate_radix_multi_prefix_sample_with_kept<'a>(
+    sample: &AnchorSample<'a>,
     target_row_count: usize,
     target_raw_bytes: usize,
-) -> Option<RadixMultiPrefixEstimate> {
+) -> Option<(RadixMultiPrefixEstimate, Vec<&'a [u8]>)> {
     if sample.valid_count() < DISCOVER_ROWS_MIN || !sample.tail_admits_radix() {
         return None;
     }
-    let (kept, tail_mask) = discover_candidate_prefixes(&sample.radix)?;
-    let matcher = MultiPrefixMatcher::new(&kept, tail_mask);
+    let kept = discover_candidate_prefixes(sample)?;
+    let matcher = MultiPrefixMatcher::new(&kept);
     let tails = collect_rmp_sample_tails(sample, &kept, &matcher);
 
     let prefix_count = kept.len() + usize::from(tails.used_empty);
@@ -353,32 +345,36 @@ pub(super) fn estimate_radix_multi_prefix_sample(
             constant_fraction,
             &tails.chunk_exc_rates,
         );
-    score_rmp_tails(
+    let est = score_rmp_tails(
         &tails,
         sample.valid_count(),
         target_row_count,
         target_raw_bytes,
         aux_wire_bytes,
-    )
+    )?;
+    Some((est, kept))
 }
 
-/// Discover multi-prefix buckets backward from the tail on `sample`, assign prefixes across
-/// `rows`, and either emit high-entropy `RadixMultiPrefix + Radix` directly into `builder` (when
-/// strictly beating `ceiling_bytes`) or return a deferred low-entropy candidate.
-pub(in crate::block) fn try_discover_and_emit_radix_multi_prefix<'a, R: RowSource<'a>>(
+/// Discover and size `FLAG_RADIX_MULTI_PREFIX` directly over `sample` using `CountingPforSink`.
+pub(super) fn estimate_radix_multi_prefix_sample(
+    sample: &AnchorSample<'_>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+) -> Option<RadixMultiPrefixEstimate> {
+    estimate_radix_multi_prefix_sample_with_kept(sample, target_row_count, target_raw_bytes)
+        .map(|(est, _)| est)
+}
+
+/// Emit `FLAG_RADIX_MULTI_PREFIX` using already-discovered `kept_prefixes` (skipping sample
+/// discovery when Tier 1 already selected `RadixMultiPrefix`).
+pub(in crate::block) fn try_emit_radix_multi_prefix_with_kept<'a, R: RowSource<'a>>(
     rows: &R,
-    sample: &RadixSample<'a>,
+    kept_prefixes: &[&'a [u8]],
     ceiling_bytes: usize,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<RadixMultiPrefixResult<'a>, FrseError> {
     let valid_count = rows.len() - rows.null_count();
-    if valid_count < DISCOVER_ROWS_MIN || !sample.tail_admits_radix(valid_count) {
-        return Ok(RadixMultiPrefixResult::None);
-    }
-    let Some((kept_prefixes, tail_mask)) = discover_candidate_prefixes(sample) else {
-        return Ok(RadixMultiPrefixResult::None);
-    };
-    let Some(assignment) = assign_multi_prefixes(rows, &kept_prefixes, &tail_mask) else {
+    let Some(assignment) = assign_multi_prefixes(rows, kept_prefixes) else {
         return Ok(RadixMultiPrefixResult::None);
     };
     let extra_meta_bytes = 4 + assignment.aux_wire_bytes as usize;
@@ -397,8 +393,6 @@ pub(in crate::block) fn try_discover_and_emit_radix_multi_prefix<'a, R: RowSourc
         if !tail_sample.tail_admits_radix(valid_count) {
             return Ok(RadixMultiPrefixResult::None);
         }
-
-        // 1. Prefer 4-bit Radix (`SkeletonNibble16` / `Nibble16`) over 6-bit `Radix64`.
         if let Some(fast) = emit_or_defer_radix4_into(
             &tail_rows,
             &tail_sample,
@@ -409,7 +403,6 @@ pub(in crate::block) fn try_discover_and_emit_radix_multi_prefix<'a, R: RowSourc
         )? {
             Some(fast)
         } else {
-            // 2. Fallback to 6-bit `Radix64` on the stripped tails.
             emit_or_defer_radix64_into(
                 &tail_rows,
                 &tail_sample,
@@ -424,6 +417,25 @@ pub(in crate::block) fn try_discover_and_emit_radix_multi_prefix<'a, R: RowSourc
         return Ok(RadixMultiPrefixResult::None);
     };
     finish_radix_multi_prefix(fast, assignment, builder)
+}
+
+/// Discover multi-prefix buckets on `sample`, assign prefixes across `rows`, and either emit
+/// high-entropy `RadixMultiPrefix + Radix` directly into `builder` (when strictly beating
+/// `ceiling_bytes`) or return a deferred low-entropy candidate.
+pub(in crate::block) fn try_discover_and_emit_radix_multi_prefix<'a, R: RowSource<'a>>(
+    rows: &R,
+    sample: &AnchorSample<'a>,
+    ceiling_bytes: usize,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<RadixMultiPrefixResult<'a>, FrseError> {
+    let valid_count = rows.len() - rows.null_count();
+    if valid_count < DISCOVER_ROWS_MIN || !sample.radix.tail_admits_radix(valid_count) {
+        return Ok(RadixMultiPrefixResult::None);
+    }
+    let Some(kept_prefixes) = discover_candidate_prefixes(sample) else {
+        return Ok(RadixMultiPrefixResult::None);
+    };
+    try_emit_radix_multi_prefix_with_kept(rows, &kept_prefixes, ceiling_bytes, builder)
 }
 
 fn finish_radix_multi_prefix<'a>(
@@ -528,308 +540,579 @@ fn emit_aux_section(
     builder.finish_section(SLOT_AUX, aux_start)
 }
 
-/// Candidate tail alphabet built from the sampled tail histogram.
-struct CandidateTailAlphabet {
-    mask: [u64; 4],
-}
+// ================================================================================================
+// Unified Row-Head LCP (Case A) + Repeated-Outlier (Case B) Prefix Discovery
+// ================================================================================================
 
-/// Collect up to `DISCOVER_ROWS_MAX` coprime-strided non-empty sampled rows.
-fn collect_strided_nonempty<'a>(sample: &RadixSample<'a>) -> Vec<&'a [u8]> {
-    let n = sample.rows.len();
+/// Collect up to `DISCOVER_ROWS_MAX` coprime-strided non-empty sampled rows tagged with their
+/// 64-row sample chunk index, plus `require_multi_chunk` (true when `sample` is a chunked
+/// subsample of a larger block so single-chunk runs cannot overfit sorted columns).
+fn collect_strided_tagged<'a>(sample: &AnchorSample<'a>) -> (Vec<(&'a [u8], u32)>, bool) {
+    if (sample.sampled_nonempty_count as usize) >= DISCOVER_ROWS_MIN {
+        let slots = &sample.sample_slots;
+        let n = slots.len();
+        let step = golden_coprime_step(n);
+        let mut tagged = Vec::with_capacity(n.min(DISCOVER_ROWS_MAX));
+        let mut idx = 0usize;
+        for _ in 0..n {
+            let (valid, row) = slots[idx];
+            if valid && !row.is_empty() {
+                tagged.push((row, narrow(idx / CHUNK_ROWS)));
+                if tagged.len() >= DISCOVER_ROWS_MAX {
+                    break;
+                }
+            }
+            idx += step;
+            if idx >= n {
+                idx -= n;
+            }
+        }
+        let require_multi_chunk =
+            sample.chunk_count >= 2 && (sample.sampled_slots as usize) < sample.row_count();
+        return (tagged, require_multi_chunk);
+    }
+    let rows = &sample.radix.rows;
+    let n = rows.len();
+    if n == 0 {
+        return (Vec::new(), false);
+    }
     let step = golden_coprime_step(n);
-    let mut strided: Vec<&'a [u8]> = Vec::with_capacity(n.min(DISCOVER_ROWS_MAX));
+    let mut tagged = Vec::with_capacity(n.min(DISCOVER_ROWS_MAX));
     let mut idx = 0usize;
     for _ in 0..n {
-        let row = sample.rows[idx];
+        let row = rows[idx];
+        if !row.is_empty() {
+            tagged.push((row, 0));
+            if tagged.len() >= DISCOVER_ROWS_MAX {
+                break;
+            }
+        }
         idx += step;
         if idx >= n {
             idx -= n;
         }
-        if !row.is_empty() {
-            strided.push(row);
-            if strided.len() >= DISCOVER_ROWS_MAX {
-                break;
-            }
-        }
     }
-    strided
+    (tagged, false)
 }
 
-/// Discover the best candidate `(kept_prefixes, tail_mask)` from up to `DISCOVER_ROWS_MAX`
-/// coprime-strided non-empty sampled rows, preferring 4-bit Radix4-unlocking prefixes over 6-bit
-/// Radix64-only prefixes.
-fn discover_candidate_prefixes<'a>(sample: &RadixSample<'a>) -> Option<(Vec<&'a [u8]>, [u64; 4])> {
-    if sample.rows.len() < DISCOVER_ROWS_MIN {
+/// Score a candidate prefix set directly on `strided` (`<= 512` rows) scaled to `valid_count`:
+/// `prefix_table_wire + dense_ids_wire + best_radix_residual_wire`. Evaluates every LCP level and
+/// Case-B outlier candidate on exact wire bytes so uneven deeper splits never break uniform
+/// `SkeletonNibble16` tails.
+fn score_candidate_prefixes<'a>(
+    strided: &[&'a [u8]],
+    kept: &[&'a [u8]],
+    valid_count: usize,
+) -> Option<u64> {
+    let matcher = MultiPrefixMatcher::new(kept);
+    let mut stripped: Vec<&'a [u8]> = Vec::with_capacity(strided.len());
+    let mut total_tail = 0usize;
+    let mut used_empty = false;
+    for &row in strided {
+        let tail = match matcher.match_row(row) {
+            Some(id) => &row[kept[id as usize - 1].len()..],
+            None => {
+                used_empty = true;
+                row
+            }
+        };
+        total_tail += tail.len();
+        stripped.push(tail);
+    }
+    let prefix_count = kept.len() + usize::from(used_empty);
+    if total_tail == 0 || prefix_count < 2 || (!used_empty && kept.len() < 2) {
         return None;
     }
-    let strided = collect_strided_nonempty(sample);
-    if strided.len() < DISCOVER_ROWS_MIN {
+    let tail_slice = stripped.as_slice();
+    let tail_sample = RadixSample::from_source(&tail_slice);
+    if !tail_sample.tail_admits_radix(valid_count) {
         return None;
     }
-
-    let mut tail8_counts = [0u32; 256];
-    let mut tail8_total = 0u32;
-    let mut tail16_row_presence = [0u32; 256];
-    let mut trailing_eq_rows = 0u32;
-    for &row in &strided {
-        let t8_start = row.len().saturating_sub(TAIL_HIST_BYTES);
-        for &b in &row[t8_start..] {
-            tail8_counts[usize::from(b)] += 1;
-            tail8_total += 1;
+    let scale = (valid_count as f64) / (strided.len() as f64);
+    let mut best_res_wire: Option<usize> = None;
+    let mut r4_clean = false;
+    if let Some((wc, _)) = count_radix4_wire(&tail_slice, &tail_sample, None, total_tail) {
+        r4_clean = wc.exception_wire_bytes == 0;
+        best_res_wire = Some(wire_cost::radix_residual_wire_len(
+            valid_count,
+            wc.meta_bytes as usize,
+            scale_bytes(u64_to_usize(wc.payload_bytes), scale),
+            scale_bytes(u64_to_usize(wc.exception_wire_bytes), scale),
+        ));
+    }
+    if !r4_clean
+        && let Some(cand) = discover_radix64_sample(&tail_sample)
+        && let Some(wc) = count_radix64_wire(&tail_slice, total_tail, total_tail, cand)
+    {
+        let r64_wire = wire_cost::radix_residual_wire_len(
+            valid_count,
+            wc.meta_bytes as usize,
+            scale_bytes(u64_to_usize(wc.payload_bytes), scale),
+            scale_bytes(u64_to_usize(wc.exception_wire_bytes), scale),
+        );
+        if best_res_wire.is_none_or(|cur| r64_wire < cur) {
+            best_res_wire = Some(r64_wire);
         }
-        let t16_start = row.len().saturating_sub(TAIL_PUNCT_BYTES);
-        let mut seen_punct = 0u8;
-        for &b in &row[t16_start..] {
-            for (pi, &cand) in SKELETON_PUNCT_CANDIDATES.iter().enumerate() {
-                if b == cand {
-                    seen_punct |= 1u8 << pi;
+    }
+    let res_wire = best_res_wire?;
+    let total_prefix_bytes: usize = kept.iter().map(|p| p.len()).sum();
+    let prefix_table_wire =
+        wire_cost::radix_multi_prefix_table_wire_len(prefix_count, total_prefix_bytes);
+    let bit_width = (prefix_count - 1).ilog2() as usize + 1;
+    let ids_wire = valid_count.saturating_mul(bit_width).div_ceil(8);
+    Some((prefix_table_wire + ids_wire + res_wire) as u64)
+}
+
+/// Build the parent-child hierarchy of maximal LCP intervals in one `O(M)` stack pass.
+fn build_lcp_hierarchy(
+    intervals: &[BranchInterval],
+) -> (Vec<BranchInterval>, Vec<usize>, Vec<Vec<usize>>) {
+    let mut sorted = intervals.to_vec();
+    sorted.sort_unstable_by_key(|iv| (iv.start(), Reverse(iv.end()), iv.height()));
+    let mut roots = Vec::new();
+    let mut children = vec![Vec::new(); sorted.len()];
+    let mut stack: Vec<usize> = Vec::with_capacity(32);
+    for (idx, iv) in sorted.iter().enumerate() {
+        while let Some(&top) = stack.last() {
+            if sorted[top].end() >= iv.end() {
+                break;
+            }
+            stack.pop();
+        }
+        if let Some(&parent) = stack.last() {
+            children[parent].push(idx);
+        } else {
+            roots.push(idx);
+        }
+        stack.push(idx);
+    }
+    (sorted, roots, children)
+}
+
+/// True iff `u`'s direct children `cs` are 1-byte intermediate trie nodes (e.g., `"shop-0"` /
+/// `"shop-1"`) whose own children jump by `>= 2 B` (e.g., `"shop-00.example.com/..."`), so
+/// expanding `u` unlocks a multi-byte prefix split without descending into random tail digits.
+fn has_multibyte_grandchildren(
+    sorted: &[BranchInterval],
+    children: &[Vec<usize>],
+    cs: &[usize],
+) -> bool {
+    cs.iter().any(|&c| {
+        let gcs = &children[c];
+        if gcs.is_empty() {
+            return false;
+        }
+        let c_iv = sorted[c];
+        let gc_rows: usize = gcs.iter().map(|&g| sorted[g].count()).sum();
+        let gc_extra: usize = gcs
+            .iter()
+            .map(|&g| (sorted[g].height() - c_iv.height()) * sorted[g].count())
+            .sum();
+        gc_rows * 100 >= c_iv.count() * FRONTIER_CHILD_COVERAGE_PERCENT_MIN
+            && gc_extra >= 2 * gc_rows
+    })
+}
+
+fn expand_lcp_frontier_step(
+    frontier: Vec<usize>,
+    sorted: &[BranchInterval],
+    children: &[Vec<usize>],
+    total_strided: usize,
+) -> (Vec<usize>, bool) {
+    let mut expanded_any = false;
+    let mut next = Vec::with_capacity(frontier.len());
+    let mut cur_len = frontier.len();
+    for u in frontier {
+        let cs = &children[u];
+        if cs.is_empty() {
+            next.push(u);
+            continue;
+        }
+        let u_iv = sorted[u];
+        let child_rows: usize = cs.iter().map(|&c| sorted[c].count()).sum();
+        let extra_bytes: usize = cs
+            .iter()
+            .map(|&c| (sorted[c].height() - u_iv.height()) * sorted[c].count())
+            .sum();
+        let retains_cov = child_rows * 100 >= u_iv.count() * FRONTIER_CHILD_COVERAGE_PERCENT_MIN;
+        let good_gain = extra_bytes >= 2 * child_rows
+            || (cs.len() <= 8
+                && child_rows * 100 >= u_iv.count() * 98
+                && has_multibyte_grandchildren(sorted, children, cs));
+        if retains_cov && good_gain && cur_len - 1 + cs.len() <= MULTI_PREFIX_CANDIDATES_MAX {
+            cur_len = cur_len - 1 + cs.len();
+            next.extend_from_slice(cs);
+            expanded_any = true;
+        } else {
+            next.push(u);
+            if !retains_cov {
+                for &c in cs {
+                    if cur_len < MULTI_PREFIX_CANDIDATES_MAX
+                        && sorted[c].height() - u_iv.height() >= 2
+                        && sorted[c].count() * 20 >= total_strided
+                    {
+                        next.push(c);
+                        cur_len += 1;
+                    }
                 }
             }
         }
-        for (pi, &cand) in SKELETON_PUNCT_CANDIDATES.iter().enumerate() {
-            if ((seen_punct >> pi) & 1) != 0 {
-                tail16_row_presence[usize::from(cand)] += 1;
-            }
-        }
-        if row.last() == Some(&b'=') {
-            trailing_eq_rows += 1;
+    }
+    (next, expanded_any)
+}
+
+fn expand_low_fanout_step(
+    frontier: Vec<usize>,
+    sorted: &[BranchInterval],
+    children: &[Vec<usize>],
+) -> Vec<usize> {
+    let mut next = Vec::with_capacity(frontier.len());
+    let mut cur_len = frontier.len();
+    for u in frontier {
+        let cs = &children[u];
+        let child_rows: usize = cs.iter().map(|&c| sorted[c].count()).sum();
+        if !cs.is_empty()
+            && cs.len() <= 4
+            && child_rows * 100 >= sorted[u].count() * 98
+            && cur_len - 1 + cs.len() <= MULTI_PREFIX_CANDIDATES_MAX
+        {
+            cur_len = cur_len - 1 + cs.len();
+            next.extend_from_slice(cs);
+        } else {
+            next.push(u);
         }
     }
-    if tail8_total == 0 {
+    next
+}
+
+fn materialize_frontier<'a>(
+    frontier: &[usize],
+    sorted: &[BranchInterval],
+    slices: &[&'a [u8]],
+    total_strided: usize,
+    require_multi_chunk: bool,
+) -> Option<Vec<&'a [u8]>> {
+    let mut covered = vec![false; slices.len()];
+    let mut single_chunk_rows = 0usize;
+    let mut kept = Vec::with_capacity(frontier.len());
+    for &u in frontier {
+        let iv = sorted[u];
+        if require_multi_chunk && iv.span() == 0 {
+            single_chunk_rows += iv.count();
+        }
+        kept.push(&slices[iv.start()][..iv.height()]);
+        covered[iv.start()..iv.end()].fill(true);
+    }
+    // On a chunked subsample of a larger block, a frontier where > 5% of sampled rows belong to
+    // single-chunk intervals (`span == 0`) overfits sorted sub-partitions and leaves unsampled
+    // chunks unmatched (breaking uniform SkeletonNibble16 tails on the full block).
+    if require_multi_chunk && single_chunk_rows * 20 > total_strided {
         return None;
     }
+    let covered_rows = covered.iter().filter(|&&b| b).count();
+    if covered_rows * 100 < total_strided * MULTI_PREFIX_COVERAGE_PERCENT_MIN {
+        return None;
+    }
+    // Wire format requires `prefix_count >= 2`: either >= 2 mined prefixes, or 1 mined prefix +
+    // unmatched rows (ID `0 = ""`). A single 100%-covering prefix is handled by `const_prefix`.
+    if kept.len() < 2 && covered_rows >= total_strided {
+        return None;
+    }
+    Some(kept)
+}
 
-    let mut ranked: Vec<(u8, u32)> = tail8_counts
+/// Collect valid candidate prefix sets across each top-down expansion level of the LCP hierarchy
+/// (plus one final low-fanout 1-byte delimiter split), so wire scoring picks the cleanest depth
+/// (e.g., 4 uniform hosts before uneven sub-partition branching breaks `SkeletonNibble16`).
+fn collect_lcp_frontiers<'a>(
+    sorted: &[BranchInterval],
+    roots: &[usize],
+    children: &[Vec<usize>],
+    slices: &[&'a [u8]],
+    total_strided: usize,
+    require_multi_chunk: bool,
+) -> Vec<Vec<&'a [u8]>> {
+    let mut frontier: Vec<usize> = roots.to_vec();
+    if frontier.len() > MULTI_PREFIX_CANDIDATES_MAX {
+        frontier.sort_unstable_by_key(|&u| Reverse(sorted[u].count()));
+        frontier.truncate(MULTI_PREFIX_CANDIDATES_MAX);
+    }
+    let mut out = Vec::new();
+    if let Some(kept) = materialize_frontier(
+        &frontier,
+        sorted,
+        slices,
+        total_strided,
+        require_multi_chunk,
+    ) {
+        out.push(kept);
+    }
+    for _ in 0..6 {
+        let (next, expanded_any) =
+            expand_lcp_frontier_step(frontier, sorted, children, total_strided);
+        frontier = next;
+        if !expanded_any {
+            break;
+        }
+        if let Some(kept) = materialize_frontier(
+            &frontier,
+            sorted,
+            slices,
+            total_strided,
+            require_multi_chunk,
+        ) {
+            out.push(kept);
+        }
+    }
+    let low_fanout = expand_low_fanout_step(frontier.clone(), sorted, children);
+    if low_fanout != frontier
+        && let Some(kept) = materialize_frontier(
+            &low_fanout,
+            sorted,
+            slices,
+            total_strided,
+            require_multi_chunk,
+        )
+    {
+        out.push(kept);
+    }
+    out
+}
+
+/// Case B: when `>= 75%` of non-empty sampled rows fit a 16- or 64-byte radix alphabet and the
+/// remaining non-radix outliers collapse into `1..=32` repeated exact strings, emit those repeated
+/// outlier strings as prefixes (IDs `1..=K`, stripping them to `""`) with ID `0 = ""` for the
+/// radix rows.
+fn discover_outlier_prefixes<'a>(strided: &[&'a [u8]]) -> Vec<Vec<&'a [u8]>> {
+    let mut row_masks: Vec<[u64; 4]> = Vec::with_capacity(strided.len());
+    let mut byte_row_hits = [0u32; 256];
+    for &row in strided {
+        let mut mask = [0u64; 4];
+        for &b in row.iter().take(TRAINING_SAMPLE_CHUNK_BYTES_MAX) {
+            mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        }
+        for (w, &word) in mask.iter().enumerate() {
+            let mut rem = word;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                byte_row_hits[(w << 6) | bit] += 1;
+                rem &= rem - 1;
+            }
+        }
+        row_masks.push(mask);
+    }
+    let mut ranked: Vec<(u8, u32)> = byte_row_hits
         .iter()
         .enumerate()
         .filter_map(|(b, &c)| (c > 0).then_some((narrow(b), c)))
         .collect();
     ranked.sort_unstable_by_key(|&(b, c)| (Reverse(c), b));
 
-    let candidates = build_tail_alphabets(
-        &ranked,
-        tail8_total,
-        &tail16_row_presence,
-        trailing_eq_rows,
-        narrow(strided.len()),
-    );
-
-    let mut radix64_fallback: Option<(Vec<&'a [u8]>, [u64; 4])> = None;
-    for cand in candidates {
-        let Some(kept) = extract_prefixes_for_mask(&strided, &cand.mask) else {
+    let mut out = Vec::new();
+    for k in [16usize, 64usize] {
+        if ranked.len() <= k {
             continue;
-        };
-        match precheck_sample_tails(&strided, &kept, &cand.mask) {
-            SampleTailViability::Radix4 => return Some((kept, cand.mask)),
-            SampleTailViability::Radix64 if radix64_fallback.is_none() => {
-                radix64_fallback = Some((kept, cand.mask));
-            }
-            SampleTailViability::Radix64 | SampleTailViability::None => {}
         }
-    }
-    radix64_fallback
-}
-
-fn build_tail_alphabets(
-    ranked: &[(u8, u32)],
-    tail8_total: u32,
-    tail16_row_presence: &[u32; 256],
-    trailing_eq_rows: u32,
-    row_count: u32,
-) -> Vec<CandidateTailAlphabet> {
-    let mut out = Vec::with_capacity(3);
-    let min_cov = u64::from(tail8_total) * (TAIL_ALPHABET_COVERAGE_PERCENT_MIN as u64);
-
-    // 1. Pure 16-byte tail alphabet (`Nibble16`).
-    let mut top16_mask = [0u64; 4];
-    let mut top16_cov = 0u64;
-    for &(b, c) in ranked.iter().take(16) {
-        mask_set(&mut top16_mask, b);
-        top16_cov += u64::from(c);
-    }
-    if top16_cov * 100 >= min_cov {
-        out.push(CandidateTailAlphabet { mask: top16_mask });
-    }
-
-    // 2. Skeleton 16-byte tail alphabet: top 16 bytes + up to 2 delimiter bytes appearing in the
-    //    last 16 bytes of >= 50% of sampled non-empty rows (e.g., `-` in UUIDs, `:` in MACs).
-    let mut punct_ranked: Vec<(u8, u32)> = SKELETON_PUNCT_CANDIDATES
-        .iter()
-        .copied()
-        .filter(|&b| !mask_has(&top16_mask, b))
-        .filter_map(|b| {
-            let rows_with = tail16_row_presence[usize::from(b)];
-            (rows_with.saturating_mul(2) >= row_count).then_some((b, rows_with))
-        })
-        .collect();
-    punct_ranked.sort_unstable_by_key(|&(b, c)| (Reverse(c), b));
-    if !punct_ranked.is_empty() {
-        let mut skel_mask = top16_mask;
-        let mut skel_cov = top16_cov;
-        for &(b, _) in punct_ranked.iter().take(SKELETON_PUNCT_MAX) {
-            mask_set(&mut skel_mask, b);
-            if let Some(&(_, c)) = ranked.iter().find(|&&(rb, _)| rb == b) {
-                skel_cov += u64::from(c);
+        let mut alpha_mask = [0u64; 4];
+        for &(b, _) in ranked.iter().take(k) {
+            alpha_mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        }
+        let mut matching = 0usize;
+        let mut outlier_counts: HashMap<&'a [u8], u32> = HashMap::new();
+        for (&row, mask) in strided.iter().zip(&row_masks) {
+            let fits = (0..4).all(|w| (mask[w] & !alpha_mask[w]) == 0);
+            if fits {
+                matching += 1;
+            } else if row.len() <= MULTI_PREFIX_LEN_MAX {
+                *outlier_counts.entry(row).or_insert(0) += 1;
             }
         }
-        if skel_cov * 100 >= min_cov {
-            out.push(CandidateTailAlphabet { mask: skel_mask });
+        if matching * 100 < strided.len() * OUTLIER_RADIX_MAJORITY_PERCENT_MIN
+            || matching == strided.len()
+        {
+            continue;
+        }
+        let mut repeated: Vec<(&'a [u8], u32)> = outlier_counts
+            .into_iter()
+            .filter(|&(_, freq)| freq >= 2)
+            .collect();
+        if repeated.is_empty() {
+            continue;
+        }
+        repeated.sort_unstable_by(|&(pa, fa), &(pb, fb)| fb.cmp(&fa).then_with(|| pa.cmp(pb)));
+        repeated.truncate(OUTLIER_PREFIX_MAX);
+        let covered_outliers: usize = repeated.iter().map(|&(_, f)| f as usize).sum();
+        let uncovered = (strided.len() - matching).saturating_sub(covered_outliers);
+        if uncovered * PFOR_ROWS_DIVISOR <= strided.len() {
+            out.push(repeated.into_iter().map(|(p, _)| p).collect());
         }
     }
-
-    // 3. 64-byte tail alphabet (`Radix64`: Base64url, Base32/ULID, Base58, etc.).
-    if ranked.len() > 16 {
-        let mut top64_mask = [0u64; 4];
-        let mut top64_cov = 0u64;
-        for &(b, c) in ranked.iter().take(64) {
-            mask_set(&mut top64_mask, b);
-            top64_cov += u64::from(c);
-        }
-        if trailing_eq_rows.saturating_mul(4) >= row_count && !mask_has(&top64_mask, b'=') {
-            mask_set(&mut top64_mask, b'=');
-        }
-        if top64_cov * 100 >= min_cov {
-            out.push(CandidateTailAlphabet { mask: top64_mask });
-        }
-    }
-
     out
 }
 
-fn extract_prefixes_for_mask<'a>(
-    strided: &[&'a [u8]],
-    tail_mask: &[u64; 4],
-) -> Option<Vec<&'a [u8]>> {
-    let mut index_by_prefix: HashMap<&'a [u8], usize> = HashMap::new();
-    let mut entries: Vec<(&'a [u8], u32)> = Vec::new();
-    for &row in strided {
-        let pos = backward_prefix_end(row, tail_mask);
-        if pos == 0 || pos > MULTI_PREFIX_LEN_MAX || row.len() - pos < MULTI_PREFIX_MIN_TAIL_BYTES {
-            continue;
+/// Discover the lowest-wire-cost candidate prefix set across all Case-A LCP levels and Case-B
+/// repeated-outlier sets on up to `DISCOVER_ROWS_MAX` coprime-strided non-empty sampled rows.
+fn discover_candidate_prefixes<'a>(sample: &AnchorSample<'a>) -> Option<Vec<&'a [u8]>> {
+    let valid_count = sample.valid_count();
+    if valid_count < DISCOVER_ROWS_MIN {
+        return None;
+    }
+    let (heads, require_multi_chunk) = collect_strided_tagged(sample);
+    if heads.len() < DISCOVER_ROWS_MIN {
+        return None;
+    }
+    let strided: Vec<&'a [u8]> = heads.iter().map(|&(r, _)| r).collect();
+
+    let mut best: Option<(u64, Vec<&'a [u8]>)> = None;
+    let mut consider = |kept: Vec<&'a [u8]>| {
+        if let Some(score) = score_candidate_prefixes(&strided, &kept, valid_count)
+            && best.as_ref().is_none_or(|&(cur, _)| score < cur)
+        {
+            best = Some((score, kept));
         }
-        let prefix = &row[..pos];
-        if let Some(&slot) = index_by_prefix.get(prefix) {
-            entries[slot].1 += 1;
-        } else {
-            let slot = entries.len();
-            entries.push((prefix, 1));
-            index_by_prefix.insert(prefix, slot);
+    };
+
+    // Case A: Unified row-head LCP miner (`min_len = 4`) across every expansion level.
+    let min_hits = if heads.len() >= 32 { 3 } else { 2 };
+    let mined = mine_branch_intervals(
+        &heads,
+        0,
+        MULTI_PREFIX_LEN_MIN,
+        MULTI_PREFIX_LEN_MAX,
+        min_hits,
+    );
+    if !mined.is_empty() {
+        let (sorted, roots, children) = build_lcp_hierarchy(mined.intervals());
+        for kept in collect_lcp_frontiers(
+            &sorted,
+            &roots,
+            &children,
+            mined.slices(),
+            strided.len(),
+            require_multi_chunk,
+        ) {
+            consider(kept);
         }
     }
-    if entries.is_empty() {
-        return None;
+
+    // Case B: Radix majority (>= 75%) + 1..=32 repeated non-radix outlier strings.
+    for kept in discover_outlier_prefixes(&strided) {
+        consider(kept);
     }
 
-    let min_freq: u32 = if strided.len() >= 16 { 2 } else { 1 };
-    entries.retain(|&(_, freq)| freq >= min_freq);
-    if entries.is_empty() {
-        return None;
-    }
-    entries.sort_unstable_by(|&(pa, fa), &(pb, fb)| fb.cmp(&fa).then_with(|| pa.cmp(pb)));
-    entries.truncate(MULTI_PREFIX_CANDIDATES_MAX);
-
-    let covered: usize = entries.iter().map(|&(_, freq)| freq as usize).sum();
-    if covered * 100 < strided.len() * MULTI_PREFIX_COVERAGE_PERCENT_MIN {
-        return None;
-    }
-    let kept: Vec<&'a [u8]> = entries.into_iter().map(|(p, _)| p).collect();
-    Some(kept)
+    best.map(|(_, kept)| kept)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SampleTailViability {
-    None,
-    Radix64,
-    Radix4,
-}
+// ================================================================================================
+// Zero-SipHash Distinguishing-Offset Longest-Prefix Matcher + Full-Block Assignment
+// ================================================================================================
 
-fn precheck_sample_tails<'a>(
-    strided: &[&'a [u8]],
-    kept: &[&'a [u8]],
-    tail_mask: &[u64; 4],
-) -> SampleTailViability {
-    let matcher = MultiPrefixMatcher::new(kept, *tail_mask);
-    let mut stripped: Vec<&'a [u8]> = Vec::with_capacity(strided.len());
-    let mut total_tail = 0usize;
-    for &row in strided {
-        let tail = match matcher.match_row(row) {
-            Some(id) => &row[kept[id as usize - 1].len()..],
-            None => row,
-        };
-        total_tail += tail.len();
-        stripped.push(tail);
-    }
-    if total_tail == 0 {
-        return SampleTailViability::None;
-    }
-    let tail_sample = RadixSample::from_source(&stripped.as_slice());
-    if !tail_sample.tail_admits_radix(stripped.len()) {
-        return SampleTailViability::None;
-    }
-    if Radix4Candidate::discover(&tail_sample, &stripped.as_slice()).is_some() {
-        return SampleTailViability::Radix4;
-    }
-    if discover_radix64_sample(&tail_sample).is_some() {
-        return SampleTailViability::Radix64;
-    }
-    SampleTailViability::None
-}
-
-/// Fast longest-prefix matcher for `<= 128` kept non-empty prefixes (1-based IDs `1..=kept.len()`).
+/// Fast zero-SipHash longest-prefix matcher for `<= 128` kept non-empty prefixes (1-based IDs
+/// `1..=kept.len()`, leaving ID `0` for empty/unmatched rows).
 struct MultiPrefixMatcher<'a> {
-    map: HashMap<&'a [u8], u32>,
-    distinct_lens_desc: Vec<u32>,
-    max_len: u32,
-    tail_mask: [u64; 4],
+    long_prefixes: Vec<(&'a [u8], u32)>,
+    long_head4: Vec<u32>,
+    buckets: Vec<u16>,
+    next: Vec<u16>,
+    mask: u32,
+    disc_off: u32,
+    /// Rare `1..=3 B` Case-B outlier prefixes sorted descending by length.
+    short_prefixes: Vec<(&'a [u8], u32)>,
 }
 
 impl<'a> MultiPrefixMatcher<'a> {
-    fn new(kept: &[&'a [u8]], tail_mask: [u64; 4]) -> Self {
-        let mut map = HashMap::with_capacity(kept.len());
-        let mut distinct_lens_desc: Vec<u32> = Vec::with_capacity(kept.len());
-        let mut max_len = 0u32;
+    fn new(kept: &[&'a [u8]]) -> Self {
+        let mut long_prefixes: Vec<(&'a [u8], u32)> = Vec::new();
+        let mut short_prefixes: Vec<(&'a [u8], u32)> = Vec::new();
         for (i, &p) in kept.iter().enumerate() {
-            let len: u32 = narrow(p.len());
-            max_len = max_len.max(len);
-            distinct_lens_desc.push(len);
-            // 1-based ID so 0 stays reserved for empty/unmatched.
-            map.insert(p, narrow(i + 1));
+            let id: u32 = narrow(i + 1);
+            if p.len() >= 4 {
+                long_prefixes.push((p, id));
+            } else {
+                short_prefixes.push((p, id));
+            }
         }
-        distinct_lens_desc.sort_unstable_by_key(|&l| Reverse(l));
-        distinct_lens_desc.dedup();
+        short_prefixes.sort_unstable_by_key(|&(p, _)| Reverse(p.len()));
+        if long_prefixes.is_empty() {
+            return Self {
+                long_prefixes,
+                long_head4: Vec::new(),
+                buckets: Vec::new(),
+                next: Vec::new(),
+                mask: 0,
+                disc_off: 0,
+                short_prefixes,
+            };
+        }
+        // Hash 4 bytes starting at the global LCP of all `>= 4 B` prefixes when it fits within
+        // every prefix, separating shared-scheme hosts (e.g. `"https://"`) into distinct buckets
+        // while keeping nested prefixes in the exact same bucket (ordered longest-first).
+        let min_len = long_prefixes
+            .iter()
+            .map(|&(p, _)| p.len())
+            .min()
+            .expect("non-empty long_prefixes");
+        let mut common = long_prefixes[0].0.len();
+        for &(p, _) in &long_prefixes[1..] {
+            common = common.min(lcp_len(long_prefixes[0].0, p));
+            if common == 0 {
+                break;
+            }
+        }
+        let disc_off = if common + 4 <= min_len { common } else { 0 };
+        let count = long_prefixes.len();
+        let num_buckets = (count * 4).next_power_of_two().max(64);
+        let mask: u32 = narrow(num_buckets - 1);
+        let mut buckets = vec![u16::MAX; num_buckets];
+        let mut next = vec![u16::MAX; count];
+        let mut long_head4 = Vec::with_capacity(count);
+        for &(p, _) in &long_prefixes {
+            let chunk = *p[disc_off..]
+                .first_chunk::<4>()
+                .expect("disc_off + 4 <= min_len");
+            long_head4.push(u32::from_le_bytes(chunk));
+        }
+        // Insert shortest first so prepending puts longest prefixes at bucket heads.
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_unstable_by_key(|&pi| long_prefixes[pi].0.len());
+        for pi in order {
+            let slot = (mix_head4(long_head4[pi]) & mask) as usize;
+            next[pi] = buckets[slot];
+            buckets[slot] = narrow(pi);
+        }
         Self {
-            map,
-            distinct_lens_desc,
-            max_len,
-            tail_mask,
+            long_prefixes,
+            long_head4,
+            buckets,
+            next,
+            mask,
+            disc_off: narrow(disc_off),
+            short_prefixes,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn match_row(&self, row: &[u8]) -> Option<u32> {
-        if self.distinct_lens_desc.len() <= DIRECT_LEN_PROBE_MAX {
-            for &len in &self.distinct_lens_desc {
-                let len = len as usize;
-                if row.len() >= len
-                    && let Some(&id) = self.map.get(&row[..len])
-                {
-                    return Some(id);
-                }
-            }
-            return None;
-        }
-        let pos = backward_prefix_end(row, &self.tail_mask);
-        if pos > 0
-            && pos <= self.max_len as usize
-            && let Some(&id) = self.map.get(&row[..pos])
+        let off = self.disc_off as usize;
+        if !self.buckets.is_empty()
+            && let Some(chunk) = row.get(off..).and_then(|s| s.first_chunk::<4>())
         {
-            return Some(id);
+            let h4 = u32::from_le_bytes(*chunk);
+            let slot = (mix_head4(h4) & self.mask) as usize;
+            let mut idx = self.buckets[slot];
+            while idx != u16::MAX {
+                let pi = usize::from(idx);
+                if self.long_head4[pi] == h4 {
+                    let (p, id) = self.long_prefixes[pi];
+                    if row.len() >= p.len() && row[..p.len()] == *p {
+                        return Some(id);
+                    }
+                }
+                idx = self.next[pi];
+            }
         }
-        for &len in &self.distinct_lens_desc {
-            let len = len as usize;
-            if row.len() >= len
-                && let Some(&id) = self.map.get(&row[..len])
-            {
+        for &(p, id) in &self.short_prefixes {
+            if row.len() >= p.len() && row[..p.len()] == *p {
                 return Some(id);
             }
         }
@@ -840,10 +1123,9 @@ impl<'a> MultiPrefixMatcher<'a> {
 fn assign_multi_prefixes<'a, R: RowSource<'a>>(
     rows: &R,
     kept: &[&'a [u8]],
-    tail_mask: &[u64; 4],
 ) -> Option<MultiPrefixAssignment<'a>> {
     let row_count = rows.len();
-    let matcher = MultiPrefixMatcher::new(kept, *tail_mask);
+    let matcher = MultiPrefixMatcher::new(kept);
     let mut ids = Vec::with_capacity(row_count);
     let mut used_empty = false;
     let mut total_tail_bytes = 0u64;
