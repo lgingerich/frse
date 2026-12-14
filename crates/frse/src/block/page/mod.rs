@@ -34,7 +34,7 @@ pub use rows::PageRows;
 
 use super::layout::{FramedAuxLayout, FramedLayout, ResidualLayout, SectionSpan, ValidatedLayout};
 use super::{AnchorMode, DELTA16_GROUP_SIZE, DecodeOptions, ResidualMode};
-use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIds, MiniBlockIdsView, group_row_count};
+use crate::codecs::mini_block::{MiniBlockIds, MiniBlockIdsView, group_row_count};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PackedAlphabet, RadixExceptions, SkeletonTemplate,
     decode_nibble16_scalar, decode_radix64_scalar,
@@ -61,8 +61,8 @@ thread_local! {
     /// wire bytes (avoids multi-column thrashing when a worker thread scans several string columns
     /// concurrently; taken/returned via `Cell` so re-entrancy and unwinds stay safe).
     static PAGE_SYMBOL_TABLE: Cell<Vec<SymbolTableCacheEntry>> = const { Cell::new(Vec::new()) };
-    /// Reusable per-thread `RadixExceptions` cached by `[6] EXCEPTIONS` wire bytes.
-    static PAGE_RADIX_EXCEPTIONS: Cell<Option<(Vec<u8>, RadixExceptions)>> =
+    /// Reusable per-thread `RadixExceptions` cached by `(row_count, [6] EXCEPTIONS)` wire bytes.
+    static PAGE_RADIX_EXCEPTIONS: Cell<Option<(u32, Vec<u8>, RadixExceptions)>> =
         const { Cell::new(None) };
 }
 
@@ -265,47 +265,50 @@ impl<'a> FrsePage<'a> {
     #[inline]
     #[must_use]
     pub fn whole_dictionary(&self) -> Option<WholeDictView<'a>> {
+        let PageKind::WholeDict(wd) = self.kind() else {
+            return None;
+        };
+        let ids = wd.ids_view().ok()?;
+        let (flat_data, flat_payload_offset) = wd.flat_payload();
+        Some(WholeDictView {
+            dict_page: wd.dict_page(),
+            dict_layout: wd.dict_layout,
+            flat_data,
+            flat_payload_offset,
+            ids,
+            validity: self.validity_bitmap(),
+            row_count: self.row_count(),
+        })
+    }
+
+    #[inline(always)]
+    pub(super) const fn kind(self) -> PageKind<'a> {
         match self.layout {
             ValidatedLayout::WholeDictionary {
-                header,
-                validity,
-                dict_page: dict_span,
+                dict_page,
                 dict_layout,
                 ids,
-            } => {
-                let dict_page = self.dict_page(dict_span, dict_layout);
-                let ids_view = MiniBlockIdsView::open_trusted(
-                    ids.slice(self.bytes),
-                    header.num_rows,
-                    dict_layout.header.num_rows,
-                )
-                .ok()?;
-                let (flat_data, flat_payload_offset) =
-                    whole_dict_flat_payload(dict_span, dict_page.bytes, dict_layout);
-                Some(WholeDictView {
-                    dict_page,
-                    dict_layout,
-                    flat_data,
-                    flat_payload_offset,
-                    ids: ids_view,
-                    validity: validity.map(|span| span.slice(self.bytes)),
-                    row_count: header.num_rows,
-                })
-            }
-            ValidatedLayout::Framed(_) => None,
+                ..
+            } => PageKind::WholeDict(WholeDictPage {
+                page: self,
+                dict_span: dict_page,
+                dict_layout,
+                ids_span: ids,
+            }),
+            ValidatedLayout::Framed(layout) => PageKind::Framed(FramedPage {
+                bytes: self.bytes,
+                layout,
+            }),
         }
     }
 
     #[inline(always)]
     pub(super) fn page_validity(&self) -> PageValidity<'a> {
-        let header = self.layout.header();
-        if header.all_null() {
-            PageValidity::AllNull
-        } else if let Some(span) = self.layout.validity() {
-            PageValidity::Bitmap(span.slice(self.bytes))
-        } else {
-            PageValidity::AllValid
-        }
+        page_validity_from(
+            self.bytes,
+            self.layout.header().all_null(),
+            self.layout.validity(),
+        )
     }
 
     #[inline(always)]
@@ -519,15 +522,13 @@ impl<'a> WholeDictView<'a> {
             count,
         )
         .expect("trusted or validated dict_page row_lens");
-        let mut len_buf = [0u32; PACKED_GROUP_SIZE];
         let mut cum = 0u32;
-        for g in 0..lens.group_count() {
-            let glen = lens.unpack_group(g, &mut len_buf);
-            for &len in &len_buf[..glen] {
+        for_each_packed_range_chunk(lens, 0..count as usize, |chunk| {
+            for &len in chunk {
                 cum += len;
                 output.push(cum);
             }
-        }
+        });
         true
     }
 
@@ -611,39 +612,22 @@ impl<'a> WholeDictView<'a> {
             return Ok(());
         }
         out_views.reserve(len);
-        let mut row = range.start as usize;
-        let end = range.end as usize;
-        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-        if buffer_id == 0 {
-            while row < end {
-                let group_index = row >> 6;
-                let lane = row & 63;
-                let group_len = self.ids.unpack_group(group_index, &mut group_buf);
-                let take = (group_len - lane).min(end - row);
-                for &id in &group_buf[lane..lane + take] {
-                    out_views.push(dict_views[id as usize]);
+        let buf_patch = u128::from(buffer_id) << 64;
+        self.ids
+            .for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
+                if buffer_id == 0 {
+                    out_views.extend(chunk.iter().map(|&id| dict_views[id as usize]));
+                } else {
+                    out_views.extend(chunk.iter().map(|&id| {
+                        let view = dict_views[id as usize];
+                        if (view & 0xffff_ffff) > 12 {
+                            view | buf_patch
+                        } else {
+                            view
+                        }
+                    }));
                 }
-                row += take;
-            }
-        } else {
-            let buf_patch = u128::from(buffer_id) << 64;
-            while row < end {
-                let group_index = row >> 6;
-                let lane = row & 63;
-                let group_len = self.ids.unpack_group(group_index, &mut group_buf);
-                let take = (group_len - lane).min(end - row);
-                for &id in &group_buf[lane..lane + take] {
-                    let view = dict_views[id as usize];
-                    let patched = if (view & 0xffff_ffff) > 12 {
-                        view | buf_patch
-                    } else {
-                        view
-                    };
-                    out_views.push(patched);
-                }
-                row += take;
-            }
-        }
+            });
         Ok(())
     }
 
@@ -799,30 +783,7 @@ impl<'a> WholeDictView<'a> {
                 detail: "dictionary IDs do not fit in u8",
             });
         }
-        FrseError::check_range(&range, self.row_count)?;
-        let len = (range.end - range.start) as usize;
-        if output.len() < len {
-            return Err(FrseError::buffer_too_small(len as u64));
-        }
-        let mut row = range.start as usize;
-        let end = range.end as usize;
-        let mut out_pos = 0usize;
-        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-        while row < end {
-            let group_index = row >> 6;
-            let lane = row & 63;
-            let group_len = self.ids.unpack_group(group_index, &mut group_buf);
-            let take = (group_len - lane).min(end - row);
-            for (dst, &id) in output[out_pos..out_pos + take]
-                .iter_mut()
-                .zip(&group_buf[lane..lane + take])
-            {
-                *dst = narrow(id);
-            }
-            row += take;
-            out_pos += take;
-        }
-        Ok(())
+        self.unpack_ids_mapped_range(range, output, narrow::<u8, u32>)
     }
 
     /// Unpack dictionary IDs for `range` directly into `u16` `output[..range.len()]`.
@@ -841,29 +802,28 @@ impl<'a> WholeDictView<'a> {
                 detail: "dictionary IDs do not fit in u16",
             });
         }
+        self.unpack_ids_mapped_range(range, output, narrow::<u16, u32>)
+    }
+
+    fn unpack_ids_mapped_range<T>(
+        &self,
+        range: Range<u32>,
+        output: &mut [T],
+        convert: impl Fn(u32) -> T,
+    ) -> Result<(), FrseError> {
         FrseError::check_range(&range, self.row_count)?;
         let len = (range.end - range.start) as usize;
         if output.len() < len {
             return Err(FrseError::buffer_too_small(len as u64));
         }
-        let mut row = range.start as usize;
-        let end = range.end as usize;
         let mut out_pos = 0usize;
-        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-        while row < end {
-            let group_index = row >> 6;
-            let lane = row & 63;
-            let group_len = self.ids.unpack_group(group_index, &mut group_buf);
-            let take = (group_len - lane).min(end - row);
-            for (dst, &id) in output[out_pos..out_pos + take]
-                .iter_mut()
-                .zip(&group_buf[lane..lane + take])
-            {
-                *dst = narrow(id);
-            }
-            row += take;
-            out_pos += take;
-        }
+        self.ids
+            .for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
+                for (dst, &id) in output[out_pos..out_pos + chunk.len()].iter_mut().zip(chunk) {
+                    *dst = convert(id);
+                }
+                out_pos += chunk.len();
+            });
         Ok(())
     }
 
@@ -910,8 +870,257 @@ impl<'a> WholeDictView<'a> {
 }
 
 // ================================================================================================
-// Internal section views shared across page submodules
+// Internal section views and page handles shared across page submodules
 // ================================================================================================
+
+#[inline(always)]
+fn page_validity_from(
+    bytes: &[u8],
+    all_null: bool,
+    validity: Option<SectionSpan>,
+) -> PageValidity<'_> {
+    if all_null {
+        PageValidity::AllNull
+    } else if let Some(span) = validity {
+        PageValidity::Bitmap(span.slice(bytes))
+    } else {
+        PageValidity::AllValid
+    }
+}
+
+/// Borrowed `Copy` handle for a `Framed` page (top-level or embedded `DICT_PAGE`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FramedPage<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) layout: FramedLayout,
+}
+
+impl<'a> FramedPage<'a> {
+    #[inline(always)]
+    pub(super) const fn new(bytes: &'a [u8], layout: FramedLayout) -> Self {
+        Self { bytes, layout }
+    }
+
+    #[inline(always)]
+    pub(super) const fn num_rows(self) -> u32 {
+        self.layout.header.num_rows
+    }
+
+    #[inline(always)]
+    pub(super) fn validity(self) -> PageValidity<'a> {
+        page_validity_from(
+            self.bytes,
+            self.layout.header.all_null(),
+            self.layout.validity,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn slice(self, span: SectionSpan) -> &'a [u8] {
+        span.slice(self.bytes)
+    }
+
+    #[inline(always)]
+    pub(super) fn const_prefix(self) -> &'a [u8] {
+        self.layout.const_prefix_slice(self.bytes)
+    }
+
+    #[inline(always)]
+    pub(super) const fn cp_len(self) -> u32 {
+        self.layout.const_prefix_len()
+    }
+
+    #[inline(always)]
+    pub(super) fn row_lens(self) -> Result<IndexedPackedU32<'a>, FrseError> {
+        IndexedPackedU32::open_trusted(self.slice(self.layout.row_lens), self.num_rows())
+    }
+
+    #[inline(always)]
+    pub(super) fn delta16_prefix_lens(self) -> Result<Option<IndexedPackedU32<'a>>, FrseError> {
+        match self.layout.delta16_prefix_lens() {
+            Some(span) => Ok(Some(IndexedPackedU32::open_trusted(
+                self.slice(span),
+                self.num_rows(),
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn radix_multi_prefix(self) -> Result<Option<RadixMultiPrefixView<'a>>, FrseError> {
+        match self.layout.radix_multi_prefix() {
+            Some(span) => Ok(Some(RadixMultiPrefixView::open_trusted(
+                self.slice(span),
+                self.num_rows(),
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn raw_view(self, payload: SectionSpan) -> Result<RawPayloadView<'a>, FrseError> {
+        RawPayloadView::open_trusted(self.layout, self.bytes, payload)
+    }
+
+    #[inline(always)]
+    pub(super) fn symbol_view(
+        self,
+        payload: SectionSpan,
+    ) -> Result<SymbolPayloadView<'a>, FrseError> {
+        SymbolPayloadView::open_trusted(self.slice(payload), self.num_rows())
+    }
+
+    #[inline]
+    pub(super) fn with_symbol_table<R>(
+        self,
+        symbol_table: SectionSpan,
+        f: impl FnOnce(&SymbolTable) -> R,
+    ) -> R {
+        with_page_symbol_table(self.slice(symbol_table), f)
+    }
+
+    /// Open `ParsedRadixMeta`, `RadixPayloadView`, optional `RadixMultiPrefixView`, and cached
+    /// `RadixExceptions`, invoking `f` with the assembled [`RadixGroupCtx`].
+    #[inline]
+    pub(super) fn with_radix_ctx<R>(
+        self,
+        f: impl FnOnce(RadixGroupCtx<'_>) -> R,
+    ) -> Result<R, FrseError> {
+        let ResidualLayout::Radix {
+            mode,
+            meta,
+            exceptions,
+            payload,
+        } = self.layout.residuals
+        else {
+            unreachable!("with_radix_ctx called on non-Radix framed layout");
+        };
+        let num_rows = self.num_rows();
+        let parsed_meta = ParsedRadixMeta::parse(mode, self.slice(meta))?;
+        let radix_view = RadixPayloadView::open_trusted(self.slice(payload), num_rows)?;
+        let rmp = self.radix_multi_prefix()?;
+        let cp = self.const_prefix();
+        let validity = self.validity();
+        with_page_radix_exceptions(exceptions, self.bytes, num_rows, |exc| {
+            let ctx = RadixGroupCtx {
+                radix_view,
+                meta: &parsed_meta,
+                exceptions: exc,
+                validity,
+                cp,
+                rmp,
+                row_count: num_rows,
+            };
+            f(ctx)
+        })
+    }
+}
+
+/// Borrowed `Copy` handle for a `WholeDictionary` page and its embedded `DICT_PAGE`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WholeDictPage<'a> {
+    pub(super) page: FrsePage<'a>,
+    pub(super) dict_span: SectionSpan,
+    pub(super) dict_layout: FramedLayout,
+    pub(super) ids_span: SectionSpan,
+}
+
+impl<'a> WholeDictPage<'a> {
+    #[inline(always)]
+    pub(super) const fn dict_count(self) -> u32 {
+        self.dict_layout.header.num_rows
+    }
+
+    #[inline(always)]
+    pub(super) fn dict_page(self) -> FrsePage<'a> {
+        self.page.dict_page(self.dict_span, self.dict_layout)
+    }
+
+    #[inline(always)]
+    pub(super) fn dict_framed(self) -> FramedPage<'a> {
+        FramedPage::new(self.dict_span.slice(self.page.bytes), self.dict_layout)
+    }
+
+    #[inline(always)]
+    pub(super) fn ids_view(self) -> Result<MiniBlockIdsView<'a>, FrseError> {
+        MiniBlockIdsView::open_trusted(
+            self.ids_span.slice(self.page.bytes),
+            self.page.row_count(),
+            self.dict_count(),
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn flat_payload(self) -> (Option<&'a [u8]>, u32) {
+        whole_dict_flat_payload(
+            self.dict_span,
+            self.dict_span.slice(self.page.bytes),
+            self.dict_layout,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn dict_row_lens(self) -> Result<IndexedPackedU32<'a>, FrseError> {
+        self.dict_framed().row_lens()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PageKind<'a> {
+    WholeDict(WholeDictPage<'a>),
+    Framed(FramedPage<'a>),
+}
+
+/// Visit elements of `view` over `range` in 64-element stack-unpacked chunks.
+#[inline]
+pub(super) fn for_each_packed_range_chunk(
+    view: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    mut visit: impl FnMut(&[u32]),
+) {
+    let mut row = range.start;
+    let mut buf = [0u32; PACKED_GROUP_SIZE];
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = view.unpack_group(g, &mut buf);
+        let take = (glen - lane).min(range.end - row);
+        visit(&buf[lane..lane + take]);
+        row += take;
+    }
+}
+
+/// Reusable stack buffers for a 64-row group's `row_lens` and optional Delta16 `prefix_lens`.
+pub(super) struct GroupLens {
+    pub(super) rlens: [u32; PACKED_GROUP_SIZE],
+    pub(super) plens: [u32; PACKED_GROUP_SIZE],
+}
+
+impl GroupLens {
+    #[inline(always)]
+    pub(super) const fn new() -> Self {
+        Self {
+            rlens: [0u32; PACKED_GROUP_SIZE],
+            plens: [0u32; PACKED_GROUP_SIZE],
+        }
+    }
+
+    #[inline]
+    pub(super) fn unpack(
+        &mut self,
+        g: usize,
+        row_lens: IndexedPackedU32<'_>,
+        prefix_lens: Option<IndexedPackedU32<'_>>,
+    ) -> usize {
+        let glen = row_lens.unpack_group(g, &mut self.rlens);
+        if let Some(p) = prefix_lens {
+            let _ = p.unpack_group(g, &mut self.plens);
+        } else {
+            self.plens[..glen].fill(0);
+        }
+        glen
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PageValidity<'a> {
@@ -966,6 +1175,23 @@ impl<'a> SymbolPayloadView<'a> {
         let stream = &section[size_of::<u32>()..tok_start];
         let tok_counts = IndexedPackedU32::open_trusted(&section[tok_start..], num_rows)?;
         Ok(Self { tok_counts, stream })
+    }
+
+    /// Unpack token counts for 64-row group `g` and fill cumulative token offsets
+    /// `tok_offs[0..=glen]`, returning `glen`.
+    #[inline]
+    pub(super) fn unpack_group_tok_offsets(
+        &self,
+        g: usize,
+        tok_offs: &mut [usize; PACKED_GROUP_SIZE + 1],
+    ) -> usize {
+        let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+        let glen = self.tok_counts.unpack_group(g, &mut tcnt_buf);
+        tok_offs[0] = self.tok_counts.group_cum(g) as usize;
+        for i in 0..glen {
+            tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
+        }
+        glen
     }
 }
 
@@ -1232,6 +1458,26 @@ impl<'a> RawPayloadView<'a> {
             (row_len - cp_len - plen) as usize
         }
     }
+
+    /// Unpack 64-row group `g` lengths into `buf` and fill cumulative raw-residual byte offsets
+    /// `raw_offs[0..=glen]`, returning `glen`.
+    #[inline]
+    pub(super) fn unpack_group_offsets(
+        &self,
+        g: usize,
+        row_lens: IndexedPackedU32<'_>,
+        prefix_lens: Option<IndexedPackedU32<'_>>,
+        buf: &mut GroupLens,
+        raw_offs: &mut [usize; PACKED_GROUP_SIZE + 1],
+    ) -> usize {
+        let glen = buf.unpack(g, row_lens, prefix_lens);
+        raw_offs[0] = self.group_offset(g, row_lens, prefix_lens);
+        for i in 0..glen {
+            raw_offs[i + 1] =
+                raw_offs[i] + Self::row_res_len(buf.rlens[i], self.cp_len, buf.plens[i]);
+        }
+        glen
+    }
 }
 
 /// Parsed `[7] RESIDUALS` layout for `Radix` modes:
@@ -1325,28 +1571,13 @@ impl ParsedRadixMeta {
     }
 }
 
-/// Parse optional `[6] EXCEPTIONS` section (used during untrusted validation).
-pub(super) fn parse_radix_exceptions(
-    span: Option<SectionSpan>,
-    bytes: &[u8],
-    row_count: usize,
-) -> Result<Option<RadixExceptions>, FrseError> {
-    let Some(span) = span else {
-        return Ok(None);
-    };
-    let mut reader = WireReader::new(span.slice(bytes));
-    let exceptions = RadixExceptions::read_wire(&mut reader, row_count)?;
-    reader.finish()?;
-    Ok(Some(exceptions))
-}
-
-/// Access optional `[6] EXCEPTIONS` via a thread-local cache keyed by wire bytes (zero heap
-/// allocation on repeat queries against the same page).
+/// Access optional `[6] EXCEPTIONS` via a thread-local cache keyed by `(row_count, wire bytes)`
+/// (zero heap allocation on repeat queries against the same page).
 #[inline]
-pub(super) fn with_page_radix_exceptions<R>(
+fn with_page_radix_exceptions<R>(
     span: Option<SectionSpan>,
     bytes: &[u8],
-    row_count: usize,
+    row_count: u32,
     f: impl FnOnce(Option<&RadixExceptions>) -> R,
 ) -> Result<R, FrseError> {
     let Some(span) = span else {
@@ -1354,26 +1585,24 @@ pub(super) fn with_page_radix_exceptions<R>(
     };
     let section = span.slice(bytes);
     let cached = PAGE_RADIX_EXCEPTIONS.take();
-    let (mut cached_wire, exceptions) = match cached {
-        Some((wire, ex)) if !wire.is_empty() && wire.as_slice() == section => (wire, ex),
-        Some((mut wire, _)) => {
+    let (cached_wire, exceptions) = match cached {
+        Some((cached_rows, wire, ex))
+            if cached_rows == row_count && !wire.is_empty() && wire.as_slice() == section =>
+        {
+            (wire, ex)
+        }
+        other => {
             let mut reader = WireReader::new(section);
-            let ex = RadixExceptions::read_wire(&mut reader, row_count)?;
+            let ex = RadixExceptions::read_wire(&mut reader, row_count as usize)?;
             reader.finish()?;
+            let mut wire = other.map_or_else(Vec::new, |(_, w, _)| w);
             wire.clear();
             wire.extend_from_slice(section);
             (wire, ex)
         }
-        None => {
-            let mut reader = WireReader::new(section);
-            let ex = RadixExceptions::read_wire(&mut reader, row_count)?;
-            reader.finish()?;
-            (section.to_vec(), ex)
-        }
     };
     let result = f(Some(&exceptions));
-    let _ = &mut cached_wire;
-    PAGE_RADIX_EXCEPTIONS.set(Some((cached_wire, exceptions)));
+    PAGE_RADIX_EXCEPTIONS.set(Some((row_count, cached_wire, exceptions)));
     Ok(result)
 }
 
@@ -1383,29 +1612,22 @@ pub(super) fn with_page_radix_exceptions<R>(
 #[inline]
 pub(crate) fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTable) -> R) -> R {
     let mut cache = PAGE_SYMBOL_TABLE.take();
-    let hit_idx = cache
+    if let Some(pos) = cache
         .iter()
-        .position(|e| e.wire.len() == section.len() && e.wire.as_slice() == section);
-
-    if let Some(pos) = hit_idx {
+        .position(|e| e.wire.len() == section.len() && e.wire.as_slice() == section)
+    {
         if pos != 0 {
             cache[..=pos].rotate_right(1);
         }
-    } else if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
-        let mut table = SymbolTable::empty();
-        let mut reader = WireReader::new(section);
-        table
-            .reload_from_wire(&mut reader)
-            .expect("trusted or validated SymbolTable wire section");
-        cache.insert(
-            0,
-            SymbolTableCacheEntry {
-                wire: section.to_vec(),
-                table,
-            },
-        );
     } else {
-        let mut entry = cache.pop().expect("cache non-empty");
+        let mut entry = if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
+            SymbolTableCacheEntry {
+                wire: Vec::new(),
+                table: SymbolTable::empty(),
+            }
+        } else {
+            cache.pop().expect("cache non-empty")
+        };
         let mut reader = WireReader::new(section);
         entry
             .table
@@ -1428,7 +1650,73 @@ pub(super) struct RadixGroupCtx<'a> {
     pub(super) meta: &'a ParsedRadixMeta,
     pub(super) exceptions: Option<&'a RadixExceptions>,
     pub(super) validity: PageValidity<'a>,
+    pub(super) cp: &'a [u8],
+    pub(super) rmp: Option<RadixMultiPrefixView<'a>>,
     pub(super) row_count: u32,
+}
+
+impl<'a> RadixGroupCtx<'a> {
+    #[inline(always)]
+    pub(super) fn cp_len(self) -> u32 {
+        narrow(self.cp.len())
+    }
+
+    #[inline(always)]
+    pub(super) fn row_prefix(self, prefix_id: usize) -> &'a [u8] {
+        match self.rmp {
+            Some(rmp) => rmp.prefix(prefix_id),
+            None => self.cp,
+        }
+    }
+}
+
+/// Reusable stack buffers for unpacking a 64-row radix group (lengths, prefix IDs, residual
+/// lengths, and packed payload spans).
+pub(super) struct RadixGroupBuf {
+    pub(super) lens: GroupLens,
+    pub(super) ids: [u32; PACKED_GROUP_SIZE],
+    pub(super) res_lens: [u32; PACKED_GROUP_SIZE],
+    pub(super) spans: [(u32, u32); PACKED_GROUP_SIZE],
+}
+
+impl RadixGroupBuf {
+    #[inline(always)]
+    pub(super) const fn new() -> Self {
+        Self {
+            lens: GroupLens::new(),
+            ids: [0u32; PACKED_GROUP_SIZE],
+            res_lens: [0u32; PACKED_GROUP_SIZE],
+            spans: [(0u32, 0u32); PACKED_GROUP_SIZE],
+        }
+    }
+
+    #[inline]
+    pub(super) fn unpack(
+        &mut self,
+        ctx: RadixGroupCtx<'_>,
+        g: usize,
+        row_lens: IndexedPackedU32<'_>,
+        prefix_lens: Option<IndexedPackedU32<'_>>,
+    ) -> usize {
+        let glen = self.lens.unpack(g, row_lens, prefix_lens);
+        if let Some(rmp) = ctx.rmp {
+            let _ = rmp.unpack_ids_group(g, &mut self.ids);
+            fill_rmp_res_lens(rmp, &self.lens.rlens[..glen], &self.ids, &mut self.res_lens);
+        } else if prefix_lens.is_none() && ctx.cp.is_empty() {
+            self.res_lens[..glen].copy_from_slice(&self.lens.rlens[..glen]);
+        } else {
+            let cp_len = ctx.cp_len();
+            for i in 0..glen {
+                self.res_lens[i] = narrow(RawPayloadView::row_res_len(
+                    self.lens.rlens[i],
+                    cp_len,
+                    self.lens.plens[i],
+                ));
+            }
+        }
+        compute_radix_group_spans(ctx, g, &self.res_lens, &mut self.spans);
+        glen
+    }
 }
 
 /// Compute per-row packed `(start, end)` spans for a single 64-row radix group into
@@ -1438,13 +1726,13 @@ pub(super) fn compute_radix_group_spans(
     ctx: RadixGroupCtx<'_>,
     group_index: usize,
     res_lens: &[u32; PACKED_GROUP_SIZE],
-    spans: &mut [(usize, usize); PACKED_GROUP_SIZE],
+    spans: &mut [(u32, u32); PACKED_GROUP_SIZE],
 ) -> usize {
     let group_start = group_index * PACKED_GROUP_SIZE;
     let row_count = ctx.row_count as usize;
     let group_len = group_row_count(row_count, group_index);
     let valid_word = ctx.validity.word(group_index, row_count);
-    let mut pos = ctx.radix_view.group_packed_offset(group_index);
+    let mut pos: u32 = narrow(ctx.radix_view.group_packed_offset(group_index));
     for lane in 0..group_len {
         let row_id = group_start + lane;
         let is_valid = ((valid_word >> lane) & 1) != 0;
@@ -1460,7 +1748,7 @@ pub(super) fn compute_radix_group_spans(
             spans[lane] = (pos, pos);
             continue;
         }
-        let plen = ctx.meta.packed_len_for_clean_row(rlen);
+        let plen: u32 = narrow(ctx.meta.packed_len_for_clean_row(rlen));
         spans[lane] = (pos, pos + plen);
         pos += plen;
     }
@@ -1508,7 +1796,7 @@ pub(super) fn delta16_backward_walk(
 pub(super) fn decode_radix_row_prefix(
     ctx: RadixGroupCtx<'_>,
     row_id: usize,
-    (pstart, pend): (usize, usize),
+    (pstart, pend): (u32, u32),
     target: &mut [u8],
 ) {
     if target.is_empty() {
@@ -1520,7 +1808,7 @@ pub(super) fn decode_radix_row_prefix(
         }
         return;
     }
-    let packed = &ctx.radix_view.payload[pstart..pend];
+    let packed = &ctx.radix_view.payload[pstart as usize..pend as usize];
     match ctx.meta {
         ParsedRadixMeta::Nibble16 { alphabet } => {
             decode_nibble16_scalar(packed, target.len(), alphabet, target);
@@ -1537,12 +1825,41 @@ pub(super) fn decode_radix_row_prefix(
     }
 }
 
+#[inline(always)]
+fn packed_alphabet_starts_with<A: PackedAlphabet>(
+    alphabet: &A,
+    packed: &[u8],
+    expected: &[u8],
+) -> bool {
+    expected
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b)
+}
+
+#[inline(always)]
+fn packed_alphabet_cmp_lcp<A: PackedAlphabet>(
+    alphabet: &A,
+    packed: &[u8],
+    res_len: usize,
+    target: &[u8],
+) -> (Ordering, usize) {
+    let check = res_len.min(target.len());
+    for (i, &tb) in target[..check].iter().enumerate() {
+        let b = alphabet.byte_at_index(packed, i);
+        if b != tb {
+            return (b.cmp(&tb), i);
+        }
+    }
+    (res_len.cmp(&target.len()), check)
+}
+
 /// Early-exit prefix equality check for one radix row against `expected` (`expected.len() <= res_len`).
 #[inline]
 pub(super) fn radix_row_starts_with(
     ctx: RadixGroupCtx<'_>,
     row_id: usize,
-    (pstart, pend): (usize, usize),
+    (pstart, pend): (u32, u32),
     expected: &[u8],
 ) -> bool {
     if expected.is_empty() {
@@ -1554,16 +1871,14 @@ pub(super) fn radix_row_starts_with(
             .and_then(|e| e.get(narrow(row_id)))
             .is_some_and(|raw| raw.starts_with(expected));
     }
-    let packed = &ctx.radix_view.payload[pstart..pend];
+    let packed = &ctx.radix_view.payload[pstart as usize..pend as usize];
     match ctx.meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => expected
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b),
-        ParsedRadixMeta::Radix64 { alphabet } => expected
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b),
+        ParsedRadixMeta::Nibble16 { alphabet } => {
+            packed_alphabet_starts_with(alphabet, packed, expected)
+        }
+        ParsedRadixMeta::Radix64 { alphabet } => {
+            packed_alphabet_starts_with(alphabet, packed, expected)
+        }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
             let mut buf = [0u8; 64];
             let tlen = usize::from(skeleton.total_len());
@@ -1584,7 +1899,7 @@ fn radix_row_cmp_lcp(
     ctx: RadixGroupCtx<'_>,
     row_id: usize,
     res_len: usize,
-    (pstart, pend): (usize, usize),
+    (pstart, pend): (u32, u32),
     target: &[u8],
 ) -> (Ordering, usize) {
     if res_len == 0 {
@@ -1597,27 +1912,13 @@ fn radix_row_cmp_lcp(
             .expect("validated non-empty radix exception row");
         return slice_cmp_lcp(raw, target);
     }
-    let packed = &ctx.radix_view.payload[pstart..pend];
+    let packed = &ctx.radix_view.payload[pstart as usize..pend as usize];
     match ctx.meta {
         ParsedRadixMeta::Nibble16 { alphabet } => {
-            let check = res_len.min(target.len());
-            for (i, &tb) in target[..check].iter().enumerate() {
-                let b = alphabet.byte_at_index(packed, i);
-                if b != tb {
-                    return (b.cmp(&tb), i);
-                }
-            }
-            (res_len.cmp(&target.len()), check)
+            packed_alphabet_cmp_lcp(alphabet, packed, res_len, target)
         }
         ParsedRadixMeta::Radix64 { alphabet } => {
-            let check = res_len.min(target.len());
-            for (i, &tb) in target[..check].iter().enumerate() {
-                let b = alphabet.byte_at_index(packed, i);
-                if b != tb {
-                    return (b.cmp(&tb), i);
-                }
-            }
-            (res_len.cmp(&target.len()), check)
+            packed_alphabet_cmp_lcp(alphabet, packed, res_len, target)
         }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
             let mut buf = [0u8; 64];
@@ -1638,18 +1939,18 @@ pub(super) fn sorted_binary_search(
     dict_page: FrsePage<'_>,
     target: &[u8],
 ) -> Result<Result<u32, u32>, FrseError> {
-    let ValidatedLayout::Framed(layout) = dict_page.layout else {
+    let PageKind::Framed(dict) = dict_page.kind() else {
         unreachable!("dict_page is always a Framed layout");
     };
-    let count = layout.header.num_rows;
+    let count = dict.num_rows();
     if count == 0 {
         return Ok(Err(0));
     }
-    let lens = IndexedPackedU32::open_trusted(layout.row_lens.slice(dict_page.bytes), count)?;
-    let cp = layout.const_prefix_slice(dict_page.bytes);
+    let lens = dict.row_lens()?;
+    let cp = dict.const_prefix();
     let (start_id, search_target) = if !cp.is_empty() {
         let has_empty_0 = lens.value_at(0) == 0;
-        let first_cp: u32 = u32::from(has_empty_0);
+        let first_cp = u32::from(has_empty_0);
         if target.is_empty() {
             return Ok(if has_empty_0 { Ok(0) } else { Err(0) });
         }
@@ -1657,11 +1958,8 @@ pub(super) fn sorted_binary_search(
         match target[..check].cmp(&cp[..check]) {
             Ordering::Less => return Ok(Err(first_cp)),
             Ordering::Greater => return Ok(Err(count)),
-            Ordering::Equal => {
-                if target.len() < cp.len() {
-                    return Ok(Err(first_cp));
-                }
-            }
+            Ordering::Equal if target.len() < cp.len() => return Ok(Err(first_cp)),
+            Ordering::Equal => {}
         }
         (first_cp, &target[cp.len()..])
     } else {
@@ -1670,133 +1968,247 @@ pub(super) fn sorted_binary_search(
     if start_id >= count {
         return Ok(Err(count));
     }
-    if let Some(aux) = layout.delta16_prefix_lens() {
-        let plens = IndexedPackedU32::open_trusted(aux.slice(dict_page.bytes), count)?;
-        return sorted_binary_search_delta16(
-            dict_page,
-            layout,
-            lens,
-            plens,
-            start_id,
-            search_target,
-        );
+    if let Some(plens) = dict.delta16_prefix_lens()? {
+        // For SORTED_UNIQUE with const_prefix (or plain empty entry at 0), handle `body == b""`
+        // at `start_id` in O(1) so `first_body` is the exact group-0 Delta16 leader.
+        let is_empty_body = lens.value_at(start_id as usize) == dict.cp_len();
+        if search_target.is_empty() {
+            return Ok(if is_empty_body {
+                Ok(start_id)
+            } else {
+                Err(start_id)
+            });
+        }
+        let first_body = start_id + u32::from(is_empty_body);
+        if first_body >= count {
+            return Ok(Err(count));
+        }
+        return sorted_binary_search_delta16(dict, lens, plens, first_body, search_target);
     }
-    sorted_binary_search_direct(dict_page, layout, lens, start_id, search_target)
+    sorted_binary_search_direct(dict, lens, start_id, search_target)
+}
+
+#[inline]
+fn bsearch_direct(
+    start_id: u32,
+    count: u32,
+    mut cmp_row: impl FnMut(u32) -> Ordering,
+) -> Result<u32, u32> {
+    let mut lo = start_id;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match cmp_row(mid) {
+            Ordering::Equal => return Ok(mid),
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+        }
+    }
+    Err(lo)
+}
+
+/// Binary-search a `SORTED_UNIQUE` `Delta16` page by first binary-searching the `ceil(count / 16)`
+/// leaders (`bounds.start` for group 0, `g * 16` for `g >= 1`, each with `plen == 0`) and then
+/// LCP-skipping through the winning 16-row group.
+#[inline]
+fn bsearch_delta16(
+    bounds: Range<u32>,
+    plens: IndexedPackedU32<'_>,
+    target: &[u8],
+    mut cmp_row_lcp: impl FnMut(usize, &[u8]) -> (Ordering, usize),
+) -> Result<u32, u32> {
+    let first_body = bounds.start;
+    let count = bounds.end;
+    let num_groups = (count as usize).div_ceil(DELTA16_GROUP_SIZE);
+    let mut lo = 0usize;
+    let mut hi = num_groups;
+    let mut leader_matched = 0usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let leader = if mid == 0 {
+            first_body as usize
+        } else {
+            mid * DELTA16_GROUP_SIZE
+        };
+        let (ord, lcp) = cmp_row_lcp(leader, target);
+        match ord {
+            Ordering::Equal => return Ok(narrow(leader)),
+            Ordering::Less => {
+                lo = mid + 1;
+                leader_matched = lcp;
+            }
+            Ordering::Greater => hi = mid,
+        }
+    }
+    if lo == 0 {
+        return Err(first_body);
+    }
+    let cand_group = lo - 1;
+    let base = if cand_group == 0 {
+        first_body as usize
+    } else {
+        cand_group * DELTA16_GROUP_SIZE
+    };
+    let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count as usize);
+    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let _ = plens.unpack_group(base >> 6, &mut plen_buf);
+    let lane0 = base & 63;
+    let mut matched = leader_matched;
+    for offset in 1..(group_end - base) {
+        let plen = plen_buf[lane0 + offset] as usize;
+        if plen > matched {
+            continue;
+        }
+        let (ord, s_lcp) = cmp_row_lcp(base + offset, &target[plen..]);
+        match ord {
+            Ordering::Equal => return Ok(narrow(base + offset)),
+            Ordering::Greater => return Err(narrow(base + offset)),
+            Ordering::Less => matched = plen + s_lcp,
+        }
+    }
+    Err(narrow(group_end))
 }
 
 fn sorted_binary_search_direct(
-    dict_page: FrsePage<'_>,
-    layout: FramedLayout,
+    dict: FramedPage<'_>,
     lens: IndexedPackedU32<'_>,
     start_id: u32,
     target: &[u8],
 ) -> Result<Result<u32, u32>, FrseError> {
-    let count = dict_page.row_count();
-    let cp_len = layout.const_prefix.map_or(0u32, |s| s.len);
-    match layout.residuals {
+    let count = dict.num_rows();
+    match dict.layout.residuals {
         ResidualLayout::Empty => Ok(if target.is_empty() { Ok(0) } else { Err(count) }),
+        ResidualLayout::Raw { payload } if dict.cp_len() == 0 => {
+            let raw = dict.slice(payload);
+            Ok(bsearch_direct(0, count, |mid| {
+                let (off, len) = lens.offset_and_len_at(mid as usize);
+                raw[off as usize..(off + len) as usize].cmp(target)
+            }))
+        }
         ResidualLayout::Raw { payload } => {
-            if cp_len == 0 {
-                Ok(bsearch_direct_raw(
-                    lens,
-                    payload.slice(dict_page.bytes),
-                    count,
-                    target,
-                ))
-            } else {
-                let raw_view = RawPayloadView::open_trusted(layout, dict_page.bytes, payload)?;
-                Ok(bsearch_direct_raw_prefixed(
-                    lens, raw_view, cp_len, start_id, count, target,
-                ))
-            }
+            let raw_view = dict.raw_view(payload)?;
+            let mut cached_g = usize::MAX;
+            let mut gbuf = GroupLens::new();
+            let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+            Ok(bsearch_direct(start_id, count, |mid| {
+                let row = mid as usize;
+                let g = row >> 6;
+                if g != cached_g {
+                    let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut raw_offs);
+                    cached_g = g;
+                }
+                let lane = row & 63;
+                raw_view.data[raw_offs[lane]..raw_offs[lane + 1]].cmp(target)
+            }))
         }
         ResidualLayout::Symbol {
             symbol_table,
             payload,
         } => {
-            let sym_view = SymbolPayloadView::open_trusted(payload.slice(dict_page.bytes), count)?;
-            Ok(with_page_symbol_table(
-                symbol_table.slice(dict_page.bytes),
-                |table| bsearch_direct_symbol(table, sym_view, start_id, count, target),
-            ))
+            let sym_view = dict.symbol_view(payload)?;
+            Ok(dict.with_symbol_table(symbol_table, |table| {
+                bsearch_direct(start_id, count, |mid| {
+                    let (tstart, tlen) = sym_view.tok_counts.offset_and_len_at(mid as usize);
+                    symbol_early_exit_compare(
+                        table,
+                        sym_view.stream,
+                        tstart as usize..(tstart + tlen) as usize,
+                        target,
+                    )
+                })
+            }))
         }
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => {
-            let rmp = match layout.radix_multi_prefix() {
-                Some(span) => Some(RadixMultiPrefixView::open_trusted(
-                    span.slice(dict_page.bytes),
-                    count,
-                )?),
-                None => None,
-            };
-            bsearch_direct_radix(
-                dict_page, lens, cp_len, rmp, mode, meta, exceptions, payload, start_id, target,
-            )
-        }
+        ResidualLayout::Radix { .. } => dict.with_radix_ctx(|ctx| {
+            let mut cached_g = usize::MAX;
+            let mut rbuf = RadixGroupBuf::new();
+            bsearch_direct(start_id, count, |mid| {
+                let row = mid as usize;
+                let g = row >> 6;
+                if g != cached_g {
+                    let _ = rbuf.unpack(ctx, g, lens, None);
+                    cached_g = g;
+                }
+                cmp_direct_radix_row(ctx, row, &rbuf, row & 63, target)
+            })
+        }),
     }
 }
 
 fn sorted_binary_search_delta16(
-    dict_page: FrsePage<'_>,
-    layout: FramedLayout,
+    dict: FramedPage<'_>,
     lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
-    start_id: u32,
+    first_body: u32,
     target: &[u8],
 ) -> Result<Result<u32, u32>, FrseError> {
-    let count = dict_page.row_count();
-    let cp_len = layout.const_prefix.map_or(0u32, |s| s.len);
-    // For SORTED_UNIQUE with const_prefix (or plain empty entry at 0), handle exact `body == b""`
-    // at `start_id` in O(1) so `first_body` is the exact group-0 Delta16 leader (`body_len > 0`).
-    let first_body = if lens.value_at(start_id as usize) == cp_len {
-        if target.is_empty() {
-            return Ok(Ok(start_id));
-        }
-        start_id + 1
-    } else {
-        if target.is_empty() {
-            return Ok(Err(start_id));
-        }
-        start_id
-    };
-    if first_body >= count {
-        return Ok(Err(count));
-    }
-    match layout.residuals {
+    let count = dict.num_rows();
+    let bounds = first_body..count;
+    match dict.layout.residuals {
         ResidualLayout::Empty => Ok(Err(count)),
         ResidualLayout::Raw { payload } => {
-            let raw_view = RawPayloadView::open_trusted(layout, dict_page.bytes, payload)?;
-            Ok(bsearch_delta16_raw(
-                lens,
-                plens,
-                raw_view,
-                cp_len,
-                first_body..count,
-                target,
-            ))
+            let raw_view = dict.raw_view(payload)?;
+            let mut cached_g = usize::MAX;
+            let mut gbuf = GroupLens::new();
+            let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+            Ok(bsearch_delta16(bounds, plens, target, |row, rhs| {
+                let g = row >> 6;
+                if g != cached_g {
+                    let _ = raw_view.unpack_group_offsets(
+                        g,
+                        lens,
+                        Some(plens),
+                        &mut gbuf,
+                        &mut raw_offs,
+                    );
+                    cached_g = g;
+                }
+                let lane = row & 63;
+                slice_cmp_lcp(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]], rhs)
+            }))
         }
         ResidualLayout::Symbol {
             symbol_table,
             payload,
         } => {
-            let sym_view = SymbolPayloadView::open_trusted(payload.slice(dict_page.bytes), count)?;
-            Ok(with_page_symbol_table(
-                symbol_table.slice(dict_page.bytes),
-                |table| bsearch_delta16_symbol(plens, table, sym_view, first_body, count, target),
-            ))
+            let sym_view = dict.symbol_view(payload)?;
+            let mut cached_g = usize::MAX;
+            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+            Ok(dict.with_symbol_table(symbol_table, |table| {
+                bsearch_delta16(bounds, plens, target, |row, rhs| {
+                    let g = row >> 6;
+                    if g != cached_g {
+                        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                        cached_g = g;
+                    }
+                    let lane = row & 63;
+                    symbol_early_exit_compare_lcp(
+                        table,
+                        sym_view.stream,
+                        tok_offs[lane]..tok_offs[lane + 1],
+                        rhs,
+                    )
+                })
+            }))
         }
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => bsearch_delta16_radix(
-            dict_page, lens, plens, cp_len, mode, meta, exceptions, payload, first_body, target,
-        ),
+        ResidualLayout::Radix { .. } => dict.with_radix_ctx(|ctx| {
+            let mut cached_g = usize::MAX;
+            let mut rbuf = RadixGroupBuf::new();
+            bsearch_delta16(bounds, plens, target, |row, rhs| {
+                let g = row >> 6;
+                if g != cached_g {
+                    let _ = rbuf.unpack(ctx, g, lens, Some(plens));
+                    cached_g = g;
+                }
+                let lane = row & 63;
+                radix_row_cmp_lcp(
+                    ctx,
+                    row,
+                    rbuf.res_lens[lane] as usize,
+                    rbuf.spans[lane],
+                    rhs,
+                )
+            })
+        }),
     }
 }
 
@@ -1821,88 +2233,6 @@ pub(super) fn sorted_partition_point_le(
         Ok(i) => i + 1,
         Err(i) => i,
     })
-}
-
-fn bsearch_direct_raw(
-    lens: IndexedPackedU32<'_>,
-    raw: &[u8],
-    count: u32,
-    target: &[u8],
-) -> Result<u32, u32> {
-    let mut lo = 0u32;
-    let mut hi = count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let (off, len) = lens.offset_and_len_at(mid as usize);
-        match raw[off as usize..(off + len) as usize].cmp(target) {
-            Ordering::Equal => return Ok(mid),
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-        }
-    }
-    Err(lo)
-}
-
-fn bsearch_direct_raw_prefixed(
-    lens: IndexedPackedU32<'_>,
-    raw_view: RawPayloadView<'_>,
-    cp_len: u32,
-    start_id: u32,
-    count: u32,
-    target: &[u8],
-) -> Result<u32, u32> {
-    let mut cached_g = usize::MAX;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    let mut lo = start_id;
-    let mut hi = count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let row = mid as usize;
-        let g = row >> 6;
-        if g != cached_g {
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            raw_offs[0] = raw_view.group_offset(g, lens, None);
-            for i in 0..glen {
-                raw_offs[i + 1] = raw_offs[i] + RawPayloadView::row_res_len(rlen_buf[i], cp_len, 0);
-            }
-            cached_g = g;
-        }
-        let lane = row & 63;
-        match raw_view.data[raw_offs[lane]..raw_offs[lane + 1]].cmp(target) {
-            Ordering::Equal => return Ok(mid),
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-        }
-    }
-    Err(lo)
-}
-
-fn bsearch_direct_symbol(
-    table: &SymbolTable,
-    sym_view: SymbolPayloadView<'_>,
-    start_id: u32,
-    count: u32,
-    target: &[u8],
-) -> Result<u32, u32> {
-    let mut lo = start_id;
-    let mut hi = count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let (tstart, tlen) = sym_view.tok_counts.offset_and_len_at(mid as usize);
-        let ord = symbol_early_exit_compare(
-            table,
-            sym_view.stream,
-            tstart as usize..(tstart + tlen) as usize,
-            target,
-        );
-        match ord {
-            Ordering::Equal => return Ok(mid),
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-        }
-    }
-    Err(lo)
 }
 
 #[inline]
@@ -1933,361 +2263,26 @@ pub(super) fn fill_cp_res_lens(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal direct radix sorted binary search"
-)]
-fn bsearch_direct_radix(
-    dict_page: FrsePage<'_>,
-    lens: IndexedPackedU32<'_>,
-    cp_len: u32,
-    rmp: Option<RadixMultiPrefixView<'_>>,
-    mode: ResidualMode,
-    meta: SectionSpan,
-    exceptions: Option<SectionSpan>,
-    payload: SectionSpan,
-    start_id: u32,
-    target: &[u8],
-) -> Result<Result<u32, u32>, FrseError> {
-    let count = dict_page.row_count();
-    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(dict_page.bytes))?;
-    let radix_view = RadixPayloadView::open_trusted(payload.slice(dict_page.bytes), count)?;
-    with_page_radix_exceptions(exceptions, dict_page.bytes, count as usize, |exc| {
-        let ctx = RadixGroupCtx {
-            radix_view,
-            meta: &parsed_meta,
-            exceptions: exc,
-            validity: PageValidity::AllValid,
-            row_count: count,
-        };
-        let mut cached_g = usize::MAX;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        let mut lo = start_id;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let row = mid as usize;
-            let g = row >> 6;
-            if g != cached_g {
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                if let Some(rmp_view) = rmp {
-                    let _ = rmp_view.unpack_ids_group(g, &mut id_buf);
-                    fill_rmp_res_lens(rmp_view, &rlen_buf[..glen], &id_buf, &mut res_lens);
-                } else {
-                    fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
-                }
-                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-                cached_g = g;
-            }
-            let lane = row & 63;
-            let ord = cmp_direct_radix_row(
-                ctx,
-                rmp,
-                row,
-                id_buf[lane] as usize,
-                res_lens[lane] as usize,
-                spans[lane],
-                target,
-            );
-            match ord {
-                Ordering::Equal => return Ok(mid),
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-            }
-        }
-        Err(lo)
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal direct-radix row comparison helper"
-)]
 #[inline]
 fn cmp_direct_radix_row(
     ctx: RadixGroupCtx<'_>,
-    rmp: Option<RadixMultiPrefixView<'_>>,
     row: usize,
-    prefix_id: usize,
-    res_len: usize,
-    span: (usize, usize),
+    rbuf: &RadixGroupBuf,
+    lane: usize,
     target: &[u8],
 ) -> Ordering {
-    let Some(rmp_view) = rmp else {
+    let res_len = rbuf.res_lens[lane] as usize;
+    let span = rbuf.spans[lane];
+    let Some(rmp_view) = ctx.rmp else {
         return radix_row_cmp_lcp(ctx, row, res_len, span, target).0;
     };
-    let pref = rmp_view.prefix(prefix_id);
+    let pref = rmp_view.prefix(rbuf.ids[lane] as usize);
     let check = pref.len().min(target.len());
     match pref[..check].cmp(&target[..check]) {
         Ordering::Equal if pref.len() > target.len() => Ordering::Greater,
         Ordering::Equal => radix_row_cmp_lcp(ctx, row, res_len, span, &target[pref.len()..]).0,
         other => other,
     }
-}
-
-/// Binary search the `ceil(count / 16)` leaders (`first_body` for group 0, `g * 16` for `g >= 1`,
-/// each with `plen == 0`), returning `Ok(hit_id)` on exact leader hit or `Err(Some(cand_group))` /
-/// `Err(None)` (if `< leader[0]`).
-#[inline]
-fn bsearch_delta16_leaders(
-    first_body: u32,
-    count: u32,
-    mut cmp_leader: impl FnMut(usize) -> Ordering,
-) -> Result<u32, Option<usize>> {
-    let num_groups = (count as usize).div_ceil(DELTA16_GROUP_SIZE);
-    let mut lo = 0usize;
-    let mut hi = num_groups;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let leader = if mid == 0 {
-            first_body as usize
-        } else {
-            mid * DELTA16_GROUP_SIZE
-        };
-        match cmp_leader(leader) {
-            Ordering::Equal => return Ok(narrow(leader)),
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-        }
-    }
-    if lo == 0 {
-        Err(None)
-    } else {
-        Err(Some(lo - 1))
-    }
-}
-
-/// Scan up to 16 entries in `cand_group` using LCP-skip (`plen > matched` skips suffix without
-/// reading it; `plen <= matched` compares suffix against `&target[plen..]`).
-#[inline]
-fn scan_delta16_group(
-    base: usize,
-    group_len: usize,
-    lane0: usize,
-    plen_buf: &[u32; PACKED_GROUP_SIZE],
-    target: &[u8],
-    mut cmp_suffix_lcp: impl FnMut(usize, &[u8]) -> (Ordering, usize),
-) -> Result<u32, u32> {
-    let (_, mut matched) = cmp_suffix_lcp(lane0, target);
-    for offset in 1..group_len {
-        let lane = lane0 + offset;
-        let plen = plen_buf[lane] as usize;
-        if plen > matched {
-            continue;
-        }
-        let (ord, s_lcp) = cmp_suffix_lcp(lane, &target[plen..]);
-        match ord {
-            Ordering::Equal => return Ok(narrow(base + offset)),
-            Ordering::Greater => return Err(narrow(base + offset)),
-            Ordering::Less => matched = plen + s_lcp,
-        }
-    }
-    Err(narrow(base + group_len))
-}
-
-fn bsearch_delta16_raw(
-    lens: IndexedPackedU32<'_>,
-    plens: IndexedPackedU32<'_>,
-    raw_view: RawPayloadView<'_>,
-    cp_len: u32,
-    bounds: std::ops::Range<u32>,
-    target: &[u8],
-) -> Result<u32, u32> {
-    let first_body = bounds.start;
-    let count = bounds.end;
-    let mut cached_g = usize::MAX;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    let load_group = |g: usize,
-                      cur_g: &mut usize,
-                      rlens_out: &mut [u32; PACKED_GROUP_SIZE],
-                      plens_out: &mut [u32; PACKED_GROUP_SIZE],
-                      offs_out: &mut [usize; PACKED_GROUP_SIZE + 1]| {
-        if g != *cur_g {
-            let glen = lens.unpack_group(g, rlens_out);
-            let _ = plens.unpack_group(g, plens_out);
-            offs_out[0] = raw_view.group_offset(g, lens, Some(plens));
-            for i in 0..glen {
-                offs_out[i + 1] =
-                    offs_out[i] + RawPayloadView::row_res_len(rlens_out[i], cp_len, plens_out[i]);
-            }
-            *cur_g = g;
-        }
-    };
-    let cand_group = match bsearch_delta16_leaders(first_body, count, |leader| {
-        load_group(
-            leader >> 6,
-            &mut cached_g,
-            &mut rlen_buf,
-            &mut plen_buf,
-            &mut raw_offs,
-        );
-        let lane = leader & 63;
-        raw_view.data[raw_offs[lane]..raw_offs[lane + 1]].cmp(target)
-    }) {
-        Ok(hit) => return Ok(hit),
-        Err(None) => return Err(first_body),
-        Err(Some(g)) => g,
-    };
-    let base = if cand_group == 0 {
-        first_body as usize
-    } else {
-        cand_group * DELTA16_GROUP_SIZE
-    };
-    let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count as usize);
-    let group_len = group_end - base;
-    load_group(
-        base >> 6,
-        &mut cached_g,
-        &mut rlen_buf,
-        &mut plen_buf,
-        &mut raw_offs,
-    );
-    let lane0 = base & 63;
-    scan_delta16_group(base, group_len, lane0, &plen_buf, target, |lane, rhs| {
-        slice_cmp_lcp(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]], rhs)
-    })
-}
-
-fn bsearch_delta16_symbol(
-    plens: IndexedPackedU32<'_>,
-    table: &SymbolTable,
-    sym_view: SymbolPayloadView<'_>,
-    first_body: u32,
-    count: u32,
-    target: &[u8],
-) -> Result<u32, u32> {
-    let cand_group = match bsearch_delta16_leaders(first_body, count, |leader| {
-        let (tstart, tlen) = sym_view.tok_counts.offset_and_len_at(leader);
-        symbol_early_exit_compare(
-            table,
-            sym_view.stream,
-            tstart as usize..(tstart + tlen) as usize,
-            target,
-        )
-    }) {
-        Ok(hit) => return Ok(hit),
-        Err(None) => return Err(first_body),
-        Err(Some(g)) => g,
-    };
-    let base = if cand_group == 0 {
-        first_body as usize
-    } else {
-        cand_group * DELTA16_GROUP_SIZE
-    };
-    let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count as usize);
-    let group_len = group_end - base;
-    let g = base >> 6;
-    let lane0 = base & 63;
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-    let _ = plens.unpack_group(g, &mut plen_buf);
-    let glen = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    tok_offs[0] = sym_view.tok_counts.group_cum(g) as usize;
-    for i in 0..glen {
-        tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
-    }
-    scan_delta16_group(base, group_len, lane0, &plen_buf, target, |lane, rhs| {
-        symbol_early_exit_compare_lcp(
-            table,
-            sym_view.stream,
-            tok_offs[lane]..tok_offs[lane + 1],
-            rhs,
-        )
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Delta16+Radix sorted binary search"
-)]
-fn bsearch_delta16_radix(
-    dict_page: FrsePage<'_>,
-    lens: IndexedPackedU32<'_>,
-    plens: IndexedPackedU32<'_>,
-    cp_len: u32,
-    mode: ResidualMode,
-    meta: SectionSpan,
-    exceptions: Option<SectionSpan>,
-    payload: SectionSpan,
-    first_body: u32,
-    target: &[u8],
-) -> Result<Result<u32, u32>, FrseError> {
-    let count = dict_page.row_count();
-    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(dict_page.bytes))?;
-    let radix_view = RadixPayloadView::open_trusted(payload.slice(dict_page.bytes), count)?;
-    with_page_radix_exceptions(exceptions, dict_page.bytes, count as usize, |exc| {
-        let ctx = RadixGroupCtx {
-            radix_view,
-            meta: &parsed_meta,
-            exceptions: exc,
-            validity: PageValidity::AllValid,
-            row_count: count,
-        };
-        let mut cached_g = usize::MAX;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        let cand_group = match bsearch_delta16_leaders(first_body, count, |leader| {
-            let g = leader >> 6;
-            if g != cached_g {
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                let _ = plens.unpack_group(g, &mut plen_buf);
-                for i in 0..glen {
-                    res_lens[i] = if rlen_buf[i] == 0 {
-                        0
-                    } else {
-                        rlen_buf[i] - cp_len - plen_buf[i]
-                    };
-                }
-                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-                cached_g = g;
-            }
-            let lane = leader & 63;
-            radix_row_cmp_lcp(ctx, leader, res_lens[lane] as usize, spans[lane], target).0
-        }) {
-            Ok(hit) => return Ok(hit),
-            Err(None) => return Err(first_body),
-            Err(Some(g)) => g,
-        };
-        let base = if cand_group == 0 {
-            first_body as usize
-        } else {
-            cand_group * DELTA16_GROUP_SIZE
-        };
-        let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count as usize);
-        let group_len = group_end - base;
-        let g = base >> 6;
-        if g != cached_g {
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            let _ = plens.unpack_group(g, &mut plen_buf);
-            for i in 0..glen {
-                res_lens[i] = if rlen_buf[i] == 0 {
-                    0
-                } else {
-                    rlen_buf[i] - cp_len - plen_buf[i]
-                };
-            }
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-        }
-        let g_base = g * PACKED_GROUP_SIZE;
-        let lane0 = base & 63;
-        scan_delta16_group(base, group_len, lane0, &plen_buf, target, |lane, rhs| {
-            radix_row_cmp_lcp(
-                ctx,
-                g_base + lane,
-                res_lens[lane] as usize,
-                spans[lane],
-                rhs,
-            )
-        })
-    })
 }
 
 /// Number of `u64` bitmap words needed for `row_count` rows.

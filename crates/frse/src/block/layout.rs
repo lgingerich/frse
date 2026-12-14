@@ -234,6 +234,15 @@ impl SectionSpan {
 
     #[inline(always)]
     #[must_use]
+    pub(crate) const fn opt_len(span: Option<Self>) -> u32 {
+        match span {
+            Some(s) => s.len,
+            None => 0,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
     pub(crate) const fn range(self) -> Range<usize> {
         let start = self.offset as usize;
         start..start + (self.len as usize)
@@ -324,6 +333,16 @@ impl BlockHeader {
     #[must_use]
     pub(crate) const fn has_checksum(self) -> bool {
         (self.flags & FLAG_HAS_CHECKSUM) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn checksum_bytes(self) -> usize {
+        if self.has_checksum() {
+            CHECKSUM_BYTES
+        } else {
+            0
+        }
     }
 
     #[inline(always)]
@@ -451,6 +470,13 @@ impl FramedLayout {
         }
     }
 
+    /// Constant prefix length in bytes (`0` when `FLAG_HAS_CONST_PREFIX` is unset).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn const_prefix_len(self) -> u32 {
+        SectionSpan::opt_len(self.const_prefix)
+    }
+
     /// Whether a `ResidualMode::Raw` payload is prefixed with a `4 * ceil(num_rows / 64)`-byte
     /// per-group `u32` offset directory (`O(1)` random access when `const_prefix` combines with
     /// zero-length NULL/empty rows).
@@ -474,35 +500,21 @@ impl FramedLayout {
     #[inline(always)]
     #[must_use]
     pub(crate) const fn fixed_overhead_bytes(self) -> usize {
-        let checksum = if self.header.has_checksum() {
-            CHECKSUM_BYTES
-        } else {
-            0
-        };
-        let cp = match self.const_prefix {
-            Some(span) => span.len as usize,
-            None => 0,
-        };
         let tables = match self.residuals {
             ResidualLayout::Symbol { symbol_table, .. } => symbol_table.len as usize,
             ResidualLayout::Radix { meta, .. } => meta.len as usize,
             ResidualLayout::Empty | ResidualLayout::Raw { .. } => 0,
         };
-        self.header.header_and_dir_bytes() + checksum + cp + tables
+        self.header.header_and_dir_bytes()
+            + self.header.checksum_bytes()
+            + (SectionSpan::opt_len(self.const_prefix) as usize)
+            + tables
     }
 
     /// Total byte length across all present section spans in this framed layout.
     #[inline(always)]
     #[must_use]
     pub(crate) const fn total_section_bytes(self) -> u64 {
-        let val = match self.validity {
-            Some(span) => span.len as u64,
-            None => 0,
-        };
-        let cp = match self.const_prefix {
-            Some(span) => span.len as u64,
-            None => 0,
-        };
         let aux = match self.aux {
             FramedAuxLayout::None => 0,
             FramedAuxLayout::Delta16PrefixLens(span) | FramedAuxLayout::RadixMultiPrefix(span) => {
@@ -522,14 +534,14 @@ impl FramedLayout {
                 payload,
                 ..
             } => {
-                let exc = match exceptions {
-                    Some(span) => span.len as u64,
-                    None => 0,
-                };
-                (meta.len as u64) + exc + (payload.len as u64)
+                (meta.len as u64) + (SectionSpan::opt_len(exceptions) as u64) + (payload.len as u64)
             }
         };
-        val + cp + aux + (self.row_lens.len as u64) + res
+        (SectionSpan::opt_len(self.validity) as u64)
+            + (SectionSpan::opt_len(self.const_prefix) as u64)
+            + aux
+            + (self.row_lens.len as u64)
+            + res
     }
 }
 
@@ -633,12 +645,9 @@ impl ValidatedLayout {
                 dict_layout,
                 ..
             } => {
-                let checksum = if header.has_checksum() {
-                    CHECKSUM_BYTES
-                } else {
-                    0
-                };
-                header.header_and_dir_bytes() + checksum + dict_layout.fixed_overhead_bytes()
+                header.header_and_dir_bytes()
+                    + header.checksum_bytes()
+                    + dict_layout.fixed_overhead_bytes()
             }
             Self::Framed(layout) => layout.fixed_overhead_bytes(),
         }
@@ -655,11 +664,7 @@ impl ValidatedLayout {
                 ids,
                 ..
             } => {
-                let val = match validity {
-                    Some(span) => span.len as u64,
-                    None => 0,
-                };
-                val + (dict_page.len as u64) + (ids.len as u64)
+                (SectionSpan::opt_len(validity) as u64) + (dict_page.len as u64) + (ids.len as u64)
             }
             Self::Framed(layout) => layout.total_section_bytes(),
         }
@@ -690,11 +695,7 @@ fn parse_header_and_dir(
     }
     let header = parse_header(bytes)?;
     let hdr_dir_len = header.header_and_dir_bytes();
-    let checksum_len = if header.has_checksum() {
-        CHECKSUM_BYTES
-    } else {
-        0
-    };
+    let checksum_len = header.checksum_bytes();
     let min_len = hdr_dir_len + checksum_len;
     if bytes.len() < min_len {
         return Err(FrseError::Truncated {
@@ -857,6 +858,18 @@ fn require_absent(span: SectionSpan, detail: &'static str) -> Result<(), FrseErr
 }
 
 #[inline]
+fn require_absent_slots(
+    dir: &[SectionSpan; SECTION_SLOTS],
+    slots: &[usize],
+    detail: &'static str,
+) -> Result<(), FrseError> {
+    for &slot in slots {
+        require_absent(dir[slot], detail)?;
+    }
+    Ok(())
+}
+
+#[inline]
 fn require_present(span: SectionSpan, detail: &'static str) -> Result<SectionSpan, FrseError> {
     if span.is_empty() {
         return Err(FrseError::CorruptBlock { detail });
@@ -864,26 +877,54 @@ fn require_present(span: SectionSpan, detail: &'static str) -> Result<SectionSpa
     Ok(span)
 }
 
+#[inline]
+fn require_slot_if(
+    present: bool,
+    span: SectionSpan,
+    missing: &'static str,
+    unexpected: &'static str,
+) -> Result<Option<SectionSpan>, FrseError> {
+    if present {
+        Ok(Some(require_present(span, missing)?))
+    } else {
+        require_absent(span, unexpected)?;
+        Ok(None)
+    }
+}
+
+#[inline]
+fn require_nonempty_rows_slot(
+    num_rows: u32,
+    span: SectionSpan,
+    empty_detail: &'static str,
+    missing_detail: &'static str,
+) -> Result<SectionSpan, FrseError> {
+    if num_rows == 0 {
+        require_absent(span, empty_detail)?;
+        Ok(SectionSpan::EMPTY)
+    } else {
+        require_present(span, missing_detail)
+    }
+}
+
 fn validate_validity_slot(
     header: BlockHeader,
     dir: &[SectionSpan; SECTION_SLOTS],
 ) -> Result<Option<SectionSpan>, FrseError> {
-    if header.has_nulls() && !header.all_null() {
-        let span = require_present(dir[SLOT_VALIDITY], "missing validity bitmap section")?;
-        let expected_len = (header.num_rows as usize).div_ceil(8);
-        if span.len as usize != expected_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "validity section length does not match row count",
-            });
-        }
-        Ok(Some(span))
-    } else {
-        require_absent(
-            dir[SLOT_VALIDITY],
-            "unexpected validity section without partial nulls",
-        )?;
-        Ok(None)
+    let validity = require_slot_if(
+        header.has_nulls() && !header.all_null(),
+        dir[SLOT_VALIDITY],
+        "missing validity bitmap section",
+        "unexpected validity section without partial nulls",
+    )?;
+    if let Some(span) = validity
+        && span.len as usize != (header.num_rows as usize).div_ceil(8)
+    {
+        return Err(FrseError::CorruptBlock {
+            detail: "validity section length does not match row count",
+        });
     }
+    Ok(validity)
 }
 
 fn validate_whole_dictionary_layout(
@@ -946,43 +987,37 @@ fn build_framed_layout(
     validity: Option<SectionSpan>,
     dir: &[SectionSpan; SECTION_SLOTS],
 ) -> Result<FramedLayout, FrseError> {
-    let const_prefix = if header.has_const_prefix() {
-        if header.num_rows == 0 || header.all_null() {
-            return Err(FrseError::CorruptBlock {
-                detail: "empty or all-null block cannot carry const_prefix",
-            });
-        }
-        Some(require_present(
-            dir[SLOT_CONST_PREFIX],
-            "FLAG_HAS_CONST_PREFIX missing const_prefix section",
-        )?)
-    } else {
-        require_absent(
-            dir[SLOT_CONST_PREFIX],
-            "unexpected const_prefix section without FLAG_HAS_CONST_PREFIX",
-        )?;
-        None
-    };
+    let empty_or_all_null = header.num_rows == 0 || header.all_null();
+    if header.has_const_prefix() && empty_or_all_null {
+        return Err(FrseError::CorruptBlock {
+            detail: "empty or all-null block cannot carry const_prefix",
+        });
+    }
+    let const_prefix = require_slot_if(
+        header.has_const_prefix(),
+        dir[SLOT_CONST_PREFIX],
+        "FLAG_HAS_CONST_PREFIX missing const_prefix section",
+        "unexpected const_prefix section without FLAG_HAS_CONST_PREFIX",
+    )?;
 
     let aux = match header.anchor_mode {
-        AnchorMode::Direct => {
-            if header.radix_multi_prefix() {
-                if header.num_rows == 0 || header.all_null() {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "empty or all-null block cannot use RadixMultiPrefix",
-                    });
-                }
-                FramedAuxLayout::RadixMultiPrefix(require_present(
-                    dir[SLOT_AUX],
-                    "FLAG_RADIX_MULTI_PREFIX missing aux section",
-                )?)
-            } else {
-                require_absent(dir[SLOT_AUX], "Direct block cannot contain aux section")?;
-                FramedAuxLayout::None
+        AnchorMode::Direct if header.radix_multi_prefix() => {
+            if empty_or_all_null {
+                return Err(FrseError::CorruptBlock {
+                    detail: "empty or all-null block cannot use RadixMultiPrefix",
+                });
             }
+            FramedAuxLayout::RadixMultiPrefix(require_present(
+                dir[SLOT_AUX],
+                "FLAG_RADIX_MULTI_PREFIX missing aux section",
+            )?)
+        }
+        AnchorMode::Direct => {
+            require_absent(dir[SLOT_AUX], "Direct block cannot contain aux section")?;
+            FramedAuxLayout::None
         }
         AnchorMode::Delta16 => {
-            if header.num_rows == 0 || header.all_null() {
+            if empty_or_all_null {
                 return Err(FrseError::CorruptBlock {
                     detail: "empty or all-null block cannot use Delta16 mode",
                 });
@@ -995,16 +1030,12 @@ fn build_framed_layout(
         AnchorMode::WholeDictionary => unreachable!("WholeDictionary handled before framed"),
     };
 
-    let row_lens = if header.num_rows == 0 {
-        require_absent(
-            dir[SLOT_ROW_LENS],
-            "empty block cannot contain row_lens section",
-        )?;
-        SectionSpan::EMPTY
-    } else {
-        require_present(dir[SLOT_ROW_LENS], "framed block missing row_lens section")?
-    };
-
+    let row_lens = require_nonempty_rows_slot(
+        header.num_rows,
+        dir[SLOT_ROW_LENS],
+        "empty block cannot contain row_lens section",
+        "framed block missing row_lens section",
+    )?;
     let residuals = validate_residual_layout(header, dir)?;
     Ok(FramedLayout {
         header,
@@ -1016,60 +1047,30 @@ fn build_framed_layout(
     })
 }
 
-fn validate_symbol_residual_layout(
-    header: BlockHeader,
-    dir: &[SectionSpan; SECTION_SLOTS],
-) -> Result<ResidualLayout, FrseError> {
-    require_absent(
-        dir[SLOT_RADIX_META],
-        "Symbol residual cannot contain radix metadata",
-    )?;
-    require_absent(
-        dir[SLOT_EXCEPTIONS],
-        "Symbol residual cannot contain exceptions",
-    )?;
-    let symbol_table = require_present(
-        dir[SLOT_SYMBOL_TABLE],
-        "Symbol residual missing symbol table section",
-    )?;
-    let payload = if header.num_rows == 0 {
-        require_absent(
-            dir[SLOT_RESIDUALS],
-            "empty Symbol block cannot contain payload",
-        )?;
-        SectionSpan::EMPTY
-    } else {
-        require_present(
-            dir[SLOT_RESIDUALS],
-            "Symbol residual missing payload section",
-        )?
-    };
-    Ok(ResidualLayout::Symbol {
-        symbol_table,
-        payload,
-    })
-}
-
 fn validate_residual_layout(
     header: BlockHeader,
     dir: &[SectionSpan; SECTION_SLOTS],
 ) -> Result<ResidualLayout, FrseError> {
     match header.residual_mode {
         ResidualMode::Empty => {
-            for slot in [
-                SLOT_SYMBOL_TABLE,
-                SLOT_RADIX_META,
-                SLOT_EXCEPTIONS,
-                SLOT_RESIDUALS,
-            ] {
-                require_absent(dir[slot], "Empty residual cannot contain residual sections")?;
-            }
+            require_absent_slots(
+                dir,
+                &[
+                    SLOT_SYMBOL_TABLE,
+                    SLOT_RADIX_META,
+                    SLOT_EXCEPTIONS,
+                    SLOT_RESIDUALS,
+                ],
+                "Empty residual cannot contain residual sections",
+            )?;
             Ok(ResidualLayout::Empty)
         }
         ResidualMode::Raw => {
-            for slot in [SLOT_SYMBOL_TABLE, SLOT_RADIX_META, SLOT_EXCEPTIONS] {
-                require_absent(dir[slot], "Raw residual cannot contain codec metadata")?;
-            }
+            require_absent_slots(
+                dir,
+                &[SLOT_SYMBOL_TABLE, SLOT_RADIX_META, SLOT_EXCEPTIONS],
+                "Raw residual cannot contain codec metadata",
+            )?;
             if header.num_rows == 0 {
                 require_absent(
                     dir[SLOT_RESIDUALS],
@@ -1080,43 +1081,60 @@ fn validate_residual_layout(
                 payload: dir[SLOT_RESIDUALS],
             })
         }
-        ResidualMode::Symbol => validate_symbol_residual_layout(header, dir),
-        mode
-        @ (ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64) => {
-            require_absent(
-                dir[SLOT_SYMBOL_TABLE],
-                "Radix residual cannot contain symbol table",
+        ResidualMode::Symbol => {
+            require_absent_slots(
+                dir,
+                &[SLOT_RADIX_META, SLOT_EXCEPTIONS],
+                "Symbol residual cannot contain radix metadata or exceptions",
             )?;
-            let meta = require_present(dir[SLOT_RADIX_META], "Radix residual missing metadata")?;
-            let exceptions = if header.has_exceptions() {
-                Some(require_present(
-                    dir[SLOT_EXCEPTIONS],
-                    "missing exceptions section",
-                )?)
-            } else {
-                require_absent(dir[SLOT_EXCEPTIONS], "unexpected exceptions section")?;
-                None
-            };
-            let payload = if header.num_rows == 0 {
-                require_absent(
-                    dir[SLOT_RESIDUALS],
-                    "empty Radix block cannot contain payload",
-                )?;
-                SectionSpan::EMPTY
-            } else {
-                require_present(
-                    dir[SLOT_RESIDUALS],
-                    "Radix residual missing payload section",
-                )?
-            };
-            Ok(ResidualLayout::Radix {
-                mode,
-                meta,
-                exceptions,
+            let symbol_table = require_present(
+                dir[SLOT_SYMBOL_TABLE],
+                "Symbol residual missing symbol table section",
+            )?;
+            let payload = require_nonempty_rows_slot(
+                header.num_rows,
+                dir[SLOT_RESIDUALS],
+                "empty Symbol block cannot contain payload",
+                "Symbol residual missing payload section",
+            )?;
+            Ok(ResidualLayout::Symbol {
+                symbol_table,
                 payload,
             })
         }
+        ResidualMode::Radix64 | ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 => {
+            validate_radix_residual_layout(header, dir)
+        }
     }
+}
+
+fn validate_radix_residual_layout(
+    header: BlockHeader,
+    dir: &[SectionSpan; SECTION_SLOTS],
+) -> Result<ResidualLayout, FrseError> {
+    require_absent(
+        dir[SLOT_SYMBOL_TABLE],
+        "Radix residual cannot contain symbol table",
+    )?;
+    let meta = require_present(dir[SLOT_RADIX_META], "Radix residual missing metadata")?;
+    let exceptions = require_slot_if(
+        header.has_exceptions(),
+        dir[SLOT_EXCEPTIONS],
+        "missing exceptions section",
+        "unexpected exceptions section",
+    )?;
+    let payload = require_nonempty_rows_slot(
+        header.num_rows,
+        dir[SLOT_RESIDUALS],
+        "empty Radix block cannot contain payload",
+        "Radix residual missing payload section",
+    )?;
+    Ok(ResidualLayout::Radix {
+        mode: header.residual_mode,
+        meta,
+        exceptions,
+        payload,
+    })
 }
 
 /// LIFO rollback snapshot of a [`WireBlockBuilder`]'s output length, section directory, and write
@@ -1307,12 +1325,7 @@ impl<'a> WireBlockBuilder<'a> {
         }
 
         // 3. Enforce 4 GiB wire ceiling and write compact header + directory.
-        let checksum_len = if header.has_checksum() {
-            CHECKSUM_BYTES
-        } else {
-            0
-        };
-        let block_len = (self.buf.len() - base) + checksum_len;
+        let block_len = (self.buf.len() - base) + header.checksum_bytes();
         if block_len > BLOCK_WIRE_BYTES_MAX as usize {
             return Err(FrseError::LimitExceeded {
                 detail: "wire block exceeds 4 GiB limit",

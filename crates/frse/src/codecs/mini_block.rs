@@ -9,7 +9,7 @@ use crate::errors::FrseError;
 use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT, word_tail_mask,
 };
-use crate::util::{low_u32, narrow};
+use crate::util::{low_u32, narrow, u64_to_usize};
 
 /// Number of rows per [`MiniBlockIds`] group (`2^MINI_BLOCK_ROW_SHIFT == 64`).
 ///
@@ -652,9 +652,12 @@ impl<'a> MiniBlockIdsView<'a> {
             });
         }
         let width = usize::from(view.bit_width);
-        let ids_fill_width = width > 0 && (1u64 << width) == u64::from(dict_count);
-        let mut expected_offset = 0usize;
-        let mut buf = [0u32; MINI_BLOCK_ROWS];
+        let mut state = GroupValidateState {
+            expected_offset: 0,
+            dict_count,
+            ids_fill_width: width > 0 && (1u64 << width) == u64::from(dict_count),
+            buf: [0u32; MINI_BLOCK_ROWS],
+        };
 
         for group_index in 0..view.group_count() {
             let kind_or_const = read_le_u32(view.group_kind_or_const, group_index);
@@ -662,24 +665,13 @@ impl<'a> MiniBlockIdsView<'a> {
             let count = group_row_count(row_count as usize, group_index);
 
             if kind_or_const == PACKED_GROUP {
-                expected_offset = view.validate_packed_group(
-                    count,
-                    offset,
-                    expected_offset,
-                    dict_count,
-                    ids_fill_width,
-                    &mut buf,
-                )?;
+                view.validate_packed_group(count, offset, &mut state)?;
             } else if (kind_or_const & SPARSE_FLAG) != 0 {
-                let base_id = kind_or_const & !SPARSE_FLAG;
-                expected_offset = view.validate_sparse_group(
+                view.validate_sparse_group(
                     count,
-                    base_id,
+                    kind_or_const & !SPARSE_FLAG,
                     offset,
-                    expected_offset,
-                    dict_count,
-                    ids_fill_width,
-                    &mut buf,
+                    &mut state,
                 )?;
             } else {
                 if kind_or_const >= dict_count {
@@ -694,7 +686,7 @@ impl<'a> MiniBlockIdsView<'a> {
                 }
             }
         }
-        if expected_offset != view.packed_data.len() {
+        if u64_to_usize(state.expected_offset) != view.packed_data.len() {
             return Err(FrseError::CorruptBlock {
                 detail: "mini-block packed groups do not cover the packed payload",
             });
@@ -702,68 +694,56 @@ impl<'a> MiniBlockIdsView<'a> {
         Ok(view)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper sharing validation loop state"
-    )]
     fn validate_packed_group(
         &self,
         count: usize,
         offset: usize,
-        expected_offset: usize,
-        dict_count: u32,
-        ids_fill_width: bool,
-        buf: &mut [u32; MINI_BLOCK_ROWS],
-    ) -> Result<usize, FrseError> {
+        state: &mut GroupValidateState,
+    ) -> Result<(), FrseError> {
         let width = usize::from(self.bit_width);
         if width == 0 {
             return Err(FrseError::CorruptBlock {
                 detail: "width-0 mini-block cannot contain packed groups",
             });
         }
-        if offset != expected_offset {
+        let expected = u64_to_usize(state.expected_offset);
+        if offset != expected {
             return Err(FrseError::CorruptBlock {
                 detail: "mini-block packed group offset mismatch",
             });
         }
-        let end = self.check_packed_span(expected_offset, count, width)?;
-        if !ids_fill_width {
-            self.unpack_packed_lanes_at(expected_offset, count, buf);
-            if buf[..count].iter().any(|&id| id >= dict_count) {
+        let end = self.check_packed_span(expected, count, width)?;
+        if !state.ids_fill_width {
+            self.unpack_packed_lanes_at(expected, count, &mut state.buf);
+            if state.buf[..count].iter().any(|&id| id >= state.dict_count) {
                 return Err(FrseError::CorruptBlock {
                     detail: "mini-block packed ID out of anchor bounds",
                 });
             }
         }
-        Ok(end)
+        state.expected_offset = narrow(end);
+        Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper sharing validation loop state"
-    )]
     fn validate_sparse_group(
         &self,
         count: usize,
         base_id: u32,
         offset: usize,
-        expected_offset: usize,
-        dict_count: u32,
-        ids_fill_width: bool,
-        buf: &mut [u32; MINI_BLOCK_ROWS],
-    ) -> Result<usize, FrseError> {
+        state: &mut GroupValidateState,
+    ) -> Result<(), FrseError> {
         let width = usize::from(self.bit_width);
         if width == 0 {
             return Err(FrseError::CorruptBlock {
                 detail: "width-0 mini-block cannot contain sparse groups",
             });
         }
-        if base_id >= dict_count {
+        if base_id >= state.dict_count {
             return Err(FrseError::CorruptBlock {
                 detail: "mini-block sparse base ID out of anchor bounds",
             });
         }
-        if offset != expected_offset {
+        if offset != u64_to_usize(state.expected_offset) {
             return Err(FrseError::CorruptBlock {
                 detail: "mini-block sparse group offset mismatch",
             });
@@ -801,9 +781,9 @@ impl<'a> MiniBlockIdsView<'a> {
             });
         }
         let end = self.check_packed_span(exc_start, exception_count, width)?;
-        self.unpack_packed_lanes_at(exc_start, exception_count, buf);
-        for &id in &buf[..exception_count] {
-            if !ids_fill_width && id >= dict_count {
+        self.unpack_packed_lanes_at(exc_start, exception_count, &mut state.buf);
+        for &id in &state.buf[..exception_count] {
+            if !state.ids_fill_width && id >= state.dict_count {
                 return Err(FrseError::CorruptBlock {
                     detail: "mini-block sparse exception ID out of anchor bounds",
                 });
@@ -814,7 +794,8 @@ impl<'a> MiniBlockIdsView<'a> {
                 });
             }
         }
-        Ok(end)
+        state.expected_offset = narrow(end);
+        Ok(())
     }
 
     fn check_packed_span(
@@ -1105,29 +1086,37 @@ impl<'a> MiniBlockIdsView<'a> {
         count
     }
 
-    /// Unpack dictionary IDs for `range` (`range.end <= self.row_count()`) into
-    /// `out[..range.len()]`.
-    pub(crate) fn unpack_range(&self, range: Range<usize>, out: &mut [u32]) {
+    /// Visit dictionary IDs for `range` (`range.end <= self.row_count()`) in 64-row group chunks.
+    #[inline]
+    pub(crate) fn for_each_range_chunk(&self, range: Range<usize>, mut visit: impl FnMut(&[u32])) {
         assert!(
             range.start <= range.end && range.end <= self.row_count as usize,
-            "unpack_range out of bounds"
-        );
-        assert!(
-            out.len() >= range.len(),
-            "unpack_range output buffer too small"
+            "for_each_range_chunk out of bounds"
         );
         let mut row = range.start;
-        let mut out_pos = 0usize;
         let mut group_buf = [0u32; MINI_BLOCK_ROWS];
         while row < range.end {
             let group_index = row >> MINI_BLOCK_ROW_SHIFT;
             let lane = row & MINI_BLOCK_ROW_MASK;
             let group_len = self.unpack_group(group_index, &mut group_buf);
             let take = (group_len - lane).min(range.end - row);
-            out[out_pos..out_pos + take].copy_from_slice(&group_buf[lane..lane + take]);
+            visit(&group_buf[lane..lane + take]);
             row += take;
-            out_pos += take;
         }
+    }
+
+    /// Unpack dictionary IDs for `range` (`range.end <= self.row_count()`) into
+    /// `out[..range.len()]`.
+    pub(crate) fn unpack_range(&self, range: Range<usize>, out: &mut [u32]) {
+        assert!(
+            out.len() >= range.len(),
+            "unpack_range output buffer too small"
+        );
+        let mut out_pos = 0usize;
+        self.for_each_range_chunk(range, |chunk| {
+            out[out_pos..out_pos + chunk.len()].copy_from_slice(chunk);
+            out_pos += chunk.len();
+        });
     }
 
     /// Evaluate `id == target_id` across all active rows, writing 64-bit mask words into
@@ -1241,6 +1230,13 @@ impl<'a> MiniBlockIdsView<'a> {
             };
         }
     }
+}
+
+struct GroupValidateState {
+    expected_offset: u64,
+    dict_count: u32,
+    ids_fill_width: bool,
+    buf: [u32; MINI_BLOCK_ROWS],
 }
 
 #[inline(always)]

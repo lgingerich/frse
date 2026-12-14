@@ -4,12 +4,13 @@
 use std::ops::Bound;
 
 use super::{
-    FrsePage, ParsedRadixMeta, RadixMultiPrefixView, sorted_binary_search,
-    sorted_partition_point_le, sorted_partition_point_lt, with_page_symbol_table,
+    FramedPage, FrsePage, PageKind, ParsedRadixMeta, RadixMultiPrefixView, WholeDictPage,
+    sorted_binary_search, sorted_partition_point_le, sorted_partition_point_lt,
 };
-use crate::block::layout::{FramedLayout, ResidualLayout, SectionSpan, ValidatedLayout};
+use crate::block::layout::ResidualLayout;
 use crate::block::like::LikePattern;
-use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
+use crate::codecs::mini_block::MINI_BLOCK_ROWS;
+use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
 use crate::codecs::symbol::SymbolTable;
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::{ByteMask, next_prefix_upper_bound};
@@ -43,119 +44,31 @@ impl<'a> PagePruner<'a> {
         if self.page.is_ascii() && !needle.is_ascii() {
             return false;
         }
-        match self.page.layout {
-            ValidatedLayout::WholeDictionary {
-                dict_page: dict_span,
-                dict_layout,
-                ..
-            } => {
-                if dict_layout.header.num_rows == 0 {
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => {
+                if wd.dict_count() == 0 {
                     return false;
                 }
-                let dict_page = self.page.dict_page(dict_span, dict_layout);
                 // Safe conservative fallback to `true` on malformed trusted buffers.
-                sorted_binary_search(dict_page, needle).map_or(true, |r| r.is_ok())
+                sorted_binary_search(wd.dict_page(), needle).map_or(true, |r| r.is_ok())
             }
-            ValidatedLayout::Framed(framed) => self.framed_might_contain(framed, needle),
-        }
-    }
-
-    fn framed_might_contain(&self, framed: FramedLayout, needle: &[u8]) -> bool {
-        let cp = framed.const_prefix_slice(self.page.bytes);
-        if !cp.is_empty() {
-            if needle.is_empty() {
-                return framed.header.const_prefix_allows_empty();
-            }
-            if !needle.starts_with(cp) {
-                return false;
-            }
-            let body_needle = &needle[cp.len()..];
-            if body_needle.is_empty() {
-                return true;
-            }
-            return self.framed_body_might_contain(framed, body_needle);
-        }
-        if let Some(rmp_span) = framed.radix_multi_prefix() {
-            let Ok(rmp) = RadixMultiPrefixView::open_trusted(
-                rmp_span.slice(self.page.bytes),
-                framed.header.num_rows,
-            ) else {
-                return true;
-            };
-            if needle.is_empty() {
-                return (0..rmp.prefix_count()).any(|id| rmp.prefix_len(id) == 0);
-            }
-            let clean_radix = match framed.residuals {
-                ResidualLayout::Radix {
-                    mode,
-                    meta,
-                    exceptions: None,
-                    ..
-                } => ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)).ok(),
-                _ => None,
-            };
-            return (0..rmp.prefix_count()).any(|id| {
-                let p = rmp.prefix(id);
-                if !needle.starts_with(p) {
-                    return false;
-                }
-                let tail = &needle[p.len()..];
-                match &clean_radix {
-                    None => true,
-                    Some(parsed) => clean_radix_might_contain_body(parsed, false, tail),
-                }
-            });
-        }
-        self.framed_body_might_contain(framed, needle)
-    }
-
-    fn framed_body_might_contain(&self, framed: FramedLayout, body_needle: &[u8]) -> bool {
-        let is_delta16 = framed.delta16_prefix_lens().is_some();
-        match framed.residuals {
-            ResidualLayout::Empty => body_needle.is_empty(),
-            ResidualLayout::Radix {
-                mode,
-                meta,
-                exceptions: None,
-                ..
-            } => {
-                let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)) else {
-                    return true;
-                };
-                clean_radix_might_contain_body(&parsed, is_delta16, body_needle)
-            }
-            ResidualLayout::Symbol { symbol_table, .. } if !body_needle.is_empty() => {
-                // Sound for both Direct and Delta16: every byte of every body appears in RESIDUALS.
-                // Under Direct, token 0 (body or LongPrefix) must also match the start of body_needle.
-                with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
-                    table.might_contain_bytes(body_needle)
-                        && (is_delta16 || symbol_any_first_token_matches(table, body_needle))
-                })
-            }
-            _ => true,
+            PageKind::Framed(fp) => framed_might_match(fp, needle, false),
         }
     }
 
     /// Zero-false-negative range pruning for `lower..upper`.
     #[must_use]
     pub fn might_contain_range(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
-        if !self.has_valid_rows() {
+        if !self.has_valid_rows() || is_empty_range(lower, upper) {
             return false;
         }
-        if is_empty_range(lower, upper) {
-            return false;
-        }
-        match self.page.layout {
-            ValidatedLayout::WholeDictionary {
-                dict_page: dict_span,
-                dict_layout,
-                ..
-            } => {
-                let count = dict_layout.header.num_rows;
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => {
+                let count = wd.dict_count();
                 if count == 0 {
                     return false;
                 }
-                let dict_page = self.page.dict_page(dict_span, dict_layout);
+                let dict_page = wd.dict_page();
                 let start = match lower {
                     Bound::Unbounded => Ok(0),
                     Bound::Included(lo) => sorted_partition_point_lt(dict_page, lo),
@@ -166,54 +79,17 @@ impl<'a> PagePruner<'a> {
                     Bound::Included(hi) => sorted_partition_point_le(dict_page, hi),
                     Bound::Excluded(hi) => sorted_partition_point_lt(dict_page, hi),
                 };
+                // Conservative fallback on malformed trusted buffers.
                 match (start, end) {
                     (Ok(s), Ok(e)) => s < e,
-                    // Conservative fallback on malformed trusted buffers.
                     _ => true,
                 }
             }
-            ValidatedLayout::Framed(FramedLayout {
-                residuals: ResidualLayout::Empty,
-                ..
-            }) => bounds_overlap_min_max(lower, upper, b"", b""),
-            ValidatedLayout::Framed(framed) => {
-                self.framed_might_contain_range(framed, lower, upper)
+            PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
+                bounds_overlap_min_max(lower, upper, b"", b"")
             }
+            PageKind::Framed(fp) => framed_might_contain_range(fp, lower, upper),
         }
-    }
-
-    fn framed_might_contain_range(
-        &self,
-        framed: FramedLayout,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-    ) -> bool {
-        let cp = framed.const_prefix_slice(self.page.bytes);
-        if !cp.is_empty() {
-            if framed.header.const_prefix_allows_empty()
-                && bounds_overlap_min_max(lower, upper, b"", b"")
-            {
-                return true;
-            }
-            return prefix_domain_overlaps_range(cp, lower, upper);
-        }
-        if let Some(rmp_span) = framed.radix_multi_prefix() {
-            let Ok(rmp) = RadixMultiPrefixView::open_trusted(
-                rmp_span.slice(self.page.bytes),
-                framed.header.num_rows,
-            ) else {
-                return true;
-            };
-            return (0..rmp.prefix_count()).any(|id| {
-                let p = rmp.prefix(id);
-                if p.is_empty() {
-                    true
-                } else {
-                    prefix_domain_overlaps_range(p, lower, upper)
-                }
-            });
-        }
-        true
     }
 
     /// Zero-false-negative prefix pruning for `LIKE 'prefix%'`.
@@ -228,101 +104,26 @@ impl<'a> PagePruner<'a> {
         if self.page.is_ascii() && !prefix.is_ascii() {
             return false;
         }
-        match self.page.layout {
-            ValidatedLayout::WholeDictionary {
-                dict_page: dict_span,
-                dict_layout,
-                ..
-            } => {
-                let count = dict_layout.header.num_rows;
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => {
+                let count = wd.dict_count();
                 if count == 0 {
                     return false;
                 }
-                let dict_page = self.page.dict_page(dict_span, dict_layout);
+                let dict_page = wd.dict_page();
                 let mut upper_buf = Vec::new();
                 let start = sorted_partition_point_lt(dict_page, prefix);
                 let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
                     Some(hi) => sorted_partition_point_lt(dict_page, hi),
                     None => Ok(count),
                 };
+                // Conservative fallback on malformed trusted buffers.
                 match (start, end) {
                     (Ok(s), Ok(e)) => s < e,
-                    // Conservative fallback on malformed trusted buffers.
                     _ => true,
                 }
             }
-            ValidatedLayout::Framed(framed) => self.framed_might_contain_prefix(framed, prefix),
-        }
-    }
-
-    fn framed_might_contain_prefix(&self, framed: FramedLayout, prefix: &[u8]) -> bool {
-        let cp = framed.const_prefix_slice(self.page.bytes);
-        if !cp.is_empty() {
-            // `prefix` is non-empty, so empty rows cannot match even when ALLOWS_EMPTY == 1.
-            if prefix.len() <= cp.len() {
-                return cp.starts_with(prefix);
-            }
-            if !prefix.starts_with(cp) {
-                return false;
-            }
-            return self.framed_body_might_contain_prefix(framed, &prefix[cp.len()..]);
-        }
-        if let Some(rmp_span) = framed.radix_multi_prefix() {
-            let Ok(rmp) = RadixMultiPrefixView::open_trusted(
-                rmp_span.slice(self.page.bytes),
-                framed.header.num_rows,
-            ) else {
-                return true;
-            };
-            let clean_radix = match framed.residuals {
-                ResidualLayout::Radix {
-                    mode,
-                    meta,
-                    exceptions: None,
-                    ..
-                } => ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)).ok(),
-                _ => None,
-            };
-            return (0..rmp.prefix_count()).any(|id| {
-                let p = rmp.prefix(id);
-                if prefix.len() <= p.len() {
-                    return p.starts_with(prefix);
-                }
-                if !prefix.starts_with(p) {
-                    return false;
-                }
-                let tail_prefix = &prefix[p.len()..];
-                match &clean_radix {
-                    None => true,
-                    Some(parsed) => clean_radix_might_contain_prefix(parsed, false, tail_prefix),
-                }
-            });
-        }
-        self.framed_body_might_contain_prefix(framed, prefix)
-    }
-
-    fn framed_body_might_contain_prefix(&self, framed: FramedLayout, body_prefix: &[u8]) -> bool {
-        let is_delta16 = framed.delta16_prefix_lens().is_some();
-        match framed.residuals {
-            ResidualLayout::Empty => false,
-            ResidualLayout::Radix {
-                mode,
-                meta,
-                exceptions: None,
-                ..
-            } => {
-                let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)) else {
-                    return true;
-                };
-                clean_radix_might_contain_prefix(&parsed, is_delta16, body_prefix)
-            }
-            ResidualLayout::Symbol { symbol_table, .. } => {
-                with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
-                    table.might_contain_bytes(body_prefix)
-                        && (is_delta16 || symbol_any_first_token_matches(table, body_prefix))
-                })
-            }
-            _ => true,
+            PageKind::Framed(fp) => framed_might_match(fp, prefix, true),
         }
     }
 
@@ -337,84 +138,10 @@ impl<'a> PagePruner<'a> {
         if self.page.is_ascii() && !needle.is_ascii() {
             return false;
         }
-        match self.page.layout {
-            ValidatedLayout::WholeDictionary {
-                dict_page: dict_span,
-                dict_layout,
-                ..
-            } => self
-                .page
-                .dict_page(dict_span, dict_layout)
-                .prune()
-                .might_contain_substring(needle),
-            ValidatedLayout::Framed(framed) => self.framed_might_contain_substring(framed, needle),
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => wd.dict_page().prune().might_contain_substring(needle),
+            PageKind::Framed(fp) => framed_might_contain_substring(fp, needle),
         }
-    }
-
-    fn framed_might_contain_substring(&self, framed: FramedLayout, needle: &[u8]) -> bool {
-        let is_delta16 = framed.delta16_prefix_lens().is_some();
-        let cp = framed.const_prefix_slice(self.page.bytes);
-        if let Some(rmp_span) = framed.radix_multi_prefix() {
-            return self.rmp_might_contain_substring(framed, rmp_span, needle);
-        }
-        let cp_mask = ByteMask::from_slice(cp);
-        match framed.residuals {
-            ResidualLayout::Empty => false,
-            ResidualLayout::Radix {
-                mode,
-                meta,
-                exceptions: None,
-                ..
-            } => {
-                let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)) else {
-                    return true;
-                };
-                radix_might_contain_substring(&parsed, cp, &cp_mask, is_delta16, needle)
-            }
-            ResidualLayout::Symbol { symbol_table, .. } => {
-                with_page_symbol_table(symbol_table.slice(self.page.bytes), |table| {
-                    if cp.is_empty() {
-                        table.might_contain_bytes(needle)
-                    } else {
-                        let sym_mask = table.present_bytes();
-                        needle
-                            .iter()
-                            .all(|&b| cp_mask.contains(b) || sym_mask.contains(b))
-                    }
-                })
-            }
-            _ => true,
-        }
-    }
-
-    fn rmp_might_contain_substring(
-        &self,
-        framed: FramedLayout,
-        rmp_span: SectionSpan,
-        needle: &[u8],
-    ) -> bool {
-        let Ok(rmp) = RadixMultiPrefixView::open_trusted(
-            rmp_span.slice(self.page.bytes),
-            framed.header.num_rows,
-        ) else {
-            return true;
-        };
-        let ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions: None,
-            ..
-        } = framed.residuals
-        else {
-            return true;
-        };
-        let Ok(parsed) = ParsedRadixMeta::parse(mode, meta.slice(self.page.bytes)) else {
-            return true;
-        };
-        let prefix_mask = rmp.byte_mask();
-        needle
-            .iter()
-            .all(|&b| prefix_mask.contains(b) || clean_radix_has_byte(&parsed, b))
     }
 
     /// Zero-false-negative SQL `LIKE` pattern pruning.
@@ -430,6 +157,157 @@ impl<'a> PagePruner<'a> {
     }
 }
 
+#[inline]
+fn parse_clean_radix(fp: FramedPage<'_>) -> Option<ParsedRadixMeta> {
+    match fp.layout.residuals {
+        ResidualLayout::Radix {
+            mode,
+            meta,
+            exceptions: None,
+            ..
+        } => ParsedRadixMeta::parse(mode, fp.slice(meta)).ok(),
+        _ => None,
+    }
+}
+
+fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
+    let cp = fp.const_prefix();
+    if !cp.is_empty() {
+        if query.is_empty() {
+            return fp.layout.header.const_prefix_allows_empty();
+        }
+        if is_prefix && query.len() <= cp.len() {
+            return cp.starts_with(query);
+        }
+        if !query.starts_with(cp) {
+            return false;
+        }
+        let body = &query[cp.len()..];
+        if !is_prefix && body.is_empty() {
+            return true;
+        }
+        return framed_body_might_match(fp, body, is_prefix);
+    }
+    if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
+        let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
+            return true;
+        };
+        if !is_prefix && query.is_empty() {
+            return (0..rmp.prefix_count()).any(|id| rmp.prefix_len(id) == 0);
+        }
+        let clean_radix = parse_clean_radix(fp);
+        return (0..rmp.prefix_count()).any(|id| {
+            let p = rmp.prefix(id);
+            if is_prefix && query.len() <= p.len() {
+                return p.starts_with(query);
+            }
+            if !query.starts_with(p) {
+                return false;
+            }
+            let tail = &query[p.len()..];
+            clean_radix
+                .as_ref()
+                .is_none_or(|parsed| clean_radix_body_matches(parsed, false, tail, is_prefix))
+        });
+    }
+    framed_body_might_match(fp, query, is_prefix)
+}
+
+fn framed_body_might_match(fp: FramedPage<'_>, body: &[u8], is_prefix: bool) -> bool {
+    let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
+    match fp.layout.residuals {
+        ResidualLayout::Empty => !is_prefix && body.is_empty(),
+        ResidualLayout::Radix {
+            mode,
+            meta,
+            exceptions: None,
+            ..
+        } => ParsedRadixMeta::parse(mode, fp.slice(meta)).map_or(true, |parsed| {
+            clean_radix_body_matches(&parsed, is_delta16, body, is_prefix)
+        }),
+        ResidualLayout::Symbol { symbol_table, .. } if !body.is_empty() => {
+            // Sound for both Direct and Delta16: every byte of every body appears in RESIDUALS.
+            // Under Direct, token 0 (body or LongPrefix) must also match the start of `body`.
+            fp.with_symbol_table(symbol_table, |table| {
+                table.might_contain_bytes(body)
+                    && (is_delta16 || symbol_any_first_token_matches(table, body))
+            })
+        }
+        _ => true,
+    }
+}
+
+fn framed_might_contain_range(
+    fp: FramedPage<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let cp = fp.const_prefix();
+    if !cp.is_empty() {
+        if fp.layout.header.const_prefix_allows_empty()
+            && bounds_overlap_min_max(lower, upper, b"", b"")
+        {
+            return true;
+        }
+        return prefix_domain_overlaps_range(cp, lower, upper);
+    }
+    if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
+        let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
+            return true;
+        };
+        return (0..rmp.prefix_count()).any(|id| {
+            let p = rmp.prefix(id);
+            p.is_empty() || prefix_domain_overlaps_range(p, lower, upper)
+        });
+    }
+    true
+}
+
+fn framed_might_contain_substring(fp: FramedPage<'_>, needle: &[u8]) -> bool {
+    let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
+    if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
+        let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
+            return true;
+        };
+        let Some(parsed) = parse_clean_radix(fp) else {
+            return true;
+        };
+        let prefix_mask = rmp.byte_mask();
+        return needle
+            .iter()
+            .all(|&b| prefix_mask.contains(b) || clean_radix_has_byte(&parsed, b));
+    }
+    let cp = fp.const_prefix();
+    let cp_mask = ByteMask::from_slice(cp);
+    match fp.layout.residuals {
+        ResidualLayout::Empty => false,
+        ResidualLayout::Radix {
+            mode,
+            meta,
+            exceptions: None,
+            ..
+        } => {
+            let Ok(parsed) = ParsedRadixMeta::parse(mode, fp.slice(meta)) else {
+                return true;
+            };
+            radix_might_contain_substring(&parsed, cp, &cp_mask, is_delta16, needle)
+        }
+        ResidualLayout::Symbol { symbol_table, .. } => {
+            fp.with_symbol_table(symbol_table, |table| {
+                if cp.is_empty() {
+                    table.might_contain_bytes(needle)
+                } else {
+                    let sym_mask = table.present_bytes();
+                    needle
+                        .iter()
+                        .all(|&b| cp_mask.contains(b) || sym_mask.contains(b))
+                }
+            })
+        }
+        _ => true,
+    }
+}
+
 fn is_empty_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
     match (lower, upper) {
         (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
@@ -441,56 +319,46 @@ fn is_empty_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
 }
 
 #[inline]
+fn clean_radix_matches(
+    parsed: &ParsedRadixMeta,
+    is_delta16: bool,
+    bytes: &[u8],
+    skel_direct: impl FnOnce(&SkeletonTemplate, &Alphabet16, &[u8]) -> bool,
+) -> bool {
+    match parsed {
+        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(bytes),
+        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(bytes),
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            if is_delta16 {
+                bytes
+                    .iter()
+                    .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
+            } else {
+                skel_direct(skeleton, alphabet, bytes)
+            }
+        }
+    }
+}
+
+#[inline]
 fn clean_radix_has_byte(parsed: &ParsedRadixMeta, b: u8) -> bool {
-    match parsed {
-        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(&[b]),
-        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(&[b]),
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            alphabet.covers(&[b]) || skeleton.has_constant_byte(b)
-        }
-    }
+    clean_radix_matches(parsed, true, &[b], |_, _, _| unreachable!())
 }
 
 #[inline]
-fn clean_radix_might_contain_body(
+fn clean_radix_body_matches(
     parsed: &ParsedRadixMeta,
     is_delta16: bool,
-    body_needle: &[u8],
+    body: &[u8],
+    is_prefix: bool,
 ) -> bool {
-    match parsed {
-        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(body_needle),
-        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(body_needle),
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            if is_delta16 {
-                body_needle
-                    .iter()
-                    .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
-            } else {
-                body_needle.is_empty() || skeleton.matches_row(body_needle, alphabet)
-            }
+    clean_radix_matches(parsed, is_delta16, body, |skeleton, alphabet, b| {
+        if is_prefix {
+            skeleton.matches_prefix(b, alphabet)
+        } else {
+            b.is_empty() || skeleton.matches_row(b, alphabet)
         }
-    }
-}
-
-#[inline]
-fn clean_radix_might_contain_prefix(
-    parsed: &ParsedRadixMeta,
-    is_delta16: bool,
-    body_prefix: &[u8],
-) -> bool {
-    match parsed {
-        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(body_prefix),
-        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(body_prefix),
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            if is_delta16 {
-                body_prefix
-                    .iter()
-                    .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
-            } else {
-                skeleton.matches_prefix(body_prefix, alphabet)
-            }
-        }
-    }
+    })
 }
 
 /// True iff at least one active symbol (`0..symbol_count`, including token-0 `LongPrefix`es) can
@@ -545,45 +413,63 @@ fn bounds_overlap_min_max(
     lower_ok && upper_ok
 }
 
+fn radix_might_contain_substring(
+    parsed: &ParsedRadixMeta,
+    cp: &[u8],
+    cp_mask: &ByteMask,
+    is_delta16: bool,
+    needle: &[u8],
+) -> bool {
+    if !cp.is_empty() {
+        if cp.len() >= needle.len() && cp.windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if let ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } = parsed
+            && !is_delta16
+        {
+            if skeleton.might_contain_substring(needle, alphabet) {
+                return true;
+            }
+            // Check cross-boundary matches `cp[cp.len() - k..] || skeleton[..needle.len() - k]`.
+            let max_k = cp.len().min(needle.len() - 1);
+            return (1..=max_k).any(|k| {
+                cp[cp.len() - k..] == needle[..k] && skeleton.matches_prefix(&needle[k..], alphabet)
+            });
+        }
+        return needle
+            .iter()
+            .all(|&b| cp_mask.contains(b) || clean_radix_has_byte(parsed, b));
+    }
+    clean_radix_matches(parsed, is_delta16, needle, |skeleton, alphabet, b| {
+        skeleton.might_contain_substring(b, alphabet)
+    })
+}
+
 /// Explicitly scan valid rows to compute exact `(min, max)` bounds.
 pub(super) fn compute_min_max(page: FrsePage<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
     let row_count = page.row_count() as usize;
     if row_count == 0 || page.all_null() {
         return None;
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            dict_page,
-            dict_layout,
-            ids,
-            ..
-        } => compute_min_max_whole_dict(page, header, dict_page, dict_layout, ids),
-        ValidatedLayout::Framed(FramedLayout {
-            residuals: ResidualLayout::Empty,
-            ..
-        }) => Some((Vec::new(), Vec::new())),
-        ValidatedLayout::Framed(_) => compute_min_max_framed(page, row_count),
+    match page.kind() {
+        PageKind::WholeDict(wd) => compute_min_max_whole_dict(wd),
+        PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
+            Some((Vec::new(), Vec::new()))
+        }
+        PageKind::Framed(_) => compute_min_max_framed(page, row_count),
     }
 }
 
-fn compute_min_max_whole_dict(
-    page: FrsePage<'_>,
-    header: crate::block::layout::BlockHeader,
-    dict_span: SectionSpan,
-    dict_layout: FramedLayout,
-    ids: SectionSpan,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let dict_count = dict_layout.header.num_rows;
+fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
+    let dict_count = wd.dict_count();
     if dict_count == 0 {
         return None;
     }
-    let dict_page = page.dict_page(dict_span, dict_layout);
-    let ids_view =
-        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, dict_count)
-            .expect("validated WholeDictionary DICT_IDS section");
-    let has_nulls = header.has_nulls();
-    let validity = page.validity_bitmap();
+    let ids_view = wd
+        .ids_view()
+        .expect("validated WholeDictionary DICT_IDS section");
+    let has_nulls = wd.page.has_nulls();
+    let validity = wd.page.validity_bitmap();
     let mut min_id = u32::MAX;
     let mut max_id = 0u32;
     let mut found = false;
@@ -613,6 +499,7 @@ fn compute_min_max_whole_dict(
     if !found {
         return None;
     }
+    let dict_page = wd.dict_page();
     let mut min_val = Vec::new();
     let mut max_val = Vec::new();
     dict_page
@@ -624,48 +511,6 @@ fn compute_min_max_whole_dict(
         .row(max_id, &mut max_val)
         .expect("validated WholeDictionary max_id is in bounds");
     Some((min_val, max_val))
-}
-
-fn radix_might_contain_substring(
-    parsed: &ParsedRadixMeta,
-    cp: &[u8],
-    cp_mask: &ByteMask,
-    is_delta16: bool,
-    needle: &[u8],
-) -> bool {
-    if !cp.is_empty() {
-        if cp.len() >= needle.len() && cp.windows(needle.len()).any(|w| w == needle) {
-            return true;
-        }
-        if let ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } = parsed
-            && !is_delta16
-        {
-            if skeleton.might_contain_substring(needle, alphabet) {
-                return true;
-            }
-            // Check cross-boundary matches `cp[cp.len() - k..] || skeleton[..needle.len() - k]`.
-            let max_k = cp.len().min(needle.len() - 1);
-            return (1..=max_k).any(|k| {
-                cp[cp.len() - k..] == needle[..k] && skeleton.matches_prefix(&needle[k..], alphabet)
-            });
-        }
-        return needle
-            .iter()
-            .all(|&b| cp_mask.contains(b) || clean_radix_has_byte(parsed, b));
-    }
-    match parsed {
-        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(needle),
-        ParsedRadixMeta::Radix64 { alphabet } => alphabet.covers(needle),
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            if is_delta16 {
-                needle
-                    .iter()
-                    .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
-            } else {
-                skeleton.might_contain_substring(needle, alphabet)
-            }
-        }
-    }
 }
 
 fn compute_min_max_framed(page: FrsePage<'_>, row_count: usize) -> Option<(Vec<u8>, Vec<u8>)> {
