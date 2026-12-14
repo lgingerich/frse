@@ -44,7 +44,7 @@ use crate::codecs::symbol::{
 };
 use crate::errors::FrseError;
 use crate::util::bitmap::{BITMAP_WORD_BITS, is_valid_bit, validity_word};
-use crate::util::bytes::lcp_len;
+use crate::util::bytes::{ByteMask, lcp_len};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
@@ -1138,12 +1138,8 @@ impl<'a> RadixMultiPrefixView<'a> {
     }
 
     /// 256-bit presence mask over all bytes appearing in any prefix entry.
-    pub(super) fn byte_mask(&self) -> [u64; 4] {
-        let mut mask = [0u64; 4];
-        for &b in self.prefix_bytes {
-            mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
-        }
-        mask
+    pub(super) fn byte_mask(&self) -> ByteMask {
+        ByteMask::from_slice(self.prefix_bytes)
     }
 }
 
@@ -1432,7 +1428,7 @@ pub(super) struct RadixGroupCtx<'a> {
     pub(super) meta: &'a ParsedRadixMeta,
     pub(super) exceptions: Option<&'a RadixExceptions>,
     pub(super) validity: PageValidity<'a>,
-    pub(super) row_count: usize,
+    pub(super) row_count: u32,
 }
 
 /// Compute per-row packed `(start, end)` spans for a single 64-row radix group into
@@ -1445,8 +1441,9 @@ pub(super) fn compute_radix_group_spans(
     spans: &mut [(usize, usize); PACKED_GROUP_SIZE],
 ) -> usize {
     let group_start = group_index * PACKED_GROUP_SIZE;
-    let group_len = group_row_count(ctx.row_count, group_index);
-    let valid_word = ctx.validity.word(group_index, ctx.row_count);
+    let row_count = ctx.row_count as usize;
+    let group_len = group_row_count(row_count, group_index);
+    let valid_word = ctx.validity.word(group_index, row_count);
     let mut pos = ctx.radix_view.group_packed_offset(group_index);
     for lane in 0..group_len {
         let row_id = group_start + lane;
@@ -1961,7 +1958,7 @@ fn bsearch_direct_radix(
             meta: &parsed_meta,
             exceptions: exc,
             validity: PageValidity::AllValid,
-            row_count: count as usize,
+            row_count: count,
         };
         let mut cached_g = usize::MAX;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
@@ -2230,7 +2227,7 @@ fn bsearch_delta16_radix(
             meta: &parsed_meta,
             exceptions: exc,
             validity: PageValidity::AllValid,
-            row_count: count as usize,
+            row_count: count,
         };
         let mut cached_g = usize::MAX;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];

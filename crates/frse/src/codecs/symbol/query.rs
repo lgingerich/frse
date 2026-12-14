@@ -1431,8 +1431,7 @@ mod tests {
             }
             let mask = table.present_bytes();
             for byte in 0u8..=u8::MAX {
-                let bit = (mask[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0;
-                prop_assert_eq!(bit, present[usize::from(byte)]);
+                prop_assert_eq!(mask.contains(byte), present[usize::from(byte)]);
             }
             let expected_exact = needle.iter().all(|&byte| present[usize::from(byte)]);
             let expected_ci = needle.iter().all(|&byte| {
@@ -1454,7 +1453,7 @@ mod tests {
     #[test]
     fn present_bytes_edge_cases() {
         let empty = SymbolTable::empty();
-        assert_eq!(*empty.present_bytes(), [0; 4]);
+        assert_eq!(*empty.present_bytes(), crate::util::bytes::ByteMask::EMPTY);
         assert!(empty.might_contain_bytes(b""));
         assert!(empty.might_contain_bytes_ignore_ascii_case(b""));
         assert!(!empty.might_contain_bytes(b"a"));

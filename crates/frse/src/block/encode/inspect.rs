@@ -1029,11 +1029,24 @@ pub(super) fn extrapolate_whole_dictionary_cardinality(
     );
     let clamped_new = (distinct_estimate - observed_unique) as f64;
     let singleton_len_average = (sample.singleton_bytes as f64) / singletons;
-    let mut unique_bytes_estimate =
+    let raw_est_ub =
         sample.unique_bytes as usize + f64_to_usize((clamped_new * singleton_len_average).round());
-    if let Some(exact_raw) = sample.exact_total_raw_bytes {
-        unique_bytes_estimate = unique_bytes_estimate.min(exact_raw as usize);
-    }
+    let unique_bytes_estimate = if let Some(exact_raw) = sample.exact_total_raw_bytes {
+        if sample.sampled_bytes > 0 && sample.sampled_valid_count > 0 {
+            let sample_proj_raw = (sample.sampled_bytes as f64) * (valid_count as f64)
+                / (sample.sampled_valid_count as f64);
+            let ret = (raw_est_ub as f64 / sample_proj_raw).clamp(0.0, 1.0);
+            f64_to_usize(
+                ((exact_raw as f64) * ret)
+                    .round()
+                    .clamp(sample.unique_bytes as f64, exact_raw as f64),
+            )
+        } else {
+            raw_est_ub.min(exact_raw as usize)
+        }
+    } else {
+        raw_est_ub
+    };
     (distinct_estimate, unique_bytes_estimate)
 }
 

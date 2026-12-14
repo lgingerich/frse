@@ -329,6 +329,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Included,
+        false,
     );
     let (rows, framed_plan, prebuilt_radix) = match plan {
         BlockPlan::WholeDictionary => {
@@ -339,6 +340,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
                         &sample,
                         &effective_config,
                         WholeDictionaryCandidate::Excluded,
+                        false,
                     );
                     let framed = match fb_plan {
                         BlockPlan::Framed(framed) => framed,
@@ -378,10 +380,12 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
 ) -> Result<(), FrseError> {
     let sample = collect_anchor_sample(&rows);
     let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
+    let is_sorted_unique = (extra_flags & FLAG_SORTED_UNIQUE) != 0;
     let (raw_plan, prebuilt_radix) = plan_block_for_encode(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Excluded,
+        is_sorted_unique,
     );
     let plan = match raw_plan {
         BlockPlan::Framed(framed) => framed,
@@ -779,7 +783,7 @@ fn encode_delta16_appending<'a, R: RowSource<'a>>(
     let residual_view = Delta16Residuals {
         rows: &rows,
         prefix_lens: &prefix_lens,
-        cp_len: cp.len(),
+        cp_len: narrow(cp.len()),
     };
     let emitted = emit_delta16_residuals_into(
         &residual_view,
@@ -818,7 +822,7 @@ struct DirectConstPrefixPlan<'a> {
     standard: bool,
     allows_empty: bool,
     raw_group_offsets: bool,
-    body_bytes: usize,
+    body_bytes: u32,
 }
 
 /// Outcome of the 3-step Direct Radix fast-path (`(cp+)Radix4`, `RadixMultiPrefix`, `(cp+)Radix64`).
@@ -847,13 +851,13 @@ fn try_direct_radix4_step<'a, R: RowSource<'a>>(
     if let Some(stripped_sample) = cp_stripped_sample {
         let stripped = ConstPrefixStripped {
             rows,
-            cp_len: plan.cp.len(),
+            cp_len: narrow(plan.cp.len()),
         };
         if stripped_sample.tail_admits_radix(valid_count) {
             emit_or_defer_radix4_into(
                 &stripped,
                 stripped_sample,
-                plan.body_bytes,
+                plan.body_bytes as usize,
                 radix_ceiling,
                 radix_extra_meta,
                 builder,
@@ -888,13 +892,13 @@ fn try_direct_radix64_step<'a, R: RowSource<'a>>(
     if let Some(stripped_sample) = cp_stripped_sample {
         let stripped = ConstPrefixStripped {
             rows,
-            cp_len: plan.cp.len(),
+            cp_len: narrow(plan.cp.len()),
         };
         if stripped_sample.tail_admits_radix(valid_count) {
             emit_or_defer_radix64_into(
                 &stripped,
                 stripped_sample,
-                plan.body_bytes,
+                plan.body_bytes as usize,
                 radix_ceiling,
                 radix_extra_meta,
                 builder,
@@ -927,7 +931,11 @@ fn direct_radix_ceiling(
     }
     if plan.standard {
         (
-            wire_cost::raw_residual_wire_len(row_count, plan.body_bytes, plan.raw_group_offsets),
+            wire_cost::raw_residual_wire_len(
+                row_count,
+                plan.body_bytes as usize,
+                plan.raw_group_offsets,
+            ),
             0,
         )
     } else {
@@ -945,7 +953,7 @@ fn direct_rmp_ceiling(
         (4 + plan.cp.len())
             .saturating_add(wire_cost::raw_residual_wire_len(
                 row_count,
-                plan.body_bytes,
+                plan.body_bytes as usize,
                 plan.raw_group_offsets,
             ))
             .min(total_raw_bytes)
@@ -995,7 +1003,7 @@ fn try_direct_radix_fast_paths<'a, R: RowSource<'a>>(
     let cp_stripped_sample = (!plan.cp.is_empty() && plan.body_bytes > 0).then(|| {
         let stripped = ConstPrefixStripped {
             rows,
-            cp_len: plan.cp.len(),
+            cp_len: narrow(plan.cp.len()),
         };
         RadixSample::from_source(&stripped)
     });
@@ -1080,14 +1088,14 @@ fn emit_direct_stage2_fallback<'a, R: RowSource<'a>>(
         builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
         let stripped = ConstPrefixStripped {
             rows,
-            cp_len: plan.cp.len(),
+            cp_len: narrow(plan.cp.len()),
         };
         let mut em = if plan.body_bytes == 0 {
             emit_raw_into(&stripped, 0, plan.raw_group_offsets, builder)?
         } else if skip_symbol {
             emit_deferred_radix_or_raw_into(
                 &stripped,
-                plan.body_bytes,
+                plan.body_bytes as usize,
                 plan.raw_group_offsets,
                 deferred_radix,
                 builder,
@@ -1097,7 +1105,7 @@ fn emit_direct_stage2_fallback<'a, R: RowSource<'a>>(
                 select_symbol_table(&stripped, ctx.config, mine_long_prefixes, ctx.scratch);
             emit_symbol_or_radix_or_raw_into(
                 &stripped,
-                plan.body_bytes,
+                plan.body_bytes as usize,
                 plan.raw_group_offsets,
                 trained,
                 deferred_radix,
@@ -1144,8 +1152,9 @@ fn build_direct_const_prefix_plan<'a, R: RowSource<'a>>(
         standard: exact_cp.clears_standard_threshold(),
         allows_empty: cp_allows_empty,
         raw_group_offsets: !exact_cp.cp.is_empty() && (null_count > 0 || cp_allows_empty),
-        body_bytes: total_raw_bytes
-            - (exact_cp.nonempty_rows as usize).saturating_mul(exact_cp.cp.len()),
+        body_bytes: narrow(
+            total_raw_bytes - (exact_cp.nonempty_rows as usize).saturating_mul(exact_cp.cp.len()),
+        ),
     }
 }
 
@@ -1192,12 +1201,12 @@ fn try_emit_prebuilt_direct_radix<'a, R: RowSource<'a>>(
                     direct_radix_ceiling(&plan, rows.len(), total_raw_bytes);
                 let stripped = ConstPrefixStripped {
                     rows,
-                    cp_len: plan.cp.len(),
+                    cp_len: narrow(plan.cp.len()),
                 };
                 if let Some(mut emitted) = try_emit_prebuilt_radix_into(
                     &stripped,
                     radix,
-                    plan.body_bytes,
+                    plan.body_bytes as usize,
                     radix_ceiling,
                     radix_extra_meta,
                     builder,

@@ -593,7 +593,7 @@ fn validate_symbol_rows(
     len_spec: RowLengthSpec<'_>,
     check_ascii: bool,
 ) -> Result<(), FrseError> {
-    let non_ascii_bits = if check_ascii && !sym_table.all_phrases_ascii() {
+    let non_ascii_bits = if check_ascii && !sym_table.is_ascii() {
         Some(sym_table.non_ascii_symbol_bitset())
     } else {
         None
@@ -685,6 +685,16 @@ fn validate_symbol_residuals(
     let mut sym_table = SymbolTable::empty();
     sym_table.reload_from_wire(&mut sym_reader)?;
     sym_reader.finish()?;
+    if sym_table.body_count() == 0 {
+        return Err(FrseError::CorruptBlock {
+            detail: "Symbol block cannot have an empty symbol dictionary",
+        });
+    }
+    if len_spec.prefix_lens.is_some() && sym_table.has_long_prefixes() {
+        return Err(FrseError::CorruptBlock {
+            detail: "Delta16 Symbol block cannot contain LongPrefix entries",
+        });
+    }
     if check_ascii && !sym_table.prefix_bytes_is_ascii() {
         return Err(FrseError::CorruptBlock {
             detail: "all_ascii flag set with non-ASCII symbol long prefix",
@@ -721,11 +731,6 @@ fn validate_symbol_residuals(
     if stream.len() != expected_stream_bytes {
         return Err(FrseError::CorruptBlock {
             detail: "Symbol stream byte length does not match total token count",
-        });
-    }
-    if total_tokens > 0 && sym_table.symbol_count() == 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "Symbol residual present with empty symbol dictionary",
         });
     }
     if sym_table.width() == SymbolWidth::U12
@@ -1008,7 +1013,7 @@ mod tests {
                 cp_len: 0,
             };
             let stream_ascii = pack_codes(width, &[0, 1, 0]);
-            assert!(ascii_table.all_phrases_ascii());
+            assert!(ascii_table.is_ascii());
             assert!(
                 validate_symbol_rows(&ascii_table, tok_counts, &stream_ascii, ok_spec, true)
                     .is_ok()
@@ -1016,7 +1021,7 @@ mod tests {
 
             // 2. Table with UNUSED non-ASCII phrase (code 2) -> still accepted with check_ascii = true!
             let mixed_table = make_table(width, &[b"abc", b"de", &[0xC3, 0xA9]]);
-            assert!(!mixed_table.all_phrases_ascii());
+            assert!(!mixed_table.is_ascii());
             assert!(
                 validate_symbol_rows(&mixed_table, tok_counts, &stream_ascii, plain_spec, true)
                     .is_ok()

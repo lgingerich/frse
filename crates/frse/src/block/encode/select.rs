@@ -139,6 +139,7 @@ pub(in crate::block) fn plan_block_for_encode<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
+    is_sorted_unique: bool,
 ) -> (BlockPlan, Option<PrebuiltRadixPlan<'a>>) {
     plan_block_scaled_impl(
         sample,
@@ -146,6 +147,7 @@ pub(in crate::block) fn plan_block_for_encode<'a>(
         sample.estimated_total_raw_bytes(),
         config,
         whole_dictionary,
+        is_sorted_unique,
     )
 }
 
@@ -162,6 +164,7 @@ pub(in crate::block) fn plan_block(
         sample.estimated_total_raw_bytes(),
         config,
         whole_dictionary,
+        false,
     )
 }
 
@@ -174,6 +177,7 @@ pub(super) fn plan_block_scaled(
     target_raw_bytes: usize,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
+    is_sorted_unique: bool,
 ) -> BlockPlan {
     plan_block_scaled_impl(
         sample,
@@ -181,6 +185,7 @@ pub(super) fn plan_block_scaled(
         target_raw_bytes,
         config,
         whole_dictionary,
+        is_sorted_unique,
     )
     .0
 }
@@ -191,6 +196,7 @@ fn plan_block_scaled_impl<'a>(
     target_raw_bytes: usize,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
+    is_sorted_unique: bool,
 ) -> (BlockPlan, Option<PrebuiltRadixPlan<'a>>) {
     if sample.sampled_valid_count == 0 || sample.sampled_bytes == 0 || target_raw_bytes == 0 {
         return (
@@ -230,6 +236,7 @@ fn plan_block_scaled_impl<'a>(
             target_raw_bytes,
             deferred_radix,
             config,
+            is_sorted_unique,
         )),
         None,
     )
@@ -1206,6 +1213,7 @@ fn should_pick_delta16_tier2(
     metrics: Tier2BodyMetrics,
     deferred_radix: Tier1Deferred,
     config: &CodecConfig,
+    is_sorted_unique: bool,
 ) -> bool {
     let cp_len = metrics.cp_len as usize;
     let body_bytes = u64_to_usize(metrics.body_bytes);
@@ -1223,22 +1231,30 @@ fn should_pick_delta16_tier2(
         (target_row_count as f64) / (sample.row_count().max(1) as f64)
     };
     let d16_plen_wire = (sample.delta16_plen_wire_scaled as f64) * row_ratio;
-    // Every mid-row Delta16 cut (`plen > 0 && suffix_len > 0`) splits a BPE phrase at a
-    // non-natural boundary (~0.5 extra tokens -> 0.5 B in U8, 0.75 B in U12; charge a
-    // conservative 0.5 B/split_row). Reject shallow stripping unless Delta16 saves >= 25% of
-    // body bytes, strips >= `PHRASE_LEN_MAX` (16 B = one full `table16` phrase) per non-empty
-    // body row (e.g., long shared URL prefixes ahead of 250 B prose), or collapses >= 1/8 of
-    // rows to exact duplicates.
-    let d16_meaningful = u64::from(sample.delta16_saved_bytes) * 4
-        >= u64::from(sample.sampled_body_bytes)
-        || u64::from(sample.delta16_saved_bytes)
-            >= u64::from(sample.sampled_nonempty_body_rows) * u64::from(PHRASE_LEN_MAX)
-        || u64::from(sample.delta16_zero_suffix_rows) * 8
-            >= u64::from(sample.sampled_nonempty_body_rows);
+    // On `FLAG_SORTED_UNIQUE` dictionary pages (`D << N`), `Delta16` 16-row leaders accelerate
+    // `bsearch_delta16` and incur no row-level decode-speed indirection tax, so gate strictly on
+    // algebraic break-even without the 25% cliff or split-fragmentation penalty.
+    // On top-level pages, every mid-row cut (`plen > 0 && suffix_len > 0`) splits a BPE phrase at
+    // a non-natural boundary (~0.5 extra tokens -> 0.5 B/split_row), and shallow stripping is
+    // rejected unless Delta16 saves >= 25% of body bytes, strips >= `PHRASE_LEN_MAX` (16 B) per
+    // non-empty body row, or collapses >= 1/8 of rows to exact duplicates.
+    let d16_meaningful = if is_sorted_unique {
+        d16_saved_full > d16_plen_wire + 4.0
+    } else {
+        u64::from(sample.delta16_saved_bytes) * 4 >= u64::from(sample.sampled_body_bytes)
+            || u64::from(sample.delta16_saved_bytes)
+                >= u64::from(sample.sampled_nonempty_body_rows) * u64::from(PHRASE_LEN_MAX)
+            || u64::from(sample.delta16_zero_suffix_rows) * 8
+                >= u64::from(sample.sampled_nonempty_body_rows)
+    };
     let est_split_rows =
         (est_nonempty_body_rows as f64) * row_ratio * (sample.delta16_split_rows as f64)
             / (sample.sampled_nonempty_body_rows.max(1) as f64);
-    let split_frag_bytes = est_split_rows * 0.5;
+    let split_frag_bytes = if is_sorted_unique {
+        0.0
+    } else {
+        est_split_rows * 0.5
+    };
     // Both `w_delta16_sym` and `w_direct_sym` include `cp_overhead` (canceling the common 4 B
     // codec-metadata slot between `SYMBOL_TABLE` and `RADIX_META`) so deferred Radix bounds
     // compare apples-to-apples against Symbol estimates.
@@ -1261,8 +1277,13 @@ fn should_pick_delta16_tier2(
         .direct_radix_wire
         .map_or(w_direct_sym, |r| w_direct_sym.min(r as f64));
     // Require at least a 2% margin (or configured `indirection_margin_percent()`, 3% Balanced /
-    // 5% Fast) so `Direct` wins near-ties for 3-5x faster decode.
-    let margin_pct = config.indirection_margin_percent().max(2);
+    // 5% Fast) on top-level pages so `Direct` wins near-ties for 3-5x faster decode; `0%` on
+    // sorted-unique `dict_page`s.
+    let margin_pct = if is_sorted_unique {
+        0
+    } else {
+        config.indirection_margin_percent().max(2)
+    };
     w_delta16 < w_direct * ((100 - margin_pct) as f64 / 100.0)
 }
 
@@ -1272,6 +1293,7 @@ fn plan_tier2_framed(
     target_raw_bytes: usize,
     deferred_radix: Tier1Deferred,
     config: &CodecConfig,
+    is_sorted_unique: bool,
 ) -> FramedPlan {
     let cp_len = if config.allow_prefix_framing() {
         sample.standard_cp_len as usize
@@ -1304,6 +1326,7 @@ fn plan_tier2_framed(
             },
             deferred_radix,
             config,
+            is_sorted_unique,
         );
 
     let skip_symbol =
@@ -1532,8 +1555,12 @@ mod tests {
             .collect();
         let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
         let hex_sample = collect_anchor_sample(&SliceRows::new(&hex_refs, None).expect("rows"));
-        let (plan, prebuilt) =
-            plan_block_for_encode(&hex_sample, &config, WholeDictionaryCandidate::Included);
+        let (plan, prebuilt) = plan_block_for_encode(
+            &hex_sample,
+            &config,
+            WholeDictionaryCandidate::Included,
+            false,
+        );
         assert!(matches!(plan, BlockPlan::Framed(FramedPlan::RadixFast(_))));
         assert!(matches!(prebuilt, Some(PrebuiltRadixPlan::DirectPlain(_))));
 
@@ -1643,5 +1670,131 @@ mod tests {
         );
         let buf = FrseCodec::default().encode(&rows).expect("encode enum");
         assert_eq!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    }
+
+    #[test]
+    fn tier0_and_post_dedup_reject_high_distinct_bimodal_with_giant_outlier() {
+        use super::super::anchor::deduplicate_whole_dictionary_rows;
+
+        let config = CodecConfig::default();
+        // ~93% distinct short rows (~20 B) + a single 600 KB outlier blob (LoDa class).
+        // Even if the stratified sample misses the 600 KB outlier, scaling `exact_total_raw_bytes`
+        // by the sample retention ratio keeps Tier-0 honest, and post-dedup mirrors the guard.
+        let mut storage: Vec<Vec<u8>> = (0..4_096usize)
+            .map(|i| {
+                let id = if i % 14 == 0 { i / 14 } else { 10_000 + i };
+                format!("loc_tag_{id:08}_xyz").into_bytes()
+            })
+            .collect();
+        let mut outlier = Vec::with_capacity(600_000);
+        let mut x = GOLDEN_RATIO_64;
+        for _ in 0..600_000 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            outlier.push(b'a' + ((x >> 56) as u8 % 26));
+        }
+        // Place the outlier at an index outside the first chunk so stratified sampling can miss it.
+        storage[2_017] = outlier;
+
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let rows = SliceRows::new(&refs, None).expect("rows");
+        let sample = collect_anchor_sample(&rows);
+        assert_ne!(
+            plan_block(&sample, &config, WholeDictionaryCandidate::Included),
+            BlockPlan::WholeDictionary,
+            "93%-distinct bimodal block with 600 KB outlier must reject WholeDictionary in Tier 0"
+        );
+        assert!(
+            deduplicate_whole_dictionary_rows(&rows).is_none(),
+            "post-dedup high-uniqueness guard must also reject 93%-distinct bimodal outlier block"
+        );
+    }
+
+    fn synthetic_twimg_urls(count: usize) -> Vec<Vec<u8>> {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-~.";
+        let exts = [
+            "_normal.jpeg",
+            "_bigger.png",
+            "_mini.jpg",
+            "_profile.webp",
+            "_400x400.JPG",
+        ];
+        let mut h = GOLDEN_RATIO_64;
+        let mut urls: Vec<Vec<u8>> = (0..count)
+            .map(|i| {
+                let id = 378_800_000_000_000_000u64 + (i as u64) * 97_531;
+                let slug: String = (0..24 + (i % 15))
+                    .map(|_| {
+                        h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        char::from(alphabet[(h >> 56) as usize % alphabet.len()])
+                    })
+                    .collect();
+                let ext = exts[i % exts.len()];
+                format!("https://pbs.twimg.com/profile_images/{id}/{slug}{ext}").into_bytes()
+            })
+            .collect();
+        urls.sort();
+        urls
+    }
+
+    #[test]
+    fn sorted_unique_dict_page_selects_delta16_for_variable_digit_urls() {
+        let config = CodecConfig::default();
+        // Sorted unique `pbs.twimg.com`-style URLs: after `const_prefix` strips
+        // `"https://pbs.twimg.com/profile_images/"`, adjacent sorted entries share ~10-12 leading
+        // variable digits (`~18-20%` of the ~60B body, below the top-level 25% / 16B cliffs)
+        // followed by variable-length mixed-alphabet filenames (so Tier 2 decides, not Radix).
+        let unique_urls = synthetic_twimg_urls(2_048);
+        let unique_refs: Vec<&[u8]> = unique_urls.iter().map(Vec::as_slice).collect();
+        let dict_sample = collect_anchor_sample(&SliceRows::new(&unique_refs, None).expect("rows"));
+        let framed_cfg = config.with_whole_dictionary(false);
+        let (sorted_plan, _) = plan_block_for_encode(
+            &dict_sample,
+            &framed_cfg,
+            WholeDictionaryCandidate::Excluded,
+            true,
+        );
+        assert!(matches!(
+            sorted_plan,
+            BlockPlan::Framed(FramedPlan::Delta16 { .. })
+        ));
+        let (top_level_plan, _) = plan_block_for_encode(
+            &dict_sample,
+            &framed_cfg,
+            WholeDictionaryCandidate::Excluded,
+            false,
+        );
+        assert!(matches!(
+            top_level_plan,
+            BlockPlan::Framed(FramedPlan::Direct { .. })
+        ));
+
+        let repeated: Vec<&[u8]> = (0..12_288usize)
+            .map(|i| {
+                if i % 3 == 0 {
+                    unique_refs[(i * 7) % 128]
+                } else {
+                    unique_refs[(i / 3) % unique_refs.len()]
+                }
+            })
+            .collect();
+        let buf = FrseCodec::default()
+            .encode(&repeated)
+            .expect("encode repeated twimg URLs");
+        let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("open");
+        assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
+        let crate::block::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } =
+            crate::block::layout::ValidatedLayout::parse(buf.as_bytes()).expect("parsed layout")
+        else {
+            panic!("expected WholeDictionary layout");
+        };
+        assert_eq!(dict_layout.header.anchor_mode, AnchorMode::Delta16);
+        let (mut data, mut offsets) = (Vec::new(), Vec::new());
+        page.decode().all(&mut data, &mut offsets);
+        for (i, &expected) in repeated.iter().enumerate() {
+            assert_eq!(
+                &data[offsets[i] as usize..offsets[i + 1] as usize],
+                expected
+            );
+        }
     }
 }

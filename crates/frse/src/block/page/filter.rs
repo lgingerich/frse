@@ -556,34 +556,6 @@ fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bo
     }
 }
 
-#[inline]
-fn slice_byte_mask(bytes: &[u8]) -> [u64; 4] {
-    let mut mask = [0u64; 4];
-    for &b in bytes {
-        mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
-    }
-    mask
-}
-
-#[inline]
-fn mask_covers_needle(mask: &[u64; 4], needle: &[u8], ignore_ascii_case: bool) -> bool {
-    if !ignore_ascii_case {
-        return needle
-            .iter()
-            .all(|&b| (mask[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0);
-    }
-    needle.iter().all(|&b| {
-        if b.is_ascii_alphabetic() {
-            let lo = b.to_ascii_lowercase();
-            let hi = b.to_ascii_uppercase();
-            ((mask[usize::from(lo >> 6)] & (1u64 << (lo & 63))) != 0)
-                || ((mask[usize::from(hi >> 6)] & (1u64 << (hi & 63))) != 0)
-        } else {
-            (mask[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0
-        }
-    })
-}
-
 type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
 
 /// Strip a known non-empty (or empty) leading `prefix` from `(lower, upper)` bounds.
@@ -2155,6 +2127,29 @@ fn filter_contains_framed(
     }
 }
 
+#[inline]
+fn symbol_table_covers_needle(
+    table: &SymbolTable,
+    cp: &[u8],
+    needle: &[u8],
+    ignore_ascii_case: bool,
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if cp.is_empty() {
+        if ignore_ascii_case {
+            table.might_contain_bytes_ignore_ascii_case(needle)
+        } else {
+            table.might_contain_bytes(needle)
+        }
+    } else {
+        let mut mask = *table.present_bytes();
+        mask.insert_slice(cp);
+        mask.covers(needle, ignore_ascii_case)
+    }
+}
+
 fn symbol_table_might_contain_bytes(
     symbol_table: &[u8],
     cp: &[u8],
@@ -2162,20 +2157,7 @@ fn symbol_table_might_contain_bytes(
     ignore_ascii_case: bool,
 ) -> bool {
     with_page_symbol_table(symbol_table, |table| {
-        if cp.is_empty() {
-            if ignore_ascii_case {
-                table.might_contain_bytes_ignore_ascii_case(needle)
-            } else {
-                table.might_contain_bytes(needle)
-            }
-        } else {
-            let mut mask = *table.present_bytes();
-            let cp_mask = slice_byte_mask(cp);
-            for (dst, src) in mask.iter_mut().zip(cp_mask) {
-                *dst |= src;
-            }
-            mask_covers_needle(&mask, needle, ignore_ascii_case)
-        }
+        symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
     })
 }
 
@@ -2209,21 +2191,7 @@ fn filter_contains_direct_symbol_nfa(
     let ci_full = (!is_exact && ignore_ascii_case).then(|| PreparedSubstring::<true>::new(needle));
 
     with_page_symbol_table(symbol_table_span.slice(page.bytes), |table| {
-        let bytes_ok = if cp.is_empty() {
-            if ignore_ascii_case {
-                table.might_contain_bytes_ignore_ascii_case(needle)
-            } else {
-                table.might_contain_bytes(needle)
-            }
-        } else {
-            let mut mask = *table.present_bytes();
-            let cp_mask = slice_byte_mask(cp);
-            for (dst, src) in mask.iter_mut().zip(cp_mask) {
-                *dst |= src;
-            }
-            mask_covers_needle(&mask, needle, ignore_ascii_case)
-        };
-        if !bytes_ok {
+        if !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case) {
             return;
         }
         with_query_scratch(
@@ -3003,7 +2971,7 @@ fn filter_framed_radix(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         scan_framed_radix_groups(
             page,
@@ -3137,7 +3105,7 @@ fn scan_rmp_radix_groups(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut id_buf = [0u32; PACKED_GROUP_SIZE];
@@ -3469,7 +3437,7 @@ fn filter_eq_direct_radix(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         with_query_scratch(
             |s| &s.packed_needle,
@@ -3558,7 +3526,7 @@ fn filter_contains_direct_radix(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         match ctx.meta {
             ParsedRadixMeta::Nibble16 { alphabet } => {

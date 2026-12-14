@@ -698,7 +698,7 @@ fn decode_direct_valid_radix_row(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         let g = row_id >> BITMAP_WORD_SHIFT;
         let lane = row_id & BITMAP_WORD_MASK;
@@ -840,7 +840,7 @@ fn decode_delta16_row_radix(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
         compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
@@ -1444,7 +1444,7 @@ fn decode_framed_radix_range(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         let out = RangeOut {
             output,
@@ -3007,7 +3007,7 @@ fn decode_indices_radix_layout(
                 meta: &parsed_meta,
                 exceptions: exc,
                 validity,
-                row_count: num_rows as usize,
+                row_count: num_rows,
             },
             lens,
             plens,

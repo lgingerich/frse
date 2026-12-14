@@ -25,8 +25,8 @@ pub(crate) use long_prefix::{
     MinedCandidates, estimate_sample_savings, mine_branch_intervals,
 };
 use long_prefix::{
-    LONG_PREFIX_NET_SAVINGS_MIN_BYTES, LONG_PREFIX_NET_SAVINGS_MIN_RATIO, SliceLongPrefixMatcher,
-    long_prefix_min_hits, strip_train_samples, validation_prune,
+    LONG_PREFIX_NET_SAVINGS_MIN_BYTES, LONG_PREFIX_NET_SAVINGS_MIN_RATIO, long_prefix_min_hits,
+    strip_train_samples, validation_prune,
 };
 use lpm_bpe::{LpmBpeStage, run_lpm_bpe_u12};
 use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
@@ -39,6 +39,7 @@ use super::{
     symbol_table_capacity,
 };
 use crate::config::CodecConfig;
+use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
@@ -626,12 +627,13 @@ fn prune_and_attach_long_prefixes<'a>(
     let keep = if !surviving.is_empty() && net_savings >= LONG_PREFIX_NET_SAVINGS_MIN_BYTES {
         let (eval_samples, eval_is_head, eval_scale, _) =
             split.eval_samples(u64_to_usize(schedule.projected_raw));
-        let lp_matcher = SliceLongPrefixMatcher::from_slices(&surviving);
+        let lp_matcher = PrefixHashMatcher::from_slices(&surviving);
         let table_bytes = bpe.candidate_table(slot).bytes.as_slice();
         let mut eval_tokens = 0usize;
         for (&row, &is_head) in eval_samples.iter().zip(eval_is_head) {
-            eval_tokens +=
-                count_row_tokens_with_lp(bpe, short2, table_bytes, row, is_head, &lp_matcher);
+            eval_tokens += count_row_tokens_with_lp(bpe, short2, table_bytes, row, is_head, |r| {
+                lp_matcher.match_slices(r, &surviving)
+            });
         }
         let lp_table_bytes =
             size_of::<u16>() + surviving.iter().map(|p| 1 + p.len()).sum::<usize>();
@@ -724,11 +726,11 @@ fn run_u8_stage<'a>(
     );
 
     let lp_matcher =
-        SliceLongPrefixMatcher::from_table(&bpe.u8_stash.lp_offsets, &bpe.u8_stash.lp_bytes);
+        PrefixHashMatcher::from_table(&bpe.u8_stash.lp_offsets, &bpe.u8_stash.lp_bytes);
     let mut u8_train_tokens = 0usize;
     for (&row, &is_head) in u8_train.iter().zip(u8_train_is_head) {
         u8_train_tokens +=
-            count_row_tokens_with_lp(bpe, short2, &bpe.u8_stash.bytes, row, is_head, &lp_matcher);
+            count_row_tokens_with_candidate(bpe, short2, &bpe.u8_stash, row, is_head, &lp_matcher);
     }
     (bpe.u8_stash.wire_len() as u64) + f64_to_usize((u8_train_tokens as f64) * train_scale) as u64
 }
@@ -882,15 +884,13 @@ fn evaluate_candidate(
     let mut eval_tokens = 0usize;
     match candidate.slot {
         TableSlot::U8Stash => {
-            let lp_matcher = SliceLongPrefixMatcher::from_table(
-                &bpe.u8_stash.lp_offsets,
-                &bpe.u8_stash.lp_bytes,
-            );
+            let lp_matcher =
+                PrefixHashMatcher::from_table(&bpe.u8_stash.lp_offsets, &bpe.u8_stash.lp_bytes);
             for (&row, &is_head) in eval_samples.iter().zip(eval_is_head) {
-                eval_tokens += count_row_tokens_with_lp(
+                eval_tokens += count_row_tokens_with_candidate(
                     bpe,
                     short2,
-                    &bpe.u8_stash.bytes,
+                    &bpe.u8_stash,
                     row,
                     is_head,
                     &lp_matcher,
@@ -899,18 +899,19 @@ fn evaluate_candidate(
         }
         TableSlot::Active => {
             if !eval_samples.is_empty() {
-                let lp_matcher = SliceLongPrefixMatcher::from_table(
-                    &bpe.active.lp_offsets,
-                    &bpe.active.lp_bytes,
-                );
+                let lp_matcher =
+                    PrefixHashMatcher::from_table(&bpe.active.lp_offsets, &bpe.active.lp_bytes);
                 // Record greedy hit counts during evaluation for free so `build_final_table`
                 // packs hot greedy phrases into the first cache lines of `table16`/`lens_pad`.
                 bpe.active.usage.fill(0);
                 for (&row, &is_head) in eval_samples.iter().zip(eval_is_head) {
                     let body = if is_head
                         && !lp_matcher.is_empty()
-                        && let Some((plen, _)) = lp_matcher.match_row(row)
-                    {
+                        && let Some((plen, _)) = lp_matcher.match_table(
+                            row,
+                            &bpe.active.lp_offsets,
+                            &bpe.active.lp_bytes,
+                        ) {
                         eval_tokens += 1;
                         &row[plen..]
                     } else {
@@ -949,12 +950,9 @@ fn count_row_tokens_with_lp(
     table_bytes: &[u8],
     source: &[u8],
     is_head: bool,
-    lp_matcher: &SliceLongPrefixMatcher<'_>,
+    match_lp: impl FnOnce(&[u8]) -> Option<(usize, usize)>,
 ) -> usize {
-    if is_head
-        && !lp_matcher.is_empty()
-        && let Some((plen, _)) = lp_matcher.match_row(source)
-    {
+    if is_head && let Some((plen, _)) = match_lp(source) {
         return 1 + count_tokens_with(
             &bpe.index,
             short2,
@@ -964,6 +962,24 @@ fn count_row_tokens_with_lp(
         );
     }
     count_tokens_with(&bpe.index, short2, source, table_bytes, &bpe.loaded_single)
+}
+
+#[inline(always)]
+fn count_row_tokens_with_candidate(
+    bpe: &BpeWorkspace,
+    short2: &Short2Scratch,
+    candidate: &CandidateTable,
+    source: &[u8],
+    is_head: bool,
+    lp_matcher: &PrefixHashMatcher,
+) -> usize {
+    count_row_tokens_with_lp(bpe, short2, &candidate.bytes, source, is_head, |r| {
+        if lp_matcher.is_empty() {
+            None
+        } else {
+            lp_matcher.match_table(r, &candidate.lp_offsets, &candidate.lp_bytes)
+        }
+    })
 }
 
 /// Count greedy longest-match tokens for `source` directly against `index` and `short2`.
@@ -1090,10 +1106,10 @@ fn build_interleaved_token_offsets(
 fn build_validation_token_offsets(
     bpe: &BpeWorkspace,
     short2: &Short2Scratch,
-    table_bytes: &[u8],
+    candidate: &CandidateTable,
     val_rows: &[&[u8]],
     val_is_head: &[bool],
-    lp_matcher: &SliceLongPrefixMatcher<'_>,
+    lp_matcher: &PrefixHashMatcher,
     total_slots: usize,
     nonempty_slots: usize,
 ) -> (Vec<u32>, usize) {
@@ -1104,7 +1120,7 @@ fn build_validation_token_offsets(
         for (&row, &is_head) in val_rows.iter().zip(val_is_head) {
             token_offsets.push(narrow(total_tokens));
             total_tokens +=
-                count_row_tokens_with_lp(bpe, short2, table_bytes, row, is_head, lp_matcher);
+                count_row_tokens_with_candidate(bpe, short2, candidate, row, is_head, lp_matcher);
         }
         token_offsets.push(narrow(total_tokens));
         return (token_offsets, total_tokens);
@@ -1112,7 +1128,8 @@ fn build_validation_token_offsets(
     let mut row_tokens = Vec::with_capacity(val_rows.len());
     let mut total_tokens = 0usize;
     for (&row, &is_head) in val_rows.iter().zip(val_is_head) {
-        let toks = count_row_tokens_with_lp(bpe, short2, table_bytes, row, is_head, lp_matcher);
+        let toks =
+            count_row_tokens_with_candidate(bpe, short2, candidate, row, is_head, lp_matcher);
         total_tokens += toks;
         row_tokens.push(narrow(toks));
     }
@@ -1139,8 +1156,7 @@ fn measure_probe_residuals<'a, R: RowSource<'a>>(
         return (Vec::new(), 0u64);
     }
     let candidate = bpe.candidate_table(winner.slot);
-    let table_bytes = &candidate.bytes;
-    let lp_matcher = SliceLongPrefixMatcher::from_table(&candidate.lp_offsets, &candidate.lp_bytes);
+    let lp_matcher = PrefixHashMatcher::from_table(&candidate.lp_offsets, &candidate.lp_bytes);
     let width = winner.width;
     let scanned_nonempty = u64_to_usize(scan.rows_valid_nonempty);
     let (total_slots, nonempty_slots) = active_slot_counts.unwrap_or((row_count, scanned_nonempty));
@@ -1156,7 +1172,7 @@ fn measure_probe_residuals<'a, R: RowSource<'a>>(
         let (token_offsets, val_tokens) = build_validation_token_offsets(
             bpe,
             short2,
-            table_bytes,
+            candidate,
             val_rows,
             val_is_head,
             &lp_matcher,
@@ -1172,7 +1188,7 @@ fn measure_probe_residuals<'a, R: RowSource<'a>>(
     measure_probe_in_sample(
         bpe,
         short2,
-        table_bytes,
+        candidate,
         rows,
         &lp_matcher,
         width,
@@ -1189,9 +1205,9 @@ fn measure_probe_residuals<'a, R: RowSource<'a>>(
 fn measure_probe_in_sample<'a, R: RowSource<'a>>(
     bpe: &BpeWorkspace,
     short2: &Short2Scratch,
-    table_bytes: &[u8],
+    candidate: &CandidateTable,
     rows: &R,
-    lp_matcher: &SliceLongPrefixMatcher<'_>,
+    lp_matcher: &PrefixHashMatcher,
     width: SymbolWidth,
     scanned_nonempty: usize,
     total_slots: usize,
@@ -1205,10 +1221,10 @@ fn measure_probe_in_sample<'a, R: RowSource<'a>>(
             if let Some(row) = rows.row_opt(idx)
                 && !row.is_empty()
             {
-                let toks = count_row_tokens_with_lp(
+                let toks = count_row_tokens_with_candidate(
                     bpe,
                     short2,
-                    table_bytes,
+                    candidate,
                     row,
                     rows.row_is_head(idx),
                     lp_matcher,
@@ -1226,10 +1242,10 @@ fn measure_probe_in_sample<'a, R: RowSource<'a>>(
     for idx in 0..row_count {
         token_offsets.push(narrow(total_tokens));
         if let Some(row) = rows.row_opt(idx) {
-            total_tokens += count_row_tokens_with_lp(
+            total_tokens += count_row_tokens_with_candidate(
                 bpe,
                 short2,
-                table_bytes,
+                candidate,
                 row,
                 rows.row_is_head(idx),
                 lp_matcher,

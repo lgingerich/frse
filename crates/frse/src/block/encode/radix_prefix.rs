@@ -19,7 +19,7 @@ use super::inspect::{AnchorSample, CHUNK_ROWS, scale_bytes};
 use super::residual::{
     DeferredRadix, EmittedResidual, FastResidual, RadixWireCount, count_radix4_wire,
     count_radix64_wire, deferred_radix_beats_ceiling, emit_or_defer_radix4_into,
-    try_emit_deferred_radix_into, try_emit_radix64_into,
+    emit_or_defer_radix64_into, try_emit_deferred_radix_into,
 };
 use crate::block::ResidualMode;
 use crate::block::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
@@ -30,7 +30,7 @@ use crate::codecs::radix::{PFOR_ROWS_DIVISOR, RadixSample, discover_radix64_samp
 use crate::codecs::symbol::{BranchInterval, mine_branch_intervals};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::errors::FrseError;
-use crate::util::bytes::lcp_len;
+use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
 use crate::util::{narrow, u64_to_usize};
@@ -55,11 +55,6 @@ const OUTLIER_RADIX_MAJORITY_PERCENT_MIN: usize = 75;
 const OUTLIER_PREFIX_MAX: usize = 32;
 /// Maximum sampled 64-row chunks evaluated during `RadixMultiPrefix` sizing (`<= 512` rows).
 const ESTIMATE_RMP_CHUNKS_MAX: usize = 8;
-
-#[inline(always)]
-const fn mix_head4(head4: u32) -> u32 {
-    head4.wrapping_mul(0x9E37_79B1) >> 16
-}
 
 /// Full-block prefix assignment ready for `FLAG_RADIX_MULTI_PREFIX` emission.
 pub(in crate::block) struct MultiPrefixAssignment<'a> {
@@ -161,7 +156,7 @@ struct RmpSampleTails<'a> {
 fn match_rmp_chunk<'a>(
     chunk: &[(bool, &'a [u8])],
     kept: &[&[u8]],
-    matcher: &MultiPrefixMatcher<'_>,
+    matcher: &PrefixHashMatcher,
     out: &mut RmpSampleTails<'a>,
 ) {
     let mut chunk_ids = [0u32; CHUNK_ROWS];
@@ -177,12 +172,12 @@ fn match_rmp_chunk<'a>(
             0u32
         } else {
             out.sample_raw_bytes += row.len() as u64;
-            match matcher.match_row(row) {
-                Some(matched_id) => {
-                    let tail = &row[kept[matched_id as usize - 1].len()..];
+            match matcher.match_slices(row, kept) {
+                Some((plen, pi)) => {
+                    let tail = &row[plen..];
                     out.sample_tail_bytes += tail.len() as u64;
                     out.tail_rows.push(tail);
-                    matched_id
+                    narrow::<u32, _>(pi + 1)
                 }
                 None => {
                     out.used_empty = true;
@@ -223,7 +218,7 @@ fn match_rmp_chunk<'a>(
 fn collect_rmp_sample_tails<'a>(
     sample: &AnchorSample<'a>,
     kept: &[&[u8]],
-    matcher: &MultiPrefixMatcher<'_>,
+    matcher: &PrefixHashMatcher,
 ) -> RmpSampleTails<'a> {
     let total_sampled_chunks = sample.sample_slots.len().div_ceil(CHUNK_ROWS);
     let chunk_stride = (total_sampled_chunks / ESTIMATE_RMP_CHUNKS_MAX).max(1);
@@ -309,7 +304,7 @@ pub(super) fn estimate_radix_multi_prefix_sample_with_kept<'a>(
         return None;
     }
     let kept = discover_candidate_prefixes(sample)?;
-    let matcher = MultiPrefixMatcher::new(&kept);
+    let matcher = PrefixHashMatcher::from_slices(&kept);
     let tails = collect_rmp_sample_tails(sample, &kept, &matcher);
 
     let prefix_count = kept.len() + usize::from(tails.used_empty);
@@ -401,7 +396,7 @@ pub(in crate::block) fn try_emit_radix_multi_prefix_with_kept<'a, R: RowSource<'
             extra_meta_bytes,
             builder,
         )? {
-            Some(fast)
+            fast
         } else {
             emit_or_defer_radix64_into(
                 &tail_rows,
@@ -412,9 +407,6 @@ pub(in crate::block) fn try_emit_radix_multi_prefix_with_kept<'a, R: RowSource<'
                 builder,
             )?
         }
-    };
-    let Some(fast) = fast else {
-        return Ok(RadixMultiPrefixResult::None);
     };
     finish_radix_multi_prefix(fast, assignment, builder)
 }
@@ -457,34 +449,6 @@ fn finish_radix_multi_prefix<'a>(
         }
         FastResidual::Deferred(None) => Ok(RadixMultiPrefixResult::None),
     }
-}
-
-fn emit_or_defer_radix64_into<'a, R: RowSource<'a>>(
-    tail_rows: &R,
-    tail_sample: &RadixSample<'_>,
-    total_tail_bytes: usize,
-    ceiling_bytes: usize,
-    extra_meta_bytes: usize,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<FastResidual>, FrseError> {
-    let Some(candidate) = discover_radix64_sample(tail_sample) else {
-        return Ok(None);
-    };
-    if !candidate.high_entropy {
-        return Ok(Some(FastResidual::Deferred(Some(DeferredRadix::Radix64 {
-            candidate,
-            extra_meta_bytes: narrow(extra_meta_bytes),
-        }))));
-    }
-    Ok(try_emit_radix64_into(
-        tail_rows,
-        total_tail_bytes,
-        ceiling_bytes,
-        extra_meta_bytes,
-        candidate,
-        builder,
-    )?
-    .map(FastResidual::Emitted))
 }
 
 /// Compete a deferred low-entropy `RadixMultiPrefix` candidate against an already-emitted
@@ -604,13 +568,13 @@ fn score_candidate_prefixes<'a>(
     kept: &[&'a [u8]],
     valid_count: usize,
 ) -> Option<u64> {
-    let matcher = MultiPrefixMatcher::new(kept);
+    let matcher = PrefixHashMatcher::from_slices(kept);
     let mut stripped: Vec<&'a [u8]> = Vec::with_capacity(strided.len());
     let mut total_tail = 0usize;
     let mut used_empty = false;
     for &row in strided {
-        let tail = match matcher.match_row(row) {
-            Some(id) => &row[kept[id as usize - 1].len()..],
+        let tail = match matcher.match_slices(row, kept) {
+            Some((plen, _)) => &row[plen..],
             None => {
                 used_empty = true;
                 row
@@ -1004,128 +968,15 @@ fn discover_candidate_prefixes<'a>(sample: &AnchorSample<'a>) -> Option<Vec<&'a 
 }
 
 // ================================================================================================
-// Zero-SipHash Distinguishing-Offset Longest-Prefix Matcher + Full-Block Assignment
+// Full-Block Multi-Prefix Assignment
 // ================================================================================================
-
-/// Fast zero-SipHash longest-prefix matcher for `<= 128` kept non-empty prefixes (1-based IDs
-/// `1..=kept.len()`, leaving ID `0` for empty/unmatched rows).
-struct MultiPrefixMatcher<'a> {
-    long_prefixes: Vec<(&'a [u8], u32)>,
-    long_head4: Vec<u32>,
-    buckets: Vec<u16>,
-    next: Vec<u16>,
-    mask: u32,
-    disc_off: u32,
-    /// Rare `1..=3 B` Case-B outlier prefixes sorted descending by length.
-    short_prefixes: Vec<(&'a [u8], u32)>,
-}
-
-impl<'a> MultiPrefixMatcher<'a> {
-    fn new(kept: &[&'a [u8]]) -> Self {
-        let mut long_prefixes: Vec<(&'a [u8], u32)> = Vec::new();
-        let mut short_prefixes: Vec<(&'a [u8], u32)> = Vec::new();
-        for (i, &p) in kept.iter().enumerate() {
-            let id: u32 = narrow(i + 1);
-            if p.len() >= 4 {
-                long_prefixes.push((p, id));
-            } else {
-                short_prefixes.push((p, id));
-            }
-        }
-        short_prefixes.sort_unstable_by_key(|&(p, _)| Reverse(p.len()));
-        if long_prefixes.is_empty() {
-            return Self {
-                long_prefixes,
-                long_head4: Vec::new(),
-                buckets: Vec::new(),
-                next: Vec::new(),
-                mask: 0,
-                disc_off: 0,
-                short_prefixes,
-            };
-        }
-        // Hash 4 bytes starting at the global LCP of all `>= 4 B` prefixes when it fits within
-        // every prefix, separating shared-scheme hosts (e.g. `"https://"`) into distinct buckets
-        // while keeping nested prefixes in the exact same bucket (ordered longest-first).
-        let min_len = long_prefixes
-            .iter()
-            .map(|&(p, _)| p.len())
-            .min()
-            .expect("non-empty long_prefixes");
-        let mut common = long_prefixes[0].0.len();
-        for &(p, _) in &long_prefixes[1..] {
-            common = common.min(lcp_len(long_prefixes[0].0, p));
-            if common == 0 {
-                break;
-            }
-        }
-        let disc_off = if common + 4 <= min_len { common } else { 0 };
-        let count = long_prefixes.len();
-        let num_buckets = (count * 4).next_power_of_two().max(64);
-        let mask: u32 = narrow(num_buckets - 1);
-        let mut buckets = vec![u16::MAX; num_buckets];
-        let mut next = vec![u16::MAX; count];
-        let mut long_head4 = Vec::with_capacity(count);
-        for &(p, _) in &long_prefixes {
-            let chunk = *p[disc_off..]
-                .first_chunk::<4>()
-                .expect("disc_off + 4 <= min_len");
-            long_head4.push(u32::from_le_bytes(chunk));
-        }
-        // Insert shortest first so prepending puts longest prefixes at bucket heads.
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_unstable_by_key(|&pi| long_prefixes[pi].0.len());
-        for pi in order {
-            let slot = (mix_head4(long_head4[pi]) & mask) as usize;
-            next[pi] = buckets[slot];
-            buckets[slot] = narrow(pi);
-        }
-        Self {
-            long_prefixes,
-            long_head4,
-            buckets,
-            next,
-            mask,
-            disc_off: narrow(disc_off),
-            short_prefixes,
-        }
-    }
-
-    #[inline(always)]
-    fn match_row(&self, row: &[u8]) -> Option<u32> {
-        let off = self.disc_off as usize;
-        if !self.buckets.is_empty()
-            && let Some(chunk) = row.get(off..).and_then(|s| s.first_chunk::<4>())
-        {
-            let h4 = u32::from_le_bytes(*chunk);
-            let slot = (mix_head4(h4) & self.mask) as usize;
-            let mut idx = self.buckets[slot];
-            while idx != u16::MAX {
-                let pi = usize::from(idx);
-                if self.long_head4[pi] == h4 {
-                    let (p, id) = self.long_prefixes[pi];
-                    if row.len() >= p.len() && row[..p.len()] == *p {
-                        return Some(id);
-                    }
-                }
-                idx = self.next[pi];
-            }
-        }
-        for &(p, id) in &self.short_prefixes {
-            if row.len() >= p.len() && row[..p.len()] == *p {
-                return Some(id);
-            }
-        }
-        None
-    }
-}
 
 fn assign_multi_prefixes<'a, R: RowSource<'a>>(
     rows: &R,
     kept: &[&'a [u8]],
 ) -> Option<MultiPrefixAssignment<'a>> {
     let row_count = rows.len();
-    let matcher = MultiPrefixMatcher::new(kept);
+    let matcher = PrefixHashMatcher::from_slices(kept);
     let mut ids = Vec::with_capacity(row_count);
     let mut used_empty = false;
     let mut total_tail_bytes = 0u64;
@@ -1141,10 +992,9 @@ fn assign_multi_prefixes<'a, R: RowSource<'a>>(
             used_empty = true;
             continue;
         }
-        match matcher.match_row(row) {
-            Some(id) => {
-                let plen = kept[id as usize - 1].len();
-                ids.push(id);
+        match matcher.match_slices(row, kept) {
+            Some((plen, pi)) => {
+                ids.push(narrow::<u32, _>(pi + 1));
                 total_tail_bytes += (row.len() - plen) as u64;
             }
             None => {

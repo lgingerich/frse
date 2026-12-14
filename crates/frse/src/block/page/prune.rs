@@ -12,7 +12,7 @@ use crate::block::like::LikePattern;
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::symbol::SymbolTable;
 use crate::util::bitmap::is_valid_bit;
-use crate::util::bytes::next_prefix_upper_bound;
+use crate::util::bytes::{ByteMask, next_prefix_upper_bound};
 
 /// Strictly `O(1)` / `O(log D)` non-materializing pruning view returned by [`FrsePage::prune`].
 ///
@@ -357,7 +357,7 @@ impl<'a> PagePruner<'a> {
         if let Some(rmp_span) = framed.radix_multi_prefix() {
             return self.rmp_might_contain_substring(framed, rmp_span, needle);
         }
-        let cp_mask = byte_mask_of_slice(cp);
+        let cp_mask = ByteMask::from_slice(cp);
         match framed.residuals {
             ResidualLayout::Empty => false,
             ResidualLayout::Radix {
@@ -379,7 +379,7 @@ impl<'a> PagePruner<'a> {
                         let sym_mask = table.present_bytes();
                         needle
                             .iter()
-                            .all(|&b| mask_has_byte(&cp_mask, b) || mask_has_byte(sym_mask, b))
+                            .all(|&b| cp_mask.contains(b) || sym_mask.contains(b))
                     }
                 })
             }
@@ -414,7 +414,7 @@ impl<'a> PagePruner<'a> {
         let prefix_mask = rmp.byte_mask();
         needle
             .iter()
-            .all(|&b| mask_has_byte(&prefix_mask, b) || clean_radix_has_byte(&parsed, b))
+            .all(|&b| prefix_mask.contains(b) || clean_radix_has_byte(&parsed, b))
     }
 
     /// Zero-false-negative SQL `LIKE` pattern pruning.
@@ -438,20 +438,6 @@ fn is_empty_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
         | (Bound::Excluded(lo), Bound::Excluded(hi)) => lo >= hi,
         _ => false,
     }
-}
-
-#[inline]
-fn byte_mask_of_slice(bytes: &[u8]) -> [u64; 4] {
-    let mut mask = [0u64; 4];
-    for &b in bytes {
-        mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
-    }
-    mask
-}
-
-#[inline(always)]
-fn mask_has_byte(mask: &[u64; 4], b: u8) -> bool {
-    (mask[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0
 }
 
 #[inline]
@@ -593,20 +579,25 @@ fn compute_min_max_whole_dict(
         return None;
     }
     let dict_page = page.dict_page(dict_span, dict_layout);
-    let (min_id, max_id) = if !header.has_nulls() {
-        (0, dict_count - 1)
-    } else {
-        let ids_view =
-            MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, dict_count)
-                .ok()?;
-        let validity = page.validity_bitmap();
-        let mut min_id = u32::MAX;
-        let mut max_id = 0u32;
-        let mut found = false;
-        let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-        for g in 0..ids_view.group_count() {
-            let base = g * MINI_BLOCK_ROWS;
-            let glen = ids_view.unpack_group(g, &mut id_buf);
+    let ids_view =
+        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, dict_count)
+            .expect("validated WholeDictionary DICT_IDS section");
+    let has_nulls = header.has_nulls();
+    let validity = page.validity_bitmap();
+    let mut min_id = u32::MAX;
+    let mut max_id = 0u32;
+    let mut found = false;
+    let mut id_buf = [0u32; MINI_BLOCK_ROWS];
+    for g in 0..ids_view.group_count() {
+        let base = g * MINI_BLOCK_ROWS;
+        let glen = ids_view.unpack_group(g, &mut id_buf);
+        if !has_nulls {
+            for &id in &id_buf[..glen] {
+                min_id = min_id.min(id);
+                max_id = max_id.max(id);
+            }
+            found |= glen > 0;
+        } else {
             for (lane, &id) in id_buf[..glen].iter().enumerate() {
                 if is_valid_bit(validity, base + lane) {
                     min_id = min_id.min(id);
@@ -615,22 +606,30 @@ fn compute_min_max_whole_dict(
                 }
             }
         }
-        if !found {
-            return None;
+        if found && min_id == 0 && max_id == dict_count - 1 {
+            break;
         }
-        (min_id, max_id)
-    };
+    }
+    if !found {
+        return None;
+    }
     let mut min_val = Vec::new();
     let mut max_val = Vec::new();
-    dict_page.decode().row(min_id, &mut min_val).ok()?;
-    dict_page.decode().row(max_id, &mut max_val).ok()?;
+    dict_page
+        .decode()
+        .row(min_id, &mut min_val)
+        .expect("validated WholeDictionary min_id is in bounds");
+    dict_page
+        .decode()
+        .row(max_id, &mut max_val)
+        .expect("validated WholeDictionary max_id is in bounds");
     Some((min_val, max_val))
 }
 
 fn radix_might_contain_substring(
     parsed: &ParsedRadixMeta,
     cp: &[u8],
-    cp_mask: &[u64; 4],
+    cp_mask: &ByteMask,
     is_delta16: bool,
     needle: &[u8],
 ) -> bool {
@@ -652,7 +651,7 @@ fn radix_might_contain_substring(
         }
         return needle
             .iter()
-            .all(|&b| mask_has_byte(cp_mask, b) || clean_radix_has_byte(parsed, b));
+            .all(|&b| cp_mask.contains(b) || clean_radix_has_byte(parsed, b));
     }
     match parsed {
         ParsedRadixMeta::Nibble16 { alphabet } => alphabet.covers(needle),

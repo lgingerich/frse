@@ -340,7 +340,7 @@ fn eq_direct_radix_residual(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         let g = row_idx >> BITMAP_WORD_SHIFT;
         let lane = row_idx & BITMAP_WORD_MASK;
@@ -546,7 +546,7 @@ fn eq_delta16_radix(
             meta: &parsed_meta,
             exceptions: exc,
             validity: page.page_validity(),
-            row_count: num_rows as usize,
+            row_count: num_rows,
         };
         let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
         compute_radix_group_spans(ctx, g, &res_lens, &mut spans);

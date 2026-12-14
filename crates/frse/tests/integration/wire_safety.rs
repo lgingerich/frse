@@ -755,3 +755,206 @@ fn ext_all_ascii_roundtrip_and_corrupt_wire_rejection() {
         );
     }
 }
+
+fn build_frse_v1_page(
+    flags: u16,
+    num_rows: u32,
+    total_raw_bytes: u32,
+    sections: &[(u8, &[u8])],
+) -> Vec<u8> {
+    let mut section_mask = 0u8;
+    for &(slot, data) in sections {
+        assert!(!data.is_empty(), "present sections must be non-empty");
+        section_mask |= 1u8 << slot;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"FRSE");
+    out.push(1u8);
+    out.push(section_mask);
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&num_rows.to_le_bytes());
+    out.extend_from_slice(&total_raw_bytes.to_le_bytes());
+    for &(_, data) in sections {
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+    }
+    for &(_, data) in sections {
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+fn indexed_packed_const(value: u32) -> [u8; 5] {
+    let b = value.to_le_bytes();
+    [0u8, b[0], b[1], b[2], b[3]]
+}
+
+#[test]
+fn rejects_delta16_symbol_with_long_prefixes() {
+    let opts = DecodeOptions::default();
+    let long_prefix = b"abcdefghijk012345";
+    assert_eq!(long_prefix.len(), 17);
+
+    // Valid U8 SymbolTable with 1 body phrase (`b"a"`) and 1 LongPrefix (`long_prefix`).
+    let mut sym_table = Vec::new();
+    sym_table.extend_from_slice(&1u16.to_le_bytes()); // body_count = 1
+    sym_table.push(0x80u8); // U8 | HAS_LONG_PREFIXES_FLAG
+    sym_table.extend_from_slice(&1u16.to_le_bytes()); // prefix_count = 1
+    sym_table.push(0u8); // len - 17 = 0 -> 17 B
+    sym_table.extend_from_slice(long_prefix);
+    sym_table.push(1u8); // max_len = 1
+    sym_table.push(1u8); // body phrase lens = [1]
+    sym_table.push(b'a'); // body phrase bytes
+
+    let row_lens = indexed_packed_const(17);
+    let aux_plens = indexed_packed_const(0);
+    let mut residuals = Vec::new();
+    residuals.extend_from_slice(&1u32.to_le_bytes()); // stream_len = 1
+    residuals.push(1u8); // token 0 = LongPrefix code (body_count + 0 = 1)
+    residuals.extend_from_slice(&indexed_packed_const(1)); // tok_counts = [1]
+
+    // Baseline Direct + Symbol + LongPrefix is valid and decodes cleanly.
+    let direct_flags = (2u16 << 2) | FLAG_ALL_ASCII;
+    let valid_direct = build_frse_v1_page(
+        direct_flags,
+        1,
+        17,
+        &[(1, &sym_table), (4, &row_lens), (7, &residuals)],
+    );
+    let page = FrsePage::open(&valid_direct, &opts).expect("Direct+LongPrefix must be valid");
+    let mut row = Vec::new();
+    page.decode().row(0, &mut row).unwrap();
+    assert_eq!(row.as_slice(), long_prefix);
+
+    // Same payload with FLAG_PREFIX_DELTA16 + [5] AUX must be rejected.
+    let delta16_flags = FLAG_PREFIX_DELTA16 | (2u16 << 2) | FLAG_ALL_ASCII;
+    let invalid_delta16 = build_frse_v1_page(
+        delta16_flags,
+        1,
+        17,
+        &[
+            (1, &sym_table),
+            (4, &row_lens),
+            (5, &aux_plens),
+            (7, &residuals),
+        ],
+    );
+    assert!(
+        matches!(
+            FrsePage::open(&invalid_delta16, &opts),
+            Err(FrseError::CorruptBlock { .. })
+        ),
+        "Delta16 + Symbol with HAS_LONG_PREFIXES_FLAG must be rejected"
+    );
+}
+
+#[test]
+fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
+    let opts = DecodeOptions::default();
+    let flag_has_const_prefix: u16 = 1 << 10;
+    let flags = (2u16 << 2) | flag_has_const_prefix | FLAG_ALL_ASCII;
+    let cp = b"abc";
+    let row_lens = indexed_packed_const(3);
+    let mut residuals = Vec::new();
+    residuals.extend_from_slice(&0u32.to_le_bytes()); // stream_len = 0
+    residuals.extend_from_slice(&indexed_packed_const(0)); // tok_counts = [0]
+
+    // Baseline with body_count == 1 is accepted and decodes `"abc"`.
+    let valid_sym_table = [1u8, 0, 0, 1, 1, b'a'];
+    let valid = build_frse_v1_page(
+        flags,
+        1,
+        3,
+        &[
+            (1, &valid_sym_table),
+            (3, cp),
+            (4, &row_lens),
+            (7, &residuals),
+        ],
+    );
+    let page = FrsePage::open(&valid, &opts).expect("non-empty symbol dict must open");
+    let mut row = Vec::new();
+    page.decode().row(0, &mut row).unwrap();
+    assert_eq!(row.as_slice(), b"abc");
+
+    // Same page with body_count == 0 must be rejected even though total_tokens == 0.
+    let empty_sym_table = [0u8, 0];
+    let invalid = build_frse_v1_page(
+        flags,
+        1,
+        3,
+        &[
+            (1, &empty_sym_table),
+            (3, cp),
+            (4, &row_lens),
+            (7, &residuals),
+        ],
+    );
+    assert!(
+        matches!(
+            FrsePage::open(&invalid, &opts),
+            Err(FrseError::CorruptBlock { .. })
+        ),
+        "Symbol block with body_count == 0 must be rejected even when total_tokens == 0"
+    );
+}
+
+#[test]
+fn whole_dictionary_compute_min_max_ignores_unreferenced_dict_extremes() {
+    let opts = DecodeOptions::default();
+    let flag_is_whole_dict: u16 = 1 << 0;
+    let flag_has_nulls: u16 = 1 << 5;
+
+    // 1. Non-null WholeDictionary whose sorted dict_page has 4 entries ["aaa", "bbb", "ccc", "ddd"]
+    //    but DICT_IDS only references IDs 1 ("bbb") and 2 ("ccc").
+    let dict_row_lens = indexed_packed_const(3);
+    let dict_page = build_frse_v1_page(
+        (1u16 << 2) | FLAG_SORTED_UNIQUE | FLAG_ALL_ASCII,
+        4,
+        12,
+        &[(4, &dict_row_lens), (7, b"aaabbbcccddd")],
+    );
+    let mut dict_ids = Vec::new();
+    dict_ids.extend_from_slice(&[2u8, 0, 0, 0]); // bit_width = 2
+    dict_ids.extend_from_slice(&u32::MAX.to_le_bytes()); // PACKED_GROUP
+    dict_ids.extend_from_slice(&0u32.to_le_bytes()); // packed offset = 0
+    dict_ids.push(1 | (2 << 2) | (1 << 4) | (2 << 6)); // [1, 2, 1, 2]
+    let wire_non_null = build_frse_v1_page(
+        flag_is_whole_dict | FLAG_ALL_ASCII,
+        4,
+        12,
+        &[(1, &dict_page), (2, &dict_ids)],
+    );
+    let page = FrsePage::open(&wire_non_null, &opts).expect("valid WholeDictionary wire");
+    assert_eq!(
+        page.compute_min_max(),
+        Some((b"bbb".to_vec(), b"ccc".to_vec())),
+        "compute_min_max must ignore unreferenced dict entries 0 and dict_count - 1"
+    );
+
+    // 2. Nullable WholeDictionary where dict_page is ["", "aaa", "bbb", "ccc"] (ID 0 is NULL-only,
+    //    ID 3 is unreferenced, valid rows reference only IDs 1 and 2).
+    let mut nullable_dict =
+        FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+            .encode(&[b"".as_slice(), b"aaa", b"bbb", b"ccc"])
+            .unwrap()
+            .into_inner();
+    set_flag(&mut nullable_dict, FLAG_SORTED_UNIQUE);
+    let mut nullable_ids = Vec::new();
+    nullable_ids.extend_from_slice(&[2u8, 0, 0, 0]); // bit_width = 2
+    nullable_ids.extend_from_slice(&u32::MAX.to_le_bytes()); // PACKED_GROUP
+    nullable_ids.extend_from_slice(&0u32.to_le_bytes());
+    nullable_ids.push((1 << 2) | (2 << 4) | (1 << 6)); // [0 (NULL), 1, 2, 1]
+    let validity = [0b1110u8]; // row 0 is NULL, rows 1..=3 valid
+    let wire_nullable = build_frse_v1_page(
+        flag_is_whole_dict | flag_has_nulls | FLAG_ALL_ASCII,
+        4,
+        9,
+        &[(0, &validity), (1, &nullable_dict), (2, &nullable_ids)],
+    );
+    let nullable_page =
+        FrsePage::open(&wire_nullable, &opts).expect("valid nullable WholeDictionary wire");
+    assert_eq!(
+        nullable_page.compute_min_max(),
+        Some((b"aaa".to_vec(), b"bbb".to_vec())),
+    );
+}

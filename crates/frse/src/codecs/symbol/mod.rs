@@ -71,6 +71,7 @@ pub(crate) use train::{
 };
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
+use crate::util::bytes::ByteMask;
 use crate::util::u64_to_usize;
 
 /// Masks for matching `0..=8` leading bytes of a little-endian `u64` in 1 cycle.
@@ -210,7 +211,7 @@ pub(crate) struct SymbolTable {
     len_max: u8,
     /// Lazily computed 256-bit presence bitmask of every byte occurring in at least one active
     /// body or `LongPrefix` phrase.
-    present_bytes: OnceLock<[u64; 4]>,
+    present_bytes: OnceLock<ByteMask>,
 }
 
 impl Clone for SymbolTable {
@@ -522,13 +523,6 @@ impl SymbolTable {
             && self.prefix_bytes.is_ascii()
     }
 
-    /// Alias for [`Self::is_ascii`]: true iff every byte in every active phrase is ASCII.
-    #[inline]
-    #[must_use]
-    pub(crate) fn all_phrases_ascii(&self) -> bool {
-        self.is_ascii()
-    }
-
     /// Build a 4096-bit stack bitset where bit `code` is `1` iff active symbol `code` (body or
     /// `LongPrefix`) contains any non-ASCII byte (`> 0x7F`).
     #[must_use]
@@ -553,7 +547,7 @@ impl SymbolTable {
     /// phrase (body or `LongPrefix`) of this dictionary.
     #[inline]
     #[must_use]
-    pub(crate) fn present_bytes(&self) -> &[u64; 4] {
+    pub(crate) fn present_bytes(&self) -> &ByteMask {
         self.present_bytes.get_or_init(|| {
             compute_present_bytes(
                 &self.table16,
@@ -575,13 +569,7 @@ impl SymbolTable {
     #[inline]
     #[must_use]
     pub(crate) fn might_contain_bytes(&self, needle: &[u8]) -> bool {
-        if needle.is_empty() {
-            return true;
-        }
-        let present = self.present_bytes();
-        needle
-            .iter()
-            .all(|&byte| (present[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0)
+        needle.is_empty() || self.present_bytes().covers(needle, false)
     }
 
     /// True iff every byte in `needle` has a case-equivalent byte (either ASCII case for ASCII
@@ -589,20 +577,7 @@ impl SymbolTable {
     #[inline]
     #[must_use]
     pub(crate) fn might_contain_bytes_ignore_ascii_case(&self, needle: &[u8]) -> bool {
-        if needle.is_empty() {
-            return true;
-        }
-        let present = self.present_bytes();
-        needle.iter().all(|&byte| {
-            if byte.is_ascii_alphabetic() {
-                let lower = byte | 0x20;
-                let upper = byte & !0x20;
-                // Both `A..=Z` (`0x41..=0x5A`) and `a..=z` (`0x61..=0x7A`) live in word 1.
-                (present[1] & ((1u64 << (lower & 63)) | (1u64 << (upper & 63)))) != 0
-            } else {
-                (present[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
-            }
-        })
+        needle.is_empty() || self.present_bytes().covers(needle, true)
     }
 }
 
@@ -611,15 +586,11 @@ fn compute_present_bytes(
     lens_pad: &[u8],
     body_count: usize,
     prefix_bytes: &[u8],
-) -> [u64; 4] {
-    let mut present_bytes = [0u64; 4];
+) -> ByteMask {
+    let mut present_bytes = ByteMask::EMPTY;
     for (phrase, &phrase_len) in table16[..body_count].iter().zip(&lens_pad[..body_count]) {
-        for &byte in &phrase[..usize::from(phrase_len)] {
-            present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-        }
+        present_bytes.insert_slice(&phrase[..usize::from(phrase_len)]);
     }
-    for &byte in prefix_bytes {
-        present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-    }
+    present_bytes.insert_slice(prefix_bytes);
     present_bytes
 }

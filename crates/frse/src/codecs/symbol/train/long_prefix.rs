@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::super::{LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX};
-use crate::util::bytes::lcp_len;
+use crate::util::bytes::{PrefixHashMatcher, lcp_len};
 use crate::util::{f64_to_usize, narrow};
 
 /// Maximum `LongPrefix`es reserved for `U8` (`<= 48` leaves `>= 208` slots for singles + body).
@@ -57,13 +57,6 @@ pub(super) const fn capped_body_tokens(actual_body_tokens: usize, len: usize) ->
     } else {
         cap
     }
-}
-
-#[inline(always)]
-const fn mix_head8(head8: u64) -> u32 {
-    let bytes = head8.to_le_bytes();
-    let head4 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    head4.wrapping_mul(0x9E37_79B1) >> 16
 }
 
 /// Maximal right-branching LCP interval `[start..end)` of shared length `height` inside
@@ -439,100 +432,6 @@ pub(crate) fn mine_branch_intervals<'a>(
     }
 }
 
-/// Lightweight longest-prefix matcher over a slice or contiguous offset table of `LongPrefix`es
-/// (`17..=272 B`), used during training stripping, validation pruning, candidate scoring, and
-/// wire-size probing.
-pub(super) struct SliceLongPrefixMatcher<'a> {
-    prefixes: Vec<&'a [u8]>,
-    buckets: Vec<u16>,
-    mask: u32,
-    next: Vec<u16>,
-    head8: Vec<u64>,
-}
-
-impl<'a> SliceLongPrefixMatcher<'a> {
-    pub(super) fn from_slices(prefixes: &[&'a [u8]]) -> Self {
-        if prefixes.is_empty() {
-            return Self {
-                prefixes: Vec::new(),
-                buckets: Vec::new(),
-                mask: 0,
-                next: Vec::new(),
-                head8: Vec::new(),
-            };
-        }
-        let count = prefixes.len();
-        let num_buckets = (count * 4).next_power_of_two().max(64);
-        let mask: u32 = narrow(num_buckets - 1);
-        let mut buckets = vec![u16::MAX; num_buckets];
-        let mut next = vec![u16::MAX; count];
-        let mut head8 = Vec::with_capacity(count);
-        for &p in prefixes {
-            head8.push(u64::from_le_bytes(
-                *p.first_chunk::<8>()
-                    .expect("long prefix length is at least 17 bytes"),
-            ));
-        }
-        // Insert shortest first so prepending puts longest prefixes at bucket heads.
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_unstable_by_key(|&pi| prefixes[pi].len());
-        for pi in order {
-            let slot = (mix_head8(head8[pi]) & mask) as usize;
-            next[pi] = buckets[slot];
-            buckets[slot] = narrow(pi);
-        }
-        Self {
-            prefixes: prefixes.to_vec(),
-            buckets,
-            mask,
-            next,
-            head8,
-        }
-    }
-
-    pub(super) fn from_table(offsets: &[u32], bytes: &'a [u8]) -> Self {
-        if offsets.len() < 2 {
-            return Self::from_slices(&[]);
-        }
-        let count = offsets.len() - 1;
-        let mut slices = Vec::with_capacity(count);
-        for i in 0..count {
-            slices.push(&bytes[offsets[i] as usize..offsets[i + 1] as usize]);
-        }
-        Self::from_slices(&slices)
-    }
-
-    #[inline(always)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
-    }
-
-    /// Return `Some((prefix_len, prefix_idx))` for the longest matching `LongPrefix` at byte 0.
-    #[inline(always)]
-    pub(super) fn match_row(&self, row: &[u8]) -> Option<(usize, usize)> {
-        if self.buckets.is_empty() || row.len() < LONG_PREFIX_LEN_MIN {
-            return None;
-        }
-        let h8 = u64::from_le_bytes(
-            *row.first_chunk::<8>()
-                .expect("row.len() >= LONG_PREFIX_LEN_MIN >= 8"),
-        );
-        let slot = (mix_head8(h8) & self.mask) as usize;
-        let mut idx = self.buckets[slot];
-        while idx != u16::MAX {
-            let pi = usize::from(idx);
-            if self.head8[pi] == h8 {
-                let p = self.prefixes[pi];
-                if row.len() >= p.len() && row[8..p.len()] == p[8..] {
-                    return Some((p.len(), pi));
-                }
-            }
-            idx = self.next[pi];
-        }
-        None
-    }
-}
-
 /// Strip matched `LongPrefix`es from true row heads in `samples` before body BPE runs.
 /// Non-head tiles (`!is_head[i]`) are never stripped. Returns `(stripped_slices, stripped_bytes)`.
 pub(super) fn strip_train_samples<'a>(
@@ -540,11 +439,11 @@ pub(super) fn strip_train_samples<'a>(
     is_head: &[bool],
     prefixes: &[&[u8]],
 ) -> (Vec<&'a [u8]>, usize) {
-    let matcher = SliceLongPrefixMatcher::from_slices(prefixes);
+    let matcher = PrefixHashMatcher::from_slices(prefixes);
     let mut out = Vec::with_capacity(samples.len());
     let mut total_bytes = 0usize;
     for (&slice, &head) in samples.iter().zip(is_head) {
-        let stripped = if head && let Some((plen, _)) = matcher.match_row(slice) {
+        let stripped = if head && let Some((plen, _)) = matcher.match_slices(slice, prefixes) {
             &slice[plen..]
         } else {
             slice
@@ -667,10 +566,10 @@ pub(super) fn validation_prune<'a>(
         if alive_slices.is_empty() {
             return (Vec::new(), 0.0);
         }
-        let matcher = SliceLongPrefixMatcher::from_slices(&alive_slices);
+        let matcher = PrefixHashMatcher::from_slices(&alive_slices);
         hits.fill(0);
         for &(head, _) in eval_heads {
-            if let Some((_, local_pi)) = matcher.match_row(head) {
+            if let Some((_, local_pi)) = matcher.match_slices(head, &alive_slices) {
                 hits[alive_map[local_pi]] += 1;
             }
         }

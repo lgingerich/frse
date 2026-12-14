@@ -159,6 +159,7 @@ fn estimate_compact_dict_page_wire(
         target.bytes(),
         &dict_config,
         WholeDictionaryCandidate::Excluded,
+        true,
     ) {
         BlockPlan::Framed(framed) => framed,
         BlockPlan::WholeDictionary => unreachable!("WholeDictionary excluded for dict_page"),
@@ -1042,7 +1043,7 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
     let plan = RowTilePlan::for_budget(mean_len, budget);
     let mut out = Vec::with_capacity(target_rows.min(16_384) + 16);
     let mut is_head = Vec::with_capacity(target_rows.min(16_384) + 16);
-    let mut tiler = LongRowTiler::<()>::default();
+    let mut tiler = LongRowTiler::<bool>::default();
     let mut bytes = 0usize;
     let mut visited_valid = 0usize;
     let mut visited_nonempty = 0usize;
@@ -1062,17 +1063,17 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
             }
             visited_nonempty += 1;
             let row_head = rows.row_is_head(idx);
-            bytes += tiler.push_row(row, idx, plan, (), |tile, (), tile_is_head| {
+            bytes += tiler.push_row(row, idx, plan, row_head, |tile, head, tile_is_head| {
                 out.push(tile);
-                is_head.push(row_head && tile_is_head);
+                is_head.push(head && tile_is_head);
             });
             bytes >= budget
         });
 
     if bytes < budget && !tiler.is_empty() {
-        bytes += tiler.top_up(budget - bytes, |tile, (), tile_is_head| {
+        bytes += tiler.top_up(budget - bytes, |tile, head, tile_is_head| {
             out.push(tile);
-            is_head.push(tile_is_head);
+            is_head.push(head && tile_is_head);
         });
     }
     StridedRowSample {
@@ -1959,6 +1960,49 @@ mod tests {
             None,
             15,
             "Delta16+const_prefix",
+        );
+    }
+
+    #[test]
+    fn collect_strided_estimate_rows_preserves_row_head_on_long_row_top_up() {
+        struct TaggedRows<'a> {
+            rows: &'a [&'a [u8]],
+            heads: &'a [bool],
+        }
+        impl<'a> RowSource<'a> for TaggedRows<'a> {
+            fn len(&self) -> usize {
+                self.rows.len()
+            }
+            fn has_nulls(&self) -> bool {
+                false
+            }
+            fn null_count(&self) -> usize {
+                0
+            }
+            fn row(&self, index: usize) -> &'a [u8] {
+                self.rows[index]
+            }
+            fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
+                Some(self.rows[index])
+            }
+            fn row_is_head(&self, index: usize) -> bool {
+                self.heads[index]
+            }
+        }
+
+        // Long rows (`> 512 B`) whose total raw bytes exceed `budget` trigger `LongRowTiler::top_up`.
+        let blob_a = vec![b'A'; 4_096];
+        let blob_b = vec![b'B'; 4_096];
+        let rows = [blob_a.as_slice(), blob_b.as_slice()];
+        let non_head_src = TaggedRows {
+            rows: &rows,
+            heads: &[false, false],
+        };
+        let sampled = collect_strided_estimate_rows(&non_head_src, 2, 8_192, 4_096);
+        assert!(sampled.rows.len() >= 4, "top_up should emit multiple tiles");
+        assert!(
+            sampled.is_head.iter().all(|&h| !h),
+            "tiles from non-head rows must never be marked as row heads during top_up"
         );
     }
 }

@@ -19,7 +19,7 @@ use crate::util::narrow;
 /// every valid non-empty row (`row.len() == 0` and exact `const_prefix` rows yield `b""`).
 pub(in crate::block) struct ConstPrefixStripped<'b, R> {
     pub(in crate::block) rows: &'b R,
-    pub(in crate::block) cp_len: usize,
+    pub(in crate::block) cp_len: u32,
 }
 
 impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for ConstPrefixStripped<'b, R>
@@ -48,10 +48,11 @@ where
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
         let row = self.rows.row_opt(index)?;
-        if row.len() <= self.cp_len {
+        let cp_len = self.cp_len as usize;
+        if row.len() <= cp_len {
             Some(&[])
         } else {
-            Some(&row[self.cp_len..])
+            Some(&row[cp_len..])
         }
     }
     #[inline(always)]
@@ -142,7 +143,7 @@ pub(in crate::block) fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
 pub(in crate::block) struct Delta16Residuals<'b, R> {
     pub(in crate::block) rows: &'b R,
     pub(in crate::block) prefix_lens: &'b [u32],
-    pub(in crate::block) cp_len: usize,
+    pub(in crate::block) cp_len: u32,
 }
 
 impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for Delta16Residuals<'b, R>
@@ -171,10 +172,11 @@ where
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
         let row = self.rows.row_opt(index)?;
-        if row.len() <= self.cp_len {
+        let cp_len = self.cp_len as usize;
+        if row.len() <= cp_len {
             Some(&[])
         } else {
-            Some(&row[self.cp_len + self.prefix_lens[index] as usize..])
+            Some(&row[cp_len + self.prefix_lens[index] as usize..])
         }
     }
     #[inline(always)]
@@ -327,12 +329,11 @@ pub(in crate::block) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
         };
         ids.push(anchor_id);
     }
-    if whole_dictionary_exceeds_raw(
-        seen_valid,
-        unique_rows.len(),
-        unique_bytes,
-        total_raw as usize,
-    ) {
+    let distinct = unique_rows.len();
+    let total_raw_usize = total_raw as usize;
+    if whole_dictionary_exceeds_raw(seen_valid, distinct, unique_bytes, total_raw_usize)
+        || (distinct * 2 > seen_valid && unique_bytes * 4 > total_raw_usize * 3)
+    {
         return None;
     }
     Some(WholeDictionaryDedup {

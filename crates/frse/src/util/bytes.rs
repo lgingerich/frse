@@ -1,5 +1,7 @@
-//! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a hashing, byte-mask popcount,
-//! linear-time Two-Way substring search, and prefix upper-bound helpers).
+//! Shared byte-slice utilities (`lcp_len`, `coprime_stride`, FNV-1a hashing, [`ByteMask`],
+//! [`PrefixHashMatcher`], linear-time Two-Way substring search, and prefix upper-bound helpers).
+
+use std::cmp::Reverse;
 
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
@@ -108,6 +110,237 @@ pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
 #[must_use]
 pub(crate) fn mask_popcount(mask: [u64; 4]) -> u32 {
     mask.iter().map(|word| word.count_ones()).sum()
+}
+
+/// 256-bit byte-presence bitmask (`[u64; 4]`) supporting exact and ASCII case-insensitive
+/// membership checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ByteMask([u64; 4]);
+
+impl ByteMask {
+    pub(crate) const EMPTY: Self = Self([0; 4]);
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        let mut mask = Self::EMPTY;
+        mask.insert_slice(bytes);
+        mask
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, byte: u8) {
+        self.0[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+    }
+
+    #[inline]
+    pub(crate) fn insert_slice(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.insert(byte);
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn contains(&self, byte: u8) -> bool {
+        (self.0[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
+    }
+
+    /// True iff every byte in `needle` is present (with optional ASCII case folding for `A..=Z`
+    /// and `a..=z`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn covers(&self, needle: &[u8], ignore_ascii_case: bool) -> bool {
+        if !ignore_ascii_case {
+            return needle.iter().all(|&b| self.contains(b));
+        }
+        needle.iter().all(|&b| {
+            if b.is_ascii_alphabetic() {
+                // Both `A..=Z` (`0x41..=0x5A`) and `a..=z` (`0x61..=0x7A`) live in word 1.
+                let lower = b | 0x20;
+                let upper = b & !0x20;
+                (self.0[1] & ((1u64 << (lower & 63)) | (1u64 << (upper & 63)))) != 0
+            } else {
+                self.contains(b)
+            }
+        })
+    }
+}
+
+#[inline(always)]
+const fn mix_head4(head4: u32) -> u32 {
+    head4.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> 16
+}
+
+/// Zero-allocation longest-prefix hash index using Knuth multiplicative hashing over a
+/// distinguishing 4-byte window at `disc_off` (the global LCP of all `>= 4 B` prefixes when it
+/// fits inside the shortest `>= 4 B` prefix, separating shared-scheme hosts like `"https://"` into
+/// distinct buckets while keeping nested prefixes in the same bucket ordered longest-first).
+///
+/// Stores only prefix indices (`u16`, up to `65_535` entries) and 4-byte fingerprints so both
+/// borrowed slice callers and owned table callers (`SymbolEncoder`) share one matcher without
+/// self-referential lifetimes. Rare `1..=3 B` prefixes are matched in `short_ids` (longest-first).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PrefixHashMatcher {
+    buckets: Vec<u16>,
+    next: Vec<u16>,
+    head4: Vec<u32>,
+    short_ids: Vec<u16>,
+    mask: u32,
+    disc_off: u32,
+    min_long_len: u32,
+}
+
+impl PrefixHashMatcher {
+    /// Build a longest-prefix index over `0..count` where `get(i)` yields prefix `i`.
+    #[must_use]
+    pub(crate) fn build<'a>(count: usize, get: impl Fn(usize) -> &'a [u8]) -> Self {
+        if count == 0 {
+            return Self::default();
+        }
+        assert!(
+            count < usize::from(u16::MAX),
+            "PrefixHashMatcher stores u16 indices with u16::MAX as empty sentinel"
+        );
+        let mut long_ids: Vec<usize> = Vec::new();
+        let mut short_ids: Vec<u16> = Vec::new();
+        for i in 0..count {
+            if get(i).len() >= 4 {
+                long_ids.push(i);
+            } else {
+                short_ids.push(narrow(i));
+            }
+        }
+        short_ids.sort_unstable_by_key(|&id| Reverse(get(usize::from(id)).len()));
+        if long_ids.is_empty() {
+            return Self {
+                short_ids,
+                ..Self::default()
+            };
+        }
+        let first = get(long_ids[0]);
+        let mut min_long_len = first.len();
+        let mut common = first.len();
+        for &pi in &long_ids[1..] {
+            let p = get(pi);
+            min_long_len = min_long_len.min(p.len());
+            if common > 0 {
+                common = common.min(lcp_len(first, p));
+            }
+        }
+        let disc_off = if common + 4 <= min_long_len {
+            common
+        } else {
+            0
+        };
+        let num_buckets = (long_ids.len() * 4).next_power_of_two().max(64);
+        let mask: u32 = narrow(num_buckets - 1);
+        let mut buckets = vec![u16::MAX; num_buckets];
+        let mut next = vec![u16::MAX; count];
+        let mut head4 = vec![0u32; count];
+        for &pi in &long_ids {
+            let chunk = *get(pi)[disc_off..]
+                .first_chunk::<4>()
+                .expect("disc_off + 4 <= min_long_len");
+            head4[pi] = u32::from_le_bytes(chunk);
+        }
+        // Insert shortest first so prepending puts longest prefixes at bucket heads.
+        long_ids.sort_unstable_by_key(|&pi| get(pi).len());
+        for pi in long_ids {
+            let slot = (mix_head4(head4[pi]) & mask) as usize;
+            next[pi] = buckets[slot];
+            buckets[slot] = narrow(pi);
+        }
+        Self {
+            buckets,
+            next,
+            head4,
+            short_ids,
+            mask,
+            disc_off: narrow(disc_off),
+            min_long_len: narrow(min_long_len),
+        }
+    }
+
+    /// Build from a slice of prefix slices.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_slices(prefixes: &[&[u8]]) -> Self {
+        Self::build(prefixes.len(), |i| prefixes[i])
+    }
+
+    /// Build from a contiguous `(offsets, bytes)` prefix table (`offsets.len() == count + 1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_table(offsets: &[u32], bytes: &[u8]) -> Self {
+        let count = offsets.len().saturating_sub(1);
+        Self::build(count, |i| {
+            &bytes[offsets[i] as usize..offsets[i + 1] as usize]
+        })
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buckets.is_empty() && self.short_ids.is_empty()
+    }
+
+    /// Return `Some((prefix_len, prefix_idx))` for the longest prefix matching the start of `row`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn match_row<'a>(
+        &self,
+        row: &[u8],
+        get: impl Fn(usize) -> &'a [u8],
+    ) -> Option<(usize, usize)> {
+        if !self.buckets.is_empty() && row.len() >= self.min_long_len as usize {
+            let off = self.disc_off as usize;
+            if let Some(chunk) = row.get(off..).and_then(|s| s.first_chunk::<4>()) {
+                let h4 = u32::from_le_bytes(*chunk);
+                let slot = (mix_head4(h4) & self.mask) as usize;
+                let mut idx = self.buckets[slot];
+                while idx != u16::MAX {
+                    let pi = usize::from(idx);
+                    if self.head4[pi] == h4 {
+                        let p = get(pi);
+                        if row.len() >= p.len() && row[..p.len()] == *p {
+                            return Some((p.len(), pi));
+                        }
+                    }
+                    idx = self.next[pi];
+                }
+            }
+        }
+        if !self.short_ids.is_empty() {
+            for &id in &self.short_ids {
+                let pi = usize::from(id);
+                let p = get(pi);
+                if row.len() >= p.len() && row[..p.len()] == *p {
+                    return Some((p.len(), pi));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn match_slices(&self, row: &[u8], prefixes: &[&[u8]]) -> Option<(usize, usize)> {
+        self.match_row(row, |i| prefixes[i])
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn match_table(
+        &self,
+        row: &[u8],
+        offsets: &[u32],
+        bytes: &[u8],
+    ) -> Option<(usize, usize)> {
+        self.match_row(row, |i| {
+            &bytes[offsets[i] as usize..offsets[i + 1] as usize]
+        })
+    }
 }
 
 /// Precomputed search strategy for [`PreparedNeedle`] and [`PreparedAsciiCiNeedle`].
@@ -1178,5 +1411,50 @@ mod tests {
         }
         let ci_upper = PreparedAsciiCiNeedle::new(&upper_needle);
         assert_eq!(ci_upper.find(&haystack), Some(match_pos));
+    }
+
+    #[test]
+    fn prefix_hash_matcher_disc_off_nested_and_short_prefixes() {
+        // Shared `"https://"` prefix exercises `disc_off = 8` alongside nested and short prefixes.
+        let prefixes: [&[u8]; 6] = [
+            b"https://alpha.example.com/",
+            b"https://alpha.example.com/api/v2/",
+            b"https://bravo.example.com/",
+            b"https://charlie.example.com/",
+            b"NA",
+            b"X",
+        ];
+        let matcher = PrefixHashMatcher::from_slices(&prefixes);
+        assert_eq!(matcher.disc_off, 8);
+        assert_eq!(
+            matcher.match_slices(b"https://alpha.example.com/api/v2/items", &prefixes),
+            Some((prefixes[1].len(), 1))
+        );
+        assert_eq!(
+            matcher.match_slices(b"https://alpha.example.com/other", &prefixes),
+            Some((prefixes[0].len(), 0))
+        );
+        assert_eq!(
+            matcher.match_slices(b"https://bravo.example.com/index", &prefixes),
+            Some((prefixes[2].len(), 2))
+        );
+        assert_eq!(matcher.match_slices(b"NA_value", &prefixes), Some((2, 4)));
+        assert_eq!(matcher.match_slices(b"XYZ", &prefixes), Some((1, 5)));
+        assert_eq!(matcher.match_slices(b"unmatched", &prefixes), None);
+    }
+
+    #[test]
+    fn byte_mask_exact_and_ascii_ci() {
+        let mut mask = ByteMask::from_slice(b"abc@[");
+        mask.insert(0xC1);
+        assert!(mask.contains(b'a'));
+        assert!(!mask.contains(b'A'));
+        assert!(mask.covers(b"cab@[", false));
+        assert!(!mask.covers(b"ABC", false));
+        assert!(mask.covers(b"ABC@[", true));
+        assert!(!mask.covers(b"`", true));
+        assert!(!mask.covers(b"{", true));
+        assert!(mask.covers(&[0xC1], true));
+        assert!(!mask.covers(&[0xE1], true));
     }
 }
