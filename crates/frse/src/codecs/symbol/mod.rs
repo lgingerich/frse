@@ -125,6 +125,16 @@ pub enum SymbolWidth {
 }
 
 impl SymbolWidth {
+    /// Wire byte cost per emitted symbol code (`1.0` for `U8`, `1.5` for `U12`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn code_bytes(self) -> f64 {
+        match self {
+            Self::U8 => 1.0,
+            Self::U12 => 1.5,
+        }
+    }
+
     /// Packed payload byte length for `total_tokens` continuous symbols (`1 B/token` for `U8`,
     /// `ceil(1.5 * total_tokens)` for `U12`, written without intermediate multiplication overflow).
     #[inline(always)]

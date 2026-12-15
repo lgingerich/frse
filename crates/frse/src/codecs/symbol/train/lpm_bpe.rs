@@ -1,34 +1,36 @@
-//! Deterministic geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) trainer for `U12` symbol
-//! dictionaries (`257..=SYMBOLS_MAX` phrases).
+//! Deterministic geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) trainer unified across
+//! both `U8` (`<= 256` phrases) and `U12` (`257..=SYMBOLS_MAX` phrases) symbol dictionaries.
 //!
-//! Unlike token-stream BPE (`TokBPE`), which merges into a frozen token buffer whose boundaries can
-//! diverge from greedy longest-match encoding, `Geo-LPM-BPE` re-parses the training sample each
-//! round with the exact [`PhraseIndex`] + [`Short2Scratch`] greedy matcher used at encode time.
-//! A geometric per-round admission ramp (`64, 128, 256, ...`) prevents Round-0 bigrams from
-//! flooding cross-word or cross-UTF-8 boundaries before longer `3..=16`-byte phrases form.
+//! Each round re-parses the training sample with the exact [`PhraseIndex`] + [`Short2Scratch`]
+//! greedy matcher used at encode time (with Round-0 direct byte-map and Round-1 `short2`-only
+//! fast paths). A geometric per-round admission ramp (`64, 128, 256, ...`) prevents Round-0
+//! bigrams from flooding cross-word or cross-UTF-8 boundaries before longer `3..=16`-byte phrases
+//! form.
 
 use super::super::index::Short2Scratch;
-use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX};
+use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use super::bpe::{
-    BYTES_PER_SLOT, BpeWorkspace, POOL_CAP, REFILL_ROUNDS_MAX, TOKEN_SENTINEL, U12_CODE_BYTES,
-    multi_byte_net_gain, prune_selected_symbols,
+    BYTES_PER_SLOT, BpeWorkspace, POOL_CAP, REFILL_ROUNDS_MAX, TOKEN_SENTINEL, multi_byte_net_gain,
+    prune_selected_symbols,
 };
-use super::sample::TrainingSplit;
+use super::sample::for_each_strided_budget;
 use crate::util::narrow;
 
-/// Minimum progressive sample budget for early geometric `U12` rounds (`64 KiB`, `1/4` of the
-/// `256 KiB` `U12` training cap so even flat 1,000-token binary vocabularies have `>= 4` expected
-/// hits per token in Round 0).
+/// Minimum progressive sample budget for early geometric rounds (`64 KiB`, `1/4` of the `256 KiB`
+/// `U12` training cap so even flat 1,000-token binary vocabularies have `>= 4` expected hits per
+/// token in Round 0; `U8` samples are `<= 16 KiB` so they always visit the full sample).
 const PROGRESSIVE_MIN_BYTES: usize = 64 * 1024;
 
-/// Immutable per-stage parameters for `U12` [`run_lpm_bpe_u12`].
+/// Immutable per-stage parameters for [`run_lpm_bpe`].
 pub(super) struct LpmBpeStage<'a> {
-    pub(super) split: &'a TrainingSplit<'a>,
+    pub(super) train_samples: &'a [&'a [u8]],
+    pub(super) train_bytes: u32,
     pub(super) present: [u64; 4],
     pub(super) distinct_bytes: u16,
     pub(super) final_cap: u16,
     pub(super) rounds: u8,
     pub(super) projected_raw: u64,
+    pub(super) width: SymbolWidth,
 }
 
 /// Active greedy matcher tier determined by the maximum live phrase length.
@@ -97,13 +99,14 @@ enum RoundOutcome {
     DoneFresh,
 }
 
-/// Train a `U12` symbol dictionary into `bpe.active` using geometric LPM-aligned BPE, returning
-/// the selected symbol indices (`<= stage.final_cap`).
-pub(super) fn run_lpm_bpe_u12(
+/// Train a `U8` or `U12` symbol dictionary into `bpe.active` using geometric LPM-aligned BPE,
+/// returning `(selected_symbol_indices, final_tokens)` where `selected_symbol_indices.len() <=
+/// stage.final_cap`.
+pub(super) fn run_lpm_bpe(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     stage: &LpmBpeStage<'_>,
-) -> Vec<usize> {
+) -> (Vec<usize>, usize) {
     let final_cap = usize::from(stage.final_cap);
     let distinct_bytes = usize::from(stage.distinct_bytes);
     assert!(
@@ -115,9 +118,9 @@ pub(super) fn run_lpm_bpe_u12(
         "all mandatory single-byte fallback phrases fit in final_cap"
     );
 
-    bpe.pairs.prepare(true);
+    bpe.pairs.prepare(stage.width);
     bpe.seed_active_singles(stage.present, distinct_bytes);
-    let mut live_ids: Vec<u16> = Vec::with_capacity(SYMBOLS_MAX);
+    let mut live_ids: Vec<u16> = Vec::with_capacity(final_cap.clamp(256, SYMBOLS_MAX));
     live_ids.extend(0..narrow::<u16, _>(distinct_bytes));
     let mut state = LpmLoopState {
         tier: LpmMatcherTier::Singles,
@@ -125,7 +128,7 @@ pub(super) fn run_lpm_bpe_u12(
         counts_fresh: false,
     };
 
-    let full_scale = (stage.projected_raw as f64) / f64::from(stage.split.train_bytes);
+    let full_scale = (stage.projected_raw as f64) / f64::from(stage.train_bytes);
     let rounds = usize::from(stage.rounds);
     let max_rounds = if rounds == 0 {
         0
@@ -139,7 +142,7 @@ pub(super) fn run_lpm_bpe_u12(
         }
         let ctx = RoundCtx {
             round: narrow(round),
-            rounds: stage.rounds,
+            rounds: narrow(rounds),
             force_full: state.force_full,
             full_scale,
         };
@@ -155,19 +158,36 @@ pub(super) fn run_lpm_bpe_u12(
             short2,
             &live_ids,
             state.tier,
-            LpmSampleSource::Full(&stage.split.train),
+            LpmSampleSource::Full(stage.train_samples),
         );
     }
+    finalize_lpm_usage_and_prune(bpe, stage, full_scale)
+}
+
+fn finalize_lpm_usage_and_prune(
+    bpe: &mut BpeWorkspace,
+    stage: &LpmBpeStage<'_>,
+    full_scale: f64,
+) -> (Vec<usize>, usize) {
     assert_eq!(
         bpe.symbol_counts.len(),
         bpe.active.spans.len(),
         "final LPM pass populates one count per active phrase"
     );
     bpe.active.usage.clear();
-    bpe.active
-        .usage
-        .extend(bpe.symbol_counts.iter().map(|&count| u64::from(count)));
-    prune_selected_symbols(&bpe.active, distinct_bytes, final_cap, full_scale, true)
+    let mut final_tokens = 0usize;
+    for &count in &bpe.symbol_counts {
+        bpe.active.usage.push(u64::from(count));
+        final_tokens += count as usize;
+    }
+    let selected = prune_selected_symbols(
+        &bpe.active,
+        usize::from(stage.distinct_bytes),
+        usize::from(stage.final_cap),
+        full_scale,
+        stage.width,
+    );
+    (selected, final_tokens)
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +196,15 @@ struct RoundCtx {
     rounds: u8,
     force_full: bool,
     full_scale: f64,
+}
+
+#[inline]
+fn round_stop_outcome(visited_all: bool) -> RoundOutcome {
+    if visited_all {
+        RoundOutcome::DoneFresh
+    } else {
+        RoundOutcome::NeedFullSample
+    }
 }
 
 fn run_lpm_round(
@@ -187,7 +216,7 @@ fn run_lpm_round(
     ctx: RoundCtx,
 ) -> RoundOutcome {
     let final_cap = usize::from(stage.final_cap);
-    let train_bytes = stage.split.train_bytes as usize;
+    let train_bytes = stage.train_bytes as usize;
     let round = usize::from(ctx.round);
     let rounds = usize::from(ctx.rounds);
     let geo_cap = if round < rounds {
@@ -211,48 +240,48 @@ fn run_lpm_round(
         short2,
         live_ids,
         tier,
-        LpmSampleSource::Budget(stage.split, round_budget),
+        LpmSampleSource::Budget(stage.train_samples, train_bytes, round_budget),
     );
     let round_scale = if visited_all {
         ctx.full_scale
     } else {
         (stage.projected_raw as f64) / (visited_bytes as f64)
     };
-    let active_syms = count_active_live(bpe, live_ids, round_scale);
+    let active_syms = count_active_live(bpe, live_ids, round_scale, stage.width);
     let rem_slots = final_cap.saturating_sub(active_syms);
-    // Stop refill rounds once the table is within 3% (`final_cap / 32`) of full so we don't spend
-    // an extra full `PhraseIndex` scan to chase a few dozen low-gain tail phrases.
-    if rem_slots == 0 || (round >= rounds && rem_slots <= final_cap / 32) {
-        return if visited_all {
-            RoundOutcome::DoneFresh
-        } else {
-            RoundOutcome::NeedFullSample
-        };
+    // Stop U12 refill rounds once the table is within 3% (`final_cap / 32`) of full so we don't
+    // spend an extra full `PhraseIndex` scan chasing a few dozen low-gain tail phrases. Keep
+    // refilling U8 down to `rem_slots == 0` since every slot matters on a 256-entry table.
+    if rem_slots == 0
+        || (stage.width == SymbolWidth::U12 && round >= rounds && rem_slots <= final_cap / 32)
+    {
+        return round_stop_outcome(visited_all);
     }
     let add_budget = if round < rounds {
         rem_slots.div_ceil(rounds - round).min(geo_cap)
     } else {
         rem_slots
     };
-    prune_live_ids(bpe, live_ids, add_budget, round_scale, visited_all);
-    if bpe
-        .pairs
-        .collect_candidates(&bpe.active_lens, add_budget, U12_CODE_BYTES, round_scale)
-        == 0
+    prune_live_ids(
+        bpe,
+        live_ids,
+        add_budget,
+        round_scale,
+        visited_all,
+        stage.width,
+    );
+    if bpe.pairs.collect_candidates(
+        &bpe.active_lens,
+        add_budget,
+        stage.width.code_bytes(),
+        round_scale,
+    ) == 0
     {
-        return if visited_all {
-            RoundOutcome::DoneFresh
-        } else {
-            RoundOutcome::NeedFullSample
-        };
+        return round_stop_outcome(visited_all);
     }
     let (added, max_added_len) = materialize_lpm_phrases(bpe, live_ids, add_budget);
     if added == 0 {
-        return if visited_all {
-            RoundOutcome::DoneFresh
-        } else {
-            RoundOutcome::NeedFullSample
-        };
+        return round_stop_outcome(visited_all);
     }
     RoundOutcome::Added { max_added_len }
 }
@@ -260,7 +289,7 @@ fn run_lpm_round(
 /// Statically-dispatched row stream fed to [`scan_lpm`].
 #[derive(Clone, Copy)]
 enum LpmSampleSource<'a> {
-    Budget(&'a TrainingSplit<'a>, usize),
+    Budget(&'a [&'a [u8]], usize, usize),
     Full(&'a [&'a [u8]]),
 }
 
@@ -268,7 +297,9 @@ impl LpmSampleSource<'_> {
     #[inline(always)]
     fn for_each_row(self, mut visit: impl FnMut(&[u8])) -> (usize, bool) {
         match self {
-            Self::Budget(split, budget) => split.for_each_train_budget(budget, visit),
+            Self::Budget(samples, total_bytes, budget) => {
+                for_each_strided_budget(samples, total_bytes, budget, visit)
+            }
             Self::Full(samples) => {
                 for &row in samples {
                     visit(row);
@@ -391,7 +422,12 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
 }
 
 /// Count mandatory singles plus live multi-byte symbols that currently pass `multi_byte_net_gain`.
-fn count_active_live(bpe: &BpeWorkspace, live_ids: &[u16], train_scale: f64) -> usize {
+fn count_active_live(
+    bpe: &BpeWorkspace,
+    live_ids: &[u16],
+    train_scale: f64,
+    width: SymbolWidth,
+) -> usize {
     let mut active_syms = 0usize;
     for &id in live_ids {
         let idx = usize::from(id);
@@ -401,7 +437,7 @@ fn count_active_live(bpe: &BpeWorkspace, live_ids: &[u16], train_scale: f64) -> 
             continue;
         }
         let hits = u64::from(bpe.symbol_counts[idx]);
-        if hits > 0 && multi_byte_net_gain(hits, len, train_scale, true).is_some() {
+        if hits > 0 && multi_byte_net_gain(hits, len, train_scale, width).is_some() {
             active_syms += 1;
         }
     }
@@ -418,6 +454,7 @@ fn prune_live_ids(
     add_budget: usize,
     train_scale: f64,
     evict_zero_hits: bool,
+    width: SymbolWidth,
 ) {
     if evict_zero_hits {
         live_ids.retain(|&id| {
@@ -438,7 +475,7 @@ fn prune_live_ids(
             let idx = usize::from(id);
             let len = usize::from(bpe.active_lens[idx]);
             len > 1
-                && multi_byte_net_gain(u64::from(bpe.symbol_counts[idx]), len, train_scale, true)
+                && multi_byte_net_gain(u64::from(bpe.symbol_counts[idx]), len, train_scale, width)
                     .is_none()
         })
         .map(|id| (bpe.symbol_counts[usize::from(id)], id))

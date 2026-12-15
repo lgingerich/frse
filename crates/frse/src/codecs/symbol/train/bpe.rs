@@ -1,15 +1,13 @@
-//! Flat in-place token-stream BPE trainer (`TokBPE`), reusable [`BpeWorkspace`], and
-//! [`CandidateTable`] value type.
+//! Reusable [`BpeWorkspace`], [`CandidateTable`], [`PairTable`], and shared symbol pruning
+//! primitives for unified `Geo-LPM-BPE` training.
 
 use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Scratch};
 use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
-use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, fnv64_parts};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, PrefixHashMatcher, fnv64_parts};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
-/// Empty-slot sentinel for [`PairSlot::key`] and [`MergeSlot::key`].
+/// Empty-slot sentinel for [`PairSlot::key`].
 const PAIR_EMPTY: u32 = u32::MAX;
-/// Initial L1d-resident merge-table slot count (`2048` slots = `16 KiB`).
-const MERGE_TABLE_INIT_SIZE: usize = 2_048;
 /// Pair-table slot count for `U8` training (`32_768` slots, L2-friendly).
 const PAIR_TABLE_SIZE_U8: usize = 32_768;
 /// Pair-table slot count for `U12` training (`131_072` slots).
@@ -17,7 +15,6 @@ const PAIR_TABLE_SIZE_U12: usize = 131_072;
 /// Linear-probe steps before a pair is left uncounted for this round. Pair counts only rank
 /// merge candidates, so a dropped pair costs at most one missed merge, never correctness.
 const PAIR_TABLE_PROBES_MAX: usize = 12;
-const _: () = assert!(MERGE_TABLE_INIT_SIZE.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U8.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U12.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U8 <= PAIR_TABLE_SIZE_U12);
@@ -27,10 +24,10 @@ const _: () = assert!(PAIR_TABLE_SIZE_U8 <= PAIR_TABLE_SIZE_U12);
 pub(super) const POOL_CAP: usize = 16_384;
 /// Capacity of `FlatPhraseSet` (`2 * POOL_CAP`), keeping load factor strictly `< 50%`.
 const DEDUP_CAPACITY: usize = 2 * POOL_CAP;
-/// Row separator in the flat in-place token stream (disjoint from all symbol IDs `< POOL_CAP`).
+/// Sentinel symbol ID representing "no previous token" during adjacent-pair scanning (disjoint
+/// from all symbol IDs `< POOL_CAP`).
 pub(super) const TOKEN_SENTINEL: u16 = u16::MAX;
 const _: () = assert!(POOL_CAP < TOKEN_SENTINEL as usize);
-const _: () = assert!(POOL_CAP.is_multiple_of(64));
 const _: () = assert!(DEDUP_CAPACITY.is_power_of_two());
 
 /// Training sample bytes budgeted per target dictionary slot (`64 * K`: `16 KiB` for `U8`, up to
@@ -40,8 +37,6 @@ pub(super) const BYTES_PER_SLOT: usize = 64;
 /// vacated by dead stepping stones or overlapping merges in the final round.
 pub(super) const REFILL_ROUNDS_MAX: usize = 4;
 
-/// Wide-candidate (`U12`) code width in bytes (`12` bits = `1.5` bytes/token).
-pub(super) const U12_CODE_BYTES: f64 = 1.5;
 /// Good-Turing-style discount on each training hit before scaling it to the block: phrases were
 /// merged because they were frequent in the training sample, which overstates their true rate.
 const TRAIN_HIT_DISCOUNT: f64 = 0.75;
@@ -209,19 +204,9 @@ impl CandidateTable {
     }
 }
 
-/// Immutable per-stage parameters for `U8` [`run_token_bpe`].
-pub(super) struct BpeStageParams<'a> {
-    pub(super) train_samples: &'a [&'a [u8]],
-    pub(super) present: [u64; 4],
-    pub(super) distinct_bytes: u16,
-    pub(super) final_cap: u16,
-    pub(super) rounds: u8,
-    pub(super) train_scale: f64,
-}
-
 /// Open-addressed deduplication set of byte slices stored inside a [`CandidateTable`].
 #[derive(Debug)]
-pub(super) struct FlatPhraseSet {
+struct FlatPhraseSet {
     hashes: Vec<u64>,
     ids: Vec<u16>,
     /// `capacity - 1` for a power-of-two capacity.
@@ -244,7 +229,7 @@ impl FlatPhraseSet {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    fn clear(&mut self) {
         for &slot in &self.touched {
             self.hashes[slot as usize] = 0;
         }
@@ -252,7 +237,7 @@ impl FlatPhraseSet {
     }
 
     #[inline]
-    pub(super) fn insert_or_get(
+    fn insert_or_get(
         &mut self,
         hash: u64,
         parts: &[&[u8]],
@@ -322,25 +307,9 @@ impl PairSlot {
     };
 }
 
-/// Packed L1d-resident merge-lookup hash slot (`8` bytes).
-#[derive(Debug, Clone, Copy)]
-struct MergeSlot {
-    key: u32,
-    id: u16,
-}
-
-impl MergeSlot {
-    const EMPTY: Self = Self {
-        key: PAIR_EMPTY,
-        id: TOKEN_SENTINEL,
-    };
-}
-
 const _: () = assert!(size_of::<PairSlot>() == 8);
-const _: () = assert!(size_of::<MergeSlot>() == 8);
 
-/// Reusable open-addressed adjacent-pair frequency table shared by `U8` (`TokBPE`) and `U12`
-/// (`Geo-LPM-BPE`).
+/// Reusable open-addressed adjacent-pair frequency table for `Geo-LPM-BPE`.
 #[derive(Debug)]
 pub(super) struct PairTable {
     slots: Vec<PairSlot>,
@@ -382,12 +351,11 @@ impl PairTable {
         }
     }
 
-    pub(super) fn prepare(&mut self, is_u12: bool) {
+    pub(super) fn prepare(&mut self, width: SymbolWidth) {
         self.clear();
-        let target_size = if is_u12 {
-            PAIR_TABLE_SIZE_U12
-        } else {
-            PAIR_TABLE_SIZE_U8
+        let target_size = match width {
+            SymbolWidth::U12 => PAIR_TABLE_SIZE_U12,
+            SymbolWidth::U8 => PAIR_TABLE_SIZE_U8,
         };
         if self.slots.len() < target_size {
             self.slots.resize(target_size, PairSlot::EMPTY);
@@ -438,19 +406,26 @@ impl PairTable {
         train_scale: f64,
     ) -> usize {
         let scale_extra = (train_scale - 1.0).max(0.0);
-        // Exact integer lower bound on `cnt` required to pass `expected * code_bytes > 1 + 2 = 3.0`
-        // (the minimum possible merged length `2`). Because `code_bytes >= 1.0` and `scale_extra >= 0`,
-        // `cnt = 4` always passes (`expected >= 4.0 > 3.0`), so `min_cnt_len2` is in `2..=4`.
-        let mut min_cnt_len2: u32 = 2;
-        while min_cnt_len2 < 4 {
-            let c = f64::from(min_cnt_len2);
-            let expected = c + (c - TRAIN_HIT_DISCOUNT) * scale_extra;
-            if expected * code_bytes <= 3.0 {
-                min_cnt_len2 += 1;
-            } else {
-                break;
+        // Precompute exact integer count threshold `min_cnt[merged_len]` for each merged phrase
+        // length `2..=PHRASE_LEN_MAX` so the hot slot loop performs zero floating-point math.
+        // Because `code_bytes >= 1.0` and `scale_extra >= 0.0`, `cnt = 18` always satisfies
+        // `expected * code_bytes > 1 + 16 = 17.0`.
+        let mut min_cnt = [u32::MAX; PHRASE_LEN_MAX as usize + 1];
+        let mut cur_min: u32 = 2;
+        for (len, slot_min) in min_cnt.iter_mut().enumerate().skip(2) {
+            let wire_cost = (1 + len) as f64;
+            while cur_min < 18 {
+                let c = f64::from(cur_min);
+                let expected = c + (c - TRAIN_HIT_DISCOUNT) * scale_extra;
+                if expected * code_bytes <= wire_cost {
+                    cur_min += 1;
+                } else {
+                    break;
+                }
             }
+            *slot_min = cur_min;
         }
+        let min_cnt_len2 = min_cnt[2];
 
         self.cands.clear();
         let cands = &mut self.cands;
@@ -463,9 +438,7 @@ impl PairTable {
             let first = (key >> 16) as usize;
             let second = (key & 0xFFFF) as usize;
             let merged_len = usize::from(active_lens[first]) + usize::from(active_lens[second]);
-            let expected =
-                f64::from(cnt) + (f64::from(cnt) - TRAIN_HIT_DISCOUNT).max(0.0) * scale_extra;
-            if expected * code_bytes <= (1 + merged_len) as f64 {
+            if cnt < min_cnt[merged_len] {
                 return;
             }
             cands.push((cnt, key));
@@ -496,7 +469,116 @@ impl PairTable {
     }
 }
 
-/// Reusable BPE / LPM-BPE training workspace owned by [`super::EncodeScratch`].
+/// Borrowed handle proving that `index`, `single`, and `short2_lut` currently hold `table`'s
+/// phrases, eliminating implicit `bpe.loaded == Some(slot)` call-order assumptions.
+pub(super) struct LoadedCandidate<'a> {
+    table: &'a mut CandidateTable,
+    index: &'a PhraseIndex,
+    single: &'a [u16; 256],
+    short2_lut: &'a [u16],
+}
+
+impl LoadedCandidate<'_> {
+    #[inline]
+    pub(super) fn table(&self) -> &CandidateTable {
+        self.table
+    }
+
+    /// Count greedy longest-match body tokens for `source` (without `LongPrefix` matching).
+    #[inline(always)]
+    pub(super) fn count_body_tokens(&self, source: &[u8]) -> usize {
+        let mut tokens = 0usize;
+        self.index.for_each_match(
+            source,
+            self.table.bytes.as_slice(),
+            self.single,
+            self.short2_lut,
+            |code| {
+                assert_ne!(
+                    code,
+                    u16::MAX,
+                    "every byte in probed input has a single-byte fallback"
+                );
+                tokens += 1;
+            },
+        );
+        tokens
+    }
+
+    /// Count greedy tokens for `source`, stripping any matching token-0 `LongPrefix` on row heads.
+    #[inline(always)]
+    pub(super) fn count_row_tokens(
+        &self,
+        source: &[u8],
+        is_head: bool,
+        lp_matcher: &PrefixHashMatcher,
+    ) -> usize {
+        let (lp_tok, body) = if is_head
+            && !lp_matcher.is_empty()
+            && let Some((plen, _)) =
+                lp_matcher.match_table(source, &self.table.lp_offsets, &self.table.lp_bytes)
+        {
+            (1usize, &source[plen..])
+        } else {
+            (0usize, source)
+        };
+        lp_tok + self.count_body_tokens(body)
+    }
+
+    /// Count greedy tokens across `(samples, is_head)` using the table's attached `LongPrefix`es,
+    /// optionally recording per-phrase body hit counts into `self.table.usage` so
+    /// `materialize_winner` packs hot phrases into the first cache lines of `table16`/`lens_pad`.
+    pub(super) fn count_samples(
+        &mut self,
+        samples: &[&[u8]],
+        is_head: &[bool],
+        record_usage: bool,
+    ) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
+        let lp_matcher =
+            PrefixHashMatcher::from_table(&self.table.lp_offsets, &self.table.lp_bytes);
+        if !record_usage {
+            return samples
+                .iter()
+                .zip(is_head)
+                .map(|(&row, &head)| self.count_row_tokens(row, head, &lp_matcher))
+                .sum();
+        }
+        self.table.usage.fill(0);
+        let mut tokens = 0usize;
+        for (&row, &head) in samples.iter().zip(is_head) {
+            let body = if head
+                && !lp_matcher.is_empty()
+                && let Some((plen, _)) =
+                    lp_matcher.match_table(row, &self.table.lp_offsets, &self.table.lp_bytes)
+            {
+                tokens += 1;
+                &row[plen..]
+            } else {
+                row
+            };
+            self.index.for_each_match(
+                body,
+                self.table.bytes.as_slice(),
+                self.single,
+                self.short2_lut,
+                |code| {
+                    assert_ne!(
+                        code,
+                        u16::MAX,
+                        "every byte in probed input has a single-byte fallback"
+                    );
+                    self.table.usage[usize::from(code)] += 1;
+                    tokens += 1;
+                },
+            );
+        }
+        tokens
+    }
+}
+/// Reusable `Geo-LPM-BPE` training workspace owned by [`super::EncodeScratch`].
 #[derive(Debug)]
 pub(super) struct BpeWorkspace {
     pub(super) index: PhraseIndex,
@@ -504,23 +586,11 @@ pub(super) struct BpeWorkspace {
     loaded: Option<TableSlot>,
     pub(super) loaded_single: [u16; 256],
     pub(super) pairs: PairTable,
-    /// Dedicated L1d-resident open-addressed merge lookup table for `U8` `TokBPE`.
-    merge_slots: Vec<MergeSlot>,
-    /// Occupied `merge_slots` indices, so `clear_merge_table` touches only those.
-    merge_touched: Vec<u32>,
-    /// Bitset (`POOL_CAP / 64` words = `2 KiB`) marking `first` symbols that participate in at
-    /// least one merge this round, letting `rewrite_token_stream_in_place` skip non-merging
-    /// tokens without touching `merge_slots`.
-    merge_first_bits: Vec<u64>,
-    merge_mask: u32,
-    merge_hash_shift: u32,
     dedup: FlatPhraseSet,
     pub(super) active: CandidateTable,
     /// Compact per-symbol byte lengths mirroring `active.spans` during training.
     pub(super) active_lens: Vec<u8>,
     pub(super) u8_stash: CandidateTable,
-    /// Flat in-place token stream with [`TOKEN_SENTINEL`] row separators (`U8` stage only).
-    token_buffer: Vec<u16>,
     /// Per-symbol active token counts during each training round.
     pub(super) symbol_counts: Vec<u32>,
 }
@@ -536,24 +606,50 @@ impl BpeWorkspace {
             loaded: None,
             loaded_single: [u16::MAX; 256],
             pairs: PairTable::new_u8(),
-            merge_slots: vec![MergeSlot::EMPTY; MERGE_TABLE_INIT_SIZE],
-            merge_touched: Vec::with_capacity(512),
-            merge_first_bits: vec![0u64; POOL_CAP / 64],
-            merge_mask: narrow(MERGE_TABLE_INIT_SIZE - 1),
-            merge_hash_shift: u32::BITS - MERGE_TABLE_INIT_SIZE.trailing_zeros(),
             dedup: FlatPhraseSet::new(DEDUP_CAPACITY),
             active: CandidateTable::with_capacity(POOL_CAP * 8, POOL_CAP),
             active_lens: Vec::with_capacity(POOL_CAP),
             u8_stash: CandidateTable::with_capacity(256 * usize::from(PHRASE_LEN_MAX), 256),
-            token_buffer: Vec::with_capacity(BYTES_PER_SLOT * 256),
             symbol_counts: Vec::with_capacity(POOL_CAP),
         }
+    }
+
+    /// True iff `self.index` and `short2` currently hold `slot`'s finalized candidate table.
+    #[inline]
+    pub(super) fn is_loaded(&self, slot: TableSlot) -> bool {
+        self.loaded == Some(slot)
     }
 
     /// Mark `self.index` / `short2` as not holding any finalized candidate slot.
     #[inline]
     pub(super) fn invalidate_loaded(&mut self) {
         self.loaded = None;
+    }
+
+    /// Sparse-clear `self.index` (used when a finalized `SymbolTable` has no `>= 3`-byte phrases).
+    pub(super) fn clear_index(&mut self) {
+        self.loaded = None;
+        self.index.clear(&mut self.index_build);
+    }
+
+    /// Remap every occupied `HashSlot::code` in `self.index` from `CandidateTable` indices to
+    /// usage-sorted `SymbolTable` codes in place (zero allocation, zero rehash, zero resort).
+    pub(super) fn remap_loaded_index(&mut self, old_to_new: &[u16]) {
+        self.loaded = None;
+        self.index.remap_codes(&self.index_build, old_to_new);
+    }
+
+    /// Rebuild `self.index` in place directly from a finalized `SymbolTable` (zero `PhraseIndex`
+    /// or `IndexBuildScratch` heap allocation).
+    pub(super) fn rebuild_index_for_table(&mut self, symbol_table: &super::super::SymbolTable) {
+        self.loaded = None;
+        let body_count_u16 = symbol_table.body_count();
+        self.index.rebuild_from_phrases(
+            &mut self.index_build,
+            None,
+            (0..body_count_u16).map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
+            symbol_table.table16.as_slice(),
+        );
     }
 
     /// Borrow the candidate table stored in `slot`.
@@ -565,28 +661,40 @@ impl BpeWorkspace {
         }
     }
 
-    /// Ensure `self.index`, `self.loaded_single`, and `short2` hold `slot`, skipping the rebuild
-    /// when `self.loaded == Some(slot)`.
-    pub(super) fn ensure_loaded(&mut self, slot: TableSlot, short2: &mut Short2Scratch) {
-        if self.loaded == Some(slot) {
-            return;
+    /// Ensure `self.index`, `self.loaded_single`, and `short2` hold `slot` (skipping the rebuild
+    /// when `self.loaded == Some(slot)`), returning a [`LoadedCandidate`] handle that enforces the
+    /// loaded invariant at compile time.
+    pub(super) fn load<'a>(
+        &'a mut self,
+        slot: TableSlot,
+        short2: &'a mut Short2Scratch,
+    ) -> LoadedCandidate<'a> {
+        if self.loaded != Some(slot) {
+            let table = match slot {
+                TableSlot::U8Stash => &self.u8_stash,
+                TableSlot::Active => &self.active,
+            };
+            table.populate_single(&mut self.loaded_single);
+            self.index.rebuild_from_phrases(
+                &mut self.index_build,
+                Some(short2),
+                table.spans.iter().enumerate().map(|(id, span)| {
+                    (narrow(id), narrow(span.offset()), span.bytes(&table.bytes))
+                }),
+                table.bytes.as_slice(),
+            );
+            self.loaded = Some(slot);
         }
         let table = match slot {
-            TableSlot::U8Stash => &self.u8_stash,
-            TableSlot::Active => &self.active,
+            TableSlot::U8Stash => &mut self.u8_stash,
+            TableSlot::Active => &mut self.active,
         };
-        table.populate_single(&mut self.loaded_single);
-        self.index.rebuild_from_phrases(
-            &mut self.index_build,
-            Some(short2),
-            table
-                .spans
-                .iter()
-                .enumerate()
-                .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table.bytes))),
-            table.bytes.as_slice(),
-        );
-        self.loaded = Some(slot);
+        LoadedCandidate {
+            table,
+            index: &self.index,
+            single: &self.loaded_single,
+            short2_lut: short2.lut(),
+        }
     }
 
     /// Copy `selected` phrases from `self.active` into `self.u8_stash`, invalidating `loaded` if
@@ -648,6 +756,7 @@ impl BpeWorkspace {
                     is_new,
                     "single bytes are inserted once in ascending byte order"
                 );
+                self.active.usage.push(1);
                 self.active_lens.push(1);
                 self.loaded_single[usize::from(byte)] = id;
             }
@@ -715,32 +824,6 @@ impl BpeWorkspace {
         (new_id, merged_len, is_new)
     }
 
-    fn clear_merge_table(&mut self) {
-        for &slot in &self.merge_touched {
-            let entry = &mut self.merge_slots[slot as usize];
-            let first = (entry.key >> 16) as usize;
-            self.merge_first_bits[first >> 6] = 0;
-            *entry = MergeSlot::EMPTY;
-        }
-        self.merge_touched.clear();
-    }
-
-    fn prepare_merge_table(&mut self, add_budget: usize, cand_count: usize) {
-        self.clear_merge_table();
-        // Size to >= 4x `add_budget` and >= 2x `cand_count` (power of two, min 64) so load factor
-        // stays <= 50% (typically <= 25%) and linear probing always terminates cleanly.
-        let target_size = add_budget
-            .saturating_mul(4)
-            .max(cand_count.saturating_mul(2))
-            .max(64)
-            .next_power_of_two();
-        if self.merge_slots.len() < target_size {
-            self.merge_slots.resize(target_size, MergeSlot::EMPTY);
-        }
-        self.merge_mask = narrow(target_size - 1);
-        self.merge_hash_shift = u32::BITS - target_size.trailing_zeros();
-    }
-
     pub(super) fn reset_round_tables(&mut self, symbol_count: usize) {
         assert!(
             symbol_count <= POOL_CAP,
@@ -749,49 +832,6 @@ impl BpeWorkspace {
         self.symbol_counts.clear();
         self.symbol_counts.resize(symbol_count, 0);
         self.pairs.clear();
-    }
-
-    #[inline(always)]
-    fn insert_pair_merge(&mut self, pair_key: u32, new_id: u16) {
-        let first = (pair_key >> 16) as usize;
-        self.merge_first_bits[first >> 6] |= 1u64 << (first & 63);
-        let mask = self.merge_mask as usize;
-        let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
-            >> self.merge_hash_shift) as usize
-            & mask;
-        loop {
-            let slot = &mut self.merge_slots[slot_index];
-            if slot.key == PAIR_EMPTY {
-                slot.key = pair_key;
-                slot.id = new_id;
-                self.merge_touched.push(narrow(slot_index));
-                return;
-            }
-            assert_ne!(
-                slot.key, pair_key,
-                "each selected pair key is materialized at most once per round"
-            );
-            slot_index = (slot_index + 1) & mask;
-        }
-    }
-
-    #[inline(always)]
-    fn lookup_pair_merge(&self, first: u16, second: u16) -> u16 {
-        let pair_key = (u32::from(first) << 16) | u32::from(second);
-        let mask = self.merge_mask as usize;
-        let mut slot_index = (pair_key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
-            >> self.merge_hash_shift) as usize
-            & mask;
-        loop {
-            let slot = self.merge_slots[slot_index];
-            if slot.key == pair_key {
-                return slot.id;
-            }
-            if slot.key == PAIR_EMPTY {
-                return TOKEN_SENTINEL;
-            }
-            slot_index = (slot_index + 1) & mask;
-        }
     }
 }
 
@@ -810,7 +850,7 @@ pub(super) fn multi_byte_net_gain(
     hits: u64,
     phrase_len: usize,
     train_scale: f64,
-    is_u12: bool,
+    width: SymbolWidth,
 ) -> Option<f64> {
     let hits_min = if train_scale <= 1.0 { 2 } else { 1 };
     if hits < hits_min {
@@ -818,194 +858,10 @@ pub(super) fn multi_byte_net_gain(
     }
     let scale_extra = (train_scale - 1.0).max(0.0);
     let expected = (hits as f64) + ((hits as f64) - TRAIN_HIT_DISCOUNT).max(0.0) * scale_extra;
-    let code_bytes = if is_u12 { U12_CODE_BYTES } else { 1.0 };
-    let saving_per_hit = (phrase_len as f64) - code_bytes;
+    let saving_per_hit = (phrase_len as f64) - width.code_bytes();
     let wire_cost = (1 + phrase_len) as f64;
     let net_gain = expected * saving_per_hit - wire_cost;
     (net_gain > 0.0).then_some(net_gain)
-}
-
-/// Deterministic in-place token-BPE trainer (`TokBPE`) for `U8` (`final_cap <= 256`).
-///
-/// Populates `bpe.active` and returns `(selected_symbol_indices, final_token_count)` where
-/// `selected_symbol_indices.len() <= final_cap`.
-pub(super) fn run_token_bpe(
-    bpe: &mut BpeWorkspace,
-    stage: &BpeStageParams<'_>,
-) -> (Vec<usize>, usize) {
-    let final_cap = usize::from(stage.final_cap);
-    let distinct_bytes = usize::from(stage.distinct_bytes);
-    assert!(
-        final_cap <= 256,
-        "run_token_bpe trains U8 tables (U12 uses Geo-LPM-BPE)"
-    );
-    assert!(
-        final_cap >= distinct_bytes,
-        "all mandatory single-byte fallback phrases fit in final_cap"
-    );
-
-    bpe.pairs.prepare(false);
-    seed_token_stream(bpe, stage.train_samples, stage.present, distinct_bytes);
-
-    let rounds = usize::from(stage.rounds);
-    let max_rounds = if rounds == 0 {
-        0
-    } else {
-        rounds + REFILL_ROUNDS_MAX
-    };
-    for round in 0..max_rounds {
-        if bpe.token_buffer.len() < 2 || bpe.active.spans.len() >= POOL_CAP {
-            break;
-        }
-        let active_syms = count_active_and_pairs(bpe, stage);
-        let rem_slots = final_cap.saturating_sub(active_syms);
-        if rem_slots == 0 {
-            break;
-        }
-        let add_budget = if round < rounds {
-            rem_slots.div_ceil(rounds - round)
-        } else {
-            rem_slots
-        };
-        if bpe
-            .pairs
-            .collect_candidates(&bpe.active_lens, add_budget, 1.0, stage.train_scale)
-            == 0
-        {
-            break;
-        }
-        let added = materialize_pair_merges(bpe, add_budget);
-        if added == 0 {
-            break;
-        }
-        rewrite_token_stream_in_place(bpe);
-    }
-
-    prune_token_bpe_symbols(bpe, stage)
-}
-
-/// Seed mandatory single-byte symbols into `bpe.active` and build the flat token stream with
-/// [`TOKEN_SENTINEL`] row separators.
-fn seed_token_stream(
-    bpe: &mut BpeWorkspace,
-    train_samples: &[&[u8]],
-    present: [u64; 4],
-    distinct_bytes: usize,
-) {
-    bpe.seed_active_singles(present, distinct_bytes);
-    bpe.token_buffer.clear();
-    for &row in train_samples {
-        if row.is_empty() {
-            continue;
-        }
-        for &byte in row {
-            let code = bpe.loaded_single[usize::from(byte)];
-            assert_ne!(
-                code, TOKEN_SENTINEL,
-                "every byte in training samples was scanned into present"
-            );
-            bpe.token_buffer.push(code);
-        }
-        bpe.token_buffer.push(TOKEN_SENTINEL);
-    }
-}
-
-/// Count profitable active symbols and adjacent pair frequencies (`len(a) + len(b) <= PHRASE_LEN_MAX`)
-/// in a single linear pass over `bpe.token_buffer`, returning `active_syms`.
-fn count_active_and_pairs(bpe: &mut BpeWorkspace, stage: &BpeStageParams<'_>) -> usize {
-    let token_len = bpe.token_buffer.len();
-    let cur_syms = bpe.active.spans.len();
-    assert_eq!(
-        bpe.active_lens.len(),
-        cur_syms,
-        "active_lens stays in sync with active.spans"
-    );
-    bpe.reset_round_tables(cur_syms);
-
-    let phrase_len_max = u16::from(PHRASE_LEN_MAX);
-    let mut prev = TOKEN_SENTINEL;
-    let mut prev_len = 0u8;
-    for i in 0..token_len {
-        let tok = bpe.token_buffer[i];
-        if tok == TOKEN_SENTINEL {
-            prev = TOKEN_SENTINEL;
-            continue;
-        }
-        let tok_idx = usize::from(tok);
-        bpe.symbol_counts[tok_idx] += 1;
-        let tok_len = bpe.active_lens[tok_idx];
-        if prev != TOKEN_SENTINEL && u16::from(prev_len) + u16::from(tok_len) <= phrase_len_max {
-            bpe.pairs.inc(prev, tok);
-        }
-        prev = tok;
-        prev_len = tok_len;
-    }
-
-    let distinct_bytes = usize::from(stage.distinct_bytes);
-    let mut active_syms = distinct_bytes;
-    for id in distinct_bytes..cur_syms {
-        let count = u64::from(bpe.symbol_counts[id]);
-        if count > 0
-            && multi_byte_net_gain(
-                count,
-                usize::from(bpe.active_lens[id]),
-                stage.train_scale,
-                false,
-            )
-            .is_some()
-        {
-            active_syms += 1;
-        }
-    }
-    active_syms
-}
-
-fn materialize_pair_merges(bpe: &mut BpeWorkspace, add_budget: usize) -> usize {
-    let cand_count = bpe.pairs.cands().len();
-    bpe.prepare_merge_table(add_budget, cand_count);
-    let mut added = 0usize;
-    for cand_idx in 0..cand_count {
-        if added >= add_budget || bpe.active.spans.len() >= POOL_CAP {
-            break;
-        }
-        let key = bpe.pairs.cands()[cand_idx].1;
-        let (new_id, _, is_new) = bpe.materialize_pair(key);
-        bpe.insert_pair_merge(key, new_id);
-        if is_new {
-            added += 1;
-        }
-    }
-    added
-}
-
-/// Linear in-place rewrite of `bpe.token_buffer`, replacing adjacent pairs selected in the
-/// current round with their merged symbol IDs.
-fn rewrite_token_stream_in_place(bpe: &mut BpeWorkspace) {
-    let token_len = bpe.token_buffer.len();
-    let mut read = 0usize;
-    let mut write = 0usize;
-    while read < token_len {
-        let first = bpe.token_buffer[read];
-        if first != TOKEN_SENTINEL
-            && read + 1 < token_len
-            && ((bpe.merge_first_bits[usize::from(first >> 6)] >> (first & 63)) & 1) != 0
-        {
-            let second = bpe.token_buffer[read + 1];
-            if second != TOKEN_SENTINEL {
-                let merged_id = bpe.lookup_pair_merge(first, second);
-                if merged_id != TOKEN_SENTINEL {
-                    bpe.token_buffer[write] = merged_id;
-                    write += 1;
-                    read += 2;
-                    continue;
-                }
-            }
-        }
-        bpe.token_buffer[write] = first;
-        write += 1;
-        read += 1;
-    }
-    bpe.token_buffer.truncate(write);
 }
 
 /// Select all single-byte fallbacks plus the top profitable multi-byte symbols (by net wire
@@ -1015,7 +871,7 @@ pub(super) fn prune_selected_symbols(
     distinct_bytes: usize,
     final_cap: usize,
     train_scale: f64,
-    is_u12: bool,
+    width: SymbolWidth,
 ) -> Vec<usize> {
     let mut singles = Vec::with_capacity(distinct_bytes);
     let mut multis: Vec<(usize, usize)> = Vec::with_capacity(active.spans.len());
@@ -1026,7 +882,7 @@ pub(super) fn prune_selected_symbols(
             continue;
         }
         let hits = active.usage[id];
-        if let Some(net_gain) = multi_byte_net_gain(hits, phrase_len, train_scale, is_u12) {
+        if let Some(net_gain) = multi_byte_net_gain(hits, phrase_len, train_scale, width) {
             multis.push((f64_to_usize(net_gain * 100.0), id));
         }
     }
@@ -1050,31 +906,4 @@ pub(super) fn prune_selected_symbols(
         "pruned selection fits within final_cap"
     );
     selected
-}
-
-/// Count final token usage from `bpe.token_buffer` and prune active multi-byte symbols to
-/// `<= stage.final_cap` by net wire gain.
-fn prune_token_bpe_symbols(
-    bpe: &mut BpeWorkspace,
-    stage: &BpeStageParams<'_>,
-) -> (Vec<usize>, usize) {
-    let distinct_bytes = usize::from(stage.distinct_bytes);
-    let final_cap = usize::from(stage.final_cap);
-    bpe.active.usage.clear();
-    bpe.active.usage.resize(bpe.active.spans.len(), 0);
-    let mut final_tokens = 0usize;
-    for &token in &bpe.token_buffer {
-        if token != TOKEN_SENTINEL {
-            bpe.active.usage[usize::from(token)] += 1;
-            final_tokens += 1;
-        }
-    }
-    let selected = prune_selected_symbols(
-        &bpe.active,
-        distinct_bytes,
-        final_cap,
-        stage.train_scale,
-        false,
-    );
-    (selected, final_tokens)
 }

@@ -6,9 +6,13 @@
 use std::cmp::{Ordering, Reverse};
 use std::ops::Range;
 
-use super::{LEN_MASK, SYMBOLS_MAX};
+use super::{LEN_MASK, PHRASE_LEN_MAX, SYMBOLS_MAX};
 use crate::util::bytes::FIBONACCI_HASH_MULTIPLIER;
 use crate::util::narrow;
+
+/// Number of distinct phrase lengths stored in [`PhraseIndex`] (`3..=PHRASE_LEN_MAX`).
+const LONG_LEN_BUCKETS: usize = (PHRASE_LEN_MAX as usize) - 2;
+const _: () = assert!(LONG_LEN_BUCKETS == 14);
 
 /// Minimum overflow run length before [`PhraseIndex`] switches from a linear scan to per-length
 /// binary search (`O(log S)` instead of `O(S)` on shared 3-byte prefixes).
@@ -31,17 +35,6 @@ pub(super) struct PhraseIndex {
 }
 
 impl PhraseIndex {
-    pub(super) fn empty() -> Self {
-        Self {
-            bucket_nonempty: vec![0u64; 1],
-            hash3: vec![[HashSlot::default(); 4]; 1],
-            overflow_span: vec![OverflowSpan::default(); 1],
-            overflow: Vec::new(),
-            hash_mask: 0,
-            hash_shift: 24,
-        }
-    }
-
     pub(super) fn with_buckets(bucket_count: usize) -> Self {
         assert!(
             bucket_count.is_power_of_two(),
@@ -61,11 +54,40 @@ impl PhraseIndex {
         }
     }
 
-    /// Sparse-clear and rebuild `self` (and optionally `short2`) from an iterator of
-    /// `(code, offset_in_tails, phrase_bytes)` entries.
+    /// Sparse-clear every bucket touched since the last build, leaving `self` empty.
+    pub(super) fn clear(&mut self, scratch: &mut IndexBuildScratch) {
+        for &bucket_u16 in &scratch.used3 {
+            let bucket = usize::from(bucket_u16);
+            self.hash3[bucket] = [HashSlot::default(); 4];
+            self.overflow_span[bucket] = OverflowSpan::default();
+            self.bucket_nonempty[bucket >> 6] &= !(1u64 << (bucket & 63));
+        }
+        scratch.used3.clear();
+        self.overflow.clear();
+    }
+
+    /// Remap every occupied `HashSlot::code` in-place via `old_to_new` without re-hashing,
+    /// re-sorting, or reallocating.
     ///
-    /// Shared by both [`super::encode::SymbolEncoder::from_symbol_table`] (with `short2 = None`)
-    /// and the trainer ([`super::train`], with `short2 = Some(&mut short2_scratch)`).
+    /// Valid because symbol reordering is a bijection on phrase IDs that preserves phrase bytes,
+    /// lengths, 3-byte hash buckets, and `overflow` sort order.
+    pub(super) fn remap_codes(&mut self, scratch: &IndexBuildScratch, old_to_new: &[u16]) {
+        for &bucket_u16 in &scratch.used3 {
+            for slot in &mut self.hash3[usize::from(bucket_u16)] {
+                if slot.len == 0 {
+                    break;
+                }
+                slot.code = old_to_new[usize::from(slot.code)];
+            }
+        }
+        for slot in &mut self.overflow {
+            slot.code = old_to_new[usize::from(slot.code)];
+        }
+    }
+
+    /// Sparse-clear and rebuild `self` (and optionally `short2`) from an iterator of
+    /// `(code, offset_in_tails, phrase_bytes)` entries in `O(N)` time using 14 length buckets
+    /// (`3..=16` bytes) instead of comparison sorting.
     pub(super) fn rebuild_from_phrases<'a, T: PhraseTail + ?Sized>(
         &mut self,
         scratch: &mut IndexBuildScratch,
@@ -81,15 +103,11 @@ impl PhraseIndex {
         if let Some(s2) = short2.as_deref_mut() {
             s2.clear();
         }
-        for &bucket_u16 in &scratch.used3 {
-            let bucket = usize::from(bucket_u16);
-            self.hash3[bucket] = [HashSlot::default(); 4];
-            self.overflow_span[bucket] = OverflowSpan::default();
-            self.bucket_nonempty[bucket >> 6] &= !(1u64 << (bucket & 63));
+        self.clear(scratch);
+        for bucket in &mut scratch.by_len {
+            bucket.clear();
         }
-        scratch.used3.clear();
-        scratch.long_symbols.clear();
-
+        let mut long_count = 0usize;
         for (code, offset, phrase) in phrases {
             match phrase.len() {
                 // Single-byte phrases resolve through the direct byte table instead.
@@ -102,25 +120,22 @@ impl PhraseIndex {
                 }
                 len => {
                     let word = read_le_prefix8(phrase);
-                    scratch.long_symbols.push((narrow(len), code, offset, word));
+                    scratch.by_len[len - 3].push(HashSlot {
+                        word,
+                        offset,
+                        code,
+                        len: narrow(len),
+                        has_overflow: false,
+                    });
+                    long_count += 1;
                 }
             }
         }
-        scratch
-            .long_symbols
-            .sort_unstable_by_key(|entry| Reverse(entry.0));
         let mut builder = self.begin_build(&mut scratch.overflow_pending);
-        for &(len_u8, code, offset, word) in &scratch.long_symbols {
-            builder.insert_slot(
-                HashSlot {
-                    word,
-                    offset,
-                    code,
-                    len: len_u8,
-                    has_overflow: false,
-                },
-                Some(&mut scratch.used3),
-            );
+        for len_bucket in scratch.by_len.iter().rev() {
+            for &slot in len_bucket {
+                builder.insert_slot(slot, Some(&mut scratch.used3));
+            }
         }
         builder.finish(tails);
         if let Some(s2) = short2 {
@@ -130,7 +145,7 @@ impl PhraseIndex {
             );
         }
         assert!(
-            scratch.used3.len() <= scratch.long_symbols.len(),
+            scratch.used3.len() <= long_count,
             "each long phrase occupies at most one new hash3 bucket"
         );
     }
@@ -456,45 +471,59 @@ impl PhraseIndexBuilder<'_> {
     }
 
     fn finish<T: PhraseTail + ?Sized>(self, tails: &T) {
-        if self.overflow_pending.is_empty() {
-            return;
-        }
-        self.overflow_pending.sort_unstable_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| right.1.len.cmp(&left.1.len))
-                .then_with(|| left.1.word.cmp(&right.1.word))
-                .then_with(|| {
-                    if left.1.len > 8 {
-                        tails.tail_slice(&left.1).cmp(tails.tail_slice(&right.1))
-                    } else {
-                        Ordering::Equal
-                    }
-                })
-        });
-        let mut index = 0usize;
-        while index < self.overflow_pending.len() {
-            let bucket = self.overflow_pending[index].0 as usize;
-            let start = self.index.overflow.len();
-            while index < self.overflow_pending.len()
-                && self.overflow_pending[index].0 as usize == bucket
-            {
-                self.index.overflow.push(self.overflow_pending[index].1);
-                index += 1;
-            }
-            let count = self.index.overflow.len() - start;
-            self.index.overflow_span[bucket] = OverflowSpan {
-                start: narrow(start),
-                count: narrow(count),
-            };
-            self.index.hash3[bucket][3].has_overflow = true;
-        }
-        assert_eq!(
-            self.index.overflow.len(),
-            self.overflow_pending.len(),
-            "every pending overflow slot lands in exactly one bucket span"
+        finalize_overflow(
+            &mut self.index.overflow,
+            &mut self.index.overflow_span,
+            &mut self.index.hash3,
+            self.overflow_pending,
+            tails,
         );
     }
+}
+
+fn finalize_overflow<T: PhraseTail + ?Sized>(
+    overflow: &mut Vec<HashSlot>,
+    overflow_span: &mut [OverflowSpan],
+    hash3: &mut [[HashSlot; 4]],
+    overflow_pending: &mut [(u16, HashSlot)],
+    tails: &T,
+) {
+    if overflow_pending.is_empty() {
+        return;
+    }
+    overflow_pending.sort_unstable_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| right.1.len.cmp(&left.1.len))
+            .then_with(|| left.1.word.cmp(&right.1.word))
+            .then_with(|| {
+                if left.1.len > 8 {
+                    tails.tail_slice(&left.1).cmp(tails.tail_slice(&right.1))
+                } else {
+                    Ordering::Equal
+                }
+            })
+    });
+    let mut index = 0usize;
+    while index < overflow_pending.len() {
+        let bucket = overflow_pending[index].0 as usize;
+        let start = overflow.len();
+        while index < overflow_pending.len() && overflow_pending[index].0 as usize == bucket {
+            overflow.push(overflow_pending[index].1);
+            index += 1;
+        }
+        let count = overflow.len() - start;
+        overflow_span[bucket] = OverflowSpan {
+            start: narrow(start),
+            count: narrow(count),
+        };
+        hash3[bucket][3].has_overflow = true;
+    }
+    assert_eq!(
+        overflow.len(),
+        overflow_pending.len(),
+        "every pending overflow slot lands in exactly one bucket span"
+    );
 }
 
 /// One 16-byte hash slot inside a 64-byte 4-way cache-line bucket (`[HashSlot; 4]`).
@@ -693,7 +722,9 @@ impl Short2Scratch {
 #[derive(Debug)]
 pub(super) struct IndexBuildScratch {
     used3: Vec<u16>,
-    long_symbols: Vec<(u8, u16, u32, u64)>,
+    /// Length-partitioned buckets (`index = len - 3` for `len in 3..=PHRASE_LEN_MAX`) eliminating
+    /// `O(N log N)` comparison sorting during [`PhraseIndex::rebuild_from_phrases`].
+    by_len: [Vec<HashSlot>; LONG_LEN_BUCKETS],
     overflow_pending: Vec<(u16, HashSlot)>,
 }
 
@@ -701,16 +732,8 @@ impl IndexBuildScratch {
     pub(super) fn new() -> Self {
         Self {
             used3: Vec::with_capacity(2048),
-            long_symbols: Vec::with_capacity(SYMBOLS_MAX),
+            by_len: std::array::from_fn(|_| Vec::new()),
             overflow_pending: Vec::with_capacity(512),
-        }
-    }
-
-    pub(super) fn with_capacity(symbol_count: usize) -> Self {
-        Self {
-            used3: Vec::new(),
-            long_symbols: Vec::with_capacity(symbol_count),
-            overflow_pending: Vec::new(),
         }
     }
 }
@@ -795,5 +818,101 @@ mod tests {
             .expect("tail 3-byte fallback");
         assert_eq!(tlen3, 3);
         assert_eq!(slices[usize::from(tcode3)].bytes(&table_bytes), b"aaa");
+    }
+
+    fn overflow_parity_fixture() -> (Vec<u8>, Vec<PhraseSpan>, [u16; 256]) {
+        let mut table_bytes = Vec::new();
+        let mut slices = Vec::new();
+        let mut push_phrase = |bytes: &[u8]| {
+            let offset = table_bytes.len();
+            table_bytes.extend_from_slice(bytes);
+            slices.push(PhraseSpan::new(offset, bytes.len()));
+        };
+        // Mix 2B, 3B, 4B, 8B, and 16B phrases sharing 3-byte and 8-byte prefixes, added in
+        // ascending length order so incremental insertion must evict shorter slots into overflow.
+        push_phrase(b"ab");
+        push_phrase(b"aaa");
+        for i in 0u8..8 {
+            push_phrase(&[b'a', b'a', b'a', b'0' + i]);
+        }
+        for i in 0u8..8 {
+            push_phrase(&[b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'0' + i]);
+        }
+        for i in 0u8..20 {
+            let mut p16 = [b'a'; 16];
+            p16[8] = b'0' + (i / 10);
+            p16[15] = b'0' + (i % 10);
+            push_phrase(&p16);
+        }
+        push_phrase(b"xyz123456");
+
+        let mut single = [0u16; 256];
+        for (b, slot) in single.iter_mut().enumerate() {
+            *slot = narrow(b);
+        }
+        (table_bytes, slices, single)
+    }
+
+    const PARITY_PROBES: &[&[u8]] = &[
+        b"ab_tail",
+        b"aaa3_extra_bytes",
+        b"aaaaaaa5_more_bytes",
+        b"aaaaaaaa1aaaaaa7zzzz",
+        b"aaaaaaaa99999999zzzz",
+        b"xyz123456_end",
+        b"aaa4xx",
+    ];
+
+    #[test]
+    fn remap_codes_matches_table16_rebuild() {
+        let (table_bytes, slices, single) = overflow_parity_fixture();
+        let n = slices.len();
+        let old_to_new: Vec<u16> = (0..n).map(|i| narrow(n - 1 - i)).collect();
+        let mut table16 = vec![[0u8; 16]; n];
+        for (old_id, span) in slices.iter().enumerate() {
+            let new_id = usize::from(old_to_new[old_id]);
+            table16[new_id][..span.len()].copy_from_slice(span.bytes(&table_bytes));
+        }
+
+        let mut ref_index = PhraseIndex::with_buckets(64);
+        let mut ref_scratch = IndexBuildScratch::new();
+        let mut ref_short2 = Short2Scratch::new();
+        ref_index.rebuild_from_phrases(
+            &mut ref_scratch,
+            Some(&mut ref_short2),
+            slices
+                .iter()
+                .enumerate()
+                .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table_bytes))),
+            table_bytes.as_slice(),
+        );
+
+        let mut remapped = ref_index.clone();
+        remapped.remap_codes(&ref_scratch, &old_to_new);
+        for &probe in PARITY_PROBES {
+            let (mut ref_out, mut remap_out) = (Vec::new(), Vec::new());
+            ref_index.for_each_match_with_len(
+                probe,
+                table_bytes.as_slice(),
+                &single,
+                ref_short2.lut(),
+                |len, code| {
+                    let mapped = if len >= 3 {
+                        old_to_new[usize::from(code)]
+                    } else {
+                        code
+                    };
+                    ref_out.push((len, mapped));
+                },
+            );
+            remapped.for_each_match_with_len(
+                probe,
+                table16.as_slice(),
+                &single,
+                ref_short2.lut(),
+                |len, code| remap_out.push((len, code)),
+            );
+            assert_eq!(remap_out, ref_out, "remap_codes parity failed on {probe:?}");
+        }
     }
 }

@@ -204,32 +204,32 @@ impl<'a> TrainingSplit<'a> {
         );
         (out, out_heads, narrow(taken))
     }
+}
 
-    /// Visit a spatially-unbiased subset of `self.train` totaling at least `budget` bytes (or all
-    /// of `self.train` if `budget >= self.train_bytes`), striding with a golden-ratio coprime step
-    /// and zero heap allocations.
-    ///
-    /// Returns `(bytes_visited, visited_all)`.
-    #[inline]
-    pub(super) fn for_each_train_budget(
-        &self,
-        budget: usize,
-        mut visit: impl FnMut(&[u8]),
-    ) -> (usize, bool) {
-        let total = self.train_bytes as usize;
-        if budget >= total {
-            for &row in &self.train {
-                visit(row);
-            }
-            return (total, true);
+/// Visit a spatially-unbiased subset of `src` (whose byte total is `total_bytes`) totaling at
+/// least `budget` bytes (or all of `src` if `budget >= total_bytes`), striding with a
+/// golden-ratio coprime step and zero heap allocations.
+///
+/// Returns `(bytes_visited, visited_all)`.
+#[inline]
+pub(super) fn for_each_strided_budget(
+    src: &[&[u8]],
+    total_bytes: usize,
+    budget: usize,
+    mut visit: impl FnMut(&[u8]),
+) -> (usize, bool) {
+    if budget >= total_bytes {
+        for &row in src {
+            visit(row);
         }
-        let visited = visit_strided_budget(&self.train, budget, &mut visit);
-        assert!(
-            visited > 0,
-            "a non-empty training split with positive budget always visits at least one byte"
-        );
-        (visited, visited >= total)
+        return (total_bytes, true);
     }
+    let visited = visit_strided_budget(src, budget, &mut visit);
+    assert!(
+        visited > 0,
+        "a non-empty training slice with positive budget always visits at least one byte"
+    );
+    (visited, visited >= total_bytes)
 }
 
 /// Visit slices from `src` in golden-ratio coprime order until at least `budget` bytes are seen.
