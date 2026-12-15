@@ -8,10 +8,10 @@
 //! form.
 
 use super::super::index::Short2Scratch;
-use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX};
+use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use super::bpe::{
-    BYTES_PER_SLOT, BpeWorkspace, POOL_CAP, REFILL_ROUNDS_MAX, TOKEN_SENTINEL, U12_CODE_BYTES,
-    multi_byte_net_gain, prune_selected_symbols,
+    BYTES_PER_SLOT, BpeWorkspace, POOL_CAP, REFILL_ROUNDS_MAX, TOKEN_SENTINEL, multi_byte_net_gain,
+    prune_selected_symbols,
 };
 use super::sample::for_each_strided_budget;
 use crate::util::narrow;
@@ -30,7 +30,7 @@ pub(super) struct LpmBpeStage<'a> {
     pub(super) final_cap: u16,
     pub(super) rounds: u8,
     pub(super) projected_raw: u64,
-    pub(super) is_u12: bool,
+    pub(super) width: SymbolWidth,
 }
 
 /// Active greedy matcher tier determined by the maximum live phrase length.
@@ -118,7 +118,7 @@ pub(super) fn run_lpm_bpe(
         "all mandatory single-byte fallback phrases fit in final_cap"
     );
 
-    bpe.pairs.prepare(stage.is_u12);
+    bpe.pairs.prepare(stage.width);
     bpe.seed_active_singles(stage.present, distinct_bytes);
     let mut live_ids: Vec<u16> = Vec::with_capacity(final_cap.clamp(256, SYMBOLS_MAX));
     live_ids.extend(0..narrow::<u16, _>(distinct_bytes));
@@ -185,7 +185,7 @@ fn finalize_lpm_usage_and_prune(
         usize::from(stage.distinct_bytes),
         usize::from(stage.final_cap),
         full_scale,
-        stage.is_u12,
+        stage.width,
     );
     (selected, final_tokens)
 }
@@ -217,7 +217,6 @@ fn run_lpm_round(
 ) -> RoundOutcome {
     let final_cap = usize::from(stage.final_cap);
     let train_bytes = stage.train_bytes as usize;
-    let code_bytes = if stage.is_u12 { U12_CODE_BYTES } else { 1.0 };
     let round = usize::from(ctx.round);
     let rounds = usize::from(ctx.rounds);
     let geo_cap = if round < rounds {
@@ -248,12 +247,14 @@ fn run_lpm_round(
     } else {
         (stage.projected_raw as f64) / (visited_bytes as f64)
     };
-    let active_syms = count_active_live(bpe, live_ids, round_scale, stage.is_u12);
+    let active_syms = count_active_live(bpe, live_ids, round_scale, stage.width);
     let rem_slots = final_cap.saturating_sub(active_syms);
     // Stop U12 refill rounds once the table is within 3% (`final_cap / 32`) of full so we don't
     // spend an extra full `PhraseIndex` scan chasing a few dozen low-gain tail phrases. Keep
     // refilling U8 down to `rem_slots == 0` since every slot matters on a 256-entry table.
-    if rem_slots == 0 || (stage.is_u12 && round >= rounds && rem_slots <= final_cap / 32) {
+    if rem_slots == 0
+        || (stage.width == SymbolWidth::U12 && round >= rounds && rem_slots <= final_cap / 32)
+    {
         return round_stop_outcome(visited_all);
     }
     let add_budget = if round < rounds {
@@ -267,12 +268,14 @@ fn run_lpm_round(
         add_budget,
         round_scale,
         visited_all,
-        stage.is_u12,
+        stage.width,
     );
-    if bpe
-        .pairs
-        .collect_candidates(&bpe.active_lens, add_budget, code_bytes, round_scale)
-        == 0
+    if bpe.pairs.collect_candidates(
+        &bpe.active_lens,
+        add_budget,
+        stage.width.code_bytes(),
+        round_scale,
+    ) == 0
     {
         return round_stop_outcome(visited_all);
     }
@@ -423,7 +426,7 @@ fn count_active_live(
     bpe: &BpeWorkspace,
     live_ids: &[u16],
     train_scale: f64,
-    is_u12: bool,
+    width: SymbolWidth,
 ) -> usize {
     let mut active_syms = 0usize;
     for &id in live_ids {
@@ -434,7 +437,7 @@ fn count_active_live(
             continue;
         }
         let hits = u64::from(bpe.symbol_counts[idx]);
-        if hits > 0 && multi_byte_net_gain(hits, len, train_scale, is_u12).is_some() {
+        if hits > 0 && multi_byte_net_gain(hits, len, train_scale, width).is_some() {
             active_syms += 1;
         }
     }
@@ -451,7 +454,7 @@ fn prune_live_ids(
     add_budget: usize,
     train_scale: f64,
     evict_zero_hits: bool,
-    is_u12: bool,
+    width: SymbolWidth,
 ) {
     if evict_zero_hits {
         live_ids.retain(|&id| {
@@ -472,7 +475,7 @@ fn prune_live_ids(
             let idx = usize::from(id);
             let len = usize::from(bpe.active_lens[idx]);
             len > 1
-                && multi_byte_net_gain(u64::from(bpe.symbol_counts[idx]), len, train_scale, is_u12)
+                && multi_byte_net_gain(u64::from(bpe.symbol_counts[idx]), len, train_scale, width)
                     .is_none()
         })
         .map(|id| (bpe.symbol_counts[usize::from(id)], id))

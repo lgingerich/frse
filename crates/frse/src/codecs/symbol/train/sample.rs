@@ -204,21 +204,6 @@ impl<'a> TrainingSplit<'a> {
         );
         (out, out_heads, narrow(taken))
     }
-
-    /// Visit a spatially-unbiased subset of `self.train` totaling at least `budget` bytes (or all
-    /// of `self.train` if `budget >= self.train_bytes`), striding with a golden-ratio coprime step
-    /// and zero heap allocations.
-    ///
-    /// Returns `(bytes_visited, visited_all)`.
-    #[inline]
-    #[cfg(test)]
-    pub(super) fn for_each_train_budget(
-        &self,
-        budget: usize,
-        visit: impl FnMut(&[u8]),
-    ) -> (usize, bool) {
-        for_each_strided_budget(&self.train, self.train_bytes as usize, budget, visit)
-    }
 }
 
 /// Visit a spatially-unbiased subset of `src` (whose byte total is `total_bytes`) totaling at

@@ -3,7 +3,7 @@
 
 use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Scratch};
 use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
-use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, fnv64_parts};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, PrefixHashMatcher, fnv64_parts};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Empty-slot sentinel for [`PairSlot::key`].
@@ -24,10 +24,10 @@ const _: () = assert!(PAIR_TABLE_SIZE_U8 <= PAIR_TABLE_SIZE_U12);
 pub(super) const POOL_CAP: usize = 16_384;
 /// Capacity of `FlatPhraseSet` (`2 * POOL_CAP`), keeping load factor strictly `< 50%`.
 const DEDUP_CAPACITY: usize = 2 * POOL_CAP;
-/// Row separator in the flat in-place token stream (disjoint from all symbol IDs `< POOL_CAP`).
+/// Sentinel symbol ID representing "no previous token" during adjacent-pair scanning (disjoint
+/// from all symbol IDs `< POOL_CAP`).
 pub(super) const TOKEN_SENTINEL: u16 = u16::MAX;
 const _: () = assert!(POOL_CAP < TOKEN_SENTINEL as usize);
-const _: () = assert!(POOL_CAP.is_multiple_of(64));
 const _: () = assert!(DEDUP_CAPACITY.is_power_of_two());
 
 /// Training sample bytes budgeted per target dictionary slot (`64 * K`: `16 KiB` for `U8`, up to
@@ -37,8 +37,6 @@ pub(super) const BYTES_PER_SLOT: usize = 64;
 /// vacated by dead stepping stones or overlapping merges in the final round.
 pub(super) const REFILL_ROUNDS_MAX: usize = 4;
 
-/// Wide-candidate (`U12`) code width in bytes (`12` bits = `1.5` bytes/token).
-pub(super) const U12_CODE_BYTES: f64 = 1.5;
 /// Good-Turing-style discount on each training hit before scaling it to the block: phrases were
 /// merged because they were frequent in the training sample, which overstates their true rate.
 const TRAIN_HIT_DISCOUNT: f64 = 0.75;
@@ -208,7 +206,7 @@ impl CandidateTable {
 
 /// Open-addressed deduplication set of byte slices stored inside a [`CandidateTable`].
 #[derive(Debug)]
-pub(super) struct FlatPhraseSet {
+struct FlatPhraseSet {
     hashes: Vec<u64>,
     ids: Vec<u16>,
     /// `capacity - 1` for a power-of-two capacity.
@@ -231,7 +229,7 @@ impl FlatPhraseSet {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    fn clear(&mut self) {
         for &slot in &self.touched {
             self.hashes[slot as usize] = 0;
         }
@@ -239,7 +237,7 @@ impl FlatPhraseSet {
     }
 
     #[inline]
-    pub(super) fn insert_or_get(
+    fn insert_or_get(
         &mut self,
         hash: u64,
         parts: &[&[u8]],
@@ -353,12 +351,11 @@ impl PairTable {
         }
     }
 
-    pub(super) fn prepare(&mut self, is_u12: bool) {
+    pub(super) fn prepare(&mut self, width: SymbolWidth) {
         self.clear();
-        let target_size = if is_u12 {
-            PAIR_TABLE_SIZE_U12
-        } else {
-            PAIR_TABLE_SIZE_U8
+        let target_size = match width {
+            SymbolWidth::U12 => PAIR_TABLE_SIZE_U12,
+            SymbolWidth::U8 => PAIR_TABLE_SIZE_U8,
         };
         if self.slots.len() < target_size {
             self.slots.resize(target_size, PairSlot::EMPTY);
@@ -472,6 +469,115 @@ impl PairTable {
     }
 }
 
+/// Borrowed handle proving that `index`, `single`, and `short2_lut` currently hold `table`'s
+/// phrases, eliminating implicit `bpe.loaded == Some(slot)` call-order assumptions.
+pub(super) struct LoadedCandidate<'a> {
+    table: &'a mut CandidateTable,
+    index: &'a PhraseIndex,
+    single: &'a [u16; 256],
+    short2_lut: &'a [u16],
+}
+
+impl LoadedCandidate<'_> {
+    #[inline]
+    pub(super) fn table(&self) -> &CandidateTable {
+        self.table
+    }
+
+    /// Count greedy longest-match body tokens for `source` (without `LongPrefix` matching).
+    #[inline(always)]
+    pub(super) fn count_body_tokens(&self, source: &[u8]) -> usize {
+        let mut tokens = 0usize;
+        self.index.for_each_match(
+            source,
+            self.table.bytes.as_slice(),
+            self.single,
+            self.short2_lut,
+            |code| {
+                assert_ne!(
+                    code,
+                    u16::MAX,
+                    "every byte in probed input has a single-byte fallback"
+                );
+                tokens += 1;
+            },
+        );
+        tokens
+    }
+
+    /// Count greedy tokens for `source`, stripping any matching token-0 `LongPrefix` on row heads.
+    #[inline(always)]
+    pub(super) fn count_row_tokens(
+        &self,
+        source: &[u8],
+        is_head: bool,
+        lp_matcher: &PrefixHashMatcher,
+    ) -> usize {
+        let (lp_tok, body) = if is_head
+            && !lp_matcher.is_empty()
+            && let Some((plen, _)) =
+                lp_matcher.match_table(source, &self.table.lp_offsets, &self.table.lp_bytes)
+        {
+            (1usize, &source[plen..])
+        } else {
+            (0usize, source)
+        };
+        lp_tok + self.count_body_tokens(body)
+    }
+
+    /// Count greedy tokens across `(samples, is_head)` using the table's attached `LongPrefix`es,
+    /// optionally recording per-phrase body hit counts into `self.table.usage` so
+    /// `materialize_winner` packs hot phrases into the first cache lines of `table16`/`lens_pad`.
+    pub(super) fn count_samples(
+        &mut self,
+        samples: &[&[u8]],
+        is_head: &[bool],
+        record_usage: bool,
+    ) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
+        let lp_matcher =
+            PrefixHashMatcher::from_table(&self.table.lp_offsets, &self.table.lp_bytes);
+        if !record_usage {
+            return samples
+                .iter()
+                .zip(is_head)
+                .map(|(&row, &head)| self.count_row_tokens(row, head, &lp_matcher))
+                .sum();
+        }
+        self.table.usage.fill(0);
+        let mut tokens = 0usize;
+        for (&row, &head) in samples.iter().zip(is_head) {
+            let body = if head
+                && !lp_matcher.is_empty()
+                && let Some((plen, _)) =
+                    lp_matcher.match_table(row, &self.table.lp_offsets, &self.table.lp_bytes)
+            {
+                tokens += 1;
+                &row[plen..]
+            } else {
+                row
+            };
+            self.index.for_each_match(
+                body,
+                self.table.bytes.as_slice(),
+                self.single,
+                self.short2_lut,
+                |code| {
+                    assert_ne!(
+                        code,
+                        u16::MAX,
+                        "every byte in probed input has a single-byte fallback"
+                    );
+                    self.table.usage[usize::from(code)] += 1;
+                    tokens += 1;
+                },
+            );
+        }
+        tokens
+    }
+}
 /// Reusable `Geo-LPM-BPE` training workspace owned by [`super::EncodeScratch`].
 #[derive(Debug)]
 pub(super) struct BpeWorkspace {
@@ -523,28 +629,40 @@ impl BpeWorkspace {
         }
     }
 
-    /// Ensure `self.index`, `self.loaded_single`, and `short2` hold `slot`, skipping the rebuild
-    /// when `self.loaded == Some(slot)`.
-    pub(super) fn ensure_loaded(&mut self, slot: TableSlot, short2: &mut Short2Scratch) {
-        if self.loaded == Some(slot) {
-            return;
+    /// Ensure `self.index`, `self.loaded_single`, and `short2` hold `slot` (skipping the rebuild
+    /// when `self.loaded == Some(slot)`), returning a [`LoadedCandidate`] handle that enforces the
+    /// loaded invariant at compile time.
+    pub(super) fn load<'a>(
+        &'a mut self,
+        slot: TableSlot,
+        short2: &'a mut Short2Scratch,
+    ) -> LoadedCandidate<'a> {
+        if self.loaded != Some(slot) {
+            let table = match slot {
+                TableSlot::U8Stash => &self.u8_stash,
+                TableSlot::Active => &self.active,
+            };
+            table.populate_single(&mut self.loaded_single);
+            self.index.rebuild_from_phrases(
+                &mut self.index_build,
+                Some(short2),
+                table.spans.iter().enumerate().map(|(id, span)| {
+                    (narrow(id), narrow(span.offset()), span.bytes(&table.bytes))
+                }),
+                table.bytes.as_slice(),
+            );
+            self.loaded = Some(slot);
         }
         let table = match slot {
-            TableSlot::U8Stash => &self.u8_stash,
-            TableSlot::Active => &self.active,
+            TableSlot::U8Stash => &mut self.u8_stash,
+            TableSlot::Active => &mut self.active,
         };
-        table.populate_single(&mut self.loaded_single);
-        self.index.rebuild_from_phrases(
-            &mut self.index_build,
-            Some(short2),
-            table
-                .spans
-                .iter()
-                .enumerate()
-                .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table.bytes))),
-            table.bytes.as_slice(),
-        );
-        self.loaded = Some(slot);
+        LoadedCandidate {
+            table,
+            index: &self.index,
+            single: &self.loaded_single,
+            short2_lut: short2.lut(),
+        }
     }
 
     /// Copy `selected` phrases from `self.active` into `self.u8_stash`, invalidating `loaded` if
@@ -606,6 +724,7 @@ impl BpeWorkspace {
                     is_new,
                     "single bytes are inserted once in ascending byte order"
                 );
+                self.active.usage.push(1);
                 self.active_lens.push(1);
                 self.loaded_single[usize::from(byte)] = id;
             }
@@ -699,7 +818,7 @@ pub(super) fn multi_byte_net_gain(
     hits: u64,
     phrase_len: usize,
     train_scale: f64,
-    is_u12: bool,
+    width: SymbolWidth,
 ) -> Option<f64> {
     let hits_min = if train_scale <= 1.0 { 2 } else { 1 };
     if hits < hits_min {
@@ -707,8 +826,7 @@ pub(super) fn multi_byte_net_gain(
     }
     let scale_extra = (train_scale - 1.0).max(0.0);
     let expected = (hits as f64) + ((hits as f64) - TRAIN_HIT_DISCOUNT).max(0.0) * scale_extra;
-    let code_bytes = if is_u12 { U12_CODE_BYTES } else { 1.0 };
-    let saving_per_hit = (phrase_len as f64) - code_bytes;
+    let saving_per_hit = (phrase_len as f64) - width.code_bytes();
     let wire_cost = (1 + phrase_len) as f64;
     let net_gain = expected * saving_per_hit - wire_cost;
     (net_gain > 0.0).then_some(net_gain)
@@ -721,7 +839,7 @@ pub(super) fn prune_selected_symbols(
     distinct_bytes: usize,
     final_cap: usize,
     train_scale: f64,
-    is_u12: bool,
+    width: SymbolWidth,
 ) -> Vec<usize> {
     let mut singles = Vec::with_capacity(distinct_bytes);
     let mut multis: Vec<(usize, usize)> = Vec::with_capacity(active.spans.len());
@@ -732,7 +850,7 @@ pub(super) fn prune_selected_symbols(
             continue;
         }
         let hits = active.usage[id];
-        if let Some(net_gain) = multi_byte_net_gain(hits, phrase_len, train_scale, is_u12) {
+        if let Some(net_gain) = multi_byte_net_gain(hits, phrase_len, train_scale, width) {
             multis.push((f64_to_usize(net_gain * 100.0), id));
         }
     }
