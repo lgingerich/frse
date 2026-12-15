@@ -250,4 +250,4 @@ Invariants:
 
 ## 4. Verification & Determinism
 
-Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, hardened untrusted-input rejection, and `"FRSD"` shared dictionary safety are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, `crates/frse/tests/integration/shared_dict.rs`, and `crates/frse/src/block/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.
+Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, hardened untrusted-input rejection, `"FRSD"` shared dictionary safety, and `RowLz` wire safety are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, `crates/frse/tests/integration/shared_dict.rs`, `crates/frse/tests/integration/row_lz.rs`, and `crates/frse/src/block/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.

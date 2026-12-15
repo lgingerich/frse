@@ -70,7 +70,11 @@
 //!   value + offset buffers (`i32`, `u32`, `i64`), 16-byte German-string views, and LSB-first
 //!   validity bitmaps.
 //! - [`FrseBuf<B>`] & [`FrsePage<'a>`]: zero-copy page handles (`open`, `open_trusted`,
-//!   `verify_checksum`) with `O(1)` trusted open and zero payload copies.
+//!   `open_with_dict`, `open_trusted_with_dict`, `verify_checksum`) with `O(1)` trusted open and
+//!   zero payload copies.
+//! - [`FrseSharedDict`]: pure byte-serializable `"FRSD"` v1 external symbol dictionary amortizing
+//!   symbol-table bytes and BPE training across multiple pages (`train_shared_dict`,
+//!   `encode_with_dict`, `open_with_dict`).
 //! - [`WholeDictView`] (`page.whole_dictionary()`): zero-expansion dictionary export for Arrow
 //!   `DictionaryArray` / `StringViewArray` construction and zero-copy buffer slicing.
 //!

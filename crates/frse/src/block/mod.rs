@@ -6,6 +6,9 @@
 //! Submodules:
 //! - [`layout`]: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire header, section directory,
 //!   [`DecodeOptions`], and `Copy` layout state machine.
+//! - [`shared_dict`]: Byte-serializable `"FRSD"` v1 [`FrseSharedDict`] for cross-page symbol-table
+//!   amortization without container coupling.
+//! - [`wire_cost`]: Single-source-of-truth wire-length formulas shared across planner and emitters.
 //! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
 //! - [`page`]: Zero-copy [`FrsePage`], generic buffer owner [`FrseBuf`], [`PageDecoder`],
 //!   [`PageFilter`], [`PagePruner`], [`PageRows`], and [`WholeDictView`].

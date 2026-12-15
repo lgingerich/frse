@@ -1,6 +1,6 @@
 # Benchmarks
 
-`cargo bench --bench frse` compares FRSE against the official C++ string codecs (FSST, OptFSST, OnPair16) and Parquet/block baselines (`RLE_DICT`, `DELTA_BA`, `DELTA_LEN`, `DELTA_LEN+Zstd3`, `PLAIN+LZ4`, `PLAIN+Zstd3`, `RLE_DICT+Zstd3`, `DELTA_BA+Zstd3`).
+`cargo bench --bench frse` compares FRSE against the official C++ string codecs (FSST, OptFSST, OnPair16) and Parquet/block baselines (`RLE_DICT`, `DELTA_BA`, `DELTA_LEN`, `DELTA_LEN+Zstd3`, `Zstd-CDict`, `PLAIN+LZ4`, `PLAIN+Zstd3`, `RLE_DICT+Zstd3`, `DELTA_BA+Zstd3`), using a fair SIMD two-byte `Dec+Scan` substring baseline (`simd_contains`).
 
 - [`frse/`](frse): the benchmark CLI (`real.rs` is the canonical runner for all real-world and synthetic suites).
 - [`ffi/`](ffi): dev-only FFI wrappers (`official_baselines`) around the upstream C++ codecs, linked against prebuilt libraries in `.bench_vendor/`. Not needed to build or test the library.
@@ -53,6 +53,12 @@ cargo bench --bench frse -- apis --block-kb 4
 
 # 4D adversarial stress matrix (size, row length, nullability, entropy, skew)
 cargo bench --bench frse -- stress_4d
+
+# Planner-vs-Oracle regret, granular feature ablation, and worst-20 error analysis
+cargo bench --bench frse --features ablation -- oracle --split dev --block-kb 1024
+
+# Cross-page FrseSharedDict vs self-contained FRSE, DL+Zstd3, and Zstd-CDict (32 KiB)
+cargo bench --bench frse -- shared_dict --split dev --block-kb 64
 
 # frse-arrow (crates/frse-arrow/benches/arrow.rs): encode_arrow, decode_all, and every
 # FrsePageArrowExt decode (binary/string/view/dictionary arrays, range and take) on the same

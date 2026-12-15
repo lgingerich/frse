@@ -30,20 +30,20 @@ pub(crate) const DECODE_BUFFER_PADDING: u32 = 64;
 ///
 /// Centralizes symbol dictionary capacity, BPE training depth, dictionary compaction, and
 /// decode-speed Pareto margins:
-/// - [`Self::Fast`]: U8-only (`256` symbols), 5 BPE rounds, 5% indirection margin.
-/// - [`Self::Balanced`] *(default)*: U8+U12 (`4096` symbols), 10 BPE rounds, 3% indirection/U12
+/// - [`Self::Fast`]: U8-only (`256` symbols), 2 BPE rounds, 5% indirection margin.
+/// - [`Self::Balanced`] *(default)*: U8+U12 (`4096` symbols), 4 BPE rounds, 3% indirection/U12
 ///   margin.
-/// - [`Self::Best`]: U8+U12 (`4096` symbols), 12 BPE rounds, 0% Pareto margins (minimum wire
+/// - [`Self::Best`]: U8+U12 (`4096` symbols), 5 BPE rounds, 0% Pareto margins (minimum wire
 ///   bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompressionLevel {
-    /// Fastest encode/decode preset: U8-only (`256` symbols), 5 BPE rounds, 5% indirection margin.
+    /// Fastest encode/decode preset: U8-only (`256` symbols), 2 BPE rounds, 5% indirection margin.
     Fast,
-    /// Default balanced preset: U8+U12 (`4096` symbols), 10 BPE rounds, 3% indirection/U12
+    /// Default balanced preset: U8+U12 (`4096` symbols), 4 BPE rounds, 3% indirection/U12
     /// margin.
     #[default]
     Balanced,
-    /// Maximum compression preset: U8+U12 (`4096` symbols), 12 BPE rounds, 0% Pareto margins.
+    /// Maximum compression preset: U8+U12 (`4096` symbols), 5 BPE rounds, 0% Pareto margins.
     Best,
 }
 

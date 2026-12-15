@@ -1,7 +1,9 @@
 //! Stage 2 (within-row residual coding) encoders:
 //! - Bounded-alphabet SIMD radix packing (`SkeletonNibble16`, `Nibble16`, `Radix64`) with optional
 //!   PFOR sparse exception patching.
-//! - Learned zero-escape phrase symbol tables (`Symbol`, `U8` / `U12`).
+//! - Learned zero-escape phrase symbol tables (`Symbol`, `U8` / `U12`, embedded or external
+//!   [`FrseSharedDict`]).
+//! - Strict-`O(1)` random-access preset-dictionary row-local LZ77 (`RowLz`).
 //! - Uncompressed literal fallback (`Raw`).
 
 use std::sync::Arc;

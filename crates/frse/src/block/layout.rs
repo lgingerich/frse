@@ -17,7 +17,8 @@
 //! │   bit   0      FLAG_IS_WHOLE_DICT            (1 = WholeDictionary wrapper)  │
 //! │   bit   1      FLAG_PREFIX_DELTA16           (0 = Direct, 1 = Delta16)      │
 //! │   bits  2..=4  residual_mode                 (0=Empty, 1=Raw, 2=Symbol,     │
-//! │                                               3=Skel16, 4=Nib16, 5=Radix64) │
+//! │                                               3=Skel16, 4=Nib16, 5=Radix64, │
+//! │                                               6=RowLz)                      │
 //! │   bit   5      FLAG_HAS_NULLS                (1 = at least one NULL row)    │
 //! │   bit   6      FLAG_ALL_NULL                 (1 = every row NULL)           │
 //! │   bit   7      FLAG_HAS_EXCEPTIONS           (1 = [6] EXCEPTIONS, Radix)    │

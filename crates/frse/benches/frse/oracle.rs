@@ -1115,12 +1115,12 @@ mod shared_dict_bench {
             }
             let self_dec_s = (td.elapsed().as_secs_f64() / 3.0).max(1e-9);
 
-            // 2. Streaming SharedDict (first <= 256 KiB)
+            // 2. Streaming SharedDict (first <= 512 KiB)
             let stream_sample = collect_streaming_sample(&blocks);
             let (stream_bytes, d_stream, ext_s, _, stream_enc_s, stream_dec_s) =
                 bench_shared_variant(&blocks, &stream_sample, &mut enc);
 
-            // 3. Strided SharedDict (strided <= 256 KiB across column)
+            // 3. Strided SharedDict (strided <= 512 KiB across column)
             let stride_sample = collect_strided_sample(&blocks);
             let (stride_bytes, d_stride, ext_t, _, stride_enc_s, stride_dec_s) =
                 bench_shared_variant(&blocks, &stride_sample, &mut enc);
