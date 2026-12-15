@@ -596,9 +596,12 @@ fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
 
     let dict_start = builder.begin_section(SLOT_DICT_PAGE);
     emit_whole_dict_page_appending(
-        &anchor_offsets,
-        &anchor_data,
-        all_ascii,
+        DictPageInput {
+            offsets: &anchor_offsets,
+            data: &anchor_data,
+            ids_wire_len: mini_ids.indexed_wire_len(),
+            all_ascii,
+        },
         config,
         scratch,
         builder.buf_mut(),
@@ -625,25 +628,31 @@ fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
 /// `FrsePage` (`FLAG_SORTED_UNIQUE`, `whole_dictionary = false`, `store_validity = false`,
 /// `checksum = false`), keeping zero-copy `Direct + Raw` when `anchor_data.len() < 512` or when
 /// compression does not clear `anchor_compact_margin_percent()`.
-fn emit_whole_dict_page_appending(
-    anchor_offsets: &[u32],
-    anchor_data: &[u8],
+struct DictPageInput<'a> {
+    offsets: &'a [u32],
+    data: &'a [u8],
+    ids_wire_len: usize,
     all_ascii: bool,
+}
+
+fn emit_whole_dict_page_appending(
+    input: DictPageInput<'_>,
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
-    let distinct = anchor_offsets.len() - 1;
-    let row_lens_wire = wire_cost::indexed_packed_u32_lens_wire_len(anchor_offsets);
+    let distinct = input.offsets.len() - 1;
+    let row_lens_wire = wire_cost::indexed_packed_u32_lens_wire_len(input.offsets);
     let flat_page_len =
-        wire_cost::flat_dict_page_wire_len(narrow(distinct), row_lens_wire, anchor_data.len());
+        wire_cost::flat_dict_page_wire_len(narrow(distinct), row_lens_wire, input.data.len());
+    let flat_whole_page_len = flat_page_len.saturating_add(input.ids_wire_len);
 
-    if anchor_data.len() >= COMPACT_ANCHOR_MIN_BYTES {
+    if input.data.len() >= COMPACT_ANCHOR_MIN_BYTES {
         let dict_config = config
             .with_whole_dictionary(false)
             .with_store_validity(false)
             .with_checksum(false);
-        let dict_rows = FlatRows::new_at(anchor_data, anchor_offsets, None, 0)
+        let dict_rows = FlatRows::new_at(input.data, input.offsets, None, 0)
             .expect("sorted whole-dictionary anchor offsets are valid");
         let start = out.len();
         encode_framed_appending(dict_rows, &dict_config, FLAG_SORTED_UNIQUE, scratch, out)?;
@@ -654,13 +663,17 @@ fn emit_whole_dict_page_appending(
             (mode_flags & (FLAG_HAS_CONST_PREFIX | FLAG_RADIX_MULTI_PREFIX)) != 0;
         let is_direct_raw = !has_extra_framing && mode_bits == ((ResidualMode::Raw as u16) << 2);
         let compact_max_pct = 100 - config.anchor_compact_margin_percent();
-        if is_direct_raw || compact_len * 100 <= flat_page_len * compact_max_pct {
+        let page_savings_ok = flat_page_len.saturating_sub(compact_len) * 100
+            >= flat_whole_page_len * config.indirection_margin_percent();
+        if is_direct_raw
+            || (compact_len * 100 <= flat_page_len * compact_max_pct && page_savings_ok)
+        {
             return Ok(());
         }
         out.truncate(start);
     }
 
-    emit_direct_raw_dict_page_appending(anchor_offsets, anchor_data, all_ascii, out)
+    emit_direct_raw_dict_page_appending(input.offsets, input.data, input.all_ascii, out)
 }
 
 fn emit_direct_raw_dict_page_appending(
@@ -1459,12 +1472,9 @@ mod tests {
     }
 
     #[test]
-    fn frse_encoder_estimate_tracks_best_level_urls() {
-        let mut best_encoder = FrseEncoder::with_config(
-            CodecConfig::default()
-                .with_compression_level(crate::CompressionLevel::Best)
-                .with_whole_dictionary(false),
-        );
+    fn frse_encoder_estimate_tracks_default_urls() {
+        let mut encoder =
+            FrseEncoder::with_config(CodecConfig::default().with_whole_dictionary(false));
         let urls: Vec<Vec<u8>> = (0..4096usize)
             .map(|i| {
                 format!(
@@ -1478,10 +1488,10 @@ mod tests {
             })
             .collect();
         let url_slices: Vec<&[u8]> = urls.iter().map(Vec::as_slice).collect();
-        let url_est = best_encoder
+        let url_est = encoder
             .estimate(EncodeInput::slices(&url_slices))
             .expect("url est");
-        let url_buf = best_encoder
+        let url_buf = encoder
             .encode(EncodeInput::slices(&url_slices))
             .expect("url enc");
         let url_actual = url_buf.compressed_bytes() as u64;
@@ -1498,7 +1508,6 @@ mod tests {
     fn frse_encoder_estimate_is_unbiased_on_prose_and_unique_blocks() {
         let mut encoder = FrseEncoder::with_config(
             CodecConfig::default()
-                .with_compression_level(crate::CompressionLevel::Best)
                 .with_whole_dictionary(false)
                 .with_store_validity(false),
         );
@@ -1570,7 +1579,6 @@ mod tests {
     fn frse_encoder_estimate_rejects_random_binary_overfitting() {
         let mut encoder = FrseEncoder::with_config(
             CodecConfig::default()
-                .with_compression_level(crate::CompressionLevel::Best)
                 .with_whole_dictionary(false)
                 .with_store_validity(false),
         );

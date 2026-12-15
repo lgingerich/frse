@@ -889,7 +889,7 @@ fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target: &mut [u8])
 // ================================================================================================
 
 #[inline(always)]
-fn copy_flat_entry_simd<S: Simd, const WIDTH: usize>(
+fn copy_flat_entry_simd<S: Simd>(
     simd: S,
     flat: &[u8],
     start: usize,
@@ -898,18 +898,24 @@ fn copy_flat_entry_simd<S: Simd, const WIDTH: usize>(
     write_off: u32,
 ) -> u32 {
     let dst = write_off as usize;
-    if len <= WIDTH && start + WIDTH <= flat.len() && dst + WIDTH <= output.len() {
+    if len <= 16 && start + 16 <= flat.len() && dst + 16 <= output.len() {
         u8x16::from_slice(simd, &flat[start..start + 16]).store_slice(&mut output[dst..dst + 16]);
-        if WIDTH >= 32 {
-            u8x16::from_slice(simd, &flat[start + 16..start + 32])
-                .store_slice(&mut output[dst + 16..dst + 32]);
-        }
-        if WIDTH >= 64 {
-            u8x16::from_slice(simd, &flat[start + 32..start + 48])
-                .store_slice(&mut output[dst + 32..dst + 48]);
-            u8x16::from_slice(simd, &flat[start + 48..start + 64])
-                .store_slice(&mut output[dst + 48..dst + 64]);
-        }
+        return write_off + narrow::<u32, _>(len);
+    }
+    if len <= 32 && start + 32 <= flat.len() && dst + 32 <= output.len() {
+        u8x16::from_slice(simd, &flat[start..start + 16]).store_slice(&mut output[dst..dst + 16]);
+        u8x16::from_slice(simd, &flat[start + 16..start + 32])
+            .store_slice(&mut output[dst + 16..dst + 32]);
+        return write_off + narrow::<u32, _>(len);
+    }
+    if len <= 64 && start + 64 <= flat.len() && dst + 64 <= output.len() {
+        u8x16::from_slice(simd, &flat[start..start + 16]).store_slice(&mut output[dst..dst + 16]);
+        u8x16::from_slice(simd, &flat[start + 16..start + 32])
+            .store_slice(&mut output[dst + 16..dst + 32]);
+        u8x16::from_slice(simd, &flat[start + 32..start + 48])
+            .store_slice(&mut output[dst + 32..dst + 48]);
+        u8x16::from_slice(simd, &flat[start + 48..start + 64])
+            .store_slice(&mut output[dst + 48..dst + 64]);
         return write_off + narrow::<u32, _>(len);
     }
     output[dst..dst + len].copy_from_slice(&flat[start..start + len]);
@@ -920,15 +926,14 @@ fn copy_flat_entry_simd<S: Simd, const WIDTH: usize>(
 struct FlatDictSlice<'a> {
     data: &'a [u8],
     offsets: &'a [u32],
-    max_entry_len: u32,
 }
 
 #[inline(always)]
-fn fill_repeated_entry(
+fn fill_repeated_entry<S: Simd>(
+    simd: S,
     entry: &[u8],
     count: usize,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
+    out: &mut RangeOut<'_>,
     write_off: &mut u32,
     out_row: &mut usize,
 ) {
@@ -936,22 +941,63 @@ fn fill_repeated_entry(
     let start_row = *out_row;
     let mut off = *write_off;
     if len == 0 {
-        row_offsets[start_row + 1..start_row + 1 + count].fill(off);
+        out.row_offsets[start_row + 1..start_row + 1 + count].fill(off);
         *out_row = start_row + count;
         return;
     }
     let dst_start = off as usize;
     let total_bytes = len * count;
-    // Seed the first copy, then double via `copy_within` (O(log count) memcpys at memory BW).
-    output[dst_start..dst_start + len].copy_from_slice(entry);
-    let mut filled = len;
-    while filled < total_bytes {
-        let step = filled.min(total_bytes - filled);
-        output.copy_within(dst_start..dst_start + step, dst_start + filled);
-        filled += step;
+    let end = dst_start + total_bytes;
+    let out_len = out.output.len();
+    if len == 1 {
+        out.output[dst_start..end].fill(entry[0]);
+    } else if len <= 16 {
+        let copies = 16 / len;
+        let stride = copies * len;
+        let mut buf = [0u8; 16];
+        for c in 0..copies {
+            buf[c * len..(c + 1) * len].copy_from_slice(entry);
+        }
+        let v = u8x16::from_slice(simd, &buf);
+        let mut pos = dst_start;
+        let simd_limit = out_len.saturating_sub(16);
+        while pos < end && pos <= simd_limit {
+            v.store_slice(&mut out.output[pos..pos + 16]);
+            pos += stride;
+        }
+        while pos < end {
+            out.output[pos..pos + len].copy_from_slice(entry);
+            pos += len;
+        }
+    } else if len <= 32 {
+        let mut buf = [0u8; 32];
+        buf[..len].copy_from_slice(entry);
+        let v0 = u8x16::from_slice(simd, &buf[0..16]);
+        let v1 = u8x16::from_slice(simd, &buf[16..32]);
+        let mut pos = dst_start;
+        let simd_limit = out_len.saturating_sub(32);
+        while pos < end && pos <= simd_limit {
+            v0.store_slice(&mut out.output[pos..pos + 16]);
+            v1.store_slice(&mut out.output[pos + 16..pos + 32]);
+            pos += len;
+        }
+        while pos < end {
+            out.output[pos..pos + len].copy_from_slice(entry);
+            pos += len;
+        }
+    } else {
+        // Seed the first copy, then double via `copy_within` (O(log count) memcpys at memory BW).
+        out.output[dst_start..dst_start + len].copy_from_slice(entry);
+        let mut filled = len;
+        while filled < total_bytes {
+            let step = filled.min(total_bytes - filled);
+            out.output
+                .copy_within(dst_start..dst_start + step, dst_start + filled);
+            filled += step;
+        }
     }
     let len_u32 = narrow::<u32, _>(len);
-    for slot in &mut row_offsets[start_row + 1..start_row + 1 + count] {
+    for slot in &mut out.row_offsets[start_row + 1..start_row + 1 + count] {
         off += len_u32;
         *slot = off;
     }
@@ -959,114 +1005,87 @@ fn fill_repeated_entry(
     *out_row = start_row + count;
 }
 
-fn gather_from_small_table16_range(
+fn build_small_table<const CAP: usize, const STRIDE: usize>(
     dict: FlatDictSlice<'_>,
-    ids: MiniBlockIdsView<'_>,
-    range: Range<u32>,
-    out: RangeOut<'_>,
-) -> u32 {
+) -> ([[u8; STRIDE]; CAP], [u8; CAP]) {
     let dict_count = dict.offsets.len() - 1;
-    let mut table16 = [[0u8; 16]; 256];
-    let mut lens = [0u8; 256];
+    let mut table = [[0u8; STRIDE]; CAP];
+    let mut lens = [0u8; CAP];
     for i in 0..dict_count {
         let s = dict.offsets[i] as usize;
         let e = dict.offsets[i + 1] as usize;
         let l = e - s;
-        table16[i][..l].copy_from_slice(&dict.data[s..e]);
-        lens[i] = narrow(l);
+        if l <= STRIDE {
+            table[i][..l].copy_from_slice(&dict.data[s..e]);
+            lens[i] = narrow(l);
+        } else {
+            lens[i] = u8::MAX;
+        }
     }
-    dispatch!(Level::new(), simd => {
-        let mut write_off = 0u32;
-        let mut out_row = 0usize;
-        let out_len = out.output.len();
-        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
-            IdRangeRun::Repeat { id, count } => {
-                let idx = (id as usize) & 0xFF;
-                let l = usize::from(lens[idx]);
-                fill_repeated_entry(
-                    &table16[idx][..l],
-                    count,
-                    out.output,
-                    out.row_offsets,
-                    &mut write_off,
-                    &mut out_row,
-                );
-            }
-            IdRangeRun::Slice(chunk) => {
-                for &id in chunk {
-                    let idx = (id as usize) & 0xFF;
-                    let l = usize::from(lens[idx]);
-                    if l > 0 {
-                        let dst = write_off as usize;
-                        if dst + 16 <= out_len {
-                            u8x16::from_slice(simd, &table16[idx])
-                                .store_slice(&mut out.output[dst..dst + 16]);
-                        } else {
-                            out.output[dst..dst + l].copy_from_slice(&table16[idx][..l]);
-                        }
-                        write_off += narrow::<u32, _>(l);
-                    }
-                    out_row += 1;
-                    out.row_offsets[out_row] = write_off;
-                }
-            }
-        });
-        write_off
-    })
+    (table, lens)
 }
 
-fn gather_from_small_table32_range(
+fn gather_from_small_table_range<const CAP: usize, const STRIDE: usize>(
     dict: FlatDictSlice<'_>,
     ids: MiniBlockIdsView<'_>,
     range: Range<u32>,
-    out: RangeOut<'_>,
+    mut out: RangeOut<'_>,
 ) -> u32 {
-    let dict_count = dict.offsets.len() - 1;
-    let mut table32 = [[0u8; 32]; 128];
-    let mut lens = [0u8; 128];
-    for i in 0..dict_count {
-        let s = dict.offsets[i] as usize;
-        let e = dict.offsets[i + 1] as usize;
-        let l = e - s;
-        table32[i][..l].copy_from_slice(&dict.data[s..e]);
-        lens[i] = narrow(l);
-    }
+    let (table, lens) = build_small_table::<CAP, STRIDE>(dict);
+    let mask = CAP - 1;
     dispatch!(Level::new(), simd => {
         let mut write_off = 0u32;
         let mut out_row = 0usize;
         let out_len = out.output.len();
         ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
             IdRangeRun::Repeat { id, count } => {
-                let idx = (id as usize) & 0x7F;
-                let l = usize::from(lens[idx]);
-                fill_repeated_entry(
-                    &table32[idx][..l],
-                    count,
-                    out.output,
-                    out.row_offsets,
-                    &mut write_off,
-                    &mut out_row,
-                );
+                let idx = (id as usize) & mask;
+                let tag = lens[idx];
+                let entry: &[u8] = if tag != u8::MAX {
+                    &table[idx][..usize::from(tag)]
+                } else {
+                    let s = dict.offsets[idx] as usize;
+                    let e = dict.offsets[idx + 1] as usize;
+                    &dict.data[s..e]
+                };
+                fill_repeated_entry(simd, entry, count, &mut out, &mut write_off, &mut out_row);
             }
             IdRangeRun::Slice(chunk) => {
-                for &id in chunk {
-                    let idx = (id as usize) & 0x7F;
-                    let l = usize::from(lens[idx]);
-                    if l > 0 {
-                        let dst = write_off as usize;
-                        if dst + 32 <= out_len {
-                            u8x16::from_slice(simd, &table32[idx][0..16])
-                                .store_slice(&mut out.output[dst..dst + 16]);
-                            u8x16::from_slice(simd, &table32[idx][16..32])
-                                .store_slice(&mut out.output[dst + 16..dst + 32]);
-                        } else {
-                            out.output[dst..dst + l].copy_from_slice(&table32[idx][..l]);
+                let row_offs = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
+                for (&id, dst_off) in chunk.iter().zip(row_offs.iter_mut()) {
+                    let idx = (id as usize) & mask;
+                    let tag = lens[idx];
+                    if tag != u8::MAX {
+                        let l = usize::from(tag);
+                        if l > 0 {
+                            let dst = write_off as usize;
+                            if dst + STRIDE <= out_len {
+                                u8x16::from_slice(simd, &table[idx][0..16])
+                                    .store_slice(&mut out.output[dst..dst + 16]);
+                                if STRIDE >= 32 {
+                                    u8x16::from_slice(simd, &table[idx][16..32])
+                                        .store_slice(&mut out.output[dst + 16..dst + 32]);
+                                }
+                            } else {
+                                out.output[dst..dst + l].copy_from_slice(&table[idx][..l]);
+                            }
+                            write_off += u32::from(tag);
                         }
-                        write_off += narrow::<u32, _>(l);
+                    } else {
+                        let s = dict.offsets[idx] as usize;
+                        let e = dict.offsets[idx + 1] as usize;
+                        write_off = copy_flat_entry_simd(
+                            simd,
+                            dict.data,
+                            s,
+                            e - s,
+                            out.output,
+                            write_off,
+                        );
                     }
-                    out_row += 1;
-                    out.row_offsets[out_row] = write_off;
+                    *dst_off = write_off;
                 }
+                out_row += chunk.len();
             }
         });
         write_off
@@ -1080,26 +1099,20 @@ fn gather_from_flat_dict_range(
     out: RangeOut<'_>,
 ) -> u32 {
     let dict_count = dict.offsets.len().saturating_sub(1);
-    if dict_count <= 256 && dict.max_entry_len <= 16 {
-        return gather_from_small_table16_range(dict, ids, range, out);
+    if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
+        return gather_from_small_table_range::<256, 16>(dict, ids, range, out);
     }
-    if dict_count <= 128 && dict.max_entry_len <= 32 {
-        return gather_from_small_table32_range(dict, ids, range, out);
+    if dict_count <= 128 && dict.data.len() <= dict_count.saturating_mul(40) {
+        return gather_from_small_table_range::<128, 32>(dict, ids, range, out);
     }
-    if dict.max_entry_len <= 16 {
-        gather_from_flat_dict_width::<16>(dict, ids, range, out)
-    } else if dict.max_entry_len <= 32 {
-        gather_from_flat_dict_width::<32>(dict, ids, range, out)
-    } else {
-        gather_from_flat_dict_width::<64>(dict, ids, range, out)
-    }
+    gather_from_flat_dict_general(dict, ids, range, out)
 }
 
-fn gather_from_flat_dict_width<const WIDTH: usize>(
+fn gather_from_flat_dict_general(
     dict: FlatDictSlice<'_>,
     ids: MiniBlockIdsView<'_>,
     range: Range<u32>,
-    out: RangeOut<'_>,
+    mut out: RangeOut<'_>,
 ) -> u32 {
     dispatch!(Level::new(), simd => {
         let mut write_off = 0u32;
@@ -1109,21 +1122,22 @@ fn gather_from_flat_dict_width<const WIDTH: usize>(
                 let s = dict.offsets[id as usize] as usize;
                 let e = dict.offsets[id as usize + 1] as usize;
                 fill_repeated_entry(
+                    simd,
                     &dict.data[s..e],
                     count,
-                    out.output,
-                    out.row_offsets,
+                    &mut out,
                     &mut write_off,
                     &mut out_row,
                 );
             }
             IdRangeRun::Slice(chunk) => {
-                for &id in chunk {
+                let row_offs = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
+                for (&id, dst_off) in chunk.iter().zip(row_offs.iter_mut()) {
                     let s = dict.offsets[id as usize] as usize;
                     let e = dict.offsets[id as usize + 1] as usize;
                     let len = e - s;
                     if len > 0 {
-                        write_off = copy_flat_entry_simd::<_, WIDTH>(
+                        write_off = copy_flat_entry_simd(
                             simd,
                             dict.data,
                             s,
@@ -1132,9 +1146,9 @@ fn gather_from_flat_dict_width<const WIDTH: usize>(
                             write_off,
                         );
                     }
-                    out_row += 1;
-                    out.row_offsets[out_row] = write_off;
+                    *dst_off = write_off;
                 }
+                out_row += chunk.len();
             }
         });
         write_off
@@ -1172,12 +1186,11 @@ fn decode_whole_dictionary_range(
         let dict_row_lens = wd.dict_row_lens().expect("trusted dict row_lens");
         if range_len >= (dict_count / 4).max(16) {
             let mut offsets = Vec::new();
-            let max_entry_len = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
+            let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
             return gather_from_flat_dict_range(
                 FlatDictSlice {
                     data: flat_bytes,
                     offsets: &offsets,
-                    max_entry_len,
                 },
                 ids,
                 range,
@@ -1197,16 +1210,10 @@ fn decode_whole_dictionary_range(
         let mut dict_data = Vec::new();
         let mut dict_offsets = Vec::new();
         dict_page.decode().all(&mut dict_data, &mut dict_offsets);
-        let max_entry_len = dict_offsets
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .max()
-            .unwrap_or(0);
         return gather_from_flat_dict_range(
             FlatDictSlice {
                 data: &dict_data,
                 offsets: &dict_offsets,
-                max_entry_len,
             },
             ids,
             range,

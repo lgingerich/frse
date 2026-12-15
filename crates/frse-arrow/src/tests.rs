@@ -1076,3 +1076,48 @@ fn encoder_arrow_and_page_arrow_ext_roundtrip() {
             .is_empty()
     );
 }
+
+#[test]
+fn single_pass_string_views_reject_invalid_and_split_utf8() {
+    let codec = FrseCodec::default();
+
+    // Inline-only (all rows <= 12B) invalid UTF-8 and split multi-byte UTF-8 across row boundaries.
+    let inline_split: &[&[u8]] = &[b"ok", &[0xC2], &[0xA9], b"tail"];
+    let buf_inline = codec.encode(inline_split).unwrap();
+    assert!(matches!(
+        buf_inline.to_string_view_array(),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+    assert!(matches!(
+        buf_inline.range_to_string_view_array(1..3),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+    // BinaryView still succeeds on the exact same page.
+    let bv_inline = buf_inline.to_binary_view_array().unwrap();
+    assert_eq!(bv_inline.value(1), &[0xC2]);
+    assert_eq!(bv_inline.value(2), &[0xA9]);
+
+    // Outlined (has > 12B row) where concatenated bytes are valid UTF-8 ("©" = 0xC2 0xA9)
+    // but split across a row boundary.
+    let outlined_split: &[&[u8]] = &[
+        b"long-valid-ascii-row-to-force-outlined-buffer",
+        &[0xC2],
+        &[0xA9],
+        b"another-valid-ascii-row-exceeding-12-bytes",
+    ];
+    let buf_outlined = codec.encode(outlined_split).unwrap();
+    assert!(matches!(
+        buf_outlined.to_string_view_array(),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+    assert!(matches!(
+        buf_outlined.range_to_string_view_array(0..3),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+    // Sub-range excluding the split boundary succeeds.
+    let ok_sub = buf_outlined.range_to_string_view_array(0..1).unwrap();
+    assert_eq!(
+        ok_sub.value(0),
+        "long-valid-ascii-row-to-force-outlined-buffer"
+    );
+}

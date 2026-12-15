@@ -622,25 +622,86 @@ where
     }
 }
 
+/// Validate that `raw_views` (and `data` when `has_outlined` is true) contain valid UTF-8 rows
+/// without any row boundary splitting a multi-byte UTF-8 codepoint.
+fn validate_utf8_views(
+    raw_views: &[u128],
+    data: &[u8],
+    has_outlined: bool,
+) -> Result<(), FrseArrowError> {
+    if !has_outlined {
+        for &view in raw_views {
+            if (view & INLINE_NON_ASCII_MASK) != 0 {
+                let bytes = view.to_le_bytes();
+                let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+                validate_utf8_slice(&bytes[4..4 + len])?;
+            }
+        }
+        return Ok(());
+    }
+    simdutf8::basic::from_utf8(data)
+        .map_err(|err| ArrowError::InvalidArgumentError(format!("invalid utf-8: {err}")))?;
+    // `data` is the exact concatenation of every row in the decoded range, and byte 4 of every
+    // non-empty 16-byte view (inline or out-of-line) is that row's first byte (0x00 when empty).
+    // Since `data` itself is valid UTF-8, every row slice is valid UTF-8 iff no row begins with a
+    // UTF-8 continuation byte (`0x80..=0xBF`).
+    for (row_index, &view) in raw_views.iter().enumerate() {
+        if (view.to_le_bytes()[4] & 0xC0) == 0x80 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "invalid utf-8: row {row_index} starts with a UTF-8 continuation byte"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn page_build_views<const VALIDATE_UTF8: bool>(
     page: FrsePage<'_>,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    page_build_range_views::<VALIDATE_UTF8>(page, 0..page.row_count())
+}
+
+pub(crate) fn page_build_range_views<const VALIDATE_UTF8: bool>(
+    page: FrsePage<'_>,
+    range: Range<u32>,
+) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    if range.start > range.end || range.end > page.row_count() {
+        return Err(FrseError::RangeOutOfBounds {
+            start: range.start,
+            end: range.end,
+        }
+        .into());
+    }
     if page.total_raw_bytes() == 0 {
-        return Ok((vec![0u128; page.row_count() as usize], Vec::new()));
+        return Ok((vec![0u128; range.len()], Vec::new()));
     }
     if let Some(wd) = page.whole_dictionary() {
-        return page_whole_dict_range_views::<VALIDATE_UTF8>(&wd, 0..wd.row_count());
+        return page_whole_dict_range_views::<VALIDATE_UTF8>(&wd, range);
     }
     let mut data = Vec::new();
-    let mut byte_offsets = Vec::new();
-    page.decode().all(&mut data, &mut byte_offsets);
-    let (raw_views, buffers) = flat_views::<VALIDATE_UTF8>(data, &byte_offsets)?;
+    let mut raw_views = Vec::new();
+    let has_outlined = page
+        .decode()
+        .range_views(range.clone(), 0, &mut data, &mut raw_views)?;
+    if VALIDATE_UTF8 {
+        validate_utf8_views(&raw_views, &data, has_outlined)?;
+    }
     assert_eq!(
         raw_views.len(),
-        page.row_count() as usize,
-        "one view per page row"
+        range.len(),
+        "one view per decoded range row"
     );
-    Ok((raw_views, buffers))
+    if !has_outlined {
+        return Ok((raw_views, Vec::new()));
+    }
+    if data.len() > i32::MAX as usize {
+        return Err(FrseError::OffsetOverflow {
+            detail: "Arrow ByteView buffer exceeds i32::MAX",
+        }
+        .into());
+    }
+    Ok((raw_views, vec![Buffer::from_vec(data)]))
 }
 
 fn page_dictionary_view_parts<const VALIDATE_UTF8: bool>(

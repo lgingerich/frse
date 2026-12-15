@@ -125,16 +125,8 @@ fn test_config(symbols_max: u16, train_rounds: u8) -> frse::CodecConfig {
         .unwrap()
 }
 
-/// Build a [`frse::CodecConfig`] mapped to the closest [`frse::CompressionLevel`] preset when
-/// `ablation` overrides are disabled.
+/// Build the default [`frse::CodecConfig`] when `ablation` overrides are disabled.
 #[cfg(not(feature = "ablation"))]
-fn test_config(symbols_max: u16, train_rounds: u8) -> frse::CodecConfig {
-    let level = if symbols_max <= 256 {
-        frse::CompressionLevel::Fast
-    } else if train_rounds >= 5 {
-        frse::CompressionLevel::Best
-    } else {
-        frse::CompressionLevel::Balanced
-    };
-    frse::CodecConfig::default().with_compression_level(level)
+fn test_config(_symbols_max: u16, _train_rounds: u8) -> frse::CodecConfig {
+    frse::CodecConfig::default()
 }

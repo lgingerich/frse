@@ -617,11 +617,10 @@ fn parity_direct_symbol_u8_u12_and_long_needle_nfa_prefilter() {
         .collect();
     let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
 
-    for level in [
-        crate::CompressionLevel::Fast,
-        crate::CompressionLevel::Balanced,
+    for cfg in [
+        CodecConfig::default().with_probe_limits(256, 2),
+        CodecConfig::default(),
     ] {
-        let cfg = CodecConfig::default().with_compression_level(level);
         let buf = assert_full_parity(
             &rows,
             None,
@@ -2846,13 +2845,18 @@ fn symbol_long_prefix_u8_u12_nested_full_parity() {
         b"%us-east-1/%",
         b"%MISSING%",
     ];
-    for (level, want_width) in [
-        (crate::CompressionLevel::Fast, SymbolWidth::U8),
-        (crate::CompressionLevel::Best, SymbolWidth::U12),
+    for (cfg, want_width) in [
+        (
+            CodecConfig::default()
+                .with_whole_dictionary(false)
+                .with_probe_limits(256, 2),
+            SymbolWidth::U8,
+        ),
+        (
+            CodecConfig::default().with_whole_dictionary(false),
+            SymbolWidth::U12,
+        ),
     ] {
-        let cfg = CodecConfig::default()
-            .with_whole_dictionary(false)
-            .with_compression_level(level);
         let buf = assert_parity_for_store_validity(&refs, Some(&validity), cfg, needles, likes);
         let crate::block::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
             panic!("expected framed");

@@ -776,11 +776,13 @@ impl DeltaLengthByteArrayZstd3Block {
 /// Multi-page `DELTA_LENGTH_BYTE_ARRAY + Zstd(3) CDict` baseline: trains one shared 32 KiB Zstd
 /// dictionary across a column's pages and compresses every page against it (amortizing dictionary
 /// bytes across all pages in the column).
+#[cfg(feature = "ablation")]
 pub struct ZstdCDictColumn {
     /// Total serialized bytes across all pages plus the one shared dictionary.
     pub total_serialized_bytes: usize,
 }
 
+#[cfg(feature = "ablation")]
 impl ZstdCDictColumn {
     /// Encode all pages of a column using a shared trained Zstd dictionary (`max_dict_bytes`
     /// defaults to 32 KiB when enough sample bytes exist; falls back to standalone Zstd3 when

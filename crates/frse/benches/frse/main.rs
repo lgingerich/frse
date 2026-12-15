@@ -111,15 +111,8 @@ pub(crate) fn sweep_config(symbols_max: u16, train_rounds: u8) -> CodecConfig {
 }
 
 #[cfg(not(feature = "ablation"))]
-pub(crate) fn sweep_config(symbols_max: u16, train_rounds: u8) -> CodecConfig {
-    let level = if symbols_max <= 256 {
-        frse::CompressionLevel::Fast
-    } else if train_rounds >= 5 {
-        frse::CompressionLevel::Best
-    } else {
-        frse::CompressionLevel::Balanced
-    };
-    CodecConfig::default().with_compression_level(level)
+pub(crate) fn sweep_config(_symbols_max: u16, _train_rounds: u8) -> CodecConfig {
+    CodecConfig::default()
 }
 
 /// Fast `fearless_simd` byte checksum (4-way unrolled lane accumulation) used to prevent

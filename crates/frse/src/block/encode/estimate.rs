@@ -220,7 +220,10 @@ fn estimate_whole_dictionary(
                 scratch,
             );
             let compact_max_pct = 100 - config.anchor_compact_margin_percent();
-            if compact * 100 <= flat_dict_page_wire * compact_max_pct {
+            let flat_whole_page_wire = flat_dict_page_wire.saturating_add(mini_ids_wire);
+            let page_savings_ok = flat_dict_page_wire.saturating_sub(compact) * 100
+                >= flat_whole_page_wire * config.indirection_margin_percent();
+            if compact * 100 <= flat_dict_page_wire * compact_max_pct && page_savings_ok {
                 compact
             } else {
                 flat_dict_page_wire
@@ -1270,7 +1273,7 @@ mod tests {
 
     #[test]
     fn sparse_null_strided_visit_finds_rare_blob_and_reports_exact_visited_all() {
-        use crate::{CompressionLevel, EncodeInput, FrseEncoder, ResidualMode};
+        use crate::{EncodeInput, FrseEncoder, ResidualMode};
 
         let row_count = 100_000usize;
         let valid_count = 40_000usize;
@@ -1283,9 +1286,7 @@ mod tests {
         }
 
         let input = EncodeInput::slices(&refs).with_validity(&validity);
-        let mut enc = FrseEncoder::with_config(
-            CodecConfig::default().with_compression_level(CompressionLevel::Fast),
-        );
+        let mut enc = FrseEncoder::with_config(CodecConfig::default());
         let est = enc.estimate(input).expect("estimate");
         let buf = enc.encode(input).expect("encode");
         assert_ne!(
@@ -1299,11 +1300,8 @@ mod tests {
             buf.compressed_bytes()
         );
 
-        let mut direct_enc = FrseEncoder::with_config(
-            CodecConfig::default()
-                .with_compression_level(CompressionLevel::Fast)
-                .with_whole_dictionary(false),
-        );
+        let mut direct_enc =
+            FrseEncoder::with_config(CodecConfig::default().with_whole_dictionary(false));
         let direct_est = direct_enc.estimate(input).expect("direct estimate");
         assert_ne!(direct_est.residual_mode(), ResidualMode::Empty);
         assert!(

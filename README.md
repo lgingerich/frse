@@ -106,9 +106,9 @@ For columnar engines (Arrow, Vortex, DuckDB, DataFusion), `mmap` page caches, an
 
 - **Zero-staging flat buffers, views & SQL `NULL`s:** `EncodeInput::offsets(values, offsets)` and `EncodeInput::views(views, buffers)` (with `.with_validity(nulls)`) encode directly from Arrow/DuckDB buffers without staging `&[&[u8]]`.
 - **Zero-copy `FrsePage` & generic `FrseBuf<B>`:** `FrsePage::open_trusted(bytes)` opens trusted or `mmap`'d pages in `O(1)` with zero allocation; `FrsePage::open(bytes, &opts)` validates untrusted wire bytes in `O(wire_bytes)` with optional CRC32C verification (`page.verify_checksum()`).
-- **Reusable encoder & cross-page shared dictionaries (`FrseEncoder`, `FrseSharedDict`):** `FrseEncoder::encode` / `encode_into` reuse caller-owned scratch across pages with zero hidden encoder TLS; `FrseEncoder::estimate` returns a `SizeEstimate` without emitting the wire page; `FrseSharedDict` (`train_shared_dict`, `encode_with_dict`, `FrsePage::open_with_dict`) serializes a standalone `"FRSD"` v1 symbol dictionary to amortize table bytes and training across pages without adding container framing.
+- **Reusable encoder & in-memory symbol cache (`FrseEncoder`):** `FrseEncoder::encode` / `encode_into` reuse caller-owned scratch and automatically cache learned `SymbolTable` dictionaries in memory across pages of a column (retraining on unseen bytes or >15% ratio drift while keeping every wire page 100% self-contained) with zero hidden encoder TLS; `FrseEncoder::estimate` returns a `SizeEstimate` without emitting the wire page.
 - **Direct dictionary export (`WholeDictView`):** `page.whole_dictionary()` exposes sorted dictionary entries and `u32` IDs without expanding rows.
-- **Slice targets & late materialization:** `decode().all_into` / `row_into` / `range` / `append_range` / `indices` / `mask` / `mask_range`.
+- **Slice targets, German-string views & late materialization:** `decode().all_into` / `all_views` / `range_views` / `row_into` / `range` / `append_range` / `indices` / `mask` / `mask_range`.
 
 ### Apache Arrow
 
@@ -136,7 +136,7 @@ row[i]  =  Stage 1: AnchorPrefix(i)  ||  Stage 2: Residual(i)
 ```
 
 - **Stage 1 (`AnchorMode`) — Cross-row structure:** Factors out what rows share with *other* rows (repeated whole values via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, global `const_prefix`, or `RadixMultiPrefix`), keeping random access `O(1)` or bounded to a 16-row restart group.
-- **Stage 2 (`ResidualMode`) — Within-row structure:** Packs whatever bytes remain in each row using one of **4 codec families**: bounded-alphabet SIMD bit-packing (**Radix**), learned zero-escape phrase compression (**Symbol**, embedded or shared via `FrseSharedDict`, with an optional Token-0 `LongPrefix` tier for `17..=272 B` hot prefixes), strict-`O(1)` random-access preset-dictionary row-local LZ77 (**RowLz** for long JSON/HTML/blob rows), or uncompressed (**Raw** / **Empty**).
+- **Stage 2 (`ResidualMode`) — Within-row structure:** Packs whatever bytes remain in each row using one of **4 codec families**: bounded-alphabet SIMD bit-packing (**Radix**), learned zero-escape phrase compression (**Symbol**, with an optional Token-0 `LongPrefix` tier for `17..=272 B` hot prefixes), strict-`O(1)` random-access preset-dictionary row-local LZ77 (**RowLz** for long JSON/HTML/blob rows), or uncompressed (**Raw** / **Empty**).
 
 ### Worked examples
 
@@ -162,7 +162,7 @@ Every page takes one of two physical layouts—**`WholeDictionary`** (whole-stri
 | **`WholeDictionary`** *(recursive sorted-unique `DICT_PAGE`, 64-row RLE/bitpacked/sparse `MiniBlockIds`)* | **`Empty`** | Repeated strings (`country`, `status`, tags, foreign keys) |
 | **`Delta16`** *(+ optional `const_prefix`; 16-row restart groups)* | **Radix** / **Symbol** / **RowLz** / **Raw** | Sorted keys, URLs, file paths, timestamps, prefixed JSON |
 | **`Direct`** *(+ optional `const_prefix` or `RadixMultiPrefix`)* | **Radix** (`SkeletonNibble16`, `Nibble16`, `Radix64`) | UUIDs, ISO dates, hex hashes, multi-prefix IDs, Base58/Base62/Base64 tokens |
-| **`Direct`** *(+ optional `const_prefix`)* | **Symbol** (`U8` / `U12` phrases + Token-0 `LongPrefix`, embedded or `FrseSharedDict`) | Unsorted URLs, ARNs, free text, logs, descriptions |
+| **`Direct`** *(+ optional `const_prefix`)* | **Symbol** (`U8` / `U12` phrases + Token-0 `LongPrefix`) | Unsorted URLs, ARNs, free text, logs, descriptions |
 | **`Direct`** *(+ optional `const_prefix`)* | **RowLz** *(preset-dict row-local LZ77, strict `O(1)` RA)* | Multi-kilobyte JSON/HTML payloads and heterogeneous structured blobs |
 | **`Direct`** *(no prefix framing)* | **Raw** | Incompressible binary / arbitrary high-entropy UTF-8 |
 

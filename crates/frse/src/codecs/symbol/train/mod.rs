@@ -1285,7 +1285,7 @@ mod tests {
     use super::bpe::multi_byte_net_gain;
     use super::sample::ROW_DISJOINT_MIN_ROWS;
     use super::*;
-    use crate::config::{CompressionLevel, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
+    use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 
     struct CountingRows<'a>(&'a [Option<&'a [u8]>], usize, Cell<usize>);
 
@@ -1699,11 +1699,10 @@ mod tests {
         //    When U8 is 300 KiB, U12 is allowed to compete.
         assert!(u12_beats_margin(300_000, floor_1mib, 3));
 
-        // 3. Respects CompressionLevel::Best (0% margin) vs Balanced (3% margin).
-        let balanced = CodecConfig::default();
-        let best = CodecConfig::default().with_compression_level(CompressionLevel::Best);
-        assert!(!u12_beats_margin(102, 100, balanced.u12_margin_percent()));
-        assert!(u12_beats_margin(102, 100, best.u12_margin_percent()));
+        // 3. Respects default 3% U12 margin vs 0% margin.
+        let cfg = CodecConfig::default();
+        assert!(!u12_beats_margin(102, 100, cfg.u12_margin_percent()));
+        assert!(u12_beats_margin(102, 100, 0));
     }
 
     #[test]

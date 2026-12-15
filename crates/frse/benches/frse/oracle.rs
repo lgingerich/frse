@@ -27,7 +27,7 @@ mod inner {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use frse::{AnchorMode, CodecConfig, CompressionLevel, EncodeInput, FrseEncoder, ResidualMode};
+    use frse::{AnchorMode, CodecConfig, EncodeInput, FrseEncoder, ResidualMode};
     use official_baselines::{OfficialOnPair, flatten_rows};
 
     use crate::baselines::{BaselineBlock, BaselineKind};
@@ -204,7 +204,6 @@ mod inner {
         raw_bytes: usize,
         pages: usize,
         def_bytes: usize,
-        best_bytes: usize,
         oracle_bytes: usize,
         dl_zstd_bytes: usize,
         zstd_cdict_bytes: usize,
@@ -277,33 +276,32 @@ mod inner {
             files.len()
         );
 
-        let best_cfg = CodecConfig::default().with_compression_level(CompressionLevel::Best);
-        let oracle_configs: [(&str, CodecConfig); 7] = [
-            ("Default", CodecConfig::default()),
-            ("Best", best_cfg),
-            ("ForceWD", best_cfg.with_force_whole_dictionary(true)),
+        let base_cfg = CodecConfig::default();
+        let oracle_configs: [(&str, CodecConfig); 6] = [
+            ("Default", base_cfg),
+            ("ForceWD", base_cfg.with_force_whole_dictionary(true)),
             (
                 "Dir+Radix",
-                best_cfg
+                base_cfg
                     .with_whole_dictionary_enabled(false)
                     .with_delta16_enabled(false),
             ),
             (
                 "Dir+Sym",
-                best_cfg
+                base_cfg
                     .with_whole_dictionary_enabled(false)
                     .with_delta16_enabled(false)
                     .with_radix_enabled(false),
             ),
             (
                 "D16+Radix",
-                best_cfg
+                base_cfg
                     .with_whole_dictionary_enabled(false)
                     .with_force_delta16(true),
             ),
             (
                 "D16+Sym",
-                best_cfg
+                base_cfg
                     .with_whole_dictionary_enabled(false)
                     .with_force_delta16(true)
                     .with_radix_enabled(false),
@@ -314,13 +312,9 @@ mod inner {
             .map(|(_, c)| FrseEncoder::with_config(*c))
             .collect();
 
-        let ablation_specs: [(&str, CodecConfig); 11] = [
-            ("Full (Balanced)", CodecConfig::default()),
-            ("Best (0% margin)", best_cfg),
-            (
-                "- WholeDict",
-                CodecConfig::default().with_whole_dictionary_enabled(false),
-            ),
+        let ablation_specs: [(&str, CodecConfig); 10] = [
+            ("Full (Default)", base_cfg),
+            ("- WholeDict", base_cfg.with_whole_dictionary_enabled(false)),
             (
                 "- Delta16",
                 CodecConfig::default().with_delta16_enabled(false),
@@ -399,7 +393,6 @@ mod inner {
 
             // 1. Oracle + mode usage + section breakdown across blocks
             let mut def_bytes = 0usize;
-            let mut best_bytes = 0usize;
             let mut oracle_bytes = 0usize;
             let mut def_bd = WireBreakdown::default();
             let mut def_mode_first = String::new();
@@ -454,12 +447,9 @@ mod inner {
 
                 let mut min_len = d_len;
                 let mut min_tag = d_tag.clone();
-                for (idx, enc) in oracle_encs.iter_mut().enumerate().skip(1) {
+                for enc in oracle_encs.iter_mut().skip(1) {
                     let (c_len, c_anc, c_res, c_bd) =
                         encode_block(enc, &blk.rows, blk.validity.as_deref(), &mut wire);
-                    if idx == 1 {
-                        best_bytes += c_len;
-                    }
                     if c_len < min_len {
                         min_len = c_len;
                         min_tag = mode_tag(c_anc, c_res, &c_bd);
@@ -510,7 +500,7 @@ mod inner {
                 zstd_val_total += blk.zstd_validity_bytes;
                 valid_pages_refs.push(&blk.valid_rows);
 
-                let (flat, offs, max_len) = flatten_rows(&blk.valid_rows);
+                let (flat, offs, max_len) = flatten_rows(&blk.rows);
                 let op = OfficialOnPair::encode_flat(&flat, &offs, max_len, 16);
                 op16_bytes += op.compressed_bytes() + blk.raw_validity_bytes;
                 op16_blocks.push(op);
@@ -550,7 +540,6 @@ mod inner {
                 raw_bytes,
                 pages: blocks.len(),
                 def_bytes,
-                best_bytes,
                 oracle_bytes,
                 dl_zstd_bytes,
                 zstd_cdict_bytes,
@@ -564,7 +553,6 @@ mod inner {
         }
 
         let tot_def: usize = diags.iter().map(|d| d.def_bytes).sum();
-        let tot_best: usize = diags.iter().map(|d| d.best_bytes).sum();
         let tot_oracle: usize = diags.iter().map(|d| d.oracle_bytes).sum();
         let tot_dlz: usize = diags.iter().map(|d| d.dl_zstd_bytes).sum();
         let tot_cdict: usize = diags.iter().map(|d| d.zstd_cdict_bytes).sum();
@@ -574,11 +562,6 @@ mod inner {
             diags
                 .iter()
                 .map(|d| d.raw_bytes as f64 / d.def_bytes.max(1) as f64),
-        );
-        let gm_best = geomean(
-            diags
-                .iter()
-                .map(|d| d.raw_bytes as f64 / d.best_bytes.max(1) as f64),
         );
         let gm_oracle = geomean(
             diags
@@ -615,14 +598,6 @@ mod inner {
             gm_def,
             100.0 * (tot_def as f64 - tot_oracle as f64) / tot_oracle.max(1) as f64,
             100.0 * (gm_oracle / gm_def - 1.0),
-        );
-        println!(
-            "  FRSE Best    : {:6.2} MB ({:.3}x total, {:.3}x geomean) | regret vs Oracle: {:+.2}% total ({:+.2}% geomean)",
-            tot_best as f64 / 1e6,
-            total_raw as f64 / tot_best.max(1) as f64,
-            gm_best,
-            100.0 * (tot_best as f64 - tot_oracle as f64) / tot_oracle.max(1) as f64,
-            100.0 * (gm_oracle / gm_best - 1.0),
         );
         println!(
             "  FRSE Oracle  : {:6.2} MB ({:.3}x total, {:.3}x geomean)",

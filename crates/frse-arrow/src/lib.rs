@@ -39,8 +39,8 @@ use frse::{EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrseError, FrsePage, Si
 use crate::decode::{
     BINARY_OFFSET_OVERFLOW_DETAIL, UTF8_OFFSET_OVERFLOW_DETAIL, build_page_arrow_nulls,
     exported_nulls, extract_arrow_validity, flat_views, new_validated_byte_view_array,
-    page_build_views, page_decode_to_byte_array, page_finish_selected_string_array,
-    page_mask_to_byte_view_array, page_to_dictionary_array, page_whole_dict_range_views,
+    page_build_range_views, page_build_views, page_decode_to_byte_array,
+    page_finish_selected_string_array, page_mask_to_byte_view_array, page_to_dictionary_array,
     page_whole_dict_take_views, u32_offsets_to_i32_owned,
 };
 
@@ -449,24 +449,7 @@ impl FrsePageArrowExt for FrsePage<'_> {
         &self,
         range: Range<u32>,
     ) -> Result<StringViewArray, FrseArrowError> {
-        if range.start > range.end || range.end > self.row_count() {
-            return Err(FrseError::RangeOutOfBounds {
-                start: range.start,
-                end: range.end,
-            }
-            .into());
-        }
-        let (raw_views, buffers) = if self.total_raw_bytes() == 0 {
-            (vec![0u128; range.len()], Vec::new())
-        } else if let Some(wd) = self.whole_dictionary() {
-            page_whole_dict_range_views::<true>(&wd, range.clone())?
-        } else {
-            let mut data = Vec::new();
-            let mut byte_offsets = Vec::new();
-            self.decode()
-                .range(range.clone(), &mut data, &mut byte_offsets)?;
-            flat_views::<true>(data, &byte_offsets)?
-        };
+        let (raw_views, buffers) = page_build_range_views::<true>(*self, range.clone())?;
         let nulls = if self.has_nulls() {
             exported_nulls(range.len(), move |validity_bytes| {
                 self.decode().validity_range(range, validity_bytes)
