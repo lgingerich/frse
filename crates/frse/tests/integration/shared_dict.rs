@@ -1,6 +1,6 @@
 use frse::{
-    AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder,
-    FrseError, FrsePage, FrseSharedDict, ResidualMode,
+    AnchorMode, CodecConfig, CompressionLevel, DecodeOptions, EncodeInput, FrseBuf, FrseCodec,
+    FrseEncoder, FrseError, FrsePage, FrseSharedDict, ResidualMode,
 };
 
 fn decode_all_rows(page: FrsePage<'_>) -> Vec<Option<Vec<u8>>> {
@@ -310,10 +310,9 @@ fn shared_dict_handles_self_contained_fallbacks_u8_coverage_and_distribution_shi
             .collect::<Vec<_>>()
     );
 
-    // 3. U8 shared dict (`symbols_max = 256`) falls back cleanly when a later page introduces unseen bytes.
-    let u8_cfg = CodecConfig::default()
-        .with_symbols_max(256)
-        .expect("u8 cfg");
+    // 3. U8 shared dict (`CompressionLevel::Fast` -> `symbols_max = 256`) falls back cleanly when
+    //    a later page introduces unseen bytes.
+    let u8_cfg = CodecConfig::default().with_compression_level(CompressionLevel::Fast);
     let u8_dict =
         FrseSharedDict::train(EncodeInput::slices(&train_refs), &u8_cfg).expect("u8 dict");
     assert!(!u8_dict.covers_all_bytes());
@@ -332,5 +331,28 @@ fn shared_dict_handles_self_contained_fallbacks_u8_coverage_and_distribution_shi
     assert_eq!(
         decode_all_rows(u8_page),
         non_ascii_owned.into_iter().map(Some).collect::<Vec<_>>()
+    );
+
+    // 4. Shared dict with LongPrefix starting with a page's const_prefix + low-entropy decimal tails
+    //    must not forward a stripped-tail deferred Radix candidate to unstripped rows.
+    let dec_owned: Vec<Vec<u8>> = (0..512)
+        .map(|i| {
+            format!(
+                "https://api.service-alpha.example.com/v2/catalog/items/{:016}{:016}",
+                i % 97,
+                (i * 13) % 101
+            )
+            .into_bytes()
+        })
+        .collect();
+    let dec_refs: Vec<&[u8]> = dec_owned.iter().map(Vec::as_slice).collect();
+    let dec_wire = enc
+        .encode_with_dict(EncodeInput::slices(&dec_refs), &dict)
+        .expect("encode decimal tails with shared LongPrefix dict");
+    let dec_page = FrsePage::open_with_dict(&dec_wire, &dict, &DecodeOptions::default())
+        .expect("open decimal tails page");
+    assert_eq!(
+        decode_all_rows(dec_page),
+        dec_owned.into_iter().map(Some).collect::<Vec<_>>()
     );
 }

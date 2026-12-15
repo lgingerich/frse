@@ -888,7 +888,8 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
         ceiling.saturating_mul(ROW_LZ_OVER_SYMBOL_MAX_PCT) / 100
     } else {
         ceiling
-    };
+    }
+    .min(u32::MAX as usize);
     if !should_try_row_lz(residuals, total_residual_bytes) || effective_ceiling <= 16 {
         return Ok(None);
     }
@@ -910,7 +911,11 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
     let mut comp_offsets = Vec::with_capacity(residuals.len() + 1);
     let mut all_ascii = true;
     for i in 0..residuals.len() {
-        comp_offsets.push(narrow(payload.len() - stream_start));
+        let cur_stream = payload.len() - stream_start;
+        let Ok(cur_stream_u32) = u32::try_from(cur_stream) else {
+            return Ok(None);
+        };
+        comp_offsets.push(cur_stream_u32);
         if let Some(row) = residuals.row_opt(i) {
             if all_ascii && !row.is_ascii() {
                 all_ascii = false;
@@ -922,10 +927,10 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
         }
     }
     let stream_len = payload.len() - stream_start;
-    comp_offsets.push(narrow(stream_len));
-    let stream_len_u32 = u32::try_from(stream_len).map_err(|_| FrseError::LimitExceeded {
-        detail: "wire section exceeds 4 GiB limit",
-    })?;
+    let Ok(stream_len_u32) = u32::try_from(stream_len) else {
+        return Ok(None);
+    };
+    comp_offsets.push(stream_len_u32);
     payload[stream_len_pos..stream_len_pos + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
     write_indexed_packed_u32_lens(&comp_offsets, &mut payload);
     if payload.len() >= effective_ceiling {

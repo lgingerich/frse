@@ -1251,7 +1251,12 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
             total_bytes: total_raw_bytes as u64,
             group_offsets: false,
         };
-        let em = emit_framed_residuals_into(rows, raw, mine_lp, deferred_radix, ctx, builder)?;
+        let unstripped_radix = if skip_cp_for_shared_lp {
+            None
+        } else {
+            deferred_radix
+        };
+        let em = emit_framed_residuals_into(rows, raw, mine_lp, unstripped_radix, ctx, builder)?;
         (em, None)
     };
 

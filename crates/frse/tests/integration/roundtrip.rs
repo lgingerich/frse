@@ -1,8 +1,8 @@
 use crate::corpus::{Regime, generate_column};
 use crate::test_configs;
-use frse::{
-    AnchorMode, CodecConfig, DecodeOptions, FrseBuf, FrseCodec, FrsePage, ResidualMode, SymbolWidth,
-};
+#[cfg(feature = "ablation")]
+use frse::CodecConfig;
+use frse::{AnchorMode, DecodeOptions, FrseBuf, FrseCodec, FrsePage, ResidualMode, SymbolWidth};
 
 fn has_radix_exceptions(buf: &FrseBuf<Vec<u8>>) -> bool {
     let flags = u16::from_le_bytes([buf.as_bytes()[6], buf.as_bytes()[7]]);

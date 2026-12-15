@@ -410,6 +410,9 @@ fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
     let mut est_comp_sum = 0.0f64;
     let mut raw_comp_off = 0usize;
     for (&slice, &full_len) in slices.iter().zip(&full_lens) {
+        if raw_comp_off > u32::MAX as usize {
+            return None;
+        }
         comp_offsets.push(narrow::<u32, _>(raw_comp_off));
         if !slice.is_empty() {
             comp_buf.clear();
@@ -422,6 +425,9 @@ fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
             est_comp_sum += row_est;
             raw_comp_off = raw_comp_off.saturating_add(f64_to_usize(row_est.round()));
         }
+    }
+    if raw_comp_off > u32::MAX as usize {
+        return None;
     }
     comp_offsets.push(narrow::<u32, _>(raw_comp_off));
     let scale = (target_bytes as f64) / (visited_raw as f64);
@@ -486,12 +492,18 @@ fn probe_row_lz_wire<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
         let mut comp_offsets = Vec::with_capacity(residual_rows.len() + 1);
         let mut stream_len = 0usize;
         for i in 0..residual_rows.len() {
+            if stream_len > u32::MAX as usize {
+                return None;
+            }
             comp_offsets.push(narrow::<u32, _>(stream_len));
             if let Some(row) = residual_rows.row_opt(i) {
                 comp_buf.clear();
                 enc.encode_row(row, &mut comp_buf);
                 stream_len = stream_len.saturating_add(comp_buf.len());
             }
+        }
+        if stream_len > u32::MAX as usize {
+            return None;
         }
         comp_offsets.push(narrow::<u32, _>(stream_len));
         (

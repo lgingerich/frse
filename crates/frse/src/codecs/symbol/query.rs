@@ -338,15 +338,13 @@ impl NfaFilter<'_> {
         }
     }
 
-    /// Return `true` iff the compressed symbol token range `tokens` triggers a match starting from
-    /// `init_state`.
-    #[inline]
-    #[must_use]
     /// Advance the Shift-And NFA byte-by-byte across leading tokens of `tokens` until at least
     /// `target_pos` bytes (starting from `start_pos`) have been recorded into `state_at`, updating
     /// `*match_end` with the earliest 1-based match end position `<= target_pos`.
     ///
     /// Returns `(next_token_idx, state_after_consumed_tokens, matched_during_consumed_tokens)`.
+    #[inline]
+    #[must_use]
     pub(crate) fn step_tokens_prefix(
         &self,
         symbol_table: &SymbolTable,
@@ -381,7 +379,10 @@ impl NfaFilter<'_> {
         (tok_idx, state, matched_any)
     }
 
+    /// Return `true` iff the compressed symbol token range `tokens` triggers a match starting from
+    /// `init_state`.
     #[inline]
+    #[must_use]
     pub(crate) fn scan_tokens(
         &self,
         symbol_table: &SymbolTable,
