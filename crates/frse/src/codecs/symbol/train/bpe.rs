@@ -614,10 +614,42 @@ impl BpeWorkspace {
         }
     }
 
+    /// True iff `self.index` and `short2` currently hold `slot`'s finalized candidate table.
+    #[inline]
+    pub(super) fn is_loaded(&self, slot: TableSlot) -> bool {
+        self.loaded == Some(slot)
+    }
+
     /// Mark `self.index` / `short2` as not holding any finalized candidate slot.
     #[inline]
     pub(super) fn invalidate_loaded(&mut self) {
         self.loaded = None;
+    }
+
+    /// Sparse-clear `self.index` (used when a finalized `SymbolTable` has no `>= 3`-byte phrases).
+    pub(super) fn clear_index(&mut self) {
+        self.loaded = None;
+        self.index.clear(&mut self.index_build);
+    }
+
+    /// Remap every occupied `HashSlot::code` in `self.index` from `CandidateTable` indices to
+    /// usage-sorted `SymbolTable` codes in place (zero allocation, zero rehash, zero resort).
+    pub(super) fn remap_loaded_index(&mut self, old_to_new: &[u16]) {
+        self.loaded = None;
+        self.index.remap_codes(&self.index_build, old_to_new);
+    }
+
+    /// Rebuild `self.index` in place directly from a finalized `SymbolTable` (zero `PhraseIndex`
+    /// or `IndexBuildScratch` heap allocation).
+    pub(super) fn rebuild_index_for_table(&mut self, symbol_table: &super::super::SymbolTable) {
+        self.loaded = None;
+        let body_count_u16 = symbol_table.body_count();
+        self.index.rebuild_from_phrases(
+            &mut self.index_build,
+            None,
+            (0..body_count_u16).map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
+            symbol_table.table16.as_slice(),
+        );
     }
 
     /// Borrow the candidate table stored in `slot`.

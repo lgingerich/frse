@@ -6,49 +6,46 @@
 
 use std::sync::Arc;
 
-use super::index::{IndexBuildScratch, PhraseIndex, Short2Scratch};
-use super::{SYMBOLS_MAX, SymbolTable, SymbolWidth};
+use super::index::{PhraseIndex, Short2Scratch};
+use super::{SymbolTable, SymbolWidth};
 use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::RowSource;
 use crate::util::narrow;
 
-/// O(1) lossless 4-way cache-line `PhraseIndex` (+ overflow) zero-escape encoder, plus an optional
-/// token-0 `LongPrefix` matcher when `symbol_table.has_long_prefixes()`.
-#[derive(Debug, Clone)]
-pub(crate) struct SymbolEncoder {
+/// Read-only phrase tables backing [`SymbolEncoder`], split from `&mut Short2Scratch` so
+/// [`Short2LutGuard`](super::index::Short2LutGuard) can borrow `short2` mutably while encoding.
+#[derive(Debug)]
+struct EncoderTables<'a> {
     symbol_table: Arc<SymbolTable>,
     /// Single-byte direct map (`byte -> code`). Valid for every byte present in the block.
     single: [u16; 256],
     /// Raw 2-byte symbol list `(key16, code)` for sparse setup/teardown of the 64K LUT.
     short2_entries: Vec<(u16, u16)>,
-    index: PhraseIndex,
+    index: &'a PhraseIndex,
     long_prefixes: PrefixHashMatcher,
 }
 
-impl SymbolEncoder {
-    #[must_use]
-    pub(crate) fn empty() -> Self {
-        Self {
-            symbol_table: Arc::new(SymbolTable::empty()),
-            single: [u16::MAX; 256],
-            short2_entries: Vec::new(),
-            index: PhraseIndex::empty(),
-            long_prefixes: PrefixHashMatcher::default(),
-        }
-    }
+/// O(1) lossless 4-way cache-line `PhraseIndex` (+ overflow) zero-escape encoder, plus an optional
+/// token-0 `LongPrefix` matcher when `symbol_table.has_long_prefixes()`.
+///
+/// Borrows the caller's [`PhraseIndex`] and [`Short2Scratch`] from [`super::EncodeScratch`] so
+/// per-block encoding never allocates a `PhraseIndex` or `IndexBuildScratch` on the heap, and the
+/// borrow checker statically prevents mutating the scratch while the encoder is live.
+#[derive(Debug)]
+pub(crate) struct SymbolEncoder<'a> {
+    tables: EncoderTables<'a>,
+    short2: &'a mut Short2Scratch,
+}
 
-    /// Build a [`SymbolEncoder`] sharing an [`Arc<SymbolTable>`] (zero phrase-buffer duplication).
+impl<'a> SymbolEncoder<'a> {
+    /// Wrap a finalized [`SymbolTable`] with the already-populated `index` and clean `short2`
+    /// borrowed from [`super::EncodeScratch`].
     #[must_use]
-    pub(crate) fn from_symbol_table(symbol_table: Arc<SymbolTable>) -> Self {
-        if symbol_table.body_count() == 0 {
-            return Self {
-                symbol_table,
-                single: [u16::MAX; 256],
-                short2_entries: Vec::new(),
-                index: PhraseIndex::empty(),
-                long_prefixes: PrefixHashMatcher::default(),
-            };
-        }
+    pub(super) fn from_prepared(
+        symbol_table: Arc<SymbolTable>,
+        index: &'a PhraseIndex,
+        short2: &'a mut Short2Scratch,
+    ) -> Self {
         let body_count_u16 = symbol_table.body_count();
         let body_count = usize::from(body_count_u16);
         let mut single = [u16::MAX; 256];
@@ -75,46 +72,80 @@ impl SymbolEncoder {
             }
         }
 
-        // Skip allocating and populating `PhraseIndex` when no 3+-byte body phrases exist
-        // (including single-byte-only tables from the incompressible binary fast-reject).
-        let index = if symbol_table.len_max <= 2 {
-            PhraseIndex::empty()
-        } else {
-            // About two 4-way buckets per phrase for small and medium tables and one for the
-            // largest, which keeps most phrases in their home bucket. Lookups stay lossless at
-            // any size (full buckets spill to `overflow`), so this only trades memory for probe
-            // length.
-            let bucket_count: usize = if body_count_u16 <= 256 {
-                512
-            } else if body_count_u16 <= 1024 {
-                2048
-            } else {
-                SYMBOLS_MAX
-            };
-            let mut index = PhraseIndex::with_buckets(bucket_count);
-            let mut build_scratch = IndexBuildScratch::with_capacity(body_count);
-            index.rebuild_from_phrases(
-                &mut build_scratch,
-                None,
-                (0..body_count_u16)
-                    .map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
-                symbol_table.table16.as_slice(),
-            );
-            index
-        };
         let long_prefixes =
             PrefixHashMatcher::build(usize::from(symbol_table.prefix_count()), |pi| {
                 symbol_table.long_prefix(pi)
             });
         Self {
-            symbol_table,
-            single,
-            short2_entries,
-            index,
-            long_prefixes,
+            tables: EncoderTables {
+                symbol_table,
+                single,
+                short2_entries,
+                index,
+                long_prefixes,
+            },
+            short2,
         }
     }
 
+    /// Encode a single contiguous slice `source` into `out` (clears `out` first), reusing
+    /// `short2` with zero heap allocation.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn encode(&mut self, source: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        let guard = self.short2.load_short2(&self.tables.short2_entries);
+        self.tables.encode_with_lut(source, guard.lut(), out);
+    }
+
+    /// Batch-encode all rows of a uniform `Symbol` block using the unified 1-load direct
+    /// `[u16; 65536]` 2-byte LUT (zero heap alloc, sparse setup/teardown).
+    ///
+    /// Records **token offsets** (`row_count + 1` entries) in `row_token_offsets`:
+    /// - for `SymbolWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
+    /// - for `SymbolWidth::U12`, tokens are packed continuously across row boundaries with zero
+    ///   per-row alignment padding (`payload.len() == (total_tokens * 3).div_ceil(2)`).
+    pub(crate) fn encode_rows_uniform<'r, R: RowSource<'r>>(
+        &mut self,
+        rows: &R,
+        row_token_offsets: &mut Vec<u32>,
+        payload: &mut Vec<u8>,
+    ) {
+        // Offsets are computed relative to `base_len` (`U8`) or a token count starting at 0 (`U12`),
+        // so callers may append directly into a non-empty wire buffer.
+        assert!(
+            row_token_offsets.is_empty(),
+            "callers pass a fresh offsets buffer so offsets start at token 0"
+        );
+        let base_len = payload.len();
+        // RAII guard populates and restores `short2` to all `u16::MAX` even if encoding unwinds.
+        let guard = self.short2.load_short2(&self.tables.short2_entries);
+        let lut: &[u16] = guard.lut();
+        match self.tables.symbol_table.width {
+            SymbolWidth::U8 => {
+                self.tables
+                    .encode_rows_u8_uniform(rows, lut, base_len, row_token_offsets, payload);
+            }
+            SymbolWidth::U12 => {
+                self.tables
+                    .encode_rows_u12_uniform(rows, lut, row_token_offsets, payload);
+            }
+        }
+        assert_eq!(
+            row_token_offsets.len(),
+            rows.len() + 1,
+            "one token offset per row plus the end offset"
+        );
+        let total_tokens = row_token_offsets[rows.len()] as usize;
+        assert_eq!(
+            payload.len() - base_len,
+            self.tables.symbol_table.payload_byte_len(total_tokens),
+            "the payload holds exactly the packed tokens the end offset counts"
+        );
+    }
+}
+
+impl EncoderTables<'_> {
     #[inline(always)]
     fn match_long_prefix(&self, row: &[u8]) -> Option<(usize, u16)> {
         self.long_prefixes
@@ -122,14 +153,9 @@ impl SymbolEncoder {
             .map(|(plen, pi)| (plen, self.symbol_table.body_count() + narrow::<u16, _>(pi)))
     }
 
-    /// Encode a single contiguous slice `source` into `out` (clears `out` first), reusing
-    /// `short2` with zero heap allocation.
     #[cfg(test)]
     #[inline]
-    pub(crate) fn encode(&self, source: &[u8], short2: &mut Short2Scratch, out: &mut Vec<u8>) {
-        out.clear();
-        let guard = short2.load_short2(&self.short2_entries);
-        let lut: &[u16] = guard.lut();
+    fn encode_with_lut(&self, source: &[u8], lut: &[u16], out: &mut Vec<u8>) {
         match self.symbol_table.width {
             SymbolWidth::U8 => {
                 if !self.long_prefixes.is_empty()
@@ -167,51 +193,6 @@ impl SymbolEncoder {
         if source.is_empty() {
             assert!(out.is_empty(), "an empty source encodes to no tokens");
         }
-    }
-
-    /// Batch-encode all rows of a uniform `Symbol` block using the unified 1-load direct
-    /// `[u16; 65536]` 2-byte LUT (zero heap alloc, sparse setup/teardown).
-    ///
-    /// Records **token offsets** (`row_count + 1` entries) in `row_token_offsets`:
-    /// - for `SymbolWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
-    /// - for `SymbolWidth::U12`, tokens are packed continuously across row boundaries with zero
-    ///   per-row alignment padding (`payload.len() == (total_tokens * 3).div_ceil(2)`).
-    pub(crate) fn encode_rows_uniform<'a, R: RowSource<'a>>(
-        &self,
-        rows: &R,
-        short2: &mut Short2Scratch,
-        row_token_offsets: &mut Vec<u32>,
-        payload: &mut Vec<u8>,
-    ) {
-        // Offsets are computed relative to `base_len` (`U8`) or a token count starting at 0 (`U12`),
-        // so callers may append directly into a non-empty wire buffer.
-        assert!(
-            row_token_offsets.is_empty(),
-            "callers pass a fresh offsets buffer so offsets start at token 0"
-        );
-        let base_len = payload.len();
-        // RAII guard populates and restores `short2` to all `u16::MAX` even if encoding unwinds.
-        let guard = short2.load_short2(&self.short2_entries);
-        let lut: &[u16] = guard.lut();
-        match self.symbol_table.width {
-            SymbolWidth::U8 => {
-                self.encode_rows_u8_uniform(rows, lut, base_len, row_token_offsets, payload);
-            }
-            SymbolWidth::U12 => {
-                self.encode_rows_u12_uniform(rows, lut, row_token_offsets, payload);
-            }
-        }
-        assert_eq!(
-            row_token_offsets.len(),
-            rows.len() + 1,
-            "one token offset per row plus the end offset"
-        );
-        let total_tokens = row_token_offsets[rows.len()] as usize;
-        assert_eq!(
-            payload.len() - base_len,
-            self.symbol_table.payload_byte_len(total_tokens),
-            "the payload holds exactly the packed tokens the end offset counts"
-        );
     }
 
     fn encode_rows_u8_uniform<'a, R: RowSource<'a>>(
@@ -420,14 +401,14 @@ mod tests {
         let rows: Vec<&[u8]> = vec![b"ababab_cdcdcd_efef"; 32];
         let slice = rows.as_slice();
         let mut scratch = super::super::EncodeScratch::default();
-        let (_table, encoder) =
+        let (_table, mut encoder) =
             SymbolTable::train(&slice, &CodecConfig::default(), true, &mut scratch);
 
         let (mut offsets, mut payload) = (Vec::new(), Vec::new());
-        encoder.encode_rows_uniform(&slice, scratch.short2_mut(), &mut offsets, &mut payload);
+        encoder.encode_rows_uniform(&slice, &mut offsets, &mut payload);
 
         let mut single = Vec::new();
-        encoder.encode(rows[0], scratch.short2_mut(), &mut single);
+        encoder.encode(rows[0], &mut single);
         assert_eq!(single, &payload[offsets[0] as usize..offsets[1] as usize]);
     }
 }

@@ -77,13 +77,6 @@ pub(crate) struct EncodeScratch {
 }
 
 impl EncodeScratch {
-    /// Lazily initialize and borrow the 64K 2-byte lookup table scratch.
-    #[inline]
-    pub(crate) fn short2_mut(&mut self) -> &mut Short2Scratch {
-        self.short2
-            .get_or_insert_with(|| Box::new(Short2Scratch::new()))
-    }
-
     /// Lazily initialize and borrow both [`BpeWorkspace`] and [`Short2Scratch`] mutably.
     #[inline]
     fn bpe_and_short2_mut(&mut self) -> (&mut BpeWorkspace, &mut Short2Scratch) {
@@ -94,6 +87,18 @@ impl EncodeScratch {
             .short2
             .get_or_insert_with(|| Box::new(Short2Scratch::new()));
         (bpe, short2)
+    }
+
+    /// Borrow the prepared [`PhraseIndex`] and clean [`Short2Scratch`] for [`SymbolEncoder`].
+    #[inline]
+    fn index_and_short2(&mut self) -> (&super::index::PhraseIndex, &mut Short2Scratch) {
+        let bpe = self
+            .bpe
+            .get_or_insert_with(|| Box::new(BpeWorkspace::new()));
+        let short2 = self
+            .short2
+            .get_or_insert_with(|| Box::new(Short2Scratch::new()));
+        (&bpe.index, short2)
     }
 }
 
@@ -197,12 +202,12 @@ impl SymbolTable {
     /// Set `mine_long_prefixes` to `true` on `Direct` blocks when prefix framing is enabled, and
     /// `false` on `Delta16` residuals or when prefix framing is disabled.
     #[must_use]
-    pub(crate) fn train<'a, R: RowSource<'a>>(
+    pub(crate) fn train<'a, 's, R: RowSource<'a>>(
         rows: &R,
         config: &CodecConfig,
         mine_long_prefixes: bool,
-        scratch: &mut EncodeScratch,
-    ) -> (Arc<Self>, SymbolEncoder) {
+        scratch: &'s mut EncodeScratch,
+    ) -> (Arc<Self>, SymbolEncoder<'s>) {
         let options = TrainOptions {
             target_raw_bytes: 0,
             config,
@@ -216,13 +221,13 @@ impl SymbolTable {
     /// `target_raw_bytes`.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn train_scaled<'a, R: RowSource<'a>>(
+    pub(crate) fn train_scaled<'a, 's, R: RowSource<'a>>(
         rows: &R,
         target_raw_bytes: usize,
         config: &CodecConfig,
         mine_long_prefixes: bool,
-        scratch: &mut EncodeScratch,
-    ) -> (Arc<Self>, SymbolEncoder) {
+        scratch: &'s mut EncodeScratch,
+    ) -> (Arc<Self>, SymbolEncoder<'s>) {
         let options = TrainOptions {
             target_raw_bytes: target_raw_bytes as u64,
             config,
@@ -266,25 +271,33 @@ impl SymbolTable {
         )
     }
 
-    fn train_impl<'a, R: RowSource<'a>>(
+    fn train_impl<'a, 's, R: RowSource<'a>>(
         rows: &R,
         options: TrainOptions<'_>,
-        scratch: &mut EncodeScratch,
-    ) -> (Arc<Self>, SymbolEncoder) {
-        run_training_and_select(
+        scratch: &'s mut EncodeScratch,
+    ) -> (Arc<Self>, SymbolEncoder<'s>) {
+        let symbol_table = run_training_and_select(
             rows,
             options,
             scratch,
             |bpe, _short2, _scan, distinct_bytes, winner, _split| {
-                let (symbol_table, encoder) = materialize_winner(bpe, winner);
+                let symbol_table = materialize_winner(bpe, winner);
                 assert!(
                     usize::from(symbol_table.body_count()) >= distinct_bytes,
                     "every present byte keeps its single-byte fallback, so encoding needs no escapes"
                 );
-                (symbol_table, encoder)
+                symbol_table
             },
         )
-        .unwrap_or_else(|| (Arc::new(Self::empty()), SymbolEncoder::empty()))
+        .unwrap_or_else(|| {
+            if let Some(bpe) = scratch.bpe.as_deref_mut() {
+                bpe.clear_index();
+            }
+            Arc::new(Self::empty())
+        });
+        let (index, short2) = scratch.index_and_short2();
+        let encoder = SymbolEncoder::from_prepared(Arc::clone(&symbol_table), index, short2);
+        (symbol_table, encoder)
     }
 }
 
@@ -1199,14 +1212,12 @@ fn measure_probe_targets<'a, R: RowSource<'a>>(
     }
 }
 
-/// Materialize the winning `U8` or `U12` candidate as `(Arc<SymbolTable>, SymbolEncoder)`,
-/// ordering body symbols by descending training usage (deterministic tie-break by index) so hot
-/// phrases pack into the first cache lines of `table16` / `lens_pad`, and preserving any surviving
-/// token-0 `LongPrefix` tier.
-fn materialize_winner(
-    bpe: &BpeWorkspace,
-    winner: SelectedTable,
-) -> (Arc<SymbolTable>, SymbolEncoder) {
+/// Materialize the winning `U8` or `U12` candidate as `Arc<SymbolTable>` and prepare `bpe.index`
+/// in place for [`SymbolEncoder::from_prepared`], ordering body symbols by descending training
+/// usage (deterministic tie-break by index) so hot phrases pack into the first cache lines of
+/// `table16` / `lens_pad`, and preserving any surviving token-0 `LongPrefix` tier.
+fn materialize_winner(bpe: &mut BpeWorkspace, winner: SelectedTable) -> Arc<SymbolTable> {
+    let was_loaded = bpe.is_loaded(winner.slot);
     let table = bpe.candidate_table(winner.slot);
     let body_count = table.spans.len();
     let total_count = table.total_symbol_count();
@@ -1243,8 +1254,19 @@ fn materialize_winner(
         (table.lp_offsets.clone(), table.lp_bytes.clone()),
     ));
     symbol_table.assert_wire_rules();
-    let encoder = SymbolEncoder::from_symbol_table(Arc::clone(&symbol_table));
-    (symbol_table, encoder)
+
+    if len_max <= 2 {
+        bpe.clear_index();
+    } else if was_loaded {
+        let mut old_to_new = vec![0u16; body_count];
+        for (target_id, &old_index) in ordered.iter().enumerate() {
+            old_to_new[old_index] = narrow(target_id);
+        }
+        bpe.remap_loaded_index(&old_to_new);
+    } else {
+        bpe.rebuild_index_for_table(&symbol_table);
+    }
+    symbol_table
 }
 
 #[cfg(test)]
@@ -1376,10 +1398,10 @@ mod tests {
     ) {
         let cfg = CodecConfig::default();
         let mut scratch = EncodeScratch::default();
-        let (tbl, enc) =
+        let (tbl, mut enc) =
             SymbolTable::train_scaled(&rows, target, &cfg, mine_long_prefixes, &mut scratch);
         let (mut ref_off, mut ref_pay) = (Vec::new(), Vec::new());
-        enc.encode_rows_uniform(&rows, scratch.short2_mut(), &mut ref_off, &mut ref_pay);
+        enc.encode_rows_uniform(&rows, &mut ref_off, &mut ref_pay);
         let p = SymbolTable::probe_wire_sizes(
             &rows,
             &cfg,
@@ -1953,7 +1975,7 @@ mod tests {
         let total_raw: usize = rows.iter().map(|r| r.len()).sum();
 
         let mut scratch = EncodeScratch::default();
-        let (tbl, enc) = SymbolTable::train_scaled(
+        let (tbl, mut enc) = SymbolTable::train_scaled(
             &rows,
             total_raw,
             &CodecConfig::default(),
@@ -1964,7 +1986,7 @@ mod tests {
         assert!(usize::from(tbl.symbol_count()) <= 256);
         let mut payload = Vec::new();
         let mut offsets = Vec::new();
-        enc.encode_rows_uniform(&rows, scratch.short2_mut(), &mut offsets, &mut payload);
+        enc.encode_rows_uniform(&rows, &mut offsets, &mut payload);
         assert!(
             tbl.wire_len() + payload.len() < total_raw / 6,
             "promoted U8 table should compress 100-token hex pairs by >6x, got {} B",
@@ -2106,7 +2128,7 @@ mod tests {
             .collect();
         let rows_refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
         let mut scratch = EncodeScratch::default();
-        let (tbl, enc) = SymbolTable::train(
+        let (tbl, mut enc) = SymbolTable::train(
             &rows_refs.as_slice(),
             &CodecConfig::default(),
             true,
@@ -2116,12 +2138,7 @@ mod tests {
         assert_eq!(tbl.prefix_count(), 8);
         assert_eq!(tbl.body_count(), 256);
         let (mut offsets, mut payload) = (Vec::new(), Vec::new());
-        enc.encode_rows_uniform(
-            &rows_refs.as_slice(),
-            scratch.short2_mut(),
-            &mut offsets,
-            &mut payload,
-        );
+        enc.encode_rows_uniform(&rows_refs.as_slice(), &mut offsets, &mut payload);
         assert_eq!(offsets.len(), rows_refs.len() + 1);
         assert_eq!(
             *offsets.last().expect("offsets non-empty") as usize,

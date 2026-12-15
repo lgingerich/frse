@@ -19,7 +19,7 @@ use crate::codecs::radix::{
     nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
     skeleton_beats_ceiling, skeleton_entropy_stats,
 };
-use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolTable};
+use crate::codecs::symbol::{SymbolEncoder, SymbolTable};
 use crate::errors::FrseError;
 use crate::util::indexed_packed::write_indexed_packed_u32_lens;
 use crate::util::input::RowSource;
@@ -634,10 +634,9 @@ pub(super) fn try_emit_deferred_radix_into<'a, R: RowSource<'a>>(
 /// speculative >4 GiB `U12` expansion.
 fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
     symbol_table: &SymbolTable,
-    encoder: &SymbolEncoder,
+    encoder: &mut SymbolEncoder<'_>,
     residuals: &R,
     raw_wire: usize,
-    scratch: &mut EncodeScratch,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<usize>, FrseError> {
     let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
@@ -652,12 +651,7 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
     builder.buf_mut().extend_from_slice(&0u32.to_le_bytes());
     let stream_start = builder.buf_mut().len();
     let mut token_offsets = Vec::with_capacity(residuals.len() + 1);
-    encoder.encode_rows_uniform(
-        residuals,
-        scratch.short2_mut(),
-        &mut token_offsets,
-        builder.buf_mut(),
-    );
+    encoder.encode_rows_uniform(residuals, &mut token_offsets, builder.buf_mut());
     let stream_len = builder.buf_mut().len() - stream_start;
     if sym_len.saturating_add(4).saturating_add(stream_len) >= raw_wire {
         return Ok(None);
@@ -680,9 +674,8 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
 pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     raw: RawResidualSpec,
-    trained: Option<(Arc<SymbolTable>, SymbolEncoder)>,
+    trained: Option<(Arc<SymbolTable>, SymbolEncoder<'_>)>,
     deferred_radix: Option<DeferredRadix>,
-    scratch: &mut EncodeScratch,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
     let total_residual_bytes = u64_to_usize(raw.total_bytes);
@@ -691,17 +684,12 @@ pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     let cp = builder.checkpoint();
     let mut symbol_emitted: Option<(usize, bool)> = None;
     // An empty or single-byte-only symbol table can never shrink raw bytes.
-    if let Some((symbol_table, encoder)) = trained
+    if let Some((symbol_table, mut encoder)) = trained
         && symbol_table.has_multi_byte_phrases()
     {
-        if let Some(emitted_wire) = emit_symbol_sections_direct(
-            &symbol_table,
-            &encoder,
-            residuals,
-            raw_wire,
-            scratch,
-            builder,
-        )? {
+        if let Some(emitted_wire) =
+            emit_symbol_sections_direct(&symbol_table, &mut encoder, residuals, raw_wire, builder)?
+        {
             symbol_emitted = Some((emitted_wire, symbol_table.is_ascii()));
         } else {
             builder.rollback(cp);
