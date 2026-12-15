@@ -450,16 +450,19 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
+        assert!(matches!(
+            block.as_page().anchor_mode(),
+            AnchorMode::Direct | AnchorMode::Delta16
+        ));
         let expected = storage
             .into_iter()
             .zip(mask)
             .map(|(value, is_valid)| is_valid.then_some(value))
             .collect();
-        blocks.push(("PrefixDictionary/Sym", block, expected));
+        blocks.push(("Framed/Sym", block, expected));
     }
 
-    // 6. Stride8Prefix + Symbol (nullable, > 1200 rows for 1024-row batch range testing).
+    // 6. Delta16 + Symbol (nullable, > 1200 rows for 1024-row batch range testing).
     {
         let storage: Vec<Vec<u8>> = (0..1300usize)
             .map(|row_idx| {
@@ -479,13 +482,13 @@ fn build_diverse_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&row_refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Delta16);
         let expected = storage
             .into_iter()
             .zip(mask)
             .map(|(value, is_valid)| is_valid.then_some(value))
             .collect();
-        blocks.push(("Stride8Prefix/Sym", block, expected));
+        blocks.push(("Delta16/Sym", block, expected));
     }
 
     // 7. Direct + Raw.
@@ -1047,18 +1050,21 @@ fn whole_dict_export_narrow_unpack_and_chunk_iteration() {
     }
 
     // u16 LimitExceeded when dictionary_count > 65536 (bit_width = 17).
-    let wide_dict: Vec<[u8; 8]> = (0..65_537u32)
+    // Interleave 17-byte non-Nibble16 keys across 18-entry windows (> DELTA16_GROUP_SIZE = 16)
+    // so consecutive rows do not form identical runs that Delta16 can RLE-collapse better than
+    // WholeDictionary, while WholeDictionary still beats Direct+Radix64 cleanly.
+    let wide_dict: Vec<[u8; 17]> = (0..65_537u32)
         .map(|i| {
             let mixed = i.wrapping_mul(0x9E37_79B9);
-            *format!("{mixed:08x}")
-                .as_bytes()
-                .first_chunk::<8>()
-                .unwrap()
+            let s = format!("{mixed:08x}-{:08x}", mixed ^ 0xA5A5_5A5A);
+            *s.as_bytes().first_chunk::<17>().unwrap()
         })
         .collect();
     let mut wide_rows: Vec<&[u8]> = Vec::with_capacity(65_537 * 6);
-    for entry in &wide_dict {
-        wide_rows.extend(std::iter::repeat_n(entry.as_slice(), 6));
+    for chunk in wide_dict.chunks(18) {
+        for _ in 0..6 {
+            wide_rows.extend(chunk.iter().map(|entry| entry.as_slice()));
+        }
     }
     let wide_block = codec.encode(&wide_rows).unwrap();
     let wide_export = wide_block
@@ -1551,15 +1557,17 @@ fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
         &[0..1, 1..135, 13..2061, 4095..4096],
     );
 
-    // 3. Stride8Prefix (unaligned start%8!=0) & PrefixDictionary with PFOR radix exceptions + NULLs.
+    // 3. Delta16 (unaligned start%16!=0) & unsorted multi-prefix with PFOR radix exceptions + NULLs.
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let n = 680usize;
     let val = build_validity(&(0..n).map(|i| i % 13 != 0).collect::<Vec<_>>());
-    let mut g_pfx: Vec<Vec<u8>> = (0..n.div_ceil(8))
+    // Use hex-alphabet prefixes on sorted 16-row groups so in-stream Delta16 group leaders fit
+    // Nibble16 alongside the 24-byte hex suffixes, leaving only the 6 OUTLIER! rows as PFOR
+    // exceptions.
+    let mut g_pfx: Vec<Vec<u8>> = (0..n.div_ceil(16))
         .map(|g| {
-            let mut p = format!("{g:04x}:").into_bytes();
-            p.extend((0..21).map(|_| b'!' + u8::try_from((next_u64() >> 56) % 90).unwrap()));
-            p.push(b'/');
+            let mut p = format!("{g:04x}").into_bytes();
+            p.extend((0..22).map(|_| HEX[(next_u64() >> 60) as usize]));
             p
         })
         .collect();
@@ -1570,10 +1578,10 @@ fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
         "arn:aws:dynamodb:us-west-2:123456789012:table/",
         "arn:aws:kinesis:ap-northeast-1:123456789012:stream/",
     ];
-    for expect_anchor in [AnchorMode::Stride8Prefix, AnchorMode::PrefixDictionary] {
+    for sorted_groups in [true, false] {
         let pfx = |i: usize| -> &[u8] {
-            if expect_anchor == AnchorMode::Stride8Prefix {
-                &g_pfx[i / 8]
+            if sorted_groups {
+                &g_pfx[i / 16]
             } else {
                 pfx_list[(i * 3 + 1) % 4].as_bytes()
             }
@@ -1589,11 +1597,13 @@ fn decode_range_whole_dictionary_widths_u12_and_pfor_prefix_frames() {
             rad[p] = [pfx(p), b"OUTLIER!"].concat();
         }
         let b = enc(&rad, Some(&val));
-        assert_eq!(b.as_page().anchor_mode(), expect_anchor);
-        assert_ne!(
-            u16::from_le_bytes([b.as_bytes()[6], b.as_bytes()[7]]) & (1 << 7),
-            0
-        );
+        if sorted_groups {
+            assert_eq!(b.as_page().anchor_mode(), AnchorMode::Delta16);
+            assert_ne!(
+                u16::from_le_bytes([b.as_bytes()[6], b.as_bytes()[7]]) & (1 << 7),
+                0
+            );
+        }
         check_ranges(
             "pfx_rad",
             &b,

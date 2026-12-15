@@ -38,6 +38,35 @@ mod wire_safety;
 /// Shared fixture tuple: `(label, encoded_buf, expected_rows)`.
 pub(crate) type TestBlock = (&'static str, frse::FrseBuf<Vec<u8>>, Vec<Option<Vec<u8>>>);
 
+/// Exact byte length of the compact `16 + 4*k` header + section directory.
+pub(crate) fn header_and_dir_len(wire: &[u8]) -> usize {
+    16 + 4 * (wire[5].count_ones() as usize)
+}
+
+/// Look up `(offset, len)` of compact directory slot `slot` (`0..8`), or `None` if absent.
+pub(crate) fn section_span(wire: &[u8], slot: u8) -> Option<(usize, usize)> {
+    let mask = wire[5];
+    if (mask & (1u8 << slot)) == 0 {
+        return None;
+    }
+    let dir_len = header_and_dir_len(wire);
+    let mut offset = dir_len;
+    let mut entry_idx = 0usize;
+    for s in 0u8..8 {
+        if (mask & (1u8 << s)) == 0 {
+            continue;
+        }
+        let pos = 16 + entry_idx * 4;
+        let len = u32::from_le_bytes(wire[pos..pos + 4].try_into().unwrap()) as usize;
+        if s == slot {
+            return Some((offset, len));
+        }
+        offset += len;
+        entry_idx += 1;
+    }
+    None
+}
+
 /// Pack a boolean validity mask into an Arrow-compatible LSB-first byte bitmap.
 pub(crate) fn build_validity(mask: &[bool]) -> Vec<u8> {
     let mut bytes = vec![0u8; mask.len().div_ceil(8)];

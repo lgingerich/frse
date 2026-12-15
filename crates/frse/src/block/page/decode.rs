@@ -1,35 +1,44 @@
 //! Zero-copy [`PageDecoder`] over [`FrsePage`]: full-block (`all`, `all_into`), contiguous range
-//! (`range`, `append_range`), gather (`indices`, `mask`, `mask_range`), and `O(1)` single-row
-//! (`row`, `row_into`) decoding using 64-row stack-unpacked `IndexedPackedU32` offsets and safe
-//! stack-tail SIMD without `+64B` wire padding.
+//! (`range`, `append_range`), gather (`indices`, `mask`, `mask_range`), and `O(|row_i|)` single-row
+//! (`row`, `row_into`) decoding using 64-row stack-unpacked `IndexedPackedU32` offsets, 4-quarter
+//! SIMD `Symbol` decoding, and in-stream `Delta16` backward-skip random access.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
-use fearless_simd::{Level, dispatch};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use super::{
-    FramedPrefixView, FrsePage, PageValidity, ParsedRadixMeta, PrefixCursor, RadixGroupCtx,
-    RadixPayloadView, RawPayloadView, SymbolPayloadView, compute_radix_group_spans,
-    with_optional_page_symbol_table, with_page_radix_exceptions, with_page_symbol_table,
+    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RadixGroupBuf,
+    RadixGroupCtx, RawPayloadView, SymbolPayloadView, WholeDictPage, decode_radix_row_prefix,
+    delta16_backward_walk, for_each_packed_range_chunk,
 };
-use crate::ResidualMode;
-use crate::block::anchor_view::{AnchorView, FlatAnchorView};
-use crate::block::layout::{
-    AnchorEncoding, PrefixLayout, ResidualLayout, SectionSpan, ValidatedLayout,
-};
+use crate::block::DELTA16_GROUP_SIZE;
+use crate::block::layout::ResidualLayout;
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::radix::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
+use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
-    BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, is_valid_bit,
-    word_tail_mask,
+    BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT, is_valid_bit, word_tail_mask,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
-use crate::util::narrow;
 use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::util::{narrow, u64_to_usize};
+
+/// Minimum decoded suffix bytes to amortize 4-quarter SIMD dispatch (`decode_four_quarter`).
+const SYMBOL_4Q_MIN_BYTES: usize = 512;
+/// Target per-tile scratch byte cap for tiled 4-quarter symbol suffix decoding (`const_prefix +
+/// Direct + Symbol` and `Delta16 + Symbol`): keeps `<= 1 MiB` pages in a single 4-quarter pass
+/// while bounding peak scratch memory and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB
+/// pages.
+const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 1024 * 1024;
+/// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`16K * 8 B = 128 KiB` for
+/// `tile_rlens` + `tile_plens`, keeping metadata L2-hot on 122K-row+ groups while decoding all
+/// `<= 16K`-row pages in one pass).
+const DELTA16_TILE_ROWS_MAX: usize = 16_384;
 
 /// Zero-copy decoding view returned by [`FrsePage::decode`].
 #[derive(Debug, Clone, Copy)]
@@ -162,8 +171,10 @@ impl<'a> PageDecoder<'a> {
             row_offsets.resize(row_ids.len() + 1, 0);
             return Ok(());
         }
-
-        decode_indices_hoisted(self.page, row_ids, output, row_offsets)
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => decode_indices_whole_dict(wd, row_ids, output, row_offsets),
+            PageKind::Framed(fp) => decode_indices_framed(fp, row_ids, output, row_offsets),
+        }
     }
 
     /// Gather-decode all rows selected by a 64-bit LSB-first `selection_mask` into reusable flat
@@ -201,34 +212,13 @@ impl<'a> PageDecoder<'a> {
     ) -> Result<(), FrseError> {
         FrseError::check_range(&range, self.page.row_count())?;
         let range_len = (range.end - range.start) as usize;
-        let required_words = range_len.div_ceil(BITMAP_WORD_BITS);
-        if selection_mask.len() < required_words {
-            return Err(FrseError::buffer_too_small(required_words as u64));
-        }
-        let mut all_selected = true;
-        let mut selected_count = 0usize;
-        for (word_idx, &word) in selection_mask.iter().take(required_words).enumerate() {
-            let count = (range_len - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            let tail = word_tail_mask(count);
-            let masked = word & tail;
-            if masked != tail {
-                all_selected = false;
-            }
-            selected_count += masked.count_ones() as usize;
-        }
+        let (selected_count, all_selected) = count_mask_bits(selection_mask, range_len)?;
         if all_selected {
             return self.range(range, output, row_offsets);
         }
         let mut selected_ids = Vec::with_capacity(selected_count);
-        for (word_idx, &word) in selection_mask.iter().take(required_words).enumerate() {
-            let count = (range_len - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            let mut bits = word & word_tail_mask(count);
-            let base = range.start + narrow::<u32, _>(word_idx * BITMAP_WORD_BITS);
-            while bits != 0 {
-                let bit = bits.trailing_zeros();
-                selected_ids.push(base + bit);
-                bits &= bits - 1;
-            }
+        for bit_idx in MaskBitIter::new(selection_mask, range_len) {
+            selected_ids.push(range.start + narrow::<u32, _>(bit_idx));
         }
         self.indices(&selected_ids, output, row_offsets)
     }
@@ -297,33 +287,13 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
     ) -> Result<bool, FrseError> {
         FrseError::check_range(&range, self.page.row_count())?;
-        output.clear();
-        let len = (range.end - range.start) as usize;
-        if len == 0 {
-            return Ok(false);
-        }
-        match self.page.page_validity() {
-            PageValidity::AllValid => Ok(false),
-            PageValidity::AllNull => {
-                output.resize(len.div_ceil(8), 0);
-                Ok(true)
-            }
-            PageValidity::Bitmap(src) => {
-                output.resize(len.div_ceil(8), 0);
-                let mut any_null = false;
-                for i in 0..len {
-                    if is_valid_bit(Some(src), range.start as usize + i) {
-                        output[i >> BYTE_SHIFT] |= 1u8 << (i & BYTE_BIT_MASK);
-                    } else {
-                        any_null = true;
-                    }
-                }
-                if !any_null {
-                    output.clear();
-                }
-                Ok(any_null)
-            }
-        }
+        let count = (range.end - range.start) as usize;
+        Ok(pack_validity_bits(
+            self.page.page_validity(),
+            count,
+            output,
+            range.start as usize..range.end as usize,
+        ))
     }
 
     /// Gather the LSB-first validity bitmap for `row_ids` into `output`.
@@ -341,32 +311,12 @@ impl<'a> PageDecoder<'a> {
                 return Err(FrseError::id_out_of_bounds(id));
             }
         }
-        output.clear();
-        if row_ids.is_empty() {
-            return Ok(false);
-        }
-        match self.page.page_validity() {
-            PageValidity::AllValid => Ok(false),
-            PageValidity::AllNull => {
-                output.resize(row_ids.len().div_ceil(8), 0);
-                Ok(true)
-            }
-            PageValidity::Bitmap(src) => {
-                output.resize(row_ids.len().div_ceil(8), 0);
-                let mut any_null = false;
-                for (i, &id) in row_ids.iter().enumerate() {
-                    if is_valid_bit(Some(src), id as usize) {
-                        output[i >> BYTE_SHIFT] |= 1u8 << (i & BYTE_BIT_MASK);
-                    } else {
-                        any_null = true;
-                    }
-                }
-                if !any_null {
-                    output.clear();
-                }
-                Ok(any_null)
-            }
-        }
+        Ok(pack_validity_bits(
+            self.page.page_validity(),
+            row_ids.len(),
+            output,
+            row_ids.iter().map(|&id| id as usize),
+        ))
     }
 
     /// Gather the LSB-first validity bitmap for rows selected by `selection_mask` into `output`.
@@ -379,118 +329,52 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
     ) -> Result<bool, FrseError> {
         let row_count = self.page.row_count() as usize;
-        let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
-        if selection_mask.len() < required_words {
-            return Err(FrseError::buffer_too_small(required_words as u64));
-        }
-        output.clear();
-        let validity = self.page.page_validity();
-        if matches!(validity, PageValidity::AllValid) {
-            return Ok(false);
-        }
-        let mut selected_count = 0usize;
-        for (word_idx, &word) in selection_mask.iter().take(required_words).enumerate() {
-            let count = (row_count - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            selected_count += (word & word_tail_mask(count)).count_ones() as usize;
-        }
-        if selected_count == 0 {
-            return Ok(false);
-        }
-        if matches!(validity, PageValidity::AllNull) {
-            output.resize(selected_count.div_ceil(8), 0);
-            return Ok(true);
-        }
-        let PageValidity::Bitmap(src) = validity else {
-            unreachable!()
-        };
-        output.resize(selected_count.div_ceil(8), 0);
-        let mut out_idx = 0usize;
-        let mut any_null = false;
-        for (word_idx, &word) in selection_mask.iter().take(required_words).enumerate() {
-            let count = (row_count - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            let mut bits = word & word_tail_mask(count);
-            let base = word_idx * BITMAP_WORD_BITS;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                if is_valid_bit(Some(src), base + bit) {
-                    output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
-                } else {
-                    any_null = true;
-                }
-                out_idx += 1;
-                bits &= bits - 1;
-            }
-        }
-        if !any_null {
-            output.clear();
-        }
-        Ok(any_null)
+        let (selected_count, _) = count_mask_bits(selection_mask, row_count)?;
+        Ok(pack_validity_bits(
+            self.page.page_validity(),
+            selected_count,
+            output,
+            MaskBitIter::new(selection_mask, row_count),
+        ))
     }
 
     // ============================================================================================
-    // Internal decode kernels
+    // Internal decode dispatch
     // ============================================================================================
 
     fn range_byte_len(&self, range: Range<u32>) -> usize {
         if range.start == 0 && range.end == self.page.row_count() {
             return self.page.total_raw_bytes() as usize;
         }
-        match self.page.layout {
-            ValidatedLayout::WholeDictionary {
-                header,
-                symbol_table,
-                anchors,
-                ids,
-                ..
-            } => {
-                let anchor_view = AnchorView::open_trusted(
-                    header.anchor_encoding(),
-                    anchors.slice(self.page.bytes),
-                    symbol_table.map(|s| s.slice(self.page.bytes)),
-                )
-                .expect("trusted anchors");
-                let ids_view = MiniBlockIdsView::open_trusted(
-                    ids.slice(self.page.bytes),
-                    header.num_rows,
-                    anchor_view.len(),
-                )
-                .expect("trusted ids");
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => {
+                let dict_count = wd.dict_count() as usize;
+                let ids_view = wd.ids_view().expect("trusted ids");
+                let dict_lens_view = wd.dict_row_lens().expect("trusted dict row_lens");
                 let range_len = (range.end - range.start) as usize;
                 let mut dict_lens = Vec::new();
-                let use_table =
-                    anchor_view.as_flat().is_none() && range_len >= anchor_view.len() as usize;
+                let use_table = range_len >= (dict_count / 2).max(16);
                 if use_table {
-                    anchor_view.materialize_lens(&mut dict_lens);
+                    dict_lens.reserve(dict_count);
+                    for_each_packed_range_chunk(dict_lens_view, 0..dict_count, |chunk| {
+                        dict_lens.extend_from_slice(chunk);
+                    });
                 }
                 let mut total = 0usize;
-                let mut row = range.start as usize;
-                let end = range.end as usize;
-                let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-                while row < end {
-                    let g = row >> 6;
-                    let lane = row & 63;
-                    let glen = ids_view.unpack_group(g, &mut id_buf);
-                    let take = (glen - lane).min(end - row);
-                    for &id in &id_buf[lane..lane + take] {
+                ids_view.for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
+                    for &id in chunk {
                         let entry_len = if use_table {
                             dict_lens[id as usize]
                         } else {
-                            anchor_view.entry_len(id)
+                            dict_lens_view.value_at(id as usize)
                         };
                         total += entry_len as usize;
                     }
-                    row += take;
-                }
+                });
                 total
             }
-            ValidatedLayout::Framed {
-                header, row_lens, ..
-            } => {
-                let row_lens = IndexedPackedU32::open_trusted(
-                    row_lens.slice(self.page.bytes),
-                    header.num_rows,
-                )
-                .expect("trusted row_lens");
+            PageKind::Framed(fp) => {
+                let row_lens = fp.row_lens().expect("trusted row_lens");
                 (row_lens.offset_at(range.end as usize) - row_lens.offset_at(range.start as usize))
                     as usize
             }
@@ -504,769 +388,1366 @@ impl<'a> PageDecoder<'a> {
         row_offsets: &mut [u32],
     ) -> Result<u32, FrseError> {
         row_offsets[0] = 0;
-        match self.page.layout {
-            ValidatedLayout::WholeDictionary {
-                header,
-                symbol_table,
-                anchors,
-                ids,
-                ..
-            } => Ok(decode_whole_dictionary_range(
-                self.page,
-                header.anchor_encoding(),
-                symbol_table,
-                anchors,
-                ids,
-                range,
-                output,
-                row_offsets,
-            )),
-            ValidatedLayout::Framed {
-                header,
-                prefix,
-                row_lens,
-                residuals,
-                ..
-            } => decode_framed_range(
-                self.page,
-                header.num_rows,
-                prefix,
-                row_lens,
-                residuals,
-                range,
-                output,
-                row_offsets,
-            ),
+        let out = RangeOut {
+            output,
+            row_offsets,
+        };
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => Ok(decode_whole_dictionary_range(wd, range, out)),
+            PageKind::Framed(fp) => decode_framed_range(fp, range, out),
         }
     }
 
     fn decode_valid_row_into(&self, row_id: usize, target: &mut [u8]) {
-        match self.page.layout {
-            ValidatedLayout::WholeDictionary {
-                header,
-                symbol_table,
-                anchors,
-                ids,
-                ..
-            } => {
-                let anchor_view = AnchorView::open_trusted(
-                    header.anchor_encoding(),
-                    anchors.slice(self.page.bytes),
-                    symbol_table.map(|s| s.slice(self.page.bytes)),
-                )
-                .expect("trusted anchors");
-                let ids_view = MiniBlockIdsView::open_trusted(
-                    ids.slice(self.page.bytes),
-                    header.num_rows,
-                    anchor_view.len(),
-                )
-                .expect("trusted ids");
-                let dict_id = ids_view.id_at(row_id);
-                if let Some(flat) = anchor_view.as_flat() {
-                    target.copy_from_slice(flat.entry(dict_id));
+        match self.page.kind() {
+            PageKind::WholeDict(wd) => {
+                let dict_id = wd.ids_view().expect("trusted ids").id_at(row_id);
+                let _ = wd
+                    .dict_page()
+                    .decode()
+                    .row_into(dict_id, target)
+                    .expect("validated dict_page row");
+            }
+            PageKind::Framed(fp) => decode_framed_valid_row(fp, row_id, target),
+        }
+    }
+}
+
+struct RangeOut<'a> {
+    output: &'a mut [u8],
+    row_offsets: &'a mut [u32],
+}
+
+fn count_mask_bits(selection_mask: &[u64], row_count: usize) -> Result<(usize, bool), FrseError> {
+    let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
+    if selection_mask.len() < required_words {
+        return Err(FrseError::buffer_too_small(required_words as u64));
+    }
+    let mut all_selected = true;
+    let mut selected_count = 0usize;
+    for (word_idx, &word) in selection_mask.iter().take(required_words).enumerate() {
+        let count = (row_count - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+        let tail = word_tail_mask(count);
+        let masked = word & tail;
+        if masked != tail {
+            all_selected = false;
+        }
+        selected_count += masked.count_ones() as usize;
+    }
+    Ok((selected_count, all_selected))
+}
+
+struct MaskBitIter<'a> {
+    mask: &'a [u64],
+    word_idx: u32,
+    required_words: u32,
+    row_count: u32,
+    bits: u64,
+}
+
+impl<'a> MaskBitIter<'a> {
+    #[inline]
+    fn new(mask: &'a [u64], row_count: usize) -> Self {
+        Self {
+            mask,
+            word_idx: 0,
+            required_words: narrow(row_count.div_ceil(BITMAP_WORD_BITS)),
+            row_count: narrow(row_count),
+            bits: 0,
+        }
+    }
+}
+
+impl Iterator for MaskBitIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.bits == 0 {
+            if self.word_idx >= self.required_words {
+                return None;
+            }
+            let w = self.word_idx as usize;
+            let count = (self.row_count as usize - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+            self.bits = self.mask[w] & word_tail_mask(count);
+            self.word_idx += 1;
+        }
+        let bit = self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        Some((self.word_idx as usize - 1) * BITMAP_WORD_BITS + bit)
+    }
+}
+
+#[inline]
+fn pack_validity_bits(
+    validity: PageValidity<'_>,
+    count: usize,
+    output: &mut Vec<u8>,
+    row_ids: impl Iterator<Item = usize>,
+) -> bool {
+    output.clear();
+    if count == 0 {
+        return false;
+    }
+    match validity {
+        PageValidity::AllValid => false,
+        PageValidity::AllNull => {
+            output.resize(count.div_ceil(8), 0);
+            true
+        }
+        PageValidity::Bitmap(src) => {
+            output.resize(count.div_ceil(8), 0);
+            let mut any_null = false;
+            for (out_idx, row_idx) in row_ids.enumerate() {
+                if is_valid_bit(Some(src), row_idx) {
+                    output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
                 } else {
-                    let mut scratch = Vec::new();
-                    anchor_view.entry_into(dict_id, &mut scratch);
-                    target.copy_from_slice(&scratch);
+                    any_null = true;
                 }
             }
-            ValidatedLayout::Framed {
-                header,
-                prefix,
-                row_lens,
-                residuals,
-                ..
+            if !any_null {
+                output.clear();
+            }
+            any_null
+        }
+    }
+}
+
+fn unpack_all_offsets(view: &IndexedPackedU32<'_>, count: usize, offsets: &mut Vec<u32>) -> u32 {
+    offsets.clear();
+    offsets.reserve(count + 1);
+    offsets.push(0);
+    let mut cum = 0u32;
+    let mut max_len = 0u32;
+    for_each_packed_range_chunk(*view, 0..count, |chunk| {
+        for &len in chunk {
+            max_len = max_len.max(len);
+            cum += len;
+            offsets.push(cum);
+        }
+    });
+    max_len
+}
+
+// ================================================================================================
+// Shared single-row (`O(|row_i|)`) & gather row-from-group reconstruction
+// ================================================================================================
+
+/// Reconstruct one non-empty framed row into `target` from an already-unpacked 64-row group,
+/// handling constant/multi prefixes and `O(|row_i|)` `Delta16` backward-skip prefix chaining.
+#[inline]
+fn decode_framed_row_from_group(
+    pref: &[u8],
+    gbuf: &GroupLens,
+    lane: usize,
+    target: &mut [u8],
+    mut fill_prefix: impl FnMut(usize, &mut [u8]),
+    fill_suffix: impl FnOnce(&mut [u8]),
+) {
+    if !pref.is_empty() {
+        target[..pref.len()].copy_from_slice(pref);
+    }
+    let body = &mut target[pref.len()..];
+    if body.is_empty() {
+        return;
+    }
+    let plen = gbuf.plens[lane] as usize;
+    if plen > 0 {
+        let _ = delta16_backward_walk(
+            &gbuf.rlens,
+            &gbuf.plens,
+            narrow(pref.len()),
+            lane,
+            plen,
+            |k, pk, needed| {
+                fill_prefix(k, &mut body[pk..needed]);
+                ControlFlow::Continue(())
+            },
+        );
+    }
+    if body.len() > plen {
+        fill_suffix(&mut body[plen..]);
+    }
+}
+
+/// Target rows for the shared group-cached framed row decoder (single-row RA or `indices` gather).
+enum RowTargets<'a> {
+    Single {
+        row_id: u32,
+        target: &'a mut [u8],
+    },
+    Gather {
+        row_ids: &'a [u32],
+        offsets: &'a [u32],
+        output: &'a mut [u8],
+    },
+}
+
+impl RowTargets<'_> {
+    #[inline(always)]
+    fn for_each(self, mut f: impl FnMut(usize, &mut [u8])) {
+        match self {
+            Self::Single { row_id, target } => f(row_id as usize, target),
+            Self::Gather {
+                row_ids,
+                offsets,
+                output,
             } => {
-                let prefix_view =
-                    FramedPrefixView::open_trusted(prefix, self.page.bytes, header.num_rows);
-                let plen = prefix_view.row_prefix_len(row_id);
-                if plen > 0 {
-                    let mut pfx_cursor = PrefixCursor::new();
-                    let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, None);
-                    target[..plen].copy_from_slice(pfx);
+                for (idx, &id) in row_ids.iter().enumerate() {
+                    let start = offsets[idx] as usize;
+                    let end = offsets[idx + 1] as usize;
+                    if start < end {
+                        f(id as usize, &mut output[start..end]);
+                    }
                 }
-                let res_target = &mut target[plen..];
-                if res_target.is_empty() {
-                    return;
-                }
-                let row_lens = IndexedPackedU32::open_trusted(
-                    row_lens.slice(self.page.bytes),
-                    header.num_rows,
-                )
-                .expect("trusted row_lens");
-                decode_valid_framed_residual(
-                    self.page,
-                    row_id,
-                    row_lens,
-                    prefix_view,
-                    residuals,
-                    res_target,
-                );
             }
         }
     }
 }
 
-fn decode_valid_framed_residual(
-    page: FrsePage<'_>,
-    row_id: usize,
-    row_lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    residuals: ResidualLayout,
-    res_target: &mut [u8],
-) {
-    let num_rows = page.row_count();
-    match residuals {
-        ResidualLayout::Empty => {}
+/// Shared 64-row group-cached decoder for both non-fast-path single-row RA and `indices` gather.
+fn decode_framed_targets(
+    fp: FramedPage<'_>,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    targets: RowTargets<'_>,
+) -> Result<(), FrseError> {
+    let cp = fp.const_prefix();
+    match fp.layout.residuals {
+        ResidualLayout::Empty => Ok(()),
         ResidualLayout::Raw { payload } => {
-            let raw_view =
-                RawPayloadView::open_trusted(prefix_view, payload.slice(page.bytes), num_rows)
-                    .expect("trusted raw payload");
-            let off = raw_view.row_offset(row_lens, prefix_view, row_id);
-            res_target.copy_from_slice(&raw_view.payload[off..off + res_target.len()]);
+            let raw_view = fp.raw_view(payload)?;
+            let mut cached_g = usize::MAX;
+            let mut gbuf = GroupLens::new();
+            let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+            targets.for_each(|row_idx, dst| {
+                let g = row_idx >> 6;
+                if g != cached_g {
+                    let _ = raw_view.unpack_group_offsets(g, lens, plens, &mut gbuf, &mut raw_offs);
+                    cached_g = g;
+                }
+                let lane = row_idx & 63;
+                decode_framed_row_from_group(
+                    cp,
+                    &gbuf,
+                    lane,
+                    dst,
+                    |k, d| d.copy_from_slice(&raw_view.data[raw_offs[k]..raw_offs[k] + d.len()]),
+                    |d| d.copy_from_slice(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]]),
+                );
+            });
+            Ok(())
+        }
+        ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } => decode_framed_targets_symbol(fp, lens, plens, (symbol_table, payload), targets),
+        ResidualLayout::Radix { .. } => fp.with_radix_ctx(|ctx| {
+            let mut cached_g = usize::MAX;
+            let mut rbuf = RadixGroupBuf::new();
+            targets.for_each(|row_idx, dst| {
+                let g = row_idx >> 6;
+                if g != cached_g {
+                    let _ = rbuf.unpack(ctx, g, lens, plens);
+                    cached_g = g;
+                }
+                let lane = row_idx & 63;
+                let base = g * PACKED_GROUP_SIZE;
+                let pref = ctx.row_prefix(rbuf.ids[lane] as usize);
+                decode_framed_row_from_group(
+                    pref,
+                    &rbuf.lens,
+                    lane,
+                    dst,
+                    |k, d| decode_radix_row_prefix(ctx, base + k, rbuf.spans[k], d),
+                    |d| decode_radix_row_prefix(ctx, row_idx, rbuf.spans[lane], d),
+                );
+            });
+        }),
+    }
+}
+
+fn decode_framed_targets_symbol(
+    fp: FramedPage<'_>,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    (symbol_table, payload): (
+        crate::block::layout::SectionSpan,
+        crate::block::layout::SectionSpan,
+    ),
+    targets: RowTargets<'_>,
+) -> Result<(), FrseError> {
+    let cp = fp.const_prefix();
+    let sym_view = fp.symbol_view(payload)?;
+    fp.with_symbol_table(symbol_table, |table| {
+        let mut cached_g = usize::MAX;
+        let mut gbuf = GroupLens::new();
+        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+        targets.for_each(|row_idx, dst| {
+            let g = row_idx >> 6;
+            if g != cached_g {
+                if let Some(p) = plens {
+                    let _ = gbuf.unpack(g, lens, Some(p));
+                }
+                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                cached_g = g;
+            }
+            let lane = row_idx & 63;
+            decode_framed_row_from_group(
+                cp,
+                &gbuf,
+                lane,
+                dst,
+                |k, d| {
+                    let _ =
+                        table.decode_prefix_exact(sym_view.stream, tok_offs[k]..tok_offs[k + 1], d);
+                },
+                |d| {
+                    let _ = table.decode_random_access_tokens::<true>(
+                        sym_view.stream,
+                        tok_offs[lane]..tok_offs[lane + 1],
+                        d,
+                    );
+                },
+            );
+        });
+    });
+    Ok(())
+}
+
+fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target: &mut [u8]) {
+    let row_lens = fp.row_lens().expect("trusted row_lens");
+    let plens = fp.delta16_prefix_lens().expect("trusted prefix_lens");
+    let cp = fp.const_prefix();
+    match fp.layout.residuals {
+        ResidualLayout::Empty => {}
+        ResidualLayout::Raw { payload } if plens.is_none() && cp.is_empty() => {
+            // Strict O(1) fast path for plain `Direct + Raw`.
+            let off = row_lens.offset_at(row_id) as usize;
+            let raw = fp.slice(payload);
+            target.copy_from_slice(&raw[off..off + target.len()]);
+        }
+        ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } if plens.is_none() => {
+            // Strict O(1) fast path for `Direct + Symbol`.
+            if !cp.is_empty() {
+                target[..cp.len()].copy_from_slice(cp);
+                if target.len() == cp.len() {
+                    return;
+                }
+            }
+            let sym_view = fp.symbol_view(payload).expect("trusted symbol payload");
+            let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_id);
+            fp.with_symbol_table(symbol_table, |table| {
+                let _ = table.decode_random_access_tokens::<true>(
+                    sym_view.stream,
+                    tok_start as usize..(tok_start + tok_len) as usize,
+                    &mut target[cp.len()..],
+                );
+            });
+        }
+        _ => decode_framed_targets(
+            fp,
+            row_lens,
+            plens,
+            RowTargets::Single {
+                row_id: narrow(row_id),
+                target,
+            },
+        )
+        .expect("trusted framed single-row decode"),
+    }
+}
+
+// ================================================================================================
+// WholeDictionary range & gather decoders
+// ================================================================================================
+
+#[inline(always)]
+fn copy_flat_entry_simd<S: Simd, const WIDTH: usize>(
+    simd: S,
+    flat: &[u8],
+    start: usize,
+    len: usize,
+    output: &mut [u8],
+    write_off: u32,
+) -> u32 {
+    let dst = write_off as usize;
+    if len <= WIDTH && start + WIDTH <= flat.len() && dst + WIDTH <= output.len() {
+        u8x16::from_slice(simd, &flat[start..start + 16]).store_slice(&mut output[dst..dst + 16]);
+        if WIDTH >= 32 {
+            u8x16::from_slice(simd, &flat[start + 16..start + 32])
+                .store_slice(&mut output[dst + 16..dst + 32]);
+        }
+        if WIDTH >= 64 {
+            u8x16::from_slice(simd, &flat[start + 32..start + 48])
+                .store_slice(&mut output[dst + 32..dst + 48]);
+            u8x16::from_slice(simd, &flat[start + 48..start + 64])
+                .store_slice(&mut output[dst + 48..dst + 64]);
+        }
+        return write_off + narrow::<u32, _>(len);
+    }
+    output[dst..dst + len].copy_from_slice(&flat[start..start + len]);
+    write_off + narrow::<u32, _>(len)
+}
+
+#[derive(Clone, Copy)]
+struct FlatDictSlice<'a> {
+    data: &'a [u8],
+    offsets: &'a [u32],
+    max_entry_len: u32,
+}
+
+fn gather_from_flat_dict_range(
+    dict: FlatDictSlice<'_>,
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> u32 {
+    if dict.max_entry_len <= 16 {
+        gather_from_flat_dict_width::<16>(dict, ids, range, out)
+    } else if dict.max_entry_len <= 32 {
+        gather_from_flat_dict_width::<32>(dict, ids, range, out)
+    } else {
+        gather_from_flat_dict_width::<64>(dict, ids, range, out)
+    }
+}
+
+fn gather_from_flat_dict_width<const WIDTH: usize>(
+    dict: FlatDictSlice<'_>,
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch!(Level::new(), simd => {
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        ids.for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
+            for &id in chunk {
+                let s = dict.offsets[id as usize] as usize;
+                let e = dict.offsets[id as usize + 1] as usize;
+                write_off = copy_flat_entry_simd::<_, WIDTH>(
+                    simd,
+                    dict.data,
+                    s,
+                    e - s,
+                    out.output,
+                    write_off,
+                );
+                out_row += 1;
+                out.row_offsets[out_row] = write_off;
+            }
+        });
+        write_off
+    })
+}
+
+fn decode_whole_dict_sparse_range(
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+    mut write_entry: impl FnMut(u32, &mut [u8]) -> usize,
+) -> u32 {
+    let mut write_off = 0usize;
+    let mut out_row = 0usize;
+    ids.for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
+        for &id in chunk {
+            write_off += write_entry(id, &mut out.output[write_off..]);
+            out_row += 1;
+            out.row_offsets[out_row] = narrow(write_off);
+        }
+    });
+    narrow(write_off)
+}
+
+fn decode_whole_dictionary_range(
+    wd: WholeDictPage<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let dict_count = wd.dict_count() as usize;
+    let ids = wd.ids_view().expect("trusted ids");
+    let range_len = (range.end - range.start) as usize;
+
+    if let (Some(flat_bytes), _) = wd.flat_payload() {
+        let dict_row_lens = wd.dict_row_lens().expect("trusted dict row_lens");
+        if range_len >= (dict_count / 4).max(16) {
+            let mut offsets = Vec::new();
+            let max_entry_len = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
+            return gather_from_flat_dict_range(
+                FlatDictSlice {
+                    data: flat_bytes,
+                    offsets: &offsets,
+                    max_entry_len,
+                },
+                ids,
+                range,
+                out,
+            );
+        }
+        return decode_whole_dict_sparse_range(ids, range, out, |id, dst| {
+            let (off, len) = dict_row_lens.offset_and_len_at(id as usize);
+            let l = len as usize;
+            dst[..l].copy_from_slice(&flat_bytes[off as usize..off as usize + l]);
+            l
+        });
+    }
+
+    let dict_page = wd.dict_page();
+    if range_len >= (dict_count / 2).max(16) {
+        let mut dict_data = Vec::new();
+        let mut dict_offsets = Vec::new();
+        dict_page.decode().all(&mut dict_data, &mut dict_offsets);
+        let max_entry_len = dict_offsets
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .max()
+            .unwrap_or(0);
+        return gather_from_flat_dict_range(
+            FlatDictSlice {
+                data: &dict_data,
+                offsets: &dict_offsets,
+                max_entry_len,
+            },
+            ids,
+            range,
+            out,
+        );
+    }
+
+    decode_whole_dict_sparse_range(ids, range, out, |id, dst| {
+        dict_page
+            .decode()
+            .row_into(id, dst)
+            .expect("validated dict_page row")
+            .expect("dict_page has no NULL rows") as usize
+    })
+}
+
+// ================================================================================================
+// Framed range decoders (`Direct` and `Delta16`)
+// ================================================================================================
+
+fn decode_framed_range(
+    fp: FramedPage<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> Result<u32, FrseError> {
+    let row_lens = fp.row_lens()?;
+    let cp = fp.const_prefix();
+    let r = (range.start as usize)..(range.end as usize);
+    let plens = fp.delta16_prefix_lens()?;
+
+    match fp.layout.residuals {
+        ResidualLayout::Empty => Ok(0),
+        ResidualLayout::Raw { payload } => {
+            let raw_view = fp.raw_view(payload)?;
+            Ok(match plens {
+                Some(plens) => decode_delta16_raw_range(raw_view, row_lens, plens, cp, r, out),
+                None => decode_direct_raw_range(raw_view, row_lens, cp, r, out),
+            })
         }
         ResidualLayout::Symbol {
             symbol_table,
             payload,
         } => {
-            let sym_view = SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)
-                .expect("trusted symbol payload");
-            let tok_start = sym_view.tok_counts.offset_at(row_id) as usize;
-            let tok_len = sym_view.tok_counts.value_at(row_id) as usize;
-            with_page_symbol_table(symbol_table.slice(page.bytes), |table| {
-                let _ = table.decode_random_access_tokens::<true>(
-                    sym_view.stream,
-                    tok_start..tok_start + tok_len,
-                    res_target,
-                );
-            });
+            let sym_view = fp.symbol_view(payload)?;
+            Ok(fp.with_symbol_table(symbol_table, |table| match plens {
+                Some(plens) => decode_delta16_symbol_range(
+                    Delta16SymSrc {
+                        table,
+                        sym_view,
+                        row_lens,
+                        plens,
+                    },
+                    cp,
+                    r,
+                    out,
+                ),
+                None => decode_direct_symbol_range(table, sym_view, row_lens, cp, r, out),
+            }))
         }
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => decode_valid_radix_row(
-            page,
-            row_id,
-            row_lens,
-            prefix_view,
-            mode,
-            meta,
-            exceptions,
-            payload,
-            res_target,
-        ),
+        ResidualLayout::Radix { .. } => fp.with_radix_ctx(|ctx| match plens {
+            None => decode_direct_radix_range(ctx, row_lens, r, out),
+            Some(plens) => decode_delta16_radix_range(ctx, row_lens, plens, r, out),
+        }),
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal single-row radix decode helper"
-)]
-fn decode_valid_radix_row(
-    page: FrsePage<'_>,
-    row_id: usize,
-    row_lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    mode: crate::block::ResidualMode,
-    meta: SectionSpan,
-    exceptions: Option<SectionSpan>,
-    payload: SectionSpan,
-    res_target: &mut [u8],
-) {
-    let num_rows = page.row_count();
-    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes)).expect("trusted meta");
-    let radix_view =
-        RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows).expect("trusted radix");
-    with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-        if let Some(raw_exc) = exc.and_then(|e| e.get(narrow(row_id))) {
-            res_target.copy_from_slice(raw_exc);
-            return;
-        }
-        let group_index = row_id >> BITMAP_WORD_SHIFT;
-        let lane = row_id & BITMAP_WORD_MASK;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let glen = row_lens.unpack_group(group_index, &mut rlen_buf);
-        prefix_view.unpack_group_prefix_lens(group_index, glen, &mut plen_buf);
-        for i in 0..glen {
-            res_lens[i] = rlen_buf[i] - plen_buf[i];
-        }
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        compute_radix_group_spans(
-            RadixGroupCtx {
-                radix_view,
-                meta: &parsed_meta,
-                exceptions: exc,
-                validity: page.page_validity(),
-                row_count: num_rows as usize,
-            },
-            group_index,
-            &res_lens,
-            &mut spans,
-        );
-        let (pstart, pend) = spans[lane];
-        decode_radix_row_scalar(&parsed_meta, &radix_view.payload[pstart..pend], res_target);
-    })
-    .expect("trusted radix exceptions");
+/// Shared output state for in-place `Delta16` forward lane chaining and tile assembly.
+struct Delta16Chain<'a> {
+    cp: &'a [u8],
+    output: &'a mut [u8],
+    row_offsets: &'a mut [u32],
+    write_off: u64,
+    out_row: u64,
+    prev_body_start: Option<u64>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal WholeDictionary range decoder"
-)]
-fn decode_whole_dictionary_range(
-    page: FrsePage<'_>,
-    encoding: AnchorEncoding,
-    symbol_table: Option<SectionSpan>,
-    anchors_span: SectionSpan,
-    ids_span: SectionSpan,
-    range: Range<u32>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> u32 {
-    let anchors = AnchorView::open_trusted(
-        encoding,
-        anchors_span.slice(page.bytes),
-        symbol_table.map(|s| s.slice(page.bytes)),
-    )
-    .expect("trusted anchors");
-    let ids =
-        MiniBlockIdsView::open_trusted(ids_span.slice(page.bytes), page.row_count(), anchors.len())
-            .expect("trusted ids");
-    if let Some(flat) = anchors.as_flat() {
-        return match flat.fast_copy_width() {
-            16 => decode_whole_dictionary_range_width::<16>(flat, ids, range, output, row_offsets),
-            32 => decode_whole_dictionary_range_width::<32>(flat, ids, range, output, row_offsets),
-            _ => decode_whole_dictionary_range_width::<64>(flat, ids, range, output, row_offsets),
-        };
+impl<'a> Delta16Chain<'a> {
+    #[inline(always)]
+    fn new(cp: &'a [u8], out: RangeOut<'a>) -> Self {
+        Self {
+            cp,
+            output: out.output,
+            row_offsets: out.row_offsets,
+            write_off: 0,
+            out_row: 0,
+            prev_body_start: None,
+        }
     }
 
-    let range_len = (range.end - range.start) as usize;
-    let materialize_threshold = (anchors.len() as usize / 2).max(16);
-    if range_len >= materialize_threshold {
-        let mut dict_data = Vec::new();
-        let mut dict_offsets = Vec::new();
-        anchors.materialize_all(&mut dict_data, &mut dict_offsets);
-        let mut write_off = 0usize;
-        let mut out_row = 0usize;
-        let mut row = range.start as usize;
-        let end = range.end as usize;
-        let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-        while row < end {
-            let group_index = row >> 6;
-            let lane = row & 63;
-            let group_len = ids.unpack_group(group_index, &mut id_buf);
-            let take = (group_len - lane).min(end - row);
-            for &id in &id_buf[lane..lane + take] {
-                let s = dict_offsets[id as usize] as usize;
-                let e = dict_offsets[id as usize + 1] as usize;
-                let entry_len = e - s;
-                output[write_off..write_off + entry_len].copy_from_slice(&dict_data[s..e]);
-                write_off += entry_len;
-                out_row += 1;
-                row_offsets[out_row] = narrow(write_off);
+    #[inline(always)]
+    fn written_u32(&self) -> u32 {
+        narrow(u64_to_usize(self.write_off))
+    }
+
+    /// Decode one `Delta16` lane into `self.output`, chaining from `prev_body_start` when
+    /// available or falling back to `O(|row|)` backward-skip for unaligned group starts.
+    /// Passes `(res_len, &mut output[body_start + plen..])` (with full trailing slack) to
+    /// `fill_suffix` so SIMD radix decoders can take their wide-store fast path.
+    #[inline(always)]
+    fn push_lane(
+        &mut self,
+        gbuf: &GroupLens,
+        idx: usize,
+        mut fill_prefix: impl FnMut(usize, &mut [u8]),
+        fill_suffix: impl FnOnce(usize, &mut [u8]),
+    ) {
+        if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
+            self.prev_body_start = None;
+        }
+        let rlen = gbuf.rlens[idx] as usize;
+        let mut write_off = u64_to_usize(self.write_off);
+        if rlen > 0 {
+            let row_start = write_off;
+            let cp_len = self.cp.len();
+            if cp_len > 0 {
+                self.output[row_start..row_start + cp_len].copy_from_slice(self.cp);
             }
-            row += take;
+            let body_start = row_start + cp_len;
+            let body_len = rlen - cp_len;
+            if body_len > 0 {
+                let plen = gbuf.plens[idx] as usize;
+                let res_len = body_len - plen;
+                if plen > 0 {
+                    if let Some(pstart) = self.prev_body_start.map(u64_to_usize) {
+                        self.output.copy_within(pstart..pstart + plen, body_start);
+                    } else {
+                        let _ = delta16_backward_walk(
+                            &gbuf.rlens,
+                            &gbuf.plens,
+                            narrow(cp_len),
+                            idx,
+                            plen,
+                            |k, pk, needed| {
+                                fill_prefix(
+                                    k,
+                                    &mut self.output[body_start + pk..body_start + needed],
+                                );
+                                ControlFlow::Continue(())
+                            },
+                        );
+                    }
+                }
+                if res_len > 0 {
+                    fill_suffix(res_len, &mut self.output[body_start + plen..]);
+                }
+                self.prev_body_start = Some(body_start as u64);
+            }
+            write_off = row_start + rlen;
+            self.write_off = write_off as u64;
         }
-        return narrow(write_off);
+        self.out_row += 1;
+        self.row_offsets[u64_to_usize(self.out_row)] = narrow(write_off);
     }
 
-    let mut scratch = Vec::new();
+    /// Tight L1d-streaming assembly of an aligned `Delta16 + Symbol` 4-quarter tile.
+    fn assemble_tile(
+        &mut self,
+        tile_start: usize,
+        tile_rlens: &[u32],
+        tile_plens: &[u32],
+        suf_bytes: &[u8],
+    ) {
+        assert!(
+            tile_start.is_multiple_of(DELTA16_GROUP_SIZE),
+            "Delta16 bulk tile must begin on a DELTA16_GROUP_SIZE leader boundary"
+        );
+        let cp_len = self.cp.len();
+        let mut suf_pos = 0usize;
+        let mut write_off = u64_to_usize(self.write_off);
+        let mut out_row = u64_to_usize(self.out_row);
+        let mut prev_body_start = self.prev_body_start.map(u64_to_usize);
+        for (idx, (&rlen_u32, &plen_u32)) in tile_rlens.iter().zip(tile_plens).enumerate() {
+            if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
+                prev_body_start = None;
+            }
+            let rlen = rlen_u32 as usize;
+            if rlen > 0 {
+                let row_start = write_off;
+                if cp_len > 0 {
+                    self.output[row_start..row_start + cp_len].copy_from_slice(self.cp);
+                }
+                let body_start = row_start + cp_len;
+                let body_len = rlen - cp_len;
+                if body_len > 0 {
+                    let plen = plen_u32 as usize;
+                    let res_len = body_len - plen;
+                    if plen > 0 {
+                        let pstart =
+                            prev_body_start.expect("aligned Delta16 group chains off previous row");
+                        self.output.copy_within(pstart..pstart + plen, body_start);
+                    }
+                    if res_len > 0 {
+                        self.output[body_start + plen..row_start + rlen]
+                            .copy_from_slice(&suf_bytes[suf_pos..suf_pos + res_len]);
+                        suf_pos += res_len;
+                    }
+                    prev_body_start = Some(body_start);
+                }
+                write_off = row_start + rlen;
+            }
+            out_row += 1;
+            self.row_offsets[out_row] = narrow(write_off);
+        }
+        assert_eq!(
+            suf_pos,
+            suf_bytes.len(),
+            "Delta16 tile assembly must consume every decoded suffix byte"
+        );
+        self.write_off = write_off as u64;
+        self.out_row = out_row as u64;
+        self.prev_body_start = prev_body_start.map(|v| v as u64);
+    }
+}
+
+fn decode_direct_raw_range(
+    raw_view: RawPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    if cp.is_empty() {
+        let raw_start = row_lens.offset_at(range.start) as usize;
+        let raw_end = row_lens.offset_at(range.end) as usize;
+        out.output[..raw_end - raw_start].copy_from_slice(&raw_view.data[raw_start..raw_end]);
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        for_each_packed_range_chunk(row_lens, range, |chunk| {
+            for &rlen in chunk {
+                write_off += rlen;
+                out_row += 1;
+                out.row_offsets[out_row] = write_off;
+            }
+        });
+        return write_off;
+    }
+    let cp_len: u32 = narrow(cp.len());
     let mut write_off = 0usize;
     let mut out_row = 0usize;
-    let mut row = range.start as usize;
-    let end = range.end as usize;
-    let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-    while row < end {
-        let group_index = row >> 6;
+    let mut row = range.start;
+    let mut len_buf = [0u32; PACKED_GROUP_SIZE];
+    while row < range.end {
+        let g = row >> 6;
         let lane = row & 63;
-        let group_len = ids.unpack_group(group_index, &mut id_buf);
-        let take = (group_len - lane).min(end - row);
-        for &id in &id_buf[lane..lane + take] {
-            anchors.entry_into(id, &mut scratch);
-            output[write_off..write_off + scratch.len()].copy_from_slice(&scratch);
-            write_off += scratch.len();
+        let glen = row_lens.unpack_group(g, &mut len_buf);
+        let mut raw_pos = raw_view.group_offset(g, row_lens, None);
+        for &rl in &len_buf[..lane] {
+            raw_pos += RawPayloadView::row_res_len(rl, cp_len, 0);
+        }
+        let take = (glen - lane).min(range.end - row);
+        for &rlen_u32 in &len_buf[lane..lane + take] {
+            let rlen = rlen_u32 as usize;
+            if rlen > 0 {
+                out.output[write_off..write_off + cp.len()].copy_from_slice(cp);
+                let body_len = rlen - cp.len();
+                if body_len > 0 {
+                    out.output[write_off + cp.len()..write_off + rlen]
+                        .copy_from_slice(&raw_view.data[raw_pos..raw_pos + body_len]);
+                    raw_pos += body_len;
+                }
+                write_off += rlen;
+            }
             out_row += 1;
-            row_offsets[out_row] = narrow(write_off);
+            out.row_offsets[out_row] = narrow(write_off);
         }
         row += take;
     }
     narrow(write_off)
 }
 
-fn decode_whole_dictionary_range_width<const WIDTH: usize>(
-    anchors: FlatAnchorView<'_>,
-    ids: MiniBlockIdsView<'_>,
-    range: Range<u32>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> u32 {
-    dispatch!(Level::new(), simd => {
-        let mut write_off = 0u32;
-        let mut out_row = 0usize;
-        let mut row = range.start as usize;
-        let end = range.end as usize;
-        let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-        while row < end {
-            let group_index = row >> 6;
-            let lane = row & 63;
-            let group_len = ids.unpack_group(group_index, &mut id_buf);
-            let take = (group_len - lane).min(end - row);
-            for &id in &id_buf[lane..lane + take] {
-                write_off = anchors.copy_entry_simd::<_, WIDTH>(simd, id, output, write_off);
-                out_row += 1;
-                row_offsets[out_row] = write_off;
-            }
-            row += take;
-        }
-        write_off
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal framed range decoder sharing layout parts"
-)]
-fn decode_framed_range(
-    page: FrsePage<'_>,
-    num_rows: u32,
-    prefix_layout: Option<PrefixLayout>,
-    row_lens_span: SectionSpan,
-    residuals: ResidualLayout,
-    range: Range<u32>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> Result<u32, FrseError> {
-    let row_lens = IndexedPackedU32::open_trusted(row_lens_span.slice(page.bytes), num_rows)?;
-    let prefix_view = FramedPrefixView::open_trusted(prefix_layout, page.bytes, num_rows);
-    let range_usize = (range.start as usize)..(range.end as usize);
-
-    // Fast path for Direct + Raw: single contiguous memcpy + prefix-sum offsets.
-    if matches!(prefix_view, FramedPrefixView::Direct)
-        && let ResidualLayout::Raw { payload } = residuals
-    {
-        return Ok(decode_direct_raw_range(
-            payload.slice(page.bytes),
-            row_lens,
-            range_usize,
-            output,
-            row_offsets,
-        ));
-    }
-
-    match residuals {
-        ResidualLayout::Empty => Ok(decode_empty_residual_range(
-            row_lens,
-            prefix_view,
-            range_usize,
-            output,
-            row_offsets,
-        )),
-        ResidualLayout::Raw { payload } => {
-            let raw_view =
-                RawPayloadView::open_trusted(prefix_view, payload.slice(page.bytes), num_rows)?;
-            Ok(decode_prefixed_raw_range(
-                raw_view,
-                row_lens,
-                prefix_view,
-                range_usize,
-                output,
-                row_offsets,
-            ))
-        }
-        ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } => {
-            let sym_view = SymbolPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-            Ok(decode_symbol_range(
-                symbol_table.slice(page.bytes),
-                sym_view,
-                row_lens,
-                prefix_view,
-                range_usize,
-                output,
-                row_offsets,
-            ))
-        }
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => decode_framed_radix_range(
-            page,
-            num_rows,
-            mode,
-            meta,
-            exceptions,
-            payload,
-            row_lens,
-            prefix_view,
-            range_usize,
-            output,
-            row_offsets,
-        ),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal framed radix range decoder sharing layout parts"
-)]
-fn decode_framed_radix_range(
-    page: FrsePage<'_>,
-    num_rows: u32,
-    mode: ResidualMode,
-    meta: SectionSpan,
-    exceptions: Option<SectionSpan>,
-    payload: SectionSpan,
+fn decode_delta16_raw_range(
+    raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp: &[u8],
     range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> Result<u32, FrseError> {
-    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
-    let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-    with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-        decode_radix_range(
-            RadixGroupCtx {
-                radix_view,
-                meta: &parsed_meta,
-                exceptions: exc,
-                validity: page.page_validity(),
-                row_count: num_rows as usize,
-            },
-            row_lens,
-            prefix_view,
-            range,
-            output,
-            row_offsets,
-        )
-    })
-}
-
-fn decode_empty_residual_range(
-    row_lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
+    out: RangeOut<'_>,
 ) -> u32 {
-    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
-        let mut write_off = 0usize;
-        let mut out_row = 0usize;
-        let mut row = range.start;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        while row < range.end {
-            let g = row >> 6;
-            let lane = row & 63;
-            let glen = row_lens.unpack_group(g, &mut rlen_buf);
-            let take = (glen - lane).min(range.end - row);
-            for offset in 0..take {
-                let plen = rlen_buf[lane + offset] as usize;
-                if plen > 0 {
-                    let pfx = pfx_cursor.row_prefix(prefix_view, row + offset, plen, sym_table);
-                    output[write_off..write_off + plen].copy_from_slice(pfx);
-                    write_off += plen;
-                }
-                out_row += 1;
-                row_offsets[out_row] = narrow(write_off);
-            }
-            row += take;
-        }
-        narrow(write_off)
-    })
-}
-
-fn decode_direct_raw_range(
-    raw: &[u8],
-    row_lens: IndexedPackedU32<'_>,
-    range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> u32 {
-    let raw_start = row_lens.offset_at(range.start) as usize;
-    let raw_end = row_lens.offset_at(range.end) as usize;
-    output[..raw_end - raw_start].copy_from_slice(&raw[raw_start..raw_end]);
-    let mut write_off = 0u32;
-    let mut out_row = 0usize;
+    let mut chain = Delta16Chain::new(cp, out);
     let mut row = range.start;
-    let mut len_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut gbuf = GroupLens::new();
+    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
     while row < range.end {
         let g = row >> 6;
         let lane = row & 63;
-        let glen = row_lens.unpack_group(g, &mut len_buf);
+        let glen =
+            raw_view.unpack_group_offsets(g, row_lens, Some(plens), &mut gbuf, &mut raw_offs);
         let take = (glen - lane).min(range.end - row);
-        for &rlen in &len_buf[lane..lane + take] {
-            write_off += rlen;
-            out_row += 1;
-            row_offsets[out_row] = write_off;
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, dst| dst.copy_from_slice(&raw_view.data[raw_offs[k]..raw_offs[k] + dst.len()]),
+                |res_len, dst| {
+                    dst[..res_len]
+                        .copy_from_slice(&raw_view.data[raw_offs[idx]..raw_offs[idx + 1]]);
+                },
+            );
         }
         row += take;
     }
-    write_off
+    chain.written_u32()
 }
 
-fn decode_prefixed_raw_range(
-    raw_view: RawPayloadView<'_>,
-    row_lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> u32 {
-    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
-        let raw = raw_view.payload;
-        let mut raw_pos = raw_view.row_offset(row_lens, prefix_view, range.start);
-        let mut write_off = 0usize;
-        let mut out_row = 0usize;
-        let mut row = range.start;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        while row < range.end {
-            let g = row >> 6;
-            let lane = row & 63;
-            let glen = row_lens.unpack_group(g, &mut rlen_buf);
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            let take = (glen - lane).min(range.end - row);
-            for offset in 0..take {
-                let row_id = row + offset;
-                let rlen = rlen_buf[lane + offset] as usize;
-                let plen = plen_buf[lane + offset] as usize;
-                let res_len = rlen - plen;
-                if plen > 0 {
-                    let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, sym_table);
-                    output[write_off..write_off + plen].copy_from_slice(pfx);
-                    write_off += plen;
-                }
-                if res_len > 0 {
-                    output[write_off..write_off + res_len]
-                        .copy_from_slice(&raw[raw_pos..raw_pos + res_len]);
-                    raw_pos += res_len;
-                    write_off += res_len;
-                }
-                out_row += 1;
-                row_offsets[out_row] = narrow(write_off);
-            }
-            row += take;
-        }
-        narrow(write_off)
-    })
-}
+// ================================================================================================
+// Symbol 4-quarter SIMD decoders (`Direct` plain, tiled `const_prefix`, and tiled `Delta16`)
+// ================================================================================================
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal SIMD symbol range decoder"
-)]
-fn decode_symbol_range(
-    symbol_table_section: &[u8],
+#[inline(always)]
+fn decode_symbol_4q_or_span<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
-    row_lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> u32 {
-    if matches!(prefix_view, FramedPrefixView::Direct) {
-        return decode_direct_symbol_range(
-            symbol_table_section,
-            sym_view,
-            row_lens,
-            range,
-            output,
-            row_offsets,
-        );
+    rows: Range<usize>,
+    dst: &mut [u8],
+    split_quarters: impl FnOnce(usize) -> Option<([usize; 3], [usize; 3])>,
+) {
+    if dst.is_empty() {
+        return;
     }
-    with_page_symbol_table(symbol_table_section, |table| {
-        dispatch!(Level::new(), simd => {
-            let mut write_off = 0usize;
-            let mut out_row = 0usize;
-            let mut row = range.start;
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut pfx_cursor = PrefixCursor::new();
-            while row < range.end {
-                let g = row >> 6;
-                let lane = row & 63;
-                let glen = row_lens.unpack_group(g, &mut rlen_buf);
-                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-                let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-                let mut tok_pos = sym_view.tok_counts.group_cum(g) as usize;
-                for &c in &tcnt_buf[..lane] {
-                    tok_pos += c as usize;
-                }
-                let take = (glen - lane).min(range.end - row);
-                for offset in 0..take {
-                    let row_id = row + offset;
-                    let rlen = rlen_buf[lane + offset] as usize;
-                    let plen = plen_buf[lane + offset] as usize;
-                    let res_len = rlen - plen;
-                    let tcnt = tcnt_buf[lane + offset] as usize;
-                    if plen > 0 {
-                        let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, Some(table));
-                        output[write_off..write_off + plen].copy_from_slice(pfx);
-                        write_off += plen;
-                    }
-                    if res_len > 0 {
-                        table.decode_tokens_simd(
-                            simd,
-                            sym_view.stream,
-                            tok_pos..tok_pos + tcnt,
-                            &mut output[write_off..],
-                        );
-                        write_off += res_len;
-                    }
-                    tok_pos += tcnt;
-                    out_row += 1;
-                    row_offsets[out_row] = narrow(write_off);
-                }
-                row += take;
-            }
-            narrow(write_off)
-        })
-    })
+    let row_count = rows.end - rows.start;
+    let tok_start = sym_view.tok_counts.offset_at(rows.start) as usize;
+    let tok_end = sym_view.tok_counts.offset_at(rows.end) as usize;
+    if dst.len() >= SYMBOL_4Q_MIN_BYTES
+        && let Some(([q1, q2, q3], [s0_len, s1_len, s2_len])) = split_quarters(row_count)
+    {
+        let t1 = sym_view.tok_counts.offset_at(rows.start + q1) as usize;
+        let t2 = sym_view.tok_counts.offset_at(rows.start + q2) as usize;
+        let t3 = sym_view.tok_counts.offset_at(rows.start + q3) as usize;
+        let (first_half, second_half) = dst.split_at_mut(s0_len + s1_len);
+        let (s0, s1) = first_half.split_at_mut(s0_len);
+        let (s2, s3) = second_half.split_at_mut(s2_len);
+        let quarters = [
+            (tok_start..t1, s0),
+            (t1..t2, s1),
+            (t2..t3, s2),
+            (t3..tok_end, s3),
+        ];
+        if table.has_long_prefixes() {
+            table.decode_four_quarter_long_prefix(simd, sym_view.stream, quarters);
+        } else {
+            table.decode_four_quarter(simd, sym_view.stream, quarters);
+        }
+    } else if table.has_long_prefixes() {
+        table.decode_tokens_long_prefix_simd(simd, sym_view.stream, tok_start..tok_end, dst);
+    } else {
+        table.decode_tokens_simd(simd, sym_view.stream, tok_start..tok_end, dst);
+    }
 }
 
 fn decode_direct_symbol_range(
-    symbol_table_section: &[u8],
+    table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
     range: Range<usize>,
-    output: &mut [u8],
-    row_offsets: &mut [u32],
+    out: RangeOut<'_>,
 ) -> u32 {
     let mut write_off = 0u32;
+    let mut nonempty_rows = 0usize;
     let mut out_row = 0usize;
-    let mut row = range.start;
-    let mut len_buf = [0u32; PACKED_GROUP_SIZE];
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = row_lens.unpack_group(g, &mut len_buf);
-        let take = (glen - lane).min(range.end - row);
-        for &rlen in &len_buf[lane..lane + take] {
+    for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
+        for &rlen in chunk {
+            nonempty_rows += usize::from(rlen > 0);
             write_off += rlen;
             out_row += 1;
-            row_offsets[out_row] = write_off;
+            out.row_offsets[out_row] = write_off;
         }
-        row += take;
-    }
+    });
     let total_out = write_off as usize;
     if total_out == 0 {
         return 0;
     }
-    let row_count = range.end - range.start;
-    let tok_start = sym_view.tok_counts.offset_at(range.start) as usize;
-    let tok_end = sym_view.tok_counts.offset_at(range.end) as usize;
-    with_page_symbol_table(symbol_table_section, |table| {
-        dispatch!(Level::new(), simd => {
-            if row_count >= 16 && total_out >= 512 {
-                let q1 = row_count / 4;
-                let q2 = row_count / 2;
-                let q3 = (row_count * 3) / 4;
-                let o1 = row_offsets[q1] as usize;
-                let o2 = row_offsets[q2] as usize;
-                let o3 = row_offsets[q3] as usize;
-                let t1 = sym_view.tok_counts.offset_at(range.start + q1) as usize;
-                let t2 = sym_view.tok_counts.offset_at(range.start + q2) as usize;
-                let t3 = sym_view.tok_counts.offset_at(range.start + q3) as usize;
-                let (first_half, second_half) = output[..total_out].split_at_mut(o2);
-                let (out0, out1) = first_half.split_at_mut(o1);
-                let (out2, out3) = second_half.split_at_mut(o3 - o2);
-                table.decode_four_quarter(
-                    simd,
-                    sym_view.stream,
-                    [
-                        (tok_start..t1, out0),
-                        (t1..t2, out1),
-                        (t2..t3, out2),
-                        (t3..tok_end, out3),
-                    ],
-                );
+    dispatch!(Level::new(), simd => {
+        if cp.is_empty() {
+            decode_direct_symbol_plain(
+                simd,
+                table,
+                sym_view,
+                range,
+                &mut out.output[..total_out],
+                out.row_offsets,
+            );
+        } else {
+            let row_count = range.end - range.start;
+            let total_suf = total_out - nonempty_rows * cp.len();
+            if row_count >= 16 && total_suf >= SYMBOL_4Q_MIN_BYTES {
+                decode_direct_symbol_cp_4q(simd, table, sym_view, cp, range, out);
             } else {
-                table.decode_tokens_simd(
-                    simd,
-                    sym_view.stream,
-                    tok_start..tok_end,
-                    &mut output[..total_out],
-                );
+                decode_direct_symbol_prefixed(simd, table, sym_view, cp, range, out);
             }
-        });
+        }
     });
     write_off
 }
 
-fn decode_radix_range(
-    ctx: RadixGroupCtx<'_>,
-    row_lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
+#[inline]
+fn decode_direct_symbol_plain<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
     range: Range<usize>,
     output: &mut [u8],
-    row_offsets: &mut [u32],
-) -> u32 {
-    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
-        dispatch!(Level::new(), simd => {
-            let regs = RadixRegs::load(simd, ctx.meta);
-            let mut write_off = 0usize;
-            let mut out_row = 0usize;
-            let mut row = range.start;
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-            let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-            let mut pfx_cursor = PrefixCursor::new();
-
-            while row < range.end {
-                let g = row >> 6;
-                let lane = row & 63;
-                let glen = row_lens.unpack_group(g, &mut rlen_buf);
-                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-                for i in 0..glen {
-                    res_lens[i] = rlen_buf[i] - plen_buf[i];
-                }
-                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-                let take = (glen - lane).min(range.end - row);
-                for offset in 0..take {
-                    let row_id = row + offset;
-                    let idx = lane + offset;
-                    let plen = plen_buf[idx] as usize;
-                    let res_len = res_lens[idx] as usize;
-                    if plen > 0 {
-                        let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, sym_table);
-                        output[write_off..write_off + plen].copy_from_slice(pfx);
-                        write_off += plen;
-                    }
-                    if res_len > 0 {
-                        decode_radix_row_dispatch(
-                            simd,
-                            ctx,
-                            &regs,
-                            row_id,
-                            spans[idx],
-                            res_len,
-                            &mut output[write_off..],
-                        );
-                        write_off += res_len;
-                    }
-                    out_row += 1;
-                    row_offsets[out_row] = narrow(write_off);
-                }
-                row += take;
-            }
-            narrow(write_off)
+    row_offsets: &[u32],
+) {
+    decode_symbol_4q_or_span(simd, table, sym_view, range, output, |n| {
+        (n >= 16).then(|| {
+            let (q1, q2, q3) = (n / 4, n / 2, (n * 3) / 4);
+            let (o1, o2, o3) = (
+                row_offsets[q1] as usize,
+                row_offsets[q2] as usize,
+                row_offsets[q3] as usize,
+            );
+            ([q1, q2, q3], [o1, o2 - o1, o3 - o2])
         })
+    });
+}
+
+#[inline]
+fn cp_range_suffix_bytes(row_offsets: &[u32], cp_len: usize, rows: Range<usize>) -> usize {
+    let mut nonempty = 0usize;
+    for i in rows.clone() {
+        nonempty += usize::from(row_offsets[i + 1] > row_offsets[i]);
+    }
+    (row_offsets[rows.end] - row_offsets[rows.start]) as usize - nonempty * cp_len
+}
+
+fn decode_direct_symbol_cp_4q<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) {
+    let RangeOut {
+        output,
+        row_offsets,
+    } = out;
+    let row_count = range.end - range.start;
+    let cp_len = cp.len();
+    let mut suf_scratch = Vec::new();
+    let mut tile_start = 0usize;
+
+    while tile_start < row_count {
+        let mut tile_end = tile_start;
+        let mut tile_suf = 0usize;
+        while tile_end < row_count {
+            let rlen = (row_offsets[tile_end + 1] - row_offsets[tile_end]) as usize;
+            tile_suf += rlen.saturating_sub(cp_len);
+            tile_end += 1;
+            if tile_suf >= SYMBOL_SCRATCH_TILE_BYTES_MAX && row_count - tile_end >= 16 {
+                break;
+            }
+        }
+        suf_scratch.resize(tile_suf, 0);
+        decode_symbol_4q_or_span(
+            simd,
+            table,
+            sym_view,
+            range.start + tile_start..range.start + tile_end,
+            &mut suf_scratch[..tile_suf],
+            |n| {
+                (n >= 16).then(|| {
+                    let (q1, q2, q3) = (n / 4, n / 2, (n * 3) / 4);
+                    let s0 =
+                        cp_range_suffix_bytes(row_offsets, cp_len, tile_start..tile_start + q1);
+                    let s1 = cp_range_suffix_bytes(
+                        row_offsets,
+                        cp_len,
+                        tile_start + q1..tile_start + q2,
+                    );
+                    let s2 = cp_range_suffix_bytes(
+                        row_offsets,
+                        cp_len,
+                        tile_start + q2..tile_start + q3,
+                    );
+                    ([q1, q2, q3], [s0, s1, s2])
+                })
+            },
+        );
+        scatter_cp_tile(
+            cp,
+            tile_start..tile_end,
+            &suf_scratch[..tile_suf],
+            output,
+            row_offsets,
+        );
+        tile_start = tile_end;
+    }
+}
+
+#[inline]
+fn scatter_cp_tile(
+    cp: &[u8],
+    tile: Range<usize>,
+    suf_bytes: &[u8],
+    output: &mut [u8],
+    row_offsets: &[u32],
+) {
+    let cp_len = cp.len();
+    let mut suf_pos = 0usize;
+    for i in tile {
+        let row_start = row_offsets[i] as usize;
+        let row_end = row_offsets[i + 1] as usize;
+        if row_end > row_start {
+            output[row_start..row_start + cp_len].copy_from_slice(cp);
+            let body_len = row_end - row_start - cp_len;
+            if body_len > 0 {
+                output[row_start + cp_len..row_end]
+                    .copy_from_slice(&suf_bytes[suf_pos..suf_pos + body_len]);
+                suf_pos += body_len;
+            }
+        }
+    }
+    assert_eq!(
+        suf_pos,
+        suf_bytes.len(),
+        "const_prefix tile scatter must consume every decoded suffix byte"
+    );
+}
+
+#[inline]
+fn decode_direct_symbol_prefixed<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) {
+    let mut cur_row = range.start;
+    let mut out_idx = 0usize;
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    while cur_row < range.end {
+        let g = cur_row >> 6;
+        let lane = cur_row & 63;
+        let glen = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+        let take = (glen - lane).min(range.end - cur_row);
+        for idx in lane..lane + take {
+            let row_start = out.row_offsets[out_idx] as usize;
+            let row_end = out.row_offsets[out_idx + 1] as usize;
+            if row_end > row_start {
+                if !cp.is_empty() {
+                    out.output[row_start..row_start + cp.len()].copy_from_slice(cp);
+                }
+                if row_end > row_start + cp.len() {
+                    table.decode_row_tokens_simd(
+                        simd,
+                        sym_view.stream,
+                        tok_offs[idx]..tok_offs[idx + 1],
+                        &mut out.output[row_start + cp.len()..row_end],
+                    );
+                }
+            }
+            out_idx += 1;
+        }
+        cur_row += take;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Delta16SymSrc<'a> {
+    table: &'a SymbolTable,
+    sym_view: SymbolPayloadView<'a>,
+    row_lens: IndexedPackedU32<'a>,
+    plens: IndexedPackedU32<'a>,
+}
+
+fn decode_delta16_symbol_range(
+    src: Delta16SymSrc<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch!(Level::new(), simd => {
+        let mut chain = Delta16Chain::new(cp, out);
+        if range.end - range.start < PACKED_GROUP_SIZE {
+            decode_delta16_symbol_lanes(simd, src, range, &mut chain);
+            return chain.written_u32();
+        }
+        // Peel any unaligned leading partial 16-row group (<= 15 rows) via the backward-skip
+        // lane path so every subsequent tile begins on a `DELTA16_GROUP_SIZE` leader boundary.
+        let aligned_start = range.start.next_multiple_of(DELTA16_GROUP_SIZE).min(range.end);
+        if aligned_start > range.start {
+            decode_delta16_symbol_lanes(simd, src, range.start..aligned_start, &mut chain);
+        }
+        decode_delta16_symbol_tiles(simd, src, aligned_start..range.end, &mut chain);
+        chain.written_u32()
     })
 }
 
-enum RadixRegs<S: fearless_simd::Simd> {
+#[inline]
+fn decode_delta16_symbol_tiles<S: Simd>(
+    simd: S,
+    src: Delta16SymSrc<'_>,
+    range: Range<usize>,
+    chain: &mut Delta16Chain<'_>,
+) {
+    let cp_len: u32 = narrow(chain.cp.len());
+    let mut tile_rlens = Vec::new();
+    let mut tile_plens = Vec::new();
+    let mut suf_scratch = Vec::new();
+    let mut row = range.start;
+    while row < range.end {
+        if range.end - row < PACKED_GROUP_SIZE {
+            decode_delta16_symbol_lanes(simd, src, row..range.end, chain);
+            break;
+        }
+        let (next_row, tile_suf) = unpack_delta16_tile_meta(
+            src.row_lens,
+            src.plens,
+            cp_len,
+            row..range.end,
+            &mut tile_rlens,
+            &mut tile_plens,
+        );
+        suf_scratch.resize(tile_suf, 0);
+        decode_symbol_4q_or_span(
+            simd,
+            src.table,
+            src.sym_view,
+            row..next_row,
+            &mut suf_scratch[..tile_suf],
+            |n| {
+                (n >= PACKED_GROUP_SIZE).then(|| {
+                    let q1 = (n / 4) & !(DELTA16_GROUP_SIZE - 1);
+                    let q2 = (n / 2) & !(DELTA16_GROUP_SIZE - 1);
+                    let q3 = ((n * 3) / 4) & !(DELTA16_GROUP_SIZE - 1);
+                    let s0 =
+                        delta16_slice_suffix_bytes(&tile_rlens[..q1], &tile_plens[..q1], cp_len);
+                    let s1 = delta16_slice_suffix_bytes(
+                        &tile_rlens[q1..q2],
+                        &tile_plens[q1..q2],
+                        cp_len,
+                    );
+                    let s2 = delta16_slice_suffix_bytes(
+                        &tile_rlens[q2..q3],
+                        &tile_plens[q2..q3],
+                        cp_len,
+                    );
+                    ([q1, q2, q3], [s0, s1, s2])
+                })
+            },
+        );
+        chain.assemble_tile(row, &tile_rlens, &tile_plens, &suf_scratch[..tile_suf]);
+        row = next_row;
+    }
+}
+
+/// Unpack `row_lens` and `plens` for one L2-bounded tile starting at `rows.start` (aligned to
+/// `DELTA16_GROUP_SIZE`), returning `(next_row, total_suffix_bytes)`.
+fn unpack_delta16_tile_meta(
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp_len: u32,
+    rows: Range<usize>,
+    tile_rlens: &mut Vec<u32>,
+    tile_plens: &mut Vec<u32>,
+) -> (usize, usize) {
+    tile_rlens.clear();
+    tile_plens.clear();
+    let mut gbuf = GroupLens::new();
+    let mut cur = rows.start;
+    let mut tile_suf = 0usize;
+    while cur < rows.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = gbuf.unpack(g, row_lens, Some(plens));
+        let take = (glen - lane).min(rows.end - cur);
+        let rslice = &gbuf.rlens[lane..lane + take];
+        let pslice = &gbuf.plens[lane..lane + take];
+        tile_rlens.extend_from_slice(rslice);
+        tile_plens.extend_from_slice(pslice);
+        tile_suf += delta16_slice_suffix_bytes(rslice, pslice, cp_len);
+        cur += take;
+        let at_cap = tile_rlens.len() >= DELTA16_TILE_ROWS_MAX
+            || (tile_rlens.len() >= PACKED_GROUP_SIZE && tile_suf >= SYMBOL_SCRATCH_TILE_BYTES_MAX);
+        if at_cap && rows.end - cur >= PACKED_GROUP_SIZE {
+            break;
+        }
+    }
+    (cur, tile_suf)
+}
+
+#[inline]
+fn delta16_slice_suffix_bytes(rlens: &[u32], plens: &[u32], cp_len: u32) -> usize {
+    rlens
+        .iter()
+        .zip(plens)
+        .map(|(&rl, &pl)| RawPayloadView::row_res_len(rl, cp_len, pl))
+        .sum()
+}
+
+fn decode_delta16_symbol_lanes<S: Simd>(
+    simd: S,
+    src: Delta16SymSrc<'_>,
+    range: Range<usize>,
+    chain: &mut Delta16Chain<'_>,
+) {
+    let mut row = range.start;
+    let mut gbuf = GroupLens::new();
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = gbuf.unpack(g, src.row_lens, Some(src.plens));
+        let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+        let take = (glen - lane).min(range.end - row);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, dst| {
+                    let _ = src.table.decode_prefix_exact(
+                        src.sym_view.stream,
+                        tok_offs[k]..tok_offs[k + 1],
+                        dst,
+                    );
+                },
+                |res_len, dst| {
+                    src.table.decode_row_tokens_simd(
+                        simd,
+                        src.sym_view.stream,
+                        tok_offs[idx]..tok_offs[idx + 1],
+                        &mut dst[..res_len],
+                    );
+                },
+            );
+        }
+        row += take;
+    }
+}
+
+// ================================================================================================
+// Radix range SIMD decoders (`Direct` and `Delta16`)
+// ================================================================================================
+
+fn decode_direct_radix_range(
+    ctx: RadixGroupCtx<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch!(Level::new(), simd => {
+        let regs = RadixRegs::load(simd, ctx.meta);
+        let mut write_off = 0usize;
+        let mut out_row = 0usize;
+        let mut row = range.start;
+        let mut rbuf = RadixGroupBuf::new();
+        while row < range.end {
+            let g = row >> 6;
+            let lane = row & 63;
+            let glen = rbuf.unpack(ctx, g, row_lens, None);
+            let take = (glen - lane).min(range.end - row);
+            for offset in 0..take {
+                let idx = lane + offset;
+                let rlen = rbuf.lens.rlens[idx] as usize;
+                if rlen > 0 {
+                    let pref = ctx.row_prefix(rbuf.ids[idx] as usize);
+                    if !pref.is_empty() {
+                        out.output[write_off..write_off + pref.len()].copy_from_slice(pref);
+                    }
+                    let res_len = rbuf.res_lens[idx];
+                    if res_len > 0 {
+                        regs.decode_row(
+                            simd,
+                            ctx,
+                            RadixRow {
+                                id: narrow(row + offset),
+                                span: rbuf.spans[idx],
+                                res_len,
+                            },
+                            &mut out.output[write_off + pref.len()..],
+                        );
+                    }
+                    write_off += rlen;
+                }
+                out_row += 1;
+                out.row_offsets[out_row] = narrow(write_off);
+            }
+            row += take;
+        }
+        narrow(write_off)
+    })
+}
+
+fn decode_delta16_radix_range(
+    ctx: RadixGroupCtx<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch!(Level::new(), simd => {
+        let regs = RadixRegs::load(simd, ctx.meta);
+        let mut chain = Delta16Chain::new(ctx.cp, out);
+        let mut row = range.start;
+        let mut rbuf = RadixGroupBuf::new();
+        while row < range.end {
+            let g = row >> 6;
+            let lane = row & 63;
+            let glen = rbuf.unpack(ctx, g, row_lens, Some(plens));
+            let base = g * PACKED_GROUP_SIZE;
+            let take = (glen - lane).min(range.end - row);
+            for idx in lane..lane + take {
+                chain.push_lane(
+                    &rbuf.lens,
+                    idx,
+                    |k, dst| decode_radix_row_prefix(ctx, base + k, rbuf.spans[k], dst),
+                    |res_len, dst| {
+                        regs.decode_row(
+                            simd,
+                            ctx,
+                            RadixRow {
+                                id: narrow(base + idx),
+                                span: rbuf.spans[idx],
+                                res_len: narrow(res_len),
+                            },
+                            dst,
+                        );
+                    },
+                );
+            }
+            row += take;
+        }
+        chain.written_u32()
+    })
+}
+
+#[derive(Clone, Copy)]
+struct RadixRow {
+    id: u32,
+    span: (u32, u32),
+    res_len: u32,
+}
+
+enum RadixRegs<S: Simd> {
     Nibble16(NibbleSimdRegisters<S>),
     SkeletonNibble16 {
         nibble: NibbleSimdRegisters<S>,
@@ -1275,7 +1756,7 @@ enum RadixRegs<S: fearless_simd::Simd> {
     Radix64(Radix64SimdRegisters<S>),
 }
 
-impl<S: fearless_simd::Simd> RadixRegs<S> {
+impl<S: Simd> RadixRegs<S> {
     fn load(simd: S, meta: &ParsedRadixMeta) -> Self {
         match meta {
             ParsedRadixMeta::Nibble16 { alphabet } => {
@@ -1290,69 +1771,59 @@ impl<S: fearless_simd::Simd> RadixRegs<S> {
             }
         }
     }
-}
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal per-row SIMD/scalar radix dispatcher"
-)]
-#[inline(always)]
-fn decode_radix_row_dispatch<S: fearless_simd::Simd>(
-    simd: S,
-    ctx: RadixGroupCtx<'_>,
-    regs: &RadixRegs<S>,
-    row_id: usize,
-    (pstart, pend): (usize, usize),
-    res_len: usize,
-    target: &mut [u8],
-) {
-    if pstart == pend {
-        if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(narrow(row_id))) {
-            target[..raw_exc.len()].copy_from_slice(raw_exc);
+    #[inline(always)]
+    fn decode_row(&self, simd: S, ctx: RadixGroupCtx<'_>, row: RadixRow, target: &mut [u8]) {
+        let (pstart, pend) = (row.span.0 as usize, row.span.1 as usize);
+        let res_len = row.res_len as usize;
+        if pstart == pend {
+            if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(row.id)) {
+                target[..raw_exc.len()].copy_from_slice(raw_exc);
+            }
+            return;
         }
-        return;
-    }
-    if pstart + 64 <= ctx.radix_view.payload.len() && res_len + 64 <= target.len() {
-        match (regs, ctx.meta) {
-            (&RadixRegs::Nibble16(nibble), _) => {
-                decode_nibble16_simd(
-                    simd,
-                    &ctx.radix_view.payload[pstart..],
-                    res_len,
-                    nibble,
-                    target,
-                );
+        if pstart + 64 <= ctx.radix_view.payload.len() && res_len + 64 <= target.len() {
+            match (self, ctx.meta) {
+                (&Self::Nibble16(nibble), _) => {
+                    decode_nibble16_simd(
+                        simd,
+                        &ctx.radix_view.payload[pstart..],
+                        res_len,
+                        nibble,
+                        target,
+                    );
+                }
+                (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+                    decode_radix64_simd(
+                        ctx.radix_view.payload,
+                        pstart..pend,
+                        res_len,
+                        r64,
+                        alphabet,
+                        target,
+                    );
+                }
+                (
+                    &Self::SkeletonNibble16 { nibble, skel },
+                    ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+                ) => {
+                    skeleton.decode_row_simd(
+                        simd,
+                        &ctx.radix_view.payload[pstart..],
+                        nibble,
+                        skel,
+                        target,
+                    );
+                }
+                _ => unreachable!("RadixRegs::load always matches ctx.meta"),
             }
-            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-                decode_radix64_simd(
-                    ctx.radix_view.payload,
-                    pstart..pend,
-                    res_len,
-                    r64,
-                    alphabet,
-                    target,
-                );
-            }
-            (
-                &RadixRegs::SkeletonNibble16 { nibble, skel },
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => {
-                skeleton.decode_row_simd(
-                    simd,
-                    &ctx.radix_view.payload[pstart..],
-                    nibble,
-                    skel,
-                    target,
-                );
-            }
-            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        } else {
+            decode_radix_row_scalar(
+                ctx.meta,
+                &ctx.radix_view.payload[pstart..pend],
+                &mut target[..res_len],
+            );
         }
-    } else {
-        decode_radix_row_scalar(
-            ctx.meta,
-            &ctx.radix_view.payload[pstart..pend],
-            &mut target[..res_len],
-        );
     }
 }
 
@@ -1371,6 +1842,10 @@ fn decode_radix_row_scalar(meta: &ParsedRadixMeta, packed: &[u8], target: &mut [
     }
 }
 
+// ================================================================================================
+// Hoisted gather decoders (`indices` / `mask_range`)
+// ================================================================================================
+
 #[inline(always)]
 fn checked_next_offset(current: usize, add: usize) -> Result<u32, FrseError> {
     current
@@ -1379,223 +1854,6 @@ fn checked_next_offset(current: usize, add: usize) -> Result<u32, FrseError> {
         .ok_or(FrseError::OffsetOverflow {
             detail: "gathered output length exceeds u32::MAX",
         })
-}
-
-/// Hoisted gather-decoder for `PageDecoder::indices` and `PageDecoder::mask_range`:
-/// opens page sections once, caches the last unpacked 64-row group, and decodes directly into
-/// `output` without per-row `row_scratch` double-copying.
-fn decode_indices_hoisted(
-    page: FrsePage<'_>,
-    row_ids: &[u32],
-    output: &mut Vec<u8>,
-    row_offsets: &mut Vec<u32>,
-) -> Result<(), FrseError> {
-    let validity = page.page_validity();
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => decode_indices_whole_dict(
-            page.bytes,
-            validity,
-            header.anchor_encoding(),
-            symbol_table,
-            header.num_rows,
-            anchors,
-            ids,
-            row_ids,
-            output,
-            row_offsets,
-        ),
-        ValidatedLayout::Framed {
-            header,
-            prefix,
-            row_lens,
-            residuals,
-            ..
-        } => decode_indices_framed(
-            page.bytes,
-            validity,
-            header.num_rows,
-            prefix,
-            row_lens,
-            residuals,
-            row_ids,
-            output,
-            row_offsets,
-        ),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal hoisted WholeDictionary gather decoder"
-)]
-fn decode_indices_whole_dict(
-    bytes: &[u8],
-    validity: PageValidity<'_>,
-    encoding: AnchorEncoding,
-    symbol_table: Option<SectionSpan>,
-    num_rows: u32,
-    anchors: SectionSpan,
-    ids: SectionSpan,
-    row_ids: &[u32],
-    output: &mut Vec<u8>,
-    row_offsets: &mut Vec<u32>,
-) -> Result<(), FrseError> {
-    let anchor_view = AnchorView::open_trusted(
-        encoding,
-        anchors.slice(bytes),
-        symbol_table.map(|s| s.slice(bytes)),
-    )?;
-    let ids_view = MiniBlockIdsView::open_trusted(ids.slice(bytes), num_rows, anchor_view.len())?;
-    let mut cached_group = usize::MAX;
-    let mut id_buf = [0u32; MINI_BLOCK_ROWS];
-    if let Some(flat) = anchor_view.as_flat() {
-        for &id in row_ids {
-            let row_idx = id as usize;
-            if !is_row_valid_fast(validity, row_idx) {
-                row_offsets.push(narrow(output.len()));
-                continue;
-            }
-            let g = row_idx >> 6;
-            if g != cached_group {
-                let _ = ids_view.unpack_group(g, &mut id_buf);
-                cached_group = g;
-            }
-            let entry = flat.entry(id_buf[row_idx & 63]);
-            let next = checked_next_offset(output.len(), entry.len())?;
-            output.extend_from_slice(entry);
-            row_offsets.push(next);
-        }
-        return Ok(());
-    }
-    let materialize_threshold = (anchor_view.len() as usize / 2).max(32);
-    if row_ids.len() >= materialize_threshold {
-        let mut dict_data = Vec::new();
-        let mut dict_offsets = Vec::new();
-        anchor_view.materialize_all(&mut dict_data, &mut dict_offsets);
-        for &id in row_ids {
-            let row_idx = id as usize;
-            if !is_row_valid_fast(validity, row_idx) {
-                row_offsets.push(narrow(output.len()));
-                continue;
-            }
-            let g = row_idx >> 6;
-            if g != cached_group {
-                let _ = ids_view.unpack_group(g, &mut id_buf);
-                cached_group = g;
-            }
-            let dict_id = id_buf[row_idx & 63] as usize;
-            let entry =
-                &dict_data[dict_offsets[dict_id] as usize..dict_offsets[dict_id + 1] as usize];
-            let next = checked_next_offset(output.len(), entry.len())?;
-            output.extend_from_slice(entry);
-            row_offsets.push(next);
-        }
-        return Ok(());
-    }
-    let mut scratch = Vec::new();
-    for &id in row_ids {
-        let row_idx = id as usize;
-        if !is_row_valid_fast(validity, row_idx) {
-            row_offsets.push(narrow(output.len()));
-            continue;
-        }
-        let g = row_idx >> 6;
-        if g != cached_group {
-            let _ = ids_view.unpack_group(g, &mut id_buf);
-            cached_group = g;
-        }
-        anchor_view.entry_into(id_buf[row_idx & 63], &mut scratch);
-        let next = checked_next_offset(output.len(), scratch.len())?;
-        output.extend_from_slice(&scratch);
-        row_offsets.push(next);
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal hoisted Framed gather decoder"
-)]
-fn decode_indices_framed(
-    bytes: &[u8],
-    validity: PageValidity<'_>,
-    num_rows: u32,
-    prefix: Option<PrefixLayout>,
-    row_lens: SectionSpan,
-    residuals: ResidualLayout,
-    row_ids: &[u32],
-    output: &mut Vec<u8>,
-    row_offsets: &mut Vec<u32>,
-) -> Result<(), FrseError> {
-    let lens = IndexedPackedU32::open_trusted(row_lens.slice(bytes), num_rows)?;
-    let prefix_view = FramedPrefixView::open_trusted(prefix, bytes, num_rows);
-    match residuals {
-        ResidualLayout::Empty => {
-            decode_indices_empty(validity, lens, prefix_view, row_ids, output, row_offsets)
-        }
-        ResidualLayout::Raw { payload } => {
-            let raw_view =
-                RawPayloadView::open_trusted(prefix_view, payload.slice(bytes), num_rows)?;
-            decode_indices_raw(
-                validity,
-                lens,
-                prefix_view,
-                raw_view,
-                row_ids,
-                output,
-                row_offsets,
-            )
-        }
-        ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } => {
-            let sym_view = SymbolPayloadView::open_trusted(payload.slice(bytes), num_rows)?;
-            with_page_symbol_table(symbol_table.slice(bytes), |table| {
-                decode_indices_symbol(
-                    validity,
-                    lens,
-                    prefix_view,
-                    sym_view,
-                    table,
-                    row_ids,
-                    output,
-                    row_offsets,
-                )
-            })
-        }
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => {
-            let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(bytes))?;
-            let radix_view = RadixPayloadView::open_trusted(payload.slice(bytes), num_rows)?;
-            with_page_radix_exceptions(exceptions, bytes, num_rows as usize, |exc| {
-                decode_indices_radix(
-                    RadixGroupCtx {
-                        radix_view,
-                        meta: &parsed_meta,
-                        exceptions: exc,
-                        validity,
-                        row_count: num_rows as usize,
-                    },
-                    lens,
-                    prefix_view,
-                    row_ids,
-                    output,
-                    row_offsets,
-                )
-            })?
-        }
-    }
 }
 
 #[inline(always)]
@@ -1607,126 +1865,110 @@ fn is_row_valid_fast(validity: PageValidity<'_>, row_idx: usize) -> bool {
     }
 }
 
-fn decode_indices_empty(
+fn gather_whole_dict_ids(
     validity: PageValidity<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
+    ids_view: MiniBlockIdsView<'_>,
     row_ids: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
+    mut emit_dict_id: impl FnMut(u32, &mut Vec<u8>) -> Result<u32, FrseError>,
 ) -> Result<(), FrseError> {
-    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
-        let mut cached_group = usize::MAX;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        for &id in row_ids {
-            let row_idx = id as usize;
-            if !is_row_valid_fast(validity, row_idx) {
-                row_offsets.push(narrow(output.len()));
-                continue;
-            }
-            let g = row_idx >> 6;
-            if g != cached_group {
-                let _ = lens.unpack_group(g, &mut rlen_buf);
-                cached_group = g;
-            }
-            let plen = rlen_buf[row_idx & 63] as usize;
-            let next = checked_next_offset(output.len(), plen)?;
-            if plen > 0 {
-                output.extend_from_slice(pfx_cursor.row_prefix(
-                    prefix_view,
-                    row_idx,
-                    plen,
-                    sym_table,
-                ));
-            }
-            row_offsets.push(next);
+    let mut cached_group = usize::MAX;
+    let mut id_buf = [0u32; MINI_BLOCK_ROWS];
+    for &id in row_ids {
+        let row_idx = id as usize;
+        if !is_row_valid_fast(validity, row_idx) {
+            row_offsets.push(narrow(output.len()));
+            continue;
         }
-        Ok(())
-    })
+        let g = row_idx >> 6;
+        if g != cached_group {
+            let _ = ids_view.unpack_group(g, &mut id_buf);
+            cached_group = g;
+        }
+        let next = emit_dict_id(id_buf[row_idx & 63], output)?;
+        row_offsets.push(next);
+    }
+    Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal hoisted Raw gather decoder"
-)]
-fn decode_indices_raw(
-    validity: PageValidity<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    raw_view: RawPayloadView<'_>,
+fn decode_indices_whole_dict(
+    wd: WholeDictPage<'_>,
     row_ids: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
-        let mut cached_group = usize::MAX;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut raw_offs = [0usize; PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        for &id in row_ids {
-            let row_idx = id as usize;
-            if !is_row_valid_fast(validity, row_idx) {
-                row_offsets.push(narrow(output.len()));
-                continue;
+    let validity = wd.page.page_validity();
+    let ids_view = wd.ids_view()?;
+    let dict_count = wd.dict_count() as usize;
+
+    if let (Some(flat_bytes), _) = wd.flat_payload() {
+        let dict_row_lens = wd.dict_row_lens()?;
+        return gather_whole_dict_ids(
+            validity,
+            ids_view,
+            row_ids,
+            output,
+            row_offsets,
+            |did, out| {
+                let (off, len) = dict_row_lens.offset_and_len_at(did as usize);
+                let next = checked_next_offset(out.len(), len as usize)?;
+                out.extend_from_slice(&flat_bytes[off as usize..(off + len) as usize]);
+                Ok(next)
+            },
+        );
+    }
+
+    let dict_page = wd.dict_page();
+    if row_ids.len() >= (dict_count / 2).max(32) {
+        let mut dict_data = Vec::new();
+        let mut dict_offsets = Vec::new();
+        dict_page.decode().all(&mut dict_data, &mut dict_offsets);
+        return gather_whole_dict_ids(
+            validity,
+            ids_view,
+            row_ids,
+            output,
+            row_offsets,
+            |did, out| {
+                let i = did as usize;
+                let entry = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
+                let next = checked_next_offset(out.len(), entry.len())?;
+                out.extend_from_slice(entry);
+                Ok(next)
+            },
+        );
+    }
+
+    let dict_row_lens = wd.dict_row_lens()?;
+    gather_whole_dict_ids(
+        validity,
+        ids_view,
+        row_ids,
+        output,
+        row_offsets,
+        |did, out| {
+            let entry_len = dict_row_lens.value_at(did as usize) as usize;
+            let next = checked_next_offset(out.len(), entry_len)?;
+            if entry_len > 0 {
+                let base = out.len();
+                out.resize(base + entry_len, 0);
+                let _ = dict_page
+                    .decode()
+                    .row_into(did, &mut out[base..base + entry_len])?;
             }
-            let g = row_idx >> 6;
-            if g != cached_group {
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-                let mut pos = match prefix_view {
-                    FramedPrefixView::Direct => lens.group_cum(g) as usize,
-                    FramedPrefixView::Stride8 { prefix_lens, .. } => {
-                        (lens.group_cum(g) - prefix_lens.group_cum(g)) as usize
-                    }
-                    FramedPrefixView::PrefixDict { .. } => raw_view.group_raw_offset(g),
-                };
-                for lane in 0..glen {
-                    raw_offs[lane] = pos;
-                    pos += (rlen_buf[lane] - plen_buf[lane]) as usize;
-                }
-                cached_group = g;
-            }
-            let lane = row_idx & 63;
-            let rlen = rlen_buf[lane] as usize;
-            let plen = plen_buf[lane] as usize;
-            let res_len = rlen - plen;
-            let next = checked_next_offset(output.len(), rlen)?;
-            if plen > 0 {
-                output.extend_from_slice(pfx_cursor.row_prefix(
-                    prefix_view,
-                    row_idx,
-                    plen,
-                    sym_table,
-                ));
-            }
-            if res_len > 0 {
-                let off = raw_offs[lane];
-                output.extend_from_slice(&raw_view.payload[off..off + res_len]);
-            }
-            row_offsets.push(next);
-        }
-        Ok(())
-    })
+            Ok(next)
+        },
+    )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal hoisted Symbol gather decoder"
-)]
-fn decode_indices_symbol(
+fn precompute_gather_offsets(
     validity: PageValidity<'_>,
     lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    sym_view: SymbolPayloadView<'_>,
-    table: &crate::codecs::symbol::SymbolTable,
     row_ids: &[u32],
-    output: &mut Vec<u8>,
+    base_len: usize,
     row_offsets: &mut Vec<u32>,
-) -> Result<(), FrseError> {
-    let base_len = output.len();
-    let offsets_start = row_offsets.len() - 1;
+) -> Result<usize, FrseError> {
     let mut pos = base_len;
     let mut cached_len_group = usize::MAX;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
@@ -1741,123 +1983,41 @@ fn decode_indices_symbol(
             let _ = lens.unpack_group(g, &mut rlen_buf);
             cached_len_group = g;
         }
-        let rlen = rlen_buf[row_idx & 63] as usize;
-        let next = checked_next_offset(pos, rlen)?;
+        let next = checked_next_offset(pos, rlen_buf[row_idx & 63] as usize)?;
         pos = next as usize;
         row_offsets.push(next);
     }
-    let total_bytes = pos - base_len;
-    if total_bytes == 0 {
-        return Ok(());
-    }
-    output.resize(base_len + total_bytes, 0);
-
-    let mut cached_group = usize::MAX;
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    let mut pfx_cursor = PrefixCursor::new();
-    for (idx, &id) in row_ids.iter().enumerate() {
-        let start = row_offsets[offsets_start + idx] as usize;
-        let end = row_offsets[offsets_start + idx + 1] as usize;
-        if start == end {
-            continue;
-        }
-        let row_idx = id as usize;
-        let g = row_idx >> 6;
-        if g != cached_group {
-            let glen = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            tok_offs[0] = sym_view.tok_counts.group_cum(g) as usize;
-            for i in 0..glen {
-                tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
-            }
-            cached_group = g;
-        }
-        let lane = row_idx & 63;
-        let plen = plen_buf[lane] as usize;
-        if plen > 0 {
-            output[start..start + plen].copy_from_slice(pfx_cursor.row_prefix(
-                prefix_view,
-                row_idx,
-                plen,
-                Some(table),
-            ));
-        }
-        if end - start > plen {
-            let _ = table.decode_random_access_tokens::<true>(
-                sym_view.stream,
-                tok_offs[lane]..tok_offs[lane + 1],
-                &mut output[start + plen..end],
-            );
-        }
-    }
-    Ok(())
+    Ok(pos - base_len)
 }
 
-fn decode_indices_radix(
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
+fn decode_indices_framed(
+    fp: FramedPage<'_>,
     row_ids: &[u32],
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
-        let mut cached_group = usize::MAX;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        for &id in row_ids {
-            let row_idx = id as usize;
-            if !is_row_valid_fast(ctx.validity, row_idx) {
-                row_offsets.push(narrow(output.len()));
-                continue;
-            }
-            let g = row_idx >> 6;
-            if g != cached_group {
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-                for i in 0..glen {
-                    res_lens[i] = rlen_buf[i] - plen_buf[i];
-                }
-                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-                cached_group = g;
-            }
-            let lane = row_idx & 63;
-            let rlen = rlen_buf[lane] as usize;
-            let plen = plen_buf[lane] as usize;
-            let next = checked_next_offset(output.len(), rlen)?;
-            if rlen > 0 {
-                let base = output.len();
-                output.resize(base + rlen, 0);
-                if plen > 0 {
-                    output[base..base + plen].copy_from_slice(pfx_cursor.row_prefix(
-                        prefix_view,
-                        row_idx,
-                        plen,
-                        sym_table,
-                    ));
-                }
-                if rlen > plen {
-                    let (pstart, pend) = spans[lane];
-                    if pstart == pend {
-                        if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(id)) {
-                            output[base + plen..base + rlen].copy_from_slice(raw_exc);
-                        }
-                    } else {
-                        decode_radix_row_scalar(
-                            ctx.meta,
-                            &ctx.radix_view.payload[pstart..pend],
-                            &mut output[base + plen..base + rlen],
-                        );
-                    }
-                }
-            }
-            row_offsets.push(next);
-        }
-        Ok(())
-    })
+    if matches!(fp.layout.residuals, ResidualLayout::Empty) {
+        row_offsets.resize(row_ids.len() + 1, 0);
+        return Ok(());
+    }
+    let lens = fp.row_lens()?;
+    let base_len = output.len();
+    let offsets_start = row_offsets.len() - 1;
+    let total_bytes =
+        precompute_gather_offsets(fp.validity(), lens, row_ids, base_len, row_offsets)?;
+    if total_bytes == 0 {
+        return Ok(());
+    }
+    output.resize(base_len + total_bytes, 0);
+    let plens = fp.delta16_prefix_lens()?;
+    decode_framed_targets(
+        fp,
+        lens,
+        plens,
+        RowTargets::Gather {
+            row_ids,
+            offsets: &row_offsets[offsets_start..],
+            output,
+        },
+    )
 }

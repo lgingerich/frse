@@ -5,11 +5,17 @@ use std::ops::Range;
 
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{
-    PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth, symbol_table_capacity, u12_byte_offset,
+    LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable,
+    SymbolWidth, symbol_table_capacity, u12_byte_offset,
 };
 use crate::errors::FrseError;
-use crate::util::wire::{CountingSink, WireReader, WireSink};
-use crate::util::{narrow, u64_to_usize};
+use crate::util::narrow;
+use crate::util::wire::{WireReader, WireSink};
+
+/// Bit 7 of `width_tag` signals a token-0 `LongPrefix` tier (`17..=272 B`) immediately after
+/// `width_tag`. When cleared (`0`), the wire encoding is byte-for-byte identical to body-only
+/// `SymbolTable`.
+const HAS_LONG_PREFIXES_FLAG: u8 = 0x80;
 
 impl SymbolTable {
     /// Overflow-checked packed payload byte length for untrusted wire inputs.
@@ -36,27 +42,63 @@ impl SymbolTable {
     }
 
     /// Exact serialized byte length of this dictionary on the wire.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn wire_len(&self) -> usize {
-        let mut sink = CountingSink::default();
+        let mut sink = crate::util::wire::CountingSink::default();
         self.write_wire(&mut sink);
-        u64_to_usize(sink.written_bytes())
+        crate::util::u64_to_usize(sink.written_bytes())
     }
 
-    /// Assert the rules [`Self::read_wire`] enforces, so no writer emits a table its reader
-    /// rejects: at most `SYMBOLS_MAX` phrases (256 for `U8`), none empty or longer than
-    /// `PHRASE_LEN_MAX`, and `len_max` equal to the longest phrase.
+    /// Assert the rules [`Self::reload_from_wire`] enforces, so no writer emits a table its reader
+    /// rejects: `body_count + prefix_count <= SYMBOLS_MAX` (`<= 256` for `U8`), `prefix_count > 0`
+    /// only when `body_count > 0`, every body phrase in `1..=PHRASE_LEN_MAX`, `len_max` equal to
+    /// the longest body phrase, and every `LongPrefix` in `17..=272`.
     pub(crate) fn assert_wire_rules(&self) {
-        let symbol_count = usize::from(self.symbol_count);
+        let body_count = usize::from(self.body_count);
+        let prefix_count = usize::from(self.prefix_count);
+        let total_count = body_count + prefix_count;
         assert!(
-            symbol_count <= SYMBOLS_MAX,
+            total_count <= SYMBOLS_MAX,
             "a symbol table holds at most SYMBOLS_MAX phrases"
         );
         if self.width == SymbolWidth::U8 {
-            assert!(symbol_count <= 256, "U8 symbol codes are one byte");
+            assert!(total_count <= 256, "U8 symbol codes are one byte");
+        }
+        if prefix_count > 0 {
+            assert!(
+                body_count > 0,
+                "a symbol table with long prefixes must have at least one body phrase"
+            );
+            assert_eq!(
+                self.prefix_offsets.len(),
+                prefix_count + 1,
+                "prefix_offsets has prefix_count + 1 entries"
+            );
+            assert_eq!(self.prefix_offsets[0], 0, "prefix_offsets starts at 0");
+            for pi in 0..prefix_count {
+                let start = self.prefix_offsets[pi];
+                let end = self.prefix_offsets[pi + 1];
+                assert!(end >= start, "prefix_offsets must be monotonic");
+                let len = (end - start) as usize;
+                assert!(
+                    (LONG_PREFIX_LEN_MIN..=LONG_PREFIX_LEN_MAX).contains(&len),
+                    "long prefix length must be in 17..=272"
+                );
+            }
+            assert_eq!(
+                self.prefix_offsets[prefix_count] as usize,
+                self.prefix_bytes.len(),
+                "prefix_offsets end matches prefix_bytes length"
+            );
+        } else {
+            assert!(
+                self.prefix_offsets.is_empty() && self.prefix_bytes.is_empty(),
+                "prefix storage must be empty when prefix_count == 0"
+            );
         }
         let mut actual_len_max = 0u8;
-        for &phrase_len in &self.lens_pad[..symbol_count] {
+        for &phrase_len in &self.lens_pad[..body_count] {
             assert!(phrase_len > 0, "no symbol phrase is empty");
             assert!(
                 phrase_len <= PHRASE_LEN_MAX,
@@ -74,77 +116,130 @@ impl SymbolTable {
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         self.assert_wire_rules();
         if out.is_counting() {
-            if self.symbol_count == 0 {
+            if self.body_count == 0 {
                 out.skip_bytes(size_of::<u16>());
                 return;
             }
-            let symbol_count = usize::from(self.symbol_count);
-            let phrase_bytes: usize = self.lens_pad[..symbol_count]
+            let body_count = usize::from(self.body_count);
+            let phrase_bytes: usize = self.lens_pad[..body_count]
                 .iter()
                 .map(|&len| usize::from(len))
                 .sum();
-            // u16 symbol_count + u8 width_tag + u8 len_max + symbol_count lens + phrase_bytes
-            out.skip_bytes(size_of::<u16>() + 2 + symbol_count + phrase_bytes);
+            let long_prefix_wire = if self.prefix_count > 0 {
+                // u16 prefix_count + prefix_lens_minus_17 + prefix_bytes
+                size_of::<u16>() + usize::from(self.prefix_count) + self.prefix_bytes.len()
+            } else {
+                0
+            };
+            // u16 body_count + u8 width_tag + [long_prefix_wire] + u8 len_max + body_lens + body_bytes
+            out.skip_bytes(size_of::<u16>() + 2 + long_prefix_wire + body_count + phrase_bytes);
             return;
         }
-        out.write_u16_le(self.symbol_count);
-        if self.symbol_count == 0 {
+        out.write_u16_le(self.body_count);
+        if self.body_count == 0 {
             return;
         }
-        let symbol_count = usize::from(self.symbol_count);
-        let width_tag = match self.width {
+        let body_count = usize::from(self.body_count);
+        let base_width_tag = match self.width {
             SymbolWidth::U8 => 0u8,
             SymbolWidth::U12 => 1u8,
         };
+        let width_tag = if self.prefix_count > 0 {
+            base_width_tag | HAS_LONG_PREFIXES_FLAG
+        } else {
+            base_width_tag
+        };
         out.push_byte(width_tag);
+        if self.prefix_count > 0 {
+            out.write_u16_le(self.prefix_count);
+            for pi in 0..usize::from(self.prefix_count) {
+                let len = (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize;
+                out.push_byte(narrow(len - LONG_PREFIX_LEN_MIN));
+            }
+            out.extend_bytes(&self.prefix_bytes);
+        }
         out.push_byte(self.len_max);
-        out.extend_bytes(&self.lens_pad[..symbol_count]);
-        for symbol_index in 0..symbol_count {
+        out.extend_bytes(&self.lens_pad[..body_count]);
+        for symbol_index in 0..body_count {
             let phrase_len = usize::from(self.lens_pad[symbol_index]);
             out.extend_bytes(&self.table16[symbol_index][..phrase_len]);
         }
     }
 
+    fn parse_long_prefix_slices<'a>(
+        reader: &mut WireReader<'a>,
+        body_count: usize,
+        max_symbols: usize,
+    ) -> Result<(&'a [u8], &'a [u8]), FrseError> {
+        let prefix_count = usize::from(reader.read_u16_le()?);
+        if prefix_count == 0 {
+            return Err(FrseError::CorruptBlock {
+                detail: "HAS_LONG_PREFIXES set with zero long prefixes",
+            });
+        }
+        if body_count + prefix_count > max_symbols {
+            return Err(FrseError::CorruptBlock {
+                detail: "symbol dictionary body + long prefixes exceeds code-width capacity",
+            });
+        }
+        let raw_prefix_lens = reader.read_bytes(prefix_count)?;
+        let total_prefix_bytes: usize = raw_prefix_lens
+            .iter()
+            .map(|&delta| usize::from(delta) + LONG_PREFIX_LEN_MIN)
+            .sum();
+        let raw_prefix_bytes = reader.read_bytes(total_prefix_bytes)?;
+        Ok((raw_prefix_lens, raw_prefix_bytes))
+    }
+
     /// Parse and strictly validate a dictionary's wire slices without allocating decode tables.
-    /// Returns `Ok(None)` when `symbol_count == 0`.
+    /// Returns `Ok(None)` when `body_count == 0`.
     fn parse_wire_slices<'a>(
         reader: &mut WireReader<'a>,
     ) -> Result<Option<WireSlices<'a>>, FrseError> {
-        let symbol_count = usize::from(reader.read_u16_le()?);
-        if symbol_count == 0 {
+        let body_count = usize::from(reader.read_u16_le()?);
+        if body_count == 0 {
             return Ok(None);
         }
-        if symbol_count > SYMBOLS_MAX {
+        if body_count > SYMBOLS_MAX {
             return Err(FrseError::CorruptBlock {
                 detail: "symbol dictionary exceeds 4096 entries",
             });
         }
         let width_tag = reader.read_u8()?;
+        let has_long_prefixes = (width_tag & HAS_LONG_PREFIXES_FLAG) != 0;
+        let width = match width_tag & !HAS_LONG_PREFIXES_FLAG {
+            0 => SymbolWidth::U8,
+            1 => SymbolWidth::U12,
+            _ => {
+                return Err(FrseError::InvalidTag {
+                    field: "SymbolWidth",
+                    tag: width_tag,
+                });
+            }
+        };
+        let max_symbols = match width {
+            SymbolWidth::U8 => 256,
+            SymbolWidth::U12 => SYMBOLS_MAX,
+        };
+        if body_count > max_symbols {
+            return Err(FrseError::CorruptBlock {
+                detail: "SymbolWidth::U8 dictionary exceeds 256 symbols",
+            });
+        }
+        let (prefix_lens_minus_17, prefix_bytes) = if has_long_prefixes {
+            Self::parse_long_prefix_slices(reader, body_count, max_symbols)?
+        } else {
+            (&[][..], &[][..])
+        };
+
         let len_max = reader.read_u8()?;
         if !(1..=PHRASE_LEN_MAX).contains(&len_max) {
             return Err(FrseError::CorruptBlock {
                 detail: "symbol dictionary max_len out of 1..=16 range",
             });
         }
-        let width = match width_tag {
-            0 => {
-                if symbol_count > 256 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "SymbolWidth::U8 dictionary exceeds 256 symbols",
-                    });
-                }
-                SymbolWidth::U8
-            }
-            1 => SymbolWidth::U12,
-            other => {
-                return Err(FrseError::InvalidTag {
-                    field: "SymbolWidth",
-                    tag: other,
-                });
-            }
-        };
 
-        let raw_lens = reader.read_bytes(symbol_count)?;
+        let raw_lens = reader.read_bytes(body_count)?;
         let mut total_bytes = 0usize;
         let mut actual_len_max = 0u8;
         for &phrase_len in raw_lens {
@@ -168,11 +263,13 @@ impl SymbolTable {
             len_max,
             lens: raw_lens,
             phrases: raw_bytes,
+            prefix_lens_minus_17,
+            prefix_bytes,
         }))
     }
 
-    /// Deserialize and validate a dictionary from `reader` in-place, reusing `self`'s `lens_pad`
-    /// and `table16` buffers (zero heap allocation after warmup).
+    /// Deserialize and validate a dictionary from `reader` in-place, reusing `self`'s buffers
+    /// (zero heap allocation after warmup).
     pub(crate) fn reload_from_wire(
         &mut self,
         reader: &mut WireReader<'_>,
@@ -182,47 +279,114 @@ impl SymbolTable {
             len_max,
             lens: raw_lens,
             phrases: raw_bytes,
+            prefix_lens_minus_17,
+            prefix_bytes,
         }) = Self::parse_wire_slices(reader)?
         else {
             self.width = SymbolWidth::U8;
             self.lens_pad.clear();
             self.table16.clear();
-            self.symbol_count = 0;
+            self.body_count = 0;
+            self.prefix_count = 0;
+            self.prefix_offsets.clear();
+            self.prefix_bytes.clear();
             self.len_max = 0;
             self.present_bytes = std::sync::OnceLock::new();
             return Ok(());
         };
-        let symbol_count = raw_lens.len();
-        let table_capacity = symbol_table_capacity(width, symbol_count);
+        let body_count = raw_lens.len();
+        let prefix_count = prefix_lens_minus_17.len();
+        let total_count = body_count + prefix_count;
+        let table_capacity = symbol_table_capacity(width, total_count);
         self.lens_pad.clear();
         self.lens_pad.resize(table_capacity, 0);
-        self.lens_pad[..symbol_count].copy_from_slice(raw_lens);
+        self.lens_pad[..body_count].copy_from_slice(raw_lens);
         self.table16.clear();
         self.table16.resize(table_capacity, [0u8; 16]);
         let mut offset = 0usize;
-        for symbol_index in 0..symbol_count {
+        for symbol_index in 0..body_count {
             let phrase_len = usize::from(self.lens_pad[symbol_index]);
             self.table16[symbol_index][..phrase_len]
                 .copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
             offset += phrase_len;
         }
+        self.prefix_offsets.clear();
+        self.prefix_bytes.clear();
+        if prefix_count > 0 {
+            self.prefix_offsets.reserve(prefix_count + 1);
+            let mut off = 0u32;
+            self.prefix_offsets.push(0);
+            for &delta in prefix_lens_minus_17 {
+                off += u32::from(delta) + narrow::<u32, _>(LONG_PREFIX_LEN_MIN);
+                self.prefix_offsets.push(off);
+            }
+            self.prefix_bytes.extend_from_slice(prefix_bytes);
+        }
         self.width = width;
-        self.symbol_count = narrow(symbol_count);
+        self.body_count = narrow(body_count);
+        self.prefix_count = narrow(prefix_count);
         self.len_max = len_max;
         self.present_bytes = std::sync::OnceLock::new();
         Ok(())
     }
 
-    /// Validate a contiguous `U8` token slice against `symbol_count` and (when `CHECK_NON_ASCII`
-    /// is `true`) `non_ascii_bits`, returning the exact decoded byte length.
+    #[inline(always)]
+    fn validate_token0_code<const CHECK_NON_ASCII: bool>(
+        &self,
+        code: usize,
+        symbol_count: usize,
+        non_ascii_bits: &[u64; 64],
+    ) -> Result<u64, FrseError> {
+        if code >= symbol_count {
+            return Err(FrseError::CorruptBlock {
+                detail: "symbol code out of dictionary bounds",
+            });
+        }
+        if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
+            return Err(FrseError::CorruptBlock {
+                detail: "all_ascii flag set with non-ASCII symbol phrase",
+            });
+        }
+        Ok(self.any_phrase_len(code) as u64)
+    }
+
+    #[inline(always)]
+    fn validate_body_code<const CHECK_NON_ASCII: bool>(
+        &self,
+        code: usize,
+        body_count: usize,
+        symbol_count: usize,
+        non_ascii_bits: &[u64; 64],
+    ) -> Result<u64, FrseError> {
+        if code >= body_count {
+            return Err(FrseError::CorruptBlock {
+                detail: if code < symbol_count {
+                    "long prefix token is only valid as token 0 of a row"
+                } else {
+                    "symbol code out of dictionary bounds"
+                },
+            });
+        }
+        if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
+            return Err(FrseError::CorruptBlock {
+                detail: "all_ascii flag set with non-ASCII symbol phrase",
+            });
+        }
+        Ok(u64::from(self.lens_pad[code]))
+    }
+
+    /// Validate a single row's `U8` token slice against `symbol_count` (token 0) and `body_count`
+    /// (tokens `1..`) plus `non_ascii_bits` when `CHECK_NON_ASCII` is `true`, returning the exact
+    /// decoded byte length.
     #[inline(always)]
     pub(crate) fn validate_tokens_u8<const CHECK_NON_ASCII: bool>(
         &self,
         compressed: &[u8],
         non_ascii_bits: &[u64; 64],
     ) -> Result<u64, FrseError> {
-        let symbol_count = usize::from(self.symbol_count);
-        if symbol_count == 256 && !CHECK_NON_ASCII {
+        let body_count = usize::from(self.body_count);
+        let symbol_count = usize::from(self.symbol_count());
+        if self.prefix_count == 0 && body_count == 256 && !CHECK_NON_ASCII {
             let (_, lens) = self.tables_u8();
             let mut decoded = 0u64;
             for &code in compressed {
@@ -230,26 +394,34 @@ impl SymbolTable {
             }
             return Ok(decoded);
         }
+        if compressed.is_empty() {
+            return Ok(0);
+        }
         let mut decoded = 0u64;
-        for &code in compressed {
-            let idx = usize::from(code);
-            if idx >= symbol_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: "symbol code out of dictionary bounds",
-                });
-            }
-            if CHECK_NON_ASCII && (non_ascii_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "all_ascii flag set with non-ASCII symbol phrase",
-                });
-            }
-            decoded += self.phrase_len(idx) as u64;
+        let tail = if self.prefix_count > 0 {
+            decoded += self.validate_token0_code::<CHECK_NON_ASCII>(
+                usize::from(compressed[0]),
+                symbol_count,
+                non_ascii_bits,
+            )?;
+            &compressed[1..]
+        } else {
+            compressed
+        };
+        for &code in tail {
+            decoded += self.validate_body_code::<CHECK_NON_ASCII>(
+                usize::from(code),
+                body_count,
+                symbol_count,
+                non_ascii_bits,
+            )?;
         }
         Ok(decoded)
     }
 
-    /// Validate a `U12` token range `tokens` in `payload` against `symbol_count` and (when
-    /// `CHECK_NON_ASCII` is `true`) `non_ascii_bits`, returning the exact decoded byte length.
+    /// Validate a single row's `U12` token range `tokens` in `payload` against `symbol_count`
+    /// (token 0) and `body_count` (tokens `1..`) plus `non_ascii_bits` when `CHECK_NON_ASCII` is
+    /// `true`, returning the exact decoded byte length.
     #[inline(always)]
     pub(crate) fn validate_tokens_u12<const CHECK_NON_ASCII: bool>(
         &self,
@@ -257,26 +429,32 @@ impl SymbolTable {
         tokens: Range<usize>,
         non_ascii_bits: &[u64; 64],
     ) -> Result<u64, FrseError> {
-        let symbol_count = usize::from(self.symbol_count);
-        let lens = &self.lens_pad;
+        let body_count = usize::from(self.body_count);
+        let symbol_count = usize::from(self.symbol_count());
         let Range {
             start: mut token_index,
             end: token_end,
         } = tokens;
+        if token_index >= token_end {
+            return Ok(0);
+        }
         let mut decoded = 0u64;
+        if self.prefix_count > 0 {
+            let code0 = read_u12_token(payload, token_index);
+            decoded +=
+                self.validate_token0_code::<CHECK_NON_ASCII>(code0, symbol_count, non_ascii_bits)?;
+            token_index += 1;
+        }
+        let body = |code| {
+            self.validate_body_code::<CHECK_NON_ASCII>(
+                code,
+                body_count,
+                symbol_count,
+                non_ascii_bits,
+            )
+        };
         if token_index < token_end && (token_index & 1) != 0 {
-            let code = read_u12_token(payload, token_index);
-            if code >= symbol_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: "symbol code out of dictionary bounds",
-                });
-            }
-            if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "all_ascii flag set with non-ASCII symbol phrase",
-                });
-            }
-            decoded += u64::from(lens[code]);
+            decoded += body(read_u12_token(payload, token_index))?;
             token_index += 1;
         }
         let pairs = (token_end - token_index) / 2;
@@ -285,70 +463,15 @@ impl SymbolTable {
             let (triples, _) = payload[byte_start..byte_start + pairs * 3].as_chunks::<3>();
             for triple in triples {
                 let (code0, code1) = unpack_u12_pair(*triple);
-                if code0 >= symbol_count || code1 >= symbol_count {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "symbol code out of dictionary bounds",
-                    });
-                }
-                if CHECK_NON_ASCII
-                    && (((non_ascii_bits[code0 >> 6] & (1u64 << (code0 & 63))) != 0)
-                        || ((non_ascii_bits[code1 >> 6] & (1u64 << (code1 & 63))) != 0))
-                {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "all_ascii flag set with non-ASCII symbol phrase",
-                    });
-                }
-                decoded += u64::from(lens[code0]) + u64::from(lens[code1]);
+                decoded += body(code0)?;
+                decoded += body(code1)?;
             }
             token_index += pairs * 2;
         }
         if token_index < token_end {
-            let code = read_u12_token(payload, token_index);
-            if code >= symbol_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: "symbol code out of dictionary bounds",
-                });
-            }
-            if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "all_ascii flag set with non-ASCII symbol phrase",
-                });
-            }
-            decoded += u64::from(lens[code]);
+            decoded += body(read_u12_token(payload, token_index))?;
         }
         Ok(decoded)
-    }
-
-    /// Validate that every code in `0..total_tokens` of `payload` is `< self.symbol_count` and
-    /// (when `non_ascii_bits` is `Some`) does not reference any non-ASCII symbol.
-    pub(crate) fn validate_all_stream_codes(
-        &self,
-        payload: &[u8],
-        total_tokens: usize,
-        non_ascii_bits: Option<&[u64; 64]>,
-    ) -> Result<(), FrseError> {
-        if total_tokens == 0 {
-            return Ok(());
-        }
-        const EMPTY_BITS: [u64; 64] = [0u64; 64];
-        match (self.width, non_ascii_bits) {
-            (SymbolWidth::U8, None) => {
-                if usize::from(self.symbol_count) == 256 {
-                    return Ok(());
-                }
-                let _ = self.validate_tokens_u8::<false>(&payload[..total_tokens], &EMPTY_BITS)?;
-            }
-            (SymbolWidth::U8, Some(bits)) => {
-                let _ = self.validate_tokens_u8::<true>(&payload[..total_tokens], bits)?;
-            }
-            (SymbolWidth::U12, None) => {
-                let _ = self.validate_tokens_u12::<false>(payload, 0..total_tokens, &EMPTY_BITS)?;
-            }
-            (SymbolWidth::U12, Some(bits)) => {
-                let _ = self.validate_tokens_u12::<true>(payload, 0..total_tokens, bits)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -356,10 +479,14 @@ impl SymbolTable {
 struct WireSlices<'a> {
     width: SymbolWidth,
     len_max: u8,
-    /// One phrase length per symbol, so its length is the symbol count.
+    /// One phrase length per body symbol, so its length is `body_count`.
     lens: &'a [u8],
-    /// Every phrase's bytes, back to back.
+    /// Every body phrase's bytes, back to back.
     phrases: &'a [u8],
+    /// One `len - 17` byte per `LongPrefix` (empty when `HAS_LONG_PREFIXES_FLAG` is unset).
+    prefix_lens_minus_17: &'a [u8],
+    /// Every `LongPrefix`'s bytes, back to back.
+    prefix_bytes: &'a [u8],
 }
 
 #[cfg(test)]
@@ -439,5 +566,129 @@ mod tests {
             table.write_wire(&mut counter);
             assert_eq!(counter.written_bytes(), wire.len() as u64);
         }
+    }
+
+    fn build_long_prefix_test_table(width: SymbolWidth) -> (SymbolTable, &'static [u8], Vec<u8>) {
+        let lp0: &'static [u8] = b"https://api.example.com/v1/";
+        let lp1 = vec![b'Z'; LONG_PREFIX_LEN_MAX];
+        let body_count = 2usize;
+        let cap = symbol_table_capacity(width, body_count + 2);
+        let mut lens_pad = vec![0u8; cap];
+        let mut table16 = vec![[0u8; 16]; cap];
+        lens_pad[0] = 1;
+        table16[0][0] = b'a';
+        lens_pad[1] = 2;
+        table16[1][..2].copy_from_slice(b"bc");
+
+        let mut prefix_bytes = Vec::new();
+        let mut prefix_offsets = vec![0u32];
+        prefix_bytes.extend_from_slice(lp0);
+        prefix_offsets.push(narrow(prefix_bytes.len()));
+        prefix_bytes.extend_from_slice(&lp1);
+        prefix_offsets.push(narrow(prefix_bytes.len()));
+
+        let table = SymbolTable::new_with_long_prefixes(
+            width,
+            lens_pad,
+            table16,
+            narrow(body_count),
+            2,
+            (prefix_offsets, prefix_bytes),
+        );
+        (table, lp0, lp1)
+    }
+
+    fn pack_u12_codes(codes: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < codes.len() {
+            let (c0, c1) = (codes[i], codes[i + 1]);
+            out.push((c0 & 0xFF) as u8);
+            out.push(((c0 >> 8) as u8) | (((c1 & 0x0F) as u8) << 4));
+            out.push(((c1 >> 4) & 0xFF) as u8);
+            i += 2;
+        }
+        if i < codes.len() {
+            out.push((codes[i] & 0xFF) as u8);
+            out.push((codes[i] >> 8) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn long_prefix_wire_roundtrip() {
+        use crate::util::wire::CountingSink;
+
+        for width in [SymbolWidth::U8, SymbolWidth::U12] {
+            let (table, lp0, lp1) = build_long_prefix_test_table(width);
+            assert_eq!(table.body_count(), 2);
+            assert_eq!(table.prefix_count(), 2);
+            assert_eq!(table.symbol_count(), 4);
+            assert_eq!(table.any_phrase(2), lp0);
+            assert_eq!(table.any_phrase(3), lp1.as_slice());
+
+            let mut wire = Vec::new();
+            table.write_wire(&mut wire);
+            let mut counter = CountingSink::default();
+            table.write_wire(&mut counter);
+            assert_eq!(counter.written_bytes(), wire.len() as u64);
+
+            let parsed = read_wire_for_test(&wire).expect("parse long-prefix table");
+            assert_eq!(parsed, table);
+        }
+    }
+
+    #[test]
+    fn long_prefix_wire_strict_validation() {
+        let empty_bits = [0u64; 64];
+        let (u8_tbl, lp0, _) = build_long_prefix_test_table(SymbolWidth::U8);
+        assert_eq!(
+            u8_tbl
+                .validate_tokens_u8::<false>(&[2, 1], &empty_bits)
+                .expect("tok0 long prefix"),
+            (lp0.len() + 2) as u64
+        );
+        for bad in [&[0u8, 2][..], &[2u8, 3][..]] {
+            assert!(matches!(
+                u8_tbl.validate_tokens_u8::<false>(bad, &empty_bits),
+                Err(FrseError::CorruptBlock {
+                    detail: "long prefix token is only valid as token 0 of a row"
+                })
+            ));
+        }
+
+        let (u12_tbl, _, _) = build_long_prefix_test_table(SymbolWidth::U12);
+        let ok_stream = pack_u12_codes(&[2, 1]);
+        assert_eq!(
+            u12_tbl
+                .validate_tokens_u12::<false>(&ok_stream, 0..2, &empty_bits)
+                .expect("u12 tok0 long prefix"),
+            (lp0.len() + 2) as u64
+        );
+        for bad_codes in [&[0u16, 2][..], &[2u16, 0, 3][..]] {
+            let stream = pack_u12_codes(bad_codes);
+            assert!(matches!(
+                u12_tbl.validate_tokens_u12::<false>(&stream, 0..bad_codes.len(), &empty_bits),
+                Err(FrseError::CorruptBlock {
+                    detail: "long prefix token is only valid as token 0 of a row"
+                })
+            ));
+        }
+
+        // Reject HAS_LONG_PREFIXES with prefix_count == 0 or U8 capacity overflow.
+        assert!(matches!(
+            read_wire_for_test(&[1, 0, HAS_LONG_PREFIXES_FLAG, 0, 0, 1, 1, b'a']),
+            Err(FrseError::CorruptBlock {
+                detail: "HAS_LONG_PREFIXES set with zero long prefixes"
+            })
+        ));
+        let mut overflow_u8 = vec![255, 0, HAS_LONG_PREFIXES_FLAG, 2, 0];
+        overflow_u8.extend_from_slice(&[0, 0]);
+        assert!(matches!(
+            read_wire_for_test(&overflow_u8),
+            Err(FrseError::CorruptBlock {
+                detail: "symbol dictionary body + long prefixes exceeds code-width capacity"
+            })
+        ));
     }
 }

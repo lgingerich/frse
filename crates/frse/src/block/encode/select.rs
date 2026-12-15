@@ -1,1697 +1,1306 @@
-//! Holdout sample-based MDL anchor mode selection, LCP-interval prefix mining, and shared wire
-//! estimators for Stage 1 anchor framing and Stage 2 residual coding.
+//! Zero-BPE 3-tier orthogonal algebraic planner for Stage 1 anchor framing (`WholeDictionary`,
+//! `Delta16`, `Direct`) and Tier-1 tail-filtered `Radix` fast paths.
+//!
+//! Runs in `< 50 µs` over [`AnchorSample`] without touching [`EncodeScratch`](crate::codecs::symbol::EncodeScratch)
+//! or running any trial BPE:
+//! - **Tier 0 (`WholeDictionary`):** Hard cardinality/byte/uniqueness gates followed by an
+//!   algebraic wire comparison between recursive `WholeDictionary(MiniBlockIds + dict_page)` and
+//!   post-`const_prefix` `Framed` pages.
+//! - **Tier 1 (Prefix-Aware `Radix`):** Tail-alphabet-gated `CountingPforSink` pricing across
+//!   `(const_prefix +) Direct`, `RadixMultiPrefix`, and `Delta16 (+ const_prefix)`, emitting
+//!   immediately when the winner clears the unified Shannon bigram + 8-gram entropy gate.
+//! - **Tier 2 (`Delta16` vs `Direct`):** Algebraic comparison pairing exact post-`const_prefix`
+//!   `Delta16` prefix savings against `< 50 µs` zero-BPE `LongPrefix` savings estimation, plus an
+//!   exact wire-floor guard skipping `SymbolTable::train` on tiny blocks that cannot amortize it.
 
-use std::sync::Arc;
+use std::borrow::Cow;
 
-use super::anchor::{
-    encode_prefix_dictionary_match, for_each_stride8_group_row, prefix_first_byte_buckets,
-};
+use super::COMPACT_ANCHOR_MIN_BYTES;
+use super::anchor::for_each_delta16_group_row_stripped;
 use super::inspect::{
-    AnchorSample, CHUNK_ROWS, SampleSlot, extrapolate_whole_dictionary_cardinality, scale_bytes,
+    AnchorSample, CHUNK_ROWS, extrapolate_whole_dictionary_cardinality, scale_bytes,
 };
+use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_sample_with_kept};
 use super::residual::{
-    RadixWireCount, count_radix4_wire, count_radix64_wire, select_symbol_table_scaled,
+    PrebuiltRadix, RadixWireCount, count_radix4_wire_with_candidate, count_radix64_wire,
 };
-use super::{
-    COMPACT_ANCHOR_MIN_BYTES, COMPACT_WHOLE_DICT_MIN_ENTRIES, FRONT_CODING_SAVING_RATIO_MIN,
-};
-use crate::block::wire_cost;
-use crate::block::{AnchorMode, PREFIX_DICTIONARY_PREFIXES_MAX, ResidualMode, STRIDE8_ROWS};
+use crate::block::wire_cost::{self, FramedPrefixSpec};
+use crate::block::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::codecs::radix::{RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{
-    EncodeScratch, SymbolEncoder, SymbolProbeKind, SymbolProbeResult, SymbolTable,
+    LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, PHRASE_LEN_MAX,
+    estimate_sample_savings,
 };
-use crate::config::{CodecConfig, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX};
-use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len};
-use crate::util::wire::PACKED_GROUP_SIZE;
-use crate::util::{f64_to_usize, narrow, u64_to_usize};
+use crate::config::{
+    CodecConfig, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_MAX_DISTINCT,
+};
+use crate::util::input::RowSource;
+use crate::util::{narrow, u64_to_usize};
 
-/// Owned `(SymbolTable, SymbolEncoder)` trained during full-block MDL probing that can be reused
-/// directly by the final block encoder without re-training.
-pub(in crate::block) type TrainedSymbol = (Arc<SymbolTable>, Box<SymbolEncoder>);
+/// Blocks below this estimated uncompressed byte volume cap `SymbolTable::train` rounds to 2 via
+/// [`effective_block_config`](super::effective_block_config).
+pub(super) const SMALL_BLOCK_BYTES_MAX: usize = 16 * 1024;
 
-/// Selected framed (non-`WholeDictionary`) anchor mode for a block.
-pub(in crate::block) enum FramedChoice<'a> {
-    Stride8Prefix(Option<TrainedSymbol>),
-    PrefixDictionary {
-        prefixes: Vec<&'a [u8]>,
-        trained_symbol: Option<TrainedSymbol>,
-    },
-    Direct(Option<TrainedSymbol>),
-}
+/// Required algebraic wire ratio (`W_wd < W_framed * 0.96`) for `WholeDictionary` to outweigh
+/// dictionary deduplication/sorting cost and decode indirection.
+const WHOLE_DICT_WIN_FACTOR: f64 = 0.96;
 
-/// Selected anchor framing mode for a block.
-pub(in crate::block) enum AnchorChoice<'a> {
-    WholeDictionary {
-        /// Best framed mode from the MDL tournament when `WholeDictionary` won the tournament,
-        /// or `None` when `WholeDictionary` took the prefilter fast-path.
-        fallback: Option<FramedChoice<'a>>,
-    },
-    Framed(FramedChoice<'a>),
-}
+/// Maximum evenly-strided 64-row sample chunks (`<= 512` rows) counted during Tier-1 `Radix`
+/// `CountingPforSink` pricing, keeping Stage 1 strictly `O(1)`.
+const TIER1_EVAL_CHUNKS_MAX: usize = 8;
 
-/// Whether [`select_anchor_mode`] may pick `WholeDictionary`.
+/// Maximum sampled non-empty post-`const_prefix` body rows fed to
+/// [`estimate_sample_savings`] during Tier-2 `Delta16` vs `Direct` planning (`< 50 µs`).
+const TIER2_LP_HEADS_MAX: usize = 2_048;
+
+/// Whether [`plan_block`] may select `WholeDictionary`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::block) enum WholeDictionaryCandidate {
     Included,
-    /// `WholeDictionary` already aborted mid-encode (cardinality or byte budget exceeded).
+    /// `WholeDictionary` is excluded (recursive `dict_page` or mid-encode abort fallback).
     Excluded,
 }
 
-/// Execution policy for MDL residual and anchor probing across `select` and `estimate`.
-#[derive(Clone, Copy)]
-pub(super) enum ProbePolicy {
-    /// Small-block tournament (`< SMALL_BLOCK_BYTES_MAX`): skip trial symbol training and compare
-    /// raw/radix wire sizes directly.
-    SmallBlockSkipSymbol,
-    /// Full non-null block tournament: materialize the winning `SymbolTable` + `SymbolEncoder` so
-    /// the final block emitter reuses it without re-training.
-    FullBlockMaterialize,
-    /// Holdout/sampled tournament: probe symbol wire sizes in-sample in scratch without
-    /// allocating `SymbolTable` / `SymbolEncoder`.
-    TournamentProbe,
-    /// External [`FrseEncoder::estimate`](crate::FrseEncoder::estimate) sizing over a block-wide
-    /// strided sample.
-    BlockEstimate {
-        /// When `true`, score symbol payloads on the disjoint validation holdout and scale back.
-        out_of_sample: bool,
+/// Zero-BPE wire estimate for a Tier-1 high-entropy `Radix` winner (`Direct`,
+/// `const_prefix + Direct`, `RadixMultiPrefix`, or `Delta16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::block) struct Tier1RadixEstimate {
+    pub(in crate::block) anchor_mode: AnchorMode,
+    pub(in crate::block) residual_mode: ResidualMode,
+    pub(in crate::block) prefix: FramedPrefixSpec,
+    pub(in crate::block) has_exceptions: bool,
+    /// Estimated section payload bytes excluding `[4] ROW_LENS`, header/dir, validity, and
+    /// checksum (includes optional `CONST_PREFIX` / `AUX` + `RADIX_META` + `RESIDUALS` +
+    /// optional `EXCEPTIONS`).
+    pub(in crate::block) payload_and_aux_wire_bytes: u64,
+}
+
+/// Framed (non-`WholeDictionary`) execution plan chosen by Tier 1 / Tier 2 of [`plan_block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::block) enum FramedPlan {
+    /// Tier 1 high-entropy `Radix` winner: emit directly at 500–1,000 MB/s without BPE.
+    RadixFast(Tier1RadixEstimate),
+    /// Tier 2 `Delta16` framed page (runs at most one `SymbolTable::train` unless `skip_symbol`).
+    Delta16 { skip_symbol: bool },
+    /// Tier 2 `Direct` framed page (runs at most one `SymbolTable::train` unless `skip_symbol`).
+    Direct { skip_symbol: bool },
+}
+
+/// Pre-discovered Tier-1 fast-emit execution plan paired with [`FramedPlan::RadixFast`].
+pub(in crate::block) enum PrebuiltRadixPlan<'a> {
+    /// Plain `Direct + Radix` (no `const_prefix`, no `RadixMultiPrefix`).
+    DirectPlain(PrebuiltRadix),
+    /// `const_prefix + Direct + Radix` (reusable whenever `exact_cp.len() == expected_cp_len`).
+    DirectConstPrefix {
+        expected_cp_len: u32,
+        radix: PrebuiltRadix,
+    },
+    /// `Direct + RadixMultiPrefix + Radix` carrying pre-discovered non-empty prefixes.
+    DirectMultiPrefix { kept: Vec<&'a [u8]> },
+    /// `Delta16 (+ const_prefix) + Radix`.
+    Delta16 {
+        expected_cp_len: u32,
+        radix: PrebuiltRadix,
     },
 }
 
-impl ProbePolicy {
-    #[inline]
-    const fn skip_symbol(self) -> bool {
-        matches!(self, Self::SmallBlockSkipSymbol)
-    }
-
-    #[inline]
-    const fn materialize_symbol(self) -> bool {
-        matches!(self, Self::FullBlockMaterialize)
-    }
-
-    #[inline]
-    const fn out_of_sample(self) -> bool {
-        matches!(
-            self,
-            Self::BlockEstimate {
-                out_of_sample: true
-            }
-        )
-    }
+/// Stage-1 block plan returned by [`plan_block`] (zero heap allocations, zero BPE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::block) enum BlockPlan {
+    /// Tier 0: Deduplicate rows into a recursive sorted `dict_page` + `MiniBlockIds`.
+    /// On mid-encode budget abort, callers re-invoke [`plan_block`] with
+    /// [`WholeDictionaryCandidate::Excluded`].
+    WholeDictionary,
+    /// Tier 1 / Tier 2 framed page.
+    Framed(FramedPlan),
 }
 
-/// How residual rows map to active 64-row group slots for `IndexedPackedU32` token-count sizing.
+/// Result of counting the best `Radix4` / `Radix64` residual wire size via `CountingPforSink`
+/// (shared between Tier 1 and `estimate.rs`).
 #[derive(Clone, Copy)]
-pub(super) enum ActiveSlotAccounting {
-    /// Tournament window of `slot_count` NULL-aligned slots; non-empty count is measured on the
-    /// mode's post-stripping `residual_rows`.
-    WindowSlots(u32),
-    /// Strided estimate tracking represented active slots and visited non-empty residuals
-    /// explicitly (accounting for both NULLs and capped empty rows).
-    Explicit {
-        total_slots: u32,
-        nonempty_slots: u32,
-    },
+pub(super) struct RadixCountEstimate {
+    pub(super) wire_len: u64,
+    pub(super) mode: ResidualMode,
+    pub(super) has_exceptions: bool,
+    pub(super) high_entropy: bool,
 }
 
-impl ActiveSlotAccounting {
-    fn resolve(self, residual_rows: &[&[u8]]) -> Option<(usize, usize)> {
-        match self {
-            Self::Explicit {
-                total_slots,
-                nonempty_slots,
-            } => Some((total_slots as usize, nonempty_slots as usize)),
-            Self::WindowSlots(slots) if (slots as usize) > residual_rows.len() => {
-                let nonempty = residual_rows.iter().filter(|row| !row.is_empty()).count();
-                Some((slots as usize, nonempty))
-            }
-            Self::WindowSlots(_) => None,
-        }
-    }
-}
-
-/// Shared MDL probe context passed to per-mode candidate estimators in `select` and `estimate`.
-pub(super) struct MdlProbeContext<'a> {
-    pub(super) sample: &'a AnchorSample<'a>,
-    pub(super) slot_accounting: ActiveSlotAccounting,
-    pub(super) row_count: u32,
-    pub(super) eval_scale: f64,
-    /// Estimated full-block row-length wire bytes.
-    pub(super) row_lens_wire: u64,
-    pub(super) policy: ProbePolicy,
-    pub(super) config: &'a CodecConfig,
-}
-
-/// Borrowed evaluation window pairing NULL-aligned slots with their extracted valid rows.
-#[derive(Clone, Copy)]
-struct EvalWindow<'a> {
-    slots: &'a [SampleSlot<'a>],
-    valid: &'a [&'a [u8]],
-}
-
-/// Fewest sample chunks for a holdout split (half mine prefixes, half score them).
-const HOLDOUT_CHUNKS_MIN: u32 = 4;
-/// Fewest valid sample rows for a holdout split, so each half is big enough to mine and score.
-const HOLDOUT_ROWS_MIN: usize = 128;
-/// Maximum number of odd chunks contributing to `eval_slots` (`<= 8 * 32 = 256` rows), keeping
-/// MDL tournament probing `O(1)` even when large blocks sample up to `128` chunks for Chao2.
-const HOLDOUT_EVAL_CHUNKS_MAX: usize = 8;
-/// Rows each evaluation chunk adds to the holdout set while it holds fewer than
-/// [`HOLDOUT_EVAL_BYTES_SOFT_MAX`] bytes, and [`HOLDOUT_EVAL_CHUNK_ROWS_LATE`] after that.
-const HOLDOUT_EVAL_CHUNK_ROWS: usize = 32;
-const HOLDOUT_EVAL_CHUNK_ROWS_LATE: usize = 16;
-/// Evaluation bytes after which each later chunk adds fewer rows: every candidate mode trial-
-/// encodes the evaluation rows, so long rows would make selection cost grow with row length.
-const HOLDOUT_EVAL_BYTES_SOFT_MAX: usize = 6 * 1024;
-/// Hard byte cap on `eval_slots` during holdout and non-holdout MDL probing (always keeping at
-/// least one `STRIDE8_ROWS`-row group so alignment and estimates stay valid).
-const HOLDOUT_EVAL_BYTES_MAX: usize = 32 * 1024;
-/// Blocks below this estimated uncompressed byte volume take the small-block budget tier: skip
-/// multi-candidate MDL probing and cap symbol training rounds to 2.
-pub(super) const SMALL_BLOCK_BYTES_MAX: usize = 16 * 1024;
-/// Stricter prefix-frame threshold used in the small-block budget tier (where trial symbol
-/// training is skipped, so raw prefix savings must clear 20% to outweigh symbol phrase folding).
-const SMALL_BLOCK_PREFIX_FRAME_WIRE_PERCENT_MAX: usize = 80;
-
-/// Probe-only symbol capacity/round caps for sampled MDL tournaments (comparing relative frame
-/// wire sizes does not require full 4096-symbol training).
-const TOURNAMENT_PROBE_SYMBOLS_MAX: u16 = 1024;
-const TOURNAMENT_PROBE_ROUNDS_MAX: u8 = 3;
-
-/// `WholeDictionary` prefilter fast-path ratio: fast-path without running the framed MDL
-/// tournament when the sample repeats strongly (`<= 50%` distinct) and extrapolated dictionary
-/// RAM is at most `1 / WHOLE_DICT_FAST_PATH_RAW_DIVISOR` (`25%`) of raw bytes.
-const WHOLE_DICT_FAST_PATH_RAW_DIVISOR: usize = 4;
-/// `WholeDictionary` tournament viability threshold: extrapolated dictionary RAM must be at most
-/// `65%` of raw bytes (or each distinct value must cover at least 2 rows on average).
-const WHOLE_DICT_VIABLE_RAW_PERCENT_MAX: usize = 65;
-/// Skip standalone symbol probing on non-front-coding `WholeDictionary` when `Direct` already
-/// chose high-entropy radix and valid rows are `>= 95%` distinct (negligible deduplication).
-const WHOLE_DICT_SKIP_HIGH_ENTROPY_UNIQUE_PERCENT_MIN: usize = 95;
-/// Row and byte caps for strided `WholeDictionary` anchor-payload probing (`<= 128` rows, `<= 8 KiB`).
-const WHOLE_DICT_PROBE_ROWS_MAX: usize = 128;
-const WHOLE_DICT_PROBE_BYTES_MAX: usize = 8 * 1024;
-
-/// Shortest prefix [`mine_frequent_prefixes`] keeps.
-const MINED_PREFIX_LEN_MIN: usize = 12;
-/// Longest prefix the LCP-interval scan mines: deeper shared runs mine their first 256 bytes.
-/// Rows that share more than that are mostly repeats, which `WholeDictionary` handles, and the cap
-/// keeps a few long rows from filling the prefix table with near-whole-row anchors.
-const MINED_PREFIX_LEN_MAX: usize = 256;
-/// Row-head bytes hashed by the mining pre-filter, read from every row at least
-/// `MINED_PREFIX_LEN_MIN` long.
-const MINED_PREFIX_HEAD_BYTES: usize = 4;
-/// Minimum sample size and support floor (`max(sample_len / 64, 4)`) for prefix mining.
-const PREFIX_MINE_SAMPLE_MIN: usize = 16;
-const PREFIX_MINE_SUPPORT_DIVISOR: usize = 64;
-const PREFIX_MINE_SUPPORT_MIN: usize = 4;
-
-const _: () = assert!(HOLDOUT_EVAL_CHUNK_ROWS.is_multiple_of(STRIDE8_ROWS));
-const _: () = assert!(HOLDOUT_EVAL_CHUNK_ROWS_LATE.is_multiple_of(STRIDE8_ROWS));
-const _: () = assert!(MINED_PREFIX_LEN_MIN >= MINED_PREFIX_HEAD_BYTES);
-const _: () = assert!(MINED_PREFIX_LEN_MIN >= 4);
-
-/// Pick the anchor framing mode for a block from its sample: exact pre-filters first, then a
-/// holdout MDL tournament between `Direct` and every viable prefix or dictionary mode.
-pub(in crate::block) fn select_anchor_mode<'a>(
+/// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`, also returning any
+/// pre-discovered Tier-1 [`PrebuiltRadixPlan`] so emission skips redundant Radix discovery.
+#[must_use]
+pub(in crate::block) fn plan_block_for_encode<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
-    scratch: &mut EncodeScratch,
-) -> AnchorChoice<'a> {
-    let allow_whole_dictionary =
-        whole_dictionary == WholeDictionaryCandidate::Included && config.allow_whole_dictionary();
-    let sample_valid_len = sample.radix.rows.len();
-    if sample_valid_len == 0 || sample.sampled_bytes == 0 || sample.estimated_total_raw_bytes() == 0
-    {
-        return AnchorChoice::Framed(FramedChoice::Direct(None));
-    }
-
-    let whole_dictionary_candidate =
-        match prefilter_whole_dictionary(sample, allow_whole_dictionary) {
-            WholeDictPrefilterOutcome::Skip => None,
-            WholeDictPrefilterOutcome::Compete(candidate) => Some(candidate),
-            WholeDictPrefilterOutcome::FastPath => {
-                return AnchorChoice::WholeDictionary { fallback: None };
-            }
-        };
-
-    let holdout = (sample.chunk_count >= HOLDOUT_CHUNKS_MIN
-        && sample_valid_len >= HOLDOUT_ROWS_MIN)
-        .then(|| split_holdout_chunks(&sample.sample_slots))
-        .filter(|h| !h.eval_valid.is_empty());
-    let fallback_eval;
-    let (mine_slice, eval_window) = if let Some(h) = &holdout {
-        (
-            h.mine_rows.as_slice(),
-            EvalWindow {
-                slots: &h.eval_slots,
-                valid: &h.eval_valid,
-            },
-        )
-    } else {
-        fallback_eval = cap_eval_slots(&sample.sample_slots);
-        (
-            sample.radix.rows.as_slice(),
-            EvalWindow {
-                slots: fallback_eval.0,
-                valid: &fallback_eval.1,
-            },
-        )
-    };
-    let candidates =
-        build_anchor_candidates(sample, config, whole_dictionary_candidate, mine_slice);
-    if !candidates.any() {
-        return AnchorChoice::Framed(FramedChoice::Direct(None));
-    }
-    select_anchor_mode_evaluate(
+    is_sorted_unique: bool,
+) -> (BlockPlan, Option<PrebuiltRadixPlan<'a>>) {
+    plan_block_scaled_impl(
         sample,
-        config,
-        eval_window,
-        holdout.is_some(),
-        candidates,
-        scratch,
-    )
-}
-
-/// Outcome of Stage 1 `WholeDictionary` pre-filtering before the framed MDL tournament.
-enum WholeDictPrefilterOutcome {
-    /// Disabled or ruled out before the tournament.
-    Skip,
-    /// Viable candidate that should compete in the MDL tournament.
-    Compete(WholeDictionaryPrefilter),
-    /// Strong repetition and small extrapolated dictionary: fast-path directly to
-    /// `WholeDictionary` without running the framed MDL tournament.
-    FastPath,
-}
-
-fn prefilter_whole_dictionary(
-    sample: &AnchorSample<'_>,
-    allow_whole_dictionary: bool,
-) -> WholeDictPrefilterOutcome {
-    if !allow_whole_dictionary {
-        return WholeDictPrefilterOutcome::Skip;
-    }
-    let total_raw_estimate = sample.estimated_total_raw_bytes();
-    let prefilter = estimate_whole_dictionary_prefilter(sample);
-    // Reject dictionaries predicted to exceed the emitter's `16 MiB` anchor-bytes abort cap before
-    // paying for an `O(N)` HashMap build or underestimating via fast-path.
-    if u64_to_usize(prefilter.unique_bytes_estimate) > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX {
-        return WholeDictPrefilterOutcome::Skip;
-    }
-    // Fast-path WholeDictionary only when the observed sample itself shows strong repetition
-    // (`<= 50%` distinct valid rows) and the extrapolated dictionary is at most a quarter of
-    // the raw bytes.
-    let sample_repeats_strongly = sample.sampled_valid_count > 0
-        && sample.unique_rows.len() * 2 <= sample.sampled_valid_count as usize;
-    let dictionary_ram = u64_to_usize(prefilter.whole_dictionary_ram);
-    if sample_repeats_strongly
-        && dictionary_ram * WHOLE_DICT_FAST_PATH_RAW_DIVISOR <= total_raw_estimate
-    {
-        return WholeDictPrefilterOutcome::FastPath;
-    }
-    if select_anchor_mode_whole_dictionary_viable(sample, &prefilter, total_raw_estimate) {
-        WholeDictPrefilterOutcome::Compete(prefilter)
-    } else {
-        WholeDictPrefilterOutcome::Skip
-    }
-}
-
-fn build_anchor_candidates<'a>(
-    sample: &AnchorSample<'a>,
-    config: &CodecConfig,
-    whole_dictionary: Option<WholeDictionaryPrefilter>,
-    mine_slice: &[&'a [u8]],
-) -> AnchorCandidates<'a> {
-    let allow_prefix = config.allow_prefix_framing();
-    AnchorCandidates {
-        whole_dictionary,
-        stride8: allow_prefix && select_anchor_mode_stride8_viable(sample),
-        prefix_dictionary: allow_prefix
-            .then(|| mine_frequent_prefixes(mine_slice, sample.valid_count(), sample.row_count()))
-            .flatten(),
-    }
-}
-
-/// Keep WholeDictionary in the MDL tournament whenever deduplication OR front-coding could beat
-/// Direct/Symbol (including high-NULL columns where WholeDictionary avoids dual `PackedU32`
-/// arrays).
-fn select_anchor_mode_whole_dictionary_viable(
-    sample: &AnchorSample<'_>,
-    prefilter: &WholeDictionaryPrefilter,
-    total_raw_estimate: usize,
-) -> bool {
-    let row_count = sample.row_count();
-    let distinct_estimate = u64_to_usize(prefilter.distinct_estimate);
-    if u64_to_usize(prefilter.unique_bytes_estimate) > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX {
-        return false;
-    }
-    // Deduplication needs repeats, both in the sample and in the extrapolated block.
-    if sample.unique_rows.len() >= sample.sampled_slots as usize {
-        return false;
-    }
-    if distinct_estimate >= row_count {
-        return false;
-    }
-    // Then the dictionary must shrink the raw bytes to <= 65%, or each distinct value must
-    // cover two rows on average.
-    let dictionary_compact = u64_to_usize(prefilter.whole_dictionary_ram) * 100
-        <= total_raw_estimate * WHOLE_DICT_VIABLE_RAW_PERCENT_MAX;
-    dictionary_compact || distinct_estimate * 2 <= row_count
-}
-
-/// `Stride8Prefix` is viable when the sample's shared 8-row prefixes outweigh their prefix-length
-/// and anchor-offset metadata.
-fn select_anchor_mode_stride8_viable(sample: &AnchorSample<'_>) -> bool {
-    let stride8_prefix_len_max = u32::from(sample.stride8_prefix_len_max);
-    let stride8_sample_meta = wire_cost::estimate_indexed_packed_u32_range(
-        sample.sampled_slots as usize,
-        0..=stride8_prefix_len_max,
-    ) + sample.stride8_groups as usize * 4;
-    sample.stride8_non_anchor_lcp as usize > stride8_sample_meta
-}
-
-/// The anchor modes that passed [`select_anchor_mode`]'s pre-filters.
-struct AnchorCandidates<'a> {
-    /// `WholeDictionary` estimates, when it is viable.
-    whole_dictionary: Option<WholeDictionaryPrefilter>,
-    stride8: bool,
-    /// Mined `PrefixDictionary` prefixes, when there are any worth framing.
-    prefix_dictionary: Option<Vec<&'a [u8]>>,
-}
-
-impl AnchorCandidates<'_> {
-    const fn any(&self) -> bool {
-        self.whole_dictionary.is_some() || self.stride8 || self.prefix_dictionary.is_some()
-    }
-}
-
-/// Build the MDL probe context over `eval` and run the candidate tournament. A sample that covers
-/// the whole non-null block probes with the block's own config, so the `Direct` symbol table it
-/// trains can be reused by the encoder.
-fn select_anchor_mode_evaluate<'a>(
-    sample: &AnchorSample<'a>,
-    config: &CodecConfig,
-    eval: EvalWindow<'_>,
-    use_holdout: bool,
-    candidates: AnchorCandidates<'a>,
-    scratch: &mut EncodeScratch,
-) -> AnchorChoice<'a> {
-    let row_count = sample.row_count();
-    let small_block = sample.estimated_total_raw_bytes() < SMALL_BLOCK_BYTES_MAX;
-    assert!(
-        !eval.valid.is_empty(),
-        "the eval rows are the non-empty sample, or odd chunks of a >= 128-row holdout split"
-    );
-    let eval_scale = (sample.valid_count() as f64) / (eval.valid.len() as f64);
-    let full_block_eval =
-        !small_block && !use_holdout && !sample.has_nulls() && eval.valid.len() == row_count;
-    let policy = if small_block {
-        ProbePolicy::SmallBlockSkipSymbol
-    } else if full_block_eval {
-        ProbePolicy::FullBlockMaterialize
-    } else {
-        ProbePolicy::TournamentProbe
-    };
-    let probe_config = if full_block_eval {
-        *config
-    } else {
-        config.with_probe_limits(TOURNAMENT_PROBE_SYMBOLS_MAX, TOURNAMENT_PROBE_ROUNDS_MAX)
-    };
-    let row_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
-        &sample.slot_lens,
-        row_count,
-        sample.has_nulls(),
-        sample.active_group_count(),
-    );
-    let context = MdlProbeContext {
-        sample,
-        slot_accounting: ActiveSlotAccounting::WindowSlots(narrow(eval.slots.len())),
-        row_count: narrow(row_count),
-        eval_scale,
-        row_lens_wire: row_lens_wire as u64,
-        policy,
-        config: &probe_config,
-    };
-    // Holdout split is strictly for `PrefixDictionary`; `Direct` always reuses the full
-    // `sample.radix` (avoiding redundant re-sampling and small-sample bigram bias).
-    select_anchor_mode_tournament(&context, eval, candidates, Some(&sample.radix), scratch)
-}
-
-/// The smallest estimated wire size among `Direct` and the viable `candidates`. Prefix modes
-/// must also clear [`CodecConfig::indirection_margin_percent`] over `Direct`.
-fn select_anchor_mode_tournament<'a>(
-    context: &MdlProbeContext<'_>,
-    eval: EvalWindow<'_>,
-    candidates: AnchorCandidates<'a>,
-    direct_sample: Option<&RadixSample<'_>>,
-    scratch: &mut EncodeScratch,
-) -> AnchorChoice<'a> {
-    let direct_estimate = estimate_framed_residuals_wire(
-        eval.valid,
-        &[],
-        direct_sample,
-        None,
-        AnchorMode::Direct,
-        context,
-        scratch,
-    );
-    let direct_wire = u64_to_usize(context.row_lens_wire) + u64_to_usize(direct_estimate.wire_len);
-    let direct_is_high_entropy_radix = direct_estimate.is_high_entropy_radix();
-    let direct_trained = context
-        .policy
-        .materialize_symbol()
-        .then(|| direct_estimate.into_trained_symbol())
-        .flatten();
-
-    let mut best_framed = FramedChoice::Direct(direct_trained);
-    let mut best_wire = direct_wire as u64;
-    let prefix_percent_max = if context.policy.skip_symbol() {
-        SMALL_BLOCK_PREFIX_FRAME_WIRE_PERCENT_MAX
-    } else {
-        100 - context.config.indirection_margin_percent()
-    };
-    let prefix_ceiling = (direct_wire * prefix_percent_max) / 100;
-
-    let whole_dictionary_wire = candidates.whole_dictionary.map(|prefilter| {
-        estimate_whole_dictionary_wire(
-            context,
-            &prefilter,
-            direct_wire,
-            direct_is_high_entropy_radix,
-            scratch,
-        )
-    });
-
-    if candidates.stride8 {
-        let (wire, _, trained) = estimate_stride8_wire(context, eval, scratch);
-        if wire <= prefix_ceiling && (wire as u64) < best_wire {
-            best_wire = wire as u64;
-            best_framed = FramedChoice::Stride8Prefix(trained);
-        }
-    }
-
-    if let Some(prefixes) = candidates.prefix_dictionary {
-        let (wire, _, trained) =
-            estimate_prefix_dictionary_wire(context, eval.valid, &prefixes, scratch);
-        if wire <= prefix_ceiling && (wire as u64) < best_wire {
-            best_wire = wire as u64;
-            best_framed = FramedChoice::PrefixDictionary {
-                prefixes,
-                trained_symbol: trained,
-            };
-        }
-    }
-
-    if let Some(wd_wire) = whole_dictionary_wire
-        && wd_wire < direct_wire
-        && (wd_wire as u64) <= best_wire
-    {
-        return AnchorChoice::WholeDictionary {
-            fallback: Some(best_framed),
-        };
-    }
-
-    AnchorChoice::Framed(best_framed)
-}
-
-/// Cap non-holdout evaluation slots at [`HOLDOUT_EVAL_BYTES_MAX`] while keeping whole
-/// `STRIDE8_ROWS`-slot groups (with NULL alignment preserved) and at least one valid row.
-fn cap_eval_slots<'a, 'b>(slots: &'b [SampleSlot<'a>]) -> (&'b [SampleSlot<'a>], Vec<&'a [u8]>) {
-    let mut bytes = 0usize;
-    let mut kept = 0usize;
-    let mut valid_rows = Vec::new();
-    for group in slots.chunks(STRIDE8_ROWS) {
-        if kept >= STRIDE8_ROWS && !valid_rows.is_empty() && bytes >= HOLDOUT_EVAL_BYTES_MAX {
-            break;
-        }
-        for &(valid, row) in group {
-            if valid {
-                bytes += row.len();
-                valid_rows.push(row);
-            }
-        }
-        kept += group.len();
-    }
-    (&slots[..kept], valid_rows)
-}
-
-/// Holdout split of NULL-aligned `CHUNK_ROWS`-row chunks: even chunks mine prefixes, odd chunks
-/// score them while preserving 8-row `Stride8` alignment with NULLs intact.
-struct HoldoutSplit<'a> {
-    mine_rows: Vec<&'a [u8]>,
-    eval_slots: Vec<SampleSlot<'a>>,
-    eval_valid: Vec<&'a [u8]>,
-}
-
-/// Split the NULL-aligned sample slots into `CHUNK_ROWS`-row chunks: even chunks mine prefixes
-/// (valid rows only), and odd chunks score them (preserving 8-row `Stride8` group alignment and
-/// NULL slots), capped to [`HOLDOUT_EVAL_CHUNKS_MAX`] / [`HOLDOUT_EVAL_BYTES_MAX`].
-fn split_holdout_chunks<'a>(slots: &[SampleSlot<'a>]) -> HoldoutSplit<'a> {
-    let total_chunks = slots.len().div_ceil(CHUNK_ROWS);
-    let odd_chunks = total_chunks / 2;
-    let odd_stride = (odd_chunks / HOLDOUT_EVAL_CHUNKS_MAX).max(1);
-    let mut mine_rows = Vec::with_capacity(slots.len() / 2);
-    let eval_cap = 6 * HOLDOUT_EVAL_CHUNK_ROWS;
-    let mut eval_slots = Vec::with_capacity(eval_cap);
-    let mut eval_valid = Vec::with_capacity(eval_cap);
-    let mut eval_bytes = 0usize;
-    let mut eval_chunks_taken = 0usize;
-    for (chunk_index, chunk) in slots.chunks(CHUNK_ROWS).enumerate() {
-        if chunk_index % 2 == 0 {
-            for &(valid, row) in chunk {
-                if valid {
-                    mine_rows.push(row);
-                }
-            }
-        } else {
-            let odd_index = chunk_index / 2;
-            if odd_index % odd_stride != 0 || eval_chunks_taken >= HOLDOUT_EVAL_CHUNKS_MAX {
-                continue;
-            }
-            if eval_chunks_taken > 0 && eval_bytes >= HOLDOUT_EVAL_BYTES_MAX {
-                continue;
-            }
-            let take = if eval_bytes >= HOLDOUT_EVAL_BYTES_SOFT_MAX {
-                HOLDOUT_EVAL_CHUNK_ROWS_LATE.min(chunk.len())
-            } else {
-                HOLDOUT_EVAL_CHUNK_ROWS.min(chunk.len())
-            };
-            let mut added_in_chunk = 0usize;
-            for group in chunk[..take].chunks(STRIDE8_ROWS) {
-                if added_in_chunk >= STRIDE8_ROWS && eval_bytes >= HOLDOUT_EVAL_BYTES_MAX {
-                    break;
-                }
-                for &(valid, row) in group {
-                    eval_slots.push((valid, row));
-                    if valid {
-                        eval_bytes += row.len();
-                        eval_valid.push(row);
-                    }
-                }
-                added_in_chunk += group.len();
-            }
-            eval_chunks_taken += 1;
-        }
-    }
-    HoldoutSplit {
-        mine_rows,
-        eval_slots,
-        eval_valid,
-    }
-}
-
-/// Symbol dictionary state carried out of [`estimate_framed_residuals_wire`] for anchor-payload
-/// estimation and optional `FullBlockMaterialize` reuse.
-enum ResidualSymbol {
-    /// Residuals short-circuited on a high-entropy radix mode before symbol training.
-    ShortCircuitedHighEntropy,
-    /// Symbol training was not run (`Empty` residuals or `SmallBlockSkipSymbol`), or the trained
-    /// table had no multi-byte phrases.
-    NotTrained,
-    /// Materialized `FullBlockMaterialize` trained table.
-    Trained(TrainedSymbol),
-    /// Scratch-resident MDL probe result (no `SymbolTable` / `SymbolEncoder` allocated).
-    Probed {
-        table_wire_len: u32,
-        anchor_payload_bytes: u64,
-    },
-}
-
-/// Residual sample MDL estimate returned by [`estimate_framed_residuals_wire`].
-pub(super) struct ResidualEstimate {
-    /// Estimated full-block residual wire bytes (block wire sizes can exceed 4 GiB).
-    pub(super) wire_len: u64,
-    /// Winning Stage 2 residual mode for this estimate.
-    pub(super) mode: ResidualMode,
-    symbol: ResidualSymbol,
-}
-
-impl ResidualEstimate {
-    const fn without_symbol(wire_len: u64, mode: ResidualMode) -> Self {
-        Self {
-            wire_len,
-            mode,
-            symbol: ResidualSymbol::NotTrained,
-        }
-    }
-
-    const fn high_entropy_radix(wire_len: u64, mode: ResidualMode) -> Self {
-        Self {
-            wire_len,
-            mode,
-            symbol: ResidualSymbol::ShortCircuitedHighEntropy,
-        }
-    }
-
-    const fn pays_symbol_table(&self) -> bool {
-        matches!(self.mode, ResidualMode::Symbol)
-    }
-
-    const fn is_high_entropy_radix(&self) -> bool {
-        matches!(self.symbol, ResidualSymbol::ShortCircuitedHighEntropy)
-    }
-
-    fn into_trained_symbol(self) -> Option<TrainedSymbol> {
-        match self.symbol {
-            ResidualSymbol::Trained(trained) => Some(trained),
-            ResidualSymbol::ShortCircuitedHighEntropy
-            | ResidualSymbol::NotTrained
-            | ResidualSymbol::Probed { .. } => None,
-        }
-    }
-}
-
-/// Estimate best radix candidate wire size (`SkeletonNibble16` / `Nibble16` / `Radix64`),
-/// returning `Some` immediately on high-entropy short-circuit or updating `best_wire` /
-/// `best_mode` in place for low-entropy deferred candidates.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal radix probe updating running best wire size and mode"
-)]
-pub(super) fn estimate_framed_radix_best(
-    residual_rows: &[&[u8]],
-    radix_sample: &RadixSample<'_>,
-    radix4_entropy_fallback: Option<&RadixSample<'_>>,
-    total_sample_bytes: usize,
-    row_count: usize,
-    scale: f64,
-    best_wire: &mut usize,
-    best_mode: &mut ResidualMode,
-) -> Option<(u64, ResidualMode)> {
-    if let Some((wire_estimate, mode, high_entropy)) = estimate_framed_residuals_wire_radix4(
-        residual_rows,
-        radix_sample,
-        radix4_entropy_fallback,
-        total_sample_bytes,
-        row_count,
-        scale,
-    ) && wire_estimate < *best_wire
-    {
-        if high_entropy {
-            return Some((wire_estimate as u64, mode));
-        }
-        *best_wire = wire_estimate;
-        *best_mode = mode;
-    }
-
-    if let Some(Radix64Estimate {
-        wire_len,
-        high_entropy,
-    }) = estimate_framed_residuals_wire_radix64(
-        residual_rows,
-        radix_sample,
-        total_sample_bytes,
-        row_count,
-        scale,
-    ) && u64_to_usize(wire_len) < *best_wire
-    {
-        if high_entropy {
-            return Some((wire_len, ResidualMode::Radix64));
-        }
-        *best_wire = u64_to_usize(wire_len);
-        *best_mode = ResidualMode::Radix64;
-    }
-    None
-}
-
-/// Estimate full-block residual wire bytes from a sample across `Radix4`, `Radix64`, `Symbol`,
-/// and `Raw`, matching the serialized wire layout byte-for-byte.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal MDL residual wire estimator across radix, symbol, and raw modes"
-)]
-pub(super) fn estimate_framed_residuals_wire(
-    residual_rows: &[&[u8]],
-    extra_anchors: &[&[u8]],
-    precomputed_sample: Option<&RadixSample<'_>>,
-    radix4_entropy_fallback: Option<&RadixSample<'_>>,
-    anchor_mode: AnchorMode,
-    context: &MdlProbeContext<'_>,
-    scratch: &mut EncodeScratch,
-) -> ResidualEstimate {
-    let scale = context.eval_scale;
-    let total_sample_bytes: usize = residual_rows.iter().map(|row| row.len()).sum();
-    if total_sample_bytes == 0 {
-        return ResidualEstimate::without_symbol(0, ResidualMode::Empty);
-    }
-
-    let owned_sample;
-    let radix_sample = match precomputed_sample {
-        Some(sample) => sample,
-        None => {
-            owned_sample = RadixSample::from_source(&residual_rows);
-            &owned_sample
-        }
-    };
-
-    // 1. Raw baseline (exact `[7] RESIDUALS`: includes `4 * G` offsets for PrefixDictionary).
-    let mut best_wire = wire_cost::raw_residual_wire_len(
-        anchor_mode,
-        context.row_count as usize,
-        scale_bytes(total_sample_bytes, scale),
-    );
-    let mut best_mode = ResidualMode::Raw;
-
-    // 2 & 3. Radix4 (`SkeletonNibble16` / `Nibble16`) and Radix64 (`Alphabet64`).
-    if context.config.allow_radix()
-        && let Some((fast_radix_wire, fast_radix_mode)) = estimate_framed_radix_best(
-            residual_rows,
-            radix_sample,
-            radix4_entropy_fallback,
-            total_sample_bytes,
-            context.row_count as usize,
-            scale,
-            &mut best_wire,
-            &mut best_mode,
-        )
-    {
-        return ResidualEstimate::high_entropy_radix(fast_radix_wire, fast_radix_mode);
-    }
-
-    // 4. Symbol (`U8` / `U12` zero-escape dictionary + compact token offsets + payload), scaled to
-    //    the estimated full-block residual volume so U8/U12 dictionary overhead amortizes fairly.
-    if context.policy.skip_symbol() {
-        return ResidualEstimate::without_symbol(best_wire as u64, best_mode);
-    }
-    let (symbol_wire, symbol) = estimate_framed_residuals_wire_symbol_stage(
-        residual_rows,
-        extra_anchors,
-        total_sample_bytes,
-        anchor_mode,
-        context,
-        scratch,
-    );
-    if let Some(symbol_estimate) = symbol_wire
-        && symbol_estimate < best_wire
-    {
-        best_wire = symbol_estimate;
-        best_mode = ResidualMode::Symbol;
-    }
-
-    ResidualEstimate {
-        wire_len: best_wire as u64,
-        mode: best_mode,
-        symbol,
-    }
-}
-
-/// Evaluate the `Symbol` residual candidate via a materialized `FullBlockMaterialize` table, or a
-/// scratch-resident probe under tournament / block-estimate policies.
-fn estimate_framed_residuals_wire_symbol_stage(
-    residual_rows: &[&[u8]],
-    extra_anchors: &[&[u8]],
-    total_sample_bytes: usize,
-    anchor_mode: AnchorMode,
-    context: &MdlProbeContext<'_>,
-    scratch: &mut EncodeScratch,
-) -> (Option<usize>, ResidualSymbol) {
-    let target_residual_bytes = scale_bytes(total_sample_bytes, context.eval_scale);
-    if context.policy.materialize_symbol() {
-        let trained = select_symbol_table_scaled(
-            &residual_rows,
-            &extra_anchors,
-            target_residual_bytes,
-            context.config,
-            scratch,
-        );
-        let wire = estimate_framed_residuals_wire_symbol(
-            residual_rows,
-            &trained,
-            context.sample,
-            context.eval_scale,
-            scratch,
-        );
-        return (wire, ResidualSymbol::Trained(trained));
-    }
-    let out_of_sample =
-        context.policy.out_of_sample() && target_residual_bytes > total_sample_bytes;
-    let active_slot_counts = context.slot_accounting.resolve(residual_rows);
-    let Some(SymbolProbeResult {
-        table_wire_len,
-        has_multi_byte_phrases,
-        residual_payload_bytes,
-        residual_token_offsets,
-        anchor_payload_bytes,
-    }) = SymbolTable::probe_wire_sizes(
-        &residual_rows,
-        extra_anchors,
-        target_residual_bytes,
-        context.config,
-        SymbolProbeKind::ResidualsAndExtra {
-            out_of_sample,
-            anchors_subsampled: matches!(anchor_mode, AnchorMode::Stride8Prefix),
-            active_slot_counts,
-        },
-        scratch,
-    )
-    else {
-        return (None, ResidualSymbol::NotTrained);
-    };
-    if !has_multi_byte_phrases {
-        return (None, ResidualSymbol::NotTrained);
-    }
-    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
-        &residual_token_offsets,
-        context.row_count as usize,
-        context.sample.has_nulls(),
-        context.sample.active_group_count(),
-    );
-    let wire = wire_cost::symbol_residual_total_wire_len(
-        table_wire_len as usize,
-        scale_bytes(u64_to_usize(residual_payload_bytes), context.eval_scale),
-        offsets_wire,
-    );
-    (
-        Some(wire),
-        ResidualSymbol::Probed {
-            table_wire_len,
-            anchor_payload_bytes,
-        },
-    )
-}
-
-fn estimate_framed_residuals_wire_radix4(
-    residual_rows: &[&[u8]],
-    radix_sample: &RadixSample<'_>,
-    radix4_entropy_fallback: Option<&RadixSample<'_>>,
-    total_sample_bytes: usize,
-    row_count: usize,
-    scale: f64,
-) -> Option<(usize, ResidualMode, bool)> {
-    let (
-        RadixWireCount {
-            mode,
-            meta_bytes,
-            payload_bytes,
-            exception_wire_bytes,
-        },
-        high_entropy,
-    ) = count_radix4_wire(
-        &residual_rows,
-        radix_sample,
-        radix4_entropy_fallback,
-        total_sample_bytes,
-    )?;
-    Some((
-        wire_cost::radix_residual_wire_len(
-            row_count,
-            meta_bytes as usize,
-            scale_bytes(u64_to_usize(payload_bytes), scale),
-            scale_bytes(u64_to_usize(exception_wire_bytes), scale),
-        ),
-        mode,
-        high_entropy,
-    ))
-}
-
-struct Radix64Estimate {
-    wire_len: u64,
-    high_entropy: bool,
-}
-
-fn estimate_framed_residuals_wire_radix64(
-    residual_rows: &[&[u8]],
-    radix_sample: &RadixSample<'_>,
-    total_sample_bytes: usize,
-    row_count: usize,
-    scale: f64,
-) -> Option<Radix64Estimate> {
-    let candidate = discover_radix64_sample(radix_sample)?;
-    let high_entropy = candidate.high_entropy;
-    let RadixWireCount {
-        meta_bytes,
-        payload_bytes,
-        exception_wire_bytes,
-        ..
-    } = count_radix64_wire(
-        &residual_rows,
-        total_sample_bytes,
-        total_sample_bytes,
-        candidate,
-    )?;
-    Some(Radix64Estimate {
-        wire_len: wire_cost::radix_residual_wire_len(
-            row_count,
-            meta_bytes as usize,
-            scale_bytes(u64_to_usize(payload_bytes), scale),
-            scale_bytes(u64_to_usize(exception_wire_bytes), scale),
-        ) as u64,
-        high_entropy,
-    })
-}
-
-/// Full-block wire estimate of `residual_rows` encoded with `trained`'s symbol table, or `None`
-/// when the table has no multi-byte phrases.
-pub(super) fn estimate_framed_residuals_wire_symbol(
-    residual_rows: &[&[u8]],
-    trained: &TrainedSymbol,
-    sample: &AnchorSample<'_>,
-    eval_scale: f64,
-    scratch: &mut EncodeScratch,
-) -> Option<usize> {
-    let (symbol_table, encoder) = trained;
-    if encoder.is_empty() || !symbol_table.has_multi_byte_phrases() {
-        return None;
-    }
-    let mut token_offsets = Vec::with_capacity(residual_rows.len() + 1);
-    encoder.count_rows_uniform(&residual_rows, scratch.short2_mut(), &mut token_offsets);
-    let sample_payload = symbol_table.payload_byte_len(token_offsets[residual_rows.len()] as usize);
-    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
-        &token_offsets,
         sample.row_count(),
-        sample.has_nulls(),
-        sample.active_group_count(),
-    );
-    Some(wire_cost::symbol_residual_total_wire_len(
-        symbol_table.wire_len(),
-        scale_bytes(sample_payload, eval_scale),
-        offsets_wire,
-    ))
-}
-
-/// Estimate symbol-compressed wire bytes of an anchor payload (including any `SymbolTable`
-/// overhead not already paid by the residual stream), scaled by `anchor_scale`.
-///
-/// Returns `None` when symbol compression is skipped or not viable (e.g. `SmallBlockSkipSymbol`,
-/// `raw_full < COMPACT_ANCHOR_MIN_BYTES`, single-byte-only dictionary, or uncovered byte), so
-/// callers never wrap raw bytes in `SymbolFlat` / `FrontCodedSymbol16` headers.
-fn estimate_anchor_payload_wire(
-    anchor_slices: &[&[u8]],
-    raw_sample_bytes: usize,
-    anchor_scale: f64,
-    residual_estimate: &ResidualEstimate,
-    context: &MdlProbeContext<'_>,
-    scratch: &mut EncodeScratch,
-) -> Option<usize> {
-    if raw_sample_bytes == 0 || context.policy.skip_symbol() {
-        return None;
-    }
-    let raw_full = scale_bytes(raw_sample_bytes, anchor_scale);
-
-    let (trained, symbol_table_extra) = match &residual_estimate.symbol {
-        ResidualSymbol::Probed {
-            table_wire_len,
-            anchor_payload_bytes,
-        } => {
-            let extra = if residual_estimate.pays_symbol_table() {
-                0
-            } else {
-                *table_wire_len as usize
-            };
-            return Some(extra + scale_bytes(u64_to_usize(*anchor_payload_bytes), anchor_scale));
-        }
-        ResidualSymbol::Trained(existing) => {
-            let extra = if residual_estimate.pays_symbol_table() {
-                0
-            } else {
-                existing.0.wire_len()
-            };
-            (existing, extra)
-        }
-        ResidualSymbol::ShortCircuitedHighEntropy | ResidualSymbol::NotTrained => {
-            return estimate_anchor_payload_wire_standalone(
-                anchor_slices,
-                anchor_scale,
-                raw_full,
-                context.policy.out_of_sample(),
-                context.config,
-                scratch,
-            );
-        }
-    };
-
-    encode_anchor_sample_with_choice(
-        anchor_slices,
-        anchor_scale,
-        trained,
-        symbol_table_extra,
-        scratch,
-    )
-}
-
-/// Standalone anchor-payload symbol wire estimate (used by `WholeDictionary` and radix-residual
-/// framed modes where no residual symbol table exists). Returns `None` when no multi-byte symbol
-/// table is viable.
-pub(super) fn estimate_anchor_payload_wire_standalone(
-    anchor_slices: &[&[u8]],
-    anchor_scale: f64,
-    raw_full: usize,
-    out_of_sample: bool,
-    config: &CodecConfig,
-    scratch: &mut EncodeScratch,
-) -> Option<usize> {
-    if raw_full < COMPACT_ANCHOR_MIN_BYTES {
-        return None;
-    }
-    let SymbolProbeResult {
-        table_wire_len,
-        has_multi_byte_phrases,
-        anchor_payload_bytes,
-        ..
-    } = SymbolTable::probe_wire_sizes(
-        &anchor_slices,
-        &[],
-        raw_full,
+        sample.estimated_total_raw_bytes(),
         config,
-        SymbolProbeKind::AnchorsOnly {
-            out_of_sample: out_of_sample && anchor_scale > 1.0,
-        },
-        scratch,
-    )?;
-    if !has_multi_byte_phrases {
-        return None;
-    }
-    Some(table_wire_len as usize + scale_bytes(u64_to_usize(anchor_payload_bytes), anchor_scale))
-}
-
-fn encode_anchor_sample_with_choice(
-    anchor_slices: &[&[u8]],
-    anchor_scale: f64,
-    trained: &TrainedSymbol,
-    symbol_table_extra: usize,
-    scratch: &mut EncodeScratch,
-) -> Option<usize> {
-    let (symbol_table, encoder) = trained;
-    if encoder.is_empty() || !symbol_table.has_multi_byte_phrases() {
-        return None;
-    }
-    let mut token_count = 0usize;
-    for &anchor in anchor_slices {
-        if !encoder.covers_all_bytes(anchor) {
-            return None;
-        }
-        if !anchor.is_empty() {
-            token_count += encoder.count_slice_tokens(anchor, scratch.short2_mut());
-        }
-    }
-    let compressed_len = symbol_table.payload_byte_len(token_count);
-    Some(symbol_table_extra + scale_bytes(compressed_len, anchor_scale))
-}
-
-/// Extrapolated `WholeDictionary` size estimates for the encode-time pre-filters.
-#[derive(Clone, Copy)]
-pub(super) struct WholeDictionaryPrefilter {
-    /// Distinct values, counting the empty anchor NULL rows map to.
-    pub(super) distinct_estimate: u64,
-    pub(super) unique_bytes_estimate: u64,
-    pub(super) mini_ids_wire: u64,
-    /// Decoded dictionary bytes plus mini-block id wire bytes.
-    pub(super) whole_dictionary_ram: u64,
-}
-
-pub(super) fn estimate_whole_dictionary_prefilter(
-    sample: &AnchorSample<'_>,
-) -> WholeDictionaryPrefilter {
-    let row_count = sample.row_count();
-    let (distinct_raw_estimate, unique_bytes_estimate) =
-        extrapolate_whole_dictionary_cardinality(sample);
-    let distinct_estimate = distinct_raw_estimate + usize::from(sample.has_nulls());
-    // When bitmap-guided on sparse-NULL blocks, every inactive all-NULL 64-row group is a
-    // constant group (`0` packed payload bytes in `MiniBlockIds`).
-    let total_groups = row_count.div_ceil(CHUNK_ROWS);
-    let active_groups = sample.active_group_count();
-    let inactive_groups = total_groups - active_groups;
-    let sampled_const_frac = (sample.constant_chunks as f64) / (sample.chunk_count.max(1) as f64);
-    let constant_fraction = if total_groups == 0 {
-        1.0
-    } else {
-        ((inactive_groups as f64) + (active_groups as f64) * sampled_const_frac)
-            / (total_groups as f64)
-    };
-    let bit_width = if distinct_estimate <= 1 {
-        0usize
-    } else {
-        (distinct_estimate - 1).ilog2() as usize + 1
-    };
-    let mini_ids_wire = wire_cost::estimate_mini_block_ids_wire(
-        row_count,
-        bit_width,
-        constant_fraction,
-        &sample.chunk_exception_rates,
-    );
-    WholeDictionaryPrefilter {
-        distinct_estimate: narrow(distinct_estimate),
-        unique_bytes_estimate: narrow(unique_bytes_estimate),
-        mini_ids_wire: narrow(mini_ids_wire),
-        whole_dictionary_ram: narrow(unique_bytes_estimate + mini_ids_wire),
-    }
-}
-
-pub(super) fn estimate_whole_dictionary_wire(
-    context: &MdlProbeContext<'_>,
-    prefilter: &WholeDictionaryPrefilter,
-    direct_wire: usize,
-    direct_is_high_entropy_radix: bool,
-    scratch: &mut EncodeScratch,
-) -> usize {
-    let distinct_estimate = u64_to_usize(prefilter.distinct_estimate);
-    let unique_bytes_estimate = u64_to_usize(prefilter.unique_bytes_estimate);
-    let mini_ids_wire = u64_to_usize(prefilter.mini_ids_wire);
-    if mini_ids_wire >= direct_wire {
-        return usize::MAX;
-    }
-
-    let flat_wire = wire_cost::flat_anchors_wire_len(distinct_estimate, unique_bytes_estimate);
-    if unique_bytes_estimate < COMPACT_ANCHOR_MIN_BYTES
-        || distinct_estimate < COMPACT_WHOLE_DICT_MIN_ENTRIES
-    {
-        return flat_wire + mini_ids_wire;
-    }
-
-    // Sort the unique sample (`<= 512` refs) to conservatively estimate front-coding LCP savings
-    // (sample LCP is a lower bound on full-dictionary LCP since denser dictionaries share longer
-    // adjacent prefixes).
-    let mut sorted_unique = context.sample.unique_rows.clone();
-    sorted_unique.sort_unstable();
-    let sample_distinct = sorted_unique.len();
-    assert!(
-        distinct_estimate >= sample_distinct,
-        "the cardinality estimate is clamped to at least the observed distinct count"
-    );
-    let sample_lcps: Vec<u32> = sorted_unique
-        .windows(2)
-        .map(|pair| narrow(lcp_len(pair[0], pair[1])))
-        .collect();
-    let sample_total_lcp: usize = sample_lcps.iter().map(|&lcp| lcp as usize).sum();
-    // Each non-leader delta in FrontCoded16 pays ~2 varint bytes (shared_prefix + suffix_len).
-    let sample_fc_varint_overhead = sample_distinct * 2;
-    let use_front_coding = sample_distinct >= 2
-        && sample_total_lcp > sample_fc_varint_overhead * FRONT_CODING_SAVING_RATIO_MIN;
-
-    // When `Direct` already short-circuited on high-entropy Radix, rows do not front-code, and
-    // valid values have negligible deduplication (`>= 95%` distinct), `Symbol` cannot beat
-    // `Direct`'s high-entropy Radix on un-deduplicated rows—skip symbol probing.
-    if !use_front_coding
-        && direct_is_high_entropy_radix
-        && context.sample.unique_rows.len() * 100
-            >= (context.sample.sampled_valid_count as usize)
-                * WHOLE_DICT_SKIP_HIGH_ENTROPY_UNIQUE_PERCENT_MIN
-    {
-        return flat_wire + mini_ids_wire;
-    }
-
-    let best_anchor_wire = estimate_whole_dictionary_compact_anchor_wire(
-        context,
-        &sorted_unique,
-        use_front_coding.then_some((sample_lcps.as_slice(), sample_total_lcp)),
-        distinct_estimate,
-        unique_bytes_estimate,
-        flat_wire,
-        scratch,
-    );
-    best_anchor_wire + mini_ids_wire
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper pricing FrontCoded16/SymbolFlat/FrontCodedSymbol16 anchor compaction"
-)]
-fn estimate_whole_dictionary_compact_anchor_wire(
-    context: &MdlProbeContext<'_>,
-    sorted_unique: &[&[u8]],
-    front_coding: Option<(&[u32], usize)>,
-    distinct_estimate: usize,
-    unique_bytes_estimate: usize,
-    flat_wire: usize,
-    scratch: &mut EncodeScratch,
-) -> usize {
-    let empty_residual = ResidualEstimate::without_symbol(0, ResidualMode::Empty);
-    let (probe_rows, probe_bytes) =
-        estimate_whole_dictionary_wire_probe(sorted_unique, front_coding.map(|(lcps, _)| lcps));
-    let target_payload_bytes = match front_coding {
-        Some((_, sample_total_lcp)) => {
-            estimate_whole_dictionary_wire_suffix_bytes(
-                context.sample,
-                sample_total_lcp,
-                unique_bytes_estimate,
-            ) + distinct_estimate * 2
-        }
-        None => unique_bytes_estimate,
-    };
-
-    let payload_scale = if probe_bytes > 0 {
-        (target_payload_bytes as f64) / (probe_bytes as f64)
-    } else {
-        1.0
-    };
-    let anchor_payload_wire = estimate_anchor_payload_wire(
-        &probe_rows,
-        probe_bytes,
-        payload_scale,
-        &empty_residual,
-        context,
-        scratch,
-    );
-    let compact_max_pct = 100 - context.config.anchor_compact_margin_percent();
-    let sym_over_fc_max_pct = 100 - context.config.anchor_symbol_over_fc_margin_percent();
-
-    if front_coding.is_some() {
-        let fc = wire_cost::front_coded16_anchors_wire_len(distinct_estimate, target_payload_bytes);
-        let fc_qualifies = fc * 100 <= flat_wire * compact_max_pct;
-        let baseline = if fc_qualifies { fc } else { flat_wire };
-        let sym_limit_x100 = if fc_qualifies {
-            fc * sym_over_fc_max_pct
-        } else {
-            flat_wire * compact_max_pct
-        };
-        if context.config.allow_front_coded_symbol16()
-            && let Some(payload_wire) = anchor_payload_wire
-        {
-            let fc_sym =
-                wire_cost::front_coded_symbol16_anchors_wire_len(distinct_estimate, payload_wire);
-            if fc_sym * 100 <= sym_limit_x100 {
-                return fc_sym;
-            }
-        }
-        baseline
-    } else if let Some(payload_wire) = anchor_payload_wire {
-        let sample_anchor_lens: Vec<u32> = sorted_unique
-            .iter()
-            .map(|anchor| narrow(anchor.len()))
-            .collect();
-        let tok_counts_est = wire_cost::estimate_indexed_packed_u32_slice_scaled(
-            &sample_anchor_lens,
-            distinct_estimate,
-        );
-        let sym_flat = wire_cost::symbol_flat_anchors_wire_len(tok_counts_est, payload_wire);
-        if sym_flat * 100 <= flat_wire * compact_max_pct {
-            sym_flat
-        } else {
-            flat_wire
-        }
-    } else {
-        flat_wire
-    }
-}
-
-/// Probe rows for the anchor payload estimate: up to [`WHOLE_DICT_PROBE_ROWS_MAX`] evenly strided
-/// rows of `sorted_unique` (stopping at [`WHOLE_DICT_PROBE_BYTES_MAX`]), with their byte total.
-fn estimate_whole_dictionary_wire_probe<'a>(
-    sorted_unique: &[&'a [u8]],
-    sample_lcps: Option<&[u32]>,
-) -> (Vec<&'a [u8]>, usize) {
-    if let Some(lcps) = sample_lcps {
-        assert_eq!(
-            lcps.len() + 1,
-            sorted_unique.len(),
-            "one LCP per adjacent pair of sorted rows"
-        );
-    }
-    let stride = (sorted_unique.len() / WHOLE_DICT_PROBE_ROWS_MAX).max(1);
-    let mut probe_rows = Vec::with_capacity(sorted_unique.len().min(WHOLE_DICT_PROBE_ROWS_MAX));
-    let mut probe_bytes = 0usize;
-    for index in (0..sorted_unique.len()).step_by(stride) {
-        let shared = match sample_lcps {
-            Some(lcps) if index > 0 => lcps[index - 1] as usize,
-            _ => 0,
-        };
-        let row = &sorted_unique[index][shared..];
-        probe_rows.push(row);
-        probe_bytes += row.len();
-        if probe_rows.len() >= WHOLE_DICT_PROBE_ROWS_MAX
-            || probe_bytes >= WHOLE_DICT_PROBE_BYTES_MAX
-        {
-            break;
-        }
-    }
-    (probe_rows, probe_bytes)
-}
-
-/// Full-dictionary front-coded suffix bytes: `unique_bytes_estimate` scaled by the sample's
-/// suffix fraction (`1 - sample_total_lcp / unique_bytes`).
-fn estimate_whole_dictionary_wire_suffix_bytes(
-    sample: &AnchorSample<'_>,
-    sample_total_lcp: usize,
-    unique_bytes_estimate: usize,
-) -> usize {
-    assert!(
-        sample_total_lcp <= sample.unique_bytes as usize,
-        "each adjacent LCP is at most its row's length, and unique_bytes sums those lengths"
-    );
-    if sample.unique_bytes == 0 {
-        return 0;
-    }
-    let sample_suffix_bytes = sample.unique_bytes as usize - sample_total_lcp;
-    f64_to_usize(
-        (((unique_bytes_estimate as f64) * (sample_suffix_bytes as f64))
-            / (sample.unique_bytes as f64))
-            .round(),
+        whole_dictionary,
+        is_sorted_unique,
     )
 }
 
-/// Anchors, prefix lengths, and valid-only residuals extracted from aligned 8-row groups.
-pub(super) struct Stride8EvalSample<'a> {
-    pub(super) anchors: Vec<&'a [u8]>,
-    pub(super) anchor_lens: Vec<u32>,
-    pub(super) prefix_lens: Vec<u32>,
-    pub(super) residuals: Vec<&'a [u8]>,
-    pub(super) anchor_bytes: u64,
+/// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`.
+#[must_use]
+pub(in crate::block) fn plan_block(
+    sample: &AnchorSample<'_>,
+    config: &CodecConfig,
+    whole_dictionary: WholeDictionaryCandidate,
+) -> BlockPlan {
+    plan_block_scaled(
+        sample,
+        sample.row_count(),
+        sample.estimated_total_raw_bytes(),
+        config,
+        whole_dictionary,
+        false,
+    )
 }
 
-pub(super) fn build_stride8_eval_sample<'a>(
-    eval_slots: &[SampleSlot<'a>],
-    valid_capacity: usize,
-) -> Stride8EvalSample<'a> {
-    let slot_len = eval_slots.len();
-    let mut anchors: Vec<&'a [u8]> = Vec::with_capacity(slot_len.div_ceil(STRIDE8_ROWS));
-    let mut anchor_lens: Vec<u32> = Vec::with_capacity(slot_len.div_ceil(STRIDE8_ROWS));
-    let mut prefix_lens: Vec<u32> = Vec::with_capacity(slot_len);
-    let mut residuals: Vec<&'a [u8]> = Vec::with_capacity(valid_capacity);
-    let mut anchor_bytes = 0usize;
+/// Zero-BPE 3-tier planner scaled to explicit `(target_row_count, target_raw_bytes)` (reused by
+/// `estimate.rs` for scaled recursive `WholeDictionary` `dict_page` planning).
+#[must_use]
+pub(super) fn plan_block_scaled(
+    sample: &AnchorSample<'_>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    config: &CodecConfig,
+    whole_dictionary: WholeDictionaryCandidate,
+    is_sorted_unique: bool,
+) -> BlockPlan {
+    plan_block_scaled_impl(
+        sample,
+        target_row_count,
+        target_raw_bytes,
+        config,
+        whole_dictionary,
+        is_sorted_unique,
+    )
+    .0
+}
 
-    for group in eval_slots.chunks(STRIDE8_ROWS) {
-        for_each_stride8_group_row(
-            group.len(),
-            |i| group[i].0.then_some(group[i].1),
-            |anchor| {
-                anchors.push(anchor);
-                anchor_lens.push(narrow(anchor.len()));
-                anchor_bytes += anchor.len();
-            },
-            |_, row_opt, _, prefix_len| {
-                if let Some(row) = row_opt {
-                    prefix_lens.push(narrow(prefix_len));
-                    residuals.push(&row[prefix_len..]);
-                } else {
-                    prefix_lens.push(0);
-                }
-            },
+fn plan_block_scaled_impl<'a>(
+    sample: &AnchorSample<'a>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    config: &CodecConfig,
+    whole_dictionary: WholeDictionaryCandidate,
+    is_sorted_unique: bool,
+) -> (BlockPlan, Option<PrebuiltRadixPlan<'a>>) {
+    if sample.sampled_valid_count == 0 || sample.sampled_bytes == 0 || target_raw_bytes == 0 {
+        return (
+            BlockPlan::Framed(FramedPlan::Direct { skip_symbol: false }),
+            None,
         );
     }
-    Stride8EvalSample {
-        anchors,
-        anchor_lens,
-        prefix_lens,
-        residuals,
-        anchor_bytes: narrow(anchor_bytes),
-    }
-}
 
-fn estimate_stride8_wire(
-    context: &MdlProbeContext<'_>,
-    eval: EvalWindow<'_>,
-    scratch: &mut EncodeScratch,
-) -> (usize, ResidualMode, Option<TrainedSymbol>) {
-    let eval_sample = build_stride8_eval_sample(eval.slots, eval.valid.len());
-    let full_anchor_count = (context.row_count as usize).div_ceil(STRIDE8_ROWS);
-    let active_anchor_count = context
-        .sample
-        .active_group_count()
-        .saturating_mul(CHUNK_ROWS / STRIDE8_ROWS)
-        .min(full_anchor_count);
-    let anchor_scale = (active_anchor_count as f64) / (eval_sample.anchors.len().max(1) as f64);
-    estimate_stride8_wire_from_sample(context, eval_sample, anchor_scale, scratch)
-}
-
-fn estimate_stride8_anchor_table_wire(
-    context: &MdlProbeContext<'_>,
-    eval: &Stride8EvalSample<'_>,
-    anchor_scale: f64,
-    residual_estimate: &ResidualEstimate,
-    scratch: &mut EncodeScratch,
-) -> usize {
-    let anchor_bytes = u64_to_usize(eval.anchor_bytes);
-    let full_anchor_count = (context.row_count as usize).div_ceil(STRIDE8_ROWS);
-    let active_anchor_count = context
-        .sample
-        .active_group_count()
-        .saturating_mul(CHUNK_ROWS / STRIDE8_ROWS)
-        .min(full_anchor_count);
-    let raw_anchor_full = scale_bytes(anchor_bytes, anchor_scale);
-    let flat_anchor_wire = wire_cost::flat_anchors_wire_len(full_anchor_count, raw_anchor_full);
-    let compact_max_pct = 100 - context.config.anchor_compact_margin_percent();
-    if raw_anchor_full >= COMPACT_ANCHOR_MIN_BYTES
-        && let Some(anchor_payload_wire) = estimate_anchor_payload_wire(
-            &eval.anchors,
-            anchor_bytes,
-            anchor_scale,
-            residual_estimate,
-            context,
-            scratch,
-        )
+    // Tier 0: Post-prefix algebraic WholeDictionary gate.
+    if whole_dictionary == WholeDictionaryCandidate::Included
+        && config.allow_whole_dictionary()
+        && select_tier0_whole_dictionary(sample, config, target_row_count, target_raw_bytes)
     {
-        let active_anchor_groups = active_anchor_count.div_ceil(PACKED_GROUP_SIZE);
-        let tok_counts_est = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
-            &eval.anchor_lens,
-            full_anchor_count,
-            context.sample.has_nulls(),
-            active_anchor_groups,
-        );
-        let sym_anchor_wire =
-            wire_cost::symbol_flat_anchors_wire_len(tok_counts_est, anchor_payload_wire);
-        if sym_anchor_wire * 100 <= flat_anchor_wire * compact_max_pct {
-            return sym_anchor_wire;
-        }
-    }
-    flat_anchor_wire
-}
-
-pub(super) fn estimate_stride8_wire_from_sample(
-    context: &MdlProbeContext<'_>,
-    eval: Stride8EvalSample<'_>,
-    anchor_scale: f64,
-    scratch: &mut EncodeScratch,
-) -> (usize, ResidualMode, Option<TrainedSymbol>) {
-    // Discover `Radix4` on the actual stripped `residuals` (matching `page/encode.rs`) so
-    // unstripped row lengths never trigger a bogus `SkeletonNibble16` template. Only reuse
-    // `sample.radix` as a `Nibble16` bigram-entropy fallback when stripped residuals have too few
-    // bigrams.
-    let stride8_entropy_fallback =
-        (context.sample.radix.distinct_bytes <= 16).then_some(&context.sample.radix);
-    let residual_estimate = estimate_framed_residuals_wire(
-        &eval.residuals,
-        &eval.anchors,
-        None,
-        stride8_entropy_fallback,
-        AnchorMode::Stride8Prefix,
-        context,
-        scratch,
-    );
-    let anchor_table_wire = estimate_stride8_anchor_table_wire(
-        context,
-        &eval,
-        anchor_scale,
-        &residual_estimate,
-        scratch,
-    );
-    let prefix_lens_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
-        &eval.prefix_lens,
-        context.row_count as usize,
-        context.sample.has_nulls(),
-        context.sample.active_group_count(),
-    );
-    let wire = u64_to_usize(context.row_lens_wire)
-        + prefix_lens_wire
-        + anchor_table_wire
-        + u64_to_usize(residual_estimate.wire_len);
-    let residual_mode = residual_estimate.mode;
-    let trained = context
-        .policy
-        .materialize_symbol()
-        .then(|| residual_estimate.into_trained_symbol())
-        .flatten();
-    (wire, residual_mode, trained)
-}
-
-fn estimate_prefix_dictionary_wire(
-    context: &MdlProbeContext<'_>,
-    eval_slice: &[&[u8]],
-    prefixes: &[&[u8]],
-    scratch: &mut EncodeScratch,
-) -> (usize, ResidualMode, Option<TrainedSymbol>) {
-    let buckets = prefix_first_byte_buckets(prefixes);
-    let mut residuals: Vec<&[u8]> = Vec::with_capacity(eval_slice.len());
-    for &row in eval_slice {
-        match encode_prefix_dictionary_match(row, prefixes, &buckets) {
-            Some(index) => residuals.push(&row[prefixes[index].len()..]),
-            None => residuals.push(row),
-        }
-    }
-    let prefix_dictionary_raw_bytes: usize = prefixes.iter().map(|prefix| prefix.len()).sum();
-
-    // `PrefixDictionary` always emits flat anchors (never symbol-compressed), so pass `&[]`
-    // rather than `prefixes` to avoid training on phantom anchor bytes.
-    let residual_estimate = estimate_framed_residuals_wire(
-        &residuals,
-        &[],
-        None,
-        None,
-        AnchorMode::PrefixDictionary,
-        context,
-        scratch,
-    );
-    let anchor_table_wire =
-        wire_cost::flat_anchors_wire_len(prefixes.len() + 1, prefix_dictionary_raw_bytes);
-    let wire = u64_to_usize(context.row_lens_wire)
-        + context.row_count as usize
-        + anchor_table_wire
-        + u64_to_usize(residual_estimate.wire_len);
-    let residual_mode = residual_estimate.mode;
-    let trained = context
-        .policy
-        .materialize_symbol()
-        .then(|| residual_estimate.into_trained_symbol())
-        .flatten();
-    (wire, residual_mode, trained)
-}
-
-/// Mine up to [`PREFIX_DICTIONARY_PREFIXES_MAX`] prefix-free frequent prefixes
-/// (`len >= MINED_PREFIX_LEN_MIN`) from the sample using exact LCP-interval mining on the sorted
-/// sample. Includes an exact 4-byte prefix bucket pre-filter (zero false negatives) so
-/// non-prefixed prose/JSON/random columns skip sorting in ~1 us.
-fn mine_frequent_prefixes<'a>(
-    sample: &[&'a [u8]],
-    valid_count: usize,
-    row_count: usize,
-) -> Option<Vec<&'a [u8]>> {
-    let sample_len = sample.len();
-    if sample_len < PREFIX_MINE_SAMPLE_MIN {
-        return None;
-    }
-    let support_min = (sample_len / PREFIX_MINE_SUPPORT_DIVISOR).max(PREFIX_MINE_SUPPORT_MIN);
-    if !mine_frequent_prefixes_any_frequent_head(sample, support_min) {
-        return None;
+        return (BlockPlan::WholeDictionary, None);
     }
 
-    // Truncate each sampled slice to `MINED_PREFIX_LEN_MAX` before sorting and computing LCPs so
-    // long rows sharing multi-MB prefixes stay `O(S log S * MINED_PREFIX_LEN_MAX)` instead of
-    // `O(S log S * L)`.
-    let mut sorted: Vec<&'a [u8]> = sample
-        .iter()
-        .map(|&row| &row[..row.len().min(MINED_PREFIX_LEN_MAX)])
-        .collect();
-    sorted.sort_unstable();
-    let candidates = mine_frequent_prefixes_lcp_intervals(&sorted, support_min);
-    let selected = mine_frequent_prefixes_select(candidates);
-    if selected.is_empty() {
-        return None;
-    }
-
-    let buckets = prefix_first_byte_buckets(&selected);
-    let mut matched_bytes = 0usize;
-    for &row in sample {
-        if let Some(index) = encode_prefix_dictionary_match(row, &selected, &buckets) {
-            matched_bytes += selected[index].len();
-        }
-    }
-    let prefix_dictionary_bytes: usize = selected.iter().map(|prefix| prefix.len()).sum();
-    let matched_full_estimate =
-        f64_to_usize((matched_bytes as f64) * (valid_count as f64) / (sample_len as f64));
-    if matched_full_estimate > prefix_dictionary_bytes + selected.len() * 4 + row_count {
-        Some(selected)
-    } else {
-        None
-    }
-}
-
-/// Exact pre-filter: whether any [`MINED_PREFIX_HEAD_BYTES`]-byte row head bucket reaches
-/// `support_min` rows. Every frequent prefix puts its rows in one bucket, so `false` proves there
-/// is none (zero false negatives).
-fn mine_frequent_prefixes_any_frequent_head(sample: &[&[u8]], support_min: usize) -> bool {
-    assert!(
-        sample.len() <= usize::from(u16::MAX),
-        "the mined sample is at most CHUNK_ROWS * CHUNKS_MAX rows, so u16 bucket counts cannot overflow"
-    );
-    let mut head_buckets = [0u16; 256];
-    let mut any_frequent_head = false;
-    for &row in sample {
-        if row.len() >= MINED_PREFIX_LEN_MIN {
-            let mut head = [0u8; MINED_PREFIX_HEAD_BYTES];
-            head.copy_from_slice(&row[..MINED_PREFIX_HEAD_BYTES]);
-            let key = u32::from_le_bytes(head);
-            let slot = (key.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> 24) as usize;
-            let next = head_buckets[slot] + 1;
-            head_buckets[slot] = next;
-            if usize::from(next) >= support_min {
-                any_frequent_head = true;
+    // Tier 1: Tail-filtered prefix-aware Radix (`CountingPforSink`, zero BPE).
+    let deferred_radix = if config.allow_radix() && sample.tail_admits_radix() {
+        match plan_tier1_radix(sample, target_row_count, target_raw_bytes, config) {
+            Tier1Outcome::FastEmit(radix_fast, prebuilt) => {
+                return (
+                    BlockPlan::Framed(FramedPlan::RadixFast(radix_fast)),
+                    Some(prebuilt),
+                );
             }
+            Tier1Outcome::Deferred(deferred) => deferred,
         }
-    }
-    any_frequent_head
+    } else {
+        Tier1Deferred::default()
+    };
+
+    // Tier 2: Algebraic `Delta16` vs `Direct` + exact wire-floor `skip_symbol` guard.
+    (
+        BlockPlan::Framed(plan_tier2_framed(
+            sample,
+            target_row_count,
+            target_raw_bytes,
+            deferred_radix,
+            config,
+            is_sorted_unique,
+        )),
+        None,
+    )
 }
 
-/// Exact LCP-interval mining over the sorted sample: every shared prefix at least
-/// [`MINED_PREFIX_LEN_MIN`] long that starts `support_min` or more rows, scored by
-/// `rows * (len - 4)`.
-fn mine_frequent_prefixes_lcp_intervals<'a>(
-    sorted: &[&'a [u8]],
-    support_min: usize,
-) -> Vec<(&'a [u8], usize)> {
-    let sample_len = sorted.len();
-    let mut candidates: Vec<(&'a [u8], usize)> = Vec::new();
-    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
-    for index in 0..sample_len {
-        let next_lcp = if index + 1 < sample_len {
-            lcp_len(sorted[index], sorted[index + 1]).min(MINED_PREFIX_LEN_MAX)
+// ================================================================================================
+// Tier 0: Post-Prefix Algebraic WholeDictionary Gate
+// ================================================================================================
+
+/// Upper-bound compression factor (raw bytes per wire byte) from post-`const_prefix` unigram
+/// alphabet size `|Sigma|` and Shannon entropy `H_0`:
+/// - `H_0 > 7.2` bits/byte (random/encrypted/compressed binary): incompressible (`1.0x`).
+/// - `H_0 > 5.5` bits/byte (Base64/ULID/high-entropy ASCII): `Radix64`/symbol ceiling (`1.5x`).
+/// - `|Sigma| <= 16 && H_0 >= 2.8` (near-uniform decimal/hex IDs): bounded by Shannon's source
+///   coding ceiling `8.0 / H_0` (`2.0x` on uniform hex `H_0 = 4.0`, `2.41x` on uniform decimal
+///   `H_0 = 3.32`, capped at `2.5x`) so `Framed` cannot falsely claim `3.5x` on high-entropy
+///   numeric/hex tails.
+/// - Otherwise (structured prose/URLs/JSON/logs with bigram/phrase redundancy): `Symbol + LongPrefix`
+///   ceiling (`3.5x`).
+#[inline]
+fn tier0_compressibility_upper_bound(body_distinct_bytes: u32, body_entropy_bits: f64) -> f64 {
+    if body_entropy_bits > 7.2 {
+        1.0
+    } else if body_entropy_bits > 5.5 {
+        1.5
+    } else if body_distinct_bytes <= 16 && body_entropy_bits >= 2.8 {
+        (8.0 / body_entropy_bits).min(2.5)
+    } else {
+        3.5
+    }
+}
+
+/// Parameters for algebraic `dict_page` payload estimation (fixed-width fields only).
+struct DictPayloadSpec {
+    est_distinct_valid: u32,
+    est_total_distinct: u32,
+    est_unique_bytes: u64,
+    cp_len: u32,
+    c_upper: f64,
+    allow_prefix_framing: bool,
+}
+
+/// Estimate compressed payload bytes of `WholeDictionary`'s embedded sorted-unique `dict_page`
+/// (excluding `dict_page` header/dir and `ROW_LENS`), pricing flat `Direct + Raw`, compressed
+/// `(const_prefix +) Direct + Symbol`, and sorted `(const_prefix +) Delta16 + Symbol/Raw` without
+/// running BPE.
+fn estimate_dict_page_payload_algebraic(sample: &AnchorSample<'_>, spec: DictPayloadSpec) -> f64 {
+    let est_unique_bytes = u64_to_usize(spec.est_unique_bytes);
+    let flat = est_unique_bytes as f64;
+    if est_unique_bytes < COMPACT_ANCHOR_MIN_BYTES {
+        return flat;
+    }
+    let has_empty_unique = sample.unique_rows.iter().any(|r| r.is_empty());
+    let sample_unique_nonempty = sample.unique_rows.len() - usize::from(has_empty_unique);
+    let est_distinct_nonempty =
+        (spec.est_distinct_valid as usize).saturating_sub(usize::from(has_empty_unique));
+    let cp_len = spec.cp_len as usize;
+    let dict_cp_len = if spec.allow_prefix_framing
+        && cp_len >= 2
+        && est_distinct_nonempty.saturating_mul(cp_len) > 4 + cp_len
+    {
+        cp_len
+    } else {
+        0
+    };
+    let dict_cp_overhead = if dict_cp_len > 0 {
+        (4 + dict_cp_len) as f64
+    } else {
+        0.0
+    };
+    let dict_body_bytes =
+        est_unique_bytes.saturating_sub(est_distinct_nonempty.saturating_mul(dict_cp_len));
+    let sample_body_bytes = (sample.unique_bytes as usize)
+        .saturating_sub(sample_unique_nonempty.saturating_mul(dict_cp_len));
+    let dict_body_f = dict_body_bytes as f64;
+    let direct_comp = if dict_body_bytes == 0 {
+        dict_cp_overhead
+    } else {
+        dict_cp_overhead
+            + (dict_body_f / spec.c_upper)
+                .max(est_distinct_nonempty as f64)
+                .min(dict_body_f)
+    };
+    if !spec.allow_prefix_framing || sample.unique_rows.len() < 2 || sample_body_bytes == 0 {
+        return flat.min(direct_comp);
+    }
+
+    let mut sorted_unique = sample.unique_rows.clone();
+    sorted_unique.sort_unstable();
+    let mut d16_stripped = 0usize;
+    let mut d16_plens = Vec::with_capacity(sorted_unique.len());
+    for group in sorted_unique.chunks(DELTA16_GROUP_SIZE) {
+        for_each_delta16_group_row_stripped(
+            group.len(),
+            dict_cp_len,
+            |i| Some(group[i]),
+            |_, _, plen| {
+                d16_plens.push(narrow(plen));
+                d16_stripped += plen;
+            },
+        );
+    }
+    if d16_stripped == 0 {
+        return flat.min(direct_comp);
+    }
+    let sample_suffix_bytes = sample_body_bytes.saturating_sub(d16_stripped);
+    let est_dict_delta16_bytes =
+        dict_body_f * (sample_suffix_bytes as f64) / (sample_body_bytes as f64);
+    let dict_d16_plen_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled(
+        &d16_plens,
+        spec.est_total_distinct as usize,
+    );
+    let d16_res_est = (est_dict_delta16_bytes / spec.c_upper)
+        .max(est_distinct_nonempty as f64)
+        .min(est_dict_delta16_bytes);
+    let d16_comp = dict_cp_overhead + 4.0 + (dict_d16_plen_wire as f64) + d16_res_est;
+    flat.min(direct_comp).min(d16_comp)
+}
+
+/// Shared post-`const_prefix` body volume and non-empty row counts used by Tier 0 and Tier 2.
+#[derive(Clone, Copy)]
+struct PostCpBody {
+    cp_len: u32,
+    body_bytes: u64,
+    est_nonempty_body_rows: u32,
+}
+
+impl PostCpBody {
+    #[inline]
+    fn compute(sample: &AnchorSample<'_>, target_raw_bytes: usize, config: &CodecConfig) -> Self {
+        let cp_len = if config.allow_prefix_framing() {
+            sample.standard_cp_len as usize
         } else {
             0
         };
-        let mut start = index;
-        // Bounded: each iteration pops one entry, and at most one entry is pushed per `index`, so
-        // this loop runs at most `sample_len` times across the whole scan.
-        while let Some(&(interval_start, depth)) = stack.last() {
-            if depth <= next_lcp {
-                break;
-            }
-            stack.pop();
-            let count = index - interval_start + 1;
-            if depth >= MINED_PREFIX_LEN_MIN && count >= support_min {
-                // `depth >= MINED_PREFIX_LEN_MIN >= 4`, so the score cannot underflow.
-                candidates.push((&sorted[interval_start][..depth], count * (depth - 4)));
-            }
-            start = interval_start;
-        }
-        if next_lcp >= MINED_PREFIX_LEN_MIN
-            && stack.last().is_none_or(|&(_, depth)| depth < next_lcp)
-        {
-            stack.push((start, next_lcp));
+        let est_nonempty_rows = sample.estimated_nonempty_rows();
+        let (body_bytes, est_nonempty_body_rows) = if cp_len > 0 {
+            (
+                target_raw_bytes.saturating_sub(est_nonempty_rows.saturating_mul(cp_len)),
+                sample.estimated_nonempty_body_rows(),
+            )
+        } else {
+            (target_raw_bytes, est_nonempty_rows)
+        };
+        Self {
+            cp_len: narrow(cp_len),
+            body_bytes: body_bytes as u64,
+            est_nonempty_body_rows: narrow(est_nonempty_body_rows),
         }
     }
-    candidates
 }
 
-/// Greedily pick the highest-scoring prefix-free `(prefix, score)` candidates, up to
-/// [`PREFIX_DICTIONARY_PREFIXES_MAX`], returned in sorted order.
-fn mine_frequent_prefixes_select<'a>(mut candidates: Vec<(&'a [u8], usize)>) -> Vec<&'a [u8]> {
-    candidates
-        .sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
-    let mut selected: Vec<&'a [u8]> = Vec::new();
-    for (prefix, _) in candidates {
-        if selected.len() >= PREFIX_DICTIONARY_PREFIXES_MAX {
-            break;
+/// Algebraic lower-bound wire cost of the best post-`const_prefix` `Framed` page (`Direct + Raw`,
+/// `Direct + Symbol`, `Delta16 + Raw`, or `Delta16 + Symbol`) for Tier-0 comparison against
+/// `WholeDictionary`.
+fn estimate_framed_algebraic_floor(
+    sample: &AnchorSample<'_>,
+    config: &CodecConfig,
+    target_row_count: usize,
+    body: PostCpBody,
+    c_upper: f64,
+) -> f64 {
+    let cp_len = body.cp_len as usize;
+    let body_bytes = u64_to_usize(body.body_bytes);
+    let est_nonempty_body_rows = body.est_nonempty_body_rows as usize;
+    let cp_overhead = if cp_len > 0 { 4 + cp_len } else { 0 };
+    let row_lens_wire = sample.estimated_row_lens_wire();
+    let framed_overhead = wire_cost::header_and_dir_wire_len(3);
+    // Irreducible `Symbol` wire framing beyond `header_and_dir(3) + row_lens`:
+    // `4` (SymbolTable header) + `2 * |Sigma|` (single-byte fallback entries) + `4` (`stream_len`)
+    // + `5` (minimum constant `IndexedPackedU32` token-offset header).
+    let sym_base_overhead = 8 + 2 * (sample.body_distinct_bytes as usize);
+    let sym_min_overhead = sym_base_overhead + 5;
+
+    let w_framed_raw =
+        (wire_cost::header_and_dir_wire_len(2) + cp_overhead + row_lens_wire + body_bytes) as f64;
+    let direct_floor = ((body_bytes as f64) / c_upper).max(est_nonempty_body_rows as f64);
+    let w_framed_direct =
+        (framed_overhead + cp_overhead + row_lens_wire + sym_min_overhead) as f64 + direct_floor;
+    let w_framed_delta16 = if config.allow_prefix_framing()
+        && sample.delta16_saved_bytes > 0
+        && sample.sampled_body_bytes > 0
+    {
+        // Every 16-row Delta16 group emits at least one standalone leader (`plen == 0`), so
+        // residual bytes and non-empty suffix rows are bounded below by `leaders` and
+        // `leader_bytes` respectively.
+        let leaders = est_nonempty_body_rows.div_ceil(DELTA16_GROUP_SIZE);
+        let leader_bytes =
+            (leaders as f64) * (body_bytes as f64) / (est_nonempty_body_rows.max(1) as f64);
+        let d16_saved_full = (body_bytes as f64) * (sample.delta16_saved_bytes as f64)
+            / (sample.sampled_body_bytes as f64);
+        let d16_res_bytes = ((body_bytes as f64) - d16_saved_full).max(leader_bytes);
+        let d16_zero_full = (est_nonempty_body_rows as f64)
+            * (sample.delta16_zero_suffix_rows as f64)
+            / (sample.sampled_nonempty_body_rows.max(1) as f64);
+        let d16_nonempty_suffix_rows =
+            ((est_nonempty_body_rows as f64) - d16_zero_full).max(leaders as f64);
+        let d16_plen_wire = sample.delta16_plen_wire_scaled as f64;
+        // Exact wire floor for `Delta16 + Raw` (`header_and_dir(3) + cp + row_lens + plen + res`).
+        let w_d16_raw =
+            (framed_overhead + cp_overhead + row_lens_wire) as f64 + d16_plen_wire + d16_res_bytes;
+        // Exact wire floor for `Delta16 + Symbol`: whenever duplicate zero-suffix rows exist,
+        // `tok_counts` mixes leaders (`>= 1`) with duplicates (`0`) and cannot use `mode = 0`
+        // (`Constant`), paying the full `IndexedPackedU32` directory + `0..=1` FoR floor.
+        let d16_tok_counts = wire_cost::delta16_symbol_tok_counts_floor(
+            target_row_count,
+            sample.active_groups_for(target_row_count),
+            sample.delta16_zero_suffix_rows > 0,
+        );
+        let d16_sym_floor = (d16_res_bytes / c_upper).max(d16_nonempty_suffix_rows);
+        let w_d16_sym = (framed_overhead
+            + 4
+            + cp_overhead
+            + row_lens_wire
+            + sym_base_overhead
+            + d16_tok_counts) as f64
+            + d16_plen_wire
+            + d16_sym_floor;
+        w_d16_raw.min(w_d16_sym)
+    } else {
+        f64::INFINITY
+    };
+    w_framed_direct.min(w_framed_delta16).min(w_framed_raw)
+}
+
+/// Tier-0 algebraic decision: select `WholeDictionary` iff cardinality and unique bytes stay
+/// within hard caps and estimated `W_wd < W_framed * WHOLE_DICT_WIN_FACTOR`.
+fn select_tier0_whole_dictionary(
+    sample: &AnchorSample<'_>,
+    config: &CodecConfig,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+) -> bool {
+    let sampled_valid = sample.sampled_valid_count as usize;
+    if sample.unique_rows.len() >= sampled_valid {
+        return false;
+    }
+    let (est_distinct_valid, est_unique_bytes) = extrapolate_whole_dictionary_cardinality(sample);
+    let est_total_distinct = est_distinct_valid + usize::from(sample.has_nulls());
+    if est_total_distinct >= target_row_count
+        || est_total_distinct > WHOLE_DICTIONARY_MAX_DISTINCT
+        || est_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
+    {
+        return false;
+    }
+    // High-uniqueness fast reject: when >50% of valid rows are distinct AND >75% of raw bytes
+    // remain in the dictionary (e.g., bimodal 30% short/empty + 70% unique URLs or random blobs),
+    // deduplication saves <25% of bytes and `WholeDictionary` would merely pay `O(U log U)` sort +
+    // `MiniBlockIds` indirection to permute singletons. Using Chao2-extrapolated `est_distinct_valid`
+    // avoids birthday-paradox false rejects when `sampled_valid < U << valid_count`.
+    if est_distinct_valid * 2 > sample.valid_count() && est_unique_bytes * 4 > target_raw_bytes * 3
+    {
+        return false;
+    }
+
+    let ids_wire_est = sample.estimate_whole_dict_ids_wire(est_total_distinct);
+    let dict_row_lens_est = sample.estimate_unique_row_lens_wire(est_total_distinct);
+    let wd_overhead = wire_cost::header_and_dir_wire_len(2) + wire_cost::header_and_dir_wire_len(2);
+
+    // Single constant non-empty string (`standard_cp_len` consumed the entire value): prefer
+    // `WholeDictionary` whenever it shrinks raw bytes so callers get zero-copy `WholeDictView`
+    // and `O(1)` dictionary pruning/filtering.
+    if sample.standard_cp_len > 0 && sample.sampled_nonempty_body_rows == 0 {
+        let w_wd_flat = wd_overhead + ids_wire_est + dict_row_lens_est + est_unique_bytes;
+        return sample.sampled_nonempty_count >= 2 && w_wd_flat < target_raw_bytes;
+    }
+
+    let c_upper =
+        tier0_compressibility_upper_bound(sample.body_distinct_bytes, sample.body_entropy_bits);
+    let body = PostCpBody::compute(sample, target_raw_bytes, config);
+    let w_framed = estimate_framed_algebraic_floor(sample, config, target_row_count, body, c_upper);
+    let dict_payload_est = estimate_dict_page_payload_algebraic(
+        sample,
+        DictPayloadSpec {
+            est_distinct_valid: narrow(est_distinct_valid),
+            est_total_distinct: narrow(est_total_distinct),
+            est_unique_bytes: est_unique_bytes as u64,
+            cp_len: body.cp_len,
+            c_upper,
+            allow_prefix_framing: config.allow_prefix_framing(),
+        },
+    );
+    let w_wd = (wd_overhead + ids_wire_est + dict_row_lens_est) as f64 + dict_payload_est;
+
+    w_wd < w_framed * WHOLE_DICT_WIN_FACTOR
+}
+
+// ================================================================================================
+// Tier 1: Tail-Filtered Prefix-Aware Radix (`CountingPforSink`, Zero BPE)
+// ================================================================================================
+
+/// Scaling parameters for [`estimate_best_radix_count`] (fixed-width fields only).
+#[derive(Clone, Copy)]
+pub(super) struct RadixCountScale {
+    pub(super) sample_bytes: u64,
+    pub(super) target_row_count: u32,
+    pub(super) valid_count: u32,
+    pub(super) scale: f64,
+}
+
+#[inline]
+fn scale_radix_count_estimate(
+    wc: RadixWireCount,
+    high_entropy: bool,
+    scaling: RadixCountScale,
+) -> RadixCountEstimate {
+    let wire_len = wire_cost::radix_residual_wire_len(
+        scaling.target_row_count as usize,
+        wc.meta_bytes as usize,
+        scale_bytes(u64_to_usize(wc.payload_bytes), scaling.scale),
+        scale_bytes(u64_to_usize(wc.exception_wire_bytes), scaling.scale),
+    ) as u64;
+    RadixCountEstimate {
+        wire_len,
+        mode: wc.mode,
+        has_exceptions: wc.exception_wire_bytes > 0,
+        high_entropy,
+    }
+}
+
+/// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
+/// `residual_rows` scaled by `scaling.scale`, also returning the winning [`PrebuiltRadix`] so
+/// Tier-1 emission never re-runs discovery or entropy checks. Skips `Radix64` whenever `Radix4`
+/// succeeds with zero exceptions (`16 + ceil(L/2) < 64 + ceil(3L/4)` for every `L >= 0`).
+fn estimate_best_radix_count_with_candidate<'a, R: RowSource<'a>>(
+    residual_rows: &R,
+    radix_sample: &RadixSample<'_>,
+    radix4_entropy_fallback: Option<&RadixSample<'_>>,
+    scaling: RadixCountScale,
+) -> Option<(RadixCountEstimate, PrebuiltRadix)> {
+    let total_sample_bytes = u64_to_usize(scaling.sample_bytes);
+    if total_sample_bytes == 0 || !radix_sample.tail_admits_radix(scaling.valid_count as usize) {
+        return None;
+    }
+    let mut best: Option<(RadixCountEstimate, PrebuiltRadix)> = None;
+
+    if let Some((wc, high_entropy, candidate)) = count_radix4_wire_with_candidate(
+        residual_rows,
+        radix_sample,
+        radix4_entropy_fallback,
+        total_sample_bytes,
+    ) {
+        best = Some((
+            scale_radix_count_estimate(wc, high_entropy, scaling),
+            PrebuiltRadix::Radix4(candidate),
+        ));
+    }
+
+    // Exception-free 4-bit Radix strictly dominates 6-bit Radix64 (`16 + ceil(L/2) < 64 + ceil(3L/4)`).
+    if best.as_ref().is_none_or(|(cur, _)| cur.has_exceptions)
+        && let Some(candidate) = discover_radix64_sample(radix_sample)
+    {
+        let high_entropy = candidate.high_entropy;
+        if let Some(wc) = count_radix64_wire(
+            residual_rows,
+            total_sample_bytes,
+            total_sample_bytes,
+            candidate.clone(),
+        ) {
+            let est = scale_radix_count_estimate(wc, high_entropy, scaling);
+            if best
+                .as_ref()
+                .is_none_or(|(cur, _)| est.wire_len < cur.wire_len)
+            {
+                best = Some((est, PrebuiltRadix::Radix64(candidate)));
+            }
         }
-        // Maintain `selected` in sorted order: because it is prefix-free, a candidate can only
-        // conflict with its immediate predecessor or successor (`O(log P * L)` instead of
-        // `O(P * L)`).
-        let pos = selected.partition_point(|&existing| existing < prefix);
-        if (pos > 0 && prefix.starts_with(selected[pos - 1]))
-            || (pos < selected.len() && selected[pos].starts_with(prefix))
+    }
+
+    best
+}
+
+/// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
+/// `residual_rows` scaled by `scaling.scale`, preferring 4-bit Radix over 6-bit Radix when smaller.
+/// Shared by Tier-1 planning and `estimate.rs`.
+pub(super) fn estimate_best_radix_count<'a, R: RowSource<'a>>(
+    residual_rows: &R,
+    radix_sample: &RadixSample<'_>,
+    radix4_entropy_fallback: Option<&RadixSample<'_>>,
+    scaling: RadixCountScale,
+) -> Option<RadixCountEstimate> {
+    estimate_best_radix_count_with_candidate(
+        residual_rows,
+        radix_sample,
+        radix4_entropy_fallback,
+        scaling,
+    )
+    .map(|(est, _)| est)
+}
+
+/// Candidate priced by Tier 1 (`compare_wire` adds the 4-byte directory entry delta for any extra
+/// `CONST_PREFIX` / `AUX` slot so candidates with different slot counts compare apples-to-apples).
+struct Tier1Candidate<'a> {
+    compare_wire: u64,
+    estimate: Tier1RadixEstimate,
+    high_entropy: bool,
+    prebuilt: PrebuiltRadixPlan<'a>,
+}
+
+impl<'a> Tier1Candidate<'a> {
+    #[inline]
+    fn from_count(
+        anchor_mode: AnchorMode,
+        prefix: FramedPrefixSpec,
+        rc: RadixCountEstimate,
+        aux_bytes: u64,
+        dir_delta: u64,
+        prebuilt: PrebuiltRadixPlan<'a>,
+    ) -> Self {
+        let payload_and_aux = aux_bytes + rc.wire_len;
+        Self {
+            compare_wire: dir_delta + payload_and_aux,
+            estimate: Tier1RadixEstimate {
+                anchor_mode,
+                residual_mode: rc.mode,
+                prefix,
+                has_exceptions: rc.has_exceptions,
+                payload_and_aux_wire_bytes: payload_and_aux,
+            },
+            high_entropy: rc.high_entropy,
+            prebuilt,
+        }
+    }
+}
+
+fn collect_tier1_valid_sample<'s, 'a>(
+    sample: &'s AnchorSample<'a>,
+) -> (Cow<'s, [&'a [u8]]>, usize) {
+    let max_rows = TIER1_EVAL_CHUNKS_MAX * CHUNK_ROWS;
+    let src = sample.radix.rows.as_slice();
+    if src.len() <= max_rows {
+        let bytes: usize = src.iter().map(|row| row.len()).sum();
+        return (Cow::Borrowed(src), bytes);
+    }
+    let stride = (src.len() / max_rows).max(1);
+    let mut rows = Vec::with_capacity(max_rows);
+    let mut bytes = 0usize;
+    for &row in src.iter().step_by(stride).take(max_rows) {
+        rows.push(row);
+        bytes += row.len();
+    }
+    (Cow::Owned(rows), bytes)
+}
+
+#[inline]
+fn keep_better_tier1<'a>(
+    best: &mut Option<Tier1Candidate<'a>>,
+    cand: Tier1Candidate<'a>,
+    raw_cmp_baseline: u64,
+) {
+    if cand.compare_wire < raw_cmp_baseline
+        && best
+            .as_ref()
+            .is_none_or(|cur| cand.compare_wire < cur.compare_wire)
+    {
+        *best = Some(cand);
+    }
+}
+
+fn price_tier1_direct_slice<'a>(
+    sample: &AnchorSample<'a>,
+    valid_rows: &[&'a [u8]],
+    valid_bytes: usize,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    cp_len: usize,
+) -> Option<Tier1Candidate<'a>> {
+    let mut cp_rows = Vec::new();
+    let (slice_rows, sample_bytes, scale, borrowed_rs) = if cp_len > 0 {
+        cp_rows.reserve(valid_rows.len());
+        let mut cp_bytes = 0usize;
+        for &row in valid_rows {
+            let body = row.split_at(cp_len.min(row.len())).1;
+            cp_bytes += body.len();
+            cp_rows.push(body);
+        }
+        if cp_bytes == 0 {
+            return None;
+        }
+        let target_body =
+            ((target_raw_bytes as f64) * (cp_bytes as f64) / (valid_bytes as f64)).round();
+        (
+            cp_rows.as_slice(),
+            cp_bytes,
+            target_body / (cp_bytes as f64),
+            None,
+        )
+    } else {
+        let same_rows = valid_rows.len() == sample.radix.rows.len();
+        let scale = (target_raw_bytes as f64) / (valid_bytes as f64);
+        (
+            valid_rows,
+            valid_bytes,
+            scale,
+            same_rows.then_some(&sample.radix),
+        )
+    };
+    let owned_rs;
+    let rs = match borrowed_rs {
+        Some(s) => s,
+        None => {
+            owned_rs = RadixSample::from_source(&slice_rows);
+            &owned_rs
+        }
+    };
+    let scaling = RadixCountScale {
+        sample_bytes: sample_bytes as u64,
+        target_row_count: narrow(target_row_count),
+        valid_count: narrow(sample.valid_count()),
+        scale,
+    };
+    let (rc, prebuilt) = estimate_best_radix_count_with_candidate(&slice_rows, rs, None, scaling)?;
+    let (prefix, aux, slots, plan) = if cp_len > 0 {
+        let plan = PrebuiltRadixPlan::DirectConstPrefix {
+            expected_cp_len: narrow(cp_len),
+            radix: prebuilt,
+        };
+        (FramedPrefixSpec::ConstPrefix, cp_len as u64, 4, plan)
+    } else {
+        (
+            FramedPrefixSpec::None,
+            0,
+            0,
+            PrebuiltRadixPlan::DirectPlain(prebuilt),
+        )
+    };
+    Some(Tier1Candidate::from_count(
+        AnchorMode::Direct,
+        prefix,
+        rc,
+        aux,
+        slots,
+        plan,
+    ))
+}
+
+enum DirectTier1Outcome<'a> {
+    /// Exception-free high-entropy plain `Direct + Radix` with no `const_prefix` and `< 10%`
+    /// adjacent `Delta16` prefix overlap: short-circuit Tier 1 immediately.
+    ShortCircuit(Tier1Candidate<'a>),
+    Best(Option<Tier1Candidate<'a>>),
+}
+
+fn price_tier1_direct_radix<'a>(
+    sample: &AnchorSample<'a>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    raw_cmp_baseline: u64,
+    config: &CodecConfig,
+) -> DirectTier1Outcome<'a> {
+    let (valid_rows, valid_bytes) = collect_tier1_valid_sample(sample);
+    if valid_rows.is_empty() || valid_bytes == 0 {
+        return DirectTier1Outcome::Best(None);
+    }
+    let price = |cp_len| {
+        price_tier1_direct_slice(
+            sample,
+            &valid_rows,
+            valid_bytes,
+            target_row_count,
+            target_raw_bytes,
+            cp_len,
+        )
+    };
+    let mut best: Option<Tier1Candidate<'a>> = None;
+
+    // 1a. Plain `Direct + Radix` FIRST when no shared `const_prefix` exists (or prefix framing is
+    //     disabled): if clean (zero exceptions), high-entropy, and < 10% Delta16 overlap,
+    //     short-circuit immediately so hot hex/UUID/ULID blocks skip `RadixMultiPrefix`,
+    //     `const_prefix`, and `Delta16` discovery entirely.
+    let try_cp = config.allow_prefix_framing() && !sample.sample_const_prefix.is_empty();
+    if !try_cp && let Some(cand) = price(0) {
+        let low_delta16_overlap =
+            u64::from(sample.delta16_saved_bytes) * 10 < u64::from(sample.sampled_body_bytes);
+        if cand.compare_wire < raw_cmp_baseline
+            && cand.high_entropy
+            && !cand.estimate.has_exceptions
+            && low_delta16_overlap
         {
+            return DirectTier1Outcome::ShortCircuit(cand);
+        }
+        keep_better_tier1(&mut best, cand, raw_cmp_baseline);
+    }
+
+    // 1b. `const_prefix + Direct + Radix` (both standard `cp >= 2` and 1-byte radix unlock).
+    if try_cp {
+        if let Some(cand) = price(sample.sample_const_prefix.len()) {
+            keep_better_tier1(&mut best, cand, raw_cmp_baseline);
+        } else if sample.standard_cp_len == 0
+            && let Some(cand) = price(0)
+        {
+            keep_better_tier1(&mut best, cand, raw_cmp_baseline);
+        }
+    }
+
+    // 1c. `Direct + RadixMultiPrefix + Radix`.
+    if config.allow_prefix_framing()
+        && let Some((
+            RadixMultiPrefixEstimate {
+                aux_wire_bytes,
+                radix,
+            },
+            kept,
+        )) =
+            estimate_radix_multi_prefix_sample_with_kept(sample, target_row_count, target_raw_bytes)
+    {
+        keep_better_tier1(
+            &mut best,
+            Tier1Candidate::from_count(
+                AnchorMode::Direct,
+                FramedPrefixSpec::RadixMultiPrefix,
+                radix,
+                aux_wire_bytes,
+                4,
+                PrebuiltRadixPlan::DirectMultiPrefix { kept },
+            ),
+            raw_cmp_baseline,
+        );
+    }
+
+    DirectTier1Outcome::Best(best)
+}
+
+struct Tier1Delta16Sample<'a> {
+    plens: Vec<u32>,
+    suffixes: Vec<&'a [u8]>,
+    sample_raw_bytes: u64,
+    sample_suffix_bytes: u64,
+}
+
+fn collect_tier1_delta16_sample<'a>(
+    sample: &AnchorSample<'a>,
+    cp_len: usize,
+) -> Tier1Delta16Sample<'a> {
+    let total_chunks = sample.sample_slots.len().div_ceil(CHUNK_ROWS);
+    let chunk_stride = (total_chunks / TIER1_EVAL_CHUNKS_MAX).max(1);
+    let cap = sample
+        .sample_slots
+        .len()
+        .min(TIER1_EVAL_CHUNKS_MAX * CHUNK_ROWS);
+    let mut plens = Vec::with_capacity(cap);
+    let mut suffixes: Vec<&'a [u8]> = Vec::with_capacity(cap);
+    let mut sample_raw_bytes = 0u64;
+    let mut sample_suffix_bytes = 0u64;
+    let mut chunks_taken = 0usize;
+
+    for (chunk_idx, chunk) in sample.sample_slots.chunks(CHUNK_ROWS).enumerate() {
+        if chunk_idx % chunk_stride != 0 || chunks_taken >= TIER1_EVAL_CHUNKS_MAX {
             continue;
         }
-        selected.insert(pos, prefix);
+        chunks_taken += 1;
+        for group in chunk.chunks(DELTA16_GROUP_SIZE) {
+            for_each_delta16_group_row_stripped(
+                group.len(),
+                cp_len,
+                |i| group[i].0.then_some(group[i].1),
+                |_, row_opt, plen| {
+                    plens.push(narrow(plen));
+                    if let Some(row) = row_opt {
+                        sample_raw_bytes += row.len() as u64;
+                        let suffix = if row.len() <= cp_len {
+                            &b""[..]
+                        } else {
+                            &row[cp_len + plen..]
+                        };
+                        sample_suffix_bytes += suffix.len() as u64;
+                        suffixes.push(suffix);
+                    }
+                },
+            );
+        }
     }
-    assert!(
-        selected.len() <= PREFIX_DICTIONARY_PREFIXES_MAX,
-        "the selection loop stops at the PrefixDictionary capacity"
+    Tier1Delta16Sample {
+        plens,
+        suffixes,
+        sample_raw_bytes,
+        sample_suffix_bytes,
+    }
+}
+
+fn delta16_plen_wire_estimate(
+    sample: &AnchorSample<'_>,
+    plens: &[u32],
+    cp_len: usize,
+    std_cp: usize,
+    target_row_count: usize,
+) -> u64 {
+    if cp_len == std_cp && target_row_count == sample.row_count() {
+        return sample.delta16_plen_wire_scaled;
+    }
+    wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
+        plens,
+        target_row_count,
+        sample.has_nulls(),
+        sample.active_groups_for(target_row_count),
+    ) as u64
+}
+
+fn price_tier1_delta16_radix<'a>(
+    sample: &AnchorSample<'a>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    raw_cmp_baseline: u64,
+    config: &CodecConfig,
+) -> Option<Tier1Candidate<'a>> {
+    if !config.allow_prefix_framing() || sample.delta16_saved_bytes == 0 {
+        return None;
+    }
+    let std_cp = sample.standard_cp_len as usize;
+    let leaders = sample
+        .estimated_nonempty_rows()
+        .div_ceil(DELTA16_GROUP_SIZE);
+    let cp_len = if std_cp >= 2 && leaders.saturating_mul(std_cp) > 4 + std_cp {
+        std_cp
+    } else {
+        0
+    };
+    let d16 = collect_tier1_delta16_sample(sample, cp_len);
+    if d16.sample_raw_bytes == 0 || d16.sample_suffix_bytes == 0 {
+        return None;
+    }
+
+    let suffix_slice = d16.suffixes.as_slice();
+    let suffix_sample = RadixSample::from_source(&suffix_slice);
+    let entropy_fallback = (sample.radix.distinct_bytes <= 16).then_some(&sample.radix);
+    let scale = (target_raw_bytes as f64) / (d16.sample_raw_bytes as f64);
+    let (rc, prebuilt) = estimate_best_radix_count_with_candidate(
+        &suffix_slice,
+        &suffix_sample,
+        entropy_fallback,
+        RadixCountScale {
+            sample_bytes: d16.sample_suffix_bytes,
+            target_row_count: narrow(target_row_count),
+            valid_count: narrow(sample.valid_count()),
+            scale,
+        },
+    )?;
+
+    let plen_wire =
+        delta16_plen_wire_estimate(sample, &d16.plens, cp_len, std_cp, target_row_count);
+    let d16_raw_res = scale_bytes(u64_to_usize(d16.sample_suffix_bytes), scale) as u64;
+    if rc.wire_len >= d16_raw_res {
+        return None;
+    }
+
+    let cand = Tier1Candidate::from_count(
+        AnchorMode::Delta16,
+        if cp_len > 0 {
+            FramedPrefixSpec::ConstPrefix
+        } else {
+            FramedPrefixSpec::None
+        },
+        rc,
+        (cp_len as u64) + plen_wire,
+        4 + if cp_len > 0 { 4 } else { 0 },
+        PrebuiltRadixPlan::Delta16 {
+            expected_cp_len: narrow(cp_len),
+            radix: prebuilt,
+        },
     );
-    selected
+    (cand.compare_wire < raw_cmp_baseline).then_some(cand)
+}
+
+/// Low-entropy Tier-1 Radix wire bounds forwarded to Tier 2 (`Delta16` vs `Direct`) so structured
+/// fixed-length templates (e.g., `const_prefix + Direct + SkeletonNibble16` on sorted URLs) are
+/// not overshadowed by a `Delta16 + Symbol` estimate.
+#[derive(Default, Clone, Copy)]
+struct Tier1Deferred {
+    direct_radix_wire: Option<u64>,
+    delta16_radix_wire: Option<u64>,
+}
+
+enum Tier1Outcome<'a> {
+    FastEmit(Tier1RadixEstimate, PrebuiltRadixPlan<'a>),
+    Deferred(Tier1Deferred),
+}
+
+fn plan_tier1_radix<'a>(
+    sample: &AnchorSample<'a>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    config: &CodecConfig,
+) -> Tier1Outcome<'a> {
+    let raw_cmp_baseline =
+        wire_cost::raw_residual_wire_len(target_row_count, target_raw_bytes, false) as u64;
+    let direct = match price_tier1_direct_radix(
+        sample,
+        target_row_count,
+        target_raw_bytes,
+        raw_cmp_baseline,
+        config,
+    ) {
+        DirectTier1Outcome::ShortCircuit(cand) => {
+            return Tier1Outcome::FastEmit(cand.estimate, cand.prebuilt);
+        }
+        DirectTier1Outcome::Best(best) => best,
+    };
+    let delta16 = price_tier1_delta16_radix(
+        sample,
+        target_row_count,
+        target_raw_bytes,
+        raw_cmp_baseline,
+        config,
+    );
+    let margin = config.indirection_margin_percent() as u64;
+
+    match (direct, delta16) {
+        (Some(dir), Some(d16)) if dir.high_entropy && d16.high_entropy => {
+            if u128::from(d16.compare_wire) * 100
+                <= u128::from(dir.compare_wire) * u128::from(100 - margin)
+            {
+                Tier1Outcome::FastEmit(d16.estimate, d16.prebuilt)
+            } else {
+                Tier1Outcome::FastEmit(dir.estimate, dir.prebuilt)
+            }
+        }
+        (Some(dir), Some(d16)) if d16.high_entropy && d16.compare_wire <= dir.compare_wire => {
+            Tier1Outcome::FastEmit(d16.estimate, d16.prebuilt)
+        }
+        (Some(dir), Some(d16)) if dir.high_entropy && dir.compare_wire <= d16.compare_wire => {
+            Tier1Outcome::FastEmit(dir.estimate, dir.prebuilt)
+        }
+        (Some(dir), None) if dir.high_entropy => Tier1Outcome::FastEmit(dir.estimate, dir.prebuilt),
+        (None, Some(d16)) if d16.high_entropy => Tier1Outcome::FastEmit(d16.estimate, d16.prebuilt),
+        (direct, delta16) => Tier1Outcome::Deferred(Tier1Deferred {
+            direct_radix_wire: direct.map(|c| c.compare_wire),
+            delta16_radix_wire: delta16.map(|c| c.compare_wire),
+        }),
+    }
+}
+
+// ================================================================================================
+// Tier 2: Algebraic `Delta16` vs `Direct` + Exact Wire-Floor `skip_symbol`
+// ================================================================================================
+
+/// Collect up to [`TIER2_LP_HEADS_MAX`] evenly-strided non-empty post-`cp_len` body rows tagged
+/// with their sampled chunk index and estimate `Direct + Symbol(LongPrefix)` wire savings in
+/// `< 50 µs` with zero BPE.
+fn estimate_tier2_long_prefix(
+    sample: &AnchorSample<'_>,
+    cp_len: usize,
+    full_nonempty_body_rows: usize,
+    config: &CodecConfig,
+) -> LongPrefixSavingsEstimate {
+    if !config.allow_prefix_framing() || sample.sampled_nonempty_body_rows < 3 {
+        return LongPrefixSavingsEstimate::default();
+    }
+    let total_nonempty = sample.sampled_nonempty_body_rows as usize;
+    let stride = (total_nonempty / TIER2_LP_HEADS_MAX).max(1);
+    let mut heads: Vec<(&[u8], u32)> = Vec::with_capacity(total_nonempty.min(TIER2_LP_HEADS_MAX));
+    let mut seen = 0usize;
+    for (chunk_idx, chunk) in sample.sample_slots.chunks(CHUNK_ROWS).enumerate() {
+        let chunk_tag: u32 = narrow(chunk_idx);
+        for &(valid, row) in chunk {
+            if !valid || row.len() <= cp_len {
+                continue;
+            }
+            if seen.is_multiple_of(stride) {
+                heads.push((&row[cp_len..], chunk_tag));
+                if heads.len() >= TIER2_LP_HEADS_MAX {
+                    break;
+                }
+            }
+            seen += 1;
+        }
+        if heads.len() >= TIER2_LP_HEADS_MAX {
+            break;
+        }
+    }
+    let (max_prefixes, token_bytes) = if config.symbols_max() > 256 {
+        (LONG_PREFIX_CAP_U12, 1.5)
+    } else {
+        (LONG_PREFIX_CAP_U8, 1.0)
+    };
+    let require_multi_chunk =
+        sample.chunk_count >= 2 && (sample.sampled_slots as usize) < sample.row_count();
+    estimate_sample_savings(
+        &heads,
+        require_multi_chunk,
+        full_nonempty_body_rows,
+        max_prefixes,
+        token_bytes,
+    )
+}
+
+/// Expected `Symbol` compression factor on post-prefix bodies for Tier-2 `Delta16` vs `Direct`
+/// comparison:
+/// - `H_0 > 7.2`: incompressible binary (`1.0x`)
+/// - `|Sigma| <= 16 || H_0 > 5.5`: compact hex/decimal or high-entropy ASCII (`1.5x`)
+/// - otherwise: structured ASCII/UTF-8 prose, URLs, or JSON (`3.0x`)
+#[inline]
+fn tier2_symbol_compression_factor(body_distinct_bytes: u32, body_entropy_bits: f64) -> f64 {
+    if body_entropy_bits > 7.2 {
+        1.0
+    } else if body_distinct_bytes <= 16 || body_entropy_bits > 5.5 {
+        1.5
+    } else {
+        3.0
+    }
+}
+
+/// Exact algebraic wire floor proving `Symbol` cannot beat `Raw` on an exact full-block sample:
+/// `4 (SLOT_SYMBOL_TABLE dir) + 4 (table hdr) + 2*D (single-byte fallbacks) + 3 (min 2B phrase)
+/// + 4 (stream_len) + 5 (min IndexedPackedU32 tok_wire) + min_tokens (1 B/token U8 floor)`.
+#[inline]
+fn symbol_cannot_amortize_exact(
+    sample: &AnchorSample<'_>,
+    target_row_count: usize,
+    is_delta16: bool,
+    cp_len: usize,
+    config: &CodecConfig,
+) -> bool {
+    let exact_post_cp = config.allow_prefix_framing() || sample.standard_cp_len == 0;
+    if !exact_post_cp || !sample.is_full_block() || target_row_count != sample.row_count() {
+        return false;
+    }
+    let res_bytes = if is_delta16 {
+        sample.delta16_body_bytes as usize
+    } else {
+        sample.sampled_body_bytes as usize
+    };
+    if res_bytes == 0 {
+        return true;
+    }
+    let res_nonempty = if is_delta16 {
+        (sample.sampled_nonempty_body_rows - sample.delta16_zero_suffix_rows) as usize
+    } else {
+        sample.sampled_nonempty_body_rows as usize
+    };
+    let allow_lp = !is_delta16 && config.allow_prefix_framing();
+    let min_tokens = if allow_lp {
+        res_nonempty
+    } else {
+        res_nonempty.max(res_bytes.div_ceil(usize::from(PHRASE_LEN_MAX)))
+    };
+    let sym_wire_floor = 20 + 2 * (sample.body_distinct_bytes as usize) + min_tokens;
+    let raw_group_offsets = cp_len > 0
+        && (sample.has_nulls() || sample.sampled_nonempty_count < sample.sampled_valid_count);
+    let raw_wire = wire_cost::raw_residual_wire_len(target_row_count, res_bytes, raw_group_offsets);
+    sym_wire_floor >= raw_wire
+}
+
+fn should_pick_delta16_tier2(
+    sample: &AnchorSample<'_>,
+    body: PostCpBody,
+    target_row_count: usize,
+    deferred_radix: Tier1Deferred,
+    config: &CodecConfig,
+    is_sorted_unique: bool,
+) -> bool {
+    let cp_len = body.cp_len as usize;
+    let body_bytes = u64_to_usize(body.body_bytes);
+    let est_nonempty_body_rows = body.est_nonempty_body_rows as usize;
+    let cp_overhead = if cp_len > 0 { (4 + cp_len) as f64 } else { 0.0 };
+    let lp = estimate_tier2_long_prefix(sample, cp_len, est_nonempty_body_rows, config);
+    let c_sym =
+        tier2_symbol_compression_factor(sample.body_distinct_bytes, sample.body_entropy_bits);
+    let d16_saved_full = (body_bytes as f64) * (sample.delta16_saved_bytes as f64)
+        / (sample.sampled_body_bytes as f64);
+    let row_ratio = if target_row_count == sample.row_count() {
+        1.0
+    } else {
+        (target_row_count as f64) / (sample.row_count().max(1) as f64)
+    };
+    let d16_plen_wire = (sample.delta16_plen_wire_scaled as f64) * row_ratio;
+    // On `FLAG_SORTED_UNIQUE` dictionary pages (`D << N`), `Delta16` 16-row leaders accelerate
+    // `bsearch_delta16` and incur no row-level decode-speed indirection tax, so gate strictly on
+    // algebraic break-even without the 25% cliff or split-fragmentation penalty.
+    // On top-level pages, every mid-row cut (`plen > 0 && suffix_len > 0`) splits a BPE phrase at
+    // a non-natural boundary (~0.5 extra tokens -> 0.5 B/split_row), and shallow stripping is
+    // rejected unless Delta16 saves >= 25% of body bytes, strips >= `PHRASE_LEN_MAX` (16 B) per
+    // non-empty body row, or collapses >= 1/8 of rows to exact duplicates.
+    let d16_meaningful = if is_sorted_unique {
+        d16_saved_full > d16_plen_wire + 4.0
+    } else {
+        u64::from(sample.delta16_saved_bytes) * 4 >= u64::from(sample.sampled_body_bytes)
+            || u64::from(sample.delta16_saved_bytes)
+                >= u64::from(sample.sampled_nonempty_body_rows) * u64::from(PHRASE_LEN_MAX)
+            || u64::from(sample.delta16_zero_suffix_rows) * 8
+                >= u64::from(sample.sampled_nonempty_body_rows)
+    };
+    let est_split_rows =
+        (est_nonempty_body_rows as f64) * row_ratio * (sample.delta16_split_rows as f64)
+            / (sample.sampled_nonempty_body_rows.max(1) as f64);
+    let split_frag_bytes = if is_sorted_unique {
+        0.0
+    } else {
+        est_split_rows * 0.5
+    };
+    // Both `w_delta16_sym` and `w_direct_sym` include `cp_overhead` (canceling the common 4 B
+    // codec-metadata slot between `SYMBOL_TABLE` and `RADIX_META`) so deferred Radix bounds
+    // compare apples-to-apples against Symbol estimates.
+    let w_delta16_sym = if d16_meaningful {
+        cp_overhead
+            + 4.0
+            + d16_plen_wire
+            + split_frag_bytes
+            + ((body_bytes as f64) - d16_saved_full).max(0.0) / c_sym
+    } else {
+        f64::INFINITY
+    };
+    let w_direct_sym = cp_overhead
+        + (lp.wire_bytes as f64)
+        + ((body_bytes as f64) - (lp.saved_bytes as f64)).max(0.0) / c_sym;
+    let w_delta16 = deferred_radix
+        .delta16_radix_wire
+        .map_or(w_delta16_sym, |r| w_delta16_sym.min(r as f64));
+    let w_direct = deferred_radix
+        .direct_radix_wire
+        .map_or(w_direct_sym, |r| w_direct_sym.min(r as f64));
+    // Require at least a 2% margin (or configured `indirection_margin_percent()`, 3% Balanced /
+    // 5% Fast) on top-level pages so `Direct` wins near-ties for 3-5x faster decode; `0%` on
+    // sorted-unique `dict_page`s.
+    let margin_pct = if is_sorted_unique {
+        0
+    } else {
+        config.indirection_margin_percent().max(2)
+    };
+    w_delta16 < w_direct * ((100 - margin_pct) as f64 / 100.0)
+}
+
+fn plan_tier2_framed(
+    sample: &AnchorSample<'_>,
+    target_row_count: usize,
+    target_raw_bytes: usize,
+    deferred_radix: Tier1Deferred,
+    config: &CodecConfig,
+    is_sorted_unique: bool,
+) -> FramedPlan {
+    let body = PostCpBody::compute(sample, target_raw_bytes, config);
+    let is_delta16 = config.allow_prefix_framing()
+        && sample.delta16_saved_bytes > 0
+        && sample.sampled_body_bytes > 0
+        && body.body_bytes > 0
+        && should_pick_delta16_tier2(
+            sample,
+            body,
+            target_row_count,
+            deferred_radix,
+            config,
+            is_sorted_unique,
+        );
+
+    let skip_symbol = symbol_cannot_amortize_exact(
+        sample,
+        target_row_count,
+        is_delta16,
+        body.cp_len as usize,
+        config,
+    );
+    if is_delta16 {
+        FramedPlan::Delta16 { skip_symbol }
+    } else {
+        FramedPlan::Direct { skip_symbol }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::inspect::{GOLDEN_RATIO_64, collect_anchor_sample, smooth_chunk_count};
     use super::*;
-    use crate::CodecConfig;
     use crate::util::input::SliceRows;
+    use crate::{CodecConfig, DecodeOptions, FrseCodec, FrsePage};
 
     #[test]
-    fn adaptive_chunk_sampling_and_holdout_eval_cap() {
+    fn adaptive_chunk_sampling_and_zero_bpe_plan_stay_bounded() {
         let storage: Vec<[u8; 8]> = (0..262_144usize)
             .map(|i| (i as u64).to_le_bytes())
             .collect();
         let all_refs: Vec<&[u8]> = storage.iter().map(<[u8; 8]>::as_slice).collect();
+        let config = CodecConfig::default();
 
         for row_count in [4_096usize, 16_384, 65_536, 262_144] {
             let expected_chunks = smooth_chunk_count(row_count, row_count, row_count * 8);
@@ -1699,58 +1308,92 @@ mod tests {
                 collect_anchor_sample(&SliceRows::new(&all_refs[..row_count], None).expect("rows"));
             assert_eq!(sample.chunk_count as usize, expected_chunks);
             assert_eq!(sample.sampled_slots as usize, expected_chunks * CHUNK_ROWS);
-
-            let holdout = split_holdout_chunks(&sample.sample_slots);
-            assert_eq!(holdout.mine_rows.len(), (expected_chunks / 2) * CHUNK_ROWS);
-            assert!(
-                holdout.eval_slots.len() <= HOLDOUT_EVAL_CHUNKS_MAX * HOLDOUT_EVAL_CHUNK_ROWS,
-                "eval_slots ({}) must stay capped at <= {} rows for {row_count}-row block",
-                holdout.eval_slots.len(),
-                HOLDOUT_EVAL_CHUNKS_MAX * HOLDOUT_EVAL_CHUNK_ROWS
-            );
-            assert_eq!(
-                holdout.eval_slots.len() % STRIDE8_ROWS,
-                0,
-                "eval_slots must preserve STRIDE8_ROWS alignment"
+            assert_ne!(
+                plan_block(&sample, &config, WholeDictionaryCandidate::Included),
+                BlockPlan::WholeDictionary
             );
         }
     }
 
     #[test]
-    fn whole_dictionary_fast_path_rejects_mostly_unique_bimodal_sample() {
-        let row_count = 16_384usize;
+    fn tier0_picks_repeated_urls_and_rejects_high_unique_random_bimodal() {
+        let config = CodecConfig::default();
+
+        // 1. Repeated Twitter-style URLs (~20% distinct, long shared prefix -> AppsStorefree class)
+        //    must pick WholeDictionary.
+        let url_pool: Vec<Vec<u8>> = (0..800usize)
+            .map(|i| {
+                format!(
+                    "http://twitter.com/AppsStorefree/status/{:018}",
+                    100_000_000_000_000_000u64 + (i as u64) * 7919
+                )
+                .into_bytes()
+            })
+            .collect();
+        let repeated_urls: Vec<&[u8]> = (0..4_096usize)
+            .map(|i| url_pool[(i * 13) % url_pool.len()].as_slice())
+            .collect();
+        let url_sample =
+            collect_anchor_sample(&SliceRows::new(&repeated_urls, None).expect("rows"));
+        assert_eq!(
+            plan_block(&url_sample, &config, WholeDictionaryCandidate::Included),
+            BlockPlan::WholeDictionary,
+            "repeated URLs with strong sorted-dict prefix sharing must pick WholeDictionary"
+        );
+
+        // 2. Bimodal 30% hot short enum + 70% unique high-entropy strings (no shared prefix) must
+        //    reject WholeDictionary.
         let mut h = 0xD1B5_4A32_D192_ED03u64;
-        let storage: Vec<Vec<u8>> = (0..row_count)
+        let bimodal_storage: Vec<Vec<u8>> = (0..16_384usize)
             .map(|i| {
                 h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 if (h >> 56) % 10 < 3 {
-                    let key = (h >> 32) % 50;
-                    format!("hot-key-value-padding-{key:04}").into_bytes()
+                    format!("hot_{:02}", (h >> 32) % 4).into_bytes()
                 } else {
-                    format!("unique-row-value-padding-{i:08}").into_bytes()
+                    let mut row = Vec::with_capacity(24);
+                    let mut x = (i as u64 + 1).wrapping_mul(GOLDEN_RATIO_64);
+                    for _ in 0..24 {
+                        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        row.push(b'!' + ((x >> 56) as u8 % 90));
+                    }
+                    row
                 }
             })
             .collect();
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
-        let config = CodecConfig::default();
-        let mut scratch = EncodeScratch::default();
-        let choice = select_anchor_mode(
-            &sample,
-            &config,
-            WholeDictionaryCandidate::Included,
-            &mut scratch,
+        let bimodal_refs: Vec<&[u8]> = bimodal_storage.iter().map(Vec::as_slice).collect();
+        let bimodal_sample =
+            collect_anchor_sample(&SliceRows::new(&bimodal_refs, None).expect("rows"));
+        assert_ne!(
+            plan_block(&bimodal_sample, &config, WholeDictionaryCandidate::Included),
+            BlockPlan::WholeDictionary,
+            "30% hot + 70% unique prefix-free bimodal block must reject WholeDictionary"
         );
-        assert!(
-            !matches!(choice, AnchorChoice::WholeDictionary { fallback: None }),
-            "mostly-unique bimodal sample must never take the fallback-less WholeDictionary fast-path"
+    }
+
+    #[test]
+    fn tiny_incompressible_block_sets_skip_symbol_while_compressible_single_row_trains() {
+        let config = CodecConfig::default();
+
+        // Tiny 4-row distinct ASCII block (24 B total, 20 distinct bytes): sym_wire_floor >= 64 > 24.
+        let tiny: &[&[u8]] = &[b"abcdef", b"ghijkl", b"mnopqr", b"stuvwx"];
+        let tiny_sample = collect_anchor_sample(&SliceRows::new(tiny, None).expect("rows"));
+        assert_eq!(
+            plan_block(&tiny_sample, &config, WholeDictionaryCandidate::Included),
+            BlockPlan::Framed(FramedPlan::Direct { skip_symbol: true })
+        );
+
+        // Single 256-byte repetitive row (1 distinct byte): sym_wire_floor = 38 << 256 -> trains!
+        let rep = vec![b'a'; 256];
+        let single: &[&[u8]] = &[rep.as_slice()];
+        let single_sample = collect_anchor_sample(&SliceRows::new(single, None).expect("rows"));
+        assert_eq!(
+            plan_block(&single_sample, &config, WholeDictionaryCandidate::Included),
+            BlockPlan::Framed(FramedPlan::Direct { skip_symbol: false })
         );
     }
 
     #[test]
     fn byte_budgeted_sampling_caps_long_strings_and_roundtrips_small_and_large_rows() {
-        use crate::{DecodeOptions, FrseCodec, FrsePage};
-
         let mut h = GOLDEN_RATIO_64;
         let long_storage: Vec<Vec<u8>> = (0..64)
             .map(|i| {
@@ -1768,10 +1411,6 @@ mod tests {
         let long_refs: Vec<&[u8]> = long_storage.iter().map(Vec::as_slice).collect();
         let long_sample = collect_anchor_sample(&SliceRows::new(&long_refs, None).expect("rows"));
         assert_eq!(long_sample.sampled_slots as usize, 64);
-        assert_eq!(
-            cap_eval_slots(&long_sample.sample_slots).0.len(),
-            STRIDE8_ROWS
-        );
 
         let codec = FrseCodec::default();
         let long_buf = codec.encode(&long_refs).expect("long encode");
@@ -1811,8 +1450,6 @@ mod tests {
 
     #[test]
     fn small_10row_10kib_dup_json_picks_whole_dictionary() {
-        use crate::{AnchorMode, DecodeOptions, FrseCodec, FrsePage};
-
         let make_json = |id: usize| -> Vec<u8> {
             let mut doc = format!("{{\"template_id\":{id},\"items\":[");
             while doc.len() < 10_000 {
@@ -1843,6 +1480,266 @@ mod tests {
         let (mut data, mut offsets) = (Vec::new(), Vec::new());
         page.decode().all(&mut data, &mut offsets);
         for (i, &expected) in rows.iter().enumerate() {
+            assert_eq!(
+                &data[offsets[i] as usize..offsets[i + 1] as usize],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn tier1_short_circuits_clean_radix_and_handles_shift_fallback() {
+        let config = CodecConfig::default();
+        let mut h = GOLDEN_RATIO_64;
+        let hex = b"0123456789abcdef";
+        let hex_storage: Vec<Vec<u8>> = (0..4_096usize)
+            .map(|_| {
+                (0..64)
+                    .map(|_| {
+                        h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        hex[(h >> 60) as usize]
+                    })
+                    .collect()
+            })
+            .collect();
+        let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
+        let hex_sample = collect_anchor_sample(&SliceRows::new(&hex_refs, None).expect("rows"));
+        let (plan, prebuilt) = plan_block_for_encode(
+            &hex_sample,
+            &config,
+            WholeDictionaryCandidate::Included,
+            false,
+        );
+        assert!(matches!(plan, BlockPlan::Framed(FramedPlan::RadixFast(_))));
+        assert!(matches!(prebuilt, Some(PrebuiltRadixPlan::DirectPlain(_))));
+
+        // Distribution shift: first 80% pure 64B hex, last 20% non-hex UTF-8 text.
+        // Even if the sample picks `DirectPlain`, full-block encode must roll back cleanly.
+        let mut shift_storage = hex_storage;
+        for row in shift_storage.iter_mut().skip(3_200) {
+            *row = b"shifted-non-hex-utf8-payload-\xE2\x9C\x93-fallback-test".to_vec();
+        }
+        let shift_refs: Vec<&[u8]> = shift_storage.iter().map(Vec::as_slice).collect();
+        let buf = FrseCodec::default()
+            .encode(&shift_refs)
+            .expect("encode shift");
+        let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("open shift");
+        let (mut data, mut offsets) = (Vec::new(), Vec::new());
+        page.decode().all(&mut data, &mut offsets);
+        for (i, &expected) in shift_refs.iter().enumerate() {
+            assert_eq!(
+                &data[offsets[i] as usize..offsets[i + 1] as usize],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn tier2_delta16_fragmentation_prefers_direct_on_short_lcp_and_keeps_prefix_heavy() {
+        let config = CodecConfig::default().with_whole_dictionary(false);
+
+        // 1. Short-LCP sorted handles (`~15%` adjacent overlap, mid-word splits, no exact dups):
+        //    must prefer `Direct` over `Delta16` to avoid BPE phrase fragmentation.
+        let mut h = 0xCAFE_BABE_DEAD_BEEFu64;
+        let alpha = b"abcdefghijklmnopqrstuvwxyz";
+        let mut handles: Vec<Vec<u8>> = (0..2_048usize)
+            .map(|i| {
+                let mut row = Vec::with_capacity(28);
+                for _ in 0..16 {
+                    h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    row.push(alpha[((h >> 56) as usize) % alpha.len()]);
+                }
+                row.extend_from_slice(format!("_user_{:04}", i).as_bytes());
+                row
+            })
+            .collect();
+        handles.sort();
+        handles.dedup();
+        let handle_refs: Vec<&[u8]> = handles.iter().map(Vec::as_slice).collect();
+        let handle_sample =
+            collect_anchor_sample(&SliceRows::new(&handle_refs, None).expect("rows"));
+        assert!(
+            handle_sample.delta16_saved_bytes > 0 && handle_sample.delta16_split_rows > 0,
+            "short-LCP handles must exercise mid-row Delta16 splits"
+        );
+        assert!(
+            matches!(
+                plan_block(&handle_sample, &config, WholeDictionaryCandidate::Excluded),
+                BlockPlan::Framed(FramedPlan::Direct { .. })
+            ),
+            "short-LCP sorted handles must prefer Direct over Delta16"
+        );
+
+        // 2. Prefix-heavy sorted warehouse paths with variable-length non-radix text tails
+        //    (`~65%` post-const_prefix overlap): must keep Tier-2 `Delta16`.
+        let exts = [
+            "summary.parquet",
+            "metrics_hourly.json",
+            "audit_v2.csv",
+            "events_stream.arrow",
+        ];
+        let mut paths: Vec<Vec<u8>> = (0..2_048usize)
+            .map(|i| {
+                let grp = i / 16;
+                format!(
+                    "/warehouse/tenant-{grp:03}_cluster-{:02}/dataset-{:02}/partition-{:02}/chunk-{i:05}_{}",
+                    (grp * 17) % 97,
+                    (i / 8) % 16,
+                    (i / 4) % 8,
+                    exts[(i * 7 + grp) % exts.len()]
+                )
+                .into_bytes()
+            })
+            .collect();
+        paths.sort();
+        let path_refs: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+        let path_sample = collect_anchor_sample(&SliceRows::new(&path_refs, None).expect("rows"));
+        let path_plan = plan_block(&path_sample, &config, WholeDictionaryCandidate::Excluded);
+        assert!(
+            matches!(path_plan, BlockPlan::Framed(FramedPlan::Delta16 { .. })),
+            "prefix-heavy sorted paths must keep Delta16, got {path_plan:?}"
+        );
+    }
+
+    #[test]
+    fn tier0_sorted_run_tiny_enum_picks_whole_dictionary() {
+        let config = CodecConfig::default();
+        // `transcript_support_level`-style sorted-run tiny enum (1-4 B labels in ~128-row runs):
+        // Tier 0 must price Delta16's standalone 16-row leaders + `plen` + `tok_counts` honestly
+        // so `WholeDictionary` (`MiniBlockIds` RLE-collapsing 64-row constant runs) wins.
+        let labels: [&[u8]; 6] = [b"tsl1", b"tsl2", b"tsl3", b"tsl4", b"tsl5", b"tsNA"];
+        let rows: Vec<&[u8]> = (0..16_384usize)
+            .map(|i| labels[(i / 128) % labels.len()])
+            .collect();
+        let sample = collect_anchor_sample(&SliceRows::new(&rows, None).expect("rows"));
+        assert_eq!(
+            plan_block(&sample, &config, WholeDictionaryCandidate::Included),
+            BlockPlan::WholeDictionary,
+            "sorted-run tiny enum must pick WholeDictionary instead of Delta16+Raw"
+        );
+        let buf = FrseCodec::default().encode(&rows).expect("encode enum");
+        assert_eq!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    }
+
+    #[test]
+    fn tier0_and_post_dedup_reject_high_distinct_bimodal_with_giant_outlier() {
+        use super::super::anchor::deduplicate_whole_dictionary_rows;
+
+        let config = CodecConfig::default();
+        // ~93% distinct short rows (~20 B) + a single 600 KB outlier blob (LoDa class).
+        // Even if the stratified sample misses the 600 KB outlier, scaling `exact_total_raw_bytes`
+        // by the sample retention ratio keeps Tier-0 honest, and post-dedup mirrors the guard.
+        let mut storage: Vec<Vec<u8>> = (0..4_096usize)
+            .map(|i| {
+                let id = if i % 14 == 0 { i / 14 } else { 10_000 + i };
+                format!("loc_tag_{id:08}_xyz").into_bytes()
+            })
+            .collect();
+        let mut outlier = Vec::with_capacity(600_000);
+        let mut x = GOLDEN_RATIO_64;
+        for _ in 0..600_000 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            outlier.push(b'a' + ((x >> 56) as u8 % 26));
+        }
+        // Place the outlier at an index outside the first chunk so stratified sampling can miss it.
+        storage[2_017] = outlier;
+
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let rows = SliceRows::new(&refs, None).expect("rows");
+        let sample = collect_anchor_sample(&rows);
+        assert_ne!(
+            plan_block(&sample, &config, WholeDictionaryCandidate::Included),
+            BlockPlan::WholeDictionary,
+            "93%-distinct bimodal block with 600 KB outlier must reject WholeDictionary in Tier 0"
+        );
+        assert!(
+            deduplicate_whole_dictionary_rows(&rows).is_none(),
+            "post-dedup high-uniqueness guard must also reject 93%-distinct bimodal outlier block"
+        );
+    }
+
+    fn synthetic_twimg_urls(count: usize) -> Vec<Vec<u8>> {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-~.";
+        let exts = [
+            "_normal.jpeg",
+            "_bigger.png",
+            "_mini.jpg",
+            "_profile.webp",
+            "_400x400.JPG",
+        ];
+        let mut h = GOLDEN_RATIO_64;
+        let mut urls: Vec<Vec<u8>> = (0..count)
+            .map(|i| {
+                let id = 378_800_000_000_000_000u64 + (i as u64) * 97_531;
+                let slug: String = (0..24 + (i % 15))
+                    .map(|_| {
+                        h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        char::from(alphabet[(h >> 56) as usize % alphabet.len()])
+                    })
+                    .collect();
+                let ext = exts[i % exts.len()];
+                format!("https://pbs.twimg.com/profile_images/{id}/{slug}{ext}").into_bytes()
+            })
+            .collect();
+        urls.sort();
+        urls
+    }
+
+    #[test]
+    fn sorted_unique_dict_page_selects_delta16_for_variable_digit_urls() {
+        let config = CodecConfig::default();
+        // Sorted unique `pbs.twimg.com`-style URLs: after `const_prefix` strips
+        // `"https://pbs.twimg.com/profile_images/"`, adjacent sorted entries share ~10-12 leading
+        // variable digits (`~18-20%` of the ~60B body, below the top-level 25% / 16B cliffs)
+        // followed by variable-length mixed-alphabet filenames (so Tier 2 decides, not Radix).
+        let unique_urls = synthetic_twimg_urls(2_048);
+        let unique_refs: Vec<&[u8]> = unique_urls.iter().map(Vec::as_slice).collect();
+        let dict_sample = collect_anchor_sample(&SliceRows::new(&unique_refs, None).expect("rows"));
+        let framed_cfg = config.with_whole_dictionary(false);
+        let (sorted_plan, _) = plan_block_for_encode(
+            &dict_sample,
+            &framed_cfg,
+            WholeDictionaryCandidate::Excluded,
+            true,
+        );
+        assert!(matches!(
+            sorted_plan,
+            BlockPlan::Framed(FramedPlan::Delta16 { .. })
+        ));
+        let (top_level_plan, _) = plan_block_for_encode(
+            &dict_sample,
+            &framed_cfg,
+            WholeDictionaryCandidate::Excluded,
+            false,
+        );
+        assert!(matches!(
+            top_level_plan,
+            BlockPlan::Framed(FramedPlan::Direct { .. })
+        ));
+
+        let repeated: Vec<&[u8]> = (0..12_288usize)
+            .map(|i| {
+                if i % 3 == 0 {
+                    unique_refs[(i * 7) % 128]
+                } else {
+                    unique_refs[(i / 3) % unique_refs.len()]
+                }
+            })
+            .collect();
+        let buf = FrseCodec::default()
+            .encode(&repeated)
+            .expect("encode repeated twimg URLs");
+        let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("open");
+        assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
+        let crate::block::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } =
+            crate::block::layout::ValidatedLayout::parse(buf.as_bytes()).expect("parsed layout")
+        else {
+            panic!("expected WholeDictionary layout");
+        };
+        assert_eq!(dict_layout.header.anchor_mode, AnchorMode::Delta16);
+        let (mut data, mut offsets) = (Vec::new(), Vec::new());
+        page.decode().all(&mut data, &mut offsets);
+        for (i, &expected) in repeated.iter().enumerate() {
             assert_eq!(
                 &data[offsets[i] as usize..offsets[i + 1] as usize],
                 expected

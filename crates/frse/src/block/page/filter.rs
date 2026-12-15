@@ -4,9 +4,10 @@
 //! - Selection-mask pushdown ([`PageFilter::with_selection_mask`]) and row-range restriction
 //!   ([`PageFilter::with_row_range`]).
 //! - ASCII case-insensitive mode ([`PageFilter::ignore_ascii_case`]).
-//! - `O(log D)` binary-search / `O(D)` dictionary-evaluated `WholeDictionary` filters.
+//! - `O(log D)` binary-search and recursive `DICT_PAGE`-delegated `WholeDictionary` filters.
 //! - Unified `<= 16B` exact and `> 16B` 16-byte-window `NfaFilter` compressed-domain prefilter
-//!   for `Symbol` residuals.
+//!   for `Direct + Symbol` residuals, compressed-domain SIMD filters for `Direct + Radix`, and
+//!   quarter-skipping in-place chaining for `Delta16`.
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -15,19 +16,19 @@ use std::ops::{Bound, Range};
 use fearless_simd::{Level, dispatch};
 
 use super::{
-    FramedPrefixView, FrsePage, ParsedRadixMeta, PrefixCursor, RadixGroupCtx, RadixPayloadView,
-    RawPayloadView, SymbolPayloadView, bitmap_words, compute_radix_group_spans,
-    with_optional_page_symbol_table, with_page_radix_exceptions, with_page_symbol_table,
+    FramedPage, FrsePage, GroupLens, PageKind, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
+    RadixGroupBuf, RadixGroupCtx, RadixMultiPrefixView, SymbolPayloadView, WholeDictPage,
+    bitmap_words, compute_radix_group_spans, decode_radix_row_prefix, fill_cp_res_lens,
+    fill_rmp_res_lens, radix_row_starts_with, sorted_binary_search, sorted_partition_point_le,
+    sorted_partition_point_lt,
 };
-use crate::block::anchor_view::{AnchorView, FlatAnchorView};
-use crate::block::layout::{
-    AnchorEncoding, BlockHeader, PrefixLayout, ResidualLayout, SectionSpan, ValidatedLayout,
-};
+use crate::block::DELTA16_GROUP_SIZE;
+use crate::block::layout::ResidualLayout;
 use crate::block::like::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::radix::{
     NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet, Radix64SimdRegisters, RadixExceptions,
-    SkeletonSimdRegisters, decode_nibble16_scalar, decode_radix64_scalar, decode_radix64_simd,
+    SkeletonSimdRegisters, decode_radix64_scalar, decode_radix64_simd,
     nibble16_compressed_contains_simd,
 };
 use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
@@ -44,7 +45,6 @@ use crate::util::bitmap::{
 };
 use crate::util::bytes::{PreparedSubstring, next_prefix_upper_bound};
 use crate::util::indexed_packed::IndexedPackedU32;
-use crate::util::narrow;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
@@ -135,6 +135,12 @@ impl<'a> PageFilter<'a> {
         self
     }
 
+    #[inline(always)]
+    const fn with_ignore_ascii_case(mut self, ignore: bool) -> Self {
+        self.ignore_ascii_case = ignore;
+        self
+    }
+
     fn run_filter(
         &self,
         output_bitmap: &mut Vec<u64>,
@@ -183,11 +189,7 @@ impl<'a> PageFilter<'a> {
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn eq(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
         self.run_filter(output_bitmap, |mask, out| {
-            if self.ignore_ascii_case {
-                filter_eq_ci(self.page, needle, mask, out)
-            } else {
-                filter_eq_exact(self.page, needle, mask, out)
-            }
+            filter_eq(self.page, needle, self.ignore_ascii_case, mask, out)
         })
     }
 
@@ -197,11 +199,7 @@ impl<'a> PageFilter<'a> {
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn ne(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
         self.run_filter(output_bitmap, |mask, out| {
-            if self.ignore_ascii_case {
-                filter_eq_ci(self.page, needle, mask, out)?;
-            } else {
-                filter_eq_exact(self.page, needle, mask, out)?;
-            }
+            filter_eq(self.page, needle, self.ignore_ascii_case, mask, out)?;
             invert_within_active(self.page, mask, out);
             Ok(())
         })
@@ -294,9 +292,9 @@ impl<'a> PageFilter<'a> {
 
     /// Vectorized `LIKE '%needle%'` substring filter (honors [`Self::ignore_ascii_case`]).
     ///
-    /// Uses `NfaFilter` directly for `<= 16B` needles on `Symbol` residuals, and runs `NfaFilter`
-    /// on `needle[..16]` as a compressed-domain prefilter for `> 16B` needles before verifying
-    /// candidate rows.
+    /// Uses `NfaFilter` directly for `<= 16B` needles on `Direct + Symbol` residuals, and runs
+    /// `NfaFilter` on `needle[..16]` as a compressed-domain prefilter for `> 16B` needles before
+    /// verifying candidate rows.
     ///
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
@@ -360,24 +358,48 @@ impl<'a> PageFilter<'a> {
 // Shared active-row, WholeDictionary, and Direct+Symbol verdict helpers
 // ================================================================================================
 
+/// Borrowed `Copy` context bundling a `FramedPage` with its optional caller `selection_mask`.
+#[derive(Clone, Copy)]
+struct FramedScan<'a> {
+    fp: FramedPage<'a>,
+    selection_mask: Option<&'a [u64]>,
+}
+
+impl<'a> FramedScan<'a> {
+    #[inline(always)]
+    const fn new(fp: FramedPage<'a>, selection_mask: Option<&'a [u64]>) -> Self {
+        Self { fp, selection_mask }
+    }
+
+    #[inline(always)]
+    fn active_word(self, word_idx: usize) -> u64 {
+        let valid = self
+            .fp
+            .validity()
+            .word(word_idx, self.fp.num_rows() as usize);
+        self.selection_mask.map_or(valid, |m| m[word_idx] & valid)
+    }
+
+    #[inline]
+    fn fill_all_active(self, out: &mut [u64]) {
+        let words = bitmap_words(self.fp.num_rows() as usize);
+        for (g, out_word) in out.iter_mut().enumerate().take(words) {
+            *out_word = self.active_word(g);
+        }
+    }
+}
+
 fn filter_all_active_valid(
     page: FrsePage<'_>,
     selection_mask: Option<&[u64]>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    let row_count = page.row_count() as usize;
-    let words = bitmap_words(row_count);
-    if let Some(m) = selection_mask
-        && m.len() < words
-    {
-        return Err(FrseError::buffer_too_small(words as u64));
-    }
-    init_bitmap(out, row_count);
-    if page.all_null() {
+    if !prepare_output(page, selection_mask, out)? {
         return Ok(());
     }
+    let row_count = page.row_count() as usize;
     let validity = page.page_validity();
-    for (word_idx, dst) in out.iter_mut().enumerate().take(words) {
+    for (word_idx, dst) in out.iter_mut().enumerate().take(bitmap_words(row_count)) {
         let valid = validity.word(word_idx, row_count);
         *dst = selection_mask.map_or(valid, |m| m[word_idx] & valid);
     }
@@ -386,21 +408,12 @@ fn filter_all_active_valid(
 
 fn invert_within_active(page: FrsePage<'_>, selection_mask: Option<&[u64]>, out: &mut [u64]) {
     let row_count = page.row_count() as usize;
-    let words = bitmap_words(row_count);
     let validity = page.page_validity();
-    for (word_idx, dst) in out.iter_mut().enumerate().take(words) {
+    for (word_idx, dst) in out.iter_mut().enumerate().take(bitmap_words(row_count)) {
         let valid = validity.word(word_idx, row_count);
         let active = selection_mask.map_or(valid, |m| m[word_idx] & valid);
         *dst = active & !*dst;
     }
-}
-
-#[inline(always)]
-fn active_word(page: FrsePage<'_>, selection_mask: Option<&[u64]>, word_idx: usize) -> u64 {
-    let valid = page
-        .page_validity()
-        .word(word_idx, page.row_count() as usize);
-    selection_mask.map_or(valid, |m| m[word_idx] & valid)
 }
 
 fn prepare_output(
@@ -419,44 +432,38 @@ fn prepare_output(
     Ok(row_count > 0 && !page.all_null())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal WholeDictionary anchor filter"
-)]
-fn filter_whole_dict_by_anchor_pred(
-    page: FrsePage<'_>,
-    encoding: AnchorEncoding,
-    symbol_table: Option<SectionSpan>,
-    anchors_span: SectionSpan,
-    ids_span: SectionSpan,
+/// Open `MiniBlockIdsView` + `ActiveRows` for a `WholeDictionary` page and project matching IDs.
+fn project_whole_dict(
+    wd: WholeDictPage<'_>,
+    selection_mask: Option<&[u64]>,
+    project: impl FnOnce(MiniBlockIdsView<'_>, ActiveRows<'_>),
+) -> Result<(), FrseError> {
+    let ids = wd.ids_view()?;
+    let active = ActiveRows::new(
+        selection_mask,
+        wd.page.validity_bitmap(),
+        wd.page.row_count(),
+    )?;
+    project(ids, active);
+    Ok(())
+}
+
+/// Evaluate a filter on `WholeDictionary`'s embedded `Framed` `DICT_PAGE` to produce matching
+/// dictionary IDs, then project those hits through `MiniBlockIdsView`.
+fn filter_whole_dict_delegated(
+    wd: WholeDictPage<'_>,
     selection_mask: Option<&[u64]>,
     out: &mut [u64],
-    mut pred: impl FnMut(&[u8]) -> bool,
+    eval_dict: impl FnOnce(PageFilter<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
 ) -> Result<(), FrseError> {
-    let anchors = AnchorView::open_trusted(
-        encoding,
-        anchors_span.slice(page.bytes),
-        symbol_table.map(|s| s.slice(page.bytes)),
-    )?;
-    let ids = MiniBlockIdsView::open_trusted(
-        ids_span.slice(page.bytes),
-        page.row_count(),
-        anchors.len(),
-    )?;
-    let mut hit_bits = vec![0u64; bitmap_words(anchors.len() as usize)];
-    let mut any_hit = false;
-    anchors.for_each_entry(|id, entry| {
-        if pred(entry) {
-            set_bit(&mut hit_bits, id as usize);
-            any_hit = true;
-        }
-    });
-    if !any_hit {
+    let mut hit_bits = Vec::new();
+    eval_dict(wd.dict_page().filter(), &mut hit_bits)?;
+    if hit_bits.iter().all(|&w| w == 0) {
         return Ok(());
     }
-    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), page.row_count())?;
-    ids.filter_hit_set(&hit_bits, active, out);
-    Ok(())
+    project_whole_dict(wd, selection_mask, |ids, active| {
+        ids.filter_hit_set(&hit_bits, active, out);
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -465,67 +472,57 @@ enum TokenProbe {
     Last,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared Direct+Symbol verdict scanner across eq/range/in/prefix/suffix"
-)]
 fn scan_direct_symbol_verdicts(
-    page: FrsePage<'_>,
-    row_lens_span: SectionSpan,
-    symbol_table_span: SectionSpan,
-    payload_span: SectionSpan,
-    selection_mask: Option<&[u64]>,
+    scan: FramedScan<'_>,
     out: &mut [u64],
     probe: TokenProbe,
     build_verdicts: impl FnOnce(&SymbolTable, &mut Vec<Verdict>),
-    mut precheck: impl FnMut(u32) -> Option<bool>,
+    mut precheck: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
     mut check_undecided: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
 ) -> Result<(), FrseError> {
-    let num_rows = page.row_count();
-    let lens = IndexedPackedU32::open_trusted(row_lens_span.slice(page.bytes), num_rows)?;
-    let sym_view = SymbolPayloadView::open_trusted(payload_span.slice(page.bytes), num_rows)?;
-    with_page_symbol_table(symbol_table_span.slice(page.bytes), |table| {
+    let ResidualLayout::Symbol {
+        symbol_table,
+        payload,
+    } = scan.fp.layout.residuals
+    else {
+        unreachable!("scan_direct_symbol_verdicts requires ResidualLayout::Symbol");
+    };
+    let lens = scan.fp.row_lens()?;
+    let sym_view = scan.fp.symbol_view(payload)?;
+    scan.fp.with_symbol_table(symbol_table, |table| {
         with_query_scratch(
             |s| &s.verdicts,
             |vbuf| {
                 build_verdicts(table, vbuf);
                 let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+                let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
                 for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-                    let mut active = active_word(page, selection_mask, g);
+                    let mut active = scan.active_word(g);
                     if active == 0 {
                         continue;
                     }
-                    let glen = lens.unpack_group(g, &mut rlen_buf);
-                    let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-                    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                    tok_offsets[0] = sym_view.tok_counts.group_cum(g) as usize;
-                    for i in 0..glen {
-                        tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
-                    }
+                    let _ = lens.unpack_group(g, &mut rlen_buf);
+                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
                     let mut bits = 0u64;
                     while active != 0 {
                         let lane = active.trailing_zeros() as usize;
                         active &= active - 1;
                         let rlen = rlen_buf[lane];
-                        if let Some(decided) = precheck(rlen) {
-                            if decided {
-                                bits |= 1u64 << lane;
-                            }
-                            continue;
-                        }
-                        let tstart = tok_offsets[lane];
-                        let tend = tok_offsets[lane + 1];
-                        let probe_idx = match probe {
-                            TokenProbe::First => tstart,
-                            TokenProbe::Last => tend - 1,
-                        };
-                        let code = table.token_at(sym_view.stream, probe_idx);
-                        let matched = match vbuf[code] {
-                            Verdict::Reject => false,
-                            Verdict::Accept => true,
-                            Verdict::Undecided => {
-                                check_undecided(table, sym_view.stream, rlen, tstart..tend)
+                        let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                        let matched = match precheck(table, sym_view.stream, rlen, toks.clone()) {
+                            Some(decided) => decided,
+                            None => {
+                                let probe_idx = match probe {
+                                    TokenProbe::First => toks.start,
+                                    TokenProbe::Last => toks.end - 1,
+                                };
+                                match vbuf[table.token_at(sym_view.stream, probe_idx)] {
+                                    Verdict::Reject => false,
+                                    Verdict::Accept => true,
+                                    Verdict::Undecided => {
+                                        check_undecided(table, sym_view.stream, rlen, toks)
+                                    }
+                                }
                             }
                         };
                         if matched {
@@ -540,28 +537,102 @@ fn scan_direct_symbol_verdicts(
     Ok(())
 }
 
-// ================================================================================================
-// Equality (`eq` exact & ASCII CI)
-// ================================================================================================
+#[inline(always)]
+fn bytes_eq(a: &[u8], b: &[u8], ignore_ascii_case: bool) -> bool {
+    if ignore_ascii_case {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
 
-fn filter_framed_eq_empty(
-    page: FrsePage<'_>,
-    num_rows: u32,
-    row_lens: SectionSpan,
-    selection_mask: Option<&[u64]>,
+#[inline]
+fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    if ignore_ascii_case {
+        PreparedSubstring::<true>::new(needle).contains(haystack)
+    } else {
+        PreparedSubstring::<false>::new(needle).contains(haystack)
+    }
+}
+
+type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+/// Strip a known non-empty (or empty) leading `prefix` from `(lower, upper)` bounds.
+#[inline]
+fn strip_prefix_from_bounds<'b>(
+    prefix: &[u8],
+    lower: Bound<&'b [u8]>,
+    upper: Bound<&'b [u8]>,
+) -> Option<ByteBounds<'b>> {
+    let body_lower = match lower {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(lo) => {
+            let m = prefix.len().min(lo.len());
+            match prefix[..m].cmp(&lo[..m]) {
+                Ordering::Less => return None,
+                Ordering::Greater => Bound::Unbounded,
+                Ordering::Equal if lo.len() <= prefix.len() => Bound::Unbounded,
+                Ordering::Equal => Bound::Included(&lo[prefix.len()..]),
+            }
+        }
+        Bound::Excluded(lo) => {
+            let m = prefix.len().min(lo.len());
+            match prefix[..m].cmp(&lo[..m]) {
+                Ordering::Less => return None,
+                Ordering::Greater => Bound::Unbounded,
+                Ordering::Equal if lo.len() < prefix.len() => Bound::Unbounded,
+                Ordering::Equal if lo.len() == prefix.len() => Bound::Excluded(b"".as_slice()),
+                Ordering::Equal => Bound::Excluded(&lo[prefix.len()..]),
+            }
+        }
+    };
+    let body_upper = match upper {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(hi) => {
+            let m = prefix.len().min(hi.len());
+            match prefix[..m].cmp(&hi[..m]) {
+                Ordering::Greater => return None,
+                Ordering::Less => Bound::Unbounded,
+                Ordering::Equal if hi.len() < prefix.len() => return None,
+                Ordering::Equal if hi.len() == prefix.len() => Bound::Included(b"".as_slice()),
+                Ordering::Equal => Bound::Included(&hi[prefix.len()..]),
+            }
+        }
+        Bound::Excluded(hi) => {
+            let m = prefix.len().min(hi.len());
+            match prefix[..m].cmp(&hi[..m]) {
+                Ordering::Greater => return None,
+                Ordering::Less => Bound::Unbounded,
+                Ordering::Equal if hi.len() <= prefix.len() => return None,
+                Ordering::Equal => Bound::Excluded(&hi[prefix.len()..]),
+            }
+        }
+    };
+    Some((body_lower, body_upper))
+}
+
+fn filter_framed_by_row_len(
+    scan: FramedScan<'_>,
     out: &mut [u64],
+    mut pred: impl FnMut(u32) -> bool,
 ) -> Result<(), FrseError> {
-    let lens = IndexedPackedU32::open_trusted(row_lens.slice(page.bytes), num_rows)?;
+    let lens = scan.fp.row_lens()?;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let active = active_word(page, selection_mask, g);
+        let active = scan.active_word(g);
         if active == 0 {
             continue;
         }
         let glen = lens.unpack_group(g, &mut rlen_buf);
         let mut bits = 0u64;
         for (lane, &rlen) in rlen_buf[..glen].iter().enumerate() {
-            if rlen == 0 {
+            if pred(rlen) {
                 bits |= 1u64 << lane;
             }
         }
@@ -570,196 +641,118 @@ fn filter_framed_eq_empty(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal whole-dictionary exact equality filter"
-)]
-fn filter_whole_dict_eq(
-    page: FrsePage<'_>,
-    header: BlockHeader,
-    symbol_table: Option<SectionSpan>,
-    anchors: SectionSpan,
-    ids: SectionSpan,
-    needle: &[u8],
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) -> Result<(), FrseError> {
-    let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
-    let Ok(target_id) = anchor_view.binary_search(needle) else {
-        return Ok(());
-    };
-    let ids_view =
-        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-    ids_view.filter_id_eq(target_id, active, out);
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
-)]
-fn filter_eq_exact(
-    page: FrsePage<'_>,
-    needle: &[u8],
-    selection_mask: Option<&[u64]>,
-    out: &mut Vec<u64>,
-) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? || !page.prune().might_contain(needle) {
+fn filter_framed_nonempty_active(scan: FramedScan<'_>, out: &mut [u64]) -> Result<(), FrseError> {
+    if scan.fp.layout.const_prefix.is_some() && !scan.fp.layout.header.const_prefix_allows_empty() {
+        scan.fill_all_active(out);
         return Ok(());
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => filter_whole_dict_eq(
-            page,
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            needle,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::Framed {
-            header, row_lens, ..
-        } if needle.is_empty() => {
-            filter_framed_eq_empty(page, header.num_rows, row_lens, selection_mask, out)
-        }
-        ValidatedLayout::Framed {
-            prefix: None,
-            row_lens,
-            residuals:
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ..
-        } => {
-            let Ok(target_len) = u32::try_from(needle.len()) else {
-                return Ok(());
-            };
-            scan_direct_symbol_verdicts(
-                page,
-                row_lens,
-                symbol_table,
-                payload,
-                selection_mask,
-                out,
-                TokenProbe::First,
-                |t, v| {
-                    let _ = t.build_eq_verdicts(needle, v);
-                },
-                |rlen| (rlen != target_len).then_some(false),
-                |t, s, _, toks| symbol_early_exit_eq(t, s, toks, needle),
-            )
-        }
-        ValidatedLayout::Framed {
-            header,
-            prefix,
-            row_lens,
-            residuals:
-                ResidualLayout::Radix {
-                    mode,
-                    meta,
-                    exceptions,
-                    payload,
-                },
-            ..
-        } if !matches!(prefix, Some(PrefixLayout::PrefixDictionary { .. })) => filter_eq_radix(
-            page,
-            header.num_rows,
-            prefix,
-            row_lens,
-            mode,
-            meta,
-            exceptions,
-            payload,
-            needle,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::Framed { .. } => filter_framed_rows(
-            page,
-            selection_mask,
-            out,
-            Some(needle.len()..needle.len() + 1),
-            |row| row == needle,
-        ),
-    }
+    filter_framed_by_row_len(scan, out, |rlen| rlen > 0)
 }
 
-fn filter_eq_ci(
+// ================================================================================================
+// Equality (`eq` exact & ASCII CI)
+// ================================================================================================
+
+fn filter_eq(
     page: FrsePage<'_>,
     needle: &[u8],
+    ignore_ascii_case: bool,
     selection_mask: Option<&[u64]>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
     if !prepare_output(page, selection_mask, out)? {
         return Ok(());
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => filter_whole_dict_by_anchor_pred(
-            page,
-            header.anchor_encoding(),
-            symbol_table,
-            anchors,
-            ids,
-            selection_mask,
-            out,
-            |entry| entry.len() == needle.len() && entry.eq_ignore_ascii_case(needle),
-        ),
-        ValidatedLayout::Framed {
-            header, row_lens, ..
-        } if needle.is_empty() => {
-            filter_framed_eq_empty(page, header.num_rows, row_lens, selection_mask, out)
-        }
-        ValidatedLayout::Framed {
-            prefix: None,
-            row_lens,
-            residuals:
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ..
-        } => {
-            let Ok(target_len) = u32::try_from(needle.len()) else {
+    if !ignore_ascii_case && !page.prune().might_contain(needle) {
+        return Ok(());
+    }
+    match page.kind() {
+        PageKind::WholeDict(wd) if !ignore_ascii_case => {
+            let Ok(target_id) = sorted_binary_search(wd.dict_page(), needle)? else {
                 return Ok(());
             };
-            scan_direct_symbol_verdicts(
-                page,
-                row_lens,
-                symbol_table,
-                payload,
-                selection_mask,
-                out,
-                TokenProbe::First,
-                |t, v| {
-                    let _ = t.build_eq_ignore_ascii_case_verdicts(needle, v);
-                },
-                |rlen| (rlen != target_len).then_some(false),
-                |t, s, _, toks| symbol_early_exit_eq_ignore_ascii_case(t, s, toks, needle),
-            )
+            project_whole_dict(wd, selection_mask, |ids, active| {
+                ids.filter_id_eq(target_id, active, out);
+            })
         }
-        ValidatedLayout::Framed { .. } => filter_framed_rows(
-            page,
-            selection_mask,
+        PageKind::WholeDict(wd) => {
+            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+                f.ignore_ascii_case().eq(needle, hits)
+            })
+        }
+        PageKind::Framed(fp) => filter_eq_framed(
+            FramedScan::new(fp, selection_mask),
+            needle,
+            ignore_ascii_case,
             out,
-            Some(needle.len()..needle.len() + 1),
-            |row| row.eq_ignore_ascii_case(needle),
         ),
     }
+}
+
+fn filter_eq_framed(
+    scan: FramedScan<'_>,
+    needle: &[u8],
+    ignore_ascii_case: bool,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let cp = scan.fp.const_prefix();
+    if needle.is_empty() {
+        if !cp.is_empty() && !scan.fp.layout.header.const_prefix_allows_empty() {
+            return Ok(());
+        }
+        return filter_framed_by_row_len(scan, out, |rlen| rlen == 0);
+    }
+    let Ok(target_len) = u32::try_from(needle.len()) else {
+        return Ok(());
+    };
+    let body_needle = if cp.is_empty() {
+        needle
+    } else if needle.len() < cp.len() || !bytes_eq(&needle[..cp.len()], cp, ignore_ascii_case) {
+        return Ok(());
+    } else if needle.len() == cp.len() {
+        return filter_framed_by_row_len(scan, out, |rlen| rlen == target_len);
+    } else {
+        &needle[cp.len()..]
+    };
+
+    if scan.fp.layout.delta16_prefix_lens().is_none() {
+        match scan.fp.layout.residuals {
+            ResidualLayout::Symbol { .. } => {
+                return scan_direct_symbol_verdicts(
+                    scan,
+                    out,
+                    TokenProbe::First,
+                    |t, v| {
+                        if ignore_ascii_case {
+                            let _ = t.build_eq_ignore_ascii_case_verdicts(body_needle, v);
+                        } else {
+                            let _ = t.build_eq_verdicts(body_needle, v);
+                        }
+                    },
+                    |_, _, rlen, _| (rlen != target_len).then_some(false),
+                    |t, s, _, toks| {
+                        if ignore_ascii_case {
+                            symbol_early_exit_eq_ignore_ascii_case(t, s, toks, body_needle)
+                        } else {
+                            symbol_early_exit_eq(t, s, toks, body_needle)
+                        }
+                    },
+                );
+            }
+            ResidualLayout::Radix { .. } => {
+                if scan.fp.layout.radix_multi_prefix().is_some() {
+                    return filter_eq_radix_multi_prefix(scan, needle, ignore_ascii_case, out);
+                }
+                if !ignore_ascii_case {
+                    return filter_eq_direct_radix(scan, target_len, body_needle, out);
+                }
+            }
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } => {}
+        }
+    }
+    filter_framed_rows(scan, out, LenRange::exact(target_len), |row| {
+        bytes_eq(row, needle, ignore_ascii_case)
+    })
 }
 
 // ================================================================================================
@@ -781,46 +774,6 @@ fn matches_bounds(slice: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> boo
         }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal whole-dictionary range filter"
-)]
-fn filter_whole_dict_between(
-    page: FrsePage<'_>,
-    header: BlockHeader,
-    symbol_table: Option<SectionSpan>,
-    anchors: SectionSpan,
-    ids: SectionSpan,
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) -> Result<(), FrseError> {
-    let anchor_view = AnchorView::open_trusted(
-        header.anchor_encoding(),
-        anchors.slice(page.bytes),
-        symbol_table.map(|s| s.slice(page.bytes)),
-    )?;
-    let start = match lower {
-        Bound::Unbounded => 0,
-        Bound::Included(lo) => anchor_view.partition_point(|e| e < lo),
-        Bound::Excluded(lo) => anchor_view.partition_point(|e| e <= lo),
-    };
-    let end = match upper {
-        Bound::Unbounded => anchor_view.len(),
-        Bound::Included(hi) => anchor_view.partition_point(|e| e <= hi),
-        Bound::Excluded(hi) => anchor_view.partition_point(|e| e < hi),
-    };
-    if start >= end {
-        return Ok(());
-    }
-    let ids_view =
-        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-    ids_view.filter_id_range(start..end, active, out);
-    Ok(())
-}
-
 fn filter_between(
     page: FrsePage<'_>,
     lower: Bound<&[u8]>,
@@ -833,56 +786,92 @@ fn filter_between(
     {
         return Ok(());
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => filter_whole_dict_between(
-            page,
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            lower,
-            upper,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::Framed {
-            prefix: None,
-            row_lens,
-            residuals:
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ..
-        } => {
-            let empty_matches = matches_bounds(b"", lower, upper);
-            scan_direct_symbol_verdicts(
-                page,
-                row_lens,
-                symbol_table,
-                payload,
-                selection_mask,
-                out,
-                TokenProbe::First,
-                |t, v| {
-                    let _ = build_between_verdicts(t, lower, upper, v);
-                },
-                |rlen| (rlen == 0).then_some(empty_matches),
-                |t, s, _, toks| symbol_matches_bounds(t, s, toks, lower, upper),
-            )
-        }
-        ValidatedLayout::Framed { .. } => {
-            filter_framed_rows(page, selection_mask, out, None, |row| {
-                matches_bounds(row, lower, upper)
+    match page.kind() {
+        PageKind::WholeDict(wd) => {
+            let dict_page = wd.dict_page();
+            let start = match lower {
+                Bound::Unbounded => 0,
+                Bound::Included(lo) => sorted_partition_point_lt(dict_page, lo)?,
+                Bound::Excluded(lo) => sorted_partition_point_le(dict_page, lo)?,
+            };
+            let end = match upper {
+                Bound::Unbounded => wd.dict_count(),
+                Bound::Included(hi) => sorted_partition_point_le(dict_page, hi)?,
+                Bound::Excluded(hi) => sorted_partition_point_lt(dict_page, hi)?,
+            };
+            if start >= end {
+                return Ok(());
+            }
+            project_whole_dict(wd, selection_mask, |ids, active| {
+                ids.filter_id_range(start..end, active, out);
             })
         }
+        PageKind::Framed(fp) => {
+            filter_between_framed(FramedScan::new(fp, selection_mask), lower, upper, out)
+        }
     }
+}
+
+fn filter_between_framed(
+    scan: FramedScan<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    if scan.fp.layout.radix_multi_prefix().is_some()
+        && matches!(scan.fp.layout.residuals, ResidualLayout::Radix { .. })
+    {
+        return filter_between_radix_multi_prefix(scan, lower, upper, out);
+    }
+    let cp = scan.fp.const_prefix();
+    let empty_matches = matches_bounds(b"", lower, upper);
+    let (body_lower, body_upper) = if cp.is_empty() {
+        (lower, upper)
+    } else {
+        let allows_empty = scan.fp.layout.header.const_prefix_allows_empty();
+        let Some(bounds) = strip_prefix_from_bounds(cp, lower, upper) else {
+            if empty_matches && allows_empty {
+                return filter_framed_by_row_len(scan, out, |rlen| rlen == 0);
+            }
+            return Ok(());
+        };
+        if matches!(bounds, (Bound::Unbounded, Bound::Unbounded)) {
+            if empty_matches || !allows_empty {
+                scan.fill_all_active(out);
+                return Ok(());
+            }
+            return filter_framed_nonempty_active(scan, out);
+        }
+        bounds
+    };
+
+    if scan.fp.layout.delta16_prefix_lens().is_none()
+        && matches!(scan.fp.layout.residuals, ResidualLayout::Symbol { .. })
+    {
+        let cp_len_u32 = scan.fp.cp_len();
+        let exact_cp_matches = !cp.is_empty() && matches_bounds(cp, lower, upper);
+        return scan_direct_symbol_verdicts(
+            scan,
+            out,
+            TokenProbe::First,
+            |t, v| {
+                let _ = build_between_verdicts(t, body_lower, body_upper, v);
+            },
+            |_, _, rlen, _| {
+                if rlen == 0 {
+                    Some(empty_matches)
+                } else if cp_len_u32 > 0 && rlen == cp_len_u32 {
+                    Some(exact_cp_matches)
+                } else {
+                    None
+                }
+            },
+            |t, s, _, toks| symbol_matches_bounds(t, s, toks, body_lower, body_upper),
+        );
+    }
+    filter_framed_rows(scan, out, LenRange::ANY, |row| {
+        matches_bounds(row, lower, upper)
+    })
 }
 
 #[inline]
@@ -957,43 +946,6 @@ fn build_between_verdicts<'v>(
 // IN values
 // ================================================================================================
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal whole-dictionary exact IN-set filter"
-)]
-fn filter_whole_dict_in_exact(
-    page: FrsePage<'_>,
-    header: BlockHeader,
-    symbol_table: Option<SectionSpan>,
-    anchors: SectionSpan,
-    ids: SectionSpan,
-    needles: &[&[u8]],
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) -> Result<(), FrseError> {
-    let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
-    let mut hit_bits = vec![0u64; bitmap_words(anchor_view.len() as usize)];
-    let mut any = false;
-    for &needle in needles {
-        if let Ok(id) = anchor_view.binary_search(needle) {
-            set_bit(&mut hit_bits, id as usize);
-            any = true;
-        }
-    }
-    if !any {
-        return Ok(());
-    }
-    let ids_view =
-        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-    ids_view.filter_hit_set(&hit_bits, active, out);
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
-)]
 fn filter_in_values(
     page: FrsePage<'_>,
     needles: &[&[u8]],
@@ -1005,140 +957,133 @@ fn filter_in_values(
         return Ok(());
     }
     if needles.len() == 1 {
-        return if ignore_ascii_case {
-            filter_eq_ci(page, needles[0], selection_mask, out)
-        } else {
-            filter_eq_exact(page, needles[0], selection_mask, out)
-        };
+        return filter_eq(page, needles[0], ignore_ascii_case, selection_mask, out);
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } if !ignore_ascii_case => filter_whole_dict_in_exact(
-            page,
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            needles,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => filter_whole_dict_by_anchor_pred(
-            page,
-            header.anchor_encoding(),
-            symbol_table,
-            anchors,
-            ids,
-            selection_mask,
-            out,
-            |entry| {
-                needles
-                    .iter()
-                    .any(|&n| entry.len() == n.len() && entry.eq_ignore_ascii_case(n))
-            },
-        ),
-        ValidatedLayout::Framed {
-            prefix: None,
-            row_lens,
-            residuals:
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ..
-        } if !ignore_ascii_case => filter_in_direct_symbol(
-            page,
-            row_lens,
-            symbol_table,
-            payload,
-            needles,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::Framed { .. } => {
-            let min_len = needles.iter().map(|n| n.len()).min().unwrap_or(0);
-            let max_len = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-            filter_framed_rows(
-                page,
-                selection_mask,
-                out,
-                Some(min_len..max_len.saturating_add(1)),
-                |row| {
-                    if ignore_ascii_case {
-                        needles
-                            .iter()
-                            .any(|&n| row.len() == n.len() && row.eq_ignore_ascii_case(n))
-                    } else {
-                        needles.contains(&row)
-                    }
-                },
-            )
+    match page.kind() {
+        PageKind::WholeDict(wd) if !ignore_ascii_case => {
+            let dict_page = wd.dict_page();
+            let mut hit_bits = vec![0u64; bitmap_words(wd.dict_count() as usize)];
+            let mut any = false;
+            for &needle in needles {
+                if let Ok(id) = sorted_binary_search(dict_page, needle)? {
+                    set_bit(&mut hit_bits, id as usize);
+                    any = true;
+                }
+            }
+            if !any {
+                return Ok(());
+            }
+            project_whole_dict(wd, selection_mask, |ids, active| {
+                ids.filter_hit_set(&hit_bits, active, out);
+            })
         }
+        PageKind::WholeDict(wd) => {
+            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+                f.ignore_ascii_case().in_values(needles, hits)
+            })
+        }
+        PageKind::Framed(fp) => filter_in_values_framed(
+            FramedScan::new(fp, selection_mask),
+            needles,
+            ignore_ascii_case,
+            out,
+        ),
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Direct+Symbol IN helper"
-)]
-fn filter_in_direct_symbol(
-    page: FrsePage<'_>,
-    row_lens: SectionSpan,
-    symbol_table: SectionSpan,
-    payload: SectionSpan,
+fn filter_in_values_framed(
+    scan: FramedScan<'_>,
     needles: &[&[u8]],
-    selection_mask: Option<&[u64]>,
+    ignore_ascii_case: bool,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
-    let heads = NeedleHeads::new(needles);
-    let has_empty = needles.iter().any(|n| n.is_empty());
-    let min_len = needles
+    if !ignore_ascii_case
+        && scan.fp.layout.delta16_prefix_lens().is_none()
+        && matches!(scan.fp.layout.residuals, ResidualLayout::Symbol { .. })
+    {
+        return filter_in_direct_symbol(scan, needles, out);
+    }
+    let min_len = needles.iter().map(|n| n.len()).min().unwrap_or(0);
+    let max_len = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+    let Some(len_range) = LenRange::between(min_len, max_len) else {
+        return Ok(());
+    };
+    filter_framed_rows(scan, out, len_range, |row| {
+        if ignore_ascii_case {
+            needles
+                .iter()
+                .any(|&n| row.len() == n.len() && row.eq_ignore_ascii_case(n))
+        } else {
+            needles.contains(&row)
+        }
+    })
+}
+
+fn filter_in_direct_symbol(
+    scan: FramedScan<'_>,
+    needles: &[&[u8]],
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let cp = scan.fp.const_prefix();
+    let cp_len_u32 = scan.fp.cp_len();
+    let has_empty = (cp.is_empty() || scan.fp.layout.header.const_prefix_allows_empty())
+        && needles.iter().any(|n| n.is_empty());
+    let has_exact_cp = !cp.is_empty() && needles.contains(&cp);
+    let stripped: Vec<&[u8]>;
+    let body_needles: &[&[u8]] = if cp.is_empty() {
+        needles
+    } else {
+        stripped = needles
+            .iter()
+            .filter_map(|&n| n.strip_prefix(cp))
+            .filter(|b| !b.is_empty())
+            .collect();
+        &stripped
+    };
+    if !cp.is_empty() && body_needles.is_empty() {
+        if !has_empty && !has_exact_cp {
+            return Ok(());
+        }
+        return filter_framed_by_row_len(scan, out, |rlen| {
+            (has_empty && rlen == 0) || (has_exact_cp && rlen == cp_len_u32)
+        });
+    }
+    let heads = NeedleHeads::new(body_needles);
+    let min_rlen = body_needles
         .iter()
-        .map(|n| n.len())
+        .map(|b| cp.len() + b.len())
         .min()
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(u32::MAX);
-    let max_len = needles
+    let max_rlen = body_needles
         .iter()
-        .map(|n| n.len())
+        .map(|b| cp.len() + b.len())
         .max()
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(u32::MAX);
     scan_direct_symbol_verdicts(
-        page,
-        row_lens,
-        symbol_table,
-        payload,
-        selection_mask,
+        scan,
         out,
         TokenProbe::First,
         |t, v| {
             let _ = t.build_in_verdicts(&heads, v);
         },
-        |rlen| {
-            if rlen < min_len || rlen > max_len {
-                Some(false)
-            } else if rlen == 0 {
+        |_, _, rlen, _| {
+            if rlen == 0 {
                 Some(has_empty)
+            } else if cp_len_u32 > 0 && rlen == cp_len_u32 {
+                Some(has_exact_cp)
+            } else if rlen < min_rlen || rlen > max_rlen {
+                Some(false)
             } else {
                 None
             }
         },
         |t, s, rlen, toks| {
-            needles
+            let blen = (rlen - cp_len_u32) as usize;
+            body_needles
                 .iter()
-                .any(|&n| n.len() == rlen as usize && symbol_early_exit_eq(t, s, toks.clone(), n))
+                .any(|&bn| bn.len() == blen && symbol_early_exit_eq(t, s, toks.clone(), bn))
         },
     )
 }
@@ -1147,41 +1092,6 @@ fn filter_in_direct_symbol(
 // Prefix / Suffix (`starts_with`, `ends_with`)
 // ================================================================================================
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal whole-dictionary prefix filter"
-)]
-fn filter_whole_dict_starts_with_exact(
-    page: FrsePage<'_>,
-    header: BlockHeader,
-    symbol_table: Option<SectionSpan>,
-    anchors: SectionSpan,
-    ids: SectionSpan,
-    prefix: &[u8],
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) -> Result<(), FrseError> {
-    let anchor_view = page.open_anchors(header.anchor_encoding(), symbol_table, anchors)?;
-    let mut upper_buf = Vec::new();
-    let start = anchor_view.partition_point(|e| e < prefix);
-    let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
-        Some(hi) => anchor_view.partition_point(|e| e < hi),
-        None => anchor_view.len(),
-    };
-    if start >= end {
-        return Ok(());
-    }
-    let ids_view =
-        MiniBlockIdsView::open_trusted(ids.slice(page.bytes), header.num_rows, anchor_view.len())?;
-    let active = ActiveRows::new(selection_mask, page.validity_bitmap(), header.num_rows)?;
-    ids_view.filter_id_range(start..end, active, out);
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
-)]
 fn filter_starts_with(
     page: FrsePage<'_>,
     prefix: &[u8],
@@ -1198,142 +1108,104 @@ fn filter_starts_with(
     if !ignore_ascii_case && !page.prune().might_contain_prefix(prefix) {
         return Ok(());
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } if !ignore_ascii_case => filter_whole_dict_starts_with_exact(
-            page,
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            prefix,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => filter_whole_dict_by_anchor_pred(
-            page,
-            header.anchor_encoding(),
-            symbol_table,
-            anchors,
-            ids,
-            selection_mask,
-            out,
-            |entry| {
-                entry.len() >= prefix.len() && entry[..prefix.len()].eq_ignore_ascii_case(prefix)
-            },
-        ),
-        ValidatedLayout::Framed {
-            prefix: None,
-            row_lens,
-            residuals:
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ..
-        } => filter_starts_with_direct_symbol(
-            page,
-            row_lens,
-            symbol_table,
-            payload,
+    match page.kind() {
+        PageKind::WholeDict(wd) if !ignore_ascii_case => {
+            let dict_page = wd.dict_page();
+            let mut upper_buf = Vec::new();
+            let start = sorted_partition_point_lt(dict_page, prefix)?;
+            let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
+                Some(hi) => sorted_partition_point_lt(dict_page, hi)?,
+                None => wd.dict_count(),
+            };
+            if start >= end {
+                return Ok(());
+            }
+            project_whole_dict(wd, selection_mask, |ids, active| {
+                ids.filter_id_range(start..end, active, out);
+            })
+        }
+        PageKind::WholeDict(wd) => {
+            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+                f.ignore_ascii_case().starts_with(prefix, hits)
+            })
+        }
+        PageKind::Framed(fp) => filter_starts_with_framed(
+            FramedScan::new(fp, selection_mask),
             prefix,
             ignore_ascii_case,
-            selection_mask,
             out,
-        ),
-        ValidatedLayout::Framed { .. } => filter_framed_rows(
-            page,
-            selection_mask,
-            out,
-            Some(prefix.len()..usize::MAX),
-            |row| {
-                if ignore_ascii_case {
-                    row[..prefix.len()].eq_ignore_ascii_case(prefix)
-                } else {
-                    row.starts_with(prefix)
-                }
-            },
         ),
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Direct+Symbol starts_with helper"
-)]
-fn filter_starts_with_direct_symbol(
-    page: FrsePage<'_>,
-    row_lens: SectionSpan,
-    symbol_table: SectionSpan,
-    payload: SectionSpan,
+fn filter_starts_with_framed(
+    scan: FramedScan<'_>,
     prefix: &[u8],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
-    let Ok(min_len) = u32::try_from(prefix.len()) else {
+    let cp = scan.fp.const_prefix();
+    let body_prefix = if cp.is_empty() {
+        prefix
+    } else if prefix.len() <= cp.len() {
+        if bytes_eq(&cp[..prefix.len()], prefix, ignore_ascii_case) {
+            return filter_framed_nonempty_active(scan, out);
+        }
+        return Ok(());
+    } else if bytes_eq(&prefix[..cp.len()], cp, ignore_ascii_case) {
+        &prefix[cp.len()..]
+    } else {
         return Ok(());
     };
-    scan_direct_symbol_verdicts(
-        page,
-        row_lens,
-        symbol_table,
-        payload,
-        selection_mask,
-        out,
-        TokenProbe::First,
-        |t, v| {
-            if ignore_ascii_case {
-                let _ = t.build_prefix_ignore_ascii_case_verdicts(prefix, v);
-            } else {
-                let _ = t.build_prefix_verdicts(prefix, v);
-            }
-        },
-        |rlen| (rlen < min_len).then_some(false),
-        |t, s, _, toks| {
-            if ignore_ascii_case {
-                symbol_early_exit_starts_with_ignore_ascii_case(t, s, toks, prefix)
-            } else {
-                symbol_early_exit_starts_with(t, s, toks, prefix)
-            }
-        },
-    )
+    if scan.fp.layout.radix_multi_prefix().is_some()
+        && matches!(scan.fp.layout.residuals, ResidualLayout::Radix { .. })
+    {
+        return filter_starts_with_radix_multi_prefix(scan, prefix, ignore_ascii_case, out);
+    }
+    let Some(len_range) = LenRange::at_least(prefix.len()) else {
+        return Ok(());
+    };
+    if scan.fp.layout.delta16_prefix_lens().is_none()
+        && matches!(scan.fp.layout.residuals, ResidualLayout::Symbol { .. })
+    {
+        let min_len = len_range.min;
+        return scan_direct_symbol_verdicts(
+            scan,
+            out,
+            TokenProbe::First,
+            |t, v| {
+                if ignore_ascii_case {
+                    let _ = t.build_prefix_ignore_ascii_case_verdicts(body_prefix, v);
+                } else {
+                    let _ = t.build_prefix_verdicts(body_prefix, v);
+                }
+            },
+            |_, _, rlen, _| (rlen < min_len).then_some(false),
+            |t, s, _, toks| {
+                if ignore_ascii_case {
+                    symbol_early_exit_starts_with_ignore_ascii_case(t, s, toks, body_prefix)
+                } else {
+                    symbol_early_exit_starts_with(t, s, toks, body_prefix)
+                }
+            },
+        );
+    }
+    filter_framed_rows(scan, out, len_range, |row| {
+        bytes_eq(&row[..prefix.len()], prefix, ignore_ascii_case)
+    })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal direct-symbol suffix filter"
-)]
 fn filter_ends_with_direct_symbol(
-    page: FrsePage<'_>,
-    row_lens: SectionSpan,
-    symbol_table: SectionSpan,
-    payload: SectionSpan,
+    scan: FramedScan<'_>,
     suffix: &[u8],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
+    min_len: u32,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
-    let Ok(min_len) = u32::try_from(suffix.len()) else {
-        return Ok(());
-    };
+    let cp = scan.fp.const_prefix();
+    let cp_plus_suf = cp.len().saturating_add(suffix.len());
     scan_direct_symbol_verdicts(
-        page,
-        row_lens,
-        symbol_table,
-        payload,
-        selection_mask,
+        scan,
         out,
         TokenProbe::Last,
         |t, v| {
@@ -1343,7 +1215,32 @@ fn filter_ends_with_direct_symbol(
                 let _ = t.build_suffix_verdicts(suffix, v);
             }
         },
-        |rlen| (rlen < min_len).then_some(false),
+        |table, stream, rlen, toks| {
+            if rlen < min_len {
+                return Some(false);
+            }
+            if !cp.is_empty() && (rlen as usize) < cp_plus_suf {
+                let body_len = rlen as usize - cp.len();
+                let cp_need = suffix.len() - body_len;
+                let matched = bytes_eq(
+                    &cp[cp.len() - cp_need..],
+                    &suffix[..cp_need],
+                    ignore_ascii_case,
+                ) && (body_len == 0
+                    || if ignore_ascii_case {
+                        symbol_early_exit_eq_ignore_ascii_case(
+                            table,
+                            stream,
+                            toks,
+                            &suffix[cp_need..],
+                        )
+                    } else {
+                        symbol_early_exit_eq(table, stream, toks, &suffix[cp_need..])
+                    });
+                return Some(matched);
+            }
+            None
+        },
         |t, s, _, toks| {
             if ignore_ascii_case {
                 symbol_early_exit_ends_with_ignore_ascii_case(t, s, toks, suffix)
@@ -1367,115 +1264,40 @@ fn filter_ends_with(
     if suffix.is_empty() {
         return filter_all_active_valid(page, selection_mask, out);
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => filter_whole_dict_by_anchor_pred(
-            page,
-            header.anchor_encoding(),
-            symbol_table,
-            anchors,
-            ids,
-            selection_mask,
-            out,
-            |entry| {
-                entry.len() >= suffix.len()
-                    && if ignore_ascii_case {
-                        entry[entry.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-                    } else {
-                        entry.ends_with(suffix)
-                    }
-            },
-        ),
-        ValidatedLayout::Framed {
-            prefix: None,
-            row_lens,
-            residuals:
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ..
-        } => filter_ends_with_direct_symbol(
-            page,
-            row_lens,
-            symbol_table,
-            payload,
-            suffix,
-            ignore_ascii_case,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::Framed { .. } => filter_framed_rows(
-            page,
-            selection_mask,
-            out,
-            Some(suffix.len()..usize::MAX),
-            |row| {
-                if ignore_ascii_case {
-                    row[row.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-                } else {
-                    row.ends_with(suffix)
-                }
-            },
-        ),
+    match page.kind() {
+        PageKind::WholeDict(wd) => {
+            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+                f.with_ignore_ascii_case(ignore_ascii_case)
+                    .ends_with(suffix, hits)
+            })
+        }
+        PageKind::Framed(fp) => {
+            let scan = FramedScan::new(fp, selection_mask);
+            let Some(len_range) = LenRange::at_least(suffix.len()) else {
+                return Ok(());
+            };
+            if fp.layout.delta16_prefix_lens().is_none()
+                && matches!(fp.layout.residuals, ResidualLayout::Symbol { .. })
+            {
+                return filter_ends_with_direct_symbol(
+                    scan,
+                    suffix,
+                    ignore_ascii_case,
+                    len_range.min,
+                    out,
+                );
+            }
+            filter_framed_rows(scan, out, len_range, |row| {
+                bytes_eq(&row[row.len() - suffix.len()..], suffix, ignore_ascii_case)
+            })
+        }
     }
 }
 
 // ================================================================================================
-// Substring `contains` (with unified > 16B `NfaFilter` 16-byte prefilter!)
+// Substring `contains` (Direct+Symbol NFA, Direct+Radix SIMD, Delta16 quarter-skip)
 // ================================================================================================
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal whole-dictionary substring filter"
-)]
-fn filter_whole_dict_contains(
-    page: FrsePage<'_>,
-    encoding: AnchorEncoding,
-    symbol_table: Option<SectionSpan>,
-    anchors: SectionSpan,
-    ids: SectionSpan,
-    needle: &[u8],
-    ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) -> Result<(), FrseError> {
-    if ignore_ascii_case {
-        let finder = PreparedSubstring::<true>::new(needle);
-        filter_whole_dict_by_anchor_pred(
-            page,
-            encoding,
-            symbol_table,
-            anchors,
-            ids,
-            selection_mask,
-            out,
-            |e| finder.contains(e),
-        )
-    } else {
-        let finder = PreparedSubstring::<false>::new(needle);
-        filter_whole_dict_by_anchor_pred(
-            page,
-            encoding,
-            symbol_table,
-            anchors,
-            ids,
-            selection_mask,
-            out,
-            |e| finder.contains(e),
-        )
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "layout dispatcher across WholeDictionary and Framed residual paths"
-)]
 fn filter_contains(
     page: FrsePage<'_>,
     needle: &[u8],
@@ -1492,359 +1314,131 @@ fn filter_contains(
     if !ignore_ascii_case && page.is_ascii() && !needle.is_ascii() {
         return Ok(());
     }
-    match page.layout {
-        ValidatedLayout::WholeDictionary {
-            header,
-            symbol_table,
-            anchors,
-            ids,
-            ..
-        } => filter_whole_dict_contains(
-            page,
-            header.anchor_encoding(),
-            symbol_table,
-            anchors,
-            ids,
+    match page.kind() {
+        PageKind::WholeDict(wd) => {
+            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+                f.with_ignore_ascii_case(ignore_ascii_case)
+                    .contains(needle, hits)
+            })
+        }
+        PageKind::Framed(fp) => filter_contains_framed(
+            FramedScan::new(fp, selection_mask),
             needle,
             ignore_ascii_case,
-            selection_mask,
             out,
         ),
-        ValidatedLayout::Framed {
-            header,
-            prefix,
-            row_lens,
-            residuals:
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ..
-        } => filter_contains_symbol_nfa(
-            page,
-            header.num_rows,
-            prefix,
-            row_lens,
-            symbol_table,
-            payload,
-            needle,
-            ignore_ascii_case,
-            selection_mask,
-            out,
-        ),
-        ValidatedLayout::Framed {
-            header,
-            prefix,
-            row_lens,
-            residuals:
-                ResidualLayout::Radix {
-                    mode,
-                    meta,
-                    exceptions,
-                    payload,
-                },
-            ..
-        } if !ignore_ascii_case
-            && !matches!(prefix, Some(PrefixLayout::PrefixDictionary { .. })) =>
-        {
-            filter_contains_radix(
-                page,
-                header.num_rows,
-                prefix,
-                row_lens,
-                mode,
-                meta,
-                exceptions,
-                payload,
-                needle,
-                selection_mask,
-                out,
-            )
-        }
-        ValidatedLayout::Framed { .. } if ignore_ascii_case => {
-            let finder = PreparedSubstring::<true>::new(needle);
-            filter_framed_rows(
-                page,
-                selection_mask,
-                out,
-                Some(needle.len()..usize::MAX),
-                |row| finder.contains(row),
-            )
-        }
-        ValidatedLayout::Framed { .. } => {
-            let finder = PreparedSubstring::<false>::new(needle);
-            filter_framed_rows(
-                page,
-                selection_mask,
-                out,
-                Some(needle.len()..usize::MAX),
-                |row| finder.contains(row),
-            )
-        }
     }
 }
 
-struct NfaVerifyCtx<'a> {
-    prefix_view: FramedPrefixView<'a>,
-    is_direct: bool,
-    is_exact: bool,
-    ignore_ascii_case: bool,
-    exact_full: Option<PreparedSubstring<'a, false>>,
-    ci_full: Option<PreparedSubstring<'a, true>>,
-    exact_win: Option<PreparedSubstring<'a, false>>,
-    ci_win: Option<PreparedSubstring<'a, true>>,
-}
-
-impl<'a> NfaVerifyCtx<'a> {
-    fn new(prefix_view: FramedPrefixView<'a>, needle: &'a [u8], ignore_ascii_case: bool) -> Self {
-        let is_direct = matches!(prefix_view, FramedPrefixView::Direct);
-        let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
-        let nfa_window = &needle[..needle.len().min(NFA_PATTERN_LEN_MAX)];
-        Self {
-            prefix_view,
-            is_direct,
-            is_exact,
-            ignore_ascii_case,
-            exact_full: (!is_exact && !ignore_ascii_case)
-                .then(|| PreparedSubstring::<false>::new(needle)),
-            ci_full: (!is_exact && ignore_ascii_case)
-                .then(|| PreparedSubstring::<true>::new(needle)),
-            exact_win: (!is_direct && !ignore_ascii_case)
-                .then(|| PreparedSubstring::<false>::new(nfa_window)),
-            ci_win: (!is_direct && ignore_ascii_case)
-                .then(|| PreparedSubstring::<true>::new(nfa_window)),
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal NFA row verification helper"
-    )]
-    #[inline]
-    fn check_row(
-        &self,
-        table: &SymbolTable,
-        nfa: &NfaFilter<'_>,
-        stream: &[u8],
-        row_id: usize,
-        rlen: usize,
-        plen: usize,
-        toks: Range<usize>,
-        first_hit_token: usize,
-        pfx_cursor: &mut PrefixCursor,
-        row_buf: &mut Vec<u8>,
-    ) -> bool {
-        let candidate = if self.is_direct {
-            toks.end > first_hit_token && nfa.scan_tokens(table, stream, toks.clone(), 0)
-        } else {
-            let pfx = pfx_cursor.row_prefix(self.prefix_view, row_id, plen, Some(table));
-            let pfx_hit = if self.ignore_ascii_case {
-                self.ci_win.as_ref().is_some_and(|w| w.contains(pfx))
-            } else {
-                self.exact_win.as_ref().is_some_and(|w| w.contains(pfx))
-            };
-            pfx_hit || nfa.scan_tokens(table, stream, toks.clone(), nfa.eval_tail_state(pfx))
-        };
-        if !candidate {
-            return false;
-        }
-        self.verify_candidate(table, stream, row_id, rlen, plen, toks, pfx_cursor, row_buf)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal NFA full-row verification helper"
-    )]
-    #[inline]
-    fn verify_candidate(
-        &self,
-        table: &SymbolTable,
-        stream: &[u8],
-        row_id: usize,
-        rlen: usize,
-        plen: usize,
-        toks: Range<usize>,
-        pfx_cursor: &mut PrefixCursor,
-        row_buf: &mut Vec<u8>,
-    ) -> bool {
-        if self.is_exact {
-            return true;
-        }
-        row_buf.clear();
-        row_buf.resize(rlen, 0);
-        if !self.is_direct && plen > 0 {
-            let pfx = pfx_cursor.row_prefix(self.prefix_view, row_id, plen, Some(table));
-            row_buf[..plen].copy_from_slice(pfx);
-        }
-        if rlen > plen {
-            let _ =
-                table.decode_random_access_tokens::<true>(stream, toks, &mut row_buf[plen..rlen]);
-        }
-        if self.ignore_ascii_case {
-            self.ci_full.as_ref().is_some_and(|f| f.contains(row_buf))
-        } else {
-            self.exact_full
-                .as_ref()
-                .is_some_and(|f| f.contains(row_buf))
-        }
-    }
-}
-
-/// Precomputed per-entry NFA prefix summary for `PrefixDictionary` (at most 256 entries).
-///
-/// In `PrefixDictionary`, every row uses the full dictionary entry `anchors.entry(row_anchors[r])`
-/// without truncation (`plen == entry.len()`), so each entry's `pfx_hit` and `pfx_tail_state` are
-/// exact for every row referencing that entry.
-struct PrefixDictNfaCache<'a> {
-    anchors: FlatAnchorView<'a>,
-    row_anchors: &'a [u8],
-    pfx_hit: [bool; 256],
-    pfx_tail_state: [u32; 256],
-    dirty_mask: [u64; 4],
-    any_pfx_hit: bool,
-    any_pfx_tail_nonzero: bool,
-}
-
-impl<'a> PrefixDictNfaCache<'a> {
-    fn new(
-        anchors: FlatAnchorView<'a>,
-        row_anchors: &'a [u8],
-        ctx: &NfaVerifyCtx<'_>,
-        nfa: &NfaFilter<'_>,
-    ) -> Self {
-        let mut pfx_hit = [false; 256];
-        let mut pfx_tail_state = [0u32; 256];
-        let mut dirty_mask = [0u64; 4];
-        let mut any_pfx_hit = false;
-        let mut any_pfx_tail_nonzero = false;
-        let dict_len = (anchors.len() as usize).min(256);
-        for id in 0..dict_len {
-            let pfx = anchors.entry(narrow(id));
-            let hit = if ctx.ignore_ascii_case {
-                ctx.ci_win.as_ref().is_some_and(|w| w.contains(pfx))
-            } else {
-                ctx.exact_win.as_ref().is_some_and(|w| w.contains(pfx))
-            };
-            pfx_hit[id] = hit;
-            if hit {
-                any_pfx_hit = true;
-                dirty_mask[id >> 6] |= 1u64 << (id & 63);
-            } else {
-                let tail = nfa.eval_tail_state(pfx);
-                pfx_tail_state[id] = tail;
-                if tail != 0 {
-                    any_pfx_tail_nonzero = true;
-                    dirty_mask[id >> 6] |= 1u64 << (id & 63);
-                }
-            }
-        }
-        Self {
-            anchors,
-            row_anchors,
-            pfx_hit,
-            pfx_tail_state,
-            dirty_mask,
-            any_pfx_hit,
-            any_pfx_tail_nonzero,
-        }
-    }
-
-    #[inline(always)]
-    const fn can_prescan_group(&self) -> bool {
-        !self.any_pfx_hit && !self.any_pfx_tail_nonzero
-    }
-
-    #[inline(always)]
-    const fn is_dirty(&self, id: usize) -> bool {
-        (self.dirty_mask[id >> 6] >> (id & 63)) & 1 != 0
-    }
-
-    #[inline]
-    fn dirty_rows_mask(&self, group_start: usize, mut active: u64) -> u64 {
-        let mut dirty = 0u64;
-        while active != 0 {
-            let lane = active.trailing_zeros() as usize;
-            active &= active - 1;
-            let id = usize::from(self.row_anchors[group_start + lane]);
-            if self.is_dirty(id) {
-                dirty |= 1u64 << lane;
-            }
-        }
-        dirty
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal PrefixDict NFA row check helper"
-    )]
-    #[inline]
-    fn check_row(
-        &self,
-        ctx: &NfaVerifyCtx<'_>,
-        table: &SymbolTable,
-        nfa: &NfaFilter<'_>,
-        stream: &[u8],
-        row_id: usize,
-        rlen: usize,
-        toks: Range<usize>,
-        first_hit_token: usize,
-        is_dirty_row: bool,
-        pfx_cursor: &mut PrefixCursor,
-        row_buf: &mut Vec<u8>,
-    ) -> bool {
-        let candidate = if !is_dirty_row {
-            toks.end > first_hit_token && nfa.scan_tokens(table, stream, toks.clone(), 0)
-        } else {
-            let id = usize::from(self.row_anchors[row_id]);
-            self.pfx_hit[id]
-                || nfa.scan_tokens(table, stream, toks.clone(), self.pfx_tail_state[id])
-        };
-        if !candidate {
-            return false;
-        }
-        if ctx.is_exact {
-            return true;
-        }
-        let plen = self.anchors.entry_len(u32::from(self.row_anchors[row_id])) as usize;
-        ctx.verify_candidate(table, stream, row_id, rlen, plen, toks, pfx_cursor, row_buf)
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Symbol NFA contains kernel"
-)]
-fn filter_contains_symbol_nfa(
-    page: FrsePage<'_>,
-    num_rows: u32,
-    prefix_layout: Option<PrefixLayout>,
-    row_lens_span: SectionSpan,
-    symbol_table_span: SectionSpan,
-    payload_span: SectionSpan,
+fn filter_contains_framed(
+    scan: FramedScan<'_>,
     needle: &[u8],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
+    let cp = scan.fp.const_prefix();
+    if !cp.is_empty() && bytes_contains(cp, needle, ignore_ascii_case) {
+        return filter_framed_nonempty_active(scan, out);
+    }
+    if scan.fp.layout.delta16_prefix_lens().is_none() {
+        match scan.fp.layout.residuals {
+            ResidualLayout::Symbol { .. } => {
+                return filter_contains_direct_symbol_nfa(scan, needle, ignore_ascii_case, out);
+            }
+            ResidualLayout::Radix { .. }
+                if !ignore_ascii_case
+                    && cp.is_empty()
+                    && scan.fp.layout.radix_multi_prefix().is_none() =>
+            {
+                return filter_contains_direct_radix(scan, needle, out);
+            }
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } | ResidualLayout::Radix { .. } => {}
+        }
+    }
+    if let ResidualLayout::Symbol { symbol_table, .. } = scan.fp.layout.residuals
+        && !scan.fp.with_symbol_table(symbol_table, |table| {
+            symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
+        })
+    {
+        return Ok(());
+    }
+    let Some(len_range) = LenRange::at_least(needle.len()) else {
+        return Ok(());
+    };
+    if ignore_ascii_case {
+        let finder = PreparedSubstring::<true>::new(needle);
+        filter_framed_rows(scan, out, len_range, |row| finder.contains(row))
+    } else {
+        let finder = PreparedSubstring::<false>::new(needle);
+        filter_framed_rows(scan, out, len_range, |row| finder.contains(row))
+    }
+}
+
+#[inline]
+fn symbol_table_covers_needle(
+    table: &SymbolTable,
+    cp: &[u8],
+    needle: &[u8],
+    ignore_ascii_case: bool,
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if cp.is_empty() {
+        if ignore_ascii_case {
+            table.might_contain_bytes_ignore_ascii_case(needle)
+        } else {
+            table.might_contain_bytes(needle)
+        }
+    } else {
+        let mut mask = *table.present_bytes();
+        mask.insert_slice(cp);
+        mask.covers(needle, ignore_ascii_case)
+    }
+}
+
+struct NfaScanCfg<'a> {
+    table: &'a SymbolTable,
+    nfa: &'a NfaFilter<'a>,
+    cp: &'a [u8],
+    init_state: u32,
+    cp_contains_window: bool,
+    min_row_len: u32,
+    is_exact: bool,
+    exact_full: Option<PreparedSubstring<'a, false>>,
+    ci_full: Option<PreparedSubstring<'a, true>>,
+}
+
+fn filter_contains_direct_symbol_nfa(
+    scan: FramedScan<'_>,
+    needle: &[u8],
+    ignore_ascii_case: bool,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let ResidualLayout::Symbol {
+        symbol_table,
+        payload,
+    } = scan.fp.layout.residuals
+    else {
+        unreachable!("filter_contains_direct_symbol_nfa requires ResidualLayout::Symbol");
+    };
     let Ok(min_row_len) = u32::try_from(needle.len()) else {
         return Ok(());
     };
-    let lens = IndexedPackedU32::open_trusted(row_lens_span.slice(page.bytes), num_rows)?;
-    let sym_view = SymbolPayloadView::open_trusted(payload_span.slice(page.bytes), num_rows)?;
-    let prefix_view = FramedPrefixView::open_trusted(prefix_layout, page.bytes, num_rows);
-    let ctx = NfaVerifyCtx::new(prefix_view, needle, ignore_ascii_case);
+    let cp = scan.fp.const_prefix();
+    let lens = scan.fp.row_lens()?;
+    let sym_view = scan.fp.symbol_view(payload)?;
+    let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
     let nfa_window = &needle[..needle.len().min(NFA_PATTERN_LEN_MAX)];
+    let cp_contains_window =
+        !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case);
+    let exact_full =
+        (!is_exact && !ignore_ascii_case).then(|| PreparedSubstring::<false>::new(needle));
+    let ci_full = (!is_exact && ignore_ascii_case).then(|| PreparedSubstring::<true>::new(needle));
 
-    with_page_symbol_table(symbol_table_span.slice(page.bytes), |table| {
-        if ctx.is_direct {
-            let bytes_ok = if ignore_ascii_case {
-                table.might_contain_bytes_ignore_ascii_case(needle)
-            } else {
-                table.might_contain_bytes(needle)
-            };
-            if !bytes_ok {
-                return;
-            }
+    scan.fp.with_symbol_table(symbol_table, |table| {
+        if !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case) {
+            return;
         }
         with_query_scratch(
             |s| &s.nfa_mask,
@@ -1857,39 +1451,23 @@ fn filter_contains_symbol_nfa(
                         } else {
                             table.build_nfa_filter(nfa_window, masks, starts)
                         };
-                        let prefix_dict = match prefix_view {
-                            FramedPrefixView::PrefixDict {
-                                anchors,
-                                row_anchors,
-                            } => {
-                                let cache =
-                                    PrefixDictNfaCache::new(anchors, row_anchors, &ctx, &nfa);
-                                if cache.can_prescan_group() {
-                                    let bytes_ok = if ignore_ascii_case {
-                                        table.might_contain_bytes_ignore_ascii_case(needle)
-                                    } else {
-                                        table.might_contain_bytes(needle)
-                                    };
-                                    if !bytes_ok {
-                                        return;
-                                    }
-                                }
-                                Some(cache)
-                            }
-                            _ => None,
+                        let init_state = if cp_contains_window || cp.is_empty() {
+                            0
+                        } else {
+                            nfa.eval_tail_state(cp)
                         };
-                        run_nfa_group_loop(
-                            page,
+                        let cfg = NfaScanCfg {
                             table,
-                            &nfa,
-                            lens,
-                            sym_view,
-                            &ctx,
-                            prefix_dict.as_ref(),
+                            nfa: &nfa,
+                            cp,
+                            init_state,
+                            cp_contains_window,
                             min_row_len,
-                            selection_mask,
-                            out,
-                        );
+                            is_exact,
+                            exact_full,
+                            ci_full,
+                        };
+                        run_direct_nfa_group_loop(scan, &cfg, lens, sym_view, out);
                     },
                 );
             },
@@ -1898,173 +1476,94 @@ fn filter_contains_symbol_nfa(
     Ok(())
 }
 
-/// Prescan a 64-row NFA group, returning `Some((remaining_active, dirty_rows, first_hit_token))`
-/// or `None` if the entire group is eliminated.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal NFA group prescan helper"
-)]
-#[inline]
-fn prescan_nfa_group(
-    can_prescan: bool,
-    prefix_dict: Option<&PrefixDictNfaCache<'_>>,
-    table: &SymbolTable,
-    nfa: &NfaFilter<'_>,
-    stream: &[u8],
-    group_start: usize,
-    active: u64,
-    group_tokens: Range<usize>,
-) -> Option<(u64, u64, usize)> {
-    if can_prescan {
-        if active.count_ones() <= 4 {
-            return Some((active, 0, 0));
+impl NfaScanCfg<'_> {
+    #[inline]
+    fn verify_long_row(
+        &self,
+        stream: &[u8],
+        rlen: usize,
+        toks: Range<usize>,
+        row_buf: &mut Vec<u8>,
+    ) -> bool {
+        row_buf.resize(rlen, 0);
+        if !self.cp.is_empty() {
+            row_buf[..self.cp.len()].copy_from_slice(self.cp);
         }
-        if group_tokens.is_empty() {
-            return None;
+        if rlen > self.cp.len() {
+            let _ = self.table.decode_random_access_tokens::<true>(
+                stream,
+                toks,
+                &mut row_buf[self.cp.len()..rlen],
+            );
         }
-        let hit_tok = nfa.scan_tokens_find(table, stream, group_tokens, 0)?;
-        return Some((active, 0, hit_tok));
-    }
-    let Some(cache) = prefix_dict else {
-        return Some((active, 0, 0));
-    };
-    let dirty_rows = cache.dirty_rows_mask(group_start, active);
-    let clean_rows = active & !dirty_rows;
-    if clean_rows.count_ones() <= 4 {
-        return Some((active, dirty_rows, 0));
-    }
-    if !group_tokens.is_empty()
-        && let Some(hit_tok) = nfa.scan_tokens_find(table, stream, group_tokens, 0)
-    {
-        return Some((active, dirty_rows, hit_tok));
-    }
-    (dirty_rows != 0).then_some((dirty_rows, dirty_rows, 0))
-}
-
-#[expect(clippy::too_many_arguments, reason = "internal NFA lane verifier")]
-#[inline(always)]
-fn check_nfa_lane(
-    ctx: &NfaVerifyCtx<'_>,
-    prefix_dict: Option<&PrefixDictNfaCache<'_>>,
-    table: &SymbolTable,
-    nfa: &NfaFilter<'_>,
-    stream: &[u8],
-    row_id: usize,
-    rlen: usize,
-    plen: usize,
-    toks: Range<usize>,
-    first_hit_token: usize,
-    is_dirty: bool,
-    pfx_cursor: &mut PrefixCursor,
-    row_buf: &mut Vec<u8>,
-) -> bool {
-    if let Some(cache) = prefix_dict {
-        cache.check_row(
-            ctx,
-            table,
-            nfa,
-            stream,
-            row_id,
-            rlen,
-            toks,
-            first_hit_token,
-            is_dirty,
-            pfx_cursor,
-            row_buf,
-        )
-    } else {
-        ctx.check_row(
-            table,
-            nfa,
-            stream,
-            row_id,
-            rlen,
-            plen,
-            toks,
-            first_hit_token,
-            pfx_cursor,
-            row_buf,
-        )
+        if let Some(f) = self.ci_full.as_ref() {
+            f.contains(&row_buf[..rlen])
+        } else {
+            self.exact_full
+                .as_ref()
+                .is_some_and(|f| f.contains(&row_buf[..rlen]))
+        }
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal 64-row NFA group loop")]
-fn run_nfa_group_loop(
-    page: FrsePage<'_>,
-    table: &SymbolTable,
-    nfa: &NfaFilter<'_>,
+fn run_direct_nfa_group_loop(
+    scan: FramedScan<'_>,
+    cfg: &NfaScanCfg<'_>,
     lens: IndexedPackedU32<'_>,
     sym_view: SymbolPayloadView<'_>,
-    ctx: &NfaVerifyCtx<'_>,
-    prefix_dict: Option<&PrefixDictNfaCache<'_>>,
-    min_row_len: u32,
-    selection_mask: Option<&[u64]>,
     out: &mut [u64],
 ) {
-    let can_prescan =
-        ctx.is_direct || prefix_dict.is_some_and(PrefixDictNfaCache::can_prescan_group);
-    let need_plen_buf = !ctx.is_direct && prefix_dict.is_none();
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
+    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
     let mut row_buf = Vec::new();
     for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let active = active_word(page, selection_mask, g);
+        let mut active = scan.active_word(g);
         if active == 0 {
             continue;
         }
-        let group_start = g * PACKED_GROUP_SIZE;
         let glen = lens.unpack_group(g, &mut rlen_buf);
-        if need_plen_buf {
-            ctx.prefix_view
-                .unpack_group_prefix_lens(g, glen, &mut plen_buf);
-        }
-        let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-        tok_offsets[0] = sym_view.tok_counts.group_cum(g) as usize;
-        for i in 0..glen {
-            tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
-        }
-        let Some((mut active, dirty_rows, first_hit_token)) = prescan_nfa_group(
-            can_prescan,
-            prefix_dict,
-            table,
-            nfa,
-            sym_view.stream,
-            group_start,
-            active,
-            tok_offsets[0]..tok_offsets[glen],
-        ) else {
-            continue;
-        };
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+        // Group-wide scan assumes each row enters from `state >= 0`, which is only sound when
+        // `init_state == 0` and `cp` itself does not already contain the 16-byte NFA window.
+        let first_hit_token =
+            if cfg.init_state == 0 && !cfg.cp_contains_window && active.count_ones() > 4 {
+                let group_toks = tok_offsets[0]..tok_offsets[glen];
+                if group_toks.is_empty() {
+                    continue;
+                }
+                let Some(hit_tok) =
+                    cfg.nfa
+                        .scan_tokens_find(cfg.table, sym_view.stream, group_toks, 0)
+                else {
+                    continue;
+                };
+                hit_tok
+            } else {
+                0
+            };
         let mut bits = 0u64;
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
             active &= active - 1;
-            if rlen_buf[lane] < min_row_len {
+            if rlen_buf[lane] < cfg.min_row_len {
                 continue;
             }
-            let plen = if ctx.is_direct {
-                0
-            } else {
-                plen_buf[lane] as usize
-            };
-            if check_nfa_lane(
-                ctx,
-                prefix_dict,
-                table,
-                nfa,
-                sym_view.stream,
-                group_start + lane,
-                rlen_buf[lane] as usize,
-                plen,
-                tok_offsets[lane]..tok_offsets[lane + 1],
-                first_hit_token,
-                ((dirty_rows >> lane) & 1) != 0,
-                &mut pfx_cursor,
-                &mut row_buf,
-            ) {
+            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+            if !cfg.cp_contains_window
+                && (toks.is_empty()
+                    || toks.end <= first_hit_token
+                    || !cfg.nfa.scan_tokens(
+                        cfg.table,
+                        sym_view.stream,
+                        toks.clone(),
+                        cfg.init_state,
+                    ))
+            {
+                continue;
+            }
+            if cfg.is_exact
+                || cfg.verify_long_row(sym_view.stream, rlen_buf[lane] as usize, toks, &mut row_buf)
+            {
                 bits |= 1u64 << lane;
             }
         }
@@ -2084,13 +1583,7 @@ fn filter_like<const IGNORE_ASCII_CASE: bool>(
 ) -> Result<(), FrseError> {
     match LikePattern::parse(pattern) {
         LikePattern::Any => filter_all_active_valid(page, selection_mask, out),
-        LikePattern::Equals(lit) => {
-            if IGNORE_ASCII_CASE {
-                filter_eq_ci(page, &lit, selection_mask, out)
-            } else {
-                filter_eq_exact(page, &lit, selection_mask, out)
-            }
-        }
+        LikePattern::Equals(lit) => filter_eq(page, &lit, IGNORE_ASCII_CASE, selection_mask, out),
         LikePattern::StartsWith(lit) => {
             filter_starts_with(page, &lit, IGNORE_ASCII_CASE, selection_mask, out)
         }
@@ -2120,26 +1613,16 @@ fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
     if !prepare_output(page, selection_mask, out)? {
         return Ok(());
     }
-    let matcher = CompiledLikeMatcher::<IGNORE_ASCII_CASE>::compile(pattern);
-    if let ValidatedLayout::WholeDictionary {
-        header,
-        symbol_table,
-        anchors,
-        ids,
-        ..
-    } = page.layout
-    {
-        return filter_whole_dict_by_anchor_pred(
-            page,
-            header.anchor_encoding(),
-            symbol_table,
-            anchors,
-            ids,
-            selection_mask,
-            out,
-            |e| matcher.matches(e),
-        );
+    if let PageKind::WholeDict(wd) = page.kind() {
+        return filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+            f.with_ignore_ascii_case(IGNORE_ASCII_CASE)
+                .like(pattern, hits)
+        });
     }
+    let matcher = CompiledLikeMatcher::<IGNORE_ASCII_CASE>::compile(pattern);
+    let Some(len_range) = LenRange::at_least(matcher.min_len()) else {
+        return Ok(());
+    };
     let mut candidate_mask: Option<Vec<u64>> = None;
     let mut scratch_mask = Vec::new();
     for pf in prefilters.iter().take(LIKE_PREFILTER_STAGES_MAX) {
@@ -2162,371 +1645,411 @@ fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
         std::mem::swap(&mut next, &mut scratch_mask);
         candidate_mask = Some(next);
     }
-    let final_sel = candidate_mask.as_deref().or(selection_mask);
-    filter_framed_rows(
-        page,
-        final_sel,
-        out,
-        Some(matcher.min_len()..usize::MAX),
-        |row| matcher.matches(row),
-    )
-}
-
-// ================================================================================================
-// General Framed row scanner split by residual kind
-// ================================================================================================
-
-#[expect(clippy::too_many_lines, reason = "4-arm residual kind dispatcher")]
-fn filter_framed_rows(
-    page: FrsePage<'_>,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-    len_filter: Option<Range<usize>>,
-    pred: impl FnMut(&[u8]) -> bool,
-) -> Result<(), FrseError> {
-    let ValidatedLayout::Framed {
-        header,
-        prefix,
-        row_lens,
-        residuals,
-        ..
-    } = page.layout
-    else {
-        unreachable!("filter_framed_rows called on WholeDictionary")
+    let PageKind::Framed(fp) = page.kind() else {
+        unreachable!("WholeDict handled above");
     };
-    let lens = IndexedPackedU32::open_trusted(row_lens.slice(page.bytes), header.num_rows)?;
-    let prefix_view = FramedPrefixView::open_trusted(prefix, page.bytes, header.num_rows);
-    match residuals {
-        ResidualLayout::Empty => {
-            filter_framed_empty(
-                page,
-                lens,
-                prefix_view,
-                selection_mask,
-                out,
-                len_filter,
-                pred,
-            );
-            Ok(())
+    let final_sel = candidate_mask.as_deref().or(selection_mask);
+    filter_framed_rows(FramedScan::new(fp, final_sel), out, len_range, |row| {
+        matcher.matches(row)
+    })
+}
+
+// ================================================================================================
+// General Framed row scanner (`Direct` and in-place-chaining `Delta16`)
+// ================================================================================================
+
+#[derive(Clone, Copy)]
+struct LenRange {
+    min: u32,
+    max_incl: u32,
+}
+
+impl LenRange {
+    const ANY: Self = Self {
+        min: 0,
+        max_incl: u32::MAX,
+    };
+
+    #[inline(always)]
+    const fn exact(len: u32) -> Self {
+        Self {
+            min: len,
+            max_incl: len,
         }
-        ResidualLayout::Raw { payload } => {
-            let raw_view = RawPayloadView::open_trusted(
-                prefix_view,
-                payload.slice(page.bytes),
-                header.num_rows,
-            )?;
-            filter_framed_raw(
-                page,
-                lens,
-                prefix_view,
-                raw_view,
-                selection_mask,
-                out,
-                len_filter,
-                pred,
-            );
-            Ok(())
-        }
-        ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } => filter_framed_symbol(
-            page,
-            lens,
-            prefix_view,
-            symbol_table.slice(page.bytes),
-            payload.slice(page.bytes),
-            selection_mask,
-            out,
-            len_filter,
-            pred,
-        ),
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions,
-            payload,
-        } => filter_framed_radix(
-            page,
-            lens,
-            prefix_view,
-            mode,
-            meta,
-            exceptions,
-            payload,
-            selection_mask,
-            out,
-            len_filter,
-            pred,
-        ),
+    }
+
+    #[inline(always)]
+    fn at_least(min: usize) -> Option<Self> {
+        Some(Self {
+            min: u32::try_from(min).ok()?,
+            max_incl: u32::MAX,
+        })
+    }
+
+    #[inline(always)]
+    fn between(min: usize, max_incl: usize) -> Option<Self> {
+        let min = u32::try_from(min).ok()?;
+        let max_incl = u32::try_from(max_incl).unwrap_or(u32::MAX);
+        (min <= max_incl).then_some(Self { min, max_incl })
+    }
+
+    #[inline(always)]
+    const fn is_any(self) -> bool {
+        self.min == 0 && self.max_incl == u32::MAX
+    }
+
+    #[inline(always)]
+    const fn matches(self, rlen: u32) -> bool {
+        rlen >= self.min && rlen <= self.max_incl
     }
 }
 
-#[inline(always)]
-fn len_matches(len_filter: &Option<Range<usize>>, rlen: usize) -> bool {
-    match len_filter {
-        None => true,
-        Some(r) => rlen >= r.start && rlen < r.end,
-    }
+struct RowMatcher<P> {
+    lens: LenRange,
+    row_buf: Vec<u8>,
+    pred: P,
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal framed empty scanner")]
-fn filter_framed_empty(
-    page: FrsePage<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-    len_filter: Option<Range<usize>>,
-    mut pred: impl FnMut(&[u8]) -> bool,
-) {
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let mut active = active_word(page, selection_mask, g);
-        if active == 0 {
-            continue;
+impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
+    #[inline]
+    fn new(lens: LenRange, pred: P) -> Self {
+        Self {
+            lens,
+            row_buf: Vec::new(),
+            pred,
         }
-        let _ = lens.unpack_group(g, &mut rlen_buf);
-        let base = g * PACKED_GROUP_SIZE;
+    }
+
+    /// Bitmask (`u16`) of lanes in 16-row quarter `q_start..q_start + q_len` that are active and
+    /// satisfy `self.lens`.
+    #[inline(always)]
+    fn delta16_quarter_candidates(
+        &self,
+        active: u64,
+        rlens: &[u32; PACKED_GROUP_SIZE],
+        q_start: usize,
+        q_len: usize,
+    ) -> u16 {
+        let q_mask = (1u64 << q_len) - 1;
+        let mut q_active = u16::try_from((active >> q_start) & q_mask)
+            .expect("q_len <= DELTA16_GROUP_SIZE (16) fits in u16");
+        if self.lens.is_any() || q_active == 0 {
+            return q_active;
+        }
+        let mut cand = 0u16;
+        while q_active != 0 {
+            let off = q_active.trailing_zeros() as usize;
+            q_active &= q_active - 1;
+            if self.lens.matches(rlens[q_start + off]) {
+                cand |= 1u16 << off;
+            }
+        }
+        cand
+    }
+
+    /// Scan up to 4 independent 16-row `Delta16` quarters inside one 64-row group by chaining
+    /// `prev` in-place inside `self.row_buf`, skipping inactive quarters and stopping at the last
+    /// candidate lane of each active quarter.
+    #[inline]
+    fn scan_delta16_word(
+        &mut self,
+        active: u64,
+        glen: usize,
+        cp: &[u8],
+        gbuf: &GroupLens,
+        mut decode_suffix: impl FnMut(usize, &mut [u8]),
+    ) -> u64 {
+        let cp_len = cp.len();
+        let mut bits = 0u64;
+        let mut q_start = 0usize;
+        while q_start < glen {
+            let q_len = (glen - q_start).min(DELTA16_GROUP_SIZE);
+            let q_cand = self.delta16_quarter_candidates(active, &gbuf.rlens, q_start, q_len);
+            if q_cand == 0 {
+                q_start += DELTA16_GROUP_SIZE;
+                continue;
+            }
+            let last_off = (u16::BITS - 1 - q_cand.leading_zeros()) as usize;
+            self.row_buf.clear();
+            self.row_buf.extend_from_slice(cp);
+            for off in 0..=last_off {
+                let lane = q_start + off;
+                let rlen = gbuf.rlens[lane] as usize;
+                if rlen == 0 {
+                    if ((q_cand >> off) & 1) != 0 && (self.pred)(b"") {
+                        bits |= 1u64 << lane;
+                    }
+                    continue;
+                }
+                if rlen == cp_len {
+                    if ((q_cand >> off) & 1) != 0 && (self.pred)(cp) {
+                        bits |= 1u64 << lane;
+                    }
+                    continue;
+                }
+                let keep = cp_len + gbuf.plens[lane] as usize;
+                self.row_buf.truncate(keep);
+                if rlen > keep {
+                    self.row_buf.resize(rlen, 0);
+                    decode_suffix(lane, &mut self.row_buf[keep..rlen]);
+                }
+                if ((q_cand >> off) & 1) != 0 && (self.pred)(self.row_buf.as_slice()) {
+                    bits |= 1u64 << lane;
+                }
+            }
+            q_start += DELTA16_GROUP_SIZE;
+        }
+        bits
+    }
+
+    /// Scan active lanes of a `Direct` 64-row group into `self.row_buf` (`Raw` with `const_prefix`,
+    /// `Symbol`, or `Radix`).
+    #[inline]
+    fn scan_direct_word<'p>(
+        &mut self,
+        mut active: u64,
+        rlens: &[u32; PACKED_GROUP_SIZE],
+        mut row_prefix: impl FnMut(usize) -> &'p [u8],
+        mut decode_tail: impl FnMut(usize, &mut [u8]),
+    ) -> u64 {
         let mut bits = 0u64;
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
             active &= active - 1;
-            let rlen = rlen_buf[lane] as usize;
-            if len_matches(&len_filter, rlen)
-                && pred(pfx_cursor.row_prefix(prefix_view, base + lane, rlen, None))
-            {
+            let rlen_u32 = rlens[lane];
+            if !self.lens.matches(rlen_u32) {
+                continue;
+            }
+            let rlen = rlen_u32 as usize;
+            let matched = if rlen == 0 {
+                (self.pred)(b"")
+            } else {
+                let pref = row_prefix(lane);
+                if rlen == pref.len() {
+                    (self.pred)(pref)
+                } else {
+                    self.row_buf.resize(rlen, 0);
+                    if !pref.is_empty() {
+                        self.row_buf[..pref.len()].copy_from_slice(pref);
+                    }
+                    decode_tail(lane, &mut self.row_buf[pref.len()..rlen]);
+                    (self.pred)(&self.row_buf[..rlen])
+                }
+            };
+            if matched {
                 bits |= 1u64 << lane;
             }
         }
-        *out_word = bits;
+        bits
+    }
+
+    /// Zero-copy direct scan for plain `Direct + Raw` (`const_prefix == empty`).
+    #[inline]
+    fn scan_direct_raw_nocp(
+        &mut self,
+        mut active: u64,
+        rlens: &[u32; PACKED_GROUP_SIZE],
+        raw: &[u8],
+        offs: &[usize; PACKED_GROUP_SIZE + 1],
+    ) -> u64 {
+        let mut bits = 0u64;
+        while active != 0 {
+            let lane = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if self.lens.matches(rlens[lane]) && (self.pred)(&raw[offs[lane]..offs[lane + 1]]) {
+                bits |= 1u64 << lane;
+            }
+        }
+        bits
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal framed raw scanner")]
-fn filter_framed_raw(
-    page: FrsePage<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    raw_view: RawPayloadView<'_>,
-    selection_mask: Option<&[u64]>,
+fn filter_framed_rows(
+    scan: FramedScan<'_>,
     out: &mut [u64],
-    len_filter: Option<Range<usize>>,
-    mut pred: impl FnMut(&[u8]) -> bool,
-) {
-    let raw = raw_view.payload;
-    let is_direct = matches!(prefix_view, FramedPrefixView::Direct);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut pfx_cursor = PrefixCursor::new();
-    let mut row_buf = Vec::new();
+    len_range: LenRange,
+    pred: impl FnMut(&[u8]) -> bool,
+) -> Result<(), FrseError> {
+    let lens = scan.fp.row_lens()?;
+    let plens = scan.fp.delta16_prefix_lens()?;
+    let mut matcher = RowMatcher::new(len_range, pred);
+    match scan.fp.layout.residuals {
+        ResidualLayout::Empty => {
+            if matcher.lens.matches(0) && (matcher.pred)(b"") {
+                scan.fill_all_active(out);
+            }
+            Ok(())
+        }
+        ResidualLayout::Raw { payload } => {
+            filter_framed_raw(scan, lens, plens, payload, out, &mut matcher)
+        }
+        ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } => {
+            let sym_view = scan.fp.symbol_view(payload)?;
+            let cp = scan.fp.const_prefix();
+            scan.fp.with_symbol_table(symbol_table, |table| {
+                let mut gbuf = GroupLens::new();
+                let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                    let active = scan.active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let glen = gbuf.unpack(g, lens, plens);
+                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                    *out_word = if plens.is_some() {
+                        matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
+                            let _ = table.decode_random_access_tokens::<true>(
+                                sym_view.stream,
+                                tok_offs[lane]..tok_offs[lane + 1],
+                                dst,
+                            );
+                        })
+                    } else {
+                        matcher.scan_direct_word(
+                            active,
+                            &gbuf.rlens,
+                            |_| cp,
+                            |lane, dst| {
+                                let _ = table.decode_random_access_tokens::<true>(
+                                    sym_view.stream,
+                                    tok_offs[lane]..tok_offs[lane + 1],
+                                    dst,
+                                );
+                            },
+                        )
+                    };
+                }
+            });
+            Ok(())
+        }
+        ResidualLayout::Radix { .. } => filter_framed_radix(scan, lens, plens, out, &mut matcher),
+    }
+}
 
+fn filter_framed_raw<P: FnMut(&[u8]) -> bool>(
+    scan: FramedScan<'_>,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    payload: crate::block::layout::SectionSpan,
+    out: &mut [u64],
+    matcher: &mut RowMatcher<P>,
+) -> Result<(), FrseError> {
+    let raw_view = scan.fp.raw_view(payload)?;
+    let cp = scan.fp.const_prefix();
+    let mut gbuf = GroupLens::new();
+    let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
     for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let mut active = active_word(page, selection_mask, g);
+        let active = scan.active_word(g);
         if active == 0 {
             continue;
         }
-        let glen = lens.unpack_group(g, &mut rlen_buf);
-        let base = g * PACKED_GROUP_SIZE;
-        let mut bits = 0u64;
-        if is_direct {
-            let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
-            offs[0] = lens.group_cum(g) as usize;
-            for i in 0..glen {
-                offs[i + 1] = offs[i] + rlen_buf[i] as usize;
-            }
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if len_matches(&len_filter, rlen_buf[lane] as usize)
-                    && pred(&raw[offs[lane]..offs[lane + 1]])
-                {
-                    bits |= 1u64 << lane;
-                }
-            }
+        let glen = raw_view.unpack_group_offsets(g, lens, plens, &mut gbuf, &mut offs);
+        *out_word = if plens.is_some() {
+            matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
+                dst.copy_from_slice(&raw_view.data[offs[lane]..offs[lane + 1]]);
+            })
+        } else if cp.is_empty() {
+            matcher.scan_direct_raw_nocp(active, &gbuf.rlens, raw_view.data, &offs)
         } else {
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            let mut res_pos = match prefix_view {
-                FramedPrefixView::Direct => unreachable!(),
-                FramedPrefixView::Stride8 { prefix_lens, .. } => {
-                    (lens.group_cum(g) - prefix_lens.group_cum(g)) as usize
-                }
-                FramedPrefixView::PrefixDict { .. } => raw_view.group_raw_offset(g),
-            };
-            for lane in 0..glen {
-                let rlen = rlen_buf[lane] as usize;
-                let plen = plen_buf[lane] as usize;
-                let res_len = rlen - plen;
-                if ((active >> lane) & 1) != 0 && len_matches(&len_filter, rlen) {
-                    let pfx = pfx_cursor.row_prefix(prefix_view, base + lane, plen, None);
-                    let res = &raw[res_pos..res_pos + res_len];
-                    let hit = if plen == 0 {
-                        pred(res)
-                    } else if res_len == 0 {
-                        pred(pfx)
-                    } else {
-                        row_buf.clear();
-                        row_buf.extend_from_slice(pfx);
-                        row_buf.extend_from_slice(res);
-                        pred(&row_buf)
-                    };
-                    if hit {
-                        bits |= 1u64 << lane;
-                    }
-                }
-                res_pos += res_len;
-            }
-        }
-        *out_word = bits;
+            matcher.scan_direct_word(
+                active,
+                &gbuf.rlens,
+                |_| cp,
+                |lane, dst| dst.copy_from_slice(&raw_view.data[offs[lane]..offs[lane + 1]]),
+            )
+        };
     }
-}
-
-#[expect(clippy::too_many_arguments, reason = "internal framed symbol scanner")]
-fn filter_framed_symbol(
-    page: FrsePage<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    symbol_table_section: &[u8],
-    payload_section: &[u8],
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-    len_filter: Option<Range<usize>>,
-    mut pred: impl FnMut(&[u8]) -> bool,
-) -> Result<(), FrseError> {
-    let sym_view = SymbolPayloadView::open_trusted(payload_section, page.row_count())?;
-    let is_direct = matches!(prefix_view, FramedPrefixView::Direct);
-    with_page_symbol_table(symbol_table_section, |table| {
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        let mut row_buf = Vec::new();
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
-            if active == 0 {
-                continue;
-            }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            if !is_direct {
-                prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            }
-            let _ = sym_view.tok_counts.unpack_group(g, &mut tcnt_buf);
-            let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-            tok_offsets[0] = sym_view.tok_counts.group_cum(g) as usize;
-            for i in 0..glen {
-                tok_offsets[i + 1] = tok_offsets[i] + tcnt_buf[i] as usize;
-            }
-            let base = g * PACKED_GROUP_SIZE;
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                let rlen = rlen_buf[lane] as usize;
-                if !len_matches(&len_filter, rlen) {
-                    continue;
-                }
-                row_buf.clear();
-                row_buf.resize(rlen, 0);
-                let plen = if is_direct {
-                    0
-                } else {
-                    let plen = plen_buf[lane] as usize;
-                    if plen > 0 {
-                        let pfx =
-                            pfx_cursor.row_prefix(prefix_view, base + lane, plen, Some(table));
-                        row_buf[..plen].copy_from_slice(pfx);
-                    }
-                    plen
-                };
-                if rlen > plen {
-                    let _ = table.decode_random_access_tokens::<true>(
-                        sym_view.stream,
-                        tok_offsets[lane]..tok_offsets[lane + 1],
-                        &mut row_buf[plen..rlen],
-                    );
-                }
-                if pred(&row_buf) {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
-        }
-    });
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal framed radix scanner")]
-fn filter_framed_radix(
-    page: FrsePage<'_>,
+fn filter_framed_radix<P: FnMut(&[u8]) -> bool>(
+    scan: FramedScan<'_>,
     lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    mode: crate::block::ResidualMode,
-    meta: SectionSpan,
-    exceptions: Option<SectionSpan>,
-    payload: SectionSpan,
-    selection_mask: Option<&[u64]>,
+    plens: Option<IndexedPackedU32<'_>>,
     out: &mut [u64],
-    len_filter: Option<Range<usize>>,
-    mut pred: impl FnMut(&[u8]) -> bool,
+    matcher: &mut RowMatcher<P>,
 ) -> Result<(), FrseError> {
-    let num_rows = page.row_count();
-    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
-    let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-    with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-        let ctx = RadixGroupCtx {
-            radix_view,
-            meta: &parsed_meta,
-            exceptions: exc,
-            validity: page.page_validity(),
-            row_count: num_rows as usize,
-        };
-        let is_direct = matches!(prefix_view, FramedPrefixView::Direct);
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        let mut row_buf = Vec::new();
-
+    scan.fp.with_radix_ctx(|ctx| {
+        let mut rbuf = RadixGroupBuf::new();
         for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
+            let active = scan.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let glen = rbuf.unpack(ctx, g, lens, plens);
+            let base = g * PACKED_GROUP_SIZE;
+            *out_word = if plens.is_some() {
+                matcher.scan_delta16_word(active, glen, ctx.cp, &rbuf.lens, |lane, dst| {
+                    decode_radix_row_prefix(ctx, base + lane, rbuf.spans[lane], dst);
+                })
+            } else {
+                matcher.scan_direct_word(
+                    active,
+                    &rbuf.lens.rlens,
+                    |lane| ctx.row_prefix(rbuf.ids[lane] as usize),
+                    |lane, dst| decode_radix_row_prefix(ctx, base + lane, rbuf.spans[lane], dst),
+                )
+            };
+        }
+    })
+}
+
+// ================================================================================================
+// Prefix-table prefiltering for `RadixMultiPrefix` (`eq`, `starts_with`, `between`)
+// ================================================================================================
+
+fn scan_rmp_radix_groups(
+    scan: FramedScan<'_>,
+    rmp: RadixMultiPrefixView<'_>,
+    out: &mut [u64],
+    mut classify_lane: impl FnMut(u32, usize) -> Verdict,
+    mut check_tail: impl FnMut(RadixGroupCtx<'_>, usize, usize, usize, (u32, u32), &mut Vec<u8>) -> bool,
+) -> Result<(), FrseError> {
+    let lens = scan.fp.row_lens()?;
+    scan.fp.with_radix_ctx(|ctx| {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+        let mut tail_buf = Vec::new();
+        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+            let mut active = scan.active_word(g);
             if active == 0 {
                 continue;
             }
             let glen = lens.unpack_group(g, &mut rlen_buf);
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            for i in 0..glen {
-                res_lens[i] = rlen_buf[i] - plen_buf[i];
-            }
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            let base = g * PACKED_GROUP_SIZE;
+            let _ = rmp.unpack_ids_group(g, &mut id_buf);
             let mut bits = 0u64;
+            let mut need_tail = 0u64;
             while active != 0 {
                 let lane = active.trailing_zeros() as usize;
                 active &= active - 1;
-                let rlen = rlen_buf[lane] as usize;
-                if !len_matches(&len_filter, rlen) {
-                    continue;
+                match classify_lane(rlen_buf[lane], id_buf[lane] as usize) {
+                    Verdict::Reject => {}
+                    Verdict::Accept => bits |= 1u64 << lane,
+                    Verdict::Undecided => need_tail |= 1u64 << lane,
                 }
-                let plen = if is_direct {
-                    0
-                } else {
-                    plen_buf[lane] as usize
-                };
-                decode_radix_row_into_buf(
-                    ctx,
-                    prefix_view,
-                    &mut pfx_cursor,
-                    is_direct,
-                    base + lane,
-                    rlen,
-                    plen,
-                    spans[lane],
-                    &mut row_buf,
-                );
-                if pred(&row_buf) {
-                    bits |= 1u64 << lane;
+            }
+            if need_tail != 0 {
+                fill_rmp_res_lens(rmp, &rlen_buf[..glen], &id_buf, &mut res_lens);
+                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+                let base = g * PACKED_GROUP_SIZE;
+                while need_tail != 0 {
+                    let lane = need_tail.trailing_zeros() as usize;
+                    need_tail &= need_tail - 1;
+                    if check_tail(
+                        ctx,
+                        base + lane,
+                        id_buf[lane] as usize,
+                        res_lens[lane] as usize,
+                        spans[lane],
+                        &mut tail_buf,
+                    ) {
+                        bits |= 1u64 << lane;
+                    }
                 }
             }
             *out_word = bits;
@@ -2534,59 +2057,181 @@ fn filter_framed_radix(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal radix row scratch decoder"
-)]
-fn decode_radix_row_into_buf(
-    ctx: RadixGroupCtx<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    pfx_cursor: &mut PrefixCursor,
-    is_direct: bool,
-    row_id: usize,
-    rlen: usize,
-    plen: usize,
-    (pstart, pend): (usize, usize),
-    row_buf: &mut Vec<u8>,
-) {
-    row_buf.clear();
-    row_buf.resize(rlen, 0);
-    if !is_direct && plen > 0 {
-        let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, None);
-        row_buf[..plen].copy_from_slice(pfx);
+fn filter_eq_radix_multi_prefix(
+    scan: FramedScan<'_>,
+    needle: &[u8],
+    ignore_ascii_case: bool,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let Ok(target_len) = u32::try_from(needle.len()) else {
+        return Ok(());
+    };
+    let rmp = scan
+        .fp
+        .radix_multi_prefix()?
+        .expect("caller checked radix_multi_prefix");
+    let mut prefix_ok = [false; RADIX_MULTI_PREFIX_MAX];
+    let mut any_ok = false;
+    for (id, slot) in prefix_ok.iter_mut().enumerate().take(rmp.prefix_count()) {
+        let p = rmp.prefix(id);
+        let ok = needle.len() >= p.len() && bytes_eq(&needle[..p.len()], p, ignore_ascii_case);
+        *slot = ok;
+        any_ok |= ok;
     }
-    let res_len = rlen - plen;
-    if res_len == 0 {
-        return;
+    if !any_ok {
+        return Ok(());
     }
-    if pstart == pend {
-        if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(narrow(row_id))) {
-            row_buf[plen..rlen].copy_from_slice(raw_exc);
-        }
-        return;
+    scan_rmp_radix_groups(
+        scan,
+        rmp,
+        out,
+        |rlen, id| {
+            if rlen != target_len || !prefix_ok[id] {
+                Verdict::Reject
+            } else if rmp.prefix_len(id) == needle.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            }
+        },
+        |ctx, row, id, _, span, tail_buf| {
+            let tail_expected = &needle[rmp.prefix_len(id)..];
+            tail_buf.resize(tail_expected.len(), 0);
+            decode_radix_row_prefix(ctx, row, span, &mut tail_buf[..tail_expected.len()]);
+            bytes_eq(
+                &tail_buf[..tail_expected.len()],
+                tail_expected,
+                ignore_ascii_case,
+            )
+        },
+    )
+}
+
+fn filter_starts_with_radix_multi_prefix(
+    scan: FramedScan<'_>,
+    prefix: &[u8],
+    ignore_ascii_case: bool,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let Ok(min_len) = u32::try_from(prefix.len()) else {
+        return Ok(());
+    };
+    let rmp = scan
+        .fp
+        .radix_multi_prefix()?
+        .expect("caller checked radix_multi_prefix");
+    let mut verdicts = [Verdict::Reject; RADIX_MULTI_PREFIX_MAX];
+    let mut any_possible = false;
+    for (id, slot) in verdicts.iter_mut().enumerate().take(rmp.prefix_count()) {
+        let p = rmp.prefix(id);
+        let m = p.len().min(prefix.len());
+        *slot = if !bytes_eq(&p[..m], &prefix[..m], ignore_ascii_case) {
+            Verdict::Reject
+        } else if p.len() >= prefix.len() {
+            Verdict::Accept
+        } else {
+            Verdict::Undecided
+        };
+        any_possible |= *slot != Verdict::Reject;
     }
-    let packed = &ctx.radix_view.payload[pstart..pend];
-    match ctx.meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => {
-            decode_nibble16_scalar(packed, res_len, alphabet, &mut row_buf[plen..rlen]);
-        }
-        ParsedRadixMeta::Radix64 { alphabet } => {
-            decode_radix64_scalar(packed, res_len, alphabet, &mut row_buf[plen..rlen]);
-        }
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            skeleton.decode_row_scalar(packed, alphabet, &mut row_buf[plen..rlen]);
-        }
+    if !any_possible {
+        return Ok(());
     }
+    scan_rmp_radix_groups(
+        scan,
+        rmp,
+        out,
+        |rlen, id| {
+            if rlen < min_len {
+                Verdict::Reject
+            } else {
+                verdicts[id]
+            }
+        },
+        |ctx, row, id, _, span, tail_buf| {
+            let tail_prefix = &prefix[rmp.prefix_len(id)..];
+            if !ignore_ascii_case {
+                radix_row_starts_with(ctx, row, span, tail_prefix)
+            } else {
+                tail_buf.resize(tail_prefix.len(), 0);
+                decode_radix_row_prefix(ctx, row, span, &mut tail_buf[..tail_prefix.len()]);
+                tail_buf[..tail_prefix.len()].eq_ignore_ascii_case(tail_prefix)
+            }
+        },
+    )
+}
+
+fn filter_between_radix_multi_prefix(
+    scan: FramedScan<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let rmp = scan
+        .fp
+        .radix_multi_prefix()?
+        .expect("caller checked radix_multi_prefix");
+    let empty_matches = matches_bounds(b"", lower, upper);
+    let mut verdicts = [Verdict::Reject; RADIX_MULTI_PREFIX_MAX];
+    let mut body_bounds = [(Bound::Unbounded, Bound::Unbounded); RADIX_MULTI_PREFIX_MAX];
+    let mut exact_prefix_matches = [false; RADIX_MULTI_PREFIX_MAX];
+    let mut any_possible = empty_matches;
+    for id in 0..rmp.prefix_count() {
+        let p = rmp.prefix(id);
+        exact_prefix_matches[id] = matches_bounds(p, lower, upper);
+        verdicts[id] = match strip_prefix_from_bounds(p, lower, upper) {
+            None => Verdict::Reject,
+            Some((Bound::Unbounded, Bound::Unbounded)) => Verdict::Accept,
+            Some(bounds) => {
+                body_bounds[id] = bounds;
+                Verdict::Undecided
+            }
+        };
+        any_possible |= verdicts[id] != Verdict::Reject;
+    }
+    if !any_possible {
+        return Ok(());
+    }
+    scan_rmp_radix_groups(
+        scan,
+        rmp,
+        out,
+        |rlen, id| {
+            let rlen_usize = rlen as usize;
+            if rlen_usize == 0 {
+                return if empty_matches {
+                    Verdict::Accept
+                } else {
+                    Verdict::Reject
+                };
+            }
+            match verdicts[id] {
+                Verdict::Undecided if rlen_usize == rmp.prefix_len(id) => {
+                    if exact_prefix_matches[id] {
+                        Verdict::Accept
+                    } else {
+                        Verdict::Reject
+                    }
+                }
+                v => v,
+            }
+        },
+        |ctx, row, id, tail_len, span, tail_buf| {
+            tail_buf.resize(tail_len, 0);
+            decode_radix_row_prefix(ctx, row, span, &mut tail_buf[..tail_len]);
+            let (blo, bhi) = body_bounds[id];
+            matches_bounds(&tail_buf[..tail_len], blo, bhi)
+        },
+    )
 }
 
 // ================================================================================================
-// Compressed-domain Radix `eq` and `contains` (`Direct + Radix` & `Stride8Prefix + Radix`)
+// Compressed-domain `Direct + Radix` `eq` and `contains`
 // ================================================================================================
 
 #[inline]
 fn patch_page_exceptions(
-    page: FrsePage<'_>,
-    selection_mask: Option<&[u64]>,
+    scan: FramedScan<'_>,
     exceptions: Option<&RadixExceptions>,
     out: &mut [u64],
     mut pred: impl FnMut(&[u8]) -> bool,
@@ -2597,437 +2242,199 @@ fn patch_page_exceptions(
     for (row_idx, raw) in ex.iter() {
         let word_idx = row_idx >> BITMAP_WORD_SHIFT;
         let lane = row_idx & BITMAP_WORD_MASK;
-        if ((active_word(page, selection_mask, word_idx) >> lane) & 1) != 0 && pred(raw) {
+        if ((scan.active_word(word_idx) >> lane) & 1) != 0 && pred(raw) {
             set_bit(out, row_idx);
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal compressed-domain radix equality filter"
-)]
-fn filter_eq_radix(
-    page: FrsePage<'_>,
-    num_rows: u32,
-    prefix_layout: Option<PrefixLayout>,
-    row_lens_span: SectionSpan,
-    mode: crate::block::ResidualMode,
-    meta: SectionSpan,
-    exceptions: Option<SectionSpan>,
-    payload: SectionSpan,
-    needle: &[u8],
-    selection_mask: Option<&[u64]>,
+fn try_pack_radix_eq_needle(meta: &ParsedRadixMeta, needle: &[u8], packed: &mut Vec<u8>) -> bool {
+    packed.clear();
+    match meta {
+        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.try_pack_needle(needle, packed),
+        ParsedRadixMeta::Radix64 { alphabet } => alphabet.try_pack_needle(needle, packed),
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            skeleton.matches_row(needle, alphabet) && {
+                skeleton.encode(needle, alphabet, packed);
+                true
+            }
+        }
+    }
+}
+
+fn filter_eq_direct_radix(
+    scan: FramedScan<'_>,
+    target_rlen: u32,
+    body_needle: &[u8],
     out: &mut [u64],
 ) -> Result<(), FrseError> {
-    let lens = IndexedPackedU32::open_trusted(row_lens_span.slice(page.bytes), num_rows)?;
-    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
-    let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-    let prefix_view = FramedPrefixView::open_trusted(prefix_layout, page.bytes, num_rows);
-
-    with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-        let ctx = RadixGroupCtx {
-            radix_view,
-            meta: &parsed_meta,
-            exceptions: exc,
-            validity: page.page_validity(),
-            row_count: num_rows as usize,
-        };
-        if matches!(prefix_view, FramedPrefixView::Direct) {
-            filter_eq_direct_radix(page, ctx, lens, needle, selection_mask, out);
-        } else {
-            filter_eq_stride8_radix(page, ctx, lens, prefix_view, needle, selection_mask, out);
-        }
+    let lens = scan.fp.row_lens()?;
+    let cp_len = scan.fp.cp_len();
+    scan.fp.with_radix_ctx(|ctx| {
+        with_query_scratch(
+            |s| &s.packed_needle,
+            |packed| {
+                if !try_pack_radix_eq_needle(ctx.meta, body_needle, packed) {
+                    return;
+                }
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+                let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                    let mut cand = scan.active_word(g);
+                    if cand == 0 {
+                        continue;
+                    }
+                    let glen = lens.unpack_group(g, &mut rlen_buf);
+                    let mut matching_len = 0u64;
+                    while cand != 0 {
+                        let lane = cand.trailing_zeros() as usize;
+                        cand &= cand - 1;
+                        if rlen_buf[lane] == target_rlen {
+                            matching_len |= 1u64 << lane;
+                        }
+                    }
+                    if matching_len == 0 {
+                        continue;
+                    }
+                    if cp_len == 0 {
+                        compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+                    } else {
+                        fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
+                        compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+                    }
+                    let mut bits = 0u64;
+                    while matching_len != 0 {
+                        let lane = matching_len.trailing_zeros() as usize;
+                        matching_len &= matching_len - 1;
+                        let (ps, pe) = spans[lane];
+                        if ps < pe && ctx.radix_view.payload[ps as usize..pe as usize] == packed[..]
+                        {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word = bits;
+                }
+            },
+        );
+        patch_page_exceptions(scan, ctx.exceptions, out, |raw| raw == body_needle);
     })
 }
 
-fn filter_eq_direct_radix_empty(
-    page: FrsePage<'_>,
+/// Shared outer group + active-lane loop for compressed-domain `Direct + Radix` SIMD `contains`
+/// kernels (`Nibble16`, `SkeletonNibble16`, `Radix64`).
+#[inline(always)]
+fn scan_direct_radix_clean_rows(
+    scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
-    selection_mask: Option<&[u64]>,
+    min_len: u32,
     out: &mut [u64],
+    mut check_clean_row: impl FnMut(usize, (usize, usize)) -> bool,
 ) {
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
     for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let mut active = active_word(page, selection_mask, g);
+        let mut active = scan.active_word(g);
         if active == 0 {
             continue;
         }
         let _ = lens.unpack_group(g, &mut rlen_buf);
+        compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
         let mut bits = 0u64;
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
             active &= active - 1;
-            if rlen_buf[lane] == 0 {
+            let rlen = rlen_buf[lane];
+            let (ps, pe) = spans[lane];
+            if rlen >= min_len
+                && ps < pe
+                && check_clean_row(rlen as usize, (ps as usize, pe as usize))
+            {
                 bits |= 1u64 << lane;
             }
         }
         *out_word = bits;
     }
-    patch_page_exceptions(page, selection_mask, ctx.exceptions, out, |raw| {
-        raw.is_empty()
-    });
 }
 
-fn filter_eq_direct_radix(
-    page: FrsePage<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
+fn filter_contains_direct_radix(
+    scan: FramedScan<'_>,
     needle: &[u8],
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) {
-    if needle.is_empty() {
-        filter_eq_direct_radix_empty(page, ctx, lens, selection_mask, out);
-        return;
-    }
-    let Ok(tlen) = u32::try_from(needle.len()) else {
-        return;
-    };
-    with_query_scratch(
-        |s| &s.packed_needle,
-        |packed| {
-            packed.clear();
-            let can_match_clean = match ctx.meta {
-                ParsedRadixMeta::Nibble16 { alphabet } => alphabet.try_pack_needle(needle, packed),
-                ParsedRadixMeta::Radix64 { alphabet } => alphabet.try_pack_needle(needle, packed),
-                ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-                    skeleton.matches_row(needle, alphabet) && {
-                        skeleton.encode(needle, alphabet, packed);
-                        true
-                    }
-                }
-            };
-            if !can_match_clean {
-                return;
-            }
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-                let mut cand = active_word(page, selection_mask, g);
-                if cand == 0 {
-                    continue;
-                }
-                let _ = lens.unpack_group(g, &mut rlen_buf);
-                let mut matching_len = 0u64;
-                while cand != 0 {
-                    let lane = cand.trailing_zeros() as usize;
-                    cand &= cand - 1;
-                    if rlen_buf[lane] == tlen {
-                        matching_len |= 1u64 << lane;
-                    }
-                }
-                if matching_len == 0 {
-                    continue;
-                }
-                compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-                let mut bits = 0u64;
-                while matching_len != 0 {
-                    let lane = matching_len.trailing_zeros() as usize;
-                    matching_len &= matching_len - 1;
-                    let (pstart, pend) = spans[lane];
-                    if pstart < pend && ctx.radix_view.payload[pstart..pend] == packed[..] {
-                        bits |= 1u64 << lane;
-                    }
-                }
-                *out_word = bits;
-            }
-        },
-    );
-    patch_page_exceptions(page, selection_mask, ctx.exceptions, out, |raw| {
-        raw == needle
-    });
-}
-
-#[inline]
-fn radix_clean_row_eq(
-    meta: &ParsedRadixMeta,
-    packed: &[u8],
-    rem: &[u8],
-    skel_packed: &mut Vec<u8>,
-) -> bool {
-    match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => rem
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b),
-        ParsedRadixMeta::Radix64 { alphabet } => rem
-            .iter()
-            .enumerate()
-            .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b),
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            if skeleton.matches_row(rem, alphabet) {
-                skel_packed.clear();
-                skeleton.encode(rem, alphabet, skel_packed);
-                packed == skel_packed.as_slice()
-            } else {
-                false
-            }
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Stride8Prefix+Radix compressed equality filter"
-)]
-fn filter_eq_stride8_radix(
-    page: FrsePage<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    needle: &[u8],
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) {
-    let Ok(tlen) = u32::try_from(needle.len()) else {
-        return;
-    };
-    with_optional_page_symbol_table(prefix_view.symbol_table_wire(), |sym_table| {
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        let mut pfx_cursor = PrefixCursor::new();
-        let mut skel_packed = Vec::new();
-
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
-            if active == 0 {
-                continue;
-            }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            let mut matching_len = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if rlen_buf[lane] == tlen {
-                    matching_len |= 1u64 << lane;
-                }
-            }
-            if matching_len == 0 {
-                continue;
-            }
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            for i in 0..glen {
-                res_lens[i] = rlen_buf[i] - plen_buf[i];
-            }
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            let base = g * PACKED_GROUP_SIZE;
-            let mut bits = 0u64;
-            while matching_len != 0 {
-                let lane = matching_len.trailing_zeros() as usize;
-                matching_len &= matching_len - 1;
-                let row_id = base + lane;
-                let plen = plen_buf[lane] as usize;
-                let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, sym_table);
-                if !needle.starts_with(pfx) {
-                    continue;
-                }
-                let rem = &needle[plen..];
-                let (pstart, pend) = spans[lane];
-                let matched = if rem.is_empty() {
-                    true
-                } else if pstart == pend {
-                    ctx.exceptions
-                        .and_then(|e| e.get(narrow(row_id)))
-                        .is_some_and(|raw| raw == rem)
-                } else {
-                    radix_clean_row_eq(
-                        ctx.meta,
-                        &ctx.radix_view.payload[pstart..pend],
-                        rem,
-                        &mut skel_packed,
-                    )
-                };
-                if matched {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
-        }
-    });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal compressed-domain radix contains filter"
-)]
-fn filter_contains_radix(
-    page: FrsePage<'_>,
-    num_rows: u32,
-    prefix_layout: Option<PrefixLayout>,
-    row_lens_span: SectionSpan,
-    mode: crate::block::ResidualMode,
-    meta: SectionSpan,
-    exceptions: Option<SectionSpan>,
-    payload: SectionSpan,
-    needle: &[u8],
-    selection_mask: Option<&[u64]>,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
-    let lens = IndexedPackedU32::open_trusted(row_lens_span.slice(page.bytes), num_rows)?;
-    let parsed_meta = ParsedRadixMeta::parse(mode, meta.slice(page.bytes))?;
-    let radix_view = RadixPayloadView::open_trusted(payload.slice(page.bytes), num_rows)?;
-    let prefix_view = FramedPrefixView::open_trusted(prefix_layout, page.bytes, num_rows);
+    let Ok(min_len) = u32::try_from(needle.len()) else {
+        return Ok(());
+    };
+    let lens = scan.fp.row_lens()?;
     let finder = PreparedSubstring::<false>::new(needle);
 
-    with_page_radix_exceptions(exceptions, page.bytes, num_rows as usize, |exc| {
-        let ctx = RadixGroupCtx {
-            radix_view,
-            meta: &parsed_meta,
-            exceptions: exc,
-            validity: page.page_validity(),
-            row_count: num_rows as usize,
-        };
-        if matches!(prefix_view, FramedPrefixView::Direct) {
-            filter_contains_direct_radix(page, ctx, lens, needle, &finder, selection_mask, out);
-        } else {
-            filter_contains_stride8_radix(
-                page,
-                ctx,
-                lens,
-                prefix_view,
-                needle,
-                &finder,
-                selection_mask,
-                out,
-            );
+    scan.fp.with_radix_ctx(|ctx| {
+        match ctx.meta {
+            ParsedRadixMeta::Nibble16 { alphabet } if alphabet.covers(needle) => {
+                dispatch!(Level::new(), simd => {
+                    let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, true);
+                    scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
+                        nibble16_compressed_contains_simd(
+                            simd,
+                            &ctx.radix_view.payload[ps..pe],
+                            rlen,
+                            needle,
+                            alphabet,
+                            &needle_simd,
+                        )
+                    });
+                });
+            }
+            ParsedRadixMeta::SkeletonNibble16 { .. } => {
+                filter_contains_direct_skeleton(scan, ctx, lens, needle, &finder, out);
+            }
+            ParsedRadixMeta::Radix64 { alphabet } if alphabet.covers(needle) => {
+                dispatch!(Level::new(), simd => {
+                    let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
+                    let mut row_buf = Vec::new();
+                    scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
+                        if row_buf.len() < rlen + 64 {
+                            row_buf.resize(rlen + 64, 0);
+                        }
+                        if ps + 64 <= ctx.radix_view.payload.len() {
+                            decode_radix64_simd(
+                                ctx.radix_view.payload,
+                                ps..pe,
+                                rlen,
+                                r64_regs,
+                                alphabet,
+                                &mut row_buf,
+                            );
+                        } else {
+                            decode_radix64_scalar(
+                                &ctx.radix_view.payload[ps..pe],
+                                rlen,
+                                alphabet,
+                                &mut row_buf[..rlen],
+                            );
+                        }
+                        finder.contains(&row_buf[..rlen])
+                    });
+                });
+            }
+            ParsedRadixMeta::Nibble16 { .. } | ParsedRadixMeta::Radix64 { .. } => {}
         }
+        patch_page_exceptions(scan, ctx.exceptions, out, |raw| finder.contains(raw));
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Direct+Radix compressed contains dispatcher"
-)]
-fn filter_contains_direct_radix(
-    page: FrsePage<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    needle: &[u8],
-    finder: &PreparedSubstring<'_, false>,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) {
-    let Ok(min_len) = u32::try_from(needle.len()) else {
-        return;
-    };
-    match ctx.meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => {
-            if alphabet.covers(needle) {
-                filter_contains_direct_nibble16(
-                    page,
-                    ctx,
-                    lens,
-                    alphabet,
-                    needle,
-                    min_len,
-                    selection_mask,
-                    out,
-                );
-            }
-        }
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            filter_contains_direct_skeleton(
-                page,
-                ctx,
-                lens,
-                alphabet,
-                skeleton,
-                needle,
-                finder,
-                selection_mask,
-                out,
-            );
-        }
-        ParsedRadixMeta::Radix64 { alphabet } => {
-            if alphabet.covers(needle) {
-                filter_contains_direct_radix64(
-                    page,
-                    ctx,
-                    lens,
-                    alphabet,
-                    finder,
-                    min_len,
-                    selection_mask,
-                    out,
-                );
-            }
-        }
-    }
-    patch_page_exceptions(page, selection_mask, ctx.exceptions, out, |raw| {
-        finder.contains(raw)
-    });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Direct+Nibble16 SIMD contains kernel"
-)]
-fn filter_contains_direct_nibble16(
-    page: FrsePage<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    alphabet: &crate::codecs::radix::Alphabet16,
-    needle: &[u8],
-    min_len: u32,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) {
-    dispatch!(Level::new(), simd => {
-        let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, true);
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
-            if active == 0 {
-                continue;
-            }
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if rlen_buf[lane] < min_len {
-                    continue;
-                }
-                let (pstart, pend) = spans[lane];
-                if pstart < pend
-                    && nibble16_compressed_contains_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..pend],
-                        rlen_buf[lane] as usize,
-                        needle,
-                        alphabet,
-                        &needle_simd,
-                    )
-                {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
-        }
-    });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Direct+SkeletonNibble16 SIMD contains kernel"
-)]
 fn filter_contains_direct_skeleton(
-    page: FrsePage<'_>,
+    scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
-    alphabet: &crate::codecs::radix::Alphabet16,
-    skeleton: &crate::codecs::radix::SkeletonTemplate,
     needle: &[u8],
     finder: &PreparedSubstring<'_, false>,
-    selection_mask: Option<&[u64]>,
     out: &mut [u64],
 ) {
+    let ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } = ctx.meta else {
+        unreachable!("filter_contains_direct_skeleton requires SkeletonNibble16");
+    };
     let total_len = usize::from(skeleton.total_len());
     let has_delim = needle.iter().any(|&b| skeleton.has_constant_byte(b));
     let nibble_covered = alphabet.covers(needle);
@@ -3040,314 +2447,38 @@ fn filter_contains_direct_skeleton(
         let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
         let skel_regs = SkeletonSimdRegisters::load(simd, skeleton);
         let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, nibble_covered);
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
         let mut row_buf = [0u8; 64];
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
-            if active == 0 {
-                continue;
+        scan_direct_radix_clean_rows(scan, ctx, lens, 0, out, |_, (ps, pe)| {
+            if compressed_prefilter
+                && !nibble16_compressed_contains_simd(
+                    simd,
+                    &ctx.radix_view.payload[ps..pe],
+                    var_len,
+                    needle,
+                    alphabet,
+                    &needle_simd,
+                )
+            {
+                return false;
             }
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                let (pstart, pend) = spans[lane];
-                if pstart == pend {
-                    continue;
-                }
-                if compressed_prefilter
-                    && !nibble16_compressed_contains_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..pend],
-                        var_len,
-                        needle,
-                        alphabet,
-                        &needle_simd,
-                    )
-                {
-                    continue;
-                }
-                if pstart + 64 <= ctx.radix_view.payload.len() {
-                    skeleton.decode_row_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..],
-                        nibble_regs,
-                        skel_regs,
-                        &mut row_buf,
-                    );
-                } else {
-                    skeleton.decode_row_scalar(
-                        &ctx.radix_view.payload[pstart..pend],
-                        alphabet,
-                        &mut row_buf[..total_len],
-                    );
-                }
-                if finder.contains(&row_buf[..total_len]) {
-                    bits |= 1u64 << lane;
-                }
+            if ps + 64 <= ctx.radix_view.payload.len() {
+                skeleton.decode_row_simd(
+                    simd,
+                    &ctx.radix_view.payload[ps..],
+                    nibble_regs,
+                    skel_regs,
+                    &mut row_buf,
+                );
+            } else {
+                skeleton.decode_row_scalar(
+                    &ctx.radix_view.payload[ps..pe],
+                    alphabet,
+                    &mut row_buf[..total_len],
+                );
             }
-            *out_word = bits;
-        }
+            finder.contains(&row_buf[..total_len])
+        });
     });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Direct+Radix64 SIMD contains kernel"
-)]
-fn filter_contains_direct_radix64(
-    page: FrsePage<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    alphabet: &crate::codecs::radix::Alphabet64,
-    finder: &PreparedSubstring<'_, false>,
-    min_len: u32,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) {
-    dispatch!(Level::new(), simd => {
-        let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-        let mut row_buf = Vec::new();
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
-            if active == 0 {
-                continue;
-            }
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if rlen_buf[lane] < min_len {
-                    continue;
-                }
-                let (pstart, pend) = spans[lane];
-                if pstart == pend {
-                    continue;
-                }
-                let rlen = rlen_buf[lane] as usize;
-                if row_buf.len() < rlen + 64 {
-                    row_buf.resize(rlen + 64, 0);
-                }
-                if pstart + 64 <= ctx.radix_view.payload.len() {
-                    decode_radix64_simd(
-                        ctx.radix_view.payload,
-                        pstart..pend,
-                        rlen,
-                        r64_regs,
-                        alphabet,
-                        &mut row_buf,
-                    );
-                } else {
-                    decode_radix64_scalar(
-                        &ctx.radix_view.payload[pstart..pend],
-                        rlen,
-                        alphabet,
-                        &mut row_buf[..rlen],
-                    );
-                }
-                if finder.contains(&row_buf[..rlen]) {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
-        }
-    });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Stride8Prefix+Radix compressed-domain contains filter"
-)]
-fn filter_contains_stride8_radix(
-    page: FrsePage<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    needle: &[u8],
-    finder: &PreparedSubstring<'_, false>,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) {
-    let Ok(min_len) = u32::try_from(needle.len()) else {
-        return;
-    };
-    if let ParsedRadixMeta::Nibble16 { alphabet } = ctx.meta
-        && alphabet.covers(needle)
-    {
-        filter_contains_stride8_nibble16(
-            page,
-            ctx,
-            lens,
-            prefix_view,
-            alphabet,
-            needle,
-            finder,
-            min_len,
-            selection_mask,
-            out,
-        );
-        return;
-    }
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-    let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-    let mut row_buf = Vec::new();
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-        let mut active = active_word(page, selection_mask, g);
-        if active == 0 {
-            continue;
-        }
-        let glen = lens.unpack_group(g, &mut rlen_buf);
-        prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-        for i in 0..glen {
-            res_lens[i] = rlen_buf[i] - plen_buf[i];
-        }
-        compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-        let base = g * PACKED_GROUP_SIZE;
-        let mut bits = 0u64;
-        let mut pfx_cursor = PrefixCursor::new();
-        while active != 0 {
-            let lane = active.trailing_zeros() as usize;
-            active &= active - 1;
-            if rlen_buf[lane] < min_len {
-                continue;
-            }
-            decode_radix_row_into_buf(
-                ctx,
-                prefix_view,
-                &mut pfx_cursor,
-                false,
-                base + lane,
-                rlen_buf[lane] as usize,
-                plen_buf[lane] as usize,
-                spans[lane],
-                &mut row_buf,
-            );
-            if finder.contains(&row_buf) {
-                bits |= 1u64 << lane;
-            }
-        }
-        *out_word = bits;
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Stride8Prefix+Nibble16 SIMD contains kernel"
-)]
-fn filter_contains_stride8_nibble16(
-    page: FrsePage<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    prefix_view: FramedPrefixView<'_>,
-    alphabet: &crate::codecs::radix::Alphabet16,
-    needle: &[u8],
-    finder: &PreparedSubstring<'_, false>,
-    min_len: u32,
-    selection_mask: Option<&[u64]>,
-    out: &mut [u64],
-) {
-    let needle_len = needle.len();
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-    let mut spans = [(0usize, 0usize); PACKED_GROUP_SIZE];
-    let mut row_buf = Vec::new();
-    dispatch!(Level::new(), simd => {
-        let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, true);
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-            let mut active = active_word(page, selection_mask, g);
-            if active == 0 {
-                continue;
-            }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            prefix_view.unpack_group_prefix_lens(g, glen, &mut plen_buf);
-            for i in 0..glen {
-                res_lens[i] = rlen_buf[i] - plen_buf[i];
-            }
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            let base = g * PACKED_GROUP_SIZE;
-            let mut bits = 0u64;
-            let mut pfx_cursor = PrefixCursor::new();
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if rlen_buf[lane] < min_len {
-                    continue;
-                }
-                let row_id = base + lane;
-                let plen = plen_buf[lane] as usize;
-                let res_len = res_lens[lane] as usize;
-                let pfx = pfx_cursor.row_prefix(prefix_view, row_id, plen, None);
-                let (pstart, pend) = spans[lane];
-                let hit = if plen >= needle_len && finder.contains(pfx) {
-                    true
-                } else if pstart < pend {
-                    let packed = &ctx.radix_view.payload[pstart..pend];
-                    (res_len >= needle_len
-                        && nibble16_compressed_contains_simd(
-                            simd, packed, res_len, needle, alphabet, &needle_simd,
-                        ))
-                        || stride8_nibble16_boundary_contains(
-                            pfx, packed, res_len, alphabet, needle_len, finder, &mut row_buf,
-                        )
-                } else {
-                    decode_radix_row_into_buf(
-                        ctx,
-                        prefix_view,
-                        &mut pfx_cursor,
-                        false,
-                        row_id,
-                        rlen_buf[lane] as usize,
-                        plen,
-                        (pstart, pend),
-                        &mut row_buf,
-                    );
-                    finder.contains(&row_buf)
-                };
-                if hit {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
-        }
-    });
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal prefix-residual boundary straddle check"
-)]
-#[inline]
-fn stride8_nibble16_boundary_contains(
-    pfx: &[u8],
-    packed: &[u8],
-    res_len: usize,
-    alphabet: &crate::codecs::radix::Alphabet16,
-    needle_len: usize,
-    finder: &PreparedSubstring<'_, false>,
-    row_buf: &mut Vec<u8>,
-) -> bool {
-    if pfx.is_empty() || res_len == 0 || needle_len <= 1 {
-        return false;
-    }
-    let tail = needle_len - 1;
-    let pfx_start = pfx.len().saturating_sub(tail);
-    let res_take = res_len.min(tail);
-    row_buf.clear();
-    row_buf.extend_from_slice(&pfx[pfx_start..]);
-    for i in 0..res_take {
-        row_buf.push(alphabet.byte_at_index(packed, i));
-    }
-    finder.contains(row_buf)
 }
 
 fn build_range_selection_mask(

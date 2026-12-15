@@ -1,9 +1,6 @@
 use std::ops::{Bound, ControlFlow};
 
-use crate::block::layout::{
-    FLAG_ALL_ASCII, HEADER_AND_DIR_BYTES, SLOT_ANCHOR_TABLE, SLOT_RESIDUALS, SLOT_ROW_LENS,
-    SLOT_VALIDITY,
-};
+use crate::block::layout::{FLAG_ALL_ASCII, SLOT_RESIDUALS, SLOT_ROW_LENS};
 use crate::block::like::CompiledLikeMatcher;
 use crate::{
     AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseError, FrsePage,
@@ -835,8 +832,9 @@ fn open_untrusted_rejects_corrupt_header_and_limits() {
     let buf = codec.encode(&rows).expect("encode");
     let wire = buf.as_bytes();
 
+    let hdr_dir_len = buf.as_page().layout.header().header_and_dir_bytes();
     assert!(matches!(
-        FrsePage::open(&wire[..HEADER_AND_DIR_BYTES - 1], &DecodeOptions::new()),
+        FrsePage::open(&wire[..hdr_dir_len - 1], &DecodeOptions::new()),
         Err(FrseError::Truncated { .. })
     ));
     assert!(matches!(
@@ -848,7 +846,7 @@ fn open_untrusted_rejects_corrupt_header_and_limits() {
         Err(FrseError::LimitExceeded { .. })
     ));
     let mut bad_crc = wire.to_vec();
-    bad_crc[80] ^= 0xFF;
+    bad_crc[hdr_dir_len] ^= 0xFF;
     assert!(matches!(
         FrsePage::open(&bad_crc, &DecodeOptions::new()),
         Err(FrseError::ChecksumMismatch { .. })
@@ -881,7 +879,7 @@ fn open_untrusted_rejects_corrupt_inner_sections() {
     with_gap.push(0x00);
     assert!(matches!(
         FrsePage::open(&with_gap, &DecodeOptions::new()),
-        Err(FrseError::CorruptBlock { .. })
+        Err(FrseError::TrailingBytes { remaining: 1 })
     ));
 
     let framed_storage: Vec<String> = (0..10)
@@ -893,26 +891,16 @@ fn open_untrusted_rejects_corrupt_inner_sections() {
         .encode_with(EncodeInput::slices(&framed_refs).with_validity(&val_bm))
         .expect("framed");
     let mut bad_val = framed_buf.as_bytes().to_vec();
-    let pos = 16 + SLOT_VALIDITY * 8;
-    let val_off = u32::from_le_bytes([
-        bad_val[pos],
-        bad_val[pos + 1],
-        bad_val[pos + 2],
-        bad_val[pos + 3],
-    ]) as usize;
-    let val_len = u32::from_le_bytes([
-        bad_val[pos + 4],
-        bad_val[pos + 5],
-        bad_val[pos + 6],
-        bad_val[pos + 7],
-    ]) as usize;
-    bad_val[val_off + val_len - 1] |= 0x80;
+    let val_span = framed_buf
+        .as_page()
+        .layout
+        .validity()
+        .expect("validity section present");
+    bad_val[val_span.offset as usize + val_span.len as usize - 1] |= 0x80;
     assert!(matches!(
         FrsePage::open(&bad_val, &DecodeOptions::new()),
         Err(FrseError::CorruptBlock { .. })
     ));
-
-    let _ = (SLOT_ANCHOR_TABLE, SLOT_ROW_LENS, SLOT_RESIDUALS);
 }
 
 #[test]
@@ -942,7 +930,7 @@ fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_l
 
     let build_skel = |lens: &[u8], res: &[u8], raw_bytes: u32| {
         let mut wire = Vec::new();
-        let mut b = WireBlockBuilder::new_in(&mut wire, 128);
+        let mut b = WireBlockBuilder::new_in(&mut wire, 128, 3);
         b.push_section(SLOT_RADIX_META, &meta_wire).expect("meta");
         b.push_section(SLOT_ROW_LENS, lens).expect("row_lens");
         b.push_section(SLOT_RESIDUALS, res).expect("residuals");
@@ -980,23 +968,22 @@ fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_l
 }
 
 #[test]
-fn prefix_dict_raw_group_offsets_roundtrip_and_corrupt_rejection() {
+fn delta16_raw_roundtrip_and_corrupt_prefix_len_rejection() {
+    use crate::block::layout::{BlockHeader, SLOT_AUX, WireBlockBuilder};
+    use crate::util::indexed_packed::write_indexed_packed;
+
     let config = CodecConfig::default()
         .with_checksum(false)
         .with_whole_dictionary(false);
     #[cfg(feature = "ablation")]
     let config = config.with_radix_enabled(false);
     let codec = FrseCodec::with_config(config);
-    let prefixes = [
-        "https://alpha.example.com/v1/resource/",
-        "https://beta.example.com/v2/resource/",
-        "https://gamma.example.com/v3/resource/",
-    ];
-    // High-entropy non-ASCII/arbitrary byte suffixes force Raw residuals under PrefixDictionary.
+    // Sorted shared prefixes with high-entropy binary suffixes force Delta16 + Raw.
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let storage: Vec<Vec<u8>> = (0..160)
         .map(|i| {
-            let mut row = prefixes[i % prefixes.len()].as_bytes().to_vec();
+            let mut row =
+                format!("https://shard-{:02}.example.com/v1/resource/", i / 16).into_bytes();
             for _ in 0..8 {
                 state = state
                     .wrapping_mul(6364136223846793005)
@@ -1009,7 +996,7 @@ fn prefix_dict_raw_group_offsets_roundtrip_and_corrupt_rejection() {
     let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let buf = codec.encode(&rows).expect("encode");
     let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("untrusted");
-    assert_eq!(page.anchor_mode(), AnchorMode::PrefixDictionary);
+    assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
     assert_eq!(page.residual_mode(), ResidualMode::Raw);
 
     let expected = RefRows {
@@ -1018,29 +1005,36 @@ fn prefix_dict_raw_group_offsets_roundtrip_and_corrupt_rejection() {
     };
     assert_decode_parity(&expected, page);
 
-    // Corrupt group_raw_offsets[1] (at offset 4 inside SLOT_RESIDUALS) and confirm rejection.
-    let mut bad = buf.as_bytes().to_vec();
-    let slot_pos = 16 + SLOT_RESIDUALS * 8;
-    let res_off = u32::from_le_bytes([
-        bad[slot_pos],
-        bad[slot_pos + 1],
-        bad[slot_pos + 2],
-        bad[slot_pos + 3],
-    ]) as usize;
-    bad[res_off + 4] ^= 0x01;
+    // Craft a corrupt Delta16 + Raw page where row 0 (group leader) has non-zero plen = 1.
+    let mut rlens_wire = Vec::new();
+    write_indexed_packed([4u32, 4].as_slice(), &mut rlens_wire);
+    let mut plens_wire = Vec::new();
+    write_indexed_packed([1u32, 2].as_slice(), &mut plens_wire);
+    let mut bad = Vec::new();
+    let mut b = WireBlockBuilder::new_in(&mut bad, 64, 3);
+    b.push_section(SLOT_ROW_LENS, &rlens_wire).expect("rlens");
+    b.push_section(SLOT_AUX, &plens_wire).expect("aux");
+    b.push_section(SLOT_RESIDUALS, b"abcde").expect("res");
+    b.finish(BlockHeader::new(
+        AnchorMode::Delta16,
+        ResidualMode::Raw,
+        FLAG_ALL_ASCII,
+        2,
+        8,
+    ))
+    .expect("finish");
     assert!(matches!(
         FrsePage::open(&bad, &DecodeOptions::new()),
         Err(FrseError::CorruptBlock {
-            detail: "PrefixDictionary Raw group_raw_offsets mismatch"
+            detail: "Delta16 prefix length exceeds previous or current row length"
         })
     ));
 }
 
 #[test]
 fn compact_whole_dictionary_url_and_hex_compression_and_full_parity() {
-    use crate::block::layout::AnchorEncoding;
-
-    // 1. ClickBench-like URL dictionary (FrontCoded16 or FrontCodedSymbol16 should win heavily).
+    // Fixed-length templated URL dictionary: `const_prefix + SkeletonNibble16` compresses the
+    // embedded `dict_page` >10x with O(1) sorted-unique binary search.
     let url_dict: Vec<String> = (0..512)
         .map(|i| {
             format!(
@@ -1078,44 +1072,111 @@ fn compact_whole_dictionary_url_and_hex_compression_and_full_parity() {
     );
     let url_page = url_buf.as_page();
     assert_eq!(url_page.anchor_mode(), AnchorMode::WholeDictionary);
-    let url_enc = url_page.layout.header().anchor_encoding();
-    assert!(
-        matches!(
-            url_enc,
-            AnchorEncoding::FrontCoded16 | AnchorEncoding::FrontCodedSymbol16
-        ),
-        "expected FrontCoded16 or FrontCodedSymbol16 for URL dict, got {url_enc:?}"
+    let (url_dict_span, url_dict_layout) = match url_page.layout {
+        crate::block::layout::ValidatedLayout::WholeDictionary {
+            dict_page,
+            dict_layout,
+            ..
+        } => (dict_page, dict_layout),
+        _ => unreachable!(),
+    };
+    assert!(url_dict_layout.header.sorted_unique());
+    assert!(url_dict_layout.header.has_const_prefix());
+    assert_eq!(url_dict_layout.header.anchor_mode, AnchorMode::Direct);
+    assert_eq!(
+        url_dict_layout.header.residual_mode,
+        ResidualMode::SkeletonNibble16
     );
     let url_flat_bytes: usize =
         4 + (url_dict.len() + 1) * 4 + url_dict.iter().map(String::len).sum::<usize>();
     let url_wd = url_page.whole_dictionary().expect("wd");
     assert!(url_wd.flat_bytes_range().is_none());
     assert!(url_wd.dictionary_data().is_none());
-    let url_anchor_wire = match url_page.layout {
+    let url_anchor_wire = url_dict_span.len as usize;
+    assert!(
+        url_anchor_wire * 10 < url_flat_bytes,
+        "expected >10x compression on templated URL dict: dict_page={url_anchor_wire} vs flat_anchors={url_flat_bytes}"
+    );
+}
+
+#[test]
+fn compact_whole_dictionary_variable_url_delta16_compression_and_full_parity() {
+    // Variable-length shared-prefix URL dictionary (varying sub-paths/slugs): recursive
+    // `Delta16` embedded `dict_page` wins heavily.
+    let slugs = [
+        "intro",
+        "deep-dive",
+        "release-notes",
+        "benchmarks-v2",
+        "faq",
+    ];
+    let var_url_dict: Vec<String> = (0..512)
+        .map(|i| {
+            format!(
+                "https://news.example.org/2026/04/section-{:02}/topic-{:03}/article-{:04}-{}",
+                i / 32,
+                (i / 8) % 16,
+                i,
+                slugs[i % slugs.len()]
+            )
+        })
+        .collect();
+    let var_url_rows: Vec<&[u8]> = (0..4096)
+        .map(|r| var_url_dict[(r * 37 + r / 13) % var_url_dict.len()].as_bytes())
+        .collect();
+    let var_buf = assert_full_parity(
+        &var_url_rows,
+        None,
+        CodecConfig::default(),
+        &[
+            var_url_dict[0].as_bytes(),
+            var_url_dict[17].as_bytes(),
+            var_url_dict[255].as_bytes(),
+            var_url_dict[511].as_bytes(),
+            b"https://news.example.org/missing",
+            b"https://news.example.org/2026/04/section-03/",
+            b"deep-dive",
+            b"article-01",
+        ],
+        &[
+            b"https://news.%article-02%",
+            b"%release-notes",
+            b"%missing%",
+        ],
+    );
+    let var_page = var_buf.as_page();
+    assert_eq!(var_page.anchor_mode(), AnchorMode::WholeDictionary);
+    let (var_dict_span, var_dict_layout) = match var_page.layout {
         crate::block::layout::ValidatedLayout::WholeDictionary {
-            symbol_table,
-            anchors,
+            dict_page,
+            dict_layout,
             ..
-        } => anchors.len as usize + symbol_table.map_or(0, |s| s.len as usize),
+        } => (dict_page, dict_layout),
         _ => unreachable!(),
     };
-    eprintln!(
-        "[URL WholeDict] mode={url_enc:?}, flat_anchors={url_flat_bytes}B, compact_anchors={url_anchor_wire}B ({:.2}x), total_wire={}B",
-        url_flat_bytes as f64 / url_anchor_wire as f64,
-        url_buf.compressed_bytes()
+    assert!(var_dict_layout.header.sorted_unique());
+    assert_eq!(
+        var_dict_layout.header.anchor_mode,
+        AnchorMode::Delta16,
+        "expected Delta16 embedded dict_page for variable-length URL dict, got {:?}",
+        var_dict_layout.header
     );
+    let var_flat_bytes: usize =
+        4 + (var_url_dict.len() + 1) * 4 + var_url_dict.iter().map(String::len).sum::<usize>();
+    let var_wd = var_page.whole_dictionary().expect("wd");
+    assert!(var_wd.flat_bytes_range().is_none());
+    assert!(var_wd.dictionary_data().is_none());
     assert!(
-        url_anchor_wire * 3 < url_flat_bytes,
-        "expected >3x compression on URL dict: compact_anchors={url_anchor_wire} vs flat_anchors={url_flat_bytes}"
+        (var_dict_span.len as usize) * 3 < var_flat_bytes,
+        "expected >3x compression on variable-length URL dict: dict_page={} vs flat_anchors={var_flat_bytes}",
+        var_dict_span.len
     );
 }
 
 #[test]
 fn compact_whole_dictionary_hex_compression_and_full_parity() {
-    use crate::block::layout::AnchorEncoding;
-
-    // Blockchain-like hex hash dictionary (random 0x... hex strings: SymbolFlat or
-    // FrontCodedSymbol16 should win where front-coding alone barely helps).
+    // Blockchain-like hex hash dictionary (random 0x... hex strings: compressed dict_page using
+    // Radix or Symbol should save >30% over flat bytes).
     let mut state = 0xD1B5_4A32_D192_ED03u64;
     let hex_chars = b"0123456789abcdef";
     let hex_dict: Vec<String> = (0..512)
@@ -1152,37 +1213,39 @@ fn compact_whole_dictionary_hex_compression_and_full_parity() {
     );
     let hex_page = hex_buf.as_page();
     assert_eq!(hex_page.anchor_mode(), AnchorMode::WholeDictionary);
-    let hex_enc = hex_page.layout.header().anchor_encoding();
-    assert!(
-        matches!(
-            hex_enc,
-            AnchorEncoding::SymbolFlat | AnchorEncoding::FrontCodedSymbol16
-        ),
-        "expected SymbolFlat or FrontCodedSymbol16 for hex dict, got {hex_enc:?}"
+    let (hex_dict_span, hex_dict_layout) = match hex_page.layout {
+        crate::block::layout::ValidatedLayout::WholeDictionary {
+            dict_page,
+            dict_layout,
+            ..
+        } => (dict_page, dict_layout),
+        _ => unreachable!(),
+    };
+    assert!(hex_dict_layout.header.sorted_unique());
+    assert_ne!(
+        hex_dict_layout.header.residual_mode,
+        ResidualMode::Raw,
+        "expected compressed dict_page for hex dict, got {:?}",
+        hex_dict_layout.header
     );
     let hex_flat_bytes: usize =
         4 + (hex_dict.len() + 1) * 4 + hex_dict.iter().map(String::len).sum::<usize>();
-    let hex_anchor_wire = match hex_page.layout {
-        crate::block::layout::ValidatedLayout::WholeDictionary {
-            symbol_table,
-            anchors,
-            ..
-        } => anchors.len as usize + symbol_table.map_or(0, |s| s.len as usize),
-        _ => unreachable!(),
-    };
+    let hex_anchor_wire = hex_dict_span.len as usize;
     eprintln!(
-        "[Hex WholeDict] mode={hex_enc:?}, flat_anchors={hex_flat_bytes}B, compact_anchors={hex_anchor_wire}B ({:.2}x), total_wire={}B",
+        "[Hex WholeDict] dict=({:?},{:?}), flat_anchors={hex_flat_bytes}B, dict_page={hex_anchor_wire}B ({:.2}x), total_wire={}B",
+        hex_dict_layout.header.anchor_mode,
+        hex_dict_layout.header.residual_mode,
         hex_flat_bytes as f64 / hex_anchor_wire as f64,
         hex_buf.compressed_bytes()
     );
     assert!(
         hex_anchor_wire * 100 < hex_flat_bytes * 70,
-        "expected >30% savings on hex dict: compact_anchors={hex_anchor_wire} vs flat_anchors={hex_flat_bytes}"
+        "expected >30% savings on hex dict: dict_page={hex_anchor_wire} vs flat_anchors={hex_flat_bytes}"
     );
 }
 
 #[test]
-fn compact_whole_dictionary_with_nulls_and_non_ascii_and_stride8_symbol_anchors() {
+fn compact_whole_dictionary_with_nulls_and_non_ascii_and_delta16_symbol() {
     // Nullable + non-ASCII compact WholeDictionary
     let dict_entries: Vec<String> = (0..128)
         .map(|i| format!("https://café.example.com/résumé/path/{i:04}/données?k={i}"))
@@ -1215,40 +1278,39 @@ fn compact_whole_dictionary_with_nulls_and_non_ascii_and_stride8_symbol_anchors(
     assert!(!page.is_ascii());
     assert!(page.has_nulls());
 
-    // Stride8Prefix with SymbolFlat anchors (300 distinct 8-row prefixes > 255 so PrefixDictionary
-    // is not selected, and unique tails so WholeDictionary is not selected).
-    let s8_storage: Vec<String> = (0..2400)
+    // Delta16 with Symbol residuals on clustered/sorted variable-length URL paths.
+    let envs = ["prod", "staging", "analytics", "ml-pipeline"];
+    let slugs = ["events", "clicks", "metrics", "audit-trail", "sessions"];
+    let d16_storage: Vec<String> = (0..2400)
         .map(|i| {
             format!(
-                "https://storage.googleapis.com/org-{:03}/bucket-{:03}/partition-{:02}/part-{:05}-of-02400.parquet",
+                "https://storage.googleapis.com/org-{:03}-{}/bucket-{:03}/partition-{:02}/part-{:05}-{}.parquet",
                 i / 8,
+                envs[(i / 8) % envs.len()],
                 (i / 8) % 97,
                 (i / 8) % 16,
-                i
+                i,
+                slugs[i % slugs.len()]
             )
         })
         .collect();
-    let s8_rows: Vec<&[u8]> = s8_storage.iter().map(String::as_bytes).collect();
-    let s8_buf = assert_full_parity(
-        &s8_rows,
+    let d16_rows: Vec<&[u8]> = d16_storage.iter().map(String::as_bytes).collect();
+    let d16_buf = assert_full_parity(
+        &d16_rows,
         None,
         CodecConfig::default().with_whole_dictionary(false),
         &[
-            s8_storage[0].as_bytes(),
-            s8_storage[1200].as_bytes(),
-            s8_storage[2399].as_bytes(),
+            d16_storage[0].as_bytes(),
+            d16_storage[1200].as_bytes(),
+            d16_storage[2399].as_bytes(),
             b"https://storage.googleapis.com/missing",
             b"partition-05",
             b".parquet",
         ],
         &[b"https://%org-020%parquet", b"%missing%"],
     );
-    let s8_page = s8_buf.as_page();
-    assert_eq!(s8_page.anchor_mode(), AnchorMode::Stride8Prefix);
-    assert!(
-        s8_page.layout.header().anchor_symbol(),
-        "expected Stride8Prefix to enable FLAG_ANCHOR_SYMBOL on repetitive URL anchors"
-    );
+    let d16_page = d16_buf.as_page();
+    assert_eq!(d16_page.anchor_mode(), AnchorMode::Delta16);
 }
 
 fn make_german_view(bytes: &[u8], buffer_index: u32, offset: u32) -> u128 {
@@ -1496,14 +1558,17 @@ fn build_prefix_dict_nfa_fixture() -> (Vec<String>, Vec<u8>) {
 }
 
 #[test]
-fn prefix_dictionary_symbol_nfa_contains_and_like() {
+fn framed_symbol_contains_and_like_with_nulls() {
     let (storage, validity) = build_prefix_dict_nfa_fixture();
     let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
     let buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
         .encode_with(EncodeInput::slices(&rows).with_validity(&validity))
-        .expect("encode PrefixDictionary + Symbol");
+        .expect("encode Framed + Symbol");
     let page = buf.as_page();
-    assert_eq!(page.anchor_mode(), AnchorMode::PrefixDictionary);
+    assert!(matches!(
+        page.anchor_mode(),
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
     assert_eq!(page.residual_mode(), ResidualMode::Symbol);
 
     let ref_rows = RefRows {
@@ -1545,39 +1610,39 @@ fn prefix_dictionary_symbol_nfa_contains_and_like() {
 }
 
 #[test]
-fn stride8_symbol_nfa_truncated_prefix_boundary() {
-    // Truncated prefix slice edge case: stride anchor has "abX", row truncates to "ab" + "c" = "abc".
-    let s8_storage: Vec<String> = (0..2400)
+fn delta16_symbol_prefix_boundary_contains() {
+    // Delta16 boundary crossing edge case: prev has "abX", next shares "ab" + "c" = "abc".
+    let d16_storage: Vec<String> = (0..2400)
         .map(|i| {
-            let stride = i / 8;
+            let group = i / 8;
             match i % 8 {
                 3 => format!(
-                    "https://host-{stride:03}.example.com/path-{stride:03}/ab/c-item-{i:04}.html"
+                    "https://host-{group:03}.example.com/path-{group:03}/ab/c-item-{i:04}.html"
                 ),
                 4 => format!(
-                    "https://host-{stride:03}.example.com/path-{stride:03}/abc-crossing-{i:04}.html"
+                    "https://host-{group:03}.example.com/path-{group:03}/abc-crossing-{i:04}.html"
                 ),
                 _ => format!(
-                    "https://host-{stride:03}.example.com/path-{stride:03}/abX-anchor-{i:04}.html"
+                    "https://host-{group:03}.example.com/path-{group:03}/abX-anchor-{i:04}.html"
                 ),
             }
         })
         .collect();
-    let s8_rows: Vec<&[u8]> = s8_storage.iter().map(String::as_bytes).collect();
-    let s8_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
-        .encode_with(EncodeInput::slices(&s8_rows))
-        .expect("encode Stride8Prefix + Symbol");
-    let s8_page = s8_buf.as_page();
-    assert_eq!(s8_page.anchor_mode(), AnchorMode::Stride8Prefix);
-    assert_eq!(s8_page.residual_mode(), ResidualMode::Symbol);
+    let d16_rows: Vec<&[u8]> = d16_storage.iter().map(String::as_bytes).collect();
+    let d16_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode_with(EncodeInput::slices(&d16_rows))
+        .expect("encode Delta16 + Symbol");
+    let d16_page = d16_buf.as_page();
+    assert_eq!(d16_page.anchor_mode(), AnchorMode::Delta16);
+    assert_eq!(d16_page.residual_mode(), ResidualMode::Symbol);
 
     let ref_rows = RefRows {
-        rows: &s8_rows,
+        rows: &d16_rows,
         validity: None,
     };
     let mut out = Vec::new();
-    assert_contains_parity(s8_page, &ref_rows, b"abc", false, None, &mut out);
-    assert_contains_parity(s8_page, &ref_rows, b"ABC", true, None, &mut out);
+    assert_contains_parity(d16_page, &ref_rows, b"abc", false, None, &mut out);
+    assert_contains_parity(d16_page, &ref_rows, b"ABC", true, None, &mut out);
 }
 
 fn assert_empty_eq_ne_parity(
@@ -1800,14 +1865,17 @@ fn build_mixed_dirty_prefix_dict_rows() -> Vec<String> {
 }
 
 #[test]
-fn prefix_dict_nfa_per_group_prescan_mixed_dirty_and_clean() {
+fn framed_symbol_nfa_per_group_prescan_mixed_needles() {
     let storage = build_mixed_dirty_prefix_dict_rows();
     let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
     let buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
         .encode(&rows)
-        .expect("encode PrefixDict+Symbol page");
+        .expect("encode Framed+Symbol page");
     let page = buf.as_page();
-    assert_eq!(page.anchor_mode(), AnchorMode::PrefixDictionary);
+    assert!(matches!(
+        page.anchor_mode(),
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
     assert_eq!(page.residual_mode(), ResidualMode::Symbol);
 
     let sel_mask: Vec<u64> = (0..rows.len().div_ceil(64))
@@ -1857,10 +1925,11 @@ fn prefix_dict_nfa_per_group_prescan_mixed_dirty_and_clean() {
 }
 
 #[test]
-fn stride8_nibble16_eq_filter_parity() {
-    // Sorted strings where each 8-row stride has a distinct long prefix + hex suffix
-    // naturally select Stride8Prefix + Nibble16. Include a few exception rows containing 'Z'
-    // to also exercise exception equality.
+fn delta16_nibble16_eq_filter_parity() {
+    // Sorted strings where each group shares a long prefix (using the same <=16-byte alphabet so
+    // in-stream Delta16 group leaders also fit Nibble16) + digit suffix naturally select
+    // Delta16 + Nibble16. Include a few exception rows containing 'Z' to also exercise exception
+    // equality.
     let mut storage = Vec::with_capacity(512);
     for i in 0..512usize {
         let bucket = i / 8;
@@ -1871,12 +1940,12 @@ fn stride8_nibble16_eq_filter_parity() {
         let len = 20 + (i % 5);
         if i == 17 || i == 240 {
             storage.push(format!(
-                "shard-{bucket:03}/partition-{bucket:04}/event-Z{}",
+                "aaaa-{bucket:03}-bbbb-{bucket:04}-cccc-Z{}",
                 &digits[..len - 1]
             ));
         } else {
             storage.push(format!(
-                "shard-{bucket:03}/partition-{bucket:04}/event-{}",
+                "aaaa-{bucket:03}-bbbb-{bucket:04}-cccc-{}",
                 &digits[..len]
             ));
         }
@@ -1885,9 +1954,9 @@ fn stride8_nibble16_eq_filter_parity() {
     let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
     let buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
         .encode(&rows)
-        .expect("encode Stride8+Nibble16 page");
+        .expect("encode Delta16+Nibble16 page");
     let page = buf.as_page();
-    assert_eq!(page.anchor_mode(), AnchorMode::Stride8Prefix);
+    assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
     assert_eq!(page.residual_mode(), ResidualMode::Nibble16);
 
     let sel_mask: Vec<u64> = vec![0x5555_5555_5555_5555; rows.len().div_ceil(64)];
@@ -1900,8 +1969,8 @@ fn stride8_nibble16_eq_filter_parity() {
             .find(|s| s.contains('Z'))
             .expect("exception row")
             .as_bytes(),
-        b"shard-005/partition-0005/event-ffffffffffffffff",
-        b"other-005/partition-0005/event-000000000000002a",
+        b"aaaa-005-bbbb-0005-cccc-ffffffffffffffff",
+        b"dddd-005-bbbb-0005-cccc-000000000000002a",
         b"short",
         b"",
     ];
@@ -1990,9 +2059,9 @@ fn prefix_dict_and_stride8_symbol_chunked_decode_parity() {
         stride8_storage.push(s_row);
     }
 
-    for &(storage, expected_anchor) in &[
-        (pfx_dict_storage.as_slice(), AnchorMode::PrefixDictionary),
-        (stride8_storage.as_slice(), AnchorMode::Stride8Prefix),
+    for (storage, expect_delta16) in [
+        (pfx_dict_storage.as_slice(), false),
+        (stride8_storage.as_slice(), true),
     ] {
         let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
         let ref_rows = RefRows {
@@ -2003,8 +2072,1401 @@ fn prefix_dict_and_stride8_symbol_chunked_decode_parity() {
             .encode_with(EncodeInput::slices(&rows).with_validity(&validity))
             .expect("encode symbol page");
         let page = buf.as_page();
-        assert_eq!(page.anchor_mode(), expected_anchor);
+        if expect_delta16 {
+            assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
+        } else {
+            assert!(matches!(
+                page.anchor_mode(),
+                AnchorMode::Direct | AnchorMode::Delta16
+            ));
+        }
         assert_eq!(page.residual_mode(), ResidualMode::Symbol);
         assert_chunked_decode_parity(page, &ref_rows, n);
     }
+}
+
+fn build_delta16_sparse_groups_fixture() -> (Vec<String>, Vec<u8>) {
+    // 128 rows (8 groups of 16):
+    // - Group 0 (0..16): leading NULLs + empty strings before first non-empty row, then deep LCP chain.
+    // - Group 1 (16..32): all NULLs.
+    // - Group 2 (32..48): all empty strings (valid, 0 B).
+    // - Group 3 (48..64): alternating NULL, empty, and stepped prefix lengths (plen grows then shrinks).
+    // - Groups 4..8 (64..128): full sorted chains exercising 4-quarter SIMD batch decode.
+    let n = 128usize;
+    let mut storage = Vec::with_capacity(n);
+    let mut validity = vec![0u8; n.div_ceil(8)];
+    for i in 0..n {
+        let g = i / 16;
+        let lane = i % 16;
+        match g {
+            0 => match lane {
+                0..=2 => storage.push(String::new()),
+                3..=4 => {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                    storage.push(String::new());
+                }
+                _ => {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                    let depth = if lane < 11 { lane - 4 } else { 16 - lane };
+                    let pfx: String = (0..depth).map(|d| format!("seg{d:02}/")).collect();
+                    storage.push(format!(
+                        "https://deep.example.org/root/{pfx}leaf-{lane:02}.dat"
+                    ));
+                }
+            },
+            1 => storage.push(String::new()),
+            2 => {
+                validity[i / 8] |= 1u8 << (i % 8);
+                storage.push(String::new());
+            }
+            3 => {
+                if lane % 3 == 0 {
+                    storage.push(String::new());
+                } else {
+                    validity[i / 8] |= 1u8 << (i % 8);
+                    if lane % 3 == 1 {
+                        storage.push(String::new());
+                    } else {
+                        storage.push(format!(
+                            "https://mixed.example.org/group3/sub-{}/item-{lane:02}.json",
+                            lane / 4
+                        ));
+                    }
+                }
+            }
+            _ => {
+                validity[i / 8] |= 1u8 << (i % 8);
+                storage.push(format!(
+                    "https://batch-{g:02}.example.org/2026/04/path/common/prefix/row-{lane:02}-payload.parquet"
+                ));
+            }
+        }
+    }
+    (storage, validity)
+}
+
+#[test]
+fn delta16_backward_skip_ra_unaligned_ranges_and_sparse_groups() {
+    let (storage, validity) = build_delta16_sparse_groups_fixture();
+    let n_u32 = u32::try_from(storage.len()).expect("fixture len fits u32");
+    let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
+    let buf = assert_full_parity(
+        &rows,
+        Some(&validity),
+        CodecConfig::default().with_whole_dictionary(false),
+        &[
+            rows[5],
+            rows[10],
+            rows[15],
+            rows[35],
+            rows[50],
+            rows[64],
+            rows[79],
+            rows[127],
+            b"",
+            b"https://deep.example.org/root/",
+            b"leaf-09.dat",
+            b"missing-sentinel",
+        ],
+        &[b"https://%leaf-__%", b"%payload.parquet", b"%nope%"],
+    );
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
+
+    let ref_rows = RefRows {
+        rows: &rows,
+        validity: Some(&validity),
+    };
+    let mut row_buf = Vec::new();
+    let mut range_data = Vec::new();
+    let mut range_offs = Vec::new();
+    for r in 0..n_u32 {
+        let valid = page.decode().row(r, &mut row_buf).expect("row");
+        assert_eq!(valid, ref_rows.opt(r as usize).is_some());
+        if let Some(exp) = ref_rows.opt(r as usize) {
+            assert_eq!(row_buf.as_slice(), exp, "RA mismatch at row {r}");
+            assert!(
+                page.rows().eq(r, exp).expect("eq"),
+                "rows().eq self failed at {r}"
+            );
+            assert!(!page.rows().eq(r, b"wrong").expect("eq wrong"));
+        }
+    }
+    for start in 0..40u32 {
+        for end in [
+            start,
+            (start + 1).min(n_u32),
+            (start + 17).min(n_u32),
+            n_u32,
+        ] {
+            page.decode()
+                .range(start..end, &mut range_data, &mut range_offs)
+                .expect("unaligned range");
+            assert_eq!(
+                (range_data.clone(), range_offs.clone()),
+                ref_rows.decode_range(start..end),
+                "unaligned range {start}..{end} mismatch"
+            );
+        }
+    }
+}
+
+fn escape_like_literal(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    for &b in bytes {
+        if matches!(b, b'%' | b'_' | b'\\') {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out
+}
+
+fn assert_pruner_range_zero_false_negatives(
+    page: FrsePage<'_>,
+    expected: &RefRows<'_>,
+    needles: &[&[u8]],
+    hits: &mut Vec<u64>,
+) {
+    let pruner = page.prune();
+    for &needle in needles {
+        for (lower, upper) in [
+            (Bound::Unbounded, Bound::Excluded(needle)),
+            (Bound::Unbounded, Bound::Included(needle)),
+            (Bound::Excluded(needle), Bound::Unbounded),
+            (Bound::Included(needle), Bound::Unbounded),
+        ] {
+            page.filter().between(lower, upper, hits).expect("between");
+            if hits.iter().any(|&w| w != 0) {
+                assert!(
+                    pruner.might_contain_range(lower, upper),
+                    "FN might_contain_range({lower:?}, {upper:?})"
+                );
+            }
+        }
+    }
+    if needles.len() >= 2 {
+        let lo = needles[0].min(needles[1]);
+        let hi = needles[0].max(needles[1]);
+        if (0..expected.rows.len()).any(|i| expected.opt(i).is_some_and(|r| r >= lo && r <= hi)) {
+            assert!(
+                pruner.might_contain_range(Bound::Included(lo), Bound::Included(hi)),
+                "FN might_contain_range({lo:?}..={hi:?})"
+            );
+        }
+    }
+}
+
+fn assert_pruner_zero_false_negatives(
+    page: FrsePage<'_>,
+    expected: &RefRows<'_>,
+    needles: &[&[u8]],
+    like_patterns: &[&[u8]],
+) {
+    let pruner = page.prune();
+    let mut hits = Vec::new();
+    for &needle in needles {
+        page.filter().eq(needle, &mut hits).expect("eq");
+        if hits.iter().any(|&w| w != 0) {
+            assert!(pruner.might_contain(needle), "FN might_contain({needle:?})");
+        }
+        page.filter().starts_with(needle, &mut hits).expect("sw");
+        if hits.iter().any(|&w| w != 0) {
+            assert!(
+                pruner.might_contain_prefix(needle),
+                "FN might_contain_prefix({needle:?})"
+            );
+        }
+        page.filter().ends_with(needle, &mut hits).expect("ew");
+        if hits.iter().any(|&w| w != 0) {
+            let mut pat = vec![b'%'];
+            pat.extend_from_slice(&escape_like_literal(needle));
+            assert!(
+                pruner.might_contain_like(&pat),
+                "FN might_contain_like suffix({needle:?})"
+            );
+        }
+        page.filter().contains(needle, &mut hits).expect("contains");
+        if hits.iter().any(|&w| w != 0) {
+            let mut pat = vec![b'%'];
+            pat.extend_from_slice(&escape_like_literal(needle));
+            pat.push(b'%');
+            assert!(
+                pruner.might_contain_like(&pat),
+                "FN might_contain_like substr({needle:?})"
+            );
+        }
+    }
+    assert_pruner_range_zero_false_negatives(page, expected, needles, &mut hits);
+    for &pat in like_patterns {
+        page.filter().like(pat, &mut hits).expect("like");
+        if hits.iter().any(|&w| w != 0) {
+            assert!(
+                pruner.might_contain_like(pat),
+                "FN might_contain_like({pat:?})"
+            );
+        }
+    }
+}
+
+fn assert_parity_for_store_validity(
+    rows: &[&[u8]],
+    validity: Option<&[u8]>,
+    config: CodecConfig,
+    needles: &[&[u8]],
+    like_patterns: &[&[u8]],
+) -> FrseBuf<Vec<u8>> {
+    let codec = FrseCodec::with_config(config);
+    let input = match validity {
+        Some(v) => EncodeInput::slices(rows).with_validity(v),
+        None => EncodeInput::slices(rows),
+    };
+    let buf = codec.encode_with(input).expect("encode");
+    let eff_rows: Vec<&[u8]>;
+    let expected = if config.store_validity() {
+        RefRows { rows, validity }
+    } else {
+        eff_rows = rows
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| {
+                if validity.is_none_or(|v| (v[i / 8] >> (i % 8)) & 1 != 0) {
+                    r
+                } else {
+                    b"".as_slice()
+                }
+            })
+            .collect();
+        RefRows {
+            rows: &eff_rows,
+            validity: None,
+        }
+    };
+    let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("open");
+    assert_eq!(page.has_nulls(), expected.has_nulls());
+    assert_decode_parity(&expected, page);
+    assert_eq!(page.compute_min_max(), expected.min_max());
+    let words = (expected.row_count() as usize).div_ceil(64);
+    let sel_mask = vec![0xAAAA_AAAA_AAAA_AAAAu64; words];
+    for &needle in needles {
+        assert_needle_filter_parity(&expected, page, &sel_mask, needle);
+    }
+    assert_between_in_like_parity(&expected, page, needles, like_patterns);
+    assert_pruner_zero_false_negatives(page, &expected, needles, like_patterns);
+    buf
+}
+
+fn make_lcg_hex(state: &mut u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            b"0123456789abcdef"[(*state >> 60) as usize]
+        })
+        .collect()
+}
+
+fn make_lcg_uuid(state: &mut u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    for pos in 0..36 {
+        if matches!(pos, 8 | 13 | 18 | 23) {
+            out.push(b'-');
+        } else {
+            *state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            out.push(b"0123456789abcdef"[(*state >> 60) as usize]);
+        }
+    }
+    out
+}
+
+const TEST_CONST_PREFIX: &[u8] = b"https://const-pfx.example.org/v1/item/";
+
+fn build_cp_raw_fixture(allow_empty_rows: bool, rng: &mut u64) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut storage: Vec<Vec<u8>> = Vec::with_capacity(192);
+    let mut validity = vec![0xFFu8; 192usize.div_ceil(8)];
+    for i in 0..192usize {
+        if i % 11 == 0 {
+            storage.push(Vec::new());
+            validity[i >> 3] &= !(1u8 << (i & 7));
+        } else if allow_empty_rows && i % 19 == 0 {
+            storage.push(Vec::new());
+        } else if i % 23 == 0 {
+            storage.push(TEST_CONST_PREFIX.to_vec());
+        } else {
+            let mut row = TEST_CONST_PREFIX.to_vec();
+            for _ in 0..24 {
+                *rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                row.push((*rng >> 56) as u8);
+            }
+            storage.push(row);
+        }
+    }
+    (storage, validity)
+}
+
+#[test]
+fn const_prefix_direct_raw_matrix_parity_and_pruner_soundness() {
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    for allow_empty_rows in [false, true] {
+        let (storage, validity) = build_cp_raw_fixture(allow_empty_rows, &mut rng);
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let needles: &[&[u8]] = &[
+            b"",
+            b"https://",
+            TEST_CONST_PREFIX,
+            refs[1],
+            b"item/",
+            b"https://const-pfx.example.org/v1/item/missing",
+            b"zzzz",
+        ];
+        for store_validity in [true, false] {
+            let cfg = CodecConfig::default()
+                .with_whole_dictionary(false)
+                .with_store_validity(store_validity);
+            let buf = assert_parity_for_store_validity(
+                &refs,
+                Some(&validity),
+                cfg,
+                needles,
+                &[b"https://const-pfx%", b"%v1/item/%", b"%missing%"],
+            );
+            let page = buf.as_page();
+            let crate::block::layout::ValidatedLayout::Framed(framed) = &page.layout else {
+                panic!("expected framed layout");
+            };
+            assert!(framed.header.has_const_prefix());
+            assert_eq!(framed.header.anchor_mode, AnchorMode::Direct);
+            assert_eq!(framed.header.residual_mode, ResidualMode::Raw);
+            let expect_allows_empty = allow_empty_rows || !store_validity;
+            assert_eq!(
+                framed.header.const_prefix_allows_empty(),
+                expect_allows_empty
+            );
+            assert!(framed.raw_has_group_offsets());
+            assert_eq!(page.prune().might_contain(b""), expect_allows_empty);
+            assert_eq!(
+                page.prune()
+                    .might_contain_range(Bound::Unbounded, Bound::Excluded(TEST_CONST_PREFIX)),
+                expect_allows_empty
+            );
+        }
+    }
+}
+
+#[test]
+fn const_prefix_exact_only_and_direct_symbol_parity() {
+    // 1. All non-empty rows equal to `const_prefix` (`body_len == 0` -> Raw with 0-byte residuals).
+    let mut exact_only: Vec<&[u8]> = vec![TEST_CONST_PREFIX; 128];
+    exact_only[0] = b"";
+    exact_only[64] = b"";
+    let exact_buf = assert_parity_for_store_validity(
+        &exact_only,
+        None,
+        CodecConfig::default().with_whole_dictionary(false),
+        &[
+            b"",
+            TEST_CONST_PREFIX,
+            b"https://const-pfx",
+            b"https://const-pfx.example.org/v1/item/x",
+        ],
+        &[b"https://const-pfx%", b"%item/"],
+    );
+    let crate::block::layout::ValidatedLayout::Framed(exact_framed) = &exact_buf.as_page().layout
+    else {
+        panic!("expected framed layout");
+    };
+    assert!(exact_framed.header.has_const_prefix());
+    assert!(exact_framed.header.const_prefix_allows_empty());
+    assert_eq!(exact_framed.header.residual_mode, ResidualMode::Raw);
+    assert!(matches!(
+        exact_framed.residuals,
+        crate::block::layout::ResidualLayout::Raw { payload } if payload.is_empty()
+    ));
+
+    // 2. Direct + const_prefix + Symbol (crossing `cp|body` needles <= 16 B and > 16 B).
+    let cp_str = std::str::from_utf8(TEST_CONST_PREFIX).expect("ascii");
+    let sym_storage: Vec<Vec<u8>> = (0..512usize)
+        .map(|i| {
+            if i % 41 == 0 {
+                TEST_CONST_PREFIX.to_vec()
+            } else if i % 53 == 0 {
+                Vec::new()
+            } else {
+                format!(
+                    "{cp_str}order_{:05}_status_{}_payload_tag_{:02}",
+                    i * 7,
+                    ["ok", "retry", "pending", "failed"][i % 4],
+                    i % 31
+                )
+                .into_bytes()
+            }
+        })
+        .collect();
+    let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
+    let sym_buf = assert_parity_for_store_validity(
+        &sym_refs,
+        None,
+        CodecConfig::default().with_whole_dictionary(false),
+        &[
+            b"",
+            TEST_CONST_PREFIX,
+            b"v1/item/order_",
+            b"example.org/v1/item/order_00007_status",
+            b"const-pfx.example.org/v1/item",
+            b"item/order_00014_status_pending_payload_tag_02",
+            b"v1/item/",
+        ],
+        &[b"https://const-pfx%order_%status_ok%", b"%v1/item/order_%"],
+    );
+    let crate::block::layout::ValidatedLayout::Framed(sym_framed) = &sym_buf.as_page().layout
+    else {
+        panic!("expected framed");
+    };
+    assert!(sym_framed.header.has_const_prefix());
+    assert_eq!(sym_framed.header.residual_mode, ResidualMode::Symbol);
+}
+
+#[test]
+fn const_prefix_delta16_symbol_mid_group_exact_cp_and_nulls() {
+    let cp_str = std::str::from_utf8(TEST_CONST_PREFIX).expect("ascii");
+    let mut d16_storage: Vec<Vec<u8>> = Vec::with_capacity(640);
+    let mut d16_val = vec![0xFFu8; 640usize.div_ceil(8)];
+    for i in 0..640usize {
+        let g = i / 16;
+        let lane = i % 16;
+        if lane == 2 {
+            d16_storage.push(Vec::new());
+            d16_val[i >> 3] &= !(1u8 << (i & 7));
+        } else if lane == 5 {
+            d16_storage.push(TEST_CONST_PREFIX.to_vec());
+        } else if lane == 9 && g % 3 == 0 {
+            d16_storage.push(Vec::new());
+        } else {
+            let tag = u32::try_from(g)
+                .expect("g fits u32")
+                .wrapping_mul(0x9E37_79B9);
+            d16_storage.push(
+                format!(
+                    "{cp_str}tenant-{g:03}-{tag:08x}/shard-{g:03}/leaf-{lane:02}-val-{}.json",
+                    (i * 13) % 97
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    let d16_refs: Vec<&[u8]> = d16_storage.iter().map(Vec::as_slice).collect();
+    for store_validity in [true, false] {
+        let d16_buf = assert_parity_for_store_validity(
+            &d16_refs,
+            Some(&d16_val),
+            CodecConfig::default()
+                .with_whole_dictionary(false)
+                .with_store_validity(store_validity),
+            &[
+                b"",
+                TEST_CONST_PREFIX,
+                d16_refs[0],
+                d16_refs[6],
+                b"v1/item/tenant-000",
+                b"example.org/v1/item/tenant-001",
+                b"leaf-06-val-",
+            ],
+            &[b"https://const-pfx%shard-___/leaf-06%", b"%tenant-000%"],
+        );
+        let crate::block::layout::ValidatedLayout::Framed(d16_framed) = &d16_buf.as_page().layout
+        else {
+            panic!("expected framed");
+        };
+        assert_eq!(d16_framed.header.anchor_mode, AnchorMode::Delta16);
+        assert!(d16_framed.header.has_const_prefix());
+    }
+}
+
+#[test]
+fn const_prefix_radix4_unlock_hex_urn_and_single_slash() {
+    let mut rng = 0xA1B2_C3D4_E5F6_0718u64;
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+
+    // 1. `"0x" + 64hex` -> Direct + const_prefix + Nibble16.
+    let hex_storage: Vec<Vec<u8>> = (0..256)
+        .map(|_| [b"0x".as_slice(), &make_lcg_hex(&mut rng, 64)].concat())
+        .collect();
+    let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
+    let hex_buf = assert_full_parity(
+        &hex_refs,
+        None,
+        no_wd,
+        &[b"0x", hex_refs[0], &hex_refs[1][..10], &hex_refs[2][60..]],
+        &[b"0x%", b"%dead%"],
+    );
+    let crate::block::layout::ValidatedLayout::Framed(hf) = &hex_buf.as_page().layout else {
+        panic!("expected framed");
+    };
+    assert!(hf.header.has_const_prefix());
+    assert_eq!(hf.header.anchor_mode, AnchorMode::Direct);
+    assert_eq!(hf.header.residual_mode, ResidualMode::Nibble16);
+
+    // 2. `"urn:uuid:" + uuid` and 1-byte `"/" + uuid` -> Direct + const_prefix + SkeletonNibble16.
+    for pfx in [b"urn:uuid:".as_slice(), b"/".as_slice()] {
+        let storage: Vec<Vec<u8>> = (0..256)
+            .map(|_| [pfx, &make_lcg_uuid(&mut rng)].concat())
+            .collect();
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let buf = assert_full_parity(
+            &refs,
+            None,
+            no_wd,
+            &[pfx, refs[0], &refs[3][..10], &refs[7][28..]],
+            &[b"%-%"],
+        );
+        let crate::block::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
+            panic!("expected framed");
+        };
+        assert!(framed.header.has_const_prefix());
+        assert_eq!(framed.header.residual_mode, ResidualMode::SkeletonNibble16);
+    }
+}
+
+#[test]
+fn const_prefix_radix64_unlock_and_ablation_toggle() {
+    let mut rng = 0xA1B2_C3D4_E5F6_0718u64;
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+    const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let b64_storage: Vec<Vec<u8>> = (0..256)
+        .map(|_| {
+            let mut r = b"https://tokens.example.org/jwt/".to_vec();
+            for _ in 0..32 {
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                r.push(B64URL[(rng >> 58) as usize]);
+            }
+            r
+        })
+        .collect();
+    let b64_refs: Vec<&[u8]> = b64_storage.iter().map(Vec::as_slice).collect();
+    let b64_buf = assert_full_parity(
+        &b64_refs,
+        None,
+        no_wd,
+        &[
+            b"https://tokens.example.org/jwt/",
+            b64_refs[0],
+            &b64_refs[4][25..39],
+            &b64_refs[8][50..],
+        ],
+        &[b"https://tokens.example.org/jwt/%"],
+    );
+    let crate::block::layout::ValidatedLayout::Framed(bf) = &b64_buf.as_page().layout else {
+        panic!("expected framed");
+    };
+    assert!(bf.header.has_const_prefix());
+    assert_eq!(bf.header.residual_mode, ResidualMode::Radix64);
+
+    #[cfg(feature = "ablation")]
+    {
+        let disabled = FrseCodec::with_config(no_wd.with_prefix_framing_enabled(false))
+            .encode(&b64_refs)
+            .expect("encode disabled");
+        let crate::block::layout::ValidatedLayout::Framed(df) = &disabled.as_page().layout else {
+            panic!("expected framed");
+        };
+        assert!(!df.header.has_const_prefix());
+        assert!(!df.header.radix_multi_prefix());
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper for corrupt const_prefix wire pages"
+)]
+fn build_corrupt_cp_wire(
+    cp: Option<&[u8]>,
+    row_lens: &[u32],
+    aux_plens: Option<&[u32]>,
+    residuals: &[u8],
+    anchor: AnchorMode,
+    res_mode: ResidualMode,
+    flags: u16,
+) -> Vec<u8> {
+    use crate::block::layout::{BlockHeader, SLOT_AUX, SLOT_CONST_PREFIX, WireBlockBuilder};
+    use crate::util::indexed_packed::write_indexed_packed;
+
+    let mut wire = Vec::new();
+    let mut wb = WireBlockBuilder::new_appending(&mut wire, 64, 4);
+    if let Some(cp_bytes) = cp {
+        wb.push_section(SLOT_CONST_PREFIX, cp_bytes).expect("cp");
+    }
+    let ls = wb.begin_section(SLOT_ROW_LENS);
+    write_indexed_packed(row_lens, wb.buf_mut());
+    wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+    if let Some(plens) = aux_plens {
+        let ax = wb.begin_section(SLOT_AUX);
+        write_indexed_packed(plens, wb.buf_mut());
+        wb.finish_section(SLOT_AUX, ax).expect("aux");
+    }
+    wb.push_section(SLOT_RESIDUALS, residuals).expect("res");
+    let total: u32 = row_lens.iter().sum();
+    let count = u32::try_from(row_lens.len()).expect("len fits u32");
+    wb.finish(BlockHeader::new(anchor, res_mode, flags, count, total))
+        .expect("finish");
+    wire
+}
+
+#[test]
+fn const_prefix_wire_corruption_rejected() {
+    use crate::block::layout::{
+        FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CONST_PREFIX,
+        FLAG_RADIX_MULTI_PREFIX,
+    };
+
+    let opts = DecodeOptions::new();
+    let cp_ascii = FLAG_ALL_ASCII | FLAG_HAS_CONST_PREFIX;
+    type CorruptCpCase<'a> = (&'a [u8], &'a [u32], Option<&'a [u32]>, &'a [u8], AnchorMode);
+    let corrupt_cases: &[CorruptCpCase<'_>] = &[
+        (b"prefix_8", &[4, 10], None, b"ab", AnchorMode::Direct),
+        (b"abcd", &[0, 6], None, b"xy", AnchorMode::Direct),
+        (&[0xFF, b'a'], &[3], None, b"x", AnchorMode::Direct),
+        (b"abcd", &[6, 4], Some(&[0, 1]), b"xy", AnchorMode::Delta16),
+    ];
+    for &(cp, lens, aux, res, anchor) in corrupt_cases {
+        let bad = build_corrupt_cp_wire(
+            Some(cp),
+            lens,
+            aux,
+            res,
+            anchor,
+            ResidualMode::Raw,
+            cp_ascii,
+        );
+        assert!(matches!(
+            FrsePage::open(&bad, &opts),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+    }
+    let bad_flag_cases: &[(ResidualMode, u16, Option<&[u8]>)] = &[
+        (
+            ResidualMode::Nibble16,
+            FLAG_HAS_CONST_PREFIX | FLAG_RADIX_MULTI_PREFIX,
+            Some(b"ab"),
+        ),
+        (ResidualMode::Empty, FLAG_HAS_CONST_PREFIX, Some(b"ab")),
+        (
+            ResidualMode::Raw,
+            FLAG_HAS_CONST_PREFIX | FLAG_ALL_NULL,
+            Some(b"ab"),
+        ),
+        (ResidualMode::Raw, FLAG_CONST_PREFIX_ALLOWS_EMPTY, None),
+        (ResidualMode::Raw, FLAG_HAS_CONST_PREFIX, Some(b"")),
+    ];
+    for &(mode, flags, cp_opt) in bad_flag_cases {
+        let buf = build_corrupt_cp_wire(cp_opt, &[4], None, b"xy", AnchorMode::Direct, mode, flags);
+        assert!(matches!(
+            FrsePage::open(&buf, &opts),
+            Err(FrseError::InvalidHeader | FrseError::CorruptBlock { .. })
+        ));
+    }
+}
+
+fn build_nested_lp_fixture() -> (Vec<Vec<u8>>, Vec<u8>) {
+    let base_a = "https://service.example.org/v1/";
+    let child_a = "https://service.example.org/v1/orders/us-east-1/";
+    let pfx_b = "arn:aws:lambda:us-west-2:123456789012:function:";
+    let vocab: Vec<String> = (0..450usize)
+        .map(|i| {
+            let a = char::from(b'a' + u8::try_from(i % 26).expect("mod 26"));
+            let b = char::from(b'a' + u8::try_from((i / 26) % 26).expect("div 26"));
+            let c = char::from(b'A' + u8::try_from((i * 7) % 26).expect("mul 7"));
+            format!("{a}{b}{c}_{i:03}_tok")
+        })
+        .collect();
+    let mut rng = 0x1234_ABCD_5678_EF90u64;
+    let mut storage: Vec<Vec<u8>> = Vec::with_capacity(3200);
+    let mut validity = vec![0xFFu8; 3200usize.div_ceil(8)];
+    for i in 0..3200usize {
+        if i % 59 == 0 {
+            storage.push(Vec::new());
+            validity[i >> 3] &= !(1u8 << (i & 7));
+        } else if i % 71 == 0 {
+            storage.push(Vec::new());
+        } else if i % 43 == 0 {
+            storage.push(child_a.as_bytes().to_vec());
+        } else {
+            let p = match i % 5 {
+                0 => base_a,
+                1 | 2 => child_a,
+                3 => pfx_b,
+                _ => "unmatched/",
+            };
+            let mut row = p.as_bytes().to_vec();
+            for w_idx in 0..5 {
+                if w_idx > 0 {
+                    row.push(b' ');
+                }
+                rng = rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                row.extend_from_slice(vocab[((rng >> 33) as usize) % vocab.len()].as_bytes());
+            }
+            storage.push(row);
+        }
+    }
+    (storage, validity)
+}
+
+#[test]
+fn symbol_long_prefix_u8_u12_nested_full_parity() {
+    use crate::block::layout::ResidualLayout;
+    use crate::codecs::symbol::{SymbolTable, SymbolWidth};
+    use crate::util::wire::WireReader;
+
+    let (storage, validity) = build_nested_lp_fixture();
+    let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+    let needles: &[&[u8]] = &[
+        b"",
+        b"https://service.example.org/v1/",
+        b"https://service.example.org/v1/orders/us-east-1/",
+        b"arn:aws:lambda:us-west-2:123456789012:function:",
+        b"example.org/v1/orders/",
+        b"us-east-1/",
+        b"function:",
+        refs[1],
+        refs[4],
+        b"unmatched/",
+        b"MISSING_SENTINEL",
+    ];
+    let likes: &[&[u8]] = &[
+        b"https://service.example.org/v1/orders/%",
+        b"arn:aws:lambda:%_tok%",
+        b"%us-east-1/%",
+        b"%MISSING%",
+    ];
+    for (level, want_width) in [
+        (crate::CompressionLevel::Fast, SymbolWidth::U8),
+        (crate::CompressionLevel::Best, SymbolWidth::U12),
+    ] {
+        let cfg = CodecConfig::default()
+            .with_whole_dictionary(false)
+            .with_compression_level(level);
+        let buf = assert_parity_for_store_validity(&refs, Some(&validity), cfg, needles, likes);
+        let crate::block::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
+            panic!("expected framed");
+        };
+        let ResidualLayout::Symbol { symbol_table, .. } = framed.residuals else {
+            panic!("expected Symbol");
+        };
+        let mut reader = WireReader::new(symbol_table.slice(buf.as_bytes()));
+        let mut table = SymbolTable::empty();
+        table
+            .reload_from_wire(&mut reader)
+            .expect("read symbol table");
+        assert_eq!(table.width(), want_width);
+        assert!(table.prefix_count() >= 2);
+    }
+}
+
+#[test]
+fn symbol_long_prefix_tiler_guard_and_validation_pruning() {
+    use crate::block::layout::ResidualLayout;
+    use crate::codecs::symbol::SymbolTable;
+    use crate::util::wire::WireReader;
+
+    // 1. Mid-row `LongRowTiler` tile guard: repeated 48 B pattern ONLY at offset 600 must NEVER
+    //    mine a `LongPrefix`.
+    let repeated_mid = "REPEATED_MID_ROW_TILE_PATTERN_NEVER_MINED_AS_LP_";
+    let tiled_storage: Vec<Vec<u8>> = (0..64u32)
+        .map(|i| {
+            let mut row = format!("u{i:03}_").into_bytes();
+            row.extend(std::iter::repeat_n(
+                b'a' + u8::try_from(i % 26).expect("mod 26"),
+                595,
+            ));
+            row.extend_from_slice(repeated_mid.as_bytes());
+            row.extend_from_slice(b"_tail_end");
+            row
+        })
+        .collect();
+    let tiled_refs: Vec<&[u8]> = tiled_storage.iter().map(Vec::as_slice).collect();
+    let tiled_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode(&tiled_refs)
+        .expect("encode tiled");
+    if let crate::block::layout::ValidatedLayout::Framed(f) = &tiled_buf.as_page().layout
+        && let ResidualLayout::Symbol { symbol_table, .. } = f.residuals
+    {
+        let mut reader = WireReader::new(symbol_table.slice(tiled_buf.as_bytes()));
+        let mut table = SymbolTable::empty();
+        table
+            .reload_from_wire(&mut reader)
+            .expect("read symbol table");
+        assert_eq!(table.prefix_count(), 0);
+    }
+
+    // 2. Unprofitable rare prefix must prune back to `width_tag & 0x80 == 0`.
+    let mut prune_storage: Vec<Vec<u8>> = (0..128usize)
+        .map(|i| format!("row_{i:03}_alpha_beta_gamma_delta_epsilon_zeta").into_bytes())
+        .collect();
+    for idx in [10, 50, 90] {
+        prune_storage[idx] = format!("rare_twenty_byte_pfx_row_{idx:03}_alpha_beta").into_bytes();
+    }
+    let prune_refs: Vec<&[u8]> = prune_storage.iter().map(Vec::as_slice).collect();
+    let prune_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode(&prune_refs)
+        .expect("encode pruned");
+    if let crate::block::layout::ValidatedLayout::Framed(f) = &prune_buf.as_page().layout
+        && let ResidualLayout::Symbol { symbol_table, .. } = f.residuals
+    {
+        let sym_wire = symbol_table.slice(prune_buf.as_bytes());
+        assert_eq!(sym_wire[2] & 0x80, 0);
+    }
+}
+
+fn build_single_row_symbol_lp_wire(
+    table: &crate::codecs::symbol::SymbolTable,
+    stream: &[u8],
+    tok_count: u32,
+    row_len: u32,
+) -> Vec<u8> {
+    use crate::block::layout::{BlockHeader, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE, WireBlockBuilder};
+    use crate::util::indexed_packed::write_indexed_packed;
+
+    let mut table_wire = Vec::new();
+    table.write_wire(&mut table_wire);
+    let mut res_wire = Vec::new();
+    let stream_len = u32::try_from(stream.len()).expect("stream len fits u32");
+    res_wire.extend_from_slice(&stream_len.to_le_bytes());
+    res_wire.extend_from_slice(stream);
+    write_indexed_packed([tok_count].as_slice(), &mut res_wire);
+    let mut wire = Vec::new();
+    let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 3);
+    wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)
+        .expect("table");
+    let ls = wb.begin_section(SLOT_ROW_LENS);
+    write_indexed_packed([row_len].as_slice(), wb.buf_mut());
+    wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+    wb.push_section(SLOT_RESIDUALS, &res_wire).expect("res");
+    wb.finish(BlockHeader::new(
+        AnchorMode::Direct,
+        ResidualMode::Symbol,
+        FLAG_ALL_ASCII,
+        1,
+        row_len,
+    ))
+    .expect("finish");
+    wire
+}
+
+#[test]
+fn symbol_long_prefix_wire_corruption_rejected() {
+    use crate::codecs::symbol::{SymbolTable, SymbolWidth, symbol_table_capacity};
+
+    // 1. `code >= body_count` at token index >= 1 (both U8 and U12).
+    for (width, stream) in [
+        (SymbolWidth::U8, vec![0u8, 2u8]),
+        (SymbolWidth::U12, vec![0u8, 0x20, 0x00]),
+    ] {
+        let cap = symbol_table_capacity(width, 3);
+        let mut lens_pad = vec![0u8; cap];
+        let mut table16 = vec![[0u8; 16]; cap];
+        lens_pad[0] = 1;
+        table16[0][0] = b'a';
+        lens_pad[1] = 1;
+        table16[1][0] = b'b';
+        let table = SymbolTable::new_with_long_prefixes(
+            width,
+            lens_pad,
+            table16,
+            2,
+            1,
+            (vec![0, 17], b"long_prefix_17_bb".to_vec()),
+        );
+        let wire = build_single_row_symbol_lp_wire(&table, &stream, 2, 18);
+        assert!(matches!(
+            FrsePage::open(&wire, &DecodeOptions::new()),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+    }
+
+    // 2. Non-ASCII `LongPrefix` with `FLAG_ALL_ASCII == 1`.
+    let cap = symbol_table_capacity(SymbolWidth::U8, 2);
+    let mut lens_pad = vec![0u8; cap];
+    let mut table16 = vec![[0u8; 16]; cap];
+    lens_pad[0] = 1;
+    table16[0][0] = b'a';
+    let mut non_ascii_lp = b"non_ascii_prefix_".to_vec();
+    non_ascii_lp[0] = 0xFF;
+    let table = SymbolTable::new_with_long_prefixes(
+        SymbolWidth::U8,
+        lens_pad,
+        table16,
+        1,
+        1,
+        (vec![0, 17], non_ascii_lp),
+    );
+    let wire = build_single_row_symbol_lp_wire(&table, &[1u8], 1, 17);
+    assert!(matches!(
+        FrsePage::open(&wire, &DecodeOptions::new()),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
+
+#[test]
+fn whole_dict_const_prefix_with_empty_and_exact_cp_bsearch() {
+    let cp = "https://bsearch-cp.example.org/assets/v1/";
+    let mut dict_vals: Vec<String> = Vec::with_capacity(130);
+    dict_vals.push(String::new()); // entry 0: valid empty ""
+    dict_vals.push(cp.to_string()); // entry 1: exact const_prefix match (`body_len == 0`)
+    for i in 0..128usize {
+        dict_vals.push(format!(
+            "{cp}item-{i:04}-payload-hash-{:04x}",
+            (i * 37) & 0xFFFF
+        ));
+    }
+    let rows: Vec<&[u8]> = (0..2048usize)
+        .map(|r| dict_vals[(r * 17 + r / 11) % dict_vals.len()].as_bytes())
+        .collect();
+    let needles: &[&[u8]] = &[
+        b"",
+        cp.as_bytes(),
+        dict_vals[2].as_bytes(),
+        dict_vals[65].as_bytes(),
+        dict_vals[129].as_bytes(),
+        b"https://bsearch-cp.example.org/assets/v1/item-0000-missing",
+        b"https://bsearch-cp.example.org/",
+        b"aaa_before_cp",
+        b"zzz_after_cp",
+    ];
+    let buf = assert_full_parity(
+        &rows,
+        None,
+        CodecConfig::default(),
+        needles,
+        &[b"https://bsearch-cp%item-00%", b"%payload-hash-%", b""],
+    );
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
+    let crate::block::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } = &page.layout
+    else {
+        panic!("expected WholeDictionary");
+    };
+    assert!(dict_layout.header.sorted_unique());
+    assert!(dict_layout.header.has_const_prefix());
+    assert!(dict_layout.header.const_prefix_allows_empty());
+    let wd = page.whole_dictionary().expect("wd");
+    assert!(wd.flat_bytes_range().is_none());
+    assert!(wd.dictionary_data().is_none());
+}
+
+fn build_rmp_variant_fixture(variant: u8, rng: &mut u64) -> (Vec<Vec<u8>>, Vec<u8>) {
+    const PREFIXES: [&str; 4] = [
+        "https://s3.us-east-1.example.org/obj/",
+        "https://s3.eu-west-1.example.org/obj/",
+        "arn:aws:s3:::prod-lake/blob/",
+        "gs://analytics-archive/sha/",
+    ];
+    const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut storage: Vec<Vec<u8>> = Vec::with_capacity(512);
+    let mut validity = vec![0xFFu8; 512usize.div_ceil(8)];
+    for i in 0..512usize {
+        if i % 37 == 0 {
+            storage.push(Vec::new());
+            validity[i >> 3] &= !(1u8 << (i & 7));
+        } else if i % 67 == 0 {
+            storage.push(Vec::new());
+        } else if i % 97 == 0 {
+            storage.push(b"unmatched!outlier?row".to_vec());
+        } else {
+            let mut row = PREFIXES[i % PREFIXES.len()].as_bytes().to_vec();
+            match variant {
+                0 => row.extend_from_slice(&make_lcg_uuid(rng)),
+                1 => row.extend_from_slice(&make_lcg_hex(rng, 32)),
+                _ => {
+                    for _ in 0..28 {
+                        *rng = rng
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        row.push(B64URL[(*rng >> 58) as usize]);
+                    }
+                }
+            }
+            storage.push(row);
+        }
+    }
+    (storage, validity)
+}
+
+#[test]
+fn radix_multi_prefix_all_variants_with_nulls_and_outliers() {
+    let mut rng = 0xCAFE_D00D_1234_5678u64;
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+    for (variant, expected_mode) in [
+        (0u8, ResidualMode::SkeletonNibble16),
+        (1u8, ResidualMode::Nibble16),
+        (2u8, ResidualMode::Radix64),
+    ] {
+        let (storage, validity) = build_rmp_variant_fixture(variant, &mut rng);
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let needles: &[&[u8]] = &[
+            b"",
+            b"https://s3.us-east-1.example.org/obj/",
+            b"arn:aws:s3:::prod-lake/blob/",
+            b"https://s3.",
+            b"unmatched!outlier?row",
+            refs[1],
+            refs[2],
+            &refs[1][30..44],
+            &refs[2][refs[2].len() - 8..],
+            b"zzz_missing",
+        ];
+        for store_validity in [true, false] {
+            let buf = assert_parity_for_store_validity(
+                &refs,
+                Some(&validity),
+                no_wd.with_store_validity(store_validity),
+                needles,
+                &[b"https://s3.%-%", b"arn:aws:s3:::prod-lake/%", b"%outlier%"],
+            );
+            let crate::block::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout
+            else {
+                panic!("expected framed");
+            };
+            assert!(framed.header.radix_multi_prefix());
+            assert_eq!(framed.header.anchor_mode, AnchorMode::Direct);
+            assert_eq!(framed.header.residual_mode, expected_mode);
+        }
+    }
+}
+
+fn encode_test_rmp_aux(prefixes: &[&[u8]], ids: &[u32]) -> Vec<u8> {
+    use crate::codecs::mini_block::MiniBlockIds;
+
+    let mut out = u16::try_from(prefixes.len())
+        .expect("prefix count fits u16")
+        .to_le_bytes()
+        .to_vec();
+    let mut off = 0u32;
+    out.extend_from_slice(&off.to_le_bytes());
+    for p in prefixes {
+        off += u32::try_from(p.len()).expect("len fits u32");
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    for p in prefixes {
+        out.extend_from_slice(p);
+    }
+    MiniBlockIds::encode(ids, prefixes.len())
+        .expect("ids")
+        .write_indexed_wire(&mut out);
+    out
+}
+
+fn build_test_rmp_page(
+    rmeta: &[u8],
+    aux: &[u8],
+    row_lens: &[u32],
+    flags: u16,
+    anchor: AnchorMode,
+    mode: ResidualMode,
+) -> Vec<u8> {
+    use crate::block::layout::{
+        BlockHeader, SLOT_AUX, SLOT_RADIX_META, SLOT_RESIDUALS, WireBlockBuilder,
+    };
+    use crate::util::indexed_packed::write_indexed_packed;
+
+    let mut wire = Vec::new();
+    let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 4);
+    if matches!(mode, ResidualMode::Nibble16) {
+        wb.push_section(SLOT_RADIX_META, rmeta).expect("meta");
+    }
+    let ls = wb.begin_section(SLOT_ROW_LENS);
+    write_indexed_packed(row_lens, wb.buf_mut());
+    wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+    wb.push_section(SLOT_AUX, aux).expect("aux");
+    wb.push_section(SLOT_RESIDUALS, &[0x12u8]).expect("res");
+    wb.finish(BlockHeader::new(
+        anchor,
+        mode,
+        flags,
+        2,
+        row_lens.iter().sum(),
+    ))
+    .expect("finish");
+    wire
+}
+
+#[test]
+fn radix_multi_prefix_wire_corruption_rejected() {
+    use crate::block::layout::{FLAG_HAS_EXCEPTIONS, FLAG_RADIX_MULTI_PREFIX};
+    use crate::codecs::radix::Alphabet16;
+
+    let opts = DecodeOptions::new();
+    let mut m = [0u64; 4];
+    for &b in b"0123456789abcdef" {
+        m[usize::from(b >> 6)] |= 1u64 << (b & 63);
+    }
+    let mut rmeta = Vec::new();
+    Alphabet16::from_mask(m).write_wire(&mut rmeta);
+
+    let rmp_ascii = FLAG_ALL_ASCII | FLAG_RADIX_MULTI_PREFIX;
+    let aux_bad_cnt = encode_test_rmp_aux(&[b"ab"], &[0, 0]);
+    let aux_two = encode_test_rmp_aux(&[b"", b"abc"], &[1, 0]);
+    let aux_non_ascii = encode_test_rmp_aux(&[b"", &[0xFF, b'a']], &[1, 0]);
+
+    for (aux, lens) in [
+        (aux_bad_cnt.as_slice(), [4u32, 2].as_slice()),
+        (aux_two.as_slice(), [0u32, 2].as_slice()),
+        (aux_two.as_slice(), [2u32, 2].as_slice()),
+        (aux_non_ascii.as_slice(), [4u32, 0].as_slice()),
+    ] {
+        let bad = build_test_rmp_page(
+            &rmeta,
+            aux,
+            lens,
+            rmp_ascii,
+            AnchorMode::Direct,
+            ResidualMode::Nibble16,
+        );
+        assert!(matches!(
+            FrsePage::open(&bad, &opts),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+    }
+    for (anchor, mode, flags) in [
+        (AnchorMode::Delta16, ResidualMode::Nibble16, rmp_ascii),
+        (
+            AnchorMode::Direct,
+            ResidualMode::Raw,
+            rmp_ascii | FLAG_HAS_EXCEPTIONS,
+        ),
+    ] {
+        let bad = build_test_rmp_page(&rmeta, &aux_two, &[5, 0], flags, anchor, mode);
+        assert!(matches!(
+            FrsePage::open(&bad, &opts),
+            Err(FrseError::InvalidHeader)
+        ));
+    }
+}
+
+#[test]
+fn radix_multi_prefix_handles_stress_urls() {
+    use crate::block::layout::ValidatedLayout;
+
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let next_u64 = |state: &mut u64| -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    };
+
+    // `gen_urls` shape (4 variable-length hosts + `pDD/item_XXXXXXXX?v=D`), unsorted + sorted.
+    const HOSTS: [&str; 4] = [
+        "https://api.analytics.example.com/v2/events/",
+        "https://cdn.static.example.org/assets/2026/",
+        "https://storage.us-east-1.cloud.internal/buckets/prod/",
+        "https://metrics.telemetry.example.net/ingest/traces/",
+    ];
+    for sorted in [false, true] {
+        let mut urls: Vec<Vec<u8>> = (0..1_024u32)
+            .map(|i| {
+                let host = HOSTS[(next_u64(&mut rng) >> 62) as usize];
+                let part = ((next_u64(&mut rng) >> 59) as usize) % 32;
+                let id =
+                    u32::try_from(next_u64(&mut rng) & 0xFFFF_FFFF).expect("masked to u32") ^ i;
+                let v = ((next_u64(&mut rng) >> 60) as usize) % 9;
+                format!("{host}p{part:02}/item_{id:08x}?v={v}").into_bytes()
+            })
+            .collect();
+        if sorted {
+            urls.sort();
+        }
+        let refs: Vec<&[u8]> = urls.iter().map(Vec::as_slice).collect();
+        let buf = assert_full_parity(
+            &refs,
+            None,
+            CodecConfig::default(),
+            &[
+                b"https://api.analytics.example.com/v2/events/",
+                b"/item_",
+                refs[0],
+                refs[513],
+                b"missing_url",
+            ],
+            &[b"https://cdn.static.example.org/%?v=%", b"%item_%"],
+        );
+        let ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
+            panic!("expected Framed for gen_urls (sorted={sorted})");
+        };
+        assert!(
+            framed.header.radix_multi_prefix(),
+            "gen_urls (sorted={sorted}) must select RadixMultiPrefix, got anchor={:?} res={:?} cp={} flags={:#x} bytes={}",
+            framed.header.anchor_mode,
+            framed.header.residual_mode,
+            framed.header.has_const_prefix(),
+            framed.header.flags,
+            buf.compressed_bytes(),
+        );
+        assert_eq!(framed.header.anchor_mode, AnchorMode::Direct);
+        assert_eq!(framed.header.residual_mode, ResidualMode::SkeletonNibble16);
+        assert!(!framed.header.has_exceptions());
+    }
+}
+
+#[test]
+fn radix_multi_prefix_handles_periodic_stride64() {
+    use crate::block::layout::ValidatedLayout;
+
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    // `periodic_stride64` shape: 63/64 12B random hex + 1/64 repeated JSON outlier row.
+    let json_outlier = br#"{"ts":1712345678,"lvl":"INFO","svc":"auth-gateway","msg":"request completed","dur_ms":42,"ok":true,"trace":"abcd1234ef56"}"#;
+    let periodic: Vec<Vec<u8>> = (0..2_048usize)
+        .map(|i| {
+            if i % 64 == 0 {
+                json_outlier.to_vec()
+            } else {
+                make_lcg_hex(&mut rng, 12)
+            }
+        })
+        .collect();
+    let p_refs: Vec<&[u8]> = periodic.iter().map(Vec::as_slice).collect();
+    let p_buf = assert_full_parity(
+        &p_refs,
+        None,
+        CodecConfig::default(),
+        &[json_outlier.as_slice(), p_refs[1], p_refs[64], b"missing"],
+        &[b"%auth-gateway%", b"{\"ts\":%"],
+    );
+    let ValidatedLayout::Framed(pf) = &p_buf.as_page().layout else {
+        panic!("expected Framed for periodic_stride64");
+    };
+    assert!(
+        pf.header.radix_multi_prefix(),
+        "periodic_stride64 must isolate repeated JSON outlier via RadixMultiPrefix"
+    );
+    assert_eq!(pf.header.anchor_mode, AnchorMode::Direct);
+    assert_eq!(pf.header.residual_mode, ResidualMode::Nibble16);
+    assert!(
+        !pf.header.has_exceptions(),
+        "periodic_stride64 must encode with 0 PFOR exceptions"
+    );
+}
+
+fn assert_symbol_range_parity(label: &str, page: FrsePage<'_>, expected: &[&[u8]], val: &[u8]) {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    for range in [
+        0..512u32,
+        3..275,
+        16..500,
+        17..499,
+        63..200,
+        100..112,
+        500..512,
+    ] {
+        page.decode()
+            .range(range.clone(), &mut data, &mut offsets)
+            .expect("range decode");
+        assert_eq!(offsets.len(), (range.end - range.start) as usize + 1);
+        for (local, abs_row) in (range.start as usize..range.end as usize).enumerate() {
+            let got = &data[offsets[local] as usize..offsets[local + 1] as usize];
+            let want = if ((val[abs_row >> 3] >> (abs_row & 7)) & 1) != 0 {
+                expected[abs_row]
+            } else {
+                &b""[..]
+            };
+            assert_eq!(got, want, "{label} range={range:?} row={abs_row}");
+        }
+    }
+}
+
+#[test]
+fn symbol_decode_4q_const_prefix_unaligned_ranges() {
+    use crate::block::layout::ValidatedLayout;
+
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+    let cp = "https://shared-const-prefix.internal.example/v3/stream/";
+    let mut cp_storage: Vec<Vec<u8>> = Vec::with_capacity(512);
+    let mut validity = vec![0xFFu8; 512usize.div_ceil(8)];
+    for i in 0..512usize {
+        if i % 31 == 0 {
+            cp_storage.push(Vec::new());
+            validity[i >> 3] &= !(1u8 << (i & 7));
+        } else if i % 47 == 0 {
+            cp_storage.push(Vec::new());
+        } else if i % 53 == 0 {
+            cp_storage.push(cp.as_bytes().to_vec());
+        } else {
+            cp_storage.push(
+                format!(
+                    "{cp}event_{}_region_{}_user_{:05}_note_{}",
+                    ["click", "view", "buy", "cancel"][i % 4],
+                    ["us-east", "eu-west", "ap-south"][(i * 3) % 3],
+                    (i * 19) % 4096,
+                    ["alpha", "bravo", "charlie", "delta"][(i * 7) % 4]
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    let cp_refs: Vec<&[u8]> = cp_storage.iter().map(Vec::as_slice).collect();
+    let cp_buf = FrseCodec::with_config(no_wd)
+        .encode_with(EncodeInput::slices(&cp_refs).with_validity(&validity))
+        .expect("encode cp+Direct+Symbol");
+    let ValidatedLayout::Framed(cf) = &cp_buf.as_page().layout else {
+        panic!("expected Framed");
+    };
+    assert_eq!(cf.header.anchor_mode, AnchorMode::Direct);
+    assert!(cf.header.has_const_prefix());
+    assert_eq!(cf.header.residual_mode, ResidualMode::Symbol);
+    assert_symbol_range_parity("cp_direct_symbol", cp_buf.as_page(), &cp_refs, &validity);
+}
+
+#[test]
+fn symbol_decode_4q_delta16_unaligned_ranges() {
+    use crate::block::layout::ValidatedLayout;
+
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+    let tails = [
+        "summary_report.parquet",
+        "metrics_rollup_hourly.json",
+        "events_stream_v2.arrow",
+        "audit_snapshot.csv",
+    ];
+    let mut d16_storage: Vec<Vec<u8>> = (0..512usize)
+        .map(|i| {
+            let grp = i / 8;
+            let tail = tails[(i * 7 + grp) % tails.len()];
+            format!(
+                "/var/warehouse/prod/org-{grp:03}_cluster-{:02}/workspace-{grp:03}/partition-{:02}/leaf-{}_{tail}",
+                (grp * 13) % 97,
+                i % 8,
+                if i % 5 == 0 { i - (i % 4) } else { i }
+            )
+            .into_bytes()
+        })
+        .collect();
+    d16_storage.sort();
+    let mut d16_validity = vec![0xFFu8; 512usize.div_ceil(8)];
+    for i in (0..512usize).step_by(37) {
+        d16_storage[i].clear();
+        d16_validity[i >> 3] &= !(1u8 << (i & 7));
+    }
+    let d16_refs: Vec<&[u8]> = d16_storage.iter().map(Vec::as_slice).collect();
+    let d16_buf = FrseCodec::with_config(no_wd)
+        .encode_with(EncodeInput::slices(&d16_refs).with_validity(&d16_validity))
+        .expect("encode Delta16+Symbol");
+    let ValidatedLayout::Framed(df) = &d16_buf.as_page().layout else {
+        panic!("expected Framed");
+    };
+    assert_eq!(df.header.anchor_mode, AnchorMode::Delta16);
+    assert_eq!(df.header.residual_mode, ResidualMode::Symbol);
+    assert_symbol_range_parity(
+        "delta16_symbol",
+        d16_buf.as_page(),
+        &d16_refs,
+        &d16_validity,
+    );
 }

@@ -32,16 +32,17 @@ fn crc32c_checksum_detects_corruption_at_every_byte_offset() {
     assert!(FrsePage::open(wire, &require_crc).is_ok());
     assert!(buf.as_page().verify_checksum().is_ok());
 
-    // Flip 1 bit at EVERY offset in the wire. Bytes 0..80 are header/directory (may trigger
-    // InvalidHeader, CorruptBlock, or ChecksumMismatch); bytes 80..wire.len() MUST trigger
+    // Flip 1 bit at EVERY offset in the wire. Bytes 0..dir_len are header/directory (may trigger
+    // InvalidHeader, CorruptBlock, or ChecksumMismatch); bytes dir_len..wire.len() MUST trigger
     // ChecksumMismatch.
+    let dir_len = crate::header_and_dir_len(wire);
     for pos in 0..wire.len() {
         let mut corrupted = wire.to_vec();
         corrupted[pos] ^= 0x01;
         let open_result = FrsePage::open(&corrupted, &DecodeOptions::default());
         let trusted_crc_result =
             FrsePage::open_trusted(&corrupted).and_then(|p| p.verify_checksum());
-        if pos >= 80 {
+        if pos >= dir_len {
             assert!(
                 matches!(open_result, Err(FrseError::ChecksumMismatch { .. })),
                 "open must detect bit flip at offset {pos}: {open_result:?}"
@@ -163,11 +164,11 @@ fn frse_page_zero_copy_fast_paths_and_full_parity() {
 /// WholeDictionary Constant + partial Packed).
 #[test]
 fn canonical_wire_vectors_are_deterministic_and_roundtrip() {
-    // Vector 1: Empty FRSE v1 page (80 bytes).
+    // Vector 1: Empty FRSE v1 page (16 bytes compact header, section_mask = 0).
     let v1_a = FrseCodec::default().encode(&[]).unwrap();
     let v1_b = FrseCodec::default().encode(&[]).unwrap();
     assert_eq!(v1_a.as_bytes(), v1_b.as_bytes());
-    assert_eq!(v1_a.compressed_bytes(), 80);
+    assert_eq!(v1_a.compressed_bytes(), 16);
     assert_eq!(&v1_a.as_bytes()[0..5], b"FRSE\x01");
     let v1_page = FrsePage::open(v1_a.as_bytes(), &DecodeOptions::default()).unwrap();
     assert_eq!(v1_page.row_count(), 0);

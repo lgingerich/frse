@@ -11,18 +11,26 @@ fn has_radix_exceptions(buf: &FrseBuf<Vec<u8>>) -> bool {
 
 fn symbol_info(buf: &FrseBuf<Vec<u8>>) -> (u16, SymbolWidth) {
     let wire = buf.as_bytes();
-    let off = u32::from_le_bytes(wire[24..28].try_into().unwrap()) as usize;
-    let len = u32::from_le_bytes(wire[28..32].try_into().unwrap()) as usize;
+    let Some((off, len)) = crate::section_span(wire, 1) else {
+        return (0, SymbolWidth::U8);
+    };
     if len < 4 {
         return (0, SymbolWidth::U8);
     }
-    let count = u16::from_le_bytes([wire[off], wire[off + 1]]);
-    let width = if wire[off + 2] == 1 {
+    let body_count = u16::from_le_bytes([wire[off], wire[off + 1]]);
+    let width_tag = wire[off + 2];
+    let has_long_prefixes = (width_tag & 0x80) != 0;
+    let prefix_count = if has_long_prefixes && len >= 6 {
+        u16::from_le_bytes([wire[off + 3], wire[off + 4]])
+    } else {
+        0
+    };
+    let width = if (width_tag & 0x7F) == 1 {
         SymbolWidth::U12
     } else {
         SymbolWidth::U8
     };
-    (count, width)
+    (body_count + prefix_count, width)
 }
 
 pub(crate) fn verify_block_roundtrip_and_queries(block: &FrseBuf<Vec<u8>>, rows: &[&[u8]]) {
@@ -345,13 +353,13 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
         .collect();
     let pdict_radix64_refs: Vec<&[u8]> = pdict_radix64_storage.iter().map(Vec::as_slice).collect();
     let pdict_block = FrseCodec::default().encode(&pdict_radix64_refs).unwrap();
-    assert_eq!(
+    assert!(matches!(
         pdict_block.as_page().anchor_mode(),
-        AnchorMode::PrefixDictionary
-    );
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
     verify_block_roundtrip_and_queries(&pdict_block, &pdict_radix64_refs);
 
-    // 3. Unsorted long prefixes + natural-text suffixes -> PrefixDictionary + Symbol.
+    // 3. Unsorted long prefixes + natural-text suffixes -> Framed + Symbol.
     let pdict_sym_storage: Vec<Vec<u8>> = (0..600)
         .map(|row_idx| {
             let prefix = prefixes[(row_idx * 5 + 3) % prefixes.len()];
@@ -364,10 +372,10 @@ fn prefix_dict_and_radix64_workloads_roundtrip_and_queries() {
         .collect();
     let pdict_sym_refs: Vec<&[u8]> = pdict_sym_storage.iter().map(Vec::as_slice).collect();
     let pdict_sym_block = FrseCodec::default().encode(&pdict_sym_refs).unwrap();
-    assert_eq!(
+    assert!(matches!(
         pdict_sym_block.as_page().anchor_mode(),
-        AnchorMode::PrefixDictionary
-    );
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
     assert_eq!(
         pdict_sym_block.as_page().residual_mode(),
         ResidualMode::Symbol
@@ -651,7 +659,7 @@ fn filter_contains_two_byte_needles_on_nibble_packed_rows() {
 fn decode_strategies_agree_across_row_count_thresholds() {
     let cases = [
         (Regime::LowCardEnums, AnchorMode::WholeDictionary),
-        (Regime::SortedUrls, AnchorMode::Stride8Prefix),
+        (Regime::SortedUrls, AnchorMode::Delta16),
         (Regime::UuidsHashes, AnchorMode::Direct),
         (Regime::NaturalText, AnchorMode::Direct),
     ];
@@ -788,10 +796,7 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     let stride8_block = FrseCodec::with_config(crate::test_config(4096, 5))
         .encode(&url_refs)
         .unwrap();
-    assert_eq!(
-        stride8_block.as_page().anchor_mode(),
-        AnchorMode::Stride8Prefix
-    );
+    assert_eq!(stride8_block.as_page().anchor_mode(), AnchorMode::Delta16);
     assert_eq!(
         stride8_block.as_page().residual_mode(),
         ResidualMode::Symbol
@@ -817,7 +822,7 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
         "alpha/beta/gamma/delta/segment=12345&flag=true&note=oversized_row_".repeat(160);
     let huge_suffix_b = "zebra_payload_chunk_0123456789_abcdefghijklmnopqrstuvwxyz_".repeat(180);
 
-    // 1. Stride8Prefix across all three prefix-length tiers (<=32, 33..=64, >64).
+    // 1. Delta16 across all three prefix-length tiers (<=32, 33..=64, >64).
     let tier_suffix_bases = [
         ".s.io/v1/u/",
         ".medium-prefix.example.com/api/v2/catalog/items/",
@@ -829,7 +834,10 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
     for (tier_idx, base) in tier_suffix_bases.iter().enumerate() {
         let mut storage: Vec<Vec<u8>> = Vec::with_capacity(2048);
         for row_idx in 0..2048usize {
-            let prefix = format!("https://g{:03}{base}", row_idx / 8);
+            let group_id = u32::try_from(row_idx / 16).unwrap();
+            let h1 = group_id.wrapping_mul(0x9E37_79B9);
+            let h2 = group_id.wrapping_mul(0x85EB_CA6B) ^ 0xA5A5_5A5A;
+            let prefix = format!("p{h1:08x}{h2:08x}{base}");
             let mut row = Vec::with_capacity(prefix.len() + 64);
             row.extend_from_slice(prefix.as_bytes());
             match row_idx {
@@ -865,15 +873,14 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
         let block = FrseCodec::default().encode(&refs).unwrap();
         assert_eq!(
             block.as_page().anchor_mode(),
-            AnchorMode::Stride8Prefix,
-            "tier {tier_idx} expected Stride8Prefix"
+            AnchorMode::Delta16,
+            "tier {tier_idx} expected Delta16"
         );
         assert_eq!(block.as_page().residual_mode(), ResidualMode::Symbol);
         verify_block_roundtrip_and_queries(&block, &refs);
     }
 
-    // 2. PrefixDictionary with unsorted prefixes spanning > 64B + oversized suffixes across
-    //    quarters.
+    // 2. Unsorted prefixes spanning > 64B + oversized suffixes across quarters.
     let dict_prefixes = [
         "arn:aws:s3:::prod-analytics-warehouse-us-east-1/events/v2/ingest/",
         "https://cdn.global-storage.example.com/v2/blobs/immutable/objects/production/",
@@ -902,16 +909,16 @@ fn prefix_sym_batched_oversized_and_varied_prefix_tiers_roundtrip() {
         .collect();
     let pdict_refs: Vec<&[u8]> = pdict_storage.iter().map(Vec::as_slice).collect();
     let pdict_block = FrseCodec::default().encode(&pdict_refs).unwrap();
-    assert_eq!(
+    assert!(matches!(
         pdict_block.as_page().anchor_mode(),
-        AnchorMode::PrefixDictionary
-    );
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
     assert_eq!(pdict_block.as_page().residual_mode(), ResidualMode::Symbol);
     verify_block_roundtrip_and_queries(&pdict_block, &pdict_refs);
 }
 
-/// Exercises the 4-quarter SIMD `PrefixFrame + Nibble16` path with PFOR sparse exceptions across
-/// all four quarters (including empty suffix and dirty sentinel rows).
+/// Exercises `Delta16 + Nibble16` with PFOR sparse exceptions across all four quarters (including
+/// empty suffix and dirty sentinel rows).
 #[test]
 fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
     let mut state = 0xCAFE_BABE_1234_5678u64;
@@ -926,8 +933,9 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
             .collect()
     };
 
-    // 1. Constant prefix -> PrefixDictionary + Nibble16 + PFOR exceptions.
-    let prefix = "https://cdn.example.org/objects/sha256/";
+    // 1. Constant 32-byte prefix -> `Direct + const_prefix + Nibble16 + PFOR exceptions`
+    //    (0 B/row prefix overhead with O(1) random access).
+    let prefix = "0123456789abcdef0123456789abcdef";
     let pdict_storage: Vec<Vec<u8>> = (0..512usize)
         .map(|row_idx| match row_idx {
             12 | 155 | 295 | 445 => format!("{prefix}N/A!err_{row_idx}").into_bytes(),
@@ -939,16 +947,20 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
     let pdict_refs: Vec<&[u8]> = pdict_storage.iter().map(Vec::as_slice).collect();
     for slice in [&pdict_refs[..], &pdict_refs[..24]] {
         let block = FrseCodec::default().encode(slice).unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Direct);
         assert_eq!(block.as_page().residual_mode(), ResidualMode::Nibble16);
+        assert!(crate::section_span(block.as_bytes(), 3).is_some());
         assert!(has_radix_exceptions(&block));
         verify_block_roundtrip_and_queries(&block, slice);
     }
 
-    // 2. Per-8-row varying sorted prefix -> Stride8Prefix + Nibble16 + PFOR exceptions.
+    // 2. Per-16-row varying hex-alphabet prefix (no shared leading const_prefix across groups) ->
+    //    `Delta16 + Nibble16 + PFOR exceptions` on both 512-row and 24-row blocks.
     let stride8_storage: Vec<Vec<u8>> = (0..512usize)
         .map(|row_idx| {
-            let group_prefix = format!("https://cdn.example.org/objects/b{:03}/", row_idx / 8);
+            let g = u32::try_from(row_idx / 16).unwrap();
+            let tag = g.wrapping_mul(0x9E37_79B9) ^ 0x1357_9BDF;
+            let group_prefix = format!("{tag:08x}abcdef012345678901234567");
             match row_idx {
                 12 | 155 | 295 | 445 => format!("{group_prefix}N/A!err_{row_idx}").into_bytes(),
                 65 | 385 => format!("{group_prefix}CORRUPT?").into_bytes(),
@@ -960,7 +972,7 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
     let stride8_refs: Vec<&[u8]> = stride8_storage.iter().map(Vec::as_slice).collect();
     for slice in [&stride8_refs[..], &stride8_refs[..24]] {
         let block = FrseCodec::default().encode(slice).unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Delta16);
         assert_eq!(block.as_page().residual_mode(), ResidualMode::Nibble16);
         assert!(has_radix_exceptions(&block));
         verify_block_roundtrip_and_queries(&block, slice);

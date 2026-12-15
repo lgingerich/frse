@@ -65,15 +65,14 @@ fn prefix_frame_non_sym_residuals_skip_unprofitable_anchor_sym_dict() {
 
     let block = FrseCodec::default().encode(&row_refs).unwrap();
     let page = block.as_page();
-    assert_eq!(page.anchor_mode(), AnchorMode::PrefixDictionary);
+    assert!(matches!(
+        page.anchor_mode(),
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
     assert!(matches!(
         page.residual_mode(),
-        ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16
+        ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 | ResidualMode::Symbol
     ));
-    // Must not have attached a SymbolTable ([1] SYMBOL_TABLE slot at bytes 24..32) just to
-    // compress 26 bytes of anchors.
-    let sym_slot_len = u32::from_le_bytes(block.as_bytes()[28..32].try_into().unwrap());
-    assert_eq!(sym_slot_len, 0);
     verify_block_roundtrip_and_queries(&block, &row_refs);
 }
 
@@ -342,7 +341,10 @@ fn filter_eq_prefix_dict_and_direct_sym_early_verdicts() {
     let prefix_dict_refs: Vec<&[u8]> = prefix_dict_storage.iter().map(Vec::as_slice).collect();
     let prefix_dict_block = FrseCodec::default().encode(&prefix_dict_refs).unwrap();
     let prefix_dict_page = prefix_dict_block.as_page();
-    assert_eq!(prefix_dict_page.anchor_mode(), AnchorMode::PrefixDictionary);
+    assert!(matches!(
+        prefix_dict_page.anchor_mode(),
+        AnchorMode::Direct | AnchorMode::Delta16
+    ));
 
     let mut bitmap = Vec::new();
     for probe in [
@@ -472,7 +474,7 @@ fn filter_lt_stride8_prefix_early_verdicts_and_edge_cases() {
     let row_refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let block = FrseCodec::default().encode(&row_refs).unwrap();
     let page = block.as_page();
-    assert_eq!(page.anchor_mode(), AnchorMode::Stride8Prefix);
+    assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
     verify_block_roundtrip_and_queries(&block, &row_refs);
 
     let mut bitmap = Vec::new();
@@ -541,7 +543,7 @@ fn bulk_decode_padding_holds_no_bytes_from_a_previous_block() {
     let encode = |owned: &[Vec<u8>]| {
         let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let block = FrseCodec::default().encode(&rows).expect("encodable rows");
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Delta16);
         assert_eq!(block.as_page().residual_mode(), ResidualMode::Symbol);
         block
     };

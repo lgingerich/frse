@@ -1,16 +1,14 @@
 //! Single-source-of-truth wire-length and scaled-estimate functions shared by all mode
 //! selectors, residual encoders, and emitters.
 //!
-//! Every formula here mirrors the exact `FRSE` (`version = 1`) directory-indexed wire layout in
-//! [`crate::block::layout`], [`crate::block::anchor_view`], [`crate::codecs::mini_block`], and
-//! [`crate::util::indexed_packed`], and is locked by a byte-exact golden parity test against
-//! [`crate::FrseBuf::compressed_bytes`].
+//! Every formula here mirrors the exact compact `16 + 4*k` `FRSE` (`version = 1`) wire layout in
+//! [`crate::block::layout`], [`crate::codecs::mini_block`], and [`crate::util::indexed_packed`],
+//! and is locked by a byte-exact golden parity test against [`crate::FrseBuf::compressed_bytes`].
 
 use std::ops::RangeInclusive;
 
-use super::AnchorMode;
-use super::anchor_view::FRONT_CODE_GROUP_SIZE;
-use super::layout::{CHECKSUM_BYTES, HEADER_AND_DIR_BYTES};
+use super::layout::{CHECKSUM_BYTES, header_and_dir_bytes};
+use super::{AnchorMode, ResidualMode};
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
     sparse_group_wire_len,
@@ -26,11 +24,89 @@ const INDEXED_PACKED_CONSTANT_BYTES: usize = 1 + size_of::<u32>();
 /// `IndexedPackedU32` per-group directory entry: `(wire_offset: u32, cumulative_sum: u32)`.
 const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
 
-/// Exact wire bytes of the fixed 80-byte header + 8-slot section directory.
+/// Exact wire bytes of the compact `16 + 4*k` header + section directory for `section_count`
+/// present sections.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn header_and_dir_wire_len() -> usize {
-    HEADER_AND_DIR_BYTES
+pub(in crate::block) const fn header_and_dir_wire_len(section_count: usize) -> usize {
+    header_and_dir_bytes(section_count)
+}
+
+/// Number of present directory slots in a `WholeDictionary` wrapper block (`2` without partial
+/// validity bitmap, `3` with it).
+#[inline]
+#[must_use]
+pub(in crate::block) const fn whole_dict_section_count(has_validity_section: bool) -> usize {
+    2 + (has_validity_section as usize)
+}
+
+/// Exact wire bytes of an uncompressed zero-copy `Direct + Raw`/`Empty` embedded `dict_page`
+/// (`FLAG_SORTED_UNIQUE`, no validity bitmap, no checksum).
+#[inline]
+#[must_use]
+pub(in crate::block) const fn flat_dict_page_wire_len(
+    row_count: u32,
+    row_lens_wire: usize,
+    unique_bytes: usize,
+) -> usize {
+    let raw_nonempty = unique_bytes > 0;
+    let slots = framed_section_count(FramedSectionSpec {
+        anchor_mode: AnchorMode::Direct,
+        residual_mode: if raw_nonempty {
+            ResidualMode::Raw
+        } else {
+            ResidualMode::Empty
+        },
+        row_count,
+        prefix: FramedPrefixSpec::None,
+        has_validity_section: false,
+        has_exceptions: false,
+        has_raw_payload: raw_nonempty,
+    });
+    header_and_dir_wire_len(slots) + row_lens_wire + unique_bytes
+}
+
+/// Mutually exclusive optional prefix-framing section on a `Framed` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::block) enum FramedPrefixSpec {
+    None,
+    ConstPrefix,
+    RadixMultiPrefix,
+}
+
+/// Section-presence specification for a `Framed` block (`Direct` or `Delta16`).
+#[derive(Clone, Copy)]
+pub(in crate::block) struct FramedSectionSpec {
+    pub(in crate::block) anchor_mode: AnchorMode,
+    pub(in crate::block) residual_mode: ResidualMode,
+    pub(in crate::block) row_count: u32,
+    pub(in crate::block) prefix: FramedPrefixSpec,
+    pub(in crate::block) has_validity_section: bool,
+    pub(in crate::block) has_exceptions: bool,
+    pub(in crate::block) has_raw_payload: bool,
+}
+
+/// Number of present directory slots in a `Framed` block (`Direct` or `Delta16`).
+#[inline]
+#[must_use]
+pub(in crate::block) const fn framed_section_count(spec: FramedSectionSpec) -> usize {
+    let has_rows = spec.row_count > 0;
+    let has_const_prefix = matches!(spec.prefix, FramedPrefixSpec::ConstPrefix);
+    let has_aux = matches!(spec.anchor_mode, AnchorMode::Delta16)
+        || matches!(spec.prefix, FramedPrefixSpec::RadixMultiPrefix);
+    let mut count = (spec.has_validity_section as usize)
+        + (has_const_prefix as usize)
+        + (has_aux as usize)
+        + (has_rows as usize);
+    count += match spec.residual_mode {
+        ResidualMode::Empty => 0,
+        ResidualMode::Raw => spec.has_raw_payload as usize,
+        ResidualMode::Symbol => 1 + (has_rows as usize),
+        ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
+            1 + (has_rows as usize) + (spec.has_exceptions as usize)
+        }
+    };
+    count
 }
 
 /// Exact wire bytes of the optional trailing CRC32C checksum (`4` when enabled, `0` otherwise).
@@ -65,14 +141,6 @@ pub(in crate::block) const fn validity_wire_len(
 /// Exact or scaled [`IndexedPackedU32`](crate::util::indexed_packed::IndexedPackedU32) wire length
 /// for `full_count` values extrapolating from `values` (zero heap allocations). Returns the exact
 /// byte length when `values.count() == full_count` and `active_groups >= full_groups`.
-///
-/// - `has_nulls`: when `true` and `values.count() < full_count`, a constant non-zero sample
-///   (`first_value != Some(0)`) cannot collapse to `MODE_CONSTANT` (`5 B`), because `NULL` rows
-///   encode `0` on the wire.
-/// - `active_groups`: number of 64-element groups in the population `values` was drawn from
-///   (`<= full_count.div_ceil(PACKED_GROUP_SIZE)`). The remaining `full_groups - active_groups`
-///   all-NULL groups are priced as all-zero constant groups (`1 B` payload + `8 B` directory each)
-///   rather than scaling active-group bit widths across them.
 fn estimate_indexed_packed_scaled_with_nulls(
     values: &(impl PackedValues + ?Sized),
     full_count: usize,
@@ -211,6 +279,40 @@ pub(in crate::block) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
     )
 }
 
+/// Exact wire bytes of a `Delta16 + Symbol` `IndexedPackedU32` token-count floor.
+///
+/// When `has_zero_suffix_rows` is true, every active 64-row group mixes `Delta16` leaders
+/// (`>= 1` token) with zero-suffix duplicate rows (`0` tokens), ruling out `mode = 0` (`Constant`)
+/// and requiring at least a `0..=1` FoR group per active group plus a `0..=0` group per inactive
+/// all-NULL group.
+#[inline]
+#[must_use]
+pub(in crate::block) const fn delta16_symbol_tok_counts_floor(
+    row_count: usize,
+    active_groups: usize,
+    has_zero_suffix_rows: bool,
+) -> usize {
+    if row_count == 0 {
+        return 0;
+    }
+    if !has_zero_suffix_rows {
+        return INDEXED_PACKED_CONSTANT_BYTES;
+    }
+    if row_count <= PACKED_GROUP_SIZE {
+        return 1 + packed_group_wire_len(row_count, 0..=1);
+    }
+    let full_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
+    let active = if active_groups < full_groups {
+        active_groups
+    } else {
+        full_groups
+    };
+    let inactive = full_groups - active;
+    1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
+        + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
+        + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
+}
+
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
 #[must_use]
 pub(in crate::block) const fn estimate_indexed_packed_u32_range(
@@ -274,16 +376,17 @@ pub(in crate::block) fn estimate_mini_block_ids_wire(
     if bit_width == 0 || group_count == 0 {
         return fixed_dir;
     }
-    let dense_group_bytes = packed_group_bytes(MINI_BLOCK_ROWS, bit_width);
-    let nonconstant_bytes_average = if chunk_exception_rates.is_empty() {
+    let group_rows = row_count.min(MINI_BLOCK_ROWS);
+    let dense_group_bytes = packed_group_bytes(group_rows, bit_width);
+    let nonconstant_bytes_average = if chunk_exception_rates.is_empty() || group_rows <= 1 {
         dense_group_bytes as f64
     } else {
         let mut sum_bytes = 0.0f64;
         for &exception_rate in chunk_exception_rates {
             let exception_count = f64_to_usize(
-                ((MINI_BLOCK_ROWS as f64) * f64::from(exception_rate))
+                ((group_rows as f64) * f64::from(exception_rate))
                     .round()
-                    .clamp(1.0, (MINI_BLOCK_ROWS - 1) as f64),
+                    .clamp(1.0, (group_rows - 1) as f64),
             );
             let sparse_bytes = sparse_group_wire_len(exception_count, bit_width);
             sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
@@ -297,63 +400,11 @@ pub(in crate::block) fn estimate_mini_block_ids_wire(
 }
 
 // ================================================================================================
-// AnchorTable layouts (all 4 AnchorEncoding variants)
-// ================================================================================================
-
-/// Exact `Flat` (`00`) anchor section wire length:
-/// `n_anchors (4) + offsets ((n_anchors + 1) * 4) + data_bytes`.
-#[inline]
-#[must_use]
-pub(in crate::block) const fn flat_anchors_wire_len(n_anchors: usize, data_bytes: usize) -> usize {
-    size_of::<u32>() + (n_anchors + 1) * size_of::<u32>() + data_bytes
-}
-
-/// Exact `FrontCoded16` (`01`) anchor section wire length:
-/// `n_anchors (4) + group_offsets ((ceil(n_anchors / 16) + 1) * 4) + fc_payload_bytes`.
-#[inline]
-#[must_use]
-pub(in crate::block) const fn front_coded16_anchors_wire_len(
-    n_anchors: usize,
-    fc_payload_bytes: usize,
-) -> usize {
-    let n_groups = n_anchors.div_ceil(FRONT_CODE_GROUP_SIZE);
-    size_of::<u32>() + (n_groups + 1) * size_of::<u32>() + fc_payload_bytes
-}
-
-/// Exact `SymbolFlat` (`10`) anchor section wire length:
-/// `n_anchors (4) + tok_counts_wire_len (4) + tok_counts_wire + symbol_stream_bytes`.
-#[inline]
-#[must_use]
-pub(in crate::block) const fn symbol_flat_anchors_wire_len(
-    tok_counts_wire_len: usize,
-    symbol_stream_bytes: usize,
-) -> usize {
-    size_of::<u32>() + size_of::<u32>() + tok_counts_wire_len + symbol_stream_bytes
-}
-
-/// Exact `FrontCodedSymbol16` (`11`) anchor section wire length:
-/// `n_anchors (4) + total_materialized_bytes (4) + quarter_fc_bytes (16)
-/// + group_token_offsets ((ceil(n_anchors / 16) + 1) * 4) + symbol_stream_bytes`.
-#[inline]
-#[must_use]
-pub(in crate::block) const fn front_coded_symbol16_anchors_wire_len(
-    n_anchors: usize,
-    symbol_stream_bytes: usize,
-) -> usize {
-    let n_groups = n_anchors.div_ceil(FRONT_CODE_GROUP_SIZE);
-    size_of::<u32>()
-        + size_of::<u32>()
-        + 4 * size_of::<u32>()
-        + (n_groups + 1) * size_of::<u32>()
-        + symbol_stream_bytes
-}
-
-// ================================================================================================
 // Stage 2 Residuals (Radix, Raw, Symbol)
 // ================================================================================================
 
 /// Exact wire bytes of the per-group `u32` offset directory (`4 * ceil(row_count / 64)`)
-/// stored at the start of `[7] RESIDUALS` for `Radix` modes and `PrefixDictionary + Raw`.
+/// stored at the start of `[7] RESIDUALS` for `Radix` modes.
 #[inline]
 #[must_use]
 pub(in crate::block) const fn group_offsets_wire_len(row_count: usize) -> usize {
@@ -373,16 +424,32 @@ pub(in crate::block) const fn radix_residual_wire_len(
     meta_bytes + group_offsets_wire_len(row_count) + packed_payload_bytes + exception_wire_bytes
 }
 
-/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Raw`:
-/// `4 * G + total_residual_bytes` under `PrefixDictionary`, else `total_residual_bytes`.
+/// Exact wire bytes of the prefix-table header inside `[5] AUX` for `FLAG_RADIX_MULTI_PREFIX`:
+/// `prefix_count (2) + prefix_offsets (4 * (prefix_count + 1)) + total_prefix_bytes`.
+#[inline]
+#[must_use]
+pub(in crate::block) const fn radix_multi_prefix_table_wire_len(
+    prefix_count: usize,
+    total_prefix_bytes: usize,
+) -> usize {
+    size_of::<u16>() + (prefix_count + 1) * size_of::<u32>() + total_prefix_bytes
+}
+
+/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Raw`.
+///
+/// When `has_group_offsets` is true (`const_prefix` combined with zero-length NULL/empty rows)
+/// and `total_residual_bytes > 0`, a `4 * ceil(row_count / 64)`-byte per-group offset directory
+/// precedes the raw bytes for `O(1)` random access.
 #[inline]
 #[must_use]
 pub(in crate::block) const fn raw_residual_wire_len(
-    anchor_mode: AnchorMode,
     row_count: usize,
     total_residual_bytes: usize,
+    has_group_offsets: bool,
 ) -> usize {
-    if matches!(anchor_mode, AnchorMode::PrefixDictionary) {
+    if total_residual_bytes == 0 {
+        0
+    } else if has_group_offsets {
         group_offsets_wire_len(row_count) + total_residual_bytes
     } else {
         total_residual_bytes
@@ -416,65 +483,35 @@ pub(in crate::block) const fn symbol_residual_total_wire_len(
 mod tests {
     use super::*;
     use crate::block::layout::{
-        AnchorEncoding, PrefixLayout, ResidualLayout, SLOT_ANCHOR_TABLE, SLOT_AUX_IDS,
-        SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE,
-        SLOT_VALIDITY, ValidatedLayout,
+        FramedLayout, ResidualLayout, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_EXCEPTIONS,
+        SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, SLOT_VALIDITY,
+        ValidatedLayout,
     };
     use crate::block::{EncodeInput, FrseCodec};
     use crate::config::CodecConfig;
 
-    fn expected_anchor_section_len(anchor_bytes: &[u8], encoding: AnchorEncoding) -> usize {
-        let n_anchors = u32::from_le_bytes([
-            anchor_bytes[0],
-            anchor_bytes[1],
-            anchor_bytes[2],
-            anchor_bytes[3],
-        ]) as usize;
-        match encoding {
-            AnchorEncoding::Flat => {
-                let data_off = 4 + (n_anchors + 1) * 4;
-                flat_anchors_wire_len(n_anchors, anchor_bytes.len() - data_off)
-            }
-            AnchorEncoding::FrontCoded16 => {
-                let n_groups = n_anchors.div_ceil(FRONT_CODE_GROUP_SIZE);
-                let data_off = 4 + (n_groups + 1) * 4;
-                front_coded16_anchors_wire_len(n_anchors, anchor_bytes.len() - data_off)
-            }
-            AnchorEncoding::SymbolFlat => {
-                let tok_len = u32::from_le_bytes([
-                    anchor_bytes[4],
-                    anchor_bytes[5],
-                    anchor_bytes[6],
-                    anchor_bytes[7],
-                ]) as usize;
-                symbol_flat_anchors_wire_len(tok_len, anchor_bytes.len() - (8 + tok_len))
-            }
-            AnchorEncoding::FrontCodedSymbol16 => {
-                let n_groups = n_anchors.div_ceil(FRONT_CODE_GROUP_SIZE);
-                let stream_off = 24 + (n_groups + 1) * 4;
-                front_coded_symbol16_anchors_wire_len(n_anchors, anchor_bytes.len() - stream_off)
-            }
+    fn read_slot(bytes: &[u8], slot: usize) -> usize {
+        let mask = bytes[5];
+        if (mask & (1u8 << slot)) == 0 {
+            return 0;
         }
+        let preceding = (mask & ((1u8 << slot) - 1)).count_ones() as usize;
+        let pos = 16 + preceding * 4;
+        u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize
     }
 
-    fn expected_framed_residual_len(
-        bytes: &[u8],
-        anchor_mode: AnchorMode,
-        row_count: usize,
-        residuals: ResidualLayout,
-        prefix_paid_symbol_table: bool,
-        label: &str,
-    ) -> usize {
-        match residuals {
+    fn expected_framed_residual_len(bytes: &[u8], framed: FramedLayout, label: &str) -> usize {
+        let row_count = framed.header.num_rows as usize;
+        match framed.residuals {
             ResidualLayout::Empty => 0,
             ResidualLayout::Raw { payload } => {
-                let raw_bytes = payload.len as usize;
-                let payload_only = if anchor_mode == AnchorMode::PrefixDictionary {
-                    raw_bytes - group_offsets_wire_len(row_count)
+                let has_group_offsets = framed.raw_has_group_offsets();
+                let raw_data_bytes = if has_group_offsets {
+                    payload.len as usize - group_offsets_wire_len(row_count)
                 } else {
-                    raw_bytes
+                    payload.len as usize
                 };
-                let expected = raw_residual_wire_len(anchor_mode, row_count, payload_only);
+                let expected = raw_residual_wire_len(row_count, raw_data_bytes, has_group_offsets);
                 assert_eq!(read_slot(bytes, SLOT_RESIDUALS), expected, "{label}: Raw");
                 expected
             }
@@ -500,11 +537,7 @@ mod tests {
                     expected_total,
                     "{label}: Symbol total"
                 );
-                if prefix_paid_symbol_table {
-                    expected_res
-                } else {
-                    expected_total
-                }
+                expected_total
             }
             ResidualLayout::Radix {
                 meta,
@@ -528,65 +561,99 @@ mod tests {
         }
     }
 
-    fn assert_framed_body_parity(
-        page: crate::FrsePage<'_>,
-        hdr: crate::block::layout::BlockHeader,
-        prefix: Option<PrefixLayout>,
-        row_lens: crate::block::layout::SectionSpan,
-        residuals: ResidualLayout,
-        label: &str,
-    ) -> usize {
+    fn expected_rmp_aux_wire_len(aux_bytes: &[u8], row_count: usize, label: &str) -> usize {
+        let prefix_count = usize::from(u16::from_le_bytes([aux_bytes[0], aux_bytes[1]]));
+        let off_end = 2 + (prefix_count + 1) * 4;
+        let total_prefix_bytes = u32::from_le_bytes([
+            aux_bytes[off_end - 4],
+            aux_bytes[off_end - 3],
+            aux_bytes[off_end - 2],
+            aux_bytes[off_end - 1],
+        ]) as usize;
+        let table_len = radix_multi_prefix_table_wire_len(prefix_count, total_prefix_bytes);
+        let ids_bytes = &aux_bytes[table_len..];
+        let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
+        let packed_len = ids_bytes.len() - (MINI_BLOCK_HEADER_BYTES + group_count * 8);
+        let expected_aux = table_len + mini_block_ids_wire_len(row_count, packed_len);
+        assert_eq!(
+            aux_bytes.len(),
+            expected_aux,
+            "{label}: RadixMultiPrefix AUX"
+        );
+        expected_aux
+    }
+
+    fn assert_framed_page_parity(page: crate::FrsePage<'_>, framed: FramedLayout, label: &str) {
         let bytes = page.bytes;
         let row_count = page.row_count() as usize;
+        let has_val = framed.validity.is_some();
+        let null_count = if page.all_null() {
+            row_count
+        } else {
+            usize::from(has_val)
+        };
+        let expected_validity = validity_wire_len(row_count, null_count, has_val);
+        assert_eq!(
+            read_slot(bytes, SLOT_VALIDITY),
+            expected_validity,
+            "{label}: SLOT_VALIDITY"
+        );
+        let has_raw_payload = matches!(
+            framed.residuals,
+            ResidualLayout::Raw { payload } if !payload.is_empty()
+        );
+        let prefix = if framed.const_prefix.is_some() {
+            FramedPrefixSpec::ConstPrefix
+        } else if framed.header.radix_multi_prefix() {
+            FramedPrefixSpec::RadixMultiPrefix
+        } else {
+            FramedPrefixSpec::None
+        };
+        let section_count = framed_section_count(FramedSectionSpec {
+            anchor_mode: framed.header.anchor_mode,
+            residual_mode: framed.header.residual_mode,
+            row_count: framed.header.num_rows,
+            prefix,
+            has_validity_section: has_val,
+            has_exceptions: framed.header.has_exceptions(),
+            has_raw_payload,
+        });
+        assert_eq!(
+            framed.header.section_mask.count_ones() as usize,
+            section_count,
+            "{label}: section_count"
+        );
+        let mut total = header_and_dir_wire_len(section_count)
+            + checksum_wire_len(framed.header.has_checksum())
+            + expected_validity;
+
         let (mut decoded, mut decoded_offs) = (Vec::new(), Vec::new());
         page.decode().all(&mut decoded, &mut decoded_offs);
         let expected_row_lens = indexed_packed_u32_lens_wire_len(&decoded_offs);
-        assert_eq!(row_lens.len as usize, expected_row_lens, "{label}: lens");
+        assert_eq!(
+            framed.row_lens.len as usize, expected_row_lens,
+            "{label}: lens"
+        );
         assert_eq!(
             read_slot(bytes, SLOT_ROW_LENS),
             expected_row_lens,
             "{label}: lens dir"
         );
-        let mut total = expected_row_lens;
-
-        let mut prefix_paid_symbol_table = false;
-        if let Some(p) = prefix {
-            let (anchors_span, aux_len, sym_span) = match p {
-                PrefixLayout::Stride8Prefix {
-                    anchors,
-                    prefix_lens,
-                    symbol_table,
-                } => (anchors, prefix_lens.len as usize, symbol_table),
-                PrefixLayout::PrefixDictionary {
-                    anchors,
-                    row_anchors,
-                } => {
-                    assert_eq!(row_anchors.len as usize, row_count, "{label}: row_anchors");
-                    (anchors, row_anchors.len as usize, None)
-                }
-            };
-            let anchor_len =
-                expected_anchor_section_len(anchors_span.slice(bytes), hdr.anchor_encoding());
-            assert_eq!(
-                read_slot(bytes, SLOT_ANCHOR_TABLE),
-                anchor_len,
-                "{label}: framed anchors"
-            );
-            total += anchor_len + aux_len;
-            if let Some(sym) = sym_span {
-                total += sym.len as usize;
-                prefix_paid_symbol_table = true;
-            }
+        total += expected_row_lens;
+        if let Some(cp) = framed.const_prefix {
+            total += cp.len as usize;
         }
-        total
-            + expected_framed_residual_len(
-                bytes,
-                hdr.anchor_mode,
-                row_count,
-                residuals,
-                prefix_paid_symbol_table,
-                label,
-            )
+        if let Some(aux) = framed.delta16_prefix_lens() {
+            total += aux.len as usize;
+        } else if let Some(aux) = framed.radix_multi_prefix() {
+            total += expected_rmp_aux_wire_len(aux.slice(bytes), row_count, label);
+        }
+        total += expected_framed_residual_len(bytes, framed, label);
+        assert_eq!(
+            total,
+            bytes.len(),
+            "{label}: total wire_cost != compressed_bytes()"
+        );
     }
 
     /// Reconstruct the exact total wire byte count of any encoded `FrseBuf` using ONLY
@@ -596,77 +663,58 @@ mod tests {
         let page = buf.as_page();
         let bytes = buf.as_bytes();
         let row_count = page.row_count() as usize;
-        let (hdr, validity_span) = match page.layout {
-            ValidatedLayout::WholeDictionary {
-                header, validity, ..
-            }
-            | ValidatedLayout::Framed {
-                header, validity, ..
-            } => (header, validity),
-        };
-        let has_validity_section = validity_span.is_some();
-        let null_count = if page.all_null() {
-            row_count
-        } else {
-            usize::from(has_validity_section)
-        };
-        let expected_validity = validity_wire_len(row_count, null_count, has_validity_section);
-        assert_eq!(
-            read_slot(bytes, SLOT_VALIDITY),
-            expected_validity,
-            "{label}: SLOT_VALIDITY"
-        );
-        let mut total =
-            header_and_dir_wire_len() + checksum_wire_len(hdr.has_checksum()) + expected_validity;
-
         match page.layout {
             ValidatedLayout::WholeDictionary {
-                symbol_table,
-                anchors,
+                header,
+                validity,
+                dict_page,
+                dict_layout,
                 ids,
-                ..
             } => {
-                let sym_len = symbol_table.map_or(0, |s| s.len as usize);
-                assert_eq!(read_slot(bytes, SLOT_SYMBOL_TABLE), sym_len, "{label}: sym");
-                let anchor_len =
-                    expected_anchor_section_len(anchors.slice(bytes), hdr.anchor_encoding());
+                let has_val = validity.is_some();
+                let expected_validity = validity_wire_len(row_count, usize::from(has_val), has_val);
                 assert_eq!(
-                    read_slot(bytes, SLOT_ANCHOR_TABLE),
-                    anchor_len,
-                    "{label}: anchors"
+                    read_slot(bytes, SLOT_VALIDITY),
+                    expected_validity,
+                    "{label}: SLOT_VALIDITY"
+                );
+                let section_count = whole_dict_section_count(has_val);
+                assert_eq!(
+                    header.section_mask.count_ones() as usize,
+                    section_count,
+                    "{label}: whole_dict section_count"
+                );
+                let inner_page = crate::FrsePage::from_validated(
+                    dict_page.slice(bytes),
+                    ValidatedLayout::Framed(dict_layout),
+                );
+                assert_framed_page_parity(inner_page, dict_layout, label);
+                assert_eq!(
+                    read_slot(bytes, SLOT_DICT_PAGE),
+                    dict_page.len as usize,
+                    "{label}: dict_page"
                 );
                 let ids_bytes = ids.slice(bytes);
                 let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
                 let packed_len = ids_bytes.len() - (MINI_BLOCK_HEADER_BYTES + group_count * 8);
                 let ids_len = mini_block_ids_wire_len(row_count, packed_len);
-                assert_eq!(read_slot(bytes, SLOT_AUX_IDS), ids_len, "{label}: ids");
-                total += sym_len + anchor_len + ids_len;
+                assert_eq!(read_slot(bytes, SLOT_DICT_IDS), ids_len, "{label}: ids");
+
+                let total = header_and_dir_wire_len(section_count)
+                    + checksum_wire_len(header.has_checksum())
+                    + expected_validity
+                    + dict_page.len as usize
+                    + ids_len;
+                assert_eq!(
+                    total,
+                    buf.compressed_bytes(),
+                    "{label}: total wire_cost != compressed_bytes()"
+                );
             }
-            ValidatedLayout::Framed {
-                prefix,
-                row_lens,
-                residuals,
-                ..
-            } => {
-                total += assert_framed_body_parity(page, hdr, prefix, row_lens, residuals, label);
+            ValidatedLayout::Framed(framed) => {
+                assert_framed_page_parity(page, framed, label);
             }
         }
-
-        assert_eq!(
-            total,
-            buf.compressed_bytes(),
-            "{label}: total wire_cost != compressed_bytes()"
-        );
-    }
-
-    fn read_slot(bytes: &[u8], slot: usize) -> usize {
-        let base = 16 + slot * 8;
-        u32::from_le_bytes([
-            bytes[base + 4],
-            bytes[base + 5],
-            bytes[base + 6],
-            bytes[base + 7],
-        ]) as usize
     }
 
     fn lcg_next(state: &mut u64) -> u64 {
@@ -676,10 +724,17 @@ mod tests {
         *state
     }
 
+    const COV_CP_DIRECT: u8 = 1 << 0;
+    const COV_CP_DELTA16: u8 = 1 << 1;
+    const COV_CP_RAW_GROUPED: u8 = 1 << 2;
+    const COV_LONG_PREFIX_SYMBOL: u8 = 1 << 3;
+    const COV_RADIX_MULTI_PREFIX: u8 = 1 << 4;
+
     #[derive(Default)]
     struct ModeCoverage {
         anchor_bits: u8,
         residual_bits: u8,
+        feature_bits: u8,
     }
 
     impl ModeCoverage {
@@ -688,6 +743,29 @@ mod tests {
             let page = buf.as_page();
             self.anchor_bits |= 1u8 << (page.anchor_mode() as u8);
             self.residual_bits |= 1u8 << (page.residual_mode() as u8);
+            if let ValidatedLayout::Framed(framed) = &page.layout {
+                if framed.header.has_const_prefix() {
+                    match framed.header.anchor_mode {
+                        AnchorMode::Direct => self.feature_bits |= COV_CP_DIRECT,
+                        AnchorMode::Delta16 => self.feature_bits |= COV_CP_DELTA16,
+                        AnchorMode::WholeDictionary => {}
+                    }
+                    if framed.header.residual_mode == ResidualMode::Raw
+                        && framed.raw_has_group_offsets()
+                    {
+                        self.feature_bits |= COV_CP_RAW_GROUPED;
+                    }
+                }
+                if framed.header.radix_multi_prefix() {
+                    self.feature_bits |= COV_RADIX_MULTI_PREFIX;
+                }
+                if let ResidualLayout::Symbol { symbol_table, .. } = framed.residuals {
+                    let sym_wire = symbol_table.slice(page.wire_bytes());
+                    if sym_wire.len() >= 3 && (sym_wire[2] & 0x80) != 0 {
+                        self.feature_bits |= COV_LONG_PREFIX_SYMBOL;
+                    }
+                }
+            }
         }
     }
 
@@ -745,51 +823,29 @@ mod tests {
         cov.check(&no_wd.encode(&b64_refs).expect("radix64"), "radix64");
     }
 
-    fn check_prefix_workloads(cov: &mut ModeCoverage, rng: &mut u64) {
-        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    fn check_delta16_workloads(cov: &mut ModeCoverage, rng: &mut u64) {
         let no_wd = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
 
-        let mut stride8_rows: Vec<Vec<u8>> = (0..512u32)
+        // Sorted variable-length multi-level warehouse paths with >64 unique directory prefixes
+        // so `const_prefix + Delta16 + Symbol` beats `SkeletonNibble16`, `RadixMultiPrefix`, and
+        // `Direct + LongPrefix`.
+        let datasets = ["events", "orders", "inventory", "clickstream", "audit-log"];
+        let mut sorted_paths: Vec<Vec<u8>> = (0..512u32)
             .map(|i| {
-                let mut tail = [0u8; 16];
-                for b in &mut tail {
-                    *b = b"0123456789abcdef"[((lcg_next(rng) >> 60) as usize) & 15];
-                }
-                let g = i / 8;
-                let h = g.wrapping_mul(0x9e37_79b9);
+                let tenant = i / 8;
+                let schema = (i / 4) % 128;
+                let table = i / 2;
+                let ds = datasets[(i as usize) % datasets.len()];
+                let h = (lcg_next(rng) >> 32) as u32;
                 format!(
-                    "/var/lib/warehouse/tenant-{g:04}-org-{h:08x}/segment-2026-{g:04}/{}",
-                    std::str::from_utf8(&tail).expect("ascii")
+                    "/var/lib/warehouse/tenant-{tenant:04}/schema-{schema:03}/table-{table:03}/{ds}-part-{i}-leaf-{h:08x}.parquet"
                 )
                 .into_bytes()
             })
             .collect();
-        stride8_rows.sort();
-        let stride8_refs: Vec<&[u8]> = stride8_rows.iter().map(Vec::as_slice).collect();
-        cov.check(&no_wd.encode(&stride8_refs).expect("stride8"), "stride8");
-
-        let prefixes = [
-            "https://storage.googleapis.com/prod-analytics-bucket-us-central1/",
-            "https://s3.us-west-2.amazonaws.com/telemetry-raw-events-archive/",
-            "https://blob.core.windows.net/enterprise-datalake-bronze-ingest/",
-            "https://r2.cloudflarestorage.com/global-edge-logs-parquets-v2/",
-        ];
-        let pdict_rows: Vec<Vec<u8>> = (0..512)
-            .map(|i| {
-                let mut tail = [0u8; 20];
-                for b in &mut tail {
-                    *b = B64[((lcg_next(rng) >> 58) as usize) & 63];
-                }
-                format!(
-                    "{}{}",
-                    prefixes[(i * 7 + 3) % prefixes.len()],
-                    std::str::from_utf8(&tail).expect("ascii")
-                )
-                .into_bytes()
-            })
-            .collect();
-        let pdict_refs: Vec<&[u8]> = pdict_rows.iter().map(Vec::as_slice).collect();
-        cov.check(&no_wd.encode(&pdict_refs).expect("pdict"), "prefix_dict");
+        sorted_paths.sort();
+        let refs: Vec<&[u8]> = sorted_paths.iter().map(Vec::as_slice).collect();
+        cov.check(&no_wd.encode(&refs).expect("delta16"), "delta16");
     }
 
     fn check_whole_dict_and_direct_workloads(cov: &mut ModeCoverage, rng: &mut u64) {
@@ -877,9 +933,128 @@ mod tests {
 
         check_whole_dict_and_direct_workloads(&mut cov, &mut rng);
         check_radix_workloads(&mut cov, &mut rng);
-        check_prefix_workloads(&mut cov, &mut rng);
+        check_delta16_workloads(&mut cov, &mut rng);
+        check_phase2_const_prefix_workloads(&mut cov, &mut rng);
+        check_phase2_lp_and_rmp_workloads(&mut cov, &mut rng);
 
-        assert_eq!(cov.anchor_bits, 0b1111, "all 4 AnchorModes covered");
+        assert_eq!(cov.anchor_bits, 0b111, "all 3 AnchorModes covered");
         assert_eq!(cov.residual_bits, 0b11_1111, "all 6 ResidualModes covered");
+        assert_ne!(
+            cov.feature_bits & COV_CP_DIRECT,
+            0,
+            "const_prefix Direct covered"
+        );
+        assert_ne!(
+            cov.feature_bits & COV_CP_DELTA16,
+            0,
+            "const_prefix Delta16 covered"
+        );
+        assert_ne!(
+            cov.feature_bits & COV_CP_RAW_GROUPED,
+            0,
+            "const_prefix Raw with group_offsets covered"
+        );
+        assert_ne!(
+            cov.feature_bits & COV_LONG_PREFIX_SYMBOL,
+            0,
+            "SymbolTable LongPrefix covered"
+        );
+        assert_ne!(
+            cov.feature_bits & COV_RADIX_MULTI_PREFIX,
+            0,
+            "RadixMultiPrefix covered"
+        );
+    }
+
+    fn check_phase2_const_prefix_workloads(cov: &mut ModeCoverage, rng: &mut u64) {
+        let no_wd = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
+
+        // 1. `const_prefix + Direct + Raw` with NULLs -> `raw_group_offsets = true`.
+        let mut raw_cp_storage: Vec<Vec<u8>> = Vec::with_capacity(192);
+        let mut raw_cp_val = vec![0xFFu8; 192usize.div_ceil(8)];
+        for i in 0..192usize {
+            if i % 9 == 0 {
+                raw_cp_storage.push(Vec::new());
+                raw_cp_val[i >> 3] &= !(1u8 << (i & 7));
+            } else {
+                let mut row = b"const-raw-prefix://bucket/".to_vec();
+                for _ in 0..32 {
+                    row.push((lcg_next(rng) >> 56) as u8);
+                }
+                raw_cp_storage.push(row);
+            }
+        }
+        let raw_cp_refs: Vec<&[u8]> = raw_cp_storage.iter().map(Vec::as_slice).collect();
+        cov.check(
+            &no_wd
+                .encode_with(EncodeInput::slices(&raw_cp_refs).with_validity(&raw_cp_val))
+                .expect("cp_direct_raw_grouped"),
+            "cp_direct_raw_grouped",
+        );
+
+        // 2. `const_prefix + Direct + Nibble16` (`"0x"` + 64-hex).
+        let hex_cp_storage: Vec<Vec<u8>> = (0..256)
+            .map(|_| {
+                let mut row = b"0x".to_vec();
+                for _ in 0..64 {
+                    row.push(b"0123456789abcdef"[((lcg_next(rng) >> 60) as usize) & 15]);
+                }
+                row
+            })
+            .collect();
+        let hex_cp_refs: Vec<&[u8]> = hex_cp_storage.iter().map(Vec::as_slice).collect();
+        cov.check(&no_wd.encode(&hex_cp_refs).expect("cp_hex"), "cp_hex");
+    }
+
+    fn check_phase2_lp_and_rmp_workloads(cov: &mut ModeCoverage, rng: &mut u64) {
+        let no_wd = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
+
+        // 3. `Direct + Symbol` with token-0 `LongPrefix` tier (4 distinct 36 B prefixes + prose).
+        let lp_prefixes = [
+            "https://alpha-cluster.internal.org/v1/",
+            "https://bravo-cluster.internal.org/v2/",
+            "https://delta-cluster.internal.org/v3/",
+            "https://omega-cluster.internal.org/v4/",
+        ];
+        let lp_storage: Vec<Vec<u8>> = (0..512usize)
+            .map(|i| {
+                format!(
+                    "{}order_{:05}_status_{}_note_{}",
+                    lp_prefixes[i % lp_prefixes.len()],
+                    i * 7,
+                    ["ok", "retry", "pending", "failed"][i % 4],
+                    i % 97
+                )
+                .into_bytes()
+            })
+            .collect();
+        let lp_refs: Vec<&[u8]> = lp_storage.iter().map(Vec::as_slice).collect();
+        cov.check(
+            &no_wd.encode(&lp_refs).expect("symbol_long_prefix"),
+            "symbol_long_prefix",
+        );
+
+        // 4. `Direct + RadixMultiPrefix + Nibble16` (5 distinct ARN/URL prefixes + 32-hex tails).
+        let rmp_prefixes = [
+            "https://s3.us-east-1.example.org/obj/",
+            "https://s3.eu-west-1.example.org/obj/",
+            "arn:aws:s3:::prod-lake/blob/",
+            "gs://analytics-archive/sha/",
+            "az://blob-store/digest/",
+        ];
+        let rmp_storage: Vec<Vec<u8>> = (0..512usize)
+            .map(|i| {
+                let mut row = rmp_prefixes[i % rmp_prefixes.len()].as_bytes().to_vec();
+                for _ in 0..32 {
+                    row.push(b"0123456789abcdef"[((lcg_next(rng) >> 60) as usize) & 15]);
+                }
+                row
+            })
+            .collect();
+        let rmp_refs: Vec<&[u8]> = rmp_storage.iter().map(Vec::as_slice).collect();
+        cov.check(
+            &no_wd.encode(&rmp_refs).expect("radix_multi_prefix"),
+            "radix_multi_prefix",
+        );
     }
 }

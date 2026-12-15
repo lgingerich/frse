@@ -132,8 +132,7 @@ struct CaseResult {
 fn short_anchor(m: AnchorMode) -> &'static str {
     match m {
         AnchorMode::WholeDictionary => "WholeDict",
-        AnchorMode::Stride8Prefix => "Stride8",
-        AnchorMode::PrefixDictionary => "PrefixDict",
+        AnchorMode::Delta16 => "Delta16",
         AnchorMode::Direct => "Direct",
         _ => "Other",
     }

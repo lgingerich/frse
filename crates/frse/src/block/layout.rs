@@ -1,5 +1,5 @@
-//! 80-byte `FRSE` (`version = 1`) zero-copy wire header, section directory, and `Copy`
-//! [`ValidatedLayout`] state machine.
+//! Compact `16 + 4*k`-byte `FRSE` (`version = 1`) zero-copy wire header, bitmask section
+//! directory, and `Copy` [`ValidatedLayout`] state machine.
 //!
 //! # Wire Layout
 //!
@@ -8,37 +8,45 @@
 //! │ 0..16   Fixed Header (16 bytes, little-endian)                              │
 //! │  0..4   magic: [u8; 4]        = "FRSE"                                      │
 //! │  4..5   version: u8           = 1                                           │
-//! │  5..6   reserved: u8          = 0                                           │
+//! │  5..6   section_mask: u8      bit i set iff slot i is present (len > 0)     │
 //! │  6..8   flags: u16 LE         (bit layout below)                            │
 //! │  8..12  num_rows: u32 LE      total row count (including NULLs)             │
 //! │ 12..16  total_raw_bytes: u32  uncompressed valid byte total (O(1) lookup)   │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ flags: u16 bit layout                                                       │
-//! │   bits  0..=1  anchor_mode   (0=WholeDict, 1=Stride8, 2=PrefixDict, 3=Dir)  │
-//! │   bits  2..=4  residual_mode (0=Empty, 1=Raw, 2=Symbol, 3=Skel, 4=Nib, 5=64)│
-//! │   bit   5      FLAG_HAS_NULLS      (1 = at least one NULL row)              │
-//! │   bit   6      FLAG_ALL_NULL       (1 = every row NULL; [0] VALIDITY empty) │
-//! │   bit   7      FLAG_HAS_EXCEPTIONS (1 = [6] EXCEPTIONS present, radix only) │
-//! │   bit   8      FLAG_ALL_ASCII      (1 = all valid bytes <= 0x7F)            │
-//! │   bit   9      FLAG_HAS_CHECKSUM       (1 = trailing 4B LE CRC32C present)  │
-//! │   bit  10      FLAG_ANCHOR_FRONT_CODED (1 = FrontCoded16 anchor restart)    │
-//! │   bit  11      FLAG_ANCHOR_SYMBOL      (1 = Symbol-encoded anchors)         │
-//! │   bits 12..=15 reserved                (must be 0)                          │
+//! │   bit   0      FLAG_IS_WHOLE_DICT            (1 = WholeDictionary wrapper)  │
+//! │   bit   1      FLAG_PREFIX_DELTA16           (0 = Direct, 1 = Delta16)      │
+//! │   bits  2..=4  residual_mode                 (0=Empty, 1=Raw, 2=Symbol,     │
+//! │                                               3=Skel16, 4=Nib16, 5=Radix64) │
+//! │   bit   5      FLAG_HAS_NULLS                (1 = at least one NULL row)    │
+//! │   bit   6      FLAG_ALL_NULL                 (1 = every row NULL)           │
+//! │   bit   7      FLAG_HAS_EXCEPTIONS           (1 = [6] EXCEPTIONS, Radix)    │
+//! │   bit   8      FLAG_ALL_ASCII                (1 = all valid bytes <= 0x7F)  │
+//! │   bit   9      FLAG_HAS_CHECKSUM             (1 = trailing 4B LE CRC32C)    │
+//! │   bit   10     FLAG_HAS_CONST_PREFIX         (1 = [3] CONST_PREFIX, Framed) │
+//! │   bit   11     FLAG_SORTED_UNIQUE            (1 = strictly sorted, Framed)  │
+//! │   bit   12     FLAG_RADIX_MULTI_PREFIX       (1 = multi-prefix Radix meta)  │
+//! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
+//! │   bits 14..=15 reserved                      (must be 0)                    │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
-//! │ 16..80  Section Directory (8 fixed slots × 8 bytes = 64 bytes)              │
-//! │         Each slot is (offset: u32 LE, len: u32 LE); (0, 0) = absent.        │
-//! │  16..24 [0] VALIDITY      Raw Arrow LSB-first bitmap (O(1) zero-copy)       │
-//! │  24..32 [1] SYMBOL_TABLE  Compact SymbolTable (U8 or U12)                   │
-//! │  32..40 [2] RADIX_META    Alphabet16/64 + optional SkeletonTemplate         │
-//! │  40..48 [3] ANCHOR_TABLE  AnchorView (Flat/FrontCoded16/Symbol/FC+Symbol)   │
-//! │  48..56 [4] ROW_LENS      IndexedPackedU32 (decoded byte lengths)           │
-//! │  56..64 [5] AUX_IDS       MiniBlockIds / prefix_lens / row_anchors          │
-//! │  64..72 [6] EXCEPTIONS    RadixExceptions PFOR sidecar                      │
-//! │  72..80 [7] RESIDUALS     Per-group offsets + unpadded residual payload     │
+//! │ 16..16+4*k  Compact Section Directory (k = popcount(section_mask) <= 8)     │
+//! │             [len: u32 LE; k] in ascending slot order; every present len > 0 │
+//! │             Payloads follow contiguously in ascending slot order.           │
+//! │                                                                             │
+//! │   Common:      [0] VALIDITY        Arrow LSB-first bitmap                   │
+//! │   WholeDict:   [1] DICT_PAGE       Embedded Framed FrsePage (depth <= 1)    │
+//! │                [2] DICT_IDS        MiniBlockIds                             │
+//! │                [3..=7]             forbidden                                │
+//! │   Framed:      [1] SYMBOL_TABLE    Compact SymbolTable (U8 or U12)          │
+//! │                [2] RADIX_META      Alphabet16/64 + optional Skeleton        │
+//! │                [3] CONST_PREFIX    Constant prefix bytes (when bit 10 set)  │
+//! │                [4] ROW_LENS        IndexedPackedU32 (decoded row lengths)   │
+//! │                [5] AUX             Delta16 prefix_lens OR RadixMultiPrefix  │
+//! │                [6] EXCEPTIONS      RadixExceptions PFOR sidecar             │
+//! │                [7] RESIDUALS       Residual payload                         │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
-//! │ 80..body_len      Disjoint, non-overlapping section payloads                │
-//! │ body_len..+4      Optional trailing 4-byte LE Castagnoli CRC32C over        │
-//! │                   bytes[0..body_len] when FLAG_HAS_CHECKSUM is set          │
+//! │ body_len..+4  Optional trailing 4-byte LE Castagnoli CRC32C over            │
+//! │               bytes[0..body_len] when FLAG_HAS_CHECKSUM is set              │
 //! └─────────────────────────────────────────────────────────────────────────────┘
 //! ```
 
@@ -149,34 +157,39 @@ impl DecodeOptions {
 const BLOCK_WIRE_BYTES_MAX: u32 = u32::MAX;
 
 /// Fixed byte length of the `FRSE` header (`0..16`).
-const WIRE_HEADER_LEN: usize = 16;
+pub(crate) const WIRE_HEADER_LEN: usize = 16;
 
-/// Number of fixed section directory slots.
-const SECTION_SLOTS: usize = 8;
+/// Number of section directory slots (`section_mask: u8` has 8 bits).
+pub(crate) const SECTION_SLOTS: usize = 8;
 
-/// Fixed byte length of the section directory (`16..80`).
-const SECTION_DIR_LEN: usize = SECTION_SLOTS * 8;
-
-/// Combined byte length of the fixed header and section directory (`80` bytes).
-pub(crate) const HEADER_AND_DIR_BYTES: usize = WIRE_HEADER_LEN + SECTION_DIR_LEN;
+/// Byte length per present section directory entry (`len: u32 LE`).
+pub(crate) const SECTION_DIR_ENTRY_BYTES: usize = size_of::<u32>();
 
 /// Byte length of the optional trailing CRC32C checksum.
 pub(crate) const CHECKSUM_BYTES: usize = size_of::<u32>();
 
-const _: () = assert!(HEADER_AND_DIR_BYTES == 80);
+const _: () = assert!(WIRE_HEADER_LEN == 16);
+const _: () = assert!(SECTION_SLOTS == 8);
 
-/// Section directory slot indices.
+/// Common validity slot index (`0`).
 pub(crate) const SLOT_VALIDITY: usize = 0;
+
+/// WholeDictionary-specific slot indices (`IS_WHOLE_DICT == 1`).
+pub(crate) const SLOT_DICT_PAGE: usize = 1;
+pub(crate) const SLOT_DICT_IDS: usize = 2;
+
+/// Framed-specific slot indices (`IS_WHOLE_DICT == 0`).
 pub(crate) const SLOT_SYMBOL_TABLE: usize = 1;
 pub(crate) const SLOT_RADIX_META: usize = 2;
-pub(crate) const SLOT_ANCHOR_TABLE: usize = 3;
+pub(crate) const SLOT_CONST_PREFIX: usize = 3;
 pub(crate) const SLOT_ROW_LENS: usize = 4;
-pub(crate) const SLOT_AUX_IDS: usize = 5;
+pub(crate) const SLOT_AUX: usize = 5;
 pub(crate) const SLOT_EXCEPTIONS: usize = 6;
 pub(crate) const SLOT_RESIDUALS: usize = 7;
 
 /// Header `flags: u16` bit layout.
-const FLAG_ANCHOR_MASK: u16 = 0x0003;
+pub(crate) const FLAG_IS_WHOLE_DICT: u16 = 1 << 0;
+pub(crate) const FLAG_PREFIX_DELTA16: u16 = 1 << 1;
 const FLAG_RESIDUAL_SHIFT: u32 = 2;
 const FLAG_RESIDUAL_MASK: u16 = 0x0007 << FLAG_RESIDUAL_SHIFT;
 pub(crate) const FLAG_HAS_NULLS: u16 = 1 << 5;
@@ -184,22 +197,23 @@ pub(crate) const FLAG_ALL_NULL: u16 = 1 << 6;
 pub(crate) const FLAG_HAS_EXCEPTIONS: u16 = 1 << 7;
 pub(crate) const FLAG_ALL_ASCII: u16 = 1 << 8;
 pub(crate) const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
-pub(crate) const FLAG_ANCHOR_FRONT_CODED: u16 = 1 << 10;
-pub(crate) const FLAG_ANCHOR_SYMBOL: u16 = 1 << 11;
-const FLAG_RESERVED_MASK: u16 = !0x0FFF;
+pub(crate) const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
+pub(crate) const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
+pub(crate) const FLAG_RADIX_MULTI_PREFIX: u16 = 1 << 12;
+pub(crate) const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
+const FLAG_MODE_MASK: u16 = FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16 | FLAG_RESIDUAL_MASK;
+const FLAG_RESERVED_MASK: u16 = !0x3FFF;
 
-/// Physical wire representation of `[3] ANCHOR_TABLE`, selected by bits 10..=11 of
-/// [`BlockHeader::flags`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AnchorEncoding {
-    /// Uncompressed flat offsets + concatenated bytes (`00`).
-    Flat,
-    /// 16-entry restart-group front-coded anchors (`01`).
-    FrontCoded16,
-    /// Per-entry Symbol-encoded anchors with `IndexedPackedU32` token counts (`10`).
-    SymbolFlat,
-    /// 16-entry front-coded restart groups compressed with Symbol encoding (`11`).
-    FrontCodedSymbol16,
+/// Exact byte length of the `16 + 4*k` header and compact directory for `section_count` present
+/// sections (`0..=8`).
+#[inline(always)]
+#[must_use]
+pub(crate) const fn header_and_dir_bytes(section_count: usize) -> usize {
+    assert!(
+        section_count <= SECTION_SLOTS,
+        "section_mask holds at most 8 slots"
+    );
+    WIRE_HEADER_LEN + section_count * SECTION_DIR_ENTRY_BYTES
 }
 
 /// Byte span of one section inside the wire buffer (`(0, 0)` = absent).
@@ -220,6 +234,15 @@ impl SectionSpan {
 
     #[inline(always)]
     #[must_use]
+    pub(crate) const fn opt_len(span: Option<Self>) -> u32 {
+        match span {
+            Some(s) => s.len,
+            None => 0,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
     pub(crate) const fn range(self) -> Range<usize> {
         let start = self.offset as usize;
         start..start + (self.len as usize)
@@ -235,6 +258,7 @@ impl SectionSpan {
 /// Parsed 16-byte `FRSE` block header (`Copy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockHeader {
+    pub(crate) section_mask: u8,
     pub(crate) anchor_mode: AnchorMode,
     pub(crate) residual_mode: ResidualMode,
     pub(crate) flags: u16,
@@ -244,8 +268,11 @@ pub(crate) struct BlockHeader {
 
 impl BlockHeader {
     /// Construct a `BlockHeader` from its modes, boolean flag bits (`FLAG_HAS_NULLS`,
-    /// `FLAG_ALL_NULL`, `FLAG_HAS_EXCEPTIONS`, `FLAG_ALL_ASCII`, `FLAG_HAS_CHECKSUM`), row count,
-    /// and total uncompressed byte count.
+    /// `FLAG_ALL_NULL`, `FLAG_HAS_EXCEPTIONS`, `FLAG_ALL_ASCII`, `FLAG_HAS_CHECKSUM`,
+    /// `FLAG_HAS_CONST_PREFIX`, `FLAG_SORTED_UNIQUE`, `FLAG_RADIX_MULTI_PREFIX`,
+    /// `FLAG_CONST_PREFIX_ALLOWS_EMPTY`), row count, and total uncompressed byte count.
+    ///
+    /// `section_mask` is populated automatically by [`WireBlockBuilder::finish`].
     #[inline]
     #[must_use]
     pub(crate) const fn new(
@@ -255,15 +282,27 @@ impl BlockHeader {
         num_rows: u32,
         total_raw_bytes: u32,
     ) -> Self {
-        let mode_bits = (anchor_mode as u16) | ((residual_mode as u16) << FLAG_RESIDUAL_SHIFT);
-        let flags = mode_bits | (extra_flags & !(FLAG_ANCHOR_MASK | FLAG_RESIDUAL_MASK));
+        let anchor_bits = match anchor_mode {
+            AnchorMode::WholeDictionary => FLAG_IS_WHOLE_DICT,
+            AnchorMode::Delta16 => FLAG_PREFIX_DELTA16,
+            AnchorMode::Direct => 0,
+        };
+        let mode_bits = anchor_bits | ((residual_mode as u16) << FLAG_RESIDUAL_SHIFT);
+        let flags = mode_bits | (extra_flags & !FLAG_MODE_MASK);
         Self {
+            section_mask: 0,
             anchor_mode,
             residual_mode,
             flags,
             num_rows,
             total_raw_bytes,
         }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn header_and_dir_bytes(self) -> usize {
+        header_and_dir_bytes(self.section_mask.count_ones() as usize)
     }
 
     #[inline(always)]
@@ -298,59 +337,65 @@ impl BlockHeader {
 
     #[inline(always)]
     #[must_use]
-    const fn anchor_front_coded(self) -> bool {
-        (self.flags & FLAG_ANCHOR_FRONT_CODED) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn anchor_symbol(self) -> bool {
-        (self.flags & FLAG_ANCHOR_SYMBOL) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn anchor_encoding(self) -> AnchorEncoding {
-        match (self.anchor_front_coded(), self.anchor_symbol()) {
-            (false, false) => AnchorEncoding::Flat,
-            (true, false) => AnchorEncoding::FrontCoded16,
-            (false, true) => AnchorEncoding::SymbolFlat,
-            (true, true) => AnchorEncoding::FrontCodedSymbol16,
+    pub(crate) const fn checksum_bytes(self) -> usize {
+        if self.has_checksum() {
+            CHECKSUM_BYTES
+        } else {
+            0
         }
     }
 
-    /// Encode this header and its 8-slot section directory into an 80-byte buffer.
-    fn write_header_and_dir(
-        self,
-        dir: &[SectionSpan; SECTION_SLOTS],
-        out: &mut [u8; HEADER_AND_DIR_BYTES],
-    ) {
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_const_prefix(self) -> bool {
+        (self.flags & FLAG_HAS_CONST_PREFIX) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn sorted_unique(self) -> bool {
+        (self.flags & FLAG_SORTED_UNIQUE) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn radix_multi_prefix(self) -> bool {
+        (self.flags & FLAG_RADIX_MULTI_PREFIX) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn const_prefix_allows_empty(self) -> bool {
+        (self.flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY) != 0
+    }
+
+    /// Encode this header and its compact section-length directory into `out[..header_and_dir_bytes]`.
+    fn write_header_and_dir(self, dir: &[SectionSpan; SECTION_SLOTS], out: &mut [u8]) {
+        let hdr_len = self.header_and_dir_bytes();
+        assert_eq!(
+            out.len(),
+            hdr_len,
+            "destination slice must match compact header + directory byte length"
+        );
         out[0..4].copy_from_slice(&WIRE_MAGIC);
         out[4] = WIRE_VERSION;
-        out[5] = 0;
+        out[5] = self.section_mask;
         out[6..8].copy_from_slice(&self.flags.to_le_bytes());
         out[8..12].copy_from_slice(&self.num_rows.to_le_bytes());
         out[12..16].copy_from_slice(&self.total_raw_bytes.to_le_bytes());
+        let mut pos = WIRE_HEADER_LEN;
         for (slot, span) in dir.iter().enumerate() {
-            let pos = WIRE_HEADER_LEN + slot * 8;
-            out[pos..pos + 4].copy_from_slice(&span.offset.to_le_bytes());
-            out[pos + 4..pos + 8].copy_from_slice(&span.len.to_le_bytes());
+            if (self.section_mask & (1u8 << slot)) != 0 {
+                assert!(
+                    !span.is_empty(),
+                    "every bit set in section_mask must correspond to a non-empty section"
+                );
+                out[pos..pos + 4].copy_from_slice(&span.len.to_le_bytes());
+                pos += 4;
+            }
         }
+        assert_eq!(pos, hdr_len, "directory entries must fill reserved header");
     }
-}
-
-/// Stage 1 prefix framing section layout for `Framed` blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrefixLayout {
-    Stride8Prefix {
-        anchors: SectionSpan,
-        prefix_lens: SectionSpan,
-        symbol_table: Option<SectionSpan>,
-    },
-    PrefixDictionary {
-        anchors: SectionSpan,
-        row_anchors: SectionSpan,
-    },
 }
 
 /// Stage 2 residual section layout for `Framed` blocks.
@@ -372,64 +417,189 @@ pub(crate) enum ResidualLayout {
     },
 }
 
+/// Optional `[5] AUX` section layout for `Framed` blocks (`Delta16` prefix lengths or
+/// `RadixMultiPrefix` prefix table + `MiniBlockIds`, mutually exclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FramedAuxLayout {
+    None,
+    Delta16PrefixLens(SectionSpan),
+    RadixMultiPrefix(SectionSpan),
+}
+
+/// `O(1)`-validated, `Copy` physical layout of a non-recursive `Framed` block (`Direct` or
+/// `Delta16`), used both for top-level framed blocks and for a `WholeDictionary`'s embedded
+/// `DICT_PAGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FramedLayout {
+    pub(crate) header: BlockHeader,
+    pub(crate) validity: Option<SectionSpan>,
+    pub(crate) const_prefix: Option<SectionSpan>,
+    pub(crate) aux: FramedAuxLayout,
+    pub(crate) row_lens: SectionSpan,
+    pub(crate) residuals: ResidualLayout,
+}
+
+impl FramedLayout {
+    /// `Delta16` prefix-length `IndexedPackedU32` span when `AnchorMode::Delta16`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn delta16_prefix_lens(self) -> Option<SectionSpan> {
+        match self.aux {
+            FramedAuxLayout::Delta16PrefixLens(span) => Some(span),
+            FramedAuxLayout::None | FramedAuxLayout::RadixMultiPrefix(_) => None,
+        }
+    }
+
+    /// `RadixMultiPrefix` `[5] AUX` span when `FLAG_RADIX_MULTI_PREFIX` is set.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn radix_multi_prefix(self) -> Option<SectionSpan> {
+        match self.aux {
+            FramedAuxLayout::RadixMultiPrefix(span) => Some(span),
+            FramedAuxLayout::None | FramedAuxLayout::Delta16PrefixLens(_) => None,
+        }
+    }
+
+    /// Constant prefix byte slice (empty when `FLAG_HAS_CONST_PREFIX` is unset).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn const_prefix_slice(self, bytes: &[u8]) -> &[u8] {
+        match self.const_prefix {
+            Some(span) => span.slice(bytes),
+            None => &[],
+        }
+    }
+
+    /// Constant prefix length in bytes (`0` when `FLAG_HAS_CONST_PREFIX` is unset).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn const_prefix_len(self) -> u32 {
+        SectionSpan::opt_len(self.const_prefix)
+    }
+
+    /// Whether a `ResidualMode::Raw` payload is prefixed with a `4 * ceil(num_rows / 64)`-byte
+    /// per-group `u32` offset directory (`O(1)` random access when `const_prefix` combines with
+    /// zero-length NULL/empty rows).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn raw_has_group_offsets(self) -> bool {
+        match self.residuals {
+            ResidualLayout::Raw { payload } => {
+                self.header.has_const_prefix()
+                    && (self.header.has_nulls() || self.header.const_prefix_allows_empty())
+                    && !payload.is_empty()
+            }
+            ResidualLayout::Empty
+            | ResidualLayout::Symbol { .. }
+            | ResidualLayout::Radix { .. } => false,
+        }
+    }
+
+    /// Fixed per-block wire overhead in bytes (header/directory, optional checksum, constant
+    /// prefix, symbol table, and radix alphabet/skeleton metadata).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn fixed_overhead_bytes(self) -> usize {
+        let tables = match self.residuals {
+            ResidualLayout::Symbol { symbol_table, .. } => symbol_table.len as usize,
+            ResidualLayout::Radix { meta, .. } => meta.len as usize,
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } => 0,
+        };
+        self.header.header_and_dir_bytes()
+            + self.header.checksum_bytes()
+            + (SectionSpan::opt_len(self.const_prefix) as usize)
+            + tables
+    }
+
+    /// Total byte length across all present section spans in this framed layout.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn total_section_bytes(self) -> u64 {
+        let aux = match self.aux {
+            FramedAuxLayout::None => 0,
+            FramedAuxLayout::Delta16PrefixLens(span) | FramedAuxLayout::RadixMultiPrefix(span) => {
+                span.len as u64
+            }
+        };
+        let res = match self.residuals {
+            ResidualLayout::Empty => 0,
+            ResidualLayout::Raw { payload } => payload.len as u64,
+            ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } => (symbol_table.len as u64) + (payload.len as u64),
+            ResidualLayout::Radix {
+                meta,
+                exceptions,
+                payload,
+                ..
+            } => {
+                (meta.len as u64) + (SectionSpan::opt_len(exceptions) as u64) + (payload.len as u64)
+            }
+        };
+        (SectionSpan::opt_len(self.validity) as u64)
+            + (SectionSpan::opt_len(self.const_prefix) as u64)
+            + aux
+            + (self.row_lens.len as u64)
+            + res
+    }
+}
+
 /// `O(1)`-validated, `Copy`, offset-only physical layout of an `FRSE` (`version = 1`) block.
 ///
-/// Enforces all header, flag, slot presence/absence, bounds, and non-overlap invariants at open
-/// time so downstream views never inspect raw `[SectionSpan; 8]` slots.
+/// Enforces all header, flag, slot presence/absence, contiguous bounds, and `WholeDictionary`
+/// recursion-depth (`<= 1`) invariants at open time so downstream views never inspect raw section
+/// directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ValidatedLayout {
     WholeDictionary {
         header: BlockHeader,
         validity: Option<SectionSpan>,
-        symbol_table: Option<SectionSpan>,
-        anchors: SectionSpan,
+        dict_page: SectionSpan,
+        dict_layout: FramedLayout,
         ids: SectionSpan,
     },
-    Framed {
-        header: BlockHeader,
-        validity: Option<SectionSpan>,
-        prefix: Option<PrefixLayout>,
-        row_lens: SectionSpan,
-        residuals: ResidualLayout,
-    },
+    Framed(FramedLayout),
 }
 
 impl ValidatedLayout {
-    /// Parse and validate the 80-byte `FRSE` header + section directory in strict `O(1)` time.
+    /// Parse and validate the compact `16 + 4*k`-byte `FRSE` header + section directory (plus an
+    /// embedded `FramedLayout` when `FLAG_IS_WHOLE_DICT` is set) in strict `O(1)` time.
     ///
     /// Does not compute CRC32C or inspect inner section payloads (see [`Self::verify_checksum`]
-    /// for CRC32C verification).
+    /// and [`Self::parse_verified`] for CRC32C verification).
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, FrseError> {
-        if bytes.len() > BLOCK_WIRE_BYTES_MAX as usize {
-            return Err(FrseError::LimitExceeded {
-                detail: "wire block exceeds 4 GiB limit",
-            });
+        let (header, dir) = parse_header_and_dir(bytes)?;
+        Self::finish_parse(bytes, header, &dir)
+    }
+
+    /// Parse the outer header and directory, verify the trailing CRC32C checksum (before parsing
+    /// any embedded `WholeDictionary` `DICT_PAGE` bytes so payload corruption reports
+    /// [`FrseError::ChecksumMismatch`]), and finish validating the layout.
+    pub(crate) fn parse_verified(bytes: &[u8], require_checksum: bool) -> Result<Self, FrseError> {
+        let (header, dir) = parse_header_and_dir(bytes)?;
+        if header.has_checksum() {
+            Self::verify_checksum(bytes)?;
+        } else if require_checksum {
+            return Err(FrseError::MissingChecksum);
         }
-        if bytes.len() < HEADER_AND_DIR_BYTES {
-            return Err(FrseError::Truncated {
-                expected: HEADER_AND_DIR_BYTES as u64,
-                actual: bytes.len() as u64,
-            });
+        Self::finish_parse(bytes, header, &dir)
+    }
+
+    fn finish_parse(
+        bytes: &[u8],
+        header: BlockHeader,
+        dir: &[SectionSpan; SECTION_SLOTS],
+    ) -> Result<Self, FrseError> {
+        let validity = validate_validity_slot(header, dir)?;
+        if header.anchor_mode == AnchorMode::WholeDictionary {
+            return validate_whole_dictionary_layout(bytes, header, validity, dir);
         }
-        let header = parse_header(bytes)?;
-        let body_len = if header.has_checksum() {
-            let min_len = HEADER_AND_DIR_BYTES + CHECKSUM_BYTES;
-            if bytes.len() < min_len {
-                return Err(FrseError::Truncated {
-                    expected: min_len as u64,
-                    actual: bytes.len() as u64,
-                });
-            }
-            bytes.len() - CHECKSUM_BYTES
-        } else {
-            bytes.len()
-        };
-        let dir = parse_and_validate_dir(bytes, narrow(body_len))?;
-        build_validated_layout(header, &dir)
+        Ok(Self::Framed(build_framed_layout(header, validity, dir)?))
     }
 
     /// Verify the trailing CRC32C checksum over `bytes` (caller must have checked
-    /// `header.has_checksum()` and `bytes.len() >= HEADER_AND_DIR_BYTES + CHECKSUM_BYTES`).
+    /// `header.has_checksum()` and `bytes.len() >= header.header_and_dir_bytes() + CHECKSUM_BYTES`).
     pub(crate) fn verify_checksum(bytes: &[u8]) -> Result<(), FrseError> {
         let body_len = bytes.len() - CHECKSUM_BYTES;
         let expected = u32::from_le_bytes([
@@ -449,7 +619,8 @@ impl ValidatedLayout {
     #[must_use]
     pub(crate) const fn header(self) -> BlockHeader {
         match self {
-            Self::WholeDictionary { header, .. } | Self::Framed { header, .. } => header,
+            Self::WholeDictionary { header, .. } => header,
+            Self::Framed(layout) => layout.header,
         }
     }
 
@@ -457,123 +628,45 @@ impl ValidatedLayout {
     #[must_use]
     pub(crate) const fn validity(self) -> Option<SectionSpan> {
         match self {
-            Self::WholeDictionary { validity, .. } | Self::Framed { validity, .. } => validity,
+            Self::WholeDictionary { validity, .. } => validity,
+            Self::Framed(layout) => layout.validity,
         }
     }
 
-    /// Fixed per-block wire overhead in bytes (header/directory, optional checksum, symbol table,
-    /// and radix alphabet/skeleton metadata) that does not grow with the number of rows.
+    /// Fixed per-block wire overhead in bytes (header/directory, optional checksum, constant
+    /// prefix, symbol table, and radix alphabet/skeleton metadata) that does not grow with row
+    /// count.
     #[inline(always)]
     #[must_use]
     pub(crate) const fn fixed_overhead_bytes(self) -> usize {
-        let checksum = if self.header().has_checksum() {
-            CHECKSUM_BYTES
-        } else {
-            0
-        };
-        let tables = match self {
-            Self::WholeDictionary { symbol_table, .. } => match symbol_table {
-                Some(span) => span.len as usize,
-                None => 0,
-            },
-            Self::Framed {
-                prefix, residuals, ..
+        match self {
+            Self::WholeDictionary {
+                header,
+                dict_layout,
+                ..
             } => {
-                let prefix_sym = match prefix {
-                    Some(PrefixLayout::Stride8Prefix {
-                        symbol_table: Some(span),
-                        ..
-                    }) => span.len as usize,
-                    _ => 0,
-                };
-                let (res_sym, radix_meta) = match residuals {
-                    ResidualLayout::Symbol { symbol_table, .. } => (symbol_table.len as usize, 0),
-                    ResidualLayout::Radix { meta, .. } => (0, meta.len as usize),
-                    ResidualLayout::Empty | ResidualLayout::Raw { .. } => (0, 0),
-                };
-                // Stride8Prefix and ResidualLayout::Symbol share the single `[1] SYMBOL_TABLE` slot
-                // when both use Symbol encoding, so take the max rather than double-counting.
-                let sym = if prefix_sym > res_sym {
-                    prefix_sym
-                } else {
-                    res_sym
-                };
-                sym + radix_meta
+                header.header_and_dir_bytes()
+                    + header.checksum_bytes()
+                    + dict_layout.fixed_overhead_bytes()
             }
-        };
-        HEADER_AND_DIR_BYTES + checksum + tables
+            Self::Framed(layout) => layout.fixed_overhead_bytes(),
+        }
     }
 
     /// Total byte length across all present section spans in this layout.
     #[inline(always)]
     #[must_use]
     pub(crate) const fn total_section_bytes(self) -> u64 {
-        let val = match self.validity() {
-            Some(span) => span.len as u64,
-            None => 0,
-        };
         match self {
             Self::WholeDictionary {
-                symbol_table,
-                anchors,
+                validity,
+                dict_page,
                 ids,
                 ..
             } => {
-                let sym = match symbol_table {
-                    Some(span) => span.len as u64,
-                    None => 0,
-                };
-                val + sym + (anchors.len as u64) + (ids.len as u64)
+                (SectionSpan::opt_len(validity) as u64) + (dict_page.len as u64) + (ids.len as u64)
             }
-            Self::Framed {
-                prefix,
-                row_lens,
-                residuals,
-                ..
-            } => {
-                let pfx_sym = match prefix {
-                    Some(PrefixLayout::Stride8Prefix {
-                        symbol_table: Some(span),
-                        ..
-                    }) if !matches!(residuals, ResidualLayout::Symbol { .. }) => span.len as u64,
-                    _ => 0,
-                };
-                let pfx = match prefix {
-                    None => 0,
-                    Some(
-                        PrefixLayout::Stride8Prefix {
-                            anchors,
-                            prefix_lens: aux,
-                            ..
-                        }
-                        | PrefixLayout::PrefixDictionary {
-                            anchors,
-                            row_anchors: aux,
-                        },
-                    ) => (anchors.len as u64) + (aux.len as u64),
-                };
-                let res = match residuals {
-                    ResidualLayout::Empty => 0,
-                    ResidualLayout::Raw { payload } => payload.len as u64,
-                    ResidualLayout::Symbol {
-                        symbol_table,
-                        payload,
-                    } => (symbol_table.len as u64) + (payload.len as u64),
-                    ResidualLayout::Radix {
-                        meta,
-                        exceptions,
-                        payload,
-                        ..
-                    } => {
-                        let exc = match exceptions {
-                            Some(span) => span.len as u64,
-                            None => 0,
-                        };
-                        (meta.len as u64) + exc + (payload.len as u64)
-                    }
-                };
-                val + pfx_sym + pfx + (row_lens.len as u64) + res
-            }
+            Self::Framed(layout) => layout.total_section_bytes(),
         }
     }
 }
@@ -586,117 +679,172 @@ const fn is_radix_mode(mode: ResidualMode) -> bool {
     )
 }
 
+fn parse_header_and_dir(
+    bytes: &[u8],
+) -> Result<(BlockHeader, [SectionSpan; SECTION_SLOTS]), FrseError> {
+    if bytes.len() > BLOCK_WIRE_BYTES_MAX as usize {
+        return Err(FrseError::LimitExceeded {
+            detail: "wire block exceeds 4 GiB limit",
+        });
+    }
+    if bytes.len() < WIRE_HEADER_LEN {
+        return Err(FrseError::Truncated {
+            expected: WIRE_HEADER_LEN as u64,
+            actual: bytes.len() as u64,
+        });
+    }
+    let header = parse_header(bytes)?;
+    let hdr_dir_len = header.header_and_dir_bytes();
+    let checksum_len = header.checksum_bytes();
+    let min_len = hdr_dir_len + checksum_len;
+    if bytes.len() < min_len {
+        return Err(FrseError::Truncated {
+            expected: min_len as u64,
+            actual: bytes.len() as u64,
+        });
+    }
+    let body_len: u32 = narrow(bytes.len() - checksum_len);
+    let dir = parse_and_validate_dir(bytes, header.section_mask, narrow(hdr_dir_len), body_len)?;
+    Ok((header, dir))
+}
+
 fn parse_header(bytes: &[u8]) -> Result<BlockHeader, FrseError> {
-    if bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION || bytes[5] != 0 {
+    if bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION {
         return Err(FrseError::InvalidHeader);
     }
+    let section_mask = bytes[5];
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
     if (flags & FLAG_RESERVED_MASK) != 0 {
         return Err(FrseError::InvalidHeader);
     }
-    let anchor_mode = AnchorMode::from_tag(narrow(flags & FLAG_ANCHOR_MASK))?;
+    let is_whole_dict = (flags & FLAG_IS_WHOLE_DICT) != 0;
+    let prefix_delta16 = (flags & FLAG_PREFIX_DELTA16) != 0;
+    if is_whole_dict && prefix_delta16 {
+        return Err(FrseError::InvalidHeader);
+    }
+    let anchor_mode = if is_whole_dict {
+        AnchorMode::WholeDictionary
+    } else if prefix_delta16 {
+        AnchorMode::Delta16
+    } else {
+        AnchorMode::Direct
+    };
     let residual_mode =
         ResidualMode::from_tag(narrow((flags & FLAG_RESIDUAL_MASK) >> FLAG_RESIDUAL_SHIFT))?;
     let num_rows = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     let total_raw_bytes = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
     let header = BlockHeader {
+        section_mask,
         anchor_mode,
         residual_mode,
         flags,
         num_rows,
         total_raw_bytes,
     };
+    validate_header_invariants(header)?;
+    Ok(header)
+}
 
+fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
+    let residual_mode = header.residual_mode;
     if header.all_null() && !header.has_nulls() {
         return Err(FrseError::InvalidHeader);
     }
-    if num_rows == 0 && (header.has_nulls() || header.all_null() || total_raw_bytes != 0) {
+    if header.num_rows == 0
+        && (header.has_nulls() || header.all_null() || header.total_raw_bytes != 0)
+    {
         return Err(FrseError::InvalidHeader);
     }
-    if header.all_null() && (total_raw_bytes != 0 || !header.all_ascii()) {
+    if header.all_null() && (header.total_raw_bytes != 0 || !header.all_ascii()) {
         return Err(FrseError::InvalidHeader);
     }
     if header.has_exceptions() && !is_radix_mode(residual_mode) {
         return Err(FrseError::InvalidHeader);
     }
-    if anchor_mode == AnchorMode::WholeDictionary && residual_mode != ResidualMode::Empty {
+    if header.radix_multi_prefix() && !is_radix_mode(residual_mode) {
         return Err(FrseError::InvalidHeader);
     }
-    if header.anchor_front_coded() && anchor_mode != AnchorMode::WholeDictionary {
+    if header.const_prefix_allows_empty() && !header.has_const_prefix() {
         return Err(FrseError::InvalidHeader);
     }
-    if header.anchor_symbol()
-        && !matches!(
-            anchor_mode,
-            AnchorMode::WholeDictionary | AnchorMode::Stride8Prefix
-        )
-    {
-        return Err(FrseError::InvalidHeader);
+    match header.anchor_mode {
+        AnchorMode::WholeDictionary => {
+            if residual_mode != ResidualMode::Empty
+                || header.has_const_prefix()
+                || header.sorted_unique()
+                || header.radix_multi_prefix()
+                || header.const_prefix_allows_empty()
+            {
+                return Err(FrseError::InvalidHeader);
+            }
+        }
+        AnchorMode::Direct | AnchorMode::Delta16 => {
+            let is_delta16 = header.anchor_mode == AnchorMode::Delta16;
+            if is_delta16 && residual_mode == ResidualMode::Empty {
+                return Err(FrseError::InvalidHeader);
+            }
+            if header.has_const_prefix()
+                && (residual_mode == ResidualMode::Empty || header.radix_multi_prefix())
+            {
+                return Err(FrseError::InvalidHeader);
+            }
+            if header.radix_multi_prefix() && is_delta16 {
+                return Err(FrseError::InvalidHeader);
+            }
+            if header.sorted_unique() && header.has_nulls() {
+                return Err(FrseError::InvalidHeader);
+            }
+        }
     }
-    Ok(header)
+    Ok(())
 }
 
 fn parse_and_validate_dir(
     bytes: &[u8],
+    section_mask: u8,
+    hdr_dir_len: u32,
     body_len: u32,
 ) -> Result<[SectionSpan; SECTION_SLOTS], FrseError> {
     let mut dir = [SectionSpan::EMPTY; SECTION_SLOTS];
-    let header_end = narrow::<u32, _>(HEADER_AND_DIR_BYTES);
+    let mut dir_pos = WIRE_HEADER_LEN;
+    let mut cursor = hdr_dir_len;
     for (slot, dst) in dir.iter_mut().enumerate() {
-        let pos = WIRE_HEADER_LEN + slot * 8;
-        let offset =
-            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        let len = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]);
-        if len == 0 {
-            if offset != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "absent section slot must have zero offset",
-                });
-            }
-        } else {
-            if offset < header_end {
-                return Err(FrseError::CorruptBlock {
-                    detail: "section offset overlaps header or directory",
-                });
-            }
-            let Some(end) = offset.checked_add(len) else {
-                return Err(FrseError::CorruptBlock {
-                    detail: "section span offset + len overflow",
-                });
-            };
-            if end > body_len {
-                return Err(FrseError::Truncated {
-                    expected: u64::from(end),
-                    actual: u64::from(body_len),
-                });
-            }
-        }
-        *dst = SectionSpan { offset, len };
-    }
-
-    // Pairwise disjointness check over at most 8 present slots (at most 28 comparisons, O(1)).
-    for i in 0..SECTION_SLOTS {
-        let a = dir[i];
-        if a.is_empty() {
+        if (section_mask & (1u8 << slot)) == 0 {
             continue;
         }
-        let a_end = a.offset + a.len;
-        for b in &dir[i + 1..] {
-            if b.is_empty() {
-                continue;
-            }
-            let b_end = b.offset + b.len;
-            if a.offset < b_end && b.offset < a_end {
-                return Err(FrseError::CorruptBlock {
-                    detail: "overlapping section spans in directory",
-                });
-            }
+        let len = u32::from_le_bytes([
+            bytes[dir_pos],
+            bytes[dir_pos + 1],
+            bytes[dir_pos + 2],
+            bytes[dir_pos + 3],
+        ]);
+        dir_pos += 4;
+        if len == 0 {
+            return Err(FrseError::CorruptBlock {
+                detail: "present section slot must have non-zero length",
+            });
         }
+        let Some(end) = cursor.checked_add(len) else {
+            return Err(FrseError::CorruptBlock {
+                detail: "section span offset + len overflow",
+            });
+        };
+        if end > body_len {
+            return Err(FrseError::Truncated {
+                expected: u64::from(end),
+                actual: u64::from(body_len),
+            });
+        }
+        *dst = SectionSpan {
+            offset: cursor,
+            len,
+        };
+        cursor = end;
+    }
+    if cursor < body_len {
+        return Err(FrseError::TrailingBytes {
+            remaining: u64::from(body_len - cursor),
+        });
     }
     Ok(dir)
 }
@@ -710,6 +858,18 @@ fn require_absent(span: SectionSpan, detail: &'static str) -> Result<(), FrseErr
 }
 
 #[inline]
+fn require_absent_slots(
+    dir: &[SectionSpan; SECTION_SLOTS],
+    slots: &[usize],
+    detail: &'static str,
+) -> Result<(), FrseError> {
+    for &slot in slots {
+        require_absent(dir[slot], detail)?;
+    }
+    Ok(())
+}
+
+#[inline]
 fn require_present(span: SectionSpan, detail: &'static str) -> Result<SectionSpan, FrseError> {
     if span.is_empty() {
         return Err(FrseError::CorruptBlock { detail });
@@ -717,29 +877,58 @@ fn require_present(span: SectionSpan, detail: &'static str) -> Result<SectionSpa
     Ok(span)
 }
 
-fn validate_validity_slot(
-    header: BlockHeader,
-    dir: &[SectionSpan; SECTION_SLOTS],
+#[inline]
+fn require_slot_if(
+    present: bool,
+    span: SectionSpan,
+    missing: &'static str,
+    unexpected: &'static str,
 ) -> Result<Option<SectionSpan>, FrseError> {
-    if header.has_nulls() && !header.all_null() {
-        let span = require_present(dir[SLOT_VALIDITY], "missing validity bitmap section")?;
-        let expected_len = (header.num_rows as usize).div_ceil(8);
-        if span.len as usize != expected_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "validity section length does not match row count",
-            });
-        }
-        Ok(Some(span))
+    if present {
+        Ok(Some(require_present(span, missing)?))
     } else {
-        require_absent(
-            dir[SLOT_VALIDITY],
-            "unexpected validity section without partial nulls",
-        )?;
+        require_absent(span, unexpected)?;
         Ok(None)
     }
 }
 
+#[inline]
+fn require_nonempty_rows_slot(
+    num_rows: u32,
+    span: SectionSpan,
+    empty_detail: &'static str,
+    missing_detail: &'static str,
+) -> Result<SectionSpan, FrseError> {
+    if num_rows == 0 {
+        require_absent(span, empty_detail)?;
+        Ok(SectionSpan::EMPTY)
+    } else {
+        require_present(span, missing_detail)
+    }
+}
+
+fn validate_validity_slot(
+    header: BlockHeader,
+    dir: &[SectionSpan; SECTION_SLOTS],
+) -> Result<Option<SectionSpan>, FrseError> {
+    let validity = require_slot_if(
+        header.has_nulls() && !header.all_null(),
+        dir[SLOT_VALIDITY],
+        "missing validity bitmap section",
+        "unexpected validity section without partial nulls",
+    )?;
+    if let Some(span) = validity
+        && span.len as usize != (header.num_rows as usize).div_ceil(8)
+    {
+        return Err(FrseError::CorruptBlock {
+            detail: "validity section length does not match row count",
+        });
+    }
+    Ok(validity)
+}
+
 fn validate_whole_dictionary_layout(
+    bytes: &[u8],
     header: BlockHeader,
     validity: Option<SectionSpan>,
     dir: &[SectionSpan; SECTION_SLOTS],
@@ -749,174 +938,112 @@ fn validate_whole_dictionary_layout(
             detail: "WholeDictionary cannot be empty or all-null",
         });
     }
-    let symbol_table = if header.anchor_symbol() {
-        Some(require_present(
-            dir[SLOT_SYMBOL_TABLE],
-            "WholeDictionary with FLAG_ANCHOR_SYMBOL missing symbol table section",
-        )?)
-    } else {
+    for &span in &dir[3..] {
         require_absent(
-            dir[SLOT_SYMBOL_TABLE],
-            "WholeDictionary cannot contain symbol table section without FLAG_ANCHOR_SYMBOL",
+            span,
+            "WholeDictionary cannot contain framed section slots 3..=7",
         )?;
-        None
-    };
-    require_absent(
-        dir[SLOT_RADIX_META],
-        "WholeDictionary cannot contain radix metadata section",
+    }
+    let dict_page = require_present(
+        dir[SLOT_DICT_PAGE],
+        "WholeDictionary missing embedded dict_page section",
     )?;
-    require_absent(
-        dir[SLOT_ROW_LENS],
-        "WholeDictionary cannot contain row_lens section",
+    let ids = require_present(
+        dir[SLOT_DICT_IDS],
+        "WholeDictionary missing dict_ids section",
     )?;
-    require_absent(
-        dir[SLOT_EXCEPTIONS],
-        "WholeDictionary cannot contain exceptions section",
-    )?;
-    require_absent(
-        dir[SLOT_RESIDUALS],
-        "WholeDictionary cannot contain residuals section",
-    )?;
-    let anchors = require_present(
-        dir[SLOT_ANCHOR_TABLE],
-        "WholeDictionary missing anchor table section",
-    )?;
-    let ids = require_present(dir[SLOT_AUX_IDS], "WholeDictionary missing aux_ids section")?;
+
+    let dict_bytes = dict_page.slice(bytes);
+    let (dict_header, dict_dir) = parse_header_and_dir(dict_bytes)?;
+    if dict_header.anchor_mode == AnchorMode::WholeDictionary {
+        return Err(FrseError::CorruptBlock {
+            detail: "WholeDictionary dict_page cannot be nested WholeDictionary",
+        });
+    }
+    if dict_header.has_nulls() || dict_header.all_null() || dict_header.has_checksum() {
+        return Err(FrseError::CorruptBlock {
+            detail: "WholeDictionary dict_page cannot have nulls or checksum",
+        });
+    }
+    if !dict_header.sorted_unique() || dict_header.num_rows == 0 {
+        return Err(FrseError::CorruptBlock {
+            detail: "WholeDictionary dict_page must be non-empty and FLAG_SORTED_UNIQUE",
+        });
+    }
+    let dict_validity = validate_validity_slot(dict_header, &dict_dir)?;
+    let dict_layout = build_framed_layout(dict_header, dict_validity, &dict_dir)?;
+
     Ok(ValidatedLayout::WholeDictionary {
         header,
         validity,
-        symbol_table,
-        anchors,
+        dict_page,
+        dict_layout,
         ids,
     })
 }
 
-fn validate_prefix_layout(
+fn build_framed_layout(
     header: BlockHeader,
+    validity: Option<SectionSpan>,
     dir: &[SectionSpan; SECTION_SLOTS],
-) -> Result<Option<PrefixLayout>, FrseError> {
-    match header.anchor_mode {
-        AnchorMode::Direct => {
-            require_absent(
-                dir[SLOT_ANCHOR_TABLE],
-                "Direct block cannot contain anchor table section",
-            )?;
-            require_absent(
-                dir[SLOT_AUX_IDS],
-                "Direct block cannot contain aux_ids section",
-            )?;
-            Ok(None)
-        }
-        AnchorMode::Stride8Prefix => {
-            if header.num_rows == 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "empty block cannot use Stride8Prefix mode",
-                });
-            }
-            let anchors = require_present(
-                dir[SLOT_ANCHOR_TABLE],
-                "Stride8Prefix missing anchor table section",
-            )?;
-            let prefix_lens = require_present(
-                dir[SLOT_AUX_IDS],
-                "Stride8Prefix missing prefix_lens section",
-            )?;
-            let symbol_table = if header.anchor_symbol() {
-                Some(require_present(
-                    dir[SLOT_SYMBOL_TABLE],
-                    "Stride8Prefix with FLAG_ANCHOR_SYMBOL missing symbol table section",
-                )?)
-            } else {
-                None
-            };
-            Ok(Some(PrefixLayout::Stride8Prefix {
-                anchors,
-                prefix_lens,
-                symbol_table,
-            }))
-        }
-        AnchorMode::PrefixDictionary => {
-            if header.num_rows == 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "empty block cannot use PrefixDictionary mode",
-                });
-            }
-            let anchors = require_present(
-                dir[SLOT_ANCHOR_TABLE],
-                "PrefixDictionary missing anchor table section",
-            )?;
-            let row_anchors = require_present(
-                dir[SLOT_AUX_IDS],
-                "PrefixDictionary missing row_anchors section",
-            )?;
-            Ok(Some(PrefixLayout::PrefixDictionary {
-                anchors,
-                row_anchors,
-            }))
-        }
-        AnchorMode::WholeDictionary => unreachable!("handled above"),
+) -> Result<FramedLayout, FrseError> {
+    let empty_or_all_null = header.num_rows == 0 || header.all_null();
+    if header.has_const_prefix() && empty_or_all_null {
+        return Err(FrseError::CorruptBlock {
+            detail: "empty or all-null block cannot carry const_prefix",
+        });
     }
-}
+    let const_prefix = require_slot_if(
+        header.has_const_prefix(),
+        dir[SLOT_CONST_PREFIX],
+        "FLAG_HAS_CONST_PREFIX missing const_prefix section",
+        "unexpected const_prefix section without FLAG_HAS_CONST_PREFIX",
+    )?;
 
-fn build_validated_layout(
-    header: BlockHeader,
-    dir: &[SectionSpan; SECTION_SLOTS],
-) -> Result<ValidatedLayout, FrseError> {
-    let validity = validate_validity_slot(header, dir)?;
-    if header.anchor_mode == AnchorMode::WholeDictionary {
-        return validate_whole_dictionary_layout(header, validity, dir);
-    }
-    let prefix = validate_prefix_layout(header, dir)?;
-    let row_lens = if header.num_rows == 0 {
-        require_absent(
-            dir[SLOT_ROW_LENS],
-            "empty block cannot contain row_lens section",
-        )?;
-        SectionSpan::EMPTY
-    } else {
-        require_present(dir[SLOT_ROW_LENS], "framed block missing row_lens section")?
+    let aux = match header.anchor_mode {
+        AnchorMode::Direct if header.radix_multi_prefix() => {
+            if empty_or_all_null {
+                return Err(FrseError::CorruptBlock {
+                    detail: "empty or all-null block cannot use RadixMultiPrefix",
+                });
+            }
+            FramedAuxLayout::RadixMultiPrefix(require_present(
+                dir[SLOT_AUX],
+                "FLAG_RADIX_MULTI_PREFIX missing aux section",
+            )?)
+        }
+        AnchorMode::Direct => {
+            require_absent(dir[SLOT_AUX], "Direct block cannot contain aux section")?;
+            FramedAuxLayout::None
+        }
+        AnchorMode::Delta16 => {
+            if empty_or_all_null {
+                return Err(FrseError::CorruptBlock {
+                    detail: "empty or all-null block cannot use Delta16 mode",
+                });
+            }
+            FramedAuxLayout::Delta16PrefixLens(require_present(
+                dir[SLOT_AUX],
+                "Delta16 missing prefix_lens aux section",
+            )?)
+        }
+        AnchorMode::WholeDictionary => unreachable!("WholeDictionary handled before framed"),
     };
+
+    let row_lens = require_nonempty_rows_slot(
+        header.num_rows,
+        dir[SLOT_ROW_LENS],
+        "empty block cannot contain row_lens section",
+        "framed block missing row_lens section",
+    )?;
     let residuals = validate_residual_layout(header, dir)?;
-    Ok(ValidatedLayout::Framed {
+    Ok(FramedLayout {
         header,
         validity,
-        prefix,
+        const_prefix,
+        aux,
         row_lens,
         residuals,
-    })
-}
-
-fn validate_symbol_residual_layout(
-    header: BlockHeader,
-    dir: &[SectionSpan; SECTION_SLOTS],
-) -> Result<ResidualLayout, FrseError> {
-    require_absent(
-        dir[SLOT_RADIX_META],
-        "Symbol residual cannot contain radix metadata",
-    )?;
-    require_absent(
-        dir[SLOT_EXCEPTIONS],
-        "Symbol residual cannot contain exceptions",
-    )?;
-    let symbol_table = require_present(
-        dir[SLOT_SYMBOL_TABLE],
-        "Symbol residual missing symbol table section",
-    )?;
-    let payload = if header.num_rows == 0 {
-        require_absent(
-            dir[SLOT_RESIDUALS],
-            "empty Symbol block cannot contain payload",
-        )?;
-        SectionSpan::EMPTY
-    } else {
-        require_present(
-            dir[SLOT_RESIDUALS],
-            "Symbol residual missing payload section",
-        )?
-    };
-    Ok(ResidualLayout::Symbol {
-        symbol_table,
-        payload,
     })
 }
 
@@ -926,103 +1053,172 @@ fn validate_residual_layout(
 ) -> Result<ResidualLayout, FrseError> {
     match header.residual_mode {
         ResidualMode::Empty => {
-            if !header.anchor_symbol() {
-                require_absent(
-                    dir[SLOT_SYMBOL_TABLE],
-                    "Empty residual cannot contain symbol table without FLAG_ANCHOR_SYMBOL",
-                )?;
-            }
-            for slot in [SLOT_RADIX_META, SLOT_EXCEPTIONS, SLOT_RESIDUALS] {
-                require_absent(dir[slot], "Empty residual cannot contain residual sections")?;
-            }
+            require_absent_slots(
+                dir,
+                &[
+                    SLOT_SYMBOL_TABLE,
+                    SLOT_RADIX_META,
+                    SLOT_EXCEPTIONS,
+                    SLOT_RESIDUALS,
+                ],
+                "Empty residual cannot contain residual sections",
+            )?;
             Ok(ResidualLayout::Empty)
         }
         ResidualMode::Raw => {
-            if !header.anchor_symbol() {
+            require_absent_slots(
+                dir,
+                &[SLOT_SYMBOL_TABLE, SLOT_RADIX_META, SLOT_EXCEPTIONS],
+                "Raw residual cannot contain codec metadata",
+            )?;
+            if header.num_rows == 0 {
                 require_absent(
-                    dir[SLOT_SYMBOL_TABLE],
-                    "Raw residual cannot contain symbol table without FLAG_ANCHOR_SYMBOL",
+                    dir[SLOT_RESIDUALS],
+                    "empty Raw block cannot contain residual payload",
                 )?;
-            }
-            for slot in [SLOT_RADIX_META, SLOT_EXCEPTIONS] {
-                require_absent(dir[slot], "Raw residual cannot contain codec metadata")?;
             }
             Ok(ResidualLayout::Raw {
                 payload: dir[SLOT_RESIDUALS],
             })
         }
-        ResidualMode::Symbol => validate_symbol_residual_layout(header, dir),
-        mode
-        @ (ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64) => {
-            if !header.anchor_symbol() {
-                require_absent(
-                    dir[SLOT_SYMBOL_TABLE],
-                    "Radix residual cannot contain symbol table without FLAG_ANCHOR_SYMBOL",
-                )?;
-            }
-            let meta = require_present(dir[SLOT_RADIX_META], "Radix residual missing metadata")?;
-            let exceptions = if header.has_exceptions() {
-                Some(require_present(
-                    dir[SLOT_EXCEPTIONS],
-                    "missing exceptions section",
-                )?)
-            } else {
-                require_absent(dir[SLOT_EXCEPTIONS], "unexpected exceptions section")?;
-                None
-            };
-            Ok(ResidualLayout::Radix {
-                mode,
-                meta,
-                exceptions,
-                payload: dir[SLOT_RESIDUALS],
+        ResidualMode::Symbol => {
+            require_absent_slots(
+                dir,
+                &[SLOT_RADIX_META, SLOT_EXCEPTIONS],
+                "Symbol residual cannot contain radix metadata or exceptions",
+            )?;
+            let symbol_table = require_present(
+                dir[SLOT_SYMBOL_TABLE],
+                "Symbol residual missing symbol table section",
+            )?;
+            let payload = require_nonempty_rows_slot(
+                header.num_rows,
+                dir[SLOT_RESIDUALS],
+                "empty Symbol block cannot contain payload",
+                "Symbol residual missing payload section",
+            )?;
+            Ok(ResidualLayout::Symbol {
+                symbol_table,
+                payload,
             })
+        }
+        ResidualMode::Radix64 | ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 => {
+            validate_radix_residual_layout(header, dir)
         }
     }
 }
 
-/// LIFO rollback snapshot of a [`WireBlockBuilder`]'s output length and section directory.
+fn validate_radix_residual_layout(
+    header: BlockHeader,
+    dir: &[SectionSpan; SECTION_SLOTS],
+) -> Result<ResidualLayout, FrseError> {
+    require_absent(
+        dir[SLOT_SYMBOL_TABLE],
+        "Radix residual cannot contain symbol table",
+    )?;
+    let meta = require_present(dir[SLOT_RADIX_META], "Radix residual missing metadata")?;
+    let exceptions = require_slot_if(
+        header.has_exceptions(),
+        dir[SLOT_EXCEPTIONS],
+        "missing exceptions section",
+        "unexpected exceptions section",
+    )?;
+    let payload = require_nonempty_rows_slot(
+        header.num_rows,
+        dir[SLOT_RESIDUALS],
+        "empty Radix block cannot contain payload",
+        "Radix residual missing payload section",
+    )?;
+    Ok(ResidualLayout::Radix {
+        mode: header.residual_mode,
+        meta,
+        exceptions,
+        payload,
+    })
+}
+
+/// LIFO rollback snapshot of a [`WireBlockBuilder`]'s output length, section directory, and write
+/// order.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BuilderCheckpoint {
     buf_len: u64,
     dir: [SectionSpan; SECTION_SLOTS],
+    write_order: [u8; SECTION_SLOTS],
+    order_len: u8,
 }
 
-/// Incremental builder for an 80-byte-header `FRSE` (`version = 1`) wire block writing directly
-/// into a caller-supplied `Vec<u8>`.
+/// Incremental builder for a compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire block writing
+/// directly into a caller-supplied `Vec<u8>`.
+///
+/// Supports both top-level encoding ([`Self::new_in`]) and zero-copy embedded sub-page encoding
+/// ([`Self::new_appending`]). Sections may be written in any order; [`Self::finish`] restores
+/// canonical ascending slot order in place and compacts any directory slack.
 pub(crate) struct WireBlockBuilder<'a> {
     buf: &'a mut Vec<u8>,
+    base_offset: u64,
+    reserved_header_bytes: u8,
     dir: [SectionSpan; SECTION_SLOTS],
+    write_order: [u8; SECTION_SLOTS],
+    order_len: u8,
 }
 
 impl<'a> WireBlockBuilder<'a> {
-    /// Clear `out` and reserve the 80-byte header + directory prefix at the start of `out`
-    /// without shrinking `out`'s existing capacity.
+    /// Clear `out` and reserve the header + `expected_slots` directory prefix at the start of
+    /// `out` without shrinking `out`'s existing capacity.
     #[must_use]
-    pub(crate) fn new_in(out: &'a mut Vec<u8>, capacity_hint: usize) -> Self {
+    pub(crate) fn new_in(
+        out: &'a mut Vec<u8>,
+        capacity_hint: usize,
+        expected_slots: usize,
+    ) -> Self {
         out.clear();
-        let target_cap = HEADER_AND_DIR_BYTES.max(capacity_hint);
-        if out.capacity() < target_cap {
-            out.reserve(target_cap);
+        Self::new_appending(out, capacity_hint, expected_slots)
+    }
+
+    /// Append a new wire block directly at `out.len()` (used to emit `WholeDictionary`'s
+    /// embedded `dict_page` directly into the outer page buffer with zero intermediate copy).
+    #[must_use]
+    pub(crate) fn new_appending(
+        out: &'a mut Vec<u8>,
+        capacity_hint: usize,
+        expected_slots: usize,
+    ) -> Self {
+        assert!(
+            expected_slots <= SECTION_SLOTS,
+            "expected_slots must be <= SECTION_SLOTS"
+        );
+        let reserved = header_and_dir_bytes(expected_slots);
+        let base = out.len();
+        let target_additional = reserved.max(capacity_hint);
+        if out.capacity() - base < target_additional {
+            out.reserve(target_additional);
         }
-        out.resize(HEADER_AND_DIR_BYTES, 0);
+        out.resize(base + reserved, 0);
         Self {
             buf: out,
+            base_offset: narrow(base),
+            reserved_header_bytes: narrow(reserved),
             dir: [SectionSpan::EMPTY; SECTION_SLOTS],
+            write_order: [0u8; SECTION_SLOTS],
+            order_len: 0,
         }
     }
 
-    /// Capture a LIFO checkpoint of the builder's current buffer length and section directory.
+    /// Capture a LIFO checkpoint of the builder's current buffer length, directory, and write
+    /// order.
     #[inline]
     #[must_use]
     pub(crate) fn checkpoint(&self) -> BuilderCheckpoint {
         BuilderCheckpoint {
             buf_len: narrow(self.buf.len()),
             dir: self.dir,
+            write_order: self.write_order,
+            order_len: self.order_len,
         }
     }
 
     /// Roll back to `cp`, truncating the output buffer (while retaining capacity) and restoring
-    /// the section directory.
+    /// the section directory and write order.
     #[inline]
     pub(crate) fn rollback(&mut self, cp: BuilderCheckpoint) {
         let len = u64_to_usize(cp.buf_len);
@@ -1032,6 +1228,8 @@ impl<'a> WireBlockBuilder<'a> {
         );
         self.buf.truncate(len);
         self.dir = cp.dir;
+        self.write_order = cp.write_order;
+        self.order_len = cp.order_len;
     }
 
     /// Start writing directly into `slot`, asserting that `slot` is in bounds and empty, and
@@ -1061,15 +1259,17 @@ impl<'a> WireBlockBuilder<'a> {
             self.dir[slot].is_empty(),
             "section slot {slot} already populated"
         );
+        let base = u64_to_usize(self.base_offset);
         assert!(
-            start <= self.buf.len(),
-            "section start must not exceed buffer length"
+            start >= base + usize::from(self.reserved_header_bytes) && start <= self.buf.len(),
+            "section start must lie within active payload range"
         );
         let written = self.buf.len() - start;
         if written == 0 {
             return Ok(());
         }
-        let offset = u32::try_from(start).map_err(|_| FrseError::LimitExceeded {
+        let rel_start = start - base;
+        let offset = u32::try_from(rel_start).map_err(|_| FrseError::LimitExceeded {
             detail: "wire block exceeds 4 GiB limit",
         })?;
         let len = u32::try_from(written).map_err(|_| FrseError::LimitExceeded {
@@ -1081,58 +1281,108 @@ impl<'a> WireBlockBuilder<'a> {
             });
         }
         self.dir[slot] = SectionSpan { offset, len };
+        self.write_order[usize::from(self.order_len)] = narrow(slot);
+        self.order_len += 1;
         Ok(())
     }
 
     /// Append a non-empty section payload to `slot` (or record `(0, 0)` if `payload` is empty).
     pub(crate) fn push_section(&mut self, slot: usize, payload: &[u8]) -> Result<(), FrseError> {
-        assert!(slot < SECTION_SLOTS, "section slot out of range");
-        assert!(
-            self.dir[slot].is_empty(),
-            "section slot {slot} already populated"
-        );
-        if payload.is_empty() {
-            return Ok(());
-        }
-        let offset = u32::try_from(self.buf.len()).map_err(|_| FrseError::LimitExceeded {
-            detail: "wire block exceeds 4 GiB limit",
-        })?;
-        let len = u32::try_from(payload.len()).map_err(|_| FrseError::LimitExceeded {
-            detail: "wire section exceeds 4 GiB limit",
-        })?;
-        if offset.checked_add(len).is_none() {
-            return Err(FrseError::LimitExceeded {
-                detail: "wire block exceeds 4 GiB limit",
-            });
-        }
+        let start = self.begin_section(slot);
         self.buf.extend_from_slice(payload);
-        self.dir[slot] = SectionSpan { offset, len };
-        Ok(())
+        self.finish_section(slot, start)
     }
 
-    /// Patch the 80-byte header + directory and append a trailing CRC32C if `header.has_checksum()`
-    /// is set.
-    pub(crate) fn finish(self, header: BlockHeader) -> Result<(), FrseError> {
-        let final_len = self.buf.len()
-            + if header.has_checksum() {
-                CHECKSUM_BYTES
-            } else {
-                0
-            };
-        if final_len > BLOCK_WIRE_BYTES_MAX as usize {
+    /// Reorder any out-of-order sections into canonical ascending slot order in place, compact
+    /// directory header slack, write the `16 + 4*k` header + directory, and append a trailing
+    /// CRC32C if `header.has_checksum()` is set.
+    pub(crate) fn finish(self, mut header: BlockHeader) -> Result<(), FrseError> {
+        let base = u64_to_usize(self.base_offset);
+        let reserved = usize::from(self.reserved_header_bytes);
+        let count = usize::from(self.order_len);
+
+        // 1. Canonicalize section payload order in place (no-op when already ascending).
+        let section_mask = canonicalize_sections_in_place(
+            &mut self.buf[base + reserved..],
+            &self.dir,
+            self.write_order,
+            count,
+        );
+
+        // 2. Align payload start to the exact `16 + 4 * popcount(section_mask)` boundary.
+        let actual_header_bytes = header_and_dir_bytes(count);
+        let old_end = self.buf.len();
+        if actual_header_bytes < reserved {
+            let slack = reserved - actual_header_bytes;
+            self.buf
+                .copy_within(base + reserved..old_end, base + actual_header_bytes);
+            self.buf.truncate(old_end - slack);
+        } else if actual_header_bytes > reserved {
+            let extra = actual_header_bytes - reserved;
+            self.buf.resize(old_end + extra, 0);
+            self.buf
+                .copy_within(base + reserved..old_end, base + actual_header_bytes);
+        }
+
+        // 3. Enforce 4 GiB wire ceiling and write compact header + directory.
+        let block_len = (self.buf.len() - base) + header.checksum_bytes();
+        if block_len > BLOCK_WIRE_BYTES_MAX as usize {
             return Err(FrseError::LimitExceeded {
                 detail: "wire block exceeds 4 GiB limit",
             });
         }
-        let mut header_bytes = [0u8; HEADER_AND_DIR_BYTES];
-        header.write_header_and_dir(&self.dir, &mut header_bytes);
-        self.buf[..HEADER_AND_DIR_BYTES].copy_from_slice(&header_bytes);
+        header.section_mask = section_mask;
+        header.write_header_and_dir(&self.dir, &mut self.buf[base..base + actual_header_bytes]);
         if header.has_checksum() {
-            let sum = ::crc32c::crc32c(self.buf);
+            let sum = ::crc32c::crc32c(&self.buf[base..]);
             self.buf.extend_from_slice(&sum.to_le_bytes());
         }
         Ok(())
     }
+}
+
+fn canonicalize_sections_in_place(
+    payload: &mut [u8],
+    dir: &[SectionSpan; SECTION_SLOTS],
+    mut order: [u8; SECTION_SLOTS],
+    count: usize,
+) -> u8 {
+    let mut lens = [0usize; SECTION_SLOTS];
+    let mut section_mask = 0u8;
+    let mut already_sorted = true;
+    for i in 0..count {
+        let slot = usize::from(order[i]);
+        section_mask |= 1u8 << slot;
+        lens[i] = dir[slot].len as usize;
+        if i > 0 && order[i] <= order[i - 1] {
+            already_sorted = false;
+        }
+    }
+    if !already_sorted {
+        let mut pos_i = lens[0];
+        for i in 1..count {
+            let slot_i = order[i];
+            let len_i = lens[i];
+            let mut j = 0usize;
+            let mut pos_j = 0usize;
+            while j < i && order[j] < slot_i {
+                pos_j += lens[j];
+                j += 1;
+            }
+            if j < i {
+                payload[pos_j..pos_i + len_i].rotate_right(len_i);
+                order[j..=i].rotate_right(1);
+                lens[j..=i].rotate_right(1);
+            }
+            pos_i += len_i;
+        }
+        assert_eq!(
+            pos_i,
+            payload.len(),
+            "present sections must partition the wire payload contiguously"
+        );
+    }
+    section_mask
 }
 
 #[cfg(test)]
@@ -1143,7 +1393,7 @@ impl WireBlockBuilder<'_> {
         populate: impl FnOnce(&mut WireBlockBuilder<'_>) -> Result<(), FrseError>,
     ) -> Result<Vec<u8>, FrseError> {
         let mut out = Vec::new();
-        let mut builder = WireBlockBuilder::new_in(&mut out, capacity_hint);
+        let mut builder = WireBlockBuilder::new_in(&mut out, capacity_hint, SECTION_SLOTS);
         populate(&mut builder)?;
         builder.finish(header)?;
         Ok(out)
@@ -1154,8 +1404,24 @@ impl WireBlockBuilder<'_> {
 mod tests {
     use super::*;
 
+    fn build_minimal_dict_page(num_entries: u32, raw_bytes: &[u8]) -> Vec<u8> {
+        let hdr = BlockHeader::new(
+            AnchorMode::Direct,
+            ResidualMode::Raw,
+            FLAG_ALL_ASCII | FLAG_SORTED_UNIQUE,
+            num_entries,
+            narrow(raw_bytes.len()),
+        );
+        WireBlockBuilder::build_vec(64, hdr, |b| {
+            b.push_section(SLOT_ROW_LENS, b"rlens")?;
+            b.push_section(SLOT_RESIDUALS, raw_bytes)
+        })
+        .expect("build dict_page")
+    }
+
     #[test]
     fn roundtrip_whole_dictionary_layout_and_checksum() {
+        let dict_page_wire = build_minimal_dict_page(2, b"alphabeta");
         let hdr = BlockHeader::new(
             AnchorMode::WholeDictionary,
             ResidualMode::Empty,
@@ -1165,31 +1431,38 @@ mod tests {
         );
         let wire = WireBlockBuilder::build_vec(128, hdr, |builder| {
             builder.push_section(SLOT_VALIDITY, &[0xFF, 0x03])?;
-            builder.push_section(SLOT_ANCHOR_TABLE, b"anchors")?;
-            builder.push_section(SLOT_AUX_IDS, b"ids!")
+            builder.push_section(SLOT_DICT_PAGE, &dict_page_wire)?;
+            builder.push_section(SLOT_DICT_IDS, b"ids!")
         })
         .expect("finish");
+        // Compact header: 16 + 4*3 = 28 B + 2 + dict_page_wire.len() + 4 + 4 CRC.
+        assert_eq!(wire.len(), 28 + 2 + dict_page_wire.len() + 4 + 4);
         let layout = ValidatedLayout::parse(&wire).expect("parse");
         ValidatedLayout::verify_checksum(&wire).expect("verify_checksum");
         match layout {
             ValidatedLayout::WholeDictionary {
                 header,
                 validity,
-                symbol_table,
-                anchors,
+                dict_page,
+                dict_layout,
                 ids,
             } => {
-                assert_eq!(header, hdr);
-                assert!(symbol_table.is_none());
+                assert_eq!(header.anchor_mode, AnchorMode::WholeDictionary);
+                assert_eq!(header.residual_mode, ResidualMode::Empty);
+                assert_eq!(header.section_mask, 0b0000_0111);
+                assert_eq!(header.num_rows, 10);
+                assert_eq!(header.total_raw_bytes, 42);
                 assert_eq!(validity.expect("validity").slice(&wire), &[0xFF, 0x03]);
-                assert_eq!(anchors.slice(&wire), b"anchors");
+                assert_eq!(dict_page.slice(&wire), dict_page_wire.as_slice());
+                assert_eq!(dict_layout.header.num_rows, 2);
+                assert!(dict_layout.header.sorted_unique());
                 assert_eq!(ids.slice(&wire), b"ids!");
             }
-            ValidatedLayout::Framed { .. } => panic!("expected WholeDictionary"),
+            ValidatedLayout::Framed(_) => panic!("expected WholeDictionary"),
         }
 
         let mut bad_crc = wire.clone();
-        bad_crc[80] ^= 1;
+        bad_crc[28] ^= 1;
         assert!(matches!(
             ValidatedLayout::verify_checksum(&bad_crc),
             Err(FrseError::ChecksumMismatch { .. })
@@ -1197,59 +1470,87 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_framed_and_empty_layouts() {
+    fn roundtrip_framed_delta16_const_prefix_layout() {
         let hdr = BlockHeader::new(
-            AnchorMode::Stride8Prefix,
+            AnchorMode::Delta16,
             ResidualMode::Radix64,
-            FLAG_HAS_EXCEPTIONS | FLAG_ALL_ASCII,
+            FLAG_HAS_EXCEPTIONS
+                | FLAG_ALL_ASCII
+                | FLAG_HAS_CONST_PREFIX
+                | FLAG_CONST_PREFIX_ALLOWS_EMPTY,
             64,
             512,
         );
+        // Deliberately write sections out of order to test in-place ascending-slot compaction.
         let wire = WireBlockBuilder::build_vec(128, hdr, |builder| {
-            for (slot, data) in [
-                (SLOT_RADIX_META, b"alpha64".as_slice()),
-                (SLOT_ANCHOR_TABLE, b"prefixes"),
-                (SLOT_ROW_LENS, b"lens"),
-                (SLOT_AUX_IDS, b"plens"),
-                (SLOT_EXCEPTIONS, b"exc"),
-                (SLOT_RESIDUALS, b"res"),
-            ] {
-                builder.push_section(slot, data)?;
-            }
-            Ok(())
+            builder.push_section(SLOT_RESIDUALS, b"res")?;
+            builder.push_section(SLOT_AUX, b"plens")?;
+            builder.push_section(SLOT_ROW_LENS, b"lens")?;
+            builder.push_section(SLOT_CONST_PREFIX, b"https://")?;
+            builder.push_section(SLOT_EXCEPTIONS, b"exc")?;
+            builder.push_section(SLOT_RADIX_META, b"alpha64")
         })
         .expect("finish");
-        let layout = ValidatedLayout::parse(&wire).expect("parse");
-        match layout {
-            ValidatedLayout::Framed {
-                header,
-                validity,
-                prefix,
-                row_lens,
-                residuals,
-            } => {
-                assert_eq!(header, hdr);
-                assert!(validity.is_none());
-                assert!(matches!(prefix, Some(PrefixLayout::Stride8Prefix { .. })));
-                assert_eq!(row_lens.slice(&wire), b"lens");
-                assert!(matches!(
-                    residuals,
-                    ResidualLayout::Radix {
-                        mode: ResidualMode::Radix64,
-                        exceptions: Some(_),
-                        ..
-                    }
-                ));
-            }
-            ValidatedLayout::WholeDictionary { .. } => panic!("expected Framed"),
-        }
+        let ValidatedLayout::Framed(framed) = ValidatedLayout::parse(&wire).expect("parse") else {
+            panic!("expected Framed");
+        };
+        assert_eq!(framed.header.anchor_mode, AnchorMode::Delta16);
+        assert_eq!(framed.header.residual_mode, ResidualMode::Radix64);
+        assert!(!framed.header.radix_multi_prefix());
+        assert!(framed.header.const_prefix_allows_empty());
+        assert!(framed.validity.is_none());
+        assert_eq!(
+            framed.const_prefix.expect("const_prefix").slice(&wire),
+            b"https://"
+        );
+        assert_eq!(
+            framed.delta16_prefix_lens().expect("plens").slice(&wire),
+            b"plens"
+        );
+        assert!(framed.radix_multi_prefix().is_none());
+        assert_eq!(framed.row_lens.slice(&wire), b"lens");
         assert!(matches!(
-            crate::FrsePage::open_trusted(&wire)
-                .expect("open_trusted")
-                .verify_checksum(),
-            Err(FrseError::MissingChecksum)
+            framed.residuals,
+            ResidualLayout::Radix {
+                mode: ResidualMode::Radix64,
+                meta,
+                exceptions: Some(exc),
+                payload,
+            } if meta.slice(&wire) == b"alpha64"
+                && exc.slice(&wire) == b"exc"
+                && payload.slice(&wire) == b"res"
         ));
+    }
 
+    #[test]
+    fn roundtrip_framed_radix_multi_and_empty_layouts() {
+        // Direct + RadixMultiPrefix uses SLOT_AUX without const_prefix or Delta16.
+        let rmp_hdr = BlockHeader::new(
+            AnchorMode::Direct,
+            ResidualMode::Nibble16,
+            FLAG_ALL_ASCII | FLAG_RADIX_MULTI_PREFIX,
+            64,
+            512,
+        );
+        let rmp_wire = WireBlockBuilder::build_vec(128, rmp_hdr, |builder| {
+            builder.push_section(SLOT_RADIX_META, b"nib16")?;
+            builder.push_section(SLOT_ROW_LENS, b"lens")?;
+            builder.push_section(SLOT_AUX, b"multi_prefix")?;
+            builder.push_section(SLOT_RESIDUALS, b"res")
+        })
+        .expect("finish rmp");
+        let ValidatedLayout::Framed(framed) = ValidatedLayout::parse(&rmp_wire).expect("parse rmp")
+        else {
+            panic!("expected Framed");
+        };
+        assert!(framed.header.radix_multi_prefix());
+        assert!(framed.delta16_prefix_lens().is_none());
+        assert_eq!(
+            framed.radix_multi_prefix().expect("rmp").slice(&rmp_wire),
+            b"multi_prefix"
+        );
+
+        // Empty block is exactly 16 bytes (section_mask = 0).
         let empty_hdr = BlockHeader::new(
             AnchorMode::Direct,
             ResidualMode::Empty,
@@ -1258,30 +1559,30 @@ mod tests {
             0,
         );
         let empty_wire =
-            WireBlockBuilder::build_vec(80, empty_hdr, |_| Ok(())).expect("finish empty");
-        assert_eq!(empty_wire.len(), HEADER_AND_DIR_BYTES);
-        let empty_layout = ValidatedLayout::parse(&empty_wire).expect("parse empty");
+            WireBlockBuilder::build_vec(16, empty_hdr, |_| Ok(())).expect("finish empty");
+        assert_eq!(empty_wire.len(), WIRE_HEADER_LEN);
         assert!(matches!(
-            empty_layout,
-            ValidatedLayout::Framed {
-                prefix: None,
+            ValidatedLayout::parse(&empty_wire).expect("parse empty"),
+            ValidatedLayout::Framed(FramedLayout {
+                aux: FramedAuxLayout::None,
+                const_prefix: None,
                 residuals: ResidualLayout::Empty,
                 ..
-            }
+            })
         ));
     }
 
     #[test]
-    fn rejects_invalid_headers_and_illegal_flag_combinations() {
+    fn rejects_invalid_header_bytes() {
         assert!(matches!(
-            ValidatedLayout::parse(&[0u8; 79]),
+            ValidatedLayout::parse(&[0u8; 15]),
             Err(FrseError::Truncated {
-                expected: 80,
-                actual: 79
+                expected: 16,
+                actual: 15
             })
         ));
 
-        let mut buf = [0u8; 80];
+        let mut buf = [0u8; 16];
         buf[0..4].copy_from_slice(b"XXXX");
         assert!(matches!(
             ValidatedLayout::parse(&buf),
@@ -1295,132 +1596,135 @@ mod tests {
             Err(FrseError::InvalidHeader)
         ));
 
+        // Reserved flag bits 14..=15 and IS_WHOLE_DICT | PREFIX_DELTA16 must fail.
         buf[4] = WIRE_VERSION;
-        buf[5] = 1;
-        assert!(matches!(
-            ValidatedLayout::parse(&buf),
-            Err(FrseError::InvalidHeader)
-        ));
-
-        buf[5] = 0;
-        buf[6..8].copy_from_slice(&(1u16 << 12).to_le_bytes());
-        assert!(matches!(
-            ValidatedLayout::parse(&buf),
-            Err(FrseError::InvalidHeader)
-        ));
-    }
-
-    #[test]
-    fn rejects_illegal_anchor_compression_flag_combinations() {
-        for mode in [AnchorMode::Direct, AnchorMode::PrefixDictionary] {
-            for flag in [
-                FLAG_ANCHOR_FRONT_CODED,
-                FLAG_ANCHOR_SYMBOL,
-                FLAG_ANCHOR_FRONT_CODED | FLAG_ANCHOR_SYMBOL,
-            ] {
-                let hdr = BlockHeader::new(mode, ResidualMode::Raw, flag, 10, 10);
-                let wire = WireBlockBuilder::build_vec(80, hdr, |_| Ok(())).expect("finish");
-                assert!(matches!(
-                    ValidatedLayout::parse(&wire),
-                    Err(FrseError::InvalidHeader)
-                ));
-            }
+        for bad_flags in [1u16 << 14, FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16] {
+            buf[6..8].copy_from_slice(&bad_flags.to_le_bytes());
+            assert!(matches!(
+                ValidatedLayout::parse(&buf),
+                Err(FrseError::InvalidHeader)
+            ));
         }
-        let bad_s8 = BlockHeader::new(
-            AnchorMode::Stride8Prefix,
-            ResidualMode::Raw,
-            FLAG_ANCHOR_FRONT_CODED,
-            10,
-            10,
-        );
-        let s8_wire = WireBlockBuilder::build_vec(80, bad_s8, |_| Ok(())).expect("finish");
-        assert!(matches!(
-            ValidatedLayout::parse(&s8_wire),
-            Err(FrseError::InvalidHeader)
-        ));
-
-        let bad_wd = BlockHeader::new(AnchorMode::WholeDictionary, ResidualMode::Raw, 0, 10, 10);
-        let wd_wire = WireBlockBuilder::build_vec(80, bad_wd, |_| Ok(())).expect("finish");
-        assert!(matches!(
-            ValidatedLayout::parse(&wd_wire),
-            Err(FrseError::InvalidHeader)
-        ));
-
-        let bad_exc = BlockHeader::new(
-            AnchorMode::Direct,
-            ResidualMode::Symbol,
-            FLAG_HAS_EXCEPTIONS,
-            10,
-            10,
-        );
-        let exc_wire = WireBlockBuilder::build_vec(80, bad_exc, |_| Ok(())).expect("finish");
-        assert!(matches!(
-            ValidatedLayout::parse(&exc_wire),
-            Err(FrseError::InvalidHeader)
-        ));
     }
 
     #[test]
-    fn rejects_overlapping_and_misplaced_directory_sections() {
-        let mut dir = [SectionSpan::EMPTY; SECTION_SLOTS];
-        dir[SLOT_ANCHOR_TABLE] = SectionSpan { offset: 80, len: 8 };
-        dir[SLOT_AUX_IDS] = SectionSpan { offset: 84, len: 8 };
-        let hdr = BlockHeader::new(AnchorMode::WholeDictionary, ResidualMode::Empty, 0, 10, 10);
-        let mut wire = vec![0u8; 92];
-        let mut header_bytes = [0u8; HEADER_AND_DIR_BYTES];
+    fn rejects_illegal_header_flag_combinations() {
+        let illegal = [
+            BlockHeader::new(AnchorMode::Delta16, ResidualMode::Empty, 0, 10, 0),
+            BlockHeader::new(AnchorMode::WholeDictionary, ResidualMode::Raw, 0, 10, 10),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Symbol,
+                FLAG_HAS_EXCEPTIONS,
+                10,
+                10,
+            ),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Symbol,
+                FLAG_RADIX_MULTI_PREFIX,
+                10,
+                10,
+            ),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Raw,
+                FLAG_CONST_PREFIX_ALLOWS_EMPTY,
+                10,
+                10,
+            ),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Empty,
+                FLAG_HAS_CONST_PREFIX,
+                10,
+                0,
+            ),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Nibble16,
+                FLAG_HAS_CONST_PREFIX | FLAG_RADIX_MULTI_PREFIX,
+                10,
+                100,
+            ),
+            BlockHeader::new(
+                AnchorMode::Delta16,
+                ResidualMode::Nibble16,
+                FLAG_RADIX_MULTI_PREFIX,
+                10,
+                100,
+            ),
+        ];
+        for bad in illegal {
+            let w = WireBlockBuilder::build_vec(32, bad, |_| Ok(())).expect("finish");
+            assert!(matches!(
+                ValidatedLayout::parse(&w),
+                Err(FrseError::InvalidHeader)
+            ));
+        }
+    }
 
-        hdr.write_header_and_dir(&dir, &mut header_bytes);
-        wire[..80].copy_from_slice(&header_bytes);
+    #[test]
+    fn rejects_zero_len_sections_trailing_bytes_and_nested_whole_dict() {
+        // Present section with length 0 must be rejected.
+        let mut zero_len = vec![0u8; 20];
+        zero_len[0..4].copy_from_slice(&WIRE_MAGIC);
+        zero_len[4] = WIRE_VERSION;
+        zero_len[5] = 1u8 << SLOT_ROW_LENS;
+        zero_len[8..12].copy_from_slice(&1u32.to_le_bytes());
         assert!(matches!(
-            ValidatedLayout::parse(&wire),
+            ValidatedLayout::parse(&zero_len),
             Err(FrseError::CorruptBlock {
-                detail: "overlapping section spans in directory"
+                detail: "present section slot must have non-zero length"
             })
         ));
 
-        dir[SLOT_ANCHOR_TABLE] = SectionSpan { offset: 79, len: 4 };
-        dir[SLOT_AUX_IDS] = SectionSpan { offset: 84, len: 4 };
-        hdr.write_header_and_dir(&dir, &mut header_bytes);
-        wire[..80].copy_from_slice(&header_bytes);
+        // Trailing bytes past contiguous section payloads must be rejected.
+        let empty_hdr = BlockHeader::new(
+            AnchorMode::Direct,
+            ResidualMode::Empty,
+            FLAG_ALL_ASCII,
+            0,
+            0,
+        );
+        let mut with_trailing =
+            WireBlockBuilder::build_vec(16, empty_hdr, |_| Ok(())).expect("finish");
+        with_trailing.push(0xAA);
         assert!(matches!(
-            ValidatedLayout::parse(&wire),
-            Err(FrseError::CorruptBlock {
-                detail: "section offset overlaps header or directory"
-            })
+            ValidatedLayout::parse(&with_trailing),
+            Err(FrseError::TrailingBytes { remaining: 1 })
         ));
 
-        dir[SLOT_ANCHOR_TABLE] = SectionSpan { offset: 80, len: 4 };
-        dir[SLOT_AUX_IDS] = SectionSpan { offset: 84, len: 4 };
-        dir[SLOT_RESIDUALS] = SectionSpan { offset: 88, len: 0 };
-        hdr.write_header_and_dir(&dir, &mut header_bytes);
-        wire[..80].copy_from_slice(&header_bytes);
+        // Nested WholeDictionary inside SLOT_DICT_PAGE must be rejected (recursion depth <= 1).
+        let inner_dict = build_minimal_dict_page(1, b"x");
+        let mid_wd_hdr = BlockHeader::new(
+            AnchorMode::WholeDictionary,
+            ResidualMode::Empty,
+            FLAG_ALL_ASCII,
+            1,
+            1,
+        );
+        let mid_wd = WireBlockBuilder::build_vec(64, mid_wd_hdr, |b| {
+            b.push_section(SLOT_DICT_PAGE, &inner_dict)?;
+            b.push_section(SLOT_DICT_IDS, b"id")
+        })
+        .expect("mid wd");
+        let outer_wd = WireBlockBuilder::build_vec(128, mid_wd_hdr, |b| {
+            b.push_section(SLOT_DICT_PAGE, &mid_wd)?;
+            b.push_section(SLOT_DICT_IDS, b"id")
+        })
+        .expect("outer wd");
         assert!(matches!(
-            ValidatedLayout::parse(&wire),
+            ValidatedLayout::parse(&outer_wd),
             Err(FrseError::CorruptBlock {
-                detail: "absent section slot must have zero offset"
-            })
-        ));
-
-        dir[SLOT_RESIDUALS] = SectionSpan { offset: 88, len: 4 };
-        hdr.write_header_and_dir(&dir, &mut header_bytes);
-        wire[..80].copy_from_slice(&header_bytes);
-        assert!(matches!(
-            ValidatedLayout::parse(&wire),
-            Err(FrseError::CorruptBlock {
-                detail: "WholeDictionary cannot contain residuals section"
+                detail: "WholeDictionary dict_page cannot be nested WholeDictionary"
             })
         ));
     }
 
     #[test]
     fn rejects_empty_or_all_null_whole_dictionary() {
-        let mut dir = [SectionSpan::EMPTY; SECTION_SLOTS];
-        dir[SLOT_ANCHOR_TABLE] = SectionSpan { offset: 80, len: 8 };
-        dir[SLOT_AUX_IDS] = SectionSpan { offset: 88, len: 4 };
-        let mut wire = vec![0u8; 92];
-        let mut header_bytes = [0u8; HEADER_AND_DIR_BYTES];
-
-        // Empty WholeDictionary (num_rows == 0).
+        let dict_page = build_minimal_dict_page(1, b"a");
         let empty_hdr = BlockHeader::new(
             AnchorMode::WholeDictionary,
             ResidualMode::Empty,
@@ -1428,8 +1732,11 @@ mod tests {
             0,
             0,
         );
-        empty_hdr.write_header_and_dir(&dir, &mut header_bytes);
-        wire[..80].copy_from_slice(&header_bytes);
+        let wire = WireBlockBuilder::build_vec(64, empty_hdr, |b| {
+            b.push_section(SLOT_DICT_PAGE, &dict_page)?;
+            b.push_section(SLOT_DICT_IDS, b"id")
+        })
+        .expect("finish");
         assert!(matches!(
             ValidatedLayout::parse(&wire),
             Err(FrseError::CorruptBlock {
@@ -1437,7 +1744,6 @@ mod tests {
             })
         ));
 
-        // All-NULL WholeDictionary (num_rows > 0, FLAG_HAS_NULLS | FLAG_ALL_NULL).
         let all_null_hdr = BlockHeader::new(
             AnchorMode::WholeDictionary,
             ResidualMode::Empty,
@@ -1445,10 +1751,13 @@ mod tests {
             10,
             0,
         );
-        all_null_hdr.write_header_and_dir(&dir, &mut header_bytes);
-        wire[..80].copy_from_slice(&header_bytes);
+        let all_null_wire = WireBlockBuilder::build_vec(64, all_null_hdr, |b| {
+            b.push_section(SLOT_DICT_PAGE, &dict_page)?;
+            b.push_section(SLOT_DICT_IDS, b"id")
+        })
+        .expect("finish");
         assert!(matches!(
-            ValidatedLayout::parse(&wire),
+            ValidatedLayout::parse(&all_null_wire),
             Err(FrseError::CorruptBlock {
                 detail: "WholeDictionary cannot be empty or all-null"
             })
@@ -1456,65 +1765,11 @@ mod tests {
     }
 
     #[test]
-    fn anchor_compression_flags_and_shared_symbol_table_accounting() {
-        // WholeDictionary + FLAG_ANCHOR_SYMBOL requires SLOT_SYMBOL_TABLE.
-        let hdr = BlockHeader::new(
-            AnchorMode::WholeDictionary,
-            ResidualMode::Empty,
-            FLAG_ANCHOR_FRONT_CODED | FLAG_ANCHOR_SYMBOL | FLAG_ALL_ASCII,
-            16,
-            128,
-        );
-        let wire = WireBlockBuilder::build_vec(128, hdr, |builder| {
-            builder.push_section(SLOT_SYMBOL_TABLE, b"symtab")?;
-            builder.push_section(SLOT_ANCHOR_TABLE, b"anchors")?;
-            builder.push_section(SLOT_AUX_IDS, b"ids")
-        })
-        .expect("finish");
-        let layout = ValidatedLayout::parse(&wire).expect("parse");
-        assert_eq!(
-            layout.header().anchor_encoding(),
-            AnchorEncoding::FrontCodedSymbol16
-        );
-        assert_eq!(layout.total_section_bytes(), 6 + 7 + 3);
-
-        // Missing SLOT_SYMBOL_TABLE when FLAG_ANCHOR_SYMBOL is set must fail.
-        let bad_wire = WireBlockBuilder::build_vec(128, hdr, |bad_builder| {
-            bad_builder.push_section(SLOT_ANCHOR_TABLE, b"anchors")?;
-            bad_builder.push_section(SLOT_AUX_IDS, b"ids")
-        })
-        .expect("finish");
-        assert!(matches!(
-            ValidatedLayout::parse(&bad_wire),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-
-        // Stride8Prefix + FLAG_ANCHOR_SYMBOL + ResidualMode::Symbol shares SLOT_SYMBOL_TABLE
-        // without double-counting in total_section_bytes().
-        let s8_hdr = BlockHeader::new(
-            AnchorMode::Stride8Prefix,
-            ResidualMode::Symbol,
-            FLAG_ANCHOR_SYMBOL | FLAG_ALL_ASCII,
-            32,
-            256,
-        );
-        let s8_wire = WireBlockBuilder::build_vec(128, s8_hdr, |s8_builder| {
-            s8_builder.push_section(SLOT_SYMBOL_TABLE, b"sharedsym")?;
-            s8_builder.push_section(SLOT_ANCHOR_TABLE, b"s8anc")?;
-            s8_builder.push_section(SLOT_ROW_LENS, b"rlens")?;
-            s8_builder.push_section(SLOT_AUX_IDS, b"plens")?;
-            s8_builder.push_section(SLOT_RESIDUALS, b"res")
-        })
-        .expect("finish");
-        let s8_layout = ValidatedLayout::parse(&s8_wire).expect("parse");
-        assert_eq!(s8_layout.total_section_bytes(), 9 + 5 + 5 + 5 + 3);
-    }
-
-    #[test]
-    fn builder_direct_sections_and_checkpoint_rollback() {
+    fn builder_appending_and_checkpoint_rollback() {
         let mut out = Vec::with_capacity(256);
         let initial_cap = out.capacity();
-        let mut builder = WireBlockBuilder::new_in(&mut out, 128);
+        // Deliberately under-reserve expected_slots = 1 to exercise expansion as well as compaction.
+        let mut builder = WireBlockBuilder::new_in(&mut out, 128, 1);
 
         let lens_start = builder.begin_section(SLOT_ROW_LENS);
         builder.buf_mut().extend_from_slice(b"rowlens");
@@ -1522,55 +1777,83 @@ mod tests {
             .finish_section(SLOT_ROW_LENS, lens_start)
             .expect("row_lens");
 
-        // Empty direct section records (0, 0) cleanly.
         let empty_start = builder.begin_section(SLOT_EXCEPTIONS);
         builder
             .finish_section(SLOT_EXCEPTIONS, empty_start)
             .expect("empty exceptions");
         assert!(builder.dir[SLOT_EXCEPTIONS].is_empty());
 
-        // Write speculative Symbol sections, then roll back via checkpoint.
         let cp = builder.checkpoint();
-        let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
-        builder.buf_mut().extend_from_slice(b"speculative_symtab");
         builder
-            .finish_section(SLOT_SYMBOL_TABLE, sym_start)
+            .push_section(SLOT_SYMBOL_TABLE, b"speculative_symtab")
             .expect("symtab");
-        let res_start = builder.begin_section(SLOT_RESIDUALS);
         builder
-            .buf_mut()
-            .extend_from_slice(b"speculative_symbol_payload");
-        builder
-            .finish_section(SLOT_RESIDUALS, res_start)
+            .push_section(SLOT_RESIDUALS, b"speculative_symbol_payload")
             .expect("sym residuals");
-
         builder.rollback(cp);
         assert!(builder.dir[SLOT_SYMBOL_TABLE].is_empty());
         assert!(builder.dir[SLOT_RESIDUALS].is_empty());
-        assert_eq!(builder.buf_mut().len(), HEADER_AND_DIR_BYTES + 7);
+        assert_eq!(builder.order_len, 1);
         assert!(builder.buf_mut().capacity() >= initial_cap);
 
-        // Emit winning Raw payload directly into SLOT_RESIDUALS.
-        let raw_start = builder.begin_section(SLOT_RESIDUALS);
-        builder.buf_mut().extend_from_slice(b"rawbytes");
         builder
-            .finish_section(SLOT_RESIDUALS, raw_start)
+            .push_section(SLOT_RESIDUALS, b"rawbytes")
             .expect("raw residuals");
-
         let hdr = BlockHeader::new(AnchorMode::Direct, ResidualMode::Raw, FLAG_ALL_ASCII, 2, 8);
         builder.finish(hdr).expect("finish");
 
+        // 16 + 4*2 = 24 B header+dir + 7 + 8 = 39 B total.
+        assert_eq!(out.len(), 24 + 7 + 8);
         let layout = ValidatedLayout::parse(&out).expect("parse");
         match layout {
-            ValidatedLayout::Framed {
+            ValidatedLayout::Framed(FramedLayout {
                 row_lens,
                 residuals: ResidualLayout::Raw { payload },
                 ..
-            } => {
+            }) => {
                 assert_eq!(row_lens.slice(&out), b"rowlens");
                 assert_eq!(payload.slice(&out), b"rawbytes");
             }
             _ => panic!("expected Direct + Raw framed layout"),
         }
+    }
+
+    #[test]
+    fn builder_new_appending_nests_dict_page_in_whole_dictionary() {
+        let mut outer = Vec::new();
+        let mut outer_b = WireBlockBuilder::new_in(&mut outer, 128, 2);
+        let dict_start = outer_b.begin_section(SLOT_DICT_PAGE);
+        {
+            let mut inner_b = WireBlockBuilder::new_appending(outer_b.buf_mut(), 32, 2);
+            inner_b.push_section(SLOT_ROW_LENS, b"rl").expect("rl");
+            inner_b
+                .push_section(SLOT_RESIDUALS, b"hello")
+                .expect("hello");
+            inner_b
+                .finish(BlockHeader::new(
+                    AnchorMode::Direct,
+                    ResidualMode::Raw,
+                    FLAG_ALL_ASCII | FLAG_SORTED_UNIQUE,
+                    1,
+                    5,
+                ))
+                .expect("finish inner");
+        }
+        outer_b
+            .finish_section(SLOT_DICT_PAGE, dict_start)
+            .expect("finish dict_page");
+        outer_b.push_section(SLOT_DICT_IDS, b"ids").expect("ids");
+        outer_b
+            .finish(BlockHeader::new(
+                AnchorMode::WholeDictionary,
+                ResidualMode::Empty,
+                FLAG_ALL_ASCII,
+                4,
+                20,
+            ))
+            .expect("finish outer");
+
+        let parsed = ValidatedLayout::parse(&outer).expect("parse nested");
+        assert!(matches!(parsed, ValidatedLayout::WholeDictionary { .. }));
     }
 }

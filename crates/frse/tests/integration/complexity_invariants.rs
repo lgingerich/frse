@@ -202,45 +202,50 @@ fn adversarial_long_shared_prefixes_and_3byte_symbol_collisions_roundtrip() {
     }
 }
 
-/// `FrsePage::open_untrusted` must reject forged `WholeDictionary` `anchor_count = u32::MAX`
-/// payloads in `O(1)` without allocating, even under `DecodeOptions::default()`.
+/// `FrsePage::open` must reject a forged `WholeDictionary` embedded `DICT_PAGE` claiming
+/// `num_rows = u32::MAX` in `O(1)` without allocating, even under `DecodeOptions::default()`.
 #[test]
 fn whole_dictionary_forged_anchor_count_bomb_rejected_by_page() {
-    // Minimal 80-byte FRSE v1 directory-indexed header: WholeDictionary + Empty, row_count = 1,
-    // total_raw_bytes = 0, SLOT_ANCHOR_TABLE pointing at a 12-byte section claiming count = u32::MAX.
-    let mut wire = vec![0u8; 80];
+    // Minimal embedded Framed DICT_PAGE claiming num_rows = u32::MAX, SORTED_UNIQUE (bit 11).
+    let mut dict_page = vec![0u8; 20];
+    dict_page[0..4].copy_from_slice(b"FRSE");
+    dict_page[4] = 1; // version
+    dict_page[5] = 1 << 4; // SLOT_ROW_LENS only
+    dict_page[6..8].copy_from_slice(&(1u16 << 11).to_le_bytes()); // Direct + Empty + SORTED_UNIQUE
+    dict_page[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // forged dict_count = u32::MAX
+    dict_page[12..16].copy_from_slice(&0u32.to_le_bytes()); // total_raw_bytes = 0
+    dict_page[16..20].copy_from_slice(&4u32.to_le_bytes()); // 4-byte bogus row_lens
+    dict_page.extend_from_slice(&[0u8; 4]);
+
+    let ids_dummy = [0u8; 12];
+    // Outer WholeDictionary page: section_mask = (1<<1) | (1<<2) = 0x06, header+dir = 16 + 8 = 24B.
+    let mut wire = vec![0u8; 24];
     wire[0..4].copy_from_slice(b"FRSE");
     wire[4] = 1; // version
-    wire[5] = 0; // reserved
-    wire[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags: WholeDictionary + Empty
+    wire[5] = (1 << 1) | (1 << 2); // SLOT_DICT_PAGE | SLOT_DICT_IDS
+    wire[6..8].copy_from_slice(&1u16.to_le_bytes()); // FLAG_IS_WHOLE_DICT
     wire[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_rows = 1
     wire[12..16].copy_from_slice(&0u32.to_le_bytes()); // total_raw_bytes = 0
-
-    // SLOT_ANCHOR_TABLE (slot 3 -> bytes 16 + 3*8 = 40..48): offset = 80, len = 12.
-    wire[40..44].copy_from_slice(&80u32.to_le_bytes());
-    wire[44..48].copy_from_slice(&12u32.to_le_bytes());
-    // SLOT_AUX_IDS (slot 5 -> bytes 16 + 5*8 = 56..64): offset = 92, len = 12 (minimal 1-group header).
-    wire[56..60].copy_from_slice(&92u32.to_le_bytes());
-    wire[60..64].copy_from_slice(&12u32.to_le_bytes());
-
-    // Anchor section: count = u32::MAX, off_len = 4, 4 dummy bytes.
-    wire.extend_from_slice(&u32::MAX.to_le_bytes());
-    wire.extend_from_slice(&4u32.to_le_bytes());
-    wire.extend_from_slice(&0u32.to_le_bytes());
-    // Minimal MiniBlockIds wire section: 4B header + 4B kind + 4B offset.
-    wire.extend_from_slice(&[0u8; 12]);
+    wire[16..20].copy_from_slice(&(u32::try_from(dict_page.len()).unwrap()).to_le_bytes());
+    wire[20..24].copy_from_slice(&(u32::try_from(ids_dummy.len()).unwrap()).to_le_bytes());
+    wire.extend_from_slice(&dict_page);
+    wire.extend_from_slice(&ids_dummy);
 
     let tight = DecodeOptions::new()
         .with_rows_max(1)
         .with_decoded_bytes_max(1_024);
     assert!(matches!(
         FrsePage::open(&wire, &tight),
-        Err(FrseError::CorruptBlock { .. } | FrseError::Truncated { .. })
+        Err(FrseError::LimitExceeded { .. }
+            | FrseError::CorruptBlock { .. }
+            | FrseError::Truncated { .. })
     ));
 
     let default_opts = DecodeOptions::default();
     assert!(matches!(
         FrsePage::open(&wire, &default_opts),
-        Err(FrseError::CorruptBlock { .. } | FrseError::Truncated { .. })
+        Err(FrseError::LimitExceeded { .. }
+            | FrseError::CorruptBlock { .. }
+            | FrseError::Truncated { .. })
     ));
 }

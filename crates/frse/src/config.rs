@@ -28,21 +28,19 @@ pub(crate) const DECODE_BUFFER_PADDING: u32 = 64;
 
 /// Compression-speed vs. ratio preset for [`CodecConfig`].
 ///
-/// Centralizes symbol dictionary capacity, BPE training depth, anchor compaction, and
+/// Centralizes symbol dictionary capacity, BPE training depth, dictionary compaction, and
 /// decode-speed Pareto margins:
-/// - [`Self::Fast`]: U8-only (`256` symbols), 5 BPE rounds, skips `FrontCodedSymbol16`, 5%
-///   indirection margin.
+/// - [`Self::Fast`]: U8-only (`256` symbols), 5 BPE rounds, 5% indirection margin.
 /// - [`Self::Balanced`] *(default)*: U8+U12 (`4096` symbols), 10 BPE rounds, 3% indirection/U12
-///   margin, 10% `FrontCodedSymbol16` margin.
+///   margin.
 /// - [`Self::Best`]: U8+U12 (`4096` symbols), 12 BPE rounds, 0% Pareto margins (minimum wire
 ///   bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompressionLevel {
-    /// Fastest encode/decode preset: U8-only (`256` symbols), 5 BPE rounds, skips
-    /// `FrontCodedSymbol16`, 5% indirection margin.
+    /// Fastest encode/decode preset: U8-only (`256` symbols), 5 BPE rounds, 5% indirection margin.
     Fast,
     /// Default balanced preset: U8+U12 (`4096` symbols), 10 BPE rounds, 3% indirection/U12
-    /// margin, 10% `FrontCodedSymbol16` margin.
+    /// margin.
     #[default]
     Balanced,
     /// Maximum compression preset: U8+U12 (`4096` symbols), 12 BPE rounds, 0% Pareto margins.
@@ -194,8 +192,7 @@ impl CodecConfig {
 
     /// Enable or disable Stage 1 `WholeDictionary` anchor framing (default `true`).
     ///
-    /// When disabled, blocks are encoded using framed modes (`Direct`, `PrefixDictionary`, or
-    /// `Stride8Prefix`) only.
+    /// When disabled, blocks are encoded using framed modes (`Direct` or `Delta16`) only.
     #[inline]
     #[must_use]
     pub const fn with_whole_dictionary(mut self, whole_dictionary: bool) -> Self {
@@ -266,23 +263,6 @@ impl CodecConfig {
         self.store_validity
     }
 
-    /// Whether `FrontCodedSymbol16` anchor compaction is enabled under the configured
-    /// [`CompressionLevel`].
-    #[inline]
-    pub(crate) const fn allow_front_coded_symbol16(&self) -> bool {
-        !matches!(self.compression_level, CompressionLevel::Fast)
-    }
-
-    /// Required wire-byte savings percentage for `FrontCodedSymbol16` to beat `SymbolFlat`.
-    #[inline]
-    pub(crate) const fn front_coded_symbol16_margin_percent(&self) -> usize {
-        match self.compression_level {
-            CompressionLevel::Fast => 100,
-            CompressionLevel::Balanced => 10,
-            CompressionLevel::Best => 0,
-        }
-    }
-
     /// Required wire-byte savings percentage for prefixed/indirect modes over `Direct`.
     #[inline]
     pub(crate) const fn indirection_margin_percent(&self) -> usize {
@@ -303,22 +283,12 @@ impl CodecConfig {
         }
     }
 
-    /// Required wire-byte savings percentage for anchor compaction (`FrontCoded16` or `SymbolFlat`
-    /// over `Flat`) to justify anchor decode indirection.
+    /// Required wire-byte savings percentage for compressing a `WholeDictionary`'s embedded
+    /// dictionary page over zero-copy `Direct + Raw` to justify dictionary decode indirection.
     #[inline]
     pub(crate) const fn anchor_compact_margin_percent(&self) -> usize {
         match self.compression_level {
             CompressionLevel::Fast | CompressionLevel::Balanced => 12,
-            CompressionLevel::Best => 0,
-        }
-    }
-
-    /// Required wire-byte savings percentage for symbol-encoded anchors (`SymbolFlat` /
-    /// `FrontCodedSymbol16`) to beat a qualifying `FrontCoded16` anchor table.
-    #[inline]
-    pub(crate) const fn anchor_symbol_over_fc_margin_percent(&self) -> usize {
-        match self.compression_level {
-            CompressionLevel::Fast | CompressionLevel::Balanced => 8,
             CompressionLevel::Best => 0,
         }
     }
@@ -333,8 +303,7 @@ impl CodecConfig {
         self.with_whole_dictionary(enabled)
     }
 
-    /// Enable or disable Stage 1 prefix framing (`Stride8Prefix` and `PrefixDictionary`,
-    /// benchmark ablation only).
+    /// Enable or disable Stage 1 prefix framing (`Delta16`, benchmark ablation only).
     #[cfg(feature = "ablation")]
     #[doc(hidden)]
     #[inline]
@@ -419,6 +388,12 @@ pub(crate) const WHOLE_DICTIONARY_FALLBACK_ROWS_MIN: usize = 512;
 /// Parquet-style dictionary byte ceiling (`16 MiB`) enforced during `WholeDictionary` encoding.
 pub(crate) const WHOLE_DICTIONARY_ANCHOR_BYTES_MAX: usize = 16 * 1024 * 1024;
 
+/// Maximum estimated distinct entries admitted by Stage-1 `WholeDictionary` planning (`1 << 20`,
+/// derived as `WHOLE_DICTIONARY_ANCHOR_BYTES_MAX / 16` = 1M 16-byte strings / 20-bit IDs).
+pub(crate) const WHOLE_DICTIONARY_MAX_DISTINCT: usize = WHOLE_DICTIONARY_ANCHOR_BYTES_MAX / 16;
+
+const _: () = assert!(WHOLE_DICTIONARY_MAX_DISTINCT == (1usize << 20));
+
 /// Minimum byte slack tolerated before shrinking oversized `Vec` capacities retained in
 /// finished [`FrseBuf`](crate::FrseBuf) / encoder buffers.
 pub(crate) const VEC_SHRINK_SLACK_BYTES: usize = 256;
@@ -501,29 +476,26 @@ mod tests {
     #[test]
     fn compression_level_presets_match_spec() {
         let cases = [
-            (CompressionLevel::Fast, 256u16, 2u8, false, 100, 5, 5, 12, 8),
-            (CompressionLevel::Balanced, 4096, 4, true, 10, 3, 3, 12, 8),
-            (CompressionLevel::Best, 4096, 5, true, 0, 0, 0, 0, 0),
+            (CompressionLevel::Fast, 256u16, 2u8, 5, 5, 12),
+            (CompressionLevel::Balanced, 4096, 4, 3, 3, 12),
+            (CompressionLevel::Best, 4096, 5, 0, 0, 0),
         ];
         assert_eq!(
             CodecConfig::default().compression_level(),
             CompressionLevel::Balanced
         );
-        for (level, syms, rounds, fc, fc_pct, ind, u12, anc_cmp, anc_fc) in cases {
+        for (level, syms, rounds, ind, u12, anc_cmp) in cases {
             let cfg = CodecConfig::default().with_compression_level(level);
             assert_eq!(
                 (
                     cfg.compression_level(),
                     cfg.symbols_max(),
                     cfg.train_rounds(),
-                    cfg.allow_front_coded_symbol16(),
-                    cfg.front_coded_symbol16_margin_percent(),
                     cfg.indirection_margin_percent(),
                     cfg.u12_margin_percent(),
                     cfg.anchor_compact_margin_percent(),
-                    cfg.anchor_symbol_over_fc_margin_percent(),
                 ),
-                (level, syms, rounds, fc, fc_pct, ind, u12, anc_cmp, anc_fc)
+                (level, syms, rounds, ind, u12, anc_cmp)
             );
         }
     }
@@ -586,7 +558,7 @@ mod ablation_tests {
             AnchorMode::WholeDictionary
         );
 
-        // Shared-prefix URLs normally choose Stride8Prefix or PrefixDictionary.
+        // Shared-prefix URLs normally choose Delta16.
         let urls: Vec<Vec<u8>> = (0..128)
             .map(|i| {
                 format!("https://shop.example.com/api/v2/orders/item-{i:04}-payload").into_bytes()

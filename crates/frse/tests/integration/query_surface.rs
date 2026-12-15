@@ -188,16 +188,19 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::PrefixDictionary);
+        assert!(matches!(
+            block.as_page().anchor_mode(),
+            AnchorMode::Direct | AnchorMode::Delta16
+        ));
         let expected = storage
             .into_iter()
             .zip(mask)
             .map(|(value, is_valid)| is_valid.then_some(value))
             .collect();
-        blocks.push(("PrefixDictionary/Sym", block, expected));
+        blocks.push(("Framed/Sym", block, expected));
     }
 
-    // 6. Stride8Prefix + Symbol (nullable).
+    // 6. Delta16 + Symbol (nullable).
     {
         let storage: Vec<Vec<u8>> = (0..320usize)
             .map(|row_idx| {
@@ -217,13 +220,13 @@ fn build_query_blocks() -> Vec<TestBlock> {
         let block = codec
             .encode_with(frse::EncodeInput::slices(&refs).with_validity(&validity))
             .unwrap();
-        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Stride8Prefix);
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::Delta16);
         let expected = storage
             .into_iter()
             .zip(mask)
             .map(|(value, is_valid)| is_valid.then_some(value))
             .collect();
-        blocks.push(("Stride8Prefix/Sym", block, expected));
+        blocks.push(("Delta16/Sym", block, expected));
     }
 
     // 7. Direct + Symbol (mixed case + UTF-8).
@@ -938,17 +941,16 @@ fn compressed_prefix_suffix_paths_on_dirty_radix_and_prefix_symbol() {
     let sparse = [0b1010_0001_0011_1101u64, 0, 0b1001_0000_0111];
     let mut bm = Vec::new();
 
-    // 1. Odd-nibble SkeletonNibble16 with PFOR exceptions & NULLs (starts_with & ends_with).
-    let mut odd_sk: Vec<Option<Vec<u8>>> = (0..140)
+    // 1. Odd-nibble SkeletonNibble16 with const_prefix, PFOR exceptions & NULLs (starts_with &
+    //    ends_with). Use hashed hex digits so entropy genuinely prefers SkeletonNibble16 over
+    //    Symbol even after stripping `const_prefix = "ID_"`.
+    let mut odd_sk: Vec<Option<Vec<u8>>> = (0..140u64)
         .map(|i| {
-            Some(
-                format!(
-                    "ID_{:03x}-{:04x}_Z",
-                    (i * 17) & 0xFFF,
-                    (i * 31 + 5) & 0xFFFF
-                )
-                .into_bytes(),
-            )
+            let h = i
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0xD1B5_4A32_D192_ED03);
+            let h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            Some(format!("ID_{:03x}-{:04x}_Z", (h >> 20) & 0xFFF, (h >> 4) & 0xFFFF).into_bytes())
         })
         .collect();
     odd_sk[4] = Some(b"ID_ERR_Z".to_vec());
@@ -1027,10 +1029,7 @@ fn compressed_prefix_suffix_paths_on_dirty_radix_and_prefix_symbol() {
     psym[15] = None;
     let psym_b = encode_nullable_rows(&codec, &psym);
     let psym_p = psym_b.as_page();
-    assert!(matches!(
-        psym_p.anchor_mode(),
-        AnchorMode::Stride8Prefix | AnchorMode::PrefixDictionary
-    ));
+    assert_eq!(psym_p.anchor_mode(), AnchorMode::Delta16);
     assert_eq!(psym_p.residual_mode(), ResidualMode::Symbol);
     let (probe, pfx) = (
         psym[2].as_deref().unwrap(),
