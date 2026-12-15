@@ -426,7 +426,7 @@ pub(crate) const fn sparse_group_wire_len(exception_count: usize, width: usize) 
 /// Inline wire bytes for one intra-group `Rle` group inside `packed_data`:
 /// `[num_runs: u8][run_lens_minus_1: u8 * num_runs][packed_run_ids]`.
 #[inline]
-pub(crate) const fn rle_group_wire_len(num_runs: usize, width: usize) -> usize {
+const fn rle_group_wire_len(num_runs: usize, width: usize) -> usize {
     1 + num_runs + packed_group_bytes(num_runs, width)
 }
 

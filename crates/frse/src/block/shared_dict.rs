@@ -135,7 +135,7 @@ impl FrseSharedDict {
     }
 
     /// Train directly from a validated [`RowSource`] reusing `scratch`.
-    pub(crate) fn train_from_source<'a, R: RowSource<'a>>(
+    pub(in crate::block) fn train_from_source<'a, R: RowSource<'a>>(
         rows: &R,
         config: &CodecConfig,
         scratch: &mut EncodeScratch,
@@ -202,20 +202,20 @@ impl FrseSharedDict {
 
     /// Borrow the pre-parsed [`SymbolTable`] directly (zero TLS lookup, zero wire parsing).
     #[inline(always)]
-    pub(crate) fn symbol_table(&self) -> &SymbolTable {
+    pub(in crate::block) fn symbol_table(&self) -> &SymbolTable {
         self.encoder.table()
     }
 
     /// Borrow the pre-built [`PreparedSymbolEncoder`] for zero-training page encoding.
     #[inline(always)]
-    pub(crate) fn prepared_encoder(&self) -> &PreparedSymbolEncoder {
+    pub(in crate::block) fn prepared_encoder(&self) -> &PreparedSymbolEncoder {
         &self.encoder
     }
 
     /// Returns `true` iff this dictionary contains at least one token-0 `LongPrefix` starting with
     /// `prefix` (so stripping `prefix` as a page `const_prefix` would break `LongPrefix` matches).
     #[inline]
-    pub(crate) fn has_long_prefix_starting_with(&self, prefix: &[u8]) -> bool {
+    pub(in crate::block) fn has_long_prefix_starting_with(&self, prefix: &[u8]) -> bool {
         let table = self.symbol_table();
         if prefix.is_empty() || !table.has_long_prefixes() {
             return false;

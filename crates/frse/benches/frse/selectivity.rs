@@ -50,12 +50,6 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// SIMD two-byte substring scan for fair `Dec+Scan` baselines.
-#[inline]
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    simd_contains(haystack, needle)
-}
-
 /// Pick a lexicographic upper bound `bound` such that `row < bound` matches approximately
 /// `target_bps / 100.0`% of `rows`.
 fn percentile_lt_bound(rows: &[&[u8]], target_bps: u64) -> Vec<u8> {
@@ -390,7 +384,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
                     mat_offsets.push(0);
                     for pair in dec_offsets.windows(2) {
                         let row = &dec_buf[pair[0] as usize..pair[1] as usize];
-                        if contains_bytes(row, needle) {
+                        if simd_contains(row, needle) {
                             mat_buf.extend_from_slice(row);
                             mat_offsets
                                 .push(u32::try_from(mat_buf.len()).expect("bench block fits u32"));
@@ -411,7 +405,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
                     mat_offsets.push(0);
                     for pair in dec_offsets.windows(2) {
                         let row = &dec_buf[pair[0] as usize..pair[1] as usize];
-                        if contains_bytes(row, needle) {
+                        if simd_contains(row, needle) {
                             mat_buf.extend_from_slice(row);
                             mat_offsets
                                 .push(u32::try_from(mat_buf.len()).expect("bench block fits u32"));

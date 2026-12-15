@@ -14,10 +14,7 @@ use super::inspect::{
     AnchorSample, collect_anchor_sample, extrapolate_whole_dictionary_cardinality, scale_bytes,
 };
 use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_sample_with_kept};
-use super::residual::{
-    ROW_LZ_DICT_MAX_BUDGET, ROW_LZ_LONG_ROW_TRIGGER, ROW_LZ_MIN_AVG_LEN, ROW_LZ_MIN_TOTAL_BYTES,
-    ROW_LZ_OVER_SYMBOL_MAX_PCT,
-};
+use super::residual::{ROW_LZ_DICT_MAX_BUDGET, ROW_LZ_OVER_SYMBOL_MAX_PCT, row_lz_admits_rows};
 use super::select::{
     BlockPlan, FramedPlan, RadixCountScale, WholeDictionaryCandidate, estimate_best_radix_count,
     plan_block, plan_block_scaled,
@@ -438,36 +435,6 @@ fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
     ))
 }
 
-fn probe_row_lz_admits<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
-    residual_rows: &R,
-    orig_direct: Option<(&O, usize)>,
-    target_bytes: usize,
-    ctx: &FramedEvalCtx<'_>,
-) -> bool {
-    let valid_rows = if ctx.target.rows() == ctx.sample.row_count() {
-        ctx.sample.valid_count().max(1)
-    } else {
-        ctx.target.rows().max(1)
-    };
-    if target_bytes / valid_rows >= ROW_LZ_MIN_AVG_LEN {
-        return true;
-    }
-    if let Some((orig, cp_len)) = orig_direct {
-        let step = (orig.len() / 16).max(1);
-        (0..orig.len()).step_by(step).take(16).any(|idx| {
-            orig.row_opt(idx)
-                .is_some_and(|row| row.len().saturating_sub(cp_len) >= ROW_LZ_LONG_ROW_TRIGGER)
-        })
-    } else {
-        let step = (residual_rows.len() / 16).max(1);
-        (0..residual_rows.len()).step_by(step).take(16).any(|idx| {
-            residual_rows
-                .row_opt(idx)
-                .is_some_and(|row| row.len() >= ROW_LZ_LONG_ROW_TRIGGER)
-        })
-    }
-}
-
 /// Bounded sample probe for `ResidualMode::RowLz`, mirroring `try_emit_row_lz_into` without
 /// allocating the full stream payload.
 fn probe_row_lz_wire<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
@@ -476,10 +443,16 @@ fn probe_row_lz_wire<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
     ctx: &FramedEvalCtx<'_>,
 ) -> Option<u64> {
     let target_bytes = u64_to_usize(ctx.target_res_bytes);
-    if target_bytes < ROW_LZ_MIN_TOTAL_BYTES
-        || residual_rows.len() == 0
-        || !probe_row_lz_admits(residual_rows, orig_direct, target_bytes, ctx)
-    {
+    let valid_rows = if ctx.target.rows() == ctx.sample.row_count() {
+        ctx.sample.valid_count()
+    } else {
+        ctx.target.rows()
+    };
+    let admits = match orig_direct {
+        Some((orig, cp_len)) => row_lz_admits_rows(orig, cp_len, target_bytes, valid_rows),
+        None => row_lz_admits_rows(residual_rows, 0, target_bytes, valid_rows),
+    };
+    if !admits || residual_rows.len() == 0 {
         return None;
     }
     let dict_budget = (target_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);

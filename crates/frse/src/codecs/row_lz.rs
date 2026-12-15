@@ -16,6 +16,7 @@
 //! ```
 
 use crate::errors::FrseError;
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::input::RowSource;
 use crate::util::narrow;
@@ -23,7 +24,7 @@ use crate::util::sample::visit_strided_rows;
 
 /// Maximum preset dictionary length (`32 KiB`, fitting inside a 16-bit LZ4 distance window
 /// alongside up to `32 KiB` of intra-row history).
-pub(crate) const LZ_DICT_MAX_LEN: usize = 32 * 1024;
+const LZ_DICT_MAX_LEN: usize = 32 * 1024;
 
 /// Maximum LZ4 back-reference distance (`u16::MAX = 65_535` bytes).
 const LZ_MAX_DIST: usize = u16::MAX as usize;
@@ -47,54 +48,17 @@ const SEED_ROW_CAP_BYTES: usize = 4096;
 #[inline(always)]
 fn hash4_bits(bytes: &[u8], pos: usize, bits: u32) -> usize {
     let w = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-    (w.wrapping_mul(2_654_435_761) >> (32 - bits)) as usize
+    (w.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> (32 - bits)) as usize
 }
 
 #[inline(always)]
 fn hash6(bytes: &[u8], pos: usize) -> (usize, u32) {
     let lo = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
     let hi = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]);
-    let mixed = lo.wrapping_mul(2_654_435_761) ^ (u32::from(hi).wrapping_mul(2_246_822_519));
+    let mixed =
+        lo.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) ^ (u32::from(hi).wrapping_mul(2_246_822_519));
     let fp = mixed.rotate_right(13) ^ lo;
     ((mixed >> (32 - SEED_BITS)) as usize & SEED_MASK, fp)
-}
-
-/// Fast 8-byte-at-a-time common prefix length between `a` and `b`.
-#[inline(always)]
-fn match_len_fast(a: &[u8], b: &[u8]) -> usize {
-    let limit = a.len().min(b.len());
-    let mut n = 0usize;
-    while n + 8 <= limit {
-        let wa = u64::from_le_bytes([
-            a[n],
-            a[n + 1],
-            a[n + 2],
-            a[n + 3],
-            a[n + 4],
-            a[n + 5],
-            a[n + 6],
-            a[n + 7],
-        ]);
-        let wb = u64::from_le_bytes([
-            b[n],
-            b[n + 1],
-            b[n + 2],
-            b[n + 3],
-            b[n + 4],
-            b[n + 5],
-            b[n + 6],
-            b[n + 7],
-        ]);
-        let diff = wa ^ wb;
-        if diff != 0 {
-            return n + (diff.trailing_zeros() as usize >> 3);
-        }
-        n += 8;
-    }
-    while n < limit && a[n] == b[n] {
-        n += 1;
-    }
-    n
 }
 
 /// Borrowed zero-copy view of a validated `[7] RESIDUALS` section for `ResidualMode::RowLz`.
@@ -105,10 +69,15 @@ pub(crate) struct RowLzPayloadView<'a> {
     pub(crate) comp_lens: IndexedPackedU32<'a>,
 }
 
+struct RowLzSectionParts<'a> {
+    dict: &'a [u8],
+    stream: &'a [u8],
+    comp_wire: &'a [u8],
+}
+
 impl<'a> RowLzPayloadView<'a> {
-    /// Open in `O(1)` for trusted or already-validated pages.
     #[inline]
-    pub(crate) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
+    fn parse_section_parts(section: &'a [u8]) -> Result<RowLzSectionParts<'a>, FrseError> {
         if section.len() < 2 {
             return Err(FrseError::Truncated {
                 expected: 2,
@@ -147,11 +116,21 @@ impl<'a> RowLzPayloadView<'a> {
                 actual: section.len() as u64,
             });
         }
-        let stream = &section[stream_hdr + 4..comp_start];
-        let comp_lens = IndexedPackedU32::open_trusted(&section[comp_start..], num_rows)?;
-        Ok(Self {
+        Ok(RowLzSectionParts {
             dict,
-            stream,
+            stream: &section[stream_hdr + 4..comp_start],
+            comp_wire: &section[comp_start..],
+        })
+    }
+
+    /// Open in `O(1)` for trusted or already-validated pages.
+    #[inline]
+    pub(crate) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
+        let parts = Self::parse_section_parts(section)?;
+        let comp_lens = IndexedPackedU32::open_trusted(parts.comp_wire, num_rows)?;
+        Ok(Self {
+            dict: parts.dict,
+            stream: parts.stream,
             comp_lens,
         })
     }
@@ -161,53 +140,15 @@ impl<'a> RowLzPayloadView<'a> {
         section: &'a [u8],
         num_rows: u32,
     ) -> Result<(&'a [u8], &'a [u8], IndexedPackedU32<'a>), FrseError> {
-        if section.len() < 2 {
-            return Err(FrseError::Truncated {
-                expected: 2,
-                actual: section.len() as u64,
-            });
-        }
-        let dict_len = usize::from(u16::from_le_bytes([section[0], section[1]]));
-        if dict_len > LZ_DICT_MAX_LEN {
-            return Err(FrseError::CorruptBlock {
-                detail: "RowLz preset dictionary exceeds 32 KiB limit",
-            });
-        }
-        let stream_hdr = 2 + dict_len;
-        if section.len() < stream_hdr + 4 {
-            return Err(FrseError::Truncated {
-                expected: (stream_hdr + 4) as u64,
-                actual: section.len() as u64,
-            });
-        }
-        let dict = &section[2..stream_hdr];
-        let stream_len = u32::from_le_bytes([
-            section[stream_hdr],
-            section[stream_hdr + 1],
-            section[stream_hdr + 2],
-            section[stream_hdr + 3],
-        ]) as usize;
-        let comp_start =
-            (stream_hdr + 4)
-                .checked_add(stream_len)
-                .ok_or(FrseError::CorruptBlock {
-                    detail: "RowLz stream length overflow",
-                })?;
-        if section.len() < comp_start {
-            return Err(FrseError::Truncated {
-                expected: comp_start as u64,
-                actual: section.len() as u64,
-            });
-        }
-        let stream = &section[stream_hdr + 4..comp_start];
+        let parts = Self::parse_section_parts(section)?;
         let (comp_lens, total_comp) =
-            IndexedPackedU32::validate(&section[comp_start..], num_rows, u32::MAX)?;
-        if total_comp as usize != stream.len() {
+            IndexedPackedU32::validate(parts.comp_wire, num_rows, u32::MAX)?;
+        if total_comp as usize != parts.stream.len() {
             return Err(FrseError::CorruptBlock {
                 detail: "RowLz stream length does not match sum of row compressed lengths",
             });
         }
-        Ok((dict, stream, comp_lens))
+        Ok((parts.dict, parts.stream, comp_lens))
     }
 
     #[inline(always)]
@@ -275,7 +216,7 @@ fn extend_seed_pair<'a>(a: &'a [u8], pos_a: usize, b: &'a [u8], pos_b: usize) ->
         lb -= 1;
         moved += 1;
     }
-    let ext_right = match_len_fast(&a[pos_a + 6..], &b[pos_b + 6..]).min(192);
+    let ext_right = lcp_len(&a[pos_a + 6..], &b[pos_b + 6..]).min(192);
     let ra = pos_a + 6 + ext_right;
     &a[la..ra]
 }
@@ -485,7 +426,7 @@ impl<'d> RowLzEncoder<'d> {
             let cand = slot.pos as usize;
             let dist = pos - cand;
             if dist <= LZ_MAX_DIST && row[cand..cand + 4] == row[pos..pos + 4] {
-                let mlen = 4 + match_len_fast(&row[cand + 4..], &row[pos + 4..]);
+                let mlen = 4 + lcp_len(&row[cand + 4..], &row[pos + 4..]);
                 if mlen > best_len {
                     best_len = mlen;
                     best_dist = dist;
@@ -503,9 +444,9 @@ impl<'d> RowLzEncoder<'d> {
                 let dpos = (entry - 1) as usize;
                 let dist = pos + (self.dict.len() - dpos);
                 if dist <= LZ_MAX_DIST && self.dict[dpos..dpos + 4] == row[pos..pos + 4] {
-                    let in_dict = 4 + match_len_fast(&self.dict[dpos + 4..], &row[pos + 4..]);
+                    let in_dict = 4 + lcp_len(&self.dict[dpos + 4..], &row[pos + 4..]);
                     let total = if dpos + in_dict == self.dict.len() {
-                        in_dict + match_len_fast(row, &row[pos + in_dict..])
+                        in_dict + lcp_len(row, &row[pos + in_dict..])
                     } else {
                         in_dict
                     };
@@ -691,6 +632,18 @@ fn copy_match_intra(out: &mut [u8], op: usize, offset: usize, len: usize) {
     copy_overlap(out, op, src, len);
 }
 
+#[inline(always)]
+fn read_ext_len_trusted(comp: &[u8], ip: &mut usize, mut len: usize) -> usize {
+    loop {
+        let b = comp[*ip];
+        *ip += 1;
+        len += usize::from(b);
+        if b != 255 {
+            return len;
+        }
+    }
+}
+
 /// Decode one validated `RowLz` row (`comp`) into `out` (whose length MUST equal the exact
 /// decoded row residual length) using preset dictionary `dict`.
 #[inline]
@@ -704,14 +657,7 @@ pub(crate) fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
         ip += 1;
         let mut lit_len = usize::from(token >> 4);
         if lit_len == 15 {
-            loop {
-                let b = comp[ip];
-                ip += 1;
-                lit_len += usize::from(b);
-                if b != 255 {
-                    break;
-                }
-            }
+            lit_len = read_ext_len_trusted(comp, &mut ip, lit_len);
         }
         if lit_len > 0 {
             copy_wild_external(out, op, comp, ip, lit_len);
@@ -725,14 +671,7 @@ pub(crate) fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
         ip += 2;
         let mut match_len = LZ_MIN_MATCH + usize::from(token & 0x0F);
         if (token & 0x0F) == 15 {
-            loop {
-                let b = comp[ip];
-                ip += 1;
-                match_len += usize::from(b);
-                if b != 255 {
-                    break;
-                }
-            }
+            match_len = read_ext_len_trusted(comp, &mut ip, match_len);
         }
         if offset <= op {
             copy_match_intra(out, op, offset, match_len);
@@ -775,14 +714,7 @@ pub(crate) fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) 
         ip += 1;
         let mut lit_len = usize::from(token >> 4);
         if lit_len == 15 {
-            loop {
-                let b = comp[ip];
-                ip += 1;
-                lit_len += usize::from(b);
-                if b != 255 {
-                    break;
-                }
-            }
+            lit_len = read_ext_len_trusted(comp, &mut ip, lit_len);
         }
         let take_lit = lit_len.min(want - op);
         if take_lit > 0 {
@@ -797,14 +729,7 @@ pub(crate) fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) 
         ip += 2;
         let mut match_len = LZ_MIN_MATCH + usize::from(token & 0x0F);
         if (token & 0x0F) == 15 {
-            loop {
-                let b = comp[ip];
-                ip += 1;
-                match_len += usize::from(b);
-                if b != 255 {
-                    break;
-                }
-            }
+            match_len = read_ext_len_trusted(comp, &mut ip, match_len);
         }
         let take_match = match_len.min(want - op);
         if offset <= op {
