@@ -15,6 +15,7 @@ mod encode;
 mod layout;
 mod like;
 mod page;
+mod shared_dict;
 pub(in crate::block) mod wire_cost;
 
 pub use layout::DecodeOptions;
@@ -22,6 +23,7 @@ pub use page::{
     FrseBuf, FrseEncoder, FrsePage, PageDecoder, PageFilter, PagePruner, PageRows, SizeEstimate,
     WholeDictView,
 };
+pub use shared_dict::FrseSharedDict;
 
 use crate::config::CodecConfig;
 use crate::errors::FrseError;

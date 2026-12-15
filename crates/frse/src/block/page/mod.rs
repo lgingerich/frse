@@ -33,6 +33,7 @@ pub use prune::PagePruner;
 pub use rows::PageRows;
 
 use super::layout::{FramedAuxLayout, FramedLayout, ResidualLayout, SectionSpan, ValidatedLayout};
+use super::shared_dict::FrseSharedDict;
 use super::{AnchorMode, DELTA16_GROUP_SIZE, DecodeOptions, ResidualMode};
 use crate::codecs::mini_block::{MiniBlockIds, MiniBlockIdsView, group_row_count};
 use crate::codecs::radix::{
@@ -75,6 +76,7 @@ thread_local! {
 pub struct FrsePage<'a> {
     pub(super) bytes: &'a [u8],
     pub(super) layout: ValidatedLayout,
+    pub(super) external_dict: Option<&'a FrseSharedDict>,
 }
 
 impl<'a> FrsePage<'a> {
@@ -88,10 +90,29 @@ impl<'a> FrsePage<'a> {
     /// operations are panic-free.
     ///
     /// # Errors
-    /// Returns [`FrseError`] if any header, directory, checksum, limit, or inner-section invariant
-    /// fails.
+    /// Returns [`FrseError::MissingSharedDict`] if the page uses an external [`FrseSharedDict`]
+    /// (use [`Self::open_with_dict`] instead), or [`FrseError`] if any header, directory, checksum,
+    /// limit, or inner-section invariant fails.
     pub fn open(bytes: &'a [u8], opts: &DecodeOptions) -> Result<Self, FrseError> {
-        validate::open(bytes, opts)
+        validate::open(bytes, None, opts)
+    }
+
+    /// Open an `FRSE` wire buffer with full canonical validation (`O(wire_bytes)`), supplying a
+    /// shared symbol dictionary [`FrseSharedDict`] for pages encoded with
+    /// `FLAG_EXTERNAL_SYMBOL_TABLE`.
+    ///
+    /// Self-contained pages (e.g. `WholeDictionary`, `Radix`, `Raw`, or local `SymbolTable` pages
+    /// emitted on a distribution shift) also open transparently through this method.
+    ///
+    /// # Errors
+    /// Returns [`FrseError`] if any header, directory, checksum, limit, or inner-section invariant
+    /// fails (including token-length or out-of-bounds mismatches against `dict`).
+    pub fn open_with_dict(
+        bytes: &'a [u8],
+        dict: &'a FrseSharedDict,
+        opts: &DecodeOptions,
+    ) -> Result<Self, FrseError> {
+        validate::open(bytes, Some(dict), opts)
     }
 
     /// Open an `FRSE` wire block in strict `O(1)` time for integrity-verified storage (such as
@@ -103,12 +124,43 @@ impl<'a> FrsePage<'a> {
     /// hardware CRC32C verification.
     ///
     /// # Errors
-    /// Returns [`FrseError::InvalidHeader`], [`FrseError::Truncated`], [`FrseError::CorruptBlock`],
-    /// or [`FrseError::LimitExceeded`] if the header or section directory is invalid.
+    /// Returns [`FrseError::MissingSharedDict`] if the page uses an external [`FrseSharedDict`]
+    /// (use [`Self::open_trusted_with_dict`] instead), or [`FrseError::InvalidHeader`],
+    /// [`FrseError::Truncated`], [`FrseError::CorruptBlock`], or [`FrseError::LimitExceeded`] if
+    /// the header or section directory is invalid.
     #[inline]
     pub fn open_trusted(bytes: &'a [u8]) -> Result<Self, FrseError> {
         let layout = ValidatedLayout::parse(bytes)?;
-        Ok(Self { bytes, layout })
+        if layout.header().external_symbol_table() {
+            return Err(FrseError::MissingSharedDict);
+        }
+        Ok(Self {
+            bytes,
+            layout,
+            external_dict: None,
+        })
+    }
+
+    /// Open an `FRSE` wire block in strict `O(1)` time for integrity-verified storage, supplying a
+    /// [`FrseSharedDict`] for pages encoded with `FLAG_EXTERNAL_SYMBOL_TABLE`.
+    ///
+    /// Self-contained pages also open transparently through this method without referencing `dict`.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidHeader`], [`FrseError::Truncated`], [`FrseError::CorruptBlock`],
+    /// or [`FrseError::LimitExceeded`] if the header or section directory is invalid.
+    #[inline]
+    pub fn open_trusted_with_dict(
+        bytes: &'a [u8],
+        dict: &'a FrseSharedDict,
+    ) -> Result<Self, FrseError> {
+        let layout = ValidatedLayout::parse(bytes)?;
+        let external_dict = layout.header().external_symbol_table().then_some(dict);
+        Ok(Self {
+            bytes,
+            layout,
+            external_dict,
+        })
     }
 
     /// Construct from an already-validated wire buffer and layout (internal block/test helper).
@@ -116,7 +168,11 @@ impl<'a> FrsePage<'a> {
     #[inline(always)]
     #[must_use]
     pub(crate) const fn from_validated(bytes: &'a [u8], layout: ValidatedLayout) -> Self {
-        Self { bytes, layout }
+        Self {
+            bytes,
+            layout,
+            external_dict: None,
+        }
     }
 
     /// Project the embedded `DICT_PAGE` of a `WholeDictionary` page as a borrowed `Framed`
@@ -130,6 +186,7 @@ impl<'a> FrsePage<'a> {
         FrsePage {
             bytes: dict_span.slice(self.bytes),
             layout: ValidatedLayout::Framed(dict_layout),
+            external_dict: None,
         }
     }
 
@@ -187,6 +244,14 @@ impl<'a> FrsePage<'a> {
     #[must_use]
     pub const fn residual_mode(&self) -> ResidualMode {
         self.layout.header().residual_mode
+    }
+
+    /// Returns `true` iff this page references an external [`FrseSharedDict`] rather than
+    /// embedding a per-page `SymbolTable`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn uses_external_symbol_table(&self) -> bool {
+        self.layout.header().external_symbol_table()
     }
 
     /// Returns `true` iff this page contains at least one `NULL` row.
@@ -298,6 +363,7 @@ impl<'a> FrsePage<'a> {
             ValidatedLayout::Framed(layout) => PageKind::Framed(FramedPage {
                 bytes: self.bytes,
                 layout,
+                external_dict: self.external_dict,
             }),
         }
     }
@@ -375,6 +441,9 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
     #[inline]
     pub fn open_trusted(buf: B) -> Result<Self, FrseError> {
         let layout = ValidatedLayout::parse(buf.as_ref())?;
+        if layout.header().external_symbol_table() {
+            return Err(FrseError::MissingSharedDict);
+        }
         Ok(Self { buf, layout })
     }
 
@@ -391,6 +460,7 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
         FrsePage {
             bytes: self.buf.as_ref(),
             layout: self.layout,
+            external_dict: None,
         }
     }
 
@@ -893,12 +963,17 @@ fn page_validity_from(
 pub(super) struct FramedPage<'a> {
     pub(super) bytes: &'a [u8],
     pub(super) layout: FramedLayout,
+    pub(super) external_dict: Option<&'a FrseSharedDict>,
 }
 
 impl<'a> FramedPage<'a> {
     #[inline(always)]
     pub(super) const fn new(bytes: &'a [u8], layout: FramedLayout) -> Self {
-        Self { bytes, layout }
+        Self {
+            bytes,
+            layout,
+            external_dict: None,
+        }
     }
 
     #[inline(always)]
@@ -976,6 +1051,12 @@ impl<'a> FramedPage<'a> {
         symbol_table: SectionSpan,
         f: impl FnOnce(&SymbolTable) -> R,
     ) -> R {
+        if symbol_table.is_empty() {
+            let dict = self
+                .external_dict
+                .expect("external_symbol_table pages must carry a FrseSharedDict");
+            return f(dict.symbol_table());
+        }
         with_page_symbol_table(self.slice(symbol_table), f)
     }
 

@@ -45,6 +45,7 @@ fn main() {
         "selectivity" => selectivity::run_selectivity(&args[1..]),
         "stress_4d" => stress_4d::run_stress_4d(&args[1..]),
         "oracle" => oracle::run_oracle(&args[1..]),
+        "shared_dict" => oracle::run_shared_dict(&args[1..]),
         "all" => {
             real::run_official_synth();
             println!();
@@ -82,6 +83,8 @@ fn print_usage() {
         "  stress_4d [--csv path]  4D adversarial stress matrix (size, length, nulls, entropy, skew)\n",
         "  oracle [--split dev|real92] [--block-kb N]\n",
         "                          Planner vs Oracle regret, granular ablation & worst-20 error analysis\n",
+        "  shared_dict [--split dev|real92] [--block-kb N]\n",
+        "                          Cross-page FrseSharedDict vs self-contained FRSE, Zstd-CDict & baselines\n",
         "  all                     Run official_synth, queries, selectivity, configs, and apis"
     ));
 }

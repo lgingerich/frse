@@ -27,7 +27,8 @@
 //! │   bit   11     FLAG_SORTED_UNIQUE            (1 = strictly sorted, Framed)  │
 //! │   bit   12     FLAG_RADIX_MULTI_PREFIX       (1 = multi-prefix Radix meta)  │
 //! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
-//! │   bits 14..=15 reserved                      (must be 0)                    │
+//! │   bit   14     FLAG_EXTERNAL_SYMBOL_TABLE    (1 = Symbol via FrseSharedDict)│
+//! │   bit   15     reserved                      (must be 0)                    │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ 16..16+4*k  Compact Section Directory (k = popcount(section_mask) <= 8)     │
 //! │             [len: u32 LE; k] in ascending slot order; every present len > 0 │
@@ -201,8 +202,9 @@ pub(crate) const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
 pub(crate) const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
 pub(crate) const FLAG_RADIX_MULTI_PREFIX: u16 = 1 << 12;
 pub(crate) const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
+pub(crate) const FLAG_EXTERNAL_SYMBOL_TABLE: u16 = 1 << 14;
 const FLAG_MODE_MASK: u16 = FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16 | FLAG_RESIDUAL_MASK;
-const FLAG_RESERVED_MASK: u16 = !0x3FFF;
+const FLAG_RESERVED_MASK: u16 = !0x7FFF;
 
 /// Exact byte length of the `16 + 4*k` header and compact directory for `section_count` present
 /// sections (`0..=8`).
@@ -367,6 +369,12 @@ impl BlockHeader {
     #[must_use]
     pub(crate) const fn const_prefix_allows_empty(self) -> bool {
         (self.flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn external_symbol_table(self) -> bool {
+        (self.flags & FLAG_EXTERNAL_SYMBOL_TABLE) != 0
     }
 
     /// Encode this header and its compact section-length directory into `out[..header_and_dir_bytes]`.
@@ -767,6 +775,11 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
     if header.const_prefix_allows_empty() && !header.has_const_prefix() {
         return Err(FrseError::InvalidHeader);
     }
+    if header.external_symbol_table()
+        && (residual_mode != ResidualMode::Symbol || header.num_rows == 0 || header.all_null())
+    {
+        return Err(FrseError::InvalidHeader);
+    }
     match header.anchor_mode {
         AnchorMode::WholeDictionary => {
             if residual_mode != ResidualMode::Empty
@@ -960,9 +973,13 @@ fn validate_whole_dictionary_layout(
             detail: "WholeDictionary dict_page cannot be nested WholeDictionary",
         });
     }
-    if dict_header.has_nulls() || dict_header.all_null() || dict_header.has_checksum() {
+    if dict_header.has_nulls()
+        || dict_header.all_null()
+        || dict_header.has_checksum()
+        || dict_header.external_symbol_table()
+    {
         return Err(FrseError::CorruptBlock {
-            detail: "WholeDictionary dict_page cannot have nulls or checksum",
+            detail: "WholeDictionary dict_page cannot have nulls, checksum, or external symbol table",
         });
     }
     if !dict_header.sorted_unique() || dict_header.num_rows == 0 {
@@ -1087,10 +1104,18 @@ fn validate_residual_layout(
                 &[SLOT_RADIX_META, SLOT_EXCEPTIONS],
                 "Symbol residual cannot contain radix metadata or exceptions",
             )?;
-            let symbol_table = require_present(
-                dir[SLOT_SYMBOL_TABLE],
-                "Symbol residual missing symbol table section",
-            )?;
+            let symbol_table = if header.external_symbol_table() {
+                require_absent(
+                    dir[SLOT_SYMBOL_TABLE],
+                    "FLAG_EXTERNAL_SYMBOL_TABLE cannot also include embedded symbol table",
+                )?;
+                SectionSpan::EMPTY
+            } else {
+                require_present(
+                    dir[SLOT_SYMBOL_TABLE],
+                    "Symbol residual missing symbol table section",
+                )?
+            };
             let payload = require_nonempty_rows_slot(
                 header.num_rows,
                 dir[SLOT_RESIDUALS],

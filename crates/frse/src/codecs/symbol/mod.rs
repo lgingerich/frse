@@ -58,7 +58,7 @@ mod wire;
 
 use std::sync::OnceLock;
 
-pub(crate) use encode::SymbolEncoder;
+pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
     NeedleHeads, Verdict, symbol_early_exit_compare, symbol_early_exit_compare_lcp,
     symbol_early_exit_ends_with, symbol_early_exit_ends_with_ignore_ascii_case,

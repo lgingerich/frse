@@ -149,12 +149,14 @@ Directory invariants:
 | `11` | `0x0800` | `FLAG_SORTED_UNIQUE` | `Framed` only: valid rows are strictly ascending in unsigned byte lexicographic order (required on embedded `DICT_PAGE`) |
 | `12` | `0x1000` | `FLAG_RADIX_MULTI_PREFIX` | `Direct` + `Radix` only: `[5] AUX` stores multi-prefix table + `MiniBlockIds` (mutually exclusive with `Delta16` and `CONST_PREFIX`) |
 | `13` | `0x2000` | `FLAG_CONST_PREFIX_ALLOWS_EMPTY` | Valid ONLY with `FLAG_HAS_CONST_PREFIX`: valid non-null empty strings (`row_len == 0`) may appear alongside non-empty prefixed rows |
-| `14..=15` | `0xC000` | *reserved* | MUST be `0` |
+| `14` | `0x4000` | `FLAG_EXTERNAL_SYMBOL_TABLE` | `Framed` + `Symbol` only (`num_rows > 0`, `!FLAG_ALL_NULL`, never on embedded `DICT_PAGE`): `[1] SYMBOL_TABLE` is omitted and supplied externally via an `"FRSD"` shared dictionary (§3) |
+| `15` | `0x8000` | *reserved* | MUST be `0` |
 
 Additional header invariants:
 - `FLAG_ALL_NULL == 1` requires `FLAG_HAS_NULLS == 1`, `num_rows > 0`, `total_raw_bytes == 0`, and `FLAG_ALL_ASCII == 1`.
 - `num_rows == 0` requires `FLAG_HAS_NULLS == 0`, `FLAG_ALL_NULL == 0`, and `total_raw_bytes == 0`.
-- `FLAG_IS_WHOLE_DICT == 1` requires `FLAG_PREFIX_DELTA16 == 0`, `residual_mode == Empty`, `num_rows > 0`, `FLAG_ALL_NULL == 0`, and bits `7, 10, 11, 12, 13` cleared.
+- `FLAG_IS_WHOLE_DICT == 1` requires `FLAG_PREFIX_DELTA16 == 0`, `residual_mode == Empty`, `num_rows > 0`, `FLAG_ALL_NULL == 0`, and bits `7, 10, 11, 12, 13, 14` cleared.
+- `FLAG_EXTERNAL_SYMBOL_TABLE == 1` requires `residual_mode == Symbol`, `num_rows > 0`, `FLAG_ALL_NULL == 0`, and `[1] SYMBOL_TABLE` absent.
 
 ### 2.3 Section Formats
 
@@ -162,7 +164,7 @@ Additional header invariants:
 - **`[1] DICT_PAGE`:** A complete embedded `Framed` `FRSE` (`version = 1`) page with `FLAG_IS_WHOLE_DICT == 0`, `FLAG_SORTED_UNIQUE == 1`, `FLAG_HAS_NULLS == 0`, `FLAG_ALL_NULL == 0`, `FLAG_HAS_CHECKSUM == 0`, and `dict_num_rows >= 1`. Nesting depth MUST NOT exceed `1` (`DICT_PAGE` cannot itself be `WholeDictionary`). All decoded dictionary entries MUST be strictly ascending in unsigned byte lexicographic order (`entry[0] < entry[1] < ... < entry[D - 1]`).
 - **`[2] DICT_IDS`:** `MiniBlockIds` (§1.4) mapping `num_rows` rows into `0..dict_num_rows`. When `FLAG_HAS_NULLS == 1`, `entry[0]` MUST be `""` and every `NULL` row MUST reference ID `0` (if an input has valid `""` rows alongside `NULL`, both share ID `0` and `[0] VALIDITY` distinguishes them).
 
-#### `[1] SYMBOL_TABLE` (`Framed` + `Symbol`)
+#### `[1] SYMBOL_TABLE` (`Framed` + `Symbol`, omitted when `FLAG_EXTERNAL_SYMBOL_TABLE == 1`)
 - `body_count: u16 LE` (`1..=256` for `U8`, `1..=4096` for `U12`)
 - `width_tag: u8`:
   - bits `0..=6`: `0` = `SymbolWidth::U8`, `1` = `SymbolWidth::U12` (others invalid)
@@ -219,6 +221,27 @@ Additional header invariants:
 
 ---
 
-## 3. Verification & Determinism
+## 3. Shared Symbol Dictionary Format (`"FRSD"`, `version = 1`)
 
-Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, and hardened untrusted-input rejection are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, and `crates/frse/src/block/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.
+To amortize `SymbolTable` bytes and training across multiple `FRSE` pages (e.g., all 64 KiB pages within a Parquet/Vortex column chunk), a host format may store a single `"FRSD"` shared dictionary blob alongside its column metadata and encode pages with `FLAG_EXTERNAL_SYMBOL_TABLE == 1`:
+
+```text
+0..12          Fixed Header (12 bytes, little-endian)
+  0..4          magic: [u8; 4]         = "FRSD" (46 52 53 44)
+  4..5          version: u8            = 1
+  5..6          flags: u8              = 0 (reserved, MUST be 0)
+  6..8          reserved: u16 LE       = 0 (MUST be 0)
+  8..12         dict_id: u32 LE        = crc32c(bytes[12..])
+12..           symbol_table_wire       Canonical [1] SYMBOL_TABLE payload (§2.3, body_count >= 1)
+```
+
+Invariants:
+- `dict_id` MUST equal the Castagnoli CRC32C (§1.6) of `bytes[12..]`.
+- `symbol_table_wire` MUST parse canonically with zero trailing bytes and `body_count >= 1`.
+- An external shared dictionary MAY carry `LongPrefix` entries even when referenced by a `Delta16` page, provided every emitted token in that `Delta16` page is strictly `< body_count`.
+
+---
+
+## 4. Verification & Determinism
+
+Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, hardened untrusted-input rejection, and `"FRSD"` shared dictionary safety are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, `crates/frse/tests/integration/shared_dict.rs`, and `crates/frse/src/block/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.

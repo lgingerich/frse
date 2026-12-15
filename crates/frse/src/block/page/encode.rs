@@ -15,20 +15,23 @@ use crate::block::encode::radix_prefix::{
     try_emit_radix_multi_prefix_with_kept, try_replace_with_deferred_radix_multi_prefix,
 };
 use crate::block::encode::residual::{
-    DeferredRadix, EmittedResidual, FastResidual, RadixBudget, RawResidualSpec,
+    DeferredRadix, EmittedResidual, FastResidual, RadixBudget, RawResidualSpec, SharedSymbolCtx,
     emit_fast_residual_into, emit_or_defer_radix_step, emit_raw_into,
-    emit_symbol_or_radix_or_raw_into, try_emit_prebuilt_radix_into,
+    emit_shared_symbol_or_radix_or_raw_into, emit_symbol_or_radix_or_raw_into,
+    try_emit_prebuilt_radix_into,
 };
 use crate::block::encode::select::{
     BlockPlan, FramedPlan, PrebuiltRadixPlan, WholeDictionaryCandidate, plan_block_for_encode,
 };
 use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
 use crate::block::layout::{
-    BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CHECKSUM,
-    FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, FLAG_RADIX_MULTI_PREFIX,
-    FLAG_SORTED_UNIQUE, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS,
-    SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
+    BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY,
+    FLAG_EXTERNAL_SYMBOL_TABLE, FLAG_HAS_CHECKSUM, FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS,
+    FLAG_HAS_NULLS, FLAG_RADIX_MULTI_PREFIX, FLAG_SORTED_UNIQUE, SLOT_AUX, SLOT_CONST_PREFIX,
+    SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout,
+    WireBlockBuilder,
 };
+use crate::block::shared_dict::FrseSharedDict;
 use crate::block::wire_cost;
 use crate::block::{
     AnchorMode, DELTA16_GROUP_SIZE, EncodeInput, EncodeSource, FrseCodec, ResidualMode,
@@ -165,7 +168,7 @@ impl FrseEncoder {
     /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
     pub fn encode(&mut self, input: EncodeInput<'_>) -> Result<FrseBuf<Vec<u8>>, FrseError> {
         let mut wire = Vec::new();
-        self.encode_into_vec(input, &mut wire)?;
+        self.encode_into_vec(input, None, &mut wire)?;
         shrink_if_oversized(&mut wire);
         let layout = ValidatedLayout::parse(&wire)?;
         Ok(FrseBuf::from_validated(wire, layout))
@@ -182,11 +185,73 @@ impl FrseEncoder {
         input: EncodeInput<'_>,
         out: &'a mut Vec<u8>,
     ) -> Result<FrsePage<'a>, FrseError> {
-        self.encode_into_vec(input, out)?;
+        self.encode_into_vec(input, None, out)?;
         let layout = ValidatedLayout::parse(out)?;
         Ok(FrsePage {
             bytes: out.as_slice(),
             layout,
+            external_dict: None,
+        })
+    }
+
+    /// Train a reusable cross-page [`FrseSharedDict`] on `input` using this encoder's
+    /// [`CodecConfig`] and scratch workspace.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
+    /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
+    pub fn train_shared_dict(
+        &mut self,
+        input: EncodeInput<'_>,
+    ) -> Result<FrseSharedDict, FrseError> {
+        dispatch_encode_input!(input, |rows_source| FrseSharedDict::train_from_source(
+            &rows_source,
+            &self.config,
+            &mut self.scratch,
+        ))
+    }
+
+    /// Encode `input` against an external [`FrseSharedDict`] into a newly owned, right-sized
+    /// wire buffer.
+    ///
+    /// Framed `Symbol` pages omit `SLOT_SYMBOL_TABLE` and set `FLAG_EXTERNAL_SYMBOL_TABLE`;
+    /// pages that prefer `WholeDictionary`, `Radix`, `Raw`, or a local `SymbolTable` (for example
+    /// on a distribution shift) emit self-contained wire pages that also open via
+    /// [`FrsePage::open_with_dict`].
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
+    /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
+    pub fn encode_with_dict(
+        &mut self,
+        input: EncodeInput<'_>,
+        dict: &FrseSharedDict,
+    ) -> Result<Vec<u8>, FrseError> {
+        let mut wire = Vec::new();
+        self.encode_into_vec(input, Some(dict), &mut wire)?;
+        shrink_if_oversized(&mut wire);
+        Ok(wire)
+    }
+
+    /// Clear `out`, encode `input` against `dict` directly into `out` without shrinking `out`'s
+    /// existing capacity, and return a zero-copy [`FrsePage`] borrowing `out` and `dict`.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
+    /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
+    pub fn encode_into_with_dict<'a>(
+        &mut self,
+        input: EncodeInput<'_>,
+        dict: &'a FrseSharedDict,
+        out: &'a mut Vec<u8>,
+    ) -> Result<FrsePage<'a>, FrseError> {
+        self.encode_into_vec(input, Some(dict), out)?;
+        let layout = ValidatedLayout::parse(out)?;
+        let external_dict = layout.header().external_symbol_table().then_some(dict);
+        Ok(FrsePage {
+            bytes: out.as_slice(),
+            layout,
+            external_dict,
         })
     }
 
@@ -207,11 +272,13 @@ impl FrseEncoder {
     fn encode_into_vec(
         &mut self,
         input: EncodeInput<'_>,
+        shared_dict: Option<&FrseSharedDict>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
         dispatch_encode_input!(input, |rows_source| encode_source_into(
             rows_source,
             &self.config,
+            shared_dict,
             &mut self.scratch,
             out,
         ))
@@ -247,6 +314,30 @@ impl FrseCodec {
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_with(&self, input: EncodeInput<'_>) -> Result<FrseBuf<Vec<u8>>, FrseError> {
         FrseEncoder::with_config(self.config).encode(input)
+    }
+
+    /// Train a reusable cross-page [`FrseSharedDict`] on `input` using this codec's
+    /// configuration.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] or [`FrseError::LimitExceeded`] on invalid inputs.
+    pub fn train_shared_dict(&self, input: EncodeInput<'_>) -> Result<FrseSharedDict, FrseError> {
+        FrseEncoder::with_config(self.config).train_shared_dict(input)
+    }
+
+    /// Encode `input` against an external [`FrseSharedDict`] into a newly owned wire buffer.
+    ///
+    /// Open the returned bytes with [`FrsePage::open_with_dict`] or
+    /// [`FrsePage::open_trusted_with_dict`].
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] or [`FrseError::LimitExceeded`] on invalid inputs.
+    pub fn encode_with_dict(
+        &self,
+        input: EncodeInput<'_>,
+        dict: &FrseSharedDict,
+    ) -> Result<Vec<u8>, FrseError> {
+        FrseEncoder::with_config(self.config).encode_with_dict(input, dict)
     }
 }
 
@@ -311,6 +402,7 @@ fn estimate_source<'a, R: RowSource<'a>>(
 fn encode_source_into<'a, R: RowSource<'a>>(
     rows: R,
     config: &CodecConfig,
+    shared_dict: Option<&FrseSharedDict>,
     scratch: &mut EncodeScratch,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
@@ -354,6 +446,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
 
     let mut ctx = FramedEmitCtx {
         config: &effective_config,
+        shared_dict,
         extra_flags: 0,
         skip_symbol: false,
         scratch,
@@ -363,6 +456,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
 
 struct FramedEmitCtx<'a> {
     config: &'a CodecConfig,
+    shared_dict: Option<&'a FrseSharedDict>,
     extra_flags: u16,
     skip_symbol: bool,
     scratch: &'a mut EncodeScratch,
@@ -394,6 +488,7 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
     };
     let mut ctx = FramedEmitCtx {
         config: &effective_config,
+        shared_dict: None,
         extra_flags,
         skip_symbol: false,
         scratch,
@@ -688,11 +783,7 @@ fn emit_delta16_residuals_into<'a, R: RowSource<'a>>(
         }
     }
     if total_res == 0 {
-        return Ok(EmittedResidual {
-            mode: ResidualMode::Empty,
-            has_exceptions: false,
-            all_ascii: true,
-        });
+        return Ok(EmittedResidual::new(ResidualMode::Empty, false, true));
     }
     let deferred_radix = if ctx.config.allow_radix() {
         match emit_fast_residual_into(residual_view, None, raw, builder)? {
@@ -1137,7 +1228,11 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
     };
 
     let mine_lp = ctx.config.allow_long_prefix();
-    let (emitted, used_cp) = if plan.standard {
+    let skip_cp_for_shared_lp = plan.standard
+        && ctx
+            .shared_dict
+            .is_some_and(|dict| dict.has_long_prefix_starting_with(plan.cp));
+    let (emitted, used_cp) = if plan.standard && !skip_cp_for_shared_lp {
         builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
         let stripped = ConstPrefixStripped {
             rows,
@@ -1211,6 +1306,9 @@ fn finish_framed_header(
     if emitted.has_exceptions {
         flags |= FLAG_HAS_EXCEPTIONS;
     }
+    if emitted.external_symbol_table {
+        flags |= FLAG_EXTERNAL_SYMBOL_TABLE;
+    }
     builder.finish(BlockHeader::new(
         meta.anchor_mode,
         emitted.mode,
@@ -1230,6 +1328,22 @@ fn emit_framed_residuals_into<'a, R: RowSource<'a>>(
 ) -> Result<EmittedResidual, FrseError> {
     if raw.total_bytes == 0 {
         return emit_raw_into(residuals, 0, raw.group_offsets, builder);
+    }
+    if let Some(dict) = ctx.shared_dict {
+        let mut shared_ctx = SharedSymbolCtx {
+            dict,
+            config: ctx.config,
+            scratch: ctx.scratch,
+            allow_long_prefixes: mine_long_prefixes,
+            skip_local_symbol: ctx.skip_symbol,
+        };
+        return emit_shared_symbol_or_radix_or_raw_into(
+            residuals,
+            raw,
+            &mut shared_ctx,
+            deferred_radix,
+            builder,
+        );
     }
     let trained = (!ctx.skip_symbol)
         .then(|| SymbolTable::train(residuals, ctx.config, mine_long_prefixes, ctx.scratch));

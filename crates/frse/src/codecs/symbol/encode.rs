@@ -6,11 +6,188 @@
 
 use std::sync::Arc;
 
-use super::index::{PhraseIndex, Short2Scratch};
-use super::{SymbolTable, SymbolWidth};
+use super::index::{IndexBuildScratch, PhraseIndex, Short2Scratch};
+use super::{SYMBOLS_MAX, SymbolTable, SymbolWidth};
 use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::RowSource;
 use crate::util::narrow;
+
+/// Owned, immutable, `Send + Sync` phrase encoder tables built once from a [`SymbolTable`] and
+/// shared across pages inside [`FrseSharedDict`](crate::FrseSharedDict).
+#[derive(Debug)]
+pub(crate) struct PreparedSymbolEncoder {
+    symbol_table: Arc<SymbolTable>,
+    single: [u16; 256],
+    present_bytes: [u64; 4],
+    short2_entries: Box<[(u16, u16)]>,
+    index: PhraseIndex,
+    long_prefixes: PrefixHashMatcher,
+}
+
+impl PreparedSymbolEncoder {
+    /// Build owned phrase lookup tables and byte-coverage bitmask from `symbol_table`.
+    #[must_use]
+    pub(crate) fn from_table(symbol_table: Arc<SymbolTable>) -> Self {
+        let body_count_u16 = symbol_table.body_count();
+        let body_count = usize::from(body_count_u16);
+        let mut single = [u16::MAX; 256];
+        let mut present_bytes = [0u64; 4];
+        let mut short2_entries: Vec<(u16, u16)> = if symbol_table.len_max > 1 {
+            Vec::with_capacity(body_count.min(512))
+        } else {
+            Vec::new()
+        };
+        for symbol_id in 0..body_count_u16 {
+            let len = symbol_table.lens_pad[usize::from(symbol_id)];
+            let entry = &symbol_table.table16[usize::from(symbol_id)];
+            match len {
+                1 => {
+                    let byte = entry[0];
+                    single[usize::from(byte)] = symbol_id;
+                    present_bytes[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+                }
+                2 => {
+                    let key = u16::from(entry[0]) | (u16::from(entry[1]) << 8);
+                    short2_entries.push((key, symbol_id));
+                }
+                3.. => {}
+                0 => unreachable!("SymbolTable body phrases are at least one byte long"),
+            }
+        }
+        let mut index = PhraseIndex::with_buckets(SYMBOLS_MAX);
+        if symbol_table.len_max >= 3 {
+            let mut scratch = IndexBuildScratch::new();
+            index.rebuild_from_phrases(
+                &mut scratch,
+                None,
+                (0..body_count_u16)
+                    .map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
+                symbol_table.table16.as_slice(),
+            );
+        }
+        let long_prefixes =
+            PrefixHashMatcher::build(usize::from(symbol_table.prefix_count()), |pi| {
+                symbol_table.long_prefix(pi)
+            });
+        Self {
+            symbol_table,
+            single,
+            present_bytes,
+            short2_entries: short2_entries.into_boxed_slice(),
+            index,
+            long_prefixes,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn table(&self) -> &SymbolTable {
+        &self.symbol_table
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn covers_all_bytes(&self) -> bool {
+        self.present_bytes[0] == u64::MAX
+            && self.present_bytes[1] == u64::MAX
+            && self.present_bytes[2] == u64::MAX
+            && self.present_bytes[3] == u64::MAX
+    }
+
+    /// True iff every byte present across `rows` has a single-byte fallback in this dictionary.
+    #[must_use]
+    pub(crate) fn covers_rows<'r, R: RowSource<'r>>(&self, rows: &R) -> bool {
+        if self.covers_all_bytes() {
+            return true;
+        }
+        for i in 0..rows.len() {
+            if let Some(row) = rows.row_opt(i) {
+                for &b in row {
+                    if self.single[usize::from(b)] == u16::MAX {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Encode `rows` into `row_token_offsets` and `payload` reusing caller-owned `short2`.
+    /// When `allow_long_prefixes` is `false` (required for `Delta16`), token-0 `LongPrefix`
+    /// matching is suppressed so every emitted code stays strictly `< body_count`.
+    pub(crate) fn encode_rows_uniform<'r, R: RowSource<'r>>(
+        &self,
+        rows: &R,
+        allow_long_prefixes: bool,
+        short2: &mut Short2Scratch,
+        row_token_offsets: &mut Vec<u32>,
+        payload: &mut Vec<u8>,
+    ) {
+        let lp =
+            (allow_long_prefixes && !self.long_prefixes.is_empty()).then_some(&self.long_prefixes);
+        let view = EncodeView {
+            symbol_table: &self.symbol_table,
+            single: &self.single,
+            index: &self.index,
+            long_prefixes: lp,
+        };
+        view.encode_rows_uniform(
+            rows,
+            &self.short2_entries,
+            short2,
+            row_token_offsets,
+            payload,
+        );
+    }
+}
+
+/// Borrowed zero-allocation encoder core shared by [`SymbolEncoder`] and
+/// [`PreparedSymbolEncoder`].
+#[derive(Clone, Copy)]
+struct EncodeView<'a> {
+    symbol_table: &'a SymbolTable,
+    single: &'a [u16; 256],
+    index: &'a PhraseIndex,
+    long_prefixes: Option<&'a PrefixHashMatcher>,
+}
+
+impl<'a> EncodeView<'a> {
+    fn encode_rows_uniform<'r, R: RowSource<'r>>(
+        self,
+        rows: &R,
+        short2_entries: &[(u16, u16)],
+        short2: &mut Short2Scratch,
+        row_token_offsets: &mut Vec<u32>,
+        payload: &mut Vec<u8>,
+    ) {
+        assert!(
+            row_token_offsets.is_empty(),
+            "callers pass a fresh offsets buffer so offsets start at token 0"
+        );
+        let base_len = payload.len();
+        let guard = short2.load_short2(short2_entries);
+        let lut: &[u16] = guard.lut();
+        match self.symbol_table.width {
+            SymbolWidth::U8 => {
+                self.encode_rows_u8_uniform(rows, lut, base_len, row_token_offsets, payload);
+            }
+            SymbolWidth::U12 => {
+                self.encode_rows_u12_uniform(rows, lut, row_token_offsets, payload);
+            }
+        }
+        assert_eq!(
+            row_token_offsets.len(),
+            rows.len() + 1,
+            "one token offset per row plus the end offset"
+        );
+        let total_tokens = row_token_offsets[rows.len()] as usize;
+        assert_eq!(
+            payload.len() - base_len,
+            self.symbol_table.payload_byte_len(total_tokens),
+            "the payload holds exactly the packed tokens the end offset counts"
+        );
+    }
+}
 
 /// Read-only phrase tables backing [`SymbolEncoder`], split from `&mut Short2Scratch` so
 /// [`Short2LutGuard`](super::index::Short2LutGuard) can borrow `short2` mutably while encoding.
@@ -95,7 +272,9 @@ impl<'a> SymbolEncoder<'a> {
     pub(crate) fn encode(&mut self, source: &[u8], out: &mut Vec<u8>) {
         out.clear();
         let guard = self.short2.load_short2(&self.tables.short2_entries);
-        self.tables.encode_with_lut(source, guard.lut(), out);
+        self.tables
+            .as_view()
+            .encode_with_lut(source, guard.lut(), out);
     }
 
     /// Batch-encode all rows of a uniform `Symbol` block using the unified 1-load direct
@@ -111,45 +290,32 @@ impl<'a> SymbolEncoder<'a> {
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
-        // Offsets are computed relative to `base_len` (`U8`) or a token count starting at 0 (`U12`),
-        // so callers may append directly into a non-empty wire buffer.
-        assert!(
-            row_token_offsets.is_empty(),
-            "callers pass a fresh offsets buffer so offsets start at token 0"
-        );
-        let base_len = payload.len();
-        // RAII guard populates and restores `short2` to all `u16::MAX` even if encoding unwinds.
-        let guard = self.short2.load_short2(&self.tables.short2_entries);
-        let lut: &[u16] = guard.lut();
-        match self.tables.symbol_table.width {
-            SymbolWidth::U8 => {
-                self.tables
-                    .encode_rows_u8_uniform(rows, lut, base_len, row_token_offsets, payload);
-            }
-            SymbolWidth::U12 => {
-                self.tables
-                    .encode_rows_u12_uniform(rows, lut, row_token_offsets, payload);
-            }
-        }
-        assert_eq!(
-            row_token_offsets.len(),
-            rows.len() + 1,
-            "one token offset per row plus the end offset"
-        );
-        let total_tokens = row_token_offsets[rows.len()] as usize;
-        assert_eq!(
-            payload.len() - base_len,
-            self.tables.symbol_table.payload_byte_len(total_tokens),
-            "the payload holds exactly the packed tokens the end offset counts"
+        self.tables.as_view().encode_rows_uniform(
+            rows,
+            &self.tables.short2_entries,
+            self.short2,
+            row_token_offsets,
+            payload,
         );
     }
 }
 
 impl EncoderTables<'_> {
+    #[inline]
+    fn as_view(&self) -> EncodeView<'_> {
+        EncodeView {
+            symbol_table: &self.symbol_table,
+            single: &self.single,
+            index: self.index,
+            long_prefixes: (!self.long_prefixes.is_empty()).then_some(&self.long_prefixes),
+        }
+    }
+}
+
+impl EncodeView<'_> {
     #[inline(always)]
-    fn match_long_prefix(&self, row: &[u8]) -> Option<(usize, u16)> {
-        self.long_prefixes
-            .match_row(row, |pi| self.symbol_table.long_prefix(pi))
+    fn match_long_prefix(&self, lp: &PrefixHashMatcher, row: &[u8]) -> Option<(usize, u16)> {
+        lp.match_row(row, |pi| self.symbol_table.long_prefix(pi))
             .map(|(plen, pi)| (plen, self.symbol_table.body_count() + narrow::<u16, _>(pi)))
     }
 
@@ -158,8 +324,8 @@ impl EncoderTables<'_> {
     fn encode_with_lut(&self, source: &[u8], lut: &[u16], out: &mut Vec<u8>) {
         match self.symbol_table.width {
             SymbolWidth::U8 => {
-                if !self.long_prefixes.is_empty()
-                    && let Some((plen, lp_code)) = self.match_long_prefix(source)
+                if let Some(lp) = self.long_prefixes
+                    && let Some((plen, lp_code)) = self.match_long_prefix(lp, source)
                 {
                     out.push(narrow(self.checked_any_code(lp_code)));
                     self.encode_u8_with(&source[plen..], lut, out);
@@ -170,8 +336,8 @@ impl EncoderTables<'_> {
             SymbolWidth::U12 => {
                 let mut pending = None;
                 let mut total_tokens = 0u32;
-                let tail = if !self.long_prefixes.is_empty()
-                    && let Some((plen, lp_code)) = self.match_long_prefix(source)
+                let tail = if let Some(lp) = self.long_prefixes
+                    && let Some((plen, lp_code)) = self.match_long_prefix(lp, source)
                 {
                     pending = Some(self.checked_any_code(lp_code));
                     total_tokens = 1;
@@ -203,23 +369,23 @@ impl EncoderTables<'_> {
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
-        if self.long_prefixes.is_empty() {
+        if let Some(lp) = self.long_prefixes {
             for row_index in 0..rows.len() {
                 row_token_offsets.push(narrow(payload.len() - base_len));
                 if let Some(row) = rows.row_opt(row_index) {
-                    self.encode_u8_with(row, lut, payload);
+                    if let Some((plen, lp_code)) = self.match_long_prefix(lp, row) {
+                        payload.push(narrow(self.checked_any_code(lp_code)));
+                        self.encode_u8_with(&row[plen..], lut, payload);
+                    } else {
+                        self.encode_u8_with(row, lut, payload);
+                    }
                 }
             }
         } else {
             for row_index in 0..rows.len() {
                 row_token_offsets.push(narrow(payload.len() - base_len));
                 if let Some(row) = rows.row_opt(row_index) {
-                    if let Some((plen, lp_code)) = self.match_long_prefix(row) {
-                        payload.push(narrow(self.checked_any_code(lp_code)));
-                        self.encode_u8_with(&row[plen..], lut, payload);
-                    } else {
-                        self.encode_u8_with(row, lut, payload);
-                    }
+                    self.encode_u8_with(row, lut, payload);
                 }
             }
         }
@@ -235,18 +401,11 @@ impl EncoderTables<'_> {
     ) {
         let mut pending = None;
         let mut total_tokens = 0u32;
-        if self.long_prefixes.is_empty() {
+        if let Some(lp) = self.long_prefixes {
             for row_index in 0..rows.len() {
                 row_token_offsets.push(total_tokens);
                 if let Some(row) = rows.row_opt(row_index) {
-                    self.encode_u12_stream(row, lut, payload, &mut pending, &mut total_tokens);
-                }
-            }
-        } else {
-            for row_index in 0..rows.len() {
-                row_token_offsets.push(total_tokens);
-                if let Some(row) = rows.row_opt(row_index) {
-                    let tail = if let Some((plen, lp_code)) = self.match_long_prefix(row) {
+                    let tail = if let Some((plen, lp_code)) = self.match_long_prefix(lp, row) {
                         let lp_code = self.checked_any_code(lp_code);
                         if let Some(first) = pending.take() {
                             push_u12_pair(first, lp_code, payload);
@@ -259,6 +418,13 @@ impl EncoderTables<'_> {
                         row
                     };
                     self.encode_u12_stream(tail, lut, payload, &mut pending, &mut total_tokens);
+                }
+            }
+        } else {
+            for row_index in 0..rows.len() {
+                row_token_offsets.push(total_tokens);
+                if let Some(row) = rows.row_opt(row_index) {
+                    self.encode_u12_stream(row, lut, payload, &mut pending, &mut total_tokens);
                 }
             }
         }
@@ -293,7 +459,7 @@ impl EncoderTables<'_> {
         self.index.for_each_match(
             source,
             self.symbol_table.table16.as_slice(),
-            &self.single,
+            self.single,
             short2,
             |code| out.push(narrow(self.checked_code(code))),
         );
@@ -364,7 +530,7 @@ impl EncoderTables<'_> {
             source,
             position,
             &self.symbol_table.table16[..],
-            &self.single,
+            self.single,
             short2,
         )
     }
@@ -372,7 +538,7 @@ impl EncoderTables<'_> {
     #[inline(always)]
     fn match_tail(&self, source: &[u8], position: usize, short2: &[u16]) -> (usize, u16) {
         self.index
-            .match_tail_lut(source, position, &self.single, short2)
+            .match_tail_lut(source, position, self.single, short2)
     }
 }
 

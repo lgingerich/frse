@@ -382,6 +382,7 @@ impl SymbolTable {
     pub(crate) fn validate_tokens_u8<const CHECK_NON_ASCII: bool>(
         &self,
         compressed: &[u8],
+        allow_long_prefix: bool,
         non_ascii_bits: &[u64; 64],
     ) -> Result<u64, FrseError> {
         let body_count = usize::from(self.body_count);
@@ -398,7 +399,7 @@ impl SymbolTable {
             return Ok(0);
         }
         let mut decoded = 0u64;
-        let tail = if self.prefix_count > 0 {
+        let tail = if allow_long_prefix && self.prefix_count > 0 {
             decoded += self.validate_token0_code::<CHECK_NON_ASCII>(
                 usize::from(compressed[0]),
                 symbol_count,
@@ -427,6 +428,7 @@ impl SymbolTable {
         &self,
         payload: &[u8],
         tokens: Range<usize>,
+        allow_long_prefix: bool,
         non_ascii_bits: &[u64; 64],
     ) -> Result<u64, FrseError> {
         let body_count = usize::from(self.body_count);
@@ -439,7 +441,7 @@ impl SymbolTable {
             return Ok(0);
         }
         let mut decoded = 0u64;
-        if self.prefix_count > 0 {
+        if allow_long_prefix && self.prefix_count > 0 {
             let code0 = read_u12_token(payload, token_index);
             decoded +=
                 self.validate_token0_code::<CHECK_NON_ASCII>(code0, symbol_count, non_ascii_bits)?;
@@ -644,13 +646,13 @@ mod tests {
         let (u8_tbl, lp0, _) = build_long_prefix_test_table(SymbolWidth::U8);
         assert_eq!(
             u8_tbl
-                .validate_tokens_u8::<false>(&[2, 1], &empty_bits)
+                .validate_tokens_u8::<false>(&[2, 1], true, &empty_bits)
                 .expect("tok0 long prefix"),
             (lp0.len() + 2) as u64
         );
         for bad in [&[0u8, 2][..], &[2u8, 3][..]] {
             assert!(matches!(
-                u8_tbl.validate_tokens_u8::<false>(bad, &empty_bits),
+                u8_tbl.validate_tokens_u8::<false>(bad, true, &empty_bits),
                 Err(FrseError::CorruptBlock {
                     detail: "long prefix token is only valid as token 0 of a row"
                 })
@@ -661,14 +663,19 @@ mod tests {
         let ok_stream = pack_u12_codes(&[2, 1]);
         assert_eq!(
             u12_tbl
-                .validate_tokens_u12::<false>(&ok_stream, 0..2, &empty_bits)
+                .validate_tokens_u12::<false>(&ok_stream, 0..2, true, &empty_bits)
                 .expect("u12 tok0 long prefix"),
             (lp0.len() + 2) as u64
         );
         for bad_codes in [&[0u16, 2][..], &[2u16, 0, 3][..]] {
             let stream = pack_u12_codes(bad_codes);
             assert!(matches!(
-                u12_tbl.validate_tokens_u12::<false>(&stream, 0..bad_codes.len(), &empty_bits),
+                u12_tbl.validate_tokens_u12::<false>(
+                    &stream,
+                    0..bad_codes.len(),
+                    true,
+                    &empty_bits
+                ),
                 Err(FrseError::CorruptBlock {
                     detail: "long prefix token is only valid as token 0 of a row"
                 })

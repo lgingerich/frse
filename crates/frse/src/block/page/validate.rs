@@ -6,6 +6,7 @@ use super::{
     for_each_packed_range_chunk,
 };
 use crate::block::layout::{ResidualLayout, SectionSpan, ValidatedLayout};
+use crate::block::shared_dict::FrseSharedDict;
 use crate::block::{DELTA16_GROUP_SIZE, DecodeOptions};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
@@ -15,9 +16,16 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 
-pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage<'a>, FrseError> {
+pub(super) fn open<'a>(
+    bytes: &'a [u8],
+    external_dict: Option<&'a FrseSharedDict>,
+    opts: &DecodeOptions,
+) -> Result<FrsePage<'a>, FrseError> {
     let layout = ValidatedLayout::parse_verified(bytes, opts.require_checksum)?;
     let header = layout.header();
+    if header.external_symbol_table() && external_dict.is_none() {
+        return Err(FrseError::MissingSharedDict);
+    }
 
     if header.num_rows > opts.rows_max {
         return Err(FrseError::LimitExceeded {
@@ -38,7 +46,14 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
         });
     }
 
-    let page = FrsePage { bytes, layout };
+    let page = FrsePage {
+        bytes,
+        layout,
+        external_dict: header
+            .external_symbol_table()
+            .then_some(external_dict)
+            .flatten(),
+    };
     validate_validity_section(page)?;
 
     match page.kind() {
@@ -427,6 +442,7 @@ fn validate_framed_residuals(
             };
             validate_symbol_residuals(
                 vf.fp.slice(symbol_table),
+                vf.fp.external_dict,
                 vf.fp.slice(payload),
                 vf.fp.num_rows(),
                 len_spec,
@@ -558,15 +574,18 @@ fn validate_symbol_rows_inner<const IS_U12: bool, const CHECK_NON_ASCII: bool>(
                 }
                 continue;
             }
+            let allow_long_prefix = len_spec.prefix_lens.is_none();
             let decoded = if IS_U12 {
                 sym_table.validate_tokens_u12::<CHECK_NON_ASCII>(
                     stream,
                     tok_pos..tok_end,
+                    allow_long_prefix,
                     non_ascii_bits,
                 )?
             } else {
                 sym_table.validate_tokens_u8::<CHECK_NON_ASCII>(
                     &stream[tok_pos..tok_end],
+                    allow_long_prefix,
                     non_ascii_bits,
                 )?
             };
@@ -583,26 +602,55 @@ fn validate_symbol_rows_inner<const IS_U12: bool, const CHECK_NON_ASCII: bool>(
 
 fn validate_symbol_residuals(
     sym_section: &[u8],
+    external_dict: Option<&FrseSharedDict>,
     payload_section: &[u8],
     num_rows: u32,
     len_spec: RowLengthSpec<'_>,
     check_ascii: bool,
 ) -> Result<(), FrseError> {
+    if let Some(dict) = external_dict {
+        return validate_symbol_payload_with_table(
+            dict.symbol_table(),
+            true,
+            payload_section,
+            num_rows,
+            len_spec,
+            check_ascii,
+        );
+    }
     let mut sym_reader = WireReader::new(sym_section);
     let mut sym_table = SymbolTable::empty();
     sym_table.reload_from_wire(&mut sym_reader)?;
     sym_reader.finish()?;
+    validate_symbol_payload_with_table(
+        &sym_table,
+        false,
+        payload_section,
+        num_rows,
+        len_spec,
+        check_ascii,
+    )
+}
+
+fn validate_symbol_payload_with_table(
+    sym_table: &SymbolTable,
+    is_external: bool,
+    payload_section: &[u8],
+    num_rows: u32,
+    len_spec: RowLengthSpec<'_>,
+    check_ascii: bool,
+) -> Result<(), FrseError> {
     if sym_table.body_count() == 0 {
         return Err(FrseError::CorruptBlock {
             detail: "Symbol block cannot have an empty symbol dictionary",
         });
     }
-    if len_spec.prefix_lens.is_some() && sym_table.has_long_prefixes() {
+    if !is_external && len_spec.prefix_lens.is_some() && sym_table.has_long_prefixes() {
         return Err(FrseError::CorruptBlock {
             detail: "Delta16 Symbol block cannot contain LongPrefix entries",
         });
     }
-    if check_ascii && !sym_table.prefix_bytes_is_ascii() {
+    if !is_external && check_ascii && !sym_table.prefix_bytes_is_ascii() {
         return Err(FrseError::CorruptBlock {
             detail: "all_ascii flag set with non-ASCII symbol long prefix",
         });
@@ -648,7 +696,7 @@ fn validate_symbol_residuals(
             detail: "non-zero padding nibble after trailing U12 symbol code",
         });
     }
-    validate_symbol_rows(&sym_table, tok_counts, stream, len_spec, check_ascii)
+    validate_symbol_rows(sym_table, tok_counts, stream, len_spec, check_ascii)
 }
 
 fn validate_radix_clean_row(
