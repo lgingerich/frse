@@ -641,11 +641,6 @@ fn validate_symbol_residuals(
             detail: "Delta16 Symbol block cannot contain LongPrefix entries",
         });
     }
-    if check_ascii && !sym_table.prefix_bytes_is_ascii() {
-        return Err(FrseError::CorruptBlock {
-            detail: "all_ascii flag set with non-ASCII symbol long prefix",
-        });
-    }
 
     if payload_section.len() < size_of::<u32>() {
         return Err(FrseError::Truncated {

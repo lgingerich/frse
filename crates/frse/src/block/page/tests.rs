@@ -3612,3 +3612,172 @@ fn frse_encoder_symbol_cache_respects_non_ascii_and_delta16() {
         .expect("encode p2");
     assert_eq!(open_and_decode_all(&buf2), p2);
 }
+
+#[test]
+fn frse_encoder_symbol_cache_guards_tiny_page_and_determinism() {
+    use crate::FrseEncoder;
+
+    let mk_urls = |start: usize, count: usize| -> Vec<Vec<u8>> {
+        const CATS: [&str; 4] = ["books", "music", "video", "games"];
+        (start..start + count)
+            .map(|i| {
+                let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+                format!(
+                    "https://cdn.service-alpha.example.com/v2/catalog/region-{}/{}/item-{:06}?ref=home&lang=en",
+                    h % 19,
+                    CATS[(h as usize) % CATS.len()],
+                    h % 1_000_000,
+                )
+                .into_bytes()
+            })
+            .collect()
+    };
+
+    // 1. Tiny Page 0 (< 8 KiB) must not populate the cache and poison Page 1.
+    let mut enc = FrseEncoder::new();
+    let tiny = mk_urls(0, 64);
+    let tiny_refs: Vec<&[u8]> = tiny.iter().map(Vec::as_slice).collect();
+    let buf_tiny = enc
+        .encode(EncodeInput::slices(&tiny_refs))
+        .expect("encode tiny");
+    let big = mk_urls(64, 1024);
+    let big_refs: Vec<&[u8]> = big.iter().map(Vec::as_slice).collect();
+    let buf_big = enc
+        .encode(EncodeInput::slices(&big_refs))
+        .expect("encode big");
+    assert_ne!(
+        extract_symbol_table_wire(&buf_tiny),
+        extract_symbol_table_wire(&buf_big),
+        "tiny Page 0 (< 8 KiB) must not populate symbol_cache for subsequent large pages"
+    );
+
+    // 2. with_symbol_cache(false) and reset_cache() produce byte-identical deterministic output.
+    let p0 = mk_urls(0, 1024);
+    let p1 = mk_urls(1024, 1024);
+    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
+    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
+    let fresh_p1 = FrseCodec::default()
+        .encode(&p1_refs)
+        .expect("fresh encode p1");
+
+    let mut uncached = FrseEncoder::new().with_symbol_cache(false);
+    assert!(!uncached.symbol_cache_enabled());
+    let _ = uncached.encode(EncodeInput::slices(&p0_refs)).expect("p0");
+    let uncached_p1 = uncached.encode(EncodeInput::slices(&p1_refs)).expect("p1");
+    assert_eq!(uncached_p1.as_bytes(), fresh_p1.as_bytes());
+
+    let mut reset_enc = FrseEncoder::new();
+    let _ = reset_enc.encode(EncodeInput::slices(&p0_refs)).expect("p0");
+    reset_enc.reset_cache();
+    let reset_p1 = reset_enc.encode(EncodeInput::slices(&p1_refs)).expect("p1");
+    assert_eq!(reset_p1.as_bytes(), fresh_p1.as_bytes());
+}
+
+#[test]
+fn frse_encoder_symbol_cache_rejects_oversized_table_on_small_trailing_page() {
+    use crate::FrseEncoder;
+
+    const WORDS: [&str; 16] = [
+        "Warehouse",
+        "Customer",
+        "OrderLine",
+        "Shipment",
+        "Invoice",
+        "Catalog",
+        "Payment",
+        "Tracking",
+        "Supplier",
+        "Discount",
+        "Quantity",
+        "Priority",
+        "Manifest",
+        "Terminal",
+        "Dispatch",
+        "Checkout",
+    ];
+    let mut enc_u12 = FrseEncoder::new();
+    let large_u12: Vec<Vec<u8>> = (0u64..4096)
+        .map(|i| {
+            let h = i.wrapping_mul(0x517C_C1B7_2722_0A95) >> 16;
+            format!(
+                "{}:{}|{}#{}@{}[{:05}]?z={}&x={}&q={:04}~END!",
+                WORDS[(h as usize) & 15],
+                WORDS[((h >> 4) as usize) & 15],
+                WORDS[((h >> 8) as usize) & 15],
+                (h >> 12) % 199,
+                WORDS[((h >> 16) as usize) & 15],
+                h % 99_999,
+                (h >> 20) % 29,
+                WORDS[((h >> 24) as usize) & 15],
+                (h >> 28) % 9973,
+            )
+            .into_bytes()
+        })
+        .collect();
+    let large_refs: Vec<&[u8]> = large_u12.iter().map(Vec::as_slice).collect();
+    let buf_large = enc_u12
+        .encode(EncodeInput::slices(&large_refs))
+        .expect("encode large u12");
+    let trailing_refs: Vec<&[u8]> = large_u12[..128].iter().map(Vec::as_slice).collect();
+    let buf_trailing = enc_u12
+        .encode(EncodeInput::slices(&trailing_refs))
+        .expect("encode trailing");
+    assert_eq!(open_and_decode_all(&buf_trailing), large_u12[..128]);
+    assert!(
+        extract_symbol_table_wire(&buf_trailing).len()
+            < extract_symbol_table_wire(&buf_large).len(),
+        "small trailing page must retrain instead of embedding an oversized cached table"
+    );
+}
+
+#[test]
+fn frse_encoder_symbol_cache_preserves_all_ascii_with_unused_non_ascii_long_prefix() {
+    use crate::FrseEncoder;
+
+    // Page 0 has a mix of a non-ASCII LongPrefix group ("café-résumé-...") and an ASCII group
+    // ("alpha-omega-..."), so its cached SymbolTable has a non-ASCII LongPrefix entry.
+    // Page 1 has ONLY the ASCII group: it can hit the cache and MUST keep is_ascii() == true.
+    let mut enc = FrseEncoder::new();
+    let p0: Vec<Vec<u8>> = (0u64..1024)
+        .map(|i| {
+            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            if i % 2 == 0 {
+                format!(
+                    "café-résumé-long-prefix-segment/region-{}/item-{:06}?ref=home",
+                    h % 19,
+                    h % 1_000_000,
+                )
+                .into_bytes()
+            } else {
+                format!(
+                    "alpha-omega-long-prefix-segment/region-{}/item-{:06}?ref=home",
+                    h % 19,
+                    h % 1_000_000,
+                )
+                .into_bytes()
+            }
+        })
+        .collect();
+    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
+    let buf0 = enc.encode(EncodeInput::slices(&p0_refs)).expect("p0");
+    assert!(!buf0.as_page().is_ascii());
+
+    let p1: Vec<Vec<u8>> = (1024u64..2048)
+        .map(|i| {
+            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            format!(
+                "alpha-omega-long-prefix-segment/region-{}/item-{:06}?ref=home",
+                h % 19,
+                h % 1_000_000,
+            )
+            .into_bytes()
+        })
+        .collect();
+    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
+    let buf1 = enc.encode(EncodeInput::slices(&p1_refs)).expect("p1");
+    assert!(
+        buf1.as_page().is_ascii(),
+        "pure-ASCII Page 1 must preserve FLAG_ALL_ASCII even when cached table has unused non-ASCII entries"
+    );
+    assert_eq!(open_and_decode_all(&buf1), p1);
+}

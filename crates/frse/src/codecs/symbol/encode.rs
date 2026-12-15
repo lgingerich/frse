@@ -54,7 +54,8 @@ impl PreparedSymbolEncoder {
                 0 => unreachable!("SymbolTable body phrases are at least one byte long"),
             }
         }
-        let mut index = PhraseIndex::with_buckets(SYMBOLS_MAX);
+        let buckets = body_count.next_power_of_two().clamp(64, SYMBOLS_MAX);
+        let mut index = PhraseIndex::with_buckets(buckets);
         if symbol_table.len_max >= 3 {
             let mut scratch = IndexBuildScratch::new();
             index.rebuild_from_phrases(
@@ -110,6 +111,65 @@ impl PreparedSymbolEncoder {
             }
         }
         true
+    }
+
+    /// Probe a small stratified sample of `rows` (~4 KiB / up to 64 valid non-empty rows, capped
+    /// at 256 row visits so 99.9%-NULL pages stay `O(1)`) to reject uncovered bytes and severe
+    /// distribution drift before committing to a full-page cached encode.
+    ///
+    /// Returns `None` if an uncovered byte is encountered; otherwise returns
+    /// `Some((sample_raw_bytes, sample_stream_bytes))`.
+    #[must_use]
+    pub(crate) fn probe_sample<'r, R: RowSource<'r>>(
+        &self,
+        rows: &R,
+        allow_long_prefixes: bool,
+        short2: &mut Short2Scratch,
+    ) -> Option<(usize, usize)> {
+        const TARGET_ROWS: usize = 64;
+        const TARGET_BYTES: usize = 4 * 1024;
+        const MAX_VISITS: usize = 256;
+
+        let n = rows.len();
+        if n == 0 {
+            return Some((0, 0));
+        }
+        let lp =
+            (allow_long_prefixes && !self.long_prefixes.is_empty()).then_some(&self.long_prefixes);
+        let view = EncodeView {
+            symbol_table: &self.symbol_table,
+            single: &self.single,
+            index: &self.index,
+            long_prefixes: lp,
+        };
+        let guard = short2.load_short2(&self.short2_entries);
+        let lut = guard.lut();
+        let step = (n / TARGET_ROWS).max(1);
+        let mut sample_raw = 0usize;
+        let mut sample_tokens = 0usize;
+        let mut sampled_rows = 0usize;
+        let mut visits = 0usize;
+        let mut idx = 0usize;
+        while idx < n
+            && sampled_rows < TARGET_ROWS
+            && sample_raw < TARGET_BYTES
+            && visits < MAX_VISITS
+        {
+            visits += 1;
+            if let Some(row) = rows.row_opt(idx)
+                && !row.is_empty()
+            {
+                let tokens = view.try_count_row_tokens(row, lut)?;
+                sample_raw += row.len();
+                sample_tokens += tokens;
+                sampled_rows += 1;
+            }
+            idx = idx.saturating_add(step);
+        }
+        Some((
+            sample_raw,
+            self.symbol_table.payload_byte_len(sample_tokens),
+        ))
     }
 
     /// Encode `rows` into `row_token_offsets` and `payload` reusing caller-owned `short2`.
@@ -522,6 +582,38 @@ impl EncodeView<'_> {
 
         *pending = pending_code;
         *total_tokens = token_count;
+    }
+
+    /// Count tokens for one row without writing output, returning `None` immediately if any byte
+    /// lacks a single-byte fallback (`u16::MAX`).
+    fn try_count_row_tokens(&self, row: &[u8], short2: &[u16]) -> Option<usize> {
+        let mut tokens = 0usize;
+        let tail = if let Some(lp) = self.long_prefixes
+            && let Some((plen, _)) = self.match_long_prefix(lp, row)
+        {
+            tokens = 1;
+            &row[plen..]
+        } else {
+            row
+        };
+        let mut pos = 0usize;
+        while pos + 8 <= tail.len() {
+            let (len, code) = self.match_fast8(tail, pos, short2);
+            if code == u16::MAX {
+                return None;
+            }
+            pos += len;
+            tokens += 1;
+        }
+        while pos < tail.len() {
+            let (len, code) = self.match_tail(tail, pos, short2);
+            if code == u16::MAX {
+                return None;
+            }
+            pos += len;
+            tokens += 1;
+        }
+        Some(tokens)
     }
 
     #[inline(always)]

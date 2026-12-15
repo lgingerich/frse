@@ -514,13 +514,6 @@ impl SymbolTable {
         }
     }
 
-    /// True iff every byte across all `LongPrefix` entries is ASCII (`<= 0x7F`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn prefix_bytes_is_ascii(&self) -> bool {
-        self.prefix_bytes.is_ascii()
-    }
-
     /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).
     ///
     /// Active entries zero-pad unused tail bytes in `table16`, so a single contiguous SIMD
