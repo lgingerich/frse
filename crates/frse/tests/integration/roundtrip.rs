@@ -726,15 +726,15 @@ fn encoding_is_deterministic() {
 fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     // 1. Direct/Sym/U12: generate rich natural text + explicit duplicate rows spaced by odd-length
     //    rows so identical strings land on both even and odd U12 token offsets.
-    let column = generate_column(Regime::NaturalText, 512 * 1024);
+    let column = generate_column(Regime::NaturalText, 1024 * 1024);
     let base_rows = column.rows();
-    let mut direct_storage: Vec<Vec<u8>> = Vec::with_capacity(1600);
+    let mut direct_storage: Vec<Vec<u8>> = Vec::with_capacity(4800);
     let probe_a = b"The quick brown fox jumps over the lazy dog near the river!".to_vec();
     let probe_b = b"short".to_vec();
     let probe_c = b"x".to_vec();
     let mut dup_a = Vec::new();
     let mut dup_b = Vec::new();
-    for row_idx in 0..1600 {
+    for row_idx in 0..4800 {
         if row_idx % 64 == 0 || row_idx % 64 == 1 || row_idx % 64 == 63 {
             dup_a.push(u32::try_from(direct_storage.len()).unwrap());
             direct_storage.push(probe_a.clone());

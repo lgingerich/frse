@@ -9,4 +9,5 @@
 
 pub(crate) mod mini_block;
 pub(crate) mod radix;
+pub(crate) mod row_lz;
 pub(crate) mod symbol;

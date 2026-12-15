@@ -32,6 +32,7 @@ mod property_differential;
 mod query_surface;
 mod roundtrip;
 mod row_bounds;
+mod row_lz;
 mod shared_dict;
 mod wire_golden;
 mod wire_safety;

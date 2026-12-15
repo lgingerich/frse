@@ -107,6 +107,7 @@ pub(in crate::block) const fn framed_section_count(spec: FramedSectionSpec) -> u
         ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
             1 + (has_rows as usize) + (spec.has_exceptions as usize)
         }
+        ResidualMode::RowLz => has_rows as usize,
     };
     count
 }
@@ -586,6 +587,14 @@ mod tests {
                     "{label}: Radix total"
                 );
                 expected
+            }
+            ResidualLayout::RowLz { payload } => {
+                assert_eq!(
+                    read_slot(bytes, SLOT_RESIDUALS),
+                    payload.len as usize,
+                    "{label}: RowLz"
+                );
+                payload.len as usize
             }
         }
     }

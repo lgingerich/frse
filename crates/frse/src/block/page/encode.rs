@@ -1347,7 +1347,14 @@ fn emit_framed_residuals_into<'a, R: RowSource<'a>>(
     }
     let trained = (!ctx.skip_symbol)
         .then(|| SymbolTable::train(residuals, ctx.config, mine_long_prefixes, ctx.scratch));
-    emit_symbol_or_radix_or_raw_into(residuals, raw, trained, deferred_radix, builder)
+    emit_symbol_or_radix_or_raw_into(
+        residuals,
+        raw,
+        trained,
+        deferred_radix,
+        ctx.config.allow_row_lz(),
+        builder,
+    )
 }
 
 #[inline]

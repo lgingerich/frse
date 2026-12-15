@@ -31,6 +31,7 @@ use crate::codecs::radix::{
     SkeletonSimdRegisters, decode_radix64_scalar, decode_radix64_simd,
     nibble16_compressed_contains_simd,
 };
+use crate::codecs::row_lz::decode_row_lz;
 use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
 use crate::codecs::symbol::{
     NeedleHeads, SymbolTable, Verdict, symbol_early_exit_compare, symbol_early_exit_ends_with,
@@ -747,7 +748,7 @@ fn filter_eq_framed(
                     return filter_eq_direct_radix(scan, target_len, body_needle, out);
                 }
             }
-            ResidualLayout::Empty | ResidualLayout::Raw { .. } => {}
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } | ResidualLayout::RowLz { .. } => {}
         }
     }
     filter_framed_rows(scan, out, LenRange::exact(target_len), |row| {
@@ -1352,7 +1353,10 @@ fn filter_contains_framed(
             {
                 return filter_contains_direct_radix(scan, needle, out);
             }
-            ResidualLayout::Empty | ResidualLayout::Raw { .. } | ResidualLayout::Radix { .. } => {}
+            ResidualLayout::Empty
+            | ResidualLayout::Raw { .. }
+            | ResidualLayout::Radix { .. }
+            | ResidualLayout::RowLz { .. } => {}
         }
     }
     if let ResidualLayout::Symbol { symbol_table, .. } = scan.fp.layout.residuals
@@ -1926,7 +1930,60 @@ fn filter_framed_rows(
             Ok(())
         }
         ResidualLayout::Radix { .. } => filter_framed_radix(scan, lens, plens, out, &mut matcher),
+        ResidualLayout::RowLz { payload } => {
+            filter_framed_row_lz(scan, lens, plens, payload, out, &mut matcher)
+        }
     }
+}
+
+fn filter_framed_row_lz<P: FnMut(&[u8]) -> bool>(
+    scan: FramedScan<'_>,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    payload: crate::block::layout::SectionSpan,
+    out: &mut [u64],
+    matcher: &mut RowMatcher<P>,
+) -> Result<(), FrseError> {
+    let lz_view = scan.fp.row_lz_view(payload)?;
+    let cp = scan.fp.const_prefix();
+    let mut gbuf = GroupLens::new();
+    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let glen = gbuf.unpack(g, lens, plens);
+        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
+        comp_offs[0] = lz_view.comp_lens.group_cum(g) as usize;
+        for i in 0..glen {
+            comp_offs[i + 1] = comp_offs[i] + clen_buf[i] as usize;
+        }
+        *out_word = if plens.is_some() {
+            matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
+                decode_row_lz(
+                    lz_view.dict,
+                    &lz_view.stream[comp_offs[lane]..comp_offs[lane + 1]],
+                    dst,
+                );
+            })
+        } else {
+            matcher.scan_direct_word(
+                active,
+                &gbuf.rlens,
+                |_| cp,
+                |lane, dst| {
+                    decode_row_lz(
+                        lz_view.dict,
+                        &lz_view.stream[comp_offs[lane]..comp_offs[lane + 1]],
+                        dst,
+                    );
+                },
+            )
+        };
+    }
+    Ok(())
 }
 
 fn filter_framed_raw<P: FnMut(&[u8]) -> bool>(

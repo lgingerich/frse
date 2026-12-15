@@ -40,6 +40,7 @@ use crate::codecs::radix::{
     Alphabet16, Alphabet64, PackedAlphabet, RadixExceptions, SkeletonTemplate,
     decode_nibble16_scalar, decode_radix64_scalar,
 };
+use crate::codecs::row_lz::{RowLzPayloadView, decode_row_lz};
 use crate::codecs::symbol::{
     SymbolTable, symbol_early_exit_compare, symbol_early_exit_compare_lcp,
 };
@@ -405,7 +406,9 @@ pub(super) fn whole_dict_flat_payload(
             dict_span.offset + payload.offset,
         ),
         ResidualLayout::Empty => (Some(&[]), dict_span.offset + dict_span.len),
-        ResidualLayout::Symbol { .. } | ResidualLayout::Radix { .. } => (None, 0),
+        ResidualLayout::Symbol { .. }
+        | ResidualLayout::Radix { .. }
+        | ResidualLayout::RowLz { .. } => (None, 0),
     }
 }
 
@@ -1043,6 +1046,14 @@ impl<'a> FramedPage<'a> {
         payload: SectionSpan,
     ) -> Result<SymbolPayloadView<'a>, FrseError> {
         SymbolPayloadView::open_trusted(self.slice(payload), self.num_rows())
+    }
+
+    #[inline(always)]
+    pub(super) fn row_lz_view(
+        self,
+        payload: SectionSpan,
+    ) -> Result<RowLzPayloadView<'a>, FrseError> {
+        RowLzPayloadView::open_trusted(self.slice(payload), self.num_rows())
     }
 
     #[inline]
@@ -2212,6 +2223,19 @@ fn sorted_binary_search_direct(
                 cmp_direct_radix_row(ctx, row, &rbuf, row & 63, target)
             })
         }),
+        ResidualLayout::RowLz { payload } => {
+            let lz_view = dict.row_lz_view(payload)?;
+            let cp_len = dict.cp_len();
+            let mut scratch = Vec::new();
+            Ok(bsearch_direct(start_id, count, |mid| {
+                let row = mid as usize;
+                let rlen = lens.offset_and_len_at(row).1;
+                let res_len = RawPayloadView::row_res_len(rlen, cp_len, 0);
+                scratch.resize(res_len, 0);
+                decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row), &mut scratch);
+                scratch.as_slice().cmp(target)
+            }))
+        }
     }
 }
 
@@ -2250,27 +2274,7 @@ fn sorted_binary_search_delta16(
         ResidualLayout::Symbol {
             symbol_table,
             payload,
-        } => {
-            let sym_view = dict.symbol_view(payload)?;
-            let mut cached_g = usize::MAX;
-            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-            Ok(dict.with_symbol_table(symbol_table, |table| {
-                bsearch_delta16(bounds, plens, target, |row, rhs| {
-                    let g = row >> 6;
-                    if g != cached_g {
-                        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                        cached_g = g;
-                    }
-                    let lane = row & 63;
-                    symbol_early_exit_compare_lcp(
-                        table,
-                        sym_view.stream,
-                        tok_offs[lane]..tok_offs[lane + 1],
-                        rhs,
-                    )
-                })
-            }))
-        }
+        } => sorted_bsearch_delta16_symbol(dict, bounds, plens, target, (symbol_table, payload)),
         ResidualLayout::Radix { .. } => dict.with_radix_ctx(|ctx| {
             let mut cached_g = usize::MAX;
             let mut rbuf = RadixGroupBuf::new();
@@ -2290,7 +2294,48 @@ fn sorted_binary_search_delta16(
                 )
             })
         }),
+        ResidualLayout::RowLz { payload } => {
+            let lz_view = dict.row_lz_view(payload)?;
+            let cp_len = dict.cp_len();
+            let mut scratch = Vec::new();
+            Ok(bsearch_delta16(bounds, plens, target, |row, rhs| {
+                let rlen = lens.offset_and_len_at(row).1;
+                let plen = plens.offset_and_len_at(row).1;
+                let res_len = RawPayloadView::row_res_len(rlen, cp_len, plen);
+                scratch.resize(res_len, 0);
+                decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row), &mut scratch);
+                slice_cmp_lcp(&scratch, rhs)
+            }))
+        }
     }
+}
+
+fn sorted_bsearch_delta16_symbol(
+    dict: FramedPage<'_>,
+    bounds: std::ops::Range<u32>,
+    plens: IndexedPackedU32<'_>,
+    target: &[u8],
+    (symbol_table, payload): (super::layout::SectionSpan, super::layout::SectionSpan),
+) -> Result<Result<u32, u32>, FrseError> {
+    let sym_view = dict.symbol_view(payload)?;
+    let mut cached_g = usize::MAX;
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    Ok(dict.with_symbol_table(symbol_table, |table| {
+        bsearch_delta16(bounds, plens, target, |row, rhs| {
+            let g = row >> 6;
+            if g != cached_g {
+                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                cached_g = g;
+            }
+            let lane = row & 63;
+            symbol_early_exit_compare_lcp(
+                table,
+                sym_view.stream,
+                tok_offs[lane]..tok_offs[lane + 1],
+                rhs,
+            )
+        })
+    }))
 }
 
 /// First index `i` in `0..=dict_count` with `entry[i] >= target` (strictly sorted unique).

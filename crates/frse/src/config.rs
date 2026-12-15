@@ -108,6 +108,8 @@ const ABLATION_NO_RMP: u16 = 1 << 6;
 const ABLATION_FORCE_DELTA16: u16 = 1 << 7;
 #[cfg(feature = "ablation")]
 const ABLATION_FORCE_WHOLE_DICT: u16 = 1 << 8;
+#[cfg(feature = "ablation")]
+const ABLATION_NO_ROW_LZ: u16 = 1 << 9;
 
 impl Default for CodecConfig {
     fn default() -> Self {
@@ -429,6 +431,20 @@ impl CodecConfig {
         self
     }
 
+    /// Enable or disable Stage 2 `RowLz` residuals (benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_row_lz_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_ROW_LZ;
+        } else {
+            self.ablation_disable |= ABLATION_NO_ROW_LZ;
+        }
+        self
+    }
+
     #[inline]
     pub(crate) const fn allow_whole_dictionary(&self) -> bool {
         self.whole_dictionary
@@ -511,6 +527,18 @@ impl CodecConfig {
         #[cfg(feature = "ablation")]
         {
             (self.ablation_disable & ABLATION_NO_RADIX) == 0
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn allow_row_lz(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & ABLATION_NO_ROW_LZ) == 0
         }
         #[cfg(not(feature = "ablation"))]
         {

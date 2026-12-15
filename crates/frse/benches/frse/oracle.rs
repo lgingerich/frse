@@ -163,6 +163,7 @@ mod inner {
             ResidualMode::SkeletonNibble16 => s.push_str("Skel16"),
             ResidualMode::Nibble16 => s.push_str("Nib16"),
             ResidualMode::Radix64 => s.push_str("R64"),
+            ResidualMode::RowLz => s.push_str("RowLz"),
             ResidualMode::Symbol => {
                 if bd.is_u12() {
                     s.push_str("Sym12");
@@ -317,7 +318,7 @@ mod inner {
             .map(|(_, c)| FrseEncoder::with_config(*c))
             .collect();
 
-        let ablation_specs: [(&str, CodecConfig); 10] = [
+        let ablation_specs: [(&str, CodecConfig); 11] = [
             ("Full (Balanced)", CodecConfig::default()),
             ("Best (0% margin)", best_cfg),
             (
@@ -348,6 +349,7 @@ mod inner {
                 "- Radix (all)",
                 CodecConfig::default().with_radix_enabled(false),
             ),
+            ("- RowLz", CodecConfig::default().with_row_lz_enabled(false)),
             (
                 "- U12 (U8 only)",
                 CodecConfig::default()

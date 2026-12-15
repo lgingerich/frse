@@ -19,6 +19,7 @@ use crate::codecs::radix::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
+use crate::codecs::row_lz::{RowLzPayloadView, decode_row_lz, decode_row_lz_prefix};
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
@@ -664,7 +665,45 @@ fn decode_framed_targets(
                 );
             });
         }),
+        ResidualLayout::RowLz { payload } => {
+            decode_framed_targets_row_lz(fp, lens, plens, payload, targets)
+        }
     }
+}
+
+fn decode_framed_targets_row_lz(
+    fp: FramedPage<'_>,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    payload: crate::block::layout::SectionSpan,
+    targets: RowTargets<'_>,
+) -> Result<(), FrseError> {
+    let cp = fp.const_prefix();
+    let lz_view = fp.row_lz_view(payload)?;
+    let mut cached_g = usize::MAX;
+    let mut gbuf = GroupLens::new();
+    targets.for_each(|row_idx, dst| {
+        let g = row_idx >> 6;
+        if g != cached_g {
+            if let Some(p) = plens {
+                let _ = gbuf.unpack(g, lens, Some(p));
+            }
+            cached_g = g;
+        }
+        let lane = row_idx & 63;
+        let base = g * PACKED_GROUP_SIZE;
+        decode_framed_row_from_group(
+            cp,
+            &gbuf,
+            lane,
+            dst,
+            |k, d| {
+                let _ = decode_row_lz_prefix(lz_view.dict, lz_view.row_comp_slice(base + k), d);
+            },
+            |d| decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row_idx), d),
+        );
+    });
+    Ok(())
 }
 
 fn decode_framed_targets_symbol(
@@ -747,6 +786,21 @@ fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target: &mut [u8])
                     &mut target[cp.len()..],
                 );
             });
+        }
+        ResidualLayout::RowLz { payload } if plens.is_none() => {
+            // Strict O(1) fast path for `Direct + RowLz`.
+            if !cp.is_empty() {
+                target[..cp.len()].copy_from_slice(cp);
+                if target.len() == cp.len() {
+                    return;
+                }
+            }
+            let lz_view = fp.row_lz_view(payload).expect("trusted row_lz payload");
+            decode_row_lz(
+                lz_view.dict,
+                lz_view.row_comp_slice(row_id),
+                &mut target[cp.len()..],
+            );
         }
         _ => decode_framed_targets(
             fp,
@@ -1147,7 +1201,111 @@ fn decode_framed_range(
             None => decode_direct_radix_range(ctx, row_lens, r, out),
             Some(plens) => decode_delta16_radix_range(ctx, row_lens, plens, r, out),
         }),
+        ResidualLayout::RowLz { payload } => {
+            let lz_view = fp.row_lz_view(payload)?;
+            Ok(match plens {
+                None => decode_direct_row_lz_range(lz_view, row_lens, cp, r, out),
+                Some(plens) => decode_delta16_row_lz_range(lz_view, row_lens, plens, cp, r, out),
+            })
+        }
     }
+}
+
+fn decode_direct_row_lz_range(
+    lz_view: RowLzPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let cp_len = cp.len();
+    let mut write_off = 0usize;
+    let mut out_row = 0usize;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut cur = range.start;
+    while cur < range.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
+        let mut comp_pos = lz_view.comp_lens.group_cum(g) as usize;
+        for &cl in &clen_buf[..lane] {
+            comp_pos += cl as usize;
+        }
+        let take = (glen - lane).min(range.end - cur);
+        for idx in lane..lane + take {
+            let rlen = rlen_buf[idx] as usize;
+            let clen = clen_buf[idx] as usize;
+            if rlen > 0 {
+                if cp_len > 0 {
+                    out.output[write_off..write_off + cp_len].copy_from_slice(cp);
+                }
+                let res_len = rlen - cp_len;
+                if res_len > 0 {
+                    decode_row_lz(
+                        lz_view.dict,
+                        &lz_view.stream[comp_pos..comp_pos + clen],
+                        &mut out.output[write_off + cp_len..write_off + rlen],
+                    );
+                }
+                write_off += rlen;
+            }
+            comp_pos += clen;
+            out_row += 1;
+            out.row_offsets[out_row] = narrow(write_off);
+        }
+        cur += take;
+    }
+    narrow(write_off)
+}
+
+fn decode_delta16_row_lz_range(
+    lz_view: RowLzPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let mut chain = Delta16Chain::new(cp, out);
+    let mut gbuf = GroupLens::new();
+    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    let mut cur = range.start;
+    while cur < range.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = gbuf.unpack(g, row_lens, Some(plens));
+        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
+        comp_offs[0] = lz_view.comp_lens.group_cum(g) as usize;
+        for i in 0..glen {
+            comp_offs[i + 1] = comp_offs[i] + clen_buf[i] as usize;
+        }
+        let take = (glen - lane).min(range.end - cur);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, d| {
+                    let _ = decode_row_lz_prefix(
+                        lz_view.dict,
+                        &lz_view.stream[comp_offs[k]..comp_offs[k + 1]],
+                        d,
+                    );
+                },
+                |res_len, dst| {
+                    decode_row_lz(
+                        lz_view.dict,
+                        &lz_view.stream[comp_offs[idx]..comp_offs[idx + 1]],
+                        &mut dst[..res_len],
+                    );
+                },
+            );
+        }
+        cur += take;
+    }
+    chain.written_u32()
 }
 
 /// Shared output state for in-place `Delta16` forward lane chaining and tile assembly.

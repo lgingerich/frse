@@ -20,6 +20,7 @@ use crate::codecs::radix::{
     nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
     skeleton_beats_ceiling, skeleton_entropy_stats,
 };
+use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
 use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
@@ -838,8 +839,112 @@ fn emit_shared_or_local_symbol<'a, R: RowSource<'a>>(
     Ok(None)
 }
 
+/// Minimum total residual bytes before considering `ResidualMode::RowLz`.
+pub(super) const ROW_LZ_MIN_TOTAL_BYTES: usize = 8 * 1024;
+/// Minimum average non-null row residual length (or sampled row length >= 256 B) to attempt `RowLz`.
+pub(super) const ROW_LZ_MIN_AVG_LEN: usize = 96;
+pub(super) const ROW_LZ_LONG_ROW_TRIGGER: usize = 256;
+pub(super) const ROW_LZ_DICT_MAX_BUDGET: usize = 24 * 1024;
+/// Minimum compression saving required for `RowLz` to replace an already-accepted `Symbol` branch
+/// (`5%`), preserving `Symbol`'s faster SIMD decode when ratio is within noise while still letting
+/// `RowLz` replace `Raw` at `0%` margin.
+pub(super) const ROW_LZ_OVER_SYMBOL_MAX_PCT: usize = 95;
+
+#[inline]
+fn should_try_row_lz<'a, R: RowSource<'a>>(residuals: &R, total_residual_bytes: usize) -> bool {
+    if total_residual_bytes < ROW_LZ_MIN_TOTAL_BYTES {
+        return false;
+    }
+    let valid_rows = residuals
+        .len()
+        .saturating_sub(residuals.null_count())
+        .max(1);
+    if total_residual_bytes / valid_rows >= ROW_LZ_MIN_AVG_LEN {
+        return true;
+    }
+    let step = (residuals.len() / 16).max(1);
+    for idx in (0..residuals.len()).step_by(step).take(16) {
+        if residuals
+            .row_opt(idx)
+            .is_some_and(|row| row.len() >= ROW_LZ_LONG_ROW_TRIGGER)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Try encoding `residuals` with preset-dictionary `RowLz`, replacing any prior emitted `Symbol`
+/// branch (`rollback_cp`) iff the exact `[7] RESIDUALS` wire length beats `ceiling` by at least
+/// `100 - ROW_LZ_OVER_SYMBOL_MAX_PCT` (or strictly beats `Raw` when `rollback_cp` is `None`).
+fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
+    residuals: &R,
+    total_residual_bytes: usize,
+    ceiling: usize,
+    rollback_cp: Option<BuilderCheckpoint>,
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<Option<EmittedResidual>, FrseError> {
+    let effective_ceiling = if rollback_cp.is_some() {
+        ceiling.saturating_mul(ROW_LZ_OVER_SYMBOL_MAX_PCT) / 100
+    } else {
+        ceiling
+    };
+    if !should_try_row_lz(residuals, total_residual_bytes) || effective_ceiling <= 16 {
+        return Ok(None);
+    }
+    let dict_budget = (total_residual_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
+    let dict = build_preset_dict(residuals, dict_budget);
+    let hdr_len = 2 + dict.len() + 4;
+    if hdr_len >= effective_ceiling {
+        return Ok(None);
+    }
+
+    let mut payload = Vec::with_capacity(effective_ceiling.min(total_residual_bytes + hdr_len));
+    payload.extend_from_slice(&narrow::<u16, _>(dict.len()).to_le_bytes());
+    payload.extend_from_slice(&dict);
+    let stream_len_pos = payload.len();
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    let stream_start = payload.len();
+
+    let mut enc = RowLzEncoder::new(&dict);
+    let mut comp_offsets = Vec::with_capacity(residuals.len() + 1);
+    let mut all_ascii = true;
+    for i in 0..residuals.len() {
+        comp_offsets.push(narrow(payload.len() - stream_start));
+        if let Some(row) = residuals.row_opt(i) {
+            if all_ascii && !row.is_ascii() {
+                all_ascii = false;
+            }
+            enc.encode_row(row, &mut payload);
+            if payload.len() >= effective_ceiling {
+                return Ok(None);
+            }
+        }
+    }
+    let stream_len = payload.len() - stream_start;
+    comp_offsets.push(narrow(stream_len));
+    let stream_len_u32 = u32::try_from(stream_len).map_err(|_| FrseError::LimitExceeded {
+        detail: "wire section exceeds 4 GiB limit",
+    })?;
+    payload[stream_len_pos..stream_len_pos + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
+    write_indexed_packed_u32_lens(&comp_offsets, &mut payload);
+    if payload.len() >= effective_ceiling {
+        return Ok(None);
+    }
+
+    if let Some(cp) = rollback_cp {
+        builder.rollback(cp);
+    }
+    builder.push_section(SLOT_RESIDUALS, &payload)?;
+    Ok(Some(EmittedResidual::new(
+        ResidualMode::RowLz,
+        false,
+        all_ascii,
+    )))
+}
+
 /// MDL residual emitter with an external [`FrseSharedDict`], automatic local-table self-healing
-/// on distribution shifts, deferred radix fallback, and `Raw` fallback.
+/// on distribution shifts, deferred radix fallback, `RowLz`, and `Raw` fallback.
 pub(in crate::block) fn emit_shared_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     raw: RawResidualSpec,
@@ -869,6 +974,18 @@ pub(in crate::block) fn emit_shared_symbol_or_radix_or_raw_into<'a, R: RowSource
         return Ok(emitted);
     }
 
+    if ctx.config.allow_row_lz()
+        && let Some(emitted) = try_emit_row_lz_into(
+            residuals,
+            total_residual_bytes,
+            ceiling,
+            symbol_emitted.is_some().then_some(cp),
+            builder,
+        )?
+    {
+        return Ok(emitted);
+    }
+
     if let Some((_, all_ascii, external_symbol_table)) = symbol_emitted {
         return Ok(EmittedResidual {
             mode: ResidualMode::Symbol,
@@ -881,12 +998,13 @@ pub(in crate::block) fn emit_shared_symbol_or_radix_or_raw_into<'a, R: RowSource
 }
 
 /// MDL residual emitter across optional `Symbol`, deferred `SkeletonNibble16`/`Nibble16`/`Radix64`,
-/// and `Raw`, streaming directly into `builder` with LIFO checkpoint rollback on loss.
+/// `RowLz`, and `Raw`, streaming directly into `builder` with LIFO checkpoint rollback on loss.
 pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     raw: RawResidualSpec,
     trained: Option<(Arc<SymbolTable>, SymbolEncoder<'_>)>,
     deferred_radix: Option<DeferredRadix>,
+    allow_row_lz: bool,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
     let total_residual_bytes = u64_to_usize(raw.total_bytes);
@@ -915,6 +1033,18 @@ pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
             total_residual_bytes,
             ceiling,
             deferred,
+            symbol_emitted.is_some().then_some(cp),
+            builder,
+        )?
+    {
+        return Ok(emitted);
+    }
+
+    if allow_row_lz
+        && let Some(emitted) = try_emit_row_lz_into(
+            residuals,
+            total_residual_bytes,
+            ceiling,
             symbol_emitted.is_some().then_some(cp),
             builder,
         )?

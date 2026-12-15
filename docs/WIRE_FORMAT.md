@@ -139,7 +139,7 @@ Directory invariants:
 |---|---|---|---|
 | `0` | `0x0001` | `FLAG_IS_WHOLE_DICT` | `1` = `WholeDictionary` wrapper (`[1] DICT_PAGE` + `[2] DICT_IDS`), `0` = `Framed` page |
 | `1` | `0x0002` | `FLAG_PREFIX_DELTA16` | `Framed` only: `0` = `Direct`, `1` = in-stream 16-row `Delta16` prefix coding (MUST be `0` if `IS_WHOLE_DICT == 1`) |
-| `2..=4` | `0x001C` | `residual_mode` | `0` = `Empty`, `1` = `Raw`, `2` = `Symbol`, `3` = `SkeletonNibble16`, `4` = `Nibble16`, `5` = `Radix64` (`6, 7` invalid) |
+| `2..=4` | `0x001C` | `residual_mode` | `0` = `Empty`, `1` = `Raw`, `2` = `Symbol`, `3` = `SkeletonNibble16`, `4` = `Nibble16`, `5` = `Radix64`, `6` = `RowLz` (`7` invalid) |
 | `5` | `0x0020` | `FLAG_HAS_NULLS` | At least one row is `NULL` |
 | `6` | `0x0040` | `FLAG_ALL_NULL` | Every row is `NULL` (`[0] VALIDITY` absent, `total_raw_bytes == 0`, `FLAG_ALL_ASCII == 1`) |
 | `7` | `0x0080` | `FLAG_HAS_EXCEPTIONS` | `[6] EXCEPTIONS` present (valid ONLY for `SkeletonNibble16`, `Nibble16`, `Radix64`) |
@@ -218,6 +218,12 @@ Additional header invariants:
 - **`SkeletonNibble16` / `Nibble16` / `Radix64`:**
   - `group_offsets: [u32 LE; G]` (`4 * ceil(num_rows / 64)` bytes)
   - `packed_payload: [u8]` (4-bit LSB-first nibbles or 6-bit LSB-first packed digits per non-null non-exception row; trailing pad bits MUST be `0`; `NULL`, empty, and exception rows occupy `0` bytes)
+- **`RowLz`:**
+  - **`dict_len: u16 LE`** (`0..=32_768` bytes)
+  - **`dict_bytes: [u8; dict_len]`** (optional static page-level preset dictionary)
+  - **`stream_len: u32 LE`** (`4` bytes)
+  - **`lz_stream: [u8; stream_len]`** (concatenated independent per-row byte-aligned LZ4 sequences; back-references with `offset <= out_pos` copy earlier bytes of the same row, `offset > out_pos` copy from `dict_bytes` ending at `dict_len` and optionally wrapping into `row[0..]`; `offset == 0` or `offset > out_pos + dict_len` is invalid; terminal literal-only sequences MUST have low match nibble `0`; decoded row length MUST equal exact residual length)
+  - **`comp_lens: IndexedPackedU32(num_rows)`** (per-row compressed byte length; `total_sum` MUST equal `stream_len`, `0` for `NULL` and empty residuals)
 
 ---
 

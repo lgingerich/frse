@@ -195,6 +195,8 @@ pub enum ResidualMode {
     Nibble16 = 4,
     /// 6-bit packed 64-character alphabet (`|Σ| <= 64`, 1.33x, Base64/Base62/ULID/JWT).
     Radix64 = 5,
+    /// Strict-`O(1)`-random-access preset-dictionary intra-row LZ77 (`LZ4` sequences per row).
+    RowLz = 6,
 }
 
 impl ResidualMode {
@@ -207,6 +209,7 @@ impl ResidualMode {
             3 => Ok(Self::SkeletonNibble16),
             4 => Ok(Self::Nibble16),
             5 => Ok(Self::Radix64),
+            6 => Ok(Self::RowLz),
             _ => Err(FrseError::InvalidTag {
                 field: "ResidualMode",
                 tag,

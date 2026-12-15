@@ -9,6 +9,7 @@ use crate::block::layout::{ResidualLayout, SectionSpan, ValidatedLayout};
 use crate::block::shared_dict::FrseSharedDict;
 use crate::block::{DELTA16_GROUP_SIZE, DecodeOptions};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
+use crate::codecs::row_lz::{RowLzPayloadView, build_dict_non_ascii_prefix, validate_row_lz};
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
 use crate::util::bitmap::is_valid_bit;
@@ -450,7 +451,42 @@ fn validate_framed_residuals(
             )
         }
         ResidualLayout::Radix { .. } => validate_radix_residuals(vf),
+        ResidualLayout::RowLz { payload } => validate_row_lz_residuals(vf, payload),
     }
+}
+
+fn validate_row_lz_residuals(
+    vf: ValidatedFramed<'_>,
+    payload: SectionSpan,
+) -> Result<(), FrseError> {
+    if vf.fp.num_rows() == 0 {
+        return Ok(());
+    }
+    let (dict, stream, comp_lens) =
+        RowLzPayloadView::validate_header(vf.fp.slice(payload), vf.fp.num_rows())?;
+    let check_ascii = vf.check_ascii();
+    let dict_non_ascii = build_dict_non_ascii_prefix(dict, check_ascii);
+    let cp_len = vf.cp_len();
+    let mut gbuf = GroupLens::new();
+    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    for group_index in 0..vf.row_lens.group_count() {
+        let group_len = gbuf.unpack(group_index, vf.row_lens, vf.prefix_lens);
+        let _ = comp_lens.unpack_group(group_index, &mut clen_buf);
+        let mut comp_pos = comp_lens.group_cum(group_index) as usize;
+        for lane in 0..group_len {
+            let res_len = RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane]);
+            let clen = clen_buf[lane] as usize;
+            validate_row_lz(
+                dict.len(),
+                &stream[comp_pos..comp_pos + clen],
+                res_len,
+                check_ascii,
+                dict_non_ascii.as_deref(),
+            )?;
+            comp_pos += clen;
+        }
+    }
+    Ok(())
 }
 
 fn validate_raw_residuals(
