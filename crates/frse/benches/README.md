@@ -57,8 +57,6 @@ cargo bench --bench frse -- stress_4d
 # Planner-vs-Oracle regret, granular feature ablation, and worst-20 error analysis
 cargo bench --bench frse --features ablation -- oracle --split dev --block-kb 1024
 
-# Cross-page FrseSharedDict vs self-contained FRSE, DL+Zstd3, and Zstd-CDict (32 KiB)
-cargo bench --bench frse -- shared_dict --split dev --block-kb 64
 
 # frse-arrow (crates/frse-arrow/benches/arrow.rs): encode_arrow, decode_all, and every
 # FrsePageArrowExt decode (binary/string/view/dictionary arrays, range and take) on the same

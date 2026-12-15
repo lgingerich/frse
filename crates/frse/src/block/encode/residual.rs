@@ -1,8 +1,8 @@
 //! Stage 2 (within-row residual coding) encoders:
 //! - Bounded-alphabet SIMD radix packing (`SkeletonNibble16`, `Nibble16`, `Radix64`) with optional
 //!   PFOR sparse exception patching.
-//! - Learned zero-escape phrase symbol tables (`Symbol`, `U8` / `U12`, embedded or external
-//!   [`FrseSharedDict`]).
+//! - Learned zero-escape phrase symbol tables (`Symbol`, `U8` / `U12`, embedded per page with
+//!   optional in-memory encoder-side reuse across pages).
 //! - Strict-`O(1)` random-access preset-dictionary row-local LZ77 (`RowLz`).
 //! - Uncompressed literal fallback (`Raw`).
 
@@ -13,7 +13,6 @@ use crate::block::layout::{
     BuilderCheckpoint, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE,
     WireBlockBuilder,
 };
-use crate::block::shared_dict::FrseSharedDict;
 use crate::block::wire_cost;
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted,
@@ -23,7 +22,7 @@ use crate::codecs::radix::{
     skeleton_beats_ceiling, skeleton_entropy_stats,
 };
 use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
-use crate::codecs::symbol::{EncodeScratch, SymbolEncoder, SymbolTable};
+use crate::codecs::symbol::{EncodeScratch, PreparedSymbolEncoder, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::write_indexed_packed_u32_lens;
@@ -235,9 +234,6 @@ pub(in crate::block) struct EmittedResidual {
     pub(in crate::block) has_exceptions: bool,
     /// Exact `all_ascii` over the residual rows (used by `Direct` to skip a standalone ASCII scan).
     pub(in crate::block) all_ascii: bool,
-    /// `true` iff `mode == ResidualMode::Symbol` and `SLOT_SYMBOL_TABLE` was omitted in favor of
-    /// an external [`FrseSharedDict`] (`FLAG_EXTERNAL_SYMBOL_TABLE`).
-    pub(in crate::block) external_symbol_table: bool,
 }
 
 impl EmittedResidual {
@@ -251,7 +247,6 @@ impl EmittedResidual {
             mode,
             has_exceptions,
             all_ascii,
-            external_symbol_table: false,
         }
     }
 }
@@ -652,18 +647,62 @@ pub(super) fn try_emit_deferred_radix_into<'a, R: RowSource<'a>>(
     }
 }
 
-/// Minimum residual byte volume before checking a local `SymbolTable` fallback when a shared
-/// dictionary achieves weak (`> 80%` of raw) compression: smaller pages cannot amortize a local
-/// multi-kilobyte symbol table anyway.
-const SHARED_DRIFT_LOCAL_FALLBACK_MIN_BYTES: usize = 16 * 1024;
+/// Relative payload-ratio drift ceiling (`+15%` over the page that trained the cached table)
+/// before retraining a fresh local `SymbolTable` and updating the in-memory encoder cache.
+const CACHED_SYMBOL_DRIFT_RATIO_NUM: u128 = 115;
+const CACHED_SYMBOL_DRIFT_RATIO_DEN: u128 = 100;
+/// Minimum residual bytes required to replace an already-populated in-memory symbol cache so a
+/// tiny trailing page at the end of a column chunk does not evict a well-trained table.
+const CACHED_SYMBOL_REPLACE_MIN_BYTES: usize = 8 * 1024;
 
-/// Context for emitting Stage 2 residuals with an external [`FrseSharedDict`].
-pub(in crate::block) struct SharedSymbolCtx<'a> {
-    pub(in crate::block) dict: &'a FrseSharedDict,
+/// In-memory cached `SymbolTable` reused across pages inside [`FrseEncoder`](crate::FrseEncoder)
+/// while still embedding `SLOT_SYMBOL_TABLE` into every page so every wire block stays 100%
+/// self-contained.
+#[derive(Debug)]
+pub(in crate::block) struct CachedSymbolTable {
+    encoder: PreparedSymbolEncoder,
+    table_wire: Vec<u8>,
+    /// Numerator / denominator of the compressed residual payload ratio (`payload / raw`) on the
+    /// page that trained this table, stored as integers for exact drift comparison.
+    baseline_payload_bytes: u64,
+    baseline_raw_bytes: u64,
+}
+
+impl CachedSymbolTable {
+    fn from_trained(
+        symbol_table: Arc<SymbolTable>,
+        table_wire: Vec<u8>,
+        payload_bytes: usize,
+        raw_bytes: usize,
+    ) -> Self {
+        Self {
+            encoder: PreparedSymbolEncoder::from_table(symbol_table),
+            table_wire,
+            baseline_payload_bytes: payload_bytes as u64,
+            baseline_raw_bytes: raw_bytes as u64,
+        }
+    }
+
+    #[inline]
+    fn within_drift(&self, payload_bytes: usize, raw_bytes: usize) -> bool {
+        // payload / raw <= (baseline_payload / baseline_raw) * 1.15
+        let lhs = u128::from(payload_bytes as u64)
+            * u128::from(self.baseline_raw_bytes)
+            * CACHED_SYMBOL_DRIFT_RATIO_DEN;
+        let rhs = u128::from(self.baseline_payload_bytes)
+            * u128::from(raw_bytes as u64)
+            * CACHED_SYMBOL_DRIFT_RATIO_NUM;
+        lhs <= rhs
+    }
+}
+
+/// Mutable Stage 2 symbol-encoding context carrying trainer scratch and optional in-memory cache.
+pub(in crate::block) struct SymbolEmitCtx<'a> {
     pub(in crate::block) config: &'a CodecConfig,
     pub(in crate::block) scratch: &'a mut EncodeScratch,
+    pub(in crate::block) cache: Option<&'a mut Option<CachedSymbolTable>>,
     pub(in crate::block) allow_long_prefixes: bool,
-    pub(in crate::block) skip_local_symbol: bool,
+    pub(in crate::block) skip_symbol: bool,
 }
 
 #[inline]
@@ -710,16 +749,15 @@ fn emit_symbol_residual_section(
 }
 
 /// Emit `SLOT_SYMBOL_TABLE` and `SLOT_RESIDUALS` (`[stream_len: u32][sym_stream][tok_wire]`)
-/// directly into `builder`, returning `Ok(Some(combined_wire_len))` iff the combined size
-/// strictly beats `ceiling_wire`, or `Ok(None)` (leaving rollback to the caller) without failing
-/// on speculative >4 GiB `U12` expansion.
+/// directly into `builder`, returning `Ok(Some((sym_start, sym_len, combined_wire_len)))` iff the
+/// combined size strictly beats `ceiling_wire`.
 fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
     symbol_table: &SymbolTable,
     encoder: &mut SymbolEncoder<'_>,
     residuals: &R,
     ceiling_wire: usize,
     builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<usize>, FrseError> {
+) -> Result<Option<(usize, usize, usize)>, FrseError> {
     let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
     symbol_table.write_wire(builder.buf_mut());
     let sym_len = builder.buf_mut().len() - sym_start;
@@ -727,7 +765,7 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
         return Ok(None);
     }
     builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
-    emit_symbol_residual_section(
+    let Some(combined) = emit_symbol_residual_section(
         residuals.len(),
         sym_len,
         ceiling_wire,
@@ -735,111 +773,107 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
         |offs, buf| {
             encoder.encode_rows_uniform(residuals, offs, buf);
         },
-    )
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((sym_start, sym_len, combined)))
 }
 
-/// Emit `SLOT_RESIDUALS` using an external [`FrseSharedDict`] (omitting `SLOT_SYMBOL_TABLE`),
-/// returning `Ok(Some(res_wire_len))` iff the payload strictly beats `ceiling_wire`.
-fn emit_shared_symbol_section_direct<'a, R: RowSource<'a>>(
-    dict: &FrseSharedDict,
+/// Try encoding with an in-memory [`CachedSymbolTable`] while still embedding `SLOT_SYMBOL_TABLE`
+/// (100% self-contained wire page). Returns `Ok(Some((combined_wire, all_ascii)))` on cache hit
+/// within drift tolerance, or rolls back `builder` to `cp` and returns `Ok(None)`.
+fn try_emit_cached_symbol<'a, R: RowSource<'a>>(
+    cached: &CachedSymbolTable,
     residuals: &R,
-    allow_long_prefixes: bool,
-    ceiling_wire: usize,
-    scratch: &mut EncodeScratch,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<usize>, FrseError> {
-    emit_symbol_residual_section(residuals.len(), 0, ceiling_wire, builder, |offs, buf| {
-        dict.prepared_encoder().encode_rows_uniform(
-            residuals,
-            allow_long_prefixes,
-            scratch.short2_mut(),
-            offs,
-            buf,
-        );
-    })
-}
-
-fn try_local_symbol_under_ceiling<'a, R: RowSource<'a>>(
-    residuals: &R,
-    ceiling_wire: usize,
-    ctx: &mut SharedSymbolCtx<'_>,
+    (total_residual_bytes, raw_wire): (usize, usize),
+    ctx: &mut SymbolEmitCtx<'_>,
     cp: BuilderCheckpoint,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<(usize, bool)>, FrseError> {
-    let (local_table, mut local_enc) =
-        SymbolTable::train(residuals, ctx.config, ctx.allow_long_prefixes, ctx.scratch);
-    if !local_table.has_multi_byte_phrases() {
+    let table = cached.encoder.table();
+    if (!ctx.allow_long_prefixes && table.has_long_prefixes())
+        || cached.table_wire.len() >= raw_wire
+        || !cached.encoder.covers_rows(residuals)
+    {
         return Ok(None);
     }
-    if let Some(local_wire) = emit_symbol_sections_direct(
-        &local_table,
-        &mut local_enc,
-        residuals,
-        ceiling_wire,
-        builder,
-    )? {
-        Ok(Some((local_wire, local_table.is_ascii())))
-    } else {
-        builder.rollback(cp);
-        Ok(None)
+    let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
+    builder.buf_mut().extend_from_slice(&cached.table_wire);
+    let sym_len = cached.table_wire.len();
+    builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
+    let allow_lp = ctx.allow_long_prefixes;
+    let combined =
+        emit_symbol_residual_section(residuals.len(), sym_len, raw_wire, builder, |offs, buf| {
+            cached.encoder.encode_rows_uniform(
+                residuals,
+                allow_lp,
+                ctx.scratch.short2_mut(),
+                offs,
+                buf,
+            );
+        })?;
+    if let Some(combined_wire) = combined
+        && cached.within_drift(combined_wire - sym_len, total_residual_bytes)
+    {
+        let ascii =
+            table.is_ascii() || (table.prefix_bytes_is_ascii() && rows_are_ascii(residuals));
+        return Ok(Some((combined_wire, ascii)));
     }
+    builder.rollback(cp);
+    Ok(None)
 }
 
-fn emit_shared_or_local_symbol<'a, R: RowSource<'a>>(
+fn emit_cached_or_local_symbol<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     raw_wire: usize,
-    ctx: &mut SharedSymbolCtx<'_>,
+    ctx: &mut SymbolEmitCtx<'_>,
     cp: BuilderCheckpoint,
     builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<(usize, bool, bool)>, FrseError> {
-    let dict = ctx.dict;
-    let dict_usable = dict.symbol_table().has_multi_byte_phrases()
-        && dict.prepared_encoder().covers_rows(residuals);
-
-    if dict_usable {
-        if let Some(shared_wire) = emit_shared_symbol_section_direct(
-            dict,
+) -> Result<Option<(usize, bool)>, FrseError> {
+    if ctx.skip_symbol {
+        return Ok(None);
+    }
+    if let Some(cached) = ctx.cache.as_deref_mut().and_then(Option::take) {
+        let hit = try_emit_cached_symbol(
+            &cached,
             residuals,
-            ctx.allow_long_prefixes,
-            raw_wire,
-            ctx.scratch,
+            (total_residual_bytes, raw_wire),
+            ctx,
+            cp,
             builder,
-        )? {
-            let shared_weak = !ctx.skip_local_symbol
-                && total_residual_bytes >= SHARED_DRIFT_LOCAL_FALLBACK_MIN_BYTES
-                && shared_wire.saturating_mul(100) > raw_wire.saturating_mul(80);
-            if shared_weak {
-                builder.rollback(cp);
-                if let Some((local_wire, local_ascii)) =
-                    try_local_symbol_under_ceiling(residuals, shared_wire, ctx, cp, builder)?
-                {
-                    return Ok(Some((local_wire, local_ascii, false)));
-                }
-                let reemitted = emit_shared_symbol_section_direct(
-                    dict,
-                    residuals,
-                    ctx.allow_long_prefixes,
-                    raw_wire,
-                    ctx.scratch,
-                    builder,
-                )?
-                .expect("previously accepted shared dict emission must fit raw_wire");
-                let ascii = dict.symbol_table().is_ascii() || rows_are_ascii(residuals);
-                return Ok(Some((reemitted, ascii, true)));
-            }
-            let ascii = dict.symbol_table().is_ascii() || rows_are_ascii(residuals);
-            return Ok(Some((shared_wire, ascii, true)));
+        )?;
+        if let Some(slot) = ctx.cache.as_deref_mut() {
+            *slot = Some(cached);
         }
-        builder.rollback(cp);
+        if hit.is_some() {
+            return Ok(hit);
+        }
     }
-
-    if !ctx.skip_local_symbol
-        && let Some((local_wire, local_ascii)) =
-            try_local_symbol_under_ceiling(residuals, raw_wire, ctx, cp, builder)?
+    let (symbol_table, mut encoder) =
+        SymbolTable::train(residuals, ctx.config, ctx.allow_long_prefixes, ctx.scratch);
+    if !symbol_table.has_multi_byte_phrases() {
+        return Ok(None);
+    }
+    if let Some((sym_start, sym_len, combined_wire)) =
+        emit_symbol_sections_direct(&symbol_table, &mut encoder, residuals, raw_wire, builder)?
     {
-        return Ok(Some((local_wire, local_ascii, false)));
+        let ascii = symbol_table.is_ascii();
+        if let Some(slot) = ctx.cache.as_deref_mut()
+            && (slot.is_none() || total_residual_bytes >= CACHED_SYMBOL_REPLACE_MIN_BYTES)
+        {
+            let table_wire = builder.buf_mut()[sym_start..sym_start + sym_len].to_vec();
+            *slot = Some(CachedSymbolTable::from_trained(
+                symbol_table,
+                table_wire,
+                combined_wire - sym_len,
+                total_residual_bytes,
+            ));
+        }
+        return Ok(Some((combined_wire, ascii)));
     }
+    builder.rollback(cp);
     Ok(None)
 }
 
@@ -958,12 +992,12 @@ fn finish_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     raw: RawResidualSpec,
     raw_wire: usize,
-    symbol_emitted: Option<(usize, bool, bool)>,
+    symbol_emitted: Option<(usize, bool)>,
     (deferred_radix, allow_row_lz, cp): (Option<DeferredRadix>, bool, BuilderCheckpoint),
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
     let total_residual_bytes = u64_to_usize(raw.total_bytes);
-    let ceiling = symbol_emitted.map_or(raw_wire, |(wire, _, _)| wire);
+    let ceiling = symbol_emitted.map_or(raw_wire, |(wire, _)| wire);
     assert!(ceiling <= raw_wire, "a kept Symbol beats Raw");
     if let Some(deferred) = deferred_radix
         && let Some(emitted) = try_emit_deferred_radix_into(
@@ -988,23 +1022,19 @@ fn finish_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     {
         return Ok(emitted);
     }
-    if let Some((_, all_ascii, external_symbol_table)) = symbol_emitted {
-        return Ok(EmittedResidual {
-            mode: ResidualMode::Symbol,
-            has_exceptions: false,
-            all_ascii,
-            external_symbol_table,
-        });
+    if let Some((_, all_ascii)) = symbol_emitted {
+        return Ok(EmittedResidual::new(ResidualMode::Symbol, false, all_ascii));
     }
     emit_raw_into(residuals, total_residual_bytes, raw.group_offsets, builder)
 }
 
-/// MDL residual emitter with an external [`FrseSharedDict`], automatic local-table self-healing
-/// on distribution shifts, deferred radix fallback, `RowLz`, and `Raw` fallback.
-pub(in crate::block) fn emit_shared_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
+/// MDL residual emitter across optional `Symbol` (with optional in-memory table reuse), deferred
+/// `SkeletonNibble16`/`Nibble16`/`Radix64`, `RowLz`, and `Raw`, streaming directly into `builder`
+/// with LIFO checkpoint rollback on loss.
+pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     raw: RawResidualSpec,
-    ctx: &mut SharedSymbolCtx<'_>,
+    ctx: &mut SymbolEmitCtx<'_>,
     deferred_radix: Option<DeferredRadix>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<EmittedResidual, FrseError> {
@@ -1013,50 +1043,13 @@ pub(in crate::block) fn emit_shared_symbol_or_radix_or_raw_into<'a, R: RowSource
         wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw.group_offsets);
     let cp = builder.checkpoint();
     let symbol_emitted =
-        emit_shared_or_local_symbol(residuals, total_residual_bytes, raw_wire, ctx, cp, builder)?;
+        emit_cached_or_local_symbol(residuals, total_residual_bytes, raw_wire, ctx, cp, builder)?;
     finish_symbol_or_radix_or_raw_into(
         residuals,
         raw,
         raw_wire,
         symbol_emitted,
         (deferred_radix, ctx.config.allow_row_lz(), cp),
-        builder,
-    )
-}
-
-/// MDL residual emitter across optional `Symbol`, deferred `SkeletonNibble16`/`Nibble16`/`Radix64`,
-/// `RowLz`, and `Raw`, streaming directly into `builder` with LIFO checkpoint rollback on loss.
-pub(in crate::block) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
-    residuals: &R,
-    raw: RawResidualSpec,
-    trained: Option<(Arc<SymbolTable>, SymbolEncoder<'_>)>,
-    deferred_radix: Option<DeferredRadix>,
-    allow_row_lz: bool,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<EmittedResidual, FrseError> {
-    let total_residual_bytes = u64_to_usize(raw.total_bytes);
-    let raw_wire =
-        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw.group_offsets);
-    let cp = builder.checkpoint();
-    let mut symbol_emitted: Option<(usize, bool, bool)> = None;
-    // An empty or single-byte-only symbol table can never shrink raw bytes.
-    if let Some((symbol_table, mut encoder)) = trained
-        && symbol_table.has_multi_byte_phrases()
-    {
-        if let Some(emitted_wire) =
-            emit_symbol_sections_direct(&symbol_table, &mut encoder, residuals, raw_wire, builder)?
-        {
-            symbol_emitted = Some((emitted_wire, symbol_table.is_ascii(), false));
-        } else {
-            builder.rollback(cp);
-        }
-    }
-    finish_symbol_or_radix_or_raw_into(
-        residuals,
-        raw,
-        raw_wire,
-        symbol_emitted,
-        (deferred_radix, allow_row_lz, cp),
         builder,
     )
 }

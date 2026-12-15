@@ -13,7 +13,7 @@ use crate::util::input::RowSource;
 use crate::util::narrow;
 
 /// Owned, immutable, `Send + Sync` phrase encoder tables built once from a [`SymbolTable`] and
-/// shared across pages inside [`FrseSharedDict`](crate::FrseSharedDict).
+/// cached in memory across pages inside [`FrseEncoder`](crate::FrseEncoder).
 #[derive(Debug)]
 pub(crate) struct PreparedSymbolEncoder {
     symbol_table: Arc<SymbolTable>,

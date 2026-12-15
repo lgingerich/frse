@@ -6,8 +6,6 @@
 //! Submodules:
 //! - [`layout`]: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire header, section directory,
 //!   [`DecodeOptions`], and `Copy` layout state machine.
-//! - [`shared_dict`]: Byte-serializable `"FRSD"` v1 [`FrseSharedDict`] for cross-page symbol-table
-//!   amortization without container coupling.
 //! - [`wire_cost`]: Single-source-of-truth wire-length formulas shared across planner and emitters.
 //! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
 //! - [`page`]: Zero-copy [`FrsePage`], generic buffer owner [`FrseBuf`], [`PageDecoder`],
@@ -18,7 +16,6 @@ mod encode;
 mod layout;
 mod like;
 mod page;
-mod shared_dict;
 pub(in crate::block) mod wire_cost;
 
 pub use layout::DecodeOptions;
@@ -26,7 +23,6 @@ pub use page::{
     FrseBuf, FrseEncoder, FrsePage, PageDecoder, PageFilter, PagePruner, PageRows, SizeEstimate,
     WholeDictView,
 };
-pub use shared_dict::FrseSharedDict;
 
 use crate::config::CodecConfig;
 use crate::errors::FrseError;

@@ -220,37 +220,8 @@ impl SymbolTable {
             config,
             keep_validation: false,
             mine_long_prefixes,
-            force_all_256_bytes: false,
         };
         Self::train_impl(rows, options, scratch)
-    }
-
-    /// Train a cross-page shared [`SymbolTable`] amortized across a multi-page column chunk.
-    ///
-    /// When `config.symbols_max() > 256` (`U12`), reserves all 256 single-byte fallbacks so the
-    /// resulting dictionary can encode any future page regardless of unseen byte values, while
-    /// scaling amortization to at least 4 MiB so 64 KiB pages unlock full `U12` phrase tables.
-    #[must_use]
-    pub(crate) fn train_shared<'a, R: RowSource<'a>>(
-        rows: &R,
-        config: &CodecConfig,
-        mine_long_prefixes: bool,
-        scratch: &mut EncodeScratch,
-    ) -> Option<Arc<Self>> {
-        const SHARED_DICT_AMORTIZE_BYTES: u64 = 4 * 1024 * 1024;
-        let options = TrainOptions {
-            target_raw_bytes: SHARED_DICT_AMORTIZE_BYTES,
-            config,
-            keep_validation: true,
-            mine_long_prefixes,
-            force_all_256_bytes: config.symbols_max() > 256,
-        };
-        run_training_and_select(
-            rows,
-            options,
-            scratch,
-            |bpe, _short2, _scan, _distinct, winner, _split| materialize_winner(bpe, winner),
-        )
     }
 
     /// Test-only helper scaling symbol capacity and `U8` vs `U12` wire amortization to an explicit
@@ -269,7 +240,6 @@ impl SymbolTable {
             config,
             keep_validation: false,
             mine_long_prefixes,
-            force_all_256_bytes: false,
         };
         Self::train_impl(rows, options, scratch)
     }
@@ -292,7 +262,6 @@ impl SymbolTable {
             config,
             keep_validation: opts.out_of_sample,
             mine_long_prefixes: opts.mine_long_prefixes,
-            force_all_256_bytes: false,
         };
         run_training_and_select(
             rows,
@@ -348,8 +317,6 @@ struct TrainOptions<'a> {
     keep_validation: bool,
     /// Enable single-turn row-head `LongPrefix` (`17..=272 B`) mining and validation pruning.
     mine_long_prefixes: bool,
-    /// Seed all 256 single-byte fallbacks for universal cross-page shared dictionaries (`U12`).
-    force_all_256_bytes: bool,
 }
 
 /// Immutable schedule derived from [`ByteScan`] and [`CodecConfig`].
@@ -439,12 +406,9 @@ fn run_training_and_select<'a, R: RowSource<'a>, T>(
         Option<TrainingSplit<'a>>,
     ) -> T,
 ) -> Option<T> {
-    let mut scan = scan_present_bytes(rows);
+    let scan = scan_present_bytes(rows);
     if scan.scanned_raw() == 0 {
         return None;
-    }
-    if options.force_all_256_bytes && options.config.symbols_max() > 256 {
-        scan.present = [u64::MAX; 4];
     }
     let schedule = build_schedule(&scan, &options);
     let (bpe, short2) = scratch.bpe_and_short2_mut();

@@ -3470,3 +3470,145 @@ fn symbol_decode_4q_delta16_unaligned_ranges() {
         &d16_validity,
     );
 }
+
+fn extract_symbol_table_wire(buf: &FrseBuf<Vec<u8>>) -> Vec<u8> {
+    use crate::block::layout::{ResidualLayout, ValidatedLayout};
+    let ValidatedLayout::Framed(f) = buf.as_page().layout else {
+        panic!("expected Framed layout");
+    };
+    let ResidualLayout::Symbol { symbol_table, .. } = f.residuals else {
+        panic!("expected Symbol residual");
+    };
+    symbol_table.slice(buf.as_bytes()).to_vec()
+}
+
+fn open_and_decode_all(buf: &FrseBuf<Vec<u8>>) -> Vec<Vec<u8>> {
+    let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::default())
+        .expect("every page must be 100% self-contained and canonically valid");
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    page.decode().all(&mut data, &mut offsets);
+    offsets
+        .windows(2)
+        .map(|w| data[w[0] as usize..w[1] as usize].to_vec())
+        .collect()
+}
+
+#[test]
+fn frse_encoder_symbol_cache_reuses_and_retrains_on_drift() {
+    use crate::FrseEncoder;
+
+    let mut enc = FrseEncoder::new();
+    let mk_urls = |base: usize| -> Vec<Vec<u8>> {
+        const CATS: [&str; 4] = ["books", "music", "video", "games"];
+        (base..base + 1024)
+            .map(|i| {
+                let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+                format!(
+                    "https://cdn.service-alpha.example.com/v2/catalog/region-{}/{}/item-{:06}?ref=home&lang=en",
+                    h % 19,
+                    CATS[(h as usize) % CATS.len()],
+                    h % 1_000_000,
+                )
+                .into_bytes()
+            })
+            .collect()
+    };
+
+    let p0 = mk_urls(0);
+    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
+    let buf0 = enc
+        .encode(EncodeInput::slices(&p0_refs))
+        .expect("encode p0");
+    assert_eq!(open_and_decode_all(&buf0), p0);
+
+    let p1 = mk_urls(1024);
+    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
+    let buf1 = enc
+        .encode(EncodeInput::slices(&p1_refs))
+        .expect("encode p1");
+    assert_eq!(open_and_decode_all(&buf1), p1);
+    assert_eq!(
+        extract_symbol_table_wire(&buf0),
+        extract_symbol_table_wire(&buf1),
+        "Page 1 with matching distribution must reuse cached SLOT_SYMBOL_TABLE bytes"
+    );
+
+    let p2: Vec<Vec<u8>> = (0..1024)
+        .map(|i| {
+            format!(
+                "SELECT customer_id, order_total FROM warehouse_orders WHERE status = 'SHIPPED' AND shard = {} AND seq = {i:06};",
+                i % 23
+            )
+            .into_bytes()
+        })
+        .collect();
+    let p2_refs: Vec<&[u8]> = p2.iter().map(Vec::as_slice).collect();
+    let buf2 = enc
+        .encode(EncodeInput::slices(&p2_refs))
+        .expect("encode p2");
+    assert_eq!(open_and_decode_all(&buf2), p2);
+    assert_ne!(
+        extract_symbol_table_wire(&buf0),
+        extract_symbol_table_wire(&buf2)
+    );
+}
+
+#[test]
+fn frse_encoder_symbol_cache_respects_non_ascii_and_delta16() {
+    use crate::FrseEncoder;
+
+    let mut enc = FrseEncoder::new();
+    let p0: Vec<Vec<u8>> = (0..1024)
+        .map(|i| {
+            format!(
+                "https://cdn.service-alpha.example.com/v2/catalog/region-{}/item-{i:06}?ref=home",
+                i % 19
+            )
+            .into_bytes()
+        })
+        .collect();
+    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
+    let buf0 = enc
+        .encode(EncodeInput::slices(&p0_refs))
+        .expect("encode p0");
+    assert_eq!(open_and_decode_all(&buf0), p0);
+
+    let p1: Vec<Vec<u8>> = (0..1024)
+        .map(|i| {
+            format!(
+                "https://cdn.service-alpha.example.com/v2/catalog/region-{}/café-résumé-{i:06}?ref=home",
+                i % 19
+            )
+            .into_bytes()
+        })
+        .collect();
+    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
+    let buf1 = enc
+        .encode(EncodeInput::slices(&p1_refs))
+        .expect("encode p1");
+    assert!(!buf1.as_page().is_ascii());
+    assert_eq!(open_and_decode_all(&buf1), p1);
+    assert_ne!(
+        extract_symbol_table_wire(&buf0),
+        extract_symbol_table_wire(&buf1)
+    );
+
+    let mut p2: Vec<Vec<u8>> = (0..1024)
+        .map(|i| {
+            format!(
+                "/var/warehouse/prod/org-{:03}_cluster-{:02}/workspace-{:03}/leaf-{i:06}_snapshot.parquet",
+                i / 16,
+                (i * 7) % 31,
+                i / 8
+            )
+            .into_bytes()
+        })
+        .collect();
+    p2.sort();
+    let p2_refs: Vec<&[u8]> = p2.iter().map(Vec::as_slice).collect();
+    let buf2 = enc
+        .encode(EncodeInput::slices(&p2_refs))
+        .expect("encode p2");
+    assert_eq!(open_and_decode_all(&buf2), p2);
+}

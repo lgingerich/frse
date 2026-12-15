@@ -36,9 +36,6 @@ pub enum FrseError {
     },
     /// A checksum-verified load was requested, but the block header does not include a checksum.
     MissingChecksum,
-    /// The wire page references an external [`FrseSharedDict`](crate::FrseSharedDict)
-    /// (`FLAG_EXTERNAL_SYMBOL_TABLE`), but no shared dictionary was supplied to open it.
-    MissingSharedDict,
     /// Structural invariant violation inside the serialized block payload or metadata.
     CorruptBlock {
         /// Human-readable description of the violated invariant.
@@ -139,9 +136,6 @@ impl fmt::Display for FrseError {
                 "block CRC32C checksum mismatch: expected {expected:#010x}, got {actual:#010x}"
             ),
             Self::MissingChecksum => f.write_str("block does not carry an integrity checksum"),
-            Self::MissingSharedDict => {
-                f.write_str("page references an external shared dictionary, but none was provided")
-            }
             Self::CorruptBlock { detail } => write!(f, "corrupt compressed block: {detail}"),
             Self::TrailingBytes { remaining } => {
                 write!(
