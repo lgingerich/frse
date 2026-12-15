@@ -68,12 +68,12 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `codecs/symbol/`: Zero-escape dual-width (`U8` / `U12`) 16B-phrase engine with Token-0 `LongPrefix` tier (`17..=272 B`):
     - `codecs/symbol/mod.rs`: `SymbolWidth`, `SymbolTable`, and fixed-size padded `table16`/`lens_pad` + `prefix_offsets`/`prefix_bytes` tables.
     - `codecs/symbol/index.rs`: Shared `O(1)` lossless 4-way cache-line `PhraseIndex` + 2-byte LUT (`short2`) phrase matcher.
-    - `codecs/symbol/train/`: Modular symbol dictionary trainer (`U8` `TokBPE` + `U12` `Geo-LPM-BPE` + Token-0 `LongPrefix`) with caller-owned `EncodeScratch` (`BpeWorkspace` + `Short2Scratch`):
-      - `train/mod.rs`: Single-call `SymbolTable::train` (`U8`-native-first vs `U12` tournament, `<= 256`-symbol `U8` promotion, exact `u12_wire_floor` skip, 8 KiB incompressible-binary bitset fast-reject) plus `SymbolTable::probe_wire_sizes` for `estimate.rs`.
+    - `codecs/symbol/train/`: Modular symbol dictionary trainer (unified `U8`/`U12` `Geo-LPM-BPE` + Token-0 `LongPrefix`) with caller-owned `EncodeScratch` (`BpeWorkspace` + `Short2Scratch`):
+      - `train/mod.rs`: Single-call `SymbolTable::train` (`U8`-native-first with progressive `U8 -> U12` continuation, `<= 256`-symbol `U8` promotion, exact `u12_wire_floor` skip, 8 KiB incompressible-binary bitset fast-reject) plus `SymbolTable::probe_wire_sizes` for `estimate.rs`.
       - `train/long_prefix.rs`: `< 50 µs` 4-byte prefilter + sorted LCP-interval Token-0 `LongPrefix` miner (`17..=272 B`), `LongPrefixMatcher`, and zero-BPE `estimate_sample_savings`.
-      - `train/sample.rs`: Single-pass `ByteScan`, proportional `extra` budgeting, evenly-strided long-row tiling, unbiased sub-striding, and zero-allocation golden-coprime progressive traversal (`for_each_train_budget`).
-      - `train/bpe.rs`: Shared `BpeWorkspace` / `CandidateTable` / `PairTable` and `U8` flat in-place token-stream BPE (`TokBPE`).
-      - `train/lpm_bpe.rs`: `U12` progressive geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) aligned with `PhraseIndex` + `Short2Scratch` greedy encoding, with Round-0 byte-bigram and Round-1 `short2`-only fast paths.
+      - `train/sample.rs`: Single-pass `ByteScan`, proportional `extra` budgeting, evenly-strided long-row tiling, unbiased sub-striding, and zero-allocation golden-coprime progressive traversal (`for_each_strided_budget`).
+      - `train/bpe.rs`: Reusable `BpeWorkspace` / `CandidateTable` / `FlatPhraseSet` / `PairTable` and Good-Turing symbol pruning primitives.
+      - `train/lpm_bpe.rs`: Unified `U8`/`U12` progressive geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) aligned with `PhraseIndex` + `Short2Scratch` greedy encoding, supporting Round-0 byte-bigram / Round-1 `short2`-only fast paths and `U8 -> U12` live-pool continuation (`LpmResumeState`).
     - `codecs/symbol/encode.rs`: Greedy longest-match encoder (`SymbolEncoder`) with Token-0 `LongPrefix` fast-path appending directly into wire buffers.
     - `codecs/symbol/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA, exact-slice RA) handling optional Token-0 `LongPrefix` expansion.
     - `codecs/symbol/wire.rs`: `SymbolTable` serialization (`HAS_LONG_PREFIXES_FLAG = 0x80`), deserialization, and bounded stream validation.
