@@ -3781,3 +3781,70 @@ fn frse_encoder_symbol_cache_preserves_all_ascii_with_unused_non_ascii_long_pref
     );
     assert_eq!(open_and_decode_all(&buf1), p1);
 }
+
+#[test]
+fn page_decoder_all_views_and_range_views_match_flat_decode() {
+    fn resolve_view(view: u128, buf: &[u8], expected_buf_id: u32) -> Vec<u8> {
+        let raw = view.to_le_bytes();
+        let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        if len <= 12 {
+            assert_eq!(&raw[4 + len..16], &vec![0u8; 12 - len][..]);
+            raw[4..4 + len].to_vec()
+        } else {
+            let prefix = &raw[4..8];
+            let buf_id = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let off = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+            assert_eq!(buf_id, expected_buf_id);
+            let slice = &buf[off..off + len];
+            assert_eq!(&slice[..4], prefix);
+            slice.to_vec()
+        }
+    }
+
+    // 1. Short-only (<= 12 B) -> has_outlined == false, output cleared.
+    let short_rows: Vec<&[u8]> = vec![b"", b"a", b"hello", b"123456789012"];
+    let short_buf = FrseCodec::default().encode(&short_rows).expect("short");
+    let mut out = Vec::new();
+    let mut views = Vec::new();
+    let has_outlined = short_buf
+        .as_page()
+        .decode()
+        .all_views(7, &mut out, &mut views);
+    assert!(!has_outlined);
+    assert!(out.is_empty());
+    let decoded: Vec<Vec<u8>> = views.iter().map(|&v| resolve_view(v, &out, 7)).collect();
+    let expected: Vec<Vec<u8>> = short_rows.iter().map(|s| s.to_vec()).collect();
+    assert_eq!(decoded, expected);
+
+    // 2. Multi-tile (> 1024 rows) Symbol page with const_prefix + range_views with non-zero buffer_id.
+    let urls: Vec<Vec<u8>> = (0u64..1500)
+        .map(|i| {
+            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            format!(
+                "https://cdn.example.com/v2/region-{}/item-{:06}?ref=home",
+                h % 19,
+                h % 1_000_000,
+            )
+            .into_bytes()
+        })
+        .collect();
+    let url_refs: Vec<&[u8]> = urls.iter().map(Vec::as_slice).collect();
+    let url_buf = FrseCodec::default().encode(&url_refs).expect("urls");
+    let url_has_outlined = url_buf
+        .as_page()
+        .decode()
+        .range_views(123..1357, 3, &mut out, &mut views)
+        .expect("range_views");
+    assert!(url_has_outlined);
+    let url_decoded: Vec<Vec<u8>> = views.iter().map(|&v| resolve_view(v, &out, 3)).collect();
+    assert_eq!(url_decoded, urls[123..1357]);
+
+    // 3. Out-of-bounds range returns RangeOutOfBounds.
+    assert!(
+        url_buf
+            .as_page()
+            .decode()
+            .range_views(1400..1600, 0, &mut out, &mut views)
+            .is_err()
+    );
+}
