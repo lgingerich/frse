@@ -1341,7 +1341,23 @@ fn filter_contains_framed(
     if !cp.is_empty() && bytes_contains(cp, needle, ignore_ascii_case) {
         return filter_framed_nonempty_active(scan, out);
     }
-    if scan.fp.layout.delta16_prefix_lens().is_none() {
+    if let Some(plens) = scan.fp.delta16_prefix_lens()? {
+        if let ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } = scan.fp.layout.residuals
+            && needle.len() <= NFA_PATTERN_LEN_MAX
+        {
+            return filter_contains_delta16_symbol_nfa(
+                scan,
+                (symbol_table, payload),
+                plens,
+                needle,
+                ignore_ascii_case,
+                out,
+            );
+        }
+    } else {
         match scan.fp.layout.residuals {
             ResidualLayout::Symbol { .. } => {
                 return filter_contains_direct_symbol_nfa(scan, needle, ignore_ascii_case, out);
@@ -1411,6 +1427,175 @@ struct NfaScanCfg<'a> {
     is_exact: bool,
     exact_full: Option<PreparedSubstring<'a, false>>,
     ci_full: Option<PreparedSubstring<'a, true>>,
+}
+
+fn filter_contains_delta16_symbol_nfa(
+    scan: FramedScan<'_>,
+    (symbol_table, payload): (
+        crate::block::layout::SectionSpan,
+        crate::block::layout::SectionSpan,
+    ),
+    plens: IndexedPackedU32<'_>,
+    needle: &[u8],
+    ignore_ascii_case: bool,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let Ok(min_row_len) = u32::try_from(needle.len()) else {
+        return Ok(());
+    };
+    let cp = scan.fp.const_prefix();
+    let lens = scan.fp.row_lens()?;
+    let sym_view = scan.fp.symbol_view(payload)?;
+
+    scan.fp.with_symbol_table(symbol_table, |table| {
+        if !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case) {
+            return;
+        }
+        with_query_scratch(
+            |s| &s.nfa_mask,
+            |masks| {
+                with_query_scratch(
+                    |s| &s.nfa_start,
+                    |starts| {
+                        let nfa = if ignore_ascii_case {
+                            table.build_nfa_filter_ignore_ascii_case(needle, masks, starts)
+                        } else {
+                            table.build_nfa_filter(needle, masks, starts)
+                        };
+                        let init_state = nfa.eval_tail_state(cp);
+                        run_delta16_nfa_group_loop(
+                            scan,
+                            (table, &nfa, init_state, min_row_len, scan.fp.cp_len()),
+                            (lens, plens, sym_view),
+                            out,
+                        );
+                    },
+                );
+            },
+        );
+    });
+    Ok(())
+}
+
+#[inline]
+fn scan_delta16_nfa_quarter(
+    (table, nfa, init_state, min_row_len, cp_len): (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
+    stream: &[u8],
+    (rlen_buf, plen_buf, tok_offsets): (
+        &[u32; PACKED_GROUP_SIZE],
+        &[u32; PACKED_GROUP_SIZE],
+        &[usize; PACKED_GROUP_SIZE + 1],
+    ),
+    (q_start, q_stop, q_active): (usize, usize, u64),
+    state_at: &mut Vec<u32>,
+) -> u64 {
+    let q_len = q_stop - q_start;
+    let mut next_plen = [0u32; DELTA16_GROUP_SIZE];
+    let mut following_plen = 0u32;
+    for local in (0..q_len).rev() {
+        let lane = q_start + local;
+        // Delta16 chains strictly across rows with `body_len > 0` (`rlen > cp_len`); NULL, empty,
+        // and exact `const_prefix` rows have `plen == 0` and do not update `prev`.
+        if rlen_buf[lane] > cp_len {
+            next_plen[local] = following_plen;
+            following_plen = plen_buf[lane];
+        }
+    }
+    state_at.clear();
+    state_at.push(init_state);
+    let mut match_end = usize::MAX;
+    let mut bits = 0u64;
+    for (local, &nplen_u32) in next_plen.iter().enumerate().take(q_len) {
+        let lane = q_start + local;
+        let rlen = rlen_buf[lane];
+        if rlen <= cp_len {
+            continue;
+        }
+        let plen = plen_buf[lane] as usize;
+        let nplen = nplen_u32 as usize;
+        let is_active = ((q_active >> lane) & 1) != 0;
+        let mut row_matched = match_end <= plen;
+        if !row_matched {
+            match_end = usize::MAX;
+        }
+        let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+        if nplen > plen {
+            if state_at.len() <= nplen {
+                state_at.resize(nplen + 1, 0);
+            }
+            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix(
+                table,
+                stream,
+                toks.clone(),
+                (plen, nplen),
+                (state_at[plen], state_at, &mut match_end),
+            );
+            row_matched |= hit_prefix;
+            if is_active
+                && (row_matched
+                    || (rlen >= min_row_len
+                        && next_tok < toks.end
+                        && nfa.scan_tokens(table, stream, next_tok..toks.end, end_state)))
+            {
+                bits |= 1u64 << lane;
+            }
+        } else if is_active
+            && (row_matched
+                || (rlen >= min_row_len
+                    && !toks.is_empty()
+                    && nfa.scan_tokens(table, stream, toks, state_at[plen])))
+        {
+            bits |= 1u64 << lane;
+        }
+    }
+    bits
+}
+
+fn run_delta16_nfa_group_loop(
+    scan: FramedScan<'_>,
+    cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
+    (lens, plens, sym_view): (
+        IndexedPackedU32<'_>,
+        IndexedPackedU32<'_>,
+        SymbolPayloadView<'_>,
+    ),
+    out: &mut [u64],
+) {
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+    let mut state_at = Vec::with_capacity(256);
+
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let glen = lens.unpack_group(g, &mut rlen_buf);
+        let _ = plens.unpack_group(g, &mut plen_buf);
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+        let mut bits = 0u64;
+        for q in 0..4usize {
+            let q_start = q * DELTA16_GROUP_SIZE;
+            if q_start >= glen {
+                break;
+            }
+            let q_active = active & (0xFFFFu64 << q_start);
+            if q_active == 0 {
+                continue;
+            }
+            let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
+                .min((q_start + DELTA16_GROUP_SIZE).min(glen));
+            bits |= scan_delta16_nfa_quarter(
+                cfg,
+                sym_view.stream,
+                (&rlen_buf, &plen_buf, &tok_offsets),
+                (q_start, q_stop, q_active),
+                &mut state_at,
+            );
+        }
+        *out_word = bits;
+    }
 }
 
 fn filter_contains_direct_symbol_nfa(
