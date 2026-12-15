@@ -17,7 +17,8 @@
 //! │   bit   0      FLAG_IS_WHOLE_DICT            (1 = WholeDictionary wrapper)  │
 //! │   bit   1      FLAG_PREFIX_DELTA16           (0 = Direct, 1 = Delta16)      │
 //! │   bits  2..=4  residual_mode                 (0=Empty, 1=Raw, 2=Symbol,     │
-//! │                                               3=Skel16, 4=Nib16, 5=Radix64) │
+//! │                                               3=Skel16, 4=Nib16, 5=Radix64, │
+//! │                                               6=RowLz)                      │
 //! │   bit   5      FLAG_HAS_NULLS                (1 = at least one NULL row)    │
 //! │   bit   6      FLAG_ALL_NULL                 (1 = every row NULL)           │
 //! │   bit   7      FLAG_HAS_EXCEPTIONS           (1 = [6] EXCEPTIONS, Radix)    │
@@ -27,7 +28,7 @@
 //! │   bit   11     FLAG_SORTED_UNIQUE            (1 = strictly sorted, Framed)  │
 //! │   bit   12     FLAG_RADIX_MULTI_PREFIX       (1 = multi-prefix Radix meta)  │
 //! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
-//! │   bits 14..=15 reserved                      (must be 0)                    │
+//! │   bits 14..15  reserved                      (must be 0)                    │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ 16..16+4*k  Compact Section Directory (k = popcount(section_mask) <= 8)     │
 //! │             [len: u32 LE; k] in ascending slot order; every present len > 0 │
@@ -415,6 +416,9 @@ pub(crate) enum ResidualLayout {
         exceptions: Option<SectionSpan>,
         payload: SectionSpan,
     },
+    RowLz {
+        payload: SectionSpan,
+    },
 }
 
 /// Optional `[5] AUX` section layout for `Framed` blocks (`Delta16` prefix lengths or
@@ -491,7 +495,8 @@ impl FramedLayout {
             }
             ResidualLayout::Empty
             | ResidualLayout::Symbol { .. }
-            | ResidualLayout::Radix { .. } => false,
+            | ResidualLayout::Radix { .. }
+            | ResidualLayout::RowLz { .. } => false,
         }
     }
 
@@ -503,7 +508,7 @@ impl FramedLayout {
         let tables = match self.residuals {
             ResidualLayout::Symbol { symbol_table, .. } => symbol_table.len as usize,
             ResidualLayout::Radix { meta, .. } => meta.len as usize,
-            ResidualLayout::Empty | ResidualLayout::Raw { .. } => 0,
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } | ResidualLayout::RowLz { .. } => 0,
         };
         self.header.header_and_dir_bytes()
             + self.header.checksum_bytes()
@@ -536,6 +541,7 @@ impl FramedLayout {
             } => {
                 (meta.len as u64) + (SectionSpan::opt_len(exceptions) as u64) + (payload.len as u64)
             }
+            ResidualLayout::RowLz { payload } => payload.len as u64,
         };
         (SectionSpan::opt_len(self.validity) as u64)
             + (SectionSpan::opt_len(self.const_prefix) as u64)
@@ -1081,31 +1087,50 @@ fn validate_residual_layout(
                 payload: dir[SLOT_RESIDUALS],
             })
         }
-        ResidualMode::Symbol => {
+        ResidualMode::Symbol => validate_symbol_residual_layout(header, dir),
+        ResidualMode::Radix64 | ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 => {
+            validate_radix_residual_layout(header, dir)
+        }
+        ResidualMode::RowLz => {
             require_absent_slots(
                 dir,
-                &[SLOT_RADIX_META, SLOT_EXCEPTIONS],
-                "Symbol residual cannot contain radix metadata or exceptions",
-            )?;
-            let symbol_table = require_present(
-                dir[SLOT_SYMBOL_TABLE],
-                "Symbol residual missing symbol table section",
+                &[SLOT_SYMBOL_TABLE, SLOT_RADIX_META, SLOT_EXCEPTIONS],
+                "RowLz residual cannot contain symbol table, radix metadata, or exceptions",
             )?;
             let payload = require_nonempty_rows_slot(
                 header.num_rows,
                 dir[SLOT_RESIDUALS],
-                "empty Symbol block cannot contain payload",
-                "Symbol residual missing payload section",
+                "empty RowLz block cannot contain payload",
+                "RowLz residual missing payload section",
             )?;
-            Ok(ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            })
-        }
-        ResidualMode::Radix64 | ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 => {
-            validate_radix_residual_layout(header, dir)
+            Ok(ResidualLayout::RowLz { payload })
         }
     }
+}
+
+fn validate_symbol_residual_layout(
+    header: BlockHeader,
+    dir: &[SectionSpan; SECTION_SLOTS],
+) -> Result<ResidualLayout, FrseError> {
+    require_absent_slots(
+        dir,
+        &[SLOT_RADIX_META, SLOT_EXCEPTIONS],
+        "Symbol residual cannot contain radix metadata or exceptions",
+    )?;
+    let symbol_table = require_present(
+        dir[SLOT_SYMBOL_TABLE],
+        "Symbol residual missing symbol table section",
+    )?;
+    let payload = require_nonempty_rows_slot(
+        header.num_rows,
+        dir[SLOT_RESIDUALS],
+        "empty Symbol block cannot contain payload",
+        "Symbol residual missing payload section",
+    )?;
+    Ok(ResidualLayout::Symbol {
+        symbol_table,
+        payload,
+    })
 }
 
 fn validate_radix_residual_layout(

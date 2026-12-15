@@ -13,6 +13,7 @@ use frse::{FrseBuf, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 use crate::corpus::{Regime, generate_column};
+use crate::simd_contains;
 
 /// Target selectivities in basis points (`10_000 == 100.0%`, `10 == 0.1%`).
 const TARGET_SELECTIVITIES_BPS: [u64; 8] = [10, 100, 1_000, 2_500, 5_000, 7_500, 9_000, 10_000];
@@ -47,25 +48,6 @@ fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle.len() {
-        return false;
-    }
-    let first = needle[0];
-    let limit = haystack.len() - needle.len();
-    let mut pos = 0usize;
-    while pos <= limit {
-        if haystack[pos] == first && &haystack[pos..pos + needle.len()] == needle {
-            return true;
-        }
-        pos += 1;
-    }
-    false
 }
 
 /// Pick a lexicographic upper bound `bound` such that `row < bound` matches approximately
@@ -402,7 +384,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
                     mat_offsets.push(0);
                     for pair in dec_offsets.windows(2) {
                         let row = &dec_buf[pair[0] as usize..pair[1] as usize];
-                        if contains_bytes(row, needle) {
+                        if simd_contains(row, needle) {
                             mat_buf.extend_from_slice(row);
                             mat_offsets
                                 .push(u32::try_from(mat_buf.len()).expect("bench block fits u32"));
@@ -423,7 +405,7 @@ pub(crate) fn run_selectivity(args: &[String]) {
                     mat_offsets.push(0);
                     for pair in dec_offsets.windows(2) {
                         let row = &dec_buf[pair[0] as usize..pair[1] as usize];
-                        if contains_bytes(row, needle) {
+                        if simd_contains(row, needle) {
                             mat_buf.extend_from_slice(row);
                             mat_offsets
                                 .push(u32::try_from(mat_buf.len()).expect("bench block fits u32"));

@@ -89,6 +89,13 @@ impl EncodeScratch {
         (bpe, short2)
     }
 
+    /// Borrow the reusable [`Short2Scratch`] for external/shared dictionary encoding.
+    #[inline]
+    pub(crate) fn short2_mut(&mut self) -> &mut Short2Scratch {
+        self.short2
+            .get_or_insert_with(|| Box::new(Short2Scratch::new()))
+    }
+
     /// Borrow the prepared [`PhraseIndex`] and clean [`Short2Scratch`] for [`SymbolEncoder`].
     #[inline]
     fn index_and_short2(&mut self) -> (&super::index::PhraseIndex, &mut Short2Scratch) {

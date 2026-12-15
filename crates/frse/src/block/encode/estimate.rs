@@ -14,6 +14,7 @@ use super::inspect::{
     AnchorSample, collect_anchor_sample, extrapolate_whole_dictionary_cardinality, scale_bytes,
 };
 use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_sample_with_kept};
+use super::residual::{ROW_LZ_DICT_MAX_BUDGET, ROW_LZ_OVER_SYMBOL_MAX_PCT, row_lz_admits_rows};
 use super::select::{
     BlockPlan, FramedPlan, RadixCountScale, WholeDictionaryCandidate, estimate_best_radix_count,
     plan_block, plan_block_scaled,
@@ -22,6 +23,7 @@ use super::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
 use crate::block::wire_cost::{self, FramedPrefixSpec, FramedSectionSpec};
 use crate::block::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::codecs::radix::RadixSample;
+use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
 use crate::codecs::symbol::{EncodeScratch, SymbolProbeOptions, SymbolProbeResult, SymbolTable};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
 use crate::util::bytes::lcp_len;
@@ -327,8 +329,7 @@ fn probe_symbol_wire<'a, R: RowSource<'a>>(
         config,
         SymbolProbeOptions {
             target_raw_bytes: ctx.target_res_bytes,
-            mine_long_prefixes: ctx.anchor_mode == AnchorMode::Direct
-                && config.allow_prefix_framing(),
+            mine_long_prefixes: ctx.anchor_mode == AnchorMode::Direct && config.allow_long_prefix(),
             out_of_sample: !ctx.is_exact_full && ctx.target_res_bytes > ctx.sample_res_bytes,
             active_slot_counts: represented_slot_counts(
                 ctx.sample,
@@ -352,6 +353,145 @@ fn probe_symbol_wire<'a, R: RowSource<'a>>(
         scale_bytes(u64_to_usize(residual_payload_bytes), ctx.eval_scale),
         offsets_wire,
     ) as u64)
+}
+
+/// Maximum per-row byte slice encoded during strided `RowLz` estimation (`16 KiB` preserves
+/// intra-row LZ77 context while bounding work on multi-megabyte blobs).
+const ROW_LZ_PROBE_ROW_CAP: usize = 16 * 1024;
+/// Total sampled bytes budget for strided `RowLz` estimation (`64 KiB`).
+const ROW_LZ_PROBE_BUDGET: usize = 64 * 1024;
+
+/// Sample contiguous untiled row prefixes for strided `Direct` `RowLz` probing and return
+/// `(dict_len, scaled_stream_bytes, comp_offsets)`.
+fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
+    orig: &O,
+    cp_len: usize,
+    target_bytes: usize,
+    dict_budget: usize,
+) -> Option<(usize, usize, Vec<u32>)> {
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(256);
+    let mut full_lens: Vec<usize> = Vec::with_capacity(256);
+    let mut sampled_bytes = 0usize;
+    let mut visited_raw = 0usize;
+    let mut empty_visits = 0usize;
+    let valid_est = orig.len().saturating_sub(orig.null_count());
+    visit_strided_rows(orig, valid_est, 512, false, |_pass, _idx, raw: &'a [u8]| {
+        let body = if raw.len() >= cp_len {
+            &raw[cp_len..]
+        } else {
+            raw
+        };
+        if body.is_empty() {
+            empty_visits += 1;
+            if slices.len() < ESTIMATE_EMPTY_ROWS_CAP {
+                slices.push(body);
+                full_lens.push(0);
+            }
+            return empty_visits >= ESTIMATE_EMPTY_VISIT_CAP;
+        }
+        let take = body.len().min(ROW_LZ_PROBE_ROW_CAP);
+        slices.push(&body[..take]);
+        full_lens.push(body.len());
+        sampled_bytes += take;
+        visited_raw += body.len();
+        sampled_bytes >= ROW_LZ_PROBE_BUDGET
+    });
+    if visited_raw == 0 {
+        return None;
+    }
+    let src = SliceRows::new_at(&slices, None, 0).expect("sampled RowLz slices valid");
+    let dict = build_preset_dict(&src, dict_budget);
+    let mut enc = RowLzEncoder::new(&dict);
+    let mut comp_buf = Vec::new();
+    let mut comp_offsets = Vec::with_capacity(slices.len() + 1);
+    let mut est_comp_sum = 0.0f64;
+    let mut raw_comp_off = 0usize;
+    for (&slice, &full_len) in slices.iter().zip(&full_lens) {
+        if raw_comp_off > u32::MAX as usize {
+            return None;
+        }
+        comp_offsets.push(narrow::<u32, _>(raw_comp_off));
+        if !slice.is_empty() {
+            comp_buf.clear();
+            enc.encode_row(slice, &mut comp_buf);
+            let row_est = if full_len == slice.len() {
+                comp_buf.len() as f64
+            } else {
+                (comp_buf.len() as f64) * (full_len as f64) / (slice.len() as f64)
+            };
+            est_comp_sum += row_est;
+            raw_comp_off = raw_comp_off.saturating_add(f64_to_usize(row_est.round()));
+        }
+    }
+    if raw_comp_off > u32::MAX as usize {
+        return None;
+    }
+    comp_offsets.push(narrow::<u32, _>(raw_comp_off));
+    let scale = (target_bytes as f64) / (visited_raw as f64);
+    Some((
+        dict.len(),
+        f64_to_usize((est_comp_sum * scale).round()),
+        comp_offsets,
+    ))
+}
+
+/// Bounded sample probe for `ResidualMode::RowLz`, mirroring `try_emit_row_lz_into` without
+/// allocating the full stream payload.
+fn probe_row_lz_wire<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
+    residual_rows: &R,
+    orig_direct: Option<(&O, usize)>,
+    ctx: &FramedEvalCtx<'_>,
+) -> Option<u64> {
+    let target_bytes = u64_to_usize(ctx.target_res_bytes);
+    let valid_rows = if ctx.target.rows() == ctx.sample.row_count() {
+        ctx.sample.valid_count()
+    } else {
+        ctx.target.rows()
+    };
+    let admits = match orig_direct {
+        Some((orig, cp_len)) => row_lz_admits_rows(orig, cp_len, target_bytes, valid_rows),
+        None => row_lz_admits_rows(residual_rows, 0, target_bytes, valid_rows),
+    };
+    if !admits || residual_rows.len() == 0 {
+        return None;
+    }
+    let dict_budget = (target_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
+    let (dict_len, scaled_stream, comp_offsets) = if let Some((orig, cp_len)) = orig_direct {
+        probe_row_lz_direct_strided(orig, cp_len, target_bytes, dict_budget)?
+    } else {
+        let dict = build_preset_dict(residual_rows, dict_budget);
+        let mut enc = RowLzEncoder::new(&dict);
+        let mut comp_buf = Vec::new();
+        let mut comp_offsets = Vec::with_capacity(residual_rows.len() + 1);
+        let mut stream_len = 0usize;
+        for i in 0..residual_rows.len() {
+            if stream_len > u32::MAX as usize {
+                return None;
+            }
+            comp_offsets.push(narrow::<u32, _>(stream_len));
+            if let Some(row) = residual_rows.row_opt(i) {
+                comp_buf.clear();
+                enc.encode_row(row, &mut comp_buf);
+                stream_len = stream_len.saturating_add(comp_buf.len());
+            }
+        }
+        if stream_len > u32::MAX as usize {
+            return None;
+        }
+        comp_offsets.push(narrow::<u32, _>(stream_len));
+        (
+            dict.len(),
+            scale_bytes(stream_len, ctx.eval_scale),
+            comp_offsets,
+        )
+    };
+    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
+        &comp_offsets,
+        ctx.target.rows(),
+        ctx.sample.has_nulls(),
+        ctx.sample.active_groups_for(ctx.target.rows()),
+    );
+    Some((2 + dict_len + 4 + scaled_stream + offsets_wire) as u64)
 }
 
 fn consider_framed_radix<'a, R: RowSource<'a>>(
@@ -392,7 +532,7 @@ fn consider_framed_radix<'a, R: RowSource<'a>>(
         ));
     }
     if ctx.anchor_mode == AnchorMode::Direct
-        && config.allow_prefix_framing()
+        && config.allow_radix_multi_prefix()
         && let Some((
             RadixMultiPrefixEstimate {
                 aux_wire_bytes,
@@ -418,8 +558,9 @@ fn consider_framed_radix<'a, R: RowSource<'a>>(
 /// Evaluate `Raw`, `Radix` (+ `RadixMultiPrefix` for `Direct`), and `Symbol` over `residual_rows`
 /// and return the lowest-wire [`ModeEstimate`] comparing total framed wire bytes (including
 /// directory slot-count deltas).
-fn evaluate_framed_residuals<'a, R: RowSource<'a>>(
+fn evaluate_framed_residuals<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
     residual_rows: &R,
+    orig_direct: Option<(&O, usize)>,
     radix_sample: Option<&RadixSample<'a>>,
     ctx: &FramedEvalCtx<'a>,
     config: &CodecConfig,
@@ -460,6 +601,26 @@ fn evaluate_framed_residuals<'a, R: RowSource<'a>>(
             false,
         ));
     }
+    if config.allow_row_lz()
+        && let Some(lz_wire) = probe_row_lz_wire(residual_rows, orig_direct, ctx)
+    {
+        let cand = ModeEstimate::new(
+            ctx.base_wire + lz_wire,
+            ctx.anchor_mode,
+            ResidualMode::RowLz,
+            ctx.prefix,
+            false,
+        );
+        let cand_wire = framed_total_wire(ctx.target.row_count, cand);
+        let max_wire = if best_est.residual_mode == ResidualMode::Symbol {
+            best_wire.saturating_mul(ROW_LZ_OVER_SYMBOL_MAX_PCT as u64) / 100
+        } else {
+            best_wire
+        };
+        if cand_wire < max_wire {
+            best_est = cand;
+        }
+    }
     best_est
 }
 
@@ -480,7 +641,7 @@ fn refine_estimate_const_prefix(
         0
     };
     let has_valid_empty = sampled.visited_nonempty < sampled.visited_valid;
-    if !config.allow_prefix_framing() || sample.sample_const_prefix.is_empty() {
+    if !config.allow_const_prefix() || sample.sample_const_prefix.is_empty() {
         return (0, est_nonempty, has_valid_empty);
     }
     let mut refined = sample.sample_const_prefix;
@@ -563,12 +724,11 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
 ) -> ModeEstimate {
-    let budget = SymbolTable::estimate_sample_budget(config);
     let sampled = collect_strided_estimate_rows(
         rows,
         sample.valid_count(),
         sample.estimated_total_raw_bytes(),
-        budget,
+        SymbolTable::estimate_sample_budget(config),
     );
     if sampled.sampled_raw == 0 {
         return estimate_direct_sampled_zero(target.rows(), target.bytes(), row_lens_wire);
@@ -605,9 +765,9 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
     };
     let sampled_source = SampledRowsWithHeads {
         rows: if cp_len > 0 {
-            stripped_rows.as_slice()
+            &stripped_rows
         } else {
-            sampled.rows.as_slice()
+            &sampled.rows
         },
         is_head: &sampled.is_head,
     };
@@ -629,6 +789,7 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
     };
     evaluate_framed_residuals(
         &sampled_source,
+        Some((rows, cp_len)),
         (cp_len == 0).then_some(&sample.radix),
         &ctx,
         config,
@@ -643,7 +804,7 @@ fn resolve_delta16_estimate_cp_len<'a, R: RowSource<'a>>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
 ) -> usize {
-    if !config.allow_prefix_framing() || sample.standard_cp_len < 2 {
+    if !config.allow_const_prefix() || sample.standard_cp_len < 2 {
         return 0;
     }
     let mut cp = sample.sample_const_prefix;
@@ -740,7 +901,14 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
         visited_valid: collected.visited_valid,
         visited_nonempty: collected.visited_nonempty_residuals,
     };
-    evaluate_framed_residuals(&collected.residuals.as_slice(), None, &ctx, config, scratch)
+    evaluate_framed_residuals(
+        &collected.residuals.as_slice(),
+        None::<(&R, usize)>,
+        None,
+        &ctx,
+        config,
+        scratch,
+    )
 }
 
 // ================================================================================================

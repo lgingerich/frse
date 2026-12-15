@@ -7,6 +7,7 @@ use super::{
     for_each_packed_range_chunk, radix_row_starts_with,
 };
 use crate::block::layout::{ResidualLayout, SectionSpan};
+use crate::codecs::row_lz::{decode_row_lz, decode_row_lz_prefix};
 use crate::codecs::symbol::{symbol_early_exit_eq, symbol_early_exit_starts_with};
 use crate::errors::FrseError;
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT};
@@ -253,7 +254,54 @@ fn eq_framed(fp: FramedPage<'_>, row_idx: usize, needle: &[u8]) -> Result<bool, 
             body_needle,
         ),
         ResidualLayout::Radix { .. } => eq_framed_radix(fp, row_idx, lens, plens, body_needle),
+        ResidualLayout::RowLz { payload } => {
+            eq_framed_row_lz(fp, row_idx, lens, plens, payload, body_needle)
+        }
     }
+}
+
+fn eq_framed_row_lz(
+    fp: FramedPage<'_>,
+    row_idx: usize,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    payload: SectionSpan,
+    body_needle: &[u8],
+) -> Result<bool, FrseError> {
+    let lz_view = fp.row_lz_view(payload)?;
+    let mut buf = Vec::new();
+    if plens.is_none() {
+        buf.resize(body_needle.len(), 0);
+        decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row_idx), &mut buf);
+        return Ok(buf.as_slice() == body_needle);
+    }
+    let g = row_idx >> BITMAP_WORD_SHIFT;
+    let lane = row_idx & BITMAP_WORD_MASK;
+    let base = g * PACKED_GROUP_SIZE;
+    let mut gbuf = GroupLens::new();
+    let _ = gbuf.unpack(g, lens, plens);
+    let mut suf_buf = Vec::new();
+    let mut pref_buf = Vec::new();
+    Ok(eq_framed_lane(
+        &gbuf,
+        fp.cp_len(),
+        lane,
+        body_needle,
+        |suf| {
+            suf_buf.resize(suf.len(), 0);
+            decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row_idx), &mut suf_buf);
+            suf_buf.as_slice() == suf
+        },
+        |k, pref| {
+            pref_buf.resize(pref.len(), 0);
+            decode_row_lz_prefix(
+                lz_view.dict,
+                lz_view.row_comp_slice(base + k),
+                &mut pref_buf,
+            ) == pref.len()
+                && pref_buf.as_slice() == pref
+        },
+    ))
 }
 
 fn eq_framed_radix(

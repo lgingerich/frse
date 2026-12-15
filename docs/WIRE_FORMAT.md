@@ -59,15 +59,24 @@ Used inside `RadixExceptions` (`row_ids` and `lens`):
 
 ### 1.4 64-Row Mini-Block IDs (`MiniBlockIds`)
 
-Used by `WholeDictionary` (`[2] DICT_IDS`) and `RadixMultiPrefix` (`[5] AUX`) for `O(1)` row-to-entry ID lookup with inline sparse masks:
+Used by `WholeDictionary` (`[2] DICT_IDS`) and `RadixMultiPrefix` (`[5] AUX`) for `O(1)` row-to-entry ID lookup with inline sparse masks and intra-group run-length encoding:
 
-- `bit_width: u8` (`0..=32`, minimal bit width for `cardinality - 1`, `0` if `cardinality <= 1`), followed by `reserved: [u8; 3]` (MUST be `[0, 0, 0]`).
-- `group_constant: [u32 LE; G]` where `G = ceil(num_rows / 64)`:
-  - `0xFFFF_FFFF` (`PACKED_GROUP`): dense bit-packed group (`count` IDs at `packed_data[group_offsets[g]..]`, `ceil(count * bit_width / 8)` bytes).
-  - Bit 31 set (`val != 0xFFFF_FFFF && (val & 0x8000_0000) != 0`): **`Sparse` group**. `base_id = val & 0x7FFF_FFFF` (`< cardinality`). At `packed_data[group_offsets[g]..]` lies an **inline 8-byte `exc_mask: u64 LE`** followed immediately by `k = popcount(exc_mask)` bit-packed exception IDs (`ceil(k * bit_width / 8)` bytes, `1 <= k < count`, each `!= base_id`, gated locally by `8 + ceil(k * bit_width / 8) < ceil(count * bit_width / 8)`). *(Under `BLOCK_UNCOMPRESSED_BYTES_MAX = 4 GiB`, max distinct entries is `< 2^31`, so bit 31 of `base_id` is always `0` while `group_offsets[g]` retains full 4 GiB unsigned range.)*
-  - Bit 31 clear (`val < 0x8000_0000`): **`Constant` group** where every row in the group equals `val` (`< cardinality`); `group_offsets[g]` MUST be `0`.
-- `group_offsets: [u32 LE; G]`: byte offset into `packed_data` for each `Packed` or `Sparse` group (`0` for `Constant` groups).
-- `packed_data: [u8]`: concatenated `Packed` and `Sparse` (`[exc_mask: u64 LE][packed_exceptions]`) group payloads.
+- Header (`4` bytes): `[bit_width: u8, flags: u8, reserved: [u8; 2]]`:
+  - `bit_width`: `0..=32`, minimal bit width for `cardinality - 1` (`0` iff `cardinality <= 1`).
+  - `flags` (`reserved` MUST be `[0, 0]`):
+    - When `bit_width == 0`: `flags` MUST be `0`, and no directory or payload follows (`4` bytes total; every row equals ID `0`).
+    - When `bit_width > 0`:
+      - Bit `0` (`0x01`, `ALL_CONST`): set canonically iff `packed_data` is empty (every group is `Constant`), omitting `group_offsets`.
+      - Bit `1` (`0x02`, `CONST_U16`): set canonically iff `cardinality <= 0x7FFE` (`32_766`), storing `group_constant` as `[u16 LE; G]` instead of `[u32 LE; G]`.
+      - Bit `2` (`0x04`, `OFFSET_U16`): set canonically iff `!ALL_CONST && packed_data.len() <= u16::MAX`, storing `group_offsets` as `[u16 LE; G]` instead of `[u32 LE; G]`.
+      - Bits `3..=7`: MUST be `0`.
+- `group_constant` (`G = ceil(num_rows / 64)` entries, `u16` when `CONST_U16` else `u32`):
+  - `MAX` (`0xFFFF` / `0xFFFF_FFFF`): **`Packed`** group (`count` bit-packed IDs at `packed_data[group_offsets[g]..]`).
+  - `MAX - 1` (`0xFFFE` / `0xFFFF_FFFE`): **`Rle`** group at `packed_data[group_offsets[g]..]`: `[num_runs: u8]` (`2 <= num_runs < count`), `[run_lens_minus_1: u8; num_runs]` (summing to `count`), `[packed_run_ids: ceil(num_runs * bit_width / 8)]` (adjacent run IDs strictly distinct; emitted canonically iff strictly smaller than both `Packed` and `Sparse`).
+  - Top bit set (`< MAX - 1`): **`Sparse`** group (`base_id = val & !TOP_BIT`, `< cardinality`). At `packed_data[group_offsets[g]..]` lies an inline 8-byte `exc_mask: u64 LE` followed by `k = popcount(exc_mask)` bit-packed exception IDs (`1 <= k < count`, each `!= base_id`, gated locally against `Packed` and `Rle`).
+  - Top bit clear: **`Constant`** group where every row equals `val` (`< cardinality`); `group_offsets[g]` MUST be `0` when present.
+- `group_offsets` (omitted when `ALL_CONST`, else `G` entries of `u16` when `OFFSET_U16` else `u32`): byte offset into `packed_data` for each non-`Constant` group (`0` for `Constant`).
+- `packed_data: [u8]`: concatenated `Packed`, `Rle`, and `Sparse` group payloads.
 
 ### 1.5 Validity Bitmap (`Arrow` LSB-First)
 
@@ -130,7 +139,7 @@ Directory invariants:
 |---|---|---|---|
 | `0` | `0x0001` | `FLAG_IS_WHOLE_DICT` | `1` = `WholeDictionary` wrapper (`[1] DICT_PAGE` + `[2] DICT_IDS`), `0` = `Framed` page |
 | `1` | `0x0002` | `FLAG_PREFIX_DELTA16` | `Framed` only: `0` = `Direct`, `1` = in-stream 16-row `Delta16` prefix coding (MUST be `0` if `IS_WHOLE_DICT == 1`) |
-| `2..=4` | `0x001C` | `residual_mode` | `0` = `Empty`, `1` = `Raw`, `2` = `Symbol`, `3` = `SkeletonNibble16`, `4` = `Nibble16`, `5` = `Radix64` (`6, 7` invalid) |
+| `2..=4` | `0x001C` | `residual_mode` | `0` = `Empty`, `1` = `Raw`, `2` = `Symbol`, `3` = `SkeletonNibble16`, `4` = `Nibble16`, `5` = `Radix64`, `6` = `RowLz` (`7` invalid) |
 | `5` | `0x0020` | `FLAG_HAS_NULLS` | At least one row is `NULL` |
 | `6` | `0x0040` | `FLAG_ALL_NULL` | Every row is `NULL` (`[0] VALIDITY` absent, `total_raw_bytes == 0`, `FLAG_ALL_ASCII == 1`) |
 | `7` | `0x0080` | `FLAG_HAS_EXCEPTIONS` | `[6] EXCEPTIONS` present (valid ONLY for `SkeletonNibble16`, `Nibble16`, `Radix64`) |
@@ -140,7 +149,7 @@ Directory invariants:
 | `11` | `0x0800` | `FLAG_SORTED_UNIQUE` | `Framed` only: valid rows are strictly ascending in unsigned byte lexicographic order (required on embedded `DICT_PAGE`) |
 | `12` | `0x1000` | `FLAG_RADIX_MULTI_PREFIX` | `Direct` + `Radix` only: `[5] AUX` stores multi-prefix table + `MiniBlockIds` (mutually exclusive with `Delta16` and `CONST_PREFIX`) |
 | `13` | `0x2000` | `FLAG_CONST_PREFIX_ALLOWS_EMPTY` | Valid ONLY with `FLAG_HAS_CONST_PREFIX`: valid non-null empty strings (`row_len == 0`) may appear alongside non-empty prefixed rows |
-| `14..=15` | `0xC000` | *reserved* | MUST be `0` |
+| `14..15` | `0xC000` | *reserved* | MUST be `0` |
 
 Additional header invariants:
 - `FLAG_ALL_NULL == 1` requires `FLAG_HAS_NULLS == 1`, `num_rows > 0`, `total_raw_bytes == 0`, and `FLAG_ALL_ASCII == 1`.
@@ -207,9 +216,15 @@ Additional header invariants:
 - **`SkeletonNibble16` / `Nibble16` / `Radix64`:**
   - `group_offsets: [u32 LE; G]` (`4 * ceil(num_rows / 64)` bytes)
   - `packed_payload: [u8]` (4-bit LSB-first nibbles or 6-bit LSB-first packed digits per non-null non-exception row; trailing pad bits MUST be `0`; `NULL`, empty, and exception rows occupy `0` bytes)
+- **`RowLz`:**
+  - **`dict_len: u16 LE`** (`0..=32_768` bytes)
+  - **`dict_bytes: [u8; dict_len]`** (optional static page-level preset dictionary)
+  - **`stream_len: u32 LE`** (`4` bytes)
+  - **`lz_stream: [u8; stream_len]`** (concatenated independent per-row byte-aligned LZ4 sequences; back-references with `offset <= out_pos` copy earlier bytes of the same row, `offset > out_pos` copy from `dict_bytes` ending at `dict_len` and optionally wrapping into `row[0..]`; `offset == 0` or `offset > out_pos + dict_len` is invalid; terminal literal-only sequences MUST have low match nibble `0`; decoded row length MUST equal exact residual length)
+  - **`comp_lens: IndexedPackedU32(num_rows)`** (per-row compressed byte length; `total_sum` MUST equal `stream_len`, `0` for `NULL` and empty residuals)
 
 ---
 
 ## 3. Verification & Determinism
 
-Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, and hardened untrusted-input rejection are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, and `crates/frse/src/block/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.
+Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, hardened untrusted-input rejection, and `RowLz` wire safety are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, `crates/frse/tests/integration/row_lz.rs`, and `crates/frse/src/block/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.

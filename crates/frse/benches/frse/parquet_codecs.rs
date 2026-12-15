@@ -772,3 +772,82 @@ impl DeltaLengthByteArrayZstd3Block {
         out.extend_from_slice(&payload[running_offset..running_offset + len]);
     }
 }
+
+/// Multi-page `DELTA_LENGTH_BYTE_ARRAY + Zstd(3) CDict` baseline: trains one shared 32 KiB Zstd
+/// dictionary across a column's pages and compresses every page against it (amortizing dictionary
+/// bytes across all pages in the column).
+pub struct ZstdCDictColumn {
+    /// Total serialized bytes across all pages plus the one shared dictionary.
+    pub total_serialized_bytes: usize,
+}
+
+impl ZstdCDictColumn {
+    /// Encode all pages of a column using a shared trained Zstd dictionary (`max_dict_bytes`
+    /// defaults to 32 KiB when enough sample bytes exist; falls back to standalone Zstd3 when
+    /// training is not beneficial or there is only 1 page).
+    #[must_use]
+    pub fn encode_pages(page_rows: &[&[&[u8]]]) -> Self {
+        let mut raw_pages: Vec<Vec<u8>> = Vec::with_capacity(page_rows.len());
+        for &rows in page_rows {
+            let delta_block = DeltaLengthByteArrayBlock::encode(rows);
+            let mut raw =
+                Vec::with_capacity(4 + delta_block.len_stream.len() + delta_block.raw_bytes.len());
+            raw.extend_from_slice(&(delta_block.len_stream.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&delta_block.len_stream);
+            raw.extend_from_slice(&delta_block.raw_bytes);
+            raw_pages.push(raw);
+        }
+
+        // Train a shared dictionary when there are >= 2 pages and enough sample slices.
+        let dict = if page_rows.len() >= 2 {
+            let mut samples: Vec<&[u8]> = Vec::new();
+            let mut sample_bytes = 0usize;
+            for raw in &raw_pages {
+                // Slice into <= 4 KiB training samples for zstd's fastcover trainer.
+                for chunk in raw.chunks(4096) {
+                    if chunk.len() >= 16 {
+                        samples.push(chunk);
+                        sample_bytes += chunk.len();
+                        if sample_bytes >= 512 * 1024 {
+                            break;
+                        }
+                    }
+                }
+                if sample_bytes >= 512 * 1024 {
+                    break;
+                }
+            }
+            let target_dict = (sample_bytes / 12).clamp(2048, 32 * 1024);
+            if samples.len() >= 8 && sample_bytes >= target_dict * 4 {
+                zstd::dict::from_samples(&samples, target_dict).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut payload_total = 0usize;
+        if let Ok(mut comp) = if dict.is_empty() {
+            Err(std::io::Error::other("no dict"))
+        } else {
+            zstd::bulk::Compressor::with_dictionary(3, &dict)
+        } {
+            for raw in &raw_pages {
+                let compressed = comp.compress(raw).unwrap_or_default();
+                payload_total += 8 + compressed.len();
+            }
+            Self {
+                total_serialized_bytes: dict.len() + payload_total,
+            }
+        } else {
+            for raw in &raw_pages {
+                let compressed = zstd::bulk::compress(raw, 3).unwrap_or_default();
+                payload_total += 8 + compressed.len();
+            }
+            Self {
+                total_serialized_bytes: payload_total,
+            }
+        }
+    }
+}

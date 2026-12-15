@@ -14,11 +14,12 @@ use super::{
 };
 use crate::block::DELTA16_GROUP_SIZE;
 use crate::block::layout::ResidualLayout;
-use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
+use crate::codecs::mini_block::{IdRangeRun, MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::radix::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
+use crate::codecs::row_lz::{RowLzPayloadView, decode_row_lz, decode_row_lz_prefix};
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
@@ -144,6 +145,75 @@ impl<'a> PageDecoder<'a> {
         let written = self.decode_range_into(range, &mut output[base..new_len], row_offsets)?;
         debug_assert_eq!(written as usize, range_bytes);
         Ok(())
+    }
+
+    /// Decode the entire page directly into a flat data buffer `output` and 16-byte little-endian
+    /// German-string views (`out_views`), using `buffer_id` for out-of-line (`len > 12`) entries.
+    ///
+    /// Each view follows the standard 16-byte German-string / Arrow `BinaryView` layout:
+    /// - `len <= 12`: `[len: u32][bytes padded with 0 to 12 bytes]`
+    /// - `len > 12`: `[len: u32][prefix: 4B][buffer_id: u32][offset: u32]`
+    ///
+    /// Returns `true` iff at least one row had `len > 12` and references `output`. When `false`,
+    /// `output` is cleared so callers need not retain a backing data buffer.
+    ///
+    /// # Panics
+    /// Panics only if a trusted wire buffer contains corrupt inner payloads.
+    pub fn all_views(
+        &self,
+        buffer_id: u32,
+        output: &mut Vec<u8>,
+        out_views: &mut Vec<u128>,
+    ) -> bool {
+        self.range_views(0..self.page.row_count(), buffer_id, output, out_views)
+            .expect("0..row_count is always in bounds")
+    }
+
+    /// Decode a contiguous slice `range` of rows directly into a flat data buffer `output` and
+    /// 16-byte little-endian German-string views (`out_views`), using `buffer_id` for out-of-line
+    /// (`len > 12`) entries.
+    ///
+    /// Decodes in L1/L2-hot tiles (or directly per row for `Raw`/`RowLz`) so view prefixes and
+    /// inline bytes are populated while decoded bytes are cache-hot, avoiding an intermediate
+    /// `offsets: Vec<u32>` allocation and cold-cache second pass.
+    ///
+    /// Returns `Ok(true)` iff at least one row had `len > 12` and references `output`. When
+    /// `Ok(false)`, `output` is cleared so callers need not retain a backing data buffer.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
+    /// `page.row_count()`.
+    pub fn range_views(
+        &self,
+        range: Range<u32>,
+        buffer_id: u32,
+        output: &mut Vec<u8>,
+        out_views: &mut Vec<u128>,
+    ) -> Result<bool, FrseError> {
+        FrseError::check_range(&range, self.page.row_count())?;
+        output.clear();
+        out_views.clear();
+        let count = (range.end - range.start) as usize;
+        if count == 0 {
+            return Ok(false);
+        }
+        if self.page.total_raw_bytes() == 0 {
+            out_views.resize(count, 0u128);
+            return Ok(false);
+        }
+        let range_bytes = self.range_byte_len(range.clone());
+        if range_bytes == 0 {
+            out_views.resize(count, 0u128);
+            return Ok(false);
+        }
+        out_views.reserve(count);
+        output.resize(range_bytes, 0);
+        let has_outlined = decode_range_views_into(self.page, range, buffer_id, output, out_views)?;
+        debug_assert_eq!(out_views.len(), count);
+        if !has_outlined {
+            output.clear();
+        }
+        Ok(has_outlined)
     }
 
     /// Gather-decode arbitrary `row_ids` into reusable flat `output` and `row_offsets`.
@@ -664,7 +734,45 @@ fn decode_framed_targets(
                 );
             });
         }),
+        ResidualLayout::RowLz { payload } => {
+            decode_framed_targets_row_lz(fp, lens, plens, payload, targets)
+        }
     }
+}
+
+fn decode_framed_targets_row_lz(
+    fp: FramedPage<'_>,
+    lens: IndexedPackedU32<'_>,
+    plens: Option<IndexedPackedU32<'_>>,
+    payload: crate::block::layout::SectionSpan,
+    targets: RowTargets<'_>,
+) -> Result<(), FrseError> {
+    let cp = fp.const_prefix();
+    let lz_view = fp.row_lz_view(payload)?;
+    let mut cached_g = usize::MAX;
+    let mut gbuf = GroupLens::new();
+    targets.for_each(|row_idx, dst| {
+        let g = row_idx >> 6;
+        if g != cached_g {
+            if let Some(p) = plens {
+                let _ = gbuf.unpack(g, lens, Some(p));
+            }
+            cached_g = g;
+        }
+        let lane = row_idx & 63;
+        let base = g * PACKED_GROUP_SIZE;
+        decode_framed_row_from_group(
+            cp,
+            &gbuf,
+            lane,
+            dst,
+            |k, d| {
+                let _ = decode_row_lz_prefix(lz_view.dict, lz_view.row_comp_slice(base + k), d);
+            },
+            |d| decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row_idx), d),
+        );
+    });
+    Ok(())
 }
 
 fn decode_framed_targets_symbol(
@@ -748,6 +856,21 @@ fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target: &mut [u8])
                 );
             });
         }
+        ResidualLayout::RowLz { payload } if plens.is_none() => {
+            // Strict O(1) fast path for `Direct + RowLz`.
+            if !cp.is_empty() {
+                target[..cp.len()].copy_from_slice(cp);
+                if target.len() == cp.len() {
+                    return;
+                }
+            }
+            let lz_view = fp.row_lz_view(payload).expect("trusted row_lz payload");
+            decode_row_lz(
+                lz_view.dict,
+                lz_view.row_comp_slice(row_id),
+                &mut target[cp.len()..],
+            );
+        }
         _ => decode_framed_targets(
             fp,
             row_lens,
@@ -800,12 +923,169 @@ struct FlatDictSlice<'a> {
     max_entry_len: u32,
 }
 
+#[inline(always)]
+fn fill_repeated_entry(
+    entry: &[u8],
+    count: usize,
+    output: &mut [u8],
+    row_offsets: &mut [u32],
+    write_off: &mut u32,
+    out_row: &mut usize,
+) {
+    let len = entry.len();
+    let start_row = *out_row;
+    let mut off = *write_off;
+    if len == 0 {
+        row_offsets[start_row + 1..start_row + 1 + count].fill(off);
+        *out_row = start_row + count;
+        return;
+    }
+    let dst_start = off as usize;
+    let total_bytes = len * count;
+    // Seed the first copy, then double via `copy_within` (O(log count) memcpys at memory BW).
+    output[dst_start..dst_start + len].copy_from_slice(entry);
+    let mut filled = len;
+    while filled < total_bytes {
+        let step = filled.min(total_bytes - filled);
+        output.copy_within(dst_start..dst_start + step, dst_start + filled);
+        filled += step;
+    }
+    let len_u32 = narrow::<u32, _>(len);
+    for slot in &mut row_offsets[start_row + 1..start_row + 1 + count] {
+        off += len_u32;
+        *slot = off;
+    }
+    *write_off = off;
+    *out_row = start_row + count;
+}
+
+fn gather_from_small_table16_range(
+    dict: FlatDictSlice<'_>,
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let dict_count = dict.offsets.len() - 1;
+    let mut table16 = [[0u8; 16]; 256];
+    let mut lens = [0u8; 256];
+    for i in 0..dict_count {
+        let s = dict.offsets[i] as usize;
+        let e = dict.offsets[i + 1] as usize;
+        let l = e - s;
+        table16[i][..l].copy_from_slice(&dict.data[s..e]);
+        lens[i] = narrow(l);
+    }
+    dispatch!(Level::new(), simd => {
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        let out_len = out.output.len();
+        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
+                let idx = (id as usize) & 0xFF;
+                let l = usize::from(lens[idx]);
+                fill_repeated_entry(
+                    &table16[idx][..l],
+                    count,
+                    out.output,
+                    out.row_offsets,
+                    &mut write_off,
+                    &mut out_row,
+                );
+            }
+            IdRangeRun::Slice(chunk) => {
+                for &id in chunk {
+                    let idx = (id as usize) & 0xFF;
+                    let l = usize::from(lens[idx]);
+                    if l > 0 {
+                        let dst = write_off as usize;
+                        if dst + 16 <= out_len {
+                            u8x16::from_slice(simd, &table16[idx])
+                                .store_slice(&mut out.output[dst..dst + 16]);
+                        } else {
+                            out.output[dst..dst + l].copy_from_slice(&table16[idx][..l]);
+                        }
+                        write_off += narrow::<u32, _>(l);
+                    }
+                    out_row += 1;
+                    out.row_offsets[out_row] = write_off;
+                }
+            }
+        });
+        write_off
+    })
+}
+
+fn gather_from_small_table32_range(
+    dict: FlatDictSlice<'_>,
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let dict_count = dict.offsets.len() - 1;
+    let mut table32 = [[0u8; 32]; 128];
+    let mut lens = [0u8; 128];
+    for i in 0..dict_count {
+        let s = dict.offsets[i] as usize;
+        let e = dict.offsets[i + 1] as usize;
+        let l = e - s;
+        table32[i][..l].copy_from_slice(&dict.data[s..e]);
+        lens[i] = narrow(l);
+    }
+    dispatch!(Level::new(), simd => {
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        let out_len = out.output.len();
+        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
+                let idx = (id as usize) & 0x7F;
+                let l = usize::from(lens[idx]);
+                fill_repeated_entry(
+                    &table32[idx][..l],
+                    count,
+                    out.output,
+                    out.row_offsets,
+                    &mut write_off,
+                    &mut out_row,
+                );
+            }
+            IdRangeRun::Slice(chunk) => {
+                for &id in chunk {
+                    let idx = (id as usize) & 0x7F;
+                    let l = usize::from(lens[idx]);
+                    if l > 0 {
+                        let dst = write_off as usize;
+                        if dst + 32 <= out_len {
+                            u8x16::from_slice(simd, &table32[idx][0..16])
+                                .store_slice(&mut out.output[dst..dst + 16]);
+                            u8x16::from_slice(simd, &table32[idx][16..32])
+                                .store_slice(&mut out.output[dst + 16..dst + 32]);
+                        } else {
+                            out.output[dst..dst + l].copy_from_slice(&table32[idx][..l]);
+                        }
+                        write_off += narrow::<u32, _>(l);
+                    }
+                    out_row += 1;
+                    out.row_offsets[out_row] = write_off;
+                }
+            }
+        });
+        write_off
+    })
+}
+
 fn gather_from_flat_dict_range(
     dict: FlatDictSlice<'_>,
     ids: MiniBlockIdsView<'_>,
     range: Range<u32>,
     out: RangeOut<'_>,
 ) -> u32 {
+    let dict_count = dict.offsets.len().saturating_sub(1);
+    if dict_count <= 256 && dict.max_entry_len <= 16 {
+        return gather_from_small_table16_range(dict, ids, range, out);
+    }
+    if dict_count <= 128 && dict.max_entry_len <= 32 {
+        return gather_from_small_table32_range(dict, ids, range, out);
+    }
     if dict.max_entry_len <= 16 {
         gather_from_flat_dict_width::<16>(dict, ids, range, out)
     } else if dict.max_entry_len <= 32 {
@@ -824,20 +1104,37 @@ fn gather_from_flat_dict_width<const WIDTH: usize>(
     dispatch!(Level::new(), simd => {
         let mut write_off = 0u32;
         let mut out_row = 0usize;
-        ids.for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
-            for &id in chunk {
+        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
                 let s = dict.offsets[id as usize] as usize;
                 let e = dict.offsets[id as usize + 1] as usize;
-                write_off = copy_flat_entry_simd::<_, WIDTH>(
-                    simd,
-                    dict.data,
-                    s,
-                    e - s,
+                fill_repeated_entry(
+                    &dict.data[s..e],
+                    count,
                     out.output,
-                    write_off,
+                    out.row_offsets,
+                    &mut write_off,
+                    &mut out_row,
                 );
-                out_row += 1;
-                out.row_offsets[out_row] = write_off;
+            }
+            IdRangeRun::Slice(chunk) => {
+                for &id in chunk {
+                    let s = dict.offsets[id as usize] as usize;
+                    let e = dict.offsets[id as usize + 1] as usize;
+                    let len = e - s;
+                    if len > 0 {
+                        write_off = copy_flat_entry_simd::<_, WIDTH>(
+                            simd,
+                            dict.data,
+                            s,
+                            len,
+                            out.output,
+                            write_off,
+                        );
+                    }
+                    out_row += 1;
+                    out.row_offsets[out_row] = write_off;
+                }
             }
         });
         write_off
@@ -973,7 +1270,111 @@ fn decode_framed_range(
             None => decode_direct_radix_range(ctx, row_lens, r, out),
             Some(plens) => decode_delta16_radix_range(ctx, row_lens, plens, r, out),
         }),
+        ResidualLayout::RowLz { payload } => {
+            let lz_view = fp.row_lz_view(payload)?;
+            Ok(match plens {
+                None => decode_direct_row_lz_range(lz_view, row_lens, cp, r, out),
+                Some(plens) => decode_delta16_row_lz_range(lz_view, row_lens, plens, cp, r, out),
+            })
+        }
     }
+}
+
+fn decode_direct_row_lz_range(
+    lz_view: RowLzPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let cp_len = cp.len();
+    let mut write_off = 0usize;
+    let mut out_row = 0usize;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut cur = range.start;
+    while cur < range.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
+        let mut comp_pos = lz_view.comp_lens.group_cum(g) as usize;
+        for &cl in &clen_buf[..lane] {
+            comp_pos += cl as usize;
+        }
+        let take = (glen - lane).min(range.end - cur);
+        for idx in lane..lane + take {
+            let rlen = rlen_buf[idx] as usize;
+            let clen = clen_buf[idx] as usize;
+            if rlen > 0 {
+                if cp_len > 0 {
+                    out.output[write_off..write_off + cp_len].copy_from_slice(cp);
+                }
+                let res_len = rlen - cp_len;
+                if res_len > 0 {
+                    decode_row_lz(
+                        lz_view.dict,
+                        &lz_view.stream[comp_pos..comp_pos + clen],
+                        &mut out.output[write_off + cp_len..write_off + rlen],
+                    );
+                }
+                write_off += rlen;
+            }
+            comp_pos += clen;
+            out_row += 1;
+            out.row_offsets[out_row] = narrow(write_off);
+        }
+        cur += take;
+    }
+    narrow(write_off)
+}
+
+fn decode_delta16_row_lz_range(
+    lz_view: RowLzPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let mut chain = Delta16Chain::new(cp, out);
+    let mut gbuf = GroupLens::new();
+    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    let mut cur = range.start;
+    while cur < range.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = gbuf.unpack(g, row_lens, Some(plens));
+        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
+        comp_offs[0] = lz_view.comp_lens.group_cum(g) as usize;
+        for i in 0..glen {
+            comp_offs[i + 1] = comp_offs[i] + clen_buf[i] as usize;
+        }
+        let take = (glen - lane).min(range.end - cur);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, d| {
+                    let _ = decode_row_lz_prefix(
+                        lz_view.dict,
+                        &lz_view.stream[comp_offs[k]..comp_offs[k + 1]],
+                        d,
+                    );
+                },
+                |res_len, dst| {
+                    decode_row_lz(
+                        lz_view.dict,
+                        &lz_view.stream[comp_offs[idx]..comp_offs[idx + 1]],
+                        &mut dst[..res_len],
+                    );
+                },
+            );
+        }
+        cur += take;
+    }
+    chain.written_u32()
 }
 
 /// Shared output state for in-place `Delta16` forward lane chaining and tile assembly.
@@ -2020,4 +2421,207 @@ fn decode_indices_framed(
             output,
         },
     )
+}
+
+// ================================================================================================
+// Single-pass / L1-tiled German-string view decoding (`all_views` / `range_views`)
+// ================================================================================================
+
+/// Tile size for `range_views`: multiple of both `PACKED_GROUP_SIZE` (64) and `DELTA16_GROUP_SIZE`
+/// (16) so every tile aligns cleanly with packed groups and `Delta16` reset boundaries while
+/// keeping decoded bytes L1/L2-hot (~32–64 KiB on typical string pages) and stack offsets tiny
+/// (`1025 * 4 B = 4 KiB`).
+const VIEW_TILE_ROWS: usize = 1024;
+
+#[inline(always)]
+fn make_german_view(bytes: &[u8], buffer_id: u32, offset: u32) -> (u128, bool) {
+    let len = bytes.len();
+    if len <= 12 {
+        let mut raw = [0u8; 16];
+        raw[..4].copy_from_slice(&narrow::<u32, _>(len).to_le_bytes());
+        raw[4..4 + len].copy_from_slice(bytes);
+        (u128::from_le_bytes(raw), false)
+    } else {
+        let len_u32: u32 = narrow(len);
+        let prefix = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let view = u128::from(len_u32)
+            | (u128::from(prefix) << 32)
+            | (u128::from(buffer_id) << 64)
+            | (u128::from(offset) << 96);
+        (view, true)
+    }
+}
+
+#[inline]
+fn push_views_from_tile(
+    tile_bytes: &[u8],
+    tile_offsets: &[u32],
+    base_offset: u32,
+    buffer_id: u32,
+    out_views: &mut Vec<u128>,
+) -> bool {
+    let mut has_outlined = false;
+    let mut start = tile_offsets[0] as usize;
+    for &end_u32 in &tile_offsets[1..] {
+        let end = end_u32 as usize;
+        let (view, outlined) = make_german_view(
+            &tile_bytes[start..end],
+            buffer_id,
+            base_offset + narrow::<u32, _>(start),
+        );
+        has_outlined |= outlined;
+        out_views.push(view);
+        start = end;
+    }
+    has_outlined
+}
+
+struct ViewsOut<'a> {
+    buffer_id: u32,
+    output: &'a mut [u8],
+    views: &'a mut Vec<u128>,
+}
+
+fn decode_direct_raw_views(
+    raw_view: RawPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    out: ViewsOut<'_>,
+) -> bool {
+    let raw_start = row_lens.offset_at(range.start) as usize;
+    let raw_end = row_lens.offset_at(range.end) as usize;
+    let total = raw_end - raw_start;
+    out.output[..total].copy_from_slice(&raw_view.data[raw_start..raw_end]);
+    let mut has_outlined = false;
+    let mut off = 0u32;
+    for_each_packed_range_chunk(row_lens, range, |chunk| {
+        for &rlen in chunk {
+            let start = off as usize;
+            let end = start + rlen as usize;
+            let (view, outlined) = make_german_view(&out.output[start..end], out.buffer_id, off);
+            has_outlined |= outlined;
+            out.views.push(view);
+            off += rlen;
+        }
+    });
+    has_outlined
+}
+
+fn decode_direct_row_lz_views(
+    lz_view: RowLzPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: ViewsOut<'_>,
+) -> bool {
+    let cp_len = cp.len();
+    let mut write_off = 0usize;
+    let mut has_outlined = false;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut cur = range.start;
+    while cur < range.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
+        let mut comp_pos = lz_view.comp_lens.group_cum(g) as usize;
+        for &cl in &clen_buf[..lane] {
+            comp_pos += cl as usize;
+        }
+        let take = (glen - lane).min(range.end - cur);
+        for idx in lane..lane + take {
+            let rlen = rlen_buf[idx] as usize;
+            let clen = clen_buf[idx] as usize;
+            if rlen > 0 {
+                if cp_len > 0 {
+                    out.output[write_off..write_off + cp_len].copy_from_slice(cp);
+                }
+                let res_len = rlen - cp_len;
+                if res_len > 0 {
+                    decode_row_lz(
+                        lz_view.dict,
+                        &lz_view.stream[comp_pos..comp_pos + clen],
+                        &mut out.output[write_off + cp_len..write_off + rlen],
+                    );
+                }
+                let (view, outlined) = make_german_view(
+                    &out.output[write_off..write_off + rlen],
+                    out.buffer_id,
+                    narrow(write_off),
+                );
+                has_outlined |= outlined;
+                out.views.push(view);
+                write_off += rlen;
+            } else {
+                out.views.push(0u128);
+            }
+            comp_pos += clen;
+        }
+        cur += take;
+    }
+    has_outlined
+}
+
+fn decode_range_views_into(
+    page: FrsePage<'_>,
+    range: Range<u32>,
+    buffer_id: u32,
+    output: &mut [u8],
+    out_views: &mut Vec<u128>,
+) -> Result<bool, FrseError> {
+    if let PageKind::Framed(fp) = page.kind() {
+        let plens = fp.delta16_prefix_lens()?;
+        if plens.is_none() {
+            let row_lens = fp.row_lens()?;
+            let cp = fp.const_prefix();
+            let r = (range.start as usize)..(range.end as usize);
+            let views_out = ViewsOut {
+                buffer_id,
+                output,
+                views: out_views,
+            };
+            match fp.layout.residuals {
+                ResidualLayout::Raw { payload } if cp.is_empty() => {
+                    let raw_view = fp.raw_view(payload)?;
+                    return Ok(decode_direct_raw_views(raw_view, row_lens, r, views_out));
+                }
+                ResidualLayout::RowLz { payload } => {
+                    let lz_view = fp.row_lz_view(payload)?;
+                    return Ok(decode_direct_row_lz_views(
+                        lz_view, row_lens, cp, r, views_out,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let decoder = page.decode();
+    let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
+    let mut has_outlined = false;
+    let mut write_off = 0usize;
+    let mut cur = range.start;
+    while cur < range.end {
+        let tile_end = cur
+            .saturating_add(narrow::<u32, _>(VIEW_TILE_ROWS))
+            .min(range.end);
+        let tile_len = (tile_end - cur) as usize;
+        let written = decoder.decode_range_into(
+            cur..tile_end,
+            &mut output[write_off..],
+            &mut tile_offsets[..=tile_len],
+        )? as usize;
+        has_outlined |= push_views_from_tile(
+            &output[write_off..write_off + written],
+            &tile_offsets[..=tile_len],
+            narrow(write_off),
+            buffer_id,
+            out_views,
+        );
+        write_off += written;
+        cur = tile_end;
+    }
+    debug_assert_eq!(write_off, output.len());
+    Ok(has_outlined)
 }

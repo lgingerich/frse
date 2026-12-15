@@ -9,6 +9,8 @@ use std::ops::RangeInclusive;
 
 use super::layout::{CHECKSUM_BYTES, header_and_dir_bytes};
 use super::{AnchorMode, ResidualMode};
+#[cfg(test)]
+use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
     sparse_group_wire_len,
@@ -105,6 +107,7 @@ pub(in crate::block) const fn framed_section_count(spec: FramedSectionSpec) -> u
         ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
             1 + (has_rows as usize) + (spec.has_exceptions as usize)
         }
+        ResidualMode::RowLz => has_rows as usize,
     };
     count
 }
@@ -350,17 +353,32 @@ pub(in crate::block) const fn estimate_indexed_packed_u32_range(
 // MiniBlockIds (inline-sparse indexed wire layout)
 // ================================================================================================
 
-/// Exact `MiniBlockIds` wire length (`4 + 8 * G + packed_bytes`, where each Sparse group
-/// stores its 8-byte `u64` exception mask inline inside `packed_bytes`).
+/// Exact `MiniBlockIds` wire length matching `MiniBlockIds::indexed_wire_len`.
 #[cfg(test)]
 #[inline]
 #[must_use]
 pub(in crate::block) const fn mini_block_ids_wire_len(
     row_count: usize,
+    dict_count: usize,
     packed_data_len: usize,
 ) -> usize {
+    if dict_count <= 1 {
+        return MINI_BLOCK_HEADER_BYTES;
+    }
     let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
-    MINI_BLOCK_HEADER_BYTES + group_count * (2 * size_of::<u32>()) + packed_data_len
+    let const_stride = if dict_count <= MINI_CONST_U16_MAX_DICT {
+        size_of::<u16>()
+    } else {
+        size_of::<u32>()
+    };
+    let off_stride = if packed_data_len == 0 {
+        0
+    } else if packed_data_len <= u16::MAX as usize {
+        size_of::<u16>()
+    } else {
+        size_of::<u32>()
+    };
+    MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_data_len
 }
 
 /// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
@@ -372,9 +390,8 @@ pub(in crate::block) fn estimate_mini_block_ids_wire(
     chunk_exception_rates: &[f32],
 ) -> usize {
     let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
-    let fixed_dir = MINI_BLOCK_HEADER_BYTES + group_count * (2 * size_of::<u32>());
     if bit_width == 0 || group_count == 0 {
-        return fixed_dir;
+        return MINI_BLOCK_HEADER_BYTES;
     }
     let group_rows = row_count.min(MINI_BLOCK_ROWS);
     let dense_group_bytes = packed_group_bytes(group_rows, bit_width);
@@ -396,7 +413,20 @@ pub(in crate::block) fn estimate_mini_block_ids_wire(
     let packed_estimate = f64_to_usize(
         ((group_count as f64) * (1.0 - constant_fraction) * nonconstant_bytes_average).round(),
     );
-    fixed_dir + packed_estimate
+    // bit_width <= 14 guarantees dict_count <= 16_384 <= MINI_CONST_U16_MAX_DICT.
+    let const_stride = if bit_width <= 14 {
+        size_of::<u16>()
+    } else {
+        size_of::<u32>()
+    };
+    let off_stride = if packed_estimate == 0 {
+        0
+    } else if packed_estimate <= usize::from(u16::MAX) {
+        size_of::<u16>()
+    } else {
+        size_of::<u32>()
+    };
+    MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_estimate
 }
 
 // ================================================================================================
@@ -558,6 +588,14 @@ mod tests {
                 );
                 expected
             }
+            ResidualLayout::RowLz { payload } => {
+                assert_eq!(
+                    read_slot(bytes, SLOT_RESIDUALS),
+                    payload.len as usize,
+                    "{label}: RowLz"
+                );
+                payload.len as usize
+            }
         }
     }
 
@@ -572,9 +610,14 @@ mod tests {
         ]) as usize;
         let table_len = radix_multi_prefix_table_wire_len(prefix_count, total_prefix_bytes);
         let ids_bytes = &aux_bytes[table_len..];
-        let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
-        let packed_len = ids_bytes.len() - (MINI_BLOCK_HEADER_BYTES + group_count * 8);
-        let expected_aux = table_len + mini_block_ids_wire_len(row_count, packed_len);
+        let view = crate::codecs::mini_block::MiniBlockIdsView::validate(
+            ids_bytes,
+            crate::util::narrow(row_count),
+            crate::util::narrow(prefix_count),
+        )
+        .expect("valid RMP mini-block");
+        let expected_aux =
+            table_len + mini_block_ids_wire_len(row_count, prefix_count, view.packed_data_len());
         assert_eq!(
             aux_bytes.len(),
             expected_aux,
@@ -695,9 +738,15 @@ mod tests {
                     "{label}: dict_page"
                 );
                 let ids_bytes = ids.slice(bytes);
-                let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
-                let packed_len = ids_bytes.len() - (MINI_BLOCK_HEADER_BYTES + group_count * 8);
-                let ids_len = mini_block_ids_wire_len(row_count, packed_len);
+                let dict_count = inner_page.row_count() as usize;
+                let view = crate::codecs::mini_block::MiniBlockIdsView::validate(
+                    ids_bytes,
+                    crate::util::narrow(row_count),
+                    inner_page.row_count(),
+                )
+                .expect("valid WholeDict mini-block");
+                let ids_len =
+                    mini_block_ids_wire_len(row_count, dict_count, view.packed_data_len());
                 assert_eq!(read_slot(bytes, SLOT_DICT_IDS), ids_len, "{label}: ids");
 
                 let total = header_and_dir_wire_len(section_count)

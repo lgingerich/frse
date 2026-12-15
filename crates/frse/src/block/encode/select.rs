@@ -201,7 +201,8 @@ fn plan_block_scaled_impl<'a>(
     // Tier 0: Post-prefix algebraic WholeDictionary gate.
     if whole_dictionary == WholeDictionaryCandidate::Included
         && config.allow_whole_dictionary()
-        && select_tier0_whole_dictionary(sample, config, target_row_count, target_raw_bytes)
+        && (config.force_whole_dictionary()
+            || select_tier0_whole_dictionary(sample, config, target_row_count, target_raw_bytes))
     {
         return (BlockPlan::WholeDictionary, None);
     }
@@ -247,16 +248,25 @@ fn plan_block_scaled_impl<'a>(
 ///   coding ceiling `8.0 / H_0` (`2.0x` on uniform hex `H_0 = 4.0`, `2.41x` on uniform decimal
 ///   `H_0 = 3.32`, capped at `2.5x`) so `Framed` cannot falsely claim `3.5x` on high-entropy
 ///   numeric/hex tails.
+/// - `avg_body_len <= 20.0 && H_0 >= 4.0` (short high-entropy identifiers/usernames/handles):
+///   `Symbol` phrases cannot span long multi-word contexts, so compression is bounded by
+///   `(8.0 / H_0).clamp(1.5, 2.3)` instead of assuming `3.5x`.
 /// - Otherwise (structured prose/URLs/JSON/logs with bigram/phrase redundancy): `Symbol + LongPrefix`
 ///   ceiling (`3.5x`).
 #[inline]
-fn tier0_compressibility_upper_bound(body_distinct_bytes: u32, body_entropy_bits: f64) -> f64 {
+fn tier0_compressibility_upper_bound(
+    body_distinct_bytes: u32,
+    body_entropy_bits: f64,
+    avg_body_len: f64,
+) -> f64 {
     if body_entropy_bits > 7.2 {
         1.0
     } else if body_entropy_bits > 5.5 {
         1.5
     } else if body_distinct_bytes <= 16 && body_entropy_bits >= 2.8 {
         (8.0 / body_entropy_bits).min(2.5)
+    } else if avg_body_len <= 20.0 && body_entropy_bits >= 4.0 {
+        (8.0 / body_entropy_bits).clamp(1.5, 2.3)
     } else {
         3.5
     }
@@ -269,7 +279,8 @@ struct DictPayloadSpec {
     est_unique_bytes: u64,
     cp_len: u32,
     c_upper: f64,
-    allow_prefix_framing: bool,
+    allow_const_prefix: bool,
+    allow_delta16: bool,
 }
 
 /// Estimate compressed payload bytes of `WholeDictionary`'s embedded sorted-unique `dict_page`
@@ -287,7 +298,7 @@ fn estimate_dict_page_payload_algebraic(sample: &AnchorSample<'_>, spec: DictPay
     let est_distinct_nonempty =
         (spec.est_distinct_valid as usize).saturating_sub(usize::from(has_empty_unique));
     let cp_len = spec.cp_len as usize;
-    let dict_cp_len = if spec.allow_prefix_framing
+    let dict_cp_len = if spec.allow_const_prefix
         && cp_len >= 2
         && est_distinct_nonempty.saturating_mul(cp_len) > 4 + cp_len
     {
@@ -313,7 +324,7 @@ fn estimate_dict_page_payload_algebraic(sample: &AnchorSample<'_>, spec: DictPay
                 .max(est_distinct_nonempty as f64)
                 .min(dict_body_f)
     };
-    if !spec.allow_prefix_framing || sample.unique_rows.len() < 2 || sample_body_bytes == 0 {
+    if !spec.allow_delta16 || sample.unique_rows.len() < 2 || sample_body_bytes == 0 {
         return flat.min(direct_comp);
     }
 
@@ -360,7 +371,7 @@ struct PostCpBody {
 impl PostCpBody {
     #[inline]
     fn compute(sample: &AnchorSample<'_>, target_raw_bytes: usize, config: &CodecConfig) -> Self {
-        let cp_len = if config.allow_prefix_framing() {
+        let cp_len = if config.allow_const_prefix() {
             sample.standard_cp_len as usize
         } else {
             0
@@ -409,7 +420,7 @@ fn estimate_framed_algebraic_floor(
     let direct_floor = ((body_bytes as f64) / c_upper).max(est_nonempty_body_rows as f64);
     let w_framed_direct =
         (framed_overhead + cp_overhead + row_lens_wire + sym_min_overhead) as f64 + direct_floor;
-    let w_framed_delta16 = if config.allow_prefix_framing()
+    let w_framed_delta16 = if config.allow_delta16()
         && sample.delta16_saved_bytes > 0
         && sample.sampled_body_bytes > 0
     {
@@ -497,9 +508,13 @@ fn select_tier0_whole_dictionary(
         return sample.sampled_nonempty_count >= 2 && w_wd_flat < target_raw_bytes;
     }
 
-    let c_upper =
-        tier0_compressibility_upper_bound(sample.body_distinct_bytes, sample.body_entropy_bits);
     let body = PostCpBody::compute(sample, target_raw_bytes, config);
+    let avg_body_len = (body.body_bytes as f64) / (body.est_nonempty_body_rows.max(1) as f64);
+    let c_upper = tier0_compressibility_upper_bound(
+        sample.body_distinct_bytes,
+        sample.body_entropy_bits,
+        avg_body_len,
+    );
     let w_framed = estimate_framed_algebraic_floor(sample, config, target_row_count, body, c_upper);
     let dict_payload_est = estimate_dict_page_payload_algebraic(
         sample,
@@ -509,7 +524,8 @@ fn select_tier0_whole_dictionary(
             est_unique_bytes: est_unique_bytes as u64,
             cp_len: body.cp_len,
             c_upper,
-            allow_prefix_framing: config.allow_prefix_framing(),
+            allow_const_prefix: config.allow_const_prefix(),
+            allow_delta16: config.allow_delta16(),
         },
     );
     let w_wd = (wd_overhead + ids_wire_est + dict_row_lens_est) as f64 + dict_payload_est;
@@ -800,7 +816,7 @@ fn price_tier1_direct_radix<'a>(
     //     disabled): if clean (zero exceptions), high-entropy, and < 10% Delta16 overlap,
     //     short-circuit immediately so hot hex/UUID/ULID blocks skip `RadixMultiPrefix`,
     //     `const_prefix`, and `Delta16` discovery entirely.
-    let try_cp = config.allow_prefix_framing() && !sample.sample_const_prefix.is_empty();
+    let try_cp = config.allow_const_prefix() && !sample.sample_const_prefix.is_empty();
     if !try_cp && let Some(cand) = price(0) {
         let low_delta16_overlap =
             u64::from(sample.delta16_saved_bytes) * 10 < u64::from(sample.sampled_body_bytes);
@@ -826,7 +842,7 @@ fn price_tier1_direct_radix<'a>(
     }
 
     // 1c. `Direct + RadixMultiPrefix + Radix`.
-    if config.allow_prefix_framing()
+    if config.allow_radix_multi_prefix()
         && let Some((
             RadixMultiPrefixEstimate {
                 aux_wire_bytes,
@@ -935,10 +951,14 @@ fn price_tier1_delta16_radix<'a>(
     raw_cmp_baseline: u64,
     config: &CodecConfig,
 ) -> Option<Tier1Candidate<'a>> {
-    if !config.allow_prefix_framing() || sample.delta16_saved_bytes == 0 {
+    if !config.allow_delta16() || sample.delta16_saved_bytes == 0 {
         return None;
     }
-    let std_cp = sample.standard_cp_len as usize;
+    let std_cp = if config.allow_const_prefix() {
+        sample.standard_cp_len as usize
+    } else {
+        0
+    };
     let leaders = sample
         .estimated_nonempty_rows()
         .div_ceil(DELTA16_GROUP_SIZE);
@@ -1015,17 +1035,21 @@ fn plan_tier1_radix<'a>(
 ) -> Tier1Outcome<'a> {
     let raw_cmp_baseline =
         wire_cost::raw_residual_wire_len(target_row_count, target_raw_bytes, false) as u64;
-    let direct = match price_tier1_direct_radix(
-        sample,
-        target_row_count,
-        target_raw_bytes,
-        raw_cmp_baseline,
-        config,
-    ) {
-        DirectTier1Outcome::ShortCircuit(cand) => {
-            return Tier1Outcome::FastEmit(cand.estimate, cand.prebuilt);
+    let direct = if config.force_delta16() {
+        None
+    } else {
+        match price_tier1_direct_radix(
+            sample,
+            target_row_count,
+            target_raw_bytes,
+            raw_cmp_baseline,
+            config,
+        ) {
+            DirectTier1Outcome::ShortCircuit(cand) => {
+                return Tier1Outcome::FastEmit(cand.estimate, cand.prebuilt);
+            }
+            DirectTier1Outcome::Best(best) => best,
         }
-        DirectTier1Outcome::Best(best) => best,
     };
     let delta16 = price_tier1_delta16_radix(
         sample,
@@ -1074,7 +1098,7 @@ fn estimate_tier2_long_prefix(
     full_nonempty_body_rows: usize,
     config: &CodecConfig,
 ) -> LongPrefixSavingsEstimate {
-    if !config.allow_prefix_framing() || sample.sampled_nonempty_body_rows < 3 {
+    if !config.allow_long_prefix() || sample.sampled_nonempty_body_rows < 3 {
         return LongPrefixSavingsEstimate::default();
     }
     let total_nonempty = sample.sampled_nonempty_body_rows as usize;
@@ -1142,7 +1166,7 @@ fn symbol_cannot_amortize_exact(
     cp_len: usize,
     config: &CodecConfig,
 ) -> bool {
-    let exact_post_cp = config.allow_prefix_framing() || sample.standard_cp_len == 0;
+    let exact_post_cp = config.allow_const_prefix() || sample.standard_cp_len == 0;
     if !exact_post_cp || !sample.is_full_block() || target_row_count != sample.row_count() {
         return false;
     }
@@ -1159,7 +1183,7 @@ fn symbol_cannot_amortize_exact(
     } else {
         sample.sampled_nonempty_body_rows as usize
     };
-    let allow_lp = !is_delta16 && config.allow_prefix_framing();
+    let allow_lp = !is_delta16 && config.allow_long_prefix();
     let min_tokens = if allow_lp {
         res_nonempty
     } else {
@@ -1195,22 +1219,6 @@ fn should_pick_delta16_tier2(
         (target_row_count as f64) / (sample.row_count().max(1) as f64)
     };
     let d16_plen_wire = (sample.delta16_plen_wire_scaled as f64) * row_ratio;
-    // On `FLAG_SORTED_UNIQUE` dictionary pages (`D << N`), `Delta16` 16-row leaders accelerate
-    // `bsearch_delta16` and incur no row-level decode-speed indirection tax, so gate strictly on
-    // algebraic break-even without the 25% cliff or split-fragmentation penalty.
-    // On top-level pages, every mid-row cut (`plen > 0 && suffix_len > 0`) splits a BPE phrase at
-    // a non-natural boundary (~0.5 extra tokens -> 0.5 B/split_row), and shallow stripping is
-    // rejected unless Delta16 saves >= 25% of body bytes, strips >= `PHRASE_LEN_MAX` (16 B) per
-    // non-empty body row, or collapses >= 1/8 of rows to exact duplicates.
-    let d16_meaningful = if is_sorted_unique {
-        d16_saved_full > d16_plen_wire + 4.0
-    } else {
-        u64::from(sample.delta16_saved_bytes) * 4 >= u64::from(sample.sampled_body_bytes)
-            || u64::from(sample.delta16_saved_bytes)
-                >= u64::from(sample.sampled_nonempty_body_rows) * u64::from(PHRASE_LEN_MAX)
-            || u64::from(sample.delta16_zero_suffix_rows) * 8
-                >= u64::from(sample.sampled_nonempty_body_rows)
-    };
     let est_split_rows =
         (est_nonempty_body_rows as f64) * row_ratio * (sample.delta16_split_rows as f64)
             / (sample.sampled_nonempty_body_rows.max(1) as f64);
@@ -1219,6 +1227,10 @@ fn should_pick_delta16_tier2(
     } else {
         est_split_rows * 0.5
     };
+    // Gate purely on derived algebraic break-even (`d16_saved_full > d16_plen_wire + 4.0 +
+    // split_frag_bytes`) and let `margin_pct` below guard decode-speed indirection on top-level
+    // pages (eliminating the arbitrary 25% cliff that falsely rejected partially-sorted columns).
+    let d16_meaningful = d16_saved_full > d16_plen_wire + 4.0 + split_frag_bytes;
     // Both `w_delta16_sym` and `w_direct_sym` include `cp_overhead` (canceling the common 4 B
     // codec-metadata slot between `SYMBOL_TABLE` and `RADIX_META`) so deferred Radix bounds
     // compare apples-to-apples against Symbol estimates.
@@ -1260,18 +1272,19 @@ fn plan_tier2_framed(
     is_sorted_unique: bool,
 ) -> FramedPlan {
     let body = PostCpBody::compute(sample, target_raw_bytes, config);
-    let is_delta16 = config.allow_prefix_framing()
+    let is_delta16 = config.allow_delta16()
         && sample.delta16_saved_bytes > 0
         && sample.sampled_body_bytes > 0
         && body.body_bytes > 0
-        && should_pick_delta16_tier2(
-            sample,
-            body,
-            target_row_count,
-            deferred_radix,
-            config,
-            is_sorted_unique,
-        );
+        && ((config.force_delta16() && !is_sorted_unique)
+            || should_pick_delta16_tier2(
+                sample,
+                body,
+                target_row_count,
+                deferred_radix,
+                config,
+                is_sorted_unique,
+            ));
 
     let skip_symbol = symbol_cannot_amortize_exact(
         sample,

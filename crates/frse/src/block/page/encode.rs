@@ -15,9 +15,9 @@ use crate::block::encode::radix_prefix::{
     try_emit_radix_multi_prefix_with_kept, try_replace_with_deferred_radix_multi_prefix,
 };
 use crate::block::encode::residual::{
-    DeferredRadix, EmittedResidual, FastResidual, RadixBudget, RawResidualSpec,
-    emit_fast_residual_into, emit_or_defer_radix_step, emit_raw_into,
-    emit_symbol_or_radix_or_raw_into, try_emit_prebuilt_radix_into,
+    CachedSymbolTable, DeferredRadix, EmittedResidual, FastResidual, PendingSymbolCache,
+    RadixBudget, RawResidualSpec, SymbolEmitCtx, emit_fast_residual_into, emit_or_defer_radix_step,
+    emit_raw_into, emit_symbol_or_radix_or_raw_into, try_emit_prebuilt_radix_into,
 };
 use crate::block::encode::select::{
     BlockPlan, FramedPlan, PrebuiltRadixPlan, WholeDictionaryCandidate, plan_block_for_encode,
@@ -35,7 +35,7 @@ use crate::block::{
 };
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
-use crate::codecs::symbol::{EncodeScratch, SymbolTable};
+use crate::codecs::symbol::EncodeScratch;
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::util::indexed_packed::{
@@ -76,11 +76,20 @@ impl SizeEstimate {
     }
 }
 
-/// Reusable stateful FRSE page encoder owning [`CodecConfig`] and internal training/encoding
-/// scratch buffers with zero hidden thread-local storage.
+/// Reusable stateful FRSE page encoder owning [`CodecConfig`], internal training/encoding scratch
+/// buffers, and an optional in-memory `SymbolTable` cache with zero hidden thread-local storage.
 ///
-/// Reuse a single `FrseEncoder` across pages on a worker thread to amortize symbol-trainer
-/// workspace allocation, and use [`Self::encode_into`] to reuse a caller-owned output `Vec<u8>`.
+/// Every emitted page is 100% self-contained (always embedding its own `SLOT_SYMBOL_TABLE`). By
+/// default, `FrseEncoder` caches its last trained `SymbolTable` in memory so subsequent pages of
+/// the same column skip `Geo-LPM-BPE` training when coverage and total wire ratio stay within
+/// drift bounds.
+///
+/// Reuse one `FrseEncoder` per column chunk (e.g. a Parquet row-group column writer or Vortex
+/// chunk encoder) to amortize both scratch allocation and dictionary training, and use
+/// [`Self::encode_into`] to reuse a caller-owned output `Vec<u8>`. If reusing a single encoder
+/// across unrelated columns or when byte-identical deterministic output independent of prior pages
+/// is required, call [`Self::reset_cache`] between columns or disable caching with
+/// [`Self::with_symbol_cache`] set to `false`.
 ///
 /// ```
 /// use frse::{EncodeInput, FrseEncoder};
@@ -92,10 +101,19 @@ impl SizeEstimate {
 /// assert_eq!(page.row_count(), 2);
 /// # Ok::<(), frse::FrseError>(())
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FrseEncoder {
     config: CodecConfig,
     scratch: EncodeScratch,
+    symbol_cache: Option<CachedSymbolTable>,
+    symbol_cache_enabled: bool,
+}
+
+impl Default for FrseEncoder {
+    #[inline]
+    fn default() -> Self {
+        Self::with_config(CodecConfig::default())
+    }
 }
 
 macro_rules! dispatch_encode_input {
@@ -148,7 +166,38 @@ impl FrseEncoder {
         Self {
             config,
             scratch: EncodeScratch::default(),
+            symbol_cache: None,
+            symbol_cache_enabled: true,
         }
+    }
+
+    /// Enable or disable cross-page in-memory `SymbolTable` caching (enabled by default).
+    ///
+    /// Disabling the cache clears any cached table and guarantees each `encode` call depends only
+    /// on its own input and [`CodecConfig`], while still reusing internal scratch buffers.
+    #[inline]
+    #[must_use]
+    pub fn with_symbol_cache(mut self, enabled: bool) -> Self {
+        self.symbol_cache_enabled = enabled;
+        if !enabled {
+            self.symbol_cache = None;
+        }
+        self
+    }
+
+    /// Clear any in-memory cached `SymbolTable` while keeping internal scratch buffers allocated.
+    ///
+    /// Call this between unrelated columns when pooling one `FrseEncoder` on a worker thread.
+    #[inline]
+    pub fn reset_cache(&mut self) {
+        self.symbol_cache = None;
+    }
+
+    /// Return whether cross-page in-memory `SymbolTable` caching is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn symbol_cache_enabled(&self) -> bool {
+        self.symbol_cache_enabled
     }
 
     /// Return the active [`CodecConfig`].
@@ -209,10 +258,12 @@ impl FrseEncoder {
         input: EncodeInput<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
+        let symbol_cache = self.symbol_cache_enabled.then_some(&mut self.symbol_cache);
         dispatch_encode_input!(input, |rows_source| encode_source_into(
             rows_source,
             &self.config,
             &mut self.scratch,
+            symbol_cache,
             out,
         ))
     }
@@ -223,7 +274,8 @@ impl FrseCodec {
     /// zero-copy [`FrseBuf<Vec<u8>>`].
     ///
     /// For nullable inputs, flat-buffer offset arrays, or 16-byte German-string views, use
-    /// [`Self::encode_with`]. For reusable scratch across many pages, use [`FrseEncoder`].
+    /// [`Self::encode_with`]. For reusable scratch and in-memory symbol-table caching across many
+    /// pages, use [`FrseEncoder`].
     ///
     /// # Errors
     /// Returns [`FrseError::LimitExceeded`] if `rows.len()` exceeds
@@ -246,7 +298,9 @@ impl FrseCodec {
     /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_with(&self, input: EncodeInput<'_>) -> Result<FrseBuf<Vec<u8>>, FrseError> {
-        FrseEncoder::with_config(self.config).encode(input)
+        FrseEncoder::with_config(self.config)
+            .with_symbol_cache(false)
+            .encode(input)
     }
 }
 
@@ -312,6 +366,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
     rows: R,
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
+    symbol_cache: Option<&mut Option<CachedSymbolTable>>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     out.clear();
@@ -354,6 +409,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
 
     let mut ctx = FramedEmitCtx {
         config: &effective_config,
+        symbol_cache,
         extra_flags: 0,
         skip_symbol: false,
         scratch,
@@ -363,6 +419,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
 
 struct FramedEmitCtx<'a> {
     config: &'a CodecConfig,
+    symbol_cache: Option<&'a mut Option<CachedSymbolTable>>,
     extra_flags: u16,
     skip_symbol: bool,
     scratch: &'a mut EncodeScratch,
@@ -394,6 +451,7 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
     };
     let mut ctx = FramedEmitCtx {
         config: &effective_config,
+        symbol_cache: None,
         extra_flags,
         skip_symbol: false,
         scratch,
@@ -642,7 +700,7 @@ fn delta16_const_prefix<'a, R: RowSource<'a>>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
 ) -> (ExactConstPrefix<'a>, &'a [u8]) {
-    let exact_cp = if config.allow_prefix_framing() && !sample.sample_const_prefix.is_empty() {
+    let exact_cp = if config.allow_const_prefix() && !sample.sample_const_prefix.is_empty() {
         detect_exact_const_prefix(rows, sample.sample_const_prefix)
     } else {
         ExactConstPrefix::EMPTY
@@ -688,11 +746,7 @@ fn emit_delta16_residuals_into<'a, R: RowSource<'a>>(
         }
     }
     if total_res == 0 {
-        return Ok(EmittedResidual {
-            mode: ResidualMode::Empty,
-            has_exceptions: false,
-            all_ascii: true,
-        });
+        return Ok(EmittedResidual::new(ResidualMode::Empty, false, true));
     }
     let deferred_radix = if ctx.config.allow_radix() {
         match emit_fast_residual_into(residual_view, None, raw, builder)? {
@@ -702,7 +756,12 @@ fn emit_delta16_residuals_into<'a, R: RowSource<'a>>(
     } else {
         None
     };
-    emit_framed_residuals_into(residual_view, raw, false, deferred_radix, ctx, builder)
+    let (emitted, pending) =
+        emit_framed_residuals_into(residual_view, raw, false, deferred_radix, ctx, builder)?;
+    if let (Some(pending), Some(slot)) = (pending, ctx.symbol_cache.as_deref_mut()) {
+        pending.commit(slot, builder.buf_mut());
+    }
+    Ok(emitted)
 }
 
 fn encode_delta16_appending<'a, R: RowSource<'a>>(
@@ -904,7 +963,7 @@ fn try_direct_radix_fast_paths<'a, R: RowSource<'a>>(
     sample: &AnchorSample<'a>,
     plan: &DirectConstPrefixPlan<'a>,
     total_raw_bytes: usize,
-    allow_prefix_framing: bool,
+    allow_rmp: bool,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<DirectRadixFastOutcome<'a>, FrseError> {
     let row_count = rows.len();
@@ -929,7 +988,7 @@ fn try_direct_radix_fast_paths<'a, R: RowSource<'a>>(
         return Ok(done);
     }
     let mut deferred_rmp = None;
-    if allow_prefix_framing {
+    if allow_rmp {
         let rmp_ceiling = if plan.standard {
             (4 + plan.cp.len())
                 .saturating_add(u64_to_usize(budget.ceiling_bytes))
@@ -987,7 +1046,7 @@ fn build_direct_const_prefix_plan<'a, R: RowSource<'a>>(
     null_count: u32,
     total_raw_bytes: usize,
 ) -> DirectConstPrefixPlan<'a> {
-    let exact_cp = if config.allow_prefix_framing() && !sample.sample_const_prefix.is_empty() {
+    let exact_cp = if config.allow_const_prefix() && !sample.sample_const_prefix.is_empty() {
         detect_exact_const_prefix(rows, sample.sample_const_prefix)
     } else {
         ExactConstPrefix::EMPTY
@@ -1126,7 +1185,7 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
             sample,
             plan,
             total_raw_bytes,
-            ctx.config.allow_prefix_framing(),
+            ctx.config.allow_radix_multi_prefix(),
             builder,
         )? {
             DirectRadixFastOutcome::Emitted(done) => return Ok(done),
@@ -1136,8 +1195,8 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
         (None, None)
     };
 
-    let mine_lp = ctx.config.allow_prefix_framing();
-    let (emitted, used_cp) = if plan.standard {
+    let mine_lp = ctx.config.allow_long_prefix();
+    let (emitted, pending, used_cp) = if plan.standard {
         builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
         let stripped = ConstPrefixStripped {
             rows,
@@ -1147,17 +1206,18 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
             total_bytes: u64::from(plan.body_bytes),
             group_offsets: plan.raw_group_offsets,
         };
-        let mut em =
+        let (mut em, pending) =
             emit_framed_residuals_into(&stripped, raw, mine_lp, deferred_radix, ctx, builder)?;
         em.all_ascii &= plan.cp.is_ascii();
-        (em, Some(plan.allows_empty))
+        (em, pending, Some(plan.allows_empty))
     } else {
         let raw = RawResidualSpec {
             total_bytes: total_raw_bytes as u64,
             group_offsets: false,
         };
-        let em = emit_framed_residuals_into(rows, raw, mine_lp, deferred_radix, ctx, builder)?;
-        (em, None)
+        let (em, pending) =
+            emit_framed_residuals_into(rows, raw, mine_lp, deferred_radix, ctx, builder)?;
+        (em, pending, None)
     };
 
     if let Some(rmp) = deferred_rmp {
@@ -1174,6 +1234,9 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
         }
     }
 
+    if let (Some(pending), Some(slot)) = (pending, ctx.symbol_cache.as_deref_mut()) {
+        pending.commit(slot, builder.buf_mut());
+    }
     Ok(DirectPayloadResult::with_cp(emitted, used_cp))
 }
 
@@ -1227,13 +1290,21 @@ fn emit_framed_residuals_into<'a, R: RowSource<'a>>(
     deferred_radix: Option<DeferredRadix>,
     ctx: &mut FramedEmitCtx<'_>,
     builder: &mut WireBlockBuilder<'_>,
-) -> Result<EmittedResidual, FrseError> {
+) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
     if raw.total_bytes == 0 {
-        return emit_raw_into(residuals, 0, raw.group_offsets, builder);
+        return Ok((
+            emit_raw_into(residuals, 0, raw.group_offsets, builder)?,
+            None,
+        ));
     }
-    let trained = (!ctx.skip_symbol)
-        .then(|| SymbolTable::train(residuals, ctx.config, mine_long_prefixes, ctx.scratch));
-    emit_symbol_or_radix_or_raw_into(residuals, raw, trained, deferred_radix, builder)
+    let mut sym_ctx = SymbolEmitCtx {
+        config: ctx.config,
+        scratch: ctx.scratch,
+        cache: ctx.symbol_cache.as_deref_mut(),
+        allow_long_prefixes: mine_long_prefixes,
+        skip_symbol: ctx.skip_symbol,
+    };
+    emit_symbol_or_radix_or_raw_into(residuals, raw, &mut sym_ctx, deferred_radix, builder)
 }
 
 #[inline]

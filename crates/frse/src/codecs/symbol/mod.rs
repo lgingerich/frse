@@ -58,7 +58,7 @@ mod wire;
 
 use std::sync::OnceLock;
 
-pub(crate) use encode::SymbolEncoder;
+pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
     NeedleHeads, Verdict, symbol_early_exit_compare, symbol_early_exit_compare_lcp,
     symbol_early_exit_ends_with, symbol_early_exit_ends_with_ignore_ascii_case,
@@ -512,13 +512,6 @@ impl SymbolTable {
             let pi = symbol_index - body;
             (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize
         }
-    }
-
-    /// True iff every byte across all `LongPrefix` entries is ASCII (`<= 0x7F`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn prefix_bytes_is_ascii(&self) -> bool {
-        self.prefix_bytes.is_ascii()
     }
 
     /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).

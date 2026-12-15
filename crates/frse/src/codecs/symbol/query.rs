@@ -338,6 +338,47 @@ impl NfaFilter<'_> {
         }
     }
 
+    /// Advance the Shift-And NFA byte-by-byte across leading tokens of `tokens` until at least
+    /// `target_pos` bytes (starting from `start_pos`) have been recorded into `state_at`, updating
+    /// `*match_end` with the earliest 1-based match end position `<= target_pos`.
+    ///
+    /// Returns `(next_token_idx, state_after_consumed_tokens, matched_during_consumed_tokens)`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn step_tokens_prefix(
+        &self,
+        symbol_table: &SymbolTable,
+        payload: &[u8],
+        tokens: Range<usize>,
+        (start_pos, target_pos): (usize, usize),
+        (mut state, state_at, match_end): (u32, &mut [u32], &mut usize),
+    ) -> (usize, u32, bool) {
+        let accept_bit = 1u32 << (self.pattern_len - 1);
+        let mut pos = start_pos;
+        let mut tok_idx = tokens.start;
+        let mut matched_any = false;
+        while tok_idx < tokens.end && pos < target_pos {
+            let code = symbol_table.token_at(payload, tok_idx);
+            for &byte in symbol_table.phrase(code) {
+                let next = ((state << 1) | 1) & self.char_mask[usize::from(byte)];
+                let hit = (next & accept_bit) != 0;
+                state = next & self.state_mask;
+                pos += 1;
+                if hit {
+                    matched_any = true;
+                    if pos <= target_pos && *match_end == usize::MAX {
+                        *match_end = pos;
+                    }
+                }
+                if pos <= target_pos {
+                    state_at[pos] = state;
+                }
+            }
+            tok_idx += 1;
+        }
+        (tok_idx, state, matched_any)
+    }
+
     /// Return `true` iff the compressed symbol token range `tokens` triggers a match starting from
     /// `init_state`.
     #[inline]
