@@ -14,7 +14,7 @@ use super::{
 };
 use crate::block::DELTA16_GROUP_SIZE;
 use crate::block::layout::ResidualLayout;
-use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
+use crate::codecs::mini_block::{IdRangeRun, MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::radix::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
@@ -800,12 +800,169 @@ struct FlatDictSlice<'a> {
     max_entry_len: u32,
 }
 
+#[inline(always)]
+fn fill_repeated_entry(
+    entry: &[u8],
+    count: usize,
+    output: &mut [u8],
+    row_offsets: &mut [u32],
+    write_off: &mut u32,
+    out_row: &mut usize,
+) {
+    let len = entry.len();
+    let start_row = *out_row;
+    let mut off = *write_off;
+    if len == 0 {
+        row_offsets[start_row + 1..start_row + 1 + count].fill(off);
+        *out_row = start_row + count;
+        return;
+    }
+    let dst_start = off as usize;
+    let total_bytes = len * count;
+    // Seed the first copy, then double via `copy_within` (O(log count) memcpys at memory BW).
+    output[dst_start..dst_start + len].copy_from_slice(entry);
+    let mut filled = len;
+    while filled < total_bytes {
+        let step = filled.min(total_bytes - filled);
+        output.copy_within(dst_start..dst_start + step, dst_start + filled);
+        filled += step;
+    }
+    let len_u32 = narrow::<u32, _>(len);
+    for slot in &mut row_offsets[start_row + 1..start_row + 1 + count] {
+        off += len_u32;
+        *slot = off;
+    }
+    *write_off = off;
+    *out_row = start_row + count;
+}
+
+fn gather_from_small_table16_range(
+    dict: FlatDictSlice<'_>,
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let dict_count = dict.offsets.len() - 1;
+    let mut table16 = [[0u8; 16]; 256];
+    let mut lens = [0u8; 256];
+    for i in 0..dict_count {
+        let s = dict.offsets[i] as usize;
+        let e = dict.offsets[i + 1] as usize;
+        let l = e - s;
+        table16[i][..l].copy_from_slice(&dict.data[s..e]);
+        lens[i] = narrow(l);
+    }
+    dispatch!(Level::new(), simd => {
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        let out_len = out.output.len();
+        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
+                let idx = (id as usize) & 0xFF;
+                let l = usize::from(lens[idx]);
+                fill_repeated_entry(
+                    &table16[idx][..l],
+                    count,
+                    out.output,
+                    out.row_offsets,
+                    &mut write_off,
+                    &mut out_row,
+                );
+            }
+            IdRangeRun::Slice(chunk) => {
+                for &id in chunk {
+                    let idx = (id as usize) & 0xFF;
+                    let l = usize::from(lens[idx]);
+                    if l > 0 {
+                        let dst = write_off as usize;
+                        if dst + 16 <= out_len {
+                            u8x16::from_slice(simd, &table16[idx])
+                                .store_slice(&mut out.output[dst..dst + 16]);
+                        } else {
+                            out.output[dst..dst + l].copy_from_slice(&table16[idx][..l]);
+                        }
+                        write_off += narrow::<u32, _>(l);
+                    }
+                    out_row += 1;
+                    out.row_offsets[out_row] = write_off;
+                }
+            }
+        });
+        write_off
+    })
+}
+
+fn gather_from_small_table32_range(
+    dict: FlatDictSlice<'_>,
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let dict_count = dict.offsets.len() - 1;
+    let mut table32 = [[0u8; 32]; 128];
+    let mut lens = [0u8; 128];
+    for i in 0..dict_count {
+        let s = dict.offsets[i] as usize;
+        let e = dict.offsets[i + 1] as usize;
+        let l = e - s;
+        table32[i][..l].copy_from_slice(&dict.data[s..e]);
+        lens[i] = narrow(l);
+    }
+    dispatch!(Level::new(), simd => {
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        let out_len = out.output.len();
+        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
+                let idx = (id as usize) & 0x7F;
+                let l = usize::from(lens[idx]);
+                fill_repeated_entry(
+                    &table32[idx][..l],
+                    count,
+                    out.output,
+                    out.row_offsets,
+                    &mut write_off,
+                    &mut out_row,
+                );
+            }
+            IdRangeRun::Slice(chunk) => {
+                for &id in chunk {
+                    let idx = (id as usize) & 0x7F;
+                    let l = usize::from(lens[idx]);
+                    if l > 0 {
+                        let dst = write_off as usize;
+                        if dst + 32 <= out_len {
+                            u8x16::from_slice(simd, &table32[idx][0..16])
+                                .store_slice(&mut out.output[dst..dst + 16]);
+                            u8x16::from_slice(simd, &table32[idx][16..32])
+                                .store_slice(&mut out.output[dst + 16..dst + 32]);
+                        } else {
+                            out.output[dst..dst + l].copy_from_slice(&table32[idx][..l]);
+                        }
+                        write_off += narrow::<u32, _>(l);
+                    }
+                    out_row += 1;
+                    out.row_offsets[out_row] = write_off;
+                }
+            }
+        });
+        write_off
+    })
+}
+
 fn gather_from_flat_dict_range(
     dict: FlatDictSlice<'_>,
     ids: MiniBlockIdsView<'_>,
     range: Range<u32>,
     out: RangeOut<'_>,
 ) -> u32 {
+    let dict_count = dict.offsets.len().saturating_sub(1);
+    if dict_count <= 256 && dict.max_entry_len <= 16 {
+        return gather_from_small_table16_range(dict, ids, range, out);
+    }
+    if dict_count <= 128 && dict.max_entry_len <= 32 {
+        return gather_from_small_table32_range(dict, ids, range, out);
+    }
     if dict.max_entry_len <= 16 {
         gather_from_flat_dict_width::<16>(dict, ids, range, out)
     } else if dict.max_entry_len <= 32 {
@@ -824,20 +981,37 @@ fn gather_from_flat_dict_width<const WIDTH: usize>(
     dispatch!(Level::new(), simd => {
         let mut write_off = 0u32;
         let mut out_row = 0usize;
-        ids.for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
-            for &id in chunk {
+        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
                 let s = dict.offsets[id as usize] as usize;
                 let e = dict.offsets[id as usize + 1] as usize;
-                write_off = copy_flat_entry_simd::<_, WIDTH>(
-                    simd,
-                    dict.data,
-                    s,
-                    e - s,
+                fill_repeated_entry(
+                    &dict.data[s..e],
+                    count,
                     out.output,
-                    write_off,
+                    out.row_offsets,
+                    &mut write_off,
+                    &mut out_row,
                 );
-                out_row += 1;
-                out.row_offsets[out_row] = write_off;
+            }
+            IdRangeRun::Slice(chunk) => {
+                for &id in chunk {
+                    let s = dict.offsets[id as usize] as usize;
+                    let e = dict.offsets[id as usize + 1] as usize;
+                    let len = e - s;
+                    if len > 0 {
+                        write_off = copy_flat_entry_simd::<_, WIDTH>(
+                            simd,
+                            dict.data,
+                            s,
+                            len,
+                            out.output,
+                            write_off,
+                        );
+                    }
+                    out_row += 1;
+                    out.row_offsets[out_row] = write_off;
+                }
             }
         });
         write_off

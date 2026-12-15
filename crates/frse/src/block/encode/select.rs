@@ -248,16 +248,25 @@ fn plan_block_scaled_impl<'a>(
 ///   coding ceiling `8.0 / H_0` (`2.0x` on uniform hex `H_0 = 4.0`, `2.41x` on uniform decimal
 ///   `H_0 = 3.32`, capped at `2.5x`) so `Framed` cannot falsely claim `3.5x` on high-entropy
 ///   numeric/hex tails.
+/// - `avg_body_len <= 20.0 && H_0 >= 4.0` (short high-entropy identifiers/usernames/handles):
+///   `Symbol` phrases cannot span long multi-word contexts, so compression is bounded by
+///   `(8.0 / H_0).clamp(1.5, 2.3)` instead of assuming `3.5x`.
 /// - Otherwise (structured prose/URLs/JSON/logs with bigram/phrase redundancy): `Symbol + LongPrefix`
 ///   ceiling (`3.5x`).
 #[inline]
-fn tier0_compressibility_upper_bound(body_distinct_bytes: u32, body_entropy_bits: f64) -> f64 {
+fn tier0_compressibility_upper_bound(
+    body_distinct_bytes: u32,
+    body_entropy_bits: f64,
+    avg_body_len: f64,
+) -> f64 {
     if body_entropy_bits > 7.2 {
         1.0
     } else if body_entropy_bits > 5.5 {
         1.5
     } else if body_distinct_bytes <= 16 && body_entropy_bits >= 2.8 {
         (8.0 / body_entropy_bits).min(2.5)
+    } else if avg_body_len <= 20.0 && body_entropy_bits >= 4.0 {
+        (8.0 / body_entropy_bits).clamp(1.5, 2.3)
     } else {
         3.5
     }
@@ -499,9 +508,13 @@ fn select_tier0_whole_dictionary(
         return sample.sampled_nonempty_count >= 2 && w_wd_flat < target_raw_bytes;
     }
 
-    let c_upper =
-        tier0_compressibility_upper_bound(sample.body_distinct_bytes, sample.body_entropy_bits);
     let body = PostCpBody::compute(sample, target_raw_bytes, config);
+    let avg_body_len = (body.body_bytes as f64) / (body.est_nonempty_body_rows.max(1) as f64);
+    let c_upper = tier0_compressibility_upper_bound(
+        sample.body_distinct_bytes,
+        sample.body_entropy_bits,
+        avg_body_len,
+    );
     let w_framed = estimate_framed_algebraic_floor(sample, config, target_row_count, body, c_upper);
     let dict_payload_est = estimate_dict_page_payload_algebraic(
         sample,
@@ -1206,22 +1219,6 @@ fn should_pick_delta16_tier2(
         (target_row_count as f64) / (sample.row_count().max(1) as f64)
     };
     let d16_plen_wire = (sample.delta16_plen_wire_scaled as f64) * row_ratio;
-    // On `FLAG_SORTED_UNIQUE` dictionary pages (`D << N`), `Delta16` 16-row leaders accelerate
-    // `bsearch_delta16` and incur no row-level decode-speed indirection tax, so gate strictly on
-    // algebraic break-even without the 25% cliff or split-fragmentation penalty.
-    // On top-level pages, every mid-row cut (`plen > 0 && suffix_len > 0`) splits a BPE phrase at
-    // a non-natural boundary (~0.5 extra tokens -> 0.5 B/split_row), and shallow stripping is
-    // rejected unless Delta16 saves >= 25% of body bytes, strips >= `PHRASE_LEN_MAX` (16 B) per
-    // non-empty body row, or collapses >= 1/8 of rows to exact duplicates.
-    let d16_meaningful = if is_sorted_unique {
-        d16_saved_full > d16_plen_wire + 4.0
-    } else {
-        u64::from(sample.delta16_saved_bytes) * 4 >= u64::from(sample.sampled_body_bytes)
-            || u64::from(sample.delta16_saved_bytes)
-                >= u64::from(sample.sampled_nonempty_body_rows) * u64::from(PHRASE_LEN_MAX)
-            || u64::from(sample.delta16_zero_suffix_rows) * 8
-                >= u64::from(sample.sampled_nonempty_body_rows)
-    };
     let est_split_rows =
         (est_nonempty_body_rows as f64) * row_ratio * (sample.delta16_split_rows as f64)
             / (sample.sampled_nonempty_body_rows.max(1) as f64);
@@ -1230,6 +1227,10 @@ fn should_pick_delta16_tier2(
     } else {
         est_split_rows * 0.5
     };
+    // Gate purely on derived algebraic break-even (`d16_saved_full > d16_plen_wire + 4.0 +
+    // split_frag_bytes`) and let `margin_pct` below guard decode-speed indirection on top-level
+    // pages (eliminating the arbitrary 25% cliff that falsely rejected partially-sorted columns).
+    let d16_meaningful = d16_saved_full > d16_plen_wire + 4.0 + split_frag_bytes;
     // Both `w_delta16_sym` and `w_direct_sym` include `cp_overhead` (canceling the common 4 B
     // codec-metadata slot between `SYMBOL_TABLE` and `RADIX_META`) so deferred Radix bounds
     // compare apples-to-apples against Symbol estimates.

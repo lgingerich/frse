@@ -914,9 +914,9 @@ fn whole_dictionary_compute_min_max_ignores_unreferenced_dict_extremes() {
         &[(4, &dict_row_lens), (7, b"aaabbbcccddd")],
     );
     let mut dict_ids = Vec::new();
-    dict_ids.extend_from_slice(&[2u8, 0, 0, 0]); // bit_width = 2
-    dict_ids.extend_from_slice(&u32::MAX.to_le_bytes()); // PACKED_GROUP
-    dict_ids.extend_from_slice(&0u32.to_le_bytes()); // packed offset = 0
+    dict_ids.extend_from_slice(&[2u8, 0x06, 0, 0]); // bit_width = 2, CONST_U16 | OFFSET_U16
+    dict_ids.extend_from_slice(&u16::MAX.to_le_bytes()); // PACKED_GROUP_U16
+    dict_ids.extend_from_slice(&0u16.to_le_bytes()); // packed offset = 0
     dict_ids.push(1 | (2 << 2) | (1 << 4) | (2 << 6)); // [1, 2, 1, 2]
     let wire_non_null = build_frse_v1_page(
         flag_is_whole_dict | FLAG_ALL_ASCII,
@@ -940,9 +940,9 @@ fn whole_dictionary_compute_min_max_ignores_unreferenced_dict_extremes() {
             .into_inner();
     set_flag(&mut nullable_dict, FLAG_SORTED_UNIQUE);
     let mut nullable_ids = Vec::new();
-    nullable_ids.extend_from_slice(&[2u8, 0, 0, 0]); // bit_width = 2
-    nullable_ids.extend_from_slice(&u32::MAX.to_le_bytes()); // PACKED_GROUP
-    nullable_ids.extend_from_slice(&0u32.to_le_bytes());
+    nullable_ids.extend_from_slice(&[2u8, 0x06, 0, 0]); // bit_width = 2, CONST_U16 | OFFSET_U16
+    nullable_ids.extend_from_slice(&u16::MAX.to_le_bytes()); // PACKED_GROUP_U16
+    nullable_ids.extend_from_slice(&0u16.to_le_bytes());
     nullable_ids.push((1 << 2) | (2 << 4) | (1 << 6)); // [0 (NULL), 1, 2, 1]
     let validity = [0b1110u8]; // row 0 is NULL, rows 1..=3 valid
     let wire_nullable = build_frse_v1_page(

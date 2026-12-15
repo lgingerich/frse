@@ -242,11 +242,19 @@ mod inner {
             .map(|p| p[1].clone());
 
         let is_real92 = split_arg == "real92";
-        let root = if is_real92 {
-            Path::new(".datasets/real92")
+        let rel_root = if is_real92 {
+            ".datasets/real92"
         } else {
-            Path::new(".datasets/corpus")
+            ".datasets/corpus"
         };
+        let root_buf = if Path::new(rel_root).exists() {
+            PathBuf::from(rel_root)
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(rel_root)
+        };
+        let root = root_buf.as_path();
         let mut files: Vec<PathBuf> = Vec::new();
         if is_real92 {
             collect_text_files(root, &mut files);

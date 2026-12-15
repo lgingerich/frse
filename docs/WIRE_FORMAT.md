@@ -59,15 +59,24 @@ Used inside `RadixExceptions` (`row_ids` and `lens`):
 
 ### 1.4 64-Row Mini-Block IDs (`MiniBlockIds`)
 
-Used by `WholeDictionary` (`[2] DICT_IDS`) and `RadixMultiPrefix` (`[5] AUX`) for `O(1)` row-to-entry ID lookup with inline sparse masks:
+Used by `WholeDictionary` (`[2] DICT_IDS`) and `RadixMultiPrefix` (`[5] AUX`) for `O(1)` row-to-entry ID lookup with inline sparse masks and intra-group run-length encoding:
 
-- `bit_width: u8` (`0..=32`, minimal bit width for `cardinality - 1`, `0` if `cardinality <= 1`), followed by `reserved: [u8; 3]` (MUST be `[0, 0, 0]`).
-- `group_constant: [u32 LE; G]` where `G = ceil(num_rows / 64)`:
-  - `0xFFFF_FFFF` (`PACKED_GROUP`): dense bit-packed group (`count` IDs at `packed_data[group_offsets[g]..]`, `ceil(count * bit_width / 8)` bytes).
-  - Bit 31 set (`val != 0xFFFF_FFFF && (val & 0x8000_0000) != 0`): **`Sparse` group**. `base_id = val & 0x7FFF_FFFF` (`< cardinality`). At `packed_data[group_offsets[g]..]` lies an **inline 8-byte `exc_mask: u64 LE`** followed immediately by `k = popcount(exc_mask)` bit-packed exception IDs (`ceil(k * bit_width / 8)` bytes, `1 <= k < count`, each `!= base_id`, gated locally by `8 + ceil(k * bit_width / 8) < ceil(count * bit_width / 8)`). *(Under `BLOCK_UNCOMPRESSED_BYTES_MAX = 4 GiB`, max distinct entries is `< 2^31`, so bit 31 of `base_id` is always `0` while `group_offsets[g]` retains full 4 GiB unsigned range.)*
-  - Bit 31 clear (`val < 0x8000_0000`): **`Constant` group** where every row in the group equals `val` (`< cardinality`); `group_offsets[g]` MUST be `0`.
-- `group_offsets: [u32 LE; G]`: byte offset into `packed_data` for each `Packed` or `Sparse` group (`0` for `Constant` groups).
-- `packed_data: [u8]`: concatenated `Packed` and `Sparse` (`[exc_mask: u64 LE][packed_exceptions]`) group payloads.
+- Header (`4` bytes): `[bit_width: u8, flags: u8, reserved: [u8; 2]]`:
+  - `bit_width`: `0..=32`, minimal bit width for `cardinality - 1` (`0` iff `cardinality <= 1`).
+  - `flags` (`reserved` MUST be `[0, 0]`):
+    - When `bit_width == 0`: `flags` MUST be `0`, and no directory or payload follows (`4` bytes total; every row equals ID `0`).
+    - When `bit_width > 0`:
+      - Bit `0` (`0x01`, `ALL_CONST`): set canonically iff `packed_data` is empty (every group is `Constant`), omitting `group_offsets`.
+      - Bit `1` (`0x02`, `CONST_U16`): set canonically iff `cardinality <= 0x7FFE` (`32_766`), storing `group_constant` as `[u16 LE; G]` instead of `[u32 LE; G]`.
+      - Bit `2` (`0x04`, `OFFSET_U16`): set canonically iff `!ALL_CONST && packed_data.len() <= u16::MAX`, storing `group_offsets` as `[u16 LE; G]` instead of `[u32 LE; G]`.
+      - Bits `3..=7`: MUST be `0`.
+- `group_constant` (`G = ceil(num_rows / 64)` entries, `u16` when `CONST_U16` else `u32`):
+  - `MAX` (`0xFFFF` / `0xFFFF_FFFF`): **`Packed`** group (`count` bit-packed IDs at `packed_data[group_offsets[g]..]`).
+  - `MAX - 1` (`0xFFFE` / `0xFFFF_FFFE`): **`Rle`** group at `packed_data[group_offsets[g]..]`: `[num_runs: u8]` (`2 <= num_runs < count`), `[run_lens_minus_1: u8; num_runs]` (summing to `count`), `[packed_run_ids: ceil(num_runs * bit_width / 8)]` (adjacent run IDs strictly distinct; emitted canonically iff strictly smaller than both `Packed` and `Sparse`).
+  - Top bit set (`< MAX - 1`): **`Sparse`** group (`base_id = val & !TOP_BIT`, `< cardinality`). At `packed_data[group_offsets[g]..]` lies an inline 8-byte `exc_mask: u64 LE` followed by `k = popcount(exc_mask)` bit-packed exception IDs (`1 <= k < count`, each `!= base_id`, gated locally against `Packed` and `Rle`).
+  - Top bit clear: **`Constant`** group where every row equals `val` (`< cardinality`); `group_offsets[g]` MUST be `0` when present.
+- `group_offsets` (omitted when `ALL_CONST`, else `G` entries of `u16` when `OFFSET_U16` else `u32`): byte offset into `packed_data` for each non-`Constant` group (`0` for `Constant`).
+- `packed_data: [u8]`: concatenated `Packed`, `Rle`, and `Sparse` group payloads.
 
 ### 1.5 Validity Bitmap (`Arrow` LSB-First)
 
