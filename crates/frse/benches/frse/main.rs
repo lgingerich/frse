@@ -12,13 +12,14 @@ mod apis;
 #[expect(dead_code, reason = "shared with tests/integration")]
 mod baselines;
 mod corpus;
+mod oracle;
 mod parquet_codecs;
 mod queries;
 mod real;
 mod selectivity;
 mod stress_4d;
 
-use fearless_simd::{Level, Simd, SimdBase, dispatch, u8x16};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 use frse::CodecConfig;
 
 fn main() {
@@ -43,6 +44,7 @@ fn main() {
         "apis" => apis::run_apis(&args[1..]),
         "selectivity" => selectivity::run_selectivity(&args[1..]),
         "stress_4d" => stress_4d::run_stress_4d(&args[1..]),
+        "oracle" => oracle::run_oracle(&args[1..]),
         "all" => {
             real::run_official_synth();
             println!();
@@ -78,6 +80,8 @@ fn print_usage() {
         "  configs                 CodecConfig sweep @ 64 KB pages\n",
         "  apis [--block-kb N]     Scalar row APIs, filters, filter_in by needle count\n",
         "  stress_4d [--csv path]  4D adversarial stress matrix (size, length, nulls, entropy, skew)\n",
+        "  oracle [--split dev|real92] [--block-kb N]\n",
+        "                          Planner vs Oracle regret, granular ablation & worst-20 error analysis\n",
         "  all                     Run official_synth, queries, selectivity, configs, and apis"
     ));
 }
@@ -163,4 +167,65 @@ fn simd_checksum_impl<S: Simd>(simd: S, bytes: &[u8]) -> u64 {
             .wrapping_add(u64::from(byte));
     }
     out
+}
+
+/// Portable `fearless_simd` two-byte SIMD substring matcher (first + last byte 16-lane prefilter)
+/// so `Dec+Scan` baselines match SIMD `memchr::memmem` throughput instead of a naive scalar loop.
+#[must_use]
+pub(crate) fn simd_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    dispatch!(Level::new(), simd => simd_contains_impl(simd, haystack, needle))
+}
+
+#[inline(always)]
+fn simd_contains_impl<S: Simd>(simd: S, haystack: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    let first = needle[0];
+    let last_off = n - 1;
+    let last = needle[last_off];
+    let v_first = u8x16::splat(simd, first);
+    let v_last = u8x16::splat(simd, last);
+    let limit = haystack.len() - n;
+    let mut pos = 0usize;
+
+    if n == 1 {
+        while pos + 16 <= haystack.len() {
+            let chunk = u8x16::from_slice(simd, &haystack[pos..pos + 16]);
+            if (chunk.simd_eq(v_first).to_bitmask() & 0xFFFF) != 0 {
+                return true;
+            }
+            pos += 16;
+        }
+        return haystack[pos..].contains(&first);
+    }
+
+    while pos + 16 + last_off <= haystack.len() {
+        let head = u8x16::from_slice(simd, &haystack[pos..pos + 16]);
+        let tail = u8x16::from_slice(simd, &haystack[pos + last_off..pos + last_off + 16]);
+        let mut mask = (head.simd_eq(v_first) & tail.simd_eq(v_last)).to_bitmask() & 0xFFFF;
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            if &haystack[pos + lane..pos + lane + n] == needle {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        pos += 16;
+    }
+    while pos <= limit {
+        if haystack[pos] == first
+            && haystack[pos + last_off] == last
+            && &haystack[pos..pos + n] == needle
+        {
+            return true;
+        }
+        pos += 1;
+    }
+    false
 }

@@ -13,6 +13,7 @@ use frse::{FrseBuf, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 use crate::corpus::{Regime, generate_column};
+use crate::simd_contains;
 
 /// Target selectivities in basis points (`10_000 == 100.0%`, `10 == 0.1%`).
 const TARGET_SELECTIVITIES_BPS: [u64; 8] = [10, 100, 1_000, 2_500, 5_000, 7_500, 9_000, 10_000];
@@ -49,23 +50,10 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// SIMD two-byte substring scan for fair `Dec+Scan` baselines.
+#[inline]
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle.len() {
-        return false;
-    }
-    let first = needle[0];
-    let limit = haystack.len() - needle.len();
-    let mut pos = 0usize;
-    while pos <= limit {
-        if haystack[pos] == first && &haystack[pos..pos + needle.len()] == needle {
-            return true;
-        }
-        pos += 1;
-    }
-    false
+    simd_contains(haystack, needle)
 }
 
 /// Pick a lexicographic upper bound `bound` such that `row < bound` matches approximately

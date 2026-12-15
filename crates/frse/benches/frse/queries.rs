@@ -8,7 +8,7 @@ use frse::{CodecConfig, FrseBuf, FrseCodec};
 use official_baselines::{OfficialFsst8, OfficialOnPair, flatten_rows};
 
 use crate::corpus::{Regime, generate_column};
-use crate::{simd_checksum, sweep_config};
+use crate::{simd_checksum, simd_contains, sweep_config};
 
 pub(crate) fn pick_query_probes(
     regime: Regime,
@@ -83,7 +83,7 @@ pub(crate) fn run_queries() {
             })
             .collect();
 
-        // Official C++ FSST-8 decode + substring scan
+        // Official C++ FSST-8 decode + SIMD two-byte substring scan
         let fsst_gbps = {
             let mut iters = 0usize;
             let start = Instant::now();
@@ -93,10 +93,7 @@ pub(crate) fn run_queries() {
                     let mut hits = 0u64;
                     for pair in offsets.windows(2) {
                         let row = &out[pair[0] as usize..pair[1] as usize];
-                        if row
-                            .windows(contains_needle.len())
-                            .any(|window| window == contains_needle.as_slice())
-                        {
+                        if simd_contains(row, &contains_needle) {
                             hits += 1;
                         }
                     }

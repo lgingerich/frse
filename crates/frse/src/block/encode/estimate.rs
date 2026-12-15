@@ -327,8 +327,7 @@ fn probe_symbol_wire<'a, R: RowSource<'a>>(
         config,
         SymbolProbeOptions {
             target_raw_bytes: ctx.target_res_bytes,
-            mine_long_prefixes: ctx.anchor_mode == AnchorMode::Direct
-                && config.allow_prefix_framing(),
+            mine_long_prefixes: ctx.anchor_mode == AnchorMode::Direct && config.allow_long_prefix(),
             out_of_sample: !ctx.is_exact_full && ctx.target_res_bytes > ctx.sample_res_bytes,
             active_slot_counts: represented_slot_counts(
                 ctx.sample,
@@ -392,7 +391,7 @@ fn consider_framed_radix<'a, R: RowSource<'a>>(
         ));
     }
     if ctx.anchor_mode == AnchorMode::Direct
-        && config.allow_prefix_framing()
+        && config.allow_radix_multi_prefix()
         && let Some((
             RadixMultiPrefixEstimate {
                 aux_wire_bytes,
@@ -480,7 +479,7 @@ fn refine_estimate_const_prefix(
         0
     };
     let has_valid_empty = sampled.visited_nonempty < sampled.visited_valid;
-    if !config.allow_prefix_framing() || sample.sample_const_prefix.is_empty() {
+    if !config.allow_const_prefix() || sample.sample_const_prefix.is_empty() {
         return (0, est_nonempty, has_valid_empty);
     }
     let mut refined = sample.sample_const_prefix;
@@ -643,7 +642,7 @@ fn resolve_delta16_estimate_cp_len<'a, R: RowSource<'a>>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
 ) -> usize {
-    if !config.allow_prefix_framing() || sample.standard_cp_len < 2 {
+    if !config.allow_const_prefix() || sample.standard_cp_len < 2 {
         return 0;
     }
     let mut cp = sample.sample_const_prefix;

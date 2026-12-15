@@ -642,7 +642,7 @@ fn delta16_const_prefix<'a, R: RowSource<'a>>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
 ) -> (ExactConstPrefix<'a>, &'a [u8]) {
-    let exact_cp = if config.allow_prefix_framing() && !sample.sample_const_prefix.is_empty() {
+    let exact_cp = if config.allow_const_prefix() && !sample.sample_const_prefix.is_empty() {
         detect_exact_const_prefix(rows, sample.sample_const_prefix)
     } else {
         ExactConstPrefix::EMPTY
@@ -904,7 +904,7 @@ fn try_direct_radix_fast_paths<'a, R: RowSource<'a>>(
     sample: &AnchorSample<'a>,
     plan: &DirectConstPrefixPlan<'a>,
     total_raw_bytes: usize,
-    allow_prefix_framing: bool,
+    allow_rmp: bool,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<DirectRadixFastOutcome<'a>, FrseError> {
     let row_count = rows.len();
@@ -929,7 +929,7 @@ fn try_direct_radix_fast_paths<'a, R: RowSource<'a>>(
         return Ok(done);
     }
     let mut deferred_rmp = None;
-    if allow_prefix_framing {
+    if allow_rmp {
         let rmp_ceiling = if plan.standard {
             (4 + plan.cp.len())
                 .saturating_add(u64_to_usize(budget.ceiling_bytes))
@@ -987,7 +987,7 @@ fn build_direct_const_prefix_plan<'a, R: RowSource<'a>>(
     null_count: u32,
     total_raw_bytes: usize,
 ) -> DirectConstPrefixPlan<'a> {
-    let exact_cp = if config.allow_prefix_framing() && !sample.sample_const_prefix.is_empty() {
+    let exact_cp = if config.allow_const_prefix() && !sample.sample_const_prefix.is_empty() {
         detect_exact_const_prefix(rows, sample.sample_const_prefix)
     } else {
         ExactConstPrefix::EMPTY
@@ -1126,7 +1126,7 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
             sample,
             plan,
             total_raw_bytes,
-            ctx.config.allow_prefix_framing(),
+            ctx.config.allow_radix_multi_prefix(),
             builder,
         )? {
             DirectRadixFastOutcome::Emitted(done) => return Ok(done),
@@ -1136,7 +1136,7 @@ fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
         (None, None)
     };
 
-    let mine_lp = ctx.config.allow_prefix_framing();
+    let mine_lp = ctx.config.allow_long_prefix();
     let (emitted, used_cp) = if plan.standard {
         builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
         let stripped = ConstPrefixStripped {

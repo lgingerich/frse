@@ -39,25 +39,25 @@ struct Metric {
 }
 
 #[derive(Clone, Debug)]
-struct ColumnData {
-    flat: Vec<u8>,
-    offsets: Vec<u32>,
+pub(crate) struct ColumnData {
+    pub(crate) flat: Vec<u8>,
+    pub(crate) offsets: Vec<u32>,
     /// LSB-first packed validity bitmap (`Some` iff `null_count > 0`).
-    validity: Option<Vec<u8>>,
-    null_count: usize,
+    pub(crate) validity: Option<Vec<u8>>,
+    pub(crate) null_count: usize,
 }
 
 impl ColumnData {
-    fn num_rows(&self) -> usize {
+    pub(crate) fn num_rows(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
-    fn raw_bytes(&self) -> usize {
+    pub(crate) fn raw_bytes(&self) -> usize {
         self.flat.len()
     }
 
     #[inline]
-    fn is_valid(&self, row_idx: usize) -> bool {
+    pub(crate) fn is_valid(&self, row_idx: usize) -> bool {
         match &self.validity {
             None => true,
             Some(bm) => ((bm[row_idx / 8] >> (row_idx % 8)) & 1) != 0,
@@ -65,19 +65,19 @@ impl ColumnData {
     }
 
     #[inline]
-    fn row(&self, row_idx: usize) -> &[u8] {
+    pub(crate) fn row(&self, row_idx: usize) -> &[u8] {
         let start = self.offsets[row_idx] as usize;
         let end = self.offsets[row_idx + 1] as usize;
         &self.flat[start..end]
     }
 }
 
-struct NullableBlock<'a> {
-    rows: Vec<&'a [u8]>,
-    validity: Option<Vec<u8>>,
-    valid_rows: Vec<&'a [u8]>,
-    raw_validity_bytes: usize,
-    zstd_validity_bytes: usize,
+pub(crate) struct NullableBlock<'a> {
+    pub(crate) rows: Vec<&'a [u8]>,
+    pub(crate) validity: Option<Vec<u8>>,
+    pub(crate) valid_rows: Vec<&'a [u8]>,
+    pub(crate) raw_validity_bytes: usize,
+    pub(crate) zstd_validity_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +109,7 @@ struct PublicBiPredicate {
     arg: String,
 }
 
-fn load_parquet_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, String> {
+pub(crate) fn load_parquet_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, String> {
     let file = File::open(path).map_err(|err| format!("open {}: {err}", path.display()))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|err| format!("parquet header {}: {err}", path.display()))?;
@@ -206,7 +206,7 @@ fn load_parquet_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, Stri
     })
 }
 
-fn load_text_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, String> {
+pub(crate) fn load_text_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, String> {
     let raw_file = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
     let mut flat = Vec::new();
     let mut offsets = vec![0u32];
@@ -235,7 +235,10 @@ fn load_text_column(path: &Path, cap_bytes: usize) -> Result<ColumnData, String>
     })
 }
 
-fn slice_nullable_blocks<'a>(col: &'a ColumnData, block_bytes: usize) -> Vec<NullableBlock<'a>> {
+pub(crate) fn slice_nullable_blocks<'a>(
+    col: &'a ColumnData,
+    block_bytes: usize,
+) -> Vec<NullableBlock<'a>> {
     let mut blocks = Vec::new();
     let total_rows = col.num_rows();
     let mut start = 0usize;
@@ -624,7 +627,7 @@ fn bench_official_onpair(
     }
 }
 
-fn geomean(vals: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn geomean(vals: impl Iterator<Item = f64>) -> f64 {
     let mut sum = 0.0f64;
     let mut count = 0usize;
     for val in vals {
@@ -640,7 +643,7 @@ fn geomean(vals: impl Iterator<Item = f64>) -> f64 {
     }
 }
 
-fn collect_parquets(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_parquets(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -655,7 +658,7 @@ fn collect_parquets(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

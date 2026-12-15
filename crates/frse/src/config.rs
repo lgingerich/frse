@@ -89,13 +89,25 @@ pub struct CodecConfig {
     whole_dictionary: bool,
     store_validity: bool,
     #[cfg(feature = "ablation")]
-    ablation_disable: u8,
+    ablation_disable: u16,
 }
 
 #[cfg(feature = "ablation")]
-const ABLATION_NO_PREFIX: u8 = 1 << 1;
+const ABLATION_NO_PREFIX: u16 = 1 << 1;
 #[cfg(feature = "ablation")]
-const ABLATION_NO_RADIX: u8 = 1 << 2;
+const ABLATION_NO_RADIX: u16 = 1 << 2;
+#[cfg(feature = "ablation")]
+const ABLATION_NO_CONST_PREFIX: u16 = 1 << 3;
+#[cfg(feature = "ablation")]
+const ABLATION_NO_DELTA16: u16 = 1 << 4;
+#[cfg(feature = "ablation")]
+const ABLATION_NO_LONG_PREFIX: u16 = 1 << 5;
+#[cfg(feature = "ablation")]
+const ABLATION_NO_RMP: u16 = 1 << 6;
+#[cfg(feature = "ablation")]
+const ABLATION_FORCE_DELTA16: u16 = 1 << 7;
+#[cfg(feature = "ablation")]
+const ABLATION_FORCE_WHOLE_DICT: u16 = 1 << 8;
 
 impl Default for CodecConfig {
     fn default() -> Self {
@@ -332,20 +344,165 @@ impl CodecConfig {
         self
     }
 
+    /// Enable or disable Stage 1 `const_prefix` stripping (benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_const_prefix_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_CONST_PREFIX;
+        } else {
+            self.ablation_disable |= ABLATION_NO_CONST_PREFIX;
+        }
+        self
+    }
+
+    /// Enable or disable Stage 1 `Delta16` prefix coding (benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_delta16_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_DELTA16;
+        } else {
+            self.ablation_disable |= ABLATION_NO_DELTA16;
+        }
+        self
+    }
+
+    /// Enable or disable Stage 2 Token-0 `LongPrefix` mining (benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_long_prefix_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_LONG_PREFIX;
+        } else {
+            self.ablation_disable |= ABLATION_NO_LONG_PREFIX;
+        }
+        self
+    }
+
+    /// Enable or disable Stage 1 `RadixMultiPrefix` framing (benchmark ablation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_radix_multi_prefix_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.ablation_disable &= !ABLATION_NO_RMP;
+        } else {
+            self.ablation_disable |= ABLATION_NO_RMP;
+        }
+        self
+    }
+
+    /// Force top-level framed pages onto `Delta16` (benchmark Oracle evaluation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_force_delta16(mut self, force: bool) -> Self {
+        if force {
+            self.ablation_disable |= ABLATION_FORCE_DELTA16;
+        } else {
+            self.ablation_disable &= !ABLATION_FORCE_DELTA16;
+        }
+        self
+    }
+
+    /// Force top-level pages to try `WholeDictionary` regardless of the Tier-0 wire gate
+    /// (still subject to hard cardinality/byte caps; benchmark Oracle evaluation only).
+    #[cfg(feature = "ablation")]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn with_force_whole_dictionary(mut self, force: bool) -> Self {
+        if force {
+            self.ablation_disable |= ABLATION_FORCE_WHOLE_DICT;
+        } else {
+            self.ablation_disable &= !ABLATION_FORCE_WHOLE_DICT;
+        }
+        self
+    }
+
     #[inline]
     pub(crate) const fn allow_whole_dictionary(&self) -> bool {
         self.whole_dictionary
     }
 
     #[inline]
-    pub(crate) const fn allow_prefix_framing(&self) -> bool {
+    pub(crate) const fn force_whole_dictionary(&self) -> bool {
         #[cfg(feature = "ablation")]
         {
-            (self.ablation_disable & ABLATION_NO_PREFIX) == 0
+            (self.ablation_disable & ABLATION_FORCE_WHOLE_DICT) != 0 && self.whole_dictionary
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn allow_const_prefix(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_CONST_PREFIX)) == 0
         }
         #[cfg(not(feature = "ablation"))]
         {
             true
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn allow_delta16(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_DELTA16)) == 0
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn allow_long_prefix(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_LONG_PREFIX)) == 0
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn allow_radix_multi_prefix(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_RMP)) == 0
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            true
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn force_delta16(&self) -> bool {
+        #[cfg(feature = "ablation")]
+        {
+            (self.ablation_disable & ABLATION_FORCE_DELTA16) != 0 && self.allow_delta16()
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            false
         }
     }
 
