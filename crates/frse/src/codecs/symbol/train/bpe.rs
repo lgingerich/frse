@@ -617,13 +617,6 @@ impl BpeWorkspace {
         );
     }
 
-    /// Restore `self.loaded_single` from `self.active`'s single-byte phrases when resuming a
-    /// `Geo-LPM-BPE` pass after another slot was loaded into `self.index`.
-    #[inline]
-    pub(super) fn restore_active_singles(&mut self) {
-        self.active.populate_single(&mut self.loaded_single);
-    }
-
     /// Populate `short2` with every 2-byte phrase in `live_ids` (invalidating `loaded` because
     /// `short2` holds a transient training subset).
     pub(super) fn load_live_short2(&mut self, short2: &mut Short2Scratch, live_ids: &[u16]) {

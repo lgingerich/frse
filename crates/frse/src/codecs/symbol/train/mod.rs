@@ -25,7 +25,7 @@ use long_prefix::{
     LONG_PREFIX_NET_SAVINGS_MIN_BYTES, LONG_PREFIX_NET_SAVINGS_MIN_RATIO, long_prefix_min_hits,
     strip_train_samples, validation_prune,
 };
-use lpm_bpe::{LpmBpeStage, LpmResumeState, run_lpm_bpe};
+use lpm_bpe::{LpmBpeStage, run_lpm_bpe};
 use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
 use sample::{TrainingSplit, collect_training_and_validation_samples};
 
@@ -98,17 +98,16 @@ impl EncodeScratch {
 }
 
 /// Map `CodecConfig::train_rounds` (`1..=5`, default `4`) to the number of geometric `Geo-LPM-BPE`
-/// rounds (`default 4 -> 8` rounds; resumed `U12` passes subtract 2 bootstrap rounds to run 6;
-/// `small-block 2 -> 5` rounds; `probe 3 -> 7` rounds).
+/// rounds (`default 4 -> 10` rounds, `small-block 2 -> 5` rounds, `probe 3 -> 8` rounds).
 #[inline]
 const fn bpe_rounds_for(train_rounds: u8) -> u8 {
     match train_rounds {
         0 => 0,
         1 => 3,
         2 => 5,
-        3 => 7,
-        4 => 8,
-        _ => 10,
+        3 => 8,
+        4 => 10,
+        _ => 12,
     }
 }
 
@@ -496,10 +495,7 @@ fn train_all_256_bytes<'a, R: RowSource<'a>>(
         schedule,
         mined: mined.as_ref(),
     };
-    (
-        run_u12_and_select(bpe, short2, &ctx, None, None),
-        Some(split),
-    )
+    (run_u12_and_select(bpe, short2, &ctx, None), Some(split))
 }
 
 fn train_and_select_winner<'a, R: RowSource<'a>>(
@@ -552,7 +548,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>>(
             bytes: split.train_bytes,
         }
     };
-    let (u8_total_est, u8_eval_est, u8_resume) = run_u8_stage(bpe, short2, u8_slice, &ctx);
+    let (u8_total_est, u8_eval_est) = run_u8_stage(bpe, short2, u8_slice, &ctx);
     if !schedule.allow_u12
         || !u12_beats_margin(
             u8_total_est,
@@ -563,7 +559,7 @@ fn train_and_select_winner<'a, R: RowSource<'a>>(
         return (SelectedTable::U8_STASH, Some(split));
     }
     (
-        run_u12_and_select(bpe, short2, &ctx, u8_eval_est, u8_resume),
+        run_u12_and_select(bpe, short2, &ctx, u8_eval_est),
         Some(split),
     )
 }
@@ -704,7 +700,6 @@ struct SlotStageOutcome {
     body_tokens: Option<usize>,
     kept_eval_tokens: Option<usize>,
     had_lp_cands: bool,
-    resume: Option<LpmResumeState>,
 }
 
 /// Scale `projected_raw` down proportionally to `stripped_bytes / original_bytes` when
@@ -745,7 +740,6 @@ fn train_slot_stage<'a>(
     slot: TableSlot,
     train: TrainSlice<'a>,
     ctx: &StageCtx<'a>,
-    resume: Option<LpmResumeState>,
 ) -> SlotStageOutcome {
     let is_u12 = matches!(slot, TableSlot::Active);
     let (slot_cap, lp_cap, token_bytes) = if is_u12 {
@@ -762,13 +756,13 @@ fn train_slot_stage<'a>(
         (!cands.is_empty()).then(|| strip_train_samples(train.samples, train.is_head, &cands));
     let body_cap: u16 = narrow(slot_cap - cands.len());
 
-    let (body_tokens, next_resume) = if matches!(stripped, Some((_, 0))) {
+    let body_tokens = if matches!(stripped, Some((_, 0))) {
         if is_u12 {
             bpe.seed_active_singles(ctx.present, usize::from(ctx.schedule.distinct_bytes));
         } else {
             bpe.seed_u8_stash_singles(ctx.present);
         }
-        (None, None)
+        None
     } else {
         let (samples, train_bytes, projected_raw) = match stripped.as_ref() {
             None => (train.samples, train.bytes, ctx.schedule.projected_raw),
@@ -788,19 +782,18 @@ fn train_slot_stage<'a>(
             projected_raw,
             is_u12,
         };
-        let (mut selected, toks, state) = run_lpm_bpe(bpe, short2, &stage, resume);
+        let (mut selected, toks) = run_lpm_bpe(bpe, short2, &stage);
         if is_u12 {
             selected.sort_unstable();
             bpe.compact_active_sorted(&selected);
-            (Some(toks), None)
         } else {
             assert!(
                 selected.len() <= usize::from(body_cap),
                 "U8 body symbols + reserved LongPrefixes must fit 256 codes"
             );
             bpe.stash_u8_selected(&selected);
-            (Some(toks), Some(state))
         }
+        Some(toks)
     };
 
     let kept_eval_tokens = if cands.is_empty() {
@@ -812,7 +805,6 @@ fn train_slot_stage<'a>(
         body_tokens,
         kept_eval_tokens,
         had_lp_cands: !cands.is_empty(),
-        resume: next_resume,
     }
 }
 
@@ -834,7 +826,7 @@ fn count_u8_stash_tokens(
 }
 
 /// Train the clean `U8`-native candidate into `bpe.u8_stash`, returning
-/// `(u8_gate_est, u8_eval_est, u8_resume_state)`.
+/// `(u8_gate_est, u8_eval_est)`.
 ///
 /// `u8_eval_est` is `Some(est)` when `LongPrefix` validation already scored `u8_stash` on
 /// `eval_samples`, letting `run_u12_and_select` skip rebuilding `PhraseIndex` for `U8Stash`.
@@ -843,8 +835,8 @@ fn run_u8_stage<'a>(
     short2: &mut Short2Scratch,
     train: TrainSlice<'a>,
     ctx: &StageCtx<'a>,
-) -> (u64, Option<u64>, Option<LpmResumeState>) {
-    let outcome = train_slot_stage(bpe, short2, TableSlot::U8Stash, train, ctx, None);
+) -> (u64, Option<u64>) {
+    let outcome = train_slot_stage(bpe, short2, TableSlot::U8Stash, train, ctx);
     assert!(
         bpe.u8_stash.total_symbol_count() <= 256,
         "U8 body + surviving LongPrefix count must fit in 256"
@@ -859,7 +851,7 @@ fn run_u8_stage<'a>(
             eval_tokens,
             eval_scale,
         );
-        return (eval_est, Some(eval_est), outcome.resume);
+        return (eval_est, Some(eval_est));
     }
     let train_scale = (ctx.schedule.projected_raw as f64) / f64::from(train.bytes);
     let toks = if !outcome.had_lp_cands
@@ -870,18 +862,16 @@ fn run_u8_stage<'a>(
         count_u8_stash_tokens(bpe, short2, train.samples, train.is_head)
     };
     let u8_gate_est = wire_estimate(bpe.u8_stash.wire_len(), SymbolWidth::U8, toks, train_scale);
-    (u8_gate_est, None, outcome.resume)
+    (u8_gate_est, None)
 }
 
-/// Train a dedicated `U12` table on `ctx.split.train` (resuming from `u8_resume` when available),
-/// compact it into `bpe.active`, and accept it iff it beats `bpe.u8_stash` by strictly more than
-/// `schedule.margin_percent`% on `eval_samples`.
+/// Train a dedicated `U12` table on `ctx.split.train`, compact it into `bpe.active`, and accept it
+/// iff it beats `bpe.u8_stash` by strictly more than `schedule.margin_percent`% on `eval_samples`.
 fn run_u12_and_select<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     ctx: &StageCtx<'a>,
     u8_eval_est: Option<u64>,
-    u8_resume: Option<LpmResumeState>,
 ) -> SelectedTable {
     let (eval_samples, eval_is_head, eval_scale, _) = ctx
         .split
@@ -912,7 +902,7 @@ fn run_u12_and_select<'a>(
         is_head: &ctx.split.train_is_head,
         bytes: ctx.split.train_bytes,
     };
-    let u12_outcome = train_slot_stage(bpe, short2, TableSlot::Active, train, ctx, u8_resume);
+    let u12_outcome = train_slot_stage(bpe, short2, TableSlot::Active, train, ctx);
 
     let active_fits_u8 = bpe.active.total_symbol_count() <= 256;
     let active_cand = if active_fits_u8 {

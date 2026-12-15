@@ -21,13 +21,6 @@ use crate::util::narrow;
 /// token in Round 0; `U8` samples are `<= 16 KiB` so they always visit the full sample).
 const PROGRESSIVE_MIN_BYTES: usize = 64 * 1024;
 
-/// Live matcher state returned by a `U8` [`run_lpm_bpe`] pass so a subsequent `U12` stage can
-/// continue growing `bpe.active` without restarting from single bytes.
-pub(super) struct LpmResumeState {
-    live_ids: Vec<u16>,
-    tier: LpmMatcherTier,
-}
-
 /// Immutable per-stage parameters for [`run_lpm_bpe`].
 pub(super) struct LpmBpeStage<'a> {
     pub(super) train_samples: &'a [&'a [u8]],
@@ -106,39 +99,14 @@ enum RoundOutcome {
     DoneFresh,
 }
 
-fn init_lpm_live_ids(
-    bpe: &mut BpeWorkspace,
-    stage: &LpmBpeStage<'_>,
-    resume: Option<LpmResumeState>,
-) -> (Vec<u16>, LpmMatcherTier, bool) {
-    let final_cap = usize::from(stage.final_cap);
-    let distinct_bytes = usize::from(stage.distinct_bytes);
-    match resume {
-        Some(prev) => {
-            bpe.invalidate_loaded();
-            bpe.restore_active_singles();
-            (prev.live_ids, prev.tier, true)
-        }
-        None => {
-            bpe.seed_active_singles(stage.present, distinct_bytes);
-            let mut ids: Vec<u16> = Vec::with_capacity(final_cap.clamp(256, SYMBOLS_MAX));
-            ids.extend(0..narrow::<u16, _>(distinct_bytes));
-            (ids, LpmMatcherTier::Singles, false)
-        }
-    }
-}
-
-/// Train a `U8` or `U12` symbol dictionary into `bpe.active` using geometric LPM-aligned BPE.
-///
-/// When `resume` is `Some`, continues directly from a prior `U8` stage's live phrase pool in
-/// `bpe.active` (skipping the initial `Singles` / `UpToPairs` bootstrap rounds). Returns
-/// `(selected_symbol_indices, final_tokens, resume_state)`.
+/// Train a `U8` or `U12` symbol dictionary into `bpe.active` using geometric LPM-aligned BPE,
+/// returning `(selected_symbol_indices, final_tokens)` where `selected_symbol_indices.len() <=
+/// stage.final_cap`.
 pub(super) fn run_lpm_bpe(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     stage: &LpmBpeStage<'_>,
-    resume: Option<LpmResumeState>,
-) -> (Vec<usize>, usize, LpmResumeState) {
+) -> (Vec<usize>, usize) {
     let final_cap = usize::from(stage.final_cap);
     let distinct_bytes = usize::from(stage.distinct_bytes);
     assert!(
@@ -151,28 +119,18 @@ pub(super) fn run_lpm_bpe(
     );
 
     bpe.pairs.prepare(stage.is_u12);
-    let (mut live_ids, initial_tier, resumed) = init_lpm_live_ids(bpe, stage, resume);
+    bpe.seed_active_singles(stage.present, distinct_bytes);
+    let mut live_ids: Vec<u16> = Vec::with_capacity(final_cap.clamp(256, SYMBOLS_MAX));
+    live_ids.extend(0..narrow::<u16, _>(distinct_bytes));
     let mut state = LpmLoopState {
-        tier: initial_tier,
+        tier: LpmMatcherTier::Singles,
         force_full: false,
         counts_fresh: false,
     };
 
     let full_scale = (stage.projected_raw as f64) / f64::from(stage.train_bytes);
-    // A resumed U12 pass starts with ~256 live phrases already materialized, so it skips the
-    // first two bootstrap rounds (`64`, `128`) and ramps `256, 512, 1024, 2048`. A U8 pass only
-    // fills `<= 256` slots (`PHRASE_LEN_MAX = 16 = 2^4` takes 4 doubling steps), so capping U8
-    // at 6 rounds avoids starving Round-0 bigrams on repeated templates while preserving base-10
-    // multi-digit coalescing.
-    let base_geo_shift: u8 = if resumed { 8 } else { 6 };
-    let rounds = if resumed {
-        usize::from(stage.rounds).saturating_sub(2).max(1)
-    } else if !stage.is_u12 {
-        usize::from(stage.rounds).min(6)
-    } else {
-        usize::from(stage.rounds)
-    };
-    let max_rounds = if stage.rounds == 0 {
+    let rounds = usize::from(stage.rounds);
+    let max_rounds = if rounds == 0 {
         0
     } else {
         rounds + REFILL_ROUNDS_MAX
@@ -185,7 +143,6 @@ pub(super) fn run_lpm_bpe(
         let ctx = RoundCtx {
             round: narrow(round),
             rounds: narrow(rounds),
-            base_geo_shift,
             force_full: state.force_full,
             full_scale,
         };
@@ -204,15 +161,7 @@ pub(super) fn run_lpm_bpe(
             LpmSampleSource::Full(stage.train_samples),
         );
     }
-    let (selected, final_tokens) = finalize_lpm_usage_and_prune(bpe, stage, full_scale);
-    (
-        selected,
-        final_tokens,
-        LpmResumeState {
-            live_ids,
-            tier: state.tier,
-        },
-    )
+    finalize_lpm_usage_and_prune(bpe, stage, full_scale)
 }
 
 fn finalize_lpm_usage_and_prune(
@@ -245,7 +194,6 @@ fn finalize_lpm_usage_and_prune(
 struct RoundCtx {
     round: u8,
     rounds: u8,
-    base_geo_shift: u8,
     force_full: bool,
     full_scale: f64,
 }
@@ -273,11 +221,10 @@ fn run_lpm_round(
     let round = usize::from(ctx.round);
     let rounds = usize::from(ctx.rounds);
     let geo_cap = if round < rounds {
-        // `2x` geometric ramp (`64, 128, 256, 512, 1024, 2048` from a fresh start; `256, 512,
-        // 1024, 2048` when resuming from a `U8` stage): capping early rounds prevents cross-word /
-        // cross-UTF-8 boundary bigrams from fragmenting multi-byte UTF-8 characters and words
-        // before longer `3..=16B` phrases form.
-        1usize << (usize::from(ctx.base_geo_shift) + round).min(16)
+        // `2x` geometric ramp (`64, 128, 256, 512, ...`): Round 0 only merges 1B+1B pairs, so
+        // capping early rounds prevents cross-word / cross-UTF-8 boundary bigrams from fragmenting
+        // multi-byte UTF-8 characters and natural-language words before 3..=16B phrases form.
+        64usize << round.min(10)
     } else {
         final_cap
     };
