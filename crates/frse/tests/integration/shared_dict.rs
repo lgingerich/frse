@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use frse::{
     AnchorMode, CodecConfig, CompressionLevel, DecodeOptions, EncodeInput, FrseBuf, FrseCodec,
     FrseEncoder, FrseError, FrsePage, FrseSharedDict, ResidualMode,
@@ -354,5 +356,136 @@ fn shared_dict_handles_self_contained_fallbacks_u8_coverage_and_distribution_shi
     assert_eq!(
         decode_all_rows(dec_page),
         dec_owned.into_iter().map(Some).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn frse_buf_open_with_dict_and_one_pass_train_encode() {
+    let mut enc = FrseEncoder::new();
+
+    // 1. Symbol-compressible page trains a shared dict in one pass and emits external-dict wire.
+    let page0_owned: Vec<Vec<u8>> = (0..1024)
+        .map(|i| {
+            format!(
+                "https://cdn.service-alpha.example.com/v2/assets/region-{}/item-{i:06}?ref=home&lang=en",
+                i % 19
+            )
+            .into_bytes()
+        })
+        .collect();
+    let page0_refs: Vec<&[u8]> = page0_owned.iter().map(Vec::as_slice).collect();
+    let (wire0, trained) = enc
+        .encode_training_shared_dict(EncodeInput::slices(&page0_refs))
+        .expect("one-pass train+encode");
+    let dict = Arc::new(trained.expect("symbol page must train and return shared dict"));
+
+    // Reload from FRSD bytes to verify round-trip serialization.
+    let reloaded = Arc::new(FrseSharedDict::from_bytes(dict.as_bytes()).expect("reload FRSD"));
+    assert_eq!(reloaded.id(), dict.id());
+
+    // Opening without a dict must reject with MissingSharedDict.
+    assert!(matches!(
+        FrseBuf::open(wire0.clone(), &DecodeOptions::default()),
+        Err(FrseError::MissingSharedDict)
+    ));
+    assert!(matches!(
+        FrseBuf::open_trusted(wire0.clone()),
+        Err(FrseError::MissingSharedDict)
+    ));
+
+    // FrseBuf::open_with_dict and open_trusted_with_dict round-trip page 0.
+    let buf0 = FrseBuf::open_with_dict(
+        wire0.clone(),
+        Arc::clone(&reloaded),
+        &DecodeOptions::default(),
+    )
+    .expect("FrseBuf::open_with_dict");
+    assert!(buf0.as_page().uses_external_symbol_table());
+    assert_eq!(
+        decode_all_rows(buf0.as_page()),
+        page0_owned.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    let buf0_trusted = FrseBuf::open_trusted_with_dict(wire0, Arc::clone(&reloaded))
+        .expect("open_trusted_with_dict");
+    assert!(buf0_trusted.as_page().uses_external_symbol_table());
+
+    // Page 1 reuses the trained dict via encode_with_dict and opens with FrseBuf.
+    let page1_owned: Vec<Vec<u8>> = (1024..2048)
+        .map(|i| {
+            format!(
+                "https://cdn.service-alpha.example.com/v2/assets/region-{}/item-{i:06}?ref=home&lang=en",
+                i % 19
+            )
+            .into_bytes()
+        })
+        .collect();
+    let page1_refs: Vec<&[u8]> = page1_owned.iter().map(Vec::as_slice).collect();
+    let wire1 = enc
+        .encode_with_dict(EncodeInput::slices(&page1_refs), &reloaded)
+        .expect("encode page 1 with trained dict");
+    let buf1 = FrseBuf::open_trusted_with_dict(wire1, Arc::clone(&reloaded))
+        .expect("open page 1 with dict");
+    assert!(buf1.as_page().uses_external_symbol_table());
+    assert_eq!(
+        decode_all_rows(buf1.as_page()),
+        page1_owned.into_iter().map(Some).collect::<Vec<_>>()
+    );
+
+    // 2. WholeDictionary page returns None (zero wasted training) and still opens via FrseBuf::open_with_dict.
+    let enum_rows: Vec<&[u8]> = (0..1024)
+        .map(|i| [b"ACTIVE".as_slice(), b"PENDING", b"CLOSED"][i % 3])
+        .collect();
+    let (enum_wire, enum_dict) = enc
+        .encode_training_shared_dict(EncodeInput::slices(&enum_rows))
+        .expect("encode WholeDictionary");
+    assert!(enum_dict.is_none());
+    let enum_buf =
+        FrseBuf::open_with_dict(enum_wire, Arc::clone(&reloaded), &DecodeOptions::default())
+            .expect("self-contained page opens with FrseBuf::open_with_dict");
+    assert!(!enum_buf.as_page().uses_external_symbol_table());
+    assert_eq!(
+        enum_buf.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
+
+    // 3. Radix (UUID) page returns None and stays self-contained.
+    let uuid_owned: Vec<Vec<u8>> = (0u64..1024)
+        .map(|i| {
+            let a = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let b = a.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            format!(
+                "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+                (a >> 32) & 0xffff_ffff,
+                (a >> 16) & 0xffff,
+                a & 0x0fff,
+                (b >> 48) & 0x0fff,
+                b & 0xffff_ffff_ffff
+            )
+            .into_bytes()
+        })
+        .collect();
+    let uuid_refs: Vec<&[u8]> = uuid_owned.iter().map(Vec::as_slice).collect();
+    let (uuid_wire, uuid_dict) = enc
+        .encode_training_shared_dict(EncodeInput::slices(&uuid_refs))
+        .expect("encode UUIDs");
+    assert!(uuid_dict.is_none());
+    let uuid_buf = FrseBuf::open_trusted(uuid_wire).expect("UUID page must be self-contained");
+    assert_eq!(
+        decode_all_rows(uuid_buf.as_page()),
+        uuid_owned.into_iter().map(Some).collect::<Vec<_>>()
+    );
+
+    // 4. Empty page returns None and stays self-contained.
+    let empty: [&[u8]; 0] = [];
+    let (empty_wire, empty_dict) = enc
+        .encode_training_shared_dict(EncodeInput::slices(&empty))
+        .expect("encode empty");
+    assert!(empty_dict.is_none());
+    assert_eq!(
+        FrseBuf::open_trusted(empty_wire)
+            .expect("empty self-contained")
+            .as_page()
+            .row_count(),
+        0
     );
 }

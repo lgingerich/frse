@@ -25,6 +25,7 @@ mod tests;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
+use std::sync::Arc;
 
 pub use decode::PageDecoder;
 pub use encode::{FrseEncoder, SizeEstimate};
@@ -421,10 +422,14 @@ pub(super) fn whole_dict_flat_payload(
 pub struct FrseBuf<B: AsRef<[u8]> = Vec<u8>> {
     buf: B,
     layout: ValidatedLayout,
+    external_dict: Option<Arc<FrseSharedDict>>,
 }
 
 impl<B: AsRef<[u8]>> FrseBuf<B> {
     /// Validate a wire buffer in full (`O(wire_bytes)`) and wrap `buf`.
+    ///
+    /// Returns [`FrseError::MissingSharedDict`] if the page uses an external [`FrseSharedDict`]
+    /// (use [`Self::open_with_dict`] instead).
     ///
     /// # Errors
     /// Returns [`FrseError`] if any header, checksum, limit, directory, or inner-section check
@@ -433,11 +438,42 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
     pub fn open(buf: B, opts: &DecodeOptions) -> Result<Self, FrseError> {
         let page = FrsePage::open(buf.as_ref(), opts)?;
         let layout = page.layout;
-        Ok(Self { buf, layout })
+        Ok(Self {
+            buf,
+            layout,
+            external_dict: None,
+        })
+    }
+
+    /// Validate a wire buffer in full (`O(wire_bytes)`) against an external [`FrseSharedDict`].
+    ///
+    /// Pages that do not reference an external symbol table (self-contained `WholeDictionary`,
+    /// `Radix`, `Raw`, or local `SymbolTable` pages) also open cleanly and drop the unused `dict`.
+    ///
+    /// # Errors
+    /// Returns [`FrseError`] if any header, checksum, limit, directory, or inner-section check
+    /// fails.
+    #[inline]
+    pub fn open_with_dict(
+        buf: B,
+        dict: Arc<FrseSharedDict>,
+        opts: &DecodeOptions,
+    ) -> Result<Self, FrseError> {
+        let page = FrsePage::open_with_dict(buf.as_ref(), &dict, opts)?;
+        let layout = page.layout;
+        let external_dict = layout.header().external_symbol_table().then_some(dict);
+        Ok(Self {
+            buf,
+            layout,
+            external_dict,
+        })
     }
 
     /// Open an owned or refcounted wire buffer in strict `O(1)` time (for trusted/CRC-verified
     /// storage).
+    ///
+    /// Returns [`FrseError::MissingSharedDict`] if the page uses an external [`FrseSharedDict`]
+    /// (use [`Self::open_trusted_with_dict`] instead).
     ///
     /// # Errors
     /// Returns [`FrseError`] if the compact header or section directory is invalid.
@@ -447,13 +483,40 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
         if layout.header().external_symbol_table() {
             return Err(FrseError::MissingSharedDict);
         }
-        Ok(Self { buf, layout })
+        Ok(Self {
+            buf,
+            layout,
+            external_dict: None,
+        })
+    }
+
+    /// Open an owned or refcounted wire buffer in strict `O(1)` time against an external
+    /// [`FrseSharedDict`] (for trusted/CRC-verified storage).
+    ///
+    /// Pages that do not reference an external symbol table also open cleanly and drop the unused
+    /// `dict`.
+    ///
+    /// # Errors
+    /// Returns [`FrseError`] if the compact header or section directory is invalid.
+    #[inline]
+    pub fn open_trusted_with_dict(buf: B, dict: Arc<FrseSharedDict>) -> Result<Self, FrseError> {
+        let layout = ValidatedLayout::parse(buf.as_ref())?;
+        let external_dict = layout.header().external_symbol_table().then_some(dict);
+        Ok(Self {
+            buf,
+            layout,
+            external_dict,
+        })
     }
 
     /// Construct from an already-validated wire buffer and layout (internal encoder fast path).
     #[inline]
     pub(super) const fn from_validated(buf: B, layout: ValidatedLayout) -> Self {
-        Self { buf, layout }
+        Self {
+            buf,
+            layout,
+            external_dict: None,
+        }
     }
 
     /// Project a zero-copy [`FrsePage`] view borrowing `self`.
@@ -463,7 +526,7 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
         FrsePage {
             bytes: self.buf.as_ref(),
             layout: self.layout,
-            external_dict: None,
+            external_dict: self.external_dict.as_deref(),
         }
     }
 

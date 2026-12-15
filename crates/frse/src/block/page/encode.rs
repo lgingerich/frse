@@ -233,6 +233,35 @@ impl FrseEncoder {
         Ok(wire)
     }
 
+    /// Single-pass encode for the first page of a multi-page column chunk: trains an
+    /// [`FrseSharedDict`] on `input` only if the planner selects the framed `Symbol` path and the
+    /// emitted page actually uses `FLAG_EXTERNAL_SYMBOL_TABLE`.
+    ///
+    /// Pages that select `WholeDictionary`, `Radix`, `RowLz`, or `Raw` incur zero dictionary
+    /// training overhead and return `(wire, None)` with a self-contained page. When `Some(dict)` is
+    /// returned, `wire` omits `SLOT_SYMBOL_TABLE` and must be opened with `dict` (and subsequent
+    /// pages in the column chunk can pass `&dict` to [`Self::encode_with_dict`]).
+    ///
+    /// # Errors
+    /// Returns [`FrseError::InvalidInput`] if offsets, views, or validity bounds are invalid, or
+    /// [`FrseError::LimitExceeded`] if block dimensions exceed wire limits.
+    pub fn encode_training_shared_dict(
+        &mut self,
+        input: EncodeInput<'_>,
+    ) -> Result<(Vec<u8>, Option<FrseSharedDict>), FrseError> {
+        let mut wire = Vec::new();
+        let mut trained = None;
+        dispatch_encode_input!(input, |rows_source| encode_source_into(
+            rows_source,
+            &self.config,
+            SharedDictArg::Train(&mut trained),
+            &mut self.scratch,
+            &mut wire,
+        ))?;
+        shrink_if_oversized(&mut wire);
+        Ok((wire, trained))
+    }
+
     /// Clear `out`, encode `input` against `dict` directly into `out` without shrinking `out`'s
     /// existing capacity, and return a zero-copy [`FrsePage`] borrowing `out` and `dict`.
     ///
@@ -275,10 +304,14 @@ impl FrseEncoder {
         shared_dict: Option<&FrseSharedDict>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
+        let arg = match shared_dict {
+            Some(dict) => SharedDictArg::Use(dict),
+            None => SharedDictArg::None,
+        };
         dispatch_encode_input!(input, |rows_source| encode_source_into(
             rows_source,
             &self.config,
-            shared_dict,
+            arg,
             &mut self.scratch,
             out,
         ))
@@ -399,10 +432,16 @@ fn estimate_source<'a, R: RowSource<'a>>(
     }
 }
 
+enum SharedDictArg<'a> {
+    None,
+    Use(&'a FrseSharedDict),
+    Train(&'a mut Option<FrseSharedDict>),
+}
+
 fn encode_source_into<'a, R: RowSource<'a>>(
     rows: R,
     config: &CodecConfig,
-    shared_dict: Option<&FrseSharedDict>,
+    shared_dict: SharedDictArg<'_>,
     scratch: &mut EncodeScratch,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
@@ -444,19 +483,82 @@ fn encode_source_into<'a, R: RowSource<'a>>(
         BlockPlan::Framed(framed) => (rows, framed, prebuilt_radix),
     };
 
-    let mut ctx = FramedEmitCtx {
-        config: &effective_config,
+    emit_framed_with_shared_dict(
+        rows,
+        (config, &effective_config),
+        (framed_plan, prebuilt_radix, &sample),
         shared_dict,
+        scratch,
+        out,
+    )
+}
+
+fn emit_framed_with_shared_dict<'a, R: RowSource<'a>>(
+    rows: R,
+    (config, effective_config): (&CodecConfig, &CodecConfig),
+    (framed_plan, prebuilt_radix, sample): (
+        FramedPlan,
+        Option<PrebuiltRadixPlan<'a>>,
+        &AnchorSample<'a>,
+    ),
+    shared_dict: SharedDictArg<'_>,
+    scratch: &mut EncodeScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
+    let (trained, out_slot) = match shared_dict {
+        SharedDictArg::None => (None, None),
+        SharedDictArg::Use(dict) => {
+            let mut ctx = FramedEmitCtx {
+                config: effective_config,
+                shared_dict: Some(dict),
+                skip_local_shared_fallback: false,
+                extra_flags: 0,
+                skip_symbol: false,
+                scratch,
+            };
+            return encode_framed_plan_appending(
+                rows,
+                framed_plan,
+                prebuilt_radix,
+                sample,
+                &mut ctx,
+                out,
+            );
+        }
+        SharedDictArg::Train(out_dict) => {
+            let trained = matches!(
+                framed_plan,
+                FramedPlan::Delta16 { skip_symbol: false }
+                    | FramedPlan::Direct { skip_symbol: false }
+            )
+            .then(|| FrseSharedDict::train_from_source(&rows, config, scratch).ok())
+            .flatten();
+            (trained, Some(out_dict))
+        }
+    };
+    let mut ctx = FramedEmitCtx {
+        config: effective_config,
+        shared_dict: trained.as_ref(),
+        skip_local_shared_fallback: trained.is_some(),
         extra_flags: 0,
         skip_symbol: false,
         scratch,
     };
-    encode_framed_plan_appending(rows, framed_plan, prebuilt_radix, &sample, &mut ctx, out)
+    encode_framed_plan_appending(rows, framed_plan, prebuilt_radix, sample, &mut ctx, out)?;
+    if let (Some(dict), Some(out_dict)) = (trained, out_slot)
+        && ValidatedLayout::parse(out)?
+            .header()
+            .external_symbol_table()
+    {
+        *out_dict = Some(dict);
+    }
+    Ok(())
 }
 
 struct FramedEmitCtx<'a> {
     config: &'a CodecConfig,
     shared_dict: Option<&'a FrseSharedDict>,
+    skip_local_shared_fallback: bool,
     extra_flags: u16,
     skip_symbol: bool,
     scratch: &'a mut EncodeScratch,
@@ -489,6 +591,7 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
     let mut ctx = FramedEmitCtx {
         config: &effective_config,
         shared_dict: None,
+        skip_local_shared_fallback: false,
         extra_flags,
         skip_symbol: false,
         scratch,
@@ -1340,7 +1443,7 @@ fn emit_framed_residuals_into<'a, R: RowSource<'a>>(
             config: ctx.config,
             scratch: ctx.scratch,
             allow_long_prefixes: mine_long_prefixes,
-            skip_local_symbol: ctx.skip_symbol,
+            skip_local_symbol: ctx.skip_symbol || ctx.skip_local_shared_fallback,
         };
         return emit_shared_symbol_or_radix_or_raw_into(
             residuals,
