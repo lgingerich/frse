@@ -195,7 +195,7 @@ def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBl
 
 
 def _encode_prefix_frame_payload(anchors: list[bytes], residuals: list[bytes]) -> tuple[ResidualData, AnchorTable]:
-    """Shared back half of both prefix modes (`encode_prefix_frame_payload` in `src/page/encode/emit.rs`).
+    """Shared back half of both prefix modes (`encode_source_into` in `src/page/encode/mod.rs`).
 
     Encodes the residuals, then builds the anchor table, compressing the anchors with the residuals'
     `SymbolTable` when that helps. The table is trained on the anchors too so it covers both.

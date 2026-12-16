@@ -58,7 +58,7 @@ flowchart LR
 
 ## 2. Stage 1: Anchor & Prefix Framing (`AnchorMode`)
 
-Stage 1 ([`src/page/encode/select.rs`](../crates/frse/src/page/encode/select.rs)) runs a `< 50 µs` zero-BPE 3-tier algebraic planner over [`AnchorSample`](../crates/frse/src/page/encode/inspect.rs): **Tier 0** (`WholeDictionary`), **Tier 1** (tail-filtered prefix-aware `Radix` across `Direct`, `const_prefix`, `RadixMultiPrefix`, and `Delta16`), and **Tier 2** (`Delta16` vs `Direct` + exact wire-floor `skip_symbol`).
+Stage 1 ([`src/page/encode/plan.rs`](../crates/frse/src/page/encode/plan.rs)) runs a `< 50 µs` zero-BPE 3-tier algebraic planner over [`AnchorSample`](../crates/frse/src/page/encode/inspect.rs): **Tier 0** (`WholeDictionary`), **Tier 1** (tail-filtered prefix-aware `Radix` across `Direct`, `const_prefix`, `RadixMultiPrefix`, and `Delta16`), and **Tier 2** (`Delta16` vs `Direct` + exact wire-floor `skip_symbol`).
 
 | Tag | Mode | Best For | Selection Tier | Per-Row Metadata | Residual Stage |
 | :-: | :--- | :--- | :--- | :--- | :--- |

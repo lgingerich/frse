@@ -1,6 +1,6 @@
 """Shared mode enums and small helpers for the FRSE Python reference.
 
-Mirrors the public enums in `src/page/codec.rs` / `src/codecs/symbol/mod.rs` and byte/wire
+Mirrors the public enums in `src/page/layout.rs` / `src/codecs/symbol/mod.rs` and byte/wire
 primitives in `src/util/bytes.rs` / `src/util/wire.rs`.
 """
 

@@ -4,8 +4,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use super::anchor::for_each_delta16_group_row_stripped;
-use super::wire_cost::{self, scale_bytes};
+use super::wire_cost::{self, for_each_delta16_group_row_stripped, scale_bytes};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;

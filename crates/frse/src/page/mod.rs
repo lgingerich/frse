@@ -9,8 +9,7 @@
 //! - [`repr`]: Core page representation ([`FrsePage`], [`FrseBuf`], [`WholeDictView`]), internal
 //!   section/group views, and `O(log D)` sorted-unique dictionary binary search.
 //! - [`encode`]: Top-level [`FrseCodec`], [`EncodeInput`], and two-stage page encoder
-//!   ([`FrseEncoder`], [`SizeEstimate`], `emit`, `inspect`, `select`, `estimate`, `wire_cost`,
-//!   Stage 1 `anchor`/`radix_prefix`, Stage 2 `residual`).
+//!   ([`FrseEncoder`], [`SizeEstimate`], `wire_cost`, `inspect`, `residual`, `plan`, `estimate`).
 //! - [`validate`]: Hardened zero-allocation `O(wire_bytes)` canonical validation (`open`).
 //! - [`decode`]: [`PageDecoder`] (`all`, `all_into`, `range`, `append_range`, `indices`, `mask`,
 //!   `row`, `row_into`) and shared 4-quarter `Symbol` / SIMD `Radix` tile decode kernels.

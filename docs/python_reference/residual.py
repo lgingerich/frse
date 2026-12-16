@@ -1,6 +1,6 @@
 """Phase 2 uniform residual stream (`ResidualData`) and rate-ordered MDL encoder.
 
-Mirrors `ResidualData` in `src/page/codec.rs` and the residual encoding waterfall in
+Mirrors `ResidualMode` in `src/page/layout.rs` and the residual encoding waterfall in
 `src/page/encode/residual.rs`:
     1. `Empty`            (0 bits/char)
     2. `SkeletonNibble16` (< 4 bits/char, optional PFOR exceptions)

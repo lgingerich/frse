@@ -14,7 +14,10 @@ use crate::codecs::mini_block::{
     sparse_group_wire_len,
 };
 use crate::config::CodecConfig;
-use crate::page::layout::{AnchorMode, CHECKSUM_BYTES, ResidualMode, header_and_dir_bytes};
+use crate::page::layout::{
+    AnchorMode, CHECKSUM_BYTES, DELTA16_GROUP_SIZE, ResidualMode, header_and_dir_bytes,
+};
+use crate::util::bytes::lcp_len;
 use crate::util::wire::{
     CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
     write_packed_group,
@@ -550,6 +553,51 @@ pub(super) const fn row_lz_residual_wire_len(
     offsets_wire_len: usize,
 ) -> usize {
     size_of::<u16>() + dict_len + size_of::<u32>() + stream_len + offsets_wire_len
+}
+
+// ================================================================================================
+// Delta16 Framing Helpers (Shared by Inspect, Plan, Estimate, and Emit)
+// ================================================================================================
+
+/// True iff a verified global `const_prefix` of length `cp_len` clears `Delta16`'s leader
+/// break-even floor (`leaders * cp_len > 4 + cp_len`), where only the
+/// `ceil(nonempty_rows / DELTA16_GROUP_SIZE)` group leaders save `cp_len` bytes because
+/// non-leader rows already share `const_prefix` via `Delta16` prefix lengths.
+#[inline]
+#[must_use]
+pub(super) const fn delta16_const_prefix_worthwhile(nonempty_rows: usize, cp_len: usize) -> bool {
+    let leaders = nonempty_rows.div_ceil(DELTA16_GROUP_SIZE);
+    leaders.saturating_mul(cp_len) > 4 + cp_len
+}
+
+/// Visit one `Delta16` group (up to [`DELTA16_GROUP_SIZE`] rows), chaining `prev` across rows
+/// with `body_len > 0` (`row.len() > cp_len`; NULL, empty, and exact `const_prefix` rows emit
+/// `plen = 0` without updating `prev`) and passing `(slot_idx, row_opt, body_prefix_len)` to
+/// `on_row` with zero allocation.
+#[inline(always)]
+pub(super) fn for_each_delta16_group_row_stripped<'a>(
+    group_len: usize,
+    cp_len: usize,
+    mut get_row: impl FnMut(usize) -> Option<&'a [u8]>,
+    mut on_row: impl FnMut(usize, Option<&'a [u8]>, usize),
+) {
+    let mut prev_body: Option<&'a [u8]> = None;
+    for i in 0..group_len {
+        match get_row(i) {
+            Some(row) if row.len() > cp_len => {
+                let body = &row[cp_len..];
+                let prefix_len = match prev_body {
+                    Some(prev) => lcp_len(prev, body),
+                    None => 0,
+                };
+                prev_body = Some(body);
+                on_row(i, Some(row), prefix_len);
+            }
+            other => {
+                on_row(i, other, 0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
