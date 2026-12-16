@@ -3275,17 +3275,16 @@ fn filter_contains_framed(
                     filter_contains_direct_radix::<false>(scan, needle, out)
                 };
             }
-            ResidualLayout::Raw { payload } if cp.is_empty() => {
+            ResidualLayout::Raw { payload }
+                if cp.is_empty() && scan.scope.selection_mask.is_none() =>
+            {
                 return if ignore_ascii_case {
                     filter_contains_direct_raw::<true>(scan, payload, needle, out)
                 } else {
                     filter_contains_direct_raw::<false>(scan, payload, needle, out)
                 };
             }
-            ResidualLayout::Empty
-            | ResidualLayout::Raw { .. }
-            | ResidualLayout::Radix { .. }
-            | ResidualLayout::RowLz { .. } => {}
+            _ => {}
         }
     }
     if let ResidualLayout::Symbol { symbol_table, .. } = scan.fp.layout.residuals
@@ -5434,7 +5433,9 @@ fn filter_starts_with_direct_row_lz(
     ignore_ascii_case: bool,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
-    let mut prefix_buf = vec![0u8; body_prefix.len()];
+    let probe_len = body_prefix.len().min(64);
+    let mut probe_buf = [0u8; 64];
+    let mut full_buf = Vec::new();
     scan_direct_row_lz_groups(
         scan,
         payload,
@@ -5444,8 +5445,20 @@ fn filter_starts_with_direct_row_lz(
         },
         out,
         |dict, comp, _| {
-            let _ = decode_row_lz_prefix(dict, comp, &mut prefix_buf);
-            bytes_eq(&prefix_buf, body_prefix, ignore_ascii_case)
+            let _ = decode_row_lz_prefix(dict, comp, &mut probe_buf[..probe_len]);
+            if !bytes_eq(
+                &probe_buf[..probe_len],
+                &body_prefix[..probe_len],
+                ignore_ascii_case,
+            ) {
+                return false;
+            }
+            if body_prefix.len() <= probe_len {
+                return true;
+            }
+            full_buf.resize(body_prefix.len(), 0);
+            let _ = decode_row_lz_prefix(dict, comp, &mut full_buf);
+            bytes_eq(&full_buf, body_prefix, ignore_ascii_case)
         },
     )
 }

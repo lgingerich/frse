@@ -456,7 +456,11 @@ enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     },
     Tokens {
         tokens: &'a [LikeToken],
-        lead_lit: Option<(&'a [u8], SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE>)>,
+        lead_lit: Option<(
+            &'a [u8],
+            SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE>,
+            bool,
+        )>,
         min_len: u64,
     },
 }
@@ -515,25 +519,48 @@ impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII
                 if haystack.len() < u64_to_usize(*min_len) {
                     return false;
                 }
-                if let Some((lit, scanner)) = lead_lit {
-                    let rest = &tokens[1 + lit.len()..];
-                    let mut pos = 0usize;
-                    while pos + lit.len() <= haystack.len() {
-                        let Some(rel) = scanner.find(&haystack[pos..]) else {
-                            return false;
-                        };
-                        let after = pos + rel + lit.len();
-                        if like_tokens_match::<IGNORE_ASCII_CASE>(&haystack[after..], rest) {
-                            return true;
-                        }
-                        pos += rel + 1;
-                    }
-                    return false;
+                if let Some((lit, scanner, rest_has_inner_anyseq)) = lead_lit {
+                    return match_tokens_with_lead_lit(
+                        haystack,
+                        tokens,
+                        lit,
+                        scanner,
+                        *rest_has_inner_anyseq,
+                    );
                 }
                 like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
             }
         }
     }
+}
+
+#[inline]
+fn match_tokens_with_lead_lit<S: Simd, const IGNORE_ASCII_CASE: bool>(
+    haystack: &[u8],
+    tokens: &[LikeToken],
+    lit: &[u8],
+    scanner: &SimdSubstringScanner<'_, S, IGNORE_ASCII_CASE>,
+    rest_has_inner_anyseq: bool,
+) -> bool {
+    if rest_has_inner_anyseq {
+        let Some(rel) = scanner.find(haystack) else {
+            return false;
+        };
+        return like_tokens_match::<IGNORE_ASCII_CASE>(&haystack[rel..], tokens);
+    }
+    let rest = &tokens[1 + lit.len()..];
+    let mut pos = 0usize;
+    while pos + lit.len() <= haystack.len() {
+        let Some(rel) = scanner.find(&haystack[pos..]) else {
+            return false;
+        };
+        let after = pos + rel + lit.len();
+        if like_tokens_match::<IGNORE_ASCII_CASE>(&haystack[after..], rest) {
+            return true;
+        }
+        pos += rel + 1;
+    }
+    false
 }
 
 enum CompiledLikeMatcherInner {
@@ -548,8 +575,9 @@ enum CompiledLikeMatcherInner {
     Tokens {
         tokens: Vec<LikeToken>,
         /// Optional leading literal run immediately after an initial `%` (`AnySeq`), precompiled
-        /// for SIMD skipping in `SimdLikeMatcher::matches`.
-        lead_lit: Option<(Vec<u8>, NeedlePlan)>,
+        /// for SIMD skipping in `SimdLikeMatcher::matches`, plus whether any non-trailing `AnySeq`
+        /// follows (which must delegate to `like_tokens_match` to preserve `O(|haystack| * |tokens|)`).
+        lead_lit: Option<(Vec<u8>, NeedlePlan, bool)>,
         min_len: u64,
     },
 }
@@ -699,7 +727,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                 ..
             } => segments.first().map(|(s, _)| s.as_slice()),
             CompiledLikeMatcherInner::Tokens { lead_lit, .. } => {
-                lead_lit.as_ref().map(|(s, _)| s.as_slice())
+                lead_lit.as_ref().map(|(s, _, _)| s.as_slice())
             }
             CompiledLikeMatcherInner::Segments {
                 anchored_start: true,
@@ -768,12 +796,13 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                 min_len,
             } => SimdLikeMatcherInner::Tokens {
                 tokens,
-                lead_lit: lead_lit.as_ref().map(|(s, plan)| {
+                lead_lit: lead_lit.as_ref().map(|(s, plan, rest_has_inner_anyseq)| {
                     let slice = s.as_slice();
                     (
                         slice,
                         PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(slice, *plan)
                             .scanner(simd),
+                        *rest_has_inner_anyseq,
                     )
                 }),
                 min_len: *min_len,
@@ -793,7 +822,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
 
 fn extract_leading_anyseq_lit<const IGNORE_ASCII_CASE: bool>(
     tokens: &[LikeToken],
-) -> Option<(Vec<u8>, NeedlePlan)> {
+) -> Option<(Vec<u8>, NeedlePlan, bool)> {
     if tokens.first() != Some(&LikeToken::AnySeq) {
         return None;
     }
@@ -808,8 +837,13 @@ fn extract_leading_anyseq_lit<const IGNORE_ASCII_CASE: bool>(
     if lit.is_empty() {
         return None;
     }
+    let rest = &tokens[1 + lit.len()..];
+    let rest_has_inner_anyseq = rest
+        .iter()
+        .take(rest.len().saturating_sub(1))
+        .any(|t| *t == LikeToken::AnySeq);
     let plan = NeedlePlan::new::<IGNORE_ASCII_CASE>(&lit);
-    Some((lit, plan))
+    Some((lit, plan, rest_has_inner_anyseq))
 }
 
 #[cfg(test)]
@@ -1295,5 +1329,19 @@ mod tests {
         assert!(!CompiledLikeMatcher::<false>::compile(b"%___").matches("éa".as_bytes()));
         assert!(CompiledLikeMatcher::<true>::compile(&[b'%', 0xA9, b'a']).matches("éA".as_bytes()));
         assert!(CompiledLikeMatcher::<true>::compile(&[b'a', b'%', 0xA9]).matches("Aé".as_bytes()));
+    }
+
+    #[test]
+    fn leading_literal_with_inner_anyseq_stays_linear_and_exact() {
+        let repeating = vec![b'a'; 65_536];
+        assert!(!CompiledLikeMatcher::<false>::compile(b"%a%_b").matches(&repeating));
+        assert!(!CompiledLikeMatcher::<true>::compile(b"%A%_B").matches(&repeating));
+        assert!(!CompiledLikeMatcher::<false>::compile(b"%a_a%b").matches(&repeating));
+
+        // Verify backtracking correctness when the first `a` fails `_a` but a later `a` matches.
+        assert!(CompiledLikeMatcher::<false>::compile(b"%a_a%b").matches(b"axbyaxab"));
+        assert!(!CompiledLikeMatcher::<false>::compile(b"%a_a%b").matches(b"axbyaxac"));
+        assert!(CompiledLikeMatcher::<false>::compile(b"%tem_7%").matches(b"xxxtem_7yyy"));
+        assert!(!CompiledLikeMatcher::<false>::compile(b"%tem_7%").matches(b"xxxtem_8yyy"));
     }
 }
