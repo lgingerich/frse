@@ -2100,3 +2100,150 @@ fn with_row_range_and_small_page_filters_match_reference() {
         },
     );
 }
+
+#[test]
+fn like_fast_paths_row_lz_prefix_and_between_verdicts_match_reference() {
+    let codec = FrseCodec::default();
+    let mut bm = Vec::new();
+
+    // 1. StartsAndEnds overlap rejection (`ab%ba` must reject `"aba"` and accept `"abba"`),
+    //    pure-`_` CharLen on ASCII vs multi-byte UTF-8, and CI non-ASCII reject on ASCII page.
+    let mut ascii_rows: Vec<Option<Vec<u8>>> = vec![
+        None,
+        Some(b"".to_vec()),
+        Some(b"ab".to_vec()),
+        Some(b"aba".to_vec()),
+        Some(b"abba".to_vec()),
+        Some(b"ABxyzBA".to_vec()),
+        Some(b"abc".to_vec()),
+        Some(b"abcd".to_vec()),
+        Some(b"ab_long_payload_middle_ba".to_vec()),
+    ];
+    for i in 0..200 {
+        ascii_rows.push(Some(
+            format!("ab_row_{i:03}_segment_{:02}_ba", i % 17).into_bytes(),
+        ));
+    }
+    let ascii_block = encode_nullable_rows(&codec, &ascii_rows);
+    let ap = ascii_block.as_page();
+    assert!(ap.is_ascii());
+
+    for ci in [false, true] {
+        filter_with_ci(ap, ci).like(b"ab%ba", &mut bm).unwrap();
+        assert_opt_bitmap("ascii_sae", "ab%ba", &ascii_rows, &bm, |r| {
+            r.len() >= 4
+                && if ci {
+                    r[..2].eq_ignore_ascii_case(b"ab")
+                        && r[r.len() - 2..].eq_ignore_ascii_case(b"ba")
+                } else {
+                    r.starts_with(b"ab") && r.ends_with(b"ba")
+                }
+        });
+        filter_with_ci(ap, ci).like(b"___", &mut bm).unwrap();
+        assert_opt_bitmap("ascii_charlen_exact", "___", &ascii_rows, &bm, |r| {
+            r.len() == 3
+        });
+        filter_with_ci(ap, ci).like(b"____%", &mut bm).unwrap();
+        assert_opt_bitmap("ascii_charlen_min", "____%", &ascii_rows, &bm, |r| {
+            r.len() >= 4
+        });
+        // Non-ASCII needle on all-ASCII page must reject under both exact and CI.
+        let non_ascii = "café".as_bytes();
+        filter_with_ci(ap, ci).eq(non_ascii, &mut bm).unwrap();
+        assert!(bm.iter().all(|&w| w == 0));
+        filter_with_ci(ap, ci)
+            .starts_with(non_ascii, &mut bm)
+            .unwrap();
+        assert!(bm.iter().all(|&w| w == 0));
+        filter_with_ci(ap, ci)
+            .ends_with(non_ascii, &mut bm)
+            .unwrap();
+        assert!(bm.iter().all(|&w| w == 0));
+        filter_with_ci(ap, ci).contains(non_ascii, &mut bm).unwrap();
+        assert!(bm.iter().all(|&w| w == 0));
+    }
+
+    // 2. Multi-byte UTF-8 page: `CharLen` must count UTF-8 chars, NOT byte length.
+    let utf8_rows: Vec<Option<Vec<u8>>> = vec![
+        None,
+        Some("é".as_bytes().to_vec()),    // 1 char, 2 bytes
+        Some("éé".as_bytes().to_vec()),   // 2 chars, 4 bytes
+        Some("🦀".as_bytes().to_vec()),   // 1 char, 4 bytes
+        Some("a🦀b".as_bytes().to_vec()), // 3 chars, 6 bytes
+        Some("abc".as_bytes().to_vec()),  // 3 chars, 3 bytes
+    ];
+    let utf8_block = encode_nullable_rows(&codec, &utf8_rows);
+    let up = utf8_block.as_page();
+    assert!(!up.is_ascii());
+    up.filter().like(b"_", &mut bm).unwrap();
+    assert_opt_bitmap("utf8_charlen_1", "_", &utf8_rows, &bm, |r| {
+        std::str::from_utf8(r).unwrap().chars().count() == 1
+    });
+    up.filter().like(b"___", &mut bm).unwrap();
+    assert_opt_bitmap("utf8_charlen_3", "___", &utf8_rows, &bm, |r| {
+        std::str::from_utf8(r).unwrap().chars().count() == 3
+    });
+    up.filter().like(b"__%", &mut bm).unwrap();
+    assert_opt_bitmap("utf8_charlen_2p", "__%", &utf8_rows, &bm, |r| {
+        std::str::from_utf8(r).unwrap().chars().count() >= 2
+    });
+
+    // 3. Direct + RowLz with rows sharing >64-byte prefixes (exercising both the 64B stack probe
+    //    and the >64B tie-breaker decode path on eq, starts_with, and between).
+    let shared_80 = "x".repeat(72);
+    let lz_rows: Vec<Option<Vec<u8>>> = (0..140usize)
+        .map(|i| {
+            if i == 0 {
+                return None;
+            }
+            let head = match i % 4 {
+                0 => format!("aaa_{shared_80}_variant_{i:04}"),
+                1 => format!("mmm_{shared_80}_variant_{i:04}"),
+                2 => format!("mmm_{shared_80}_variant_{:04}", i + 500),
+                _ => format!("zzz_{shared_80}_variant_{i:04}"),
+            };
+            let body = format!(
+                "{{\"header\":\"{head}\",\"payload\":\"{}\"}}",
+                "repeated_json_block_0123456789abcdef_".repeat(90)
+            );
+            Some(body.into_bytes())
+        })
+        .collect();
+    let lz_block = encode_nullable_rows(&codec, &lz_rows);
+    let lp = lz_block.as_page();
+    assert_eq!(
+        (lp.anchor_mode(), lp.residual_mode()),
+        (AnchorMode::Direct, ResidualMode::RowLz)
+    );
+    let lz_eq = lz_rows[5].as_deref().unwrap();
+    let lz_lo = lz_rows[5].as_deref().unwrap();
+    let lz_hi = lz_rows[42].as_deref().unwrap();
+    lp.filter().eq(lz_eq, &mut bm).unwrap();
+    assert_opt_bitmap("row_lz", "eq", &lz_rows, &bm, |r| r == lz_eq);
+    lp.filter().starts_with(&lz_eq[..84], &mut bm).unwrap();
+    assert_opt_bitmap("row_lz", "sw84", &lz_rows, &bm, |r| {
+        r.starts_with(&lz_eq[..84])
+    });
+    for (b_lo, b_hi) in [
+        (Bound::Included(lz_lo), Bound::Included(lz_hi)),
+        (Bound::Excluded(lz_lo), Bound::Excluded(lz_hi)),
+        (Bound::Included(&lz_lo[..84]), Bound::Excluded(&lz_hi[..84])),
+        (Bound::Unbounded, Bound::Excluded(lz_hi)),
+        (Bound::Included(lz_lo), Bound::Unbounded),
+    ] {
+        lp.filter().between(b_lo, b_hi, &mut bm).unwrap();
+        assert_opt_bitmap("row_lz", "between", &lz_rows, &bm, |r| {
+            let lok = match b_lo {
+                Bound::Unbounded => true,
+                Bound::Included(b) => r >= b,
+                Bound::Excluded(b) => r > b,
+            };
+            let hok = match b_hi {
+                Bound::Unbounded => true,
+                Bound::Included(b) => r <= b,
+                Bound::Excluded(b) => r < b,
+            };
+            lok && hok
+        });
+    }
+}

@@ -22,6 +22,18 @@ pub(crate) enum Verdict {
     Undecided = 2,
 }
 
+/// Five-way first-token verdict for two-sided `BETWEEN` queries on `Direct + Symbol` pages so
+/// boundary rows only compare against the bound(s) left undecided by token 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum BetweenVerdict {
+    Reject = 0,
+    Accept = 1,
+    CheckLower = 2,
+    CheckUpper = 3,
+    CheckBoth = 4,
+}
+
 /// Bytes in one symbol table entry, the longest a phrase can be.
 const PHRASE_BYTES: usize = 16;
 
@@ -527,25 +539,18 @@ impl SymbolTable {
         &self,
         bound: &[u8],
         verdicts: &mut [Verdict],
-        skip_rejected: bool,
         mut on_slot: impl FnMut(&mut Verdict, Ordering, usize),
     ) {
         let bound_head = head_be(bound);
         let bound_len = bound.len();
         let body_count = usize::from(self.body_count);
         for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
-            if skip_rejected && *slot == Verdict::Reject {
-                continue;
-            }
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             let mask = high_bytes_mask(phrase_len.min(bound_len));
             on_slot(slot, (phrase & mask).cmp(&(bound_head & mask)), phrase_len);
         }
         for pi in 0..usize::from(self.prefix_count) {
             let slot = &mut verdicts[body_count + pi];
-            if skip_rejected && *slot == Verdict::Reject {
-                continue;
-            }
             let phrase = self.long_prefix(pi);
             let check_len = phrase.len().min(bound_len);
             on_slot(
@@ -696,7 +701,7 @@ impl SymbolTable {
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
         let bound_len = bound.len();
-        self.for_each_range_order(bound, verdicts, false, |slot, order, phrase_len| {
+        self.for_each_range_order(bound, verdicts, |slot, order, phrase_len| {
             *slot = classify(order, phrase_len, bound_len);
         });
         verdicts
@@ -726,23 +731,128 @@ impl SymbolTable {
         })
     }
 
-    /// Intersect an existing lower-bound [`Verdict`] table in place with an upper bound
-    /// (`<= bound` when `inclusive`, `< bound` otherwise), using big-endian `u128` SWAR compares.
-    pub(crate) fn intersect_upper_verdicts(
+    /// Build a 5-state per-symbol first-token [`BetweenVerdict`] table in one pass over the symbol
+    /// table for two-sided `BETWEEN` (`lower` and `upper` both bounded).
+    #[must_use]
+    pub(crate) fn build_between_verdicts<'v>(
         &self,
-        bound: &[u8],
-        inclusive: bool,
-        verdicts: &mut [Verdict],
-    ) {
-        let bound_len = bound.len();
-        self.for_each_range_order(bound, verdicts, true, |slot, order, phrase_len| {
-            let upper = upper_bound_verdict(order, phrase_len, bound_len, inclusive);
-            *slot = match (*slot, upper) {
-                (_, Verdict::Reject) => Verdict::Reject,
-                (Verdict::Accept, Verdict::Accept) => Verdict::Accept,
-                _ => Verdict::Undecided,
+        (lower, lower_incl): (&[u8], bool),
+        (upper, upper_incl): (&[u8], bool),
+        buffer: &'v mut Vec<BetweenVerdict>,
+    ) -> &'v [BetweenVerdict] {
+        buffer.clear();
+        buffer.resize(self.table_capacity(), BetweenVerdict::Reject);
+        let lo_head = head_be(lower);
+        let hi_head = head_be(upper);
+        let lo_len = lower.len();
+        let hi_len = upper.len();
+        let combine = |lo_v: Verdict, hi_v: Verdict| match (lo_v, hi_v) {
+            (Verdict::Reject, _) | (_, Verdict::Reject) => BetweenVerdict::Reject,
+            (Verdict::Accept, Verdict::Accept) => BetweenVerdict::Accept,
+            (Verdict::Undecided, Verdict::Accept) => BetweenVerdict::CheckLower,
+            (Verdict::Accept, Verdict::Undecided) => BetweenVerdict::CheckUpper,
+            (Verdict::Undecided, Verdict::Undecided) => BetweenVerdict::CheckBoth,
+        };
+        let body_count = usize::from(self.body_count);
+        for (symbol_index, slot) in buffer.iter_mut().enumerate().take(body_count) {
+            let (phrase, phrase_len) = self.phrase_be(symbol_index);
+            let lo_mask = high_bytes_mask(phrase_len.min(lo_len));
+            let lo_v = lower_bound_verdict(
+                (phrase & lo_mask).cmp(&(lo_head & lo_mask)),
+                phrase_len,
+                lo_len,
+                lower_incl,
+            );
+            if lo_v == Verdict::Reject {
+                continue;
+            }
+            let hi_mask = high_bytes_mask(phrase_len.min(hi_len));
+            let hi_v = upper_bound_verdict(
+                (phrase & hi_mask).cmp(&(hi_head & hi_mask)),
+                phrase_len,
+                hi_len,
+                upper_incl,
+            );
+            *slot = combine(lo_v, hi_v);
+        }
+        for pi in 0..usize::from(self.prefix_count) {
+            let phrase = self.long_prefix(pi);
+            let lo_check = phrase.len().min(lo_len);
+            let lo_v = lower_bound_verdict(
+                phrase[..lo_check].cmp(&lower[..lo_check]),
+                phrase.len(),
+                lo_len,
+                lower_incl,
+            );
+            if lo_v == Verdict::Reject {
+                continue;
+            }
+            let hi_check = phrase.len().min(hi_len);
+            let hi_v = upper_bound_verdict(
+                phrase[..hi_check].cmp(&upper[..hi_check]),
+                phrase.len(),
+                hi_len,
+                upper_incl,
+            );
+            buffer[body_count + pi] = combine(lo_v, hi_v);
+        }
+        buffer
+    }
+
+    /// Select the rarest contiguous [`NFA_PATTERN_LEN_MAX`]-byte prefilter window of a long
+    /// `needle` (`needle.len() > NFA_PATTERN_LEN_MAX`) using per-byte frequencies across this
+    /// symbol table, avoiding windows already contained in `cp`.
+    #[must_use]
+    pub(crate) fn select_rarest_nfa_window<'n>(
+        &self,
+        cp: &[u8],
+        needle: &'n [u8],
+        ignore_ascii_case: bool,
+    ) -> &'n [u8] {
+        let win = NFA_PATTERN_LEN_MAX;
+        if needle.len() <= win {
+            return needle;
+        }
+        let mut freq = [0u32; 256];
+        let norm = |b: u8| {
+            usize::from(if ignore_ascii_case {
+                b.to_ascii_lowercase()
+            } else {
+                b
+            })
+        };
+        for idx in 0..usize::from(self.symbol_count()) {
+            for &b in self.any_phrase(idx) {
+                freq[norm(b)] += 1;
+            }
+        }
+        let max_off = needle.len() - win;
+        let offsets = [0, max_off / 4, max_off / 2, (max_off * 3) / 4, max_off];
+        let mut best_off = 0usize;
+        let mut best_key = (true, u32::MAX, u32::MAX);
+        for off in offsets {
+            let cand = &needle[off..off + win];
+            let in_cp = !cp.is_empty() && {
+                if ignore_ascii_case {
+                    cp.windows(win).any(|w| w.eq_ignore_ascii_case(cand))
+                } else {
+                    cp.windows(win).any(|w| w == cand)
+                }
             };
-        });
+            let mut min_f = u32::MAX;
+            let mut sum_f = 0u32;
+            for &b in cand {
+                let f = freq[norm(b)];
+                min_f = min_f.min(f);
+                sum_f = sum_f.saturating_add(f);
+            }
+            let key = (in_cp, min_f, sum_f);
+            if key < best_key {
+                best_key = key;
+                best_off = off;
+            }
+        }
+        &needle[best_off..best_off + win]
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.

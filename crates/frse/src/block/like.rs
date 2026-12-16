@@ -3,7 +3,11 @@
 
 use std::cmp::Reverse;
 
-use crate::util::bytes::{NeedlePlan, PreparedSubstring};
+use fearless_simd::Simd;
+#[cfg(test)]
+use fearless_simd::{Level, dispatch};
+
+use crate::util::bytes::{NeedlePlan, PreparedSubstring, SimdSubstringScanner};
 use crate::util::{narrow, u64_to_usize};
 
 /// Necessary literal condition extracted from a complex SQL `LIKE` pattern.
@@ -37,6 +41,11 @@ pub(in crate::block) enum LikePattern {
     EndsWith(Vec<u8>),
     /// `%literal%`.
     Contains(Vec<u8>),
+    /// `prefix%suffix` (no `_`, single `%` separating two non-empty literals; zero-decode).
+    StartsAndEnds(Vec<u8>, Vec<u8>),
+    /// Pure `_` / `%` wildcard length predicate (`exact = true` when no `%` is present). On
+    /// all-ASCII pages every UTF-8 character is 1 byte so this evaluates purely on `ROW_LENS`.
+    CharLen { min: u64, exact: bool },
     /// Multi-wildcard or `_` pattern with zero or more ordered necessary literal pre-filters.
     Complex(Vec<LikePreFilter>),
 }
@@ -47,7 +56,8 @@ impl LikePattern {
     pub(in crate::block) fn parse(pattern: &[u8]) -> Self {
         let mut current = Vec::new();
         let mut segments: Vec<Vec<u8>> = Vec::new();
-        let mut has_underscore = false;
+        let mut underscore_count = 0usize;
+        let mut saw_percent = false;
         let mut saw_wildcard = false;
         let mut leading_wildcard = false;
         let mut trailing_wildcard = false;
@@ -56,7 +66,11 @@ impl LikePattern {
         while let Some(byte) = bytes.next() {
             match byte {
                 b'%' | b'_' => {
-                    has_underscore |= byte == b'_';
+                    if byte == b'_' {
+                        underscore_count += 1;
+                    } else {
+                        saw_percent = true;
+                    }
                     if !saw_wildcard && current.is_empty() {
                         leading_wildcard = true;
                     }
@@ -80,22 +94,19 @@ impl LikePattern {
             segments.push(current);
         }
 
-        if !has_underscore {
-            if !saw_wildcard {
-                return Self::Equals(segments.into_iter().next().unwrap_or_default());
-            }
-            if segments.is_empty() {
-                return Self::Any;
-            }
-            if segments.len() == 1 {
-                let lit = segments.into_iter().next().unwrap_or_default();
-                return match (leading_wildcard, trailing_wildcard) {
-                    (false, true) => Self::StartsWith(lit),
-                    (true, false) => Self::EndsWith(lit),
-                    (true, true) => Self::Contains(lit),
-                    (false, false) => Self::Equals(lit),
-                };
-            }
+        if underscore_count == 0 {
+            return classify_percent_only(
+                segments,
+                saw_wildcard,
+                leading_wildcard,
+                trailing_wildcard,
+            );
+        }
+        if segments.is_empty() {
+            return Self::CharLen {
+                min: narrow(underscore_count),
+                exact: !saw_percent,
+            };
         }
 
         Self::Complex(build_prefilters(
@@ -118,10 +129,13 @@ impl LikePattern {
             return false;
         }
         match self {
-            Self::Any => true,
+            Self::Any | Self::CharLen { .. } => true,
             Self::Equals(lit) => might_contain(lit),
             Self::StartsWith(lit) => might_contain_prefix(lit),
             Self::EndsWith(lit) | Self::Contains(lit) => might_contain_substring(lit),
+            Self::StartsAndEnds(pre, suf) => {
+                might_contain_prefix(pre) && might_contain_substring(suf)
+            }
             Self::Complex(prefilters) => prefilters.iter().all(|pf| match pf {
                 LikePreFilter::StartsWith(lit) => might_contain_prefix(lit),
                 LikePreFilter::EndsWith(lit) | LikePreFilter::Contains(lit) => {
@@ -129,6 +143,39 @@ impl LikePattern {
                 }
             }),
         }
+    }
+}
+
+/// Classify an underscore-free SQL `LIKE` pattern into direct fast paths or `Complex`.
+fn classify_percent_only(
+    segments: Vec<Vec<u8>>,
+    saw_wildcard: bool,
+    leading_wildcard: bool,
+    trailing_wildcard: bool,
+) -> LikePattern {
+    if !saw_wildcard {
+        return LikePattern::Equals(segments.into_iter().next().unwrap_or_default());
+    }
+    let mut it = segments.into_iter();
+    match it.len() {
+        0 => LikePattern::Any,
+        1 => {
+            let lit = it.next().expect("len == 1");
+            match (leading_wildcard, trailing_wildcard) {
+                (false, true) => LikePattern::StartsWith(lit),
+                (true, false) => LikePattern::EndsWith(lit),
+                (true, true) => LikePattern::Contains(lit),
+                (false, false) => LikePattern::Equals(lit),
+            }
+        }
+        2 if !leading_wildcard && !trailing_wildcard => {
+            LikePattern::StartsAndEnds(it.next().expect("len == 2"), it.next().expect("len == 2"))
+        }
+        _ => LikePattern::Complex(build_prefilters(
+            it.collect(),
+            leading_wildcard,
+            trailing_wildcard,
+        )),
     }
 }
 
@@ -290,58 +337,6 @@ impl LiteralSegments {
     }
 }
 
-/// Match `haystack` against `%`-separated literal segments in `O(|haystack| + |pattern|)` time
-/// using precomputed linear-time [`NeedlePlan`] / [`PreparedSubstring`] matchers.
-fn match_literal_segments<const IGNORE_ASCII_CASE: bool>(
-    haystack: &[u8],
-    anchored_start: bool,
-    anchored_end: bool,
-    segments: &[(Vec<u8>, NeedlePlan)],
-) -> bool {
-    let slice_eq = |left: &[u8], right: &[u8]| {
-        if IGNORE_ASCII_CASE {
-            left.eq_ignore_ascii_case(right)
-        } else {
-            left == right
-        }
-    };
-    if segments.is_empty() {
-        return !(anchored_start && anchored_end) || haystack.is_empty();
-    }
-    let mut start = 0usize;
-    let mut end = haystack.len();
-    let mut first_idx = 0usize;
-    let mut last_idx = segments.len();
-
-    if anchored_start {
-        let lit = segments[0].0.as_slice();
-        if haystack.len() < lit.len() || !slice_eq(&haystack[..lit.len()], lit) {
-            return false;
-        }
-        start = lit.len();
-        first_idx = 1;
-    }
-    if anchored_end && last_idx > first_idx {
-        let lit = segments[last_idx - 1].0.as_slice();
-        if end - start < lit.len() || !slice_eq(&haystack[end - lit.len()..end], lit) {
-            return false;
-        }
-        end -= lit.len();
-        last_idx -= 1;
-    } else if anchored_end && first_idx == last_idx {
-        return start == end;
-    }
-
-    for (seg, plan) in &segments[first_idx..last_idx] {
-        let matcher = PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(seg.as_slice(), *plan);
-        let Some(rel) = matcher.find(&haystack[start..end]) else {
-            return false;
-        };
-        start += rel + seg.len();
-    }
-    true
-}
-
 /// Exact non-backtracking two-pointer SQL `LIKE` matcher (`O(|haystack| * |tokens|)` worst-case
 /// time, `O(1)` stack space, never exponential on `%a%a%a...%b`). Used when the pattern contains
 /// `_` wildcards; underscore-free patterns use the linear-time [`LiteralSegments`] matcher.
@@ -411,18 +406,94 @@ pub(in crate::block) struct CompiledLikeMatcher<const IGNORE_ASCII_CASE: bool>(
     CompiledLikeMatcherInner,
 );
 
+/// Pre-splatted SIMD matcher for [`CompiledLikeMatcher`], hoisted once outside a page row loop
+/// so neither `Level::new()` dispatch nor needle register splatting happens per row.
+pub(in crate::block) struct SimdLikeMatcher<'a, S: Simd, const IGNORE_ASCII_CASE: bool>(
+    SimdLikeMatcherInner<'a, S, IGNORE_ASCII_CASE>,
+);
+
+enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
+    Segments {
+        prefix: Option<&'a [u8]>,
+        suffix: Option<&'a [u8]>,
+        /// True when the pattern is anchored at the end with no unconsumed suffix/middle segments
+        /// (e.g. `""` or exact literal `abc`), requiring `start == end` after `prefix`.
+        require_end: bool,
+        middle: Vec<(&'a [u8], SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE>)>,
+        min_len: u64,
+    },
+    Tokens {
+        tokens: &'a [LikeToken],
+        min_len: u64,
+    },
+}
+
+impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
+    #[inline]
+    #[must_use]
+    pub(in crate::block) fn matches(&self, haystack: &[u8]) -> bool {
+        let slice_eq = |left: &[u8], right: &[u8]| {
+            if IGNORE_ASCII_CASE {
+                left.eq_ignore_ascii_case(right)
+            } else {
+                left == right
+            }
+        };
+        match &self.0 {
+            SimdLikeMatcherInner::Segments {
+                prefix,
+                suffix,
+                require_end,
+                middle,
+                min_len,
+            } => {
+                if haystack.len() < u64_to_usize(*min_len) {
+                    return false;
+                }
+                let mut start = 0usize;
+                let mut end = haystack.len();
+                if let Some(lit) = prefix {
+                    if end < lit.len() || !slice_eq(&haystack[..lit.len()], lit) {
+                        return false;
+                    }
+                    start = lit.len();
+                }
+                if let Some(lit) = suffix {
+                    if end - start < lit.len() || !slice_eq(&haystack[end - lit.len()..end], lit) {
+                        return false;
+                    }
+                    end -= lit.len();
+                } else if *require_end {
+                    return start == end;
+                }
+                for (seg, scanner) in middle {
+                    let Some(rel) = scanner.find(&haystack[start..end]) else {
+                        return false;
+                    };
+                    start += rel + seg.len();
+                }
+                true
+            }
+            SimdLikeMatcherInner::Tokens { tokens, min_len } => {
+                haystack.len() >= u64_to_usize(*min_len)
+                    && like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
+            }
+        }
+    }
+}
+
 enum CompiledLikeMatcherInner {
     /// Underscore-free `%`-separated literal segments (`O(|haystack| + |pattern|)`).
     Segments {
         anchored_start: bool,
         anchored_end: bool,
         segments: Vec<(Vec<u8>, NeedlePlan)>,
-        min_len: usize,
+        min_len: u64,
     },
     /// General token matcher supporting `_` UTF-8 character wildcards.
     Tokens {
         tokens: Vec<LikeToken>,
-        min_len: usize,
+        min_len: u64,
     },
 }
 
@@ -443,47 +514,95 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                 anchored_start: lit.anchored_start,
                 anchored_end: lit.anchored_end,
                 segments,
-                min_len: u64_to_usize(lit.min_len),
+                min_len: lit.min_len,
             })
         } else {
             let (tokens, min_len) = tokenize_like(pattern);
-            Self(CompiledLikeMatcherInner::Tokens { tokens, min_len })
+            Self(CompiledLikeMatcherInner::Tokens {
+                tokens,
+                min_len: narrow(min_len),
+            })
         }
     }
 
     /// Minimum decoded byte length required for any row to match this pattern.
     #[inline]
     #[must_use]
-    pub(in crate::block) const fn min_len(&self) -> usize {
+    pub(in crate::block) fn min_len(&self) -> usize {
         match &self.0 {
             CompiledLikeMatcherInner::Segments { min_len, .. }
-            | CompiledLikeMatcherInner::Tokens { min_len, .. } => *min_len,
+            | CompiledLikeMatcherInner::Tokens { min_len, .. } => u64_to_usize(*min_len),
         }
     }
 
-    /// Test whether `haystack` matches the compiled SQL `LIKE` / `ILIKE` pattern.
+    /// Bind all middle-segment substring scanners to a hoisted SIMD token `simd`.
     #[inline]
     #[must_use]
-    pub(in crate::block) fn matches(&self, haystack: &[u8]) -> bool {
-        if haystack.len() < self.min_len() {
-            return false;
-        }
-        match &self.0 {
+    pub(in crate::block) fn scanner<S: Simd>(
+        &self,
+        simd: S,
+    ) -> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
+        let inner = match &self.0 {
             CompiledLikeMatcherInner::Segments {
                 anchored_start,
                 anchored_end,
                 segments,
-                ..
-            } => match_literal_segments::<IGNORE_ASCII_CASE>(
-                haystack,
-                *anchored_start,
-                *anchored_end,
-                segments,
-            ),
-            CompiledLikeMatcherInner::Tokens { tokens, .. } => {
-                like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
+                min_len,
+            } => {
+                if segments.is_empty() {
+                    SimdLikeMatcherInner::Segments {
+                        prefix: None,
+                        suffix: None,
+                        require_end: *anchored_start && *anchored_end,
+                        middle: Vec::new(),
+                        min_len: *min_len,
+                    }
+                } else {
+                    let mut first = 0usize;
+                    let mut last = segments.len();
+                    let prefix = anchored_start.then(|| {
+                        first = 1;
+                        segments[0].0.as_slice()
+                    });
+                    let suffix = (*anchored_end && last > first).then(|| {
+                        last -= 1;
+                        segments[last].0.as_slice()
+                    });
+                    let require_end = *anchored_end && suffix.is_none() && first == last;
+                    let middle = segments[first..last]
+                        .iter()
+                        .map(|(seg, plan)| {
+                            let s = seg.as_slice();
+                            (
+                                s,
+                                PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(s, *plan)
+                                    .scanner(simd),
+                            )
+                        })
+                        .collect();
+                    SimdLikeMatcherInner::Segments {
+                        prefix,
+                        suffix,
+                        require_end,
+                        middle,
+                        min_len: *min_len,
+                    }
+                }
             }
-        }
+            CompiledLikeMatcherInner::Tokens { tokens, min_len } => SimdLikeMatcherInner::Tokens {
+                tokens,
+                min_len: *min_len,
+            },
+        };
+        SimdLikeMatcher(inner)
+    }
+
+    /// Test whether `haystack` matches the compiled SQL `LIKE` / `ILIKE` pattern.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(in crate::block) fn matches(&self, haystack: &[u8]) -> bool {
+        dispatch!(Level::new(), simd => self.scanner(simd).matches(haystack))
     }
 }
 
@@ -539,27 +658,40 @@ mod tests {
 
     #[test]
     fn pattern_parse_direct_multi_segment_and_escapes() {
-        assert_eq!(LikePattern::parse(b""), LikePattern::Equals(vec![]));
-        assert_eq!(LikePattern::parse(b"%"), LikePattern::Any);
-        assert_eq!(LikePattern::parse(b"%%%"), LikePattern::Any);
-        assert_eq!(LikePattern::parse(b"_"), LikePattern::Complex(vec![]));
-        assert_eq!(LikePattern::parse(b"%_%"), LikePattern::Complex(vec![]));
-        assert_eq!(
-            LikePattern::parse(b"abc"),
-            LikePattern::Equals(b"abc".to_vec())
-        );
-        assert_eq!(
-            LikePattern::parse(b"abc%"),
-            LikePattern::StartsWith(b"abc".to_vec())
-        );
-        assert_eq!(
-            LikePattern::parse(b"%abc"),
-            LikePattern::EndsWith(b"abc".to_vec())
-        );
-        assert_eq!(
-            LikePattern::parse(b"%abc%"),
-            LikePattern::Contains(b"abc".to_vec())
-        );
+        for (pat, expected) in [
+            (b"".as_slice(), LikePattern::Equals(vec![])),
+            (b"%", LikePattern::Any),
+            (b"%%%", LikePattern::Any),
+            (
+                b"_",
+                LikePattern::CharLen {
+                    min: 1,
+                    exact: true,
+                },
+            ),
+            (
+                b"%_%",
+                LikePattern::CharLen {
+                    min: 1,
+                    exact: false,
+                },
+            ),
+            (b"abc", LikePattern::Equals(b"abc".to_vec())),
+            (b"abc%", LikePattern::StartsWith(b"abc".to_vec())),
+            (b"%abc", LikePattern::EndsWith(b"abc".to_vec())),
+            (b"%abc%", LikePattern::Contains(b"abc".to_vec())),
+            (
+                b"foo%foo",
+                LikePattern::StartsAndEnds(b"foo".to_vec(), b"foo".to_vec()),
+            ),
+            (
+                br"%100\%\_done\%",
+                LikePattern::EndsWith(b"100%_done%".to_vec()),
+            ),
+            (br"trail\", LikePattern::Equals(br"trail\".to_vec())),
+        ] {
+            assert_eq!(LikePattern::parse(pat), expected);
+        }
         assert_eq!(
             LikePattern::parse(b"%special%requests%"),
             LikePattern::Complex(vec![
@@ -583,21 +715,6 @@ mod tests {
         assert_eq!(
             LikePattern::parse(b"foo%foo%"),
             LikePattern::Complex(vec![LikePreFilter::StartsWith(b"foo".to_vec())])
-        );
-        assert_eq!(
-            LikePattern::parse(b"foo%foo"),
-            LikePattern::Complex(vec![
-                LikePreFilter::StartsWith(b"foo".to_vec()),
-                LikePreFilter::EndsWith(b"foo".to_vec()),
-            ])
-        );
-        assert_eq!(
-            LikePattern::parse(br"%100\%\_done\%"),
-            LikePattern::EndsWith(b"100%_done%".to_vec())
-        );
-        assert_eq!(
-            LikePattern::parse(br"trail\"),
-            LikePattern::Equals(br"trail\".to_vec())
         );
         assert_eq!(
             LikePattern::parse(br"%a\\b%c%"),
