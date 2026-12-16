@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use super::anchor::for_each_delta16_group_row_stripped;
+use super::wire_cost::{self, scale_bytes};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::page::codec::DELTA16_GROUP_SIZE;
-use crate::page::encode::wire_cost;
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -264,6 +264,154 @@ impl AnchorSample<'_> {
         let lens: Vec<u32> = self.unique_rows.iter().map(|r| narrow(r.len())).collect();
         wire_cost::estimate_indexed_packed_u32_slice_scaled(&lens, est_distinct)
     }
+
+    /// Extrapolate full-block distinct value count and unique byte volume from chunk incidence
+    /// counts using Chao2 + Shen-Chao-Lin (2004) species accumulation.
+    ///
+    /// Exact (`observed_unique`, `unique_bytes`) whenever the whole block was sampled
+    /// (`sampled_slots == row_count`), immune to local sorted-run clustering (tracks cross-chunk
+    /// incidence rather than raw row multiplicity), and naturally scales linearly when zero
+    /// cross-chunk repeats exist (`doubleton_count == 0`).
+    pub(super) fn extrapolate_whole_dictionary_cardinality(&self) -> (usize, usize) {
+        let row_count = self.row_count();
+        let valid_count = self.valid_count();
+        let observed_unique = self.unique_rows.len();
+        if self.sampled_slots as usize >= row_count
+            || self.singleton_count == 0
+            || self.chunk_count >= self.population_chunks
+        {
+            return (observed_unique, self.unique_bytes as usize);
+        }
+
+        let distinct_max = valid_count.max(observed_unique);
+        let sampled_chunks = self.chunk_count as f64;
+        let total_chunks = self.population_chunks as f64;
+        let remaining_chunks = (total_chunks - sampled_chunks).max(0.0);
+        let singletons = self.singleton_count as f64;
+        let doubletons = self.doubleton_count as f64;
+
+        let new_estimate = if self.doubleton_count == 0 {
+            // Zero cross-chunk repeats (e.g. sorted or all-unique column): linear growth per chunk.
+            (singletons / sampled_chunks) * remaining_chunks
+        } else {
+            // Do not clamp `unseen_upper_bound` to `distinct_max - observed_unique` before
+            // computing `discovery_prob`: doing so forces `(1 - p)^remaining_chunks -> 1/e` on
+            // high-cardinality blocks and artificially caps the estimate near `63.2% * N`. The
+            // final sum is clamped to `distinct_max` below.
+            let unseen_upper_bound = ((sampled_chunks - 1.0) / sampled_chunks)
+                * (singletons * (singletons - 1.0))
+                / (2.0 * (doubletons + 1.0));
+            if unseen_upper_bound <= 0.0 {
+                0.0
+            } else {
+                let discovery_prob =
+                    (singletons / (sampled_chunks * unseen_upper_bound)).clamp(0.0, 1.0);
+                unseen_upper_bound * (1.0 - (1.0 - discovery_prob).powf(remaining_chunks))
+            }
+        };
+
+        let distinct_estimate = f64_to_usize(
+            ((observed_unique as f64) + new_estimate)
+                .round()
+                .clamp(observed_unique as f64, distinct_max as f64),
+        );
+        let clamped_new = (distinct_estimate - observed_unique) as f64;
+        let singleton_len_average = (self.singleton_bytes as f64) / singletons;
+        let raw_est_ub = self.unique_bytes as usize
+            + f64_to_usize((clamped_new * singleton_len_average).round());
+        let unique_bytes_estimate = if let Some(exact_raw) = self.exact_total_raw_bytes {
+            if self.sampled_bytes > 0 && self.sampled_valid_count > 0 {
+                let sample_proj_raw = (self.sampled_bytes as f64) * (valid_count as f64)
+                    / (self.sampled_valid_count as f64);
+                let ret = (raw_est_ub as f64 / sample_proj_raw).clamp(0.0, 1.0);
+                f64_to_usize(
+                    ((exact_raw as f64) * ret)
+                        .round()
+                        .clamp(self.unique_bytes as f64, exact_raw as f64),
+                )
+            } else {
+                raw_est_ub.min(exact_raw as usize)
+            }
+        } else {
+            raw_est_ub
+        };
+        (distinct_estimate, unique_bytes_estimate)
+    }
+}
+
+impl<'a> AnchorSample<'a> {
+    /// Unified `Inspect` pass: collects full-block exact samples for small blocks
+    /// (`N <= 512 && raw <= 128 KiB`), byte-capped tiled samples for small long-row blocks, or
+    /// smooth `sqrt(N)` jittered 64-row stratified chunks (with bitmap-guided sparse-NULL
+    /// discovery when `valid_count * 2 < N`).
+    pub(super) fn collect<R: RowSource<'a>>(rows: &R) -> Self {
+        let SampledChunks {
+            slots: sample_slots,
+            radix_rows,
+            population_chunks,
+            exact_total_raw_bytes,
+        } = collect_aligned_chunks(rows);
+
+        let sampled_valid_count = radix_rows.len();
+        let slot_lens: Vec<u32> = sample_slots
+            .iter()
+            .map(|&(valid, row)| if valid { narrow(row.len()) } else { 0 })
+            .collect();
+        let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
+        let (tally, incidence) =
+            tally_sample_chunks(&sample_slots, sampled_valid_count, chunk_count);
+
+        let valid_count = rows.len() - rows.null_count();
+        let radix = build_radix_sample(rows, radix_rows, &tally.telemetry, valid_count);
+        let sample_const_prefix = tally.const_prefix.unwrap_or(&[]);
+        let standard_cp_len = resolve_standard_cp_len(
+            sample_const_prefix,
+            tally.nonempty_count,
+            sampled_valid_count,
+            valid_count,
+        );
+        let active_groups = (population_chunks as usize).min(rows.len().div_ceil(CHUNK_ROWS));
+        let post = compute_post_prefix_stats(
+            &sample_slots,
+            standard_cp_len,
+            rows.len(),
+            valid_count < rows.len(),
+            active_groups,
+        );
+
+        Self {
+            radix,
+            sampled_slots: narrow(sample_slots.len()),
+            sample_slots,
+            block_row_count: narrow(rows.len()),
+            block_valid_count: narrow(valid_count),
+            exact_total_raw_bytes,
+            sampled_valid_count: narrow(sampled_valid_count),
+            slot_lens,
+            sampled_bytes: tally.sampled_bytes,
+            chunk_count: narrow(chunk_count),
+            population_chunks,
+            constant_chunks: tally.constant_chunks,
+            chunk_exception_rates: tally.chunk_exception_rates,
+            unique_rows: tally.unique_rows,
+            unique_bytes: tally.unique_bytes,
+            singleton_count: incidence.singleton_count,
+            doubleton_count: incidence.doubleton_count,
+            singleton_bytes: incidence.singleton_bytes,
+            sample_const_prefix,
+            standard_cp_len: narrow(standard_cp_len),
+            sampled_nonempty_count: tally.nonempty_count,
+            body_entropy_bits: post.body_entropy_bits,
+            body_distinct_bytes: post.body_distinct_bytes,
+            sampled_body_bytes: post.sampled_body_bytes,
+            sampled_nonempty_body_rows: post.sampled_nonempty_body_rows,
+            delta16_saved_bytes: post.delta16_saved_bytes,
+            delta16_body_bytes: post.delta16_body_bytes,
+            delta16_zero_suffix_rows: post.delta16_zero_suffix_rows,
+            delta16_split_rows: post.delta16_split_rows,
+            delta16_plen_wire_scaled: post.delta16_plen_wire_scaled,
+        }
+    }
 }
 
 #[inline]
@@ -401,78 +549,6 @@ fn resolve_standard_cp_len(
         cp
     } else {
         0
-    }
-}
-
-/// Unified `Inspect` pass: collects full-block exact samples for small blocks
-/// (`N <= 512 && raw <= 128 KiB`), byte-capped tiled samples for small long-row blocks, or smooth
-/// `sqrt(N)` jittered 64-row stratified chunks (with bitmap-guided sparse-NULL discovery when
-/// `valid_count * 2 < N`).
-pub(super) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSample<'a> {
-    let SampledChunks {
-        slots: sample_slots,
-        radix_rows,
-        population_chunks,
-        exact_total_raw_bytes,
-    } = collect_aligned_chunks(rows);
-
-    let sampled_valid_count = radix_rows.len();
-    let slot_lens: Vec<u32> = sample_slots
-        .iter()
-        .map(|&(valid, row)| if valid { narrow(row.len()) } else { 0 })
-        .collect();
-    let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
-    let (tally, incidence) = tally_sample_chunks(&sample_slots, sampled_valid_count, chunk_count);
-
-    let valid_count = rows.len() - rows.null_count();
-    let radix = build_radix_sample(rows, radix_rows, &tally.telemetry, valid_count);
-    let sample_const_prefix = tally.const_prefix.unwrap_or(&[]);
-    let standard_cp_len = resolve_standard_cp_len(
-        sample_const_prefix,
-        tally.nonempty_count,
-        sampled_valid_count,
-        valid_count,
-    );
-    let active_groups = (population_chunks as usize).min(rows.len().div_ceil(CHUNK_ROWS));
-    let post = compute_post_prefix_stats(
-        &sample_slots,
-        standard_cp_len,
-        rows.len(),
-        valid_count < rows.len(),
-        active_groups,
-    );
-
-    AnchorSample {
-        radix,
-        sampled_slots: narrow(sample_slots.len()),
-        sample_slots,
-        block_row_count: narrow(rows.len()),
-        block_valid_count: narrow(valid_count),
-        exact_total_raw_bytes,
-        sampled_valid_count: narrow(sampled_valid_count),
-        slot_lens,
-        sampled_bytes: tally.sampled_bytes,
-        chunk_count: narrow(chunk_count),
-        population_chunks,
-        constant_chunks: tally.constant_chunks,
-        chunk_exception_rates: tally.chunk_exception_rates,
-        unique_rows: tally.unique_rows,
-        unique_bytes: tally.unique_bytes,
-        singleton_count: incidence.singleton_count,
-        doubleton_count: incidence.doubleton_count,
-        singleton_bytes: incidence.singleton_bytes,
-        sample_const_prefix,
-        standard_cp_len: narrow(standard_cp_len),
-        sampled_nonempty_count: tally.nonempty_count,
-        body_entropy_bits: post.body_entropy_bits,
-        body_distinct_bytes: post.body_distinct_bytes,
-        sampled_body_bytes: post.sampled_body_bytes,
-        sampled_nonempty_body_rows: post.sampled_nonempty_body_rows,
-        delta16_saved_bytes: post.delta16_saved_bytes,
-        delta16_body_bytes: post.delta16_body_bytes,
-        delta16_zero_suffix_rows: post.delta16_zero_suffix_rows,
-        delta16_split_rows: post.delta16_split_rows,
-        delta16_plen_wire_scaled: post.delta16_plen_wire_scaled,
     }
 }
 
@@ -855,7 +931,7 @@ impl Hash for SampleRowKey<'_> {
     }
 }
 
-/// Running statistics [`collect_anchor_sample`] accumulates chunk by chunk.
+/// Running statistics [`AnchorSample::collect`] accumulates chunk by chunk.
 ///
 /// Byte totals fit `u32`: they sum distinct rows of one block, which holds at most
 /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX) bytes.
@@ -975,87 +1051,6 @@ impl<'a> AnchorSampleTally<'a> {
     }
 }
 
-/// Extrapolate full-block distinct value count and unique byte volume from chunk incidence counts
-/// using Chao2 + Shen-Chao-Lin (2004) species accumulation.
-///
-/// Exact (`observed_unique`, `unique_bytes`) whenever the whole block was sampled
-/// (`sampled_slots == row_count`), immune to local sorted-run clustering (tracks cross-chunk
-/// incidence rather than raw row multiplicity), and naturally scales linearly when zero
-/// cross-chunk repeats exist (`doubleton_count == 0`).
-pub(super) fn extrapolate_whole_dictionary_cardinality(
-    sample: &AnchorSample<'_>,
-) -> (usize, usize) {
-    let row_count = sample.row_count();
-    let valid_count = sample.valid_count();
-    let observed_unique = sample.unique_rows.len();
-    if sample.sampled_slots as usize >= row_count
-        || sample.singleton_count == 0
-        || sample.chunk_count >= sample.population_chunks
-    {
-        return (observed_unique, sample.unique_bytes as usize);
-    }
-
-    let distinct_max = valid_count.max(observed_unique);
-    let sampled_chunks = sample.chunk_count as f64;
-    let total_chunks = sample.population_chunks as f64;
-    let remaining_chunks = (total_chunks - sampled_chunks).max(0.0);
-    let singletons = sample.singleton_count as f64;
-    let doubletons = sample.doubleton_count as f64;
-
-    let new_estimate = if sample.doubleton_count == 0 {
-        // Zero cross-chunk repeats (e.g. sorted or all-unique column): linear growth per chunk.
-        (singletons / sampled_chunks) * remaining_chunks
-    } else {
-        // Do not clamp `unseen_upper_bound` to `distinct_max - observed_unique` before computing
-        // `discovery_prob`: doing so forces `(1 - p)^remaining_chunks -> 1/e` on high-cardinality
-        // blocks and artificially caps the estimate near `63.2% * N`. The final sum is clamped to
-        // `distinct_max` below.
-        let unseen_upper_bound = ((sampled_chunks - 1.0) / sampled_chunks)
-            * (singletons * (singletons - 1.0))
-            / (2.0 * (doubletons + 1.0));
-        if unseen_upper_bound <= 0.0 {
-            0.0
-        } else {
-            let discovery_prob =
-                (singletons / (sampled_chunks * unseen_upper_bound)).clamp(0.0, 1.0);
-            unseen_upper_bound * (1.0 - (1.0 - discovery_prob).powf(remaining_chunks))
-        }
-    };
-
-    let distinct_estimate = f64_to_usize(
-        ((observed_unique as f64) + new_estimate)
-            .round()
-            .clamp(observed_unique as f64, distinct_max as f64),
-    );
-    let clamped_new = (distinct_estimate - observed_unique) as f64;
-    let singleton_len_average = (sample.singleton_bytes as f64) / singletons;
-    let raw_est_ub =
-        sample.unique_bytes as usize + f64_to_usize((clamped_new * singleton_len_average).round());
-    let unique_bytes_estimate = if let Some(exact_raw) = sample.exact_total_raw_bytes {
-        if sample.sampled_bytes > 0 && sample.sampled_valid_count > 0 {
-            let sample_proj_raw = (sample.sampled_bytes as f64) * (valid_count as f64)
-                / (sample.sampled_valid_count as f64);
-            let ret = (raw_est_ub as f64 / sample_proj_raw).clamp(0.0, 1.0);
-            f64_to_usize(
-                ((exact_raw as f64) * ret)
-                    .round()
-                    .clamp(sample.unique_bytes as f64, exact_raw as f64),
-            )
-        } else {
-            raw_est_ub.min(exact_raw as usize)
-        }
-    } else {
-        raw_est_ub
-    };
-    (distinct_estimate, unique_bytes_estimate)
-}
-
-/// Extrapolate a sampled byte count to the full block: `bytes * scale`, rounded to the nearest
-/// byte.
-pub(super) fn scale_bytes(bytes: usize, scale: f64) -> usize {
-    f64_to_usize(((bytes as f64) * scale).round())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,7 +1068,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<&[u8]> = storage.iter().map(<[u8; 8]>::as_slice).collect();
-        let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+        let sample = AnchorSample::collect(&SliceRows::new(&refs, None).expect("rows"));
         assert_eq!(
             sample.chunk_count as usize,
             smooth_chunk_count(row_count, row_count, row_count * 8)
@@ -1082,7 +1077,7 @@ mod tests {
             sample.doubleton_count > 0,
             "64-row stratified sample of 250k pool should observe at least one cross-chunk doubleton"
         );
-        let (distinct_est, _) = extrapolate_whole_dictionary_cardinality(&sample);
+        let (distinct_est, _) = sample.extrapolate_whole_dictionary_cardinality();
         assert!(
             distinct_est * 100 > row_count * 65,
             "expected >65% distinct estimate (above old 63.2% pre-clamp cap) for ~88% distinct column, got {distinct_est}/{row_count}"
@@ -1108,7 +1103,7 @@ mod tests {
             validity[i / 8] |= 1u8 << (i % 8);
         }
         let src = SliceRows::new(&refs, Some(&validity)).expect("rows");
-        let sample = collect_anchor_sample(&src);
+        let sample = AnchorSample::collect(&src);
 
         assert!(
             sample.sampled_valid_count >= 128,
@@ -1141,7 +1136,7 @@ mod tests {
             })
             .collect();
         let src = SliceRows::new(&refs, None).expect("rows");
-        let sample = collect_anchor_sample(&src);
+        let sample = AnchorSample::collect(&src);
         assert_eq!(sample.sampled_slots as usize, 10);
         assert_eq!(sample.unique_rows.len(), 2);
         assert_eq!(sample.estimated_total_raw_bytes(), 10 * blob_len);
@@ -1155,8 +1150,8 @@ mod tests {
             .collect();
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let src = SliceRows::new(&refs, None).expect("rows");
-        let sample = collect_anchor_sample(&src);
-        let (distinct_est, unique_bytes_est) = extrapolate_whole_dictionary_cardinality(&sample);
+        let sample = AnchorSample::collect(&src);
+        let (distinct_est, unique_bytes_est) = sample.extrapolate_whole_dictionary_cardinality();
         assert!(distinct_est <= sample.valid_count());
         assert!(
             unique_bytes_est <= sample.estimated_total_raw_bytes(),

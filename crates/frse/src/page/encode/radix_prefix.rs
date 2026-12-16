@@ -17,15 +17,14 @@ use std::collections::HashMap;
 
 use super::inspect::{AnchorSample, CHUNK_ROWS, record_chunk_majority};
 use super::residual::{
-    DeferredRadix, EmittedResidual, FastResidual, RadixBudget, emit_or_defer_radix_into,
-    try_emit_deferred_radix_into,
+    DeferredRadix, EmittedResidual, FastResidual, RadixBudget, RadixCountEstimate, RadixCountScale,
+    emit_or_defer_radix_into, estimate_best_radix_count, try_emit_deferred_radix_into,
 };
-use super::select::{RadixCountEstimate, RadixCountScale, estimate_best_radix_count};
+use super::wire_cost;
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{PFOR_ROWS_DIVISOR, RadixSample};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::errors::FrseError;
-use crate::page::encode::wire_cost;
 use crate::page::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
 use crate::page::repr::RADIX_MULTI_PREFIX_MAX;
 use crate::util::bytes::{BranchInterval, PrefixHashMatcher, mine_branch_intervals};
@@ -55,7 +54,7 @@ const OUTLIER_PREFIX_MAX: usize = 32;
 const ESTIMATE_RMP_CHUNKS_MAX: usize = 8;
 
 /// Full-block prefix assignment ready for `FLAG_RADIX_MULTI_PREFIX` emission.
-pub(super) struct MultiPrefixAssignment<'a> {
+struct MultiPrefixAssignment<'a> {
     prefixes: Vec<&'a [u8]>,
     ids: Vec<u32>,
     mini_ids: MiniBlockIds,

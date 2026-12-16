@@ -10,22 +10,24 @@
 //!   against `DeferredRadix` and `Raw`.
 
 use super::anchor::{delta16_const_prefix_worthwhile, for_each_delta16_group_row_stripped};
-use super::inspect::{
-    AnchorSample, collect_anchor_sample, extrapolate_whole_dictionary_cardinality, scale_bytes,
-};
+use super::inspect::AnchorSample;
 use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_sample_with_kept};
-use super::residual::{ROW_LZ_DICT_MAX_BUDGET, ROW_LZ_OVER_SYMBOL_MAX_PCT, row_lz_admits_rows};
-use super::select::{
-    BlockPlan, FramedPlan, RadixCountScale, WholeDictionaryCandidate, estimate_best_radix_count,
-    plan_block, plan_block_scaled,
+use super::residual::{
+    ROW_LZ_DICT_MAX_BUDGET, ROW_LZ_OVER_SYMBOL_MAX_PCT, RadixCountScale, estimate_best_radix_count,
+    row_lz_admits_rows,
 };
-use super::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
+use super::select::{
+    BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block, plan_block_scaled,
+};
+use super::wire_cost::{
+    self, COMPACT_ANCHOR_MIN_BYTES, FramedPrefixSpec, FramedSectionSpec, effective_block_config,
+    scale_bytes,
+};
 use crate::codecs::radix::RadixSample;
 use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
 use crate::codecs::symbol::{EncodeScratch, SymbolProbeOptions, SymbolProbeResult, SymbolTable};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
 use crate::page::codec::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
-use crate::page::encode::wire_cost::{self, FramedPrefixSpec, FramedSectionSpec};
 use crate::util::bytes::lcp_len;
 use crate::util::input::{RowSource, SliceRows};
 use crate::util::sample::{LongRowTiler, RowTilePlan, for_each_coprime_phase, visit_strided_rows};
@@ -37,20 +39,112 @@ const ESTIMATE_EMPTY_VISIT_CAP: usize = 65_536;
 /// Cap on empty `&[]` slices materialized into strided estimate vectors (`64 KiB` max `Vec<&[u8]>`).
 const ESTIMATE_EMPTY_ROWS_CAP: usize = 4_096;
 
+/// Estimated wire size and winning stage modes returned by [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeEstimate {
+    estimated_bytes: u64,
+    anchor_mode: AnchorMode,
+    residual_mode: ResidualMode,
+}
+
+impl SizeEstimate {
+    /// Estimated total serialized wire size in bytes (including header, directory, optional
+    /// validity bitmap, and optional trailing checksum).
+    #[inline]
+    #[must_use]
+    pub const fn estimated_bytes(&self) -> u64 {
+        self.estimated_bytes
+    }
+
+    /// Winning Stage 1 anchor framing mode selected by the planner.
+    #[inline]
+    #[must_use]
+    pub const fn anchor_mode(&self) -> AnchorMode {
+        self.anchor_mode
+    }
+
+    /// Winning Stage 2 residual coding mode selected by the planner.
+    #[inline]
+    #[must_use]
+    pub const fn residual_mode(&self) -> ResidualMode {
+        self.residual_mode
+    }
+}
+
+/// Estimate the compressed wire size and winning modes for `rows` without emitting payloads.
+pub(super) fn estimate_source<'a, R: RowSource<'a>>(
+    rows: &R,
+    config: &CodecConfig,
+    scratch: &mut EncodeScratch,
+) -> SizeEstimate {
+    let row_count = rows.len();
+    let null_count = rows.null_count();
+    let validity_len = wire_cost::validity_wire_len(row_count, null_count, config.store_validity());
+    let has_validity_section = validity_len > 0;
+    let checksum_len = wire_cost::checksum_wire_len(config.checksum());
+
+    if null_count == row_count {
+        let section_count = usize::from(row_count > 0);
+        let row_lens_bytes = if row_count > 0 {
+            wire_cost::estimate_indexed_packed_u32_range(row_count, 0..=0) as u64
+        } else {
+            0
+        };
+        let header_len = wire_cost::header_and_dir_wire_len(section_count) as u64;
+        return SizeEstimate {
+            estimated_bytes: header_len + checksum_len as u64 + row_lens_bytes,
+            anchor_mode: AnchorMode::Direct,
+            residual_mode: ResidualMode::Empty,
+        };
+    }
+
+    let sample = AnchorSample::collect(rows);
+    let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
+    let ModeEstimate {
+        body_wire_bytes,
+        anchor_mode,
+        residual_mode,
+        prefix,
+        has_exceptions,
+        has_raw_payload,
+    } = estimate_block_mode(rows, &sample, &effective_config, scratch);
+    let section_count = match anchor_mode {
+        AnchorMode::WholeDictionary => wire_cost::whole_dict_section_count(has_validity_section),
+        AnchorMode::Delta16 | AnchorMode::Direct => {
+            wire_cost::framed_section_count(FramedSectionSpec {
+                anchor_mode,
+                residual_mode,
+                row_count: narrow(row_count),
+                prefix,
+                has_validity_section,
+                has_exceptions,
+                has_raw_payload,
+            })
+        }
+    };
+    let framing_overhead =
+        (wire_cost::header_and_dir_wire_len(section_count) + validity_len + checksum_len) as u64;
+    SizeEstimate {
+        estimated_bytes: framing_overhead + body_wire_bytes,
+        anchor_mode,
+        residual_mode,
+    }
+}
+
 /// Estimated compressed body wire size and winning modes produced by `Inspect + Plan` (without
 /// emitting payloads), powering [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ModeEstimate {
+struct ModeEstimate {
     /// Estimated section payload bytes excluding the compact header/dir, validity bitmap, and
     /// optional 4-byte CRC32C checksum.
-    pub(super) body_wire_bytes: u64,
-    pub(super) anchor_mode: AnchorMode,
-    pub(super) residual_mode: ResidualMode,
-    pub(super) prefix: FramedPrefixSpec,
-    pub(super) has_exceptions: bool,
+    body_wire_bytes: u64,
+    anchor_mode: AnchorMode,
+    residual_mode: ResidualMode,
+    prefix: FramedPrefixSpec,
+    has_exceptions: bool,
     /// True iff `[7] RESIDUALS` is present for a `ResidualMode::Raw` page (`emit_raw_into` omits
     /// `[7] RESIDUALS` when `total_residual_bytes == 0`, e.g., exact `const_prefix` pages).
-    pub(super) has_raw_payload: bool,
+    has_raw_payload: bool,
 }
 
 impl ModeEstimate {
@@ -135,7 +229,7 @@ impl EstimateTarget {
 
 /// Run the exact same zero-BPE planner as [`plan_block`], then estimate the winning mode's
 /// compressed body wire size without emitting payloads.
-pub(super) fn estimate_block_mode<'a, R: RowSource<'a>>(
+fn estimate_block_mode<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
@@ -185,7 +279,7 @@ fn estimate_compact_dict_page_wire(
     sorted_unique.sort_unstable();
     let dict_rows =
         SliceRows::new_at(&sorted_unique, None, 0).expect("deduplicated sample rows are valid");
-    let dict_sample = collect_anchor_sample(&dict_rows);
+    let dict_sample = AnchorSample::collect(&dict_rows);
     let dict_config = effective_block_config(
         &config
             .with_whole_dictionary(false)
@@ -223,7 +317,7 @@ fn estimate_whole_dictionary(
     config: &CodecConfig,
     scratch: &mut EncodeScratch,
 ) -> ModeEstimate {
-    let (est_distinct_valid, est_unique_bytes) = extrapolate_whole_dictionary_cardinality(sample);
+    let (est_distinct_valid, est_unique_bytes) = sample.extrapolate_whole_dictionary_cardinality();
     let est_distinct = est_distinct_valid + usize::from(sample.has_nulls());
     let mini_ids_wire = sample.estimate_whole_dict_ids_wire(est_distinct);
     let dict_row_lens_wire = sample.estimate_unique_row_lens_wire(est_distinct);
@@ -303,9 +397,9 @@ fn estimate_framed_from_plan<'a, R: RowSource<'a>>(
 }
 
 /// Context for unified `Direct` / `Delta16` residual evaluation across `Raw`, `Radix`,
-/// `RadixMultiPrefix` (`Direct` only), and out-of-sample `Symbol`.
-struct FramedEvalCtx<'a> {
-    sample: &'a AnchorSample<'a>,
+/// `RadixMultiPrefix` (`Direct` only), `RowLz`, and out-of-sample `Symbol`.
+struct FramedEvalCtx<'s, 'a> {
+    sample: &'s AnchorSample<'a>,
     target: EstimateTarget,
     anchor_mode: AnchorMode,
     prefix: FramedPrefixSpec,
@@ -319,67 +413,6 @@ struct FramedEvalCtx<'a> {
     is_exact_full: bool,
     visited_valid: u32,
     visited_nonempty: u32,
-}
-
-/// Active-group slot accounting corresponding to `visited_valid` sampled valid rows.
-fn represented_slot_counts(
-    sample: &AnchorSample<'_>,
-    visited_valid: usize,
-    visited_nonempty: usize,
-) -> Option<(u32, u32)> {
-    let active_slots = sample.active_slot_count();
-    let valid_count = sample.valid_count().max(1);
-    let represented_slots = f64_to_usize(
-        ((visited_valid as f64) * (active_slots as f64) / (valid_count as f64)).round(),
-    )
-    .max(visited_valid)
-    .max(visited_nonempty);
-    Some((narrow(represented_slots), narrow(visited_nonempty)))
-}
-
-/// One out-of-sample (when `!ctx.is_exact_full && target > sample`) `SymbolTable::probe_wire_sizes`
-/// call returning total `[1] SYMBOL_TABLE + [7] RESIDUALS` wire bytes, or `None` when the table
-/// has no multi-byte phrases.
-fn probe_symbol_wire<'a, R: RowSource<'a>>(
-    residual_rows: &R,
-    ctx: &FramedEvalCtx<'_>,
-    config: &CodecConfig,
-    scratch: &mut EncodeScratch,
-) -> Option<u64> {
-    let SymbolProbeResult {
-        table_wire_len,
-        has_multi_byte_phrases,
-        residual_payload_bytes,
-        residual_token_offsets,
-    } = SymbolTable::probe_wire_sizes(
-        residual_rows,
-        config,
-        SymbolProbeOptions {
-            target_raw_bytes: ctx.target_res_bytes,
-            mine_long_prefixes: ctx.anchor_mode == AnchorMode::Direct && config.allow_long_prefix(),
-            out_of_sample: !ctx.is_exact_full && ctx.target_res_bytes > ctx.sample_res_bytes,
-            active_slot_counts: represented_slot_counts(
-                ctx.sample,
-                ctx.visited_valid as usize,
-                ctx.visited_nonempty as usize,
-            ),
-        },
-        scratch,
-    )?;
-    if !has_multi_byte_phrases {
-        return None;
-    }
-    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
-        &residual_token_offsets,
-        ctx.target.rows(),
-        ctx.sample.has_nulls(),
-        ctx.sample.active_groups_for(ctx.target.rows()),
-    );
-    Some(wire_cost::symbol_residual_total_wire_len(
-        table_wire_len as usize,
-        scale_bytes(u64_to_usize(residual_payload_bytes), ctx.eval_scale),
-        offsets_wire,
-    ) as u64)
 }
 
 /// Maximum per-row byte slice encoded during strided `RowLz` estimation (`16 KiB` preserves
@@ -462,192 +495,250 @@ fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
     ))
 }
 
-/// Bounded sample probe for `ResidualMode::RowLz`, mirroring `try_emit_row_lz_into` without
-/// allocating the full stream payload.
-fn probe_row_lz_wire<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
-    residual_rows: &R,
-    orig_direct: Option<(&O, usize)>,
-    ctx: &FramedEvalCtx<'_>,
-) -> Option<u64> {
-    let target_bytes = u64_to_usize(ctx.target_res_bytes);
-    let valid_rows = if ctx.target.rows() == ctx.sample.row_count() {
-        ctx.sample.valid_count()
-    } else {
-        ctx.target.rows()
-    };
-    let admits = match orig_direct {
-        Some((orig, cp_len)) => row_lz_admits_rows(orig, cp_len, target_bytes, valid_rows),
-        None => row_lz_admits_rows(residual_rows, 0, target_bytes, valid_rows),
-    };
-    if !admits || residual_rows.len() == 0 {
-        return None;
+impl FramedEvalCtx<'_, '_> {
+    /// Active-group slot accounting corresponding to `self.visited_valid` sampled valid rows.
+    fn represented_slot_counts(&self) -> Option<(u32, u32)> {
+        let active_slots = self.sample.active_slot_count();
+        let valid_count = self.sample.valid_count().max(1);
+        let visited_valid = self.visited_valid as usize;
+        let visited_nonempty = self.visited_nonempty as usize;
+        let represented_slots = f64_to_usize(
+            ((visited_valid as f64) * (active_slots as f64) / (valid_count as f64)).round(),
+        )
+        .max(visited_valid)
+        .max(visited_nonempty);
+        Some((narrow(represented_slots), narrow(visited_nonempty)))
     }
-    let dict_budget = (target_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
-    let (dict_len, scaled_stream, comp_offsets) = if let Some((orig, cp_len)) = orig_direct {
-        probe_row_lz_direct_strided(orig, cp_len, target_bytes, dict_budget)?
-    } else {
-        let dict = build_preset_dict(residual_rows, dict_budget);
-        let mut enc = RowLzEncoder::new(&dict);
-        let mut comp_buf = Vec::new();
-        let mut comp_offsets = Vec::with_capacity(residual_rows.len() + 1);
-        let mut stream_len = 0usize;
-        for i in 0..residual_rows.len() {
+
+    /// One out-of-sample (when `!self.is_exact_full && target > sample`)
+    /// `SymbolTable::probe_wire_sizes` call returning total `[1] SYMBOL_TABLE + [7] RESIDUALS`
+    /// wire bytes, or `None` when the table has no multi-byte phrases.
+    fn probe_symbol_wire<'r, R: RowSource<'r>>(
+        &self,
+        residual_rows: &R,
+        config: &CodecConfig,
+        scratch: &mut EncodeScratch,
+    ) -> Option<u64> {
+        let SymbolProbeResult {
+            table_wire_len,
+            has_multi_byte_phrases,
+            residual_payload_bytes,
+            residual_token_offsets,
+        } = SymbolTable::probe_wire_sizes(
+            residual_rows,
+            config,
+            SymbolProbeOptions {
+                target_raw_bytes: self.target_res_bytes,
+                mine_long_prefixes: self.anchor_mode == AnchorMode::Direct
+                    && config.allow_long_prefix(),
+                out_of_sample: !self.is_exact_full && self.target_res_bytes > self.sample_res_bytes,
+                active_slot_counts: self.represented_slot_counts(),
+            },
+            scratch,
+        )?;
+        if !has_multi_byte_phrases {
+            return None;
+        }
+        let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
+            &residual_token_offsets,
+            self.target.rows(),
+            self.sample.has_nulls(),
+            self.sample.active_groups_for(self.target.rows()),
+        );
+        Some(wire_cost::symbol_residual_total_wire_len(
+            table_wire_len as usize,
+            scale_bytes(u64_to_usize(residual_payload_bytes), self.eval_scale),
+            offsets_wire,
+        ) as u64)
+    }
+
+    /// Bounded sample probe for `ResidualMode::RowLz`, mirroring `try_emit_row_lz_into` without
+    /// allocating the full stream payload.
+    fn probe_row_lz_wire<'r, 'b, R: RowSource<'r>, O: RowSource<'b>>(
+        &self,
+        residual_rows: &R,
+        orig_direct: Option<(&O, usize)>,
+    ) -> Option<u64> {
+        let target_bytes = u64_to_usize(self.target_res_bytes);
+        let valid_rows = if self.target.rows() == self.sample.row_count() {
+            self.sample.valid_count()
+        } else {
+            self.target.rows()
+        };
+        let admits = match orig_direct {
+            Some((orig, cp_len)) => row_lz_admits_rows(orig, cp_len, target_bytes, valid_rows),
+            None => row_lz_admits_rows(residual_rows, 0, target_bytes, valid_rows),
+        };
+        if !admits || residual_rows.len() == 0 {
+            return None;
+        }
+        let dict_budget = (target_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
+        let (dict_len, scaled_stream, comp_offsets) = if let Some((orig, cp_len)) = orig_direct {
+            probe_row_lz_direct_strided(orig, cp_len, target_bytes, dict_budget)?
+        } else {
+            let dict = build_preset_dict(residual_rows, dict_budget);
+            let mut enc = RowLzEncoder::new(&dict);
+            let mut comp_buf = Vec::new();
+            let mut comp_offsets = Vec::with_capacity(residual_rows.len() + 1);
+            let mut stream_len = 0usize;
+            for i in 0..residual_rows.len() {
+                if stream_len > u32::MAX as usize {
+                    return None;
+                }
+                comp_offsets.push(narrow::<u32, _>(stream_len));
+                if let Some(row) = residual_rows.row_opt(i) {
+                    comp_buf.clear();
+                    enc.encode_row(row, &mut comp_buf);
+                    stream_len = stream_len.saturating_add(comp_buf.len());
+                }
+            }
             if stream_len > u32::MAX as usize {
                 return None;
             }
             comp_offsets.push(narrow::<u32, _>(stream_len));
-            if let Some(row) = residual_rows.row_opt(i) {
-                comp_buf.clear();
-                enc.encode_row(row, &mut comp_buf);
-                stream_len = stream_len.saturating_add(comp_buf.len());
+            (
+                dict.len(),
+                scale_bytes(stream_len, self.eval_scale),
+                comp_offsets,
+            )
+        };
+        let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
+            &comp_offsets,
+            self.target.rows(),
+            self.sample.has_nulls(),
+            self.sample.active_groups_for(self.target.rows()),
+        );
+        Some(wire_cost::row_lz_residual_wire_len(dict_len, scaled_stream, offsets_wire) as u64)
+    }
+
+    fn consider_framed_radix<'r, R: RowSource<'r>>(
+        &self,
+        residual_rows: &R,
+        radix_sample: Option<&RadixSample<'_>>,
+        config: &CodecConfig,
+        consider: &mut impl FnMut(ModeEstimate),
+    ) {
+        let owned_rs;
+        let rs = match radix_sample {
+            Some(s) => s,
+            None => {
+                owned_rs = RadixSample::from_source(residual_rows);
+                &owned_rs
+            }
+        };
+        let entropy_fallback = (self.anchor_mode == AnchorMode::Delta16
+            && self.sample.radix.distinct_bytes <= 16)
+            .then_some(&self.sample.radix);
+        if let Some(rc) = estimate_best_radix_count(
+            residual_rows,
+            rs,
+            entropy_fallback,
+            RadixCountScale {
+                sample_bytes: self.sample_res_bytes,
+                target_row_count: self.target.row_count,
+                valid_count: narrow(self.sample.valid_count()),
+                scale: self.eval_scale,
+            },
+        ) {
+            consider(ModeEstimate::new(
+                self.base_wire + rc.wire_len,
+                self.anchor_mode,
+                rc.mode,
+                self.prefix,
+                rc.has_exceptions,
+            ));
+        }
+        if self.anchor_mode == AnchorMode::Direct
+            && config.allow_radix_multi_prefix()
+            && let Some((
+                RadixMultiPrefixEstimate {
+                    aux_wire_bytes,
+                    radix,
+                },
+                _,
+            )) = estimate_radix_multi_prefix_sample_with_kept(
+                self.sample,
+                self.target.rows(),
+                self.target.bytes(),
+            )
+        {
+            consider(ModeEstimate::new(
+                self.row_lens_wire + aux_wire_bytes + radix.wire_len,
+                AnchorMode::Direct,
+                radix.mode,
+                FramedPrefixSpec::RadixMultiPrefix,
+                radix.has_exceptions,
+            ));
+        }
+    }
+
+    /// Evaluate `Raw`, `Radix` (+ `RadixMultiPrefix` for `Direct`), `Symbol`, and `RowLz` over
+    /// `residual_rows` and return the lowest-wire [`ModeEstimate`] comparing total framed wire
+    /// bytes (including directory slot-count deltas).
+    fn evaluate_framed_residuals<'r, 'b, R: RowSource<'r>, O: RowSource<'b>>(
+        &self,
+        residual_rows: &R,
+        orig_direct: Option<(&O, usize)>,
+        radix_sample: Option<&RadixSample<'_>>,
+        config: &CodecConfig,
+        scratch: &mut EncodeScratch,
+    ) -> ModeEstimate {
+        let raw_wire = wire_cost::raw_residual_wire_len(
+            self.target.rows(),
+            u64_to_usize(self.target_res_bytes),
+            self.raw_group_offsets,
+        ) as u64;
+        let mut best_est = ModeEstimate::raw(
+            self.base_wire + raw_wire,
+            self.anchor_mode,
+            self.prefix,
+            self.target_res_bytes > 0,
+        );
+        let mut best_wire = framed_total_wire(self.target.row_count, best_est);
+        let mut consider = |cand: ModeEstimate| {
+            let w = framed_total_wire(self.target.row_count, cand);
+            if w < best_wire {
+                best_wire = w;
+                best_est = cand;
+            }
+        };
+
+        if config.allow_radix() {
+            self.consider_framed_radix(residual_rows, radix_sample, config, &mut consider);
+        }
+        if !self.skip_symbol
+            && let Some(sym_wire) = self.probe_symbol_wire(residual_rows, config, scratch)
+        {
+            consider(ModeEstimate::new(
+                self.base_wire + sym_wire,
+                self.anchor_mode,
+                ResidualMode::Symbol,
+                self.prefix,
+                false,
+            ));
+        }
+        if config.allow_row_lz()
+            && let Some(lz_wire) = self.probe_row_lz_wire(residual_rows, orig_direct)
+        {
+            let cand = ModeEstimate::new(
+                self.base_wire + lz_wire,
+                self.anchor_mode,
+                ResidualMode::RowLz,
+                self.prefix,
+                false,
+            );
+            let cand_wire = framed_total_wire(self.target.row_count, cand);
+            let max_wire = if best_est.residual_mode == ResidualMode::Symbol {
+                best_wire.saturating_mul(ROW_LZ_OVER_SYMBOL_MAX_PCT as u64) / 100
+            } else {
+                best_wire
+            };
+            if cand_wire < max_wire {
+                best_est = cand;
             }
         }
-        if stream_len > u32::MAX as usize {
-            return None;
-        }
-        comp_offsets.push(narrow::<u32, _>(stream_len));
-        (
-            dict.len(),
-            scale_bytes(stream_len, ctx.eval_scale),
-            comp_offsets,
-        )
-    };
-    let offsets_wire = wire_cost::estimate_indexed_packed_u32_lens_scaled_with_nulls(
-        &comp_offsets,
-        ctx.target.rows(),
-        ctx.sample.has_nulls(),
-        ctx.sample.active_groups_for(ctx.target.rows()),
-    );
-    Some((2 + dict_len + 4 + scaled_stream + offsets_wire) as u64)
-}
-
-fn consider_framed_radix<'a, R: RowSource<'a>>(
-    residual_rows: &R,
-    radix_sample: Option<&RadixSample<'a>>,
-    ctx: &FramedEvalCtx<'a>,
-    config: &CodecConfig,
-    consider: &mut impl FnMut(ModeEstimate),
-) {
-    let owned_rs;
-    let rs = match radix_sample {
-        Some(s) => s,
-        None => {
-            owned_rs = RadixSample::from_source(residual_rows);
-            &owned_rs
-        }
-    };
-    let entropy_fallback = (ctx.anchor_mode == AnchorMode::Delta16
-        && ctx.sample.radix.distinct_bytes <= 16)
-        .then_some(&ctx.sample.radix);
-    if let Some(rc) = estimate_best_radix_count(
-        residual_rows,
-        rs,
-        entropy_fallback,
-        RadixCountScale {
-            sample_bytes: ctx.sample_res_bytes,
-            target_row_count: ctx.target.row_count,
-            valid_count: narrow(ctx.sample.valid_count()),
-            scale: ctx.eval_scale,
-        },
-    ) {
-        consider(ModeEstimate::new(
-            ctx.base_wire + rc.wire_len,
-            ctx.anchor_mode,
-            rc.mode,
-            ctx.prefix,
-            rc.has_exceptions,
-        ));
+        best_est
     }
-    if ctx.anchor_mode == AnchorMode::Direct
-        && config.allow_radix_multi_prefix()
-        && let Some((
-            RadixMultiPrefixEstimate {
-                aux_wire_bytes,
-                radix,
-            },
-            _,
-        )) = estimate_radix_multi_prefix_sample_with_kept(
-            ctx.sample,
-            ctx.target.rows(),
-            ctx.target.bytes(),
-        )
-    {
-        consider(ModeEstimate::new(
-            ctx.row_lens_wire + aux_wire_bytes + radix.wire_len,
-            AnchorMode::Direct,
-            radix.mode,
-            FramedPrefixSpec::RadixMultiPrefix,
-            radix.has_exceptions,
-        ));
-    }
-}
-
-/// Evaluate `Raw`, `Radix` (+ `RadixMultiPrefix` for `Direct`), and `Symbol` over `residual_rows`
-/// and return the lowest-wire [`ModeEstimate`] comparing total framed wire bytes (including
-/// directory slot-count deltas).
-fn evaluate_framed_residuals<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
-    residual_rows: &R,
-    orig_direct: Option<(&O, usize)>,
-    radix_sample: Option<&RadixSample<'a>>,
-    ctx: &FramedEvalCtx<'a>,
-    config: &CodecConfig,
-    scratch: &mut EncodeScratch,
-) -> ModeEstimate {
-    let raw_wire = wire_cost::raw_residual_wire_len(
-        ctx.target.rows(),
-        u64_to_usize(ctx.target_res_bytes),
-        ctx.raw_group_offsets,
-    ) as u64;
-    let mut best_est = ModeEstimate::raw(
-        ctx.base_wire + raw_wire,
-        ctx.anchor_mode,
-        ctx.prefix,
-        ctx.target_res_bytes > 0,
-    );
-    let mut best_wire = framed_total_wire(ctx.target.row_count, best_est);
-    let mut consider = |cand: ModeEstimate| {
-        let w = framed_total_wire(ctx.target.row_count, cand);
-        if w < best_wire {
-            best_wire = w;
-            best_est = cand;
-        }
-    };
-
-    if config.allow_radix() {
-        consider_framed_radix(residual_rows, radix_sample, ctx, config, &mut consider);
-    }
-    if !ctx.skip_symbol
-        && let Some(sym_wire) = probe_symbol_wire(residual_rows, ctx, config, scratch)
-    {
-        consider(ModeEstimate::new(
-            ctx.base_wire + sym_wire,
-            ctx.anchor_mode,
-            ResidualMode::Symbol,
-            ctx.prefix,
-            false,
-        ));
-    }
-    if config.allow_row_lz()
-        && let Some(lz_wire) = probe_row_lz_wire(residual_rows, orig_direct, ctx)
-    {
-        let cand = ModeEstimate::new(
-            ctx.base_wire + lz_wire,
-            ctx.anchor_mode,
-            ResidualMode::RowLz,
-            ctx.prefix,
-            false,
-        );
-        let cand_wire = framed_total_wire(ctx.target.row_count, cand);
-        let max_wire = if best_est.residual_mode == ResidualMode::Symbol {
-            best_wire.saturating_mul(ROW_LZ_OVER_SYMBOL_MAX_PCT as u64) / 100
-        } else {
-            best_wire
-        };
-        if cand_wire < max_wire {
-            best_est = cand;
-        }
-    }
-    best_est
 }
 
 /// Refine `sample.sample_const_prefix` across all sampled true row heads, returning `(cp_len,
@@ -811,11 +902,10 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
         visited_valid: sampled.visited_valid,
         visited_nonempty: sampled.visited_nonempty,
     };
-    evaluate_framed_residuals(
+    ctx.evaluate_framed_residuals(
         &sampled_source,
         Some((rows, cp_len)),
         (cp_len == 0).then_some(&sample.radix),
-        &ctx,
         config,
         scratch,
     )
@@ -929,11 +1019,10 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
         visited_valid: collected.visited_valid,
         visited_nonempty: collected.visited_nonempty_residuals,
     };
-    evaluate_framed_residuals(
+    ctx.evaluate_framed_residuals(
         &collected.residuals.as_slice(),
         None::<(&R, usize)>,
         None,
-        &ctx,
         config,
         scratch,
     )
@@ -1283,7 +1372,7 @@ fn collect_strided_delta16_sample<'a, R: RowSource<'a>>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::inspect::{GOLDEN_RATIO_64, collect_anchor_sample};
+    use super::super::inspect::GOLDEN_RATIO_64;
     use super::*;
     use crate::util::input::SliceRows;
 
@@ -1508,7 +1597,7 @@ mod tests {
             .map(|i| unique_10k[i % 10_000].as_slice())
             .collect();
         let big_src = SliceRows::new(&big_dict_refs, None).expect("rows");
-        let big_sample = collect_anchor_sample(&big_src);
+        let big_sample = AnchorSample::collect(&big_src);
         let plan = plan_block(
             &big_sample,
             &CodecConfig::default(),
@@ -1529,7 +1618,7 @@ mod tests {
         let mut refs: Vec<&[u8]> = vec![b""; 257];
         refs[256] = &blob;
         let src = SliceRows::new(&refs, None).expect("rows");
-        let sample = collect_anchor_sample(&src);
+        let sample = AnchorSample::collect(&src);
         assert_eq!(sample.sampled_bytes, 0);
         let plan = plan_block(
             &sample,
@@ -1574,7 +1663,7 @@ mod tests {
         rows_owned.sort_unstable();
         let refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
         let src = SliceRows::new(&refs, None).expect("rows");
-        let sample = collect_anchor_sample(&src);
+        let sample = AnchorSample::collect(&src);
         let mut scratch = EncodeScratch::default();
         let row_lens_wire =
             wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, refs.len())

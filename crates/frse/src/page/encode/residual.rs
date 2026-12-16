@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use super::wire_cost::{self, scale_bytes};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted,
     PforSizes, Radix4Candidate, Radix64Candidate, RadixExceptions, RadixSample,
@@ -20,7 +21,6 @@ use crate::codecs::symbol::{EncodeScratch, PreparedSymbolEncoder, SymbolEncoder,
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::page::codec::ResidualMode;
-use crate::page::encode::wire_cost;
 use crate::page::layout::{
     BuilderCheckpoint, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE,
     WireBlockBuilder,
@@ -32,11 +32,30 @@ use crate::util::{narrow, u64_to_usize};
 
 /// Exact wire-byte components of a count-only radix sizing probe (no payload allocation).
 #[derive(Clone, Copy)]
-pub(super) struct RadixWireCount {
+struct RadixWireCount {
+    mode: ResidualMode,
+    meta_bytes: u32,
+    payload_bytes: u64,
+    exception_wire_bytes: u64,
+}
+
+/// Result of counting the best `Radix4` / `Radix64` residual wire size via `CountingPforSink`
+/// (shared between Tier 1 planning, `RadixMultiPrefix` discovery, and `estimate.rs`).
+#[derive(Clone, Copy)]
+pub(super) struct RadixCountEstimate {
+    pub(super) wire_len: u64,
     pub(super) mode: ResidualMode,
-    pub(super) meta_bytes: u32,
-    pub(super) payload_bytes: u64,
-    pub(super) exception_wire_bytes: u64,
+    pub(super) has_exceptions: bool,
+    pub(super) high_entropy: bool,
+}
+
+/// Scaling parameters for [`estimate_best_radix_count`] (fixed-width fields only).
+#[derive(Clone, Copy)]
+pub(super) struct RadixCountScale {
+    pub(super) sample_bytes: u64,
+    pub(super) target_row_count: u32,
+    pub(super) valid_count: u32,
+    pub(super) scale: f64,
 }
 
 /// Wire budget passed to direct radix emitters (`total_bytes`, `ceiling_bytes`, and any extra
@@ -302,7 +321,7 @@ fn emit_radix_sections_into<'a, R: RowSource<'a>>(
 /// `entropy_fallback` is only consulted for `Nibble16` bigram entropy when `sample` has fewer than
 /// `NIBBLE16_ENTROPY_BIGRAMS_MIN` bigrams (e.g. sparse `Delta16` stripped residuals), never
 /// for `Radix4Candidate::discover` (which must inspect `sample`'s actual residual lengths).
-pub(super) fn count_radix4_wire_with_candidate<'a, R: RowSource<'a>>(
+fn count_radix4_wire_with_candidate<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &RadixSample<'_>,
     entropy_fallback: Option<&RadixSample<'_>>,
@@ -417,7 +436,7 @@ fn try_emit_radix64_into<'a, R: RowSource<'a>>(
 
 /// Count-only counterpart of [`try_emit_radix64_into`] for MDL sample estimation (zero payload
 /// allocation, sharing the exact same PFOR budget and wire-length logic).
-pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
+fn count_radix64_wire<'a, R: RowSource<'a>>(
     rows: &R,
     total_raw_bytes: usize,
     ceiling_bytes: usize,
@@ -445,8 +464,98 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
     })
 }
 
+#[inline]
+fn scale_radix_count_estimate(
+    wc: RadixWireCount,
+    high_entropy: bool,
+    scaling: RadixCountScale,
+) -> RadixCountEstimate {
+    let wire_len = wire_cost::radix_residual_wire_len(
+        scaling.target_row_count as usize,
+        wc.meta_bytes as usize,
+        scale_bytes(u64_to_usize(wc.payload_bytes), scaling.scale),
+        scale_bytes(u64_to_usize(wc.exception_wire_bytes), scaling.scale),
+    ) as u64;
+    RadixCountEstimate {
+        wire_len,
+        mode: wc.mode,
+        has_exceptions: wc.exception_wire_bytes > 0,
+        high_entropy,
+    }
+}
+
+/// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
+/// `residual_rows` scaled by `scaling.scale`, also returning the winning [`PrebuiltRadix`] so
+/// Tier-1 emission never re-runs discovery or entropy checks. Skips `Radix64` whenever `Radix4`
+/// succeeds with zero exceptions (`16 + ceil(L/2) < 64 + ceil(3L/4)` for every `L >= 0`).
+pub(super) fn estimate_best_radix_count_with_candidate<'a, R: RowSource<'a>>(
+    residual_rows: &R,
+    radix_sample: &RadixSample<'_>,
+    radix4_entropy_fallback: Option<&RadixSample<'_>>,
+    scaling: RadixCountScale,
+) -> Option<(RadixCountEstimate, PrebuiltRadix)> {
+    let total_sample_bytes = u64_to_usize(scaling.sample_bytes);
+    if total_sample_bytes == 0 || !radix_sample.tail_admits_radix(scaling.valid_count as usize) {
+        return None;
+    }
+    let mut best: Option<(RadixCountEstimate, PrebuiltRadix)> = None;
+
+    if let Some((wc, high_entropy, candidate)) = count_radix4_wire_with_candidate(
+        residual_rows,
+        radix_sample,
+        radix4_entropy_fallback,
+        total_sample_bytes,
+    ) {
+        best = Some((
+            scale_radix_count_estimate(wc, high_entropy, scaling),
+            PrebuiltRadix::Radix4(candidate),
+        ));
+    }
+
+    // Exception-free 4-bit Radix strictly dominates 6-bit Radix64 (`16 + ceil(L/2) < 64 + ceil(3L/4)`).
+    if best.as_ref().is_none_or(|(cur, _)| cur.has_exceptions)
+        && let Some(candidate) = discover_radix64_sample(radix_sample)
+    {
+        let high_entropy = candidate.high_entropy;
+        if let Some(wc) = count_radix64_wire(
+            residual_rows,
+            total_sample_bytes,
+            total_sample_bytes,
+            candidate.clone(),
+        ) {
+            let est = scale_radix_count_estimate(wc, high_entropy, scaling);
+            if best
+                .as_ref()
+                .is_none_or(|(cur, _)| est.wire_len < cur.wire_len)
+            {
+                best = Some((est, PrebuiltRadix::Radix64(candidate)));
+            }
+        }
+    }
+
+    best
+}
+
+/// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
+/// `residual_rows` scaled by `scaling.scale`, preferring 4-bit Radix over 6-bit Radix when smaller.
+/// Shared by `RadixMultiPrefix` discovery, Tier-1 planning, and `estimate.rs`.
+pub(super) fn estimate_best_radix_count<'a, R: RowSource<'a>>(
+    residual_rows: &R,
+    radix_sample: &RadixSample<'_>,
+    radix4_entropy_fallback: Option<&RadixSample<'_>>,
+    scaling: RadixCountScale,
+) -> Option<RadixCountEstimate> {
+    estimate_best_radix_count_with_candidate(
+        residual_rows,
+        radix_sample,
+        radix4_entropy_fallback,
+        scaling,
+    )
+    .map(|(est, _)| est)
+}
+
 /// A radix candidate deferred from [`emit_fast_residual_into`] to compete against `Symbol` by exact
-/// wire size in [`emit_symbol_or_radix_or_raw_into`].
+/// wire size in [`SymbolEmitCtx::emit_symbol_or_radix_or_raw_into`].
 pub(super) enum DeferredRadix {
     /// Low-entropy `SkeletonNibble16` or `Nibble16` that may lose to `Symbol`.
     Radix4 {
@@ -816,119 +925,156 @@ fn emit_symbol_sections_direct<'a, R: RowSource<'a>>(
     Ok(Some((sym_start, sym_len, combined)))
 }
 
-/// Try encoding with an in-memory [`CachedSymbolTable`] while still embedding `SLOT_SYMBOL_TABLE`
-/// (100% self-contained wire page). Returns `Ok(Some((combined_wire, all_ascii)))` on cache hit
-/// within drift tolerance, or rolls back `builder` to `cp` and returns `Ok(None)`.
-fn try_emit_cached_symbol<'a, R: RowSource<'a>>(
-    cached: &CachedSymbolTable,
-    residuals: &R,
-    (total_residual_bytes, raw_wire): (usize, usize),
-    ctx: &mut SymbolEmitCtx<'_>,
-    cp: BuilderCheckpoint,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<(usize, bool)>, FrseError> {
-    let table = cached.encoder.table();
-    let sym_len = cached.table_wire.len();
-    if (!ctx.allow_long_prefixes && table.has_long_prefixes()) || sym_len >= raw_wire {
-        return Ok(None);
-    }
-    let Some((sample_raw, sample_stream)) =
-        cached
-            .encoder
-            .probe_sample(residuals, ctx.allow_long_prefixes, ctx.scratch.short2_mut())
-    else {
-        return Ok(None);
-    };
-    if sample_raw > 0 {
-        let projected_stream = (u128::from(sample_stream as u64)
-            * u128::from(total_residual_bytes as u64))
-        .div_ceil(u128::from(sample_raw as u64));
-        let projected_total = sym_len
-            .saturating_add(4)
-            .saturating_add(usize::try_from(projected_stream).unwrap_or(usize::MAX));
-        if projected_total >= raw_wire
-            || !cached.within_sample_drift(projected_total, total_residual_bytes)
-        {
-            return Ok(None);
-        }
-    }
-    if !cached.encoder.covers_rows(residuals) {
-        return Ok(None);
-    }
-    let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
-    builder.buf_mut().extend_from_slice(&cached.table_wire);
-    builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
-    let allow_lp = ctx.allow_long_prefixes;
-    let combined =
-        emit_symbol_residual_section(residuals.len(), sym_len, raw_wire, builder, |offs, buf| {
-            cached.encoder.encode_rows_uniform(
-                residuals,
-                allow_lp,
-                ctx.scratch.short2_mut(),
-                offs,
-                buf,
-            );
-        })?;
-    if let Some(combined_wire) = combined
-        && cached.within_drift(combined_wire, total_residual_bytes)
-    {
-        let ascii = table.is_ascii() || rows_are_ascii(residuals);
-        return Ok(Some((combined_wire, ascii)));
-    }
-    builder.rollback(cp);
-    Ok(None)
-}
-
 type EmittedSymbol = (usize, bool, Option<PendingSymbolCache>);
 
-fn emit_cached_or_local_symbol<'a, R: RowSource<'a>>(
-    residuals: &R,
-    total_residual_bytes: usize,
-    raw_wire: usize,
-    ctx: &mut SymbolEmitCtx<'_>,
-    cp: BuilderCheckpoint,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<EmittedSymbol>, FrseError> {
-    if ctx.skip_symbol {
-        return Ok(None);
-    }
-    if let Some(cached) = ctx.cache.as_deref_mut().and_then(Option::take) {
-        let hit = try_emit_cached_symbol(
-            &cached,
-            residuals,
-            (total_residual_bytes, raw_wire),
-            ctx,
-            cp,
-            builder,
-        );
-        if let Some(slot) = ctx.cache.as_deref_mut() {
-            *slot = Some(cached);
+impl SymbolEmitCtx<'_> {
+    /// Try encoding with an in-memory [`CachedSymbolTable`] while still embedding
+    /// `SLOT_SYMBOL_TABLE` (100% self-contained wire page). Returns
+    /// `Ok(Some((combined_wire, all_ascii)))` on cache hit within drift tolerance, or rolls back
+    /// `builder` to `cp` and returns `Ok(None)`.
+    fn try_emit_cached_symbol<'a, R: RowSource<'a>>(
+        &mut self,
+        residuals: &R,
+        (total_residual_bytes, raw_wire): (usize, usize),
+        cp: BuilderCheckpoint,
+        builder: &mut WireBlockBuilder<'_>,
+    ) -> Result<Option<(usize, bool)>, FrseError> {
+        let Some(cached) = self.cache.as_deref().and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        let table = cached.encoder.table();
+        let sym_len = cached.table_wire.len();
+        if (!self.allow_long_prefixes && table.has_long_prefixes()) || sym_len >= raw_wire {
+            return Ok(None);
         }
-        if let Some((combined_wire, ascii)) = hit? {
+        let Some((sample_raw, sample_stream)) = cached.encoder.probe_sample(
+            residuals,
+            self.allow_long_prefixes,
+            self.scratch.short2_mut(),
+        ) else {
+            return Ok(None);
+        };
+        if sample_raw > 0 {
+            let projected_stream = (u128::from(sample_stream as u64)
+                * u128::from(total_residual_bytes as u64))
+            .div_ceil(u128::from(sample_raw as u64));
+            let projected_total = sym_len
+                .saturating_add(4)
+                .saturating_add(usize::try_from(projected_stream).unwrap_or(usize::MAX));
+            if projected_total >= raw_wire
+                || !cached.within_sample_drift(projected_total, total_residual_bytes)
+            {
+                return Ok(None);
+            }
+        }
+        if !cached.encoder.covers_rows(residuals) {
+            return Ok(None);
+        }
+        let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
+        builder.buf_mut().extend_from_slice(&cached.table_wire);
+        builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
+        let allow_lp = self.allow_long_prefixes;
+        let combined = emit_symbol_residual_section(
+            residuals.len(),
+            sym_len,
+            raw_wire,
+            builder,
+            |offs, buf| {
+                cached.encoder.encode_rows_uniform(
+                    residuals,
+                    allow_lp,
+                    self.scratch.short2_mut(),
+                    offs,
+                    buf,
+                );
+            },
+        )?;
+        if let Some(combined_wire) = combined
+            && cached.within_drift(combined_wire, total_residual_bytes)
+        {
+            let ascii = table.is_ascii() || rows_are_ascii(residuals);
+            return Ok(Some((combined_wire, ascii)));
+        }
+        builder.rollback(cp);
+        Ok(None)
+    }
+
+    fn emit_cached_or_local_symbol<'a, R: RowSource<'a>>(
+        &mut self,
+        residuals: &R,
+        total_residual_bytes: usize,
+        raw_wire: usize,
+        cp: BuilderCheckpoint,
+        builder: &mut WireBlockBuilder<'_>,
+    ) -> Result<Option<EmittedSymbol>, FrseError> {
+        if self.skip_symbol {
+            return Ok(None);
+        }
+        if let Some((combined_wire, ascii)) =
+            self.try_emit_cached_symbol(residuals, (total_residual_bytes, raw_wire), cp, builder)?
+        {
             return Ok(Some((combined_wire, ascii, None)));
         }
+        let (symbol_table, mut encoder) = SymbolTable::train(
+            residuals,
+            self.config,
+            self.allow_long_prefixes,
+            self.scratch,
+        );
+        if !symbol_table.has_multi_byte_phrases() {
+            return Ok(None);
+        }
+        if let Some((sym_start, sym_len, combined_wire)) =
+            emit_symbol_sections_direct(&symbol_table, &mut encoder, residuals, raw_wire, builder)?
+        {
+            let ascii = symbol_table.is_ascii();
+            let pending = (self.cache.is_some() && total_residual_bytes >= CACHED_SYMBOL_MIN_BYTES)
+                .then_some(PendingSymbolCache {
+                    symbol_table,
+                    sym_start,
+                    sym_len,
+                    combined_wire,
+                    raw_bytes: total_residual_bytes,
+                });
+            return Ok(Some((combined_wire, ascii, pending)));
+        }
+        builder.rollback(cp);
+        Ok(None)
     }
-    let (symbol_table, mut encoder) =
-        SymbolTable::train(residuals, ctx.config, ctx.allow_long_prefixes, ctx.scratch);
-    if !symbol_table.has_multi_byte_phrases() {
-        return Ok(None);
+
+    /// MDL residual emitter across optional `Symbol` (with optional in-memory table reuse),
+    /// deferred `SkeletonNibble16`/`Nibble16`/`Radix64`, `RowLz`, and `Raw`, streaming directly
+    /// into `builder` with LIFO checkpoint rollback on loss.
+    pub(super) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
+        &mut self,
+        residuals: &R,
+        raw: RawResidualSpec,
+        deferred_radix: Option<DeferredRadix>,
+        builder: &mut WireBlockBuilder<'_>,
+    ) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
+        let total_residual_bytes = u64_to_usize(raw.total_bytes);
+        let raw_wire = wire_cost::raw_residual_wire_len(
+            residuals.len(),
+            total_residual_bytes,
+            raw.group_offsets,
+        );
+        let cp = builder.checkpoint();
+        let symbol_emitted = self.emit_cached_or_local_symbol(
+            residuals,
+            total_residual_bytes,
+            raw_wire,
+            cp,
+            builder,
+        )?;
+        finish_symbol_or_radix_or_raw_into(
+            residuals,
+            raw,
+            raw_wire,
+            symbol_emitted,
+            (deferred_radix, self.config.allow_row_lz(), cp),
+            builder,
+        )
     }
-    if let Some((sym_start, sym_len, combined_wire)) =
-        emit_symbol_sections_direct(&symbol_table, &mut encoder, residuals, raw_wire, builder)?
-    {
-        let ascii = symbol_table.is_ascii();
-        let pending = (ctx.cache.is_some() && total_residual_bytes >= CACHED_SYMBOL_MIN_BYTES)
-            .then_some(PendingSymbolCache {
-                symbol_table,
-                sym_start,
-                sym_len,
-                combined_wire,
-                raw_bytes: total_residual_bytes,
-            });
-        return Ok(Some((combined_wire, ascii, pending)));
-    }
-    builder.rollback(cp);
-    Ok(None)
 }
 
 /// Minimum total residual bytes before considering `ResidualMode::RowLz`.
@@ -988,7 +1134,7 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
     }
     let dict_budget = (total_residual_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
     let dict = build_preset_dict(residuals, dict_budget);
-    let hdr_len = 2 + dict.len() + 4;
+    let hdr_len = wire_cost::row_lz_residual_wire_len(dict.len(), 0, 0);
     if hdr_len >= effective_ceiling {
         return Ok(None);
     }
@@ -1088,32 +1234,6 @@ fn finish_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
         emit_raw_into(residuals, total_residual_bytes, raw.group_offsets, builder)?,
         None,
     ))
-}
-
-/// MDL residual emitter across optional `Symbol` (with optional in-memory table reuse), deferred
-/// `SkeletonNibble16`/`Nibble16`/`Radix64`, `RowLz`, and `Raw`, streaming directly into `builder`
-/// with LIFO checkpoint rollback on loss.
-pub(super) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
-    residuals: &R,
-    raw: RawResidualSpec,
-    ctx: &mut SymbolEmitCtx<'_>,
-    deferred_radix: Option<DeferredRadix>,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
-    let total_residual_bytes = u64_to_usize(raw.total_bytes);
-    let raw_wire =
-        wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw.group_offsets);
-    let cp = builder.checkpoint();
-    let symbol_emitted =
-        emit_cached_or_local_symbol(residuals, total_residual_bytes, raw_wire, ctx, cp, builder)?;
-    finish_symbol_or_radix_or_raw_into(
-        residuals,
-        raw,
-        raw_wire,
-        symbol_emitted,
-        (deferred_radix, ctx.config.allow_row_lz(), cp),
-        builder,
-    )
 }
 
 /// Stream raw literal residuals directly into `SLOT_RESIDUALS` in `builder`, fusing `all_ascii`.

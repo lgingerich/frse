@@ -15,16 +15,14 @@
 
 use std::borrow::Cow;
 
-use super::COMPACT_ANCHOR_MIN_BYTES;
 use super::anchor::{delta16_const_prefix_worthwhile, for_each_delta16_group_row_stripped};
-use super::inspect::{
-    AnchorSample, CHUNK_ROWS, extrapolate_whole_dictionary_cardinality, scale_bytes,
-};
+use super::inspect::{AnchorSample, CHUNK_ROWS};
 use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_sample_with_kept};
 use super::residual::{
-    PrebuiltRadix, RadixWireCount, count_radix4_wire_with_candidate, count_radix64_wire,
+    PrebuiltRadix, RadixCountEstimate, RadixCountScale, estimate_best_radix_count_with_candidate,
 };
-use crate::codecs::radix::{RadixSample, discover_radix64_sample};
+use super::wire_cost::{self, COMPACT_ANCHOR_MIN_BYTES, FramedPrefixSpec, scale_bytes};
+use crate::codecs::radix::RadixSample;
 use crate::codecs::symbol::{
     LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, PHRASE_LEN_MAX,
     estimate_sample_savings,
@@ -33,13 +31,7 @@ use crate::config::{
     CodecConfig, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_MAX_DISTINCT,
 };
 use crate::page::codec::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
-use crate::page::encode::wire_cost::{self, FramedPrefixSpec};
-use crate::util::input::RowSource;
 use crate::util::{narrow, u64_to_usize};
-
-/// Blocks below this estimated uncompressed byte volume cap `SymbolTable::train` rounds to 2 via
-/// [`effective_block_config`](super::effective_block_config).
-pub(super) const SMALL_BLOCK_BYTES_MAX: usize = 16 * 1024;
 
 /// Required algebraic wire ratio (`W_wd < W_framed * 0.96`) for `WholeDictionary` to outweigh
 /// dictionary deduplication/sorting cost and decode indirection.
@@ -113,16 +105,6 @@ pub(super) enum BlockPlan {
     WholeDictionary,
     /// Tier 1 / Tier 2 framed page.
     Framed(FramedPlan),
-}
-
-/// Result of counting the best `Radix4` / `Radix64` residual wire size via `CountingPforSink`
-/// (shared between Tier 1 and `estimate.rs`).
-#[derive(Clone, Copy)]
-pub(super) struct RadixCountEstimate {
-    pub(super) wire_len: u64,
-    pub(super) mode: ResidualMode,
-    pub(super) has_exceptions: bool,
-    pub(super) high_entropy: bool,
 }
 
 /// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`, also returning any
@@ -484,7 +466,7 @@ fn select_tier0_whole_dictionary(
     if sample.unique_rows.len() >= sampled_valid {
         return false;
     }
-    let (est_distinct_valid, est_unique_bytes) = extrapolate_whole_dictionary_cardinality(sample);
+    let (est_distinct_valid, est_unique_bytes) = sample.extrapolate_whole_dictionary_cardinality();
     let est_total_distinct = est_distinct_valid + usize::from(sample.has_nulls());
     if est_total_distinct >= target_row_count
         || est_total_distinct > WHOLE_DICTIONARY_MAX_DISTINCT
@@ -542,105 +524,6 @@ fn select_tier0_whole_dictionary(
 // ================================================================================================
 // Tier 1: Tail-Filtered Prefix-Aware Radix (`CountingPforSink`, Zero BPE)
 // ================================================================================================
-
-/// Scaling parameters for [`estimate_best_radix_count`] (fixed-width fields only).
-#[derive(Clone, Copy)]
-pub(super) struct RadixCountScale {
-    pub(super) sample_bytes: u64,
-    pub(super) target_row_count: u32,
-    pub(super) valid_count: u32,
-    pub(super) scale: f64,
-}
-
-#[inline]
-fn scale_radix_count_estimate(
-    wc: RadixWireCount,
-    high_entropy: bool,
-    scaling: RadixCountScale,
-) -> RadixCountEstimate {
-    let wire_len = wire_cost::radix_residual_wire_len(
-        scaling.target_row_count as usize,
-        wc.meta_bytes as usize,
-        scale_bytes(u64_to_usize(wc.payload_bytes), scaling.scale),
-        scale_bytes(u64_to_usize(wc.exception_wire_bytes), scaling.scale),
-    ) as u64;
-    RadixCountEstimate {
-        wire_len,
-        mode: wc.mode,
-        has_exceptions: wc.exception_wire_bytes > 0,
-        high_entropy,
-    }
-}
-
-/// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
-/// `residual_rows` scaled by `scaling.scale`, also returning the winning [`PrebuiltRadix`] so
-/// Tier-1 emission never re-runs discovery or entropy checks. Skips `Radix64` whenever `Radix4`
-/// succeeds with zero exceptions (`16 + ceil(L/2) < 64 + ceil(3L/4)` for every `L >= 0`).
-fn estimate_best_radix_count_with_candidate<'a, R: RowSource<'a>>(
-    residual_rows: &R,
-    radix_sample: &RadixSample<'_>,
-    radix4_entropy_fallback: Option<&RadixSample<'_>>,
-    scaling: RadixCountScale,
-) -> Option<(RadixCountEstimate, PrebuiltRadix)> {
-    let total_sample_bytes = u64_to_usize(scaling.sample_bytes);
-    if total_sample_bytes == 0 || !radix_sample.tail_admits_radix(scaling.valid_count as usize) {
-        return None;
-    }
-    let mut best: Option<(RadixCountEstimate, PrebuiltRadix)> = None;
-
-    if let Some((wc, high_entropy, candidate)) = count_radix4_wire_with_candidate(
-        residual_rows,
-        radix_sample,
-        radix4_entropy_fallback,
-        total_sample_bytes,
-    ) {
-        best = Some((
-            scale_radix_count_estimate(wc, high_entropy, scaling),
-            PrebuiltRadix::Radix4(candidate),
-        ));
-    }
-
-    // Exception-free 4-bit Radix strictly dominates 6-bit Radix64 (`16 + ceil(L/2) < 64 + ceil(3L/4)`).
-    if best.as_ref().is_none_or(|(cur, _)| cur.has_exceptions)
-        && let Some(candidate) = discover_radix64_sample(radix_sample)
-    {
-        let high_entropy = candidate.high_entropy;
-        if let Some(wc) = count_radix64_wire(
-            residual_rows,
-            total_sample_bytes,
-            total_sample_bytes,
-            candidate.clone(),
-        ) {
-            let est = scale_radix_count_estimate(wc, high_entropy, scaling);
-            if best
-                .as_ref()
-                .is_none_or(|(cur, _)| est.wire_len < cur.wire_len)
-            {
-                best = Some((est, PrebuiltRadix::Radix64(candidate)));
-            }
-        }
-    }
-
-    best
-}
-
-/// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
-/// `residual_rows` scaled by `scaling.scale`, preferring 4-bit Radix over 6-bit Radix when smaller.
-/// Shared by Tier-1 planning and `estimate.rs`.
-pub(super) fn estimate_best_radix_count<'a, R: RowSource<'a>>(
-    residual_rows: &R,
-    radix_sample: &RadixSample<'_>,
-    radix4_entropy_fallback: Option<&RadixSample<'_>>,
-    scaling: RadixCountScale,
-) -> Option<RadixCountEstimate> {
-    estimate_best_radix_count_with_candidate(
-        residual_rows,
-        radix_sample,
-        radix4_entropy_fallback,
-        scaling,
-    )
-    .map(|(est, _)| est)
-}
 
 /// Candidate priced by Tier 1 (`compare_wire` adds the 4-byte directory entry delta for any extra
 /// `CONST_PREFIX` / `AUX` slot so candidates with different slot counts compare apples-to-apples).
@@ -1327,7 +1210,7 @@ fn plan_tier2_framed(
 
 #[cfg(test)]
 mod tests {
-    use super::super::inspect::{GOLDEN_RATIO_64, collect_anchor_sample, smooth_chunk_count};
+    use super::super::inspect::{GOLDEN_RATIO_64, smooth_chunk_count};
     use super::*;
     use crate::util::input::SliceRows;
     use crate::{CodecConfig, DecodeOptions, FrseCodec, FrsePage};
@@ -1343,7 +1226,7 @@ mod tests {
         for row_count in [4_096usize, 16_384, 65_536, 262_144] {
             let expected_chunks = smooth_chunk_count(row_count, row_count, row_count * 8);
             let sample =
-                collect_anchor_sample(&SliceRows::new(&all_refs[..row_count], None).expect("rows"));
+                AnchorSample::collect(&SliceRows::new(&all_refs[..row_count], None).expect("rows"));
             assert_eq!(sample.chunk_count as usize, expected_chunks);
             assert_eq!(sample.sampled_slots as usize, expected_chunks * CHUNK_ROWS);
             assert_ne!(
@@ -1372,7 +1255,7 @@ mod tests {
             .map(|i| url_pool[(i * 13) % url_pool.len()].as_slice())
             .collect();
         let url_sample =
-            collect_anchor_sample(&SliceRows::new(&repeated_urls, None).expect("rows"));
+            AnchorSample::collect(&SliceRows::new(&repeated_urls, None).expect("rows"));
         assert_eq!(
             plan_block(&url_sample, &config, WholeDictionaryCandidate::Included),
             BlockPlan::WholeDictionary,
@@ -1400,7 +1283,7 @@ mod tests {
             .collect();
         let bimodal_refs: Vec<&[u8]> = bimodal_storage.iter().map(Vec::as_slice).collect();
         let bimodal_sample =
-            collect_anchor_sample(&SliceRows::new(&bimodal_refs, None).expect("rows"));
+            AnchorSample::collect(&SliceRows::new(&bimodal_refs, None).expect("rows"));
         assert_ne!(
             plan_block(&bimodal_sample, &config, WholeDictionaryCandidate::Included),
             BlockPlan::WholeDictionary,
@@ -1414,7 +1297,7 @@ mod tests {
 
         // Tiny 4-row distinct ASCII block (24 B total, 20 distinct bytes): sym_wire_floor >= 64 > 24.
         let tiny: &[&[u8]] = &[b"abcdef", b"ghijkl", b"mnopqr", b"stuvwx"];
-        let tiny_sample = collect_anchor_sample(&SliceRows::new(tiny, None).expect("rows"));
+        let tiny_sample = AnchorSample::collect(&SliceRows::new(tiny, None).expect("rows"));
         assert_eq!(
             plan_block(&tiny_sample, &config, WholeDictionaryCandidate::Included),
             BlockPlan::Framed(FramedPlan::Direct { skip_symbol: true })
@@ -1423,7 +1306,7 @@ mod tests {
         // Single 256-byte repetitive row (1 distinct byte): sym_wire_floor = 38 << 256 -> trains!
         let rep = vec![b'a'; 256];
         let single: &[&[u8]] = &[rep.as_slice()];
-        let single_sample = collect_anchor_sample(&SliceRows::new(single, None).expect("rows"));
+        let single_sample = AnchorSample::collect(&SliceRows::new(single, None).expect("rows"));
         assert_eq!(
             plan_block(&single_sample, &config, WholeDictionaryCandidate::Included),
             BlockPlan::Framed(FramedPlan::Direct { skip_symbol: false })
@@ -1447,7 +1330,7 @@ mod tests {
             })
             .collect();
         let long_refs: Vec<&[u8]> = long_storage.iter().map(Vec::as_slice).collect();
-        let long_sample = collect_anchor_sample(&SliceRows::new(&long_refs, None).expect("rows"));
+        let long_sample = AnchorSample::collect(&SliceRows::new(&long_refs, None).expect("rows"));
         assert_eq!(long_sample.sampled_slots as usize, 64);
 
         let codec = FrseCodec::default();
@@ -1541,7 +1424,7 @@ mod tests {
             })
             .collect();
         let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
-        let hex_sample = collect_anchor_sample(&SliceRows::new(&hex_refs, None).expect("rows"));
+        let hex_sample = AnchorSample::collect(&SliceRows::new(&hex_refs, None).expect("rows"));
         let (plan, prebuilt) = plan_block_for_encode(
             &hex_sample,
             &config,
@@ -1595,7 +1478,7 @@ mod tests {
         handles.dedup();
         let handle_refs: Vec<&[u8]> = handles.iter().map(Vec::as_slice).collect();
         let handle_sample =
-            collect_anchor_sample(&SliceRows::new(&handle_refs, None).expect("rows"));
+            AnchorSample::collect(&SliceRows::new(&handle_refs, None).expect("rows"));
         assert!(
             handle_sample.delta16_saved_bytes > 0 && handle_sample.delta16_split_rows > 0,
             "short-LCP handles must exercise mid-row Delta16 splits"
@@ -1631,7 +1514,7 @@ mod tests {
             .collect();
         paths.sort();
         let path_refs: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
-        let path_sample = collect_anchor_sample(&SliceRows::new(&path_refs, None).expect("rows"));
+        let path_sample = AnchorSample::collect(&SliceRows::new(&path_refs, None).expect("rows"));
         let path_plan = plan_block(&path_sample, &config, WholeDictionaryCandidate::Excluded);
         assert!(
             matches!(path_plan, BlockPlan::Framed(FramedPlan::Delta16 { .. })),
@@ -1649,7 +1532,7 @@ mod tests {
         let rows: Vec<&[u8]> = (0..16_384usize)
             .map(|i| labels[(i / 128) % labels.len()])
             .collect();
-        let sample = collect_anchor_sample(&SliceRows::new(&rows, None).expect("rows"));
+        let sample = AnchorSample::collect(&SliceRows::new(&rows, None).expect("rows"));
         assert_eq!(
             plan_block(&sample, &config, WholeDictionaryCandidate::Included),
             BlockPlan::WholeDictionary,
@@ -1684,7 +1567,7 @@ mod tests {
 
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let rows = SliceRows::new(&refs, None).expect("rows");
-        let sample = collect_anchor_sample(&rows);
+        let sample = AnchorSample::collect(&rows);
         assert_ne!(
             plan_block(&sample, &config, WholeDictionaryCandidate::Included),
             BlockPlan::WholeDictionary,
@@ -1732,7 +1615,7 @@ mod tests {
         // followed by variable-length mixed-alphabet filenames (so Tier 2 decides, not Radix).
         let unique_urls = synthetic_twimg_urls(2_048);
         let unique_refs: Vec<&[u8]> = unique_urls.iter().map(Vec::as_slice).collect();
-        let dict_sample = collect_anchor_sample(&SliceRows::new(&unique_refs, None).expect("rows"));
+        let dict_sample = AnchorSample::collect(&SliceRows::new(&unique_refs, None).expect("rows"));
         let framed_cfg = config.with_whole_dictionary(false);
         let (sorted_plan, _) = plan_block_for_encode(
             &dict_sample,
@@ -1863,7 +1746,7 @@ mod tests {
         storage.sort();
         storage.dedup();
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+        let sample = AnchorSample::collect(&SliceRows::new(&refs, None).expect("rows"));
         let config = CodecConfig::default()
             .with_whole_dictionary(false)
             .with_force_delta16(true);

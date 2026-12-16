@@ -13,6 +13,7 @@ use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
     sparse_group_wire_len,
 };
+use crate::config::CodecConfig;
 use crate::page::codec::{AnchorMode, ResidualMode};
 use crate::page::layout::{CHECKSUM_BYTES, header_and_dir_bytes};
 use crate::util::wire::{
@@ -25,6 +26,37 @@ use crate::util::{f64_to_usize, u64_to_usize};
 const INDEXED_PACKED_CONSTANT_BYTES: usize = 1 + size_of::<u32>();
 /// `IndexedPackedU32` per-group directory entry: `(wire_offset: u32, cumulative_sum: u32)`.
 const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
+
+/// Fewest dictionary bytes worth attempting compressed framed encoding on `WholeDictionary`'s
+/// embedded `dict_page` instead of zero-copy `Direct + Raw`.
+pub(super) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
+
+/// Blocks below this estimated uncompressed byte volume cap `SymbolTable::train` rounds to 2 via
+/// [`effective_block_config`].
+pub(super) const SMALL_BLOCK_BYTES_MAX: usize = 16 * 1024;
+
+/// Cap symbol training rounds to 2 on blocks below [`SMALL_BLOCK_BYTES_MAX`] so small blocks do
+/// not spend multi-round training overhead on tiny inputs.
+#[inline]
+#[must_use]
+pub(super) fn effective_block_config(
+    config: &CodecConfig,
+    estimated_raw_bytes: usize,
+) -> CodecConfig {
+    if estimated_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
+        config.with_probe_limits(config.symbols_max(), 2)
+    } else {
+        *config
+    }
+}
+
+/// Extrapolate a sampled byte count to the full block: `bytes * scale`, rounded to the nearest
+/// byte.
+#[inline]
+#[must_use]
+pub(super) fn scale_bytes(bytes: usize, scale: f64) -> usize {
+    f64_to_usize(((bytes as f64) * scale).round())
+}
 
 /// Exact wire bytes of the compact `16 + 4*k` header + section directory for `section_count`
 /// present sections.
@@ -509,10 +541,21 @@ pub(super) const fn symbol_residual_total_wire_len(
     symbol_table_wire_len + symbol_residual_section_wire_len(stream_bytes, tok_counts_wire_len)
 }
 
+/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::RowLz`:
+/// `dict_len (2) + dict_bytes + stream_len (4) + stream_bytes + offsets_wire_len`.
+#[inline]
+#[must_use]
+pub(super) const fn row_lz_residual_wire_len(
+    dict_len: usize,
+    stream_len: usize,
+    offsets_wire_len: usize,
+) -> usize {
+    size_of::<u16>() + dict_len + size_of::<u32>() + stream_len + offsets_wire_len
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CodecConfig;
     use crate::page::layout::{
         FramedLayout, ResidualLayout, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_EXCEPTIONS,
         SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, SLOT_VALIDITY,
