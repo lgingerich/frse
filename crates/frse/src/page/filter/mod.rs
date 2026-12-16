@@ -25,8 +25,6 @@ use super::{
     radix_row_lcp_case, radix_row_starts_with_case, slice_cmp_lcp, sorted_binary_search,
     sorted_partition_point_le, sorted_partition_point_lt,
 };
-use crate::block::DELTA16_GROUP_SIZE;
-use crate::block::layout::ResidualLayout;
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::radix::{
     NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet, Radix64SimdRegisters, RadixExceptions,
@@ -42,6 +40,8 @@ use crate::codecs::symbol::{
     symbol_early_exit_eq, symbol_early_exit_lcp, symbol_early_exit_starts_with,
 };
 use crate::errors::FrseError;
+use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::layout::ResidualLayout;
 use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit, word_tail_mask,
 };
@@ -56,20 +56,20 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 mod contains;
 mod delta16;
 mod eq_in;
+mod fallback;
 mod like;
 mod prefix_suffix;
 mod radix;
 mod range;
-mod rows;
 
 use contains::*;
 use delta16::*;
 use eq_in::*;
+use fallback::*;
 use like::*;
 use prefix_suffix::*;
 use radix::*;
 use range::*;
-use rows::*;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
 

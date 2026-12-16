@@ -570,8 +570,8 @@ pub(super) fn eval_ends_with_delta16_symbol_group<const IGNORE_ASCII_CASE: bool>
 pub(super) fn filter_ends_with_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
     scan: FramedScan<'_>,
     (symbol_table, payload): (
-        crate::block::layout::SectionSpan,
-        crate::block::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
     ),
     plens: IndexedPackedU32<'_>,
     suffix: &[u8],

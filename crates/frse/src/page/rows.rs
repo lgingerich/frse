@@ -6,10 +6,10 @@ use super::{
     FramedPage, FrsePage, GroupLens, PageKind, RadixGroupBuf, delta16_backward_walk,
     for_each_packed_range_chunk, radix_row_starts_with,
 };
-use crate::block::layout::{ResidualLayout, SectionSpan};
 use crate::codecs::row_lz::{decode_row_lz, decode_row_lz_prefix};
 use crate::codecs::symbol::{symbol_early_exit_eq, symbol_early_exit_starts_with};
 use crate::errors::FrseError;
+use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;

@@ -88,20 +88,20 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-mod block;
 mod codecs;
 mod config;
 mod errors;
+mod page;
 mod util;
 
-#[doc(hidden)]
-pub use block::{AnchorMode, ResidualMode};
-pub use block::{
-    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage, PageDecoder, PageFilter,
-    PagePruner, PageRows, SizeEstimate, WholeDictView,
-};
 #[doc(hidden)]
 pub use codecs::symbol::SymbolWidth;
 pub use config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX, CodecConfig};
 pub use errors::FrseError;
+#[doc(hidden)]
+pub use page::{AnchorMode, ResidualMode};
+pub use page::{
+    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage, PageDecoder, PageFilter,
+    PagePruner, PageRows, SizeEstimate, WholeDictView,
+};
 pub use util::input::ColumnOffset;

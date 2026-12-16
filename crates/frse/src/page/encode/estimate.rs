@@ -20,12 +20,12 @@ use super::select::{
     plan_block, plan_block_scaled,
 };
 use super::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
-use crate::block::wire_cost::{self, FramedPrefixSpec, FramedSectionSpec};
-use crate::block::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::codecs::radix::RadixSample;
 use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
 use crate::codecs::symbol::{EncodeScratch, SymbolProbeOptions, SymbolProbeResult, SymbolTable};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
+use crate::page::encode::wire_cost::{self, FramedPrefixSpec, FramedSectionSpec};
+use crate::page::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::util::bytes::lcp_len;
 use crate::util::input::{RowSource, SliceRows};
 use crate::util::sample::{LongRowTiler, RowTilePlan, for_each_coprime_phase, visit_strided_rows};
@@ -40,17 +40,17 @@ const ESTIMATE_EMPTY_ROWS_CAP: usize = 4_096;
 /// Estimated compressed body wire size and winning modes produced by `Inspect + Plan` (without
 /// emitting payloads), powering [`FrseEncoder::estimate`](crate::FrseEncoder::estimate).
 #[derive(Debug, Clone, Copy)]
-pub(in crate::block) struct ModeEstimate {
+pub(in crate::page) struct ModeEstimate {
     /// Estimated section payload bytes excluding the compact header/dir, validity bitmap, and
     /// optional 4-byte CRC32C checksum.
-    pub(in crate::block) body_wire_bytes: u64,
-    pub(in crate::block) anchor_mode: AnchorMode,
-    pub(in crate::block) residual_mode: ResidualMode,
-    pub(in crate::block) prefix: FramedPrefixSpec,
-    pub(in crate::block) has_exceptions: bool,
+    pub(in crate::page) body_wire_bytes: u64,
+    pub(in crate::page) anchor_mode: AnchorMode,
+    pub(in crate::page) residual_mode: ResidualMode,
+    pub(in crate::page) prefix: FramedPrefixSpec,
+    pub(in crate::page) has_exceptions: bool,
     /// True iff `[7] RESIDUALS` is present for a `ResidualMode::Raw` page (`emit_raw_into` omits
     /// `[7] RESIDUALS` when `total_residual_bytes == 0`, e.g., exact `const_prefix` pages).
-    pub(in crate::block) has_raw_payload: bool,
+    pub(in crate::page) has_raw_payload: bool,
 }
 
 impl ModeEstimate {
@@ -135,7 +135,7 @@ impl EstimateTarget {
 
 /// Run the exact same zero-BPE planner as [`plan_block`], then estimate the winning mode's
 /// compressed body wire size without emitting payloads.
-pub(in crate::block) fn estimate_block_mode<'a, R: RowSource<'a>>(
+pub(in crate::page) fn estimate_block_mode<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &AnchorSample<'a>,
     config: &CodecConfig,

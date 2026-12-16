@@ -1,26 +1,5 @@
-//! Core FRSE columnar string page ([`FrseCodec`], [`FrseBuf`], [`FrsePage`]) orchestrating
-//! Stage 1 framing (`WholeDictionary`, `Delta16`, `Direct`), uniform Stage 2 residual coding,
-//! compact `16 + 4*k`-byte directory-indexed wire serialization, SIMD decoding, and
-//! compressed-domain queries.
-//!
-//! Submodules:
-//! - [`layout`]: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire header, section directory,
-//!   [`DecodeOptions`], and `Copy` layout state machine.
-//! - [`wire_cost`]: Single-source-of-truth wire-length formulas shared across planner and emitters.
-//! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
-//! - [`page`]: Zero-copy [`FrsePage`], generic buffer owner [`FrseBuf`], [`PageDecoder`],
-//!   [`PageFilter`], [`PagePruner`], [`PageRows`], and [`WholeDictView`].
-
-mod encode;
-mod layout;
-mod page;
-pub(in crate::block) mod wire_cost;
-
-pub use layout::DecodeOptions;
-pub use page::{
-    FrseBuf, FrseEncoder, FrsePage, PageDecoder, PageFilter, PagePruner, PageRows, SizeEstimate,
-    WholeDictView,
-};
+//! Top-level codec entry point ([`FrseCodec`]), zero-copy [`EncodeInput`] descriptors, and
+//! stage mode enums ([`AnchorMode`], [`ResidualMode`]).
 
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
@@ -73,13 +52,13 @@ pub struct FrseCodec {
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeInput<'a> {
-    source: EncodeSource<'a>,
-    validity: Option<&'a [u8]>,
-    validity_bit_offset: u64,
+    pub(super) source: EncodeSource<'a>,
+    pub(super) validity: Option<&'a [u8]>,
+    pub(super) validity_bit_offset: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum EncodeSource<'a> {
+pub(super) enum EncodeSource<'a> {
     Slices(&'a [&'a [u8]]),
     Offsets {
         data: &'a [u8],

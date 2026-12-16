@@ -1,36 +1,71 @@
-//! Direct encode-to-wire ([`FrseEncoder`], [`FrseCodec::encode`], [`FrseCodec::encode_with`])
-//! emitting the compact `16 + 4*k`-byte directory-indexed `FRSE` (`version = 1`) wire format
-//! directly into [`FrseBuf<Vec<u8>>`] or a caller-owned `Vec<u8>`.
+//! Two-stage FRSE page encoding pipeline ([`FrseEncoder`], [`FrseCodec::encode`],
+//! [`FrseCodec::encode_with`]) emitting the compact `16 + 4*k`-byte directory-indexed `FRSE`
+//! (`version = 1`) wire format directly into [`FrseBuf<Vec<u8>>`] or a caller-owned `Vec<u8>`.
+//!
+//! Submodules:
+//! - [`wire_cost`]: Single-source-of-truth wire-length formulas shared across planner, estimator,
+//!   and emitters.
+//! - [`inspect`]: Contiguous 64-row stratified chunk sampling (`AnchorSample`) and Chao2
+//!   cardinality extrapolation.
+//! - [`select`]: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`) across Stage 1 and
+//!   Tier-1 prefix-aware `Radix`.
+//! - [`estimate`]: Block-wide wire-size estimation powering [`FrseEncoder::estimate`].
+//! - [`anchor`]: Stage 1 builders (`WholeDictionary` deduplication, `const_prefix` verification,
+//!   and `Delta16` prefix deltas).
+//! - [`radix_prefix`]: Backward-from-tail prefix discovery and emission for `RadixMultiPrefix`.
+//! - [`residual`]: Stage 2 builders (radix 4-bit/6-bit packing, single-turn symbol training, and
+//!   exact checkpoint-rollback residual selection).
 
-use super::{FrseBuf, FrsePage};
-use crate::block::encode::anchor::{
+mod anchor;
+mod estimate;
+mod inspect;
+mod radix_prefix;
+mod residual;
+mod select;
+mod wire_cost;
+
+use anchor::{
     ConstPrefixStripped, Delta16Anchors, Delta16Residuals, ExactConstPrefix,
     SortedWholeDictionaryAnchors, deduplicate_whole_dictionary_rows,
     delta16_const_prefix_worthwhile, detect_exact_const_prefix, encode_delta16_prefix_lens,
 };
-use crate::block::encode::estimate::{ModeEstimate, estimate_block_mode};
-use crate::block::encode::inspect::{AnchorSample, collect_anchor_sample};
-use crate::block::encode::radix_prefix::{
+use estimate::{ModeEstimate, estimate_block_mode};
+use inspect::{AnchorSample, collect_anchor_sample};
+use radix_prefix::{
     DeferredRadixMultiPrefix, RadixMultiPrefixResult, try_discover_and_emit_radix_multi_prefix,
     try_emit_radix_multi_prefix_with_kept, try_replace_with_deferred_radix_multi_prefix,
 };
-use crate::block::encode::residual::{
+use residual::{
     CachedSymbolTable, DeferredRadix, EmittedResidual, FastResidual, PendingSymbolCache,
     RadixBudget, RawResidualSpec, SymbolEmitCtx, emit_fast_residual_into, emit_or_defer_radix_step,
     emit_raw_into, emit_symbol_or_radix_or_raw_into, try_emit_prebuilt_radix_into,
 };
-use crate::block::encode::select::{
-    BlockPlan, FramedPlan, PrebuiltRadixPlan, WholeDictionaryCandidate, plan_block_for_encode,
+use select::{
+    BlockPlan, FramedPlan, PrebuiltRadixPlan, SMALL_BLOCK_BYTES_MAX, WholeDictionaryCandidate,
+    plan_block_for_encode,
 };
-use crate::block::encode::{COMPACT_ANCHOR_MIN_BYTES, effective_block_config};
-use crate::block::layout::{
+
+use super::layout::{
     BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CHECKSUM,
     FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, FLAG_RADIX_MULTI_PREFIX,
     FLAG_SORTED_UNIQUE, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS,
     SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
 };
-use crate::block::wire_cost;
-use crate::block::{AnchorMode, EncodeInput, EncodeSource, FrseCodec, ResidualMode};
+use super::{AnchorMode, EncodeInput, EncodeSource, FrseBuf, FrseCodec, FrsePage, ResidualMode};
+
+/// Fewest dictionary bytes worth attempting compressed framed encoding on `WholeDictionary`'s
+/// embedded `dict_page` instead of zero-copy `Direct + Raw`.
+const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
+
+/// Cap symbol training rounds to 2 on blocks below [`SMALL_BLOCK_BYTES_MAX`] so small blocks do
+/// not spend multi-round training overhead on tiny inputs.
+fn effective_block_config(config: &CodecConfig, estimated_raw_bytes: usize) -> CodecConfig {
+    if estimated_raw_bytes < SMALL_BLOCK_BYTES_MAX && config.train_rounds() > 2 {
+        config.with_probe_limits(config.symbols_max(), 2)
+    } else {
+        *config
+    }
+}
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
 use crate::codecs::symbol::EncodeScratch;
@@ -296,7 +331,7 @@ impl FrseCodec {
     /// [`BLOCK_ROWS_MAX`](crate::BLOCK_ROWS_MAX) or
     /// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX).
     pub fn encode_with(&self, input: EncodeInput<'_>) -> Result<FrseBuf<Vec<u8>>, FrseError> {
-        FrseEncoder::with_config(self.config)
+        FrseEncoder::with_config(self.config())
             .with_symbol_cache(false)
             .encode(input)
     }
@@ -1340,7 +1375,7 @@ fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: 
 mod tests {
     use super::*;
     use crate::DecodeOptions;
-    use crate::block::layout::WIRE_HEADER_LEN;
+    use crate::page::layout::WIRE_HEADER_LEN;
 
     #[test]
     fn frse_encoder_encode_into_reuses_buffer_without_shrinking_and_matches_encode() {
@@ -1675,5 +1710,63 @@ mod tests {
             "sparse-null estimate {} must track actual {sparse_actual}",
             sparse_est.estimated_bytes(),
         );
+    }
+
+    #[test]
+    fn whole_dictionary_mid_encode_abort_falls_back_cleanly_to_framed() {
+        use super::inspect::{smooth_chunk_count, stratified_chunk_start};
+        use super::select::plan_block;
+        use crate::DecodeOptions;
+
+        let config = CodecConfig::default();
+        let codec = FrseCodec::with_config(config);
+        let mk_row = |mut h: u64| -> Vec<u8> {
+            (0..12)
+                .map(|_| {
+                    h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    33 + ((h >> 56) as u8 % 90)
+                })
+                .collect()
+        };
+
+        // Construct blocks whose sampled 64-row chunks repeat strongly (causing Tier 0 to select
+        // WholeDictionary), while unsampled rows are all distinct (triggering mid-encode abort and
+        // clean re-planning with WholeDictionaryCandidate::Excluded).
+        for (row_count, pool) in [(4096usize, 300usize), (4096, 4)] {
+            let c_eff = smooth_chunk_count(row_count, row_count, row_count * 12);
+            let mut sampled = vec![false; row_count];
+            for k in 0..c_eff {
+                let s = stratified_chunk_start(row_count, c_eff, k);
+                sampled[s..s + 64].fill(true);
+            }
+            let mut seq = 0usize;
+            let storage: Vec<Vec<u8>> = sampled
+                .iter()
+                .enumerate()
+                .map(|(i, &is_s)| {
+                    if is_s {
+                        let id = seq % pool;
+                        seq += 1;
+                        mk_row((id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    } else {
+                        mk_row((i as u64 + 1_000_000).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    }
+                })
+                .collect();
+            let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+            let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+            assert_eq!(
+                plan_block(&sample, &config, WholeDictionaryCandidate::Included),
+                BlockPlan::WholeDictionary
+            );
+            let buf = codec.encode(&refs).expect("encode");
+            assert_ne!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+            let decoded = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("wire");
+            let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
+            decoded.decode().all(&mut bytes, &mut offsets);
+            for (i, &exp) in refs.iter().enumerate() {
+                assert_eq!(&bytes[offsets[i] as usize..offsets[i + 1] as usize], exp);
+            }
+        }
     }
 }

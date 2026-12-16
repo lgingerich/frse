@@ -24,8 +24,6 @@ use super::radix_prefix::{RadixMultiPrefixEstimate, estimate_radix_multi_prefix_
 use super::residual::{
     PrebuiltRadix, RadixWireCount, count_radix4_wire_with_candidate, count_radix64_wire,
 };
-use crate::block::wire_cost::{self, FramedPrefixSpec};
-use crate::block::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::codecs::radix::{RadixSample, discover_radix64_sample};
 use crate::codecs::symbol::{
     LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, PHRASE_LEN_MAX,
@@ -34,6 +32,8 @@ use crate::codecs::symbol::{
 use crate::config::{
     CodecConfig, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_MAX_DISTINCT,
 };
+use crate::page::encode::wire_cost::{self, FramedPrefixSpec};
+use crate::page::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::util::input::RowSource;
 use crate::util::{narrow, u64_to_usize};
 
@@ -55,7 +55,7 @@ const TIER2_LP_HEADS_MAX: usize = 2_048;
 
 /// Whether [`plan_block`] may select `WholeDictionary`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::block) enum WholeDictionaryCandidate {
+pub(in crate::page) enum WholeDictionaryCandidate {
     Included,
     /// `WholeDictionary` is excluded (recursive `dict_page` or mid-encode abort fallback).
     Excluded,
@@ -64,20 +64,20 @@ pub(in crate::block) enum WholeDictionaryCandidate {
 /// Zero-BPE wire estimate for a Tier-1 high-entropy `Radix` winner (`Direct`,
 /// `const_prefix + Direct`, `RadixMultiPrefix`, or `Delta16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::block) struct Tier1RadixEstimate {
-    pub(in crate::block) anchor_mode: AnchorMode,
-    pub(in crate::block) residual_mode: ResidualMode,
-    pub(in crate::block) prefix: FramedPrefixSpec,
-    pub(in crate::block) has_exceptions: bool,
+pub(in crate::page) struct Tier1RadixEstimate {
+    pub(in crate::page) anchor_mode: AnchorMode,
+    pub(in crate::page) residual_mode: ResidualMode,
+    pub(in crate::page) prefix: FramedPrefixSpec,
+    pub(in crate::page) has_exceptions: bool,
     /// Estimated section payload bytes excluding `[4] ROW_LENS`, header/dir, validity, and
     /// checksum (includes optional `CONST_PREFIX` / `AUX` + `RADIX_META` + `RESIDUALS` +
     /// optional `EXCEPTIONS`).
-    pub(in crate::block) payload_and_aux_wire_bytes: u64,
+    pub(in crate::page) payload_and_aux_wire_bytes: u64,
 }
 
 /// Framed (non-`WholeDictionary`) execution plan chosen by Tier 1 / Tier 2 of [`plan_block`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::block) enum FramedPlan {
+pub(in crate::page) enum FramedPlan {
     /// Tier 1 high-entropy `Radix` winner: emit directly at 500–1,000 MB/s without BPE.
     RadixFast(Tier1RadixEstimate),
     /// Tier 2 `Delta16` framed page (runs at most one `SymbolTable::train` unless `skip_symbol`).
@@ -87,7 +87,7 @@ pub(in crate::block) enum FramedPlan {
 }
 
 /// Pre-discovered Tier-1 fast-emit execution plan paired with [`FramedPlan::RadixFast`].
-pub(in crate::block) enum PrebuiltRadixPlan<'a> {
+pub(in crate::page) enum PrebuiltRadixPlan<'a> {
     /// Plain `Direct + Radix` (no `const_prefix`, no `RadixMultiPrefix`).
     DirectPlain(PrebuiltRadix),
     /// `const_prefix + Direct + Radix` (reusable whenever `exact_cp.len() == expected_cp_len`).
@@ -106,7 +106,7 @@ pub(in crate::block) enum PrebuiltRadixPlan<'a> {
 
 /// Stage-1 block plan returned by [`plan_block`] (zero heap allocations, zero BPE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::block) enum BlockPlan {
+pub(in crate::page) enum BlockPlan {
     /// Tier 0: Deduplicate rows into a recursive sorted `dict_page` + `MiniBlockIds`.
     /// On mid-encode budget abort, callers re-invoke [`plan_block`] with
     /// [`WholeDictionaryCandidate::Excluded`].
@@ -128,7 +128,7 @@ pub(super) struct RadixCountEstimate {
 /// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`, also returning any
 /// pre-discovered Tier-1 [`PrebuiltRadixPlan`] so emission skips redundant Radix discovery.
 #[must_use]
-pub(in crate::block) fn plan_block_for_encode<'a>(
+pub(in crate::page) fn plan_block_for_encode<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
@@ -146,7 +146,7 @@ pub(in crate::block) fn plan_block_for_encode<'a>(
 
 /// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`.
 #[must_use]
-pub(in crate::block) fn plan_block(
+pub(in crate::page) fn plan_block(
     sample: &AnchorSample<'_>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
@@ -1769,8 +1769,8 @@ mod tests {
             .expect("encode repeated twimg URLs");
         let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("open");
         assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
-        let crate::block::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } =
-            crate::block::layout::ValidatedLayout::parse(buf.as_bytes()).expect("parsed layout")
+        let crate::page::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } =
+            crate::page::layout::ValidatedLayout::parse(buf.as_bytes()).expect("parsed layout")
         else {
             panic!("expected WholeDictionary layout");
         };

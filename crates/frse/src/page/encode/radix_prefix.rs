@@ -21,14 +21,14 @@ use super::residual::{
     try_emit_deferred_radix_into,
 };
 use super::select::{RadixCountEstimate, RadixCountScale, estimate_best_radix_count};
-use crate::block::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
-use crate::block::page::write_radix_multi_prefix;
-use crate::block::wire_cost;
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{PFOR_ROWS_DIVISOR, RadixSample};
 use crate::codecs::symbol::{BranchInterval, mine_branch_intervals};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::errors::FrseError;
+use crate::page::encode::wire_cost;
+use crate::page::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
+use crate::page::write_radix_multi_prefix;
 use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
@@ -56,7 +56,7 @@ const OUTLIER_PREFIX_MAX: usize = 32;
 const ESTIMATE_RMP_CHUNKS_MAX: usize = 8;
 
 /// Full-block prefix assignment ready for `FLAG_RADIX_MULTI_PREFIX` emission.
-pub(in crate::block) struct MultiPrefixAssignment<'a> {
+pub(in crate::page) struct MultiPrefixAssignment<'a> {
     prefixes: Vec<&'a [u8]>,
     ids: Vec<u32>,
     mini_ids: MiniBlockIds,
@@ -66,14 +66,14 @@ pub(in crate::block) struct MultiPrefixAssignment<'a> {
 }
 
 /// Low-entropy `RadixMultiPrefix` candidate deferred to compete against `(const_prefix +) Symbol`.
-pub(in crate::block) struct DeferredRadixMultiPrefix<'a> {
+pub(in crate::page) struct DeferredRadixMultiPrefix<'a> {
     assignment: MultiPrefixAssignment<'a>,
     deferred_radix: DeferredRadix,
 }
 
 /// Outcome of [`try_discover_and_emit_radix_multi_prefix`] /
 /// [`try_emit_radix_multi_prefix_with_kept`].
-pub(in crate::block) enum RadixMultiPrefixResult<'a> {
+pub(in crate::page) enum RadixMultiPrefixResult<'a> {
     /// High-entropy `RadixMultiPrefix` already emitted (`SLOT_AUX`, `SLOT_RADIX_META`,
     /// `SLOT_RESIDUALS`, optional `SLOT_EXCEPTIONS`) into the builder.
     Emitted(EmittedResidual),
@@ -279,7 +279,7 @@ pub(super) fn estimate_radix_multi_prefix_sample_with_kept<'a>(
 
 /// Emit `FLAG_RADIX_MULTI_PREFIX` using already-discovered `kept_prefixes` (skipping sample
 /// discovery when Tier 1 already selected `RadixMultiPrefix`).
-pub(in crate::block) fn try_emit_radix_multi_prefix_with_kept<'a, R: RowSource<'a>>(
+pub(in crate::page) fn try_emit_radix_multi_prefix_with_kept<'a, R: RowSource<'a>>(
     rows: &R,
     kept_prefixes: &[&'a [u8]],
     ceiling_bytes: usize,
@@ -318,7 +318,7 @@ pub(in crate::block) fn try_emit_radix_multi_prefix_with_kept<'a, R: RowSource<'
 /// Discover multi-prefix buckets on `sample`, assign prefixes across `rows`, and either emit
 /// high-entropy `RadixMultiPrefix + Radix` directly into `builder` (when strictly beating
 /// `ceiling_bytes`) or return a deferred low-entropy candidate.
-pub(in crate::block) fn try_discover_and_emit_radix_multi_prefix<'a, R: RowSource<'a>>(
+pub(in crate::page) fn try_discover_and_emit_radix_multi_prefix<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &AnchorSample<'a>,
     ceiling_bytes: usize,
@@ -359,7 +359,7 @@ fn finish_radix_multi_prefix<'a>(
 /// `(const_prefix +) Symbol / Radix / Raw` branch (which occupies `branch_wire_bytes` starting at
 /// `branch_cp`), rolling `builder` back to `branch_cp` and emitting `RadixMultiPrefix` only when
 /// it strictly beats `branch_wire_bytes`.
-pub(in crate::block) fn try_replace_with_deferred_radix_multi_prefix<'a, R: RowSource<'a>>(
+pub(in crate::page) fn try_replace_with_deferred_radix_multi_prefix<'a, R: RowSource<'a>>(
     rows: &R,
     deferred: DeferredRadixMultiPrefix<'a>,
     branch_cp: BuilderCheckpoint,

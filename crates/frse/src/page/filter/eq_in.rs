@@ -452,7 +452,7 @@ pub(super) fn in_needles_len_range(
 
 pub(super) fn filter_in_direct_row_lz<const IGNORE_ASCII_CASE: bool>(
     scan: FramedScan<'_>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     needles: &[&[u8]],
     out: &mut [u64],
 ) -> Result<(), FrseError> {
@@ -793,8 +793,8 @@ pub(super) fn filter_delta16_in_candidates<const IGNORE_ASCII_CASE: bool>(
 pub(super) fn filter_in_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
     scan: FramedScan<'_>,
     (symbol_table, payload): (
-        crate::block::layout::SectionSpan,
-        crate::block::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
     ),
     plens: IndexedPackedU32<'_>,
     needles: &[&[u8]],

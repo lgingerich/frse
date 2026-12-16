@@ -1,8 +1,13 @@
-//! Zero-copy borrowed [`FrsePage`] and generic buffer-owning [`FrseBuf`] APIs over the compact
-//! `16 + 4*k`-byte directory-indexed `FRSE` (`version = 1`) wire format.
+//! Core FRSE columnar string page ([`FrseCodec`], [`FrseEncoder`], [`FrseBuf`], [`FrsePage`])
+//! over the compact `16 + 4*k`-byte directory-indexed `FRSE` (`version = 1`) wire format.
 //!
 //! Submodules:
-//! - [`encode`]: Direct encode-to-wire (`FrseCodec::encode`, `FrseCodec::encode_with`).
+//! - [`codec`]: [`FrseCodec`], [`EncodeInput`], [`AnchorMode`], [`ResidualMode`], and stage
+//!   constants (`DELTA16_GROUP_SIZE`).
+//! - [`layout`]: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire header, section directory,
+//!   [`DecodeOptions`], `ValidatedLayout`, and `WireBlockBuilder`.
+//! - [`encode`]: Two-stage page encoder (`FrseEncoder`, `inspect`, `select`, `estimate`,
+//!   `wire_cost`, Stage 1 `anchor`/`radix_prefix`, Stage 2 `residual`).
 //! - [`validate`]: Hardened zero-allocation `O(wire_bytes)` canonical validation (`open`).
 //! - [`decode`]: [`PageDecoder`] (`all`, `all_into`, `range`, `append_range`, `indices`, `mask`,
 //!   `row`, `row_into`).
@@ -12,9 +17,11 @@
 //! - [`filter`]: [`PageFilter`] (vectorized 64-bit bitmap filters with selection-mask pushdown,
 //!   ASCII case-insensitive mode, and unified `> 16B` `NfaFilter` 16-byte prefilter).
 
+mod codec;
 mod decode;
 mod encode;
 mod filter;
+mod layout;
 mod prune;
 mod rows;
 mod validate;
@@ -26,14 +33,6 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
-pub use decode::PageDecoder;
-pub use encode::{FrseEncoder, SizeEstimate};
-pub use filter::PageFilter;
-pub use prune::PagePruner;
-pub use rows::PageRows;
-
-use super::layout::{FramedAuxLayout, FramedLayout, ResidualLayout, SectionSpan, ValidatedLayout};
-use super::{AnchorMode, DELTA16_GROUP_SIZE, DecodeOptions, ResidualMode};
 use crate::codecs::mini_block::{MiniBlockIds, MiniBlockIdsView, group_row_count};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PackedAlphabet, RadixExceptions, SkeletonTemplate,
@@ -49,6 +48,15 @@ use crate::util::bytes::{ByteMask, lcp_len};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
+pub use codec::{AnchorMode, EncodeInput, FrseCodec, ResidualMode};
+use codec::{DELTA16_GROUP_SIZE, EncodeSource, WIRE_MAGIC, WIRE_VERSION};
+pub use decode::PageDecoder;
+pub use encode::{FrseEncoder, SizeEstimate};
+pub use filter::PageFilter;
+pub use layout::DecodeOptions;
+use layout::{FramedAuxLayout, FramedLayout, ResidualLayout, SectionSpan, ValidatedLayout};
+pub use prune::PagePruner;
+pub use rows::PageRows;
 
 const SYMBOL_TABLE_TLS_SLOTS: usize = 16;
 
@@ -1243,7 +1251,7 @@ impl<'a> SymbolPayloadView<'a> {
 }
 
 /// Maximum prefix entries permitted in a `FLAG_RADIX_MULTI_PREFIX` table (`2..=256`).
-pub(in crate::block) const RADIX_MULTI_PREFIX_MAX: usize = 256;
+pub(in crate::page) const RADIX_MULTI_PREFIX_MAX: usize = 256;
 
 /// Zero-copy view over `[5] AUX` when `FLAG_RADIX_MULTI_PREFIX` is set:
 /// `[prefix_count: u16 LE (2..=256)][prefix_offsets: [u32 LE; P + 1]][prefix_bytes][MiniBlockIds]`.
@@ -1418,7 +1426,7 @@ impl<'a> RadixMultiPrefixView<'a> {
 
 /// Serialize a `FLAG_RADIX_MULTI_PREFIX` `[5] AUX` section directly into `out`:
 /// `[prefix_count: u16 LE][prefix_offsets: [u32 LE; P+1]][prefix_bytes][MiniBlockIds]`.
-pub(in crate::block) fn write_radix_multi_prefix(
+pub(in crate::page) fn write_radix_multi_prefix(
     prefixes: &[&[u8]],
     mini_ids: &MiniBlockIds,
     out: &mut Vec<u8>,
@@ -2403,7 +2411,7 @@ fn sorted_bsearch_delta16_symbol(
     bounds: std::ops::Range<u32>,
     plens: IndexedPackedU32<'_>,
     target: &[u8],
-    (symbol_table, payload): (super::layout::SectionSpan, super::layout::SectionSpan),
+    (symbol_table, payload): (SectionSpan, SectionSpan),
 ) -> Result<Result<u32, u32>, FrseError> {
     let sym_view = dict.symbol_view(payload)?;
     let mut cached_g = usize::MAX;

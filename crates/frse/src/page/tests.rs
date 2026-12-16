@@ -1,6 +1,6 @@
 use std::ops::{Bound, ControlFlow};
 
-use crate::block::layout::{FLAG_ALL_ASCII, SLOT_RESIDUALS, SLOT_ROW_LENS};
+use crate::page::layout::{FLAG_ALL_ASCII, SLOT_RESIDUALS, SLOT_ROW_LENS};
 use crate::util::like::CompiledLikeMatcher;
 use crate::{
     AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseError, FrsePage,
@@ -904,8 +904,8 @@ fn open_untrusted_rejects_corrupt_inner_sections() {
 
 #[test]
 fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_len() {
-    use crate::block::layout::{BlockHeader, SLOT_RADIX_META, WireBlockBuilder};
     use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
+    use crate::page::layout::{BlockHeader, SLOT_RADIX_META, WireBlockBuilder};
     use crate::util::indexed_packed::write_indexed_packed;
 
     // Craft a Direct + SkeletonNibble16 page with 2 valid rows:
@@ -968,7 +968,7 @@ fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_l
 
 #[test]
 fn delta16_raw_roundtrip_and_corrupt_prefix_len_rejection() {
-    use crate::block::layout::{BlockHeader, SLOT_AUX, WireBlockBuilder};
+    use crate::page::layout::{BlockHeader, SLOT_AUX, WireBlockBuilder};
     use crate::util::indexed_packed::write_indexed_packed;
 
     let config = CodecConfig::default()
@@ -1072,7 +1072,7 @@ fn compact_whole_dictionary_url_and_hex_compression_and_full_parity() {
     let url_page = url_buf.as_page();
     assert_eq!(url_page.anchor_mode(), AnchorMode::WholeDictionary);
     let (url_dict_span, url_dict_layout) = match url_page.layout {
-        crate::block::layout::ValidatedLayout::WholeDictionary {
+        crate::page::layout::ValidatedLayout::WholeDictionary {
             dict_page,
             dict_layout,
             ..
@@ -1146,7 +1146,7 @@ fn compact_whole_dictionary_variable_url_delta16_compression_and_full_parity() {
     let var_page = var_buf.as_page();
     assert_eq!(var_page.anchor_mode(), AnchorMode::WholeDictionary);
     let (var_dict_span, var_dict_layout) = match var_page.layout {
-        crate::block::layout::ValidatedLayout::WholeDictionary {
+        crate::page::layout::ValidatedLayout::WholeDictionary {
             dict_page,
             dict_layout,
             ..
@@ -1213,7 +1213,7 @@ fn compact_whole_dictionary_hex_compression_and_full_parity() {
     let hex_page = hex_buf.as_page();
     assert_eq!(hex_page.anchor_mode(), AnchorMode::WholeDictionary);
     let (hex_dict_span, hex_dict_layout) = match hex_page.layout {
-        crate::block::layout::ValidatedLayout::WholeDictionary {
+        crate::page::layout::ValidatedLayout::WholeDictionary {
             dict_page,
             dict_layout,
             ..
@@ -1347,7 +1347,7 @@ fn read_german_view(view: u128, expected_buffer_id: u32, data: &[u8]) -> Vec<u8>
 }
 
 fn assert_whole_dict_decode_groups(
-    wd: crate::block::page::WholeDictView<'_>,
+    wd: crate::page::WholeDictView<'_>,
     full_dict_data: &[u8],
     full_dict_offsets: &[u32],
 ) {
@@ -2436,7 +2436,7 @@ fn const_prefix_direct_raw_matrix_parity_and_pruner_soundness() {
                 &[b"https://const-pfx%", b"%v1/item/%", b"%missing%"],
             );
             let page = buf.as_page();
-            let crate::block::layout::ValidatedLayout::Framed(framed) = &page.layout else {
+            let crate::page::layout::ValidatedLayout::Framed(framed) = &page.layout else {
                 panic!("expected framed layout");
             };
             assert!(framed.header.has_const_prefix());
@@ -2476,7 +2476,7 @@ fn const_prefix_exact_only_and_direct_symbol_parity() {
         ],
         &[b"https://const-pfx%", b"%item/"],
     );
-    let crate::block::layout::ValidatedLayout::Framed(exact_framed) = &exact_buf.as_page().layout
+    let crate::page::layout::ValidatedLayout::Framed(exact_framed) = &exact_buf.as_page().layout
     else {
         panic!("expected framed layout");
     };
@@ -2485,7 +2485,7 @@ fn const_prefix_exact_only_and_direct_symbol_parity() {
     assert_eq!(exact_framed.header.residual_mode, ResidualMode::Raw);
     assert!(matches!(
         exact_framed.residuals,
-        crate::block::layout::ResidualLayout::Raw { payload } if payload.is_empty()
+        crate::page::layout::ResidualLayout::Raw { payload } if payload.is_empty()
     ));
 
     // 2. Direct + const_prefix + Symbol (crossing `cp|body` needles <= 16 B and > 16 B).
@@ -2523,8 +2523,7 @@ fn const_prefix_exact_only_and_direct_symbol_parity() {
         ],
         &[b"https://const-pfx%order_%status_ok%", b"%v1/item/order_%"],
     );
-    let crate::block::layout::ValidatedLayout::Framed(sym_framed) = &sym_buf.as_page().layout
-    else {
+    let crate::page::layout::ValidatedLayout::Framed(sym_framed) = &sym_buf.as_page().layout else {
         panic!("expected framed");
     };
     assert!(sym_framed.header.has_const_prefix());
@@ -2578,7 +2577,7 @@ fn const_prefix_delta16_symbol_mid_group_exact_cp_and_nulls() {
             ],
             &[b"https://const-pfx%shard-___/leaf-06%", b"%tenant-000%"],
         );
-        let crate::block::layout::ValidatedLayout::Framed(d16_framed) = &d16_buf.as_page().layout
+        let crate::page::layout::ValidatedLayout::Framed(d16_framed) = &d16_buf.as_page().layout
         else {
             panic!("expected framed");
         };
@@ -2604,7 +2603,7 @@ fn const_prefix_radix4_unlock_hex_urn_and_single_slash() {
         &[b"0x", hex_refs[0], &hex_refs[1][..10], &hex_refs[2][60..]],
         &[b"0x%", b"%dead%"],
     );
-    let crate::block::layout::ValidatedLayout::Framed(hf) = &hex_buf.as_page().layout else {
+    let crate::page::layout::ValidatedLayout::Framed(hf) = &hex_buf.as_page().layout else {
         panic!("expected framed");
     };
     assert!(hf.header.has_const_prefix());
@@ -2624,7 +2623,7 @@ fn const_prefix_radix4_unlock_hex_urn_and_single_slash() {
             &[pfx, refs[0], &refs[3][..10], &refs[7][28..]],
             &[b"%-%"],
         );
-        let crate::block::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
+        let crate::page::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
             panic!("expected framed");
         };
         assert!(framed.header.has_const_prefix());
@@ -2662,7 +2661,7 @@ fn const_prefix_radix64_unlock_and_ablation_toggle() {
         ],
         &[b"https://tokens.example.org/jwt/%"],
     );
-    let crate::block::layout::ValidatedLayout::Framed(bf) = &b64_buf.as_page().layout else {
+    let crate::page::layout::ValidatedLayout::Framed(bf) = &b64_buf.as_page().layout else {
         panic!("expected framed");
     };
     assert!(bf.header.has_const_prefix());
@@ -2673,7 +2672,7 @@ fn const_prefix_radix64_unlock_and_ablation_toggle() {
         let disabled = FrseCodec::with_config(no_wd.with_prefix_framing_enabled(false))
             .encode(&b64_refs)
             .expect("encode disabled");
-        let crate::block::layout::ValidatedLayout::Framed(df) = &disabled.as_page().layout else {
+        let crate::page::layout::ValidatedLayout::Framed(df) = &disabled.as_page().layout else {
             panic!("expected framed");
         };
         assert!(!df.header.has_const_prefix());
@@ -2694,7 +2693,7 @@ fn build_corrupt_cp_wire(
     res_mode: ResidualMode,
     flags: u16,
 ) -> Vec<u8> {
-    use crate::block::layout::{BlockHeader, SLOT_AUX, SLOT_CONST_PREFIX, WireBlockBuilder};
+    use crate::page::layout::{BlockHeader, SLOT_AUX, SLOT_CONST_PREFIX, WireBlockBuilder};
     use crate::util::indexed_packed::write_indexed_packed;
 
     let mut wire = Vec::new();
@@ -2720,7 +2719,7 @@ fn build_corrupt_cp_wire(
 
 #[test]
 fn const_prefix_wire_corruption_rejected() {
-    use crate::block::layout::{
+    use crate::page::layout::{
         FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CONST_PREFIX,
         FLAG_RADIX_MULTI_PREFIX,
     };
@@ -2821,8 +2820,8 @@ fn build_nested_lp_fixture() -> (Vec<Vec<u8>>, Vec<u8>) {
 
 #[test]
 fn symbol_long_prefix_u8_u12_nested_full_parity() {
-    use crate::block::layout::ResidualLayout;
     use crate::codecs::symbol::{SymbolTable, SymbolWidth};
+    use crate::page::layout::ResidualLayout;
     use crate::util::wire::WireReader;
 
     let (storage, validity) = build_nested_lp_fixture();
@@ -2859,7 +2858,7 @@ fn symbol_long_prefix_u8_u12_nested_full_parity() {
         ),
     ] {
         let buf = assert_parity_for_store_validity(&refs, Some(&validity), cfg, needles, likes);
-        let crate::block::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
+        let crate::page::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
             panic!("expected framed");
         };
         let ResidualLayout::Symbol { symbol_table, .. } = framed.residuals else {
@@ -2877,8 +2876,8 @@ fn symbol_long_prefix_u8_u12_nested_full_parity() {
 
 #[test]
 fn symbol_long_prefix_tiler_guard_and_validation_pruning() {
-    use crate::block::layout::ResidualLayout;
     use crate::codecs::symbol::SymbolTable;
+    use crate::page::layout::ResidualLayout;
     use crate::util::wire::WireReader;
 
     // 1. Mid-row `LongRowTiler` tile guard: repeated 48 B pattern ONLY at offset 600 must NEVER
@@ -2900,7 +2899,7 @@ fn symbol_long_prefix_tiler_guard_and_validation_pruning() {
     let tiled_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
         .encode(&tiled_refs)
         .expect("encode tiled");
-    if let crate::block::layout::ValidatedLayout::Framed(f) = &tiled_buf.as_page().layout
+    if let crate::page::layout::ValidatedLayout::Framed(f) = &tiled_buf.as_page().layout
         && let ResidualLayout::Symbol { symbol_table, .. } = f.residuals
     {
         let mut reader = WireReader::new(symbol_table.slice(tiled_buf.as_bytes()));
@@ -2922,7 +2921,7 @@ fn symbol_long_prefix_tiler_guard_and_validation_pruning() {
     let prune_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
         .encode(&prune_refs)
         .expect("encode pruned");
-    if let crate::block::layout::ValidatedLayout::Framed(f) = &prune_buf.as_page().layout
+    if let crate::page::layout::ValidatedLayout::Framed(f) = &prune_buf.as_page().layout
         && let ResidualLayout::Symbol { symbol_table, .. } = f.residuals
     {
         let sym_wire = symbol_table.slice(prune_buf.as_bytes());
@@ -2936,7 +2935,7 @@ fn build_single_row_symbol_lp_wire(
     tok_count: u32,
     row_len: u32,
 ) -> Vec<u8> {
-    use crate::block::layout::{BlockHeader, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE, WireBlockBuilder};
+    use crate::page::layout::{BlockHeader, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE, WireBlockBuilder};
     use crate::util::indexed_packed::write_indexed_packed;
 
     let mut table_wire = Vec::new();
@@ -3054,7 +3053,7 @@ fn whole_dict_const_prefix_with_empty_and_exact_cp_bsearch() {
     );
     let page = buf.as_page();
     assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
-    let crate::block::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } = &page.layout
+    let crate::page::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } = &page.layout
     else {
         panic!("expected WholeDictionary");
     };
@@ -3135,8 +3134,7 @@ fn radix_multi_prefix_all_variants_with_nulls_and_outliers() {
                 needles,
                 &[b"https://s3.%-%", b"arn:aws:s3:::prod-lake/%", b"%outlier%"],
             );
-            let crate::block::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout
-            else {
+            let crate::page::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
                 panic!("expected framed");
             };
             assert!(framed.header.radix_multi_prefix());
@@ -3176,7 +3174,7 @@ fn build_test_rmp_page(
     anchor: AnchorMode,
     mode: ResidualMode,
 ) -> Vec<u8> {
-    use crate::block::layout::{
+    use crate::page::layout::{
         BlockHeader, SLOT_AUX, SLOT_RADIX_META, SLOT_RESIDUALS, WireBlockBuilder,
     };
     use crate::util::indexed_packed::write_indexed_packed;
@@ -3204,8 +3202,8 @@ fn build_test_rmp_page(
 
 #[test]
 fn radix_multi_prefix_wire_corruption_rejected() {
-    use crate::block::layout::{FLAG_HAS_EXCEPTIONS, FLAG_RADIX_MULTI_PREFIX};
     use crate::codecs::radix::Alphabet16;
+    use crate::page::layout::{FLAG_HAS_EXCEPTIONS, FLAG_RADIX_MULTI_PREFIX};
 
     let opts = DecodeOptions::new();
     let mut m = [0u64; 4];
@@ -3257,7 +3255,7 @@ fn radix_multi_prefix_wire_corruption_rejected() {
 
 #[test]
 fn radix_multi_prefix_handles_stress_urls() {
-    use crate::block::layout::ValidatedLayout;
+    use crate::page::layout::ValidatedLayout;
 
     let mut rng = 0x1234_5678_9ABC_DEF0u64;
     let next_u64 = |state: &mut u64| -> u64 {
@@ -3322,7 +3320,7 @@ fn radix_multi_prefix_handles_stress_urls() {
 
 #[test]
 fn radix_multi_prefix_handles_periodic_stride64() {
-    use crate::block::layout::ValidatedLayout;
+    use crate::page::layout::ValidatedLayout;
 
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     // `periodic_stride64` shape: 63/64 12B random hex + 1/64 repeated JSON outlier row.
@@ -3389,7 +3387,7 @@ fn assert_symbol_range_parity(label: &str, page: FrsePage<'_>, expected: &[&[u8]
 
 #[test]
 fn symbol_decode_4q_const_prefix_unaligned_ranges() {
-    use crate::block::layout::ValidatedLayout;
+    use crate::page::layout::ValidatedLayout;
 
     let no_wd = CodecConfig::default().with_whole_dictionary(false);
     let cp = "https://shared-const-prefix.internal.example/v3/stream/";
@@ -3431,7 +3429,7 @@ fn symbol_decode_4q_const_prefix_unaligned_ranges() {
 
 #[test]
 fn symbol_decode_4q_delta16_unaligned_ranges() {
-    use crate::block::layout::ValidatedLayout;
+    use crate::page::layout::ValidatedLayout;
 
     let no_wd = CodecConfig::default().with_whole_dictionary(false);
     let tails = [
@@ -3477,7 +3475,7 @@ fn symbol_decode_4q_delta16_unaligned_ranges() {
 }
 
 fn extract_symbol_table_wire(buf: &FrseBuf<Vec<u8>>) -> Vec<u8> {
-    use crate::block::layout::{ResidualLayout, ValidatedLayout};
+    use crate::page::layout::{ResidualLayout, ValidatedLayout};
     let ValidatedLayout::Framed(f) = buf.as_page().layout else {
         panic!("expected Framed layout");
     };

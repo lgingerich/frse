@@ -5,12 +5,12 @@ use super::{
     RadixMultiPrefixView, RadixPayloadView, RawPayloadView, WholeDictPage,
     for_each_packed_range_chunk,
 };
-use crate::block::layout::{ResidualLayout, SectionSpan, ValidatedLayout};
-use crate::block::{DELTA16_GROUP_SIZE, DecodeOptions};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::row_lz::{RowLzPayloadView, build_dict_non_ascii_prefix, validate_row_lz};
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
+use crate::page::layout::{ResidualLayout, SectionSpan, ValidatedLayout};
+use crate::page::{DELTA16_GROUP_SIZE, DecodeOptions};
 use crate::util::bitmap::is_valid_bit;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;

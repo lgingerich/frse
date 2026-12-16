@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use super::anchor::for_each_delta16_group_row_stripped;
-use crate::block::{DELTA16_GROUP_SIZE, wire_cost};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::encode::wire_cost;
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -52,8 +53,8 @@ const _: () = assert!(LONG_ROW_HASH_SLICE * 3 <= LONG_ROW_HASH_THRESHOLD);
 
 /// Fused 64-row stratified block sample feeding anchor-frame MDL selection and `Direct` radix
 /// discovery in a single pass, preserving NULL-aligned `(bool, &[u8])` chunks end-to-end.
-pub(in crate::block) struct AnchorSample<'a> {
-    pub(in crate::block) radix: RadixSample<'a>,
+pub(in crate::page) struct AnchorSample<'a> {
+    pub(in crate::page) radix: RadixSample<'a>,
     /// NULL-aligned sampled slots (`(is_valid, bytes)`) in 64-row chunk order.
     pub(super) sample_slots: Vec<SampleSlot<'a>>,
     /// Rows in the sampled block, including NULL rows.
@@ -87,12 +88,12 @@ pub(in crate::block) struct AnchorSample<'a> {
     doubleton_count: u32,
     singleton_bytes: u32,
     /// Candidate constant prefix (exact LCP across all non-empty valid sampled rows).
-    pub(in crate::block) sample_const_prefix: &'a [u8],
+    pub(in crate::page) sample_const_prefix: &'a [u8],
     /// Length of `sample_const_prefix` when it clears the standard wire break-even threshold
     /// (`cp.len() >= 2 && est_nonempty * cp.len() > 4 + cp.len() + 16`), else `0`.
     pub(super) standard_cp_len: u32,
     /// Number of non-empty valid rows seen in the sample.
-    pub(in crate::block) sampled_nonempty_count: u32,
+    pub(in crate::page) sampled_nonempty_count: u32,
     /// First-order Shannon entropy `H_0` (bits/byte) over post-`standard_cp_len` body bytes.
     pub(super) body_entropy_bits: f64,
     /// Distinct byte values observed in the post-`standard_cp_len` body byte histogram.
@@ -121,7 +122,7 @@ impl AnchorSample<'_> {
     /// exceptions when `valid_count >= PFOR_ROWS_DIVISOR`).
     #[inline]
     #[must_use]
-    pub(in crate::block) fn tail_admits_radix(&self) -> bool {
+    pub(in crate::page) fn tail_admits_radix(&self) -> bool {
         self.radix.tail_admits_radix(self.valid_count())
     }
     /// Rows in the sampled block, including NULL rows.
@@ -164,7 +165,7 @@ impl AnchorSample<'_> {
 
     /// Estimated total uncompressed byte volume of the sampled block (exact when `RowSource`
     /// reports `total_raw_bytes` or the full block was inspected).
-    pub(in crate::block) fn estimated_total_raw_bytes(&self) -> usize {
+    pub(in crate::page) fn estimated_total_raw_bytes(&self) -> usize {
         if let Some(exact) = self.exact_total_raw_bytes {
             return exact as usize;
         }
@@ -407,7 +408,7 @@ fn resolve_standard_cp_len(
 /// (`N <= 512 && raw <= 128 KiB`), byte-capped tiled samples for small long-row blocks, or smooth
 /// `sqrt(N)` jittered 64-row stratified chunks (with bitmap-guided sparse-NULL discovery when
 /// `valid_count * 2 < N`).
-pub(in crate::block) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSample<'a> {
+pub(in crate::page) fn collect_anchor_sample<'a, R: RowSource<'a>>(rows: &R) -> AnchorSample<'a> {
     let SampledChunks {
         slots: sample_slots,
         radix_rows,

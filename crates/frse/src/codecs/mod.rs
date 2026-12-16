@@ -1,4 +1,4 @@
-//! Reusable self-contained micro-codecs shared by [`crate::block`].
+//! Reusable self-contained micro-codecs shared by [`crate::page`].
 //!
 //! Each engine is independent of block framing and depends only on [`crate::util`],
 //! [`crate::config`], and [`crate::errors`]:

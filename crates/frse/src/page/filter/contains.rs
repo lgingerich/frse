@@ -136,7 +136,7 @@ pub(super) fn scan_contains_direct_raw_var(
 /// `(group, lane)` and rejecting matches that straddle a row boundary.
 pub(super) fn filter_contains_direct_raw<const CI: bool>(
     scan: FramedScan<'_>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     needle: &[u8],
     out: &mut [u64],
 ) -> Result<(), FrseError> {
@@ -331,8 +331,8 @@ pub(super) fn run_delta16_nfa_verified<const CI: bool>(
 pub(super) fn filter_contains_delta16_symbol_nfa(
     scan: FramedScan<'_>,
     (symbol_table, payload): (
-        crate::block::layout::SectionSpan,
-        crate::block::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
     ),
     plens: IndexedPackedU32<'_>,
     needle: &[u8],

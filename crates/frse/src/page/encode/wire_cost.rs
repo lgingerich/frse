@@ -2,19 +2,19 @@
 //! selectors, residual encoders, and emitters.
 //!
 //! Every formula here mirrors the exact compact `16 + 4*k` `FRSE` (`version = 1`) wire layout in
-//! [`crate::block::layout`], [`crate::codecs::mini_block`], and [`crate::util::indexed_packed`],
+//! [`crate::page::layout`], [`crate::codecs::mini_block`], and [`crate::util::indexed_packed`],
 //! and is locked by a byte-exact golden parity test against [`crate::FrseBuf::compressed_bytes`].
 
 use std::ops::RangeInclusive;
 
-use super::layout::{CHECKSUM_BYTES, header_and_dir_bytes};
-use super::{AnchorMode, ResidualMode};
 #[cfg(test)]
 use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
     sparse_group_wire_len,
 };
+use crate::page::layout::{CHECKSUM_BYTES, header_and_dir_bytes};
+use crate::page::{AnchorMode, ResidualMode};
 use crate::util::wire::{
     CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
     write_packed_group,
@@ -30,7 +30,7 @@ const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
 /// present sections.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn header_and_dir_wire_len(section_count: usize) -> usize {
+pub(in crate::page) const fn header_and_dir_wire_len(section_count: usize) -> usize {
     header_and_dir_bytes(section_count)
 }
 
@@ -38,7 +38,7 @@ pub(in crate::block) const fn header_and_dir_wire_len(section_count: usize) -> u
 /// validity bitmap, `3` with it).
 #[inline]
 #[must_use]
-pub(in crate::block) const fn whole_dict_section_count(has_validity_section: bool) -> usize {
+pub(in crate::page) const fn whole_dict_section_count(has_validity_section: bool) -> usize {
     2 + (has_validity_section as usize)
 }
 
@@ -46,7 +46,7 @@ pub(in crate::block) const fn whole_dict_section_count(has_validity_section: boo
 /// (`FLAG_SORTED_UNIQUE`, no validity bitmap, no checksum).
 #[inline]
 #[must_use]
-pub(in crate::block) const fn flat_dict_page_wire_len(
+pub(in crate::page) const fn flat_dict_page_wire_len(
     row_count: u32,
     row_lens_wire: usize,
     unique_bytes: usize,
@@ -70,7 +70,7 @@ pub(in crate::block) const fn flat_dict_page_wire_len(
 
 /// Mutually exclusive optional prefix-framing section on a `Framed` block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::block) enum FramedPrefixSpec {
+pub(in crate::page) enum FramedPrefixSpec {
     None,
     ConstPrefix,
     RadixMultiPrefix,
@@ -78,20 +78,20 @@ pub(in crate::block) enum FramedPrefixSpec {
 
 /// Section-presence specification for a `Framed` block (`Direct` or `Delta16`).
 #[derive(Clone, Copy)]
-pub(in crate::block) struct FramedSectionSpec {
-    pub(in crate::block) anchor_mode: AnchorMode,
-    pub(in crate::block) residual_mode: ResidualMode,
-    pub(in crate::block) row_count: u32,
-    pub(in crate::block) prefix: FramedPrefixSpec,
-    pub(in crate::block) has_validity_section: bool,
-    pub(in crate::block) has_exceptions: bool,
-    pub(in crate::block) has_raw_payload: bool,
+pub(in crate::page) struct FramedSectionSpec {
+    pub(in crate::page) anchor_mode: AnchorMode,
+    pub(in crate::page) residual_mode: ResidualMode,
+    pub(in crate::page) row_count: u32,
+    pub(in crate::page) prefix: FramedPrefixSpec,
+    pub(in crate::page) has_validity_section: bool,
+    pub(in crate::page) has_exceptions: bool,
+    pub(in crate::page) has_raw_payload: bool,
 }
 
 /// Number of present directory slots in a `Framed` block (`Direct` or `Delta16`).
 #[inline]
 #[must_use]
-pub(in crate::block) const fn framed_section_count(spec: FramedSectionSpec) -> usize {
+pub(in crate::page) const fn framed_section_count(spec: FramedSectionSpec) -> usize {
     let has_rows = spec.row_count > 0;
     let has_const_prefix = matches!(spec.prefix, FramedPrefixSpec::ConstPrefix);
     let has_aux = matches!(spec.anchor_mode, AnchorMode::Delta16)
@@ -115,7 +115,7 @@ pub(in crate::block) const fn framed_section_count(spec: FramedSectionSpec) -> u
 /// Exact wire bytes of the optional trailing CRC32C checksum (`4` when enabled, `0` otherwise).
 #[inline]
 #[must_use]
-pub(in crate::block) const fn checksum_wire_len(has_checksum: bool) -> usize {
+pub(in crate::page) const fn checksum_wire_len(has_checksum: bool) -> usize {
     if has_checksum { CHECKSUM_BYTES } else { 0 }
 }
 
@@ -125,7 +125,7 @@ pub(in crate::block) const fn checksum_wire_len(has_checksum: bool) -> usize {
 /// (`FLAG_ALL_NULL` omits the bitmap).
 #[inline]
 #[must_use]
-pub(in crate::block) const fn validity_wire_len(
+pub(in crate::page) const fn validity_wire_len(
     row_count: usize,
     null_count: usize,
     store_validity: bool,
@@ -220,7 +220,7 @@ fn estimate_indexed_packed_scaled_with_nulls(
 /// element lengths derived from monotonic prefix-sum `offsets` (`offsets.len() == count + 1`,
 /// zero heap allocations).
 #[must_use]
-pub(in crate::block) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
+pub(in crate::page) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usize {
     let lens = PackedLens::new(offsets);
     let count = lens.count();
     estimate_indexed_packed_scaled_with_nulls(
@@ -234,7 +234,7 @@ pub(in crate::block) fn indexed_packed_u32_lens_wire_len(offsets: &[u32]) -> usi
 /// Scaled `IndexedPackedU32` wire-length estimate for `full_count` values extrapolating from
 /// `sample_values`. Returns the exact byte length when `sample_values.len() == full_count`.
 #[must_use]
-pub(in crate::block) fn estimate_indexed_packed_u32_slice_scaled(
+pub(in crate::page) fn estimate_indexed_packed_u32_slice_scaled(
     sample_values: &[u32],
     full_count: usize,
 ) -> usize {
@@ -249,7 +249,7 @@ pub(in crate::block) fn estimate_indexed_packed_u32_slice_scaled(
 /// Sparse-NULL-aware scaled `IndexedPackedU32` wire-length estimate for `full_count` values
 /// extrapolating from `sample_values` drawn from `active_groups` valid-bearing 64-element groups.
 #[must_use]
-pub(in crate::block) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
+pub(in crate::page) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
     sample_values: &[u32],
     full_count: usize,
     has_nulls: bool,
@@ -262,7 +262,7 @@ pub(in crate::block) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
 /// extrapolating from sample prefix-sum `sample_offsets` drawn from `active_groups` valid-bearing
 /// 64-element groups.
 #[must_use]
-pub(in crate::block) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
+pub(in crate::page) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
     sample_offsets: &[u32],
     full_count: usize,
     has_nulls: bool,
@@ -290,7 +290,7 @@ pub(in crate::block) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
 /// all-NULL group.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn delta16_symbol_tok_counts_floor(
+pub(in crate::page) const fn delta16_symbol_tok_counts_floor(
     row_count: usize,
     active_groups: usize,
     has_zero_suffix_rows: bool,
@@ -318,7 +318,7 @@ pub(in crate::block) const fn delta16_symbol_tok_counts_floor(
 
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
 #[must_use]
-pub(in crate::block) const fn estimate_indexed_packed_u32_range(
+pub(in crate::page) const fn estimate_indexed_packed_u32_range(
     count: usize,
     values: RangeInclusive<u32>,
 ) -> usize {
@@ -357,7 +357,7 @@ pub(in crate::block) const fn estimate_indexed_packed_u32_range(
 #[cfg(test)]
 #[inline]
 #[must_use]
-pub(in crate::block) const fn mini_block_ids_wire_len(
+pub(in crate::page) const fn mini_block_ids_wire_len(
     row_count: usize,
     dict_count: usize,
     packed_data_len: usize,
@@ -383,7 +383,7 @@ pub(in crate::block) const fn mini_block_ids_wire_len(
 
 /// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
 #[must_use]
-pub(in crate::block) fn estimate_mini_block_ids_wire(
+pub(in crate::page) fn estimate_mini_block_ids_wire(
     row_count: usize,
     bit_width: usize,
     constant_fraction: f64,
@@ -437,7 +437,7 @@ pub(in crate::block) fn estimate_mini_block_ids_wire(
 /// stored at the start of `[7] RESIDUALS` for `Radix` modes.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn group_offsets_wire_len(row_count: usize) -> usize {
+pub(in crate::page) const fn group_offsets_wire_len(row_count: usize) -> usize {
     row_count.div_ceil(PACKED_GROUP_SIZE) * size_of::<u32>()
 }
 
@@ -445,7 +445,7 @@ pub(in crate::block) const fn group_offsets_wire_len(row_count: usize) -> usize 
 /// `[7] RESIDUALS`: `meta_bytes + 4 * G + packed_payload_bytes + exception_wire_bytes`.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn radix_residual_wire_len(
+pub(in crate::page) const fn radix_residual_wire_len(
     row_count: usize,
     meta_bytes: usize,
     packed_payload_bytes: usize,
@@ -458,7 +458,7 @@ pub(in crate::block) const fn radix_residual_wire_len(
 /// `prefix_count (2) + prefix_offsets (4 * (prefix_count + 1)) + total_prefix_bytes`.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn radix_multi_prefix_table_wire_len(
+pub(in crate::page) const fn radix_multi_prefix_table_wire_len(
     prefix_count: usize,
     total_prefix_bytes: usize,
 ) -> usize {
@@ -472,7 +472,7 @@ pub(in crate::block) const fn radix_multi_prefix_table_wire_len(
 /// precedes the raw bytes for `O(1)` random access.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn raw_residual_wire_len(
+pub(in crate::page) const fn raw_residual_wire_len(
     row_count: usize,
     total_residual_bytes: usize,
     has_group_offsets: bool,
@@ -501,7 +501,7 @@ const fn symbol_residual_section_wire_len(
 /// `symbol_table_wire_len + 4 + stream_bytes + tok_counts_wire_len`.
 #[inline]
 #[must_use]
-pub(in crate::block) const fn symbol_residual_total_wire_len(
+pub(in crate::page) const fn symbol_residual_total_wire_len(
     symbol_table_wire_len: usize,
     stream_bytes: usize,
     tok_counts_wire_len: usize,
@@ -512,13 +512,13 @@ pub(in crate::block) const fn symbol_residual_total_wire_len(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::layout::{
+    use crate::config::CodecConfig;
+    use crate::page::layout::{
         FramedLayout, ResidualLayout, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_EXCEPTIONS,
         SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, SLOT_VALIDITY,
         ValidatedLayout,
     };
-    use crate::block::{EncodeInput, FrseCodec};
-    use crate::config::CodecConfig;
+    use crate::page::{EncodeInput, FrseCodec};
 
     fn read_slot(bytes: &[u8], slot: usize) -> usize {
         let mask = bytes[5];

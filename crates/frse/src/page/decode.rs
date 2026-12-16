@@ -12,8 +12,6 @@ use super::{
     RadixGroupCtx, RawPayloadView, SymbolPayloadView, WholeDictPage, decode_radix_row_prefix,
     delta16_backward_walk, for_each_packed_range_chunk,
 };
-use crate::block::DELTA16_GROUP_SIZE;
-use crate::block::layout::ResidualLayout;
 use crate::codecs::mini_block::{IdRangeRun, MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::radix::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
@@ -22,6 +20,8 @@ use crate::codecs::radix::{
 use crate::codecs::row_lz::{RowLzPayloadView, decode_row_lz, decode_row_lz_prefix};
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
+use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::layout::ResidualLayout;
 use crate::util::bitmap::{
     BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, is_valid_bit, word_tail_mask,
 };
@@ -841,7 +841,7 @@ fn decode_framed_targets_row_lz(
     fp: FramedPage<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     targets: RowTargets<'_>,
 ) -> Result<(), FrseError> {
     let cp = fp.const_prefix();
@@ -877,8 +877,8 @@ fn decode_framed_targets_symbol(
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
     (symbol_table, payload): (
-        crate::block::layout::SectionSpan,
-        crate::block::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
     ),
     targets: RowTargets<'_>,
 ) -> Result<(), FrseError> {

@@ -322,8 +322,8 @@ pub(super) fn filter_framed_symbol<P: FnMut(&[u8]) -> bool>(
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
     (symbol_table, payload): (
-        crate::block::layout::SectionSpan,
-        crate::block::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
     ),
     out: &mut [u64],
     matcher: &mut RowMatcher<P>,
@@ -378,7 +378,7 @@ pub(super) fn filter_framed_row_lz<P: FnMut(&[u8]) -> bool>(
     scan: FramedScan<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     out: &mut [u64],
     matcher: &mut RowMatcher<P>,
 ) -> Result<(), FrseError> {
@@ -426,7 +426,7 @@ pub(super) fn filter_framed_row_lz<P: FnMut(&[u8]) -> bool>(
 
 pub(super) fn scan_direct_row_lz_groups(
     scan: FramedScan<'_>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     len_range: LenRange,
     out: &mut [u64],
     mut eval_row: impl FnMut(&[u8], &[u8], u32) -> bool,
@@ -467,7 +467,7 @@ pub(super) fn scan_direct_row_lz_groups(
 
 pub(super) fn filter_eq_direct_row_lz(
     scan: FramedScan<'_>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     target_len: u32,
     body_needle: &[u8],
     ignore_ascii_case: bool,
@@ -502,7 +502,7 @@ pub(super) fn filter_eq_direct_row_lz(
 
 pub(super) fn filter_starts_with_direct_row_lz(
     scan: FramedScan<'_>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     min_len: u32,
     body_prefix: &[u8],
     ignore_ascii_case: bool,
@@ -571,7 +571,7 @@ pub(super) fn eval_probe_bound(
 
 pub(super) fn filter_between_direct_row_lz(
     scan: FramedScan<'_>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     (body_lower, body_upper): (Bound<&[u8]>, Bound<&[u8]>),
     (empty_matches, exact_cp_matches): (bool, bool),
     out: &mut [u64],
@@ -631,7 +631,7 @@ pub(super) fn filter_framed_raw<P: FnMut(&[u8]) -> bool>(
     scan: FramedScan<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
-    payload: crate::block::layout::SectionSpan,
+    payload: crate::page::layout::SectionSpan,
     out: &mut [u64],
     matcher: &mut RowMatcher<P>,
 ) -> Result<(), FrseError> {
@@ -907,8 +907,8 @@ pub(super) fn eval_delta16_tile_groups<P: FnMut(&[u8]) -> bool>(
 pub(super) fn filter_delta16_symbol_tiled_in_place<P: FnMut(&[u8]) -> bool>(
     scan: FramedScan<'_>,
     (symbol_table, payload): (
-        crate::block::layout::SectionSpan,
-        crate::block::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
     ),
     plens: IndexedPackedU32<'_>,
     len_range: LenRange,
@@ -998,8 +998,8 @@ pub(super) fn filter_direct_symbol_body_tiled<S: fearless_simd::Simd, P: FnMut(&
     simd: S,
     scan: FramedScan<'_>,
     (symbol_table, payload): (
-        crate::block::layout::SectionSpan,
-        crate::block::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
+        crate::page::layout::SectionSpan,
     ),
     min_body_len: usize,
     out: &mut [u64],
