@@ -73,9 +73,9 @@ pub(super) fn filter_starts_with_direct_symbol(
         |_, _, _, _| None,
         |t, s, _, toks| {
             if ignore_ascii_case {
-                symbol_early_exit_starts_with_ignore_ascii_case(t, s, toks, body_prefix)
+                symbol_early_exit_starts_with::<true>(t, s, toks, body_prefix)
             } else {
-                symbol_early_exit_starts_with(t, s, toks, body_prefix)
+                symbol_early_exit_starts_with::<false>(t, s, toks, body_prefix)
             }
         },
     )
@@ -225,14 +225,9 @@ pub(super) fn filter_ends_with_direct_symbol(
                     ignore_ascii_case,
                 ) && (body_len == 0
                     || if ignore_ascii_case {
-                        symbol_early_exit_eq_ignore_ascii_case(
-                            table,
-                            stream,
-                            toks,
-                            &suffix[cp_need..],
-                        )
+                        symbol_early_exit_eq::<true>(table, stream, toks, &suffix[cp_need..])
                     } else {
-                        symbol_early_exit_eq(table, stream, toks, &suffix[cp_need..])
+                        symbol_early_exit_eq::<false>(table, stream, toks, &suffix[cp_need..])
                     });
                 return Some(matched);
             }
@@ -240,9 +235,9 @@ pub(super) fn filter_ends_with_direct_symbol(
         },
         |t, s, _, toks| {
             if ignore_ascii_case {
-                symbol_early_exit_ends_with_ignore_ascii_case(t, s, toks, suffix)
+                symbol_early_exit_ends_with::<true>(t, s, toks, suffix)
             } else {
-                symbol_early_exit_ends_with(t, s, toks, suffix)
+                symbol_early_exit_ends_with::<false>(t, s, toks, suffix)
             }
         },
     )

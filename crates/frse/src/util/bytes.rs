@@ -1370,6 +1370,40 @@ impl NeedleSlot {
     };
 }
 
+#[derive(Clone, Copy)]
+struct LenFilter {
+    mask: u64,
+    min: u64,
+    max: u64,
+}
+
+impl LenFilter {
+    const EMPTY: Self = Self {
+        mask: 0,
+        min: u64::MAX,
+        max: 0,
+    };
+
+    #[inline(always)]
+    fn record(&mut self, len: usize) {
+        self.mask |= 1u64 << len.min(63);
+        let len_u64 = len as u64;
+        if len_u64 < self.min {
+            self.min = len_u64;
+        }
+        if len_u64 > self.max {
+            self.max = len_u64;
+        }
+    }
+
+    #[inline(always)]
+    const fn may_match(self, len: usize) -> bool {
+        let len_u64 = len as u64;
+        let bit = if len < 63 { len } else { 63 };
+        len_u64 >= self.min && len_u64 <= self.max && ((self.mask >> bit) & 1) != 0
+    }
+}
+
 /// Fast `O(1)` membership set over borrowed byte slices for `IN (v1, ..., vK)` pushdown,
 /// supporting both exact and ASCII case-insensitive matching with a 64-bit length prefilter mask.
 pub(crate) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
@@ -1377,17 +1411,27 @@ pub(crate) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
     slots: Vec<NeedleSlot>,
     bloom: WordBloom,
     mask: u64,
-    len_mask: u64,
-    min_len: u64,
-    max_len: u64,
+    lens: LenFilter,
 }
 
 #[inline(always)]
-fn slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
     if IGNORE_ASCII_CASE {
         a.eq_ignore_ascii_case(b)
     } else {
         a == b
+    }
+}
+
+#[inline(always)]
+pub(crate) fn lcp_len_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> usize {
+    if IGNORE_ASCII_CASE {
+        a.iter()
+            .zip(b.iter())
+            .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
+            .count()
+    } else {
+        lcp_len(a, b)
     }
 }
 
@@ -1402,19 +1446,12 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
                 slots: Vec::new(),
                 bloom: WordBloom::DISABLED,
                 mask: 0,
-                len_mask: 0,
-                min_len: u64::MAX,
-                max_len: 0,
+                lens: LenFilter::EMPTY,
             };
         }
-        let mut len_mask = 0u64;
-        let mut min_len = usize::MAX;
-        let mut max_len = 0usize;
+        let mut lens = LenFilter::EMPTY;
         for &n in needles {
-            let l = n.len();
-            len_mask |= 1u64 << l.min(63);
-            min_len = min_len.min(l);
-            max_len = max_len.max(l);
+            lens.record(n.len());
         }
         if needles.len() < NEEDLE_HASH_SET_MIN || needles.len() >= EMPTY_SLOT_INDEX as usize {
             return Self {
@@ -1422,12 +1459,13 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
                 slots: Vec::new(),
                 bloom: WordBloom::DISABLED,
                 mask: 0,
-                len_mask,
-                min_len: min_len as u64,
-                max_len: max_len as u64,
+                lens,
             };
         }
-        let bloom = WordBloom::build::<IGNORE_ASCII_CASE>(needles.len(), min_len, |i| needles[i]);
+        let bloom =
+            WordBloom::build::<IGNORE_ASCII_CASE>(needles.len(), u64_to_usize(lens.min), |i| {
+                needles[i]
+            });
         let cap = (needles.len().saturating_mul(2))
             .next_power_of_two()
             .max(16);
@@ -1461,31 +1499,27 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
             slots,
             bloom,
             mask,
-            len_mask,
-            min_len: min_len as u64,
-            max_len: max_len as u64,
+            lens,
         }
     }
 
     #[inline(always)]
     #[must_use]
     pub(crate) fn min_len(&self) -> usize {
-        u64_to_usize(self.min_len)
+        u64_to_usize(self.lens.min)
     }
 
     #[inline(always)]
     #[must_use]
     pub(crate) fn max_len(&self) -> usize {
-        u64_to_usize(self.max_len)
+        u64_to_usize(self.lens.max)
     }
 
     /// O(1) length-bitmask prefilter (`false` proves no needle in this set has length `len`).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn may_match_len(&self, len: usize) -> bool {
-        let len_u64 = len as u64;
-        let bit = if len < 63 { len } else { 63 };
-        len_u64 >= self.min_len && len_u64 <= self.max_len && ((self.len_mask >> bit) & 1) != 0
+        self.lens.may_match(len)
     }
 
     /// True iff `candidate` equals at least one needle in this set (under `IGNORE_ASCII_CASE`).
@@ -1578,9 +1612,7 @@ pub(crate) struct PrefixNeedleIndex<'a, const IGNORE_ASCII_CASE: bool> {
     needles: &'a [&'a [u8]],
     slots: Vec<PrefixSlot>,
     mask: u64,
-    len_mask: u64,
-    min_len: u64,
-    max_len: u64,
+    lens: LenFilter,
     colliding_heads: bool,
 }
 
@@ -1629,24 +1661,15 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PrefixNeedleIndex<'a, IGNORE_ASCII_CASE>
 
     #[must_use]
     pub(crate) fn new(needles: &'a [&'a [u8]]) -> Self {
-        let (mut len_mask, mut min_len, mut max_len) = (0u64, usize::MAX, 0usize);
+        let mut lens = LenFilter::EMPTY;
         for &n in needles {
-            let l = n.len();
-            len_mask |= 1u64 << l.min(63);
-            min_len = min_len.min(l);
-            max_len = max_len.max(l);
+            lens.record(n.len());
         }
         let unhashed = |colliding_heads| Self {
             needles,
             slots: Vec::new(),
             mask: 0,
-            len_mask,
-            min_len: if needles.is_empty() {
-                u64::MAX
-            } else {
-                min_len as u64
-            },
-            max_len: max_len as u64,
+            lens,
             colliding_heads,
         };
         if needles.len() < NEEDLE_HASH_SET_MIN || needles.len() >= EMPTY_SLOT_INDEX as usize {
@@ -1659,9 +1682,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PrefixNeedleIndex<'a, IGNORE_ASCII_CASE>
             needles,
             slots,
             mask,
-            len_mask,
-            min_len: min_len as u64,
-            max_len: max_len as u64,
+            lens,
             colliding_heads: false,
         }
     }
@@ -1681,9 +1702,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PrefixNeedleIndex<'a, IGNORE_ASCII_CASE>
     #[inline(always)]
     #[must_use]
     pub(crate) const fn may_match_len(&self, len: usize) -> bool {
-        let len_u64 = len as u64;
-        let bit = if len < 63 { len } else { 63 };
-        len_u64 >= self.min_len && len_u64 <= self.max_len && ((self.len_mask >> bit) & 1) != 0
+        self.lens.may_match(len)
     }
 
     /// Probe by `(head16, full_len)` (where `head16` was packed from `row[..full_len.min(16)]`).
@@ -1724,9 +1743,7 @@ pub(crate) struct PackedNeedleSet {
     slots: Vec<NeedleSlot>,
     bloom: WordBloom,
     mask: u64,
-    len_mask: u64,
-    min_rlen: u32,
-    max_rlen: u32,
+    lens: LenFilter,
 }
 
 impl PackedNeedleSet {
@@ -1774,19 +1791,13 @@ impl PackedNeedleSet {
                 slots: Vec::new(),
                 bloom: WordBloom::DISABLED,
                 mask: 0,
-                len_mask: 0,
-                min_rlen: u32::MAX,
-                max_rlen: 0,
+                lens: LenFilter::EMPTY,
             };
         }
-        let mut len_mask = 0u64;
-        let mut min_rlen = u32::MAX;
-        let mut max_rlen = 0u32;
+        let mut lens = LenFilter::EMPTY;
         let mut min_packed_len = usize::MAX;
         for &(s, e, rlen) in &entries {
-            len_mask |= 1u64 << (rlen as usize).min(63);
-            min_rlen = min_rlen.min(rlen);
-            max_rlen = max_rlen.max(rlen);
+            lens.record(rlen as usize);
             min_packed_len = min_packed_len.min((e - s) as usize);
         }
         let bloom = WordBloom::build::<false>(entries.len(), min_packed_len, |i| {
@@ -1800,9 +1811,7 @@ impl PackedNeedleSet {
                 slots: Vec::new(),
                 bloom,
                 mask: 0,
-                len_mask,
-                min_rlen,
-                max_rlen,
+                lens,
             };
         }
         let (slots, mask) = Self::build_slots(&buf, &entries);
@@ -1812,9 +1821,7 @@ impl PackedNeedleSet {
             slots,
             bloom,
             mask,
-            len_mask,
-            min_rlen,
-            max_rlen,
+            lens,
         }
     }
 
@@ -1827,8 +1834,7 @@ impl PackedNeedleSet {
     #[inline(always)]
     #[must_use]
     pub(crate) const fn may_match_rlen(&self, rlen: u32) -> bool {
-        let bit = if rlen < 63 { rlen } else { 63 };
-        rlen >= self.min_rlen && rlen <= self.max_rlen && ((self.len_mask >> bit) & 1) != 0
+        self.lens.may_match(rlen as usize)
     }
 
     #[inline]

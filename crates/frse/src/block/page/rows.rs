@@ -354,7 +354,7 @@ fn eq_framed_symbol(
         // Strict O(1) fast path for `Direct + Symbol`.
         let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_idx);
         return Ok(fp.with_symbol_table(symbol_table, |table| {
-            symbol_early_exit_eq(
+            symbol_early_exit_eq::<false>(
                 table,
                 sym_view.stream,
                 tok_start as usize..(tok_start + tok_len) as usize,
@@ -375,7 +375,7 @@ fn eq_framed_symbol(
             lane,
             body_needle,
             |suf| {
-                symbol_early_exit_eq(
+                symbol_early_exit_eq::<false>(
                     table,
                     sym_view.stream,
                     tok_offs[lane]..tok_offs[lane + 1],
@@ -383,7 +383,7 @@ fn eq_framed_symbol(
                 )
             },
             |k, pref| {
-                symbol_early_exit_starts_with(
+                symbol_early_exit_starts_with::<false>(
                     table,
                     sym_view.stream,
                     tok_offs[k]..tok_offs[k + 1],

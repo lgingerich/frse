@@ -924,27 +924,7 @@ impl SymbolTable {
     /// first 16 bytes, sorted so each symbol binary-searches them instead of comparing every
     /// target (`O(S log T)` per block instead of `O(S * T)`).
     #[must_use]
-    pub(crate) fn build_in_verdicts<'v>(
-        &self,
-        heads: &NeedleHeads,
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.build_in_verdicts_case::<false>(heads, buffer)
-    }
-
-    /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive
-    /// `filter_in(targets)` rejection (`heads` must be built with
-    /// [`NeedleHeads::new_with_case::<true>`]).
-    #[must_use]
-    pub(crate) fn build_in_ignore_ascii_case_verdicts<'v>(
-        &self,
-        heads: &NeedleHeads,
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.build_in_verdicts_case::<true>(heads, buffer)
-    }
-
-    fn build_in_verdicts_case<'v, const IGNORE_ASCII_CASE: bool>(
+    pub(crate) fn build_in_verdicts<'v, const IGNORE_ASCII_CASE: bool>(
         &self,
         heads: &NeedleHeads,
         buffer: &'v mut Vec<Verdict>,
@@ -999,26 +979,7 @@ impl SymbolTable {
     /// A row's final token of decoded length `L` can end a matching target only if its last
     /// `min(L, 16)` bytes match the suffix of at least one target of length `>= min(L, 16)`.
     #[must_use]
-    pub(crate) fn build_in_suffix_verdicts<'v>(
-        &self,
-        tails: &NeedleTails,
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.build_in_suffix_verdicts_case::<false>(tails, buffer)
-    }
-
-    /// Build per-symbol last-token [`Verdict`] table for O(1) ASCII case-insensitive
-    /// `filter_in(targets)` rejection.
-    #[must_use]
-    pub(crate) fn build_in_suffix_ignore_ascii_case_verdicts<'v>(
-        &self,
-        tails: &NeedleTails,
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.build_in_suffix_verdicts_case::<true>(tails, buffer)
-    }
-
-    fn build_in_suffix_verdicts_case<'v, const IGNORE_ASCII_CASE: bool>(
+    pub(crate) fn build_in_suffix_verdicts<'v, const IGNORE_ASCII_CASE: bool>(
         &self,
         tails: &NeedleTails,
         buffer: &'v mut Vec<Verdict>,
@@ -1295,17 +1256,9 @@ fn try_for_each_symbol_phrase_reverse<T>(
     ControlFlow::Continue(())
 }
 
-#[inline(always)]
-fn slices_eq<const IGNORE_ASCII_CASE: bool>(left: &[u8], right: &[u8]) -> bool {
-    if IGNORE_ASCII_CASE {
-        left.eq_ignore_ascii_case(right)
-    } else {
-        left == right
-    }
-}
-
+/// Early-exit equality check over a compressed `Symbol` token range `tokens`.
 #[inline]
-fn symbol_early_exit_eq_inner<const IGNORE_ASCII_CASE: bool>(
+pub(crate) fn symbol_early_exit_eq<const IGNORE_ASCII_CASE: bool>(
     symbol_table: &SymbolTable,
     payload: &[u8],
     tokens: Range<usize>,
@@ -1315,7 +1268,7 @@ fn symbol_early_exit_eq_inner<const IGNORE_ASCII_CASE: bool>(
     match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
         let len = phrase.len();
         if target_position + len > target.len()
-            || !slices_eq::<IGNORE_ASCII_CASE>(
+            || !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
                 phrase,
                 &target[target_position..target_position + len],
             )
@@ -1330,31 +1283,9 @@ fn symbol_early_exit_eq_inner<const IGNORE_ASCII_CASE: bool>(
     }
 }
 
-/// Early-exit equality check over a compressed `Symbol` token range `tokens`.
+/// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
 #[inline]
-pub(crate) fn symbol_early_exit_eq(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    target: &[u8],
-) -> bool {
-    symbol_early_exit_eq_inner::<false>(symbol_table, payload, tokens, target)
-}
-
-/// Early-exit ASCII case-insensitive equality check over a compressed `Symbol` token range
-/// `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_eq_ignore_ascii_case(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    target: &[u8],
-) -> bool {
-    symbol_early_exit_eq_inner::<true>(symbol_table, payload, tokens, target)
-}
-
-#[inline]
-fn symbol_early_exit_starts_with_inner<const IGNORE_ASCII_CASE: bool>(
+pub(crate) fn symbol_early_exit_starts_with<const IGNORE_ASCII_CASE: bool>(
     symbol_table: &SymbolTable,
     payload: &[u8],
     tokens: Range<usize>,
@@ -1363,7 +1294,7 @@ fn symbol_early_exit_starts_with_inner<const IGNORE_ASCII_CASE: bool>(
     let mut prefix_position = 0usize;
     match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
         let check = phrase.len().min(prefix.len() - prefix_position);
-        if !slices_eq::<IGNORE_ASCII_CASE>(
+        if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
             &phrase[..check],
             &prefix[prefix_position..prefix_position + check],
         ) {
@@ -1380,31 +1311,9 @@ fn symbol_early_exit_starts_with_inner<const IGNORE_ASCII_CASE: bool>(
     }
 }
 
-/// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
+/// Early-exit backward suffix check over a compressed `Symbol` token range `tokens`.
 #[inline]
-pub(crate) fn symbol_early_exit_starts_with(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    prefix: &[u8],
-) -> bool {
-    symbol_early_exit_starts_with_inner::<false>(symbol_table, payload, tokens, prefix)
-}
-
-/// Early-exit ASCII case-insensitive prefix check over a compressed `Symbol` token range
-/// `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_starts_with_ignore_ascii_case(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    prefix: &[u8],
-) -> bool {
-    symbol_early_exit_starts_with_inner::<true>(symbol_table, payload, tokens, prefix)
-}
-
-#[inline]
-fn symbol_early_exit_ends_with_inner<const IGNORE_ASCII_CASE: bool>(
+pub(crate) fn symbol_early_exit_ends_with<const IGNORE_ASCII_CASE: bool>(
     symbol_table: &SymbolTable,
     payload: &[u8],
     tokens: Range<usize>,
@@ -1416,7 +1325,7 @@ fn symbol_early_exit_ends_with_inner<const IGNORE_ASCII_CASE: bool>(
     }
     match try_for_each_symbol_phrase_reverse(symbol_table, payload, tokens, |phrase| {
         let check = phrase.len().min(remaining);
-        if !slices_eq::<IGNORE_ASCII_CASE>(
+        if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
             &phrase[phrase.len() - check..],
             &suffix[remaining - check..remaining],
         ) {
@@ -1431,28 +1340,6 @@ fn symbol_early_exit_ends_with_inner<const IGNORE_ASCII_CASE: bool>(
         ControlFlow::Break(result) => result,
         ControlFlow::Continue(()) => remaining == 0,
     }
-}
-
-/// Early-exit backward suffix check over a compressed `Symbol` token range `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_ends_with(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    suffix: &[u8],
-) -> bool {
-    symbol_early_exit_ends_with_inner::<false>(symbol_table, payload, tokens, suffix)
-}
-
-/// Early-exit backward ASCII case-insensitive suffix check over token range `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_ends_with_ignore_ascii_case(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    suffix: &[u8],
-) -> bool {
-    symbol_early_exit_ends_with_inner::<true>(symbol_table, payload, tokens, suffix)
 }
 
 /// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`, returning
@@ -1511,7 +1398,7 @@ pub(crate) fn symbol_early_exit_lcp<const IGNORE_ASCII_CASE: bool>(
         let check = phrase.len().min(target.len() - matched);
         let p_slice = &phrase[..check];
         let t_slice = &target[matched..matched + check];
-        if !slices_eq::<IGNORE_ASCII_CASE>(p_slice, t_slice) {
+        if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(p_slice, t_slice) {
             let lcp = if IGNORE_ASCII_CASE {
                 p_slice
                     .iter()
@@ -1607,7 +1494,7 @@ mod tests {
                     false,
                 );
                 prop_assert_eq!(
-                    table.build_in_verdicts(&heads, &mut buffer)[index],
+                    table.build_in_verdicts::<false>(&heads, &mut buffer)[index],
                     in_list
                 );
             }

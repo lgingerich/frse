@@ -40,9 +40,7 @@ use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
 use crate::codecs::symbol::{
     BetweenVerdict, NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, Verdict,
     symbol_early_exit_compare, symbol_early_exit_compare_lcp, symbol_early_exit_ends_with,
-    symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
-    symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_lcp, symbol_early_exit_starts_with,
-    symbol_early_exit_starts_with_ignore_ascii_case,
+    symbol_early_exit_eq, symbol_early_exit_lcp, symbol_early_exit_starts_with,
 };
 use crate::errors::FrseError;
 use crate::util::bitmap::{
@@ -50,7 +48,7 @@ use crate::util::bitmap::{
 };
 use crate::util::bytes::{
     NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixNeedleIndex, PreparedSubstring,
-    next_prefix_upper_bound, pack_head16,
+    lcp_len_case, next_prefix_upper_bound, pack_head16,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;

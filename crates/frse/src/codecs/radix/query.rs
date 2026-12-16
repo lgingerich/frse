@@ -9,7 +9,7 @@ use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, RADIX64_DIGIT_MASK, SkeletonTemplate};
 use crate::codecs::symbol::Verdict;
-use crate::util::bytes::{NeedlePlan, PreparedNeedle};
+use crate::util::bytes::{NeedlePlan, PreparedNeedle, slices_eq_case};
 use crate::util::narrow;
 
 /// Precomputed packed-needle verifier hoisted once per query in [`NibbleNeedleSimd::prepare`],
@@ -367,15 +367,6 @@ fn nibble16_contains_short(
 // Compressed-domain 1-byte first/last verdict LUTs for `Direct + Radix`
 // ================================================================================================
 
-#[inline(always)]
-fn slice_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
-    if IGNORE_ASCII_CASE {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
-}
-
 /// Evaluate a row prefix `pref` against lexicographic `(lower, upper)` bounds.
 ///
 /// - `exact_len`: `true` iff `pref` IS the entire row (`|row| == |pref|`).
@@ -467,7 +458,7 @@ pub(crate) fn eval_prefix_starts_with<const IGNORE_ASCII_CASE: bool>(
     prefix: &[u8],
 ) -> Verdict {
     let m = pref.len().min(prefix.len());
-    if !slice_eq_case::<IGNORE_ASCII_CASE>(&pref[..m], &prefix[..m]) {
+    if !slices_eq_case::<IGNORE_ASCII_CASE>(&pref[..m], &prefix[..m]) {
         Verdict::Reject
     } else if pref.len() >= prefix.len() {
         Verdict::Accept
@@ -501,7 +492,7 @@ pub(crate) fn eval_suffix_ends_with<const IGNORE_ASCII_CASE: bool>(
     suffix: &[u8],
 ) -> Verdict {
     let m = tail.len().min(suffix.len());
-    if !slice_eq_case::<IGNORE_ASCII_CASE>(&tail[tail.len() - m..], &suffix[suffix.len() - m..]) {
+    if !slices_eq_case::<IGNORE_ASCII_CASE>(&tail[tail.len() - m..], &suffix[suffix.len() - m..]) {
         Verdict::Reject
     } else if tail.len() >= suffix.len() {
         Verdict::Accept
@@ -903,7 +894,7 @@ impl SkeletonContainsPlan {
                     }
                     all_single_digit &= dmask.count_ones() == 1;
                     mask_checks.push((narrow(var_idx), dmask));
-                } else if !slice_eq_case::<IGNORE_ASCII_CASE>(&[tmpl[pos]], &[nb]) {
+                } else if !slices_eq_case::<IGNORE_ASCII_CASE>(&[tmpl[pos]], &[nb]) {
                     ok = false;
                     break;
                 }

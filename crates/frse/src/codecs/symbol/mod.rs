@@ -61,10 +61,8 @@ use std::sync::OnceLock;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
     BetweenVerdict, NeedleHeads, NeedleTails, Verdict, symbol_early_exit_compare,
-    symbol_early_exit_compare_lcp, symbol_early_exit_ends_with,
-    symbol_early_exit_ends_with_ignore_ascii_case, symbol_early_exit_eq,
-    symbol_early_exit_eq_ignore_ascii_case, symbol_early_exit_lcp, symbol_early_exit_starts_with,
-    symbol_early_exit_starts_with_ignore_ascii_case,
+    symbol_early_exit_compare_lcp, symbol_early_exit_ends_with, symbol_early_exit_eq,
+    symbol_early_exit_lcp, symbol_early_exit_starts_with,
 };
 pub(crate) use train::{
     BranchInterval, EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12,

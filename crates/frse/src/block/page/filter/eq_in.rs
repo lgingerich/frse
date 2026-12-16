@@ -58,9 +58,9 @@ pub(super) fn filter_eq_direct_symbol(
         |_, _, _, _| None,
         |t, s, _, toks| {
             if ignore_ascii_case {
-                symbol_early_exit_eq_ignore_ascii_case(t, s, toks, body_needle)
+                symbol_early_exit_eq::<true>(t, s, toks, body_needle)
             } else {
-                symbol_early_exit_eq(t, s, toks, body_needle)
+                symbol_early_exit_eq::<false>(t, s, toks, body_needle)
             }
         },
     )
@@ -301,20 +301,6 @@ pub(super) fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
     (has_empty, has_exact_cp, stripped)
 }
 
-#[inline]
-pub(super) fn symbol_eq_case<const IGNORE_ASCII_CASE: bool>(
-    t: &SymbolTable,
-    s: &[u8],
-    toks: Range<usize>,
-    bn: &[u8],
-) -> bool {
-    if IGNORE_ASCII_CASE {
-        symbol_early_exit_eq_ignore_ascii_case(t, s, toks, bn)
-    } else {
-        symbol_early_exit_eq(t, s, toks, bn)
-    }
-}
-
 /// Build `Direct + Symbol` last-token suffix verdicts for `IN` lists; returns `true` when every
 /// symbol is `Verdict::Reject` (proving no non-empty body can match).
 pub(super) fn build_in_symbol_tail_verdicts<const IGNORE_ASCII_CASE: bool>(
@@ -331,11 +317,7 @@ pub(super) fn build_in_symbol_tail_verdicts<const IGNORE_ASCII_CASE: bool>(
         if max_active.saturating_mul(2) < usize::from(table.symbol_count()) {
             return false;
         }
-        let tv = if IGNORE_ASCII_CASE {
-            table.build_in_suffix_ignore_ascii_case_verdicts(&tails, tail_verdicts)
-        } else {
-            table.build_in_suffix_verdicts(&tails, tail_verdicts)
-        };
+        let tv = table.build_in_suffix_verdicts::<IGNORE_ASCII_CASE>(&tails, tail_verdicts);
         tv.iter().all(|&x| x == Verdict::Reject)
     })
 }
@@ -359,14 +341,14 @@ pub(super) fn eval_in_direct_symbol_row<const IGNORE_ASCII_CASE: bool>(
     }
     if !index.is_hashed() {
         return body_needles.iter().any(|&bn| {
-            bn.len() == blen && symbol_eq_case::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
+            bn.len() == blen && symbol_early_exit_eq::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
         });
     }
     let prefix_len = blen.min(16);
     let _ = t.decode_prefix_exact(s, toks.clone(), &mut head_buf[..prefix_len + 16]);
     let head16 = pack_head16::<IGNORE_ASCII_CASE>(&head_buf[..prefix_len]);
     index.probe_head16(head16, blen_u32, |bn| {
-        symbol_eq_case::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
+        symbol_early_exit_eq::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
     })
 }
 
@@ -410,11 +392,7 @@ pub(super) fn filter_in_direct_symbol<const IGNORE_ASCII_CASE: bool>(
             LenRange::ANY,
         ),
         |t, v| {
-            let _ = if IGNORE_ASCII_CASE {
-                t.build_in_ignore_ascii_case_verdicts(&heads, v)
-            } else {
-                t.build_in_verdicts(&heads, v)
-            };
+            let _ = t.build_in_verdicts::<IGNORE_ASCII_CASE>(&heads, v);
         },
         |_, _, rlen, _| {
             if rlen == 0 {

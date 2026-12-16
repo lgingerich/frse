@@ -4,18 +4,6 @@ use super::*;
 // Compressed-domain LCP-propagating `Delta16` filters (`between`, `starts_with`, `eq`, `ends_with`)
 // ================================================================================================
 
-#[inline(always)]
-pub(super) fn lcp_len_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> usize {
-    if IGNORE_ASCII_CASE {
-        a.iter()
-            .zip(b.iter())
-            .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
-            .count()
-    } else {
-        crate::util::bytes::lcp_len(a, b)
-    }
-}
-
 /// Advance `(prev_ord, prev_lcp)` for one non-empty `Delta16` row (`rlen > cp_len`) against
 /// `bound` using only `plen` and the compressed suffix. When `plen > prev_lcp`, the previous row's
 /// ordering and LCP are inherited in `O(1)` with zero suffix reads.
@@ -491,7 +479,7 @@ pub(super) fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bo
     }
     let suf_end = suffix.len() - s_len;
     if s_len > 0
-        && !symbol_eq_case::<IGNORE_ASCII_CASE>(
+        && !symbol_early_exit_eq::<IGNORE_ASCII_CASE>(
             table,
             stream,
             tok_offs[lane]..tok_offs[lane + 1],
@@ -561,11 +549,7 @@ pub(super) fn eval_ends_with_delta16_symbol_group<const IGNORE_ASCII_CASE: bool>
                 Verdict::Reject => false,
                 Verdict::Accept => true,
                 Verdict::Undecided => {
-                    if IGNORE_ASCII_CASE {
-                        symbol_early_exit_ends_with_ignore_ascii_case(table, stream, toks, suffix)
-                    } else {
-                        symbol_early_exit_ends_with(table, stream, toks, suffix)
-                    }
+                    symbol_early_exit_ends_with::<IGNORE_ASCII_CASE>(table, stream, toks, suffix)
                 }
             }
         } else {
