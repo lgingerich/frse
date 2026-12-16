@@ -1722,7 +1722,7 @@ fn decode_delta16_raw_range(
 // ================================================================================================
 
 #[inline(always)]
-fn decode_symbol_4q_or_span<S: Simd>(
+pub(super) fn decode_symbol_4q_or_span<S: Simd>(
     simd: S,
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
@@ -2065,7 +2065,7 @@ fn decode_delta16_symbol_tiles<S: Simd>(
 
 /// Unpack `row_lens` and `plens` for one L2-bounded tile starting at `rows.start` (aligned to
 /// `DELTA16_GROUP_SIZE`), returning `(next_row, total_suffix_bytes)`.
-fn unpack_delta16_tile_meta(
+pub(super) fn unpack_delta16_tile_meta(
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
     cp_len: u32,
@@ -2099,7 +2099,7 @@ fn unpack_delta16_tile_meta(
 }
 
 #[inline]
-fn delta16_slice_suffix_bytes(rlens: &[u32], plens: &[u32], cp_len: u32) -> usize {
+pub(super) fn delta16_slice_suffix_bytes(rlens: &[u32], plens: &[u32], cp_len: u32) -> usize {
     rlens
         .iter()
         .zip(plens)
@@ -2244,13 +2244,13 @@ fn decode_delta16_radix_range(
 }
 
 #[derive(Clone, Copy)]
-struct RadixRow {
-    id: u32,
-    span: (u32, u32),
-    res_len: u32,
+pub(super) struct RadixRow {
+    pub(super) id: u32,
+    pub(super) span: (u32, u32),
+    pub(super) res_len: u32,
 }
 
-enum RadixRegs<S: Simd> {
+pub(super) enum RadixRegs<S: Simd> {
     Nibble16(NibbleSimdRegisters<S>),
     SkeletonNibble16 {
         nibble: NibbleSimdRegisters<S>,
@@ -2260,7 +2260,7 @@ enum RadixRegs<S: Simd> {
 }
 
 impl<S: Simd> RadixRegs<S> {
-    fn load(simd: S, meta: &ParsedRadixMeta) -> Self {
+    pub(super) fn load(simd: S, meta: &ParsedRadixMeta) -> Self {
         match meta {
             ParsedRadixMeta::Nibble16 { alphabet } => {
                 Self::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
@@ -2276,7 +2276,13 @@ impl<S: Simd> RadixRegs<S> {
     }
 
     #[inline(always)]
-    fn decode_row(&self, simd: S, ctx: RadixGroupCtx<'_>, row: RadixRow, target: &mut [u8]) {
+    pub(super) fn decode_row(
+        &self,
+        simd: S,
+        ctx: RadixGroupCtx<'_>,
+        row: RadixRow,
+        target: &mut [u8],
+    ) {
         let (pstart, pend) = (row.span.0 as usize, row.span.1 as usize);
         let res_len = row.res_len as usize;
         if pstart == pend {

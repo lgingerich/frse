@@ -1202,9 +1202,18 @@ const fn mix64(mut x: u64) -> u64 {
 }
 
 #[inline(always)]
-fn read_window_word<const IGNORE_ASCII_CASE: bool>(bytes: &[u8], width: u8, from_end: bool) -> u64 {
+fn read_window_word<const IGNORE_ASCII_CASE: bool>(
+    bytes: &[u8],
+    width: u8,
+    from_end: bool,
+    offset: usize,
+) -> u64 {
     let w = if width == 8 {
-        let off = if from_end { bytes.len() - 8 } else { 0 };
+        let off = if from_end {
+            bytes.len() - 8 - offset
+        } else {
+            offset
+        };
         u64::from_le_bytes([
             bytes[off],
             bytes[off + 1],
@@ -1216,7 +1225,11 @@ fn read_window_word<const IGNORE_ASCII_CASE: bool>(bytes: &[u8], width: u8, from
             bytes[off + 7],
         ])
     } else {
-        let off = if from_end { bytes.len() - 4 } else { 0 };
+        let off = if from_end {
+            bytes.len() - 4 - offset
+        } else {
+            offset
+        };
         u64::from(u32::from_le_bytes([
             bytes[off],
             bytes[off + 1],
@@ -1232,16 +1245,19 @@ fn read_window_word<const IGNORE_ASCII_CASE: bool>(bytes: &[u8], width: u8, from
 }
 
 /// L1-resident register-blocked Bloom filter (2 bits inside one `u64` word, capped at 4 KiB) over
-/// a discriminating 4- or 8-byte window (`FromStart` or `FromEnd`).
+/// the highest-diversity 4- or 8-byte window among head, tail, pre-tail, and middle anchors.
 ///
 /// Rejects >99% of non-matching rows with a single unaligned word load + L1 bit test before
-/// hashing the full row slice.
+/// hashing the full row slice, even when rows share both a common prefix and a common suffix
+/// (e.g., URLs ending in `.json` or paths ending in `.log.gz`).
 struct WordBloom {
     words: Vec<u64>,
     mask: u64,
     /// `0` = disabled (`min_len < 4`), `4` = 4-byte window, `8` = 8-byte window.
     width: u8,
     from_end: bool,
+    /// Byte offset from the chosen anchor (`0..=min_len - width`).
+    offset: u32,
 }
 
 impl WordBloom {
@@ -1250,6 +1266,7 @@ impl WordBloom {
         mask: 0,
         width: 0,
         from_end: false,
+        offset: 0,
     };
 
     #[inline(always)]
@@ -1265,27 +1282,51 @@ impl WordBloom {
         min_len: usize,
         mut get: impl FnMut(usize) -> &'a [u8],
     ) -> Self {
-        if count < NEEDLE_HASH_SET_MIN || min_len < 4 {
+        if count < 2 || min_len < 4 {
             return Self::DISABLED;
         }
         let width: u8 = if min_len >= 8 { 8 } else { 4 };
-        // Choose `FromStart` vs `FromEnd` via a 256-bit diversity sketch so shared-prefix workloads
-        // (URLs, JSON, paths) automatically index the high-entropy suffix.
-        let (mut start_sketch, mut end_sketch) = ([0u64; 4], [0u64; 4]);
+        let w_usize = usize::from(width);
+        let mut cands = [(false, 0usize); 4];
+        let mut n_cands = 2usize;
+        cands[0] = (false, 0);
+        cands[1] = (true, 0);
+        if min_len >= w_usize * 2 {
+            cands[n_cands] = (true, w_usize);
+            n_cands += 1;
+        }
+        if min_len > w_usize * 2 {
+            let mid = (min_len - w_usize) / 2;
+            if let Ok(mid_u32) = u32::try_from(mid) {
+                cands[n_cands] = (false, mid_u32 as usize);
+                n_cands += 1;
+            }
+        }
+        let mut sketches = [[0u64; 4]; 4];
         for i in 0..count {
             let s = get(i);
-            let hs = mix64(read_window_word::<IGNORE_ASCII_CASE>(s, width, false));
-            start_sketch[(hs & 3) as usize] |= 1u64 << ((hs >> 2) & 63);
-            let he = mix64(read_window_word::<IGNORE_ASCII_CASE>(s, width, true));
-            end_sketch[(he & 3) as usize] |= 1u64 << ((he >> 2) & 63);
+            for c in 0..n_cands {
+                let (fe, off) = cands[c];
+                let h = mix64(read_window_word::<IGNORE_ASCII_CASE>(s, width, fe, off));
+                sketches[c][(h & 3) as usize] |= 1u64 << ((h >> 2) & 63);
+            }
         }
-        let from_end = mask_popcount(end_sketch) > mask_popcount(start_sketch);
+        let mut best_idx = 0usize;
+        let mut best_pop = mask_popcount(sketches[0]);
+        for (c, &sk) in sketches.iter().enumerate().take(n_cands).skip(1) {
+            let pop = mask_popcount(sk);
+            if pop > best_pop {
+                best_pop = pop;
+                best_idx = c;
+            }
+        }
+        let (from_end, offset) = cands[best_idx];
         // Capped at 512 u64s (4 KiB) to stay L1d-resident; at K=200 gives ~0.015% FP rate.
         let num_words = (count.saturating_mul(2)).next_power_of_two().clamp(16, 512);
         let mask = (num_words - 1) as u64;
         let mut words = vec![0u64; num_words];
         for i in 0..count {
-            let w = read_window_word::<IGNORE_ASCII_CASE>(get(i), width, from_end);
+            let w = read_window_word::<IGNORE_ASCII_CASE>(get(i), width, from_end, offset);
             Self::insert_word(&mut words, mask, w);
         }
         Self {
@@ -1293,6 +1334,7 @@ impl WordBloom {
             mask,
             width,
             from_end,
+            offset: u32::try_from(offset).expect("WordBloom anchor offset fits in u32"),
         }
     }
 
@@ -1301,10 +1343,11 @@ impl WordBloom {
         if self.width == 0 {
             return true;
         }
-        if bytes.len() < usize::from(self.width) {
+        let off = self.offset as usize;
+        if bytes.len() < usize::from(self.width) + off {
             return false;
         }
-        let w = read_window_word::<IGNORE_ASCII_CASE>(bytes, self.width, self.from_end);
+        let w = read_window_word::<IGNORE_ASCII_CASE>(bytes, self.width, self.from_end, off);
         let h = mix64(w);
         let idx = u64_to_usize(h & self.mask);
         let bits = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
@@ -1746,22 +1789,22 @@ impl PackedNeedleSet {
             max_rlen = max_rlen.max(rlen);
             min_packed_len = min_packed_len.min((e - s) as usize);
         }
+        let bloom = WordBloom::build::<false>(entries.len(), min_packed_len, |i| {
+            let (s, e, _) = entries[i];
+            &buf[s as usize..e as usize]
+        });
         if entries.len() < NEEDLE_HASH_SET_MIN || entries.len() >= EMPTY_SLOT_INDEX as usize {
             return Self {
                 buf,
                 entries,
                 slots: Vec::new(),
-                bloom: WordBloom::DISABLED,
+                bloom,
                 mask: 0,
                 len_mask,
                 min_rlen,
                 max_rlen,
             };
         }
-        let bloom = WordBloom::build::<false>(entries.len(), min_packed_len, |i| {
-            let (s, e, _) = entries[i];
-            &buf[s as usize..e as usize]
-        });
         let (slots, mask) = Self::build_slots(&buf, &entries);
         Self {
             buf,
@@ -1794,13 +1837,13 @@ impl PackedNeedleSet {
         if !self.may_match_rlen(rlen) {
             return false;
         }
+        if !self.bloom.may_contain::<false>(packed) {
+            return false;
+        }
         if self.slots.is_empty() {
             return self.entries.iter().any(|&(s, e, erlen)| {
                 erlen == rlen && &self.buf[s as usize..e as usize] == packed
             });
-        }
-        if !self.bloom.may_contain::<false>(packed) {
-            return false;
         }
         let hash =
             fast_hash_bytes::<false>(packed) ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);

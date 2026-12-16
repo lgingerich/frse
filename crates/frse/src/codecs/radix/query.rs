@@ -859,6 +859,10 @@ pub(crate) enum SkeletonContainsPlan {
     NoneClean,
     /// At least one alignment falls wholly on constant template bytes, so every clean row matches.
     AllClean,
+    /// Every variable position across all valid alignments maps to a single 4-bit digit and
+    /// `variable_len <= 32` (`<= 16` packed bytes, e.g. all UUIDs), bit-packed into `(mask, exp)`
+    /// `u128` pairs so each alignment is 2 instructions (`(word & mask) == expected`).
+    ExactU128(Vec<(u128, u128)>),
     /// Every variable position across all valid alignments maps to a single 4-bit digit (always
     /// true for exact match and single-case alphabets like hex/Base32).
     ExactNibbles {
@@ -921,6 +925,22 @@ impl SkeletonContainsPlan {
             return Self::NoneClean;
         }
         if all_single_digit {
+            if usize::from(skeleton.variable_len()) <= 32 {
+                let mut pairs = Vec::with_capacity(aligns.len());
+                for &(first, count) in &aligns {
+                    let (mut mask, mut expected) = (0u128, 0u128);
+                    for &(v, m) in
+                        &mask_checks[usize::from(first)..usize::from(first) + usize::from(count)]
+                    {
+                        let shift = usize::from(v) * 4;
+                        let digit = u128::from(m.trailing_zeros());
+                        mask |= 0xFu128 << shift;
+                        expected |= digit << shift;
+                    }
+                    pairs.push((mask, expected));
+                }
+                return Self::ExactU128(pairs);
+            }
             let checks = mask_checks
                 .into_iter()
                 .map(|(v, m)| (v, narrow(m.trailing_zeros() as usize)))
@@ -939,6 +959,7 @@ impl SkeletonContainsPlan {
     pub(crate) fn alignment_count(&self) -> usize {
         match self {
             Self::NoneClean | Self::AllClean => 0,
+            Self::ExactU128(pairs) => pairs.len(),
             Self::ExactNibbles { aligns, .. } | Self::MaskNibbles { aligns, .. } => aligns.len(),
         }
     }
@@ -949,6 +970,23 @@ impl SkeletonContainsPlan {
         match self {
             Self::NoneClean => false,
             Self::AllClean => true,
+            Self::ExactU128(pairs) => {
+                let word = if packed.len() == 16 {
+                    u128::from_le_bytes([
+                        packed[0], packed[1], packed[2], packed[3], packed[4], packed[5],
+                        packed[6], packed[7], packed[8], packed[9], packed[10], packed[11],
+                        packed[12], packed[13], packed[14], packed[15],
+                    ])
+                } else {
+                    let mut buf = [0u8; 16];
+                    let n = packed.len().min(16);
+                    buf[..n].copy_from_slice(&packed[..n]);
+                    u128::from_le_bytes(buf)
+                };
+                pairs
+                    .iter()
+                    .any(|&(mask, expected)| (word & mask) == expected)
+            }
             Self::ExactNibbles { aligns, checks } => aligns.iter().any(|&(first, count)| {
                 let slice = &checks[usize::from(first)..usize::from(first) + usize::from(count)];
                 slice
