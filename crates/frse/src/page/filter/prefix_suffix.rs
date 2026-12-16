@@ -1,4 +1,4 @@
-use super::super::{PageKind, sorted_partition_point_lt};
+use super::super::PageKind;
 use super::delta16::delta16_supports_lcp_scan;
 use super::fallback::LenRange;
 use super::{FramedScan, PageScan, TokenProbe, bytes_eq};
@@ -28,9 +28,9 @@ impl PageScan<'_> {
             PageKind::WholeDict(wd) if !self.ignore_ascii_case => {
                 let dict_page = wd.dict_page();
                 let mut upper_buf = Vec::new();
-                let start = sorted_partition_point_lt(dict_page, prefix)?;
+                let start = dict_page.sorted_partition_point_lt(prefix)?;
                 let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
-                    Some(hi) => sorted_partition_point_lt(dict_page, hi)?,
+                    Some(hi) => dict_page.sorted_partition_point_lt(hi)?,
                     None => wd.dict_count(),
                 };
                 if start >= end {

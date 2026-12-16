@@ -56,7 +56,6 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`), checked `WireReader` cursor, and 64-element Frame-of-Reference packed `u32` group primitives.
   - `util/indexed_packed.rs`: Zero-copy directory-indexed 64-element FoR `IndexedPackedU32<'a>` view (`O(1)` open, `O(1)` `value_at` / `offset_at` / `group_cum`) and direct writers (`write_indexed_packed`, `write_indexed_packed_u32_constant`, `write_indexed_packed_u32_lens`).
   - `util/input.rs`: Sealed `ColumnOffset` (`i32`/`u32`/`i64`), zero-copy `RowSource<'a>` trait, `SliceRows`, `FlatRows`, and `ViewRows` (`EncodeInput::views`, 16-byte German-string views).
-  - `util/like.rs`: Shared SQL `LIKE` / `ILIKE` pattern parser, pre-filter planner, and linear-time matcher.
   - `util/sample.rs`: Shared Tier-0 deterministic strided row sampling (`visit_strided_rows`, `for_each_coprime_phase`, `golden_coprime_step`, bitmap-guided sparse-NULL Bresenham + fallback) and byte-proportional `LongRowTiler`.
 - **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
   - `codecs/mod.rs`: Codec tier facade.
@@ -95,9 +94,10 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `page/encode/residual.rs`: Stage 2 direct-to-`WireBlockBuilder` residual emitters (`SkeletonNibble16`, `Nibble16`, `Radix64`, embedded/shared `Symbol`, `RowLz`, `Raw`, `Empty`) with checkpoint rollback.
   - `page/validate.rs`: Panic-free `O(wire_bytes)` untrusted page validator (`FrsePage::open`), including recursive `DICT_PAGE` depth `<= 1` and `FLAG_SORTED_UNIQUE` verification.
   - `page/decode.rs`: `PageDecoder` (`all`, `all_into`, `row`, `row_into`, `range`, `append_range`, `indices`, `mask`, `mask_range`, validity slice/gather), including `Delta16` backward-skip `O(|row_r|)` RA and 4-quarter SIMD bulk decode.
-  - `page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade/TLS/scope, `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `delta16.rs`, `radix.rs`, `fallback.rs`).
+  - `page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade/TLS/scope + `PageScan`/`FramedScan` impls across `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `pattern.rs`, `delta16.rs`, `radix.rs`, `fallback.rs`).
   - `page/prune.rs`: `PagePruner` (`might_contain*`) and `FrsePage::compute_min_max`.
   - `page/rows.rs`: `PageRows` `O(1)` / early-exit single-row predicates (`is_valid`, `byte_len`, `byte_lengths`, `byte_lengths_range`, `eq`, `ne`).
+  - `page/search.rs`: `O(log D)` sorted-unique binary search methods on `FrsePage` / `FramedPage` for embedded `DICT_PAGE` lookups.
 
 ## Design Tradeoffs
 

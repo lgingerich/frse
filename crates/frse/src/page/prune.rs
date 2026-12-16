@@ -4,10 +4,7 @@
 use std::ops::Bound;
 
 use super::filter::pattern::LikePattern;
-use super::{
-    FramedPage, FrsePage, PageKind, ParsedRadixMeta, RadixMultiPrefixView, WholeDictPage,
-    sorted_binary_search, sorted_partition_point_le, sorted_partition_point_lt,
-};
+use super::{FramedPage, FrsePage, PageKind, ParsedRadixMeta, RadixMultiPrefixView, WholeDictPage};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
 use crate::codecs::symbol::SymbolTable;
@@ -50,7 +47,9 @@ impl<'a> PagePruner<'a> {
                     return false;
                 }
                 // Safe conservative fallback to `true` on malformed trusted buffers.
-                sorted_binary_search(wd.dict_page(), needle).map_or(true, |r| r.is_ok())
+                wd.dict_page()
+                    .sorted_binary_search(needle)
+                    .map_or(true, |r| r.is_ok())
             }
             PageKind::Framed(fp) => framed_might_match(fp, needle, false),
         }
@@ -71,13 +70,13 @@ impl<'a> PagePruner<'a> {
                 let dict_page = wd.dict_page();
                 let start = match lower {
                     Bound::Unbounded => Ok(0),
-                    Bound::Included(lo) => sorted_partition_point_lt(dict_page, lo),
-                    Bound::Excluded(lo) => sorted_partition_point_le(dict_page, lo),
+                    Bound::Included(lo) => dict_page.sorted_partition_point_lt(lo),
+                    Bound::Excluded(lo) => dict_page.sorted_partition_point_le(lo),
                 };
                 let end = match upper {
                     Bound::Unbounded => Ok(count),
-                    Bound::Included(hi) => sorted_partition_point_le(dict_page, hi),
-                    Bound::Excluded(hi) => sorted_partition_point_lt(dict_page, hi),
+                    Bound::Included(hi) => dict_page.sorted_partition_point_le(hi),
+                    Bound::Excluded(hi) => dict_page.sorted_partition_point_lt(hi),
                 };
                 // Conservative fallback on malformed trusted buffers.
                 match (start, end) {
@@ -112,9 +111,9 @@ impl<'a> PagePruner<'a> {
                 }
                 let dict_page = wd.dict_page();
                 let mut upper_buf = Vec::new();
-                let start = sorted_partition_point_lt(dict_page, prefix);
+                let start = dict_page.sorted_partition_point_lt(prefix);
                 let end = match next_prefix_upper_bound(prefix, &mut upper_buf) {
-                    Some(hi) => sorted_partition_point_lt(dict_page, hi),
+                    Some(hi) => dict_page.sorted_partition_point_lt(hi),
                     None => Ok(count),
                 };
                 // Conservative fallback on malformed trusted buffers.

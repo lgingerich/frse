@@ -3,7 +3,7 @@ use std::ops::Range;
 use super::super::{
     FramedPage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
     RadixGroupCtx, RadixMultiPrefixView, bitmap_words, compute_radix_group_spans,
-    fill_rmp_res_lens, sorted_binary_search,
+    fill_rmp_res_lens,
 };
 use super::delta16::delta16_supports_lcp_scan;
 use super::fallback::LenRange;
@@ -42,7 +42,7 @@ impl PageScan<'_> {
         }
         match self.page.kind() {
             PageKind::WholeDict(wd) if !self.ignore_ascii_case => {
-                let Ok(target_id) = sorted_binary_search(wd.dict_page(), needle)? else {
+                let Ok(target_id) = wd.dict_page().sorted_binary_search(needle)? else {
                     return Ok(());
                 };
                 self.project_whole_dict(wd, |ids, active| {
@@ -88,7 +88,7 @@ impl PageScan<'_> {
                 let mut hit_bits = vec![0u64; bitmap_words(dict_count)];
                 let mut any = false;
                 for &needle in needles {
-                    if let Ok(id) = sorted_binary_search(dict_page, needle)? {
+                    if let Ok(id) = dict_page.sorted_binary_search(needle)? {
                         set_bit(&mut hit_bits, id as usize);
                         any = true;
                     }

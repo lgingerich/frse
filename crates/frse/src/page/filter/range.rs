@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
+use super::super::PageKind;
 use super::super::prune::{is_empty_range, strip_prefix_from_bounds};
-use super::super::{PageKind, sorted_partition_point_le, sorted_partition_point_lt};
 use super::delta16::delta16_supports_lcp_scan;
 use super::fallback::LenRange;
 use super::{FramedScan, PageScan, TokenProbe, cmp_matches_bounds, with_query_scratch};
@@ -140,13 +140,13 @@ impl PageScan<'_> {
                 let dict_page = wd.dict_page();
                 let start = match lower {
                     Bound::Unbounded => 0,
-                    Bound::Included(lo) => sorted_partition_point_lt(dict_page, lo)?,
-                    Bound::Excluded(lo) => sorted_partition_point_le(dict_page, lo)?,
+                    Bound::Included(lo) => dict_page.sorted_partition_point_lt(lo)?,
+                    Bound::Excluded(lo) => dict_page.sorted_partition_point_le(lo)?,
                 };
                 let end = match upper {
                     Bound::Unbounded => wd.dict_count(),
-                    Bound::Included(hi) => sorted_partition_point_le(dict_page, hi)?,
-                    Bound::Excluded(hi) => sorted_partition_point_lt(dict_page, hi)?,
+                    Bound::Included(hi) => dict_page.sorted_partition_point_le(hi)?,
+                    Bound::Excluded(hi) => dict_page.sorted_partition_point_lt(hi)?,
                 };
                 if start >= end {
                     return Ok(());
