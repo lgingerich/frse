@@ -51,7 +51,7 @@ impl<'a> PageRows<'a> {
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
                 let dict_id = wd.ids_view()?.id_at(row_id as usize);
-                wd.dict_page().rows().byte_len(dict_id)
+                PageRows::new(wd.dict_page()).byte_len(dict_id)
             }
             PageKind::Framed(fp) => Ok(fp.row_lens()?.value_at(row_id as usize)),
         }
@@ -141,7 +141,7 @@ impl<'a> PageRows<'a> {
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
                 let dict_id = wd.ids_view()?.id_at(row_idx);
-                wd.dict_page().rows().eq(dict_id, needle)
+                PageRows::new(wd.dict_page()).eq(dict_id, needle)
             }
             PageKind::Framed(fp) => eq_framed(fp, row_idx, needle),
         }

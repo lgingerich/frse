@@ -8,7 +8,7 @@ This guide explains **how FRSE (*Framed Residual String Encoding*) works from fi
 
 ## 1. The Core Idea: `AnchorMode × ResidualMode`
 
-Every [`FrsePage`](../crates/frse/src/block/page/mod.rs) compresses a column of arbitrary byte strings (with optional SQL `NULL`s) by factoring the problem into **two orthogonal, block-uniform stages**:
+Every [`FrsePage`](../crates/frse/src/page/mod.rs) compresses a column of arbitrary byte strings (with optional SQL `NULL`s) by factoring the problem into **two orthogonal, block-uniform stages**:
 
 1. **Stage 1 — Anchor & Prefix Framing (`AnchorMode` + prefix flags):** Removes *cross-row* redundancy (duplicate whole rows via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, page-wide `const_prefix`, or multi-bucket `RadixMultiPrefix`) while keeping random access `O(1)` or bounded to a 16-row restart group.
 2. **Stage 2 — Uniform Block Residual Codec (`ResidualMode`):** Removes *within-row* redundancy from whatever bytes remain after Stage 1 (the *residuals*), using **one uniform codec for the entire page**.
@@ -58,7 +58,7 @@ flowchart LR
 
 ## 2. Stage 1: Anchor & Prefix Framing (`AnchorMode`)
 
-Stage 1 ([`src/block/encode/select.rs`](../crates/frse/src/block/encode/select.rs)) runs a `< 50 µs` zero-BPE 3-tier algebraic planner over [`AnchorSample`](../crates/frse/src/block/encode/inspect.rs): **Tier 0** (`WholeDictionary`), **Tier 1** (tail-filtered prefix-aware `Radix` across `Direct`, `const_prefix`, `RadixMultiPrefix`, and `Delta16`), and **Tier 2** (`Delta16` vs `Direct` + exact wire-floor `skip_symbol`).
+Stage 1 ([`src/page/encode/select.rs`](../crates/frse/src/page/encode/select.rs)) runs a `< 50 µs` zero-BPE 3-tier algebraic planner over [`AnchorSample`](../crates/frse/src/page/encode/inspect.rs): **Tier 0** (`WholeDictionary`), **Tier 1** (tail-filtered prefix-aware `Radix` across `Direct`, `const_prefix`, `RadixMultiPrefix`, and `Delta16`), and **Tier 2** (`Delta16` vs `Direct` + exact wire-floor `skip_symbol`).
 
 | Tag | Mode | Best For | Selection Tier | Per-Row Metadata | Residual Stage |
 | :-: | :--- | :--- | :--- | :--- | :--- |
@@ -77,7 +77,7 @@ Stage 1 ([`src/block/encode/select.rs`](../crates/frse/src/block/encode/select.r
 - **Bounded-group random access (`O(|row_r|)`):** To decode row `r` inside group `[g0..g0+16)`, FRSE walks backward over `prefix_lens` within those `<= 16` rows, decoding only the minimal suffix slices that actually contribute bytes to `row[r]` (never materializing discarded tails of earlier rows).
 
 #### `2: WholeDictionary` — Recursive Sorted-Unique `DICT_PAGE` + `MiniBlockIds`
-- **How it works:** Every unique non-null string in the page is deduplicated and sorted into an embedded recursive `Framed` [`FrsePage`](../crates/frse/src/block/page/mod.rs) in `[1] DICT_PAGE` (`FLAG_SORTED_UNIQUE`, nesting depth `<= 1`, no inner validity/checksum), paired with 64-row `MiniBlockIds` in `[2] DICT_IDS`. (If `WholeDictionary` exceeds its cardinality or byte budget mid-encode, the encoder cleanly falls back to Tier 1/2 with `WholeDictionary` excluded.)
+- **How it works:** Every unique non-null string in the page is deduplicated and sorted into an embedded recursive `Framed` [`FrsePage`](../crates/frse/src/page/mod.rs) in `[1] DICT_PAGE` (`FLAG_SORTED_UNIQUE`, nesting depth `<= 1`, no inner validity/checksum), paired with 64-row `MiniBlockIds` in `[2] DICT_IDS`. (If `WholeDictionary` exceeds its cardinality or byte budget mid-encode, the encoder cleanly falls back to Tier 1/2 with `WholeDictionary` excluded.)
 - **64-row `MiniBlockIds` ([`src/codecs/mini_block.rs`](../crates/frse/src/codecs/mini_block.rs)):** Row IDs are grouped into 64-row mini-blocks:
   - `GroupKind::Constant(id)` — all 64 rows share one ID (RLE in 1–4 bytes total),
   - `GroupKind::Sparse { base_id, exc_mask }` — most rows share `base_id` and only the lanes set in the inline 64-bit `exc_mask` store bit-packed exception IDs (selected canonically only when strictly smaller than `Packed`), or
@@ -88,7 +88,7 @@ Stage 1 ([`src/block/encode/select.rs`](../crates/frse/src/block/encode/select.r
 
 ## 3. Stage 2: Uniform Block Residual Codec (`ResidualMode`)
 
-Stage 2 ([`src/block/encode/residual.rs`](../crates/frse/src/block/encode/residual.rs)) encodes the stream of residuals (or full rows under `Direct`) using **one uniform codec** chosen in order of information-theoretic code rate (from `0 bits/char` up to `8 bits/char`).
+Stage 2 ([`src/page/encode/residual.rs`](../crates/frse/src/page/encode/residual.rs)) encodes the stream of residuals (or full rows under `Direct`) using **one uniform codec** chosen in order of information-theoretic code rate (from `0 bits/char` up to `8 bits/char`).
 
 | Tag | Mode | Code Rate | Compression | Target Data | Supports PFOR Exceptions? |
 | :-: | :--- | :---: | :---: | :--- | :---: |
@@ -364,16 +364,16 @@ Two codecs pack sub-byte-aligned units continuously in little-endian bit order:
 
 ## 5. Decoding: Why It Is Much More Than Reversing Encoding
 
-*(For the exact `FRSE` v1 compact `16 + 4*k`-byte binary header, bitmask section directory, canonical validation rules, and golden vectors defined in [`src/block/layout.rs`](../crates/frse/src/block/layout.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
+*(For the exact `FRSE` v1 compact `16 + 4*k`-byte binary header, bitmask section directory, canonical validation rules, and golden vectors defined in [`src/page/layout.rs`](../crates/frse/src/page/layout.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
 
-A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/block/layout.rs`](../crates/frse/src/block/layout.rs), [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **zero-copy wire opening (`FrsePage::open` / `open_trusted`)** and **materialization (`decode().all` / `range` / `indices` / `row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
+A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/page/layout.rs`](../crates/frse/src/page/layout.rs), [`src/page/decode.rs`](../crates/frse/src/page/decode.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **zero-copy wire opening (`FrsePage::open` / `open_trusted`)** and **materialization (`decode().all` / `range` / `indices` / `row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
 
 ### A. What Happens Upfront in `FrsePage::open()` vs `open_trusted()`
 
 Opening a page from wire bytes never copies payload sections:
 
 1. **Zero-Copy `ValidatedLayout` (`O(1)` in `open_trusted`):** Parses the `16 + 4*k`-byte header and bitmask section directory into a `Copy` `ValidatedLayout` pointing directly into the borrowed wire slice (zero heap allocation, suitable for `mmap` and `Arc<[u8]>` page caches).
-2. **Hardened Single-Pass Canonical Validation (`FrsePage::open`):** On untrusted wire bytes, [`src/block/page/validate.rs`](../crates/frse/src/block/page/validate.rs) verifies `DecodeOptions` ceilings, section bounds, nesting depth `<= 1` on `WholeDictionary`'s embedded `DICT_PAGE`, `FLAG_SORTED_UNIQUE` strict lexicographic ordering, every `IndexedPackedU32` group's minimal bit width, every symbol code (enforcing Token-0-only `LongPrefix` placement), decoded lengths, `MiniBlockIds`, radix digits/padding bits, and optional CRC32C—keeping validation memory strictly `O(wire_bytes)`.
+2. **Hardened Single-Pass Canonical Validation (`FrsePage::open`):** On untrusted wire bytes, [`src/page/validate.rs`](../crates/frse/src/page/validate.rs) verifies `DecodeOptions` ceilings, section bounds, nesting depth `<= 1` on `WholeDictionary`'s embedded `DICT_PAGE`, `FLAG_SORTED_UNIQUE` strict lexicographic ordering, every `IndexedPackedU32` group's minimal bit width, every symbol code (enforcing Token-0-only `LongPrefix` placement), decoded lengths, `MiniBlockIds`, radix digits/padding bits, and optional CRC32C—keeping validation memory strictly `O(wire_bytes)`.
 3. **Directory-Indexed `O(1)` Offsets (`IndexedPackedU32` & Group Offsets):**
    - `[4] ROW_LENS` and `[5] AUX` (`Delta16` `prefix_lens`) use zero-copy `IndexedPackedU32<'a>` views with per-64-row cumulative group sums, giving `O(1)` `byte_len(row_id)` and `O(1)` group jumps without materializing an `O(N)` offset array on open.
    - `Radix` (`Nibble16`, `SkeletonNibble16`, `Radix64`) and `const_prefix + Raw` with empty/NULL rows store a compact `u32` per-64-row `group_offsets` directory at the start of `[7] RESIDUALS` so random access and 4-quarter SIMD splits jump straight to any 64-row group in `O(1)`.
@@ -451,7 +451,7 @@ Instead of unpacking nibbles or 6-bit fields character-by-character, all three r
 
 #### 6. Two-Pass PFOR Patching & Exponential Constant-Run Doubling
 - **Deferred PFOR exception patching:** During the uniform SIMD decode loop of `Nibble16`, `SkeletonNibble16`, or `Radix64`, an exception or `NULL` row simply has `ps == pe` (0 compressed bytes) and is skipped without touching `RadixExceptions`. Once all rows finish, the post-pass iterates only the few outlier entries and copies their raw bytes into place.
-- **`WholeDictionary` constant-run doubling:** When a 64-row mini-block is `GroupKind::Constant(c)`, [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs) copies the string once and then uses `copy_within` doubling (`1 → 2 → 4 → 8 → 16 → 32 → 64`), filling 64 rows in `6` vectorized copies instead of `64`.
+- **`WholeDictionary` constant-run doubling:** When a 64-row mini-block is `GroupKind::Constant(c)`, [`src/page/decode.rs`](../crates/frse/src/page/decode.rs) copies the string once and then uses `copy_within` doubling (`1 → 2 → 4 → 8 → 16 → 32 → 64`), filling 64 rows in `6` vectorized copies instead of `64`.
 
 ---
 
@@ -464,15 +464,15 @@ Random access takes a specialized low-latency path rather than reusing the bulk 
 3. **`Delta16` backward-skip reconstruction (`O(|row_r|)`):** Within row `r`'s 16-row restart group, walks `prefix_lens` backward to find the minimal suffix segments contributing bytes to `row[r]` and decodes only those segments straight into their target spans in `dst`.
 4. **`RadixMultiPrefix + Radix`:** Looks up `prefix_id = MiniBlockIdsView::get(row_id)` in `O(1)`, copies `prefixes[prefix_id]`, and decodes row `row_id`'s radix tail directly into `&mut dst[plen..]`.
 5. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
-6. **Vectorized range & take (`range`, `indices`, `mask` in [`src/block/page/decode.rs`](../crates/frse/src/block/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.
+6. **Vectorized range & take (`range`, `indices`, `mask` in [`src/page/decode.rs`](../crates/frse/src/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.
 
 ---
 
 ### D. Skipping Decoding Altogether (Compressed-Domain Queries & Pruning)
 
-Because Stage 1 and Stage 2 preserve algebraic structure, [`src/block/page/filter.rs`](../crates/frse/src/block/page/filter.rs) evaluates analytical predicates directly on compressed pages without materializing rows (all obeying SQL three-valued logic for `NULL`s and accepting `selection_mask: Option<&[u64]>` pushdown):
+Because Stage 1 and Stage 2 preserve algebraic structure, [`src/page/filter/`](../crates/frse/src/page/filter/mod.rs) evaluates analytical predicates directly on compressed pages without materializing rows (all obeying SQL three-valued logic for `NULL`s and accepting `selection_mask: Option<&[u64]>` pushdown):
 
-- **Page-level pruning ([`src/block/page/prune.rs`](../crates/frse/src/block/page/prune.rs)):** `might_contain`, `might_contain_range`, and `might_contain_prefix` combine `O(log D)` `WholeDictionary` binary search with `O(1)` `Radix` alphabet/skeleton rejection (zero false negatives; exact `(min, max)` bounds are computed on demand via `FrsePage::compute_min_max()`).
+- **Page-level pruning ([`src/page/prune.rs`](../crates/frse/src/page/prune.rs)):** `might_contain`, `might_contain_range`, and `might_contain_prefix` combine `O(log D)` `WholeDictionary` binary search with `O(1)` `Radix` alphabet/skeleton rejection (zero false negatives; exact `(min, max)` bounds are computed on demand via `FrsePage::compute_min_max()`).
 - **`byte_len(row_id)` & `is_valid(row_id)`:** Strict `O(1)`.
 - **`eq` / `ne` / `filter_eq` / `filter_ne` / `filter_in` / `filter_in_set`:** `O(1)` length reject → 1-hop anchor prefix short-circuit → compressed token/nibble comparison (or direct dictionary ID comparison on `WholeDictionary`), with a reusable `InSet` for repeated multi-needle queries.
 - **`starts_with` / `ends_with` / `lt` / `le` / `gt` / `ge` / `filter_between`:** Evaluates anchor prefixes once per unique anchor, then uses precomputed 3-way first-token **`Verdict::{Accept, Reject, Undecided}`** tables on `Symbol` (and backward `O(suffix_len)` early exits for `ends_with`) so most rows are decided in a single table lookup.

@@ -4,6 +4,7 @@
 use std::ops::Bound;
 
 use super::bounds::{is_empty_range, strip_prefix_from_bounds};
+use super::decode::PageDecoder;
 use super::layout::ResidualLayout;
 use super::pattern::LikePattern;
 use super::repr::{
@@ -141,7 +142,9 @@ impl<'a> PagePruner<'a> {
             return false;
         }
         match self.page.kind() {
-            PageKind::WholeDict(wd) => wd.dict_page().prune().might_contain_substring(needle),
+            PageKind::WholeDict(wd) => {
+                PagePruner::new(wd.dict_page()).might_contain_substring(needle)
+            }
             PageKind::Framed(fp) => framed_might_contain_substring(fp, needle),
         }
     }
@@ -570,12 +573,10 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
     let dict_page = wd.dict_page();
     let mut min_val = Vec::new();
     let mut max_val = Vec::new();
-    dict_page
-        .decode()
+    PageDecoder::new(dict_page)
         .row(min_id, &mut min_val)
         .expect("validated WholeDictionary min_id is in bounds");
-    dict_page
-        .decode()
+    PageDecoder::new(dict_page)
         .row(max_id, &mut max_val)
         .expect("validated WholeDictionary max_id is in bounds");
     Some((min_val, max_val))
@@ -592,7 +593,7 @@ fn compute_min_max_framed(page: FrsePage<'_>, row_count: usize) -> Option<(Vec<u
     let mut tile_start = 0u32;
     while tile_start < total_rows {
         let tile_end = tile_start.saturating_add(TILE_ROWS).min(total_rows);
-        page.decode()
+        PageDecoder::new(page)
             .range(tile_start..tile_end, &mut data, &mut offsets)
             .expect("validated framed page tile range is in bounds");
         let tile_len = (tile_end - tile_start) as usize;

@@ -88,7 +88,7 @@ impl PreparedSymbolEncoder {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn covers_all_bytes(&self) -> bool {
+    const fn covers_all_bytes(&self) -> bool {
         self.present_bytes[0] == u64::MAX
             && self.present_bytes[1] == u64::MAX
             && self.present_bytes[2] == u64::MAX

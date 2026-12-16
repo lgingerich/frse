@@ -225,7 +225,7 @@ impl SymbolTable {
     /// `target_raw_bytes`.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn train_scaled<'a, 's, R: RowSource<'a>>(
+    fn train_scaled<'a, 's, R: RowSource<'a>>(
         rows: &R,
         target_raw_bytes: usize,
         config: &CodecConfig,

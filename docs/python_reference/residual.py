@@ -1,7 +1,7 @@
 """Phase 2 uniform residual stream (`ResidualData`) and rate-ordered MDL encoder.
 
-Mirrors `ResidualData` in `src/block/mod.rs` and the residual encoding waterfall in
-`src/block/encode/mod.rs`:
+Mirrors `ResidualData` in `src/page/codec.rs` and the residual encoding waterfall in
+`src/page/encode/residual.rs`:
     1. `Empty`            (0 bits/char)
     2. `SkeletonNibble16` (< 4 bits/char, optional PFOR exceptions)
     3. `Nibble16`         (4 bits/char, optional PFOR exceptions)
@@ -131,7 +131,7 @@ def encode_residuals(
     full_row_count: int | None = None,
     scale: float = 1.0,
 ) -> ResidualData:
-    """Phase 2: select and encode the lowest-cost uniform residual codec (`src/block/encode/mod.rs`).
+    """Phase 2: select and encode the lowest-cost uniform residual codec (`src/page/encode/residual.rs`).
 
     When called on a sample during MDL selection (`scale > 1.0`), candidates are ranked by
     `estimated_scaled_wire_bytes(full_row_count, scale)` so dictionary overhead amortizes fairly.

@@ -605,7 +605,7 @@ fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
         DictPageInput {
             offsets: &anchor_offsets,
             data: &anchor_data,
-            ids_wire_len: mini_ids.indexed_wire_len(),
+            ids_wire_len: mini_ids.indexed_wire_len() as u64,
             all_ascii,
         },
         config,
@@ -634,7 +634,7 @@ fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
 struct DictPageInput<'a> {
     offsets: &'a [u32],
     data: &'a [u8],
-    ids_wire_len: usize,
+    ids_wire_len: u64,
     all_ascii: bool,
 }
 
@@ -652,7 +652,7 @@ fn emit_whole_dict_page_appending(
     let row_lens_wire = wire_cost::indexed_packed_u32_lens_wire_len(input.offsets);
     let flat_page_len =
         wire_cost::flat_dict_page_wire_len(narrow(distinct), row_lens_wire, input.data.len());
-    let flat_whole_page_len = flat_page_len.saturating_add(input.ids_wire_len);
+    let flat_whole_page_len = flat_page_len.saturating_add(u64_to_usize(input.ids_wire_len));
 
     if input.data.len() >= COMPACT_ANCHOR_MIN_BYTES {
         let dict_config = config

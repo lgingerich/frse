@@ -11,9 +11,10 @@ use super::codec::DELTA16_GROUP_SIZE;
 use super::layout::{ResidualLayout, SectionSpan};
 use super::repr::{
     FramedPage, FrsePage, GroupLens, PageKind, PageValidity, RadixGroupBuf, RadixGroupCtx,
-    RawPayloadView, SymbolPayloadView, WholeDictPage, delta16_backward_walk,
+    RawPayloadView, SymbolPayloadView, WholeDictPage, WholeDictView, delta16_backward_walk,
     for_each_packed_range_chunk,
 };
+use super::rows::PageRows;
 use super::tile::{
     RadixRegs, RadixRow, SYMBOL_4Q_MIN_BYTES, SYMBOL_SCRATCH_TILE_BYTES_MAX,
     decode_delta16_symbol_tile, decode_symbol_4q_or_span, unpack_delta16_tile_meta,
@@ -388,7 +389,7 @@ impl<'a> PageDecoder<'a> {
         if !self.page.is_row_valid(row_id as usize) {
             return Ok(false);
         }
-        let len = self.page.rows().byte_len(row_id)? as usize;
+        let len = PageRows::new(self.page).byte_len(row_id)? as usize;
         if len == 0 {
             return Ok(true);
         }
@@ -413,7 +414,7 @@ impl<'a> PageDecoder<'a> {
         if !self.page.is_row_valid(row_id as usize) {
             return Ok(None);
         }
-        let len = self.page.rows().byte_len(row_id)?;
+        let len = PageRows::new(self.page).byte_len(row_id)?;
         if output.len() < len as usize {
             return Err(FrseError::buffer_too_small(u64::from(len)));
         }
@@ -557,13 +558,109 @@ impl<'a> PageDecoder<'a> {
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
                 let dict_id = wd.ids_view().expect("trusted ids").id_at(row_id);
-                let _ = wd
-                    .dict_page()
-                    .decode()
+                let _ = PageDecoder::new(wd.dict_page())
                     .row_into(dict_id, target)
                     .expect("validated dict_page row");
             }
             PageKind::Framed(fp) => decode_framed_valid_row(fp, row_id, target),
+        }
+    }
+}
+
+impl WholeDictView<'_> {
+    /// Materialize all `dictionary_count()` dictionary entries in a single pass into `data` and
+    /// `offsets` (`dictionary_count() + 1` cumulative `u32` byte offsets starting at `0`),
+    /// clearing both buffers first. Works for both flat and compressed dictionary encodings.
+    #[inline]
+    pub fn materialize_dict(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
+        PageDecoder::new(self.dict_page).all(data, offsets);
+    }
+
+    /// Decode a single 16-entry dictionary group `group_index` into `out_data` and `out_offsets`
+    /// (clearing both buffers first, with `out_offsets[0] == 0`).
+    ///
+    /// Enables lazy per-group dictionary caching in Arrow/Vortex across any embedded dictionary
+    /// encoding (`Direct + Raw`, `Delta16`, `Symbol`, or `Radix`).
+    ///
+    /// # Errors
+    /// Returns [`FrseError::IdOutOfBounds`] if `group_index >= ceil(dictionary_count / 16)`.
+    #[inline]
+    pub fn decode_group(
+        &self,
+        group_index: u32,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut Vec<u32>,
+    ) -> Result<(), FrseError> {
+        let dict_count = self.dictionary_count();
+        let group_size = self.group_size();
+        let num_groups = dict_count.div_ceil(group_size);
+        if group_index >= num_groups {
+            return Err(FrseError::id_out_of_bounds(group_index));
+        }
+        let start = group_index * group_size;
+        let end = start
+            .checked_add(group_size)
+            .map_or(dict_count, |e| e.min(dict_count));
+        PageDecoder::new(self.dict_page).range(start..end, out_data, out_offsets)
+    }
+
+    /// Decode dictionary entry `dictionary_id` into `buf` (clearing `buf` first).
+    ///
+    /// # Errors
+    /// Returns [`FrseError::IdOutOfBounds`] if `dictionary_id >= self.dictionary_count()`.
+    #[inline]
+    pub fn dictionary_entry_into(
+        &self,
+        dictionary_id: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), FrseError> {
+        let _ = PageDecoder::new(self.dict_page).row(dictionary_id, buf)?;
+        Ok(())
+    }
+
+    /// Visit every `(id, entry)` in ascending ID order.
+    ///
+    /// # Panics
+    /// Panics only if this page was opened via [`FrsePage::open_trusted`] on corrupt bytes.
+    pub fn for_each_entry(&self, mut visit: impl FnMut(u32, &[u8])) {
+        let count = self.dictionary_count();
+        if count == 0 {
+            return;
+        }
+        if let Some(flat) = self.flat_data {
+            let lens = IndexedPackedU32::open_trusted(
+                self.dict_layout.row_lens.slice(self.dict_page.bytes),
+                count,
+            )
+            .expect("trusted or validated dict_page row_lens");
+            let mut len_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut byte_pos = 0usize;
+            for g in 0..lens.group_count() {
+                let base = narrow::<u32, _>(g * PACKED_GROUP_SIZE);
+                let glen = lens.unpack_group(g, &mut len_buf);
+                for (lane, &len) in len_buf[..glen].iter().enumerate() {
+                    let end = byte_pos + len as usize;
+                    visit(base + narrow::<u32, _>(lane), &flat[byte_pos..end]);
+                    byte_pos = end;
+                }
+            }
+            return;
+        }
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        let mut start = 0u32;
+        while start < count {
+            let end = start.checked_add(64).map_or(count, |e| e.min(count));
+            PageDecoder::new(self.dict_page)
+                .range(start..end, &mut data, &mut offsets)
+                .expect("validated dict_page chunk range");
+            for (i, w) in offsets.windows(2).enumerate() {
+                visit(
+                    start + narrow::<u32, _>(i),
+                    &data[w[0] as usize..w[1] as usize],
+                );
+            }
+            start = end;
         }
     }
 }
@@ -1285,7 +1382,7 @@ fn decode_whole_dictionary_range(
     if range_len >= (dict_count / 2).max(16) {
         let mut dict_data = Vec::new();
         let mut dict_offsets = Vec::new();
-        dict_page.decode().all(&mut dict_data, &mut dict_offsets);
+        PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
         return gather_from_flat_dict_range(
             FlatDictSlice {
                 data: &dict_data,
@@ -1298,8 +1395,7 @@ fn decode_whole_dictionary_range(
     }
 
     decode_whole_dict_sparse_range(ids, range, out, |id, dst| {
-        dict_page
-            .decode()
+        PageDecoder::new(dict_page)
             .row_into(id, dst)
             .expect("validated dict_page row")
             .expect("dict_page has no NULL rows") as usize
@@ -2171,7 +2267,7 @@ fn decode_indices_whole_dict(
     if row_ids.len() >= (dict_count / 2).max(32) {
         let mut dict_data = Vec::new();
         let mut dict_offsets = Vec::new();
-        dict_page.decode().all(&mut dict_data, &mut dict_offsets);
+        PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
         return gather_whole_dict_ids(
             validity,
             ids_view,
@@ -2201,9 +2297,8 @@ fn decode_indices_whole_dict(
             if entry_len > 0 {
                 let base = out.len();
                 out.resize(base + entry_len, 0);
-                let _ = dict_page
-                    .decode()
-                    .row_into(did, &mut out[base..base + entry_len])?;
+                let _ =
+                    PageDecoder::new(dict_page).row_into(did, &mut out[base..base + entry_len])?;
             }
             Ok(next)
         },
@@ -2520,7 +2615,7 @@ fn decode_range_views_into(
         }
     }
 
-    let decoder = page.decode();
+    let decoder = PageDecoder::new(page);
     let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
     let mut has_outlined = false;
     let mut write_off = 0usize;

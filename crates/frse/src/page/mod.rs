@@ -11,7 +11,7 @@
 //! - [`repr`]: Core page representation ([`FrsePage`], [`FrseBuf`], [`WholeDictView`]) and
 //!   internal section/group views.
 //! - [`tile`]: Shared 4-quarter `Symbol` and SIMD `Radix` tile decode kernels.
-//! - [`encode`]: Two-stage page encoder (`FrseEncoder`, `inspect`, `select`, `estimate`,
+//! - [`encode`]: Two-stage page encoder (`FrseEncoder`, `emit`, `inspect`, `select`, `estimate`,
 //!   `wire_cost`, Stage 1 `anchor`/`radix_prefix`, Stage 2 `residual`).
 //! - [`validate`]: Hardened zero-allocation `O(wire_bytes)` canonical validation (`open`).
 //! - [`search`]: `O(log D)` sorted-unique dictionary binary search.

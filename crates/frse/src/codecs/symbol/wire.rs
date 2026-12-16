@@ -54,7 +54,7 @@ impl SymbolTable {
     /// rejects: `body_count + prefix_count <= SYMBOLS_MAX` (`<= 256` for `U8`), `prefix_count > 0`
     /// only when `body_count > 0`, every body phrase in `1..=PHRASE_LEN_MAX`, `len_max` equal to
     /// the longest body phrase, and every `LongPrefix` in `17..=272`.
-    pub(crate) fn assert_wire_rules(&self) {
+    pub(super) fn assert_wire_rules(&self) {
         let body_count = usize::from(self.body_count);
         let prefix_count = usize::from(self.prefix_count);
         let total_count = body_count + prefix_count;

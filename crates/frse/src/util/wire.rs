@@ -259,7 +259,7 @@ impl<'a> WireReader<'a> {
     /// Read a canonical unsigned LEB128 `u32` varint (`1..=5` bytes), rejecting overlong
     /// encodings and 32-bit overflow.
     #[inline]
-    pub(crate) fn read_varint_u32(&mut self) -> Result<u32, FrseError> {
+    fn read_varint_u32(&mut self) -> Result<u32, FrseError> {
         let first = self.read_u8()?;
         if first < 0x80 {
             return Ok(u32::from(first));
@@ -1578,6 +1578,22 @@ mod tests {
         assert!(matches!(
             read_packed_u32_lens(&mut WireReader::new(&big_len), 2_000_000_000),
             Err(FrseError::Truncated { .. })
+        ));
+
+        // 4. Value overflow: `value_min + delta_max > u32::MAX` rejected by `unpack_group_checked`.
+        // Dense group header: bit_width = 1 (bits 0..6), value_min_code = 3 (bits 6..8, 4-byte min).
+        // Payload: 4B value_min = u32::MAX, 1B packed deltas (1 bit * 2 = 2 bits -> 1B).
+        let mut overflow_group = vec![1u8 | (3u8 << 6)];
+        overflow_group.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_group.push(0b10); // delta[0] = 0, delta[1] = 1 -> u32::MAX + 1 overflows u32
+        let parsed = parse_group(&mut WireReader::new(&overflow_group), 2, 1)
+            .expect("header and slices parse cleanly");
+        let mut out = [0u32; PACKED_GROUP_SIZE];
+        assert!(matches!(
+            unpack_group_checked(parsed, 2, &mut out),
+            Err(FrseError::CorruptBlock {
+                detail: "packed integer value overflow"
+            })
         ));
     }
 

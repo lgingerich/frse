@@ -1,4 +1,4 @@
-"""Top-level `AnchorFrame x UniformResidualCodec` block orchestration (`src/block/`).
+"""Top-level `AnchorFrame x UniformResidualCodec` block orchestration (`src/page/`).
 
 Composes Phase 1 (`AnchorMode` chosen via sample-based MDL in `selection.py`) with Phase 2
 (`ResidualMode` chosen in `residual.py`) and exposes strict O(1) 1-hop random access via
@@ -195,7 +195,7 @@ def _encode_whole_dictionary(rows: list[bytes], sampled_rows: int) -> MiniFrseBl
 
 
 def _encode_prefix_frame_payload(anchors: list[bytes], residuals: list[bytes]) -> tuple[ResidualData, AnchorTable]:
-    """Shared back half of both prefix modes (`encode_prefix_frame_payload` in `src/block/encode/mod.rs`).
+    """Shared back half of both prefix modes (`encode_prefix_frame_payload` in `src/page/encode/emit.rs`).
 
     Encodes the residuals, then builds the anchor table, compressing the anchors with the residuals'
     `SymbolTable` when that helps. The table is trained on the anchors too so it covers both.

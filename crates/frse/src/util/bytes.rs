@@ -511,7 +511,7 @@ pub(crate) type PreparedNeedle<'a> = PreparedSubstring<'a, false>;
 
 /// ASCII case-insensitive [`PreparedSubstring`] matcher.
 #[cfg(test)]
-pub(crate) type PreparedAsciiCiNeedle<'a> = PreparedSubstring<'a, true>;
+type PreparedAsciiCiNeedle<'a> = PreparedSubstring<'a, true>;
 
 impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE> {
     /// Prepare `needle` once for repeated substring searches.

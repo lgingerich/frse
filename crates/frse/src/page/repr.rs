@@ -347,9 +347,9 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
 /// (`Direct + Raw`).
 #[derive(Debug, Clone, Copy)]
 pub struct WholeDictView<'a> {
-    dict_page: FrsePage<'a>,
-    dict_layout: FramedLayout,
-    flat_data: Option<&'a [u8]>,
+    pub(super) dict_page: FrsePage<'a>,
+    pub(super) dict_layout: FramedLayout,
+    pub(super) flat_data: Option<&'a [u8]>,
     flat_payload_offset: u32,
     ids: MiniBlockIdsView<'a>,
     validity: Option<&'a [u8]>,
@@ -447,14 +447,6 @@ impl<'a> WholeDictView<'a> {
         true
     }
 
-    /// Materialize all `dictionary_count()` dictionary entries in a single pass into `data` and
-    /// `offsets` (`dictionary_count() + 1` cumulative `u32` byte offsets starting at `0`),
-    /// clearing both buffers first. Works for both flat and compressed dictionary encodings.
-    #[inline]
-    pub fn materialize_dict(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
-        self.dict_page.decode().all(data, offsets);
-    }
-
     /// Restart group size for lazy per-group dictionary decoding (`16`, matching `Delta16`).
     #[inline(always)]
     #[must_use]
@@ -463,36 +455,6 @@ impl<'a> WholeDictView<'a> {
             assert!(DELTA16_GROUP_SIZE == 16);
             16u32
         }
-    }
-
-    /// Decode a single 16-entry dictionary group `group_index` into `out_data` and `out_offsets`
-    /// (clearing both buffers first, with `out_offsets[0] == 0`).
-    ///
-    /// Enables lazy per-group dictionary caching in Arrow/Vortex across any embedded dictionary
-    /// encoding (`Direct + Raw`, `Delta16`, `Symbol`, or `Radix`).
-    ///
-    /// # Errors
-    /// Returns [`FrseError::IdOutOfBounds`] if `group_index >= ceil(dictionary_count / 16)`.
-    #[inline]
-    pub fn decode_group(
-        &self,
-        group_index: u32,
-        out_data: &mut Vec<u8>,
-        out_offsets: &mut Vec<u32>,
-    ) -> Result<(), FrseError> {
-        let dict_count = self.dictionary_count();
-        let group_size = self.group_size();
-        let num_groups = dict_count.div_ceil(group_size);
-        if group_index >= num_groups {
-            return Err(FrseError::id_out_of_bounds(group_index));
-        }
-        let start = group_index * group_size;
-        let end = start
-            .checked_add(group_size)
-            .map_or(dict_count, |e| e.min(dict_count));
-        self.dict_page
-            .decode()
-            .range(start..end, out_data, out_offsets)
     }
 
     /// Unpack dictionary IDs for `range` in stack chunks and append patched 16-byte German-string
@@ -544,67 +506,6 @@ impl<'a> WholeDictView<'a> {
                 }
             });
         Ok(())
-    }
-
-    /// Decode dictionary entry `dictionary_id` into `buf` (clearing `buf` first).
-    ///
-    /// # Errors
-    /// Returns [`FrseError::IdOutOfBounds`] if `dictionary_id >= self.dictionary_count()`.
-    #[inline]
-    pub fn dictionary_entry_into(
-        &self,
-        dictionary_id: u32,
-        buf: &mut Vec<u8>,
-    ) -> Result<(), FrseError> {
-        let _ = self.dict_page.decode().row(dictionary_id, buf)?;
-        Ok(())
-    }
-
-    /// Visit every `(id, entry)` in ascending ID order.
-    ///
-    /// # Panics
-    /// Panics only if this page was opened via [`FrsePage::open_trusted`] on corrupt bytes.
-    pub fn for_each_entry(&self, mut visit: impl FnMut(u32, &[u8])) {
-        let count = self.dictionary_count();
-        if count == 0 {
-            return;
-        }
-        if let Some(flat) = self.flat_data {
-            let lens = IndexedPackedU32::open_trusted(
-                self.dict_layout.row_lens.slice(self.dict_page.bytes),
-                count,
-            )
-            .expect("trusted or validated dict_page row_lens");
-            let mut len_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut byte_pos = 0usize;
-            for g in 0..lens.group_count() {
-                let base = narrow::<u32, _>(g * PACKED_GROUP_SIZE);
-                let glen = lens.unpack_group(g, &mut len_buf);
-                for (lane, &len) in len_buf[..glen].iter().enumerate() {
-                    let end = byte_pos + len as usize;
-                    visit(base + narrow::<u32, _>(lane), &flat[byte_pos..end]);
-                    byte_pos = end;
-                }
-            }
-            return;
-        }
-        let mut data = Vec::new();
-        let mut offsets = Vec::new();
-        let mut start = 0u32;
-        while start < count {
-            let end = start.checked_add(64).map_or(count, |e| e.min(count));
-            self.dict_page
-                .decode()
-                .range(start..end, &mut data, &mut offsets)
-                .expect("validated dict_page chunk range");
-            for (i, w) in offsets.windows(2).enumerate() {
-                visit(
-                    start + narrow::<u32, _>(i),
-                    &data[w[0] as usize..w[1] as usize],
-                );
-            }
-            start = end;
-        }
     }
 
     /// Borrow dictionary entry `dictionary_id` if this dictionary is uncompressed `Direct + Raw`

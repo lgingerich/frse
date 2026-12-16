@@ -97,11 +97,11 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `page/encode/emit.rs`: Direct-to-`WireBlockBuilder` Stage 1 + Stage 2 page emitters (`WholeDictionary` with recursive `dict_page`, `Delta16`, and `Direct` with optional `const_prefix` or `RadixMultiPrefix`).
     - `page/encode/wire_cost.rs`: Single source of truth for exact wire-size formulas and shared small-block config adjustment (`effective_block_config`) used by the algebraic planner, estimator, and direct emitters.
     - `page/encode/inspect.rs`: Unified 64-row jittered stratified sampler (`AnchorSample`, bitmap-guided sparse-NULL discovery, post-`const_prefix` entropy & `Delta16` telemetry) and Chao2 cardinality extrapolation.
-    - `page/encode/select.rs`: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`, `plan_block_scaled`) and shared `estimate_best_radix_count`.
+    - `page/encode/select.rs`: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`, `plan_block_scaled`).
     - `page/encode/estimate.rs`: Unified block-wide wire-size estimation (`estimate_block_mode`) built directly on `plan_block`, powering `FrseEncoder::estimate`.
     - `page/encode/anchor.rs`: `WholeDictionary` dedup/sort with budget-divergence abort, exact `const_prefix` verification, and single-pass `Delta16` prefix-length encoding with fused `all_ascii`.
     - `page/encode/radix_prefix.rs`: Backward-from-tail `RadixMultiPrefix` discovery, zero-BPE sample sizing (`estimate_radix_multi_prefix_sample`), and direct-to-wire emission.
-    - `page/encode/residual.rs`: Stage 2 direct-to-`WireBlockBuilder` residual emitters (`SkeletonNibble16`, `Nibble16`, `Radix64`, embedded/shared `Symbol`, `RowLz`, `Raw`, `Empty`) with checkpoint rollback.
+    - `page/encode/residual.rs`: Stage 2 direct-to-`WireBlockBuilder` residual emitters (`SkeletonNibble16`, `Nibble16`, `Radix64`, embedded/shared `Symbol`, `RowLz`, `Raw`, `Empty`) with checkpoint rollback and shared `estimate_best_radix_count`.
   - `page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade, `scan.rs` for `FilterScope`/`PageScan`/`FramedScan`/`LenRange`/per-thread `QueryScratch`, `needle_set.rs` for `IN`-list membership sets and 16B prefix indices, plus `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `delta16.rs`, `radix.rs`, and `fallback.rs`).
 
 ## Design Tradeoffs

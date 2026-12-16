@@ -127,7 +127,7 @@ const _: () = {
 
 /// Representation of a single 64-row group inside [`MiniBlockIds`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GroupKind {
+enum GroupKind {
     /// All rows in the group share a single dictionary ID.
     Constant(u32),
     /// Row IDs are bit-packed in `packed_data`.
@@ -1207,7 +1207,7 @@ impl<'a> MiniBlockIdsView<'a> {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) fn group_kind(&self, group_index: usize) -> GroupKind {
+    fn group_kind(&self, group_index: usize) -> GroupKind {
         let kind_or_const = self.read_kind_or_const(group_index);
         if kind_or_const == PACKED_GROUP {
             GroupKind::Packed
@@ -1265,7 +1265,7 @@ impl<'a> MiniBlockIdsView<'a> {
     /// stack-tail handling.
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn packed_u1_word(&self, group_index: usize) -> u64 {
+    fn packed_u1_word(&self, group_index: usize) -> u64 {
         assert_eq!(self.bit_width, 1, "packed_u1_word requires bit_width == 1");
         load_u64_le_tail_safe(self.packed_data, self.group_offset(group_index))
     }

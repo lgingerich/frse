@@ -1,6 +1,7 @@
 //! Hardened `O(wire_bytes)` canonical validation for [`FrsePage::open`].
 
 use super::codec::DELTA16_GROUP_SIZE;
+use super::decode::PageDecoder;
 use super::layout::{DecodeOptions, ResidualLayout, SectionSpan, ValidatedLayout};
 use super::repr::{
     FramedPage, FrsePage, GroupLens, PageKind, ParsedRadixMeta, RadixGroupCtx,
@@ -710,7 +711,7 @@ fn validate_sorted_unique(page: FrsePage<'_>, has_nulls: bool) -> Result<(), Frs
     let mut start = 0u32;
     while start < count {
         let end = start.checked_add(64).map_or(count, |e| e.min(count));
-        page.decode().range(start..end, &mut data, &mut offsets)?;
+        PageDecoder::new(page).range(start..end, &mut data, &mut offsets)?;
         let mut prev_in_chunk: Option<&[u8]> = None;
         for w in offsets.windows(2) {
             let cur = &data[w[0] as usize..w[1] as usize];

@@ -1,6 +1,6 @@
 """Sample-based MDL anchor selection, Chao2 cardinality extrapolation, and LCP prefix mining.
 
-Mirrors `src/block/encode/select.rs`:
+Mirrors `src/page/encode/select.rs`:
 Instead of encoding the entire block 4 times to pick the best Phase-1 `AnchorMode`, FRSE takes a
 single contiguous-chunk sample (`<= 512` rows = up to 16 chunks of 32 rows, aligned to 8-row
 `Stride8` groups) and estimates each candidate's full-block wire size:
