@@ -2,14 +2,14 @@ use std::ops::Range;
 
 use fearless_simd::{Level, dispatch};
 
-use super::super::{GroupLens, PageKind, RawPayloadView, SymbolPayloadView};
-use super::fallback::{LenRange, RowMatcher};
+use super::fallback::RowMatcher;
 use super::radix::can_use_direct_radix_contains;
-use super::{FramedScan, PageScan, bytes_contains, with_query_scratch};
+use super::scan::{FramedScan, LenRange, PageScan, bytes_contains, with_query_scratch};
 use crate::codecs::symbol::{NFA_PATTERN_LEN_MAX, NfaFilter, SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
-use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::codec::DELTA16_GROUP_SIZE;
 use crate::page::layout::{ResidualLayout, SectionSpan};
+use crate::page::repr::{GroupLens, PageKind, RawPayloadView, SymbolPayloadView};
 use crate::util::bytes::PreparedSubstring;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -32,10 +32,9 @@ impl PageScan<'_> {
             return Ok(());
         }
         match self.page.kind() {
-            PageKind::WholeDict(wd) => self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                f.with_ignore_ascii_case(self.ignore_ascii_case)
-                    .contains(needle, hits)
-            }),
+            PageKind::WholeDict(wd) => {
+                self.filter_whole_dict_delegated(wd, out, |s, hits| s.contains(needle, hits))
+            }
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_contains(needle, self.ignore_ascii_case, out)

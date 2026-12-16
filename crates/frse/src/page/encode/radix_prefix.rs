@@ -27,7 +27,7 @@ use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::errors::FrseError;
 use crate::page::encode::wire_cost;
 use crate::page::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
-use crate::page::write_radix_multi_prefix;
+use crate::page::repr::RADIX_MULTI_PREFIX_MAX;
 use crate::util::bytes::{BranchInterval, PrefixHashMatcher, mine_branch_intervals};
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
@@ -398,6 +398,27 @@ fn emit_aux_section(
         builder.buf_mut(),
     );
     builder.finish_section(SLOT_AUX, aux_start)
+}
+
+/// Serialize a `FLAG_RADIX_MULTI_PREFIX` `[5] AUX` section directly into `out`:
+/// `[prefix_count: u16 LE][prefix_offsets: [u32 LE; P+1]][prefix_bytes][MiniBlockIds]`.
+fn write_radix_multi_prefix(prefixes: &[&[u8]], mini_ids: &MiniBlockIds, out: &mut Vec<u8>) {
+    assert!(
+        (2..=RADIX_MULTI_PREFIX_MAX).contains(&prefixes.len()),
+        "RadixMultiPrefix requires 2..=256 prefixes"
+    );
+    let prefix_count: u16 = narrow(prefixes.len());
+    out.extend_from_slice(&prefix_count.to_le_bytes());
+    let mut running = 0u32;
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for &p in prefixes {
+        running += narrow::<u32, _>(p.len());
+        out.extend_from_slice(&running.to_le_bytes());
+    }
+    for &p in prefixes {
+        out.extend_from_slice(p);
+    }
+    mini_ids.write_indexed_wire(out);
 }
 
 // ================================================================================================

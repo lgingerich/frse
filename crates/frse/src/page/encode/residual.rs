@@ -19,7 +19,7 @@ use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
 use crate::codecs::symbol::{EncodeScratch, PreparedSymbolEncoder, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
-use crate::page::ResidualMode;
+use crate::page::codec::ResidualMode;
 use crate::page::encode::wire_cost;
 use crate::page::layout::{
     BuilderCheckpoint, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE,

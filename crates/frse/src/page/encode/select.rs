@@ -32,8 +32,8 @@ use crate::codecs::symbol::{
 use crate::config::{
     CodecConfig, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_MAX_DISTINCT,
 };
+use crate::page::codec::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::page::encode::wire_cost::{self, FramedPrefixSpec};
-use crate::page::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::util::input::RowSource;
 use crate::util::{narrow, u64_to_usize};
 

@@ -8,7 +8,7 @@ use super::anchor::for_each_delta16_group_row_stripped;
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::codec::DELTA16_GROUP_SIZE;
 use crate::page::encode::wire_cost;
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;

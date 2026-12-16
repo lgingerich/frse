@@ -2,12 +2,12 @@
 
 use std::ops::{ControlFlow, Range};
 
-use super::{
+use super::layout::{ResidualLayout, SectionSpan};
+use super::repr::{
     FramedPage, FrsePage, GroupLens, PageKind, RadixGroupBuf, delta16_backward_walk,
-    for_each_packed_range_chunk, radix_row_starts_with,
+    for_each_packed_range_chunk,
 };
 use crate::errors::FrseError;
-use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -316,12 +316,7 @@ fn eq_framed_radix(
                 return false;
             }
             return body_needle.len() == pref.len()
-                || radix_row_starts_with(
-                    ctx,
-                    row_idx,
-                    rbuf.spans[lane],
-                    &body_needle[pref.len()..],
-                );
+                || ctx.row_starts_with(row_idx, rbuf.spans[lane], &body_needle[pref.len()..]);
         }
         let base = g * PACKED_GROUP_SIZE;
         eq_framed_lane(
@@ -329,8 +324,8 @@ fn eq_framed_radix(
             fp.cp_len(),
             lane,
             body_needle,
-            |suf| radix_row_starts_with(ctx, row_idx, rbuf.spans[lane], suf),
-            |k, pref| radix_row_starts_with(ctx, base + k, rbuf.spans[k], pref),
+            |suf| ctx.row_starts_with(row_idx, rbuf.spans[lane], suf),
+            |k, pref| ctx.row_starts_with(base + k, rbuf.spans[k], pref),
         )
     })
 }

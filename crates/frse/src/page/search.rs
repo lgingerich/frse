@@ -3,10 +3,11 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
+use super::codec::DELTA16_GROUP_SIZE;
 use super::layout::{ResidualLayout, SectionSpan};
-use super::{
-    DELTA16_GROUP_SIZE, FramedPage, FrsePage, GroupLens, PageKind, RadixGroupBuf, RadixGroupCtx,
-    RawPayloadView, radix_row_cmp_lcp, slice_cmp_lcp,
+use super::repr::{
+    FramedPage, FrsePage, GroupLens, PageKind, RadixGroupBuf, RadixGroupCtx, RawPayloadView,
+    slice_cmp_lcp,
 };
 use crate::errors::FrseError;
 use crate::util::indexed_packed::IndexedPackedU32;
@@ -218,13 +219,7 @@ impl FramedPage<'_> {
                         cached_g = g;
                     }
                     let lane = row & 63;
-                    radix_row_cmp_lcp(
-                        ctx,
-                        row,
-                        rbuf.res_lens[lane] as usize,
-                        rbuf.spans[lane],
-                        rhs,
-                    )
+                    ctx.row_cmp_lcp(row, rbuf.res_lens[lane] as usize, rbuf.spans[lane], rhs)
                 })
             }),
             ResidualLayout::RowLz { payload } => {
@@ -363,13 +358,13 @@ fn cmp_direct_radix_row(
     let res_len = rbuf.res_lens[lane] as usize;
     let span = rbuf.spans[lane];
     let Some(rmp_view) = ctx.rmp else {
-        return radix_row_cmp_lcp(ctx, row, res_len, span, target).0;
+        return ctx.row_cmp_lcp(row, res_len, span, target).0;
     };
     let pref = rmp_view.prefix(rbuf.ids[lane] as usize);
     let check = pref.len().min(target.len());
     match pref[..check].cmp(&target[..check]) {
         Ordering::Equal if pref.len() > target.len() => Ordering::Greater,
-        Ordering::Equal => radix_row_cmp_lcp(ctx, row, res_len, span, &target[pref.len()..]).0,
+        Ordering::Equal => ctx.row_cmp_lcp(row, res_len, span, &target[pref.len()..]).0,
         other => other,
     }
 }

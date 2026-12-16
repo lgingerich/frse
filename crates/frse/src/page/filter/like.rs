@@ -1,15 +1,14 @@
 use fearless_simd::{Level, dispatch};
 
-use super::super::{FramedPage, PageKind};
-use super::fallback::LenRange;
-use super::pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
-use super::radix::{can_use_direct_radix_contains, has_prefix_needle_overlap};
-use super::{
-    FilterScope, FramedScan, PageScan, bytes_contains, bytes_eq, filter_active_by_len_range,
-    with_query_scratch,
+use super::radix::can_use_direct_radix_contains;
+use super::scan::{
+    FilterScope, FramedScan, LenRange, PageScan, bytes_contains, bytes_eq,
+    has_prefix_needle_overlap, with_query_scratch,
 };
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
+use crate::page::pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
+use crate::page::repr::{FramedPage, PageKind};
 use crate::util::bytes::PreparedSubstring;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -61,10 +60,7 @@ impl PageScan<'_> {
             return Ok(());
         }
         if let PageKind::WholeDict(wd) = self.page.kind() {
-            return self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                f.with_ignore_ascii_case(IGNORE_ASCII_CASE)
-                    .like(pattern, hits)
-            });
+            return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
         }
         if self.page.is_ascii() && (!pre.is_ascii() || !suf.is_ascii()) {
             return Ok(());
@@ -102,7 +98,7 @@ impl PageScan<'_> {
                             continue;
                         }
                         let _ = lens.unpack_group(g, &mut rlen_buf);
-                        *out_word = filter_active_by_len_range(*out_word, &rlen_buf, min_range);
+                        *out_word = min_range.filter_active(*out_word, &rlen_buf);
                     }
                 }
                 Ok(())
@@ -124,7 +120,7 @@ impl PageScan<'_> {
             return Ok(());
         }
         if let PageKind::WholeDict(wd) = self.page.kind() {
-            return self.filter_whole_dict_delegated(wd, out, |f, hits| f.like(pattern, hits));
+            return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
         }
         let Ok(min_u32) = u32::try_from(min) else {
             return Ok(());
@@ -243,10 +239,7 @@ impl PageScan<'_> {
             return Ok(());
         }
         if let PageKind::WholeDict(wd) = self.page.kind() {
-            return self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                f.with_ignore_ascii_case(IGNORE_ASCII_CASE)
-                    .like(pattern, hits)
-            });
+            return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
         }
         let PageKind::Framed(fp) = self.page.kind() else {
             unreachable!("WholeDict handled above");

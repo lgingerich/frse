@@ -1,15 +1,17 @@
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
-use super::super::PageKind;
-use super::super::prune::{is_empty_range, strip_prefix_from_bounds};
 use super::delta16::delta16_supports_lcp_scan;
-use super::fallback::LenRange;
-use super::{FramedScan, PageScan, TokenProbe, cmp_matches_bounds, with_query_scratch};
+use super::scan::{
+    FramedScan, LenRange, PageScan, TokenProbe, cmp_matches_bounds, matches_bounds,
+    with_query_scratch,
+};
 use crate::codecs::symbol::SymbolTable;
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
+use crate::page::bounds::{is_empty_range, strip_prefix_from_bounds};
 use crate::page::layout::ResidualLayout;
+use crate::page::repr::PageKind;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
@@ -109,21 +111,6 @@ impl<'a> FastBound<'a> {
             slice < bytes
         }
     }
-}
-
-#[inline(always)]
-pub(super) fn matches_bounds(slice: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
-    let lo_ok = match lower {
-        Bound::Unbounded => true,
-        Bound::Included(b) => slice >= b,
-        Bound::Excluded(b) => slice > b,
-    };
-    lo_ok
-        && match upper {
-            Bound::Unbounded => true,
-            Bound::Included(b) => slice <= b,
-            Bound::Excluded(b) => slice < b,
-        }
 }
 
 impl PageScan<'_> {

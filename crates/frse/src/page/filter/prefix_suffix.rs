@@ -1,9 +1,8 @@
-use super::super::PageKind;
 use super::delta16::delta16_supports_lcp_scan;
-use super::fallback::LenRange;
-use super::{FramedScan, PageScan, TokenProbe, bytes_eq};
+use super::scan::{FramedScan, LenRange, PageScan, TokenProbe, bytes_eq};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
+use crate::page::repr::PageKind;
 use crate::util::bytes::next_prefix_upper_bound;
 
 // ================================================================================================
@@ -37,9 +36,9 @@ impl PageScan<'_> {
                     ids.filter_id_range(start..end, active, out);
                 })
             }
-            PageKind::WholeDict(wd) => self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                f.ignore_ascii_case().starts_with(prefix, hits)
-            }),
+            PageKind::WholeDict(wd) => {
+                self.filter_whole_dict_delegated(wd, out, |s, hits| s.starts_with(prefix, hits))
+            }
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_starts_with(prefix, self.ignore_ascii_case, out)
@@ -58,10 +57,9 @@ impl PageScan<'_> {
             return Ok(());
         }
         match self.page.kind() {
-            PageKind::WholeDict(wd) => self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                f.with_ignore_ascii_case(self.ignore_ascii_case)
-                    .ends_with(suffix, hits)
-            }),
+            PageKind::WholeDict(wd) => {
+                self.filter_whole_dict_delegated(wd, out, |s, hits| s.ends_with(suffix, hits))
+            }
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_ends_with(suffix, self.ignore_ascii_case, out)

@@ -53,7 +53,7 @@
 
 use std::ops::Range;
 
-use super::{AnchorMode, ResidualMode, WIRE_MAGIC, WIRE_VERSION};
+use super::codec::{AnchorMode, ResidualMode, WIRE_MAGIC, WIRE_VERSION};
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
 use crate::errors::FrseError;
 use crate::util::{narrow, u64_to_usize};
@@ -82,9 +82,9 @@ use crate::util::{narrow, u64_to_usize};
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeOptions {
-    pub(crate) rows_max: u32,
-    pub(crate) decoded_bytes_max: u32,
-    pub(crate) require_checksum: bool,
+    pub(super) rows_max: u32,
+    pub(super) decoded_bytes_max: u32,
+    pub(super) require_checksum: bool,
 }
 
 impl Default for DecodeOptions {
@@ -158,50 +158,50 @@ impl DecodeOptions {
 const BLOCK_WIRE_BYTES_MAX: u32 = u32::MAX;
 
 /// Fixed byte length of the `FRSE` header (`0..16`).
-pub(crate) const WIRE_HEADER_LEN: usize = 16;
+pub(super) const WIRE_HEADER_LEN: usize = 16;
 
 /// Number of section directory slots (`section_mask: u8` has 8 bits).
-pub(crate) const SECTION_SLOTS: usize = 8;
+pub(super) const SECTION_SLOTS: usize = 8;
 
 /// Byte length per present section directory entry (`len: u32 LE`).
-pub(crate) const SECTION_DIR_ENTRY_BYTES: usize = size_of::<u32>();
+pub(super) const SECTION_DIR_ENTRY_BYTES: usize = size_of::<u32>();
 
 /// Byte length of the optional trailing CRC32C checksum.
-pub(crate) const CHECKSUM_BYTES: usize = size_of::<u32>();
+pub(super) const CHECKSUM_BYTES: usize = size_of::<u32>();
 
 const _: () = assert!(WIRE_HEADER_LEN == 16);
 const _: () = assert!(SECTION_SLOTS == 8);
 
 /// Common validity slot index (`0`).
-pub(crate) const SLOT_VALIDITY: usize = 0;
+pub(super) const SLOT_VALIDITY: usize = 0;
 
 /// WholeDictionary-specific slot indices (`IS_WHOLE_DICT == 1`).
-pub(crate) const SLOT_DICT_PAGE: usize = 1;
-pub(crate) const SLOT_DICT_IDS: usize = 2;
+pub(super) const SLOT_DICT_PAGE: usize = 1;
+pub(super) const SLOT_DICT_IDS: usize = 2;
 
 /// Framed-specific slot indices (`IS_WHOLE_DICT == 0`).
-pub(crate) const SLOT_SYMBOL_TABLE: usize = 1;
-pub(crate) const SLOT_RADIX_META: usize = 2;
-pub(crate) const SLOT_CONST_PREFIX: usize = 3;
-pub(crate) const SLOT_ROW_LENS: usize = 4;
-pub(crate) const SLOT_AUX: usize = 5;
-pub(crate) const SLOT_EXCEPTIONS: usize = 6;
-pub(crate) const SLOT_RESIDUALS: usize = 7;
+pub(super) const SLOT_SYMBOL_TABLE: usize = 1;
+pub(super) const SLOT_RADIX_META: usize = 2;
+pub(super) const SLOT_CONST_PREFIX: usize = 3;
+pub(super) const SLOT_ROW_LENS: usize = 4;
+pub(super) const SLOT_AUX: usize = 5;
+pub(super) const SLOT_EXCEPTIONS: usize = 6;
+pub(super) const SLOT_RESIDUALS: usize = 7;
 
 /// Header `flags: u16` bit layout.
-pub(crate) const FLAG_IS_WHOLE_DICT: u16 = 1 << 0;
-pub(crate) const FLAG_PREFIX_DELTA16: u16 = 1 << 1;
+pub(super) const FLAG_IS_WHOLE_DICT: u16 = 1 << 0;
+pub(super) const FLAG_PREFIX_DELTA16: u16 = 1 << 1;
 const FLAG_RESIDUAL_SHIFT: u32 = 2;
 const FLAG_RESIDUAL_MASK: u16 = 0x0007 << FLAG_RESIDUAL_SHIFT;
-pub(crate) const FLAG_HAS_NULLS: u16 = 1 << 5;
-pub(crate) const FLAG_ALL_NULL: u16 = 1 << 6;
-pub(crate) const FLAG_HAS_EXCEPTIONS: u16 = 1 << 7;
-pub(crate) const FLAG_ALL_ASCII: u16 = 1 << 8;
-pub(crate) const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
-pub(crate) const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
-pub(crate) const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
-pub(crate) const FLAG_RADIX_MULTI_PREFIX: u16 = 1 << 12;
-pub(crate) const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
+pub(super) const FLAG_HAS_NULLS: u16 = 1 << 5;
+pub(super) const FLAG_ALL_NULL: u16 = 1 << 6;
+pub(super) const FLAG_HAS_EXCEPTIONS: u16 = 1 << 7;
+pub(super) const FLAG_ALL_ASCII: u16 = 1 << 8;
+pub(super) const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
+pub(super) const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
+pub(super) const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
+pub(super) const FLAG_RADIX_MULTI_PREFIX: u16 = 1 << 12;
+pub(super) const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
 const FLAG_MODE_MASK: u16 = FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16 | FLAG_RESIDUAL_MASK;
 const FLAG_RESERVED_MASK: u16 = !0x3FFF;
 
@@ -209,7 +209,7 @@ const FLAG_RESERVED_MASK: u16 = !0x3FFF;
 /// sections (`0..=8`).
 #[inline(always)]
 #[must_use]
-pub(crate) const fn header_and_dir_bytes(section_count: usize) -> usize {
+pub(super) const fn header_and_dir_bytes(section_count: usize) -> usize {
     assert!(
         section_count <= SECTION_SLOTS,
         "section_mask holds at most 8 slots"
@@ -219,23 +219,23 @@ pub(crate) const fn header_and_dir_bytes(section_count: usize) -> usize {
 
 /// Byte span of one section inside the wire buffer (`(0, 0)` = absent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SectionSpan {
-    pub(crate) offset: u32,
-    pub(crate) len: u32,
+pub(super) struct SectionSpan {
+    pub(super) offset: u32,
+    pub(super) len: u32,
 }
 
 impl SectionSpan {
-    pub(crate) const EMPTY: Self = Self { offset: 0, len: 0 };
+    pub(super) const EMPTY: Self = Self { offset: 0, len: 0 };
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn is_empty(self) -> bool {
+    pub(super) const fn is_empty(self) -> bool {
         self.len == 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn opt_len(span: Option<Self>) -> u32 {
+    pub(super) const fn opt_len(span: Option<Self>) -> u32 {
         match span {
             Some(s) => s.len,
             None => 0,
@@ -244,27 +244,27 @@ impl SectionSpan {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn range(self) -> Range<usize> {
+    pub(super) const fn range(self) -> Range<usize> {
         let start = self.offset as usize;
         start..start + (self.len as usize)
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) fn slice(self, bytes: &[u8]) -> &[u8] {
+    pub(super) fn slice(self, bytes: &[u8]) -> &[u8] {
         &bytes[self.range()]
     }
 }
 
 /// Parsed 16-byte `FRSE` block header (`Copy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BlockHeader {
-    pub(crate) section_mask: u8,
-    pub(crate) anchor_mode: AnchorMode,
-    pub(crate) residual_mode: ResidualMode,
-    pub(crate) flags: u16,
-    pub(crate) num_rows: u32,
-    pub(crate) total_raw_bytes: u32,
+pub(super) struct BlockHeader {
+    pub(super) section_mask: u8,
+    pub(super) anchor_mode: AnchorMode,
+    pub(super) residual_mode: ResidualMode,
+    pub(super) flags: u16,
+    pub(super) num_rows: u32,
+    pub(super) total_raw_bytes: u32,
 }
 
 impl BlockHeader {
@@ -276,7 +276,7 @@ impl BlockHeader {
     /// `section_mask` is populated automatically by [`WireBlockBuilder::finish`].
     #[inline]
     #[must_use]
-    pub(crate) const fn new(
+    pub(super) const fn new(
         anchor_mode: AnchorMode,
         residual_mode: ResidualMode,
         extra_flags: u16,
@@ -302,43 +302,43 @@ impl BlockHeader {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn header_and_dir_bytes(self) -> usize {
+    pub(super) const fn header_and_dir_bytes(self) -> usize {
         header_and_dir_bytes(self.section_mask.count_ones() as usize)
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn has_nulls(self) -> bool {
+    pub(super) const fn has_nulls(self) -> bool {
         (self.flags & FLAG_HAS_NULLS) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn all_null(self) -> bool {
+    pub(super) const fn all_null(self) -> bool {
         (self.flags & FLAG_ALL_NULL) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn has_exceptions(self) -> bool {
+    pub(super) const fn has_exceptions(self) -> bool {
         (self.flags & FLAG_HAS_EXCEPTIONS) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn all_ascii(self) -> bool {
+    pub(super) const fn all_ascii(self) -> bool {
         (self.flags & FLAG_ALL_ASCII) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn has_checksum(self) -> bool {
+    pub(super) const fn has_checksum(self) -> bool {
         (self.flags & FLAG_HAS_CHECKSUM) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn checksum_bytes(self) -> usize {
+    pub(super) const fn checksum_bytes(self) -> usize {
         if self.has_checksum() {
             CHECKSUM_BYTES
         } else {
@@ -348,25 +348,25 @@ impl BlockHeader {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn has_const_prefix(self) -> bool {
+    pub(super) const fn has_const_prefix(self) -> bool {
         (self.flags & FLAG_HAS_CONST_PREFIX) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn sorted_unique(self) -> bool {
+    pub(super) const fn sorted_unique(self) -> bool {
         (self.flags & FLAG_SORTED_UNIQUE) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn radix_multi_prefix(self) -> bool {
+    pub(super) const fn radix_multi_prefix(self) -> bool {
         (self.flags & FLAG_RADIX_MULTI_PREFIX) != 0
     }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn const_prefix_allows_empty(self) -> bool {
+    pub(super) const fn const_prefix_allows_empty(self) -> bool {
         (self.flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY) != 0
     }
 
@@ -401,7 +401,7 @@ impl BlockHeader {
 
 /// Stage 2 residual section layout for `Framed` blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResidualLayout {
+pub(super) enum ResidualLayout {
     Empty,
     Raw {
         payload: SectionSpan,
@@ -424,7 +424,7 @@ pub(crate) enum ResidualLayout {
 /// Optional `[5] AUX` section layout for `Framed` blocks (`Delta16` prefix lengths or
 /// `RadixMultiPrefix` prefix table + `MiniBlockIds`, mutually exclusive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FramedAuxLayout {
+pub(super) enum FramedAuxLayout {
     None,
     Delta16PrefixLens(SectionSpan),
     RadixMultiPrefix(SectionSpan),
@@ -434,20 +434,20 @@ pub(crate) enum FramedAuxLayout {
 /// `Delta16`), used both for top-level framed blocks and for a `WholeDictionary`'s embedded
 /// `DICT_PAGE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FramedLayout {
-    pub(crate) header: BlockHeader,
-    pub(crate) validity: Option<SectionSpan>,
-    pub(crate) const_prefix: Option<SectionSpan>,
-    pub(crate) aux: FramedAuxLayout,
-    pub(crate) row_lens: SectionSpan,
-    pub(crate) residuals: ResidualLayout,
+pub(super) struct FramedLayout {
+    pub(super) header: BlockHeader,
+    pub(super) validity: Option<SectionSpan>,
+    pub(super) const_prefix: Option<SectionSpan>,
+    pub(super) aux: FramedAuxLayout,
+    pub(super) row_lens: SectionSpan,
+    pub(super) residuals: ResidualLayout,
 }
 
 impl FramedLayout {
     /// `Delta16` prefix-length `IndexedPackedU32` span when `AnchorMode::Delta16`.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn delta16_prefix_lens(self) -> Option<SectionSpan> {
+    pub(super) const fn delta16_prefix_lens(self) -> Option<SectionSpan> {
         match self.aux {
             FramedAuxLayout::Delta16PrefixLens(span) => Some(span),
             FramedAuxLayout::None | FramedAuxLayout::RadixMultiPrefix(_) => None,
@@ -457,7 +457,7 @@ impl FramedLayout {
     /// `RadixMultiPrefix` `[5] AUX` span when `FLAG_RADIX_MULTI_PREFIX` is set.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn radix_multi_prefix(self) -> Option<SectionSpan> {
+    pub(super) const fn radix_multi_prefix(self) -> Option<SectionSpan> {
         match self.aux {
             FramedAuxLayout::RadixMultiPrefix(span) => Some(span),
             FramedAuxLayout::None | FramedAuxLayout::Delta16PrefixLens(_) => None,
@@ -467,7 +467,7 @@ impl FramedLayout {
     /// Constant prefix byte slice (empty when `FLAG_HAS_CONST_PREFIX` is unset).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn const_prefix_slice(self, bytes: &[u8]) -> &[u8] {
+    pub(super) fn const_prefix_slice(self, bytes: &[u8]) -> &[u8] {
         match self.const_prefix {
             Some(span) => span.slice(bytes),
             None => &[],
@@ -477,7 +477,7 @@ impl FramedLayout {
     /// Constant prefix length in bytes (`0` when `FLAG_HAS_CONST_PREFIX` is unset).
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn const_prefix_len(self) -> u32 {
+    pub(super) const fn const_prefix_len(self) -> u32 {
         SectionSpan::opt_len(self.const_prefix)
     }
 
@@ -486,7 +486,7 @@ impl FramedLayout {
     /// zero-length NULL/empty rows).
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn raw_has_group_offsets(self) -> bool {
+    pub(super) const fn raw_has_group_offsets(self) -> bool {
         match self.residuals {
             ResidualLayout::Raw { payload } => {
                 self.header.has_const_prefix()
@@ -504,7 +504,7 @@ impl FramedLayout {
     /// prefix, symbol table, and radix alphabet/skeleton metadata).
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn fixed_overhead_bytes(self) -> usize {
+    pub(super) const fn fixed_overhead_bytes(self) -> usize {
         let tables = match self.residuals {
             ResidualLayout::Symbol { symbol_table, .. } => symbol_table.len as usize,
             ResidualLayout::Radix { meta, .. } => meta.len as usize,
@@ -519,7 +519,7 @@ impl FramedLayout {
     /// Total byte length across all present section spans in this framed layout.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn total_section_bytes(self) -> u64 {
+    pub(super) const fn total_section_bytes(self) -> u64 {
         let aux = match self.aux {
             FramedAuxLayout::None => 0,
             FramedAuxLayout::Delta16PrefixLens(span) | FramedAuxLayout::RadixMultiPrefix(span) => {
@@ -557,7 +557,7 @@ impl FramedLayout {
 /// recursion-depth (`<= 1`) invariants at open time so downstream views never inspect raw section
 /// directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ValidatedLayout {
+pub(super) enum ValidatedLayout {
     WholeDictionary {
         header: BlockHeader,
         validity: Option<SectionSpan>,
@@ -574,7 +574,7 @@ impl ValidatedLayout {
     ///
     /// Does not compute CRC32C or inspect inner section payloads (see [`Self::verify_checksum`]
     /// and [`Self::parse_verified`] for CRC32C verification).
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, FrseError> {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, FrseError> {
         let (header, dir) = parse_header_and_dir(bytes)?;
         Self::finish_parse(bytes, header, &dir)
     }
@@ -582,7 +582,7 @@ impl ValidatedLayout {
     /// Parse the outer header and directory, verify the trailing CRC32C checksum (before parsing
     /// any embedded `WholeDictionary` `DICT_PAGE` bytes so payload corruption reports
     /// [`FrseError::ChecksumMismatch`]), and finish validating the layout.
-    pub(crate) fn parse_verified(bytes: &[u8], require_checksum: bool) -> Result<Self, FrseError> {
+    pub(super) fn parse_verified(bytes: &[u8], require_checksum: bool) -> Result<Self, FrseError> {
         let (header, dir) = parse_header_and_dir(bytes)?;
         if header.has_checksum() {
             Self::verify_checksum(bytes)?;
@@ -606,7 +606,7 @@ impl ValidatedLayout {
 
     /// Verify the trailing CRC32C checksum over `bytes` (caller must have checked
     /// `header.has_checksum()` and `bytes.len() >= header.header_and_dir_bytes() + CHECKSUM_BYTES`).
-    pub(crate) fn verify_checksum(bytes: &[u8]) -> Result<(), FrseError> {
+    pub(super) fn verify_checksum(bytes: &[u8]) -> Result<(), FrseError> {
         let body_len = bytes.len() - CHECKSUM_BYTES;
         let expected = u32::from_le_bytes([
             bytes[body_len],
@@ -623,7 +623,7 @@ impl ValidatedLayout {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn header(self) -> BlockHeader {
+    pub(super) const fn header(self) -> BlockHeader {
         match self {
             Self::WholeDictionary { header, .. } => header,
             Self::Framed(layout) => layout.header,
@@ -632,7 +632,7 @@ impl ValidatedLayout {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn validity(self) -> Option<SectionSpan> {
+    pub(super) const fn validity(self) -> Option<SectionSpan> {
         match self {
             Self::WholeDictionary { validity, .. } => validity,
             Self::Framed(layout) => layout.validity,
@@ -644,7 +644,7 @@ impl ValidatedLayout {
     /// count.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn fixed_overhead_bytes(self) -> usize {
+    pub(super) const fn fixed_overhead_bytes(self) -> usize {
         match self {
             Self::WholeDictionary {
                 header,
@@ -662,7 +662,7 @@ impl ValidatedLayout {
     /// Total byte length across all present section spans in this layout.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn total_section_bytes(self) -> u64 {
+    pub(super) const fn total_section_bytes(self) -> u64 {
         match self {
             Self::WholeDictionary {
                 validity,
@@ -1173,7 +1173,7 @@ fn validate_radix_residual_layout(
 /// LIFO rollback snapshot of a [`WireBlockBuilder`]'s output length, section directory, and write
 /// order.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BuilderCheckpoint {
+pub(super) struct BuilderCheckpoint {
     buf_len: u64,
     dir: [SectionSpan; SECTION_SLOTS],
     write_order: [u8; SECTION_SLOTS],
@@ -1186,7 +1186,7 @@ pub(crate) struct BuilderCheckpoint {
 /// Supports both top-level encoding ([`Self::new_in`]) and zero-copy embedded sub-page encoding
 /// ([`Self::new_appending`]). Sections may be written in any order; [`Self::finish`] restores
 /// canonical ascending slot order in place and compacts any directory slack.
-pub(crate) struct WireBlockBuilder<'a> {
+pub(super) struct WireBlockBuilder<'a> {
     buf: &'a mut Vec<u8>,
     base_offset: u64,
     reserved_header_bytes: u8,
@@ -1199,7 +1199,7 @@ impl<'a> WireBlockBuilder<'a> {
     /// Clear `out` and reserve the header + `expected_slots` directory prefix at the start of
     /// `out` without shrinking `out`'s existing capacity.
     #[must_use]
-    pub(crate) fn new_in(
+    pub(super) fn new_in(
         out: &'a mut Vec<u8>,
         capacity_hint: usize,
         expected_slots: usize,
@@ -1211,7 +1211,7 @@ impl<'a> WireBlockBuilder<'a> {
     /// Append a new wire block directly at `out.len()` (used to emit `WholeDictionary`'s
     /// embedded `dict_page` directly into the outer page buffer with zero intermediate copy).
     #[must_use]
-    pub(crate) fn new_appending(
+    pub(super) fn new_appending(
         out: &'a mut Vec<u8>,
         capacity_hint: usize,
         expected_slots: usize,
@@ -1241,7 +1241,7 @@ impl<'a> WireBlockBuilder<'a> {
     /// order.
     #[inline]
     #[must_use]
-    pub(crate) fn checkpoint(&self) -> BuilderCheckpoint {
+    pub(super) fn checkpoint(&self) -> BuilderCheckpoint {
         BuilderCheckpoint {
             buf_len: narrow(self.buf.len()),
             dir: self.dir,
@@ -1253,7 +1253,7 @@ impl<'a> WireBlockBuilder<'a> {
     /// Roll back to `cp`, truncating the output buffer (while retaining capacity) and restoring
     /// the section directory and write order.
     #[inline]
-    pub(crate) fn rollback(&mut self, cp: BuilderCheckpoint) {
+    pub(super) fn rollback(&mut self, cp: BuilderCheckpoint) {
         let len = u64_to_usize(cp.buf_len);
         assert!(
             len <= self.buf.len(),
@@ -1269,7 +1269,7 @@ impl<'a> WireBlockBuilder<'a> {
     /// returning the starting byte offset in [`Self::buf_mut`].
     #[inline]
     #[must_use]
-    pub(crate) fn begin_section(&mut self, slot: usize) -> usize {
+    pub(super) fn begin_section(&mut self, slot: usize) -> usize {
         assert!(slot < SECTION_SLOTS, "section slot out of range");
         assert!(
             self.dir[slot].is_empty(),
@@ -1280,13 +1280,13 @@ impl<'a> WireBlockBuilder<'a> {
 
     /// Direct mutable access to the underlying wire buffer for zero-copy section emission.
     #[inline]
-    pub(crate) fn buf_mut(&mut self) -> &mut Vec<u8> {
+    pub(super) fn buf_mut(&mut self) -> &mut Vec<u8> {
         self.buf
     }
 
     /// Finalize a direct-written section in `slot` starting at `start`, checking `u32` bounds and
     /// recording its [`SectionSpan`] (or leaving `(0, 0)` if zero bytes were written).
-    pub(crate) fn finish_section(&mut self, slot: usize, start: usize) -> Result<(), FrseError> {
+    pub(super) fn finish_section(&mut self, slot: usize, start: usize) -> Result<(), FrseError> {
         assert!(slot < SECTION_SLOTS, "section slot out of range");
         assert!(
             self.dir[slot].is_empty(),
@@ -1320,7 +1320,7 @@ impl<'a> WireBlockBuilder<'a> {
     }
 
     /// Append a non-empty section payload to `slot` (or record `(0, 0)` if `payload` is empty).
-    pub(crate) fn push_section(&mut self, slot: usize, payload: &[u8]) -> Result<(), FrseError> {
+    pub(super) fn push_section(&mut self, slot: usize, payload: &[u8]) -> Result<(), FrseError> {
         let start = self.begin_section(slot);
         self.buf.extend_from_slice(payload);
         self.finish_section(slot, start)
@@ -1329,7 +1329,7 @@ impl<'a> WireBlockBuilder<'a> {
     /// Reorder any out-of-order sections into canonical ascending slot order in place, compact
     /// directory header slack, write the `16 + 4*k` header + directory, and append a trailing
     /// CRC32C if `header.has_checksum()` is set.
-    pub(crate) fn finish(self, mut header: BlockHeader) -> Result<(), FrseError> {
+    pub(super) fn finish(self, mut header: BlockHeader) -> Result<(), FrseError> {
         let base = u64_to_usize(self.base_offset);
         let reserved = usize::from(self.reserved_header_bytes);
         let count = usize::from(self.order_len);

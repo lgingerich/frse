@@ -45,13 +45,14 @@ use select::{
     plan_block_for_encode,
 };
 
+use super::codec::{AnchorMode, EncodeInput, EncodeSource, FrseCodec, ResidualMode};
 use super::layout::{
     BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CHECKSUM,
     FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, FLAG_RADIX_MULTI_PREFIX,
     FLAG_SORTED_UNIQUE, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS,
     SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
 };
-use super::{AnchorMode, EncodeInput, EncodeSource, FrseBuf, FrseCodec, FrsePage, ResidualMode};
+use super::repr::{FrseBuf, FrsePage};
 
 /// Fewest dictionary bytes worth attempting compressed framed encoding on `WholeDictionary`'s
 /// embedded `dict_page` instead of zero-copy `Direct + Raw`.

@@ -13,8 +13,8 @@ use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
     sparse_group_wire_len,
 };
+use crate::page::codec::{AnchorMode, ResidualMode};
 use crate::page::layout::{CHECKSUM_BYTES, header_and_dir_bytes};
-use crate::page::{AnchorMode, ResidualMode};
 use crate::util::wire::{
     CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
     write_packed_group,

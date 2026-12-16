@@ -3,69 +3,23 @@ use std::ops::{Bound, Range};
 
 use fearless_simd::{Level, dispatch};
 
-use super::super::decode::{
-    RadixRegs, RadixRow, decode_delta16_symbol_tile, decode_symbol_4q_or_span,
-    delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
-};
-use super::super::{GroupLens, RadixGroupBuf, decode_radix_row_prefix};
-use super::{FramedScan, bytes_eq, filter_active_by_len_range};
+use super::scan::{FramedScan, LenRange, bytes_eq};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
-use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::codec::DELTA16_GROUP_SIZE;
 use crate::page::layout::{ResidualLayout, SectionSpan};
+use crate::page::repr::{GroupLens, RadixGroupBuf};
+use crate::page::tile::{
+    RadixRegs, RadixRow, decode_delta16_symbol_tile, decode_symbol_4q_or_span,
+    delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
+};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
 // General Framed row scanner (`Direct` and in-place-chaining `Delta16`)
 // ================================================================================================
-
-#[derive(Clone, Copy)]
-pub(super) struct LenRange {
-    pub(super) min: u32,
-    pub(super) max_incl: u32,
-}
-
-impl LenRange {
-    pub(super) const ANY: Self = Self {
-        min: 0,
-        max_incl: u32::MAX,
-    };
-
-    #[inline(always)]
-    pub(super) const fn exact(len: u32) -> Self {
-        Self {
-            min: len,
-            max_incl: len,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn at_least(min: usize) -> Option<Self> {
-        Some(Self {
-            min: u32::try_from(min).ok()?,
-            max_incl: u32::MAX,
-        })
-    }
-
-    #[inline(always)]
-    pub(super) fn between(min: usize, max_incl: usize) -> Option<Self> {
-        let min = u32::try_from(min).ok()?;
-        let max_incl = u32::try_from(max_incl).unwrap_or(u32::MAX);
-        (min <= max_incl).then_some(Self { min, max_incl })
-    }
-
-    #[inline(always)]
-    pub(super) const fn is_any(self) -> bool {
-        self.min == 0 && self.max_incl == u32::MAX
-    }
-
-    #[inline(always)]
-    pub(super) const fn matches(self, rlen: u32) -> bool {
-        rlen >= self.min && rlen <= self.max_incl
-    }
-}
 
 pub(super) struct RowMatcher<P> {
     lens: LenRange,
@@ -435,7 +389,7 @@ impl FramedScan<'_> {
                 continue;
             }
             let _ = lens.unpack_group(g, &mut rlen_buf);
-            let mut active = filter_active_by_len_range(active, &rlen_buf, len_range);
+            let mut active = len_range.filter_active(active, &rlen_buf);
             if active == 0 {
                 continue;
             }
@@ -679,7 +633,7 @@ impl FramedScan<'_> {
                     let base = g * PACKED_GROUP_SIZE;
                     *out_word =
                         matcher.scan_delta16_word(active, glen, ctx.cp, &rbuf.lens, |lane, dst| {
-                            decode_radix_row_prefix(ctx, base + lane, rbuf.spans[lane], dst);
+                            ctx.decode_row_prefix(base + lane, rbuf.spans[lane], dst);
                         });
                 }
                 return;

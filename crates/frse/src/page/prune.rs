@@ -3,12 +3,15 @@
 
 use std::ops::Bound;
 
-use super::filter::pattern::LikePattern;
-use super::{FramedPage, FrsePage, PageKind, ParsedRadixMeta, RadixMultiPrefixView, WholeDictPage};
+use super::bounds::{is_empty_range, strip_prefix_from_bounds};
+use super::layout::ResidualLayout;
+use super::pattern::LikePattern;
+use super::repr::{
+    FramedPage, FrsePage, PageKind, ParsedRadixMeta, RadixMultiPrefixView, WholeDictPage,
+};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
 use crate::codecs::symbol::SymbolTable;
-use crate::page::layout::ResidualLayout;
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::{ByteMask, next_prefix_upper_bound};
 
@@ -242,61 +245,6 @@ fn framed_body_might_match(fp: FramedPage<'_>, body: &[u8], is_prefix: bool) -> 
     }
 }
 
-pub(super) type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
-
-pub(super) fn strip_prefix_from_bounds<'a>(
-    prefix: &[u8],
-    lower: Bound<&'a [u8]>,
-    upper: Bound<&'a [u8]>,
-) -> Option<ByteBounds<'a>> {
-    use std::cmp::Ordering;
-    let body_lower = match lower {
-        Bound::Unbounded => Bound::Unbounded,
-        Bound::Included(lo) => {
-            let m = prefix.len().min(lo.len());
-            match prefix[..m].cmp(&lo[..m]) {
-                Ordering::Less => return None,
-                Ordering::Greater => Bound::Unbounded,
-                Ordering::Equal if lo.len() <= prefix.len() => Bound::Unbounded,
-                Ordering::Equal => Bound::Included(&lo[prefix.len()..]),
-            }
-        }
-        Bound::Excluded(lo) => {
-            let m = prefix.len().min(lo.len());
-            match prefix[..m].cmp(&lo[..m]) {
-                Ordering::Less => return None,
-                Ordering::Greater => Bound::Unbounded,
-                Ordering::Equal if lo.len() < prefix.len() => Bound::Unbounded,
-                Ordering::Equal if lo.len() == prefix.len() => Bound::Excluded(b"".as_slice()),
-                Ordering::Equal => Bound::Excluded(&lo[prefix.len()..]),
-            }
-        }
-    };
-    let body_upper = match upper {
-        Bound::Unbounded => Bound::Unbounded,
-        Bound::Included(hi) => {
-            let m = prefix.len().min(hi.len());
-            match prefix[..m].cmp(&hi[..m]) {
-                Ordering::Greater => return None,
-                Ordering::Less => Bound::Unbounded,
-                Ordering::Equal if hi.len() < prefix.len() => return None,
-                Ordering::Equal if hi.len() == prefix.len() => Bound::Included(b"".as_slice()),
-                Ordering::Equal => Bound::Included(&hi[prefix.len()..]),
-            }
-        }
-        Bound::Excluded(hi) => {
-            let m = prefix.len().min(hi.len());
-            match prefix[..m].cmp(&hi[..m]) {
-                Ordering::Greater => return None,
-                Ordering::Less => Bound::Unbounded,
-                Ordering::Equal if hi.len() <= prefix.len() => return None,
-                Ordering::Equal => Bound::Excluded(&hi[prefix.len()..]),
-            }
-        }
-    };
-    Some((body_lower, body_upper))
-}
-
 fn first_byte_domain_overlaps(
     (min_b, max_b): (u8, u8),
     lower: Bound<&[u8]>,
@@ -435,16 +383,6 @@ fn framed_might_contain_substring(fp: FramedPage<'_>, needle: &[u8]) -> bool {
             })
         }
         _ => true,
-    }
-}
-
-pub(super) fn is_empty_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
-    match (lower, upper) {
-        (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
-        (Bound::Included(lo), Bound::Excluded(hi))
-        | (Bound::Excluded(lo), Bound::Included(hi))
-        | (Bound::Excluded(lo), Bound::Excluded(hi)) => lo >= hi,
-        _ => false,
     }
 }
 

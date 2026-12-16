@@ -1,26 +1,24 @@
 use std::ops::Range;
 
-use super::super::{
-    FramedPage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
-    RadixGroupCtx, RadixMultiPrefixView, bitmap_words, compute_radix_group_spans,
-    fill_rmp_res_lens,
-};
 use super::delta16::delta16_supports_lcp_scan;
-use super::fallback::LenRange;
 use super::needle_set::{
     NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixNeedleIndex, pack_head16,
 };
 use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
 };
-use super::{FramedScan, PageScan, TokenProbe, bytes_eq};
+use super::scan::{FramedScan, LenRange, PageScan, TokenProbe, bytes_eq};
 use crate::codecs::Verdict;
 use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
-use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::codec::DELTA16_GROUP_SIZE;
 use crate::page::layout::{ResidualLayout, SectionSpan};
-use crate::util::bitmap::set_bit;
+use crate::page::repr::{
+    FramedPage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
+    RadixGroupCtx, RadixMultiPrefixView,
+};
+use crate::util::bitmap::{BITMAP_WORD_BITS, set_bit};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -47,9 +45,9 @@ impl PageScan<'_> {
                     ids.filter_id_eq(target_id, active, out);
                 })
             }
-            PageKind::WholeDict(wd) => self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                f.ignore_ascii_case().eq(needle, hits)
-            }),
+            PageKind::WholeDict(wd) => {
+                self.filter_whole_dict_delegated(wd, out, |s, hits| s.eq(needle, hits))
+            }
             PageKind::Framed(fp) => self
                 .framed(fp)
                 .filter_eq(needle, self.ignore_ascii_case, out),
@@ -78,12 +76,12 @@ impl PageScan<'_> {
                 if needles.len() >= NEEDLE_HASH_SET_MIN
                     && bsearch_work > dict_count.saturating_mul(2)
                 {
-                    return self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                        f.in_values(needles, hits)
+                    return self.filter_whole_dict_delegated(wd, out, |s, hits| {
+                        s.in_values(needles, hits)
                     });
                 }
                 let dict_page = wd.dict_page();
-                let mut hit_bits = vec![0u64; bitmap_words(dict_count)];
+                let mut hit_bits = vec![0u64; dict_count.div_ceil(BITMAP_WORD_BITS)];
                 let mut any = false;
                 for &needle in needles {
                     if let Ok(id) = dict_page.sorted_binary_search(needle)? {
@@ -98,9 +96,9 @@ impl PageScan<'_> {
                     ids.filter_hit_set(&hit_bits, active, out);
                 })
             }
-            PageKind::WholeDict(wd) => self.filter_whole_dict_delegated(wd, out, |f, hits| {
-                f.ignore_ascii_case().in_values(needles, hits)
-            }),
+            PageKind::WholeDict(wd) => {
+                self.filter_whole_dict_delegated(wd, out, |s, hits| s.in_values(needles, hits))
+            }
             PageKind::Framed(fp) => {
                 let scan = self.framed(fp);
                 if self.ignore_ascii_case {
@@ -760,8 +758,8 @@ impl FramedScan<'_> {
                 }
             }
             if check_clean != 0 {
-                fill_rmp_res_lens(rmp, &rlen_buf[..glen], &id_buf, &mut res_lens);
-                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+                rmp.fill_res_lens(&rlen_buf[..glen], &id_buf, &mut res_lens);
+                ctx.compute_group_spans(g, &res_lens, &mut spans);
                 while check_clean != 0 {
                     let lane = check_clean.trailing_zeros() as usize;
                     check_clean &= check_clean - 1;

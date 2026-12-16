@@ -1,17 +1,15 @@
 use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow};
 
-use super::super::{
-    GroupLens, RadixGroupBuf, RadixGroupCtx, delta16_backward_walk, radix_row_cmp_lcp,
-    radix_row_lcp_case, slice_cmp_lcp,
-};
-use super::fallback::LenRange;
-use super::{FramedScan, bytes_eq, with_query_scratch};
+use super::scan::{FramedScan, LenRange, bytes_eq, with_query_scratch};
 use crate::codecs::Verdict;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
-use crate::page::DELTA16_GROUP_SIZE;
+use crate::page::codec::DELTA16_GROUP_SIZE;
 use crate::page::layout::{ResidualLayout, SectionSpan};
+use crate::page::repr::{
+    GroupLens, RadixGroupBuf, RadixGroupCtx, delta16_backward_walk, slice_cmp_lcp,
+};
 use crate::util::bytes::lcp_len_case;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -222,7 +220,8 @@ struct Delta16RadixGroup<'a> {
 impl Delta16GroupOps for Delta16RadixGroup<'_> {
     #[inline(always)]
     fn cmp_suffix_lcp(&self, lane: usize, s_len: usize, rem: &[u8]) -> (Ordering, usize) {
-        radix_row_cmp_lcp(self.ctx, self.base + lane, s_len, self.spans[lane], rem)
+        self.ctx
+            .row_cmp_lcp(self.base + lane, s_len, self.spans[lane], rem)
     }
 
     #[inline(always)]
@@ -232,13 +231,8 @@ impl Delta16GroupOps for Delta16RadixGroup<'_> {
         s_len: usize,
         rem: &[u8],
     ) -> usize {
-        radix_row_lcp_case::<IGNORE_ASCII_CASE>(
-            self.ctx,
-            self.base + lane,
-            s_len,
-            self.spans[lane],
-            rem,
-        )
+        self.ctx
+            .row_lcp_case::<IGNORE_ASCII_CASE>(self.base + lane, s_len, self.spans[lane], rem)
     }
 }
 
