@@ -12,7 +12,7 @@ use crate::util::{narrow, u64_to_usize};
 
 /// Necessary literal condition extracted from a complex SQL `LIKE` pattern.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LikePreFilter {
+pub(in crate::page) enum LikePreFilter {
     StartsWith(Vec<u8>),
     EndsWith(Vec<u8>),
     Contains(Vec<u8>),
@@ -30,7 +30,7 @@ impl LikePreFilter {
 /// Parsed SQL `LIKE` pattern classified into direct fast paths or a complex pattern with
 /// ordered necessary literal pre-filters.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LikePattern {
+pub(in crate::page) enum LikePattern {
     /// Only `%`: every non-null row matches.
     Any,
     /// No wildcards: exact byte equality.
@@ -53,7 +53,7 @@ pub(crate) enum LikePattern {
 impl LikePattern {
     /// Parse `pattern` under SQL `LIKE` semantics (`%` matches 0+ characters/bytes, `_` matches
     /// 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte; trailing `\` is literal).
-    pub(crate) fn parse(pattern: &[u8]) -> Self {
+    pub(in crate::page) fn parse(pattern: &[u8]) -> Self {
         let mut current = Vec::new();
         let mut segments: Vec<Vec<u8>> = Vec::new();
         let mut underscore_count = 0usize;
@@ -118,7 +118,7 @@ impl LikePattern {
 
     /// Evaluate zero-false-negative block pruning against caller-supplied point, prefix, and
     /// substring pruning predicates.
-    pub(crate) fn might_match(
+    pub(in crate::page) fn might_match(
         &self,
         has_valid_rows: bool,
         might_contain: impl Fn(&[u8]) -> bool,
@@ -434,11 +434,13 @@ fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[L
 }
 
 /// Reusable compiled SQL `LIKE` / `ILIKE` matcher for exact row verification.
-pub(crate) struct CompiledLikeMatcher<const IGNORE_ASCII_CASE: bool>(CompiledLikeMatcherInner);
+pub(in crate::page) struct CompiledLikeMatcher<const IGNORE_ASCII_CASE: bool>(
+    CompiledLikeMatcherInner,
+);
 
 /// Pre-splatted SIMD matcher for [`CompiledLikeMatcher`], hoisted once outside a page row loop
 /// so neither `Level::new()` dispatch nor needle register splatting happens per row.
-pub(crate) struct SimdLikeMatcher<'a, S: Simd, const IGNORE_ASCII_CASE: bool>(
+pub(in crate::page) struct SimdLikeMatcher<'a, S: Simd, const IGNORE_ASCII_CASE: bool>(
     SimdLikeMatcherInner<'a, S, IGNORE_ASCII_CASE>,
 );
 
@@ -466,7 +468,7 @@ enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
 impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
     #[inline]
     #[must_use]
-    pub(crate) fn matches(&self, haystack: &[u8]) -> bool {
+    pub(in crate::page) fn matches(&self, haystack: &[u8]) -> bool {
         let slice_eq = |left: &[u8], right: &[u8]| {
             if IGNORE_ASCII_CASE {
                 left.eq_ignore_ascii_case(right)
@@ -583,7 +585,7 @@ enum CompiledLikeMatcherInner {
 impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// Compile `pattern` once for repeated row matching.
     #[must_use]
-    pub(crate) fn compile(pattern: &[u8]) -> Self {
+    pub(in crate::page) fn compile(pattern: &[u8]) -> Self {
         if let Some(lit) = LiteralSegments::try_from_pattern(pattern) {
             let segments = lit
                 .segments
@@ -613,7 +615,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// Minimum decoded byte length required for any row to match this pattern.
     #[inline]
     #[must_use]
-    pub(crate) fn min_len(&self) -> usize {
+    pub(in crate::page) fn min_len(&self) -> usize {
         match &self.0 {
             CompiledLikeMatcherInner::Segments { min_len, .. }
             | CompiledLikeMatcherInner::Tokens { min_len, .. } => u64_to_usize(*min_len),
@@ -624,7 +626,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// `cp` (at byte range `pos..end1`), strip the leading `%lit` so every non-empty row can be
     /// matched starting from byte offset `end1` with the remaining tokens.
     #[must_use]
-    pub(crate) fn strip_const_prefix_tokens(&mut self, cp: &[u8]) -> usize {
+    pub(in crate::page) fn strip_const_prefix_tokens(&mut self, cp: &[u8]) -> usize {
         let CompiledLikeMatcherInner::Tokens {
             tokens,
             lead_lit,
@@ -663,7 +665,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// wildcards and `%`), return `Some((lit, k))`. On ASCII pages, every `_` is 1 byte so
     /// matching reduces to `haystack.len() >= lit.len() + k && contains(haystack[..len - k], lit)`.
     #[must_use]
-    pub(crate) fn trailing_underscores_contains(&self) -> Option<(Vec<u8>, usize)> {
+    pub(in crate::page) fn trailing_underscores_contains(&self) -> Option<(Vec<u8>, usize)> {
         let CompiledLikeMatcherInner::Tokens { tokens, .. } = &self.0 else {
             return None;
         };
@@ -696,7 +698,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// the query to `contains(seg2)` on non-empty rows whenever `seg2` cannot match inside or
     /// straddle `cp[..seg1_end_in_cp]`.
     #[must_use]
-    pub(crate) fn two_seg_after_const_prefix(&self, cp: &[u8]) -> Option<(usize, &[u8])> {
+    pub(in crate::page) fn two_seg_after_const_prefix(&self, cp: &[u8]) -> Option<(usize, &[u8])> {
         let CompiledLikeMatcherInner::Segments {
             anchored_start: false,
             anchored_end: false,
@@ -717,7 +719,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// If this matcher starts with `%` (`AnySeq`) followed by a non-empty literal byte run, return
     /// that literal slice so callers can skip `const_prefix` when it cannot contain or overlap it.
     #[must_use]
-    pub(crate) fn leading_anyseq_literal(&self) -> Option<&[u8]> {
+    pub(in crate::page) fn leading_anyseq_literal(&self) -> Option<&[u8]> {
         match &self.0 {
             CompiledLikeMatcherInner::Segments {
                 anchored_start: false,
@@ -737,7 +739,10 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// Bind all middle-segment substring scanners to a hoisted SIMD token `simd`.
     #[inline]
     #[must_use]
-    pub(crate) fn scanner<S: Simd>(&self, simd: S) -> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
+    pub(in crate::page) fn scanner<S: Simd>(
+        &self,
+        simd: S,
+    ) -> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
         let inner = match &self.0 {
             CompiledLikeMatcherInner::Segments {
                 anchored_start,
@@ -810,7 +815,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) fn matches(&self, haystack: &[u8]) -> bool {
+    pub(in crate::page) fn matches(&self, haystack: &[u8]) -> bool {
         dispatch!(Level::new(), simd => self.scanner(simd).matches(haystack))
     }
 }

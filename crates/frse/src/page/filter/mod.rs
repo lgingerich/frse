@@ -50,7 +50,6 @@ use crate::util::bytes::{
     lcp_len_case, next_prefix_upper_bound, pack_head16,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
-use crate::util::like::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 mod contains;
@@ -58,6 +57,7 @@ mod delta16;
 mod eq_in;
 mod fallback;
 mod like;
+pub(super) mod pattern;
 mod prefix_suffix;
 mod radix;
 mod range;
@@ -67,6 +67,7 @@ use delta16::*;
 use eq_in::*;
 use fallback::*;
 use like::*;
+use pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use prefix_suffix::*;
 use radix::*;
 use range::*;

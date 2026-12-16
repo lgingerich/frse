@@ -17,9 +17,9 @@ use crate::util::narrow;
 
 /// Zero-allocation `RowSource` view stripping a verified constant prefix of length `cp_len` from
 /// every valid non-empty row (`row.len() == 0` and exact `const_prefix` rows yield `b""`).
-pub(in crate::page) struct ConstPrefixStripped<'b, R> {
-    pub(in crate::page) rows: &'b R,
-    pub(in crate::page) cp_len: u32,
+pub(super) struct ConstPrefixStripped<'b, R> {
+    pub(super) rows: &'b R,
+    pub(super) cp_len: u32,
 }
 
 impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for ConstPrefixStripped<'b, R>
@@ -67,14 +67,14 @@ where
 
 /// Verified full-block global constant prefix across all non-empty valid rows.
 #[derive(Clone, Copy)]
-pub(in crate::page) struct ExactConstPrefix<'a> {
-    pub(in crate::page) cp: &'a [u8],
-    pub(in crate::page) nonempty_rows: u32,
-    pub(in crate::page) has_valid_empty: bool,
+pub(super) struct ExactConstPrefix<'a> {
+    pub(super) cp: &'a [u8],
+    pub(super) nonempty_rows: u32,
+    pub(super) has_valid_empty: bool,
 }
 
 impl ExactConstPrefix<'_> {
-    pub(in crate::page) const EMPTY: Self = Self {
+    pub(super) const EMPTY: Self = Self {
         cp: &[],
         nonempty_rows: 0,
         has_valid_empty: false,
@@ -84,7 +84,7 @@ impl ExactConstPrefix<'_> {
     /// requiring `cp.len() >= 2`).
     #[inline]
     #[must_use]
-    pub(in crate::page) fn clears_standard_threshold(&self) -> bool {
+    pub(super) fn clears_standard_threshold(&self) -> bool {
         let len = self.cp.len();
         len >= 2 && (self.nonempty_rows as usize).saturating_mul(len) > 4 + len + 16
     }
@@ -92,11 +92,7 @@ impl ExactConstPrefix<'_> {
     /// Whether `FLAG_CONST_PREFIX_ALLOWS_EMPTY` must be set for `rows` under `store_validity`.
     #[inline]
     #[must_use]
-    pub(in crate::page) const fn allows_empty(
-        &self,
-        has_nulls: bool,
-        store_validity: bool,
-    ) -> bool {
+    pub(super) const fn allows_empty(&self, has_nulls: bool, store_validity: bool) -> bool {
         self.has_valid_empty || (!store_validity && has_nulls)
     }
 }
@@ -107,17 +103,14 @@ impl ExactConstPrefix<'_> {
 /// non-leader rows already share `const_prefix` via `Delta16` prefix lengths.
 #[inline]
 #[must_use]
-pub(in crate::page) const fn delta16_const_prefix_worthwhile(
-    nonempty_rows: usize,
-    cp_len: usize,
-) -> bool {
+pub(super) const fn delta16_const_prefix_worthwhile(nonempty_rows: usize, cp_len: usize) -> bool {
     let leaders = nonempty_rows.div_ceil(DELTA16_GROUP_SIZE);
     leaders.saturating_mul(cp_len) > 4 + cp_len
 }
 
 /// Verify and refine `candidate_cp` (from `AnchorSample::sample_const_prefix`) to the exact global
 /// LCP across all valid non-empty rows in `rows`, exiting immediately if any row drops the LCP to 0.
-pub(in crate::page) fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
+pub(super) fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
     rows: &R,
     candidate_cp: &'a [u8],
 ) -> ExactConstPrefix<'a> {
@@ -154,10 +147,10 @@ pub(in crate::page) fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
 
 /// Zero-allocation `RowSource` view of `Delta16` residual suffixes
 /// (`&rows.row(i)[cp_len + prefix_lens[i]..]`, yielding `&[]` for rows with `row.len() <= cp_len`).
-pub(in crate::page) struct Delta16Residuals<'b, R> {
-    pub(in crate::page) rows: &'b R,
-    pub(in crate::page) prefix_lens: &'b [u32],
-    pub(in crate::page) cp_len: u32,
+pub(super) struct Delta16Residuals<'b, R> {
+    pub(super) rows: &'b R,
+    pub(super) prefix_lens: &'b [u32],
+    pub(super) cp_len: u32,
 }
 
 impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for Delta16Residuals<'b, R>
@@ -199,24 +192,24 @@ where
     }
 }
 
-pub(in crate::page) struct WholeDictionaryDedup<'a> {
-    pub(in crate::page) unique_rows: Vec<&'a [u8]>,
-    pub(in crate::page) unique_bytes: u32,
-    pub(in crate::page) ids: Vec<u32>,
-    pub(in crate::page) total_raw: u32,
+pub(super) struct WholeDictionaryDedup<'a> {
+    pub(super) unique_rows: Vec<&'a [u8]>,
+    pub(super) unique_bytes: u32,
+    pub(super) ids: Vec<u32>,
+    pub(super) total_raw: u32,
 }
 
-pub(in crate::page) struct SortedWholeDictionaryAnchors {
-    pub(in crate::page) anchor_data: Vec<u8>,
-    pub(in crate::page) anchor_offsets: Vec<u32>,
-    pub(in crate::page) ids: Vec<u32>,
-    pub(in crate::page) total_raw: u32,
+pub(super) struct SortedWholeDictionaryAnchors {
+    pub(super) anchor_data: Vec<u8>,
+    pub(super) anchor_offsets: Vec<u32>,
+    pub(super) ids: Vec<u32>,
+    pub(super) total_raw: u32,
 }
 
 impl<'a> WholeDictionaryDedup<'a> {
     /// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order,
     /// remap `ids`, and materialize `anchor_data`.
-    pub(in crate::page) fn sort_and_materialize(mut self) -> SortedWholeDictionaryAnchors {
+    pub(super) fn sort_and_materialize(mut self) -> SortedWholeDictionaryAnchors {
         let distinct = self.unique_rows.len();
         let unique_bytes = self.unique_bytes as usize;
         let already_sorted = self.unique_rows.windows(2).all(|pair| pair[0] < pair[1]);
@@ -288,7 +281,7 @@ fn whole_dictionary_exceeds_raw(
     unique_bytes + mini_ids_floor >= seen_raw_bytes
 }
 
-pub(in crate::page) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
+pub(super) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
     rows: &R,
 ) -> Option<WholeDictionaryDedup<'a>> {
     let row_count = rows.len();
@@ -359,18 +352,18 @@ pub(in crate::page) fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
 }
 
 /// [`encode_delta16_prefix_lens`] result.
-pub(in crate::page) struct Delta16Anchors {
+pub(super) struct Delta16Anchors {
     /// Per-row shared prefix length with the previous non-empty row in the same 16-row group
     /// (`0` for NULL, empty, and group-leader rows).
-    pub(in crate::page) prefix_lens: Vec<u32>,
+    pub(super) prefix_lens: Vec<u32>,
     /// Prefix-sum decoded row output offsets (`row_count + 1`).
-    pub(in crate::page) row_out_offsets: Vec<u32>,
+    pub(super) row_out_offsets: Vec<u32>,
     /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
-    pub(in crate::page) total_raw_bytes: u64,
+    pub(super) total_raw_bytes: u64,
     /// Bytes left for Stage 2 residuals (`sum(row_len - plen)`).
-    pub(in crate::page) total_residual_bytes: u64,
+    pub(super) total_residual_bytes: u64,
     /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
-    pub(in crate::page) all_ascii: bool,
+    pub(super) all_ascii: bool,
 }
 
 /// Visit one `Delta16` group (up to [`DELTA16_GROUP_SIZE`] rows), chaining `prev` across rows
@@ -406,7 +399,7 @@ pub(super) fn for_each_delta16_group_row_stripped<'a>(
 /// Compute per-row `Delta16` shared prefix lengths (over post-`const_prefix` bodies), fused
 /// `row_out_offsets` (original full decoded lengths), total residual bytes, and `all_ascii` in a
 /// single pass over `rows`.
-pub(in crate::page) fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(
+pub(super) fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(
     rows: &R,
     cp_len: usize,
 ) -> Delta16Anchors {

@@ -55,7 +55,7 @@ const TIER2_LP_HEADS_MAX: usize = 2_048;
 
 /// Whether [`plan_block`] may select `WholeDictionary`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::page) enum WholeDictionaryCandidate {
+pub(super) enum WholeDictionaryCandidate {
     Included,
     /// `WholeDictionary` is excluded (recursive `dict_page` or mid-encode abort fallback).
     Excluded,
@@ -64,20 +64,20 @@ pub(in crate::page) enum WholeDictionaryCandidate {
 /// Zero-BPE wire estimate for a Tier-1 high-entropy `Radix` winner (`Direct`,
 /// `const_prefix + Direct`, `RadixMultiPrefix`, or `Delta16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::page) struct Tier1RadixEstimate {
-    pub(in crate::page) anchor_mode: AnchorMode,
-    pub(in crate::page) residual_mode: ResidualMode,
-    pub(in crate::page) prefix: FramedPrefixSpec,
-    pub(in crate::page) has_exceptions: bool,
+pub(super) struct Tier1RadixEstimate {
+    pub(super) anchor_mode: AnchorMode,
+    pub(super) residual_mode: ResidualMode,
+    pub(super) prefix: FramedPrefixSpec,
+    pub(super) has_exceptions: bool,
     /// Estimated section payload bytes excluding `[4] ROW_LENS`, header/dir, validity, and
     /// checksum (includes optional `CONST_PREFIX` / `AUX` + `RADIX_META` + `RESIDUALS` +
     /// optional `EXCEPTIONS`).
-    pub(in crate::page) payload_and_aux_wire_bytes: u64,
+    pub(super) payload_and_aux_wire_bytes: u64,
 }
 
 /// Framed (non-`WholeDictionary`) execution plan chosen by Tier 1 / Tier 2 of [`plan_block`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::page) enum FramedPlan {
+pub(super) enum FramedPlan {
     /// Tier 1 high-entropy `Radix` winner: emit directly at 500–1,000 MB/s without BPE.
     RadixFast(Tier1RadixEstimate),
     /// Tier 2 `Delta16` framed page (runs at most one `SymbolTable::train` unless `skip_symbol`).
@@ -87,7 +87,7 @@ pub(in crate::page) enum FramedPlan {
 }
 
 /// Pre-discovered Tier-1 fast-emit execution plan paired with [`FramedPlan::RadixFast`].
-pub(in crate::page) enum PrebuiltRadixPlan<'a> {
+pub(super) enum PrebuiltRadixPlan<'a> {
     /// Plain `Direct + Radix` (no `const_prefix`, no `RadixMultiPrefix`).
     DirectPlain(PrebuiltRadix),
     /// `const_prefix + Direct + Radix` (reusable whenever `exact_cp.len() == expected_cp_len`).
@@ -106,7 +106,7 @@ pub(in crate::page) enum PrebuiltRadixPlan<'a> {
 
 /// Stage-1 block plan returned by [`plan_block`] (zero heap allocations, zero BPE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::page) enum BlockPlan {
+pub(super) enum BlockPlan {
     /// Tier 0: Deduplicate rows into a recursive sorted `dict_page` + `MiniBlockIds`.
     /// On mid-encode budget abort, callers re-invoke [`plan_block`] with
     /// [`WholeDictionaryCandidate::Excluded`].
@@ -128,7 +128,7 @@ pub(super) struct RadixCountEstimate {
 /// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`, also returning any
 /// pre-discovered Tier-1 [`PrebuiltRadixPlan`] so emission skips redundant Radix discovery.
 #[must_use]
-pub(in crate::page) fn plan_block_for_encode<'a>(
+pub(super) fn plan_block_for_encode<'a>(
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
@@ -146,7 +146,7 @@ pub(in crate::page) fn plan_block_for_encode<'a>(
 
 /// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`.
 #[must_use]
-pub(in crate::page) fn plan_block(
+pub(super) fn plan_block(
     sample: &AnchorSample<'_>,
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,

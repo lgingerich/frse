@@ -42,19 +42,15 @@ pub(super) struct RadixWireCount {
 /// Wire budget passed to direct radix emitters (`total_bytes`, `ceiling_bytes`, and any extra
 /// prefix/aux metadata charged against `ceiling_bytes`).
 #[derive(Clone, Copy)]
-pub(in crate::page) struct RadixBudget {
-    pub(in crate::page) total_bytes: u64,
-    pub(in crate::page) ceiling_bytes: u64,
-    pub(in crate::page) extra_meta_bytes: u32,
+pub(super) struct RadixBudget {
+    pub(super) total_bytes: u64,
+    pub(super) ceiling_bytes: u64,
+    pub(super) extra_meta_bytes: u32,
 }
 
 impl RadixBudget {
     #[inline]
-    pub(in crate::page) fn new(
-        total_bytes: usize,
-        ceiling_bytes: usize,
-        extra_meta_bytes: usize,
-    ) -> Self {
+    pub(super) fn new(total_bytes: usize, ceiling_bytes: usize, extra_meta_bytes: usize) -> Self {
         Self {
             total_bytes: total_bytes as u64,
             ceiling_bytes: ceiling_bytes as u64,
@@ -65,14 +61,14 @@ impl RadixBudget {
 
 /// Raw residual byte volume and group-offset layout passed to Stage-2 emitters.
 #[derive(Clone, Copy)]
-pub(in crate::page) struct RawResidualSpec {
-    pub(in crate::page) total_bytes: u64,
-    pub(in crate::page) group_offsets: bool,
+pub(super) struct RawResidualSpec {
+    pub(super) total_bytes: u64,
+    pub(super) group_offsets: bool,
 }
 
 /// Pre-discovered high-entropy Radix candidate forwarded from Tier 1 into emission so hot radix
 /// pages emit in one pass without re-running sample discovery or bigram/8-gram entropy checks.
-pub(in crate::page) enum PrebuiltRadix {
+pub(super) enum PrebuiltRadix {
     Radix4(Radix4Candidate),
     Radix64(Radix64Candidate),
 }
@@ -209,7 +205,7 @@ fn emit_radix4_candidate_into<'a, R: RowSource<'a>>(
 /// Emit a pre-discovered high-entropy [`PrebuiltRadix`] directly into `builder` without
 /// re-running sample discovery or bigram entropy checks. Rolls back and returns `Ok(None)` if
 /// full-block PFOR exceptions exceed `budget.ceiling_bytes`.
-pub(in crate::page) fn try_emit_prebuilt_radix_into<'a, R: RowSource<'a>>(
+pub(super) fn try_emit_prebuilt_radix_into<'a, R: RowSource<'a>>(
     rows: &R,
     prebuilt: PrebuiltRadix,
     budget: RadixBudget,
@@ -229,20 +225,16 @@ pub(in crate::page) fn try_emit_prebuilt_radix_into<'a, R: RowSource<'a>>(
 }
 
 /// Summary returned after Stage 2 directly emits its residual sections into [`WireBlockBuilder`].
-pub(in crate::page) struct EmittedResidual {
-    pub(in crate::page) mode: ResidualMode,
-    pub(in crate::page) has_exceptions: bool,
+pub(super) struct EmittedResidual {
+    pub(super) mode: ResidualMode,
+    pub(super) has_exceptions: bool,
     /// Exact `all_ascii` over the residual rows (used by `Direct` to skip a standalone ASCII scan).
-    pub(in crate::page) all_ascii: bool,
+    pub(super) all_ascii: bool,
 }
 
 impl EmittedResidual {
     #[inline(always)]
-    pub(in crate::page) const fn new(
-        mode: ResidualMode,
-        has_exceptions: bool,
-        all_ascii: bool,
-    ) -> Self {
+    pub(super) const fn new(mode: ResidualMode, has_exceptions: bool, all_ascii: bool) -> Self {
         Self {
             mode,
             has_exceptions,
@@ -455,7 +447,7 @@ pub(super) fn count_radix64_wire<'a, R: RowSource<'a>>(
 
 /// A radix candidate deferred from [`emit_fast_residual_into`] to compete against `Symbol` by exact
 /// wire size in [`emit_symbol_or_radix_or_raw_into`].
-pub(in crate::page) enum DeferredRadix {
+pub(super) enum DeferredRadix {
     /// Low-entropy `SkeletonNibble16` or `Nibble16` that may lose to `Symbol`.
     Radix4 {
         candidate: Radix4Candidate,
@@ -469,7 +461,7 @@ pub(in crate::page) enum DeferredRadix {
 }
 
 /// [`emit_fast_residual_into`] result.
-pub(in crate::page) enum FastResidual {
+pub(super) enum FastResidual {
     /// Residuals already emitted directly into [`WireBlockBuilder`] without symbol training.
     Emitted(EmittedResidual),
     /// Residuals still to emit, with an optional deferred radix candidate to weigh against `Symbol`.
@@ -477,7 +469,7 @@ pub(in crate::page) enum FastResidual {
 }
 
 /// Emit or defer `Radix4` (`!is_radix64`) or `Radix64` (`is_radix64`) directly into `builder`.
-pub(in crate::page) fn emit_or_defer_radix_step<'a, R: RowSource<'a>>(
+pub(super) fn emit_or_defer_radix_step<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: &RadixSample<'_>,
     budget: RadixBudget,
@@ -519,7 +511,7 @@ pub(in crate::page) fn emit_or_defer_radix_step<'a, R: RowSource<'a>>(
 }
 
 /// Try `Radix4` first and fall through to `Radix64` when no `Radix4` candidate emits or defers.
-pub(in crate::page) fn emit_or_defer_radix_into<'a, R: RowSource<'a>>(
+pub(super) fn emit_or_defer_radix_into<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: &RadixSample<'_>,
     budget: RadixBudget,
@@ -535,7 +527,7 @@ pub(in crate::page) fn emit_or_defer_radix_into<'a, R: RowSource<'a>>(
 
 /// Emit `residuals` directly into `builder` right away when they are empty or high-entropy
 /// `SkeletonNibble16` / `Nibble16` / `Radix64`; otherwise defer to `Symbol` training.
-pub(in crate::page) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
+pub(super) fn emit_fast_residual_into<'a, R: RowSource<'a>>(
     residuals: &R,
     sample: Option<&RadixSample<'_>>,
     raw: RawResidualSpec,
@@ -665,7 +657,7 @@ const CACHED_SYMBOL_MIN_BYTES: usize = 8 * 1024;
 /// while still embedding `SLOT_SYMBOL_TABLE` into every page so every wire block stays 100%
 /// self-contained.
 #[derive(Debug)]
-pub(in crate::page) struct CachedSymbolTable {
+pub(super) struct CachedSymbolTable {
     encoder: PreparedSymbolEncoder,
     table_wire: Vec<u8>,
     /// Numerator / denominator of the total compressed residual ratio
@@ -720,7 +712,7 @@ impl CachedSymbolTable {
 /// Deferring [`CachedSymbolTable::from_trained`] until after `DeferredRadix`, `RowLz`, and
 /// `RadixMultiPrefix` finish competing guarantees rolled-back `Symbol` branches never pay the
 /// `PreparedSymbolEncoder` build cost or evict a valid cached table.
-pub(in crate::page) struct PendingSymbolCache {
+pub(super) struct PendingSymbolCache {
     symbol_table: Arc<SymbolTable>,
     sym_start: usize,
     sym_len: usize,
@@ -729,7 +721,7 @@ pub(in crate::page) struct PendingSymbolCache {
 }
 
 impl PendingSymbolCache {
-    pub(in crate::page) fn commit(self, slot: &mut Option<CachedSymbolTable>, wire_buf: &[u8]) {
+    pub(super) fn commit(self, slot: &mut Option<CachedSymbolTable>, wire_buf: &[u8]) {
         let table_wire = wire_buf[self.sym_start..self.sym_start + self.sym_len].to_vec();
         *slot = Some(CachedSymbolTable::from_trained(
             self.symbol_table,
@@ -741,12 +733,12 @@ impl PendingSymbolCache {
 }
 
 /// Mutable Stage 2 symbol-encoding context carrying trainer scratch and optional in-memory cache.
-pub(in crate::page) struct SymbolEmitCtx<'a> {
-    pub(in crate::page) config: &'a CodecConfig,
-    pub(in crate::page) scratch: &'a mut EncodeScratch,
-    pub(in crate::page) cache: Option<&'a mut Option<CachedSymbolTable>>,
-    pub(in crate::page) allow_long_prefixes: bool,
-    pub(in crate::page) skip_symbol: bool,
+pub(super) struct SymbolEmitCtx<'a> {
+    pub(super) config: &'a CodecConfig,
+    pub(super) scratch: &'a mut EncodeScratch,
+    pub(super) cache: Option<&'a mut Option<CachedSymbolTable>>,
+    pub(super) allow_long_prefixes: bool,
+    pub(super) skip_symbol: bool,
 }
 
 #[inline]
@@ -1101,7 +1093,7 @@ fn finish_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
 /// MDL residual emitter across optional `Symbol` (with optional in-memory table reuse), deferred
 /// `SkeletonNibble16`/`Nibble16`/`Radix64`, `RowLz`, and `Raw`, streaming directly into `builder`
 /// with LIFO checkpoint rollback on loss.
-pub(in crate::page) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
+pub(super) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     raw: RawResidualSpec,
     ctx: &mut SymbolEmitCtx<'_>,
@@ -1130,7 +1122,7 @@ pub(in crate::page) fn emit_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
 /// `SLOT_RESIDUALS` is omitted (`ResidualMode::Raw` with 0-byte payload). When `raw_group_offsets`
 /// is true (`const_prefix` combined with NULL or valid-empty rows), prefixes `[7] RESIDUALS` with
 /// `[group_offsets: [u32 LE; ceil(num_rows / 64)]]`.
-pub(in crate::page) fn emit_raw_into<'a, R: RowSource<'a>>(
+pub(super) fn emit_raw_into<'a, R: RowSource<'a>>(
     residuals: &R,
     total_residual_bytes: usize,
     raw_group_offsets: bool,
