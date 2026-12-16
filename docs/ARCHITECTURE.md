@@ -96,7 +96,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `block/page/encode.rs`: `FrseEncoder` (`encode`, `encode_into`, `estimate`), stateless `FrseCodec::encode` / `encode_with`, recursive `WholeDictionary` `dict_page` emitter, and direct-to-`WireBlockBuilder` framed emitters.
     - `block/page/validate.rs`: Panic-free `O(wire_bytes)` untrusted page validator (`FrsePage::open`), including recursive `DICT_PAGE` depth `<= 1` and `FLAG_SORTED_UNIQUE` verification.
     - `block/page/decode.rs`: `PageDecoder` (`all`, `all_into`, `row`, `row_into`, `range`, `append_range`, `indices`, `mask`, `mask_range`, validity slice/gather), including `Delta16` backward-skip `O(|row_r|)` RA and 4-quarter SIMD bulk decode.
-    - `block/page/filter.rs`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (including `WholeDictionary` bitset-pushdown and `const_prefix` short-circuits).
+    - `block/page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade/TLS/scope, `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `delta16.rs`, `radix.rs`, `rows.rs`).
     - `block/page/prune.rs`: `PagePruner` (`might_contain*`) and `FrsePage::compute_min_max`.
     - `block/page/rows.rs`: `PageRows` `O(1)` / early-exit single-row predicates (`is_valid`, `byte_len`, `byte_lengths`, `byte_lengths_range`, `eq`, `ne`).
   - `block/like.rs`: Shared SQL `LIKE` / `ILIKE` pattern parser and linear-time matcher.

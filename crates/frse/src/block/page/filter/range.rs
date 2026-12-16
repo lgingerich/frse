@@ -1,0 +1,468 @@
+use super::*;
+
+// ================================================================================================
+// Range comparisons (`lt`, `le`, `gt`, `ge`, `between`)
+// ================================================================================================
+
+/// Precomputed big-endian first-word bound for branch-light lexicographic row comparisons without
+/// calling `memcmp` on the >99% of rows that diverge within the first 8 bytes.
+#[derive(Clone, Copy)]
+pub(super) enum FastBound<'a> {
+    Unbounded,
+    Bounded {
+        bytes: &'a [u8],
+        head8: u64,
+        inclusive: bool,
+    },
+}
+
+impl<'a> FastBound<'a> {
+    #[inline]
+    fn from_bound(bound: Bound<&'a [u8]>) -> Self {
+        let (bytes, inclusive) = match bound {
+            Bound::Unbounded => return Self::Unbounded,
+            Bound::Included(b) => (b, true),
+            Bound::Excluded(b) => (b, false),
+        };
+        let head8 = if bytes.len() >= 8 {
+            u64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+        } else {
+            0
+        };
+        Self::Bounded {
+            bytes,
+            head8,
+            inclusive,
+        }
+    }
+
+    #[inline(always)]
+    fn matches_lower(&self, slice: &[u8]) -> bool {
+        let Self::Bounded {
+            bytes,
+            head8,
+            inclusive,
+        } = *self
+        else {
+            return true;
+        };
+        if slice.len() >= 8 && bytes.len() >= 8 {
+            let shead = u64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]);
+            if shead != head8 {
+                return shead > head8;
+            }
+            return if inclusive {
+                slice[8..] >= bytes[8..]
+            } else {
+                slice[8..] > bytes[8..]
+            };
+        }
+        if inclusive {
+            slice >= bytes
+        } else {
+            slice > bytes
+        }
+    }
+
+    #[inline(always)]
+    fn matches_upper(&self, slice: &[u8]) -> bool {
+        let Self::Bounded {
+            bytes,
+            head8,
+            inclusive,
+        } = *self
+        else {
+            return true;
+        };
+        if slice.len() >= 8 && bytes.len() >= 8 {
+            let shead = u64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]);
+            if shead != head8 {
+                return shead < head8;
+            }
+            return if inclusive {
+                slice[8..] <= bytes[8..]
+            } else {
+                slice[8..] < bytes[8..]
+            };
+        }
+        if inclusive {
+            slice <= bytes
+        } else {
+            slice < bytes
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn matches_bounds(slice: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    let lo_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(b) => slice >= b,
+        Bound::Excluded(b) => slice > b,
+    };
+    lo_ok
+        && match upper {
+            Bound::Unbounded => true,
+            Bound::Included(b) => slice <= b,
+            Bound::Excluded(b) => slice < b,
+        }
+}
+
+pub(super) fn filter_between(
+    page: FrsePage<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    scope: FilterScope<'_>,
+    out: &mut Vec<u64>,
+) -> Result<(), FrseError> {
+    if !prepare_output(page, scope, out) || is_empty_range(lower, upper) {
+        return Ok(());
+    }
+    match page.kind() {
+        PageKind::WholeDict(wd) => {
+            let dict_page = wd.dict_page();
+            let start = match lower {
+                Bound::Unbounded => 0,
+                Bound::Included(lo) => sorted_partition_point_lt(dict_page, lo)?,
+                Bound::Excluded(lo) => sorted_partition_point_le(dict_page, lo)?,
+            };
+            let end = match upper {
+                Bound::Unbounded => wd.dict_count(),
+                Bound::Included(hi) => sorted_partition_point_le(dict_page, hi)?,
+                Bound::Excluded(hi) => sorted_partition_point_lt(dict_page, hi)?,
+            };
+            if start >= end {
+                return Ok(());
+            }
+            project_whole_dict(wd, scope, |ids, active| {
+                ids.filter_id_range(start..end, active, out);
+            })
+        }
+        PageKind::Framed(fp) => {
+            filter_between_framed(FramedScan::new(fp, scope), lower, upper, out)
+        }
+    }
+}
+
+#[inline]
+pub(super) fn symbol_matches_lower(
+    table: &SymbolTable,
+    stream: &[u8],
+    toks: Range<usize>,
+    lower: Bound<&[u8]>,
+) -> bool {
+    match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => symbol_early_exit_compare(table, stream, toks, lo) != Ordering::Less,
+        Bound::Excluded(lo) => {
+            symbol_early_exit_compare(table, stream, toks, lo) == Ordering::Greater
+        }
+    }
+}
+
+#[inline]
+pub(super) fn symbol_matches_upper(
+    table: &SymbolTable,
+    stream: &[u8],
+    toks: Range<usize>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    match upper {
+        Bound::Unbounded => true,
+        Bound::Included(hi) => {
+            symbol_early_exit_compare(table, stream, toks, hi) != Ordering::Greater
+        }
+        Bound::Excluded(hi) => symbol_early_exit_compare(table, stream, toks, hi) == Ordering::Less,
+    }
+}
+
+#[inline(always)]
+pub(super) fn eval_between_symbol_lane(
+    (table, stream, verdicts): (&SymbolTable, &[u8], Option<&[BetweenVerdict]>),
+    (lower, upper): (Bound<&[u8]>, Bound<&[u8]>),
+    (cp_len_u32, empty_matches, exact_cp_matches): (u32, bool, bool),
+    rlen: u32,
+    toks: Range<usize>,
+) -> bool {
+    if rlen == 0 {
+        return empty_matches;
+    }
+    if cp_len_u32 > 0 && rlen == cp_len_u32 {
+        return exact_cp_matches;
+    }
+    let Some(vbuf) = verdicts else {
+        return symbol_matches_bounds(table, stream, toks, lower, upper);
+    };
+    match vbuf[table.token_at(stream, toks.start)] {
+        BetweenVerdict::Reject => false,
+        BetweenVerdict::Accept => true,
+        BetweenVerdict::CheckLower => symbol_matches_lower(table, stream, toks, lower),
+        BetweenVerdict::CheckUpper => symbol_matches_upper(table, stream, toks, upper),
+        BetweenVerdict::CheckBoth => symbol_matches_bounds(table, stream, toks, lower, upper),
+    }
+}
+
+pub(super) fn filter_between_two_sided_direct_symbol(
+    scan: FramedScan<'_>,
+    (lo_bytes, lo_incl): (&[u8], bool),
+    (hi_bytes, hi_incl): (&[u8], bool),
+    (empty_matches, exact_cp_matches): (bool, bool),
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let ResidualLayout::Symbol {
+        symbol_table,
+        payload,
+    } = scan.fp.layout.residuals
+    else {
+        unreachable!("filter_between_two_sided_direct_symbol requires ResidualLayout::Symbol");
+    };
+    let lower = if lo_incl {
+        Bound::Included(lo_bytes)
+    } else {
+        Bound::Excluded(lo_bytes)
+    };
+    let upper = if hi_incl {
+        Bound::Included(hi_bytes)
+    } else {
+        Bound::Excluded(hi_bytes)
+    };
+    let lens = scan.fp.row_lens()?;
+    let sym_view = scan.fp.symbol_view(payload)?;
+    let max_active = scan.max_active_rows();
+    let meta = (scan.fp.cp_len(), empty_matches, exact_cp_matches);
+    scan.fp.with_symbol_table(symbol_table, |table| {
+        let use_verdicts = max_active.saturating_mul(2) >= usize::from(table.symbol_count());
+        with_query_scratch(
+            |s| &s.between_verdicts,
+            |vbuf| {
+                let verdicts = use_verdicts.then(|| {
+                    table.build_between_verdicts((lo_bytes, lo_incl), (hi_bytes, hi_incl), vbuf)
+                });
+                if !empty_matches
+                    && !exact_cp_matches
+                    && verdicts.is_some_and(|v| v.iter().all(|&b| b == BetweenVerdict::Reject))
+                {
+                    return;
+                }
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+                for (g, out_word) in scan.groups(out) {
+                    let mut active = scan.active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let _ = lens.unpack_group(g, &mut rlen_buf);
+                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                    let mut bits = 0u64;
+                    while active != 0 {
+                        let lane = active.trailing_zeros() as usize;
+                        active &= active - 1;
+                        let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                        if eval_between_symbol_lane(
+                            (table, sym_view.stream, verdicts),
+                            (lower, upper),
+                            meta,
+                            rlen_buf[lane],
+                            toks,
+                        ) {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word = bits;
+                }
+            },
+        );
+    });
+    Ok(())
+}
+
+pub(super) fn filter_between_direct_symbol(
+    scan: FramedScan<'_>,
+    (body_lower, body_upper): (Bound<&[u8]>, Bound<&[u8]>),
+    (empty_matches, exact_cp_matches): (bool, bool),
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let two_sided = match (body_lower, body_upper) {
+        (Bound::Included(lo), Bound::Included(hi)) => Some(((lo, true), (hi, true))),
+        (Bound::Included(lo), Bound::Excluded(hi)) => Some(((lo, true), (hi, false))),
+        (Bound::Excluded(lo), Bound::Included(hi)) => Some(((lo, false), (hi, true))),
+        (Bound::Excluded(lo), Bound::Excluded(hi)) => Some(((lo, false), (hi, false))),
+        _ => None,
+    };
+    if let Some((lo_spec, hi_spec)) = two_sided {
+        return filter_between_two_sided_direct_symbol(
+            scan,
+            lo_spec,
+            hi_spec,
+            (empty_matches, exact_cp_matches),
+            out,
+        );
+    }
+    let cp_len_u32 = scan.fp.cp_len();
+    scan_direct_symbol_verdicts(
+        scan,
+        out,
+        (
+            TokenProbe::First,
+            !empty_matches && !exact_cp_matches,
+            LenRange::ANY,
+        ),
+        |t, v| {
+            let _ = build_single_bound_verdicts(t, body_lower, body_upper, v);
+        },
+        |_, _, rlen, _| {
+            if rlen == 0 {
+                Some(empty_matches)
+            } else if cp_len_u32 > 0 && rlen == cp_len_u32 {
+                Some(exact_cp_matches)
+            } else {
+                None
+            }
+        },
+        |t, s, _, toks| symbol_matches_bounds(t, s, toks, body_lower, body_upper),
+    )
+}
+
+pub(super) fn filter_between_framed(
+    scan: FramedScan<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    if scan.fp.layout.radix_multi_prefix().is_some()
+        && matches!(scan.fp.layout.residuals, ResidualLayout::Radix { .. })
+    {
+        return filter_between_radix_multi_prefix(scan, lower, upper, out);
+    }
+    let cp = scan.fp.const_prefix();
+    let empty_matches = matches_bounds(b"", lower, upper);
+    let (body_lower, body_upper) = if cp.is_empty() {
+        (lower, upper)
+    } else {
+        let allows_empty = scan.fp.layout.header.const_prefix_allows_empty();
+        let Some(bounds) = strip_prefix_from_bounds(cp, lower, upper) else {
+            if empty_matches && allows_empty {
+                return filter_framed_by_row_len(scan, out, |rlen| rlen == 0);
+            }
+            return Ok(());
+        };
+        if matches!(bounds, (Bound::Unbounded, Bound::Unbounded)) {
+            if empty_matches || !allows_empty {
+                scan.fill_all_active(out);
+                return Ok(());
+            }
+            return filter_framed_nonempty_active(scan, out);
+        }
+        bounds
+    };
+
+    let exact_cp_matches = !cp.is_empty() && matches_bounds(cp, lower, upper);
+    if let Some(plens) = scan.fp.delta16_prefix_lens()? {
+        if delta16_supports_lcp_scan(scan.fp.layout.residuals) {
+            return filter_between_delta16(
+                scan,
+                plens,
+                (body_lower, body_upper),
+                (empty_matches, exact_cp_matches),
+                out,
+            );
+        }
+    } else {
+        match scan.fp.layout.residuals {
+            ResidualLayout::Symbol { .. } => {
+                return filter_between_direct_symbol(
+                    scan,
+                    (body_lower, body_upper),
+                    (empty_matches, exact_cp_matches),
+                    out,
+                );
+            }
+            ResidualLayout::Radix { .. } => {
+                return filter_between_direct_radix(
+                    scan,
+                    (body_lower, body_upper),
+                    (empty_matches, exact_cp_matches),
+                    out,
+                );
+            }
+            ResidualLayout::RowLz { payload } => {
+                return filter_between_direct_row_lz(
+                    scan,
+                    payload,
+                    (body_lower, body_upper),
+                    (empty_matches, exact_cp_matches),
+                    out,
+                );
+            }
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } => {}
+        }
+    }
+    filter_between_rows(scan, lower, upper, out)
+}
+
+pub(super) fn filter_between_rows(
+    scan: FramedScan<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let (fast_lo, fast_hi) = (FastBound::from_bound(lower), FastBound::from_bound(upper));
+    filter_framed_rows(scan, out, LenRange::ANY, |row| {
+        fast_lo.matches_lower(row) && fast_hi.matches_upper(row)
+    })
+}
+
+#[inline]
+pub(super) fn symbol_matches_bounds(
+    table: &SymbolTable,
+    stream: &[u8],
+    toks: Range<usize>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let lo_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => {
+            symbol_early_exit_compare(table, stream, toks.clone(), lo) != Ordering::Less
+        }
+        Bound::Excluded(lo) => {
+            symbol_early_exit_compare(table, stream, toks.clone(), lo) == Ordering::Greater
+        }
+    };
+    lo_ok
+        && match upper {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => {
+                symbol_early_exit_compare(table, stream, toks, hi) != Ordering::Greater
+            }
+            Bound::Excluded(hi) => {
+                symbol_early_exit_compare(table, stream, toks, hi) == Ordering::Less
+            }
+        }
+}
+
+pub(super) fn build_single_bound_verdicts<'v>(
+    table: &SymbolTable,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    vbuf: &'v mut Vec<Verdict>,
+) -> &'v [Verdict] {
+    match (lower, upper) {
+        (Bound::Unbounded, Bound::Unbounded) => {
+            vbuf.clear();
+            vbuf.resize(table.table_capacity(), Verdict::Accept);
+            vbuf
+        }
+        (Bound::Unbounded, Bound::Excluded(hi)) => table.build_lt_verdicts(hi, vbuf),
+        (Bound::Unbounded, Bound::Included(hi)) => table.build_le_verdicts(hi, vbuf),
+        (Bound::Excluded(lo), Bound::Unbounded) => table.build_gt_verdicts(lo, vbuf),
+        (Bound::Included(lo), Bound::Unbounded) => table.build_ge_verdicts(lo, vbuf),
+        _ => unreachable!("two-sided bounds use build_between_verdicts"),
+    }
+}
