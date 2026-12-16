@@ -1295,6 +1295,43 @@ pub(crate) fn symbol_early_exit_compare(
     symbol_early_exit_compare_lcp(symbol_table, payload, tokens, bound).0
 }
 
+/// Early-exit longest common prefix length (exact or ASCII-CI) between a compressed `Symbol`
+/// token range `tokens` and `target`.
+#[inline]
+pub(crate) fn symbol_early_exit_lcp<const IGNORE_ASCII_CASE: bool>(
+    symbol_table: &SymbolTable,
+    payload: &[u8],
+    tokens: Range<usize>,
+    target: &[u8],
+) -> usize {
+    let mut matched = 0usize;
+    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
+        let check = phrase.len().min(target.len() - matched);
+        let p_slice = &phrase[..check];
+        let t_slice = &target[matched..matched + check];
+        if !slices_eq::<IGNORE_ASCII_CASE>(p_slice, t_slice) {
+            let lcp = if IGNORE_ASCII_CASE {
+                p_slice
+                    .iter()
+                    .zip(t_slice.iter())
+                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                    .count()
+            } else {
+                crate::util::bytes::lcp_len(p_slice, t_slice)
+            };
+            return ControlFlow::Break(matched + lcp);
+        }
+        matched += check;
+        if matched == target.len() {
+            return ControlFlow::Break(matched);
+        }
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(res) => res,
+        ControlFlow::Continue(()) => matched,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

@@ -1968,9 +1968,56 @@ pub(super) fn radix_clean_row_ends_with_case<const IGNORE_ASCII_CASE: bool>(
 }
 
 #[inline]
-fn slice_cmp_lcp(left: &[u8], right: &[u8]) -> (Ordering, usize) {
+pub(super) fn slice_cmp_lcp(left: &[u8], right: &[u8]) -> (Ordering, usize) {
     let lcp = lcp_len(left, right);
     (left[lcp..].cmp(&right[lcp..]), lcp)
+}
+
+#[inline]
+pub(super) fn radix_row_lcp_case<const IGNORE_ASCII_CASE: bool>(
+    ctx: RadixGroupCtx<'_>,
+    row_id: usize,
+    res_len: usize,
+    (pstart, pend): (u32, u32),
+    target: &[u8],
+) -> usize {
+    let check = res_len.min(target.len());
+    if check == 0 {
+        return 0;
+    }
+    if pstart == pend {
+        let raw = ctx
+            .exceptions
+            .and_then(|e| e.get(narrow(row_id)))
+            .expect("validated non-empty radix exception row");
+        return if IGNORE_ASCII_CASE {
+            raw[..check]
+                .iter()
+                .zip(target[..check].iter())
+                .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                .count()
+        } else {
+            lcp_len(&raw[..check], &target[..check])
+        };
+    }
+    let packed = &ctx.radix_view.payload[pstart as usize..pend as usize];
+    match ctx.meta {
+        ParsedRadixMeta::Nibble16 { alphabet } => (0..check)
+            .take_while(|&i| {
+                byte_eq_case::<IGNORE_ASCII_CASE>(alphabet.byte_at(packed, i), target[i])
+            })
+            .count(),
+        ParsedRadixMeta::Radix64 { alphabet } => (0..check)
+            .take_while(|&i| {
+                byte_eq_case::<IGNORE_ASCII_CASE>(alphabet.byte_at(packed, i), target[i])
+            })
+            .count(),
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => (0..check)
+            .take_while(|&i| {
+                byte_eq_case::<IGNORE_ASCII_CASE>(skeleton.byte_at(packed, alphabet, i), target[i])
+            })
+            .count(),
+    }
 }
 
 #[inline]

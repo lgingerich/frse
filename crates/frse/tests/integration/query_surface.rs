@@ -1624,3 +1624,154 @@ fn direct_radix_compressed_filters_match_reference_across_codecs_and_exceptions(
         }
     }
 }
+
+#[test]
+fn delta16_lcp_propagating_and_suffix_filters_match_reference() {
+    let codec = FrseCodec::default();
+    // Sorted URLs with shared const_prefix, multi-row prefix chains, exact-cp rows, empty rows,
+    // and NULLs to exercise Delta16+Symbol LCP propagation, backward-walk ends_with, and >16B NFA.
+    let mut rows: Vec<Option<Vec<u8>>> = Vec::new();
+    let hosts = [
+        "https://alpha.example.com/v1/items/",
+        "https://bravo.example.com/v2/orders/",
+        "https://charlie.example.com/v3/users/",
+    ];
+    for (hi, host) in hosts.iter().enumerate() {
+        for sub in 0..24usize {
+            let tag = (hi * 1000 + sub).wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF;
+            for k in 0..16usize {
+                let s = format!(
+                    "{host}tenant_{tag:08x}/bucket_{sub:02}/entry_{hi}_{sub:02}_{k:03}.json"
+                );
+                rows.push(Some(s.into_bytes()));
+            }
+        }
+    }
+    // Inject special boundary rows inside quarters (empty, exact const_prefix, NULL, duplicates).
+    rows.insert(0, None);
+    rows.insert(3, Some(Vec::new()));
+    rows.insert(7, Some(b"https://".to_vec()));
+    rows.insert(19, Some(rows[18].clone().unwrap()));
+    rows.insert(
+        20,
+        Some(b"https://alpha.example.com/v1/items/tenant_00000000".to_vec()),
+    );
+    rows.insert(
+        21,
+        Some(b"https://alpha.example.com/v1/items/tenant_00000000/".to_vec()),
+    );
+
+    let buf = encode_nullable_rows(&codec, &rows);
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
+    assert_eq!(page.residual_mode(), ResidualMode::Symbol);
+
+    let mut bm = Vec::new();
+    let target = rows[25].as_deref().unwrap();
+    let target_upper: Vec<u8> = target.iter().map(u8::to_ascii_uppercase).collect();
+
+    // eq & starts_with (exact & CI, including exact-cp and prefix-tie targets).
+    for (ci, needle) in [
+        (false, target),
+        (true, target_upper.as_slice()),
+        (false, b"https://".as_slice()),
+        (
+            false,
+            b"https://alpha.example.com/v1/items/tenant_00000000".as_slice(),
+        ),
+    ] {
+        filter_with_ci(page, ci).eq(needle, &mut bm).unwrap();
+        assert_opt_bitmap("delta16", "eq", &rows, &bm, |r| {
+            if ci {
+                r.eq_ignore_ascii_case(needle)
+            } else {
+                r == needle
+            }
+        });
+        filter_with_ci(page, ci)
+            .starts_with(needle, &mut bm)
+            .unwrap();
+        assert_opt_bitmap("delta16", "starts_with", &rows, &bm, |r| {
+            r.len() >= needle.len()
+                && if ci {
+                    r[..needle.len()].eq_ignore_ascii_case(needle)
+                } else {
+                    &r[..needle.len()] == needle
+                }
+        });
+    }
+
+    // between / lt / le / gt / ge across exact ties, strict bounds, and empty bounds.
+    let lo = b"https://alpha.example.com/v1/items/tenant_00000000".as_slice();
+    let hi = rows[420].as_deref().unwrap();
+    let bound_cases = [
+        (Bound::Included(lo), Bound::Included(hi)),
+        (Bound::Excluded(lo), Bound::Excluded(hi)),
+        (Bound::Unbounded, Bound::Included(lo)),
+        (Bound::Excluded(lo), Bound::Unbounded),
+        (
+            Bound::Included(b"https://".as_slice()),
+            Bound::Excluded(b"https://alpha.example.com/v1/items/tenant_00000000/".as_slice()),
+        ),
+    ];
+    for (b_lo, b_hi) in bound_cases {
+        page.filter().between(b_lo, b_hi, &mut bm).unwrap();
+        assert_opt_bitmap("delta16", "between", &rows, &bm, |r| {
+            let lok = match b_lo {
+                Bound::Unbounded => true,
+                Bound::Included(b) => r >= b,
+                Bound::Excluded(b) => r > b,
+            };
+            let hok = match b_hi {
+                Bound::Unbounded => true,
+                Bound::Included(b) => r <= b,
+                Bound::Excluded(b) => r < b,
+            };
+            lok && hok
+        });
+    }
+
+    // ends_with: short suffix inside S_lane, long suffix spanning backward across Delta16 chain,
+    // and full-row suffix spanning into const_prefix.
+    let suffixes: [&[u8]; 5] = [
+        b".json",
+        b"_005.JSON",
+        b"bucket_01/entry_0_01_005.json",
+        b"https://alpha.example.com/v1/items/tenant_00000000",
+        b"://",
+    ];
+    for suf in suffixes {
+        for ci in [false, true] {
+            filter_with_ci(page, ci).ends_with(suf, &mut bm).unwrap();
+            assert_opt_bitmap("delta16", "ends_with", &rows, &bm, |r| {
+                r.len() >= suf.len()
+                    && if ci {
+                        r[r.len() - suf.len()..].eq_ignore_ascii_case(suf)
+                    } else {
+                        &r[r.len() - suf.len()..] == suf
+                    }
+            });
+        }
+    }
+
+    // contains >16B (exact & CI, including needles whose first 16B appear in const_prefix or shared prefix).
+    let long_needles: [&[u8]; 4] = [
+        &target[8..36],
+        &target_upper[8..36],
+        &hi[..32],
+        b"bucket_07/entry_2_07_015.json",
+    ];
+    for needle in long_needles {
+        for ci in [false, true] {
+            filter_with_ci(page, ci).contains(needle, &mut bm).unwrap();
+            assert_opt_bitmap("delta16", "contains_long", &rows, &bm, |r| {
+                if ci {
+                    r.windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle))
+                } else {
+                    r.windows(needle.len()).any(|w| w == needle)
+                }
+            });
+        }
+    }
+}
