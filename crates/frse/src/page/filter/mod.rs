@@ -11,44 +11,17 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::ops::{Bound, ControlFlow, Range};
+use std::ops::{Bound, Range};
 
-use fearless_simd::{Level, dispatch};
-
-use super::prune::{is_empty_range, strip_prefix_from_bounds};
-use super::{
-    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta,
-    RADIX_MULTI_PREFIX_MAX, RadixGroupBuf, RadixGroupCtx, RadixMultiPrefixView, SymbolPayloadView,
-    WholeDictPage, bitmap_words, compute_radix_group_spans, decode_radix_row_prefix,
-    delta16_backward_walk, fill_cp_res_lens, fill_rmp_res_lens, radix_clean_row_cmp_lcp,
-    radix_clean_row_ends_with_case, radix_clean_row_starts_with_case, radix_row_cmp_lcp,
-    radix_row_lcp_case, radix_row_starts_with_case, slice_cmp_lcp, sorted_binary_search,
-    sorted_partition_point_le, sorted_partition_point_lt,
-};
+use super::{FramedPage, FrsePage, PageValidity, WholeDictPage, bitmap_words};
 use crate::codecs::mini_block::MiniBlockIdsView;
-use crate::codecs::radix::{
-    NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet, Radix64SimdRegisters, RadixExceptions,
-    RadixFirstProbe, RadixLastProbe, SkeletonContainsPlan, decode_nibble16_simd,
-    decode_radix64_scalar, decode_radix64_simd, eval_prefix_between, eval_prefix_eq_ci,
-    eval_prefix_starts_with, eval_suffix_ends_with, nibble16_compressed_contains_simd,
-};
-use crate::codecs::row_lz::{decode_row_lz, decode_row_lz_prefix};
-use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
-use crate::codecs::symbol::{
-    BetweenVerdict, NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, Verdict,
-    symbol_early_exit_compare, symbol_early_exit_compare_lcp, symbol_early_exit_ends_with,
-    symbol_early_exit_eq, symbol_early_exit_lcp, symbol_early_exit_starts_with,
-};
+use crate::codecs::symbol::{BetweenVerdict, SymbolTable, Verdict};
 use crate::errors::FrseError;
-use crate::page::DELTA16_GROUP_SIZE;
 use crate::page::layout::ResidualLayout;
 use crate::util::bitmap::{
-    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit, word_tail_mask,
+    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, word_tail_mask,
 };
-use crate::util::bytes::{
-    NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixNeedleIndex, PreparedSubstring,
-    lcp_len_case, next_prefix_upper_bound, pack_head16,
-};
+use crate::util::bytes::PreparedSubstring;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -62,17 +35,7 @@ mod prefix_suffix;
 mod radix;
 mod range;
 
-use contains::*;
-use delta16::*;
-use eq_in::*;
-use fallback::*;
-use like::*;
-use pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
-use prefix_suffix::*;
-use radix::*;
-use range::*;
-
-const LIKE_PREFILTER_STAGES_MAX: usize = 4;
+use fallback::LenRange;
 
 /// Per-thread reusable scratch buffers for [`PageFilter`] calls.
 ///
@@ -175,7 +138,7 @@ impl<'a> PageFilter<'a> {
     fn run_filter(
         &self,
         output_bitmap: &mut Vec<u64>,
-        run: impl FnOnce(FilterScope<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
+        run: impl FnOnce(PageScan<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
     ) -> Result<(), FrseError> {
         let row_count = self.page.row_count();
         let (start, end) = match self.row_range {
@@ -196,12 +159,16 @@ impl<'a> PageFilter<'a> {
             output_bitmap.clear();
             return Ok(());
         }
-        let scope = FilterScope {
-            selection_mask: self.selection_mask,
-            start,
-            end,
+        let scan = PageScan {
+            page: self.page,
+            scope: FilterScope {
+                selection_mask: self.selection_mask,
+                start,
+                end,
+            },
+            ignore_ascii_case: self.ignore_ascii_case,
         };
-        run(scope, output_bitmap)?;
+        run(scan, output_bitmap)?;
         let bit_shift = (start as usize) & BITMAP_WORD_MASK;
         if bit_shift != 0 {
             shift_window_bitmap_in_place(output_bitmap, bit_shift, range_len);
@@ -214,9 +181,7 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn eq(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_eq(self.page, needle, self.ignore_ascii_case, scope, out)
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.eq(needle, out))
     }
 
     /// Vectorized `!= needle` filter (honors [`Self::ignore_ascii_case`]).
@@ -224,9 +189,9 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn ne(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_eq(self.page, needle, self.ignore_ascii_case, scope, out)?;
-            invert_within_active(self.page, scope, out);
+        self.run_filter(output_bitmap, |scan, out| {
+            scan.eq(needle, out)?;
+            scan.invert_within_active(out);
             Ok(())
         })
     }
@@ -273,9 +238,7 @@ impl<'a> PageFilter<'a> {
         upper: Bound<&[u8]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_between(self.page, lower, upper, scope, out)
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.between(lower, upper, out))
     }
 
     /// Vectorized `IN (needles...)` filter (honors [`Self::ignore_ascii_case`]).
@@ -287,9 +250,7 @@ impl<'a> PageFilter<'a> {
         needles: &[&[u8]],
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_in_values(self.page, needles, self.ignore_ascii_case, scope, out)
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.in_values(needles, out))
     }
 
     /// Vectorized `LIKE 'prefix%'` prefix filter (honors [`Self::ignore_ascii_case`]).
@@ -301,9 +262,7 @@ impl<'a> PageFilter<'a> {
         prefix: &[u8],
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_starts_with(self.page, prefix, self.ignore_ascii_case, scope, out)
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.starts_with(prefix, out))
     }
 
     /// Vectorized `LIKE '%suffix'` suffix filter (honors [`Self::ignore_ascii_case`]).
@@ -311,9 +270,7 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn ends_with(&self, suffix: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_ends_with(self.page, suffix, self.ignore_ascii_case, scope, out)
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.ends_with(suffix, out))
     }
 
     /// Vectorized `LIKE '%needle%'` substring filter (honors [`Self::ignore_ascii_case`]).
@@ -325,9 +282,7 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn contains(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_contains(self.page, needle, self.ignore_ascii_case, scope, out)
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.contains(needle, out))
     }
 
     /// Vectorized SQL `LIKE` filter (honors [`Self::ignore_ascii_case`]).
@@ -335,13 +290,7 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn like(&self, pattern: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            if self.ignore_ascii_case {
-                filter_like::<true>(self.page, pattern, scope, out)
-            } else {
-                filter_like::<false>(self.page, pattern, scope, out)
-            }
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.like(pattern, out))
     }
 
     /// Vectorized `IS NULL` filter.
@@ -349,13 +298,13 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn is_null(&self, output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            let row_count = self.page.row_count() as usize;
+        self.run_filter(output_bitmap, |scan, out| {
+            let row_count = scan.page.row_count() as usize;
             out.clear();
-            out.resize(scope.out_words(), 0);
-            let validity = self.page.page_validity();
-            for (word_idx, dst) in scope.group_range().zip(out.iter_mut()) {
-                let sel = scope.selected_word(word_idx);
+            out.resize(scan.scope.out_words(), 0);
+            let validity = scan.page.page_validity();
+            for (word_idx, dst) in scan.scope.group_range().zip(out.iter_mut()) {
+                let sel = scan.scope.selected_word(word_idx);
                 *dst = sel & !validity.word(word_idx, row_count);
             }
             Ok(())
@@ -367,9 +316,7 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn is_not_null(&self, output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scope, out| {
-            filter_all_active_valid(self.page, scope, out)
-        })
+        self.run_filter(output_bitmap, |scan, out| scan.all_active_valid(out))
     }
 }
 
@@ -456,6 +403,99 @@ impl<'a> FilterScope<'a> {
     }
 }
 
+/// Validated page-level filter context bundling [`FrsePage`], [`FilterScope`], and case mode.
+#[derive(Clone, Copy)]
+struct PageScan<'a> {
+    page: FrsePage<'a>,
+    scope: FilterScope<'a>,
+    ignore_ascii_case: bool,
+}
+
+impl<'a> PageScan<'a> {
+    #[inline]
+    fn prepare_output(self, out: &mut Vec<u64>) -> bool {
+        out.clear();
+        out.resize(self.scope.out_words(), 0);
+        self.scope.start < self.scope.end && !self.page.all_null()
+    }
+
+    fn all_active_valid(self, out: &mut Vec<u64>) -> Result<(), FrseError> {
+        if !self.prepare_output(out) {
+            return Ok(());
+        }
+        let row_count = self.page.row_count() as usize;
+        let validity = self.page.page_validity();
+        for (word_idx, dst) in self.scope.group_range().zip(out.iter_mut()) {
+            *dst = self.scope.active_word(word_idx, validity, row_count);
+        }
+        Ok(())
+    }
+
+    fn invert_within_active(self, out: &mut [u64]) {
+        let row_count = self.page.row_count() as usize;
+        let validity = self.page.page_validity();
+        for (word_idx, dst) in self.scope.group_range().zip(out.iter_mut()) {
+            *dst = self.scope.active_word(word_idx, validity, row_count) & !*dst;
+        }
+    }
+
+    #[inline(always)]
+    const fn with_aligned_mask<'b>(self, mask: &'b [u64]) -> PageScan<'b>
+    where
+        'a: 'b,
+    {
+        PageScan {
+            page: self.page,
+            scope: self.scope.with_aligned_mask(mask),
+            ignore_ascii_case: self.ignore_ascii_case,
+        }
+    }
+
+    #[inline(always)]
+    const fn framed(self, fp: FramedPage<'a>) -> FramedScan<'a> {
+        FramedScan::new(fp, self.scope)
+    }
+
+    /// Open `MiniBlockIdsView` + `ActiveRows` for a `WholeDictionary` page and project matching IDs.
+    fn project_whole_dict(
+        self,
+        wd: WholeDictPage<'_>,
+        project: impl FnOnce(MiniBlockIdsView<'_>, ActiveRows<'_>),
+    ) -> Result<(), FrseError> {
+        let ids = wd.ids_view()?;
+        let active = ActiveRows::new(
+            self.scope.selection_mask,
+            wd.page.validity_bitmap(),
+            wd.page.row_count(),
+            self.scope.start..self.scope.end,
+        )?;
+        project(ids, active);
+        Ok(())
+    }
+
+    /// Evaluate a filter on `WholeDictionary`'s embedded `Framed` `DICT_PAGE` to produce matching
+    /// dictionary IDs, then project those hits through `MiniBlockIdsView`.
+    fn filter_whole_dict_delegated(
+        self,
+        wd: WholeDictPage<'_>,
+        out: &mut [u64],
+        eval_dict: impl FnOnce(PageFilter<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
+    ) -> Result<(), FrseError> {
+        with_query_scratch(
+            |s| &s.dict_hits,
+            |hit_bits| {
+                eval_dict(wd.dict_page().filter(), hit_bits)?;
+                if hit_bits.iter().all(|&w| w == 0) {
+                    return Ok(());
+                }
+                self.project_whole_dict(wd, |ids, active| {
+                    ids.filter_hit_set(hit_bits, active, out);
+                })
+            },
+        )
+    }
+}
+
 /// Borrowed `Copy` context bundling a `FramedPage` with its validated [`FilterScope`].
 #[derive(Clone, Copy)]
 struct FramedScan<'a> {
@@ -506,106 +546,152 @@ impl<'a> FramedScan<'a> {
             *out_word = self.active_word(g);
         }
     }
-}
 
-fn filter_all_active_valid(
-    page: FrsePage<'_>,
-    scope: FilterScope<'_>,
-    out: &mut Vec<u64>,
-) -> Result<(), FrseError> {
-    if !prepare_output(page, scope, out) {
-        return Ok(());
-    }
-    let row_count = page.row_count() as usize;
-    let validity = page.page_validity();
-    for (word_idx, dst) in scope.group_range().zip(out.iter_mut()) {
-        *dst = scope.active_word(word_idx, validity, row_count);
-    }
-    Ok(())
-}
-
-fn invert_within_active(page: FrsePage<'_>, scope: FilterScope<'_>, out: &mut [u64]) {
-    let row_count = page.row_count() as usize;
-    let validity = page.page_validity();
-    for (word_idx, dst) in scope.group_range().zip(out.iter_mut()) {
-        *dst = scope.active_word(word_idx, validity, row_count) & !*dst;
-    }
-}
-
-#[inline]
-fn prepare_output(page: FrsePage<'_>, scope: FilterScope<'_>, out: &mut Vec<u64>) -> bool {
-    out.clear();
-    out.resize(scope.out_words(), 0);
-    scope.start < scope.end && !page.all_null()
-}
-
-/// Open `MiniBlockIdsView` + `ActiveRows` for a `WholeDictionary` page and project matching IDs.
-fn project_whole_dict(
-    wd: WholeDictPage<'_>,
-    scope: FilterScope<'_>,
-    project: impl FnOnce(MiniBlockIdsView<'_>, ActiveRows<'_>),
-) -> Result<(), FrseError> {
-    let ids = wd.ids_view()?;
-    let active = ActiveRows::new(
-        scope.selection_mask,
-        wd.page.validity_bitmap(),
-        wd.page.row_count(),
-        scope.start..scope.end,
-    )?;
-    project(ids, active);
-    Ok(())
-}
-
-/// Evaluate a filter on `WholeDictionary`'s embedded `Framed` `DICT_PAGE` to produce matching
-/// dictionary IDs, then project those hits through `MiniBlockIdsView`.
-fn filter_whole_dict_delegated(
-    wd: WholeDictPage<'_>,
-    scope: FilterScope<'_>,
-    out: &mut [u64],
-    eval_dict: impl FnOnce(PageFilter<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
-) -> Result<(), FrseError> {
-    with_query_scratch(
-        |s| &s.dict_hits,
-        |hit_bits| {
-            eval_dict(wd.dict_page().filter(), hit_bits)?;
-            if hit_bits.iter().all(|&w| w == 0) {
-                return Ok(());
+    #[inline]
+    fn any_active_row_matches_len(
+        self,
+        lens: IndexedPackedU32<'_>,
+        mut pred: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        for g in self.scope.group_range() {
+            let mut active = self.active_word(g);
+            if active == 0 {
+                continue;
             }
-            project_whole_dict(wd, scope, |ids, active| {
-                ids.filter_hit_set(hit_bits, active, out);
-            })
-        },
-    )
+            let _ = lens.unpack_group(g, &mut rlen_buf);
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                if pred(rlen_buf[lane]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn filter_by_row_len(
+        self,
+        out: &mut [u64],
+        mut pred: impl FnMut(u32) -> bool,
+    ) -> Result<(), FrseError> {
+        let lens = self.fp.row_lens()?;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let glen = lens.unpack_group(g, &mut rlen_buf);
+            let mut bits = 0u64;
+            for (lane, &rlen) in rlen_buf[..glen].iter().enumerate() {
+                if pred(rlen) {
+                    bits |= 1u64 << lane;
+                }
+            }
+            *out_word = bits & active;
+        }
+        Ok(())
+    }
+
+    fn filter_nonempty_active(self, out: &mut [u64]) -> Result<(), FrseError> {
+        if self.fp.layout.const_prefix.is_some()
+            && !self.fp.layout.header.const_prefix_allows_empty()
+        {
+            self.fill_all_active(out);
+            return Ok(());
+        }
+        self.filter_by_row_len(out, |rlen| rlen > 0)
+    }
+
+    fn scan_direct_symbol_verdicts(
+        self,
+        out: &mut [u64],
+        (probe, allow_all_reject_skip, len_range): (TokenProbe, bool, LenRange),
+        build_verdicts: impl FnOnce(&SymbolTable, &mut Vec<Verdict>),
+        mut precheck: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
+        mut check_undecided: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
+    ) -> Result<(), FrseError> {
+        let ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } = self.fp.layout.residuals
+        else {
+            unreachable!("scan_direct_symbol_verdicts requires ResidualLayout::Symbol");
+        };
+        let lens = self.fp.row_lens()?;
+        let sym_view = self.fp.symbol_view(payload)?;
+        let max_active = self.max_active_rows();
+        self.fp.with_symbol_table(symbol_table, |table| {
+            // Skip `O(S)` verdict construction when `active_rows * 2 < S` (small 4 KiB pages, narrow
+            // `with_row_range`, or sparse masks).
+            let use_verdicts = max_active.saturating_mul(2) >= usize::from(table.symbol_count());
+            with_query_scratch(
+                |s| &s.verdicts,
+                |vbuf| {
+                    if use_verdicts {
+                        build_verdicts(table, vbuf);
+                        if allow_all_reject_skip && vbuf.iter().all(|&v| v == Verdict::Reject) {
+                            return;
+                        }
+                    }
+                    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+                    for (g, out_word) in self.groups(out) {
+                        let active = self.active_word(g);
+                        if active == 0 {
+                            continue;
+                        }
+                        let _ = lens.unpack_group(g, &mut rlen_buf);
+                        let mut cand = filter_active_by_len_range(active, &rlen_buf, len_range);
+                        if cand == 0 {
+                            continue;
+                        }
+                        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                        let mut bits = 0u64;
+                        while cand != 0 {
+                            let lane = cand.trailing_zeros() as usize;
+                            cand &= cand - 1;
+                            let rlen = rlen_buf[lane];
+                            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                            let matched = match precheck(table, sym_view.stream, rlen, toks.clone())
+                            {
+                                Some(decided) => decided,
+                                None if !use_verdicts => {
+                                    check_undecided(table, sym_view.stream, rlen, toks)
+                                }
+                                None => {
+                                    let idx = match probe {
+                                        TokenProbe::First => toks.start,
+                                        TokenProbe::Last => toks.end - 1,
+                                    };
+                                    match vbuf[table.token_at(sym_view.stream, idx)] {
+                                        Verdict::Reject => false,
+                                        Verdict::Accept => true,
+                                        Verdict::Undecided => {
+                                            check_undecided(table, sym_view.stream, rlen, toks)
+                                        }
+                                    }
+                                }
+                            };
+                            if matched {
+                                bits |= 1u64 << lane;
+                            }
+                        }
+                        *out_word = bits;
+                    }
+                },
+            );
+        });
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 enum TokenProbe {
     First,
     Last,
-}
-
-#[inline]
-fn any_active_row_matches_len(
-    scan: FramedScan<'_>,
-    lens: IndexedPackedU32<'_>,
-    mut pred: impl FnMut(u32) -> bool,
-) -> bool {
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    for g in scan.scope.group_range() {
-        let mut active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let _ = lens.unpack_group(g, &mut rlen_buf);
-        while active != 0 {
-            let lane = active.trailing_zeros() as usize;
-            active &= active - 1;
-            if pred(rlen_buf[lane]) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[inline(always)]
@@ -626,87 +712,6 @@ fn filter_active_by_len_range(
         }
     }
     cand
-}
-
-fn scan_direct_symbol_verdicts(
-    scan: FramedScan<'_>,
-    out: &mut [u64],
-    (probe, allow_all_reject_skip, len_range): (TokenProbe, bool, LenRange),
-    build_verdicts: impl FnOnce(&SymbolTable, &mut Vec<Verdict>),
-    mut precheck: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
-    mut check_undecided: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
-) -> Result<(), FrseError> {
-    let ResidualLayout::Symbol {
-        symbol_table,
-        payload,
-    } = scan.fp.layout.residuals
-    else {
-        unreachable!("scan_direct_symbol_verdicts requires ResidualLayout::Symbol");
-    };
-    let lens = scan.fp.row_lens()?;
-    let sym_view = scan.fp.symbol_view(payload)?;
-    let max_active = scan.max_active_rows();
-    scan.fp.with_symbol_table(symbol_table, |table| {
-        // Skip `O(S)` verdict construction when `active_rows * 2 < S` (small 4 KiB pages, narrow
-        // `with_row_range`, or sparse masks).
-        let use_verdicts = max_active.saturating_mul(2) >= usize::from(table.symbol_count());
-        with_query_scratch(
-            |s| &s.verdicts,
-            |vbuf| {
-                if use_verdicts {
-                    build_verdicts(table, vbuf);
-                    if allow_all_reject_skip && vbuf.iter().all(|&v| v == Verdict::Reject) {
-                        return;
-                    }
-                }
-                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                for (g, out_word) in scan.groups(out) {
-                    let active = scan.active_word(g);
-                    if active == 0 {
-                        continue;
-                    }
-                    let _ = lens.unpack_group(g, &mut rlen_buf);
-                    let mut cand = filter_active_by_len_range(active, &rlen_buf, len_range);
-                    if cand == 0 {
-                        continue;
-                    }
-                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-                    let mut bits = 0u64;
-                    while cand != 0 {
-                        let lane = cand.trailing_zeros() as usize;
-                        cand &= cand - 1;
-                        let rlen = rlen_buf[lane];
-                        let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-                        let matched = match precheck(table, sym_view.stream, rlen, toks.clone()) {
-                            Some(decided) => decided,
-                            None if !use_verdicts => {
-                                check_undecided(table, sym_view.stream, rlen, toks)
-                            }
-                            None => {
-                                let idx = match probe {
-                                    TokenProbe::First => toks.start,
-                                    TokenProbe::Last => toks.end - 1,
-                                };
-                                match vbuf[table.token_at(sym_view.stream, idx)] {
-                                    Verdict::Reject => false,
-                                    Verdict::Accept => true,
-                                    Verdict::Undecided => {
-                                        check_undecided(table, sym_view.stream, rlen, toks)
-                                    }
-                                }
-                            }
-                        };
-                        if matched {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                    *out_word = bits;
-                }
-            },
-        );
-    });
-    Ok(())
 }
 
 #[inline(always)]
@@ -750,38 +755,6 @@ fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bo
     } else {
         PreparedSubstring::<false>::new(needle).contains(haystack)
     }
-}
-
-fn filter_framed_by_row_len(
-    scan: FramedScan<'_>,
-    out: &mut [u64],
-    mut pred: impl FnMut(u32) -> bool,
-) -> Result<(), FrseError> {
-    let lens = scan.fp.row_lens()?;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    for (g, out_word) in scan.groups(out) {
-        let active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let glen = lens.unpack_group(g, &mut rlen_buf);
-        let mut bits = 0u64;
-        for (lane, &rlen) in rlen_buf[..glen].iter().enumerate() {
-            if pred(rlen) {
-                bits |= 1u64 << lane;
-            }
-        }
-        *out_word = bits & active;
-    }
-    Ok(())
-}
-
-fn filter_framed_nonempty_active(scan: FramedScan<'_>, out: &mut [u64]) -> Result<(), FrseError> {
-    if scan.fp.layout.const_prefix.is_some() && !scan.fp.layout.header.const_prefix_allows_empty() {
-        scan.fill_all_active(out);
-        return Ok(());
-    }
-    filter_framed_by_row_len(scan, out, |rlen| rlen > 0)
 }
 
 fn shift_window_bitmap_in_place(bitmap: &mut Vec<u64>, bit_shift: usize, range_len: usize) {
