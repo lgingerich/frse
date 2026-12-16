@@ -1,11 +1,136 @@
 use std::ops::{Bound, ControlFlow};
 
-use super::pattern::CompiledLikeMatcher;
-use crate::page::layout::{FLAG_ALL_ASCII, SLOT_RESIDUALS, SLOT_ROW_LENS};
-use crate::{
+use frse::{
     AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseError, FrsePage,
-    ResidualMode,
+    ResidualMode, WholeDictView,
 };
+
+// Normative FRSE v1 header flag bits (see `docs/WIRE_FORMAT.md`).
+const FLAG_HAS_EXCEPTIONS: u16 = 1 << 7;
+const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
+const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
+const FLAG_RADIX_MULTI_PREFIX: u16 = 1 << 12;
+const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
+
+// Normative FRSE v1 section directory slot indices (see `docs/WIRE_FORMAT.md`).
+const SLOT_DICT_PAGE: u8 = 1;
+const SLOT_SYMBOL_TABLE: u8 = 1;
+const SLOT_RESIDUALS: u8 = 7;
+
+fn wire_flags(wire: &[u8]) -> u16 {
+    u16::from_le_bytes([wire[6], wire[7]])
+}
+
+fn dict_page_wire(wire: &[u8]) -> &[u8] {
+    let (off, len) = crate::section_span(wire, SLOT_DICT_PAGE).expect("DICT_PAGE section");
+    &wire[off..off + len]
+}
+
+fn symbol_table_wire(wire: &[u8]) -> &[u8] {
+    let (off, len) = crate::section_span(wire, SLOT_SYMBOL_TABLE).expect("SYMBOL_TABLE section");
+    &wire[off..off + len]
+}
+
+fn utf8_char_len(bytes: &[u8]) -> usize {
+    let first = bytes[0];
+    if first < 0x80 {
+        return 1;
+    }
+    let width = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 1,
+    };
+    if bytes.len() >= width && std::str::from_utf8(&bytes[..width]).is_ok() {
+        width
+    } else {
+        1
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikeTok {
+    AnySeq,
+    AnyChar,
+    Byte(u8),
+}
+
+fn like_matches_ref(haystack: &[u8], pattern: &[u8], ignore_ascii_case: bool) -> bool {
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut it = pattern.iter().copied();
+    while let Some(b) = it.next() {
+        let tok = match b {
+            b'%' => {
+                if tokens.last() == Some(&LikeTok::AnySeq) {
+                    continue;
+                }
+                LikeTok::AnySeq
+            }
+            b'_' => LikeTok::AnyChar,
+            b'\\' => LikeTok::Byte(it.next().unwrap_or(b'\\')),
+            other => LikeTok::Byte(other),
+        };
+        tokens.push(tok);
+    }
+
+    let n = haystack.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+    for (ti, &tok) in tokens.iter().enumerate() {
+        next.fill(false);
+        match tok {
+            LikeTok::AnySeq => {
+                if matches!(tokens.get(ti + 1), Some(LikeTok::AnyChar)) {
+                    for start in 0..=n {
+                        if dp[start] && !next[start] {
+                            let mut k = start;
+                            next[k] = true;
+                            while k < n {
+                                k += utf8_char_len(&haystack[k..]);
+                                if next[k] {
+                                    break;
+                                }
+                                next[k] = true;
+                            }
+                        }
+                    }
+                } else {
+                    let mut seen = false;
+                    for j in 0..=n {
+                        seen |= dp[j];
+                        next[j] = seen;
+                    }
+                }
+            }
+            LikeTok::AnyChar => {
+                for j in 0..n {
+                    if dp[j] {
+                        let step = utf8_char_len(&haystack[j..]);
+                        next[j + step] = true;
+                    }
+                }
+            }
+            LikeTok::Byte(expected) => {
+                for j in 0..n {
+                    if dp[j] {
+                        let eq = if ignore_ascii_case {
+                            haystack[j].eq_ignore_ascii_case(&expected)
+                        } else {
+                            haystack[j] == expected
+                        };
+                        if eq {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+    dp[n]
+}
 
 struct RefRows<'a> {
     rows: &'a [&'a [u8]],
@@ -411,8 +536,10 @@ fn assert_between_in_like_parity(
     }
     for &pat in like_patterns {
         page.filter().like(pat, &mut p_hits).expect("p like");
-        let matcher = CompiledLikeMatcher::<false>::compile(pat);
-        assert_eq!(p_hits, expected.filter_bitmap(None, |r| matcher.matches(r)));
+        assert_eq!(
+            p_hits,
+            expected.filter_bitmap(None, |r| like_matches_ref(r, pat, false))
+        );
         if p_hits.iter().any(|&w| w != 0) {
             assert!(page.prune().might_contain_like(pat));
         }
@@ -420,10 +547,9 @@ fn assert_between_in_like_parity(
             .ignore_ascii_case()
             .like(pat, &mut p_hits)
             .expect("p ilike");
-        let matcher_ci = CompiledLikeMatcher::<true>::compile(pat);
         assert_eq!(
             p_hits,
-            expected.filter_bitmap(None, |r| matcher_ci.matches(r))
+            expected.filter_bitmap(None, |r| like_matches_ref(r, pat, true))
         );
     }
 }
@@ -617,10 +743,7 @@ fn parity_direct_symbol_u8_u12_and_long_needle_nfa_prefilter() {
         .collect();
     let rows: Vec<&[u8]> = storage.iter().map(String::as_bytes).collect();
 
-    for cfg in [
-        CodecConfig::default().with_probe_limits(256, 2),
-        CodecConfig::default(),
-    ] {
+    for cfg in [crate::test_config(256, 2), CodecConfig::default()] {
         let buf = assert_full_parity(
             &rows,
             None,
@@ -819,218 +942,6 @@ fn parity_stride8_prefix_and_prefix_dictionary_utf8() {
 }
 
 #[test]
-fn open_untrusted_rejects_corrupt_header_and_limits() {
-    let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
-    let rows: Vec<&[u8]> = (0..150)
-        .map(|i| match i % 3 {
-            0 => b"alpha-001".as_slice(),
-            1 => b"beta-002",
-            _ => b"gamma-003",
-        })
-        .collect();
-    let buf = codec.encode(&rows).expect("encode");
-    let wire = buf.as_bytes();
-
-    let hdr_dir_len = buf.as_page().layout.header().header_and_dir_bytes();
-    assert!(matches!(
-        FrsePage::open(&wire[..hdr_dir_len - 1], &DecodeOptions::new()),
-        Err(FrseError::Truncated { .. })
-    ));
-    assert!(matches!(
-        FrsePage::open(wire, &DecodeOptions::new().with_rows_max(10)),
-        Err(FrseError::LimitExceeded { .. })
-    ));
-    assert!(matches!(
-        FrsePage::open(wire, &DecodeOptions::new().with_decoded_bytes_max(10)),
-        Err(FrseError::LimitExceeded { .. })
-    ));
-    let mut bad_crc = wire.to_vec();
-    bad_crc[hdr_dir_len] ^= 0xFF;
-    assert!(matches!(
-        FrsePage::open(&bad_crc, &DecodeOptions::new()),
-        Err(FrseError::ChecksumMismatch { .. })
-    ));
-}
-
-#[test]
-fn open_untrusted_rejects_corrupt_inner_sections() {
-    let raw_codec = FrseCodec::with_config(CodecConfig::default().with_checksum(false));
-    let utf8_rows: Vec<&[u8]> = vec!["caf\u{00e9}".as_bytes(); 20];
-    let utf8_buf = raw_codec.encode(&utf8_rows).expect("utf8");
-
-    let mut bad_ascii = utf8_buf.as_bytes().to_vec();
-    let flags = u16::from_le_bytes([bad_ascii[6], bad_ascii[7]]) | FLAG_ALL_ASCII;
-    bad_ascii[6..8].copy_from_slice(&flags.to_le_bytes());
-    assert!(matches!(
-        FrsePage::open(&bad_ascii, &DecodeOptions::new()),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-
-    let mut bad_total = utf8_buf.as_bytes().to_vec();
-    let bad_sum = (utf8_buf.as_page().total_raw_bytes() + 1).to_le_bytes();
-    bad_total[12..16].copy_from_slice(&bad_sum);
-    assert!(matches!(
-        FrsePage::open(&bad_total, &DecodeOptions::new()),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-
-    let mut with_gap = utf8_buf.as_bytes().to_vec();
-    with_gap.push(0x00);
-    assert!(matches!(
-        FrsePage::open(&with_gap, &DecodeOptions::new()),
-        Err(FrseError::TrailingBytes { remaining: 1 })
-    ));
-
-    let framed_storage: Vec<String> = (0..10)
-        .map(|i| format!("row_unique_value_{i:04}"))
-        .collect();
-    let framed_refs: Vec<&[u8]> = framed_storage.iter().map(String::as_bytes).collect();
-    let val_bm = [0b1111_1110u8, 0b0000_0011u8];
-    let framed_buf = raw_codec
-        .encode_with(EncodeInput::slices(&framed_refs).with_validity(&val_bm))
-        .expect("framed");
-    let mut bad_val = framed_buf.as_bytes().to_vec();
-    let val_span = framed_buf
-        .as_page()
-        .layout
-        .validity()
-        .expect("validity section present");
-    bad_val[val_span.offset as usize + val_span.len as usize - 1] |= 0x80;
-    assert!(matches!(
-        FrsePage::open(&bad_val, &DecodeOptions::new()),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-}
-
-#[test]
-fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_len() {
-    use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
-    use crate::page::layout::{BlockHeader, SLOT_RADIX_META, WireBlockBuilder};
-    use crate::util::indexed_packed::write_indexed_packed;
-
-    // Craft a Direct + SkeletonNibble16 page with 2 valid rows:
-    // row 0 has length 4 ("a-00"), row 1 has length 0 (canonical empty row, NO exception).
-    let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
-    let mut template_bytes = [0u8; 64];
-    template_bytes[0] = b'a';
-    template_bytes[1] = b'-';
-    let skeleton = SkeletonTemplate::from_parts(4, template_bytes, 0b0011); // total_len=4, variable_len=2
-    let mut meta_wire = Vec::new();
-    alphabet.write_wire(&mut meta_wire);
-    skeleton.write_wire(&mut meta_wire);
-
-    let mut row_lens_wire = Vec::new();
-    write_indexed_packed([4u32, 0].as_slice(), &mut row_lens_wire);
-
-    // 1 group (offset = 0) + 1 packed byte for row 0 ("00" -> 0x00).
-    let mut res_wire = Vec::new();
-    res_wire.extend_from_slice(&0u32.to_le_bytes());
-    res_wire.push(0x00);
-
-    let build_skel = |lens: &[u8], res: &[u8], raw_bytes: u32| {
-        let mut wire = Vec::new();
-        let mut b = WireBlockBuilder::new_in(&mut wire, 128, 3);
-        b.push_section(SLOT_RADIX_META, &meta_wire).expect("meta");
-        b.push_section(SLOT_ROW_LENS, lens).expect("row_lens");
-        b.push_section(SLOT_RESIDUALS, res).expect("residuals");
-        b.finish(BlockHeader::new(
-            AnchorMode::Direct,
-            ResidualMode::SkeletonNibble16,
-            FLAG_ALL_ASCII,
-            2,
-            raw_bytes,
-        ))
-        .expect("finish");
-        wire
-    };
-    let wire = build_skel(&row_lens_wire, &res_wire, 4);
-    let page = FrsePage::open(&wire, &DecodeOptions::new())
-        .expect("canonical empty row in SkeletonNibble16 must validate");
-    let (mut data, mut offs) = (Vec::new(), Vec::new());
-    page.decode().all(&mut data, &mut offs);
-    assert_eq!(&data[offs[0] as usize..offs[1] as usize], b"a-00");
-    assert_eq!(&data[offs[1] as usize..offs[2] as usize], b"");
-
-    // Non-empty clean row whose length != template total_len (2 != 4) must still be rejected.
-    let mut bad_lens = Vec::new();
-    write_indexed_packed([4u32, 2].as_slice(), &mut bad_lens);
-    let mut bad_res = Vec::new();
-    bad_res.extend_from_slice(&0u32.to_le_bytes());
-    bad_res.extend_from_slice(&[0x00, 0x00]);
-    let bad_wire = build_skel(&bad_lens, &bad_res, 6);
-    assert!(matches!(
-        FrsePage::open(&bad_wire, &DecodeOptions::new()),
-        Err(FrseError::CorruptBlock {
-            detail: "SkeletonNibble16 clean row length does not match template total_len"
-        })
-    ));
-}
-
-#[test]
-fn delta16_raw_roundtrip_and_corrupt_prefix_len_rejection() {
-    use crate::page::layout::{BlockHeader, SLOT_AUX, WireBlockBuilder};
-    use crate::util::indexed_packed::write_indexed_packed;
-
-    let config = CodecConfig::default()
-        .with_checksum(false)
-        .with_whole_dictionary(false);
-    #[cfg(feature = "ablation")]
-    let config = config.with_radix_enabled(false);
-    let codec = FrseCodec::with_config(config);
-    // Sorted shared prefixes with high-entropy binary suffixes force Delta16 + Raw.
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let storage: Vec<Vec<u8>> = (0..160)
-        .map(|i| {
-            let mut row =
-                format!("https://shard-{:02}.example.com/v1/resource/", i / 16).into_bytes();
-            for _ in 0..8 {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                row.push((state >> 56) as u8);
-            }
-            row
-        })
-        .collect();
-    let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-    let buf = codec.encode(&rows).expect("encode");
-    let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("untrusted");
-    assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
-    assert_eq!(page.residual_mode(), ResidualMode::Raw);
-
-    let expected = RefRows {
-        rows: &rows,
-        validity: None,
-    };
-    assert_decode_parity(&expected, page);
-
-    // Craft a corrupt Delta16 + Raw page where row 0 (group leader) has non-zero plen = 1.
-    let mut rlens_wire = Vec::new();
-    write_indexed_packed([4u32, 4].as_slice(), &mut rlens_wire);
-    let mut plens_wire = Vec::new();
-    write_indexed_packed([1u32, 2].as_slice(), &mut plens_wire);
-    let mut bad = Vec::new();
-    let mut b = WireBlockBuilder::new_in(&mut bad, 64, 3);
-    b.push_section(SLOT_ROW_LENS, &rlens_wire).expect("rlens");
-    b.push_section(SLOT_AUX, &plens_wire).expect("aux");
-    b.push_section(SLOT_RESIDUALS, b"abcde").expect("res");
-    b.finish(BlockHeader::new(
-        AnchorMode::Delta16,
-        ResidualMode::Raw,
-        FLAG_ALL_ASCII,
-        2,
-        8,
-    ))
-    .expect("finish");
-    assert!(matches!(
-        FrsePage::open(&bad, &DecodeOptions::new()),
-        Err(FrseError::CorruptBlock {
-            detail: "Delta16 prefix length exceeds previous or current row length"
-        })
-    ));
-}
-
-#[test]
 fn compact_whole_dictionary_url_and_hex_compression_and_full_parity() {
     // Fixed-length templated URL dictionary: `const_prefix + SkeletonNibble16` compresses the
     // embedded `dict_page` >10x with O(1) sorted-unique binary search.
@@ -1071,27 +982,18 @@ fn compact_whole_dictionary_url_and_hex_compression_and_full_parity() {
     );
     let url_page = url_buf.as_page();
     assert_eq!(url_page.anchor_mode(), AnchorMode::WholeDictionary);
-    let (url_dict_span, url_dict_layout) = match url_page.layout {
-        crate::page::layout::ValidatedLayout::WholeDictionary {
-            dict_page,
-            dict_layout,
-            ..
-        } => (dict_page, dict_layout),
-        _ => unreachable!(),
-    };
-    assert!(url_dict_layout.header.sorted_unique());
-    assert!(url_dict_layout.header.has_const_prefix());
-    assert_eq!(url_dict_layout.header.anchor_mode, AnchorMode::Direct);
-    assert_eq!(
-        url_dict_layout.header.residual_mode,
-        ResidualMode::SkeletonNibble16
-    );
+    let dict_wire = dict_page_wire(url_buf.as_bytes());
+    let dict_page = FrsePage::open_trusted(dict_wire).expect("embedded dict_page");
+    assert_ne!(wire_flags(dict_wire) & FLAG_SORTED_UNIQUE, 0);
+    assert_ne!(wire_flags(dict_wire) & FLAG_HAS_CONST_PREFIX, 0);
+    assert_eq!(dict_page.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(dict_page.residual_mode(), ResidualMode::SkeletonNibble16);
     let url_flat_bytes: usize =
         4 + (url_dict.len() + 1) * 4 + url_dict.iter().map(String::len).sum::<usize>();
     let url_wd = url_page.whole_dictionary().expect("wd");
     assert!(url_wd.flat_bytes_range().is_none());
     assert!(url_wd.dictionary_data().is_none());
-    let url_anchor_wire = url_dict_span.len as usize;
+    let url_anchor_wire = dict_wire.len();
     assert!(
         url_anchor_wire * 10 < url_flat_bytes,
         "expected >10x compression on templated URL dict: dict_page={url_anchor_wire} vs flat_anchors={url_flat_bytes}"
@@ -1145,20 +1047,15 @@ fn compact_whole_dictionary_variable_url_delta16_compression_and_full_parity() {
     );
     let var_page = var_buf.as_page();
     assert_eq!(var_page.anchor_mode(), AnchorMode::WholeDictionary);
-    let (var_dict_span, var_dict_layout) = match var_page.layout {
-        crate::page::layout::ValidatedLayout::WholeDictionary {
-            dict_page,
-            dict_layout,
-            ..
-        } => (dict_page, dict_layout),
-        _ => unreachable!(),
-    };
-    assert!(var_dict_layout.header.sorted_unique());
+    let dict_wire = dict_page_wire(var_buf.as_bytes());
+    let dict_page = FrsePage::open_trusted(dict_wire).expect("embedded dict_page");
+    assert_ne!(wire_flags(dict_wire) & FLAG_SORTED_UNIQUE, 0);
     assert_eq!(
-        var_dict_layout.header.anchor_mode,
+        dict_page.anchor_mode(),
         AnchorMode::Delta16,
-        "expected Delta16 embedded dict_page for variable-length URL dict, got {:?}",
-        var_dict_layout.header
+        "expected Delta16 embedded dict_page for variable-length URL dict, got {:?}/{:?}",
+        dict_page.anchor_mode(),
+        dict_page.residual_mode()
     );
     let var_flat_bytes: usize =
         4 + (var_url_dict.len() + 1) * 4 + var_url_dict.iter().map(String::len).sum::<usize>();
@@ -1166,9 +1063,9 @@ fn compact_whole_dictionary_variable_url_delta16_compression_and_full_parity() {
     assert!(var_wd.flat_bytes_range().is_none());
     assert!(var_wd.dictionary_data().is_none());
     assert!(
-        (var_dict_span.len as usize) * 3 < var_flat_bytes,
+        dict_wire.len() * 3 < var_flat_bytes,
         "expected >3x compression on variable-length URL dict: dict_page={} vs flat_anchors={var_flat_bytes}",
-        var_dict_span.len
+        dict_wire.len()
     );
 }
 
@@ -1212,28 +1109,23 @@ fn compact_whole_dictionary_hex_compression_and_full_parity() {
     );
     let hex_page = hex_buf.as_page();
     assert_eq!(hex_page.anchor_mode(), AnchorMode::WholeDictionary);
-    let (hex_dict_span, hex_dict_layout) = match hex_page.layout {
-        crate::page::layout::ValidatedLayout::WholeDictionary {
-            dict_page,
-            dict_layout,
-            ..
-        } => (dict_page, dict_layout),
-        _ => unreachable!(),
-    };
-    assert!(hex_dict_layout.header.sorted_unique());
+    let dict_wire = dict_page_wire(hex_buf.as_bytes());
+    let dict_page = FrsePage::open_trusted(dict_wire).expect("embedded dict_page");
+    assert_ne!(wire_flags(dict_wire) & FLAG_SORTED_UNIQUE, 0);
     assert_ne!(
-        hex_dict_layout.header.residual_mode,
+        dict_page.residual_mode(),
         ResidualMode::Raw,
-        "expected compressed dict_page for hex dict, got {:?}",
-        hex_dict_layout.header
+        "expected compressed dict_page for hex dict, got {:?}/{:?}",
+        dict_page.anchor_mode(),
+        dict_page.residual_mode()
     );
     let hex_flat_bytes: usize =
         4 + (hex_dict.len() + 1) * 4 + hex_dict.iter().map(String::len).sum::<usize>();
-    let hex_anchor_wire = hex_dict_span.len as usize;
+    let hex_anchor_wire = dict_wire.len();
     eprintln!(
         "[Hex WholeDict] dict=({:?},{:?}), flat_anchors={hex_flat_bytes}B, dict_page={hex_anchor_wire}B ({:.2}x), total_wire={}B",
-        hex_dict_layout.header.anchor_mode,
-        hex_dict_layout.header.residual_mode,
+        dict_page.anchor_mode(),
+        dict_page.residual_mode(),
         hex_flat_bytes as f64 / hex_anchor_wire as f64,
         hex_buf.compressed_bytes()
     );
@@ -1347,7 +1239,7 @@ fn read_german_view(view: u128, expected_buffer_id: u32, data: &[u8]) -> Vec<u8>
 }
 
 fn assert_whole_dict_decode_groups(
-    wd: crate::page::WholeDictView<'_>,
+    wd: WholeDictView<'_>,
     full_dict_data: &[u8],
     full_dict_offsets: &[u32],
 ) {
@@ -2436,18 +2328,18 @@ fn const_prefix_direct_raw_matrix_parity_and_pruner_soundness() {
                 &[b"https://const-pfx%", b"%v1/item/%", b"%missing%"],
             );
             let page = buf.as_page();
-            let crate::page::layout::ValidatedLayout::Framed(framed) = &page.layout else {
-                panic!("expected framed layout");
-            };
-            assert!(framed.header.has_const_prefix());
-            assert_eq!(framed.header.anchor_mode, AnchorMode::Direct);
-            assert_eq!(framed.header.residual_mode, ResidualMode::Raw);
+            let flags = wire_flags(buf.as_bytes());
+            let has_const_prefix = (flags & FLAG_HAS_CONST_PREFIX) != 0;
+            let allows_empty = (flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY) != 0;
+            assert!(has_const_prefix);
+            assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+            assert_eq!(page.residual_mode(), ResidualMode::Raw);
             let expect_allows_empty = allow_empty_rows || !store_validity;
-            assert_eq!(
-                framed.header.const_prefix_allows_empty(),
-                expect_allows_empty
-            );
-            assert!(framed.raw_has_group_offsets());
+            assert_eq!(allows_empty, expect_allows_empty);
+            let raw_has_group_offsets = has_const_prefix
+                && (page.has_nulls() || allows_empty)
+                && crate::section_span(buf.as_bytes(), SLOT_RESIDUALS).is_some();
+            assert!(raw_has_group_offsets);
             assert_eq!(page.prune().might_contain(b""), expect_allows_empty);
             assert_eq!(
                 page.prune()
@@ -2476,17 +2368,11 @@ fn const_prefix_exact_only_and_direct_symbol_parity() {
         ],
         &[b"https://const-pfx%", b"%item/"],
     );
-    let crate::page::layout::ValidatedLayout::Framed(exact_framed) = &exact_buf.as_page().layout
-    else {
-        panic!("expected framed layout");
-    };
-    assert!(exact_framed.header.has_const_prefix());
-    assert!(exact_framed.header.const_prefix_allows_empty());
-    assert_eq!(exact_framed.header.residual_mode, ResidualMode::Raw);
-    assert!(matches!(
-        exact_framed.residuals,
-        crate::page::layout::ResidualLayout::Raw { payload } if payload.is_empty()
-    ));
+    let exact_flags = wire_flags(exact_buf.as_bytes());
+    assert_ne!(exact_flags & FLAG_HAS_CONST_PREFIX, 0);
+    assert_ne!(exact_flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY, 0);
+    assert_eq!(exact_buf.as_page().residual_mode(), ResidualMode::Raw);
+    assert!(crate::section_span(exact_buf.as_bytes(), SLOT_RESIDUALS).is_none());
 
     // 2. Direct + const_prefix + Symbol (crossing `cp|body` needles <= 16 B and > 16 B).
     let cp_str = std::str::from_utf8(TEST_CONST_PREFIX).expect("ascii");
@@ -2523,11 +2409,8 @@ fn const_prefix_exact_only_and_direct_symbol_parity() {
         ],
         &[b"https://const-pfx%order_%status_ok%", b"%v1/item/order_%"],
     );
-    let crate::page::layout::ValidatedLayout::Framed(sym_framed) = &sym_buf.as_page().layout else {
-        panic!("expected framed");
-    };
-    assert!(sym_framed.header.has_const_prefix());
-    assert_eq!(sym_framed.header.residual_mode, ResidualMode::Symbol);
+    assert_ne!(wire_flags(sym_buf.as_bytes()) & FLAG_HAS_CONST_PREFIX, 0);
+    assert_eq!(sym_buf.as_page().residual_mode(), ResidualMode::Symbol);
 }
 
 #[test]
@@ -2577,12 +2460,8 @@ fn const_prefix_delta16_symbol_mid_group_exact_cp_and_nulls() {
             ],
             &[b"https://const-pfx%shard-___/leaf-06%", b"%tenant-000%"],
         );
-        let crate::page::layout::ValidatedLayout::Framed(d16_framed) = &d16_buf.as_page().layout
-        else {
-            panic!("expected framed");
-        };
-        assert_eq!(d16_framed.header.anchor_mode, AnchorMode::Delta16);
-        assert!(d16_framed.header.has_const_prefix());
+        assert_eq!(d16_buf.as_page().anchor_mode(), AnchorMode::Delta16);
+        assert_ne!(wire_flags(d16_buf.as_bytes()) & FLAG_HAS_CONST_PREFIX, 0);
     }
 }
 
@@ -2603,12 +2482,9 @@ fn const_prefix_radix4_unlock_hex_urn_and_single_slash() {
         &[b"0x", hex_refs[0], &hex_refs[1][..10], &hex_refs[2][60..]],
         &[b"0x%", b"%dead%"],
     );
-    let crate::page::layout::ValidatedLayout::Framed(hf) = &hex_buf.as_page().layout else {
-        panic!("expected framed");
-    };
-    assert!(hf.header.has_const_prefix());
-    assert_eq!(hf.header.anchor_mode, AnchorMode::Direct);
-    assert_eq!(hf.header.residual_mode, ResidualMode::Nibble16);
+    assert_ne!(wire_flags(hex_buf.as_bytes()) & FLAG_HAS_CONST_PREFIX, 0);
+    assert_eq!(hex_buf.as_page().anchor_mode(), AnchorMode::Direct);
+    assert_eq!(hex_buf.as_page().residual_mode(), ResidualMode::Nibble16);
 
     // 2. `"urn:uuid:" + uuid` and 1-byte `"/" + uuid` -> Direct + const_prefix + SkeletonNibble16.
     for pfx in [b"urn:uuid:".as_slice(), b"/".as_slice()] {
@@ -2623,11 +2499,11 @@ fn const_prefix_radix4_unlock_hex_urn_and_single_slash() {
             &[pfx, refs[0], &refs[3][..10], &refs[7][28..]],
             &[b"%-%"],
         );
-        let crate::page::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
-            panic!("expected framed");
-        };
-        assert!(framed.header.has_const_prefix());
-        assert_eq!(framed.header.residual_mode, ResidualMode::SkeletonNibble16);
+        assert_ne!(wire_flags(buf.as_bytes()) & FLAG_HAS_CONST_PREFIX, 0);
+        assert_eq!(
+            buf.as_page().residual_mode(),
+            ResidualMode::SkeletonNibble16
+        );
     }
 }
 
@@ -2661,114 +2537,17 @@ fn const_prefix_radix64_unlock_and_ablation_toggle() {
         ],
         &[b"https://tokens.example.org/jwt/%"],
     );
-    let crate::page::layout::ValidatedLayout::Framed(bf) = &b64_buf.as_page().layout else {
-        panic!("expected framed");
-    };
-    assert!(bf.header.has_const_prefix());
-    assert_eq!(bf.header.residual_mode, ResidualMode::Radix64);
+    assert_ne!(wire_flags(b64_buf.as_bytes()) & FLAG_HAS_CONST_PREFIX, 0);
+    assert_eq!(b64_buf.as_page().residual_mode(), ResidualMode::Radix64);
 
     #[cfg(feature = "ablation")]
     {
         let disabled = FrseCodec::with_config(no_wd.with_prefix_framing_enabled(false))
             .encode(&b64_refs)
             .expect("encode disabled");
-        let crate::page::layout::ValidatedLayout::Framed(df) = &disabled.as_page().layout else {
-            panic!("expected framed");
-        };
-        assert!(!df.header.has_const_prefix());
-        assert!(!df.header.radix_multi_prefix());
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper for corrupt const_prefix wire pages"
-)]
-fn build_corrupt_cp_wire(
-    cp: Option<&[u8]>,
-    row_lens: &[u32],
-    aux_plens: Option<&[u32]>,
-    residuals: &[u8],
-    anchor: AnchorMode,
-    res_mode: ResidualMode,
-    flags: u16,
-) -> Vec<u8> {
-    use crate::page::layout::{BlockHeader, SLOT_AUX, SLOT_CONST_PREFIX, WireBlockBuilder};
-    use crate::util::indexed_packed::write_indexed_packed;
-
-    let mut wire = Vec::new();
-    let mut wb = WireBlockBuilder::new_appending(&mut wire, 64, 4);
-    if let Some(cp_bytes) = cp {
-        wb.push_section(SLOT_CONST_PREFIX, cp_bytes).expect("cp");
-    }
-    let ls = wb.begin_section(SLOT_ROW_LENS);
-    write_indexed_packed(row_lens, wb.buf_mut());
-    wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
-    if let Some(plens) = aux_plens {
-        let ax = wb.begin_section(SLOT_AUX);
-        write_indexed_packed(plens, wb.buf_mut());
-        wb.finish_section(SLOT_AUX, ax).expect("aux");
-    }
-    wb.push_section(SLOT_RESIDUALS, residuals).expect("res");
-    let total: u32 = row_lens.iter().sum();
-    let count = u32::try_from(row_lens.len()).expect("len fits u32");
-    wb.finish(BlockHeader::new(anchor, res_mode, flags, count, total))
-        .expect("finish");
-    wire
-}
-
-#[test]
-fn const_prefix_wire_corruption_rejected() {
-    use crate::page::layout::{
-        FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CONST_PREFIX,
-        FLAG_RADIX_MULTI_PREFIX,
-    };
-
-    let opts = DecodeOptions::new();
-    let cp_ascii = FLAG_ALL_ASCII | FLAG_HAS_CONST_PREFIX;
-    type CorruptCpCase<'a> = (&'a [u8], &'a [u32], Option<&'a [u32]>, &'a [u8], AnchorMode);
-    let corrupt_cases: &[CorruptCpCase<'_>] = &[
-        (b"prefix_8", &[4, 10], None, b"ab", AnchorMode::Direct),
-        (b"abcd", &[0, 6], None, b"xy", AnchorMode::Direct),
-        (&[0xFF, b'a'], &[3], None, b"x", AnchorMode::Direct),
-        (b"abcd", &[6, 4], Some(&[0, 1]), b"xy", AnchorMode::Delta16),
-    ];
-    for &(cp, lens, aux, res, anchor) in corrupt_cases {
-        let bad = build_corrupt_cp_wire(
-            Some(cp),
-            lens,
-            aux,
-            res,
-            anchor,
-            ResidualMode::Raw,
-            cp_ascii,
-        );
-        assert!(matches!(
-            FrsePage::open(&bad, &opts),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-    }
-    let bad_flag_cases: &[(ResidualMode, u16, Option<&[u8]>)] = &[
-        (
-            ResidualMode::Nibble16,
-            FLAG_HAS_CONST_PREFIX | FLAG_RADIX_MULTI_PREFIX,
-            Some(b"ab"),
-        ),
-        (ResidualMode::Empty, FLAG_HAS_CONST_PREFIX, Some(b"ab")),
-        (
-            ResidualMode::Raw,
-            FLAG_HAS_CONST_PREFIX | FLAG_ALL_NULL,
-            Some(b"ab"),
-        ),
-        (ResidualMode::Raw, FLAG_CONST_PREFIX_ALLOWS_EMPTY, None),
-        (ResidualMode::Raw, FLAG_HAS_CONST_PREFIX, Some(b"")),
-    ];
-    for &(mode, flags, cp_opt) in bad_flag_cases {
-        let buf = build_corrupt_cp_wire(cp_opt, &[4], None, b"xy", AnchorMode::Direct, mode, flags);
-        assert!(matches!(
-            FrsePage::open(&buf, &opts),
-            Err(FrseError::InvalidHeader | FrseError::CorruptBlock { .. })
-        ));
+        let disabled_flags = wire_flags(disabled.as_bytes());
+        assert_eq!(disabled_flags & FLAG_HAS_CONST_PREFIX, 0);
+        assert_eq!(disabled_flags & FLAG_RADIX_MULTI_PREFIX, 0);
     }
 }
 
@@ -2820,10 +2599,6 @@ fn build_nested_lp_fixture() -> (Vec<Vec<u8>>, Vec<u8>) {
 
 #[test]
 fn symbol_long_prefix_u8_u12_nested_full_parity() {
-    use crate::codecs::symbol::{SymbolTable, SymbolWidth};
-    use crate::page::layout::ResidualLayout;
-    use crate::util::wire::WireReader;
-
     let (storage, validity) = build_nested_lp_fixture();
     let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
     let needles: &[&[u8]] = &[
@@ -2845,177 +2620,23 @@ fn symbol_long_prefix_u8_u12_nested_full_parity() {
         b"%us-east-1/%",
         b"%MISSING%",
     ];
-    for (cfg, want_width) in [
-        (
-            CodecConfig::default()
-                .with_whole_dictionary(false)
-                .with_probe_limits(256, 2),
-            SymbolWidth::U8,
-        ),
-        (
-            CodecConfig::default().with_whole_dictionary(false),
-            SymbolWidth::U12,
-        ),
-    ] {
+    let mut configs: Vec<(CodecConfig, u8)> = Vec::new();
+    #[cfg(feature = "ablation")]
+    configs.push((crate::test_config(256, 2).with_whole_dictionary(false), 0u8)); // U8
+    configs.push((CodecConfig::default().with_whole_dictionary(false), 1u8)); // U12
+
+    for (cfg, want_width_tag) in configs {
         let buf = assert_parity_for_store_validity(&refs, Some(&validity), cfg, needles, likes);
-        let crate::page::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
-            panic!("expected framed");
-        };
-        let ResidualLayout::Symbol { symbol_table, .. } = framed.residuals else {
-            panic!("expected Symbol");
-        };
-        let mut reader = WireReader::new(symbol_table.slice(buf.as_bytes()));
-        let mut table = SymbolTable::empty();
-        table
-            .reload_from_wire(&mut reader)
-            .expect("read symbol table");
-        assert_eq!(table.width(), want_width);
-        assert!(table.prefix_count() >= 2);
+        assert_eq!(buf.as_page().residual_mode(), ResidualMode::Symbol);
+        let sym_wire = symbol_table_wire(buf.as_bytes());
+        // SymbolTable wire header: u16 body_count, u8 width_tag (bit 7 = HAS_LONG_PREFIXES),
+        // followed by u16 prefix_count when bit 7 is set.
+        let width_tag = sym_wire[2];
+        assert_eq!(width_tag & 0x7F, want_width_tag);
+        assert_ne!(width_tag & 0x80, 0, "expected LongPrefix tier");
+        let prefix_count = u16::from_le_bytes([sym_wire[3], sym_wire[4]]);
+        assert!(prefix_count >= 2);
     }
-}
-
-#[test]
-fn symbol_long_prefix_tiler_guard_and_validation_pruning() {
-    use crate::codecs::symbol::SymbolTable;
-    use crate::page::layout::ResidualLayout;
-    use crate::util::wire::WireReader;
-
-    // 1. Mid-row `LongRowTiler` tile guard: repeated 48 B pattern ONLY at offset 600 must NEVER
-    //    mine a `LongPrefix`.
-    let repeated_mid = "REPEATED_MID_ROW_TILE_PATTERN_NEVER_MINED_AS_LP_";
-    let tiled_storage: Vec<Vec<u8>> = (0..64u32)
-        .map(|i| {
-            let mut row = format!("u{i:03}_").into_bytes();
-            row.extend(std::iter::repeat_n(
-                b'a' + u8::try_from(i % 26).expect("mod 26"),
-                595,
-            ));
-            row.extend_from_slice(repeated_mid.as_bytes());
-            row.extend_from_slice(b"_tail_end");
-            row
-        })
-        .collect();
-    let tiled_refs: Vec<&[u8]> = tiled_storage.iter().map(Vec::as_slice).collect();
-    let tiled_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
-        .encode(&tiled_refs)
-        .expect("encode tiled");
-    if let crate::page::layout::ValidatedLayout::Framed(f) = &tiled_buf.as_page().layout
-        && let ResidualLayout::Symbol { symbol_table, .. } = f.residuals
-    {
-        let mut reader = WireReader::new(symbol_table.slice(tiled_buf.as_bytes()));
-        let mut table = SymbolTable::empty();
-        table
-            .reload_from_wire(&mut reader)
-            .expect("read symbol table");
-        assert_eq!(table.prefix_count(), 0);
-    }
-
-    // 2. Unprofitable rare prefix must prune back to `width_tag & 0x80 == 0`.
-    let mut prune_storage: Vec<Vec<u8>> = (0..128usize)
-        .map(|i| format!("row_{i:03}_alpha_beta_gamma_delta_epsilon_zeta").into_bytes())
-        .collect();
-    for idx in [10, 50, 90] {
-        prune_storage[idx] = format!("rare_twenty_byte_pfx_row_{idx:03}_alpha_beta").into_bytes();
-    }
-    let prune_refs: Vec<&[u8]> = prune_storage.iter().map(Vec::as_slice).collect();
-    let prune_buf = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
-        .encode(&prune_refs)
-        .expect("encode pruned");
-    if let crate::page::layout::ValidatedLayout::Framed(f) = &prune_buf.as_page().layout
-        && let ResidualLayout::Symbol { symbol_table, .. } = f.residuals
-    {
-        let sym_wire = symbol_table.slice(prune_buf.as_bytes());
-        assert_eq!(sym_wire[2] & 0x80, 0);
-    }
-}
-
-fn build_single_row_symbol_lp_wire(
-    table: &crate::codecs::symbol::SymbolTable,
-    stream: &[u8],
-    tok_count: u32,
-    row_len: u32,
-) -> Vec<u8> {
-    use crate::page::layout::{BlockHeader, SLOT_RESIDUALS, SLOT_SYMBOL_TABLE, WireBlockBuilder};
-    use crate::util::indexed_packed::write_indexed_packed;
-
-    let mut table_wire = Vec::new();
-    table.write_wire(&mut table_wire);
-    let mut res_wire = Vec::new();
-    let stream_len = u32::try_from(stream.len()).expect("stream len fits u32");
-    res_wire.extend_from_slice(&stream_len.to_le_bytes());
-    res_wire.extend_from_slice(stream);
-    write_indexed_packed([tok_count].as_slice(), &mut res_wire);
-    let mut wire = Vec::new();
-    let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 3);
-    wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)
-        .expect("table");
-    let ls = wb.begin_section(SLOT_ROW_LENS);
-    write_indexed_packed([row_len].as_slice(), wb.buf_mut());
-    wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
-    wb.push_section(SLOT_RESIDUALS, &res_wire).expect("res");
-    wb.finish(BlockHeader::new(
-        AnchorMode::Direct,
-        ResidualMode::Symbol,
-        FLAG_ALL_ASCII,
-        1,
-        row_len,
-    ))
-    .expect("finish");
-    wire
-}
-
-#[test]
-fn symbol_long_prefix_wire_corruption_rejected() {
-    use crate::codecs::symbol::{SymbolTable, SymbolWidth, symbol_table_capacity};
-
-    // 1. `code >= body_count` at token index >= 1 (both U8 and U12).
-    for (width, stream) in [
-        (SymbolWidth::U8, vec![0u8, 2u8]),
-        (SymbolWidth::U12, vec![0u8, 0x20, 0x00]),
-    ] {
-        let cap = symbol_table_capacity(width, 3);
-        let mut lens_pad = vec![0u8; cap];
-        let mut table16 = vec![[0u8; 16]; cap];
-        lens_pad[0] = 1;
-        table16[0][0] = b'a';
-        lens_pad[1] = 1;
-        table16[1][0] = b'b';
-        let table = SymbolTable::new_with_long_prefixes(
-            width,
-            lens_pad,
-            table16,
-            2,
-            1,
-            (vec![0, 17], b"long_prefix_17_bb".to_vec()),
-        );
-        let wire = build_single_row_symbol_lp_wire(&table, &stream, 2, 18);
-        assert!(matches!(
-            FrsePage::open(&wire, &DecodeOptions::new()),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-    }
-
-    // 2. Non-ASCII `LongPrefix` with `FLAG_ALL_ASCII == 1`.
-    let cap = symbol_table_capacity(SymbolWidth::U8, 2);
-    let mut lens_pad = vec![0u8; cap];
-    let mut table16 = vec![[0u8; 16]; cap];
-    lens_pad[0] = 1;
-    table16[0][0] = b'a';
-    let mut non_ascii_lp = b"non_ascii_prefix_".to_vec();
-    non_ascii_lp[0] = 0xFF;
-    let table = SymbolTable::new_with_long_prefixes(
-        SymbolWidth::U8,
-        lens_pad,
-        table16,
-        1,
-        1,
-        (vec![0, 17], non_ascii_lp),
-    );
-    let wire = build_single_row_symbol_lp_wire(&table, &[1u8], 1, 17);
-    assert!(matches!(
-        FrsePage::open(&wire, &DecodeOptions::new()),
-        Err(FrseError::CorruptBlock { .. })
-    ));
 }
 
 #[test]
@@ -3053,13 +2674,11 @@ fn whole_dict_const_prefix_with_empty_and_exact_cp_bsearch() {
     );
     let page = buf.as_page();
     assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
-    let crate::page::layout::ValidatedLayout::WholeDictionary { dict_layout, .. } = &page.layout
-    else {
-        panic!("expected WholeDictionary");
-    };
-    assert!(dict_layout.header.sorted_unique());
-    assert!(dict_layout.header.has_const_prefix());
-    assert!(dict_layout.header.const_prefix_allows_empty());
+    let dict_wire = dict_page_wire(buf.as_bytes());
+    let dict_flags = wire_flags(dict_wire);
+    assert_ne!(dict_flags & FLAG_SORTED_UNIQUE, 0);
+    assert_ne!(dict_flags & FLAG_HAS_CONST_PREFIX, 0);
+    assert_ne!(dict_flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY, 0);
     let wd = page.whole_dictionary().expect("wd");
     assert!(wd.flat_bytes_range().is_none());
     assert!(wd.dictionary_data().is_none());
@@ -3134,129 +2753,15 @@ fn radix_multi_prefix_all_variants_with_nulls_and_outliers() {
                 needles,
                 &[b"https://s3.%-%", b"arn:aws:s3:::prod-lake/%", b"%outlier%"],
             );
-            let crate::page::layout::ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
-                panic!("expected framed");
-            };
-            assert!(framed.header.radix_multi_prefix());
-            assert_eq!(framed.header.anchor_mode, AnchorMode::Direct);
-            assert_eq!(framed.header.residual_mode, expected_mode);
+            assert_ne!(wire_flags(buf.as_bytes()) & FLAG_RADIX_MULTI_PREFIX, 0);
+            assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
+            assert_eq!(buf.as_page().residual_mode(), expected_mode);
         }
-    }
-}
-
-fn encode_test_rmp_aux(prefixes: &[&[u8]], ids: &[u32]) -> Vec<u8> {
-    use crate::codecs::mini_block::MiniBlockIds;
-
-    let mut out = u16::try_from(prefixes.len())
-        .expect("prefix count fits u16")
-        .to_le_bytes()
-        .to_vec();
-    let mut off = 0u32;
-    out.extend_from_slice(&off.to_le_bytes());
-    for p in prefixes {
-        off += u32::try_from(p.len()).expect("len fits u32");
-        out.extend_from_slice(&off.to_le_bytes());
-    }
-    for p in prefixes {
-        out.extend_from_slice(p);
-    }
-    MiniBlockIds::encode(ids, prefixes.len())
-        .expect("ids")
-        .write_indexed_wire(&mut out);
-    out
-}
-
-fn build_test_rmp_page(
-    rmeta: &[u8],
-    aux: &[u8],
-    row_lens: &[u32],
-    flags: u16,
-    anchor: AnchorMode,
-    mode: ResidualMode,
-) -> Vec<u8> {
-    use crate::page::layout::{
-        BlockHeader, SLOT_AUX, SLOT_RADIX_META, SLOT_RESIDUALS, WireBlockBuilder,
-    };
-    use crate::util::indexed_packed::write_indexed_packed;
-
-    let mut wire = Vec::new();
-    let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 4);
-    if matches!(mode, ResidualMode::Nibble16) {
-        wb.push_section(SLOT_RADIX_META, rmeta).expect("meta");
-    }
-    let ls = wb.begin_section(SLOT_ROW_LENS);
-    write_indexed_packed(row_lens, wb.buf_mut());
-    wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
-    wb.push_section(SLOT_AUX, aux).expect("aux");
-    wb.push_section(SLOT_RESIDUALS, &[0x12u8]).expect("res");
-    wb.finish(BlockHeader::new(
-        anchor,
-        mode,
-        flags,
-        2,
-        row_lens.iter().sum(),
-    ))
-    .expect("finish");
-    wire
-}
-
-#[test]
-fn radix_multi_prefix_wire_corruption_rejected() {
-    use crate::codecs::radix::Alphabet16;
-    use crate::page::layout::{FLAG_HAS_EXCEPTIONS, FLAG_RADIX_MULTI_PREFIX};
-
-    let opts = DecodeOptions::new();
-    let mut m = [0u64; 4];
-    for &b in b"0123456789abcdef" {
-        m[usize::from(b >> 6)] |= 1u64 << (b & 63);
-    }
-    let mut rmeta = Vec::new();
-    Alphabet16::from_mask(m).write_wire(&mut rmeta);
-
-    let rmp_ascii = FLAG_ALL_ASCII | FLAG_RADIX_MULTI_PREFIX;
-    let aux_bad_cnt = encode_test_rmp_aux(&[b"ab"], &[0, 0]);
-    let aux_two = encode_test_rmp_aux(&[b"", b"abc"], &[1, 0]);
-    let aux_non_ascii = encode_test_rmp_aux(&[b"", &[0xFF, b'a']], &[1, 0]);
-
-    for (aux, lens) in [
-        (aux_bad_cnt.as_slice(), [4u32, 2].as_slice()),
-        (aux_two.as_slice(), [0u32, 2].as_slice()),
-        (aux_two.as_slice(), [2u32, 2].as_slice()),
-        (aux_non_ascii.as_slice(), [4u32, 0].as_slice()),
-    ] {
-        let bad = build_test_rmp_page(
-            &rmeta,
-            aux,
-            lens,
-            rmp_ascii,
-            AnchorMode::Direct,
-            ResidualMode::Nibble16,
-        );
-        assert!(matches!(
-            FrsePage::open(&bad, &opts),
-            Err(FrseError::CorruptBlock { .. })
-        ));
-    }
-    for (anchor, mode, flags) in [
-        (AnchorMode::Delta16, ResidualMode::Nibble16, rmp_ascii),
-        (
-            AnchorMode::Direct,
-            ResidualMode::Raw,
-            rmp_ascii | FLAG_HAS_EXCEPTIONS,
-        ),
-    ] {
-        let bad = build_test_rmp_page(&rmeta, &aux_two, &[5, 0], flags, anchor, mode);
-        assert!(matches!(
-            FrsePage::open(&bad, &opts),
-            Err(FrseError::InvalidHeader)
-        ));
     }
 }
 
 #[test]
 fn radix_multi_prefix_handles_stress_urls() {
-    use crate::page::layout::ValidatedLayout;
-
     let mut rng = 0x1234_5678_9ABC_DEF0u64;
     let next_u64 = |state: &mut u64| -> u64 {
         *state = state
@@ -3300,28 +2805,25 @@ fn radix_multi_prefix_handles_stress_urls() {
             ],
             &[b"https://cdn.static.example.org/%?v=%", b"%item_%"],
         );
-        let ValidatedLayout::Framed(framed) = &buf.as_page().layout else {
-            panic!("expected Framed for gen_urls (sorted={sorted})");
-        };
-        assert!(
-            framed.header.radix_multi_prefix(),
-            "gen_urls (sorted={sorted}) must select RadixMultiPrefix, got anchor={:?} res={:?} cp={} flags={:#x} bytes={}",
-            framed.header.anchor_mode,
-            framed.header.residual_mode,
-            framed.header.has_const_prefix(),
-            framed.header.flags,
+        let page = buf.as_page();
+        let flags = wire_flags(buf.as_bytes());
+        assert_ne!(
+            flags & FLAG_RADIX_MULTI_PREFIX,
+            0,
+            "gen_urls (sorted={sorted}) must select RadixMultiPrefix, got anchor={:?} res={:?} cp={} flags={flags:#x} bytes={}",
+            page.anchor_mode(),
+            page.residual_mode(),
+            (flags & FLAG_HAS_CONST_PREFIX) != 0,
             buf.compressed_bytes(),
         );
-        assert_eq!(framed.header.anchor_mode, AnchorMode::Direct);
-        assert_eq!(framed.header.residual_mode, ResidualMode::SkeletonNibble16);
-        assert!(!framed.header.has_exceptions());
+        assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(page.residual_mode(), ResidualMode::SkeletonNibble16);
+        assert_eq!(flags & FLAG_HAS_EXCEPTIONS, 0);
     }
 }
 
 #[test]
 fn radix_multi_prefix_handles_periodic_stride64() {
-    use crate::page::layout::ValidatedLayout;
-
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     // `periodic_stride64` shape: 63/64 12B random hex + 1/64 repeated JSON outlier row.
     let json_outlier = br#"{"ts":1712345678,"lvl":"INFO","svc":"auth-gateway","msg":"request completed","dur_ms":42,"ok":true,"trace":"abcd1234ef56"}"#;
@@ -3342,17 +2844,18 @@ fn radix_multi_prefix_handles_periodic_stride64() {
         &[json_outlier.as_slice(), p_refs[1], p_refs[64], b"missing"],
         &[b"%auth-gateway%", b"{\"ts\":%"],
     );
-    let ValidatedLayout::Framed(pf) = &p_buf.as_page().layout else {
-        panic!("expected Framed for periodic_stride64");
-    };
-    assert!(
-        pf.header.radix_multi_prefix(),
+    let page = p_buf.as_page();
+    let flags = wire_flags(p_buf.as_bytes());
+    assert_ne!(
+        flags & FLAG_RADIX_MULTI_PREFIX,
+        0,
         "periodic_stride64 must isolate repeated JSON outlier via RadixMultiPrefix"
     );
-    assert_eq!(pf.header.anchor_mode, AnchorMode::Direct);
-    assert_eq!(pf.header.residual_mode, ResidualMode::Nibble16);
-    assert!(
-        !pf.header.has_exceptions(),
+    assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(page.residual_mode(), ResidualMode::Nibble16);
+    assert_eq!(
+        flags & FLAG_HAS_EXCEPTIONS,
+        0,
         "periodic_stride64 must encode with 0 PFOR exceptions"
     );
 }
@@ -3387,8 +2890,6 @@ fn assert_symbol_range_parity(label: &str, page: FrsePage<'_>, expected: &[&[u8]
 
 #[test]
 fn symbol_decode_4q_const_prefix_unaligned_ranges() {
-    use crate::page::layout::ValidatedLayout;
-
     let no_wd = CodecConfig::default().with_whole_dictionary(false);
     let cp = "https://shared-const-prefix.internal.example/v3/stream/";
     let mut cp_storage: Vec<Vec<u8>> = Vec::with_capacity(512);
@@ -3418,19 +2919,15 @@ fn symbol_decode_4q_const_prefix_unaligned_ranges() {
     let cp_buf = FrseCodec::with_config(no_wd)
         .encode_with(EncodeInput::slices(&cp_refs).with_validity(&validity))
         .expect("encode cp+Direct+Symbol");
-    let ValidatedLayout::Framed(cf) = &cp_buf.as_page().layout else {
-        panic!("expected Framed");
-    };
-    assert_eq!(cf.header.anchor_mode, AnchorMode::Direct);
-    assert!(cf.header.has_const_prefix());
-    assert_eq!(cf.header.residual_mode, ResidualMode::Symbol);
-    assert_symbol_range_parity("cp_direct_symbol", cp_buf.as_page(), &cp_refs, &validity);
+    let page = cp_buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+    assert_ne!(wire_flags(cp_buf.as_bytes()) & FLAG_HAS_CONST_PREFIX, 0);
+    assert_eq!(page.residual_mode(), ResidualMode::Symbol);
+    assert_symbol_range_parity("cp_direct_symbol", page, &cp_refs, &validity);
 }
 
 #[test]
 fn symbol_decode_4q_delta16_unaligned_ranges() {
-    use crate::page::layout::ValidatedLayout;
-
     let no_wd = CodecConfig::default().with_whole_dictionary(false);
     let tails = [
         "summary_report.parquet",
@@ -3461,328 +2958,10 @@ fn symbol_decode_4q_delta16_unaligned_ranges() {
     let d16_buf = FrseCodec::with_config(no_wd)
         .encode_with(EncodeInput::slices(&d16_refs).with_validity(&d16_validity))
         .expect("encode Delta16+Symbol");
-    let ValidatedLayout::Framed(df) = &d16_buf.as_page().layout else {
-        panic!("expected Framed");
-    };
-    assert_eq!(df.header.anchor_mode, AnchorMode::Delta16);
-    assert_eq!(df.header.residual_mode, ResidualMode::Symbol);
-    assert_symbol_range_parity(
-        "delta16_symbol",
-        d16_buf.as_page(),
-        &d16_refs,
-        &d16_validity,
-    );
-}
-
-fn extract_symbol_table_wire(buf: &FrseBuf<Vec<u8>>) -> Vec<u8> {
-    use crate::page::layout::{ResidualLayout, ValidatedLayout};
-    let ValidatedLayout::Framed(f) = buf.as_page().layout else {
-        panic!("expected Framed layout");
-    };
-    let ResidualLayout::Symbol { symbol_table, .. } = f.residuals else {
-        panic!("expected Symbol residual");
-    };
-    symbol_table.slice(buf.as_bytes()).to_vec()
-}
-
-fn open_and_decode_all(buf: &FrseBuf<Vec<u8>>) -> Vec<Vec<u8>> {
-    let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::default())
-        .expect("every page must be 100% self-contained and canonically valid");
-    let mut data = Vec::new();
-    let mut offsets = Vec::new();
-    page.decode().all(&mut data, &mut offsets);
-    offsets
-        .windows(2)
-        .map(|w| data[w[0] as usize..w[1] as usize].to_vec())
-        .collect()
-}
-
-#[test]
-fn frse_encoder_symbol_cache_reuses_and_retrains_on_drift() {
-    use crate::FrseEncoder;
-
-    let mut enc = FrseEncoder::new();
-    let mk_urls = |base: usize| -> Vec<Vec<u8>> {
-        const CATS: [&str; 4] = ["books", "music", "video", "games"];
-        (base..base + 1024)
-            .map(|i| {
-                let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-                format!(
-                    "https://cdn.service-alpha.example.com/v2/catalog/region-{}/{}/item-{:06}?ref=home&lang=en",
-                    h % 19,
-                    CATS[(h as usize) % CATS.len()],
-                    h % 1_000_000,
-                )
-                .into_bytes()
-            })
-            .collect()
-    };
-
-    let p0 = mk_urls(0);
-    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
-    let buf0 = enc
-        .encode(EncodeInput::slices(&p0_refs))
-        .expect("encode p0");
-    assert_eq!(open_and_decode_all(&buf0), p0);
-
-    let p1 = mk_urls(1024);
-    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
-    let buf1 = enc
-        .encode(EncodeInput::slices(&p1_refs))
-        .expect("encode p1");
-    assert_eq!(open_and_decode_all(&buf1), p1);
-    assert_eq!(
-        extract_symbol_table_wire(&buf0),
-        extract_symbol_table_wire(&buf1),
-        "Page 1 with matching distribution must reuse cached SLOT_SYMBOL_TABLE bytes"
-    );
-
-    let p2: Vec<Vec<u8>> = (0..1024)
-        .map(|i| {
-            format!(
-                "SELECT customer_id, order_total FROM warehouse_orders WHERE status = 'SHIPPED' AND shard = {} AND seq = {i:06};",
-                i % 23
-            )
-            .into_bytes()
-        })
-        .collect();
-    let p2_refs: Vec<&[u8]> = p2.iter().map(Vec::as_slice).collect();
-    let buf2 = enc
-        .encode(EncodeInput::slices(&p2_refs))
-        .expect("encode p2");
-    assert_eq!(open_and_decode_all(&buf2), p2);
-    assert_ne!(
-        extract_symbol_table_wire(&buf0),
-        extract_symbol_table_wire(&buf2)
-    );
-}
-
-#[test]
-fn frse_encoder_symbol_cache_respects_non_ascii_and_delta16() {
-    use crate::FrseEncoder;
-
-    let mut enc = FrseEncoder::new();
-    let p0: Vec<Vec<u8>> = (0..1024)
-        .map(|i| {
-            format!(
-                "https://cdn.service-alpha.example.com/v2/catalog/region-{}/item-{i:06}?ref=home",
-                i % 19
-            )
-            .into_bytes()
-        })
-        .collect();
-    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
-    let buf0 = enc
-        .encode(EncodeInput::slices(&p0_refs))
-        .expect("encode p0");
-    assert_eq!(open_and_decode_all(&buf0), p0);
-
-    let p1: Vec<Vec<u8>> = (0..1024)
-        .map(|i| {
-            format!(
-                "https://cdn.service-alpha.example.com/v2/catalog/region-{}/café-résumé-{i:06}?ref=home",
-                i % 19
-            )
-            .into_bytes()
-        })
-        .collect();
-    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
-    let buf1 = enc
-        .encode(EncodeInput::slices(&p1_refs))
-        .expect("encode p1");
-    assert!(!buf1.as_page().is_ascii());
-    assert_eq!(open_and_decode_all(&buf1), p1);
-    assert_ne!(
-        extract_symbol_table_wire(&buf0),
-        extract_symbol_table_wire(&buf1)
-    );
-
-    let mut p2: Vec<Vec<u8>> = (0..1024)
-        .map(|i| {
-            format!(
-                "/var/warehouse/prod/org-{:03}_cluster-{:02}/workspace-{:03}/leaf-{i:06}_snapshot.parquet",
-                i / 16,
-                (i * 7) % 31,
-                i / 8
-            )
-            .into_bytes()
-        })
-        .collect();
-    p2.sort();
-    let p2_refs: Vec<&[u8]> = p2.iter().map(Vec::as_slice).collect();
-    let buf2 = enc
-        .encode(EncodeInput::slices(&p2_refs))
-        .expect("encode p2");
-    assert_eq!(open_and_decode_all(&buf2), p2);
-}
-
-#[test]
-fn frse_encoder_symbol_cache_guards_tiny_page_and_determinism() {
-    use crate::FrseEncoder;
-
-    let mk_urls = |start: usize, count: usize| -> Vec<Vec<u8>> {
-        const CATS: [&str; 4] = ["books", "music", "video", "games"];
-        (start..start + count)
-            .map(|i| {
-                let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-                format!(
-                    "https://cdn.service-alpha.example.com/v2/catalog/region-{}/{}/item-{:06}?ref=home&lang=en",
-                    h % 19,
-                    CATS[(h as usize) % CATS.len()],
-                    h % 1_000_000,
-                )
-                .into_bytes()
-            })
-            .collect()
-    };
-
-    // 1. Tiny Page 0 (< 8 KiB) must not populate the cache and poison Page 1.
-    let mut enc = FrseEncoder::new();
-    let tiny = mk_urls(0, 64);
-    let tiny_refs: Vec<&[u8]> = tiny.iter().map(Vec::as_slice).collect();
-    let buf_tiny = enc
-        .encode(EncodeInput::slices(&tiny_refs))
-        .expect("encode tiny");
-    let big = mk_urls(64, 1024);
-    let big_refs: Vec<&[u8]> = big.iter().map(Vec::as_slice).collect();
-    let buf_big = enc
-        .encode(EncodeInput::slices(&big_refs))
-        .expect("encode big");
-    assert_ne!(
-        extract_symbol_table_wire(&buf_tiny),
-        extract_symbol_table_wire(&buf_big),
-        "tiny Page 0 (< 8 KiB) must not populate symbol_cache for subsequent large pages"
-    );
-
-    // 2. with_symbol_cache(false) and reset_cache() produce byte-identical deterministic output.
-    let p0 = mk_urls(0, 1024);
-    let p1 = mk_urls(1024, 1024);
-    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
-    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
-    let fresh_p1 = FrseCodec::default()
-        .encode(&p1_refs)
-        .expect("fresh encode p1");
-
-    let mut uncached = FrseEncoder::new().with_symbol_cache(false);
-    assert!(!uncached.symbol_cache_enabled());
-    let _ = uncached.encode(EncodeInput::slices(&p0_refs)).expect("p0");
-    let uncached_p1 = uncached.encode(EncodeInput::slices(&p1_refs)).expect("p1");
-    assert_eq!(uncached_p1.as_bytes(), fresh_p1.as_bytes());
-
-    let mut reset_enc = FrseEncoder::new();
-    let _ = reset_enc.encode(EncodeInput::slices(&p0_refs)).expect("p0");
-    reset_enc.reset_cache();
-    let reset_p1 = reset_enc.encode(EncodeInput::slices(&p1_refs)).expect("p1");
-    assert_eq!(reset_p1.as_bytes(), fresh_p1.as_bytes());
-}
-
-#[test]
-fn frse_encoder_symbol_cache_rejects_oversized_table_on_small_trailing_page() {
-    use crate::FrseEncoder;
-
-    const WORDS: [&str; 16] = [
-        "Warehouse",
-        "Customer",
-        "OrderLine",
-        "Shipment",
-        "Invoice",
-        "Catalog",
-        "Payment",
-        "Tracking",
-        "Supplier",
-        "Discount",
-        "Quantity",
-        "Priority",
-        "Manifest",
-        "Terminal",
-        "Dispatch",
-        "Checkout",
-    ];
-    let mut enc_u12 = FrseEncoder::new();
-    let large_u12: Vec<Vec<u8>> = (0u64..4096)
-        .map(|i| {
-            let h = i.wrapping_mul(0x517C_C1B7_2722_0A95) >> 16;
-            format!(
-                "{}:{}|{}#{}@{}[{:05}]?z={}&x={}&q={:04}~END!",
-                WORDS[(h as usize) & 15],
-                WORDS[((h >> 4) as usize) & 15],
-                WORDS[((h >> 8) as usize) & 15],
-                (h >> 12) % 199,
-                WORDS[((h >> 16) as usize) & 15],
-                h % 99_999,
-                (h >> 20) % 29,
-                WORDS[((h >> 24) as usize) & 15],
-                (h >> 28) % 9973,
-            )
-            .into_bytes()
-        })
-        .collect();
-    let large_refs: Vec<&[u8]> = large_u12.iter().map(Vec::as_slice).collect();
-    let buf_large = enc_u12
-        .encode(EncodeInput::slices(&large_refs))
-        .expect("encode large u12");
-    let trailing_refs: Vec<&[u8]> = large_u12[..128].iter().map(Vec::as_slice).collect();
-    let buf_trailing = enc_u12
-        .encode(EncodeInput::slices(&trailing_refs))
-        .expect("encode trailing");
-    assert_eq!(open_and_decode_all(&buf_trailing), large_u12[..128]);
-    assert!(
-        extract_symbol_table_wire(&buf_trailing).len()
-            < extract_symbol_table_wire(&buf_large).len(),
-        "small trailing page must retrain instead of embedding an oversized cached table"
-    );
-}
-
-#[test]
-fn frse_encoder_symbol_cache_preserves_all_ascii_with_unused_non_ascii_long_prefix() {
-    use crate::FrseEncoder;
-
-    // Page 0 has a mix of a non-ASCII LongPrefix group ("café-résumé-...") and an ASCII group
-    // ("alpha-omega-..."), so its cached SymbolTable has a non-ASCII LongPrefix entry.
-    // Page 1 has ONLY the ASCII group: it can hit the cache and MUST keep is_ascii() == true.
-    let mut enc = FrseEncoder::new();
-    let p0: Vec<Vec<u8>> = (0u64..1024)
-        .map(|i| {
-            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-            if i % 2 == 0 {
-                format!(
-                    "café-résumé-long-prefix-segment/region-{}/item-{:06}?ref=home",
-                    h % 19,
-                    h % 1_000_000,
-                )
-                .into_bytes()
-            } else {
-                format!(
-                    "alpha-omega-long-prefix-segment/region-{}/item-{:06}?ref=home",
-                    h % 19,
-                    h % 1_000_000,
-                )
-                .into_bytes()
-            }
-        })
-        .collect();
-    let p0_refs: Vec<&[u8]> = p0.iter().map(Vec::as_slice).collect();
-    let buf0 = enc.encode(EncodeInput::slices(&p0_refs)).expect("p0");
-    assert!(!buf0.as_page().is_ascii());
-
-    let p1: Vec<Vec<u8>> = (1024u64..2048)
-        .map(|i| {
-            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-            format!(
-                "alpha-omega-long-prefix-segment/region-{}/item-{:06}?ref=home",
-                h % 19,
-                h % 1_000_000,
-            )
-            .into_bytes()
-        })
-        .collect();
-    let p1_refs: Vec<&[u8]> = p1.iter().map(Vec::as_slice).collect();
-    let buf1 = enc.encode(EncodeInput::slices(&p1_refs)).expect("p1");
-    assert!(
-        buf1.as_page().is_ascii(),
-        "pure-ASCII Page 1 must preserve FLAG_ALL_ASCII even when cached table has unused non-ASCII entries"
-    );
-    assert_eq!(open_and_decode_all(&buf1), p1);
+    let page = d16_buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
+    assert_eq!(page.residual_mode(), ResidualMode::Symbol);
+    assert_symbol_range_parity("delta16_symbol", page, &d16_refs, &d16_validity);
 }
 
 #[test]

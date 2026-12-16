@@ -961,4 +961,584 @@ mod tests {
             );
         }
     }
+
+    fn expected_slice_range(rows: &[&[u8]], r: std::ops::Range<u32>) -> (Vec<u8>, Vec<u32>) {
+        let mut data = Vec::new();
+        let mut offs = Vec::with_capacity((r.end - r.start) as usize + 1);
+        offs.push(0);
+        for row in &rows[r.start as usize..r.end as usize] {
+            data.extend_from_slice(row);
+            offs.push(narrow(data.len()));
+        }
+        (data, offs)
+    }
+
+    fn assert_non_null_decode_parity(rows: &[&[u8]], page: FrsePage<'_>) {
+        let rc: u32 = narrow(rows.len());
+        let (b_data, b_offs) = expected_slice_range(rows, 0..rc);
+        let (mut p_data, mut p_offs) = (Vec::new(), Vec::new());
+        page.decode().all(&mut p_data, &mut p_offs);
+        assert_eq!((&p_data, &p_offs), (&b_data, &b_offs));
+
+        let mut into_data = vec![0u8; page.total_raw_bytes() as usize];
+        let mut into_offs = vec![0u32; page.row_count() as usize + 1];
+        let n = page
+            .decode()
+            .all_into(&mut into_data, &mut into_offs)
+            .expect("all_into");
+        assert_eq!(n, page.total_raw_bytes());
+        assert_eq!((into_data, into_offs), (b_data, b_offs));
+
+        let mid = rc / 2;
+        for r in [0..rc, 0..mid, mid..rc, (rc / 4)..(rc * 3 / 4).max(rc / 4)] {
+            let expected = expected_slice_range(rows, r.clone());
+            page.decode()
+                .range(r.clone(), &mut p_data, &mut p_offs)
+                .expect("page range");
+            assert_eq!((p_data.clone(), p_offs.clone()), expected);
+            let mut p_val = Vec::new();
+            assert!(!page.decode().validity_range(r, &mut p_val).expect("p val"));
+            assert!(p_val.is_empty());
+        }
+
+        let gather: Vec<u32> = [0, rc - 1, mid, rc / 3, (rc * 2) / 3]
+            .into_iter()
+            .filter(|&i| i < rc)
+            .collect();
+        let (mut i_data, mut i_offs) = (Vec::new(), vec![0u32]);
+        for &idx in &gather {
+            i_data.extend_from_slice(rows[idx as usize]);
+            i_offs.push(narrow(i_data.len()));
+        }
+        page.decode()
+            .indices(&gather, &mut p_data, &mut p_offs)
+            .expect("page indices");
+        assert_eq!((p_data, p_offs), (i_data, i_offs));
+
+        let mut p_row = Vec::new();
+        for &row_id in &gather {
+            let exp = rows[row_id as usize];
+            assert!(page.decode().row(row_id, &mut p_row).expect("p row"));
+            assert_eq!(p_row.as_slice(), exp);
+            assert!(page.rows().is_valid(row_id).expect("is_valid"));
+            let blen = page.rows().byte_len(row_id).expect("byte_len");
+            assert_eq!(blen as usize, exp.len());
+            let mut exact = vec![0u8; blen as usize];
+            assert_eq!(
+                page.decode()
+                    .row_into(row_id, &mut exact)
+                    .expect("row_into"),
+                Some(blen)
+            );
+            assert_eq!(exact, p_row);
+        }
+    }
+
+    #[test]
+    fn open_untrusted_rejects_corrupt_header_and_limits() {
+        use crate::{CodecConfig, FrseCodec};
+
+        let codec = FrseCodec::with_config(CodecConfig::default().with_checksum(true));
+        let rows: Vec<&[u8]> = (0..150)
+            .map(|i| match i % 3 {
+                0 => b"alpha-001".as_slice(),
+                1 => b"beta-002",
+                _ => b"gamma-003",
+            })
+            .collect();
+        let buf = codec.encode(&rows).expect("encode");
+        let wire = buf.as_bytes();
+
+        let hdr_dir_len = buf.as_page().layout.header().header_and_dir_bytes();
+        assert!(matches!(
+            FrsePage::open(&wire[..hdr_dir_len - 1], &DecodeOptions::new()),
+            Err(FrseError::Truncated { .. })
+        ));
+        assert!(matches!(
+            FrsePage::open(wire, &DecodeOptions::new().with_rows_max(10)),
+            Err(FrseError::LimitExceeded { .. })
+        ));
+        assert!(matches!(
+            FrsePage::open(wire, &DecodeOptions::new().with_decoded_bytes_max(10)),
+            Err(FrseError::LimitExceeded { .. })
+        ));
+        let mut bad_crc = wire.to_vec();
+        bad_crc[hdr_dir_len] ^= 0xFF;
+        assert!(matches!(
+            FrsePage::open(&bad_crc, &DecodeOptions::new()),
+            Err(FrseError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn open_untrusted_rejects_corrupt_inner_sections() {
+        use crate::{CodecConfig, EncodeInput, FrseCodec};
+
+        let raw_codec = FrseCodec::with_config(CodecConfig::default().with_checksum(false));
+        let utf8_rows: Vec<&[u8]> = vec!["caf\u{00e9}".as_bytes(); 20];
+        let utf8_buf = raw_codec.encode(&utf8_rows).expect("utf8");
+
+        let mut bad_ascii = utf8_buf.as_bytes().to_vec();
+        let flags = u16::from_le_bytes([bad_ascii[6], bad_ascii[7]]) | FLAG_ALL_ASCII;
+        bad_ascii[6..8].copy_from_slice(&flags.to_le_bytes());
+        assert!(matches!(
+            FrsePage::open(&bad_ascii, &DecodeOptions::new()),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+
+        let mut bad_total = utf8_buf.as_bytes().to_vec();
+        let bad_sum = (utf8_buf.as_page().total_raw_bytes() + 1).to_le_bytes();
+        bad_total[12..16].copy_from_slice(&bad_sum);
+        assert!(matches!(
+            FrsePage::open(&bad_total, &DecodeOptions::new()),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+
+        let mut with_gap = utf8_buf.as_bytes().to_vec();
+        with_gap.push(0x00);
+        assert!(matches!(
+            FrsePage::open(&with_gap, &DecodeOptions::new()),
+            Err(FrseError::TrailingBytes { remaining: 1 })
+        ));
+
+        let framed_storage: Vec<String> = (0..10)
+            .map(|i| format!("row_unique_value_{i:04}"))
+            .collect();
+        let framed_refs: Vec<&[u8]> = framed_storage.iter().map(String::as_bytes).collect();
+        let val_bm = [0b1111_1110u8, 0b0000_0011u8];
+        let framed_buf = raw_codec
+            .encode_with(EncodeInput::slices(&framed_refs).with_validity(&val_bm))
+            .expect("framed");
+        let mut bad_val = framed_buf.as_bytes().to_vec();
+        let val_span = framed_buf
+            .as_page()
+            .layout
+            .validity()
+            .expect("validity section present");
+        bad_val[val_span.offset as usize + val_span.len as usize - 1] |= 0x80;
+        assert!(matches!(
+            FrsePage::open(&bad_val, &DecodeOptions::new()),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+    }
+
+    #[test]
+    fn open_untrusted_accepts_skeleton_nibble16_empty_row_and_rejects_bad_nonempty_len() {
+        use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
+        use crate::page::layout::{
+            SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, WireBlockBuilder,
+        };
+        use crate::util::indexed_packed::write_indexed_packed;
+
+        // Craft a Direct + SkeletonNibble16 page with 2 valid rows:
+        // row 0 has length 4 ("a-00"), row 1 has length 0 (canonical empty row, NO exception).
+        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+        let mut template_bytes = [0u8; 64];
+        template_bytes[0] = b'a';
+        template_bytes[1] = b'-';
+        let skeleton = SkeletonTemplate::from_parts(4, template_bytes, 0b0011); // total_len=4, variable_len=2
+        let mut meta_wire = Vec::new();
+        alphabet.write_wire(&mut meta_wire);
+        skeleton.write_wire(&mut meta_wire);
+
+        let mut row_lens_wire = Vec::new();
+        write_indexed_packed([4u32, 0].as_slice(), &mut row_lens_wire);
+
+        // 1 group (offset = 0) + 1 packed byte for row 0 ("00" -> 0x00).
+        let mut res_wire = Vec::new();
+        res_wire.extend_from_slice(&0u32.to_le_bytes());
+        res_wire.push(0x00);
+
+        let build_skel = |lens: &[u8], res: &[u8], raw_bytes: u32| {
+            let mut wire = Vec::new();
+            let mut b = WireBlockBuilder::new_in(&mut wire, 128, 3);
+            b.push_section(SLOT_RADIX_META, &meta_wire).expect("meta");
+            b.push_section(SLOT_ROW_LENS, lens).expect("row_lens");
+            b.push_section(SLOT_RESIDUALS, res).expect("residuals");
+            b.finish(BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::SkeletonNibble16,
+                FLAG_ALL_ASCII,
+                2,
+                raw_bytes,
+            ))
+            .expect("finish");
+            wire
+        };
+        let wire = build_skel(&row_lens_wire, &res_wire, 4);
+        let page = FrsePage::open(&wire, &DecodeOptions::new())
+            .expect("canonical empty row in SkeletonNibble16 must validate");
+        let (mut data, mut offs) = (Vec::new(), Vec::new());
+        page.decode().all(&mut data, &mut offs);
+        assert_eq!(&data[offs[0] as usize..offs[1] as usize], b"a-00");
+        assert_eq!(&data[offs[1] as usize..offs[2] as usize], b"");
+
+        // Non-empty clean row whose length != template total_len (2 != 4) must still be rejected.
+        let mut bad_lens = Vec::new();
+        write_indexed_packed([4u32, 2].as_slice(), &mut bad_lens);
+        let mut bad_res = Vec::new();
+        bad_res.extend_from_slice(&0u32.to_le_bytes());
+        bad_res.extend_from_slice(&[0x00, 0x00]);
+        let bad_wire = build_skel(&bad_lens, &bad_res, 6);
+        assert!(matches!(
+            FrsePage::open(&bad_wire, &DecodeOptions::new()),
+            Err(FrseError::CorruptBlock {
+                detail: "SkeletonNibble16 clean row length does not match template total_len"
+            })
+        ));
+    }
+
+    #[test]
+    fn delta16_raw_roundtrip_and_corrupt_prefix_len_rejection() {
+        use crate::page::layout::{SLOT_AUX, SLOT_RESIDUALS, SLOT_ROW_LENS, WireBlockBuilder};
+        use crate::util::indexed_packed::write_indexed_packed;
+        use crate::{CodecConfig, FrseCodec};
+
+        let config = CodecConfig::default()
+            .with_checksum(false)
+            .with_whole_dictionary(false);
+        #[cfg(feature = "ablation")]
+        let config = config.with_radix_enabled(false);
+        let codec = FrseCodec::with_config(config);
+        // Sorted shared prefixes with high-entropy binary suffixes force Delta16 + Raw.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let storage: Vec<Vec<u8>> = (0..160)
+            .map(|i| {
+                let mut row =
+                    format!("https://shard-{:02}.example.com/v1/resource/", i / 16).into_bytes();
+                for _ in 0..8 {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    row.push((state >> 56) as u8);
+                }
+                row
+            })
+            .collect();
+        let rows: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let buf = codec.encode(&rows).expect("encode");
+        let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("untrusted");
+        assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
+        assert_eq!(page.residual_mode(), ResidualMode::Raw);
+
+        assert_non_null_decode_parity(&rows, page);
+
+        // Craft a corrupt Delta16 + Raw page where row 0 (group leader) has non-zero plen = 1.
+        let mut rlens_wire = Vec::new();
+        write_indexed_packed([4u32, 4].as_slice(), &mut rlens_wire);
+        let mut plens_wire = Vec::new();
+        write_indexed_packed([1u32, 2].as_slice(), &mut plens_wire);
+        let mut bad = Vec::new();
+        let mut b = WireBlockBuilder::new_in(&mut bad, 64, 3);
+        b.push_section(SLOT_ROW_LENS, &rlens_wire).expect("rlens");
+        b.push_section(SLOT_AUX, &plens_wire).expect("aux");
+        b.push_section(SLOT_RESIDUALS, b"abcde").expect("res");
+        b.finish(BlockHeader::new(
+            AnchorMode::Delta16,
+            ResidualMode::Raw,
+            FLAG_ALL_ASCII,
+            2,
+            8,
+        ))
+        .expect("finish");
+        assert!(matches!(
+            FrsePage::open(&bad, &DecodeOptions::new()),
+            Err(FrseError::CorruptBlock {
+                detail: "Delta16 prefix length exceeds previous or current row length"
+            })
+        ));
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper for corrupt const_prefix wire pages"
+    )]
+    fn build_corrupt_cp_wire(
+        cp: Option<&[u8]>,
+        row_lens: &[u32],
+        aux_plens: Option<&[u32]>,
+        residuals: &[u8],
+        anchor: AnchorMode,
+        res_mode: ResidualMode,
+        flags: u16,
+    ) -> Vec<u8> {
+        use crate::page::layout::{
+            SLOT_AUX, SLOT_CONST_PREFIX, SLOT_RESIDUALS, SLOT_ROW_LENS, WireBlockBuilder,
+        };
+        use crate::util::indexed_packed::write_indexed_packed;
+
+        let mut wire = Vec::new();
+        let mut wb = WireBlockBuilder::new_appending(&mut wire, 64, 4);
+        if let Some(cp_bytes) = cp {
+            wb.push_section(SLOT_CONST_PREFIX, cp_bytes).expect("cp");
+        }
+        let ls = wb.begin_section(SLOT_ROW_LENS);
+        write_indexed_packed(row_lens, wb.buf_mut());
+        wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+        if let Some(plens) = aux_plens {
+            let ax = wb.begin_section(SLOT_AUX);
+            write_indexed_packed(plens, wb.buf_mut());
+            wb.finish_section(SLOT_AUX, ax).expect("aux");
+        }
+        wb.push_section(SLOT_RESIDUALS, residuals).expect("res");
+        let total: u32 = row_lens.iter().sum();
+        let count = u32::try_from(row_lens.len()).expect("len fits u32");
+        wb.finish(BlockHeader::new(anchor, res_mode, flags, count, total))
+            .expect("finish");
+        wire
+    }
+
+    #[test]
+    fn const_prefix_wire_corruption_rejected() {
+        use crate::page::layout::{
+            FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CONST_PREFIX,
+            FLAG_RADIX_MULTI_PREFIX,
+        };
+
+        let opts = DecodeOptions::new();
+        let cp_ascii = FLAG_ALL_ASCII | FLAG_HAS_CONST_PREFIX;
+        type CorruptCpCase<'a> = (&'a [u8], &'a [u32], Option<&'a [u32]>, &'a [u8], AnchorMode);
+        let corrupt_cases: &[CorruptCpCase<'_>] = &[
+            (b"prefix_8", &[4, 10], None, b"ab", AnchorMode::Direct),
+            (b"abcd", &[0, 6], None, b"xy", AnchorMode::Direct),
+            (&[0xFF, b'a'], &[3], None, b"x", AnchorMode::Direct),
+            (b"abcd", &[6, 4], Some(&[0, 1]), b"xy", AnchorMode::Delta16),
+        ];
+        for &(cp, lens, aux, res, anchor) in corrupt_cases {
+            let bad = build_corrupt_cp_wire(
+                Some(cp),
+                lens,
+                aux,
+                res,
+                anchor,
+                ResidualMode::Raw,
+                cp_ascii,
+            );
+            assert!(matches!(
+                FrsePage::open(&bad, &opts),
+                Err(FrseError::CorruptBlock { .. })
+            ));
+        }
+        let bad_flag_cases: &[(ResidualMode, u16, Option<&[u8]>)] = &[
+            (
+                ResidualMode::Nibble16,
+                FLAG_HAS_CONST_PREFIX | FLAG_RADIX_MULTI_PREFIX,
+                Some(b"ab"),
+            ),
+            (ResidualMode::Empty, FLAG_HAS_CONST_PREFIX, Some(b"ab")),
+            (
+                ResidualMode::Raw,
+                FLAG_HAS_CONST_PREFIX | FLAG_ALL_NULL,
+                Some(b"ab"),
+            ),
+            (ResidualMode::Raw, FLAG_CONST_PREFIX_ALLOWS_EMPTY, None),
+            (ResidualMode::Raw, FLAG_HAS_CONST_PREFIX, Some(b"")),
+        ];
+        for &(mode, flags, cp_opt) in bad_flag_cases {
+            let buf =
+                build_corrupt_cp_wire(cp_opt, &[4], None, b"xy", AnchorMode::Direct, mode, flags);
+            assert!(matches!(
+                FrsePage::open(&buf, &opts),
+                Err(FrseError::InvalidHeader | FrseError::CorruptBlock { .. })
+            ));
+        }
+    }
+
+    fn build_single_row_symbol_lp_wire(
+        table: &SymbolTable,
+        stream: &[u8],
+        tok_count: u32,
+        row_len: u32,
+    ) -> Vec<u8> {
+        use crate::page::layout::{
+            SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, WireBlockBuilder,
+        };
+        use crate::util::indexed_packed::write_indexed_packed;
+
+        let mut table_wire = Vec::new();
+        table.write_wire(&mut table_wire);
+        let mut res_wire = Vec::new();
+        let stream_len = u32::try_from(stream.len()).expect("stream len fits u32");
+        res_wire.extend_from_slice(&stream_len.to_le_bytes());
+        res_wire.extend_from_slice(stream);
+        write_indexed_packed([tok_count].as_slice(), &mut res_wire);
+        let mut wire = Vec::new();
+        let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 3);
+        wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)
+            .expect("table");
+        let ls = wb.begin_section(SLOT_ROW_LENS);
+        write_indexed_packed([row_len].as_slice(), wb.buf_mut());
+        wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+        wb.push_section(SLOT_RESIDUALS, &res_wire).expect("res");
+        wb.finish(BlockHeader::new(
+            AnchorMode::Direct,
+            ResidualMode::Symbol,
+            FLAG_ALL_ASCII,
+            1,
+            row_len,
+        ))
+        .expect("finish");
+        wire
+    }
+
+    #[test]
+    fn symbol_long_prefix_wire_corruption_rejected() {
+        // 1. `code >= body_count` at token index >= 1 (both U8 and U12).
+        for (width, stream) in [
+            (SymbolWidth::U8, vec![0u8, 2u8]),
+            (SymbolWidth::U12, vec![0u8, 0x20, 0x00]),
+        ] {
+            let cap = symbol_table_capacity(width, 3);
+            let mut lens_pad = vec![0u8; cap];
+            let mut table16 = vec![[0u8; 16]; cap];
+            lens_pad[0] = 1;
+            table16[0][0] = b'a';
+            lens_pad[1] = 1;
+            table16[1][0] = b'b';
+            let table = SymbolTable::new_with_long_prefixes(
+                width,
+                lens_pad,
+                table16,
+                2,
+                1,
+                (vec![0, 17], b"long_prefix_17_bb".to_vec()),
+            );
+            let wire = build_single_row_symbol_lp_wire(&table, &stream, 2, 18);
+            assert!(matches!(
+                FrsePage::open(&wire, &DecodeOptions::new()),
+                Err(FrseError::CorruptBlock { .. })
+            ));
+        }
+
+        // 2. Non-ASCII `LongPrefix` with `FLAG_ALL_ASCII == 1`.
+        let cap = symbol_table_capacity(SymbolWidth::U8, 2);
+        let mut lens_pad = vec![0u8; cap];
+        let mut table16 = vec![[0u8; 16]; cap];
+        lens_pad[0] = 1;
+        table16[0][0] = b'a';
+        let mut non_ascii_lp = b"non_ascii_prefix_".to_vec();
+        non_ascii_lp[0] = 0xFF;
+        let table = SymbolTable::new_with_long_prefixes(
+            SymbolWidth::U8,
+            lens_pad,
+            table16,
+            1,
+            1,
+            (vec![0, 17], non_ascii_lp),
+        );
+        let wire = build_single_row_symbol_lp_wire(&table, &[1u8], 1, 17);
+        assert!(matches!(
+            FrsePage::open(&wire, &DecodeOptions::new()),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+    }
+
+    fn encode_test_rmp_aux(prefixes: &[&[u8]], ids: &[u32]) -> Vec<u8> {
+        use crate::codecs::mini_block::MiniBlockIds;
+
+        let mut out = u16::try_from(prefixes.len())
+            .expect("prefix count fits u16")
+            .to_le_bytes()
+            .to_vec();
+        let mut off = 0u32;
+        out.extend_from_slice(&off.to_le_bytes());
+        for p in prefixes {
+            off += u32::try_from(p.len()).expect("len fits u32");
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        for p in prefixes {
+            out.extend_from_slice(p);
+        }
+        MiniBlockIds::encode(ids, prefixes.len())
+            .expect("ids")
+            .write_indexed_wire(&mut out);
+        out
+    }
+
+    fn build_test_rmp_page(
+        rmeta: &[u8],
+        aux: &[u8],
+        row_lens: &[u32],
+        flags: u16,
+        anchor: AnchorMode,
+        mode: ResidualMode,
+    ) -> Vec<u8> {
+        use crate::page::layout::{
+            SLOT_AUX, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, WireBlockBuilder,
+        };
+        use crate::util::indexed_packed::write_indexed_packed;
+
+        let mut wire = Vec::new();
+        let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 4);
+        if matches!(mode, ResidualMode::Nibble16) {
+            wb.push_section(SLOT_RADIX_META, rmeta).expect("meta");
+        }
+        let ls = wb.begin_section(SLOT_ROW_LENS);
+        write_indexed_packed(row_lens, wb.buf_mut());
+        wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+        wb.push_section(SLOT_AUX, aux).expect("aux");
+        wb.push_section(SLOT_RESIDUALS, &[0x12u8]).expect("res");
+        wb.finish(BlockHeader::new(
+            anchor,
+            mode,
+            flags,
+            2,
+            row_lens.iter().sum(),
+        ))
+        .expect("finish");
+        wire
+    }
+
+    #[test]
+    fn radix_multi_prefix_wire_corruption_rejected() {
+        use crate::codecs::radix::Alphabet16;
+        use crate::page::layout::{FLAG_HAS_EXCEPTIONS, FLAG_RADIX_MULTI_PREFIX};
+
+        let opts = DecodeOptions::new();
+        let mut m = [0u64; 4];
+        for &b in b"0123456789abcdef" {
+            m[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        }
+        let mut rmeta = Vec::new();
+        Alphabet16::from_mask(m).write_wire(&mut rmeta);
+
+        let rmp_ascii = FLAG_ALL_ASCII | FLAG_RADIX_MULTI_PREFIX;
+        let aux_bad_cnt = encode_test_rmp_aux(&[b"ab"], &[0, 0]);
+        let aux_two = encode_test_rmp_aux(&[b"", b"abc"], &[1, 0]);
+        let aux_non_ascii = encode_test_rmp_aux(&[b"", &[0xFF, b'a']], &[1, 0]);
+
+        for (aux, lens) in [
+            (aux_bad_cnt.as_slice(), [4u32, 2].as_slice()),
+            (aux_two.as_slice(), [0u32, 2].as_slice()),
+            (aux_two.as_slice(), [2u32, 2].as_slice()),
+            (aux_non_ascii.as_slice(), [4u32, 0].as_slice()),
+        ] {
+            let bad = build_test_rmp_page(
+                &rmeta,
+                aux,
+                lens,
+                rmp_ascii,
+                AnchorMode::Direct,
+                ResidualMode::Nibble16,
+            );
+            assert!(matches!(
+                FrsePage::open(&bad, &opts),
+                Err(FrseError::CorruptBlock { .. })
+            ));
+        }
+        for (anchor, mode, flags) in [
+            (AnchorMode::Delta16, ResidualMode::Nibble16, rmp_ascii),
+            (
+                AnchorMode::Direct,
+                ResidualMode::Raw,
+                rmp_ascii | FLAG_HAS_EXCEPTIONS,
+            ),
+        ] {
+            let bad = build_test_rmp_page(&rmeta, &aux_two, &[5, 0], flags, anchor, mode);
+            assert!(matches!(
+                FrsePage::open(&bad, &opts),
+                Err(FrseError::InvalidHeader)
+            ));
+        }
+    }
 }

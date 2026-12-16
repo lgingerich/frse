@@ -28,6 +28,7 @@ mod columnar_io;
 mod complexity_invariants;
 mod memory_bounds;
 mod nullability;
+mod page_parity;
 mod property_differential;
 mod query_surface;
 mod roundtrip;

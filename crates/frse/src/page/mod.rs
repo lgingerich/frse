@@ -37,9 +37,6 @@ mod search;
 mod tile;
 mod validate;
 
-#[cfg(test)]
-mod tests;
-
 use crate::errors::FrseError;
 pub use codec::{AnchorMode, EncodeInput, FrseCodec, ResidualMode};
 pub use decode::PageDecoder;
