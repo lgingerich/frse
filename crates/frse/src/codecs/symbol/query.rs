@@ -66,6 +66,44 @@ impl NeedleHeads {
     }
 }
 
+/// Reversed last 16 bytes of each `IN` target, sorted and deduplicated, for
+/// [`SymbolTable::build_in_suffix_verdicts`].
+#[derive(Debug, Clone)]
+pub(crate) struct NeedleTails(Box<[NeedleHead]>);
+
+impl NeedleTails {
+    pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
+        let mut tails: Vec<NeedleHead> = targets
+            .iter()
+            .map(|&target| NeedleHead {
+                head: rev_tail_be_case::<IGNORE_ASCII_CASE>(target),
+                len: narrow(target.len().min(PHRASE_BYTES)),
+            })
+            .collect();
+        tails.sort_unstable();
+        tails.dedup();
+        Self(tails.into_boxed_slice())
+    }
+}
+
+/// Reversed last `<= 16` bytes of `bytes`, left-aligned in a big-endian `u128` (the last byte
+/// sits in bits `120..128`), optionally ASCII-lowercased.
+#[inline(always)]
+fn rev_tail_be_case<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
+    let mut rev = [0u8; PHRASE_BYTES];
+    let len = bytes.len().min(PHRASE_BYTES);
+    let tail = &bytes[bytes.len() - len..];
+    for i in 0..len {
+        let b = tail[len - 1 - i];
+        rev[i] = if IGNORE_ASCII_CASE {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        };
+    }
+    u128::from_be_bytes(rev)
+}
+
 /// The first 16 bytes of `bytes`, zero-padded, as a big-endian `u128`: numeric order is the
 /// lexicographic order of the padded bytes, and byte `i` sits in bits `120 - 8i..128 - 8i`.
 #[inline(always)]
@@ -953,6 +991,60 @@ impl SymbolTable {
                 check_head(norm, len)
             },
             |phrase| check_head(head_be_case::<IGNORE_ASCII_CASE>(phrase), PHRASE_BYTES),
+        )
+    }
+
+    /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
+    ///
+    /// A row's final token of decoded length `L` can end a matching target only if its last
+    /// `min(L, 16)` bytes match the suffix of at least one target of length `>= min(L, 16)`.
+    #[must_use]
+    pub(crate) fn build_in_suffix_verdicts<'v>(
+        &self,
+        tails: &NeedleTails,
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        self.build_in_suffix_verdicts_case::<false>(tails, buffer)
+    }
+
+    /// Build per-symbol last-token [`Verdict`] table for O(1) ASCII case-insensitive
+    /// `filter_in(targets)` rejection.
+    #[must_use]
+    pub(crate) fn build_in_suffix_ignore_ascii_case_verdicts<'v>(
+        &self,
+        tails: &NeedleTails,
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        self.build_in_suffix_verdicts_case::<true>(tails, buffer)
+    }
+
+    fn build_in_suffix_verdicts_case<'v, const IGNORE_ASCII_CASE: bool>(
+        &self,
+        tails: &NeedleTails,
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        let tails = &*tails.0;
+        let check_tail = |rev_be: u128, check_len: usize| {
+            let mask = high_bytes_mask(check_len);
+            let phrase = rev_be & mask;
+            let run_start = tails.partition_point(|needle| needle.head < phrase);
+            let is_suffix = tails[run_start..]
+                .iter()
+                .take_while(|needle| needle.head & mask == phrase)
+                .any(|needle| usize::from(needle.len) >= check_len);
+            if is_suffix {
+                Verdict::Undecided
+            } else {
+                Verdict::Reject
+            }
+        };
+        self.fill_verdicts_dual(
+            buffer,
+            |phrase, len| {
+                let bytes = phrase.to_be_bytes();
+                check_tail(rev_tail_be_case::<IGNORE_ASCII_CASE>(&bytes[..len]), len)
+            },
+            |phrase| check_tail(rev_tail_be_case::<IGNORE_ASCII_CASE>(phrase), PHRASE_BYTES),
         )
     }
 

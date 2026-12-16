@@ -2419,3 +2419,206 @@ fn simd_miniblock_tiled_mask_decode_and_pruner_range_bounds() {
     assert_eq!(out_mask, out_idx);
     assert_eq!(off_mask, off_idx);
 }
+
+#[test]
+fn direct_raw_contains_rejects_boundary_straddles_and_handles_ranges() {
+    // High-entropy payloads force `Direct + Raw` while embedding boundary-straddling "STRADDLE"
+    // across row[i] ("...STRA") + row[i+1] ("DDLE..."), plus real interior hits.
+    let mut rng = TestRng::new(0x5EED_CAFE_1234_5678);
+    let mut rand_bytes = |n: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            // Avoid 'S'/'s' so random bytes cannot accidentally create "STRADDLE".
+            let mut b = ((rng.next_u64() >> 32) & 0xFF) as u8;
+            if b == b'S' || b == b's' {
+                b = b'X';
+            }
+            out.push(b);
+        }
+        out
+    };
+    let mut var_rows: Vec<Vec<u8>> = Vec::with_capacity(600);
+    for i in 0..600 {
+        let row = match i % 67 {
+            0 => b"".to_vec(),
+            1 => {
+                let mut r = rand_bytes(80 + (i % 13));
+                r.extend_from_slice(b"STRA");
+                r
+            }
+            2 => {
+                let mut r = b"DDLE".to_vec();
+                r.extend_from_slice(&rand_bytes(80 + (i % 11)));
+                r
+            }
+            3 => {
+                let mut r = rand_bytes(40 + (i % 7));
+                r.extend_from_slice(b"STRADDLE");
+                r.extend_from_slice(&rand_bytes(40));
+                r
+            }
+            4 => {
+                let mut r = rand_bytes(40 + (i % 5));
+                r.extend_from_slice(b"stRaDdLe");
+                r.extend_from_slice(&rand_bytes(40));
+                r
+            }
+            _ => rand_bytes(80 + (i % 17)),
+        };
+        var_rows.push(row);
+    }
+    let mut const_rows: Vec<Vec<u8>> = Vec::with_capacity(600);
+    for i in 0..600 {
+        let row = match i % 61 {
+            0 => {
+                let mut r = rand_bytes(92);
+                r.extend_from_slice(b"STRA");
+                r
+            }
+            1 => {
+                let mut r = b"DDLE".to_vec();
+                r.extend_from_slice(&rand_bytes(92));
+                r
+            }
+            2 => {
+                let mut r = rand_bytes(44);
+                r.extend_from_slice(b"STRADDLE");
+                r.extend_from_slice(&rand_bytes(44));
+                r
+            }
+            3 => {
+                let mut r = rand_bytes(44);
+                r.extend_from_slice(b"StRaDdLe");
+                r.extend_from_slice(&rand_bytes(44));
+                r
+            }
+            _ => rand_bytes(96),
+        };
+        assert_eq!(row.len(), 96);
+        const_rows.push(row);
+    }
+
+    let codec = FrseCodec::default();
+    for (name, rows) in [("var_raw", &var_rows), ("const_raw", &const_rows)] {
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let block = codec.encode(&refs).unwrap();
+        let page = block.as_page();
+        assert_eq!(
+            (page.anchor_mode(), page.residual_mode()),
+            (AnchorMode::Direct, ResidualMode::Raw),
+            "{name} must select Direct+Raw"
+        );
+        let expected: Vec<Option<Vec<u8>>> = rows.iter().cloned().map(Some).collect();
+        let mut out = Vec::new();
+        for ignore_case in [false, true] {
+            let mut f = page.filter();
+            if ignore_case {
+                f = f.ignore_ascii_case();
+            }
+            f.contains(b"STRADDLE", &mut out).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &out,
+                |r| {
+                    if ignore_case {
+                        r.windows(8).any(|w| w.eq_ignore_ascii_case(b"STRADDLE"))
+                    } else {
+                        r.windows(8).any(|w| w == b"STRADDLE")
+                    }
+                },
+                &format!("{name}/contains/ci={ignore_case}"),
+            );
+
+            // Also verify unaligned sub-range `with_row_range(67..181)` across group boundaries.
+            let mut rf = page.filter().with_row_range(67..181);
+            if ignore_case {
+                rf = rf.ignore_ascii_case();
+            }
+            rf.contains(b"STRADDLE", &mut out).unwrap();
+            for row_idx in 67..181usize {
+                let got = ((out[(row_idx - 67) / 64] >> ((row_idx - 67) % 64)) & 1) == 1;
+                let want = if ignore_case {
+                    rows[row_idx]
+                        .windows(8)
+                        .any(|w| w.eq_ignore_ascii_case(b"STRADDLE"))
+                } else {
+                    rows[row_idx].windows(8).any(|w| w == b"STRADDLE")
+                };
+                assert_eq!(got, want, "{name}/range/row={row_idx}/ci={ignore_case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn in_values_shared_prefix_suffix_bloom_and_row_lz_parity() {
+    // 1) Shared-prefix URLs -> `Direct+Symbol` (exercises `NeedleTails` + `WordBloom` `FromEnd`).
+    let sym_rows: Vec<Vec<u8>> = (0..300)
+        .map(|i| {
+            format!(
+                "https://shared-prefix.example.com/api/v1/resource/item_{i:04}_payload_{:08x}",
+                i * 2654435761usize
+            )
+            .into_bytes()
+        })
+        .collect();
+    // 2) Repetitive long JSON rows -> `Direct+RowLz` (exercises `filter_in_direct_row_lz`).
+    let lz_rows: Vec<Vec<u8>> = (0..200)
+        .map(|i| {
+            format!(
+                "{{\"id\":\"item_{i:04}_{:08x}\",\"body\":\"{}\"}}",
+                i * 2654435761usize,
+                "repeated_json_payload_0123456789abcdef_".repeat(80)
+            )
+            .into_bytes()
+        })
+        .collect();
+
+    let codec = FrseCodec::default();
+    for (name, rows, want_res) in [
+        ("symbol", &sym_rows, ResidualMode::Symbol),
+        ("row_lz", &lz_rows, ResidualMode::RowLz),
+    ] {
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let block = codec.encode(&refs).unwrap();
+        let page = block.as_page();
+        assert_eq!(
+            (page.anchor_mode(), page.residual_mode()),
+            (AnchorMode::Direct, want_res),
+            "{name} layout mismatch"
+        );
+        let mut needles_owned: Vec<Vec<u8>> = (0..25)
+            .map(|k| rows[(k * 7) % rows.len()].clone())
+            .collect();
+        for k in 0..175 {
+            let mut miss = rows[k % rows.len()].clone();
+            let last = miss.len() - 1;
+            miss[last] ^= 0x01;
+            needles_owned.push(miss);
+        }
+        let needles: Vec<&[u8]> = needles_owned.iter().map(Vec::as_slice).collect();
+        let expected: Vec<Option<Vec<u8>>> = rows.iter().cloned().map(Some).collect();
+        let mut out = Vec::new();
+        for ignore_case in [false, true] {
+            let mut f = page.filter();
+            if ignore_case {
+                f = f.ignore_ascii_case();
+            }
+            f.in_values(&needles, &mut out).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &out,
+                |r| {
+                    if ignore_case {
+                        needles.iter().any(|&n| r.eq_ignore_ascii_case(n))
+                    } else {
+                        needles.contains(&r)
+                    }
+                },
+                &format!("{name}/shared_prefix_in200/ci={ignore_case}"),
+            );
+        }
+    }
+}

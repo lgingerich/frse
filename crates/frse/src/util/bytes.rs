@@ -1191,6 +1191,127 @@ pub(crate) const NEEDLE_HASH_SET_MIN: usize = 5;
 
 const EMPTY_SLOT_INDEX: u32 = u32::MAX;
 
+/// Fast 64-bit integer mixer (Murmur3 `fmix64` finalizer) for 1-word Bloom prefiltering.
+#[inline(always)]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^ (x >> 33)
+}
+
+#[inline(always)]
+fn read_window_word<const IGNORE_ASCII_CASE: bool>(bytes: &[u8], width: u8, from_end: bool) -> u64 {
+    let w = if width == 8 {
+        let off = if from_end { bytes.len() - 8 } else { 0 };
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    } else {
+        let off = if from_end { bytes.len() - 4 } else { 0 };
+        u64::from(u32::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+        ]))
+    };
+    if IGNORE_ASCII_CASE {
+        ascii_lower_word(w)
+    } else {
+        w
+    }
+}
+
+/// L1-resident register-blocked Bloom filter (2 bits inside one `u64` word, capped at 4 KiB) over
+/// a discriminating 4- or 8-byte window (`FromStart` or `FromEnd`).
+///
+/// Rejects >99% of non-matching rows with a single unaligned word load + L1 bit test before
+/// hashing the full row slice.
+struct WordBloom {
+    words: Vec<u64>,
+    mask: u64,
+    /// `0` = disabled (`min_len < 4`), `4` = 4-byte window, `8` = 8-byte window.
+    width: u8,
+    from_end: bool,
+}
+
+impl WordBloom {
+    const DISABLED: Self = Self {
+        words: Vec::new(),
+        mask: 0,
+        width: 0,
+        from_end: false,
+    };
+
+    #[inline(always)]
+    fn insert_word(words: &mut [u64], mask: u64, word: u64) {
+        let h = mix64(word);
+        let idx = u64_to_usize(h & mask);
+        let bits = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
+        words[idx] |= bits;
+    }
+
+    fn build<'a, const IGNORE_ASCII_CASE: bool>(
+        count: usize,
+        min_len: usize,
+        mut get: impl FnMut(usize) -> &'a [u8],
+    ) -> Self {
+        if count < NEEDLE_HASH_SET_MIN || min_len < 4 {
+            return Self::DISABLED;
+        }
+        let width: u8 = if min_len >= 8 { 8 } else { 4 };
+        // Choose `FromStart` vs `FromEnd` via a 256-bit diversity sketch so shared-prefix workloads
+        // (URLs, JSON, paths) automatically index the high-entropy suffix.
+        let (mut start_sketch, mut end_sketch) = ([0u64; 4], [0u64; 4]);
+        for i in 0..count {
+            let s = get(i);
+            let hs = mix64(read_window_word::<IGNORE_ASCII_CASE>(s, width, false));
+            start_sketch[(hs & 3) as usize] |= 1u64 << ((hs >> 2) & 63);
+            let he = mix64(read_window_word::<IGNORE_ASCII_CASE>(s, width, true));
+            end_sketch[(he & 3) as usize] |= 1u64 << ((he >> 2) & 63);
+        }
+        let from_end = mask_popcount(end_sketch) > mask_popcount(start_sketch);
+        // Capped at 512 u64s (4 KiB) to stay L1d-resident; at K=200 gives ~0.015% FP rate.
+        let num_words = (count.saturating_mul(2)).next_power_of_two().clamp(16, 512);
+        let mask = (num_words - 1) as u64;
+        let mut words = vec![0u64; num_words];
+        for i in 0..count {
+            let w = read_window_word::<IGNORE_ASCII_CASE>(get(i), width, from_end);
+            Self::insert_word(&mut words, mask, w);
+        }
+        Self {
+            words,
+            mask,
+            width,
+            from_end,
+        }
+    }
+
+    #[inline(always)]
+    fn may_contain<const IGNORE_ASCII_CASE: bool>(&self, bytes: &[u8]) -> bool {
+        if self.width == 0 {
+            return true;
+        }
+        if bytes.len() < usize::from(self.width) {
+            return false;
+        }
+        let w = read_window_word::<IGNORE_ASCII_CASE>(bytes, self.width, self.from_end);
+        let h = mix64(w);
+        let idx = u64_to_usize(h & self.mask);
+        let bits = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
+        (self.words[idx] & bits) == bits
+    }
+}
+
 #[derive(Clone, Copy)]
 struct NeedleSlot {
     hash: u64,
@@ -1211,6 +1332,7 @@ impl NeedleSlot {
 pub(crate) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
     needles: &'a [&'a [u8]],
     slots: Vec<NeedleSlot>,
+    bloom: WordBloom,
     mask: u64,
     len_mask: u64,
     min_len: u64,
@@ -1235,6 +1357,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
             return Self {
                 needles,
                 slots: Vec::new(),
+                bloom: WordBloom::DISABLED,
                 mask: 0,
                 len_mask: 0,
                 min_len: u64::MAX,
@@ -1254,12 +1377,14 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
             return Self {
                 needles,
                 slots: Vec::new(),
+                bloom: WordBloom::DISABLED,
                 mask: 0,
                 len_mask,
                 min_len: min_len as u64,
                 max_len: max_len as u64,
             };
         }
+        let bloom = WordBloom::build::<IGNORE_ASCII_CASE>(needles.len(), min_len, |i| needles[i]);
         let cap = (needles.len().saturating_mul(2))
             .next_power_of_two()
             .max(16);
@@ -1291,6 +1416,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
         Self {
             needles,
             slots,
+            bloom,
             mask,
             len_mask,
             min_len: min_len as u64,
@@ -1330,6 +1456,9 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
             return self.needles.iter().any(|&n| {
                 n.len() == candidate.len() && slices_eq_case::<IGNORE_ASCII_CASE>(candidate, n)
             });
+        }
+        if !self.bloom.may_contain::<IGNORE_ASCII_CASE>(candidate) {
+            return false;
         }
         let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(candidate);
         let clen = u32::try_from(candidate.len()).unwrap_or(u32::MAX);
@@ -1550,6 +1679,7 @@ pub(crate) struct PackedNeedleSet {
     /// `(start, end, decoded_rlen)` per entry.
     entries: Vec<(u32, u32, u32)>,
     slots: Vec<NeedleSlot>,
+    bloom: WordBloom,
     mask: u64,
     len_mask: u64,
     min_rlen: u32,
@@ -1557,40 +1687,7 @@ pub(crate) struct PackedNeedleSet {
 }
 
 impl PackedNeedleSet {
-    /// Build a membership set from `(packed_buf, entries)` where each entry is
-    /// `(start, end, decoded_rlen)`.
-    #[must_use]
-    pub(crate) fn new(buf: Vec<u8>, entries: Vec<(u32, u32, u32)>) -> Self {
-        if entries.is_empty() {
-            return Self {
-                buf,
-                entries,
-                slots: Vec::new(),
-                mask: 0,
-                len_mask: 0,
-                min_rlen: u32::MAX,
-                max_rlen: 0,
-            };
-        }
-        let mut len_mask = 0u64;
-        let mut min_rlen = u32::MAX;
-        let mut max_rlen = 0u32;
-        for &(_, _, rlen) in &entries {
-            len_mask |= 1u64 << (rlen as usize).min(63);
-            min_rlen = min_rlen.min(rlen);
-            max_rlen = max_rlen.max(rlen);
-        }
-        if entries.len() < NEEDLE_HASH_SET_MIN || entries.len() >= EMPTY_SLOT_INDEX as usize {
-            return Self {
-                buf,
-                entries,
-                slots: Vec::new(),
-                mask: 0,
-                len_mask,
-                min_rlen,
-                max_rlen,
-            };
-        }
+    fn build_slots(buf: &[u8], entries: &[(u32, u32, u32)]) -> (Vec<NeedleSlot>, u64) {
         let cap = (entries.len().saturating_mul(2))
             .next_power_of_two()
             .max(16);
@@ -1620,10 +1717,57 @@ impl PackedNeedleSet {
                 pos = (pos + 1) & u64_to_usize(mask);
             }
         }
+        (slots, mask)
+    }
+
+    /// Build a membership set from `(packed_buf, entries)` where each entry is
+    /// `(start, end, decoded_rlen)`.
+    #[must_use]
+    pub(crate) fn new(buf: Vec<u8>, entries: Vec<(u32, u32, u32)>) -> Self {
+        if entries.is_empty() {
+            return Self {
+                buf,
+                entries,
+                slots: Vec::new(),
+                bloom: WordBloom::DISABLED,
+                mask: 0,
+                len_mask: 0,
+                min_rlen: u32::MAX,
+                max_rlen: 0,
+            };
+        }
+        let mut len_mask = 0u64;
+        let mut min_rlen = u32::MAX;
+        let mut max_rlen = 0u32;
+        let mut min_packed_len = usize::MAX;
+        for &(s, e, rlen) in &entries {
+            len_mask |= 1u64 << (rlen as usize).min(63);
+            min_rlen = min_rlen.min(rlen);
+            max_rlen = max_rlen.max(rlen);
+            min_packed_len = min_packed_len.min((e - s) as usize);
+        }
+        if entries.len() < NEEDLE_HASH_SET_MIN || entries.len() >= EMPTY_SLOT_INDEX as usize {
+            return Self {
+                buf,
+                entries,
+                slots: Vec::new(),
+                bloom: WordBloom::DISABLED,
+                mask: 0,
+                len_mask,
+                min_rlen,
+                max_rlen,
+            };
+        }
+        let bloom = WordBloom::build::<false>(entries.len(), min_packed_len, |i| {
+            let (s, e, _) = entries[i];
+            &buf[s as usize..e as usize]
+        });
+        let (slots, mask) = Self::build_slots(&buf, &entries);
         Self {
             buf,
             entries,
             slots,
+            bloom,
             mask,
             len_mask,
             min_rlen,
@@ -1654,6 +1798,9 @@ impl PackedNeedleSet {
             return self.entries.iter().any(|&(s, e, erlen)| {
                 erlen == rlen && &self.buf[s as usize..e as usize] == packed
             });
+        }
+        if !self.bloom.may_contain::<false>(packed) {
+            return false;
         }
         let hash =
             fast_hash_bytes::<false>(packed) ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
