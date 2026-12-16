@@ -231,4 +231,4 @@ Additional header invariants:
 
 ## 3. Verification & Determinism
 
-Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, hardened untrusted-input rejection, and `RowLz` wire safety are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, `crates/frse/tests/integration/row_lz.rs`, and `crates/frse/src/block/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.
+Canonical wire determinism, bit-flip CRC32C detection at every offset, `O(1)` zero-copy `FrsePage` fast paths, hardened untrusted-input rejection, and `RowLz` wire safety are verified by `crates/frse/tests/integration/wire_golden.rs`, `crates/frse/tests/integration/wire_safety.rs`, `crates/frse/tests/integration/row_lz.rs`, and `crates/frse/src/page/encode/wire_cost.rs::tests::golden_wire_cost_parity_across_all_modes_and_nullability`.

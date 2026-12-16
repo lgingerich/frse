@@ -8,9 +8,9 @@ The `frse` library (`crates/frse/`) implements **FRSE** (*Framed Residual String
 
 ## Two-Layer Orthogonal Layout Summary
 
-Every `FRSE` page uses a compact `16 + 4*k`-byte header + bitmask section directory (`Copy`, `O(1)` open; `k = popcount(section_mask) <= 8`) exposing two physical layouts in [`ValidatedLayout`](../crates/frse/src/block/layout.rs):
+Every `FRSE` page uses a compact `16 + 4*k`-byte header + bitmask section directory (`Copy`, `O(1)` open; `k = popcount(section_mask) <= 8`) exposing two physical layouts in [`ValidatedLayout`](../crates/frse/src/page/layout.rs):
 
-- **`ValidatedLayout::WholeDictionary`**: Deduplicates repeated rows into a recursive sorted-unique `Framed` [`FrsePage`](../crates/frse/src/block/page/mod.rs) in `[1] DICT_PAGE` (`FLAG_SORTED_UNIQUE`, nesting depth `<= 1`, no inner validity/checksum) paired with `O(1)` 64-row `MiniBlockIds` in `[2] DICT_IDS`. Small or incompressible dictionaries stay zero-copy flat `Direct + Raw` (preserving `WholeDictView::flat_bytes_range()`); larger structured dictionaries recursively reuse the full framed codec (`const_prefix`, `Delta16`, `Radix`, `Symbol` with `LongPrefix`) with zero duplicate anchor codec code.
+- **`ValidatedLayout::WholeDictionary`**: Deduplicates repeated rows into a recursive sorted-unique `Framed` [`FrsePage`](../crates/frse/src/page/mod.rs) in `[1] DICT_PAGE` (`FLAG_SORTED_UNIQUE`, nesting depth `<= 1`, no inner validity/checksum) paired with `O(1)` 64-row `MiniBlockIds` in `[2] DICT_IDS`. Small or incompressible dictionaries stay zero-copy flat `Direct + Raw` (preserving `WholeDictView::flat_bytes_range()`); larger structured dictionaries recursively reuse the full framed codec (`const_prefix`, `Delta16`, `Radix`, `Symbol` with `LongPrefix`) with zero duplicate anchor codec code.
 - **`ValidatedLayout::Framed`**: Encodes rows via orthogonal prefix framing plus one block-uniform residual codec:
   - **Prefix framing:** Optional global `[3] CONST_PREFIX` (`Direct` or `Delta16`), in-stream 16-row `Delta16` prefix lengths in `[5] AUX` (4 independent quarters per 64-row SIMD group; backward-skip `O(|row_r|)` random access within 16 rows), or `Direct + RadixMultiPrefix` (`[5] AUX` prefix table + `MiniBlockIds`, `2..=256` prefixes paired with `Radix` tails).
   - **Uniform residual codec (`[7] RESIDUALS`):** `SkeletonNibble16`, `Nibble16`, or `Radix64` (with `[2] RADIX_META` and optional PFOR `RadixExceptions` in `[6] EXCEPTIONS`), `Symbol` (`U8`/`U12` 16B-phrase table in `[1] SYMBOL_TABLE`, with optional Token-0 `LongPrefix` tier `17..=272 B` on `Direct` pages), `RowLz` (strict-`O(1)` random-access preset-dictionary row-local LZ77 for long JSON/HTML/blob strings), `Raw`, or `Empty`.
@@ -22,13 +22,13 @@ Every `FRSE` page uses a compact `16 + 4*k`-byte header + bitmask section direct
 
 Every framed page trains **at most one** `SymbolTable` (zero trial BPE tournaments):
 
-1. **Inspect (`block/encode/inspect.rs`):** Single unified byte-budgeted sampler (`<= 128 KiB`). Uses exact full-block inspection when `N <= 512 && total_raw <= 128 KiB`, and otherwise collects `C_eff(N, avg_len)` golden-ratio-jittered 64-row strata (bitmap-guided over non-zero `u64` validity words when `valid_count * 2 < N`). Computes in a single pass over the sampled chunks: Chao2 cross-chunk cardinality, 64-row `MiniBlockIds` constant/sparse stats, candidate `sample_const_prefix`, post-`const_prefix` unigram Shannon entropy `H_0` and alphabet size `|Sigma|`, exact post-`const_prefix` `Delta16` savings and `prefix_lens` wire estimate, and a valid-only `RadixSample` (including `tail_byte_mask` for tail-filtered Radix gating).
-2. **Zero-BPE 3-Tier Algebraic Plan (`block/encode/select.rs` + `block/wire_cost.rs`):** Runs in `< 50 µs` over `AnchorSample` without touching `EncodeScratch` or BPE:
+1. **Inspect (`page/encode/inspect.rs`):** Single unified byte-budgeted sampler (`<= 128 KiB`). Uses exact full-block inspection when `N <= 512 && total_raw <= 128 KiB`, and otherwise collects `C_eff(N, avg_len)` golden-ratio-jittered 64-row strata (bitmap-guided over non-zero `u64` validity words when `valid_count * 2 < N`). Computes in a single pass over the sampled chunks: Chao2 cross-chunk cardinality, 64-row `MiniBlockIds` constant/sparse stats, candidate `sample_const_prefix`, post-`const_prefix` unigram Shannon entropy `H_0` and alphabet size `|Sigma|`, exact post-`const_prefix` `Delta16` savings and `prefix_lens` wire estimate, and a valid-only `RadixSample` (including `tail_byte_mask` for tail-filtered Radix gating).
+2. **Zero-BPE 3-Tier Algebraic Plan (`page/encode/select.rs` + `page/encode/wire_cost.rs`):** Runs in `< 50 µs` over `AnchorSample` without touching `EncodeScratch` or BPE:
    - **Tier 0 (`WholeDictionary`):** Hard cardinality/byte/uniqueness caps plus an algebraic wire comparison between recursive `WholeDictionary(MiniBlockIds + sorted dict_page)` (pricing flat, post-`const_prefix` `Direct`, and post-`const_prefix` sorted `Delta16`) and the post-`const_prefix` `Framed` wire floor (bounded by Shannon's `8 / H_0` ceiling on small near-uniform alphabets and irreducible `Symbol` framing overhead). Mid-encode budget aborts fall cleanly through to Tier 1/2.
    - **Tier 1 (Tail-Filtered Prefix-Aware `Radix`):** When `tail_admits_radix()`, prices `(const_prefix +) Direct + Radix`, `RadixMultiPrefix + Radix`, and `(const_prefix +) Delta16 + Radix` via zero-allocation `CountingPforSink`. High-entropy winners (passing the Shannon bigram `H1` + 8-gram uniqueness gate) emit immediately at 500–1,000 MB/s without touching BPE; low-entropy Radix bounds are forwarded to Tier 2 as `DeferredRadix` so structured fixed-length templates (e.g., `SkeletonNibble16`) compete cleanly against `Delta16 + Symbol`.
    - **Tier 2 (`Delta16` vs `Direct`):** Compares post-`const_prefix` `Delta16` savings against zero-BPE `< 50 µs` `LongPrefix` savings estimation (`long_prefix::estimate_sample_savings`) and any deferred Tier-1 Radix bounds, plus an exact full-block wire-floor guard (`skip_symbol`) skipping `SymbolTable::train` on tiny blocks that provably cannot amortize it.
-3. **Unified Estimate (`block/encode/estimate.rs`):** `FrseEncoder::estimate` runs the identical zero-BPE `plan_block`, then recursively estimates `WholeDictionary`'s sorted `dict_page`, returns Tier-1 `RadixFast` directly from `CountingPforSink`, or sizes Tier-2 `Direct`/`Delta16` via one bounded coprime-strided block-wide sample (`visit_strided_rows` + `LongRowTiler`) and at most one out-of-sample `SymbolTable::probe_wire_sizes` call plus an untiled strided `RowLz` probe when rows admit `RowLz`.
-4. **Execute & Emit (`block/page/encode.rs` + `block/encode/{anchor,residual,radix_prefix}.rs` + `block/layout.rs`):** Streams sections directly into `WireBlockBuilder` (`begin_section` / `buf_mut` / `finish_section` with LIFO `BuilderCheckpoint` rollback). Tier-2 pages run at most one `SymbolTable::train` (or reuse `FrseEncoder`'s in-memory cached `SymbolTable` across pages while still embedding `[1] SYMBOL_TABLE` for 100% self-contained pages, retraining automatically on unseen bytes or >15% ratio drift), comparing exact emitted bytes against any `DeferredRadix`, `RowLz` (gated by a 5% margin over `Symbol` to preserve SIMD decode speed), and `Raw` via checkpoint rollback; `all_ascii` is fused into the framing/emission passes.
+3. **Unified Estimate (`page/encode/estimate.rs`):** `FrseEncoder::estimate` runs the identical zero-BPE `plan_block`, then recursively estimates `WholeDictionary`'s sorted `dict_page`, returns Tier-1 `RadixFast` directly from `CountingPforSink`, or sizes Tier-2 `Direct`/`Delta16` via one bounded coprime-strided block-wide sample (`visit_strided_rows` + `LongRowTiler`) and at most one out-of-sample `SymbolTable::probe_wire_sizes` call plus an untiled strided `RowLz` probe when rows admit `RowLz`.
+4. **Execute & Emit (`page/encode/{mod,anchor,residual,radix_prefix}.rs` + `page/layout.rs`):** Streams sections directly into `WireBlockBuilder` (`begin_section` / `buf_mut` / `finish_section` with LIFO `BuilderCheckpoint` rollback). Tier-2 pages run at most one `SymbolTable::train` (or reuse `FrseEncoder`'s in-memory cached `SymbolTable` across pages while still embedding `[1] SYMBOL_TABLE` for 100% self-contained pages, retraining automatically on unseen bytes or >15% ratio drift), comparing exact emitted bytes against any `DeferredRadix`, `RowLz` (gated by a 5% margin over `Symbol` to preserve SIMD decode speed), and `Raw` via checkpoint rollback; `all_ascii` is fused into the framing/emission passes.
 
 ## Module Boundaries
 
@@ -42,7 +42,7 @@ crates/frse-arrow           ──▶ frse (Apache Arrow adapter isolated outsid
 tests/integration           ──▶ frse, plus the same bench modules via #[path]
 ```
 
-Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`block` → `codecs` → `util`), sharing standalone `config.rs` and `errors.rs`:
+Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`page` → `codecs` → `util`), sharing standalone `config.rs` and `errors.rs`:
 
 - **Top-level:**
   - `lib.rs`: Crate docs, module tree, and curated public API re-exports (`FrseEncoder`, `FrseCodec`, `FrseBuf`, `FrsePage`, `CodecConfig`, `EncodeInput`, `DecodeOptions`, `SizeEstimate`, `FrseError`, `PageDecoder`, `PageFilter`, `PagePruner`, `PageRows`, `WholeDictView`, `ColumnOffset`), the `BLOCK_ROWS_MAX` / `BLOCK_UNCOMPRESSED_BYTES_MAX` constants, plus `#[doc(hidden)]` inspection enums (`AnchorMode`, `ResidualMode`, `SymbolWidth`).
@@ -56,6 +56,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`), checked `WireReader` cursor, and 64-element Frame-of-Reference packed `u32` group primitives.
   - `util/indexed_packed.rs`: Zero-copy directory-indexed 64-element FoR `IndexedPackedU32<'a>` view (`O(1)` open, `O(1)` `value_at` / `offset_at` / `group_cum`) and direct writers (`write_indexed_packed`, `write_indexed_packed_u32_constant`, `write_indexed_packed_u32_lens`).
   - `util/input.rs`: Sealed `ColumnOffset` (`i32`/`u32`/`i64`), zero-copy `RowSource<'a>` trait, `SliceRows`, `FlatRows`, and `ViewRows` (`EncodeInput::views`, 16-byte German-string views).
+  - `util/like.rs`: Shared SQL `LIKE` / `ILIKE` pattern parser, pre-filter planner, and linear-time matcher.
   - `util/sample.rs`: Shared Tier-0 deterministic strided row sampling (`visit_strided_rows`, `for_each_coprime_phase`, `golden_coprime_step`, bitmap-guided sparse-NULL Bresenham + fallback) and byte-proportional `LongRowTiler`.
 - **Tier 1 — `codecs/`** (self-contained compression building blocks; depend only on `util/` and `config.rs`):
   - `codecs/mod.rs`: Codec tier facade.
@@ -73,33 +74,30 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
       - `train/mod.rs`: Single-call `SymbolTable::train` (`U8`-native-first vs `U12` tournament, `<= 256`-symbol `U8` promotion, exact `u12_wire_floor` skip, 8 KiB incompressible-binary bitset fast-reject) plus `SymbolTable::probe_wire_sizes` for `estimate.rs`.
       - `train/long_prefix.rs`: `< 50 µs` 4-byte prefilter + sorted LCP-interval Token-0 `LongPrefix` miner (`17..=272 B`), `LongPrefixMatcher`, and zero-BPE `estimate_sample_savings`.
       - `train/sample.rs`: Single-pass `ByteScan`, proportional `extra` budgeting, evenly-strided long-row tiling, unbiased sub-striding, and zero-allocation golden-coprime progressive traversal (`for_each_strided_budget`).
-      - `train/bpe.rs`: Reusable `BpeWorkspace` / `CandidateTable` / `FlatPhraseSet` / `PairTable` and Good-Turing symbol pruning primitives.
+      - `train/workspace.rs`: Reusable `BpeWorkspace` / `CandidateTable` / `FlatPhraseSet` / `PairTable` and Good-Turing symbol pruning primitives.
       - `train/lpm_bpe.rs`: Unified `U8`/`U12` progressive geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) aligned with `PhraseIndex` + `Short2Scratch` greedy encoding, with Round-0 byte-bigram and Round-1 `short2`-only fast paths.
     - `codecs/symbol/encode.rs`: Greedy longest-match encoder (`SymbolEncoder`) with Token-0 `LongPrefix` fast-path appending directly into wire buffers.
     - `codecs/symbol/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA, exact-slice RA) handling optional Token-0 `LongPrefix` expansion.
     - `codecs/symbol/wire.rs`: `SymbolTable` serialization (`HAS_LONG_PREFIXES_FLAG = 0x80`), deserialization, and bounded stream validation.
     - `codecs/symbol/query.rs`: First-token `Verdict` tables, word-skipping `selection_mask`+`validity` verdict scanners, backward `O(suffix_len)` `ends_with` early exits, ASCII-CI NFA & early-exit helpers, and homomorphic Shift-And `NfaFilter` (for both `Direct + Symbol` and compressed-domain `Delta16 + Symbol` via `step_tokens_prefix`).
-- **Tier 2 — `block/`** (core `FrseEncoder`, `FrseCodec`, `FrseBuf`, & `FrsePage` orchestration):
-  - `block/mod.rs`: `AnchorMode` (`Direct`, `Delta16`, `WholeDictionary`), `ResidualMode`, `FrseCodec`, `EncodeInput` (`slices`, `offsets`, `views`), and stage constants (`DELTA16_GROUP_SIZE = 16`).
-  - `block/layout.rs`: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) header + bitmask section directory, `DecodeOptions`, `ValidatedLayout`, and `WireBlockBuilder` (direct section emission + LIFO `BuilderCheckpoint` rollback).
-  - `block/wire_cost.rs`: Single source of truth for exact wire-size formulas shared by the algebraic planner, estimator, and direct emitters.
-  - `block/encode/`:
-    - `block/encode/mod.rs`: Shared anchor compaction thresholds (`COMPACT_ANCHOR_MIN_BYTES`) and small-block config adjustment (`effective_block_config`).
-    - `block/encode/inspect.rs`: Unified 64-row jittered stratified sampler (`AnchorSample`, bitmap-guided sparse-NULL discovery, post-`const_prefix` entropy & `Delta16` telemetry) and Chao2 cardinality extrapolation.
-    - `block/encode/select.rs`: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`, `plan_block_scaled`) and shared `estimate_best_radix_count`.
-    - `block/encode/estimate.rs`: Unified block-wide wire-size estimation (`estimate_block_mode`) built directly on `plan_block`, powering `FrseEncoder::estimate`.
-    - `block/encode/anchor.rs`: `WholeDictionary` dedup/sort with budget-divergence abort, exact `const_prefix` verification, and single-pass `Delta16` prefix-length encoding with fused `all_ascii`.
-    - `block/encode/radix_prefix.rs`: Backward-from-tail `RadixMultiPrefix` discovery, zero-BPE sample sizing (`estimate_radix_multi_prefix_sample`), and direct-to-wire emission.
-    - `block/encode/residual.rs`: Stage 2 direct-to-`WireBlockBuilder` residual emitters (`SkeletonNibble16`, `Nibble16`, `Radix64`, embedded/shared `Symbol`, `RowLz`, `Raw`, `Empty`) with checkpoint rollback.
-  - `block/page/`:
-    - `block/page/mod.rs`: Zero-copy `FrsePage<'a>`, generic buffer owner `FrseBuf<B>`, `WholeDictView<'a>`, `RadixMultiPrefixView<'a>`, `RawPayloadView<'a>`, and borrowed view facades.
-    - `block/page/encode.rs`: `FrseEncoder` (`encode`, `encode_into`, `estimate`), stateless `FrseCodec::encode` / `encode_with`, recursive `WholeDictionary` `dict_page` emitter, and direct-to-`WireBlockBuilder` framed emitters.
-    - `block/page/validate.rs`: Panic-free `O(wire_bytes)` untrusted page validator (`FrsePage::open`), including recursive `DICT_PAGE` depth `<= 1` and `FLAG_SORTED_UNIQUE` verification.
-    - `block/page/decode.rs`: `PageDecoder` (`all`, `all_into`, `row`, `row_into`, `range`, `append_range`, `indices`, `mask`, `mask_range`, validity slice/gather), including `Delta16` backward-skip `O(|row_r|)` RA and 4-quarter SIMD bulk decode.
-    - `block/page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade/TLS/scope, `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `delta16.rs`, `radix.rs`, `rows.rs`).
-    - `block/page/prune.rs`: `PagePruner` (`might_contain*`) and `FrsePage::compute_min_max`.
-    - `block/page/rows.rs`: `PageRows` `O(1)` / early-exit single-row predicates (`is_valid`, `byte_len`, `byte_lengths`, `byte_lengths_range`, `eq`, `ne`).
-  - `block/like.rs`: Shared SQL `LIKE` / `ILIKE` pattern parser and linear-time matcher.
+- **Tier 2 — `page/`** (core `FrseEncoder`, `FrseCodec`, `FrseBuf`, & `FrsePage` orchestration):
+  - `page/mod.rs`: Zero-copy `FrsePage<'a>`, generic buffer owner `FrseBuf<B>`, `WholeDictView<'a>`, `RadixMultiPrefixView<'a>`, `RawPayloadView<'a>`, and borrowed view facades.
+  - `page/codec.rs`: `AnchorMode` (`Direct`, `Delta16`, `WholeDictionary`), `ResidualMode`, `FrseCodec`, `EncodeInput` (`slices`, `offsets`, `views`), and stage constants (`DELTA16_GROUP_SIZE = 16`).
+  - `page/layout.rs`: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) header + bitmask section directory, `DecodeOptions`, `ValidatedLayout`, and `WireBlockBuilder` (direct section emission + LIFO `BuilderCheckpoint` rollback).
+  - `page/encode/`:
+    - `page/encode/mod.rs`: `FrseEncoder` (`encode`, `encode_into`, `estimate`), stateless `FrseCodec::encode` / `encode_with`, recursive `WholeDictionary` `dict_page` emitter, direct-to-`WireBlockBuilder` framed emitters, and shared small-block config adjustment (`effective_block_config`).
+    - `page/encode/wire_cost.rs`: Single source of truth for exact wire-size formulas shared by the algebraic planner, estimator, and direct emitters.
+    - `page/encode/inspect.rs`: Unified 64-row jittered stratified sampler (`AnchorSample`, bitmap-guided sparse-NULL discovery, post-`const_prefix` entropy & `Delta16` telemetry) and Chao2 cardinality extrapolation.
+    - `page/encode/select.rs`: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`, `plan_block_scaled`) and shared `estimate_best_radix_count`.
+    - `page/encode/estimate.rs`: Unified block-wide wire-size estimation (`estimate_block_mode`) built directly on `plan_block`, powering `FrseEncoder::estimate`.
+    - `page/encode/anchor.rs`: `WholeDictionary` dedup/sort with budget-divergence abort, exact `const_prefix` verification, and single-pass `Delta16` prefix-length encoding with fused `all_ascii`.
+    - `page/encode/radix_prefix.rs`: Backward-from-tail `RadixMultiPrefix` discovery, zero-BPE sample sizing (`estimate_radix_multi_prefix_sample`), and direct-to-wire emission.
+    - `page/encode/residual.rs`: Stage 2 direct-to-`WireBlockBuilder` residual emitters (`SkeletonNibble16`, `Nibble16`, `Radix64`, embedded/shared `Symbol`, `RowLz`, `Raw`, `Empty`) with checkpoint rollback.
+  - `page/validate.rs`: Panic-free `O(wire_bytes)` untrusted page validator (`FrsePage::open`), including recursive `DICT_PAGE` depth `<= 1` and `FLAG_SORTED_UNIQUE` verification.
+  - `page/decode.rs`: `PageDecoder` (`all`, `all_into`, `row`, `row_into`, `range`, `append_range`, `indices`, `mask`, `mask_range`, validity slice/gather), including `Delta16` backward-skip `O(|row_r|)` RA and 4-quarter SIMD bulk decode.
+  - `page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade/TLS/scope, `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `delta16.rs`, `radix.rs`, `fallback.rs`).
+  - `page/prune.rs`: `PagePruner` (`might_contain*`) and `FrsePage::compute_min_max`.
+  - `page/rows.rs`: `PageRows` `O(1)` / early-exit single-row predicates (`is_valid`, `byte_len`, `byte_lengths`, `byte_lengths_range`, `eq`, `ne`).
 
 ## Design Tradeoffs
 

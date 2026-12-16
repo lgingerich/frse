@@ -528,7 +528,7 @@ const _: () = assert!(
         .is_some()
 );
 // `DECODE_BUFFER_PADDING` is checked where its size matters: against the widest SIMD store at
-// each use site (`codecs/symbol/mod.rs`, `block/page/decode.rs`).
+// each use site (`codecs/symbol/mod.rs`, `page/decode.rs`).
 const _: () = assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() >= 256);
 const _: () =
     assert!(*CodecConfig::SYMBOLS_MAX_RANGE.start() <= *CodecConfig::SYMBOLS_MAX_RANGE.end());

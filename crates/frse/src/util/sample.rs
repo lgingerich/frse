@@ -1,6 +1,6 @@
 //! Tier-0 deterministic strided sampling and byte-proportional long-row tiling primitives shared
 //! by symbol dictionary training (`codecs::symbol::train`) and block-wide mode estimation
-//! (`block::encode::select`).
+//! (`page::encode::select`).
 
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::util::bitmap::{BITMAP_WORD_BITS, validity_word};
