@@ -147,7 +147,9 @@ macro_rules! impl_arrow_byte_view_array {
                     self.data_buffers().iter().map(Buffer::as_slice).collect();
                 #[cfg(target_endian = "little")]
                 let raw_views = {
-                    let (chunks, remainder) = self.views().inner().as_slice().as_chunks::<16>();
+                    let byte_len = self.views().len() * 16;
+                    let (chunks, remainder) =
+                        self.views().inner().as_slice()[..byte_len].as_chunks::<16>();
                     assert!(
                         remainder.is_empty(),
                         "ScalarBuffer<u128> byte length must be a multiple of 16"
@@ -481,12 +483,13 @@ impl FrsePageArrowExt for FrsePage<'_> {
         &self,
         indices: &[u32],
     ) -> Result<StringViewArray, FrseArrowError> {
-        let (raw_views, buffers) = if self.total_raw_bytes() == 0 {
-            for &row_id in indices {
-                if row_id >= self.row_count() {
-                    return Err(FrseError::IdOutOfBounds { id: row_id }.into());
-                }
+        let row_count = self.row_count();
+        for &row_id in indices {
+            if row_id >= row_count {
+                return Err(FrseError::IdOutOfBounds { id: row_id }.into());
             }
+        }
+        let (raw_views, buffers) = if self.total_raw_bytes() == 0 {
             (vec![0u128; indices.len()], Vec::new())
         } else if let Some(wd) = self.whole_dictionary() {
             page_whole_dict_take_views::<true>(&wd, indices)?

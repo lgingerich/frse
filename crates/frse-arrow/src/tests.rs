@@ -1121,3 +1121,445 @@ fn single_pass_string_views_reject_invalid_and_split_utf8() {
         "long-valid-ascii-row-to-force-outlined-buffer"
     );
 }
+
+fn wire_section_span(wire: &[u8], slot: u8) -> Option<(usize, usize)> {
+    let mask = wire[5];
+    if (mask & (1u8 << slot)) == 0 {
+        return None;
+    }
+    let mut offset = 16 + 4 * (mask.count_ones() as usize);
+    let mut entry_idx = 0usize;
+    for s in 0u8..8 {
+        if (mask & (1u8 << s)) == 0 {
+            continue;
+        }
+        let pos = 16 + entry_idx * 4;
+        let len = u32::from_le_bytes(wire[pos..pos + 4].try_into().unwrap()) as usize;
+        if s == slot {
+            return Some((offset, len));
+        }
+        offset += len;
+        entry_idx += 1;
+    }
+    None
+}
+
+fn make_incompressible_ascii_rows(count: usize, seed: u64) -> Vec<Vec<u8>> {
+    let mut state = seed;
+    let mut next_byte = || -> u8 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        b'!' + u8::try_from((state >> 33) % 90).unwrap()
+    };
+    (0..count)
+        .map(|i| {
+            let len = 14 + (i % 7);
+            (0..len).map(|_| next_byte()).collect()
+        })
+        .collect()
+}
+
+/// Forged `open_trusted` `Direct + Raw` pages with mismatched `ROW_LENS` `group_cum` or
+/// `total_raw_bytes` must return `Err(CorruptBlock)` on view decodes rather than producing an
+/// invalid `StringViewArray`.
+#[test]
+fn open_trusted_corrupt_framed_views_rejected_without_invalid_utf8() {
+    let codec = FrseCodec::default();
+    let storage = make_incompressible_ascii_rows(66, 0xCAFE_BABE_1234_5678);
+    let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+    let buf = codec.encode(&refs).unwrap();
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(page.residual_mode(), frse::ResidualMode::Raw);
+
+    let (rl_off, _rl_len) = wire_section_span(buf.as_bytes(), 4).unwrap();
+    assert_eq!(buf.as_bytes()[rl_off], 2, "ROW_LENS must use Indexed mode");
+
+    // Corrupt group 1's cumulative offset in ROW_LENS (entry 1 at rl_off + 1 + 8 + 4) so
+    // `offset_at(66) - offset_at(0)` disagrees with the sum of individual row lengths.
+    let mut forged = buf.as_bytes().to_vec();
+    let g1_cum_pos = rl_off + 1 + 8 + 4;
+    let orig_cum = u32::from_le_bytes(forged[g1_cum_pos..g1_cum_pos + 4].try_into().unwrap());
+    let new_cum = orig_cum + 4;
+    forged[g1_cum_pos..g1_cum_pos + 4].copy_from_slice(&new_cum.to_le_bytes());
+
+    let trusted = FrsePage::open_trusted(&forged).unwrap();
+    assert!(matches!(
+        trusted.to_string_view_array(),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    assert!(matches!(
+        trusted.range_to_string_view_array(60..66),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+
+    // Also deflate `header.total_raw_bytes` by 4 while leaving ROW_LENS intact.
+    let mut forged_total = buf.as_bytes().to_vec();
+    let orig_total = u32::from_le_bytes(forged_total[12..16].try_into().unwrap());
+    forged_total[12..16].copy_from_slice(&(orig_total - 4).to_le_bytes());
+    let trusted_total = FrsePage::open_trusted(&forged_total).unwrap();
+    assert!(matches!(
+        trusted_total.to_string_view_array(),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+}
+
+/// `validate_utf8_views` locally rejects malformed view layouts (offset/buf_idx/prefix mismatch,
+/// trailing data, non-zero inline padding, out-of-line view with `has_outlined == false`, and
+/// split multi-byte UTF-8 boundaries) without relying on upstream decoder invariants.
+#[test]
+fn validate_utf8_views_locally_rejects_malformed_and_split_views() {
+    use crate::decode::validate_utf8_views;
+
+    let data = b"0123456789abcdef";
+    let make_ool = |len: u32, prefix: [u8; 4], buf_idx: u32, offset: u32| -> u128 {
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&len.to_le_bytes());
+        raw[4..8].copy_from_slice(&prefix);
+        raw[8..12].copy_from_slice(&buf_idx.to_le_bytes());
+        raw[12..16].copy_from_slice(&offset.to_le_bytes());
+        u128::from_le_bytes(raw)
+    };
+
+    let valid_ool = make_ool(16, *b"0123", 0, 0);
+    assert!(validate_utf8_views(&[valid_ool], data, true).is_ok());
+
+    // Out-of-line view when `has_outlined == false`.
+    assert!(matches!(
+        validate_utf8_views(&[valid_ool], &[], false),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    // Non-zero `buf_idx`.
+    assert!(matches!(
+        validate_utf8_views(&[make_ool(16, *b"0123", 1, 0)], data, true),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    // Wrong `offset != running_off`.
+    assert!(matches!(
+        validate_utf8_views(&[make_ool(13, *b"0123", 0, 1)], data, true),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    // Wrong 4-byte prefix.
+    assert!(matches!(
+        validate_utf8_views(&[make_ool(16, *b"XXXX", 0, 0)], data, true),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    // Trailing uncovered bytes (`running_off != data.len()`).
+    assert!(matches!(
+        validate_utf8_views(&[make_ool(13, *b"0123", 0, 0)], data, true),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    // Inline view with non-zero trailing padding.
+    let mut bad_inline = [0u8; 16];
+    bad_inline[0..4].copy_from_slice(&2u32.to_le_bytes());
+    bad_inline[4..6].copy_from_slice(b"ok");
+    bad_inline[15] = 1;
+    assert!(matches!(
+        validate_utf8_views(&[u128::from_le_bytes(bad_inline)], &[], false),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    // Out-of-line view ending mid-UTF-8 codepoint (`"0123456789ab" + [0xC3] | [0xA9]`).
+    let mut split_data = b"0123456789ab".to_vec();
+    split_data.extend_from_slice(&[0xC3, 0xA9]);
+    let v0 = make_ool(13, *b"0123", 0, 0);
+    let mut v1_raw = [0u8; 16];
+    v1_raw[0..4].copy_from_slice(&1u32.to_le_bytes());
+    v1_raw[4] = 0xA9;
+    assert!(matches!(
+        validate_utf8_views(&[v0, u128::from_le_bytes(v1_raw)], &split_data, true),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+}
+
+fn build_flat_whole_dict_66_entries(split_utf8_at_64: bool) -> FrseBuf<Vec<u8>> {
+    // 66 distinct incompressible entries sorted lexicographically; repeated 12x -> WholeDictionary
+    // with a flat Direct+Raw embedded DICT_PAGE whose ROW_LENS uses `Indexed` mode (`count > 64`).
+    let mut dict: Vec<Vec<u8>> = make_incompressible_ascii_rows(66, 0x1357_2468_ABCD_EF01);
+    dict.sort();
+    dict.dedup();
+    assert_eq!(dict.len(), 66);
+    if split_utf8_at_64 {
+        // Make entry 63 end with 0xC3 and entry 64 start with 0xA9 (preserving sorted order),
+        // so concatenated `dict_data` is valid UTF-8 ("é") while the true boundary splits it.
+        dict[63].push(0xC3);
+        let mut e64 = vec![0xA9];
+        e64.extend_from_slice(&dict[64]);
+        dict[64] = e64;
+        dict[65] = "é_valid_utf8_entry_65_tail".as_bytes().to_vec();
+    } else {
+        // All entries valid UTF-8, with entry 64 starting with multi-byte `"é"`.
+        dict[64] = "é_valid_utf8_entry_64_tail".as_bytes().to_vec();
+        dict[65] = "ê_valid_utf8_entry_65_tail".as_bytes().to_vec();
+    }
+    let mut rows: Vec<&[u8]> = Vec::with_capacity(66 * 12);
+    for _ in 0..12 {
+        for entry in &dict {
+            rows.push(entry.as_slice());
+        }
+    }
+    let buf = FrseCodec::default().encode(&rows).unwrap();
+    let wd = buf.as_page().whole_dictionary().unwrap();
+    assert!(wd.dictionary_data().is_some(), "DICT_PAGE must be flat");
+    assert_eq!(wd.dictionary_count(), 66);
+    buf
+}
+
+/// Forged `open_trusted` `WholeDictionary` pages whose flat `DICT_PAGE` `ROW_LENS` `group_cum`
+/// disagrees with `copy_flat_dictionary_offsets` (either hiding a split UTF-8 boundary or
+/// shifting sparse lookups mid-codepoint) must return `Err(...)` across every string decoder.
+#[test]
+fn open_trusted_corrupt_whole_dict_offsets_rejected_without_invalid_utf8() {
+    // Case A: split UTF-8 between entry 63 (..0xC3) and entry 64 (0xA9..); forge `group_cum(1)`
+    // by -1 so `dictionary_offset(64)` lands on a char boundary while `copy_flat_dictionary_offsets`
+    // splits the codepoint.
+    let split_buf = build_flat_whole_dict_66_entries(true);
+    let (dict_off, dict_len) = wire_section_span(split_buf.as_bytes(), 1).unwrap();
+    let (rl_rel, _) =
+        wire_section_span(&split_buf.as_bytes()[dict_off..dict_off + dict_len], 4).unwrap();
+    let g1_cum_pos = dict_off + rl_rel + 1 + 8 + 4;
+
+    let mut forged_split = split_buf.as_bytes().to_vec();
+    let orig_cum = u32::from_le_bytes(forged_split[g1_cum_pos..g1_cum_pos + 4].try_into().unwrap());
+    forged_split[g1_cum_pos..g1_cum_pos + 4].copy_from_slice(&(orig_cum - 1).to_le_bytes());
+
+    let p = FrsePage::open_trusted(&forged_split).unwrap();
+    let mask_all = vec![u64::MAX; (p.row_count() as usize).div_ceil(64)];
+    assert!(p.to_dictionary_string_array().is_err());
+    assert!(p.to_string_view_array().is_err());
+    assert!(p.to_string_array().is_err());
+    assert!(p.to_large_string_array().is_err());
+    assert!(p.range_to_string_array(0..p.row_count()).is_err());
+    assert!(p.range_to_string_view_array(0..p.row_count()).is_err());
+    assert!(p.take_to_string_array(&[63, 64]).is_err());
+    assert!(p.take_to_string_view_array(&[63, 64]).is_err());
+    assert!(p.mask_to_string_array(&mask_all).is_err());
+    assert!(p.mask_to_string_view_array(&mask_all).is_err());
+
+    // Case B: valid UTF-8 dictionary where `group_cum(1)` is forged by +1 (landing on 0xA9 inside
+    // `"é"`), which would corrupt sparse `offset_and_len_at(64)` lookups in `take`/`range`.
+    let valid_buf = build_flat_whole_dict_66_entries(false);
+    let (vdict_off, vdict_len) = wire_section_span(valid_buf.as_bytes(), 1).unwrap();
+    let (vrl_rel, _) =
+        wire_section_span(&valid_buf.as_bytes()[vdict_off..vdict_off + vdict_len], 4).unwrap();
+    let vg1_cum_pos = vdict_off + vrl_rel + 1 + 8 + 4;
+
+    let mut forged_shift = valid_buf.as_bytes().to_vec();
+    let v_orig = u32::from_le_bytes(
+        forged_shift[vg1_cum_pos..vg1_cum_pos + 4]
+            .try_into()
+            .unwrap(),
+    );
+    forged_shift[vg1_cum_pos..vg1_cum_pos + 4].copy_from_slice(&(v_orig + 1).to_le_bytes());
+    let p_shift = FrsePage::open_trusted(&forged_shift).unwrap();
+    let take_many: Vec<u32> = std::iter::repeat_n(64u32, 120).collect();
+    assert!(matches!(
+        p_shift.to_string_array(),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    assert!(matches!(
+        p_shift.take_to_string_array(&take_many),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    assert!(matches!(
+        p_shift.range_to_string_array(0..p_shift.row_count()),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+}
+
+/// Encoding a valid Arrow `StringViewArray` or `BinaryViewArray` whose `ScalarBuffer<u128>`
+/// wraps a backing `Buffer` with trailing non-multiple-of-16 bytes must succeed without panicking.
+#[test]
+fn encode_arrow_byte_view_array_with_non_multiple_of_16_backing_buffer() {
+    use arrow_buffer::ScalarBuffer;
+
+    let codec = FrseCodec::default();
+    let values = vec![
+        Some("short"),
+        None,
+        Some("long_string_exceeding_12_byte_inline_limit"),
+        Some(""),
+    ];
+    let base_sv = StringViewArray::from(values.clone());
+
+    // Build a backing buffer with 7 trailing bytes past `views.len() * 16` via `ScalarBuffer::from`.
+    let mut padded_bytes = base_sv.views().inner().as_slice().to_vec();
+    padded_bytes.extend_from_slice(&[0xDE; 7]);
+    let padded_views = ScalarBuffer::<u128>::from(Buffer::from_vec(padded_bytes));
+    let sv = StringViewArray::try_new(
+        padded_views,
+        base_sv.data_buffers().to_vec(),
+        base_sv.nulls().cloned(),
+    )
+    .unwrap();
+    assert_eq!(sv.views().inner().len() % 16, 7);
+
+    let encoded_sv = codec.encode_arrow(&sv).unwrap();
+    assert_string_views_match(&encoded_sv.to_string_view_array().unwrap(), &values);
+
+    // Also test a trailing non-multiple-of-16 backing buffer on BinaryViewArray.
+    let base_bv = BinaryViewArray::from(vec![
+        Some(&[0xFF, 0x00, 0xFE, 0x80][..]),
+        None,
+        Some(&b"binary_payload_longer_than_12_bytes"[..]),
+    ]);
+    let mut bv_bytes = base_bv.views().inner().as_slice().to_vec();
+    bv_bytes.extend_from_slice(&[0xAB; 5]);
+    let bv_views = ScalarBuffer::<u128>::from(Buffer::from_vec(bv_bytes));
+    let bv = BinaryViewArray::try_new(
+        bv_views,
+        base_bv.data_buffers().to_vec(),
+        base_bv.nulls().cloned(),
+    )
+    .unwrap();
+    assert_eq!(bv.views().inner().len() % 16, 5);
+
+    let encoded_bv = codec.encode_arrow(&bv).unwrap();
+    let decoded_bv = encoded_bv.to_binary_view_array().unwrap();
+    assert!(decoded_bv.iter().eq(bv.iter()));
+}
+
+/// Selecting a valid UTF-8 subset (`range`, `take`, `mask`) from a `WholeDictionary` page that
+/// also contains a non-UTF-8 entry in another row — or decoding a `WholeDictionary` page whose
+/// only non-UTF-8 dictionary entry is unreferenced — must succeed across both view and string
+/// array decoders.
+#[test]
+fn whole_dictionary_valid_utf8_subset_views_and_unreferenced_non_utf8_dict_entry() {
+    let codec = FrseCodec::default();
+    let mut bin_rows: Vec<Option<&[u8]>> = Vec::with_capacity(151);
+    for i in 0..150usize {
+        bin_rows.push(match i % 3 {
+            0 => Some(b"valid_out_of_line_entry_alpha"),
+            1 => Some(b"valid_out_of_line_entry_beta!"),
+            _ => Some(b"inline_ok"),
+        });
+    }
+    bin_rows.push(Some(&[0xFF, 0xFE, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05]));
+    let block = codec.encode_arrow(&BinaryArray::from(bin_rows)).unwrap();
+    assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(
+        block
+            .as_page()
+            .whole_dictionary()
+            .unwrap()
+            .dictionary_count(),
+        4
+    );
+
+    // Full page still rejects because row 150 is non-UTF-8.
+    assert!(matches!(
+        block.to_string_view_array(),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+
+    // Large subset (`selected_len = 150 >= dict_count / 2`) falls back from whole-dict views to
+    // compacted subset validation and succeeds.
+    let expected_150: Vec<Option<&str>> = (0..150usize)
+        .map(|i| match i % 3 {
+            0 => Some("valid_out_of_line_entry_alpha"),
+            1 => Some("valid_out_of_line_entry_beta!"),
+            _ => Some("inline_ok"),
+        })
+        .collect();
+    assert_string_views_match(
+        &block.range_to_string_view_array(0..150).unwrap(),
+        &expected_150,
+    );
+    let take_ids: Vec<u32> = (0..12u32).collect();
+    assert_string_views_match(
+        &block.take_to_string_view_array(&take_ids).unwrap(),
+        &expected_150[..12],
+    );
+    // Mask selecting rows 0..150 (excluding row 150, bit 22 of word 2).
+    let mask = [u64::MAX, u64::MAX, (1u64 << 22) - 1];
+    assert_string_views_match(
+        &block.mask_to_string_view_array(&mask).unwrap(),
+        &expected_150,
+    );
+    assert!(
+        block
+            .range_to_string_array(0..150)
+            .unwrap()
+            .iter()
+            .eq(expected_150.iter().copied())
+    );
+}
+
+/// Decoding a canonical `WholeDictionary` page whose only non-UTF-8 dictionary entry is
+/// unreferenced must succeed for `to_string_array`, `to_large_string_array`, and
+/// `to_string_view_array`.
+#[test]
+fn whole_dictionary_unreferenced_non_utf8_dict_entry_succeeds_for_string_decoders() {
+    let codec = FrseCodec::default();
+    let mut bin_rows: Vec<Option<&[u8]>> = vec![Some(b"valid_out_of_line_entry_alpha"); 100];
+    bin_rows.push(Some(b"valid_out_of_line_entry_beta!"));
+    bin_rows.push(Some(&[0xFF, 0xFE, 0x80, 0x01, 0x02, 0x03]));
+    let block = codec.encode_arrow(&BinaryArray::from(bin_rows)).unwrap();
+    assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+
+    let (dict_off, dict_len) = wire_section_span(block.as_bytes(), 1).unwrap();
+    let dict_page_bytes = &block.as_bytes()[dict_off..dict_off + dict_len];
+    let mut entry0 = Vec::new();
+    block
+        .as_page()
+        .whole_dictionary()
+        .unwrap()
+        .dictionary_entry_into(0, &mut entry0)
+        .unwrap();
+    let entry0_str = std::str::from_utf8(&entry0).unwrap();
+    let total_raw = u32::try_from(entry0.len() * 64).unwrap();
+    // Canonical ALL_CONST | CONST_U16 MiniBlockIds: 1 group of 64 rows all using ID 0 (bw = 2).
+    let ids_bytes = [2u8, 0x03, 0, 0, 0, 0];
+    let mut canonical = Vec::new();
+    canonical.extend_from_slice(b"FRSE");
+    canonical.push(1);
+    canonical.push((1 << 1) | (1 << 2));
+    canonical.extend_from_slice(&1u16.to_le_bytes());
+    canonical.extend_from_slice(&64u32.to_le_bytes());
+    canonical.extend_from_slice(&total_raw.to_le_bytes());
+    canonical.extend_from_slice(&u32::try_from(dict_page_bytes.len()).unwrap().to_le_bytes());
+    canonical.extend_from_slice(&u32::try_from(ids_bytes.len()).unwrap().to_le_bytes());
+    canonical.extend_from_slice(dict_page_bytes);
+    canonical.extend_from_slice(&ids_bytes);
+
+    let page = FrsePage::open(&canonical, &frse::DecodeOptions::new()).unwrap();
+    let expected_64 = vec![Some(entry0_str); 64];
+    assert!(
+        page.to_string_array()
+            .unwrap()
+            .iter()
+            .eq(expected_64.iter().copied())
+    );
+    assert!(
+        page.to_large_string_array()
+            .unwrap()
+            .iter()
+            .eq(expected_64.iter().copied())
+    );
+    assert_string_views_match(&page.to_string_view_array().unwrap(), &expected_64);
+}
+
+/// `take_to_string_view_array` validates all `indices` up front before materializing or
+/// UTF-8-validating a `WholeDictionary`, returning `IdOutOfBounds` even when the dictionary
+/// contains non-UTF-8 entries.
+#[test]
+fn take_to_string_view_array_validates_indices_before_dictionary_utf8() {
+    let codec = FrseCodec::default();
+    let mut bin_rows: Vec<Option<&[u8]>> = vec![Some(b"valid_out_of_line_entry_alpha"); 100];
+    bin_rows.push(Some(b"valid_out_of_line_entry_beta!"));
+    bin_rows.push(Some(&[0xFF, 0xFE, 0x80, 0x01, 0x02, 0x03]));
+    let block = codec.encode_arrow(&BinaryArray::from(bin_rows)).unwrap();
+    assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    let row_count = block.as_page().row_count();
+
+    // Non-compacted path (`indices.len() >= dict_count / 2`) with an out-of-bounds index.
+    assert!(matches!(
+        block.take_to_string_view_array(&[0, 1, 2, 3, 4, row_count]),
+        Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == row_count
+    ));
+    // Compacted path where the first index is non-UTF-8 and the second is out of bounds.
+    assert!(matches!(
+        block.take_to_string_view_array(&[row_count - 1, row_count + 5]),
+        Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == row_count + 5
+    ));
+}

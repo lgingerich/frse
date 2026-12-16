@@ -134,7 +134,7 @@ impl<'a> PageDecoder<'a> {
         if count == 0 || self.page.total_raw_bytes() == 0 {
             return Ok(());
         }
-        let range_bytes = self.range_byte_len(range.clone());
+        let range_bytes = self.range_byte_len(range.clone())?;
         let base = output.len();
         let new_len = base
             .checked_add(range_bytes)
@@ -201,7 +201,7 @@ impl<'a> PageDecoder<'a> {
             out_views.resize(count, 0u128);
             return Ok(false);
         }
-        let range_bytes = self.range_byte_len(range.clone());
+        let range_bytes = self.range_byte_len(range.clone())?;
         if range_bytes == 0 {
             out_views.resize(count, 0u128);
             return Ok(false);
@@ -412,15 +412,15 @@ impl<'a> PageDecoder<'a> {
     // Internal decode dispatch
     // ============================================================================================
 
-    fn range_byte_len(&self, range: Range<u32>) -> usize {
+    fn range_byte_len(&self, range: Range<u32>) -> Result<usize, FrseError> {
         if range.start == 0 && range.end == self.page.row_count() {
-            return self.page.total_raw_bytes() as usize;
+            return Ok(self.page.total_raw_bytes() as usize);
         }
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
                 let dict_count = wd.dict_count() as usize;
-                let ids_view = wd.ids_view().expect("trusted ids");
-                let dict_lens_view = wd.dict_row_lens().expect("trusted dict row_lens");
+                let ids_view = wd.ids_view()?;
+                let dict_lens_view = wd.dict_row_lens()?;
                 let range_len = (range.end - range.start) as usize;
                 let mut dict_lens = Vec::new();
                 let use_table = range_len >= (dict_count / 2).max(16);
@@ -441,12 +441,18 @@ impl<'a> PageDecoder<'a> {
                         total += entry_len as usize;
                     }
                 });
-                total
+                Ok(total)
             }
             PageKind::Framed(fp) => {
-                let row_lens = fp.row_lens().expect("trusted row_lens");
-                (row_lens.offset_at(range.end as usize) - row_lens.offset_at(range.start as usize))
-                    as usize
+                let row_lens = fp.row_lens()?;
+                let start_off = row_lens.offset_at(range.start as usize);
+                let end_off = row_lens.offset_at(range.end as usize);
+                end_off
+                    .checked_sub(start_off)
+                    .map(|len| len as usize)
+                    .ok_or(FrseError::CorruptBlock {
+                        detail: "row_lens range offsets are non-monotonic",
+                    })
             }
         }
     }
@@ -960,8 +966,7 @@ fn fill_repeated_entry<S: Simd>(
         }
         let v = u8x16::from_slice(simd, &buf);
         let mut pos = dst_start;
-        let simd_limit = out_len.saturating_sub(16);
-        while pos < end && pos <= simd_limit {
+        while pos < end && pos + 16 <= out_len {
             v.store_slice(&mut out.output[pos..pos + 16]);
             pos += stride;
         }
@@ -975,8 +980,7 @@ fn fill_repeated_entry<S: Simd>(
         let v0 = u8x16::from_slice(simd, &buf[0..16]);
         let v1 = u8x16::from_slice(simd, &buf[16..32]);
         let mut pos = dst_start;
-        let simd_limit = out_len.saturating_sub(32);
-        while pos < end && pos <= simd_limit {
+        while pos < end && pos + 32 <= out_len {
             v0.store_slice(&mut out.output[pos..pos + 16]);
             v1.store_slice(&mut out.output[pos + 16..pos + 32]);
             pos += len;
@@ -2494,24 +2498,45 @@ fn decode_direct_raw_views(
     row_lens: IndexedPackedU32<'_>,
     range: Range<usize>,
     out: ViewsOut<'_>,
-) -> bool {
+) -> Result<bool, FrseError> {
     let raw_start = row_lens.offset_at(range.start) as usize;
     let raw_end = row_lens.offset_at(range.end) as usize;
-    let total = raw_end - raw_start;
+    let total = raw_end
+        .checked_sub(raw_start)
+        .ok_or(FrseError::CorruptBlock {
+            detail: "raw view row_lens range offsets are non-monotonic",
+        })?;
+    if total != out.output.len() || raw_end > raw_view.data.len() {
+        return Err(FrseError::CorruptBlock {
+            detail: "raw view payload length mismatch",
+        });
+    }
     out.output[..total].copy_from_slice(&raw_view.data[raw_start..raw_end]);
     let mut has_outlined = false;
     let mut off = 0u32;
+    let mut corrupt = false;
     for_each_packed_range_chunk(row_lens, range, |chunk| {
+        if corrupt {
+            return;
+        }
         for &rlen in chunk {
             let start = off as usize;
-            let end = start + rlen as usize;
+            let Some(end) = start.checked_add(rlen as usize).filter(|&e| e <= total) else {
+                corrupt = true;
+                return;
+            };
             let (view, outlined) = make_german_view(&out.output[start..end], out.buffer_id, off);
             has_outlined |= outlined;
             out.views.push(view);
             off += rlen;
         }
     });
-    has_outlined
+    if corrupt || off as usize != total {
+        return Err(FrseError::CorruptBlock {
+            detail: "raw view row lengths do not match range byte length",
+        });
+    }
+    Ok(has_outlined)
 }
 
 fn decode_direct_row_lz_views(
@@ -2520,7 +2545,7 @@ fn decode_direct_row_lz_views(
     cp: &[u8],
     range: Range<usize>,
     out: ViewsOut<'_>,
-) -> bool {
+) -> Result<bool, FrseError> {
     let cp_len = cp.len();
     let mut write_off = 0usize;
     let mut has_outlined = false;
@@ -2541,6 +2566,18 @@ fn decode_direct_row_lz_views(
             let rlen = rlen_buf[idx] as usize;
             let clen = clen_buf[idx] as usize;
             if rlen > 0 {
+                if rlen < cp_len
+                    || write_off
+                        .checked_add(rlen)
+                        .is_none_or(|end| end > out.output.len())
+                    || comp_pos
+                        .checked_add(clen)
+                        .is_none_or(|end| end > lz_view.stream.len())
+                {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "row_lz view row lengths exceed output or stream bounds",
+                    });
+                }
                 if cp_len > 0 {
                     out.output[write_off..write_off + cp_len].copy_from_slice(cp);
                 }
@@ -2567,7 +2604,12 @@ fn decode_direct_row_lz_views(
         }
         cur += take;
     }
-    has_outlined
+    if write_off != out.output.len() {
+        return Err(FrseError::CorruptBlock {
+            detail: "row_lz view decoded byte length does not match range byte length",
+        });
+    }
+    Ok(has_outlined)
 }
 
 fn decode_range_views_into(
@@ -2591,13 +2633,11 @@ fn decode_range_views_into(
             match fp.layout.residuals {
                 ResidualLayout::Raw { payload } if cp.is_empty() => {
                     let raw_view = fp.raw_view(payload)?;
-                    return Ok(decode_direct_raw_views(raw_view, row_lens, r, views_out));
+                    return decode_direct_raw_views(raw_view, row_lens, r, views_out);
                 }
                 ResidualLayout::RowLz { payload } => {
                     let lz_view = fp.row_lz_view(payload)?;
-                    return Ok(decode_direct_row_lz_views(
-                        lz_view, row_lens, cp, r, views_out,
-                    ));
+                    return decode_direct_row_lz_views(lz_view, row_lens, cp, r, views_out);
                 }
                 _ => {}
             }
@@ -2619,6 +2659,11 @@ fn decode_range_views_into(
             &mut output[write_off..],
             &mut tile_offsets[..=tile_len],
         )? as usize;
+        if written > output.len() - write_off {
+            return Err(FrseError::CorruptBlock {
+                detail: "decoded view tile length exceeds output buffer",
+            });
+        }
         has_outlined |= push_views_from_tile(
             &output[write_off..write_off + written],
             &tile_offsets[..=tile_len],
@@ -2629,6 +2674,10 @@ fn decode_range_views_into(
         write_off += written;
         cur = tile_end;
     }
-    debug_assert_eq!(write_off, output.len());
+    if write_off != output.len() {
+        return Err(FrseError::CorruptBlock {
+            detail: "decoded view byte length does not match range byte length",
+        });
+    }
     Ok(has_outlined)
 }

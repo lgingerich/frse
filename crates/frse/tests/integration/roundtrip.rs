@@ -1144,3 +1144,137 @@ fn codec_config_rejects_out_of_range_values_at_construction() {
         "invalid config: symbols_max must be in 256..=4096, got 100"
     );
 }
+
+/// `fill_repeated_entry` must not slice out of bounds when the destination output buffer is
+/// shorter than one SIMD store width (`< 16` for `2 <= len <= 16`, or `< 32` for `17 <= len <= 32`)
+/// across `range`, `append_range`, `range_views`, `all_views` final tiles, and canonical
+/// untrusted `FrsePage::open` `all`/`all_into`.
+#[test]
+fn fill_repeated_entry_short_output_range_views_and_untrusted_open() {
+    let codec = FrseCodec::default();
+    let entries: &[&[u8]] = &[
+        b"ab",
+        b"hello",
+        b"sixteen_bytes_16",
+        b"seventeen_bytes17",
+        b"twenty_bytes_exact!!",
+        b"thirty_two_bytes_exact_length_32",
+    ];
+
+    for &entry in entries {
+        // 1. `range(48..65)`, `append_range(48..65)`, and `range_views(48..65)` where rows
+        //    48..64 are empty (`""`) and row 64 is `entry`, giving `out_len == entry.len()`
+        //    (< 16 or < 32) on a 17-row range that enters `gather_from_flat_dict_range`.
+        let mut rows: Vec<&[u8]> = vec![b""; 64];
+        rows.extend(std::iter::repeat_n(entry, 128));
+        rows.extend(std::iter::repeat_n(
+            &b"extra_long_dictionary_entry_to_ensure_whole_dict"[..],
+            64,
+        ));
+        let block = codec.encode(&rows).unwrap();
+        let page = block.as_page();
+        assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
+
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        page.decode()
+            .range(48..65, &mut data, &mut offsets)
+            .unwrap();
+        assert_eq!(data.as_slice(), entry);
+        assert_eq!(offsets.len(), 18);
+        assert!(offsets[..17].iter().all(|&o| o == 0));
+        assert_eq!(offsets[17] as usize, entry.len());
+
+        let mut appended = b"prefix:".to_vec();
+        page.decode()
+            .append_range(48..65, &mut appended, &mut offsets)
+            .unwrap();
+        assert_eq!(&appended[..7], b"prefix:");
+        assert_eq!(&appended[7..], entry);
+
+        let mut view_data = Vec::new();
+        let mut views = Vec::new();
+        let has_outlined = page
+            .decode()
+            .range_views(48..65, 0, &mut view_data, &mut views)
+            .unwrap();
+        assert_eq!(views.len(), 17);
+        assert_eq!(has_outlined, entry.len() > 12);
+        assert!(views[..16].iter().all(|&v| v == 0));
+        let last_len = (views[16] & 0xFFFF_FFFF) as usize;
+        assert_eq!(last_len, entry.len());
+
+        // 2. `all_views` on a 4161-row block: the final tile (`4096..4161`) has 64 empty rows
+        //    followed by 1 `entry` row, so the tile output slice has length `entry.len()`.
+        let mut tiled_rows: Vec<&[u8]> = vec![entry; 4096];
+        tiled_rows.extend(std::iter::repeat_n(&b""[..], 64));
+        tiled_rows.push(entry);
+        let tiled_block = codec.encode(&tiled_rows).unwrap();
+        let tiled_page = tiled_block.as_page();
+        assert_eq!(tiled_page.anchor_mode(), AnchorMode::WholeDictionary);
+        let mut all_view_data = Vec::new();
+        let mut all_views = Vec::new();
+        let tiled_outlined = tiled_page
+            .decode()
+            .all_views(0, &mut all_view_data, &mut all_views);
+        assert_eq!(all_views.len(), 4161);
+        assert_eq!(tiled_outlined, entry.len() > 12);
+        assert!(all_views[4096..4160].iter().all(|&v| v == 0));
+        assert_eq!((all_views[4160] & 0xFFFF_FFFF) as usize, entry.len());
+
+        // 3. Canonical untrusted `FrsePage::open` with `all` / `all_into` when the entire page's
+        //    `total_raw_bytes == entry.len()` (< 16 or < 32): 64 `""` rows + 1 `entry` row.
+        let (dict_off, dict_len) = crate::section_span(block.as_bytes(), 1).unwrap();
+        let dict_page_bytes = &block.as_bytes()[dict_off..dict_off + dict_len];
+        // Dictionary entries are sorted-unique: ID 0 is `""`, ID 1 is `entry` or the extra entry.
+        let wd = page.whole_dictionary().unwrap();
+        let mut entry_id = None;
+        wd.for_each_entry(|id, val| {
+            if val == entry {
+                entry_id = Some(id);
+            }
+        });
+        let entry_id = u16::try_from(entry_id.unwrap()).unwrap();
+        let card = wd.dictionary_count();
+        let bw = u8::try_from(u32::BITS - (card - 1).leading_zeros()).unwrap();
+        // Canonical ALL_CONST | CONST_U16 MiniBlockIds: 2 groups (64 x ID 0, 1 x entry_id).
+        let mut ids_bytes = vec![bw, 0x03, 0, 0];
+        ids_bytes.extend_from_slice(&0u16.to_le_bytes());
+        ids_bytes.extend_from_slice(&entry_id.to_le_bytes());
+
+        let mut canonical = Vec::new();
+        canonical.extend_from_slice(b"FRSE");
+        canonical.push(1); // version
+        canonical.push((1 << 1) | (1 << 2)); // DICT_PAGE | DICT_IDS
+        let mut flags = 1u16; // FLAG_IS_WHOLE_DICT
+        if entry.is_ascii() {
+            flags |= 1 << 8; // FLAG_ALL_ASCII
+        }
+        canonical.extend_from_slice(&flags.to_le_bytes());
+        canonical.extend_from_slice(&65u32.to_le_bytes());
+        canonical.extend_from_slice(&u32::try_from(entry.len()).unwrap().to_le_bytes());
+        canonical.extend_from_slice(&u32::try_from(dict_page_bytes.len()).unwrap().to_le_bytes());
+        canonical.extend_from_slice(&u32::try_from(ids_bytes.len()).unwrap().to_le_bytes());
+        canonical.extend_from_slice(dict_page_bytes);
+        canonical.extend_from_slice(&ids_bytes);
+
+        let opened = FrsePage::open(&canonical, &DecodeOptions::new()).unwrap();
+        let mut out_all = Vec::new();
+        let mut offs_all = Vec::new();
+        opened.decode().all(&mut out_all, &mut offs_all);
+        assert_eq!(out_all.as_slice(), entry);
+        assert_eq!(offs_all.len(), 66);
+        assert!(offs_all[..65].iter().all(|&o| o == 0));
+        assert_eq!(offs_all[65] as usize, entry.len());
+
+        let mut out_into = vec![0xAAu8; entry.len()];
+        let mut offs_into = vec![u32::MAX; 66];
+        let written = opened
+            .decode()
+            .all_into(&mut out_into, &mut offs_into)
+            .unwrap();
+        assert_eq!(written as usize, entry.len());
+        assert_eq!(out_into.as_slice(), entry);
+        assert_eq!(offs_into, offs_all);
+    }
+}
