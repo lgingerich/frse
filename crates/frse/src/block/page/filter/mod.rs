@@ -709,6 +709,25 @@ fn scan_direct_symbol_verdicts(
 }
 
 #[inline(always)]
+fn cmp_matches_bounds(
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    mut cmp: impl FnMut(&[u8]) -> Ordering,
+) -> bool {
+    let lo_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => cmp(lo) != Ordering::Less,
+        Bound::Excluded(lo) => cmp(lo) == Ordering::Greater,
+    };
+    lo_ok
+        && match upper {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => cmp(hi) != Ordering::Greater,
+            Bound::Excluded(hi) => cmp(hi) == Ordering::Less,
+        }
+}
+
+#[inline(always)]
 fn bytes_eq(a: &[u8], b: &[u8], ignore_ascii_case: bool) -> bool {
     if ignore_ascii_case {
         a.eq_ignore_ascii_case(b)

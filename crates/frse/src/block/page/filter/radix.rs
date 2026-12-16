@@ -281,25 +281,9 @@ pub(super) fn radix_clean_matches_bounds(
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> bool {
-    let lo_ok = match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) => {
-            radix_clean_row_cmp_lcp(meta, packed, res_len, lo).0 != Ordering::Less
-        }
-        Bound::Excluded(lo) => {
-            radix_clean_row_cmp_lcp(meta, packed, res_len, lo).0 == Ordering::Greater
-        }
-    };
-    lo_ok
-        && match upper {
-            Bound::Unbounded => true,
-            Bound::Included(hi) => {
-                radix_clean_row_cmp_lcp(meta, packed, res_len, hi).0 != Ordering::Greater
-            }
-            Bound::Excluded(hi) => {
-                radix_clean_row_cmp_lcp(meta, packed, res_len, hi).0 == Ordering::Less
-            }
-        }
+    cmp_matches_bounds(lower, upper, |bound| {
+        radix_clean_row_cmp_lcp(meta, packed, res_len, bound).0
+    })
 }
 
 #[inline]
@@ -311,25 +295,9 @@ pub(super) fn radix_row_matches_bounds(
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> bool {
-    let lo_ok = match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) => {
-            radix_row_cmp_lcp(ctx, row_id, res_len, span, lo).0 != Ordering::Less
-        }
-        Bound::Excluded(lo) => {
-            radix_row_cmp_lcp(ctx, row_id, res_len, span, lo).0 == Ordering::Greater
-        }
-    };
-    lo_ok
-        && match upper {
-            Bound::Unbounded => true,
-            Bound::Included(hi) => {
-                radix_row_cmp_lcp(ctx, row_id, res_len, span, hi).0 != Ordering::Greater
-            }
-            Bound::Excluded(hi) => {
-                radix_row_cmp_lcp(ctx, row_id, res_len, span, hi).0 == Ordering::Less
-            }
-        }
+    cmp_matches_bounds(lower, upper, |bound| {
+        radix_row_cmp_lcp(ctx, row_id, res_len, span, bound).0
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,6 +337,42 @@ pub(super) fn alphabet_covers_ci<const N: usize>(
     })
 }
 
+#[inline]
+fn try_pack_alphabet_ci<const N: usize>(
+    alphabet: &crate::codecs::radix::Alphabet<N>,
+    needle: &[u8],
+    folded: &mut Vec<u8>,
+    packed: &mut Vec<u8>,
+) -> TryPackCi
+where
+    crate::codecs::radix::Alphabet<N>: PackedAlphabet,
+{
+    if alphabet.try_fold_ascii_ci(needle, folded) {
+        let ok = alphabet.try_pack_needle(folded, packed);
+        debug_assert!(ok, "try_fold_ascii_ci guarantees alphabet coverage");
+        TryPackCi::Packed
+    } else if !alphabet_covers_ci(alphabet, needle) {
+        TryPackCi::Impossible
+    } else {
+        TryPackCi::AmbiguousCase
+    }
+}
+
+#[inline]
+fn fold_alphabet_needle<'a, const N: usize, const IGNORE_ASCII_CASE: bool>(
+    alphabet: &crate::codecs::radix::Alphabet<N>,
+    needle: &'a [u8],
+    folded: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    if !IGNORE_ASCII_CASE {
+        alphabet.covers(needle).then_some(needle)
+    } else if alphabet.try_fold_ascii_ci(needle, folded) {
+        Some(folded.as_slice())
+    } else {
+        None
+    }
+}
+
 pub(super) fn try_pack_radix_eq_needle_ci(
     meta: &ParsedRadixMeta,
     needle: &[u8],
@@ -378,24 +382,10 @@ pub(super) fn try_pack_radix_eq_needle_ci(
     let mut folded = Vec::new();
     match meta {
         ParsedRadixMeta::Nibble16 { alphabet } => {
-            if alphabet.try_fold_ascii_ci(needle, &mut folded) {
-                alphabet.encode(&folded, packed);
-                TryPackCi::Packed
-            } else if !alphabet_covers_ci(alphabet, needle) {
-                TryPackCi::Impossible
-            } else {
-                TryPackCi::AmbiguousCase
-            }
+            try_pack_alphabet_ci(alphabet, needle, &mut folded, packed)
         }
         ParsedRadixMeta::Radix64 { alphabet } => {
-            if alphabet.try_fold_ascii_ci(needle, &mut folded) {
-                alphabet.encode(&folded, packed);
-                TryPackCi::Packed
-            } else if !alphabet_covers_ci(alphabet, needle) {
-                TryPackCi::Impossible
-            } else {
-                TryPackCi::AmbiguousCase
-            }
+            try_pack_alphabet_ci(alphabet, needle, &mut folded, packed)
         }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
             let total_len = usize::from(skeleton.total_len());
@@ -415,14 +405,7 @@ pub(super) fn try_pack_radix_eq_needle_ci(
                     vcount += 1;
                 }
             }
-            if alphabet.try_fold_ascii_ci(&vars[..vcount], &mut folded) {
-                alphabet.encode(&folded, packed);
-                TryPackCi::Packed
-            } else if !alphabet_covers_ci(alphabet, &vars[..vcount]) {
-                TryPackCi::Impossible
-            } else {
-                TryPackCi::AmbiguousCase
-            }
+            try_pack_alphabet_ci(alphabet, &vars[..vcount], &mut folded, packed)
         }
     }
 }
@@ -431,36 +414,25 @@ pub(super) fn scan_eq_direct_radix_packed(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
-    (cp_len, target_rlen): (u32, u32),
+    target_rlen: u32,
     packed: &[u8],
     out: &mut [u64],
 ) {
+    let target_range = LenRange::exact(target_rlen);
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
     for (g, out_word) in scan.groups(out) {
-        let mut cand = scan.active_word(g);
-        if cand == 0 {
+        let active = scan.active_word(g);
+        if active == 0 {
             continue;
         }
         let glen = lens.unpack_group(g, &mut rlen_buf);
-        let mut matching_len = 0u64;
-        while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
-            if rlen_buf[lane] == target_rlen {
-                matching_len |= 1u64 << lane;
-            }
-        }
+        let mut matching_len = filter_active_by_len_range(active, &rlen_buf, target_range);
         if matching_len == 0 {
             continue;
         }
-        if cp_len == 0 {
-            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-        } else {
-            fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-        }
+        let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
         let mut bits = 0u64;
         while matching_len != 0 {
             let lane = matching_len.trailing_zeros() as usize;
@@ -478,7 +450,7 @@ pub(super) fn scan_eq_direct_radix_ambiguous_ci(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
-    (cp_len, target_rlen): (u32, u32),
+    target_rlen: u32,
     body_needle: &[u8],
     out: &mut [u64],
 ) {
@@ -486,53 +458,24 @@ pub(super) fn scan_eq_direct_radix_ambiguous_ci(
     if probe.is_all_reject() {
         return;
     }
+    let target_range = LenRange::exact(target_rlen);
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-    let res_len = body_needle.len();
     for (g, out_word) in scan.groups(out) {
-        let mut cand = scan.active_word(g);
-        if cand == 0 {
+        let active = scan.active_word(g);
+        if active == 0 {
             continue;
         }
         let glen = lens.unpack_group(g, &mut rlen_buf);
-        let mut matching_len = 0u64;
-        while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
-            if rlen_buf[lane] == target_rlen {
-                matching_len |= 1u64 << lane;
-            }
-        }
+        let matching_len = filter_active_by_len_range(active, &rlen_buf, target_range);
         if matching_len == 0 {
             continue;
         }
-        if cp_len == 0 {
-            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-        } else {
-            fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-        }
-        let mut bits = 0u64;
-        while matching_len != 0 {
-            let lane = matching_len.trailing_zeros() as usize;
-            matching_len &= matching_len - 1;
-            let (ps, pe) = spans[lane];
-            if ps >= pe {
-                continue;
-            }
-            let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
-            match probe.probe(packed, res_len) {
-                Verdict::Reject => {}
-                Verdict::Accept => bits |= 1u64 << lane,
-                Verdict::Undecided => {
-                    if radix_clean_row_starts_with_case::<true>(ctx.meta, packed, body_needle) {
-                        bits |= 1u64 << lane;
-                    }
-                }
-            }
-        }
-        *out_word = bits;
+        let lens_ref = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+        *out_word = eval_first_probe_lanes(ctx, &probe, &spans, lens_ref, matching_len, |p, _| {
+            radix_clean_row_starts_with_case::<true>(ctx.meta, p, body_needle)
+        });
     }
 }
 
@@ -544,7 +487,6 @@ pub(super) fn filter_eq_direct_radix(
     out: &mut [u64],
 ) -> Result<(), FrseError> {
     let lens = scan.fp.row_lens()?;
-    let cp_len = scan.fp.cp_len();
     scan.fp.with_radix_ctx(|ctx| {
         with_query_scratch(
             |s| &s.packed_needle,
@@ -557,19 +499,14 @@ pub(super) fn filter_eq_direct_radix(
                     TryPackCi::Impossible
                 };
                 match state {
-                    TryPackCi::Packed => scan_eq_direct_radix_packed(
-                        scan,
-                        ctx,
-                        lens,
-                        (cp_len, target_rlen),
-                        packed,
-                        out,
-                    ),
+                    TryPackCi::Packed => {
+                        scan_eq_direct_radix_packed(scan, ctx, lens, target_rlen, packed, out);
+                    }
                     TryPackCi::AmbiguousCase => scan_eq_direct_radix_ambiguous_ci(
                         scan,
                         ctx,
                         lens,
-                        (cp_len, target_rlen),
+                        target_rlen,
                         body_needle,
                         out,
                     ),
@@ -829,19 +766,19 @@ pub(super) fn filter_ends_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
         if !probe.is_all_reject() || has_prefix {
             let mut rbuf = RadixGroupBuf::new();
             for (g, out_word) in scan.groups(out) {
-                let mut cand = scan.active_word(g);
-                if cand == 0 {
+                let active = scan.active_word(g);
+                if active == 0 {
                     continue;
                 }
                 let glen = rbuf.lens.unpack(g, lens, None);
-                let mut check = 0u64;
-                while cand != 0 {
-                    let lane = cand.trailing_zeros() as usize;
-                    cand &= cand - 1;
-                    if rbuf.lens.rlens[lane] >= min_rlen {
-                        check |= 1u64 << lane;
-                    }
-                }
+                let check = filter_active_by_len_range(
+                    active,
+                    &rbuf.lens.rlens,
+                    LenRange {
+                        min: min_rlen,
+                        max_incl: u32::MAX,
+                    },
+                );
                 if check == 0 {
                     continue;
                 }
@@ -903,6 +840,27 @@ pub(super) fn can_use_direct_radix_contains(
     Ok(true)
 }
 
+#[inline(always)]
+fn unpack_direct_radix_res_lens<'a>(
+    ctx: RadixGroupCtx<'_>,
+    g: usize,
+    glen: usize,
+    rlen_buf: &'a [u32; PACKED_GROUP_SIZE],
+    id_buf: &mut [u32; PACKED_GROUP_SIZE],
+    res_lens: &'a mut [u32; PACKED_GROUP_SIZE],
+) -> &'a [u32; PACKED_GROUP_SIZE] {
+    if let Some(rmp) = ctx.rmp {
+        let _ = rmp.unpack_ids_group(g, id_buf);
+        fill_rmp_res_lens(rmp, &rlen_buf[..glen], id_buf, res_lens);
+        res_lens
+    } else if ctx.cp_len() == 0 {
+        rlen_buf
+    } else {
+        fill_cp_res_lens(ctx.cp_len(), &rlen_buf[..glen], res_lens);
+        res_lens
+    }
+}
+
 /// Shared outer group + active-lane loop for compressed-domain `Direct + Radix` `contains`
 /// kernels (`Nibble16`, `SkeletonNibble16`, `Radix64`), supporting optional non-overlapping
 /// `const_prefix` or `RadixMultiPrefix`.
@@ -915,7 +873,6 @@ pub(super) fn scan_direct_radix_clean_rows(
     out: &mut [u64],
     mut check_clean_row: impl FnMut(usize, (usize, usize)) -> bool,
 ) {
-    let cp_len = ctx.cp_len();
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut id_buf = [0u32; PACKED_GROUP_SIZE];
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
@@ -926,19 +883,9 @@ pub(super) fn scan_direct_radix_clean_rows(
             continue;
         }
         let glen = lens.unpack_group(g, &mut rlen_buf);
-        let lens_ref = if let Some(rmp) = ctx.rmp {
-            let _ = rmp.unpack_ids_group(g, &mut id_buf);
-            fill_rmp_res_lens(rmp, &rlen_buf[..glen], &id_buf, &mut res_lens);
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            &res_lens
-        } else if cp_len == 0 {
-            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-            &rlen_buf
-        } else {
-            fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
-            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            &res_lens
-        };
+        let lens_ref =
+            unpack_direct_radix_res_lens(ctx, g, glen, &rlen_buf, &mut id_buf, &mut res_lens);
+        compute_radix_group_spans(ctx, g, lens_ref, &mut spans);
         let mut bits = 0u64;
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
@@ -968,14 +915,9 @@ pub(super) fn filter_contains_direct_nibble16<const IGNORE_ASCII_CASE: bool>(
         unreachable!("filter_contains_direct_nibble16 requires Nibble16");
     };
     let mut folded = Vec::new();
-    let exact_needle: Option<&[u8]> = if !IGNORE_ASCII_CASE {
-        alphabet.covers(needle).then_some(needle)
-    } else if alphabet.try_fold_ascii_ci(needle, &mut folded) {
-        Some(&folded)
-    } else {
-        None
-    };
-    if let Some(target) = exact_needle {
+    if let Some(target) =
+        fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded)
+    {
         dispatch!(Level::new(), simd => {
             let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
             scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
@@ -1024,14 +966,9 @@ pub(super) fn filter_contains_direct_radix64<const IGNORE_ASCII_CASE: bool>(
         unreachable!("filter_contains_direct_radix64 requires Radix64");
     };
     let mut folded = Vec::new();
-    let folded_exact: Option<&[u8]> = if !IGNORE_ASCII_CASE {
-        alphabet.covers(needle).then_some(needle)
-    } else if alphabet.try_fold_ascii_ci(needle, &mut folded) {
-        Some(&folded)
-    } else {
-        None
-    };
-    if let Some(target) = folded_exact {
+    if let Some(target) =
+        fold_alphabet_needle::<64, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded)
+    {
         let finder = PreparedSubstring::<false>::new(target);
         scan_radix64_simd_contains(scan, ctx, lens, min_len, (alphabet, finder), out);
     } else if IGNORE_ASCII_CASE && alphabet_covers_ci(alphabet, needle) {
@@ -1136,7 +1073,6 @@ pub(super) fn scan_radix64_simd_contains<const CI: bool>(
     out: &mut [u64],
 ) {
     let nlen = min_len as usize;
-    let cp_len = ctx.cp_len();
     let len_range = LenRange {
         min: min_len,
         max_incl: u32::MAX,
@@ -1156,16 +1092,8 @@ pub(super) fn scan_radix64_simd_contains<const CI: bool>(
                 continue;
             }
             let glen = lens.unpack_group(g, &mut rlen_buf);
-            let lens_ref = if let Some(rmp) = ctx.rmp {
-                let _ = rmp.unpack_ids_group(g, &mut id_buf);
-                fill_rmp_res_lens(rmp, &rlen_buf[..glen], &id_buf, &mut res_lens);
-                &res_lens
-            } else if cp_len == 0 {
-                &rlen_buf
-            } else {
-                fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
-                &res_lens
-            };
+            let lens_ref =
+                unpack_direct_radix_res_lens(ctx, g, glen, &rlen_buf, &mut id_buf, &mut res_lens);
             active = filter_active_by_len_range(active, lens_ref, len_range);
             if active == 0 {
                 continue;
@@ -1249,13 +1177,7 @@ pub(super) fn filter_contains_direct_skeleton<const IGNORE_ASCII_CASE: bool>(
         .any(|&b| skeleton.has_constant_byte_case::<IGNORE_ASCII_CASE>(b));
     let mut folded = Vec::new();
     let simd_needle: Option<&[u8]> = if !has_delim && plan.alignment_count() > 4 {
-        if !IGNORE_ASCII_CASE {
-            alphabet.covers(needle).then_some(needle)
-        } else if alphabet.try_fold_ascii_ci(needle, &mut folded) {
-            Some(&folded)
-        } else {
-            None
-        }
+        fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded)
     } else {
         None
     };

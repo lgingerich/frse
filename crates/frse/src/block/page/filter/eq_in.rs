@@ -631,12 +631,7 @@ pub(super) fn scan_in_direct_radix_groups(
             }
         }
         if check_packed != 0 {
-            if cp_len == 0 {
-                compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-            } else {
-                fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
-                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-            }
+            let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
             while check_packed != 0 {
                 let lane = check_packed.trailing_zeros() as usize;
                 check_packed &= check_packed - 1;

@@ -426,25 +426,9 @@ pub(super) fn symbol_matches_bounds(
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> bool {
-    let lo_ok = match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) => {
-            symbol_early_exit_compare(table, stream, toks.clone(), lo) != Ordering::Less
-        }
-        Bound::Excluded(lo) => {
-            symbol_early_exit_compare(table, stream, toks.clone(), lo) == Ordering::Greater
-        }
-    };
-    lo_ok
-        && match upper {
-            Bound::Unbounded => true,
-            Bound::Included(hi) => {
-                symbol_early_exit_compare(table, stream, toks, hi) != Ordering::Greater
-            }
-            Bound::Excluded(hi) => {
-                symbol_early_exit_compare(table, stream, toks, hi) == Ordering::Less
-            }
-        }
+    cmp_matches_bounds(lower, upper, |bound| {
+        symbol_early_exit_compare(table, stream, toks.clone(), bound)
+    })
 }
 
 pub(super) fn build_single_bound_verdicts<'v>(
