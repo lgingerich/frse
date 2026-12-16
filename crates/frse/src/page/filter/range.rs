@@ -6,7 +6,8 @@ use super::super::prune::{is_empty_range, strip_prefix_from_bounds};
 use super::delta16::delta16_supports_lcp_scan;
 use super::fallback::LenRange;
 use super::{FramedScan, PageScan, TokenProbe, cmp_matches_bounds, with_query_scratch};
-use crate::codecs::symbol::{BetweenVerdict, SymbolTable, Verdict, symbol_early_exit_compare};
+use crate::codecs::symbol::SymbolTable;
+use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -169,10 +170,8 @@ fn symbol_matches_lower(
 ) -> bool {
     match lower {
         Bound::Unbounded => true,
-        Bound::Included(lo) => symbol_early_exit_compare(table, stream, toks, lo) != Ordering::Less,
-        Bound::Excluded(lo) => {
-            symbol_early_exit_compare(table, stream, toks, lo) == Ordering::Greater
-        }
+        Bound::Included(lo) => table.early_exit_compare(stream, toks, lo) != Ordering::Less,
+        Bound::Excluded(lo) => table.early_exit_compare(stream, toks, lo) == Ordering::Greater,
     }
 }
 
@@ -185,10 +184,8 @@ fn symbol_matches_upper(
 ) -> bool {
     match upper {
         Bound::Unbounded => true,
-        Bound::Included(hi) => {
-            symbol_early_exit_compare(table, stream, toks, hi) != Ordering::Greater
-        }
-        Bound::Excluded(hi) => symbol_early_exit_compare(table, stream, toks, hi) == Ordering::Less,
+        Bound::Included(hi) => table.early_exit_compare(stream, toks, hi) != Ordering::Greater,
+        Bound::Excluded(hi) => table.early_exit_compare(stream, toks, hi) == Ordering::Less,
     }
 }
 
@@ -433,7 +430,7 @@ fn symbol_matches_bounds(
     upper: Bound<&[u8]>,
 ) -> bool {
     cmp_matches_bounds(lower, upper, |bound| {
-        symbol_early_exit_compare(table, stream, toks.clone(), bound)
+        table.early_exit_compare(stream, toks.clone(), bound)
     })
 }
 

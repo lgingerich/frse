@@ -15,7 +15,8 @@ use std::ops::{Bound, Range};
 
 use super::{FramedPage, FrsePage, PageValidity, WholeDictPage, bitmap_words};
 use crate::codecs::mini_block::MiniBlockIdsView;
-use crate::codecs::symbol::{BetweenVerdict, SymbolTable, Verdict};
+use crate::codecs::symbol::SymbolTable;
+use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::util::bitmap::{
@@ -30,6 +31,7 @@ mod delta16;
 mod eq_in;
 mod fallback;
 mod like;
+mod needle_set;
 pub(super) mod pattern;
 mod prefix_suffix;
 mod radix;

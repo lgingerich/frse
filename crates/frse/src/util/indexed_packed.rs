@@ -13,8 +13,8 @@
 use crate::errors::FrseError;
 use crate::util::narrow;
 use crate::util::wire::{
-    PACKED_GROUP_SIZE, PackedLens, PackedValues, PackedWidth, WireReader, parse_group,
-    unpack_group_checked, write_packed_group,
+    PACKED_GROUP_SIZE, PackedLens, PackedValues, WireReader, parse_group, unpack_group_checked,
+    write_packed_group,
 };
 
 const MODE_CONSTANT: u8 = 0;
@@ -33,7 +33,7 @@ pub(crate) fn write_indexed_packed_u32_constant(value: u32, count: usize, out: &
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Write `values` (`&[u32]`, `&[u16]`, or [`PackedLens`]) in canonical [`IndexedPackedU32`]
+/// Write `values` (`&[u32]` or [`PackedLens`]) in canonical [`IndexedPackedU32`]
 /// wire format into `out`.
 ///
 /// # Panics
@@ -187,7 +187,7 @@ impl<'a> IndexedPackedU32<'a> {
             }
             IndexedMode::SingleGroup(raw) => {
                 let mut reader = WireReader::new(raw);
-                let group = parse_group(&mut reader, count as usize, 1, PackedWidth::U32)?;
+                let group = parse_group(&mut reader, count as usize, 1)?;
                 reader.finish()?;
                 if group.bit_width == 0 {
                     return Err(FrseError::CorruptBlock {
@@ -195,7 +195,7 @@ impl<'a> IndexedPackedU32<'a> {
                     });
                 }
                 let mut buf = [0u32; PACKED_GROUP_SIZE];
-                unpack_group_checked(group, count as usize, PackedWidth::U32, &mut buf)?;
+                unpack_group_checked(group, count as usize, &mut buf)?;
                 let mut total = 0u32;
                 for &v in &buf[..count as usize] {
                     total = total.checked_add(v).ok_or(FrseError::CorruptBlock {
@@ -448,9 +448,9 @@ fn read_dir_entry(dir: &[u8], group_index: usize) -> (u32, u32) {
 #[inline]
 fn unpack_single_group_trusted(raw: &[u8], group_len: usize, out: &mut [u32; PACKED_GROUP_SIZE]) {
     let mut reader = WireReader::new(raw);
-    let group = parse_group(&mut reader, group_len, 1, PackedWidth::U32)
+    let group = parse_group(&mut reader, group_len, 1)
         .expect("trusted or validated IndexedPackedU32 group header");
-    unpack_group_checked(group, group_len, PackedWidth::U32, out)
+    unpack_group_checked(group, group_len, out)
         .expect("trusted or validated IndexedPackedU32 group payload");
 }
 
@@ -480,7 +480,7 @@ fn validate_indexed_groups(
         }
         let group_start = group_index * PACKED_GROUP_SIZE;
         let group_len = (count - group_start).min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut reader, group_len, 1, PackedWidth::U32)?;
+        let group = parse_group(&mut reader, group_len, 1)?;
         if all_equal {
             if group.bit_width != 0 {
                 all_equal = false;
@@ -492,7 +492,7 @@ fn validate_indexed_groups(
                 first_const = Some(group.value_min);
             }
         }
-        unpack_group_checked(group, group_len, PackedWidth::U32, &mut buf)?;
+        unpack_group_checked(group, group_len, &mut buf)?;
         for &v in &buf[..group_len] {
             running_sum = running_sum.checked_add(v).ok_or(FrseError::CorruptBlock {
                 detail: "indexed packed u32 sum overflow",
@@ -567,14 +567,6 @@ mod tests {
         let mut lens_wire = Vec::new();
         write_indexed_packed_u32_lens(&offsets, &mut lens_wire);
         assert_eq!(lens_wire, wire);
-
-        // When all values fit in u16, verify write_indexed_packed_u16 is byte-identical.
-        if values.iter().all(|&v| v <= u32::from(u16::MAX)) {
-            let u16_values: Vec<u16> = values.iter().map(|&v| narrow(v)).collect();
-            let mut u16_wire = Vec::new();
-            write_indexed_packed(u16_values.as_slice(), &mut u16_wire);
-            assert_eq!(u16_wire, wire);
-        }
     }
 
     #[test]

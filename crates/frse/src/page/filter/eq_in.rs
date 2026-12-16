@@ -7,22 +7,20 @@ use super::super::{
 };
 use super::delta16::delta16_supports_lcp_scan;
 use super::fallback::LenRange;
+use super::needle_set::{
+    NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixNeedleIndex, pack_head16,
+};
 use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
 };
 use super::{FramedScan, PageScan, TokenProbe, bytes_eq};
+use crate::codecs::Verdict;
 use crate::codecs::radix::RadixExceptions;
-use crate::codecs::row_lz::{decode_row_lz, decode_row_lz_prefix};
-use crate::codecs::symbol::{
-    NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, Verdict, symbol_early_exit_eq,
-};
+use crate::codecs::symbol::{NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::DELTA16_GROUP_SIZE;
 use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::util::bitmap::set_bit;
-use crate::util::bytes::{
-    NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixNeedleIndex, pack_head16,
-};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -136,9 +134,9 @@ impl FramedScan<'_> {
             |_, _, _, _| None,
             |t, s, _, toks| {
                 if ignore_ascii_case {
-                    symbol_early_exit_eq::<true>(t, s, toks, body_needle)
+                    t.early_exit_eq::<true>(s, toks, body_needle)
                 } else {
-                    symbol_early_exit_eq::<false>(t, s, toks, body_needle)
+                    t.early_exit_eq::<false>(s, toks, body_needle)
                 }
             },
         )
@@ -410,7 +408,7 @@ impl FramedScan<'_> {
             (!index.is_hashed()).then(|| NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles));
         let mut head_buf = [0u8; 16];
         let mut row_buf = Vec::new();
-        self.scan_direct_row_lz_groups(payload, len_range, out, |dict, comp, rlen| {
+        self.scan_direct_row_lz_groups(payload, len_range, out, |lz_view, span, rlen| {
             if rlen == 0 {
                 return has_empty;
             }
@@ -427,15 +425,15 @@ impl FramedScan<'_> {
             }
             if let Some(ref set) = full_set {
                 row_buf.resize(blen, 0);
-                decode_row_lz(dict, comp, &mut row_buf[..blen]);
+                lz_view.decode_span(span, &mut row_buf[..blen]);
                 return set.contains(&row_buf[..blen]);
             }
             let prefix_len = blen.min(16);
-            let _ = decode_row_lz_prefix(dict, comp, &mut head_buf[..prefix_len]);
+            let _ = lz_view.decode_span_prefix(span.clone(), &mut head_buf[..prefix_len]);
             let head16 = pack_head16::<IGNORE_ASCII_CASE>(&head_buf[..prefix_len]);
             index.probe_head16(head16, blen_u32, |bn| {
                 row_buf.resize(blen, 0);
-                decode_row_lz(dict, comp, &mut row_buf[..blen]);
+                lz_view.decode_span(span.clone(), &mut row_buf[..blen]);
                 bytes_eq(&row_buf[..blen], bn, IGNORE_ASCII_CASE)
             })
         })
@@ -873,14 +871,14 @@ fn eval_in_direct_symbol_row<const IGNORE_ASCII_CASE: bool>(
     }
     if !index.is_hashed() {
         return body_needles.iter().any(|&bn| {
-            bn.len() == blen && symbol_early_exit_eq::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
+            bn.len() == blen && t.early_exit_eq::<IGNORE_ASCII_CASE>(s, toks.clone(), bn)
         });
     }
     let prefix_len = blen.min(16);
     let _ = t.decode_prefix_exact(s, toks.clone(), &mut head_buf[..prefix_len + 16]);
     let head16 = pack_head16::<IGNORE_ASCII_CASE>(&head_buf[..prefix_len]);
     index.probe_head16(head16, blen_u32, |bn| {
-        symbol_early_exit_eq::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
+        t.early_exit_eq::<IGNORE_ASCII_CASE>(s, toks.clone(), bn)
     })
 }
 

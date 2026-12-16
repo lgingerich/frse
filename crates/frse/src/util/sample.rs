@@ -23,7 +23,7 @@ const GOLDEN_RATIO_32: u64 = FIBONACCI_HASH_MULTIPLIER as u64;
 /// Greatest common divisor of `a` and `b`.
 #[inline]
 #[must_use]
-pub(crate) const fn gcd(mut a: usize, mut b: usize) -> usize {
+const fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
         let r = a % b;
         a = b;
@@ -55,7 +55,7 @@ pub(crate) const fn golden_coprime_step(n: usize) -> usize {
 /// coprime to `tile_count` so `(init + k * step) % tile_count` visits every tile without repeats.
 #[inline]
 #[must_use]
-pub(crate) fn tile_coprime_step(tile_count: usize, raw_stride: usize) -> usize {
+fn tile_coprime_step(tile_count: usize, raw_stride: usize) -> usize {
     assert!(tile_count >= 2, "multi-tile rows have at least 2 tiles");
     let mut step = coprime_stride(raw_stride) % tile_count;
     while step == 0 || gcd(step, tile_count) != 1 {
@@ -70,7 +70,7 @@ pub(crate) fn tile_coprime_step(tile_count: usize, raw_stride: usize) -> usize {
 /// Borrow `tile_index`-th [`TRAINING_SAMPLE_CHUNK_BYTES_MAX`]-byte tile of `row`.
 #[inline]
 #[must_use]
-pub(crate) fn row_tile(row: &[u8], tile_index: usize) -> &[u8] {
+fn row_tile(row: &[u8], tile_index: usize) -> &[u8] {
     let start = tile_index * TRAINING_SAMPLE_CHUNK_BYTES_MAX;
     let end = (start + TRAINING_SAMPLE_CHUNK_BYTES_MAX).min(row.len());
     &row[start..end]

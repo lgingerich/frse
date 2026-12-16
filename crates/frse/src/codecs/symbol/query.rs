@@ -10,29 +10,9 @@ use std::ops::{ControlFlow, Range};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{SymbolTable, SymbolWidth, u12_byte_offset};
+use crate::codecs::{BetweenVerdict, Verdict};
 use crate::util::bytes::ascii_lower_word;
 use crate::util::{narrow, u64_to_usize};
-
-/// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Verdict {
-    Reject = 0,
-    Accept = 1,
-    Undecided = 2,
-}
-
-/// Five-way first-token verdict for two-sided `BETWEEN` queries on `Direct + Symbol` pages so
-/// boundary rows only compare against the bound(s) left undecided by token 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum BetweenVerdict {
-    Reject = 0,
-    Accept = 1,
-    CheckLower = 2,
-    CheckUpper = 3,
-    CheckBoth = 4,
-}
 
 /// Bytes in one symbol table entry, the longest a phrase can be.
 const PHRASE_BYTES: usize = 16;
@@ -1256,168 +1236,169 @@ fn try_for_each_symbol_phrase_reverse<T>(
     ControlFlow::Continue(())
 }
 
-/// Early-exit equality check over a compressed `Symbol` token range `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_eq<const IGNORE_ASCII_CASE: bool>(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    target: &[u8],
-) -> bool {
-    let mut target_position = 0usize;
-    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
-        let len = phrase.len();
-        if target_position + len > target.len()
-            || !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
-                phrase,
-                &target[target_position..target_position + len],
-            )
-        {
-            return ControlFlow::Break(false);
+impl SymbolTable {
+    /// Early-exit equality check over a compressed `Symbol` token range `tokens`.
+    #[inline]
+    pub(crate) fn early_exit_eq<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &[u8],
+    ) -> bool {
+        let mut target_position = 0usize;
+        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
+            let len = phrase.len();
+            if target_position + len > target.len()
+                || !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
+                    phrase,
+                    &target[target_position..target_position + len],
+                )
+            {
+                return ControlFlow::Break(false);
+            }
+            target_position += len;
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(()) => target_position == target.len(),
         }
-        target_position += len;
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => target_position == target.len(),
     }
-}
 
-/// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_starts_with<const IGNORE_ASCII_CASE: bool>(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    prefix: &[u8],
-) -> bool {
-    let mut prefix_position = 0usize;
-    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
-        let check = phrase.len().min(prefix.len() - prefix_position);
-        if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
-            &phrase[..check],
-            &prefix[prefix_position..prefix_position + check],
-        ) {
-            return ControlFlow::Break(false);
+    /// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
+    #[inline]
+    pub(crate) fn early_exit_starts_with<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        prefix: &[u8],
+    ) -> bool {
+        let mut prefix_position = 0usize;
+        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
+            let check = phrase.len().min(prefix.len() - prefix_position);
+            if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
+                &phrase[..check],
+                &prefix[prefix_position..prefix_position + check],
+            ) {
+                return ControlFlow::Break(false);
+            }
+            prefix_position += check;
+            if prefix_position == prefix.len() {
+                return ControlFlow::Break(true);
+            }
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(()) => prefix_position == prefix.len(),
         }
-        prefix_position += check;
-        if prefix_position == prefix.len() {
-            return ControlFlow::Break(true);
-        }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => prefix_position == prefix.len(),
     }
-}
 
-/// Early-exit backward suffix check over a compressed `Symbol` token range `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_ends_with<const IGNORE_ASCII_CASE: bool>(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    suffix: &[u8],
-) -> bool {
-    let mut remaining = suffix.len();
-    if remaining == 0 {
-        return true;
-    }
-    match try_for_each_symbol_phrase_reverse(symbol_table, payload, tokens, |phrase| {
-        let check = phrase.len().min(remaining);
-        if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
-            &phrase[phrase.len() - check..],
-            &suffix[remaining - check..remaining],
-        ) {
-            return ControlFlow::Break(false);
-        }
-        remaining -= check;
+    /// Early-exit backward suffix check over a compressed `Symbol` token range `tokens`.
+    #[inline]
+    pub(crate) fn early_exit_ends_with<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        suffix: &[u8],
+    ) -> bool {
+        let mut remaining = suffix.len();
         if remaining == 0 {
-            return ControlFlow::Break(true);
+            return true;
         }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(result) => result,
-        ControlFlow::Continue(()) => remaining == 0,
+        match try_for_each_symbol_phrase_reverse(self, payload, tokens, |phrase| {
+            let check = phrase.len().min(remaining);
+            if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
+                &phrase[phrase.len() - check..],
+                &suffix[remaining - check..remaining],
+            ) {
+                return ControlFlow::Break(false);
+            }
+            remaining -= check;
+            if remaining == 0 {
+                return ControlFlow::Break(true);
+            }
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(()) => remaining == 0,
+        }
     }
-}
 
-/// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`, returning
-/// both the [`Ordering`] and the exact longest common prefix length with `bound`.
-#[inline]
-pub(crate) fn symbol_early_exit_compare_lcp(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    bound: &[u8],
-) -> (Ordering, usize) {
-    let mut bound_position = 0usize;
-    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
-        let remaining = bound.len() - bound_position;
-        let check = phrase.len().min(remaining);
-        let p_slice = &phrase[..check];
-        let b_slice = &bound[bound_position..bound_position + check];
-        if p_slice != b_slice {
-            let lcp = crate::util::bytes::lcp_len(p_slice, b_slice);
-            return ControlFlow::Break((p_slice[lcp].cmp(&b_slice[lcp]), bound_position + lcp));
+    /// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`,
+    /// returning both the [`Ordering`] and the exact longest common prefix length with `bound`.
+    #[inline]
+    pub(crate) fn early_exit_compare_lcp(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        bound: &[u8],
+    ) -> (Ordering, usize) {
+        let mut bound_position = 0usize;
+        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
+            let remaining = bound.len() - bound_position;
+            let check = phrase.len().min(remaining);
+            let p_slice = &phrase[..check];
+            let b_slice = &bound[bound_position..bound_position + check];
+            if p_slice != b_slice {
+                let lcp = crate::util::bytes::lcp_len(p_slice, b_slice);
+                return ControlFlow::Break((p_slice[lcp].cmp(&b_slice[lcp]), bound_position + lcp));
+            }
+            bound_position += check;
+            if phrase.len() > remaining {
+                return ControlFlow::Break((Ordering::Greater, bound_position));
+            }
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Break(res) => res,
+            ControlFlow::Continue(()) => (bound_position.cmp(&bound.len()), bound_position),
         }
-        bound_position += check;
-        if phrase.len() > remaining {
-            return ControlFlow::Break((Ordering::Greater, bound_position));
-        }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => (bound_position.cmp(&bound.len()), bound_position),
     }
-}
 
-/// Early-exit lexicographic comparison over a compressed `Symbol` token range
-/// `tokens`.
-#[inline]
-pub(crate) fn symbol_early_exit_compare(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    bound: &[u8],
-) -> Ordering {
-    symbol_early_exit_compare_lcp(symbol_table, payload, tokens, bound).0
-}
+    /// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`.
+    #[inline]
+    pub(crate) fn early_exit_compare(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        bound: &[u8],
+    ) -> Ordering {
+        self.early_exit_compare_lcp(payload, tokens, bound).0
+    }
 
-/// Early-exit longest common prefix length (exact or ASCII-CI) between a compressed `Symbol`
-/// token range `tokens` and `target`.
-#[inline]
-pub(crate) fn symbol_early_exit_lcp<const IGNORE_ASCII_CASE: bool>(
-    symbol_table: &SymbolTable,
-    payload: &[u8],
-    tokens: Range<usize>,
-    target: &[u8],
-) -> usize {
-    let mut matched = 0usize;
-    match try_for_each_symbol_phrase(symbol_table, payload, tokens, |phrase| {
-        let check = phrase.len().min(target.len() - matched);
-        let p_slice = &phrase[..check];
-        let t_slice = &target[matched..matched + check];
-        if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(p_slice, t_slice) {
-            let lcp = if IGNORE_ASCII_CASE {
-                p_slice
-                    .iter()
-                    .zip(t_slice.iter())
-                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-                    .count()
-            } else {
-                crate::util::bytes::lcp_len(p_slice, t_slice)
-            };
-            return ControlFlow::Break(matched + lcp);
+    /// Early-exit longest common prefix length (exact or ASCII-CI) between a compressed `Symbol`
+    /// token range `tokens` and `target`.
+    #[inline]
+    pub(crate) fn early_exit_lcp<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &[u8],
+    ) -> usize {
+        let mut matched = 0usize;
+        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
+            let check = phrase.len().min(target.len() - matched);
+            let p_slice = &phrase[..check];
+            let t_slice = &target[matched..matched + check];
+            if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(p_slice, t_slice) {
+                let lcp = if IGNORE_ASCII_CASE {
+                    p_slice
+                        .iter()
+                        .zip(t_slice.iter())
+                        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                        .count()
+                } else {
+                    crate::util::bytes::lcp_len(p_slice, t_slice)
+                };
+                return ControlFlow::Break(matched + lcp);
+            }
+            matched += check;
+            if matched == target.len() {
+                return ControlFlow::Break(matched);
+            }
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Break(res) => res,
+            ControlFlow::Continue(()) => matched,
         }
-        matched += check;
-        if matched == target.len() {
-            return ControlFlow::Break(matched);
-        }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(res) => res,
-        ControlFlow::Continue(()) => matched,
     }
 }
 

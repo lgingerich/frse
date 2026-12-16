@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 
 use fearless_simd::{Level, dispatch};
 
@@ -9,7 +9,7 @@ use super::super::decode::{
 };
 use super::super::{GroupLens, RadixGroupBuf, decode_radix_row_prefix};
 use super::{FramedScan, bytes_eq, filter_active_by_len_range};
-use crate::codecs::row_lz::{decode_row_lz, decode_row_lz_prefix};
+use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::DELTA16_GROUP_SIZE;
@@ -392,7 +392,6 @@ impl FramedScan<'_> {
         let lz_view = self.fp.row_lz_view(payload)?;
         let cp = self.fp.const_prefix();
         let mut gbuf = GroupLens::new();
-        let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
@@ -400,18 +399,10 @@ impl FramedScan<'_> {
                 continue;
             }
             let glen = gbuf.unpack(g, lens, plens);
-            let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
-            comp_offs[0] = lz_view.comp_lens.group_cum(g) as usize;
-            for i in 0..glen {
-                comp_offs[i + 1] = comp_offs[i] + clen_buf[i] as usize;
-            }
+            let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
             *out_word = if plens.is_some() {
                 matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
-                    decode_row_lz(
-                        lz_view.dict,
-                        &lz_view.stream[comp_offs[lane]..comp_offs[lane + 1]],
-                        dst,
-                    );
+                    lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
                 })
             } else {
                 matcher.scan_direct_word(
@@ -419,11 +410,7 @@ impl FramedScan<'_> {
                     &gbuf.rlens,
                     |_| cp,
                     |lane, dst| {
-                        decode_row_lz(
-                            lz_view.dict,
-                            &lz_view.stream[comp_offs[lane]..comp_offs[lane + 1]],
-                            dst,
-                        );
+                        lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
                     },
                 )
             };
@@ -436,34 +423,32 @@ impl FramedScan<'_> {
         payload: SectionSpan,
         len_range: LenRange,
         out: &mut [u64],
-        mut eval_row: impl FnMut(&[u8], &[u8], u32) -> bool,
+        mut eval_row: impl FnMut(RowLzPayloadView<'_>, Range<usize>, u32) -> bool,
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         let lz_view = self.fp.row_lz_view(payload)?;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
             if active == 0 {
                 continue;
             }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
+            let _ = lens.unpack_group(g, &mut rlen_buf);
             let mut active = filter_active_by_len_range(active, &rlen_buf, len_range);
             if active == 0 {
                 continue;
             }
-            let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
-            comp_offs[0] = lz_view.comp_lens.group_cum(g) as usize;
-            for i in 0..glen {
-                comp_offs[i + 1] = comp_offs[i] + clen_buf[i] as usize;
-            }
+            let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
             let mut bits = 0u64;
             while active != 0 {
                 let lane = active.trailing_zeros() as usize;
                 active &= active - 1;
-                let comp = &lz_view.stream[comp_offs[lane]..comp_offs[lane + 1]];
-                if eval_row(lz_view.dict, comp, rlen_buf[lane]) {
+                if eval_row(
+                    lz_view,
+                    comp_offs[lane]..comp_offs[lane + 1],
+                    rlen_buf[lane],
+                ) {
                     bits |= 1u64 << lane;
                 }
             }
@@ -487,8 +472,8 @@ impl FramedScan<'_> {
             payload,
             LenRange::exact(target_len),
             out,
-            |dict, comp, _| {
-                let _ = decode_row_lz_prefix(dict, comp, &mut prefix_buf[..probe_len]);
+            |lz_view, span, _| {
+                let _ = lz_view.decode_span_prefix(span.clone(), &mut prefix_buf[..probe_len]);
                 if !bytes_eq(
                     &prefix_buf[..probe_len],
                     &body_needle[..probe_len],
@@ -500,7 +485,7 @@ impl FramedScan<'_> {
                     return true;
                 }
                 full_buf.resize(body_needle.len(), 0);
-                decode_row_lz(dict, comp, &mut full_buf);
+                lz_view.decode_span(span, &mut full_buf);
                 bytes_eq(&full_buf, body_needle, ignore_ascii_case)
             },
         )
@@ -524,8 +509,8 @@ impl FramedScan<'_> {
                 max_incl: u32::MAX,
             },
             out,
-            |dict, comp, _| {
-                let _ = decode_row_lz_prefix(dict, comp, &mut probe_buf[..probe_len]);
+            |lz_view, span, _| {
+                let _ = lz_view.decode_span_prefix(span.clone(), &mut probe_buf[..probe_len]);
                 if !bytes_eq(
                     &probe_buf[..probe_len],
                     &body_prefix[..probe_len],
@@ -537,7 +522,7 @@ impl FramedScan<'_> {
                     return true;
                 }
                 full_buf.resize(body_prefix.len(), 0);
-                let _ = decode_row_lz_prefix(dict, comp, &mut full_buf);
+                let _ = lz_view.decode_span_prefix(span, &mut full_buf);
                 bytes_eq(&full_buf, body_prefix, ignore_ascii_case)
             },
         )
@@ -562,7 +547,7 @@ impl FramedScan<'_> {
         let max_need = lo_len.max(hi_len);
         let mut probe_buf = [0u8; 64];
         let mut full_buf = Vec::new();
-        self.scan_direct_row_lz_groups(payload, LenRange::ANY, out, |dict, comp, rlen| {
+        self.scan_direct_row_lz_groups(payload, LenRange::ANY, out, |lz_view, span, rlen| {
             if rlen == 0 {
                 return empty_matches;
             }
@@ -571,7 +556,7 @@ impl FramedScan<'_> {
             }
             let body_len = (rlen - cp_len) as usize;
             let probe = max_need.min(body_len).min(probe_buf.len());
-            let _ = decode_row_lz_prefix(dict, comp, &mut probe_buf[..probe]);
+            let _ = lz_view.decode_span_prefix(span.clone(), &mut probe_buf[..probe]);
             let lo_res = eval_probe_bound(&probe_buf[..probe], body_len, body_lower, true);
             if lo_res == Some(false) {
                 return false;
@@ -586,9 +571,9 @@ impl FramedScan<'_> {
             let want = max_need.min(body_len);
             full_buf.resize(want, 0);
             if want == body_len {
-                decode_row_lz(dict, comp, &mut full_buf);
+                lz_view.decode_span(span, &mut full_buf);
             } else {
-                let _ = decode_row_lz_prefix(dict, comp, &mut full_buf);
+                let _ = lz_view.decode_span_prefix(span, &mut full_buf);
             }
             let lo_ok = lo_res.unwrap_or_else(|| {
                 eval_probe_bound(&full_buf, body_len, body_lower, true)

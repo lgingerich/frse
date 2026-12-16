@@ -8,7 +8,7 @@ use std::ops::Bound;
 use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, RADIX64_DIGIT_MASK, SkeletonTemplate};
-use crate::codecs::symbol::Verdict;
+use crate::codecs::Verdict;
 use crate::util::bytes::{NeedlePlan, PreparedNeedle, slices_eq_case};
 use crate::util::narrow;
 

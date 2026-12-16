@@ -15,12 +15,15 @@
 //! [comp_lens: IndexedPackedU32(num_rows)] (exact compressed byte length per row; sum == stream_len)
 //! ```
 
+use std::ops::Range;
+
 use crate::errors::FrseError;
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, lcp_len};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::input::RowSource;
 use crate::util::narrow;
 use crate::util::sample::visit_strided_rows;
+use crate::util::wire::PACKED_GROUP_SIZE;
 
 /// Maximum preset dictionary length (`32 KiB`, fitting inside a 16-bit LZ4 distance window
 /// alongside up to `32 KiB` of intra-row history).
@@ -64,9 +67,9 @@ fn hash6(bytes: &[u8], pos: usize) -> (usize, u32) {
 /// Borrowed zero-copy view of a validated `[7] RESIDUALS` section for `ResidualMode::RowLz`.
 #[derive(Clone, Copy)]
 pub(crate) struct RowLzPayloadView<'a> {
-    pub(crate) dict: &'a [u8],
-    pub(crate) stream: &'a [u8],
-    pub(crate) comp_lens: IndexedPackedU32<'a>,
+    dict: &'a [u8],
+    stream: &'a [u8],
+    comp_lens: IndexedPackedU32<'a>,
 }
 
 struct RowLzSectionParts<'a> {
@@ -135,11 +138,8 @@ impl<'a> RowLzPayloadView<'a> {
         })
     }
 
-    /// Strict header + `IndexedPackedU32` validation returning `(dict, stream, comp_lens)`.
-    pub(crate) fn validate_header(
-        section: &'a [u8],
-        num_rows: u32,
-    ) -> Result<(&'a [u8], &'a [u8], IndexedPackedU32<'a>), FrseError> {
+    /// Strict header + `IndexedPackedU32` validation returning a validated [`RowLzPayloadView`].
+    pub(crate) fn validate_header(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
         let parts = Self::parse_section_parts(section)?;
         let (comp_lens, total_comp) =
             IndexedPackedU32::validate(parts.comp_wire, num_rows, u32::MAX)?;
@@ -148,14 +148,93 @@ impl<'a> RowLzPayloadView<'a> {
                 detail: "RowLz stream length does not match sum of row compressed lengths",
             });
         }
-        Ok((parts.dict, parts.stream, comp_lens))
+        Ok(Self {
+            dict: parts.dict,
+            stream: parts.stream,
+            comp_lens,
+        })
+    }
+
+    /// Total byte length of the concatenated compressed LZ4 stream.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn stream_len(&self) -> usize {
+        self.stream.len()
+    }
+
+    /// Unpack compressed row lengths for 64-row group `group_index` into cumulative stream byte
+    /// offsets `comp_offs[0..=glen]`, returning `glen`.
+    #[inline]
+    pub(crate) fn unpack_group_offsets(
+        &self,
+        group_index: usize,
+        comp_offs: &mut [usize; PACKED_GROUP_SIZE + 1],
+    ) -> usize {
+        let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+        let glen = self.comp_lens.unpack_group(group_index, &mut clen_buf);
+        comp_offs[0] = self.comp_lens.group_cum(group_index) as usize;
+        for i in 0..glen {
+            comp_offs[i + 1] = comp_offs[i] + clen_buf[i] as usize;
+        }
+        glen
     }
 
     #[inline(always)]
-    pub(crate) fn row_comp_slice(&self, row_id: usize) -> &'a [u8] {
+    fn row_comp_slice(&self, row_id: usize) -> &'a [u8] {
         let (off, len) = self.comp_lens.offset_and_len_at(row_id);
         let start = off as usize;
         &self.stream[start..start + len as usize]
+    }
+
+    /// Decode one validated row (`row_id`) into `out` (whose length MUST equal the row's decoded
+    /// residual length).
+    #[inline]
+    pub(crate) fn decode_row(&self, row_id: usize, out: &mut [u8]) {
+        decode_row_lz(self.dict, self.row_comp_slice(row_id), out);
+    }
+
+    /// Decode only the first `target.len()` bytes of one validated row (`row_id`), returning the
+    /// number of bytes written.
+    #[inline]
+    pub(crate) fn decode_row_prefix(&self, row_id: usize, target: &mut [u8]) -> usize {
+        decode_row_lz_prefix(self.dict, self.row_comp_slice(row_id), target)
+    }
+
+    /// Decode one validated row from a precomputed stream `span` (from
+    /// [`Self::unpack_group_offsets`]) into `out`.
+    #[inline]
+    pub(crate) fn decode_span(&self, span: Range<usize>, out: &mut [u8]) {
+        decode_row_lz(self.dict, &self.stream[span], out);
+    }
+
+    /// Decode only the first `target.len()` bytes of a precomputed stream `span` (from
+    /// [`Self::unpack_group_offsets`]), returning the number of bytes written.
+    #[inline]
+    pub(crate) fn decode_span_prefix(&self, span: Range<usize>, target: &mut [u8]) -> usize {
+        decode_row_lz_prefix(self.dict, &self.stream[span], target)
+    }
+
+    /// Build an optional non-ASCII prefix-sum array over the preset dictionary (`None` when the
+    /// dictionary is all ASCII or `!check_ascii`).
+    pub(crate) fn build_dict_non_ascii_prefix(&self, check_ascii: bool) -> Option<Vec<u32>> {
+        build_dict_non_ascii_prefix(self.dict, check_ascii)
+    }
+
+    /// Strict zero-allocation `O(span.len())` validator for one row's stream `span`.
+    pub(crate) fn validate_span(
+        &self,
+        span: Range<usize>,
+        expected_out_len: usize,
+        check_ascii: bool,
+        dict_non_ascii_prefix: Option<&[u32]>,
+    ) -> Result<(), FrseError> {
+        validate_row_lz(
+            self.dict.len(),
+            &self.stream[span],
+            expected_out_len,
+            check_ascii,
+            dict_non_ascii_prefix,
+        )
     }
 }
 
@@ -647,7 +726,7 @@ fn read_ext_len_trusted(comp: &[u8], ip: &mut usize, mut len: usize) -> usize {
 /// Decode one validated `RowLz` row (`comp`) into `out` (whose length MUST equal the exact
 /// decoded row residual length) using preset dictionary `dict`.
 #[inline]
-pub(crate) fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
+fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
     let mut ip = 0usize;
     let mut op = 0usize;
     let clen = comp.len();
@@ -701,7 +780,7 @@ pub(crate) fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
 /// Decode only the first `target.len()` bytes of one validated `RowLz` row (stopping as soon as
 /// `target` is full). Used for early-exit prefix predicates and `Delta16` backward-skip.
 #[inline]
-pub(crate) fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) -> usize {
+fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) -> usize {
     if target.is_empty() || comp.is_empty() {
         return 0;
     }
@@ -753,7 +832,7 @@ pub(crate) fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) 
 
 /// Build an optional non-ASCII prefix-sum array over `dict` (`None` when `dict` is all ASCII or
 /// `!check_ascii`), allowing `O(1)` exact ASCII validation of preset-dict back-references.
-pub(crate) fn build_dict_non_ascii_prefix(dict: &[u8], check_ascii: bool) -> Option<Vec<u32>> {
+fn build_dict_non_ascii_prefix(dict: &[u8], check_ascii: bool) -> Option<Vec<u32>> {
     if !check_ascii || dict.is_ascii() {
         return None;
     }
@@ -846,7 +925,7 @@ fn validate_match_step(
 }
 
 /// Strict zero-allocation `O(comp.len())` validator for one `RowLz` row.
-pub(crate) fn validate_row_lz(
+fn validate_row_lz(
     dict_len: usize,
     comp: &[u8],
     expected_out_len: usize,

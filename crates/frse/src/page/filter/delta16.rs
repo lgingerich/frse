@@ -7,10 +7,8 @@ use super::super::{
 };
 use super::fallback::LenRange;
 use super::{FramedScan, bytes_eq, with_query_scratch};
-use crate::codecs::symbol::{
-    SymbolTable, Verdict, symbol_early_exit_compare_lcp, symbol_early_exit_ends_with,
-    symbol_early_exit_eq, symbol_early_exit_lcp,
-};
+use crate::codecs::Verdict;
+use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::page::DELTA16_GROUP_SIZE;
 use crate::page::layout::{ResidualLayout, SectionSpan};
@@ -171,8 +169,7 @@ struct Delta16SymbolGroup<'a> {
 impl Delta16GroupOps for Delta16SymbolGroup<'_> {
     #[inline(always)]
     fn cmp_suffix_lcp(&self, lane: usize, _: usize, rem: &[u8]) -> (Ordering, usize) {
-        symbol_early_exit_compare_lcp(
-            self.table,
+        self.table.early_exit_compare_lcp(
             self.stream,
             self.tok_offs[lane]..self.tok_offs[lane + 1],
             rem,
@@ -186,8 +183,7 @@ impl Delta16GroupOps for Delta16SymbolGroup<'_> {
         _: usize,
         rem: &[u8],
     ) -> usize {
-        symbol_early_exit_lcp::<IGNORE_ASCII_CASE>(
-            self.table,
+        self.table.early_exit_lcp::<IGNORE_ASCII_CASE>(
             self.stream,
             self.tok_offs[lane]..self.tok_offs[lane + 1],
             rem,
@@ -384,8 +380,7 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
     }
     let suf_end = suffix.len() - s_len;
     if s_len > 0
-        && !symbol_early_exit_eq::<IGNORE_ASCII_CASE>(
-            table,
+        && !table.early_exit_eq::<IGNORE_ASCII_CASE>(
             stream,
             tok_offs[lane]..tok_offs[lane + 1],
             &suffix[suf_end..],
@@ -454,7 +449,7 @@ fn eval_ends_with_delta16_symbol_group<const IGNORE_ASCII_CASE: bool>(
                 Verdict::Reject => false,
                 Verdict::Accept => true,
                 Verdict::Undecided => {
-                    symbol_early_exit_ends_with::<IGNORE_ASCII_CASE>(table, stream, toks, suffix)
+                    table.early_exit_ends_with::<IGNORE_ASCII_CASE>(stream, toks, suffix)
                 }
             }
         } else {

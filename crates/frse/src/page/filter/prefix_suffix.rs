@@ -2,9 +2,6 @@ use super::super::PageKind;
 use super::delta16::delta16_supports_lcp_scan;
 use super::fallback::LenRange;
 use super::{FramedScan, PageScan, TokenProbe, bytes_eq};
-use crate::codecs::symbol::{
-    symbol_early_exit_ends_with, symbol_early_exit_eq, symbol_early_exit_starts_with,
-};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::util::bytes::next_prefix_upper_bound;
@@ -101,9 +98,9 @@ impl FramedScan<'_> {
             |_, _, _, _| None,
             |t, s, _, toks| {
                 if ignore_ascii_case {
-                    symbol_early_exit_starts_with::<true>(t, s, toks, body_prefix)
+                    t.early_exit_starts_with::<true>(s, toks, body_prefix)
                 } else {
-                    symbol_early_exit_starts_with::<false>(t, s, toks, body_prefix)
+                    t.early_exit_starts_with::<false>(s, toks, body_prefix)
                 }
             },
         )
@@ -255,9 +252,9 @@ impl FramedScan<'_> {
                         ignore_ascii_case,
                     ) && (body_len == 0
                         || if ignore_ascii_case {
-                            symbol_early_exit_eq::<true>(table, stream, toks, &suffix[cp_need..])
+                            table.early_exit_eq::<true>(stream, toks, &suffix[cp_need..])
                         } else {
-                            symbol_early_exit_eq::<false>(table, stream, toks, &suffix[cp_need..])
+                            table.early_exit_eq::<false>(stream, toks, &suffix[cp_need..])
                         });
                     return Some(matched);
                 }
@@ -265,9 +262,9 @@ impl FramedScan<'_> {
             },
             |t, s, _, toks| {
                 if ignore_ascii_case {
-                    symbol_early_exit_ends_with::<true>(t, s, toks, suffix)
+                    t.early_exit_ends_with::<true>(s, toks, suffix)
                 } else {
-                    symbol_early_exit_ends_with::<false>(t, s, toks, suffix)
+                    t.early_exit_ends_with::<false>(s, toks, suffix)
                 }
             },
         )

@@ -226,7 +226,7 @@ impl<'a> ActiveRows<'a> {
 /// Masks off any trailing bits past `row_count` and normalizes all-valid bitmaps
 /// (`null_count == 0`) to `(None, 0)` so non-nullable and zero-null blocks pay zero wire or runtime
 /// overhead.
-pub(crate) fn normalize_validity_at(
+pub(super) fn normalize_validity_at(
     validity: Option<&[u8]>,
     bit_offset: u64,
     row_count: u32,

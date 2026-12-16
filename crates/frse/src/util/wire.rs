@@ -1,5 +1,5 @@
 //! Checked wire-format reader, single-source-of-truth writer sink, and 64-element FOR mini-block
-//! packed integer primitive (`PackedU32` / `PackedU16`).
+//! packed integer primitive (`PackedU32`).
 //!
 //! All untrusted deserialization flows through [`WireReader`], which uses checked arithmetic
 //! and validates slice bounds *before* allocating memory so malformed inputs always return a
@@ -303,10 +303,10 @@ impl<'a> WireReader<'a> {
 }
 
 // ================================================================================================
-// 64-ELEMENT FOR MINI-BLOCK INTEGER WIRE PRIMITIVE (`PackedU32` / `PackedU16`)
+// 64-ELEMENT FOR MINI-BLOCK INTEGER WIRE PRIMITIVE (`PackedU32`)
 // ================================================================================================
 //
-// Wire layout for `count` unsigned integers (`u32` or `u16`):
+// Wire layout for `count` unsigned 32-bit integers:
 // - `count == 0`: 0 bytes.
 // - `1 <= count <= 64`: 1 mini-block group directly on the wire.
 // - `count > 64`: `payload_len: u32 LE`, followed by `ceil(count / 64)` consecutive groups
@@ -315,10 +315,10 @@ impl<'a> WireReader<'a> {
 //
 // Each group of `group_len` (`1..=64`) values:
 // - `header: u8`: `(value_min_code << 6) | bit_width`, where:
-//   - `bit_width = header & 0x3F`: bit width of `(value - min)` in `0..=32` (`0..=16` for `u16`).
+//   - `bit_width = header & 0x3F`: bit width of `(value - min)` in `0..=32`.
 //   - `value_min_code = header >> 6`: minimal LE byte width of `min`:
 //     `0` -> `min == 0` (0B), `1` -> `u8` (`1..=255`), `2` -> `u16` (`256..=65535`),
-//     `3` -> `u32` (`>= 65536`; invalid for `u16`).
+//     `3` -> `u32` (`>= 65536`).
 // - `min`: `0`, `1`, `2`, or `4` bytes (LE).
 // - `packed`: `ceil(group_len * bit_width / 8)` bytes, LSB-first bit-packed `(value - min)` deltas.
 //
@@ -328,7 +328,7 @@ impl<'a> WireReader<'a> {
 //    and `delta_max >= (1 << (bit_width - 1))` (`bit_width` is the exact minimal bit width).
 // 3. Unused high bits in the final byte of `packed` (when `(group_len * bit_width) % 8 != 0`) are
 //    `0`.
-// 4. `min + delta_max` does not overflow `u32::MAX` (or `u16::MAX` for `u16`).
+// 4. `min + delta_max` does not overflow `u32::MAX`.
 
 /// Canonical 2-bit base-width code for a group minimum `value_min`.
 #[inline]
@@ -479,7 +479,7 @@ impl GroupStats {
 }
 
 /// Values a packed array stores, handed to the writers and estimators one group at a time as
-/// `u32`s, so the `u32`, `u16`, and length-of-offsets forms share one code path.
+/// `u32`s, so the `[u32]` and length-of-offsets forms share one code path.
 pub(crate) trait PackedValues {
     /// Number of values.
     fn count(&self) -> usize;
@@ -502,26 +502,6 @@ impl PackedValues for [u32] {
     #[inline]
     fn group<'s>(&'s self, range: Range<usize>, _: &'s mut [u32; PACKED_GROUP_SIZE]) -> &'s [u32] {
         &self[range]
-    }
-}
-
-impl PackedValues for [u16] {
-    #[inline]
-    fn count(&self) -> usize {
-        self.len()
-    }
-
-    #[inline]
-    fn group<'s>(
-        &'s self,
-        range: Range<usize>,
-        scratch: &'s mut [u32; PACKED_GROUP_SIZE],
-    ) -> &'s [u32] {
-        let group = &mut scratch[..range.len()];
-        for (target, &value) in group.iter_mut().zip(&self[range]) {
-            *target = u32::from(value);
-        }
-        group
     }
 }
 
@@ -774,12 +754,6 @@ pub(crate) fn write_packed_u32_slice(values: &[u32], out: &mut impl WireSink) {
     write_packed(values, out);
 }
 
-/// Write a slice of `u16` values using the canonical 64-element FOR mini-block format.
-#[cfg(test)]
-pub(crate) fn write_packed_u16_slice(values: &[u16], out: &mut impl WireSink) {
-    write_packed(values, out);
-}
-
 /// Write prefix-sum offsets as 64-element FOR mini-block element lengths
 /// (`offsets[i+1] - offsets[i]`).
 pub(crate) fn write_packed_u32_lens(prefix_offsets: &[u32], out: &mut impl WireSink) {
@@ -884,40 +858,14 @@ pub(super) struct ParsedGroup<'a> {
     pub(super) packed: &'a [u8],
 }
 
-/// Element type of a packed integer array (`PackedU16` or `PackedU32`): bounds a group's delta
-/// bit width and decoded values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PackedWidth {
-    U16,
-    U32,
-}
-
-impl PackedWidth {
-    /// Widest dense delta bit width a group may declare.
-    #[inline]
-    const fn bit_width_max(self) -> u8 {
-        match self {
-            Self::U16 => 16,
-            Self::U32 => 32,
-        }
-    }
-
-    /// Largest value a group may decode to.
-    #[inline]
-    fn value_max(self) -> u32 {
-        match self {
-            Self::U16 => u32::from(u16::MAX),
-            Self::U32 => u32::MAX,
-        }
-    }
-}
+/// Widest dense delta bit width a `PackedU32` group may declare.
+const PACKED_U32_BIT_WIDTH_MAX: u8 = 32;
 
 /// Read canonical group minimum `value_min` for a 2-bit `value_min_code`.
 #[inline]
 fn read_canonical_value_min(
     reader: &mut WireReader<'_>,
     value_min_code: u8,
-    width: PackedWidth,
 ) -> Result<u32, FrseError> {
     match value_min_code {
         0 => Ok(0u32),
@@ -940,11 +888,6 @@ fn read_canonical_value_min(
             Ok(value)
         }
         _ => {
-            if width == PackedWidth::U16 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "packed u16 base width out of range",
-                });
-            }
             let value = reader.read_u32_le()?;
             if value < 65_536 {
                 return Err(FrseError::CorruptBlock {
@@ -957,21 +900,19 @@ fn read_canonical_value_min(
 }
 
 /// Parse a single FOR mini-block group header (dense, sparse, or constant run) from `reader` and
-/// validate structural bounds, canonical `value_min_code`, `bit_width <= width.bit_width_max()`,
-/// and canonical sparse-vs-dense / constant-run choice.
+/// validate structural bounds, canonical `value_min_code`, `bit_width <= 32`, and canonical
+/// sparse-vs-dense / constant-run choice.
 #[inline]
 pub(super) fn parse_group<'a>(
     reader: &mut WireReader<'a>,
     group_len: usize,
     remaining_groups: usize,
-    width: PackedWidth,
 ) -> Result<ParsedGroup<'a>, FrseError> {
-    let bit_width_max = width.bit_width_max();
     let header = reader.read_u8()?;
     let bit_width_field = header & 0x3F;
     let value_min_code = header >> 6;
     if bit_width_field == CONSTANT_RUN_BIT_WIDTH_TAG {
-        let value_min = read_canonical_value_min(reader, value_min_code, width)?;
+        let value_min = read_canonical_value_min(reader, value_min_code)?;
         let run_minus_2 = reader.read_varint_u32()? as usize;
         let Some(run_groups) = run_minus_2.checked_add(2) else {
             return Err(FrseError::CorruptBlock {
@@ -992,10 +933,10 @@ pub(super) fn parse_group<'a>(
         });
     }
     if bit_width_field == SPARSE_GROUP_BIT_WIDTH_TAG {
-        let value_min = read_canonical_value_min(reader, value_min_code, width)?;
+        let value_min = read_canonical_value_min(reader, value_min_code)?;
         let exception_count = usize::from(reader.read_u8()?);
         let bit_width = reader.read_u8()?;
-        if bit_width > bit_width_max {
+        if bit_width > PACKED_U32_BIT_WIDTH_MAX {
             return Err(FrseError::CorruptBlock {
                 detail: "invalid sparse packed integer group header",
             });
@@ -1016,12 +957,12 @@ pub(super) fn parse_group<'a>(
             packed,
         });
     }
-    if bit_width_field > bit_width_max {
+    if bit_width_field > PACKED_U32_BIT_WIDTH_MAX {
         return Err(FrseError::CorruptBlock {
             detail: "packed integer bit_width out of range",
         });
     }
-    let value_min = read_canonical_value_min(reader, value_min_code, width)?;
+    let value_min = read_canonical_value_min(reader, value_min_code)?;
     let packed_bytes = (group_len * usize::from(bit_width_field)).div_ceil(8);
     let packed = reader.read_bytes(packed_bytes)?;
     Ok(ParsedGroup {
@@ -1212,12 +1153,11 @@ fn unpack_deltas_bit_packed(packed: &[u8], bit_width: u8, deltas: &mut [u32]) {
 
 /// Check a packed group's widest delta `delta_max`: it must use the top bit of `bit_width`
 /// (minimal width; `width_detail` names the group kind in the error), and `value_min + delta_max`
-/// must fit `width`.
+/// must not overflow `u32`.
 fn check_group_delta_max(
     value_min: u32,
     bit_width: u8,
     delta_max: u32,
-    width: PackedWidth,
     width_detail: &'static str,
 ) -> Result<(), FrseError> {
     if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
@@ -1225,14 +1165,9 @@ fn check_group_delta_max(
             detail: width_detail,
         });
     }
-    let Some(group_max) = value_min.checked_add(delta_max) else {
+    if value_min.checked_add(delta_max).is_none() {
         return Err(FrseError::CorruptBlock {
             detail: "packed integer value overflow",
-        });
-    };
-    if group_max > width.value_max() {
-        return Err(FrseError::CorruptBlock {
-            detail: "packed integer value exceeds type range",
         });
     }
     Ok(())
@@ -1242,7 +1177,6 @@ fn unpack_sparse_group_checked(
     group: ParsedGroup<'_>,
     indices: &[u8],
     group_len: usize,
-    width: PackedWidth,
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> Result<(), FrseError> {
     let ParsedGroup {
@@ -1265,7 +1199,6 @@ fn unpack_sparse_group_checked(
         value_min,
         bit_width,
         delta_max,
-        width,
         "non-canonical sparse packed integer group: width not minimal",
     )?;
     out[..group_len].fill(value_min);
@@ -1293,7 +1226,6 @@ fn unpack_sparse_group_checked(
 pub(super) fn unpack_group_checked(
     group: ParsedGroup<'_>,
     group_len: usize,
-    width: PackedWidth,
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> Result<(), FrseError> {
     if group.bit_width == 0 {
@@ -1301,7 +1233,7 @@ pub(super) fn unpack_group_checked(
         return Ok(());
     }
     if let Some(indices) = group.sparse_indices {
-        return unpack_sparse_group_checked(group, indices, group_len, width, out);
+        return unpack_sparse_group_checked(group, indices, group_len, out);
     }
     let ParsedGroup {
         value_min,
@@ -1322,7 +1254,6 @@ pub(super) fn unpack_group_checked(
         value_min,
         bit_width,
         delta_max,
-        width,
         "non-canonical packed integer group: width not minimal",
     )?;
     if sparse_is_canonical(group_len, non_zero_count, u32::from(bit_width)) {
@@ -1338,12 +1269,11 @@ pub(super) fn unpack_group_checked(
     Ok(())
 }
 
-/// Read the raw payload slice covering all groups of a `PackedU32`/`PackedU16` array in `O(1)`,
+/// Read the raw payload slice covering all groups of a `PackedU32` array in `O(1)`,
 /// validating non-empty payload and buffer bounds **before** any allocation.
 fn borrow_packed_groups_raw<'a>(
     reader: &mut WireReader<'a>,
     count: usize,
-    width: PackedWidth,
 ) -> Result<&'a [u8], FrseError> {
     if count == 0 {
         return Ok(&[]);
@@ -1351,7 +1281,7 @@ fn borrow_packed_groups_raw<'a>(
     if count <= PACKED_GROUP_SIZE {
         let start = reader.position();
         // Validate and skip the group (`?` propagates bad input); the caller borrows its bytes.
-        let _ = parse_group(reader, count, 1, width)?;
+        let _ = parse_group(reader, count, 1)?;
         return Ok(reader.slice_from(start));
     }
     let payload_len = reader.read_u32_le()? as usize;
@@ -1369,7 +1299,6 @@ fn borrow_packed_groups_raw<'a>(
 fn try_for_each_packed_group(
     raw: &[u8],
     count: usize,
-    width: PackedWidth,
     mut on_group: impl FnMut(&[u32]) -> Result<(), FrseError>,
 ) -> Result<(), FrseError> {
     let mut inner = WireReader::new(raw);
@@ -1378,7 +1307,7 @@ fn try_for_each_packed_group(
     while remaining > 0 {
         let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
         let group_len = remaining.min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut inner, group_len, remaining_groups, width)?;
+        let group = parse_group(&mut inner, group_len, remaining_groups)?;
         let run_groups = group.run_groups;
         if run_groups > 1 {
             group_buffer.fill(group.value_min);
@@ -1388,7 +1317,7 @@ fn try_for_each_packed_group(
                 remaining -= len;
             }
         } else {
-            unpack_group_checked(group, group_len, width, &mut group_buffer)?;
+            unpack_group_checked(group, group_len, &mut group_buffer)?;
             on_group(&group_buffer[..group_len])?;
             remaining -= group_len;
         }
@@ -1404,56 +1333,8 @@ pub(crate) fn try_for_each_packed_u32_group(
     count: usize,
     on_group: impl FnMut(&[u32]) -> Result<(), FrseError>,
 ) -> Result<(), FrseError> {
-    let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
-    try_for_each_packed_group(raw, count, PackedWidth::U32, on_group)
-}
-
-/// Read `count` `PackedU16` values, validating bounds, canonical group encoding, and `u16` range
-/// before/during decoding.
-#[cfg(test)]
-pub(crate) fn read_packed_u16_slice(
-    reader: &mut WireReader<'_>,
-    count: usize,
-) -> Result<Vec<u16>, FrseError> {
-    let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U16)?;
-    let initial_cap = count.min(raw.len().saturating_mul(PACKED_GROUP_SIZE));
-    let mut values = Vec::with_capacity(initial_cap);
-    try_for_each_packed_group(raw, count, PackedWidth::U16, |group| {
-        for &value in group {
-            values.push(narrow(value));
-        }
-        Ok(())
-    })?;
-    Ok(values)
-}
-
-/// Read `count` `PackedU32` values into `out` (replacing its contents), validating bounds and
-/// canonical group encoding.
-#[cfg(test)]
-pub(crate) fn read_packed_u32_into(
-    reader: &mut WireReader<'_>,
-    count: usize,
-    out: &mut Vec<u32>,
-) -> Result<(), FrseError> {
-    let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
-    out.clear();
-    let initial_cap = count.min(raw.len().saturating_mul(PACKED_GROUP_SIZE));
-    out.reserve(initial_cap);
-    try_for_each_packed_group(raw, count, PackedWidth::U32, |group| {
-        out.extend_from_slice(group);
-        Ok(())
-    })
-}
-
-/// Read `count` `PackedU32` values, validating bounds and canonical group encoding.
-#[cfg(test)]
-pub(crate) fn read_packed_u32_slice(
-    reader: &mut WireReader<'_>,
-    count: usize,
-) -> Result<Vec<u32>, FrseError> {
-    let mut values = Vec::new();
-    read_packed_u32_into(reader, count, &mut values)?;
-    Ok(values)
+    let raw = borrow_packed_groups_raw(reader, count)?;
+    try_for_each_packed_group(raw, count, on_group)
 }
 
 /// Read `count` `PackedU32` element lengths and accumulate them directly into `count + 1`
@@ -1462,7 +1343,7 @@ pub(crate) fn read_packed_u32_lens(
     reader: &mut WireReader<'_>,
     count: usize,
 ) -> Result<Vec<u32>, FrseError> {
-    let raw = borrow_packed_groups_raw(reader, count, PackedWidth::U32)?;
+    let raw = borrow_packed_groups_raw(reader, count)?;
     let offset_count = count.checked_add(1).ok_or(FrseError::CorruptBlock {
         detail: "prefix-sum offset count overflow",
     })?;
@@ -1480,7 +1361,7 @@ pub(crate) fn read_packed_u32_lens(
     while remaining > 0 {
         let remaining_groups = remaining.div_ceil(PACKED_GROUP_SIZE);
         let group_len = remaining.min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut inner, group_len, remaining_groups, PackedWidth::U32)?;
+        let group = parse_group(&mut inner, group_len, remaining_groups)?;
         if group.bit_width == 0 {
             let step = group.value_min;
             let run_elems = remaining.min(group.run_groups * PACKED_GROUP_SIZE);
@@ -1500,7 +1381,7 @@ pub(crate) fn read_packed_u32_lens(
             }
             remaining -= run_elems;
         } else {
-            unpack_group_checked(group, group_len, PackedWidth::U32, &mut group_buffer)?;
+            unpack_group_checked(group, group_len, &mut group_buffer)?;
             let group_sum: u64 = group_buffer[..group_len]
                 .iter()
                 .map(|&len| u64::from(len))
@@ -1526,6 +1407,18 @@ pub(crate) fn read_packed_u32_lens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect_packed_u32(
+        reader: &mut WireReader<'_>,
+        count: usize,
+    ) -> Result<Vec<u32>, FrseError> {
+        let mut out = Vec::new();
+        try_for_each_packed_u32_group(reader, count, |group| {
+            out.extend_from_slice(group);
+            Ok(())
+        })?;
+        Ok(out)
+    }
 
     #[test]
     fn packed_u32_roundtrip_all_bit_widths_and_group_counts() {
@@ -1567,9 +1460,9 @@ mod tests {
             assert_eq!(buffer.len(), packed_u32_slice_wire_len(&values));
 
             let mut reader = WireReader::new(&buffer);
-            let Ok(decoded) = read_packed_u32_slice(&mut reader, values.len()) else {
+            let Ok(decoded) = collect_packed_u32(&mut reader, values.len()) else {
                 panic!(
-                    "read_packed_u32_slice should succeed for len={}",
+                    "try_for_each_packed_u32_group should succeed for len={}",
                     values.len()
                 );
             };
@@ -1601,31 +1494,17 @@ mod tests {
             write_packed_u32_slice(&values, &mut buffer);
             assert_eq!(buffer.len(), packed_u32_slice_wire_len(&values));
             let mut reader = WireReader::new(&buffer);
-            let decoded = read_packed_u32_slice(&mut reader, values.len()).expect("roundtrip");
+            let decoded = collect_packed_u32(&mut reader, values.len()).expect("roundtrip");
             assert_eq!(decoded, values, "failed at bit_width={bit_width}");
             assert!(reader.finish().is_ok());
         }
     }
 
     #[test]
-    fn packed_u16_roundtrip_and_limits() {
-        let values: Vec<u16> = (0u16..150).map(|i| (i * 400) % 65_000).collect();
-        let mut buffer = Vec::new();
-        write_packed_u16_slice(&values, &mut buffer);
-        let mut counter = CountingSink::default();
-        write_packed_u16_slice(&values, &mut counter);
-        assert_eq!(buffer.len() as u64, counter.written_bytes());
-        let mut reader = WireReader::new(&buffer);
-        let decoded = read_packed_u16_slice(&mut reader, values.len()).expect("u16 roundtrip");
-        assert_eq!(decoded, values);
-        assert!(reader.finish().is_ok());
-    }
-
-    #[test]
     fn packed_u32_rejects_bad_bit_width_non_canonical_padding_and_overflow() {
         // 1. bit_width = 33 (> 32) rejected.
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&[33]), 1),
+            collect_packed_u32(&mut WireReader::new(&[33]), 1),
             Err(FrseError::CorruptBlock {
                 detail: "packed integer bit_width out of range"
             })
@@ -1633,7 +1512,7 @@ mod tests {
 
         // 2. Non-canonical value_min_code = 1 with min = 0.
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&[0x40, 0]), 1),
+            collect_packed_u32(&mut WireReader::new(&[0x40, 0]), 1),
             Err(FrseError::CorruptBlock {
                 detail: "non-canonical packed integer base width"
             })
@@ -1641,7 +1520,7 @@ mod tests {
 
         // 3. Non-canonical value_min_code = 2 with min = 5 (< 256).
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&[0x80, 5, 0]), 2),
+            collect_packed_u32(&mut WireReader::new(&[0x80, 5, 0]), 2),
             Err(FrseError::CorruptBlock {
                 detail: "non-canonical packed integer base width"
             })
@@ -1649,7 +1528,7 @@ mod tests {
 
         // 4. Non-canonical bit_width = 2 when delta_max = 1 (needs bit_width = 1).
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&[0x02, 0b0000_0100]), 2),
+            collect_packed_u32(&mut WireReader::new(&[0x02, 0b0000_0100]), 2),
             Err(FrseError::CorruptBlock {
                 detail: "non-canonical packed integer group: width not minimal"
             })
@@ -1657,7 +1536,7 @@ mod tests {
 
         // 5. Non-canonical base: min = 0, deltas = [1, 2] (no delta is 0).
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&[0x02, 0b0000_1001]), 2),
+            collect_packed_u32(&mut WireReader::new(&[0x02, 0b0000_1001]), 2),
             Err(FrseError::CorruptBlock {
                 detail: "non-canonical packed integer group: base is not the minimum"
             })
@@ -1665,7 +1544,7 @@ mod tests {
 
         // 6. Non-zero trailing padding bits for count = 2, bit_width = 1 (2 bits used, bit 2 set).
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&[0x01, 0b0000_0110]), 2),
+            collect_packed_u32(&mut WireReader::new(&[0x01, 0b0000_0110]), 2),
             Err(FrseError::CorruptBlock {
                 detail: "packed integer group has non-zero padding bits"
             })
@@ -1673,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_u32_rejects_overflow_oom_bombs_and_u16_range() {
+    fn packed_u32_rejects_overflow_and_oom_bombs() {
         // 1. Prefix-sum u32 overflow rejected.
         let mut buffer = Vec::new();
         write_packed_u32_slice(&[u32::MAX, 1], &mut buffer);
@@ -1685,7 +1564,7 @@ mod tests {
             })
         ));
 
-        // 8. OOM bomb: count = 2_000_000_000 with payload_len = 0 rejected before allocation.
+        // 2. OOM bomb: count = 2_000_000_000 with payload_len = 0 rejected before allocation.
         assert!(matches!(
             read_packed_u32_lens(&mut WireReader::new(&[0, 0, 0, 0]), 2_000_000_000),
             Err(FrseError::CorruptBlock {
@@ -1693,28 +1572,12 @@ mod tests {
             })
         ));
 
-        // 9. OOM bomb: count = 2_000_000_000 with payload_len = 31_250_000 in 4B buffer ->
+        // 3. OOM bomb: count = 2_000_000_000 with payload_len = 31_250_000 in 4B buffer ->
         //    Truncated.
         let big_len = 31_250_000u32.to_le_bytes();
         assert!(matches!(
             read_packed_u32_lens(&mut WireReader::new(&big_len), 2_000_000_000),
             Err(FrseError::Truncated { .. })
-        ));
-
-        // 10. PackedU16 rejects value_min_code = 3 (u32 base) and min + delta > u16::MAX.
-        assert!(matches!(
-            read_packed_u16_slice(&mut WireReader::new(&[0xC0, 0, 0, 1, 0]), 1),
-            Err(FrseError::CorruptBlock {
-                detail: "packed u16 base width out of range"
-            })
-        ));
-        // `min = 65535` (`value_min_code = 2`), `bit_width = 1`, `deltas = [0, 1]`, so the second
-        // value is 65536 > `u16::MAX`.
-        assert!(matches!(
-            read_packed_u16_slice(&mut WireReader::new(&[0x81, 0xFF, 0xFF, 0b10]), 2),
-            Err(FrseError::CorruptBlock {
-                detail: "packed integer value exceeds type range"
-            })
         ));
     }
 
@@ -1750,7 +1613,7 @@ mod tests {
 
         // Slice roundtrip.
         let mut reader = WireReader::new(&buffer);
-        let decoded = read_packed_u32_slice(&mut reader, values.len()).expect("sparse roundtrip");
+        let decoded = collect_packed_u32(&mut reader, values.len()).expect("sparse roundtrip");
         assert_eq!(decoded, values);
         assert!(reader.finish().is_ok());
 
@@ -1774,7 +1637,7 @@ mod tests {
         // Non-canonical sparse wire rejection cases (single 64-element group).
         // 1. k == 0 rejected.
         assert!(matches!(
-            read_packed_u32_slice(
+            collect_packed_u32(
                 &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 0, 8]),
                 64
             ),
@@ -1782,7 +1645,7 @@ mod tests {
         ));
         // 2. Non-ascending lane indices ([5, 5]) rejected.
         assert!(matches!(
-            read_packed_u32_slice(
+            collect_packed_u32(
                 &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 5, 5, 200, 100]),
                 64
             ),
@@ -1790,7 +1653,7 @@ mod tests {
         ));
         // 3. Out-of-bounds lane index (64 >= 64) rejected.
         assert!(matches!(
-            read_packed_u32_slice(
+            collect_packed_u32(
                 &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 1, 8, 64, 200]),
                 64
             ),
@@ -1798,7 +1661,7 @@ mod tests {
         ));
         // 4. Zero delta inside sparse payload rejected.
         assert!(matches!(
-            read_packed_u32_slice(
+            collect_packed_u32(
                 &mut WireReader::new(&[SPARSE_GROUP_BIT_WIDTH_TAG, 2, 8, 1, 2, 0, 200]),
                 64
             ),
@@ -1821,7 +1684,7 @@ mod tests {
             0xFF,
         ]);
         assert!(matches!(
-            read_packed_u32_slice(&mut reader, 64),
+            collect_packed_u32(&mut reader, 64),
             Err(FrseError::CorruptBlock { .. })
         ));
         // 6. Dense FoR group rejected when Sparse FOR is strictly smaller (64 elements, min=0,
@@ -1830,7 +1693,7 @@ mod tests {
         non_canon_dense[0] = 8; // min_code = 0, dense bit_width = 8
         non_canon_dense[1 + 7] = 200; // single non-zero delta at lane 7
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&non_canon_dense), 64),
+            collect_packed_u32(&mut WireReader::new(&non_canon_dense), 64),
             Err(FrseError::CorruptBlock {
                 detail: "non-canonical dense packed integer group should use sparse encoding"
             })
@@ -1871,17 +1734,10 @@ mod tests {
             assert_eq!(counter.written_bytes(), vec_out.len() as u64);
 
             let mut reader = WireReader::new(&vec_out);
-            let decoded = read_packed_u32_slice(&mut reader, values.len()).expect("roundtrip u32");
+            let decoded = collect_packed_u32(&mut reader, values.len()).expect("roundtrip u32");
             assert_eq!(decoded, values);
             assert!(reader.finish().is_ok());
         }
-
-        let u16_values: Vec<u16> = (0..135u16).map(|i| (i * 19) % 500).collect();
-        let mut u16_vec = Vec::new();
-        write_packed_u16_slice(&u16_values, &mut u16_vec);
-        let mut u16_counter = CountingSink::default();
-        write_packed_u16_slice(&u16_values, &mut u16_counter);
-        assert_eq!(u16_counter.written_bytes(), u16_vec.len() as u64);
     }
 
     #[test]
@@ -1915,27 +1771,26 @@ mod tests {
         write_packed_u32_slice(&mixed, &mut mcounter);
         assert_eq!(mcounter.written_bytes(), mwire.len() as u64);
 
-        let dec =
-            read_packed_u32_slice(&mut WireReader::new(&mwire), mixed.len()).expect("roundtrip");
+        let dec = collect_packed_u32(&mut WireReader::new(&mwire), mixed.len()).expect("roundtrip");
         assert_eq!(dec, mixed);
 
         // 3. Rejection of malformed constant runs:
         // Non-canonical run of 2 zeros (2 B == 2 separate 1-B groups).
         let non_canon_zeros = [2u8, 0, 0, 0, CONSTANT_RUN_BIT_WIDTH_TAG, 0];
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&non_canon_zeros), 128),
+            collect_packed_u32(&mut WireReader::new(&non_canon_zeros), 128),
             Err(FrseError::CorruptBlock { .. })
         ));
         // Run exceeds remaining groups (run of 5 groups for 3-group array).
         let over_run = [2u8, 0, 0, 0, CONSTANT_RUN_BIT_WIDTH_TAG, 3];
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&over_run), 192),
+            collect_packed_u32(&mut WireReader::new(&over_run), 192),
             Err(FrseError::CorruptBlock { .. })
         ));
         // Overlong varint in run length ([0x80, 0x00]).
         let overlong_varint = [3u8, 0, 0, 0, CONSTANT_RUN_BIT_WIDTH_TAG, 0x80, 0x00];
         assert!(matches!(
-            read_packed_u32_slice(&mut WireReader::new(&overlong_varint), 640),
+            collect_packed_u32(&mut WireReader::new(&overlong_varint), 640),
             Err(FrseError::CorruptBlock { .. })
         ));
     }
@@ -1943,7 +1798,6 @@ mod tests {
     #[test]
     fn unpack_deltas_all_bit_widths_and_partial_group_lengths() {
         const LENGTHS: [usize; 13] = [1, 2, 3, 4, 7, 8, 9, 15, 16, 31, 32, 63, 64];
-        let mut reused = Vec::new();
         for bit_width in 1u32..=32 {
             let delta_max = if bit_width == 32 {
                 u32::MAX
@@ -1965,9 +1819,9 @@ mod tests {
                 let mut wire = Vec::new();
                 write_packed_u32_slice(&values, &mut wire);
                 let mut reader = WireReader::new(&wire);
-                read_packed_u32_into(&mut reader, values.len(), &mut reused)
-                    .expect("read_packed_u32_into");
-                assert_eq!(reused, values, "bw={bit_width} len={len}");
+                let decoded = collect_packed_u32(&mut reader, values.len())
+                    .expect("try_for_each_packed_u32_group");
+                assert_eq!(decoded, values, "bw={bit_width} len={len}");
                 assert!(reader.finish().is_ok());
             }
         }
@@ -1978,8 +1832,7 @@ mod tests {
         // 5-byte malformed payload (`payload_len = 1`, `raw = [0xFF]`) claiming 2B elements.
         let forged = [1u8, 0, 0, 0, 0xFF];
         let huge_count = 2_000_000_000usize;
-        assert!(read_packed_u16_slice(&mut WireReader::new(&forged), huge_count).is_err());
-        assert!(read_packed_u32_slice(&mut WireReader::new(&forged), huge_count).is_err());
+        assert!(collect_packed_u32(&mut WireReader::new(&forged), huge_count).is_err());
         assert!(read_packed_u32_lens(&mut WireReader::new(&forged), huge_count).is_err());
     }
 }

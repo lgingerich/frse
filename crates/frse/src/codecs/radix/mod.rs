@@ -22,9 +22,9 @@ pub(crate) use encode::{
     radix64_beats_ceiling, refine_radix64_alphabet, skeleton_beats_ceiling, skeleton_entropy_stats,
 };
 #[cfg(test)]
-pub(crate) use encode::{
-    RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN, RadixEncoded, encode_with_pfor_exceptions,
-};
+pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
+#[cfg(test)]
+use encode::{RadixEncoded, encode_with_pfor_exceptions};
 pub(crate) use query::{
     NibbleNeedleSimd, RadixFirstProbe, RadixLastProbe, SkeletonContainsPlan, eval_prefix_between,
     eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
@@ -45,10 +45,10 @@ pub(crate) const NO_DIGIT: u8 = u8::MAX;
 
 /// Mask of one 4-bit `Nibble16` / `SkeletonNibble16` digit. Digits pack low nibble first, so
 /// `packed_byte & NIBBLE_DIGIT_MASK` is the first of the two digits a byte holds.
-pub(crate) const NIBBLE_DIGIT_MASK: u8 = 0x0F;
+pub(super) const NIBBLE_DIGIT_MASK: u8 = 0x0F;
 /// Mask of one 6-bit `Radix64` digit. Digits pack least significant bits first, so
 /// `packed_byte & RADIX64_DIGIT_MASK` is the first digit of a packed group.
-pub(crate) const RADIX64_DIGIT_MASK: u8 = 0x3F;
+pub(super) const RADIX64_DIGIT_MASK: u8 = 0x3F;
 
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
@@ -1075,7 +1075,10 @@ mod tests {
             dispatch!(Level::new(), simd => {
                 let nibble_registers = NibbleSimdRegisters::load(simd, &alphabet);
                 let skeleton_registers = SkeletonSimdRegisters::load(simd, &skeleton);
-                assert_eq!(skeleton_registers.use_fast_path, variable_len <= 32 && total_len <= 48);
+                assert_eq!(
+                    skeleton_registers.uses_fast_path(),
+                    variable_len <= 32 && total_len <= 48
+                );
                 skeleton.decode_row_simd(
                     simd,
                     &packed,

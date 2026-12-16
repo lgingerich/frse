@@ -10,7 +10,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::super::{LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX};
-use crate::util::bytes::{PrefixHashMatcher, lcp_len};
+use crate::util::bytes::{
+    BranchInterval, MinedBranchIntervals, PrefixHashMatcher, mine_branch_intervals,
+};
 use crate::util::{f64_to_usize, narrow};
 
 /// Maximum `LongPrefix`es reserved for `U8` (`<= 48` leaves `>= 208` slots for singles + body).
@@ -59,83 +61,52 @@ pub(super) const fn capped_body_tokens(actual_body_tokens: usize, len: usize) ->
     }
 }
 
-/// Maximal right-branching LCP interval `[start..end)` of shared length `height` inside
-/// [`MinedCandidates::slices`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BranchInterval {
-    start: u32,
-    end: u32,
-    height: u16,
-    /// True source row-index span (`max_row_idx - min_row_idx`) across all rows in this interval;
-    /// separates single-chunk localized `Delta16` runs from block-wide prefixes during chunked
-    /// tournament probing.
-    span: u32,
-}
-
-impl BranchInterval {
-    #[inline(always)]
-    pub(crate) const fn start(self) -> usize {
-        self.start as usize
-    }
-
-    #[inline(always)]
-    pub(crate) const fn end(self) -> usize {
-        self.end as usize
-    }
-
-    #[inline(always)]
-    pub(crate) const fn height(self) -> usize {
-        self.height as usize
-    }
-
-    #[inline(always)]
-    pub(crate) const fn count(self) -> usize {
-        (self.end - self.start) as usize
-    }
-
-    #[inline(always)]
-    pub(crate) const fn span(self) -> usize {
-        self.span as usize
-    }
-}
-
-/// Lex-sorted surviving row heads and maximal right-branching intervals produced by
-/// [`mine_branch_intervals`] (shared by `SymbolTable` `LongPrefix` and `RadixMultiPrefix`).
-pub(crate) struct MinedCandidates<'a> {
-    slices: Vec<&'a [u8]>,
-    intervals: Vec<BranchInterval>,
+/// Lex-sorted surviving row heads and maximal right-branching intervals wrapped with `LongPrefix`
+/// sampling counts for greedy selection and coverage gating.
+pub(super) struct MinedCandidates<'a> {
+    mined: MinedBranchIntervals<'a>,
     source_row_count: u32,
     sampled_nonempty_count: u32,
 }
 
 impl<'a> MinedCandidates<'a> {
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.intervals.is_empty()
+    pub(super) fn mine(
+        train_heads: &[(&'a [u8], u32)],
+        source_row_count: u32,
+        min_hits: usize,
+    ) -> Self {
+        let sampled_nonempty_count: u32 = narrow(train_heads.len());
+        let mined = mine_branch_intervals(
+            train_heads,
+            LONG_PREFIX_LEN_MIN,
+            LONG_PREFIX_LEN_MAX,
+            min_hits,
+        );
+        Self {
+            mined,
+            source_row_count,
+            sampled_nonempty_count,
+        }
     }
 
     #[inline]
-    pub(crate) fn slices(&self) -> &[&'a [u8]] {
-        &self.slices
-    }
-
-    #[inline]
-    pub(crate) fn intervals(&self) -> &[BranchInterval] {
-        &self.intervals
+    pub(super) fn is_empty(&self) -> bool {
+        self.mined.is_empty()
     }
 
     /// True iff `iv` is a `17..=24 B` candidate whose 16-byte prefix occurs `>= 3x` as often in
     /// the sorted sample (indicating byte 16 is a branching boundary better served by `table16`).
     fn fails_parent_branch_guard(&self, iv: BranchInterval) -> bool {
-        let h = usize::from(iv.height);
+        let h = iv.height();
         if !(LONG_PREFIX_LEN_MIN..=PARENT_BRANCH_GUARD_LEN_MAX).contains(&h) {
             return false;
         }
-        let p16 = &self.slices[iv.start as usize][..usize::from(PHRASE_LEN_MAX)];
-        let start = iv.start as usize;
-        let end = iv.end as usize;
-        let lo = self.slices[..start].partition_point(|s| &s[..16] < p16);
-        let hi = end + self.slices[end..].partition_point(|s| &s[..16] <= p16);
+        let slices = self.mined.slices();
+        let start = iv.start();
+        let end = iv.end();
+        let p16 = &slices[start][..usize::from(PHRASE_LEN_MAX)];
+        let lo = slices[..start].partition_point(|s| &s[..16] < p16);
+        let hi = end + slices[end..].partition_point(|s| &s[..16] <= p16);
         (hi - lo) >= PARENT_BRANCH_FANOUT_MIN * (end - start)
     }
 
@@ -173,14 +144,16 @@ impl<'a> MinedCandidates<'a> {
         min_span: u32,
         token_bytes: f64,
     ) -> (Vec<&'a [u8]>, usize, usize) {
-        if max_prefixes == 0 || self.intervals.is_empty() {
+        let slices = self.mined.slices();
+        let intervals = self.mined.intervals();
+        if max_prefixes == 0 || intervals.is_empty() {
             return (Vec::new(), 0, 0);
         }
-        let mut covered_len = vec![0u16; self.slices.len()];
+        let mut covered_len = vec![0u16; slices.len()];
         let mut heap: BinaryHeap<(usize, Reverse<u32>)> =
-            BinaryHeap::with_capacity(self.intervals.len());
-        for (ci, &iv) in self.intervals.iter().enumerate() {
-            if iv.span < min_span || self.fails_parent_branch_guard(iv) {
+            BinaryHeap::with_capacity(intervals.len());
+        for (ci, &iv) in intervals.iter().enumerate() {
+            if iv.span() < min_span as usize || self.fails_parent_branch_guard(iv) {
                 continue;
             }
             let gain = marginal_gain(iv, &covered_len, row_scale, token_bytes);
@@ -195,7 +168,7 @@ impl<'a> MinedCandidates<'a> {
         while selected.len() < max_prefixes
             && let Some((cached_q, Reverse(ci_u32))) = heap.pop()
         {
-            let iv = self.intervals[ci_u32 as usize];
+            let iv = intervals[ci_u32 as usize];
             let gain = marginal_gain(iv, &covered_len, row_scale, token_bytes);
             if gain <= 0.0 {
                 continue;
@@ -208,9 +181,10 @@ impl<'a> MinedCandidates<'a> {
                 heap.push((cur_q, Reverse(ci_u32)));
                 continue;
             }
-            selected.push(&self.slices[iv.start as usize][..usize::from(iv.height)]);
-            for slot in &mut covered_len[iv.start as usize..iv.end as usize] {
-                *slot = (*slot).max(iv.height);
+            let h: u16 = narrow(iv.height());
+            selected.push(&slices[iv.start()][..iv.height()]);
+            for slot in &mut covered_len[iv.start()..iv.end()] {
+                *slot = (*slot).max(h);
             }
         }
         let (sample_saved_bytes, sample_matched_rows) = covered_len
@@ -257,13 +231,7 @@ pub(crate) fn estimate_sample_savings(
     if sample_heads.len() < min_hits || max_prefixes == 0 || full_nonempty_rows == 0 {
         return LongPrefixSavingsEstimate::default();
     }
-    let mined = mine_branch_intervals(
-        sample_heads,
-        0,
-        LONG_PREFIX_LEN_MIN,
-        LONG_PREFIX_LEN_MAX,
-        min_hits,
-    );
+    let mined = MinedCandidates::mine(sample_heads, 0, min_hits);
     if mined.is_empty() {
         return LongPrefixSavingsEstimate::default();
     }
@@ -295,10 +263,10 @@ fn est_body_tokens(len: u16) -> f64 {
 }
 
 fn marginal_gain(iv: BranchInterval, covered_len: &[u16], row_scale: f64, token_bytes: f64) -> f64 {
-    let h = iv.height;
+    let h: u16 = narrow(iv.height());
     let est_h = est_body_tokens(h);
     let mut saved_tokens = 0.0f64;
-    for &cov in &covered_len[iv.start as usize..iv.end as usize] {
+    for &cov in &covered_len[iv.start()..iv.end()] {
         if cov == 0 {
             saved_tokens += (est_h - 1.0).max(1.0);
         } else if cov < h {
@@ -306,122 +274,6 @@ fn marginal_gain(iv: BranchInterval, covered_len: &[u16], row_scale: f64, token_
         }
     }
     saved_tokens * row_scale * token_bytes - (1.0 + f64::from(h))
-}
-
-fn filter_frequent_head4<'a>(
-    train_heads: &[(&'a [u8], u32)],
-    min_len: usize,
-    max_len: usize,
-    min_hits: usize,
-) -> Vec<(&'a [u8], u32)> {
-    let mut heads4: Vec<(u32, u32)> = Vec::new();
-    for (pos, &(row, _)) in train_heads.iter().enumerate() {
-        if row.len() >= min_len
-            && let Some(chunk) = row.first_chunk::<4>()
-        {
-            heads4.push((u32::from_le_bytes(*chunk), narrow(pos)));
-        }
-    }
-    if heads4.len() < min_hits {
-        return Vec::new();
-    }
-    heads4.sort_unstable_by_key(|&(h4, _)| h4);
-
-    let mut tagged: Vec<(&'a [u8], u32)> = Vec::new();
-    let mut run_start = 0usize;
-    while run_start < heads4.len() {
-        let key = heads4[run_start].0;
-        let mut run_end = run_start + 1;
-        while run_end < heads4.len() && heads4[run_end].0 == key {
-            run_end += 1;
-        }
-        if run_end - run_start >= min_hits {
-            for &(_, pos) in &heads4[run_start..run_end] {
-                let (row, row_idx) = train_heads[pos as usize];
-                tagged.push((&row[..row.len().min(max_len)], row_idx));
-            }
-        }
-        run_start = run_end;
-    }
-    tagged
-}
-
-/// Run the 4-byte head frequency prefilter, lexicographic sort, and monotone-stack maximal LCP
-/// extraction over `train_heads` (`<= 4,096` true row heads tagged with `source_row_idx`).
-///
-/// Parameterized by `(min_len, max_len, min_hits)` so both `SymbolTable` `LongPrefix` (`min_len =
-/// 17`, `max_len = 272`) and `RadixMultiPrefix` (`min_len = 4`, `max_len = 512`) share one miner.
-pub(crate) fn mine_branch_intervals<'a>(
-    train_heads: &[(&'a [u8], u32)],
-    source_row_count: u32,
-    min_len: usize,
-    max_len: usize,
-    min_hits: usize,
-) -> MinedCandidates<'a> {
-    assert!(
-        min_len >= 4,
-        "4-byte head prefilter requires min_len >= 4 bytes"
-    );
-    assert!(max_len >= min_len, "max_len must be at least min_len");
-    assert!(
-        min_hits >= 2,
-        "a repeated prefix interval requires at least 2 hits"
-    );
-    let sampled_nonempty_count: u32 = narrow(train_heads.len());
-    let mut tagged = filter_frequent_head4(train_heads, min_len, max_len, min_hits);
-    if tagged.len() < min_hits {
-        return MinedCandidates {
-            slices: Vec::new(),
-            intervals: Vec::new(),
-            source_row_count,
-            sampled_nonempty_count,
-        };
-    }
-
-    tagged.sort_unstable();
-    let n = tagged.len();
-    let mut stack: Vec<(u32, u16)> = Vec::with_capacity(64);
-    let mut intervals = Vec::new();
-    for i in 0..n {
-        let cur_lcp: u16 = if i + 1 < n {
-            narrow(lcp_len(tagged[i].0, tagged[i + 1].0))
-        } else {
-            0
-        };
-        let mut left: u32 = narrow(i);
-        while let Some(&(s_left, s_h)) = stack.last() {
-            if s_h <= cur_lcp {
-                break;
-            }
-            stack.pop();
-            let end: u32 = narrow(i + 1);
-            if usize::from(s_h) >= min_len && (end - s_left) as usize >= min_hits {
-                let mut min_idx = u32::MAX;
-                let mut max_idx = 0u32;
-                for &(_, row_idx) in &tagged[s_left as usize..end as usize] {
-                    min_idx = min_idx.min(row_idx);
-                    max_idx = max_idx.max(row_idx);
-                }
-                intervals.push(BranchInterval {
-                    start: s_left,
-                    end,
-                    height: s_h,
-                    span: max_idx - min_idx,
-                });
-            }
-            left = s_left;
-        }
-        if usize::from(cur_lcp) >= min_len && stack.last().is_none_or(|&(_, s_h)| s_h < cur_lcp) {
-            stack.push((left, cur_lcp));
-        }
-    }
-    let slices: Vec<&'a [u8]> = tagged.into_iter().map(|(s, _)| s).collect();
-    MinedCandidates {
-        slices,
-        intervals,
-        source_row_count,
-        sampled_nonempty_count,
-    }
 }
 
 /// Strip matched `LongPrefix`es from true row heads in `samples` before body BPE runs.

@@ -8,8 +8,6 @@ use super::{
     DELTA16_GROUP_SIZE, FramedPage, FrsePage, GroupLens, PageKind, RadixGroupBuf, RadixGroupCtx,
     RawPayloadView, radix_row_cmp_lcp, slice_cmp_lcp,
 };
-use crate::codecs::row_lz::decode_row_lz;
-use crate::codecs::symbol::{symbol_early_exit_compare, symbol_early_exit_compare_lcp};
 use crate::errors::FrseError;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
@@ -114,8 +112,7 @@ impl FramedPage<'_> {
                 Ok(self.with_symbol_table(symbol_table, |table| {
                     bsearch_direct(start_id, count, |mid| {
                         let (tstart, tlen) = sym_view.tok_counts.offset_and_len_at(mid as usize);
-                        symbol_early_exit_compare(
-                            table,
+                        table.early_exit_compare(
                             sym_view.stream,
                             tstart as usize..(tstart + tlen) as usize,
                             target,
@@ -145,7 +142,7 @@ impl FramedPage<'_> {
                     let rlen = lens.offset_and_len_at(row).1;
                     let res_len = RawPayloadView::row_res_len(rlen, cp_len, 0);
                     scratch.resize(res_len, 0);
-                    decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row), &mut scratch);
+                    lz_view.decode_row(row, &mut scratch);
                     scratch.as_slice().cmp(target)
                 }))
             }
@@ -239,7 +236,7 @@ impl FramedPage<'_> {
                     let plen = plens.offset_and_len_at(row).1;
                     let res_len = RawPayloadView::row_res_len(rlen, cp_len, plen);
                     scratch.resize(res_len, 0);
-                    decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row), &mut scratch);
+                    lz_view.decode_row(row, &mut scratch);
                     slice_cmp_lcp(&scratch, rhs)
                 }))
             }
@@ -264,8 +261,7 @@ impl FramedPage<'_> {
                     cached_g = g;
                 }
                 let lane = row & 63;
-                symbol_early_exit_compare_lcp(
-                    table,
+                table.early_exit_compare_lcp(
                     sym_view.stream,
                     tok_offs[lane]..tok_offs[lane + 1],
                     rhs,

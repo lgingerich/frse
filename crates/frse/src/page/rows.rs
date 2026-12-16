@@ -6,8 +6,6 @@ use super::{
     FramedPage, FrsePage, GroupLens, PageKind, RadixGroupBuf, delta16_backward_walk,
     for_each_packed_range_chunk, radix_row_starts_with,
 };
-use crate::codecs::row_lz::{decode_row_lz, decode_row_lz_prefix};
-use crate::codecs::symbol::{symbol_early_exit_eq, symbol_early_exit_starts_with};
 use crate::errors::FrseError;
 use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT};
@@ -272,7 +270,7 @@ fn eq_framed_row_lz(
     let mut buf = Vec::new();
     if plens.is_none() {
         buf.resize(body_needle.len(), 0);
-        decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row_idx), &mut buf);
+        lz_view.decode_row(row_idx, &mut buf);
         return Ok(buf.as_slice() == body_needle);
     }
     let g = row_idx >> BITMAP_WORD_SHIFT;
@@ -289,16 +287,12 @@ fn eq_framed_row_lz(
         body_needle,
         |suf| {
             suf_buf.resize(suf.len(), 0);
-            decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row_idx), &mut suf_buf);
+            lz_view.decode_row(row_idx, &mut suf_buf);
             suf_buf.as_slice() == suf
         },
         |k, pref| {
             pref_buf.resize(pref.len(), 0);
-            decode_row_lz_prefix(
-                lz_view.dict,
-                lz_view.row_comp_slice(base + k),
-                &mut pref_buf,
-            ) == pref.len()
+            lz_view.decode_row_prefix(base + k, &mut pref_buf) == pref.len()
                 && pref_buf.as_slice() == pref
         },
     ))
@@ -354,8 +348,7 @@ fn eq_framed_symbol(
         // Strict O(1) fast path for `Direct + Symbol`.
         let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_idx);
         return Ok(fp.with_symbol_table(symbol_table, |table| {
-            symbol_early_exit_eq::<false>(
-                table,
+            table.early_exit_eq::<false>(
                 sym_view.stream,
                 tok_start as usize..(tok_start + tok_len) as usize,
                 body_needle,
@@ -375,16 +368,14 @@ fn eq_framed_symbol(
             lane,
             body_needle,
             |suf| {
-                symbol_early_exit_eq::<false>(
-                    table,
+                table.early_exit_eq::<false>(
                     sym_view.stream,
                     tok_offs[lane]..tok_offs[lane + 1],
                     suf,
                 )
             },
             |k, pref| {
-                symbol_early_exit_starts_with::<false>(
-                    table,
+                table.early_exit_starts_with::<false>(
                     sym_view.stream,
                     tok_offs[k]..tok_offs[k + 1],
                     pref,

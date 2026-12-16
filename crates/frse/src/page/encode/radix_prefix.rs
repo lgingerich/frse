@@ -23,13 +23,12 @@ use super::residual::{
 use super::select::{RadixCountEstimate, RadixCountScale, estimate_best_radix_count};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::{PFOR_ROWS_DIVISOR, RadixSample};
-use crate::codecs::symbol::{BranchInterval, mine_branch_intervals};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::errors::FrseError;
 use crate::page::encode::wire_cost;
 use crate::page::layout::{BuilderCheckpoint, SLOT_AUX, WireBlockBuilder};
 use crate::page::write_radix_multi_prefix;
-use crate::util::bytes::PrefixHashMatcher;
+use crate::util::bytes::{BranchInterval, PrefixHashMatcher, mine_branch_intervals};
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
 use crate::util::{narrow, u64_to_usize};
@@ -787,13 +786,7 @@ fn discover_candidate_prefixes<'a>(sample: &AnchorSample<'a>) -> Option<Vec<&'a 
 
     // Case A: Unified row-head LCP miner (`min_len = 4`) across every expansion level.
     let min_hits = if heads.len() >= 32 { 3 } else { 2 };
-    let mined = mine_branch_intervals(
-        &heads,
-        0,
-        MULTI_PREFIX_LEN_MIN,
-        MULTI_PREFIX_LEN_MAX,
-        min_hits,
-    );
+    let mined = mine_branch_intervals(&heads, MULTI_PREFIX_LEN_MIN, MULTI_PREFIX_LEN_MAX, min_hits);
     if !mined.is_empty() {
         visit_lcp_frontiers(
             mined.intervals(),
@@ -922,7 +915,7 @@ mod tests {
             .enumerate()
             .map(|(idx, row)| (row.as_slice(), narrow(idx % 4)))
             .collect();
-        let mined = mine_branch_intervals(&heads, 0, MULTI_PREFIX_LEN_MIN, MULTI_PREFIX_LEN_MAX, 3);
+        let mined = mine_branch_intervals(&heads, MULTI_PREFIX_LEN_MIN, MULTI_PREFIX_LEN_MAX, 3);
         let mut emitted: Vec<Vec<&[u8]>> = Vec::new();
         visit_lcp_frontiers(
             mined.intervals(),
@@ -978,7 +971,7 @@ mod tests {
             .enumerate()
             .map(|(idx, row)| (row.as_slice(), narrow(idx % 4)))
             .collect();
-        let mined = mine_branch_intervals(&heads, 0, MULTI_PREFIX_LEN_MIN, MULTI_PREFIX_LEN_MAX, 3);
+        let mined = mine_branch_intervals(&heads, MULTI_PREFIX_LEN_MIN, MULTI_PREFIX_LEN_MAX, 3);
         let mut emitted: Vec<Vec<&[u8]>> = Vec::new();
         visit_lcp_frontiers(
             mined.intervals(),

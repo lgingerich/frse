@@ -17,7 +17,7 @@ use crate::codecs::radix::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
-use crate::codecs::row_lz::{RowLzPayloadView, decode_row_lz, decode_row_lz_prefix};
+use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::page::DELTA16_GROUP_SIZE;
@@ -864,9 +864,9 @@ fn decode_framed_targets_row_lz(
             lane,
             dst,
             |k, d| {
-                let _ = decode_row_lz_prefix(lz_view.dict, lz_view.row_comp_slice(base + k), d);
+                let _ = lz_view.decode_row_prefix(base + k, d);
             },
-            |d| decode_row_lz(lz_view.dict, lz_view.row_comp_slice(row_idx), d),
+            |d| lz_view.decode_row(row_idx, d),
         );
     });
     Ok(())
@@ -962,11 +962,7 @@ fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target: &mut [u8])
                 }
             }
             let lz_view = fp.row_lz_view(payload).expect("trusted row_lz payload");
-            decode_row_lz(
-                lz_view.dict,
-                lz_view.row_comp_slice(row_id),
-                &mut target[cp.len()..],
-            );
+            lz_view.decode_row(row_id, &mut target[cp.len()..]);
         }
         _ => decode_framed_targets(
             fp,
@@ -1393,36 +1389,29 @@ fn decode_direct_row_lz_range(
     let mut write_off = 0usize;
     let mut out_row = 0usize;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
     let mut cur = range.start;
     while cur < range.end {
         let g = cur >> 6;
         let lane = cur & 63;
         let glen = row_lens.unpack_group(g, &mut rlen_buf);
-        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
-        let mut comp_pos = lz_view.comp_lens.group_cum(g) as usize;
-        for &cl in &clen_buf[..lane] {
-            comp_pos += cl as usize;
-        }
+        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
         let take = (glen - lane).min(range.end - cur);
         for idx in lane..lane + take {
             let rlen = rlen_buf[idx] as usize;
-            let clen = clen_buf[idx] as usize;
             if rlen > 0 {
                 if cp_len > 0 {
                     out.output[write_off..write_off + cp_len].copy_from_slice(cp);
                 }
                 let res_len = rlen - cp_len;
                 if res_len > 0 {
-                    decode_row_lz(
-                        lz_view.dict,
-                        &lz_view.stream[comp_pos..comp_pos + clen],
+                    lz_view.decode_span(
+                        comp_offs[idx]..comp_offs[idx + 1],
                         &mut out.output[write_off + cp_len..write_off + rlen],
                     );
                 }
                 write_off += rlen;
             }
-            comp_pos += clen;
             out_row += 1;
             out.row_offsets[out_row] = narrow(write_off);
         }
@@ -1441,36 +1430,23 @@ fn decode_delta16_row_lz_range(
 ) -> u32 {
     let mut chain = Delta16Chain::new(cp, out);
     let mut gbuf = GroupLens::new();
-    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
     let mut cur = range.start;
     while cur < range.end {
         let g = cur >> 6;
         let lane = cur & 63;
         let glen = gbuf.unpack(g, row_lens, Some(plens));
-        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
-        comp_offs[0] = lz_view.comp_lens.group_cum(g) as usize;
-        for i in 0..glen {
-            comp_offs[i + 1] = comp_offs[i] + clen_buf[i] as usize;
-        }
+        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
         let take = (glen - lane).min(range.end - cur);
         for idx in lane..lane + take {
             chain.push_lane(
                 &gbuf,
                 idx,
                 |k, d| {
-                    let _ = decode_row_lz_prefix(
-                        lz_view.dict,
-                        &lz_view.stream[comp_offs[k]..comp_offs[k + 1]],
-                        d,
-                    );
+                    let _ = lz_view.decode_span_prefix(comp_offs[k]..comp_offs[k + 1], d);
                 },
                 |res_len, dst| {
-                    decode_row_lz(
-                        lz_view.dict,
-                        &lz_view.stream[comp_offs[idx]..comp_offs[idx + 1]],
-                        &mut dst[..res_len],
-                    );
+                    lz_view.decode_span(comp_offs[idx]..comp_offs[idx + 1], &mut dst[..res_len]);
                 },
             );
         }
@@ -2702,29 +2678,23 @@ fn decode_direct_row_lz_views(
     let mut write_off = 0usize;
     let mut has_outlined = false;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
     let mut cur = range.start;
     while cur < range.end {
         let g = cur >> 6;
         let lane = cur & 63;
         let glen = row_lens.unpack_group(g, &mut rlen_buf);
-        let _ = lz_view.comp_lens.unpack_group(g, &mut clen_buf);
-        let mut comp_pos = lz_view.comp_lens.group_cum(g) as usize;
-        for &cl in &clen_buf[..lane] {
-            comp_pos += cl as usize;
-        }
+        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
         let take = (glen - lane).min(range.end - cur);
         for idx in lane..lane + take {
             let rlen = rlen_buf[idx] as usize;
-            let clen = clen_buf[idx] as usize;
+            let span = comp_offs[idx]..comp_offs[idx + 1];
             if rlen > 0 {
                 if rlen < cp_len
                     || write_off
                         .checked_add(rlen)
                         .is_none_or(|end| end > out.output.len())
-                    || comp_pos
-                        .checked_add(clen)
-                        .is_none_or(|end| end > lz_view.stream.len())
+                    || span.end > lz_view.stream_len()
                 {
                     return Err(FrseError::CorruptBlock {
                         detail: "row_lz view row lengths exceed output or stream bounds",
@@ -2735,11 +2705,8 @@ fn decode_direct_row_lz_views(
                 }
                 let res_len = rlen - cp_len;
                 if res_len > 0 {
-                    decode_row_lz(
-                        lz_view.dict,
-                        &lz_view.stream[comp_pos..comp_pos + clen],
-                        &mut out.output[write_off + cp_len..write_off + rlen],
-                    );
+                    lz_view
+                        .decode_span(span, &mut out.output[write_off + cp_len..write_off + rlen]);
                 }
                 let (view, outlined) = make_german_view(
                     &out.output[write_off..write_off + rlen],
@@ -2752,7 +2719,6 @@ fn decode_direct_row_lz_views(
             } else {
                 out.views.push(0u128);
             }
-            comp_pos += clen;
         }
         cur += take;
     }

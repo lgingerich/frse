@@ -15,6 +15,7 @@ use super::{
     FramedScan, bytes_contains, bytes_eq, cmp_matches_bounds, filter_active_by_len_range,
     with_query_scratch,
 };
+use crate::codecs::Verdict;
 use crate::codecs::radix::{
     Alphabet, Alphabet64, NO_DIGIT, NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet,
     Radix64SimdRegisters, RadixExceptions, RadixFirstProbe, RadixLastProbe, SkeletonContainsPlan,
@@ -22,7 +23,6 @@ use crate::codecs::radix::{
     eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
     nibble16_compressed_contains_simd,
 };
-use crate::codecs::symbol::Verdict;
 use crate::errors::FrseError;
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
 use crate::util::bytes::PreparedSubstring;

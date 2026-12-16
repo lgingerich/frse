@@ -17,8 +17,8 @@ const _: () = assert!(RESIDUAL_PADDING_BYTES >= 16);
 /// Preloaded `fearless_simd` LUT registers for hot `Nibble16` / `SkeletonNibble16` loops.
 #[derive(Clone, Copy)]
 pub(crate) struct NibbleSimdRegisters<S: Simd> {
-    pub(crate) lut: u8x16<S>,
-    pub(crate) low_nibble_mask: u8x16<S>,
+    lut: u8x16<S>,
+    low_nibble_mask: u8x16<S>,
 }
 
 impl<S: Simd> NibbleSimdRegisters<S> {
@@ -54,8 +54,8 @@ impl<S: Simd> NibbleSimdRegisters<S> {
 /// Preloaded `fearless_simd` LUT registers for hot `Radix64` loops.
 #[derive(Clone, Copy)]
 pub(crate) struct Radix64SimdRegisters<S: Simd> {
-    pub(crate) low_half: u8x32<S>,
-    pub(crate) high_half: u8x32<S>,
+    low_half: u8x32<S>,
+    high_half: u8x32<S>,
 }
 
 impl<S: Simd> Radix64SimdRegisters<S> {
@@ -72,14 +72,20 @@ impl<S: Simd> Radix64SimdRegisters<S> {
 /// bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct SkeletonSimdRegisters<S: Simd> {
-    pub(crate) use_fast_path: bool,
+    use_fast_path: bool,
     /// 16-byte output chunks per row (`total_len.div_ceil(16) <= 4`).
-    pub(crate) chunk_count: u8,
-    pub(crate) source_indices: [u8x16<S>; 3],
-    pub(crate) constant_values: [u8x16<S>; 3],
+    chunk_count: u8,
+    source_indices: [u8x16<S>; 3],
+    constant_values: [u8x16<S>; 3],
 }
 
 impl<S: Simd> SkeletonSimdRegisters<S> {
+    #[cfg(test)]
+    #[inline(always)]
+    pub(super) const fn uses_fast_path(&self) -> bool {
+        self.use_fast_path
+    }
+
     #[inline(always)]
     pub(crate) fn load(simd: S, skeleton: &SkeletonTemplate) -> Self {
         Self {

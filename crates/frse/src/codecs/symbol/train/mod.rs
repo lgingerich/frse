@@ -18,12 +18,11 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 pub(crate) use long_prefix::{
-    BranchInterval, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
-    MinedCandidates, estimate_sample_savings, mine_branch_intervals,
+    LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, estimate_sample_savings,
 };
 use long_prefix::{
-    LONG_PREFIX_NET_SAVINGS_MIN_BYTES, LONG_PREFIX_NET_SAVINGS_MIN_RATIO, long_prefix_min_hits,
-    strip_train_samples, validation_prune,
+    LONG_PREFIX_NET_SAVINGS_MIN_BYTES, LONG_PREFIX_NET_SAVINGS_MIN_RATIO, MinedCandidates,
+    long_prefix_min_hits, strip_train_samples, validation_prune,
 };
 use lpm_bpe::{LpmBpeStage, run_lpm_bpe};
 use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
@@ -32,10 +31,7 @@ use workspace::{BYTES_PER_SLOT, BpeWorkspace, LoadedCandidate, SelectedTable, Ta
 
 use super::encode::SymbolEncoder;
 use super::index::Short2Scratch;
-use super::{
-    LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
-    symbol_table_capacity,
-};
+use super::{LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
 use crate::config::CodecConfig;
 use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::RowSource;
@@ -597,13 +593,7 @@ fn maybe_mine_long_prefixes<'a>(
         return None;
     }
     let min_hits = long_prefix_min_hits(split.train_heads.len());
-    let mined = mine_branch_intervals(
-        &split.train_heads,
-        split.source_row_count,
-        LONG_PREFIX_LEN_MIN,
-        LONG_PREFIX_LEN_MAX,
-        min_hits,
-    );
+    let mined = MinedCandidates::mine(&split.train_heads, split.source_row_count, min_hits);
     (!mined.is_empty()).then_some(mined)
 }
 

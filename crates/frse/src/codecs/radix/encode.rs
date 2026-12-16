@@ -305,7 +305,7 @@ impl PayloadSink for Vec<u8> {
 
 /// Zero-cost sink for [`encode_pfor_with_sink`], shared between full payload encoding
 /// ([`DirectPforSink`]) and zero-payload-allocation wire sizing ([`CountingPforSink`]).
-pub(crate) trait PforSink: PayloadSink {
+trait PforSink: PayloadSink {
     /// Record the current payload offset at the start of a 64-row group (or final end offset).
     fn push_group_offset(&mut self);
 
@@ -368,7 +368,7 @@ impl PforSink for DirectPforSink<'_> {
 
 /// [`PforSink`] that materializes packed payloads, 64-row group offsets, and raw exception bytes.
 #[cfg(test)]
-pub(crate) struct AllocatingPforSink {
+pub(super) struct AllocatingPforSink {
     group_offsets: Vec<u32>,
     payload: Vec<u8>,
     exception_data: Vec<u8>,
@@ -604,10 +604,10 @@ impl SkeletonTemplate {
 /// Encoded radix row payload (`+32B` padded), 64-row group offsets (`group_count + 1`), plus
 /// optional PFOR sparse exception table.
 #[cfg(test)]
-pub(crate) struct RadixEncoded {
-    pub(crate) group_offsets: Vec<u32>,
-    pub(crate) payload: Vec<u8>,
-    pub(crate) exceptions: Option<Box<RadixExceptions>>,
+pub(super) struct RadixEncoded {
+    pub(super) group_offsets: Vec<u32>,
+    pub(super) payload: Vec<u8>,
+    pub(super) exceptions: Option<Box<RadixExceptions>>,
 }
 
 /// Byte sizes that bound one [`encode_with_pfor_exceptions_into`] call.
@@ -875,7 +875,7 @@ pub(crate) fn encode_with_pfor_exceptions_into<'a, R: RowSource<'a>>(
 /// Returns `None` if exceptions exceed budget (`<= 6.25%` valid rows and `<= 10%` raw bytes) or if
 /// total wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
 #[cfg(test)]
-pub(crate) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
+pub(super) fn encode_with_pfor_exceptions<'a, R: RowSource<'a>>(
     rows: &R,
     sizes: &PforSizes,
     try_encode_row: impl FnMut(&[u8], &mut AllocatingPforSink) -> bool,

@@ -52,22 +52,17 @@ macro_rules! dispatch_u12_tier {
 mod decode;
 mod encode;
 mod index;
-pub(crate) mod query;
+mod query;
 mod train;
 mod wire;
 
 use std::sync::OnceLock;
 
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
-pub(crate) use query::{
-    BetweenVerdict, NeedleHeads, NeedleTails, Verdict, symbol_early_exit_compare,
-    symbol_early_exit_compare_lcp, symbol_early_exit_ends_with, symbol_early_exit_eq,
-    symbol_early_exit_lcp, symbol_early_exit_starts_with,
-};
+pub(crate) use query::{NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter};
 pub(crate) use train::{
-    BranchInterval, EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12,
-    LongPrefixSavingsEstimate, SymbolProbeOptions, SymbolProbeResult, estimate_sample_savings,
-    mine_branch_intervals,
+    EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
+    SymbolProbeOptions, SymbolProbeResult, estimate_sample_savings,
 };
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
@@ -97,11 +92,11 @@ pub(crate) const PHRASE_LEN_MAX: u8 = 16;
 
 /// Minimum byte length of a token-0 `LongPrefix` phrase (`17` bytes, strictly longer than body
 /// `table16` phrases).
-pub(crate) const LONG_PREFIX_LEN_MIN: usize = 17;
+pub(super) const LONG_PREFIX_LEN_MIN: usize = 17;
 
 /// Maximum byte length of a token-0 `LongPrefix` phrase (`17 + 255 = 272` bytes, encoded as a
 /// single `u8` `len - 17` on the wire).
-pub(crate) const LONG_PREFIX_LEN_MAX: usize = LONG_PREFIX_LEN_MIN + (u8::MAX as usize);
+pub(super) const LONG_PREFIX_LEN_MAX: usize = LONG_PREFIX_LEN_MIN + (u8::MAX as usize);
 
 const _: () = assert!(SYMBOLS_MAX == (1usize << 12));
 const _: () = assert!(SYMBOLS_MAX.is_power_of_two());
