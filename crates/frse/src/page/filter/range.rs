@@ -9,8 +9,8 @@ use super::scan::{
 use crate::codecs::symbol::SymbolTable;
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
-use crate::page::bounds::{is_empty_range, strip_prefix_from_bounds};
 use crate::page::layout::ResidualLayout;
+use crate::page::prune::{is_empty_range, strip_prefix_from_bounds};
 use crate::page::repr::PageKind;
 use crate::util::wire::PACKED_GROUP_SIZE;
 

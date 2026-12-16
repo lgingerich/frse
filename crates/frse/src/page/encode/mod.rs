@@ -33,14 +33,140 @@ use emit::encode_source_into;
 use estimate::estimate_source;
 use residual::CachedSymbolTable;
 
-use super::codec::{EncodeInput, EncodeSource, FrseCodec};
 use super::layout::ValidatedLayout;
 use super::repr::{FrseBuf, FrsePage};
 use crate::codecs::symbol::EncodeScratch;
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
-use crate::util::input::{FlatRows, OffsetSlice, SliceRows, ViewRows};
+use crate::util::input::{ColumnOffset, FlatRows, OffsetSlice, SliceRows, ViewRows, erase_offsets};
 use crate::util::shrink_if_oversized;
+
+/// Top-level configurable codec entry point (core API).
+///
+/// `FrseCodec::default()` uses zero-config defaults ([`CodecConfig::default`]).
+///
+/// - Use [`Self::encode`] for non-nullable `&[&[u8]]` slices.
+/// - Use [`Self::encode_with`] with [`EncodeInput`] for Arrow/DuckDB flat offset buffers,
+///   16-byte German-string views, or SQL `NULL` validity bitmaps.
+///
+/// # Example
+///
+/// ```
+/// use frse::FrseCodec;
+///
+/// let codec = FrseCodec::default();
+/// let buf = codec.encode(&[b"alpha".as_slice(), b"beta"])?;
+/// assert_eq!(buf.as_page().row_count(), 2);
+/// # Ok::<(), frse::FrseError>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrseCodec {
+    config: CodecConfig,
+}
+
+/// Borrowed row input for [`FrseCodec::encode_with`]: a slice of byte slices, an Arrow/DuckDB-style
+/// flat byte buffer with monotonic offsets, or 16-byte German-string views with backing buffers,
+/// plus an optional LSB-first SQL `NULL` validity bitmap (`1` = valid, `0` = `NULL`).
+///
+/// ```
+/// use frse::{EncodeInput, FrseCodec};
+///
+/// let codec = FrseCodec::default();
+/// let data = b"alphabeta";
+/// let offsets: [u32; 3] = [0, 5, 9];
+/// let buf = codec.encode_with(EncodeInput::offsets(data, &offsets))?;
+/// assert_eq!(buf.as_page().row_count(), 2);
+/// # Ok::<(), frse::FrseError>(())
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct EncodeInput<'a> {
+    source: EncodeSource<'a>,
+    validity: Option<&'a [u8]>,
+    validity_bit_offset: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EncodeSource<'a> {
+    Slices(&'a [&'a [u8]]),
+    Offsets {
+        data: &'a [u8],
+        byte_offsets: OffsetSlice<'a>,
+    },
+    Views {
+        views: &'a [[u8; 16]],
+        buffers: &'a [&'a [u8]],
+    },
+}
+
+impl<'a> EncodeInput<'a> {
+    /// Construct an input from a slice of byte slices (`&[&[u8]]`).
+    #[inline]
+    #[must_use]
+    pub const fn slices(rows: &'a [&'a [u8]]) -> Self {
+        Self {
+            source: EncodeSource::Slices(rows),
+            validity: None,
+            validity_bit_offset: 0,
+        }
+    }
+
+    /// Construct a zero-copy input from a flat byte buffer and monotonic offset array (`i32` for
+    /// Arrow `Utf8`, `u32` for compact buffers, `i64` for Arrow `LargeUtf8`).
+    ///
+    /// Avoids allocating an intermediate 16 B/row `Vec<&[u8]>` staging vector.
+    #[inline]
+    #[must_use]
+    pub fn offsets<O: ColumnOffset>(data: &'a [u8], byte_offsets: &'a [O]) -> Self {
+        Self {
+            source: EncodeSource::Offsets {
+                data,
+                byte_offsets: erase_offsets(byte_offsets),
+            },
+            validity: None,
+            validity_bit_offset: 0,
+        }
+    }
+
+    /// Construct a zero-copy input from 16-byte German-string views (Apache Arrow / Vortex / DuckDB
+    /// `StringView` / `BinaryView` layout) and their backing data `buffers`.
+    ///
+    /// Each 16-byte view begins with a little-endian `u32` byte length `len`:
+    /// - `len <= 12`: bytes are stored inline at `view[4..4 + len]`.
+    /// - `len > 12`: `view[8..12]` is the little-endian `u32` buffer index into `buffers` and
+    ///   `view[12..16]` is the little-endian `u32` byte offset, referencing
+    ///   `&buffers[buffer_index][offset..offset + len]`.
+    ///
+    /// Avoids allocating an intermediate 16 B/row `Vec<&[u8]>` staging vector.
+    #[inline]
+    #[must_use]
+    pub const fn views(views: &'a [[u8; 16]], buffers: &'a [&'a [u8]]) -> Self {
+        Self {
+            source: EncodeSource::Views { views, buffers },
+            validity: None,
+            validity_bit_offset: 0,
+        }
+    }
+
+    /// Attach an Arrow-compatible LSB-first validity bitmap (`1` = valid, `0` = `NULL`).
+    #[inline]
+    #[must_use]
+    pub const fn with_validity(mut self, validity: &'a [u8]) -> Self {
+        self.validity = Some(validity);
+        self.validity_bit_offset = 0;
+        self
+    }
+
+    /// Attach an Arrow-compatible LSB-first validity bitmap starting at `bit_offset` bits into
+    /// `validity` (`1` = valid, `0` = `NULL`), avoiding an intermediate copy for sliced bitmaps
+    /// whose start is not byte-aligned.
+    #[inline]
+    #[must_use]
+    pub const fn with_validity_at(mut self, validity: &'a [u8], bit_offset: u64) -> Self {
+        self.validity = Some(validity);
+        self.validity_bit_offset = bit_offset;
+        self
+    }
+}
 
 /// Reusable stateful FRSE page encoder owning [`CodecConfig`], internal training/encoding scratch
 /// buffers, and an optional in-memory `SymbolTable` cache with zero hidden thread-local storage.
@@ -236,6 +362,18 @@ impl FrseEncoder {
 }
 
 impl FrseCodec {
+    /// Create a codec with explicit [`CodecConfig`].
+    #[must_use]
+    pub const fn with_config(config: CodecConfig) -> Self {
+        Self { config }
+    }
+
+    /// Return the active [`CodecConfig`].
+    #[must_use]
+    pub const fn config(&self) -> CodecConfig {
+        self.config
+    }
+
     /// Encode a non-nullable slice of string rows using this codec's configuration into a
     /// zero-copy [`FrseBuf<Vec<u8>>`].
     ///
@@ -274,8 +412,7 @@ impl FrseCodec {
 mod tests {
     use super::*;
     use crate::DecodeOptions;
-    use crate::page::codec::{AnchorMode, ResidualMode};
-    use crate::page::layout::WIRE_HEADER_LEN;
+    use crate::page::layout::{AnchorMode, ResidualMode, WIRE_HEADER_LEN};
 
     #[test]
     fn frse_encoder_encode_into_reuses_buffer_without_shrinking_and_matches_encode() {

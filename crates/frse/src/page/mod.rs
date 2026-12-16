@@ -2,29 +2,24 @@
 //! over the compact `16 + 4*k`-byte directory-indexed `FRSE` (`version = 1`) wire format.
 //!
 //! Submodules:
-//! - [`codec`]: [`FrseCodec`], [`EncodeInput`], [`AnchorMode`], [`ResidualMode`], and stage
-//!   constants (`DELTA16_GROUP_SIZE`).
 //! - [`layout`]: Compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire header, section directory,
-//!   [`DecodeOptions`], `ValidatedLayout`, and `WireBlockBuilder`.
-//! - [`bounds`]: Byte-range emptiness and constant-prefix bound-stripping helpers.
+//!   [`AnchorMode`], [`ResidualMode`], `DELTA16_GROUP_SIZE`, [`DecodeOptions`], `ValidatedLayout`,
+//!   and `WireBlockBuilder`.
 //! - [`pattern`]: SQL `LIKE` / `ILIKE` pattern parser, pruning, and SIMD matcher.
-//! - [`repr`]: Core page representation ([`FrsePage`], [`FrseBuf`], [`WholeDictView`]) and
-//!   internal section/group views.
-//! - [`tile`]: Shared 4-quarter `Symbol` and SIMD `Radix` tile decode kernels.
-//! - [`encode`]: Two-stage page encoder (`FrseEncoder`, `emit`, `inspect`, `select`, `estimate`,
-//!   `wire_cost`, Stage 1 `anchor`/`radix_prefix`, Stage 2 `residual`).
+//! - [`repr`]: Core page representation ([`FrsePage`], [`FrseBuf`], [`WholeDictView`]), internal
+//!   section/group views, and `O(log D)` sorted-unique dictionary binary search.
+//! - [`encode`]: Top-level [`FrseCodec`], [`EncodeInput`], and two-stage page encoder
+//!   ([`FrseEncoder`], [`SizeEstimate`], `emit`, `inspect`, `select`, `estimate`, `wire_cost`,
+//!   Stage 1 `anchor`/`radix_prefix`, Stage 2 `residual`).
 //! - [`validate`]: Hardened zero-allocation `O(wire_bytes)` canonical validation (`open`).
-//! - [`search`]: `O(log D)` sorted-unique dictionary binary search.
 //! - [`decode`]: [`PageDecoder`] (`all`, `all_into`, `range`, `append_range`, `indices`, `mask`,
-//!   `row`, `row_into`).
+//!   `row`, `row_into`) and shared 4-quarter `Symbol` / SIMD `Radix` tile decode kernels.
 //! - [`rows`]: [`PageRows`] (`is_valid`, `byte_len`, `byte_lengths`, `eq`, `ne`).
-//! - [`prune`]: [`PagePruner`] (strictly `O(1)` / `O(log D)` non-materializing pruning) and
-//!   [`FrsePage::compute_min_max`].
+//! - [`prune`]: [`PagePruner`] (strictly `O(1)` / `O(log D)` non-materializing pruning),
+//!   [`FrsePage::compute_min_max`], and shared byte-range/prefix bound helpers.
 //! - [`filter`]: [`PageFilter`] (vectorized 64-bit bitmap filters with selection-mask pushdown,
 //!   ASCII case-insensitive mode, and unified `> 16B` `NfaFilter` 16-byte prefilter).
 
-mod bounds;
-mod codec;
 mod decode;
 mod encode;
 mod filter;
@@ -33,17 +28,14 @@ mod pattern;
 mod prune;
 mod repr;
 mod rows;
-mod search;
-mod tile;
 mod validate;
 
 use crate::errors::FrseError;
-pub use codec::{AnchorMode, EncodeInput, FrseCodec, ResidualMode};
 pub use decode::PageDecoder;
-pub use encode::{FrseEncoder, SizeEstimate};
+pub use encode::{EncodeInput, FrseCodec, FrseEncoder, SizeEstimate};
 pub use filter::PageFilter;
-pub use layout::DecodeOptions;
 use layout::ValidatedLayout;
+pub use layout::{AnchorMode, DecodeOptions, ResidualMode};
 pub use prune::PagePruner;
 pub use repr::{FrseBuf, FrsePage, WholeDictView};
 pub use rows::PageRows;

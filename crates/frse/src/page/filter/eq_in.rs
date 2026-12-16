@@ -12,8 +12,7 @@ use crate::codecs::Verdict;
 use crate::codecs::radix::RadixExceptions;
 use crate::codecs::symbol::{NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
-use crate::page::codec::DELTA16_GROUP_SIZE;
-use crate::page::layout::{ResidualLayout, SectionSpan};
+use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
 use crate::page::repr::{
     FramedPage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
     RadixGroupCtx, RadixMultiPrefixView,

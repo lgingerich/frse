@@ -7,13 +7,12 @@ use super::scan::{FramedScan, LenRange, bytes_eq};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
-use crate::page::codec::DELTA16_GROUP_SIZE;
-use crate::page::layout::{ResidualLayout, SectionSpan};
-use crate::page::repr::{GroupLens, RadixGroupBuf};
-use crate::page::tile::{
+use crate::page::decode::{
     RadixRegs, RadixRow, decode_delta16_symbol_tile, decode_symbol_4q_or_span,
     delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
 };
+use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
+use crate::page::repr::{GroupLens, RadixGroupBuf};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 

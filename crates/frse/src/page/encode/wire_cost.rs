@@ -14,8 +14,7 @@ use crate::codecs::mini_block::{
     sparse_group_wire_len,
 };
 use crate::config::CodecConfig;
-use crate::page::codec::{AnchorMode, ResidualMode};
-use crate::page::layout::{CHECKSUM_BYTES, header_and_dir_bytes};
+use crate::page::layout::{AnchorMode, CHECKSUM_BYTES, ResidualMode, header_and_dir_bytes};
 use crate::util::wire::{
     CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
     write_packed_group,

@@ -15,7 +15,7 @@ use crate::codecs::radix::{
     nibble16_compressed_contains_simd,
 };
 use crate::errors::FrseError;
-use crate::page::bounds::strip_prefix_from_bounds;
+use crate::page::prune::strip_prefix_from_bounds;
 use crate::page::repr::{
     FramedPage, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX, RadixGroupBuf, RadixGroupCtx,
     RadixMultiPrefixView,

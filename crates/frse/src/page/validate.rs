@@ -1,8 +1,9 @@
 //! Hardened `O(wire_bytes)` canonical validation for [`FrsePage::open`].
 
-use super::codec::DELTA16_GROUP_SIZE;
 use super::decode::PageDecoder;
-use super::layout::{DecodeOptions, ResidualLayout, SectionSpan, ValidatedLayout};
+use super::layout::{
+    DELTA16_GROUP_SIZE, DecodeOptions, ResidualLayout, SectionSpan, ValidatedLayout,
+};
 use super::repr::{
     FramedPage, FrsePage, GroupLens, PageKind, ParsedRadixMeta, RadixGroupCtx,
     RadixMultiPrefixView, RadixPayloadView, RawPayloadView, WholeDictPage,
@@ -846,8 +847,9 @@ fn finish_radix_validation(
 mod tests {
     use super::*;
     use crate::codecs::symbol::symbol_table_capacity;
-    use crate::page::codec::{AnchorMode, ResidualMode};
-    use crate::page::layout::{BlockHeader, FLAG_ALL_ASCII, FramedAuxLayout, FramedLayout};
+    use crate::page::layout::{
+        AnchorMode, BlockHeader, FLAG_ALL_ASCII, FramedAuxLayout, FramedLayout, ResidualMode,
+    };
     use crate::util::indexed_packed::write_indexed_packed_u32_lens;
 
     fn make_validated_framed(

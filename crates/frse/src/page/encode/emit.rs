@@ -26,12 +26,11 @@ use crate::codecs::radix::RadixSample;
 use crate::codecs::symbol::EncodeScratch;
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
-use crate::page::codec::{AnchorMode, ResidualMode};
 use crate::page::layout::{
-    BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CHECKSUM,
-    FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, FLAG_RADIX_MULTI_PREFIX,
-    FLAG_SORTED_UNIQUE, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS,
-    SLOT_ROW_LENS, SLOT_VALIDITY, WireBlockBuilder,
+    AnchorMode, BlockHeader, FLAG_ALL_ASCII, FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY,
+    FLAG_HAS_CHECKSUM, FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS,
+    FLAG_RADIX_MULTI_PREFIX, FLAG_SORTED_UNIQUE, ResidualMode, SLOT_AUX, SLOT_CONST_PREFIX,
+    SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY, WireBlockBuilder,
 };
 use crate::util::indexed_packed::{
     write_indexed_packed, write_indexed_packed_u32_constant, write_indexed_packed_u32_lens,

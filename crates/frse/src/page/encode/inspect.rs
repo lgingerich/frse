@@ -9,7 +9,7 @@ use super::wire_cost::{self, scale_bytes};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
-use crate::page::codec::DELTA16_GROUP_SIZE;
+use crate::page::layout::DELTA16_GROUP_SIZE;
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;

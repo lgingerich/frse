@@ -5,8 +5,7 @@ use super::scan::{FramedScan, LenRange, bytes_eq, with_query_scratch};
 use crate::codecs::Verdict;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
-use crate::page::codec::DELTA16_GROUP_SIZE;
-use crate::page::layout::{ResidualLayout, SectionSpan};
+use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
 use crate::page::repr::{
     GroupLens, RadixGroupBuf, RadixGroupCtx, delta16_backward_walk, slice_cmp_lcp,
 };

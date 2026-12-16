@@ -27,7 +27,7 @@ use crate::codecs::radix::RadixSample;
 use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
 use crate::codecs::symbol::{EncodeScratch, SymbolProbeOptions, SymbolProbeResult, SymbolTable};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
-use crate::page::codec::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
+use crate::page::layout::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::util::bytes::lcp_len;
 use crate::util::input::{RowSource, SliceRows};
 use crate::util::sample::{LongRowTiler, RowTilePlan, for_each_coprime_phase, visit_strided_rows};

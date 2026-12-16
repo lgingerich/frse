@@ -10,7 +10,7 @@ use std::collections::hash_map::Entry;
 use crate::config::{
     DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
 };
-use crate::page::codec::DELTA16_GROUP_SIZE;
+use crate::page::layout::DELTA16_GROUP_SIZE;
 use crate::util::bytes::lcp_len;
 use crate::util::input::RowSource;
 use crate::util::narrow;

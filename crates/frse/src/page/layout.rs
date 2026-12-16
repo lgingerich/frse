@@ -53,10 +53,72 @@
 
 use std::ops::Range;
 
-use super::codec::{AnchorMode, ResidualMode, WIRE_MAGIC, WIRE_VERSION};
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
 use crate::errors::FrseError;
 use crate::util::{narrow, u64_to_usize};
+
+const WIRE_MAGIC: [u8; 4] = *b"FRSE";
+const WIRE_VERSION: u8 = 1;
+
+/// Rows per in-stream `Delta16` restart group (`16` rows, dividing `PACKED_GROUP_SIZE = 64`
+/// evenly into 4 independent quarters).
+pub(super) const DELTA16_GROUP_SIZE: usize = 16;
+const _: () = assert!(crate::util::wire::PACKED_GROUP_SIZE.is_multiple_of(DELTA16_GROUP_SIZE));
+
+#[doc(hidden)]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResidualMode {
+    /// Zero-length residuals (`WholeDictionary`, empty block, or all-empty residuals).
+    Empty = 0,
+    /// Uncompressed literal bytes.
+    Raw = 1,
+    /// Zero-escape phrase dictionary codes (`SymbolWidth::U8` or `SymbolWidth::U12`).
+    Symbol = 2,
+    /// Fixed-length delimiter skeleton template + 4-bit nibble-packed variable positions.
+    SkeletonNibble16 = 3,
+    /// 4-bit nibble-packed 16-character alphabet (`|Σ| <= 16`, 2.0x).
+    Nibble16 = 4,
+    /// 6-bit packed 64-character alphabet (`|Σ| <= 64`, 1.33x, Base64/Base62/ULID/JWT).
+    Radix64 = 5,
+    /// Strict-`O(1)`-random-access preset-dictionary intra-row LZ77 (`LZ4` sequences per row).
+    RowLz = 6,
+}
+
+impl ResidualMode {
+    #[inline]
+    fn from_tag(tag: u8) -> Result<Self, FrseError> {
+        match tag {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::Raw),
+            2 => Ok(Self::Symbol),
+            3 => Ok(Self::SkeletonNibble16),
+            4 => Ok(Self::Nibble16),
+            5 => Ok(Self::Radix64),
+            6 => Ok(Self::RowLz),
+            _ => Err(FrseError::InvalidTag {
+                field: "ResidualMode",
+                tag,
+            }),
+        }
+    }
+}
+
+#[doc(hidden)]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnchorMode {
+    /// Whole-value dictionary (recursive sorted-unique framed dictionary page + `O(1)` 64-row
+    /// RLE/bit-packed `MiniBlockIds`).
+    WholeDictionary = 0,
+    /// In-stream 16-row front-coded prefix delta frame (`plen = lcp(prev, row)` + suffix coded
+    /// directly in Stage 2 residuals).
+    Delta16 = 1,
+    /// Identity frame (no prefix delta; direct uniform residual coding).
+    Direct = 2,
+}
 
 /// Options controlling validated deserialization ([`FrsePage::open`](crate::FrsePage::open)
 /// and [`FrseBuf::open`](crate::FrseBuf::open)).
