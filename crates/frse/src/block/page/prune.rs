@@ -332,7 +332,7 @@ fn clean_radix_matches(
             if is_delta16 {
                 bytes
                     .iter()
-                    .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte(b))
+                    .all(|&b| alphabet.covers(&[b]) || skeleton.has_constant_byte_case::<false>(b))
             } else {
                 skel_direct(skeleton, alphabet, bytes)
             }

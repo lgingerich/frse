@@ -25,7 +25,11 @@ pub(crate) use encode::{
 pub(crate) use encode::{
     RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN, RadixEncoded, encode_with_pfor_exceptions,
 };
-pub(crate) use query::{NibbleNeedleSimd, nibble16_compressed_contains_simd};
+pub(crate) use query::{
+    NibbleNeedleSimd, RadixFirstProbe, RadixLastProbe, SkeletonContainsPlan, eval_prefix_between,
+    eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
+    nibble16_compressed_contains_simd,
+};
 
 use crate::errors::FrseError;
 use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
@@ -44,7 +48,7 @@ pub(crate) const NO_DIGIT: u8 = u8::MAX;
 pub(crate) const NIBBLE_DIGIT_MASK: u8 = 0x0F;
 /// Mask of one 6-bit `Radix64` digit. Digits pack least significant bits first, so
 /// `packed_byte & RADIX64_DIGIT_MASK` is the first digit of a packed group.
-const RADIX64_DIGIT_MASK: u8 = 0x3F;
+pub(crate) const RADIX64_DIGIT_MASK: u8 = 0x3F;
 
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
@@ -102,11 +106,46 @@ impl<const N: usize> Alphabet<N> {
         self.digit_bytes.is_ascii()
     }
 
+    /// Digit-index -> decoded byte lookup table.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn digit_bytes(&self) -> &[u8; N] {
+        &self.digit_bytes
+    }
+
     /// Byte -> digit index ([`NO_DIGIT`] when the byte is not in the alphabet).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn inverse(&self) -> &[u8; 256] {
         &self.inverse
+    }
+
+    /// If every byte in `slice` has a unique case-equivalent byte in this alphabet (e.g. lowercase
+    /// hex `0-9a-f` or uppercase Base32 `0-9A-Z`), write the exact-case folded bytes into `out`
+    /// and return `true`. Returns `false` if any byte is absent in both cases or if an ASCII
+    /// letter appears in both cases in this alphabet.
+    #[inline]
+    pub(crate) fn try_fold_ascii_ci(&self, slice: &[u8], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        out.reserve(slice.len());
+        for &byte in slice {
+            if byte.is_ascii_alphabetic() {
+                let lo = byte.to_ascii_lowercase();
+                let hi = byte.to_ascii_uppercase();
+                let has_lo = self.inverse[usize::from(lo)] != NO_DIGIT;
+                let has_hi = self.inverse[usize::from(hi)] != NO_DIGIT;
+                match (has_lo, has_hi) {
+                    (true, false) => out.push(lo),
+                    (false, true) => out.push(hi),
+                    _ => return false,
+                }
+            } else if self.inverse[usize::from(byte)] != NO_DIGIT {
+                out.push(byte);
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -192,6 +231,25 @@ impl Alphabet16 {
     pub(crate) fn byte_at(&self, compressed: &[u8], char_index: usize) -> u8 {
         let nibble = (compressed[char_index >> 1] >> ((char_index & 1) * 4)) & NIBBLE_DIGIT_MASK;
         self.digit_bytes[usize::from(nibble)]
+    }
+
+    /// Bitmask of 4-bit digits (`0..16`) matching `byte` (exact or ASCII-CI).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn digit_mask_for_byte<const IGNORE_ASCII_CASE: bool>(&self, byte: u8) -> u16 {
+        let mut mask = 0u16;
+        let d = self.inverse[usize::from(byte)];
+        if d != NO_DIGIT {
+            mask |= 1u16 << d;
+        }
+        if IGNORE_ASCII_CASE && byte.is_ascii_alphabetic() {
+            let alt = byte ^ 0x20;
+            let d_alt = self.inverse[usize::from(alt)];
+            if d_alt != NO_DIGIT {
+                mask |= 1u16 << d_alt;
+            }
+        }
+        mask
     }
 
     /// True iff `compressed` (`decoded_len.div_ceil(2)` bytes) holds `decoded_len` canonical 4-bit
@@ -419,6 +477,26 @@ impl RadixExceptions {
         Some(&self.data[start..end])
     }
 
+    /// 64-bit mask of exception lanes in 64-row group `group_index`, computed with an `O(1)`
+    /// range guard and at most one binary search per group (instead of 64 per-row searches).
+    #[inline]
+    #[must_use]
+    pub(crate) fn group_mask(&self, group_index: usize) -> u64 {
+        let start_row = narrow::<u32, _>(group_index * crate::util::wire::PACKED_GROUP_SIZE);
+        let end_row = start_row.saturating_add(64);
+        let last = self.row_ids[self.row_ids.len() - 1];
+        if start_row > last || end_row <= self.row_ids[0] {
+            return 0;
+        }
+        let mut idx = self.row_ids.partition_point(|&r| r < start_row);
+        let mut mask = 0u64;
+        while idx < self.row_ids.len() && self.row_ids[idx] < end_row {
+            mask |= 1u64 << (self.row_ids[idx] - start_row);
+            idx += 1;
+        }
+        mask
+    }
+
     #[inline]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
         self.row_ids
@@ -611,6 +689,50 @@ impl SkeletonTemplate {
         self.variable_len
     }
 
+    /// Constant template bytes for `0..total_len` (only positions with `is_constant_pos(pos)` are
+    /// meaningful).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn template_bytes(&self) -> &[u8] {
+        &self.template_bytes[..usize::from(self.total_len)]
+    }
+
+    /// True iff byte position `pos` (`< total_len`) is a constant template byte.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn is_constant_pos(&self, pos: usize) -> bool {
+        ((self.constant_mask >> pos) & 1) != 0
+    }
+
+    /// Decoded byte position (`0..total_len`) of variable nibble `var_idx` (`< variable_len`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn var_pos(&self, var_idx: usize) -> usize {
+        self.variable_positions[var_idx] as usize
+    }
+
+    /// Variable nibble index (`0..variable_len`) at decoded byte position `pos`, or `None` if
+    /// `pos` is a constant template byte.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn var_index_at(&self, pos: usize) -> Option<usize> {
+        let src = self.output_source_indices[pos >> 4][pos & 15];
+        if src == 64 { None } else { Some(src as usize) }
+    }
+
+    /// Decode a single byte at logical position `pos` (`< total_len`) in `O(1)` without decoding
+    /// the full skeleton row.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn byte_at(&self, packed: &[u8], alphabet: &Alphabet16, pos: usize) -> u8 {
+        let src = self.output_source_indices[pos >> 4][pos & 15];
+        if src == 64 {
+            self.template_bytes[pos]
+        } else {
+            alphabet.byte_at(packed, usize::from(src))
+        }
+    }
+
     /// Exact [`Self::write_wire`] size.
     #[must_use]
     pub(crate) fn wire_len(&self) -> usize {
@@ -672,14 +794,20 @@ impl SkeletonTemplate {
         self.template_bytes.is_ascii()
     }
 
-    /// True iff `byte` appears as one of this skeleton's constant delimiter bytes.
+    /// True iff `byte` matches one of this skeleton's constant delimiter bytes (exact or ASCII-CI).
     #[inline]
     #[must_use]
-    pub(crate) fn has_constant_byte(&self, byte: u8) -> bool {
+    pub(crate) fn has_constant_byte_case<const IGNORE_ASCII_CASE: bool>(&self, byte: u8) -> bool {
         let mut remaining_mask = self.constant_mask;
         while remaining_mask != 0 {
             let position = remaining_mask.trailing_zeros() as usize;
-            if self.template_bytes[position] == byte {
+            let tb = self.template_bytes[position];
+            let matched = if IGNORE_ASCII_CASE {
+                tb.eq_ignore_ascii_case(&byte)
+            } else {
+                tb == byte
+            };
+            if matched {
                 return true;
             }
             remaining_mask &= remaining_mask - 1;
@@ -738,7 +866,8 @@ impl SkeletonTemplate {
     pub(crate) fn might_contain_substring(&self, needle: &[u8], alphabet: &Alphabet16) -> bool {
         needle.len() <= usize::from(self.total_len)
             && needle.iter().all(|&byte| {
-                alphabet.inverse[usize::from(byte)] != NO_DIGIT || self.has_constant_byte(byte)
+                alphabet.inverse[usize::from(byte)] != NO_DIGIT
+                    || self.has_constant_byte_case::<false>(byte)
             })
     }
 }

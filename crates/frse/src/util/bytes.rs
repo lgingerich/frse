@@ -537,6 +537,16 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
         self.find(haystack).is_some()
     }
 
+    /// Preload a hoisted SIMD scanner reusing this prepared needle plan outside a hot row loop.
+    #[inline]
+    #[must_use]
+    pub(crate) fn scanner<S: Simd>(
+        self,
+        simd: S,
+    ) -> SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE> {
+        SimdSubstringScanner::from_plan(simd, self.needle, self.plan)
+    }
+
     /// Borrow the underlying needle slice with its original lifetime.
     #[inline]
     #[must_use]
@@ -659,7 +669,7 @@ enum VerifyStep {
 /// one branchless 64B-unrolled kernel. Falls back to Crochemore-Perrin Two-Way if adversarial
 /// false-positive verifications exceed a linear budget, guaranteeing `O(n + m)` worst-case time.
 #[derive(Clone, Copy)]
-struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
+pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     simd: S,
     needle: &'a [u8],
     first: u8,
@@ -741,6 +751,12 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         } else {
             self.find_multi(haystack)
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(&self, haystack: &[u8]) -> bool {
+        self.find(haystack).is_some()
     }
 
     #[inline(always)]
@@ -1095,9 +1111,604 @@ fn find_substring_two_way_aperiodic<N: ByteNormalizer>(
     None
 }
 
+/// Branchless 8-byte SWAR ASCII lowercase conversion across all `0..=255` byte values: converts
+/// `b'A'..=b'Z'` to `b'a'..=b'z'` while leaving all other ASCII and non-ASCII (`>= 0x80`) bytes
+/// unchanged with zero inter-lane carry.
+#[inline(always)]
+#[must_use]
+pub(crate) const fn ascii_lower_word(word: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    // For each lane `b7 = b & 0x7F <= 0x7F`:
+    //   `b7 + 0x3F <= 0xBE < 0x100` (sets bit 7 iff `b7 >= b'A'`, never carries into next lane)
+    //   `b7 + 0x25 <= 0xA4 < 0x100` (sets bit 7 iff `b7 > b'Z'`, never carries into next lane)
+    // Masking with `!word & HI` restricts to ASCII bytes (`b < 0x80`); shifting bit 7 right by 2
+    // produces `0x20` on uppercase ASCII lanes only.
+    let low7 = word & LOW7;
+    let is_ascii = !word & HI;
+    let ge_a = low7 + (0x80 - b'A' as u64) * LO;
+    let gt_z = low7 + (0x80 - (b'Z' as u64 + 1)) * LO;
+    let upper_bit = (ge_a & !gt_z) & is_ascii;
+    word | (upper_bit >> 2)
+}
+
+/// Fast 8-byte word-wise 64-bit hash with Murmur3 `fmix64` avalanche for `IN`-list hash sets
+/// (`~0.4 cycles/byte` vs `~3 cycles/byte` for byte-wise FNV-1a).
+#[inline]
+#[must_use]
+pub(crate) fn fast_hash_bytes<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u64 {
+    const HASH_K: u64 = 0x517C_C1B7_2722_0A95;
+    let mut h = (bytes.len() as u64).wrapping_mul(HASH_K);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let mut w = u64::from_le_bytes(*chunk);
+        if IGNORE_ASCII_CASE {
+            w = ascii_lower_word(w);
+        }
+        h = (h.rotate_left(5) ^ w).wrapping_mul(HASH_K);
+    }
+    if !tail.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..tail.len()].copy_from_slice(tail);
+        let mut w = u64::from_le_bytes(buf);
+        if IGNORE_ASCII_CASE {
+            w = ascii_lower_word(w);
+        }
+        h = (h.rotate_left(5) ^ w).wrapping_mul(HASH_K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h
+}
+
+/// Break-even needle count above which [`NeedleSet`] switches from linear scan to open-addressed
+/// hashing. At `<= 4` needles, expected `<= 2` length-guarded comparisons beat table build + hash;
+/// at `>= 5` needles (especially fixed-length codes/UUIDs), `O(1)` probing wins decisively.
+pub(crate) const NEEDLE_HASH_SET_MIN: usize = 5;
+
+const EMPTY_SLOT_INDEX: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct NeedleSlot {
+    hash: u64,
+    index: u32,
+    len: u32,
+}
+
+impl NeedleSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        index: EMPTY_SLOT_INDEX,
+        len: 0,
+    };
+}
+
+/// Fast `O(1)` membership set over borrowed byte slices for `IN (v1, ..., vK)` pushdown,
+/// supporting both exact and ASCII case-insensitive matching with a 64-bit length prefilter mask.
+pub(crate) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
+    needles: &'a [&'a [u8]],
+    slots: Vec<NeedleSlot>,
+    mask: u64,
+    len_mask: u64,
+    min_len: u64,
+    max_len: u64,
+}
+
+#[inline(always)]
+fn slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
+    if IGNORE_ASCII_CASE {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
+    /// Build a membership set over `needles`. Uses zero-allocation linear scan for
+    /// `< NEEDLE_HASH_SET_MIN` needles and a `<= 50%` load-factor open-addressed hash table above.
+    #[must_use]
+    pub(crate) fn new(needles: &'a [&'a [u8]]) -> Self {
+        if needles.is_empty() {
+            return Self {
+                needles,
+                slots: Vec::new(),
+                mask: 0,
+                len_mask: 0,
+                min_len: u64::MAX,
+                max_len: 0,
+            };
+        }
+        let mut len_mask = 0u64;
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        for &n in needles {
+            let l = n.len();
+            len_mask |= 1u64 << l.min(63);
+            min_len = min_len.min(l);
+            max_len = max_len.max(l);
+        }
+        if needles.len() < NEEDLE_HASH_SET_MIN || needles.len() >= EMPTY_SLOT_INDEX as usize {
+            return Self {
+                needles,
+                slots: Vec::new(),
+                mask: 0,
+                len_mask,
+                min_len: min_len as u64,
+                max_len: max_len as u64,
+            };
+        }
+        let cap = (needles.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(16);
+        let mask = (cap - 1) as u64;
+        let mut slots = vec![NeedleSlot::EMPTY; cap];
+        for (idx, &needle) in needles.iter().enumerate() {
+            let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(needle);
+            let nlen = u32::try_from(needle.len()).unwrap_or(u32::MAX);
+            let mut pos = u64_to_usize(hash & mask);
+            loop {
+                let slot = slots[pos];
+                if slot.index == EMPTY_SLOT_INDEX {
+                    slots[pos] = NeedleSlot {
+                        hash,
+                        index: narrow(idx),
+                        len: nlen,
+                    };
+                    break;
+                }
+                if slot.hash == hash
+                    && slot.len == nlen
+                    && slices_eq_case::<IGNORE_ASCII_CASE>(needles[slot.index as usize], needle)
+                {
+                    break;
+                }
+                pos = (pos + 1) & u64_to_usize(mask);
+            }
+        }
+        Self {
+            needles,
+            slots,
+            mask,
+            len_mask,
+            min_len: min_len as u64,
+            max_len: max_len as u64,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn min_len(&self) -> usize {
+        u64_to_usize(self.min_len)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn max_len(&self) -> usize {
+        u64_to_usize(self.max_len)
+    }
+
+    /// O(1) length-bitmask prefilter (`false` proves no needle in this set has length `len`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn may_match_len(&self, len: usize) -> bool {
+        let len_u64 = len as u64;
+        let bit = if len < 63 { len } else { 63 };
+        len_u64 >= self.min_len && len_u64 <= self.max_len && ((self.len_mask >> bit) & 1) != 0
+    }
+
+    /// True iff `candidate` equals at least one needle in this set (under `IGNORE_ASCII_CASE`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(&self, candidate: &[u8]) -> bool {
+        if !self.may_match_len(candidate.len()) {
+            return false;
+        }
+        if self.slots.is_empty() {
+            return self.needles.iter().any(|&n| {
+                n.len() == candidate.len() && slices_eq_case::<IGNORE_ASCII_CASE>(candidate, n)
+            });
+        }
+        let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(candidate);
+        let clen = u32::try_from(candidate.len()).unwrap_or(u32::MAX);
+        let mask = u64_to_usize(self.mask);
+        let mut pos = u64_to_usize(hash) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot.index == EMPTY_SLOT_INDEX {
+                return false;
+            }
+            if slot.hash == hash
+                && slot.len == clen
+                && slices_eq_case::<IGNORE_ASCII_CASE>(self.needles[slot.index as usize], candidate)
+            {
+                return true;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrefixSlot {
+    head: (u64, u64),
+    index: u32,
+    len: u32,
+}
+
+impl PrefixSlot {
+    const EMPTY: Self = Self {
+        head: (0, 0),
+        index: EMPTY_SLOT_INDEX,
+        len: 0,
+    };
+}
+
+/// Pack up to the first 16 bytes of `bytes` into a zero-padded `(u64, u64)`, optionally
+/// ASCII-lowercased.
+#[inline(always)]
+#[must_use]
+pub(crate) fn pack_head16<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> (u64, u64) {
+    let mut buf = [0u8; 16];
+    let n = bytes.len().min(16);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    let mut lo = u64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]);
+    let mut hi = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    if IGNORE_ASCII_CASE {
+        lo = ascii_lower_word(lo);
+        hi = ascii_lower_word(hi);
+    }
+    (lo, hi)
+}
+
+#[inline(always)]
+fn hash_head16_len((lo, hi): (u64, u64), len: u32) -> u64 {
+    const HASH_K: u64 = 0x517C_C1B7_2722_0A95;
+    let mut h = (u64::from(len).wrapping_mul(HASH_K) ^ lo).wrapping_mul(HASH_K);
+    h = (h.rotate_left(5) ^ hi).wrapping_mul(HASH_K);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^ (h >> 33)
+}
+
+/// 16-byte prefix-bucketed `O(1)` index over `IN` needles for `Direct + Symbol` pushdown.
+///
+/// Decodes at most 16 bytes (1–3 tokens) per `Undecided` row: misses reject immediately without
+/// decoding the remaining row bytes; `len <= 16` hits accept immediately; `len > 16` hits invoke
+/// `verify(needle)` only for needles sharing the exact same 16-byte prefix and total byte length.
+pub(crate) struct PrefixNeedleIndex<'a, const IGNORE_ASCII_CASE: bool> {
+    needles: &'a [&'a [u8]],
+    slots: Vec<PrefixSlot>,
+    mask: u64,
+    len_mask: u64,
+    min_len: u64,
+    max_len: u64,
+    colliding_heads: bool,
+}
+
+impl<'a, const IGNORE_ASCII_CASE: bool> PrefixNeedleIndex<'a, IGNORE_ASCII_CASE> {
+    fn build_slots(needles: &[&[u8]]) -> Option<(Vec<PrefixSlot>, u64)> {
+        let cap = (needles.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(16);
+        let mask = (cap - 1) as u64;
+        let mut slots = vec![PrefixSlot::EMPTY; cap];
+        for (idx, &needle) in needles.iter().enumerate() {
+            let Ok(nlen) = u32::try_from(needle.len()) else {
+                continue;
+            };
+            let head = pack_head16::<IGNORE_ASCII_CASE>(needle);
+            let mut pos = u64_to_usize(hash_head16_len(head, nlen) & mask);
+            let mut same_head_count = 0u32;
+            loop {
+                let slot = slots[pos];
+                if slot.index == EMPTY_SLOT_INDEX {
+                    // Each colliding needle after a 16B prefix match re-decodes the head tokens in
+                    // `symbol_early_exit_eq`; once > 2 distinct needles share `(head16, len)` (e.g.
+                    // shared URL hosts or JSON prefixes), one full-row decode + O(1) `NeedleSet`
+                    // probe beats linear tail probing.
+                    if same_head_count >= 2 {
+                        return None;
+                    }
+                    slots[pos] = PrefixSlot {
+                        head,
+                        index: narrow(idx),
+                        len: nlen,
+                    };
+                    break;
+                }
+                if slot.head == head && slot.len == nlen {
+                    if slices_eq_case::<IGNORE_ASCII_CASE>(needles[slot.index as usize], needle) {
+                        break;
+                    }
+                    same_head_count += 1;
+                }
+                pos = (pos + 1) & u64_to_usize(mask);
+            }
+        }
+        Some((slots, mask))
+    }
+
+    #[must_use]
+    pub(crate) fn new(needles: &'a [&'a [u8]]) -> Self {
+        let (mut len_mask, mut min_len, mut max_len) = (0u64, usize::MAX, 0usize);
+        for &n in needles {
+            let l = n.len();
+            len_mask |= 1u64 << l.min(63);
+            min_len = min_len.min(l);
+            max_len = max_len.max(l);
+        }
+        let unhashed = |colliding_heads| Self {
+            needles,
+            slots: Vec::new(),
+            mask: 0,
+            len_mask,
+            min_len: if needles.is_empty() {
+                u64::MAX
+            } else {
+                min_len as u64
+            },
+            max_len: max_len as u64,
+            colliding_heads,
+        };
+        if needles.len() < NEEDLE_HASH_SET_MIN || needles.len() >= EMPTY_SLOT_INDEX as usize {
+            return unhashed(false);
+        }
+        let Some((slots, mask)) = Self::build_slots(needles) else {
+            return unhashed(true);
+        };
+        Self {
+            needles,
+            slots,
+            mask,
+            len_mask,
+            min_len: min_len as u64,
+            max_len: max_len as u64,
+            colliding_heads: false,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn is_hashed(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_colliding_heads(&self) -> bool {
+        self.colliding_heads
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn may_match_len(&self, len: usize) -> bool {
+        let len_u64 = len as u64;
+        let bit = if len < 63 { len } else { 63 };
+        len_u64 >= self.min_len && len_u64 <= self.max_len && ((self.len_mask >> bit) & 1) != 0
+    }
+
+    /// Probe by `(head16, full_len)` (where `head16` was packed from `row[..full_len.min(16)]`).
+    /// For `full_len > 16`, invokes `verify(needle)` only on bucket hits sharing both `head16`
+    /// and `full_len`.
+    #[inline]
+    pub(crate) fn probe_head16(
+        &self,
+        head16: (u64, u64),
+        full_len: u32,
+        mut verify_tail: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let mask = u64_to_usize(self.mask);
+        let mut pos = u64_to_usize(hash_head16_len(head16, full_len)) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot.index == EMPTY_SLOT_INDEX {
+                return false;
+            }
+            if slot.head == head16
+                && slot.len == full_len
+                && (full_len <= 16 || verify_tail(self.needles[slot.index as usize]))
+            {
+                return true;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
+/// Owned `O(1)` membership set for compressed `Direct + Radix` `IN` needles, keying by
+/// `(decoded_row_len, packed_bytes)` so odd/even `Nibble16` lengths with zero-padded trailing
+/// nibbles never collide.
+pub(crate) struct PackedNeedleSet {
+    buf: Vec<u8>,
+    /// `(start, end, decoded_rlen)` per entry.
+    entries: Vec<(u32, u32, u32)>,
+    slots: Vec<NeedleSlot>,
+    mask: u64,
+    len_mask: u64,
+    min_rlen: u32,
+    max_rlen: u32,
+}
+
+impl PackedNeedleSet {
+    /// Build a membership set from `(packed_buf, entries)` where each entry is
+    /// `(start, end, decoded_rlen)`.
+    #[must_use]
+    pub(crate) fn new(buf: Vec<u8>, entries: Vec<(u32, u32, u32)>) -> Self {
+        if entries.is_empty() {
+            return Self {
+                buf,
+                entries,
+                slots: Vec::new(),
+                mask: 0,
+                len_mask: 0,
+                min_rlen: u32::MAX,
+                max_rlen: 0,
+            };
+        }
+        let mut len_mask = 0u64;
+        let mut min_rlen = u32::MAX;
+        let mut max_rlen = 0u32;
+        for &(_, _, rlen) in &entries {
+            len_mask |= 1u64 << (rlen as usize).min(63);
+            min_rlen = min_rlen.min(rlen);
+            max_rlen = max_rlen.max(rlen);
+        }
+        if entries.len() < NEEDLE_HASH_SET_MIN || entries.len() >= EMPTY_SLOT_INDEX as usize {
+            return Self {
+                buf,
+                entries,
+                slots: Vec::new(),
+                mask: 0,
+                len_mask,
+                min_rlen,
+                max_rlen,
+            };
+        }
+        let cap = (entries.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(16);
+        let mask = (cap - 1) as u64;
+        let mut slots = vec![NeedleSlot::EMPTY; cap];
+        for (idx, &(s, e, rlen)) in entries.iter().enumerate() {
+            let slice = &buf[s as usize..e as usize];
+            let hash = fast_hash_bytes::<false>(slice)
+                ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut pos = u64_to_usize(hash & mask);
+            loop {
+                let slot = slots[pos];
+                if slot.index == EMPTY_SLOT_INDEX {
+                    slots[pos] = NeedleSlot {
+                        hash,
+                        index: narrow(idx),
+                        len: rlen,
+                    };
+                    break;
+                }
+                if slot.hash == hash && slot.len == rlen {
+                    let (es, ee, _) = entries[slot.index as usize];
+                    if &buf[es as usize..ee as usize] == slice {
+                        break;
+                    }
+                }
+                pos = (pos + 1) & u64_to_usize(mask);
+            }
+        }
+        Self {
+            buf,
+            entries,
+            slots,
+            mask,
+            len_mask,
+            min_rlen,
+            max_rlen,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn may_match_rlen(&self, rlen: u32) -> bool {
+        let bit = if rlen < 63 { rlen } else { 63 };
+        rlen >= self.min_rlen && rlen <= self.max_rlen && ((self.len_mask >> bit) & 1) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(&self, rlen: u32, packed: &[u8]) -> bool {
+        if !self.may_match_rlen(rlen) {
+            return false;
+        }
+        if self.slots.is_empty() {
+            return self.entries.iter().any(|&(s, e, erlen)| {
+                erlen == rlen && &self.buf[s as usize..e as usize] == packed
+            });
+        }
+        let hash =
+            fast_hash_bytes::<false>(packed) ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mask = u64_to_usize(self.mask);
+        let mut pos = u64_to_usize(hash) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot.index == EMPTY_SLOT_INDEX {
+                return false;
+            }
+            if slot.hash == hash && slot.len == rlen {
+                let (s, e, _) = self.entries[slot.index as usize];
+                if &self.buf[s as usize..e as usize] == packed {
+                    return true;
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_lower_word_matches_std_for_all_256_bytes_and_carry_edges() {
+        for base in (0u16..256).step_by(8) {
+            let mut bytes = [0u8; 8];
+            let mut expected = [0u8; 8];
+            for i in 0u16..8 {
+                let b = u8::try_from(base + i).expect("base + i < 256");
+                bytes[usize::from(i)] = b;
+                expected[usize::from(i)] = b.to_ascii_lowercase();
+            }
+            let actual = ascii_lower_word(u64::from_le_bytes(bytes)).to_le_bytes();
+            assert_eq!(actual, expected, "base={base}");
+        }
+        // Adjacent high/low carry stress (`0xFF`, `0x80`, `0x7F`, `0x41`, `0x5A`, `0x40`, `0x5B`, `0x00`).
+        let tricky = [0xFF, 0x80, 0x7F, b'A', b'Z', b'@', b'[', 0x00];
+        let exp: [u8; 8] = tricky.map(|b| b.to_ascii_lowercase());
+        assert_eq!(
+            ascii_lower_word(u64::from_le_bytes(tricky)).to_le_bytes(),
+            exp
+        );
+    }
+
+    #[test]
+    fn needle_set_exact_and_ci_match_linear_across_sizes() {
+        let pool: Vec<Vec<u8>> = (0..260usize)
+            .map(|i| {
+                if i == 0 {
+                    Vec::new()
+                } else if i % 7 == 0 {
+                    format!("CAF\u{00C9}_{i:04}_AbC").into_bytes()
+                } else {
+                    format!("Key-{i:04}-Value-{}", i % 13).into_bytes()
+                }
+            })
+            .collect();
+        for count in [0, 1, 4, 5, 16, 200] {
+            let mut refs: Vec<&[u8]> = pool[..count].iter().map(Vec::as_slice).collect();
+            if count >= 2 {
+                refs.push(refs[0]);
+            }
+            let exact = NeedleSet::<false>::new(&refs);
+            let ci = NeedleSet::<true>::new(&refs);
+            for item in &pool {
+                let want_exact = refs.contains(&item.as_slice());
+                assert_eq!(exact.contains(item), want_exact);
+                let upper = item.to_ascii_uppercase();
+                let want_ci = refs.iter().any(|&r| r.eq_ignore_ascii_case(&upper));
+                assert_eq!(ci.contains(&upper), want_ci);
+            }
+        }
+    }
 
     #[test]
     fn coprime_stride_is_coprime_to_30_and_at_most_5_above_input() {

@@ -618,17 +618,28 @@ fn filter_in_values_across_layouts_all_tiers() {
             let word_count = (page.row_count() as usize).div_ceil(64);
             let alternating_mask: Vec<u64> = vec![0x5555_5555_5555_5555u64; word_count];
             for selection_mask in [None, Some(alternating_mask.as_slice())] {
-                let filter = filter_with_mask(page, selection_mask);
-                filter
-                    .in_values(needles, &mut direct_bitmap)
-                    .expect("selection mask covers every row");
-                assert_bitmap_masked(
-                    expected,
-                    selection_mask,
-                    &direct_bitmap,
-                    |row| needles.contains(&row),
-                    &format!("{block_name}/in_values/{list_name}"),
-                );
+                for ignore_case in [false, true] {
+                    let mut filter = filter_with_mask(page, selection_mask);
+                    if ignore_case {
+                        filter = filter.ignore_ascii_case();
+                    }
+                    filter
+                        .in_values(needles, &mut direct_bitmap)
+                        .expect("selection mask covers every row");
+                    assert_bitmap_masked(
+                        expected,
+                        selection_mask,
+                        &direct_bitmap,
+                        |row| {
+                            if ignore_case {
+                                needles.iter().any(|&n| row.eq_ignore_ascii_case(n))
+                            } else {
+                                needles.contains(&row)
+                            }
+                        },
+                        &format!("{block_name}/in_values/{list_name}/ci={ignore_case}"),
+                    );
+                }
             }
             if word_count > 0 {
                 let short_mask = vec![u64::MAX; word_count - 1];
@@ -1340,4 +1351,276 @@ fn bulk_byte_lengths_error_cases_and_empty_block() {
     // Empty range inside bounds succeeds even with empty output slice.
     assert_eq!(block.rows().byte_lengths_range(3..3, &mut []), Ok(()));
     assert_eq!(block.rows().byte_lengths_range(5..5, &mut []), Ok(()));
+}
+
+fn assert_opt_bitmap(
+    label: &str,
+    op: &str,
+    rows: &[Option<Vec<u8>>],
+    got: &[u64],
+    mut want: impl FnMut(&[u8]) -> bool,
+) {
+    for (idx, row) in rows.iter().enumerate() {
+        let actual = ((got[idx >> 6] >> (idx & 63)) & 1) != 0;
+        let expected = row.as_deref().is_some_and(&mut want);
+        assert_eq!(actual, expected, "{label} {op} row {idx}");
+    }
+}
+
+fn filter_with_ci(page: FrsePage<'_>, ci: bool) -> frse::PageFilter<'_> {
+    if ci {
+        page.filter().ignore_ascii_case()
+    } else {
+        page.filter()
+    }
+}
+
+#[test]
+fn direct_radix_compressed_filters_match_reference_across_codecs_and_exceptions() {
+    let codec = FrseCodec::default();
+    let hex = b"0123456789abcdef";
+    let b64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    // 1. Nibble16 (mixed odd/even lengths + empty + NULL + PFOR exceptions + const_prefix).
+    let nib_rows: Vec<Option<Vec<u8>>> = (0..400usize)
+        .map(|i| {
+            if i == 3 {
+                return None;
+            }
+            if i == 7 {
+                return Some(Vec::new());
+            }
+            if i == 11 {
+                return Some(b"pfx-".to_vec());
+            }
+            if i == 19 {
+                return Some(b"pfx-ZZZ_EXCEPTION_1!".to_vec());
+            }
+            if i == 211 {
+                return Some(b"pfx-a".to_vec());
+            }
+            let len = 1 + (i % 31);
+            let mut s = b"pfx-".to_vec();
+            for _ in 0..len {
+                s.push(hex[(next_u64() & 15) as usize]);
+            }
+            Some(s)
+        })
+        .collect();
+    // 2. SkeletonNibble16 (UUIDs with PFOR exceptions, empty, NULL).
+    let skel_rows: Vec<Option<Vec<u8>>> = (0..400usize)
+        .map(|i| {
+            if i == 5 {
+                return None;
+            }
+            if i == 13 {
+                return Some(Vec::new());
+            }
+            if i == 29 {
+                return Some(b"00000000-0000-4000-8000-00000000ZZZZ".to_vec());
+            }
+            let mut u = [0u8; 36];
+            let mut pos = 0usize;
+            for _ in 0..32usize {
+                if matches!(pos, 8 | 13 | 18 | 23) {
+                    u[pos] = b'-';
+                    pos += 1;
+                }
+                u[pos] = if pos == 14 {
+                    b'4'
+                } else {
+                    hex[(next_u64() & 15) as usize]
+                };
+                pos += 1;
+            }
+            Some(u.to_vec())
+        })
+        .collect();
+    // 3. Mixed-case Radix64 (Base64 with ambiguous ASCII case + exceptions).
+    let r64_rows: Vec<Option<Vec<u8>>> = (0..400usize)
+        .map(|i| {
+            if i == 2 {
+                return None;
+            }
+            if i == 37 {
+                return Some(b"bad~exception~row!".to_vec());
+            }
+            let len = 1 + (i % 33);
+            let mut s = Vec::with_capacity(len);
+            for _ in 0..len {
+                s.push(b64[(next_u64() & 63) as usize]);
+            }
+            Some(s)
+        })
+        .collect();
+    // 4. RadixMultiPrefix + Nibble16 (with exceptions and short boundary rows).
+    let rmp_prefs: [&[u8]; 4] = [b"usr_", b"ord_", b"inv_", b"txn_"];
+    let rmp_rows: Vec<Option<Vec<u8>>> = (0..400usize)
+        .map(|i| {
+            if i == 4 {
+                return None;
+            }
+            if i == 17 {
+                return Some(b"usr_a".to_vec());
+            }
+            if i == 53 {
+                return Some(b"ord_EXC!".to_vec());
+            }
+            let p = rmp_prefs[i % rmp_prefs.len()];
+            let mut s = p.to_vec();
+            for _ in 0..24usize {
+                s.push(hex[(next_u64() & 15) as usize]);
+            }
+            Some(s)
+        })
+        .collect();
+
+    let datasets = [
+        ("Nibble16+cp", nib_rows.as_slice(), ResidualMode::Nibble16),
+        (
+            "SkeletonNibble16",
+            skel_rows.as_slice(),
+            ResidualMode::SkeletonNibble16,
+        ),
+        (
+            "Radix64-mixed-case",
+            r64_rows.as_slice(),
+            ResidualMode::Radix64,
+        ),
+        ("RMP+Nibble16", rmp_rows.as_slice(), ResidualMode::Nibble16),
+    ];
+
+    for (label, rows, expected_mode) in datasets {
+        let buf = encode_nullable_rows(&codec, rows);
+        let page = buf.as_page();
+        assert_eq!(page.anchor_mode(), AnchorMode::Direct, "{label}");
+        assert_eq!(page.residual_mode(), expected_mode, "{label}");
+
+        let sample = rows[40].as_deref().unwrap();
+        let sample_upper: Vec<u8> = sample.iter().map(u8::to_ascii_uppercase).collect();
+        let mut bm = Vec::new();
+
+        for (ci, target) in [(false, sample), (true, sample_upper.as_slice())] {
+            filter_with_ci(page, ci).eq(target, &mut bm).unwrap();
+            assert_opt_bitmap(label, "eq", rows, &bm, |r| {
+                if ci {
+                    r.eq_ignore_ascii_case(target)
+                } else {
+                    r == target
+                }
+            });
+            for plen in [1usize, 2, 5, target.len()] {
+                let p = &target[..plen.min(target.len())];
+                filter_with_ci(page, ci).starts_with(p, &mut bm).unwrap();
+                assert_opt_bitmap(label, "starts_with", rows, &bm, |r| {
+                    r.len() >= p.len()
+                        && if ci {
+                            r[..p.len()].eq_ignore_ascii_case(p)
+                        } else {
+                            &r[..p.len()] == p
+                        }
+                });
+            }
+            for slen in [1usize, 2, 5, target.len()] {
+                let s = &target[target.len().saturating_sub(slen)..];
+                filter_with_ci(page, ci).ends_with(s, &mut bm).unwrap();
+                assert_opt_bitmap(label, "ends_with", rows, &bm, |r| {
+                    r.len() >= s.len()
+                        && if ci {
+                            r[r.len() - s.len()..].eq_ignore_ascii_case(s)
+                        } else {
+                            &r[r.len() - s.len()..] == s
+                        }
+                });
+            }
+        }
+
+        // Between with Included/Excluded and short 1B/2B boundary ties.
+        let lo_full = rows[20].as_deref().unwrap();
+        let hi_full = rows[60].as_deref().unwrap();
+        let (lo_b, hi_b) = if lo_full <= hi_full {
+            (lo_full, hi_full)
+        } else {
+            (hi_full, lo_full)
+        };
+        let bound_cases = [
+            (Bound::Included(lo_b), Bound::Included(hi_b)),
+            (Bound::Excluded(lo_b), Bound::Excluded(hi_b)),
+            (
+                Bound::Included(&lo_b[..1]),
+                Bound::Excluded(&hi_b[..2.min(hi_b.len())]),
+            ),
+            (Bound::Unbounded, Bound::Included(b"0")),
+            (Bound::Included(b"\x00"), Bound::Included(b"\xFF")),
+        ];
+        for (lo, hi) in bound_cases {
+            page.filter().between(lo, hi, &mut bm).unwrap();
+            assert_opt_bitmap(label, "between", rows, &bm, |r| {
+                let lok = match lo {
+                    Bound::Unbounded => true,
+                    Bound::Included(b) => r >= b,
+                    Bound::Excluded(b) => r > b,
+                };
+                let hok = match hi {
+                    Bound::Unbounded => true,
+                    Bound::Included(b) => r <= b,
+                    Bound::Excluded(b) => r < b,
+                };
+                lok && hok
+            });
+        }
+
+        // Contains (exact & CI, including constant-only `-`, `-4`, delimiter-spanning, prefix-overlapping, and exception needles).
+        let needles: [&[u8]; 7] = [
+            b"-",
+            b"-4",
+            b"FX-A",
+            b"EXC",
+            b"r_a",
+            &sample[sample.len() / 3..(sample.len() / 3 + 6).min(sample.len())],
+            &sample_upper[sample.len() / 3..(sample.len() / 3 + 6).min(sample.len())],
+        ];
+        for n in needles {
+            for ci in [false, true] {
+                filter_with_ci(page, ci).contains(n, &mut bm).unwrap();
+                assert_opt_bitmap(label, "contains", rows, &bm, |r| {
+                    if n.is_empty() {
+                        true
+                    } else if ci {
+                        r.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+                    } else {
+                        r.windows(n.len()).any(|w| w == n)
+                    }
+                });
+            }
+        }
+
+        // IN values (exact & CI across 16 needles including exceptions).
+        let in_needles: Vec<Vec<u8>> = (0..16).filter_map(|k| rows[k * 19 + 1].clone()).collect();
+        let in_upper: Vec<Vec<u8>> = in_needles
+            .iter()
+            .map(|v| v.iter().map(u8::to_ascii_uppercase).collect())
+            .collect();
+        for (ci, list) in [(false, &in_needles), (true, &in_upper)] {
+            let refs: Vec<&[u8]> = list.iter().map(Vec::as_slice).collect();
+            filter_with_ci(page, ci).in_values(&refs, &mut bm).unwrap();
+            assert_opt_bitmap(label, "in_values", rows, &bm, |r| {
+                refs.iter().any(|&n| {
+                    if ci {
+                        r.eq_ignore_ascii_case(n)
+                    } else {
+                        r == n
+                    }
+                })
+            });
+        }
+    }
 }

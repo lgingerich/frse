@@ -1739,23 +1739,15 @@ pub(super) fn compute_radix_group_spans(
     res_lens: &[u32; PACKED_GROUP_SIZE],
     spans: &mut [(u32, u32); PACKED_GROUP_SIZE],
 ) -> usize {
-    let group_start = group_index * PACKED_GROUP_SIZE;
     let row_count = ctx.row_count as usize;
     let group_len = group_row_count(row_count, group_index);
     let valid_word = ctx.validity.word(group_index, row_count);
+    let exc_mask = ctx.exceptions.map_or(0u64, |ex| ex.group_mask(group_index));
+    let clean_mask = valid_word & !exc_mask;
     let mut pos: u32 = narrow(ctx.radix_view.group_packed_offset(group_index));
     for lane in 0..group_len {
-        let row_id = group_start + lane;
-        let is_valid = ((valid_word >> lane) & 1) != 0;
         let rlen = res_lens[lane] as usize;
-        if !is_valid || rlen == 0 {
-            spans[lane] = (pos, pos);
-            continue;
-        }
-        if ctx
-            .exceptions
-            .is_some_and(|ex| ex.get(narrow(row_id)).is_some())
-        {
+        if ((clean_mask >> lane) & 1) == 0 || rlen == 0 {
             spans[lane] = (pos, pos);
             continue;
         }
@@ -1837,7 +1829,16 @@ pub(super) fn decode_radix_row_prefix(
 }
 
 #[inline(always)]
-fn packed_alphabet_starts_with<A: PackedAlphabet>(
+fn byte_eq_case<const IGNORE_ASCII_CASE: bool>(a: u8, b: u8) -> bool {
+    if IGNORE_ASCII_CASE {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+#[inline(always)]
+fn packed_alphabet_starts_with<A: PackedAlphabet, const IGNORE_ASCII_CASE: bool>(
     alphabet: &A,
     packed: &[u8],
     expected: &[u8],
@@ -1845,7 +1846,20 @@ fn packed_alphabet_starts_with<A: PackedAlphabet>(
     expected
         .iter()
         .enumerate()
-        .all(|(i, &b)| alphabet.byte_at_index(packed, i) == b)
+        .all(|(i, &b)| byte_eq_case::<IGNORE_ASCII_CASE>(alphabet.byte_at_index(packed, i), b))
+}
+
+#[inline(always)]
+fn packed_alphabet_ends_with<A: PackedAlphabet, const IGNORE_ASCII_CASE: bool>(
+    alphabet: &A,
+    packed: &[u8],
+    res_len: usize,
+    expected: &[u8],
+) -> bool {
+    let start = res_len - expected.len();
+    expected.iter().enumerate().rev().all(|(i, &b)| {
+        byte_eq_case::<IGNORE_ASCII_CASE>(alphabet.byte_at_index(packed, start + i), b)
+    })
 }
 
 #[inline(always)]
@@ -1870,6 +1884,17 @@ fn packed_alphabet_cmp_lcp<A: PackedAlphabet>(
 pub(super) fn radix_row_starts_with(
     ctx: RadixGroupCtx<'_>,
     row_id: usize,
+    span: (u32, u32),
+    expected: &[u8],
+) -> bool {
+    radix_row_starts_with_case::<false>(ctx, row_id, span, expected)
+}
+
+/// Early-exit prefix equality check (exact or ASCII-CI) for one radix row (`expected.len() <= res_len`).
+#[inline]
+pub(super) fn radix_row_starts_with_case<const IGNORE_ASCII_CASE: bool>(
+    ctx: RadixGroupCtx<'_>,
+    row_id: usize,
     (pstart, pend): (u32, u32),
     expected: &[u8],
 ) -> bool {
@@ -1880,21 +1905,64 @@ pub(super) fn radix_row_starts_with(
         return ctx
             .exceptions
             .and_then(|e| e.get(narrow(row_id)))
-            .is_some_and(|raw| raw.starts_with(expected));
+            .is_some_and(|raw| {
+                raw.len() >= expected.len()
+                    && if IGNORE_ASCII_CASE {
+                        raw[..expected.len()].eq_ignore_ascii_case(expected)
+                    } else {
+                        &raw[..expected.len()] == expected
+                    }
+            });
     }
     let packed = &ctx.radix_view.payload[pstart as usize..pend as usize];
-    match ctx.meta {
+    radix_clean_row_starts_with_case::<IGNORE_ASCII_CASE>(ctx.meta, packed, expected)
+}
+
+/// Early-exit prefix equality check (exact or ASCII-CI) for one clean radix row (`expected.len() <= res_len`).
+#[inline]
+pub(super) fn radix_clean_row_starts_with_case<const IGNORE_ASCII_CASE: bool>(
+    meta: &ParsedRadixMeta,
+    packed: &[u8],
+    expected: &[u8],
+) -> bool {
+    match meta {
         ParsedRadixMeta::Nibble16 { alphabet } => {
-            packed_alphabet_starts_with(alphabet, packed, expected)
+            packed_alphabet_starts_with::<_, IGNORE_ASCII_CASE>(alphabet, packed, expected)
         }
         ParsedRadixMeta::Radix64 { alphabet } => {
-            packed_alphabet_starts_with(alphabet, packed, expected)
+            packed_alphabet_starts_with::<_, IGNORE_ASCII_CASE>(alphabet, packed, expected)
         }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            let mut buf = [0u8; 64];
             let tlen = usize::from(skeleton.total_len());
-            skeleton.decode_row_scalar(packed, alphabet, &mut buf[..tlen]);
-            buf[..tlen].starts_with(expected)
+            expected.len() <= tlen
+                && expected.iter().enumerate().all(|(i, &b)| {
+                    byte_eq_case::<IGNORE_ASCII_CASE>(skeleton.byte_at(packed, alphabet, i), b)
+                })
+        }
+    }
+}
+
+/// Early-exit suffix equality check (exact or ASCII-CI) for one clean radix row (`expected.len() <= res_len`).
+#[inline]
+pub(super) fn radix_clean_row_ends_with_case<const IGNORE_ASCII_CASE: bool>(
+    meta: &ParsedRadixMeta,
+    packed: &[u8],
+    res_len: usize,
+    expected: &[u8],
+) -> bool {
+    match meta {
+        ParsedRadixMeta::Nibble16 { alphabet } => {
+            packed_alphabet_ends_with::<_, IGNORE_ASCII_CASE>(alphabet, packed, res_len, expected)
+        }
+        ParsedRadixMeta::Radix64 { alphabet } => {
+            packed_alphabet_ends_with::<_, IGNORE_ASCII_CASE>(alphabet, packed, res_len, expected)
+        }
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            let tlen = usize::from(skeleton.total_len());
+            let start = tlen - expected.len();
+            expected.iter().enumerate().rev().all(|(i, &b)| {
+                byte_eq_case::<IGNORE_ASCII_CASE>(skeleton.byte_at(packed, alphabet, start + i), b)
+            })
         }
     }
 }
@@ -1906,7 +1974,7 @@ fn slice_cmp_lcp(left: &[u8], right: &[u8]) -> (Ordering, usize) {
 }
 
 #[inline]
-fn radix_row_cmp_lcp(
+pub(super) fn radix_row_cmp_lcp(
     ctx: RadixGroupCtx<'_>,
     row_id: usize,
     res_len: usize,
@@ -1924,7 +1992,17 @@ fn radix_row_cmp_lcp(
         return slice_cmp_lcp(raw, target);
     }
     let packed = &ctx.radix_view.payload[pstart as usize..pend as usize];
-    match ctx.meta {
+    radix_clean_row_cmp_lcp(ctx.meta, packed, res_len, target)
+}
+
+#[inline]
+pub(super) fn radix_clean_row_cmp_lcp(
+    meta: &ParsedRadixMeta,
+    packed: &[u8],
+    res_len: usize,
+    target: &[u8],
+) -> (Ordering, usize) {
+    match meta {
         ParsedRadixMeta::Nibble16 { alphabet } => {
             packed_alphabet_cmp_lcp(alphabet, packed, res_len, target)
         }
@@ -1932,10 +2010,15 @@ fn radix_row_cmp_lcp(
             packed_alphabet_cmp_lcp(alphabet, packed, res_len, target)
         }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            let mut buf = [0u8; 64];
             let tlen = usize::from(skeleton.total_len());
-            skeleton.decode_row_scalar(packed, alphabet, &mut buf[..tlen]);
-            slice_cmp_lcp(&buf[..tlen], target)
+            let check = tlen.min(target.len());
+            for (i, &tb) in target[..check].iter().enumerate() {
+                let b = skeleton.byte_at(packed, alphabet, i);
+                if b != tb {
+                    return (b.cmp(&tb), i);
+                }
+            }
+            (tlen.cmp(&target.len()), check)
         }
     }
 }

@@ -10,6 +10,7 @@ use std::ops::{ControlFlow, Range};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{SymbolTable, SymbolWidth, u12_byte_offset};
+use crate::util::bytes::ascii_lower_word;
 use crate::util::{narrow, u64_to_usize};
 
 /// Three-way first-token verdict for O(1) compressed-domain equality, prefix, and range filtering.
@@ -38,11 +39,11 @@ struct NeedleHead {
 pub(crate) struct NeedleHeads(Box<[NeedleHead]>);
 
 impl NeedleHeads {
-    pub(crate) fn new(targets: &[&[u8]]) -> Self {
+    pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
         let mut heads: Vec<NeedleHead> = targets
             .iter()
             .map(|&target| NeedleHead {
-                head: head_be(target),
+                head: head_be_case::<IGNORE_ASCII_CASE>(target),
                 len: narrow(target.len().min(PHRASE_BYTES)),
             })
             .collect();
@@ -57,9 +58,24 @@ impl NeedleHeads {
 /// lexicographic order of the padded bytes, and byte `i` sits in bits `120 - 8i..128 - 8i`.
 #[inline(always)]
 fn head_be(bytes: &[u8]) -> u128 {
+    head_be_case::<false>(bytes)
+}
+
+#[inline(always)]
+fn head_be_case<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
     let mut head = [0u8; PHRASE_BYTES];
     let len = bytes.len().min(PHRASE_BYTES);
     head[..len].copy_from_slice(&bytes[..len]);
+    if IGNORE_ASCII_CASE {
+        let lo = ascii_lower_word(u64::from_le_bytes([
+            head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+        ]));
+        let hi = ascii_lower_word(u64::from_le_bytes([
+            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+        ]));
+        head[..8].copy_from_slice(&lo.to_le_bytes());
+        head[8..].copy_from_slice(&hi.to_le_bytes());
+    }
     u128::from_be_bytes(head)
 }
 
@@ -765,6 +781,26 @@ impl SymbolTable {
         heads: &NeedleHeads,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
+        self.build_in_verdicts_case::<false>(heads, buffer)
+    }
+
+    /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive
+    /// `filter_in(targets)` rejection (`heads` must be built with
+    /// [`NeedleHeads::new_with_case::<true>`]).
+    #[must_use]
+    pub(crate) fn build_in_ignore_ascii_case_verdicts<'v>(
+        &self,
+        heads: &NeedleHeads,
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
+        self.build_in_verdicts_case::<true>(heads, buffer)
+    }
+
+    fn build_in_verdicts_case<'v, const IGNORE_ASCII_CASE: bool>(
+        &self,
+        heads: &NeedleHeads,
+        buffer: &'v mut Vec<Verdict>,
+    ) -> &'v [Verdict] {
         let heads = &*heads.0;
         let check_head = |phrase_be: u128, check_len: usize| {
             let mask = high_bytes_mask(check_len);
@@ -784,9 +820,30 @@ impl SymbolTable {
         };
         // LongPrefix phrases are >= 17 bytes, so any matching target has `needle.len == 16` and
         // exact 16-byte head equality.
-        self.fill_verdicts_dual(buffer, check_head, |phrase| {
-            check_head(head_be(phrase), PHRASE_BYTES)
-        })
+        self.fill_verdicts_dual(
+            buffer,
+            |phrase, len| {
+                let norm = if IGNORE_ASCII_CASE {
+                    let bytes = phrase.to_be_bytes();
+                    let lo = ascii_lower_word(u64::from_le_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]));
+                    let hi = ascii_lower_word(u64::from_le_bytes([
+                        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                        bytes[15],
+                    ]));
+                    let mut lowered = [0u8; 16];
+                    lowered[..8].copy_from_slice(&lo.to_le_bytes());
+                    lowered[8..].copy_from_slice(&hi.to_le_bytes());
+                    u128::from_be_bytes(lowered)
+                } else {
+                    phrase
+                };
+                check_head(norm, len)
+            },
+            |phrase| check_head(head_be_case::<IGNORE_ASCII_CASE>(phrase), PHRASE_BYTES),
+        )
     }
 
     /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain
@@ -1291,7 +1348,7 @@ mod tests {
             let table = table_of(&phrases);
             let in_refs: Vec<&[u8]> = in_targets.iter().map(Vec::as_slice).collect();
             let mut buffer = Vec::new();
-            let heads = NeedleHeads::new(&in_refs);
+            let heads = NeedleHeads::new::<false>(&in_refs);
             for (index, phrase) in phrases.iter().map(Vec::as_slice).enumerate() {
                 let eq = reference(target.starts_with(phrase), phrase.len() == target.len());
                 prop_assert_eq!(table.build_eq_verdicts(&target, &mut buffer)[index], eq);

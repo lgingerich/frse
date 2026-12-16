@@ -19,8 +19,9 @@ use super::{
     FramedPage, FrsePage, GroupLens, PageKind, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
     RadixGroupBuf, RadixGroupCtx, RadixMultiPrefixView, SymbolPayloadView, WholeDictPage,
     bitmap_words, compute_radix_group_spans, decode_radix_row_prefix, fill_cp_res_lens,
-    fill_rmp_res_lens, radix_row_starts_with, sorted_binary_search, sorted_partition_point_le,
-    sorted_partition_point_lt,
+    fill_rmp_res_lens, radix_clean_row_cmp_lcp, radix_clean_row_ends_with_case,
+    radix_clean_row_starts_with_case, radix_row_cmp_lcp, radix_row_starts_with_case,
+    sorted_binary_search, sorted_partition_point_le, sorted_partition_point_lt,
 };
 use crate::block::DELTA16_GROUP_SIZE;
 use crate::block::layout::ResidualLayout;
@@ -28,8 +29,9 @@ use crate::block::like::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::radix::{
     NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet, Radix64SimdRegisters, RadixExceptions,
-    SkeletonSimdRegisters, decode_radix64_scalar, decode_radix64_simd,
-    nibble16_compressed_contains_simd,
+    RadixFirstProbe, RadixLastProbe, SkeletonContainsPlan, decode_nibble16_simd,
+    decode_radix64_scalar, decode_radix64_simd, eval_prefix_between, eval_prefix_eq_ci,
+    eval_prefix_starts_with, eval_suffix_ends_with, nibble16_compressed_contains_simd,
 };
 use crate::codecs::row_lz::decode_row_lz;
 use crate::codecs::symbol::query::{NFA_PATTERN_LEN_MAX, NfaFilter};
@@ -44,7 +46,10 @@ use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, init_bitmap, set_bit,
     word_tail_mask,
 };
-use crate::util::bytes::{PreparedSubstring, next_prefix_upper_bound};
+use crate::util::bytes::{
+    NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixNeedleIndex, PreparedSubstring,
+    next_prefix_upper_bound, pack_head16,
+};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -744,9 +749,13 @@ fn filter_eq_framed(
                 if scan.fp.layout.radix_multi_prefix().is_some() {
                     return filter_eq_radix_multi_prefix(scan, needle, ignore_ascii_case, out);
                 }
-                if !ignore_ascii_case {
-                    return filter_eq_direct_radix(scan, target_len, body_needle, out);
-                }
+                return filter_eq_direct_radix(
+                    scan,
+                    target_len,
+                    body_needle,
+                    ignore_ascii_case,
+                    out,
+                );
             }
             ResidualLayout::Empty | ResidualLayout::Raw { .. } | ResidualLayout::RowLz { .. } => {}
         }
@@ -846,29 +855,40 @@ fn filter_between_framed(
         bounds
     };
 
-    if scan.fp.layout.delta16_prefix_lens().is_none()
-        && matches!(scan.fp.layout.residuals, ResidualLayout::Symbol { .. })
-    {
+    if scan.fp.layout.delta16_prefix_lens().is_none() {
         let cp_len_u32 = scan.fp.cp_len();
         let exact_cp_matches = !cp.is_empty() && matches_bounds(cp, lower, upper);
-        return scan_direct_symbol_verdicts(
-            scan,
-            out,
-            TokenProbe::First,
-            |t, v| {
-                let _ = build_between_verdicts(t, body_lower, body_upper, v);
-            },
-            |_, _, rlen, _| {
-                if rlen == 0 {
-                    Some(empty_matches)
-                } else if cp_len_u32 > 0 && rlen == cp_len_u32 {
-                    Some(exact_cp_matches)
-                } else {
-                    None
-                }
-            },
-            |t, s, _, toks| symbol_matches_bounds(t, s, toks, body_lower, body_upper),
-        );
+        match scan.fp.layout.residuals {
+            ResidualLayout::Symbol { .. } => {
+                return scan_direct_symbol_verdicts(
+                    scan,
+                    out,
+                    TokenProbe::First,
+                    |t, v| {
+                        let _ = build_between_verdicts(t, body_lower, body_upper, v);
+                    },
+                    |_, _, rlen, _| {
+                        if rlen == 0 {
+                            Some(empty_matches)
+                        } else if cp_len_u32 > 0 && rlen == cp_len_u32 {
+                            Some(exact_cp_matches)
+                        } else {
+                            None
+                        }
+                    },
+                    |t, s, _, toks| symbol_matches_bounds(t, s, toks, body_lower, body_upper),
+                );
+            }
+            ResidualLayout::Radix { .. } => {
+                return filter_between_direct_radix(
+                    scan,
+                    (body_lower, body_upper),
+                    (empty_matches, exact_cp_matches),
+                    out,
+                );
+            }
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } | ResidualLayout::RowLz { .. } => {}
+        }
     }
     filter_framed_rows(scan, out, LenRange::ANY, |row| {
         matches_bounds(row, lower, upper)
@@ -962,8 +982,23 @@ fn filter_in_values(
     }
     match page.kind() {
         PageKind::WholeDict(wd) if !ignore_ascii_case => {
+            let dict_count = wd.dict_count() as usize;
+            if dict_count == 0 {
+                return Ok(());
+            }
+            // Binary-searching `K` needles against a sorted dictionary costs `~K * ceil(log2(D))`
+            // row compares, whereas hashing `needles` and scanning `D` entries once costs `~D`.
+            // Switch to a single dict-page pass once `K * bit_len(D) > 2 * D`.
+            let bsearch_work = needles
+                .len()
+                .saturating_mul((usize::BITS - dict_count.leading_zeros()) as usize);
+            if needles.len() >= NEEDLE_HASH_SET_MIN && bsearch_work > dict_count.saturating_mul(2) {
+                return filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+                    f.in_values(needles, hits)
+                });
+            }
             let dict_page = wd.dict_page();
-            let mut hit_bits = vec![0u64; bitmap_words(wd.dict_count() as usize)];
+            let mut hit_bits = vec![0u64; bitmap_words(dict_count)];
             let mut any = false;
             for &needle in needles {
                 if let Ok(id) = sorted_binary_search(dict_page, needle)? {
@@ -983,64 +1018,87 @@ fn filter_in_values(
                 f.ignore_ascii_case().in_values(needles, hits)
             })
         }
-        PageKind::Framed(fp) => filter_in_values_framed(
-            FramedScan::new(fp, selection_mask),
-            needles,
-            ignore_ascii_case,
-            out,
-        ),
+        PageKind::Framed(fp) => {
+            let scan = FramedScan::new(fp, selection_mask);
+            if ignore_ascii_case {
+                filter_in_values_framed::<true>(scan, needles, out)
+            } else {
+                filter_in_values_framed::<false>(scan, needles, out)
+            }
+        }
     }
 }
 
-fn filter_in_values_framed(
+fn filter_in_values_framed<const IGNORE_ASCII_CASE: bool>(
     scan: FramedScan<'_>,
     needles: &[&[u8]],
-    ignore_ascii_case: bool,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
-    if !ignore_ascii_case
-        && scan.fp.layout.delta16_prefix_lens().is_none()
-        && matches!(scan.fp.layout.residuals, ResidualLayout::Symbol { .. })
-    {
-        return filter_in_direct_symbol(scan, needles, out);
+    if scan.fp.layout.delta16_prefix_lens().is_none() {
+        match scan.fp.layout.residuals {
+            ResidualLayout::Symbol { .. } => {
+                return filter_in_direct_symbol::<IGNORE_ASCII_CASE>(scan, needles, out);
+            }
+            ResidualLayout::Radix { .. } if scan.fp.layout.radix_multi_prefix().is_none() => {
+                return filter_in_direct_radix::<IGNORE_ASCII_CASE>(scan, needles, out);
+            }
+            _ => {}
+        }
     }
-    let min_len = needles.iter().map(|n| n.len()).min().unwrap_or(0);
-    let max_len = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-    let Some(len_range) = LenRange::between(min_len, max_len) else {
+    let set = NeedleSet::<IGNORE_ASCII_CASE>::new(needles);
+    let Some(len_range) = LenRange::between(set.min_len(), set.max_len()) else {
         return Ok(());
     };
-    filter_framed_rows(scan, out, len_range, |row| {
-        if ignore_ascii_case {
-            needles
-                .iter()
-                .any(|&n| row.len() == n.len() && row.eq_ignore_ascii_case(n))
-        } else {
-            needles.contains(&row)
-        }
-    })
+    filter_framed_rows(scan, out, len_range, |row| set.contains(row))
 }
 
-fn filter_in_direct_symbol(
+fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
+    fp: FramedPage<'_>,
+    needles: &'n [&'n [u8]],
+) -> (bool, bool, Vec<&'n [u8]>) {
+    let cp = fp.const_prefix();
+    let has_empty = (cp.is_empty() || fp.layout.header.const_prefix_allows_empty())
+        && needles.iter().any(|n| n.is_empty());
+    let has_exact_cp = !cp.is_empty()
+        && needles
+            .iter()
+            .any(|&n| n.len() == cp.len() && bytes_eq(n, cp, IGNORE_ASCII_CASE));
+    let stripped = if cp.is_empty() {
+        Vec::new()
+    } else {
+        needles
+            .iter()
+            .filter(|&&n| n.len() > cp.len() && bytes_eq(&n[..cp.len()], cp, IGNORE_ASCII_CASE))
+            .map(|&n| &n[cp.len()..])
+            .collect()
+    };
+    (has_empty, has_exact_cp, stripped)
+}
+
+#[inline]
+fn symbol_eq_case<const IGNORE_ASCII_CASE: bool>(
+    t: &SymbolTable,
+    s: &[u8],
+    toks: Range<usize>,
+    bn: &[u8],
+) -> bool {
+    if IGNORE_ASCII_CASE {
+        symbol_early_exit_eq_ignore_ascii_case(t, s, toks, bn)
+    } else {
+        symbol_early_exit_eq(t, s, toks, bn)
+    }
+}
+
+fn filter_in_direct_symbol<const IGNORE_ASCII_CASE: bool>(
     scan: FramedScan<'_>,
     needles: &[&[u8]],
     out: &mut [u64],
 ) -> Result<(), FrseError> {
     let cp = scan.fp.const_prefix();
     let cp_len_u32 = scan.fp.cp_len();
-    let has_empty = (cp.is_empty() || scan.fp.layout.header.const_prefix_allows_empty())
-        && needles.iter().any(|n| n.is_empty());
-    let has_exact_cp = !cp.is_empty() && needles.contains(&cp);
-    let stripped: Vec<&[u8]>;
-    let body_needles: &[&[u8]] = if cp.is_empty() {
-        needles
-    } else {
-        stripped = needles
-            .iter()
-            .filter_map(|&n| n.strip_prefix(cp))
-            .filter(|b| !b.is_empty())
-            .collect();
-        &stripped
-    };
+    let (has_empty, has_exact_cp, stripped) =
+        strip_in_body_needles::<IGNORE_ASCII_CASE>(scan.fp, needles);
+    let body_needles: &[&[u8]] = if cp.is_empty() { needles } else { &stripped };
     if !cp.is_empty() && body_needles.is_empty() {
         if !has_empty && !has_exact_cp {
             return Ok(());
@@ -1049,44 +1107,203 @@ fn filter_in_direct_symbol(
             (has_empty && rlen == 0) || (has_exact_cp && rlen == cp_len_u32)
         });
     }
-    let heads = NeedleHeads::new(body_needles);
-    let min_rlen = body_needles
-        .iter()
-        .map(|b| cp.len() + b.len())
-        .min()
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(u32::MAX);
-    let max_rlen = body_needles
-        .iter()
-        .map(|b| cp.len() + b.len())
-        .max()
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(u32::MAX);
+    let index = PrefixNeedleIndex::<IGNORE_ASCII_CASE>::new(body_needles);
+    let full_set = index
+        .has_colliding_heads()
+        .then(|| NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles));
+    let heads = NeedleHeads::new::<IGNORE_ASCII_CASE>(body_needles);
+    let mut head_buf = [0u8; 16];
+    let mut row_buf = Vec::new();
     scan_direct_symbol_verdicts(
         scan,
         out,
         TokenProbe::First,
         |t, v| {
-            let _ = t.build_in_verdicts(&heads, v);
+            let _ = if IGNORE_ASCII_CASE {
+                t.build_in_ignore_ascii_case_verdicts(&heads, v)
+            } else {
+                t.build_in_verdicts(&heads, v)
+            };
         },
         |_, _, rlen, _| {
             if rlen == 0 {
                 Some(has_empty)
             } else if cp_len_u32 > 0 && rlen == cp_len_u32 {
                 Some(has_exact_cp)
-            } else if rlen < min_rlen || rlen > max_rlen {
+            } else if rlen < cp_len_u32 || !index.may_match_len((rlen - cp_len_u32) as usize) {
                 Some(false)
             } else {
                 None
             }
         },
         |t, s, rlen, toks| {
-            let blen = (rlen - cp_len_u32) as usize;
-            body_needles
-                .iter()
-                .any(|&bn| bn.len() == blen && symbol_early_exit_eq(t, s, toks.clone(), bn))
+            let blen_u32 = rlen - cp_len_u32;
+            let blen = blen_u32 as usize;
+            if let Some(ref set) = full_set {
+                row_buf.resize(blen, 0);
+                let _ = t.decode_random_access_tokens::<true>(s, toks, &mut row_buf[..blen]);
+                return set.contains(&row_buf[..blen]);
+            }
+            if !index.is_hashed() {
+                return body_needles.iter().any(|&bn| {
+                    bn.len() == blen && symbol_eq_case::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
+                });
+            }
+            let prefix_len = blen.min(16);
+            let _ = t.decode_prefix_exact(s, toks.clone(), &mut head_buf[..prefix_len]);
+            let head16 = pack_head16::<IGNORE_ASCII_CASE>(&head_buf[..prefix_len]);
+            index.probe_head16(head16, blen_u32, |bn| {
+                symbol_eq_case::<IGNORE_ASCII_CASE>(t, s, toks.clone(), bn)
+            })
         },
     )
+}
+
+fn build_packed_radix_needle_set<const IGNORE_ASCII_CASE: bool>(
+    meta: &ParsedRadixMeta,
+    cp_len: u32,
+    body_needles: &[&[u8]],
+) -> Option<PackedNeedleSet> {
+    let mut packed_buf = Vec::new();
+    let mut entries = Vec::with_capacity(body_needles.len());
+    let mut tmp = Vec::new();
+    for &bn in body_needles {
+        if bn.is_empty() {
+            continue;
+        }
+        let Ok(bn_len_u32) = u32::try_from(bn.len()) else {
+            continue;
+        };
+        let Some(rlen) = cp_len.checked_add(bn_len_u32) else {
+            continue;
+        };
+        let packed = if IGNORE_ASCII_CASE {
+            match try_pack_radix_eq_needle_ci(meta, bn, &mut tmp) {
+                TryPackCi::Packed => true,
+                TryPackCi::Impossible => false,
+                TryPackCi::AmbiguousCase => return None,
+            }
+        } else {
+            try_pack_radix_eq_needle(meta, bn, &mut tmp)
+        };
+        if packed {
+            let start = u32::try_from(packed_buf.len()).ok()?;
+            packed_buf.extend_from_slice(&tmp);
+            let end = u32::try_from(packed_buf.len()).ok()?;
+            entries.push((start, end, rlen));
+        }
+    }
+    Some(PackedNeedleSet::new(packed_buf, entries))
+}
+
+fn scan_in_direct_radix_groups(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    (cp_len, has_empty, has_exact_cp): (u32, bool, bool),
+    packed_set: &PackedNeedleSet,
+    out: &mut [u64],
+) {
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+    let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let mut cand = scan.active_word(g);
+        if cand == 0 {
+            continue;
+        }
+        let glen = lens.unpack_group(g, &mut rlen_buf);
+        let mut bits = 0u64;
+        let mut check_packed = 0u64;
+        while cand != 0 {
+            let lane = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            let rlen = rlen_buf[lane];
+            if rlen == 0 {
+                if has_empty {
+                    bits |= 1u64 << lane;
+                }
+            } else if cp_len > 0 && rlen == cp_len {
+                if has_exact_cp {
+                    bits |= 1u64 << lane;
+                }
+            } else if packed_set.may_match_rlen(rlen) {
+                check_packed |= 1u64 << lane;
+            }
+        }
+        if check_packed != 0 {
+            if cp_len == 0 {
+                compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+            } else {
+                fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
+                compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+            }
+            while check_packed != 0 {
+                let lane = check_packed.trailing_zeros() as usize;
+                check_packed &= check_packed - 1;
+                let (ps, pe) = spans[lane];
+                if ps < pe
+                    && packed_set.contains(
+                        rlen_buf[lane],
+                        &ctx.radix_view.payload[ps as usize..pe as usize],
+                    )
+                {
+                    bits |= 1u64 << lane;
+                }
+            }
+        }
+        *out_word = bits;
+    }
+}
+
+fn filter_in_direct_radix<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    needles: &[&[u8]],
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let cp = scan.fp.const_prefix();
+    let cp_len = scan.fp.cp_len();
+    let (has_empty, has_exact_cp, stripped) =
+        strip_in_body_needles::<IGNORE_ASCII_CASE>(scan.fp, needles);
+    let body_needles: &[&[u8]] = if cp.is_empty() { needles } else { &stripped };
+    if !cp.is_empty() && body_needles.is_empty() {
+        if !has_empty && !has_exact_cp {
+            return Ok(());
+        }
+        return filter_framed_by_row_len(scan, out, |rlen| {
+            (has_empty && rlen == 0) || (has_exact_cp && rlen == cp_len)
+        });
+    }
+    let lens = scan.fp.row_lens()?;
+    let fallback = scan.fp.with_radix_ctx(|ctx| {
+        let Some(packed_set) =
+            build_packed_radix_needle_set::<IGNORE_ASCII_CASE>(ctx.meta, cp_len, body_needles)
+        else {
+            return true;
+        };
+        if !packed_set.is_empty() || has_empty || has_exact_cp {
+            scan_in_direct_radix_groups(
+                scan,
+                ctx,
+                lens,
+                (cp_len, has_empty, has_exact_cp),
+                &packed_set,
+                out,
+            );
+        }
+        if ctx.exceptions.is_some() {
+            let raw_set = NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles);
+            patch_page_exceptions(scan, ctx.exceptions, out, |raw| raw_set.contains(raw));
+        }
+        false
+    })?;
+    if fallback {
+        let set = NeedleSet::<IGNORE_ASCII_CASE>::new(needles);
+        if let Some(len_range) = LenRange::between(set.min_len(), set.max_len()) {
+            filter_framed_rows(scan, out, len_range, |row| set.contains(row))?;
+        }
+    }
+    Ok(())
 }
 
 // ================================================================================================
@@ -1166,30 +1383,40 @@ fn filter_starts_with_framed(
     let Some(len_range) = LenRange::at_least(prefix.len()) else {
         return Ok(());
     };
-    if scan.fp.layout.delta16_prefix_lens().is_none()
-        && matches!(scan.fp.layout.residuals, ResidualLayout::Symbol { .. })
-    {
+    if scan.fp.layout.delta16_prefix_lens().is_none() {
         let min_len = len_range.min;
-        return scan_direct_symbol_verdicts(
-            scan,
-            out,
-            TokenProbe::First,
-            |t, v| {
-                if ignore_ascii_case {
-                    let _ = t.build_prefix_ignore_ascii_case_verdicts(body_prefix, v);
+        match scan.fp.layout.residuals {
+            ResidualLayout::Symbol { .. } => {
+                return scan_direct_symbol_verdicts(
+                    scan,
+                    out,
+                    TokenProbe::First,
+                    |t, v| {
+                        if ignore_ascii_case {
+                            let _ = t.build_prefix_ignore_ascii_case_verdicts(body_prefix, v);
+                        } else {
+                            let _ = t.build_prefix_verdicts(body_prefix, v);
+                        }
+                    },
+                    |_, _, rlen, _| (rlen < min_len).then_some(false),
+                    |t, s, _, toks| {
+                        if ignore_ascii_case {
+                            symbol_early_exit_starts_with_ignore_ascii_case(t, s, toks, body_prefix)
+                        } else {
+                            symbol_early_exit_starts_with(t, s, toks, body_prefix)
+                        }
+                    },
+                );
+            }
+            ResidualLayout::Radix { .. } => {
+                return if ignore_ascii_case {
+                    filter_starts_with_direct_radix::<true>(scan, body_prefix, min_len, out)
                 } else {
-                    let _ = t.build_prefix_verdicts(body_prefix, v);
-                }
-            },
-            |_, _, rlen, _| (rlen < min_len).then_some(false),
-            |t, s, _, toks| {
-                if ignore_ascii_case {
-                    symbol_early_exit_starts_with_ignore_ascii_case(t, s, toks, body_prefix)
-                } else {
-                    symbol_early_exit_starts_with(t, s, toks, body_prefix)
-                }
-            },
-        );
+                    filter_starts_with_direct_radix::<false>(scan, body_prefix, min_len, out)
+                };
+            }
+            ResidualLayout::Empty | ResidualLayout::Raw { .. } | ResidualLayout::RowLz { .. } => {}
+        }
     }
     filter_framed_rows(scan, out, len_range, |row| {
         bytes_eq(&row[..prefix.len()], prefix, ignore_ascii_case)
@@ -1277,16 +1504,28 @@ fn filter_ends_with(
             let Some(len_range) = LenRange::at_least(suffix.len()) else {
                 return Ok(());
             };
-            if fp.layout.delta16_prefix_lens().is_none()
-                && matches!(fp.layout.residuals, ResidualLayout::Symbol { .. })
-            {
-                return filter_ends_with_direct_symbol(
-                    scan,
-                    suffix,
-                    ignore_ascii_case,
-                    len_range.min,
-                    out,
-                );
+            if fp.layout.delta16_prefix_lens().is_none() {
+                match fp.layout.residuals {
+                    ResidualLayout::Symbol { .. } => {
+                        return filter_ends_with_direct_symbol(
+                            scan,
+                            suffix,
+                            ignore_ascii_case,
+                            len_range.min,
+                            out,
+                        );
+                    }
+                    ResidualLayout::Radix { .. } => {
+                        return if ignore_ascii_case {
+                            filter_ends_with_direct_radix::<true>(scan, suffix, len_range.min, out)
+                        } else {
+                            filter_ends_with_direct_radix::<false>(scan, suffix, len_range.min, out)
+                        };
+                    }
+                    ResidualLayout::Empty
+                    | ResidualLayout::Raw { .. }
+                    | ResidualLayout::RowLz { .. } => {}
+                }
             }
             filter_framed_rows(scan, out, len_range, |row| {
                 bytes_eq(&row[row.len() - suffix.len()..], suffix, ignore_ascii_case)
@@ -1363,11 +1602,13 @@ fn filter_contains_framed(
                 return filter_contains_direct_symbol_nfa(scan, needle, ignore_ascii_case, out);
             }
             ResidualLayout::Radix { .. }
-                if !ignore_ascii_case
-                    && cp.is_empty()
-                    && scan.fp.layout.radix_multi_prefix().is_none() =>
+                if can_use_direct_radix_contains(scan.fp, cp, needle, ignore_ascii_case)? =>
             {
-                return filter_contains_direct_radix(scan, needle, out);
+                return if ignore_ascii_case {
+                    filter_contains_direct_radix::<true>(scan, needle, out)
+                } else {
+                    filter_contains_direct_radix::<false>(scan, needle, out)
+                };
             }
             ResidualLayout::Empty
             | ResidualLayout::Raw { .. }
@@ -2248,7 +2489,7 @@ fn scan_rmp_radix_groups(
     rmp: RadixMultiPrefixView<'_>,
     out: &mut [u64],
     mut classify_lane: impl FnMut(u32, usize) -> Verdict,
-    mut check_tail: impl FnMut(RadixGroupCtx<'_>, usize, usize, usize, (u32, u32), &mut Vec<u8>) -> bool,
+    mut check_tail: impl FnMut(RadixGroupCtx<'_>, usize, usize, usize, (u32, u32)) -> bool,
 ) -> Result<(), FrseError> {
     let lens = scan.fp.row_lens()?;
     scan.fp.with_radix_ctx(|ctx| {
@@ -2256,7 +2497,6 @@ fn scan_rmp_radix_groups(
         let mut id_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        let mut tail_buf = Vec::new();
         for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
             let mut active = scan.active_word(g);
             if active == 0 {
@@ -2288,7 +2528,6 @@ fn scan_rmp_radix_groups(
                         id_buf[lane] as usize,
                         res_lens[lane] as usize,
                         spans[lane],
-                        &mut tail_buf,
                     ) {
                         bits |= 1u64 << lane;
                     }
@@ -2336,15 +2575,13 @@ fn filter_eq_radix_multi_prefix(
                 Verdict::Undecided
             }
         },
-        |ctx, row, id, _, span, tail_buf| {
+        |ctx, row, id, _, span| {
             let tail_expected = &needle[rmp.prefix_len(id)..];
-            tail_buf.resize(tail_expected.len(), 0);
-            decode_radix_row_prefix(ctx, row, span, &mut tail_buf[..tail_expected.len()]);
-            bytes_eq(
-                &tail_buf[..tail_expected.len()],
-                tail_expected,
-                ignore_ascii_case,
-            )
+            if ignore_ascii_case {
+                radix_row_starts_with_case::<true>(ctx, row, span, tail_expected)
+            } else {
+                radix_row_starts_with_case::<false>(ctx, row, span, tail_expected)
+            }
         },
     )
 }
@@ -2390,14 +2627,12 @@ fn filter_starts_with_radix_multi_prefix(
                 verdicts[id]
             }
         },
-        |ctx, row, id, _, span, tail_buf| {
+        |ctx, row, id, _, span| {
             let tail_prefix = &prefix[rmp.prefix_len(id)..];
-            if !ignore_ascii_case {
-                radix_row_starts_with(ctx, row, span, tail_prefix)
+            if ignore_ascii_case {
+                radix_row_starts_with_case::<true>(ctx, row, span, tail_prefix)
             } else {
-                tail_buf.resize(tail_prefix.len(), 0);
-                decode_radix_row_prefix(ctx, row, span, &mut tail_buf[..tail_prefix.len()]);
-                tail_buf[..tail_prefix.len()].eq_ignore_ascii_case(tail_prefix)
+                radix_row_starts_with_case::<false>(ctx, row, span, tail_prefix)
             }
         },
     )
@@ -2458,17 +2693,15 @@ fn filter_between_radix_multi_prefix(
                 v => v,
             }
         },
-        |ctx, row, id, tail_len, span, tail_buf| {
-            tail_buf.resize(tail_len, 0);
-            decode_radix_row_prefix(ctx, row, span, &mut tail_buf[..tail_len]);
+        |ctx, row, id, tail_len, span| {
             let (blo, bhi) = body_bounds[id];
-            matches_bounds(&tail_buf[..tail_len], blo, bhi)
+            radix_row_matches_bounds(ctx, row, tail_len, span, blo, bhi)
         },
     )
 }
 
 // ================================================================================================
-// Compressed-domain `Direct + Radix` `eq` and `contains`
+// Compressed-domain `Direct + Radix` filters (`eq`, `between`, `starts_with`, `ends_with`, `contains`)
 // ================================================================================================
 
 #[inline]
@@ -2490,6 +2723,100 @@ fn patch_page_exceptions(
     }
 }
 
+#[inline]
+fn build_radix_first_probe(
+    meta: &ParsedRadixMeta,
+    eval: impl Fn(&[u8], bool, bool) -> Verdict,
+) -> RadixFirstProbe {
+    match meta {
+        ParsedRadixMeta::Nibble16 { alphabet } => RadixFirstProbe::for_nibble16(alphabet, eval),
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            RadixFirstProbe::for_skeleton(alphabet, skeleton, eval)
+        }
+        ParsedRadixMeta::Radix64 { alphabet } => RadixFirstProbe::for_radix64(alphabet, eval),
+    }
+}
+
+#[inline]
+fn build_radix_last_probe(
+    meta: &ParsedRadixMeta,
+    eval: impl Fn(&[u8], bool) -> Verdict,
+) -> RadixLastProbe {
+    match meta {
+        ParsedRadixMeta::Nibble16 { alphabet } => RadixLastProbe::for_nibble16(alphabet, eval),
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            RadixLastProbe::for_skeleton(alphabet, skeleton, eval)
+        }
+        ParsedRadixMeta::Radix64 { alphabet } => RadixLastProbe::for_radix64(alphabet, eval),
+    }
+}
+
+#[inline]
+fn radix_clean_matches_bounds(
+    meta: &ParsedRadixMeta,
+    packed: &[u8],
+    res_len: usize,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let lo_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => {
+            radix_clean_row_cmp_lcp(meta, packed, res_len, lo).0 != Ordering::Less
+        }
+        Bound::Excluded(lo) => {
+            radix_clean_row_cmp_lcp(meta, packed, res_len, lo).0 == Ordering::Greater
+        }
+    };
+    lo_ok
+        && match upper {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => {
+                radix_clean_row_cmp_lcp(meta, packed, res_len, hi).0 != Ordering::Greater
+            }
+            Bound::Excluded(hi) => {
+                radix_clean_row_cmp_lcp(meta, packed, res_len, hi).0 == Ordering::Less
+            }
+        }
+}
+
+#[inline]
+fn radix_row_matches_bounds(
+    ctx: RadixGroupCtx<'_>,
+    row_id: usize,
+    res_len: usize,
+    span: (u32, u32),
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let lo_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => {
+            radix_row_cmp_lcp(ctx, row_id, res_len, span, lo).0 != Ordering::Less
+        }
+        Bound::Excluded(lo) => {
+            radix_row_cmp_lcp(ctx, row_id, res_len, span, lo).0 == Ordering::Greater
+        }
+    };
+    lo_ok
+        && match upper {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => {
+                radix_row_cmp_lcp(ctx, row_id, res_len, span, hi).0 != Ordering::Greater
+            }
+            Bound::Excluded(hi) => {
+                radix_row_cmp_lcp(ctx, row_id, res_len, span, hi).0 == Ordering::Less
+            }
+        }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TryPackCi {
+    Packed,
+    Impossible,
+    AmbiguousCase,
+}
+
 fn try_pack_radix_eq_needle(meta: &ParsedRadixMeta, needle: &[u8], packed: &mut Vec<u8>) -> bool {
     packed.clear();
     match meta {
@@ -2504,10 +2831,190 @@ fn try_pack_radix_eq_needle(meta: &ParsedRadixMeta, needle: &[u8], packed: &mut 
     }
 }
 
+fn alphabet_covers_ci<const N: usize>(
+    alphabet: &crate::codecs::radix::Alphabet<N>,
+    needle: &[u8],
+) -> bool {
+    let inv = alphabet.inverse();
+    needle.iter().all(|&b| {
+        inv[usize::from(b)] != crate::codecs::radix::NO_DIGIT
+            || (b.is_ascii_alphabetic()
+                && inv[usize::from(b ^ 0x20)] != crate::codecs::radix::NO_DIGIT)
+    })
+}
+
+fn try_pack_radix_eq_needle_ci(
+    meta: &ParsedRadixMeta,
+    needle: &[u8],
+    packed: &mut Vec<u8>,
+) -> TryPackCi {
+    packed.clear();
+    let mut folded = Vec::new();
+    match meta {
+        ParsedRadixMeta::Nibble16 { alphabet } => {
+            if alphabet.try_fold_ascii_ci(needle, &mut folded) {
+                alphabet.encode(&folded, packed);
+                TryPackCi::Packed
+            } else if !alphabet_covers_ci(alphabet, needle) {
+                TryPackCi::Impossible
+            } else {
+                TryPackCi::AmbiguousCase
+            }
+        }
+        ParsedRadixMeta::Radix64 { alphabet } => {
+            if alphabet.try_fold_ascii_ci(needle, &mut folded) {
+                alphabet.encode(&folded, packed);
+                TryPackCi::Packed
+            } else if !alphabet_covers_ci(alphabet, needle) {
+                TryPackCi::Impossible
+            } else {
+                TryPackCi::AmbiguousCase
+            }
+        }
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            let total_len = usize::from(skeleton.total_len());
+            if needle.len() != total_len {
+                return TryPackCi::Impossible;
+            }
+            let tmpl = skeleton.template_bytes();
+            let mut vars = [0u8; 64];
+            let mut vcount = 0usize;
+            for (pos, &nb) in needle.iter().enumerate() {
+                if skeleton.is_constant_pos(pos) {
+                    if !tmpl[pos].eq_ignore_ascii_case(&nb) {
+                        return TryPackCi::Impossible;
+                    }
+                } else {
+                    vars[vcount] = nb;
+                    vcount += 1;
+                }
+            }
+            if alphabet.try_fold_ascii_ci(&vars[..vcount], &mut folded) {
+                alphabet.encode(&folded, packed);
+                TryPackCi::Packed
+            } else if !alphabet_covers_ci(alphabet, &vars[..vcount]) {
+                TryPackCi::Impossible
+            } else {
+                TryPackCi::AmbiguousCase
+            }
+        }
+    }
+}
+
+fn scan_eq_direct_radix_packed(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    (cp_len, target_rlen): (u32, u32),
+    packed: &[u8],
+    out: &mut [u64],
+) {
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+    let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let mut cand = scan.active_word(g);
+        if cand == 0 {
+            continue;
+        }
+        let glen = lens.unpack_group(g, &mut rlen_buf);
+        let mut matching_len = 0u64;
+        while cand != 0 {
+            let lane = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            if rlen_buf[lane] == target_rlen {
+                matching_len |= 1u64 << lane;
+            }
+        }
+        if matching_len == 0 {
+            continue;
+        }
+        if cp_len == 0 {
+            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+        } else {
+            fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
+            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+        }
+        let mut bits = 0u64;
+        while matching_len != 0 {
+            let lane = matching_len.trailing_zeros() as usize;
+            matching_len &= matching_len - 1;
+            let (ps, pe) = spans[lane];
+            if ps < pe && ctx.radix_view.payload[ps as usize..pe as usize] == *packed {
+                bits |= 1u64 << lane;
+            }
+        }
+        *out_word = bits;
+    }
+}
+
+fn scan_eq_direct_radix_ambiguous_ci(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    (cp_len, target_rlen): (u32, u32),
+    body_needle: &[u8],
+    out: &mut [u64],
+) {
+    let probe = build_radix_first_probe(ctx.meta, |p, _, _| eval_prefix_eq_ci(p, body_needle));
+    if probe.is_all_reject() {
+        return;
+    }
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+    let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+    let res_len = body_needle.len();
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let mut cand = scan.active_word(g);
+        if cand == 0 {
+            continue;
+        }
+        let glen = lens.unpack_group(g, &mut rlen_buf);
+        let mut matching_len = 0u64;
+        while cand != 0 {
+            let lane = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            if rlen_buf[lane] == target_rlen {
+                matching_len |= 1u64 << lane;
+            }
+        }
+        if matching_len == 0 {
+            continue;
+        }
+        if cp_len == 0 {
+            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+        } else {
+            fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
+            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+        }
+        let mut bits = 0u64;
+        while matching_len != 0 {
+            let lane = matching_len.trailing_zeros() as usize;
+            matching_len &= matching_len - 1;
+            let (ps, pe) = spans[lane];
+            if ps >= pe {
+                continue;
+            }
+            let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
+            match probe.probe(packed, res_len) {
+                Verdict::Reject => {}
+                Verdict::Accept => bits |= 1u64 << lane,
+                Verdict::Undecided => {
+                    if radix_clean_row_starts_with_case::<true>(ctx.meta, packed, body_needle) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            }
+        }
+        *out_word = bits;
+    }
+}
+
 fn filter_eq_direct_radix(
     scan: FramedScan<'_>,
     target_rlen: u32,
     body_needle: &[u8],
+    ignore_ascii_case: bool,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
     let lens = scan.fp.row_lens()?;
@@ -2516,80 +3023,403 @@ fn filter_eq_direct_radix(
         with_query_scratch(
             |s| &s.packed_needle,
             |packed| {
-                if !try_pack_radix_eq_needle(ctx.meta, body_needle, packed) {
-                    return;
-                }
-                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-                let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
-                    let mut cand = scan.active_word(g);
-                    if cand == 0 {
-                        continue;
-                    }
-                    let glen = lens.unpack_group(g, &mut rlen_buf);
-                    let mut matching_len = 0u64;
-                    while cand != 0 {
-                        let lane = cand.trailing_zeros() as usize;
-                        cand &= cand - 1;
-                        if rlen_buf[lane] == target_rlen {
-                            matching_len |= 1u64 << lane;
-                        }
-                    }
-                    if matching_len == 0 {
-                        continue;
-                    }
-                    if cp_len == 0 {
-                        compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
-                    } else {
-                        fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
-                        compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
-                    }
-                    let mut bits = 0u64;
-                    while matching_len != 0 {
-                        let lane = matching_len.trailing_zeros() as usize;
-                        matching_len &= matching_len - 1;
-                        let (ps, pe) = spans[lane];
-                        if ps < pe && ctx.radix_view.payload[ps as usize..pe as usize] == packed[..]
-                        {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                    *out_word = bits;
+                let state = if ignore_ascii_case {
+                    try_pack_radix_eq_needle_ci(ctx.meta, body_needle, packed)
+                } else if try_pack_radix_eq_needle(ctx.meta, body_needle, packed) {
+                    TryPackCi::Packed
+                } else {
+                    TryPackCi::Impossible
+                };
+                match state {
+                    TryPackCi::Packed => scan_eq_direct_radix_packed(
+                        scan,
+                        ctx,
+                        lens,
+                        (cp_len, target_rlen),
+                        packed,
+                        out,
+                    ),
+                    TryPackCi::AmbiguousCase => scan_eq_direct_radix_ambiguous_ci(
+                        scan,
+                        ctx,
+                        lens,
+                        (cp_len, target_rlen),
+                        body_needle,
+                        out,
+                    ),
+                    TryPackCi::Impossible => {}
                 }
             },
         );
-        patch_page_exceptions(scan, ctx.exceptions, out, |raw| raw == body_needle);
+        patch_page_exceptions(scan, ctx.exceptions, out, |raw| {
+            bytes_eq(raw, body_needle, ignore_ascii_case)
+        });
     })
 }
 
-/// Shared outer group + active-lane loop for compressed-domain `Direct + Radix` SIMD `contains`
-/// kernels (`Nibble16`, `SkeletonNibble16`, `Radix64`).
+#[inline(always)]
+fn eval_first_probe_lanes(
+    ctx: RadixGroupCtx<'_>,
+    probe: &RadixFirstProbe,
+    spans: &[(u32, u32); PACKED_GROUP_SIZE],
+    lens_ref: &[u32; PACKED_GROUP_SIZE],
+    mut check: u64,
+    mut verify_undecided: impl FnMut(&[u8], usize) -> bool,
+) -> u64 {
+    let mut bits = 0u64;
+    while check != 0 {
+        let lane = check.trailing_zeros() as usize;
+        check &= check - 1;
+        let (ps, pe) = spans[lane];
+        if ps >= pe {
+            continue;
+        }
+        let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
+        let res_len = lens_ref[lane] as usize;
+        match probe.probe(packed, res_len) {
+            Verdict::Reject => {}
+            Verdict::Accept => bits |= 1u64 << lane,
+            Verdict::Undecided => {
+                if verify_undecided(packed, res_len) {
+                    bits |= 1u64 << lane;
+                }
+            }
+        }
+    }
+    bits
+}
+
+#[inline(always)]
+fn unpack_radix_cp_spans<'a>(
+    ctx: RadixGroupCtx<'_>,
+    g: usize,
+    glen: usize,
+    rlen_buf: &'a [u32; PACKED_GROUP_SIZE],
+    res_lens: &'a mut [u32; PACKED_GROUP_SIZE],
+    spans: &mut [(u32, u32); PACKED_GROUP_SIZE],
+) -> &'a [u32; PACKED_GROUP_SIZE] {
+    let cp_len = ctx.cp_len();
+    if cp_len == 0 {
+        compute_radix_group_spans(ctx, g, rlen_buf, spans);
+        rlen_buf
+    } else {
+        fill_cp_res_lens(cp_len, &rlen_buf[..glen], res_lens);
+        compute_radix_group_spans(ctx, g, res_lens, spans);
+        res_lens
+    }
+}
+
+fn filter_between_direct_radix(
+    scan: FramedScan<'_>,
+    (body_lower, body_upper): (Bound<&[u8]>, Bound<&[u8]>),
+    (empty_matches, exact_cp_matches): (bool, bool),
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let lens = scan.fp.row_lens()?;
+    let cp_len = scan.fp.cp_len();
+    scan.fp.with_radix_ctx(|ctx| {
+        let probe = build_radix_first_probe(ctx.meta, |p, ex, sl| {
+            eval_prefix_between(p, ex, sl, body_lower, body_upper)
+        });
+        let (all_reject, all_accept) = (probe.is_all_reject(), probe.is_all_accept());
+        if !(all_reject && !empty_matches && !exact_cp_matches) {
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                let mut cand = scan.active_word(g);
+                if cand == 0 {
+                    continue;
+                }
+                let glen = lens.unpack_group(g, &mut rlen_buf);
+                let exc_mask = if all_accept {
+                    ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g))
+                } else {
+                    0u64
+                };
+                let (mut bits, mut check) = (0u64, 0u64);
+                while cand != 0 {
+                    let lane = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    let rlen = rlen_buf[lane];
+                    if rlen == 0 {
+                        bits |= u64::from(empty_matches) << lane;
+                    } else if cp_len > 0 && rlen == cp_len {
+                        bits |= u64::from(exact_cp_matches) << lane;
+                    } else if all_accept {
+                        bits |= u64::from(((exc_mask >> lane) & 1) == 0) << lane;
+                    } else if !all_reject {
+                        check |= 1u64 << lane;
+                    }
+                }
+                if check != 0 {
+                    let lens_ref =
+                        unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+                    bits |= eval_first_probe_lanes(
+                        ctx,
+                        &probe,
+                        &spans,
+                        lens_ref,
+                        check,
+                        |packed, rlen| {
+                            radix_clean_matches_bounds(
+                                ctx.meta, packed, rlen, body_lower, body_upper,
+                            )
+                        },
+                    );
+                }
+                *out_word = bits;
+            }
+        }
+        patch_page_exceptions(scan, ctx.exceptions, out, |raw| {
+            matches_bounds(raw, body_lower, body_upper)
+        });
+    })
+}
+
+fn filter_starts_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    body_prefix: &[u8],
+    min_rlen: u32,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let lens = scan.fp.row_lens()?;
+    scan.fp.with_radix_ctx(|ctx| {
+        let probe = build_radix_first_probe(ctx.meta, |p, ex, _| {
+            eval_prefix_starts_with::<IGNORE_ASCII_CASE>(p, ex, body_prefix)
+        });
+        if !probe.is_all_reject() {
+            let all_accept = probe.is_all_accept();
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                let mut cand = scan.active_word(g);
+                if cand == 0 {
+                    continue;
+                }
+                let glen = lens.unpack_group(g, &mut rlen_buf);
+                let mut check = 0u64;
+                while cand != 0 {
+                    let lane = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    if rlen_buf[lane] >= min_rlen {
+                        check |= 1u64 << lane;
+                    }
+                }
+                if check == 0 {
+                    continue;
+                }
+                if all_accept {
+                    let exc_mask = ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
+                    *out_word = check & !exc_mask;
+                    continue;
+                }
+                let lens_ref =
+                    unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+                *out_word =
+                    eval_first_probe_lanes(ctx, &probe, &spans, lens_ref, check, |packed, _| {
+                        radix_clean_row_starts_with_case::<IGNORE_ASCII_CASE>(
+                            ctx.meta,
+                            packed,
+                            body_prefix,
+                        )
+                    });
+            }
+        }
+        patch_page_exceptions(scan, ctx.exceptions, out, |raw| {
+            raw.len() >= body_prefix.len()
+                && bytes_eq(&raw[..body_prefix.len()], body_prefix, IGNORE_ASCII_CASE)
+        });
+    })
+}
+
+#[inline(always)]
+fn eval_ends_with_radix_lanes<const IGNORE_ASCII_CASE: bool>(
+    ctx: RadixGroupCtx<'_>,
+    probe: &RadixLastProbe,
+    rbuf: &RadixGroupBuf,
+    base: usize,
+    mut check: u64,
+    suffix: &[u8],
+) -> u64 {
+    let mut bits = 0u64;
+    while check != 0 {
+        let lane = check.trailing_zeros() as usize;
+        check &= check - 1;
+        let res_len = rbuf.res_lens[lane] as usize;
+        let (ps, pe) = rbuf.spans[lane];
+        if res_len >= suffix.len() {
+            if ps >= pe {
+                continue;
+            }
+            let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
+            match probe.probe(packed, res_len) {
+                Verdict::Reject => {}
+                Verdict::Accept => bits |= 1u64 << lane,
+                Verdict::Undecided => {
+                    if radix_clean_row_ends_with_case::<IGNORE_ASCII_CASE>(
+                        ctx.meta, packed, res_len, suffix,
+                    ) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            }
+        } else {
+            let pref = ctx.row_prefix(rbuf.ids[lane] as usize);
+            let pref_need = suffix.len() - res_len;
+            if bytes_eq(
+                &pref[pref.len() - pref_need..],
+                &suffix[..pref_need],
+                IGNORE_ASCII_CASE,
+            ) && (res_len == 0
+                || radix_row_starts_with_case::<IGNORE_ASCII_CASE>(
+                    ctx,
+                    base + lane,
+                    (ps, pe),
+                    &suffix[pref_need..],
+                ))
+            {
+                bits |= 1u64 << lane;
+            }
+        }
+    }
+    bits
+}
+
+fn filter_ends_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    suffix: &[u8],
+    min_rlen: u32,
+    out: &mut [u64],
+) -> Result<(), FrseError> {
+    let lens = scan.fp.row_lens()?;
+    let cp_len = scan.fp.cp_len();
+    scan.fp.with_radix_ctx(|ctx| {
+        let probe = build_radix_last_probe(ctx.meta, |tail, full| {
+            eval_suffix_ends_with::<IGNORE_ASCII_CASE>(tail, full, suffix)
+        });
+        let has_prefix = cp_len > 0 || ctx.rmp.is_some();
+        if !probe.is_all_reject() || has_prefix {
+            let mut rbuf = RadixGroupBuf::new();
+            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                let mut cand = scan.active_word(g);
+                if cand == 0 {
+                    continue;
+                }
+                let glen = rbuf.lens.unpack(g, lens, None);
+                let mut check = 0u64;
+                while cand != 0 {
+                    let lane = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    if rbuf.lens.rlens[lane] >= min_rlen {
+                        check |= 1u64 << lane;
+                    }
+                }
+                if check == 0 {
+                    continue;
+                }
+                if let Some(rmp) = ctx.rmp {
+                    let _ = rmp.unpack_ids_group(g, &mut rbuf.ids);
+                    fill_rmp_res_lens(rmp, &rbuf.lens.rlens[..glen], &rbuf.ids, &mut rbuf.res_lens);
+                } else if cp_len == 0 {
+                    rbuf.res_lens[..glen].copy_from_slice(&rbuf.lens.rlens[..glen]);
+                } else {
+                    fill_cp_res_lens(cp_len, &rbuf.lens.rlens[..glen], &mut rbuf.res_lens);
+                }
+                compute_radix_group_spans(ctx, g, &rbuf.res_lens, &mut rbuf.spans);
+                *out_word = eval_ends_with_radix_lanes::<IGNORE_ASCII_CASE>(
+                    ctx,
+                    &probe,
+                    &rbuf,
+                    g * PACKED_GROUP_SIZE,
+                    check,
+                    suffix,
+                );
+            }
+        }
+        patch_page_exceptions(scan, ctx.exceptions, out, |raw| {
+            raw.len() >= suffix.len()
+                && bytes_eq(&raw[raw.len() - suffix.len()..], suffix, IGNORE_ASCII_CASE)
+        });
+    })
+}
+
+/// True iff some non-empty suffix of `cp` equals a strict prefix of `needle`, so `needle` could
+/// span across the `cp | body` boundary.
+#[inline]
+fn has_prefix_needle_overlap(cp: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bool {
+    let max_k = cp.len().min(needle.len().saturating_sub(1));
+    (1..=max_k).any(|k| bytes_eq(&cp[cp.len() - k..], &needle[..k], ignore_ascii_case))
+}
+
+/// True iff `needle` can neither occur inside nor straddle any page prefix (`const_prefix` or
+/// `RadixMultiPrefix`), so `contains(prefix + body, needle) == contains(body, needle)`.
+fn can_use_direct_radix_contains(
+    fp: FramedPage<'_>,
+    cp: &[u8],
+    needle: &[u8],
+    ignore_ascii_case: bool,
+) -> Result<bool, FrseError> {
+    if !cp.is_empty() && has_prefix_needle_overlap(cp, needle, ignore_ascii_case) {
+        return Ok(false);
+    }
+    if let Some(rmp) = fp.radix_multi_prefix()? {
+        for id in 0..rmp.prefix_count() {
+            let p = rmp.prefix(id);
+            if bytes_contains(p, needle, ignore_ascii_case)
+                || has_prefix_needle_overlap(p, needle, ignore_ascii_case)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Shared outer group + active-lane loop for compressed-domain `Direct + Radix` `contains`
+/// kernels (`Nibble16`, `SkeletonNibble16`, `Radix64`), supporting optional non-overlapping
+/// `const_prefix` or `RadixMultiPrefix`.
 #[inline(always)]
 fn scan_direct_radix_clean_rows(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
-    min_len: u32,
+    min_res_len: u32,
     out: &mut [u64],
     mut check_clean_row: impl FnMut(usize, (usize, usize)) -> bool,
 ) {
+    let cp_len = ctx.cp_len();
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut id_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
     for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
         let mut active = scan.active_word(g);
         if active == 0 {
             continue;
         }
-        let _ = lens.unpack_group(g, &mut rlen_buf);
-        compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+        let glen = lens.unpack_group(g, &mut rlen_buf);
+        let lens_ref = if let Some(rmp) = ctx.rmp {
+            let _ = rmp.unpack_ids_group(g, &mut id_buf);
+            fill_rmp_res_lens(rmp, &rlen_buf[..glen], &id_buf, &mut res_lens);
+            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+            &res_lens
+        } else if cp_len == 0 {
+            compute_radix_group_spans(ctx, g, &rlen_buf, &mut spans);
+            &rlen_buf
+        } else {
+            fill_cp_res_lens(cp_len, &rlen_buf[..glen], &mut res_lens);
+            compute_radix_group_spans(ctx, g, &res_lens, &mut spans);
+            &res_lens
+        };
         let mut bits = 0u64;
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
             active &= active - 1;
-            let rlen = rlen_buf[lane];
+            let rlen = lens_ref[lane];
             let (ps, pe) = spans[lane];
-            if rlen >= min_len
+            if rlen >= min_res_len
                 && ps < pe
                 && check_clean_row(rlen as usize, (ps as usize, pe as usize))
             {
@@ -2600,7 +3430,220 @@ fn scan_direct_radix_clean_rows(
     }
 }
 
-fn filter_contains_direct_radix(
+fn filter_contains_direct_nibble16<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    min_len: u32,
+    needle: &[u8],
+    out: &mut [u64],
+) {
+    let ParsedRadixMeta::Nibble16 { alphabet } = ctx.meta else {
+        unreachable!("filter_contains_direct_nibble16 requires Nibble16");
+    };
+    let mut folded = Vec::new();
+    let exact_needle: Option<&[u8]> = if !IGNORE_ASCII_CASE {
+        alphabet.covers(needle).then_some(needle)
+    } else if alphabet.try_fold_ascii_ci(needle, &mut folded) {
+        Some(&folded)
+    } else {
+        None
+    };
+    if let Some(target) = exact_needle {
+        dispatch!(Level::new(), simd => {
+            let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet, true);
+            scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
+                nibble16_compressed_contains_simd(
+                    simd,
+                    &ctx.radix_view.payload[ps..pe],
+                    rlen,
+                    target,
+                    alphabet,
+                    &needle_simd,
+                )
+            });
+        });
+    } else if IGNORE_ASCII_CASE && alphabet_covers_ci(alphabet, needle) {
+        let finder = PreparedSubstring::<true>::new(needle);
+        dispatch!(Level::new(), simd => {
+            let regs = NibbleSimdRegisters::load(simd, alphabet);
+            let scanner = finder.scanner(simd);
+            let mut row_buf = Vec::new();
+            scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, _pe)| {
+                if row_buf.len() < rlen + 32 {
+                    row_buf.resize(rlen + 32, 0);
+                }
+                decode_nibble16_simd(
+                    simd,
+                    &ctx.radix_view.payload[ps..],
+                    rlen,
+                    regs,
+                    &mut row_buf,
+                );
+                scanner.contains(&row_buf[..rlen])
+            });
+        });
+    }
+}
+
+fn filter_contains_direct_radix64<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    min_len: u32,
+    needle: &[u8],
+    out: &mut [u64],
+) {
+    let ParsedRadixMeta::Radix64 { alphabet } = ctx.meta else {
+        unreachable!("filter_contains_direct_radix64 requires Radix64");
+    };
+    let mut folded = Vec::new();
+    let folded_exact: Option<&[u8]> = if !IGNORE_ASCII_CASE {
+        alphabet.covers(needle).then_some(needle)
+    } else if alphabet.try_fold_ascii_ci(needle, &mut folded) {
+        Some(&folded)
+    } else {
+        None
+    };
+    if let Some(target) = folded_exact {
+        let finder = PreparedSubstring::<false>::new(target);
+        scan_radix64_simd_contains(scan, ctx, lens, min_len, (alphabet, finder), out);
+    } else if IGNORE_ASCII_CASE && alphabet_covers_ci(alphabet, needle) {
+        let finder = PreparedSubstring::<true>::new(needle);
+        scan_radix64_simd_contains(scan, ctx, lens, min_len, (alphabet, finder), out);
+    }
+}
+
+fn scan_radix64_simd_contains<const CI: bool>(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    min_len: u32,
+    (alphabet, finder): (&crate::codecs::radix::Alphabet64, PreparedSubstring<'_, CI>),
+    out: &mut [u64],
+) {
+    dispatch!(Level::new(), simd => {
+        let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
+        let scanner = finder.scanner(simd);
+        let mut row_buf = Vec::new();
+        scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
+            if row_buf.len() < rlen + 64 {
+                row_buf.resize(rlen + 64, 0);
+            }
+            if ps + 64 <= ctx.radix_view.payload.len() {
+                decode_radix64_simd(
+                    ctx.radix_view.payload,
+                    ps..pe,
+                    rlen,
+                    r64_regs,
+                    alphabet,
+                    &mut row_buf,
+                );
+            } else {
+                decode_radix64_scalar(
+                    &ctx.radix_view.payload[ps..pe],
+                    rlen,
+                    alphabet,
+                    &mut row_buf[..rlen],
+                );
+            }
+            scanner.contains(&row_buf[..rlen])
+        });
+    });
+}
+
+fn fill_all_clean_radix_rows(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    out: &mut [u64],
+) {
+    let cp_len = ctx.cp_len() as usize;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut id_buf = [0u32; PACKED_GROUP_SIZE];
+    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        let mut active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let _ = lens.unpack_group(g, &mut rlen_buf);
+        if let Some(rmp) = ctx.rmp {
+            let _ = rmp.unpack_ids_group(g, &mut id_buf);
+        }
+        active &= !ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
+        let mut bits = 0u64;
+        while active != 0 {
+            let lane = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let plen = ctx
+                .rmp
+                .map_or(cp_len, |rmp| rmp.prefix_len(id_buf[lane] as usize));
+            if (rlen_buf[lane] as usize) > plen {
+                bits |= 1u64 << lane;
+            }
+        }
+        *out_word = bits;
+    }
+}
+
+fn filter_contains_direct_skeleton<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    lens: IndexedPackedU32<'_>,
+    needle: &[u8],
+    out: &mut [u64],
+) {
+    let ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } = ctx.meta else {
+        unreachable!("filter_contains_direct_skeleton requires SkeletonNibble16");
+    };
+    let plan = SkeletonContainsPlan::build::<IGNORE_ASCII_CASE>(skeleton, alphabet, needle);
+    match plan {
+        SkeletonContainsPlan::NoneClean => return,
+        SkeletonContainsPlan::AllClean => {
+            fill_all_clean_radix_rows(scan, ctx, lens, out);
+            return;
+        }
+        SkeletonContainsPlan::ExactNibbles { .. } | SkeletonContainsPlan::MaskNibbles { .. } => {}
+    }
+    let has_delim = needle
+        .iter()
+        .any(|&b| skeleton.has_constant_byte_case::<IGNORE_ASCII_CASE>(b));
+    let mut folded = Vec::new();
+    let simd_needle: Option<&[u8]> = if !has_delim && plan.alignment_count() > 4 {
+        if !IGNORE_ASCII_CASE {
+            alphabet.covers(needle).then_some(needle)
+        } else if alphabet.try_fold_ascii_ci(needle, &mut folded) {
+            Some(&folded)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(target) = simd_needle {
+        let var_len = usize::from(skeleton.variable_len());
+        dispatch!(Level::new(), simd => {
+            let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet, true);
+            scan_direct_radix_clean_rows(scan, ctx, lens, 0, out, |_, (ps, pe)| {
+                let packed = &ctx.radix_view.payload[ps..pe];
+                nibble16_compressed_contains_simd(
+                    simd,
+                    packed,
+                    var_len,
+                    target,
+                    alphabet,
+                    &needle_simd,
+                ) && plan.matches_packed(packed)
+            });
+        });
+    } else {
+        scan_direct_radix_clean_rows(scan, ctx, lens, 0, out, |_, (ps, pe)| {
+            plan.matches_packed(&ctx.radix_view.payload[ps..pe])
+        });
+    }
+}
+
+fn filter_contains_direct_radix<const IGNORE_ASCII_CASE: bool>(
     scan: FramedScan<'_>,
     needle: &[u8],
     out: &mut [u64],
@@ -2609,118 +3652,26 @@ fn filter_contains_direct_radix(
         return Ok(());
     };
     let lens = scan.fp.row_lens()?;
-    let finder = PreparedSubstring::<false>::new(needle);
+    let exc_finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(needle);
 
     scan.fp.with_radix_ctx(|ctx| {
         match ctx.meta {
-            ParsedRadixMeta::Nibble16 { alphabet } if alphabet.covers(needle) => {
-                dispatch!(Level::new(), simd => {
-                    let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, true);
-                    scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
-                        nibble16_compressed_contains_simd(
-                            simd,
-                            &ctx.radix_view.payload[ps..pe],
-                            rlen,
-                            needle,
-                            alphabet,
-                            &needle_simd,
-                        )
-                    });
-                });
+            ParsedRadixMeta::Nibble16 { .. } => {
+                filter_contains_direct_nibble16::<IGNORE_ASCII_CASE>(
+                    scan, ctx, lens, min_len, needle, out,
+                );
             }
             ParsedRadixMeta::SkeletonNibble16 { .. } => {
-                filter_contains_direct_skeleton(scan, ctx, lens, needle, &finder, out);
+                filter_contains_direct_skeleton::<IGNORE_ASCII_CASE>(scan, ctx, lens, needle, out);
             }
-            ParsedRadixMeta::Radix64 { alphabet } if alphabet.covers(needle) => {
-                dispatch!(Level::new(), simd => {
-                    let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
-                    let mut row_buf = Vec::new();
-                    scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
-                        if row_buf.len() < rlen + 64 {
-                            row_buf.resize(rlen + 64, 0);
-                        }
-                        if ps + 64 <= ctx.radix_view.payload.len() {
-                            decode_radix64_simd(
-                                ctx.radix_view.payload,
-                                ps..pe,
-                                rlen,
-                                r64_regs,
-                                alphabet,
-                                &mut row_buf,
-                            );
-                        } else {
-                            decode_radix64_scalar(
-                                &ctx.radix_view.payload[ps..pe],
-                                rlen,
-                                alphabet,
-                                &mut row_buf[..rlen],
-                            );
-                        }
-                        finder.contains(&row_buf[..rlen])
-                    });
-                });
+            ParsedRadixMeta::Radix64 { .. } => {
+                filter_contains_direct_radix64::<IGNORE_ASCII_CASE>(
+                    scan, ctx, lens, min_len, needle, out,
+                );
             }
-            ParsedRadixMeta::Nibble16 { .. } | ParsedRadixMeta::Radix64 { .. } => {}
         }
-        patch_page_exceptions(scan, ctx.exceptions, out, |raw| finder.contains(raw));
+        patch_page_exceptions(scan, ctx.exceptions, out, |raw| exc_finder.contains(raw));
     })
-}
-
-fn filter_contains_direct_skeleton(
-    scan: FramedScan<'_>,
-    ctx: RadixGroupCtx<'_>,
-    lens: IndexedPackedU32<'_>,
-    needle: &[u8],
-    finder: &PreparedSubstring<'_, false>,
-    out: &mut [u64],
-) {
-    let ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } = ctx.meta else {
-        unreachable!("filter_contains_direct_skeleton requires SkeletonNibble16");
-    };
-    let total_len = usize::from(skeleton.total_len());
-    let has_delim = needle.iter().any(|&b| skeleton.has_constant_byte(b));
-    let nibble_covered = alphabet.covers(needle);
-    if needle.len() > total_len || (!has_delim && !nibble_covered) {
-        return;
-    }
-    let compressed_prefilter = !has_delim && nibble_covered;
-    let var_len = usize::from(skeleton.variable_len());
-    dispatch!(Level::new(), simd => {
-        let nibble_regs = NibbleSimdRegisters::load(simd, alphabet);
-        let skel_regs = SkeletonSimdRegisters::load(simd, skeleton);
-        let needle_simd = NibbleNeedleSimd::prepare(simd, needle, alphabet, nibble_covered);
-        let mut row_buf = [0u8; 64];
-        scan_direct_radix_clean_rows(scan, ctx, lens, 0, out, |_, (ps, pe)| {
-            if compressed_prefilter
-                && !nibble16_compressed_contains_simd(
-                    simd,
-                    &ctx.radix_view.payload[ps..pe],
-                    var_len,
-                    needle,
-                    alphabet,
-                    &needle_simd,
-                )
-            {
-                return false;
-            }
-            if ps + 64 <= ctx.radix_view.payload.len() {
-                skeleton.decode_row_simd(
-                    simd,
-                    &ctx.radix_view.payload[ps..],
-                    nibble_regs,
-                    skel_regs,
-                    &mut row_buf,
-                );
-            } else {
-                skeleton.decode_row_scalar(
-                    &ctx.radix_view.payload[ps..pe],
-                    alphabet,
-                    &mut row_buf[..total_len],
-                );
-            }
-            finder.contains(&row_buf[..total_len])
-        });
-    });
 }
 
 fn build_range_selection_mask(
