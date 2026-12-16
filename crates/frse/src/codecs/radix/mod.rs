@@ -1161,7 +1161,7 @@ mod tests {
 
             dispatch!(Level::new(), simd => {
                 for needle in &needles {
-                    let pattern = NibbleNeedleSimd::prepare(simd, needle, &alphabet, true);
+                    let pattern = NibbleNeedleSimd::prepare(simd, needle, &alphabet);
                     let got = nibble16_compressed_contains_simd(
                         simd,
                         &packed,
@@ -1197,7 +1197,7 @@ mod tests {
             let mut miss_needle = vec![b'0'; needle_len - 1];
             miss_needle.push(b'2');
             dispatch!(Level::new(), simd => {
-                let pattern = NibbleNeedleSimd::prepare(simd, &miss_needle, &alphabet, true);
+                let pattern = NibbleNeedleSimd::prepare(simd, &miss_needle, &alphabet);
                 assert!(!nibble16_compressed_contains_simd(
                     simd,
                     &packed,
@@ -1223,7 +1223,7 @@ mod tests {
                 let mut hit_packed = Vec::new();
                 alphabet.encode(&hit_row, &mut hit_packed);
                 dispatch!(Level::new(), simd => {
-                    let pattern = NibbleNeedleSimd::prepare(simd, &hit_needle, &alphabet, true);
+                    let pattern = NibbleNeedleSimd::prepare(simd, &hit_needle, &alphabet);
                     assert!(
                         nibble16_compressed_contains_simd(
                             simd,

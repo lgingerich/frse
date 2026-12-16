@@ -43,12 +43,12 @@ enum NibbleVerifier {
 /// Precomputed SIMD byte-pair patterns and hoisted `O(n + m)` exact verifier for compressed-domain
 /// `Nibble16` substring matching.
 pub(crate) struct NibbleNeedleSimd<S: Simd> {
-    pub(crate) pattern_even0: u8x16<S>,
-    pub(crate) pattern_odd0: u8x16<S>,
-    pub(crate) pattern_even1: u8x16<S>,
-    pub(crate) pattern_odd1: u8x16<S>,
-    pub(crate) has_odd: bool,
-    pub(crate) has_pair2: bool,
+    pattern_even0: u8x16<S>,
+    pattern_odd0: u8x16<S>,
+    pattern_even1: u8x16<S>,
+    pattern_odd1: u8x16<S>,
+    has_odd: bool,
+    has_pair2: bool,
     verifier: NibbleVerifier,
 }
 
@@ -59,18 +59,16 @@ fn pack_nibble_pair(alphabet: &Alphabet16, first: u8, second: u8) -> u8 {
 
 impl<S: Simd> NibbleNeedleSimd<S> {
     #[inline]
-    pub(crate) fn prepare(simd: S, needle: &[u8], alphabet: &Alphabet16, possible: bool) -> Self {
-        if possible {
-            // Once per query, outside the row loop. An uncovered byte would pack the `NO_DIGIT`
-            // sentinel into the patterns and the pre-filter would drop real matches.
-            assert!(
-                alphabet.covers(needle),
-                "callers pass possible only when the alphabet covers the needle"
-            );
-        }
-        let has_odd = possible && needle.len() >= 3;
-        let has_pair2 = possible && needle.len() >= 5;
-        let pattern_even0 = if possible && needle.len() >= 2 {
+    pub(crate) fn prepare(simd: S, needle: &[u8], alphabet: &Alphabet16) -> Self {
+        // Once per query, outside the row loop. An uncovered byte would pack the `NO_DIGIT`
+        // sentinel into the patterns and the pre-filter would drop real matches.
+        assert!(
+            alphabet.covers(needle),
+            "callers invoke prepare only when the alphabet covers the needle"
+        );
+        let has_odd = needle.len() >= 3;
+        let has_pair2 = needle.len() >= 5;
+        let pattern_even0 = if needle.len() >= 2 {
             pack_nibble_pair(alphabet, needle[0], needle[1])
         } else {
             0
@@ -97,14 +95,14 @@ impl<S: Simd> NibbleNeedleSimd<S> {
             pattern_odd1: u8x16::splat(simd, pattern_odd1),
             has_odd,
             has_pair2,
-            verifier: build_verifier(needle, alphabet, possible),
+            verifier: build_verifier(needle, alphabet),
         }
     }
 }
 
-fn build_verifier(needle: &[u8], alphabet: &Alphabet16, possible: bool) -> NibbleVerifier {
+fn build_verifier(needle: &[u8], alphabet: &Alphabet16) -> NibbleVerifier {
     let needle_len = needle.len();
-    if !possible || needle_len == 0 {
+    if needle_len == 0 {
         return NibbleVerifier::Empty;
     }
     if needle_len < 4 {

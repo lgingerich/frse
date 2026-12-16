@@ -302,8 +302,8 @@ impl<'a> PageFilter<'a> {
     /// Vectorized `LIKE '%needle%'` substring filter (honors [`Self::ignore_ascii_case`]).
     ///
     /// Uses `NfaFilter` directly for `<= 16B` needles on `Direct + Symbol` residuals, and runs
-    /// `NfaFilter` on `needle[..16]` as a compressed-domain prefilter for `> 16B` needles before
-    /// verifying candidate rows.
+    /// `NfaFilter` on the rarest 16B window as a compressed-domain prefilter for `> 16B` needles
+    /// before verifying candidate rows.
     ///
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
@@ -425,40 +425,12 @@ impl<'a> FilterScope<'a> {
     /// (ignoring NULL validity; used by `is_null`).
     #[inline(always)]
     fn selected_word(self, word_idx: usize) -> u64 {
-        let start_word = self.start_word();
-        let end_word = self.end_word();
-        let lo_mask = if word_idx == start_word {
-            u64::MAX << (self.start & (u64::BITS - 1))
-        } else {
-            u64::MAX
-        };
-        let end_rem = (self.end as usize) & BITMAP_WORD_MASK;
-        let hi_mask = if word_idx + 1 == end_word && end_rem != 0 {
-            word_tail_mask(end_rem)
-        } else {
-            u64::MAX
-        };
-        let range_bits = lo_mask & hi_mask;
-        let Some(m) = self.selection_mask else {
-            return range_bits;
-        };
-        let rel = word_idx - start_word;
-        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
-        if bit_shift == 0 {
-            return range_bits & m[rel];
-        }
-        let range_words = bitmap_words((self.end - self.start) as usize);
-        let lo = if rel < range_words {
-            m[rel] << bit_shift
-        } else {
-            0
-        };
-        let hi = if rel > 0 {
-            m[rel - 1] >> (BITMAP_WORD_BITS - bit_shift)
-        } else {
-            0
-        };
-        range_bits & (lo | hi)
+        crate::util::bitmap::selected_range_word(
+            self.selection_mask,
+            self.start,
+            self.end,
+            word_idx,
+        )
     }
 
     #[inline(always)]
@@ -2196,35 +2168,13 @@ fn filter_delta16_symbol_tiled_in_place<P: FnMut(&[u8]) -> bool>(
                 if suf_scratch.len() < tile_suf {
                     suf_scratch.resize(tile_suf, 0);
                 }
-                super::decode::decode_symbol_4q_or_span(
+                super::decode::decode_delta16_symbol_tile(
                     simd,
                     table,
                     sym_view,
                     row..next_row,
+                    (&tile_rlens, &tile_plens, cp_len_u32),
                     &mut suf_scratch[..tile_suf],
-                    |n| {
-                        (n >= PACKED_GROUP_SIZE).then(|| {
-                            let q1 = (n / 4) & !(DELTA16_GROUP_SIZE - 1);
-                            let q2 = (n / 2) & !(DELTA16_GROUP_SIZE - 1);
-                            let q3 = ((n * 3) / 4) & !(DELTA16_GROUP_SIZE - 1);
-                            let s0 = super::decode::delta16_slice_suffix_bytes(
-                                &tile_rlens[..q1],
-                                &tile_plens[..q1],
-                                cp_len_u32,
-                            );
-                            let s1 = super::decode::delta16_slice_suffix_bytes(
-                                &tile_rlens[q1..q2],
-                                &tile_plens[q1..q2],
-                                cp_len_u32,
-                            );
-                            let s2 = super::decode::delta16_slice_suffix_bytes(
-                                &tile_rlens[q2..q3],
-                                &tile_plens[q2..q3],
-                                cp_len_u32,
-                            );
-                            ([q1, q2, q3], [s0, s1, s2])
-                        })
-                    },
                 );
                 eval_delta16_tile_groups(
                     scan,
@@ -3324,6 +3274,12 @@ fn symbol_table_covers_needle(
     }
 }
 
+enum NfaVerify<'a> {
+    Exact,
+    FullExact(PreparedSubstring<'a, false>),
+    FullCi(PreparedSubstring<'a, true>),
+}
+
 struct NfaScanCfg<'a> {
     table: &'a SymbolTable,
     nfa: &'a NfaFilter<'a>,
@@ -3331,9 +3287,7 @@ struct NfaScanCfg<'a> {
     init_state: u32,
     cp_contains_window: bool,
     min_row_len: u32,
-    is_exact: bool,
-    exact_full: Option<PreparedSubstring<'a, false>>,
-    ci_full: Option<PreparedSubstring<'a, true>>,
+    verify: NfaVerify<'a>,
 }
 
 fn run_delta16_nfa_verified<const CI: bool>(
@@ -3627,6 +3581,13 @@ fn run_direct_symbol_contains_nfa(
                     } else {
                         nfa.eval_tail_state(cp)
                     };
+                    let verify = if is_exact {
+                        NfaVerify::Exact
+                    } else if ignore_ascii_case {
+                        NfaVerify::FullCi(PreparedSubstring::<true>::new(needle))
+                    } else {
+                        NfaVerify::FullExact(PreparedSubstring::<false>::new(needle))
+                    };
                     let cfg = NfaScanCfg {
                         table,
                         nfa: &nfa,
@@ -3634,11 +3595,7 @@ fn run_direct_symbol_contains_nfa(
                         init_state,
                         cp_contains_window,
                         min_row_len,
-                        is_exact,
-                        exact_full: (!is_exact && !ignore_ascii_case)
-                            .then(|| PreparedSubstring::<false>::new(needle)),
-                        ci_full: (!is_exact && ignore_ascii_case)
-                            .then(|| PreparedSubstring::<true>::new(needle)),
+                        verify,
                     };
                     run_direct_nfa_group_loop(scan, &cfg, lens, sym_view, out);
                 },
@@ -3711,13 +3668,16 @@ fn filter_contains_direct_symbol_nfa(
 
 impl NfaScanCfg<'_> {
     #[inline]
-    fn verify_long_row(
+    fn matches_verified(
         &self,
         stream: &[u8],
         rlen: usize,
         toks: Range<usize>,
         row_buf: &mut Vec<u8>,
     ) -> bool {
+        if matches!(self.verify, NfaVerify::Exact) {
+            return true;
+        }
         row_buf.resize(rlen, 0);
         if !self.cp.is_empty() {
             row_buf[..self.cp.len()].copy_from_slice(self.cp);
@@ -3729,12 +3689,10 @@ impl NfaScanCfg<'_> {
                 &mut row_buf[self.cp.len()..rlen],
             );
         }
-        if let Some(f) = self.ci_full.as_ref() {
-            f.contains(&row_buf[..rlen])
-        } else {
-            self.exact_full
-                .as_ref()
-                .is_some_and(|f| f.contains(&row_buf[..rlen]))
+        match &self.verify {
+            NfaVerify::Exact => unreachable!("handled above"),
+            NfaVerify::FullExact(f) => f.contains(&row_buf[..rlen]),
+            NfaVerify::FullCi(f) => f.contains(&row_buf[..rlen]),
         }
     }
 }
@@ -3776,10 +3734,7 @@ fn scan_direct_nfa_group_resumable(
             // state.
             let nfa_ok = (scan_start == toks.start && hit_tok + chunk_max <= toks.end)
                 || cfg.nfa.scan_tokens(cfg.table, stream, toks.clone(), 0);
-            if nfa_ok
-                && (cfg.is_exact
-                    || cfg.verify_long_row(stream, rlen_buf[lane] as usize, toks, row_buf))
-            {
+            if nfa_ok && cfg.matches_verified(stream, rlen_buf[lane] as usize, toks, row_buf) {
                 bits |= 1u64 << lane;
                 hits_in_group += 1;
             }
@@ -3803,8 +3758,7 @@ fn scan_direct_nfa_group_resumable(
                 let toks = tok_offsets[l]..tok_offsets[l + 1];
                 if !toks.is_empty()
                     && cfg.nfa.scan_tokens(cfg.table, stream, toks.clone(), 0)
-                    && (cfg.is_exact
-                        || cfg.verify_long_row(stream, rlen_buf[l] as usize, toks, row_buf))
+                    && cfg.matches_verified(stream, rlen_buf[l] as usize, toks, row_buf)
                 {
                     bits |= 1u64 << l;
                 }
@@ -3864,9 +3818,7 @@ fn run_direct_nfa_group_loop(
             {
                 continue;
             }
-            if cfg.is_exact
-                || cfg.verify_long_row(sym_view.stream, rlen_buf[lane] as usize, toks, &mut row_buf)
-            {
+            if cfg.matches_verified(sym_view.stream, rlen_buf[lane] as usize, toks, &mut row_buf) {
                 bits |= 1u64 << lane;
             }
         }
@@ -3925,7 +3877,7 @@ fn filter_like_starts_and_ends<const IGNORE_ASCII_CASE: bool>(
                 scope.with_aligned_mask(cand),
                 out,
             )?;
-            if lens.constant_value().is_none_or(|c| c < min_len) {
+            if lens.constant_value().is_none() {
                 let min_range = LenRange {
                     min: min_len,
                     max_incl: u32::MAX,
@@ -6674,7 +6626,7 @@ fn filter_contains_direct_nibble16<const IGNORE_ASCII_CASE: bool>(
     };
     if let Some(target) = exact_needle {
         dispatch!(Level::new(), simd => {
-            let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet, true);
+            let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
             scan_direct_radix_clean_rows(scan, ctx, lens, min_len, out, |rlen, (ps, pe)| {
                 nibble16_compressed_contains_simd(
                     simd,
@@ -6959,7 +6911,7 @@ fn filter_contains_direct_skeleton<const IGNORE_ASCII_CASE: bool>(
     if let Some(target) = simd_needle {
         let var_len = usize::from(skeleton.variable_len());
         dispatch!(Level::new(), simd => {
-            let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet, true);
+            let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
             scan_direct_radix_clean_rows(scan, ctx, lens, 0, out, |_, (ps, pe)| {
                 let packed = &ctx.radix_view.payload[ps..pe];
                 nibble16_compressed_contains_simd(

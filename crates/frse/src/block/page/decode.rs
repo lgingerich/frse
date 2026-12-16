@@ -2005,6 +2005,30 @@ fn decode_delta16_symbol_range(
     })
 }
 
+/// Decode one `Delta16 + Symbol` tile's suffixes (`rows`) into `dst` using 4-quarter SIMD when
+/// the tile spans at least one full 64-row group.
+#[inline(always)]
+pub(super) fn decode_delta16_symbol_tile<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    rows: Range<usize>,
+    (tile_rlens, tile_plens, cp_len): (&[u32], &[u32], u32),
+    dst: &mut [u8],
+) {
+    decode_symbol_4q_or_span(simd, table, sym_view, rows, dst, |n| {
+        (n >= PACKED_GROUP_SIZE).then(|| {
+            let q1 = (n / 4) & !(DELTA16_GROUP_SIZE - 1);
+            let q2 = (n / 2) & !(DELTA16_GROUP_SIZE - 1);
+            let q3 = ((n * 3) / 4) & !(DELTA16_GROUP_SIZE - 1);
+            let s0 = delta16_slice_suffix_bytes(&tile_rlens[..q1], &tile_plens[..q1], cp_len);
+            let s1 = delta16_slice_suffix_bytes(&tile_rlens[q1..q2], &tile_plens[q1..q2], cp_len);
+            let s2 = delta16_slice_suffix_bytes(&tile_rlens[q2..q3], &tile_plens[q2..q3], cp_len);
+            ([q1, q2, q3], [s0, s1, s2])
+        })
+    });
+}
+
 #[inline]
 fn decode_delta16_symbol_tiles<S: Simd>(
     simd: S,
@@ -2031,32 +2055,13 @@ fn decode_delta16_symbol_tiles<S: Simd>(
             &mut tile_plens,
         );
         suf_scratch.resize(tile_suf, 0);
-        decode_symbol_4q_or_span(
+        decode_delta16_symbol_tile(
             simd,
             src.table,
             src.sym_view,
             row..next_row,
+            (&tile_rlens, &tile_plens, cp_len),
             &mut suf_scratch[..tile_suf],
-            |n| {
-                (n >= PACKED_GROUP_SIZE).then(|| {
-                    let q1 = (n / 4) & !(DELTA16_GROUP_SIZE - 1);
-                    let q2 = (n / 2) & !(DELTA16_GROUP_SIZE - 1);
-                    let q3 = ((n * 3) / 4) & !(DELTA16_GROUP_SIZE - 1);
-                    let s0 =
-                        delta16_slice_suffix_bytes(&tile_rlens[..q1], &tile_plens[..q1], cp_len);
-                    let s1 = delta16_slice_suffix_bytes(
-                        &tile_rlens[q1..q2],
-                        &tile_plens[q1..q2],
-                        cp_len,
-                    );
-                    let s2 = delta16_slice_suffix_bytes(
-                        &tile_rlens[q2..q3],
-                        &tile_plens[q2..q3],
-                        cp_len,
-                    );
-                    ([q1, q2, q3], [s0, s1, s2])
-                })
-            },
         );
         chain.assemble_tile(row, &tile_rlens, &tile_plens, &suf_scratch[..tile_suf]);
         row = next_row;

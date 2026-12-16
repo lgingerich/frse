@@ -107,6 +107,51 @@ pub(crate) struct ActiveRows<'a> {
     end: u32,
 }
 
+/// 64-bit mask of rows in group `word_index` enabled by `start..end` and an optional
+/// `0..(end - start)`-aligned `selection_mask` (ignoring NULL validity).
+#[inline(always)]
+pub(crate) fn selected_range_word(
+    selection_mask: Option<&[u64]>,
+    start: u32,
+    end: u32,
+    word_index: usize,
+) -> u64 {
+    let start_word = (start as usize) >> BITMAP_WORD_SHIFT;
+    let end_word = (end as usize).div_ceil(BITMAP_WORD_BITS);
+    let lo_mask = if word_index == start_word {
+        u64::MAX << (start & (u64::BITS - 1))
+    } else {
+        u64::MAX
+    };
+    let end_rem = (end as usize) & BITMAP_WORD_MASK;
+    let hi_mask = if word_index + 1 == end_word && end_rem != 0 {
+        word_tail_mask(end_rem)
+    } else {
+        u64::MAX
+    };
+    let range_bits = lo_mask & hi_mask;
+    let Some(mask_words) = selection_mask else {
+        return range_bits;
+    };
+    let rel = word_index - start_word;
+    let bit_shift = (start as usize) & BITMAP_WORD_MASK;
+    if bit_shift == 0 {
+        return range_bits & mask_words[rel];
+    }
+    let range_words = ((end - start) as usize).div_ceil(BITMAP_WORD_BITS);
+    let lo = if rel < range_words {
+        mask_words[rel] << bit_shift
+    } else {
+        0
+    };
+    let hi = if rel > 0 {
+        mask_words[rel - 1] >> (BITMAP_WORD_BITS - bit_shift)
+    } else {
+        0
+    };
+    range_bits & (lo | hi)
+}
+
 impl<'a> ActiveRows<'a> {
     /// Validate a caller-supplied `selection_mask` against `range.len()` once, at the public
     /// filter boundary, so [`Self::word`] can index it directly.
@@ -161,40 +206,7 @@ impl<'a> ActiveRows<'a> {
     #[inline(always)]
     pub(crate) fn word(self, word_index: usize) -> u64 {
         let valid_word = validity_word(self.validity, word_index, self.row_count());
-        let start_word = (self.start as usize) >> BITMAP_WORD_SHIFT;
-        let end_word = (self.end as usize).div_ceil(BITMAP_WORD_BITS);
-        let lo_mask = if word_index == start_word {
-            u64::MAX << (self.start & (u64::BITS - 1))
-        } else {
-            u64::MAX
-        };
-        let end_rem = (self.end as usize) & BITMAP_WORD_MASK;
-        let hi_mask = if word_index + 1 == end_word && end_rem != 0 {
-            word_tail_mask(end_rem)
-        } else {
-            u64::MAX
-        };
-        let base_active = valid_word & lo_mask & hi_mask;
-        let Some(mask_words) = self.selection_mask else {
-            return base_active;
-        };
-        let rel = word_index - start_word;
-        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
-        if bit_shift == 0 {
-            return base_active & mask_words[rel];
-        }
-        let range_words = ((self.end - self.start) as usize).div_ceil(BITMAP_WORD_BITS);
-        let lo = if rel < range_words {
-            mask_words[rel] << bit_shift
-        } else {
-            0
-        };
-        let hi = if rel > 0 {
-            mask_words[rel - 1] >> (BITMAP_WORD_BITS - bit_shift)
-        } else {
-            0
-        };
-        base_active & (lo | hi)
+        valid_word & selected_range_word(self.selection_mask, self.start, self.end, word_index)
     }
 
     /// True iff a selection mask, row range, or validity bitmap may exclude rows inside the

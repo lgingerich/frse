@@ -279,7 +279,7 @@ fn next_char_len(bytes: &[u8]) -> usize {
 }
 
 /// Parsed `%`-only (underscore-free) SQL `LIKE` literal segments for `O(|haystack| + |pattern|)`
-/// exact matching via greedy earliest-match [`PreparedNeedle`] / [`PreparedAsciiCiNeedle`].
+/// exact matching via greedy earliest-match [`PreparedSubstring`].
 struct LiteralSegments {
     anchored_start: bool,
     anchored_end: bool,
