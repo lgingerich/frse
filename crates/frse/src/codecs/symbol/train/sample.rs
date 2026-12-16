@@ -26,8 +26,10 @@ pub(super) const VALIDATION_BUDGET_MAX: usize = 16 * 1024;
 pub(super) struct ByteScan {
     /// Raw bytes in valid `rows`.
     pub(super) rows_raw: u64,
-    /// Valid non-empty `rows`.
+    /// Valid non-empty `rows` (including mid-row tiles from tiled probe sources).
     pub(super) rows_valid_nonempty: u64,
+    /// Valid non-empty true row heads (`rows.row_is_head(idx) == true`).
+    pub(super) rows_valid_nonempty_heads: u64,
     /// 256-bit byte-presence bitmap across `rows`.
     pub(super) present: [u64; 4],
 }
@@ -41,6 +43,11 @@ impl ByteScan {
     #[inline]
     pub(super) const fn valid_nonempty(&self) -> u64 {
         self.rows_valid_nonempty
+    }
+
+    #[inline]
+    pub(super) const fn valid_nonempty_heads(&self) -> u64 {
+        self.rows_valid_nonempty_heads
     }
 }
 
@@ -63,18 +70,26 @@ fn accumulate_present(row: &[u8], total_raw: &mut usize, present: &mut [u64; 4])
 pub(super) fn scan_present_bytes<'a, R: RowSource<'a>>(rows: &R) -> ByteScan {
     let mut rows_raw = 0usize;
     let mut rows_valid_nonempty = 0usize;
+    let mut rows_valid_nonempty_heads = 0usize;
     let mut present = [0u64; 4];
     for row_index in 0..rows.len() {
         if let Some(row) = rows.row_opt(row_index)
             && !row.is_empty()
         {
             rows_valid_nonempty += 1;
+            if rows.row_is_head(row_index) {
+                rows_valid_nonempty_heads += 1;
+            }
             accumulate_present(row, &mut rows_raw, &mut present);
         }
     }
     assert!(
         rows_valid_nonempty <= rows_raw,
         "each counted row holds at least one byte"
+    );
+    assert!(
+        rows_valid_nonempty_heads <= rows_valid_nonempty,
+        "every non-empty row head is a non-empty row"
     );
     assert_eq!(
         rows_raw == 0,
@@ -84,6 +99,7 @@ pub(super) fn scan_present_bytes<'a, R: RowSource<'a>>(rows: &R) -> ByteScan {
     ByteScan {
         rows_raw: narrow(rows_raw),
         rows_valid_nonempty: narrow(rows_valid_nonempty),
+        rows_valid_nonempty_heads: narrow(rows_valid_nonempty_heads),
         present,
     }
 }
@@ -298,6 +314,10 @@ struct SampleCollector<'a> {
     taken: u32,
     /// Send every `val_stride`-th row/tile to `validation` (`0` disables validation splitting).
     val_stride: u32,
+    /// Target byte budget for `train` (used to rebalance top-up tiles on bimodal outlier blocks).
+    train_budget: u32,
+    /// Target byte budget for `validation` (`0` when validation splitting is disabled).
+    validation_budget: u32,
     /// When true, every row is assigned wholly to `train` or wholly to `validation` so
     /// row-internal repeated patterns never leak across the split.
     row_disjoint: bool,
@@ -306,6 +326,8 @@ struct SampleCollector<'a> {
 impl<'a> SampleCollector<'a> {
     fn new(
         target_items: usize,
+        train_budget: usize,
+        validation_budget: usize,
         val_stride: usize,
         row_disjoint: bool,
         source_row_count: u32,
@@ -329,6 +351,8 @@ impl<'a> SampleCollector<'a> {
             tiler: LongRowTiler::default(),
             taken: 0,
             val_stride: narrow(val_stride),
+            train_budget: narrow(train_budget),
+            validation_budget: narrow(validation_budget),
             row_disjoint,
         }
     }
@@ -365,13 +389,29 @@ impl<'a> SampleCollector<'a> {
             if source_is_head {
                 split.push_head(row, row_idx, row_to_val);
             }
+            // A single bimodal outlier row emitting `>= val_stride` initial tiles already spans at
+            // least one full validation-stride period on its own (`row.len() >= val_stride * unit`).
+            // Split its initial tiles tile-disjointly so neither `train` nor `validation` is
+            // starved even if short rows fill the remaining budget before `top_up_long_row_tiles`.
+            // Homogeneous long-row blocks emit `1` initial tile per row and stay strictly
+            // row-disjoint.
+            let split_outlier_tiles =
+                val_stride > 0 && plan.initial_tiles_for(row.len()) >= (val_stride as usize);
+            let mut tile_seq = 0usize;
             self.tiler.push_row(
                 row,
                 seed,
                 plan,
                 (row_to_val, source_is_head),
                 |tile, (to_val, src_head), tile_is_head| {
-                    split.push_slice(tile, to_val, src_head && tile_is_head);
+                    let slice_to_val = if split_outlier_tiles {
+                        let v = Self::is_validation_tile(val_stride, tile_seq);
+                        tile_seq += 1;
+                        v
+                    } else {
+                        to_val
+                    };
+                    split.push_slice(tile, slice_to_val, src_head && tile_is_head);
                 },
             );
         } else {
@@ -402,13 +442,31 @@ impl<'a> SampleCollector<'a> {
         }
         let val_stride = self.val_stride;
         let row_disjoint = self.row_disjoint;
+        // Preserve strict row-disjointness during top-up only when at least `ROW_DISJOINT_MIN_ROWS`
+        // tiled rows exist and both `train` and `validation` own at least one tiled row. Otherwise
+        // (e.g., 1..7 giant bimodal outlier blobs dominating a block of short rows), routing all
+        // top-up tiles of each giant row to one side starves the other; balance extra tiles
+        // proportionally to `(train_budget, validation_budget)` instead.
+        let keep_row_disjoint = if !row_disjoint || val_stride == 0 {
+            row_disjoint
+        } else {
+            let val_entries = self.tiler.count_tags(|(to_val, _)| to_val);
+            let train_entries = self.tiler.len() - val_entries;
+            self.tiler.len() >= ROW_DISJOINT_MIN_ROWS && val_entries > 0 && train_entries > 0
+        };
+        let train_budget = u64::from(self.train_budget);
+        let validation_budget = u64::from(self.validation_budget);
         let split = &mut self.split;
         let taken = &mut self.taken;
         self.tiler.top_up(
             bytes_needed,
             |tile, (row_to_val, src_head), tile_is_head| {
-                let to_val = if row_disjoint {
+                let to_val = if keep_row_disjoint {
                     row_to_val
+                } else if row_disjoint {
+                    // Route to whichever split has filled a smaller fraction of its target budget.
+                    u64::from(split.validation_bytes) * train_budget
+                        < u64::from(split.train_bytes) * validation_budget
                 } else {
                     let tile_to_val = Self::is_validation_tile(val_stride, *taken as usize);
                     *taken += 1;
@@ -528,8 +586,14 @@ pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
     let target_items = combined_budget.div_ceil(chunk_average).max(1);
     let hard_cap = combined_budget + 4096;
 
-    let mut collector =
-        SampleCollector::new(target_items, val_stride, row_disjoint, narrow(rows.len()));
+    let mut collector = SampleCollector::new(
+        target_items,
+        train_budget,
+        validation_budget,
+        val_stride,
+        row_disjoint,
+        narrow(rows.len()),
+    );
     sample_source_into(
         rows,
         scanned_raw,

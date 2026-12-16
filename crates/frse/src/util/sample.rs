@@ -342,6 +342,22 @@ impl RowTilePlan {
         }
     }
 
+    /// Number of initial `512 B` tiles emitted for a row of `row_len` bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn initial_tiles_for(self, row_len: usize) -> usize {
+        if row_len <= TRAINING_SAMPLE_CHUNK_BYTES_MAX {
+            return 1;
+        }
+        let tile_count = row_len.div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+        let unit = (self.unit_bytes as usize).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
+        let max_tiles = (self.max_initial_tiles as usize).max(1);
+        // Integer floor (`row_len / unit`) keeps homogeneous long-row blocks with normal length
+        // variance (`1x..2x` of mean) at 1 tile per row for maximum cross-row diversity, while
+        // bimodal outliers (`>= 2x` of mean) scale proportionally up to `max_tiles`.
+        (row_len / unit).clamp(1, max_tiles.min(tile_count))
+    }
+
     /// Cap `max_initial_tiles` so a single outlier row does not overshoot `remaining_cap` bytes.
     #[inline]
     #[must_use]
@@ -360,6 +376,16 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn count_tags(&self, pred: impl Fn(T) -> bool) -> usize {
+        self.entries.iter().filter(|e| pred(e.tag)).count()
     }
 
     /// Emit `row` verbatim when `<= TRAINING_SAMPLE_CHUNK_BYTES_MAX`, or emit `initial_tiles`
@@ -381,12 +407,7 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         }
         let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
         let init_tile = seed.wrapping_mul(7) % tile_count;
-        let unit = (plan.unit_bytes as usize).max(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-        let max_tiles = (plan.max_initial_tiles as usize).max(1);
-        // Integer floor (`row.len() / unit`) keeps homogeneous long-row blocks with normal length
-        // variance (`1x..2x` of mean) at 1 tile per row for maximum cross-row diversity, while
-        // bimodal outliers (`>= 2x` of mean) scale proportionally up to `max_tiles`.
-        let initial_tiles = (row.len() / unit).clamp(1, max_tiles.min(tile_count));
+        let initial_tiles = plan.initial_tiles_for(row.len());
         if initial_tiles == 1 {
             let tile = row_tile(row, init_tile);
             emit(tile, tag, init_tile == 0);

@@ -100,13 +100,14 @@ enum RoundOutcome {
 }
 
 /// Train a `U8` or `U12` symbol dictionary into `bpe.active` using geometric LPM-aligned BPE,
-/// returning `(selected_symbol_indices, final_tokens)` where `selected_symbol_indices.len() <=
-/// stage.final_cap`.
+/// returning `(selected_symbol_indices, exact_final_tokens)` where
+/// `selected_symbol_indices.len() <= stage.final_cap` and `exact_final_tokens` is `Some(toks)`
+/// iff pruning dropped zero hit phrases (so the pre-prune token count matches the pruned table).
 pub(super) fn run_lpm_bpe(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     stage: &LpmBpeStage<'_>,
-) -> (Vec<usize>, usize) {
+) -> (Vec<usize>, Option<usize>) {
     let final_cap = usize::from(stage.final_cap);
     let distinct_bytes = usize::from(stage.distinct_bytes);
     assert!(
@@ -168,7 +169,7 @@ fn finalize_lpm_usage_and_prune(
     bpe: &mut BpeWorkspace,
     stage: &LpmBpeStage<'_>,
     full_scale: f64,
-) -> (Vec<usize>, usize) {
+) -> (Vec<usize>, Option<usize>) {
     assert_eq!(
         bpe.symbol_counts.len(),
         bpe.active.spans.len(),
@@ -180,14 +181,14 @@ fn finalize_lpm_usage_and_prune(
         bpe.active.usage.push(u64::from(count));
         final_tokens += count as usize;
     }
-    let selected = prune_selected_symbols(
+    let (selected, pruned_hits) = prune_selected_symbols(
         &bpe.active,
         usize::from(stage.distinct_bytes),
         usize::from(stage.final_cap),
         full_scale,
         stage.width,
     );
-    (selected, final_tokens)
+    (selected, (!pruned_hits).then_some(final_tokens))
 }
 
 #[derive(Clone, Copy)]

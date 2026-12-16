@@ -866,15 +866,20 @@ pub(super) fn multi_byte_net_gain(
 
 /// Select all single-byte fallbacks plus the top profitable multi-byte symbols (by net wire
 /// gain, deterministic tie-break by index) fitting within `final_cap`.
+///
+/// Returns `(selected, pruned_hits)` where `pruned_hits` is `true` iff any multi-byte phrase
+/// with `usage > 0` was dropped (either by [`multi_byte_net_gain`] or by `final_cap` truncation),
+/// invalidating the pre-prune token count for the finalized table.
 pub(super) fn prune_selected_symbols(
     active: &CandidateTable,
     distinct_bytes: usize,
     final_cap: usize,
     train_scale: f64,
     width: SymbolWidth,
-) -> Vec<usize> {
+) -> (Vec<usize>, bool) {
     let mut singles = Vec::with_capacity(distinct_bytes);
     let mut multis: Vec<(usize, usize)> = Vec::with_capacity(active.spans.len());
+    let mut pruned_hits = false;
     for (id, span) in active.spans.iter().enumerate() {
         let phrase_len = span.len();
         if phrase_len == 1 {
@@ -884,6 +889,8 @@ pub(super) fn prune_selected_symbols(
         let hits = active.usage[id];
         if let Some(net_gain) = multi_byte_net_gain(hits, phrase_len, train_scale, width) {
             multis.push((f64_to_usize(net_gain * 100.0), id));
+        } else if hits > 0 {
+            pruned_hits = true;
         }
     }
     assert_eq!(
@@ -894,6 +901,9 @@ pub(super) fn prune_selected_symbols(
     if singles.len() + multis.len() > final_cap {
         multis.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         multis.truncate(final_cap - singles.len());
+        // Every entry in `multis` passed `multi_byte_net_gain`, which requires `hits >= 1`,
+        // so truncating `multis` always drops at least one hit phrase.
+        pruned_hits = true;
     }
 
     let mut selected = Vec::with_capacity(singles.len() + multis.len());
@@ -905,5 +915,5 @@ pub(super) fn prune_selected_symbols(
         selected.len() <= final_cap,
         "pruned selection fits within final_cap"
     );
-    selected
+    (selected, pruned_hits)
 }

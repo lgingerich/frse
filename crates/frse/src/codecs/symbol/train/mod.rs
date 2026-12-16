@@ -324,6 +324,7 @@ struct TrainOptions<'a> {
 struct StageSchedule {
     scanned_raw: u64,
     projected_raw: u64,
+    /// Extrapolated count of true non-empty row heads (`row_is_head == true`) in the target block.
     projected_valid_nonempty: u64,
     u12_floor: u64,
     distinct_bytes: u16,
@@ -353,11 +354,14 @@ impl Drop for TrainGuard<'_> {
 fn build_schedule(scan: &ByteScan, options: &TrainOptions<'_>) -> StageSchedule {
     let scanned_raw = scan.scanned_raw();
     let projected_raw = options.target_raw_bytes.max(scanned_raw);
+    // Extrapolate from true row heads (`valid_nonempty_heads`), not total slices, so tiled
+    // long-row probes (`512 B` tiles with `row_is_head == true` only on tile 0) do not inflate
+    // `heads_scale` or `u12_wire_floor`'s `LongPrefix` coverage by `L / 512`.
     let projected_valid_nonempty: u64 = if projected_raw == scanned_raw {
-        scan.valid_nonempty()
+        scan.valid_nonempty_heads()
     } else {
         narrow(
-            (u128::from(scan.valid_nonempty()) * u128::from(projected_raw))
+            (u128::from(scan.valid_nonempty_heads()) * u128::from(projected_raw))
                 / u128::from(scanned_raw),
         )
     };
@@ -719,9 +723,11 @@ struct TrainSlice<'a> {
 enum StageTokens {
     /// Surviving `LongPrefix`es were attached and `eval_samples` was already scored.
     Eval(usize),
-    /// No `LongPrefix` candidates were stripped, so BPE already scored unstripped `train`.
+    /// No `LongPrefix` candidates were stripped and pruning dropped zero hit phrases, so BPE's
+    /// pre-prune token count is exact for the finalized table on `train`.
     UnstrippedTrain(usize),
-    /// `LongPrefix` candidates were stripped before BPE and then rejected; caller must recount.
+    /// Either `LongPrefix` candidates were stripped and rejected or `prune_selected_symbols`
+    /// dropped hit phrases; caller must score the finalized table before comparing wire estimates.
     NeedsRecount,
 }
 
@@ -809,7 +815,7 @@ fn train_slot_stage<'a>(
             projected_raw,
             width,
         };
-        let (mut selected, toks) = run_lpm_bpe(bpe, short2, &stage);
+        let (mut selected, exact_train_tokens) = run_lpm_bpe(bpe, short2, &stage);
         match slot {
             TableSlot::Active => {
                 selected.sort_unstable();
@@ -823,13 +829,14 @@ fn train_slot_stage<'a>(
                 bpe.stash_u8_selected(&selected);
             }
         }
-        Some(toks)
+        exact_train_tokens
     };
 
     if cands.is_empty() {
-        return StageTokens::UnstrippedTrain(
-            train_tokens.expect("unstripped training always runs Geo-LPM-BPE"),
-        );
+        return match train_tokens {
+            Some(toks) => StageTokens::UnstrippedTrain(toks),
+            None => StageTokens::NeedsRecount,
+        };
     }
     match prune_and_attach_long_prefixes(bpe, short2, slot, &cands, ctx.split, ctx.schedule) {
         Some(eval_tokens) => StageTokens::Eval(eval_tokens),
@@ -840,8 +847,11 @@ fn train_slot_stage<'a>(
 /// Train the clean `U8`-native candidate into `bpe.u8_stash`, returning
 /// `(u8_gate_est, u8_eval_est)`.
 ///
-/// `u8_eval_est` is `Some(est)` when `LongPrefix` validation already scored `u8_stash` on
-/// `eval_samples`, letting `run_u12_and_select` skip rebuilding `PhraseIndex` for `U8Stash`.
+/// `u8_eval_est` is `Some(est)` when `eval_samples` was already scored (either during `LongPrefix`
+/// validation or when pruning/rejected `LongPrefix`es triggered a recount with `allow_u12`),
+/// letting `run_u12_and_select` skip rebuilding `PhraseIndex` for `U8Stash`. When
+/// `!ctx.schedule.allow_u12` and recounting would be needed, returns `(0, None)` since `U12`
+/// cannot run.
 fn run_u8_stage<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
@@ -874,16 +884,21 @@ fn run_u8_stage<'a>(
             )
         }
         StageTokens::NeedsRecount => {
-            let train_scale = (ctx.schedule.projected_raw as f64) / f64::from(train.bytes);
-            let toks = bpe.load(TableSlot::U8Stash, short2).count_samples(
-                train.samples,
-                train.is_head,
-                false,
+            if !ctx.schedule.allow_u12 {
+                return (0, None);
+            }
+            let (eval_samples, eval_is_head, eval_scale, _) = ctx
+                .split
+                .eval_samples(u64_to_usize(ctx.schedule.projected_raw));
+            let eval_est = evaluate_candidate(
+                bpe,
+                short2,
+                SelectedTable::U8_STASH,
+                eval_samples,
+                eval_is_head,
+                eval_scale,
             );
-            (
-                wire_estimate(bpe.u8_stash.wire_len(), SymbolWidth::U8, toks, train_scale),
-                None,
-            )
+            (eval_est, Some(eval_est))
         }
     }
 }
@@ -2150,5 +2165,369 @@ mod tests {
             *offsets.last().expect("offsets non-empty") as usize,
             rows_refs.len()
         );
+    }
+
+    struct TiledRowsWithHeads<'a> {
+        rows: &'a [&'a [u8]],
+        is_head: &'a [bool],
+    }
+
+    impl<'a> RowSource<'a> for TiledRowsWithHeads<'a> {
+        fn len(&self) -> usize {
+            self.rows.len()
+        }
+        fn has_nulls(&self) -> bool {
+            false
+        }
+        fn null_count(&self) -> usize {
+            0
+        }
+        fn row(&self, index: usize) -> &'a [u8] {
+            self.rows[index]
+        }
+        fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
+            Some(self.rows[index])
+        }
+        fn row_is_head(&self, index: usize) -> bool {
+            self.is_head[index]
+        }
+    }
+
+    fn make_tiled_long_row_probe_data(
+        tiles_per_row: usize,
+        sampled_heads: usize,
+    ) -> (Vec<Vec<u8>>, Vec<bool>) {
+        let tile_len = TRAINING_SAMPLE_CHUNK_BYTES_MAX;
+        let total_tiles = sampled_heads * tiles_per_row;
+        let shared_head = b"https://example.internal/v2/catalog/item-prefix/";
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+            "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+        ];
+        let mut rng = 0x9182_7364_5566_7788u64;
+        let mut owned = Vec::with_capacity(total_tiles);
+        let mut is_head = Vec::with_capacity(total_tiles);
+        for idx in 0..total_tiles {
+            let head = idx % tiles_per_row == 0;
+            let mut tile = Vec::with_capacity(tile_len);
+            if head {
+                tile.extend_from_slice(shared_head);
+            }
+            while tile.len() < tile_len {
+                let w = words[u64_to_usize(splitmix64(&mut rng)) % words.len()];
+                let num = u64_to_usize(splitmix64(&mut rng)) % 997;
+                tile.extend_from_slice(format!("{w}_{num:03},").as_bytes());
+            }
+            tile.truncate(tile_len);
+            owned.push(tile);
+            is_head.push(head);
+        }
+        (owned, is_head)
+    }
+
+    #[test]
+    fn tiled_long_row_probe_extrapolates_true_row_heads_without_bogus_long_prefixes() {
+        // 2,000 x 16 KiB rows (32 MiB total) tiled into 512 B slices where only 1 in 32 slices
+        // has `row_is_head == true`. Real savings of a 48 B head prefix are < 0.5%, so fixing
+        // `projected_valid_nonempty` and `heads_scale` must keep it below the 2.0% LongPrefix gate.
+        let (tiles_per_row, sampled_heads) = (32usize, 20usize);
+        let target_rows = 2_000u64;
+        let target_raw =
+            target_rows * (tiles_per_row as u64) * (TRAINING_SAMPLE_CHUNK_BYTES_MAX as u64);
+        let (owned, is_head) = make_tiled_long_row_probe_data(tiles_per_row, sampled_heads);
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let tiled = TiledRowsWithHeads {
+            rows: &refs,
+            is_head: &is_head,
+        };
+
+        let scan = scan_present_bytes(&tiled);
+        assert_eq!(
+            scan.valid_nonempty(),
+            (sampled_heads * tiles_per_row) as u64
+        );
+        assert_eq!(scan.valid_nonempty_heads(), sampled_heads as u64);
+
+        let cfg = CodecConfig::default();
+        let schedule = build_schedule(
+            &scan,
+            &TrainOptions {
+                target_raw_bytes: target_raw,
+                config: &cfg,
+                keep_validation: true,
+                mine_long_prefixes: true,
+            },
+        );
+        assert_eq!(schedule.projected_valid_nonempty, target_rows);
+        assert_eq!(
+            schedule.u12_floor,
+            u12_wire_floor(
+                target_raw,
+                target_rows,
+                usize::from(schedule.distinct_bytes),
+                true,
+            )
+        );
+        assert!((heads_scale(sampled_heads, schedule) - 100.0).abs() < 1e-6);
+
+        let mut scratch = EncodeScratch::default();
+        let (tbl, _) =
+            SymbolTable::train_scaled(&tiled, u64_to_usize(target_raw), &cfg, true, &mut scratch);
+        assert_eq!(tbl.prefix_count(), 0);
+        let probe = SymbolTable::probe_wire_sizes(
+            &tiled,
+            &cfg,
+            SymbolProbeOptions {
+                target_raw_bytes: target_raw,
+                mine_long_prefixes: true,
+                out_of_sample: true,
+                active_slot_counts: None,
+            },
+            &mut scratch,
+        )
+        .expect("probe succeeds on non-empty tiled input");
+        assert!(probe.has_multi_byte_phrases);
+    }
+
+    fn make_compressible_json_blob(size: usize) -> Vec<u8> {
+        let regions = ["us-east-1", "us-west-2", "eu-west-1", "ap-south-1"];
+        let mut blob = Vec::with_capacity(size + 128);
+        let mut i = 0usize;
+        while blob.len() < size {
+            let line = format!(
+                "{{\"event\":\"checkout_completed\",\"region\":\"{}\",\"tier\":\"pro\",\"seq\":{:04}}}\n",
+                regions[i % regions.len()],
+                i % 256
+            );
+            blob.extend_from_slice(line.as_bytes());
+            i += 1;
+        }
+        blob.truncate(size);
+        blob
+    }
+
+    fn assert_bimodal_split_balanced(
+        short_rows: &[Vec<u8>],
+        blob: &[u8],
+        blob_idx: usize,
+        expect_head_in_val: bool,
+    ) {
+        let mut refs: Vec<&[u8]> = short_rows.iter().map(Vec::as_slice).collect();
+        refs.insert(blob_idx, blob);
+        let rows = refs.as_slice();
+        let scan = scan_present_bytes(&rows);
+        let raw = u64_to_usize(scan.scanned_raw());
+        let split = collect_training_and_validation_samples(&rows, &scan, raw, 256 * 1024, true);
+
+        assert_eq!(
+            split
+                .val_heads
+                .iter()
+                .any(|(head, _)| head.starts_with(b"{\"event\"")),
+            expect_head_in_val
+        );
+        let train_blob_bytes: usize = split
+            .train
+            .iter()
+            .filter(|s| s.len() > 8)
+            .map(|s| s.len())
+            .sum();
+        let val_blob_bytes: usize = split
+            .validation
+            .iter()
+            .filter(|s| s.len() > 8)
+            .map(|s| s.len())
+            .sum();
+        assert!(train_blob_bytes >= 128 * 1024);
+        assert!(val_blob_bytes >= 8 * 1024);
+
+        let train_ptrs: HashSet<(usize, usize)> = split
+            .train
+            .iter()
+            .map(|s| (s.as_ptr() as usize, s.len()))
+            .collect();
+        let val_ptrs: HashSet<(usize, usize)> = split
+            .validation
+            .iter()
+            .map(|s| (s.as_ptr() as usize, s.len()))
+            .collect();
+        assert!(train_ptrs.is_disjoint(&val_ptrs));
+
+        let mut scratch = EncodeScratch::default();
+        let (tbl, mut enc) =
+            SymbolTable::train(&rows, &CodecConfig::default(), false, &mut scratch);
+        let (mut offsets, mut payload) = (Vec::new(), Vec::new());
+        enc.encode_rows_uniform(&rows, &mut offsets, &mut payload);
+        assert!(tbl.wire_len() + payload.len() < raw / 6);
+    }
+
+    #[test]
+    fn bimodal_outlier_blob_populates_both_train_and_validation_and_compresses_well() {
+        let blob = make_compressible_json_blob(512 * 1024);
+        let short_rows: Vec<Vec<u8>> = (0..999usize)
+            .map(|i| format!("s{i:07}").into_bytes())
+            .collect();
+
+        // Test BOTH `row_to_val == false` (idx 0) and `row_to_val == true` (idx 16, `16 % 17 == 16`).
+        assert_bimodal_split_balanced(&short_rows, &blob, 0, false);
+        assert_bimodal_split_balanced(&short_rows, &blob, 16, true);
+
+        // Also test the top-up rebalancing path where `initial_tiles < val_stride` (`5 < 9`).
+        let small_blob = &blob[..16 * 1024];
+        for blob_idx in [0usize, 8usize] {
+            let mut refs: Vec<&[u8]> = short_rows.iter().map(Vec::as_slice).collect();
+            refs.insert(blob_idx, small_blob);
+            let rows = refs.as_slice();
+            let scan = scan_present_bytes(&rows);
+            let split =
+                collect_training_and_validation_samples(&rows, &scan, 160 * 1024, 16 * 1024, true);
+            let train_blob: usize = split
+                .train
+                .iter()
+                .filter(|s| s.len() > 8)
+                .map(|s| s.len())
+                .sum();
+            let val_blob: usize = split
+                .validation
+                .iter()
+                .filter(|s| s.len() > 8)
+                .map(|s| s.len())
+                .sum();
+            assert!(train_blob >= 4 * 1024 && val_blob >= 1024);
+        }
+    }
+
+    #[test]
+    fn prune_selected_symbols_reports_pruned_hits_accurately() {
+        let mut scratch = EncodeScratch::default();
+        let (bpe, _) = scratch.bpe_and_short2_mut();
+        let mut present = [0u64; 4];
+        for b in b'a'..=b'z' {
+            present[usize::from(b >> 6)] |= 1u64 << (b & 63);
+        }
+        bpe.seed_active_singles(present, 26);
+        let (p1, _, _) = bpe.materialize_pair(1u32); // ("a", "b") -> "ab"
+        let (p2, _, _) = bpe.materialize_pair((2u32 << 16) | 3u32); // ("c", "d") -> "cd"
+        bpe.active.usage.resize(bpe.active.spans.len(), 0);
+
+        // Dropping a 0-hit phrase does not invalidate pre-prune token counts.
+        bpe.active.usage[usize::from(p1)] = 10;
+        bpe.active.usage[usize::from(p2)] = 0;
+        let (sel_clean, pruned_clean) =
+            bpe::prune_selected_symbols(&bpe.active, 26, 256, 1.0, SymbolWidth::U8);
+        assert!(!pruned_clean && sel_clean.len() == 27);
+
+        // Dropping an unprofitable hit phrase (L=2, hits=2 at scale 1.0) sets `pruned_hits`.
+        bpe.active.usage[usize::from(p2)] = 2;
+        let (sel_unprof, pruned_unprof) =
+            bpe::prune_selected_symbols(&bpe.active, 26, 256, 1.0, SymbolWidth::U8);
+        assert!(pruned_unprof && sel_unprof.len() == 27);
+
+        // Truncating profitable hit phrases to `final_cap` also sets `pruned_hits`.
+        bpe.active.usage[usize::from(p2)] = 10;
+        let (sel_trunc, pruned_trunc) =
+            bpe::prune_selected_symbols(&bpe.active, 26, 27, 1.0, SymbolWidth::U8);
+        assert!(pruned_trunc && sel_trunc.len() == 27);
+    }
+
+    fn make_structured_log_rows(count: usize) -> Vec<Vec<u8>> {
+        let services = [
+            "checkout",
+            "billing",
+            "catalog",
+            "shipping",
+            "inventory",
+            "payments",
+        ];
+        let actions = [
+            "order_created",
+            "payment_settled",
+            "item_reserved",
+            "shipment_dispatched",
+        ];
+        let mut rng = 0xDEAD_BEEF_CAFE_1234u64;
+        (0..count)
+            .map(|i| {
+                let id = splitmix64(&mut rng);
+                let svc = services[i % services.len()];
+                let act = actions[(i / 3) % actions.len()];
+                format!("svc={svc} act={act} req={id:016x} user={i:05} ok=true").into_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases() {
+        let rows_owned = make_structured_log_rows(512);
+        let rows_refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let rows = rows_refs.as_slice();
+        let scan = scan_present_bytes(&rows);
+        let cfg = CodecConfig::default();
+        let schedule = build_schedule(
+            &scan,
+            &TrainOptions {
+                target_raw_bytes: scan.scanned_raw(),
+                config: &cfg,
+                keep_validation: true,
+                mine_long_prefixes: false,
+            },
+        );
+        assert!(schedule.allow_u12);
+        let scanned_raw = u64_to_usize(schedule.scanned_raw);
+        let u8_budget = stage_sample_budget(256, scanned_raw);
+        let budget =
+            stage_sample_budget(usize::from(schedule.symbols_max), scanned_raw).max(u8_budget);
+        let split =
+            collect_training_and_validation_samples(&rows, &scan, scanned_raw, budget, true);
+        let (sub_rows, sub_heads, sub_bytes) = split.sub_stride_train(u8_budget);
+        let u8_slice = TrainSlice {
+            samples: &sub_rows,
+            is_head: &sub_heads,
+            bytes: sub_bytes,
+        };
+        let mut scratch = EncodeScratch::default();
+        let (bpe, short2) = scratch.bpe_and_short2_mut();
+
+        let stage = LpmBpeStage {
+            train_samples: u8_slice.samples,
+            train_bytes: u8_slice.bytes,
+            present: scan.present,
+            distinct_bytes: schedule.distinct_bytes,
+            final_cap: 256,
+            rounds: schedule.bpe_rounds,
+            projected_raw: schedule.projected_raw,
+            width: SymbolWidth::U8,
+        };
+        let (_sel, exact_toks) = run_lpm_bpe(bpe, short2, &stage);
+        assert!(exact_toks.is_none());
+        let unpruned_train_tokens: usize = bpe.symbol_counts.iter().map(|&c| c as usize).sum();
+
+        let ctx = StageCtx {
+            split: &split,
+            present: scan.present,
+            schedule,
+            mined: None,
+        };
+        let (u8_gate_est, u8_eval_est) = run_u8_stage(bpe, short2, u8_slice, &ctx);
+        assert_eq!(Some(u8_gate_est), u8_eval_est);
+
+        let (eval_samples, eval_is_head, eval_scale, _) = split.eval_samples(scanned_raw);
+        let expected_eval = evaluate_candidate(
+            bpe,
+            short2,
+            SelectedTable::U8_STASH,
+            eval_samples,
+            eval_is_head,
+            eval_scale,
+        );
+        assert_eq!(u8_gate_est, expected_eval);
+        let train_scale = (schedule.projected_raw as f64) / f64::from(u8_slice.bytes);
+        let stale_est = wire_estimate(
+            bpe.u8_stash.wire_len(),
+            SymbolWidth::U8,
+            unpruned_train_tokens,
+            train_scale,
+        );
+        assert!(u8_gate_est > stale_est);
     }
 }
