@@ -2247,3 +2247,175 @@ fn like_fast_paths_row_lz_prefix_and_between_verdicts_match_reference() {
         });
     }
 }
+
+#[test]
+fn simd_miniblock_tiled_mask_decode_and_pruner_range_bounds() {
+    let codec = FrseCodec::default();
+    let mut bm = Vec::new();
+
+    // 1. WholeDictionary across bit widths 1, 2, 4, 6, 8, 10 (exercising SIMD u8x16, nibble
+    //    swizzle_dyn, 5..=8 branchless LUT, and u32x4 packed filters).
+    for (label, card) in [
+        ("bw1", 2usize),
+        ("bw2", 4),
+        ("bw4", 16),
+        ("bw6", 50),
+        ("bw8", 200),
+        ("bw10", 600),
+    ] {
+        let rows: Vec<Option<Vec<u8>>> = (0..1800usize)
+            .map(|i| {
+                if i % 97 == 0 {
+                    None
+                } else {
+                    let id = (i.wrapping_mul(37).wrapping_add(i / 7)) % card;
+                    Some(format!("val_{id:04}").into_bytes())
+                }
+            })
+            .collect();
+        let block = encode_nullable_rows(&codec, &rows);
+        let p = block.as_page();
+        assert_eq!(p.anchor_mode(), AnchorMode::WholeDictionary, "{label}");
+        let target = format!("val_{:04}", card / 2).into_bytes();
+        let lo = format!("val_{:04}", card / 4).into_bytes();
+        let hi = format!("val_{:04}", (card * 3) / 4).into_bytes();
+        p.filter().eq(&target, &mut bm).unwrap();
+        assert_opt_bitmap(label, "eq", &rows, &bm, |r| r == target.as_slice());
+        p.filter()
+            .between(Bound::Included(&lo), Bound::Excluded(&hi), &mut bm)
+            .unwrap();
+        assert_opt_bitmap(label, "between", &rows, &bm, |r| {
+            r >= lo.as_slice() && r < hi.as_slice()
+        });
+        p.filter().contains(b"000", &mut bm).unwrap();
+        assert_opt_bitmap(label, "contains", &rows, &bm, |r| {
+            r.windows(3).any(|w| w == b"000")
+        });
+    }
+
+    // 2. Adaptive tiled `decode().mask` / `mask_range` parity across mixed tile densities
+    //    (0%, 10% sparse, 50% alternating, 90% dense, 100% full-tile) + `PagePruner` range &
+    //    constant-length pruning + streaming `compute_min_max`.
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let hex = b"0123456789abcdef";
+    let uuid_rows: Vec<Option<Vec<u8>>> = (0..1200usize)
+        .map(|i| {
+            if i % 53 == 0 {
+                return None;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let a = rng;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let b = rng;
+            let mut u = [0u8; 36];
+            let mut pos = 0usize;
+            for k in 0..32usize {
+                if matches!(pos, 8 | 13 | 18 | 23) {
+                    u[pos] = b'-';
+                    pos += 1;
+                }
+                let nib = if k < 16 {
+                    ((a >> (k * 4)) & 0xF) as usize
+                } else {
+                    ((b >> ((k - 16) * 4)) & 0xF) as usize
+                };
+                u[pos] = if pos == 14 { b'4' } else { hex[nib] };
+                pos += 1;
+            }
+            Some(u.to_vec())
+        })
+        .collect();
+    let uuid_block = encode_nullable_rows(&codec, &uuid_rows);
+    let up = uuid_block.as_page();
+    assert_eq!(up.residual_mode(), ResidualMode::SkeletonNibble16);
+
+    // PagePruner: upper-bound range pruning works even on nullable pages (`"" < "g"`), while
+    // lower-bound (`< "0"`) and fixed-length pruning trigger on non-null fixed-length pages.
+    assert!(
+        !up.prune()
+            .might_contain_range(Bound::Included(b"g"), Bound::Unbounded)
+    );
+    assert!(
+        up.prune()
+            .might_contain_range(Bound::Included(b"0"), Bound::Included(b"f"))
+    );
+
+    let non_null_uuids: Vec<&[u8]> = uuid_rows.iter().flatten().map(Vec::as_slice).collect();
+    let nn_block = codec.encode(&non_null_uuids).unwrap();
+    let nnp = nn_block.as_page();
+    assert_eq!(nnp.residual_mode(), ResidualMode::SkeletonNibble16);
+    assert!(!nnp.prune().might_contain(b"short"));
+    assert!(!nnp.prune().might_contain_prefix(&[b'0'; 40]));
+    assert!(
+        !nnp.prune()
+            .might_contain_like(b"%0000000000000000000000000000000000000%")
+    );
+    assert!(
+        !nnp.prune()
+            .might_contain_range(Bound::Unbounded, Bound::Excluded(b"0"))
+    );
+    assert!(
+        !nnp.prune()
+            .might_contain_range(Bound::Included(b"g"), Bound::Unbounded)
+    );
+    assert!(
+        nnp.prune()
+            .might_contain_range(Bound::Included(b"0"), Bound::Included(b"f"))
+    );
+
+    // Streaming compute_min_max parity across >1000 rows (multiple 256-row tiles).
+    let expected_min = uuid_rows.iter().flatten().min().unwrap().clone();
+    let expected_max = uuid_rows.iter().flatten().max().unwrap().clone();
+    assert_eq!(up.compute_min_max(), Some((expected_min, expected_max)));
+
+    // Mixed-density mask across 1200 rows: tile 0=0%, tile 1=10%, tile 2=50%, tile 3=100%, tile 4=90%.
+    let words = uuid_rows.len().div_ceil(64);
+    let mut mixed_mask = vec![0u64; words];
+    for r in 0..uuid_rows.len() {
+        let sel = match r / 256 {
+            0 => false,
+            1 => r % 10 == 0,
+            2 => r % 2 == 0,
+            3 => true,
+            _ => r % 10 != 0,
+        };
+        if sel {
+            mixed_mask[r / 64] |= 1u64 << (r % 64);
+        }
+    }
+    let mut out_mask = Vec::new();
+    let mut off_mask = Vec::new();
+    let mut out_idx = Vec::new();
+    let mut off_idx = Vec::new();
+    up.decode()
+        .mask(&mixed_mask, &mut out_mask, &mut off_mask)
+        .unwrap();
+    let ids: Vec<u32> = (0..u32::try_from(uuid_rows.len()).unwrap())
+        .filter(|&r| ((mixed_mask[r as usize / 64] >> (r % 64)) & 1) == 1)
+        .collect();
+    up.decode()
+        .indices(&ids, &mut out_idx, &mut off_idx)
+        .unwrap();
+    assert_eq!(out_mask, out_idx);
+    assert_eq!(off_mask, off_idx);
+
+    // Also test unaligned `mask_range(137..1111)` hitting tiled path.
+    let sub_len: usize = 1111 - 137;
+    let sub_mask = vec![0x5555_5555_FFFF_FFFFu64; sub_len.div_ceil(64)];
+    up.decode()
+        .mask_range(137..1111, &sub_mask, &mut out_mask, &mut off_mask)
+        .unwrap();
+    let sub_ids: Vec<u32> = (0..sub_len)
+        .filter(|&i| ((sub_mask[i / 64] >> (i % 64)) & 1) == 1)
+        .map(|i| 137 + u32::try_from(i).unwrap())
+        .collect();
+    up.decode()
+        .indices(&sub_ids, &mut out_idx, &mut off_idx)
+        .unwrap();
+    assert_eq!(out_mask, out_idx);
+    assert_eq!(off_mask, off_idx);
+}

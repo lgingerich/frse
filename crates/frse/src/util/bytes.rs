@@ -146,6 +146,27 @@ impl ByteMask {
         (self.0[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
     }
 
+    /// Return the smallest and largest byte present in this mask in `O(1)` (4 word checks).
+    #[inline]
+    #[must_use]
+    pub(crate) fn min_max_byte(&self) -> Option<(u8, u8)> {
+        let mut min_b = None;
+        for (wi, &w) in self.0.iter().enumerate() {
+            if w != 0 {
+                min_b = Some(narrow::<u8, _>(wi * 64 + w.trailing_zeros() as usize));
+                break;
+            }
+        }
+        let min_b = min_b?;
+        for (wi, &w) in self.0.iter().enumerate().rev() {
+            if w != 0 {
+                let max_b = narrow::<u8, _>(wi * 64 + (63 - w.leading_zeros() as usize));
+                return Some((min_b, max_b));
+            }
+        }
+        unreachable!("min_b was found so at least one word is non-zero")
+    }
+
     /// True iff every byte in `needle` is present (with optional ASCII case folding for `A..=Z`
     /// and `a..=z`).
     #[inline]

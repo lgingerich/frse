@@ -171,6 +171,12 @@ fn parse_clean_radix(fp: FramedPage<'_>) -> Option<ParsedRadixMeta> {
 }
 
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
+    if let Some(const_len) = fp.row_lens().ok().and_then(|l| l.constant_value()) {
+        let clen = const_len as usize;
+        if (!is_prefix && query.len() != clen) || (is_prefix && query.len() > clen) {
+            return false;
+        }
+    }
     let cp = fp.const_prefix();
     if !cp.is_empty() {
         if query.is_empty() {
@@ -237,21 +243,131 @@ fn framed_body_might_match(fp: FramedPage<'_>, body: &[u8], is_prefix: bool) -> 
     }
 }
 
+pub(super) type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+pub(super) fn strip_prefix_from_bounds<'a>(
+    prefix: &[u8],
+    lower: Bound<&'a [u8]>,
+    upper: Bound<&'a [u8]>,
+) -> Option<ByteBounds<'a>> {
+    use std::cmp::Ordering;
+    let body_lower = match lower {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(lo) => {
+            let m = prefix.len().min(lo.len());
+            match prefix[..m].cmp(&lo[..m]) {
+                Ordering::Less => return None,
+                Ordering::Greater => Bound::Unbounded,
+                Ordering::Equal if lo.len() <= prefix.len() => Bound::Unbounded,
+                Ordering::Equal => Bound::Included(&lo[prefix.len()..]),
+            }
+        }
+        Bound::Excluded(lo) => {
+            let m = prefix.len().min(lo.len());
+            match prefix[..m].cmp(&lo[..m]) {
+                Ordering::Less => return None,
+                Ordering::Greater => Bound::Unbounded,
+                Ordering::Equal if lo.len() < prefix.len() => Bound::Unbounded,
+                Ordering::Equal if lo.len() == prefix.len() => Bound::Excluded(b"".as_slice()),
+                Ordering::Equal => Bound::Excluded(&lo[prefix.len()..]),
+            }
+        }
+    };
+    let body_upper = match upper {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(hi) => {
+            let m = prefix.len().min(hi.len());
+            match prefix[..m].cmp(&hi[..m]) {
+                Ordering::Greater => return None,
+                Ordering::Less => Bound::Unbounded,
+                Ordering::Equal if hi.len() < prefix.len() => return None,
+                Ordering::Equal if hi.len() == prefix.len() => Bound::Included(b"".as_slice()),
+                Ordering::Equal => Bound::Included(&hi[prefix.len()..]),
+            }
+        }
+        Bound::Excluded(hi) => {
+            let m = prefix.len().min(hi.len());
+            match prefix[..m].cmp(&hi[..m]) {
+                Ordering::Greater => return None,
+                Ordering::Less => Bound::Unbounded,
+                Ordering::Equal if hi.len() <= prefix.len() => return None,
+                Ordering::Equal => Bound::Excluded(&hi[prefix.len()..]),
+            }
+        }
+    };
+    Some((body_lower, body_upper))
+}
+
+fn first_byte_domain_overlaps(
+    (min_b, max_b): (u8, u8),
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> bool {
+    let min_slice = [min_b];
+    let upper_ok = match upper {
+        Bound::Unbounded => true,
+        Bound::Included(hi) => &min_slice[..] <= hi,
+        Bound::Excluded(hi) => &min_slice[..] < hi,
+    };
+    if !upper_ok {
+        return false;
+    }
+    let Some(next_b) = max_b.checked_add(1) else {
+        return true;
+    };
+    let hi_next = [next_b];
+    match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) | Bound::Excluded(lo) => lo < &hi_next[..],
+    }
+}
+
+fn body_first_byte_bounds(fp: FramedPage<'_>) -> Option<(u8, u8)> {
+    let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
+    match fp.layout.residuals {
+        ResidualLayout::Radix {
+            mode,
+            meta,
+            exceptions: None,
+            ..
+        } => {
+            let parsed = ParsedRadixMeta::parse(mode, fp.slice(meta)).ok()?;
+            match parsed {
+                ParsedRadixMeta::Nibble16 { alphabet } => Some(alphabet.min_max_byte()),
+                ParsedRadixMeta::Radix64 { alphabet } => Some(alphabet.min_max_byte()),
+                ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } if !is_delta16 => {
+                    skeleton.first_byte_bounds(&alphabet)
+                }
+                ParsedRadixMeta::SkeletonNibble16 { .. } => None,
+            }
+        }
+        ResidualLayout::Symbol { symbol_table, .. } => {
+            fp.with_symbol_table(symbol_table, |table| table.present_bytes().min_max_byte())
+        }
+        _ => None,
+    }
+}
+
 fn framed_might_contain_range(
     fp: FramedPage<'_>,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> bool {
     let cp = fp.const_prefix();
-    if !cp.is_empty() {
+    let (body_lo, body_hi) = if !cp.is_empty() {
         if fp.layout.header.const_prefix_allows_empty()
             && bounds_overlap_min_max(lower, upper, b"", b"")
         {
             return true;
         }
-        return prefix_domain_overlaps_range(cp, lower, upper);
-    }
-    if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
+        if !prefix_domain_overlaps_range(cp, lower, upper) {
+            return false;
+        }
+        let Some(stripped) = strip_prefix_from_bounds(cp, lower, upper) else {
+            return false;
+        };
+        stripped
+    } else if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
         let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
             return true;
         };
@@ -259,11 +375,26 @@ fn framed_might_contain_range(
             let p = rmp.prefix(id);
             p.is_empty() || prefix_domain_overlaps_range(p, lower, upper)
         });
+    } else {
+        (lower, upper)
+    };
+    let const_len = fp.row_lens().ok().and_then(|l| l.constant_value());
+    let body_can_be_empty = const_len.is_none_or(|c| (c as usize) <= cp.len());
+    if body_can_be_empty && bounds_overlap_min_max(body_lo, body_hi, b"", b"") {
+        return true;
     }
-    true
+    let Some(byte_bounds) = body_first_byte_bounds(fp) else {
+        return true;
+    };
+    first_byte_domain_overlaps(byte_bounds, body_lo, body_hi)
 }
 
 fn framed_might_contain_substring(fp: FramedPage<'_>, needle: &[u8]) -> bool {
+    if let Some(const_len) = fp.row_lens().ok().and_then(|l| l.constant_value())
+        && needle.len() > const_len as usize
+    {
+        return false;
+    }
     let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
     if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
         let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
@@ -514,27 +645,44 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
 }
 
 fn compute_min_max_framed(page: FrsePage<'_>, row_count: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    const TILE_ROWS: u32 = 256;
+    let validity = page.validity_bitmap();
+    let total_rows = page.row_count();
     let mut data = Vec::new();
     let mut offsets = Vec::new();
-    page.decode().all(&mut data, &mut offsets);
-    let validity = page.validity_bitmap();
-    let mut min_val: Option<&[u8]> = None;
-    let mut max_val: Option<&[u8]> = None;
-    for r in 0..row_count {
-        if !is_valid_bit(validity, r) {
-            continue;
+    let mut min_val: Option<Vec<u8>> = None;
+    let mut max_val: Option<Vec<u8>> = None;
+    let mut tile_start = 0u32;
+    while tile_start < total_rows {
+        let tile_end = tile_start.saturating_add(TILE_ROWS).min(total_rows);
+        page.decode()
+            .range(tile_start..tile_end, &mut data, &mut offsets)
+            .expect("validated framed page tile range is in bounds");
+        let tile_len = (tile_end - tile_start) as usize;
+        for local in 0..tile_len {
+            let r = tile_start as usize + local;
+            if r >= row_count || !is_valid_bit(validity, r) {
+                continue;
+            }
+            let slice = &data[offsets[local] as usize..offsets[local + 1] as usize];
+            match &mut min_val {
+                None => min_val = Some(slice.to_vec()),
+                Some(cur) if slice < cur.as_slice() => {
+                    cur.clear();
+                    cur.extend_from_slice(slice);
+                }
+                Some(_) => {}
+            }
+            match &mut max_val {
+                None => max_val = Some(slice.to_vec()),
+                Some(cur) if slice > cur.as_slice() => {
+                    cur.clear();
+                    cur.extend_from_slice(slice);
+                }
+                Some(_) => {}
+            }
         }
-        let slice = &data[offsets[r] as usize..offsets[r + 1] as usize];
-        min_val = Some(match min_val {
-            None => slice,
-            Some(cur) => cur.min(slice),
-        });
-        max_val = Some(match max_val {
-            None => slice,
-            Some(cur) => cur.max(slice),
-        });
+        tile_start = tile_end;
     }
-    min_val
-        .zip(max_val)
-        .map(|(lo, hi)| (lo.to_vec(), hi.to_vec()))
+    min_val.zip(max_val)
 }

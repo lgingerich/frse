@@ -23,7 +23,7 @@ use crate::codecs::row_lz::{RowLzPayloadView, decode_row_lz, decode_row_lz_prefi
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
-    BITMAP_WORD_BITS, BYTE_BIT_MASK, BYTE_SHIFT, is_valid_bit, word_tail_mask,
+    BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, is_valid_bit, word_tail_mask,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -286,11 +286,102 @@ impl<'a> PageDecoder<'a> {
         if all_selected {
             return self.range(range, output, row_offsets);
         }
+        if selected_count == 0 || self.page.total_raw_bytes() == 0 {
+            output.clear();
+            row_offsets.clear();
+            row_offsets.resize(selected_count + 1, 0);
+            return Ok(());
+        }
+        // On compressed `Framed` pages (`Symbol`, `Radix`, `RowLz`), bulk SIMD tile decode runs
+        // ~3-4x faster per row than scalar `indices` gather, while L1 compaction is ~30 GB/s.
+        // Switch to adaptive 256-row tiled bulk-decode + compact once selectivity >= 25%.
+        if selected_count.saturating_mul(4) >= range_len
+            && let PageKind::Framed(fp) = self.page.kind()
+            && !matches!(
+                fp.layout.residuals,
+                ResidualLayout::Raw { .. } | ResidualLayout::Empty
+            )
+        {
+            return self.mask_range_tiled(
+                fp,
+                range,
+                (selection_mask, selected_count),
+                output,
+                row_offsets,
+            );
+        }
         let mut selected_ids = Vec::with_capacity(selected_count);
         for bit_idx in MaskBitIter::new(selection_mask, range_len) {
             selected_ids.push(range.start + narrow::<u32, _>(bit_idx));
         }
         self.indices(&selected_ids, output, row_offsets)
+    }
+
+    fn mask_range_tiled(
+        &self,
+        fp: FramedPage<'_>,
+        range: Range<u32>,
+        (selection_mask, selected_count): (&[u64], usize),
+        output: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+    ) -> Result<(), FrseError> {
+        const TILE_WORDS: usize = 4;
+        const TILE_ROWS: usize = TILE_WORDS * BITMAP_WORD_BITS;
+        const TILE_MAX_BYTES: usize = 256 * 1024;
+
+        let lens = fp.row_lens()?;
+        let range_len = (range.end - range.start) as usize;
+        let est_bytes = (u64::from(self.page.total_raw_bytes()) * selected_count as u64)
+            / u64::from(self.page.row_count().max(1));
+        output.clear();
+        output.reserve(u64_to_usize(est_bytes));
+        row_offsets.clear();
+        row_offsets.reserve(selected_count + 1);
+        row_offsets.push(0);
+
+        let mut tile_data = Vec::new();
+        let mut tile_offs = Vec::new();
+        let mut sparse_ids = Vec::with_capacity(TILE_ROWS);
+        let mut tile_rel = 0usize;
+        while tile_rel < range_len {
+            let tile_len = (range_len - tile_rel).min(TILE_ROWS);
+            let tile_word_start = tile_rel >> BITMAP_WORD_SHIFT;
+            let tile_words = tile_len.div_ceil(BITMAP_WORD_BITS);
+            let tile_mask = &selection_mask[tile_word_start..tile_word_start + tile_words];
+            let tile_sel = count_tile_mask_bits(tile_mask, tile_len);
+            if tile_sel == 0 {
+                tile_rel += tile_len;
+                continue;
+            }
+            let tile_start = range.start + narrow::<u32, _>(tile_rel);
+            let tile_end = tile_start + narrow::<u32, _>(tile_len);
+            if tile_sel == tile_len {
+                let base = output.len();
+                self.append_range(tile_start..tile_end, output, &mut tile_offs)?;
+                for &off in &tile_offs[1..] {
+                    row_offsets.push(checked_next_offset(base, off as usize)?);
+                }
+            } else {
+                let tile_bytes = (lens.offset_at(tile_end as usize)
+                    - lens.offset_at(tile_start as usize))
+                    as usize;
+                if tile_sel.saturating_mul(4) >= tile_len && tile_bytes <= TILE_MAX_BYTES {
+                    self.range(tile_start..tile_end, &mut tile_data, &mut tile_offs)?;
+                    compact_masked_tile(
+                        (&tile_data, &tile_offs),
+                        tile_mask,
+                        tile_len,
+                        output,
+                        row_offsets,
+                    )?;
+                } else {
+                    collect_tile_ids(tile_start, tile_mask, tile_len, &mut sparse_ids);
+                    decode_indices_framed(fp, &sparse_ids, output, row_offsets)?;
+                }
+            }
+            tile_rel += tile_len;
+        }
+        Ok(())
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
@@ -2400,6 +2491,56 @@ fn precompute_gather_offsets(
         row_offsets.push(next);
     }
     Ok(pos - base_len)
+}
+
+#[inline]
+fn count_tile_mask_bits(tile_mask: &[u64], tile_len: usize) -> usize {
+    let mut total = 0usize;
+    for (w, &word) in tile_mask.iter().enumerate() {
+        let bits = (tile_len - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+        total += (word & word_tail_mask(bits)).count_ones() as usize;
+    }
+    total
+}
+
+#[inline]
+fn collect_tile_ids(tile_start: u32, tile_mask: &[u64], tile_len: usize, out: &mut Vec<u32>) {
+    out.clear();
+    for (w, &word) in tile_mask.iter().enumerate() {
+        let word_base = w * BITMAP_WORD_BITS;
+        let bits = (tile_len - word_base).min(BITMAP_WORD_BITS);
+        let mut m = word & word_tail_mask(bits);
+        while m != 0 {
+            let lane = m.trailing_zeros() as usize;
+            m &= m - 1;
+            out.push(tile_start + narrow::<u32, _>(word_base + lane));
+        }
+    }
+}
+
+#[inline]
+fn compact_masked_tile(
+    (tile_data, tile_offs): (&[u8], &[u32]),
+    tile_mask: &[u64],
+    tile_len: usize,
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+) -> Result<(), FrseError> {
+    for (w, &word) in tile_mask.iter().enumerate() {
+        let word_base = w * BITMAP_WORD_BITS;
+        let bits = (tile_len - word_base).min(BITMAP_WORD_BITS);
+        let mut m = word & word_tail_mask(bits);
+        while m != 0 {
+            let lane = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let local = word_base + lane;
+            let s = tile_offs[local] as usize;
+            let e = tile_offs[local + 1] as usize;
+            output.extend_from_slice(&tile_data[s..e]);
+            row_offsets.push(checked_next_offset(output.len(), 0)?);
+        }
+    }
+    Ok(())
 }
 
 fn decode_indices_framed(

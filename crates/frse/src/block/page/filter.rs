@@ -15,7 +15,7 @@ use std::ops::{Bound, ControlFlow, Range};
 
 use fearless_simd::{Level, dispatch};
 
-use super::prune::is_empty_range;
+use super::prune::{is_empty_range, strip_prefix_from_bounds};
 use super::{
     FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta,
     RADIX_MULTI_PREFIX_MAX, RadixGroupBuf, RadixGroupCtx, RadixMultiPrefixView, SymbolPayloadView,
@@ -68,6 +68,7 @@ struct QueryScratch {
     between_verdicts: Cell<Vec<BetweenVerdict>>,
     like_cand: Cell<Vec<u64>>,
     like_scratch: Cell<Vec<u64>>,
+    dict_hits: Cell<Vec<u64>>,
 }
 
 impl QueryScratch {
@@ -80,6 +81,7 @@ impl QueryScratch {
             between_verdicts: Cell::new(Vec::new()),
             like_cand: Cell::new(Vec::new()),
             like_scratch: Cell::new(Vec::new()),
+            dict_hits: Cell::new(Vec::new()),
         }
     }
 }
@@ -573,14 +575,18 @@ fn filter_whole_dict_delegated(
     out: &mut [u64],
     eval_dict: impl FnOnce(PageFilter<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
 ) -> Result<(), FrseError> {
-    let mut hit_bits = Vec::new();
-    eval_dict(wd.dict_page().filter(), &mut hit_bits)?;
-    if hit_bits.iter().all(|&w| w == 0) {
-        return Ok(());
-    }
-    project_whole_dict(wd, scope, |ids, active| {
-        ids.filter_hit_set(&hit_bits, active, out);
-    })
+    with_query_scratch(
+        |s| &s.dict_hits,
+        |hit_bits| {
+            eval_dict(wd.dict_page().filter(), hit_bits)?;
+            if hit_bits.iter().all(|&w| w == 0) {
+                return Ok(());
+            }
+            project_whole_dict(wd, scope, |ids, active| {
+                ids.filter_hit_set(hit_bits, active, out);
+            })
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -736,62 +742,6 @@ fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: bool) -> bo
     } else {
         PreparedSubstring::<false>::new(needle).contains(haystack)
     }
-}
-
-type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
-
-/// Strip a known non-empty (or empty) leading `prefix` from `(lower, upper)` bounds.
-#[inline]
-fn strip_prefix_from_bounds<'b>(
-    prefix: &[u8],
-    lower: Bound<&'b [u8]>,
-    upper: Bound<&'b [u8]>,
-) -> Option<ByteBounds<'b>> {
-    let body_lower = match lower {
-        Bound::Unbounded => Bound::Unbounded,
-        Bound::Included(lo) => {
-            let m = prefix.len().min(lo.len());
-            match prefix[..m].cmp(&lo[..m]) {
-                Ordering::Less => return None,
-                Ordering::Greater => Bound::Unbounded,
-                Ordering::Equal if lo.len() <= prefix.len() => Bound::Unbounded,
-                Ordering::Equal => Bound::Included(&lo[prefix.len()..]),
-            }
-        }
-        Bound::Excluded(lo) => {
-            let m = prefix.len().min(lo.len());
-            match prefix[..m].cmp(&lo[..m]) {
-                Ordering::Less => return None,
-                Ordering::Greater => Bound::Unbounded,
-                Ordering::Equal if lo.len() < prefix.len() => Bound::Unbounded,
-                Ordering::Equal if lo.len() == prefix.len() => Bound::Excluded(b"".as_slice()),
-                Ordering::Equal => Bound::Excluded(&lo[prefix.len()..]),
-            }
-        }
-    };
-    let body_upper = match upper {
-        Bound::Unbounded => Bound::Unbounded,
-        Bound::Included(hi) => {
-            let m = prefix.len().min(hi.len());
-            match prefix[..m].cmp(&hi[..m]) {
-                Ordering::Greater => return None,
-                Ordering::Less => Bound::Unbounded,
-                Ordering::Equal if hi.len() < prefix.len() => return None,
-                Ordering::Equal if hi.len() == prefix.len() => Bound::Included(b"".as_slice()),
-                Ordering::Equal => Bound::Included(&hi[prefix.len()..]),
-            }
-        }
-        Bound::Excluded(hi) => {
-            let m = prefix.len().min(hi.len());
-            match prefix[..m].cmp(&hi[..m]) {
-                Ordering::Greater => return None,
-                Ordering::Less => Bound::Unbounded,
-                Ordering::Equal if hi.len() <= prefix.len() => return None,
-                Ordering::Equal => Bound::Excluded(&hi[prefix.len()..]),
-            }
-        }
-    };
-    Some((body_lower, body_upper))
 }
 
 fn filter_framed_by_row_len(

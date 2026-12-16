@@ -186,6 +186,19 @@ impl<const N: usize> Alphabet<N> {
             .count()
     }
 
+    /// Smallest and largest byte value present in this canonical alphabet.
+    #[inline]
+    #[must_use]
+    pub(crate) fn min_max_byte(&self) -> (u8, u8) {
+        let mut lo = u8::MAX;
+        let mut hi = 0u8;
+        for &b in &self.digit_bytes[..self.digits()] {
+            lo = lo.min(b);
+            hi = hi.max(b);
+        }
+        (lo, hi)
+    }
+
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         out.extend_bytes(&self.digit_bytes);
     }
@@ -803,6 +816,21 @@ impl SkeletonTemplate {
     #[must_use]
     pub(crate) fn is_ascii(&self) -> bool {
         self.template_bytes.is_ascii()
+    }
+
+    /// Exact `(min, max)` bounds on byte 0 of any row matching this skeleton template.
+    #[inline]
+    #[must_use]
+    pub(crate) fn first_byte_bounds(&self, alphabet: &Alphabet16) -> Option<(u8, u8)> {
+        if self.total_len == 0 {
+            return None;
+        }
+        if (self.constant_mask & 1) != 0 {
+            let b = self.template_bytes[0];
+            Some((b, b))
+        } else {
+            Some(alphabet.min_max_byte())
+        }
     }
 
     /// True iff `byte` matches one of this skeleton's constant delimiter bytes (exact or ASCII-CI).
