@@ -202,8 +202,11 @@ impl NfaFilter<'_> {
     #[inline(always)]
     #[must_use]
     fn scan_u8_find(&self, compressed: &[u8], mut state: u32) -> Option<usize> {
+        if self.pattern_len == 0 {
+            return Some(0);
+        }
         if compressed.is_empty() || self.nfa_masks.is_empty() {
-            return (self.pattern_len == 0).then_some(0);
+            return None;
         }
         if state == 0 && self.no_start_symbols {
             return None;
@@ -258,8 +261,11 @@ impl NfaFilter<'_> {
         }: Range<usize>,
         mut state: u32,
     ) -> Option<usize> {
+        if self.pattern_len == 0 {
+            return Some(token_index);
+        }
         if token_index >= token_end {
-            return (self.pattern_len == 0).then_some(token_index);
+            return None;
         }
         if state == 0 && self.no_start_symbols {
             return None;
@@ -359,7 +365,7 @@ impl NfaFilter<'_> {
         let mut matched_any = false;
         while tok_idx < tokens.end && pos < target_pos {
             let code = symbol_table.token_at(payload, tok_idx);
-            for &byte in symbol_table.phrase(code) {
+            for &byte in symbol_table.any_phrase(code) {
                 let next = ((state << 1) | 1) & self.char_mask[usize::from(byte)];
                 let hit = (next & accept_bit) != 0;
                 state = next & self.state_mask;
@@ -1502,6 +1508,187 @@ mod tests {
                     prop_assert_eq!(nfa.nfa_masks[index], expected_mask);
                     prop_assert_eq!(nfa.start_flags[index], expected_start);
                 }
+            }
+        }
+    }
+
+    /// Build a `U8` or `U12` `SymbolTable` with body phrases and optional token-0 `LongPrefix`es.
+    fn table_with_width_and_long_prefixes(
+        width: SymbolWidth,
+        body_phrases: &[&[u8]],
+        long_prefixes: &[&[u8]],
+    ) -> SymbolTable {
+        let total = body_phrases.len() + long_prefixes.len();
+        let capacity = symbol_table_capacity(width, total);
+        let mut lens_pad = vec![0u8; capacity];
+        let mut table16 = vec![[0u8; 16]; capacity];
+        for (index, phrase) in body_phrases.iter().enumerate() {
+            lens_pad[index] = narrow(phrase.len());
+            table16[index][..phrase.len()].copy_from_slice(phrase);
+        }
+        let len_max = body_phrases.iter().map(|p| p.len()).max().unwrap_or(0);
+        let (prefix_offsets, prefix_bytes) = if long_prefixes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut offsets = Vec::with_capacity(long_prefixes.len() + 1);
+            let mut bytes = Vec::new();
+            offsets.push(0u32);
+            for lp in long_prefixes {
+                bytes.extend_from_slice(lp);
+                offsets.push(narrow(bytes.len()));
+            }
+            (offsets, bytes)
+        };
+        SymbolTable::new_with_long_prefixes(
+            width,
+            lens_pad,
+            table16,
+            narrow(body_phrases.len()),
+            narrow(len_max),
+            (prefix_offsets, prefix_bytes),
+        )
+    }
+
+    /// Pack symbol codes into a `U8` or continuous `U12` payload.
+    fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
+        match width {
+            SymbolWidth::U8 => codes.iter().map(|&c| narrow(c)).collect(),
+            SymbolWidth::U12 => {
+                let mut out = Vec::with_capacity(codes.len() + codes.len().div_ceil(2));
+                let (pairs, remainder) = codes.as_chunks::<2>();
+                for &[c0, c1] in pairs {
+                    out.push(narrow(c0 & 0xFF));
+                    out.push(narrow(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
+                    out.push(narrow((c1 >> 4) & 0xFF));
+                }
+                if let Some(&c0) = remainder.first() {
+                    out.push(narrow(c0 & 0xFF));
+                    out.push(narrow((c0 >> 8) & 0x0F));
+                }
+                out
+            }
+        }
+    }
+
+    #[test]
+    fn nfa_empty_pattern_matches_empty_and_non_empty_u8_and_u12_streams() {
+        let mut masks = Vec::new();
+        let mut starts = Vec::new();
+
+        // Empty SymbolTable with empty stream.
+        let empty_table = SymbolTable::empty();
+        let empty_nfa = empty_table.build_nfa_filter(b"", &mut masks, &mut starts);
+        assert_eq!(
+            empty_nfa.scan_tokens_find(&empty_table, &[], 0..0, 0),
+            Some(0)
+        );
+        assert!(empty_nfa.scan_tokens(&empty_table, &[], 0..0, 0));
+
+        let phrases: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b"delta"];
+        for width in [SymbolWidth::U8, SymbolWidth::U12] {
+            let table = table_with_width_and_long_prefixes(width, phrases, &[]);
+            let stream = encode_tokens(width, &[0, 1, 2, 3, 0, 1, 2, 3, 1]);
+            for ignore_case in [false, true] {
+                let nfa = if ignore_case {
+                    table.build_nfa_filter_ignore_ascii_case(b"", &mut masks, &mut starts)
+                } else {
+                    table.build_nfa_filter(b"", &mut masks, &mut starts)
+                };
+                // Empty and non-empty token ranges (even and odd start offsets for U12) must
+                // all return `Some(range.start)` regardless of incoming NFA state.
+                for range in [0..0, 3..3, 0..1, 0..9, 1..6, 2..9] {
+                    for init_state in [0u32, 1u32] {
+                        assert_eq!(
+                            nfa.scan_tokens_find(&table, &stream, range.clone(), init_state),
+                            Some(range.start),
+                            "width={width:?} ci={ignore_case} range={range:?} state={init_state}"
+                        );
+                        assert!(nfa.scan_tokens(&table, &stream, range.clone(), init_state));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nfa_step_tokens_prefix_handles_long_prefix_token() {
+        // Body codes: 0 = "tail", 1 = "xyz"; LongPrefix code: 2 = 21-byte prefix.
+        let long_prefix = b"https://example.org/p";
+        assert!(long_prefix.len() >= crate::codecs::symbol::LONG_PREFIX_LEN_MIN);
+        let body: &[&[u8]] = &[b"tail", b"xyz"];
+
+        for width in [SymbolWidth::U8, SymbolWidth::U12] {
+            let table = table_with_width_and_long_prefixes(width, body, &[long_prefix]);
+            let lp_code = usize::from(table.body_count());
+            let stream = encode_tokens(width, &[lp_code, 0, 1]);
+            let mut masks = Vec::new();
+            let mut starts = Vec::new();
+
+            // Case 1: needle matches inside the LongPrefix before `target_pos`.
+            {
+                let nfa = table.build_nfa_filter(b"example", &mut masks, &mut starts);
+                let target_pos = 18usize;
+                let mut state_at = vec![0u32; target_pos + 1];
+                let mut match_end = usize::MAX;
+                let (next_tok, end_state, matched_any) = nfa.step_tokens_prefix(
+                    &table,
+                    &stream,
+                    0..3,
+                    (0, target_pos),
+                    (0, &mut state_at, &mut match_end),
+                );
+                assert_eq!(next_tok, 1, "width={width:?}");
+                assert!(matched_any, "width={width:?}");
+                // "https://example" ends at 1-based byte position 15 (<= target_pos).
+                assert_eq!(match_end, 15, "width={width:?}");
+                assert_eq!(end_state, nfa.eval_tail_state(long_prefix));
+                for pos in 1..=target_pos {
+                    assert_eq!(state_at[pos], nfa.eval_tail_state(&long_prefix[..pos]));
+                }
+            }
+
+            // Case 2: needle crosses the boundary from LongPrefix (token 0) into body token 1 ("tail").
+            {
+                let nfa = table.build_nfa_filter(b"/ptail", &mut masks, &mut starts);
+                let target_pos = 10usize;
+                let mut state_at = vec![0u32; target_pos + 1];
+                let mut match_end = usize::MAX;
+                let (next_tok, end_state, matched_any) = nfa.step_tokens_prefix(
+                    &table,
+                    &stream,
+                    0..3,
+                    (0, target_pos),
+                    (0, &mut state_at, &mut match_end),
+                );
+                assert_eq!(next_tok, 1, "width={width:?}");
+                assert!(!matched_any, "width={width:?}");
+                assert_eq!(match_end, usize::MAX, "width={width:?}");
+                assert_eq!(end_state, nfa.eval_tail_state(long_prefix));
+                assert_ne!(end_state, 0, "LongPrefix must leave '/p' suffix state live");
+                // Continuing with `scan_tokens` over remaining tokens `[0 ("tail"), 1 ("xyz")]`
+                // completes the boundary-crossing match; without token 0 ("tail") it does not match.
+                assert!(nfa.scan_tokens(&table, &stream, next_tok..3, end_state));
+                assert!(!nfa.scan_tokens(&table, &stream, 2..3, end_state));
+            }
+
+            // Case 3: needle finishes inside LongPrefix AFTER `target_pos` (token 0 overshoots
+            // `target_pos`): `matched_any` is true, `match_end` stays `usize::MAX`.
+            {
+                let nfa = table.build_nfa_filter(b".org/p", &mut masks, &mut starts);
+                let target_pos = 12usize;
+                let mut state_at = vec![0u32; target_pos + 1];
+                let mut match_end = usize::MAX;
+                let (next_tok, end_state, matched_any) = nfa.step_tokens_prefix(
+                    &table,
+                    &stream,
+                    0..3,
+                    (0, target_pos),
+                    (0, &mut state_at, &mut match_end),
+                );
+                assert_eq!(next_tok, 1, "width={width:?}");
+                assert!(matched_any, "width={width:?}");
+                assert_eq!(match_end, usize::MAX, "width={width:?}");
+                assert_eq!(end_state, nfa.eval_tail_state(long_prefix));
             }
         }
     }

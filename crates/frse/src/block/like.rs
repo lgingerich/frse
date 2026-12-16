@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use crate::util::bytes::PreparedSubstring;
+use crate::util::bytes::{NeedlePlan, PreparedSubstring};
 use crate::util::{narrow, u64_to_usize};
 
 /// Necessary literal condition extracted from a complex SQL `LIKE` pattern.
@@ -291,12 +291,12 @@ impl LiteralSegments {
 }
 
 /// Match `haystack` against `%`-separated literal segments in `O(|haystack| + |pattern|)` time
-/// using precomputed linear-time [`PreparedSubstring`] matchers.
+/// using precomputed linear-time [`NeedlePlan`] / [`PreparedSubstring`] matchers.
 fn match_literal_segments<const IGNORE_ASCII_CASE: bool>(
     haystack: &[u8],
     anchored_start: bool,
     anchored_end: bool,
-    matchers: &[PreparedSubstring<'_, IGNORE_ASCII_CASE>],
+    segments: &[(Vec<u8>, NeedlePlan)],
 ) -> bool {
     let slice_eq = |left: &[u8], right: &[u8]| {
         if IGNORE_ASCII_CASE {
@@ -305,16 +305,16 @@ fn match_literal_segments<const IGNORE_ASCII_CASE: bool>(
             left == right
         }
     };
-    if matchers.is_empty() {
+    if segments.is_empty() {
         return !(anchored_start && anchored_end) || haystack.is_empty();
     }
     let mut start = 0usize;
     let mut end = haystack.len();
     let mut first_idx = 0usize;
-    let mut last_idx = matchers.len();
+    let mut last_idx = segments.len();
 
     if anchored_start {
-        let lit = matchers[0].as_bytes();
+        let lit = segments[0].0.as_slice();
         if haystack.len() < lit.len() || !slice_eq(&haystack[..lit.len()], lit) {
             return false;
         }
@@ -322,7 +322,7 @@ fn match_literal_segments<const IGNORE_ASCII_CASE: bool>(
         first_idx = 1;
     }
     if anchored_end && last_idx > first_idx {
-        let lit = matchers[last_idx - 1].as_bytes();
+        let lit = segments[last_idx - 1].0.as_slice();
         if end - start < lit.len() || !slice_eq(&haystack[end - lit.len()..end], lit) {
             return false;
         }
@@ -332,11 +332,12 @@ fn match_literal_segments<const IGNORE_ASCII_CASE: bool>(
         return start == end;
     }
 
-    for matcher in &matchers[first_idx..last_idx] {
+    for (seg, plan) in &segments[first_idx..last_idx] {
+        let matcher = PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(seg.as_slice(), *plan);
         let Some(rel) = matcher.find(&haystack[start..end]) else {
             return false;
         };
-        start += rel + matcher.as_bytes().len();
+        start += rel + seg.len();
     }
     true
 }
@@ -354,6 +355,9 @@ fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[L
         if pi < tokens.len() {
             match tokens[pi] {
                 LikeToken::AnySeq => {
+                    if pi + 1 == tokens.len() {
+                        return true;
+                    }
                     star_pi = Some(pi);
                     star_si = si;
                     pi += 1;
@@ -379,7 +383,16 @@ fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[L
             }
         }
         if let Some(sp) = star_pi {
-            star_si += next_char_len(&haystack[star_si..]);
+            // Advance `%` by full UTF-8 characters when `_` immediately follows so `%_` never
+            // splits a multi-byte character into continuation bytes; otherwise advance by 1 byte
+            // so `%` + literal byte matches binary continuation bytes consistently with
+            // `EndsWith`, `Contains`, and `match_literal_segments`.
+            let step = if tokens.get(sp + 1) == Some(&LikeToken::AnyChar) {
+                next_char_len(&haystack[star_si..])
+            } else {
+                1
+            };
+            star_si += step;
             si = star_si;
             pi = sp + 1;
         } else {
@@ -403,7 +416,7 @@ enum CompiledLikeMatcherInner {
     Segments {
         anchored_start: bool,
         anchored_end: bool,
-        segments: Vec<Vec<u8>>,
+        segments: Vec<(Vec<u8>, NeedlePlan)>,
         min_len: usize,
     },
     /// General token matcher supporting `_` UTF-8 character wildcards.
@@ -418,10 +431,18 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     #[must_use]
     pub(in crate::block) fn compile(pattern: &[u8]) -> Self {
         if let Some(lit) = LiteralSegments::try_from_pattern(pattern) {
+            let segments = lit
+                .segments
+                .into_iter()
+                .map(|seg| {
+                    let plan = NeedlePlan::new::<IGNORE_ASCII_CASE>(&seg);
+                    (seg, plan)
+                })
+                .collect();
             Self(CompiledLikeMatcherInner::Segments {
                 anchored_start: lit.anchored_start,
                 anchored_end: lit.anchored_end,
-                segments: lit.segments,
+                segments,
                 min_len: u64_to_usize(lit.min_len),
             })
         } else {
@@ -453,18 +474,12 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                 anchored_end,
                 segments,
                 ..
-            } => {
-                let matchers: Vec<PreparedSubstring<'_, IGNORE_ASCII_CASE>> = segments
-                    .iter()
-                    .map(|seg| PreparedSubstring::new(seg.as_slice()))
-                    .collect();
-                match_literal_segments::<IGNORE_ASCII_CASE>(
-                    haystack,
-                    *anchored_start,
-                    *anchored_end,
-                    &matchers,
-                )
-            }
+            } => match_literal_segments::<IGNORE_ASCII_CASE>(
+                haystack,
+                *anchored_start,
+                *anchored_end,
+                segments,
+            ),
             CompiledLikeMatcherInner::Tokens { tokens, .. } => {
                 like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
             }
@@ -873,5 +888,89 @@ mod tests {
             .like(b"%__A_", &mut bitmap)
             .expect("ilike");
         assert_eq!(bitmap, vec![0b10u64]);
+    }
+
+    #[test]
+    fn like_percent_continuation_byte_consistent_across_literal_and_underscore_paths() {
+        // "éa" = [0xC3, 0xA9, b'a'], "aé" = [b'a', 0xC3, 0xA9], "é" = [0xC3, 0xA9].
+        let rows: &[Option<&[u8]>] = &[
+            Some("éa".as_bytes()),
+            Some("éA".as_bytes()),
+            Some("aé".as_bytes()),
+            Some("Aé".as_bytes()),
+            Some("é".as_bytes()),
+        ];
+        let buf = encode_opt(rows);
+        let page = buf.as_page();
+
+        // Continuation-byte patterns with `%` alone, literal+`%`, and `%`+`_` must agree
+        // across `EndsWith`, `LiteralSegments`, `like_tokens_match`, `CompiledLikeMatcher`,
+        // `PageFilter::like`, `PagePruner::might_contain_like`, and `expected_bitmap`.
+        let patterns: &[&[u8]] = &[
+            &[b'%', 0xA9, b'a'],
+            &[b'%', 0xA9, b'_'],
+            &[b'%', 0xA9, b'_', b'_'],
+            &[b'%', 0xA9],
+            &[b'a', b'%', 0xA9],
+            &[b'_', b'%', 0xA9],
+            b"%_",
+            b"%__",
+            b"%___",
+        ];
+        verify_page_like_patterns(&buf, rows, patterns, &[None]);
+
+        // Pin exact expected matches explicitly so both oracle and page filter are checked
+        // against ground truth.
+        let mut bitmap = Vec::new();
+        // "éa" (row 0) matches `&[b'%', 0xA9, b'a']`; "éa" (0) and "éA" (1) match `&[b'%', 0xA9, b'_']`.
+        page.filter()
+            .like(&[b'%', 0xA9, b'a'], &mut bitmap)
+            .expect("like %0xA9a");
+        assert_eq!(bitmap, vec![0b00001u64]);
+        page.filter()
+            .like(&[b'%', 0xA9, b'_'], &mut bitmap)
+            .expect("like %0xA9_");
+        assert_eq!(bitmap, vec![0b00011u64]);
+        page.filter()
+            .like(&[b'%', 0xA9, b'_', b'_'], &mut bitmap)
+            .expect("like %0xA9__");
+        assert_eq!(bitmap, vec![0u64]);
+
+        // "aé" (row 2) matches `&[b'%', 0xA9]`, `&[b'a', b'%', 0xA9]`, and `&[b'_', b'%', 0xA9]`.
+        page.filter()
+            .like(&[b'%', 0xA9], &mut bitmap)
+            .expect("like %0xA9");
+        assert_eq!(bitmap, vec![0b11100u64]);
+        page.filter()
+            .like(&[b'a', b'%', 0xA9], &mut bitmap)
+            .expect("like a%0xA9");
+        assert_eq!(bitmap, vec![0b00100u64]);
+        page.filter()
+            .like(&[b'_', b'%', 0xA9], &mut bitmap)
+            .expect("like _%0xA9");
+        assert_eq!(bitmap, vec![0b01100u64]);
+
+        // UTF-8 `_` non-splitting is preserved: "é" (row 4) is 1 char, "éa"/"éA"/"aé"/"Aé" are 2 chars.
+        page.filter().like(b"%_", &mut bitmap).expect("like %_");
+        assert_eq!(bitmap, vec![0b11111u64]);
+        page.filter().like(b"%__", &mut bitmap).expect("like %__");
+        assert_eq!(bitmap, vec![0b01111u64]);
+        page.filter().like(b"%___", &mut bitmap).expect("like %___");
+        assert_eq!(bitmap, vec![0u64]);
+
+        // Verify `CompiledLikeMatcher` directly on both `Segments` and `Tokens` paths.
+        assert!(
+            CompiledLikeMatcher::<false>::compile(&[b'%', 0xA9, b'a']).matches("éa".as_bytes())
+        );
+        assert!(
+            CompiledLikeMatcher::<false>::compile(&[b'%', 0xA9, b'_']).matches("éa".as_bytes())
+        );
+        assert!(
+            CompiledLikeMatcher::<false>::compile(&[b'_', b'%', 0xA9]).matches("aé".as_bytes())
+        );
+        assert!(!CompiledLikeMatcher::<false>::compile(b"%__").matches("é".as_bytes()));
+        assert!(!CompiledLikeMatcher::<false>::compile(b"%___").matches("éa".as_bytes()));
+        assert!(CompiledLikeMatcher::<true>::compile(&[b'%', 0xA9, b'a']).matches("éA".as_bytes()));
+        assert!(CompiledLikeMatcher::<true>::compile(&[b'a', b'%', 0xA9]).matches("Aé".as_bytes()));
     }
 }

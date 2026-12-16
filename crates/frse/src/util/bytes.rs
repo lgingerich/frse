@@ -459,8 +459,10 @@ impl NeedlePlan {
         Self::new::<false>(needle)
     }
 
+    /// Precompute the Two-Way + SIMD prefilter plan for `needle` (exact or ASCII case-insensitive).
     #[inline]
-    fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
+    #[must_use]
+    pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
         let strategy = if IGNORE_ASCII_CASE {
             TwoWayStrategy::new::<AsciiLowerByte>(needle, ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX)
         } else {
