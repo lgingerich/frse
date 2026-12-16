@@ -20,13 +20,6 @@ const _: () =
     assert!(u8::BITS as usize == 1 << BYTE_SHIFT && BYTE_BIT_MASK == (1 << BYTE_SHIFT) - 1);
 const _: () = assert!(BITMAP_WORD_MASK == BITMAP_WORD_BITS - 1);
 
-/// Clear and zero-initialize `bitmap` to hold `row_count` bits.
-#[inline(always)]
-pub(crate) fn init_bitmap(bitmap: &mut Vec<u64>, row_count: usize) {
-    bitmap.clear();
-    bitmap.resize(row_count.div_ceil(BITMAP_WORD_BITS), 0);
-}
-
 /// Set the bit corresponding to `row_id`.
 #[inline(always)]
 pub(crate) fn set_bit(bitmap: &mut [u64], row_id: usize) {
@@ -103,30 +96,38 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_index: usize, row_coun
     }
 }
 
-/// Rows a filter may emit: enabled in an optional `selection_mask` and valid (non-null) under an
-/// optional Arrow validity bitmap, bounded by `row_count`.
+/// Rows a filter may emit: enabled in an optional `selection_mask` (aligned to `0..(end - start)`),
+/// inside `start..end`, and valid (non-null) under an optional Arrow validity bitmap.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ActiveRows<'a> {
     selection_mask: Option<&'a [u64]>,
     validity: Option<&'a [u8]>,
     row_count: u32,
+    start: u32,
+    end: u32,
 }
 
 impl<'a> ActiveRows<'a> {
-    /// Validate a caller-supplied `selection_mask` against `row_count` once, at the public filter
-    /// boundary, so [`Self::word`] and [`Self::contains`] can index it directly.
+    /// Validate a caller-supplied `selection_mask` against `range.len()` once, at the public
+    /// filter boundary, so [`Self::word`] can index it directly.
     ///
     /// # Errors
     ///
-    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(row_count / 64)`
-    /// words. Longer masks are accepted; words past `row_count` are ignored.
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than `ceil(range.len() / 64)`
+    /// words. Longer masks are accepted; words past `range.len()` are ignored.
     #[inline(always)]
     pub(crate) fn new(
         selection_mask: Option<&'a [u64]>,
         validity: Option<&'a [u8]>,
         row_count: u32,
+        range: std::ops::Range<u32>,
     ) -> Result<Self, FrseError> {
-        let required_words = (row_count as usize).div_ceil(BITMAP_WORD_BITS);
+        debug_assert!(
+            range.start <= range.end && range.end <= row_count,
+            "ActiveRows range must already be validated against row_count"
+        );
+        let range_len = (range.end - range.start) as usize;
+        let required_words = range_len.div_ceil(BITMAP_WORD_BITS);
         if selection_mask.is_some_and(|mask_words| mask_words.len() < required_words) {
             return Err(FrseError::BufferTooSmall {
                 required: required_words as u64,
@@ -136,6 +137,8 @@ impl<'a> ActiveRows<'a> {
             selection_mask,
             validity,
             row_count,
+            start: range.start,
+            end: range.end,
         })
     }
 
@@ -145,22 +148,63 @@ impl<'a> ActiveRows<'a> {
         self.row_count as usize
     }
 
-    /// The `word_index`-th 64-bit active mask word (`selection_mask & validity`, masked to
-    /// `row_count`).
+    /// 64-row group index range overlapping `start..end`.
+    #[inline(always)]
+    pub(crate) const fn group_range(self) -> std::ops::Range<usize> {
+        let start_word = (self.start as usize) >> BITMAP_WORD_SHIFT;
+        let end_word = (self.end as usize).div_ceil(BITMAP_WORD_BITS);
+        start_word..end_word
+    }
+
+    /// The `word_index`-th 64-bit active mask word (`selection_mask & range & validity`) for any
+    /// `word_index` in [`Self::group_range`].
     #[inline(always)]
     pub(crate) fn word(self, word_index: usize) -> u64 {
         let valid_word = validity_word(self.validity, word_index, self.row_count());
-        match self.selection_mask {
-            None => valid_word,
-            Some(mask_words) => valid_word & mask_words[word_index],
+        let start_word = (self.start as usize) >> BITMAP_WORD_SHIFT;
+        let end_word = (self.end as usize).div_ceil(BITMAP_WORD_BITS);
+        let lo_mask = if word_index == start_word {
+            u64::MAX << (self.start & (u64::BITS - 1))
+        } else {
+            u64::MAX
+        };
+        let end_rem = (self.end as usize) & BITMAP_WORD_MASK;
+        let hi_mask = if word_index + 1 == end_word && end_rem != 0 {
+            word_tail_mask(end_rem)
+        } else {
+            u64::MAX
+        };
+        let base_active = valid_word & lo_mask & hi_mask;
+        let Some(mask_words) = self.selection_mask else {
+            return base_active;
+        };
+        let rel = word_index - start_word;
+        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
+        if bit_shift == 0 {
+            return base_active & mask_words[rel];
         }
+        let range_words = ((self.end - self.start) as usize).div_ceil(BITMAP_WORD_BITS);
+        let lo = if rel < range_words {
+            mask_words[rel] << bit_shift
+        } else {
+            0
+        };
+        let hi = if rel > 0 {
+            mask_words[rel - 1] >> (BITMAP_WORD_BITS - bit_shift)
+        } else {
+            0
+        };
+        base_active & (lo | hi)
     }
 
-    /// True iff a selection mask or validity bitmap may exclude rows (otherwise every row is
-    /// active).
+    /// True iff a selection mask, row range, or validity bitmap may exclude rows inside the
+    /// scanned groups (otherwise every row in each group is active).
     #[inline(always)]
     pub(crate) const fn is_masked(self) -> bool {
-        self.selection_mask.is_some() || self.validity.is_some()
+        self.selection_mask.is_some()
+            || self.validity.is_some()
+            || self.start != 0
+            || self.end != self.row_count
     }
 }
 

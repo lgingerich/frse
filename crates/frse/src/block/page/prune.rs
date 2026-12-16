@@ -308,7 +308,7 @@ fn framed_might_contain_substring(fp: FramedPage<'_>, needle: &[u8]) -> bool {
     }
 }
 
-fn is_empty_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+pub(super) fn is_empty_range(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
     match (lower, upper) {
         (Bound::Included(lo), Bound::Included(hi)) => lo > hi,
         (Bound::Included(lo), Bound::Excluded(hi))

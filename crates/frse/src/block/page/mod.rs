@@ -53,8 +53,44 @@ use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 const SYMBOL_TABLE_TLS_SLOTS: usize = 16;
 
 struct SymbolTableCacheEntry {
+    tag: u64,
     wire: Vec<u8>,
     table: SymbolTable,
+}
+
+/// Fast `O(1)` 64-bit pre-tag over `(len, head8, mid8, tail8)` so non-matching TLS cache slots
+/// reject in 1 cycle before exact `wire == section` verification.
+#[inline(always)]
+fn symbol_section_tag(section: &[u8]) -> u64 {
+    const K: u64 = 0x517C_C1B7_2722_0A95;
+    let len = section.len();
+    let mut h = (len as u64).wrapping_mul(K);
+    if len >= 8 {
+        let head = u64::from_le_bytes(
+            section[..8]
+                .try_into()
+                .expect("len >= 8 has an 8-byte head"),
+        );
+        let mid_off = (len - 8) >> 1;
+        let mid = u64::from_le_bytes(
+            section[mid_off..mid_off + 8]
+                .try_into()
+                .expect("mid_off + 8 <= len"),
+        );
+        let tail = u64::from_le_bytes(
+            section[len - 8..]
+                .try_into()
+                .expect("len >= 8 has an 8-byte tail"),
+        );
+        h = (h ^ head).wrapping_mul(K);
+        h = (h.rotate_left(7) ^ mid).wrapping_mul(K);
+        h = (h.rotate_left(11) ^ tail).wrapping_mul(K);
+    } else {
+        for &b in section {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+    }
+    h ^ (h >> 33)
 }
 
 thread_local! {
@@ -1622,10 +1658,11 @@ fn with_page_radix_exceptions<R>(
 /// columns per worker thread) and run `f(&symbol_table)`.
 #[inline]
 pub(crate) fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTable) -> R) -> R {
+    let tag = symbol_section_tag(section);
     let mut cache = PAGE_SYMBOL_TABLE.take();
     if let Some(pos) = cache
         .iter()
-        .position(|e| e.wire.len() == section.len() && e.wire.as_slice() == section)
+        .position(|e| e.tag == tag && e.wire.len() == section.len() && e.wire.as_slice() == section)
     {
         if pos != 0 {
             cache[..=pos].rotate_right(1);
@@ -1633,6 +1670,7 @@ pub(crate) fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTa
     } else {
         let mut entry = if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
             SymbolTableCacheEntry {
+                tag: 0,
                 wire: Vec::new(),
                 table: SymbolTable::empty(),
             }
@@ -1644,6 +1682,7 @@ pub(crate) fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTa
             .table
             .reload_from_wire(&mut reader)
             .expect("trusted or validated SymbolTable wire section");
+        entry.tag = tag;
         entry.wire.clear();
         entry.wire.extend_from_slice(section);
         cache.insert(0, entry);

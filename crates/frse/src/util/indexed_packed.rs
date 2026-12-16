@@ -232,6 +232,16 @@ impl<'a> IndexedPackedU32<'a> {
         self.count == 0
     }
 
+    /// If every element has the same constant value (`MODE_CONSTANT`), return it in `O(1)`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn constant_value(&self) -> Option<u32> {
+        match self.mode {
+            IndexedMode::Constant(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// Number of 64-element groups (`ceil(len / 64)`).
     #[inline(always)]
     #[must_use]

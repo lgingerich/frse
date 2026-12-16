@@ -15,14 +15,15 @@ use std::ops::{Bound, ControlFlow, Range};
 
 use fearless_simd::{Level, dispatch};
 
+use super::prune::is_empty_range;
 use super::{
-    FramedPage, FrsePage, GroupLens, PageKind, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
-    RadixGroupBuf, RadixGroupCtx, RadixMultiPrefixView, SymbolPayloadView, WholeDictPage,
-    bitmap_words, compute_radix_group_spans, decode_radix_row_prefix, delta16_backward_walk,
-    fill_cp_res_lens, fill_rmp_res_lens, radix_clean_row_cmp_lcp, radix_clean_row_ends_with_case,
-    radix_clean_row_starts_with_case, radix_row_cmp_lcp, radix_row_lcp_case,
-    radix_row_starts_with_case, slice_cmp_lcp, sorted_binary_search, sorted_partition_point_le,
-    sorted_partition_point_lt,
+    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta,
+    RADIX_MULTI_PREFIX_MAX, RadixGroupBuf, RadixGroupCtx, RadixMultiPrefixView, SymbolPayloadView,
+    WholeDictPage, bitmap_words, compute_radix_group_spans, decode_radix_row_prefix,
+    delta16_backward_walk, fill_cp_res_lens, fill_rmp_res_lens, radix_clean_row_cmp_lcp,
+    radix_clean_row_ends_with_case, radix_clean_row_starts_with_case, radix_row_cmp_lcp,
+    radix_row_lcp_case, radix_row_starts_with_case, slice_cmp_lcp, sorted_binary_search,
+    sorted_partition_point_le, sorted_partition_point_lt,
 };
 use crate::block::DELTA16_GROUP_SIZE;
 use crate::block::layout::ResidualLayout;
@@ -44,8 +45,7 @@ use crate::codecs::symbol::{
 };
 use crate::errors::FrseError;
 use crate::util::bitmap::{
-    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, init_bitmap, set_bit,
-    word_tail_mask,
+    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit, word_tail_mask,
 };
 use crate::util::bytes::{
     NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixNeedleIndex, PreparedSubstring,
@@ -63,7 +63,6 @@ struct QueryScratch {
     packed_needle: Cell<Vec<u8>>,
     nfa_mask: Cell<Vec<u64>>,
     nfa_start: Cell<Vec<u8>>,
-    range_mask: Cell<Vec<u64>>,
     verdicts: Cell<Vec<Verdict>>,
 }
 
@@ -73,7 +72,6 @@ impl QueryScratch {
             packed_needle: Cell::new(Vec::new()),
             nfa_mask: Cell::new(Vec::new()),
             nfa_start: Cell::new(Vec::new()),
-            range_mask: Cell::new(Vec::new()),
             verdicts: Cell::new(Vec::new()),
         }
     }
@@ -151,17 +149,16 @@ impl<'a> PageFilter<'a> {
     fn run_filter(
         &self,
         output_bitmap: &mut Vec<u64>,
-        run: impl FnOnce(Option<&[u64]>, &mut Vec<u64>) -> Result<(), FrseError>,
+        run: impl FnOnce(FilterScope<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
     ) -> Result<(), FrseError> {
-        let Some((start, end)) = self.row_range else {
-            return run(self.selection_mask, output_bitmap);
-        };
         let row_count = self.page.row_count();
-        FrseError::check_range(&(start..end), row_count)?;
-        if start == 0 && end == row_count {
-            return run(self.selection_mask, output_bitmap);
-        }
-        let start_usize = start as usize;
+        let (start, end) = match self.row_range {
+            None => (0, row_count),
+            Some((s, e)) => {
+                FrseError::check_range(&(s..e), row_count)?;
+                (s, e)
+            }
+        };
         let range_len = (end - start) as usize;
         let range_words = bitmap_words(range_len);
         if let Some(mask) = self.selection_mask
@@ -173,21 +170,17 @@ impl<'a> PageFilter<'a> {
             output_bitmap.clear();
             return Ok(());
         }
-        with_query_scratch(
-            |scratch| &scratch.range_mask,
-            |block_mask| {
-                build_range_selection_mask(
-                    block_mask,
-                    row_count as usize,
-                    start_usize,
-                    range_len,
-                    self.selection_mask,
-                );
-                run(Some(block_mask.as_slice()), output_bitmap)?;
-                extract_range_bitmap_in_place(output_bitmap, start_usize, range_len);
-                Ok(())
-            },
-        )
+        let scope = FilterScope {
+            selection_mask: self.selection_mask,
+            start,
+            end,
+        };
+        run(scope, output_bitmap)?;
+        let bit_shift = (start as usize) & BITMAP_WORD_MASK;
+        if bit_shift != 0 {
+            shift_window_bitmap_in_place(output_bitmap, bit_shift, range_len);
+        }
+        Ok(())
     }
 
     /// Vectorized `= needle` filter (honors [`Self::ignore_ascii_case`]).
@@ -195,8 +188,8 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn eq(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_eq(self.page, needle, self.ignore_ascii_case, mask, out)
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_eq(self.page, needle, self.ignore_ascii_case, scope, out)
         })
     }
 
@@ -205,9 +198,9 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn ne(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_eq(self.page, needle, self.ignore_ascii_case, mask, out)?;
-            invert_within_active(self.page, mask, out);
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_eq(self.page, needle, self.ignore_ascii_case, scope, out)?;
+            invert_within_active(self.page, scope, out);
             Ok(())
         })
     }
@@ -254,8 +247,8 @@ impl<'a> PageFilter<'a> {
         upper: Bound<&[u8]>,
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_between(self.page, lower, upper, mask, out)
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_between(self.page, lower, upper, scope, out)
         })
     }
 
@@ -268,8 +261,8 @@ impl<'a> PageFilter<'a> {
         needles: &[&[u8]],
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_in_values(self.page, needles, self.ignore_ascii_case, mask, out)
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_in_values(self.page, needles, self.ignore_ascii_case, scope, out)
         })
     }
 
@@ -282,8 +275,8 @@ impl<'a> PageFilter<'a> {
         prefix: &[u8],
         output_bitmap: &mut Vec<u64>,
     ) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_starts_with(self.page, prefix, self.ignore_ascii_case, mask, out)
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_starts_with(self.page, prefix, self.ignore_ascii_case, scope, out)
         })
     }
 
@@ -292,8 +285,8 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn ends_with(&self, suffix: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_ends_with(self.page, suffix, self.ignore_ascii_case, mask, out)
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_ends_with(self.page, suffix, self.ignore_ascii_case, scope, out)
         })
     }
 
@@ -306,8 +299,8 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn contains(&self, needle: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_contains(self.page, needle, self.ignore_ascii_case, mask, out)
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_contains(self.page, needle, self.ignore_ascii_case, scope, out)
         })
     }
 
@@ -316,11 +309,11 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn like(&self, pattern: &[u8], output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
+        self.run_filter(output_bitmap, |scope, out| {
             if self.ignore_ascii_case {
-                filter_like::<true>(self.page, pattern, mask, out)
+                filter_like::<true>(self.page, pattern, scope, out)
             } else {
-                filter_like::<false>(self.page, pattern, mask, out)
+                filter_like::<false>(self.page, pattern, scope, out)
             }
         })
     }
@@ -330,20 +323,13 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn is_null(&self, output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
+        self.run_filter(output_bitmap, |scope, out| {
             let row_count = self.page.row_count() as usize;
-            let words = bitmap_words(row_count);
-            if let Some(m) = mask
-                && m.len() < words
-            {
-                return Err(FrseError::buffer_too_small(words as u64));
-            }
-            init_bitmap(out, row_count);
+            out.clear();
+            out.resize(scope.out_words(), 0);
             let validity = self.page.page_validity();
-            for (word_idx, dst) in out.iter_mut().enumerate().take(words) {
-                let count = (row_count - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-                let tail = word_tail_mask(count);
-                let sel = mask.map_or(tail, |m| m[word_idx] & tail);
+            for (word_idx, dst) in scope.group_range().zip(out.iter_mut()) {
+                let sel = scope.selected_word(word_idx);
                 *dst = sel & !validity.word(word_idx, row_count);
             }
             Ok(())
@@ -355,8 +341,8 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn is_not_null(&self, output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |mask, out| {
-            filter_all_active_valid(self.page, mask, out)
+        self.run_filter(output_bitmap, |scope, out| {
+            filter_all_active_valid(self.page, scope, out)
         })
     }
 }
@@ -365,32 +351,160 @@ impl<'a> PageFilter<'a> {
 // Shared active-row, WholeDictionary, and Direct+Symbol verdict helpers
 // ================================================================================================
 
-/// Borrowed `Copy` context bundling a `FramedPage` with its optional caller `selection_mask`.
+/// Validated `start..end` row window plus optional caller `selection_mask` aligned to
+/// `0..(end - start)`. Drives true `O(range.len())` scanning across all framed and dictionary
+/// paths without allocating or zeroing full-page bitmaps.
+#[derive(Clone, Copy)]
+struct FilterScope<'a> {
+    selection_mask: Option<&'a [u64]>,
+    start: u32,
+    end: u32,
+}
+
+impl<'a> FilterScope<'a> {
+    #[inline(always)]
+    const fn start_word(self) -> usize {
+        (self.start as usize) >> BITMAP_WORD_SHIFT
+    }
+
+    #[inline(always)]
+    const fn end_word(self) -> usize {
+        (self.end as usize).div_ceil(BITMAP_WORD_BITS)
+    }
+
+    #[inline(always)]
+    const fn group_range(self) -> Range<usize> {
+        self.start_word()..self.end_word()
+    }
+
+    #[inline(always)]
+    const fn out_words(self) -> usize {
+        self.end_word() - self.start_word()
+    }
+
+    #[inline(always)]
+    const fn with_aligned_mask<'b>(self, mask: &'b [u64]) -> FilterScope<'b> {
+        FilterScope {
+            selection_mask: Some(mask),
+            start: self.start & !(u64::BITS - 1),
+            end: self.end,
+        }
+    }
+
+    /// Upper bound on active rows in this window (exact popcount for small masked windows `<= 4`
+    /// words so small-page and sparse-mask heuristics stay tight).
+    #[inline]
+    fn max_active_rows(self) -> usize {
+        let range_len = (self.end - self.start) as usize;
+        let Some(m) = self.selection_mask else {
+            return range_len;
+        };
+        let range_words = bitmap_words(range_len);
+        if range_words <= 4 {
+            let mut total = 0usize;
+            for (i, &w) in m.iter().enumerate().take(range_words) {
+                let count = (range_len - i * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+                total += (w & word_tail_mask(count)).count_ones() as usize;
+            }
+            total
+        } else {
+            range_len
+        }
+    }
+
+    /// 64-bit mask of rows in group `word_idx` enabled by `start..end` and `selection_mask`
+    /// (ignoring NULL validity; used by `is_null`).
+    #[inline(always)]
+    fn selected_word(self, word_idx: usize) -> u64 {
+        let start_word = self.start_word();
+        let end_word = self.end_word();
+        let lo_mask = if word_idx == start_word {
+            u64::MAX << (self.start & (u64::BITS - 1))
+        } else {
+            u64::MAX
+        };
+        let end_rem = (self.end as usize) & BITMAP_WORD_MASK;
+        let hi_mask = if word_idx + 1 == end_word && end_rem != 0 {
+            word_tail_mask(end_rem)
+        } else {
+            u64::MAX
+        };
+        let range_bits = lo_mask & hi_mask;
+        let Some(m) = self.selection_mask else {
+            return range_bits;
+        };
+        let rel = word_idx - start_word;
+        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
+        if bit_shift == 0 {
+            return range_bits & m[rel];
+        }
+        let range_words = bitmap_words((self.end - self.start) as usize);
+        let lo = if rel < range_words {
+            m[rel] << bit_shift
+        } else {
+            0
+        };
+        let hi = if rel > 0 {
+            m[rel - 1] >> (BITMAP_WORD_BITS - bit_shift)
+        } else {
+            0
+        };
+        range_bits & (lo | hi)
+    }
+
+    #[inline(always)]
+    fn active_word(self, word_idx: usize, validity: PageValidity<'_>, row_count: usize) -> u64 {
+        self.selected_word(word_idx) & validity.word(word_idx, row_count)
+    }
+}
+
+/// Borrowed `Copy` context bundling a `FramedPage` with its validated [`FilterScope`].
 #[derive(Clone, Copy)]
 struct FramedScan<'a> {
     fp: FramedPage<'a>,
-    selection_mask: Option<&'a [u64]>,
+    scope: FilterScope<'a>,
 }
 
 impl<'a> FramedScan<'a> {
     #[inline(always)]
-    const fn new(fp: FramedPage<'a>, selection_mask: Option<&'a [u64]>) -> Self {
-        Self { fp, selection_mask }
+    const fn new(fp: FramedPage<'a>, scope: FilterScope<'a>) -> Self {
+        Self { fp, scope }
+    }
+
+    #[inline(always)]
+    const fn start_word(self) -> usize {
+        self.scope.start_word()
+    }
+
+    #[inline(always)]
+    const fn group_count(self) -> usize {
+        self.scope.out_words()
+    }
+
+    #[inline(always)]
+    const fn row_range(self) -> (u32, u32) {
+        (self.scope.start, self.scope.end)
+    }
+
+    #[inline(always)]
+    fn max_active_rows(self) -> usize {
+        self.scope.max_active_rows()
+    }
+
+    #[inline(always)]
+    fn groups(self, out: &mut [u64]) -> impl Iterator<Item = (usize, &mut u64)> {
+        self.scope.group_range().zip(out.iter_mut())
     }
 
     #[inline(always)]
     fn active_word(self, word_idx: usize) -> u64 {
-        let valid = self
-            .fp
-            .validity()
-            .word(word_idx, self.fp.num_rows() as usize);
-        self.selection_mask.map_or(valid, |m| m[word_idx] & valid)
+        self.scope
+            .active_word(word_idx, self.fp.validity(), self.fp.num_rows() as usize)
     }
 
     #[inline]
     fn fill_all_active(self, out: &mut [u64]) {
-        let words = bitmap_words(self.fp.num_rows() as usize);
-        for (g, out_word) in out.iter_mut().enumerate().take(words) {
+        for (g, out_word) in self.groups(out) {
             *out_word = self.active_word(g);
         }
     }
@@ -398,58 +512,47 @@ impl<'a> FramedScan<'a> {
 
 fn filter_all_active_valid(
     page: FrsePage<'_>,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? {
+    if !prepare_output(page, scope, out) {
         return Ok(());
     }
     let row_count = page.row_count() as usize;
     let validity = page.page_validity();
-    for (word_idx, dst) in out.iter_mut().enumerate().take(bitmap_words(row_count)) {
-        let valid = validity.word(word_idx, row_count);
-        *dst = selection_mask.map_or(valid, |m| m[word_idx] & valid);
+    for (word_idx, dst) in scope.group_range().zip(out.iter_mut()) {
+        *dst = scope.active_word(word_idx, validity, row_count);
     }
     Ok(())
 }
 
-fn invert_within_active(page: FrsePage<'_>, selection_mask: Option<&[u64]>, out: &mut [u64]) {
+fn invert_within_active(page: FrsePage<'_>, scope: FilterScope<'_>, out: &mut [u64]) {
     let row_count = page.row_count() as usize;
     let validity = page.page_validity();
-    for (word_idx, dst) in out.iter_mut().enumerate().take(bitmap_words(row_count)) {
-        let valid = validity.word(word_idx, row_count);
-        let active = selection_mask.map_or(valid, |m| m[word_idx] & valid);
-        *dst = active & !*dst;
+    for (word_idx, dst) in scope.group_range().zip(out.iter_mut()) {
+        *dst = scope.active_word(word_idx, validity, row_count) & !*dst;
     }
 }
 
-fn prepare_output(
-    page: FrsePage<'_>,
-    selection_mask: Option<&[u64]>,
-    out: &mut Vec<u64>,
-) -> Result<bool, FrseError> {
-    let row_count = page.row_count() as usize;
-    let words = bitmap_words(row_count);
-    if let Some(m) = selection_mask
-        && m.len() < words
-    {
-        return Err(FrseError::buffer_too_small(words as u64));
-    }
-    init_bitmap(out, row_count);
-    Ok(row_count > 0 && !page.all_null())
+#[inline]
+fn prepare_output(page: FrsePage<'_>, scope: FilterScope<'_>, out: &mut Vec<u64>) -> bool {
+    out.clear();
+    out.resize(scope.out_words(), 0);
+    scope.start < scope.end && !page.all_null()
 }
 
 /// Open `MiniBlockIdsView` + `ActiveRows` for a `WholeDictionary` page and project matching IDs.
 fn project_whole_dict(
     wd: WholeDictPage<'_>,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     project: impl FnOnce(MiniBlockIdsView<'_>, ActiveRows<'_>),
 ) -> Result<(), FrseError> {
     let ids = wd.ids_view()?;
     let active = ActiveRows::new(
-        selection_mask,
+        scope.selection_mask,
         wd.page.validity_bitmap(),
         wd.page.row_count(),
+        scope.start..scope.end,
     )?;
     project(ids, active);
     Ok(())
@@ -459,7 +562,7 @@ fn project_whole_dict(
 /// dictionary IDs, then project those hits through `MiniBlockIdsView`.
 fn filter_whole_dict_delegated(
     wd: WholeDictPage<'_>,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut [u64],
     eval_dict: impl FnOnce(PageFilter<'_>, &mut Vec<u64>) -> Result<(), FrseError>,
 ) -> Result<(), FrseError> {
@@ -468,7 +571,7 @@ fn filter_whole_dict_delegated(
     if hit_bits.iter().all(|&w| w == 0) {
         return Ok(());
     }
-    project_whole_dict(wd, selection_mask, |ids, active| {
+    project_whole_dict(wd, scope, |ids, active| {
         ids.filter_hit_set(&hit_bits, active, out);
     })
 }
@@ -479,10 +582,34 @@ enum TokenProbe {
     Last,
 }
 
+#[inline]
+fn any_active_row_matches_len(
+    scan: FramedScan<'_>,
+    lens: IndexedPackedU32<'_>,
+    mut pred: impl FnMut(u32) -> bool,
+) -> bool {
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    for g in scan.scope.group_range() {
+        let mut active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let _ = lens.unpack_group(g, &mut rlen_buf);
+        while active != 0 {
+            let lane = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if pred(rlen_buf[lane]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn scan_direct_symbol_verdicts(
     scan: FramedScan<'_>,
     out: &mut [u64],
-    probe: TokenProbe,
+    (probe, allow_all_reject_skip): (TokenProbe, bool),
     build_verdicts: impl FnOnce(&SymbolTable, &mut Vec<Verdict>),
     mut precheck: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
     mut check_undecided: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
@@ -496,14 +623,25 @@ fn scan_direct_symbol_verdicts(
     };
     let lens = scan.fp.row_lens()?;
     let sym_view = scan.fp.symbol_view(payload)?;
+    let max_active = scan.max_active_rows();
     scan.fp.with_symbol_table(symbol_table, |table| {
+        // Building an `S`-entry verdict table scans `S` symbols (~2.5 ns/symbol); checking one
+        // active row directly via early-exit token check touches ~1 token (~4 ns/row). Skip
+        // `build_verdicts` when `active_rows * 2 < S` (small 4 KiB pages, narrow `with_row_range`,
+        // or sparse masks).
+        let use_verdicts = max_active.saturating_mul(2) >= usize::from(table.symbol_count());
         with_query_scratch(
             |s| &s.verdicts,
             |vbuf| {
-                build_verdicts(table, vbuf);
+                if use_verdicts {
+                    build_verdicts(table, vbuf);
+                    if allow_all_reject_skip && vbuf.iter().all(|&v| v == Verdict::Reject) {
+                        return;
+                    }
+                }
                 let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
                 let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                for (g, out_word) in scan.groups(out) {
                     let mut active = scan.active_word(g);
                     if active == 0 {
                         continue;
@@ -518,6 +656,9 @@ fn scan_direct_symbol_verdicts(
                         let toks = tok_offsets[lane]..tok_offsets[lane + 1];
                         let matched = match precheck(table, sym_view.stream, rlen, toks.clone()) {
                             Some(decided) => decided,
+                            None if !use_verdicts => {
+                                check_undecided(table, sym_view.stream, rlen, toks)
+                            }
                             None => {
                                 let probe_idx = match probe {
                                     TokenProbe::First => toks.start,
@@ -631,7 +772,7 @@ fn filter_framed_by_row_len(
 ) -> Result<(), FrseError> {
     let lens = scan.fp.row_lens()?;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let active = scan.active_word(g);
         if active == 0 {
             continue;
@@ -664,13 +805,13 @@ fn filter_eq(
     page: FrsePage<'_>,
     needle: &[u8],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? {
+    if !prepare_output(page, scope, out) {
         return Ok(());
     }
-    if !ignore_ascii_case && !page.prune().might_contain(needle) {
+    if !ignore_ascii_case && page.is_ascii() && !needle.is_ascii() {
         return Ok(());
     }
     match page.kind() {
@@ -678,21 +819,16 @@ fn filter_eq(
             let Ok(target_id) = sorted_binary_search(wd.dict_page(), needle)? else {
                 return Ok(());
             };
-            project_whole_dict(wd, selection_mask, |ids, active| {
+            project_whole_dict(wd, scope, |ids, active| {
                 ids.filter_id_eq(target_id, active, out);
             })
         }
-        PageKind::WholeDict(wd) => {
-            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
-                f.ignore_ascii_case().eq(needle, hits)
-            })
+        PageKind::WholeDict(wd) => filter_whole_dict_delegated(wd, scope, out, |f, hits| {
+            f.ignore_ascii_case().eq(needle, hits)
+        }),
+        PageKind::Framed(fp) => {
+            filter_eq_framed(FramedScan::new(fp, scope), needle, ignore_ascii_case, out)
         }
-        PageKind::Framed(fp) => filter_eq_framed(
-            FramedScan::new(fp, selection_mask),
-            needle,
-            ignore_ascii_case,
-            out,
-        ),
     }
 }
 
@@ -706,7 +842,7 @@ fn filter_eq_direct_symbol(
     scan_direct_symbol_verdicts(
         scan,
         out,
-        TokenProbe::First,
+        (TokenProbe::First, true),
         |t, v| {
             let _ = if ignore_ascii_case {
                 t.build_eq_ignore_ascii_case_verdicts(body_needle, v)
@@ -741,6 +877,14 @@ fn filter_eq_framed(
     let Ok(target_len) = u32::try_from(needle.len()) else {
         return Ok(());
     };
+    let lens = scan.fp.row_lens()?;
+    if lens.constant_value().is_some_and(|c| c != target_len) {
+        return Ok(());
+    }
+    if scan.group_count() <= 4 && !any_active_row_matches_len(scan, lens, |rlen| rlen == target_len)
+    {
+        return Ok(());
+    }
     let body_needle = if cp.is_empty() {
         needle
     } else if needle.len() < cp.len() || !bytes_eq(&needle[..cp.len()], cp, ignore_ascii_case) {
@@ -816,12 +960,10 @@ fn filter_between(
     page: FrsePage<'_>,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)?
-        || !page.prune().might_contain_range(lower, upper)
-    {
+    if !prepare_output(page, scope, out) || is_empty_range(lower, upper) {
         return Ok(());
     }
     match page.kind() {
@@ -840,12 +982,12 @@ fn filter_between(
             if start >= end {
                 return Ok(());
             }
-            project_whole_dict(wd, selection_mask, |ids, active| {
+            project_whole_dict(wd, scope, |ids, active| {
                 ids.filter_id_range(start..end, active, out);
             })
         }
         PageKind::Framed(fp) => {
-            filter_between_framed(FramedScan::new(fp, selection_mask), lower, upper, out)
+            filter_between_framed(FramedScan::new(fp, scope), lower, upper, out)
         }
     }
 }
@@ -860,7 +1002,7 @@ fn filter_between_direct_symbol(
     scan_direct_symbol_verdicts(
         scan,
         out,
-        TokenProbe::First,
+        (TokenProbe::First, !empty_matches && !exact_cp_matches),
         |t, v| {
             let _ = build_between_verdicts(t, body_lower, body_upper, v);
         },
@@ -1023,14 +1165,14 @@ fn filter_in_values(
     page: FrsePage<'_>,
     needles: &[&[u8]],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? || needles.is_empty() {
+    if !prepare_output(page, scope, out) || needles.is_empty() {
         return Ok(());
     }
     if needles.len() == 1 {
-        return filter_eq(page, needles[0], ignore_ascii_case, selection_mask, out);
+        return filter_eq(page, needles[0], ignore_ascii_case, scope, out);
     }
     match page.kind() {
         PageKind::WholeDict(wd) if !ignore_ascii_case => {
@@ -1045,7 +1187,7 @@ fn filter_in_values(
                 .len()
                 .saturating_mul((usize::BITS - dict_count.leading_zeros()) as usize);
             if needles.len() >= NEEDLE_HASH_SET_MIN && bsearch_work > dict_count.saturating_mul(2) {
-                return filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+                return filter_whole_dict_delegated(wd, scope, out, |f, hits| {
                     f.in_values(needles, hits)
                 });
             }
@@ -1061,17 +1203,15 @@ fn filter_in_values(
             if !any {
                 return Ok(());
             }
-            project_whole_dict(wd, selection_mask, |ids, active| {
+            project_whole_dict(wd, scope, |ids, active| {
                 ids.filter_hit_set(&hit_bits, active, out);
             })
         }
-        PageKind::WholeDict(wd) => {
-            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
-                f.ignore_ascii_case().in_values(needles, hits)
-            })
-        }
+        PageKind::WholeDict(wd) => filter_whole_dict_delegated(wd, scope, out, |f, hits| {
+            f.ignore_ascii_case().in_values(needles, hits)
+        }),
         PageKind::Framed(fp) => {
-            let scan = FramedScan::new(fp, selection_mask);
+            let scan = FramedScan::new(fp, scope);
             if ignore_ascii_case {
                 filter_in_values_framed::<true>(scan, needles, out)
             } else {
@@ -1169,7 +1309,7 @@ fn filter_in_direct_symbol<const IGNORE_ASCII_CASE: bool>(
     scan_direct_symbol_verdicts(
         scan,
         out,
-        TokenProbe::First,
+        (TokenProbe::First, !has_empty && !has_exact_cp),
         |t, v| {
             let _ = if IGNORE_ASCII_CASE {
                 t.build_in_ignore_ascii_case_verdicts(&heads, v)
@@ -1259,7 +1399,7 @@ fn scan_in_direct_radix_groups(
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let mut cand = scan.active_word(g);
         if cand == 0 {
             continue;
@@ -1366,16 +1506,16 @@ fn filter_starts_with(
     page: FrsePage<'_>,
     prefix: &[u8],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? {
+    if !prepare_output(page, scope, out) {
         return Ok(());
     }
     if prefix.is_empty() {
-        return filter_all_active_valid(page, selection_mask, out);
+        return filter_all_active_valid(page, scope, out);
     }
-    if !ignore_ascii_case && !page.prune().might_contain_prefix(prefix) {
+    if !ignore_ascii_case && page.is_ascii() && !prefix.is_ascii() {
         return Ok(());
     }
     match page.kind() {
@@ -1390,21 +1530,16 @@ fn filter_starts_with(
             if start >= end {
                 return Ok(());
             }
-            project_whole_dict(wd, selection_mask, |ids, active| {
+            project_whole_dict(wd, scope, |ids, active| {
                 ids.filter_id_range(start..end, active, out);
             })
         }
-        PageKind::WholeDict(wd) => {
-            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
-                f.ignore_ascii_case().starts_with(prefix, hits)
-            })
+        PageKind::WholeDict(wd) => filter_whole_dict_delegated(wd, scope, out, |f, hits| {
+            f.ignore_ascii_case().starts_with(prefix, hits)
+        }),
+        PageKind::Framed(fp) => {
+            filter_starts_with_framed(FramedScan::new(fp, scope), prefix, ignore_ascii_case, out)
         }
-        PageKind::Framed(fp) => filter_starts_with_framed(
-            FramedScan::new(fp, selection_mask),
-            prefix,
-            ignore_ascii_case,
-            out,
-        ),
     }
 }
 
@@ -1418,7 +1553,7 @@ fn filter_starts_with_direct_symbol(
     scan_direct_symbol_verdicts(
         scan,
         out,
-        TokenProbe::First,
+        (TokenProbe::First, true),
         |t, v| {
             let _ = if ignore_ascii_case {
                 t.build_prefix_ignore_ascii_case_verdicts(body_prefix, v)
@@ -1443,6 +1578,17 @@ fn filter_starts_with_framed(
     ignore_ascii_case: bool,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
+    let Some(len_range) = LenRange::at_least(prefix.len()) else {
+        return Ok(());
+    };
+    if scan
+        .fp
+        .row_lens()?
+        .constant_value()
+        .is_some_and(|c| c < len_range.min)
+    {
+        return Ok(());
+    }
     let cp = scan.fp.const_prefix();
     let body_prefix = if cp.is_empty() {
         prefix
@@ -1461,9 +1607,6 @@ fn filter_starts_with_framed(
     {
         return filter_starts_with_radix_multi_prefix(scan, prefix, ignore_ascii_case, out);
     }
-    let Some(len_range) = LenRange::at_least(prefix.len()) else {
-        return Ok(());
-    };
     if let Some(plens) = scan.fp.delta16_prefix_lens()? {
         if delta16_supports_lcp_scan(scan.fp.layout.residuals) {
             return dispatch_prefix_delta16(
@@ -1514,7 +1657,7 @@ fn filter_ends_with_direct_symbol(
     scan_direct_symbol_verdicts(
         scan,
         out,
-        TokenProbe::Last,
+        (TokenProbe::Last, cp.is_empty()),
         |t, v| {
             if ignore_ascii_case {
                 let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);
@@ -1567,6 +1710,14 @@ fn filter_ends_with_framed(
     let Some(len_range) = LenRange::at_least(suffix.len()) else {
         return Ok(());
     };
+    if scan
+        .fp
+        .row_lens()?
+        .constant_value()
+        .is_some_and(|c| c < len_range.min)
+    {
+        return Ok(());
+    }
     if let Some(plens) = scan.fp.delta16_prefix_lens()? {
         if let ResidualLayout::Symbol {
             symbol_table,
@@ -1623,28 +1774,23 @@ fn filter_ends_with(
     page: FrsePage<'_>,
     suffix: &[u8],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? {
+    if !prepare_output(page, scope, out) {
         return Ok(());
     }
     if suffix.is_empty() {
-        return filter_all_active_valid(page, selection_mask, out);
+        return filter_all_active_valid(page, scope, out);
     }
     match page.kind() {
-        PageKind::WholeDict(wd) => {
-            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
-                f.with_ignore_ascii_case(ignore_ascii_case)
-                    .ends_with(suffix, hits)
-            })
+        PageKind::WholeDict(wd) => filter_whole_dict_delegated(wd, scope, out, |f, hits| {
+            f.with_ignore_ascii_case(ignore_ascii_case)
+                .ends_with(suffix, hits)
+        }),
+        PageKind::Framed(fp) => {
+            filter_ends_with_framed(FramedScan::new(fp, scope), suffix, ignore_ascii_case, out)
         }
-        PageKind::Framed(fp) => filter_ends_with_framed(
-            FramedScan::new(fp, selection_mask),
-            suffix,
-            ignore_ascii_case,
-            out,
-        ),
     }
 }
 
@@ -1656,31 +1802,26 @@ fn filter_contains(
     page: FrsePage<'_>,
     needle: &[u8],
     ignore_ascii_case: bool,
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? {
+    if !prepare_output(page, scope, out) {
         return Ok(());
     }
     if needle.is_empty() {
-        return filter_all_active_valid(page, selection_mask, out);
+        return filter_all_active_valid(page, scope, out);
     }
     if !ignore_ascii_case && page.is_ascii() && !needle.is_ascii() {
         return Ok(());
     }
     match page.kind() {
-        PageKind::WholeDict(wd) => {
-            filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
-                f.with_ignore_ascii_case(ignore_ascii_case)
-                    .contains(needle, hits)
-            })
+        PageKind::WholeDict(wd) => filter_whole_dict_delegated(wd, scope, out, |f, hits| {
+            f.with_ignore_ascii_case(ignore_ascii_case)
+                .contains(needle, hits)
+        }),
+        PageKind::Framed(fp) => {
+            filter_contains_framed(FramedScan::new(fp, scope), needle, ignore_ascii_case, out)
         }
-        PageKind::Framed(fp) => filter_contains_framed(
-            FramedScan::new(fp, selection_mask),
-            needle,
-            ignore_ascii_case,
-            out,
-        ),
     }
 }
 
@@ -1690,6 +1831,17 @@ fn filter_contains_framed(
     ignore_ascii_case: bool,
     out: &mut [u64],
 ) -> Result<(), FrseError> {
+    let Some(min_len_range) = LenRange::at_least(needle.len()) else {
+        return Ok(());
+    };
+    if scan
+        .fp
+        .row_lens()?
+        .constant_value()
+        .is_some_and(|c| c < min_len_range.min)
+    {
+        return Ok(());
+    }
     let cp = scan.fp.const_prefix();
     if !cp.is_empty() && bytes_contains(cp, needle, ignore_ascii_case) {
         return filter_framed_nonempty_active(scan, out);
@@ -1971,7 +2123,7 @@ fn run_delta16_nfa_group_loop(
     let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
     let mut state_at = Vec::with_capacity(256);
 
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let active = scan.active_word(g);
         if active == 0 {
             continue;
@@ -2005,6 +2157,95 @@ fn run_delta16_nfa_group_loop(
     }
 }
 
+fn scan_direct_symbol_contains_rows<const CI: bool>(
+    scan: FramedScan<'_>,
+    (table, cp): (&SymbolTable, &[u8]),
+    (lens, sym_view): (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
+    min_row_len: u32,
+    needle: &[u8],
+    out: &mut [u64],
+) {
+    let finder = PreparedSubstring::<CI>::new(needle);
+    dispatch!(Level::new(), simd => {
+        let scanner = finder.scanner(simd);
+        let mut matcher = RowMatcher::new(LenRange { min: min_row_len, max_incl: u32::MAX }, |row| {
+            scanner.contains(row)
+        });
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in scan.groups(out) {
+            let active = scan.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let _ = lens.unpack_group(g, &mut rlen_buf);
+            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+            *out_word = matcher.scan_direct_word(
+                active,
+                &rlen_buf,
+                |_| cp,
+                |lane, dst| {
+                    let _ = table.decode_random_access_tokens::<true>(
+                        sym_view.stream,
+                        tok_offs[lane]..tok_offs[lane + 1],
+                        dst,
+                    );
+                },
+            );
+        }
+    });
+}
+
+fn run_direct_symbol_contains_nfa(
+    scan: FramedScan<'_>,
+    table: &SymbolTable,
+    views: (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
+    query: (&[u8], bool, u32),
+    out: &mut [u64],
+) {
+    let (lens, sym_view) = views;
+    let (needle, ignore_ascii_case, min_row_len) = query;
+    let cp = scan.fp.const_prefix();
+    let nfa_window = &needle[..needle.len().min(NFA_PATTERN_LEN_MAX)];
+    let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
+    let cp_contains_window =
+        !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case);
+    with_query_scratch(
+        |s| &s.nfa_mask,
+        |masks| {
+            with_query_scratch(
+                |s| &s.nfa_start,
+                |starts| {
+                    let nfa = if ignore_ascii_case {
+                        table.build_nfa_filter_ignore_ascii_case(nfa_window, masks, starts)
+                    } else {
+                        table.build_nfa_filter(nfa_window, masks, starts)
+                    };
+                    let init_state = if cp_contains_window || cp.is_empty() {
+                        0
+                    } else {
+                        nfa.eval_tail_state(cp)
+                    };
+                    let cfg = NfaScanCfg {
+                        table,
+                        nfa: &nfa,
+                        cp,
+                        init_state,
+                        cp_contains_window,
+                        min_row_len,
+                        is_exact,
+                        exact_full: (!is_exact && !ignore_ascii_case)
+                            .then(|| PreparedSubstring::<false>::new(needle)),
+                        ci_full: (!is_exact && ignore_ascii_case)
+                            .then(|| PreparedSubstring::<true>::new(needle)),
+                    };
+                    run_direct_nfa_group_loop(scan, &cfg, lens, sym_view, out);
+                },
+            );
+        },
+    );
+}
+
 fn filter_contains_direct_symbol_nfa(
     scan: FramedScan<'_>,
     needle: &[u8],
@@ -2024,49 +2265,44 @@ fn filter_contains_direct_symbol_nfa(
     let cp = scan.fp.const_prefix();
     let lens = scan.fp.row_lens()?;
     let sym_view = scan.fp.symbol_view(payload)?;
-    let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
-    let nfa_window = &needle[..needle.len().min(NFA_PATTERN_LEN_MAX)];
-    let cp_contains_window =
-        !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case);
-    let exact_full =
-        (!is_exact && !ignore_ascii_case).then(|| PreparedSubstring::<false>::new(needle));
-    let ci_full = (!is_exact && ignore_ascii_case).then(|| PreparedSubstring::<true>::new(needle));
+    let max_active = scan.max_active_rows();
 
     scan.fp.with_symbol_table(symbol_table, |table| {
+        // Building an `NfaFilter` walks every byte of all `S` symbols (~12 * S ops). When the
+        // active row count is tiny (`active_rows * 16 < S`, e.g. 4 KiB pages or narrow
+        // `with_row_range`), decoding only active rows + hoisted SIMD scan skips both
+        // `present_bytes` materialization and the `O(S)` NFA build.
+        if max_active.saturating_mul(16) < usize::from(table.symbol_count()) {
+            if ignore_ascii_case {
+                scan_direct_symbol_contains_rows::<true>(
+                    scan,
+                    (table, cp),
+                    (lens, sym_view),
+                    min_row_len,
+                    needle,
+                    out,
+                );
+            } else {
+                scan_direct_symbol_contains_rows::<false>(
+                    scan,
+                    (table, cp),
+                    (lens, sym_view),
+                    min_row_len,
+                    needle,
+                    out,
+                );
+            }
+            return;
+        }
         if !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case) {
             return;
         }
-        with_query_scratch(
-            |s| &s.nfa_mask,
-            |masks| {
-                with_query_scratch(
-                    |s| &s.nfa_start,
-                    |starts| {
-                        let nfa = if ignore_ascii_case {
-                            table.build_nfa_filter_ignore_ascii_case(nfa_window, masks, starts)
-                        } else {
-                            table.build_nfa_filter(nfa_window, masks, starts)
-                        };
-                        let init_state = if cp_contains_window || cp.is_empty() {
-                            0
-                        } else {
-                            nfa.eval_tail_state(cp)
-                        };
-                        let cfg = NfaScanCfg {
-                            table,
-                            nfa: &nfa,
-                            cp,
-                            init_state,
-                            cp_contains_window,
-                            min_row_len,
-                            is_exact,
-                            exact_full,
-                            ci_full,
-                        };
-                        run_direct_nfa_group_loop(scan, &cfg, lens, sym_view, out);
-                    },
-                );
-            },
+        run_direct_symbol_contains_nfa(
+            scan,
+            table,
+            (lens, sym_view),
+            (needle, ignore_ascii_case, min_row_len),
+            out,
         );
     });
     Ok(())
@@ -2112,7 +2348,7 @@ fn run_direct_nfa_group_loop(
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
     let mut row_buf = Vec::new();
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let mut active = scan.active_word(g);
         if active == 0 {
             continue;
@@ -2174,28 +2410,20 @@ fn run_direct_nfa_group_loop(
 fn filter_like<const IGNORE_ASCII_CASE: bool>(
     page: FrsePage<'_>,
     pattern: &[u8],
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
     match LikePattern::parse(pattern) {
-        LikePattern::Any => filter_all_active_valid(page, selection_mask, out),
-        LikePattern::Equals(lit) => filter_eq(page, &lit, IGNORE_ASCII_CASE, selection_mask, out),
+        LikePattern::Any => filter_all_active_valid(page, scope, out),
+        LikePattern::Equals(lit) => filter_eq(page, &lit, IGNORE_ASCII_CASE, scope, out),
         LikePattern::StartsWith(lit) => {
-            filter_starts_with(page, &lit, IGNORE_ASCII_CASE, selection_mask, out)
+            filter_starts_with(page, &lit, IGNORE_ASCII_CASE, scope, out)
         }
-        LikePattern::EndsWith(lit) => {
-            filter_ends_with(page, &lit, IGNORE_ASCII_CASE, selection_mask, out)
+        LikePattern::EndsWith(lit) => filter_ends_with(page, &lit, IGNORE_ASCII_CASE, scope, out),
+        LikePattern::Contains(lit) => filter_contains(page, &lit, IGNORE_ASCII_CASE, scope, out),
+        LikePattern::Complex(prefilters) => {
+            filter_like_complex::<IGNORE_ASCII_CASE>(page, pattern, &prefilters, scope, out)
         }
-        LikePattern::Contains(lit) => {
-            filter_contains(page, &lit, IGNORE_ASCII_CASE, selection_mask, out)
-        }
-        LikePattern::Complex(prefilters) => filter_like_complex::<IGNORE_ASCII_CASE>(
-            page,
-            pattern,
-            &prefilters,
-            selection_mask,
-            out,
-        ),
     }
 }
 
@@ -2203,14 +2431,14 @@ fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
     page: FrsePage<'_>,
     pattern: &[u8],
     prefilters: &[LikePreFilter],
-    selection_mask: Option<&[u64]>,
+    scope: FilterScope<'_>,
     out: &mut Vec<u64>,
 ) -> Result<(), FrseError> {
-    if !prepare_output(page, selection_mask, out)? {
+    if !prepare_output(page, scope, out) {
         return Ok(());
     }
     if let PageKind::WholeDict(wd) = page.kind() {
-        return filter_whole_dict_delegated(wd, selection_mask, out, |f, hits| {
+        return filter_whole_dict_delegated(wd, scope, out, |f, hits| {
             f.with_ignore_ascii_case(IGNORE_ASCII_CASE)
                 .like(pattern, hits)
         });
@@ -2222,16 +2450,19 @@ fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
     let mut candidate_mask: Option<Vec<u64>> = None;
     let mut scratch_mask = Vec::new();
     for pf in prefilters.iter().take(LIKE_PREFILTER_STAGES_MAX) {
-        let current_sel = candidate_mask.as_deref().or(selection_mask);
+        let cur_scope = match candidate_mask.as_deref() {
+            Some(cand) => scope.with_aligned_mask(cand),
+            None => scope,
+        };
         match pf {
             LikePreFilter::StartsWith(lit) => {
-                filter_starts_with(page, lit, IGNORE_ASCII_CASE, current_sel, &mut scratch_mask)?;
+                filter_starts_with(page, lit, IGNORE_ASCII_CASE, cur_scope, &mut scratch_mask)?;
             }
             LikePreFilter::EndsWith(lit) => {
-                filter_ends_with(page, lit, IGNORE_ASCII_CASE, current_sel, &mut scratch_mask)?;
+                filter_ends_with(page, lit, IGNORE_ASCII_CASE, cur_scope, &mut scratch_mask)?;
             }
             LikePreFilter::Contains(lit) => {
-                filter_contains(page, lit, IGNORE_ASCII_CASE, current_sel, &mut scratch_mask)?;
+                filter_contains(page, lit, IGNORE_ASCII_CASE, cur_scope, &mut scratch_mask)?;
             }
         }
         if scratch_mask.iter().all(|&w| w == 0) {
@@ -2244,8 +2475,11 @@ fn filter_like_complex<const IGNORE_ASCII_CASE: bool>(
     let PageKind::Framed(fp) = page.kind() else {
         unreachable!("WholeDict handled above");
     };
-    let final_sel = candidate_mask.as_deref().or(selection_mask);
-    filter_framed_rows(FramedScan::new(fp, final_sel), out, len_range, |row| {
+    let final_scope = match candidate_mask.as_deref() {
+        Some(cand) => scope.with_aligned_mask(cand),
+        None => scope,
+    };
+    filter_framed_rows(FramedScan::new(fp, final_scope), out, len_range, |row| {
         matcher.matches(row)
     })
 }
@@ -2537,7 +2771,7 @@ fn scan_delta16_lcp_groups<E: Delta16WordEval>(
                     stream: sym_view.stream,
                     tok_offs: [0usize; PACKED_GROUP_SIZE + 1],
                 };
-                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                for (g, out_word) in scan.groups(out) {
                     let active = scan.active_word(g);
                     if active == 0 {
                         continue;
@@ -2556,7 +2790,7 @@ fn scan_delta16_lcp_groups<E: Delta16WordEval>(
                 data: raw_view.data,
                 offs: [0usize; PACKED_GROUP_SIZE + 1],
             };
-            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+            for (g, out_word) in scan.groups(out) {
                 let active = scan.active_word(g);
                 if active == 0 {
                     continue;
@@ -2569,7 +2803,7 @@ fn scan_delta16_lcp_groups<E: Delta16WordEval>(
         }
         ResidualLayout::Radix { .. } => scan.fp.with_radix_ctx(|ctx| {
             let mut rbuf = RadixGroupBuf::new();
-            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+            for (g, out_word) in scan.groups(out) {
                 let active = scan.active_word(g);
                 if active == 0 {
                     continue;
@@ -2859,7 +3093,7 @@ fn filter_ends_with_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
                 let mut gbuf = GroupLens::new();
                 let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
                 let mut walk_buf = Vec::new();
-                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                for (g, out_word) in scan.groups(out) {
                     let mut active = scan.active_word(g);
                     if active == 0 {
                         continue;
@@ -3128,7 +3362,7 @@ fn filter_framed_rows(
             scan.fp.with_symbol_table(symbol_table, |table| {
                 let mut gbuf = GroupLens::new();
                 let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-                for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+                for (g, out_word) in scan.groups(out) {
                     let active = scan.active_word(g);
                     if active == 0 {
                         continue;
@@ -3181,7 +3415,7 @@ fn filter_framed_row_lz<P: FnMut(&[u8]) -> bool>(
     let mut gbuf = GroupLens::new();
     let mut clen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let active = scan.active_word(g);
         if active == 0 {
             continue;
@@ -3230,7 +3464,7 @@ fn filter_framed_raw<P: FnMut(&[u8]) -> bool>(
     let cp = scan.fp.const_prefix();
     let mut gbuf = GroupLens::new();
     let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let active = scan.active_word(g);
         if active == 0 {
             continue;
@@ -3263,7 +3497,7 @@ fn filter_framed_radix<P: FnMut(&[u8]) -> bool>(
 ) -> Result<(), FrseError> {
     scan.fp.with_radix_ctx(|ctx| {
         let mut rbuf = RadixGroupBuf::new();
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        for (g, out_word) in scan.groups(out) {
             let active = scan.active_word(g);
             if active == 0 {
                 continue;
@@ -3303,7 +3537,7 @@ fn scan_rmp_radix_groups(
         let mut id_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+        for (g, out_word) in scan.groups(out) {
             let mut active = scan.active_word(g);
             if active == 0 {
                 continue;
@@ -3520,11 +3754,13 @@ fn patch_page_exceptions(
     let Some(ex) = exceptions else {
         return;
     };
-    for (row_idx, raw) in ex.iter() {
+    let (start_row, end_row) = scan.row_range();
+    let base_row = scan.start_word() << BITMAP_WORD_SHIFT;
+    for (row_idx, raw) in ex.iter_range(start_row, end_row) {
         let word_idx = row_idx >> BITMAP_WORD_SHIFT;
         let lane = row_idx & BITMAP_WORD_MASK;
         if ((scan.active_word(word_idx) >> lane) & 1) != 0 && pred(raw) {
-            set_bit(out, row_idx);
+            set_bit(out, row_idx - base_row);
         }
     }
 }
@@ -3718,7 +3954,7 @@ fn scan_eq_direct_radix_packed(
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let mut cand = scan.active_word(g);
         if cand == 0 {
             continue;
@@ -3770,7 +4006,7 @@ fn scan_eq_direct_radix_ambiguous_ci(
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
     let res_len = body_needle.len();
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let mut cand = scan.active_word(g);
         if cand == 0 {
             continue;
@@ -3932,7 +4168,7 @@ fn filter_between_direct_radix(
             let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
             let mut res_lens = [0u32; PACKED_GROUP_SIZE];
             let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+            for (g, out_word) in scan.groups(out) {
                 let mut cand = scan.active_word(g);
                 if cand == 0 {
                     continue;
@@ -3999,7 +4235,7 @@ fn filter_starts_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
             let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
             let mut res_lens = [0u32; PACKED_GROUP_SIZE];
             let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+            for (g, out_word) in scan.groups(out) {
                 let mut cand = scan.active_word(g);
                 if cand == 0 {
                     continue;
@@ -4108,7 +4344,7 @@ fn filter_ends_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
         let has_prefix = cp_len > 0 || ctx.rmp.is_some();
         if !probe.is_all_reject() || has_prefix {
             let mut rbuf = RadixGroupBuf::new();
-            for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+            for (g, out_word) in scan.groups(out) {
                 let mut cand = scan.active_word(g);
                 if cand == 0 {
                     continue;
@@ -4200,7 +4436,7 @@ fn scan_direct_radix_clean_rows(
     let mut id_buf = [0u32; PACKED_GROUP_SIZE];
     let mut res_lens = [0u32; PACKED_GROUP_SIZE];
     let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let mut active = scan.active_word(g);
         if active == 0 {
             continue;
@@ -4367,7 +4603,7 @@ fn fill_all_clean_radix_rows(
     let cp_len = ctx.cp_len() as usize;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut id_buf = [0u32; PACKED_GROUP_SIZE];
-    for (g, out_word) in out.iter_mut().enumerate().take(lens.group_count()) {
+    for (g, out_word) in scan.groups(out) {
         let mut active = scan.active_word(g);
         if active == 0 {
             continue;
@@ -4480,60 +4716,19 @@ fn filter_contains_direct_radix<const IGNORE_ASCII_CASE: bool>(
     })
 }
 
-fn build_range_selection_mask(
-    block_mask: &mut Vec<u64>,
-    row_count: usize,
-    start: usize,
-    range_len: usize,
-    selection_mask: Option<&[u64]>,
-) {
-    let block_words = bitmap_words(row_count);
-    block_mask.clear();
-    block_mask.resize(block_words, 0);
-    let range_words = bitmap_words(range_len);
-    let base_word = start >> BITMAP_WORD_SHIFT;
-    let bit_shift = start & BITMAP_WORD_MASK;
-    for i in 0..range_words {
-        let count = (range_len - i * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-        let tail = word_tail_mask(count);
-        let word = selection_mask.map_or(tail, |m| m[i] & tail);
-        if word == 0 {
-            continue;
-        }
-        if bit_shift == 0 {
-            block_mask[base_word + i] = word;
-        } else {
-            block_mask[base_word + i] |= word << bit_shift;
-            let hi = word >> (BITMAP_WORD_BITS - bit_shift);
-            if hi != 0 {
-                block_mask[base_word + i + 1] |= hi;
-            }
-        }
-    }
-}
-
-fn extract_range_bitmap_in_place(bitmap: &mut Vec<u64>, start: usize, range_len: usize) {
+fn shift_window_bitmap_in_place(bitmap: &mut Vec<u64>, bit_shift: usize, range_len: usize) {
     let out_words = bitmap_words(range_len);
-    let base_word = start >> BITMAP_WORD_SHIFT;
-    let bit_shift = start & BITMAP_WORD_MASK;
     let src_len = bitmap.len();
-    if bit_shift == 0 {
-        if base_word != 0 {
-            bitmap.copy_within(base_word..base_word + out_words, 0);
-        }
-        bitmap.truncate(out_words);
-    } else {
-        for i in 0..out_words {
-            let lo = bitmap[base_word + i] >> bit_shift;
-            let hi = if base_word + i + 1 < src_len {
-                bitmap[base_word + i + 1] << (BITMAP_WORD_BITS - bit_shift)
-            } else {
-                0
-            };
-            bitmap[i] = lo | hi;
-        }
-        bitmap.truncate(out_words);
+    for i in 0..out_words {
+        let lo = bitmap[i] >> bit_shift;
+        let hi = if i + 1 < src_len {
+            bitmap[i + 1] << (BITMAP_WORD_BITS - bit_shift)
+        } else {
+            0
+        };
+        bitmap[i] = lo | hi;
     }
+    bitmap.truncate(out_words);
     let tail_bits = range_len & BITMAP_WORD_MASK;
     if tail_bits != 0 {
         bitmap[out_words - 1] &= word_tail_mask(tail_bits);

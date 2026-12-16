@@ -1775,3 +1775,328 @@ fn delta16_lcp_propagating_and_suffix_filters_match_reference() {
         }
     }
 }
+
+struct RowRangeQueries<'a> {
+    probe: &'a [u8],
+    lo: &'a [u8],
+    hi: &'a [u8],
+    prefix: &'a [u8],
+    suffix: &'a [u8],
+    substr: &'a [u8],
+    like_pat: &'a [u8],
+}
+
+fn check_row_range_suite(
+    label: &str,
+    page: FrsePage<'_>,
+    rows: &[Option<Vec<u8>>],
+    q: RowRangeQueries<'_>,
+) {
+    let RowRangeQueries {
+        probe,
+        lo,
+        hi,
+        prefix,
+        suffix,
+        substr,
+        like_pat,
+    } = q;
+    let n = u32::try_from(rows.len()).unwrap();
+    let mut ranges = vec![0..0, 0..n.min(5), n.saturating_sub(3)..n];
+    for (s, e) in [(63, 65), (64, 128), (67, 130), (67, 132), (127, 257)] {
+        if e <= n {
+            ranges.push(s..e);
+        }
+    }
+    let needles: Vec<&[u8]> = vec![probe, lo, hi];
+    let mut bm = Vec::new();
+    for range in ranges {
+        let len = (range.end - range.start) as usize;
+        let mask_words = len.div_ceil(64);
+        let alt_mask: Vec<u64> = (0..mask_words)
+            .map(|w| {
+                if w % 2 == 0 {
+                    0xA55A_33CC_0F0F_F0F0
+                } else {
+                    0x5AA5_CC33_F0F0_0F0F
+                }
+            })
+            .collect();
+        for use_mask in [false, true] {
+            let mask_opt = use_mask.then_some(alt_mask.as_slice());
+            let build = || {
+                let mut f = page.filter().with_row_range(range.clone());
+                if let Some(m) = mask_opt {
+                    f = f.with_selection_mask(m);
+                }
+                f
+            };
+            let check = |op: &str, got: &[u64], pred: &dyn Fn(Option<&[u8]>) -> bool| {
+                assert_eq!(
+                    got.len(),
+                    mask_words,
+                    "{label}/{op}/{range:?}/mask={use_mask}: len"
+                );
+                for rel in 0..len {
+                    let allowed = mask_opt.is_none_or(|m| ((m[rel / 64] >> (rel % 64)) & 1) == 1);
+                    let expected = allowed && pred(rows[range.start as usize + rel].as_deref());
+                    let actual = ((got[rel / 64] >> (rel % 64)) & 1) == 1;
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "{label}/{op}/{range:?}/mask={use_mask} mismatch at rel={rel} (row={})",
+                        range.start as usize + rel
+                    );
+                }
+                if !len.is_multiple_of(64) && !got.is_empty() {
+                    let tail_unused = !((1u64 << (len % 64)) - 1);
+                    assert_eq!(
+                        got[mask_words - 1] & tail_unused,
+                        0,
+                        "{label}/{op}/{range:?}: dirty tail bits"
+                    );
+                }
+            };
+
+            build().eq(probe, &mut bm).unwrap();
+            check("eq", &bm, &|r| r.is_some_and(|b| b == probe));
+            build().ne(probe, &mut bm).unwrap();
+            check("ne", &bm, &|r| r.is_some_and(|b| b != probe));
+            build().ignore_ascii_case().eq(probe, &mut bm).unwrap();
+            check("eq_ci", &bm, &|r| {
+                r.is_some_and(|b| b.eq_ignore_ascii_case(probe))
+            });
+            build().lt(hi, &mut bm).unwrap();
+            check("lt", &bm, &|r| r.is_some_and(|b| b < hi));
+            build().ge(lo, &mut bm).unwrap();
+            check("ge", &bm, &|r| r.is_some_and(|b| b >= lo));
+            build()
+                .between(Bound::Included(lo), Bound::Excluded(hi), &mut bm)
+                .unwrap();
+            check("between", &bm, &|r| r.is_some_and(|b| b >= lo && b < hi));
+            build().starts_with(prefix, &mut bm).unwrap();
+            check("sw", &bm, &|r| r.is_some_and(|b| b.starts_with(prefix)));
+            build().ends_with(suffix, &mut bm).unwrap();
+            check("ew", &bm, &|r| r.is_some_and(|b| b.ends_with(suffix)));
+            build().contains(substr, &mut bm).unwrap();
+            check("cnt", &bm, &|r| {
+                r.is_some_and(|b| b.windows(substr.len()).any(|w| w == substr))
+            });
+            build()
+                .ignore_ascii_case()
+                .contains(substr, &mut bm)
+                .unwrap();
+            check("cnt_ci", &bm, &|r| {
+                r.is_some_and(|b| {
+                    b.windows(substr.len())
+                        .any(|w| w.eq_ignore_ascii_case(substr))
+                })
+            });
+            build().in_values(&needles, &mut bm).unwrap();
+            check("in", &bm, &|r| r.is_some_and(|b| needles.contains(&b)));
+            build().like(like_pat, &mut bm).unwrap();
+            check("like", &bm, &|r| {
+                r.is_some_and(|b| {
+                    let parts: Vec<&[u8]> = like_pat
+                        .split(|&c| c == b'%')
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    let mut pos = 0usize;
+                    for p in parts {
+                        let Some(idx) = b[pos..].windows(p.len()).position(|w| w == p) else {
+                            return false;
+                        };
+                        pos += idx + p.len();
+                    }
+                    true
+                })
+            });
+            build().is_null(&mut bm).unwrap();
+            check("is_null", &bm, &|r| r.is_none());
+            build().is_not_null(&mut bm).unwrap();
+            check("is_not_null", &bm, &|r| r.is_some());
+        }
+    }
+}
+
+#[test]
+fn with_row_range_and_small_page_filters_match_reference() {
+    let codec = FrseCodec::default();
+
+    // 1. WholeDictionary
+    let wd_rows: Vec<Option<Vec<u8>>> = (0..300)
+        .map(|i| {
+            if i % 29 == 0 {
+                None
+            } else {
+                Some(format!("status_code_{:02}_region_east", i % 12).into_bytes())
+            }
+        })
+        .collect();
+    let wd_block = encode_nullable_rows(&codec, &wd_rows);
+    assert_eq!(
+        wd_block.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
+    check_row_range_suite(
+        "whole_dict",
+        wd_block.as_page(),
+        &wd_rows,
+        RowRangeQueries {
+            probe: b"status_code_05_region_east",
+            lo: b"status_code_03_region_east",
+            hi: b"status_code_09_region_east",
+            prefix: b"status_code_0",
+            suffix: b"region_east",
+            substr: b"_05_",
+            like_pat: b"%code_05%east%",
+        },
+    );
+
+    // 2. Direct + Symbol (large & small 4 KiB page hitting active*2 < S and active*16 < S)
+    let words = [
+        "analytics",
+        "billing",
+        "checkout",
+        "dashboard",
+        "inventory",
+        "payments",
+        "shipping",
+        "telemetry",
+    ];
+    let make_sym_rows = |n: usize| -> Vec<Option<Vec<u8>>> {
+        (0..n)
+            .map(|i| {
+                if i % 31 == 0 {
+                    None
+                } else {
+                    Some(
+                        format!(
+                            "https://service-{:02}.example.com/{}/items/row-{i:04}/{}_payload_{:02}.json",
+                            i % 7,
+                            words[i % words.len()],
+                            words[(i * 3 + 1) % words.len()],
+                            i % 13
+                        )
+                        .into_bytes(),
+                    )
+                }
+            })
+            .collect()
+    };
+    for (label, count) in [("direct_sym_large", 320usize), ("direct_sym_4kb", 48usize)] {
+        let rows = make_sym_rows(count);
+        let block = encode_nullable_rows(&codec, &rows);
+        assert_eq!(
+            (
+                block.as_page().anchor_mode(),
+                block.as_page().residual_mode()
+            ),
+            (AnchorMode::Direct, ResidualMode::Symbol),
+            "{label}"
+        );
+        let p = rows[10].as_deref().unwrap();
+        let lo = rows[5].as_deref().unwrap();
+        let hi = rows[count - 5].as_deref().unwrap();
+        check_row_range_suite(
+            label,
+            block.as_page(),
+            &rows,
+            RowRangeQueries {
+                probe: p,
+                lo,
+                hi,
+                prefix: b"https://service-03",
+                suffix: b"payload_04.json",
+                substr: b"items/row-00",
+                like_pat: b"%service-03%items%json%",
+            },
+        );
+    }
+
+    // 3. Direct + Radix with PFOR exceptions before, inside, and after row ranges.
+    let mut state = 0x517C_C1B7_2722_0A95u64;
+    let mut rad_rows: Vec<Option<Vec<u8>>> = (0..320)
+        .map(|i| {
+            if i % 41 == 0 {
+                return None;
+            }
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let a = state;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let b = state;
+            Some(format!("{a:016x}{b:016x}").into_bytes())
+        })
+        .collect();
+    for exc in [1usize, 68, 129, 250] {
+        rad_rows[exc] = Some(format!("EXCEPTION-ROW-{exc:04}-NONHEX-ZZZ").into_bytes());
+    }
+    let rad_block = encode_nullable_rows(&codec, &rad_rows);
+    assert_eq!(rad_block.as_page().anchor_mode(), AnchorMode::Direct);
+    assert!(matches!(
+        rad_block.as_page().residual_mode(),
+        ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 | ResidualMode::Radix64
+    ));
+    check_row_range_suite(
+        "direct_radix_exc",
+        rad_block.as_page(),
+        &rad_rows,
+        RowRangeQueries {
+            probe: rad_rows[68].as_deref().unwrap(),
+            lo: b"40000000000000000000000000000000",
+            hi: b"c0000000000000000000000000000000",
+            prefix: b"a",
+            suffix: b"0",
+            substr: b"EXCEPTION",
+            like_pat: b"%EXCEPTION%ZZZ%",
+        },
+    );
+
+    // 4. Delta16 + Symbol
+    let d16_words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+    let mut d16_raw: Vec<Vec<u8>> = (0..320usize)
+        .map(|i| {
+            format!(
+                "https://sorted.example.com/tenant_{}_{:02}/bucket_{}_{:02}/item_{i:04}_{}.json",
+                d16_words[i / 64 % d16_words.len()],
+                i / 64,
+                d16_words[(i / 8) % d16_words.len()],
+                (i / 8) % 8,
+                d16_words[i % d16_words.len()]
+            )
+            .into_bytes()
+        })
+        .collect();
+    d16_raw.sort();
+    let d16_rows: Vec<Option<Vec<u8>>> = d16_raw
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| if i % 37 == 0 { None } else { Some(s) })
+        .collect();
+    let d16_block = encode_nullable_rows(&codec, &d16_rows);
+    assert_eq!(
+        (
+            d16_block.as_page().anchor_mode(),
+            d16_block.as_page().residual_mode()
+        ),
+        (AnchorMode::Delta16, ResidualMode::Symbol)
+    );
+    check_row_range_suite(
+        "delta16_sym",
+        d16_block.as_page(),
+        &d16_rows,
+        RowRangeQueries {
+            probe: d16_rows[100].as_deref().unwrap(),
+            lo: d16_rows[65].as_deref().unwrap(),
+            hi: d16_rows[200].as_deref().unwrap(),
+            prefix: b"https://sorted.example.com/tenant_bravo",
+            suffix: b"_echo.json",
+            substr: b"bucket_charlie",
+            like_pat: b"%tenant_bravo%bucket%json%",
+        },
+    );
+}

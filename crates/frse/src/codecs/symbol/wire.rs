@@ -294,6 +294,7 @@ impl SymbolTable {
             self.present_bytes = std::sync::OnceLock::new();
             return Ok(());
         };
+        let prev_body_count = usize::from(self.body_count);
         let body_count = raw_lens.len();
         let prefix_count = prefix_lens_minus_17.len();
         let total_count = body_count + prefix_count;
@@ -301,14 +302,25 @@ impl SymbolTable {
         self.lens_pad.clear();
         self.lens_pad.resize(table_capacity, 0);
         self.lens_pad[..body_count].copy_from_slice(raw_lens);
-        self.table16.clear();
-        self.table16.resize(table_capacity, [0u8; 16]);
+        // Reuse existing zeroed `table16` backing without re-zeroing up to 64 KiB of unused U12
+        // capacity on every cache miss; clear only trailing phrase bytes and any shrunk body tail
+        // so bulk decode padding never leaks bytes from a prior block.
+        if self.table16.len() < table_capacity {
+            self.table16.resize(table_capacity, [0u8; 16]);
+        } else {
+            self.table16.truncate(table_capacity);
+        }
         let mut offset = 0usize;
         for symbol_index in 0..body_count {
             let phrase_len = usize::from(self.lens_pad[symbol_index]);
-            self.table16[symbol_index][..phrase_len]
-                .copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
+            let slot = &mut self.table16[symbol_index];
+            slot[..phrase_len].copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
+            slot[phrase_len..].fill(0);
             offset += phrase_len;
+        }
+        let stale_end = prev_body_count.min(table_capacity);
+        if body_count < stale_end {
+            self.table16[body_count..stale_end].fill([0u8; 16]);
         }
         self.prefix_offsets.clear();
         self.prefix_bytes.clear();

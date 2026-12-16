@@ -1658,10 +1658,10 @@ impl<'a> MiniBlockIdsView<'a> {
         base_match_excludes_exceptions: bool,
         pred: impl Fn(u32) -> bool,
     ) {
-        let group_count = self.group_count();
+        let group_range = active_rows.group_range();
         let row_count = self.row_count as usize;
         let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-        for (group_index, out_word) in out_bitmap.iter_mut().enumerate().take(group_count) {
+        for (group_index, out_word) in group_range.zip(out_bitmap.iter_mut()) {
             let count = group_row_count(row_count, group_index);
             let active_bits = if active_rows.is_masked() {
                 active_rows.word(group_index)
@@ -1824,7 +1824,8 @@ mod tests {
             return;
         }
         let g = view.group_count();
-        let active = ActiveRows::new(None, None, view.row_count()).expect("active");
+        let active =
+            ActiveRows::new(None, None, view.row_count(), 0..view.row_count()).expect("active");
         let mut bitmap = vec![u64::MAX; g];
 
         let target = ids[ids.len() - 1];

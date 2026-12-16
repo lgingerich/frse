@@ -498,13 +498,24 @@ impl RadixExceptions {
     }
 
     #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
-        self.row_ids
+    pub(crate) fn iter_range(
+        &self,
+        start_row: u32,
+        end_row: u32,
+    ) -> impl Iterator<Item = (usize, &[u8])> + '_ {
+        let lo = if start_row == 0 {
+            0
+        } else {
+            self.row_ids.partition_point(|&r| r < start_row)
+        };
+        let hi = self.row_ids[lo..].partition_point(|&r| r < end_row) + lo;
+        self.row_ids[lo..hi]
             .iter()
             .enumerate()
-            .map(|(exception_index, &row_id)| {
-                let start = self.byte_offsets[exception_index] as usize;
-                let end = self.byte_offsets[exception_index + 1] as usize;
+            .map(move |(offset, &row_id)| {
+                let idx = lo + offset;
+                let start = self.byte_offsets[idx] as usize;
+                let end = self.byte_offsets[idx + 1] as usize;
                 (row_id as usize, &self.data[start..end])
             })
     }
