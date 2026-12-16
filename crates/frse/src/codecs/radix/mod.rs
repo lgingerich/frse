@@ -503,6 +503,11 @@ impl RadixExceptions {
             Ok(())
         })?;
         let byte_offsets = read_packed_u32_lens(reader, exception_count)?;
+        if byte_offsets.windows(2).any(|w| w[1] == w[0]) {
+            return Err(FrseError::CorruptBlock {
+                detail: "radix exception entry cannot be empty",
+            });
+        }
         let total_bytes = byte_offsets[exception_count] as usize;
         let data = reader.read_bytes(total_bytes)?.to_vec();
         Ok(Self::new(row_ids, byte_offsets, data))
@@ -1168,9 +1173,9 @@ mod tests {
     }
 
     #[test]
-    fn radix_exceptions_wire_roundtrip_and_rejects_unsorted() {
+    fn radix_exceptions_wire_roundtrip_and_rejects_unsorted_or_empty() {
         let exceptions =
-            RadixExceptions::new(vec![2, 17, 40], vec![0, 3, 3, 7], b"N/Anull".to_vec());
+            RadixExceptions::new(vec![2, 17, 40], vec![0, 3, 4, 8], b"N/A!null".to_vec());
         let mut wire = Vec::new();
         exceptions.write_wire(&mut wire);
         assert_eq!(wire.len(), exceptions.wire_len());
@@ -1178,9 +1183,22 @@ mod tests {
         let roundtrip = RadixExceptions::read_wire(&mut reader, 64).expect("valid exceptions");
         reader.finish().expect("no trailing bytes");
         assert_eq!(roundtrip.get(2), Some(&b"N/A"[..]));
-        assert_eq!(roundtrip.get(17), Some(&b""[..]));
+        assert_eq!(roundtrip.get(17), Some(&b"!"[..]));
         assert_eq!(roundtrip.get(40), Some(&b"null"[..]));
         assert_eq!(roundtrip.get(3), None);
+
+        // Empty (0-byte) exception entries are non-canonical and must be rejected.
+        let with_empty =
+            RadixExceptions::new(vec![2, 17, 40], vec![0, 3, 3, 7], b"N/Anull".to_vec());
+        let mut empty_wire = Vec::new();
+        with_empty.write_wire(&mut empty_wire);
+        let mut empty_reader = WireReader::new(&empty_wire);
+        assert!(matches!(
+            RadixExceptions::read_wire(&mut empty_reader, 64),
+            Err(FrseError::CorruptBlock {
+                detail: "radix exception entry cannot be empty"
+            })
+        ));
 
         // Unsorted row_ids must be rejected.
         // `new` leaves ordering to the encoder and reader, so this builds a table only the

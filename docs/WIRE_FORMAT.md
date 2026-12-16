@@ -17,6 +17,7 @@ Variable-length unsigned integer arrays share a unified 64-element FoR mini-bloc
 - `hdr: u8 = (min_code << 6) | tag`:
   - `tag = hdr & 0x3F`:
     - `0..=32`: **Dense FoR group** with bit width `bw = tag`.
+    - `62` (`0x3E`): **Constant-group run** (`CONSTANT_RUN_BIT_WIDTH_TAG`, valid ONLY in multi-group `packed_u32` §1.3; forbidden in `IndexedPackedU32` §1.2 and single-group `packed_u32`). Collapses `run_groups >= 2` consecutive constant (`bw == 0`) groups sharing the same `min`.
     - `63` (`0x3F`): **Sparse FoR group** (emitted canonically iff strictly smaller than dense FoR).
     - All other values are invalid.
   - `min_code = hdr >> 6` (`0..=3`): LE byte width of group minimum `min`:
@@ -27,6 +28,8 @@ Variable-length unsigned integer arrays share a unified 64-element FoR mini-bloc
 - `min`: `0`, `1`, `2`, or `4` bytes (LE).
 - **If dense (`tag <= 32`):**
   - `packed`: `ceil(group_len * bw / 8)` bytes of LSB-first bit-packed `(value - min)` deltas (`0` bytes when `bw == 0`).
+- **If constant-group run (`tag == 62`, multi-group `packed_u32` only):**
+  - `run_minus_2: leb128_u32` (`1..=5` bytes, canonical unsigned LEB128 encoding `run_groups - 2`, where `2 <= run_groups <= remaining_groups`).
 - **If sparse (`tag == 63`):**
   - `k: u8`: count of lanes with `value > min` (`1 <= k < group_len`).
   - `bw: u8`: minimal bit width of non-zero `(value - min)` deltas (`1 <= bw <= 32`).
@@ -37,25 +40,26 @@ Variable-length unsigned integer arrays share a unified 64-element FoR mini-bloc
   2. When `bw > 0`: at least one element in the group MUST have `delta == 0` (`min` is the true group minimum) and `max(delta) >= (1 << (bw - 1))` (`bw` is the exact minimal bit width).
   3. Unused high bits in the final byte of `packed` (when `(n_deltas * bw) % 8 != 0`) MUST be `0`.
   4. `min + max(delta)` MUST NOT overflow `u32::MAX`.
-  5. For sparse groups (`tag == 63`): `1 <= k < group_len`, `indices` MUST be strictly ascending and `< group_len`, every unpacked delta MUST be `> 0`, and `2 + k + ceil(k * bw / 8) < ceil(group_len * bw / 8)`.
+  5. Let `k` be the count of lanes with `delta > 0`. Sparse (`tag == 63`) is canonical iff `bw > 0`, `1 <= k < group_len`, `indices` are strictly ascending and `< group_len`, every unpacked delta is `> 0`, and `2 + k + ceil(k * bw / 8) < ceil(group_len * bw / 8)`. Dense (`tag` in `1..=32`) MUST NOT satisfy `2 + k + ceil(k * bw / 8) < ceil(group_len * bw / 8)`.
+  6. Constant-group run (`tag == 62`) is valid ONLY in multi-group `packed_u32` (§1.3), MUST use canonical minimal unsigned LEB128 (no overlong bytes), MUST satisfy `2 <= run_groups <= remaining_groups`, and MUST be strictly smaller than `run_groups` separate constant groups: `(1 + min_bytes) + leb128_len(run_groups - 2) < run_groups * (1 + min_bytes)`.
 
 ### 1.2 Directory-Indexed Packed Integer Arrays (`IndexedPackedU32`)
 
-Used by `[4] ROW_LENS`, `[5] AUX` (`Delta16` `prefix_lens`), and `[7] RESIDUALS` (`Symbol` `tok_wire`) for strict `O(1)` random access to both individual values and prefix sums:
+Used by `[4] ROW_LENS`, `[5] AUX` (`Delta16` `prefix_lens`), and `[7] RESIDUALS` (`Symbol` `tok_wire`, `RowLz` `comp_lens`) for strict `O(1)` random access to both individual values and prefix sums:
 
 - **`count == 0`:** `0` bytes.
 - **`count > 0`:** 1-byte mode tag:
   - **`mode = 0` (`Constant`):** `[0, val: u32 LE]` (`5` bytes total). Every element equals `val`, `offset_at(r) = r * val`, `total_sum = count * val` (must not overflow `u32`).
-  - **`mode = 1` (`SingleGroup`, `1 <= count <= 64`):** `[1]` + 1 canonical FoR group (§1.1).
-  - **`mode = 2` (`Indexed`, `count > 64`):** `[2]` + `G = ceil(count / 64)` directory entries of `(wire_byte_offset: u32 LE, cumulative_sum: u32 LE)` (`8 * G` bytes) + `G` consecutive canonical FoR groups (§1.1). Directory offsets and cumulative sums MUST match exact group byte positions and running sums without `u32` overflow.
+  - **`mode = 1` (`SingleGroup`, `1 <= count <= 64`):** `[1]` + 1 canonical FoR group (§1.1, `tag != 62`). MUST contain at least two distinct values (constant arrays MUST use `mode = 0`).
+  - **`mode = 2` (`Indexed`, `count > 64`):** `[2]` + `G = ceil(count / 64)` directory entries of `(wire_byte_offset: u32 LE, cumulative_sum: u32 LE)` (`8 * G` bytes) + `G` consecutive canonical FoR groups (§1.1, `tag != 62`). Directory offsets and cumulative sums MUST match exact group byte positions and running sums without `u32` overflow. MUST contain at least two distinct values across the array (constant arrays MUST use `mode = 0`).
 
 ### 1.3 Unindexed Packed Integer Arrays (`packed_u32`)
 
 Used inside `RadixExceptions` (`row_ids` and `lens`):
 
 - `count == 0`: `0` bytes.
-- `1 <= count <= 64`: `1` canonical FoR group (§1.1).
-- `count > 64`: `payload_len: u32 LE` (`4` bytes), followed by `ceil(count / 64)` consecutive canonical FoR groups occupying *exactly* `payload_len` bytes.
+- `1 <= count <= 64`: `1` canonical FoR group (§1.1, `tag != 62`).
+- `count > 64`: `payload_len: u32 LE` (`4` bytes), followed by consecutive canonical FoR groups (§1.1) and constant-group runs (`tag == 62`, collapsing `>= 2` consecutive constant groups sharing the same `min` into `[(min_code << 6) | 62][min: 0/1/2/4 B][leb128_u32(run_groups - 2)]` iff strictly smaller than separate constant groups) covering `ceil(count / 64)` total groups and occupying *exactly* `payload_len` bytes.
 
 ### 1.4 64-Row Mini-Block IDs (`MiniBlockIds`)
 
@@ -73,7 +77,7 @@ Used by `WholeDictionary` (`[2] DICT_IDS`) and `RadixMultiPrefix` (`[5] AUX`) fo
 - `group_constant` (`G = ceil(num_rows / 64)` entries, `u16` when `CONST_U16` else `u32`):
   - `MAX` (`0xFFFF` / `0xFFFF_FFFF`): **`Packed`** group (`count` bit-packed IDs at `packed_data[group_offsets[g]..]`).
   - `MAX - 1` (`0xFFFE` / `0xFFFF_FFFE`): **`Rle`** group at `packed_data[group_offsets[g]..]`: `[num_runs: u8]` (`2 <= num_runs < count`), `[run_lens_minus_1: u8; num_runs]` (summing to `count`), `[packed_run_ids: ceil(num_runs * bit_width / 8)]` (adjacent run IDs strictly distinct; emitted canonically iff strictly smaller than both `Packed` and `Sparse`).
-  - Top bit set (`< MAX - 1`): **`Sparse`** group (`base_id = val & !TOP_BIT`, `< cardinality`). At `packed_data[group_offsets[g]..]` lies an inline 8-byte `exc_mask: u64 LE` followed by `k = popcount(exc_mask)` bit-packed exception IDs (`1 <= k < count`, each `!= base_id`, gated locally against `Packed` and `Rle`).
+  - Top bit set (`< MAX - 1`): **`Sparse`** group (`base_id = val & !TOP_BIT`, `< cardinality`). At `packed_data[group_offsets[g]..]` lies an inline 8-byte `exc_mask: u64 LE` followed by `k = popcount(exc_mask)` bit-packed exception IDs (`1 <= k < count`, each `!= base_id`, canonical iff strictly smaller than `Packed` and no larger than `Rle`).
   - Top bit clear: **`Constant`** group where every row equals `val` (`< cardinality`); `group_offsets[g]` MUST be `0` when present.
 - `group_offsets` (omitted when `ALL_CONST`, else `G` entries of `u16` when `OFFSET_U16` else `u32`): byte offset into `packed_data` for each non-`Constant` group (`0` for `Constant`).
 - `packed_data: [u8]`: concatenated `Packed`, `Rle`, and `Sparse` group payloads.
@@ -152,8 +156,8 @@ Directory invariants:
 | `14..15` | `0xC000` | *reserved* | MUST be `0` |
 
 Additional header invariants:
-- `FLAG_ALL_NULL == 1` requires `FLAG_HAS_NULLS == 1`, `num_rows > 0`, `total_raw_bytes == 0`, and `FLAG_ALL_ASCII == 1`.
-- `num_rows == 0` requires `FLAG_HAS_NULLS == 0`, `FLAG_ALL_NULL == 0`, and `total_raw_bytes == 0`.
+- `FLAG_ALL_NULL == 1` requires `FLAG_HAS_NULLS == 1`, `num_rows > 0`, `total_raw_bytes == 0`, `FLAG_ALL_ASCII == 1`, and `residual_mode == Empty`.
+- `num_rows == 0` requires `FLAG_HAS_NULLS == 0`, `FLAG_ALL_NULL == 0`, `total_raw_bytes == 0`, `FLAG_ALL_ASCII == 1`, and `residual_mode == Empty`.
 - `FLAG_IS_WHOLE_DICT == 1` requires `FLAG_PREFIX_DELTA16 == 0`, `residual_mode == Empty`, `num_rows > 0`, `FLAG_ALL_NULL == 0`, and bits `7, 10, 11, 12, 13` cleared.
 
 ### 2.3 Section Formats
@@ -199,7 +203,7 @@ Additional header invariants:
 #### `[6] EXCEPTIONS` (`RadixExceptions`, present iff `FLAG_HAS_EXCEPTIONS == 1`)
 - `count: u32 LE` (`1 <= count <= num_rows`)
 - `row_ids: packed_u32(count)` — strictly increasing, `< num_rows`, never a `NULL` row
-- `lens: packed_u32(count)` — exact raw residual byte length for each exception row
+- `lens: packed_u32(count)` — exact non-zero raw residual byte length (`>= 1`) for each exception row
 - `data: [u8; sum(lens)]`
 
 #### `[7] RESIDUALS` (`Framed`)
@@ -220,7 +224,7 @@ Additional header invariants:
   - **`dict_len: u16 LE`** (`0..=32_768` bytes)
   - **`dict_bytes: [u8; dict_len]`** (optional static page-level preset dictionary)
   - **`stream_len: u32 LE`** (`4` bytes)
-  - **`lz_stream: [u8; stream_len]`** (concatenated independent per-row byte-aligned LZ4 sequences; back-references with `offset <= out_pos` copy earlier bytes of the same row, `offset > out_pos` copy from `dict_bytes` ending at `dict_len` and optionally wrapping into `row[0..]`; `offset == 0` or `offset > out_pos + dict_len` is invalid; terminal literal-only sequences MUST have low match nibble `0`; decoded row length MUST equal exact residual length)
+  - **`lz_stream: [u8; stream_len]`** (concatenated independent per-row byte-aligned LZ4 sequences; back-references with `offset <= out_pos` copy earlier bytes of the same row, `offset > out_pos` copy from `dict_bytes` ending at `dict_len` and optionally wrapping into `row[0..]`; `offset == 0` or `offset > out_pos + dict_len` is invalid; terminal literal-only sequences MUST have low match nibble `0` and non-zero literal length `lit_len >= 1`; decoded row length MUST equal exact residual length)
   - **`comp_lens: IndexedPackedU32(num_rows)`** (per-row compressed byte length; `total_sum` MUST equal `stream_len`, `0` for `NULL` and empty residuals)
 
 ---

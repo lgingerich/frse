@@ -806,6 +806,11 @@ fn validate_radix_exception_row(
             detail: "radix exception references a NULL row",
         });
     }
+    if res_len == 0 || raw_exc.is_empty() {
+        return Err(FrseError::CorruptBlock {
+            detail: "radix exception cannot reference an empty residual",
+        });
+    }
     if raw_exc.len() != res_len {
         return Err(FrseError::CorruptBlock {
             detail: "radix exception byte length does not match row residual length",

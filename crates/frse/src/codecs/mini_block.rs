@@ -978,7 +978,8 @@ impl<'a> MiniBlockIdsView<'a> {
                 detail: "mini-block RLE run count out of canonical range",
             });
         }
-        if rle_group_wire_len(num_runs, width) >= packed_group_bytes(count, width) {
+        let rle_bytes = rle_group_wire_len(num_runs, width);
+        if rle_bytes >= packed_group_bytes(count, width) {
             return Err(FrseError::CorruptBlock {
                 detail: "non-canonical mini-block RLE group is not smaller than packed",
             });
@@ -1015,6 +1016,14 @@ impl<'a> MiniBlockIdsView<'a> {
                 });
             }
         }
+        // RLE is canonical iff strictly smaller than Sparse as well (matching `encode_plan_groups`).
+        check_rle_beats_sparse(
+            &self.packed_data[lens_start..ids_start],
+            &state.buf[..num_runs],
+            count,
+            width,
+            rle_bytes,
+        )?;
         state.expected_offset = narrow(end);
         Ok(())
     }
@@ -1073,6 +1082,44 @@ impl<'a> MiniBlockIdsView<'a> {
                 detail: "mini-block sparse group offset mismatch",
             });
         }
+        let (exc_start, sparse_mask, exception_count) = self.read_sparse_mask(count, offset)?;
+        let sparse_bytes = sparse_group_wire_len(exception_count, width);
+        if sparse_bytes >= packed_group_bytes(count, width) {
+            return Err(FrseError::CorruptBlock {
+                detail: "non-canonical mini-block sparse group is not smaller than packed",
+            });
+        }
+        let end = self.check_packed_span(exc_start, exception_count, width)?;
+        self.unpack_packed_lanes_at(exc_start, exception_count, &mut state.buf);
+        for &id in &state.buf[..exception_count] {
+            if !state.ids_fill_width && id >= state.dict_count {
+                return Err(FrseError::CorruptBlock {
+                    detail: "mini-block sparse exception ID out of anchor bounds",
+                });
+            }
+            if id == base_id {
+                return Err(FrseError::CorruptBlock {
+                    detail: "non-canonical mini-block sparse exception equals base_id",
+                });
+            }
+        }
+        // Sparse is canonical iff no larger than RLE (Sparse wins ties in `encode_plan_groups`).
+        let num_runs =
+            count_sparse_runs(count, base_id, sparse_mask, &state.buf[..exception_count]);
+        if num_runs < count && rle_group_wire_len(num_runs, width) < sparse_bytes {
+            return Err(FrseError::CorruptBlock {
+                detail: "non-canonical mini-block sparse group is larger than RLE",
+            });
+        }
+        state.expected_offset = narrow(end);
+        Ok(())
+    }
+
+    fn read_sparse_mask(
+        &self,
+        count: usize,
+        offset: usize,
+    ) -> Result<(usize, u64, usize), FrseError> {
         let Some(exc_start) = offset.checked_add(size_of::<u64>()) else {
             return Err(FrseError::CorruptBlock {
                 detail: "mini-block sparse mask offset overflow",
@@ -1105,22 +1152,7 @@ impl<'a> MiniBlockIdsView<'a> {
                 detail: "mini-block sparse group has no base lanes",
             });
         }
-        let end = self.check_packed_span(exc_start, exception_count, width)?;
-        self.unpack_packed_lanes_at(exc_start, exception_count, &mut state.buf);
-        for &id in &state.buf[..exception_count] {
-            if !state.ids_fill_width && id >= state.dict_count {
-                return Err(FrseError::CorruptBlock {
-                    detail: "mini-block sparse exception ID out of anchor bounds",
-                });
-            }
-            if id == base_id {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical mini-block sparse exception equals base_id",
-                });
-            }
-        }
-        state.expected_offset = narrow(end);
-        Ok(())
+        Ok((exc_start, sparse_mask, exception_count))
     }
 
     fn check_packed_span(
@@ -1704,6 +1736,54 @@ struct GroupValidateState {
     buf: [u32; MINI_BLOCK_ROWS],
 }
 
+fn check_rle_beats_sparse(
+    lens_minus_1: &[u8],
+    run_ids: &[u32],
+    count: usize,
+    width: usize,
+    rle_bytes: usize,
+) -> Result<(), FrseError> {
+    if rle_bytes < sparse_group_wire_len(1, width) {
+        return Ok(());
+    }
+    let mut expanded = [0u32; MINI_BLOCK_ROWS];
+    let mut pos = 0usize;
+    for (&len_m1, &id) in lens_minus_1.iter().zip(run_ids.iter()) {
+        let run_len = usize::from(len_m1) + 1;
+        expanded[pos..pos + run_len].fill(id);
+        pos += run_len;
+    }
+    if let Some((_, mask)) = find_sparse_candidate(&expanded[..count], width)
+        && sparse_group_wire_len(mask.count_ones() as usize, width) <= rle_bytes
+    {
+        return Err(FrseError::CorruptBlock {
+            detail: "non-canonical mini-block RLE group is not smaller than sparse",
+        });
+    }
+    Ok(())
+}
+
+fn count_sparse_runs(count: usize, base_id: u32, sparse_mask: u64, exc_ids: &[u32]) -> usize {
+    let mut num_runs = 1usize;
+    let first_is_exc = (sparse_mask & 1) != 0;
+    let mut prev_id = if first_is_exc { exc_ids[0] } else { base_id };
+    let mut exc_idx = usize::from(first_is_exc);
+    for lane in 1..count {
+        let cur_id = if ((sparse_mask >> lane) & 1) != 0 {
+            let id = exc_ids[exc_idx];
+            exc_idx += 1;
+            id
+        } else {
+            base_id
+        };
+        if cur_id != prev_id {
+            num_runs += 1;
+            prev_id = cur_id;
+        }
+    }
+    num_runs
+}
+
 #[inline(always)]
 fn read_le_u32(slice: &[u8], index: usize) -> u32 {
     let off = index * 4;
@@ -2003,6 +2083,93 @@ mod tests {
         assert!(matches!(
             MiniBlockIdsView::validate(&bad_sum, 128, 74),
             Err(FrseError::CorruptBlock { .. })
+        ));
+    }
+
+    #[test]
+    fn mini_block_validate_enforces_sparse_and_rle_canonicality() {
+        // Helper to build a single-group 64-row MiniBlockIds with dict_count = 200 (width = 8,
+        // CONST_U16 | OFFSET_U16, packed_group_bytes = 64).
+        let build_single_group = |kind: u16, payload: &[u8]| -> Vec<u8> {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&[8u8, MINI_FLAG_CONST_U16 | MINI_FLAG_OFFSET_U16, 0, 0]);
+            wire.extend_from_slice(&kind.to_le_bytes());
+            wire.extend_from_slice(&0u16.to_le_bytes());
+            wire.extend_from_slice(payload);
+            wire
+        };
+
+        // 1. Non-canonical Sparse not strictly smaller than Packed: 56 exceptions at width=8
+        //    takes 8 + 56 = 64 == packed_group_bytes(64, 8).
+        let mut sparse_not_smaller_than_packed = Vec::new();
+        let mask_56: u64 = (1u64 << 56) - 1;
+        sparse_not_smaller_than_packed.extend_from_slice(&mask_56.to_le_bytes());
+        sparse_not_smaller_than_packed.extend((0u8..56).map(|i| (i % 10) + 1));
+        let wire1 = build_single_group(SPARSE_FLAG_U16, &sparse_not_smaller_than_packed);
+        assert!(matches!(
+            MiniBlockIdsView::validate(&wire1, 64, 200),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical mini-block sparse group is not smaller than packed"
+            })
+        ));
+
+        // 2. Non-canonical Sparse larger than RLE: 56 x ID 0 followed by 8 x ID 1.
+        //    Sparse = 8 + 8 = 16 B (< 64 B), but RLE(2 runs) = 1 + 2 + 2 = 5 B < 16 B.
+        let mut sparse_beaten_by_rle = Vec::new();
+        let mask_tail8: u64 = 0xFF00_0000_0000_0000;
+        sparse_beaten_by_rle.extend_from_slice(&mask_tail8.to_le_bytes());
+        sparse_beaten_by_rle.extend([1u8; 8]);
+        let wire2 = build_single_group(SPARSE_FLAG_U16, &sparse_beaten_by_rle);
+        assert!(matches!(
+            MiniBlockIdsView::validate(&wire2, 64, 200),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical mini-block sparse group is larger than RLE"
+            })
+        ));
+
+        // 3. Non-canonical RLE not strictly smaller than Sparse: 3 isolated exceptions at lanes
+        //    0, 20, 63 (5 runs => RLE = 1 + 5 + 5 = 11 B, Sparse = 8 + 3 = 11 B -> tie goes to
+        //    Sparse in `encode_plan_groups`).
+        let mut tie_ids = vec![0u32; 64];
+        tie_ids[0] = 1;
+        tie_ids[20] = 2;
+        tie_ids[63] = 3;
+        let encoded_tie = MiniBlockIds::encode(&tie_ids, 200).expect("encode tie");
+        assert!(
+            (encoded_tie.group_constant[0] & SPARSE_FLAG) != 0,
+            "Sparse must win RLE/Sparse tie"
+        );
+        let mut tie_wire = Vec::new();
+        encoded_tie.write_indexed_wire(&mut tie_wire);
+        assert!(MiniBlockIdsView::validate(&tie_wire, 64, 200).is_ok());
+
+        // Forge the same tie group as RLE: 5 runs [1x1, 19x0, 1x2, 42x0, 1x3].
+        let rle_tie_payload = [
+            5u8, // num_runs
+            0, 18, 0, 41, 0, // run_lens_minus_1
+            1, 0, 2, 0, 3, // run IDs (width = 8)
+        ];
+        let wire3 = build_single_group(RLE_GROUP_U16, &rle_tie_payload);
+        assert!(matches!(
+            MiniBlockIdsView::validate(&wire3, 64, 200),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical mini-block RLE group is not smaller than sparse"
+            })
+        ));
+
+        // 4. Non-canonical RLE strictly larger than Sparse: 6 isolated exceptions at even lanes
+        //    0, 2, 4, 6, 8, 10 (12 runs => RLE = 25 B < 64 B, Sparse = 14 B < 25 B).
+        let rle_beaten_by_sparse = [
+            12u8, // num_runs
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 52, // sums to 64
+            1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, // run IDs
+        ];
+        let wire4 = build_single_group(RLE_GROUP_U16, &rle_beaten_by_sparse);
+        assert!(matches!(
+            MiniBlockIdsView::validate(&wire4, 64, 200),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical mini-block RLE group is not smaller than sparse"
+            })
         ));
     }
 }

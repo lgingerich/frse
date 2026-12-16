@@ -189,6 +189,11 @@ impl<'a> IndexedPackedU32<'a> {
                 let mut reader = WireReader::new(raw);
                 let group = parse_group(&mut reader, count as usize, 1, PackedWidth::U32)?;
                 reader.finish()?;
+                if group.bit_width == 0 {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "non-canonical indexed packed u32: constant array must use constant mode",
+                    });
+                }
                 let mut buf = [0u32; PACKED_GROUP_SIZE];
                 unpack_group_checked(group, count as usize, PackedWidth::U32, &mut buf)?;
                 let mut total = 0u32;
@@ -449,6 +454,8 @@ fn validate_indexed_groups(
     let mut reader = WireReader::new(payload);
     let mut running_sum = 0u32;
     let mut buf = [0u32; PACKED_GROUP_SIZE];
+    let mut first_const: Option<u32> = None;
+    let mut all_equal = true;
     for group_index in 0..groups {
         let (wire_offset, dir_cum) = read_dir_entry(dir, group_index);
         if wire_offset as usize != reader.position() {
@@ -464,6 +471,17 @@ fn validate_indexed_groups(
         let group_start = group_index * PACKED_GROUP_SIZE;
         let group_len = (count - group_start).min(PACKED_GROUP_SIZE);
         let group = parse_group(&mut reader, group_len, 1, PackedWidth::U32)?;
+        if all_equal {
+            if group.bit_width != 0 {
+                all_equal = false;
+            } else if let Some(expected) = first_const {
+                if group.value_min != expected {
+                    all_equal = false;
+                }
+            } else {
+                first_const = Some(group.value_min);
+            }
+        }
         unpack_group_checked(group, group_len, PackedWidth::U32, &mut buf)?;
         for &v in &buf[..group_len] {
             running_sum = running_sum.checked_add(v).ok_or(FrseError::CorruptBlock {
@@ -477,6 +495,11 @@ fn validate_indexed_groups(
         }
     }
     reader.finish()?;
+    if all_equal {
+        return Err(FrseError::CorruptBlock {
+            detail: "non-canonical indexed packed u32: constant array must use constant mode",
+        });
+    }
     Ok(running_sum)
 }
 
@@ -660,5 +683,42 @@ mod tests {
             IndexedPackedU32::validate(&trailing, 130, u32::MAX),
             Err(FrseError::TrailingBytes { remaining: 1 })
         ));
+    }
+
+    #[test]
+    fn untrusted_rejects_constant_arrays_encoded_as_single_group_or_indexed() {
+        // MODE_SINGLE_GROUP carrying a constant group (bit_width == 0, min == 7) for 4 elements.
+        let non_canon_single = [MODE_SINGLE_GROUP, 0x40, 7];
+        assert!(matches!(
+            IndexedPackedU32::validate(&non_canon_single, 4, u32::MAX),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical indexed packed u32: constant array must use constant mode"
+            })
+        ));
+
+        // MODE_INDEXED carrying 2 constant groups both equal to 7 for 65 elements.
+        let mut non_canon_indexed = Vec::new();
+        non_canon_indexed.push(MODE_INDEXED);
+        // Group 0 dir: wire_offset = 0, cum = 0.
+        non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
+        non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
+        // Group 1 dir: wire_offset = 2, cum = 64 * 7 = 448.
+        non_canon_indexed.extend_from_slice(&2u32.to_le_bytes());
+        non_canon_indexed.extend_from_slice(&(64u32 * 7).to_le_bytes());
+        // Payloads: two constant groups of value 7 (`[0x40, 7]`).
+        non_canon_indexed.extend_from_slice(&[0x40, 7, 0x40, 7]);
+        assert!(matches!(
+            IndexedPackedU32::validate(&non_canon_indexed, 65, u32::MAX),
+            Err(FrseError::CorruptBlock {
+                detail: "non-canonical indexed packed u32: constant array must use constant mode"
+            })
+        ));
+
+        // By contrast, MODE_INDEXED with two *distinct* constant groups (7 and 8) is canonical!
+        let mut distinct_consts = non_canon_indexed;
+        *distinct_consts.last_mut().expect("non-empty") = 8;
+        let (_, sum) =
+            IndexedPackedU32::validate(&distinct_consts, 65, u32::MAX).expect("valid indexed");
+        assert_eq!(sum, 64 * 7 + 8);
     }
 }

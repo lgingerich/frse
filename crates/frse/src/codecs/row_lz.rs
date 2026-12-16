@@ -891,6 +891,11 @@ pub(crate) fn validate_row_lz(
                     detail: "non-zero match nibble on terminal RowLz literal sequence",
                 });
             }
+            if lit_len == 0 {
+                return Err(FrseError::CorruptBlock {
+                    detail: "empty terminal RowLz literal sequence",
+                });
+            }
             break;
         }
         op += validate_match_step(
@@ -993,6 +998,14 @@ mod tests {
         assert!(validate_row_lz(0, &[0x10, b'a', 0, 0], 5, true, None).is_err());
         assert!(validate_row_lz(0, &[0x10, b'a', 5, 0], 5, true, None).is_err());
         assert!(validate_row_lz(0, &[0x11, b'a'], 1, true, None).is_err());
+        // Reject non-canonical trailing 0x00 token (empty terminal literal sequence).
+        assert!(validate_row_lz(4, &[0x00, 4, 0], 4, true, None).is_ok());
+        assert!(matches!(
+            validate_row_lz(4, &[0x00, 4, 0, 0x00], 4, true, None),
+            Err(FrseError::CorruptBlock {
+                detail: "empty terminal RowLz literal sequence"
+            })
+        ));
         let non_ascii_dict = b"caf\xC3\xA9_prefix";
         let pref = build_dict_non_ascii_prefix(non_ascii_dict, true);
         // Copy 6 bytes from dict offset 11 (includes 0xC3 0xA9): must fail check_ascii = true.

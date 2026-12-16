@@ -757,11 +757,19 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
         return Err(FrseError::InvalidHeader);
     }
     if header.num_rows == 0
-        && (header.has_nulls() || header.all_null() || header.total_raw_bytes != 0)
+        && (header.has_nulls()
+            || header.all_null()
+            || header.total_raw_bytes != 0
+            || !header.all_ascii()
+            || residual_mode != ResidualMode::Empty)
     {
         return Err(FrseError::InvalidHeader);
     }
-    if header.all_null() && (header.total_raw_bytes != 0 || !header.all_ascii()) {
+    if header.all_null()
+        && (header.total_raw_bytes != 0
+            || !header.all_ascii()
+            || residual_mode != ResidualMode::Empty)
+    {
         return Err(FrseError::InvalidHeader);
     }
     if header.has_exceptions() && !is_radix_mode(residual_mode) {
@@ -1679,6 +1687,47 @@ mod tests {
                 10,
                 100,
             ),
+        ];
+        for bad in illegal {
+            let w = WireBlockBuilder::build_vec(32, bad, |_| Ok(())).expect("finish");
+            assert!(matches!(
+                ValidatedLayout::parse(&w),
+                Err(FrseError::InvalidHeader)
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_empty_without_all_ascii_and_non_empty_residuals_on_empty_or_all_null() {
+        let all_null = FLAG_HAS_NULLS | FLAG_ALL_NULL | FLAG_ALL_ASCII;
+        let illegal = [
+            BlockHeader::new(AnchorMode::Direct, ResidualMode::Empty, 0, 0, 0),
+            BlockHeader::new(AnchorMode::Direct, ResidualMode::Raw, FLAG_ALL_ASCII, 0, 0),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Symbol,
+                FLAG_ALL_ASCII,
+                0,
+                0,
+            ),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::RowLz,
+                FLAG_ALL_ASCII,
+                0,
+                0,
+            ),
+            BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Nibble16,
+                FLAG_ALL_ASCII,
+                0,
+                0,
+            ),
+            BlockHeader::new(AnchorMode::Direct, ResidualMode::Raw, all_null, 4, 0),
+            BlockHeader::new(AnchorMode::Direct, ResidualMode::Symbol, all_null, 4, 0),
+            BlockHeader::new(AnchorMode::Direct, ResidualMode::RowLz, all_null, 4, 0),
+            BlockHeader::new(AnchorMode::Direct, ResidualMode::Radix64, all_null, 4, 0),
         ];
         for bad in illegal {
             let w = WireBlockBuilder::build_vec(32, bad, |_| Ok(())).expect("finish");

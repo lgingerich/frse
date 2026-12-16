@@ -958,3 +958,279 @@ fn whole_dictionary_compute_min_max_ignores_unreferenced_dict_extremes() {
         Some((b"aaa".to_vec(), b"bbb".to_vec())),
     );
 }
+
+#[test]
+fn rejects_empty_page_without_all_ascii_and_non_empty_residuals_on_empty_or_all_null_pages() {
+    let opts = DecodeOptions::default();
+    let flag_has_nulls: u16 = 1 << 5;
+    let flag_all_null: u16 = 1 << 6;
+
+    // 1. Empty (0-row) page without FLAG_ALL_ASCII must fail both open and open_trusted.
+    let empty_no_ascii = build_frse_v1_page(0, 0, 0, &[]);
+    assert_eq!(
+        FrsePage::open(&empty_no_ascii, &opts).err(),
+        Some(FrseError::InvalidHeader)
+    );
+    assert_eq!(
+        FrsePage::open_trusted(&empty_no_ascii).err(),
+        Some(FrseError::InvalidHeader)
+    );
+
+    // 2. Empty (0-row) pages with any non-Empty residual mode (including smuggled metadata) must
+    //    fail both open and open_trusted.
+    let sym_table = [1u8, 0, 0, 1, 1, b'a'];
+    let mut alphabet16 = [0u8; 16];
+    alphabet16[0] = b'a';
+    let smuggled_dict = vec![b'x'; 256];
+    let mut row_lz_smuggled = Vec::new();
+    row_lz_smuggled.extend_from_slice(&u16::try_from(smuggled_dict.len()).unwrap().to_le_bytes());
+    row_lz_smuggled.extend_from_slice(&smuggled_dict);
+    row_lz_smuggled.extend_from_slice(&0u32.to_le_bytes());
+
+    let empty_bad_modes = [
+        build_frse_v1_page((1u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[]),
+        build_frse_v1_page((2u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(1, &sym_table)]),
+        build_frse_v1_page((4u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(2, &alphabet16)]),
+        build_frse_v1_page((6u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[]),
+    ];
+    for wire in empty_bad_modes {
+        assert_eq!(
+            FrsePage::open(&wire, &opts).err(),
+            Some(FrseError::InvalidHeader)
+        );
+        assert_eq!(
+            FrsePage::open_trusted(&wire).err(),
+            Some(FrseError::InvalidHeader)
+        );
+    }
+
+    // 3. All-NULL framed pages with any non-Empty residual mode (smuggled Symbol/RowLz/Radix
+    //    dictionaries or Raw mode) must fail both open and open_trusted.
+    let all_null_base = flag_has_nulls | flag_all_null | FLAG_ALL_ASCII;
+    let zero_row_lens = indexed_packed_const(0);
+    let mut sym_zero_res = Vec::new();
+    sym_zero_res.extend_from_slice(&0u32.to_le_bytes());
+    sym_zero_res.extend_from_slice(&indexed_packed_const(0));
+    let mut row_lz_all_null = row_lz_smuggled;
+    row_lz_all_null.extend_from_slice(&indexed_packed_const(0));
+    let radix_zero_res = [0u8; 4]; // 1 group offset = 0
+
+    let all_null_bad_modes = [
+        build_frse_v1_page(all_null_base | (1u16 << 2), 4, 0, &[(4, &zero_row_lens)]),
+        build_frse_v1_page(
+            all_null_base | (2u16 << 2),
+            4,
+            0,
+            &[(1, &sym_table), (4, &zero_row_lens), (7, &sym_zero_res)],
+        ),
+        build_frse_v1_page(
+            all_null_base | (4u16 << 2),
+            4,
+            0,
+            &[(2, &alphabet16), (4, &zero_row_lens), (7, &radix_zero_res)],
+        ),
+        build_frse_v1_page(
+            all_null_base | (6u16 << 2),
+            4,
+            0,
+            &[(4, &zero_row_lens), (7, &row_lz_all_null)],
+        ),
+    ];
+    for wire in all_null_bad_modes {
+        assert_eq!(
+            FrsePage::open(&wire, &opts).err(),
+            Some(FrseError::InvalidHeader)
+        );
+        assert_eq!(
+            FrsePage::open_trusted(&wire).err(),
+            Some(FrseError::InvalidHeader)
+        );
+    }
+}
+
+#[test]
+fn rejects_radix_page_with_empty_exception_entry() {
+    let opts = DecodeOptions::default();
+    let mut alphabet16 = [0u8; 16];
+    alphabet16[0] = b'a';
+    alphabet16[1] = b'b';
+    // 2 rows: row 0 = "" (len 0), row 1 = "ab" (len 2).
+    // ROW_LENS = MODE_SINGLE_GROUP, min=0, bw=2, deltas=[0, 2] => 0b0000_1000 = 0x08.
+    let row_lens = [1u8, 0x02, 0x08];
+    // Nibble16 payload: group_offset[0]=0, row 0 emits 0 bytes, row 1 "ab" -> nibbles (0, 1) = 0x10.
+    let residuals = [0u8, 0, 0, 0, 0x10];
+
+    // Baseline without exceptions opens and decodes ["", "ab"].
+    let baseline = build_frse_v1_page(
+        (4u16 << 2) | FLAG_ALL_ASCII,
+        2,
+        2,
+        &[(2, &alphabet16), (4, &row_lens), (7, &residuals)],
+    );
+    let page = FrsePage::open(&baseline, &opts).expect("valid Nibble16 page");
+    let mut row = Vec::new();
+    page.decode().row(0, &mut row).unwrap();
+    assert!(row.is_empty());
+    page.decode().row(1, &mut row).unwrap();
+    assert_eq!(row.as_slice(), b"ab");
+
+    // Same page with [6] EXCEPTIONS containing 1 empty (0-byte) entry for row 0 must be rejected.
+    // RadixExceptions wire: count=1, row_ids=[0] (const 0 -> [0x00]), lens=[0] (const 0 -> [0x00]), data=[].
+    let empty_exc = [1u8, 0, 0, 0, 0x00, 0x00];
+    let with_empty_exc = build_frse_v1_page(
+        (4u16 << 2) | FLAG_HAS_EXCEPTIONS | FLAG_ALL_ASCII,
+        2,
+        2,
+        &[
+            (2, &alphabet16),
+            (4, &row_lens),
+            (6, &empty_exc),
+            (7, &residuals),
+        ],
+    );
+    assert!(
+        matches!(
+            FrsePage::open(&with_empty_exc, &opts),
+            Err(FrseError::CorruptBlock { .. })
+        ),
+        "RadixExceptions with a 0-byte exception entry must be rejected"
+    );
+}
+
+#[test]
+fn rejects_row_lz_page_with_trailing_zero_token() {
+    let opts = DecodeOptions::default();
+    let row_lens = indexed_packed_const(4);
+    let build_row_lz_page = |lz_stream: &[u8]| {
+        let mut residuals = Vec::new();
+        residuals.extend_from_slice(&4u16.to_le_bytes()); // dict_len = 4
+        residuals.extend_from_slice(b"abcd"); // dict_bytes
+        residuals.extend_from_slice(&u32::try_from(lz_stream.len()).unwrap().to_le_bytes());
+        residuals.extend_from_slice(lz_stream);
+        residuals.extend_from_slice(&indexed_packed_const(
+            u32::try_from(lz_stream.len()).unwrap(),
+        ));
+        build_frse_v1_page(
+            (6u16 << 2) | FLAG_ALL_ASCII,
+            1,
+            4,
+            &[(4, &row_lens), (7, &residuals)],
+        )
+    };
+
+    // Baseline: single 4-byte match copying "abcd" from preset dict (offset = 4, match_len = 4).
+    let valid = build_row_lz_page(&[0x00, 4, 0]);
+    let page = FrsePage::open(&valid, &opts).expect("valid RowLz page");
+    let mut row = Vec::new();
+    page.decode().row(0, &mut row).unwrap();
+    assert_eq!(row.as_slice(), b"abcd");
+
+    // Non-canonical trailing 0x00 token (0 literals, 0 match nibble at end of stream) rejected.
+    let trailing_zero = build_row_lz_page(&[0x00, 4, 0, 0x00]);
+    assert!(
+        matches!(
+            FrsePage::open(&trailing_zero, &opts),
+            Err(FrseError::CorruptBlock { .. })
+        ),
+        "RowLz stream with trailing 0x00 token must be rejected"
+    );
+}
+
+#[test]
+fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
+    let opts = DecodeOptions::default();
+
+    // 1. Constant [3, 3] encoded as MODE_SINGLE_GROUP (bit_width == 0) instead of MODE_CONSTANT.
+    let non_canon_single = [1u8, 0x40, 3];
+    let page_single = build_frse_v1_page(
+        (1u16 << 2) | FLAG_ALL_ASCII,
+        2,
+        6,
+        &[(4, &non_canon_single), (7, b"abcdef")],
+    );
+    assert!(matches!(
+        FrsePage::open(&page_single, &opts),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+
+    // 2. Constant [0; 65] encoded as MODE_INDEXED with two constant-0 groups instead of MODE_CONSTANT.
+    let mut non_canon_indexed = Vec::new();
+    non_canon_indexed.push(2u8); // MODE_INDEXED
+    non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
+    non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
+    non_canon_indexed.extend_from_slice(&1u32.to_le_bytes());
+    non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
+    non_canon_indexed.extend_from_slice(&[0x00, 0x00]);
+    let page_indexed = build_frse_v1_page(FLAG_ALL_ASCII, 65, 0, &[(4, &non_canon_indexed)]);
+    assert!(matches!(
+        FrsePage::open(&page_indexed, &opts),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+
+    // 3. 64 rows: row 0 has len 200, rows 1..64 have len 0. Dense FoR (bw=8 -> 64 B) is strictly
+    //    larger than Sparse FoR (2 + 1 + 1 = 4 B), so dense encoding must be rejected.
+    let mut dense_row_lens = vec![0u8; 2 + 64];
+    dense_row_lens[0] = 1; // MODE_SINGLE_GROUP
+    dense_row_lens[1] = 8; // min_code = 0, dense bit_width = 8
+    dense_row_lens[2] = 200; // lane 0 = 200, lanes 1..64 = 0
+    let payload = vec![b'a'; 200];
+    let page_dense = build_frse_v1_page(
+        (1u16 << 2) | FLAG_ALL_ASCII,
+        64,
+        200,
+        &[(4, &dense_row_lens), (7, &payload)],
+    );
+    assert!(matches!(
+        FrsePage::open(&page_dense, &opts),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
+
+#[test]
+fn rejects_whole_dictionary_with_non_canonical_mini_block_sparse_or_rle() {
+    let opts = DecodeOptions::default();
+    let flag_is_whole_dict: u16 = 1 << 0;
+
+    // Sorted-unique dictionary with 200 distinct 3-byte ASCII entries (width = 8).
+    let dict_entries: Vec<[u8; 3]> = (0..200u8)
+        .map(|i| [b'a' + (i / 26), b'a' + (i % 26), b'0'])
+        .collect();
+    let dict_refs: Vec<&[u8]> = dict_entries.iter().map(<[u8; 3]>::as_slice).collect();
+    let mut dict_page = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode(&dict_refs)
+        .unwrap()
+        .into_inner();
+    set_flag(&mut dict_page, FLAG_SORTED_UNIQUE);
+
+    let build_wd = |kind: u16, payload: &[u8]| {
+        let mut dict_ids = Vec::new();
+        dict_ids.extend_from_slice(&[8u8, 0x06, 0, 0]); // width = 8, CONST_U16 | OFFSET_U16
+        dict_ids.extend_from_slice(&kind.to_le_bytes());
+        dict_ids.extend_from_slice(&0u16.to_le_bytes());
+        dict_ids.extend_from_slice(payload);
+        build_frse_v1_page(
+            flag_is_whole_dict | FLAG_ALL_ASCII,
+            64,
+            64 * 3,
+            &[(1, &dict_page), (2, &dict_ids)],
+        )
+    };
+
+    // 1. Non-canonical Sparse beaten by RLE (56 x ID 0, 8 x ID 1).
+    let mut sparse_payload = Vec::new();
+    sparse_payload.extend_from_slice(&0xFF00_0000_0000_0000u64.to_le_bytes());
+    sparse_payload.extend([1u8; 8]);
+    let bad_sparse = build_wd(0x8000u16, &sparse_payload);
+    assert!(matches!(
+        FrsePage::open(&bad_sparse, &opts),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+
+    // 2. Non-canonical RLE tying Sparse (3 exceptions at lanes 0, 20, 63 -> 11 B == 11 B).
+    let rle_tie = [5u8, 0, 18, 0, 41, 0, 1, 0, 2, 0, 3];
+    let bad_rle = build_wd(u16::MAX - 1, &rle_tie);
+    assert!(matches!(
+        FrsePage::open(&bad_rle, &opts),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
