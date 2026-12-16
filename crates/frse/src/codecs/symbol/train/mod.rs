@@ -4,19 +4,19 @@
 //! Submodules:
 //! - [`sample`]: Single-pass byte scanning, evenly-strided long-row tiling, and unbiased
 //!   sub-striding.
-//! - [`bpe`]: Reusable [`BpeWorkspace`] / [`CandidateTable`] / [`PairTable`] and symbol pruning.
+//! - [`workspace`]: Reusable [`BpeWorkspace`] / [`CandidateTable`] / [`PairTable`] and symbol
+//!   pruning.
 //! - [`lpm_bpe`]: Unified `U8`/`U12` geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`).
 //! - [`long_prefix`]: Row-head `LongPrefix` (`17..=272 B`) miner and validation pruner.
 
-mod bpe;
 mod long_prefix;
 mod lpm_bpe;
 mod sample;
+mod workspace;
 
 use std::cmp::Reverse;
 use std::sync::Arc;
 
-use bpe::{BYTES_PER_SLOT, BpeWorkspace, LoadedCandidate, SelectedTable, TableSlot};
 pub(crate) use long_prefix::{
     BranchInterval, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
     MinedCandidates, estimate_sample_savings, mine_branch_intervals,
@@ -28,6 +28,7 @@ use long_prefix::{
 use lpm_bpe::{LpmBpeStage, run_lpm_bpe};
 use sample::{ByteScan, VALIDATION_BUDGET_MAX, scan_present_bytes};
 use sample::{TrainingSplit, collect_training_and_validation_samples};
+use workspace::{BYTES_PER_SLOT, BpeWorkspace, LoadedCandidate, SelectedTable, TableSlot};
 
 use super::encode::SymbolEncoder;
 use super::index::Short2Scratch;
@@ -1297,8 +1298,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::super::SYMBOLS_MAX;
-    use super::bpe::multi_byte_net_gain;
     use super::sample::ROW_DISJOINT_MIN_ROWS;
+    use super::workspace::multi_byte_net_gain;
     use super::*;
     use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 
@@ -2414,19 +2415,19 @@ mod tests {
         bpe.active.usage[usize::from(p1)] = 10;
         bpe.active.usage[usize::from(p2)] = 0;
         let (sel_clean, pruned_clean) =
-            bpe::prune_selected_symbols(&bpe.active, 26, 256, 1.0, SymbolWidth::U8);
+            workspace::prune_selected_symbols(&bpe.active, 26, 256, 1.0, SymbolWidth::U8);
         assert!(!pruned_clean && sel_clean.len() == 27);
 
         // Dropping an unprofitable hit phrase (L=2, hits=2 at scale 1.0) sets `pruned_hits`.
         bpe.active.usage[usize::from(p2)] = 2;
         let (sel_unprof, pruned_unprof) =
-            bpe::prune_selected_symbols(&bpe.active, 26, 256, 1.0, SymbolWidth::U8);
+            workspace::prune_selected_symbols(&bpe.active, 26, 256, 1.0, SymbolWidth::U8);
         assert!(pruned_unprof && sel_unprof.len() == 27);
 
         // Truncating profitable hit phrases to `final_cap` also sets `pruned_hits`.
         bpe.active.usage[usize::from(p2)] = 10;
         let (sel_trunc, pruned_trunc) =
-            bpe::prune_selected_symbols(&bpe.active, 26, 27, 1.0, SymbolWidth::U8);
+            workspace::prune_selected_symbols(&bpe.active, 26, 27, 1.0, SymbolWidth::U8);
         assert!(pruned_trunc && sel_trunc.len() == 27);
     }
 

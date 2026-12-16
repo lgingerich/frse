@@ -8,12 +8,12 @@ use super::{
     sorted_binary_search, sorted_partition_point_le, sorted_partition_point_lt,
 };
 use crate::block::layout::ResidualLayout;
-use crate::block::like::LikePattern;
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
 use crate::codecs::symbol::SymbolTable;
 use crate::util::bitmap::is_valid_bit;
 use crate::util::bytes::{ByteMask, next_prefix_upper_bound};
+use crate::util::like::LikePattern;
 
 /// Strictly `O(1)` / `O(log D)` non-materializing pruning view returned by [`FrsePage::prune`].
 ///

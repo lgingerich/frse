@@ -27,7 +27,6 @@ use super::{
 };
 use crate::block::DELTA16_GROUP_SIZE;
 use crate::block::layout::ResidualLayout;
-use crate::block::like::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::radix::{
     NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet, Radix64SimdRegisters, RadixExceptions,
@@ -51,6 +50,7 @@ use crate::util::bytes::{
     lcp_len_case, next_prefix_upper_bound, pack_head16,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::like::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 mod contains;

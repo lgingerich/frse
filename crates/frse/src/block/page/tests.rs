@@ -1,7 +1,7 @@
 use std::ops::{Bound, ControlFlow};
 
 use crate::block::layout::{FLAG_ALL_ASCII, SLOT_RESIDUALS, SLOT_ROW_LENS};
-use crate::block::like::CompiledLikeMatcher;
+use crate::util::like::CompiledLikeMatcher;
 use crate::{
     AnchorMode, CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseError, FrsePage,
     ResidualMode,

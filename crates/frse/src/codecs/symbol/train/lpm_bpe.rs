@@ -9,11 +9,11 @@
 
 use super::super::index::Short2Scratch;
 use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
-use super::bpe::{
+use super::sample::for_each_strided_budget;
+use super::workspace::{
     BYTES_PER_SLOT, BpeWorkspace, POOL_CAP, REFILL_ROUNDS_MAX, TOKEN_SENTINEL, multi_byte_net_gain,
     prune_selected_symbols,
 };
-use super::sample::for_each_strided_budget;
 use crate::util::narrow;
 
 /// Minimum progressive sample budget for early geometric rounds (`64 KiB`, `1/4` of the `256 KiB`

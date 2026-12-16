@@ -10,11 +10,9 @@
 //! - [`encode`]: Two-stage block encoder (`select`, Stage 1 `anchor`, Stage 2 `residual`).
 //! - [`page`]: Zero-copy [`FrsePage`], generic buffer owner [`FrseBuf`], [`PageDecoder`],
 //!   [`PageFilter`], [`PagePruner`], [`PageRows`], and [`WholeDictView`].
-//! - [`like`]: Shared SQL `LIKE` / `ILIKE` pattern parser and matcher.
 
 mod encode;
 mod layout;
-mod like;
 mod page;
 pub(in crate::block) mod wire_cost;
 
