@@ -511,10 +511,21 @@ fn children_gain(
     (child_rows, extra_bytes)
 }
 
+#[inline]
+fn push_unpromoted_children(cs: &[usize], promoted: &mut [bool], next: &mut Vec<usize>) {
+    for &c in cs {
+        if !promoted[c] {
+            promoted[c] = true;
+            next.push(c);
+        }
+    }
+}
+
 fn expand_frontier_step(
     frontier: Vec<usize>,
     sorted: &[BranchInterval],
     children: &[Vec<usize>],
+    promoted: &mut [bool],
     total_strided: usize,
     low_fanout: bool,
 ) -> (Vec<usize>, bool) {
@@ -529,11 +540,12 @@ fn expand_frontier_step(
         }
         let u_iv = sorted[u];
         let (child_rows, extra_bytes) = children_gain(sorted, u_iv, cs);
-        let fits = cur_len - 1 + cs.len() <= MULTI_PREFIX_CANDIDATES_MAX;
+        let new_children = cs.iter().filter(|&&c| !promoted[c]).count();
+        let fits = cur_len - 1 + new_children <= MULTI_PREFIX_CANDIDATES_MAX;
         if low_fanout {
             if fits && cs.len() <= 4 && child_rows * 100 >= u_iv.count() * 98 {
-                cur_len = cur_len - 1 + cs.len();
-                next.extend_from_slice(cs);
+                cur_len = cur_len - 1 + new_children;
+                push_unpromoted_children(cs, promoted, &mut next);
                 expanded_any = true;
             } else {
                 next.push(u);
@@ -553,36 +565,36 @@ fn expand_frontier_step(
                     && gc_extra >= 2 * gc_rows
             });
         if fits && retains_cov && (extra_bytes >= 2 * child_rows || has_multibyte_gc) {
-            cur_len = cur_len - 1 + cs.len();
-            next.extend_from_slice(cs);
+            cur_len = cur_len - 1 + new_children;
+            push_unpromoted_children(cs, promoted, &mut next);
             expanded_any = true;
         } else {
             next.push(u);
             if !retains_cov {
                 for &c in cs {
-                    if cur_len < MULTI_PREFIX_CANDIDATES_MAX
+                    if !promoted[c]
+                        && cur_len < MULTI_PREFIX_CANDIDATES_MAX
                         && sorted[c].height() - u_iv.height() >= 2
                         && sorted[c].count() * 20 >= total_strided
                     {
+                        promoted[c] = true;
                         next.push(c);
                         cur_len += 1;
+                        expanded_any = true;
                     }
                 }
             }
         }
     }
+    assert_eq!(cur_len, next.len(), "frontier length tracks pushed nodes");
     (next, expanded_any)
 }
 
-/// Build the LCP parent-child hierarchy in one `O(M)` stack pass and visit valid candidate prefix
-/// sets across top-down expansion levels (plus one final low-fanout 1-byte delimiter split).
-fn visit_lcp_frontiers<'a>(
+/// Build the sorted LCP interval tree in one `O(M)` stack pass, returning
+/// `(sorted_intervals, initial_root_frontier, children_by_node)`.
+fn build_lcp_hierarchy(
     intervals: &[BranchInterval],
-    slices: &[&'a [u8]],
-    total_strided: usize,
-    require_multi_chunk: bool,
-    mut on_frontier: impl FnMut(Vec<&'a [u8]>),
-) {
+) -> (Vec<BranchInterval>, Vec<usize>, Vec<Vec<usize>>) {
     let mut sorted = intervals.to_vec();
     sorted.sort_unstable_by_key(|iv| (iv.start(), Reverse(iv.end()), iv.height()));
     let mut frontier = Vec::new();
@@ -606,6 +618,19 @@ fn visit_lcp_frontiers<'a>(
         frontier.sort_unstable_by_key(|&u| Reverse(sorted[u].count()));
         frontier.truncate(MULTI_PREFIX_CANDIDATES_MAX);
     }
+    (sorted, frontier, children)
+}
+
+/// Build the LCP parent-child hierarchy in one `O(M)` stack pass and visit valid candidate prefix
+/// sets across top-down expansion levels (plus one final low-fanout 1-byte delimiter split).
+fn visit_lcp_frontiers<'a>(
+    intervals: &[BranchInterval],
+    slices: &[&'a [u8]],
+    total_strided: usize,
+    require_multi_chunk: bool,
+    mut on_frontier: impl FnMut(Vec<&'a [u8]>),
+) {
+    let (sorted, mut frontier, children) = build_lcp_hierarchy(intervals);
 
     let mut covered = vec![false; slices.len()];
     let mut emit = |nodes: &[usize]| {
@@ -633,18 +658,35 @@ fn visit_lcp_frontiers<'a>(
         }
     };
 
+    let mut promoted = vec![false; sorted.len()];
+    for &u in &frontier {
+        promoted[u] = true;
+    }
+
     emit(&frontier);
     for _ in 0..6 {
-        let (next, expanded) =
-            expand_frontier_step(frontier, &sorted, &children, total_strided, false);
+        let (next, expanded) = expand_frontier_step(
+            frontier,
+            &sorted,
+            &children,
+            &mut promoted,
+            total_strided,
+            false,
+        );
         frontier = next;
         if !expanded {
             break;
         }
         emit(&frontier);
     }
-    let (low_fanout, expanded) =
-        expand_frontier_step(frontier, &sorted, &children, total_strided, true);
+    let (low_fanout, expanded) = expand_frontier_step(
+        frontier,
+        &sorted,
+        &children,
+        &mut promoted,
+        total_strided,
+        true,
+    );
     if expanded {
         emit(&low_fanout);
     }
@@ -844,4 +886,113 @@ fn assign_multi_prefixes<'a, R: RowSource<'a>>(
         aux_wire_bytes: narrow(aux_wire_bytes),
         prefixes_all_ascii,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn lcp_frontier_mixed_expansion_and_child_promotion_has_no_duplicate_prefixes() {
+        // Root A (`"aaaa/"`) fully expands across two rounds (`"aaaa/sub1/"` -> `"aaaa/sub1/deep1/"`
+        // and `"aaaa/sub1/deep2/"`, plus `"aaaa/sub2/"`).
+        // Root B (`"bbbb/"`) does NOT retain >=85% coverage across branch children because half of
+        // its rows diverge immediately, while the other half share heavy child `"bbbb/heavy/"`.
+        // Across multiple rounds, `"bbbb/heavy/"` must be promoted once without duplicating it.
+        let mut storage: Vec<Vec<u8>> = Vec::new();
+        for i in 0..10u8 {
+            let tag = i.wrapping_mul(17);
+            storage.push(format!("aaaa/sub1/deep1/{tag:02x}").into_bytes());
+            storage.push(format!("aaaa/sub1/deep2/{tag:02x}").into_bytes());
+            storage.push(format!("aaaa/sub2/leaf/{tag:02x}").into_bytes());
+        }
+        for i in 0..15u8 {
+            let tag = i.wrapping_mul(17);
+            storage.push(format!("bbbb/heavy/{tag:02x}").into_bytes());
+        }
+        for i in 0..15u8 {
+            // Unique first byte after `"bbbb/"` so these rows form no child branch interval.
+            let ch = b'A' + i;
+            storage.push(format!("bbbb/{}{i:02x}", ch as char).into_bytes());
+        }
+        let heads: Vec<(&[u8], u32)> = storage
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| (row.as_slice(), narrow(idx % 4)))
+            .collect();
+        let mined = mine_branch_intervals(&heads, 0, MULTI_PREFIX_LEN_MIN, MULTI_PREFIX_LEN_MAX, 3);
+        let mut emitted: Vec<Vec<&[u8]>> = Vec::new();
+        visit_lcp_frontiers(
+            mined.intervals(),
+            mined.slices(),
+            heads.len(),
+            false,
+            |kept| emitted.push(kept),
+        );
+
+        assert!(
+            emitted.len() >= 3,
+            "expected multi-round frontier expansion, got {} frontiers",
+            emitted.len()
+        );
+        for frontier in &emitted {
+            let unique: HashSet<&[u8]> = frontier.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                frontier.len(),
+                "emitted frontier must not contain duplicate prefixes: {frontier:?}"
+            );
+        }
+        assert!(
+            emitted
+                .iter()
+                .any(|f| f.contains(&b"bbbb/heavy/".as_slice())
+                    && f.contains(&b"aaaa/sub1/deep1/".as_slice())),
+            "final frontier should contain both promoted heavy child and multi-round expanded sibling"
+        );
+    }
+
+    #[test]
+    fn lcp_frontier_sole_child_promotion_is_emitted_not_silently_dropped() {
+        // Two roots (`"xxxx/"`, `"yyyy/"`) where neither retains >=85% child coverage, so no
+        // sibling takes the full-replacement branch; `"xxxx/"` has one heavy child
+        // `"xxxx/heavy_sub/"` (>= 5% of total rows, >= 2 bytes deeper). The promoted child must
+        // set `expanded_any = true` and be emitted rather than silently discarded.
+        let mut storage: Vec<Vec<u8>> = Vec::new();
+        for i in 0..12u8 {
+            let tag = i.wrapping_mul(17);
+            storage.push(format!("xxxx/heavy_sub/{tag:02x}").into_bytes());
+        }
+        for i in 0..18u8 {
+            let ch = b'A' + i;
+            storage.push(format!("xxxx/{}{i:02x}", ch as char).into_bytes());
+        }
+        for i in 0..18u8 {
+            let ch = b'A' + i;
+            storage.push(format!("yyyy/{}{i:02x}", ch as char).into_bytes());
+        }
+        let heads: Vec<(&[u8], u32)> = storage
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| (row.as_slice(), narrow(idx % 4)))
+            .collect();
+        let mined = mine_branch_intervals(&heads, 0, MULTI_PREFIX_LEN_MIN, MULTI_PREFIX_LEN_MAX, 3);
+        let mut emitted: Vec<Vec<&[u8]>> = Vec::new();
+        visit_lcp_frontiers(
+            mined.intervals(),
+            mined.slices(),
+            heads.len(),
+            false,
+            |kept| emitted.push(kept),
+        );
+
+        assert!(
+            emitted
+                .iter()
+                .any(|f| f.contains(&b"xxxx/heavy_sub/".as_slice())),
+            "sole heavy-child promotion must be emitted rather than dropped: {emitted:?}"
+        );
+    }
 }

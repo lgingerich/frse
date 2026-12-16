@@ -9,7 +9,7 @@
 //!   (`visit_strided_rows` + `LongRowTiler`) and runs at most one out-of-sample `Symbol` probe
 //!   against `DeferredRadix` and `Raw`.
 
-use super::anchor::for_each_delta16_group_row_stripped;
+use super::anchor::{delta16_const_prefix_worthwhile, for_each_delta16_group_row_stripped};
 use super::inspect::{
     AnchorSample, collect_anchor_sample, extrapolate_whole_dictionary_cardinality, scale_bytes,
 };
@@ -48,6 +48,9 @@ pub(in crate::block) struct ModeEstimate {
     pub(in crate::block) residual_mode: ResidualMode,
     pub(in crate::block) prefix: FramedPrefixSpec,
     pub(in crate::block) has_exceptions: bool,
+    /// True iff `[7] RESIDUALS` is present for a `ResidualMode::Raw` page (`emit_raw_into` omits
+    /// `[7] RESIDUALS` when `total_residual_bytes == 0`, e.g., exact `const_prefix` pages).
+    pub(in crate::block) has_raw_payload: bool,
 }
 
 impl ModeEstimate {
@@ -58,12 +61,33 @@ impl ModeEstimate {
         prefix: FramedPrefixSpec,
         has_exceptions: bool,
     ) -> Self {
+        assert!(
+            !matches!(residual_mode, ResidualMode::Raw),
+            "use ModeEstimate::raw for ResidualMode::Raw"
+        );
         Self {
             body_wire_bytes,
             anchor_mode,
             residual_mode,
             prefix,
             has_exceptions,
+            has_raw_payload: false,
+        }
+    }
+
+    const fn raw(
+        body_wire_bytes: u64,
+        anchor_mode: AnchorMode,
+        prefix: FramedPrefixSpec,
+        has_raw_payload: bool,
+    ) -> Self {
+        Self {
+            body_wire_bytes,
+            anchor_mode,
+            residual_mode: ResidualMode::Raw,
+            prefix,
+            has_exceptions: false,
+            has_raw_payload,
         }
     }
 }
@@ -146,7 +170,7 @@ fn framed_total_wire(row_count: u32, estimate: ModeEstimate) -> u64 {
         prefix: estimate.prefix,
         has_validity_section: false,
         has_exceptions: estimate.has_exceptions,
-        has_raw_payload: estimate.residual_mode == ResidualMode::Raw,
+        has_raw_payload: estimate.has_raw_payload,
     });
     (wire_cost::header_and_dir_wire_len(slots) as u64) + estimate.body_wire_bytes
 }
@@ -574,12 +598,11 @@ fn evaluate_framed_residuals<'a, 'b, R: RowSource<'a>, O: RowSource<'b>>(
         u64_to_usize(ctx.target_res_bytes),
         ctx.raw_group_offsets,
     ) as u64;
-    let mut best_est = ModeEstimate::new(
+    let mut best_est = ModeEstimate::raw(
         ctx.base_wire + raw_wire,
         ctx.anchor_mode,
-        ResidualMode::Raw,
         ctx.prefix,
-        false,
+        ctx.target_res_bytes > 0,
     );
     let mut best_wire = framed_total_wire(ctx.target.row_count, best_est);
     let mut consider = |cand: ModeEstimate| {
@@ -674,12 +697,11 @@ fn estimate_direct_sampled_zero(
         return empty_mode_estimate(row_count);
     }
     let raw_wire = wire_cost::raw_residual_wire_len(row_count, exact_total_raw, false);
-    ModeEstimate::new(
+    ModeEstimate::raw(
         row_lens_wire + raw_wire as u64,
         AnchorMode::Direct,
-        ResidualMode::Raw,
         FramedPrefixSpec::None,
-        false,
+        true,
     )
 }
 
@@ -751,10 +773,9 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
         (stripped, FramedPrefixSpec::ConstPrefix, bytes, target_body)
     };
     if cp_len > 0 && sample_res_bytes == 0 {
-        return ModeEstimate::new(
+        return ModeEstimate::raw(
             row_lens_wire + (cp_len as u64),
             AnchorMode::Direct,
-            ResidualMode::Raw,
             FramedPrefixSpec::ConstPrefix,
             false,
         );
@@ -830,9 +851,8 @@ fn resolve_delta16_estimate_cp_len<'a, R: RowSource<'a>>(
         }
     }
     let est_nonempty = sample.estimated_nonempty_rows();
-    let leaders = est_nonempty.div_ceil(DELTA16_GROUP_SIZE);
     if est_nonempty.saturating_mul(cp.len()) > 4 + cp.len() + 16
-        && leaders.saturating_mul(cp.len()) > 4 + cp.len()
+        && delta16_const_prefix_worthwhile(est_nonempty, cp.len())
     {
         cp.len()
     } else {
@@ -877,12 +897,17 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
 
     let sample_res_bytes: usize = collected.residuals.iter().map(|r| r.len()).sum();
     if sample_res_bytes == 0 {
-        let mode = if cp_len > 0 {
-            ResidualMode::Raw
+        return if cp_len > 0 {
+            ModeEstimate::raw(base_wire, AnchorMode::Delta16, prefix, false)
         } else {
-            ResidualMode::Empty
+            ModeEstimate::new(
+                base_wire,
+                AnchorMode::Delta16,
+                ResidualMode::Empty,
+                prefix,
+                false,
+            )
         };
-        return ModeEstimate::new(base_wire, AnchorMode::Delta16, mode, prefix, false);
     }
 
     let target_res_bytes = scale_bytes(sample_res_bytes, collected.residual_scale) as u64;
@@ -975,7 +1000,7 @@ struct StridedDelta16Sample<'a> {
 }
 
 /// Collect a block-wide `coprime_stride` sample of valid rows from `rows` up to `budget` bytes
-/// (or every valid row verbatim when both `exact_total_raw` and `valid_count` fit within `budget`).
+/// (or every valid row verbatim when both `exact_total_raw` and `rows.len()` fit within `budget`).
 fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
     rows: &R,
     valid_count: usize,
@@ -988,7 +1013,7 @@ fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
             ..Default::default()
         };
     }
-    if exact_total_raw <= budget && valid_count <= budget {
+    if exact_total_raw <= budget && rows.len() <= budget {
         let mut s = StridedRowSample {
             rows: Vec::with_capacity(valid_count),
             is_head: Vec::with_capacity(valid_count),
@@ -1914,6 +1939,112 @@ mod tests {
         assert!(
             sampled.is_head.iter().all(|&h| !h),
             "tiles from non-head rows must never be marked as row heads during top_up"
+        );
+    }
+
+    #[test]
+    fn collect_strided_estimate_rows_avoids_per_row_scan_on_sparse_null_block() {
+        use std::cell::Cell;
+
+        struct SparseCountingSource<'a> {
+            row_count: usize,
+            null_count: usize,
+            validity: Vec<u8>,
+            payload: &'a [u8],
+            row_opt_calls: Cell<usize>,
+        }
+
+        impl<'a> RowSource<'a> for SparseCountingSource<'a> {
+            fn len(&self) -> usize {
+                self.row_count
+            }
+            fn has_nulls(&self) -> bool {
+                self.null_count > 0
+            }
+            fn null_count(&self) -> usize {
+                self.null_count
+            }
+            fn row(&self, index: usize) -> &'a [u8] {
+                self.row_opt(index).unwrap_or(&[])
+            }
+            fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
+                self.row_opt_calls.set(self.row_opt_calls.get() + 1);
+                let bit = (self.validity[index / 8] >> (index % 8)) & 1;
+                (bit != 0).then_some(self.payload)
+            }
+            fn validity_bitmap(&self) -> Option<&[u8]> {
+                Some(&self.validity)
+            }
+        }
+
+        // 1,000,000 rows with only 64 valid rows (`64 * 32 = 2,048 B <= budget`):
+        // must use bitmap word skipping via `visit_strided_rows` rather than an O(N) per-row loop.
+        let row_count = 1_000_000usize;
+        let valid_count = 64usize;
+        let payload = b"sparse_valid_row_payload_0123456";
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        for k in 0..valid_count {
+            let idx = (k * (row_count - 1)) / (valid_count - 1);
+            validity[idx / 8] |= 1u8 << (idx % 8);
+        }
+        let src = SparseCountingSource {
+            row_count,
+            null_count: row_count - valid_count,
+            validity,
+            payload,
+            row_opt_calls: Cell::new(0),
+        };
+        let budget = 65_536usize;
+        let exact_total_raw = valid_count * payload.len();
+        let sampled = collect_strided_estimate_rows(&src, valid_count, exact_total_raw, budget);
+        assert_eq!(sampled.visited_valid as usize, valid_count);
+        assert_eq!(u64_to_usize(sampled.sampled_raw), exact_total_raw);
+        assert!(sampled.is_full);
+        assert_eq!(
+            src.row_opt_calls.get(),
+            valid_count,
+            "sparse-NULL estimate must only touch valid rows, not scan all {row_count} slots"
+        );
+    }
+
+    #[test]
+    fn estimate_exact_const_prefix_raw_page_matches_encoded_bytes_exactly() {
+        use crate::{EncodeInput, FrseEncoder};
+
+        let mut enc = FrseEncoder::with_config(
+            CodecConfig::default()
+                .with_whole_dictionary(false)
+                .with_checksum(false),
+        );
+        let rows: Vec<&[u8]> = vec![b"exact_shared_prefix_value"; 64];
+        let est = enc.estimate(EncodeInput::slices(&rows)).expect("estimate");
+        let buf = enc.encode(EncodeInput::slices(&rows)).expect("encode");
+        assert_eq!(est.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(est.residual_mode(), ResidualMode::Raw);
+        assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
+        assert_eq!(buf.as_page().residual_mode(), ResidualMode::Raw);
+        assert_eq!(
+            est.estimated_bytes(),
+            buf.compressed_bytes() as u64,
+            "exact const_prefix Raw page omits SLOT_RESIDUALS and must match estimate byte-for-byte"
+        );
+
+        // Also check exact const_prefix mixed with NULLs (under store_validity=true):
+        // SLOT_RESIDUALS is still omitted because total_residual_bytes == 0.
+        let mut validity = [0xFFu8; 8];
+        validity[0] = 0b1010_1010;
+        let est_nulls = enc
+            .estimate(EncodeInput::slices(&rows).with_validity(&validity))
+            .expect("estimate with nulls");
+        let buf_nulls = enc
+            .encode(EncodeInput::slices(&rows).with_validity(&validity))
+            .expect("encode with nulls");
+        assert_eq!(est_nulls.anchor_mode(), AnchorMode::Direct);
+        assert_eq!(est_nulls.residual_mode(), ResidualMode::Raw);
+        assert_eq!(
+            est_nulls.estimated_bytes(),
+            buf_nulls.compressed_bytes() as u64,
+            "exact const_prefix Raw page with NULLs must match estimate byte-for-byte"
         );
     }
 }

@@ -1263,7 +1263,9 @@ impl Radix4Candidate {
                 best_len = len;
             }
         }
-        let skeleton_viable = best_count * 100 >= sample_count * SKELETON_ROWS_PERCENT_MIN;
+        let empty_count = usize::from(sample.length_histogram[0]);
+        let skeleton_viable = best_count > 0
+            && (best_count + empty_count) * 100 >= sample_count * SKELETON_ROWS_PERCENT_MIN;
 
         // Fast O(1) reject for prose/JSON/UTF-8 columns with wide byte alphabets and no skeleton.
         if !skeleton_viable && sample.distinct_bytes > RADIX4_DISTINCT_BYTES_MAX {
@@ -1466,6 +1468,11 @@ fn absorb_skeleton_variable_bytes<'a, R: RowSource<'a>>(
         let Some(row) = rows.row_opt(row_index) else {
             continue;
         };
+        // Empty valid residuals emit 0 bytes and consume 0 PFOR exceptions in
+        // `encode_pfor_with_sink`.
+        if row.is_empty() {
+            continue;
+        }
         if row.len() != len
             || !matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
         {
@@ -1592,7 +1599,10 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
             variable_counts[usize::from(byte)] += 1;
         }
     }
-    if delimiter_matches * 100 < sample.len() * SKELETON_ROWS_PERCENT_MIN {
+    let empty_count = sample.iter().filter(|row| row.is_empty()).count();
+    if delimiter_matches == 0
+        || (delimiter_matches + empty_count) * 100 < sample.len() * SKELETON_ROWS_PERCENT_MIN
+    {
         return None;
     }
 
@@ -1617,7 +1627,7 @@ fn discover_skeleton<'a, R: RowSource<'a>>(
         let alphabet = Alphabet16::from_mask(top_k_mask::<16>(&variable_counts));
         let covered = sample
             .iter()
-            .filter(|&&row| skeleton.matches_row(row, &alphabet))
+            .filter(|&&row| row.is_empty() || skeleton.matches_row(row, &alphabet))
             .count();
         if covered * 100 >= sample.len() * PFOR_COVERAGE_PERCENT_MIN {
             return Some((alphabet, skeleton));
@@ -1740,6 +1750,82 @@ mod tests {
         assert!(
             !sk_stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
             "distribution-shifted UUIDs must not pass high-entropy gate: {sk_stats:?}"
+        );
+    }
+
+    #[test]
+    fn skeleton_discovery_ignores_empty_valid_residuals_as_zero_exception_rows() {
+        // 1. 14 UUIDs using 15 distinct hex digits (`0..=e`, so `variable_distinct = 15 < 16`
+        //    triggers `absorb_skeleton_variable_bytes`) + 1 empty `""` row (`valid_count = 15`,
+        //    so `scan_outliers_max = 15 / 16 = 0`). The empty row must not count as an outlier.
+        let digits15 = b"0123456789abcde";
+        let mut small_storage: Vec<Vec<u8>> = (0..14usize)
+            .map(|i| {
+                let mut row = Vec::with_capacity(36);
+                for pos in 0..36 {
+                    if matches!(pos, 8 | 13 | 18 | 23) {
+                        row.push(b'-');
+                    } else {
+                        row.push(digits15[(i * 7 + pos * 3) % digits15.len()]);
+                    }
+                }
+                row
+            })
+            .collect();
+        small_storage.push(Vec::new());
+        let small_refs: Vec<&[u8]> = small_storage.iter().map(Vec::as_slice).collect();
+        let small_sample = RadixSample::from_rows(&small_refs);
+        let Some(Radix4Candidate::SkeletonNibble16 { alphabet, skeleton }) =
+            Radix4Candidate::discover(&small_sample, &small_refs.as_slice())
+        else {
+            panic!("expected SkeletonNibble16 on 14 UUIDs + 1 empty row");
+        };
+        let total_raw: u64 = small_refs.iter().map(|r| r.len() as u64).sum();
+        let counted = count_with_pfor_exceptions(
+            &small_refs.as_slice(),
+            &PforSizes {
+                total_raw_bytes: total_raw,
+                payload_estimate: total_raw / 2,
+                meta_bytes: (Alphabet16::WIRE_LEN + skeleton.wire_len()) as u64,
+                ceiling_bytes: total_raw,
+            },
+            |row, sink| skeleton.try_encode_row(row, &alphabet, sink),
+        )
+        .expect("skeleton PFOR count should succeed");
+        assert_eq!(
+            counted.exception_wire_bytes, 0,
+            "empty valid residual must emit 0 PFOR exceptions"
+        );
+
+        // 2. 92% clean 16-hex UUIDs + 1% PFOR-outlier UUIDs (introducing `'g'` so
+        //    `variable_distinct = 17` hits the PFOR coverage path) + 7% empty `""` residuals:
+        //    99% non-outlier coverage (>= 95%) must discover `SkeletonNibble16`.
+        let digits16 = b"0123456789abcdef";
+        let mut mixed_storage: Vec<Vec<u8>> = Vec::with_capacity(100);
+        for i in 0..92usize {
+            let mut row = Vec::with_capacity(36);
+            for pos in 0..36 {
+                if matches!(pos, 8 | 13 | 18 | 23) {
+                    row.push(b'-');
+                } else {
+                    row.push(digits16[(i * 5 + pos * 11) % digits16.len()]);
+                }
+            }
+            mixed_storage.push(row);
+        }
+        // 1 row with a 17th variable byte (`'g'`) so `variable_distinct == 17`.
+        mixed_storage.push(b"g1234567-89ab-cdef-0123-456789abcdef".to_vec());
+        for _ in 0..7 {
+            mixed_storage.push(Vec::new());
+        }
+        let mixed_refs: Vec<&[u8]> = mixed_storage.iter().map(Vec::as_slice).collect();
+        let mixed_sample = RadixSample::from_rows(&mixed_refs);
+        assert!(
+            matches!(
+                Radix4Candidate::discover(&mixed_sample, &mixed_refs.as_slice()),
+                Some(Radix4Candidate::SkeletonNibble16 { .. })
+            ),
+            "92% UUIDs + 1% outlier + 7% empty residuals must discover SkeletonNibble16"
         );
     }
 }

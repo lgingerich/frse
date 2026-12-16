@@ -101,6 +101,20 @@ impl ExactConstPrefix<'_> {
     }
 }
 
+/// True iff a verified global `const_prefix` of length `cp_len` clears `Delta16`'s leader
+/// break-even floor (`leaders * cp_len > 4 + cp_len`), where only the
+/// `ceil(nonempty_rows / DELTA16_GROUP_SIZE)` group leaders save `cp_len` bytes because
+/// non-leader rows already share `const_prefix` via `Delta16` prefix lengths.
+#[inline]
+#[must_use]
+pub(in crate::block) const fn delta16_const_prefix_worthwhile(
+    nonempty_rows: usize,
+    cp_len: usize,
+) -> bool {
+    let leaders = nonempty_rows.div_ceil(DELTA16_GROUP_SIZE);
+    leaders.saturating_mul(cp_len) > 4 + cp_len
+}
+
 /// Verify and refine `candidate_cp` (from `AnchorSample::sample_const_prefix`) to the exact global
 /// LCP across all valid non-empty rows in `rows`, exiting immediately if any row drops the LCP to 0.
 pub(in crate::block) fn detect_exact_const_prefix<'a, R: RowSource<'a>>(

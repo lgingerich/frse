@@ -5,8 +5,8 @@
 use super::{FrseBuf, FrsePage};
 use crate::block::encode::anchor::{
     ConstPrefixStripped, Delta16Anchors, Delta16Residuals, ExactConstPrefix,
-    SortedWholeDictionaryAnchors, deduplicate_whole_dictionary_rows, detect_exact_const_prefix,
-    encode_delta16_prefix_lens,
+    SortedWholeDictionaryAnchors, deduplicate_whole_dictionary_rows,
+    delta16_const_prefix_worthwhile, detect_exact_const_prefix, encode_delta16_prefix_lens,
 };
 use crate::block::encode::estimate::{ModeEstimate, estimate_block_mode};
 use crate::block::encode::inspect::{AnchorSample, collect_anchor_sample};
@@ -30,9 +30,7 @@ use crate::block::layout::{
     SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
 };
 use crate::block::wire_cost;
-use crate::block::{
-    AnchorMode, DELTA16_GROUP_SIZE, EncodeInput, EncodeSource, FrseCodec, ResidualMode,
-};
+use crate::block::{AnchorMode, EncodeInput, EncodeSource, FrseCodec, ResidualMode};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
 use crate::codecs::symbol::EncodeScratch;
@@ -338,6 +336,7 @@ fn estimate_source<'a, R: RowSource<'a>>(
         residual_mode,
         prefix,
         has_exceptions,
+        has_raw_payload,
     } = estimate_block_mode(rows, &sample, &effective_config, scratch);
     let section_count = match anchor_mode {
         AnchorMode::WholeDictionary => wire_cost::whole_dict_section_count(has_validity_section),
@@ -349,7 +348,7 @@ fn estimate_source<'a, R: RowSource<'a>>(
                 prefix,
                 has_validity_section,
                 has_exceptions,
-                has_raw_payload: residual_mode == ResidualMode::Raw,
+                has_raw_payload,
             })
         }
     };
@@ -718,9 +717,8 @@ fn delta16_const_prefix<'a, R: RowSource<'a>>(
     } else {
         ExactConstPrefix::EMPTY
     };
-    let leaders = (exact_cp.nonempty_rows as usize).div_ceil(DELTA16_GROUP_SIZE);
     let cp = if exact_cp.clears_standard_threshold()
-        && leaders.saturating_mul(exact_cp.cp.len()) > 4 + exact_cp.cp.len()
+        && delta16_const_prefix_worthwhile(exact_cp.nonempty_rows as usize, exact_cp.cp.len())
     {
         exact_cp.cp
     } else {

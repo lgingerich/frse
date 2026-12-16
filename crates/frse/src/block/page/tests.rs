@@ -2048,9 +2048,10 @@ fn prefix_dict_and_stride8_symbol_chunked_decode_parity() {
                     i % 7
                 ),
                 format!(
-                    "org/project/module-{:02}/component-{:03}/handler_row_{i:04}_payload_ok",
+                    "org/project/module-{:02}/component-{:03}/handler_row_{i}_payload_{}",
                     i / 100,
-                    (i / 8) % 25
+                    (i / 8) % 25,
+                    ["ok", "warn", "retry", "timeout"][i % 4]
                 ),
             )
         };

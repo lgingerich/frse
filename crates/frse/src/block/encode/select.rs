@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 
 use super::COMPACT_ANCHOR_MIN_BYTES;
-use super::anchor::for_each_delta16_group_row_stripped;
+use super::anchor::{delta16_const_prefix_worthwhile, for_each_delta16_group_row_stripped};
 use super::inspect::{
     AnchorSample, CHUNK_ROWS, extrapolate_whole_dictionary_cardinality, scale_bytes,
 };
@@ -209,7 +209,13 @@ fn plan_block_scaled_impl<'a>(
 
     // Tier 1: Tail-filtered prefix-aware Radix (`CountingPforSink`, zero BPE).
     let deferred_radix = if config.allow_radix() && sample.tail_admits_radix() {
-        match plan_tier1_radix(sample, target_row_count, target_raw_bytes, config) {
+        match plan_tier1_radix(
+            sample,
+            target_row_count,
+            target_raw_bytes,
+            config,
+            is_sorted_unique,
+        ) {
             Tier1Outcome::FastEmit(radix_fast, prebuilt) => {
                 return (
                     BlockPlan::Framed(FramedPlan::RadixFast(radix_fast)),
@@ -959,10 +965,9 @@ fn price_tier1_delta16_radix<'a>(
     } else {
         0
     };
-    let leaders = sample
-        .estimated_nonempty_rows()
-        .div_ceil(DELTA16_GROUP_SIZE);
-    let cp_len = if std_cp >= 2 && leaders.saturating_mul(std_cp) > 4 + std_cp {
+    let cp_len = if std_cp >= 2
+        && delta16_const_prefix_worthwhile(sample.estimated_nonempty_rows(), std_cp)
+    {
         std_cp
     } else {
         0
@@ -1032,10 +1037,11 @@ fn plan_tier1_radix<'a>(
     target_row_count: usize,
     target_raw_bytes: usize,
     config: &CodecConfig,
+    is_sorted_unique: bool,
 ) -> Tier1Outcome<'a> {
     let raw_cmp_baseline =
         wire_cost::raw_residual_wire_len(target_row_count, target_raw_bytes, false) as u64;
-    let direct = if config.force_delta16() {
+    let direct = if config.force_delta16() && !is_sorted_unique {
         None
     } else {
         match price_tier1_direct_radix(
@@ -1170,8 +1176,27 @@ fn symbol_cannot_amortize_exact(
     if !exact_post_cp || !sample.is_full_block() || target_row_count != sample.row_count() {
         return false;
     }
+    let delta16_drops_cp = is_delta16
+        && cp_len > 0
+        && !delta16_const_prefix_worthwhile(sample.sampled_nonempty_count as usize, cp_len);
+    if delta16_drops_cp && sample.sampled_nonempty_body_rows < sample.sampled_nonempty_count {
+        // Exact `const_prefix` rows change `Delta16` `prev_body` chaining once `const_prefix` is
+        // dropped; stay conservative and let `Symbol` compete.
+        return false;
+    }
+    let effective_cp_len = if delta16_drops_cp { 0 } else { cp_len };
     let res_bytes = if is_delta16 {
-        sample.delta16_body_bytes as usize
+        let extra_leader_bytes = if delta16_drops_cp {
+            let active_leaders = sample
+                .sample_slots
+                .chunks(DELTA16_GROUP_SIZE)
+                .filter(|group| group.iter().any(|&(valid, row)| valid && !row.is_empty()))
+                .count();
+            active_leaders.saturating_mul(cp_len)
+        } else {
+            0
+        };
+        (sample.delta16_body_bytes as usize).saturating_add(extra_leader_bytes)
     } else {
         sample.sampled_body_bytes as usize
     };
@@ -1190,7 +1215,7 @@ fn symbol_cannot_amortize_exact(
         res_nonempty.max(res_bytes.div_ceil(usize::from(PHRASE_LEN_MAX)))
     };
     let sym_wire_floor = 20 + 2 * (sample.body_distinct_bytes as usize) + min_tokens;
-    let raw_group_offsets = cp_len > 0
+    let raw_group_offsets = effective_cp_len > 0
         && (sample.has_nulls() || sample.sampled_nonempty_count < sample.sampled_valid_count);
     let raw_wire = wire_cost::raw_residual_wire_len(target_row_count, res_bytes, raw_group_offsets);
     sym_wire_floor >= raw_wire
@@ -1758,5 +1783,111 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn delta16_small_block_with_dropped_const_prefix_does_not_skip_symbol() {
+        // 16 rows sharing a 500-byte repetitive prefix (`"a" * 500`) plus two 8-row local groups
+        // so `Delta16` wins Tier 2 without needing `force_delta16`, while `delta16_const_prefix`
+        // drops `const_prefix` (`leaders = 1`, `1 * 500 <= 4 + 500`). Row 0's leader residual
+        // retains all 500 `"a"` bytes, so `symbol_cannot_amortize_exact` must NOT set
+        // `skip_symbol = true`.
+        let shared = b"a".repeat(500);
+        let rows: Vec<Vec<u8>> = (0..16usize)
+            .map(|i| {
+                let mut row = shared.clone();
+                let group = if i < 8 {
+                    "alpha_shared_segment_"
+                } else {
+                    "beta__shared_segment_"
+                };
+                row.extend_from_slice(format!("{group}{i:02}").as_bytes());
+                row
+            })
+            .collect();
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let config = CodecConfig::default().with_whole_dictionary(false);
+        let buf = FrseCodec::with_config(config)
+            .encode(&refs)
+            .expect("encode 16-row Delta16 block");
+        let page = buf.as_page();
+        assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
+        assert_eq!(
+            page.residual_mode(),
+            ResidualMode::Symbol,
+            "Delta16 leader retaining dropped 500-byte const_prefix must use Symbol, not Raw"
+        );
+    }
+
+    #[cfg(feature = "ablation")]
+    #[test]
+    fn force_delta16_small_block_with_dropped_const_prefix_selects_symbol() {
+        let shared = b"a".repeat(500);
+        let rows: Vec<Vec<u8>> = (1..=16usize)
+            .map(|i| {
+                let mut row = shared.clone();
+                row.extend_from_slice(format!("{i:04}").as_bytes());
+                row
+            })
+            .collect();
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let config = CodecConfig::default()
+            .with_whole_dictionary(false)
+            .with_force_delta16(true);
+        let buf = FrseCodec::with_config(config)
+            .encode(&refs)
+            .expect("encode forced 16-row Delta16 block");
+        let page = buf.as_page();
+        assert_eq!(page.anchor_mode(), AnchorMode::Delta16);
+        assert_eq!(
+            page.residual_mode(),
+            ResidualMode::Symbol,
+            "forced 16-row Delta16 with dropped 500B const_prefix must choose Symbol"
+        );
+    }
+
+    #[cfg(feature = "ablation")]
+    #[test]
+    fn force_delta16_does_not_block_tier1_direct_radix_on_sorted_unique_dict_page() {
+        // Sorted-unique high-entropy 32-hex strings: minimal adjacent LCP (~1-2 bytes) so
+        // `Direct + Nibble16` beats `Delta16 + Nibble16`. Under `force_delta16(true)`,
+        // top-level (`is_sorted_unique = false`) blocks Direct Radix, whereas an embedded
+        // `dict_page` (`is_sorted_unique = true`) must NOT be blocked by the ablation flag.
+        let mut storage: Vec<Vec<u8>> = (0..128u64)
+            .map(|i| {
+                let a = i.wrapping_mul(GOLDEN_RATIO_64) ^ 0xA5A5_5A5A_1234_5678;
+                let b = a.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                format!("{a:016x}{b:016x}").into_bytes()
+            })
+            .collect();
+        storage.sort();
+        storage.dedup();
+        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
+        let sample = collect_anchor_sample(&SliceRows::new(&refs, None).expect("rows"));
+        let config = CodecConfig::default()
+            .with_whole_dictionary(false)
+            .with_force_delta16(true);
+
+        let (dict_plan, _) =
+            plan_block_for_encode(&sample, &config, WholeDictionaryCandidate::Excluded, true);
+        assert!(
+            matches!(
+                dict_plan,
+                BlockPlan::Framed(FramedPlan::RadixFast(est))
+                    if est.anchor_mode == AnchorMode::Direct
+            ),
+            "sorted-unique dict_page must still admit Tier-1 Direct Radix under force_delta16, got {dict_plan:?}"
+        );
+
+        let (top_plan, _) =
+            plan_block_for_encode(&sample, &config, WholeDictionaryCandidate::Excluded, false);
+        assert!(
+            !matches!(
+                top_plan,
+                BlockPlan::Framed(FramedPlan::RadixFast(est))
+                    if est.anchor_mode == AnchorMode::Direct
+            ),
+            "top-level force_delta16 must still skip Tier-1 Direct Radix, got {top_plan:?}"
+        );
     }
 }
