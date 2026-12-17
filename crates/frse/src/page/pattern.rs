@@ -121,7 +121,7 @@ impl LikePattern {
 /// arbitrary bytes because every `_` consumes at least 1 byte).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LikeLenBounds {
-    pub(super) min_bytes: usize,
+    pub(super) min_bytes: u64,
     pub(super) saw_percent: bool,
 }
 
@@ -234,7 +234,7 @@ pub(super) fn eval_like_prune(
         }
     }
     len_ok(LikeLenBounds {
-        min_bytes,
+        min_bytes: min_bytes as u64,
         saw_percent,
     })
 }

@@ -145,7 +145,7 @@ impl<'a> PagePruner<'a> {
                     );
                 }
                 let all_ascii = self.page.is_ascii();
-                let const_len = fp.row_lens().ok().and_then(|l| l.constant_value());
+                let const_len = framed_const_len(fp);
                 eval_like_prune(
                     pattern,
                     |lit| {
@@ -174,7 +174,7 @@ impl<'a> PagePruner<'a> {
                 let dict_pruner = PagePruner::new(wd.dict_page());
                 let all_ascii = self.page.is_ascii();
                 let dict_const_len = match wd.dict_page().kind() {
-                    PageKind::Framed(dfp) => dfp.row_lens().ok().and_then(|l| l.constant_value()),
+                    PageKind::Framed(dfp) => framed_const_len(dfp),
                     PageKind::WholeDict(_) => None,
                 };
                 eval_like_prune(
@@ -195,11 +195,17 @@ impl<'a> PagePruner<'a> {
 }
 
 #[inline(always)]
+fn framed_const_len(fp: FramedPage<'_>) -> Option<u32> {
+    // Conservative fallback on malformed trusted buffers: returning `None` skips length pruning.
+    fp.row_lens().ok().and_then(|l| l.constant_value())
+}
+
+#[inline(always)]
 fn like_len_bounds_ok(const_len: Option<u32>, all_ascii: bool, bounds: LikeLenBounds) -> bool {
     let Some(clen) = const_len else {
         return true;
     };
-    let clen = clen as usize;
+    let clen = u64::from(clen);
     if bounds.min_bytes > clen {
         return false;
     }
@@ -207,6 +213,35 @@ fn like_len_bounds_ok(const_len: Option<u32>, all_ascii: bool, bounds: LikeLenBo
         return false;
     }
     true
+}
+
+/// Strip `cp` from `query` for exact (`!is_prefix`) or prefix (`is_prefix`) pruning, returning
+/// `ControlFlow::Break(verdict)` when the answer is already determined or `ControlFlow::Continue(body)`
+/// with the residual slice to test against the page body.
+#[inline(always)]
+fn strip_const_prefix_query<'a>(
+    fp: FramedPage<'_>,
+    cp: &[u8],
+    query: &'a [u8],
+    is_prefix: bool,
+) -> std::ops::ControlFlow<bool, &'a [u8]> {
+    if cp.is_empty() {
+        return std::ops::ControlFlow::Continue(query);
+    }
+    if query.is_empty() {
+        return std::ops::ControlFlow::Break(fp.layout.header.const_prefix_allows_empty());
+    }
+    if is_prefix && query.len() <= cp.len() {
+        return std::ops::ControlFlow::Break(cp.starts_with(query));
+    }
+    if !query.starts_with(cp) {
+        return std::ops::ControlFlow::Break(false);
+    }
+    let body = &query[cp.len()..];
+    if !is_prefix && body.is_empty() {
+        return std::ops::ControlFlow::Break(true);
+    }
+    std::ops::ControlFlow::Continue(body)
 }
 
 /// Single-open, zero-allocation `LIKE` pruner for `Framed` + `ResidualLayout::Symbol` pages:
@@ -217,7 +252,7 @@ fn framed_symbol_might_contain_like(
     all_ascii: bool,
     pattern: &[u8],
 ) -> bool {
-    let const_len = fp.row_lens().ok().and_then(|l| l.constant_value());
+    let const_len = framed_const_len(fp);
     let cp = fp.const_prefix();
     let cp_mask = if cp.is_empty() {
         ByteMask::EMPTY
@@ -274,23 +309,9 @@ fn framed_symbol_matches_with_table(
     query: &[u8],
     is_prefix: bool,
 ) -> bool {
-    let body = if !cp.is_empty() {
-        if query.is_empty() {
-            return fp.layout.header.const_prefix_allows_empty();
-        }
-        if is_prefix && query.len() <= cp.len() {
-            return cp.starts_with(query);
-        }
-        if !query.starts_with(cp) {
-            return false;
-        }
-        let body = &query[cp.len()..];
-        if !is_prefix && body.is_empty() {
-            return true;
-        }
-        body
-    } else {
-        query
+    let body = match strip_const_prefix_query(fp, cp, query, is_prefix) {
+        std::ops::ControlFlow::Break(verdict) => return verdict,
+        std::ops::ControlFlow::Continue(body) => body,
     };
     body.is_empty()
         || (table.might_contain_bytes(body) && (is_delta16 || table.any_first_token_matches(body)))
@@ -310,7 +331,7 @@ fn parse_clean_radix(fp: FramedPage<'_>) -> Option<ParsedRadixMeta> {
 }
 
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
-    if let Some(const_len) = fp.row_lens().ok().and_then(|l| l.constant_value()) {
+    if let Some(const_len) = framed_const_len(fp) {
         let clen = const_len as usize;
         if (!is_prefix && query.len() != clen) || (is_prefix && query.len() > clen) {
             return false;
@@ -318,20 +339,10 @@ fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool
     }
     let cp = fp.const_prefix();
     if !cp.is_empty() {
-        if query.is_empty() {
-            return fp.layout.header.const_prefix_allows_empty();
-        }
-        if is_prefix && query.len() <= cp.len() {
-            return cp.starts_with(query);
-        }
-        if !query.starts_with(cp) {
-            return false;
-        }
-        let body = &query[cp.len()..];
-        if !is_prefix && body.is_empty() {
-            return true;
-        }
-        return framed_body_might_match(fp, body, is_prefix);
+        return match strip_const_prefix_query(fp, cp, query, is_prefix) {
+            std::ops::ControlFlow::Break(verdict) => verdict,
+            std::ops::ControlFlow::Continue(body) => framed_body_might_match(fp, body, is_prefix),
+        };
     }
     if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
         let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {

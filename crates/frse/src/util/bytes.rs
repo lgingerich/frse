@@ -907,7 +907,11 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         haystack: &[u8],
         mut on_hit_block: impl FnMut(usize, u64),
     ) {
-        debug_assert_eq!(self.needle.len(), 1);
+        assert_eq!(
+            self.needle.len(),
+            1,
+            "scan_single_blocks64 requires a 1-byte needle"
+        );
         let (chunks64, rem64) = haystack.as_chunks::<64>();
         for (ci, chunk) in chunks64.iter().enumerate() {
             let eq0 = self.eq_first_16(&chunk[0..16]);

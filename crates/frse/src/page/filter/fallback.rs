@@ -12,7 +12,7 @@ use crate::page::decode::{
     delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
 };
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
-use crate::page::repr::{GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx};
+use crate::page::repr::{GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx, RawPayloadView};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -674,6 +674,29 @@ impl FramedScan<'_> {
         self.scan_raw_const_len(data, step, out, &mut matcher);
     }
 
+    /// Scan variable-length `Direct + Raw` (`plens.is_none() && cp.is_empty()`) groups directly
+    /// with an already-opened `lens` and `raw_view`.
+    pub(super) fn scan_raw_var_len_pred(
+        self,
+        lens: IndexedPackedU32<'_>,
+        raw_view: RawPayloadView<'_>,
+        len_range: LenRange,
+        out: &mut [u64],
+        pred: impl FnMut(&[u8]) -> bool,
+    ) {
+        let mut matcher = RowMatcher::new(len_range, pred);
+        let mut gbuf = GroupLens::new();
+        let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut offs);
+            *out_word = matcher.scan_direct_raw_nocp(active, &gbuf.rlens, raw_view.data, &offs);
+        }
+    }
+
     /// Fast path for plain `Direct + Raw` (`plens.is_none() && cp.is_empty()`), avoiding
     /// monomorphizing `Delta16` / `Symbol` / `Radix` / `RowLz` scanners when callers specialize
     /// short byte-slice predicates by needle length.
@@ -691,23 +714,14 @@ impl FramedScan<'_> {
         }
         let lens = self.fp.row_lens()?;
         let raw_view = self.fp.raw_view(payload)?;
-        let mut matcher = RowMatcher::new(len_range, pred);
         if let Some(const_len) = lens.constant_value() {
             if len_range.matches(const_len) {
+                let mut matcher = RowMatcher::new(len_range, pred);
                 self.scan_raw_const_len(raw_view.data, const_len as usize, out, &mut matcher);
             }
             return Ok(true);
         }
-        let mut gbuf = GroupLens::new();
-        let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut offs);
-            *out_word = matcher.scan_direct_raw_nocp(active, &gbuf.rlens, raw_view.data, &offs);
-        }
+        self.scan_raw_var_len_pred(lens, raw_view, len_range, out, pred);
         Ok(true)
     }
 

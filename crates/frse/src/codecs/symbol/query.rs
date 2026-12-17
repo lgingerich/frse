@@ -808,7 +808,11 @@ impl NfaFilter<'_> {
                 return None;
             }
         }
-        if token_end - token_index < 32 {
+        // Minimum span length for the aligned-8 (12 B / 8-token) anchor-skip loop: below 32 tokens
+        // (< 4 aligned 8-token chunks), odd-index alignment + anchor-skip setup costs more than
+        // branchless 4/2/1-token stepping in `scan_u12_tier_short`.
+        const U12_ANCHOR_MIN_TOKENS: usize = 32;
+        if token_end - token_index < U12_ANCHOR_MIN_TOKENS {
             return Self::scan_u12_tier_short(tables, payload, (token_index, token_end), state);
         }
         if (token_index & 1) != 0 {

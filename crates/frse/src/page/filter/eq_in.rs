@@ -520,19 +520,19 @@ impl FramedScan<'_> {
                     w
                 })
             };
-            let _ = match set.fast8_prefilter() {
+            match set.fast8_prefilter() {
                 Fast8Prefilter::Small {
                     anchors: [a0, a1, a2, a3],
                     from_end,
                     offset,
                 } => {
                     let offset = offset as usize;
-                    self.try_filter_direct_raw_nocp(len_range, out, |row| {
+                    self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
                         set.may_match_len(row.len())
                             && read8(row, from_end, offset)
                                 .is_some_and(|w| (w == a0) | (w == a1) | (w == a2) | (w == a3))
                             && set.contains_after_prefilter(row)
-                    })?
+                    });
                 }
                 Fast8Prefilter::Bloom {
                     words,
@@ -541,17 +541,19 @@ impl FramedScan<'_> {
                     offset,
                 } => {
                     let offset = offset as usize;
-                    self.try_filter_direct_raw_nocp(len_range, out, |row| {
+                    self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
                         set.may_match_len(row.len())
                             && read8(row, from_end, offset)
                                 .is_some_and(|w| bloom_word_may_hit(words, mask, w))
                             && set.contains_after_prefilter(row)
-                    })?
+                    });
                 }
                 Fast8Prefilter::General => {
-                    self.try_filter_direct_raw_nocp(len_range, out, |row| set.contains(row))?
+                    self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
+                        set.contains(row)
+                    });
                 }
-            };
+            }
             return Ok(());
         }
         self.filter_rows(out, len_range, |row| set.contains(row))
