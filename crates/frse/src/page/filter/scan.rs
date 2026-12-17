@@ -9,7 +9,7 @@ use std::ops::{Bound, Range};
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u32x4};
 
 use crate::codecs::mini_block::MiniBlockIdsView;
-use crate::codecs::symbol::SymbolTable;
+use crate::codecs::symbol::{SymbolTable, read_u12_token};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
@@ -729,6 +729,25 @@ pub(super) struct FramedScan<'a> {
     pub(super) scope: FilterScope<'a>,
 }
 
+/// Read a single `U8` or `U12` token code at `idx` from `stream` with width hoisted into `IS_U8`.
+#[inline(always)]
+pub(super) fn read_sym_tok<const IS_U8: bool>(stream: &[u8], idx: usize) -> usize {
+    if IS_U8 {
+        usize::from(stream[idx])
+    } else {
+        read_u12_token(stream, idx)
+    }
+}
+
+/// Returns `true` when building an `O(S)` first/last-token verdict table is expected to amortize
+/// over `max_active` candidate rows: each verdict entry costs roughly half a direct token probe,
+/// so `2 * active >= S` is the break-even point against per-row early-exit probing (skipping the
+/// table on small pages, narrow `with_row_range`, and sparse masks).
+#[inline(always)]
+pub(super) fn should_build_symbol_verdicts(max_active: usize, symbol_count: u16) -> bool {
+    max_active.saturating_mul(2) >= usize::from(symbol_count)
+}
+
 impl<'a> FramedScan<'a> {
     #[inline(always)]
     pub(super) const fn new(fp: FramedPage<'a>, scope: FilterScope<'a>) -> Self {
@@ -905,9 +924,7 @@ impl<'a> FramedScan<'a> {
         let sym_view = self.fp.symbol_view(payload)?;
         let max_active = self.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
-            // Skip `O(S)` verdict construction when `active_rows * 2 < S` (small 4 KiB pages, narrow
-            // `with_row_range`, or sparse masks).
-            let use_verdicts = max_active.saturating_mul(2) >= usize::from(table.symbol_count());
+            let use_verdicts = should_build_symbol_verdicts(max_active, table.symbol_count());
             with_query_scratch(
                 |s| &s.verdicts,
                 |vbuf| {

@@ -3,7 +3,7 @@ use std::ops::Range;
 use super::delta16::delta16_supports_lcp_scan;
 use super::scan::{
     FramedScan, LenRange, PageScan, TokenProbe, ascii_ci_word4, ascii_ci_word8, bytes_eq,
-    has_prefix_needle_overlap, with_query_scratch,
+    has_prefix_needle_overlap, read_sym_tok, should_build_symbol_verdicts, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
@@ -78,15 +78,6 @@ impl PageScan<'_> {
     }
 }
 
-#[inline(always)]
-fn read_sym_tok<const IS_U8: bool>(table: &SymbolTable, stream: &[u8], idx: usize) -> usize {
-    if IS_U8 {
-        usize::from(stream[idx])
-    } else {
-        table.token_at_u12(stream, idx)
-    }
-}
-
 /// Branchless first/last-token verdict scan for `Direct + Symbol` `starts_with` and non-straddling
 /// `ends_with`: hoists `SymbolWidth::U8` vs `U12`, avoids `ROW_LENS` unpacking, and evaluates
 /// full-active groups in a straight `0..64` loop.
@@ -113,9 +104,10 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 let e = tok_offsets[lane + 1];
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
-                    let v = vbuf[read_sym_tok::<IS_U8>(table, stream, idx)] as u64;
-                    bits |= (v & 1) << lane;
-                    undecided |= (v >> 1) << lane;
+                    let (acc, und) =
+                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                    bits |= acc << lane;
+                    undecided |= und << lane;
                 }
             }
         } else {
@@ -126,9 +118,10 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 let e = tok_offsets[lane + 1];
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
-                    let v = vbuf[read_sym_tok::<IS_U8>(table, stream, idx)] as u64;
-                    bits |= (v & 1) << lane;
-                    undecided |= (v >> 1) << lane;
+                    let (acc, und) =
+                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                    bits |= acc << lane;
+                    undecided |= und << lane;
                 }
             }
         }
@@ -170,9 +163,7 @@ impl FramedScan<'_> {
         let sym_view = self.fp.symbol_view(payload)?;
         let max_active = self.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
-            // Skip `O(S)` verdict construction when `active_rows * 2 < S` (small pages, narrow
-            // `with_row_range`, or sparse masks).
-            if max_active.saturating_mul(2) < usize::from(table.symbol_count()) {
+            if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
                 let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
                 for (g, out_word) in self.groups(out) {
                     let mut active = self.active_word(g);

@@ -102,30 +102,33 @@ impl FramedScan<'_> {
         let data = raw_view.data;
         let mut gbuf = GroupLens::new();
         let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
-        let (mut cached_g, mut cur_g, mut glen, mut cur_active, mut cur_lane) =
-            (usize::MAX, g_start, 0usize, 0u64, 0usize);
+        let mut cached_g: Option<usize> = None;
+        let (mut glen, mut cur_active, mut cur_lane) = (0usize, 0u64, 0usize);
         let mut pos = byte_start;
         while pos + nlen <= byte_end {
             let Some(rel) = find_next(&data[pos..byte_end]) else {
                 break;
             };
             let abs_off = pos + rel;
-            if cached_g == usize::MAX || abs_off >= offs[glen] {
-                let (mut lo, mut hi) = (cur_g, g_end);
-                while lo + 1 < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if (lens.group_cum(mid) as usize) <= abs_off {
-                        lo = mid;
-                    } else {
-                        hi = mid;
+            let g = match cached_g {
+                Some(g) if abs_off < offs[glen] => g,
+                prev => {
+                    let (mut lo, mut hi) = (prev.unwrap_or(g_start), g_end);
+                    while lo + 1 < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if (lens.group_cum(mid) as usize) <= abs_off {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
                     }
+                    cached_g = Some(lo);
+                    glen = raw_view.unpack_group_offsets(lo, lens, None, &mut gbuf, &mut offs);
+                    cur_active = self.active_word(lo);
+                    cur_lane = 0;
+                    lo
                 }
-                cur_g = lo;
-                cached_g = lo;
-                glen = raw_view.unpack_group_offsets(lo, lens, None, &mut gbuf, &mut offs);
-                cur_active = self.active_word(lo);
-                cur_lane = 0;
-            }
+            };
             while cur_lane < glen && offs[cur_lane + 1] <= abs_off {
                 cur_lane += 1;
             }
@@ -134,7 +137,7 @@ impl FramedScan<'_> {
             }
             let row_end = offs[cur_lane + 1];
             if abs_off + nlen <= row_end && ((cur_active >> cur_lane) & 1) != 0 {
-                out[cached_g - g_start] |= 1u64 << cur_lane;
+                out[g - g_start] |= 1u64 << cur_lane;
             }
             pos = row_end;
             cur_lane += 1;
@@ -674,7 +677,8 @@ impl FramedScan<'_> {
                 continue;
             }
             // Group-wide resumable scan assumes each row enters from `state == 0` and `cp` does not
-            // already contain the 16-byte NFA window.
+            // already contain the 16-byte NFA window. Require `> 4` active lanes (~6% of a 64-row
+            // group) so sparse selection masks scan only the few active rows rather than all 64.
             if cfg.init_state == 0 && !cfg.cp_contains_window && active.count_ones() > 4 {
                 // For interior groups, `TOK_LENS.group_cum` gives the exact token span in O(1),
                 // letting us skip both `TOK_LENS` and `ROW_LENS` unpacking when the group has no

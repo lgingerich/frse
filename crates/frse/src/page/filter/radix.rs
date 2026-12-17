@@ -1,6 +1,6 @@
 use std::ops::Bound;
 
-use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use super::scan::{
     DictHitShape, FramedScan, LenRange, bytes_contains, bytes_eq, classify_dict_hits,
@@ -22,7 +22,7 @@ use crate::page::repr::{
     RadixGroupCtx, RadixMultiPrefixView,
 };
 use crate::util::bitmap::{ActiveRows, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
-use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner};
+use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner, mask8x16_any};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -607,12 +607,12 @@ fn scan_fixed_stride_lut_groups(
             let step2 = step * 2;
             let step3 = step * 3;
             for (chunk_idx, quad) in group_slice.chunks_exact(step * 4).enumerate() {
-                let v0 = lookup(&quad[..step]) as u64;
-                let v1 = lookup(&quad[step..step2]) as u64;
-                let v2 = lookup(&quad[step2..step3]) as u64;
-                let v3 = lookup(&quad[step3..]) as u64;
-                let acc4 = (v0 & 1) | ((v1 & 1) << 1) | ((v2 & 1) << 2) | ((v3 & 1) << 3);
-                let und4 = (v0 >> 1) | ((v1 >> 1) << 1) | ((v2 >> 1) << 2) | ((v3 >> 1) << 3);
+                let (a0, u0) = lookup(&quad[..step]).accept_undecided_bits();
+                let (a1, u1) = lookup(&quad[step..step2]).accept_undecided_bits();
+                let (a2, u2) = lookup(&quad[step2..step3]).accept_undecided_bits();
+                let (a3, u3) = lookup(&quad[step3..]).accept_undecided_bits();
+                let acc4 = a0 | (a1 << 1) | (a2 << 2) | (a3 << 3);
+                let und4 = u0 | (u1 << 1) | (u2 << 2) | (u3 << 3);
                 let shift = chunk_idx * 4;
                 bits |= acc4 << shift;
                 undecided |= und4 << shift;
@@ -622,9 +622,9 @@ fn scan_fixed_stride_lut_groups(
                 let lane = active.trailing_zeros() as usize;
                 active &= active - 1;
                 let s = base + lane * step;
-                let v = lookup(&payload[s..s + step]) as u64;
-                bits |= (v & 1) << lane;
-                undecided |= (v >> 1) << lane;
+                let (acc, und) = lookup(&payload[s..s + step]).accept_undecided_bits();
+                bits |= acc << lane;
+                undecided |= und << lane;
             }
         }
         while undecided != 0 {
@@ -2148,7 +2148,7 @@ impl FramedScan<'_> {
                     let m1 = c1.simd_eq(vd0) & c1.concat_swizzle_dyn_precise(c2, shift1).simd_eq(vd1);
                     let m2 = c2.simd_eq(vd0) & c2.concat_swizzle_dyn_precise(c3, shift1).simd_eq(vd1);
                     let m3 = c3.simd_eq(vd0) & c3.concat_swizzle_dyn_precise(c4, shift1).simd_eq(vd1);
-                    if radix_mask_any(m0 | m1 | m2 | m3) {
+                    if mask8x16_any(m0 | m1 | m2 | m3) {
                         self.verify_radix64_digit_block(
                             (payload, p, base_row, g_start, res_len, step),
                             (unpack, shift1, vd0, vd1),
@@ -2194,7 +2194,7 @@ impl FramedScan<'_> {
             unpack.indices(&payload[p + 36..p + 52]),
             unpack.indices(&payload[p + 48..p + 64]),
         ];
-        let mut last_row = usize::MAX;
+        let mut last_row: Option<usize> = None;
         for chunk_i in 0..4usize {
             let m = c[chunk_i].simd_eq(vd0)
                 & c[chunk_i]
@@ -2206,10 +2206,10 @@ impl FramedScan<'_> {
                 bits &= bits - 1;
                 let digit_idx = base_digit + chunk_i * 16 + lane_bit;
                 let local_row = digit_idx / res_len;
-                if local_row == last_row {
+                if last_row == Some(local_row) {
                     continue;
                 }
-                last_row = local_row;
+                last_row = Some(local_row);
                 let row_idx = base_row + local_row;
                 let g = row_idx / PACKED_GROUP_SIZE;
                 let lane = row_idx % PACKED_GROUP_SIZE;
@@ -2518,6 +2518,8 @@ impl FramedScan<'_> {
             .iter()
             .any(|&b| skeleton.has_constant_byte_case::<IGNORE_ASCII_CASE>(b));
         let mut folded = Vec::new();
+        // When `> 4` template alignments exist (short delimiter-free needle), a single SIMD
+        // nibble scan over the packed payload beats looping over `> 4` per-alignment checks.
         let simd_needle: Option<&[u8]> = if !has_delim && plan.alignment_count() > 4 {
             fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded)
         } else {
@@ -2692,32 +2694,38 @@ impl FramedScan<'_> {
         (accept_shape, accept_bits): (DictHitShape, &[u64]),
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let mut accept_buf = vec![0u64; out.len()];
-        self.fill_rmp_prefix_matches(rmp, accept_shape, accept_bits, &mut accept_buf)?;
-        if lens.constant_value().is_some_and(|c| c > 0) {
-            for (dst, &src) in out.iter_mut().zip(&accept_buf) {
-                *dst |= src;
-            }
-            return Ok(());
-        }
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        for ((g, out_word), &cand_word) in self.groups(out).zip(&accept_buf) {
-            let mut cand = cand_word;
-            if cand == 0 {
-                continue;
-            }
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            let mut bits = 0u64;
-            while cand != 0 {
-                let lane = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                if rlen_buf[lane] > 0 {
-                    bits |= 1u64 << lane;
+        with_query_scratch(
+            |s| &s.dict_hits,
+            |accept_buf| {
+                accept_buf.clear();
+                accept_buf.resize(out.len(), 0);
+                self.fill_rmp_prefix_matches(rmp, accept_shape, accept_bits, accept_buf)?;
+                if lens.constant_value().is_some_and(|c| c > 0) {
+                    for (dst, &src) in out.iter_mut().zip(accept_buf.iter()) {
+                        *dst |= src;
+                    }
+                    return Ok(());
                 }
-            }
-            *out_word |= bits;
-        }
-        Ok(())
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                for ((g, out_word), &cand_word) in self.groups(out).zip(accept_buf.iter()) {
+                    let mut cand = cand_word;
+                    if cand == 0 {
+                        continue;
+                    }
+                    let _ = lens.unpack_group(g, &mut rlen_buf);
+                    let mut bits = 0u64;
+                    while cand != 0 {
+                        let lane = cand.trailing_zeros() as usize;
+                        cand &= cand - 1;
+                        if rlen_buf[lane] > 0 {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word |= bits;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn or_rmp_overlap_rows<const IGNORE_ASCII_CASE: bool>(
@@ -2733,78 +2741,75 @@ impl FramedScan<'_> {
         ),
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let mut cand_buf = vec![0u64; out.len()];
-        self.fill_rmp_prefix_matches(rmp, overlap_shape, overlap_bits, &mut cand_buf)?;
-        if let Some(tail) = uniform_tail
-            && let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens)
-        {
-            if res_len < tail.len() {
-                return Ok(());
-            }
-            let probe = build_radix_first_probe(ctx.meta, |pref, exact, _| {
-                eval_prefix_starts_with::<IGNORE_ASCII_CASE>(pref, exact, tail)
-            });
-            scan_fixed_stride_first_probe_groups(
-                self,
-                ctx,
-                &probe,
-                (step, res_len, Some(&cand_buf)),
-                out,
-                |packed| {
-                    ctx.meta
-                        .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, tail)
-                },
-            );
-            return Ok(());
-        }
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for ((g, out_word), &cand_word) in self.groups(out).zip(&cand_buf) {
-            let mut cand = cand_word & !*out_word;
-            if cand == 0 {
-                continue;
-            }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            let _ = rmp.unpack_ids_group(g, &mut id_buf);
-            rmp.fill_res_lens(&rlen_buf[..glen], &id_buf, &mut res_lens);
-            ctx.compute_group_spans(g, &res_lens, &mut spans);
-            let base = g * PACKED_GROUP_SIZE;
-            let mut bits = 0u64;
-            while cand != 0 {
-                let lane = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                if (rlen_buf[lane] as usize) < needle.len() {
-                    continue;
+        with_query_scratch(
+            |s| &s.dict_hits,
+            |cand_buf| {
+                cand_buf.clear();
+                cand_buf.resize(out.len(), 0);
+                self.fill_rmp_prefix_matches(rmp, overlap_shape, overlap_bits, cand_buf)?;
+                if let Some(tail) = uniform_tail
+                    && let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens)
+                {
+                    if res_len < tail.len() {
+                        return Ok(());
+                    }
+                    let probe = build_radix_first_probe(ctx.meta, |pref, exact, _| {
+                        eval_prefix_starts_with::<IGNORE_ASCII_CASE>(pref, exact, tail)
+                    });
+                    scan_fixed_stride_first_probe_groups(
+                        self,
+                        ctx,
+                        &probe,
+                        (step, res_len, Some(cand_buf)),
+                        out,
+                        |packed| {
+                            ctx.meta
+                                .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, tail)
+                        },
+                    );
+                    return Ok(());
                 }
-                let p = rmp.prefix(id_buf[lane] as usize);
-                let res_len = res_lens[lane] as usize;
-                let max_k = p.len().min(needle.len() - 1);
-                let matched = (1..=max_k).any(|k| {
-                    let tail = &needle[k..];
-                    res_len >= tail.len()
-                        && bytes_eq(&p[p.len() - k..], &needle[..k], IGNORE_ASCII_CASE)
-                        && ctx.row_starts_with_case::<IGNORE_ASCII_CASE>(
-                            base + lane,
-                            spans[lane],
-                            tail,
-                        )
-                });
-                if matched {
-                    bits |= 1u64 << lane;
+                let [mut rlen_buf, mut id_buf, mut res_lens] = [[0u32; PACKED_GROUP_SIZE]; 3];
+                let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+                for ((g, out_word), &cand_word) in self.groups(out).zip(cand_buf.iter()) {
+                    let mut cand = cand_word & !*out_word;
+                    if cand == 0 {
+                        continue;
+                    }
+                    let glen = lens.unpack_group(g, &mut rlen_buf);
+                    let _ = rmp.unpack_ids_group(g, &mut id_buf);
+                    rmp.fill_res_lens(&rlen_buf[..glen], &id_buf, &mut res_lens);
+                    ctx.compute_group_spans(g, &res_lens, &mut spans);
+                    let base = g * PACKED_GROUP_SIZE;
+                    let mut bits = 0u64;
+                    while cand != 0 {
+                        let lane = cand.trailing_zeros() as usize;
+                        cand &= cand - 1;
+                        if (rlen_buf[lane] as usize) < needle.len() {
+                            continue;
+                        }
+                        let p = rmp.prefix(id_buf[lane] as usize);
+                        let res_len = res_lens[lane] as usize;
+                        let max_k = p.len().min(needle.len() - 1);
+                        if (1..=max_k).any(|k| {
+                            let tail = &needle[k..];
+                            res_len >= tail.len()
+                                && bytes_eq(&p[p.len() - k..], &needle[..k], IGNORE_ASCII_CASE)
+                                && ctx.row_starts_with_case::<IGNORE_ASCII_CASE>(
+                                    base + lane,
+                                    spans[lane],
+                                    tail,
+                                )
+                        }) {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word |= bits;
                 }
-            }
-            *out_word |= bits;
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
-}
-
-#[inline(always)]
-fn radix_mask_any<S: Simd>(mask: mask8x16<S>) -> bool {
-    let raw: [i8; 16] = mask.into();
-    u128::from_ne_bytes(raw.map(i8::cast_unsigned)) != 0
 }
 
 #[inline]

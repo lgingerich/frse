@@ -9,7 +9,7 @@ use fearless_simd::{Simd, mask8x16, prelude::*, u8x16};
 
 use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, RADIX64_DIGIT_MASK, SkeletonTemplate};
 use crate::codecs::Verdict;
-use crate::util::bytes::{NeedlePlan, PreparedNeedle, slices_eq_case};
+use crate::util::bytes::{NeedlePlan, PreparedNeedle, mask8x16_any, slices_eq_case};
 use crate::util::narrow;
 
 /// Precomputed packed-needle verifier hoisted once per query in [`NibbleNeedleSimd::prepare`],
@@ -50,12 +50,6 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
     has_odd: bool,
     has_pair2: bool,
     verifier: NibbleVerifier,
-}
-
-#[inline(always)]
-fn mask_any<S: Simd>(mask: mask8x16<S>) -> bool {
-    let raw: [i8; 16] = mask.into();
-    u128::from_ne_bytes(raw.map(i8::cast_unsigned)) != 0
 }
 
 #[inline(always)]
@@ -159,7 +153,7 @@ impl<S: Simd> NibbleNeedleSimd<S> {
             let m1 = self.pair2_mask(simd, &c0[16..32], &c1[16..32]);
             let m2 = self.pair2_mask(simd, &c0[32..48], &c1[32..48]);
             let m3 = self.pair2_mask(simd, &c0[48..64], &c1[48..64]);
-            if mask_any(m0 | m1 | m2 | m3) {
+            if mask8x16_any(m0 | m1 | m2 | m3) {
                 return Some(self.first_pair2_in_64(simd, ci * 64, c0, c1));
             }
         }
@@ -168,7 +162,7 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         let (rem1_16, _) = rem1.as_chunks::<16>();
         for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
             let m = self.pair2_mask(simd, c0, c1);
-            if mask_any(m) {
+            if mask8x16_any(m) {
                 let bits = m.to_bitmask() & 0xFFFF;
                 return Some(pos + bits.trailing_zeros() as usize);
             }
@@ -196,7 +190,7 @@ impl<S: Simd> NibbleNeedleSimd<S> {
     #[inline]
     #[must_use]
     pub(crate) fn find_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
-        debug_assert!(
+        assert!(
             self.has_odd,
             "find_candidate_byte requires needle.len() >= 3"
         );
@@ -209,7 +203,7 @@ impl<S: Simd> NibbleNeedleSimd<S> {
             let m1 = self.pair1_mask(simd, &chunk[16..32]);
             let m2 = self.pair1_mask(simd, &chunk[32..48]);
             let m3 = self.pair1_mask(simd, &chunk[48..64]);
-            if mask_any(m0 | m1 | m2 | m3) {
+            if mask8x16_any(m0 | m1 | m2 | m3) {
                 return Some(self.first_pair1_in_64(simd, ci * 64, chunk));
             }
         }
@@ -217,7 +211,7 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         let (rem16, tail) = rem.as_chunks::<16>();
         for chunk in rem16 {
             let m = self.pair1_mask(simd, chunk);
-            if mask_any(m) {
+            if mask8x16_any(m) {
                 let bits = m.to_bitmask() & 0xFFFF;
                 return Some(pos + bits.trailing_zeros() as usize);
             }

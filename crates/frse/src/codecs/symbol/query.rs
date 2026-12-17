@@ -1240,7 +1240,7 @@ fn try_for_each_symbol_phrase_reverse<T>(
 /// `1..=16`-byte symbol phrases.
 #[inline(always)]
 fn short_slice_eq(a: &[u8], b: &[u8]) -> bool {
-    debug_assert_eq!(a.len(), b.len(), "short_slice_eq requires equal lengths");
+    assert_eq!(a.len(), b.len(), "short_slice_eq requires equal lengths");
     let len = a.len();
     match len {
         0 => true,

@@ -1085,8 +1085,6 @@ fn classify_radix_in_lanes(
     (bits, check)
 }
 
-/// Precompute exact 8-byte SWAR ASCII case-insensitive equality masks `(alpha_mask, target_head)`.
-///
 fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
     fp: FramedPage<'_>,
     needles: &'n [&'n [u8]],

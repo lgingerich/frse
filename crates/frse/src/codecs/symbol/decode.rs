@@ -337,14 +337,6 @@ impl SymbolTable {
         }
     }
 
-    /// Read a single `U12` token code at `token_index` from `payload` without branching on width.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn token_at_u12(&self, payload: &[u8], token_index: usize) -> usize {
-        debug_assert_eq!(self.width, SymbolWidth::U12);
-        read_u12_token(payload, token_index)
-    }
-
     /// Unified single-stream decoder across `U8` and `U12` tiers, parameterized over exact tail
     /// handling (`EXACT`) and scalar vs. SIMD 16-byte phrase emission (`E`).
     #[inline(always)]
@@ -1018,7 +1010,7 @@ fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
 
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `token_index`.
 #[inline(always)]
-pub(super) fn read_u12_token(payload: &[u8], token_index: usize) -> usize {
+pub(crate) fn read_u12_token(payload: &[u8], token_index: usize) -> usize {
     let byte_offset = u12_byte_offset(token_index);
     let word = u16::from_le_bytes([payload[byte_offset], payload[byte_offset + 1]]);
     usize::from((word >> ((token_index & 1) * 4)) & 0x0FFF)

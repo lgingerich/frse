@@ -58,6 +58,7 @@ mod wire;
 
 use std::sync::OnceLock;
 
+pub(crate) use decode::read_u12_token;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter};
 pub(crate) use train::{
