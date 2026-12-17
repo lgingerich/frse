@@ -199,10 +199,7 @@ impl WordBloom {
         ) else {
             return false;
         };
-        let h = mix64(w);
-        let idx = u64_to_usize(h & self.mask);
-        let bits = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
-        (self.words[idx] & bits) == bits
+        bloom_word_may_hit(&self.words, self.mask, w)
     }
 }
 
@@ -485,13 +482,13 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
             } => Fast8Prefilter::Small {
                 anchors: *anchors,
                 from_end: *from_end,
-                offset: *offset as usize,
+                offset: *offset,
             },
             WordPrefilter::Bloom(bloom) if bloom.width == 8 => Fast8Prefilter::Bloom {
                 words: &bloom.words,
                 mask: bloom.mask,
                 from_end: bloom.from_end,
-                offset: bloom.offset as usize,
+                offset: bloom.offset,
             },
             _ => Fast8Prefilter::General,
         }
@@ -503,13 +500,13 @@ pub(super) enum Fast8Prefilter<'a> {
     Small {
         anchors: [u64; 4],
         from_end: bool,
-        offset: usize,
+        offset: u32,
     },
     Bloom {
         words: &'a [u64],
         mask: u64,
         from_end: bool,
-        offset: usize,
+        offset: u32,
     },
     General,
 }
@@ -574,17 +571,61 @@ fn hash_head16_len((lo, hi): (u64, u64), len: u32) -> u64 {
     h ^ (h >> 33)
 }
 
-/// 16-byte prefix-bucketed `O(1)` index over `IN` needles for `Direct + Symbol` pushdown.
-///
-/// Decodes at most 16 bytes (1–3 tokens) per `Undecided` row: misses reject immediately without
-/// decoding the remaining row bytes; `len <= 16` hits accept immediately; `len > 16` hits invoke
-/// `verify(needle)` only for needles sharing the exact same 16-byte prefix and total byte length.
-pub(super) struct PrefixNeedleIndex<'a, const IGNORE_ASCII_CASE: bool> {
+/// Open-addressed `(head16, len)` table built when `PrefixNeedleIndex` is in its hashed mode.
+pub(super) struct HashedPrefixTable<'a> {
     needles: &'a [&'a [u8]],
     slots: Vec<PrefixSlot>,
     mask: u64,
+}
+
+impl HashedPrefixTable<'_> {
+    /// Probe by `(head16, full_len)` (where `head16` was packed from `row[..full_len.min(16)]`).
+    /// For `full_len > 16`, invokes `verify_tail(needle)` only on bucket hits sharing both
+    /// `head16` and `full_len`.
+    #[inline]
+    pub(super) fn probe_head16(
+        &self,
+        head16: (u64, u64),
+        full_len: u32,
+        mut verify_tail: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        let mask = u64_to_usize(self.mask);
+        let mut pos = u64_to_usize(hash_head16_len(head16, full_len)) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot.index == EMPTY_SLOT_INDEX {
+                return false;
+            }
+            if slot.head == head16
+                && slot.len == full_len
+                && (full_len <= 16 || verify_tail(self.needles[slot.index as usize]))
+            {
+                return true;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
+/// Explicit mode of [`PrefixNeedleIndex`]:
+/// - `Linear`: too few needles to justify hashing (or `>= EMPTY_SLOT_INDEX`); scan linearly.
+/// - `Hashed`: `O(1)` `(head16, len)` probe with at most 2 distinct needles per bucket.
+/// - `Colliding`: `> 2` distinct needles share `(head16, len)`; full-row decode + `NeedleSet` wins.
+pub(super) enum PrefixIndexMode<'a> {
+    Linear,
+    Hashed(HashedPrefixTable<'a>),
+    Colliding,
+}
+
+/// 16-byte prefix-bucketed `O(1)` index over `IN` needles for `Direct + Symbol` and `Direct + RowLz`
+/// pushdown.
+///
+/// Decodes at most 16 bytes (1–3 tokens) per `Undecided` row: misses reject immediately without
+/// decoding the remaining row bytes; `len <= 16` hits accept immediately; `len > 16` hits invoke
+/// `verify_tail(needle)` only for needles sharing the exact same 16-byte prefix and total length.
+pub(super) struct PrefixNeedleIndex<'a, const IGNORE_ASCII_CASE: bool> {
+    mode: PrefixIndexMode<'a>,
     lens: LenFilter,
-    colliding_heads: bool,
 }
 
 impl<'a, const IGNORE_ASCII_CASE: bool> PrefixNeedleIndex<'a, IGNORE_ASCII_CASE> {
@@ -636,71 +677,31 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PrefixNeedleIndex<'a, IGNORE_ASCII_CASE>
         for &n in needles {
             lens.record(n.len());
         }
-        let unhashed = |colliding_heads| Self {
-            needles,
-            slots: Vec::new(),
-            mask: 0,
-            lens,
-            colliding_heads,
-        };
-        if needles.len() < NEEDLE_HASH_SET_MIN || needles.len() >= EMPTY_SLOT_INDEX as usize {
-            return unhashed(false);
-        }
-        let Some((slots, mask)) = Self::build_slots(needles) else {
-            return unhashed(true);
-        };
-        Self {
-            needles,
-            slots,
-            mask,
-            lens,
-            colliding_heads: false,
-        }
+        let mode =
+            if needles.len() < NEEDLE_HASH_SET_MIN || needles.len() >= EMPTY_SLOT_INDEX as usize {
+                PrefixIndexMode::Linear
+            } else if let Some((slots, mask)) = Self::build_slots(needles) {
+                PrefixIndexMode::Hashed(HashedPrefixTable {
+                    needles,
+                    slots,
+                    mask,
+                })
+            } else {
+                PrefixIndexMode::Colliding
+            };
+        Self { mode, lens }
     }
 
     #[inline(always)]
     #[must_use]
-    pub(super) const fn is_hashed(&self) -> bool {
-        !self.slots.is_empty()
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn has_colliding_heads(&self) -> bool {
-        self.colliding_heads
+    pub(super) const fn mode(&self) -> &PrefixIndexMode<'a> {
+        &self.mode
     }
 
     #[inline(always)]
     #[must_use]
     pub(super) const fn may_match_len(&self, len: usize) -> bool {
         self.lens.may_match(len)
-    }
-
-    /// Probe by `(head16, full_len)` (where `head16` was packed from `row[..full_len.min(16)]`).
-    /// For `full_len > 16`, invokes `verify(needle)` only on bucket hits sharing both `head16`
-    /// and `full_len`.
-    #[inline]
-    pub(super) fn probe_head16(
-        &self,
-        head16: (u64, u64),
-        full_len: u32,
-        mut verify_tail: impl FnMut(&[u8]) -> bool,
-    ) -> bool {
-        let mask = u64_to_usize(self.mask);
-        let mut pos = u64_to_usize(hash_head16_len(head16, full_len)) & mask;
-        loop {
-            let slot = self.slots[pos];
-            if slot.index == EMPTY_SLOT_INDEX {
-                return false;
-            }
-            if slot.head == head16
-                && slot.len == full_len
-                && (full_len <= 16 || verify_tail(self.needles[slot.index as usize]))
-            {
-                return true;
-            }
-            pos = (pos + 1) & mask;
-        }
     }
 }
 

@@ -288,7 +288,7 @@ mod tests {
         ((bitmap[idx >> 6] >> (idx & 63)) & 1) != 0
     }
 
-    fn expected_bitmap(
+    pub(super) fn expected_bitmap(
         rows: &[Option<Vec<u8>>],
         range: std::ops::Range<usize>,
         mask: Option<&[u64]>,

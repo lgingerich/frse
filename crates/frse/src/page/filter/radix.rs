@@ -3,8 +3,9 @@ use std::ops::Bound;
 use fearless_simd::{Level, dispatch};
 
 use super::scan::{
-    FramedScan, LenRange, bytes_contains, bytes_eq, cmp_matches_bounds, has_prefix_needle_overlap,
-    matches_bounds, unpack_group_and_filter_len, with_query_scratch,
+    DictHitShape, FramedScan, LenRange, bytes_contains, bytes_eq, classify_dict_hits,
+    cmp_matches_bounds, has_prefix_needle_overlap, matches_bounds, unpack_group_and_filter_len,
+    with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::radix::{
@@ -659,27 +660,34 @@ impl FramedScan<'_> {
     pub(super) fn fill_rmp_prefix_matches(
         self,
         rmp: RadixMultiPrefixView<'_>,
-        (match_count, first_id, last_id): (u32, u32, u32),
+        hit_shape: DictHitShape,
         hit_bits: &[u64],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        if match_count as usize == rmp.prefix_count() {
+        if matches!(hit_shape, DictHitShape::Empty) {
+            return Ok(());
+        }
+        if matches!(hit_shape, DictHitShape::All) {
             self.fill_all_active(out);
             return Ok(());
         }
+        let validity_bitmap = match self.fp.validity() {
+            PageValidity::AllNull => return Ok(()),
+            PageValidity::AllValid => None,
+            PageValidity::Bitmap(b) => Some(b),
+        };
         let active = ActiveRows::new(
             self.scope.selection_mask,
-            None,
+            validity_bitmap,
             self.fp.num_rows(),
             self.scope.start..self.scope.end,
         )?;
         let ids = rmp.ids();
-        if match_count == 1 {
-            ids.filter_id_eq(first_id, active, out);
-        } else if match_count == last_id - first_id + 1 {
-            ids.filter_id_range(first_id..last_id + 1, active, out);
-        } else {
-            ids.filter_hit_set(hit_bits, active, out);
+        match hit_shape {
+            DictHitShape::Single(id) => ids.filter_id_eq(id, active, out),
+            DictHitShape::Range(lo, hi) => ids.filter_id_range(lo..hi, active, out),
+            DictHitShape::Set => ids.filter_hit_set(hit_bits, active, out),
+            DictHitShape::Empty | DictHitShape::All => unreachable!("handled above"),
         }
         Ok(())
     }
@@ -688,7 +696,7 @@ impl FramedScan<'_> {
         self,
         rmp: RadixMultiPrefixView<'_>,
         (needle, plen, ignore_ascii_case): (&[u8], usize, bool),
-        match_info: (u32, u32, u32),
+        hit_shape: DictHitShape,
         hit_bits: &[u64],
         out: &mut [u64],
     ) -> Result<bool, FrseError> {
@@ -697,7 +705,7 @@ impl FramedScan<'_> {
                 return Ok(false);
             }
             if needle.len() == plen {
-                self.fill_rmp_prefix_matches(rmp, match_info, hit_bits, out)?;
+                self.fill_rmp_prefix_matches(rmp, hit_shape, hit_bits, out)?;
                 return Ok(true);
             }
             let tail_expected = &needle[plen..];
@@ -721,7 +729,7 @@ impl FramedScan<'_> {
                                 step,
                                 "packed radix needle length must match clean row step"
                             );
-                            self.fill_rmp_prefix_matches(rmp, match_info, hit_bits, out)?;
+                            self.fill_rmp_prefix_matches(rmp, hit_shape, hit_bits, out)?;
                             scan_fixed_stride_eq_groups(self, ctx, packed, true, out);
                             Ok(true)
                         }
@@ -732,7 +740,7 @@ impl FramedScan<'_> {
                             if probe.is_all_reject() {
                                 return Ok(true);
                             }
-                            self.fill_rmp_prefix_matches(rmp, match_info, hit_bits, out)?;
+                            self.fill_rmp_prefix_matches(rmp, hit_shape, hit_bits, out)?;
                             scan_fixed_stride_ambiguous_ci_groups(
                                 self,
                                 ctx,
@@ -834,36 +842,30 @@ impl FramedScan<'_> {
         let pcount = rmp.prefix_count();
         let mut prefix_ok = [false; RADIX_MULTI_PREFIX_MAX];
         let mut hit_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-        let (mut match_count, mut first_id, mut last_id) = (0u32, u32::MAX, 0u32);
         for (id, slot) in prefix_ok.iter_mut().enumerate().take(pcount) {
             let p = rmp.prefix(id);
             let ok = needle.len() >= p.len() && bytes_eq(&needle[..p.len()], p, ignore_ascii_case);
             *slot = ok;
             if ok {
-                let id_u32 = u32::try_from(id).expect("prefix id < 256 fits u32");
-                if first_id == u32::MAX {
-                    first_id = id_u32;
-                }
-                last_id = id_u32;
-                match_count += 1;
                 hit_bits[id >> 6] |= 1u64 << (id & 63);
             }
         }
-        if match_count == 0 {
+        let hit_shape = classify_dict_hits(
+            &hit_bits,
+            u32::try_from(pcount).expect("prefix count < 256 fits u32"),
+        );
+        if matches!(hit_shape, DictHitShape::Empty) {
             return Ok(());
         }
         let lens = self.fp.row_lens()?;
-        let uniform_plen = (pcount > 0)
-            .then(|| rmp.prefix_len(0))
-            .filter(|&p0| (1..pcount).all(|id| rmp.prefix_len(id) == p0));
-        if let (Some(const_len), Some(plen)) = (lens.constant_value(), uniform_plen) {
+        if let (Some(const_len), Some(plen)) = (lens.constant_value(), rmp.uniform_prefix_len()) {
             if const_len != target_len {
                 return Ok(());
             }
             if self.try_filter_eq_rmp_const_len(
                 rmp,
                 (needle, plen, ignore_ascii_case),
-                (match_count, first_id, last_id),
+                hit_shape,
                 &hit_bits,
                 out,
             )? {

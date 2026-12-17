@@ -70,7 +70,11 @@ pub(crate) fn validity_word_raw(validity_bytes: &[u8], word_index: usize) -> u64
         let mut tail_bytes = [0u8; 8];
         // Every block stores `ceil(row_count / 8)` validity bytes (`normalize_validity_at`,
         // `ValidatedLayout::parse`), so `byte_offset < validity_bytes.len()` for any in-range word.
-        let available = validity_bytes.len().saturating_sub(byte_offset).min(8);
+        assert!(
+            byte_offset < validity_bytes.len(),
+            "validity_word_raw called with out-of-range word_index"
+        );
+        let available = (validity_bytes.len() - byte_offset).min(8);
         tail_bytes[..available]
             .copy_from_slice(&validity_bytes[byte_offset..byte_offset + available]);
         u64::from_le_bytes(tail_bytes)

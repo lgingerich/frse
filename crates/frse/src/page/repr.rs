@@ -1197,6 +1197,16 @@ impl<'a> RadixMultiPrefixView<'a> {
         self.offset_at(id + 1) - self.offset_at(id)
     }
 
+    /// Return the common byte length if the prefix table is non-empty and every prefix has the
+    /// exact same length.
+    #[inline]
+    pub(super) fn uniform_prefix_len(&self) -> Option<usize> {
+        let count = self.prefix_count();
+        (count > 0)
+            .then(|| self.prefix_len(0))
+            .filter(|&p0| (1..count).all(|id| self.prefix_len(id) == p0))
+    }
+
     #[inline(always)]
     pub(super) const fn prefix_bytes_all(&self) -> &'a [u8] {
         self.prefix_bytes

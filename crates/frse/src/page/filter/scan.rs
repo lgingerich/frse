@@ -569,7 +569,7 @@ impl<'a> FilterScope<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum DictHitShape {
+pub(super) enum DictHitShape {
     Empty,
     All,
     Single(u32),
@@ -577,10 +577,10 @@ enum DictHitShape {
     Set,
 }
 
-/// Classify a `DICT_PAGE` hit bitset (`0..dict_count`) so `WholeDict` projection can use SIMD
+/// Classify a dictionary or prefix-table hit bitset (`0..entry_count`) so projection can use SIMD
 /// `filter_id_eq` (1 hit), `filter_id_range` (contiguous span), or bulk `fill_active_valid` (all
 /// hits) instead of falling back to general `filter_hit_set`.
-fn classify_dict_hits(hit_bits: &[u64], dict_count: u32) -> DictHitShape {
+pub(super) fn classify_dict_hits(hit_bits: &[u64], entry_count: u32) -> DictHitShape {
     let mut total = 0u32;
     let mut first = u32::MAX;
     let mut last = 0u32;
@@ -597,7 +597,7 @@ fn classify_dict_hits(hit_bits: &[u64], dict_count: u32) -> DictHitShape {
     }
     if total == 0 {
         DictHitShape::Empty
-    } else if total == dict_count {
+    } else if total == entry_count {
         DictHitShape::All
     } else if total == 1 {
         DictHitShape::Single(first)
