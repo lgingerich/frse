@@ -1028,8 +1028,11 @@ fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
     (step, res_len, suffix): (usize, usize, &[u8]),
     out: &mut [u64],
 ) -> bool {
+    if step < 2 {
+        return false;
+    }
     let mut folded = Vec::new();
-    let tail_off = step.saturating_sub(2);
+    let tail_off = step - 2;
     let read_tail =
         |row: &[u8]| u16::from_ne_bytes(*row[tail_off..].first_chunk::<2>().expect("step >= 2"));
     let verify = |row: &[u8]| {
@@ -1037,9 +1040,7 @@ fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
             .clean_row_ends_with_case::<IGNORE_ASCII_CASE>(row, res_len, suffix)
     };
     match ctx.meta {
-        ParsedRadixMeta::Radix64 { alphabet }
-            if res_len.is_multiple_of(4) && suffix.len() >= 3 && step >= 2 =>
-        {
+        ParsedRadixMeta::Radix64 { alphabet } if res_len.is_multiple_of(4) && suffix.len() >= 3 => {
             let Some(t) =
                 fold_alphabet_needle::<64, IGNORE_ASCII_CASE>(alphabet, suffix, &mut folded)
             else {
@@ -1064,7 +1065,7 @@ fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
             true
         }
         ParsedRadixMeta::Nibble16 { alphabet }
-            if res_len.is_multiple_of(2) && suffix.len() >= 4 && step >= 2 =>
+            if res_len.is_multiple_of(2) && suffix.len() >= 4 =>
         {
             let Some(t) =
                 fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, suffix, &mut folded)
@@ -2375,7 +2376,7 @@ impl FramedScan<'_> {
     }
 
     /// Whole-buffer 64B-unrolled 4-phase packed-byte SIMD prefilter over clean, fixed-stride
-    /// `Radix64` pages (`target.len() >= 2`, any `res_len`, `selection_mask.is_none()`).
+    /// `Radix64` pages (`target.len() >= 3`, any `res_len`, `selection_mask.is_none()`).
     ///
     /// Scans the raw compressed bytes directly without unpacking 6-bit digits, decoding only rows
     /// with a 2-byte phase hit.

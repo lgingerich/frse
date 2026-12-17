@@ -504,14 +504,14 @@ impl NfaFilter<'_> {
     ) -> (usize, u32, bool) {
         let mut dirty_hi = target_pos;
         match symbol_table.width {
-            SymbolWidth::U8 => self.step_tokens_prefix_u8(
+            SymbolWidth::U8 => self.step_tokens_prefix_width::<true>(
                 symbol_table,
                 payload,
                 tokens,
                 (start_pos, target_pos, 0),
                 (state, state_at, &mut dirty_hi, match_end),
             ),
-            SymbolWidth::U12 => self.step_tokens_prefix_u12(
+            SymbolWidth::U12 => self.step_tokens_prefix_width::<false>(
                 symbol_table,
                 payload,
                 tokens,
@@ -521,15 +521,16 @@ impl NfaFilter<'_> {
         }
     }
 
-    /// Width-specialized `U8` prefix stepper with homomorphic fast-stepping below `min_read_pos`,
-    /// `PHRASE_HAS_FIRST_BYTE_BIT` dead-phrase skipping, and `dirty_hi` zero-write elision.
+    /// Width-specialized (`IS_U8` -> `U8`, `!IS_U8` -> `U12`) prefix stepper with homomorphic
+    /// fast-stepping below `min_read_pos`, `PHRASE_HAS_FIRST_BYTE_BIT` dead-phrase skipping, and
+    /// `dirty_hi` zero-write elision.
     ///
     /// Tokens that finish at `pos + phrase_len <= min_read_pos` are stepped in O(1) via
     /// [`Self::step`] without writing `state_at` (no later row in the quarter reads below
     /// `min_read_pos`). If a hit occurs in such a token, `*match_end` is set to `<= min_read_pos`.
     #[inline]
     #[must_use]
-    pub(crate) fn step_tokens_prefix_u8(
+    pub(crate) fn step_tokens_prefix_width<const IS_U8: bool>(
         &self,
         symbol_table: &SymbolTable,
         payload: &[u8],
@@ -543,82 +544,11 @@ impl NfaFilter<'_> {
         let mut matched_any = false;
         let nfa_masks = self.nfa_masks;
         while tok_idx < tokens.end && pos < target_pos {
-            let code = usize::from(payload[tok_idx]);
-            let mask = nfa_masks[code];
-            let plen = symbol_table.any_phrase_len(code);
-            let new_pos = pos + plen;
-            if new_pos <= min_read_pos {
-                if state != 0 || (mask & PHRASE_HAS_FIRST_BYTE_BIT) != 0 {
-                    let mut hit = 0u32;
-                    Self::step(mask, &mut state, &mut hit);
-                    if hit != 0 {
-                        matched_any = true;
-                        if *match_end == usize::MAX {
-                            *match_end = new_pos;
-                        }
-                    }
-                }
-                if new_pos == min_read_pos {
-                    state_at[new_pos] = state;
-                    if state != 0 && new_pos > *dirty_hi {
-                        *dirty_hi = new_pos;
-                    }
-                }
-                pos = new_pos;
-                tok_idx += 1;
-                continue;
-            }
-            if state == 0 && (mask & PHRASE_HAS_FIRST_BYTE_BIT) == 0 {
-                if *dirty_hi > pos {
-                    let clear_end = new_pos.min(target_pos).min(*dirty_hi);
-                    state_at[pos + 1..=clear_end].fill(0);
-                }
-                pos = new_pos;
-                tok_idx += 1;
-                continue;
-            }
-            for &byte in symbol_table.any_phrase(code) {
-                let next = ((state << 1) | 1) & self.char_mask[usize::from(byte)];
-                let hit = (next & accept_bit) != 0;
-                state = next & self.state_mask;
-                pos += 1;
-                if hit {
-                    matched_any = true;
-                    if pos <= target_pos && *match_end == usize::MAX {
-                        *match_end = pos;
-                    }
-                }
-                if pos <= target_pos {
-                    state_at[pos] = state;
-                    if state != 0 && pos > *dirty_hi {
-                        *dirty_hi = pos;
-                    }
-                }
-            }
-            tok_idx += 1;
-        }
-        (tok_idx, state, matched_any)
-    }
-
-    /// Width-specialized `U12` prefix stepper with homomorphic fast-stepping below `min_read_pos`,
-    /// `PHRASE_HAS_FIRST_BYTE_BIT` dead-phrase skipping, and `dirty_hi` zero-write elision.
-    #[inline]
-    #[must_use]
-    pub(crate) fn step_tokens_prefix_u12(
-        &self,
-        symbol_table: &SymbolTable,
-        payload: &[u8],
-        tokens: Range<usize>,
-        (start_pos, target_pos, min_read_pos): (usize, usize, usize),
-        (mut state, state_at, dirty_hi, match_end): (u32, &mut [u32], &mut usize, &mut usize),
-    ) -> (usize, u32, bool) {
-        let accept_bit = 1u32 << (self.pattern_len - 1);
-        let mut pos = start_pos;
-        let mut tok_idx = tokens.start;
-        let mut matched_any = false;
-        let nfa_masks = self.nfa_masks;
-        while tok_idx < tokens.end && pos < target_pos {
-            let code = read_u12_token(payload, tok_idx);
+            let code = if IS_U8 {
+                usize::from(payload[tok_idx])
+            } else {
+                read_u12_token(payload, tok_idx)
+            };
             let mask = nfa_masks[code];
             let plen = symbol_table.any_phrase_len(code);
             let new_pos = pos + plen;

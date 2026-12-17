@@ -324,7 +324,7 @@ impl PageScan<'_> {
         let total_rows = (self.scope.end - self.scope.start) as usize;
         let mut prev_hits = self.scope.max_active_rows();
         for pf in prefilters.iter().take(LIKE_PREFILTER_STAGES_MAX) {
-            if !like_prefilter_worthwhile(fp, pf, IGNORE_ASCII_CASE) {
+            if !like_prefilter_worthwhile(fp, pf, IGNORE_ASCII_CASE)? {
                 continue;
             }
             let cur_scan = if has_cand {
@@ -334,11 +334,8 @@ impl PageScan<'_> {
             };
             if let LikePreFilter::Contains(lit) = pf
                 && !has_cand
-                && ((!fp.const_prefix().is_empty()
-                    && bytes_contains(fp.const_prefix(), lit, IGNORE_ASCII_CASE))
-                    || cur_scan.contains_prefilter_is_high_selectivity::<IGNORE_ASCII_CASE>(
-                        fp, lit, scratch,
-                    )?)
+                && cur_scan
+                    .contains_prefilter_is_high_selectivity::<IGNORE_ASCII_CASE>(fp, lit, scratch)?
             {
                 continue;
             }
@@ -408,7 +405,7 @@ impl PageScan<'_> {
                 }
                 Ok(None)
             }
-            ConstPrefixAsciiOutcome::Continue { cp_skip } => Ok(Some(cp_skip)),
+            ConstPrefixAsciiOutcome::Continue { cp_skip } => Ok(Some(cp_skip as usize)),
         }
     }
 
@@ -482,30 +479,28 @@ fn like_prefilter_worthwhile(
     fp: FramedPage<'_>,
     pf: &LikePreFilter,
     ignore_ascii_case: bool,
-) -> bool {
+) -> Result<bool, FrseError> {
     let cp = fp.const_prefix();
-    let allows_empty = fp.layout.header.const_prefix_allows_empty();
     match pf {
         LikePreFilter::StartsWith(lit) => {
-            // Skip a no-op `StartsWith` already guaranteed by `const_prefix` on non-empty rows.
-            !(!cp.is_empty()
-                && !allows_empty
+            // Skip a no-op `StartsWith` already guaranteed by `const_prefix` on non-empty rows
+            // (`lit` is non-empty, and `eval_like_complex_rows` already filters out empty rows).
+            Ok(!(!cp.is_empty()
                 && lit.len() <= cp.len()
-                && bytes_eq(&cp[..lit.len()], lit, ignore_ascii_case))
+                && bytes_eq(&cp[..lit.len()], lit, ignore_ascii_case)))
         }
-        LikePreFilter::EndsWith(_) => true,
+        LikePreFilter::EndsWith(_) => Ok(true),
         LikePreFilter::Contains(lit) => {
-            if !cp.is_empty() && !allows_empty && bytes_contains(cp, lit, ignore_ascii_case) {
-                return false;
+            if !cp.is_empty() && bytes_contains(cp, lit, ignore_ascii_case) {
+                return Ok(false);
             }
             match fp.layout.residuals {
-                ResidualLayout::Symbol { .. } => true,
+                ResidualLayout::Symbol { .. } => Ok(true),
                 ResidualLayout::Radix { mode, meta, .. } => {
                     if fp.layout.delta16_prefix_lens().is_some()
-                        || !can_use_direct_radix_contains(fp, cp, lit, ignore_ascii_case)
-                            .unwrap_or(false)
+                        || !can_use_direct_radix_contains(fp, cp, lit, ignore_ascii_case)?
                     {
-                        return false;
+                        return Ok(false);
                     }
                     // `NibbleNeedleSimd` accelerates `needle.len() >= 2`; for 1-byte needles
                     // covered by the alphabet, scalar `nibble16_contains_short` is slower than
@@ -513,18 +508,18 @@ fn like_prefilter_worthwhile(
                     // Still run when uncovered (O(1) page reject).
                     if lit.len() < 2
                         && !ignore_ascii_case
-                        && let Ok(ParsedRadixMeta::Nibble16 { alphabet }) =
-                            ParsedRadixMeta::parse(mode, fp.slice(meta))
+                        && let ParsedRadixMeta::Nibble16 { alphabet } =
+                            ParsedRadixMeta::parse(mode, fp.slice(meta))?
                         && alphabet.covers(lit)
                     {
-                        return false;
+                        return Ok(false);
                     }
-                    true
+                    Ok(true)
                 }
                 ResidualLayout::Raw { .. } => {
-                    fp.layout.delta16_prefix_lens().is_none() && cp.is_empty()
+                    Ok(fp.layout.delta16_prefix_lens().is_none() && cp.is_empty())
                 }
-                ResidualLayout::Empty | ResidualLayout::RowLz { .. } => false,
+                ResidualLayout::Empty | ResidualLayout::RowLz { .. } => Ok(false),
             }
         }
     }
@@ -556,7 +551,8 @@ impl FramedScan<'_> {
                     else {
                         return Ok(());
                     };
-                    return self.filter_by_len_range(LenRange::at_least_u32(min_rlen.max(1)), out);
+                    assert!(min_rlen >= 2, "non-empty lit and k >= 1");
+                    return self.filter_by_len_range(LenRange::at_least_u32(min_rlen), out);
                 }
                 let scanner = finder.scanner(simd);
                 if !has_prefix_needle_overlap(cp_tail, &lit, IGNORE_ASCII_CASE)

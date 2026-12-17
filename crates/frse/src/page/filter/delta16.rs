@@ -131,8 +131,8 @@ struct BetweenQuery<'a> {
 }
 
 struct BetweenAnchorState {
-    lo: (Ordering, usize),
-    hi: (Ordering, usize),
+    lo: (Ordering, u32),
+    hi: (Ordering, u32),
     lane0_bit: u64,
 }
 
@@ -194,8 +194,8 @@ fn eval_delta16_between_anchor<S: Simd, O: Delta16GroupOps>(
         }
     }
     ControlFlow::Continue(BetweenAnchorState {
-        lo: lo_state,
-        hi: hi_state,
+        lo: (lo_state.0, u32::try_from(lo_state.1).expect("LCP fits u32")),
+        hi: (hi_state.0, u32::try_from(hi_state.1).expect("LCP fits u32")),
         lane0_bit,
     })
 }
@@ -293,7 +293,11 @@ fn delta16_between_word<S: Simd, O: Delta16GroupOps>(
                 }
                 ControlFlow::Continue(st) => {
                     bits |= st.lane0_bit;
-                    (st.lo, st.hi, 1usize)
+                    (
+                        (st.lo.0, st.lo.1 as usize),
+                        (st.hi.0, st.hi.1 as usize),
+                        1usize,
+                    )
                 }
             }
         } else {

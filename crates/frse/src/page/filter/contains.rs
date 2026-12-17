@@ -846,20 +846,6 @@ fn compute_quarter_plen_meta(
 }
 
 #[inline(always)]
-fn step_nfa_prefix<const IS_U8: bool>(
-    (table, nfa, stream): (&SymbolTable, &NfaFilter<'_>, &[u8]),
-    toks: Range<usize>,
-    bounds: (usize, usize, usize),
-    state_ctx: (u32, &mut [u32], &mut usize, &mut usize),
-) -> (usize, u32, bool) {
-    if IS_U8 {
-        nfa.step_tokens_prefix_u8(table, stream, toks, bounds, state_ctx)
-    } else {
-        nfa.step_tokens_prefix_u12(table, stream, toks, bounds, state_ctx)
-    }
-}
-
-#[inline(always)]
 fn accept_remaining_quarter_lanes(
     rlen_buf: &[u32; PACKED_GROUP_SIZE],
     (q_start, q_len, local, q_active): (usize, usize, usize, u64),
@@ -918,8 +904,9 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
             if state_at.len() <= nplen {
                 state_at.resize(nplen + 1, 0);
             }
-            let (next_tok, end_state, hit_prefix) = step_nfa_prefix::<IS_U8>(
-                (table, nfa, stream),
+            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix_width::<IS_U8>(
+                table,
+                stream,
                 toks.clone(),
                 (plen, nplen, min_read_pos),
                 (state_at[plen], state_at, dirty_hi, &mut match_end),

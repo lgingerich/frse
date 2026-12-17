@@ -560,7 +560,11 @@ impl AsciiSegSpec {
 
     #[inline]
     fn matches_anchored<const IGNORE_ASCII_CASE: bool>(&self, slice: &[u8]) -> bool {
-        debug_assert_eq!(slice.len(), self.len());
+        assert_eq!(
+            slice.len(),
+            self.len(),
+            "anchored slice length must equal segment length"
+        );
         match self {
             Self::AnyOnly { .. } => true,
             Self::Contiguous { lead, lit, .. } => {
@@ -641,7 +645,7 @@ pub(super) enum ConstPrefixAsciiOutcome {
     /// Reduces to `ends_with(suffix)` with minimum total length `prefix_len + suffix.len()`.
     EndsWith { prefix_len: u32, suffix: Vec<u8> },
     /// Continue with remaining matcher starting at `cp_skip` bytes into each row.
-    Continue { cp_skip: usize },
+    Continue { cp_skip: u32 },
 }
 
 enum SimdAsciiSeg<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
@@ -1170,13 +1174,20 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
             // Strip the matched anchored prefix segment and leave the leading `%` for the rest.
             segs.segments.remove(0);
             segs.anchored_start = false;
-            segs.min_len = segs.min_len.saturating_sub(first_len as u64);
+            segs.min_len = segs
+                .min_len
+                .checked_sub(first_len as u64)
+                .expect("removed anchored prefix length <= segs.min_len");
             tokens.drain(0..first_len);
             *lead_lit = extract_leading_anyseq_lit::<IGNORE_ASCII_CASE>(tokens);
-            *min_len = min_len.saturating_sub(first_len as u64);
-            return ConstPrefixAsciiOutcome::Continue { cp_skip: first_len };
+            *min_len = min_len
+                .checked_sub(first_len as u64)
+                .expect("removed anchored prefix length <= min_len");
+            let cp_skip = u32::try_from(first_len).expect("const_prefix length fits u32");
+            return ConstPrefixAsciiOutcome::Continue { cp_skip };
         }
-        let cp_skip = self.strip_const_prefix_tokens(cp);
+        let cp_skip =
+            u32::try_from(self.strip_const_prefix_tokens(cp)).expect("const_prefix skip fits u32");
         ConstPrefixAsciiOutcome::Continue { cp_skip }
     }
 
@@ -1217,7 +1228,9 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         tokens.drain(0..i);
         *lead_lit = extract_leading_anyseq_lit::<IGNORE_ASCII_CASE>(tokens);
         *ascii_segs = AsciiSegments::from_tokens::<IGNORE_ASCII_CASE>(tokens);
-        *min_len = min_len.saturating_sub(lit.len() as u64);
+        *min_len = min_len
+            .checked_sub(lit.len() as u64)
+            .expect("stripped literal length <= min_len");
         end1
     }
 

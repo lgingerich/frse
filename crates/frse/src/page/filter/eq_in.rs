@@ -931,6 +931,8 @@ impl FramedScan<'_> {
             return Ok(());
         };
         let set = NeedleSet::<IGNORE_ASCII_CASE>::new(&sorted_bodies);
+        // Building a per-token tail-verdict table costs `O(T * K)` against `T <= 4096` symbols;
+        // past 32 distinct needles, the setup cost outweighs per-row suffix skipping.
         const DELTA16_IN_TAIL_VERDICT_MAX_NEEDLES: usize = 32;
         let mut tail_verdicts = Vec::new();
         if sorted_bodies.len() <= DELTA16_IN_TAIL_VERDICT_MAX_NEEDLES
@@ -1014,6 +1016,10 @@ impl FramedScan<'_> {
                 );
                 return Ok(true);
             }
+            // When <= 25% of distinct prefixes match any needle, prefiltering `MiniBlockIds`
+            // eliminates >= 75% of rows (expected uniform) before touching the packed radix payload;
+            // above 25%, scanning the fixed-stride packed payload directly with a combined tail set
+            // and only unpacking `MiniBlockIds` on rare tail hits avoids a full `MiniBlockIds` pass.
             _ if hit_prefix_count.saturating_mul(4) <= pcount => {
                 self.fill_rmp_prefix_matches(rmp, hit_shape, &hit_bits, out)?;
                 self.scan_in_rmp_const_len_prefiltered(

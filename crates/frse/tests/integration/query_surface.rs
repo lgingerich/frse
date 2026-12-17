@@ -3915,6 +3915,21 @@ fn radix_simd_and_compressed_fast_paths_edge_cases() {
         bitmap_to_bools(&out, rmp_slices.len())[1],
         "ord_ + shared_tail must match"
     );
+    // Exercise sparse `with_selection_mask` + unaligned `with_row_range` on RMP combined-tail.
+    let sparse_mask = vec![0x5555_5555_5555_5555u64; rmp_slices.len().div_ceil(64)];
+    rmp_page
+        .filter()
+        .with_row_range(1..200)
+        .with_selection_mask(&sparse_mask)
+        .in_values(&needles, &mut out)
+        .expect("rmp in masked");
+    let exp_masked: Vec<bool> = (1..200)
+        .enumerate()
+        .map(|(rel, i)| {
+            ((sparse_mask[rel >> 6] >> (rel & 63)) & 1) != 0 && needles.contains(&rmp_slices[i])
+        })
+        .collect();
+    assert_eq!(bitmap_to_bools(&out, 199), exp_masked);
 
     // 4) SkeletonNibble16 half-u64 and straddling-u128 alignments (1, 2, 3, 4 alignments).
     let mut rng = 0x5005_1234u64;
@@ -3956,4 +3971,20 @@ fn radix_simd_and_compressed_fast_paths_edge_cases() {
         &skel_rows,
         &[b"-4a1b-", b"-a", b"c-", b"-1234-5678-9abc-def0"],
     );
+    // Exercise sparse `with_selection_mask` + unaligned `with_row_range` on SkeletonNibble16.
+    let skel_mask = vec![0xAAAA_AAAA_AAAA_AAAAu64; skel_slices.len().div_ceil(64)];
+    skel_page
+        .filter()
+        .with_row_range(5..150)
+        .with_selection_mask(&skel_mask)
+        .contains(b"-4a1b-", &mut out)
+        .expect("skeleton contains masked");
+    let exp_skel_masked: Vec<bool> = (5..150)
+        .enumerate()
+        .map(|(rel, i)| {
+            ((skel_mask[rel >> 6] >> (rel & 63)) & 1) != 0
+                && skel_slices[i].windows(6).any(|w| w == b"-4a1b-")
+        })
+        .collect();
+    assert_eq!(bitmap_to_bools(&out, 145), exp_skel_masked);
 }
