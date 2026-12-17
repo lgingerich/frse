@@ -7,12 +7,48 @@ use super::scan::{
 };
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
-use crate::page::pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
-use crate::page::repr::{FramedPage, PageKind};
+use crate::page::pattern::{
+    CompiledLikeMatcher, ConstPrefixAsciiOutcome, LikePattern, LikePreFilter,
+};
+use crate::page::repr::{FramedPage, PageKind, ParsedRadixMeta};
 use crate::util::bytes::PreparedSubstring;
+use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
+
+/// Returns `true` iff some non-empty suffix of `pre` equals a prefix of `suf`, meaning a row of
+/// length `< pre.len() + suf.len()` could simultaneously satisfy `starts_with(pre)` and
+/// `ends_with(suf)`.
+#[inline]
+fn affixes_can_overlap(pre: &[u8], suf: &[u8], ignore_ascii_case: bool) -> bool {
+    let max_k = pre.len().min(suf.len());
+    (1..=max_k).any(|k| bytes_eq(&pre[pre.len() - k..], &suf[..k], ignore_ascii_case))
+}
+
+/// Mask out any set bits in `out` whose decoded row length is strictly less than `min_len`,
+/// skipping groups in `O(1)` when `IndexedPackedU32` metadata proves all/no rows qualify.
+fn filter_out_min_len(
+    scan: FramedScan<'_>,
+    lens: IndexedPackedU32<'_>,
+    min_len: u32,
+    out: &mut [u64],
+) {
+    let min_range = LenRange::at_least_u32(min_len);
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    for (g, out_word) in scan.groups(out) {
+        if *out_word == 0 {
+            continue;
+        }
+        match lens.unpack_group_for_range(g, min_len, u32::MAX, false, &mut rlen_buf) {
+            GroupRangeMatch::All | GroupRangeMatch::AllConst(_) => {}
+            GroupRangeMatch::None => *out_word = 0,
+            GroupRangeMatch::Partial => {
+                *out_word = min_range.filter_active(*out_word, &rlen_buf);
+            }
+        }
+    }
+}
 
 // ================================================================================================
 // SQL LIKE / ILIKE
@@ -79,27 +115,48 @@ impl PageScan<'_> {
         if lens.constant_value().is_some_and(|c| c < min_len) {
             return Ok(());
         }
+        let cp = fp.const_prefix();
+        let need_len_check =
+            lens.constant_value().is_none() && affixes_can_overlap(pre, suf, IGNORE_ASCII_CASE);
+        if !cp.is_empty() {
+            if pre.len() <= cp.len() {
+                if !bytes_eq(&cp[..pre.len()], pre, IGNORE_ASCII_CASE) {
+                    return Ok(());
+                }
+                // Every non-empty row starts with `pre`, and `suf` is non-empty so `ends_with`
+                // already rejects empty rows; skip the redundant `starts_with` pass.
+                self.ends_with(suf, out)?;
+                if need_len_check {
+                    filter_out_min_len(self.framed(fp), lens, min_len, out);
+                }
+                return Ok(());
+            } else if !bytes_eq(&pre[..cp.len()], cp, IGNORE_ASCII_CASE) {
+                return Ok(());
+            }
+        }
+        // Prefer the longer (more selective) affix first unless `starts_with` has a structural
+        // prefix-index advantage (`Delta16` LCP or `RadixMultiPrefix` SIMD prefix IDs).
+        let ends_first = suf.len() > pre.len()
+            && fp.layout.delta16_prefix_lens().is_none()
+            && fp.radix_multi_prefix()?.is_none();
         with_query_scratch(
             |s| &s.like_cand,
             |cand| {
-                self.starts_with(pre, cand)?;
-                if cand.iter().all(|&w| w == 0) {
-                    return Ok(());
-                }
-                self.with_aligned_mask(cand).ends_with(suf, out)?;
-                if lens.constant_value().is_none() {
-                    let min_range = LenRange {
-                        min: min_len,
-                        max_incl: u32::MAX,
-                    };
-                    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                    for (g, out_word) in self.framed(fp).groups(out) {
-                        if *out_word == 0 {
-                            continue;
-                        }
-                        let _ = lens.unpack_group(g, &mut rlen_buf);
-                        *out_word = min_range.filter_active(*out_word, &rlen_buf);
+                if ends_first {
+                    self.ends_with(suf, cand)?;
+                    if cand.iter().all(|&w| w == 0) {
+                        return Ok(());
                     }
+                    self.with_aligned_mask(cand).starts_with(pre, out)?;
+                } else {
+                    self.starts_with(pre, cand)?;
+                    if cand.iter().all(|&w| w == 0) {
+                        return Ok(());
+                    }
+                    self.with_aligned_mask(cand).ends_with(suf, out)?;
+                }
+                if need_len_check {
+                    filter_out_min_len(self.framed(fp), lens, min_len, out);
                 }
                 Ok(())
             },
@@ -140,11 +197,58 @@ impl PageScan<'_> {
         scan.filter_by_len_range(len_range, out)
     }
 
+    fn probe_contains_decoded<const IGNORE_ASCII_CASE: bool>(
+        self,
+        fp: FramedPage<'_>,
+        lit: &[u8],
+        windows: [(u32, u32); 2],
+        scratch: &mut Vec<u64>,
+    ) -> Result<(usize, usize), FrseError> {
+        let Some(len_range) = LenRange::at_least(lit.len()) else {
+            return Ok((0, 0));
+        };
+        let finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit);
+        let mut probe_hits = 0usize;
+        let mut probe_rows = 0usize;
+        let mut res: Result<(), FrseError> = Ok(());
+        dispatch!(Level::new(), simd => {
+            let scanner = finder.scanner(simd);
+            for (ps, pe) in windows {
+                let pscan = PageScan {
+                    page: self.page,
+                    scope: FilterScope {
+                        selection_mask: None,
+                        start: ps,
+                        end: pe,
+                    },
+                    ignore_ascii_case: self.ignore_ascii_case,
+                };
+                if pscan.prepare_output(scratch) {
+                    if let Err(err) = pscan
+                        .framed(fp)
+                        .filter_rows(scratch, len_range, |row| scanner.contains(row))
+                    {
+                        res = Err(err);
+                        break;
+                    }
+                    probe_hits += scratch
+                        .iter()
+                        .map(|w| w.count_ones() as usize)
+                        .sum::<usize>();
+                }
+                probe_rows += (pe - ps) as usize;
+            }
+        });
+        res?;
+        Ok((probe_hits, probe_rows))
+    }
+
     /// Probe two 64-row groups (start and middle) with `Contains(lit)` before paying for a full-page
     /// compressed NFA/SIMD scan. Skipping a >75%-selective `Contains` prefilter is always sound
     /// because `SimdLikeMatcher` verifies every active row.
-    fn contains_prefilter_is_high_selectivity(
+    fn contains_prefilter_is_high_selectivity<const IGNORE_ASCII_CASE: bool>(
         self,
+        fp: FramedPage<'_>,
         lit: &[u8],
         scratch: &mut Vec<u64>,
     ) -> Result<bool, FrseError> {
@@ -154,29 +258,58 @@ impl PageScan<'_> {
         if span < 512 || self.scope.selection_mask.is_some() {
             return Ok(false);
         }
+        let group_mask = u32::try_from(PACKED_GROUP_SIZE - 1).expect("PACKED_GROUP_SIZE == 64");
         let s0 = self.scope.start;
         let e0 = (s0 + 64).min(self.scope.end);
-        let s1 = self.scope.start + (span / 2);
+        let s1 = (self.scope.start + (span / 2)) & !group_mask;
         let e1 = (s1 + 64).min(self.scope.end);
-        let mut probe_hits = 0usize;
-        let mut probe_rows = 0usize;
-        for (ps, pe) in [(s0, e0), (s1, e1)] {
-            let pscan = PageScan {
-                page: self.page,
-                scope: FilterScope {
-                    selection_mask: None,
-                    start: ps,
-                    end: pe,
-                },
-                ignore_ascii_case: self.ignore_ascii_case,
-            };
-            pscan.contains(lit, scratch)?;
-            probe_hits += scratch
-                .iter()
-                .map(|w| w.count_ones() as usize)
-                .sum::<usize>();
-            probe_rows += (pe - ps) as usize;
-        }
+        // Avoid building `NfaFilter` twice just to probe 128 rows on `Symbol` pages (or unpacking
+        // full radix tables). When the 2 probe groups total `<= 64 KiB`, decode-and-scan those 128
+        // rows directly via `PreparedSubstring` (~1–2 us, zero NFA builds).
+        let use_decoded_probe = !matches!(fp.layout.residuals, ResidualLayout::Raw { .. }) && {
+            let lens = fp.row_lens()?;
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut bytes = 0u64;
+            for g in [
+                (s0 as usize) / PACKED_GROUP_SIZE,
+                (s1 as usize) / PACKED_GROUP_SIZE,
+            ] {
+                let glen = lens.unpack_group(g, &mut rlen_buf);
+                for &l in &rlen_buf[..glen] {
+                    bytes += u64::from(l);
+                }
+            }
+            bytes <= 65_536
+        };
+        let (probe_hits, probe_rows) = if use_decoded_probe {
+            self.probe_contains_decoded::<IGNORE_ASCII_CASE>(
+                fp,
+                lit,
+                [(s0, e0), (s1, e1)],
+                scratch,
+            )?
+        } else {
+            let mut hits = 0usize;
+            let mut rows = 0usize;
+            for (ps, pe) in [(s0, e0), (s1, e1)] {
+                let pscan = PageScan {
+                    page: self.page,
+                    scope: FilterScope {
+                        selection_mask: None,
+                        start: ps,
+                        end: pe,
+                    },
+                    ignore_ascii_case: self.ignore_ascii_case,
+                };
+                pscan.contains(lit, scratch)?;
+                hits += scratch
+                    .iter()
+                    .map(|w| w.count_ones() as usize)
+                    .sum::<usize>();
+                rows += (pe - ps) as usize;
+            }
+            (hits, rows)
+        };
         Ok(probe_hits.saturating_mul(4) > probe_rows.saturating_mul(3))
     }
 
@@ -203,7 +336,9 @@ impl PageScan<'_> {
                 && !has_cand
                 && ((!fp.const_prefix().is_empty()
                     && bytes_contains(fp.const_prefix(), lit, IGNORE_ASCII_CASE))
-                    || cur_scan.contains_prefilter_is_high_selectivity(lit, scratch)?)
+                    || cur_scan.contains_prefilter_is_high_selectivity::<IGNORE_ASCII_CASE>(
+                        fp, lit, scratch,
+                    )?)
             {
                 continue;
             }
@@ -233,6 +368,50 @@ impl PageScan<'_> {
         Ok(Some(has_cand))
     }
 
+    fn resolve_const_prefix_ascii<const IGNORE_ASCII_CASE: bool>(
+        self,
+        fp: FramedPage<'_>,
+        matcher: &mut CompiledLikeMatcher<IGNORE_ASCII_CASE>,
+        out: &mut Vec<u64>,
+    ) -> Result<Option<usize>, FrseError> {
+        let cp = fp.const_prefix();
+        if !self.page.is_ascii() {
+            return Ok(Some(matcher.strip_const_prefix_tokens(cp)));
+        }
+        match matcher.simplify_with_const_prefix_ascii(cp) {
+            ConstPrefixAsciiOutcome::NoMatch => Ok(None),
+            ConstPrefixAsciiOutcome::ExactLen(exact) => {
+                self.framed(fp)
+                    .filter_by_len_range(LenRange::exact(exact), out)?;
+                Ok(None)
+            }
+            ConstPrefixAsciiOutcome::AllNonEmpty => {
+                self.framed(fp).filter_nonempty_active(out)?;
+                Ok(None)
+            }
+            ConstPrefixAsciiOutcome::EndsWith { prefix_len, suffix } => {
+                let Some(min_len) = (prefix_len as usize)
+                    .checked_add(suffix.len())
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    return Ok(None);
+                };
+                let lens = fp.row_lens()?;
+                if lens.constant_value().is_some_and(|c| c < min_len) {
+                    return Ok(None);
+                }
+                self.ends_with(&suffix, out)?;
+                if lens.constant_value().is_none()
+                    && affixes_can_overlap(&cp[..prefix_len as usize], &suffix, IGNORE_ASCII_CASE)
+                {
+                    filter_out_min_len(self.framed(fp), lens, min_len, out);
+                }
+                Ok(None)
+            }
+            ConstPrefixAsciiOutcome::Continue { cp_skip } => Ok(Some(cp_skip)),
+        }
+    }
+
     fn like_complex<const IGNORE_ASCII_CASE: bool>(
         self,
         pattern: &[u8],
@@ -260,7 +439,9 @@ impl PageScan<'_> {
                 return self.contains(seg2, out);
             }
         }
-        let cp_skip = matcher.strip_const_prefix_tokens(cp);
+        let Some(cp_skip) = self.resolve_const_prefix_ascii(fp, &mut matcher, out)? else {
+            return Ok(());
+        };
         with_query_scratch(
             |s| &s.like_cand,
             |cand| {
@@ -312,21 +493,38 @@ fn like_prefilter_worthwhile(
                 && lit.len() <= cp.len()
                 && bytes_eq(&cp[..lit.len()], lit, ignore_ascii_case))
         }
-        LikePreFilter::EndsWith(_) => !matches!(fp.layout.residuals, ResidualLayout::RowLz { .. }),
+        LikePreFilter::EndsWith(_) => true,
         LikePreFilter::Contains(lit) => {
             if !cp.is_empty() && !allows_empty && bytes_contains(cp, lit, ignore_ascii_case) {
                 return false;
             }
             match fp.layout.residuals {
                 ResidualLayout::Symbol { .. } => true,
-                ResidualLayout::Radix { .. } => {
-                    fp.layout.delta16_prefix_lens().is_none()
-                        && can_use_direct_radix_contains(fp, cp, lit, ignore_ascii_case)
+                ResidualLayout::Radix { mode, meta, .. } => {
+                    if fp.layout.delta16_prefix_lens().is_some()
+                        || !can_use_direct_radix_contains(fp, cp, lit, ignore_ascii_case)
                             .unwrap_or(false)
+                    {
+                        return false;
+                    }
+                    // `NibbleNeedleSimd` only accelerates `needle.len() >= 3`; for 1–2 byte
+                    // needles covered by the alphabet, scalar `nibble16_contains_short` is ~10x
+                    // slower than decoding + `SimdLikeMatcher`. Still run when uncovered (O(1)
+                    // page reject).
+                    if lit.len() < 3
+                        && !ignore_ascii_case
+                        && let Ok(ParsedRadixMeta::Nibble16 { alphabet }) =
+                            ParsedRadixMeta::parse(mode, fp.slice(meta))
+                        && alphabet.covers(lit)
+                    {
+                        return false;
+                    }
+                    true
                 }
-                ResidualLayout::Empty
-                | ResidualLayout::Raw { .. }
-                | ResidualLayout::RowLz { .. } => false,
+                ResidualLayout::Raw { .. } => {
+                    fp.layout.delta16_prefix_lens().is_none() && cp.is_empty()
+                }
+                ResidualLayout::Empty | ResidualLayout::RowLz { .. } => false,
             }
         }
     }
@@ -382,7 +580,7 @@ impl FramedScan<'_> {
                     tail.len() >= lit.len() + k && scanner.contains(&tail[..tail.len() - k])
                 })
             } else {
-                let simd_matcher = matcher.scanner(simd);
+                let simd_matcher = matcher.scanner(simd, is_ascii);
                 let cp = self.fp.const_prefix();
                 let cp_tail = &cp[cp_skip.min(cp.len())..];
                 if let Some(first_lit) = matcher.leading_anyseq_literal()

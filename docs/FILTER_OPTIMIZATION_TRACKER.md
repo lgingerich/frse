@@ -28,7 +28,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 4 | **Range Comparisons (`lt`, `le`, `gt`, `ge`, `between`)** | `page/filter/range.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `range_lt/*`, `range_between/*` | `done` | `118.6 µs / 160.9 µs / 66.9 µs / 25.6 µs` | `9.79 µs / 26.4 µs / 10.7 µs / 17.4 µs` | **`-91.7%` / `-83.6%` / `-84.0%` / `-32.0%`** |
 | 5 | **Prefix & Suffix (`starts_with`, `ends_with`)** | `page/filter/prefix_suffix.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/symbol/query.rs` | `starts_with/*`, `ends_with/*` | `done` | `115.1 µs / 47.8 µs / 110.1 µs / 22.7 µs` | `9.54 µs / 8.99 µs / 14.29 µs / 12.66 µs` | **`-91.7%` / `-81.2%` / `-87.0%` / `-44.1%`** |
 | 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs`, `page/filter/radix.rs`, `codecs/radix/query.rs`, `util/bytes.rs` | `contains_short/*`, `contains_long/*` | `done` | `373.6 µs / 137.6 µs / 115.1 µs / 228.8 µs / 36.5 µs` | `9.86 µs / 17.4 µs / 11.7 µs / 82.5 µs / 20.1 µs` | **`-97.4%` / `-87.3%` / `-89.8%` / `-63.9%` / `-44.8%`** |
-| 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `pending` | — | — | — |
+| 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `done` | `350.7 µs / 1.23 ms / 256.8 µs / 17.7 µs` | `7.20 µs / 346.6 µs / 71.7 µs / 12.8 µs` | **`-97.9%` / `-71.8%` / `-72.1%` / `-27.9%`** |
 | 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs` | `*/delta16_symbol` | `pending` | — | — | — |
 | 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs` | `*/radix_*` | `pending` | — | — | — |
 | 10 | **`Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)** | `codecs/symbol/query.rs` | `*/direct_symbol` | `pending` | — | — | — |
@@ -271,11 +271,41 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 
 ### 7. SQL `LIKE` / `ILIKE` & Pattern Engine
 - **Files:** `crates/frse/src/page/filter/like.rs`, `crates/frse/src/page/pattern.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Status:** Done
+- **Baseline (`item7-simple-ab.a`, `item7-complex-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to sandboxed `ps` / macOS daemons):**
+  - `like_simple/row_lz`: `2.99 GB/s (350.66 us)` | `like_complex`: `6.20 GB/s (169.14 us)`
+  - `like_simple/direct_symbol`: `59.24 GB/s (17.70 us)` | `like_complex`: `4.68 GB/s (224.28 us)`
+  - `like_simple/delta16_symbol`: `17.27 GB/s (60.72 us)` | `like_complex`: `2.18 GB/s (481.34 us)`
+  - `like_simple/radix_nibble16`: `50.00 GB/s (20.97 us)` | `like_complex`: `0.85 GB/s (1.23 ms)`
+  - `like_simple/radix_skeleton`: `56.08 GB/s (18.70 us)` | `like_complex`: `7.79 GB/s (134.62 us)`
+  - `like_simple/radix_radix64`: `41.74 GB/s (25.12 us)` | `like_complex`: `9.22 GB/s (113.72 us)`
+  - `like_simple/radix_multi_prefix`: `79.58 GB/s (13.18 us)` | `like_complex`: `21.62 GB/s (48.51 us)`
+  - `like_simple/raw`: `99.46 GB/s (10.54 us)` | `like_complex`: `4.08 GB/s (256.78 us)`
+  - `like_simple/whole_dict`: `123.15 GB/s (8.51 us)` | `like_complex`: `104.61 GB/s (10.02 us)`
+- **Profile / Hotspots:**
+  - `like_simple/row_lz` (`{"document_id":"doc-%CONFIRMED"}`): `83.7%` `like_tokens_match::<false>` + `11.3%` `filter_symbol` because unescaped `_` in `document_id` routed to `like_complex`, `like_prefilter_worthwhile` disabled `EndsWith` on `RowLz`, and `strip_const_prefix_tokens` did not simplify anchored `_` prefixes against `const_prefix`.
+  - `like_complex/radix_nibble16` (`%de_d%ef%`): `91.1%` `nibble16_compressed_contains_covered` running scalar nibble search on 2-byte needles (`needle.len() < 3` skips `NibbleNeedleSimd`).
+  - `like_complex/raw` (`%a_b%c%`, non-ASCII random binary): `66.3%` `SimdLikeMatcher::matches` + `25.8%` `like_tokens_match::<false>` because `like_prefilter_worthwhile` disabled `Contains` on `Raw` (bypassing 52 GB/s `filter_contains_direct_raw`).
+  - `like_complex/radix_skeleton` (`32.3%` `like_tokens_match`), `like_complex/direct_symbol` (`16.5%` `like_tokens_match`), `like_complex/radix_multi_prefix` (`14.4%` `like_tokens_match`): `_`-containing patterns on all-ASCII pages fell back to UTF-8 two-pointer `like_tokens_match`.
+  - `like_complex/row_lz`: `7.0%` `SymbolTable::build_nfa_filter_inner` from `contains_prefilter_is_high_selectivity` invoking full `pscan.contains` (rebuilding `NfaFilter` 2× per `Contains` prefilter just to probe 128 rows).
+- **Assembly Findings:**
+  - `like_tokens_match::<false>` saved 6 callee-saved register pairs (`sub sp, sp, #128`) and called `bl core::str::converts::from_utf8` inside the hot loop; isolating `next_multibyte_char_len` as `#[cold] #[inline(never)]` shrank `like_tokens_match::<false>` from `213 instr, 55 branches` to `162 instr, 39 branches` (`sub sp, sp, #96`).
+  - Initial `find_masked_simd` left a 13-iteration scalar tail on 32-byte rows (`radix_nibble16` 632 µs); adding an overlapping final 16-byte SIMD check + `as_chunks::<16>()` + `#[cold] #[inline(never)] verify_masked_block16` cut `like_complex/radix_nibble16` in half again (`632 µs → 346.6 µs`).
+- **Changes & Verified Delta (`item7-simple-ab`, `item7-complex-ab`, 6 rounds paired A/B):**
+  - Added `AsciiSegSpec` / `AsciiSegments` + `SimdAsciiSeg` (`find_masked_simd` with 16-byte dual-anchor `fearless_simd`, overlapping tail, and cold verifier) plus `ConstPrefixAsciiOutcome` (`simplify_with_const_prefix_ascii`) in `page/pattern.rs` so `_`-containing patterns on all-ASCII pages run greedy fixed-length SIMD matching and collapse `const_prefix`-matched `prefix_with_underscore%suffix` directly to zero-decode `ends_with`.
+  - Added inline `bytes_eq_inline` for short segment affixes and `#[cold] #[inline(never)] next_multibyte_char_len` in `page/pattern.rs`.
+  - Optimized `like_starts_and_ends` in `page/filter/like.rs`: skip redundant `starts_with` when `const_prefix` already covers `pre`, run the longer/more selective affix first on non-prefix-indexed layouts, skip the 3rd `ROW_LENS` pass whenever `!affixes_can_overlap(pre, suf)`, and use `unpack_group_for_range` when overlap is possible.
+  - Updated `like_prefilter_worthwhile` and `contains_prefilter_is_high_selectivity` in `page/filter/like.rs`: re-enabled `EndsWith` on `RowLz`, enabled `Contains` on `Direct + Raw` (`cp.is_empty()`), skipped slow scalar `Nibble16` `Contains` for covered `lit.len() < 3` needles, and replaced double `NfaFilter` builds during 128-row selectivity probes with a `<= 64 KiB` bounded decoded `PreparedSubstring` probe.
+  - **Paired A/B deltas vs `item7-before` (`like_simple` / `like_complex`):**
+    - `row_lz`: `350.66 → 7.20 us` (**`-97.9%`**, 48.7×, `145.75 GB/s`) / `169.14 → 158.96 us` (**`-6.0%`**, `6.60 GB/s`)
+    - `raw`: `10.54 → 10.55 us` (`+0.1% ~`) / `256.78 → 71.71 us` (**`-72.1%`**, 3.58×, `14.62 GB/s`)
+    - `radix_nibble16`: `20.97 → 20.98 us` (`+0.0% ~`) / `1.23 ms → 346.58 us` (**`-71.8%`**, 3.55×, `3.03 GB/s`)
+    - `direct_symbol`: `17.70 → 12.77 us` (**`-27.9%`**, `82.12 GB/s`) / `224.28 → 200.10 us` (**`-10.8%`**, `5.24 GB/s`)
+    - `radix_skeleton`: `18.70 → 18.76 us` (`+0.3% ~`) / `134.62 → 111.02 us` (**`-17.5%`**, `9.44 GB/s`)
+    - `delta16_symbol`: `60.72 → 60.67 us` (`-0.1% ~`) / `481.34 → 411.40 us` (**`-14.5%`**, `2.55 GB/s`)
+    - `radix_multi_prefix`: `13.18 → 12.96 us` (**`-1.7%`**, `80.93 GB/s`) / `48.51 → 44.36 us` (**`-8.6%`**, `23.64 GB/s`)
+    - `radix_radix64`: `25.12 → 25.15 us` (`+0.1% ~`) / `113.72 → 109.74 us` (**`-3.5%`**, `9.56 GB/s`)
+    - `whole_dict`: `8.51 → 8.48 us` (`-0.4% ~`) / `10.02 → 10.21 us` (`+1.9%`, 190 ns compile overhead on tiny dict)
 
 ---
 
