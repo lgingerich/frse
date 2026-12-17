@@ -2178,6 +2178,44 @@ fn short_slice_eq(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+/// Inline single-phrase comparison + LCP step for [`SymbolTable::early_exit_compare_lcp`],
+/// avoiding out-of-line closure and `lcp_len` calls on `1..=16`-byte phrases.
+#[inline(always)]
+fn cmp_phrase_lcp(
+    phrase: &[u8],
+    bound: &[u8],
+    bound_position: &mut usize,
+) -> ControlFlow<(Ordering, usize)> {
+    let remaining = bound.len() - *bound_position;
+    let check = phrase.len().min(remaining);
+    let p_slice = &phrase[..check];
+    let b_slice = &bound[*bound_position..*bound_position + check];
+    if !short_slice_eq(p_slice, b_slice) {
+        let mut lcp = 0usize;
+        if check >= 8 {
+            let x = u64::from_le_bytes(*p_slice.first_chunk::<8>().expect("check >= 8"))
+                ^ u64::from_le_bytes(*b_slice.first_chunk::<8>().expect("check >= 8"));
+            if x != 0 {
+                lcp = (x.trailing_zeros() >> 3) as usize;
+                return ControlFlow::Break((
+                    p_slice[lcp].cmp(&b_slice[lcp]),
+                    *bound_position + lcp,
+                ));
+            }
+            lcp = 8;
+        }
+        while lcp < check && p_slice[lcp] == b_slice[lcp] {
+            lcp += 1;
+        }
+        return ControlFlow::Break((p_slice[lcp].cmp(&b_slice[lcp]), *bound_position + lcp));
+    }
+    *bound_position += check;
+    if phrase.len() > remaining {
+        return ControlFlow::Break((Ordering::Greater, *bound_position));
+    }
+    ControlFlow::Continue(())
+}
+
 #[inline(always)]
 fn short_slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
     if IGNORE_ASCII_CASE {
@@ -2317,19 +2355,7 @@ impl SymbolTable {
     ) -> (Ordering, usize) {
         let mut bound_position = 0usize;
         match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
-            let remaining = bound.len() - bound_position;
-            let check = phrase.len().min(remaining);
-            let p_slice = &phrase[..check];
-            let b_slice = &bound[bound_position..bound_position + check];
-            if !short_slice_eq(p_slice, b_slice) {
-                let lcp = lcp_len(p_slice, b_slice);
-                return ControlFlow::Break((p_slice[lcp].cmp(&b_slice[lcp]), bound_position + lcp));
-            }
-            bound_position += check;
-            if phrase.len() > remaining {
-                return ControlFlow::Break((Ordering::Greater, bound_position));
-            }
-            ControlFlow::Continue(())
+            cmp_phrase_lcp(phrase, bound, &mut bound_position)
         }) {
             ControlFlow::Break(res) => res,
             ControlFlow::Continue(()) => (bound_position.cmp(&bound.len()), bound_position),

@@ -975,9 +975,10 @@ pub(super) fn parse_group<'a>(
 }
 
 /// Unpack `count` (`1..=64`) LSB-first `bit_width`-bit deltas (`bit_width > 0`) into
-/// `deltas[..count]`, checking zero trailing padding bits and returning
-/// `(non_zero_count, delta_max)`.
-fn unpack_deltas_checked(
+/// `deltas[..count]`. When `VALIDATE` is `true`, verifies zero trailing padding bits and returns
+/// `(non_zero_count, delta_max)`; when `VALIDATE` is `false` (already-validated views), skips the
+/// extra 64-element scan and returns `(0, 0)`.
+fn unpack_deltas_checked<const VALIDATE: bool>(
     packed: &[u8],
     count: usize,
     bit_width: u8,
@@ -989,12 +990,14 @@ fn unpack_deltas_checked(
         total_bits.div_ceil(8),
         "parse_group borrows exactly ceil(count * bit_width / 8) packed bytes"
     );
-    let tail_bits: u32 = narrow(total_bits & BYTE_BIT_MASK);
-    // `tail_bits != 0` means `total_bits > 0`, so the short-circuit guards the last-byte index.
-    if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "packed integer group has non-zero padding bits",
-        });
+    if VALIDATE {
+        let tail_bits: u32 = narrow(total_bits & BYTE_BIT_MASK);
+        // `tail_bits != 0` means `total_bits > 0`, so the short-circuit guards the last-byte index.
+        if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
+            return Err(FrseError::CorruptBlock {
+                detail: "packed integer group has non-zero padding bits",
+            });
+        }
     }
     let out = &mut deltas[..count];
     match bit_width {
@@ -1021,6 +1024,9 @@ fn unpack_deltas_checked(
             }
         }
         _ => unpack_deltas_bit_packed(packed, bit_width, out),
+    }
+    if !VALIDATE {
+        return Ok((0, 0));
     }
     let mut non_zero_count = 0usize;
     let mut delta_max = 0u32;
@@ -1173,7 +1179,7 @@ fn check_group_delta_max(
     Ok(())
 }
 
-fn unpack_sparse_group_checked(
+fn unpack_sparse_group_checked<const VALIDATE: bool>(
     group: ParsedGroup<'_>,
     indices: &[u8],
     group_len: usize,
@@ -1187,43 +1193,53 @@ fn unpack_sparse_group_checked(
     } = group;
     let exception_count = indices.len();
     let mut exception_deltas = [0u32; PACKED_GROUP_SIZE];
-    let (non_zero_count, delta_max) =
-        unpack_deltas_checked(packed, exception_count, bit_width, &mut exception_deltas)?;
-    // Canonical exceptions differ from the base value, and their widest delta uses the top bit.
-    if non_zero_count != exception_count {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-canonical sparse packed integer group: zero exception delta",
-        });
-    }
-    check_group_delta_max(
-        value_min,
+    let (non_zero_count, delta_max) = unpack_deltas_checked::<VALIDATE>(
+        packed,
+        exception_count,
         bit_width,
-        delta_max,
-        "non-canonical sparse packed integer group: width not minimal",
+        &mut exception_deltas,
     )?;
+    if VALIDATE {
+        // Canonical exceptions differ from the base value, and their widest delta uses the top bit.
+        if non_zero_count != exception_count {
+            return Err(FrseError::CorruptBlock {
+                detail: "non-canonical sparse packed integer group: zero exception delta",
+            });
+        }
+        check_group_delta_max(
+            value_min,
+            bit_width,
+            delta_max,
+            "non-canonical sparse packed integer group: width not minimal",
+        )?;
+    }
     out[..group_len].fill(value_min);
     let mut previous_index: Option<usize> = None;
     for (position, &raw_index) in indices.iter().enumerate() {
         let lane = usize::from(raw_index);
-        if lane >= group_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "sparse packed integer index out of bounds",
-            });
+        if VALIDATE {
+            if lane >= group_len {
+                return Err(FrseError::CorruptBlock {
+                    detail: "sparse packed integer index out of bounds",
+                });
+            }
+            if previous_index.is_some_and(|previous| lane <= previous) {
+                return Err(FrseError::CorruptBlock {
+                    detail: "sparse packed integer indices not strictly ascending",
+                });
+            }
+            previous_index = Some(lane);
         }
-        if previous_index.is_some_and(|previous| lane <= previous) {
-            return Err(FrseError::CorruptBlock {
-                detail: "sparse packed integer indices not strictly ascending",
-            });
-        }
-        previous_index = Some(lane);
         out[lane] = value_min + exception_deltas[position];
     }
     Ok(())
 }
 
-/// Unpack and canonically validate one FOR mini-block group (`1 <= group_len <= 64`) into
-/// `out[..group_len]`.
-pub(super) fn unpack_group_checked(
+/// Unpack one FOR mini-block group (`1 <= group_len <= 64`) into `out[..group_len]`, enforcing
+/// full canonical validation when `VALIDATE` is `true` and skipping redundant validation scans on
+/// already-validated views when `VALIDATE` is `false`.
+#[inline]
+pub(super) fn unpack_group_checked<const VALIDATE: bool>(
     group: ParsedGroup<'_>,
     group_len: usize,
     out: &mut [u32; PACKED_GROUP_SIZE],
@@ -1233,7 +1249,7 @@ pub(super) fn unpack_group_checked(
         return Ok(());
     }
     if let Some(indices) = group.sparse_indices {
-        return unpack_sparse_group_checked(group, indices, group_len, out);
+        return unpack_sparse_group_checked::<VALIDATE>(group, indices, group_len, out);
     }
     let ParsedGroup {
         value_min,
@@ -1242,24 +1258,27 @@ pub(super) fn unpack_group_checked(
         ..
     } = group;
 
-    let (non_zero_count, delta_max) = unpack_deltas_checked(packed, group_len, bit_width, out)?;
-    // A canonical group's base is its minimum (some delta is zero), and its widest delta uses the
-    // top bit.
-    if non_zero_count == group_len {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-canonical packed integer group: base is not the minimum",
-        });
-    }
-    check_group_delta_max(
-        value_min,
-        bit_width,
-        delta_max,
-        "non-canonical packed integer group: width not minimal",
-    )?;
-    if sparse_is_canonical(group_len, non_zero_count, u32::from(bit_width)) {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-canonical dense packed integer group should use sparse encoding",
-        });
+    let (non_zero_count, delta_max) =
+        unpack_deltas_checked::<VALIDATE>(packed, group_len, bit_width, out)?;
+    if VALIDATE {
+        // A canonical group's base is its minimum (some delta is zero), and its widest delta uses
+        // the top bit.
+        if non_zero_count == group_len {
+            return Err(FrseError::CorruptBlock {
+                detail: "non-canonical packed integer group: base is not the minimum",
+            });
+        }
+        check_group_delta_max(
+            value_min,
+            bit_width,
+            delta_max,
+            "non-canonical packed integer group: width not minimal",
+        )?;
+        if sparse_is_canonical(group_len, non_zero_count, u32::from(bit_width)) {
+            return Err(FrseError::CorruptBlock {
+                detail: "non-canonical dense packed integer group should use sparse encoding",
+            });
+        }
     }
     if value_min != 0 {
         for slot in &mut out[..group_len] {
@@ -1267,6 +1286,45 @@ pub(super) fn unpack_group_checked(
         }
     }
     Ok(())
+}
+
+/// Read a single `bit_width`-bit (`1..=32`) LSB-first delta at `index` from `packed` in `O(1)`.
+#[inline]
+fn read_packed_delta(packed: &[u8], bit_width: u8, index: usize) -> u32 {
+    let bit_pos = index * usize::from(bit_width);
+    let byte_off = bit_pos >> 3;
+    let shift = bit_pos & BYTE_BIT_MASK;
+    let word = if let Some(chunk) = packed.get(byte_off..).and_then(|s| s.first_chunk::<8>()) {
+        u64::from_le_bytes(*chunk)
+    } else {
+        let mut buf = [0u8; 8];
+        let tail = &packed[byte_off..];
+        buf[..tail.len()].copy_from_slice(tail);
+        u64::from_le_bytes(buf)
+    };
+    let mask = if bit_width == 32 {
+        u64::from(u32::MAX)
+    } else {
+        (1u64 << u32::from(bit_width)) - 1
+    };
+    low_u32((word >> shift) & mask)
+}
+
+/// Read a single lane (`0..group_len`) from a parsed FOR mini-block group in `O(1)` without
+/// unpacking all 64 lanes.
+#[inline]
+pub(super) fn read_group_lane(group: ParsedGroup<'_>, lane: usize) -> u32 {
+    if group.bit_width == 0 {
+        return group.value_min;
+    }
+    if let Some(indices) = group.sparse_indices {
+        let lane_u8 = narrow::<u8, _>(lane);
+        return match indices.binary_search(&lane_u8) {
+            Ok(pos) => group.value_min + read_packed_delta(group.packed, group.bit_width, pos),
+            Err(_) => group.value_min,
+        };
+    }
+    group.value_min + read_packed_delta(group.packed, group.bit_width, lane)
 }
 
 /// Read the raw payload slice covering all groups of a `PackedU32` array in `O(1)`,
@@ -1317,7 +1375,7 @@ fn try_for_each_packed_group(
                 remaining -= len;
             }
         } else {
-            unpack_group_checked(group, group_len, &mut group_buffer)?;
+            unpack_group_checked::<true>(group, group_len, &mut group_buffer)?;
             on_group(&group_buffer[..group_len])?;
             remaining -= group_len;
         }
@@ -1381,7 +1439,7 @@ pub(crate) fn read_packed_u32_lens(
             }
             remaining -= run_elems;
         } else {
-            unpack_group_checked(group, group_len, &mut group_buffer)?;
+            unpack_group_checked::<true>(group, group_len, &mut group_buffer)?;
             let group_sum: u64 = group_buffer[..group_len]
                 .iter()
                 .map(|&len| u64::from(len))
@@ -1590,7 +1648,7 @@ mod tests {
             .expect("header and slices parse cleanly");
         let mut out = [0u32; PACKED_GROUP_SIZE];
         assert!(matches!(
-            unpack_group_checked(parsed, 2, &mut out),
+            unpack_group_checked::<true>(parsed, 2, &mut out),
             Err(FrseError::CorruptBlock {
                 detail: "packed integer value overflow"
             })

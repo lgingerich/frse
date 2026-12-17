@@ -3,12 +3,13 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::ops::{ControlFlow, Range};
+use std::ops::{Bound, ControlFlow, Range};
 
 use super::layout::{
     AnchorMode, DELTA16_GROUP_SIZE, FramedAuxLayout, FramedLayout, ResidualLayout, ResidualMode,
     SectionSpan, ValidatedLayout,
 };
+use super::prune::{is_empty_range, strip_prefix_from_bounds};
 use crate::codecs::mini_block::{MiniBlockIdsView, group_row_count};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PackedAlphabet, RadixExceptions, SkeletonTemplate,
@@ -1543,6 +1544,31 @@ fn with_page_radix_exceptions<R>(
     Ok(result)
 }
 
+/// Cold cache-miss path for [`with_page_symbol_table`]: reloads `section` into a recycled or
+/// newly allocated slot at index 0.
+#[cold]
+#[inline(never)]
+fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u8], tag: u64) {
+    let mut entry = if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
+        SymbolTableCacheEntry {
+            tag: 0,
+            wire: Vec::new(),
+            table: SymbolTable::empty(),
+        }
+    } else {
+        cache.pop().expect("cache non-empty")
+    };
+    let mut reader = WireReader::new(section);
+    entry
+        .table
+        .reload_from_wire(&mut reader)
+        .expect("trusted or validated SymbolTable wire section");
+    entry.tag = tag;
+    entry.wire.clear();
+    entry.wire.extend_from_slice(section);
+    cache.insert(0, entry);
+}
+
 /// Unpack `[1] SYMBOL_TABLE` into a reusable 16-slot per-thread LRU `SymbolTable` cache keyed by
 /// wire bytes (zero heap allocation and zero reload on repeat queries across up to 16 concurrent
 /// columns per worker thread) and run `f(&symbol_table)`.
@@ -1550,32 +1576,19 @@ fn with_page_radix_exceptions<R>(
 fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTable) -> R) -> R {
     let tag = symbol_section_tag(section);
     let mut cache = PAGE_SYMBOL_TABLE.take();
-    if let Some(pos) = cache
-        .iter()
-        .position(|e| e.tag == tag && e.wire.len() == section.len() && e.wire.as_slice() == section)
-    {
-        if pos != 0 {
-            cache[..=pos].rotate_right(1);
-        }
-    } else {
-        let mut entry = if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
-            SymbolTableCacheEntry {
-                tag: 0,
-                wire: Vec::new(),
-                table: SymbolTable::empty(),
-            }
+    let hit_first = cache
+        .first()
+        .is_some_and(|e| e.tag == tag && e.wire.as_slice() == section);
+    if !hit_first {
+        if let Some(pos) = cache
+            .iter()
+            .skip(1)
+            .position(|e| e.tag == tag && e.wire.as_slice() == section)
+        {
+            cache[..=pos + 1].rotate_right(1);
         } else {
-            cache.pop().expect("cache non-empty")
-        };
-        let mut reader = WireReader::new(section);
-        entry
-            .table
-            .reload_from_wire(&mut reader)
-            .expect("trusted or validated SymbolTable wire section");
-        entry.tag = tag;
-        entry.wire.clear();
-        entry.wire.extend_from_slice(section);
-        cache.insert(0, entry);
+            reload_page_symbol_table(&mut cache, section, tag);
+        }
     }
 
     let result = f(&cache[0].table);
@@ -1929,6 +1942,47 @@ pub(super) fn slice_cmp_lcp(left: &[u8], right: &[u8]) -> (Ordering, usize) {
 // `O(log D)` sorted-unique binary search over embedded `Framed` `DICT_PAGE` pages
 // ================================================================================================
 
+/// Query dispatched through a single `FramedPage` dictionary lookup without duplicating layout
+/// dispatch across point, range, and prefix queries.
+#[derive(Clone, Copy)]
+enum SortedQuery<'a> {
+    Point(&'a [u8]),
+    Range(Bound<&'a [u8]>, Bound<&'a [u8]>),
+    Prefix(&'a [u8]),
+}
+
+#[inline(always)]
+fn empty_slice_in_bounds(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    let lower_ok = match lower {
+        Bound::Unbounded => true,
+        Bound::Included(lo) => lo.is_empty(),
+        Bound::Excluded(_) => false,
+    };
+    let upper_ok = match upper {
+        Bound::Unbounded | Bound::Included(_) => true,
+        Bound::Excluded(hi) => !hi.is_empty(),
+    };
+    lower_ok && upper_ok
+}
+
+#[inline(always)]
+fn ord_satisfies_upper(ord: Ordering, upper: Bound<&[u8]>) -> bool {
+    match upper {
+        Bound::Unbounded => true,
+        Bound::Included(_) => ord != Ordering::Greater,
+        Bound::Excluded(_) => ord == Ordering::Less,
+    }
+}
+
+#[inline(always)]
+fn ord_satisfies_lower(ord: Ordering, lower: Bound<&[u8]>) -> bool {
+    match lower {
+        Bound::Unbounded => true,
+        Bound::Included(_) => ord != Ordering::Less,
+        Bound::Excluded(_) => ord == Ordering::Greater,
+    }
+}
+
 impl FrsePage<'_> {
     /// Binary search a `SORTED_UNIQUE` `Framed` dictionary page for `target`, returning `Ok(id)` on
     /// exact hit or `Err(insert_pos)` (the first index with `entry[id] > target`).
@@ -1977,9 +2031,130 @@ impl FrsePage<'_> {
             if first_body >= count {
                 return Ok(Err(count));
             }
-            return dict.sorted_binary_search_delta16(lens, plens, first_body, search_target);
+            return dict.sorted_query_delta16(
+                lens,
+                plens,
+                first_body,
+                SortedQuery::Point(search_target),
+            );
         }
-        dict.sorted_binary_search_direct(lens, start_id, search_target)
+        dict.sorted_query_direct(lens, start_id, SortedQuery::Point(search_target))
+    }
+
+    /// Return `true` iff at least one entry in this `SORTED_UNIQUE` `Framed` dictionary page falls
+    /// within `(lower, upper)`, using at most a single `O(log D)` search (or `O(1)` when either
+    /// bound is unbounded).
+    pub(super) fn sorted_range_overlaps(
+        self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<bool, FrseError> {
+        let PageKind::Framed(dict) = self.kind() else {
+            unreachable!("dict_page is always a Framed layout");
+        };
+        let count = dict.num_rows();
+        if count == 0 || is_empty_range(lower, upper) {
+            return Ok(false);
+        }
+        if matches!((lower, upper), (Bound::Unbounded, Bound::Unbounded)) {
+            return Ok(true);
+        }
+        let lens = dict.row_lens()?;
+        let cp = dict.const_prefix();
+        let (start_id, body_lo, body_hi) = if !cp.is_empty() {
+            let has_empty_0 = lens.value_at(0) == 0;
+            if has_empty_0 && empty_slice_in_bounds(lower, upper) {
+                return Ok(true);
+            }
+            let Some((blo, bhi)) = strip_prefix_from_bounds(cp, lower, upper) else {
+                return Ok(false);
+            };
+            if is_empty_range(blo, bhi) {
+                return Ok(false);
+            }
+            (u32::from(has_empty_0), blo, bhi)
+        } else {
+            (0u32, lower, upper)
+        };
+        if start_id >= count {
+            return Ok(false);
+        }
+        if matches!((body_lo, body_hi), (Bound::Unbounded, Bound::Unbounded)) {
+            return Ok(true);
+        }
+        if let Some(plens) = dict.delta16_prefix_lens()? {
+            let is_empty_body = lens.value_at(start_id as usize) == dict.cp_len();
+            if is_empty_body && empty_slice_in_bounds(body_lo, body_hi) {
+                return Ok(true);
+            }
+            let first_body = start_id + u32::from(is_empty_body);
+            if first_body >= count {
+                return Ok(false);
+            }
+            return Ok(dict
+                .sorted_query_delta16(
+                    lens,
+                    plens,
+                    first_body,
+                    SortedQuery::Range(body_lo, body_hi),
+                )?
+                .is_ok());
+        }
+        Ok(dict
+            .sorted_query_direct(lens, start_id, SortedQuery::Range(body_lo, body_hi))?
+            .is_ok())
+    }
+
+    /// Return `true` iff at least one entry in this `SORTED_UNIQUE` `Framed` dictionary page
+    /// starts with `prefix`, using a single `O(log D)` search with zero heap allocations.
+    pub(super) fn sorted_prefix_overlaps(self, prefix: &[u8]) -> Result<bool, FrseError> {
+        let PageKind::Framed(dict) = self.kind() else {
+            unreachable!("dict_page is always a Framed layout");
+        };
+        let count = dict.num_rows();
+        if count == 0 {
+            return Ok(false);
+        }
+        if prefix.is_empty() {
+            return Ok(true);
+        }
+        let lens = dict.row_lens()?;
+        let cp = dict.const_prefix();
+        let (start_id, body_prefix) = if !cp.is_empty() {
+            let has_empty_0 = lens.value_at(0) == 0;
+            let first_cp = u32::from(has_empty_0);
+            if first_cp >= count {
+                return Ok(false);
+            }
+            if prefix.len() <= cp.len() {
+                return Ok(cp.starts_with(prefix));
+            }
+            if !prefix.starts_with(cp) {
+                return Ok(false);
+            }
+            (first_cp, &prefix[cp.len()..])
+        } else {
+            (0u32, prefix)
+        };
+        if start_id >= count {
+            return Ok(false);
+        }
+        if body_prefix.is_empty() {
+            return Ok(true);
+        }
+        if let Some(plens) = dict.delta16_prefix_lens()? {
+            let is_empty_body = lens.value_at(start_id as usize) == dict.cp_len();
+            let first_body = start_id + u32::from(is_empty_body);
+            if first_body >= count {
+                return Ok(false);
+            }
+            return Ok(dict
+                .sorted_query_delta16(lens, plens, first_body, SortedQuery::Prefix(body_prefix))?
+                .is_ok());
+        }
+        Ok(dict
+            .sorted_query_direct(lens, start_id, SortedQuery::Prefix(body_prefix))?
+            .is_ok())
     }
 
     /// First index `i` in `0..=dict_count` with `entry[i] >= target` (strictly sorted unique).
@@ -2000,111 +2175,195 @@ impl FrsePage<'_> {
     }
 }
 
+#[inline(always)]
+fn cmp_slice_or_prefix(slice: &[u8], rhs: &[u8], is_prefix: bool) -> Ordering {
+    if is_prefix {
+        if slice.starts_with(rhs) {
+            Ordering::Equal
+        } else {
+            Ordering::Greater
+        }
+    } else {
+        slice.cmp(rhs)
+    }
+}
+
 impl FramedPage<'_> {
-    fn sorted_binary_search_direct(
+    fn sorted_query_direct(
         self,
         lens: IndexedPackedU32<'_>,
         start_id: u32,
-        target: &[u8],
+        query: SortedQuery<'_>,
     ) -> Result<Result<u32, u32>, FrseError> {
         let count = self.num_rows();
         match self.layout.residuals {
-            ResidualLayout::Empty => Ok(if target.is_empty() { Ok(0) } else { Err(count) }),
+            ResidualLayout::Empty => Ok(eval_empty_query(count, query)),
             ResidualLayout::Raw { payload } if self.cp_len() == 0 => {
-                let raw = self.slice(payload);
-                Ok(bsearch_direct(0, count, |mid| {
-                    let (off, len) = lens.offset_and_len_at(mid as usize);
-                    raw[off as usize..(off + len) as usize].cmp(target)
-                }))
+                if let Some(clen) = lens.constant_value() {
+                    let raw = self.slice(payload);
+                    let stride = clen as usize;
+                    Ok(eval_direct_query(
+                        start_id,
+                        count,
+                        query,
+                        |mid, rhs, is_prefix| {
+                            let off = (mid as usize) * stride;
+                            cmp_slice_or_prefix(&raw[off..off + stride], rhs, is_prefix)
+                        },
+                    ))
+                } else {
+                    self.sorted_query_direct_raw(lens, start_id, query, payload)
+                }
             }
             ResidualLayout::Raw { payload } => {
-                self.sorted_bsearch_direct_raw(lens, start_id, target, payload)
+                self.sorted_query_direct_raw(lens, start_id, query, payload)
             }
             ResidualLayout::Symbol {
                 symbol_table,
                 payload,
-            } => {
-                let sym_view = self.symbol_view(payload)?;
-                Ok(self.with_symbol_table(symbol_table, |table| {
-                    bsearch_direct(start_id, count, |mid| {
-                        let (tstart, tlen) = sym_view.tok_counts.offset_and_len_at(mid as usize);
-                        table.early_exit_compare(
-                            sym_view.stream,
-                            tstart as usize..(tstart + tlen) as usize,
-                            target,
-                        )
-                    })
-                }))
-            }
-            ResidualLayout::Radix { .. } => self.with_radix_ctx(|ctx| {
-                let mut cached_g = usize::MAX;
-                let mut rbuf = RadixGroupBuf::new();
-                bsearch_direct(start_id, count, |mid| {
-                    let row = mid as usize;
-                    let g = row >> 6;
-                    if g != cached_g {
-                        let _ = rbuf.unpack(ctx, g, lens, None);
-                        cached_g = g;
-                    }
-                    cmp_direct_radix_row(ctx, row, &rbuf, row & 63, target)
-                })
-            }),
+            } => self.sorted_query_direct_symbol(start_id, query, (symbol_table, payload)),
+            ResidualLayout::Radix { .. } => self.sorted_query_direct_radix(lens, start_id, query),
             ResidualLayout::RowLz { payload } => {
                 let lz_view = self.row_lz_view(payload)?;
                 let cp_len = self.cp_len();
                 let mut scratch = Vec::new();
-                Ok(bsearch_direct(start_id, count, |mid| {
-                    let row = mid as usize;
-                    let rlen = lens.offset_and_len_at(row).1;
-                    let res_len = RawPayloadView::row_res_len(rlen, cp_len, 0);
-                    scratch.resize(res_len, 0);
-                    lz_view.decode_row(row, &mut scratch);
-                    scratch.as_slice().cmp(target)
-                }))
+                Ok(eval_direct_query(
+                    start_id,
+                    count,
+                    query,
+                    |mid, rhs, is_prefix| {
+                        let row = mid as usize;
+                        let rlen = lens.value_at(row);
+                        let res_len = RawPayloadView::row_res_len(rlen, cp_len, 0);
+                        scratch.resize(res_len, 0);
+                        lz_view.decode_row(row, &mut scratch);
+                        cmp_slice_or_prefix(&scratch, rhs, is_prefix)
+                    },
+                ))
             }
         }
     }
 
-    fn sorted_bsearch_direct_raw(
+    fn sorted_query_direct_symbol(
+        self,
+        start_id: u32,
+        query: SortedQuery<'_>,
+        (symbol_table, payload): (SectionSpan, SectionSpan),
+    ) -> Result<Result<u32, u32>, FrseError> {
+        let sym_view = self.symbol_view(payload)?;
+        let mut cached_g = usize::MAX;
+        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+        Ok(self.with_symbol_table(symbol_table, |table| {
+            eval_direct_query(start_id, self.num_rows(), query, |mid, rhs, is_prefix| {
+                let row = mid as usize;
+                let g = row >> 6;
+                let lane = row & 63;
+                let range = if g == cached_g {
+                    tok_offs[lane]..tok_offs[lane + 1]
+                } else if lane == 0 {
+                    let start = sym_view.tok_counts.group_cum(g) as usize;
+                    let len = sym_view.tok_counts.value_at(row) as usize;
+                    start..start + len
+                } else {
+                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                    cached_g = g;
+                    tok_offs[lane]..tok_offs[lane + 1]
+                };
+                if is_prefix {
+                    if table.early_exit_starts_with::<false>(sym_view.stream, range, rhs) {
+                        Ordering::Equal
+                    } else {
+                        Ordering::Greater
+                    }
+                } else {
+                    table.early_exit_compare(sym_view.stream, range, rhs)
+                }
+            })
+        }))
+    }
+
+    fn sorted_query_direct_radix(
         self,
         lens: IndexedPackedU32<'_>,
         start_id: u32,
-        target: &[u8],
+        query: SortedQuery<'_>,
+    ) -> Result<Result<u32, u32>, FrseError> {
+        self.with_radix_ctx(|ctx| {
+            let mut cached_g = usize::MAX;
+            let mut rbuf = RadixGroupBuf::new();
+            eval_direct_query(start_id, self.num_rows(), query, |mid, rhs, is_prefix| {
+                let row = mid as usize;
+                let g = row >> 6;
+                if g != cached_g {
+                    let _ = rbuf.unpack(ctx, g, lens, None);
+                    cached_g = g;
+                }
+                let (ord, lcp) = cmp_direct_radix_row(ctx, row, &rbuf, row & 63, rhs);
+                if is_prefix {
+                    if lcp >= rhs.len() {
+                        Ordering::Equal
+                    } else {
+                        Ordering::Greater
+                    }
+                } else {
+                    ord
+                }
+            })
+        })
+    }
+
+    fn sorted_query_direct_raw(
+        self,
+        lens: IndexedPackedU32<'_>,
+        start_id: u32,
+        query: SortedQuery<'_>,
         payload: SectionSpan,
     ) -> Result<Result<u32, u32>, FrseError> {
         let raw_view = self.raw_view(payload)?;
         let mut cached_g = usize::MAX;
         let mut gbuf = GroupLens::new();
         let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        Ok(bsearch_direct(start_id, self.num_rows(), |mid| {
-            let row = mid as usize;
-            let g = row >> 6;
-            if g != cached_g {
-                let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut raw_offs);
-                cached_g = g;
-            }
-            let lane = row & 63;
-            raw_view.data[raw_offs[lane]..raw_offs[lane + 1]].cmp(target)
-        }))
+        Ok(eval_direct_query(
+            start_id,
+            self.num_rows(),
+            query,
+            |mid, rhs, is_prefix| {
+                let row = mid as usize;
+                let g = row >> 6;
+                if g != cached_g {
+                    let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut raw_offs);
+                    cached_g = g;
+                }
+                let lane = row & 63;
+                cmp_slice_or_prefix(
+                    &raw_view.data[raw_offs[lane]..raw_offs[lane + 1]],
+                    rhs,
+                    is_prefix,
+                )
+            },
+        ))
     }
 
-    fn sorted_binary_search_delta16(
+    fn sorted_query_delta16(
         self,
         lens: IndexedPackedU32<'_>,
         plens: IndexedPackedU32<'_>,
         first_body: u32,
-        target: &[u8],
+        query: SortedQuery<'_>,
     ) -> Result<Result<u32, u32>, FrseError> {
         let count = self.num_rows();
         let bounds = first_body..count;
         match self.layout.residuals {
-            ResidualLayout::Empty => Ok(Err(count)),
+            ResidualLayout::Empty => Ok(match query {
+                SortedQuery::Point(_) => Err(count),
+                SortedQuery::Range(_, _) | SortedQuery::Prefix(_) => Err(0),
+            }),
             ResidualLayout::Raw { payload } => {
                 let raw_view = self.raw_view(payload)?;
                 let mut cached_g = usize::MAX;
                 let mut gbuf = GroupLens::new();
                 let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-                Ok(bsearch_delta16(bounds, plens, target, |row, rhs| {
+                Ok(eval_delta16_query(bounds, plens, query, |row, rhs| {
                     let g = row >> 6;
                     if g != cached_g {
                         let _ = raw_view.unpack_group_offsets(
@@ -2123,11 +2382,11 @@ impl FramedPage<'_> {
             ResidualLayout::Symbol {
                 symbol_table,
                 payload,
-            } => self.sorted_bsearch_delta16_symbol(bounds, plens, target, (symbol_table, payload)),
+            } => self.sorted_query_delta16_symbol(bounds, plens, query, (symbol_table, payload)),
             ResidualLayout::Radix { .. } => self.with_radix_ctx(|ctx| {
                 let mut cached_g = usize::MAX;
                 let mut rbuf = RadixGroupBuf::new();
-                bsearch_delta16(bounds, plens, target, |row, rhs| {
+                eval_delta16_query(bounds, plens, query, |row, rhs| {
                     let g = row >> 6;
                     if g != cached_g {
                         let _ = rbuf.unpack(ctx, g, lens, Some(plens));
@@ -2141,9 +2400,9 @@ impl FramedPage<'_> {
                 let lz_view = self.row_lz_view(payload)?;
                 let cp_len = self.cp_len();
                 let mut scratch = Vec::new();
-                Ok(bsearch_delta16(bounds, plens, target, |row, rhs| {
-                    let rlen = lens.offset_and_len_at(row).1;
-                    let plen = plens.offset_and_len_at(row).1;
+                Ok(eval_delta16_query(bounds, plens, query, |row, rhs| {
+                    let rlen = lens.value_at(row);
+                    let plen = plens.value_at(row);
                     let res_len = RawPayloadView::row_res_len(rlen, cp_len, plen);
                     scratch.resize(res_len, 0);
                     lz_view.decode_row(row, &mut scratch);
@@ -2153,31 +2412,112 @@ impl FramedPage<'_> {
         }
     }
 
-    fn sorted_bsearch_delta16_symbol(
+    fn sorted_query_delta16_symbol(
         self,
         bounds: Range<u32>,
         plens: IndexedPackedU32<'_>,
-        target: &[u8],
+        query: SortedQuery<'_>,
         (symbol_table, payload): (SectionSpan, SectionSpan),
     ) -> Result<Result<u32, u32>, FrseError> {
         let sym_view = self.symbol_view(payload)?;
         let mut cached_g = usize::MAX;
         let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
         Ok(self.with_symbol_table(symbol_table, |table| {
-            bsearch_delta16(bounds, plens, target, |row, rhs| {
+            eval_delta16_query(bounds, plens, query, |row, rhs| {
                 let g = row >> 6;
-                if g != cached_g {
+                let lane = row & 63;
+                let range = if g == cached_g {
+                    tok_offs[lane]..tok_offs[lane + 1]
+                } else if lane == 0 {
+                    // Group-boundary leaders (`0, 64, 128, ...`) resolve in O(1) without unpacking
+                    // all 64 token counts of group `g`.
+                    let start = sym_view.tok_counts.group_cum(g) as usize;
+                    let len = sym_view.tok_counts.value_at(row) as usize;
+                    start..start + len
+                } else {
                     let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
                     cached_g = g;
-                }
-                let lane = row & 63;
-                table.early_exit_compare_lcp(
-                    sym_view.stream,
-                    tok_offs[lane]..tok_offs[lane + 1],
-                    rhs,
-                )
+                    tok_offs[lane]..tok_offs[lane + 1]
+                };
+                table.early_exit_compare_lcp(sym_view.stream, range, rhs)
             })
         }))
+    }
+}
+
+#[inline]
+fn eval_empty_query(count: u32, query: SortedQuery<'_>) -> Result<u32, u32> {
+    match query {
+        SortedQuery::Point(target) => {
+            if target.is_empty() {
+                Ok(0)
+            } else {
+                Err(count)
+            }
+        }
+        SortedQuery::Range(lo, hi) => {
+            if empty_slice_in_bounds(lo, hi) {
+                Ok(0)
+            } else {
+                Err(0)
+            }
+        }
+        SortedQuery::Prefix(prefix) => {
+            if prefix.is_empty() {
+                Ok(0)
+            } else {
+                Err(0)
+            }
+        }
+    }
+}
+
+#[inline]
+fn eval_direct_query(
+    start_id: u32,
+    count: u32,
+    query: SortedQuery<'_>,
+    mut cmp_row: impl FnMut(u32, &[u8], bool) -> Ordering,
+) -> Result<u32, u32> {
+    match query {
+        SortedQuery::Point(target) => {
+            bsearch_direct(start_id, count, |mid| cmp_row(mid, target, false))
+        }
+        SortedQuery::Prefix(prefix) => {
+            let hit = match bsearch_direct(start_id, count, |mid| cmp_row(mid, prefix, false)) {
+                Ok(_) => true,
+                Err(pos) => pos < count && cmp_row(pos, prefix, true) == Ordering::Equal,
+            };
+            if hit { Ok(0) } else { Err(0) }
+        }
+        SortedQuery::Range(lower, upper) => {
+            let hit = match (lower, upper) {
+                (Bound::Unbounded, Bound::Unbounded) => start_id < count,
+                (Bound::Unbounded, Bound::Included(hi) | Bound::Excluded(hi)) => {
+                    ord_satisfies_upper(cmp_row(start_id, hi, false), upper)
+                }
+                (Bound::Included(lo) | Bound::Excluded(lo), Bound::Unbounded) => {
+                    ord_satisfies_lower(cmp_row(count - 1, lo, false), lower)
+                }
+                (
+                    Bound::Included(lo) | Bound::Excluded(lo),
+                    Bound::Included(hi) | Bound::Excluded(hi),
+                ) => {
+                    let lo_inclusive = matches!(lower, Bound::Included(_));
+                    match bsearch_direct(start_id, count, |mid| cmp_row(mid, lo, false)) {
+                        Ok(_) if lo_inclusive => true,
+                        Ok(i) => {
+                            let next = i + 1;
+                            next < count && ord_satisfies_upper(cmp_row(next, hi, false), upper)
+                        }
+                        Err(pos) => {
+                            pos < count && ord_satisfies_upper(cmp_row(pos, hi, false), upper)
+                        }
+                    }
+                }
+            };
+            if hit { Ok(0) } else { Err(0) }
+        }
     }
 }
 
@@ -2200,6 +2540,88 @@ fn bsearch_direct(
     Err(lo)
 }
 
+#[inline]
+fn eval_delta16_query(
+    bounds: Range<u32>,
+    plens: IndexedPackedU32<'_>,
+    query: SortedQuery<'_>,
+    cmp_row_lcp: impl FnMut(usize, &[u8]) -> (Ordering, usize),
+) -> Result<u32, u32> {
+    match query {
+        SortedQuery::Point(target) => bsearch_delta16(bounds, plens, target, cmp_row_lcp),
+        SortedQuery::Prefix(prefix) => {
+            if bsearch_delta16_prefix(bounds, plens, prefix, cmp_row_lcp) {
+                Ok(0)
+            } else {
+                Err(0)
+            }
+        }
+        SortedQuery::Range(lower, upper) => {
+            if bsearch_delta16_range(bounds, plens, lower, upper, cmp_row_lcp) {
+                Ok(0)
+            } else {
+                Err(0)
+            }
+        }
+    }
+}
+
+/// Outcome of binary-searching the `ceil(count / 16)` `Delta16` group leaders for `target`.
+enum Delta16LeaderSearch {
+    Hit(usize),
+    BeforeFirst {
+        first_gt_lcp: usize,
+    },
+    Group {
+        cand_group: usize,
+        leader_matched: usize,
+        first_gt_lcp: usize,
+    },
+}
+
+#[inline]
+fn bsearch_delta16_leaders(
+    first_body: usize,
+    count: usize,
+    target: &[u8],
+    cmp_row_lcp: &mut impl FnMut(usize, &[u8]) -> (Ordering, usize),
+) -> Delta16LeaderSearch {
+    let num_groups = count.div_ceil(DELTA16_GROUP_SIZE);
+    let mut lo = 0usize;
+    let mut hi = num_groups;
+    let mut leader_matched = 0usize;
+    let mut first_gt_lcp = 0usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let leader = if mid == 0 {
+            first_body
+        } else {
+            mid * DELTA16_GROUP_SIZE
+        };
+        let (ord, lcp) = cmp_row_lcp(leader, target);
+        match ord {
+            Ordering::Equal => return Delta16LeaderSearch::Hit(leader),
+            Ordering::Less => {
+                lo = mid + 1;
+                leader_matched = lcp;
+            }
+            Ordering::Greater => {
+                hi = mid;
+                first_gt_lcp = lcp;
+            }
+        }
+    }
+    if lo == 0 {
+        Delta16LeaderSearch::BeforeFirst { first_gt_lcp }
+    } else {
+        Delta16LeaderSearch::Group {
+            cand_group: lo - 1,
+            leader_matched,
+            first_gt_lcp,
+        }
+    }
+}
+
 /// Binary-search a `SORTED_UNIQUE` `Delta16` page by first binary-searching the `ceil(count / 16)`
 /// leaders (`bounds.start` for group 0, `g * 16` for `g >= 1`, each with `plen == 0`) and then
 /// LCP-skipping through the winning 16-row group.
@@ -2210,39 +2632,24 @@ fn bsearch_delta16(
     target: &[u8],
     mut cmp_row_lcp: impl FnMut(usize, &[u8]) -> (Ordering, usize),
 ) -> Result<u32, u32> {
-    let first_body = bounds.start;
-    let count = bounds.end;
-    let num_groups = (count as usize).div_ceil(DELTA16_GROUP_SIZE);
-    let mut lo = 0usize;
-    let mut hi = num_groups;
-    let mut leader_matched = 0usize;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let leader = if mid == 0 {
-            first_body as usize
-        } else {
-            mid * DELTA16_GROUP_SIZE
+    let first_body = bounds.start as usize;
+    let count = bounds.end as usize;
+    let (cand_group, leader_matched) =
+        match bsearch_delta16_leaders(first_body, count, target, &mut cmp_row_lcp) {
+            Delta16LeaderSearch::Hit(leader) => return Ok(narrow(leader)),
+            Delta16LeaderSearch::BeforeFirst { .. } => return Err(bounds.start),
+            Delta16LeaderSearch::Group {
+                cand_group,
+                leader_matched,
+                ..
+            } => (cand_group, leader_matched),
         };
-        let (ord, lcp) = cmp_row_lcp(leader, target);
-        match ord {
-            Ordering::Equal => return Ok(narrow(leader)),
-            Ordering::Less => {
-                lo = mid + 1;
-                leader_matched = lcp;
-            }
-            Ordering::Greater => hi = mid,
-        }
-    }
-    if lo == 0 {
-        return Err(first_body);
-    }
-    let cand_group = lo - 1;
     let base = if cand_group == 0 {
-        first_body as usize
+        first_body
     } else {
         cand_group * DELTA16_GROUP_SIZE
     };
-    let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count as usize);
+    let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count);
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
     let _ = plens.unpack_group(base >> 6, &mut plen_buf);
     let lane0 = base & 63;
@@ -2262,6 +2669,212 @@ fn bsearch_delta16(
     Err(narrow(group_end))
 }
 
+/// Single-search prefix existence check on a `SORTED_UNIQUE` `Delta16` page.
+#[inline]
+fn bsearch_delta16_prefix(
+    bounds: Range<u32>,
+    plens: IndexedPackedU32<'_>,
+    prefix: &[u8],
+    mut cmp_row_lcp: impl FnMut(usize, &[u8]) -> (Ordering, usize),
+) -> bool {
+    let first_body = bounds.start as usize;
+    let count = bounds.end as usize;
+    let (cand_group, leader_matched, first_gt_lcp) =
+        match bsearch_delta16_leaders(first_body, count, prefix, &mut cmp_row_lcp) {
+            Delta16LeaderSearch::Hit(_) => return true,
+            Delta16LeaderSearch::BeforeFirst { first_gt_lcp } => {
+                return first_gt_lcp >= prefix.len();
+            }
+            Delta16LeaderSearch::Group {
+                cand_group,
+                leader_matched,
+                first_gt_lcp,
+            } => (cand_group, leader_matched, first_gt_lcp),
+        };
+    let base = if cand_group == 0 {
+        first_body
+    } else {
+        cand_group * DELTA16_GROUP_SIZE
+    };
+    let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count);
+    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let _ = plens.unpack_group(base >> 6, &mut plen_buf);
+    let lane0 = base & 63;
+    let mut matched = leader_matched;
+    for offset in 1..(group_end - base) {
+        let plen = plen_buf[lane0 + offset] as usize;
+        if plen > matched {
+            continue;
+        }
+        let (ord, s_lcp) = cmp_row_lcp(base + offset, &prefix[plen..]);
+        match ord {
+            Ordering::Equal => return true,
+            Ordering::Greater => return plen + s_lcp >= prefix.len(),
+            Ordering::Less => matched = plen + s_lcp,
+        }
+    }
+    group_end < count && first_gt_lcp >= prefix.len()
+}
+
+#[inline(always)]
+fn check_delta_row_against_upper(
+    row: usize,
+    plen: usize,
+    lo_target: &[u8],
+    upper: Bound<&[u8]>,
+    cmp_row_lcp: &mut impl FnMut(usize, &[u8]) -> (Ordering, usize),
+) -> bool {
+    match upper {
+        Bound::Unbounded => true,
+        Bound::Included(hi) | Bound::Excluded(hi) => {
+            // Invariant: `entry[row][..plen] == lo_target[..plen]` and `lo_target <= hi`, so
+            // `plen > lcp_len(lo_target, hi)` implies `entry[row] < hi`.
+            if plen > lcp_len(lo_target, hi) {
+                true
+            } else {
+                ord_satisfies_upper(cmp_row_lcp(row, &hi[plen..]).0, upper)
+            }
+        }
+    }
+}
+
+#[inline]
+fn scan_delta16_group_for_range(
+    group: Range<usize>,
+    count: usize,
+    plens: IndexedPackedU32<'_>,
+    leader_matched: usize,
+    bounds: ((&[u8], bool), Bound<&[u8]>),
+    cmp_row_lcp: &mut impl FnMut(usize, &[u8]) -> (Ordering, usize),
+) -> bool {
+    let base = group.start;
+    let group_end = group.end;
+    let ((lo_target, lo_inclusive), upper) = bounds;
+    let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
+    let _ = plens.unpack_group(base >> 6, &mut plen_buf);
+    let lane0 = base & 63;
+    let mut matched = leader_matched;
+    for offset in 1..(group_end - base) {
+        let plen = plen_buf[lane0 + offset] as usize;
+        if plen > matched {
+            continue;
+        }
+        let (ord, s_lcp) = cmp_row_lcp(base + offset, &lo_target[plen..]);
+        match ord {
+            Ordering::Equal => {
+                if lo_inclusive {
+                    return true;
+                }
+                let next = base + offset + 1;
+                if next >= count {
+                    return false;
+                }
+                let next_plen = if next == group_end {
+                    0
+                } else {
+                    plen_buf[lane0 + offset + 1] as usize
+                };
+                return check_delta_row_against_upper(
+                    next,
+                    next_plen,
+                    lo_target,
+                    upper,
+                    cmp_row_lcp,
+                );
+            }
+            Ordering::Greater => {
+                return check_delta_row_against_upper(
+                    base + offset,
+                    plen,
+                    lo_target,
+                    upper,
+                    cmp_row_lcp,
+                );
+            }
+            Ordering::Less => matched = plen + s_lcp,
+        }
+    }
+    group_end < count && check_delta_row_against_upper(group_end, 0, lo_target, upper, cmp_row_lcp)
+}
+
+/// Single-search range overlap check on a `SORTED_UNIQUE` `Delta16` page (assumes
+/// `!is_empty_range(lower, upper)`).
+#[inline]
+fn bsearch_delta16_range(
+    bounds: Range<u32>,
+    plens: IndexedPackedU32<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+    mut cmp_row_lcp: impl FnMut(usize, &[u8]) -> (Ordering, usize),
+) -> bool {
+    let first_body = bounds.start as usize;
+    let count = bounds.end as usize;
+    let (lo_target, lo_inclusive) = match lower {
+        Bound::Unbounded => {
+            return match upper {
+                Bound::Unbounded => true,
+                Bound::Included(hi) | Bound::Excluded(hi) => {
+                    ord_satisfies_upper(cmp_row_lcp(first_body, hi).0, upper)
+                }
+            };
+        }
+        Bound::Included(lo) => (lo, true),
+        Bound::Excluded(lo) => (lo, false),
+    };
+    let (cand_group, leader_matched) =
+        match bsearch_delta16_leaders(first_body, count, lo_target, &mut cmp_row_lcp) {
+            Delta16LeaderSearch::Hit(leader) => {
+                if lo_inclusive {
+                    return true;
+                }
+                let next = leader + 1;
+                if next >= count {
+                    return false;
+                }
+                let next_plen = if next % DELTA16_GROUP_SIZE == 0 {
+                    0
+                } else {
+                    plens.value_at(next) as usize
+                };
+                return check_delta_row_against_upper(
+                    next,
+                    next_plen,
+                    lo_target,
+                    upper,
+                    &mut cmp_row_lcp,
+                );
+            }
+            Delta16LeaderSearch::BeforeFirst { .. } => {
+                return check_delta_row_against_upper(
+                    first_body,
+                    0,
+                    lo_target,
+                    upper,
+                    &mut cmp_row_lcp,
+                );
+            }
+            Delta16LeaderSearch::Group {
+                cand_group,
+                leader_matched,
+                ..
+            } => (cand_group, leader_matched),
+        };
+    let base = if cand_group == 0 {
+        first_body
+    } else {
+        cand_group * DELTA16_GROUP_SIZE
+    };
+    let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count);
+    scan_delta16_group_for_range(
+        base..group_end,
+        count,
+        plens,
+        leader_matched,
+        ((lo_target, lo_inclusive), upper),
+        &mut cmp_row_lcp,
+    )
+}
+
 #[inline]
 fn cmp_direct_radix_row(
     ctx: RadixGroupCtx<'_>,
@@ -2269,17 +2882,23 @@ fn cmp_direct_radix_row(
     rbuf: &RadixGroupBuf,
     lane: usize,
     target: &[u8],
-) -> Ordering {
+) -> (Ordering, usize) {
     let res_len = rbuf.res_lens[lane] as usize;
     let span = rbuf.spans[lane];
     let Some(rmp_view) = ctx.rmp else {
-        return ctx.row_cmp_lcp(row, res_len, span, target).0;
+        return ctx.row_cmp_lcp(row, res_len, span, target);
     };
     let pref = rmp_view.prefix(rbuf.ids[lane] as usize);
-    let check = pref.len().min(target.len());
-    match pref[..check].cmp(&target[..check]) {
-        Ordering::Equal if pref.len() > target.len() => Ordering::Greater,
-        Ordering::Equal => ctx.row_cmp_lcp(row, res_len, span, &target[pref.len()..]).0,
-        other => other,
+    let lcp = lcp_len(pref, target);
+    if lcp < pref.len() {
+        let ord = if lcp == target.len() {
+            Ordering::Greater
+        } else {
+            pref[lcp].cmp(&target[lcp])
+        };
+        (ord, lcp)
+    } else {
+        let (ord, s_lcp) = ctx.row_cmp_lcp(row, res_len, span, &target[pref.len()..]);
+        (ord, pref.len() + s_lcp)
     }
 }

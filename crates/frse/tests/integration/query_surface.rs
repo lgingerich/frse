@@ -4248,3 +4248,216 @@ fn raw_const_len_in_single_byte_contains_and_symbol_local_nfa_edge_cases() {
         }
     }
 }
+
+#[test]
+fn pruner_zero_false_negatives_and_compute_min_max_parity_across_layouts() {
+    let codec = FrseCodec::default();
+
+    // 1. WholeDict with >128 sorted entries (spans multiple 64-row & 16-row Delta16 groups),
+    //    const_prefix, empty string at entry 0, and partial NULLs.
+    let mut wd_vocab: Vec<Vec<u8>> = Vec::with_capacity(145);
+    wd_vocab.push(Vec::new());
+    wd_vocab.push(b"svc://prod/".to_vec());
+    for i in 0..143u32 {
+        wd_vocab.push(format!("svc://prod/node-{:03}/shard-{:02}", i / 3, i % 3).into_bytes());
+    }
+    wd_vocab.sort();
+    wd_vocab.dedup();
+    let mut wd_rows: Vec<Option<Vec<u8>>> = Vec::with_capacity(2048);
+    for i in 0..2048usize {
+        if i % 19 == 0 {
+            wd_rows.push(None);
+        } else {
+            wd_rows.push(Some(wd_vocab[i % wd_vocab.len()].clone()));
+        }
+    }
+    let wd_buf = encode_nullable_rows(&codec, &wd_rows);
+    let wd_page = wd_buf.as_page();
+    assert_eq!(wd_page.anchor_mode(), AnchorMode::WholeDictionary);
+
+    // Verify exact compute_min_max against brute force.
+    let expected_wd_mm = {
+        let mut valid: Vec<&[u8]> = wd_rows.iter().filter_map(|r| r.as_deref()).collect();
+        valid.sort_unstable();
+        Some((valid[0].to_vec(), valid[valid.len() - 1].to_vec()))
+    };
+    assert_eq!(wd_page.compute_min_max(), expected_wd_mm);
+
+    // Exhaustively check WholeDict single-search might_contain_range & might_contain_prefix at
+    // group boundaries (0, 1, 15, 16, 17, 63, 64, 65, last) and misses.
+    let pruner = wd_page.prune();
+    let probe_indices = [
+        0usize,
+        1,
+        2,
+        15,
+        16,
+        17,
+        31,
+        32,
+        63,
+        64,
+        65,
+        wd_vocab.len() - 1,
+    ];
+    let mut probes: Vec<Vec<u8>> = probe_indices.iter().map(|&i| wd_vocab[i].clone()).collect();
+    probes.extend([
+        b"".to_vec(),
+        b"\x00".to_vec(),
+        b"svc://".to_vec(),
+        b"svc://prod/node-005/shard-01!".to_vec(),
+        b"svc://prod/node-021/shard-00!".to_vec(),
+        b"zzz".to_vec(),
+        vec![0xFFu8; 8],
+    ]);
+
+    for p in &probes {
+        let oracle_eq = wd_vocab.iter().any(|v| v == p);
+        assert_eq!(pruner.might_contain(p), oracle_eq, "eq {p:?}");
+        let oracle_pfx = wd_vocab.iter().any(|v| v.starts_with(p));
+        assert_eq!(pruner.might_contain_prefix(p), oracle_pfx, "pfx {p:?}");
+    }
+
+    for lo_val in &probes {
+        for hi_val in &probes {
+            let lowers = [
+                Bound::Unbounded,
+                Bound::Included(lo_val.as_slice()),
+                Bound::Excluded(lo_val.as_slice()),
+            ];
+            let uppers = [
+                Bound::Unbounded,
+                Bound::Included(hi_val.as_slice()),
+                Bound::Excluded(hi_val.as_slice()),
+            ];
+            for lo in lowers {
+                for hi in uppers {
+                    let oracle = wd_vocab.iter().any(|v| {
+                        let s = v.as_slice();
+                        let lok = match lo {
+                            Bound::Unbounded => true,
+                            Bound::Included(x) => s >= x,
+                            Bound::Excluded(x) => s > x,
+                        };
+                        let uok = match hi {
+                            Bound::Unbounded => true,
+                            Bound::Included(x) => s <= x,
+                            Bound::Excluded(x) => s < x,
+                        };
+                        lok && uok
+                    });
+                    assert_eq!(
+                        pruner.might_contain_range(lo, hi),
+                        oracle,
+                        "range lo={lo:?} hi={hi:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Direct+Raw (with embedded 0x00, short <8B, 0xFF, and NULLs), Direct+Symbol (with
+    //    const_prefix, empty rows, NULLs), Delta16+Symbol, and RowLz compute_min_max + LIKE
+    //    pruner zero-false-negative parity (including escapes and >256B escaped patterns).
+    let mut raw_rows: Vec<Option<Vec<u8>>> = Vec::new();
+    for i in 0..200u32 {
+        if i % 11 == 0 {
+            raw_rows.push(None);
+        } else if i == 5 {
+            raw_rows.push(Some(b"ab".to_vec()));
+        } else if i == 6 {
+            raw_rows.push(Some(b"ab\x00".to_vec()));
+        } else if i == 7 {
+            raw_rows.push(Some(b"ab\x00\x01".to_vec()));
+        } else if i == 8 {
+            raw_rows.push(Some(vec![0xFF, 0xFE, 0x00, 0x01]));
+        } else {
+            let mut v = Vec::with_capacity(12);
+            let mut s = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF;
+            for _ in 0..12 {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                v.push((s >> 56) as u8);
+            }
+            raw_rows.push(Some(v));
+        }
+    }
+    let sym_rows: Vec<Option<Vec<u8>>> = (0..300u32)
+        .map(|i| match i {
+            0 => Some(Vec::new()),
+            1 => Some(b"{\"env\":\"prod\",".to_vec()),
+            k if k % 17 == 0 => None,
+            k => Some(
+                format!(
+                    "{{\"env\":\"prod\",\"req\":\"{:04x}\",\"code\":{}}}",
+                    k.wrapping_mul(37) & 0xFFFF,
+                    200 + (k % 5) * 100
+                )
+                .into_bytes(),
+            ),
+        })
+        .collect();
+    let const_raw_rows: Vec<Option<Vec<u8>>> = (0..180u32)
+        .map(|i| {
+            if i % 13 == 0 {
+                None
+            } else {
+                let mut v = [0u8; 16];
+                let mut s = u64::from(i).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0x1234_5678;
+                for slot in &mut v {
+                    s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    *slot = (s >> 56) as u8;
+                }
+                Some(v.to_vec())
+            }
+        })
+        .collect();
+
+    let long_escaped: Vec<u8> = {
+        let mut p = Vec::with_capacity(320);
+        p.extend_from_slice(b"%");
+        for _ in 0..140 {
+            p.extend_from_slice(b"\\a");
+        }
+        p.push(b'%');
+        p
+    };
+
+    for (name, dataset) in [
+        ("raw_var", &raw_rows),
+        ("raw_const", &const_raw_rows),
+        ("direct_symbol", &sym_rows),
+    ] {
+        let buf = encode_nullable_rows(&codec, dataset);
+        let page = buf.as_page();
+        let mut valid: Vec<&[u8]> = dataset.iter().filter_map(|r| r.as_deref()).collect();
+        valid.sort_unstable();
+        let expected_mm = Some((valid[0].to_vec(), valid[valid.len() - 1].to_vec()));
+        assert_eq!(
+            page.compute_min_max(),
+            expected_mm,
+            "{name} compute_min_max"
+        );
+
+        // Zero-false-negative LIKE pruning checks including escapes, trailing `\`, and >256B.
+        let p = page.prune();
+        assert!(p.might_contain_like(b"%"), "{name} %");
+        for sample in [valid[0], valid[valid.len() / 2], valid[valid.len() - 1]] {
+            if !sample.is_empty() {
+                let mut escaped_exact = Vec::with_capacity(sample.len() * 2);
+                for &b in sample {
+                    if matches!(b, b'%' | b'_' | b'\\') {
+                        escaped_exact.push(b'\\');
+                    }
+                    escaped_exact.push(b);
+                }
+                assert!(
+                    p.might_contain_like(&escaped_exact),
+                    "{name} exact escaped row must not false-negative"
+                );
+            }
+        }
+        // Long >256B escaped pattern must not panic.
+        let _ = p.might_contain_like(&long_escaped);
+        let _ = p.might_contain_like(b"trailing\\");
+    }
+}

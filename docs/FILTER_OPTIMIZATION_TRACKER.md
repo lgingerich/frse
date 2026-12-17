@@ -33,7 +33,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs`, `page/filter/{eq_in,fallback,like}.rs` | `*/radix_*` | `done` | `357.6 µs / 85.1 µs / 52.1 µs / 87.1 µs / 117.3 µs` | `81.7 µs / 32.5 µs / 24.4 µs / 43.0 µs / 63.1 µs` | **`-77.1%` / `-61.8%` / `-53.1%` / `-50.6%` / `-46.1%`** |
 | 10 | **`Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)** | `codecs/symbol/query.rs`, `codecs/symbol/decode.rs`, `page/filter/{contains,eq_in,scan,prefix_suffix}.rs` | `*/direct_symbol`, `scope/selection_mask_50pct_contains` | `done` | `96.8 µs / 82.2 µs / 202.7 µs / 67.9 µs / 24.7 µs` | `46.6 µs / 41.7 µs / 152.6 µs / 56.1 µs / 22.7 µs` | **`-51.9%` / `-49.3%` / `-24.7%` / `-17.4%` / `-7.9%`** |
 | 11 | **Decoded Fallback & `RowLz` / `Raw` Scanners** | `page/filter/{fallback,contains,eq_in,like}.rs`, `codecs/row_lz.rs`, `util/bytes.rs` | `*/row_lz`, `*/raw` | `done` | `63.5 µs / 26.4 µs / 72.9 µs / 29.4 µs` | `34.8 µs / 16.6 µs / 46.4 µs / 23.7 µs` | **`-45.2%` / `-37.3%` / `-36.4%` / `-19.4%`** |
-| 12 | **Page-Level Pruning (`PagePruner`) & `compute_min_max`** | `page/prune.rs` | `prune/*` | `pending` | — | — | — |
+| 12 | **Page-Level Pruning (`PagePruner`) & `compute_min_max`** | `page/prune.rs`, `page/repr.rs`, `page/pattern.rs`, `codecs/symbol/{mod,query}.rs`, `util/{indexed_packed,wire,bytes}.rs` | `prune/*` | `done` | `391.8 ns / 575.5 ns / 192.3 ns / 210.7 ns / 150.6 ns` | `87.1 ns / 199.9 ns / 88.6 ns / 176.0 ns / 126.9 ns` | **`-77.8%` / `-65.3%` / `-53.9%` / `-16.5%` / `-15.7%`** |
 
 ---
 
@@ -468,9 +468,30 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 12. Page-Level Pruning (`PagePruner`) & `compute_min_max`
-- **Files:** `crates/frse/src/page/prune.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/page/prune.rs`, `crates/frse/src/page/repr.rs`, `crates/frse/src/page/pattern.rs`, `crates/frse/src/codecs/symbol/{mod,query}.rs`, `crates/frse/src/util/{indexed_packed,wire,bytes}.rs`
+- **Status:** Done
+- **Baseline (`item12-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to sandboxed `ps` / macOS daemons):**
+  - `prune/direct_symbol_might_contain_like`: `391.8 ns`
+  - `prune/whole_dict_might_contain_range`: `575.5 ns`
+  - `prune/direct_symbol_might_contain`: `192.3 ns`
+  - `prune/whole_dict_might_contain_hit`: `210.7 ns`
+  - `prune/whole_dict_might_contain_miss`: `150.6 ns`
+- **Profile / Hotspots:**
+  - `prune/direct_symbol_might_contain`: `51.7%` `_platform_memcmp` + `6.8%` `DYLD-STUB$$memcmp` + `33.8%` `framed_body_might_match` — `symbol_any_first_token_matches` called `bl _memcmp` on every symbol (`0..symbol_count()`) without first-byte filtering, and `with_page_symbol_table` inlined its cold cache-miss/reload path (`sub sp, sp, #608`).
+  - `prune/direct_symbol_might_contain_like`: `35.7%` `_platform_memcmp` (3× `with_page_symbol_table` full `SYMBOL_TABLE` comparisons, once per literal segment) + `24.8%` heap allocator (`_xzm_free`, `xzm_realloc`, `_xzm_xzone_malloc`, `RawVecInner::finish_grow`) + `11.3%` `LikePattern::parse` / `build_prefilters` allocating `Vec<Vec<u8>>` and `Vec<LikePreFilter>` on every call.
+  - `prune/whole_dict_might_contain_{hit,miss,range}`: `32.9–46.0%` `frse::util::wire` (`unpack_deltas_checked` 16.7–28.5%, `unpack_group_checked` 9.3–12.6%, `parse_group` 3.6–5.1%) + `31.0–32.2%` `frse::page::repr` (`unpack_group_tok_offsets` 8.7–13.7%, `sorted_bsearch_delta16_symbol` 6.3–12.7%) + `12.7–19.4%` out-of-line `SymbolTable::early_exit_compare_lcp::{closure#0}` + `5.0%` `lcp_len`. `might_contain_range` ran two separate `sorted_binary_search` calls (re-opening `SYMBOL_TABLE`, `ROW_LENS`, `TOK_COUNTS`, and `PREFIX_LENS` twice), `IndexedPackedU32::value_at(0)` unpacked all 64 elements just to read lane 0, and `unpack_group_checked` re-ran a 64-element canonicality scan on already-validated views.
+- **Assembly Findings:**
+  - `framed_body_might_match` dropped from `568 instr, 77 branches, 34 calls, 121 loads, 92 stores` (`sub sp, sp, #608`) to `381 instr, 56 branches, 26 calls, 83 loads, 46 stores` (`sub sp, sp, #416`, `-33%` instructions, `-50%` stores) after moving `with_page_symbol_table`'s cold reload path into `#[cold] #[inline(never)] reload_page_symbol_table` and replacing `symbol_any_first_token_matches` with first-byte-filtered `SymbolTable::any_first_token_matches` (zero bounds checks, zero `memcmp`).
+  - `read_dir_entry` in `util/indexed_packed.rs` previously emitted 8 separate bounds checks + 8 `ldrb` instructions; switching to `first_chunk::<8>()` collapsed it to a single bounds check.
+  - `might_contain_like` eliminated `bl LikePattern::parse`, all heap allocations, and per-segment `might_contain_substring` calls.
+- **Changes & Verified Delta (`item12-ab`, 6 rounds paired A/B vs `item12-before`):**
+  - Added `O(1)` single-lane `read_group_lane` (`util/wire.rs`), single-chunk `read_dir_entry`, `O(1)` `IndexedPackedU32::value_at` and `lane == 0` `offset_and_len_at`, and `const VALIDATE: bool` parameterization on `unpack_group_checked`/`unpack_deltas_checked` (`util/indexed_packed.rs`, `util/wire.rs`) so already-validated views skip redundant 64-element canonicality scans.
+  - Added single-search `FrsePage::{sorted_range_overlaps, sorted_prefix_overlaps}` (`page/repr.rs`) with `O(1)` unbounded-bound checks, `lane == 0` leader lookup without 64-element `tok_counts` unpacking, `Delta16` prefix-sharing algebra (`entry[start][..plen] == lo[..plen]`) avoiding a second binary search or prefix reconstruction, and group-cached `Direct+Raw` search.
+  - Added `SymbolTable::any_first_token_matches` (`codecs/symbol/mod.rs`), inline `cmp_phrase_lcp` inside `SymbolTable::early_exit_compare_lcp` (`codecs/symbol/query.rs`), cold-split `with_page_symbol_table` (`page/repr.rs`), `ByteMask::union` (`util/bytes.rs`), and zero-allocation streaming `eval_like_prune` (`page/pattern.rs`) + single-open `framed_symbol_might_contain_like` (`page/prune.rs`).
+  - Optimized `compute_min_max` (`page/prune.rs`) with `MinMaxTracker` 8-byte big-endian head fast-reject, 64-bit `validity_word` bit-iteration on `WholeDict`, zero-decode `Direct + Raw` scan, and token-0 compressed-domain `Direct + Symbol` scan (skipping row decode on >95% of rows).
+  - **Paired A/B deltas vs `item12-before` (zero regressions across all 5 `prune/*` benchmarks):**
+    - `prune/direct_symbol_might_contain_like`: `391.8 → 87.1 ns` (**`-77.8%`**, 4.50× faster)
+    - `prune/whole_dict_might_contain_range`: `575.5 → 199.9 ns` (**`-65.3%`**, 2.88× faster)
+    - `prune/direct_symbol_might_contain`: `192.3 → 88.6 ns` (**`-53.9%`**, 2.17× faster)
+    - `prune/whole_dict_might_contain_hit`: `210.7 → 176.0 ns` (**`-16.5%`**, 1.20× faster)
+    - `prune/whole_dict_might_contain_miss`: `150.6 → 126.9 ns` (**`-15.7%`**, 1.19× faster)

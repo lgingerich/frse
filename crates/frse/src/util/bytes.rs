@@ -147,6 +147,17 @@ impl ByteMask {
         (self.0[usize::from(byte >> 6)] & (1u64 << (byte & 63))) != 0
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+
     /// Return the smallest and largest byte present in this mask in `O(1)` (4 word checks).
     #[inline]
     #[must_use]

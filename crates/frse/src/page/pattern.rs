@@ -115,35 +115,128 @@ impl LikePattern {
             trailing_wildcard,
         ))
     }
+}
 
-    /// Evaluate zero-false-negative block pruning against caller-supplied point, prefix, and
-    /// substring pruning predicates.
-    pub(super) fn might_match(
-        &self,
-        has_valid_rows: bool,
-        might_contain: impl Fn(&[u8]) -> bool,
-        might_contain_prefix: impl Fn(&[u8]) -> bool,
-        might_contain_substring: impl Fn(&[u8]) -> bool,
-    ) -> bool {
-        if !has_valid_rows {
-            return false;
+/// Byte-length lower bound derived from a wildcard SQL `LIKE` pattern (sound for both UTF-8 and
+/// arbitrary bytes because every `_` consumes at least 1 byte).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LikeLenBounds {
+    pub(super) min_bytes: usize,
+    pub(super) saw_percent: bool,
+}
+
+#[inline]
+fn unescape_like_segment<'a>(
+    raw: &'a [u8],
+    has_escape: bool,
+    stack: &'a mut [u8; 256],
+    heap: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if !has_escape {
+        return raw;
+    }
+    if raw.len() <= stack.len() {
+        let mut out_len = 0usize;
+        let mut it = raw.iter().copied();
+        while let Some(b) = it.next() {
+            stack[out_len] = if b == b'\\' {
+                it.next().unwrap_or(b'\\')
+            } else {
+                b
+            };
+            out_len += 1;
         }
-        match self {
-            Self::Any | Self::CharLen { .. } => true,
-            Self::Equals(lit) => might_contain(lit),
-            Self::StartsWith(lit) => might_contain_prefix(lit),
-            Self::EndsWith(lit) | Self::Contains(lit) => might_contain_substring(lit),
-            Self::StartsAndEnds(pre, suf) => {
-                might_contain_prefix(pre) && might_contain_substring(suf)
-            }
-            Self::Complex(prefilters) => prefilters.iter().all(|pf| match pf {
-                LikePreFilter::StartsWith(lit) => might_contain_prefix(lit),
-                LikePreFilter::EndsWith(lit) | LikePreFilter::Contains(lit) => {
-                    might_contain_substring(lit)
+        return &stack[..out_len];
+    }
+    heap.clear();
+    heap.reserve(raw.len());
+    let mut it = raw.iter().copied();
+    while let Some(b) = it.next() {
+        heap.push(if b == b'\\' {
+            it.next().unwrap_or(b'\\')
+        } else {
+            b
+        });
+    }
+    heap.as_slice()
+}
+
+/// Zero-allocation SQL `LIKE` pruning evaluator.
+///
+/// Streams unescaped literal terms directly out of `pattern` (zero heap allocation for unescaped
+/// patterns and escaped segments `<= 256` bytes):
+/// - If `pattern` has no unescaped `%` or `_`, invokes `exact(unescaped)`.
+/// - Otherwise invokes `term(seg, is_prefix)` for each non-empty literal segment (marking only a
+///   leading unescaped segment `is_prefix = true`), short-circuiting on `false`, then `len_ok`.
+#[inline]
+pub(super) fn eval_like_prune(
+    pattern: &[u8],
+    mut exact: impl FnMut(&[u8]) -> bool,
+    mut term: impl FnMut(&[u8], bool) -> bool,
+    mut len_ok: impl FnMut(LikeLenBounds) -> bool,
+) -> bool {
+    let mut stack = [0u8; 256];
+    let mut heap = Vec::new();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    let mut seg_has_escape = false;
+    let mut saw_wildcard = false;
+    let mut saw_percent = false;
+    let mut min_bytes = 0usize;
+    let len = pattern.len();
+
+    while i < len {
+        match pattern[i] {
+            b'%' | b'_' => {
+                let is_prefix = !saw_wildcard;
+                if seg_start < i {
+                    let seg = unescape_like_segment(
+                        &pattern[seg_start..i],
+                        seg_has_escape,
+                        &mut stack,
+                        &mut heap,
+                    );
+                    min_bytes += seg.len();
+                    if !term(seg, is_prefix) {
+                        return false;
+                    }
                 }
-            }),
+                if pattern[i] == b'%' {
+                    saw_percent = true;
+                } else {
+                    min_bytes += 1;
+                }
+                saw_wildcard = true;
+                i += 1;
+                seg_start = i;
+                seg_has_escape = false;
+            }
+            b'\\' => {
+                seg_has_escape = true;
+                i = (i + 2).min(len);
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
+
+    if !saw_wildcard {
+        let lit = unescape_like_segment(pattern, seg_has_escape, &mut stack, &mut heap);
+        return exact(lit);
+    }
+    if seg_start < len {
+        let seg =
+            unescape_like_segment(&pattern[seg_start..], seg_has_escape, &mut stack, &mut heap);
+        min_bytes += seg.len();
+        if !term(seg, false) {
+            return false;
+        }
+    }
+    len_ok(LikeLenBounds {
+        min_bytes,
+        saw_percent,
+    })
 }
 
 /// Classify an underscore-free SQL `LIKE` pattern into direct fast paths or `Complex`.
@@ -1775,7 +1868,9 @@ mod tests {
         let page = buf.as_page();
 
         assert!(page.prune().might_contain_like(b"%"));
-        assert!(page.prune().might_contain_like(b"_"));
+        assert!(page.prune().might_contain_like(b"_%"));
+        assert!(page.prune().might_contain_like(b"________________"));
+        assert!(!page.prune().might_contain_like(b"_"));
         assert!(page.prune().might_contain_like(b"0000%"));
 
         // Non-hex characters must be pruned.
