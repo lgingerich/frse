@@ -33,6 +33,24 @@ const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
 const PHRASE_LEN_BOUND_MASK: u8 = 31;
 const _: () = assert!(PHRASE_LEN_MAX <= PHRASE_LEN_BOUND_MASK);
 
+/// Inline 16-byte SIMD copy for `LongPrefix` entries (`17..=272 B`), avoiding libc `memmove`
+/// call/stub overhead on every row in hot `Direct + Symbol` decode loops.
+#[inline(always)]
+fn copy_long_prefix_simd<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
+    let len = src.len();
+    if len < 16 {
+        dst[..len].copy_from_slice(src);
+        return;
+    }
+    let mut off = 0usize;
+    while off + 16 < len {
+        u8x16::from_slice(simd, &src[off..off + 16]).store_slice(&mut dst[off..off + 16]);
+        off += 16;
+    }
+    let tail = len - 16;
+    u8x16::from_slice(simd, &src[tail..len]).store_slice(&mut dst[tail..len]);
+}
+
 impl SymbolTable {
     /// Branchless single-row random-access decode of token range `tokens` directly into `target`
     /// with zero table bounds checks and zero parity branches.
@@ -89,6 +107,30 @@ impl SymbolTable {
         let prefix = self.long_prefix(tok0 - body_count);
         let take = prefix.len().min(target.len());
         target[..take].copy_from_slice(&prefix[..take]);
+        (take, tokens.start + 1..tokens.end)
+    }
+
+    /// SIMD variant of [`Self::decode_prefix_long_token0`] using inline 16-byte vector stores
+    /// instead of libc `memmove`.
+    #[inline(always)]
+    fn decode_prefix_long_token0_simd<S: Simd>(
+        &self,
+        simd: S,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &mut [u8],
+    ) -> (usize, Range<usize>) {
+        if !self.has_long_prefixes() {
+            return (0, tokens);
+        }
+        let tok0 = self.token_at(payload, tokens.start);
+        let body_count = usize::from(self.body_count);
+        if tok0 < body_count {
+            return (0, tokens);
+        }
+        let prefix = self.long_prefix(tok0 - body_count);
+        let take = prefix.len().min(target.len());
+        copy_long_prefix_simd(simd, &prefix[..take], &mut target[..take]);
         (take, tokens.start + 1..tokens.end)
     }
 
@@ -440,7 +482,12 @@ impl SymbolTable {
                     continue;
                 }
                 let (lp_written, rest_tokens) = if HAS_LP {
-                    self.decode_prefix_long_token0(payload, toks, &mut output[body_start..row_end])
+                    self.decode_prefix_long_token0_simd(
+                        simd,
+                        payload,
+                        toks,
+                        &mut output[body_start..row_end],
+                    )
                 } else {
                     (0, toks)
                 };
@@ -1027,7 +1074,7 @@ fn emit_lp_or_body<S: Simd, const N: usize>(
         }
     } else {
         let prefix = tables.sym.long_prefix(code - body_count);
-        out[p..p + prefix.len()].copy_from_slice(prefix);
+        copy_long_prefix_simd(simd, prefix, &mut out[p..p + prefix.len()]);
         *pos = p + prefix.len();
     }
 }
