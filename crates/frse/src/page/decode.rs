@@ -1774,7 +1774,7 @@ fn decode_delta16_raw_range(
 }
 
 // ================================================================================================
-// Symbol 4-quarter SIMD decoders (`Direct` plain, tiled `const_prefix`, and tiled `Delta16`)
+// Symbol SIMD decoders (`Direct` 4-quarter plain, direct-to-output `const_prefix`, tiled `Delta16`)
 // ================================================================================================
 
 fn decode_direct_symbol_range(
@@ -2547,10 +2547,9 @@ fn decode_range_views_into(
 
 /// Minimum decoded suffix bytes to amortize 4-quarter SIMD dispatch (`decode_four_quarter`).
 const SYMBOL_4Q_MIN_BYTES: usize = 512;
-/// Target per-tile scratch byte cap for tiled 4-quarter symbol suffix decoding (`const_prefix +
-/// Direct + Symbol` and `Delta16 + Symbol`): keeps `<= 1 MiB` pages in a single 4-quarter pass
-/// while bounding peak scratch memory and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB
-/// pages.
+/// Target per-tile scratch byte cap for tiled 4-quarter symbol suffix decoding (`Delta16 +
+/// Symbol`): keeps `<= 1 MiB` pages in a single 4-quarter pass while bounding peak scratch memory
+/// and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB pages.
 const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 1024 * 1024;
 /// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`16K * 8 B = 128 KiB` for
 /// `tile_rlens` + `tile_plens`, keeping metadata L2-hot on 122K-row+ groups while decoding all

@@ -447,7 +447,7 @@ impl SymbolTable {
         mut decode_body: impl FnMut(Range<usize>, &mut [u8], bool),
     ) {
         let cp_len = cp.len();
-        let cp_vec = (cp_len <= 16).then(|| {
+        let cp_vec = (1..=16).contains(&cp_len).then(|| {
             let mut pad = [0u8; 16];
             pad[..cp_len].copy_from_slice(cp);
             u8x16::from_slice(simd, &pad)
@@ -1484,6 +1484,107 @@ mod tests {
                     );
                 });
                 assert_eq!(q_out, fx.expected, "width={width:?} shift={shift}");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_long_prefix_simd_covers_all_length_boundaries() {
+        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 64, 272] {
+            let src: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let mut dst = vec![0xA5u8; len + 8];
+            dispatch!(Level::new(), simd => {
+                copy_long_prefix_simd(simd, &src, &mut dst[..len]);
+            });
+            assert_eq!(&dst[..len], src.as_slice(), "len={len}");
+            assert!(
+                dst[len..].iter().all(|&b| b == 0xA5),
+                "sentinel overwritten for len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_prefixed_rows_simd_covers_cp_tiers_empty_tails_and_long_prefix() {
+        let lp_list: [&[u8]; 3] = [
+            b"https://service.example.org/v1/",
+            b"arn:aws:lambda:us-west-2:123456789012:function:",
+            &[b'Q'; 96],
+        ];
+        for (width, body_count) in [(SymbolWidth::U8, 48usize), (SymbolWidth::U12, 300usize)] {
+            let fx = build_lp_stream_fixture(width, body_count, &lp_list);
+            let total_rows = fx.row_byte_ends.len();
+            let mut tok_starts = Vec::with_capacity(total_rows + 1);
+            tok_starts.push(0usize);
+            for &end in &fx.row_tok_ends {
+                tok_starts.push(end as usize);
+            }
+            let mut byte_starts = Vec::with_capacity(total_rows + 1);
+            byte_starts.push(0usize);
+            for &end in &fx.row_byte_ends {
+                byte_starts.push(end as usize);
+            }
+
+            for cp_len in [1usize, 7, 15, 16, 17, 64] {
+                let cp: Vec<u8> = (0..cp_len).map(|i| b'a' + (i % 26) as u8).collect();
+                // Interleave empty rows (including trailing empty rows after a short last row).
+                let mut expected = Vec::new();
+                let mut row_offsets = vec![0u32];
+                let mut row_toks: Vec<Range<usize>> = Vec::new();
+                for r in 0..total_rows {
+                    if r % 19 == 0 {
+                        // Empty / NULL row
+                        row_offsets.push(expected.len() as u32);
+                        row_toks.push(0..0);
+                    }
+                    expected.extend_from_slice(&cp);
+                    expected.extend_from_slice(&fx.expected[byte_starts[r]..byte_starts[r + 1]]);
+                    row_offsets.push(expected.len() as u32);
+                    row_toks.push(tok_starts[r]..tok_starts[r + 1]);
+                }
+                // Trailing exact-cp row + trailing empty rows (tests <16B slack tail).
+                expected.extend_from_slice(&cp);
+                row_offsets.push(expected.len() as u32);
+                row_toks.push(0..0);
+                for _ in 0..3 {
+                    row_offsets.push(expected.len() as u32);
+                    row_toks.push(0..0);
+                }
+
+                let mut out = vec![0x5Au8; expected.len()];
+                let mut cursor = 0usize;
+                dispatch!(Level::new(), simd => {
+                    fx.table.decode_prefixed_rows_simd(
+                        simd,
+                        (&fx.payload, &cp),
+                        (&mut out, &row_offsets),
+                        |buf| {
+                            if cursor >= row_toks.len() {
+                                return 0;
+                            }
+                            let take = (row_toks.len() - cursor).min(64);
+                            buf[0] = row_toks[cursor].start;
+                            for i in 0..take {
+                                buf[i] = row_toks[cursor + i].start;
+                                buf[i + 1] = row_toks[cursor + i].end;
+                            }
+                            // Only feed contiguous single-row chunks when empty rows break contiguity.
+                            let mut n = 0usize;
+                            while n < take && cursor + n < row_toks.len() {
+                                let r = &row_toks[cursor + n];
+                                if n > 0 && r.start != buf[n] {
+                                    break;
+                                }
+                                buf[n] = r.start;
+                                buf[n + 1] = r.end;
+                                n += 1;
+                            }
+                            cursor += n;
+                            n
+                        },
+                    );
+                });
+                assert_eq!(out, expected, "width={width:?} cp_len={cp_len}");
             }
         }
     }
