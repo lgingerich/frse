@@ -63,7 +63,7 @@ Used inside `RadixExceptions` (`row_ids` and `lens`):
 
 ### 1.4 64-Row Mini-Block IDs (`MiniBlockIds`)
 
-Used by `WholeDictionary` (`[2] DICT_IDS`) and `RadixMultiPrefix` (`[5] AUX`) for `O(1)` row-to-entry ID lookup with inline sparse masks and intra-group run-length encoding:
+Used by `WholeDictionary` (`[2] DICT_IDS`) for `O(1)` row-to-entry ID lookup with inline sparse masks and intra-group run-length encoding:
 
 - Header (`4` bytes): `[bit_width: u8, flags: u8, reserved: [u8; 2]]`:
   - `bit_width`: `0..=32`, minimal bit width for `cardinality - 1` (`0` iff `cardinality <= 1`).
@@ -125,7 +125,7 @@ Used by `WholeDictionary` (`[2] DICT_IDS`) and `RadixMultiPrefix` (`[5] AUX`) fo
                 [2] RADIX_META         Alphabet16/64 + optional SkeletonTemplate
                 [3] CONST_PREFIX       Constant prefix bytes (when FLAG_HAS_CONST_PREFIX)
                 [4] ROW_LENS           IndexedPackedU32 decoded byte lengths
-                [5] AUX                Delta16 prefix_lens OR RadixMultiPrefix table + MiniBlockIds
+                [5] AUX                Delta16 prefix_lens
                 [6] EXCEPTIONS         RadixExceptions PFOR sidecar
                 [7] RESIDUALS          Uniform Stage 2 residual payload
 
@@ -149,9 +149,9 @@ Directory invariants:
 | `7` | `0x0080` | `FLAG_HAS_EXCEPTIONS` | `[6] EXCEPTIONS` present (valid ONLY for `SkeletonNibble16`, `Nibble16`, `Radix64`) |
 | `8` | `0x0100` | `FLAG_ALL_ASCII` | Every valid byte is `<= 0x7F` (vacuously `1` for empty / all-`NULL` pages) |
 | `9` | `0x0200` | `FLAG_HAS_CHECKSUM` | Trailing 4-byte LE CRC32C present |
-| `10` | `0x0400` | `FLAG_HAS_CONST_PREFIX` | `Framed` only: `[3] CONST_PREFIX` present (mutually exclusive with `FLAG_RADIX_MULTI_PREFIX`) |
+| `10` | `0x0400` | `FLAG_HAS_CONST_PREFIX` | `Framed` only: `[3] CONST_PREFIX` present |
 | `11` | `0x0800` | `FLAG_SORTED_UNIQUE` | `Framed` only: valid rows are strictly ascending in unsigned byte lexicographic order (required on embedded `DICT_PAGE`) |
-| `12` | `0x1000` | `FLAG_RADIX_MULTI_PREFIX` | `Direct` + `Radix` only: `[5] AUX` stores multi-prefix table + `MiniBlockIds` (mutually exclusive with `Delta16` and `CONST_PREFIX`) |
+| `12` | `0x1000` | *reserved* | MUST be `0` |
 | `13` | `0x2000` | `FLAG_CONST_PREFIX_ALLOWS_EMPTY` | Valid ONLY with `FLAG_HAS_CONST_PREFIX`: valid non-null empty strings (`row_len == 0`) may appear alongside non-empty prefixed rows |
 | `14..15` | `0xC000` | *reserved* | MUST be `0` |
 
@@ -192,13 +192,8 @@ Additional header invariants:
 #### `[4] ROW_LENS` (`Framed` blocks with `num_rows > 0`)
 - `IndexedPackedU32(num_rows)` storing each row's full decoded byte length (`0` for `NULL` rows); `total_sum` MUST equal `total_raw_bytes`.
 
-#### `[5] AUX` (`Framed`, present iff `FLAG_PREFIX_DELTA16 == 1` or `FLAG_RADIX_MULTI_PREFIX == 1`)
+#### `[5] AUX` (`Framed`, present iff `FLAG_PREFIX_DELTA16 == 1`)
 - **`Delta16` (`FLAG_PREFIX_DELTA16 == 1`):** `prefix_lens: IndexedPackedU32(num_rows)` giving each row's shared prefix byte count copied from the immediately preceding valid non-empty row within the same 16-row restart group (`row / 16`), measured **after** `[3] CONST_PREFIX` (when present). Group leaders (the first non-empty valid row in each 16-row group), empty rows, and `NULL` rows MUST have `prefix_len == 0`; for every other valid row, `cp_len + prefix_len <= row_len` and `prefix_len <= prev_body_len`.
-- **`RadixMultiPrefix` (`FLAG_RADIX_MULTI_PREFIX == 1`):**
-  - `prefix_count: u16 LE` (`2..=256`)
-  - `offsets: [u32 LE; prefix_count + 1]` (monotonic, `offsets[0] == 0`)
-  - `prefix_bytes: [u8; offsets[prefix_count]]` (concatenated raw prefix bytes)
-  - `ids: MiniBlockIds` (§1.4) mapping `num_rows` rows into `0..prefix_count` (`NULL` rows MUST have `prefix_len == 0`; for every valid row, `prefix_len <= row_len`)
 
 #### `[6] EXCEPTIONS` (`RadixExceptions`, present iff `FLAG_HAS_EXCEPTIONS == 1`)
 - `count: u32 LE` (`1 <= count <= num_rows`)

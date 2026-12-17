@@ -135,7 +135,7 @@ row[i]  =  Stage 1: AnchorPrefix(i)  ||  Stage 2: Residual(i)
            cross-row redundancy          within-row redundancy
 ```
 
-- **Stage 1 (`AnchorMode`) — Cross-row structure:** Factors out what rows share with *other* rows (repeated whole values via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, global `const_prefix`, or `RadixMultiPrefix`), keeping random access `O(1)` or bounded to a 16-row restart group.
+- **Stage 1 (`AnchorMode`) — Cross-row structure:** Factors out what rows share with *other* rows (repeated whole values via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, or global `const_prefix`), keeping random access `O(1)` or bounded to a 16-row restart group.
 - **Stage 2 (`ResidualMode`) — Within-row structure:** Packs whatever bytes remain in each row using one of **4 codec families**: bounded-alphabet SIMD bit-packing (**Radix**), learned zero-escape phrase compression (**Symbol**, with an optional Token-0 `LongPrefix` tier for `17..=272 B` hot prefixes), strict-`O(1)` random-access preset-dictionary row-local LZ77 (**RowLz** for long JSON/HTML/blob rows), or uncompressed (**Raw** / **Empty**).
 
 ### Worked examples
@@ -155,13 +155,13 @@ wallet:  5eykt4UsFv8P8NJdTREpY1vzqKqZKv  ──▶  Direct (no shared prefix)   
 
 ### The `AnchorMode × ResidualMode` matrix
 
-Every page takes one of two physical layouts—**`WholeDictionary`** (whole-string deduplication into a recursive sorted-unique `DICT_PAGE`; Stage 2 is always `Empty`) or **`Framed`** (`Direct` or `Delta16`, optionally combined with `const_prefix` or `RadixMultiPrefix`, paired with any Stage 2 residual family):
+Every page takes one of two physical layouts—**`WholeDictionary`** (whole-string deduplication into a recursive sorted-unique `DICT_PAGE`; Stage 2 is always `Empty`) or **`Framed`** (`Direct` or `Delta16`, optionally combined with `const_prefix`, paired with any Stage 2 residual family):
 
 | Stage 1: Anchor Frame (cross-row) | Stage 2: Residual Family (within-row) | Best for |
 |---|---|---|
 | **`WholeDictionary`** *(recursive sorted-unique `DICT_PAGE`, 64-row RLE/bitpacked/sparse `MiniBlockIds`)* | **`Empty`** | Repeated strings (`country`, `status`, tags, foreign keys) |
 | **`Delta16`** *(+ optional `const_prefix`; 16-row restart groups)* | **Radix** / **Symbol** / **RowLz** / **Raw** | Sorted keys, URLs, file paths, timestamps, prefixed JSON |
-| **`Direct`** *(+ optional `const_prefix` or `RadixMultiPrefix`)* | **Radix** (`SkeletonNibble16`, `Nibble16`, `Radix64`) | UUIDs, ISO dates, hex hashes, multi-prefix IDs, Base58/Base62/Base64 tokens |
+| **`Direct`** *(+ optional `const_prefix`)* | **Radix** (`SkeletonNibble16`, `Nibble16`, `Radix64`) | UUIDs, ISO dates, hex hashes, Base58/Base62/Base64 tokens |
 | **`Direct`** *(+ optional `const_prefix`)* | **Symbol** (`U8` / `U12` phrases + Token-0 `LongPrefix`) | Unsorted URLs, ARNs, free text, logs, descriptions |
 | **`Direct`** *(+ optional `const_prefix`)* | **RowLz** *(preset-dict row-local LZ77, strict `O(1)` RA)* | Multi-kilobyte JSON/HTML payloads and heterogeneous structured blobs |
 | **`Direct`** *(no prefix framing)* | **Raw** | Incompressible binary / arbitrary high-entropy UTF-8 |
@@ -169,7 +169,7 @@ Every page takes one of two physical layouts—**`WholeDictionary`** (whole-stri
 > [!TIP]
 > **Disambiguating the prefix & dictionary mechanisms:**
 > - **`WholeDictionary`** (Stage 1) deduplicates *entire repeated strings* into a recursive `DICT_PAGE` (like Parquet `RLE_DICTIONARY`).
-> - **`const_prefix` / `Delta16` / `RadixMultiPrefix`** (Stage 1) strip *page-wide*, *local adjacent (16-row)*, or *multi-bucket radix* prefixes.
+> - **`const_prefix` / `Delta16`** (Stage 1) strip *page-wide* or *local adjacent (16-row)* prefixes.
 > - **`Symbol` + `LongPrefix`** (Stage 2) is a *substring phrase table* (`1..=16 B` body phrases plus `17..=272 B` Token-0 hot prefixes) that compresses individual rows byte-by-byte.
 
 The encoder selects both stages via a `< 50 µs` zero-BPE 3-tier algebraic planner over a stratified 64-row sample, running at most one `SymbolTable::train` per framed page. For a readable pure-Python reference of the core two-stage concepts, see the [Python reference](docs/python_reference) alongside [ARCHITECTURE.md](docs/ARCHITECTURE.md).

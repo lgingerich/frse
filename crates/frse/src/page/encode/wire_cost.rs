@@ -924,7 +924,7 @@ mod tests {
         let no_wd = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
 
         // Sorted variable-length multi-level warehouse paths with >64 unique directory prefixes
-        // so `const_prefix + Delta16 + Symbol` beats `SkeletonNibble16`, `RadixMultiPrefix`, and
+        // so `const_prefix + Delta16 + Symbol` beats `SkeletonNibble16` and
         // `Direct + LongPrefix`.
         let datasets = ["events", "orders", "inventory", "clickstream", "audit-log"];
         let mut sorted_paths: Vec<Vec<u8>> = (0..512u32)

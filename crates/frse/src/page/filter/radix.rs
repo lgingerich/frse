@@ -1058,7 +1058,7 @@ fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
 }
 
 // ================================================================================================
-// Compressed-domain `RadixMultiPrefix` and `Direct + Radix` filters
+// Compressed-domain `Direct + Radix` filters
 // ================================================================================================
 
 type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);

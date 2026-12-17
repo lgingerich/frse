@@ -10,7 +10,7 @@ This guide explains **how FRSE (*Framed Residual String Encoding*) works from fi
 
 Every [`FrsePage`](../crates/frse/src/page/mod.rs) compresses a column of arbitrary byte strings (with optional SQL `NULL`s) by factoring the problem into **two orthogonal, block-uniform stages**:
 
-1. **Stage 1 — Anchor & Prefix Framing (`AnchorMode` + prefix flags):** Removes *cross-row* redundancy (duplicate whole rows via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, page-wide `const_prefix`, or multi-bucket `RadixMultiPrefix`) while keeping random access `O(1)` or bounded to a 16-row restart group.
+1. **Stage 1 — Anchor & Prefix Framing (`AnchorMode` + prefix flags):** Removes *cross-row* redundancy (duplicate whole rows via `WholeDictionary`, local adjacent prefixes via 16-row `Delta16`, or page-wide `const_prefix`) while keeping random access `O(1)` or bounded to a 16-row restart group.
 2. **Stage 2 — Uniform Block Residual Codec (`ResidualMode`):** Removes *within-row* redundancy from whatever bytes remain after Stage 1 (the *residuals*), using **one uniform codec for the entire page**.
 
 ```mermaid
@@ -20,7 +20,7 @@ flowchart LR
 
     subgraph S1["Stage 1: Anchor & Prefix Framing (AnchorMode, 2 bits)"]
         direction TB
-        DR["0: Direct<br/>Identity frame (+ optional const_prefix / RadixMultiPrefix)"]
+        DR["0: Direct<br/>Identity frame (+ optional const_prefix)"]
         D16["1: Delta16<br/>16-row restart-group prefix_lens (+ optional const_prefix)"]
         WD["2: WholeDictionary<br/>Recursive sorted-unique DICT_PAGE + 64-row MiniBlockIds"]
     end
@@ -58,18 +58,18 @@ flowchart LR
 
 ## 2. Stage 1: Anchor & Prefix Framing (`AnchorMode`)
 
-Stage 1 ([`src/page/encode/plan.rs`](../crates/frse/src/page/encode/plan.rs)) runs a `< 50 µs` zero-BPE 3-tier algebraic planner over [`AnchorSample`](../crates/frse/src/page/encode/inspect.rs): **Tier 0** (`WholeDictionary`), **Tier 1** (tail-filtered prefix-aware `Radix` across `Direct`, `const_prefix`, `RadixMultiPrefix`, and `Delta16`), and **Tier 2** (`Delta16` vs `Direct` + exact wire-floor `skip_symbol`).
+Stage 1 ([`src/page/encode/plan.rs`](../crates/frse/src/page/encode/plan.rs)) runs a `< 50 µs` zero-BPE 3-tier algebraic planner over [`AnchorSample`](../crates/frse/src/page/encode/inspect.rs): **Tier 0** (`WholeDictionary`), **Tier 1** (tail-filtered prefix-aware `Radix` across `Direct`, `const_prefix`, and `Delta16`), and **Tier 2** (`Delta16` vs `Direct` + exact wire-floor `skip_symbol`).
 
 | Tag | Mode | Best For | Selection Tier | Per-Row Metadata | Residual Stage |
 | :-: | :--- | :--- | :--- | :--- | :--- |
-| `0` | **`Direct`** | Unsorted URLs/ARNs, UUIDs, hex/Base64 tokens, prose, JSON, short or unprefixed strings | Tier 1 (`RadixFast` with optional `const_prefix` or `RadixMultiPrefix`) or Tier 2 (`Symbol` with Token-0 `LongPrefix` / `Raw`) | None (`0 B`), or `MiniBlockIds` prefix IDs under `FLAG_RADIX_MULTI_PREFIX` | Any Stage 2 mode |
+| `0` | **`Direct`** | Unsorted URLs/ARNs, UUIDs, hex/Base64 tokens, prose, JSON, short or unprefixed strings | Tier 1 (`RadixFast` with optional `const_prefix`) or Tier 2 (`Symbol` with Token-0 `LongPrefix` / `Raw`) | None (`0 B`) | Any Stage 2 mode |
 | `1` | **`Delta16`** | Sorted / locally clustered keys, URLs, timestamps, file paths, recursive `dict_page`s | Tier 1 (`Delta16 + Radix`) or Tier 2 (`Delta16 + Symbol/Raw`, beating `Direct + LongPrefix` by margin) | `[5] AUX`: 16-row restart-group `prefix_lens` (`IndexedPackedU32`) | Any Stage 2 mode |
 | `2` | **`WholeDictionary`** | Low-cardinality enums, status codes, countries, repeated tags, high-NULL columns | Tier 0: cardinality/byte/uniqueness caps + recursive `W_wd < W_framed * 0.96` | `[2] DICT_IDS`: 64-row `MiniBlockIds` (constant RLE, inline sparse, or bit-packed) | Always `Empty` |
 
 ### Details on Each Stage 1 Option
 
-#### `0: Direct` — Identity Frame (+ Optional `const_prefix` or `RadixMultiPrefix`)
-- **How it works:** Passes rows straight into Stage 2 with zero per-row prefix metadata, optionally stripping a verified page-wide `[3] CONST_PREFIX` (`FLAG_HAS_CONST_PREFIX`, with `FLAG_CONST_PREFIX_ALLOWS_EMPTY` when valid-empty/NULL rows coexist) or pairing with `FLAG_RADIX_MULTI_PREFIX` (`[5] AUX` storing `2..=256` mined row-head/outlier prefixes + `MiniBlockIds` for `Radix` tails).
+#### `0: Direct` — Identity Frame (+ Optional `const_prefix`)
+- **How it works:** Passes rows straight into Stage 2 with zero per-row prefix metadata, optionally stripping a verified page-wide `[3] CONST_PREFIX` (`FLAG_HAS_CONST_PREFIX`, with `FLAG_CONST_PREFIX_ALLOWS_EMPTY` when valid-empty/NULL rows coexist).
 - **Unsorted hot prefixes (`LongPrefix`):** When `Direct` pairs with `Symbol`, unsorted shared prefixes (`17..=272 B`, e.g. `https://api.example.com/v1/`, `arn:aws:s3:::`) are mined directly into `SymbolTable`'s Token-0 `LongPrefix` tier (`HAS_LONG_PREFIXES_FLAG = 0x80`) with zero separate anchor-ID section.
 
 #### `1: Delta16` — 16-Row Restart-Group Prefix Frame (+ Optional `const_prefix`)
@@ -170,7 +170,7 @@ Real-world structured columns are rarely 100% clean — a UUID column has occasi
 
 | Stage 1 \ Stage 2 | `Empty` | `SkeletonNibble16` | `Nibble16` | `Radix64` | `Symbol (U8/U12)` | `Raw` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Direct`** *(+ optional `const_prefix` or `RadixMultiPrefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+ `LongPrefix`) | Allowed |
+| **`Direct`** *(+ optional `const_prefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+ `LongPrefix`) | Allowed |
 | **`Delta16`** *(+ optional `const_prefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed | Allowed |
 | **`WholeDictionary`** | Always | — | — | — | *(recursive `DICT_PAGE`)* | — |
 
@@ -418,7 +418,7 @@ Suppose token 0 = "http" (len = 4), token 1 = "s://" (len = 4):
           pos += 4 ─────────────────▲
 ```
 
-The same trick applies to `WholeDictionary` (`copy_anchor_simd16` / `simd32` / `simd64` selected once per 64-row group based on `max_len`) and `const_prefix` / `RadixMultiPrefix` copies.
+The same trick applies to `WholeDictionary` (`copy_anchor_simd16` / `simd32` / `simd64` selected once per 64-row group based on `max_len`) and `const_prefix` copies.
 
 #### 3. Batched Safe Output Windows (Zero Bounds Checks Without `unsafe`)
 In safe Rust, indexing `dst[p..p + 16]` inside an inner loop normally emits a bounds check on every token. FRSE eliminates those checks cleanly:
@@ -462,9 +462,8 @@ Random access takes a specialized low-latency path rather than reusing the bulk 
 1. **`WholeDictionary`:** 1 branchless `MiniBlockIdsView::get(row_id)` lookup (`g = row_id >> 6`; constant, inline-sparse `popcount`, or single `u64` shift-and-mask) + 1 lookup into the embedded `DICT_PAGE` (`O(1)` zero-copy slice when flat).
 2. **`Direct + Symbol` ultra-fast path:** Reads `[tok_start..tok_end]` from the `IndexedPackedU32` token-offset directory and runs `symbol_table.decode_ra_tokens` directly into `dst` (handling optional `const_prefix` or Token-0 `LongPrefix`).
 3. **`Delta16` backward-skip reconstruction (`O(|row_r|)`):** Within row `r`'s 16-row restart group, walks `prefix_lens` backward to find the minimal suffix segments contributing bytes to `row[r]` and decodes only those segments straight into their target spans in `dst`.
-4. **`RadixMultiPrefix + Radix`:** Looks up `prefix_id = MiniBlockIdsView::get(row_id)` in `O(1)`, copies `prefixes[prefix_id]`, and decodes row `row_id`'s radix tail directly into `&mut dst[plen..]`.
-5. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
-6. **Vectorized range & take (`range`, `indices`, `mask` in [`src/page/decode.rs`](../crates/frse/src/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.
+4. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
+5. **Vectorized range & take (`range`, `indices`, `mask` in [`src/page/decode.rs`](../crates/frse/src/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.
 
 ---
 
