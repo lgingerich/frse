@@ -5,3 +5,7 @@ RUST_BACKTRACE = "0"
 # CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow.
 [registry]
 global-min-publish-age = "3 days"
+
+[alias]
+# Project tasks; see `cargo xtask help`.
+xtask = "run --quiet --package xtask --"
