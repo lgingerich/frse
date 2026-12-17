@@ -1203,6 +1203,11 @@ impl<'a> RadixMultiPrefixView<'a> {
     }
 
     #[inline(always)]
+    pub(super) const fn ids(&self) -> MiniBlockIdsView<'a> {
+        self.ids
+    }
+
+    #[inline(always)]
     pub(super) fn unpack_ids_group(
         &self,
         group_index: usize,

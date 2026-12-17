@@ -568,6 +568,46 @@ impl<'a> FilterScope<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DictHitShape {
+    Empty,
+    All,
+    Single(u32),
+    Range(u32, u32),
+    Set,
+}
+
+/// Classify a `DICT_PAGE` hit bitset (`0..dict_count`) so `WholeDict` projection can use SIMD
+/// `filter_id_eq` (1 hit), `filter_id_range` (contiguous span), or bulk `fill_active_valid` (all
+/// hits) instead of falling back to general `filter_hit_set`.
+fn classify_dict_hits(hit_bits: &[u64], dict_count: u32) -> DictHitShape {
+    let mut total = 0u32;
+    let mut first = u32::MAX;
+    let mut last = 0u32;
+    for (wi, &w) in hit_bits.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let base = u32::try_from(wi << BITMAP_WORD_SHIFT).expect("dict word offset fits u32");
+        if first == u32::MAX {
+            first = base + w.trailing_zeros();
+        }
+        last = base + (u64::BITS - 1 - w.leading_zeros());
+        total += w.count_ones();
+    }
+    if total == 0 {
+        DictHitShape::Empty
+    } else if total == dict_count {
+        DictHitShape::All
+    } else if total == 1 {
+        DictHitShape::Single(first)
+    } else if total == last - first + 1 {
+        DictHitShape::Range(first, last + 1)
+    } else {
+        DictHitShape::Set
+    }
+}
+
 /// Validated page-level filter context bundling [`FrsePage`], [`FilterScope`], and case mode.
 #[derive(Clone, Copy)]
 pub(super) struct PageScan<'a> {
@@ -652,12 +692,22 @@ impl<'a> PageScan<'a> {
             |s| &s.dict_hits,
             |hit_bits| {
                 eval_dict(dict_scan, hit_bits)?;
-                if hit_bits.iter().all(|&w| w == 0) {
-                    return Ok(());
+                match classify_dict_hits(hit_bits, wd.dict_count()) {
+                    DictHitShape::Empty => Ok(()),
+                    DictHitShape::All => {
+                        self.scope.fill_active_valid(wd.page.page_validity(), out);
+                        Ok(())
+                    }
+                    DictHitShape::Single(id) => self.project_whole_dict(wd, |ids, active| {
+                        ids.filter_id_eq(id, active, out);
+                    }),
+                    DictHitShape::Range(lo, hi) => self.project_whole_dict(wd, |ids, active| {
+                        ids.filter_id_range(lo..hi, active, out);
+                    }),
+                    DictHitShape::Set => self.project_whole_dict(wd, |ids, active| {
+                        ids.filter_hit_set(hit_bits, active, out);
+                    }),
                 }
-                self.project_whole_dict(wd, |ids, active| {
-                    ids.filter_hit_set(hit_bits, active, out);
-                })
             },
         )
     }
@@ -920,7 +970,7 @@ fn eval_token_verdict(
 }
 
 #[inline(always)]
-fn unpack_group_and_filter_len(
+pub(super) fn unpack_group_and_filter_len(
     lens: IndexedPackedU32<'_>,
     len_range: LenRange,
     g: usize,

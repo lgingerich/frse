@@ -3,7 +3,7 @@ use std::ops::{Bound, Range};
 
 use fearless_simd::{Level, dispatch};
 
-use super::scan::{FramedScan, LenRange, bytes_eq};
+use super::scan::{FramedScan, LenRange, bytes_eq, unpack_group_and_filter_len};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
@@ -387,8 +387,7 @@ impl FramedScan<'_> {
             if active == 0 {
                 continue;
             }
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            let mut active = len_range.filter_active(active, &rlen_buf);
+            let mut active = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
             if active == 0 {
                 continue;
             }

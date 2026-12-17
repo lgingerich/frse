@@ -224,19 +224,24 @@ impl FramedScan<'_> {
             return Ok(());
         }
         if ignore_ascii_case {
+            if let Some((&head_bytes, tail)) = needle.split_first_chunk::<8>() {
+                let (alpha_mask, target_head) = ascii_ci_head8(head_bytes);
+                self.filter_rows(out, LenRange::exact(target_len), |row| {
+                    row.split_first_chunk::<8>().is_some_and(|(&c, rest)| {
+                        (u64::from_ne_bytes(c) | alpha_mask) == target_head
+                            && rest.eq_ignore_ascii_case(tail)
+                    })
+                })
+            } else {
+                self.filter_rows(out, LenRange::exact(target_len), |row| {
+                    row.eq_ignore_ascii_case(needle)
+                })
+            }
+        } else if let Some((&head_bytes, tail)) = needle.split_first_chunk::<8>() {
+            let head = u64::from_ne_bytes(head_bytes);
             self.filter_rows(out, LenRange::exact(target_len), |row| {
-                row.eq_ignore_ascii_case(needle)
-            })
-        } else if needle.len() >= 8 {
-            let head = u64::from_ne_bytes([
-                needle[0], needle[1], needle[2], needle[3], needle[4], needle[5], needle[6],
-                needle[7],
-            ]);
-            self.filter_rows(out, LenRange::exact(target_len), |row| {
-                let rhead = u64::from_ne_bytes([
-                    row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],
-                ]);
-                rhead == head && row[8..] == needle[8..]
+                row.split_first_chunk::<8>()
+                    .is_some_and(|(&c, rest)| u64::from_ne_bytes(c) == head && rest == tail)
             })
         } else {
             self.filter_rows(out, LenRange::exact(target_len), |row| row == needle)
@@ -826,6 +831,28 @@ impl FramedScan<'_> {
     }
 }
 
+/// Precompute exact 8-byte SWAR ASCII case-insensitive equality masks `(alpha_mask, target_head)`.
+///
+/// For any 8-byte slice `c`:
+/// `(u64::from_ne_bytes(c) | alpha_mask) == target_head` holds iff `c.eq_ignore_ascii_case(&head)`.
+/// Proof: for ASCII letters `A..=Z`/`a..=z`, setting bit 5 (`0x20`) maps both cases (and no other
+/// byte value in `0..=255`) to the lowercase byte; for all other bytes, mask is `0` so equality is
+/// exact.
+#[inline(always)]
+fn ascii_ci_head8(head: [u8; 8]) -> (u64, u64) {
+    let mut mask = [0u8; 8];
+    let mut target = [0u8; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        let b = head[i];
+        let m = if b.is_ascii_alphabetic() { 0x20 } else { 0 };
+        mask[i] = m;
+        target[i] = b | m;
+        i += 1;
+    }
+    (u64::from_ne_bytes(mask), u64::from_ne_bytes(target))
+}
+
 fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
     fp: FramedPage<'_>,
     needles: &'n [&'n [u8]],
@@ -1085,4 +1112,244 @@ fn patch_rmp_in_exceptions<const IGNORE_ASCII_CASE: bool>(
         }
     }
     bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ascii_ci_head8;
+    use crate::{EncodeInput, FrseCodec};
+
+    fn bit_is_set(bitmap: &[u64], idx: usize) -> bool {
+        ((bitmap[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    fn expected_bitmap(
+        rows: &[Option<Vec<u8>>],
+        range: std::ops::Range<usize>,
+        mask: Option<&[u64]>,
+        pred: impl Fn(Option<&[u8]>) -> bool,
+    ) -> Vec<u64> {
+        let len = range.len();
+        let mut out = vec![0u64; len.div_ceil(64)];
+        for (rel, row_idx) in range.enumerate() {
+            let selected = mask.is_none_or(|m| bit_is_set(m, rel));
+            if selected && pred(rows[row_idx].as_deref()) {
+                out[rel >> 6] |= 1u64 << (rel & 63);
+            }
+        }
+        out
+    }
+
+    fn assert_eq_ne_parity(
+        page: crate::FrsePage<'_>,
+        rows: &[Option<Vec<u8>>],
+        needles: &[&[u8]],
+        ranges: &[std::ops::Range<usize>],
+    ) {
+        let mut out = vec![u64::MAX; 16];
+        for r in ranges {
+            let r_u32 = u32::try_from(r.start).expect("fits")..u32::try_from(r.end).expect("fits");
+            let words = r.len().div_ceil(64);
+            let mask_dense = vec![0xAAAA_5555_AAAA_5555u64; words];
+            let mut mask_sparse = vec![0u64; words];
+            for idx in [0usize, 5, 63] {
+                if idx < r.len() {
+                    mask_sparse[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            for mask in [
+                None,
+                Some(mask_dense.as_slice()),
+                Some(mask_sparse.as_slice()),
+            ] {
+                for &needle in needles {
+                    for ci in [false, true] {
+                        let build = || {
+                            let mut f = page.filter().with_row_range(r_u32.clone());
+                            if let Some(m) = mask {
+                                f = f.with_selection_mask(m);
+                            }
+                            if ci {
+                                f = f.ignore_ascii_case();
+                            }
+                            f
+                        };
+                        let eq_pred = |v: Option<&[u8]>| {
+                            v.is_some_and(|s| {
+                                if ci {
+                                    s.eq_ignore_ascii_case(needle)
+                                } else {
+                                    s == needle
+                                }
+                            })
+                        };
+                        let ne_pred = |v: Option<&[u8]>| {
+                            v.is_some_and(|s| {
+                                if ci {
+                                    !s.eq_ignore_ascii_case(needle)
+                                } else {
+                                    s != needle
+                                }
+                            })
+                        };
+                        out.fill(u64::MAX);
+                        build().eq(needle, &mut out).expect("eq");
+                        assert_eq!(out, expected_bitmap(rows, r.clone(), mask, eq_pred));
+
+                        out.fill(u64::MAX);
+                        build().ne(needle, &mut out).expect("ne");
+                        assert_eq!(out, expected_bitmap(rows, r.clone(), mask, ne_pred));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_ci_head8_is_exact_over_all_byte_values() {
+        for base in 0..=255u8 {
+            let head = [base; 8];
+            let (mask, target) = ascii_ci_head8(head);
+            for probe in 0..=255u8 {
+                let c = [probe; 8];
+                let swar = (u64::from_ne_bytes(c) | mask) == target;
+                assert_eq!(swar, probe.eq_ignore_ascii_case(&base));
+            }
+        }
+    }
+
+    #[test]
+    fn eq_eq_ci_ne_direct_raw_binary_and_nulls() {
+        let codec = FrseCodec::default();
+        let mut raw_rows: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut raw_slices: Vec<Vec<u8>> = Vec::new();
+        let mut raw_val = vec![0u8; 130usize.div_ceil(8)];
+        for i in 0..130usize {
+            let mut row = vec![0u8; 16];
+            row[0] = b'A' + u8::try_from(i % 26).expect("fits");
+            row[1] = b'a' + u8::try_from(i % 26).expect("fits");
+            row[2] = 0x80u8.wrapping_add(u8::try_from(i).expect("fits"));
+            row[3] = 0xFF;
+            row[4..12].copy_from_slice(&(i as u64).to_le_bytes());
+            row[12..16].copy_from_slice(b"AbCd");
+            if i % 17 == 0 {
+                raw_rows.push(None);
+                raw_slices.push(Vec::new());
+            } else {
+                raw_val[i >> 3] |= 1u8 << (i & 7);
+                raw_rows.push(Some(row.clone()));
+                raw_slices.push(row);
+            }
+        }
+        let raw_refs: Vec<&[u8]> = raw_slices.iter().map(Vec::as_slice).collect();
+        let raw_buf = codec
+            .encode_with(EncodeInput::slices(&raw_refs).with_validity(&raw_val))
+            .expect("encode raw");
+        let target_raw = raw_slices[5].clone();
+        let mut target_raw_flipped = target_raw.clone();
+        target_raw_flipped[0] ^= 0x20;
+        target_raw_flipped[12] ^= 0x20;
+        assert_eq_ne_parity(
+            raw_buf.as_page(),
+            &raw_rows,
+            &[
+                b"",
+                b"short",
+                &target_raw,
+                &target_raw_flipped,
+                b"\x80\xffnot_present_16",
+            ],
+            &[0..130, 0..1, 7..71, 63..129],
+        );
+    }
+
+    #[test]
+    fn eq_eq_ci_ne_whole_dict_hit_shapes() {
+        let codec = FrseCodec::default();
+        let vocab: [&[u8]; 6] = [
+            b"Alpha/01",
+            b"ALPHA/01",
+            b"alpha/01",
+            b"Beta/02",
+            b"gamma/03",
+            b"GAMMA/03",
+        ];
+        let mut wd_rows = Vec::new();
+        let mut wd_slices = Vec::new();
+        for i in 0..200usize {
+            let s = vocab[i % vocab.len()].to_vec();
+            wd_rows.push(Some(s.clone()));
+            wd_slices.push(s);
+        }
+        let wd_refs: Vec<&[u8]> = wd_slices.iter().map(Vec::as_slice).collect();
+        let wd_buf = codec.encode(&wd_refs).expect("encode whole_dict");
+        assert_eq_ne_parity(
+            wd_buf.as_page(),
+            &wd_rows,
+            &[
+                b"",
+                b"Alpha/01",
+                b"aLpHa/01",
+                b"Beta/02",
+                b"beta/02",
+                b"GAMMA/03",
+                b"missing",
+                b"\xc3\xa9",
+            ],
+            &[0..200, 1..65, 13..140],
+        );
+    }
+
+    #[test]
+    fn eq_eq_ci_ne_radix_and_multi_prefix_const_len_fast_paths() {
+        let codec = FrseCodec::default();
+        let mut hex_rows = Vec::new();
+        let mut hex_slices = Vec::new();
+        let mut rmp_rows = Vec::new();
+        let mut rmp_slices = Vec::new();
+        let prefixes = ["usr_", "USR_", "ord_", "txn_"];
+        for i in 0..140usize {
+            let h = format!("{:016x}{:016x}", i as u64 * 0x9E37_79B9, i as u64 ^ 0xCAFE);
+            hex_rows.push(Some(h.as_bytes().to_vec()));
+            hex_slices.push(h.as_bytes().to_vec());
+
+            let p = prefixes[i % prefixes.len()];
+            let r = format!("{p}{h}");
+            rmp_rows.push(Some(r.as_bytes().to_vec()));
+            rmp_slices.push(r.as_bytes().to_vec());
+        }
+        let hex_refs: Vec<&[u8]> = hex_slices.iter().map(Vec::as_slice).collect();
+        let hex_buf = codec.encode(&hex_refs).expect("encode hex");
+        let hex_target = hex_slices[70].clone();
+        let hex_upper: Vec<u8> = hex_target.iter().map(u8::to_ascii_uppercase).collect();
+        assert_eq_ne_parity(
+            hex_buf.as_page(),
+            &hex_rows,
+            &[
+                b"",
+                b"short",
+                &hex_target,
+                &hex_upper,
+                b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            ],
+            &[0..140, 0..1, 5..70, 64..135],
+        );
+
+        let rmp_refs: Vec<&[u8]> = rmp_slices.iter().map(Vec::as_slice).collect();
+        let rmp_buf = codec.encode(&rmp_refs).expect("encode rmp");
+        let rmp_target = rmp_slices[70].clone();
+        let rmp_upper: Vec<u8> = rmp_target.iter().map(u8::to_ascii_uppercase).collect();
+        assert_eq_ne_parity(
+            rmp_buf.as_page(),
+            &rmp_rows,
+            &[
+                b"",
+                b"usr_",
+                &rmp_target,
+                &rmp_upper,
+                b"ord_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            ],
+            &[0..140, 3..68, 63..139],
+        );
+    }
 }
