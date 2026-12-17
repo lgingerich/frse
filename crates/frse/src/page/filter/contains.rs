@@ -794,14 +794,20 @@ impl FramedScan<'_> {
                     verify_row,
                 );
             }),
-            SymbolWidth::U12 => dispatch_u12_tier!(cfg.table.table_capacity(), N => {
-                self.run_direct_nfa_group_loop_with::<false>(
-                    (cfg, is_exact),
-                    (lens, sym_view),
-                    out,
-                    |stream, toks, state| cfg.nfa.scan_u12_tier_find::<N>(stream, toks, state),
-                    verify_row,
-                );
+            SymbolWidth::U12 => dispatch!(Level::new(), simd => {
+                let u12_simd = cfg.nfa.u12_simd(simd);
+                dispatch_u12_tier!(cfg.table.table_capacity(), N => {
+                    self.run_direct_nfa_group_loop_with::<false>(
+                        (cfg, is_exact),
+                        (lens, sym_view),
+                        out,
+                        |stream, toks, state| {
+                            cfg.nfa
+                                .scan_u12_tier_find_simd::<_, N>(simd, &u12_simd, stream, toks, state)
+                        },
+                        verify_row,
+                    );
+                });
             }),
         }
     }
