@@ -1786,11 +1786,9 @@ fn decode_direct_symbol_range(
     out: RangeOut<'_>,
 ) -> u32 {
     let mut write_off = 0u32;
-    let mut nonempty_rows = 0usize;
     let mut out_row = 0usize;
     for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
         for &rlen in chunk {
-            nonempty_rows += usize::from(rlen > 0);
             write_off += rlen;
             out_row += 1;
             out.row_offsets[out_row] = write_off;
@@ -1811,13 +1809,17 @@ fn decode_direct_symbol_range(
                 out.row_offsets,
             );
         } else {
-            let row_count = range.end - range.start;
-            let total_suf = total_out - nonempty_rows * cp.len();
-            if row_count >= 16 && total_suf >= SYMBOL_4Q_MIN_BYTES {
-                decode_direct_symbol_cp_4q(simd, table, sym_view, cp, range, out);
-            } else {
-                decode_direct_symbol_prefixed(simd, table, sym_view, cp, range, out);
-            }
+            decode_direct_symbol_prefixed(
+                simd,
+                table,
+                sym_view,
+                cp,
+                range,
+                RangeOut {
+                    output: &mut out.output[..total_out],
+                    row_offsets: out.row_offsets,
+                },
+            );
         }
     });
     write_off
@@ -1846,110 +1848,6 @@ fn decode_direct_symbol_plain<S: Simd>(
 }
 
 #[inline]
-fn cp_range_suffix_bytes(row_offsets: &[u32], cp_len: usize, rows: Range<usize>) -> usize {
-    let mut nonempty = 0usize;
-    for i in rows.clone() {
-        nonempty += usize::from(row_offsets[i + 1] > row_offsets[i]);
-    }
-    (row_offsets[rows.end] - row_offsets[rows.start]) as usize - nonempty * cp_len
-}
-
-fn decode_direct_symbol_cp_4q<S: Simd>(
-    simd: S,
-    table: &SymbolTable,
-    sym_view: SymbolPayloadView<'_>,
-    cp: &[u8],
-    range: Range<usize>,
-    out: RangeOut<'_>,
-) {
-    let RangeOut {
-        output,
-        row_offsets,
-    } = out;
-    let row_count = range.end - range.start;
-    let cp_len = cp.len();
-    let mut suf_scratch = Vec::new();
-    let mut tile_start = 0usize;
-
-    while tile_start < row_count {
-        let mut tile_end = tile_start;
-        let mut tile_suf = 0usize;
-        while tile_end < row_count {
-            let rlen = (row_offsets[tile_end + 1] - row_offsets[tile_end]) as usize;
-            tile_suf += rlen.saturating_sub(cp_len);
-            tile_end += 1;
-            if tile_suf >= SYMBOL_SCRATCH_TILE_BYTES_MAX && row_count - tile_end >= 16 {
-                break;
-            }
-        }
-        suf_scratch.resize(tile_suf, 0);
-        decode_symbol_4q_or_span(
-            simd,
-            table,
-            sym_view,
-            range.start + tile_start..range.start + tile_end,
-            &mut suf_scratch[..tile_suf],
-            |n| {
-                (n >= 16).then(|| {
-                    let (q1, q2, q3) = (n / 4, n / 2, (n * 3) / 4);
-                    let s0 =
-                        cp_range_suffix_bytes(row_offsets, cp_len, tile_start..tile_start + q1);
-                    let s1 = cp_range_suffix_bytes(
-                        row_offsets,
-                        cp_len,
-                        tile_start + q1..tile_start + q2,
-                    );
-                    let s2 = cp_range_suffix_bytes(
-                        row_offsets,
-                        cp_len,
-                        tile_start + q2..tile_start + q3,
-                    );
-                    ([q1, q2, q3], [s0, s1, s2])
-                })
-            },
-        );
-        scatter_cp_tile(
-            cp,
-            tile_start..tile_end,
-            &suf_scratch[..tile_suf],
-            output,
-            row_offsets,
-        );
-        tile_start = tile_end;
-    }
-}
-
-#[inline]
-fn scatter_cp_tile(
-    cp: &[u8],
-    tile: Range<usize>,
-    suf_bytes: &[u8],
-    output: &mut [u8],
-    row_offsets: &[u32],
-) {
-    let cp_len = cp.len();
-    let mut suf_pos = 0usize;
-    for i in tile {
-        let row_start = row_offsets[i] as usize;
-        let row_end = row_offsets[i + 1] as usize;
-        if row_end > row_start {
-            output[row_start..row_start + cp_len].copy_from_slice(cp);
-            let body_len = row_end - row_start - cp_len;
-            if body_len > 0 {
-                output[row_start + cp_len..row_end]
-                    .copy_from_slice(&suf_bytes[suf_pos..suf_pos + body_len]);
-                suf_pos += body_len;
-            }
-        }
-    }
-    assert_eq!(
-        suf_pos,
-        suf_bytes.len(),
-        "const_prefix tile scatter must consume every decoded suffix byte"
-    );
-}
-
-#[inline]
 fn decode_direct_symbol_prefixed<S: Simd>(
     simd: S,
     table: &SymbolTable,
@@ -1959,33 +1857,24 @@ fn decode_direct_symbol_prefixed<S: Simd>(
     out: RangeOut<'_>,
 ) {
     let mut cur_row = range.start;
-    let mut out_idx = 0usize;
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    while cur_row < range.end {
-        let g = cur_row >> 6;
-        let lane = cur_row & 63;
-        let glen = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-        let take = (glen - lane).min(range.end - cur_row);
-        for idx in lane..lane + take {
-            let row_start = out.row_offsets[out_idx] as usize;
-            let row_end = out.row_offsets[out_idx + 1] as usize;
-            if row_end > row_start {
-                if !cp.is_empty() {
-                    out.output[row_start..row_start + cp.len()].copy_from_slice(cp);
-                }
-                if row_end > row_start + cp.len() {
-                    table.decode_row_tokens_simd(
-                        simd,
-                        sym_view.stream,
-                        tok_offs[idx]..tok_offs[idx + 1],
-                        &mut out.output[row_start + cp.len()..row_end],
-                    );
-                }
+    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    table.decode_prefixed_rows_simd(
+        simd,
+        (sym_view.stream, cp),
+        (out.output, out.row_offsets),
+        |tok_offs| {
+            if cur_row >= range.end {
+                return 0;
             }
-            out_idx += 1;
-        }
-        cur_row += take;
-    }
+            let g = cur_row >> 6;
+            let lane = cur_row & 63;
+            let glen = sym_view.unpack_group_tok_offsets(g, &mut raw_offs);
+            let take = (glen - lane).min(range.end - cur_row);
+            tok_offs[..=take].copy_from_slice(&raw_offs[lane..=lane + take]);
+            cur_row += take;
+            take
+        },
+    );
 }
 
 #[derive(Clone, Copy)]

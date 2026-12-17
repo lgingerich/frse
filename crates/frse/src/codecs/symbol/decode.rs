@@ -317,6 +317,146 @@ impl SymbolTable {
         );
     }
 
+    /// Decode `const_prefix`-framed rows directly into `output` (zero intermediate scratch buffer
+    /// or second-pass scatter) with `SymbolWidth`, `U12` tier `N`, and `has_long_prefixes` hoisted
+    /// once across the entire range.
+    ///
+    /// `next_group` populates `tok_offs[0..=count]` with token boundaries for the next chunk of
+    /// rows (`<= 64`) and returns `count` (`0` when exhausted).
+    #[inline(always)]
+    pub(crate) fn decode_prefixed_rows_simd<S: Simd>(
+        &self,
+        simd: S,
+        (payload, cp): (&[u8], &[u8]),
+        (output, row_offsets): (&mut [u8], &[u32]),
+        next_group: impl FnMut(&mut [usize; 65]) -> usize,
+    ) {
+        if self.has_long_prefixes() {
+            self.decode_prefixed_rows_dispatch::<S, true>(
+                simd,
+                (payload, cp),
+                (output, row_offsets),
+                next_group,
+            );
+        } else {
+            self.decode_prefixed_rows_dispatch::<S, false>(
+                simd,
+                (payload, cp),
+                (output, row_offsets),
+                next_group,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn decode_prefixed_rows_dispatch<S: Simd, const HAS_LP: bool>(
+        &self,
+        simd: S,
+        (payload, cp): (&[u8], &[u8]),
+        out: (&mut [u8], &[u32]),
+        next_group: impl FnMut(&mut [usize; 65]) -> usize,
+    ) {
+        let emitter = SimdEmitter(simd);
+        match self.width {
+            SymbolWidth::U8 => {
+                self.decode_prefixed_rows_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    |toks, dst, exact| {
+                        if exact {
+                            let _ = self.decode_u8_stream::<true, _>(emitter, &payload[toks], dst);
+                        } else {
+                            let _ = self.decode_u8_stream::<false, _>(emitter, &payload[toks], dst);
+                        }
+                    },
+                );
+            }
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                self.decode_prefixed_rows_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    |toks, dst, exact| {
+                        if exact {
+                            let _ = self.decode_u12_stream_tier::<N, true, _>(
+                                emitter, payload, toks, dst,
+                            );
+                        } else {
+                            let _ = self.decode_u12_stream_tier::<N, false, _>(
+                                emitter, payload, toks, dst,
+                            );
+                        }
+                    },
+                );
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn decode_prefixed_rows_inner<S: Simd, const HAS_LP: bool>(
+        &self,
+        simd: S,
+        (payload, cp): (&[u8], &[u8]),
+        (output, row_offsets): (&mut [u8], &[u32]),
+        mut next_group: impl FnMut(&mut [usize; 65]) -> usize,
+        mut decode_body: impl FnMut(Range<usize>, &mut [u8], bool),
+    ) {
+        let cp_len = cp.len();
+        let cp_vec = (cp_len <= 16).then(|| {
+            let mut pad = [0u8; 16];
+            pad[..cp_len].copy_from_slice(cp);
+            u8x16::from_slice(simd, &pad)
+        });
+        let out_len = output.len();
+        let mut tok_offs = [0usize; 65];
+        let mut out_idx = 0usize;
+
+        while let count = next_group(&mut tok_offs)
+            && count > 0
+        {
+            for idx in 0..count {
+                let row_start = row_offsets[out_idx] as usize;
+                let row_end = row_offsets[out_idx + 1] as usize;
+                out_idx += 1;
+                if row_end <= row_start {
+                    continue;
+                }
+                let body_start = row_start + cp_len;
+                if let Some(vec) = cp_vec
+                    && row_start + 16 <= out_len
+                {
+                    vec.store_slice(&mut output[row_start..row_start + 16]);
+                } else if cp_len > 0 {
+                    output[row_start..body_start].copy_from_slice(cp);
+                }
+                if row_end <= body_start || self.body_count == 0 {
+                    continue;
+                }
+                let toks = tok_offs[idx]..tok_offs[idx + 1];
+                if toks.is_empty() {
+                    continue;
+                }
+                let (lp_written, rest_tokens) = if HAS_LP {
+                    self.decode_prefix_long_token0(payload, toks, &mut output[body_start..row_end])
+                } else {
+                    (0, toks)
+                };
+                if rest_tokens.is_empty() {
+                    continue;
+                }
+                let rest_start = body_start + lp_written;
+                if row_end + 16 <= out_len {
+                    decode_body(rest_tokens, &mut output[rest_start..], false);
+                } else {
+                    decode_body(rest_tokens, &mut output[rest_start..row_end], true);
+                }
+            }
+        }
+    }
+
     /// Read a single token code (`U8` or `U12`) at `token_index` from `payload`.
     #[inline(always)]
     #[must_use]
