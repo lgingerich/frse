@@ -582,6 +582,43 @@ impl FramedScan<'_> {
         }
     }
 
+    /// Fast path for plain `Direct + Raw` (`plens.is_none() && cp.is_empty()`), avoiding
+    /// monomorphizing `Delta16` / `Symbol` / `Radix` / `RowLz` scanners when callers specialize
+    /// short byte-slice predicates by needle length.
+    pub(super) fn try_filter_direct_raw_nocp(
+        self,
+        len_range: LenRange,
+        out: &mut [u64],
+        pred: impl FnMut(&[u8]) -> bool,
+    ) -> Result<bool, FrseError> {
+        let ResidualLayout::Raw { payload } = self.fp.layout.residuals else {
+            return Ok(false);
+        };
+        if self.fp.delta16_prefix_lens()?.is_some() || !self.fp.const_prefix().is_empty() {
+            return Ok(false);
+        }
+        let lens = self.fp.row_lens()?;
+        let raw_view = self.fp.raw_view(payload)?;
+        let mut matcher = RowMatcher::new(len_range, pred);
+        if let Some(const_len) = lens.constant_value() {
+            if len_range.matches(const_len) {
+                self.scan_raw_const_len(raw_view.data, const_len as usize, out, &mut matcher);
+            }
+            return Ok(true);
+        }
+        let mut gbuf = GroupLens::new();
+        let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut offs);
+            *out_word = matcher.scan_direct_raw_nocp(active, &gbuf.rlens, raw_view.data, &offs);
+        }
+        Ok(true)
+    }
+
     fn filter_raw<P: FnMut(&[u8]) -> bool>(
         self,
         lens: IndexedPackedU32<'_>,

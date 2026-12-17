@@ -1061,6 +1061,43 @@ pub(super) fn bytes_contains(haystack: &[u8], needle: &[u8], ignore_ascii_case: 
     }
 }
 
+/// For any 4-byte slice `c`:
+/// `(u32::from_ne_bytes(c) | alpha_mask) == target_word` holds iff `c.eq_ignore_ascii_case(&word)`.
+/// Proof: for ASCII letters `A..=Z`/`a..=z`, setting bit 5 (`0x20`) maps both cases (and no other
+/// byte value in `0..=255`) to the lowercase byte; for all other bytes, mask is `0` so equality is
+/// exact.
+#[inline(always)]
+pub(super) fn ascii_ci_word4(word: [u8; 4]) -> (u32, u32) {
+    let mut mask = [0u8; 4];
+    let mut target = [0u8; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let b = word[i];
+        let m = if b.is_ascii_alphabetic() { 0x20 } else { 0 };
+        mask[i] = m;
+        target[i] = b | m;
+        i += 1;
+    }
+    (u32::from_ne_bytes(mask), u32::from_ne_bytes(target))
+}
+
+/// For any 8-byte slice `c`:
+/// `(u64::from_ne_bytes(c) | alpha_mask) == target_word` holds iff `c.eq_ignore_ascii_case(&word)`.
+#[inline(always)]
+pub(super) fn ascii_ci_word8(word: [u8; 8]) -> (u64, u64) {
+    let mut mask = [0u8; 8];
+    let mut target = [0u8; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        let b = word[i];
+        let m = if b.is_ascii_alphabetic() { 0x20 } else { 0 };
+        mask[i] = m;
+        target[i] = b | m;
+        i += 1;
+    }
+    (u64::from_ne_bytes(mask), u64::from_ne_bytes(target))
+}
+
 /// True iff some non-empty suffix of `cp` equals a strict prefix of `needle`, so `needle` could
 /// span across the `cp | body` boundary.
 #[inline]

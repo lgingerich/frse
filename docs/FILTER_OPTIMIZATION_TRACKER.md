@@ -26,7 +26,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 2 | **Equality & Inequality (`eq`, `eq_ci`, `ne`)** | `page/filter/eq_in.rs`, `page/filter/radix.rs`, `page/filter/scan.rs`, `codecs/mini_block.rs` | `eq/*`, `eq_ci/*`, `ne/*` | `done` | `122.8 µs / 99.7 µs / 45.9 µs / 21.4 µs` | `8.66 µs / 11.2 µs / 13.7 µs / 6.62 µs` | **`-93.0%` / `-88.7%` / `-70.2%` / `-69.1%`** |
 | 3 | **`IN`-List Membership & `NeedleSet` (`in_values` small/large)** | `page/filter/eq_in.rs`, `page/filter/needle_set.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `in_small/*`, `in_large/*` | `done` | `185.2 µs / 172.0 µs / 170.9 µs / 21.9 µs` | `24.9 µs / 31.0 µs / 35.1 µs / 8.27 µs` | **`-86.6%` / `-82.0%` / `-79.5%` / `-62.3%`** |
 | 4 | **Range Comparisons (`lt`, `le`, `gt`, `ge`, `between`)** | `page/filter/range.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `range_lt/*`, `range_between/*` | `done` | `118.6 µs / 160.9 µs / 66.9 µs / 25.6 µs` | `9.79 µs / 26.4 µs / 10.7 µs / 17.4 µs` | **`-91.7%` / `-83.6%` / `-84.0%` / `-32.0%`** |
-| 5 | **Prefix & Suffix (`starts_with`, `ends_with`)** | `page/filter/prefix_suffix.rs` | `starts_with/*`, `ends_with/*` | `pending` | — | — | — |
+| 5 | **Prefix & Suffix (`starts_with`, `ends_with`)** | `page/filter/prefix_suffix.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/symbol/query.rs` | `starts_with/*`, `ends_with/*` | `done` | `115.1 µs / 47.8 µs / 110.1 µs / 22.7 µs` | `9.54 µs / 8.99 µs / 14.29 µs / 12.66 µs` | **`-91.7%` / `-81.2%` / `-87.0%` / `-44.1%`** |
 | 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs` | `contains_short/*`, `contains_long/*` | `pending` | — | — | — |
 | 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `pending` | — | — | — |
 | 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs` | `*/delta16_symbol` | `pending` | — | — | — |
@@ -188,12 +188,41 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 5. Prefix & Suffix (`starts_with`, `ends_with`)
-- **Files:** `crates/frse/src/page/filter/prefix_suffix.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/page/filter/prefix_suffix.rs`, `crates/frse/src/page/filter/radix.rs`, `crates/frse/src/page/filter/fallback.rs`, `crates/frse/src/page/filter/scan.rs`, `crates/frse/src/page/filter/eq_in.rs`, `crates/frse/src/codecs/symbol/query.rs`
+- **Status:** Done
+- **Baseline (`item5-sw-ab.a`, `item5-ew-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to macOS `StorageManagementService` / `ApplicationsStorageExtension`):**
+  - `starts_with/radix_multi_prefix`: `9.11 GB/s (115.08 us)` | `ends_with`: `9.53 GB/s (110.06 us)`
+  - `starts_with/radix_radix64`: `8.87 GB/s (118.21 us)` | `ends_with`: `8.81 GB/s (119.05 us)`
+  - `starts_with/radix_nibble16`: `12.81 GB/s (81.85 us)` | `ends_with`: `13.22 GB/s (79.31 us)`
+  - `starts_with/radix_skeleton`: `14.73 GB/s (71.18 us)` | `ends_with`: `14.89 GB/s (70.45 us)`
+  - `starts_with/raw`: `21.93 GB/s (47.81 us)` | `ends_with`: `21.89 GB/s (47.91 us)`
+  - `starts_with/direct_symbol`: `52.66 GB/s (19.91 us)` | `ends_with`: `46.30 GB/s (22.65 us)`
+  - `starts_with/row_lz`: `616.94 GB/s (1.70 us)` | `ends_with`: `104.44 GB/s (10.05 us)`
+  - `starts_with/whole_dict`: `153.15 GB/s (6.85 us)` | `ends_with`: `119.08 GB/s (8.81 us)`
+  - `starts_with/delta16_symbol`: `21.93 GB/s (47.82 us)` | `ends_with`: `21.26 GB/s (49.33 us)`
+- **Profile / Hotspots:**
+  - `starts_with/raw` & `ends_with/raw`: `54.9–58.8%` `_platform_memcmp` + `11.1–14.1%` `DYLD-STUB$$memcmp` (**69–70% in libc `memcmp`**) on `< 8`-byte affixes, plus `[row[0], ..., row[7]]` 8-bounds-check pattern on `>= 8`-byte affixes.
+  - `starts_with/radix_nibble16`, `radix_radix64`, `ends_with/radix_*`: `58–63%` per-lane `RadixFirstProbe`/`RadixLastProbe` loops + `33–35%` `RadixGroupCtx::compute_group_spans` (unpacking `ROW_LENS` and spans on clean constant-length pages).
+  - `starts_with/radix_multi_prefix` & `ends_with/radix_multi_prefix`: `34–35%` `scan_rmp_radix_groups` / `filter_ends_with_direct_radix` + `30–34%` `RadixMultiPrefixView::fill_res_lens` + `22%` `compute_group_spans`.
+  - `starts_with/direct_symbol` & `ends_with/direct_symbol`: `44–48%` `scan_direct_symbol_verdicts` + `31–37%` `util::wire` (`ROW_LENS` + `TOK_LENS` unpacking) + `11–12%` `unpack_group_tok_offsets` + `5–6%` `indexed_packed`.
+  - `ends_with/row_lz` (mixed-page `Symbol` undecided tail): `44.0%` `_platform_memcmp` + `31.0%` `early_exit_ends_with` comparing `1..=16`-byte phrases via libc `memcmp`.
+- **Assembly Findings:**
+  - Initial length-specialized closures passed directly to `FramedScan::filter_rows` triggered 22 monomorphizations of `filter_delta16_symbol_tiled_in_place` (~19k instructions each); routing length-specialized matchers exclusively through `FramedScan::try_filter_direct_raw_nocp` while keeping single-monomorphization `ExactPrefix`/`CiPrefix`/`ExactSuffix`/`CiSuffix` enums for general `filter_rows` eliminated all `Delta16` bloat and delivered `117–120 GB/s` on `Direct + Raw`.
+- **Changes & Verified Delta (`item5-sw-ab`, `item5-ew-ab`, 6 rounds paired A/B):**
+  - Added 4-way unrolled fixed-stride `scan_fixed_stride_last_probe_groups` (`RadixLastProbe` with hoisted `Nibble16` parity and `Radix64` `res_len & 3`) and clean `const_len` fast paths to `filter_starts_with_direct_radix`, `filter_ends_with_direct_radix` (covering both plain `Direct + Radix` and `RadixMultiPrefix` when `res_len >= suffix.len()`), and `filter_starts_with_radix_multi_prefix` (SIMD `MiniBlockIdsView` prefix pre-filter + single fixed-stride `RadixFirstProbe` pass), plus `unpack_group_and_filter_len` in general variable-length paths.
+  - Added branchless, width-hoisted (`SymbolWidth::U8` vs `U12`), zero-`ROW_LENS` `scan_symbol_token_verdicts` for `Direct + Symbol` `starts_with` and non-straddling `ends_with` (`!cp_can_straddle_suffix`), keeping `scan_direct_symbol_verdicts` precheck only when `const_prefix` can straddle `suffix`.
+  - Added inline zero-`memcmp` `ExactPrefix`/`CiPrefix`/`ExactSuffix`/`CiSuffix` matchers (using `first_chunk`/`last_chunk` and shared SWAR `ascii_ci_word4`/`ascii_ci_word8` in `scan.rs`) dispatched via `FramedScan::try_filter_direct_raw_nocp` for plain `Direct + Raw` and single-monomorphization `filter_rows` otherwise.
+  - Added inline `short_slice_eq` for `1..=16`-byte symbol phrases in `SymbolTable::{early_exit_eq, early_exit_starts_with, early_exit_ends_with}` (`codecs/symbol/query.rs`) and reused `QUERY_SCRATCH.packed_needle` for `WholeDict::starts_with` upper-bound computation.
+  - **Paired A/B deltas vs `item5-before` (`starts_with` / `ends_with`):**
+    - `radix_multi_prefix`: `115.08 → 9.54 us` (**`-91.7%`**, 12.1×, `109.92 GB/s`) / `110.06 → 14.29 us` (**`-87.0%`**, 7.7×, `73.39 GB/s`)
+    - `raw`: `47.81 → 8.99 us` (**`-81.2%`**, 5.3×, `116.64 GB/s`) / `47.91 → 8.74 us` (**`-81.8%`**, 5.5×, `120.02 GB/s`)
+    - `radix_nibble16`: `81.85 → 17.14 us` (**`-79.1%`**, 4.8×, `61.17 GB/s`) / `79.31 → 16.01 us` (**`-79.8%`**, 5.0×, `65.49 GB/s`)
+    - `radix_skeleton`: `71.18 → 15.55 us` (**`-78.2%`**, 4.6×, `67.45 GB/s`) / `70.45 → 14.69 us` (**`-79.1%`**, 4.8×, `71.39 GB/s`)
+    - `radix_radix64`: `118.21 → 26.80 us` (**`-77.3%`**, 4.4×, `39.12 GB/s`) / `119.05 → 25.06 us` (**`-79.0%`**, 4.8×, `41.84 GB/s`)
+    - `direct_symbol`: `19.91 → 12.34 us` (**`-38.0%`**, 1.6×, `84.97 GB/s`) / `22.65 → 12.66 us` (**`-44.1%`**, 1.8×, `82.86 GB/s`)
+    - `row_lz`: `1.70 → 1.24 us` (**`-27.3%`**, `849.14 GB/s`) / `10.05 → 6.90 us` (**`-31.3%`**, `152.11 GB/s`)
+    - `whole_dict`: `6.85 → 6.81 us` (`-0.6% ~`, `154.05 GB/s`) / `8.81 → 8.68 us` (**`-1.5%`**, `120.86 GB/s`)
+    - `delta16_symbol`: `47.82 → 47.64 us` (`-0.4% ~`) / `49.33 → 50.26 us` (`+1.9%`, untouched layout; Item #8)
 
 ---
 

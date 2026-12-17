@@ -9,8 +9,8 @@ use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
 };
 use super::scan::{
-    DictHitShape, FramedScan, LenRange, PageScan, TokenProbe, bytes_eq, classify_dict_hits,
-    unpack_group_and_filter_len, with_query_scratch,
+    DictHitShape, FramedScan, LenRange, PageScan, TokenProbe, ascii_ci_word8, bytes_eq,
+    classify_dict_hits, unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::radix::RadixExceptions;
@@ -240,7 +240,7 @@ impl FramedScan<'_> {
         }
         if ignore_ascii_case {
             if let Some((&head_bytes, tail)) = needle.split_first_chunk::<8>() {
-                let (alpha_mask, target_head) = ascii_ci_head8(head_bytes);
+                let (alpha_mask, target_head) = ascii_ci_word8(head_bytes);
                 self.filter_rows(out, LenRange::exact(target_len), |row| {
                     row.split_first_chunk::<8>().is_some_and(|(&c, rest)| {
                         (u64::from_ne_bytes(c) | alpha_mask) == target_head
@@ -1087,26 +1087,6 @@ fn classify_radix_in_lanes(
 
 /// Precompute exact 8-byte SWAR ASCII case-insensitive equality masks `(alpha_mask, target_head)`.
 ///
-/// For any 8-byte slice `c`:
-/// `(u64::from_ne_bytes(c) | alpha_mask) == target_head` holds iff `c.eq_ignore_ascii_case(&head)`.
-/// Proof: for ASCII letters `A..=Z`/`a..=z`, setting bit 5 (`0x20`) maps both cases (and no other
-/// byte value in `0..=255`) to the lowercase byte; for all other bytes, mask is `0` so equality is
-/// exact.
-#[inline(always)]
-fn ascii_ci_head8(head: [u8; 8]) -> (u64, u64) {
-    let mut mask = [0u8; 8];
-    let mut target = [0u8; 8];
-    let mut i = 0usize;
-    while i < 8 {
-        let b = head[i];
-        let m = if b.is_ascii_alphabetic() { 0x20 } else { 0 };
-        mask[i] = m;
-        target[i] = b | m;
-        i += 1;
-    }
-    (u64::from_ne_bytes(mask), u64::from_ne_bytes(target))
-}
-
 fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
     fp: FramedPage<'_>,
     needles: &'n [&'n [u8]],
@@ -1374,7 +1354,7 @@ fn patch_rmp_in_exceptions<const IGNORE_ASCII_CASE: bool>(
 #[cfg(test)]
 mod tests {
     use super::super::tests::expected_bitmap;
-    use super::ascii_ci_head8;
+    use super::ascii_ci_word8;
     use crate::{EncodeInput, FrseCodec};
 
     fn assert_eq_ne_parity(
@@ -1446,7 +1426,7 @@ mod tests {
     fn ascii_ci_head8_is_exact_over_all_byte_values() {
         for base in 0..=255u8 {
             let head = [base; 8];
-            let (mask, target) = ascii_ci_head8(head);
+            let (mask, target) = ascii_ci_word8(head);
             for probe in 0..=255u8 {
                 let c = [probe; 8];
                 let swar = (u64::from_ne_bytes(c) | mask) == target;

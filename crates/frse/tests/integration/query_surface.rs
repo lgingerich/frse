@@ -2956,3 +2956,362 @@ fn range_fast_paths_edge_cases_match_reference() {
         verify_range_bounds_suite(name, wd_blk.as_page(), &wd_rows, wd_bounds);
     }
 }
+
+fn verify_affix_suite(
+    label: &str,
+    page: FrsePage<'_>,
+    rows: &[Option<Vec<u8>>],
+    prefixes: &[&[u8]],
+    suffixes: &[&[u8]],
+) {
+    let n = rows.len();
+    let ranges: &[std::ops::Range<usize>] = &[0..n, 0..1.min(n), 3..n.saturating_sub(5).max(3)];
+    let mut out = Vec::new();
+    for range in ranges {
+        if range.start >= range.end {
+            continue;
+        }
+        let rlen = range.end - range.start;
+        let dense_mask = vec![u64::MAX; rlen.div_ceil(64)];
+        let mut sparse_mask = vec![0u64; rlen.div_ceil(64)];
+        for i in (0..rlen).step_by(17) {
+            sparse_mask[i / 64] |= 1u64 << (i % 64);
+        }
+        for mask in [
+            None,
+            Some(dense_mask.as_slice()),
+            Some(sparse_mask.as_slice()),
+        ] {
+            for &ci in &[false, true] {
+                for &p in prefixes {
+                    let u32_range =
+                        u32::try_from(range.start).unwrap()..u32::try_from(range.end).unwrap();
+                    let mut f = page.filter().with_row_range(u32_range);
+                    if let Some(m) = mask {
+                        f = f.with_selection_mask(m);
+                    }
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    f.starts_with(p, &mut out).unwrap();
+                    for (local_i, row_opt) in rows[range.clone()].iter().enumerate() {
+                        let mask_ok =
+                            mask.is_none_or(|m| ((m[local_i / 64] >> (local_i % 64)) & 1) != 0);
+                        let expected = mask_ok
+                            && row_opt.as_ref().is_some_and(|r| {
+                                r.len() >= p.len()
+                                    && if ci {
+                                        r[..p.len()].eq_ignore_ascii_case(p)
+                                    } else {
+                                        &r[..p.len()] == p
+                                    }
+                            });
+                        let got = ((out[local_i / 64] >> (local_i % 64)) & 1) != 0;
+                        assert_eq!(
+                            got,
+                            expected,
+                            "{label} starts_with ci={ci} p={p:?} range={range:?} row={}",
+                            range.start + local_i
+                        );
+                    }
+                }
+                for &s in suffixes {
+                    let u32_range =
+                        u32::try_from(range.start).unwrap()..u32::try_from(range.end).unwrap();
+                    let mut f = page.filter().with_row_range(u32_range);
+                    if let Some(m) = mask {
+                        f = f.with_selection_mask(m);
+                    }
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    f.ends_with(s, &mut out).unwrap();
+                    for (local_i, row_opt) in rows[range.clone()].iter().enumerate() {
+                        let mask_ok =
+                            mask.is_none_or(|m| ((m[local_i / 64] >> (local_i % 64)) & 1) != 0);
+                        let expected = mask_ok
+                            && row_opt.as_ref().is_some_and(|r| {
+                                r.len() >= s.len()
+                                    && if ci {
+                                        r[r.len() - s.len()..].eq_ignore_ascii_case(s)
+                                    } else {
+                                        &r[r.len() - s.len()..] == s
+                                    }
+                            });
+                        let got = ((out[local_i / 64] >> (local_i % 64)) & 1) != 0;
+                        assert_eq!(
+                            got,
+                            expected,
+                            "{label} ends_with ci={ci} s={s:?} range={range:?} row={}",
+                            range.start + local_i
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_suffix_fast_paths_edge_cases_match_reference() {
+    let codec = FrseCodec::default();
+    let b62 = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+    // 1) Direct + Raw (high-entropy binary + ASCII mix) testing every length bucket 0..=24 + non-ASCII.
+    let raw_rows: Vec<Vec<u8>> = (0..180u64)
+        .map(|i| {
+            let mut st = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCAFE_BABE_1234_5678;
+            let mut row = Vec::with_capacity(20);
+            for _ in 0..20 {
+                st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                row.push((st >> 56) as u8);
+            }
+            if i % 9 == 0 {
+                row[..8].copy_from_slice(b"AbCd1234");
+                row[12..20].copy_from_slice(b"ZyXw9876");
+            }
+            row
+        })
+        .collect();
+    let raw_refs: Vec<&[u8]> = raw_rows.iter().map(Vec::as_slice).collect();
+    let raw_blk = codec.encode(&raw_refs).unwrap();
+    assert_eq!(raw_blk.as_page().residual_mode(), ResidualMode::Raw);
+    let raw_opt: Vec<Option<Vec<u8>>> = raw_rows.iter().cloned().map(Some).collect();
+    let sample = &raw_rows[0];
+    let raw_prefixes: &[&[u8]] = &[
+        b"",
+        &sample[..1],
+        &sample[..2],
+        &sample[..3],
+        &sample[..4],
+        &sample[..5],
+        &sample[..7],
+        &sample[..8],
+        &sample[..9],
+        &sample[..15],
+        &sample[..16],
+        &sample[..17],
+        sample.as_slice(),
+        b"abcd1234",
+        b"ABCD1",
+        b"way_longer_than_any_20_byte_row_here",
+        &[0xFF, 0xFE, 0xFD],
+    ];
+    let raw_suffixes: &[&[u8]] = &[
+        b"",
+        &sample[19..],
+        &sample[18..],
+        &sample[17..],
+        &sample[16..],
+        &sample[15..],
+        &sample[13..],
+        &sample[12..],
+        &sample[11..],
+        &sample[5..],
+        &sample[4..],
+        &sample[3..],
+        sample.as_slice(),
+        b"zyxw9876",
+        b"XW9876",
+        b"way_longer_than_any_20_byte_row_here",
+        &[0xFF, 0xFE, 0xFD],
+    ];
+    verify_affix_suite(
+        "raw_const_len",
+        raw_blk.as_page(),
+        &raw_opt,
+        raw_prefixes,
+        raw_suffixes,
+    );
+
+    // 2) Clean const-length Radix64 across all `res_len % 4` remainders (16, 17, 18, 19).
+    for rlen in [16usize, 17, 18, 19] {
+        let r64_rows: Vec<Vec<u8>> = (0..180u64)
+            .map(|i| {
+                let mut st = i.wrapping_mul(0x517C_C1B7_2722_0A95) ^ (rlen as u64);
+                (0..rlen)
+                    .map(|_| {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        b62[((st >> 32) as usize) % b62.len()]
+                    })
+                    .collect()
+            })
+            .collect();
+        let r64_refs: Vec<&[u8]> = r64_rows.iter().map(Vec::as_slice).collect();
+        let r64_blk = codec.encode(&r64_refs).unwrap();
+        assert_eq!(r64_blk.as_page().residual_mode(), ResidualMode::Radix64);
+        let r64_opt: Vec<Option<Vec<u8>>> = r64_rows.iter().cloned().map(Some).collect();
+        let s0 = &r64_rows[0];
+        let s1 = &r64_rows[73];
+        verify_affix_suite(
+            &format!("radix64_len{rlen}"),
+            r64_blk.as_page(),
+            &r64_opt,
+            &[
+                b"",
+                &s0[..1],
+                &s0[..4],
+                &s1[..7],
+                s0.as_slice(),
+                b"!!!",
+                b"zzzzzzzzzzzzzzzzzzzzzz",
+            ],
+            &[
+                b"",
+                &s0[rlen - 1..],
+                &s0[rlen - 4..],
+                &s1[rlen - 7..],
+                s0.as_slice(),
+                b"!!!",
+                b"zzzzzzzzzzzzzzzzzzzzzz",
+            ],
+        );
+    }
+
+    // 3) Clean const-length Nibble16 (odd & even lengths) and RadixMultiPrefix.
+    for rlen in [15usize, 16] {
+        let hex_rows: Vec<Vec<u8>> = (0..180u64)
+            .map(|i| {
+                let h = i
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(0xD1B5_4A32_D192_ED03);
+                let h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                format!("{h:016x}").as_bytes()[..rlen].to_vec()
+            })
+            .collect();
+        let hex_refs: Vec<&[u8]> = hex_rows.iter().map(Vec::as_slice).collect();
+        let hex_blk = codec.encode(&hex_refs).unwrap();
+        assert_eq!(hex_blk.as_page().residual_mode(), ResidualMode::Nibble16);
+        let hex_opt: Vec<Option<Vec<u8>>> = hex_rows.iter().cloned().map(Some).collect();
+        let s0 = &hex_rows[0];
+        verify_affix_suite(
+            &format!("nibble16_len{rlen}"),
+            hex_blk.as_page(),
+            &hex_opt,
+            &[b"", &s0[..1], &s0[..2], &s0[..5], s0.as_slice(), b"ZZ"],
+            &[
+                b"",
+                &s0[rlen - 1..],
+                &s0[rlen - 2..],
+                &s0[rlen - 5..],
+                s0.as_slice(),
+                b"ZZ",
+            ],
+        );
+    }
+
+    // RadixMultiPrefix with uniform prefix len (plen = 8): plen > prefix, plen == prefix, plen < prefix.
+    let rmp_prefixes = ["alpha://", "bravo://", "delta://", "gamma://"];
+    let rmp_rows: Vec<Vec<u8>> = (0..220u64)
+        .map(|i| {
+            let h = i
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0xD1B5_4A32_D192_ED03);
+            let h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            format!(
+                "{}{h:016x}",
+                rmp_prefixes[usize::try_from(i).unwrap() % rmp_prefixes.len()]
+            )
+            .into_bytes()
+        })
+        .collect();
+    let rmp_refs: Vec<&[u8]> = rmp_rows.iter().map(Vec::as_slice).collect();
+    let rmp_blk = codec.encode(&rmp_refs).unwrap();
+    let rmp_opt: Vec<Option<Vec<u8>>> = rmp_rows.iter().cloned().map(Some).collect();
+    let r0 = &rmp_rows[0];
+    verify_affix_suite(
+        "rmp_uniform",
+        rmp_blk.as_page(),
+        &rmp_opt,
+        &[
+            b"",
+            b"al",
+            b"ALPHA://",
+            b"bravo://",
+            &r0[..11],
+            r0.as_slice(),
+            b"omega://",
+            b"alpha://zzzzzzzzzzzzzzzzzzzz",
+        ],
+        &[
+            b"",
+            &r0[23..],
+            &r0[20..],
+            &r0[12..],
+            &r0[6..], // straddles prefix/residual boundary
+            r0.as_slice(),
+            b"ZZ",
+        ],
+    );
+
+    // 4) Direct + Symbol with const_prefix (both straddling and non-straddling ends_with), empty rows, NULLs.
+    let sym_rows: Vec<Option<Vec<u8>>> = (0..200usize)
+        .map(|i| match i % 13 {
+            0 => None,
+            1 => Some(b"".to_vec()),
+            2 => Some(b"https://api.example.com/".to_vec()),
+            3 => Some(b"https://api.example.com/v1".to_vec()),
+            _ => Some(
+                format!(
+                    "https://api.example.com/item_{:04}_{:08x}.json",
+                    i % 29,
+                    i.wrapping_mul(2_654_435_761usize)
+                )
+                .into_bytes(),
+            ),
+        })
+        .collect();
+    let sym_blk = encode_nullable_rows(&codec, &sym_rows);
+    assert_eq!(sym_blk.as_page().residual_mode(), ResidualMode::Symbol);
+    verify_affix_suite(
+        "symbol_cp_straddle",
+        sym_blk.as_page(),
+        &sym_rows,
+        &[
+            b"",
+            b"https://",
+            b"HTTPS://API.EXAMPLE.COM/",
+            b"https://api.example.com/v1",
+            b"https://api.example.com/item_0005",
+            b"http://other",
+        ],
+        &[
+            b"",
+            b".json",
+            b".JSON",
+            b".com/",          // matches exact-cp row
+            b"example.com/v1", // straddles cp | body boundary
+            b"not_present",
+        ],
+    );
+
+    // 5) WholeDict exact & CI starts_with/ends_with including 0xFF upper-bound edge case.
+    let wd_vals: &[&[u8]] = &[
+        b"alpha_01",
+        b"alpha_02",
+        b"BETA_01",
+        b"gamma_end",
+        &[0xFF, 0xFF],
+    ];
+    let wd_rows: Vec<Option<Vec<u8>>> = (0..180usize)
+        .map(|i| Some(wd_vals[i % wd_vals.len()].to_vec()))
+        .collect();
+    let wd_refs: Vec<&[u8]> = wd_rows.iter().flatten().map(Vec::as_slice).collect();
+    let wd_blk = codec.encode(&wd_refs).unwrap();
+    assert_eq!(wd_blk.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    verify_affix_suite(
+        "whole_dict",
+        wd_blk.as_page(),
+        &wd_rows,
+        &[
+            b"",
+            b"alpha",
+            b"ALPHA",
+            b"beta",
+            &[0xFF],
+            &[0xFF, 0xFF],
+            b"zzz",
+        ],
+        &[b"", b"_01", b"_END", &[0xFF], b"zzz"],
+    );
+}

@@ -1236,6 +1236,55 @@ fn try_for_each_symbol_phrase_reverse<T>(
     ControlFlow::Continue(())
 }
 
+/// Inline equality for two equal-length byte slices, avoiding libc `memcmp` call/stub overhead on
+/// `1..=16`-byte symbol phrases.
+#[inline(always)]
+fn short_slice_eq(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len(), "short_slice_eq requires equal lengths");
+    let len = a.len();
+    match len {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => {
+            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 2"))
+                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 2"))
+        }
+        3 => {
+            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 3"))
+                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 3"))
+                && a[2] == b[2]
+        }
+        4..=7 => {
+            let tail = len - 4;
+            u32::from_ne_bytes(*a.first_chunk::<4>().expect("len >= 4"))
+                == u32::from_ne_bytes(*b.first_chunk::<4>().expect("len >= 4"))
+                && u32::from_ne_bytes(*a[tail..].first_chunk::<4>().expect("tail >= 4"))
+                    == u32::from_ne_bytes(*b[tail..].first_chunk::<4>().expect("tail >= 4"))
+        }
+        8..=15 => {
+            let tail = len - 8;
+            u64::from_ne_bytes(*a.first_chunk::<8>().expect("len >= 8"))
+                == u64::from_ne_bytes(*b.first_chunk::<8>().expect("len >= 8"))
+                && u64::from_ne_bytes(*a[tail..].first_chunk::<8>().expect("tail >= 8"))
+                    == u64::from_ne_bytes(*b[tail..].first_chunk::<8>().expect("tail >= 8"))
+        }
+        16 => {
+            u128::from_ne_bytes(*a.first_chunk::<16>().expect("len == 16"))
+                == u128::from_ne_bytes(*b.first_chunk::<16>().expect("len == 16"))
+        }
+        _ => a == b,
+    }
+}
+
+#[inline(always)]
+fn short_slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
+    if IGNORE_ASCII_CASE {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        short_slice_eq(a, b)
+    }
+}
+
 impl SymbolTable {
     /// Early-exit equality check over a compressed `Symbol` token range `tokens`.
     #[inline]
@@ -1249,7 +1298,7 @@ impl SymbolTable {
         match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
             let len = phrase.len();
             if target_position + len > target.len()
-                || !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
+                || !short_slices_eq_case::<IGNORE_ASCII_CASE>(
                     phrase,
                     &target[target_position..target_position + len],
                 )
@@ -1275,7 +1324,7 @@ impl SymbolTable {
         let mut prefix_position = 0usize;
         match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
             let check = phrase.len().min(prefix.len() - prefix_position);
-            if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
+            if !short_slices_eq_case::<IGNORE_ASCII_CASE>(
                 &phrase[..check],
                 &prefix[prefix_position..prefix_position + check],
             ) {
@@ -1306,7 +1355,7 @@ impl SymbolTable {
         }
         match try_for_each_symbol_phrase_reverse(self, payload, tokens, |phrase| {
             let check = phrase.len().min(remaining);
-            if !crate::util::bytes::slices_eq_case::<IGNORE_ASCII_CASE>(
+            if !short_slices_eq_case::<IGNORE_ASCII_CASE>(
                 &phrase[phrase.len() - check..],
                 &suffix[remaining - check..remaining],
             ) {
