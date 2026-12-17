@@ -10,10 +10,10 @@ use super::scan::{
 use crate::codecs::Verdict;
 use crate::codecs::radix::{
     Alphabet, Alphabet64, NO_DIGIT, NibbleNeedleSimd, NibbleSimdRegisters, PackedAlphabet,
-    Radix64SimdRegisters, Radix64Unpack, RadixExceptions, RadixFirstProbe, RadixLastProbe,
-    SkeletonContainsPlan, decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
-    eval_prefix_between, eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
-    nibble16_compressed_contains_simd,
+    Radix64NeedleSimd, Radix64SimdRegisters, Radix64Unpack, RadixExceptions, RadixFirstProbe,
+    RadixLastProbe, SkeletonContainsPlan, decode_nibble16_simd, decode_radix64_scalar,
+    decode_radix64_simd, eval_prefix_between, eval_prefix_eq_ci, eval_prefix_starts_with,
+    eval_suffix_ends_with, nibble16_compressed_contains_simd,
 };
 use crate::errors::FrseError;
 use crate::page::prune::strip_prefix_from_bounds;
@@ -823,6 +823,80 @@ fn scan_fixed_stride_last_probe_groups(
     }
 }
 
+#[inline(always)]
+fn scan_fixed_stride_cand_groups(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    (step, use_out_as_cand): (usize, bool),
+    out: &mut [u64],
+    mut quick_pass: impl FnMut(&[u8]) -> bool,
+    mut verify: impl FnMut(&[u8]) -> bool,
+) {
+    let payload = ctx.radix_view.payload;
+    for (g, out_word) in scan.groups(out) {
+        let mut active = if use_out_as_cand {
+            *out_word
+        } else {
+            scan.active_word(g)
+        };
+        if active == 0 {
+            continue;
+        }
+        let base = ctx.radix_view.group_packed_offset(g);
+        let mut cand = 0u64;
+        if active == u64::MAX {
+            let group_slice = &payload[base..base + PACKED_GROUP_SIZE * step];
+            let step2 = step * 2;
+            let step3 = step * 3;
+            for (chunk_idx, quad) in group_slice.chunks_exact(step * 4).enumerate() {
+                let c0 = u64::from(quick_pass(&quad[..step]));
+                let c1 = u64::from(quick_pass(&quad[step..step2]));
+                let c2 = u64::from(quick_pass(&quad[step2..step3]));
+                let c3 = u64::from(quick_pass(&quad[step3..]));
+                cand |= (c0 | (c1 << 1) | (c2 << 2) | (c3 << 3)) << (chunk_idx * 4);
+            }
+        } else {
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let s = base + lane * step;
+                if quick_pass(&payload[s..s + step]) {
+                    cand |= 1u64 << lane;
+                }
+            }
+        }
+        let mut bits = 0u64;
+        while cand != 0 {
+            let lane = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            let s = base + lane * step;
+            if verify(&payload[s..s + step]) {
+                bits |= 1u64 << lane;
+            }
+        }
+        *out_word = bits;
+    }
+}
+
+/// Returns `(d_lo, d_hi)` of the 1 or 2 `Alphabet64` digits matching `byte` under ASCII CI,
+/// or `None` if no digit matches.
+#[inline]
+fn radix64_ci_digit_pair(alphabet: &Alphabet64, byte: u8) -> Option<(u8, u8)> {
+    let inv = alphabet.inverse();
+    let d0 = inv[usize::from(byte)];
+    let d1 = if byte.is_ascii_alphabetic() {
+        inv[usize::from(byte ^ 0x20)]
+    } else {
+        NO_DIGIT
+    };
+    match (d0 != NO_DIGIT, d1 != NO_DIGIT) {
+        (true, true) => Some((d0, d1)),
+        (true, false) => Some((d0, d0)),
+        (false, true) => Some((d1, d1)),
+        (false, false) => None,
+    }
+}
+
 fn scan_fixed_stride_ambiguous_ci_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
@@ -830,6 +904,41 @@ fn scan_fixed_stride_ambiguous_ci_groups(
     use_out_as_cand: bool,
     out: &mut [u64],
 ) {
+    if let ParsedRadixMeta::Radix64 { alphabet } = ctx.meta
+        && needle.len() >= 2
+        && step >= 2
+    {
+        let (Some((d0a, d0b)), Some((d1a, d1b))) = (
+            radix64_ci_digit_pair(alphabet, needle[0]),
+            radix64_ci_digit_pair(alphabet, needle[1]),
+        ) else {
+            if use_out_as_cand {
+                out.fill(0);
+            }
+            return;
+        };
+        let v0 = d0a | ((d1a & 0x03) << 6);
+        let v1 = d0b | ((d1a & 0x03) << 6);
+        let v2 = d0a | ((d1b & 0x03) << 6);
+        let v3 = d0b | ((d1b & 0x03) << 6);
+        let h0 = d1a >> 2;
+        let h1 = d1b >> 2;
+        scan_fixed_stride_cand_groups(
+            scan,
+            ctx,
+            (step, use_out_as_cand),
+            out,
+            |row| {
+                let b = row[0];
+                (b == v0) | (b == v1) | (b == v2) | (b == v3)
+            },
+            |row| {
+                let h = row[1] & 0x0F;
+                (h == h0 || h == h1) && ctx.meta.clean_row_starts_with_case::<true>(row, needle)
+            },
+        );
+        return;
+    }
     scan_fixed_stride_groups_with(scan, ctx, step, use_out_as_cand, out, |row| {
         match probe.probe(row, res_len) {
             Verdict::Reject => false,
@@ -837,6 +946,153 @@ fn scan_fixed_stride_ambiguous_ci_groups(
             Verdict::Undecided => ctx.meta.clean_row_starts_with_case::<true>(row, needle),
         }
     });
+}
+
+/// Fast 2-byte (`u16`) fixed-stride prefilter for `starts_with` on clean constant-length
+/// `Radix64` (`prefix.len() >= 3`) or `Nibble16` (`prefix.len() >= 4`) when the prefix folds
+/// uniquely into the alphabet (exact or single-case ASCII-CI).
+fn try_scan_fixed_stride_starts_with_u16<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    (step, body_prefix): (usize, &[u8]),
+    out: &mut [u64],
+) -> bool {
+    let mut folded = Vec::new();
+    match ctx.meta {
+        ParsedRadixMeta::Radix64 { alphabet } if body_prefix.len() >= 3 && step >= 2 => {
+            let Some(target) =
+                fold_alphabet_needle::<64, IGNORE_ASCII_CASE>(alphabet, body_prefix, &mut folded)
+            else {
+                return false;
+            };
+            let inv = alphabet.inverse();
+            let (d0, d1, d2) = (
+                inv[usize::from(target[0])],
+                inv[usize::from(target[1])],
+                inv[usize::from(target[2])],
+            );
+            let exp = u16::from_ne_bytes([d0 | ((d1 & 0x03) << 6), (d1 >> 2) | ((d2 & 0x0F) << 4)]);
+            scan_fixed_stride_cand_groups(
+                scan,
+                ctx,
+                (step, false),
+                out,
+                |row| u16::from_ne_bytes(*row.first_chunk::<2>().expect("step >= 2")) == exp,
+                |row| {
+                    ctx.meta
+                        .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(row, body_prefix)
+                },
+            );
+            true
+        }
+        ParsedRadixMeta::Nibble16 { alphabet } if body_prefix.len() >= 4 && step >= 2 => {
+            let Some(target) =
+                fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, body_prefix, &mut folded)
+            else {
+                return false;
+            };
+            let inv = alphabet.inverse();
+            let exp = u16::from_ne_bytes([
+                inv[usize::from(target[0])] | (inv[usize::from(target[1])] << 4),
+                inv[usize::from(target[2])] | (inv[usize::from(target[3])] << 4),
+            ]);
+            if body_prefix.len() == 4 {
+                scan_fixed_stride_groups_with(scan, ctx, step, false, out, |row| {
+                    u16::from_ne_bytes(*row.first_chunk::<2>().expect("step >= 2")) == exp
+                });
+            } else {
+                scan_fixed_stride_cand_groups(
+                    scan,
+                    ctx,
+                    (step, false),
+                    out,
+                    |row| u16::from_ne_bytes(*row.first_chunk::<2>().expect("step >= 2")) == exp,
+                    |row| {
+                        ctx.meta
+                            .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(row, body_prefix)
+                    },
+                );
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Fast 2-byte (`u16`) fixed-stride prefilter for `ends_with` on clean constant-length
+/// `Radix64` (`res_len % 4 == 0`, `suffix.len() >= 3`) or `Nibble16` (`res_len % 2 == 0`,
+/// `suffix.len() >= 4`) when the suffix folds uniquely into the alphabet.
+fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    (step, res_len, suffix): (usize, usize, &[u8]),
+    out: &mut [u64],
+) -> bool {
+    let mut folded = Vec::new();
+    let tail_off = step.saturating_sub(2);
+    let read_tail =
+        |row: &[u8]| u16::from_ne_bytes(*row[tail_off..].first_chunk::<2>().expect("step >= 2"));
+    let verify = |row: &[u8]| {
+        ctx.meta
+            .clean_row_ends_with_case::<IGNORE_ASCII_CASE>(row, res_len, suffix)
+    };
+    match ctx.meta {
+        ParsedRadixMeta::Radix64 { alphabet }
+            if res_len.is_multiple_of(4) && suffix.len() >= 3 && step >= 2 =>
+        {
+            let Some(t) =
+                fold_alphabet_needle::<64, IGNORE_ASCII_CASE>(alphabet, suffix, &mut folded)
+            else {
+                return false;
+            };
+            let inv = alphabet.inverse();
+            let n = t.len();
+            let (s0, s1, s2) = (
+                inv[usize::from(t[n - 3])],
+                inv[usize::from(t[n - 2])],
+                inv[usize::from(t[n - 1])],
+            );
+            let exp = u16::from_ne_bytes([(s0 >> 2) | ((s1 & 0x0F) << 4), (s1 >> 4) | (s2 << 2)]);
+            scan_fixed_stride_cand_groups(
+                scan,
+                ctx,
+                (step, false),
+                out,
+                |r| read_tail(r) == exp,
+                verify,
+            );
+            true
+        }
+        ParsedRadixMeta::Nibble16 { alphabet }
+            if res_len.is_multiple_of(2) && suffix.len() >= 4 && step >= 2 =>
+        {
+            let Some(t) =
+                fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, suffix, &mut folded)
+            else {
+                return false;
+            };
+            let inv = alphabet.inverse();
+            let n = t.len();
+            let exp = u16::from_ne_bytes([
+                inv[usize::from(t[n - 4])] | (inv[usize::from(t[n - 3])] << 4),
+                inv[usize::from(t[n - 2])] | (inv[usize::from(t[n - 1])] << 4),
+            ]);
+            if suffix.len() == 4 {
+                scan_fixed_stride_groups_with(scan, ctx, step, false, out, |r| read_tail(r) == exp);
+            } else {
+                scan_fixed_stride_cand_groups(
+                    scan,
+                    ctx,
+                    (step, false),
+                    out,
+                    |r| read_tail(r) == exp,
+                    verify,
+                );
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 // ================================================================================================
@@ -1780,6 +2036,14 @@ impl FramedScan<'_> {
                 }
                 let res_len = (const_len - ctx.cp_len()) as usize;
                 let step = ctx.meta.packed_len_for_clean_row(res_len);
+                if try_scan_fixed_stride_starts_with_u16::<IGNORE_ASCII_CASE>(
+                    self,
+                    ctx,
+                    (step, body_prefix),
+                    out,
+                ) {
+                    return;
+                }
                 scan_fixed_stride_first_probe_groups(
                     self,
                     ctx,
@@ -1876,6 +2140,14 @@ impl FramedScan<'_> {
                     && res_len >= suffix.len()
                 {
                     let step = ctx.meta.packed_len_for_clean_row(res_len);
+                    if try_scan_fixed_stride_ends_with_u16::<IGNORE_ASCII_CASE>(
+                        self,
+                        ctx,
+                        (step, res_len, suffix),
+                        out,
+                    ) {
+                        return;
+                    }
                     scan_fixed_stride_last_probe_groups(
                         self,
                         ctx,
@@ -2102,11 +2374,61 @@ impl FramedScan<'_> {
         }
     }
 
-    /// Register-only 6-bit digit SIMD scan over clean, fixed-stride `Radix64` pages where
-    /// `res_len % 4 == 0` (zero inter-row padding bits) and `target.len() >= 2`: unpacks 48 packed
-    /// bytes (64 digits) per iteration directly in registers, checks adjacent 2-digit hits (`1/4096`
-    /// false-positive rate), and decodes only hitting rows.
-    fn scan_radix64_digits_flat_const_len(
+    /// Whole-buffer 64B-unrolled 4-phase packed-byte SIMD prefilter over clean, fixed-stride
+    /// `Radix64` pages (`target.len() >= 2`, any `res_len`, `selection_mask.is_none()`).
+    ///
+    /// Scans the raw compressed bytes directly without unpacking 6-bit digits, decoding only rows
+    /// with a 2-byte phase hit.
+    fn scan_radix64_packed_flat_const_len(
+        self,
+        ctx: RadixGroupCtx<'_>,
+        (res_len, step): (usize, usize),
+        (alphabet, target, finder): (&Alphabet64, &[u8], PreparedSubstring<'_, false>),
+        out: &mut [u64],
+    ) {
+        let g_range = self.scope.group_range();
+        let (g_start, g_end) = (g_range.start, g_range.end);
+        if g_start >= g_end {
+            return;
+        }
+        let base_row = g_start * PACKED_GROUP_SIZE;
+        let end_row = (g_end * PACKED_GROUP_SIZE).min(self.fp.num_rows() as usize);
+        let num_rows = end_row.saturating_sub(base_row);
+        if num_rows == 0 {
+            return;
+        }
+        let byte_start = ctx.radix_view.group_packed_offset(g_start);
+        let payload = &ctx.radix_view.payload[byte_start..byte_start + num_rows * step];
+        dispatch!(Level::new(), simd => {
+            let needle_simd = Radix64NeedleSimd::prepare(simd, target, alphabet);
+            let scanner = finder.scanner(simd);
+            let mut row_buf = vec![0u8; res_len];
+            let mut pos = 0usize;
+            while pos < payload.len() {
+                let Some(rel) = needle_simd.find_candidate_byte(simd, &payload[pos..]) else {
+                    break;
+                };
+                let abs_off = pos + rel;
+                let local_row = abs_off / step;
+                let row_start = local_row * step;
+                let row_end = row_start + step;
+                let row_idx = base_row + local_row;
+                let g = row_idx / PACKED_GROUP_SIZE;
+                let lane = row_idx % PACKED_GROUP_SIZE;
+                if ((self.active_word(g) >> lane) & 1) != 0 {
+                    decode_radix64_scalar(&payload[row_start..row_end], res_len, alphabet, &mut row_buf);
+                    if scanner.contains(&row_buf) {
+                        out[g - g_start] |= 1u64 << lane;
+                    }
+                }
+                pos = row_end;
+            }
+        });
+    }
+
+    /// Register-only 6-bit digit SIMD scan for 2-byte needles on clean `res_len % 4 == 0` `Radix64`
+    /// pages (exact 2-digit match with zero false positives).
+    fn scan_radix64_len2_flat_const_len(
         self,
         ctx: RadixGroupCtx<'_>,
         (res_len, step): (usize, usize),
@@ -2246,11 +2568,20 @@ impl FramedScan<'_> {
                 if res_len < target.len() {
                     return;
                 }
-                if target.len() >= 2
+                if target.len() >= 3 && self.scope.selection_mask.is_none() {
+                    self.scan_radix64_packed_flat_const_len(
+                        ctx,
+                        (res_len, step),
+                        (alphabet, target, finder),
+                        out,
+                    );
+                    return;
+                }
+                if target.len() == 2
                     && res_len.is_multiple_of(4)
                     && self.scope.selection_mask.is_none()
                 {
-                    self.scan_radix64_digits_flat_const_len(
+                    self.scan_radix64_len2_flat_const_len(
                         ctx,
                         (res_len, step),
                         (alphabet, target, finder),
@@ -2859,48 +3190,177 @@ fn radix_body_can_contain<const IGNORE_ASCII_CASE: bool>(
     }
 }
 
+#[inline(always)]
+fn scan_fixed_stride_u16_chunks(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    out: &mut [u64],
+    mut pred: impl FnMut(&[u8; 16]) -> bool,
+) {
+    let payload = ctx.radix_view.payload;
+    for (g, out_word) in scan.groups(out) {
+        let mut active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let base = ctx.radix_view.group_packed_offset(g);
+        let mut bits = 0u64;
+        if active == u64::MAX {
+            let group_slice = &payload[base..base + PACKED_GROUP_SIZE * 16];
+            for (chunk_idx, quad) in group_slice.as_chunks::<64>().0.iter().enumerate() {
+                let c0 = u64::from(pred(quad[0..16].first_chunk::<16>().expect("len 16")));
+                let c1 = u64::from(pred(quad[16..32].first_chunk::<16>().expect("len 16")));
+                let c2 = u64::from(pred(quad[32..48].first_chunk::<16>().expect("len 16")));
+                let c3 = u64::from(pred(quad[48..64].first_chunk::<16>().expect("len 16")));
+                bits |= (c0 | (c1 << 1) | (c2 << 2) | (c3 << 3)) << (chunk_idx * 4);
+            }
+        } else {
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let s = base + lane * 16;
+                if pred(payload[s..s + 16].first_chunk::<16>().expect("len 16")) {
+                    bits |= 1u64 << lane;
+                }
+            }
+        }
+        *out_word = bits;
+    }
+}
+
+/// Decompose a `(mask, expected)` `u128` pair into `(use_hi, mask64, exp64)` when it lies wholly
+/// inside either the low or high 64-bit half of the 16-byte packed skeleton row.
+#[inline]
+const fn split_half_u64_pair((mask, exp): (u128, u128)) -> Option<(bool, u64, u64)> {
+    let mb = mask.to_le_bytes();
+    let eb = exp.to_le_bytes();
+    let m_lo = u64::from_le_bytes([mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], mb[6], mb[7]]);
+    let m_hi = u64::from_le_bytes([mb[8], mb[9], mb[10], mb[11], mb[12], mb[13], mb[14], mb[15]]);
+    let e_lo = u64::from_le_bytes([eb[0], eb[1], eb[2], eb[3], eb[4], eb[5], eb[6], eb[7]]);
+    let e_hi = u64::from_le_bytes([eb[8], eb[9], eb[10], eb[11], eb[12], eb[13], eb[14], eb[15]]);
+    if m_hi == 0 && e_hi == 0 {
+        Some((false, m_lo, e_lo))
+    } else if m_lo == 0 && e_lo == 0 {
+        Some((true, m_hi, e_hi))
+    } else {
+        None
+    }
+}
+
+fn try_scan_fixed_stride_skeleton_halves(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    pairs: &[(u128, u128)],
+    out: &mut [u64],
+) -> bool {
+    #[inline(always)]
+    fn load_halves(row: &[u8; 16]) -> (u64, u64) {
+        (
+            u64::from_le_bytes(*row[0..8].first_chunk::<8>().expect("len 8")),
+            u64::from_le_bytes(*row[8..16].first_chunk::<8>().expect("len 8")),
+        )
+    }
+    #[inline(always)]
+    fn check((lo, hi): (u64, u64), (use_hi, m, e): (bool, u64, u64)) -> bool {
+        (if use_hi { hi } else { lo } & m) == e
+    }
+    match pairs {
+        [p0] => {
+            let Some((use_hi, m0, e0)) = split_half_u64_pair(*p0) else {
+                return false;
+            };
+            let off = if use_hi { 8 } else { 0 };
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                (u64::from_le_bytes(*row[off..off + 8].first_chunk::<8>().expect("len 8")) & m0)
+                    == e0
+            });
+            true
+        }
+        [p0, p1] => {
+            let (Some(h0), Some(h1)) = (split_half_u64_pair(*p0), split_half_u64_pair(*p1)) else {
+                return false;
+            };
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                let h = load_halves(row);
+                check(h, h0) | check(h, h1)
+            });
+            true
+        }
+        [p0, p1, p2] => {
+            let (Some(h0), Some(h1), Some(h2)) = (
+                split_half_u64_pair(*p0),
+                split_half_u64_pair(*p1),
+                split_half_u64_pair(*p2),
+            ) else {
+                return false;
+            };
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                let h = load_halves(row);
+                check(h, h0) | check(h, h1) | check(h, h2)
+            });
+            true
+        }
+        [p0, p1, p2, p3] => {
+            let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+                split_half_u64_pair(*p0),
+                split_half_u64_pair(*p1),
+                split_half_u64_pair(*p2),
+                split_half_u64_pair(*p3),
+            ) else {
+                return false;
+            };
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                let h = load_halves(row);
+                check(h, h0) | check(h, h1) | check(h, h2) | check(h, h3)
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
 fn scan_fixed_stride_skeleton_u128(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     pairs: &[(u128, u128)],
     out: &mut [u64],
 ) {
-    #[inline(always)]
-    fn load_u128(row: &[u8]) -> u128 {
-        u128::from_le_bytes(*row.first_chunk::<16>().expect("fixed stride is 16 bytes"))
+    if try_scan_fixed_stride_skeleton_halves(scan, ctx, pairs, out) {
+        return;
     }
     match pairs {
         [(m0, e0)] => {
             let (m0, e0) = (*m0, *e0);
             scan_fixed_stride_groups_with(scan, ctx, 16, false, out, |row| {
-                (load_u128(row) & m0) == e0
+                (u128::from_le_bytes(*row.first_chunk::<16>().expect("fixed stride is 16")) & m0)
+                    == e0
             });
         }
         [(m0, e0), (m1, e1)] => {
             let ((m0, e0), (m1, e1)) = ((*m0, *e0), (*m1, *e1));
-            scan_fixed_stride_groups_with(scan, ctx, 16, false, out, |row| {
-                let w = load_u128(row);
-                (w & m0) == e0 || (w & m1) == e1
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                let w = u128::from_le_bytes(*row);
+                ((w & m0) == e0) | ((w & m1) == e1)
             });
         }
         [(m0, e0), (m1, e1), (m2, e2)] => {
             let ((m0, e0), (m1, e1), (m2, e2)) = ((*m0, *e0), (*m1, *e1), (*m2, *e2));
-            scan_fixed_stride_groups_with(scan, ctx, 16, false, out, |row| {
-                let w = load_u128(row);
-                (w & m0) == e0 || (w & m1) == e1 || (w & m2) == e2
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                let w = u128::from_le_bytes(*row);
+                ((w & m0) == e0) | ((w & m1) == e1) | ((w & m2) == e2)
             });
         }
         [(m0, e0), (m1, e1), (m2, e2), (m3, e3)] => {
             let ((m0, e0), (m1, e1), (m2, e2), (m3, e3)) =
                 ((*m0, *e0), (*m1, *e1), (*m2, *e2), (*m3, *e3));
-            scan_fixed_stride_groups_with(scan, ctx, 16, false, out, |row| {
-                let w = load_u128(row);
-                (w & m0) == e0 || (w & m1) == e1 || (w & m2) == e2 || (w & m3) == e3
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                let w = u128::from_le_bytes(*row);
+                ((w & m0) == e0) | ((w & m1) == e1) | ((w & m2) == e2) | ((w & m3) == e3)
             });
         }
         _ => {
-            scan_fixed_stride_groups_with(scan, ctx, 16, false, out, |row| {
-                let w = load_u128(row);
+            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+                let w = u128::from_le_bytes(*row);
                 pairs.iter().any(|&(m, e)| (w & m) == e)
             });
         }

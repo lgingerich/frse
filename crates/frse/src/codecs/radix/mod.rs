@@ -26,8 +26,8 @@ pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
 #[cfg(test)]
 use encode::{RadixEncoded, encode_with_pfor_exceptions};
 pub(crate) use query::{
-    NibbleNeedleSimd, RadixFirstProbe, RadixLastProbe, SkeletonContainsPlan, eval_prefix_between,
-    eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
+    NibbleNeedleSimd, Radix64NeedleSimd, RadixFirstProbe, RadixLastProbe, SkeletonContainsPlan,
+    eval_prefix_between, eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
     nibble16_compressed_contains_simd,
 };
 

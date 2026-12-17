@@ -507,11 +507,11 @@ fn like_prefilter_worthwhile(
                     {
                         return false;
                     }
-                    // `NibbleNeedleSimd` only accelerates `needle.len() >= 3`; for 1–2 byte
-                    // needles covered by the alphabet, scalar `nibble16_contains_short` is ~10x
-                    // slower than decoding + `SimdLikeMatcher`. Still run when uncovered (O(1)
-                    // page reject).
-                    if lit.len() < 3
+                    // `NibbleNeedleSimd` accelerates `needle.len() >= 2`; for 1-byte needles
+                    // covered by the alphabet, scalar `nibble16_contains_short` is slower than
+                    // decoding + `SimdLikeMatcher` (and 1-byte hex needles have ~87% selectivity).
+                    // Still run when uncovered (O(1) page reject).
+                    if lit.len() < 2
                         && !ignore_ascii_case
                         && let Ok(ParsedRadixMeta::Nibble16 { alphabet }) =
                             ParsedRadixMeta::parse(mode, fp.slice(meta))

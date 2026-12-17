@@ -970,14 +970,14 @@ impl FramedScan<'_> {
         Ok(())
     }
 
-    fn try_scan_in_rmp_radix_const_len(
+    fn try_scan_in_rmp_radix_const_len<const IGNORE_ASCII_CASE: bool>(
         self,
         (ctx, lens, rmp): (
             RadixGroupCtx<'_>,
             IndexedPackedU32<'_>,
             RadixMultiPrefixView<'_>,
         ),
-        sets: &[PackedNeedleSet],
+        (sets, needles): (&[PackedNeedleSet], &[&[u8]]),
         out: &mut [u64],
     ) -> Result<bool, FrseError> {
         let pcount = rmp.prefix_count();
@@ -992,59 +992,110 @@ impl FramedScan<'_> {
             return Ok(false);
         }
         let mut hit_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
+        let mut hit_prefix_count = 0usize;
         for (id, set) in sets.iter().enumerate().take(pcount) {
             if !set.is_empty() && set.may_match_rlen(const_len) {
                 hit_bits[id >> 6] |= 1u64 << (id & 63);
+                hit_prefix_count += 1;
             }
         }
         let pcount_u32 = u32::try_from(pcount).expect("prefix count < 256 fits u32");
         let hit_shape = classify_dict_hits(&hit_bits, pcount_u32);
         let step = ctx.meta.packed_len_for_clean_row(const_len as usize - plen);
-        let payload = ctx.radix_view.payload;
         match hit_shape {
             DictHitShape::Empty => return Ok(true),
-            DictHitShape::All => {}
-            _ => {
+            DictHitShape::Single(id) => {
                 self.fill_rmp_prefix_matches(rmp, hit_shape, &hit_bits, out)?;
-                let (single_prefix, single_id) = match hit_shape {
-                    DictHitShape::Single(id) => (true, id as usize),
-                    _ => (false, 0),
-                };
                 self.scan_in_rmp_const_len_prefiltered(
                     (ctx, rmp),
-                    (const_len, step, single_prefix, single_id),
+                    (const_len, step, true, id as usize),
                     sets,
                     out,
                 );
                 return Ok(true);
             }
+            _ if hit_prefix_count.saturating_mul(4) <= pcount => {
+                self.fill_rmp_prefix_matches(rmp, hit_shape, &hit_bits, out)?;
+                self.scan_in_rmp_const_len_prefiltered(
+                    (ctx, rmp),
+                    (const_len, step, false, 0),
+                    sets,
+                    out,
+                );
+                return Ok(true);
+            }
+            _ => {}
         }
+        self.scan_in_rmp_const_len_combined::<IGNORE_ASCII_CASE>(
+            (ctx, rmp),
+            (const_len, plen, step),
+            (sets, needles, &hit_bits),
+            out,
+        )
+    }
+
+    fn scan_in_rmp_const_len_combined<const IGNORE_ASCII_CASE: bool>(
+        self,
+        (ctx, rmp): (RadixGroupCtx<'_>, RadixMultiPrefixView<'_>),
+        (const_len, plen, step): (u32, usize, usize),
+        (sets, needles, hit_bits): (&[PackedNeedleSet], &[&[u8]], &[u64]),
+        out: &mut [u64],
+    ) -> Result<bool, FrseError> {
+        let pcount = rmp.prefix_count();
+        let payload = ctx.radix_view.payload;
+        let plen_u32 = u32::try_from(plen).expect("uniform prefix len < const_len fits u32");
+        let mut combined_tails: Vec<&[u8]> = Vec::new();
+        for &n in needles {
+            if n.len() == const_len as usize {
+                for id in 0..pcount {
+                    if ((hit_bits[id >> 6] >> (id & 63)) & 1) != 0
+                        && bytes_eq(&n[..plen], rmp.prefix(id), IGNORE_ASCII_CASE)
+                    {
+                        combined_tails.push(&n[plen..]);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(combined) =
+            build_packed_radix_needle_set::<IGNORE_ASCII_CASE>(ctx.meta, plen_u32, &combined_tails)
+        else {
+            return Ok(false);
+        };
         let mut id_buf = [0u32; PACKED_GROUP_SIZE];
         for (g, out_word) in self.groups(out) {
             let mut active = self.active_word(g);
             if active == 0 {
                 continue;
             }
-            let _ = rmp.unpack_ids_group(g, &mut id_buf);
             let base = ctx.radix_view.group_packed_offset(g);
-            let mut bits = 0u64;
-            if active == u64::MAX {
+            let mut cand = if active == u64::MAX {
                 let group_bytes = &payload[base..base + PACKED_GROUP_SIZE * step];
-                for (lane, chunk) in group_bytes.chunks_exact(step).enumerate() {
-                    if sets[id_buf[lane] as usize].contains_known_len(const_len, chunk) {
-                        bits |= 1u64 << lane;
-                    }
-                }
+                combined.scan_const_stride_64(const_len, group_bytes, step)
             } else {
+                let mut hits = 0u64;
                 while active != 0 {
                     let lane = active.trailing_zeros() as usize;
                     active &= active - 1;
                     let s = base + lane * step;
-                    if sets[id_buf[lane] as usize]
-                        .contains_known_len(const_len, &payload[s..s + step])
-                    {
-                        bits |= 1u64 << lane;
+                    if combined.contains_known_len(const_len, &payload[s..s + step]) {
+                        hits |= 1u64 << lane;
                     }
+                }
+                hits
+            };
+            if cand == 0 {
+                continue;
+            }
+            let _ = rmp.unpack_ids_group(g, &mut id_buf);
+            let mut bits = 0u64;
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let s = base + lane * step;
+                if sets[id_buf[lane] as usize].contains_known_len(const_len, &payload[s..s + step])
+                {
+                    bits |= 1u64 << lane;
                 }
             }
             *out_word = bits;
@@ -1110,15 +1161,20 @@ impl FramedScan<'_> {
             IndexedPackedU32<'_>,
             RadixMultiPrefixView<'_>,
         ),
-        (sets, exact_prefix, has_empty): (
+        (sets, exact_prefix, has_empty, needles): (
             &[PackedNeedleSet],
             &[bool; RADIX_MULTI_PREFIX_MAX],
             bool,
+            &[&[u8]],
         ),
         raw_set: Option<&NeedleSet<'_, IGNORE_ASCII_CASE>>,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        if self.try_scan_in_rmp_radix_const_len((ctx, lens, rmp), sets, out)? {
+        if self.try_scan_in_rmp_radix_const_len::<IGNORE_ASCII_CASE>(
+            (ctx, lens, rmp),
+            (sets, needles),
+            out,
+        )? {
             return Ok(());
         }
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
@@ -1207,7 +1263,7 @@ impl FramedScan<'_> {
                 .map(|_| NeedleSet::<IGNORE_ASCII_CASE>::new(needles));
             self.scan_in_rmp_radix_groups(
                 (ctx, lens, rmp),
-                (&sets, &exact_prefix, has_empty),
+                (&sets, &exact_prefix, has_empty, needles),
                 raw_set.as_ref(),
                 out,
             )?;

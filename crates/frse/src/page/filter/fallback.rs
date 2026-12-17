@@ -12,7 +12,7 @@ use crate::page::decode::{
     delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
 };
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
-use crate::page::repr::{GroupLens, RadixGroupBuf};
+use crate::page::repr::{GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -664,6 +664,82 @@ impl FramedScan<'_> {
         Ok(())
     }
 
+    fn try_scan_radix_const_len<P: FnMut(&[u8]) -> bool>(
+        self,
+        ctx: RadixGroupCtx<'_>,
+        lens: IndexedPackedU32<'_>,
+        out: &mut [u64],
+        matcher: &mut RowMatcher<P>,
+    ) -> bool {
+        if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
+            return false;
+        }
+        let Some(const_len) = lens.constant_value() else {
+            return false;
+        };
+        let Some(plen) = ctx
+            .rmp
+            .map_or(Some(ctx.cp.len()), |rmp| rmp.uniform_prefix_len())
+        else {
+            return false;
+        };
+        if (const_len as usize) <= plen {
+            return false;
+        }
+        if !matcher.lens.matches(const_len) {
+            return true;
+        }
+        let rlen = const_len as usize;
+        let res_len = rlen - plen;
+        let res_len_u32 = u32::try_from(res_len).expect("res_len < const_len fits u32");
+        let step_u32 = u32::try_from(ctx.meta.packed_len_for_clean_row(res_len))
+            .expect("packed row step fits u32");
+        if matcher.row_buf.len() < rlen + 64 {
+            matcher.row_buf.resize(rlen + 64, 0);
+        }
+        if ctx.rmp.is_none() && !ctx.cp.is_empty() {
+            matcher.row_buf[..plen].copy_from_slice(ctx.cp);
+        }
+        dispatch!(Level::new(), simd => {
+            let regs = RadixRegs::load(simd, ctx.meta);
+            let mut id_buf = [0u32; PACKED_GROUP_SIZE];
+            for (g, out_word) in self.groups(out) {
+                let mut active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                if let Some(rmp) = ctx.rmp {
+                    let _ = rmp.unpack_ids_group(g, &mut id_buf);
+                }
+                let group_off = u32::try_from(ctx.radix_view.group_packed_offset(g))
+                    .expect("group packed offset fits u32");
+                let base = g * PACKED_GROUP_SIZE;
+                let mut bits = 0u64;
+                while active != 0 {
+                    let lane = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    if let Some(rmp) = ctx.rmp {
+                        matcher.row_buf[..plen]
+                            .copy_from_slice(rmp.prefix(id_buf[lane] as usize));
+                    }
+                    let ps =
+                        group_off + u32::try_from(lane).expect("lane < 64 fits u32") * step_u32;
+                    let row = RadixRow {
+                        id: u32::try_from(base + lane).expect("row_id < num_rows fits in u32"),
+                        span: (ps, ps + step_u32),
+                        res_len: res_len_u32,
+                    };
+                    regs.decode_row(simd, ctx, row, &mut matcher.row_buf[plen..]);
+                    if (matcher.pred)(&matcher.row_buf[..rlen]) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+                *out_word = bits;
+            }
+        });
+        true
+    }
+
     fn filter_radix<P: FnMut(&[u8]) -> bool>(
         self,
         lens: IndexedPackedU32<'_>,
@@ -686,6 +762,9 @@ impl FramedScan<'_> {
                             ctx.decode_row_prefix(base + lane, rbuf.spans[lane], dst);
                         });
                 }
+                return;
+            }
+            if self.try_scan_radix_const_len(ctx, lens, out, matcher) {
                 return;
             }
             dispatch!(Level::new(), simd => {

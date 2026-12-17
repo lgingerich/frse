@@ -3628,3 +3628,332 @@ fn contains_fast_paths_edge_cases_match_reference() {
         ],
     );
 }
+
+#[test]
+fn radix_simd_and_compressed_fast_paths_edge_cases() {
+    fn bitmap_to_bools(words: &[u64], len: usize) -> Vec<bool> {
+        (0..len)
+            .map(|i| ((words[i / 64] >> (i % 64)) & 1) != 0)
+            .collect()
+    }
+    fn verify_contains_suite(
+        label: &str,
+        page: FrsePage<'_>,
+        rows: &[Option<Vec<u8>>],
+        needles: &[&[u8]],
+    ) {
+        let mut out = Vec::new();
+        for &needle in needles {
+            for ci in [false, true] {
+                for range in [0..rows.len(), 7..rows.len().min(135)] {
+                    let r_u32 = u32::try_from(range.start).expect("fits")
+                        ..u32::try_from(range.end).expect("fits");
+                    let mut f = page.filter().with_row_range(r_u32);
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    f.contains(needle, &mut out).expect("contains");
+                    let exp: Vec<bool> = rows[range.clone()]
+                        .iter()
+                        .map(|r| {
+                            r.as_deref().is_some_and(|s| {
+                                needle.is_empty()
+                                    || s.windows(needle.len()).any(|w| {
+                                        if ci {
+                                            w.eq_ignore_ascii_case(needle)
+                                        } else {
+                                            w == needle
+                                        }
+                                    })
+                            })
+                        })
+                        .collect();
+                    assert_eq!(
+                        bitmap_to_bools(&out, range.len()),
+                        exp,
+                        "{label} ci={ci} needle={:?} range={range:?}",
+                        String::from_utf8_lossy(needle)
+                    );
+                }
+            }
+        }
+    }
+
+    let codec = FrseCodec::default();
+    const B64: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+
+    // 1) Radix64 across all `res_len % 4` residues (17, 18, 19, 20), testing:
+    //    - `Radix64NeedleSimd` (3B & 4B+ needles at every phase 0..4, boundary straddle rejection)
+    //    - `eq_ci` ambiguous mixed-case fast path
+    //    - `starts_with` / `ends_with` 2-byte `u16` fast paths (exact & CI)
+    //    - `like_complex` with 2-byte & 3-byte literals
+    for &res_len in &[17usize, 18, 19, 20] {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (res_len as u64);
+        let mut rows: Vec<Option<Vec<u8>>> = (0..180usize)
+            .map(|i| {
+                let mut row = Vec::with_capacity(res_len);
+                for _ in 0..res_len {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    row.push(B64[((rng >> 58) & 63) as usize]);
+                }
+                // Inject phase-0,1,2,3 hits for 3-byte & 4-byte needles, plus boundary straddle:
+                if i == 10 {
+                    row[0..4].copy_from_slice(b"AbCd");
+                } else if i == 25 {
+                    row[1..5].copy_from_slice(b"AbCd");
+                } else if i == 40 {
+                    row[2..6].copy_from_slice(b"AbCd");
+                } else if i == 55 {
+                    row[3..7].copy_from_slice(b"AbCd");
+                } else if i == 70 {
+                    row[res_len - 4..res_len].copy_from_slice(b"xYz9");
+                } else if i == 71 {
+                    // End of row 71 + start of row 72 forms "AbCd" across boundary (must NOT match).
+                    row[res_len - 2..res_len].copy_from_slice(b"Ab");
+                } else if i == 72 {
+                    row[0..2].copy_from_slice(b"Cd");
+                } else if i == 100 {
+                    row[0..4].copy_from_slice(b"aBcD");
+                    row[res_len - 4..res_len].copy_from_slice(b"XyZ9");
+                }
+                Some(row)
+            })
+            .collect();
+        let slices: Vec<&[u8]> = rows.iter().map(|r| r.as_deref().expect("some")).collect();
+        let blk = codec.encode(&slices).expect("encode radix64");
+        let page = blk.as_page();
+        assert_eq!(page.residual_mode(), ResidualMode::Radix64);
+
+        verify_contains_suite(
+            "radix64_nibble_lut",
+            page,
+            &rows,
+            &[b"Ab", b"AbC", b"AbCd", b"xYz", b"xYz9", b"abcd", b"xyz9"],
+        );
+        // Verify eq_ci, starts_with, ends_with, like_complex on full, unaligned range, and mask.
+        let target_eq = rows[10].as_deref().expect("row 10").to_vec();
+        let target_eq_flipped: Vec<u8> = target_eq
+            .iter()
+            .map(|&b| if b.is_ascii_alphabetic() { b ^ 0x20 } else { b })
+            .collect();
+        let mut out = Vec::new();
+        for ci in [false, true] {
+            for range in [0..rows.len(), 7..135] {
+                let r_u32 = u32::try_from(range.start).expect("fits")
+                    ..u32::try_from(range.end).expect("fits");
+                {
+                    let mut f = page.filter().with_row_range(r_u32.clone());
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    f.eq(&target_eq_flipped, &mut out).expect("eq");
+                    let exp: Vec<bool> = rows[range.clone()]
+                        .iter()
+                        .map(|r| {
+                            let s = r.as_deref().expect("some");
+                            if ci {
+                                s.eq_ignore_ascii_case(&target_eq_flipped)
+                            } else {
+                                s == target_eq_flipped.as_slice()
+                            }
+                        })
+                        .collect();
+                    assert_eq!(
+                        bitmap_to_bools(&out, range.len()),
+                        exp,
+                        "eq res_len={res_len} ci={ci}"
+                    );
+                }
+
+                for pre in [&b"AbC"[..], &b"AbCd"[..], &b"aBc"[..]] {
+                    let mut f = page.filter().with_row_range(r_u32.clone());
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    f.starts_with(pre, &mut out).expect("starts_with");
+                    let exp: Vec<bool> = rows[range.clone()]
+                        .iter()
+                        .map(|r| {
+                            let s = r.as_deref().expect("some");
+                            s.len() >= pre.len()
+                                && if ci {
+                                    s[..pre.len()].eq_ignore_ascii_case(pre)
+                                } else {
+                                    &s[..pre.len()] == pre
+                                }
+                        })
+                        .collect();
+                    assert_eq!(
+                        bitmap_to_bools(&out, range.len()),
+                        exp,
+                        "sw res_len={res_len}"
+                    );
+                }
+
+                for suf in [&b"xYz"[..], &b"Yz9"[..], &b"xYz9"[..], &b"XyZ9"[..]] {
+                    let mut f = page.filter().with_row_range(r_u32.clone());
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    f.ends_with(suf, &mut out).expect("ends_with");
+                    let exp: Vec<bool> = rows[range.clone()]
+                        .iter()
+                        .map(|r| {
+                            let s = r.as_deref().expect("some");
+                            s.len() >= suf.len()
+                                && if ci {
+                                    s[s.len() - suf.len()..].eq_ignore_ascii_case(suf)
+                                } else {
+                                    &s[s.len() - suf.len()..] == suf
+                                }
+                        })
+                        .collect();
+                    assert_eq!(
+                        bitmap_to_bools(&out, range.len()),
+                        exp,
+                        "ew res_len={res_len}"
+                    );
+                }
+            }
+        }
+        // Keep `rows` mutably unused warning away.
+        rows.clear();
+    }
+
+    // 2) Nibble16 2-byte SIMD contains (`decoded_len` in {31, 32, 33, 65}, including `0x0f`/`ff`
+    //    sentinel and `00` odd-tail padding check) + `like_complex` with 2-byte literals.
+    for &hex_len in &[31usize, 32, 33, 65] {
+        let mut rng = 0x1234_5678_9ABC_DEF0u64 ^ (hex_len as u64);
+        let hex = b"0123456789abcdef";
+        let rows: Vec<Option<Vec<u8>>> = (0..180usize)
+            .map(|i| {
+                let mut row = Vec::with_capacity(hex_len);
+                for _ in 0..hex_len {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    row.push(hex[((rng >> 60) & 15) as usize]);
+                }
+                if i == 5 {
+                    row[hex_len - 1] = b'0';
+                } else if i == 12 {
+                    row[hex_len - 2..hex_len].copy_from_slice(b"ff");
+                } else if i == 30 {
+                    row[1..5].copy_from_slice(b"de0d");
+                    row[hex_len - 3..hex_len - 1].copy_from_slice(b"ef");
+                }
+                Some(row)
+            })
+            .collect();
+        let slices: Vec<&[u8]> = rows.iter().map(|r| r.as_deref().expect("some")).collect();
+        let blk = codec.encode(&slices).expect("encode nibble16");
+        let page = blk.as_page();
+        assert_eq!(page.residual_mode(), ResidualMode::Nibble16);
+        verify_contains_suite(
+            "nibble16_len2_simd",
+            page,
+            &rows,
+            &[b"00", b"ff", b"de", b"ef", b"f0", b"0f", b"dead"],
+        );
+        let mut out = Vec::new();
+        page.filter().like(b"%de_d%ef%", &mut out).expect("like");
+        let exp: Vec<bool> = slices
+            .iter()
+            .map(|s| {
+                // Match `%de_d%ef%`:
+                (0..s.len().saturating_sub(3)).any(|p| {
+                    &s[p..p + 2] == b"de"
+                        && s[p + 3] == b'd'
+                        && s[p + 4..].windows(2).any(|w| w == b"ef")
+                })
+            })
+            .collect();
+        assert_eq!(
+            bitmap_to_bools(&out, rows.len()),
+            exp,
+            "like hex_len={hex_len}"
+        );
+    }
+
+    // 3) RadixMultiPrefix `in_values` combined-tail fast path with cross-prefix identical tails
+    //    (ensuring a row with prefix A and tail T does NOT match needle prefix B + tail T).
+    let prefixes = [
+        "usr_", "ord_", "txn_", "ses_", "inv_", "shp_", "pay_", "evt_",
+    ];
+    let mut rmp_rows: Vec<Vec<u8>> = (0..256usize)
+        .map(|i| {
+            format!(
+                "{}{:016x}{:016x}",
+                prefixes[i % 8],
+                i as u64,
+                (i as u64) * 17
+            )
+            .into_bytes()
+        })
+        .collect();
+    // Row 0 has "usr_" + tail T; Row 1 has "ord_" + SAME tail T!
+    let shared_tail = b"0123456789abcdef0123456789abcdef";
+    rmp_rows[0] = [b"usr_".as_slice(), shared_tail.as_slice()].concat();
+    rmp_rows[1] = [b"ord_".as_slice(), shared_tail.as_slice()].concat();
+    let rmp_slices: Vec<&[u8]> = rmp_rows.iter().map(Vec::as_slice).collect();
+    let rmp_blk = codec.encode(&rmp_slices).expect("encode rmp");
+    let rmp_page = rmp_blk.as_page();
+    // Needles span all 8 prefixes, including "ord_" + shared_tail (NOT "usr_" + shared_tail).
+    let needles: Vec<&[u8]> = (1..=16).map(|i| rmp_slices[i]).collect();
+    let mut out = Vec::new();
+    rmp_page
+        .filter()
+        .in_values(&needles, &mut out)
+        .expect("rmp in");
+    let exp: Vec<bool> = rmp_slices.iter().map(|r| needles.contains(r)).collect();
+    assert_eq!(bitmap_to_bools(&out, rmp_slices.len()), exp);
+    assert!(
+        !bitmap_to_bools(&out, rmp_slices.len())[0],
+        "usr_ + shared_tail must not match ord_ + shared_tail"
+    );
+    assert!(
+        bitmap_to_bools(&out, rmp_slices.len())[1],
+        "ord_ + shared_tail must match"
+    );
+
+    // 4) SkeletonNibble16 half-u64 and straddling-u128 alignments (1, 2, 3, 4 alignments).
+    let mut rng = 0x5005_1234u64;
+    let skel_rows: Vec<Option<Vec<u8>>> = (0..180usize)
+        .map(|i| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a = rng;
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let b = rng;
+            let mut s = format!(
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                (a >> 32) as u32,
+                ((a >> 16) & 0xFFFF) as u16,
+                (a & 0xFFFF) as u16,
+                ((b >> 48) & 0xFFFF) as u16,
+                b & 0xFFFF_FFFF_FFFF
+            )
+            .into_bytes();
+            if i == 15 {
+                s[8..14].copy_from_slice(b"-4a1b-");
+            } else if i == 45 {
+                s[13..19].copy_from_slice(b"-4a1b-");
+            } else if i == 90 {
+                s[18..24].copy_from_slice(b"-4a1b-");
+            }
+            Some(s)
+        })
+        .collect();
+    let skel_slices: Vec<&[u8]> = skel_rows
+        .iter()
+        .map(|r| r.as_deref().expect("some"))
+        .collect();
+    let skel_blk = codec.encode(&skel_slices).expect("encode skeleton");
+    let skel_page = skel_blk.as_page();
+    assert_eq!(skel_page.residual_mode(), ResidualMode::SkeletonNibble16);
+    verify_contains_suite(
+        "skeleton_half_u64",
+        skel_page,
+        &skel_rows,
+        &[b"-4a1b-", b"-a", b"c-", b"-1234-5678-9abc-def0"],
+    );
+}

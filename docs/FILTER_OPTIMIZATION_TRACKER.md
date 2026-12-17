@@ -30,7 +30,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs`, `page/filter/radix.rs`, `codecs/radix/query.rs`, `util/bytes.rs` | `contains_short/*`, `contains_long/*` | `done` | `373.6 µs / 137.6 µs / 115.1 µs / 228.8 µs / 36.5 µs` | `9.86 µs / 17.4 µs / 11.7 µs / 82.5 µs / 20.1 µs` | **`-97.4%` / `-87.3%` / `-89.8%` / `-63.9%` / `-44.8%`** |
 | 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `done` | `350.7 µs / 1.23 ms / 256.8 µs / 17.7 µs` | `7.20 µs / 346.6 µs / 71.7 µs / 12.8 µs` | **`-97.9%` / `-71.8%` / `-72.1%` / `-27.9%`** |
 | 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs`, `page/filter/eq_in.rs`, `page/filter/contains.rs`, `codecs/symbol/query.rs` | `*/delta16_symbol` | `done` | `35.7 µs / 169.9 µs / 52.6 µs / 72.6 µs / 194.2 µs` | `10.9 µs / 61.3 µs / 23.4 µs / 36.1 µs / 144.7 µs` | **`-69.6%` / `-63.9%` / `-55.5%` / `-50.3%` / `-25.5%`** |
-| 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs` | `*/radix_*` | `pending` | — | — | — |
+| 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs`, `page/filter/{eq_in,fallback,like}.rs` | `*/radix_*` | `done` | `357.6 µs / 85.1 µs / 52.1 µs / 87.1 µs / 117.3 µs` | `81.7 µs / 32.5 µs / 24.4 µs / 43.0 µs / 63.1 µs` | **`-77.1%` / `-61.8%` / `-53.1%` / `-50.6%` / `-46.1%`** |
 | 10 | **`Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)** | `codecs/symbol/query.rs` | `*/direct_symbol` | `pending` | — | — | — |
 | 11 | **Decoded Fallback & `RowLz` / `Raw` Scanners** | `page/filter/fallback.rs` | `*/row_lz`, `*/raw` | `pending` | — | — | — |
 | 12 | **Page-Level Pruning (`PagePruner`) & `compute_min_max`** | `page/prune.rs` | `prune/*` | `pending` | — | — | — |
@@ -351,12 +351,46 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 9. `Radix` Compressed-Domain Scans & SIMD Primitives
-- **Files:** `crates/frse/src/page/filter/radix.rs`, `crates/frse/src/codecs/radix/query.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/codecs/radix/query.rs`, `crates/frse/src/codecs/radix/mod.rs`, `crates/frse/src/page/filter/radix.rs`, `crates/frse/src/page/filter/eq_in.rs`, `crates/frse/src/page/filter/fallback.rs`, `crates/frse/src/page/filter/like.rs`
+- **Status:** Done
+- **Baseline (`item9-r64-ab.a`, `item9-n16-ab.a`, `item9-skel-ab.a`, `item9-rmp-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to macOS `StorageManagementService` / `ApplicationsStorageExtension`):**
+  - `like_complex/radix_nibble16`: `2.93 GB/s (357.62 us)` | `radix_skeleton`: `8.94 GB/s (117.25 us)` | `radix_radix64`: `9.50 GB/s (110.40 us)` | `radix_multi_prefix`: `22.25 GB/s (47.12 us)`
+  - `contains_long/radix_radix64`: `12.05 GB/s (87.05 us)` | `contains_short/radix_radix64`: `12.08 GB/s (86.78 us)` | `contains_short/radix_skeleton`: `34.58 GB/s (30.32 us)`
+  - `in_large/radix_multi_prefix`: `12.32 GB/s (85.14 us)` | `in_small/radix_multi_prefix`: `29.38 GB/s (35.69 us)`
+  - `eq_ci/radix_radix64`: `20.12 GB/s (52.12 us)` | `starts_with/radix_radix64`: `39.35 GB/s (26.65 us)` | `ends_with/radix_radix64`: `41.95 GB/s (24.99 us)`
+  - `in_large/radix_radix64`: `22.94 GB/s (45.71 us)` | `radix_nibble16`: `30.92 GB/s (33.92 us)` | `radix_skeleton`: `33.50 GB/s (31.30 us)`
+- **Profile / Hotspots:**
+  - `contains_short/radix_radix64`: `87.4%` `scan_radix64_digits_flat_const_len` + `10.5%` `verify_radix64_digit_block` (unpacking all 64 6-bit digits via `Radix64Unpack` `tbl`+shifts+`concat_swizzle` per 48B chunk).
+  - `like_complex/radix_nibble16` (`%de_d%ef%`): `51.8%` `SimdLikeMatcher::matches` + `35.5%` `filter_radix` + `8.3%` `compute_group_spans` (2-byte literals `"de"`/`"ef"` bypassed `NibbleNeedleSimd`, decoding 100% of rows).
+  - `like_complex/radix_skeleton` (`%-%-%-a_c-%`): `43.3%` `scan_direct_skeleton_const_len` + `25.0%` `compute_group_spans` + `13.8%` `SimdLikeMatcher::matches` + `9.8%` `filter_radix`.
+  - `in_large/radix_multi_prefix`: `86.6%` `try_scan_in_rmp_radix_const_len` + `7.6%` `MiniBlockIdsView` (indexing `sets[id_buf[lane]]` per row without hoisting `scan_const_stride_64`).
+  - `eq_ci/radix_radix64`: `73.4%` `scan_fixed_stride_ambiguous_ci_groups` + `7.1%` `clean_row_starts_with_case::<true>` (per-row `RadixFirstProbe::probe` enum dispatch + 6-bit 1-digit check leaving 3.1% undecided).
+  - `contains_short/radix_skeleton`: `98.2%` `scan_direct_skeleton_const_len` (3-alignment `u128` short-circuit `||` checks spilling 12 64-bit constants).
+- **Assembly Findings:**
+  - Initial 4-phase direct-compare `Radix64NeedleSimd` inlined into `scan_radix64_packed_flat_const_len` emitted a `sub sp, sp, #720` stack frame spilling 8 NEON pattern registers per iteration (`55 us`); replacing it with a 5-register 2-nibble-LUT `Radix64NeedleSimd` (`#[inline(never)] find_candidate_byte` + `#[cold] first_nonzero_in_64`) eliminated the spills and cut runtime to `43 us` (`-50.6%` vs baseline).
+- **Changes & Verified Delta (`item9-{r64,n16,skel,rmp}-ab`, 6 rounds paired A/B vs `item9-before`):**
+  - Added 4-phase 2-nibble-LUT `Radix64NeedleSimd` (`codecs/radix/query.rs`) scanning raw packed bytes for `needle.len() >= 3` across **any** `res_len` (not just `res_len % 4 == 0`), keeping exact `scan_radix64_len2_flat_const_len` for 2-byte needles on `res_len % 4 == 0`.
+  - Added exact 2-byte SIMD matching (`NibbleNeedleSimd::contains_len2_simd` in `codecs/radix/query.rs`) and re-enabled 2-byte `Nibble16` `Contains` prefiltering in `like_prefilter_worthwhile` (`page/filter/like.rs`).
+  - Added 4-way unrolled branchless `scan_fixed_stride_cand_groups`: 2-digit (`<= 4`-value `row[0]` + `row[1] & 0x0F`) `Radix64` ambiguous ASCII-CI `eq` and 2-byte (`u16`) exact-prefix/suffix `starts_with` & `ends_with` fast paths for clean constant-length `Radix64` and `Nibble16` (`page/filter/radix.rs`).
+  - Added branchless half-`u64` specialized `try_scan_fixed_stride_skeleton_halves` + 4-way unrolled `as_chunks::<64>()` in `scan_fixed_stride_skeleton_u128` (`page/filter/radix.rs`).
+  - Added combined-tail `PackedNeedleSet` (`scan_in_rmp_const_len_combined` in `page/filter/eq_in.rs`) for `RadixMultiPrefix` `in_values` when `> 25%` of prefixes match, hoisting `scan_const_stride_64` and unpacking prefix IDs only on hitting groups.
+  - Added clean constant-length fixed-stride `try_scan_radix_const_len` in `FramedScan::filter_radix` (`page/filter/fallback.rs`), skipping `ROW_LENS` unpacking and `compute_group_spans` during decoded `like_complex` verification.
+  - **Paired A/B deltas vs `item9-before` (zero regressions across all 52 `radix_*` benchmarks):**
+    - `like_complex/radix_nibble16`: `357.62 → 81.74 us` (**`-77.1%`**, 4.38×, `12.83 GB/s`)
+    - `in_large/radix_multi_prefix`: `85.14 → 32.51 us` (**`-61.8%`**, 2.62×, `32.25 GB/s`)
+    - `like_complex/radix_multi_prefix`: `47.12 → 18.52 us` (**`-60.7%`**, 2.54×, `56.61 GB/s`)
+    - `eq_ci/radix_radix64`: `52.12 → 24.42 us` (**`-53.1%`**, 2.13×, `42.94 GB/s`)
+    - `in_small/radix_multi_prefix`: `35.69 → 16.93 us` (**`-52.6%`**, 2.11×, `61.92 GB/s`)
+    - `contains_long/radix_radix64`: `87.05 → 43.04 us` (**`-50.6%`**, 2.02×, `24.37 GB/s`)
+    - `ends_with/radix_radix64`: `24.99 → 12.39 us` (**`-50.4%`**, 2.02×, `84.64 GB/s`)
+    - `contains_short/radix_radix64`: `86.78 → 43.31 us` (**`-50.1%`**, 2.00×, `24.21 GB/s`)
+    - `like_complex/radix_skeleton`: `117.25 → 63.14 us` (**`-46.1%`**, 1.86×, `16.61 GB/s`)
+    - `starts_with/radix_radix64`: `26.65 → 14.92 us` (**`-44.0%`**, 1.79×, `70.27 GB/s`)
+    - `contains_short/radix_skeleton`: `30.32 → 19.53 us` (**`-35.6%`**, 1.55×, `53.69 GB/s`)
+    - `like_complex/radix_radix64`: `110.40 → 93.50 us` (**`-15.3%`**, 1.18×, `11.21 GB/s`)
+    - `like_simple/radix_multi_prefix`: `13.19 → 11.30 us` (**`-14.3%`**, `92.79 GB/s`)
+    - `in_large/radix_{radix64,nibble16,skeleton}`: **`-14.1%`** / **`-11.9%`** / **`-10.9%`**
+    - `starts_with/radix_nibble16`: `17.71 → 15.66 us` (**`-11.6%`**, `66.97 GB/s`)
 
 ---
 
