@@ -359,3 +359,30 @@ Empirical mode selection counts across all 92 real-world columns:
 3. **Uniform Algebraic Radix** (`Nibble16` | `SkeletonNibble16`).
 
 For a crisp VLDB paper core that avoids the "bag of tricks" reviewer critique, `MinedPrefix` (3/92), `Radix64` (0/92), `U16` (0/92), and per-row mixed `RowMode` (6/92) can be removed, cutting wire format and decoder complexity by ~50% while preserving >98% of real-world CF and 100% of RA/SIMD decode speed.
+
+---
+
+## Phase 7: Predicate Pushdown & Compressed-Domain Filtering Optimization Pass
+
+Systematic profile-driven, assembly-verified (`cargo xtask {bench, profile, asm}`) optimization pass across all 12 filtering, codec-query, fallback, and pruning components (`06707420..639a7457`, 127 Criterion benchmarks across 9 physical layouts, 6-round paired A/B verification, 4 `deep-review` quality checkpoints with 0 correctness bugs).
+
+### Key Architectural & SIMD Unlocks (100% Safe `fearless_simd`)
+1. **Bulk Scope & `ROW_LENS` Pruning (`page/filter/{mod,scan}.rs`, `util/{bitmap,indexed_packed}.rs`):** Eliminated `_bzero` + per-word boundary branches in `is_null`/`is_not_null`/`invert_within_active` (`as_chunks::<8>()` bulk validity loops), vectorized `LenRange` with `u32x4`, and added FoR `[min, max]` group-level range pruning (`unpack_group_for_range`).
+2. **Fixed-Stride Compressed Radix & `RadixMultiPrefix` Scans (`page/filter/radix.rs`, `codecs/radix/query.rs`):** Bypassed per-group `ROW_LENS`/`compute_group_spans` on clean constant-length pages with 4-way unrolled branchless `RadixFirstProbe`/`RadixLastProbe` LUTs, inline `u128`/`u64` equality and skeleton-half checks, 2-nibble-LUT 4-phase `Radix64NeedleSimd` (any `res_len`), exact 2-byte `NibbleNeedleSimd`, and `MiniBlockIdsView` prefix prefiltering for `RadixMultiPrefix` across `eq`, `in_values`, `between`, `starts_with`, `ends_with`, and `contains`.
+3. **SIMD `WholeDictionary` Projection (`codecs/mini_block.rs`, `page/filter/scan.rs`):** Hoisted `dispatch_u8_width!` in `filter_id_eq` and `filter_id_range`, vectorized `filter_hit_set` (`bw <= 8`) with `u8x16::swizzle_dyn`, and classified `DICT_PAGE` hit bitmaps (`DictHitShape`) to route single-hit and contiguous-range results to `filter_id_eq`/`filter_id_range`.
+4. **Rarest-Position Anchor `NfaFilter` & Local-Window Verification (`codecs/symbol/query.rs`, `page/filter/contains.rs`):** Replaced frequent leading-byte triggers with rarest-position anchor selection (`U8NfaSimd` `One`/`Two`/`Four` `simd_eq` + 256-bit `swizzle_dyn` bitset, aligned-8 `U12` scanning) and local-window token verification (`[hit_tok - nlen .. hit_tok + 1 + nlen]`) on long `Direct + Symbol` rows.
+5. **Quarter-Skipping `Delta16` & Width-Hoisted `Symbol` Scans (`page/filter/delta16.rs`, `range.rs`, `prefix_suffix.rs`, `eq_in.rs`):** Added `u32x4` `quarter_min_plen_tail` whole-quarter skips, 1-byte first-token LCP/ordering tables, hoisted `SymbolWidth::U8`/`U12`, and `FastRangeHead` / SWAR `ascii_ci_word8` / `WordPrefilter::Small` + `Fast8Prefilter` on `Direct + Raw` (eliminating libc `_platform_memcmp` and ~150k instructions of `Delta16` monomorphization bloat).
+6. **ASCII SIMD `LIKE` & Zero-Alloc `PagePruner` (`page/pattern.rs`, `page/filter/like.rs`, `page/prune.rs`, `page/repr.rs`):** Added dual-anchor 16B SIMD `find_masked_simd` for `_` patterns on ASCII pages, `const_prefix` `_` simplification, continuous 64B single-byte `Raw` scanning, zero-allocation streaming `eval_like_prune`, single-search `WholeDict` range/prefix pruning, `O(1)` `read_group_lane`, and `MinMaxTracker` 8B BE head fast-reject in `compute_min_max`.
+
+### Verified Paired A/B Headline Speedups (1 MiB Pages, Apple M3 Max)
+| Category | Representative Workloads | Before → After | Speedup |
+|---|---|---:|---:|
+| Scope / Nulls | `is_null_50pct` / `is_not_null_50pct` | `317 → 12.7 ns` / `336 → 18.1 ns` | **25.0× / 18.6×** (`4–5.8 TB/s`) |
+| `eq` / `eq_ci` / `ne` | `radix_multi_prefix` / `radix_skeleton` / `raw` / `whole_dict (CI)` | `122.8 → 8.7 µs` / `89.2 → 10.0 µs` / `45.9 → 13.7 µs` / `21.4 → 6.6 µs` | **14.2× / 8.9× / 3.4× / 3.2×** |
+| `in_values` (`small`/`large`) | `radix_radix64` / `raw` / `whole_dict` / `direct_symbol` | `185 → 24.9 µs` / `172 → 16.6 µs` / `21.9 → 8.3 µs` / `99.6 → 56.1 µs` | **7.5× / 10.4× / 2.6× / 1.8×** |
+| `lt` / `between` | `radix_multi_prefix` / `radix_skeleton` / `raw` / `direct_symbol` | `118.6 → 9.8 µs` / `102.5 → 15.5 µs` / `66.9 → 10.1 µs` / `25.6 → 17.4 µs` | **12.1× / 6.6× / 6.6× / 1.5×** |
+| `starts_with` / `ends_with` | `radix_multi_prefix` / `raw` / `radix_radix64` / `direct_symbol` | `115.1 → 9.5 µs` / `47.9 → 8.7 µs` / `119 → 12.4 µs` / `22.7 → 12.7 µs` | **12.1× / 5.5× / 9.6× / 1.8×** |
+| `contains` (short / long) | `radix_multi_prefix (long)` / `radix_skeleton (long)` / `radix_nibble16` / `direct_symbol (short)` | `373.6 → 9.9 µs` / `115.1 → 11.7 µs` / `111.7 → 19.3 µs` / `96.8 → 46.6 µs` | **37.9× / 9.8× / 5.8× / 2.1×** |
+| `like` (simple / complex) | `row_lz (simple)` / `radix_nibble16 (complex)` / `raw (complex)` | `350.7 → 7.2 µs` / `1.23 ms → 81.7 µs` / `256.8 → 46.4 µs` | **48.7× / 15.1× / 5.5×** |
+| `Delta16` (all 13 benches) | `eq` / `in_small` / `ends_with` / `range_lt` / `contains_long` | `35.7 → 10.9 µs` / `169.9 → 61.3 µs` / `52.6 → 23.4 µs` / `63.1 → 30.6 µs` / `289.6 → 191.6 µs` | **3.3× / 2.8× / 2.2× / 2.1× / 1.5×** |
+| `PagePruner` (`prune/*`) | `direct_symbol_like` / `whole_dict_range` / `direct_symbol_eq` | `391.8 → 87.1 ns` / `575.5 → 199.9 ns` / `192.3 → 88.6 ns` | **4.5× / 2.9× / 2.2×** |
