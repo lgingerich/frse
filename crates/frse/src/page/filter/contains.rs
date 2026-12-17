@@ -389,13 +389,19 @@ impl FramedScan<'_> {
 
         let mut handled = true;
         self.fp.with_symbol_table(symbol_table, |table| {
-            if !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case) {
+            if table.has_present_bytes()
+                && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
+            {
                 return;
             }
             let nfa_window = if is_exact {
                 needle
             } else {
-                table.select_rarest_nfa_window(cp, needle, ignore_ascii_case)
+                let Some(win) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case)
+                else {
+                    return;
+                };
+                win
             };
             if !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case) {
                 handled = false;
@@ -574,7 +580,10 @@ impl FramedScan<'_> {
         let nfa_window = if is_exact {
             needle
         } else {
-            table.select_rarest_nfa_window(cp, needle, ignore_ascii_case)
+            let Some(win) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case) else {
+                return;
+            };
+            win
         };
         let cp_contains_window =
             !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case);
@@ -676,7 +685,9 @@ impl FramedScan<'_> {
                 }
                 return;
             }
-            if !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case) {
+            if table.has_present_bytes()
+                && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
+            {
                 return;
             }
             self.run_direct_symbol_contains_nfa(

@@ -562,7 +562,7 @@ impl SymbolTable {
     }
 
     /// True iff `present_bytes` has already been materialized.
-    #[cfg(test)]
+    #[inline]
     #[must_use]
     pub(crate) fn has_present_bytes(&self) -> bool {
         self.present_bytes.get().is_some()
