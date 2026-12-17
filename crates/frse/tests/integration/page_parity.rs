@@ -6,10 +6,8 @@ use frse::{
 };
 
 // Normative FRSE v1 header flag bits (see `docs/WIRE_FORMAT.md`).
-const FLAG_HAS_EXCEPTIONS: u16 = 1 << 7;
 const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
 const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
-const FLAG_RADIX_MULTI_PREFIX: u16 = 1 << 12;
 const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
 
 // Normative FRSE v1 section directory slot indices (see `docs/WIRE_FORMAT.md`).
@@ -2547,7 +2545,6 @@ fn const_prefix_radix64_unlock_and_ablation_toggle() {
             .expect("encode disabled");
         let disabled_flags = wire_flags(disabled.as_bytes());
         assert_eq!(disabled_flags & FLAG_HAS_CONST_PREFIX, 0);
-        assert_eq!(disabled_flags & FLAG_RADIX_MULTI_PREFIX, 0);
     }
 }
 
@@ -2682,182 +2679,6 @@ fn whole_dict_const_prefix_with_empty_and_exact_cp_bsearch() {
     let wd = page.whole_dictionary().expect("wd");
     assert!(wd.flat_bytes_range().is_none());
     assert!(wd.dictionary_data().is_none());
-}
-
-fn build_rmp_variant_fixture(variant: u8, rng: &mut u64) -> (Vec<Vec<u8>>, Vec<u8>) {
-    const PREFIXES: [&str; 4] = [
-        "https://s3.us-east-1.example.org/obj/",
-        "https://s3.eu-west-1.example.org/obj/",
-        "arn:aws:s3:::prod-lake/blob/",
-        "gs://analytics-archive/sha/",
-    ];
-    const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut storage: Vec<Vec<u8>> = Vec::with_capacity(512);
-    let mut validity = vec![0xFFu8; 512usize.div_ceil(8)];
-    for i in 0..512usize {
-        if i % 37 == 0 {
-            storage.push(Vec::new());
-            validity[i >> 3] &= !(1u8 << (i & 7));
-        } else if i % 67 == 0 {
-            storage.push(Vec::new());
-        } else if i % 97 == 0 {
-            storage.push(b"unmatched!outlier?row".to_vec());
-        } else {
-            let mut row = PREFIXES[i % PREFIXES.len()].as_bytes().to_vec();
-            match variant {
-                0 => row.extend_from_slice(&make_lcg_uuid(rng)),
-                1 => row.extend_from_slice(&make_lcg_hex(rng, 32)),
-                _ => {
-                    for _ in 0..28 {
-                        *rng = rng
-                            .wrapping_mul(6_364_136_223_846_793_005)
-                            .wrapping_add(1_442_695_040_888_963_407);
-                        row.push(B64URL[(*rng >> 58) as usize]);
-                    }
-                }
-            }
-            storage.push(row);
-        }
-    }
-    (storage, validity)
-}
-
-#[test]
-fn radix_multi_prefix_all_variants_with_nulls_and_outliers() {
-    let mut rng = 0xCAFE_D00D_1234_5678u64;
-    let no_wd = CodecConfig::default().with_whole_dictionary(false);
-    for (variant, expected_mode) in [
-        (0u8, ResidualMode::SkeletonNibble16),
-        (1u8, ResidualMode::Nibble16),
-        (2u8, ResidualMode::Radix64),
-    ] {
-        let (storage, validity) = build_rmp_variant_fixture(variant, &mut rng);
-        let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
-        let needles: &[&[u8]] = &[
-            b"",
-            b"https://s3.us-east-1.example.org/obj/",
-            b"arn:aws:s3:::prod-lake/blob/",
-            b"https://s3.",
-            b"unmatched!outlier?row",
-            refs[1],
-            refs[2],
-            &refs[1][30..44],
-            &refs[2][refs[2].len() - 8..],
-            b"zzz_missing",
-        ];
-        for store_validity in [true, false] {
-            let buf = assert_parity_for_store_validity(
-                &refs,
-                Some(&validity),
-                no_wd.with_store_validity(store_validity),
-                needles,
-                &[b"https://s3.%-%", b"arn:aws:s3:::prod-lake/%", b"%outlier%"],
-            );
-            assert_ne!(wire_flags(buf.as_bytes()) & FLAG_RADIX_MULTI_PREFIX, 0);
-            assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
-            assert_eq!(buf.as_page().residual_mode(), expected_mode);
-        }
-    }
-}
-
-#[test]
-fn radix_multi_prefix_handles_stress_urls() {
-    let mut rng = 0x1234_5678_9ABC_DEF0u64;
-    let next_u64 = |state: &mut u64| -> u64 {
-        *state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        *state
-    };
-
-    // `gen_urls` shape (4 variable-length hosts + `pDD/item_XXXXXXXX?v=D`), unsorted + sorted.
-    const HOSTS: [&str; 4] = [
-        "https://api.analytics.example.com/v2/events/",
-        "https://cdn.static.example.org/assets/2026/",
-        "https://storage.us-east-1.cloud.internal/buckets/prod/",
-        "https://metrics.telemetry.example.net/ingest/traces/",
-    ];
-    for sorted in [false, true] {
-        let mut urls: Vec<Vec<u8>> = (0..1_024u32)
-            .map(|i| {
-                let host = HOSTS[(next_u64(&mut rng) >> 62) as usize];
-                let part = ((next_u64(&mut rng) >> 59) as usize) % 32;
-                let id =
-                    u32::try_from(next_u64(&mut rng) & 0xFFFF_FFFF).expect("masked to u32") ^ i;
-                let v = ((next_u64(&mut rng) >> 60) as usize) % 9;
-                format!("{host}p{part:02}/item_{id:08x}?v={v}").into_bytes()
-            })
-            .collect();
-        if sorted {
-            urls.sort();
-        }
-        let refs: Vec<&[u8]> = urls.iter().map(Vec::as_slice).collect();
-        let buf = assert_full_parity(
-            &refs,
-            None,
-            CodecConfig::default(),
-            &[
-                b"https://api.analytics.example.com/v2/events/",
-                b"/item_",
-                refs[0],
-                refs[513],
-                b"missing_url",
-            ],
-            &[b"https://cdn.static.example.org/%?v=%", b"%item_%"],
-        );
-        let page = buf.as_page();
-        let flags = wire_flags(buf.as_bytes());
-        assert_ne!(
-            flags & FLAG_RADIX_MULTI_PREFIX,
-            0,
-            "gen_urls (sorted={sorted}) must select RadixMultiPrefix, got anchor={:?} res={:?} cp={} flags={flags:#x} bytes={}",
-            page.anchor_mode(),
-            page.residual_mode(),
-            (flags & FLAG_HAS_CONST_PREFIX) != 0,
-            buf.compressed_bytes(),
-        );
-        assert_eq!(page.anchor_mode(), AnchorMode::Direct);
-        assert_eq!(page.residual_mode(), ResidualMode::SkeletonNibble16);
-        assert_eq!(flags & FLAG_HAS_EXCEPTIONS, 0);
-    }
-}
-
-#[test]
-fn radix_multi_prefix_handles_periodic_stride64() {
-    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-    // `periodic_stride64` shape: 63/64 12B random hex + 1/64 repeated JSON outlier row.
-    let json_outlier = br#"{"ts":1712345678,"lvl":"INFO","svc":"auth-gateway","msg":"request completed","dur_ms":42,"ok":true,"trace":"abcd1234ef56"}"#;
-    let periodic: Vec<Vec<u8>> = (0..2_048usize)
-        .map(|i| {
-            if i % 64 == 0 {
-                json_outlier.to_vec()
-            } else {
-                make_lcg_hex(&mut rng, 12)
-            }
-        })
-        .collect();
-    let p_refs: Vec<&[u8]> = periodic.iter().map(Vec::as_slice).collect();
-    let p_buf = assert_full_parity(
-        &p_refs,
-        None,
-        CodecConfig::default(),
-        &[json_outlier.as_slice(), p_refs[1], p_refs[64], b"missing"],
-        &[b"%auth-gateway%", b"{\"ts\":%"],
-    );
-    let page = p_buf.as_page();
-    let flags = wire_flags(p_buf.as_bytes());
-    assert_ne!(
-        flags & FLAG_RADIX_MULTI_PREFIX,
-        0,
-        "periodic_stride64 must isolate repeated JSON outlier via RadixMultiPrefix"
-    );
-    assert_eq!(page.anchor_mode(), AnchorMode::Direct);
-    assert_eq!(page.residual_mode(), ResidualMode::Nibble16);
-    assert_eq!(
-        flags & FLAG_HAS_EXCEPTIONS,
-        0,
-        "periodic_stride64 must encode with 0 PFOR exceptions"
-    );
 }
 
 fn assert_symbol_range_parity(label: &str, page: FrsePage<'_>, expected: &[&[u8]], val: &[u8]) {

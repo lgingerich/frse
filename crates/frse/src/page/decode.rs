@@ -904,7 +904,7 @@ fn decode_framed_targets(
                 }
                 let lane = row_idx & 63;
                 let base = g * PACKED_GROUP_SIZE;
-                let pref = ctx.row_prefix(rbuf.ids[lane] as usize);
+                let pref = ctx.cp;
                 decode_framed_row_from_group(
                     pref,
                     &rbuf.lens,
@@ -2123,7 +2123,7 @@ fn decode_direct_radix_range(
                 let idx = lane + offset;
                 let rlen = rbuf.lens.rlens[idx] as usize;
                 if rlen > 0 {
-                    let pref = ctx.row_prefix(rbuf.ids[idx] as usize);
+                    let pref = ctx.cp;
                     if !pref.is_empty() {
                         out.output[write_off..write_off + pref.len()].copy_from_slice(pref);
                     }

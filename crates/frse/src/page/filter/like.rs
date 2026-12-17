@@ -135,10 +135,8 @@ impl PageScan<'_> {
             }
         }
         // Prefer the longer (more selective) affix first unless `starts_with` has a structural
-        // prefix-index advantage (`Delta16` LCP or `RadixMultiPrefix` SIMD prefix IDs).
-        let ends_first = suf.len() > pre.len()
-            && fp.layout.delta16_prefix_lens().is_none()
-            && fp.radix_multi_prefix()?.is_none();
+        // prefix-index advantage (`Delta16` LCP).
+        let ends_first = suf.len() > pre.len() && fp.layout.delta16_prefix_lens().is_none();
         with_query_scratch(
             |s| &s.like_cand,
             |cand| {
@@ -502,7 +500,7 @@ fn like_prefilter_worthwhile(
                 ResidualLayout::Symbol { .. } => Ok(true),
                 ResidualLayout::Radix { mode, meta, .. } => {
                     if fp.layout.delta16_prefix_lens().is_some()
-                        || !can_use_direct_radix_contains(fp, cp, lit, ignore_ascii_case)?
+                        || !can_use_direct_radix_contains(cp, lit, ignore_ascii_case)
                     {
                         return Ok(false);
                     }

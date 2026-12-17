@@ -821,14 +821,7 @@ impl PackedNeedleSet {
         self.lens.may_match(rlen as usize)
     }
 
-    #[inline(always)]
-    #[must_use]
-    pub(super) fn contains(&self, rlen: u32, packed: &[u8]) -> bool {
-        self.may_match_rlen(rlen) && self.contains_known_len(rlen, packed)
-    }
-
-    /// Variant of [`Self::contains`] when the caller already verified `self.may_match_rlen(rlen)`
-    /// (e.g. constant-length radix pages).
+    /// Check whether `packed` (with already-verified `rlen`) matches any needle in this set.
     #[inline(always)]
     #[must_use]
     pub(super) fn contains_known_len(&self, rlen: u32, packed: &[u8]) -> bool {

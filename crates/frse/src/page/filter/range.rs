@@ -571,11 +571,6 @@ impl FramedScan<'_> {
         upper: Bound<&[u8]>,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        if self.fp.layout.radix_multi_prefix().is_some()
-            && matches!(self.fp.layout.residuals, ResidualLayout::Radix { .. })
-        {
-            return self.filter_between_radix_multi_prefix(lower, upper, out);
-        }
         let cp = self.fp.const_prefix();
         let empty_matches = matches_bounds(b"", lower, upper);
         let (body_lower, body_upper) = if cp.is_empty() {

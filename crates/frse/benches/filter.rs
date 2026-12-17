@@ -310,35 +310,6 @@ fn gen_radix_radix64() -> LayoutFixture {
     )
 }
 
-fn gen_radix_multi_prefix() -> LayoutFixture {
-    const PREFIXES: [&str; 8] = [
-        "usr_", "ord_", "txn_", "ses_", "inv_", "shp_", "pay_", "evt_",
-    ];
-    let mut rng = Rng::new(0x7007);
-    let mut rows = Vec::new();
-    let mut bytes = 0usize;
-    while bytes < TARGET_BYTES {
-        let p = PREFIXES[rng.gen_range(PREFIXES.len())];
-        let a = rng.next_u64();
-        let b = rng.next_u64();
-        let s = format!("{p}{a:016x}{b:016x}");
-        bytes += s.len();
-        rows.push(s.into_bytes());
-    }
-    build_fixture(
-        "radix_multi_prefix",
-        &rows,
-        Probes {
-            prefix: b"ord_a",
-            suffix: b"beef",
-            contains_short: b"deadbeef",
-            contains_long: b"ord_0123456789abcdef",
-            like_simple: b"ord_%ef",
-            like_complex: b"ord_%de_d%f",
-        },
-    )
-}
-
 fn gen_row_lz() -> LayoutFixture {
     let mut rng = Rng::new(0x8008);
     let mut rows = Vec::new();
@@ -415,7 +386,6 @@ fn all_fixtures() -> Vec<LayoutFixture> {
         gen_radix_nibble16(),
         gen_radix_skeleton(),
         gen_radix_radix64(),
-        gen_radix_multi_prefix(),
         gen_row_lz(),
         gen_raw(),
     ]

@@ -310,14 +310,6 @@ fn eq_framed_radix(
     fp.with_radix_ctx(|ctx| {
         let mut rbuf = RadixGroupBuf::new();
         let _ = rbuf.unpack(ctx, g, lens, plens);
-        if let Some(rmp_view) = ctx.rmp {
-            let pref = rmp_view.prefix(rbuf.ids[lane] as usize);
-            if !body_needle.starts_with(pref) {
-                return false;
-            }
-            return body_needle.len() == pref.len()
-                || ctx.row_starts_with(row_idx, rbuf.spans[lane], &body_needle[pref.len()..]);
-        }
         let base = g * PACKED_GROUP_SIZE;
         eq_framed_lane(
             &rbuf.lens,

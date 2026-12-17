@@ -144,7 +144,7 @@ fn arbitrary_column() -> impl Strategy<Value = Vec<Option<Vec<u8>>>> {
                 })
                 .collect()
         }),
-        // 6. `RadixMultiPrefix` (multiple URL/ARN prefixes + hex/Base64url tails + outliers +
+        // 6. Multi-prefix URL/ARN + hex/Base64url tails + outliers +
         //    NULLs + valid empty rows).
         (
             any::<bool>(),

@@ -26,7 +26,7 @@
 //! │   bit   9      FLAG_HAS_CHECKSUM             (1 = trailing 4B LE CRC32C)    │
 //! │   bit   10     FLAG_HAS_CONST_PREFIX         (1 = [3] CONST_PREFIX, Framed) │
 //! │   bit   11     FLAG_SORTED_UNIQUE            (1 = strictly sorted, Framed)  │
-//! │   bit   12     FLAG_RADIX_MULTI_PREFIX       (1 = multi-prefix Radix meta)  │
+//! │   bit   12     reserved                      (must be 0)                    │
 //! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
 //! │   bits 14..15  reserved                      (must be 0)                    │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
@@ -42,7 +42,7 @@
 //! │                [2] RADIX_META      Alphabet16/64 + optional Skeleton        │
 //! │                [3] CONST_PREFIX    Constant prefix bytes (when bit 10 set)  │
 //! │                [4] ROW_LENS        IndexedPackedU32 (decoded row lengths)   │
-//! │                [5] AUX             Delta16 prefix_lens OR RadixMultiPrefix  │
+//! │                [5] AUX             Delta16 prefix_lens                      │
 //! │                [6] EXCEPTIONS      RadixExceptions PFOR sidecar             │
 //! │                [7] RESIDUALS       Residual payload                         │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
@@ -262,10 +262,9 @@ pub(super) const FLAG_ALL_ASCII: u16 = 1 << 8;
 pub(super) const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
 pub(super) const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
 pub(super) const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
-pub(super) const FLAG_RADIX_MULTI_PREFIX: u16 = 1 << 12;
 pub(super) const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
 const FLAG_MODE_MASK: u16 = FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16 | FLAG_RESIDUAL_MASK;
-const FLAG_RESERVED_MASK: u16 = !0x3FFF;
+const FLAG_RESERVED_MASK: u16 = !0x2FFF;
 
 /// Exact byte length of the `16 + 4*k` header and compact directory for `section_count` present
 /// sections (`0..=8`).
@@ -332,7 +331,7 @@ pub(super) struct BlockHeader {
 impl BlockHeader {
     /// Construct a `BlockHeader` from its modes, boolean flag bits (`FLAG_HAS_NULLS`,
     /// `FLAG_ALL_NULL`, `FLAG_HAS_EXCEPTIONS`, `FLAG_ALL_ASCII`, `FLAG_HAS_CHECKSUM`,
-    /// `FLAG_HAS_CONST_PREFIX`, `FLAG_SORTED_UNIQUE`, `FLAG_RADIX_MULTI_PREFIX`,
+    /// `FLAG_HAS_CONST_PREFIX`, `FLAG_SORTED_UNIQUE`,
     /// `FLAG_CONST_PREFIX_ALLOWS_EMPTY`), row count, and total uncompressed byte count.
     ///
     /// `section_mask` is populated automatically by [`WireBlockBuilder::finish`].
@@ -422,12 +421,6 @@ impl BlockHeader {
 
     #[inline(always)]
     #[must_use]
-    pub(super) const fn radix_multi_prefix(self) -> bool {
-        (self.flags & FLAG_RADIX_MULTI_PREFIX) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
     pub(super) const fn const_prefix_allows_empty(self) -> bool {
         (self.flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY) != 0
     }
@@ -483,15 +476,6 @@ pub(super) enum ResidualLayout {
     },
 }
 
-/// Optional `[5] AUX` section layout for `Framed` blocks (`Delta16` prefix lengths or
-/// `RadixMultiPrefix` prefix table + `MiniBlockIds`, mutually exclusive).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FramedAuxLayout {
-    None,
-    Delta16PrefixLens(SectionSpan),
-    RadixMultiPrefix(SectionSpan),
-}
-
 /// `O(1)`-validated, `Copy` physical layout of a non-recursive `Framed` block (`Direct` or
 /// `Delta16`), used both for top-level framed blocks and for a `WholeDictionary`'s embedded
 /// `DICT_PAGE`.
@@ -500,7 +484,7 @@ pub(super) struct FramedLayout {
     pub(super) header: BlockHeader,
     pub(super) validity: Option<SectionSpan>,
     pub(super) const_prefix: Option<SectionSpan>,
-    pub(super) aux: FramedAuxLayout,
+    pub(super) delta16_prefix_lens: Option<SectionSpan>,
     pub(super) row_lens: SectionSpan,
     pub(super) residuals: ResidualLayout,
 }
@@ -510,20 +494,7 @@ impl FramedLayout {
     #[inline(always)]
     #[must_use]
     pub(super) const fn delta16_prefix_lens(self) -> Option<SectionSpan> {
-        match self.aux {
-            FramedAuxLayout::Delta16PrefixLens(span) => Some(span),
-            FramedAuxLayout::None | FramedAuxLayout::RadixMultiPrefix(_) => None,
-        }
-    }
-
-    /// `RadixMultiPrefix` `[5] AUX` span when `FLAG_RADIX_MULTI_PREFIX` is set.
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn radix_multi_prefix(self) -> Option<SectionSpan> {
-        match self.aux {
-            FramedAuxLayout::RadixMultiPrefix(span) => Some(span),
-            FramedAuxLayout::None | FramedAuxLayout::Delta16PrefixLens(_) => None,
-        }
+        self.delta16_prefix_lens
     }
 
     /// Constant prefix byte slice (empty when `FLAG_HAS_CONST_PREFIX` is unset).
@@ -582,12 +553,7 @@ impl FramedLayout {
     #[inline(always)]
     #[must_use]
     pub(super) const fn total_section_bytes(self) -> u64 {
-        let aux = match self.aux {
-            FramedAuxLayout::None => 0,
-            FramedAuxLayout::Delta16PrefixLens(span) | FramedAuxLayout::RadixMultiPrefix(span) => {
-                span.len as u64
-            }
-        };
+        let aux = SectionSpan::opt_len(self.delta16_prefix_lens) as u64;
         let res = match self.residuals {
             ResidualLayout::Empty => 0,
             ResidualLayout::Raw { payload } => payload.len as u64,
@@ -837,9 +803,6 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
     if header.has_exceptions() && !is_radix_mode(residual_mode) {
         return Err(FrseError::InvalidHeader);
     }
-    if header.radix_multi_prefix() && !is_radix_mode(residual_mode) {
-        return Err(FrseError::InvalidHeader);
-    }
     if header.const_prefix_allows_empty() && !header.has_const_prefix() {
         return Err(FrseError::InvalidHeader);
     }
@@ -848,7 +811,6 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
             if residual_mode != ResidualMode::Empty
                 || header.has_const_prefix()
                 || header.sorted_unique()
-                || header.radix_multi_prefix()
                 || header.const_prefix_allows_empty()
             {
                 return Err(FrseError::InvalidHeader);
@@ -859,12 +821,7 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
             if is_delta16 && residual_mode == ResidualMode::Empty {
                 return Err(FrseError::InvalidHeader);
             }
-            if header.has_const_prefix()
-                && (residual_mode == ResidualMode::Empty || header.radix_multi_prefix())
-            {
-                return Err(FrseError::InvalidHeader);
-            }
-            if header.radix_multi_prefix() && is_delta16 {
+            if header.has_const_prefix() && residual_mode == ResidualMode::Empty {
                 return Err(FrseError::InvalidHeader);
             }
             if header.sorted_unique() && header.has_nulls() {
@@ -1076,21 +1033,10 @@ fn build_framed_layout(
         "unexpected const_prefix section without FLAG_HAS_CONST_PREFIX",
     )?;
 
-    let aux = match header.anchor_mode {
-        AnchorMode::Direct if header.radix_multi_prefix() => {
-            if empty_or_all_null {
-                return Err(FrseError::CorruptBlock {
-                    detail: "empty or all-null block cannot use RadixMultiPrefix",
-                });
-            }
-            FramedAuxLayout::RadixMultiPrefix(require_present(
-                dir[SLOT_AUX],
-                "FLAG_RADIX_MULTI_PREFIX missing aux section",
-            )?)
-        }
+    let delta16_prefix_lens = match header.anchor_mode {
         AnchorMode::Direct => {
             require_absent(dir[SLOT_AUX], "Direct block cannot contain aux section")?;
-            FramedAuxLayout::None
+            None
         }
         AnchorMode::Delta16 => {
             if empty_or_all_null {
@@ -1098,7 +1044,7 @@ fn build_framed_layout(
                     detail: "empty or all-null block cannot use Delta16 mode",
                 });
             }
-            FramedAuxLayout::Delta16PrefixLens(require_present(
+            Some(require_present(
                 dir[SLOT_AUX],
                 "Delta16 missing prefix_lens aux section",
             )?)
@@ -1117,7 +1063,7 @@ fn build_framed_layout(
         header,
         validity,
         const_prefix,
-        aux,
+        delta16_prefix_lens,
         row_lens,
         residuals,
     })
@@ -1591,7 +1537,6 @@ mod tests {
         };
         assert_eq!(framed.header.anchor_mode, AnchorMode::Delta16);
         assert_eq!(framed.header.residual_mode, ResidualMode::Radix64);
-        assert!(!framed.header.radix_multi_prefix());
         assert!(framed.header.const_prefix_allows_empty());
         assert!(framed.validity.is_none());
         assert_eq!(
@@ -1602,7 +1547,6 @@ mod tests {
             framed.delta16_prefix_lens().expect("plens").slice(&wire),
             b"plens"
         );
-        assert!(framed.radix_multi_prefix().is_none());
         assert_eq!(framed.row_lens.slice(&wire), b"lens");
         assert!(matches!(
             framed.residuals,
@@ -1618,33 +1562,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_framed_radix_multi_and_empty_layouts() {
-        // Direct + RadixMultiPrefix uses SLOT_AUX without const_prefix or Delta16.
-        let rmp_hdr = BlockHeader::new(
-            AnchorMode::Direct,
-            ResidualMode::Nibble16,
-            FLAG_ALL_ASCII | FLAG_RADIX_MULTI_PREFIX,
-            64,
-            512,
-        );
-        let rmp_wire = WireBlockBuilder::build_vec(128, rmp_hdr, |builder| {
-            builder.push_section(SLOT_RADIX_META, b"nib16")?;
-            builder.push_section(SLOT_ROW_LENS, b"lens")?;
-            builder.push_section(SLOT_AUX, b"multi_prefix")?;
-            builder.push_section(SLOT_RESIDUALS, b"res")
-        })
-        .expect("finish rmp");
-        let ValidatedLayout::Framed(framed) = ValidatedLayout::parse(&rmp_wire).expect("parse rmp")
-        else {
-            panic!("expected Framed");
-        };
-        assert!(framed.header.radix_multi_prefix());
-        assert!(framed.delta16_prefix_lens().is_none());
-        assert_eq!(
-            framed.radix_multi_prefix().expect("rmp").slice(&rmp_wire),
-            b"multi_prefix"
-        );
-
+    fn roundtrip_framed_empty_layout() {
         // Empty block is exactly 16 bytes (section_mask = 0).
         let empty_hdr = BlockHeader::new(
             AnchorMode::Direct,
@@ -1659,7 +1577,7 @@ mod tests {
         assert!(matches!(
             ValidatedLayout::parse(&empty_wire).expect("parse empty"),
             ValidatedLayout::Framed(FramedLayout {
-                aux: FramedAuxLayout::None,
+                delta16_prefix_lens: None,
                 const_prefix: None,
                 residuals: ResidualLayout::Empty,
                 ..
@@ -1691,9 +1609,14 @@ mod tests {
             Err(FrseError::InvalidHeader)
         ));
 
-        // Reserved flag bits 14..=15 and IS_WHOLE_DICT | PREFIX_DELTA16 must fail.
+        // Reserved flag bits (12, 14..=15) and IS_WHOLE_DICT | PREFIX_DELTA16 must fail.
         buf[4] = WIRE_VERSION;
-        for bad_flags in [1u16 << 14, FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16] {
+        for bad_flags in [
+            1u16 << 12,
+            1u16 << 14,
+            1u16 << 15,
+            FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16,
+        ] {
             buf[6..8].copy_from_slice(&bad_flags.to_le_bytes());
             assert!(matches!(
                 ValidatedLayout::parse(&buf),
@@ -1716,13 +1639,6 @@ mod tests {
             ),
             BlockHeader::new(
                 AnchorMode::Direct,
-                ResidualMode::Symbol,
-                FLAG_RADIX_MULTI_PREFIX,
-                10,
-                10,
-            ),
-            BlockHeader::new(
-                AnchorMode::Direct,
                 ResidualMode::Raw,
                 FLAG_CONST_PREFIX_ALLOWS_EMPTY,
                 10,
@@ -1734,20 +1650,6 @@ mod tests {
                 FLAG_HAS_CONST_PREFIX,
                 10,
                 0,
-            ),
-            BlockHeader::new(
-                AnchorMode::Direct,
-                ResidualMode::Nibble16,
-                FLAG_HAS_CONST_PREFIX | FLAG_RADIX_MULTI_PREFIX,
-                10,
-                100,
-            ),
-            BlockHeader::new(
-                AnchorMode::Delta16,
-                ResidualMode::Nibble16,
-                FLAG_RADIX_MULTI_PREFIX,
-                10,
-                100,
             ),
         ];
         for bad in illegal {

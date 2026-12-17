@@ -6,8 +6,8 @@ use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow, Range};
 
 use super::layout::{
-    AnchorMode, DELTA16_GROUP_SIZE, FramedAuxLayout, FramedLayout, ResidualLayout, ResidualMode,
-    SectionSpan, ValidatedLayout,
+    AnchorMode, DELTA16_GROUP_SIZE, FramedLayout, ResidualLayout, ResidualMode, SectionSpan,
+    ValidatedLayout,
 };
 use super::prune::{is_empty_range, strip_prefix_from_bounds};
 use crate::codecs::mini_block::{MiniBlockIdsView, group_row_count};
@@ -19,7 +19,7 @@ use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::util::bitmap::{is_valid_bit, validity_word, validity_word_raw};
-use crate::util::bytes::{ByteMask, lcp_len};
+use crate::util::bytes::lcp_len;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
@@ -269,7 +269,7 @@ fn whole_dict_flat_payload(
     dict_bytes: &[u8],
     dict_layout: FramedLayout,
 ) -> (Option<&[u8]>, u32) {
-    if dict_layout.const_prefix.is_some() || !matches!(dict_layout.aux, FramedAuxLayout::None) {
+    if dict_layout.const_prefix.is_some() || dict_layout.delta16_prefix_lens.is_some() {
         return (None, 0);
     }
     match dict_layout.residuals {
@@ -766,17 +766,6 @@ impl<'a> FramedPage<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn radix_multi_prefix(self) -> Result<Option<RadixMultiPrefixView<'a>>, FrseError> {
-        match self.layout.radix_multi_prefix() {
-            Some(span) => Ok(Some(RadixMultiPrefixView::open_trusted(
-                self.slice(span),
-                self.num_rows(),
-            )?)),
-            None => Ok(None),
-        }
-    }
-
-    #[inline(always)]
     pub(super) fn raw_view(self, payload: SectionSpan) -> Result<RawPayloadView<'a>, FrseError> {
         RawPayloadView::open_trusted(self.layout, self.bytes, payload)
     }
@@ -806,7 +795,7 @@ impl<'a> FramedPage<'a> {
         with_page_symbol_table(self.slice(symbol_table), f)
     }
 
-    /// Open `ParsedRadixMeta`, `RadixPayloadView`, optional `RadixMultiPrefixView`, and cached
+    /// Open `ParsedRadixMeta`, `RadixPayloadView`, and cached
     /// `RadixExceptions`, invoking `f` with the assembled [`RadixGroupCtx`].
     #[inline]
     pub(super) fn with_radix_ctx<R>(
@@ -825,7 +814,6 @@ impl<'a> FramedPage<'a> {
         let num_rows = self.num_rows();
         let parsed_meta = ParsedRadixMeta::parse(mode, self.slice(meta))?;
         let radix_view = RadixPayloadView::open_trusted(self.slice(payload), num_rows)?;
-        let rmp = self.radix_multi_prefix()?;
         let cp = self.const_prefix();
         let validity = self.validity();
         with_page_radix_exceptions(exceptions, self.bytes, num_rows, |exc| {
@@ -835,7 +823,6 @@ impl<'a> FramedPage<'a> {
                 exceptions: exc,
                 validity,
                 cp,
-                rmp,
                 row_count: num_rows,
             };
             f(ctx)
@@ -1041,212 +1028,6 @@ impl<'a> SymbolPayloadView<'a> {
             tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
         }
         glen
-    }
-}
-
-/// Maximum prefix entries permitted in a `FLAG_RADIX_MULTI_PREFIX` table (`2..=256`).
-pub(super) const RADIX_MULTI_PREFIX_MAX: usize = 256;
-
-/// Zero-copy view over `[5] AUX` when `FLAG_RADIX_MULTI_PREFIX` is set:
-/// `[prefix_count: u16 LE (2..=256)][prefix_offsets: [u32 LE; P + 1]][prefix_bytes][MiniBlockIds]`.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RadixMultiPrefixView<'a> {
-    prefix_count: u16,
-    offsets_raw: &'a [u8],
-    prefix_bytes: &'a [u8],
-    ids: MiniBlockIdsView<'a>,
-}
-
-struct RadixMultiPrefixParts<'a> {
-    prefix_count: u16,
-    offsets_raw: &'a [u8],
-    prefix_bytes: &'a [u8],
-    ids_slice: &'a [u8],
-}
-
-impl<'a> RadixMultiPrefixView<'a> {
-    /// Fully validate `[5] AUX` for untrusted wire inputs (monotonic offsets, bounds, and
-    /// `MiniBlockIdsView::validate`).
-    pub(super) fn validate(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
-        let parts = Self::parse_table(section, true)?;
-        let ids =
-            MiniBlockIdsView::validate(parts.ids_slice, num_rows, u32::from(parts.prefix_count))?;
-        Ok(Self {
-            prefix_count: parts.prefix_count,
-            offsets_raw: parts.offsets_raw,
-            prefix_bytes: parts.prefix_bytes,
-            ids,
-        })
-    }
-
-    /// `O(1)` trusted open for already-validated wire buffers.
-    pub(super) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
-        let parts = Self::parse_table(section, false)?;
-        let ids = MiniBlockIdsView::open_trusted(
-            parts.ids_slice,
-            num_rows,
-            u32::from(parts.prefix_count),
-        )?;
-        Ok(Self {
-            prefix_count: parts.prefix_count,
-            offsets_raw: parts.offsets_raw,
-            prefix_bytes: parts.prefix_bytes,
-            ids,
-        })
-    }
-
-    fn parse_table(
-        section: &'a [u8],
-        validate_monotonic: bool,
-    ) -> Result<RadixMultiPrefixParts<'a>, FrseError> {
-        if section.len() < size_of::<u16>() {
-            return Err(FrseError::Truncated {
-                expected: size_of::<u16>() as u64,
-                actual: section.len() as u64,
-            });
-        }
-        let prefix_count = u16::from_le_bytes([section[0], section[1]]);
-        let p = usize::from(prefix_count);
-        if !(2..=RADIX_MULTI_PREFIX_MAX).contains(&p) {
-            return Err(FrseError::CorruptBlock {
-                detail: "RadixMultiPrefix prefix_count out of 2..=256 range",
-            });
-        }
-        let offsets_bytes = (p + 1) * size_of::<u32>();
-        let offsets_end = size_of::<u16>() + offsets_bytes;
-        if section.len() < offsets_end {
-            return Err(FrseError::Truncated {
-                expected: offsets_end as u64,
-                actual: section.len() as u64,
-            });
-        }
-        let offsets_raw = &section[size_of::<u16>()..offsets_end];
-        let read_off = |i: usize| -> u32 {
-            let pos = i * size_of::<u32>();
-            u32::from_le_bytes([
-                offsets_raw[pos],
-                offsets_raw[pos + 1],
-                offsets_raw[pos + 2],
-                offsets_raw[pos + 3],
-            ])
-        };
-        let total_prefix_bytes = if validate_monotonic {
-            if read_off(0) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "RadixMultiPrefix offsets[0] must be 0",
-                });
-            }
-            let mut prev = 0u32;
-            for i in 1..=p {
-                let cur = read_off(i);
-                if cur < prev {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "RadixMultiPrefix prefix offsets are not monotonic",
-                    });
-                }
-                prev = cur;
-            }
-            prev as usize
-        } else {
-            read_off(p) as usize
-        };
-        let bytes_end =
-            offsets_end
-                .checked_add(total_prefix_bytes)
-                .ok_or(FrseError::CorruptBlock {
-                    detail: "RadixMultiPrefix prefix bytes length overflow",
-                })?;
-        if section.len() < bytes_end {
-            return Err(FrseError::Truncated {
-                expected: bytes_end as u64,
-                actual: section.len() as u64,
-            });
-        }
-        Ok(RadixMultiPrefixParts {
-            prefix_count,
-            offsets_raw,
-            prefix_bytes: &section[offsets_end..bytes_end],
-            ids_slice: &section[bytes_end..],
-        })
-    }
-
-    #[inline(always)]
-    pub(super) const fn prefix_count(&self) -> usize {
-        self.prefix_count as usize
-    }
-
-    #[inline(always)]
-    fn offset_at(&self, index: usize) -> usize {
-        let pos = index * size_of::<u32>();
-        u32::from_le_bytes([
-            self.offsets_raw[pos],
-            self.offsets_raw[pos + 1],
-            self.offsets_raw[pos + 2],
-            self.offsets_raw[pos + 3],
-        ]) as usize
-    }
-
-    #[inline(always)]
-    pub(super) fn prefix(&self, id: usize) -> &'a [u8] {
-        let start = self.offset_at(id);
-        let end = self.offset_at(id + 1);
-        &self.prefix_bytes[start..end]
-    }
-
-    #[inline(always)]
-    pub(super) fn prefix_len(&self, id: usize) -> usize {
-        self.offset_at(id + 1) - self.offset_at(id)
-    }
-
-    /// Return the common byte length if the prefix table is non-empty and every prefix has the
-    /// exact same length.
-    #[inline]
-    pub(super) fn uniform_prefix_len(&self) -> Option<usize> {
-        let count = self.prefix_count();
-        (count > 0)
-            .then(|| self.prefix_len(0))
-            .filter(|&p0| (1..count).all(|id| self.prefix_len(id) == p0))
-    }
-
-    #[inline(always)]
-    pub(super) const fn prefix_bytes_all(&self) -> &'a [u8] {
-        self.prefix_bytes
-    }
-
-    #[inline(always)]
-    pub(super) const fn ids(&self) -> MiniBlockIdsView<'a> {
-        self.ids
-    }
-
-    #[inline(always)]
-    pub(super) fn unpack_ids_group(
-        &self,
-        group_index: usize,
-        out: &mut [u32; PACKED_GROUP_SIZE],
-    ) -> usize {
-        self.ids.unpack_group(group_index, out)
-    }
-
-    /// 256-bit presence mask over all bytes appearing in any prefix entry.
-    pub(super) fn byte_mask(&self) -> ByteMask {
-        ByteMask::from_slice(self.prefix_bytes)
-    }
-
-    #[inline]
-    pub(super) fn fill_res_lens(
-        &self,
-        rlens: &[u32],
-        id_buf: &[u32; PACKED_GROUP_SIZE],
-        res_lens: &mut [u32; PACKED_GROUP_SIZE],
-    ) {
-        for (i, &rl) in rlens.iter().enumerate() {
-            let plen = self.prefix_len(id_buf[i] as usize);
-            res_lens[i] = if rl == 0 {
-                0
-            } else {
-                rl - narrow::<u32, _>(plen)
-            };
-        }
     }
 }
 
@@ -1604,7 +1385,6 @@ pub(super) struct RadixGroupCtx<'a> {
     pub(super) exceptions: Option<&'a RadixExceptions>,
     pub(super) validity: PageValidity<'a>,
     pub(super) cp: &'a [u8],
-    pub(super) rmp: Option<RadixMultiPrefixView<'a>>,
     pub(super) row_count: u32,
 }
 
@@ -1612,14 +1392,6 @@ impl<'a> RadixGroupCtx<'a> {
     #[inline(always)]
     pub(super) fn cp_len(self) -> u32 {
         narrow(self.cp.len())
-    }
-
-    #[inline(always)]
-    pub(super) fn row_prefix(self, prefix_id: usize) -> &'a [u8] {
-        match self.rmp {
-            Some(rmp) => rmp.prefix(prefix_id),
-            None => self.cp,
-        }
     }
 
     /// Compute per-row packed `(start, end)` spans for a single 64-row radix group into
@@ -1796,11 +1568,10 @@ impl<'a> RadixGroupCtx<'a> {
     }
 }
 
-/// Reusable stack buffers for unpacking a 64-row radix group (lengths, prefix IDs, residual
-/// lengths, and packed payload spans).
+/// Reusable stack buffers for unpacking a 64-row radix group (lengths, residual lengths, and
+/// packed payload spans).
 pub(super) struct RadixGroupBuf {
     pub(super) lens: GroupLens,
-    pub(super) ids: [u32; PACKED_GROUP_SIZE],
     pub(super) res_lens: [u32; PACKED_GROUP_SIZE],
     pub(super) spans: [(u32, u32); PACKED_GROUP_SIZE],
 }
@@ -1810,7 +1581,6 @@ impl RadixGroupBuf {
     pub(super) const fn new() -> Self {
         Self {
             lens: GroupLens::new(),
-            ids: [0u32; PACKED_GROUP_SIZE],
             res_lens: [0u32; PACKED_GROUP_SIZE],
             spans: [(0u32, 0u32); PACKED_GROUP_SIZE],
         }
@@ -1825,10 +1595,7 @@ impl RadixGroupBuf {
         prefix_lens: Option<IndexedPackedU32<'_>>,
     ) -> usize {
         let glen = self.lens.unpack(g, row_lens, prefix_lens);
-        if let Some(rmp) = ctx.rmp {
-            let _ = rmp.unpack_ids_group(g, &mut self.ids);
-            rmp.fill_res_lens(&self.lens.rlens[..glen], &self.ids, &mut self.res_lens);
-        } else if prefix_lens.is_none() && ctx.cp.is_empty() {
+        if prefix_lens.is_none() && ctx.cp.is_empty() {
             self.res_lens[..glen].copy_from_slice(&self.lens.rlens[..glen]);
         } else {
             let cp_len = ctx.cp_len();
@@ -2784,20 +2551,5 @@ fn cmp_direct_radix_row(
 ) -> (Ordering, usize) {
     let res_len = rbuf.res_lens[lane] as usize;
     let span = rbuf.spans[lane];
-    let Some(rmp_view) = ctx.rmp else {
-        return ctx.row_cmp_lcp(row, res_len, span, target);
-    };
-    let pref = rmp_view.prefix(rbuf.ids[lane] as usize);
-    let lcp = lcp_len(pref, target);
-    if lcp < pref.len() {
-        let ord = if lcp == target.len() {
-            Ordering::Greater
-        } else {
-            pref[lcp].cmp(&target[lcp])
-        };
-        (ord, lcp)
-    } else {
-        let (ord, s_lcp) = ctx.row_cmp_lcp(row, res_len, span, &target[pref.len()..]);
-        (ord, pref.len() + s_lcp)
-    }
+    ctx.row_cmp_lcp(row, res_len, span, target)
 }

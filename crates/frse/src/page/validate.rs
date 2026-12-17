@@ -5,9 +5,8 @@ use super::layout::{
     DELTA16_GROUP_SIZE, DecodeOptions, ResidualLayout, SectionSpan, ValidatedLayout,
 };
 use super::repr::{
-    FramedPage, FrsePage, GroupLens, PageKind, ParsedRadixMeta, RadixGroupCtx,
-    RadixMultiPrefixView, RadixPayloadView, RawPayloadView, WholeDictPage,
-    for_each_packed_range_chunk,
+    FramedPage, FrsePage, GroupLens, PageKind, ParsedRadixMeta, RadixGroupCtx, RadixPayloadView,
+    RawPayloadView, WholeDictPage, for_each_packed_range_chunk,
 };
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::row_lz::RowLzPayloadView;
@@ -142,7 +141,6 @@ struct ValidatedFramed<'a> {
     fp: FramedPage<'a>,
     row_lens: IndexedPackedU32<'a>,
     prefix_lens: Option<IndexedPackedU32<'a>>,
-    rmp: Option<RadixMultiPrefixView<'a>>,
 }
 
 impl<'a> ValidatedFramed<'a> {
@@ -164,12 +162,8 @@ impl<'a> ValidatedFramed<'a> {
         let is_delta16 = self.prefix_lens.is_some();
         let mut total_residual_bytes = 0u64;
         let mut gbuf = GroupLens::new();
-        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
         for group_index in 0..self.row_lens.group_count() {
             let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
-            if let Some(rmp_view) = self.rmp {
-                let _ = rmp_view.unpack_ids_group(group_index, &mut id_buf);
-            }
             let valid_word = validity.word(group_index, num_rows);
             let mut prev_body_len = 0u32;
             for lane in 0..group_len {
@@ -179,20 +173,11 @@ impl<'a> ValidatedFramed<'a> {
                 let is_valid = ((valid_word >> lane) & 1) != 0;
                 let row_len = gbuf.rlens[lane];
                 let plen = gbuf.plens[lane];
-                let rmp_pref_len = self.rmp.map_or(0, |v| v.prefix_len(id_buf[lane] as usize));
                 if !is_valid || row_len == 0 {
-                    validate_zero_len_row(
-                        is_valid,
-                        row_len,
-                        plen,
-                        cp_len,
-                        allows_empty,
-                        rmp_pref_len,
-                    )?;
+                    validate_zero_len_row(is_valid, row_len, plen, cp_len, allows_empty)?;
                     continue;
                 }
-                let body_len =
-                    compute_framed_body_len(row_len, cp_len, self.rmp.is_some(), rmp_pref_len)?;
+                let body_len = compute_framed_body_len(row_len, cp_len)?;
                 if is_delta16 {
                     if body_len == 0 {
                         if plen != 0 {
@@ -483,7 +468,6 @@ impl<'a> ValidatedFramed<'a> {
                 ParsedRadixMeta::Radix64 { alphabet } => alphabet.digits(),
             };
             let mut gbuf = GroupLens::new();
-            let mut id_buf = [0u32; PACKED_GROUP_SIZE];
             let mut running_packed = 0usize;
             let mut saw_clean_row = false;
             let mut validated_exceptions = 0usize;
@@ -496,9 +480,6 @@ impl<'a> ValidatedFramed<'a> {
                 }
                 let group_start = group_index * PACKED_GROUP_SIZE;
                 let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
-                if let Some(rmp_view) = self.rmp {
-                    let _ = rmp_view.unpack_ids_group(group_index, &mut id_buf);
-                }
                 let valid_word = ctx.validity.word(group_index, ctx.row_count as usize);
 
                 for lane in 0..group_len {
@@ -506,8 +487,6 @@ impl<'a> ValidatedFramed<'a> {
                     let is_valid = ((valid_word >> lane) & 1) != 0;
                     let res_len = if gbuf.rlens[lane] == 0 {
                         0
-                    } else if let Some(rmp_view) = self.rmp {
-                        gbuf.rlens[lane] as usize - rmp_view.prefix_len(id_buf[lane] as usize)
                     } else {
                         RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane])
                     };
@@ -547,17 +526,11 @@ fn validate_zero_len_row(
     plen: u32,
     cp_len: u32,
     allows_empty: bool,
-    rmp_pref_len: usize,
 ) -> Result<(), FrseError> {
     if !is_valid {
         if row_len != 0 || plen != 0 {
             return Err(FrseError::CorruptBlock {
                 detail: "NULL row must have zero row_len and zero prefix_len",
-            });
-        }
-        if rmp_pref_len != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "NULL row in RadixMultiPrefix must select empty prefix",
             });
         }
         return Ok(());
@@ -572,69 +545,31 @@ fn validate_zero_len_row(
             detail: "empty row must have zero Delta16 prefix_len",
         });
     }
-    if rmp_pref_len != 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "empty row in RadixMultiPrefix must select empty prefix",
-        });
-    }
     Ok(())
 }
 
 #[inline]
-fn compute_framed_body_len(
-    row_len: u32,
-    cp_len: u32,
-    has_rmp: bool,
-    rmp_pref_len: usize,
-) -> Result<u32, FrseError> {
-    if has_rmp {
-        if (row_len as usize) < rmp_pref_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "row_len smaller than selected RadixMultiPrefix length",
-            });
-        }
-        Ok(row_len - narrow::<u32, _>(rmp_pref_len))
-    } else {
-        if row_len < cp_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-empty row_len smaller than const_prefix length",
-            });
-        }
-        Ok(row_len - cp_len)
+fn compute_framed_body_len(row_len: u32, cp_len: u32) -> Result<u32, FrseError> {
+    if row_len < cp_len {
+        return Err(FrseError::CorruptBlock {
+            detail: "non-empty row_len smaller than const_prefix length",
+        });
     }
+    Ok(row_len - cp_len)
 }
 
-fn validate_framed_aux<'a>(
-    fp: FramedPage<'a>,
-    check_ascii: bool,
-) -> Result<
-    (
-        Option<IndexedPackedU32<'a>>,
-        Option<RadixMultiPrefixView<'a>>,
-    ),
-    FrseError,
-> {
-    let num_rows = fp.num_rows();
-    let prefix_lens = match fp.layout.delta16_prefix_lens() {
-        Some(span) => Some(
-            IndexedPackedU32::validate(fp.slice(span), num_rows, fp.layout.header.total_raw_bytes)?
-                .0,
-        ),
-        None => None,
-    };
-    let rmp = match fp.layout.radix_multi_prefix() {
-        Some(span) => {
-            let view = RadixMultiPrefixView::validate(fp.slice(span), num_rows)?;
-            if check_ascii && !view.prefix_bytes_all().is_ascii() {
-                return Err(FrseError::CorruptBlock {
-                    detail: "all_ascii flag set with non-ASCII RadixMultiPrefix bytes",
-                });
-            }
-            Some(view)
-        }
-        None => None,
-    };
-    Ok((prefix_lens, rmp))
+fn validate_framed_aux<'a>(fp: FramedPage<'a>) -> Result<Option<IndexedPackedU32<'a>>, FrseError> {
+    match fp.layout.delta16_prefix_lens() {
+        Some(span) => Ok(Some(
+            IndexedPackedU32::validate(
+                fp.slice(span),
+                fp.num_rows(),
+                fp.layout.header.total_raw_bytes,
+            )?
+            .0,
+        )),
+        None => Ok(None),
+    }
 }
 
 fn validate_framed(
@@ -680,12 +615,11 @@ fn validate_framed(
         });
     }
 
-    let (prefix_lens, rmp) = validate_framed_aux(fp, check_ascii)?;
+    let prefix_lens = validate_framed_aux(fp)?;
     let vf = ValidatedFramed {
         fp,
         row_lens,
         prefix_lens,
-        rmp,
     };
     let total_residual_bytes = vf.validate_lengths()?;
     vf.validate_residuals(total_residual_bytes)?;
@@ -848,7 +782,7 @@ mod tests {
     use super::*;
     use crate::codecs::symbol::symbol_table_capacity;
     use crate::page::layout::{
-        AnchorMode, BlockHeader, FLAG_ALL_ASCII, FramedAuxLayout, FramedLayout, ResidualMode,
+        AnchorMode, BlockHeader, FLAG_ALL_ASCII, FramedLayout, ResidualMode,
     };
     use crate::util::indexed_packed::write_indexed_packed_u32_lens;
 
@@ -862,7 +796,7 @@ mod tests {
             header,
             validity: None,
             const_prefix: None,
-            aux: FramedAuxLayout::None,
+            delta16_prefix_lens: None,
             row_lens: SectionSpan::EMPTY,
             residuals: ResidualLayout::Empty,
         };
@@ -870,7 +804,6 @@ mod tests {
             fp: FramedPage::new(&[], layout),
             row_lens,
             prefix_lens: None,
-            rmp: None,
         }
     }
 
@@ -1294,7 +1227,6 @@ mod tests {
     fn const_prefix_wire_corruption_rejected() {
         use crate::page::layout::{
             FLAG_ALL_NULL, FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CONST_PREFIX,
-            FLAG_RADIX_MULTI_PREFIX,
         };
 
         let opts = DecodeOptions::new();
@@ -1322,11 +1254,6 @@ mod tests {
             ));
         }
         let bad_flag_cases: &[(ResidualMode, u16, Option<&[u8]>)] = &[
-            (
-                ResidualMode::Nibble16,
-                FLAG_HAS_CONST_PREFIX | FLAG_RADIX_MULTI_PREFIX,
-                Some(b"ab"),
-            ),
             (ResidualMode::Empty, FLAG_HAS_CONST_PREFIX, Some(b"ab")),
             (
                 ResidualMode::Raw,
@@ -1433,114 +1360,5 @@ mod tests {
             FrsePage::open(&wire, &DecodeOptions::new()),
             Err(FrseError::CorruptBlock { .. })
         ));
-    }
-
-    fn encode_test_rmp_aux(prefixes: &[&[u8]], ids: &[u32]) -> Vec<u8> {
-        use crate::codecs::mini_block::MiniBlockIds;
-
-        let mut out = u16::try_from(prefixes.len())
-            .expect("prefix count fits u16")
-            .to_le_bytes()
-            .to_vec();
-        let mut off = 0u32;
-        out.extend_from_slice(&off.to_le_bytes());
-        for p in prefixes {
-            off += u32::try_from(p.len()).expect("len fits u32");
-            out.extend_from_slice(&off.to_le_bytes());
-        }
-        for p in prefixes {
-            out.extend_from_slice(p);
-        }
-        MiniBlockIds::encode(ids, prefixes.len())
-            .expect("ids")
-            .write_indexed_wire(&mut out);
-        out
-    }
-
-    fn build_test_rmp_page(
-        rmeta: &[u8],
-        aux: &[u8],
-        row_lens: &[u32],
-        flags: u16,
-        anchor: AnchorMode,
-        mode: ResidualMode,
-    ) -> Vec<u8> {
-        use crate::page::layout::{
-            SLOT_AUX, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, WireBlockBuilder,
-        };
-        use crate::util::indexed_packed::write_indexed_packed;
-
-        let mut wire = Vec::new();
-        let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 4);
-        if matches!(mode, ResidualMode::Nibble16) {
-            wb.push_section(SLOT_RADIX_META, rmeta).expect("meta");
-        }
-        let ls = wb.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed(row_lens, wb.buf_mut());
-        wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
-        wb.push_section(SLOT_AUX, aux).expect("aux");
-        wb.push_section(SLOT_RESIDUALS, &[0x12u8]).expect("res");
-        wb.finish(BlockHeader::new(
-            anchor,
-            mode,
-            flags,
-            2,
-            row_lens.iter().sum(),
-        ))
-        .expect("finish");
-        wire
-    }
-
-    #[test]
-    fn radix_multi_prefix_wire_corruption_rejected() {
-        use crate::codecs::radix::Alphabet16;
-        use crate::page::layout::{FLAG_HAS_EXCEPTIONS, FLAG_RADIX_MULTI_PREFIX};
-
-        let opts = DecodeOptions::new();
-        let mut m = [0u64; 4];
-        for &b in b"0123456789abcdef" {
-            m[usize::from(b >> 6)] |= 1u64 << (b & 63);
-        }
-        let mut rmeta = Vec::new();
-        Alphabet16::from_mask(m).write_wire(&mut rmeta);
-
-        let rmp_ascii = FLAG_ALL_ASCII | FLAG_RADIX_MULTI_PREFIX;
-        let aux_bad_cnt = encode_test_rmp_aux(&[b"ab"], &[0, 0]);
-        let aux_two = encode_test_rmp_aux(&[b"", b"abc"], &[1, 0]);
-        let aux_non_ascii = encode_test_rmp_aux(&[b"", &[0xFF, b'a']], &[1, 0]);
-
-        for (aux, lens) in [
-            (aux_bad_cnt.as_slice(), [4u32, 2].as_slice()),
-            (aux_two.as_slice(), [0u32, 2].as_slice()),
-            (aux_two.as_slice(), [2u32, 2].as_slice()),
-            (aux_non_ascii.as_slice(), [4u32, 0].as_slice()),
-        ] {
-            let bad = build_test_rmp_page(
-                &rmeta,
-                aux,
-                lens,
-                rmp_ascii,
-                AnchorMode::Direct,
-                ResidualMode::Nibble16,
-            );
-            assert!(matches!(
-                FrsePage::open(&bad, &opts),
-                Err(FrseError::CorruptBlock { .. })
-            ));
-        }
-        for (anchor, mode, flags) in [
-            (AnchorMode::Delta16, ResidualMode::Nibble16, rmp_ascii),
-            (
-                AnchorMode::Direct,
-                ResidualMode::Raw,
-                rmp_ascii | FLAG_HAS_EXCEPTIONS,
-            ),
-        ] {
-            let bad = build_test_rmp_page(&rmeta, &aux_two, &[5, 0], flags, anchor, mode);
-            assert!(matches!(
-                FrsePage::open(&bad, &opts),
-                Err(FrseError::InvalidHeader)
-            ));
-        }
     }
 }

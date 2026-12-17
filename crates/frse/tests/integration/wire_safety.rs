@@ -240,8 +240,8 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         ));
     }
 
-    // Reserved flag bits (bits 14..=15) must fail with InvalidHeader.
-    for bit in 14u16..16 {
+    // Reserved flag bits (bits 12, 14..=15) must fail with InvalidHeader.
+    for bit in [12u16, 14, 15] {
         let mut wire = valid.clone();
         set_flag(&mut wire, 1u16 << bit);
         assert_eq!(

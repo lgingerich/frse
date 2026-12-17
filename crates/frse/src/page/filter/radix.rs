@@ -3,9 +3,8 @@ use std::ops::Bound;
 use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use super::scan::{
-    DictHitShape, FramedScan, LenRange, bytes_contains, bytes_eq, classify_dict_hits,
-    cmp_matches_bounds, has_prefix_needle_overlap, matches_bounds, unpack_group_and_filter_len,
-    with_query_scratch,
+    FramedScan, LenRange, bytes_eq, cmp_matches_bounds, has_prefix_needle_overlap, matches_bounds,
+    unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::radix::{
@@ -16,12 +15,8 @@ use crate::codecs::radix::{
     eval_suffix_ends_with, nibble16_compressed_contains_simd,
 };
 use crate::errors::FrseError;
-use crate::page::prune::strip_prefix_from_bounds;
-use crate::page::repr::{
-    FramedPage, PageValidity, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX, RadixGroupBuf,
-    RadixGroupCtx, RadixMultiPrefixView,
-};
-use crate::util::bitmap::{ActiveRows, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
+use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx};
+use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
 use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner, mask8x16_any};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -75,20 +70,6 @@ fn radix_clean_matches_bounds(
 ) -> bool {
     cmp_matches_bounds(lower, upper, |bound| {
         meta.clean_row_cmp_lcp(packed, res_len, bound).0
-    })
-}
-
-#[inline]
-fn radix_row_matches_bounds(
-    ctx: RadixGroupCtx<'_>,
-    row_id: usize,
-    res_len: usize,
-    span: (u32, u32),
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
-) -> bool {
-    cmp_matches_bounds(lower, upper, |bound| {
-        ctx.row_cmp_lcp(row_id, res_len, span, bound).0
     })
 }
 
@@ -283,7 +264,7 @@ fn eval_ends_with_radix_lanes<const IGNORE_ASCII_CASE: bool>(
                 }
             }
         } else {
-            let pref = ctx.row_prefix(rbuf.ids[lane] as usize);
+            let pref = ctx.cp;
             let pref_need = suffix.len() - res_len;
             if bytes_eq(
                 &pref[pref.len() - pref_need..],
@@ -303,44 +284,24 @@ fn eval_ends_with_radix_lanes<const IGNORE_ASCII_CASE: bool>(
     bits
 }
 
-/// True iff `needle` can neither occur inside nor straddle any page prefix (`const_prefix` or
-/// `RadixMultiPrefix`), so `contains(prefix + body, needle) == contains(body, needle)`.
+/// True iff `needle` can neither occur inside nor straddle `const_prefix`,
+/// so `contains(prefix + body, needle) == contains(body, needle)`.
 pub(super) fn can_use_direct_radix_contains(
-    fp: FramedPage<'_>,
     cp: &[u8],
     needle: &[u8],
     ignore_ascii_case: bool,
-) -> Result<bool, FrseError> {
-    if !cp.is_empty() && has_prefix_needle_overlap(cp, needle, ignore_ascii_case) {
-        return Ok(false);
-    }
-    if let Some(rmp) = fp.radix_multi_prefix()? {
-        for id in 0..rmp.prefix_count() {
-            let p = rmp.prefix(id);
-            if bytes_contains(p, needle, ignore_ascii_case)
-                || has_prefix_needle_overlap(p, needle, ignore_ascii_case)
-            {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
+) -> bool {
+    cp.is_empty() || !has_prefix_needle_overlap(cp, needle, ignore_ascii_case)
 }
 
 #[inline(always)]
 fn unpack_direct_radix_res_lens<'a>(
     ctx: RadixGroupCtx<'_>,
-    g: usize,
     glen: usize,
     rlen_buf: &'a [u32; PACKED_GROUP_SIZE],
-    id_buf: &mut [u32; PACKED_GROUP_SIZE],
     res_lens: &'a mut [u32; PACKED_GROUP_SIZE],
 ) -> &'a [u32; PACKED_GROUP_SIZE] {
-    if let Some(rmp) = ctx.rmp {
-        let _ = rmp.unpack_ids_group(g, id_buf);
-        rmp.fill_res_lens(&rlen_buf[..glen], id_buf, res_lens);
-        res_lens
-    } else if ctx.cp_len() == 0 {
+    if ctx.cp_len() == 0 {
         rlen_buf
     } else {
         fill_cp_res_lens(ctx.cp_len(), &rlen_buf[..glen], res_lens);
@@ -1103,595 +1064,6 @@ fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
 type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
 
 impl FramedScan<'_> {
-    fn scan_rmp_radix_groups(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        out: &mut [u64],
-        mut classify_lane: impl FnMut(u32, usize) -> Verdict,
-        mut check_tail: impl FnMut(RadixGroupCtx<'_>, usize, usize, usize, (u32, u32)) -> bool,
-    ) -> Result<(), FrseError> {
-        let lens = self.fp.row_lens()?;
-        self.fp.with_radix_ctx(|ctx| {
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut id_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-            for (g, out_word) in self.groups(out) {
-                let mut active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                let _ = rmp.unpack_ids_group(g, &mut id_buf);
-                let mut bits = 0u64;
-                let mut need_tail = 0u64;
-                while active != 0 {
-                    let lane = active.trailing_zeros() as usize;
-                    active &= active - 1;
-                    match classify_lane(rlen_buf[lane], id_buf[lane] as usize) {
-                        Verdict::Reject => {}
-                        Verdict::Accept => bits |= 1u64 << lane,
-                        Verdict::Undecided => need_tail |= 1u64 << lane,
-                    }
-                }
-                if need_tail != 0 {
-                    rmp.fill_res_lens(&rlen_buf[..glen], &id_buf, &mut res_lens);
-                    ctx.compute_group_spans(g, &res_lens, &mut spans);
-                    let base = g * PACKED_GROUP_SIZE;
-                    while need_tail != 0 {
-                        let lane = need_tail.trailing_zeros() as usize;
-                        need_tail &= need_tail - 1;
-                        if check_tail(
-                            ctx,
-                            base + lane,
-                            id_buf[lane] as usize,
-                            res_lens[lane] as usize,
-                            spans[lane],
-                        ) {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                }
-                *out_word = bits;
-            }
-        })
-    }
-
-    pub(super) fn fill_rmp_prefix_matches(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        hit_shape: DictHitShape,
-        hit_bits: &[u64],
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        if matches!(hit_shape, DictHitShape::Empty) {
-            return Ok(());
-        }
-        if matches!(hit_shape, DictHitShape::All) {
-            self.fill_all_active(out);
-            return Ok(());
-        }
-        let validity_bitmap = match self.fp.validity() {
-            PageValidity::AllNull => return Ok(()),
-            PageValidity::AllValid => None,
-            PageValidity::Bitmap(b) => Some(b),
-        };
-        let active = ActiveRows::new(
-            self.scope.selection_mask,
-            validity_bitmap,
-            self.fp.num_rows(),
-            self.scope.start..self.scope.end,
-        )?;
-        let ids = rmp.ids();
-        match hit_shape {
-            DictHitShape::Single(id) => ids.filter_id_eq(id, active, out),
-            DictHitShape::Range(lo, hi) => ids.filter_id_range(lo..hi, active, out),
-            DictHitShape::Set => ids.filter_hit_set(hit_bits, active, out),
-            DictHitShape::Empty | DictHitShape::All => unreachable!("handled above"),
-        }
-        Ok(())
-    }
-
-    fn try_filter_eq_rmp_const_len(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        (needle, plen, ignore_ascii_case): (&[u8], usize, bool),
-        hit_shape: DictHitShape,
-        hit_bits: &[u64],
-        out: &mut [u64],
-    ) -> Result<bool, FrseError> {
-        self.fp.with_radix_ctx(|ctx| {
-            if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
-                return Ok(false);
-            }
-            if needle.len() == plen {
-                self.fill_rmp_prefix_matches(rmp, hit_shape, hit_bits, out)?;
-                return Ok(true);
-            }
-            let tail_expected = &needle[plen..];
-            let res_len = tail_expected.len();
-            let step = ctx.meta.packed_len_for_clean_row(res_len);
-            with_query_scratch(
-                |s| &s.packed_needle,
-                |packed| {
-                    let state = if ignore_ascii_case {
-                        try_pack_radix_eq_needle_ci(ctx.meta, tail_expected, packed)
-                    } else if try_pack_radix_eq_needle(ctx.meta, tail_expected, packed) {
-                        TryPackCi::Packed
-                    } else {
-                        TryPackCi::Impossible
-                    };
-                    match state {
-                        TryPackCi::Impossible => Ok(true),
-                        TryPackCi::Packed => {
-                            assert_eq!(
-                                packed.len(),
-                                step,
-                                "packed radix needle length must match clean row step"
-                            );
-                            self.fill_rmp_prefix_matches(rmp, hit_shape, hit_bits, out)?;
-                            scan_fixed_stride_eq_groups(self, ctx, packed, true, out);
-                            Ok(true)
-                        }
-                        TryPackCi::AmbiguousCase => {
-                            let probe = build_radix_first_probe(ctx.meta, |p, _, _| {
-                                eval_prefix_eq_ci(p, tail_expected)
-                            });
-                            if probe.is_all_reject() {
-                                return Ok(true);
-                            }
-                            self.fill_rmp_prefix_matches(rmp, hit_shape, hit_bits, out)?;
-                            scan_fixed_stride_ambiguous_ci_groups(
-                                self,
-                                ctx,
-                                (&probe, step, res_len, tail_expected),
-                                true,
-                                out,
-                            );
-                            Ok(true)
-                        }
-                    }
-                },
-            )
-        })?
-    }
-
-    fn scan_eq_rmp_radix_general(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        lens: IndexedPackedU32<'_>,
-        (needle, target_len, ignore_ascii_case): (&[u8], u32, bool),
-        prefix_ok: &[bool; RADIX_MULTI_PREFIX_MAX],
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let target_range = LenRange::exact(target_len);
-        self.fp.with_radix_ctx(|ctx| {
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut id_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let mut cand =
-                    unpack_group_and_filter_len(lens, target_range, g, active, &mut rlen_buf);
-                if cand == 0 {
-                    continue;
-                }
-                let glen = rmp.unpack_ids_group(g, &mut id_buf);
-                let (mut bits, mut need_tail) = (0u64, 0u64);
-                while cand != 0 {
-                    let lane = cand.trailing_zeros() as usize;
-                    cand &= cand - 1;
-                    let id = id_buf[lane] as usize;
-                    if !prefix_ok[id] {
-                        continue;
-                    }
-                    if rmp.prefix_len(id) == needle.len() {
-                        bits |= 1u64 << lane;
-                    } else {
-                        need_tail |= 1u64 << lane;
-                    }
-                }
-                if need_tail != 0 {
-                    rmp.fill_res_lens(&rlen_buf[..glen], &id_buf, &mut res_lens);
-                    ctx.compute_group_spans(g, &res_lens, &mut spans);
-                    let base = g * PACKED_GROUP_SIZE;
-                    while need_tail != 0 {
-                        let lane = need_tail.trailing_zeros() as usize;
-                        need_tail &= need_tail - 1;
-                        let tail_expected = &needle[rmp.prefix_len(id_buf[lane] as usize)..];
-                        let matched = if ignore_ascii_case {
-                            ctx.row_starts_with_case::<true>(
-                                base + lane,
-                                spans[lane],
-                                tail_expected,
-                            )
-                        } else {
-                            ctx.row_starts_with_case::<false>(
-                                base + lane,
-                                spans[lane],
-                                tail_expected,
-                            )
-                        };
-                        if matched {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                }
-                *out_word = bits;
-            }
-        })
-    }
-
-    pub(super) fn filter_eq_radix_multi_prefix(
-        self,
-        needle: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let Ok(target_len) = u32::try_from(needle.len()) else {
-            return Ok(());
-        };
-        let rmp = self
-            .fp
-            .radix_multi_prefix()?
-            .expect("caller checked radix_multi_prefix");
-        let pcount = rmp.prefix_count();
-        let mut prefix_ok = [false; RADIX_MULTI_PREFIX_MAX];
-        let mut hit_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-        for (id, slot) in prefix_ok.iter_mut().enumerate().take(pcount) {
-            let p = rmp.prefix(id);
-            let ok = needle.len() >= p.len() && bytes_eq(&needle[..p.len()], p, ignore_ascii_case);
-            *slot = ok;
-            if ok {
-                hit_bits[id >> 6] |= 1u64 << (id & 63);
-            }
-        }
-        let hit_shape = classify_dict_hits(
-            &hit_bits,
-            u32::try_from(pcount).expect("prefix count < 256 fits u32"),
-        );
-        if matches!(hit_shape, DictHitShape::Empty) {
-            return Ok(());
-        }
-        let lens = self.fp.row_lens()?;
-        if let (Some(const_len), Some(plen)) = (lens.constant_value(), rmp.uniform_prefix_len()) {
-            if const_len != target_len {
-                return Ok(());
-            }
-            if self.try_filter_eq_rmp_const_len(
-                rmp,
-                (needle, plen, ignore_ascii_case),
-                hit_shape,
-                &hit_bits,
-                out,
-            )? {
-                return Ok(());
-            }
-        }
-        self.scan_eq_rmp_radix_general(
-            rmp,
-            lens,
-            (needle, target_len, ignore_ascii_case),
-            &prefix_ok,
-            out,
-        )
-    }
-
-    fn try_filter_starts_with_rmp_const_len(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        (const_len, plen, tail_prefix, ignore_ascii_case): (u32, usize, &[u8], bool),
-        (undecided_shape, undecided_bits): (DictHitShape, &[u64]),
-        out: &mut [u64],
-    ) -> Result<bool, FrseError> {
-        self.fp.with_radix_ctx(|ctx| {
-            if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
-                return Ok(false);
-            }
-            let Some(res_len) = (const_len as usize).checked_sub(plen) else {
-                return Ok(false);
-            };
-            let step = ctx.meta.packed_len_for_clean_row(res_len);
-            let probe = build_radix_first_probe(ctx.meta, |p, ex, _| {
-                if ignore_ascii_case {
-                    eval_prefix_starts_with::<true>(p, ex, tail_prefix)
-                } else {
-                    eval_prefix_starts_with::<false>(p, ex, tail_prefix)
-                }
-            });
-            if probe.is_all_reject() {
-                return Ok(true);
-            }
-            with_query_scratch(
-                |s| &s.dict_hits,
-                |cand_buf| {
-                    cand_buf.clear();
-                    cand_buf.resize(out.len(), 0);
-                    self.fill_rmp_prefix_matches(rmp, undecided_shape, undecided_bits, cand_buf)?;
-                    scan_fixed_stride_first_probe_groups(
-                        self,
-                        ctx,
-                        &probe,
-                        (step, res_len, Some(cand_buf)),
-                        out,
-                        |packed| {
-                            if ignore_ascii_case {
-                                ctx.meta
-                                    .clean_row_starts_with_case::<true>(packed, tail_prefix)
-                            } else {
-                                ctx.meta
-                                    .clean_row_starts_with_case::<false>(packed, tail_prefix)
-                            }
-                        },
-                    );
-                    Ok(true)
-                },
-            )
-        })?
-    }
-
-    pub(super) fn filter_starts_with_radix_multi_prefix(
-        self,
-        prefix: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let Ok(min_len) = u32::try_from(prefix.len()) else {
-            return Ok(());
-        };
-        let rmp = self
-            .fp
-            .radix_multi_prefix()?
-            .expect("caller checked radix_multi_prefix");
-        let pcount = rmp.prefix_count();
-        let pcount_u32 = u32::try_from(pcount).expect("prefix count < 256 fits u32");
-        let mut verdicts = [Verdict::Reject; RADIX_MULTI_PREFIX_MAX];
-        let mut accept_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-        let mut undecided_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-        let mut any_possible = false;
-        for (id, slot) in verdicts.iter_mut().enumerate().take(pcount) {
-            let p = rmp.prefix(id);
-            let m = p.len().min(prefix.len());
-            *slot = if !bytes_eq(&p[..m], &prefix[..m], ignore_ascii_case) {
-                Verdict::Reject
-            } else if p.len() >= prefix.len() {
-                accept_bits[id >> 6] |= 1u64 << (id & 63);
-                Verdict::Accept
-            } else {
-                undecided_bits[id >> 6] |= 1u64 << (id & 63);
-                Verdict::Undecided
-            };
-            any_possible |= *slot != Verdict::Reject;
-        }
-        if !any_possible {
-            return Ok(());
-        }
-        let lens = self.fp.row_lens()?;
-        if let (Some(const_len), Some(plen)) = (lens.constant_value(), rmp.uniform_prefix_len()) {
-            if const_len < min_len {
-                return Ok(());
-            }
-            if plen >= prefix.len() {
-                let shape = classify_dict_hits(&accept_bits, pcount_u32);
-                return self.fill_rmp_prefix_matches(rmp, shape, &accept_bits, out);
-            }
-            let shape = classify_dict_hits(&undecided_bits, pcount_u32);
-            if self.try_filter_starts_with_rmp_const_len(
-                rmp,
-                (const_len, plen, &prefix[plen..], ignore_ascii_case),
-                (shape, &undecided_bits),
-                out,
-            )? {
-                return Ok(());
-            }
-        }
-        self.scan_rmp_radix_groups(
-            rmp,
-            out,
-            |rlen, id| {
-                if rlen < min_len {
-                    Verdict::Reject
-                } else {
-                    verdicts[id]
-                }
-            },
-            |ctx, row, id, _, span| {
-                let tail_prefix = &prefix[rmp.prefix_len(id)..];
-                if ignore_ascii_case {
-                    ctx.row_starts_with_case::<true>(row, span, tail_prefix)
-                } else {
-                    ctx.row_starts_with_case::<false>(row, span, tail_prefix)
-                }
-            },
-        )
-    }
-
-    fn scan_rmp_undecided_const_len(
-        self,
-        (rmp, ctx): (RadixMultiPrefixView<'_>, RadixGroupCtx<'_>),
-        (res_len, undecided_ids): (usize, &[usize]),
-        body_bounds: &[ByteBounds<'_>],
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let step = ctx.meta.packed_len_for_clean_row(res_len);
-        let active = ActiveRows::new(
-            self.scope.selection_mask,
-            None,
-            self.fp.num_rows(),
-            self.scope.start..self.scope.end,
-        )?;
-        let ids = rmp.ids();
-        with_query_scratch(
-            |s| &s.dict_hits,
-            |cand_buf| {
-                cand_buf.resize(out.len(), 0);
-                let cand_slice = &mut cand_buf[..out.len()];
-                for &uid in undecided_ids {
-                    let (blo, bhi) = body_bounds[uid];
-                    let probe = build_radix_first_probe(ctx.meta, |p, ex, sl| {
-                        eval_prefix_between(p, ex, sl, blo, bhi)
-                    });
-                    if probe.is_all_reject() {
-                        continue;
-                    }
-                    ids.filter_id_eq(
-                        u32::try_from(uid).expect("prefix id < 256 fits u32"),
-                        active,
-                        cand_slice,
-                    );
-                    scan_fixed_stride_first_probe_groups(
-                        self,
-                        ctx,
-                        &probe,
-                        (step, res_len, Some(cand_slice)),
-                        out,
-                        |packed| radix_clean_matches_bounds(ctx.meta, packed, res_len, blo, bhi),
-                    );
-                }
-            },
-        );
-        Ok(())
-    }
-
-    fn try_filter_between_rmp_const_len(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        (const_len, plen, empty_matches): (u32, usize, bool),
-        (verdicts, exact_prefix_matches): (&[Verdict], &[bool]),
-        body_bounds: &[ByteBounds<'_>],
-        out: &mut [u64],
-    ) -> Result<bool, FrseError> {
-        let pcount = rmp.prefix_count();
-        let pcount_u32 = u32::try_from(pcount).expect("prefix count < 256 fits u32");
-        self.fp.with_radix_ctx(|ctx| {
-            if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
-                return Ok(false);
-            }
-            let clen = const_len as usize;
-            if clen == 0 {
-                if empty_matches {
-                    self.fill_all_active(out);
-                }
-                return Ok(true);
-            }
-            if clen < plen {
-                return Ok(false);
-            }
-            if clen == plen {
-                let mut exact_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-                for (id, &ok) in exact_prefix_matches.iter().enumerate().take(pcount) {
-                    if ok {
-                        exact_bits[id >> 6] |= 1u64 << (id & 63);
-                    }
-                }
-                let shape = classify_dict_hits(&exact_bits, pcount_u32);
-                self.fill_rmp_prefix_matches(rmp, shape, &exact_bits, out)?;
-                return Ok(true);
-            }
-            let mut accept_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-            let mut undecided_ids = [0usize; RADIX_MULTI_PREFIX_MAX];
-            let mut undecided_count = 0usize;
-            for (id, &v) in verdicts.iter().enumerate().take(pcount) {
-                match v {
-                    Verdict::Accept => accept_bits[id >> 6] |= 1u64 << (id & 63),
-                    Verdict::Undecided => {
-                        undecided_ids[undecided_count] = id;
-                        undecided_count += 1;
-                    }
-                    Verdict::Reject => {}
-                }
-            }
-            let accept_shape = classify_dict_hits(&accept_bits, pcount_u32);
-            self.fill_rmp_prefix_matches(rmp, accept_shape, &accept_bits, out)?;
-            if undecided_count > 0 {
-                self.scan_rmp_undecided_const_len(
-                    (rmp, ctx),
-                    (clen - plen, &undecided_ids[..undecided_count]),
-                    body_bounds,
-                    out,
-                )?;
-            }
-            Ok(true)
-        })?
-    }
-
-    pub(super) fn filter_between_radix_multi_prefix(
-        self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let rmp = self
-            .fp
-            .radix_multi_prefix()?
-            .expect("caller checked radix_multi_prefix");
-        let empty_matches = matches_bounds(b"", lower, upper);
-        let mut verdicts = [Verdict::Reject; RADIX_MULTI_PREFIX_MAX];
-        let mut body_bounds = [(Bound::Unbounded, Bound::Unbounded); RADIX_MULTI_PREFIX_MAX];
-        let mut exact_prefix_matches = [false; RADIX_MULTI_PREFIX_MAX];
-        let mut any_possible = empty_matches;
-        for id in 0..rmp.prefix_count() {
-            let p = rmp.prefix(id);
-            exact_prefix_matches[id] = matches_bounds(p, lower, upper);
-            verdicts[id] = match strip_prefix_from_bounds(p, lower, upper) {
-                None => Verdict::Reject,
-                Some((Bound::Unbounded, Bound::Unbounded)) => Verdict::Accept,
-                Some(bounds) => {
-                    body_bounds[id] = bounds;
-                    Verdict::Undecided
-                }
-            };
-            any_possible |= verdicts[id] != Verdict::Reject;
-        }
-        if !any_possible {
-            return Ok(());
-        }
-        let lens = self.fp.row_lens()?;
-        if let (Some(const_len), Some(plen)) = (lens.constant_value(), rmp.uniform_prefix_len())
-            && self.try_filter_between_rmp_const_len(
-                rmp,
-                (const_len, plen, empty_matches),
-                (&verdicts, &exact_prefix_matches),
-                &body_bounds,
-                out,
-            )?
-        {
-            return Ok(());
-        }
-        self.scan_rmp_radix_groups(
-            rmp,
-            out,
-            |rlen, id| {
-                let rlen_usize = rlen as usize;
-                if rlen_usize == 0 {
-                    return if empty_matches {
-                        Verdict::Accept
-                    } else {
-                        Verdict::Reject
-                    };
-                }
-                match verdicts[id] {
-                    Verdict::Undecided if rlen_usize == rmp.prefix_len(id) => {
-                        if exact_prefix_matches[id] {
-                            Verdict::Accept
-                        } else {
-                            Verdict::Reject
-                        }
-                    }
-                    v => v,
-                }
-            },
-            |ctx, row, id, tail_len, span| {
-                let (blo, bhi) = body_bounds[id];
-                radix_row_matches_bounds(ctx, row, tail_len, span, blo, bhi)
-            },
-        )
-    }
-
     #[inline]
     pub(super) fn patch_page_exceptions(
         self,
@@ -2093,10 +1465,7 @@ impl FramedScan<'_> {
                 continue;
             }
             let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            if let Some(rmp) = ctx.rmp {
-                let _ = rmp.unpack_ids_group(g, &mut rbuf.ids);
-                rmp.fill_res_lens(&rbuf.lens.rlens[..glen], &rbuf.ids, &mut rbuf.res_lens);
-            } else if cp_len == 0 {
+            if cp_len == 0 {
                 rbuf.res_lens[..glen].copy_from_slice(&rbuf.lens.rlens[..glen]);
             } else {
                 fill_cp_res_lens(cp_len, &rbuf.lens.rlens[..glen], &mut rbuf.res_lens);
@@ -2132,12 +1501,8 @@ impl FramedScan<'_> {
                 if const_len < min_rlen {
                     return;
                 }
-                let pref_len = match ctx.rmp {
-                    Some(rmp) => rmp.uniform_prefix_len(),
-                    None => Some(cp_len as usize),
-                };
-                if let Some(plen) = pref_len
-                    && let Some(res_len) = (const_len as usize).checked_sub(plen)
+                let plen = cp_len as usize;
+                if let Some(res_len) = (const_len as usize).checked_sub(plen)
                     && res_len >= suffix.len()
                 {
                     let step = ctx.meta.packed_len_for_clean_row(res_len);
@@ -2164,8 +1529,7 @@ impl FramedScan<'_> {
                     return;
                 }
             }
-            let has_prefix = cp_len > 0 || ctx.rmp.is_some();
-            if !probe.is_all_reject() || has_prefix {
+            if !probe.is_all_reject() || cp_len > 0 {
                 self.scan_ends_with_direct_radix_general::<IGNORE_ASCII_CASE>(
                     (ctx, lens, &probe),
                     (suffix, min_rlen, cp_len),
@@ -2181,7 +1545,7 @@ impl FramedScan<'_> {
 
     /// Shared outer group + active-lane loop for compressed-domain `Direct + Radix` `contains`
     /// kernels (`Nibble16`, `SkeletonNibble16`, `Radix64`), supporting optional non-overlapping
-    /// `const_prefix` or `RadixMultiPrefix`.
+    /// `const_prefix`.
     #[inline(always)]
     fn scan_direct_radix_clean_rows(
         self,
@@ -2192,7 +1556,6 @@ impl FramedScan<'_> {
         mut check_clean_row: impl FnMut(usize, (usize, usize)) -> bool,
     ) {
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
         for (g, out_word) in self.groups(out) {
@@ -2201,8 +1564,7 @@ impl FramedScan<'_> {
                 continue;
             }
             let glen = lens.unpack_group(g, &mut rlen_buf);
-            let lens_ref =
-                unpack_direct_radix_res_lens(ctx, g, glen, &rlen_buf, &mut id_buf, &mut res_lens);
+            let lens_ref = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
             ctx.compute_group_spans(g, lens_ref, &mut spans);
             let mut bits = 0u64;
             while active != 0 {
@@ -2696,7 +2058,6 @@ impl FramedScan<'_> {
             let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
             let scanner = finder.scanner(simd);
             let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut id_buf = [0u32; PACKED_GROUP_SIZE];
             let mut res_lens = [0u32; PACKED_GROUP_SIZE];
             let mut rspans = [(0u32, 0u32); PACKED_GROUP_SIZE];
             let mut row_spans = [(0u8, 0usize, 0usize); PACKED_GROUP_SIZE];
@@ -2708,14 +2069,7 @@ impl FramedScan<'_> {
                     continue;
                 }
                 let glen = lens.unpack_group(g, &mut rlen_buf);
-                let lens_ref = unpack_direct_radix_res_lens(
-                    ctx,
-                    g,
-                    glen,
-                    &rlen_buf,
-                    &mut id_buf,
-                    &mut res_lens,
-                );
+                let lens_ref = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
                 active = len_range.filter_active(active, lens_ref);
                 if active == 0 {
                     continue;
@@ -2747,25 +2101,18 @@ impl FramedScan<'_> {
     ) {
         let cp_len = ctx.cp_len() as usize;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut id_buf = [0u32; PACKED_GROUP_SIZE];
         for (g, out_word) in self.groups(out) {
             let mut active = self.active_word(g);
             if active == 0 {
                 continue;
             }
             let _ = lens.unpack_group(g, &mut rlen_buf);
-            if let Some(rmp) = ctx.rmp {
-                let _ = rmp.unpack_ids_group(g, &mut id_buf);
-            }
             active &= !ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
             let mut bits = 0u64;
             while active != 0 {
                 let lane = active.trailing_zeros() as usize;
                 active &= active - 1;
-                let plen = ctx
-                    .rmp
-                    .map_or(cp_len, |rmp| rmp.prefix_len(id_buf[lane] as usize));
-                if (rlen_buf[lane] as usize) > plen {
+                if (rlen_buf[lane] as usize) > cp_len {
                     bits |= 1u64 << lane;
                 }
             }
@@ -2932,216 +2279,6 @@ impl FramedScan<'_> {
             self.patch_page_exceptions(ctx.exceptions, out, |raw| exc_finder.contains(raw));
         })
     }
-
-    /// Prefix-aware compressed-domain `contains` for `RadixMultiPrefix` pages.
-    ///
-    /// Classifies each prefix as `Accept` (contains `needle`), `Overlap` (a non-empty suffix of
-    /// the prefix matches a prefix of `needle`), or `BodyOnly`. When the radix body alphabet
-    /// cannot represent `needle` (e.g. `"ord_0123..."` on hex residuals), `BodyOnly` rows are
-    /// skipped completely and `Overlap` rows are prefiltered via SIMD `MiniBlockIdsView` and
-    /// checked in compressed domain with `RadixFirstProbe` / `starts_with`.
-    pub(super) fn filter_contains_radix_multi_prefix<const IGNORE_ASCII_CASE: bool>(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        needle: &[u8],
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let Ok(min_len) = u32::try_from(needle.len()) else {
-            return Ok(());
-        };
-        let pcount = rmp.prefix_count();
-        let mut accept_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-        let mut overlap_bits = [0u64; RADIX_MULTI_PREFIX_MAX.div_ceil(64)];
-        let mut single_overlap_k: Option<usize> = None;
-        let mut uniform_overlap = true;
-        for id in 0..pcount {
-            let p = rmp.prefix(id);
-            if bytes_contains(p, needle, IGNORE_ASCII_CASE) {
-                accept_bits[id >> 6] |= 1u64 << (id & 63);
-            } else if has_prefix_needle_overlap(p, needle, IGNORE_ASCII_CASE) {
-                overlap_bits[id >> 6] |= 1u64 << (id & 63);
-                let max_k = p.len().min(needle.len() - 1);
-                let mut found_k = 0usize;
-                for k in 1..=max_k {
-                    if bytes_eq(&p[p.len() - k..], &needle[..k], IGNORE_ASCII_CASE) {
-                        if found_k != 0 {
-                            uniform_overlap = false;
-                        }
-                        found_k = k;
-                    }
-                }
-                if uniform_overlap {
-                    match single_overlap_k {
-                        None => single_overlap_k = Some(found_k),
-                        Some(prev) if prev != found_k => uniform_overlap = false,
-                        Some(_) => {}
-                    }
-                }
-            }
-        }
-        let pcount_u32 = u32::try_from(pcount).expect("prefix count < 256 fits u32");
-        let accept_shape = classify_dict_hits(&accept_bits, pcount_u32);
-        let overlap_shape = classify_dict_hits(&overlap_bits, pcount_u32);
-        if matches!(accept_shape, DictHitShape::Empty)
-            && matches!(overlap_shape, DictHitShape::Empty)
-        {
-            return self.filter_contains_direct_radix::<IGNORE_ASCII_CASE>(needle, out);
-        }
-
-        let lens = self.fp.row_lens()?;
-        let exc_finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(needle);
-        self.fp.with_radix_ctx(|ctx| {
-            let body_can_contain = radix_body_can_contain::<IGNORE_ASCII_CASE>(ctx.meta, needle);
-            if body_can_contain {
-                self.filter_contains_direct_radix_clean::<IGNORE_ASCII_CASE>(
-                    ctx, lens, min_len, needle, out,
-                );
-            }
-            if !matches!(accept_shape, DictHitShape::Empty) {
-                self.or_rmp_accept_rows(rmp, lens, (accept_shape, &accept_bits), out)?;
-            }
-            if !matches!(overlap_shape, DictHitShape::Empty) {
-                let uniform_tail = if uniform_overlap {
-                    single_overlap_k.map(|k| &needle[k..])
-                } else {
-                    None
-                };
-                self.or_rmp_overlap_rows::<IGNORE_ASCII_CASE>(
-                    ctx,
-                    rmp,
-                    lens,
-                    (overlap_shape, &overlap_bits, needle, uniform_tail),
-                    out,
-                )?;
-            }
-            self.patch_page_exceptions(ctx.exceptions, out, |raw| exc_finder.contains(raw));
-            Ok(())
-        })?
-    }
-
-    fn or_rmp_accept_rows(
-        self,
-        rmp: RadixMultiPrefixView<'_>,
-        lens: IndexedPackedU32<'_>,
-        (accept_shape, accept_bits): (DictHitShape, &[u64]),
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        with_query_scratch(
-            |s| &s.dict_hits,
-            |accept_buf| {
-                accept_buf.clear();
-                accept_buf.resize(out.len(), 0);
-                self.fill_rmp_prefix_matches(rmp, accept_shape, accept_bits, accept_buf)?;
-                if lens.constant_value().is_some_and(|c| c > 0) {
-                    for (dst, &src) in out.iter_mut().zip(accept_buf.iter()) {
-                        *dst |= src;
-                    }
-                    return Ok(());
-                }
-                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                for ((g, out_word), &cand_word) in self.groups(out).zip(accept_buf.iter()) {
-                    let mut cand = cand_word;
-                    if cand == 0 {
-                        continue;
-                    }
-                    let _ = lens.unpack_group(g, &mut rlen_buf);
-                    let mut bits = 0u64;
-                    while cand != 0 {
-                        let lane = cand.trailing_zeros() as usize;
-                        cand &= cand - 1;
-                        if rlen_buf[lane] > 0 {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                    *out_word |= bits;
-                }
-                Ok(())
-            },
-        )
-    }
-
-    fn or_rmp_overlap_rows<const IGNORE_ASCII_CASE: bool>(
-        self,
-        ctx: RadixGroupCtx<'_>,
-        rmp: RadixMultiPrefixView<'_>,
-        lens: IndexedPackedU32<'_>,
-        (overlap_shape, overlap_bits, needle, uniform_tail): (
-            DictHitShape,
-            &[u64],
-            &[u8],
-            Option<&[u8]>,
-        ),
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        with_query_scratch(
-            |s| &s.dict_hits,
-            |cand_buf| {
-                cand_buf.clear();
-                cand_buf.resize(out.len(), 0);
-                self.fill_rmp_prefix_matches(rmp, overlap_shape, overlap_bits, cand_buf)?;
-                if let Some(tail) = uniform_tail
-                    && let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens)
-                {
-                    if res_len < tail.len() {
-                        return Ok(());
-                    }
-                    let probe = build_radix_first_probe(ctx.meta, |pref, exact, _| {
-                        eval_prefix_starts_with::<IGNORE_ASCII_CASE>(pref, exact, tail)
-                    });
-                    scan_fixed_stride_first_probe_groups(
-                        self,
-                        ctx,
-                        &probe,
-                        (step, res_len, Some(cand_buf)),
-                        out,
-                        |packed| {
-                            ctx.meta
-                                .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, tail)
-                        },
-                    );
-                    return Ok(());
-                }
-                let [mut rlen_buf, mut id_buf, mut res_lens] = [[0u32; PACKED_GROUP_SIZE]; 3];
-                let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-                for ((g, out_word), &cand_word) in self.groups(out).zip(cand_buf.iter()) {
-                    let mut cand = cand_word & !*out_word;
-                    if cand == 0 {
-                        continue;
-                    }
-                    let glen = lens.unpack_group(g, &mut rlen_buf);
-                    let _ = rmp.unpack_ids_group(g, &mut id_buf);
-                    rmp.fill_res_lens(&rlen_buf[..glen], &id_buf, &mut res_lens);
-                    ctx.compute_group_spans(g, &res_lens, &mut spans);
-                    let base = g * PACKED_GROUP_SIZE;
-                    let mut bits = 0u64;
-                    while cand != 0 {
-                        let lane = cand.trailing_zeros() as usize;
-                        cand &= cand - 1;
-                        if (rlen_buf[lane] as usize) < needle.len() {
-                            continue;
-                        }
-                        let p = rmp.prefix(id_buf[lane] as usize);
-                        let res_len = res_lens[lane] as usize;
-                        let max_k = p.len().min(needle.len() - 1);
-                        if (1..=max_k).any(|k| {
-                            let tail = &needle[k..];
-                            res_len >= tail.len()
-                                && bytes_eq(&p[p.len() - k..], &needle[..k], IGNORE_ASCII_CASE)
-                                && ctx.row_starts_with_case::<IGNORE_ASCII_CASE>(
-                                    base + lane,
-                                    spans[lane],
-                                    tail,
-                                )
-                        }) {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                    *out_word |= bits;
-                }
-                Ok(())
-            },
-        )
-    }
 }
 
 #[inline]
@@ -3153,42 +2290,11 @@ fn clean_radix_const_res_len(
         return None;
     }
     let const_len = lens.constant_value()? as usize;
-    let plen = match ctx.rmp {
-        Some(rmp) => rmp.uniform_prefix_len()?,
-        None => ctx.cp_len() as usize,
-    };
-    let res_len = const_len.checked_sub(plen)?;
+    let res_len = const_len.checked_sub(ctx.cp_len() as usize)?;
     if res_len == 0 {
         return None;
     }
     Some((res_len, ctx.meta.packed_len_for_clean_row(res_len)))
-}
-
-#[inline]
-fn radix_body_can_contain<const IGNORE_ASCII_CASE: bool>(
-    meta: &ParsedRadixMeta,
-    needle: &[u8],
-) -> bool {
-    match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => {
-            if IGNORE_ASCII_CASE {
-                alphabet_covers_ci(alphabet, needle)
-            } else {
-                alphabet.covers(needle)
-            }
-        }
-        ParsedRadixMeta::Radix64 { alphabet } => {
-            if IGNORE_ASCII_CASE {
-                alphabet_covers_ci(alphabet, needle)
-            } else {
-                alphabet.covers(needle)
-            }
-        }
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => !matches!(
-            SkeletonContainsPlan::build::<IGNORE_ASCII_CASE>(skeleton, alphabet, needle),
-            SkeletonContainsPlan::NoneClean
-        ),
-    }
 }
 
 #[inline(always)]

@@ -266,18 +266,7 @@ impl FramedScan<'_> {
                 Ok(true)
             }
             ResidualLayout::Radix { .. }
-                if cp.is_empty()
-                    && let Some(rmp) = self.fp.radix_multi_prefix()? =>
-            {
-                if ignore_ascii_case {
-                    self.filter_contains_radix_multi_prefix::<true>(rmp, needle, out)?;
-                } else {
-                    self.filter_contains_radix_multi_prefix::<false>(rmp, needle, out)?;
-                }
-                Ok(true)
-            }
-            ResidualLayout::Radix { .. }
-                if can_use_direct_radix_contains(self.fp, cp, needle, ignore_ascii_case)? =>
+                if can_use_direct_radix_contains(cp, needle, ignore_ascii_case) =>
             {
                 if ignore_ascii_case {
                     self.filter_contains_direct_radix::<true>(needle, out)?;

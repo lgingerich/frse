@@ -8,8 +8,8 @@ use super::decode::PageDecoder;
 use super::layout::ResidualLayout;
 use super::pattern::{LikeLenBounds, eval_like_prune};
 use super::repr::{
-    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RadixMultiPrefixView,
-    RawPayloadView, WholeDictPage,
+    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RawPayloadView,
+    WholeDictPage,
 };
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
@@ -317,19 +317,6 @@ fn framed_symbol_matches_with_table(
         || (table.might_contain_bytes(body) && (is_delta16 || table.any_first_token_matches(body)))
 }
 
-#[inline]
-fn parse_clean_radix(fp: FramedPage<'_>) -> Option<ParsedRadixMeta> {
-    match fp.layout.residuals {
-        ResidualLayout::Radix {
-            mode,
-            meta,
-            exceptions: None,
-            ..
-        } => ParsedRadixMeta::parse(mode, fp.slice(meta)).ok(),
-        _ => None,
-    }
-}
-
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
     if let Some(const_len) = framed_const_len(fp) {
         let clen = const_len as usize;
@@ -343,28 +330,6 @@ fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool
             std::ops::ControlFlow::Break(verdict) => verdict,
             std::ops::ControlFlow::Continue(body) => framed_body_might_match(fp, body, is_prefix),
         };
-    }
-    if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
-        let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
-            return true;
-        };
-        if !is_prefix && query.is_empty() {
-            return (0..rmp.prefix_count()).any(|id| rmp.prefix_len(id) == 0);
-        }
-        let clean_radix = parse_clean_radix(fp);
-        return (0..rmp.prefix_count()).any(|id| {
-            let p = rmp.prefix(id);
-            if is_prefix && query.len() <= p.len() {
-                return p.starts_with(query);
-            }
-            if !query.starts_with(p) {
-                return false;
-            }
-            let tail = &query[p.len()..];
-            clean_radix
-                .as_ref()
-                .is_none_or(|parsed| clean_radix_body_matches(parsed, false, tail, is_prefix))
-        });
     }
     framed_body_might_match(fp, query, is_prefix)
 }
@@ -462,14 +427,6 @@ fn framed_might_contain_range(
             return false;
         };
         stripped
-    } else if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
-        let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
-            return true;
-        };
-        return (0..rmp.prefix_count()).any(|id| {
-            let p = rmp.prefix(id);
-            p.is_empty() || prefix_domain_overlaps_range(p, lower, upper)
-        });
     } else {
         (lower, upper)
     };
@@ -491,18 +448,6 @@ fn framed_might_contain_substring(fp: FramedPage<'_>, needle: &[u8]) -> bool {
         return false;
     }
     let is_delta16 = fp.layout.delta16_prefix_lens().is_some();
-    if let Some(rmp_span) = fp.layout.radix_multi_prefix() {
-        let Ok(rmp) = RadixMultiPrefixView::open_trusted(fp.slice(rmp_span), fp.num_rows()) else {
-            return true;
-        };
-        let Some(parsed) = parse_clean_radix(fp) else {
-            return true;
-        };
-        let prefix_mask = rmp.byte_mask();
-        return needle
-            .iter()
-            .all(|&b| prefix_mask.contains(b) || clean_radix_has_byte(&parsed, b));
-    }
     let cp = fp.const_prefix();
     let cp_mask = ByteMask::from_slice(cp);
     match fp.layout.residuals {

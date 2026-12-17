@@ -1461,28 +1461,6 @@ fn direct_radix_compressed_filters_match_reference_across_codecs_and_exceptions(
             Some(s)
         })
         .collect();
-    // 4. RadixMultiPrefix + Nibble16 (with exceptions and short boundary rows).
-    let rmp_prefs: [&[u8]; 4] = [b"usr_", b"ord_", b"inv_", b"txn_"];
-    let rmp_rows: Vec<Option<Vec<u8>>> = (0..400usize)
-        .map(|i| {
-            if i == 4 {
-                return None;
-            }
-            if i == 17 {
-                return Some(b"usr_a".to_vec());
-            }
-            if i == 53 {
-                return Some(b"ord_EXC!".to_vec());
-            }
-            let p = rmp_prefs[i % rmp_prefs.len()];
-            let mut s = p.to_vec();
-            for _ in 0..24usize {
-                s.push(hex[(next_u64() & 15) as usize]);
-            }
-            Some(s)
-        })
-        .collect();
-
     let datasets = [
         ("Nibble16+cp", nib_rows.as_slice(), ResidualMode::Nibble16),
         (
@@ -1495,7 +1473,6 @@ fn direct_radix_compressed_filters_match_reference_across_codecs_and_exceptions(
             r64_rows.as_slice(),
             ResidualMode::Radix64,
         ),
-        ("RMP+Nibble16", rmp_rows.as_slice(), ResidualMode::Nibble16),
     ];
 
     for (label, rows, expected_mode) in datasets {
@@ -3551,10 +3528,6 @@ fn contains_fast_paths_edge_cases_match_reference() {
         .collect();
     let rmp_refs: Vec<&[u8]> = rmp_rows.iter().flatten().map(Vec::as_slice).collect();
     let rmp_clean_blk = codec.encode(&rmp_refs).unwrap();
-    assert_eq!(
-        rmp_clean_blk.as_page().residual_mode(),
-        ResidualMode::Nibble16
-    );
     verify_contains_suite(
         "rmp_clean",
         rmp_clean_blk.as_page(),

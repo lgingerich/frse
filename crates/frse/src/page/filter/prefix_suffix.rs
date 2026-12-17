@@ -300,11 +300,6 @@ impl FramedScan<'_> {
         } else {
             return Ok(());
         };
-        if self.fp.layout.radix_multi_prefix().is_some()
-            && matches!(self.fp.layout.residuals, ResidualLayout::Radix { .. })
-        {
-            return self.filter_starts_with_radix_multi_prefix(prefix, ignore_ascii_case, out);
-        }
         if let Some(plens) = self.fp.delta16_prefix_lens()? {
             if delta16_supports_lcp_scan(self.fp.layout.residuals) {
                 return self.dispatch_prefix_delta16(

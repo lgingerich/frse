@@ -67,9 +67,6 @@ mod inner {
         fn has_cp(&self) -> bool {
             (self.flags & 0x0400) != 0
         }
-        fn has_rmp(&self) -> bool {
-            (self.flags & 0x1000) != 0
-        }
         fn has_long_prefix(&self) -> bool {
             (self.sym_width_tag & 0x80) != 0
         }
@@ -144,9 +141,6 @@ mod inner {
         let mut s = String::new();
         if bd.has_cp() {
             s.push_str("CP+");
-        }
-        if bd.has_rmp() {
-            s.push_str("RMP+");
         }
         match anchor {
             AnchorMode::Delta16 => s.push_str("D16+"),
@@ -357,7 +351,7 @@ mod inner {
 
         let mut mode_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut mismatch_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        let mut feature_block_counts = [0usize; 12]; // WD, D16, CP, RMP, LP, Skel, Nib, R64, U8, U12, Raw, Exc
+        let mut feature_block_counts = [0usize; 11]; // WD, D16, CP, LP, Skel, Nib, R64, U8, U12, Raw, Exc
         let mut total_blocks = 0usize;
         let mut total_raw = 0usize;
         let mut diags: Vec<ColDiag> = Vec::new();
@@ -417,28 +411,25 @@ mod inner {
                 if d_bd.has_cp() {
                     feature_block_counts[2] += 1;
                 }
-                if d_bd.has_rmp() {
+                if d_bd.has_long_prefix() {
                     feature_block_counts[3] += 1;
                 }
-                if d_bd.has_long_prefix() {
-                    feature_block_counts[4] += 1;
-                }
                 match d_res {
-                    ResidualMode::SkeletonNibble16 => feature_block_counts[5] += 1,
-                    ResidualMode::Nibble16 => feature_block_counts[6] += 1,
-                    ResidualMode::Radix64 => feature_block_counts[7] += 1,
+                    ResidualMode::SkeletonNibble16 => feature_block_counts[4] += 1,
+                    ResidualMode::Nibble16 => feature_block_counts[5] += 1,
+                    ResidualMode::Radix64 => feature_block_counts[6] += 1,
                     ResidualMode::Symbol => {
                         if d_bd.is_u12() {
-                            feature_block_counts[9] += 1;
-                        } else {
                             feature_block_counts[8] += 1;
+                        } else {
+                            feature_block_counts[7] += 1;
                         }
                     }
-                    ResidualMode::Raw => feature_block_counts[10] += 1,
+                    ResidualMode::Raw => feature_block_counts[9] += 1,
                     _ => {}
                 }
                 if d_bd.has_exc() {
-                    feature_block_counts[11] += 1;
+                    feature_block_counts[10] += 1;
                 }
 
                 let mut min_len = d_len;
@@ -627,7 +618,6 @@ mod inner {
             "WholeDict",
             "Delta16",
             "const_prefix",
-            "RadixMultiPrefix",
             "LongPrefix",
             "SkeletonNibble16",
             "Nibble16",

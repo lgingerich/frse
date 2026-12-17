@@ -783,12 +783,7 @@ impl FramedScan<'_> {
         let Some(const_len) = lens.constant_value() else {
             return false;
         };
-        let Some(plen) = ctx
-            .rmp
-            .map_or(Some(ctx.cp.len()), |rmp| rmp.uniform_prefix_len())
-        else {
-            return false;
-        };
+        let plen = ctx.cp.len();
         if (const_len as usize) <= plen {
             return false;
         }
@@ -803,19 +798,15 @@ impl FramedScan<'_> {
         if matcher.row_buf.len() < rlen + 64 {
             matcher.row_buf.resize(rlen + 64, 0);
         }
-        if ctx.rmp.is_none() && !ctx.cp.is_empty() {
+        if !ctx.cp.is_empty() {
             matcher.row_buf[..plen].copy_from_slice(ctx.cp);
         }
         dispatch!(Level::new(), simd => {
             let regs = RadixRegs::load(simd, ctx.meta);
-            let mut id_buf = [0u32; PACKED_GROUP_SIZE];
             for (g, out_word) in self.groups(out) {
                 let mut active = self.active_word(g);
                 if active == 0 {
                     continue;
-                }
-                if let Some(rmp) = ctx.rmp {
-                    let _ = rmp.unpack_ids_group(g, &mut id_buf);
                 }
                 let group_off = u32::try_from(ctx.radix_view.group_packed_offset(g))
                     .expect("group packed offset fits u32");
@@ -824,10 +815,6 @@ impl FramedScan<'_> {
                 while active != 0 {
                     let lane = active.trailing_zeros() as usize;
                     active &= active - 1;
-                    if let Some(rmp) = ctx.rmp {
-                        matcher.row_buf[..plen]
-                            .copy_from_slice(rmp.prefix(id_buf[lane] as usize));
-                    }
                     let ps =
                         group_off + u32::try_from(lane).expect("lane < 64 fits u32") * step_u32;
                     let row = RadixRow {
@@ -894,7 +881,7 @@ impl FramedScan<'_> {
                         let matched = if rlen == 0 {
                             (matcher.pred)(b"")
                         } else {
-                            let pref = ctx.row_prefix(rbuf.ids[lane] as usize);
+                            let pref = ctx.cp;
                             if rlen == pref.len() {
                                 (matcher.pred)(pref)
                             } else {
