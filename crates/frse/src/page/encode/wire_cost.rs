@@ -102,12 +102,22 @@ pub(super) const fn flat_dict_page_wire_len(
     header_and_dir_wire_len(slots) + row_lens_wire + unique_bytes
 }
 
-/// Mutually exclusive optional prefix-framing section on a `Framed` block.
+/// Optional `CONST_PREFIX` section presence on a `Framed` block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FramedPrefixSpec {
     None,
     ConstPrefix,
-    RadixMultiPrefix,
+}
+
+impl FramedPrefixSpec {
+    #[inline]
+    pub(super) const fn from_bool(has_const_prefix: bool) -> Self {
+        if has_const_prefix {
+            Self::ConstPrefix
+        } else {
+            Self::None
+        }
+    }
 }
 
 /// Section-presence specification for a `Framed` block (`Direct` or `Delta16`).
@@ -128,8 +138,7 @@ pub(super) struct FramedSectionSpec {
 pub(super) const fn framed_section_count(spec: FramedSectionSpec) -> usize {
     let has_rows = spec.row_count > 0;
     let has_const_prefix = matches!(spec.prefix, FramedPrefixSpec::ConstPrefix);
-    let has_aux = matches!(spec.anchor_mode, AnchorMode::Delta16)
-        || matches!(spec.prefix, FramedPrefixSpec::RadixMultiPrefix);
+    let has_aux = matches!(spec.anchor_mode, AnchorMode::Delta16);
     let mut count = (spec.has_validity_section as usize)
         + (has_const_prefix as usize)
         + (has_aux as usize)
@@ -488,17 +497,6 @@ pub(super) const fn radix_residual_wire_len(
     meta_bytes + group_offsets_wire_len(row_count) + packed_payload_bytes + exception_wire_bytes
 }
 
-/// Exact wire bytes of the prefix-table header inside `[5] AUX` for `FLAG_RADIX_MULTI_PREFIX`:
-/// `prefix_count (2) + prefix_offsets (4 * (prefix_count + 1)) + total_prefix_bytes`.
-#[inline]
-#[must_use]
-pub(super) const fn radix_multi_prefix_table_wire_len(
-    prefix_count: usize,
-    total_prefix_bytes: usize,
-) -> usize {
-    size_of::<u16>() + (prefix_count + 1) * size_of::<u32>() + total_prefix_bytes
-}
-
 /// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Raw`.
 ///
 /// When `has_group_offsets` is true (`const_prefix` combined with zero-length NULL/empty rows)
@@ -689,33 +687,6 @@ mod tests {
         }
     }
 
-    fn expected_rmp_aux_wire_len(aux_bytes: &[u8], row_count: usize, label: &str) -> usize {
-        let prefix_count = usize::from(u16::from_le_bytes([aux_bytes[0], aux_bytes[1]]));
-        let off_end = 2 + (prefix_count + 1) * 4;
-        let total_prefix_bytes = u32::from_le_bytes([
-            aux_bytes[off_end - 4],
-            aux_bytes[off_end - 3],
-            aux_bytes[off_end - 2],
-            aux_bytes[off_end - 1],
-        ]) as usize;
-        let table_len = radix_multi_prefix_table_wire_len(prefix_count, total_prefix_bytes);
-        let ids_bytes = &aux_bytes[table_len..];
-        let view = crate::codecs::mini_block::MiniBlockIdsView::validate(
-            ids_bytes,
-            crate::util::narrow(row_count),
-            crate::util::narrow(prefix_count),
-        )
-        .expect("valid RMP mini-block");
-        let expected_aux =
-            table_len + mini_block_ids_wire_len(row_count, prefix_count, view.packed_data_len());
-        assert_eq!(
-            aux_bytes.len(),
-            expected_aux,
-            "{label}: RadixMultiPrefix AUX"
-        );
-        expected_aux
-    }
-
     fn assert_framed_page_parity(page: crate::FrsePage<'_>, framed: FramedLayout, label: &str) {
         let bytes = page.bytes;
         let row_count = page.row_count() as usize;
@@ -735,18 +706,11 @@ mod tests {
             framed.residuals,
             ResidualLayout::Raw { payload } if !payload.is_empty()
         );
-        let prefix = if framed.const_prefix.is_some() {
-            FramedPrefixSpec::ConstPrefix
-        } else if framed.header.radix_multi_prefix() {
-            FramedPrefixSpec::RadixMultiPrefix
-        } else {
-            FramedPrefixSpec::None
-        };
         let section_count = framed_section_count(FramedSectionSpec {
             anchor_mode: framed.header.anchor_mode,
             residual_mode: framed.header.residual_mode,
             row_count: framed.header.num_rows,
-            prefix,
+            prefix: FramedPrefixSpec::from_bool(framed.const_prefix.is_some()),
             has_validity_section: has_val,
             has_exceptions: framed.header.has_exceptions(),
             has_raw_payload,
@@ -778,8 +742,6 @@ mod tests {
         }
         if let Some(aux) = framed.delta16_prefix_lens() {
             total += aux.len as usize;
-        } else if let Some(aux) = framed.radix_multi_prefix() {
-            total += expected_rmp_aux_wire_len(aux.slice(bytes), row_count, label);
         }
         total += expected_framed_residual_len(bytes, framed, label);
         assert_eq!(
@@ -867,7 +829,6 @@ mod tests {
     const COV_CP_DELTA16: u8 = 1 << 1;
     const COV_CP_RAW_GROUPED: u8 = 1 << 2;
     const COV_LONG_PREFIX_SYMBOL: u8 = 1 << 3;
-    const COV_RADIX_MULTI_PREFIX: u8 = 1 << 4;
 
     #[derive(Default)]
     struct ModeCoverage {
@@ -894,9 +855,6 @@ mod tests {
                     {
                         self.feature_bits |= COV_CP_RAW_GROUPED;
                     }
-                }
-                if framed.header.radix_multi_prefix() {
-                    self.feature_bits |= COV_RADIX_MULTI_PREFIX;
                 }
                 if let ResidualLayout::Symbol { symbol_table, .. } = framed.residuals {
                     let sym_wire = symbol_table.slice(page.wire_bytes());
@@ -1074,7 +1032,7 @@ mod tests {
         check_radix_workloads(&mut cov, &mut rng);
         check_delta16_workloads(&mut cov, &mut rng);
         check_phase2_const_prefix_workloads(&mut cov, &mut rng);
-        check_phase2_lp_and_rmp_workloads(&mut cov, &mut rng);
+        check_phase2_long_prefix_workloads(&mut cov);
 
         assert_eq!(cov.anchor_bits, 0b111, "all 3 AnchorModes covered");
         assert_eq!(cov.residual_bits, 0b11_1111, "all 6 ResidualModes covered");
@@ -1097,11 +1055,6 @@ mod tests {
             cov.feature_bits & COV_LONG_PREFIX_SYMBOL,
             0,
             "SymbolTable LongPrefix covered"
-        );
-        assert_ne!(
-            cov.feature_bits & COV_RADIX_MULTI_PREFIX,
-            0,
-            "RadixMultiPrefix covered"
         );
     }
 
@@ -1145,7 +1098,7 @@ mod tests {
         cov.check(&no_wd.encode(&hex_cp_refs).expect("cp_hex"), "cp_hex");
     }
 
-    fn check_phase2_lp_and_rmp_workloads(cov: &mut ModeCoverage, rng: &mut u64) {
+    fn check_phase2_long_prefix_workloads(cov: &mut ModeCoverage) {
         let no_wd = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
 
         // 3. `Direct + Symbol` with token-0 `LongPrefix` tier (4 distinct 36 B prefixes + prose).
@@ -1171,29 +1124,6 @@ mod tests {
         cov.check(
             &no_wd.encode(&lp_refs).expect("symbol_long_prefix"),
             "symbol_long_prefix",
-        );
-
-        // 4. `Direct + RadixMultiPrefix + Nibble16` (5 distinct ARN/URL prefixes + 32-hex tails).
-        let rmp_prefixes = [
-            "https://s3.us-east-1.example.org/obj/",
-            "https://s3.eu-west-1.example.org/obj/",
-            "arn:aws:s3:::prod-lake/blob/",
-            "gs://analytics-archive/sha/",
-            "az://blob-store/digest/",
-        ];
-        let rmp_storage: Vec<Vec<u8>> = (0..512usize)
-            .map(|i| {
-                let mut row = rmp_prefixes[i % rmp_prefixes.len()].as_bytes().to_vec();
-                for _ in 0..32 {
-                    row.push(b"0123456789abcdef"[((lcg_next(rng) >> 60) as usize) & 15]);
-                }
-                row
-            })
-            .collect();
-        let rmp_refs: Vec<&[u8]> = rmp_storage.iter().map(Vec::as_slice).collect();
-        cov.check(
-            &no_wd.encode(&rmp_refs).expect("radix_multi_prefix"),
-            "radix_multi_prefix",
         );
     }
 }

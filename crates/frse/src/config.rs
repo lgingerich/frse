@@ -62,8 +62,6 @@ const ABLATION_NO_DELTA16: u16 = 1 << 4;
 #[cfg(feature = "ablation")]
 const ABLATION_NO_LONG_PREFIX: u16 = 1 << 5;
 #[cfg(feature = "ablation")]
-const ABLATION_NO_RMP: u16 = 1 << 6;
-#[cfg(feature = "ablation")]
 const ABLATION_FORCE_DELTA16: u16 = 1 << 7;
 #[cfg(feature = "ablation")]
 const ABLATION_FORCE_WHOLE_DICT: u16 = 1 << 8;
@@ -320,20 +318,6 @@ impl CodecConfig {
         self
     }
 
-    /// Enable or disable Stage 1 `RadixMultiPrefix` framing (benchmark ablation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_radix_multi_prefix_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_RMP;
-        } else {
-            self.ablation_disable |= ABLATION_NO_RMP;
-        }
-        self
-    }
-
     /// Force top-level framed pages onto `Delta16` (benchmark Oracle evaluation only).
     #[cfg(feature = "ablation")]
     #[doc(hidden)]
@@ -423,18 +407,6 @@ impl CodecConfig {
         #[cfg(feature = "ablation")]
         {
             (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_LONG_PREFIX)) == 0
-        }
-        #[cfg(not(feature = "ablation"))]
-        {
-            true
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn allow_radix_multi_prefix(&self) -> bool {
-        #[cfg(feature = "ablation")]
-        {
-            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_RMP)) == 0
         }
         #[cfg(not(feature = "ablation"))]
         {

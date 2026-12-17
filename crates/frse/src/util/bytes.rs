@@ -1305,18 +1305,13 @@ impl BranchInterval {
     }
 
     #[inline(always)]
-    pub(crate) const fn count(self) -> usize {
-        (self.end - self.start) as usize
-    }
-
-    #[inline(always)]
     pub(crate) const fn span(self) -> usize {
         self.span as usize
     }
 }
 
 /// Lex-sorted surviving row heads and maximal right-branching intervals produced by
-/// [`mine_branch_intervals`] (shared by `SymbolTable` `LongPrefix` and `RadixMultiPrefix`).
+/// [`mine_branch_intervals`] (used by `SymbolTable` `LongPrefix`).
 pub(crate) struct MinedBranchIntervals<'a> {
     slices: Vec<&'a [u8]>,
     intervals: Vec<BranchInterval>,
@@ -1380,8 +1375,8 @@ fn filter_frequent_head4<'a>(
 /// Run the 4-byte head frequency prefilter, lexicographic sort, and monotone-stack maximal LCP
 /// extraction over `train_heads` (`<= 4,096` true row heads tagged with `source_row_idx`).
 ///
-/// Parameterized by `(min_len, max_len, min_hits)` so both `SymbolTable` `LongPrefix` (`min_len =
-/// 17`, `max_len = 272`) and `RadixMultiPrefix` (`min_len = 4`, `max_len = 512`) share one miner.
+/// Parameterized by `(min_len, max_len, min_hits)` for `SymbolTable` `LongPrefix` (`min_len =
+/// 17`, `max_len = 272`).
 pub(crate) fn mine_branch_intervals<'a>(
     train_heads: &[(&'a [u8], u32)],
     min_len: usize,

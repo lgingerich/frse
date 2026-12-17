@@ -4,16 +4,13 @@
 //! - `WholeDictionary`: recursively estimates the sorted unique `dict_page` via the same framed
 //!   estimator plus exact `MiniBlockIds` wire sizing.
 //! - Tier-1 `RadixFast`: returns exact `CountingPforSink` sizing immediately (zero BPE, including
-//!   `ConstPrefix` and `RadixMultiPrefix`).
+//!   `ConstPrefix`).
 //! - Tier-2 `Direct` / `Delta16`: collects one bounded coprime-strided block-wide sample
 //!   (`visit_strided_rows` + `LongRowTiler`) and runs at most one out-of-sample `Symbol` probe
 //!   against `DeferredRadix` and `Raw`.
 
 use super::inspect::AnchorSample;
-use super::plan::{
-    BlockPlan, FramedPlan, RadixMultiPrefixEstimate, WholeDictionaryCandidate,
-    estimate_radix_multi_prefix_sample_with_kept, plan_block, plan_block_scaled,
-};
+use super::plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block, plan_block_scaled};
 use super::residual::{
     ROW_LZ_DICT_MAX_BUDGET, ROW_LZ_OVER_SYMBOL_MAX_PCT, RadixCountScale, estimate_best_radix_count,
     row_lz_admits_rows,
@@ -104,7 +101,7 @@ pub(super) fn estimate_source<'a, R: RowSource<'a>>(
         body_wire_bytes,
         anchor_mode,
         residual_mode,
-        prefix,
+        has_const_prefix,
         has_exceptions,
         has_raw_payload,
     } = estimate_block_mode(rows, &sample, &effective_config, scratch);
@@ -115,7 +112,7 @@ pub(super) fn estimate_source<'a, R: RowSource<'a>>(
                 anchor_mode,
                 residual_mode,
                 row_count: narrow(row_count),
-                prefix,
+                prefix: FramedPrefixSpec::from_bool(has_const_prefix),
                 has_validity_section,
                 has_exceptions,
                 has_raw_payload,
@@ -140,7 +137,7 @@ struct ModeEstimate {
     body_wire_bytes: u64,
     anchor_mode: AnchorMode,
     residual_mode: ResidualMode,
-    prefix: FramedPrefixSpec,
+    has_const_prefix: bool,
     has_exceptions: bool,
     /// True iff `[7] RESIDUALS` is present for a `ResidualMode::Raw` page (`emit_raw_into` omits
     /// `[7] RESIDUALS` when `total_residual_bytes == 0`, e.g., exact `const_prefix` pages).
@@ -152,7 +149,7 @@ impl ModeEstimate {
         body_wire_bytes: u64,
         anchor_mode: AnchorMode,
         residual_mode: ResidualMode,
-        prefix: FramedPrefixSpec,
+        has_const_prefix: bool,
         has_exceptions: bool,
     ) -> Self {
         assert!(
@@ -163,7 +160,7 @@ impl ModeEstimate {
             body_wire_bytes,
             anchor_mode,
             residual_mode,
-            prefix,
+            has_const_prefix,
             has_exceptions,
             has_raw_payload: false,
         }
@@ -172,14 +169,14 @@ impl ModeEstimate {
     const fn raw(
         body_wire_bytes: u64,
         anchor_mode: AnchorMode,
-        prefix: FramedPrefixSpec,
+        has_const_prefix: bool,
         has_raw_payload: bool,
     ) -> Self {
         Self {
             body_wire_bytes,
             anchor_mode,
             residual_mode: ResidualMode::Raw,
-            prefix,
+            has_const_prefix,
             has_exceptions: false,
             has_raw_payload,
         }
@@ -192,13 +189,7 @@ fn empty_mode_estimate(row_count: usize) -> ModeEstimate {
     } else {
         0
     };
-    ModeEstimate::new(
-        body,
-        AnchorMode::Direct,
-        ResidualMode::Empty,
-        FramedPrefixSpec::None,
-        false,
-    )
+    ModeEstimate::new(body, AnchorMode::Direct, ResidualMode::Empty, false, false)
 }
 
 /// Target `(row_count, raw_bytes)` for framed estimation (fixed-width fields only).
@@ -261,7 +252,7 @@ fn framed_total_wire(row_count: u32, estimate: ModeEstimate) -> u64 {
         anchor_mode: estimate.anchor_mode,
         residual_mode: estimate.residual_mode,
         row_count,
-        prefix: estimate.prefix,
+        prefix: FramedPrefixSpec::from_bool(estimate.has_const_prefix),
         has_validity_section: false,
         has_exceptions: estimate.has_exceptions,
         has_raw_payload: estimate.has_raw_payload,
@@ -351,7 +342,7 @@ fn estimate_whole_dictionary(
         (dict_page_wire + mini_ids_wire) as u64,
         AnchorMode::WholeDictionary,
         ResidualMode::Empty,
-        FramedPrefixSpec::None,
+        false,
         false,
     )
 }
@@ -374,7 +365,7 @@ fn estimate_framed_from_plan<'a, R: RowSource<'a>>(
             row_lens_wire + radix.payload_and_aux_wire_bytes,
             radix.anchor_mode,
             radix.residual_mode,
-            radix.prefix,
+            radix.has_const_prefix,
             radix.has_exceptions,
         ),
         FramedPlan::Direct { skip_symbol } => estimate_direct_strided(
@@ -397,14 +388,13 @@ fn estimate_framed_from_plan<'a, R: RowSource<'a>>(
 }
 
 /// Context for unified `Direct` / `Delta16` residual evaluation across `Raw`, `Radix`,
-/// `RadixMultiPrefix` (`Direct` only), `RowLz`, and out-of-sample `Symbol`.
+/// `RowLz`, and out-of-sample `Symbol`.
 struct FramedEvalCtx<'s, 'a> {
     sample: &'s AnchorSample<'a>,
     target: EstimateTarget,
     anchor_mode: AnchorMode,
     prefix: FramedPrefixSpec,
     base_wire: u64,
-    row_lens_wire: u64,
     sample_res_bytes: u64,
     target_res_bytes: u64,
     eval_scale: f64,
@@ -615,7 +605,6 @@ impl FramedEvalCtx<'_, '_> {
         &self,
         residual_rows: &R,
         radix_sample: Option<&RadixSample<'_>>,
-        config: &CodecConfig,
         consider: &mut impl FnMut(ModeEstimate),
     ) {
         let owned_rs;
@@ -644,35 +633,13 @@ impl FramedEvalCtx<'_, '_> {
                 self.base_wire + rc.wire_len,
                 self.anchor_mode,
                 rc.mode,
-                self.prefix,
+                matches!(self.prefix, FramedPrefixSpec::ConstPrefix),
                 rc.has_exceptions,
-            ));
-        }
-        if self.anchor_mode == AnchorMode::Direct
-            && config.allow_radix_multi_prefix()
-            && let Some((
-                RadixMultiPrefixEstimate {
-                    aux_wire_bytes,
-                    radix,
-                },
-                _,
-            )) = estimate_radix_multi_prefix_sample_with_kept(
-                self.sample,
-                self.target.rows(),
-                self.target.bytes(),
-            )
-        {
-            consider(ModeEstimate::new(
-                self.row_lens_wire + aux_wire_bytes + radix.wire_len,
-                AnchorMode::Direct,
-                radix.mode,
-                FramedPrefixSpec::RadixMultiPrefix,
-                radix.has_exceptions,
             ));
         }
     }
 
-    /// Evaluate `Raw`, `Radix` (+ `RadixMultiPrefix` for `Direct`), `Symbol`, and `RowLz` over
+    /// Evaluate `Raw`, `Radix`, `Symbol`, and `RowLz` over
     /// `residual_rows` and return the lowest-wire [`ModeEstimate`] comparing total framed wire
     /// bytes (including directory slot-count deltas).
     fn evaluate_framed_residuals<'r, 'b, R: RowSource<'r>, O: RowSource<'b>>(
@@ -683,6 +650,7 @@ impl FramedEvalCtx<'_, '_> {
         config: &CodecConfig,
         scratch: &mut EncodeScratch,
     ) -> ModeEstimate {
+        let has_const_prefix = matches!(self.prefix, FramedPrefixSpec::ConstPrefix);
         let raw_wire = wire_cost::raw_residual_wire_len(
             self.target.rows(),
             u64_to_usize(self.target_res_bytes),
@@ -691,7 +659,7 @@ impl FramedEvalCtx<'_, '_> {
         let mut best_est = ModeEstimate::raw(
             self.base_wire + raw_wire,
             self.anchor_mode,
-            self.prefix,
+            has_const_prefix,
             self.target_res_bytes > 0,
         );
         let mut best_wire = framed_total_wire(self.target.row_count, best_est);
@@ -704,7 +672,7 @@ impl FramedEvalCtx<'_, '_> {
         };
 
         if config.allow_radix() {
-            self.consider_framed_radix(residual_rows, radix_sample, config, &mut consider);
+            self.consider_framed_radix(residual_rows, radix_sample, &mut consider);
         }
         if !self.skip_symbol
             && let Some(sym_wire) = self.probe_symbol_wire(residual_rows, config, scratch)
@@ -713,7 +681,7 @@ impl FramedEvalCtx<'_, '_> {
                 self.base_wire + sym_wire,
                 self.anchor_mode,
                 ResidualMode::Symbol,
-                self.prefix,
+                has_const_prefix,
                 false,
             ));
         }
@@ -724,7 +692,7 @@ impl FramedEvalCtx<'_, '_> {
                 self.base_wire + lz_wire,
                 self.anchor_mode,
                 ResidualMode::RowLz,
-                self.prefix,
+                has_const_prefix,
                 false,
             );
             let cand_wire = framed_total_wire(self.target.row_count, cand);
@@ -791,7 +759,7 @@ fn estimate_direct_sampled_zero(
     ModeEstimate::raw(
         row_lens_wire + raw_wire as u64,
         AnchorMode::Direct,
-        FramedPrefixSpec::None,
+        false,
         true,
     )
 }
@@ -851,23 +819,18 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
     }
     let (cp_len, est_nonempty, has_valid_empty) =
         refine_estimate_const_prefix(&sampled, sample, config);
-    let (stripped_rows, prefix, sample_res_bytes, target_res_bytes) = if cp_len == 0 {
-        (
-            Vec::new(),
-            FramedPrefixSpec::None,
-            sampled.sampled_raw,
-            target.raw_bytes,
-        )
+    let (stripped_rows, has_const_prefix, sample_res_bytes, target_res_bytes) = if cp_len == 0 {
+        (Vec::new(), false, sampled.sampled_raw, target.raw_bytes)
     } else {
         let (stripped, bytes, target_body) =
             strip_direct_cp_sample(&sampled, sample, target, cp_len, est_nonempty);
-        (stripped, FramedPrefixSpec::ConstPrefix, bytes, target_body)
+        (stripped, true, bytes, target_body)
     };
     if cp_len > 0 && sample_res_bytes == 0 {
         return ModeEstimate::raw(
             row_lens_wire + (cp_len as u64),
             AnchorMode::Direct,
-            FramedPrefixSpec::ConstPrefix,
+            true,
             false,
         );
     }
@@ -890,9 +853,8 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
         sample,
         target,
         anchor_mode: AnchorMode::Direct,
-        prefix,
+        prefix: FramedPrefixSpec::from_bool(has_const_prefix),
         base_wire: row_lens_wire + (cp_len as u64),
-        row_lens_wire,
         sample_res_bytes,
         target_res_bytes,
         eval_scale,
@@ -959,11 +921,7 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
     scratch: &mut EncodeScratch,
 ) -> ModeEstimate {
     let cp_len = resolve_delta16_estimate_cp_len(rows, sample, config);
-    let prefix = if cp_len > 0 {
-        FramedPrefixSpec::ConstPrefix
-    } else {
-        FramedPrefixSpec::None
-    };
+    let has_const_prefix = cp_len > 0;
     let budget = SymbolTable::estimate_sample_budget(config);
     let collected = collect_strided_delta16_sample(
         rows,
@@ -988,13 +946,13 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
     let sample_res_bytes: usize = collected.residuals.iter().map(|r| r.len()).sum();
     if sample_res_bytes == 0 {
         return if cp_len > 0 {
-            ModeEstimate::raw(base_wire, AnchorMode::Delta16, prefix, false)
+            ModeEstimate::raw(base_wire, AnchorMode::Delta16, has_const_prefix, false)
         } else {
             ModeEstimate::new(
                 base_wire,
                 AnchorMode::Delta16,
                 ResidualMode::Empty,
-                prefix,
+                has_const_prefix,
                 false,
             )
         };
@@ -1005,9 +963,8 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
         sample,
         target,
         anchor_mode: AnchorMode::Delta16,
-        prefix,
+        prefix: FramedPrefixSpec::from_bool(has_const_prefix),
         base_wire,
-        row_lens_wire,
         sample_res_bytes: sample_res_bytes as u64,
         target_res_bytes,
         eval_scale: collected.residual_scale,
@@ -1880,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn estimate_tracks_const_prefix_and_radix_multi_prefix() {
+    fn estimate_tracks_const_prefix() {
         use crate::{AnchorMode, FrseEncoder, ResidualMode};
 
         let mut enc = FrseEncoder::with_config(CodecConfig::default().with_whole_dictionary(false));
@@ -1904,31 +1861,6 @@ mod tests {
             Some(ResidualMode::Nibble16),
             5,
             "const_prefix+Nibble16",
-        );
-
-        let rmp_prefixes = [
-            "https://s3.us-east-1.example.org/obj/",
-            "https://s3.eu-west-1.example.org/obj/",
-            "arn:aws:s3:::prod-lake/blob/",
-            "gs://analytics-archive/sha/",
-            "az://blob-store/digest/",
-        ];
-        let rmp_rows: Vec<Vec<u8>> = (0..4_096usize)
-            .map(|i| {
-                [
-                    rmp_prefixes[i % rmp_prefixes.len()].as_bytes(),
-                    &next_hex(32),
-                ]
-                .concat()
-            })
-            .collect();
-        assert_estimate_accuracy(
-            &mut enc,
-            &rmp_rows,
-            AnchorMode::Direct,
-            Some(ResidualMode::Nibble16),
-            5,
-            "RadixMultiPrefix+Nibble16",
         );
     }
 

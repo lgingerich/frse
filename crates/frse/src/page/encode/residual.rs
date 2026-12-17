@@ -39,7 +39,7 @@ struct RadixWireCount {
 }
 
 /// Result of counting the best `Radix4` / `Radix64` residual wire size via `CountingPforSink`
-/// (shared between Tier 1 planning, `RadixMultiPrefix` discovery, and `estimate.rs`).
+/// (shared between Tier 1 planning and `estimate.rs`).
 #[derive(Clone, Copy)]
 pub(super) struct RadixCountEstimate {
     pub(super) wire_len: u64,
@@ -537,7 +537,7 @@ pub(super) fn estimate_best_radix_count_with_candidate<'a, R: RowSource<'a>>(
 
 /// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
 /// `residual_rows` scaled by `scaling.scale`, preferring 4-bit Radix over 6-bit Radix when smaller.
-/// Shared by `RadixMultiPrefix` discovery, Tier-1 planning, and `estimate.rs`.
+/// Shared by Tier-1 planning and `estimate.rs`.
 pub(super) fn estimate_best_radix_count<'a, R: RowSource<'a>>(
     residual_rows: &R,
     radix_sample: &RadixSample<'_>,
@@ -817,8 +817,8 @@ impl CachedSymbolTable {
 
 /// Deferred cache-population token returned when a freshly trained `SymbolTable` wins Stage 2.
 ///
-/// Deferring [`CachedSymbolTable::from_trained`] until after `DeferredRadix`, `RowLz`, and
-/// `RadixMultiPrefix` finish competing guarantees rolled-back `Symbol` branches never pay the
+/// Deferring [`CachedSymbolTable::from_trained`] until after `DeferredRadix` and `RowLz`
+/// finish competing guarantees rolled-back `Symbol` branches never pay the
 /// `PreparedSymbolEncoder` build cost or evict a valid cached table.
 pub(super) struct PendingSymbolCache {
     symbol_table: Arc<SymbolTable>,

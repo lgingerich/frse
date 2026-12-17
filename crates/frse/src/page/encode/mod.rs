@@ -10,7 +10,7 @@
 //! - [`residual`]: Stage 2 builders (radix 4-bit/6-bit packing and sizing, single-turn symbol
 //!   training, `RowLz`, and exact checkpoint-rollback residual selection).
 //! - [`plan`]: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`) across Stage 1 and
-//!   Tier-1 prefix-aware `Radix` (including `RadixMultiPrefix` discovery, sizing, and emission).
+//!   Tier-1 prefix-aware `Radix`.
 //! - [`estimate`]: Block-wide wire-size estimation and [`SizeEstimate`] powering
 //!   [`FrseEncoder::estimate`].
 //! - `mod` (this file): Public encoder facade ([`FrseCodec`], [`EncodeInput`], [`FrseEncoder`]),
@@ -31,9 +31,7 @@ use std::collections::hash_map::Entry;
 use estimate::estimate_source;
 use inspect::AnchorSample;
 use plan::{
-    BlockPlan, DeferredRadixMultiPrefix, FramedPlan, PrebuiltRadixPlan, RadixMultiPrefixResult,
-    WholeDictionaryCandidate, plan_block_for_encode, try_discover_and_emit_radix_multi_prefix,
-    try_emit_radix_multi_prefix_with_kept, try_replace_with_deferred_radix_multi_prefix,
+    BlockPlan, FramedPlan, PrebuiltRadixPlan, WholeDictionaryCandidate, plan_block_for_encode,
 };
 use residual::{
     CachedSymbolTable, DeferredRadix, EmittedResidual, FastResidual, PendingSymbolCache,
@@ -48,9 +46,9 @@ use wire_cost::{
 use super::layout::{
     AnchorMode, BlockHeader, DELTA16_GROUP_SIZE, FLAG_ALL_ASCII, FLAG_ALL_NULL,
     FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CHECKSUM, FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS,
-    FLAG_HAS_NULLS, FLAG_RADIX_MULTI_PREFIX, FLAG_SORTED_UNIQUE, ResidualMode, SLOT_AUX,
-    SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY,
-    ValidatedLayout, WireBlockBuilder,
+    FLAG_HAS_NULLS, FLAG_SORTED_UNIQUE, ResidualMode, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS,
+    SLOT_DICT_PAGE, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout,
+    WireBlockBuilder,
 };
 use super::repr::{FrseBuf, FrsePage};
 use crate::codecs::mini_block::MiniBlockIds;
@@ -445,7 +443,7 @@ impl FrseCodec {
 #[derive(Clone, Copy)]
 struct EmittedFramed {
     /// True iff the emitted page is plain `AnchorMode::Direct + ResidualMode::Raw` with neither
-    /// `FLAG_HAS_CONST_PREFIX` nor `FLAG_RADIX_MULTI_PREFIX` (zero-copy flat `dict_page`).
+    /// `FLAG_HAS_CONST_PREFIX` (zero-copy flat `dict_page`).
     is_direct_raw: bool,
 }
 
@@ -554,7 +552,7 @@ impl FramedEmitCtx<'_, '_> {
         &mut self,
         rows: R,
         plan: FramedPlan,
-        prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
+        prebuilt_radix: Option<PrebuiltRadixPlan>,
         sample: &AnchorSample<'a>,
         out: &mut Vec<u8>,
     ) -> Result<EmittedFramed, FrseError> {
@@ -589,7 +587,7 @@ impl FramedEmitCtx<'_, '_> {
         residual_view: &Delta16Residuals<'_, R>,
         cp_len: usize,
         raw: RawResidualSpec,
-        prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
+        prebuilt_radix: Option<PrebuiltRadixPlan>,
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<EmittedResidual, FrseError> {
         let total_res = u64_to_usize(raw.total_bytes);
@@ -634,7 +632,7 @@ impl FramedEmitCtx<'_, '_> {
         &mut self,
         rows: R,
         sample: &AnchorSample<'a>,
-        prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
+        prebuilt_radix: Option<PrebuiltRadixPlan>,
         out: &mut Vec<u8>,
     ) -> Result<EmittedFramed, FrseError> {
         let row_count = rows.len();
@@ -694,7 +692,6 @@ impl FramedEmitCtx<'_, '_> {
                 total_raw_bytes: narrow(total_raw_bytes),
                 all_ascii,
                 const_prefix_allows_empty: (!cp.is_empty()).then_some(allows_empty),
-                radix_multi_prefix: false,
             },
         )
     }
@@ -703,7 +700,7 @@ impl FramedEmitCtx<'_, '_> {
         &mut self,
         rows: R,
         sample: &AnchorSample<'a>,
-        prebuilt_radix: Option<PrebuiltRadixPlan<'a>>,
+        prebuilt_radix: Option<PrebuiltRadixPlan>,
         out: &mut Vec<u8>,
     ) -> Result<EmittedFramed, FrseError> {
         let row_count = rows.len();
@@ -758,7 +755,6 @@ impl FramedEmitCtx<'_, '_> {
                 total_raw_bytes: narrow(total_raw_bytes),
                 all_ascii,
                 const_prefix_allows_empty: res.used_cp,
-                radix_multi_prefix: res.used_rmp,
             },
         )
     }
@@ -771,23 +767,14 @@ impl FramedEmitCtx<'_, '_> {
         total_raw_bytes: usize,
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<DirectPayloadResult, FrseError> {
-        let branch_cp = builder.checkpoint();
-        let branch_base_len = builder.buf_mut().len();
-        let (deferred_radix, deferred_rmp) =
-            if self.config.allow_radix() && sample.tail_admits_radix() {
-                match plan.try_radix_fast_paths(
-                    rows,
-                    sample,
-                    total_raw_bytes,
-                    self.config.allow_radix_multi_prefix(),
-                    builder,
-                )? {
-                    DirectRadixFastOutcome::Emitted(done) => return Ok(done),
-                    DirectRadixFastOutcome::Deferred { radix, rmp } => (radix, rmp),
-                }
-            } else {
-                (None, None)
-            };
+        let deferred_radix = if self.config.allow_radix() && sample.tail_admits_radix() {
+            match plan.try_radix_fast_paths(rows, sample, total_raw_bytes, builder)? {
+                DirectRadixFastOutcome::Emitted(done) => return Ok(done),
+                DirectRadixFastOutcome::Deferred(radix) => radix,
+            }
+        } else {
+            None
+        };
 
         let mine_lp = self.config.allow_long_prefix();
         let (emitted, pending, used_cp) = if plan.standard {
@@ -813,20 +800,6 @@ impl FramedEmitCtx<'_, '_> {
                 self.emit_framed_residuals_into(rows, raw, mine_lp, deferred_radix, builder)?;
             (em, pending, None)
         };
-
-        if let Some(rmp) = deferred_rmp {
-            let branch_wire_bytes =
-                (builder.buf_mut().len() - branch_base_len) + if used_cp.is_some() { 4 } else { 0 };
-            if let Some(rmp_emitted) = try_replace_with_deferred_radix_multi_prefix(
-                rows,
-                *rmp,
-                branch_cp,
-                branch_wire_bytes,
-                builder,
-            )? {
-                return Ok(DirectPayloadResult::rmp(rmp_emitted));
-            }
-        }
 
         self.commit_pending_symbol(pending, builder.buf_mut());
         Ok(DirectPayloadResult::with_cp(emitted, used_cp))
@@ -874,16 +847,12 @@ impl FramedEmitCtx<'_, '_> {
                 flags |= FLAG_CONST_PREFIX_ALLOWS_EMPTY;
             }
         }
-        if meta.radix_multi_prefix {
-            flags |= FLAG_RADIX_MULTI_PREFIX;
-        }
         if emitted.has_exceptions {
             flags |= FLAG_HAS_EXCEPTIONS;
         }
         let is_direct_raw = meta.anchor_mode == AnchorMode::Direct
             && emitted.mode == ResidualMode::Raw
-            && meta.const_prefix_allows_empty.is_none()
-            && !meta.radix_multi_prefix;
+            && meta.const_prefix_allows_empty.is_none();
         builder.finish(BlockHeader::new(
             meta.anchor_mode,
             emitted.mode,
@@ -1239,7 +1208,7 @@ impl<'a> DirectConstPrefixPlan<'a> {
         fast: FastResidual,
         deferred_radix: &mut Option<DeferredRadix>,
         builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<Option<DirectRadixFastOutcome<'a>>, FrseError> {
+    ) -> Result<Option<DirectRadixFastOutcome>, FrseError> {
         match fast {
             FastResidual::Emitted(mut emitted) => {
                 let used_cp = self.emit_optional_cp(&mut emitted, builder)?;
@@ -1258,16 +1227,14 @@ impl<'a> DirectConstPrefixPlan<'a> {
 
     /// Fast-path Radix priority order when the tail alphabet admits Radix:
     ///   1. `(const_prefix +) Radix4` (`SkeletonNibble16` / `Nibble16`, 4 bits/char).
-    ///   2. `RadixMultiPrefix` (prefers 4-bit Radix4 over 6-bit Radix64).
-    ///   3. `(const_prefix +) Radix64` (6 bits/char).
+    ///   2. `(const_prefix +) Radix64` (6 bits/char).
     fn try_radix_fast_paths<R: RowSource<'a>>(
         &self,
         rows: &R,
         sample: &AnchorSample<'a>,
         total_raw_bytes: usize,
-        allow_rmp: bool,
         builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<DirectRadixFastOutcome<'a>, FrseError> {
+    ) -> Result<DirectRadixFastOutcome, FrseError> {
         let row_count = rows.len();
         let budget = self.radix_budget(row_count, total_raw_bytes);
         let cp_stripped_sample = (!self.cp.is_empty() && self.body_bytes > 0).then(|| {
@@ -1288,25 +1255,6 @@ impl<'a> DirectConstPrefixPlan<'a> {
         if let Some(done) = self.apply_radix_fast_result(r4, &mut deferred_radix, builder)? {
             return Ok(done);
         }
-        let mut deferred_rmp = None;
-        if allow_rmp {
-            let rmp_ceiling = if self.standard {
-                (4 + self.cp.len())
-                    .saturating_add(u64_to_usize(budget.ceiling_bytes))
-                    .min(total_raw_bytes)
-            } else {
-                total_raw_bytes
-            };
-            match try_discover_and_emit_radix_multi_prefix(rows, sample, rmp_ceiling, builder)? {
-                RadixMultiPrefixResult::Emitted(emitted) => {
-                    return Ok(DirectRadixFastOutcome::Emitted(DirectPayloadResult::rmp(
-                        emitted,
-                    )));
-                }
-                RadixMultiPrefixResult::Deferred(cand) => deferred_rmp = Some(cand),
-                RadixMultiPrefixResult::None => {}
-            }
-        }
         if deferred_radix.is_none() {
             let r64 = self.try_radix_step(
                 rows,
@@ -1319,56 +1267,35 @@ impl<'a> DirectConstPrefixPlan<'a> {
                 return Ok(done);
             }
         }
-        Ok(DirectRadixFastOutcome::Deferred {
-            radix: deferred_radix,
-            rmp: deferred_rmp,
-        })
+        Ok(DirectRadixFastOutcome::Deferred(deferred_radix))
     }
 }
 
 struct DirectPayloadResult {
     emitted: EmittedResidual,
     used_cp: Option<bool>,
-    used_rmp: bool,
 }
 
 impl DirectPayloadResult {
     #[inline]
     const fn with_cp(emitted: EmittedResidual, used_cp: Option<bool>) -> Self {
-        Self {
-            emitted,
-            used_cp,
-            used_rmp: false,
-        }
-    }
-
-    #[inline]
-    const fn rmp(emitted: EmittedResidual) -> Self {
-        Self {
-            emitted,
-            used_cp: None,
-            used_rmp: true,
-        }
+        Self { emitted, used_cp }
     }
 }
 
-/// Outcome of the 3-step Direct Radix fast-path (`(cp+)Radix4`, `RadixMultiPrefix`, `(cp+)Radix64`).
-enum DirectRadixFastOutcome<'a> {
+/// Outcome of the 2-step Direct Radix fast-path (`(cp+)Radix4`, `(cp+)Radix64`).
+enum DirectRadixFastOutcome {
     Emitted(DirectPayloadResult),
-    Deferred {
-        radix: Option<DeferredRadix>,
-        rmp: Option<Box<DeferredRadixMultiPrefix<'a>>>,
-    },
+    Deferred(Option<DeferredRadix>),
 }
 
 /// Fast-path emission using the pre-discovered Tier-1 `Direct` Radix candidate, avoiding
-/// redundant `detect_exact_const_prefix`, `Radix4Candidate::discover`, entropy checks, and
-/// `RadixMultiPrefix` discovery. Returns `Ok(None)` (leaving `builder` rolled back) if the full
-/// block diverges from the sample.
+/// redundant `detect_exact_const_prefix`, `Radix4Candidate::discover`, and entropy checks.
+/// Returns `Ok(None)` (leaving `builder` rolled back) if the full block diverges from the sample.
 fn try_emit_prebuilt_direct_radix<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &AnchorSample<'a>,
-    prebuilt: PrebuiltRadixPlan<'a>,
+    prebuilt: PrebuiltRadixPlan,
     (null_count, total_raw_bytes): (u32, usize),
     config: &CodecConfig,
     builder: &mut WireBlockBuilder<'_>,
@@ -1378,13 +1305,6 @@ fn try_emit_prebuilt_direct_radix<'a, R: RowSource<'a>>(
             let budget = RadixBudget::new(total_raw_bytes, total_raw_bytes, 0);
             if let Some(emitted) = try_emit_prebuilt_radix_into(rows, radix, budget, builder)? {
                 return Ok(Some(DirectPayloadResult::with_cp(emitted, None)));
-            }
-        }
-        PrebuiltRadixPlan::DirectMultiPrefix { kept } => {
-            if let RadixMultiPrefixResult::Emitted(emitted) =
-                try_emit_radix_multi_prefix_with_kept(rows, &kept, total_raw_bytes, builder)?
-            {
-                return Ok(Some(DirectPayloadResult::rmp(emitted)));
             }
         }
         PrebuiltRadixPlan::DirectConstPrefix {
@@ -1422,7 +1342,6 @@ struct FramedHeaderMeta {
     total_raw_bytes: u32,
     all_ascii: bool,
     const_prefix_allows_empty: Option<bool>,
-    radix_multi_prefix: bool,
 }
 
 #[inline]

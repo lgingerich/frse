@@ -15,11 +15,11 @@ pub(crate) use decode::{
     decode_nibble16_scalar, decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 pub(crate) use encode::{
-    DirectPforSink, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PFOR_ROWS_DIVISOR,
-    PforCounted, PforSizes, RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate,
-    RadixSample, RadixTelemetry, count_with_pfor_exceptions, discover_radix64_sample,
-    encode_with_pfor_exceptions_into, nibble16_beats_ceiling, radix_entropy_stats,
-    radix64_beats_ceiling, refine_radix64_alphabet, skeleton_beats_ceiling, skeleton_entropy_stats,
+    DirectPforSink, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted, PforSizes,
+    RADIX64_DISTINCT_BYTES_MAX, Radix4Candidate, Radix64Candidate, RadixSample, RadixTelemetry,
+    count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions_into,
+    nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
+    skeleton_beats_ceiling, skeleton_entropy_stats,
 };
 #[cfg(test)]
 pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};

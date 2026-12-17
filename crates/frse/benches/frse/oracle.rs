@@ -312,7 +312,7 @@ mod inner {
             .map(|(_, c)| FrseEncoder::with_config(*c))
             .collect();
 
-        let ablation_specs: [(&str, CodecConfig); 10] = [
+        let ablation_specs: [(&str, CodecConfig); 9] = [
             ("Full (Default)", base_cfg),
             ("- WholeDict", base_cfg.with_whole_dictionary_enabled(false)),
             (
@@ -328,11 +328,7 @@ mod inner {
                 CodecConfig::default().with_long_prefix_enabled(false),
             ),
             (
-                "- RadixMultiPrefix",
-                CodecConfig::default().with_radix_multi_prefix_enabled(false),
-            ),
-            (
-                "- All Prefix (4)",
+                "- All Prefix (3)",
                 CodecConfig::default().with_prefix_framing_enabled(false),
             ),
             (
