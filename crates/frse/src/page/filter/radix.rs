@@ -656,7 +656,7 @@ impl FramedScan<'_> {
         })
     }
 
-    fn fill_rmp_prefix_matches(
+    pub(super) fn fill_rmp_prefix_matches(
         self,
         rmp: RadixMultiPrefixView<'_>,
         (match_count, first_id, last_id): (u32, u32, u32),

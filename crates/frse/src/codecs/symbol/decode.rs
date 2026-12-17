@@ -123,6 +123,67 @@ impl SymbolTable {
         };
         written_prefix + body_written
     }
+
+    /// Decode at least `want` (`<= 16`) prefix bytes of `tokens` into `buf` using fixed 16-byte
+    /// wild copies, stopping as soon as `want` bytes are written (zero tail `memmove` loop).
+    #[inline]
+    pub(crate) fn decode_head16(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        want: usize,
+        buf: &mut [u8; 32],
+    ) {
+        assert!(want <= 16, "decode_head16 requires want <= 16");
+        if tokens.is_empty() || want == 0 || self.body_count == 0 {
+            return;
+        }
+        let (written_prefix, rest_tokens) =
+            self.decode_prefix_long_token0(payload, tokens, &mut buf[..want]);
+        if written_prefix >= want || rest_tokens.is_empty() {
+            return;
+        }
+        let mut pos = written_prefix;
+        match self.width {
+            SymbolWidth::U8 => {
+                let (table, lens) = self.tables_u8();
+                for &b in &payload[rest_tokens] {
+                    let code = usize::from(b);
+                    buf[pos..pos + 16].copy_from_slice(&table[code]);
+                    pos += usize::from(lens[code]);
+                    if pos >= want {
+                        break;
+                    }
+                }
+            }
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                let (table, lens) = self.tables_array::<N>();
+                decode_head16_u12::<N>(payload, rest_tokens, table, lens, (pos, want), buf);
+            }),
+        }
+    }
+}
+
+#[inline]
+fn decode_head16_u12<const N: usize>(
+    payload: &[u8],
+    tokens: Range<usize>,
+    table: &[[u8; 16]; N],
+    lens: &[u8; N],
+    (mut pos, want): (usize, usize),
+    buf: &mut [u8; 32],
+) {
+    let mask = N - 1;
+    let mut ti = tokens.start;
+    while ti < tokens.end {
+        let code = read_u12_token(payload, ti) & mask;
+        buf[pos..pos + 16].copy_from_slice(&table[code]);
+        pos += usize::from(lens[code]);
+        ti += 1;
+        if pos >= want {
+            break;
+        }
+    }
 }
 
 #[inline]

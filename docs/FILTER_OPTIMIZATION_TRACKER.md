@@ -24,7 +24,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 |---:|---|---|---|---|---:|---:|---:|
 | 1 | **Scan infrastructure, Scope, `LenRange`, `is_null`/`is_not_null`** | `page/filter/mod.rs`, `page/filter/scan.rs` | `scope/*` | `done` | `317 ns / 336 ns / 17.7 µs` | `12.7 ns / 18.1 ns / 14.2 µs` | **`-96.0%` / `-94.6%` / `-19.9%`** |
 | 2 | **Equality & Inequality (`eq`, `eq_ci`, `ne`)** | `page/filter/eq_in.rs`, `page/filter/radix.rs`, `page/filter/scan.rs`, `codecs/mini_block.rs` | `eq/*`, `eq_ci/*`, `ne/*` | `done` | `122.8 µs / 99.7 µs / 45.9 µs / 21.4 µs` | `8.66 µs / 11.2 µs / 13.7 µs / 6.62 µs` | **`-93.0%` / `-88.7%` / `-70.2%` / `-69.1%`** |
-| 3 | **`IN`-List Membership & `NeedleSet` (`in_values` small/large)** | `page/filter/eq_in.rs`, `page/filter/needle_set.rs` | `in_small/*`, `in_large/*` | `pending` | — | — | — |
+| 3 | **`IN`-List Membership & `NeedleSet` (`in_values` small/large)** | `page/filter/eq_in.rs`, `page/filter/needle_set.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `in_small/*`, `in_large/*` | `done` | `185.2 µs / 172.0 µs / 170.9 µs / 21.9 µs` | `24.9 µs / 31.0 µs / 35.1 µs / 8.27 µs` | **`-86.6%` / `-82.0%` / `-79.5%` / `-62.3%`** |
 | 4 | **Range Comparisons (`lt`, `le`, `gt`, `ge`, `between`)** | `page/filter/range.rs` | `range_lt/*`, `range_between/*` | `pending` | — | — | — |
 | 5 | **Prefix & Suffix (`starts_with`, `ends_with`)** | `page/filter/prefix_suffix.rs` | `starts_with/*`, `ends_with/*` | `pending` | — | — | — |
 | 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs` | `contains_short/*`, `contains_long/*` | `pending` | — | — | — |
@@ -110,12 +110,40 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 3. `IN`-List Membership & `NeedleSet` (`in_values` small/large)
-- **Files:** `crates/frse/src/page/filter/eq_in.rs`, `crates/frse/src/page/filter/needle_set.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/page/filter/needle_set.rs`, `crates/frse/src/page/filter/eq_in.rs`, `crates/frse/src/page/filter/scan.rs`, `crates/frse/src/page/filter/radix.rs`, `crates/frse/src/codecs/mini_block.rs`, `crates/frse/src/codecs/symbol/decode.rs`
+- **Status:** Done
+- **Baseline (`item3-insmall-ab.a`, `item3-inlarge-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to sandboxed `ps`):**
+  - `in_small/radix_radix64`: `5.66 GB/s (185.16 us)` | `in_large`: `5.56 GB/s (188.55 us)`
+  - `in_small/radix_nibble16`: `7.60 GB/s (137.89 us)` | `in_large`: `7.47 GB/s (140.37 us)`
+  - `in_small/radix_skeleton`: `8.46 GB/s (123.94 us)` | `in_large`: `8.28 GB/s (126.65 us)`
+  - `in_small/radix_multi_prefix`: `6.13 GB/s (170.94 us)` | `in_large`: `7.69 GB/s (136.31 us)`
+  - `in_small/raw`: `6.10 GB/s (172.02 us)` | `in_large`: `10.84 GB/s (96.76 us)`
+  - `in_small/whole_dict`: `47.84 GB/s (21.92 us)` | `in_large`: `35.07 GB/s (29.90 us)`
+  - `in_small/direct_symbol`: `34.55 GB/s (30.35 us)` | `in_large`: `10.52 GB/s (99.63 us)`
+  - `in_small/delta16_symbol`: `5.47 GB/s (191.63 us)` | `in_large`: `5.16 GB/s (203.35 us)`
+  - `in_small/row_lz`: `135.62 GB/s (7.74 us)` | `in_large`: `29.64 GB/s (35.40 us)`
+- **Profile / Hotspots:**
+  - `in_small/raw`: `35.3%` `<NeedleSet<false>>::contains` + `44.2%` `_platform_memcmp` + `DYLD-STUB$$memcmp` (linear 4-needle scan had `WordBloom::DISABLED`, invoking `memcmp` up to 4× per row).
+  - `in_large/raw` (`85.4%` `<NeedleSet<false>>::contains`) and `in_small`/`in_large` `radix_*` (`76.6–86.6%` `<PackedNeedleSet>::contains`): out-of-line 302–334 instruction `contains` calls with 6 callee-saved register pairs spilled per row.
+  - `in_large/whole_dict`: `72.0%` `<MiniBlockIdsView>::filter_hit_set` running a 64-iteration scalar bit-test loop with per-group `bit_width` dispatch for `bw in 5..=8`.
+  - `in_large/direct_symbol`: `25.5%` `filter_in_direct_symbol::{closure#4}` + `19.5%` `SymbolTable::decode_prefix_exact` + `15.5%` `_platform_memmove` (passed `LenRange::ANY` and decoded 32 bytes via `decode_prefix_exact` tail loop when only `<= 16` bytes were needed for `pack_head16`).
+- **Assembly Findings:**
+  - `read_window_word` in `needle_set.rs` indexed `bytes[off..off+7]` element-by-element, emitting **8 separate bounds checks + 8 `ldrb` + 7 `orr ... lsl`** per row in both `NeedleSet::contains` and `PackedNeedleSet::contains`, preventing inlining.
+- **Changes & Verified Delta (`item3-insmall-ab`, `item3-inlarge-ab`, 6 rounds paired A/B):**
+  - Replaced byte-by-byte `read_window_word` with `bytes.get(off..)?.first_chunk::<8>()` / `<4>()` (single `ldr`), simplified `mix64` to one full-avalanche `fmix64` round, and optimized `pack_head16` with `first_chunk::<16>()`.
+  - Added register-resident 4-word `WordPrefilter::Small` for `1..=4` needles (zero heap allocation, zero hashing, zero `memcmp` on misses) alongside `WordPrefilter::Bloom`, split `contains` into `#[inline(always)]` prefilter + `#[inline(never)]` `contains_after_prefilter`, and hoisted prefilter kind + byte offset out of constant-stride radix (`scan_const_stride_64`) and raw row loops (`Fast8Prefilter`).
+  - Vectorized `MiniBlockIdsView::filter_hit_set` for `bw in 0..=8` with `fearless_simd` `u8x16` (`swizzle_dyn` 128-bit and 256-bit LUTs + hoisted `dispatch_u8_width!`), and reused `QUERY_SCRATCH.dict_hits` + `DictHitShape` dispatch (`project_whole_dict_hits`) for `WholeDict` `in_values`.
+  - Added prefix-ID prefiltering (`fill_rmp_prefix_matches`) and `chunks_exact(step)` to `try_scan_in_rmp_radix_const_len`, `unpack_group_and_filter_len` to variable-length radix and `delta16_symbol` `in_values`, `in_needles_len_range` to `filter_in_direct_symbol`, and wild-copy `SymbolTable::decode_head16` (eliminating bytes 17..32 and `_platform_memmove`).
+  - **Paired A/B deltas vs `item3-before` (`in_small` / `in_large`):**
+    - `radix_radix64`: `185.16 → 24.85 us` (**`-86.6%`**, 7.45×) / `188.55 → 45.67 us` (**`-75.8%`**, 4.13×)
+    - `radix_nibble16`: `137.89 → 18.58 us` (**`-86.5%`**, 7.42×) / `140.37 → 34.30 us` (**`-75.6%`**, 4.09×)
+    - `radix_skeleton`: `123.94 → 16.83 us` (**`-86.4%`**, 7.36×) / `126.65 → 31.52 us` (**`-75.1%`**, 4.02×)
+    - `raw`: `172.02 → 30.98 us` (**`-82.0%`**, 5.55×) / `96.76 → 35.51 us` (**`-63.3%`**, 2.72×)
+    - `radix_multi_prefix`: `170.94 → 35.05 us` (**`-79.5%`**, 4.88×) / `136.31 → 75.79 us` (**`-44.4%`**, 1.80×)
+    - `whole_dict`: `21.92 → 8.27 us` (**`-62.3%`**, 2.65×) / `29.90 → 16.21 us` (**`-45.8%`**, 1.84×)
+    - `direct_symbol`: `30.35 → 25.13 us` (**`-17.2%`**) / `99.63 → 68.48 us` (**`-31.3%`**)
+    - `delta16_symbol`: `191.63 → 172.33 us` (**`-10.1%`**) / `203.35 → 192.71 us` (**`-5.2%`**)
+    - `row_lz`: `7.74 → 7.70 us` (**`-0.5%`**) / `35.40 → 33.29 us` (**`-6.0%`**)
 
 ---
 

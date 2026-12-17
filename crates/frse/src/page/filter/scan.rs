@@ -673,6 +673,30 @@ impl<'a> PageScan<'a> {
 
     /// Evaluate a filter on `WholeDictionary`'s embedded `Framed` `DICT_PAGE` to produce matching
     /// dictionary IDs, then project those hits through `MiniBlockIdsView`.
+    pub(super) fn project_whole_dict_hits(
+        self,
+        wd: WholeDictPage<'_>,
+        hit_bits: &[u64],
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        match classify_dict_hits(hit_bits, wd.dict_count()) {
+            DictHitShape::Empty => Ok(()),
+            DictHitShape::All => {
+                self.scope.fill_active_valid(wd.page.page_validity(), out);
+                Ok(())
+            }
+            DictHitShape::Single(id) => self.project_whole_dict(wd, |ids, active| {
+                ids.filter_id_eq(id, active, out);
+            }),
+            DictHitShape::Range(lo, hi) => self.project_whole_dict(wd, |ids, active| {
+                ids.filter_id_range(lo..hi, active, out);
+            }),
+            DictHitShape::Set => self.project_whole_dict(wd, |ids, active| {
+                ids.filter_hit_set(hit_bits, active, out);
+            }),
+        }
+    }
+
     pub(super) fn filter_whole_dict_delegated(
         self,
         wd: WholeDictPage<'_>,
@@ -692,22 +716,7 @@ impl<'a> PageScan<'a> {
             |s| &s.dict_hits,
             |hit_bits| {
                 eval_dict(dict_scan, hit_bits)?;
-                match classify_dict_hits(hit_bits, wd.dict_count()) {
-                    DictHitShape::Empty => Ok(()),
-                    DictHitShape::All => {
-                        self.scope.fill_active_valid(wd.page.page_validity(), out);
-                        Ok(())
-                    }
-                    DictHitShape::Single(id) => self.project_whole_dict(wd, |ids, active| {
-                        ids.filter_id_eq(id, active, out);
-                    }),
-                    DictHitShape::Range(lo, hi) => self.project_whole_dict(wd, |ids, active| {
-                        ids.filter_id_range(lo..hi, active, out);
-                    }),
-                    DictHitShape::Set => self.project_whole_dict(wd, |ids, active| {
-                        ids.filter_hit_set(hit_bits, active, out);
-                    }),
-                }
+                self.project_whole_dict_hits(wd, hit_bits, out)
             },
         )
     }
