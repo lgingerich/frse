@@ -181,7 +181,7 @@ impl FramedScan<'_> {
             if !cp.is_empty() && !self.fp.layout.header.const_prefix_allows_empty() {
                 return Ok(());
             }
-            return self.filter_by_row_len(out, |rlen| rlen == 0);
+            return self.filter_by_len_range(LenRange::exact(0), out);
         }
         let Ok(target_len) = u32::try_from(needle.len()) else {
             return Ok(());
@@ -200,7 +200,7 @@ impl FramedScan<'_> {
         } else if needle.len() < cp.len() || !bytes_eq(&needle[..cp.len()], cp, ignore_ascii_case) {
             return Ok(());
         } else if needle.len() == cp.len() {
-            return self.filter_by_row_len(out, |rlen| rlen == target_len);
+            return self.filter_by_len_range(LenRange::exact(target_len), out);
         } else {
             &needle[cp.len()..]
         };

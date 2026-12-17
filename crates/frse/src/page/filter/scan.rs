@@ -6,15 +6,20 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u32x4};
+
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::symbol::SymbolTable;
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{FramedPage, FrsePage, PageValidity, WholeDictPage};
-use crate::util::bitmap::{ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, word_tail_mask};
+use crate::util::bitmap::{
+    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, validity_word_raw,
+    word_tail_mask,
+};
 use crate::util::bytes::PreparedSubstring;
-use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 /// Per-thread reusable scratch buffers for [`super::PageFilter`] calls.
@@ -86,11 +91,16 @@ impl LenRange {
     }
 
     #[inline(always)]
-    pub(super) fn at_least(min: usize) -> Option<Self> {
-        Some(Self {
-            min: u32::try_from(min).ok()?,
+    pub(super) const fn at_least_u32(min: u32) -> Self {
+        Self {
+            min,
             max_incl: u32::MAX,
-        })
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn at_least(min: usize) -> Option<Self> {
+        Some(Self::at_least_u32(u32::try_from(min).ok()?))
     }
 
     #[inline(always)]
@@ -110,11 +120,10 @@ impl LenRange {
         rlen >= self.min && rlen <= self.max_incl
     }
 
+    /// Scalar bit-extraction path for very sparse active masks (`<= 4` active lanes in a 64-row
+    /// group, where scalar touches at most 4 elements vs 16 `u32x4` loads).
     #[inline(always)]
-    pub(super) fn filter_active(self, mut active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
-        if self.is_any() {
-            return active;
-        }
+    fn filter_active_scalar(self, mut active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
         let mut cand = 0u64;
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
@@ -124,6 +133,59 @@ impl LenRange {
             }
         }
         cand
+    }
+
+    #[inline(always)]
+    pub(super) fn filter_active_simd<S: Simd>(
+        self,
+        simd: S,
+        active: u64,
+        rlen_buf: &[u32; PACKED_GROUP_SIZE],
+    ) -> u64 {
+        if self.is_any() {
+            return active;
+        }
+        if active == 0 {
+            return 0;
+        }
+        // Crossover: 16 `u32x4` loads + bitmask packs (~12-16 cycles) beats scalar bit extraction
+        // once more than 4 lanes are active; at `<= 4` lanes (e.g. 1% selection mask) scalar only
+        // touches those 1..=4 elements.
+        if active.count_ones() <= 4 {
+            return self.filter_active_scalar(active, rlen_buf);
+        }
+        let span = self.max_incl - self.min;
+        let mut bits = 0u64;
+        if span == 0 {
+            let target = u32x4::splat(simd, self.min);
+            for (q, chunk) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
+                let m = u32x4::from_slice(simd, chunk).simd_eq(target).to_bitmask() & 0x0F;
+                bits |= m << (q * 4);
+            }
+        } else {
+            let lo_v = u32x4::splat(simd, self.min);
+            let span_v = u32x4::splat(simd, span);
+            for (q, chunk) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
+                let v = u32x4::from_slice(simd, chunk);
+                let m = (v - lo_v).simd_le(span_v).to_bitmask() & 0x0F;
+                bits |= m << (q * 4);
+            }
+        }
+        bits & active
+    }
+
+    #[inline(always)]
+    pub(super) fn filter_active(self, active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
+        if self.is_any() {
+            return active;
+        }
+        if active == 0 {
+            return 0;
+        }
+        if active.count_ones() <= 4 {
+            return self.filter_active_scalar(active, rlen_buf);
+        }
+        dispatch!(Level::new(), simd => self.filter_active_simd(simd, active, rlen_buf))
     }
 }
 
@@ -201,13 +263,308 @@ impl<'a> FilterScope<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn active_word(
-        self,
-        word_idx: usize,
-        validity: PageValidity<'_>,
-        row_count: usize,
-    ) -> u64 {
-        self.selected_word(word_idx) & validity.word(word_idx, row_count)
+    pub(super) fn active_word(self, word_idx: usize, validity: PageValidity<'_>) -> u64 {
+        self.selected_word(word_idx) & validity.word_in_range(word_idx)
+    }
+
+    #[inline(always)]
+    const fn boundary_masks(self) -> (u64, u64) {
+        let lo_mask = u64::MAX << (self.start & (u64::BITS - 1));
+        let end_rem = (self.end as usize) & BITMAP_WORD_MASK;
+        let hi_mask = if end_rem != 0 {
+            word_tail_mask(end_rem)
+        } else {
+            u64::MAX
+        };
+        (lo_mask, hi_mask)
+    }
+
+    /// Split `self.start_word()..self.end_word()` over a validity byte slice into full 8-byte
+    /// chunks (`&[[u8; 8]]`) plus an optional single partial final word index.
+    #[inline(always)]
+    fn validity_chunks(self, bm: &[u8]) -> (&[[u8; 8]], Option<usize>) {
+        let start_word = self.start_word();
+        let end_word = self.end_word();
+        let full_end = end_word.min(bm.len() / 8);
+        let chunks = if start_word < full_end {
+            bm[start_word * 8..full_end * 8].as_chunks::<8>().0
+        } else {
+            &[]
+        };
+        let tail_word = (full_end < end_word).then_some(full_end);
+        (chunks, tail_word)
+    }
+
+    /// Write `selected(w) & valid(w)` into `out` (replaces `out` without pre-zeroing).
+    pub(super) fn write_active_valid(self, validity: PageValidity<'_>, out: &mut Vec<u64>) {
+        if self.start >= self.end {
+            out.clear();
+            return;
+        }
+        let out_words = self.out_words();
+        let (lo_mask, hi_mask) = self.boundary_masks();
+        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
+        out.clear();
+        match validity {
+            PageValidity::AllNull => {
+                out.resize(out_words, 0);
+            }
+            PageValidity::AllValid => match self.selection_mask {
+                None => {
+                    out.resize(out_words, u64::MAX);
+                    out[0] &= lo_mask;
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(mask) if bit_shift == 0 => {
+                    out.extend_from_slice(&mask[..out_words]);
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(_) => {
+                    out.reserve(out_words);
+                    out.extend(self.group_range().map(|w| self.selected_word(w)));
+                }
+            },
+            PageValidity::Bitmap(bm) => {
+                let (chunks, tail_word) = self.validity_chunks(bm);
+                match self.selection_mask {
+                    None => {
+                        out.reserve(out_words);
+                        out.extend(chunks.iter().map(|&c| u64::from_le_bytes(c)));
+                        if let Some(tw) = tail_word {
+                            out.push(validity_word_raw(bm, tw));
+                        }
+                        out[0] &= lo_mask;
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(mask) if bit_shift == 0 => {
+                        let full_len = chunks.len();
+                        out.reserve(out_words);
+                        out.extend(
+                            chunks
+                                .iter()
+                                .zip(&mask[..full_len])
+                                .map(|(&c, &m)| m & u64::from_le_bytes(c)),
+                        );
+                        if let Some(tw) = tail_word {
+                            out.push(mask[full_len] & validity_word_raw(bm, tw));
+                        }
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(_) => {
+                        out.reserve(out_words);
+                        out.extend(self.group_range().map(|w| self.active_word(w, validity)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write `selected(w) & !valid(w)` (`IS NULL`) into `out` (replaces `out` without pre-zeroing).
+    pub(super) fn write_nulls(self, validity: PageValidity<'_>, out: &mut Vec<u64>) {
+        if self.start >= self.end {
+            out.clear();
+            return;
+        }
+        let out_words = self.out_words();
+        let (lo_mask, hi_mask) = self.boundary_masks();
+        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
+        out.clear();
+        match validity {
+            PageValidity::AllValid => {
+                out.resize(out_words, 0);
+            }
+            PageValidity::AllNull => match self.selection_mask {
+                None => {
+                    out.resize(out_words, u64::MAX);
+                    out[0] &= lo_mask;
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(mask) if bit_shift == 0 => {
+                    out.extend_from_slice(&mask[..out_words]);
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(_) => {
+                    out.reserve(out_words);
+                    out.extend(self.group_range().map(|w| self.selected_word(w)));
+                }
+            },
+            PageValidity::Bitmap(bm) => {
+                let (chunks, tail_word) = self.validity_chunks(bm);
+                match self.selection_mask {
+                    None => {
+                        out.reserve(out_words);
+                        out.extend(chunks.iter().map(|&c| !u64::from_le_bytes(c)));
+                        if let Some(tw) = tail_word {
+                            out.push(!validity_word_raw(bm, tw));
+                        }
+                        out[0] &= lo_mask;
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(mask) if bit_shift == 0 => {
+                        let full_len = chunks.len();
+                        out.reserve(out_words);
+                        out.extend(
+                            chunks
+                                .iter()
+                                .zip(&mask[..full_len])
+                                .map(|(&c, &m)| m & !u64::from_le_bytes(c)),
+                        );
+                        if let Some(tw) = tail_word {
+                            out.push(mask[full_len] & !validity_word_raw(bm, tw));
+                        }
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(_) => {
+                        out.reserve(out_words);
+                        out.extend(
+                            self.group_range()
+                                .map(|w| self.selected_word(w) & !validity.word_in_range(w)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fill `out[..out_words]` with `selected(w) & valid(w)`.
+    pub(super) fn fill_active_valid(self, validity: PageValidity<'_>, out: &mut [u64]) {
+        let out_words = self.out_words().min(out.len());
+        if out_words == 0 {
+            return;
+        }
+        let out = &mut out[..out_words];
+        let (lo_mask, hi_mask) = self.boundary_masks();
+        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
+        match validity {
+            PageValidity::AllNull => out.fill(0),
+            PageValidity::AllValid => match self.selection_mask {
+                None => {
+                    out.fill(u64::MAX);
+                    out[0] &= lo_mask;
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(mask) if bit_shift == 0 => {
+                    out.copy_from_slice(&mask[..out_words]);
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(_) => {
+                    for (w, dst) in self.group_range().zip(out.iter_mut()) {
+                        *dst = self.selected_word(w);
+                    }
+                }
+            },
+            PageValidity::Bitmap(bm) => {
+                let (chunks, tail_word) = self.validity_chunks(bm);
+                let full_len = chunks.len().min(out_words);
+                match self.selection_mask {
+                    None => {
+                        for (&c, dst) in chunks[..full_len].iter().zip(&mut out[..full_len]) {
+                            *dst = u64::from_le_bytes(c);
+                        }
+                        if let Some(tw) = tail_word
+                            && full_len < out_words
+                        {
+                            out[full_len] = validity_word_raw(bm, tw);
+                        }
+                        out[0] &= lo_mask;
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(mask) if bit_shift == 0 => {
+                        for ((&c, &m), dst) in chunks[..full_len]
+                            .iter()
+                            .zip(&mask[..full_len])
+                            .zip(&mut out[..full_len])
+                        {
+                            *dst = m & u64::from_le_bytes(c);
+                        }
+                        if let Some(tw) = tail_word
+                            && full_len < out_words
+                        {
+                            out[full_len] = mask[full_len] & validity_word_raw(bm, tw);
+                        }
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(_) => {
+                        for (w, dst) in self.group_range().zip(out.iter_mut()) {
+                            *dst = self.active_word(w, validity);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Replace each word of `out[..out_words]` with `active(w) & !out[i]`.
+    pub(super) fn invert_within_active(self, validity: PageValidity<'_>, out: &mut [u64]) {
+        let out_words = self.out_words().min(out.len());
+        if out_words == 0 {
+            return;
+        }
+        let out = &mut out[..out_words];
+        let (lo_mask, hi_mask) = self.boundary_masks();
+        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
+        match validity {
+            PageValidity::AllNull => out.fill(0),
+            PageValidity::AllValid => match self.selection_mask {
+                None => {
+                    for dst in out.iter_mut() {
+                        *dst = !*dst;
+                    }
+                    out[0] &= lo_mask;
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(mask) if bit_shift == 0 => {
+                    for (dst, &m) in out.iter_mut().zip(&mask[..out_words]) {
+                        *dst = m & !*dst;
+                    }
+                    out[out_words - 1] &= hi_mask;
+                }
+                Some(_) => {
+                    for (w, dst) in self.group_range().zip(out.iter_mut()) {
+                        *dst = self.selected_word(w) & !*dst;
+                    }
+                }
+            },
+            PageValidity::Bitmap(bm) => {
+                let (chunks, tail_word) = self.validity_chunks(bm);
+                let full_len = chunks.len().min(out_words);
+                match self.selection_mask {
+                    None => {
+                        for (&c, dst) in chunks[..full_len].iter().zip(&mut out[..full_len]) {
+                            *dst = u64::from_le_bytes(c) & !*dst;
+                        }
+                        if let Some(tw) = tail_word
+                            && full_len < out_words
+                        {
+                            out[full_len] = validity_word_raw(bm, tw) & !out[full_len];
+                        }
+                        out[0] &= lo_mask;
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(mask) if bit_shift == 0 => {
+                        for ((&c, &m), dst) in chunks[..full_len]
+                            .iter()
+                            .zip(&mask[..full_len])
+                            .zip(&mut out[..full_len])
+                        {
+                            *dst = m & u64::from_le_bytes(c) & !*dst;
+                        }
+                        if let Some(tw) = tail_word
+                            && full_len < out_words
+                        {
+                            out[full_len] =
+                                mask[full_len] & validity_word_raw(bm, tw) & !out[full_len];
+                        }
+                        out[out_words - 1] &= hi_mask;
+                    }
+                    Some(_) => {
+                        for (w, dst) in self.group_range().zip(out.iter_mut()) {
+                            *dst = self.active_word(w, validity) & !*dst;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -227,24 +584,17 @@ impl<'a> PageScan<'a> {
         self.scope.start < self.scope.end && !self.page.all_null()
     }
 
+    #[inline]
     pub(super) fn all_active_valid(self, out: &mut Vec<u64>) -> Result<(), FrseError> {
-        if !self.prepare_output(out) {
-            return Ok(());
-        }
-        let row_count = self.page.row_count() as usize;
-        let validity = self.page.page_validity();
-        for (word_idx, dst) in self.scope.group_range().zip(out.iter_mut()) {
-            *dst = self.scope.active_word(word_idx, validity, row_count);
-        }
+        self.scope
+            .write_active_valid(self.page.page_validity(), out);
         Ok(())
     }
 
+    #[inline]
     pub(super) fn invert_within_active(self, out: &mut [u64]) {
-        let row_count = self.page.row_count() as usize;
-        let validity = self.page.page_validity();
-        for (word_idx, dst) in self.scope.group_range().zip(out.iter_mut()) {
-            *dst = self.scope.active_word(word_idx, validity, row_count) & !*dst;
-        }
+        self.scope
+            .invert_within_active(self.page.page_validity(), out);
     }
 
     #[inline(always)]
@@ -353,15 +703,12 @@ impl<'a> FramedScan<'a> {
 
     #[inline(always)]
     pub(super) fn active_word(self, word_idx: usize) -> u64 {
-        self.scope
-            .active_word(word_idx, self.fp.validity(), self.fp.num_rows() as usize)
+        self.scope.active_word(word_idx, self.fp.validity())
     }
 
     #[inline]
     pub(super) fn fill_all_active(self, out: &mut [u64]) {
-        for (g, out_word) in self.groups(out) {
-            *out_word = self.active_word(g);
-        }
+        self.scope.fill_active_valid(self.fp.validity(), out);
     }
 
     #[inline]
@@ -370,6 +717,9 @@ impl<'a> FramedScan<'a> {
         lens: IndexedPackedU32<'_>,
         mut pred: impl FnMut(u32) -> bool,
     ) -> bool {
+        if let Some(val) = lens.constant_value() {
+            return pred(val) && self.scope.group_range().any(|g| self.active_word(g) != 0);
+        }
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         for g in self.scope.group_range() {
             let mut active = self.active_word(g);
@@ -388,12 +738,61 @@ impl<'a> FramedScan<'a> {
         false
     }
 
+    pub(super) fn filter_by_len_range(
+        self,
+        len_range: LenRange,
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        if len_range.is_any() {
+            self.fill_all_active(out);
+            return Ok(());
+        }
+        let lens = self.fp.row_lens()?;
+        if let Some(val) = lens.constant_value() {
+            if len_range.matches(val) {
+                self.fill_all_active(out);
+            }
+            return Ok(());
+        }
+        dispatch!(Level::new(), simd => {
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                match lens.unpack_group_for_range(
+                    g,
+                    len_range.min,
+                    len_range.max_incl,
+                    false,
+                    &mut rlen_buf,
+                ) {
+                    GroupRangeMatch::None => {}
+                    GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
+                        *out_word = active;
+                    }
+                    GroupRangeMatch::Partial => {
+                        *out_word = len_range.filter_active_simd(simd, active, &rlen_buf);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     pub(super) fn filter_by_row_len(
         self,
         out: &mut [u64],
         mut pred: impl FnMut(u32) -> bool,
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
+        if let Some(val) = lens.constant_value() {
+            if pred(val) {
+                self.fill_all_active(out);
+            }
+            return Ok(());
+        }
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
@@ -419,7 +818,7 @@ impl<'a> FramedScan<'a> {
             self.fill_all_active(out);
             return Ok(());
         }
-        self.filter_by_row_len(out, |rlen| rlen > 0)
+        self.filter_by_len_range(LenRange::at_least_u32(1), out)
     }
 
     pub(super) fn scan_direct_symbol_verdicts(
@@ -438,6 +837,12 @@ impl<'a> FramedScan<'a> {
             unreachable!("scan_direct_symbol_verdicts requires ResidualLayout::Symbol");
         };
         let lens = self.fp.row_lens()?;
+        if !len_range.is_any()
+            && let Some(const_len) = lens.constant_value()
+            && !len_range.matches(const_len)
+        {
+            return Ok(());
+        }
         let sym_view = self.fp.symbol_view(payload)?;
         let max_active = self.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
@@ -460,8 +865,8 @@ impl<'a> FramedScan<'a> {
                         if active == 0 {
                             continue;
                         }
-                        let _ = lens.unpack_group(g, &mut rlen_buf);
-                        let mut cand = len_range.filter_active(active, &rlen_buf);
+                        let mut cand =
+                            unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
                         if cand == 0 {
                             continue;
                         }
@@ -478,19 +883,11 @@ impl<'a> FramedScan<'a> {
                                 None if !use_verdicts => {
                                     check_undecided(table, sym_view.stream, rlen, toks)
                                 }
-                                None => {
-                                    let idx = match probe {
-                                        TokenProbe::First => toks.start,
-                                        TokenProbe::Last => toks.end - 1,
-                                    };
-                                    match vbuf[table.token_at(sym_view.stream, idx)] {
-                                        Verdict::Reject => false,
-                                        Verdict::Accept => true,
-                                        Verdict::Undecided => {
-                                            check_undecided(table, sym_view.stream, rlen, toks)
-                                        }
-                                    }
-                                }
+                                None => eval_token_verdict(
+                                    (table, sym_view.stream, vbuf),
+                                    (probe, rlen, toks),
+                                    &mut check_undecided,
+                                ),
                             };
                             if matched {
                                 bits |= 1u64 << lane;
@@ -502,6 +899,42 @@ impl<'a> FramedScan<'a> {
             );
         });
         Ok(())
+    }
+}
+
+#[inline(always)]
+fn eval_token_verdict(
+    (table, stream, vbuf): (&SymbolTable, &[u8], &[Verdict]),
+    (probe, rlen, toks): (TokenProbe, u32, Range<usize>),
+    check_undecided: &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
+) -> bool {
+    let idx = match probe {
+        TokenProbe::First => toks.start,
+        TokenProbe::Last => toks.end - 1,
+    };
+    match vbuf[table.token_at(stream, idx)] {
+        Verdict::Reject => false,
+        Verdict::Accept => true,
+        Verdict::Undecided => check_undecided(table, stream, rlen, toks),
+    }
+}
+
+#[inline(always)]
+fn unpack_group_and_filter_len(
+    lens: IndexedPackedU32<'_>,
+    len_range: LenRange,
+    g: usize,
+    active: u64,
+    rlen_buf: &mut [u32; PACKED_GROUP_SIZE],
+) -> u64 {
+    if len_range.is_any() {
+        let _ = lens.unpack_group(g, rlen_buf);
+        return active;
+    }
+    match lens.unpack_group_for_range(g, len_range.min, len_range.max_incl, true, rlen_buf) {
+        GroupRangeMatch::None => 0,
+        GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => active,
+        GroupRangeMatch::Partial => len_range.filter_active(active, rlen_buf),
     }
 }
 

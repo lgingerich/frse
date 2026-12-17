@@ -237,14 +237,7 @@ impl<'a> PageFilter<'a> {
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn is_null(&self, output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
         self.run_filter(output_bitmap, |scan, out| {
-            let row_count = scan.page.row_count() as usize;
-            out.clear();
-            out.resize(scan.scope.out_words(), 0);
-            let validity = scan.page.page_validity();
-            for (word_idx, dst) in scan.scope.group_range().zip(out.iter_mut()) {
-                let sel = scan.scope.selected_word(word_idx);
-                *dst = sel & !validity.word(word_idx, row_count);
-            }
+            scan.scope.write_nulls(scan.page.page_validity(), out);
             Ok(())
         })
     }
@@ -254,25 +247,217 @@ impl<'a> PageFilter<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
     pub fn is_not_null(&self, output_bitmap: &mut Vec<u64>) -> Result<(), FrseError> {
-        self.run_filter(output_bitmap, |scan, out| scan.all_active_valid(out))
+        self.run_filter(output_bitmap, |scan, out| {
+            scan.scope
+                .write_active_valid(scan.page.page_validity(), out);
+            Ok(())
+        })
     }
 }
 
 fn shift_window_bitmap_in_place(bitmap: &mut Vec<u64>, bit_shift: usize, range_len: usize) {
     let out_words = range_len.div_ceil(BITMAP_WORD_BITS);
     let src_len = bitmap.len();
-    for i in 0..out_words {
-        let lo = bitmap[i] >> bit_shift;
-        let hi = if i + 1 < src_len {
-            bitmap[i + 1] << (BITMAP_WORD_BITS - bit_shift)
-        } else {
-            0
-        };
-        bitmap[i] = lo | hi;
+    assert!(
+        out_words <= src_len,
+        "window bitmap must hold at least out_words ({out_words} > {src_len})"
+    );
+    let inv_shift = BITMAP_WORD_BITS - bit_shift;
+    let pair_words = out_words.min(src_len - 1);
+    if pair_words > 0 {
+        let s = &mut bitmap[..=pair_words];
+        for i in 0..pair_words {
+            s[i] = (s[i] >> bit_shift) | (s[i + 1] << inv_shift);
+        }
+    }
+    if pair_words < out_words {
+        bitmap[pair_words] >>= bit_shift;
     }
     bitmap.truncate(out_words);
     let tail_bits = range_len & BITMAP_WORD_MASK;
     if tail_bits != 0 {
         bitmap[out_words - 1] &= word_tail_mask(tail_bits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{EncodeInput, FrseCodec};
+
+    fn bit_is_set(bitmap: &[u64], idx: usize) -> bool {
+        ((bitmap[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    fn expected_bitmap(
+        rows: &[Option<Vec<u8>>],
+        range: std::ops::Range<usize>,
+        mask: Option<&[u64]>,
+        pred: impl Fn(Option<&[u8]>) -> bool,
+    ) -> Vec<u64> {
+        let len = range.len();
+        let mut out = vec![0u64; len.div_ceil(64)];
+        for (rel, row_idx) in range.enumerate() {
+            let selected = mask.is_none_or(|m| bit_is_set(m, rel));
+            if selected && pred(rows[row_idx].as_deref()) {
+                out[rel >> 6] |= 1u64 << (rel & 63);
+            }
+        }
+        out
+    }
+
+    fn verify_scope_filters(
+        page: crate::FrsePage<'_>,
+        rows: &[Option<Vec<u8>>],
+        r: std::ops::Range<usize>,
+        mask: Option<&[u64]>,
+        out: &mut Vec<u64>,
+    ) {
+        let r_u32 = u32::try_from(r.start).expect("fits")..u32::try_from(r.end).expect("fits");
+        let build = || {
+            let mut f = page.filter().with_row_range(r_u32.clone());
+            if let Some(m) = mask {
+                f = f.with_selection_mask(m);
+            }
+            f
+        };
+
+        out.fill(u64::MAX);
+        build().is_null(out).expect("is_null");
+        assert_eq!(
+            out,
+            &expected_bitmap(rows, r.clone(), mask, |v| v.is_none())
+        );
+
+        out.fill(u64::MAX);
+        build().is_not_null(out).expect("is_not_null");
+        assert_eq!(
+            out,
+            &expected_bitmap(rows, r.clone(), mask, |v| v.is_some())
+        );
+
+        let needle = b"k00001";
+        out.fill(u64::MAX);
+        build().ne(needle, out).expect("ne");
+        assert_eq!(
+            out,
+            &expected_bitmap(rows, r.clone(), mask, |v| v.is_some_and(|s| s != needle))
+        );
+
+        out.fill(u64::MAX);
+        build().like(b"______", out).expect("like exact 6");
+        assert_eq!(
+            out,
+            &expected_bitmap(rows, r.clone(), mask, |v| v.is_some_and(|s| s.len() == 6))
+        );
+
+        out.fill(u64::MAX);
+        build().like(b"________%", out).expect("like >= 8");
+        assert_eq!(
+            out,
+            &expected_bitmap(rows, r, mask, |v| v.is_some_and(|s| s.len() >= 8))
+        );
+    }
+
+    struct TestRows {
+        rows: Vec<Option<Vec<u8>>>,
+        raw_slices: Vec<Vec<u8>>,
+        validity: Vec<u8>,
+    }
+
+    fn build_test_rows(n: usize, null_mode: u8, const_len: bool) -> TestRows {
+        let mut rows = Vec::with_capacity(n);
+        let mut raw_slices = Vec::with_capacity(n);
+        let mut validity = vec![0u8; n.div_ceil(8)];
+        for i in 0..n {
+            let is_valid = match null_mode {
+                0 => true,
+                1 => (i % 3 != 0) && (i % 7 != 2),
+                _ => false,
+            };
+            if is_valid {
+                validity[i >> 3] |= 1u8 << (i & 7);
+                let s = if const_len {
+                    format!("k{:05}", i % 1000).into_bytes()
+                } else if i % 11 == 0 {
+                    Vec::new()
+                } else {
+                    format!("row-{i}-{}", "x".repeat(i % 13)).into_bytes()
+                };
+                raw_slices.push(s.clone());
+                rows.push(Some(s));
+            } else {
+                raw_slices.push(Vec::new());
+                rows.push(None);
+            }
+        }
+        TestRows {
+            rows,
+            raw_slices,
+            validity,
+        }
+    }
+
+    #[test]
+    fn scope_is_null_is_not_null_ne_and_len_filters_cover_all_boundaries() {
+        let codec = FrseCodec::default();
+        let row_counts = [0usize, 1, 2, 7, 8, 9, 63, 64, 65, 127, 128, 129, 200];
+        let mut out = vec![u64::MAX; 16];
+
+        for &n in &row_counts {
+            for null_mode in 0..3u8 {
+                for const_len in [false, true] {
+                    let TestRows {
+                        rows,
+                        raw_slices,
+                        validity,
+                    } = build_test_rows(n, null_mode, const_len);
+                    let slice_refs: Vec<&[u8]> = raw_slices.iter().map(Vec::as_slice).collect();
+                    let input = if null_mode == 0 {
+                        EncodeInput::slices(&slice_refs)
+                    } else {
+                        EncodeInput::slices(&slice_refs).with_validity(&validity)
+                    };
+                    let buf = codec.encode_with(input).expect("encode");
+                    let page = buf.as_page();
+
+                    let mut ranges = Vec::with_capacity(11);
+                    ranges.push(0..n);
+                    for (s, e) in [
+                        (0, 0),
+                        (0, 1),
+                        (1, 2),
+                        (5, 19),
+                        (63, 64),
+                        (63, 65),
+                        (13, 77),
+                        (13, 78),
+                        (64, 128),
+                        (7, 193),
+                    ] {
+                        if s <= e && e <= n {
+                            ranges.push(s..e);
+                        }
+                    }
+
+                    for r in ranges {
+                        let words = r.len().div_ceil(64);
+                        let mask_dense = vec![0xAAAA_5555_AAAA_5555u64; words];
+                        let mut mask_sparse = vec![0u64; words];
+                        for idx in [0usize, 3, 63] {
+                            if idx < r.len() {
+                                mask_sparse[idx >> 6] |= 1u64 << (idx & 63);
+                            }
+                        }
+                        for mask in [
+                            None,
+                            Some(mask_dense.as_slice()),
+                            Some(mask_sparse.as_slice()),
+                        ] {
+                            verify_scope_filters(page, &rows, r.clone(), mask, &mut out);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

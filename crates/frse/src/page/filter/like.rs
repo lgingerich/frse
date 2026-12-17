@@ -129,11 +129,15 @@ impl PageScan<'_> {
             unreachable!("WholeDict handled above");
         };
         let scan = self.framed(fp);
-        if exact {
-            scan.filter_by_row_len(out, |rlen| rlen == min_u32)
+        let len_range = if exact {
+            LenRange::exact(min_u32)
         } else {
-            scan.filter_by_row_len(out, |rlen| rlen >= min_u32)
-        }
+            LenRange {
+                min: min_u32,
+                max_incl: u32::MAX,
+            }
+        };
+        scan.filter_by_len_range(len_range, out)
     }
 
     /// Probe two 64-row groups (start and middle) with `Contains(lit)` before paying for a full-page
@@ -354,7 +358,7 @@ impl FramedScan<'_> {
                     else {
                         return Ok(());
                     };
-                    return self.filter_by_row_len(out, |rlen| rlen >= min_rlen && rlen > 0);
+                    return self.filter_by_len_range(LenRange::at_least_u32(min_rlen.max(1)), out);
                 }
                 let scanner = finder.scanner(simd);
                 if !has_prefix_needle_overlap(cp_tail, &lit, IGNORE_ASCII_CASE)

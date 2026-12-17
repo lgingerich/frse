@@ -53,6 +53,30 @@ pub(crate) fn is_valid_bit(validity: Option<&[u8]>, row_id: usize) -> bool {
     }
 }
 
+/// Load the `word_index`-th 64-bit little-endian word from a validity byte slice, zero-padding
+/// trailing bytes on a partial final word (`word_index * 8 < validity_bytes.len()`).
+///
+/// Bits past `row_count` are NOT masked off; callers that intersect with a `start..end` range
+/// mask (`end <= row_count`) do not need a separate `row_count` tail mask.
+#[inline(always)]
+pub(crate) fn validity_word_raw(validity_bytes: &[u8], word_index: usize) -> u64 {
+    let byte_offset = word_index * 8;
+    if let Some(chunk) = validity_bytes
+        .get(byte_offset..)
+        .and_then(|s| s.first_chunk::<8>())
+    {
+        u64::from_le_bytes(*chunk)
+    } else {
+        let mut tail_bytes = [0u8; 8];
+        // Every block stores `ceil(row_count / 8)` validity bytes (`normalize_validity_at`,
+        // `ValidatedLayout::parse`), so `byte_offset < validity_bytes.len()` for any in-range word.
+        let available = validity_bytes.len().saturating_sub(byte_offset).min(8);
+        tail_bytes[..available]
+            .copy_from_slice(&validity_bytes[byte_offset..byte_offset + available]);
+        u64::from_le_bytes(tail_bytes)
+    }
+}
+
 /// Return the `word_index`-th 64-bit validity word (`1` = valid, `0` = NULL or past `row_count`).
 #[inline(always)]
 pub(crate) fn validity_word(validity: Option<&[u8]>, word_index: usize, row_count: usize) -> u64 {
@@ -68,31 +92,7 @@ pub(crate) fn validity_word(validity: Option<&[u8]>, word_index: usize, row_coun
     };
     match validity {
         None => mask,
-        Some(validity_bytes) => {
-            let byte_offset = word_index * 8;
-            let raw = if byte_offset + 8 <= validity_bytes.len() {
-                u64::from_le_bytes([
-                    validity_bytes[byte_offset],
-                    validity_bytes[byte_offset + 1],
-                    validity_bytes[byte_offset + 2],
-                    validity_bytes[byte_offset + 3],
-                    validity_bytes[byte_offset + 4],
-                    validity_bytes[byte_offset + 5],
-                    validity_bytes[byte_offset + 6],
-                    validity_bytes[byte_offset + 7],
-                ])
-            } else {
-                let mut tail_bytes = [0u8; 8];
-                // `base < row_count` and every block stores exactly `ceil(row_count / 8)` validity
-                // bytes (`normalize_validity_at`, `ValidatedLayout::parse`), so
-                // `byte_offset < validity_bytes.len()`.
-                let available = (validity_bytes.len() - byte_offset).min(8);
-                tail_bytes[..available]
-                    .copy_from_slice(&validity_bytes[byte_offset..byte_offset + available]);
-                u64::from_le_bytes(tail_bytes)
-            };
-            raw & mask
-        }
+        Some(validity_bytes) => validity_word_raw(validity_bytes, word_index) & mask,
     }
 }
 
@@ -187,12 +187,6 @@ impl<'a> ActiveRows<'a> {
         })
     }
 
-    /// Total row count of the block (active or not).
-    #[inline(always)]
-    pub(crate) const fn row_count(self) -> usize {
-        self.row_count as usize
-    }
-
     /// 64-row group index range overlapping `start..end`.
     #[inline(always)]
     pub(crate) const fn group_range(self) -> std::ops::Range<usize> {
@@ -205,8 +199,11 @@ impl<'a> ActiveRows<'a> {
     /// `word_index` in [`Self::group_range`].
     #[inline(always)]
     pub(crate) fn word(self, word_index: usize) -> u64 {
-        let valid_word = validity_word(self.validity, word_index, self.row_count());
-        valid_word & selected_range_word(self.selection_mask, self.start, self.end, word_index)
+        let sel = selected_range_word(self.selection_mask, self.start, self.end, word_index);
+        match self.validity {
+            None => sel,
+            Some(bitmap) => sel & validity_word_raw(bitmap, word_index),
+        }
     }
 
     /// True iff a selection mask, row range, or validity bitmap may exclude rows inside the

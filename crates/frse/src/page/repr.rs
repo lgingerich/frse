@@ -17,7 +17,7 @@ use crate::codecs::radix::{
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
-use crate::util::bitmap::{is_valid_bit, validity_word};
+use crate::util::bitmap::{is_valid_bit, validity_word, validity_word_raw};
 use crate::util::bytes::{ByteMask, lcp_len};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
@@ -971,6 +971,19 @@ impl<'a> PageValidity<'a> {
             Self::AllValid => validity_word(None, word_index, row_count),
             Self::AllNull => 0,
             Self::Bitmap(bitmap) => validity_word(Some(bitmap), word_index, row_count),
+        }
+    }
+
+    /// 64-bit validity word for an in-range group `word_index` (`word_index * 64 < end <= row_count`).
+    ///
+    /// Bits past `row_count` are NOT masked off; callers always intersect with a `start..end`
+    /// range mask (`selected_word`), which clears all bits `>= end`.
+    #[inline(always)]
+    pub(super) fn word_in_range(self, word_index: usize) -> u64 {
+        match self {
+            Self::AllValid => u64::MAX,
+            Self::AllNull => 0,
+            Self::Bitmap(bitmap) => validity_word_raw(bitmap, word_index),
         }
     }
 }

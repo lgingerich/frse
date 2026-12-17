@@ -108,6 +108,22 @@ pub(crate) fn write_indexed_packed_u32_lens(offsets: &[u32], out: &mut Vec<u8>) 
     write_indexed_packed(&PackedLens::new(offsets), out);
 }
 
+/// Result of testing a 64-element FoR group's `[min_val, max_val]` bounds against an inclusive
+/// `[min, max_incl]` range before unpacking its deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupRangeMatch {
+    /// No element in this group can fall in `[min, max_incl]` (deltas were not unpacked).
+    None,
+    /// Every element in this group equals `value` and falls in `[min, max_incl]` (constant group;
+    /// `out` was not written unless `unpack_if_all` was requested).
+    AllConst(u32),
+    /// Every element in this group falls in `[min, max_incl]` (deltas unpacked into `out` iff
+    /// `unpack_if_all` was `true`).
+    All,
+    /// Group bounds overlap `[min, max_incl]`; `out[..group_len]` has been unpacked.
+    Partial,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum IndexedMode<'a> {
     Empty,
@@ -297,6 +313,60 @@ impl<'a> IndexedPackedU32<'a> {
         }
     }
 
+    /// Check group `group_index`'s FoR `[value_min, value_max]` bounds against `[min, max_incl]`
+    /// and unpack into `out[..group_len]` only when needed.
+    ///
+    /// When `unpack_if_all` is `false` (e.g. length-only filters), groups whose entire FoR range
+    /// falls inside `[min, max_incl]` skip delta unpacking completely.
+    #[inline]
+    pub(crate) fn unpack_group_for_range(
+        &self,
+        group_index: usize,
+        min: u32,
+        max_incl: u32,
+        unpack_if_all: bool,
+        out: &mut [u32; PACKED_GROUP_SIZE],
+    ) -> GroupRangeMatch {
+        let group_start = group_index * PACKED_GROUP_SIZE;
+        assert!(
+            group_start < self.count as usize,
+            "group_index must be < group_count"
+        );
+        let group_len = (self.count as usize - group_start).min(PACKED_GROUP_SIZE);
+        match self.mode {
+            IndexedMode::Empty => GroupRangeMatch::None,
+            IndexedMode::Constant(val) => {
+                if val >= min && val <= max_incl {
+                    if unpack_if_all {
+                        out[..group_len].fill(val);
+                    }
+                    GroupRangeMatch::AllConst(val)
+                } else {
+                    GroupRangeMatch::None
+                }
+            }
+            IndexedMode::SingleGroup(raw) => unpack_single_group_for_range_trusted(
+                raw,
+                group_len,
+                min,
+                max_incl,
+                unpack_if_all,
+                out,
+            ),
+            IndexedMode::Indexed { dir, payload } => {
+                let wire_offset = read_dir_entry(dir, group_index).0 as usize;
+                unpack_single_group_for_range_trusted(
+                    &payload[wire_offset..],
+                    group_len,
+                    min,
+                    max_incl,
+                    unpack_if_all,
+                    out,
+                )
+            }
+        }
+    }
+
     /// Return the element at `index` (`index < self.len()`) in `O(1)` time.
     #[inline]
     #[must_use]
@@ -452,6 +522,52 @@ fn unpack_single_group_trusted(raw: &[u8], group_len: usize, out: &mut [u32; PAC
         .expect("trusted or validated IndexedPackedU32 group header");
     unpack_group_checked(group, group_len, out)
         .expect("trusted or validated IndexedPackedU32 group payload");
+}
+
+#[inline]
+fn unpack_single_group_for_range_trusted(
+    raw: &[u8],
+    group_len: usize,
+    min: u32,
+    max_incl: u32,
+    unpack_if_all: bool,
+    out: &mut [u32; PACKED_GROUP_SIZE],
+) -> GroupRangeMatch {
+    let mut reader = WireReader::new(raw);
+    let group = parse_group(&mut reader, group_len, 1)
+        .expect("trusted or validated IndexedPackedU32 group header");
+    let min_val = group.value_min;
+    if group.bit_width == 0 {
+        return if min_val >= min && min_val <= max_incl {
+            if unpack_if_all {
+                out[..group_len].fill(min_val);
+            }
+            GroupRangeMatch::AllConst(min_val)
+        } else {
+            GroupRangeMatch::None
+        };
+    }
+    let max_delta = if group.bit_width == 32 {
+        u32::MAX
+    } else {
+        (1u32 << group.bit_width) - 1
+    };
+    // Every unpacked u32 value is bounded above by `u32::MAX`, so saturating at `u32::MAX` is an
+    // exact sound upper bound on all elements in this FoR group.
+    let max_val = min_val.saturating_add(max_delta);
+    if min_val > max_incl || max_val < min {
+        return GroupRangeMatch::None;
+    }
+    if min_val >= min && max_val <= max_incl {
+        if unpack_if_all {
+            unpack_group_checked(group, group_len, out)
+                .expect("trusted or validated IndexedPackedU32 group payload");
+        }
+        return GroupRangeMatch::All;
+    }
+    unpack_group_checked(group, group_len, out)
+        .expect("trusted or validated IndexedPackedU32 group payload");
+    GroupRangeMatch::Partial
 }
 
 fn validate_indexed_groups(
@@ -722,5 +838,81 @@ mod tests {
         let (_, sum) =
             IndexedPackedU32::validate(&distinct_consts, 65, u32::MAX).expect("valid indexed");
         assert_eq!(sum, 64 * 7 + 8);
+    }
+
+    #[test]
+    fn unpack_group_for_range_matches_reference_across_modes_and_bounds() {
+        // Build an Indexed array with:
+        // - group 0: constant 10 (bit_width == 0)
+        // - group 1: narrow FoR [100..=115] (bit_width == 4)
+        // - group 2: wide FoR including 0 and u32::MAX / 2 (bit_width == 31)
+        // - group 3: partial tail of 5 elements [20..=24]
+        let mut values = Vec::with_capacity(197);
+        values.extend(std::iter::repeat_n(10u32, 64));
+        values.extend((0u32..64).map(|i| 100 + (i % 16)));
+        values.extend((0u32..64).map(|i| if i == 17 { 1 << 30 } else { i }));
+        values.extend(20u32..25);
+
+        let mut wire = Vec::new();
+        write_indexed_packed(values.as_slice(), &mut wire);
+        let count = u32::try_from(values.len()).expect("fits u32");
+        let view = IndexedPackedU32::open_trusted(&wire, count).expect("open");
+
+        let ranges = [
+            (0u32, 0u32),
+            (10, 10),
+            (9, 9),
+            (11, 99),
+            (100, 115),
+            (105, 110),
+            (20, 24),
+            (25, u32::MAX),
+            (0, u32::MAX),
+            (1 << 30, u32::MAX),
+        ];
+
+        for (min, max_incl) in ranges {
+            for unpack_if_all in [false, true] {
+                for (g, chunk) in values.chunks(PACKED_GROUP_SIZE).enumerate() {
+                    let mut buf = [0xDEAD_BEEFu32; PACKED_GROUP_SIZE];
+                    let res =
+                        view.unpack_group_for_range(g, min, max_incl, unpack_if_all, &mut buf);
+                    let any_match = chunk.iter().any(|&v| v >= min && v <= max_incl);
+                    let all_match = chunk.iter().all(|&v| v >= min && v <= max_incl);
+                    match res {
+                        GroupRangeMatch::None => assert!(!any_match, "g={g} [{min},{max_incl}]"),
+                        GroupRangeMatch::AllConst(v) => {
+                            assert!(all_match && chunk.iter().all(|&x| x == v));
+                            if unpack_if_all {
+                                assert_eq!(&buf[..chunk.len()], chunk);
+                            }
+                        }
+                        GroupRangeMatch::All => {
+                            assert!(all_match, "g={g} [{min},{max_incl}]");
+                            if unpack_if_all {
+                                assert_eq!(&buf[..chunk.len()], chunk);
+                            }
+                        }
+                        GroupRangeMatch::Partial => {
+                            assert_eq!(&buf[..chunk.len()], chunk);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also check Constant mode directly.
+        let mut const_wire = Vec::new();
+        write_indexed_packed([42u32; 100].as_slice(), &mut const_wire);
+        let cview = IndexedPackedU32::open_trusted(&const_wire, 100).expect("open const");
+        let mut buf = [0u32; PACKED_GROUP_SIZE];
+        assert_eq!(
+            cview.unpack_group_for_range(0, 42, 42, false, &mut buf),
+            GroupRangeMatch::AllConst(42)
+        );
+        assert_eq!(
+            cview.unpack_group_for_range(0, 43, 100, false, &mut buf),
+            GroupRangeMatch::None
+        );
     }
 }

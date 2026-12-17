@@ -341,7 +341,7 @@ impl FramedScan<'_> {
             let allows_empty = self.fp.layout.header.const_prefix_allows_empty();
             let Some(bounds) = strip_prefix_from_bounds(cp, lower, upper) else {
                 if empty_matches && allows_empty {
-                    return self.filter_by_row_len(out, |rlen| rlen == 0);
+                    return self.filter_by_len_range(LenRange::exact(0), out);
                 }
                 return Ok(());
             };
