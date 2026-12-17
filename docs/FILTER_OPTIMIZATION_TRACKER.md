@@ -27,7 +27,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 3 | **`IN`-List Membership & `NeedleSet` (`in_values` small/large)** | `page/filter/eq_in.rs`, `page/filter/needle_set.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `in_small/*`, `in_large/*` | `done` | `185.2 µs / 172.0 µs / 170.9 µs / 21.9 µs` | `24.9 µs / 31.0 µs / 35.1 µs / 8.27 µs` | **`-86.6%` / `-82.0%` / `-79.5%` / `-62.3%`** |
 | 4 | **Range Comparisons (`lt`, `le`, `gt`, `ge`, `between`)** | `page/filter/range.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `range_lt/*`, `range_between/*` | `done` | `118.6 µs / 160.9 µs / 66.9 µs / 25.6 µs` | `9.79 µs / 26.4 µs / 10.7 µs / 17.4 µs` | **`-91.7%` / `-83.6%` / `-84.0%` / `-32.0%`** |
 | 5 | **Prefix & Suffix (`starts_with`, `ends_with`)** | `page/filter/prefix_suffix.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/symbol/query.rs` | `starts_with/*`, `ends_with/*` | `done` | `115.1 µs / 47.8 µs / 110.1 µs / 22.7 µs` | `9.54 µs / 8.99 µs / 14.29 µs / 12.66 µs` | **`-91.7%` / `-81.2%` / `-87.0%` / `-44.1%`** |
-| 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs` | `contains_short/*`, `contains_long/*` | `pending` | — | — | — |
+| 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs`, `page/filter/radix.rs`, `codecs/radix/query.rs`, `util/bytes.rs` | `contains_short/*`, `contains_long/*` | `done` | `373.6 µs / 137.6 µs / 115.1 µs / 228.8 µs / 36.5 µs` | `9.86 µs / 17.4 µs / 11.7 µs / 82.5 µs / 20.1 µs` | **`-97.4%` / `-87.3%` / `-89.8%` / `-63.9%` / `-44.8%`** |
 | 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `pending` | — | — | — |
 | 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs` | `*/delta16_symbol` | `pending` | — | — | — |
 | 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs` | `*/radix_*` | `pending` | — | — | — |
@@ -227,12 +227,45 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 6. Substring `contains` (short `<=16B` & long `>16B`)
-- **Files:** `crates/frse/src/page/filter/contains.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/page/filter/contains.rs`, `crates/frse/src/page/filter/radix.rs`, `crates/frse/src/codecs/radix/query.rs`, `crates/frse/src/codecs/radix/decode.rs`, `crates/frse/src/codecs/radix/mod.rs`, `crates/frse/src/util/bytes.rs`
+- **Status:** Done
+- **Baseline (`item6-short-ab.a`, `item6-long-ab.a`, `item6-scope-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to sandboxed `ps`):**
+  - `contains_short/radix_multi_prefix`: `7.62 GB/s (137.64 us)` | `contains_long`: `2.81 GB/s (373.60 us)`
+  - `contains_short/radix_nibble16`: `9.70 GB/s (108.13 us)` | `contains_long`: `9.39 GB/s (111.71 us)`
+  - `contains_short/radix_skeleton`: `7.96 GB/s (131.73 us)` | `contains_long`: `9.11 GB/s (115.09 us)`
+  - `contains_short/radix_radix64`: `4.58 GB/s (228.79 us)` | `contains_long`: `4.59 GB/s (228.64 us)`
+  - `contains_short/raw`: `28.72 GB/s (36.51 us)` | `contains_long`: `29.06 GB/s (36.09 us)`
+  - `contains_short/direct_symbol`: `10.63 GB/s (98.62 us)` | `contains_long`: `5.75 GB/s (182.46 us)`
+  - `contains_short/row_lz`: `9.77 GB/s (107.45 us)` | `contains_long`: `15.74 GB/s (66.67 us)`
+  - `contains_short/delta16_symbol`: `5.21 GB/s (201.36 us)` | `contains_long`: `3.45 GB/s (304.27 us)`
+  - `contains_short/whole_dict`: `114.99 GB/s (9.12 us)` | `contains_long`: `123.10 GB/s (8.52 us)`
+  - `scope/selection_mask_1pct_contains`: `104.23 GB/s (10.06 us)` | `50pct`: `12.25 GB/s (85.58 us)`
+- **Profile / Hotspots:**
+  - `contains_short/raw` (`96.6%` `SimdSubstringScanner::find_multi`): 9 per-chunk bounds checks + per-iteration SIMD register spills (`ldp q4, q3`, `stp q7, q16`, `str q2`) + 4-instruction `to_bitmask()` inside the 64-byte hot loop.
+  - `contains_long/radix_multi_prefix`: `can_use_direct_radix_contains` bailed out on any prefix-overlapping needle (e.g. `"ord_0123..."`), decoding all rows (`39.1%` `filter_radix` + `27.2%` `find_multi` + `13.0%` `memmove`/`memcpy` + `9.3%` `fill_res_lens` + `6.9%` `compute_group_spans`).
+  - `contains_short/radix_nibble16` (`60.0%` `filter_contains_direct_radix` + `27.8%` `compute_group_spans`) & `radix_skeleton` (`75.6%` + `19.9%`): unpacked `ROW_LENS` and spans on clean fixed-stride pages, ran per-16B-row SIMD on `Nibble16`, and loaded 16 bytes individually in `SkeletonContainsPlan::matches_packed`.
+  - `contains_short/radix_radix64`: `56.2%` `decode_radix64_group_into_buf` (full 64-byte LUT decode to `group_buf`) + `19.3%` `find_multi` + `17.9%` `compute_group_spans`.
+  - `contains_long/direct_symbol` & `contains_long/row_lz`: `16.0%` / `65.0%` in `NfaScanCfg::matches_verified` (`1729` instr, `315` branches) using `decode_random_access_tokens::<true>`, per-row `row_buf.resize(rlen, 0)` (`_bzero`), per-row `cp` copies, and per-row SIMD dispatch; `contains_short/direct_symbol` unpacked `ROW_LENS` and `TOK_LENS` on every group even on non-hitting groups.
+- **Assembly Findings:**
+  - `SimdSubstringScanner<Neon, false>::find_multi` dropped from `439 instr, 66 branches, 23 calls, 54 loads, 18 stores` to `318 instr, 43 branches, 13 calls, 42 loads, 15 stores` after slicing `as_chunks::<64>()` pairs, switching loop checks to `mask_any`, and isolating hit verification into `#[cold] #[inline(never)] verify_block64`.
+- **Changes & Verified Delta (`item6-short-ab`, `item6-long-ab`, `item6-scope-ab`, 6 rounds paired A/B):**
+  - Eliminated 64B/16B hot-loop bounds checks and SIMD spills in `SimdSubstringScanner::{find_multi, find_single}` (`util/bytes.rs`) via paired `as_chunks::<64>()` / `as_chunks::<16>()`, `mask_any`, and `#[cold] #[inline(never)]` hit verification.
+  - Added whole-buffer 64B-unrolled `NibbleNeedleSimd::find_candidate_byte` (2-byte consecutive pair prefilter for `needle.len() >= 5` with `2/65536` FP rate; 1-byte pair for `3..=4`) + fixed-stride fallback for clean constant-length `Nibble16` pages (`codecs/radix/query.rs`, `page/filter/radix.rs`).
+  - Added `first_chunk::<16>()` load in `SkeletonContainsPlan::matches_packed` and clean fixed-stride `scan_fixed_stride_skeleton_u128` (specialized 1..=4 register-resident `(mask, expected)` pairs) + flat `Nibble16` prefilter for `> 4` delimiter-free alignments.
+  - Added register-only 6-bit digit SIMD scan (`scan_radix64_digits_flat_const_len` via `Radix64Unpack::indices` + adjacent 2-digit `concat_swizzle_dyn_precise` `1/4096` prefilter, decoding only hitting rows) for clean `res_len % 4 == 0` `Radix64` pages, plus fixed-stride `const_len` tiled scan otherwise.
+  - Added prefix-aware `filter_contains_radix_multi_prefix` classifying prefixes into `Accept` / `Overlap` / `BodyOnly`, pruning `BodyOnly` rows when the radix alphabet cannot cover `needle`, and prefiltering `Accept`/`Overlap` rows via SIMD `MiniBlockIdsView` + compressed-domain `RadixFirstProbe` / `starts_with` (handling both clean and exception rows).
+  - Rewrote `Direct + Symbol` NFA verification (`page/filter/contains.rs`) to use `decode_random_access_tokens::<false>` with `PHRASE_LEN_MAX` headroom, monotonic `row_buf` with one-time `cp` copy, and hoisted `SimdSubstringScanner`; skipped `ROW_LENS` completely on exact (`<= 16B`) NFA scans and pre-scanned interior groups via O(1) `tok_counts.group_cum` to skip `TOK_LENS` & `ROW_LENS` unpacking on non-hitting groups.
+  - **Paired A/B deltas vs `item6-before` (`contains_short` / `contains_long`):**
+    - `radix_multi_prefix`: `137.64 → 17.43 us` (**`-87.3%`**, 7.9×, `60.14 GB/s`) / `373.60 → 9.86 us` (**`-97.4%`**, 37.9×, `106.37 GB/s`)
+    - `radix_skeleton`: `131.73 → 30.13 us` (**`-77.1%`**, 4.4×, `34.80 GB/s`) / `115.09 → 11.69 us` (**`-89.8%`**, 9.8×, `89.71 GB/s`)
+    - `radix_nibble16`: `108.13 → 19.09 us` (**`-82.3%`**, 5.7×, `54.92 GB/s`) / `111.71 → 19.31 us` (**`-82.7%`**, 5.8×, `54.31 GB/s`)
+    - `radix_radix64`: `228.79 → 82.50 us` (**`-63.9%`**, 2.8×, `12.71 GB/s`) / `228.64 → 84.85 us` (**`-62.9%`**, 2.7×, `12.36 GB/s`)
+    - `raw`: `36.51 → 20.14 us` (**`-44.8%`**, 1.8×, `52.07 GB/s`) / `36.09 → 19.54 us` (**`-45.9%`**, 1.8×, `53.67 GB/s`)
+    - `direct_symbol`: `98.62 → 96.13 us` (**`-2.5%`**, `10.91 GB/s`) / `182.46 → 144.27 us` (**`-20.9%`**, `7.27 GB/s`)
+    - `row_lz`: `107.45 → 107.60 us` (`+0.1% ~`) / `66.67 → 62.33 us` (**`-6.5%`**, `16.84 GB/s`)
+    - `delta16_symbol`: `201.36 → 195.17 us` (`-3.1% ~`) / `304.27 → 287.47 us` (**`-5.5%`**)
+    - `whole_dict`: `9.12 → 9.15 us` (`+0.3% ~`) / `8.52 → 8.50 us` (`-0.3% ~`)
+    - `scope/selection_mask_1pct_contains`: `10.06 → 6.97 us` (**`-30.8%`**, `150.51 GB/s`) | `50pct`: `85.58 → 81.48 us` (**`-4.8%`**)
 
 ---
 

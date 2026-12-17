@@ -3315,3 +3315,316 @@ fn prefix_suffix_fast_paths_edge_cases_match_reference() {
         &[b"", b"_01", b"_END", &[0xFF], b"zzz"],
     );
 }
+
+#[test]
+fn contains_fast_paths_edge_cases_match_reference() {
+    fn ref_contains(hay: &[u8], needle: &[u8], ci: bool) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        hay.windows(needle.len()).any(|w| {
+            if ci {
+                w.eq_ignore_ascii_case(needle)
+            } else {
+                w == needle
+            }
+        })
+    }
+
+    fn verify_contains_suite(
+        label: &str,
+        page: FrsePage<'_>,
+        rows: &[Option<Vec<u8>>],
+        needles: &[&[u8]],
+    ) {
+        let n = u32::try_from(rows.len()).unwrap();
+        let dense_mask: Vec<u64> = (0..rows.len().div_ceil(64))
+            .map(|w| {
+                if w % 2 == 0 {
+                    0x5555_5555_5555_5555
+                } else {
+                    u64::MAX
+                }
+            })
+            .collect();
+        let sparse_mask: Vec<u64> = (0..rows.len().div_ceil(64))
+            .map(|w| {
+                if w % 2 == 0 {
+                    1u64 << 3 | 1u64 << 61
+                } else {
+                    1u64 << 17
+                }
+            })
+            .collect();
+        let ranges = [0..n, 1..n.saturating_sub(1), 17..n.min(143)];
+        let mut bm = Vec::new();
+        for &needle in needles {
+            for ci in [false, true] {
+                // Full-page exact & masked
+                for mask in [
+                    None,
+                    Some(dense_mask.as_slice()),
+                    Some(sparse_mask.as_slice()),
+                ] {
+                    let mut f = page.filter();
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    if let Some(m) = mask {
+                        f = f.with_selection_mask(m);
+                    }
+                    f.contains(needle, &mut bm).unwrap();
+                    assert_bitmap_masked(
+                        rows,
+                        mask,
+                        &bm,
+                        |r| ref_contains(r, needle, ci),
+                        &format!("{label} ci={ci} needle={needle:?}"),
+                    );
+                }
+                // Unaligned row ranges
+                for range in &ranges {
+                    if range.start >= range.end {
+                        continue;
+                    }
+                    let mut f = page.filter().with_row_range(range.clone());
+                    if ci {
+                        f = f.ignore_ascii_case();
+                    }
+                    f.contains(needle, &mut bm).unwrap();
+                    let sub_rows = &rows[range.start as usize..range.end as usize];
+                    assert_bitmap_masked(
+                        sub_rows,
+                        None,
+                        &bm,
+                        |r| ref_contains(r, needle, ci),
+                        &format!("{label} range={range:?} ci={ci} needle={needle:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let codec = FrseCodec::default();
+
+    // 1) Clean fixed-stride Nibble16 (flat 64B SIMD pair2/pair1 + <3B fixed-stride + boundary matches).
+    let nib_rows: Vec<Option<Vec<u8>>> = (0..200usize)
+        .map(|i| {
+            let a = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let b = a.rotate_left(19).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let mut s = format!("{a:016x}{b:016x}");
+            if i == 0 || i == 63 || i == 64 || i == 199 {
+                s.replace_range(0..8, "deadbeef");
+            } else if i == 17 || i == 131 {
+                s.replace_range(1..9, "deadbeef"); // odd nibble alignment
+            } else if i == 95 {
+                s.replace_range(24..32, "cafe0123"); // end of row
+            }
+            Some(s.into_bytes())
+        })
+        .collect();
+    let nib_refs: Vec<&[u8]> = nib_rows.iter().flatten().map(Vec::as_slice).collect();
+    let nib_blk = codec.encode(&nib_refs).unwrap();
+    assert_eq!(nib_blk.as_page().residual_mode(), ResidualMode::Nibble16);
+    verify_contains_suite(
+        "nibble16_clean",
+        nib_blk.as_page(),
+        &nib_rows,
+        &[
+            b"",
+            b"d",
+            b"de",
+            b"dea",
+            b"dead",
+            b"deadb",
+            b"deadbeef",
+            b"DEADBEEF",
+            b"cafe0123",
+            b"0123456789abcdef0123",
+            b"zzzz",
+            "café".as_bytes(),
+        ],
+    );
+
+    // 2) Clean SkeletonNibble16 (UUIDs: ExactU128 1/2/3/4/5+ alignments, AllClean, NoneClean).
+    let skel_rows: Vec<Option<Vec<u8>>> = (0..200usize)
+        .map(|i| {
+            let a = (i as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+            let b = a.rotate_left(23).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let s = if i == 5 || i == 198 {
+                "12345678-4a1b-5678-9abc-def012345678".to_string()
+            } else {
+                format!(
+                    "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                    (a >> 32) as u32,
+                    ((a >> 16) & 0xFFFF) as u16,
+                    (a & 0xFFFF) as u16,
+                    ((b >> 48) & 0xFFFF) as u16,
+                    b & 0xFFFF_FFFF_FFFF
+                )
+            };
+            Some(s.into_bytes())
+        })
+        .collect();
+    let skel_refs: Vec<&[u8]> = skel_rows.iter().flatten().map(Vec::as_slice).collect();
+    let skel_blk = codec.encode(&skel_refs).unwrap();
+    assert_eq!(
+        skel_blk.as_page().residual_mode(),
+        ResidualMode::SkeletonNibble16
+    );
+    verify_contains_suite(
+        "skeleton_clean",
+        skel_blk.as_page(),
+        &skel_rows,
+        &[
+            b"",
+            b"-",
+            b"-4a1b-",
+            b"-4A1B-",
+            b"-4a1b-5678-9abc-def0",
+            b"4a1b",
+            b"12345678",
+            b"def012345678",
+            b"not-hex",
+        ],
+    );
+
+    // 3) Clean Radix64 (res_len = 24 % 4 == 0: register-only 6-bit digit scan + tail rows).
+    const B64: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    let r64_rows: Vec<Option<Vec<u8>>> = (0..205usize)
+        .map(|i| {
+            let mut row = Vec::with_capacity(24);
+            let mut state = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for _ in 0..4 {
+                state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (state >> 29);
+                let mut w = state;
+                for _ in 0..6 {
+                    row.push(B64[(w & 63) as usize]);
+                    w >>= 6;
+                }
+            }
+            if i == 0 || i == 63 || i == 204 {
+                row[0..6].copy_from_slice(b"AbCdEf");
+            } else if i == 203 {
+                row[18..24].copy_from_slice(b"AbCdEf");
+            } else if i == 100 {
+                row[2..22].copy_from_slice(b"0123456789ABCDEFghij");
+            }
+            Some(row)
+        })
+        .collect();
+    let r64_refs: Vec<&[u8]> = r64_rows.iter().flatten().map(Vec::as_slice).collect();
+    let r64_blk = codec.encode(&r64_refs).unwrap();
+    assert_eq!(r64_blk.as_page().residual_mode(), ResidualMode::Radix64);
+    verify_contains_suite(
+        "radix64_clean",
+        r64_blk.as_page(),
+        &r64_rows,
+        &[
+            b"",
+            b"A",
+            b"Ab",
+            b"AbCdEf",
+            b"abcdef",
+            b"0123456789ABCDEFghij",
+            b"!!!",
+        ],
+    );
+
+    // 4) RadixMultiPrefix (Accept, single/multi Overlap, BodyOnly, body-covered & uncovered, exceptions).
+    let rmp_prefixes = [
+        "usr_", "ord_", "txn_", "ses_", "inv_", "shp_", "pay_", "evt_",
+    ];
+    let mut rmp_rows: Vec<Option<Vec<u8>>> = (0..220usize)
+        .map(|i| {
+            let p = rmp_prefixes[i % rmp_prefixes.len()];
+            let a = (i as u64 + 7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let b = a.rotate_left(13).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let mut s = format!("{p}{a:016x}{b:016x}");
+            if i == 1 || i == 129 {
+                s = "ord_0123456789abcdef0000111122223333".to_string();
+            } else if i == 9 || i == 73 {
+                s = "ord_deadbeef000011112222333344445555".to_string();
+            }
+            Some(s.into_bytes())
+        })
+        .collect();
+    let rmp_refs: Vec<&[u8]> = rmp_rows.iter().flatten().map(Vec::as_slice).collect();
+    let rmp_clean_blk = codec.encode(&rmp_refs).unwrap();
+    assert_eq!(
+        rmp_clean_blk.as_page().residual_mode(),
+        ResidualMode::Nibble16
+    );
+    verify_contains_suite(
+        "rmp_clean",
+        rmp_clean_blk.as_page(),
+        &rmp_rows,
+        &[
+            b"",
+            b"ord_",                 // Accept prefix
+            b"ORD_",                 // CI Accept prefix
+            b"ord_0123456789abcdef", // Single uniform Overlap, body-uncovered
+            b"ORD_0123456789ABCDEF", // CI Overlap
+            b"_dead",                // Multi-prefix uniform Overlap
+            b"d_dead",               // Single-prefix Overlap
+            b"deadbeef",             // BodyOnly (flat Nibble16)
+            b"d", // Body-covered + Overlap (ord_ ends in nothing? no, 'd' is in ord_!)
+            b"not_here",
+        ],
+    );
+    // Add exception rows + NULLs to exercise RMP general/exception paths.
+    rmp_rows[3] = None;
+    rmp_rows[10] = Some(b"ord_EXCEPTION_ROW_WITH_MARKER".to_vec());
+    rmp_rows[70] = Some(b"custom_outlier_ord_0123456789abcdef".to_vec());
+    let rmp_dirty_blk = encode_nullable_rows(&codec, &rmp_rows);
+    verify_contains_suite(
+        "rmp_dirty",
+        rmp_dirty_blk.as_page(),
+        &rmp_rows,
+        &[
+            b"ord_",
+            b"ord_0123456789abcdef",
+            b"_dead",
+            b"deadbeef",
+            b"MARKER",
+        ],
+    );
+
+    // 5) Direct + Symbol with long (>16B) & short (<=16B) needles, const_prefix straddling, NULLs.
+    let sym_rows: Vec<Option<Vec<u8>>> = (0..200usize)
+        .map(|i| {
+            if i == 0 || i == 65 {
+                None
+            } else {
+                let path = if i % 19 == 0 {
+                    "/api/v2/checkout"
+                } else {
+                    "/api/v2/orders"
+                };
+                let status = if i % 11 == 0 { 500 } else { 200 };
+                Some(
+                    format!(
+                        "{{\"ts\":\"2026-04-12T10:00:00Z\",\"path\":\"{path}/{i}\",\"status\":{status}}}"
+                    )
+                    .into_bytes(),
+                )
+            }
+        })
+        .collect();
+    let sym_blk = encode_nullable_rows(&codec, &sym_rows);
+    assert_eq!(sym_blk.as_page().residual_mode(), ResidualMode::Symbol);
+    verify_contains_suite(
+        "direct_symbol_nfa",
+        sym_blk.as_page(),
+        &sym_rows,
+        &[
+            b"",
+            b"\"status\":500",
+            b"\"STATUS\":500",
+            b"\"path\":\"/api/v2/checkout/",
+            b"\"PATH\":\"/API/V2/CHECKOUT/",
+            b"2026-04-12T10:00:00Z\",\"path\":\"/api/v2/checkout",
+            b"absent_needle_xyz",
+        ],
+    );
+}

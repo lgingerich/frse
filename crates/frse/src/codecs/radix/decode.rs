@@ -513,7 +513,7 @@ fn decode_radix64_simd_tail(packed: &[u8], alphabet: &Alphabet64, target: &mut [
 /// Unpacks a 16-byte load window's first twelve packed `Radix64` bytes (sixteen 6-bit digits)
 /// into sixteen digit indices.
 #[derive(Clone, Copy)]
-struct Radix64Unpack<S: Simd> {
+pub(crate) struct Radix64Unpack<S: Simd> {
     shuffle: u8x16<S>,
     mask_digit0: u32x4<S>,
     mask_digit1: u32x4<S>,
@@ -523,7 +523,7 @@ struct Radix64Unpack<S: Simd> {
 
 impl<S: Simd> Radix64Unpack<S> {
     #[inline(always)]
-    fn new(simd: S) -> Self {
+    pub(crate) fn new(simd: S) -> Self {
         Self {
             shuffle: u8x16::from_slice(
                 simd,
@@ -537,7 +537,7 @@ impl<S: Simd> Radix64Unpack<S> {
     }
 
     #[inline(always)]
-    fn indices(self, window: &[u8]) -> u8x16<S> {
+    pub(crate) fn indices(self, window: &[u8]) -> u8x16<S> {
         let word = u8x16::from_slice(self.shuffle.simd, window)
             .swizzle_dyn_precise(self.shuffle)
             .bitcast::<u32x4<S>>();

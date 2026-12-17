@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::ops::Bound;
 
-use fearless_simd::{Simd, prelude::*, u8x16};
+use fearless_simd::{Simd, mask8x16, prelude::*, u8x16};
 
 use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, RADIX64_DIGIT_MASK, SkeletonTemplate};
 use crate::codecs::Verdict;
@@ -53,6 +53,12 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
 }
 
 #[inline(always)]
+fn mask_any<S: Simd>(mask: mask8x16<S>) -> bool {
+    let raw: [i8; 16] = mask.into();
+    u128::from_ne_bytes(raw.map(i8::cast_unsigned)) != 0
+}
+
+#[inline(always)]
 fn pack_nibble_pair(alphabet: &Alphabet16, first: u8, second: u8) -> u8 {
     alphabet.inverse[usize::from(first)] | (alphabet.inverse[usize::from(second)] << 4)
 }
@@ -97,6 +103,153 @@ impl<S: Simd> NibbleNeedleSimd<S> {
             has_pair2,
             verifier: build_verifier(needle, alphabet),
         }
+    }
+
+    #[inline(always)]
+    fn pair1_mask(&self, simd: S, chunk: &[u8]) -> mask8x16<S> {
+        let v = u8x16::from_slice(simd, chunk);
+        v.simd_eq(self.pattern_even0) | v.simd_eq(self.pattern_odd0)
+    }
+
+    #[inline(always)]
+    fn pair2_mask(&self, simd: S, c0: &[u8], c1: &[u8]) -> mask8x16<S> {
+        let v0 = u8x16::from_slice(simd, c0);
+        let v1 = u8x16::from_slice(simd, c1);
+        (v0.simd_eq(self.pattern_even0) & v1.simd_eq(self.pattern_even1))
+            | (v0.simd_eq(self.pattern_odd0) & v1.simd_eq(self.pattern_odd1))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_pair1_in_64(&self, simd: S, base: usize, chunk: &[u8; 64]) -> usize {
+        for off in [0usize, 16, 32, 48] {
+            let m = self.pair1_mask(simd, &chunk[off..off + 16]).to_bitmask() & 0xFFFF;
+            if m != 0 {
+                return base + off + m.trailing_zeros() as usize;
+            }
+        }
+        unreachable!("first_pair1_in_64 called only when a lane matched")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_pair2_in_64(&self, simd: S, base: usize, c0: &[u8; 64], c1: &[u8; 64]) -> usize {
+        for off in [0usize, 16, 32, 48] {
+            let m = self
+                .pair2_mask(simd, &c0[off..off + 16], &c1[off..off + 16])
+                .to_bitmask()
+                & 0xFFFF;
+            if m != 0 {
+                return base + off + m.trailing_zeros() as usize;
+            }
+        }
+        unreachable!("first_pair2_in_64 called only when a lane matched")
+    }
+
+    #[inline]
+    fn find_pair2_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
+        let limit = payload.len().saturating_sub(1);
+        if limit == 0 {
+            return None;
+        }
+        let (chunks0, rem0) = payload[..limit].as_chunks::<64>();
+        let (chunks1, rem1) = payload[1..1 + limit].as_chunks::<64>();
+        for (ci, (c0, c1)) in chunks0.iter().zip(chunks1.iter()).enumerate() {
+            let m0 = self.pair2_mask(simd, &c0[0..16], &c1[0..16]);
+            let m1 = self.pair2_mask(simd, &c0[16..32], &c1[16..32]);
+            let m2 = self.pair2_mask(simd, &c0[32..48], &c1[32..48]);
+            let m3 = self.pair2_mask(simd, &c0[48..64], &c1[48..64]);
+            if mask_any(m0 | m1 | m2 | m3) {
+                return Some(self.first_pair2_in_64(simd, ci * 64, c0, c1));
+            }
+        }
+        let mut pos = chunks0.len() * 64;
+        let (rem0_16, _) = rem0.as_chunks::<16>();
+        let (rem1_16, _) = rem1.as_chunks::<16>();
+        for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
+            let m = self.pair2_mask(simd, c0, c1);
+            if mask_any(m) {
+                let bits = m.to_bitmask() & 0xFFFF;
+                return Some(pos + bits.trailing_zeros() as usize);
+            }
+            pos += 16;
+        }
+        let pe0 = <[u8; 16]>::from(self.pattern_even0)[0];
+        let pe1 = <[u8; 16]>::from(self.pattern_even1)[0];
+        let po0 = <[u8; 16]>::from(self.pattern_odd0)[0];
+        let po1 = <[u8; 16]>::from(self.pattern_odd1)[0];
+        while pos < limit {
+            let (b0, b1) = (payload[pos], payload[pos + 1]);
+            if (b0 == pe0 && b1 == pe1) || (b0 == po0 && b1 == po1) {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    /// Whole-buffer 64B-unrolled SIMD prefilter over a contiguous `Nibble16` packed payload.
+    ///
+    /// Returns the earliest byte offset in `payload` where a needle of length `>= 3` could start
+    /// (for `needle.len() >= 5`, requires two consecutive matching packed bytes for a `2/65536`
+    /// false-positive rate).
+    #[inline]
+    #[must_use]
+    pub(crate) fn find_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
+        debug_assert!(
+            self.has_odd,
+            "find_candidate_byte requires needle.len() >= 3"
+        );
+        if self.has_pair2 {
+            return self.find_pair2_candidate_byte(simd, payload);
+        }
+        let (chunks, rem) = payload.as_chunks::<64>();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let m0 = self.pair1_mask(simd, &chunk[0..16]);
+            let m1 = self.pair1_mask(simd, &chunk[16..32]);
+            let m2 = self.pair1_mask(simd, &chunk[32..48]);
+            let m3 = self.pair1_mask(simd, &chunk[48..64]);
+            if mask_any(m0 | m1 | m2 | m3) {
+                return Some(self.first_pair1_in_64(simd, ci * 64, chunk));
+            }
+        }
+        let mut pos = chunks.len() * 64;
+        let (rem16, tail) = rem.as_chunks::<16>();
+        for chunk in rem16 {
+            let m = self.pair1_mask(simd, chunk);
+            if mask_any(m) {
+                let bits = m.to_bitmask() & 0xFFFF;
+                return Some(pos + bits.trailing_zeros() as usize);
+            }
+            pos += 16;
+        }
+        let pe0 = <[u8; 16]>::from(self.pattern_even0)[0];
+        let po0 = <[u8; 16]>::from(self.pattern_odd0)[0];
+        for (i, &b) in tail.iter().enumerate() {
+            if b == pe0 || b == po0 {
+                return Some(pos + i);
+            }
+        }
+        None
+    }
+
+    /// Exact `O(n + m)` verification of a single packed `Nibble16` row after a prefilter hit.
+    #[inline]
+    #[must_use]
+    pub(crate) fn verify_row(
+        &self,
+        compressed: &[u8],
+        decoded_len: usize,
+        needle: &[u8],
+        alphabet: &Alphabet16,
+    ) -> bool {
+        nibble16_compressed_contains_covered(
+            compressed,
+            decoded_len,
+            needle,
+            alphabet,
+            &self.verifier,
+        )
     }
 }
 
@@ -955,17 +1108,22 @@ impl SkeletonContainsPlan {
 
     #[inline(always)]
     #[must_use]
+    pub(crate) fn exact_u128_pairs(&self) -> Option<&[(u128, u128)]> {
+        match self {
+            Self::ExactU128(pairs) => Some(pairs),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
     pub(crate) fn matches_packed(&self, packed: &[u8]) -> bool {
         match self {
             Self::NoneClean => false,
             Self::AllClean => true,
             Self::ExactU128(pairs) => {
-                let word = if packed.len() == 16 {
-                    u128::from_le_bytes([
-                        packed[0], packed[1], packed[2], packed[3], packed[4], packed[5],
-                        packed[6], packed[7], packed[8], packed[9], packed[10], packed[11],
-                        packed[12], packed[13], packed[14], packed[15],
-                    ])
+                let word = if let Some(chunk) = packed.first_chunk::<16>() {
+                    u128::from_le_bytes(*chunk)
                 } else {
                     let mut buf = [0u8; 16];
                     let n = packed.len().min(16);

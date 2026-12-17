@@ -791,20 +791,25 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     }
 
     #[inline(always)]
-    fn chunk_first_eq(&self, haystack: &[u8], pos: usize) -> mask8x16<S> {
+    fn mask_any(mask: mask8x16<S>) -> bool {
+        let raw: [i8; 16] = mask.into();
+        u128::from_ne_bytes(raw.map(i8::cast_unsigned)) != 0
+    }
+
+    #[inline(always)]
+    fn eq_first_16(&self, chunk: &[u8]) -> mask8x16<S> {
         self.eq_vec(
-            u8x16::from_slice(self.simd, &haystack[pos..pos + 16]),
+            u8x16::from_slice(self.simd, chunk),
             self.v_first,
             self.v_first_mask,
         )
     }
 
     #[inline(always)]
-    fn chunk_pair_eq(&self, haystack: &[u8], pos: usize) -> mask8x16<S> {
-        let first_eq = self.chunk_first_eq(haystack, pos);
-        let second_pos = pos + u64_to_usize(self.second_offset);
+    fn eq_pair_16(&self, first_chunk: &[u8], second_chunk: &[u8]) -> mask8x16<S> {
+        let first_eq = self.eq_first_16(first_chunk);
         let second_eq = self.eq_vec(
-            u8x16::from_slice(self.simd, &haystack[second_pos..second_pos + 16]),
+            u8x16::from_slice(self.simd, second_chunk),
             self.v_second,
             self.v_second_mask,
         );
@@ -820,7 +825,8 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         }
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn verify_mask(
         &self,
         haystack: &[u8],
@@ -844,36 +850,68 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         VerifyStep::Continue
     }
 
-    fn find_single(&self, haystack: &[u8]) -> Option<usize> {
-        let len = haystack.len();
-        let mut pos = 0usize;
-        while pos + 64 <= len {
-            let eq0 = self.chunk_first_eq(haystack, pos);
-            let eq1 = self.chunk_first_eq(haystack, pos + 16);
-            let eq2 = self.chunk_first_eq(haystack, pos + 32);
-            let eq3 = self.chunk_first_eq(haystack, pos + 48);
-            if (eq0 | eq1 | eq2 | eq3).to_bitmask() != 0 {
-                for (offset, eq) in [(0, eq0), (16, eq1), (32, eq2), (48, eq3)] {
-                    let mask = eq.to_bitmask() & 0xFFFF;
-                    if mask != 0 {
-                        return Some(pos + offset + mask.trailing_zeros() as usize);
-                    }
+    #[cold]
+    #[inline(never)]
+    fn verify_block64(
+        &self,
+        haystack: &[u8],
+        base: usize,
+        c0: &[u8; 64],
+        c1: &[u8; 64],
+        verify_budget: &mut usize,
+    ) -> VerifyStep {
+        for offset in [0usize, 16, 32, 48] {
+            let mask = self
+                .eq_pair_16(&c0[offset..offset + 16], &c1[offset..offset + 16])
+                .to_bitmask()
+                & 0xFFFF;
+            if mask != 0 {
+                match self.verify_mask(haystack, base + offset, mask, verify_budget) {
+                    VerifyStep::Continue => {}
+                    step => return step,
                 }
             }
-            pos += 64;
         }
-        while pos + 16 <= len {
-            let mask = self.chunk_first_eq(haystack, pos).to_bitmask() & 0xFFFF;
+        VerifyStep::Continue
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_single_in_block64(&self, base: usize, chunk: &[u8; 64]) -> usize {
+        for offset in [0usize, 16, 32, 48] {
+            let mask = self.eq_first_16(&chunk[offset..offset + 16]).to_bitmask() & 0xFFFF;
             if mask != 0 {
+                return base + offset + mask.trailing_zeros() as usize;
+            }
+        }
+        unreachable!("find_single_in_block64 called only when at least one lane matched")
+    }
+
+    fn find_single(&self, haystack: &[u8]) -> Option<usize> {
+        let (chunks64, rem64) = haystack.as_chunks::<64>();
+        for (ci, chunk) in chunks64.iter().enumerate() {
+            let eq0 = self.eq_first_16(&chunk[0..16]);
+            let eq1 = self.eq_first_16(&chunk[16..32]);
+            let eq2 = self.eq_first_16(&chunk[32..48]);
+            let eq3 = self.eq_first_16(&chunk[48..64]);
+            if Self::mask_any(eq0 | eq1 | eq2 | eq3) {
+                return Some(self.find_single_in_block64(ci * 64, chunk));
+            }
+        }
+        let mut pos = chunks64.len() * 64;
+        let (chunks16, tail) = rem64.as_chunks::<16>();
+        for chunk in chunks16 {
+            let eq = self.eq_first_16(chunk);
+            if Self::mask_any(eq) {
+                let mask = eq.to_bitmask() & 0xFFFF;
                 return Some(pos + mask.trailing_zeros() as usize);
             }
             pos += 16;
         }
-        while pos < len {
-            if Self::normalize(haystack[pos]) == self.first {
-                return Some(pos);
+        for (i, &b) in tail.iter().enumerate() {
+            if Self::normalize(b) == self.first {
+                return Some(pos + i);
             }
-            pos += 1;
         }
         None
     }
@@ -885,31 +923,31 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         // Bound cumulative false-positive verification comparisons to `O(haystack.len())`; once
         // exhausted, fall back to linear-time Two-Way on the remaining suffix.
         let mut verify_budget = haystack.len().saturating_mul(2).max(512);
-        let mut pos = 0usize;
-        while pos + 64 <= num_positions {
-            let eq0 = self.chunk_pair_eq(haystack, pos);
-            let eq1 = self.chunk_pair_eq(haystack, pos + 16);
-            let eq2 = self.chunk_pair_eq(haystack, pos + 32);
-            let eq3 = self.chunk_pair_eq(haystack, pos + 48);
-            if (eq0 | eq1 | eq2 | eq3).to_bitmask() != 0 {
-                for (offset, eq) in [(0, eq0), (16, eq1), (32, eq2), (48, eq3)] {
-                    let mask = eq.to_bitmask() & 0xFFFF;
-                    if mask != 0 {
-                        match self.verify_mask(haystack, pos + offset, mask, &mut verify_budget) {
-                            VerifyStep::Found(hit) => return Some(hit),
-                            VerifyStep::Continue => {}
-                            VerifyStep::BudgetExhausted(resume) => {
-                                return self.find_two_way(&haystack[resume..]).map(|r| resume + r);
-                            }
-                        }
+        let (chunks0, rem0) = haystack[..num_positions].as_chunks::<64>();
+        let (chunks1, rem1) =
+            haystack[second_offset..second_offset + num_positions].as_chunks::<64>();
+        for (ci, (c0, c1)) in chunks0.iter().zip(chunks1.iter()).enumerate() {
+            let eq0 = self.eq_pair_16(&c0[0..16], &c1[0..16]);
+            let eq1 = self.eq_pair_16(&c0[16..32], &c1[16..32]);
+            let eq2 = self.eq_pair_16(&c0[32..48], &c1[32..48]);
+            let eq3 = self.eq_pair_16(&c0[48..64], &c1[48..64]);
+            if Self::mask_any(eq0 | eq1 | eq2 | eq3) {
+                match self.verify_block64(haystack, ci * 64, c0, c1, &mut verify_budget) {
+                    VerifyStep::Found(hit) => return Some(hit),
+                    VerifyStep::Continue => {}
+                    VerifyStep::BudgetExhausted(resume) => {
+                        return self.find_two_way(&haystack[resume..]).map(|r| resume + r);
                     }
                 }
             }
-            pos += 64;
         }
-        while pos + 16 <= num_positions {
-            let mask = self.chunk_pair_eq(haystack, pos).to_bitmask() & 0xFFFF;
-            if mask != 0 {
+        let mut pos = chunks0.len() * 64;
+        let (rem0_16, _) = rem0.as_chunks::<16>();
+        let (rem1_16, _) = rem1.as_chunks::<16>();
+        for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
+            let eq = self.eq_pair_16(c0, c1);
+            if Self::mask_any(eq) {
+                let mask = eq.to_bitmask() & 0xFFFF;
                 match self.verify_mask(haystack, pos, mask, &mut verify_budget) {
                     VerifyStep::Found(hit) => return Some(hit),
                     VerifyStep::Continue => {}
