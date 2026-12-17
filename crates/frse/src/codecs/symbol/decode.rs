@@ -337,6 +337,14 @@ impl SymbolTable {
         }
     }
 
+    /// Read a single `U12` token code at `token_index` from `payload` without branching on width.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn token_at_u12(&self, payload: &[u8], token_index: usize) -> usize {
+        debug_assert_eq!(self.width, SymbolWidth::U12);
+        read_u12_token(payload, token_index)
+    }
+
     /// Unified single-stream decoder across `U8` and `U12` tiers, parameterized over exact tail
     /// handling (`EXACT`) and scalar vs. SIMD 16-byte phrase emission (`E`).
     #[inline(always)]

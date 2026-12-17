@@ -1692,22 +1692,32 @@ impl<'a> MiniBlockIdsView<'a> {
                 self.filter_groups_with(active_rows, out_bitmap, false, pred, |_, _, _| u64::MAX);
                 return;
             }
+            if bw == 1 {
+                let want_one = lo == 1;
+                self.filter_groups_with(active_rows, out_bitmap, false, pred, |off, _, _| {
+                    let w = load_u64_le_tail_safe(self.packed_data, off);
+                    if want_one { w } else { !w }
+                });
+                return;
+            }
             let lo_u8 = narrow::<u8, u32>(lo);
             let span_u8 = narrow::<u8, u32>(hi - lo);
             dispatch!(Level::new(), simd => {
                 let lo_v = u8x16::splat(simd, lo_u8);
                 let span_v = u8x16::splat(simd, span_u8);
-                self.filter_groups_with(
-                    active_rows,
-                    out_bitmap,
-                    false,
-                    pred,
-                    |off, count, _| {
-                        eval_packed_u8_64(simd, self.packed_data, bw, off, count, |v| {
-                            (v - lo_v).simd_lt(span_v).to_bitmask() & 0xFFFF
-                        })
-                    },
-                );
+                dispatch_u8_width!(bw, W => {
+                    self.filter_groups_with(
+                        active_rows,
+                        out_bitmap,
+                        false,
+                        pred,
+                        |off, count, _| {
+                            eval_packed_u8_64_const::<_, W>(simd, self.packed_data, off, count, |v| {
+                                (v - lo_v).simd_lt(span_v).to_bitmask() & 0xFFFF
+                            })
+                        },
+                    );
+                });
             });
             return;
         }
@@ -1990,64 +2000,6 @@ fn eval_packed_u8_64_const<S: Simd, const W: usize>(
     }
     let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
     unpack_packed_u8_const::<W>(packed_data, group_start, count, &mut u8_buf);
-    eval16(u8x16::from_slice(simd, &u8_buf[0..16]))
-        | (eval16(u8x16::from_slice(simd, &u8_buf[16..32])) << 16)
-        | (eval16(u8x16::from_slice(simd, &u8_buf[32..48])) << 32)
-        | (eval16(u8x16::from_slice(simd, &u8_buf[48..64])) << 48)
-}
-
-#[inline(always)]
-fn unpack_packed_u8_slice(
-    packed_data: &[u8],
-    bit_width: u8,
-    group_start: usize,
-    count: usize,
-    out: &mut [u8; MINI_BLOCK_ROWS],
-) {
-    match bit_width {
-        1 => unpack_packed_u8_const::<1>(packed_data, group_start, count, out),
-        2 => unpack_packed_u8_const::<2>(packed_data, group_start, count, out),
-        3 => unpack_packed_u8_const::<3>(packed_data, group_start, count, out),
-        4 => unpack_packed_u8_const::<4>(packed_data, group_start, count, out),
-        5 => unpack_packed_u8_const::<5>(packed_data, group_start, count, out),
-        6 => unpack_packed_u8_const::<6>(packed_data, group_start, count, out),
-        7 => unpack_packed_u8_const::<7>(packed_data, group_start, count, out),
-        8 => unpack_packed_u8_const::<8>(packed_data, group_start, count, out),
-        _ => unreachable!("unpack_packed_u8_slice requires bit_width in 1..=8"),
-    }
-}
-
-#[inline(always)]
-fn eval_packed_u8_64<S: Simd>(
-    simd: S,
-    packed_data: &[u8],
-    bit_width: u8,
-    group_start: usize,
-    count: usize,
-    mut eval16: impl FnMut(u8x16<S>) -> u64,
-) -> u64 {
-    if bit_width == 4 && count == MINI_BLOCK_ROWS {
-        let mask = u8x16::splat(simd, 0x0F);
-        let p0 = u8x16::from_slice(simd, &packed_data[group_start..group_start + 16]);
-        let p1 = u8x16::from_slice(simd, &packed_data[group_start + 16..group_start + 32]);
-        let lo0 = p0 & mask;
-        let hi0 = p0 >> 4;
-        let lo1 = p1 & mask;
-        let hi1 = p1 >> 4;
-        return eval16(lo0.zip_low(hi0))
-            | (eval16(lo0.zip_high(hi0)) << 16)
-            | (eval16(lo1.zip_low(hi1)) << 32)
-            | (eval16(lo1.zip_high(hi1)) << 48);
-    }
-    if bit_width == 8 && count == MINI_BLOCK_ROWS {
-        let s = &packed_data[group_start..group_start + 64];
-        return eval16(u8x16::from_slice(simd, &s[0..16]))
-            | (eval16(u8x16::from_slice(simd, &s[16..32])) << 16)
-            | (eval16(u8x16::from_slice(simd, &s[32..48])) << 32)
-            | (eval16(u8x16::from_slice(simd, &s[48..64])) << 48);
-    }
-    let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
-    unpack_packed_u8_slice(packed_data, bit_width, group_start, count, &mut u8_buf);
     eval16(u8x16::from_slice(simd, &u8_buf[0..16]))
         | (eval16(u8x16::from_slice(simd, &u8_buf[16..32])) << 16)
         | (eval16(u8x16::from_slice(simd, &u8_buf[32..48])) << 32)

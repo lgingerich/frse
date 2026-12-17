@@ -539,6 +539,49 @@ impl FramedScan<'_> {
         })
     }
 
+    fn scan_raw_const_len<P: FnMut(&[u8]) -> bool>(
+        self,
+        data: &[u8],
+        step: usize,
+        out: &mut [u64],
+        matcher: &mut RowMatcher<P>,
+    ) {
+        if step == 0 {
+            if (matcher.pred)(b"") {
+                self.fill_all_active(out);
+            }
+            return;
+        }
+        for (g, out_word) in self.groups(out) {
+            let mut active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let base = g * PACKED_GROUP_SIZE * step;
+            let mut bits = 0u64;
+            if active == u64::MAX {
+                for (lane, row) in data[base..base + PACKED_GROUP_SIZE * step]
+                    .chunks_exact(step)
+                    .enumerate()
+                {
+                    if (matcher.pred)(row) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            } else {
+                while active != 0 {
+                    let lane = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let s = base + lane * step;
+                    if (matcher.pred)(&data[s..s + step]) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            }
+            *out_word = bits;
+        }
+    }
+
     fn filter_raw<P: FnMut(&[u8]) -> bool>(
         self,
         lens: IndexedPackedU32<'_>,
@@ -553,36 +596,8 @@ impl FramedScan<'_> {
             && cp.is_empty()
             && let Some(const_len) = lens.constant_value()
         {
-            if !matcher.lens.matches(const_len) {
-                return Ok(());
-            }
-            let step = const_len as usize;
-            let data = raw_view.data;
-            for (g, out_word) in self.groups(out) {
-                let mut active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let base = g * PACKED_GROUP_SIZE * step;
-                let mut bits = 0u64;
-                if active == u64::MAX {
-                    for lane in 0..PACKED_GROUP_SIZE {
-                        let s = base + lane * step;
-                        if (matcher.pred)(&data[s..s + step]) {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                } else {
-                    while active != 0 {
-                        let lane = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        let s = base + lane * step;
-                        if (matcher.pred)(&data[s..s + step]) {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                }
-                *out_word = bits;
+            if matcher.lens.matches(const_len) {
+                self.scan_raw_const_len(raw_view.data, const_len as usize, out, matcher);
             }
             return Ok(());
         }

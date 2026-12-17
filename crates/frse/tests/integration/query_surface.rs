@@ -2622,3 +2622,337 @@ fn in_values_shared_prefix_suffix_bloom_and_row_lz_parity() {
         }
     }
 }
+
+type RangeBoundPair<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
+
+fn verify_range_bounds_suite(
+    label: &str,
+    page: frse::FrsePage<'_>,
+    rows: &[Option<Vec<u8>>],
+    bounds: &[RangeBoundPair<'_>],
+) {
+    let mut out = Vec::new();
+    let check_match = |r: &[u8], lo: Bound<&[u8]>, hi: Bound<&[u8]>| -> bool {
+        let lo_ok = match lo {
+            Bound::Unbounded => true,
+            Bound::Included(b) => r >= b,
+            Bound::Excluded(b) => r > b,
+        };
+        let hi_ok = match hi {
+            Bound::Unbounded => true,
+            Bound::Included(b) => r <= b,
+            Bound::Excluded(b) => r < b,
+        };
+        lo_ok && hi_ok
+    };
+    for &(lo, hi) in bounds {
+        page.filter().between(lo, hi, &mut out).unwrap();
+        assert_bitmap_masked(
+            rows,
+            None,
+            &out,
+            |r| check_match(r, lo, hi),
+            &format!("{label}/full/{lo:?}..{hi:?}"),
+        );
+        if rows.len() > 140 {
+            let range = 19..137u32;
+            let words = (range.end - range.start).div_ceil(64) as usize;
+            let mask = vec![0xA5A5_5A5A_3C3C_C3C3u64; words];
+            page.filter()
+                .with_row_range(range.clone())
+                .with_selection_mask(&mask)
+                .between(lo, hi, &mut out)
+                .unwrap();
+            for (rel, row) in rows[range.start as usize..range.end as usize]
+                .iter()
+                .enumerate()
+            {
+                let selected = ((mask[rel / 64] >> (rel % 64)) & 1) == 1;
+                let got = ((out[rel / 64] >> (rel % 64)) & 1) == 1;
+                let want = selected && row.as_deref().is_some_and(|r| check_match(r, lo, hi));
+                assert_eq!(got, want, "{label}/scoped/rel={rel}/{lo:?}..{hi:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn range_fast_paths_edge_cases_match_reference() {
+    let codec = FrseCodec::default();
+    let mut rng = TestRng::new(0x1234_5678_9ABC_DEF0);
+
+    // 1) Direct + Raw (const-len 24B with 0x00/0xFF/<8B/==8B/>8B/head8 ties).
+    let mut raw_const: Vec<Vec<u8>> = (0..200)
+        .map(|i| match i {
+            0 => vec![0x00; 24],
+            1 => vec![0xFF; 24],
+            2 => b"abcdefgh0000000000000000".to_vec(),
+            3 => b"abcdefgh1111111111111111".to_vec(),
+            4 => {
+                b"abcdefgh\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff".to_vec()
+            }
+            _ => (0..24)
+                .map(|_| ((rng.next_u64() >> 32) & 0xFF) as u8)
+                .collect(),
+        })
+        .collect();
+    raw_const[5] = b"0123456789abcdef01234567".to_vec();
+    let raw_const_refs: Vec<&[u8]> = raw_const.iter().map(Vec::as_slice).collect();
+    let raw_const_blk = codec.encode(&raw_const_refs).unwrap();
+    assert_eq!(raw_const_blk.as_page().residual_mode(), ResidualMode::Raw);
+    let raw_const_opt: Vec<Option<Vec<u8>>> = raw_const.iter().cloned().map(Some).collect();
+    let raw_bounds: &[RangeBoundPair<'_>] = &[
+        (Bound::Unbounded, Bound::Excluded(b"")),
+        (Bound::Unbounded, Bound::Included(b"")),
+        (
+            Bound::Unbounded,
+            Bound::Excluded(b"\x00\x00\x00\x00\x00\x00\x00\x00"),
+        ),
+        (
+            Bound::Unbounded,
+            Bound::Included(b"\x00\x00\x00\x00\x00\x00\x00\x00"),
+        ),
+        (
+            Bound::Included(b"\xff\xff\xff\xff\xff\xff\xff\xff"),
+            Bound::Unbounded,
+        ),
+        (
+            Bound::Excluded(b"\xff\xff\xff\xff\xff\xff\xff\xff"),
+            Bound::Unbounded,
+        ),
+        (Bound::Included(b"abc"), Bound::Included(b"abc")),
+        (Bound::Excluded(b"abc"), Bound::Excluded(b"abd")),
+        (Bound::Included(b"abcdefgh"), Bound::Included(b"abcdefgh")),
+        (
+            Bound::Excluded(b"abcdefgh"),
+            Bound::Included(b"abcdefgh1111111111111111"),
+        ),
+        (
+            Bound::Included(b"abcdefgh0000000000000000"),
+            Bound::Excluded(b"abcdefgh1111111111111111"),
+        ),
+        (Bound::Included(b"z"), Bound::Included(b"a")),
+    ];
+    verify_range_bounds_suite(
+        "raw_const",
+        raw_const_blk.as_page(),
+        &raw_const_opt,
+        raw_bounds,
+    );
+
+    // 2) Direct + Nibble16 (32-char hex).
+    let hex_rows: Vec<Vec<u8>> = (0..220u64)
+        .map(|i| {
+            format!(
+                "{:016x}{:016x}",
+                i.wrapping_mul(0x0123_4567_89ab_cdefu64),
+                rng.next_u64()
+            )
+            .into_bytes()
+        })
+        .collect();
+    let hex_refs: Vec<&[u8]> = hex_rows.iter().map(Vec::as_slice).collect();
+    let hex_blk = codec.encode(&hex_refs).unwrap();
+    assert_eq!(hex_blk.as_page().residual_mode(), ResidualMode::Nibble16);
+    let hex_opt: Vec<Option<Vec<u8>>> = hex_rows.iter().cloned().map(Some).collect();
+    let h5 = hex_rows[5].as_slice();
+    let h5_16 = &h5[..16];
+    let hex_bounds: &[RangeBoundPair<'_>] = &[
+        (Bound::Unbounded, Bound::Excluded(b"/")),
+        (Bound::Unbounded, Bound::Included(b":")),
+        (Bound::Included(b"g"), Bound::Unbounded),
+        (Bound::Included(b"0"), Bound::Excluded(b"f")),
+        (
+            Bound::Included(b"0000000000000000"),
+            Bound::Included(b"ffffffffffffffff"),
+        ),
+        (Bound::Included(h5_16), Bound::Included(h5_16)),
+        (Bound::Excluded(h5_16), Bound::Included(h5)),
+        (Bound::Included(h5), Bound::Excluded(h5)),
+        (Bound::Included(h5), Bound::Included(h5)),
+        (
+            Bound::Unbounded,
+            Bound::Excluded(b"80000000000000000000000000000000"),
+        ),
+        (
+            Bound::Included(b"3a00000000000000"),
+            Bound::Excluded(b"9f00000000000000"),
+        ),
+    ];
+    verify_range_bounds_suite("nibble16", hex_blk.as_page(), &hex_opt, hex_bounds);
+
+    // 3) Direct + SkeletonNibble16 (36-char UUIDs, bounds differing at '-' and variable positions).
+    let uuid_rows: Vec<Vec<u8>> = (0..220)
+        .map(|_| {
+            let a = rng.next_u64();
+            let b = rng.next_u64();
+            format!(
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                a >> 32,
+                (a >> 16) & 0xFFFF,
+                a & 0xFFFF,
+                b >> 48,
+                b & 0xFFFF_FFFF_FFFF
+            )
+            .into_bytes()
+        })
+        .collect();
+    let uuid_refs: Vec<&[u8]> = uuid_rows.iter().map(Vec::as_slice).collect();
+    let uuid_blk = codec.encode(&uuid_refs).unwrap();
+    assert_eq!(
+        uuid_blk.as_page().residual_mode(),
+        ResidualMode::SkeletonNibble16
+    );
+    let uuid_opt: Vec<Option<Vec<u8>>> = uuid_rows.iter().cloned().map(Some).collect();
+    let u7 = uuid_rows[7].as_slice();
+    let mut u7_const_lo = u7.to_vec();
+    u7_const_lo[8] = b',';
+    let mut u7_const_hi = u7.to_vec();
+    u7_const_hi[8] = b'.';
+    let uuid_bounds: &[RangeBoundPair<'_>] = &[
+        (Bound::Included(&u7_const_lo), Bound::Excluded(&u7_const_hi)),
+        (Bound::Included(u7), Bound::Included(u7)),
+        (Bound::Excluded(u7), Bound::Unbounded),
+        (
+            Bound::Unbounded,
+            Bound::Excluded(b"80000000-0000-0000-0000-000000000000"),
+        ),
+        (
+            Bound::Included(b"20000000-0000-"),
+            Bound::Included(b"c0000000-ffff-"),
+        ),
+    ];
+    verify_range_bounds_suite("skeleton", uuid_blk.as_page(), &uuid_opt, uuid_bounds);
+
+    // 4) Direct + Radix64 (32-char base64/ULID, 1000 rows so Direct+Radix64 beats WholeDict).
+    const B64: &[u8; 64] = b"+/0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let r64_rows: Vec<Vec<u8>> = (0..220)
+        .map(|_| {
+            (0..32)
+                .map(|_| B64[usize::from(((rng.next_u64() >> 32) & 63) as u8)])
+                .collect()
+        })
+        .collect();
+    let r64_refs: Vec<&[u8]> = r64_rows.iter().map(Vec::as_slice).collect();
+    let r64_blk = codec.encode(&r64_refs).unwrap();
+    assert_eq!(r64_blk.as_page().residual_mode(), ResidualMode::Radix64);
+    let r64_opt: Vec<Option<Vec<u8>>> = r64_rows.iter().cloned().map(Some).collect();
+    let r3 = r64_rows[3].as_slice();
+    let r64_bounds: &[RangeBoundPair<'_>] = &[
+        (Bound::Unbounded, Bound::Excluded(b"*")),
+        (Bound::Included(b"{"), Bound::Unbounded),
+        (Bound::Included(&r3[..4]), Bound::Included(r3)),
+        (Bound::Excluded(&r3[..4]), Bound::Excluded(r3)),
+        (Bound::Included(b"A000"), Bound::Excluded(b"mzzz")),
+    ];
+    verify_range_bounds_suite("radix64", r64_blk.as_page(), &r64_opt, r64_bounds);
+
+    // 5) RadixMultiPrefix (uniform 8B prefix + 16B hex tail).
+    let prefixes = [b"alpha://", b"bravo://", b"delta://", b"omega://"];
+    let rmp_rows: Vec<Vec<u8>> = (0..240)
+        .map(|i| {
+            let mut r = prefixes[i % prefixes.len()].to_vec();
+            r.extend_from_slice(format!("{:016x}", rng.next_u64()).as_bytes());
+            r
+        })
+        .collect();
+    let rmp_refs: Vec<&[u8]> = rmp_rows.iter().map(Vec::as_slice).collect();
+    let rmp_blk = codec.encode(&rmp_refs).unwrap();
+    let rmp_opt: Vec<Option<Vec<u8>>> = rmp_rows.iter().cloned().map(Some).collect();
+    let rmp_bounds: &[RangeBoundPair<'_>] = &[
+        (
+            Bound::Unbounded,
+            Bound::Excluded(b"bravo://8000000000000000"),
+        ),
+        (
+            Bound::Included(b"alpha://8000000000000000"),
+            Bound::Excluded(b"delta://8000000000000000"),
+        ),
+        (Bound::Included(b"bravo://"), Bound::Excluded(b"delta://")),
+        (
+            Bound::Included(b"charlie://"),
+            Bound::Included(b"charlie://zzzz"),
+        ),
+    ];
+    verify_range_bounds_suite("rmp", rmp_blk.as_page(), &rmp_opt, rmp_bounds);
+
+    // 6) Direct + Symbol with const_prefix + empty rows + exact-cp rows + NULLs.
+    let sym_rows: Vec<Option<Vec<u8>>> = (0..220usize)
+        .map(|i| match i % 11 {
+            0 => None,
+            1 => Some(b"".to_vec()),
+            2 => Some(b"https://example.com/".to_vec()),
+            _ => Some(
+                format!(
+                    "https://example.com/item_{:04}_{:08x}",
+                    i % 37,
+                    i.wrapping_mul(2_654_435_761usize)
+                )
+                .into_bytes(),
+            ),
+        })
+        .collect();
+    let sym_blk = encode_nullable_rows(&codec, &sym_rows);
+    let sym_bounds: &[RangeBoundPair<'_>] = &[
+        (
+            Bound::Included(b""),
+            Bound::Included(b"https://example.com/"),
+        ),
+        (
+            Bound::Excluded(b""),
+            Bound::Included(b"https://example.com/"),
+        ),
+        (
+            Bound::Included(b""),
+            Bound::Excluded(b"https://example.com/"),
+        ),
+        (
+            Bound::Included(b"https://example.com/"),
+            Bound::Excluded(b"https://example.com/item_0020"),
+        ),
+        (Bound::Excluded(b"https://example.com/"), Bound::Unbounded),
+        (
+            Bound::Unbounded,
+            Bound::Excluded(b"https://example.com/item_0015"),
+        ),
+    ];
+    verify_range_bounds_suite(
+        "symbol_cp_empty_null",
+        sym_blk.as_page(),
+        &sym_rows,
+        sym_bounds,
+    );
+
+    // 7) WholeDict bw = 1 (2 distinct values) and bw = 5 (20 distinct values).
+    for (name, distinct) in [("wd_bw1", 2usize), ("wd_bw5", 20usize)] {
+        let wd_rows: Vec<Option<Vec<u8>>> = (0..220)
+            .map(|i| Some(format!("cat_{:02}_whole_dict_payload_entry", i % distinct).into_bytes()))
+            .collect();
+        let wd_refs: Vec<&[u8]> = wd_rows.iter().flatten().map(Vec::as_slice).collect();
+        let wd_blk = codec.encode(&wd_refs).unwrap();
+        assert_eq!(wd_blk.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        let wd_bounds: &[RangeBoundPair<'_>] = &[
+            (
+                Bound::Unbounded,
+                Bound::Excluded(b"cat_00_whole_dict_payload_entry"),
+            ),
+            (
+                Bound::Unbounded,
+                Bound::Included(b"cat_00_whole_dict_payload_entry"),
+            ),
+            (
+                Bound::Included(b"cat_01_whole_dict_payload_entry"),
+                Bound::Unbounded,
+            ),
+            (
+                Bound::Included(b"cat_00_whole_dict_payload_entry"),
+                Bound::Included(b"cat_01_whole_dict_payload_entry"),
+            ),
+            (
+                Bound::Included(b"cat_03_whole_dict_payload_entry"),
+                Bound::Excluded(b"cat_12_whole_dict_payload_entry"),
+            ),
+        ];
+        verify_range_bounds_suite(name, wd_blk.as_page(), &wd_rows, wd_bounds);
+    }
+}

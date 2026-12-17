@@ -25,7 +25,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 1 | **Scan infrastructure, Scope, `LenRange`, `is_null`/`is_not_null`** | `page/filter/mod.rs`, `page/filter/scan.rs` | `scope/*` | `done` | `317 ns / 336 ns / 17.7 µs` | `12.7 ns / 18.1 ns / 14.2 µs` | **`-96.0%` / `-94.6%` / `-19.9%`** |
 | 2 | **Equality & Inequality (`eq`, `eq_ci`, `ne`)** | `page/filter/eq_in.rs`, `page/filter/radix.rs`, `page/filter/scan.rs`, `codecs/mini_block.rs` | `eq/*`, `eq_ci/*`, `ne/*` | `done` | `122.8 µs / 99.7 µs / 45.9 µs / 21.4 µs` | `8.66 µs / 11.2 µs / 13.7 µs / 6.62 µs` | **`-93.0%` / `-88.7%` / `-70.2%` / `-69.1%`** |
 | 3 | **`IN`-List Membership & `NeedleSet` (`in_values` small/large)** | `page/filter/eq_in.rs`, `page/filter/needle_set.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `in_small/*`, `in_large/*` | `done` | `185.2 µs / 172.0 µs / 170.9 µs / 21.9 µs` | `24.9 µs / 31.0 µs / 35.1 µs / 8.27 µs` | **`-86.6%` / `-82.0%` / `-79.5%` / `-62.3%`** |
-| 4 | **Range Comparisons (`lt`, `le`, `gt`, `ge`, `between`)** | `page/filter/range.rs` | `range_lt/*`, `range_between/*` | `pending` | — | — | — |
+| 4 | **Range Comparisons (`lt`, `le`, `gt`, `ge`, `between`)** | `page/filter/range.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/mini_block.rs`, `codecs/symbol/decode.rs` | `range_lt/*`, `range_between/*` | `done` | `118.6 µs / 160.9 µs / 66.9 µs / 25.6 µs` | `9.79 µs / 26.4 µs / 10.7 µs / 17.4 µs` | **`-91.7%` / `-83.6%` / `-84.0%` / `-32.0%`** |
 | 5 | **Prefix & Suffix (`starts_with`, `ends_with`)** | `page/filter/prefix_suffix.rs` | `starts_with/*`, `ends_with/*` | `pending` | — | — | — |
 | 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs` | `contains_short/*`, `contains_long/*` | `pending` | — | — | — |
 | 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `pending` | — | — | — |
@@ -148,12 +148,42 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 4. Range Comparisons (`lt`, `le`, `gt`, `ge`, `between`)
-- **Files:** `crates/frse/src/page/filter/range.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/page/filter/range.rs`, `crates/frse/src/page/filter/radix.rs`, `crates/frse/src/page/filter/fallback.rs`, `crates/frse/src/codecs/mini_block.rs`, `crates/frse/src/codecs/symbol/decode.rs`
+- **Status:** Done
+- **Baseline (`item4-lt-ab.a`, `item4-between-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to sandboxed `ps`):**
+  - `range_lt/radix_multi_prefix`: `8.84 GB/s (118.62 us)` | `range_between`: `8.16 GB/s (128.50 us)`
+  - `range_lt/radix_radix64`: `6.52 GB/s (160.93 us)` | `range_between`: `6.46 GB/s (162.44 us)`
+  - `range_lt/radix_nibble16`: `9.94 GB/s (105.52 us)` | `range_between`: `10.02 GB/s (104.63 us)`
+  - `range_lt/radix_skeleton`: `10.23 GB/s (102.53 us)` | `range_between`: `10.43 GB/s (100.55 us)`
+  - `range_lt/raw`: `26.17 GB/s (40.07 us)` | `range_between`: `15.67 GB/s (66.92 us)`
+  - `range_lt/direct_symbol`: `41.04 GB/s (25.55 us)` | `range_between`: `36.11 GB/s (29.04 us)`
+  - `range_lt/whole_dict`: `135.50 GB/s (7.74 us)` | `range_between`: `131.01 GB/s (8.00 us)`
+  - `range_lt/row_lz`: `295.10 GB/s (3.56 us)` | `range_between`: `236.80 GB/s (4.43 us)`
+  - `range_lt/delta16_symbol`: `16.60 GB/s (63.19 us)` | `range_between`: `14.38 GB/s (72.91 us)`
+- **Profile / Hotspots:**
+  - `range_between/raw`: `65.4%` in out-of-line `<FramedScan>::filter_between_rows::{closure#0}` + `15.3%` `filter_rows`.
+  - `range_between/radix_nibble16` & `radix_radix64`: `58–59%` `filter_between_direct_radix` + `21–24%` `compute_group_spans`, unpacking `ROW_LENS` and spans on every group and branching per lane on `RadixFirstProbe` / `Verdict`.
+  - `range_between/radix_multi_prefix`: `21.1%` `fill_res_lens` + `16.2%` `compute_group_spans` + `8.8%` `clean_row_cmp_lcp` + scalar per-lane prefix verdict loop in `scan_rmp_radix_groups`.
+  - `range_between/direct_symbol`: `49.5%` `filter_between_two_sided_direct_symbol` + `23.5%` `ROW_LENS`/`TOK_LENS` unpacking (`unpack_deltas_checked` 17.8%) + `8.2%` `unpack_group_tok_offsets`.
+  - `range_lt/whole_dict`: `76.7%` `<MiniBlockIdsView>::filter_id_range` (last caller of runtime-width `eval_packed_u8_64`).
+- **Assembly Findings:**
+  - `<FramedScan>::filter_between_rows::{closure#0}` (234 instructions) was never inlined into `filter_rows` because `FastBound` had 4 `bl _memcmp` calls, saved/restored 8 callee-saved registers (`x19..x24, x29, x30`) per row, branched on `FastBound` enum discriminant, and loaded+byte-reversed `row[..8]` twice.
+  - `<MiniBlockIdsView>::filter_id_range` (5,607 instructions) dispatched `bit_width` inside the per-group loop via `eval_packed_u8_64`.
+- **Changes & Verified Delta (`item4-lt-ab`, `item4-between-ab`, 6 rounds paired A/B):**
+  - Replaced `FastBound` with `FastRangeHead` (`possible_lo..=possible_hi` / `accept_lo..=accept_hi` 64-bit big-endian head intervals + `#[cold] #[inline(never)] matches_bounds_cold`) using a single `row.first_chunk::<8>()` load per row so the hot predicate inlines directly into `filter_rows`, plus `chunks_exact(step)` in `scan_raw_const_len` (`page/filter/fallback.rs`).
+  - Added 4-way unrolled, branchless fixed-stride `RadixFirstProbe` LUT scanning (`scan_fixed_stride_first_probe_groups` / `scan_fixed_stride_lut_groups`) to `filter_between_direct_radix` and `try_filter_between_rmp_const_len` (which pre-filters `Accept` and `Undecided` prefix IDs via `MiniBlockIdsView` SIMD before checking fixed-stride packed tails).
+  - Replaced `Direct + Symbol` one-sided and two-sided range scans with branchless `scan_symbol_range_verdicts` hoisting `SymbolWidth::U8` vs `U12` (`SymbolTable::token_at_u12`) and skipping `ROW_LENS` unpacking except lazily on groups with ambiguous 0-token rows (`ZeroTokAction`).
+  - Migrated `MiniBlockIdsView::filter_id_range` to `bw == 1` bitword fast path + hoisted `dispatch_u8_width!` + `eval_packed_u8_64_const`, deleting now-dead `eval_packed_u8_64` and `unpack_packed_u8_slice` (-48 net lines).
+  - **Paired A/B deltas vs `item4-before` (`range_lt` / `range_between`):**
+    - `radix_multi_prefix`: `118.62 → 9.79 us` (**`-91.7%`**, 12.1×, `107.11 GB/s`) / `128.50 → 10.76 us` (**`-91.6%`**, 11.9×, `97.44 GB/s`)
+    - `radix_skeleton`: `102.53 → 15.54 us` (**`-84.8%`**, 6.6×, `67.49 GB/s`) / `100.55 → 17.30 us` (**`-82.8%`**, 5.8×, `60.63 GB/s`)
+    - `radix_radix64`: `160.93 → 26.44 us` (**`-83.6%`**, 6.1×, `39.66 GB/s`) / `162.44 → 29.29 us` (**`-82.0%`**, 5.5×, `35.80 GB/s`)
+    - `radix_nibble16`: `105.52 → 17.38 us` (**`-83.5%`**, 6.1×, `60.34 GB/s`) / `104.63 → 19.86 us` (**`-81.0%`**, 5.3×, `52.80 GB/s`)
+    - `raw`: `40.07 → 9.87 us` (**`-75.4%`**, 4.1×, `106.25 GB/s`) / `66.92 → 10.69 us` (**`-84.0%`**, 6.3×, `98.08 GB/s`)
+    - `direct_symbol`: `25.55 → 17.36 us` (**`-32.0%`**, `60.39 GB/s`) / `29.04 → 20.72 us` (**`-28.6%`**, `50.60 GB/s`)
+    - `whole_dict`: `7.74 → 6.74 us` (**`-12.9%`**, `155.62 GB/s`) / `8.00 → 7.02 us` (**`-12.3%`**, `149.33 GB/s`)
+    - `row_lz`: `3.56 → 3.10 us` (**`-12.7%`**, `338.09 GB/s`) / `4.43 → 3.96 us` (**`-10.7%`**, `265.03 GB/s`)
+    - `delta16_symbol`: noise floor (`+0.1% ~` / `+0.4% ~`)
 
 ---
 
