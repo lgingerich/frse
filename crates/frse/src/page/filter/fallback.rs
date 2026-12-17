@@ -4,7 +4,7 @@ use std::ops::{Bound, Range};
 use fearless_simd::{Level, dispatch};
 
 use super::scan::{FramedScan, LenRange, bytes_eq, unpack_group_and_filter_len};
-use crate::codecs::row_lz::RowLzPayloadView;
+use crate::codecs::row_lz::{ROW_LZ_DECODE_PAD, RowLzPayloadView};
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::decode::{
@@ -86,8 +86,12 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                 continue;
             }
             let last_off = (u16::BITS - 1 - q_cand.leading_zeros()) as usize;
-            self.row_buf.clear();
-            self.row_buf.extend_from_slice(cp);
+            if self.row_buf.len() < cp_len {
+                self.row_buf.resize(cp_len, 0);
+            }
+            if cp_len > 0 {
+                self.row_buf[..cp_len].copy_from_slice(cp);
+            }
             for off in 0..=last_off {
                 let lane = q_start + off;
                 let rlen = gbuf.rlens[lane] as usize;
@@ -104,12 +108,13 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                     continue;
                 }
                 let keep = cp_len + gbuf.plens[lane] as usize;
-                self.row_buf.truncate(keep);
-                if rlen > keep {
+                if self.row_buf.len() < rlen {
                     self.row_buf.resize(rlen, 0);
+                }
+                if rlen > keep {
                     decode_suffix(lane, &mut self.row_buf[keep..rlen]);
                 }
-                if ((q_cand >> off) & 1) != 0 && (self.pred)(self.row_buf.as_slice()) {
+                if ((q_cand >> off) & 1) != 0 && (self.pred)(&self.row_buf[..rlen]) {
                     bits |= 1u64 << lane;
                 }
             }
@@ -144,7 +149,9 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                 if rlen == pref.len() {
                     (self.pred)(pref)
                 } else {
-                    self.row_buf.resize(rlen, 0);
+                    if self.row_buf.len() < rlen {
+                        self.row_buf.resize(rlen, 0);
+                    }
                     if !pref.is_empty() {
                         self.row_buf[..pref.len()].copy_from_slice(pref);
                     }
@@ -201,6 +208,54 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                     stream,
                     tok_offs[lane]..tok_offs[lane + 1],
                     &mut self.row_buf[cp.len()..rlen + pad],
+                );
+                (self.pred)(&self.row_buf[..rlen])
+            };
+            if matched {
+                bits |= 1u64 << lane;
+            }
+        }
+        bits
+    }
+
+    /// Fast padded `Direct + RowLz` scan using monotonic `row_buf` with [`ROW_LZ_DECODE_PAD`]
+    /// headroom and one-time `const_prefix` copy (no per-row zeroing or tail `memcpy` fallback).
+    #[inline]
+    fn scan_direct_row_lz_word(
+        &mut self,
+        mut active: u64,
+        rlens: &[u32; PACKED_GROUP_SIZE],
+        cp: &[u8],
+        lz_view: RowLzPayloadView<'_>,
+        comp_offs: &[usize; PACKED_GROUP_SIZE + 1],
+    ) -> u64 {
+        let cp_len = cp.len();
+        if cp_len > 0 {
+            if self.row_buf.len() < cp_len + ROW_LZ_DECODE_PAD {
+                self.row_buf.resize(cp_len + ROW_LZ_DECODE_PAD, 0);
+            }
+            self.row_buf[..cp_len].copy_from_slice(cp);
+        }
+        let mut bits = 0u64;
+        while active != 0 {
+            let lane = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let rlen = rlens[lane] as usize;
+            let matched = if rlen == 0 {
+                (self.pred)(b"")
+            } else if rlen == cp_len {
+                (self.pred)(cp)
+            } else {
+                if self.row_buf.len() < rlen + ROW_LZ_DECODE_PAD {
+                    self.row_buf.resize(rlen + ROW_LZ_DECODE_PAD, 0);
+                    if cp_len > 0 {
+                        self.row_buf[..cp_len].copy_from_slice(cp);
+                    }
+                }
+                lz_view.decode_span_padded(
+                    comp_offs[lane]..comp_offs[lane + 1],
+                    &mut self.row_buf[cp_len..rlen + ROW_LZ_DECODE_PAD],
+                    rlen - cp_len,
                 );
                 (self.pred)(&self.row_buf[..rlen])
             };
@@ -346,27 +401,31 @@ impl FramedScan<'_> {
         let cp = self.fp.const_prefix();
         let mut gbuf = GroupLens::new();
         let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+        if let Some(plens) = plens {
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let glen = gbuf.unpack(g, lens, Some(plens));
+                let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
+                *out_word = matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
+                    lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
+                });
+            }
+            return Ok(());
+        }
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
             if active == 0 {
                 continue;
             }
-            let glen = gbuf.unpack(g, lens, plens);
+            let cand = unpack_group_and_filter_len(lens, matcher.lens, g, active, &mut gbuf.rlens);
+            if cand == 0 {
+                continue;
+            }
             let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-            *out_word = if plens.is_some() {
-                matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
-                    lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
-                })
-            } else {
-                matcher.scan_direct_word(
-                    active,
-                    &gbuf.rlens,
-                    |_| cp,
-                    |lane, dst| {
-                        lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
-                    },
-                )
-            };
+            *out_word = matcher.scan_direct_row_lz_word(cand, &gbuf.rlens, cp, lz_view, &comp_offs);
         }
         Ok(())
     }
@@ -436,9 +495,15 @@ impl FramedScan<'_> {
                 if body_needle.len() <= probe_len {
                     return true;
                 }
-                full_buf.resize(body_needle.len(), 0);
-                lz_view.decode_span(span, &mut full_buf);
-                bytes_eq(&full_buf, body_needle, ignore_ascii_case)
+                if full_buf.len() < body_needle.len() + ROW_LZ_DECODE_PAD {
+                    full_buf.resize(body_needle.len() + ROW_LZ_DECODE_PAD, 0);
+                }
+                lz_view.decode_span_padded(span, &mut full_buf, body_needle.len());
+                bytes_eq(
+                    &full_buf[..body_needle.len()],
+                    body_needle,
+                    ignore_ascii_case,
+                )
             },
         )
     }
@@ -473,9 +538,15 @@ impl FramedScan<'_> {
                 if body_prefix.len() <= probe_len {
                     return true;
                 }
-                full_buf.resize(body_prefix.len(), 0);
-                let _ = lz_view.decode_span_prefix(span, &mut full_buf);
-                bytes_eq(&full_buf, body_prefix, ignore_ascii_case)
+                if full_buf.len() < body_prefix.len() {
+                    full_buf.resize(body_prefix.len(), 0);
+                }
+                let _ = lz_view.decode_span_prefix(span, &mut full_buf[..body_prefix.len()]);
+                bytes_eq(
+                    &full_buf[..body_prefix.len()],
+                    body_prefix,
+                    ignore_ascii_case,
+                )
             },
         )
     }
@@ -521,19 +592,25 @@ impl FramedScan<'_> {
                 return true;
             }
             let want = max_need.min(body_len);
-            full_buf.resize(want, 0);
             if want == body_len {
-                lz_view.decode_span(span, &mut full_buf);
+                if full_buf.len() < want + ROW_LZ_DECODE_PAD {
+                    full_buf.resize(want + ROW_LZ_DECODE_PAD, 0);
+                }
+                lz_view.decode_span_padded(span, &mut full_buf, want);
             } else {
-                let _ = lz_view.decode_span_prefix(span, &mut full_buf);
+                if full_buf.len() < want {
+                    full_buf.resize(want, 0);
+                }
+                let _ = lz_view.decode_span_prefix(span, &mut full_buf[..want]);
             }
+            let decoded = &full_buf[..want];
             let lo_ok = lo_res.unwrap_or_else(|| {
-                eval_probe_bound(&full_buf, body_len, body_lower, true)
+                eval_probe_bound(decoded, body_len, body_lower, true)
                     .expect("full prefix decides lo")
             });
             lo_ok
                 && hi_res.unwrap_or_else(|| {
-                    eval_probe_bound(&full_buf, body_len, body_upper, false)
+                    eval_probe_bound(decoded, body_len, body_upper, false)
                         .expect("full prefix decides hi")
                 })
         })
@@ -580,6 +657,21 @@ impl FramedScan<'_> {
             }
             *out_word = bits;
         }
+    }
+
+    /// Fast path for constant-length plain `Direct + Raw` (`plens.is_none() && cp.is_empty()`),
+    /// exposing `step` to the caller so byte offsets and length checks can be hoisted outside the
+    /// per-row loop.
+    #[inline]
+    pub(super) fn scan_raw_const_len_pred(
+        self,
+        data: &[u8],
+        step: usize,
+        out: &mut [u64],
+        pred: impl FnMut(&[u8]) -> bool,
+    ) {
+        let mut matcher = RowMatcher::new(LenRange::ANY, pred);
+        self.scan_raw_const_len(data, step, out, &mut matcher);
     }
 
     /// Fast path for plain `Direct + Raw` (`plens.is_none() && cp.is_empty()`), avoiding

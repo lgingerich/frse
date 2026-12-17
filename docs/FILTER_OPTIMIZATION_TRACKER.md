@@ -32,7 +32,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs`, `page/filter/eq_in.rs`, `page/filter/contains.rs`, `codecs/symbol/query.rs` | `*/delta16_symbol` | `done` | `35.7 µs / 169.9 µs / 52.6 µs / 72.6 µs / 194.2 µs` | `10.9 µs / 61.3 µs / 23.4 µs / 36.1 µs / 144.7 µs` | **`-69.6%` / `-63.9%` / `-55.5%` / `-50.3%` / `-25.5%`** |
 | 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs`, `page/filter/{eq_in,fallback,like}.rs` | `*/radix_*` | `done` | `357.6 µs / 85.1 µs / 52.1 µs / 87.1 µs / 117.3 µs` | `81.7 µs / 32.5 µs / 24.4 µs / 43.0 µs / 63.1 µs` | **`-77.1%` / `-61.8%` / `-53.1%` / `-50.6%` / `-46.1%`** |
 | 10 | **`Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)** | `codecs/symbol/query.rs`, `codecs/symbol/decode.rs`, `page/filter/{contains,eq_in,scan,prefix_suffix}.rs` | `*/direct_symbol`, `scope/selection_mask_50pct_contains` | `done` | `96.8 µs / 82.2 µs / 202.7 µs / 67.9 µs / 24.7 µs` | `46.6 µs / 41.7 µs / 152.6 µs / 56.1 µs / 22.7 µs` | **`-51.9%` / `-49.3%` / `-24.7%` / `-17.4%` / `-7.9%`** |
-| 11 | **Decoded Fallback & `RowLz` / `Raw` Scanners** | `page/filter/fallback.rs` | `*/row_lz`, `*/raw` | `pending` | — | — | — |
+| 11 | **Decoded Fallback & `RowLz` / `Raw` Scanners** | `page/filter/{fallback,contains,eq_in,like}.rs`, `codecs/row_lz.rs`, `util/bytes.rs` | `*/row_lz`, `*/raw` | `done` | `63.5 µs / 26.4 µs / 72.9 µs / 29.4 µs` | `34.8 µs / 16.6 µs / 46.4 µs / 23.7 µs` | **`-45.2%` / `-37.3%` / `-36.4%` / `-19.4%`** |
 | 12 | **Page-Level Pruning (`PagePruner`) & `compute_min_max`** | `page/prune.rs` | `prune/*` | `pending` | — | — | — |
 
 ---
@@ -432,12 +432,38 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 11. Decoded Fallback & `RowLz` / `Raw` Scanners
-- **Files:** `crates/frse/src/page/filter/fallback.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/page/filter/fallback.rs`, `crates/frse/src/codecs/row_lz.rs`, `crates/frse/src/page/filter/{contains,eq_in,like}.rs`, `crates/frse/src/util/bytes.rs`
+- **Status:** Done
+- **Baseline (`item11-rowlz-ab.a`, `item11-raw-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to macOS `StorageManagementService` / `ApplicationsStorageExtension`):**
+  - `contains_long/row_lz`: `16.52 GB/s (63.51 us)` | `contains_short`: `68.03 GB/s (15.43 us)`
+  - `like_complex/row_lz`: `23.37 GB/s (44.91 us)` | `like_simple`: `143.23 GB/s (7.33 us)`
+  - `in_large/row_lz`: `40.19 GB/s (26.11 us)` | `in_small`: `187.43 GB/s (5.60 us)`
+  - `ends_with/row_lz`: `147.76 GB/s (7.10 us)` | `starts_with`: `825.22 GB/s (1.27 us)`
+  - `eq/row_lz`: `615.90 GB/s (1.70 us)` | `range_between`: `295.58 GB/s (3.55 us)` | `range_lt`: `367.11 GB/s (2.86 us)`
+  - `like_complex/raw`: `14.38 GB/s (72.90 us)` | `like_simple`: `97.72 GB/s (10.73 us)`
+  - `in_large/raw`: `35.67 GB/s (29.40 us)` | `in_small`: `39.70 GB/s (26.42 us)`
+  - `contains_short/raw`: `50.48 GB/s (20.77 us)` | `contains_long`: `52.46 GB/s (19.99 us)`
+  - `eq/raw`: `114.46 GB/s (9.16 us)` | `range_between`: `93.17 GB/s (11.25 us)`
+- **Profile / Hotspots:**
+  - `contains_long/row_lz` (benchmark fixture encodes to `Direct + Symbol` with ~481 × 2.2 KB rows): `65.7%` in `<FramedScan>::run_direct_nfa_group_loop_verified::<Neon, false>::{closure#0}` — `scan_u8_find_simd` returned the exact hitting token `hit_tok`, which was discarded before decoding the entire ~2.2 KB row (~700 tokens) to verify a 35-byte needle.
+  - `like_complex/raw` (`%a_b%c%` on 48B random non-ASCII rows): `48.6%` `filter_contains_direct` + `14.7%` `find_single_in_block64` + `13.8%` `filter_contains_rows_simd` + `16.9%` `like_tokens_match::<false>`. Single-byte `Contains("a")` exited `find_single` on ~22% of 64B blocks (~3,735 times), calling `#[cold] find_single_in_block64` (re-loading 64B), dividing by 48 (`udiv`), and restarting the loop; then `run_like_prefilters` stopped before `Contains("c")` at `hits * 32 < total_rows`, sending 639 non-ASCII rows to slow UTF-8 `like_tokens_match`.
+  - `in_small/raw`: `99.1%` in `<FramedScan>::filter_rows::<filter_rows_needle_set<false>::{closure#1}>` running per-row `set.may_match_len(row.len())` and `row.get(pos..)?.first_chunk::<8>()?` on constant-48B rows.
+  - `fallback.rs` & `codecs/row_lz.rs`: `RowMatcher::{scan_direct_word, scan_delta16_word}` and `filter_{eq,starts_with,between}_direct_row_lz` called `row_buf.resize(rlen, 0)` (`_bzero`) per row; `filter_row_lz` unpacked `comp_offs` even when `len_range` eliminated all rows and decoded without 16B tail headroom.
+- **Assembly Findings:**
+  - `filter_rows_needle_set` generated 41 monomorphizations across `filter_rows` (`4,991` lines), `filter_symbol` (`~8.5 KB` × 10), `filter_radix` (`~7.5 KB` × 10), and `filter_delta16_symbol_tiled_in_place` (`~19k` instr × 10). Routing `Fast8Prefilter` exclusively through `Direct + Raw` (`filter_raw_const_len_needle_set` / `try_filter_direct_raw_nocp`) eliminated 8 of 10 `filter_delta16_symbol_tiled_in_place` monomorphizations (~150k instructions removed) and hoisted `pos` and `may_match_len` out of `const_len` `Raw` loops.
+- **Changes & Verified Delta (`item11-rowlz-ab`, `item11-raw-ab`, 6 rounds paired A/B vs `item11-before`):**
+  - Added `ROW_LZ_DECODE_PAD` (`16`) + `RowLzPayloadView::decode_span_padded` (`codecs/row_lz.rs`), monotonic `row_buf` sizing (eliminating per-row `_bzero`) in `RowMatcher::{scan_direct_word, scan_delta16_word}` and `filter_{eq,starts_with,between}_direct_row_lz`, plus `scan_direct_row_lz_word` with `unpack_group_and_filter_len` and one-time `const_prefix` copy (`page/filter/fallback.rs`).
+  - Routed `Fast8Prefilter` in `filter_rows_needle_set` (`page/filter/eq_in.rs`) through `filter_raw_const_len_needle_set` / `scan_raw_const_len_pred` (hoisting `may_match_len` and `pos`, removing per-row `Option` checks) and `try_filter_direct_raw_nocp`, collapsing non-`Raw` fallback to a single `filter_rows` monomorphization.
+  - Added continuous 64B NEON `SimdSubstringScanner::scan_single_blocks64` (`util/bytes.rs`) + `scan_contains_direct_raw_const_single` (`page/filter/contains.rs`) with incremental `cur_row`/`cur_row_end` tracking (zero `udiv`, zero loop restarts, in-chunk intra-row bitmask skipping), and kept selective `Contains` prefilters active on plain non-ASCII `Direct + Raw` in `run_like_prefilters` (`page/filter/like.rs`).
+  - Added local-window NFA verification in `run_direct_nfa_group_loop_verified` (`page/filter/contains.rs`): passes `hit_tok` into `verify_row`, decodes only `[hit_tok - nlen .. hit_tok + 1 + nlen]` first on long rows (`toks.len() > 2 * nlen + 1`, accounting for `has_long_prefixes()`), short-circuiting on match and falling back to full-row decode on miss.
+  - **Paired A/B deltas vs `item11-before` (zero regressions across all 26 `row_lz` + `raw` benchmarks):**
+    - `contains_long/row_lz`: `63.51 → 34.83 us` (**`-45.2%`**, 1.82×, `30.13 GB/s`)
+    - `in_small/raw`: `26.42 → 16.57 us` (**`-37.3%`**, 1.59×, `63.29 GB/s`)
+    - `like_complex/raw`: `72.90 → 46.38 us` (**`-36.4%`**, 1.57×, `22.61 GB/s`)
+    - `in_large/raw`: `29.40 → 23.71 us` (**`-19.4%`**, 1.24×, `44.22 GB/s`)
+    - `range_between/raw`: `11.25 → 10.14 us` (**`-9.9%`**, `103.44 GB/s`)
+    - `contains_short/raw`: `20.77 → 20.30 us` (**`-2.3%`**, `51.66 GB/s`)
+    - Remaining `row_lz` and `raw` benchmarks: noise floor (`-1.9%` to `+1.5% ~`)
 
 ---
 

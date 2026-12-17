@@ -3988,3 +3988,263 @@ fn radix_simd_and_compressed_fast_paths_edge_cases() {
         .collect();
     assert_eq!(bitmap_to_bools(&out, 145), exp_skel_masked);
 }
+
+#[test]
+fn raw_const_len_in_single_byte_contains_and_symbol_local_nfa_edge_cases() {
+    let codec = FrseCodec::default();
+    let mut out = Vec::new();
+    let bitmap_to_bools = |bm: &[u64], len: usize| -> Vec<bool> {
+        (0..len)
+            .map(|i| ((bm[i >> 6] >> (i & 63)) & 1) != 0)
+            .collect()
+    };
+    let matches_a_any_b_c = |s: &[u8]| -> bool {
+        // Exact reference for LIKE `%a_b%c%` over arbitrary bytes (single UTF-8 char or byte for `_`).
+        let mut i = 0usize;
+        while i < s.len() {
+            if s[i] == b'a' {
+                let rem = &s[i + 1..];
+                let step = if let Some(&first) = rem.first() {
+                    if first < 0x80 {
+                        1
+                    } else if let Ok(st) = std::str::from_utf8(rem) {
+                        st.chars().next().map_or(1, char::len_utf8)
+                    } else {
+                        1
+                    }
+                } else {
+                    break;
+                };
+                if i + 1 + step < s.len()
+                    && s[i + 1 + step] == b'b'
+                    && s[i + 2 + step..].contains(&b'c')
+                {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    };
+
+    // 1. Direct + Raw constant-length pages across step = 1, 7, 16, 48, 72 (non-ASCII binary):
+    //    exercise `scan_contains_direct_raw_const_single`, `Fast8Prefilter::{Small, Bloom}`,
+    //    and non-ASCII `like_complex` prefilter continuation.
+    for step in [1usize, 7, 16, 48, 72] {
+        let n_rows = 140usize;
+        let mut rng = 0x517C_C1B7_2722_0A95u64 ^ (step as u64);
+        let mut rows: Vec<Option<Vec<u8>>> = Vec::with_capacity(n_rows);
+        for i in 0..n_rows {
+            if i == 0 || i == 63 || i == 64 || i == 139 {
+                rows.push(None);
+                continue;
+            }
+            let mut row = Vec::with_capacity(step);
+            for j in 0..step {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let mut b = ((rng >> 32) & 0xFF) as u8;
+                // Ensure non-ASCII high bytes so Raw is chosen and `!is_ascii()`.
+                if j == 0 && step >= 2 {
+                    b |= 0x80;
+                }
+                row.push(b);
+            }
+            // Inject multiple `'a'`/`'A'` hits inside the same row and chunk.
+            if i % 11 == 0 {
+                row[0] = b'a';
+                if step >= 3 {
+                    row[step - 1] = b'a';
+                }
+            } else if i % 13 == 0 {
+                row[step / 2] = b'A';
+            }
+            if step >= 16 && i % 17 == 0 {
+                row[2] = b'a';
+                row[4] = b'b';
+                row[10] = b'c';
+            }
+            rows.push(Some(row));
+        }
+        let blk = encode_nullable_rows(&codec, &rows);
+        let page = blk.as_page();
+
+        // 1-byte `contains` (exact + CI) across full page and unaligned row ranges.
+        for ci in [false, true] {
+            for range in [0..140u32, 3..137, 63..66, 65..130] {
+                let mut f = page.filter().with_row_range(range.clone());
+                if ci {
+                    f = f.ignore_ascii_case();
+                }
+                f.contains(b"a", &mut out).expect("1-byte contains");
+                let expected: Vec<bool> = (range.start as usize..range.end as usize)
+                    .map(|i| {
+                        rows[i].as_deref().is_some_and(|r| {
+                            if ci {
+                                r.iter().any(|b| b.eq_ignore_ascii_case(&b'a'))
+                            } else {
+                                r.contains(&b'a')
+                            }
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    bitmap_to_bools(&out, expected.len()),
+                    expected,
+                    "step={step} ci={ci} range={range:?}"
+                );
+            }
+        }
+
+        // `in_values` small (4 needles) & large (32 needles) exact + CI.
+        let non_null: Vec<&[u8]> = rows.iter().filter_map(|r| r.as_deref()).collect();
+        let small: Vec<&[u8]> = [1, 15, 65, 110]
+            .into_iter()
+            .map(|i| non_null[i % non_null.len()])
+            .collect();
+        let large: Vec<&[u8]> = (0..32)
+            .map(|i| non_null[(i * 4) % non_null.len()])
+            .collect();
+        for (label, needles) in [("small", &small), ("large", &large)] {
+            for ci in [false, true] {
+                let mut f = page.filter().with_row_range(5..135);
+                if ci {
+                    f = f.ignore_ascii_case();
+                }
+                f.in_values(needles, &mut out).expect("in_values");
+                let expected: Vec<bool> = (5..135)
+                    .map(|i| {
+                        rows[i].as_deref().is_some_and(|r| {
+                            needles.iter().any(|n| {
+                                if ci {
+                                    r.eq_ignore_ascii_case(n)
+                                } else {
+                                    r == *n
+                                }
+                            })
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    bitmap_to_bools(&out, expected.len()),
+                    expected,
+                    "in_{label} step={step} ci={ci}"
+                );
+            }
+        }
+
+        // Non-ASCII `like_complex` (`%a_b%c%`).
+        if step >= 16 {
+            page.filter()
+                .like(b"%a_b%c%", &mut out)
+                .expect("like_complex");
+            let expected: Vec<bool> = rows
+                .iter()
+                .map(|r| r.as_deref().is_some_and(matches_a_any_b_c))
+                .collect();
+            assert_eq!(
+                bitmap_to_bools(&out, n_rows),
+                expected,
+                "like_complex step={step}"
+            );
+        }
+    }
+
+    // 2. Direct + RowLz (repeated long padding) AND Direct + Symbol (varied long rows with
+    //    > 2*nlen + 1 tokens) exercising padded RowLz decode and local-window NFA verification:
+    //    start/cp-straddling hit, middle hit, end hit, early false-positive window + later true
+    //    full match, and false-positive window with no true full match.
+    let needle = b"alpha-bravo-charlie-delta-echo-foxtrot";
+    let fp_prefix = &needle[..20];
+    let pad_chunk = "0123456789abcdef_padding_segment_xyz_";
+    let make_long_rows = |varied: bool| -> Vec<Option<Vec<u8>>> {
+        let mut out_rows = Vec::with_capacity(140);
+        for i in 0..140usize {
+            let pad = |reps: usize, salt: usize| -> String {
+                if !varied {
+                    return pad_chunk.repeat(reps);
+                }
+                let mut s = String::with_capacity(reps * 16);
+                for k in 0..reps {
+                    let v = (i * 17 + k * 31 + salt * 13) % 97;
+                    let w = (i * 23 + k * 7 + salt * 5) % 89;
+                    s.push_str(&format!("seg{v:02}_tok{w:02}_"));
+                }
+                s
+            };
+            let body = match i % 7 {
+                0 => format!(
+                    "pfx:{}-{i:04}-{}",
+                    std::str::from_utf8(needle).unwrap(),
+                    pad(18, 1)
+                ),
+                1 => format!(
+                    "pfx:{}-{i:04}-{}{}",
+                    pad(8, 2),
+                    std::str::from_utf8(needle).unwrap(),
+                    pad(8, 3)
+                ),
+                2 => format!(
+                    "pfx:{}-{i:04}-{}",
+                    pad(18, 4),
+                    std::str::from_utf8(needle).unwrap()
+                ),
+                3 => format!(
+                    "pfx:{}__NOPE_{i:04}__{}{}{}",
+                    std::str::from_utf8(fp_prefix).unwrap(),
+                    pad(14, 5),
+                    std::str::from_utf8(needle).unwrap(),
+                    pad(2, 6)
+                ),
+                4 => format!(
+                    "pfx:{}__NOPE_{i:04}__{}",
+                    std::str::from_utf8(fp_prefix).unwrap(),
+                    pad(16, 7)
+                ),
+                5 => format!("pfx:row-{i:04}-{}", pad(16, 8)),
+                _ => format!("pfx:short-{i:04}"),
+            };
+            out_rows.push(Some(body.into_bytes()));
+        }
+        out_rows[10] = None;
+        out_rows
+    };
+
+    for (varied, want_mode) in [(false, ResidualMode::RowLz), (true, ResidualMode::Symbol)] {
+        let long_rows = make_long_rows(varied);
+        let long_blk = encode_nullable_rows(&codec, &long_rows);
+        let long_page = long_blk.as_page();
+        assert_eq!(long_page.residual_mode(), want_mode);
+        for ci in [false, true] {
+            let probe: Vec<u8> = if ci {
+                needle.iter().map(u8::to_ascii_uppercase).collect()
+            } else {
+                needle.to_vec()
+            };
+            for range in [0..140u32, 2..138, 60..70] {
+                let mut f = long_page.filter().with_row_range(range.clone());
+                if ci {
+                    f = f.ignore_ascii_case();
+                }
+                f.contains(&probe, &mut out).expect("long contains");
+                let expected: Vec<bool> = (range.start as usize..range.end as usize)
+                    .map(|i| {
+                        long_rows[i].as_deref().is_some_and(|r| {
+                            r.windows(needle.len()).any(|w| {
+                                if ci {
+                                    w.eq_ignore_ascii_case(&probe)
+                                } else {
+                                    w == probe.as_slice()
+                                }
+                            })
+                        })
+                    })
+                    .collect();
+                assert_eq!(
+                    bitmap_to_bools(&out, expected.len()),
+                    expected,
+                    "{want_mode:?} ci={ci} range={range:?}"
+                );
+            }
+        }
+    }
+}

@@ -351,10 +351,14 @@ impl PageScan<'_> {
             std::mem::swap(cand, scratch);
             has_cand = true;
             // Once candidates drop below `total_rows / 32` (< 3.1%), decoding the surviving rows into
-            // `SimdLikeMatcher` is cheaper than another full-page compressed scan. Conversely, if a
-            // `Contains` prefilter eliminated `< 50%` of remaining rows (`hits * 2 > prev_hits`),
-            // subsequent shorter `Contains` stages are unlikely to pay back their NFA scan cost.
-            if hits.saturating_mul(32) < total_rows {
+            // `SimdLikeMatcher` is cheaper than another full-page compressed scan. On plain non-ASCII
+            // `Direct + Raw`, however, `Contains` has zero decode overhead and runs ~5x faster than
+            // UTF-8 `like_tokens_match`, so keep filtering while stages remain selective.
+            let raw_non_ascii = !self.page.is_ascii()
+                && matches!(fp.layout.residuals, ResidualLayout::Raw { .. })
+                && fp.layout.delta16_prefix_lens().is_none()
+                && fp.const_prefix().is_empty();
+            if !raw_non_ascii && hits.saturating_mul(32) < total_rows {
                 break;
             }
             if matches!(pf, LikePreFilter::Contains(_)) && hits.saturating_mul(2) > prev_hits {

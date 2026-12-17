@@ -424,82 +424,137 @@ impl FramedScan<'_> {
         self.filter_rows_needle_set(&set, len_range, out)
     }
 
+    fn filter_raw_const_len_needle_set<const IGNORE_ASCII_CASE: bool>(
+        self,
+        data: &[u8],
+        step: usize,
+        set: &NeedleSet<'_, IGNORE_ASCII_CASE>,
+        out: &mut [u64],
+    ) {
+        match set.fast8_prefilter() {
+            Fast8Prefilter::Small {
+                anchors: [a0, a1, a2, a3],
+                from_end,
+                offset,
+            } if step >= 8 + offset as usize => {
+                let pos = if from_end {
+                    step - 8 - offset as usize
+                } else {
+                    offset as usize
+                };
+                self.scan_raw_const_len_pred(data, step, out, |row| {
+                    let w = u64::from_le_bytes(
+                        *row[pos..]
+                            .first_chunk::<8>()
+                            .expect("pos + 8 <= step verified"),
+                    );
+                    let w = if IGNORE_ASCII_CASE {
+                        ascii_lower_word(w)
+                    } else {
+                        w
+                    };
+                    ((w == a0) | (w == a1) | (w == a2) | (w == a3))
+                        && set.contains_after_prefilter(row)
+                });
+            }
+            Fast8Prefilter::Bloom {
+                words,
+                mask,
+                from_end,
+                offset,
+            } if step >= 8 + offset as usize => {
+                let pos = if from_end {
+                    step - 8 - offset as usize
+                } else {
+                    offset as usize
+                };
+                self.scan_raw_const_len_pred(data, step, out, |row| {
+                    let w = u64::from_le_bytes(
+                        *row[pos..]
+                            .first_chunk::<8>()
+                            .expect("pos + 8 <= step verified"),
+                    );
+                    let w = if IGNORE_ASCII_CASE {
+                        ascii_lower_word(w)
+                    } else {
+                        w
+                    };
+                    bloom_word_may_hit(words, mask, w) && set.contains_after_prefilter(row)
+                });
+            }
+            _ => {
+                self.scan_raw_const_len_pred(data, step, out, |row| set.contains(row));
+            }
+        }
+    }
+
     fn filter_rows_needle_set<const IGNORE_ASCII_CASE: bool>(
         self,
         set: &NeedleSet<'_, IGNORE_ASCII_CASE>,
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let read8 = |row: &[u8], from_end: bool, off: usize| -> Option<u64> {
-            let pos = if from_end {
-                row.len().checked_sub(8 + off)?
-            } else {
-                off
+        if let ResidualLayout::Raw { payload } = self.fp.layout.residuals
+            && self.fp.delta16_prefix_lens()?.is_none()
+            && self.fp.const_prefix().is_empty()
+        {
+            let lens = self.fp.row_lens()?;
+            let raw_view = self.fp.raw_view(payload)?;
+            if let Some(const_len) = lens.constant_value() {
+                let step = const_len as usize;
+                if len_range.matches(const_len) && set.may_match_len(step) {
+                    self.filter_raw_const_len_needle_set(raw_view.data, step, set, out);
+                }
+                return Ok(());
+            }
+            let read8 = |row: &[u8], from_end: bool, off: usize| -> Option<u64> {
+                let pos = if from_end {
+                    row.len().checked_sub(8 + off)?
+                } else {
+                    off
+                };
+                let w = u64::from_le_bytes(*row.get(pos..)?.first_chunk::<8>()?);
+                Some(if IGNORE_ASCII_CASE {
+                    ascii_lower_word(w)
+                } else {
+                    w
+                })
             };
-            let w = u64::from_le_bytes(*row.get(pos..)?.first_chunk::<8>()?);
-            Some(if IGNORE_ASCII_CASE {
-                ascii_lower_word(w)
-            } else {
-                w
-            })
-        };
-        match set.fast8_prefilter() {
-            Fast8Prefilter::Small {
-                anchors: [a0, a1, a2, a3],
-                from_end: false,
-                offset,
-            } => {
-                let offset = offset as usize;
-                self.filter_rows(out, len_range, |row| {
-                    set.may_match_len(row.len())
-                        && read8(row, false, offset)
-                            .is_some_and(|w| (w == a0) | (w == a1) | (w == a2) | (w == a3))
-                        && set.contains_after_prefilter(row)
-                })
-            }
-            Fast8Prefilter::Small {
-                anchors: [a0, a1, a2, a3],
-                from_end: true,
-                offset,
-            } => {
-                let offset = offset as usize;
-                self.filter_rows(out, len_range, |row| {
-                    set.may_match_len(row.len())
-                        && read8(row, true, offset)
-                            .is_some_and(|w| (w == a0) | (w == a1) | (w == a2) | (w == a3))
-                        && set.contains_after_prefilter(row)
-                })
-            }
-            Fast8Prefilter::Bloom {
-                words,
-                mask,
-                from_end: false,
-                offset,
-            } => {
-                let offset = offset as usize;
-                self.filter_rows(out, len_range, |row| {
-                    set.may_match_len(row.len())
-                        && read8(row, false, offset)
-                            .is_some_and(|w| bloom_word_may_hit(words, mask, w))
-                        && set.contains_after_prefilter(row)
-                })
-            }
-            Fast8Prefilter::Bloom {
-                words,
-                mask,
-                from_end: true,
-                offset,
-            } => {
-                let offset = offset as usize;
-                self.filter_rows(out, len_range, |row| {
-                    set.may_match_len(row.len())
-                        && read8(row, true, offset)
-                            .is_some_and(|w| bloom_word_may_hit(words, mask, w))
-                        && set.contains_after_prefilter(row)
-                })
-            }
-            Fast8Prefilter::General => self.filter_rows(out, len_range, |row| set.contains(row)),
+            let _ = match set.fast8_prefilter() {
+                Fast8Prefilter::Small {
+                    anchors: [a0, a1, a2, a3],
+                    from_end,
+                    offset,
+                } => {
+                    let offset = offset as usize;
+                    self.try_filter_direct_raw_nocp(len_range, out, |row| {
+                        set.may_match_len(row.len())
+                            && read8(row, from_end, offset)
+                                .is_some_and(|w| (w == a0) | (w == a1) | (w == a2) | (w == a3))
+                            && set.contains_after_prefilter(row)
+                    })?
+                }
+                Fast8Prefilter::Bloom {
+                    words,
+                    mask,
+                    from_end,
+                    offset,
+                } => {
+                    let offset = offset as usize;
+                    self.try_filter_direct_raw_nocp(len_range, out, |row| {
+                        set.may_match_len(row.len())
+                            && read8(row, from_end, offset)
+                                .is_some_and(|w| bloom_word_may_hit(words, mask, w))
+                            && set.contains_after_prefilter(row)
+                    })?
+                }
+                Fast8Prefilter::General => {
+                    self.try_filter_direct_raw_nocp(len_range, out, |row| set.contains(row))?
+                }
+            };
+            return Ok(());
         }
+        self.filter_rows(out, len_range, |row| set.contains(row))
     }
 
     /// Build `Direct + Symbol` last-token suffix verdicts for `IN` lists; returns `true` when every

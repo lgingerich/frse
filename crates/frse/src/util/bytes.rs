@@ -888,6 +888,51 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         unreachable!("find_single_in_block64 called only when at least one lane matched")
     }
 
+    /// Scan `haystack` in 64-byte SIMD chunks for a single-byte needle (`self.needle.len() == 1`),
+    /// invoking `on_hit_block(chunk_offset, mask64)` for each block with at least one match.
+    #[inline]
+    pub(crate) fn scan_single_blocks64(
+        &self,
+        haystack: &[u8],
+        mut on_hit_block: impl FnMut(usize, u64),
+    ) {
+        debug_assert_eq!(self.needle.len(), 1);
+        let (chunks64, rem64) = haystack.as_chunks::<64>();
+        for (ci, chunk) in chunks64.iter().enumerate() {
+            let eq0 = self.eq_first_16(&chunk[0..16]);
+            let eq1 = self.eq_first_16(&chunk[16..32]);
+            let eq2 = self.eq_first_16(&chunk[32..48]);
+            let eq3 = self.eq_first_16(&chunk[48..64]);
+            if mask8x16_any(eq0 | eq1 | eq2 | eq3) {
+                let m0 = eq0.to_bitmask() & 0xFFFF;
+                let m1 = eq1.to_bitmask() & 0xFFFF;
+                let m2 = eq2.to_bitmask() & 0xFFFF;
+                let m3 = eq3.to_bitmask() & 0xFFFF;
+                on_hit_block(ci * 64, m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
+            }
+        }
+        let mut pos = chunks64.len() * 64;
+        let (chunks16, tail) = rem64.as_chunks::<16>();
+        for chunk in chunks16 {
+            let eq = self.eq_first_16(chunk);
+            if mask8x16_any(eq) {
+                on_hit_block(pos, eq.to_bitmask() & 0xFFFF);
+            }
+            pos += 16;
+        }
+        if !tail.is_empty() {
+            let mut mask = 0u64;
+            for (i, &b) in tail.iter().enumerate() {
+                if Self::normalize(b) == self.first {
+                    mask |= 1u64 << i;
+                }
+            }
+            if mask != 0 {
+                on_hit_block(pos, mask);
+            }
+        }
+    }
+
     fn find_single(&self, haystack: &[u8]) -> Option<usize> {
         let (chunks64, rem64) = haystack.as_chunks::<64>();
         for (ci, chunk) in chunks64.iter().enumerate() {

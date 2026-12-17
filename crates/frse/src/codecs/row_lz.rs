@@ -35,6 +35,10 @@ const LZ_MAX_DIST: usize = u16::MAX as usize;
 /// Minimum LZ4 match length (`4` bytes).
 const LZ_MIN_MATCH: usize = 4;
 
+/// Extra writable scratch headroom (bytes) allowing 16-byte wildcard copies through the end of a
+/// decoded `RowLz` row without falling back to `memcpy` on the final 16 bytes.
+pub(crate) const ROW_LZ_DECODE_PAD: usize = 16;
+
 /// Hash table sizes for 4-byte LZ4 match lookup (2-way associative, L1d/L2-resident).
 const DICT_HASH_BITS: u32 = 13;
 const DICT_HASH_SIZE: usize = 1 << DICT_HASH_BITS;
@@ -205,6 +209,19 @@ impl<'a> RowLzPayloadView<'a> {
     #[inline]
     pub(crate) fn decode_span(&self, span: Range<usize>, out: &mut [u8]) {
         decode_row_lz(self.dict, &self.stream[span], out);
+    }
+
+    /// Decode one validated row from a precomputed stream `span` into `out_padded` (with at least
+    /// `expected_len` bytes, plus optional [`ROW_LZ_DECODE_PAD`] headroom for 16-byte wild copies
+    /// through the tail of the row).
+    #[inline]
+    pub(crate) fn decode_span_padded(
+        &self,
+        span: Range<usize>,
+        out_padded: &mut [u8],
+        expected_len: usize,
+    ) {
+        decode_row_lz_inner(self.dict, &self.stream[span], out_padded, expected_len);
     }
 
     /// Decode only the first `target.len()` bytes of a precomputed stream `span` (from
@@ -727,6 +744,12 @@ fn read_ext_len_trusted(comp: &[u8], ip: &mut usize, mut len: usize) -> usize {
 /// decoded row residual length) using preset dictionary `dict`.
 #[inline]
 fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
+    let expected_len = out.len();
+    decode_row_lz_inner(dict, comp, out, expected_len);
+}
+
+#[inline]
+fn decode_row_lz_inner(dict: &[u8], comp: &[u8], out: &mut [u8], expected_len: usize) {
     let mut ip = 0usize;
     let mut op = 0usize;
     let clen = comp.len();
@@ -771,8 +794,7 @@ fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
         }
     }
     debug_assert_eq!(
-        op,
-        out.len(),
+        op, expected_len,
         "validated RowLz row must fill target exactly"
     );
 }
