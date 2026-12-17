@@ -1475,6 +1475,20 @@ mod tests {
         }
     }
 
+    fn delta16_test_configs() -> Vec<CodecConfig> {
+        #[cfg(feature = "ablation")]
+        {
+            [256u16, 1024u16]
+                .into_iter()
+                .map(|n| CodecConfig::default().with_symbols_max(n).expect("valid"))
+                .collect()
+        }
+        #[cfg(not(feature = "ablation"))]
+        {
+            vec![CodecConfig::default()]
+        }
+    }
+
     #[test]
     fn delta16_symbol_u8_u12_edge_cases_nulls_empty_exact_cp_and_duplicates() {
         let domains = ["api.svc-01.example.com", "cdn.svc-02.example.com"];
@@ -1531,10 +1545,7 @@ mod tests {
             b"not_present_anywhere",
         ];
 
-        for max_symbols in [256u16, 1024u16] {
-            let cfg = CodecConfig::default()
-                .with_symbols_max(max_symbols)
-                .expect("valid symbols_max");
+        for cfg in delta16_test_configs() {
             let buf = FrseCodec::with_config(cfg)
                 .encode_with(EncodeInput::slices(&refs).with_validity(&validity))
                 .expect("encode delta16");

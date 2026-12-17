@@ -380,6 +380,14 @@ mod inner {
             }
             let raw_bytes = col.raw_bytes();
             total_raw += raw_bytes;
+            // Reset per-encoder symbol caches at column boundaries so each column is encoded
+            // independently without inheriting another column's cached SymbolTable.
+            for enc in &mut oracle_encs {
+                enc.reset_cache();
+            }
+            for enc in &mut ablation_encs {
+                enc.reset_cache();
+            }
 
             // 1. Oracle + mode usage + section breakdown across blocks
             let mut def_bytes = 0usize;
