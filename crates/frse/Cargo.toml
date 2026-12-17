@@ -25,7 +25,7 @@ arrow-array = { version = "58", default-features = false }
 criterion = { version = "0.8.2", default-features = false }
 lz4_flex = "0.14.2"
 official_baselines = { path = "benches/ffi" }
-parquet = { version = "58", default-features = false, features = ["arrow", "zstd"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 proptest = "1"
 zstd = "0.14.5"
 
