@@ -785,7 +785,7 @@ fn unpack_all_offsets(view: &IndexedPackedU32<'_>, count: usize, offsets: &mut V
 // ================================================================================================
 
 /// Reconstruct one non-empty framed row into `target` from an already-unpacked 64-row group,
-/// handling constant/multi prefixes and `O(|row_i|)` `Delta16` backward-skip prefix chaining.
+/// handling constant prefixes and `O(|row_i|)` `Delta16` backward-skip prefix chaining.
 #[inline]
 fn decode_framed_row_from_group(
     pref: &[u8],

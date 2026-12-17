@@ -2091,7 +2091,9 @@ impl FramedPage<'_> {
                     let _ = rbuf.unpack(ctx, g, lens, None);
                     cached_g = g;
                 }
-                let (ord, lcp) = cmp_direct_radix_row(ctx, row, &rbuf, row & 63, rhs);
+                let lane = row & 63;
+                let (ord, lcp) =
+                    ctx.row_cmp_lcp(row, rbuf.res_lens[lane] as usize, rbuf.spans[lane], rhs);
                 if is_prefix {
                     if lcp >= rhs.len() {
                         Ordering::Equal
@@ -2539,17 +2541,4 @@ fn bsearch_delta16_range(
         ),
         Delta16LowerBound::End => false,
     }
-}
-
-#[inline]
-fn cmp_direct_radix_row(
-    ctx: RadixGroupCtx<'_>,
-    row: usize,
-    rbuf: &RadixGroupBuf,
-    lane: usize,
-    target: &[u8],
-) -> (Ordering, usize) {
-    let res_len = rbuf.res_lens[lane] as usize;
-    let span = rbuf.spans[lane];
-    ctx.row_cmp_lcp(row, res_len, span, target)
 }

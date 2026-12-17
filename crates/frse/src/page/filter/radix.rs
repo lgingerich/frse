@@ -220,15 +220,9 @@ pub(super) fn unpack_radix_cp_spans<'a>(
     res_lens: &'a mut [u32; PACKED_GROUP_SIZE],
     spans: &mut [(u32, u32); PACKED_GROUP_SIZE],
 ) -> &'a [u32; PACKED_GROUP_SIZE] {
-    let cp_len = ctx.cp_len();
-    if cp_len == 0 {
-        ctx.compute_group_spans(g, rlen_buf, spans);
-        rlen_buf
-    } else {
-        fill_cp_res_lens(cp_len, &rlen_buf[..glen], res_lens);
-        ctx.compute_group_spans(g, res_lens, spans);
-        res_lens
-    }
+    let lens_ref = unpack_direct_radix_res_lens(ctx, glen, rlen_buf, res_lens);
+    ctx.compute_group_spans(g, lens_ref, spans);
+    lens_ref
 }
 
 #[inline(always)]
@@ -443,17 +437,12 @@ fn scan_fixed_stride_groups_with(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     step: usize,
-    use_out_as_cand: bool,
     out: &mut [u64],
     mut pred: impl FnMut(&[u8]) -> bool,
 ) {
     let payload = ctx.radix_view.payload;
     for (g, out_word) in scan.groups(out) {
-        let mut active = if use_out_as_cand {
-            *out_word
-        } else {
-            scan.active_word(g)
-        };
+        let mut active = scan.active_word(g);
         if active == 0 {
             continue;
         }
@@ -484,14 +473,13 @@ fn scan_fixed_stride_eq_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     packed: &[u8],
-    use_out_as_cand: bool,
     out: &mut [u64],
 ) {
     let step = packed.len();
     match step {
         16 => {
             let target = u128::from_ne_bytes(*packed.first_chunk::<16>().expect("len == 16"));
-            scan_fixed_stride_groups_with(scan, ctx, 16, use_out_as_cand, out, |s| {
+            scan_fixed_stride_groups_with(scan, ctx, 16, out, |s| {
                 u128::from_ne_bytes(*s.first_chunk::<16>().expect("row len == 16")) == target
             });
         }
@@ -500,7 +488,7 @@ fn scan_fixed_stride_eq_groups(
             let tail_off = step - 16;
             let tail =
                 u128::from_ne_bytes(*packed[tail_off..].first_chunk::<16>().expect("tail >= 16"));
-            scan_fixed_stride_groups_with(scan, ctx, step, use_out_as_cand, out, |s| {
+            scan_fixed_stride_groups_with(scan, ctx, step, out, |s| {
                 u128::from_ne_bytes(*s.first_chunk::<16>().expect("row len >= 17")) == head
                     && u128::from_ne_bytes(
                         *s[tail_off..].first_chunk::<16>().expect("row tail >= 16"),
@@ -512,7 +500,7 @@ fn scan_fixed_stride_eq_groups(
             let tail_off = step - 8;
             let tail =
                 u64::from_ne_bytes(*packed[tail_off..].first_chunk::<8>().expect("tail >= 8"));
-            scan_fixed_stride_groups_with(scan, ctx, step, use_out_as_cand, out, |s| {
+            scan_fixed_stride_groups_with(scan, ctx, step, out, |s| {
                 u64::from_ne_bytes(*s.first_chunk::<8>().expect("row len >= 8")) == head
                     && u64::from_ne_bytes(*s[tail_off..].first_chunk::<8>().expect("row tail >= 8"))
                         == tail
@@ -523,7 +511,7 @@ fn scan_fixed_stride_eq_groups(
             let tail_off = step - 4;
             let tail =
                 u32::from_ne_bytes(*packed[tail_off..].first_chunk::<4>().expect("tail >= 4"));
-            scan_fixed_stride_groups_with(scan, ctx, step, use_out_as_cand, out, |s| {
+            scan_fixed_stride_groups_with(scan, ctx, step, out, |s| {
                 u32::from_ne_bytes(*s.first_chunk::<4>().expect("row len >= 4")) == head
                     && u32::from_ne_bytes(*s[tail_off..].first_chunk::<4>().expect("row tail >= 4"))
                         == tail
@@ -532,13 +520,13 @@ fn scan_fixed_stride_eq_groups(
         _ if step > 32 => {
             let (&head_bytes, rest) = packed.split_first_chunk::<16>().expect("len > 32");
             let head = u128::from_ne_bytes(head_bytes);
-            scan_fixed_stride_groups_with(scan, ctx, step, use_out_as_cand, out, |s| {
+            scan_fixed_stride_groups_with(scan, ctx, step, out, |s| {
                 let (&c, r) = s.split_first_chunk::<16>().expect("row len > 32");
                 u128::from_ne_bytes(c) == head && r == rest
             });
         }
         _ => {
-            scan_fixed_stride_groups_with(scan, ctx, step, use_out_as_cand, out, |s| s == packed);
+            scan_fixed_stride_groups_with(scan, ctx, step, out, |s| s == packed);
         }
     }
 }
@@ -547,17 +535,14 @@ fn scan_fixed_stride_eq_groups(
 fn scan_fixed_stride_lut_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
-    (step, cand_mask): (usize, Option<&[u64]>),
+    step: usize,
     out: &mut [u64],
     mut lookup: impl FnMut(&[u8]) -> Verdict,
     mut verify_undecided: impl FnMut(&[u8]) -> bool,
 ) {
     let payload = ctx.radix_view.payload;
-    for (idx, (g, out_word)) in scan.groups(out).enumerate() {
-        let mut active = match cand_mask {
-            Some(cand) => cand[idx],
-            None => scan.active_word(g),
-        };
+    for (g, out_word) in scan.groups(out) {
+        let mut active = scan.active_word(g);
         if active == 0 {
             continue;
         }
@@ -596,11 +581,7 @@ fn scan_fixed_stride_lut_groups(
                 bits |= 1u64 << lane;
             }
         }
-        if cand_mask.is_some() {
-            *out_word |= bits;
-        } else {
-            *out_word = bits;
-        }
+        *out_word = bits;
     }
 }
 
@@ -608,26 +589,20 @@ fn scan_fixed_stride_first_probe_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     probe: &RadixFirstProbe,
-    (step, res_len, cand_mask): (usize, usize, Option<&[u64]>),
+    (step, res_len): (usize, usize),
     out: &mut [u64],
     verify_undecided: impl FnMut(&[u8]) -> bool,
 ) {
     match probe {
         RadixFirstProbe::All(Verdict::Reject) => {}
         RadixFirstProbe::All(Verdict::Accept) => {
-            if let Some(cand) = cand_mask {
-                for (dst, &src) in out.iter_mut().zip(cand) {
-                    *dst |= src;
-                }
-            } else {
-                scan.fill_all_active(out);
-            }
+            scan.fill_all_active(out);
         }
         RadixFirstProbe::All(Verdict::Undecided) => {
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, cand_mask),
+                step,
                 out,
                 |_| Verdict::Undecided,
                 verify_undecided,
@@ -637,7 +612,7 @@ fn scan_fixed_stride_first_probe_groups(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, cand_mask),
+                step,
                 out,
                 |row| single[usize::from(row[0] & 0x0F)],
                 verify_undecided,
@@ -647,7 +622,7 @@ fn scan_fixed_stride_first_probe_groups(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, cand_mask),
+                step,
                 out,
                 |row| lut[usize::from(row[0])],
                 verify_undecided,
@@ -657,7 +632,7 @@ fn scan_fixed_stride_first_probe_groups(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, cand_mask),
+                step,
                 out,
                 |row| lut[usize::from(row[0] & 0x3F)],
                 verify_undecided,
@@ -679,7 +654,7 @@ fn scan_fixed_stride_radix64_last_probe(
         0 => scan_fixed_stride_lut_groups(
             scan,
             ctx,
-            (step, None),
+            step,
             out,
             |row| lut[usize::from(row[last] >> 2)],
             verify_undecided,
@@ -687,7 +662,7 @@ fn scan_fixed_stride_radix64_last_probe(
         1 => scan_fixed_stride_lut_groups(
             scan,
             ctx,
-            (step, None),
+            step,
             out,
             |row| lut[usize::from(row[last] & 0x3F)],
             verify_undecided,
@@ -697,7 +672,7 @@ fn scan_fixed_stride_radix64_last_probe(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, None),
+                step,
                 out,
                 |row| lut[usize::from((row[prev] >> 6) | ((row[last] & 0x0F) << 2))],
                 verify_undecided,
@@ -708,7 +683,7 @@ fn scan_fixed_stride_radix64_last_probe(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, None),
+                step,
                 out,
                 |row| lut[usize::from((row[prev] >> 4) | ((row[last] & 0x03) << 4))],
                 verify_undecided,
@@ -732,7 +707,7 @@ fn scan_fixed_stride_last_probe_groups(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, None),
+                step,
                 out,
                 |_| Verdict::Undecided,
                 verify_undecided,
@@ -743,7 +718,7 @@ fn scan_fixed_stride_last_probe_groups(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, None),
+                step,
                 out,
                 |row| even[usize::from(row[last])],
                 verify_undecided,
@@ -754,7 +729,7 @@ fn scan_fixed_stride_last_probe_groups(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, None),
+                step,
                 out,
                 |row| odd[usize::from(row[last] & 0x0F)],
                 verify_undecided,
@@ -765,7 +740,7 @@ fn scan_fixed_stride_last_probe_groups(
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
-                (step, None),
+                step,
                 out,
                 |row| lut[usize::from(row[last])],
                 verify_undecided,
@@ -788,18 +763,14 @@ fn scan_fixed_stride_last_probe_groups(
 fn scan_fixed_stride_cand_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
-    (step, use_out_as_cand): (usize, bool),
+    step: usize,
     out: &mut [u64],
     mut quick_pass: impl FnMut(&[u8]) -> bool,
     mut verify: impl FnMut(&[u8]) -> bool,
 ) {
     let payload = ctx.radix_view.payload;
     for (g, out_word) in scan.groups(out) {
-        let mut active = if use_out_as_cand {
-            *out_word
-        } else {
-            scan.active_word(g)
-        };
+        let mut active = scan.active_word(g);
         if active == 0 {
             continue;
         }
@@ -862,7 +833,6 @@ fn scan_fixed_stride_ambiguous_ci_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     (probe, step, res_len, needle): (&RadixFirstProbe, usize, usize, &[u8]),
-    use_out_as_cand: bool,
     out: &mut [u64],
 ) {
     if let ParsedRadixMeta::Radix64 { alphabet } = ctx.meta
@@ -873,9 +843,6 @@ fn scan_fixed_stride_ambiguous_ci_groups(
             radix64_ci_digit_pair(alphabet, needle[0]),
             radix64_ci_digit_pair(alphabet, needle[1]),
         ) else {
-            if use_out_as_cand {
-                out.fill(0);
-            }
             return;
         };
         let v0 = d0a | ((d1a & 0x03) << 6);
@@ -887,7 +854,7 @@ fn scan_fixed_stride_ambiguous_ci_groups(
         scan_fixed_stride_cand_groups(
             scan,
             ctx,
-            (step, use_out_as_cand),
+            step,
             out,
             |row| {
                 let b = row[0];
@@ -900,7 +867,7 @@ fn scan_fixed_stride_ambiguous_ci_groups(
         );
         return;
     }
-    scan_fixed_stride_groups_with(scan, ctx, step, use_out_as_cand, out, |row| {
+    scan_fixed_stride_groups_with(scan, ctx, step, out, |row| {
         match probe.probe(row, res_len) {
             Verdict::Reject => false,
             Verdict::Accept => true,
@@ -936,7 +903,7 @@ fn try_scan_fixed_stride_starts_with_u16<const IGNORE_ASCII_CASE: bool>(
             scan_fixed_stride_cand_groups(
                 scan,
                 ctx,
-                (step, false),
+                step,
                 out,
                 |row| u16::from_ne_bytes(*row.first_chunk::<2>().expect("step >= 2")) == exp,
                 |row| {
@@ -958,14 +925,14 @@ fn try_scan_fixed_stride_starts_with_u16<const IGNORE_ASCII_CASE: bool>(
                 inv[usize::from(target[2])] | (inv[usize::from(target[3])] << 4),
             ]);
             if body_prefix.len() == 4 {
-                scan_fixed_stride_groups_with(scan, ctx, step, false, out, |row| {
+                scan_fixed_stride_groups_with(scan, ctx, step, out, |row| {
                     u16::from_ne_bytes(*row.first_chunk::<2>().expect("step >= 2")) == exp
                 });
             } else {
                 scan_fixed_stride_cand_groups(
                     scan,
                     ctx,
-                    (step, false),
+                    step,
                     out,
                     |row| u16::from_ne_bytes(*row.first_chunk::<2>().expect("step >= 2")) == exp,
                     |row| {
@@ -1015,14 +982,7 @@ fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
                 inv[usize::from(t[n - 1])],
             );
             let exp = u16::from_ne_bytes([(s0 >> 2) | ((s1 & 0x0F) << 4), (s1 >> 4) | (s2 << 2)]);
-            scan_fixed_stride_cand_groups(
-                scan,
-                ctx,
-                (step, false),
-                out,
-                |r| read_tail(r) == exp,
-                verify,
-            );
+            scan_fixed_stride_cand_groups(scan, ctx, step, out, |r| read_tail(r) == exp, verify);
             true
         }
         ParsedRadixMeta::Nibble16 { alphabet }
@@ -1040,12 +1000,12 @@ fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>(
                 inv[usize::from(t[n - 2])] | (inv[usize::from(t[n - 1])] << 4),
             ]);
             if suffix.len() == 4 {
-                scan_fixed_stride_groups_with(scan, ctx, step, false, out, |r| read_tail(r) == exp);
+                scan_fixed_stride_groups_with(scan, ctx, step, out, |r| read_tail(r) == exp);
             } else {
                 scan_fixed_stride_cand_groups(
                     scan,
                     ctx,
-                    (step, false),
+                    step,
                     out,
                     |r| read_tail(r) == exp,
                     verify,
@@ -1108,7 +1068,7 @@ impl FramedScan<'_> {
                 expected_step,
                 "packed radix needle length must match clean row step"
             );
-            scan_fixed_stride_eq_groups(self, ctx, packed, false, out);
+            scan_fixed_stride_eq_groups(self, ctx, packed, out);
             return;
         }
         let target_range = LenRange::exact(target_rlen);
@@ -1168,7 +1128,6 @@ impl FramedScan<'_> {
                 self,
                 ctx,
                 (&probe, step, res_len, body_needle),
-                false,
                 out,
             );
             return;
@@ -1326,7 +1285,7 @@ impl FramedScan<'_> {
                         self,
                         ctx,
                         &probe,
-                        (step, res_len, None),
+                        (step, res_len),
                         out,
                         |packed| {
                             radix_clean_matches_bounds(
@@ -1421,7 +1380,7 @@ impl FramedScan<'_> {
                     self,
                     ctx,
                     &probe,
-                    (step, res_len, None),
+                    (step, res_len),
                     out,
                     |packed| {
                         ctx.meta
@@ -1564,8 +1523,8 @@ impl FramedScan<'_> {
                 continue;
             }
             let glen = lens.unpack_group(g, &mut rlen_buf);
-            let lens_ref = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
-            ctx.compute_group_spans(g, lens_ref, &mut spans);
+            let lens_ref =
+                unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
             let mut bits = 0u64;
             while active != 0 {
                 let lane = active.trailing_zeros() as usize;
@@ -1646,7 +1605,7 @@ impl FramedScan<'_> {
                     return;
                 }
                 row_buf.resize(res_len + 32, 0);
-                scan_fixed_stride_groups_with(self, ctx, step, false, out, |row| {
+                scan_fixed_stride_groups_with(self, ctx, step, out, |row| {
                     decode_nibble16_simd(simd, row, res_len, regs, &mut row_buf);
                     scanner.contains(&row_buf[..res_len])
                 });
@@ -1699,7 +1658,7 @@ impl FramedScan<'_> {
                             out,
                         );
                     } else {
-                        scan_fixed_stride_groups_with(self, ctx, step, false, out, |row| {
+                        scan_fixed_stride_groups_with(self, ctx, step, out, |row| {
                             nibble16_compressed_contains_simd(
                                 simd,
                                 row,
@@ -2143,7 +2102,7 @@ impl FramedScan<'_> {
                         out,
                     );
                 } else {
-                    scan_fixed_stride_groups_with(self, ctx, step, false, out, |row| {
+                    scan_fixed_stride_groups_with(self, ctx, step, out, |row| {
                         nibble16_compressed_contains_simd(
                             simd,
                             row,
@@ -2163,7 +2122,7 @@ impl FramedScan<'_> {
             scan_fixed_stride_skeleton_u128(self, ctx, pairs, out);
             return;
         }
-        scan_fixed_stride_groups_with(self, ctx, step, false, out, |row| plan.matches_packed(row));
+        scan_fixed_stride_groups_with(self, ctx, step, out, |row| plan.matches_packed(row));
     }
 
     fn filter_contains_direct_skeleton<const IGNORE_ASCII_CASE: bool>(
@@ -2438,7 +2397,7 @@ fn scan_fixed_stride_skeleton_u128(
     match pairs {
         [(m0, e0)] => {
             let (m0, e0) = (*m0, *e0);
-            scan_fixed_stride_groups_with(scan, ctx, 16, false, out, |row| {
+            scan_fixed_stride_groups_with(scan, ctx, 16, out, |row| {
                 (u128::from_le_bytes(*row.first_chunk::<16>().expect("fixed stride is 16")) & m0)
                     == e0
             });

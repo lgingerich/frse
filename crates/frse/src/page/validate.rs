@@ -558,20 +558,6 @@ fn compute_framed_body_len(row_len: u32, cp_len: u32) -> Result<u32, FrseError> 
     Ok(row_len - cp_len)
 }
 
-fn validate_framed_aux<'a>(fp: FramedPage<'a>) -> Result<Option<IndexedPackedU32<'a>>, FrseError> {
-    match fp.layout.delta16_prefix_lens() {
-        Some(span) => Ok(Some(
-            IndexedPackedU32::validate(
-                fp.slice(span),
-                fp.num_rows(),
-                fp.layout.header.total_raw_bytes,
-            )?
-            .0,
-        )),
-        None => Ok(None),
-    }
-}
-
 fn validate_framed(
     page: FrsePage<'_>,
     fp: FramedPage<'_>,
@@ -615,7 +601,12 @@ fn validate_framed(
         });
     }
 
-    let prefix_lens = validate_framed_aux(fp)?;
+    let prefix_lens = match fp.layout.delta16_prefix_lens() {
+        Some(span) => Some(
+            IndexedPackedU32::validate(fp.slice(span), header.num_rows, header.total_raw_bytes)?.0,
+        ),
+        None => None,
+    };
     let vf = ValidatedFramed {
         fp,
         row_lens,
