@@ -899,10 +899,10 @@ impl<'a> FramedScan<'a> {
         self.filter_by_len_range(LenRange::at_least_u32(1), out)
     }
 
-    pub(super) fn scan_direct_symbol_verdicts(
+    pub(super) fn scan_direct_symbol_last_verdicts(
         self,
         out: &mut [u64],
-        (probe, allow_all_reject_skip, len_range): (TokenProbe, bool, LenRange),
+        len_range: LenRange,
         build_verdicts: impl FnOnce(&SymbolTable, &mut Vec<Verdict>),
         mut precheck: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
         mut check_undecided: impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
@@ -912,7 +912,7 @@ impl<'a> FramedScan<'a> {
             payload,
         } = self.fp.layout.residuals
         else {
-            unreachable!("scan_direct_symbol_verdicts requires ResidualLayout::Symbol");
+            unreachable!("scan_direct_symbol_last_verdicts requires ResidualLayout::Symbol");
         };
         let lens = self.fp.row_lens()?;
         if !len_range.is_any()
@@ -930,9 +930,6 @@ impl<'a> FramedScan<'a> {
                 |vbuf| {
                     if use_verdicts {
                         build_verdicts(table, vbuf);
-                        if allow_all_reject_skip && vbuf.iter().all(|&v| v == Verdict::Reject) {
-                            return;
-                        }
                     }
                     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
                     let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
@@ -959,11 +956,13 @@ impl<'a> FramedScan<'a> {
                                 None if !use_verdicts => {
                                     check_undecided(table, sym_view.stream, rlen, toks)
                                 }
-                                None => eval_token_verdict(
-                                    (table, sym_view.stream, vbuf),
-                                    (probe, rlen, toks),
-                                    &mut check_undecided,
-                                ),
+                                None => match vbuf[table.token_at(sym_view.stream, toks.end - 1)] {
+                                    Verdict::Reject => false,
+                                    Verdict::Accept => true,
+                                    Verdict::Undecided => {
+                                        check_undecided(table, sym_view.stream, rlen, toks)
+                                    }
+                                },
                             };
                             if matched {
                                 bits |= 1u64 << lane;
@@ -975,23 +974,6 @@ impl<'a> FramedScan<'a> {
             );
         });
         Ok(())
-    }
-}
-
-#[inline(always)]
-fn eval_token_verdict(
-    (table, stream, vbuf): (&SymbolTable, &[u8], &[Verdict]),
-    (probe, rlen, toks): (TokenProbe, u32, Range<usize>),
-    check_undecided: &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
-) -> bool {
-    let idx = match probe {
-        TokenProbe::First => toks.start,
-        TokenProbe::Last => toks.end - 1,
-    };
-    match vbuf[table.token_at(stream, idx)] {
-        Verdict::Reject => false,
-        Verdict::Accept => true,
-        Verdict::Undecided => check_undecided(table, stream, rlen, toks),
     }
 }
 
@@ -1012,12 +994,6 @@ pub(super) fn unpack_group_and_filter_len(
         GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => active,
         GroupRangeMatch::Partial => len_range.filter_active(active, rlen_buf),
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum TokenProbe {
-    First,
-    Last,
 }
 
 #[inline(always)]

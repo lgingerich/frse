@@ -690,6 +690,42 @@ impl FramedScan<'_> {
         (cfg, is_exact): (&NfaScanBase<'_>, bool),
         (lens, sym_view): (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
         out: &mut [u64],
+        verify_row: impl FnMut(&[u8], usize, Range<usize>) -> bool,
+    ) {
+        match cfg.table.width() {
+            SymbolWidth::U8 => dispatch!(Level::new(), simd => {
+                let u8_simd = cfg.nfa.u8_simd(simd);
+                self.run_direct_nfa_group_loop_with::<true>(
+                    (cfg, is_exact),
+                    (lens, sym_view),
+                    out,
+                    |stream, toks, state| {
+                        cfg.nfa
+                            .scan_u8_find_simd(simd, &u8_simd, &stream[toks.start..toks.end], state)
+                            .map(|rel| toks.start + rel)
+                    },
+                    verify_row,
+                );
+            }),
+            SymbolWidth::U12 => dispatch_u12_tier!(cfg.table.table_capacity(), N => {
+                self.run_direct_nfa_group_loop_with::<false>(
+                    (cfg, is_exact),
+                    (lens, sym_view),
+                    out,
+                    |stream, toks, state| cfg.nfa.scan_u12_tier_find::<N>(stream, toks, state),
+                    verify_row,
+                );
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn run_direct_nfa_group_loop_with<const IS_U8: bool>(
+        self,
+        (cfg, is_exact): (&NfaScanBase<'_>, bool),
+        (lens, sym_view): (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
+        out: &mut [u64],
+        mut find_hit: impl FnMut(&[u8], Range<usize>, u32) -> Option<usize>,
         mut verify_row: impl FnMut(&[u8], usize, Range<usize>) -> bool,
     ) {
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
@@ -710,10 +746,7 @@ impl FramedScan<'_> {
                 let first_hit = if g + 1 < total_groups {
                     let g_start = sym_view.tok_counts.group_cum(g) as usize;
                     let g_end = sym_view.tok_counts.group_cum(g + 1) as usize;
-                    let Some(hit) =
-                        cfg.nfa
-                            .scan_tokens_find(cfg.table, sym_view.stream, g_start..g_end, 0)
-                    else {
+                    let Some(hit) = find_hit(sym_view.stream, g_start..g_end, 0) else {
                         continue;
                     };
                     Some((g_start, hit))
@@ -727,11 +760,12 @@ impl FramedScan<'_> {
                     let _ = lens.unpack_group(g, &mut rlen_buf);
                     Some(&rlen_buf)
                 };
-                *out_word = scan_direct_nfa_group_resumable(
+                *out_word = scan_direct_nfa_group_resumable::<IS_U8>(
                     cfg,
                     sym_view.stream,
                     (rlens_opt, &tok_offsets),
                     (active, glen, first_hit),
+                    &mut find_hit,
                     &mut verify_row,
                 );
                 continue;
@@ -750,12 +784,7 @@ impl FramedScan<'_> {
                 let toks = tok_offsets[lane]..tok_offsets[lane + 1];
                 if !cfg.cp_contains_window
                     && (toks.is_empty()
-                        || !cfg.nfa.scan_tokens(
-                            cfg.table,
-                            sym_view.stream,
-                            toks.clone(),
-                            cfg.init_state,
-                        ))
+                        || find_hit(sym_view.stream, toks.clone(), cfg.init_state).is_none())
                 {
                     continue;
                 }
@@ -810,7 +839,8 @@ fn scan_nfa_tail<const IS_U8: bool, const N: usize>(
     if IS_U8 {
         nfa.scan_u8_find(&stream[toks], state).is_some()
     } else {
-        nfa.scan_u12_tier_find::<N>(stream, toks, state).is_some()
+        nfa.scan_u12_tier_short_find::<N>(stream, toks, state)
+            .is_some()
     }
 }
 
@@ -940,7 +970,7 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
     bits
 }
 
-#[inline]
+#[inline(always)]
 fn scan_direct_nfa_remaining_lanes(
     cfg: &NfaScanBase<'_>,
     stream: &[u8],
@@ -949,6 +979,7 @@ fn scan_direct_nfa_remaining_lanes(
         &[usize; PACKED_GROUP_SIZE + 1],
     ),
     mut next_mask: u64,
+    find_hit: &mut impl FnMut(&[u8], Range<usize>, u32) -> Option<usize>,
     verify_row: &mut impl FnMut(&[u8], usize, Range<usize>) -> bool,
 ) -> u64 {
     let mut bits = 0u64;
@@ -960,7 +991,7 @@ fn scan_direct_nfa_remaining_lanes(
         }
         let toks = tok_offsets[l]..tok_offsets[l + 1];
         if !toks.is_empty()
-            && cfg.nfa.scan_tokens(cfg.table, stream, toks.clone(), 0)
+            && find_hit(stream, toks.clone(), 0).is_some()
             && rlen_buf.is_none_or(|rb| verify_row(stream, rb[l] as usize, toks))
         {
             bits |= 1u64 << l;
@@ -969,8 +1000,8 @@ fn scan_direct_nfa_remaining_lanes(
     bits
 }
 
-#[inline]
-fn scan_direct_nfa_group_resumable(
+#[inline(always)]
+fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
     cfg: &NfaScanBase<'_>,
     stream: &[u8],
     (rlen_buf, tok_offsets): (
@@ -978,13 +1009,10 @@ fn scan_direct_nfa_group_resumable(
         &[usize; PACKED_GROUP_SIZE + 1],
     ),
     (active, glen, mut pre_hit): (u64, usize, Option<(usize, usize)>),
+    find_hit: &mut impl FnMut(&[u8], Range<usize>, u32) -> Option<usize>,
     verify_row: &mut impl FnMut(&[u8], usize, Range<usize>) -> bool,
 ) -> u64 {
     let group_end = tok_offsets[glen];
-    let chunk_max = match cfg.table.width() {
-        SymbolWidth::U8 => 8,
-        SymbolWidth::U12 => 4,
-    };
     let mut bits = 0u64;
     let mut hits_in_group = 0u32;
     let mut start_lane = active.trailing_zeros() as usize;
@@ -996,10 +1024,7 @@ fn scan_direct_nfa_group_resumable(
             if scan_start >= group_end {
                 break;
             }
-            let Some(hit) = cfg
-                .nfa
-                .scan_tokens_find(cfg.table, stream, scan_start..group_end, 0)
-            else {
+            let Some(hit) = find_hit(stream, scan_start..group_end, 0) else {
                 break;
             };
             (scan_start, hit)
@@ -1014,12 +1039,17 @@ fn scan_direct_nfa_group_resumable(
         let len_ok = rlen_buf.is_none_or(|rb| rb[lane] >= cfg.min_row_len);
         if ((active >> lane) & 1) != 0 && len_ok {
             let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-            // `scan_tokens_find` steps up to `chunk_max` tokens per chunk and returns the chunk
-            // start. Only when `scan_start == toks.start` AND `hit_tok + chunk_max <= toks.end`
-            // is the hitting chunk guaranteed to lie strictly inside this row with zero cross-row
-            // state.
-            let nfa_ok = (scan_start == toks.start && hit_tok + chunk_max <= toks.end)
-                || cfg.nfa.scan_tokens(cfg.table, stream, toks.clone(), 0);
+            // `find_hit` returns the exact token where the match completed. Because every phrase
+            // is >= 1 byte, a match of length `m` completing at `hit_tok` uses at most `m` tokens
+            // (`hit_tok - (m - 1) ..= hit_tok`). Thus the match is guaranteed intra-row (zero
+            // cross-row state) whenever `scan_start == toks.start`, `hit_tok >= toks.start + m - 1`,
+            // or the hitting token itself is `START_HIT`.
+            let hit_code = super::scan::read_sym_tok::<IS_U8>(stream, hit_tok);
+            let max_prev_toks = cfg.nfa.pattern_len().saturating_sub(1);
+            let nfa_ok = scan_start == toks.start
+                || hit_tok >= toks.start + max_prev_toks
+                || cfg.nfa.is_start_hit(hit_code)
+                || find_hit(stream, toks.clone(), 0).is_some();
             if nfa_ok && rlen_buf.is_none_or(|rb| verify_row(stream, rb[lane] as usize, toks)) {
                 bits |= 1u64 << lane;
                 hits_in_group += 1;
@@ -1032,14 +1062,15 @@ fn scan_direct_nfa_group_resumable(
         if next_mask == 0 {
             break;
         }
-        // Dense-group bailout: after 4 hits in one 64-row group, the group is high-selectivity
-        // (> 6%), so per-row `scan_tokens` avoids repeated `partition_point` + chunk re-scans.
-        if hits_in_group >= 4 {
+        // Dense-group bailout: after 16 hits in one 64-row group (25% selectivity), per-row
+        // `find_hit` avoids repeated `partition_point` lookups across dense groups.
+        if hits_in_group >= 16 {
             bits |= scan_direct_nfa_remaining_lanes(
                 cfg,
                 stream,
                 (rlen_buf, tok_offsets),
                 next_mask,
+                find_hit,
                 verify_row,
             );
             break;

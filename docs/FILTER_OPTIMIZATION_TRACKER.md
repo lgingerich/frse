@@ -31,7 +31,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `done` | `350.7 µs / 1.23 ms / 256.8 µs / 17.7 µs` | `7.20 µs / 346.6 µs / 71.7 µs / 12.8 µs` | **`-97.9%` / `-71.8%` / `-72.1%` / `-27.9%`** |
 | 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs`, `page/filter/eq_in.rs`, `page/filter/contains.rs`, `codecs/symbol/query.rs` | `*/delta16_symbol` | `done` | `35.7 µs / 169.9 µs / 52.6 µs / 72.6 µs / 194.2 µs` | `10.9 µs / 61.3 µs / 23.4 µs / 36.1 µs / 144.7 µs` | **`-69.6%` / `-63.9%` / `-55.5%` / `-50.3%` / `-25.5%`** |
 | 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs`, `page/filter/{eq_in,fallback,like}.rs` | `*/radix_*` | `done` | `357.6 µs / 85.1 µs / 52.1 µs / 87.1 µs / 117.3 µs` | `81.7 µs / 32.5 µs / 24.4 µs / 43.0 µs / 63.1 µs` | **`-77.1%` / `-61.8%` / `-53.1%` / `-50.6%` / `-46.1%`** |
-| 10 | **`Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)** | `codecs/symbol/query.rs` | `*/direct_symbol` | `pending` | — | — | — |
+| 10 | **`Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)** | `codecs/symbol/query.rs`, `codecs/symbol/decode.rs`, `page/filter/{contains,eq_in,scan,prefix_suffix}.rs` | `*/direct_symbol`, `scope/selection_mask_50pct_contains` | `done` | `96.8 µs / 82.2 µs / 202.7 µs / 67.9 µs / 24.7 µs` | `46.6 µs / 41.7 µs / 152.6 µs / 56.1 µs / 22.7 µs` | **`-51.9%` / `-49.3%` / `-24.7%` / `-17.4%` / `-7.9%`** |
 | 11 | **Decoded Fallback & `RowLz` / `Raw` Scanners** | `page/filter/fallback.rs` | `*/row_lz`, `*/raw` | `pending` | — | — | — |
 | 12 | **Page-Level Pruning (`PagePruner`) & `compute_min_max`** | `page/prune.rs` | `prune/*` | `pending` | — | — | — |
 
@@ -395,12 +395,39 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 10. `Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)
-- **Files:** `crates/frse/src/codecs/symbol/query.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/codecs/symbol/query.rs`, `crates/frse/src/codecs/symbol/decode.rs`, `crates/frse/src/page/filter/contains.rs`, `crates/frse/src/page/filter/eq_in.rs`, `crates/frse/src/page/filter/scan.rs`, `crates/frse/src/page/filter/prefix_suffix.rs`
+- **Status:** Done
+- **Baseline (`item10-ab.a`, `item10-scope-ab.a`, `item10-d16-ab4.a`, 6 rounds paired A/B, `--allow-noisy` due to macOS background daemons / sandboxed `ps`):**
+  - `contains_short/direct_symbol`: `10.83 GB/s (96.81 us)` | `contains_long`: `7.14 GB/s (146.82 us)`
+  - `scope/selection_mask_50pct_contains`: `12.76 GB/s (82.21 us)` | `scope/row_range_unaligned_eq`: `72.63 GB/s (14.44 us)`
+  - `like_complex/direct_symbol`: `5.17 GB/s (202.66 us)` | `like_simple`: `81.70 GB/s (12.83 us)`
+  - `in_large/direct_symbol`: `15.43 GB/s (67.94 us)` | `in_small`: `42.51 GB/s (24.67 us)`
+  - `eq/direct_symbol`: `73.21 GB/s (14.32 us)` | `eq_ci`: `73.38 GB/s (14.29 us)` | `ne`: `72.98 GB/s (14.37 us)`
+  - `starts_with/direct_symbol`: `82.03 GB/s (12.78 us)` | `ends_with`: `81.43 GB/s (12.88 us)`
+  - `range_lt/direct_symbol`: `62.53 GB/s (16.77 us)` | `range_between`: `54.14 GB/s (19.37 us)`
+  - `contains_short/delta16_symbol`: `7.31 GB/s (143.38 us)`
+- **Profile / Hotspots:**
+  - `contains_short/direct_symbol` (`82.5%`), `contains_long/direct_symbol` (`53.6%`), `like_complex/direct_symbol` (`53.3%`), and `scope/selection_mask_50pct_contains` (`78.2%`): dominated by `<NfaFilter>::scan_tokens_find`, which dynamically dispatched `SymbolWidth` + `U12` tier on every group/row call and triggered `START_EMIT` on common first bytes (e.g., `'"'` in `"status":500` occurring every 3–5 JSON tokens, defeating forward `start_flags` chunk-skipping).
+  - `in_large/direct_symbol`: `22.8%` `filter_in_direct_symbol::{closure#3}` + `20.1%` `filter_in_values` + `14.8%` `SymbolTable::decode_head16` (per-row `SymbolWidth` + `dispatch_u12_tier!` + re-reading token 0).
+  - `eq/direct_symbol`: `30.7%` `util::wire` (`ROW_LENS` + `TOK_LENS` unpacking) + `13.9%` `unpack_group_tok_offsets` + `13.3%` `filter_eq_direct_residual` (unhoisted `SymbolWidth` in `scan_direct_symbol_verdicts`).
+- **Assembly Findings:**
+  - Baseline `<NfaFilter>::scan_tokens_find` (`1,821` instructions, `310` branches) dispatched `SymbolWidth` + `U12` tier per call. Replacing it in production with width/tier-hoisted `<NfaFilter>::scan_u8_find_simd::<Neon>` (`1,870` bytes across `One`/`Two`/`Four`/`Bitset` specialized 32B/16B SIMD loops) and out-of-line `<NfaFilter>::verify_u8_anchor` (`146` bytes) / `<NfaFilter>::verify_u12_anchor::<N>` (`161–171` bytes) kept the 32B SIMD anchor-skip loop spill-free and branch-light.
+  - Keeping `scan_u8_find` and `scan_u12_tier_short_find` separate for short `Delta16` per-row tails preserved branchless 4/2/1-token execution with zero regression on `delta16_symbol`.
+- **Changes & Verified Delta (`item10-ab`, `item10-scope-ab`, `item10-d16-ab4`, 6 rounds paired A/B vs `item10-before`):**
+  - Added rarest-position anchor selection (`nfa_cover_mask` + `populate_nfa_anchors`, packing `ANCHOR_FLAG` into `start_flags` bit 2 and building `u8_anchor_bitset`/`u8_anchors`) to `NfaFilter` (`codecs/symbol/query.rs`), pruning impossible patterns when any position has 0 covering symbols.
+  - Added `U8NfaSimd` (`One`/`Two`/`Four` `simd_eq` + 256-bit `concat_swizzle_dyn`/`swizzle_dyn` `Bitset`) with 32B/16B + overlapping-16B-tail `scan_u8_find_simd` and aligned 8-token (12B) `scan_u12_tier_aligned8`, plus out-of-line `[anchor - k .. anchor + m - k)` window verifiers with early exit on `pos >= anchor_idx && state == 0`.
+  - Hoisted `SymbolWidth` (`U8NfaSimd` / `dispatch_u12_tier!`) outside the group loop in `run_direct_nfa_group_loop` (`page/filter/contains.rs`), added exact-token intra-row proof (`hit_tok >= toks.start + pattern_len - 1 || is_start_hit`), and raised dense-group bailout from 4 to 16 hits.
+  - Added width-hoisted `scan_symbol_eq_verdicts` (retaining `ROW_LENS` `LenRange::exact` prefilter) and `scan_in_direct_symbol_width` + `SymbolTable::decode_head16_from_first::<IS_U8>` (`codecs/symbol/decode.rs`, `page/filter/eq_in.rs`), deleting dead `decode_head16`, `decode_head16_u12`, and `TokenProbe` (`page/filter/scan.rs`, `prefix_suffix.rs`).
+  - **Paired A/B deltas vs `item10-before` (zero regressions across all 13 `direct_symbol`, 5 `scope`, and `delta16_symbol` benchmarks):**
+    - `contains_short/direct_symbol`: `96.81 → 46.55 us` (**`-51.9%`**, 2.08×, `22.53 GB/s`)
+    - `scope/selection_mask_50pct_contains`: `82.21 → 41.70 us` (**`-49.3%`**, 1.97×, `25.15 GB/s`)
+    - `like_complex/direct_symbol`: `202.66 → 152.59 us` (**`-24.7%`**, 1.33×, `6.87 GB/s`)
+    - `in_large/direct_symbol`: `67.94 → 56.12 us` (**`-17.4%`**, 1.21×, `18.69 GB/s`)
+    - `in_small/direct_symbol`: `24.67 → 22.72 us` (**`-7.9%`**, `46.16 GB/s`)
+    - `contains_long/direct_symbol`: `146.82 → 137.99 us` (**`-6.0%`**, `7.60 GB/s`)
+    - `scope/row_range_unaligned_eq`: `14.44 → 14.15 us` (**`-2.0%`**, `74.08 GB/s`)
+    - `ne/direct_symbol`: `14.37 → 14.11 us` (**`-1.8%`**, `74.31 GB/s`) | `eq`: `14.32 → 14.11 us` (`-1.5% ~`) | `eq_ci`: `14.29 → 14.14 us` (`-1.0% ~`)
+    - `contains_short/delta16_symbol`: `143.38 → 148.15 us` (`+3.3% ~`, noise floor)
 
 ---
 

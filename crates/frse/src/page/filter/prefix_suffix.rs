@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use super::delta16::delta16_supports_lcp_scan;
 use super::scan::{
-    FramedScan, LenRange, PageScan, TokenProbe, ascii_ci_word4, ascii_ci_word8, bytes_eq,
+    FramedScan, LenRange, PageScan, ascii_ci_word4, ascii_ci_word8, bytes_eq,
     has_prefix_needle_overlap, read_sym_tok, should_build_symbol_verdicts, with_query_scratch,
 };
 use crate::codecs::Verdict;
@@ -366,16 +366,12 @@ impl FramedScan<'_> {
             );
         }
         let cp_plus_suf = cp.len().saturating_add(suffix.len());
-        self.scan_direct_symbol_verdicts(
+        self.scan_direct_symbol_last_verdicts(
             out,
-            (
-                TokenProbe::Last,
-                false,
-                LenRange {
-                    min: min_len,
-                    max_incl: u32::MAX,
-                },
-            ),
+            LenRange {
+                min: min_len,
+                max_incl: u32::MAX,
+            },
             |t, v| {
                 if ignore_ascii_case {
                     let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);

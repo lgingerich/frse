@@ -11,8 +11,8 @@ use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
 };
 use super::scan::{
-    DictHitShape, FramedScan, LenRange, PageScan, TokenProbe, ascii_ci_word8, bytes_eq,
-    classify_dict_hits, unpack_group_and_filter_len, with_query_scratch,
+    DictHitShape, FramedScan, LenRange, PageScan, ascii_ci_word8, bytes_eq, classify_dict_hits,
+    read_sym_tok, should_build_symbol_verdicts, unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::radix::RadixExceptions;
@@ -24,7 +24,7 @@ use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
 use crate::page::repr::{
     FramedPage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RADIX_MULTI_PREFIX_MAX,
-    RadixGroupCtx, RadixMultiPrefixView,
+    RadixGroupCtx, RadixMultiPrefixView, SymbolPayloadView,
 };
 use crate::util::bitmap::{BITMAP_WORD_BITS, set_bit};
 use crate::util::bytes::ascii_lower_word;
@@ -130,6 +130,85 @@ struct PreparedInBody<'b> {
     stripped: Vec<&'b [u8]>,
 }
 
+fn scan_symbol_eq_direct(
+    scan: FramedScan<'_>,
+    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+    target_len: u32,
+    out: &mut [u64],
+    mut check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
+) {
+    let len_range = LenRange::exact(target_len);
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+    for (g, out_word) in scan.groups(out) {
+        let active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+        if cand == 0 {
+            continue;
+        }
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+        let mut bits = 0u64;
+        while cand != 0 {
+            let lane = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            let s = tok_offsets[lane];
+            let e = tok_offsets[lane + 1];
+            if check_row(table, sym_view.stream, s..e) {
+                bits |= 1u64 << lane;
+            }
+        }
+        *out_word = bits;
+    }
+}
+
+/// Width-hoisted first-token verdict scan for `Direct + Symbol` `eq` / `eq_ci` / `ne`: filters
+/// each group by `LenRange::exact(target_len)` first (skipping `TOK_LENS` unpacking on groups with
+/// zero length matches), then probes `vbuf` with `SymbolWidth::U8` vs `U12` hoisted outside the loop.
+#[inline(always)]
+fn scan_symbol_eq_verdicts<const IS_U8: bool>(
+    scan: FramedScan<'_>,
+    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+    (target_len, vbuf): (u32, &[Verdict]),
+    out: &mut [u64],
+    mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
+) {
+    let stream = sym_view.stream;
+    let len_range = LenRange::exact(target_len);
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+    for (g, out_word) in scan.groups(out) {
+        let active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+        if cand == 0 {
+            continue;
+        }
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+        let mut bits = 0u64;
+        while cand != 0 {
+            let lane = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            let s = tok_offsets[lane];
+            let e = tok_offsets[lane + 1];
+            match vbuf[read_sym_tok::<IS_U8>(stream, s)] {
+                Verdict::Reject => {}
+                Verdict::Accept => bits |= 1u64 << lane,
+                Verdict::Undecided => {
+                    if check_undecided(table, stream, s..e) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            }
+        }
+        *out_word = bits;
+    }
+}
+
 impl FramedScan<'_> {
     fn filter_eq_direct_symbol(
         self,
@@ -138,25 +217,59 @@ impl FramedScan<'_> {
         ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        self.scan_direct_symbol_verdicts(
-            out,
-            (TokenProbe::First, true, LenRange::exact(target_len)),
-            |t, v| {
-                let _ = if ignore_ascii_case {
-                    t.build_eq_ignore_ascii_case_verdicts(body_needle, v)
-                } else {
-                    t.build_eq_verdicts(body_needle, v)
-                };
-            },
-            |_, _, _, _| None,
-            |t, s, _, toks| {
-                if ignore_ascii_case {
-                    t.early_exit_eq::<true>(s, toks, body_needle)
-                } else {
-                    t.early_exit_eq::<false>(s, toks, body_needle)
-                }
-            },
-        )
+        let ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } = self.fp.layout.residuals
+        else {
+            unreachable!("filter_eq_direct_symbol requires ResidualLayout::Symbol");
+        };
+        let lens = self.fp.row_lens()?;
+        let sym_view = self.fp.symbol_view(payload)?;
+        let max_active = self.max_active_rows();
+        let check_row = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
+            if ignore_ascii_case {
+                t.early_exit_eq::<true>(s, toks, body_needle)
+            } else {
+                t.early_exit_eq::<false>(s, toks, body_needle)
+            }
+        };
+        self.fp.with_symbol_table(symbol_table, |table| {
+            if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
+                scan_symbol_eq_direct(self, (table, sym_view, lens), target_len, out, check_row);
+                return;
+            }
+            with_query_scratch(
+                |s| &s.verdicts,
+                |vbuf| {
+                    let _ = if ignore_ascii_case {
+                        table.build_eq_ignore_ascii_case_verdicts(body_needle, vbuf)
+                    } else {
+                        table.build_eq_verdicts(body_needle, vbuf)
+                    };
+                    if vbuf.iter().all(|&v| v == Verdict::Reject) {
+                        return;
+                    }
+                    match table.width() {
+                        SymbolWidth::U8 => scan_symbol_eq_verdicts::<true>(
+                            self,
+                            (table, sym_view, lens),
+                            (target_len, vbuf),
+                            out,
+                            check_row,
+                        ),
+                        SymbolWidth::U12 => scan_symbol_eq_verdicts::<false>(
+                            self,
+                            (table, sym_view, lens),
+                            (target_len, vbuf),
+                            out,
+                            check_row,
+                        ),
+                    }
+                },
+            );
+        });
+        Ok(())
     }
 
     fn filter_eq_direct_residual(
@@ -444,6 +557,13 @@ impl FramedScan<'_> {
         needles: &[&[u8]],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
+        let ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } = self.fp.layout.residuals
+        else {
+            unreachable!("filter_in_direct_symbol requires ResidualLayout::Symbol");
+        };
         let cp_len_u32 = self.fp.cp_len();
         let Some(PreparedInBody {
             has_empty,
@@ -459,6 +579,11 @@ impl FramedScan<'_> {
         else {
             return Ok(());
         };
+        let lens = self.fp.row_lens()?;
+        if !len_range.is_any() && lens.constant_value().is_some_and(|c| !len_range.matches(c)) {
+            return Ok(());
+        }
+        let sym_view = self.fp.symbol_view(payload)?;
         let index = PrefixNeedleIndex::<IGNORE_ASCII_CASE>::new(body_needles);
         let full_set = matches!(index.mode(), PrefixIndexMode::Colliding)
             .then(|| NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles));
@@ -470,39 +595,107 @@ impl FramedScan<'_> {
         {
             return Ok(());
         }
+        let max_active = self.max_active_rows();
+        self.fp.with_symbol_table(symbol_table, |table| {
+            let use_verdicts = should_build_symbol_verdicts(max_active, table.symbol_count());
+            with_query_scratch(
+                |s| &s.verdicts,
+                |vbuf| {
+                    if use_verdicts {
+                        let _ = table.build_in_verdicts::<IGNORE_ASCII_CASE>(&heads, vbuf);
+                        if !has_empty && !has_exact_cp && vbuf.iter().all(|&v| v == Verdict::Reject)
+                        {
+                            return;
+                        }
+                    }
+                    let head_v: &[Verdict] = if use_verdicts { vbuf.as_slice() } else { &[] };
+                    let views = (table, sym_view, lens);
+                    let cfg = (cp_len_u32, has_empty, has_exact_cp, len_range);
+                    let verdicts = (head_v, tail_verdicts.as_slice());
+                    let ctx = (body_needles, &index, full_set.as_ref());
+                    match table.width() {
+                        SymbolWidth::U8 => self
+                            .scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
+                                views, cfg, verdicts, ctx, out,
+                            ),
+                        SymbolWidth::U12 => self
+                            .scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
+                                views, cfg, verdicts, ctx, out,
+                            ),
+                    }
+                },
+            );
+        });
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn scan_in_direct_symbol_width<const IS_U8: bool, const IGNORE_ASCII_CASE: bool>(
+        self,
+        (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+        (cp_len_u32, has_empty, has_exact_cp, len_range): (u32, bool, bool, LenRange),
+        (head_v, tail_v): (&[Verdict], &[Verdict]),
+        (body_needles, index, full_set): (
+            &[&[u8]],
+            &PrefixNeedleIndex<'_, IGNORE_ASCII_CASE>,
+            Option<&NeedleSet<'_, IGNORE_ASCII_CASE>>,
+        ),
+        out: &mut [u64],
+    ) {
+        let stream = sym_view.stream;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
         let (mut head_buf, mut row_buf) = ([0u8; 32], Vec::new());
-        self.scan_direct_symbol_verdicts(
-            out,
-            (TokenProbe::First, !has_empty && !has_exact_cp, len_range),
-            |t, v| {
-                let _ = t.build_in_verdicts::<IGNORE_ASCII_CASE>(&heads, v);
-            },
-            |_, _, rlen, _| {
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+            if cand == 0 {
+                continue;
+            }
+            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+            let mut bits = 0u64;
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let rlen = rlen_buf[lane];
                 if rlen == 0 {
-                    Some(has_empty)
-                } else if cp_len_u32 > 0 && rlen == cp_len_u32 {
-                    Some(has_exact_cp)
-                } else if rlen < cp_len_u32 || !index.may_match_len((rlen - cp_len_u32) as usize) {
-                    Some(false)
-                } else {
-                    None
+                    if has_empty {
+                        bits |= 1u64 << lane;
+                    }
+                    continue;
                 }
-            },
-            |t, s, rlen, toks| {
-                if !tail_verdicts.is_empty()
-                    && tail_verdicts[t.token_at(s, toks.end - 1)] == Verdict::Reject
+                if cp_len_u32 > 0 && rlen <= cp_len_u32 {
+                    if rlen == cp_len_u32 && has_exact_cp {
+                        bits |= 1u64 << lane;
+                    }
+                    continue;
+                }
+                let blen_u32 = rlen - cp_len_u32;
+                if !index.may_match_len(blen_u32 as usize) {
+                    continue;
+                }
+                let s = tok_offsets[lane];
+                let e = tok_offsets[lane + 1];
+                let first_tok = read_sym_tok::<IS_U8>(stream, s);
+                if (!head_v.is_empty() && head_v[first_tok] == Verdict::Reject)
+                    || (!tail_v.is_empty()
+                        && tail_v[read_sym_tok::<IS_U8>(stream, e - 1)] == Verdict::Reject)
                 {
-                    return false;
+                    continue;
                 }
-                eval_in_direct_symbol_row(
-                    (t, s, rlen - cp_len_u32, toks),
-                    body_needles,
-                    &index,
-                    full_set.as_ref(),
+                if eval_in_direct_symbol_row_width::<IS_U8, IGNORE_ASCII_CASE>(
+                    (table, stream, first_tok, blen_u32, s..e),
+                    (body_needles, index, full_set),
                     (&mut head_buf, &mut row_buf),
-                )
-            },
-        )
+                ) {
+                    bits |= 1u64 << lane;
+                }
+            }
+            *out_word = bits;
+        }
     }
 
     fn filter_in_direct_row_lz<const IGNORE_ASCII_CASE: bool>(
@@ -1352,35 +1545,47 @@ fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
     (has_empty, has_exact_cp, stripped)
 }
 
-#[inline]
-fn eval_in_direct_symbol_row<const IGNORE_ASCII_CASE: bool>(
-    (t, s, blen_u32, toks): (&SymbolTable, &[u8], u32, Range<usize>),
-    body_needles: &[&[u8]],
-    index: &PrefixNeedleIndex<'_, IGNORE_ASCII_CASE>,
-    full_set: Option<&NeedleSet<'_, IGNORE_ASCII_CASE>>,
+#[inline(always)]
+fn eval_in_direct_symbol_row_width<const IS_U8: bool, const IGNORE_ASCII_CASE: bool>(
+    (table, stream, first_tok, blen_u32, toks): (&SymbolTable, &[u8], usize, u32, Range<usize>),
+    (body_needles, index, full_set): (
+        &[&[u8]],
+        &PrefixNeedleIndex<'_, IGNORE_ASCII_CASE>,
+        Option<&NeedleSet<'_, IGNORE_ASCII_CASE>>,
+    ),
     (head_buf, row_buf): (&mut [u8; 32], &mut Vec<u8>),
 ) -> bool {
     let blen = blen_u32 as usize;
     match index.mode() {
+        PrefixIndexMode::Hashed(ht) => {
+            let prefix_len = blen.min(16);
+            table.decode_head16_from_first::<IS_U8>(
+                stream,
+                first_tok,
+                toks.start + 1..toks.end,
+                prefix_len,
+                head_buf,
+            );
+            let head16 = pack_head16::<IGNORE_ASCII_CASE>(&head_buf[..prefix_len]);
+            ht.probe_head16(head16, blen_u32, |bn| {
+                table.early_exit_eq::<IGNORE_ASCII_CASE>(stream, toks.clone(), bn)
+            })
+        }
+        PrefixIndexMode::Linear => body_needles.iter().any(|&bn| {
+            bn.len() == blen && table.early_exit_eq::<IGNORE_ASCII_CASE>(stream, toks.clone(), bn)
+        }),
         PrefixIndexMode::Colliding => {
             let set = full_set.expect("colliding PrefixNeedleIndex builds NeedleSet");
             let pad = usize::from(PHRASE_LEN_MAX);
             if row_buf.len() < blen + pad {
                 row_buf.resize(blen + pad, 0);
             }
-            let _ = t.decode_random_access_tokens::<false>(s, toks, &mut row_buf[..blen + pad]);
+            let _ = table.decode_random_access_tokens::<false>(
+                stream,
+                toks,
+                &mut row_buf[..blen + pad],
+            );
             set.contains(&row_buf[..blen])
-        }
-        PrefixIndexMode::Linear => body_needles.iter().any(|&bn| {
-            bn.len() == blen && t.early_exit_eq::<IGNORE_ASCII_CASE>(s, toks.clone(), bn)
-        }),
-        PrefixIndexMode::Hashed(table) => {
-            let prefix_len = blen.min(16);
-            t.decode_head16(s, toks.clone(), prefix_len, head_buf);
-            let head16 = pack_head16::<IGNORE_ASCII_CASE>(&head_buf[..prefix_len]);
-            table.probe_head16(head16, blen_u32, |bn| {
-                t.early_exit_eq::<IGNORE_ASCII_CASE>(s, toks.clone(), bn)
-            })
         }
     }
 }
