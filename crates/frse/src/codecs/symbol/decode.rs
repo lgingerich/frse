@@ -144,7 +144,8 @@ impl SymbolTable {
         if tokens.is_empty() || self.body_count == 0 {
             return 0;
         }
-        let (written_prefix, rest_tokens) = self.decode_prefix_long_token0(payload, tokens, target);
+        let (written_prefix, rest_tokens) =
+            self.decode_prefix_long_token0(ScalarEmitter, payload, tokens, target);
         let decoded_len = written_prefix
             + self.decode_stream::<EXACT, _>(
                 ScalarEmitter,
@@ -162,10 +163,12 @@ impl SymbolTable {
     }
 
     /// Emit optional token-0 `LongPrefix` into `target` (clamped to `target.len()`), returning
-    /// `(bytes_written, remaining_tokens)`.
+    /// If `tokens` begins with a token-0 `LongPrefix` (`code >= body_count`), copy it into
+    /// `target` via `emitter` and return `(bytes_written, remaining_tokens)`.
     #[inline(always)]
-    fn decode_prefix_long_token0(
+    fn decode_prefix_long_token0<E: PhraseEmitter>(
         &self,
+        emitter: E,
         payload: &[u8],
         tokens: Range<usize>,
         target: &mut [u8],
@@ -180,31 +183,7 @@ impl SymbolTable {
         }
         let prefix = self.long_prefix(tok0 - body_count);
         let take = prefix.len().min(target.len());
-        target[..take].copy_from_slice(&prefix[..take]);
-        (take, tokens.start + 1..tokens.end)
-    }
-
-    /// SIMD variant of [`Self::decode_prefix_long_token0`] using inline 16-byte vector stores
-    /// instead of libc `memmove`.
-    #[inline(always)]
-    fn decode_prefix_long_token0_simd<S: Simd>(
-        &self,
-        simd: S,
-        payload: &[u8],
-        tokens: Range<usize>,
-        target: &mut [u8],
-    ) -> (usize, Range<usize>) {
-        if !self.has_long_prefixes() {
-            return (0, tokens);
-        }
-        let tok0 = self.token_at(payload, tokens.start);
-        let body_count = usize::from(self.body_count);
-        if tok0 < body_count {
-            return (0, tokens);
-        }
-        let prefix = self.long_prefix(tok0 - body_count);
-        let take = prefix.len().min(target.len());
-        copy_long_prefix_simd(simd, &prefix[..take], &mut target[..take]);
+        emitter.copy_slice(&prefix[..take], &mut target[..take]);
         (take, tokens.start + 1..tokens.end)
     }
 
@@ -222,7 +201,8 @@ impl SymbolTable {
         if tokens.is_empty() || target.is_empty() || self.body_count == 0 {
             return 0;
         }
-        let (written_prefix, rest_tokens) = self.decode_prefix_long_token0(payload, tokens, target);
+        let (written_prefix, rest_tokens) =
+            self.decode_prefix_long_token0(ScalarEmitter, payload, tokens, target);
         let target_rest = &mut target[written_prefix..];
         if target_rest.is_empty() || rest_tokens.is_empty() {
             return written_prefix;
@@ -424,9 +404,11 @@ impl SymbolTable {
         if tokens.is_empty() || self.body_count == 0 {
             return;
         }
-        let (written_prefix, rest_tokens) = self.decode_prefix_long_token0(payload, tokens, target);
+        let emitter = SimdEmitter(simd);
+        let (written_prefix, rest_tokens) =
+            self.decode_prefix_long_token0(emitter, payload, tokens, target);
         let _ = self.decode_stream::<true, _>(
-            SimdEmitter(simd),
+            emitter,
             payload,
             rest_tokens,
             &mut target[written_prefix..],
@@ -519,8 +501,8 @@ impl SymbolTable {
                     continue;
                 }
                 let (lp_written, rest) = if HAS_LP {
-                    self.decode_prefix_long_token0_simd(
-                        simd,
+                    self.decode_prefix_long_token0(
+                        emitter,
                         payload,
                         toks,
                         &mut output[body_start..row_end],
@@ -652,8 +634,8 @@ impl SymbolTable {
                 continue;
             }
             let (lp_written, rest) = if HAS_LP {
-                self.decode_prefix_long_token0_simd(
-                    simd,
+                self.decode_prefix_long_token0(
+                    SimdEmitter(simd),
                     payload,
                     toks,
                     &mut outs[k][body_start..r_end],
@@ -721,8 +703,8 @@ impl SymbolTable {
             return;
         }
         let (lp_written, rest) = if HAS_LP {
-            self.decode_prefix_long_token0_simd(
-                simd,
+            self.decode_prefix_long_token0(
+                SimdEmitter(simd),
                 payload,
                 toks,
                 &mut output[body_start..row_bytes.end],
@@ -1142,6 +1124,7 @@ fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], bit_shift: usize) -> [usize; 
 /// (`ScalarEmitter`) or `u8x16` SIMD stores (`SimdEmitter`).
 trait PhraseEmitter: Copy {
     fn store_16(self, phrase: &[u8; 16], target: &mut [u8]);
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]);
 }
 
 #[derive(Clone, Copy)]
@@ -1152,6 +1135,11 @@ impl PhraseEmitter for ScalarEmitter {
     fn store_16(self, phrase: &[u8; 16], target: &mut [u8]) {
         target[..16].copy_from_slice(phrase);
     }
+
+    #[inline(always)]
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
+        dst.copy_from_slice(src);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1161,6 +1149,11 @@ impl<S: Simd> PhraseEmitter for SimdEmitter<S> {
     #[inline(always)]
     fn store_16(self, phrase: &[u8; 16], target: &mut [u8]) {
         u8x16::from_slice(self.0, phrase).store_slice(&mut target[..16]);
+    }
+
+    #[inline(always)]
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
+        copy_long_prefix_simd(self.0, src, dst);
     }
 }
 
@@ -1811,11 +1804,6 @@ mod tests {
                                 return 0;
                             }
                             let take = (row_toks.len() - cursor).min(64);
-                            buf[0] = row_toks[cursor].start;
-                            for i in 0..take {
-                                buf[i] = row_toks[cursor + i].start;
-                                buf[i + 1] = row_toks[cursor + i].end;
-                            }
                             // Only feed contiguous single-row chunks when empty rows break contiguity.
                             let mut n = 0usize;
                             while n < take && cursor + n < row_toks.len() {

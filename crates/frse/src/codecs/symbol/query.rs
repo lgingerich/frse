@@ -309,8 +309,7 @@ pub(crate) enum U12NfaSimd<S: Simd> {
     /// Three or four anchor symbols (`4` `u16x8::simd_eq` + `3` ORs per 8 unpacked tokens).
     Four(u16x8<S>, u16x8<S>, u16x8<S>, u16x8<S>),
     /// Two-projection 256-bit SIMD Bloom filter (`code & 0xFF` and `code >> 4`) over 16 unpacked
-    /// `U12` tokens (24 bytes) at a time. Used only when `pop_lo * pop_hi <= U12_BLOOM_MAX_PRODUCT`
-    /// (`<= 3%` per-token false-positive rate, so `>= 62%` of 16-token chunks skip completely).
+    /// `U12` tokens (24 bytes) at a time. Used only when `pop_lo * pop_hi <= U12_BLOOM_MAX_PRODUCT`.
     Bloom(U12BloomRegs<S>),
     /// Too many anchors for the 2-projection Bloom filter; fall back to scalar `start_flags`
     /// 8-token table lookups (`scan_u12_tier_aligned8`).
@@ -426,6 +425,14 @@ impl<'a> NfaFilter<'a> {
     #[must_use]
     pub(crate) const fn pattern_len(&self) -> usize {
         self.pattern_len as usize
+    }
+
+    /// True when no match can occur from `state == 0` (either no starter symbol or some pattern
+    /// byte has zero covering symbols in the dictionary).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn no_start_symbols(&self) -> bool {
+        self.no_start_symbols
     }
 
     /// Returns `true` iff symbol `code` contains the full tracked pattern within itself
@@ -1846,13 +1853,10 @@ impl SymbolTable {
         buffer
     }
 
-    /// Select the rarest contiguous [`NFA_PATTERN_LEN_MAX`]-byte prefilter window of a long
-    /// `needle` (`needle.len() > NFA_PATTERN_LEN_MAX`) using per-byte frequencies across this
-    /// symbol table, avoiding windows already contained in `cp`.
-    #[must_use]
-    /// Select the rarest `NFA_PATTERN_LEN_MAX`-byte window of `needle` (preferring windows absent
+    /// Select the rarest [`NFA_PATTERN_LEN_MAX`]-byte window of `needle` (preferring windows absent
     /// from `cp`) in a single pass over the dictionary, returning `None` immediately when any
     /// byte of `needle` is absent from both `cp` and the dictionary.
+    #[must_use]
     pub(crate) fn select_rarest_nfa_window<'n>(
         &self,
         cp: &[u8],
@@ -2234,7 +2238,7 @@ impl SymbolTable {
             anchor_count: anchors_info.anchor_count,
             state_mask,
             pattern_len: narrow(pattern_len),
-            anchor_pos: narrow(anchors_info.anchor_pos),
+            anchor_pos: anchors_info.anchor_pos,
             no_start_symbols: !any_start_symbol || anchors_info.min_count == 0,
             u12_bloom_eligible: anchors_info.u12_bloom_eligible,
         }
@@ -2242,7 +2246,7 @@ impl SymbolTable {
 }
 
 struct NfaAnchorsInfo {
-    anchor_pos: usize,
+    anchor_pos: u8,
     min_count: u16,
     bloom_lo: [u8; 32],
     bloom_hi: [u8; 32],
@@ -2312,7 +2316,7 @@ fn populate_nfa_anchors(
         false
     };
     NfaAnchorsInfo {
-        anchor_pos,
+        anchor_pos: narrow(anchor_pos),
         min_count,
         bloom_lo,
         bloom_hi,

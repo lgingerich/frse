@@ -418,13 +418,11 @@ impl FramedScan<'_> {
                             } else {
                                 table.build_nfa_filter(nfa_window, masks, starts)
                             };
-                            let cfg = (
-                                table,
-                                &nfa,
-                                nfa.eval_tail_state(cp),
-                                min_row_len,
-                                self.fp.cp_len(),
-                            );
+                            let init_state = nfa.eval_tail_state(cp);
+                            if init_state == 0 && nfa.no_start_symbols() {
+                                return;
+                            }
+                            let cfg = (table, &nfa, init_state, min_row_len, self.fp.cp_len());
                             let views = (lens, plens, sym_view);
                             if is_exact {
                                 self.run_delta16_nfa_group_loop(cfg, views, out, |_, _, _, c| c);
@@ -603,6 +601,9 @@ impl FramedScan<'_> {
                         } else {
                             nfa.eval_tail_state(cp)
                         };
+                        if init_state == 0 && !cp_contains_window && nfa.no_start_symbols() {
+                            return;
+                        }
                         let base_cfg = NfaScanBase {
                             table,
                             nfa: &nfa,
