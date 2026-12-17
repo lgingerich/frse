@@ -2,11 +2,12 @@ use std::ops::Range;
 
 use fearless_simd::{Level, dispatch};
 
+use super::delta16::scan_delta16_symbol_padded;
 use super::fallback::RowMatcher;
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{FramedScan, LenRange, PageScan, bytes_contains, with_query_scratch};
 use crate::codecs::symbol::{
-    NFA_PATTERN_LEN_MAX, NfaFilter, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
+    NFA_PATTERN_LEN_MAX, NfaFilter, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, dispatch_u12_tier,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -310,17 +311,17 @@ impl FramedScan<'_> {
         let finder = PreparedSubstring::<CI>::new(needle);
         let table = cfg.0;
         let stream = views.2.stream;
+        let mut row_buf = Vec::new();
         dispatch!(Level::new(), simd => {
             let scanner = finder.scanner(simd);
-            let mut matcher = RowMatcher::new(LenRange::ANY, |row| scanner.contains(row));
             self.run_delta16_nfa_group_loop(cfg, views, out, |glen, gbuf, tok_offsets, cand| {
-                matcher.scan_delta16_word(cand, glen, cp, gbuf, |lane, dst| {
-                    let _ = table.decode_random_access_tokens::<true>(
-                        stream,
-                        tok_offsets[lane]..tok_offsets[lane + 1],
-                        dst,
-                    );
-                })
+                scan_delta16_symbol_padded(
+                    (cand, glen, cp),
+                    (table, stream),
+                    (gbuf, tok_offsets),
+                    &mut row_buf,
+                    |row| scanner.contains(row),
+                )
             });
         });
     }
@@ -402,6 +403,28 @@ impl FramedScan<'_> {
     fn run_delta16_nfa_group_loop(
         self,
         cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
+        views: (
+            IndexedPackedU32<'_>,
+            IndexedPackedU32<'_>,
+            SymbolPayloadView<'_>,
+        ),
+        out: &mut [u64],
+        verify_group: impl FnMut(usize, &GroupLens, &[usize; PACKED_GROUP_SIZE + 1], u64) -> u64,
+    ) {
+        let table = cfg.0;
+        match table.width() {
+            SymbolWidth::U8 => {
+                self.run_delta16_nfa_group_loop_width::<true, 256>(cfg, views, out, verify_group);
+            }
+            SymbolWidth::U12 => dispatch_u12_tier!(table.table_capacity(), N => {
+                self.run_delta16_nfa_group_loop_width::<false, N>(cfg, views, out, verify_group);
+            }),
+        }
+    }
+
+    fn run_delta16_nfa_group_loop_width<const IS_U8: bool, const N: usize>(
+        self,
+        cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
             IndexedPackedU32<'_>,
@@ -412,7 +435,8 @@ impl FramedScan<'_> {
     ) {
         let mut gbuf = GroupLens::new();
         let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-        let mut state_at = Vec::with_capacity(256);
+        let mut state_at = vec![0u32; 256];
+        let mut dirty_hi = 0usize;
 
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
@@ -433,12 +457,12 @@ impl FramedScan<'_> {
                 }
                 let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
                     .min((q_start + DELTA16_GROUP_SIZE).min(glen));
-                bits |= scan_delta16_nfa_quarter(
+                bits |= scan_delta16_nfa_quarter::<IS_U8, N>(
                     cfg,
                     sym_view.stream,
                     (&gbuf.rlens, &gbuf.plens, &tok_offsets),
                     (q_start, q_stop, q_active),
-                    &mut state_at,
+                    (&mut state_at, &mut dirty_hi),
                 );
             }
             if bits != 0 {
@@ -776,8 +800,84 @@ struct NfaScanBase<'a> {
     min_row_len: u32,
 }
 
+#[inline(always)]
+fn scan_nfa_tail<const IS_U8: bool, const N: usize>(
+    nfa: &NfaFilter<'_>,
+    stream: &[u8],
+    toks: Range<usize>,
+    state: u32,
+) -> bool {
+    if IS_U8 {
+        nfa.scan_u8_find(&stream[toks], state).is_some()
+    } else {
+        nfa.scan_u12_tier_find::<N>(stream, toks, state).is_some()
+    }
+}
+
+#[inline(always)]
+fn compute_quarter_plen_meta(
+    rlen_buf: &[u32; PACKED_GROUP_SIZE],
+    plen_buf: &[u32; PACKED_GROUP_SIZE],
+    q_start: usize,
+    q_len: usize,
+    cp_len: u32,
+) -> ([u32; DELTA16_GROUP_SIZE], [u32; DELTA16_GROUP_SIZE]) {
+    let mut next_plen = [0u32; DELTA16_GROUP_SIZE];
+    let mut min_read = [0u32; DELTA16_GROUP_SIZE];
+    let mut following_plen = 0u32;
+    let mut running_min = u32::MAX;
+    for local in (0..q_len).rev() {
+        let lane = q_start + local;
+        // Delta16 chains strictly across rows with `body_len > 0` (`rlen > cp_len`); NULL, empty,
+        // and exact `const_prefix` rows have `plen == 0` and do not update `prev`.
+        if rlen_buf[lane] > cp_len {
+            next_plen[local] = following_plen;
+            min_read[local] = if running_min == u32::MAX {
+                0
+            } else {
+                running_min
+            };
+            let p = plen_buf[lane];
+            following_plen = p;
+            running_min = running_min.min(p);
+        }
+    }
+    (next_plen, min_read)
+}
+
+#[inline(always)]
+fn step_nfa_prefix<const IS_U8: bool>(
+    (table, nfa, stream): (&SymbolTable, &NfaFilter<'_>, &[u8]),
+    toks: Range<usize>,
+    bounds: (usize, usize, usize),
+    state_ctx: (u32, &mut [u32], &mut usize, &mut usize),
+) -> (usize, u32, bool) {
+    if IS_U8 {
+        nfa.step_tokens_prefix_u8(table, stream, toks, bounds, state_ctx)
+    } else {
+        nfa.step_tokens_prefix_u12(table, stream, toks, bounds, state_ctx)
+    }
+}
+
+#[inline(always)]
+fn accept_remaining_quarter_lanes(
+    rlen_buf: &[u32; PACKED_GROUP_SIZE],
+    (q_start, q_len, local, q_active): (usize, usize, usize, u64),
+    (cp_len, min_row_len): (u32, u32),
+) -> u64 {
+    let mut bits = 0u64;
+    for rem_local in (local + 1)..q_len {
+        let rem_lane = q_start + rem_local;
+        let rem_rlen = rlen_buf[rem_lane];
+        if ((q_active >> rem_lane) & 1) != 0 && rem_rlen > cp_len && rem_rlen >= min_row_len {
+            bits |= 1u64 << rem_lane;
+        }
+    }
+    bits
+}
+
 #[inline]
-fn scan_delta16_nfa_quarter(
+fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
     (table, nfa, init_state, min_row_len, cp_len): (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
     stream: &[u8],
     (rlen_buf, plen_buf, tok_offsets): (
@@ -786,22 +886,17 @@ fn scan_delta16_nfa_quarter(
         &[usize; PACKED_GROUP_SIZE + 1],
     ),
     (q_start, q_stop, q_active): (usize, usize, u64),
-    state_at: &mut Vec<u32>,
+    (state_at, dirty_hi): (&mut Vec<u32>, &mut usize),
 ) -> u64 {
     let q_len = q_stop - q_start;
-    let mut next_plen = [0u32; DELTA16_GROUP_SIZE];
-    let mut following_plen = 0u32;
-    for local in (0..q_len).rev() {
-        let lane = q_start + local;
-        // Delta16 chains strictly across rows with `body_len > 0` (`rlen > cp_len`); NULL, empty,
-        // and exact `const_prefix` rows have `plen == 0` and do not update `prev`.
-        if rlen_buf[lane] > cp_len {
-            next_plen[local] = following_plen;
-            following_plen = plen_buf[lane];
-        }
+    let (next_plen, min_read) =
+        compute_quarter_plen_meta(rlen_buf, plen_buf, q_start, q_len, cp_len);
+    if *dirty_hi > 0 {
+        let clear_end = (*dirty_hi).min(state_at.len() - 1);
+        state_at[1..=clear_end].fill(0);
+        *dirty_hi = 0;
     }
-    state_at.clear();
-    state_at.push(init_state);
+    state_at[0] = init_state;
     let mut match_end = usize::MAX;
     let mut bits = 0u64;
     for (local, &nplen_u32) in next_plen.iter().enumerate().take(q_len) {
@@ -812,6 +907,7 @@ fn scan_delta16_nfa_quarter(
         }
         let plen = plen_buf[lane] as usize;
         let nplen = nplen_u32 as usize;
+        let min_read_pos = min_read[local] as usize;
         let is_active = ((q_active >> lane) & 1) != 0;
         let mut row_matched = match_end <= plen;
         if !row_matched {
@@ -822,26 +918,34 @@ fn scan_delta16_nfa_quarter(
             if state_at.len() <= nplen {
                 state_at.resize(nplen + 1, 0);
             }
-            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix(
-                table,
-                stream,
+            let (next_tok, end_state, hit_prefix) = step_nfa_prefix::<IS_U8>(
+                (table, nfa, stream),
                 toks.clone(),
-                (plen, nplen),
-                (state_at[plen], state_at, &mut match_end),
+                (plen, nplen, min_read_pos),
+                (state_at[plen], state_at, dirty_hi, &mut match_end),
             );
             row_matched |= hit_prefix;
             if is_active
                 && rlen >= min_row_len
                 && (row_matched
                     || (next_tok < toks.end
-                        && nfa.scan_tokens(table, stream, next_tok..toks.end, end_state)))
+                        && scan_nfa_tail::<IS_U8, N>(nfa, stream, next_tok..toks.end, end_state)))
             {
                 bits |= 1u64 << lane;
+            }
+            if match_end <= min_read_pos && min_read_pos > 0 {
+                bits |= accept_remaining_quarter_lanes(
+                    rlen_buf,
+                    (q_start, q_len, local, q_active),
+                    (cp_len, min_row_len),
+                );
+                break;
             }
         } else if is_active
             && rlen >= min_row_len
             && (row_matched
-                || (!toks.is_empty() && nfa.scan_tokens(table, stream, toks, state_at[plen])))
+                || (!toks.is_empty()
+                    && scan_nfa_tail::<IS_U8, N>(nfa, stream, toks, state_at[plen])))
         {
             bits |= 1u64 << lane;
         }

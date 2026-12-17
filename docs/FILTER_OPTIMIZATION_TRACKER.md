@@ -29,7 +29,7 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 | 5 | **Prefix & Suffix (`starts_with`, `ends_with`)** | `page/filter/prefix_suffix.rs`, `page/filter/radix.rs`, `page/filter/fallback.rs`, `codecs/symbol/query.rs` | `starts_with/*`, `ends_with/*` | `done` | `115.1 µs / 47.8 µs / 110.1 µs / 22.7 µs` | `9.54 µs / 8.99 µs / 14.29 µs / 12.66 µs` | **`-91.7%` / `-81.2%` / `-87.0%` / `-44.1%`** |
 | 6 | **Substring `contains` (short `<=16B` & long `>16B`)** | `page/filter/contains.rs`, `page/filter/radix.rs`, `codecs/radix/query.rs`, `util/bytes.rs` | `contains_short/*`, `contains_long/*` | `done` | `373.6 µs / 137.6 µs / 115.1 µs / 228.8 µs / 36.5 µs` | `9.86 µs / 17.4 µs / 11.7 µs / 82.5 µs / 20.1 µs` | **`-97.4%` / `-87.3%` / `-89.8%` / `-63.9%` / `-44.8%`** |
 | 7 | **SQL `LIKE` / `ILIKE` & Pattern Engine** | `page/filter/like.rs`, `page/pattern.rs` | `like_simple/*`, `like_complex/*` | `done` | `350.7 µs / 1.23 ms / 256.8 µs / 17.7 µs` | `7.20 µs / 346.6 µs / 71.7 µs / 12.8 µs` | **`-97.9%` / `-71.8%` / `-72.1%` / `-27.9%`** |
-| 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs` | `*/delta16_symbol` | `pending` | — | — | — |
+| 8 | **`Delta16` Compressed-Domain Scans** | `page/filter/delta16.rs`, `page/filter/eq_in.rs`, `page/filter/contains.rs`, `codecs/symbol/query.rs` | `*/delta16_symbol` | `done` | `35.7 µs / 169.9 µs / 52.6 µs / 72.6 µs / 194.2 µs` | `10.9 µs / 61.3 µs / 23.4 µs / 36.1 µs / 144.7 µs` | **`-69.6%` / `-63.9%` / `-55.5%` / `-50.3%` / `-25.5%`** |
 | 9 | **`Radix` Compressed-Domain Scans & SIMD Primitives** | `page/filter/radix.rs`, `codecs/radix/query.rs` | `*/radix_*` | `pending` | — | — | — |
 | 10 | **`Symbol` Codec Query Primitives (Verdicts, `NfaFilter`, `U8`/`U12`)** | `codecs/symbol/query.rs` | `*/direct_symbol` | `pending` | — | — | — |
 | 11 | **Decoded Fallback & `RowLz` / `Raw` Scanners** | `page/filter/fallback.rs` | `*/row_lz`, `*/raw` | `pending` | — | — | — |
@@ -310,12 +310,43 @@ Systematic, profile-driven optimization log covering every predicate-pushdown, f
 ---
 
 ### 8. `Delta16` Compressed-Domain Scans
-- **Files:** `crates/frse/src/page/filter/delta16.rs`
-- **Status:** Pending
-- **Baseline:** _TBD_
-- **Profile / Hotspots:** _TBD_
-- **Assembly Findings:** _TBD_
-- **Changes & Verified Delta:** _TBD_
+- **Files:** `crates/frse/src/page/filter/delta16.rs`, `crates/frse/src/page/filter/eq_in.rs`, `crates/frse/src/page/filter/contains.rs`, `crates/frse/src/codecs/symbol/query.rs`, `crates/frse/src/codecs/symbol/mod.rs`
+- **Status:** Done
+- **Baseline (`item8-ab.a`, 6 rounds paired A/B, `--allow-noisy` due to sandboxed `ps`):**
+  - `eq/delta16_symbol`: `29.36 GB/s (35.71 us)` | `eq_ci`: `28.88 GB/s (36.31 us)` | `ne`: `29.48 GB/s (35.57 us)`
+  - `in_small/delta16_symbol`: `6.17 GB/s (169.93 us)` | `in_large`: `5.77 GB/s (181.87 us)`
+  - `ends_with/delta16_symbol`: `19.92 GB/s (52.64 us)` | `starts_with`: `21.99 GB/s (47.70 us)`
+  - `range_lt/delta16_symbol`: `16.62 GB/s (63.08 us)` | `range_between`: `14.44 GB/s (72.64 us)`
+  - `like_simple/delta16_symbol`: `17.29 GB/s (60.65 us)` | `like_complex`: `2.57 GB/s (408.64 us)`
+  - `contains_short/delta16_symbol`: `5.40 GB/s (194.19 us)` | `contains_long`: `3.62 GB/s (289.56 us)`
+- **Profile / Hotspots:**
+  - `eq` / `starts_with` / `range_between`: unpacked `ROW_LENS`, `PREFIX_LENS`, and `TOK_LENS` unconditionally per 64-row group, called `early_exit_lcp` / `early_exit_compare_lcp` (hitting `_platform_memcmp` + `lcp_len`) on every quarter anchor row, and iterated all 15 trailing lanes scalarly even when every trailing lane inherited row 0's outcome.
+  - `ends_with`: `52.5%` in `filter_ends_with_delta16_symbol::<false>` branching on `SymbolWidth::U8` vs `U12` per lane and unpacking both `ROW_LENS` and `PREFIX_LENS` on every group even when the suffix tokens alone decided `Match`/`Mismatch`.
+  - `in_small` & `in_large`: `60.7%` / `69.0%` decoding entire quarters (`scan_delta16_symbol_padded` or tiled decode) whenever any single lane survived length/tail filters, with zero quarter-level prefix rejection.
+  - `contains_short` & `contains_long`: `59.6%` / `39.5%` in `scan_delta16_nfa_quarter` stepping `step_tokens_prefix` byte-by-byte across `0..nplen` (including bytes below `min(plen[1..q_len])` never read by any later row), re-dispatching `SymbolWidth`/`U12` tier per row, plus `14%` `_platform_memmove`/`_platform_memset` in `contains_long` verification (`RowMatcher::scan_delta16_word` + `decode_random_access_tokens::<true>`).
+- **Assembly Findings:**
+  - `filter_ends_with_delta16_symbol::<false>`: `2252 instr, 438 branches, 59 calls, 519 loads` → `1571 instr, 212 branches, 50 calls, 306 loads` (**-30% instr, -52% branches, -41% loads**).
+  - `dispatch_prefix_delta16`: `5906 instr, 898 branches, 159 calls, 1077 loads` → `3926 instr, 551 branches, 146 calls, 747 loads` (**-34% instr, -39% branches, -31% loads**).
+- **Changes & Verified Delta (`item8-ab`, 6 rounds paired A/B vs `item8-before`):**
+  - Added 1-byte-per-symbol first-token lookup tables (`build_prefix_tok0_lcp`, `build_range_tok0_ord_lcp`, `build_in_tok0_max_lcp`), LCP-tracked zero-`memcmp` binary search (`max_lcp_in_sorted`), `SuffixMatch` (`early_exit_ends_with_status`), and `short_slice_eq` in `early_exit_compare_lcp`/`early_exit_lcp` (`codecs/symbol/query.rs`).
+  - Added `fearless_simd` `u32x4` `quarter_min_plen_tail` quarter-wide accept/reject fast paths, hoisted `SymbolWidth::U8` vs `U12`, and `unpack_group_and_filter_len` group skipping for `Delta16` `eq`/`eq_ci`/`ne`/`starts_with`/`range_lt`/`range_between` (`page/filter/delta16.rs`).
+  - Rewrote `filter_ends_with_delta16_symbol` to hoist `SymbolWidth`, scan last-token `Verdict`s + `early_exit_ends_with_status` without unpacking `ROW_LENS` or `PREFIX_LENS` unless `SuffixMatch::NeedPrefix` (or 0-token row) occurs (`page/filter/delta16.rs`).
+  - Rewrote `filter_in_delta16_symbol` to strip `const_prefix`, reject whole 16-row quarters via `tok0_max_lcp` and row-0 `max_lcp_in_sorted` + `quarter_min_plen_tail` without decoding trailing rows (`page/filter/eq_in.rs`).
+  - Added `PHRASE_HAS_FIRST_BYTE_BIT` (bit 57 of `nfa_masks`), homomorphic `NfaFilter::step` fast-stepping below `min_read_pos` with quarter-wide early accept, `dirty_hi` zero-write elision, hoisted `U8`/`U12` tier dispatch, and padded `scan_delta16_symbol_padded` verification for `Delta16 + Symbol` `contains` (`codecs/symbol/query.rs`, `page/filter/contains.rs`).
+  - **Paired A/B deltas vs `item8-before`:**
+    - `eq/delta16_symbol`: `35.71 → 10.87 us` (**`-69.6%`**, 3.29×, `96.45 GB/s`)
+    - `ne/delta16_symbol`: `35.57 → 10.89 us` (**`-69.4%`**, 3.27×, `96.32 GB/s`)
+    - `eq_ci/delta16_symbol`: `36.31 → 11.66 us` (**`-67.9%`**, 3.11×, `89.97 GB/s`)
+    - `in_small/delta16_symbol`: `169.93 → 61.30 us` (**`-63.9%`**, 2.77×, `17.11 GB/s`)
+    - `ends_with/delta16_symbol`: `52.64 → 23.44 us` (**`-55.5%`**, 2.25×, `44.74 GB/s`)
+    - `range_lt/delta16_symbol`: `63.08 → 30.55 us` (**`-51.6%`**, 2.06×, `34.32 GB/s`)
+    - `range_between/delta16_symbol`: `72.64 → 36.11 us` (**`-50.3%`**, 2.01×, `29.04 GB/s`)
+    - `like_simple/delta16_symbol`: `60.65 → 32.15 us` (**`-47.0%`**, 1.89×, `32.62 GB/s`)
+    - `starts_with/delta16_symbol`: `47.70 → 26.92 us` (**`-43.6%`**, 1.77×, `38.96 GB/s`)
+    - `contains_long/delta16_symbol`: `289.56 → 191.56 us` (**`-33.8%`**, 1.51×, `5.47 GB/s`)
+    - `contains_short/delta16_symbol`: `194.19 → 144.71 us` (**`-25.5%`**, 1.34×, `7.25 GB/s`)
+    - `in_large/delta16_symbol`: `181.87 → 144.42 us` (**`-20.6%`**, 1.26×, `7.26 GB/s`)
+    - `like_complex/delta16_symbol`: `408.64 → 345.47 us` (**`-15.5%`**, 1.18×, `3.04 GB/s`)
 
 ---
 

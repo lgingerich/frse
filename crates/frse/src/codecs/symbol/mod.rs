@@ -59,8 +59,12 @@ mod wire;
 use std::sync::OnceLock;
 
 pub(crate) use decode::read_u12_token;
+pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
-pub(crate) use query::{NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter};
+pub(crate) use query::{
+    NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter, SuffixMatch, TOK0_LCP_MATCHED,
+    TOK0_LCP_UNDECIDED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted,
+};
 pub(crate) use train::{
     EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
     SymbolProbeOptions, SymbolProbeResult, estimate_sample_savings,
@@ -86,7 +90,7 @@ pub(super) const LEN_MASK: [u64; 9] = [
 /// Maximum number of symbols supported in a single dictionary (`2^12`): the end of
 /// [`CodecConfig::SYMBOLS_MAX_RANGE`], so the largest `symbols_max` the config accepts always
 /// fits the trainer's fixed-size tables.
-pub(super) const SYMBOLS_MAX: usize = *CodecConfig::SYMBOLS_MAX_RANGE.end() as usize;
+pub(crate) const SYMBOLS_MAX: usize = *CodecConfig::SYMBOLS_MAX_RANGE.end() as usize;
 
 /// Maximum byte length of a single body phrase (`16` bytes -> single 128-bit `u8x16` load/store).
 pub(crate) const PHRASE_LEN_MAX: u8 = 16;
