@@ -18,7 +18,7 @@ use crate::errors::FrseError;
 use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx};
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
 use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner, mask8x16_any};
-use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
@@ -467,6 +467,21 @@ fn scan_fixed_stride_groups_with(
         }
         *out_word = bits;
     }
+}
+
+#[inline(always)]
+fn scan_fixed_stride_group_eq(payload: &[u8], base: usize, mut active: u64, packed: &[u8]) -> u64 {
+    let step = packed.len();
+    let mut bits = 0u64;
+    while active != 0 {
+        let lane = active.trailing_zeros() as usize;
+        active &= active - 1;
+        let off = base + lane * step;
+        if packed_slice_eq(&payload[off..off + step], packed) {
+            bits |= 1u64 << lane;
+        }
+    }
+    bits
 }
 
 fn scan_fixed_stride_eq_groups(
@@ -1071,7 +1086,17 @@ impl FramedScan<'_> {
             scan_fixed_stride_eq_groups(self, ctx, packed, out);
             return;
         }
-        let target_range = LenRange::exact(target_rlen);
+        self.scan_eq_direct_radix_general(ctx, lens, target_rlen, packed, out);
+    }
+
+    fn scan_eq_direct_radix_general(
+        self,
+        ctx: RadixGroupCtx<'_>,
+        lens: IndexedPackedU32<'_>,
+        target_rlen: u32,
+        packed: &[u8],
+        out: &mut [u64],
+    ) {
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
@@ -1081,12 +1106,52 @@ impl FramedScan<'_> {
             if active == 0 {
                 continue;
             }
-            let mut matching_len =
-                unpack_group_and_filter_len(lens, target_range, g, active, &mut rlen_buf);
+            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+            // Per-group fixed-stride fast path for nullable/mixed constant-length columns (e.g.
+            // Ethereum `to_address` where >95% of 64-row groups have 0 NULLs and 0 exceptions).
+            let mut matching_len = match lens.unpack_group_for_range(
+                g,
+                target_rlen,
+                target_rlen,
+                false,
+                &mut rlen_buf,
+            ) {
+                GroupRangeMatch::None => continue,
+                GroupRangeMatch::AllConst(c)
+                    if c == target_rlen
+                        && glen == PACKED_GROUP_SIZE
+                        && ctx.validity.word_in_range(g) == u64::MAX
+                        && ctx.exceptions.is_none_or(|e| e.group_mask(g) == 0) =>
+                {
+                    let base = ctx.radix_view.group_packed_offset(g);
+                    *out_word =
+                        scan_fixed_stride_group_eq(ctx.radix_view.payload, base, active, packed);
+                    continue;
+                }
+                GroupRangeMatch::AllConst(c) => {
+                    rlen_buf[..glen].fill(c);
+                    active
+                }
+                GroupRangeMatch::All => {
+                    rlen_buf[..glen].fill(target_rlen);
+                    active
+                }
+                GroupRangeMatch::Partial => {
+                    let mut m = active;
+                    let mut out_m = 0u64;
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if rlen_buf[lane] == target_rlen {
+                            out_m |= 1u64 << lane;
+                        }
+                    }
+                    out_m
+                }
+            };
             if matching_len == 0 {
                 continue;
             }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
             let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
             let mut bits = 0u64;
             while matching_len != 0 {

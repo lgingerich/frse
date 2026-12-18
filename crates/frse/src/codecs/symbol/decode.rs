@@ -1232,13 +1232,36 @@ fn decode_four_quarter_quads<
             quad_count += 1;
         }
     } else {
+        let body_count = usize::from(tables.sym.body_count);
         while let Some(chunks) = four_quarter_chunks::<W>(streams, [quad_count * STRIDE; 4]) {
             let codes = unpack(chunks);
-            for k in 0..4 {
-                emit_lp_or_body(simd, tables, codes[0][k], quarter_out0, &mut offsets[0]);
-                emit_lp_or_body(simd, tables, codes[1][k], quarter_out1, &mut offsets[1]);
-                emit_lp_or_body(simd, tables, codes[2][k], quarter_out2, &mut offsets[2]);
-                emit_lp_or_body(simd, tables, codes[3][k], quarter_out3, &mut offsets[3]);
+            let all_body = codes.iter().all(|q| {
+                q[0] < body_count && q[1] < body_count && q[2] < body_count && q[3] < body_count
+            });
+            if all_body
+                && let Some(windows) = four_quarter_windows(
+                    [quarter_out0, quarter_out1, quarter_out2, quarter_out3],
+                    offsets,
+                )
+            {
+                let advance = emit_four_tokens_four_quarter_128_simd(
+                    simd,
+                    codes,
+                    tables.table,
+                    tables.lens,
+                    windows,
+                );
+                offsets[0] += advance[0];
+                offsets[1] += advance[1];
+                offsets[2] += advance[2];
+                offsets[3] += advance[3];
+            } else {
+                for k in 0..4 {
+                    emit_lp_or_body(simd, tables, codes[0][k], quarter_out0, &mut offsets[0]);
+                    emit_lp_or_body(simd, tables, codes[1][k], quarter_out1, &mut offsets[1]);
+                    emit_lp_or_body(simd, tables, codes[2][k], quarter_out2, &mut offsets[2]);
+                    emit_lp_or_body(simd, tables, codes[3][k], quarter_out3, &mut offsets[3]);
+                }
             }
             quad_count += 1;
         }
