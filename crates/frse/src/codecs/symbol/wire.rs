@@ -555,11 +555,11 @@ mod tests {
             Err(FrseError::InvalidTag { tag: 2, .. })
         ));
 
-        // 1-symbol U12 dictionary allocates only the smallest power-of-two tier (16 entries).
+        // 1-symbol U12 dictionary allocates the compact U12 power-of-two tier (1024 entries).
         let symbol_table = read_wire_for_test(&[1, 0, 1, 1, 1, b'a'])
             .expect("1-symbol U12 symbol table should parse");
         assert_eq!(symbol_table.width, SymbolWidth::U12);
-        assert_eq!(symbol_table.table_capacity(), 16);
+        assert_eq!(symbol_table.table_capacity(), 1024);
     }
 
     #[test]

@@ -800,7 +800,7 @@ fn unpack_u8_quad(chunk: [u8; 4]) -> [usize; 4] {
 }
 
 /// Unpack 4 consecutive 12-bit `U12` codes masked to power-of-two table capacity `N`
-/// (`N` in `{16, 64, 256, 512, 1024, 2048, 4096}`), shifted by `bit_shift` (`0` for even start
+/// (`N` in `{1024, 4096}`), shifted by `bit_shift` (`0` for even start
 /// token, `4` for odd start token). Every valid code is `< symbol_count <= N`, so `& (N - 1)` is a
 /// no-op on valid streams while letting LLVM statically elide table bounds checks.
 #[inline(always)]

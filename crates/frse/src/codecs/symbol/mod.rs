@@ -11,33 +11,13 @@
 //! - [`query`]: First-token verdicts, early-exit token predicates, and Shift-And NFA `CONTAINS`.
 
 /// Run `$call` with the const `$tier` bound to the `U12` power-of-two table tier equal to
-/// `$capacity` (`{16, 64, 256, 512, 1024, 2048, 4096}`), so each tier gets its own monomorphized
-/// copy with constant masks and table lengths.
+/// `$capacity` (`{1024, 4096}`), so each tier gets its own monomorphized copy with constant masks
+/// and table lengths.
 macro_rules! dispatch_u12_tier {
     ($capacity:expr, $tier:ident => $call:expr) => {
         match $capacity {
-            16 => {
-                const $tier: usize = 16;
-                $call
-            }
-            64 => {
-                const $tier: usize = 64;
-                $call
-            }
-            256 => {
-                const $tier: usize = 256;
-                $call
-            }
-            512 => {
-                const $tier: usize = 512;
-                $call
-            }
             1024 => {
                 const $tier: usize = 1024;
-                $call
-            }
-            2048 => {
-                const $tier: usize = 2048;
                 $call
             }
             $crate::codecs::symbol::SYMBOLS_MAX => {
@@ -152,8 +132,7 @@ impl SymbolWidth {
 ///
 /// - `symbol_count == 0`: `0` (zero heap allocation for empty dictionaries).
 /// - `SymbolWidth::U8`: `256` (fixed 4.25 KiB L1d table).
-/// - `SymbolWidth::U12`: smallest tier in `{16, 64, 256, 512, 1024, 2048, 4096}` covering
-///   `symbol_count`.
+/// - `SymbolWidth::U12`: smallest tier in `{1024, 4096}` covering `symbol_count`.
 #[inline]
 #[must_use]
 pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usize) -> usize {
@@ -167,18 +146,8 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
     let capacity = match width {
         SymbolWidth::U8 => 256,
         SymbolWidth::U12 => {
-            if symbol_count <= 16 {
-                16
-            } else if symbol_count <= 64 {
-                64
-            } else if symbol_count <= 256 {
-                256
-            } else if symbol_count <= 512 {
-                512
-            } else if symbol_count <= 1024 {
+            if symbol_count <= 1024 {
                 1024
-            } else if symbol_count <= 2048 {
-                2048
             } else {
                 SYMBOLS_MAX
             }
@@ -192,8 +161,8 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
 }
 
 /// Zero-escape phrase dictionary with power-of-two padded 16B-stride L1d decode tables (`256` for
-/// `U8`, `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`) enabling zero-bounds-check safe-Rust
-/// indexing, plus an optional token-0 `LongPrefix` tier (`17..=272 B` phrases at codes
+/// `U8`, `{1024, 4096}` for `U12`) enabling zero-bounds-check safe-Rust indexing, plus an optional
+/// token-0 `LongPrefix` tier (`17..=272 B` phrases at codes
 /// `body_count..(body_count + prefix_count)`).
 ///
 /// Fields are private: every table is built by [`SymbolTable::new`] or
@@ -425,7 +394,7 @@ impl SymbolTable {
     }
 
     /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or a power-of-two tier
-    /// in `{16, 64, 256, 512, 1024, 2048, 4096}` for `U12`, covering `symbol_count()`).
+    /// in `{1024, 4096}` for `U12`, covering `symbol_count()`).
     #[inline(always)]
     #[must_use]
     pub(crate) fn table_capacity(&self) -> usize {
