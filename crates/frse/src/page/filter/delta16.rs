@@ -581,7 +581,7 @@ fn delta16_prefix_word<S: Simd, O: Delta16GroupOps, const IGNORE_ASCII_CASE: boo
     bits
 }
 
-/// Fast padded `Delta16 + Symbol` quarter scan using `decode_random_access_tokens::<false>`
+/// Fast padded `Delta16 + Symbol` quarter scan using `decode_random_access_tokens`
 /// (16B wild copies with `PHRASE_LEN_MAX` scratch headroom and zero per-row zero-fill).
 #[inline]
 pub(super) fn scan_delta16_symbol_padded(
@@ -630,7 +630,7 @@ pub(super) fn scan_delta16_symbol_padded(
                 row_buf.resize(rlen + pad, 0);
             }
             let dst_start = cp_len + gbuf.plens[lane] as usize;
-            let _ = table.decode_random_access_tokens::<false>(
+            let _ = table.decode_random_access_tokens(
                 stream,
                 tok_offs[lane]..tok_offs[lane + 1],
                 &mut row_buf[dst_start..rlen + pad],

@@ -166,7 +166,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
         bits
     }
 
-    /// Fast padded `Direct + Symbol` scan using `decode_random_access_tokens::<false>` (16B
+    /// Fast padded `Direct + Symbol` scan using `decode_random_access_tokens` (16B
     /// unrolled wild copies with `PHRASE_LEN_MAX` scratch headroom and one-time `cp` copy).
     #[inline]
     fn scan_direct_symbol_word(
@@ -204,7 +204,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                         self.row_buf[..cp.len()].copy_from_slice(cp);
                     }
                 }
-                let _ = table.decode_random_access_tokens::<false>(
+                let _ = table.decode_random_access_tokens(
                     stream,
                     tok_offs[lane]..tok_offs[lane + 1],
                     &mut self.row_buf[cp.len()..rlen + pad],
@@ -369,7 +369,7 @@ impl FramedScan<'_> {
                 let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
                 *out_word = if plens.is_some() {
                     matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
-                        let _ = table.decode_random_access_tokens::<true>(
+                        let _ = table.decode_random_access_tokens(
                             sym_view.stream,
                             tok_offs[lane]..tok_offs[lane + 1],
                             dst,

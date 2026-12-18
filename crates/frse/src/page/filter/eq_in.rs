@@ -996,11 +996,7 @@ impl FramedScan<'_> {
         if row_buf.len() < blen0 + pad {
             row_buf.resize(blen0 + pad, 0);
         }
-        let _ = table.decode_random_access_tokens::<false>(
-            stream,
-            ts0..te0,
-            &mut row_buf[..blen0 + pad],
-        );
+        let _ = table.decode_random_access_tokens(stream, ts0..te0, &mut row_buf[..blen0 + pad]);
         let (row0_max_lcp, row0_exact) =
             max_lcp_in_sorted::<IGNORE_ASCII_CASE>(&row_buf[..blen0], sorted_bodies);
         let lane0_bit = if (q_cand & 1) != 0 && row0_exact {
@@ -1066,7 +1062,7 @@ impl FramedScan<'_> {
             }
             let dst_start = gbuf.plens[lane] as usize;
             let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
-            let _ = table.decode_random_access_tokens::<false>(
+            let _ = table.decode_random_access_tokens(
                 stream,
                 ts..te,
                 &mut row_buf[dst_start..blen + pad],
@@ -1325,11 +1321,7 @@ fn eval_in_direct_symbol_row_width<const IS_U8: bool, const IGNORE_ASCII_CASE: b
             if row_buf.len() < blen + pad {
                 row_buf.resize(blen + pad, 0);
             }
-            let _ = table.decode_random_access_tokens::<false>(
-                stream,
-                toks,
-                &mut row_buf[..blen + pad],
-            );
+            let _ = table.decode_random_access_tokens(stream, toks, &mut row_buf[..blen + pad]);
             set.contains(&row_buf[..blen])
         }
     }

@@ -553,7 +553,7 @@ impl FramedScan<'_> {
                     &rlen_buf,
                     |_| cp,
                     |lane, dst| {
-                        let _ = table.decode_random_access_tokens::<true>(
+                        let _ = table.decode_random_access_tokens(
                             sym_view.stream,
                             tok_offs[lane]..tok_offs[lane + 1],
                             dst,
@@ -748,7 +748,7 @@ impl FramedScan<'_> {
                             row_buf[..cp.len()].copy_from_slice(cp);
                         }
                     }
-                    let written = table.decode_random_access_tokens::<false>(
+                    let written = table.decode_random_access_tokens(
                         stream,
                         local.clone(),
                         &mut row_buf[cp.len()..need],
@@ -770,7 +770,7 @@ impl FramedScan<'_> {
                 }
             }
             if rlen > cp.len() {
-                let _ = table.decode_random_access_tokens::<false>(
+                let _ = table.decode_random_access_tokens(
                     stream,
                     toks,
                     &mut row_buf[cp.len()..rlen + PAD],

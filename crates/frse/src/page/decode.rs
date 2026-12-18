@@ -26,6 +26,7 @@ use crate::util::bitmap::{
     BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, is_valid_bit, word_tail_mask,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::slop::{SIMD_SLOP, padded_tail_copy, with_slop_vec};
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
@@ -56,10 +57,10 @@ impl<'a> PageDecoder<'a> {
         if row_count == 0 || total_raw == 0 {
             return;
         }
-        output.resize(total_raw, 0);
-        let written = self
-            .decode_range_into(0..self.page.row_count(), output, row_offsets)
-            .expect("total_raw_bytes and row_count + 1 are exact");
+        let written = with_slop_vec(output, 0, total_raw, |buf| {
+            self.decode_range_into(0..self.page.row_count(), buf, row_offsets)
+                .expect("total_raw_bytes and row_count + 1 are exact")
+        });
         debug_assert_eq!(written as usize, total_raw);
     }
 
@@ -124,13 +125,14 @@ impl<'a> PageDecoder<'a> {
         }
         let range_bytes = self.range_byte_len(range.clone())?;
         let base = output.len();
-        let new_len = base
-            .checked_add(range_bytes)
+        base.checked_add(range_bytes)
+            .and_then(|n| n.checked_add(SIMD_SLOP))
             .ok_or(FrseError::LimitExceeded {
                 detail: "decoded output length overflow",
             })?;
-        output.resize(new_len, 0);
-        let written = self.decode_range_into(range, &mut output[base..new_len], row_offsets)?;
+        let written = with_slop_vec(output, base, range_bytes, |buf| {
+            self.decode_range_into(range, buf, row_offsets)
+        })?;
         debug_assert_eq!(written as usize, range_bytes);
         Ok(())
     }
@@ -195,8 +197,18 @@ impl<'a> PageDecoder<'a> {
             return Ok(false);
         }
         out_views.reserve(count);
-        output.resize(range_bytes, 0);
-        let has_outlined = decode_range_views_into(self.page, range, buffer_id, output, out_views)?;
+        let has_outlined = with_slop_vec(output, 0, range_bytes, |buf| {
+            decode_range_views_into(
+                self.page,
+                range,
+                ViewsOut {
+                    buffer_id,
+                    exact_len: narrow(range_bytes),
+                    output: buf,
+                    views: out_views,
+                },
+            )
+        })?;
         debug_assert_eq!(out_views.len(), count);
         if !has_outlined {
             output.clear();
@@ -989,7 +1001,7 @@ fn decode_framed_targets_symbol(
                         table.decode_prefix_exact(sym_view.stream, tok_offs[k]..tok_offs[k + 1], d);
                 },
                 |d| {
-                    let _ = table.decode_random_access_tokens::<true>(
+                    let _ = table.decode_random_access_tokens(
                         sym_view.stream,
                         tok_offs[lane]..tok_offs[lane + 1],
                         d,
@@ -1027,7 +1039,7 @@ fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target: &mut [u8])
             let sym_view = fp.symbol_view(payload).expect("trusted symbol payload");
             let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_id);
             fp.with_symbol_table(symbol_table, |table| {
-                let _ = table.decode_random_access_tokens::<true>(
+                let _ = table.decode_random_access_tokens(
                     sym_view.stream,
                     tok_start as usize..(tok_start + tok_len) as usize,
                     &mut target[cp.len()..],
@@ -1805,21 +1817,11 @@ fn decode_direct_symbol_range(
                 table,
                 sym_view,
                 range,
-                &mut out.output[..total_out],
+                out.output,
                 out.row_offsets,
             );
         } else {
-            decode_direct_symbol_prefixed(
-                simd,
-                table,
-                sym_view,
-                cp,
-                range,
-                RangeOut {
-                    output: &mut out.output[..total_out],
-                    row_offsets: out.row_offsets,
-                },
-            );
+            decode_direct_symbol_prefixed(simd, table, sym_view, cp, range, out);
         }
     });
     write_off
@@ -1933,14 +1935,14 @@ fn decode_delta16_symbol_tiles<S: Simd>(
             &mut tile_rlens,
             &mut tile_plens,
         );
-        suf_scratch.resize(tile_suf, 0);
+        suf_scratch.resize(tile_suf + SIMD_SLOP, 0);
         decode_delta16_symbol_tile(
             simd,
             src.table,
             src.sym_view,
             row..next_row,
             (&tile_rlens, &tile_plens, cp_len),
-            &mut suf_scratch[..tile_suf],
+            &mut suf_scratch[..tile_suf + SIMD_SLOP],
         );
         chain.assemble_tile(row, &tile_rlens, &tile_plens, &suf_scratch[..tile_suf]);
         row = next_row;
@@ -1973,12 +1975,12 @@ fn decode_delta16_symbol_lanes<S: Simd>(
                         dst,
                     );
                 },
-                |res_len, dst| {
+                |_res_len, dst| {
                     src.table.decode_row_tokens_simd(
                         simd,
                         src.sym_view.stream,
                         tok_offs[idx]..tok_offs[idx + 1],
-                        &mut dst[..res_len],
+                        dst,
                     );
                 },
             );
@@ -2022,28 +2024,15 @@ fn decode_direct_radix_const_len<S: Simd>(
     match (regs, ctx.meta) {
         (&RadixRegs::Nibble16(nibble), _) => {
             decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
-                decode_radix_row_with(ctx, row, target, |pstart, _pend, res_len, dst| {
-                    decode_nibble16_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..],
-                        res_len,
-                        nibble,
-                        dst,
-                    );
+                decode_radix_row_with(ctx, row, target, |packed, _packed_len, res_len, dst| {
+                    decode_nibble16_simd(simd, packed, res_len, nibble, dst);
                 });
             })
         }
         (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
             decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
-                decode_radix_row_with(ctx, row, target, |pstart, pend, res_len, dst| {
-                    decode_radix64_simd(
-                        ctx.radix_view.payload,
-                        pstart..pend,
-                        res_len,
-                        r64,
-                        alphabet,
-                        dst,
-                    );
+                decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
+                    decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
                 });
             })
         }
@@ -2051,14 +2040,8 @@ fn decode_direct_radix_const_len<S: Simd>(
             &RadixRegs::SkeletonNibble16 { nibble, skel },
             ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
         ) => decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
-            decode_radix_row_with(ctx, row, target, |pstart, _pend, _res_len, dst| {
-                skeleton.decode_row_simd(
-                    simd,
-                    &ctx.radix_view.payload[pstart..],
-                    nibble,
-                    skel,
-                    dst,
-                );
+            decode_radix_row_with(ctx, row, target, |packed, _packed_len, _res_len, dst| {
+                skeleton.decode_row_simd(simd, packed, nibble, skel, dst);
             });
         }),
         _ => unreachable!("RadixRegs::load always matches ctx.meta"),
@@ -2456,6 +2439,7 @@ fn push_views_from_tile(
 
 struct ViewsOut<'a> {
     buffer_id: u32,
+    exact_len: u32,
     output: &'a mut [u8],
     views: &'a mut Vec<u128>,
 }
@@ -2473,7 +2457,7 @@ fn decode_direct_raw_views(
         .ok_or(FrseError::CorruptBlock {
             detail: "raw view row_lens range offsets are non-monotonic",
         })?;
-    if total != out.output.len() || raw_end > raw_view.data.len() {
+    if total != out.exact_len as usize || raw_end > raw_view.data.len() {
         return Err(FrseError::CorruptBlock {
             detail: "raw view payload length mismatch",
         });
@@ -2532,7 +2516,7 @@ fn decode_direct_row_lz_views(
                 if rlen < cp_len
                     || write_off
                         .checked_add(rlen)
-                        .is_none_or(|end| end > out.output.len())
+                        .is_none_or(|end| end > out.exact_len as usize)
                     || span.end > lz_view.stream_len()
                 {
                     return Err(FrseError::CorruptBlock {
@@ -2561,7 +2545,7 @@ fn decode_direct_row_lz_views(
         }
         cur += take;
     }
-    if write_off != out.output.len() {
+    if write_off != out.exact_len as usize {
         return Err(FrseError::CorruptBlock {
             detail: "row_lz view decoded byte length does not match range byte length",
         });
@@ -2625,13 +2609,14 @@ fn decode_direct_symbol_views(
             let (tile_rows, tile_bytes) =
                 fill_symbol_view_tile_offsets(row_lens, &mut cur, range.end, &mut tile_offsets)?;
             let written = tile_bytes as usize;
-            if written > views_out.output.len() - write_off {
+            let exact_len = views_out.exact_len as usize;
+            if written > exact_len - write_off {
                 return Err(FrseError::CorruptBlock {
                     detail: "decoded view tile length exceeds output buffer",
                 });
             }
             if written > 0 {
-                let tile_out = &mut views_out.output[write_off..write_off + written];
+                let tile_out = &mut views_out.output[write_off..write_off + written + SIMD_SLOP];
                 let offs = &tile_offsets[..=tile_rows];
                 if cp.is_empty() {
                     decode_direct_symbol_plain(simd, table, sym_view, tile_start..cur, tile_out, offs);
@@ -2660,7 +2645,7 @@ fn decode_direct_symbol_views(
         }
         Ok::<(), FrseError>(())
     })?;
-    if write_off != views_out.output.len() {
+    if write_off != views_out.exact_len as usize {
         return Err(FrseError::CorruptBlock {
             detail: "decoded view byte length does not match range byte length",
         });
@@ -2712,7 +2697,7 @@ fn decode_direct_radix_views(
                     },
                 ) as usize
             };
-            if written > views_out.output.len() - write_off {
+            if written > views_out.exact_len as usize - write_off {
                 return Err(FrseError::CorruptBlock {
                     detail: "decoded view tile length exceeds output buffer",
                 });
@@ -2729,7 +2714,7 @@ fn decode_direct_radix_views(
         }
         Ok::<(), FrseError>(())
     })?;
-    if write_off != views_out.output.len() {
+    if write_off != views_out.exact_len as usize {
         return Err(FrseError::CorruptBlock {
             detail: "decoded view byte length does not match range byte length",
         });
@@ -2751,14 +2736,8 @@ fn decode_direct_radix_general_tile<S: Simd>(
             (row_lens, rbuf, range),
             out,
             |row, target| {
-                decode_radix_row_with(ctx, row, target, |pstart, _pend, res_len, dst| {
-                    decode_nibble16_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..],
-                        res_len,
-                        nibble,
-                        dst,
-                    );
+                decode_radix_row_with(ctx, row, target, |packed, _packed_len, res_len, dst| {
+                    decode_nibble16_simd(simd, packed, res_len, nibble, dst);
                 });
             },
         ),
@@ -2768,15 +2747,8 @@ fn decode_direct_radix_general_tile<S: Simd>(
                 (row_lens, rbuf, range),
                 out,
                 |row, target| {
-                    decode_radix_row_with(ctx, row, target, |pstart, pend, res_len, dst| {
-                        decode_radix64_simd(
-                            ctx.radix_view.payload,
-                            pstart..pend,
-                            res_len,
-                            r64,
-                            alphabet,
-                            dst,
-                        );
+                    decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
+                        decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
                     });
                 },
             )
@@ -2789,14 +2761,8 @@ fn decode_direct_radix_general_tile<S: Simd>(
             (row_lens, rbuf, range),
             out,
             |row, target| {
-                decode_radix_row_with(ctx, row, target, |pstart, _pend, _res_len, dst| {
-                    skeleton.decode_row_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..],
-                        nibble,
-                        skel,
-                        dst,
-                    );
+                decode_radix_row_with(ctx, row, target, |packed, _packed_len, _res_len, dst| {
+                    skeleton.decode_row_simd(simd, packed, nibble, skel, dst);
                 });
             },
         ),
@@ -2851,9 +2817,7 @@ fn decode_direct_radix_general_tile_with(
 fn decode_range_views_into(
     page: FrsePage<'_>,
     range: Range<u32>,
-    buffer_id: u32,
-    output: &mut [u8],
-    out_views: &mut Vec<u128>,
+    views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
     if let PageKind::Framed(fp) = page.kind() {
         let plens = fp.delta16_prefix_lens()?;
@@ -2861,11 +2825,6 @@ fn decode_range_views_into(
             let row_lens = fp.row_lens()?;
             let cp = fp.const_prefix();
             let r = (range.start as usize)..(range.end as usize);
-            let views_out = ViewsOut {
-                buffer_id,
-                output,
-                views: out_views,
-            };
             match fp.layout.residuals {
                 ResidualLayout::Raw { payload } if cp.is_empty() => {
                     let raw_view = fp.raw_view(payload)?;
@@ -2894,17 +2853,16 @@ fn decode_range_views_into(
         }
     }
 
-    decode_range_views_tiled(page, range, buffer_id, output, out_views)
+    decode_range_views_tiled(page, range, views_out)
 }
 
 fn decode_range_views_tiled(
     page: FrsePage<'_>,
     range: Range<u32>,
-    buffer_id: u32,
-    output: &mut [u8],
-    out_views: &mut Vec<u128>,
+    views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
     let decoder = PageDecoder::new(page);
+    let exact_len = views_out.exact_len as usize;
     let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
     let mut has_outlined = false;
     let mut write_off = 0usize;
@@ -2916,25 +2874,25 @@ fn decode_range_views_tiled(
         let tile_len = (tile_end - cur) as usize;
         let written = decoder.decode_range_into(
             cur..tile_end,
-            &mut output[write_off..],
+            &mut views_out.output[write_off..],
             &mut tile_offsets[..=tile_len],
         )? as usize;
-        if written > output.len() - write_off {
+        if written > exact_len - write_off {
             return Err(FrseError::CorruptBlock {
                 detail: "decoded view tile length exceeds output buffer",
             });
         }
         has_outlined |= push_views_from_tile(
-            &output[write_off..write_off + written],
+            &views_out.output[write_off..write_off + written],
             &tile_offsets[..=tile_len],
             &[],
-            (narrow(write_off), buffer_id),
-            out_views,
+            (narrow(write_off), views_out.buffer_id),
+            views_out.views,
         );
         write_off += written;
         cur = tile_end;
     }
-    if write_off != output.len() {
+    if write_off != exact_len {
         return Err(FrseError::CorruptBlock {
             detail: "decoded view byte length does not match range byte length",
         });
@@ -3107,41 +3065,22 @@ impl<S: Simd> RadixRegs<S> {
         row: RadixRow,
         target: &mut [u8],
     ) {
-        decode_radix_row_with(ctx, row, target, |pstart, pend, res_len, dst| {
-            match (self, ctx.meta) {
-                (&Self::Nibble16(nibble), _) => {
-                    decode_nibble16_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..],
-                        res_len,
-                        nibble,
-                        dst,
-                    );
-                }
-                (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-                    decode_radix64_simd(
-                        ctx.radix_view.payload,
-                        pstart..pend,
-                        res_len,
-                        r64,
-                        alphabet,
-                        dst,
-                    );
-                }
-                (
-                    &Self::SkeletonNibble16 { nibble, skel },
-                    ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-                ) => {
-                    skeleton.decode_row_simd(
-                        simd,
-                        &ctx.radix_view.payload[pstart..],
-                        nibble,
-                        skel,
-                        dst,
-                    );
-                }
-                _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| match (
+            self, ctx.meta,
+        ) {
+            (&Self::Nibble16(nibble), _) => {
+                decode_nibble16_simd(simd, packed, res_len, nibble, dst);
             }
+            (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+                decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
+            }
+            (
+                &Self::SkeletonNibble16 { nibble, skel },
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                skeleton.decode_row_simd(simd, packed, nibble, skel, dst);
+            }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
         });
     }
 }
@@ -3151,7 +3090,7 @@ fn decode_radix_row_with(
     ctx: RadixGroupCtx<'_>,
     row: RadixRow,
     target: &mut [u8],
-    simd_decode: impl FnOnce(usize, usize, usize, &mut [u8]),
+    simd_decode: impl FnOnce(&[u8], usize, usize, &mut [u8]),
 ) {
     let (pstart, pend) = (row.span.0 as usize, row.span.1 as usize);
     let res_len = row.res_len as usize;
@@ -3161,14 +3100,20 @@ fn decode_radix_row_with(
         }
         return;
     }
-    if pstart + 64 <= ctx.radix_view.payload.len() && res_len + 64 <= target.len() {
-        simd_decode(pstart, pend, res_len, target);
+    let payload = ctx.radix_view.payload;
+    let packed_len = pend - pstart;
+    if res_len + SIMD_SLOP <= target.len() {
+        if pstart + SIMD_SLOP <= payload.len() {
+            simd_decode(&payload[pstart..], packed_len, res_len, target);
+        } else {
+            // `pend <= payload.len() < pstart + SIMD_SLOP`, so `packed_len < 64` and a 96-byte
+            // zero-padded stack copy gives >= 33 B of tail headroom for SIMD loads on tiny pages
+            // and the final rows of any Radix page.
+            let padded = padded_tail_copy::<96>(&payload[pstart..pend]);
+            simd_decode(&padded, packed_len, res_len, target);
+        }
     } else {
-        decode_radix_row_scalar(
-            ctx.meta,
-            &ctx.radix_view.payload[pstart..pend],
-            &mut target[..res_len],
-        );
+        decode_radix_row_scalar(ctx.meta, &payload[pstart..pend], &mut target[..res_len]);
     }
 }
 
