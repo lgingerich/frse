@@ -2357,7 +2357,7 @@ fn make_german_view(bytes: &[u8], buffer_id: u32, offset: u32) -> (u128, bool) {
 }
 
 #[inline]
-fn push_views_from_tile_with_cp(
+fn push_views_from_tile(
     tile_bytes: &[u8],
     tile_offsets: &[u32],
     cp: &[u8],
@@ -2400,23 +2400,6 @@ fn push_views_from_tile_with_cp(
         }));
     }
     has_outlined
-}
-
-#[inline]
-fn push_views_from_tile(
-    tile_bytes: &[u8],
-    tile_offsets: &[u32],
-    base_offset: u32,
-    buffer_id: u32,
-    out_views: &mut Vec<u128>,
-) -> bool {
-    push_views_from_tile_with_cp(
-        tile_bytes,
-        tile_offsets,
-        &[],
-        (base_offset, buffer_id),
-        out_views,
-    )
 }
 
 struct ViewsOut<'a> {
@@ -2538,6 +2521,40 @@ fn decode_direct_row_lz_views(
 /// Graviton4/x86 and 128 KiB Apple Silicon L1d caches so wide rows stay hot for view construction).
 const VIEW_TILE_MAX_BYTES: usize = 48 * 1024;
 
+#[inline(always)]
+fn fill_symbol_view_tile_offsets(
+    row_lens: IndexedPackedU32<'_>,
+    cur: &mut usize,
+    range_end: usize,
+    tile_offsets: &mut [u32; VIEW_TILE_ROWS + 1],
+) -> Result<(usize, u32), FrseError> {
+    let mut tile_rows = 0usize;
+    let mut tile_bytes = 0u32;
+    tile_offsets[0] = 0;
+    while *cur < range_end && tile_rows < VIEW_TILE_ROWS {
+        let g = *cur >> 6;
+        let lane = *cur & 63;
+        let max_take = (VIEW_TILE_ROWS - tile_rows).min(range_end - *cur);
+        let mut gbuf = [0u32; PACKED_GROUP_SIZE];
+        let glen = row_lens.unpack_group(g, &mut gbuf);
+        let take = (glen - lane).min(max_take);
+        for &rlen in &gbuf[lane..lane + take] {
+            tile_bytes = tile_bytes
+                .checked_add(rlen)
+                .ok_or(FrseError::CorruptBlock {
+                    detail: "decoded view tile length overflows u32",
+                })?;
+            tile_rows += 1;
+            tile_offsets[tile_rows] = tile_bytes;
+        }
+        *cur += take;
+        if tile_bytes as usize >= VIEW_TILE_MAX_BYTES {
+            break;
+        }
+    }
+    Ok((tile_rows, tile_bytes))
+}
+
 fn decode_direct_symbol_views(
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
@@ -2553,26 +2570,8 @@ fn decode_direct_symbol_views(
     dispatch!(Level::new(), simd => {
         while cur < range.end {
             let tile_start = cur;
-            let mut tile_rows = 0usize;
-            let mut tile_bytes = 0u32;
-            tile_offsets[0] = 0;
-            while cur < range.end && tile_rows < VIEW_TILE_ROWS {
-                let g = cur >> 6;
-                let lane = cur & 63;
-                let max_take = (VIEW_TILE_ROWS - tile_rows).min(range.end - cur);
-                let mut gbuf = [0u32; PACKED_GROUP_SIZE];
-                let glen = row_lens.unpack_group(g, &mut gbuf);
-                let take = (glen - lane).min(max_take);
-                for &rlen in &gbuf[lane..lane + take] {
-                    tile_bytes += rlen;
-                    tile_rows += 1;
-                    tile_offsets[tile_rows] = tile_bytes;
-                }
-                cur += take;
-                if tile_bytes as usize >= VIEW_TILE_MAX_BYTES {
-                    break;
-                }
-            }
+            let (tile_rows, tile_bytes) =
+                fill_symbol_view_tile_offsets(row_lens, &mut cur, range.end, &mut tile_offsets)?;
             let written = tile_bytes as usize;
             if written > views_out.output.len() - write_off {
                 return Err(FrseError::CorruptBlock {
@@ -2598,7 +2597,7 @@ fn decode_direct_symbol_views(
                     );
                 }
             }
-            has_outlined |= push_views_from_tile_with_cp(
+            has_outlined |= push_views_from_tile(
                 &views_out.output[write_off..write_off + written],
                 &tile_offsets[..=tile_rows],
                 cp,
@@ -2666,7 +2665,7 @@ fn decode_direct_radix_views(
                     detail: "decoded view tile length exceeds output buffer",
                 });
             }
-            has_outlined |= push_views_from_tile_with_cp(
+            has_outlined |= push_views_from_tile(
                 &views_out.output[write_off..write_off + written],
                 &tile_offsets[..=tile_rows],
                 ctx.cp,
@@ -2812,8 +2811,8 @@ fn decode_range_views_tiled(
         has_outlined |= push_views_from_tile(
             &output[write_off..write_off + written],
             &tile_offsets[..=tile_len],
-            narrow(write_off),
-            buffer_id,
+            &[],
+            (narrow(write_off), buffer_id),
             out_views,
         );
         write_off += written;

@@ -365,6 +365,12 @@ fn mask16x8_any<S: Simd>(mask: mask16x8<S>) -> bool {
 /// table lookups (`FP_16 = 1 - (1 - 512/65536)^16 = 11.8%`, roughly `<= 22` random anchors).
 const U12_BLOOM_MAX_PRODUCT: u32 = 512;
 
+/// Zipf-rank weight numerator for `0..4096` `U12` symbol indices (`ZIPF_WEIGHT_NUM / (idx + 16)`).
+/// `8192 / (4095 + 16) == 1 >= 1` guarantees every valid `U12` symbol has strictly positive weight,
+/// so `freq[b] == 0` in `select_rarest_nfa_window` remains an exact missing-byte proof.
+const ZIPF_WEIGHT_NUM: u32 = 8192;
+const _: () = assert!(ZIPF_WEIGHT_NUM / (4095 + 16) >= 1);
+
 /// Homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
 ///
 /// Packs each symbol's complete Shift-And transition
@@ -1921,7 +1927,7 @@ impl SymbolTable {
         for idx in 0..body_count {
             // Body symbols are sorted descending by training frequency; Zipf-weight low indices
             // so rare-in-stream bytes are preferred over hot 1-byte literals.
-            let w = 4096u32 / (narrow::<u32, _>(idx) + 16);
+            let w = ZIPF_WEIGHT_NUM / (narrow::<u32, _>(idx) + 16);
             let len = usize::from(self.lens_pad[idx]);
             for &b in &self.table16[idx][..len] {
                 freq[norm(b)] = freq[norm(b)].saturating_add(w);
@@ -2256,7 +2262,7 @@ impl SymbolTable {
             start_flags[symbol_index] = start_flag;
             if mask != 0 {
                 any_start_symbol |= (start_flag & START_MASK) != START_NONE;
-                let w = 4096u32 / (narrow::<u32, _>(symbol_index) + 16);
+                let w = ZIPF_WEIGHT_NUM / (narrow::<u32, _>(symbol_index) + 16);
                 let mut cm = nfa_cover_mask(mask, pattern_len);
                 while cm != 0 {
                     let bit = cm.trailing_zeros() as usize;

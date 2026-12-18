@@ -254,17 +254,8 @@ impl<'a> FilterScope<'a> {
     #[inline]
     pub(super) fn max_active_rows(self) -> usize {
         let range_len = (self.end - self.start) as usize;
-        let Some(m) = self.selection_mask else {
-            return range_len;
-        };
-        let range_words = range_len.div_ceil(BITMAP_WORD_BITS);
-        if range_words <= 4 {
-            let mut total = 0usize;
-            for (i, &w) in m.iter().enumerate().take(range_words) {
-                let count = (range_len - i * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-                total += (w & word_tail_mask(count)).count_ones() as usize;
-            }
-            total
+        if self.selection_mask.is_some() && range_len.div_ceil(BITMAP_WORD_BITS) <= 4 {
+            self.active_rows_capped(usize::MAX)
         } else {
             range_len
         }

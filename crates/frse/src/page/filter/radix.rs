@@ -1117,9 +1117,8 @@ impl FramedScan<'_> {
                 &mut rlen_buf,
             ) {
                 GroupRangeMatch::None => continue,
-                GroupRangeMatch::AllConst(c)
-                    if c == target_rlen
-                        && glen == PACKED_GROUP_SIZE
+                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All
+                    if glen == PACKED_GROUP_SIZE
                         && ctx.validity.word_in_range(g) == u64::MAX
                         && ctx.exceptions.is_none_or(|e| e.group_mask(g) == 0) =>
                 {
@@ -1128,25 +1127,12 @@ impl FramedScan<'_> {
                         scan_fixed_stride_group_eq(ctx.radix_view.payload, base, active, packed);
                     continue;
                 }
-                GroupRangeMatch::AllConst(c) => {
-                    rlen_buf[..glen].fill(c);
-                    active
-                }
-                GroupRangeMatch::All => {
+                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
                     rlen_buf[..glen].fill(target_rlen);
                     active
                 }
                 GroupRangeMatch::Partial => {
-                    let mut m = active;
-                    let mut out_m = 0u64;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        if rlen_buf[lane] == target_rlen {
-                            out_m |= 1u64 << lane;
-                        }
-                    }
-                    out_m
+                    LenRange::exact(target_rlen).filter_active(active, &rlen_buf)
                 }
             };
             if matching_len == 0 {
