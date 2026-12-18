@@ -12,7 +12,7 @@ categories = ["compression", "database", "encoding"]
 [dependencies]
 arrow-array = { version = "58", default-features = false }
 arrow-buffer = { version = "58", default-features = false }
-arrow-schema = { version = "58", default-features = false }
+arrow-schema = { version = "60", default-features = false }
 frse = { version = "0.1.0", path = "../frse" }
 simdutf8 = { version = "0.1", default-features = false, features = ["std"] }
 
