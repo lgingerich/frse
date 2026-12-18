@@ -1,39 +1,39 @@
-"""Sample-based MDL anchor selection, Chao2 cardinality extrapolation, and LCP prefix mining.
+"""Sample-based Stage-1 anchor selection, Chao2 cardinality extrapolation, and `Delta16` telemetry.
 
-Mirrors `src/page/encode/plan.rs`:
-Instead of encoding the entire block 4 times to pick the best Phase-1 `AnchorMode`, FRSE takes a
-single contiguous-chunk sample (`<= 512` rows = up to 16 chunks of 32 rows, aligned to 8-row
-`Stride8` groups) and estimates each candidate's full-block wire size:
+Mirrors `src/page/encode/inspect.rs` and `src/page/encode/plan.rs`:
+Instead of encoding the entire block multiple times to pick the best Stage-1 `AnchorMode`, FRSE
+takes a single contiguous-chunk sample (`<= 512` rows = up to 8 chunks of 64 rows, aligned to
+64-row `MiniBlockIds` / 16-row `Delta16` groups) and estimates each candidate's full-block wire size:
 
-1. **Why 32-row chunks instead of random rows?**
-   Randomly picking individual rows destroys both local sorted-prefix correlation (`Stride8Prefix`)
-   and constant runs (`WholeDictionary`'s 64-row RLE groups). Sampling contiguous 32-row chunks
-   aligned to multiples of 8 preserves both faithfully.
+1. **Why 64-row chunks instead of random rows?**
+   Randomly picking individual rows destroys both local sorted-prefix correlation (`Delta16`)
+   and constant runs (`WholeDictionary`'s 64-row RLE groups). Sampling contiguous 64-row chunks
+   preserves both faithfully.
 2. **Chao2 / Shen-Chao-Lin cardinality extrapolation:**
    Tracks how many *distinct chunks* each value appears in (`q1` = seen in 1 chunk, `q2` = seen in
    2 chunks) to extrapolate full-block distinct count for `WholeDictionary` without being fooled by
    local sorted runs.
-3. **Holdout split-sample prefix mining:**
-   Mines frequent prefixes on even chunks (`mine_rows`) and evaluates them on odd chunks
-   (`eval_rows`) so `PrefixDictionary` only wins when its mined prefixes actually generalize.
+3. **Page-wide `const_prefix` + `Delta16` comparison:**
+   Computes the candidate page-wide `const_prefix` on the sample, then compares post-`const_prefix`
+   `Delta16` against `Direct` before emitting the full block once.
 """
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from dataclasses import dataclass
 
 from common import AnchorMode, ceil_div, lcp_len, packed_u32_uniform_wire_bytes, packed_u32_wire_bytes
 from residual import encode_residuals
 from symbol import SymbolTable, train_symbol_table
 
-CHUNK_ROWS = 32
-MAX_SAMPLE_CHUNKS = 16
+CHUNK_ROWS = 64
+MAX_SAMPLE_CHUNKS = 8
+DELTA16_GROUP_SIZE = 16
 
 
 @dataclass
 class AnchorSample:
-    """Single-pass contiguous-chunk sample (`<= 512` rows) feeding all Phase-1 estimators."""
+    """Single-pass contiguous-chunk sample (`<= 512` rows) feeding all Stage-1 estimators."""
 
     chunks: list[list[bytes]]
     sampled_rows: int
@@ -47,23 +47,24 @@ class AnchorSample:
     q1_count: int  # Distinct values seen in exactly 1 chunk
     q2_count: int  # Distinct values seen in exactly 2 chunks
     q1_bytes: int  # Total bytes of q1 values (used to estimate bytes of unseen values)
-    # Exact 8-row Stride8Prefix telemetry over the sampled chunks
-    stride8_groups: int
-    stride8_lcp_saved: int
-    stride8_max_prefix_len: int
+    # Candidate page-wide constant prefix across sampled non-empty rows
+    const_prefix: bytes
+    # Exact post-`const_prefix` 16-row Delta16 telemetry over the sampled chunks
+    delta16_lcp_saved: int
+    delta16_max_prefix_len: int
 
 
 @dataclass
 class AnchorChoice:
-    """Winning Phase-1 anchor frame selected by sample-based MDL."""
+    """Winning Stage-1 anchor frame selected by sample-based planning."""
 
     mode: AnchorMode
-    prefixes: list[bytes]  # Populated only when `mode == AnchorMode.PREFIX_DICTIONARY`
+    const_prefix: bytes
     sampled_rows: int  # For diagnostics / learning output
 
 
 def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
-    """Collect up to 16 contiguous 32-row chunks aligned to 8-row `Stride8` boundaries."""
+    """Collect up to 8 contiguous 64-row chunks aligned to 16-row `Delta16` boundaries."""
     row_count = len(rows)
     chunks: list[list[bytes]] = []
 
@@ -71,10 +72,9 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
         for start in range(0, row_count, CHUNK_ROWS):
             chunks.append(rows[start : start + CHUNK_ROWS])
     else:
-        # Spread 16 chunks evenly across the block, snapped to 8-row Stride8 group boundaries
-        max_start_8group = (row_count // 8) - (CHUNK_ROWS // 8)
+        max_start_group = (row_count // DELTA16_GROUP_SIZE) - (CHUNK_ROWS // DELTA16_GROUP_SIZE)
         for chunk_idx in range(MAX_SAMPLE_CHUNKS):
-            start = ((chunk_idx * max_start_8group) // (MAX_SAMPLE_CHUNKS - 1)) * 8
+            start = ((chunk_idx * max_start_group) // (MAX_SAMPLE_CHUNKS - 1)) * DELTA16_GROUP_SIZE
             chunks.append(rows[start : start + CHUNK_ROWS])
 
     sampled_rows = 0
@@ -82,15 +82,12 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
     row_len_max = 0
     constant_chunks = 0
 
-    # Map distinct row -> [last_chunk_idx, chunk_incidence_count]
     incidence: dict[bytes, list[int]] = {}
     unique_rows: list[bytes] = []
     unique_bytes = 0
     max_unique_len = 0
 
-    stride8_groups = 0
-    stride8_lcp_saved = 0
-    stride8_max_prefix_len = 0
+    const_prefix: bytes | None = None
 
     for chunk_idx, chunk in enumerate(chunks):
         first_row = chunk[0]
@@ -101,6 +98,11 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
             sampled_rows += 1
             sampled_bytes += len(row)
             row_len_max = max(row_len_max, len(row))
+            if row:
+                if const_prefix is None:
+                    const_prefix = row
+                elif const_prefix:
+                    const_prefix = const_prefix[: lcp_len(const_prefix, row)]
             entry = incidence.get(row)
             if entry is None:
                 incidence[row] = [chunk_idx, 1]
@@ -111,16 +113,24 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
                 entry[0] = chunk_idx
                 entry[1] += 1
 
-        # Exact Stride8Prefix LCP telemetry across the 4 aligned 8-row groups in this chunk
-        for group_start in range(0, len(chunk), 8):
-            group = chunk[group_start : group_start + 8]
-            stride8_groups += 1
-            anchor = group[0]
-            stride8_max_prefix_len = max(stride8_max_prefix_len, min(len(anchor), 0xFFFF))
-            for row in group[1:]:
-                prefix_len = min(lcp_len(anchor, row), 0xFFFF)
-                stride8_lcp_saved += prefix_len
-                stride8_max_prefix_len = max(stride8_max_prefix_len, prefix_len)
+    cp = const_prefix if const_prefix is not None and len(const_prefix) >= 2 else b""
+    cp_len = len(cp)
+
+    delta16_lcp_saved = 0
+    delta16_max_prefix_len = 0
+    for chunk in chunks:
+        for group_start in range(0, len(chunk), DELTA16_GROUP_SIZE):
+            group = chunk[group_start : group_start + DELTA16_GROUP_SIZE]
+            prev_body: bytes | None = None
+            for row in group:
+                if not row:
+                    continue
+                body = row[cp_len:]
+                if prev_body is not None:
+                    plen = lcp_len(prev_body, body)
+                    delta16_lcp_saved += plen
+                    delta16_max_prefix_len = max(delta16_max_prefix_len, plen)
+                prev_body = body
 
     q1_count = sum(1 for _, count in incidence.values() if count == 1)
     q2_count = sum(1 for _, count in incidence.values() if count == 2)
@@ -138,9 +148,9 @@ def collect_anchor_sample(rows: list[bytes]) -> AnchorSample:
         q1_count=q1_count,
         q2_count=q2_count,
         q1_bytes=q1_bytes,
-        stride8_groups=stride8_groups,
-        stride8_lcp_saved=stride8_lcp_saved,
-        stride8_max_prefix_len=stride8_max_prefix_len,
+        const_prefix=cp,
+        delta16_lcp_saved=delta16_lcp_saved,
+        delta16_max_prefix_len=delta16_max_prefix_len,
     )
 
 
@@ -160,10 +170,8 @@ def extrapolate_whole_dict_cardinality(sample: AnchorSample, row_count: int) -> 
     q2 = float(sample.q2_count)
 
     if sample.q2_count == 0:
-        # Zero cross-chunk repeats (e.g. all-unique or strictly sorted) -> linear growth per chunk
         est_unseen = (q1 / sampled_chunks) * extra_chunks
     else:
-        # Chao2 upper bound on unseen distinct values, then Shen-Chao-Lin accumulation curve
         unseen_cap = min(
             ((sampled_chunks - 1.0) / sampled_chunks) * (q1 * (q1 - 1.0)) / (2.0 * (q2 + 1.0)),
             float(row_count - seen_distinct),
@@ -180,71 +188,12 @@ def extrapolate_whole_dict_cardinality(sample: AnchorSample, row_count: int) -> 
     return est_distinct, est_unique_bytes
 
 
-def mine_frequent_prefixes(sample_rows: list[bytes], full_row_count: int, min_len: int = 12) -> list[bytes]:
-    """Mine up to 255 prefix-free frequent prefixes via monotone-stack LCP intervals.
-
-    Why prefix-free?
-        If `prefixes` is sorted and prefix-free (no entry is a prefix of another), then for any
-        row `row`, if a matching prefix `prefix` exists (`prefix <= row`), NO other entry `other`
-        can sit between `prefix` and `row` (any `prefix < other <= row` would itself start with
-        `prefix`, violating prefix-freeness!). Therefore a single `bisect_right(prefixes, row) - 1`
-        finds the unique matching prefix!
-    """
-    sample_len = len(sample_rows)
-    if sample_len < 16:
-        return []
-    min_support = max(4, sample_len // 64)
-    sorted_rows = sorted(sample_rows)
-
-    # Monotone stack invariant: entries `(interval_start, depth)` have strictly increasing depth.
-    # Whenever `next_lcp` drops below `stack[-1][1]`, every popped entry closes a maximal interval
-    # `[interval_start..=row_idx]` whose rows share `sorted_rows[interval_start][:depth]`, and
-    # `start = interval_start` carries the left boundary forward for any shallower interval next.
-    stack: list[tuple[int, int]] = []
-    candidates: list[tuple[bytes, int]] = []
-    for row_idx in range(sample_len):
-        next_lcp = min(lcp_len(sorted_rows[row_idx], sorted_rows[row_idx + 1]), 256) if row_idx + 1 < sample_len else 0
-        start = row_idx
-        while stack and stack[-1][1] > next_lcp:
-            interval_start, depth = stack.pop()
-            count = row_idx - interval_start + 1
-            if depth >= min_len and count >= min_support:
-                candidates.append((sorted_rows[interval_start][:depth], count * (depth - 4)))
-            start = interval_start
-        if next_lcp >= min_len and (not stack or stack[-1][1] < next_lcp):
-            stack.append((start, next_lcp))
-
-    if not candidates:
-        return []
-
-    # Greedily select up to 255 highest-scoring prefix-free prefixes (slot 0 is reserved for b"")
-    candidates.sort(key=lambda item: (-item[1], item[0]))
-    selected: list[bytes] = []
-    for prefix, _ in candidates:
-        if len(selected) >= 255:
-            break
-        if any(existing.startswith(prefix) or prefix.startswith(existing) for existing in selected):
-            continue
-        selected.append(prefix)
-    selected.sort()
-
-    # Profit check scaled to `full_row_count`: matched bytes must beat dict + 1B/row anchor IDs
-    matched_bytes = 0
-    for row in sample_rows:
-        pos = bisect_right(selected, row)
-        if pos > 0 and row.startswith(selected[pos - 1]):
-            matched_bytes += len(selected[pos - 1])
-    dictionary_bytes = sum(len(prefix) for prefix in selected)
-    est_matched_full = round(matched_bytes * (full_row_count / sample_len))
-    return selected if est_matched_full > dictionary_bytes + len(selected) * 4 + full_row_count else []
-
-
 def _estimate_anchor_payload_wire(
     anchor_samples: list[bytes],
     anchor_scale: float,
     shared_symbol_table: SymbolTable | None,
 ) -> int:
-    """Estimate compressed wire bytes of an anchor table (reusing `shared_symbol_table` if free)."""
+    """Estimate compressed wire bytes of a `WholeDictionary` entry table."""
     flat_bytes = b"".join(anchor_samples)
     raw_full = round(len(flat_bytes) * anchor_scale)
     if not flat_bytes:
@@ -266,18 +215,21 @@ def _estimate_anchor_payload_wire(
 
 
 def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -> AnchorChoice:
-    """Sample-based MDL selector choosing `WholeDictionary`, `Stride8Prefix`, `PrefixDictionary`, or `Direct`."""
+    """Sample-based Stage-1 selector choosing `WholeDictionary`, `Delta16`, or `Direct` (+ `const_prefix`)."""
     row_count = len(rows)
     if row_count < 16:
-        return AnchorChoice(mode=AnchorMode.DIRECT, prefixes=[], sampled_rows=row_count)
+        return AnchorChoice(mode=AnchorMode.DIRECT, const_prefix=b"", sampled_rows=row_count)
 
     sample = collect_anchor_sample(rows)
     scale_all = row_count / max(sample.sampled_rows, 1)
     est_total_raw = round(sample.sampled_bytes * scale_all)
     if est_total_raw == 0:
-        return AnchorChoice(mode=AnchorMode.DIRECT, prefixes=[], sampled_rows=sample.sampled_rows)
+        return AnchorChoice(mode=AnchorMode.DIRECT, const_prefix=b"", sampled_rows=sample.sampled_rows)
 
-    # --- Pre-filter 1: WholeDictionary cardinality & MiniBlockIds estimate ---
+    cp = sample.const_prefix
+    cp_len = len(cp)
+
+    # --- Tier 0: WholeDictionary cardinality & MiniBlockIds estimate ---
     est_distinct, est_unique_bytes = extrapolate_whole_dict_cardinality(sample, row_count)
     group_count = ceil_div(row_count, 64)
     const_frac = sample.constant_chunks / max(len(sample.chunks), 1)
@@ -286,9 +238,8 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
     mini_ids_wire = round(group_count * (const_frac * 4.0 + (1.0 - const_frac) * packed_group_bytes))
     whole_dict_ram = est_unique_bytes + mini_ids_wire
 
-    # Fast-accept obvious low-cardinality columns (>= 4x smaller before even compressing anchors)
     if allow_whole_dictionary and len(sample.unique_rows) < sample.sampled_rows and whole_dict_ram * 4 <= est_total_raw:
-        return AnchorChoice(mode=AnchorMode.WHOLE_DICTIONARY, prefixes=[], sampled_rows=sample.sampled_rows)
+        return AnchorChoice(mode=AnchorMode.WHOLE_DICTIONARY, const_prefix=b"", sampled_rows=sample.sampled_rows)
 
     whole_dict_viable = (
         allow_whole_dictionary
@@ -297,48 +248,36 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
         and (whole_dict_ram * 100 <= est_total_raw * 65 or est_distinct * 2 <= row_count)
     )
 
-    # --- Pre-filter 2: Stride8Prefix local LCP vs prefix_lens metadata ---
-    stride8_sample_meta = (
-        packed_u32_uniform_wire_bytes(sample.sampled_rows, 0, sample.stride8_max_prefix_len)
-        + sample.stride8_groups * 4
-    )
-    stride8_viable = sample.stride8_lcp_saved > stride8_sample_meta
+    # --- Delta16 viability: post-`const_prefix` adjacent LCP savings vs `prefix_lens` metadata ---
+    delta16_sample_meta = packed_u32_uniform_wire_bytes(sample.sampled_rows, 0, sample.delta16_max_prefix_len)
+    delta16_viable = sample.delta16_lcp_saved > delta16_sample_meta
 
-    # --- Holdout split: mine prefixes on even chunks, evaluate all candidates on odd chunks ---
-    use_holdout = len(sample.chunks) >= 4 and sample.sampled_rows >= 128
-    if use_holdout:
-        mine_rows = [row for idx, chunk in enumerate(sample.chunks) if idx % 2 == 0 for row in chunk]
-        eval_rows = [row for idx, chunk in enumerate(sample.chunks) if idx % 2 == 1 for row in chunk]
-    else:
-        mine_rows = [row for chunk in sample.chunks for row in chunk]
-        eval_rows = mine_rows
+    if not whole_dict_viable and not delta16_viable:
+        return AnchorChoice(mode=AnchorMode.DIRECT, const_prefix=cp, sampled_rows=sample.sampled_rows)
 
-    # --- Pre-filter 3: PrefixDictionary LCP-interval mining ---
-    mined_prefixes = mine_frequent_prefixes(mine_rows, row_count)
-    if not whole_dict_viable and not stride8_viable and not mined_prefixes:
-        return AnchorChoice(mode=AnchorMode.DIRECT, prefixes=[], sampled_rows=sample.sampled_rows)
-
+    eval_rows = [row for chunk in sample.chunks for row in chunk]
     eval_scale = row_count / max(len(eval_rows), 1)
     eval_row_lens = [len(row) for row in eval_rows]
     eval_packed_body = packed_u32_wire_bytes(eval_row_lens) - (4 if len(eval_row_lens) > 64 else 0)
     row_lens_wire = (4 if row_count > 64 else 0) + round(eval_packed_body * eval_scale)
-    probe_rounds = 3 if use_holdout else 4
+    cp_wire = (4 + cp_len) if cp_len > 0 else 0
 
-    # --- Candidate 0: Direct (baseline) ---
+    # --- Candidate 0: Direct (+ optional const_prefix) ---
+    direct_bodies = [row[cp_len:] if row else b"" for row in eval_rows] if cp_len > 0 else eval_rows
     direct_res = encode_residuals(
-        eval_rows,
-        target_raw_bytes=round(sum(len(row) for row in eval_rows) * eval_scale),
-        train_rounds=probe_rounds,
+        direct_bodies,
+        target_raw_bytes=round(sum(len(row) for row in direct_bodies) * eval_scale),
+        train_rounds=3,
         full_row_count=row_count,
         scale=eval_scale,
     )
-    direct_wire = row_lens_wire + direct_res.estimated_scaled_wire_bytes(row_count, eval_scale)
+    direct_wire = cp_wire + row_lens_wire + direct_res.estimated_scaled_wire_bytes(row_count, eval_scale)
 
     best_mode = AnchorMode.DIRECT
-    best_prefixes: list[bytes] = []
+    best_cp = cp
     best_wire = direct_wire
-    # Prefix frames add a second decode hop (anchor + residual), so require >= 5% win over Direct
-    prefix_ceiling = (direct_wire * 95) // 100
+    # Delta16 adds bounded 16-row reconstruction work, so require >= 5% wire savings over Direct.
+    delta16_ceiling = (direct_wire * 95) // 100
 
     # --- Candidate 1: WholeDictionary ---
     if whole_dict_viable:
@@ -349,75 +288,38 @@ def select_anchor_mode(rows: list[bytes], allow_whole_dictionary: bool = True) -
         whole_dict_wire = (
             8 + packed_u32_uniform_wire_bytes(est_distinct, 0, sample.max_unique_len) + anchor_pay_wire + mini_ids_wire
         )
-        if whole_dict_wire < best_wire:
+        if whole_dict_wire * 100 < best_wire * 96:
             best_wire = whole_dict_wire
             best_mode = AnchorMode.WHOLE_DICTIONARY
-            best_prefixes = []
+            best_cp = b""
 
-    # --- Candidate 2: Stride8Prefix ---
-    if stride8_viable:
-        s8_anchors: list[bytes] = []
-        s8_residuals: list[bytes] = []
-        for group_start in range(0, len(eval_rows), 8):
-            group = eval_rows[group_start : group_start + 8]
-            anchor = group[0]
-            s8_anchors.append(anchor)
+    # --- Candidate 2: Delta16 (+ optional const_prefix) ---
+    if delta16_viable:
+        d16_residuals: list[bytes] = []
+        for group_start in range(0, len(eval_rows), DELTA16_GROUP_SIZE):
+            group = eval_rows[group_start : group_start + DELTA16_GROUP_SIZE]
+            prev_body: bytes | None = None
             for row in group:
-                prefix_len = min(lcp_len(anchor, row), 0xFFFF)
-                s8_residuals.append(row[prefix_len:])
-        s8_res = encode_residuals(
-            s8_residuals,
-            extra_anchors=s8_anchors,
-            target_raw_bytes=round(sum(len(row) for row in s8_residuals) * eval_scale),
-            train_rounds=probe_rounds,
+                if not row:
+                    d16_residuals.append(b"")
+                    continue
+                body = row[cp_len:]
+                plen = 0 if prev_body is None else lcp_len(prev_body, body)
+                d16_residuals.append(body[plen:])
+                prev_body = body
+        d16_res = encode_residuals(
+            d16_residuals,
+            target_raw_bytes=round(sum(len(row) for row in d16_residuals) * eval_scale),
+            train_rounds=3,
             full_row_count=row_count,
             scale=eval_scale,
         )
-        anchor_pay_wire = _estimate_anchor_payload_wire(s8_anchors, eval_scale, s8_res.symbol_table)
-        anchor_count_full = ceil_div(row_count, 8)
-        max_anchor_len = max((len(anchor) for anchor in s8_anchors), default=0)
-        anchor_table_wire = (
-            8 + packed_u32_uniform_wire_bytes(anchor_count_full, 0, max_anchor_len) + anchor_pay_wire
+        prefix_lens_wire = packed_u32_uniform_wire_bytes(row_count, 0, sample.delta16_max_prefix_len)
+        delta16_wire = (
+            cp_wire + row_lens_wire + prefix_lens_wire + d16_res.estimated_scaled_wire_bytes(row_count, eval_scale)
         )
-        prefix_lens_wire = packed_u32_uniform_wire_bytes(row_count, 0, sample.stride8_max_prefix_len)
-        stride8_wire = (
-            row_lens_wire
-            + prefix_lens_wire
-            + anchor_table_wire
-            + s8_res.estimated_scaled_wire_bytes(row_count, eval_scale)
-        )
-        if stride8_wire <= prefix_ceiling and stride8_wire < best_wire:
-            best_wire = stride8_wire
-            best_mode = AnchorMode.STRIDE8_PREFIX
-            best_prefixes = []
+        if delta16_wire <= delta16_ceiling and delta16_wire < best_wire:
+            best_mode = AnchorMode.DELTA16
+            best_cp = cp
 
-    # --- Candidate 3: PrefixDictionary ---
-    if mined_prefixes:
-        pd_residuals: list[bytes] = []
-        for row in eval_rows:
-            pos = bisect_right(mined_prefixes, row)
-            if pos > 0 and row.startswith(mined_prefixes[pos - 1]):
-                pd_residuals.append(row[len(mined_prefixes[pos - 1]) :])
-            else:
-                pd_residuals.append(row)
-        pd_res = encode_residuals(
-            pd_residuals,
-            extra_anchors=mined_prefixes,
-            target_raw_bytes=round(sum(len(row) for row in pd_residuals) * eval_scale),
-            train_rounds=probe_rounds,
-            full_row_count=row_count,
-            scale=eval_scale,
-        )
-        # Prefix dictionary table is fixed size (<= 255 prefixes), so its scale is 1.0
-        anchor_pay_wire = _estimate_anchor_payload_wire(mined_prefixes, 1.0, pd_res.symbol_table)
-        anchor_table_wire = (
-            8 + packed_u32_wire_bytes([0, *(len(prefix) for prefix in mined_prefixes)]) + anchor_pay_wire
-        )
-        prefix_dict_wire = (
-            row_lens_wire + row_count + anchor_table_wire + pd_res.estimated_scaled_wire_bytes(row_count, eval_scale)
-        )
-        if prefix_dict_wire <= prefix_ceiling and prefix_dict_wire < best_wire:
-            best_mode = AnchorMode.PREFIX_DICTIONARY
-            best_prefixes = mined_prefixes
-
-    return AnchorChoice(mode=best_mode, prefixes=best_prefixes, sampled_rows=sample.sampled_rows)
+    return AnchorChoice(mode=best_mode, const_prefix=best_cp, sampled_rows=sample.sampled_rows)

@@ -11,12 +11,11 @@ from enum import IntEnum, StrEnum
 
 
 class AnchorMode(StrEnum):
-    """Stage 1 — 1-hop anchor frame mode (removes inter-row redundancy)."""
+    """Stage 1 — anchor & prefix framing mode (removes cross-row redundancy)."""
 
-    WHOLE_DICTIONARY = "WholeDictionary"
-    STRIDE8_PREFIX = "Stride8Prefix"
-    PREFIX_DICTIONARY = "PrefixDictionary"
     DIRECT = "Direct"
+    DELTA16 = "Delta16"
+    WHOLE_DICTIONARY = "WholeDictionary"
 
 
 class ResidualMode(StrEnum):

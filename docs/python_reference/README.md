@@ -1,6 +1,6 @@
 # Python reference
 
-A small, pure-Python version of [FRSE](../../README.md), written for learning. It implements the same core algorithms as the Rust library in [`crates/frse/src/`](../../crates/frse/src/) but leaves out SIMD, NULLs, checksums, wire-format hardening, and query kernels. It is not meant for real use.
+A small, pure-Python version of [FRSE](../../README.md), written for learning. It implements the core two-stage `AnchorMode × ResidualMode` model (`Direct`, `Delta16`, `WholeDictionary`, `const_prefix`, `Radix`, `Symbol`, `Raw`) from [`crates/frse/src/`](../../crates/frse/src/) and intentionally omits Rust-only production extensions: `RowLz`, Token-0 `LongPrefix`, recursive compressed `DICT_PAGE`s, SIMD, NULLs, checksums, wire-format hardening, and query kernels. It is not meant for real use.
 
 ```bash
 cd docs/python_reference

@@ -1,10 +1,10 @@
 """Main entrypoint and guided tour of the FRSE Python reference.
 
 Start here to run the 10-regime walkthrough + roundtrip verifier, or follow the pipeline:
-    1. `frse_block.py`  — Top-level `encode_block` and `O(1)` 1-hop `MiniFrseBlock.decode_row`
-    2. `selection.py`   — Phase 1 sample-based MDL selection (32-row chunks, Chao2, holdout LCP)
-    3. `residual.py`    — Phase 2 uniform residual coding (`Empty`, `Skeleton`, `Radix`, `Symbol`, `Raw`)
-    4. `symbol.py`      — Zero-escape `U8`/`U12` `SymbolTable` + 4-round conflict-aware trainer
+    1. `frse_block.py`  — Top-level `encode_block` and `O(1)` / bounded-16-row `MiniFrseBlock.decode_row`
+    2. `selection.py`   — Stage 1 sample-based selection (64-row chunks, Chao2, `const_prefix`, `Delta16`)
+    3. `residual.py`    — Stage 2 uniform residual coding (`Empty`, `Skeleton`, `Radix`, `Symbol`, `Raw`)
+    4. `symbol.py`      — Zero-escape `U8`/`U12` `SymbolTable` trainer
     5. `radix.py`       — Constant-delimiter `SkeletonTemplate`, 4b/6b bit-packing, PFOR exceptions
     6. `mini_block.py`  — 64-row `O(1)` `MiniBlockIds` (`Constant` RLE or minimal bit-packing)
     7. `common.py`      — Shared mode enums (`AnchorMode`, `ResidualMode`, `SymbolWidth`) & helpers
@@ -28,7 +28,7 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
     statuses = [b"200 OK", b"201 Created", b"404 Not Found", b"500 Internal Server Error", b"503 Unavailable"]
     enums = [b"200 OK"] * 256 + [rng.choice(statuses) for _ in range(768)]
 
-    # 2. Sorted variable-length hierarchical file paths (1,024 rows -> Stride8Prefix + Symbol)
+    # 2. Sorted variable-length hierarchical file paths (1,024 rows -> Delta16 + const_prefix + Symbol)
     tenants = ["acme-corp", "globex", "initech-analytics", "umbrella-bio", "soylent", "waystar"]
     subtrees = ["raw-events", "curated/daily", "ml-features/v3/embeddings", "audit-logs/eu-west"]
     sorted_paths = sorted(
@@ -39,7 +39,7 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
         for row_idx in range(1024)
     )
 
-    # 3. Unsorted URLs/ARNs (1,024 rows -> holdout split-sample PrefixDictionary + Symbol)
+    # 3. Unsorted URLs/ARNs (1,024 rows -> Direct + Symbol; in Rust also uses Token-0 LongPrefix)
     url_prefixes = [
         b"https://api.example.com/v2/organizations/",
         b"https://cdn.static-assets.net/images/thumbnails/",
@@ -91,15 +91,15 @@ def make_example_datasets() -> list[tuple[str, list[bytes]]]:
     # 9. Incompressible random bytes -> Direct x Raw
     raw_rows = [rng.randbytes(32) for _ in range(128)]
 
-    # 10. Sampling trap (4,096 rows): every sampled 32-row chunk holds one repeated URL, every other
+    # 10. Sampling trap (4,096 rows): every sampled 64-row chunk holds one repeated URL, every other
     # row is unique. Sampling picks WholeDictionary, the full pass aborts, and selection runs again.
     trap_rows = [
         f"https://cdn.example.com/assets/2026/obj_{row_idx:08x}_payload_v1.bin".encode() for row_idx in range(4096)
     ]
-    max_start_group = 4096 // 8 - 4
-    for chunk_idx in range(16):
-        start = (chunk_idx * max_start_group // 15) * 8
-        trap_rows[start : start + 32] = [b"https://cdn.example.com/assets/2026/hot_shared_constant_item.bin"] * 32
+    max_start_group = (4096 // 16) - (64 // 16)
+    for chunk_idx in range(8):
+        start = ((chunk_idx * max_start_group) // 7) * 16
+        trap_rows[start : start + 64] = [b"https://cdn.example.com/assets/2026/hot_shared_constant_item.bin"] * 64
 
     return [
         ("1. Low-card enums (with runs)", enums),
@@ -143,12 +143,9 @@ def main() -> None:
                 f"MiniBlockIds bit_width={block.mini_ids.bit_width}b "
                 f"({const_group_count} Constant RLE, {packed_group_count} Packed)"
             )
-        elif block.anchor_mode == AnchorMode.PREFIX_DICTIONARY and block.anchor_table is not None:
-            preview = [prefix.decode("ascii", "replace") for prefix in block.anchor_table.anchors[1:5]]
-            print(f"  Mined    : {len(block.anchor_table.anchors) - 1} prefixes, e.g. {preview}")
-        elif block.anchor_mode == AnchorMode.STRIDE8_PREFIX and block.anchor_table is not None:
+        elif block.anchor_mode == AnchorMode.DELTA16:
             avg_prefix_len = sum(block.prefix_lens) / len(block.prefix_lens)
-            print(f"  Stride-8 : {len(block.anchor_table.anchors)} anchors, avg shared prefix = {avg_prefix_len:.1f}B")
+            print(f"  Delta16  : avg adjacent shared prefix = {avg_prefix_len:.1f}B")
 
         if block.residual_mode == ResidualMode.SKELETON_NIBBLE16 and block.residual.skeleton:
             print(f"  Skeleton : '{block.residual.skeleton.pattern_str()}'")

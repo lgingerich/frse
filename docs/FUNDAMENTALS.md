@@ -37,6 +37,7 @@ flowchart LR
         R64["3: Radix64 (6 b/c = 1.33x)<br/>6-bit packed |&Sigma;| &le; 64 alphabet"]
         SYM["4: Symbol (variable b/c)<br/>Zero-escape U8 / U12 16B phrases + Token-0 LongPrefix"]
         RAW["5: Raw (8 b/c)<br/>Uncompressed literal fallback"]
+        RLZ["6: RowLz (variable b/c)<br/>Preset-dict row-local LZ77 (strict O(1) RA)"]
     end
 
     SK -.->|"FLAG_HAS_EXCEPTIONS"| PFOR["PFOR RadixExceptions<br/>Sorted (row_id, raw_residual) sidecar"]
@@ -98,6 +99,7 @@ Stage 2 ([`src/page/encode/residual.rs`](../crates/frse/src/page/encode/residual
 | `3` | **`Radix64`** | `6 bits/char` | `1.33x` | Strings over `<= 64` distinct bytes (Base58, Base62, Base64, ULIDs, JWT tokens) | **Yes** |
 | `4` | **`Symbol`** | Variable (`U8`: 1B/phrase, `U12`: 1.5B/phrase) | Typically `1.5x–4x+` | General text, prose, JSON, URLs, logs, SQL, arbitrary UTF-8/binary | No (zero-escape covers all 256 bytes) |
 | `5` | **`Raw`** | `8 bits/char` | `1.0x` | Incompressible random binary / high-entropy bytes where no codec beats raw size | No |
+| `6` | **`RowLz`** | Variable (literals + back-references) | Typically `2x–10x+` | Multi-kilobyte JSON/HTML payloads and heterogeneous structured blobs | No |
 
 ### Stage 2 Selection Flow (MDL + Entropy Bypass)
 
@@ -108,12 +110,13 @@ flowchart TD
     Z -->|No| R4{"Try 4-bit Radix<br/>(SkeletonNibble16, then Nibble16)<br/>within PFOR budget & beats Raw?"}
     R4 -->|Yes| OutR4["1: SkeletonNibble16 or 2: Nibble16"]
     R4 -->|No| R64Probe{"Radix64 sample candidate?<br/>(|&Sigma;| &le; 64 or top-64 &ge; 95%)"}
-    R64Probe -->|"Yes + High Bigram Entropy<br/>(Direct mode bypass)"| TryR64Fast{"Try Radix64<br/>(beats Raw?)"}
+    R64Probe -->|"Yes + High Entropy<br/>(H1 + 8-gram gate)"| TryR64Fast{"Try Radix64<br/>(beats Raw?)"}
     TryR64Fast -->|Yes| OutR64["3: Radix64"]
     TryR64Fast -->|No| TrainSym
-    R64Probe -->|"No, or Low Entropy<br/>(defer Radix64)"| TrainSym["Train / Reuse SymbolTable (U8 vs U12)<br/>Encode rows & compute symbol wire bytes"]
-    TrainSym --> MDL{"Compare exact wire bytes:<br/>Symbol vs deferred Radix64 vs Raw"}
-    MDL -->|"deferred Radix64 < min(Symbol, Raw)"| OutR464["3: Radix64"]
+    R64Probe -->|"No, or Low Entropy<br/>(defer Radix)"| TrainSym["Train / Reuse SymbolTable (U8 vs U12)<br/>Encode rows & compute symbol wire bytes"]
+    TrainSym --> MDL{"Compare exact wire bytes:<br/>Symbol vs deferred Radix vs RowLz (-5% margin) vs Raw"}
+    MDL -->|"RowLz beats Symbol by >= 5% & beats Raw"| OutRlz["6: RowLz"]
+    MDL -->|"deferred Radix < min(Symbol, Raw)"| OutR464["1/2/3: Deferred Radix"]
     MDL -->|"Symbol < Raw"| OutSym["4: Symbol (U8 or U12)"]
     MDL -->|"Otherwise"| OutRaw["5: Raw"]
 ```
@@ -135,9 +138,9 @@ Used when every residual has length 0 (`WholeDictionary`, empty block, all-NULL 
 
 #### `3: Radix64` — 6-Bit Alphabet Packing with Bigram-Entropy Bypass
 - **Discovery:** Triggered when the valid sample has `<= 64` distinct bytes (or top-64 cover `>= 95%` of valid sampled rows).
-- **Smart Bigram-Entropy Bypass:** ASCII prose often uses `<= 64` distinct characters, but `Symbol` compresses prose much better than `1.33x` (`Radix64`). Conversely, Base58/Base62/Base64/ULID/JWT tokens are high-entropy and `Symbol` wastes time training only to lose to `Radix64`. FRSE hashes adjacent byte pairs (bigrams) into a 4096-bit Bloom filter on the sample:
-  - **High entropy:** `Radix64` runs *immediately* on `Direct` blocks, completely skipping `SymbolTable` training.
-  - **Low entropy:** `Radix64` is *deferred* and only chosen if its exact wire size beats both `Symbol` and `Raw` (MDL selection).
+- **Smart Bigram-Entropy Bypass:** ASCII prose often uses `<= 64` distinct characters, but `Symbol` compresses prose much better than `1.33x` (`Radix64`). Conversely, Base58/Base62/Base64/ULID/JWT tokens are high-entropy and `Symbol` wastes time training only to lose to `Radix64`. FRSE evaluates an uncorrected Shannon bigram entropy (`H1`) + 8-gram uniqueness gate on the sample:
+  - **High entropy:** `Radix` runs *immediately* in Tier 1 (`RadixFast`), completely skipping `SymbolTable` training.
+  - **Low entropy:** `Radix` is forwarded to Tier 2 as `DeferredRadix` and only chosen if its exact wire size beats both `Symbol` and `Raw` (MDL selection).
 - **Encoding:** Packs every 4 characters (`4 × 6 = 24 bits`) into 3 bytes (little-endian bit order). Just like `Nibble16`, row payload offsets are deterministic (`ceil(res_len * 6 / 8)`) and omitted from the wire.
 
 #### `4: Symbol` — Zero-Escape Dual-Width 16B Phrase Table
@@ -145,19 +148,22 @@ FRSE's general-purpose compressor ([`src/codecs/symbol/`](../crates/frse/src/cod
 
 1. **Strictly Zero Escapes:** Before training starts, a single pass records every distinct byte present in the block into a 256-bit mask and guarantees a 1-byte symbol for each of them. Because *every* byte is representable as a symbol, there is **no escape code** and **no escape branch** in the encoder or decoder.
 2. **16-Byte Phrases (`u8x16` Single-Register Loads/Stores):** Phrases grow up to 16 bytes so every phrase fits in a single 128-bit SIMD register.
-3. **4-Round Conflict-Aware Pair-Merge Trainer ([`src/codecs/symbol/train/`](../crates/frse/src/codecs/symbol/train/mod.rs)):**
-   - Starts from present 1-byte symbols (`len = 1`). Each round can double maximum phrase length (`1 → 2 → 4 → 8 → 16`, hence `4` default rounds via `CodecConfig::train_rounds`, valid range `1..=5`).
-   - Tokenizes a sample using a shared 4-way cache-line `PhraseIndex`, counts single-symbol and adjacent-pair occurrences, and ranks candidates by byte savings `count * (len - 1)` in a deterministic max-heap.
-   - **Conflict-aware lazy revalidation:** When merging pair `(A, B)` with count `live`, `A` and `B`'s remaining counts are immediately decremented by `live`, preventing redundant sub-phrases from hogging dictionary slots.
-   - **Frequency-sorted IDs:** Final symbols are ordered from most frequent to least frequent so hot phrases cluster in the lowest cache lines of the decode table.
+3. **Progressive `Geo-LPM-BPE` Trainer ([`src/codecs/symbol/train/`](../crates/frse/src/codecs/symbol/train/mod.rs)):**
+   - Starts with a fast 8 KiB L1d incompressible-binary bitset reject, then runs unified `U8`/`U12` progressive geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`, default `4` rounds via `CodecConfig::train_rounds`, valid range `1..=5`) aligned directly with the greedy `PhraseIndex` + `short2` encoder.
+   - Round 0 counts byte bigrams directly; Round 1 uses a `short2`-only fast path; subsequent rounds tokenize with `PhraseIndex`, merge highest-savings adjacent pairs with Good-Turing symbol pruning, and sort surviving symbols by frequency so hot phrases cluster in the lowest cache lines of the decode table.
 4. **Dual-Width Out-of-Sample Gating (`U8` vs `U12`):**
    - **`SymbolWidth::U8`** (`<= 256` symbols, `1 byte/token`): `table16` is `256 × 16B = 4 KB` (fits comfortably inside L1 data cache).
    - **`SymbolWidth::U12`** (`<= 4096` symbols, `1.5 bytes/token`): `table16` is `4096 × 16B = 64 KB` (L2-resident), packing 2 tokens into 3 bytes **continuously across row boundaries** with zero per-row alignment padding (`offsets` stores *token* indices, not byte offsets).
-   - `U8` is preferred (and `U12` is skipped entirely when `config.symbols_max() <= 256`) unless `U12` strictly beats `U8`'s estimated total wire bytes (dictionary + payload) by the gating margin.
+   - Trains `U8` natively first and skips `U12` entirely whenever `config.symbols_max() <= 256` or the exact `u12_wire_floor` proves `U12` cannot beat `U8`; otherwise selects `U12` only when it strictly beats `U8` on out-of-sample wire bytes (dictionary + payload).
 5. **Token-0 `LongPrefix` Tier (`17..=272 B`):** On `Direct` pages with prefix framing enabled, [`src/codecs/symbol/train/long_prefix.rs`](../crates/frse/src/codecs/symbol/train/long_prefix.rs) mines frequent unsorted row-head prefixes via a 4-byte prefilter + sorted LCP monotone stack, strips them before body BPE runs, and validation-prunes them after BPE against actual body-token costs. Surviving prefixes occupy codes `body_count..symbol_count` and are valid only as Token 0 of a row, giving `Direct + Symbol` strong unsorted-URL/ARN compression with zero separate anchor-ID section.
 
 #### `5: Raw` — Uncompressed Fallback
 Stores literal residual bytes verbatim with zero compression overhead whenever no other mode strictly reduces wire size.
+
+#### `6: RowLz` — Strict-`O(1)` Preset-Dictionary Row-Local LZ77
+Used for long structured payloads (multi-kilobyte JSON/HTML documents, XML, logs) where within-row and cross-row repetition extends far beyond 16-byte `Symbol` phrases ([`src/codecs/row_lz.rs`](../crates/frse/src/codecs/row_lz.rs)):
+- **Strict `O(1)` random access:** Every row is compressed independently against an optional shared preset dictionary mined via two-occurrence bidirectional extension—never referencing earlier rows—with `IndexedPackedU32` per-row compressed lengths in `[7] RESIDUALS`.
+- **Decode-speed margin:** Selected only when its exact wire size beats `Symbol` by at least 5% (and beats `Raw`), preserving `Symbol`'s SIMD decode throughput when sizes are close.
 
 #### Cross-Cutting: PFOR-Style Sparse Radix Exceptions (`RadixExceptions`)
 Real-world structured columns are rarely 100% clean — a UUID column has occasional `"N/A"`, `"null"`, `""`, or malformed rows. Without patching, a single `"N/A"` would disqualify the entire block from `SkeletonNibble16`, `Nibble16`, or `Radix64`.
@@ -168,11 +174,11 @@ Real-world structured columns are rarely 100% clean — a UUID column has occasi
 
 ### Mode Compatibility Matrix
 
-| Stage 1 \ Stage 2 | `Empty` | `SkeletonNibble16` | `Nibble16` | `Radix64` | `Symbol (U8/U12)` | `Raw` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Direct`** *(+ optional `const_prefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+ `LongPrefix`) | Allowed |
-| **`Delta16`** *(+ optional `const_prefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed | Allowed |
-| **`WholeDictionary`** | Always | — | — | — | *(recursive `DICT_PAGE`)* | — |
+| Stage 1 \ Stage 2 | `Empty` | `SkeletonNibble16` | `Nibble16` | `Radix64` | `Symbol (U8/U12)` | `Raw` | `RowLz` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Direct`** *(+ optional `const_prefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+ `LongPrefix`) | Allowed | Allowed |
+| **`Delta16`** *(+ optional `const_prefix`)* | Allowed | Allowed (+PFOR) | Allowed (+PFOR) | Allowed (+PFOR) | Allowed | Allowed | Allowed |
+| **`WholeDictionary`** | Always | — | — | — | *(recursive `DICT_PAGE`)* | — | — |
 
 ---
 
