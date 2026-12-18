@@ -1097,61 +1097,67 @@ impl FramedScan<'_> {
         packed: &[u8],
         out: &mut [u64],
     ) {
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
         let row_count = self.fp.num_rows() as usize;
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            // Per-group fixed-stride fast path for nullable/mixed constant-length columns (e.g.
-            // Ethereum `to_address` where >95% of 64-row groups have 0 NULLs and 0 exceptions).
-            let mut matching_len = match lens.unpack_group_for_range(
-                g,
-                target_rlen,
-                target_rlen,
-                false,
-                &mut rlen_buf,
-            ) {
-                GroupRangeMatch::None => continue,
-                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All
-                    if glen == PACKED_GROUP_SIZE
-                        && ctx.validity.word_in_range(g) == u64::MAX
-                        && ctx.exceptions.is_none_or(|e| e.group_mask(g) == 0) =>
-                {
-                    let base = ctx.radix_view.group_packed_offset(g);
-                    *out_word =
-                        scan_fixed_stride_group_eq(ctx.radix_view.payload, base, active, packed);
+        dispatch!(Level::new(), simd => {
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
                     continue;
                 }
-                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
-                    rlen_buf[..glen].fill(target_rlen);
-                    active
+                let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+                // Per-group fixed-stride fast path for nullable/mixed constant-length columns (e.g.
+                // Ethereum `to_address` where >95% of 64-row groups have 0 NULLs and 0 exceptions).
+                let mut matching_len = match lens.unpack_group_for_range(
+                    g,
+                    target_rlen,
+                    target_rlen,
+                    false,
+                    &mut rlen_buf,
+                ) {
+                    GroupRangeMatch::None => continue,
+                    GroupRangeMatch::AllConst(_) | GroupRangeMatch::All
+                        if glen == PACKED_GROUP_SIZE
+                            && ctx.validity.word_in_range(g) == u64::MAX
+                            && ctx.exceptions.is_none_or(|e| e.group_mask(g) == 0) =>
+                    {
+                        let base = ctx.radix_view.group_packed_offset(g);
+                        *out_word = scan_fixed_stride_group_eq(
+                            ctx.radix_view.payload,
+                            base,
+                            active,
+                            packed,
+                        );
+                        continue;
+                    }
+                    GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
+                        rlen_buf[..glen].fill(target_rlen);
+                        active
+                    }
+                    GroupRangeMatch::Partial => {
+                        LenRange::exact(target_rlen).filter_active_simd(simd, active, &rlen_buf)
+                    }
+                };
+                if matching_len == 0 {
+                    continue;
                 }
-                GroupRangeMatch::Partial => {
-                    LenRange::exact(target_rlen).filter_active(active, &rlen_buf)
+                let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+                let mut bits = 0u64;
+                while matching_len != 0 {
+                    let lane = matching_len.trailing_zeros() as usize;
+                    matching_len &= matching_len - 1;
+                    let (ps, pe) = spans[lane];
+                    if ps < pe
+                        && packed_slice_eq(&ctx.radix_view.payload[ps as usize..pe as usize], packed)
+                    {
+                        bits |= 1u64 << lane;
+                    }
                 }
-            };
-            if matching_len == 0 {
-                continue;
+                *out_word = bits;
             }
-            let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-            let mut bits = 0u64;
-            while matching_len != 0 {
-                let lane = matching_len.trailing_zeros() as usize;
-                matching_len &= matching_len - 1;
-                let (ps, pe) = spans[lane];
-                if ps < pe
-                    && packed_slice_eq(&ctx.radix_view.payload[ps as usize..pe as usize], packed)
-                {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
-        }
+        });
     }
 
     fn scan_eq_direct_radix_ambiguous_ci(
@@ -1184,28 +1190,36 @@ impl FramedScan<'_> {
             return;
         }
         let target_range = LenRange::exact(target_rlen);
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
         let row_count = self.fp.num_rows() as usize;
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
+        dispatch!(Level::new(), simd => {
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let matching_len = unpack_group_and_filter_len(
+                    simd,
+                    lens,
+                    target_range,
+                    g,
+                    active,
+                    &mut rlen_buf,
+                );
+                if matching_len == 0 {
+                    continue;
+                }
+                let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+                let lens_ref =
+                    unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+                *out_word =
+                    eval_first_probe_lanes(ctx, &probe, &spans, lens_ref, matching_len, |p, _| {
+                        ctx.meta.clean_row_starts_with_case::<true>(p, body_needle)
+                    });
             }
-            let matching_len =
-                unpack_group_and_filter_len(lens, target_range, g, active, &mut rlen_buf);
-            if matching_len == 0 {
-                continue;
-            }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            let lens_ref =
-                unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-            *out_word =
-                eval_first_probe_lanes(ctx, &probe, &spans, lens_ref, matching_len, |p, _| {
-                    ctx.meta.clean_row_starts_with_case::<true>(p, body_needle)
-                });
-        }
+        });
     }
 
     pub(super) fn filter_eq_direct_radix(
@@ -1372,31 +1386,35 @@ impl FramedScan<'_> {
         let all_accept = probe.is_all_accept();
         let len_range = LenRange::at_least_u32(min_rlen);
         let row_count = self.fp.num_rows() as usize;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
+        dispatch!(Level::new(), simd => {
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let check =
+                    unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut rlen_buf);
+                if check == 0 {
+                    continue;
+                }
+                if all_accept {
+                    let exc_mask = ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
+                    *out_word = check & !exc_mask;
+                    continue;
+                }
+                let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+                let lens_ref =
+                    unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+                *out_word =
+                    eval_first_probe_lanes(ctx, probe, &spans, lens_ref, check, |packed, _| {
+                        ctx.meta
+                            .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, body_prefix)
+                    });
             }
-            let check = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-            if check == 0 {
-                continue;
-            }
-            if all_accept {
-                let exc_mask = ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
-                *out_word = check & !exc_mask;
-                continue;
-            }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            let lens_ref =
-                unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-            *out_word = eval_first_probe_lanes(ctx, probe, &spans, lens_ref, check, |packed, _| {
-                ctx.meta
-                    .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, body_prefix)
-            });
-        }
+        });
     }
 
     pub(super) fn filter_starts_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
@@ -1463,33 +1481,41 @@ impl FramedScan<'_> {
     ) {
         let len_range = LenRange::at_least_u32(min_rlen);
         let row_count = self.fp.num_rows() as usize;
-        let mut rbuf = RadixGroupBuf::new();
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
+        dispatch!(Level::new(), simd => {
+            let mut rbuf = RadixGroupBuf::new();
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let check = unpack_group_and_filter_len(
+                    simd,
+                    lens,
+                    len_range,
+                    g,
+                    active,
+                    &mut rbuf.lens.rlens,
+                );
+                if check == 0 {
+                    continue;
+                }
+                let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+                if cp_len == 0 {
+                    rbuf.res_lens[..glen].copy_from_slice(&rbuf.lens.rlens[..glen]);
+                } else {
+                    fill_cp_res_lens(cp_len, &rbuf.lens.rlens[..glen], &mut rbuf.res_lens);
+                }
+                ctx.compute_group_spans(g, &rbuf.res_lens, &mut rbuf.spans);
+                *out_word = eval_ends_with_radix_lanes::<IGNORE_ASCII_CASE>(
+                    ctx,
+                    probe,
+                    &rbuf,
+                    g * PACKED_GROUP_SIZE,
+                    check,
+                    suffix,
+                );
             }
-            let check =
-                unpack_group_and_filter_len(lens, len_range, g, active, &mut rbuf.lens.rlens);
-            if check == 0 {
-                continue;
-            }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            if cp_len == 0 {
-                rbuf.res_lens[..glen].copy_from_slice(&rbuf.lens.rlens[..glen]);
-            } else {
-                fill_cp_res_lens(cp_len, &rbuf.lens.rlens[..glen], &mut rbuf.res_lens);
-            }
-            ctx.compute_group_spans(g, &rbuf.res_lens, &mut rbuf.spans);
-            *out_word = eval_ends_with_radix_lanes::<IGNORE_ASCII_CASE>(
-                ctx,
-                probe,
-                &rbuf,
-                g * PACKED_GROUP_SIZE,
-                check,
-                suffix,
-            );
-        }
+        });
     }
 
     pub(super) fn filter_ends_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
@@ -2080,7 +2106,7 @@ impl FramedScan<'_> {
                 }
                 let glen = lens.unpack_group(g, &mut rlen_buf);
                 let lens_ref = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
-                active = len_range.filter_active(active, lens_ref);
+                active = len_range.filter_active_simd(simd, active, lens_ref);
                 if active == 0 {
                     continue;
                 }

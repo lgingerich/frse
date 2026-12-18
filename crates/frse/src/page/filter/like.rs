@@ -35,19 +35,21 @@ fn filter_out_min_len(
     out: &mut [u64],
 ) {
     let min_range = LenRange::at_least_u32(min_len);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    for (g, out_word) in scan.groups(out) {
-        if *out_word == 0 {
-            continue;
-        }
-        match lens.unpack_group_for_range(g, min_len, u32::MAX, false, &mut rlen_buf) {
-            GroupRangeMatch::All | GroupRangeMatch::AllConst(_) => {}
-            GroupRangeMatch::None => *out_word = 0,
-            GroupRangeMatch::Partial => {
-                *out_word = min_range.filter_active(*out_word, &rlen_buf);
+    dispatch!(Level::new(), simd => {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        for (g, out_word) in scan.groups(out) {
+            if *out_word == 0 {
+                continue;
+            }
+            match lens.unpack_group_for_range(g, min_len, u32::MAX, false, &mut rlen_buf) {
+                GroupRangeMatch::All | GroupRangeMatch::AllConst(_) => {}
+                GroupRangeMatch::None => *out_word = 0,
+                GroupRangeMatch::Partial => {
+                    *out_word = min_range.filter_active_simd(simd, *out_word, &rlen_buf);
+                }
             }
         }
-    }
+    });
 }
 
 // ================================================================================================

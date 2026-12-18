@@ -137,30 +137,33 @@ fn scan_symbol_eq_direct(
     mut check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
 ) {
     let len_range = LenRange::exact(target_len);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-        if cand == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let mut bits = 0u64;
-        while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            if check_row(table, sym_view.stream, s..e) {
-                bits |= 1u64 << lane;
+    dispatch!(Level::new(), simd => {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in scan.groups(out) {
+            let active = scan.active_word(g);
+            if active == 0 {
+                continue;
             }
+            let mut cand =
+                unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut rlen_buf);
+            if cand == 0 {
+                continue;
+            }
+            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+            let mut bits = 0u64;
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let s = tok_offsets[lane];
+                let e = tok_offsets[lane + 1];
+                if check_row(table, sym_view.stream, s..e) {
+                    bits |= 1u64 << lane;
+                }
+            }
+            *out_word = bits;
         }
-        *out_word = bits;
-    }
+    });
 }
 
 /// Width-hoisted first-token verdict scan for `Direct + Symbol` `eq` / `eq_ci` / `ne`: filters
@@ -176,36 +179,39 @@ fn scan_symbol_eq_verdicts<const IS_U8: bool>(
 ) {
     let stream = sym_view.stream;
     let len_range = LenRange::exact(target_len);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-        if cand == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let mut bits = 0u64;
-        while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            match vbuf[read_sym_tok::<IS_U8>(stream, s)] {
-                Verdict::Reject => {}
-                Verdict::Accept => bits |= 1u64 << lane,
-                Verdict::Undecided => {
-                    if check_undecided(table, stream, s..e) {
-                        bits |= 1u64 << lane;
+    dispatch!(Level::new(), simd => {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in scan.groups(out) {
+            let active = scan.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let mut cand =
+                unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut rlen_buf);
+            if cand == 0 {
+                continue;
+            }
+            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+            let mut bits = 0u64;
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let s = tok_offsets[lane];
+                let e = tok_offsets[lane + 1];
+                match vbuf[read_sym_tok::<IS_U8>(stream, s)] {
+                    Verdict::Reject => {}
+                    Verdict::Accept => bits |= 1u64 << lane,
+                    Verdict::Undecided => {
+                        if check_undecided(table, stream, s..e) {
+                            bits |= 1u64 << lane;
+                        }
                     }
                 }
             }
+            *out_word = bits;
         }
-        *out_word = bits;
-    }
+    });
 }
 
 impl FramedScan<'_> {
@@ -688,59 +694,62 @@ impl FramedScan<'_> {
         out: &mut [u64],
     ) {
         let stream = sym_view.stream;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-        let (mut head_buf, mut row_buf) = ([0u8; 32], Vec::new());
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-            if cand == 0 {
-                continue;
-            }
-            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-            let mut bits = 0u64;
-            while cand != 0 {
-                let lane = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let rlen = rlen_buf[lane];
-                if rlen == 0 {
-                    if has_empty {
+        dispatch!(Level::new(), simd => {
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+            let (mut head_buf, mut row_buf) = ([0u8; 32], Vec::new());
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let mut cand =
+                    unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut rlen_buf);
+                if cand == 0 {
+                    continue;
+                }
+                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                let mut bits = 0u64;
+                while cand != 0 {
+                    let lane = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    let rlen = rlen_buf[lane];
+                    if rlen == 0 {
+                        if has_empty {
+                            bits |= 1u64 << lane;
+                        }
+                        continue;
+                    }
+                    if cp_len_u32 > 0 && rlen <= cp_len_u32 {
+                        if rlen == cp_len_u32 && has_exact_cp {
+                            bits |= 1u64 << lane;
+                        }
+                        continue;
+                    }
+                    let blen_u32 = rlen - cp_len_u32;
+                    if !index.may_match_len(blen_u32 as usize) {
+                        continue;
+                    }
+                    let s = tok_offsets[lane];
+                    let e = tok_offsets[lane + 1];
+                    let first_tok = read_sym_tok::<IS_U8>(stream, s);
+                    if (!head_v.is_empty() && head_v[first_tok] == Verdict::Reject)
+                        || (!tail_v.is_empty()
+                            && tail_v[read_sym_tok::<IS_U8>(stream, e - 1)] == Verdict::Reject)
+                    {
+                        continue;
+                    }
+                    if eval_in_direct_symbol_row_width::<IS_U8, IGNORE_ASCII_CASE>(
+                        (table, stream, first_tok, blen_u32, s..e),
+                        (body_needles, index, full_set),
+                        (&mut head_buf, &mut row_buf),
+                    ) {
                         bits |= 1u64 << lane;
                     }
-                    continue;
                 }
-                if cp_len_u32 > 0 && rlen <= cp_len_u32 {
-                    if rlen == cp_len_u32 && has_exact_cp {
-                        bits |= 1u64 << lane;
-                    }
-                    continue;
-                }
-                let blen_u32 = rlen - cp_len_u32;
-                if !index.may_match_len(blen_u32 as usize) {
-                    continue;
-                }
-                let s = tok_offsets[lane];
-                let e = tok_offsets[lane + 1];
-                let first_tok = read_sym_tok::<IS_U8>(stream, s);
-                if (!head_v.is_empty() && head_v[first_tok] == Verdict::Reject)
-                    || (!tail_v.is_empty()
-                        && tail_v[read_sym_tok::<IS_U8>(stream, e - 1)] == Verdict::Reject)
-                {
-                    continue;
-                }
-                if eval_in_direct_symbol_row_width::<IS_U8, IGNORE_ASCII_CASE>(
-                    (table, stream, first_tok, blen_u32, s..e),
-                    (body_needles, index, full_set),
-                    (&mut head_buf, &mut row_buf),
-                ) {
-                    bits |= 1u64 << lane;
-                }
+                *out_word = bits;
             }
-            *out_word = bits;
-        }
+        });
     }
 
     fn filter_in_direct_row_lz<const IGNORE_ASCII_CASE: bool>(
@@ -864,54 +873,56 @@ impl FramedScan<'_> {
         let fast_len_range = (!has_empty && !has_exact_cp && !packed_set.is_empty())
             .then(|| LenRange::between(packed_set.min_rlen(), packed_set.max_rlen()))
             .flatten();
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let (glen, mut bits, mut check_packed) = if let Some(lr) = fast_len_range {
-                let cand = unpack_group_and_filter_len(lens, lr, g, active, &mut rlen_buf);
-                if cand == 0 {
+        dispatch!(Level::new(), simd => {
+            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+            let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+            let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
                     continue;
                 }
-                let glen =
-                    (self.fp.num_rows() as usize - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-                (
-                    glen,
-                    0u64,
-                    filter_rlen_set_mask(cand, &rlen_buf, packed_set),
-                )
-            } else {
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                let (bits, check) = classify_radix_in_lanes(
-                    active,
-                    &rlen_buf,
-                    (cp_len, has_empty, has_exact_cp),
-                    packed_set,
-                );
-                (glen, bits, check)
-            };
-            if check_packed != 0 {
-                let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-                while check_packed != 0 {
-                    let lane = check_packed.trailing_zeros() as usize;
-                    check_packed &= check_packed - 1;
-                    let (ps, pe) = spans[lane];
-                    if ps < pe
-                        && packed_set.contains_known_len(
-                            rlen_buf[lane],
-                            &ctx.radix_view.payload[ps as usize..pe as usize],
-                        )
-                    {
-                        bits |= 1u64 << lane;
+                let (glen, mut bits, mut check_packed) = if let Some(lr) = fast_len_range {
+                    let cand = unpack_group_and_filter_len(simd, lens, lr, g, active, &mut rlen_buf);
+                    if cand == 0 {
+                        continue;
+                    }
+                    let glen =
+                        (self.fp.num_rows() as usize - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+                    (
+                        glen,
+                        0u64,
+                        filter_rlen_set_mask(cand, &rlen_buf, packed_set),
+                    )
+                } else {
+                    let glen = lens.unpack_group(g, &mut rlen_buf);
+                    let (bits, check) = classify_radix_in_lanes(
+                        active,
+                        &rlen_buf,
+                        (cp_len, has_empty, has_exact_cp),
+                        packed_set,
+                    );
+                    (glen, bits, check)
+                };
+                if check_packed != 0 {
+                    let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+                    while check_packed != 0 {
+                        let lane = check_packed.trailing_zeros() as usize;
+                        check_packed &= check_packed - 1;
+                        let (ps, pe) = spans[lane];
+                        if ps < pe
+                            && packed_set.contains_known_len(
+                                rlen_buf[lane],
+                                &ctx.radix_view.payload[ps as usize..pe as usize],
+                            )
+                        {
+                            bits |= 1u64 << lane;
+                        }
                     }
                 }
+                *out_word = bits;
             }
-            *out_word = bits;
-        }
+        });
     }
 
     fn filter_in_direct_radix<const IGNORE_ASCII_CASE: bool>(
@@ -1103,7 +1114,8 @@ impl FramedScan<'_> {
             if active == 0 {
                 continue;
             }
-            let len_cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut gbuf.rlens);
+            let len_cand =
+                unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut gbuf.rlens);
             if len_cand == 0 {
                 continue;
             }

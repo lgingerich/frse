@@ -173,20 +173,6 @@ impl LenRange {
         }
         bits & active
     }
-
-    #[inline(always)]
-    pub(super) fn filter_active(self, active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
-        if self.is_any() {
-            return active;
-        }
-        if active == 0 {
-            return 0;
-        }
-        if active.count_ones() <= 4 {
-            return self.filter_active_scalar(active, rlen_buf);
-        }
-        dispatch!(Level::new(), simd => self.filter_active_simd(simd, active, rlen_buf))
-    }
 }
 
 /// Validated `start..end` row window plus optional caller `selection_mask` aligned to
@@ -947,54 +933,87 @@ impl<'a> FramedScan<'a> {
                     if use_verdicts {
                         build_verdicts(table, vbuf);
                     }
-                    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                    for (g, out_word) in self.groups(out) {
-                        let active = self.active_word(g);
-                        if active == 0 {
-                            continue;
-                        }
-                        let mut cand =
-                            unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-                        if cand == 0 {
-                            continue;
-                        }
-                        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-                        let mut bits = 0u64;
-                        while cand != 0 {
-                            let lane = cand.trailing_zeros() as usize;
-                            cand &= cand - 1;
-                            let rlen = rlen_buf[lane];
-                            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-                            let matched = match precheck(table, sym_view.stream, rlen, toks.clone())
-                            {
-                                Some(decided) => decided,
-                                None if !use_verdicts => {
-                                    check_undecided(table, sym_view.stream, rlen, toks)
-                                }
-                                None => match vbuf[table.token_at(sym_view.stream, toks.end - 1)] {
-                                    Verdict::Reject => false,
-                                    Verdict::Accept => true,
-                                    Verdict::Undecided => {
-                                        check_undecided(table, sym_view.stream, rlen, toks)
-                                    }
-                                },
-                            };
-                            if matched {
-                                bits |= 1u64 << lane;
-                            }
-                        }
-                        *out_word = bits;
-                    }
+                    let verdicts = if use_verdicts {
+                        Some(vbuf.as_slice())
+                    } else {
+                        None
+                    };
+                    dispatch!(Level::new(), simd => {
+                        self.scan_direct_symbol_last_verdicts_simd(
+                            simd,
+                            (lens, sym_view, table, verdicts),
+                            len_range,
+                            out,
+                            (&mut precheck, &mut check_undecided),
+                        );
+                    });
                 },
             );
         });
         Ok(())
     }
+
+    #[inline(always)]
+    fn scan_direct_symbol_last_verdicts_simd<S: Simd>(
+        self,
+        simd: S,
+        (lens, sym_view, table, verdicts): (
+            IndexedPackedU32<'_>,
+            crate::page::repr::SymbolPayloadView<'_>,
+            &SymbolTable,
+            Option<&[Verdict]>,
+        ),
+        len_range: LenRange,
+        out: &mut [u64],
+        (precheck, check_undecided): (
+            &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
+            &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
+        ),
+    ) {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let mut cand =
+                unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut rlen_buf);
+            if cand == 0 {
+                continue;
+            }
+            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+            let mut bits = 0u64;
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let rlen = rlen_buf[lane];
+                let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                let matched = match precheck(table, sym_view.stream, rlen, toks.clone()) {
+                    Some(decided) => decided,
+                    None => match verdicts {
+                        None => check_undecided(table, sym_view.stream, rlen, toks),
+                        Some(vbuf) => match vbuf[table.token_at(sym_view.stream, toks.end - 1)] {
+                            Verdict::Reject => false,
+                            Verdict::Accept => true,
+                            Verdict::Undecided => {
+                                check_undecided(table, sym_view.stream, rlen, toks)
+                            }
+                        },
+                    },
+                };
+                if matched {
+                    bits |= 1u64 << lane;
+                }
+            }
+            *out_word = bits;
+        }
+    }
 }
 
 #[inline(always)]
-pub(super) fn unpack_group_and_filter_len(
+pub(super) fn unpack_group_and_filter_len<S: Simd>(
+    simd: S,
     lens: IndexedPackedU32<'_>,
     len_range: LenRange,
     g: usize,
@@ -1008,7 +1027,7 @@ pub(super) fn unpack_group_and_filter_len(
     match lens.unpack_group_for_range(g, len_range.min, len_range.max_incl, true, rlen_buf) {
         GroupRangeMatch::None => 0,
         GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => active,
-        GroupRangeMatch::Partial => len_range.filter_active(active, rlen_buf),
+        GroupRangeMatch::Partial => len_range.filter_active_simd(simd, active, rlen_buf),
     }
 }
 

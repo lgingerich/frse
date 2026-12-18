@@ -1025,7 +1025,8 @@ impl FramedScan<'_> {
             if active == 0 {
                 continue;
             }
-            let cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut gbuf.rlens);
+            let cand =
+                unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut gbuf.rlens);
             if cand == 0 {
                 continue;
             }
@@ -1101,7 +1102,8 @@ impl FramedScan<'_> {
                 if active == 0 {
                     continue;
                 }
-                let cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut gbuf.rlens);
+                let cand =
+                unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut gbuf.rlens);
                 if cand == 0 {
                     continue;
                 }
@@ -1158,6 +1160,7 @@ impl FramedScan<'_> {
                             continue;
                         }
                         let cand = unpack_group_and_filter_len(
+                            simd,
                             lens,
                             len_range,
                             g,

@@ -2019,6 +2019,60 @@ fn decode_direct_radix_const_len<S: Simd>(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
+    match (regs, ctx.meta) {
+        (&RadixRegs::Nibble16(nibble), _) => {
+            decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
+                decode_radix_row_with(ctx, row, target, |pstart, _pend, res_len, dst| {
+                    decode_nibble16_simd(
+                        simd,
+                        &ctx.radix_view.payload[pstart..],
+                        res_len,
+                        nibble,
+                        dst,
+                    );
+                });
+            })
+        }
+        (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+            decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
+                decode_radix_row_with(ctx, row, target, |pstart, pend, res_len, dst| {
+                    decode_radix64_simd(
+                        ctx.radix_view.payload,
+                        pstart..pend,
+                        res_len,
+                        r64,
+                        alphabet,
+                        dst,
+                    );
+                });
+            })
+        }
+        (
+            &RadixRegs::SkeletonNibble16 { nibble, skel },
+            ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+        ) => decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
+            decode_radix_row_with(ctx, row, target, |pstart, _pend, _res_len, dst| {
+                skeleton.decode_row_simd(
+                    simd,
+                    &ctx.radix_view.payload[pstart..],
+                    nibble,
+                    skel,
+                    dst,
+                );
+            });
+        }),
+        _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+    }
+}
+
+#[inline(always)]
+fn decode_direct_radix_const_len_with(
+    ctx: RadixGroupCtx<'_>,
+    const_len: u32,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
+) -> u32 {
     let rlen = const_len as usize;
     let pref = ctx.cp;
     let res_len = const_len.saturating_sub(ctx.cp_len());
@@ -2042,9 +2096,7 @@ fn decode_direct_radix_const_len<S: Simd>(
                 }
                 if res_len > 0 {
                     let pend = pstart + step;
-                    regs.decode_row(
-                        simd,
-                        ctx,
+                    decode_row(
                         RadixRow {
                             id: narrow(row + offset),
                             span: (narrow(pstart), narrow(pend)),
@@ -2693,6 +2745,72 @@ fn decode_direct_radix_general_tile<S: Simd>(
     (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
     out: RangeOut<'_>,
 ) -> u32 {
+    match (regs, ctx.meta) {
+        (&RadixRegs::Nibble16(nibble), _) => decode_direct_radix_general_tile_with(
+            ctx,
+            (row_lens, rbuf, range),
+            out,
+            |row, target| {
+                decode_radix_row_with(ctx, row, target, |pstart, _pend, res_len, dst| {
+                    decode_nibble16_simd(
+                        simd,
+                        &ctx.radix_view.payload[pstart..],
+                        res_len,
+                        nibble,
+                        dst,
+                    );
+                });
+            },
+        ),
+        (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+            decode_direct_radix_general_tile_with(
+                ctx,
+                (row_lens, rbuf, range),
+                out,
+                |row, target| {
+                    decode_radix_row_with(ctx, row, target, |pstart, pend, res_len, dst| {
+                        decode_radix64_simd(
+                            ctx.radix_view.payload,
+                            pstart..pend,
+                            res_len,
+                            r64,
+                            alphabet,
+                            dst,
+                        );
+                    });
+                },
+            )
+        }
+        (
+            &RadixRegs::SkeletonNibble16 { nibble, skel },
+            ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+        ) => decode_direct_radix_general_tile_with(
+            ctx,
+            (row_lens, rbuf, range),
+            out,
+            |row, target| {
+                decode_radix_row_with(ctx, row, target, |pstart, _pend, _res_len, dst| {
+                    skeleton.decode_row_simd(
+                        simd,
+                        &ctx.radix_view.payload[pstart..],
+                        nibble,
+                        skel,
+                        dst,
+                    );
+                });
+            },
+        ),
+        _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+    }
+}
+
+#[inline(always)]
+fn decode_direct_radix_general_tile_with(
+    ctx: RadixGroupCtx<'_>,
+    (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
+    out: RangeOut<'_>,
+    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
+) -> u32 {
     let mut write_off = 0usize;
     let mut out_row = 0usize;
     let mut row = range.start;
@@ -2711,9 +2829,7 @@ fn decode_direct_radix_general_tile<S: Simd>(
                 }
                 let res_len = rbuf.res_lens[idx];
                 if res_len > 0 {
-                    regs.decode_row(
-                        simd,
-                        ctx,
+                    decode_row(
                         RadixRow {
                             id: narrow(row + offset),
                             span: rbuf.spans[idx],
@@ -2991,15 +3107,7 @@ impl<S: Simd> RadixRegs<S> {
         row: RadixRow,
         target: &mut [u8],
     ) {
-        let (pstart, pend) = (row.span.0 as usize, row.span.1 as usize);
-        let res_len = row.res_len as usize;
-        if pstart == pend {
-            if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(row.id)) {
-                target[..raw_exc.len()].copy_from_slice(raw_exc);
-            }
-            return;
-        }
-        if pstart + 64 <= ctx.radix_view.payload.len() && res_len + 64 <= target.len() {
+        decode_radix_row_with(ctx, row, target, |pstart, pend, res_len, dst| {
             match (self, ctx.meta) {
                 (&Self::Nibble16(nibble), _) => {
                     decode_nibble16_simd(
@@ -3007,7 +3115,7 @@ impl<S: Simd> RadixRegs<S> {
                         &ctx.radix_view.payload[pstart..],
                         res_len,
                         nibble,
-                        target,
+                        dst,
                     );
                 }
                 (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
@@ -3017,7 +3125,7 @@ impl<S: Simd> RadixRegs<S> {
                         res_len,
                         r64,
                         alphabet,
-                        target,
+                        dst,
                     );
                 }
                 (
@@ -3029,18 +3137,38 @@ impl<S: Simd> RadixRegs<S> {
                         &ctx.radix_view.payload[pstart..],
                         nibble,
                         skel,
-                        target,
+                        dst,
                     );
                 }
                 _ => unreachable!("RadixRegs::load always matches ctx.meta"),
             }
-        } else {
-            decode_radix_row_scalar(
-                ctx.meta,
-                &ctx.radix_view.payload[pstart..pend],
-                &mut target[..res_len],
-            );
+        });
+    }
+}
+
+#[inline(always)]
+fn decode_radix_row_with(
+    ctx: RadixGroupCtx<'_>,
+    row: RadixRow,
+    target: &mut [u8],
+    simd_decode: impl FnOnce(usize, usize, usize, &mut [u8]),
+) {
+    let (pstart, pend) = (row.span.0 as usize, row.span.1 as usize);
+    let res_len = row.res_len as usize;
+    if pstart == pend {
+        if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(row.id)) {
+            target[..raw_exc.len()].copy_from_slice(raw_exc);
         }
+        return;
+    }
+    if pstart + 64 <= ctx.radix_view.payload.len() && res_len + 64 <= target.len() {
+        simd_decode(pstart, pend, res_len, target);
+    } else {
+        decode_radix_row_scalar(
+            ctx.meta,
+            &ctx.radix_view.payload[pstart..pend],
+            &mut target[..res_len],
+        );
     }
 }
 

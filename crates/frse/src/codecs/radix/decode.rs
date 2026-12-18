@@ -56,6 +56,7 @@ impl<S: Simd> NibbleSimdRegisters<S> {
 pub(crate) struct Radix64SimdRegisters<S: Simd> {
     low_half: u8x32<S>,
     high_half: u8x32<S>,
+    unpack: Radix64Unpack<S>,
 }
 
 impl<S: Simd> Radix64SimdRegisters<S> {
@@ -64,6 +65,7 @@ impl<S: Simd> Radix64SimdRegisters<S> {
         Self {
             low_half: u8x32::from_slice(simd, &alphabet.digit_bytes[0..32]),
             high_half: u8x32::from_slice(simd, &alphabet.digit_bytes[32..64]),
+            unpack: Radix64Unpack::new(simd),
         }
     }
 }
@@ -402,7 +404,6 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
     alphabet: &Alphabet64,
     target: &mut [u8],
 ) {
-    let simd = registers.low_half.simd;
     let compressed_len = packed.len();
     let compressed_padded = &payload[packed.start..];
     assert!(
@@ -422,7 +423,7 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
         target.len() >= decoded_len,
         "the caller sized target for the decoded row"
     );
-    let unpack = Radix64Unpack::new(simd);
+    let unpack = registers.unpack;
 
     let mut input_offset = 0usize;
     let mut out_offset = 0usize;
