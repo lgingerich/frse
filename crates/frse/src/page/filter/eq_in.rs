@@ -169,7 +169,7 @@ fn scan_symbol_eq_direct(
 /// Width-hoisted first-token verdict scan for `Direct + Symbol` `eq` / `eq_ci` / `ne`: filters
 /// each group by `LenRange::exact(target_len)` first (skipping `TOK_LENS` unpacking on groups with
 /// zero length matches), then probes `vbuf` with `SymbolWidth::U8` vs `U12` hoisted outside the loop.
-#[inline(always)]
+#[inline(never)]
 fn scan_symbol_eq_verdicts<const IS_U8: bool>(
     scan: FramedScan<'_>,
     (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
@@ -680,7 +680,7 @@ impl FramedScan<'_> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn scan_in_direct_symbol_width<const IS_U8: bool, const IGNORE_ASCII_CASE: bool>(
         self,
         (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),

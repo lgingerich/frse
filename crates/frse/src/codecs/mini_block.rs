@@ -1759,15 +1759,36 @@ impl<'a> MiniBlockIdsView<'a> {
             let mask_7 = u8x16::splat(simd, 7);
             let zero = u8x16::splat(simd, 0);
             if bw < 8 {
-                dispatch_u8_width!(bw, W => {
-                    self.filter_groups_with(active_rows, out_bitmap, false, pred, |off, count, _| {
-                        eval_packed_u8_64_const::<_, W>(simd, self.packed_data, off, count, |v| {
-                            let byte_val = tbl_lo.swizzle_dyn(v >> 3);
-                            let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
-                            (!((byte_val & bit_mask).simd_eq(zero).to_bitmask())) & 0xFFFF
-                        })
-                    });
-                });
+                macro_rules! eval_lo {
+                    ($W:literal) => {
+                        self.filter_groups_with(
+                            active_rows,
+                            out_bitmap,
+                            false,
+                            pred,
+                            |off, count, _| {
+                                eval_packed_u8_64_const::<_, $W>(
+                                    simd,
+                                    self.packed_data,
+                                    off,
+                                    count,
+                                    |v| {
+                                        let byte_val = tbl_lo.swizzle_dyn(v >> 3);
+                                        let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
+                                        (!((byte_val & bit_mask).simd_eq(zero).to_bitmask()))
+                                            & 0xFFFF
+                                    },
+                                )
+                            },
+                        )
+                    };
+                }
+                match bw {
+                    5 => eval_lo!(5),
+                    6 => eval_lo!(6),
+                    7 => eval_lo!(7),
+                    _ => unreachable!("filter_hit_set_5_to_8 requires bw in 5..=8, got {bw}"),
+                }
             } else {
                 let tbl_hi = u8x16::from_slice(simd, &hit_bytes[16..32]);
                 let mask_15 = u8x16::splat(simd, 0x0F);

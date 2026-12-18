@@ -820,7 +820,7 @@ impl FramedScan<'_> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn run_direct_nfa_group_loop_with<const IS_U8: bool>(
         self,
         (cfg, is_exact): (&NfaScanBase<'_>, bool),
@@ -1134,7 +1134,7 @@ fn scan_direct_nfa_remaining_lanes(
     bits
 }
 
-#[inline(always)]
+#[inline]
 fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
     cfg: &NfaScanBase<'_>,
     stream: &[u8],

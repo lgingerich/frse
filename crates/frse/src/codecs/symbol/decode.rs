@@ -269,7 +269,7 @@ impl SymbolTable {
     /// Decode a contiguous span of body-only tokens (`code < body_count`) from `payload` into
     /// `target` using 128B batched SIMD windows, falling back to 16B stores and then exact copies
     /// near the end.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn decode_tokens_simd<S: Simd>(
         &self,
         simd: S,
@@ -283,7 +283,7 @@ impl SymbolTable {
     /// Decode a contiguous span of tokens that may include self-delimiting token-0 `LongPrefix`
     /// codes (`code >= body_count`) from `payload` into `target` using SIMD 16B/128B fast paths
     /// without consulting per-row token counts.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn decode_tokens_long_prefix_simd<S: Simd>(
         &self,
         simd: S,
@@ -354,7 +354,7 @@ impl SymbolTable {
     ///
     /// `next_group` populates `tok_offs[0..=count]` with token boundaries for the next chunk of
     /// rows (`<= 64`) and returns `count` (`0` when exhausted).
-    #[inline(always)]
+    #[inline]
     pub(crate) fn decode_prefixed_rows_simd<S: Simd>(
         &self,
         simd: S,
@@ -379,7 +379,7 @@ impl SymbolTable {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn decode_prefixed_rows_dispatch<S: Simd, const HAS_LP: bool>(
         &self,
         simd: S,
@@ -414,7 +414,7 @@ impl SymbolTable {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn decode_prefixed_rows_inner<S: Simd, const HAS_LP: bool>(
         &self,
         simd: S,
@@ -590,7 +590,7 @@ impl SymbolTable {
 
     /// 4-quarter batched zero-bounds-check `fearless_simd` decoder for `U8` and `U12` body-only
     /// streams (`!self.has_long_prefixes()`).
-    #[inline(always)]
+    #[inline]
     pub(crate) fn decode_four_quarter<S: Simd>(
         &self,
         simd: S,
@@ -606,7 +606,7 @@ impl SymbolTable {
 
     /// 4-quarter batched `fearless_simd` decoder for `U8` and `U12` streams carrying self-delimiting
     /// token-0 `LongPrefix` codes (`code >= body_count`) without consulting per-row token counts.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn decode_four_quarter_long_prefix<S: Simd>(
         &self,
         simd: S,
@@ -616,7 +616,7 @@ impl SymbolTable {
         self.decode_four_quarter_impl::<S, true>(simd, payload, quarters);
     }
 
-    #[inline(always)]
+    #[inline]
     fn decode_four_quarter_impl<S: Simd, const HAS_LP: bool>(
         &self,
         simd: S,
@@ -634,7 +634,7 @@ impl SymbolTable {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn decode_four_quarter_u8<S: Simd, const HAS_LP: bool>(
         &self,
         simd: S,
@@ -701,7 +701,7 @@ impl SymbolTable {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn decode_four_quarter_u12_tier<S: Simd, const N: usize, const HAS_LP: bool>(
         &self,
         simd: S,
