@@ -13,13 +13,13 @@ pub(crate) const SIMD_SLOP: usize = crate::config::DECODE_BUFFER_PADDING as usiz
 
 struct TruncateGuard<'a> {
     vec: &'a mut Vec<u8>,
-    len: usize,
+    len: u64,
 }
 
 impl Drop for TruncateGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.vec.truncate(self.len);
+        self.vec.truncate(crate::util::u64_to_usize(self.len));
     }
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn with_slop_vec<R>(
     vec.resize(padded_len, 0);
     let guard = TruncateGuard {
         vec,
-        len: target_len,
+        len: crate::util::narrow(target_len),
     };
     f(&mut guard.vec[base..])
 }

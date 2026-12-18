@@ -100,7 +100,6 @@ impl SymbolTable {
             )
     }
 
-    /// Emit optional token-0 `LongPrefix` into `target` (clamped to `target.len()`), returning
     /// If `tokens` begins with a token-0 `LongPrefix` (`code >= body_count`), copy it into
     /// `target` via `emitter` and return `(bytes_written, remaining_tokens)`.
     #[inline(always)]
@@ -696,7 +695,11 @@ impl SymbolTable {
                     unpack_u8_quad,
                 );
             } else {
-                self.decode_u8_simd(simd, &payload[tail], &mut quarter_out[out_offset..]);
+                let _ = self.decode_u8_stream(
+                    SimdEmitter(simd),
+                    &payload[tail],
+                    &mut quarter_out[out_offset..],
+                );
             }
         }
     }
@@ -778,13 +781,6 @@ impl SymbolTable {
                 );
             }
         }
-    }
-
-    /// Decode a `U8` token slice into `target` using 128B batched SIMD windows, falling back to
-    /// 16B stores and then exact copies near the end.
-    #[inline(always)]
-    fn decode_u8_simd<S: Simd>(&self, simd: S, compressed: &[u8], target: &mut [u8]) {
-        let _ = self.decode_u8_stream(SimdEmitter(simd), compressed, target);
     }
 }
 
@@ -1212,7 +1208,7 @@ mod tests {
             for extra in [0usize, 16, 64, 127, 128] {
                 let mut single = vec![0xA5u8; expected.len() + extra];
                 dispatch!(Level::new(), simd => {
-                    table.decode_u8_simd(simd, &tokens, &mut single);
+                    let _ = table.decode_u8_stream(SimdEmitter(simd), &tokens, &mut single);
                 });
                 assert_eq!(&single[..expected.len()], expected.as_slice());
 
@@ -1450,7 +1446,7 @@ mod tests {
     #[test]
     fn copy_long_prefix_simd_covers_all_length_boundaries() {
         for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 64, 272] {
-            let src: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let src: Vec<u8> = (0..len).map(|i| narrow((i * 37 + 13) & 0xFF)).collect();
             let mut dst = vec![0xA5u8; len + 8];
             dispatch!(Level::new(), simd => {
                 copy_long_prefix_simd(simd, &src, &mut dst[..len]);
@@ -1473,19 +1469,17 @@ mod tests {
         for (width, body_count) in [(SymbolWidth::U8, 48usize), (SymbolWidth::U12, 300usize)] {
             let fx = build_lp_stream_fixture(width, body_count, &lp_list);
             let total_rows = fx.row_byte_ends.len();
-            let mut tok_starts = Vec::with_capacity(total_rows + 1);
-            tok_starts.push(0usize);
-            for &end in &fx.row_tok_ends {
-                tok_starts.push(end as usize);
-            }
-            let mut byte_starts = Vec::with_capacity(total_rows + 1);
-            byte_starts.push(0usize);
-            for &end in &fx.row_byte_ends {
-                byte_starts.push(end as usize);
-            }
+            let tok_starts: Vec<usize> = std::iter::once(0)
+                .chain(fx.row_tok_ends.iter().map(|&end| end as usize))
+                .collect();
+            let byte_starts: Vec<usize> = std::iter::once(0)
+                .chain(fx.row_byte_ends.iter().map(|&end| end as usize))
+                .collect();
 
             for cp_len in [1usize, 7, 15, 16, 17, 64] {
-                let cp: Vec<u8> = (0..cp_len).map(|i| b'a' + (i % 26) as u8).collect();
+                let cp: Vec<u8> = (0..cp_len)
+                    .map(|i| b'a' + narrow::<u8, _>(i % 26))
+                    .collect();
                 // Interleave empty rows (including trailing empty rows after a short last row).
                 let mut expected = Vec::new();
                 let mut row_offsets = vec![0u32];
@@ -1493,20 +1487,20 @@ mod tests {
                 for r in 0..total_rows {
                     if r % 19 == 0 {
                         // Empty / NULL row
-                        row_offsets.push(expected.len() as u32);
+                        row_offsets.push(narrow(expected.len()));
                         row_toks.push(0..0);
                     }
                     expected.extend_from_slice(&cp);
                     expected.extend_from_slice(&fx.expected[byte_starts[r]..byte_starts[r + 1]]);
-                    row_offsets.push(expected.len() as u32);
+                    row_offsets.push(narrow(expected.len()));
                     row_toks.push(tok_starts[r]..tok_starts[r + 1]);
                 }
                 // Trailing exact-cp row + trailing empty rows (tests <16B slack tail).
                 expected.extend_from_slice(&cp);
-                row_offsets.push(expected.len() as u32);
+                row_offsets.push(narrow(expected.len()));
                 row_toks.push(0..0);
                 for _ in 0..3 {
-                    row_offsets.push(expected.len() as u32);
+                    row_offsets.push(narrow(expected.len()));
                     row_toks.push(0..0);
                 }
 

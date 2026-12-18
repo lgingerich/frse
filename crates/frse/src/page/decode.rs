@@ -1974,6 +1974,53 @@ fn decode_direct_radix_range(
     })
 }
 
+/// Hoist the 3-way `(RadixRegs, ParsedRadixMeta)` match above a row loop, invoking `$body` with
+/// a monomorphized `decode_row: impl FnMut(RadixRow, &mut [u8])` closure.
+macro_rules! dispatch_radix_regs {
+    ($simd:expr, $regs:expr, $ctx:expr, |$decode_row:ident| $body:expr) => {
+        match ($regs, $ctx.meta) {
+            (&RadixRegs::Nibble16(nibble), _) => {
+                let $decode_row = |row: RadixRow, target: &mut [u8]| {
+                    decode_radix_row_with(
+                        $ctx,
+                        row,
+                        target,
+                        |packed, _packed_len, res_len, dst| {
+                            decode_nibble16_simd($simd, packed, res_len, nibble, dst);
+                        },
+                    );
+                };
+                $body
+            }
+            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+                let $decode_row = |row: RadixRow, target: &mut [u8]| {
+                    decode_radix_row_with($ctx, row, target, |packed, packed_len, res_len, dst| {
+                        decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
+                    });
+                };
+                $body
+            }
+            (
+                &RadixRegs::SkeletonNibble16 { nibble, skel },
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode_row = |row: RadixRow, target: &mut [u8]| {
+                    decode_radix_row_with(
+                        $ctx,
+                        row,
+                        target,
+                        |packed, _packed_len, _res_len, dst| {
+                            skeleton.decode_row_simd($simd, packed, nibble, skel, dst);
+                        },
+                    );
+                };
+                $body
+            }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        }
+    };
+}
+
 #[inline(always)]
 fn decode_direct_radix_const_len<S: Simd>(
     simd: S,
@@ -1983,31 +2030,9 @@ fn decode_direct_radix_const_len<S: Simd>(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
-    match (regs, ctx.meta) {
-        (&RadixRegs::Nibble16(nibble), _) => {
-            decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
-                decode_radix_row_with(ctx, row, target, |packed, _packed_len, res_len, dst| {
-                    decode_nibble16_simd(simd, packed, res_len, nibble, dst);
-                });
-            })
-        }
-        (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-            decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
-                decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
-                    decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
-                });
-            })
-        }
-        (
-            &RadixRegs::SkeletonNibble16 { nibble, skel },
-            ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-        ) => decode_direct_radix_const_len_with(ctx, const_len, range, out, |row, target| {
-            decode_radix_row_with(ctx, row, target, |packed, _packed_len, _res_len, dst| {
-                skeleton.decode_row_simd(simd, packed, nibble, skel, dst);
-            });
-        }),
-        _ => unreachable!("RadixRegs::load always matches ctx.meta"),
-    }
+    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+        decode_direct_radix_const_len_with(ctx, const_len, range, out, decode_row)
+    })
 }
 
 #[inline(always)]
@@ -2070,38 +2095,50 @@ fn decode_delta16_radix_range(
 ) -> u32 {
     dispatch!(Level::new(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
-        let mut chain = Delta16Chain::new(ctx.cp, out);
-        let mut row = range.start;
-        let mut rbuf = RadixGroupBuf::new();
-        while row < range.end {
-            let g = row >> 6;
-            let lane = row & 63;
-            let glen = rbuf.unpack(ctx, g, row_lens, Some(plens));
-            let base = g * PACKED_GROUP_SIZE;
-            let take = (glen - lane).min(range.end - row);
-            for idx in lane..lane + take {
-                chain.push_lane(
-                    &rbuf.lens,
-                    idx,
-                    |k, dst| ctx.decode_row_prefix(base + k, rbuf.spans[k], dst),
-                    |res_len, dst| {
-                        regs.decode_row(
-                            simd,
-                            ctx,
-                            RadixRow {
-                                id: narrow(base + idx),
-                                span: rbuf.spans[idx],
-                                res_len: narrow(res_len),
-                            },
-                            dst,
-                        );
-                    },
-                );
-            }
-            row += take;
-        }
-        chain.written_u32()
+        dispatch_radix_regs!(simd, &regs, ctx, |decode_row| {
+            decode_delta16_radix_range_with(ctx, row_lens, plens, range, out, decode_row)
+        })
     })
+}
+
+#[inline(always)]
+fn decode_delta16_radix_range_with(
+    ctx: RadixGroupCtx<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
+) -> u32 {
+    let mut chain = Delta16Chain::new(ctx.cp, out);
+    let mut row = range.start;
+    let mut rbuf = RadixGroupBuf::new();
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = rbuf.unpack(ctx, g, row_lens, Some(plens));
+        let base = g * PACKED_GROUP_SIZE;
+        let take = (glen - lane).min(range.end - row);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &rbuf.lens,
+                idx,
+                |k, dst| ctx.decode_row_prefix(base + k, rbuf.spans[k], dst),
+                |res_len, dst| {
+                    decode_row(
+                        RadixRow {
+                            id: narrow(base + idx),
+                            span: rbuf.spans[idx],
+                            res_len: narrow(res_len),
+                        },
+                        dst,
+                    );
+                },
+            );
+        }
+        row += take;
+    }
+    chain.written_u32()
 }
 
 // ================================================================================================
@@ -2692,44 +2729,9 @@ fn decode_direct_radix_general_tile<S: Simd>(
     (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
     out: RangeOut<'_>,
 ) -> u32 {
-    match (regs, ctx.meta) {
-        (&RadixRegs::Nibble16(nibble), _) => decode_direct_radix_general_tile_with(
-            ctx,
-            (row_lens, rbuf, range),
-            out,
-            |row, target| {
-                decode_radix_row_with(ctx, row, target, |packed, _packed_len, res_len, dst| {
-                    decode_nibble16_simd(simd, packed, res_len, nibble, dst);
-                });
-            },
-        ),
-        (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-            decode_direct_radix_general_tile_with(
-                ctx,
-                (row_lens, rbuf, range),
-                out,
-                |row, target| {
-                    decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
-                        decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
-                    });
-                },
-            )
-        }
-        (
-            &RadixRegs::SkeletonNibble16 { nibble, skel },
-            ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-        ) => decode_direct_radix_general_tile_with(
-            ctx,
-            (row_lens, rbuf, range),
-            out,
-            |row, target| {
-                decode_radix_row_with(ctx, row, target, |packed, _packed_len, _res_len, dst| {
-                    skeleton.decode_row_simd(simd, packed, nibble, skel, dst);
-                });
-            },
-        ),
-        _ => unreachable!("RadixRegs::load always matches ctx.meta"),
-    }
+    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+        decode_direct_radix_general_tile_with(ctx, (row_lens, rbuf, range), out, decode_row)
+    })
 }
 
 #[inline(always)]
