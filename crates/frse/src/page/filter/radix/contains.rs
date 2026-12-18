@@ -76,7 +76,7 @@ fn scan_tiled_group_contains(
     bits
 }
 
-#[inline]
+#[inline(always)]
 fn decode_radix64_group_into_buf<S: fearless_simd::Simd>(
     payload: &[u8],
     r64_regs: Radix64SimdRegisters<S>,
@@ -174,6 +174,7 @@ impl FramedScan<'_> {
     /// Whole-buffer 64B-unrolled SIMD prefilter over a clean, fixed-stride `Nibble16` payload
     /// (`needle.len() >= 3`, `selection_mask.is_none()`), avoiding per-row SIMD setup, `ROW_LENS`
     /// unpacking, and `compute_group_spans`.
+    #[inline(always)]
     fn scan_nibble16_flat_const_len<S: Simd>(
         self,
         simd: S,
@@ -459,43 +460,48 @@ impl FramedScan<'_> {
         (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
         out: &mut [u64],
     ) {
-        let base_digit = (p / 3) * 4;
-        let c = [
-            unpack.indices(&payload[p..p + 16]),
-            unpack.indices(&payload[p + 12..p + 28]),
-            unpack.indices(&payload[p + 24..p + 40]),
-            unpack.indices(&payload[p + 36..p + 52]),
-            unpack.indices(&payload[p + 48..p + 64]),
-        ];
-        let mut last_row: Option<usize> = None;
-        for chunk_i in 0..4usize {
-            let m = c[chunk_i].simd_eq(vd0)
-                & c[chunk_i]
-                    .concat_swizzle_dyn_precise(c[chunk_i + 1], shift1)
-                    .simd_eq(vd1);
-            let mut bits = m.to_bitmask() & 0xFFFF;
-            while bits != 0 {
-                let lane_bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let digit_idx = base_digit + chunk_i * 16 + lane_bit;
-                let local_row = digit_idx / res_len;
-                if last_row == Some(local_row) {
-                    continue;
+        vd0.simd.vectorize(
+            #[inline(always)]
+            || {
+                let base_digit = (p / 3) * 4;
+                let c = [
+                    unpack.indices(&payload[p..p + 16]),
+                    unpack.indices(&payload[p + 12..p + 28]),
+                    unpack.indices(&payload[p + 24..p + 40]),
+                    unpack.indices(&payload[p + 36..p + 52]),
+                    unpack.indices(&payload[p + 48..p + 64]),
+                ];
+                let mut last_row: Option<usize> = None;
+                for chunk_i in 0..4usize {
+                    let m = c[chunk_i].simd_eq(vd0)
+                        & c[chunk_i]
+                            .concat_swizzle_dyn_precise(c[chunk_i + 1], shift1)
+                            .simd_eq(vd1);
+                    let mut bits = m.to_bitmask() & 0xFFFF;
+                    while bits != 0 {
+                        let lane_bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let digit_idx = base_digit + chunk_i * 16 + lane_bit;
+                        let local_row = digit_idx / res_len;
+                        if last_row == Some(local_row) {
+                            continue;
+                        }
+                        last_row = Some(local_row);
+                        let row_idx = base_row + local_row;
+                        let g = row_idx / PACKED_GROUP_SIZE;
+                        let lane = row_idx % PACKED_GROUP_SIZE;
+                        if ((self.active_word(g) >> lane) & 1) == 0 {
+                            continue;
+                        }
+                        let s = local_row * step;
+                        decode_radix64_scalar(&payload[s..s + step], res_len, alphabet, row_buf);
+                        if scanner.contains(row_buf) {
+                            out[g - g_start] |= 1u64 << lane;
+                        }
+                    }
                 }
-                last_row = Some(local_row);
-                let row_idx = base_row + local_row;
-                let g = row_idx / PACKED_GROUP_SIZE;
-                let lane = row_idx % PACKED_GROUP_SIZE;
-                if ((self.active_word(g) >> lane) & 1) == 0 {
-                    continue;
-                }
-                let s = local_row * step;
-                decode_radix64_scalar(&payload[s..s + step], res_len, alphabet, row_buf);
-                if scanner.contains(row_buf) {
-                    out[g - g_start] |= 1u64 << lane;
-                }
-            }
-        }
+            },
+        );
     }
 
     fn filter_contains_direct_radix64<const IGNORE_ASCII_CASE: bool>(

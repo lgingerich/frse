@@ -905,7 +905,7 @@ fn match_masked_pair16<S: Simd, const IGNORE_ASCII_CASE: bool>(
     mask8x16_any(both).then(|| both.to_bitmask() & 0xFFFF)
 }
 
-#[inline]
+#[inline(always)]
 fn find_masked_simd<S: Simd, const IGNORE_ASCII_CASE: bool>(
     simd: S,
     haystack: &[u8],
@@ -1128,7 +1128,7 @@ impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII
     }
 }
 
-#[inline]
+#[inline(always)]
 fn match_tokens_with_lead_lit<S: Simd, const IGNORE_ASCII_CASE: bool>(
     haystack: &[u8],
     tokens: &[LikeToken],
@@ -1490,7 +1490,7 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// Bind all middle-segment substring scanners to a hoisted SIMD token `simd`.
     /// When `is_ascii` is `true`, `_`-containing patterns use fixed-byte-length masked SIMD
     /// segments instead of UTF-8 token matching.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub(super) fn scanner<S: Simd>(
         &self,

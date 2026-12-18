@@ -298,7 +298,12 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &mut [u8],
     ) {
-        let _ = self.decode_stream(SimdEmitter(simd), payload, tokens, target);
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let _ = self.decode_stream(SimdEmitter(simd), payload, tokens, target);
+            },
+        );
     }
 
     /// Decode a contiguous span of tokens that may include self-delimiting token-0 `LongPrefix`
@@ -312,51 +317,56 @@ impl SymbolTable {
         mut tokens: Range<usize>,
         mut target: &mut [u8],
     ) {
-        if tokens.is_empty() || self.body_count == 0 {
-            return;
-        }
-        match self.width {
-            SymbolWidth::U8 => {
-                let (table, lens) = self.tables_u8();
-                decode_lp_tail_stream_u8(
-                    simd,
-                    LpTablesU8 {
-                        sym: self,
-                        table,
-                        lens,
-                    },
-                    payload,
-                    tokens,
-                    target,
-                );
-            }
-            SymbolWidth::U12 => {
-                dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                    let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-                    let tables = LpTablesU12 {
-                        sym: self,
-                        meta,
-                        dict_bytes,
-                    };
-                    // Peel 0 or 1 odd start token so the 128B fast-quad loop always runs with
-                    // `bit_shift == 0` compile-time constant.
-                    peel_odd_u12_start::<S, N, BYTES_LEN, OFF_MASK, true>(
-                        simd,
-                        tables,
-                        payload,
-                        &mut tokens,
-                        &mut target,
-                    );
-                    decode_lp_tail_stream_u12::<S, N, BYTES_LEN, OFF_MASK>(
-                        simd,
-                        tables,
-                        payload,
-                        tokens,
-                        target,
-                    );
-                });
-            }
-        }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                if tokens.is_empty() || self.body_count == 0 {
+                    return;
+                }
+                match self.width {
+                    SymbolWidth::U8 => {
+                        let (table, lens) = self.tables_u8();
+                        decode_lp_tail_stream_u8(
+                            simd,
+                            LpTablesU8 {
+                                sym: self,
+                                table,
+                                lens,
+                            },
+                            payload,
+                            tokens,
+                            target,
+                        );
+                    }
+                    SymbolWidth::U12 => {
+                        dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                            let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
+                            let tables = LpTablesU12 {
+                                sym: self,
+                                meta,
+                                dict_bytes,
+                            };
+                            // Peel 0 or 1 odd start token so the 128B fast-quad loop always runs with
+                            // `bit_shift == 0` compile-time constant.
+                            peel_odd_u12_start::<S, N, BYTES_LEN, OFF_MASK, true>(
+                                simd,
+                                tables,
+                                payload,
+                                &mut tokens,
+                                &mut target,
+                            );
+                            decode_lp_tail_stream_u12::<S, N, BYTES_LEN, OFF_MASK>(
+                                simd,
+                                tables,
+                                payload,
+                                tokens,
+                                target,
+                            );
+                        });
+                    }
+                }
+            },
+        );
     }
 
     /// Decode one row's token range `tokens` from `payload` into `target` using SIMD, handling an
@@ -457,47 +467,52 @@ impl SymbolTable {
         mut next_group: impl FnMut(&mut [usize; 65]) -> usize,
         mut decode_body: impl FnMut(Range<usize>, &mut [u8]),
     ) {
-        let emitter = SimdEmitter(simd);
-        let cp_vec = make_cp_vec(simd, cp);
-        let mut tok_offs = [0usize; 65];
-        let mut out_idx = 0usize;
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let emitter = SimdEmitter(simd);
+                let cp_vec = make_cp_vec(simd, cp);
+                let mut tok_offs = [0usize; 65];
+                let mut out_idx = 0usize;
 
-        while let count = next_group(&mut tok_offs)
-            && count > 0
-        {
-            for idx in 0..count {
-                let row_start = row_offsets[out_idx] as usize;
-                let row_end = row_offsets[out_idx + 1] as usize;
-                out_idx += 1;
-                if row_end <= row_start {
-                    continue;
+                while let count = next_group(&mut tok_offs)
+                    && count > 0
+                {
+                    for idx in 0..count {
+                        let row_start = row_offsets[out_idx] as usize;
+                        let row_end = row_offsets[out_idx + 1] as usize;
+                        out_idx += 1;
+                        if row_end <= row_start {
+                            continue;
+                        }
+                        write_const_prefix(cp, cp_vec, output, row_start);
+                        let body_start = row_start + cp.len();
+                        if row_end <= body_start || self.body_count == 0 {
+                            continue;
+                        }
+                        let toks = tok_offs[idx]..tok_offs[idx + 1];
+                        if toks.is_empty() {
+                            continue;
+                        }
+                        let (lp_written, rest_tokens) = if HAS_LP {
+                            self.decode_prefix_long_token0(
+                                emitter,
+                                payload,
+                                toks,
+                                &mut output[body_start..row_end],
+                            )
+                        } else {
+                            (0, toks)
+                        };
+                        if rest_tokens.is_empty() {
+                            continue;
+                        }
+                        let rest_start = body_start + lp_written;
+                        decode_body(rest_tokens, &mut output[rest_start..]);
+                    }
                 }
-                write_const_prefix(cp, cp_vec, output, row_start);
-                let body_start = row_start + cp.len();
-                if row_end <= body_start || self.body_count == 0 {
-                    continue;
-                }
-                let toks = tok_offs[idx]..tok_offs[idx + 1];
-                if toks.is_empty() {
-                    continue;
-                }
-                let (lp_written, rest_tokens) = if HAS_LP {
-                    self.decode_prefix_long_token0(
-                        emitter,
-                        payload,
-                        toks,
-                        &mut output[body_start..row_end],
-                    )
-                } else {
-                    (0, toks)
-                };
-                if rest_tokens.is_empty() {
-                    continue;
-                }
-                let rest_start = body_start + lp_written;
-                decode_body(rest_tokens, &mut output[rest_start..]);
-            }
-        }
+            },
+        );
     }
 
     /// Read a single token code (`U8` or `U12`) at `token_index` from `payload`.
@@ -736,47 +751,80 @@ impl SymbolTable {
         payload: &[u8],
         [(tokens0, out0), (tokens1, out1)]: [(Range<usize>, &mut [u8]); 2],
     ) {
-        let (table, lens) = self.tables_u8();
-        let tables = LpTablesU8 {
-            sym: self,
-            table,
-            lens,
-        };
-        let max_quads = ((tokens0.end - tokens0.start) / 4).min((tokens1.end - tokens1.start) / 4);
-        let starts = [tokens0.start, tokens1.start];
-        let outs = [&mut *out0, &mut *out1];
-        let (decoded_tokens, [off0, off1]) = if HAS_LP {
-            decode_two_half_u8_lp_quads(simd, tables, payload, (starts, max_quads), outs)
-        } else if self.len_max <= 8 {
-            decode_two_half_u8_body_quads(
-                U8Store64,
-                (table, lens),
-                payload,
-                (starts, max_quads),
-                outs,
-            )
-        } else {
-            decode_two_half_u8_body_quads(
-                U8Store128(simd),
-                (table, lens),
-                payload,
-                (starts, max_quads),
-                outs,
-            )
-        };
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let (table, lens) = self.tables_u8();
+                let tables = LpTablesU8 {
+                    sym: self,
+                    table,
+                    lens,
+                };
+                let max_quads =
+                    ((tokens0.end - tokens0.start) / 4).min((tokens1.end - tokens1.start) / 4);
+                let starts = [tokens0.start, tokens1.start];
+                let outs = [&mut *out0, &mut *out1];
+                let (decoded_tokens, [off0, off1]) = if HAS_LP {
+                    decode_two_half_u8_lp_quads(simd, tables, payload, (starts, max_quads), outs)
+                } else if self.len_max <= 8 {
+                    decode_two_half_u8_body_quads(
+                        U8Store64,
+                        (table, lens),
+                        payload,
+                        (starts, max_quads),
+                        outs,
+                    )
+                } else {
+                    decode_two_half_u8_body_quads(
+                        U8Store128(simd),
+                        (table, lens),
+                        payload,
+                        (starts, max_quads),
+                        outs,
+                    )
+                };
 
-        for (tokens, out, off) in [(tokens0, out0, off0), (tokens1, out1, off1)] {
-            let tail = tokens.start + decoded_tokens..tokens.end;
-            if HAS_LP {
-                decode_lp_tail_stream_u8(simd, tables, payload, tail, &mut out[off..]);
-            } else {
-                let _ = self.decode_u8_stream(SimdEmitter(simd), &payload[tail], &mut out[off..]);
-            }
-        }
+                for (tokens, out, off) in [(tokens0, out0, off0), (tokens1, out1, off1)] {
+                    let tail = tokens.start + decoded_tokens..tokens.end;
+                    if HAS_LP {
+                        decode_lp_tail_stream_u8(simd, tables, payload, tail, &mut out[off..]);
+                    } else {
+                        let _ = self.decode_u8_stream(
+                            SimdEmitter(simd),
+                            &payload[tail],
+                            &mut out[off..],
+                        );
+                    }
+                }
+            },
+        );
     }
 
     #[inline(never)]
     fn decode_two_half_u12_tier<
+        S: Simd,
+        const N: usize,
+        const BYTES_LEN: usize,
+        const OFF_MASK: usize,
+        const HAS_LP: bool,
+    >(
+        &self,
+        simd: S,
+        payload: &[u8],
+        halves: [(Range<usize>, &mut [u8]); 2],
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                self.decode_two_half_u12_tier_body::<S, N, BYTES_LEN, OFF_MASK, HAS_LP>(
+                    simd, payload, halves,
+                );
+            },
+        );
+    }
+
+    #[inline(always)]
+    fn decode_two_half_u12_tier_body<
         S: Simd,
         const N: usize,
         const BYTES_LEN: usize,
@@ -1334,13 +1382,18 @@ fn emit_lp_fallback_quad_u8<S: Simd>(
     chunk: [u8; 4],
     out: &mut [u8],
 ) -> usize {
-    let (table, lens) = sym.tables_u8();
-    let tables = LpTablesU8 { sym, table, lens };
-    let mut written = 0usize;
-    for code in unpack_u8_quad(chunk) {
-        emit_lp_or_body_u8(simd, tables, code, out, &mut written);
-    }
-    written
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let (table, lens) = sym.tables_u8();
+            let tables = LpTablesU8 { sym, table, lens };
+            let mut written = 0usize;
+            for code in unpack_u8_quad(chunk) {
+                emit_lp_or_body_u8(simd, tables, code, out, &mut written);
+            }
+            written
+        },
+    )
 }
 
 /// Peel 0 or 1 leading odd-indexed `U12` token from one stream so the 2-half or single-stream
@@ -1537,17 +1590,28 @@ fn emit_lp_fallback_quad_u12<
     chunk: [u8; 8],
     out: &mut [u8],
 ) -> usize {
-    let (meta, dict_bytes) = sym.tables_u12::<N, BYTES_LEN>();
-    let tables = LpTablesU12 {
-        sym,
-        meta,
-        dict_bytes,
-    };
-    let mut written = 0usize;
-    for code in unpack_u12_quad::<N>(chunk, 0) {
-        emit_lp_or_body_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, code, out, &mut written);
-    }
-    written
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let (meta, dict_bytes) = sym.tables_u12::<N, BYTES_LEN>();
+            let tables = LpTablesU12 {
+                sym,
+                meta,
+                dict_bytes,
+            };
+            let mut written = 0usize;
+            for code in unpack_u12_quad::<N>(chunk, 0) {
+                emit_lp_or_body_u12::<S, N, BYTES_LEN, OFF_MASK>(
+                    simd,
+                    tables,
+                    code,
+                    out,
+                    &mut written,
+                );
+            }
+            written
+        },
+    )
 }
 
 /// Borrowed `SymbolTable` + `U8` decode arrays for `LongPrefix`-aware SIMD loops.

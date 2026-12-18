@@ -619,7 +619,7 @@ impl<'a> NfaFilter<'a> {
 
     /// SIMD-accelerated `U8` NFA scan returning the **exact** token offset (relative to
     /// `compressed`) where a match completes, or `None` if no match occurs.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub(crate) fn scan_u8_find_simd<S: Simd>(
         &self,

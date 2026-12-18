@@ -571,7 +571,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
     }
 
     /// Preload a hoisted SIMD scanner reusing this prepared needle plan outside a hot row loop.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub(crate) fn scanner<S: Simd>(
         self,
@@ -780,7 +780,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
         if self.needle.len() > haystack.len() {
@@ -793,7 +793,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub(crate) fn contains(&self, haystack: &[u8]) -> bool {
         self.find(haystack).is_some()
@@ -872,36 +872,46 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         c1: &[u8; 64],
         verify_budget: &mut usize,
     ) -> VerifyStep {
-        for offset in [0usize, 16, 32, 48] {
-            let mask = self
-                .eq_pair_16(&c0[offset..offset + 16], &c1[offset..offset + 16])
-                .to_bitmask()
-                & 0xFFFF;
-            if mask != 0 {
-                match self.verify_mask(haystack, base + offset, mask, verify_budget) {
-                    VerifyStep::Continue => {}
-                    step => return step,
+        self.simd.vectorize(
+            #[inline(always)]
+            || {
+                for offset in [0usize, 16, 32, 48] {
+                    let mask = self
+                        .eq_pair_16(&c0[offset..offset + 16], &c1[offset..offset + 16])
+                        .to_bitmask()
+                        & 0xFFFF;
+                    if mask != 0 {
+                        match self.verify_mask(haystack, base + offset, mask, verify_budget) {
+                            VerifyStep::Continue => {}
+                            step => return step,
+                        }
+                    }
                 }
-            }
-        }
-        VerifyStep::Continue
+                VerifyStep::Continue
+            },
+        )
     }
 
     #[cold]
     #[inline(never)]
     fn find_single_in_block64(&self, base: usize, chunk: &[u8; 64]) -> usize {
-        for offset in [0usize, 16, 32, 48] {
-            let mask = self.eq_first_16(&chunk[offset..offset + 16]).to_bitmask() & 0xFFFF;
-            if mask != 0 {
-                return base + offset + mask.trailing_zeros() as usize;
-            }
-        }
-        unreachable!("find_single_in_block64 called only when at least one lane matched")
+        self.simd.vectorize(
+            #[inline(always)]
+            || {
+                for offset in [0usize, 16, 32, 48] {
+                    let mask = self.eq_first_16(&chunk[offset..offset + 16]).to_bitmask() & 0xFFFF;
+                    if mask != 0 {
+                        return base + offset + mask.trailing_zeros() as usize;
+                    }
+                }
+                unreachable!("find_single_in_block64 called only when at least one lane matched")
+            },
+        )
     }
 
     /// Scan `haystack` in 64-byte SIMD chunks for a single-byte needle (`self.needle.len() == 1`),
     /// invoking `on_hit_block(chunk_offset, mask64)` for each block with at least one match.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn scan_single_blocks64(
         &self,
         haystack: &[u8],
@@ -948,6 +958,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         }
     }
 
+    #[inline(always)]
     fn find_single(&self, haystack: &[u8]) -> Option<usize> {
         let (chunks64, rem64) = haystack.as_chunks::<64>();
         for (ci, chunk) in chunks64.iter().enumerate() {
@@ -977,6 +988,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         None
     }
 
+    #[inline(always)]
     fn find_multi(&self, haystack: &[u8]) -> Option<usize> {
         let needle_len = self.needle.len();
         let num_positions = haystack.len() - needle_len + 1;

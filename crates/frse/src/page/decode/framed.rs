@@ -571,38 +571,43 @@ pub(super) fn decode_delta16_symbol_lanes<S: Simd>(
     range: Range<usize>,
     chain: &mut Delta16Chain<'_>,
 ) {
-    let mut row = range.start;
-    let mut gbuf = GroupLens::new();
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = gbuf.unpack(g, src.row_lens, Some(src.plens));
-        let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-        let take = (glen - lane).min(range.end - row);
-        for idx in lane..lane + take {
-            chain.push_lane(
-                &gbuf,
-                idx,
-                |k, dst| {
-                    let _ = src.table.decode_prefix_exact(
-                        src.sym_view.stream,
-                        tok_offs[k]..tok_offs[k + 1],
-                        dst,
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let mut row = range.start;
+            let mut gbuf = GroupLens::new();
+            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+            while row < range.end {
+                let g = row >> 6;
+                let lane = row & 63;
+                let glen = gbuf.unpack(g, src.row_lens, Some(src.plens));
+                let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                let take = (glen - lane).min(range.end - row);
+                for idx in lane..lane + take {
+                    chain.push_lane(
+                        &gbuf,
+                        idx,
+                        |k, dst| {
+                            let _ = src.table.decode_prefix_exact(
+                                src.sym_view.stream,
+                                tok_offs[k]..tok_offs[k + 1],
+                                dst,
+                            );
+                        },
+                        |_res_len, dst| {
+                            src.table.decode_row_tokens_simd(
+                                simd,
+                                src.sym_view.stream,
+                                tok_offs[idx]..tok_offs[idx + 1],
+                                dst,
+                            );
+                        },
                     );
-                },
-                |_res_len, dst| {
-                    src.table.decode_row_tokens_simd(
-                        simd,
-                        src.sym_view.stream,
-                        tok_offs[idx]..tok_offs[idx + 1],
-                        dst,
-                    );
-                },
-            );
-        }
-        row += take;
-    }
+                }
+                row += take;
+            }
+        },
+    );
 }
 
 // ================================================================================================
@@ -685,9 +690,14 @@ pub(super) fn decode_direct_radix_const_len<S: Simd>(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
-    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
-        decode_direct_radix_const_len_with(ctx, const_len, range, out, decode_row)
-    })
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+                decode_direct_radix_const_len_with(ctx, const_len, range, out, decode_row)
+            })
+        },
+    )
 }
 
 #[inline(always)]
@@ -769,9 +779,14 @@ pub(super) fn decode_delta16_radix_tile<S: Simd>(
     ),
     out: RangeOut<'_>,
 ) -> u32 {
-    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
-        decode_delta16_radix_tile_with(ctx, (row_lens, plens, rbuf, range), out, decode_row)
-    })
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+                decode_delta16_radix_tile_with(ctx, (row_lens, plens, rbuf, range), out, decode_row)
+            })
+        },
+    )
 }
 
 #[inline(always)]
@@ -1054,9 +1069,14 @@ pub(super) fn decode_direct_radix_general_tile<S: Simd>(
     (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
     out: RangeOut<'_>,
 ) -> u32 {
-    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
-        decode_direct_radix_general_tile_with(ctx, (row_lens, rbuf, range), out, decode_row)
-    })
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+                decode_direct_radix_general_tile_with(ctx, (row_lens, rbuf, range), out, decode_row)
+            })
+        },
+    )
 }
 
 #[inline(always)]

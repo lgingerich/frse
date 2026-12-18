@@ -141,31 +141,41 @@ impl<S: Simd> NibbleNeedleSimd<S> {
     #[cold]
     #[inline(never)]
     fn first_pair1_in_64(&self, simd: S, base: usize, chunk: &[u8; 64]) -> usize {
-        for off in [0usize, 16, 32, 48] {
-            let m = self.pair1_mask(simd, &chunk[off..off + 16]).to_bitmask() & 0xFFFF;
-            if m != 0 {
-                return base + off + m.trailing_zeros() as usize;
-            }
-        }
-        unreachable!("first_pair1_in_64 called only when a lane matched")
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                for off in [0usize, 16, 32, 48] {
+                    let m = self.pair1_mask(simd, &chunk[off..off + 16]).to_bitmask() & 0xFFFF;
+                    if m != 0 {
+                        return base + off + m.trailing_zeros() as usize;
+                    }
+                }
+                unreachable!("first_pair1_in_64 called only when a lane matched")
+            },
+        )
     }
 
     #[cold]
     #[inline(never)]
     fn first_pair2_in_64(&self, simd: S, base: usize, c0: &[u8; 64], c1: &[u8; 64]) -> usize {
-        for off in [0usize, 16, 32, 48] {
-            let m = self
-                .pair2_mask(simd, &c0[off..off + 16], &c1[off..off + 16])
-                .to_bitmask()
-                & 0xFFFF;
-            if m != 0 {
-                return base + off + m.trailing_zeros() as usize;
-            }
-        }
-        unreachable!("first_pair2_in_64 called only when a lane matched")
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                for off in [0usize, 16, 32, 48] {
+                    let m = self
+                        .pair2_mask(simd, &c0[off..off + 16], &c1[off..off + 16])
+                        .to_bitmask()
+                        & 0xFFFF;
+                    if m != 0 {
+                        return base + off + m.trailing_zeros() as usize;
+                    }
+                }
+                unreachable!("first_pair2_in_64 called only when a lane matched")
+            },
+        )
     }
 
-    #[inline]
+    #[inline(always)]
     fn find_pair2_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
         let limit = payload.len().saturating_sub(1);
         if limit == 0 {
@@ -589,15 +599,21 @@ fn first_nonzero_in_64<S: Simd>(
     c1: &[u8; 64],
     mut lane_hits: impl FnMut(&[u8], &[u8]) -> u8x16<S>,
 ) -> usize {
-    let zero = u8x16::splat(simd, 0);
-    for off in [0usize, 16, 32, 48] {
-        let m = (!lane_hits(&c0[off..off + 16], &c1[off..off + 16]).simd_eq(zero)).to_bitmask()
-            & 0xFFFF;
-        if m != 0 {
-            return base + off + m.trailing_zeros() as usize;
-        }
-    }
-    unreachable!("first_nonzero_in_64 called only when a lane was nonzero")
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let zero = u8x16::splat(simd, 0);
+            for off in [0usize, 16, 32, 48] {
+                let m = (!lane_hits(&c0[off..off + 16], &c1[off..off + 16]).simd_eq(zero))
+                    .to_bitmask()
+                    & 0xFFFF;
+                if m != 0 {
+                    return base + off + m.trailing_zeros() as usize;
+                }
+            }
+            unreachable!("first_nonzero_in_64 called only when a lane was nonzero")
+        },
+    )
 }
 
 /// Precomputed 4-phase nibble-LUT packed-byte SIMD prefilter for `Radix64` substring search
@@ -712,45 +728,50 @@ impl<S: Simd> Radix64NeedleSimd<S> {
     #[inline(never)]
     #[must_use]
     pub(crate) fn find_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
-        let limit = payload.len().saturating_sub(1);
-        if limit == 0 {
-            return None;
-        }
-        let zero = u8x16::splat(simd, 0);
-        let (chunks0, rem0) = payload[..limit].as_chunks::<64>();
-        let (chunks1, rem1) = payload[1..1 + limit].as_chunks::<64>();
-        for (ci, (c0, c1)) in chunks0.iter().zip(chunks1.iter()).enumerate() {
-            let h0 = self.lane_hits(simd, &c0[0..16], &c1[0..16]);
-            let h1 = self.lane_hits(simd, &c0[16..32], &c1[16..32]);
-            let h2 = self.lane_hits(simd, &c0[32..48], &c1[32..48]);
-            let h3 = self.lane_hits(simd, &c0[48..64], &c1[48..64]);
-            if mask8x16_any(!(h0 | h1 | h2 | h3).simd_eq(zero)) {
-                return Some(first_nonzero_in_64(simd, ci * 64, c0, c1, |a, b| {
-                    self.lane_hits(simd, a, b)
-                }));
-            }
-        }
-        let mut pos = chunks0.len() * 64;
-        let (rem0_16, _) = rem0.as_chunks::<16>();
-        let (rem1_16, _) = rem1.as_chunks::<16>();
-        for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
-            let m = !self.lane_hits(simd, c0, c1).simd_eq(zero);
-            if mask8x16_any(m) {
-                let bits = m.to_bitmask() & 0xFFFF;
-                return Some(pos + bits.trailing_zeros() as usize);
-            }
-            pos += 16;
-        }
-        while pos < limit {
-            let (x0, x1) = (payload[pos], payload[pos + 1]);
-            let m0 = self.s_lo0[usize::from(x0 & 0x0F)] & self.s_hi0[usize::from(x0 >> 4)];
-            let m1 = self.s_lo1[usize::from(x1 & 0x0F)] & self.s_hi1[usize::from(x1 >> 4)];
-            if (m0 & m1) != 0 {
-                return Some(pos);
-            }
-            pos += 1;
-        }
-        None
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let limit = payload.len().saturating_sub(1);
+                if limit == 0 {
+                    return None;
+                }
+                let zero = u8x16::splat(simd, 0);
+                let (chunks0, rem0) = payload[..limit].as_chunks::<64>();
+                let (chunks1, rem1) = payload[1..1 + limit].as_chunks::<64>();
+                for (ci, (c0, c1)) in chunks0.iter().zip(chunks1.iter()).enumerate() {
+                    let h0 = self.lane_hits(simd, &c0[0..16], &c1[0..16]);
+                    let h1 = self.lane_hits(simd, &c0[16..32], &c1[16..32]);
+                    let h2 = self.lane_hits(simd, &c0[32..48], &c1[32..48]);
+                    let h3 = self.lane_hits(simd, &c0[48..64], &c1[48..64]);
+                    if mask8x16_any(!(h0 | h1 | h2 | h3).simd_eq(zero)) {
+                        return Some(first_nonzero_in_64(simd, ci * 64, c0, c1, |a, b| {
+                            self.lane_hits(simd, a, b)
+                        }));
+                    }
+                }
+                let mut pos = chunks0.len() * 64;
+                let (rem0_16, _) = rem0.as_chunks::<16>();
+                let (rem1_16, _) = rem1.as_chunks::<16>();
+                for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
+                    let m = !self.lane_hits(simd, c0, c1).simd_eq(zero);
+                    if mask8x16_any(m) {
+                        let bits = m.to_bitmask() & 0xFFFF;
+                        return Some(pos + bits.trailing_zeros() as usize);
+                    }
+                    pos += 16;
+                }
+                while pos < limit {
+                    let (x0, x1) = (payload[pos], payload[pos + 1]);
+                    let m0 = self.s_lo0[usize::from(x0 & 0x0F)] & self.s_hi0[usize::from(x0 >> 4)];
+                    let m1 = self.s_lo1[usize::from(x1 & 0x0F)] & self.s_hi1[usize::from(x1 >> 4)];
+                    if (m0 & m1) != 0 {
+                        return Some(pos);
+                    }
+                    pos += 1;
+                }
+                None
+            },
+        )
     }
 }
 

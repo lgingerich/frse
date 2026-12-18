@@ -59,6 +59,7 @@ impl FramedScan<'_> {
         })
     }
 
+    #[inline(always)]
     fn scan_contains_direct_raw_const_single<S: fearless_simd::Simd, const CI: bool>(
         self,
         data: &[u8],
@@ -612,28 +613,17 @@ impl FramedScan<'_> {
                             cp_contains_window,
                             min_row_len,
                         };
-                        if is_exact {
-                            self.run_direct_nfa_group_loop(
-                                (&base_cfg, true),
-                                (lens, sym_view),
-                                out,
-                                |_, _, _, _| true,
-                            );
-                        } else if ignore_ascii_case {
-                            let finder = PreparedSubstring::<true>::new(needle);
-                            dispatch!(Level::new(), simd => {
-                                self.run_direct_nfa_group_loop_verified(
-                                    &base_cfg, (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out,
-                                );
-                            });
-                        } else {
-                            let finder = PreparedSubstring::<false>::new(needle);
-                            dispatch!(Level::new(), simd => {
-                                self.run_direct_nfa_group_loop_verified(
-                                    &base_cfg, (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out,
-                                );
-                            });
-                        }
+                        dispatch!(Level::new(), simd => {
+                            if is_exact {
+                                self.run_direct_nfa_group_loop(simd, (&base_cfg, true), (lens, sym_view), out, |_, _, _, _| true);
+                            } else if ignore_ascii_case {
+                                let finder = PreparedSubstring::<true>::new(needle);
+                                self.run_direct_nfa_group_loop_verified((simd, &base_cfg), (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out);
+                            } else {
+                                let finder = PreparedSubstring::<false>::new(needle);
+                                self.run_direct_nfa_group_loop_verified((simd, &base_cfg), (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out);
+                            }
+                        });
                     },
                 );
             },
@@ -705,9 +695,10 @@ impl FramedScan<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     fn run_direct_nfa_group_loop_verified<S: fearless_simd::Simd, const CI: bool>(
         self,
-        cfg: &NfaScanBase<'_>,
+        (simd, cfg): (S, &NfaScanBase<'_>),
         views: (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
         (win_off, nlen): (usize, usize),
         scanner: SimdSubstringScanner<'_, S, CI>,
@@ -721,74 +712,82 @@ impl FramedScan<'_> {
             row_buf.resize(cp.len() + PAD, 0);
             row_buf[..cp.len()].copy_from_slice(cp);
         }
-        self.run_direct_nfa_group_loop((cfg, false), views, out, |stream, rlen, toks, hit_tok| {
-            // Decode only the exact byte-bounded local token neighborhood around `hit_tok` first
-            // (`win_off + 15` bytes before `hit_tok`, `nlen - win_off - 16` bytes after `hit_tok`).
-            // On a miss, fall through to full-row decode so later occurrences cannot be missed.
-            if let Some(hit_tok) = hit_tok {
-                let local = local_verify_token_window(
-                    table,
-                    stream,
-                    toks.clone(),
-                    hit_tok,
-                    (win_off, nlen),
-                );
-                if local.end - local.start < toks.end - toks.start {
-                    let max_decoded = if table.has_long_prefixes() {
-                        rlen - cp.len()
-                    } else {
-                        (local.end - local.start)
-                            .saturating_mul(PAD)
-                            .min(rlen - cp.len())
-                    };
-                    let need = cp.len() + max_decoded + PAD;
-                    if row_buf.len() < need {
-                        row_buf.resize(need, 0);
-                        if !cp.is_empty() {
-                            row_buf[..cp.len()].copy_from_slice(cp);
+        self.run_direct_nfa_group_loop(
+            simd,
+            (cfg, false),
+            views,
+            out,
+            |stream, rlen, toks, hit_tok| {
+                // Decode only the exact byte-bounded local token neighborhood around `hit_tok` first
+                // (`win_off + 15` bytes before `hit_tok`, `nlen - win_off - 16` bytes after `hit_tok`).
+                // On a miss, fall through to full-row decode so later occurrences cannot be missed.
+                if let Some(hit_tok) = hit_tok {
+                    let local = local_verify_token_window(
+                        table,
+                        stream,
+                        toks.clone(),
+                        hit_tok,
+                        (win_off, nlen),
+                    );
+                    if local.end - local.start < toks.end - toks.start {
+                        let max_decoded = if table.has_long_prefixes() {
+                            rlen - cp.len()
+                        } else {
+                            (local.end - local.start)
+                                .saturating_mul(PAD)
+                                .min(rlen - cp.len())
+                        };
+                        let need = cp.len() + max_decoded + PAD;
+                        if row_buf.len() < need {
+                            row_buf.resize(need, 0);
+                            if !cp.is_empty() {
+                                row_buf[..cp.len()].copy_from_slice(cp);
+                            }
+                        }
+                        let written = table.decode_random_access_tokens(
+                            stream,
+                            local.clone(),
+                            &mut row_buf[cp.len()..need],
+                        );
+                        let start_off = if local.start == toks.start {
+                            0
+                        } else {
+                            cp.len()
+                        };
+                        if scanner.contains(&row_buf[start_off..cp.len() + written]) {
+                            return true;
                         }
                     }
-                    let written = table.decode_random_access_tokens(
-                        stream,
-                        local.clone(),
-                        &mut row_buf[cp.len()..need],
-                    );
-                    let start_off = if local.start == toks.start {
-                        0
-                    } else {
-                        cp.len()
-                    };
-                    if scanner.contains(&row_buf[start_off..cp.len() + written]) {
-                        return true;
+                }
+                if row_buf.len() < rlen + PAD {
+                    row_buf.resize(rlen + PAD, 0);
+                    if !cp.is_empty() {
+                        row_buf[..cp.len()].copy_from_slice(cp);
                     }
                 }
-            }
-            if row_buf.len() < rlen + PAD {
-                row_buf.resize(rlen + PAD, 0);
-                if !cp.is_empty() {
-                    row_buf[..cp.len()].copy_from_slice(cp);
+                if rlen > cp.len() {
+                    let _ = table.decode_random_access_tokens(
+                        stream,
+                        toks,
+                        &mut row_buf[cp.len()..rlen + PAD],
+                    );
                 }
-            }
-            if rlen > cp.len() {
-                let _ = table.decode_random_access_tokens(
-                    stream,
-                    toks,
-                    &mut row_buf[cp.len()..rlen + PAD],
-                );
-            }
-            scanner.contains(&row_buf[..rlen])
-        });
+                scanner.contains(&row_buf[..rlen])
+            },
+        );
     }
 
-    fn run_direct_nfa_group_loop(
+    #[inline(always)]
+    fn run_direct_nfa_group_loop<S: fearless_simd::Simd>(
         self,
+        simd: S,
         (cfg, is_exact): (&NfaScanBase<'_>, bool),
         (lens, sym_view): (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
         out: &mut [u64],
         verify_row: impl FnMut(&[u8], usize, Range<usize>, Option<usize>) -> bool,
     ) {
         match cfg.table.width() {
-            SymbolWidth::U8 => dispatch!(Level::new(), simd => {
+            SymbolWidth::U8 => {
                 let u8_simd = cfg.nfa.u8_simd(simd);
                 self.run_direct_nfa_group_loop_with::<true>(
                     (cfg, is_exact),
@@ -801,8 +800,8 @@ impl FramedScan<'_> {
                     },
                     verify_row,
                 );
-            }),
-            SymbolWidth::U12 => dispatch!(Level::new(), simd => {
+            }
+            SymbolWidth::U12 => {
                 let u12_simd = cfg.nfa.u12_simd(simd);
                 dispatch_u12_tier!(cfg.table.table_capacity(), N => {
                     self.run_direct_nfa_group_loop_with::<false>(
@@ -816,11 +815,11 @@ impl FramedScan<'_> {
                         verify_row,
                     );
                 });
-            }),
+            }
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn run_direct_nfa_group_loop_with<const IS_U8: bool>(
         self,
         (cfg, is_exact): (&NfaScanBase<'_>, bool),
