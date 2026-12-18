@@ -76,7 +76,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
       - `train/workspace.rs`: Reusable `BpeWorkspace` / `CandidateTable` / `FlatPhraseSet` / `PairTable` and Good-Turing symbol pruning primitives.
       - `train/lpm_bpe.rs`: Unified `U8`/`U12` progressive geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) aligned with `PhraseIndex` + `Short2Scratch` greedy encoding, with Round-0 byte-bigram and Round-1 `short2`-only fast paths.
     - `codecs/symbol/encode.rs`: Greedy longest-match encoder (`SymbolEncoder`) with Token-0 `LongPrefix` fast-path appending directly into wire buffers.
-    - `codecs/symbol/decode.rs`: Fixed-size 16B-stride `fearless_simd` decoders (4-quarter ILP `U8`/`U12`, single-stream, branchless RA, exact-slice RA) handling optional Token-0 `LongPrefix` expansion.
+    - `codecs/symbol/decode.rs`: Fixed-size `fearless_simd` / 8B GPR decoders (0-spill 2-half interleaved `U8`/`U12`, compact L1d-resident packed `U12` tables, single-stream, branchless RA, exact-slice RA) handling optional Token-0 `LongPrefix` expansion.
     - `codecs/symbol/wire.rs`: `SymbolTable` serialization (`HAS_LONG_PREFIXES_FLAG = 0x80`), deserialization, and bounded stream validation.
     - `codecs/symbol/query.rs`: First-token `Verdict` tables, word-skipping `selection_mask`+`validity` verdict scanners, backward `O(suffix_len)` `ends_with` early exits, ASCII-CI NFA & early-exit helpers, and homomorphic Shift-And `NfaFilter` (for both `Direct + Symbol` and compressed-domain `Delta16 + Symbol` via `step_tokens_prefix`).
 - **Tier 2 — `page/`** (core `FrseEncoder`, `FrseCodec`, `FrseBuf`, & `FrsePage` orchestration — 8 root files + `encode/` + `filter/`):
@@ -85,7 +85,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
   - `page/pattern.rs`: SQL `LIKE` / `ILIKE` pattern parser, block-level pruning, multi-segment prefilter chaining, and non-backtracking candidate verification shared by `prune.rs` and `filter/`.
   - `page/repr.rs`: Zero-copy `FrsePage<'a>`, generic buffer owner `FrseBuf<B>`, `WholeDictView<'a>`, `RawPayloadView<'a>`, internal section/group views, TLS `SymbolTable` cache, and `O(log D)` sorted-unique binary search for embedded `DICT_PAGE` lookups.
   - `page/validate.rs`: Panic-free `O(wire_bytes)` untrusted page validator (`FrsePage::open`), including recursive `DICT_PAGE` depth `<= 1` and `FLAG_SORTED_UNIQUE` verification.
-  - `page/decode.rs`: `PageDecoder` (`all`, `all_into`, `row`, `row_into`, `range`, `append_range`, `indices`, `mask`, `mask_range`, `range_views`, validity slice/gather), including `Delta16` backward-skip `O(|row_r|)` RA and shared 4-quarter `Symbol` / SIMD `Radix` tile decode kernels.
+  - `page/decode.rs`: `PageDecoder` (`all`, `all_into`, `row`, `row_into`, `range`, `append_range`, `indices`, `indices_views`, `mask`, `mask_range`, `range_views`, validity slice/gather), including `Delta16` backward-skip `O(|row_r|)` RA and shared 2-half `Symbol` / SIMD `Radix` tile decode kernels.
   - `page/rows.rs`: `PageRows` `O(1)` / early-exit single-row predicates (`is_valid`, `byte_len`, `byte_lengths`, `byte_lengths_range`, `eq`, `ne`).
   - `page/prune.rs`: `PagePruner` (`might_contain*`), `FrsePage::compute_min_max`, and byte-range / constant-prefix bound-stripping helpers shared with `filter/`.
   - `page/encode/` (6 strictly acyclic pipeline modules: `wire_cost` ← `{inspect, residual}` ← `plan` ← `estimate` ← `mod`):

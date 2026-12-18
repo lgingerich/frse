@@ -1960,8 +1960,12 @@ fn decode_direct_symbol_plain<S: Simd>(
             let offs = &row_offsets[..=n];
             let mid_row = offs.partition_point(|&off| off < total_out / 2).min(n);
             let mid_byte = row_offsets[mid_row] as usize;
-            (mid_byte >= 128 && (total_out as usize) - mid_byte >= 128)
-                .then_some((mid_row, mid_byte))
+            (mid_byte >= 128
+                && mid_byte <= output.len()
+                && (total_out as usize)
+                    .checked_sub(mid_byte)
+                    .is_some_and(|rem| rem >= 128))
+            .then_some((mid_row, mid_byte))
         })
         .flatten();
     decode_symbol_2h_or_span(simd, table, sym_view, range, output, midpoint);
@@ -3940,6 +3944,10 @@ pub(super) fn decode_symbol_2h_or_span<S: Simd>(
         && let Some((mid_row, mid_byte)) = midpoint
     {
         let tok_mid = sym_view.tok_counts.offset_at(rows.start + mid_row) as usize;
+        assert!(
+            tok_start <= tok_mid && tok_mid <= tok_end && mid_byte <= dst.len(),
+            "decode_symbol_2h_or_span requires monotonic token/byte midpoint within span"
+        );
         let (s0, s1) = dst.split_at_mut(mid_byte);
         let halves = [(tok_start..tok_mid, s0), (tok_mid..tok_end, s1)];
         if table.has_long_prefixes() {

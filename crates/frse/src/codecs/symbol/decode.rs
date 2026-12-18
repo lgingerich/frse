@@ -710,6 +710,10 @@ impl SymbolTable {
         payload: &[u8],
         halves: [(Range<usize>, &mut [u8]); 2],
     ) {
+        assert!(
+            halves[0].0.start <= halves[0].0.end && halves[1].0.start <= halves[1].0.end,
+            "decode_two_half requires non-inverted token ranges"
+        );
         if self.body_count == 0 || halves.iter().all(|(tokens, _)| tokens.is_empty()) {
             return;
         }
@@ -890,6 +894,9 @@ fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], bit_shift: usize) -> [usize; 
 /// stay strictly inside `0..payload_len` (`byte_start + k * 6 + 8 <= payload_len`).
 #[inline(always)]
 fn u12_avail_quads(payload_len: usize, tok_start: usize, tok_end: usize) -> usize {
+    if tok_end <= tok_start {
+        return 0;
+    }
     let q = (tok_end - tok_start) / 4;
     let byte_start = u12_byte_offset(tok_start);
     if payload_len < byte_start + 8 {
@@ -1633,6 +1640,9 @@ fn decode_lp_tail_stream_u8<S: Simd>(
     tokens: Range<usize>,
     mut target: &mut [u8],
 ) {
+    if tokens.is_empty() {
+        return;
+    }
     let body_count = usize::from(tables.sym.body_count);
     let store = U8Store128(simd);
     let max_quads = (tokens.end - tokens.start) / 4;
