@@ -71,60 +71,6 @@ fn write_const_prefix<S: Simd>(cp: &[u8], cp_vec: Option<u8x16<S>>, dst: &mut [u
     }
 }
 
-#[inline(always)]
-fn emit_u12_quad_rows_4q<S: Simd, const N: usize>(
-    simd: S,
-    (table, lens): (&[[u8; 16]; N], &[u8; N]),
-    payload: &[u8],
-    (pos, t_start, mut rem_quads): (&mut [usize; 4], &mut [usize; 4], usize),
-    [out0, out1, out2, out3]: &mut [&mut [u8]; 4],
-) {
-    let shifts = [
-        (t_start[0] & 1) * 4,
-        (t_start[1] & 1) * 4,
-        (t_start[2] & 1) * 4,
-        (t_start[3] & 1) * 4,
-    ];
-    let mut boff = [
-        u12_byte_offset(t_start[0]),
-        u12_byte_offset(t_start[1]),
-        u12_byte_offset(t_start[2]),
-        u12_byte_offset(t_start[3]),
-    ];
-    while rem_quads > 0
-        && let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
-            payload.get(boff[0]..).and_then(|s| s.first_chunk::<8>()),
-            payload.get(boff[1]..).and_then(|s| s.first_chunk::<8>()),
-            payload.get(boff[2]..).and_then(|s| s.first_chunk::<8>()),
-            payload.get(boff[3]..).and_then(|s| s.first_chunk::<8>()),
-        )
-        && let Some(wins) =
-            four_quarter_windows([&mut *out0, &mut *out1, &mut *out2, &mut *out3], *pos)
-    {
-        let quads = [
-            unpack_u12_quad::<N>(*c0, shifts[0]),
-            unpack_u12_quad::<N>(*c1, shifts[1]),
-            unpack_u12_quad::<N>(*c2, shifts[2]),
-            unpack_u12_quad::<N>(*c3, shifts[3]),
-        ];
-        let [w0, w1, w2, w3] =
-            emit_four_tokens_four_quarter_128_simd(simd, quads, table, lens, wins);
-        pos[0] += w0;
-        pos[1] += w1;
-        pos[2] += w2;
-        pos[3] += w3;
-        boff[0] += 6;
-        boff[1] += 6;
-        boff[2] += 6;
-        boff[3] += 6;
-        t_start[0] += 4;
-        t_start[1] += 4;
-        t_start[2] += 4;
-        t_start[3] += 4;
-        rem_quads -= 1;
-    }
-}
-
 impl SymbolTable {
     /// Branchless single-row random-access decode of token range `tokens` directly into `target`
     /// with zero table bounds checks and zero parity branches.
@@ -454,33 +400,60 @@ impl SymbolTable {
         out: (&mut [u8], &[u32]),
         next_group: impl FnMut(&mut [usize; 65]) -> usize,
     ) {
+        let emitter = SimdEmitter(simd);
         match self.width {
             SymbolWidth::U8 => {
-                self.decode_prefixed_rows_u8::<S, HAS_LP>(simd, (payload, cp), out, next_group);
-            }
-            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
-                self.decode_prefixed_rows_u12_tier::<S, N, HAS_LP>(
+                self.decode_prefixed_rows_inner::<S, HAS_LP>(
                     simd,
                     (payload, cp),
                     out,
                     next_group,
+                    |toks, dst, exact| {
+                        if exact {
+                            let _ = self.decode_u8_stream::<true, _>(emitter, &payload[toks], dst);
+                        } else {
+                            let _ = self.decode_u8_stream::<false, _>(emitter, &payload[toks], dst);
+                        }
+                    },
+                );
+            }
+            SymbolWidth::U12 => dispatch_u12_tier!(self.table_capacity(), N => {
+                self.decode_prefixed_rows_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    |toks, dst, exact| {
+                        if exact {
+                            let _ = self.decode_u12_stream_tier::<N, true, _>(
+                                emitter, payload, toks, dst,
+                            );
+                        } else {
+                            let _ = self.decode_u12_stream_tier::<N, false, _>(
+                                emitter, payload, toks, dst,
+                            );
+                        }
+                    },
                 );
             }),
         }
     }
 
-    #[inline(never)]
-    fn decode_prefixed_rows_u8<S: Simd, const HAS_LP: bool>(
+    #[inline(always)]
+    fn decode_prefixed_rows_inner<S: Simd, const HAS_LP: bool>(
         &self,
         simd: S,
         (payload, cp): (&[u8], &[u8]),
         (output, row_offsets): (&mut [u8], &[u32]),
         mut next_group: impl FnMut(&mut [usize; 65]) -> usize,
+        mut decode_body: impl FnMut(Range<usize>, &mut [u8], bool),
     ) {
         let emitter = SimdEmitter(simd);
         let cp_vec = make_cp_vec(simd, cp);
+        let out_len = output.len();
         let mut tok_offs = [0usize; 65];
         let mut out_idx = 0usize;
+
         while let count = next_group(&mut tok_offs)
             && count > 0
         {
@@ -500,7 +473,7 @@ impl SymbolTable {
                 if toks.is_empty() {
                     continue;
                 }
-                let (lp_written, rest) = if HAS_LP {
+                let (lp_written, rest_tokens) = if HAS_LP {
                     self.decode_prefix_long_token0(
                         emitter,
                         payload,
@@ -510,227 +483,16 @@ impl SymbolTable {
                 } else {
                     (0, toks)
                 };
-                if rest.is_empty() {
+                if rest_tokens.is_empty() {
                     continue;
                 }
                 let rest_start = body_start + lp_written;
-                if row_end + 16 <= output.len() {
-                    let _ = self.decode_u8_stream::<false, _>(
-                        emitter,
-                        &payload[rest],
-                        &mut output[rest_start..],
-                    );
+                if row_end + 16 <= out_len {
+                    decode_body(rest_tokens, &mut output[rest_start..], false);
                 } else {
-                    let _ = self.decode_u8_stream::<true, _>(
-                        emitter,
-                        &payload[rest],
-                        &mut output[rest_start..row_end],
-                    );
+                    decode_body(rest_tokens, &mut output[rest_start..row_end], true);
                 }
             }
-        }
-    }
-
-    #[inline(never)]
-    fn decode_prefixed_rows_u12_tier<S: Simd, const N: usize, const HAS_LP: bool>(
-        &self,
-        simd: S,
-        (payload, cp): (&[u8], &[u8]),
-        (output, row_offsets): (&mut [u8], &[u32]),
-        mut next_group: impl FnMut(&mut [usize; 65]) -> usize,
-    ) {
-        let (table, lens) = self.tables_array::<N>();
-        let cp_vec = make_cp_vec(simd, cp);
-        let mut tok_offs = [0usize; 65];
-        let mut out_idx = 0usize;
-
-        while let count = next_group(&mut tok_offs)
-            && count > 0
-        {
-            if count >= 4 && self.body_count > 0 {
-                let q = count / 4;
-                let base_off = row_offsets[out_idx] as usize;
-                let b1 = row_offsets[out_idx + q] as usize - base_off;
-                let b2 = row_offsets[out_idx + q * 2] as usize - base_off;
-                let b3 = row_offsets[out_idx + q * 3] as usize - base_off;
-                let b4 = row_offsets[out_idx + q * 4] as usize - base_off;
-                let (out0, rest) = output[base_off..base_off + b4].split_at_mut(b1);
-                let (out1, rest) = rest.split_at_mut(b2 - b1);
-                let (out2, out3) = rest.split_at_mut(b3 - b2);
-                let bases = [base_off, base_off + b1, base_off + b2, base_off + b3];
-                let mut outs = [out0, out1, out2, out3];
-
-                for step in 0..q {
-                    let rows = [step, q + step, q * 2 + step, q * 3 + step];
-                    self.decode_prefixed_u12_quad_rows::<S, N, HAS_LP>(
-                        simd,
-                        (table, lens),
-                        (payload, cp, cp_vec),
-                        (
-                            &row_offsets[out_idx..=out_idx + count],
-                            &tok_offs[..=count],
-                            rows,
-                            bases,
-                        ),
-                        &mut outs,
-                    );
-                }
-                for idx in q * 4..count {
-                    self.decode_prefixed_u12_single_row::<S, N, HAS_LP>(
-                        simd,
-                        (payload, cp, cp_vec),
-                        tok_offs[idx]..tok_offs[idx + 1],
-                        output,
-                        row_offsets[out_idx + idx] as usize
-                            ..row_offsets[out_idx + idx + 1] as usize,
-                    );
-                }
-            } else {
-                for idx in 0..count {
-                    self.decode_prefixed_u12_single_row::<S, N, HAS_LP>(
-                        simd,
-                        (payload, cp, cp_vec),
-                        tok_offs[idx]..tok_offs[idx + 1],
-                        output,
-                        row_offsets[out_idx + idx] as usize
-                            ..row_offsets[out_idx + idx + 1] as usize,
-                    );
-                }
-            }
-            out_idx += count;
-        }
-    }
-
-    #[inline(always)]
-    fn decode_prefixed_u12_quad_rows<S: Simd, const N: usize, const HAS_LP: bool>(
-        &self,
-        simd: S,
-        tables: (&[[u8; 16]; N], &[u8; N]),
-        (payload, cp, cp_vec): (&[u8], &[u8], Option<u8x16<S>>),
-        (row_offsets, tok_offs, rows, bases): (&[u32], &[usize], [usize; 4], [usize; 4]),
-        outs: &mut [&mut [u8]; 4],
-    ) {
-        let mut pos = [0usize; 4];
-        let mut row_ends = [0usize; 4];
-        let mut t_start = [0usize; 4];
-        let mut t_end = [0usize; 4];
-        let cp_len = cp.len();
-
-        for k in 0..4 {
-            let r = rows[k];
-            let r_start = row_offsets[r] as usize - bases[k];
-            let r_end = row_offsets[r + 1] as usize - bases[k];
-            row_ends[k] = r_end;
-            if r_end <= r_start {
-                continue;
-            }
-            write_const_prefix(cp, cp_vec, outs[k], r_start);
-            let body_start = r_start + cp_len;
-            if r_end <= body_start {
-                continue;
-            }
-            let toks = tok_offs[r]..tok_offs[r + 1];
-            if toks.is_empty() {
-                continue;
-            }
-            let (lp_written, rest) = if HAS_LP {
-                self.decode_prefix_long_token0(
-                    SimdEmitter(simd),
-                    payload,
-                    toks,
-                    &mut outs[k][body_start..r_end],
-                )
-            } else {
-                (0, toks)
-            };
-            pos[k] = body_start + lp_written;
-            t_start[k] = rest.start;
-            t_end[k] = rest.end;
-        }
-
-        let min_toks = (t_end[0] - t_start[0])
-            .min(t_end[1] - t_start[1])
-            .min(t_end[2] - t_start[2])
-            .min(t_end[3] - t_start[3]);
-        if min_toks >= 4 {
-            emit_u12_quad_rows_4q::<S, N>(
-                simd,
-                tables,
-                payload,
-                (&mut pos, &mut t_start, min_toks / 4),
-                outs,
-            );
-        }
-
-        let emitter = SimdEmitter(simd);
-        for k in 0..4 {
-            if t_start[k] < t_end[k] {
-                let dst = &mut outs[k];
-                if row_ends[k] + 16 <= dst.len() {
-                    let _ = self.decode_u12_stream_tier::<N, false, _>(
-                        emitter,
-                        payload,
-                        t_start[k]..t_end[k],
-                        &mut dst[pos[k]..],
-                    );
-                } else {
-                    let _ = self.decode_u12_stream_tier::<N, true, _>(
-                        emitter,
-                        payload,
-                        t_start[k]..t_end[k],
-                        &mut dst[pos[k]..row_ends[k]],
-                    );
-                }
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn decode_prefixed_u12_single_row<S: Simd, const N: usize, const HAS_LP: bool>(
-        &self,
-        simd: S,
-        (payload, cp, cp_vec): (&[u8], &[u8], Option<u8x16<S>>),
-        toks: Range<usize>,
-        output: &mut [u8],
-        row_bytes: Range<usize>,
-    ) {
-        if row_bytes.is_empty() {
-            return;
-        }
-        write_const_prefix(cp, cp_vec, output, row_bytes.start);
-        let body_start = row_bytes.start + cp.len();
-        if row_bytes.end <= body_start || self.body_count == 0 || toks.is_empty() {
-            return;
-        }
-        let (lp_written, rest) = if HAS_LP {
-            self.decode_prefix_long_token0(
-                SimdEmitter(simd),
-                payload,
-                toks,
-                &mut output[body_start..row_bytes.end],
-            )
-        } else {
-            (0, toks)
-        };
-        if rest.is_empty() {
-            return;
-        }
-        let rest_start = body_start + lp_written;
-        let emitter = SimdEmitter(simd);
-        if row_bytes.end + 16 <= output.len() {
-            let _ = self.decode_u12_stream_tier::<N, false, _>(
-                emitter,
-                payload,
-                rest,
-                &mut output[rest_start..],
-            );
-        } else {
-            let _ = self.decode_u12_stream_tier::<N, true, _>(
-                emitter,
-                payload,
-                rest,
-                &mut output[rest_start..row_bytes.end],
-            );
         }
     }
 
