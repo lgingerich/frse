@@ -6,7 +6,7 @@ use std::ops::Range;
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{
     LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable,
-    SymbolWidth, symbol_table_capacity, u12_byte_offset,
+    SymbolWidth, U12_META_LEN_SHIFT, symbol_table_capacity, u12_byte_offset, u12_bytes_capacity,
 };
 use crate::errors::FrseError;
 use crate::util::narrow;
@@ -98,7 +98,8 @@ impl SymbolTable {
             );
         }
         let mut actual_len_max = 0u8;
-        for &phrase_len in &self.lens_pad[..body_count] {
+        for symbol_index in 0..body_count {
+            let phrase_len: u8 = narrow(self.phrase_len(symbol_index));
             assert!(phrase_len > 0, "no symbol phrase is empty");
             assert!(
                 phrase_len <= PHRASE_LEN_MAX,
@@ -121,10 +122,13 @@ impl SymbolTable {
                 return;
             }
             let body_count = usize::from(self.body_count);
-            let phrase_bytes: usize = self.lens_pad[..body_count]
-                .iter()
-                .map(|&len| usize::from(len))
-                .sum();
+            let phrase_bytes: usize = match self.width {
+                SymbolWidth::U8 => self.lens_pad[..body_count]
+                    .iter()
+                    .map(|&len| usize::from(len))
+                    .sum(),
+                SymbolWidth::U12 => self.u12_body_bytes as usize,
+            };
             let long_prefix_wire = if self.prefix_count > 0 {
                 // u16 prefix_count + prefix_lens_minus_17 + prefix_bytes
                 size_of::<u16>() + usize::from(self.prefix_count) + self.prefix_bytes.len()
@@ -159,10 +163,20 @@ impl SymbolTable {
             out.extend_bytes(&self.prefix_bytes);
         }
         out.push_byte(self.len_max);
-        out.extend_bytes(&self.lens_pad[..body_count]);
-        for symbol_index in 0..body_count {
-            let phrase_len = usize::from(self.lens_pad[symbol_index]);
-            out.extend_bytes(&self.table16[symbol_index][..phrase_len]);
+        match self.width {
+            SymbolWidth::U8 => {
+                out.extend_bytes(&self.lens_pad[..body_count]);
+                for symbol_index in 0..body_count {
+                    let phrase_len = usize::from(self.lens_pad[symbol_index]);
+                    out.extend_bytes(&self.table16[symbol_index][..phrase_len]);
+                }
+            }
+            SymbolWidth::U12 => {
+                for &meta in &self.u12_meta[..body_count] {
+                    out.push_byte(narrow(meta >> U12_META_LEN_SHIFT));
+                }
+                out.extend_bytes(&self.u12_bytes[..self.u12_body_bytes as usize]);
+            }
         }
     }
 
@@ -286,6 +300,7 @@ impl SymbolTable {
             self.width = SymbolWidth::U8;
             self.lens_pad.clear();
             self.table16.clear();
+            self.u12_body_bytes = 0;
             self.body_count = 0;
             self.prefix_count = 0;
             self.prefix_offsets.clear();
@@ -294,33 +309,25 @@ impl SymbolTable {
             self.present_bytes = std::sync::OnceLock::new();
             return Ok(());
         };
+        let prev_width = self.width;
         let prev_body_count = usize::from(self.body_count);
         let body_count = raw_lens.len();
         let prefix_count = prefix_lens_minus_17.len();
         let total_count = body_count + prefix_count;
         let table_capacity = symbol_table_capacity(width, total_count);
-        self.lens_pad.clear();
-        self.lens_pad.resize(table_capacity, 0);
-        self.lens_pad[..body_count].copy_from_slice(raw_lens);
-        // Reuse existing zeroed `table16` backing without re-zeroing up to 64 KiB of unused U12
-        // capacity on every cache miss; clear only trailing phrase bytes and any shrunk body tail
-        // so bulk decode padding never leaks bytes from a prior block.
-        if self.table16.len() < table_capacity {
-            self.table16.resize(table_capacity, [0u8; 16]);
-        } else {
-            self.table16.truncate(table_capacity);
-        }
-        let mut offset = 0usize;
-        for symbol_index in 0..body_count {
-            let phrase_len = usize::from(self.lens_pad[symbol_index]);
-            let slot = &mut self.table16[symbol_index];
-            slot[..phrase_len].copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
-            slot[phrase_len..].fill(0);
-            offset += phrase_len;
-        }
-        let stale_end = prev_body_count.min(table_capacity);
-        if body_count < stale_end {
-            self.table16[body_count..stale_end].fill([0u8; 16]);
+        match width {
+            SymbolWidth::U8 => {
+                self.reload_u8_body(
+                    table_capacity,
+                    prev_width,
+                    prev_body_count,
+                    raw_lens,
+                    raw_bytes,
+                );
+            }
+            SymbolWidth::U12 => {
+                self.reload_u12_body(table_capacity, raw_lens, raw_bytes);
+            }
         }
         self.prefix_offsets.clear();
         self.prefix_bytes.clear();
@@ -340,6 +347,70 @@ impl SymbolTable {
         self.len_max = len_max;
         self.present_bytes = std::sync::OnceLock::new();
         Ok(())
+    }
+
+    fn reload_u8_body(
+        &mut self,
+        table_capacity: usize,
+        prev_width: SymbolWidth,
+        prev_body_count: usize,
+        raw_lens: &[u8],
+        raw_bytes: &[u8],
+    ) {
+        let body_count = raw_lens.len();
+        self.lens_pad.clear();
+        self.lens_pad.resize(table_capacity, 0);
+        self.lens_pad[..body_count].copy_from_slice(raw_lens);
+        if self.table16.len() < table_capacity {
+            self.table16.resize(table_capacity, [0u8; 16]);
+        } else {
+            self.table16.truncate(table_capacity);
+        }
+        let mut offset = 0usize;
+        for symbol_index in 0..body_count {
+            let phrase_len = usize::from(self.lens_pad[symbol_index]);
+            let slot = &mut self.table16[symbol_index];
+            slot[..phrase_len].copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
+            slot[phrase_len..].fill(0);
+            offset += phrase_len;
+        }
+        let stale_end = if prev_width == SymbolWidth::U8 {
+            prev_body_count.min(table_capacity)
+        } else {
+            table_capacity
+        };
+        if body_count < stale_end {
+            self.table16[body_count..stale_end].fill([0u8; 16]);
+        }
+        self.u12_body_bytes = 0;
+    }
+
+    fn reload_u12_body(&mut self, table_capacity: usize, raw_lens: &[u8], raw_bytes: &[u8]) {
+        let body_count = raw_lens.len();
+        if self.u12_meta.len() < table_capacity {
+            self.u12_meta.resize(table_capacity, 0);
+        } else {
+            self.u12_meta.truncate(table_capacity);
+        }
+        let mut off = 0u32;
+        for (slot, &phrase_len) in self.u12_meta[..body_count].iter_mut().zip(raw_lens) {
+            *slot = (u32::from(phrase_len) << U12_META_LEN_SHIFT) | off;
+            off += u32::from(phrase_len);
+        }
+        if body_count < table_capacity {
+            self.u12_meta[body_count..table_capacity].fill(0);
+        }
+        // Reuse existing `u12_bytes` backing without re-zeroing the untouched tail beyond
+        // `raw_bytes.len() + 16`; valid codes only load inside `0..raw_bytes.len() + 16`.
+        let bytes_cap = u12_bytes_capacity(table_capacity);
+        if self.u12_bytes.len() < bytes_cap {
+            self.u12_bytes.resize(bytes_cap, 0);
+        } else {
+            self.u12_bytes.truncate(bytes_cap);
+        }
+        self.u12_bytes[..raw_bytes.len()].copy_from_slice(raw_bytes);
+        self.u12_bytes[raw_bytes.len()..raw_bytes.len() + usize::from(PHRASE_LEN_MAX)].fill(0);
+        self.u12_body_bytes = narrow(raw_bytes.len());
     }
 
     #[inline(always)]
@@ -384,7 +455,7 @@ impl SymbolTable {
                 detail: "all_ascii flag set with non-ASCII symbol phrase",
             });
         }
-        Ok(u64::from(self.lens_pad[code]))
+        Ok(self.phrase_len(code) as u64)
     }
 
     /// Validate a single row's `U8` token slice against `symbol_count` (token 0) and `body_count`

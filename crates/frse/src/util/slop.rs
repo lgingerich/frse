@@ -42,7 +42,15 @@ pub(crate) fn with_slop_vec<R>(
     let padded_len = target_len
         .checked_add(SIMD_SLOP)
         .expect("with_slop_vec: base + exact_len + SIMD_SLOP overflows usize");
-    vec.resize(padded_len, 0);
+    if base == 0 && vec.capacity() == 0 {
+        // `Vec::new()` + `.resize(n, 0)` invokes `alloc` + explicit `memset(0)`, whereas
+        // `vec![0u8; n]` uses `alloc_zeroed` (`calloc` / OS demand-zero pages on large buffers),
+        // avoiding the full-buffer write pass on every fresh decode while keeping `resize` when
+        // `base > 0 || vec.capacity() > 0` to preserve caller buffer reuse.
+        *vec = vec![0u8; padded_len];
+    } else {
+        vec.resize(padded_len, 0);
+    }
     let guard = TruncateGuard {
         vec,
         len: crate::util::narrow(target_len),
@@ -81,6 +89,29 @@ mod tests {
         });
         assert_eq!(out, 42);
         assert_eq!(buf, b"prefix:0123456789");
+    }
+
+    #[test]
+    fn with_slop_vec_fresh_and_reused_buffers() {
+        let mut fresh = Vec::new();
+        assert_eq!(fresh.capacity(), 0);
+        with_slop_vec(&mut fresh, 0, 12, |dst| {
+            assert_eq!(dst.len(), 12 + SIMD_SLOP);
+            assert!(dst.iter().all(|&b| b == 0));
+            dst[..12].copy_from_slice(b"hello world!");
+            dst[12..12 + SIMD_SLOP].fill(0xAB);
+        });
+        assert_eq!(fresh, b"hello world!");
+        let reused_ptr = fresh.as_ptr();
+        let reused_cap = fresh.capacity();
+        fresh.clear();
+        with_slop_vec(&mut fresh, 0, 5, |dst| {
+            assert_eq!(dst.len(), 5 + SIMD_SLOP);
+            dst[..5].copy_from_slice(b"reuse");
+        });
+        assert_eq!(fresh, b"reuse");
+        assert_eq!(fresh.as_ptr(), reused_ptr);
+        assert_eq!(fresh.capacity(), reused_cap);
     }
 
     #[test]

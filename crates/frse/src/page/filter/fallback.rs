@@ -8,7 +8,7 @@ use crate::codecs::row_lz::{ROW_LZ_DECODE_PAD, RowLzPayloadView};
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::decode::{
-    RadixRegs, RadixRow, SYMBOL_4Q_MIN_BYTES, decode_delta16_symbol_tile, decode_symbol_4q_or_span,
+    RadixRegs, RadixRow, SYMBOL_2H_MIN_BYTES, decode_delta16_symbol_tile, decode_symbol_2h_or_span,
     delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
 };
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -963,7 +963,7 @@ impl FramedScan<'_> {
         }
     }
 
-    /// Dense-scan L2-tiled 4-quarter SIMD suffix decode + in-place L1 chaining for `Delta16 + Symbol`.
+    /// Dense-scan L2-tiled 2-half SIMD suffix decode + in-place L1 chaining for `Delta16 + Symbol`.
     pub(super) fn filter_delta16_symbol_tiled_in_place<P: FnMut(&[u8]) -> bool>(
         self,
         (symbol_table, payload): (SectionSpan, SectionSpan),
@@ -1048,7 +1048,7 @@ impl FramedScan<'_> {
         }
     }
 
-    /// Dense-scan L2-tiled 4-quarter SIMD body-only decode for `Direct + Symbol` (skips copying
+    /// Dense-scan L2-tiled 2-half SIMD body-only decode for `Direct + Symbol` (skips copying
     /// `const_prefix` when the predicate depends only on the variable body).
     pub(super) fn filter_direct_symbol_body_tiled<
         S: fearless_simd::Simd,
@@ -1094,21 +1094,21 @@ impl FramedScan<'_> {
                     body_buf.resize(total_body, 0);
                 }
                 let n = tile_row_end - tile_row_start;
-                let quarters =
-                    (total_body >= SYMBOL_4Q_MIN_BYTES && n >= PACKED_GROUP_SIZE).then(|| {
-                        let (q1, q2, q3) = (n / 4, n / 2, (n * 3) / 4);
-                        let s0: usize = tile_blens[..q1].iter().sum();
-                        let s1: usize = tile_blens[q1..q2].iter().sum();
-                        let s2: usize = tile_blens[q2..q3].iter().sum();
-                        ([q1, q2, q3], [s0, s1, s2])
-                    });
-                decode_symbol_4q_or_span(
+                let midpoint = (total_body >= SYMBOL_2H_MIN_BYTES && n >= PACKED_GROUP_SIZE)
+                    .then(|| {
+                        let mid_row = n / 2;
+                        let mid_byte: usize = tile_blens[..mid_row].iter().sum();
+                        (mid_byte >= 128 && total_body - mid_byte >= 128)
+                            .then_some((mid_row, mid_byte))
+                    })
+                    .flatten();
+                decode_symbol_2h_or_span(
                     simd,
                     table,
                     sym_view,
                     tile_row_start..tile_row_end,
                     &mut body_buf[..total_body],
-                    quarters,
+                    midpoint,
                 );
                 self.eval_direct_symbol_body_tile(
                     (g, g_end, g_range.start),

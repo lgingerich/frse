@@ -31,7 +31,10 @@ use workspace::{BYTES_PER_SLOT, BpeWorkspace, LoadedCandidate, SelectedTable, Ta
 
 use super::encode::SymbolEncoder;
 use super::index::Short2Scratch;
-use super::{LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, symbol_table_capacity};
+use super::{
+    LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, U12_META_LEN_SHIFT,
+    symbol_table_capacity, u12_bytes_capacity,
+};
 use crate::config::CodecConfig;
 use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::RowSource;
@@ -1225,6 +1228,66 @@ fn measure_probe_targets<'a, R: RowSource<'a>>(
     }
 }
 
+/// Build a `U8` (`table16` + `lens_pad`) or packed `U12` (`u12_meta` + `u12_bytes`) `SymbolTable`
+/// from `table` ordered by `ordered`, returning `(symbol_table, len_max)`.
+fn build_symbol_table_from_ordered(
+    width: SymbolWidth,
+    table: &workspace::CandidateTable,
+    ordered: &[usize],
+) -> (Arc<SymbolTable>, u8) {
+    let body_count = table.spans.len();
+    let table_capacity = symbol_table_capacity(width, table.total_symbol_count());
+    let mut len_max = 0u8;
+    let symbol_table = match width {
+        SymbolWidth::U8 => {
+            let mut lens_pad = vec![0u8; table_capacity];
+            let mut table16 = vec![[0u8; 16]; table_capacity];
+            for (target_id, &old_index) in ordered.iter().enumerate() {
+                let span = table.spans[old_index];
+                let phrase_len = span.len();
+                lens_pad[target_id] = narrow(phrase_len);
+                table16[target_id][..phrase_len].copy_from_slice(span.bytes(&table.bytes));
+                len_max = len_max.max(lens_pad[target_id]);
+            }
+            Arc::new(SymbolTable::new_u8(
+                lens_pad,
+                table16,
+                narrow(body_count),
+                len_max,
+                (table.lp_offsets.clone(), table.lp_bytes.clone()),
+            ))
+        }
+        SymbolWidth::U12 => {
+            let mut u12_meta = vec![0u32; table_capacity];
+            let mut u12_bytes = if table_capacity == 0 {
+                Vec::new()
+            } else {
+                vec![0u8; u12_bytes_capacity(table_capacity)]
+            };
+            let mut off = 0usize;
+            for (target_id, &old_index) in ordered.iter().enumerate() {
+                let span = table.spans[old_index];
+                let phrase_len = span.len();
+                let len_u8: u8 = narrow(phrase_len);
+                u12_meta[target_id] =
+                    (u32::from(len_u8) << U12_META_LEN_SHIFT) | narrow::<u32, _>(off);
+                u12_bytes[off..off + phrase_len].copy_from_slice(span.bytes(&table.bytes));
+                off += phrase_len;
+                len_max = len_max.max(len_u8);
+            }
+            Arc::new(SymbolTable::new_u12(
+                u12_meta,
+                u12_bytes,
+                narrow(off),
+                narrow(body_count),
+                len_max,
+                (table.lp_offsets.clone(), table.lp_bytes.clone()),
+            ))
+        }
+    };
+    (symbol_table, len_max)
+}
+
 /// Materialize the winning `U8` or `U12` candidate as `Arc<SymbolTable>` and prepare `bpe.index`
 /// in place for [`SymbolEncoder::from_prepared`], ordering body symbols by descending training
 /// usage (deterministic tie-break by index) so hot phrases pack into the first cache lines of
@@ -1245,27 +1308,7 @@ fn materialize_winner(bpe: &mut BpeWorkspace, winner: SelectedTable) -> Arc<Symb
     let mut ordered: Vec<usize> = (0..body_count).collect();
     ordered.sort_unstable_by_key(|&index| (Reverse(table.usage[index]), index));
 
-    let table_capacity = symbol_table_capacity(winner.width, total_count);
-    let mut lens_pad = vec![0u8; table_capacity];
-    let mut table16 = vec![[0u8; 16]; table_capacity];
-    let mut len_max = 0u8;
-
-    for (target_id, &old_index) in ordered.iter().enumerate() {
-        let span = table.spans[old_index];
-        let phrase_len = span.len();
-        lens_pad[target_id] = narrow(phrase_len);
-        table16[target_id][..phrase_len].copy_from_slice(span.bytes(&table.bytes));
-        len_max = len_max.max(lens_pad[target_id]);
-    }
-
-    let symbol_table = Arc::new(SymbolTable::new_with_long_prefixes(
-        winner.width,
-        lens_pad,
-        table16,
-        narrow(body_count),
-        len_max,
-        (table.lp_offsets.clone(), table.lp_bytes.clone()),
-    ));
+    let (symbol_table, len_max) = build_symbol_table_from_ordered(winner.width, table, &ordered);
     symbol_table.assert_wire_rules();
 
     if len_max <= 2 {

@@ -1563,3 +1563,127 @@ fn take_to_string_view_array_validates_indices_before_dictionary_utf8() {
         Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == row_count + 5
     ));
 }
+
+/// Compressed `WholeDictionary` pages decode via `to_string_array` / `to_large_string_array` /
+/// `to_binary_array` / `to_large_binary_array` for both ASCII and multibyte UTF-8, and clustered
+/// `take_to_string_view_array` exercises `PageDictIdTake`'s 64-row mini-block cache across full
+/// and partial tail groups.
+#[test]
+fn whole_dictionary_clustered_take_views_and_compressed_dict_strings() {
+    let codec = FrseCodec::default();
+    let row_count = 300usize; // 4 full 64-row groups + 44-row tail group.
+    for is_multibyte in [false, true] {
+        let owned: Vec<Option<String>> = (0..row_count)
+            .map(|i| {
+                if i % 17 == 0 {
+                    None
+                } else if is_multibyte {
+                    Some(format!(
+                        "https://example.org/日本語/partition_{:02}/café_tenant_{:02}_payload",
+                        (i % 40) / 8,
+                        i % 40
+                    ))
+                } else {
+                    Some(format!(
+                        "https://example.org/warehouse/partition_{:02}/tenant_{:02}_payload_value",
+                        (i % 40) / 8,
+                        i % 40
+                    ))
+                }
+            })
+            .collect();
+        let refs: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();
+        let input = StringArray::from(refs.clone());
+        let block = codec.encode_arrow(&input).unwrap();
+        let wd = block
+            .as_page()
+            .whole_dictionary()
+            .expect("repetitive URLs encode as WholeDictionary");
+        assert!(
+            wd.dictionary_data().is_none(),
+            "sorted common-prefix URLs must use a compressed dictionary"
+        );
+
+        assert_eq!(block.to_string_array().unwrap(), input);
+        assert_eq!(
+            block.to_large_string_array().unwrap(),
+            LargeStringArray::from(refs.clone())
+        );
+        let bin_refs: Vec<Option<&[u8]>> = refs.iter().map(|opt| opt.map(str::as_bytes)).collect();
+        assert_eq!(
+            block.to_binary_array().unwrap(),
+            BinaryArray::from(bin_refs.clone())
+        );
+        assert_eq!(
+            block.to_large_binary_array().unwrap(),
+            LargeBinaryArray::from(bin_refs)
+        );
+        assert_string_views_match(&block.to_string_view_array().unwrap(), &refs);
+
+        // Clustered indices hitting >8 rows in group 1 (64..128), >8 rows in the partial tail
+        // group 4 (256..300), scattered singletons, and revisiting the cached group.
+        let mut clustered: Vec<u32> = (64..80).collect();
+        clustered.extend([3, 195, 299]);
+        clustered.extend(256..272);
+        clustered.extend([260, 298, 256]);
+        let expected: Vec<Option<&str>> = clustered.iter().map(|&i| refs[i as usize]).collect();
+        assert_string_views_match(
+            &block.take_to_string_view_array(&clustered).unwrap(),
+            &expected,
+        );
+
+        // Compacted path (`selected_len < dict_count / 2`) with a 12-row run in group 0.
+        let compact_run: Vec<u32> = (0..12).collect();
+        let compact_expected: Vec<Option<&str>> =
+            compact_run.iter().map(|&i| refs[i as usize]).collect();
+        assert_string_views_match(
+            &block.take_to_string_view_array(&compact_run).unwrap(),
+            &compact_expected,
+        );
+    }
+}
+
+/// Inline-only (`<= 12B`) `Framed` views roundtrip with zero data buffers for both pure-ASCII
+/// (branchless OR-reduction fast path) and mixed ASCII + multibyte UTF-8.
+#[test]
+fn inline_only_framed_views_ascii_and_multibyte_roundtrip() {
+    let codec = FrseCodec::default();
+    let ascii_owned: Vec<Option<String>> = (0..96)
+        .map(|i| (i % 11 != 0).then(|| format!("id_{i:06}")))
+        .collect();
+    let ascii_refs: Vec<Option<&str>> = ascii_owned.iter().map(Option::as_deref).collect();
+    let ascii_block = codec
+        .encode_arrow(&StringArray::from(ascii_refs.clone()))
+        .unwrap();
+    assert_ne!(
+        ascii_block.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
+    let ascii_views = ascii_block.to_string_view_array().unwrap();
+    assert!(ascii_views.data_buffers().is_empty());
+    assert_string_views_match(&ascii_views, &ascii_refs);
+
+    let utf8_owned: Vec<Option<String>> = (0..96)
+        .map(|i| match i % 7 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(format!("é_{i:04}")),
+            3 => Some(format!("🦀_{i:04}")),
+            _ => Some(format!("ok_{i:06}")),
+        })
+        .collect();
+    let utf8_refs: Vec<Option<&str>> = utf8_owned.iter().map(Option::as_deref).collect();
+    let utf8_block = codec
+        .encode_arrow(&StringArray::from(utf8_refs.clone()))
+        .unwrap();
+    assert_ne!(
+        utf8_block.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
+    let utf8_views = utf8_block.to_string_view_array().unwrap();
+    assert!(utf8_views.data_buffers().is_empty());
+    assert_string_views_match(&utf8_views, &utf8_refs);
+    let utf8_range = utf8_block.range_to_string_view_array(10..60).unwrap();
+    assert!(utf8_range.data_buffers().is_empty());
+    assert_string_views_match(&utf8_range, &utf8_refs[10..60]);
+}

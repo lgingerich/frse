@@ -12,7 +12,8 @@
 
 /// Run `$call` with the const `$tier` bound to the `U12` power-of-two table tier equal to
 /// `$capacity` (`{1024, 4096}`), so each tier gets its own monomorphized copy with constant masks
-/// and table lengths.
+/// and table lengths. The 3-const form additionally binds the packed byte-buffer capacity
+/// `$bytes_len = tier * 16 + 16` and offset mask `$off_mask = tier * 16 - 1`.
 macro_rules! dispatch_u12_tier {
     ($capacity:expr, $tier:ident => $call:expr) => {
         match $capacity {
@@ -22,6 +23,24 @@ macro_rules! dispatch_u12_tier {
             }
             $crate::codecs::symbol::SYMBOLS_MAX => {
                 const $tier: usize = $crate::codecs::symbol::SYMBOLS_MAX;
+                $call
+            }
+            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
+        }
+    };
+    ($capacity:expr, ($tier:ident, $bytes_len:ident, $off_mask:ident) => $call:expr) => {
+        match $capacity {
+            1024 => {
+                const $tier: usize = 1024;
+                const $bytes_len: usize = $crate::codecs::symbol::u12_bytes_capacity(1024);
+                const $off_mask: usize = 1024 * 16 - 1;
+                $call
+            }
+            $crate::codecs::symbol::SYMBOLS_MAX => {
+                const $tier: usize = $crate::codecs::symbol::SYMBOLS_MAX;
+                const $bytes_len: usize =
+                    $crate::codecs::symbol::u12_bytes_capacity($crate::codecs::symbol::SYMBOLS_MAX);
+                const $off_mask: usize = $crate::codecs::symbol::SYMBOLS_MAX * 16 - 1;
                 $call
             }
             other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
@@ -84,6 +103,25 @@ pub(super) const LONG_PREFIX_LEN_MIN: usize = 17;
 /// single `u8` `len - 17` on the wire).
 pub(super) const LONG_PREFIX_LEN_MAX: usize = LONG_PREFIX_LEN_MIN + (u8::MAX as usize);
 
+/// Bit shift of the `1..=16` phrase length inside a packed `U12` `meta: u32` descriptor:
+/// `meta = ((len as u32) << U12_META_LEN_SHIFT) | (byte_offset as u32)`.
+///
+/// Because `u32 >> 27` is statically in `0..=31`, LLVM proves three phrase advances plus a
+/// 16-byte SIMD store stay inside a 128-byte window (`3 * 31 + 16 <= 128`) without an extra mask.
+pub(super) const U12_META_LEN_SHIFT: u32 = 27;
+
+/// Bitmask covering every valid `U12` body phrase start offset (`<= 4095 * 16 = 65_520 <= 0xFFFF`).
+pub(super) const U12_META_OFF_MASK: u32 = 0xFFFF;
+
+/// Padded `u12_bytes` backing capacity for power-of-two `U12` tier `tier` (`tier * 16 + 16`), so
+/// masking `off & (tier * 16 - 1)` proves `off + 16 <= u12_bytes.len()` for zero-bounds-check 16B
+/// loads while only `0..u12_body_bytes + 16` is ever touched in L1d (~32–40 KiB active).
+#[inline(always)]
+#[must_use]
+pub(crate) const fn u12_bytes_capacity(tier: usize) -> usize {
+    tier * (PHRASE_LEN_MAX as usize) + (PHRASE_LEN_MAX as usize)
+}
+
 const _: () = assert!(SYMBOLS_MAX == (1usize << 12));
 const _: () = assert!(SYMBOLS_MAX.is_power_of_two());
 const _: () = assert!(PHRASE_LEN_MAX as usize == 16);
@@ -91,6 +129,12 @@ const _: () = assert!(LONG_PREFIX_LEN_MIN == (PHRASE_LEN_MAX as usize) + 1);
 const _: () = assert!(LONG_PREFIX_LEN_MAX == 272);
 // 4-phrase unrolled SIMD decode writes up to `4 * PHRASE_LEN_MAX` bytes within output tail padding.
 const _: () = assert!(DECODE_BUFFER_PADDING as usize >= 4 * (PHRASE_LEN_MAX as usize));
+// Packed U12 descriptor invariants: 5-bit length (`1..=16`), 16-bit offset (`<= 65_520`), disjoint.
+const _: () = assert!(32 - U12_META_LEN_SHIFT == 5);
+const _: () = assert!((PHRASE_LEN_MAX as u32) < (1u32 << (32 - U12_META_LEN_SHIFT)));
+const _: () = assert!(((u32::MAX >> U12_META_LEN_SHIFT) as usize) * 3 + 16 <= 128);
+const _: () = assert!((SYMBOLS_MAX - 1) * (PHRASE_LEN_MAX as usize) <= U12_META_OFF_MASK as usize);
+const _: () = assert!(U12_META_OFF_MASK < (1u32 << U12_META_LEN_SHIFT));
 
 /// Code width of the zero-escape symbol dictionary (diagnostic/observability tag).
 ///
@@ -160,24 +204,33 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
     capacity
 }
 
-/// Zero-escape phrase dictionary with power-of-two padded 16B-stride L1d decode tables (`256` for
-/// `U8`, `{1024, 4096}` for `U12`) enabling zero-bounds-check safe-Rust indexing, plus an optional
-/// token-0 `LongPrefix` tier (`17..=272 B` phrases at codes
+/// Zero-escape phrase dictionary with compact L1d decode tables (`256`-entry 16B-stride
+/// `table16`/`lens_pad` = 4.25 KiB for `U8`, and OnPair-style packed `u12_meta` + `u12_bytes` =
+/// ~32–40 KiB active for `{1024, 4096}` `U12`) enabling zero-bounds-check safe-Rust indexing, plus
+/// an optional token-0 `LongPrefix` tier (`17..=272 B` phrases at codes
 /// `body_count..(body_count + prefix_count)`).
 ///
-/// Fields are private: every table is built by [`SymbolTable::new`] or
-/// [`SymbolTable::new_with_long_prefixes`], which assert the shape invariants the decode tables
-/// rely on.
+/// Fields are private: every table is built by [`SymbolTable::new_u8`], [`SymbolTable::new_u12`],
+/// or [`SymbolTable::empty`], which assert the shape invariants the decode tables rely on.
 #[derive(Debug)]
 pub(crate) struct SymbolTable {
     width: SymbolWidth,
-    /// Power-of-two padded body phrase lengths (`0` when empty) for zero-bounds-check lookup.
-    /// Sized to `symbol_table_capacity(width, body_count + prefix_count)`.
+    /// Power-of-two padded `U8` body phrase lengths (`256` entries when non-empty `U8`, empty for
+    /// empty tables; unused when `width == SymbolWidth::U12`).
     lens_pad: Vec<u8>,
-    /// Power-of-two padded 16B-stride body phrase entries (`0` when empty).
-    /// Sized to `symbol_table_capacity(width, body_count + prefix_count)`.
+    /// Power-of-two padded 16B-stride `U8` body phrase entries (`256` entries = 4 KiB when
+    /// non-empty `U8`, empty for empty tables; unused when `width == SymbolWidth::U12`).
     table16: Vec<[u8; 16]>,
-    /// Number of active body phrases in `table16` (`0..body_count`, lengths `1..=16`).
+    /// Power-of-two padded `U12` fused `(len << 27) | byte_offset` descriptor table (`{1024, 4096}`
+    /// entries when non-empty `U12`; unused when `width == SymbolWidth::U8`).
+    u12_meta: Vec<u32>,
+    /// Contiguous packed `U12` body phrase bytes padded to `u12_bytes_capacity(N)` (`N * 16 + 16`)
+    /// so `off & (N * 16 - 1)` elides bounds checks while only `0..u12_body_bytes + 16` is touched
+    /// in L1d.
+    u12_bytes: Vec<u8>,
+    /// Active byte count in `u12_bytes` (`0` for `U8` or empty tables).
+    u12_body_bytes: u32,
+    /// Number of active body phrases (`0..body_count`, lengths `1..=16`).
     body_count: u16,
     /// Number of active token-0 `LongPrefix` phrases (`body_count..symbol_count`, lengths
     /// `17..=272`). Always `0` when `body_count == 0`.
@@ -187,7 +240,7 @@ pub(crate) struct SymbolTable {
     prefix_offsets: Vec<u32>,
     /// Contiguous raw bytes of all `LongPrefix` phrases (empty when `prefix_count == 0`).
     prefix_bytes: Vec<u8>,
-    /// Maximum body phrase length present in `table16` (`0` if empty, else `1..=16`).
+    /// Maximum body phrase length present (`0` if empty, else `1..=16`).
     len_max: u8,
     /// Lazily computed 256-bit presence bitmask of every byte occurring in at least one active
     /// body or `LongPrefix` phrase.
@@ -201,10 +254,33 @@ impl Clone for SymbolTable {
             .get()
             .copied()
             .map_or_else(OnceLock::new, OnceLock::from);
+        let (lens_pad, table16, u12_meta, u12_bytes, u12_body_bytes) = if self.body_count == 0 {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
+        } else {
+            match self.width {
+                SymbolWidth::U8 => (
+                    self.lens_pad.clone(),
+                    self.table16.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                ),
+                SymbolWidth::U12 => (
+                    Vec::new(),
+                    Vec::new(),
+                    self.u12_meta.clone(),
+                    self.u12_bytes.clone(),
+                    self.u12_body_bytes,
+                ),
+            }
+        };
         Self {
             width: self.width,
-            lens_pad: self.lens_pad.clone(),
-            table16: self.table16.clone(),
+            lens_pad,
+            table16,
+            u12_meta,
+            u12_bytes,
+            u12_body_bytes,
             body_count: self.body_count,
             prefix_count: self.prefix_count,
             prefix_offsets: self.prefix_offsets.clone(),
@@ -217,14 +293,27 @@ impl Clone for SymbolTable {
 
 impl PartialEq for SymbolTable {
     fn eq(&self, other: &Self) -> bool {
-        self.width == other.width
-            && self.body_count == other.body_count
-            && self.prefix_count == other.prefix_count
-            && self.len_max == other.len_max
-            && self.lens_pad == other.lens_pad
-            && self.table16 == other.table16
-            && self.prefix_offsets == other.prefix_offsets
-            && self.prefix_bytes == other.prefix_bytes
+        if self.width != other.width
+            || self.body_count != other.body_count
+            || self.prefix_count != other.prefix_count
+            || self.len_max != other.len_max
+            || self.prefix_offsets != other.prefix_offsets
+            || self.prefix_bytes != other.prefix_bytes
+        {
+            return false;
+        }
+        if self.body_count == 0 {
+            return true;
+        }
+        match self.width {
+            SymbolWidth::U8 => self.lens_pad == other.lens_pad && self.table16 == other.table16,
+            SymbolWidth::U12 => {
+                self.u12_body_bytes == other.u12_body_bytes
+                    && self.u12_meta == other.u12_meta
+                    && self.u12_bytes[..self.u12_body_bytes as usize]
+                        == other.u12_bytes[..other.u12_body_bytes as usize]
+            }
+        }
     }
 }
 
@@ -238,8 +327,170 @@ pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
     token_index * 3 / 2
 }
 
+/// Validate `long_prefixes` shape invariants and return `prefix_count`.
+fn validate_long_prefixes_shape(prefix_offsets: &[u32], prefix_bytes: &[u8]) -> usize {
+    if prefix_offsets.is_empty() {
+        assert!(
+            prefix_bytes.is_empty(),
+            "prefix_bytes must be empty when prefix_offsets is empty"
+        );
+        0usize
+    } else {
+        assert!(
+            prefix_offsets.len() >= 2,
+            "non-empty prefix_offsets must have at least one prefix"
+        );
+        assert_eq!(prefix_offsets[0], 0, "prefix_offsets must start at 0");
+        assert_eq!(
+            *prefix_offsets.last().expect("non-empty prefix_offsets") as usize,
+            prefix_bytes.len(),
+            "prefix_offsets last entry must match prefix_bytes length"
+        );
+        prefix_offsets.len() - 1
+    }
+}
+
+/// Validate shared `SymbolTable` shape invariants and return `(prefix_count, capacity)`.
+fn validate_table_shape(
+    width: SymbolWidth,
+    body_count: u16,
+    len_max: u8,
+    prefix_offsets: &[u32],
+    prefix_bytes: &[u8],
+) -> (usize, usize) {
+    let prefix_count = validate_long_prefixes_shape(prefix_offsets, prefix_bytes);
+    let body = usize::from(body_count);
+    if prefix_count > 0 {
+        assert!(
+            body > 0,
+            "a SymbolTable with long prefixes must have at least one body symbol"
+        );
+    }
+    let total_count = body + prefix_count;
+    assert!(
+        total_count <= SYMBOLS_MAX,
+        "a symbol table holds at most SYMBOLS_MAX phrases"
+    );
+    if width == SymbolWidth::U8 {
+        assert!(total_count <= 256, "U8 symbol codes are one byte");
+    }
+    assert!(
+        len_max <= PHRASE_LEN_MAX,
+        "a symbol phrase fits one 16-byte load"
+    );
+    assert_eq!(
+        body == 0,
+        len_max == 0,
+        "len_max is 0 exactly when the table is empty"
+    );
+    let capacity = symbol_table_capacity(width, total_count);
+    (prefix_count, capacity)
+}
+
 impl SymbolTable {
-    /// Construct a body-only `SymbolTable` (no `LongPrefix` tier).
+    /// Construct a `SymbolWidth::U8` table with an optional token-0 `LongPrefix` tier (`17..=272 B`).
+    ///
+    /// Asserts the O(1) shape invariants: total `body_count + prefix_count <= 256`,
+    /// `table16`/`lens_pad` padded to `symbol_table_capacity(U8, body_count + prefix_count)`,
+    /// `len_max` in `1..=16` iff `body_count > 0`, and `prefix_count > 0` only when
+    /// `body_count > 0` with valid monotonic `prefix_offsets`.
+    #[must_use]
+    pub(crate) fn new_u8(
+        lens_pad: Vec<u8>,
+        table16: Vec<[u8; 16]>,
+        body_count: u16,
+        len_max: u8,
+        long_prefixes: (Vec<u32>, Vec<u8>),
+    ) -> Self {
+        let (prefix_offsets, prefix_bytes) = long_prefixes;
+        let (prefix_count, capacity) = validate_table_shape(
+            SymbolWidth::U8,
+            body_count,
+            len_max,
+            &prefix_offsets,
+            &prefix_bytes,
+        );
+        assert_eq!(
+            lens_pad.len(),
+            capacity,
+            "lens_pad is padded to the U8 capacity tier"
+        );
+        assert_eq!(
+            table16.len(),
+            capacity,
+            "table16 is padded to the U8 capacity tier"
+        );
+        Self {
+            width: SymbolWidth::U8,
+            lens_pad,
+            table16,
+            u12_meta: Vec::new(),
+            u12_bytes: Vec::new(),
+            u12_body_bytes: 0,
+            body_count,
+            prefix_count: narrow(prefix_count),
+            prefix_offsets,
+            prefix_bytes,
+            len_max,
+            present_bytes: OnceLock::new(),
+        }
+    }
+
+    /// Construct a packed `SymbolWidth::U12` table directly from `(u12_meta, u12_bytes)` without
+    /// allocating an intermediate 64 KiB `table16`.
+    #[must_use]
+    pub(crate) fn new_u12(
+        u12_meta: Vec<u32>,
+        u12_bytes: Vec<u8>,
+        u12_body_bytes: u32,
+        body_count: u16,
+        len_max: u8,
+        long_prefixes: (Vec<u32>, Vec<u8>),
+    ) -> Self {
+        let (prefix_offsets, prefix_bytes) = long_prefixes;
+        let (prefix_count, capacity) = validate_table_shape(
+            SymbolWidth::U12,
+            body_count,
+            len_max,
+            &prefix_offsets,
+            &prefix_bytes,
+        );
+        assert_eq!(
+            u12_meta.len(),
+            capacity,
+            "u12_meta is padded to the U12 capacity tier"
+        );
+        if capacity == 0 {
+            assert!(u12_bytes.is_empty() && u12_body_bytes == 0);
+        } else {
+            assert_eq!(
+                u12_bytes.len(),
+                u12_bytes_capacity(capacity),
+                "u12_bytes is padded to u12_bytes_capacity(tier)"
+            );
+            assert!(
+                (u12_body_bytes as usize) + (PHRASE_LEN_MAX as usize) <= u12_bytes.len(),
+                "u12_body_bytes leaves 16B tail padding inside u12_bytes"
+            );
+        }
+        Self {
+            width: SymbolWidth::U12,
+            lens_pad: Vec::new(),
+            table16: Vec::new(),
+            u12_meta,
+            u12_bytes,
+            u12_body_bytes,
+            body_count,
+            prefix_count: narrow(prefix_count),
+            prefix_offsets,
+            prefix_bytes,
+            len_max,
+            present_bytes: OnceLock::new(),
+        }
+    }
+
+    /// Test helper: construct a body-only `SymbolTable` from `table16`/`lens_pad` for either width.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(
         width: SymbolWidth,
@@ -258,12 +509,9 @@ impl SymbolTable {
         )
     }
 
-    /// Construct a `SymbolTable` with an optional token-0 `LongPrefix` tier (`17..=272 B`).
-    ///
-    /// Asserts the O(1) shape invariants: total `body_count + prefix_count <= SYMBOLS_MAX`
-    /// (`<= 256` for `U8`), `table16`/`lens_pad` padded to `symbol_table_capacity(width,
-    /// body_count + prefix_count)`, `len_max` in `1..=16` iff `body_count > 0`, and
-    /// `prefix_count > 0` only when `body_count > 0` with valid monotonic `prefix_offsets`.
+    /// Test helper: construct a `SymbolTable` with optional token-0 `LongPrefix`es from
+    /// `table16`/`lens_pad`, packing into `u12_meta`/`u12_bytes` when `width == SymbolWidth::U12`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new_with_long_prefixes(
         width: SymbolWidth,
@@ -273,78 +521,39 @@ impl SymbolTable {
         len_max: u8,
         long_prefixes: (Vec<u32>, Vec<u8>),
     ) -> Self {
-        let (prefix_offsets, prefix_bytes) = long_prefixes;
-        let prefix_count = if prefix_offsets.is_empty() {
-            assert!(
-                prefix_bytes.is_empty(),
-                "prefix_bytes must be empty when prefix_offsets is empty"
-            );
-            0usize
-        } else {
-            assert!(
-                prefix_offsets.len() >= 2,
-                "non-empty prefix_offsets must have at least one prefix"
-            );
-            assert_eq!(prefix_offsets[0], 0, "prefix_offsets must start at 0");
-            assert_eq!(
-                *prefix_offsets.last().expect("non-empty prefix_offsets") as usize,
-                prefix_bytes.len(),
-                "prefix_offsets last entry must match prefix_bytes length"
-            );
-            prefix_offsets.len() - 1
-        };
-        let body = usize::from(body_count);
-        if prefix_count > 0 {
-            assert!(
-                body > 0,
-                "a SymbolTable with long prefixes must have at least one body symbol"
-            );
-        }
-        let total_count = body + prefix_count;
-        assert!(
-            total_count <= SYMBOLS_MAX,
-            "a symbol table holds at most SYMBOLS_MAX phrases"
-        );
-        if width == SymbolWidth::U8 {
-            assert!(total_count <= 256, "U8 symbol codes are one byte");
-        }
-        let capacity = symbol_table_capacity(width, total_count);
-        assert_eq!(
-            lens_pad.len(),
-            capacity,
-            "lens_pad is padded to the width's capacity tier"
-        );
-        assert_eq!(
-            table16.len(),
-            capacity,
-            "table16 is padded to the width's capacity tier"
-        );
-        assert!(
-            len_max <= PHRASE_LEN_MAX,
-            "a symbol phrase fits one 16-byte table entry"
-        );
-        assert_eq!(
-            body == 0,
-            len_max == 0,
-            "len_max is 0 exactly when the table is empty"
-        );
-        Self {
-            width,
-            lens_pad,
-            table16,
-            body_count,
-            prefix_count: crate::util::narrow(prefix_count),
-            prefix_offsets,
-            prefix_bytes,
-            len_max,
-            present_bytes: OnceLock::new(),
+        match width {
+            SymbolWidth::U8 => Self::new_u8(lens_pad, table16, body_count, len_max, long_prefixes),
+            SymbolWidth::U12 => {
+                let (_, capacity) = validate_table_shape(
+                    SymbolWidth::U12,
+                    body_count,
+                    len_max,
+                    &long_prefixes.0,
+                    &long_prefixes.1,
+                );
+                assert_eq!(lens_pad.len(), capacity);
+                assert_eq!(table16.len(), capacity);
+                let (u12_meta, u12_bytes, u12_body_bytes) = if body_count == 0 {
+                    (Vec::new(), Vec::new(), 0)
+                } else {
+                    pack_u12_from_table16(capacity, usize::from(body_count), &lens_pad, &table16)
+                };
+                Self::new_u12(
+                    u12_meta,
+                    u12_bytes,
+                    u12_body_bytes,
+                    body_count,
+                    len_max,
+                    long_prefixes,
+                )
+            }
         }
     }
 
     /// Empty stub dictionary (zero heap allocation).
     #[must_use]
     pub(crate) fn empty() -> Self {
-        Self::new(SymbolWidth::U8, Vec::new(), Vec::new(), 0, 0)
+        Self::new_u8(Vec::new(), Vec::new(), 0, 0, (Vec::new(), Vec::new()))
     }
 
     /// Symbol code width.
@@ -398,7 +607,13 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) fn table_capacity(&self) -> usize {
-        self.table16.len()
+        if self.body_count == 0 {
+            return 0;
+        }
+        match self.width {
+            SymbolWidth::U8 => self.table16.len(),
+            SymbolWidth::U12 => self.u12_meta.len(),
+        }
     }
 
     /// Packed payload byte length for `total_tokens` continuous symbols.
@@ -413,21 +628,29 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) fn tables_u8(&self) -> (&[[u8; 16]; 256], &[u8; 256]) {
-        self.tables_array::<256>()
-    }
-
-    /// Fixed `N`-entry padded decode tables for zero-bounds-check lookup
-    /// (`N == self.table_capacity()`).
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn tables_array<const N: usize>(&self) -> (&[[u8; 16]; N], &[u8; N]) {
-        let Some(table) = self.table16.first_chunk::<N>() else {
-            unreachable!("table16 capacity must match dispatched power-of-two tier");
+        let Some(table) = self.table16.first_chunk::<256>() else {
+            unreachable!("U8 table16 capacity must be 256");
         };
-        let Some(lens) = self.lens_pad.first_chunk::<N>() else {
-            unreachable!("lens_pad capacity must match dispatched power-of-two tier");
+        let Some(lens) = self.lens_pad.first_chunk::<256>() else {
+            unreachable!("U8 lens_pad capacity must be 256");
         };
         (table, lens)
+    }
+
+    /// Fixed `N`-entry packed `U12` descriptor and byte arrays for zero-bounds-check `U12` lookup
+    /// (`N == self.table_capacity()`, `BYTES_LEN == u12_bytes_capacity(N)`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn tables_u12<const N: usize, const BYTES_LEN: usize>(
+        &self,
+    ) -> (&[u32; N], &[u8; BYTES_LEN]) {
+        let Some(meta) = self.u12_meta.first_chunk::<N>() else {
+            unreachable!("u12_meta capacity must match dispatched power-of-two tier");
+        };
+        let Some(bytes) = self.u12_bytes.first_chunk::<BYTES_LEN>() else {
+            unreachable!("u12_bytes capacity must match dispatched power-of-two tier");
+        };
+        (meta, bytes)
     }
 
     /// Borrow the exact byte slice for body symbol `symbol_index` (`symbol_index < self.body_count`).
@@ -435,16 +658,29 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) fn phrase(&self, symbol_index: usize) -> &[u8] {
-        let len = usize::from(self.lens_pad[symbol_index]);
-        &self.table16[symbol_index][..len]
+        match self.width {
+            SymbolWidth::U8 => {
+                let len = usize::from(self.lens_pad[symbol_index]);
+                &self.table16[symbol_index][..len]
+            }
+            SymbolWidth::U12 => {
+                let meta = self.u12_meta[symbol_index];
+                let off = (meta & U12_META_OFF_MASK) as usize;
+                let len = (meta >> U12_META_LEN_SHIFT) as usize;
+                &self.u12_bytes[off..off + len]
+            }
+        }
     }
 
     /// Exact byte length of body symbol `symbol_index` (`symbol_index < self.body_count`) without
-    /// slicing into `table16`.
+    /// slicing into the phrase bytes.
     #[inline(always)]
     #[must_use]
     pub(crate) fn phrase_len(&self, symbol_index: usize) -> usize {
-        usize::from(self.lens_pad[symbol_index])
+        match self.width {
+            SymbolWidth::U8 => usize::from(self.lens_pad[symbol_index]),
+            SymbolWidth::U12 => (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize,
+        }
     }
 
     /// Borrow the exact byte slice for `LongPrefix` `prefix_index` (`0..self.prefix_count`).
@@ -457,7 +693,7 @@ impl SymbolTable {
     }
 
     /// Borrow the exact byte slice for any active symbol `symbol_index` (`0..self.symbol_count()`),
-    /// spanning both `table16` body phrases (`0..body_count`) and token-0 `LongPrefix`es
+    /// spanning both body phrases (`0..body_count`) and token-0 `LongPrefix`es
     /// (`body_count..symbol_count`).
     #[inline(always)]
     #[must_use]
@@ -485,15 +721,23 @@ impl SymbolTable {
 
     /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).
     ///
-    /// Active entries zero-pad unused tail bytes in `table16`, so a single contiguous SIMD
-    /// `is_ascii()` scan over `table16[..body_count]` plus `prefix_bytes` is exact.
+    /// Active `U8` entries zero-pad unused tail bytes in `table16`, and `U12` packs all active
+    /// phrases contiguously into `u12_bytes[..u12_body_bytes]`, so a single SIMD `is_ascii()` scan
+    /// over body bytes plus `prefix_bytes` is exact.
     #[inline]
     #[must_use]
     pub(crate) fn is_ascii(&self) -> bool {
-        self.table16[..usize::from(self.body_count)]
-            .as_flattened()
-            .is_ascii()
-            && self.prefix_bytes.is_ascii()
+        let body_ascii = if self.body_count == 0 {
+            true
+        } else {
+            match self.width {
+                SymbolWidth::U8 => self.table16[..usize::from(self.body_count)]
+                    .as_flattened()
+                    .is_ascii(),
+                SymbolWidth::U12 => self.u12_bytes[..self.u12_body_bytes as usize].is_ascii(),
+            }
+        };
+        body_ascii && self.prefix_bytes.is_ascii()
     }
 
     /// Build a 4096-bit stack bitset where bit `code` is `1` iff active symbol `code` (body or
@@ -502,8 +746,8 @@ impl SymbolTable {
     pub(crate) fn non_ascii_symbol_bitset(&self) -> [u64; 64] {
         let mut bits = [0u64; 64];
         let body = usize::from(self.body_count);
-        for (code, entry) in self.table16[..body].iter().enumerate() {
-            if !entry.is_ascii() {
+        for code in 0..body {
+            if !self.phrase(code).is_ascii() {
                 bits[code >> 6] |= 1u64 << (code & 63);
             }
         }
@@ -522,12 +766,21 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn present_bytes(&self) -> &ByteMask {
         self.present_bytes.get_or_init(|| {
-            compute_present_bytes(
-                &self.table16,
-                &self.lens_pad,
-                usize::from(self.body_count),
-                &self.prefix_bytes,
-            )
+            if self.body_count == 0 {
+                return ByteMask::EMPTY;
+            }
+            match self.width {
+                SymbolWidth::U8 => compute_present_bytes_u8(
+                    &self.table16,
+                    &self.lens_pad,
+                    usize::from(self.body_count),
+                    &self.prefix_bytes,
+                ),
+                SymbolWidth::U12 => compute_present_bytes_flat(
+                    &self.u12_bytes[..self.u12_body_bytes as usize],
+                    &self.prefix_bytes,
+                ),
+            }
         })
     }
 
@@ -563,11 +816,12 @@ impl SymbolTable {
         };
         let body = usize::from(self.body_count);
         let plen = prefix.len();
-        for (entry, &len_u8) in self.table16[..body].iter().zip(&self.lens_pad[..body]) {
+        for code in 0..body {
+            let entry = self.phrase(code);
             if entry[0] != b0 {
                 continue;
             }
-            let check = usize::from(len_u8).min(plen);
+            let check = entry.len().min(plen);
             if check == 1 || short_tail_eq(&entry[1..check], &prefix[1..check]) {
                 return true;
             }
@@ -585,13 +839,33 @@ impl SymbolTable {
     }
 }
 
+/// Pack `table16`/`lens_pad` into `U12` `(u12_meta, u12_bytes, u12_body_bytes)`.
+#[cfg(test)]
+fn pack_u12_from_table16(
+    capacity: usize,
+    body: usize,
+    lens_pad: &[u8],
+    table16: &[[u8; 16]],
+) -> (Vec<u32>, Vec<u8>, u32) {
+    let mut u12_meta = vec![0u32; capacity];
+    let mut u12_bytes = vec![0u8; u12_bytes_capacity(capacity)];
+    let mut off = 0usize;
+    for i in 0..body {
+        let len = usize::from(lens_pad[i]);
+        u12_meta[i] = (u32::from(lens_pad[i]) << U12_META_LEN_SHIFT) | narrow::<u32, _>(off);
+        u12_bytes[off..off + len].copy_from_slice(&table16[i][..len]);
+        off += len;
+    }
+    (u12_meta, u12_bytes, narrow(off))
+}
+
 /// Inline byte-slice equality for short `1..=15`-byte tails (avoids libc `memcmp` call overhead).
 #[inline(always)]
 fn short_tail_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y)
 }
 
-fn compute_present_bytes(
+fn compute_present_bytes_u8(
     table16: &[[u8; 16]],
     lens_pad: &[u8],
     body_count: usize,
@@ -608,6 +882,21 @@ fn compute_present_bytes(
     for &b in prefix_bytes {
         seen[usize::from(b)] = 1;
     }
+    pack_seen_bytes(&seen)
+}
+
+fn compute_present_bytes_flat(body_bytes: &[u8], prefix_bytes: &[u8]) -> ByteMask {
+    let mut seen = [0u8; 256];
+    for &b in body_bytes {
+        seen[usize::from(b)] = 1;
+    }
+    for &b in prefix_bytes {
+        seen[usize::from(b)] = 1;
+    }
+    pack_seen_bytes(&seen)
+}
+
+fn pack_seen_bytes(seen: &[u8; 256]) -> ByteMask {
     let mut present_bytes = ByteMask::EMPTY;
     for (b, &flag) in seen.iter().enumerate() {
         if flag != 0 {
