@@ -229,6 +229,26 @@ impl<'a> FilterScope<'a> {
         }
     }
 
+    /// Exact active row count capped at `limit` (early-exits as soon as `total >= limit`, so dense
+    /// masks touch `<= ceil(limit / 64)` words while sparse/empty masks return the exact count).
+    #[inline]
+    pub(super) fn active_rows_capped(self, limit: usize) -> usize {
+        let range_len = (self.end - self.start) as usize;
+        let Some(m) = self.selection_mask else {
+            return range_len.min(limit);
+        };
+        let range_words = range_len.div_ceil(BITMAP_WORD_BITS);
+        let mut total = 0usize;
+        for (i, &w) in m.iter().enumerate().take(range_words) {
+            let count = (range_len - i * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+            total += (w & word_tail_mask(count)).count_ones() as usize;
+            if total >= limit {
+                return limit;
+            }
+        }
+        total
+    }
+
     /// Upper bound on active rows in this window (exact popcount for small masked windows `<= 4`
     /// words so small-page and sparse-mask heuristics stay tight).
     #[inline]
@@ -772,6 +792,11 @@ impl<'a> FramedScan<'a> {
     #[inline(always)]
     pub(super) fn max_active_rows(self) -> usize {
         self.scope.max_active_rows()
+    }
+
+    #[inline(always)]
+    pub(super) fn active_rows_capped(self, limit: usize) -> usize {
+        self.scope.active_rows_capped(limit)
     }
 
     #[inline(always)]

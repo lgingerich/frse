@@ -72,6 +72,7 @@ pub(crate) use train::{
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
 use crate::util::bytes::ByteMask;
+use crate::util::narrow;
 use crate::util::u64_to_usize;
 
 /// Masks for matching `0..=8` leading bytes of a little-endian `u64` in 1 cycle.
@@ -627,10 +628,22 @@ fn compute_present_bytes(
     body_count: usize,
     prefix_bytes: &[u8],
 ) -> ByteMask {
-    let mut present_bytes = ByteMask::EMPTY;
+    // Accumulate into a byte table (independent stores, zero RMW store-to-load stalls on ASCII
+    // runs) and pack into the 256-bit `ByteMask` once at the end.
+    let mut seen = [0u8; 256];
     for (phrase, &phrase_len) in table16[..body_count].iter().zip(&lens_pad[..body_count]) {
-        present_bytes.insert_slice(&phrase[..usize::from(phrase_len)]);
+        for &b in &phrase[..usize::from(phrase_len)] {
+            seen[usize::from(b)] = 1;
+        }
     }
-    present_bytes.insert_slice(prefix_bytes);
+    for &b in prefix_bytes {
+        seen[usize::from(b)] = 1;
+    }
+    let mut present_bytes = ByteMask::EMPTY;
+    for (b, &flag) in seen.iter().enumerate() {
+        if flag != 0 {
+            present_bytes.insert(narrow(b));
+        }
+    }
     present_bytes
 }

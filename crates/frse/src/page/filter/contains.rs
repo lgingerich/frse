@@ -397,7 +397,7 @@ impl FramedScan<'_> {
             let nfa_window = if is_exact {
                 needle
             } else {
-                let Some(win) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case)
+                let Some((_, win)) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case)
                 else {
                     return;
                 };
@@ -575,13 +575,13 @@ impl FramedScan<'_> {
         let (needle, ignore_ascii_case, min_row_len) = query;
         let cp = self.fp.const_prefix();
         let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
-        let nfa_window = if is_exact {
-            needle
+        let (win_off, nfa_window) = if is_exact {
+            (0usize, needle)
         } else {
-            let Some(win) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case) else {
+            let Some(sel) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case) else {
                 return;
             };
-            win
+            sel
         };
         let cp_contains_window =
             !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case);
@@ -623,14 +623,14 @@ impl FramedScan<'_> {
                             let finder = PreparedSubstring::<true>::new(needle);
                             dispatch!(Level::new(), simd => {
                                 self.run_direct_nfa_group_loop_verified(
-                                    &base_cfg, (lens, sym_view), needle.len(), finder.scanner(simd), out,
+                                    &base_cfg, (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out,
                                 );
                             });
                         } else {
                             let finder = PreparedSubstring::<false>::new(needle);
                             dispatch!(Level::new(), simd => {
                                 self.run_direct_nfa_group_loop_verified(
-                                    &base_cfg, (lens, sym_view), needle.len(), finder.scanner(simd), out,
+                                    &base_cfg, (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out,
                                 );
                             });
                         }
@@ -659,14 +659,18 @@ impl FramedScan<'_> {
         let cp = self.fp.const_prefix();
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
-        let max_active = self.max_active_rows();
 
         self.fp.with_symbol_table(symbol_table, |table| {
             // Building an `NfaFilter` walks every byte of all `S` symbols (~12 * S ops). When the
-            // active row count is tiny (`active_rows * 16 < S`, e.g. 4 KiB pages or narrow
-            // `with_row_range`), decoding only active rows + hoisted SIMD scan skips both
-            // `present_bytes` materialization and the `O(S)` NFA build.
-            if max_active.saturating_mul(16) < usize::from(table.symbol_count()) {
+            // active row count is tiny (`active_rows * 16 < S`, e.g. 4 KiB pages, narrow
+            // `with_row_range`, or sparse `selection_mask` from a prior predicate), decoding only
+            // active rows + hoisted SIMD scan skips both `present_bytes` and the `O(S)` NFA build.
+            let nfa_min_rows = usize::from(table.symbol_count()).div_ceil(16);
+            let active_capped = self.active_rows_capped(nfa_min_rows);
+            if active_capped == 0 {
+                return;
+            }
+            if active_capped < nfa_min_rows {
                 if ignore_ascii_case {
                     self.scan_direct_symbol_contains_rows::<true>(
                         (table, cp),
@@ -705,7 +709,7 @@ impl FramedScan<'_> {
         self,
         cfg: &NfaScanBase<'_>,
         views: (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
-        nlen: usize,
+        (win_off, nlen): (usize, usize),
         scanner: SimdSubstringScanner<'_, S, CI>,
         out: &mut [u64],
     ) {
@@ -717,43 +721,46 @@ impl FramedScan<'_> {
             row_buf.resize(cp.len() + PAD, 0);
             row_buf[..cp.len()].copy_from_slice(cp);
         }
-        let local_min_toks = nlen.saturating_mul(2).saturating_add(1);
         self.run_direct_nfa_group_loop((cfg, false), views, out, |stream, rlen, toks, hit_tok| {
-            // On long rows, decode only the local `<= 2*nlen + 1` token neighborhood around
-            // `hit_tok` first (every symbol token emits >= 1 byte, so any full `needle` match
-            // containing the NFA window ending at `hit_tok` lies strictly inside this slice).
+            // Decode only the exact byte-bounded local token neighborhood around `hit_tok` first
+            // (`win_off + 15` bytes before `hit_tok`, `nlen - win_off - 16` bytes after `hit_tok`).
             // On a miss, fall through to full-row decode so later occurrences cannot be missed.
-            if let Some(hit_tok) = hit_tok
-                && toks.end - toks.start > local_min_toks
-            {
-                let local_start = hit_tok.saturating_sub(nlen).max(toks.start);
-                let local_end = hit_tok.saturating_add(nlen + 1).min(toks.end);
-                let max_decoded = if table.has_long_prefixes() {
-                    rlen - cp.len()
-                } else {
-                    (local_end - local_start)
-                        .saturating_mul(PAD)
-                        .min(rlen - cp.len())
-                };
-                let need = cp.len() + max_decoded + PAD;
-                if row_buf.len() < need {
-                    row_buf.resize(need, 0);
-                    if !cp.is_empty() {
-                        row_buf[..cp.len()].copy_from_slice(cp);
-                    }
-                }
-                let written = table.decode_random_access_tokens::<false>(
+            if let Some(hit_tok) = hit_tok {
+                let local = local_verify_token_window(
+                    table,
                     stream,
-                    local_start..local_end,
-                    &mut row_buf[cp.len()..need],
+                    toks.clone(),
+                    hit_tok,
+                    (win_off, nlen),
                 );
-                let start_off = if local_start == toks.start {
-                    0
-                } else {
-                    cp.len()
-                };
-                if scanner.contains(&row_buf[start_off..cp.len() + written]) {
-                    return true;
+                if local.end - local.start < toks.end - toks.start {
+                    let max_decoded = if table.has_long_prefixes() {
+                        rlen - cp.len()
+                    } else {
+                        (local.end - local.start)
+                            .saturating_mul(PAD)
+                            .min(rlen - cp.len())
+                    };
+                    let need = cp.len() + max_decoded + PAD;
+                    if row_buf.len() < need {
+                        row_buf.resize(need, 0);
+                        if !cp.is_empty() {
+                            row_buf[..cp.len()].copy_from_slice(cp);
+                        }
+                    }
+                    let written = table.decode_random_access_tokens::<false>(
+                        stream,
+                        local.clone(),
+                        &mut row_buf[cp.len()..need],
+                    );
+                    let start_off = if local.start == toks.start {
+                        0
+                    } else {
+                        cp.len()
+                    };
+                    if scanner.contains(&row_buf[start_off..cp.len() + written]) {
+                        return true;
+                    }
                 }
             }
             if row_buf.len() < rlen + PAD {
@@ -831,9 +838,9 @@ impl FramedScan<'_> {
                 continue;
             }
             // Group-wide resumable scan assumes each row enters from `state == 0` and `cp` does not
-            // already contain the 16-byte NFA window. Require `> 4` active lanes (~6% of a 64-row
-            // group) so sparse selection masks scan only the few active rows rather than all 64.
-            if cfg.init_state == 0 && !cfg.cp_contains_window && active.count_ones() > 4 {
+            // already contain the 16-byte NFA window. Require `> 16` active lanes (>25% of a 64-row
+            // group) so sparse selection masks scan only active rows rather than all 64.
+            if cfg.init_state == 0 && !cfg.cp_contains_window && active.count_ones() > 16 {
                 // For interior groups, `TOK_LENS.group_cum` gives the exact token span in O(1),
                 // letting us skip both `TOK_LENS` and `ROW_LENS` unpacking when the group has no
                 // NFA hits.
@@ -894,6 +901,34 @@ impl FramedScan<'_> {
             *out_word = bits;
         }
     }
+}
+
+#[inline]
+fn local_verify_token_window(
+    table: &SymbolTable,
+    stream: &[u8],
+    toks: Range<usize>,
+    hit_tok: usize,
+    (win_off, nlen): (usize, usize),
+) -> Range<usize> {
+    // The 16-byte NFA window ends at `needle[win_off + 15]`, which lies inside `hit_tok`.
+    // Walk backward until at least `win_off + 15` bytes precede `hit_tok`, and forward until at
+    // least `nlen - (win_off + 16)` bytes follow `hit_tok`.
+    let need_before = win_off + NFA_PATTERN_LEN_MAX - 1;
+    let need_after = nlen.saturating_sub(win_off + NFA_PATTERN_LEN_MAX);
+    let mut local_start = hit_tok.clamp(toks.start, toks.end);
+    let mut before = 0usize;
+    while local_start > toks.start && before < need_before {
+        local_start -= 1;
+        before += table.any_phrase_len(table.token_at(stream, local_start));
+    }
+    let mut local_end = (hit_tok + 1).clamp(toks.start, toks.end);
+    let mut after = 0usize;
+    while local_end < toks.end && after < need_after {
+        after += table.any_phrase_len(table.token_at(stream, local_end));
+        local_end += 1;
+    }
+    local_start..local_end
 }
 
 #[inline]

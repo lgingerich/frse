@@ -249,11 +249,15 @@ pub(crate) const NFA_PATTERN_LEN_MAX: usize = 16;
 ///   - `START_EMIT (1)`: `emit != 0 && hit_inside == 0` (enters a partial match state).
 ///   - `START_HIT (2)`: `hit_inside != 0` (immediate match regardless of incoming state).
 /// - Bit 2 (`ANCHOR_FLAG = 4`): set iff the symbol can cover byte `anchor_pos` of a valid match.
+/// - Bit 3 (`EXIT_NONZERO_FLAG = 8`): set iff `(emit | cont_mask) != 0` (symbol can leave `state != 0`).
+/// - Bit 4 (`FINISH_FLAG = 16`): set iff `finish_mask != 0` (symbol can complete an incoming partial match).
 const START_NONE: u8 = 0;
 const START_EMIT: u8 = 1;
 const START_HIT: u8 = 2;
 const START_MASK: u8 = 0b11;
-const ANCHOR_FLAG: u8 = 0b100;
+const ANCHOR_FLAG: u8 = 0b00100;
+const EXIT_NONZERO_FLAG: u8 = 0b01000;
+const FINISH_FLAG: u8 = 0b10000;
 
 /// Bit 57 of `nfa_masks[code]`: set iff at least one byte of the symbol's phrase matches
 /// `pattern[0]` (`(char_mask[byte] & 1) != 0`). When clear and `state == 0`, stepping through
@@ -560,12 +564,30 @@ impl<'a> NfaFilter<'a> {
         anchor_idx: usize,
     ) -> Option<usize> {
         let code = usize::from(compressed[anchor_idx]);
-        if (start_flags[code] & START_MASK) >= START_HIT {
+        let anchor_flags = start_flags[code];
+        if (anchor_flags & START_MASK) >= START_HIT {
             return Some(anchor_idx);
+        }
+        // L1d neighbor pruning: if `anchor_code` cannot start a match from state 0 (`START_NONE`)
+        // and the preceding token cannot exit with non-zero state, no match can pass through here.
+        if (anchor_flags & START_MASK) == START_NONE
+            && (anchor_idx == 0
+                || (start_flags[usize::from(compressed[anchor_idx - 1])] & EXIT_NONZERO_FLAG) == 0)
+        {
+            return None;
+        }
+        if (anchor_flags & FINISH_FLAG) == 0 && anchor_idx + 1 >= compressed.len() {
+            return None;
         }
         let k = usize::from(self.anchor_pos);
         let m = usize::from(self.pattern_len);
-        let win_start = anchor_idx.saturating_sub(k);
+        let floor = anchor_idx.saturating_sub(k);
+        let mut win_start = anchor_idx;
+        while win_start > floor
+            && (start_flags[usize::from(compressed[win_start - 1])] & EXIT_NONZERO_FLAG) != 0
+        {
+            win_start -= 1;
+        }
         let win_end = (anchor_idx + m - k).min(compressed.len());
         let mut state = 0u32;
         let mut hit = 0u32;
@@ -592,13 +614,33 @@ impl<'a> NfaFilter<'a> {
         (token_start, token_end): (usize, usize),
         (anchor_idx, anchor_code): (usize, usize),
     ) -> Option<usize> {
-        if (start_flags[anchor_code] & START_MASK) >= START_HIT {
+        let anchor_flags = start_flags[anchor_code];
+        if (anchor_flags & START_MASK) >= START_HIT {
             return Some(anchor_idx);
         }
         let mask = N - 1;
+        // L1d neighbor pruning: reject in 1 byte load when `anchor_code` needs an incoming state
+        // that `anchor_idx - 1` cannot produce, or needs a following token that does not exist.
+        if (anchor_flags & START_MASK) == START_NONE
+            && (anchor_idx == token_start
+                || (start_flags[read_u12_token(payload, anchor_idx - 1) & mask]
+                    & EXIT_NONZERO_FLAG)
+                    == 0)
+        {
+            return None;
+        }
+        if (anchor_flags & FINISH_FLAG) == 0 && anchor_idx + 1 >= token_end {
+            return None;
+        }
         let k = usize::from(self.anchor_pos);
         let m = usize::from(self.pattern_len);
-        let win_start = anchor_idx.saturating_sub(k).max(token_start);
+        let floor = anchor_idx.saturating_sub(k).max(token_start);
+        let mut win_start = anchor_idx;
+        while win_start > floor
+            && (start_flags[read_u12_token(payload, win_start - 1) & mask] & EXIT_NONZERO_FLAG) != 0
+        {
+            win_start -= 1;
+        }
         let win_end = (anchor_idx + m - k).min(token_end);
         let mut state = 0u32;
         let mut hit = 0u32;
@@ -1854,18 +1896,18 @@ impl SymbolTable {
     }
 
     /// Select the rarest [`NFA_PATTERN_LEN_MAX`]-byte window of `needle` (preferring windows absent
-    /// from `cp`) in a single pass over the dictionary, returning `None` immediately when any
-    /// byte of `needle` is absent from both `cp` and the dictionary.
+    /// from `cp`) in a single pass over the dictionary, returning `Some((window_offset, window))`
+    /// or `None` immediately when any byte of `needle` is absent from both `cp` and the dictionary.
     #[must_use]
     pub(crate) fn select_rarest_nfa_window<'n>(
         &self,
         cp: &[u8],
         needle: &'n [u8],
         ignore_ascii_case: bool,
-    ) -> Option<&'n [u8]> {
+    ) -> Option<(usize, &'n [u8])> {
         let win = NFA_PATTERN_LEN_MAX;
         if needle.len() <= win {
-            return Some(needle);
+            return Some((0, needle));
         }
         let mut freq = [0u32; 256];
         let norm = |b: u8| {
@@ -1877,13 +1919,16 @@ impl SymbolTable {
         };
         let body_count = usize::from(self.body_count);
         for idx in 0..body_count {
+            // Body symbols are sorted descending by training frequency; Zipf-weight low indices
+            // so rare-in-stream bytes are preferred over hot 1-byte literals.
+            let w = 4096u32 / (narrow::<u32, _>(idx) + 16);
             let len = usize::from(self.lens_pad[idx]);
             for &b in &self.table16[idx][..len] {
-                freq[norm(b)] += 1;
+                freq[norm(b)] = freq[norm(b)].saturating_add(w);
             }
         }
         for &b in &self.prefix_bytes {
-            freq[norm(b)] += 1;
+            freq[norm(b)] = freq[norm(b)].saturating_add(1);
         }
         // Reject immediately if any byte of `needle` is absent from both the dictionary and `cp`.
         let mut cp_present = [false; 256];
@@ -1922,7 +1967,7 @@ impl SymbolTable {
                 best_off = off;
             }
         }
-        Some(&needle[best_off..best_off + win])
+        Some((best_off, &needle[best_off..best_off + win]))
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
@@ -2182,35 +2227,41 @@ impl SymbolTable {
         start_flags: &'a mut Vec<u8>,
     ) -> NfaFilter<'a> {
         let capacity = self.table_capacity();
-        nfa_masks.clear();
-        nfa_masks.resize(capacity, 0);
-        start_flags.clear();
-        start_flags.resize(capacity, START_NONE);
+        let symbol_count = usize::from(self.symbol_count());
+        // Reuse existing scratch capacity without zeroing `0..symbol_count` (overwritten below);
+        // only zero the padded tail `symbol_count..capacity`.
+        prepare_scratch_tail(nfa_masks, symbol_count, capacity, 0);
+        prepare_scratch_tail(start_flags, symbol_count, capacity, START_NONE);
         // The 32-bit NFA tracks at most the needle's last 16 bytes (`is_exact` is false beyond
         // that, and hits are verified on decoded rows); a shorter needle is used whole.
         let pattern = &needle[needle.len().saturating_sub(NFA_PATTERN_LEN_MAX)..];
         let pattern_len = pattern.len();
         let char_mask = build_nfa_char_mask(pattern, case == CaseMatch::AsciiInsensitive);
         if pattern_len == 0 {
+            nfa_masks[..symbol_count].fill(0);
+            start_flags[..symbol_count].fill(START_NONE);
             return NfaFilter::empty(nfa_masks, start_flags, char_mask);
         }
         let accept_bit = 1u32 << (pattern_len - 1);
         let state_mask = accept_bit - 1;
 
-        let symbol_count = usize::from(self.symbol_count());
         let body_count = usize::from(self.body_count);
         let mut any_start_symbol = false;
         let mut pos_counts = [0u16; NFA_PATTERN_LEN_MAX];
+        let mut pos_weights = [0u32; NFA_PATTERN_LEN_MAX];
         let mut record = |symbol_index: usize, phrase: &[u8]| {
             let (mask, start_flag) =
                 build_symbol_nfa_entry(phrase, &char_mask, pattern_len, accept_bit, state_mask);
             nfa_masks[symbol_index] = mask;
             start_flags[symbol_index] = start_flag;
             if mask != 0 {
-                any_start_symbol |= start_flag != START_NONE;
+                any_start_symbol |= (start_flag & START_MASK) != START_NONE;
+                let w = 4096u32 / (narrow::<u32, _>(symbol_index) + 16);
                 let mut cm = nfa_cover_mask(mask, pattern_len);
                 while cm != 0 {
-                    pos_counts[cm.trailing_zeros() as usize] += 1;
+                    let bit = cm.trailing_zeros() as usize;
+                    pos_counts[bit] += 1;
+                    pos_weights[bit] = pos_weights[bit].saturating_add(w);
                     cm &= cm - 1;
                 }
             }
@@ -2225,7 +2276,7 @@ impl SymbolTable {
         let anchors_info = populate_nfa_anchors(
             (nfa_masks, start_flags),
             (symbol_count, pattern_len),
-            &pos_counts,
+            (&pos_counts, &pos_weights),
             (any_start_symbol, self.width == SymbolWidth::U8),
         );
         NfaFilter {
@@ -2243,6 +2294,16 @@ impl SymbolTable {
             u12_bloom_eligible: anchors_info.u12_bloom_eligible,
         }
     }
+}
+
+#[inline(always)]
+fn prepare_scratch_tail<T: Copy>(buf: &mut Vec<T>, active: usize, capacity: usize, zero: T) {
+    if buf.len() < capacity {
+        buf.resize(capacity, zero);
+    } else {
+        buf.truncate(capacity);
+    }
+    buf[active..capacity].fill(zero);
 }
 
 struct NfaAnchorsInfo {
@@ -2273,13 +2334,28 @@ fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
 fn populate_nfa_anchors(
     (nfa_masks, start_flags): (&[u64], &mut [u8]),
     (symbol_count, pattern_len): (usize, usize),
-    pos_counts: &[u16; NFA_PATTERN_LEN_MAX],
+    (pos_counts, pos_weights): (&[u16; NFA_PATTERN_LEN_MAX], &[u32; NFA_PATTERN_LEN_MAX]),
     (any_start_symbol, is_u8): (bool, bool),
 ) -> NfaAnchorsInfo {
     let mut anchor_pos = 0usize;
     let mut min_count = u16::MAX;
-    for (k, &count) in pos_counts.iter().enumerate().take(pattern_len) {
-        if count < min_count {
+    let mut best_score = u32::MAX;
+    for k in 0..pattern_len {
+        let count = pos_counts[k];
+        if count == 0 {
+            min_count = 0;
+            anchor_pos = k;
+            break;
+        }
+        // Prefer lowest Zipf-weighted stream frequency, giving exact SIMD (`<= 4` anchors) a 2x
+        // preference over Bloom/scalar tiers.
+        let score = if count <= 4 {
+            pos_weights[k] / 2
+        } else {
+            pos_weights[k]
+        };
+        if score < best_score || (score == best_score && count < min_count) {
+            best_score = score;
             min_count = count;
             anchor_pos = k;
         }
@@ -2415,13 +2491,19 @@ fn build_symbol_nfa_entry(
         | (u64::from(shift) << 48)
         | (hit_bit << 56)
         | (u64::from(has_first_byte) << 57);
-    let start_flag = if hit_inside != 0 {
+    let mut start_flag = if hit_inside != 0 {
         START_HIT
     } else if emit != 0 {
         START_EMIT
     } else {
         START_NONE
     };
+    if (emit | cont_mask) != 0 {
+        start_flag |= EXIT_NONZERO_FLAG;
+    }
+    if finish_mask != 0 {
+        start_flag |= FINISH_FLAG;
+    }
     (mask, start_flag)
 }
 
