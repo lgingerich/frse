@@ -1925,16 +1925,13 @@ impl SymbolTable {
         };
         let body_count = usize::from(self.body_count);
         for idx in 0..body_count {
-            // Body symbols are sorted descending by training frequency; Zipf-weight low indices
-            // so rare-in-stream bytes are preferred over hot 1-byte literals.
-            let w = ZIPF_WEIGHT_NUM / (narrow::<u32, _>(idx) + 16);
             let len = usize::from(self.lens_pad[idx]);
             for &b in &self.table16[idx][..len] {
-                freq[norm(b)] = freq[norm(b)].saturating_add(w);
+                freq[norm(b)] += 1;
             }
         }
         for &b in &self.prefix_bytes {
-            freq[norm(b)] = freq[norm(b)].saturating_add(1);
+            freq[norm(b)] += 1;
         }
         // Reject immediately if any byte of `needle` is absent from both the dictionary and `cp`.
         let mut cp_present = [false; 256];
@@ -2345,7 +2342,7 @@ fn populate_nfa_anchors(
 ) -> NfaAnchorsInfo {
     let mut anchor_pos = 0usize;
     let mut min_count = u16::MAX;
-    let mut best_score = u32::MAX;
+    let mut best_key = (u8::MAX, u32::MAX, u16::MAX);
     for k in 0..pattern_len {
         let count = pos_counts[k];
         if count == 0 {
@@ -2353,15 +2350,18 @@ fn populate_nfa_anchors(
             anchor_pos = k;
             break;
         }
-        // Prefer lowest Zipf-weighted stream frequency, giving exact SIMD (`<= 4` anchors) a 2x
-        // preference over Bloom/scalar tiers.
-        let score = if count <= 4 {
-            pos_weights[k] / 2
+        // Preserve SIMD tier priority (exact `<= 4`, Bloom `<= 22`, scalar `> 22`) so Zipf
+        // weighting never demotes a SIMD-eligible anchor into scalar `scan_u12_tier_aligned8`.
+        let tier = if count <= 4 {
+            0u8
+        } else if !is_u8 && count <= 22 {
+            1u8
         } else {
-            pos_weights[k]
+            2u8
         };
-        if score < best_score || (score == best_score && count < min_count) {
-            best_score = score;
+        let key = (tier, pos_weights[k], count);
+        if key < best_key {
+            best_key = key;
             min_count = count;
             anchor_pos = k;
         }
