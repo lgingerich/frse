@@ -316,7 +316,7 @@ enum U12NfaKind<S: Simd> {
     /// `U12` tokens at a time. Used only when `pop_lo * pop_hi <= U12_BLOOM_MAX_PRODUCT`.
     Bloom(U12BloomRegs<S>),
     /// Too many anchors for the 2-projection Bloom filter; 8-way unrolled `start_flags`
-    /// OR-reduction directly over the unpacked `[u16; 256]` stack tile.
+    /// OR-reduction directly over the unpacked `[u16; 64]` stack tile.
     Scalar,
 }
 
@@ -330,8 +330,11 @@ pub(crate) struct U12NfaSimd<S: Simd> {
     kind: U12NfaKind<S>,
 }
 
-/// Stack-tile size (in `U12` tokens) for unified SIMD `U12` NFA scanning (`512 B` in L1d).
-const U12_TILE_TOKENS: usize = 256;
+/// Stack-tile size (in `U12` tokens) for unified SIMD `U12` NFA scanning (`128 B` = 2 cache lines,
+/// 4 × 16-token SIMD iterations). Small enough that early-matching rows (e.g. JSON header keys)
+/// exit after unpacking at most 64 tokens instead of 256, while still amortizing tile setup on
+/// full-row scans.
+const U12_TILE_TOKENS: usize = 64;
 
 /// Shared constants for unpacking 8 `U12` tokens (12 bytes) into `u16x8<S>`.
 #[derive(Clone, Copy)]
@@ -1240,7 +1243,7 @@ impl<'a> NfaFilter<'a> {
         }
     }
 
-    /// SIMD-accelerated `U12` NFA scan over unified `[u16; 256]` stack tiles, returning the
+    /// SIMD-accelerated `U12` NFA scan over unified `[u16; 64]` stack tiles, returning the
     /// **exact** token index (relative to `payload` token 0) where a match completes, or `None`.
     #[inline(always)]
     #[must_use]
