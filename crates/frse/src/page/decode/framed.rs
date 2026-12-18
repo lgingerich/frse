@@ -1,0 +1,1104 @@
+use std::ops::{ControlFlow, Range};
+
+use fearless_simd::{Level, Simd, dispatch};
+
+use super::RangeOut;
+use crate::codecs::radix::{
+    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
+    decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
+};
+use crate::codecs::row_lz::RowLzPayloadView;
+use crate::codecs::symbol::SymbolTable;
+use crate::errors::FrseError;
+use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout};
+use crate::page::repr::{
+    FramedPage, GroupLens, PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx,
+    RawPayloadView, SymbolPayloadView, delta16_backward_walk, for_each_packed_range_chunk,
+};
+use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::slop::{SIMD_SLOP, padded_tail_copy};
+use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::util::{narrow, u64_to_usize};
+
+// ================================================================================================
+// Framed range decoders (`Direct` and `Delta16`)
+// ================================================================================================
+
+pub(super) fn decode_framed_range(
+    fp: FramedPage<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> Result<u32, FrseError> {
+    let row_lens = fp.row_lens()?;
+    let cp = fp.const_prefix();
+    let r = (range.start as usize)..(range.end as usize);
+    let plens = fp.delta16_prefix_lens()?;
+
+    match fp.layout.residuals {
+        ResidualLayout::Empty => Ok(0),
+        ResidualLayout::Raw { payload } => {
+            let raw_view = fp.raw_view(payload)?;
+            Ok(match plens {
+                Some(plens) => decode_delta16_raw_range(raw_view, row_lens, plens, cp, r, out),
+                None => decode_direct_raw_range(raw_view, row_lens, cp, r, out),
+            })
+        }
+        ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } => {
+            let sym_view = fp.symbol_view(payload)?;
+            Ok(fp.with_symbol_table(symbol_table, |table| match plens {
+                Some(plens) => decode_delta16_symbol_range(
+                    Delta16SymSrc {
+                        table,
+                        sym_view,
+                        row_lens,
+                        plens,
+                    },
+                    cp,
+                    r,
+                    out,
+                ),
+                None => decode_direct_symbol_range(table, sym_view, row_lens, cp, r, out),
+            }))
+        }
+        ResidualLayout::Radix { .. } => fp.with_radix_ctx(|ctx| match plens {
+            None => decode_direct_radix_range(ctx, row_lens, r, out),
+            Some(plens) => decode_delta16_radix_range(ctx, row_lens, plens, r, out),
+        }),
+        ResidualLayout::RowLz { payload } => {
+            let lz_view = fp.row_lz_view(payload)?;
+            Ok(match plens {
+                None => decode_direct_row_lz_range(lz_view, row_lens, cp, r, out),
+                Some(plens) => decode_delta16_row_lz_range(lz_view, row_lens, plens, cp, r, out),
+            })
+        }
+    }
+}
+
+fn decode_direct_row_lz_range(
+    lz_view: RowLzPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let cp_len = cp.len();
+    let mut write_off = 0usize;
+    let mut out_row = 0usize;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    let mut cur = range.start;
+    while cur < range.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
+        let take = (glen - lane).min(range.end - cur);
+        for idx in lane..lane + take {
+            let rlen = rlen_buf[idx] as usize;
+            if rlen > 0 {
+                if cp_len > 0 {
+                    out.output[write_off..write_off + cp_len].copy_from_slice(cp);
+                }
+                let res_len = rlen - cp_len;
+                if res_len > 0 {
+                    lz_view.decode_span(
+                        comp_offs[idx]..comp_offs[idx + 1],
+                        &mut out.output[write_off + cp_len..write_off + rlen],
+                    );
+                }
+                write_off += rlen;
+            }
+            out_row += 1;
+            out.row_offsets[out_row] = narrow(write_off);
+        }
+        cur += take;
+    }
+    narrow(write_off)
+}
+
+fn decode_delta16_row_lz_range(
+    lz_view: RowLzPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let mut chain = Delta16Chain::new(cp, out);
+    let mut gbuf = GroupLens::new();
+    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    let mut cur = range.start;
+    while cur < range.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = gbuf.unpack(g, row_lens, Some(plens));
+        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
+        let take = (glen - lane).min(range.end - cur);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, d| {
+                    let _ = lz_view.decode_span_prefix(comp_offs[k]..comp_offs[k + 1], d);
+                },
+                |res_len, dst| {
+                    lz_view.decode_span(comp_offs[idx]..comp_offs[idx + 1], &mut dst[..res_len]);
+                },
+            );
+        }
+        cur += take;
+    }
+    chain.written_u32()
+}
+
+/// Shared output state for in-place `Delta16` forward lane chaining and tile assembly.
+pub(super) struct Delta16Chain<'a> {
+    cp: &'a [u8],
+    output: &'a mut [u8],
+    row_offsets: &'a mut [u32],
+    write_off: u64,
+    out_row: u64,
+    prev_body_start: Option<u64>,
+}
+
+impl<'a> Delta16Chain<'a> {
+    #[inline(always)]
+    pub(super) fn new(cp: &'a [u8], out: RangeOut<'a>) -> Self {
+        Self {
+            cp,
+            output: out.output,
+            row_offsets: out.row_offsets,
+            write_off: 0,
+            out_row: 0,
+            prev_body_start: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn written_u32(&self) -> u32 {
+        narrow(u64_to_usize(self.write_off))
+    }
+
+    /// Decode one `Delta16` lane into `self.output`, chaining from `prev_body_start` when
+    /// available or falling back to `O(|row|)` backward-skip for unaligned group starts.
+    /// Passes `(res_len, &mut output[body_start + plen..])` (with full trailing slack) to
+    /// `fill_suffix` so SIMD radix decoders can take their wide-store fast path.
+    #[inline(always)]
+    pub(super) fn push_lane(
+        &mut self,
+        gbuf: &GroupLens,
+        idx: usize,
+        mut fill_prefix: impl FnMut(usize, &mut [u8]),
+        fill_suffix: impl FnOnce(usize, &mut [u8]),
+    ) {
+        if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
+            self.prev_body_start = None;
+        }
+        let rlen = gbuf.rlens[idx] as usize;
+        let mut write_off = u64_to_usize(self.write_off);
+        if rlen > 0 {
+            let row_start = write_off;
+            let cp_len = self.cp.len();
+            if cp_len > 0 {
+                self.output[row_start..row_start + cp_len].copy_from_slice(self.cp);
+            }
+            let body_start = row_start + cp_len;
+            let body_len = rlen - cp_len;
+            if body_len > 0 {
+                let plen = gbuf.plens[idx] as usize;
+                let res_len = body_len - plen;
+                if plen > 0 {
+                    if let Some(pstart) = self.prev_body_start.map(u64_to_usize) {
+                        self.output.copy_within(pstart..pstart + plen, body_start);
+                    } else {
+                        let _ = delta16_backward_walk(
+                            &gbuf.rlens,
+                            &gbuf.plens,
+                            narrow(cp_len),
+                            idx,
+                            plen,
+                            |k, pk, needed| {
+                                fill_prefix(
+                                    k,
+                                    &mut self.output[body_start + pk..body_start + needed],
+                                );
+                                ControlFlow::Continue(())
+                            },
+                        );
+                    }
+                }
+                if res_len > 0 {
+                    fill_suffix(res_len, &mut self.output[body_start + plen..]);
+                }
+                self.prev_body_start = Some(body_start as u64);
+            }
+            write_off = row_start + rlen;
+            self.write_off = write_off as u64;
+        }
+        self.out_row += 1;
+        self.row_offsets[u64_to_usize(self.out_row)] = narrow(write_off);
+    }
+
+    /// Tight L1d-streaming assembly of an aligned `Delta16 + Symbol` 2-half tile.
+    pub(super) fn assemble_tile(
+        &mut self,
+        tile_start: usize,
+        tile_rlens: &[u32],
+        tile_plens: &[u32],
+        suf_bytes: &[u8],
+    ) {
+        assert!(
+            tile_start.is_multiple_of(DELTA16_GROUP_SIZE),
+            "Delta16 bulk tile must begin on a DELTA16_GROUP_SIZE leader boundary"
+        );
+        let cp_len = self.cp.len();
+        let mut suf_pos = 0usize;
+        let mut write_off = u64_to_usize(self.write_off);
+        let mut out_row = u64_to_usize(self.out_row);
+        let mut prev_body_start = self.prev_body_start.map(u64_to_usize);
+        for (idx, (&rlen_u32, &plen_u32)) in tile_rlens.iter().zip(tile_plens).enumerate() {
+            if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
+                prev_body_start = None;
+            }
+            let rlen = rlen_u32 as usize;
+            if rlen > 0 {
+                let row_start = write_off;
+                if cp_len > 0 {
+                    self.output[row_start..row_start + cp_len].copy_from_slice(self.cp);
+                }
+                let body_start = row_start + cp_len;
+                let body_len = rlen - cp_len;
+                if body_len > 0 {
+                    let plen = plen_u32 as usize;
+                    let res_len = body_len - plen;
+                    if plen > 0 {
+                        let pstart =
+                            prev_body_start.expect("aligned Delta16 group chains off previous row");
+                        self.output.copy_within(pstart..pstart + plen, body_start);
+                    }
+                    if res_len > 0 {
+                        self.output[body_start + plen..row_start + rlen]
+                            .copy_from_slice(&suf_bytes[suf_pos..suf_pos + res_len]);
+                        suf_pos += res_len;
+                    }
+                    prev_body_start = Some(body_start);
+                }
+                write_off = row_start + rlen;
+            }
+            out_row += 1;
+            self.row_offsets[out_row] = narrow(write_off);
+        }
+        assert_eq!(
+            suf_pos,
+            suf_bytes.len(),
+            "Delta16 tile assembly must consume every decoded suffix byte"
+        );
+        self.write_off = write_off as u64;
+        self.out_row = out_row as u64;
+        self.prev_body_start = prev_body_start.map(|v| v as u64);
+    }
+}
+
+fn decode_direct_raw_range(
+    raw_view: RawPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    if cp.is_empty() {
+        let raw_start = row_lens.offset_at(range.start) as usize;
+        let raw_end = row_lens.offset_at(range.end) as usize;
+        out.output[..raw_end - raw_start].copy_from_slice(&raw_view.data[raw_start..raw_end]);
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        for_each_packed_range_chunk(row_lens, range, |chunk| {
+            for &rlen in chunk {
+                write_off += rlen;
+                out_row += 1;
+                out.row_offsets[out_row] = write_off;
+            }
+        });
+        return write_off;
+    }
+    let cp_len: u32 = narrow(cp.len());
+    let mut write_off = 0usize;
+    let mut out_row = 0usize;
+    let mut row = range.start;
+    let mut len_buf = [0u32; PACKED_GROUP_SIZE];
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = row_lens.unpack_group(g, &mut len_buf);
+        let mut raw_pos = raw_view.group_offset(g, row_lens, None);
+        for &rl in &len_buf[..lane] {
+            raw_pos += RawPayloadView::row_res_len(rl, cp_len, 0);
+        }
+        let take = (glen - lane).min(range.end - row);
+        for &rlen_u32 in &len_buf[lane..lane + take] {
+            let rlen = rlen_u32 as usize;
+            if rlen > 0 {
+                out.output[write_off..write_off + cp.len()].copy_from_slice(cp);
+                let body_len = rlen - cp.len();
+                if body_len > 0 {
+                    out.output[write_off + cp.len()..write_off + rlen]
+                        .copy_from_slice(&raw_view.data[raw_pos..raw_pos + body_len]);
+                    raw_pos += body_len;
+                }
+                write_off += rlen;
+            }
+            out_row += 1;
+            out.row_offsets[out_row] = narrow(write_off);
+        }
+        row += take;
+    }
+    narrow(write_off)
+}
+
+fn decode_delta16_raw_range(
+    raw_view: RawPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let mut chain = Delta16Chain::new(cp, out);
+    let mut row = range.start;
+    let mut gbuf = GroupLens::new();
+    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen =
+            raw_view.unpack_group_offsets(g, row_lens, Some(plens), &mut gbuf, &mut raw_offs);
+        let take = (glen - lane).min(range.end - row);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, dst| dst.copy_from_slice(&raw_view.data[raw_offs[k]..raw_offs[k] + dst.len()]),
+                |res_len, dst| {
+                    dst[..res_len]
+                        .copy_from_slice(&raw_view.data[raw_offs[idx]..raw_offs[idx + 1]]);
+                },
+            );
+        }
+        row += take;
+    }
+    chain.written_u32()
+}
+
+// ================================================================================================
+// Symbol SIMD decoders (`Direct` 2-half plain, direct-to-output `const_prefix`, tiled `Delta16`)
+// ================================================================================================
+
+#[inline(never)]
+fn decode_direct_symbol_range(
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    let mut write_off = 0u32;
+    let mut out_row = 0usize;
+    for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
+        for &rlen in chunk {
+            write_off += rlen;
+            out_row += 1;
+            out.row_offsets[out_row] = write_off;
+        }
+    });
+    let total_out = write_off as usize;
+    if total_out == 0 {
+        return 0;
+    }
+    dispatch!(Level::new(), simd => {
+        if cp.is_empty() {
+            decode_direct_symbol_plain(
+                simd,
+                table,
+                sym_view,
+                range,
+                out.output,
+                out.row_offsets,
+            );
+        } else {
+            decode_direct_symbol_prefixed(simd, table, sym_view, cp, range, out);
+        }
+    });
+    write_off
+}
+
+#[inline]
+pub(super) fn decode_direct_symbol_plain<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    range: Range<usize>,
+    output: &mut [u8],
+    row_offsets: &[u32],
+) {
+    let n = range.end - range.start;
+    let total_out = row_offsets[n];
+    let midpoint = (total_out as usize >= SYMBOL_2H_MIN_BYTES && n >= 2)
+        .then(|| {
+            // Byte-balanced midpoint split over monotonic `row_offsets[..=n]` so skewed/bimodal
+            // or null-clustered pages keep both halves busy instead of draining single-stream.
+            let offs = &row_offsets[..=n];
+            let mid_row = offs.partition_point(|&off| off < total_out / 2).min(n);
+            let mid_byte = row_offsets[mid_row] as usize;
+            (mid_byte >= 128
+                && mid_byte <= output.len()
+                && (total_out as usize)
+                    .checked_sub(mid_byte)
+                    .is_some_and(|rem| rem >= 128))
+            .then_some((mid_row, mid_byte))
+        })
+        .flatten();
+    decode_symbol_2h_or_span(simd, table, sym_view, range, output, midpoint);
+}
+
+#[inline]
+pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) {
+    let mut cur_row = range.start;
+    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    table.decode_prefixed_rows_simd(
+        simd,
+        (sym_view.stream, cp),
+        (out.output, out.row_offsets),
+        |tok_offs| {
+            if cur_row >= range.end {
+                return 0;
+            }
+            let g = cur_row >> 6;
+            let lane = cur_row & 63;
+            let glen = sym_view.unpack_group_tok_offsets(g, &mut raw_offs);
+            let take = (glen - lane).min(range.end - cur_row);
+            tok_offs[..=take].copy_from_slice(&raw_offs[lane..=lane + take]);
+            cur_row += take;
+            take
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Delta16SymSrc<'a> {
+    pub(super) table: &'a SymbolTable,
+    pub(super) sym_view: SymbolPayloadView<'a>,
+    pub(super) row_lens: IndexedPackedU32<'a>,
+    pub(super) plens: IndexedPackedU32<'a>,
+}
+
+#[inline(never)]
+fn decode_delta16_symbol_range(
+    src: Delta16SymSrc<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch!(Level::new(), simd => {
+        let mut chain = Delta16Chain::new(cp, out);
+        if range.end - range.start < PACKED_GROUP_SIZE {
+            decode_delta16_symbol_lanes(simd, src, range, &mut chain);
+            return chain.written_u32();
+        }
+        // Peel any unaligned leading partial 16-row group (<= 15 rows) via the backward-skip
+        // lane path so every subsequent tile begins on a `DELTA16_GROUP_SIZE` leader boundary.
+        let aligned_start = range.start.next_multiple_of(DELTA16_GROUP_SIZE).min(range.end);
+        if aligned_start > range.start {
+            decode_delta16_symbol_lanes(simd, src, range.start..aligned_start, &mut chain);
+        }
+        decode_delta16_symbol_tiles(simd, src, aligned_start..range.end, &mut chain);
+        chain.written_u32()
+    })
+}
+
+#[inline]
+fn decode_delta16_symbol_tiles<S: Simd>(
+    simd: S,
+    src: Delta16SymSrc<'_>,
+    range: Range<usize>,
+    chain: &mut Delta16Chain<'_>,
+) {
+    let cp_len: u32 = narrow(chain.cp.len());
+    let mut tile_rlens = Vec::new();
+    let mut tile_plens = Vec::new();
+    let mut suf_scratch = Vec::new();
+    let mut row = range.start;
+    while row < range.end {
+        if range.end - row < PACKED_GROUP_SIZE {
+            decode_delta16_symbol_lanes(simd, src, row..range.end, chain);
+            break;
+        }
+        let (next_row, tile_suf) = unpack_delta16_tile_meta(
+            src.row_lens,
+            src.plens,
+            cp_len,
+            row..range.end,
+            &mut tile_rlens,
+            &mut tile_plens,
+        );
+        suf_scratch.resize(tile_suf + SIMD_SLOP, 0);
+        decode_delta16_symbol_tile(
+            simd,
+            src.table,
+            src.sym_view,
+            row..next_row,
+            (&tile_rlens, &tile_plens, cp_len),
+            &mut suf_scratch[..tile_suf + SIMD_SLOP],
+        );
+        chain.assemble_tile(row, &tile_rlens, &tile_plens, &suf_scratch[..tile_suf]);
+        row = next_row;
+    }
+}
+
+pub(super) fn decode_delta16_symbol_lanes<S: Simd>(
+    simd: S,
+    src: Delta16SymSrc<'_>,
+    range: Range<usize>,
+    chain: &mut Delta16Chain<'_>,
+) {
+    let mut row = range.start;
+    let mut gbuf = GroupLens::new();
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = gbuf.unpack(g, src.row_lens, Some(src.plens));
+        let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+        let take = (glen - lane).min(range.end - row);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, dst| {
+                    let _ = src.table.decode_prefix_exact(
+                        src.sym_view.stream,
+                        tok_offs[k]..tok_offs[k + 1],
+                        dst,
+                    );
+                },
+                |_res_len, dst| {
+                    src.table.decode_row_tokens_simd(
+                        simd,
+                        src.sym_view.stream,
+                        tok_offs[idx]..tok_offs[idx + 1],
+                        dst,
+                    );
+                },
+            );
+        }
+        row += take;
+    }
+}
+
+// ================================================================================================
+// Radix range SIMD decoders (`Direct` and `Delta16`)
+// ================================================================================================
+
+#[inline(never)]
+fn decode_direct_radix_range(
+    ctx: RadixGroupCtx<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch!(Level::new(), simd => {
+        let regs = RadixRegs::load(simd, ctx.meta);
+        if ctx.exceptions.is_none()
+            && matches!(ctx.validity, PageValidity::AllValid)
+            && let Some(const_len) = row_lens.constant_value()
+        {
+            return decode_direct_radix_const_len(simd, &regs, ctx, const_len, range, out);
+        }
+        let mut rbuf = RadixGroupBuf::new();
+        decode_direct_radix_general_tile(simd, &regs, ctx, (row_lens, &mut rbuf, range), out)
+    })
+}
+
+/// Hoist the 3-way `(RadixRegs, ParsedRadixMeta)` match above a row loop, invoking `$body` with
+/// a monomorphized `decode_row: impl FnMut(RadixRow, &mut [u8])` closure.
+macro_rules! dispatch_radix_regs {
+    ($simd:expr, $regs:expr, $ctx:expr, |$decode_row:ident| $body:expr) => {
+        match ($regs, $ctx.meta) {
+            (&RadixRegs::Nibble16(nibble), _) => {
+                let $decode_row = |row: RadixRow, target: &mut [u8]| {
+                    decode_radix_row_with(
+                        $ctx,
+                        row,
+                        target,
+                        |packed, _packed_len, res_len, dst| {
+                            decode_nibble16_simd($simd, packed, res_len, nibble, dst);
+                        },
+                    );
+                };
+                $body
+            }
+            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+                let $decode_row = |row: RadixRow, target: &mut [u8]| {
+                    decode_radix_row_with($ctx, row, target, |packed, packed_len, res_len, dst| {
+                        decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
+                    });
+                };
+                $body
+            }
+            (
+                &RadixRegs::SkeletonNibble16 { nibble, skel },
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode_row = |row: RadixRow, target: &mut [u8]| {
+                    decode_radix_row_with(
+                        $ctx,
+                        row,
+                        target,
+                        |packed, _packed_len, _res_len, dst| {
+                            skeleton.decode_row_simd($simd, packed, nibble, skel, dst);
+                        },
+                    );
+                };
+                $body
+            }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        }
+    };
+}
+
+#[inline(never)]
+pub(super) fn decode_direct_radix_const_len<S: Simd>(
+    simd: S,
+    regs: &RadixRegs<S>,
+    ctx: RadixGroupCtx<'_>,
+    const_len: u32,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+        decode_direct_radix_const_len_with(ctx, const_len, range, out, decode_row)
+    })
+}
+
+#[inline(always)]
+fn decode_direct_radix_const_len_with(
+    ctx: RadixGroupCtx<'_>,
+    const_len: u32,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
+) -> u32 {
+    let rlen = const_len as usize;
+    let pref = ctx.cp;
+    let res_len = const_len.saturating_sub(ctx.cp_len());
+    let step = if res_len > 0 {
+        ctx.meta.packed_len_for_clean_row(res_len as usize)
+    } else {
+        0
+    };
+    let mut write_off = 0usize;
+    let mut out_row = 0usize;
+    let mut row = range.start;
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let take = (PACKED_GROUP_SIZE - lane).min(range.end - row);
+        let mut pstart = ctx.radix_view.group_packed_offset(g) + lane * step;
+        for offset in 0..take {
+            if rlen > 0 {
+                if !pref.is_empty() {
+                    out.output[write_off..write_off + pref.len()].copy_from_slice(pref);
+                }
+                if res_len > 0 {
+                    let pend = pstart + step;
+                    decode_row(
+                        RadixRow {
+                            id: narrow(row + offset),
+                            span: (narrow(pstart), narrow(pend)),
+                            res_len,
+                        },
+                        &mut out.output[write_off + pref.len()..],
+                    );
+                    pstart = pend;
+                }
+                write_off += rlen;
+            }
+            out_row += 1;
+            out.row_offsets[out_row] = narrow(write_off);
+        }
+        row += take;
+    }
+    narrow(write_off)
+}
+
+#[inline(never)]
+fn decode_delta16_radix_range(
+    ctx: RadixGroupCtx<'_>,
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch!(Level::new(), simd => {
+        let regs = RadixRegs::load(simd, ctx.meta);
+        let mut rbuf = RadixGroupBuf::new();
+        decode_delta16_radix_tile(simd, &regs, ctx, (row_lens, plens, &mut rbuf, range), out)
+    })
+}
+
+#[inline(never)]
+pub(super) fn decode_delta16_radix_tile<S: Simd>(
+    simd: S,
+    regs: &RadixRegs<S>,
+    ctx: RadixGroupCtx<'_>,
+    (row_lens, plens, rbuf, range): (
+        IndexedPackedU32<'_>,
+        IndexedPackedU32<'_>,
+        &mut RadixGroupBuf,
+        Range<usize>,
+    ),
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+        decode_delta16_radix_tile_with(ctx, (row_lens, plens, rbuf, range), out, decode_row)
+    })
+}
+
+#[inline(always)]
+fn decode_delta16_radix_tile_with(
+    ctx: RadixGroupCtx<'_>,
+    (row_lens, plens, rbuf, range): (
+        IndexedPackedU32<'_>,
+        IndexedPackedU32<'_>,
+        &mut RadixGroupBuf,
+        Range<usize>,
+    ),
+    out: RangeOut<'_>,
+    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
+) -> u32 {
+    let mut chain = Delta16Chain::new(ctx.cp, out);
+    let mut row = range.start;
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = rbuf.unpack(ctx, g, row_lens, Some(plens));
+        let base = g * PACKED_GROUP_SIZE;
+        let take = (glen - lane).min(range.end - row);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &rbuf.lens,
+                idx,
+                |k, dst| ctx.decode_row_prefix(base + k, rbuf.spans[k], dst),
+                |res_len, dst| {
+                    decode_row(
+                        RadixRow {
+                            id: narrow(base + idx),
+                            span: rbuf.spans[idx],
+                            res_len: narrow(res_len),
+                        },
+                        dst,
+                    );
+                },
+            );
+        }
+        row += take;
+    }
+    chain.written_u32()
+}
+
+// ================================================================================================
+// Shared tiled 2-half `Symbol` and SIMD `Radix` decode helpers (shared with `page::filter`)
+// ================================================================================================
+
+/// Minimum decoded suffix bytes to amortize 2-half SIMD dispatch (`decode_two_half`):
+/// `2 * 256 B` guarantees each half enters the 128B fast-quad window loop for multiple iterations
+/// even on 16-byte phrases.
+pub(in crate::page) const SYMBOL_2H_MIN_BYTES: usize = 512;
+/// Target per-tile scratch byte cap for tiled 2-half symbol suffix decoding (`Delta16 +
+/// Symbol`): keeps `<= 1 MiB` pages in a single 2-half pass while bounding peak scratch memory
+/// and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB pages.
+const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 1024 * 1024;
+/// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`16K * 8 B = 128 KiB` for
+/// `tile_rlens` + `tile_plens`, keeping metadata L2-hot on 122K-row+ groups while decoding all
+/// `<= 16K`-row pages in one pass).
+const DELTA16_TILE_ROWS_MAX: usize = 16_384;
+
+#[inline(never)]
+pub(in crate::page) fn decode_symbol_2h_or_span<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    rows: Range<usize>,
+    dst: &mut [u8],
+    midpoint: Option<(usize, usize)>,
+) {
+    if dst.is_empty() {
+        return;
+    }
+    let tok_start = sym_view.tok_counts.offset_at(rows.start) as usize;
+    let tok_end = sym_view.tok_counts.offset_at(rows.end) as usize;
+    if dst.len() >= SYMBOL_2H_MIN_BYTES
+        && let Some((mid_row, mid_byte)) = midpoint
+    {
+        let tok_mid = sym_view.tok_counts.offset_at(rows.start + mid_row) as usize;
+        assert!(
+            tok_start <= tok_mid && tok_mid <= tok_end && mid_byte <= dst.len(),
+            "decode_symbol_2h_or_span requires monotonic token/byte midpoint within span"
+        );
+        let (s0, s1) = dst.split_at_mut(mid_byte);
+        let halves = [(tok_start..tok_mid, s0), (tok_mid..tok_end, s1)];
+        if table.has_long_prefixes() {
+            table.decode_two_half_long_prefix(simd, sym_view.stream, halves);
+        } else {
+            table.decode_two_half(simd, sym_view.stream, halves);
+        }
+    } else if table.has_long_prefixes() {
+        table.decode_tokens_long_prefix_simd(simd, sym_view.stream, tok_start..tok_end, dst);
+    } else {
+        table.decode_tokens_simd(simd, sym_view.stream, tok_start..tok_end, dst);
+    }
+}
+
+/// Decode one `Delta16 + Symbol` tile's suffixes (`rows`) into `dst` using 2-half SIMD when
+/// the tile spans at least one full 64-row group.
+#[inline(never)]
+pub(in crate::page) fn decode_delta16_symbol_tile<S: Simd>(
+    simd: S,
+    table: &SymbolTable,
+    sym_view: SymbolPayloadView<'_>,
+    rows: Range<usize>,
+    (tile_rlens, tile_plens, cp_len): (&[u32], &[u32], u32),
+    dst: &mut [u8],
+) {
+    let n = rows.end - rows.start;
+    let midpoint = (dst.len() >= SYMBOL_2H_MIN_BYTES && n >= PACKED_GROUP_SIZE)
+        .then(|| {
+            let mid_row = (n / 2) & !(DELTA16_GROUP_SIZE - 1);
+            let mid_byte =
+                delta16_slice_suffix_bytes(&tile_rlens[..mid_row], &tile_plens[..mid_row], cp_len);
+            (mid_byte >= 128 && dst.len() - mid_byte >= 128).then_some((mid_row, mid_byte))
+        })
+        .flatten();
+    decode_symbol_2h_or_span(simd, table, sym_view, rows, dst, midpoint);
+}
+
+/// Unpack `row_lens` and `plens` for one L2-bounded tile starting at `rows.start` (aligned to
+/// `DELTA16_GROUP_SIZE`), returning `(next_row, total_suffix_bytes)`.
+pub(in crate::page) fn unpack_delta16_tile_meta(
+    row_lens: IndexedPackedU32<'_>,
+    plens: IndexedPackedU32<'_>,
+    cp_len: u32,
+    rows: Range<usize>,
+    tile_rlens: &mut Vec<u32>,
+    tile_plens: &mut Vec<u32>,
+) -> (usize, usize) {
+    tile_rlens.clear();
+    tile_plens.clear();
+    let mut gbuf = GroupLens::new();
+    let mut cur = rows.start;
+    let mut tile_suf = 0usize;
+    while cur < rows.end {
+        let g = cur >> 6;
+        let lane = cur & 63;
+        let glen = gbuf.unpack(g, row_lens, Some(plens));
+        let take = (glen - lane).min(rows.end - cur);
+        let rslice = &gbuf.rlens[lane..lane + take];
+        let pslice = &gbuf.plens[lane..lane + take];
+        tile_rlens.extend_from_slice(rslice);
+        tile_plens.extend_from_slice(pslice);
+        tile_suf += delta16_slice_suffix_bytes(rslice, pslice, cp_len);
+        cur += take;
+        let at_cap = tile_rlens.len() >= DELTA16_TILE_ROWS_MAX
+            || (tile_rlens.len() >= PACKED_GROUP_SIZE && tile_suf >= SYMBOL_SCRATCH_TILE_BYTES_MAX);
+        if at_cap && rows.end - cur >= PACKED_GROUP_SIZE {
+            break;
+        }
+    }
+    (cur, tile_suf)
+}
+
+#[inline]
+pub(in crate::page) fn delta16_slice_suffix_bytes(
+    rlens: &[u32],
+    plens: &[u32],
+    cp_len: u32,
+) -> usize {
+    rlens
+        .iter()
+        .zip(plens)
+        .map(|(&rl, &pl)| RawPayloadView::row_res_len(rl, cp_len, pl))
+        .sum()
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::page) struct RadixRow {
+    pub(in crate::page) id: u32,
+    pub(in crate::page) span: (u32, u32),
+    pub(in crate::page) res_len: u32,
+}
+
+pub(in crate::page) enum RadixRegs<S: Simd> {
+    Nibble16(NibbleSimdRegisters<S>),
+    SkeletonNibble16 {
+        nibble: NibbleSimdRegisters<S>,
+        skel: SkeletonSimdRegisters<S>,
+    },
+    Radix64(Radix64SimdRegisters<S>),
+}
+
+impl<S: Simd> RadixRegs<S> {
+    pub(in crate::page) fn load(simd: S, meta: &ParsedRadixMeta) -> Self {
+        match meta {
+            ParsedRadixMeta::Nibble16 { alphabet } => {
+                Self::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
+            }
+            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => Self::SkeletonNibble16 {
+                nibble: NibbleSimdRegisters::load(simd, alphabet),
+                skel: SkeletonSimdRegisters::load(simd, skeleton),
+            },
+            ParsedRadixMeta::Radix64 { alphabet } => {
+                Self::Radix64(Radix64SimdRegisters::load(simd, alphabet))
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::page) fn decode_row(
+        &self,
+        simd: S,
+        ctx: RadixGroupCtx<'_>,
+        row: RadixRow,
+        target: &mut [u8],
+    ) {
+        decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| match (
+            self, ctx.meta,
+        ) {
+            (&Self::Nibble16(nibble), _) => {
+                decode_nibble16_simd(simd, packed, res_len, nibble, dst);
+            }
+            (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+                decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
+            }
+            (
+                &Self::SkeletonNibble16 { nibble, skel },
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                skeleton.decode_row_simd(simd, packed, nibble, skel, dst);
+            }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        });
+    }
+}
+
+#[inline(always)]
+fn decode_radix_row_with(
+    ctx: RadixGroupCtx<'_>,
+    row: RadixRow,
+    target: &mut [u8],
+    simd_decode: impl FnOnce(&[u8], usize, usize, &mut [u8]),
+) {
+    let (pstart, pend) = (row.span.0 as usize, row.span.1 as usize);
+    let res_len = row.res_len as usize;
+    if pstart == pend {
+        if let Some(raw_exc) = ctx.exceptions.and_then(|e| e.get(row.id)) {
+            target[..raw_exc.len()].copy_from_slice(raw_exc);
+        }
+        return;
+    }
+    let payload = ctx.radix_view.payload;
+    let packed_len = pend - pstart;
+    if res_len + SIMD_SLOP <= target.len() {
+        if pstart + SIMD_SLOP <= payload.len() {
+            simd_decode(&payload[pstart..], packed_len, res_len, target);
+        } else {
+            // `pend <= payload.len() < pstart + SIMD_SLOP`, so `packed_len < 64` and a 96-byte
+            // zero-padded stack copy gives >= 33 B of tail headroom for SIMD loads on tiny pages
+            // and the final rows of any Radix page.
+            let padded = padded_tail_copy::<96>(&payload[pstart..pend]);
+            simd_decode(&padded, packed_len, res_len, target);
+        }
+    } else {
+        decode_radix_row_scalar(ctx.meta, &payload[pstart..pend], &mut target[..res_len]);
+    }
+}
+
+#[inline]
+pub(super) fn decode_radix_row_scalar(meta: &ParsedRadixMeta, packed: &[u8], target: &mut [u8]) {
+    match meta {
+        ParsedRadixMeta::Nibble16 { alphabet } => {
+            decode_nibble16_scalar(packed, target.len(), alphabet, target);
+        }
+        ParsedRadixMeta::Radix64 { alphabet } => {
+            decode_radix64_scalar(packed, target.len(), alphabet, target);
+        }
+        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+            skeleton.decode_row_scalar(packed, alphabet, target);
+        }
+    }
+}
+
+pub(super) fn decode_direct_radix_general_tile<S: Simd>(
+    simd: S,
+    regs: &RadixRegs<S>,
+    ctx: RadixGroupCtx<'_>,
+    (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
+    out: RangeOut<'_>,
+) -> u32 {
+    dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
+        decode_direct_radix_general_tile_with(ctx, (row_lens, rbuf, range), out, decode_row)
+    })
+}
+
+#[inline(always)]
+fn decode_direct_radix_general_tile_with(
+    ctx: RadixGroupCtx<'_>,
+    (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
+    out: RangeOut<'_>,
+    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
+) -> u32 {
+    let mut write_off = 0usize;
+    let mut out_row = 0usize;
+    let mut row = range.start;
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = rbuf.unpack(ctx, g, row_lens, None);
+        let take = (glen - lane).min(range.end - row);
+        for offset in 0..take {
+            let idx = lane + offset;
+            let rlen = rbuf.lens.rlens[idx] as usize;
+            if rlen > 0 {
+                let pref = ctx.cp;
+                if !pref.is_empty() {
+                    out.output[write_off..write_off + pref.len()].copy_from_slice(pref);
+                }
+                let res_len = rbuf.res_lens[idx];
+                if res_len > 0 {
+                    decode_row(
+                        RadixRow {
+                            id: narrow(row + offset),
+                            span: rbuf.spans[idx],
+                            res_len,
+                        },
+                        &mut out.output[write_off + pref.len()..],
+                    );
+                }
+                write_off += rlen;
+            }
+            out_row += 1;
+            out.row_offsets[out_row] = narrow(write_off);
+        }
+        row += take;
+    }
+    narrow(write_off)
+}

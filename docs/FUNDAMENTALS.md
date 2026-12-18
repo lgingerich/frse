@@ -372,7 +372,7 @@ Two codecs pack sub-byte-aligned units continuously in little-endian bit order:
 
 *(For the exact `FRSE` v1 compact `16 + 4*k`-byte binary header, bitmask section directory, canonical validation rules, and golden vectors defined in [`src/page/layout.rs`](../crates/frse/src/page/layout.rs), see [WIRE_FORMAT.md](WIRE_FORMAT.md).)*
 
-A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/page/layout.rs`](../crates/frse/src/page/layout.rs), [`src/page/decode.rs`](../crates/frse/src/page/decode.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **zero-copy wire opening (`FrsePage::open` / `open_trusted`)** and **materialization (`decode().all` / `range` / `indices` / `row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
+A naive decoder would simply invert Stage 2 then Stage 1 one row at a time. FRSE's decoder ([`src/page/layout.rs`](../crates/frse/src/page/layout.rs), [`src/page/decode/`](../crates/frse/src/page/decode/mod.rs), [`src/codecs/symbol/decode.rs`](../crates/frse/src/codecs/symbol/decode.rs), [`src/codecs/radix/decode.rs`](../crates/frse/src/codecs/radix/decode.rs)) is split into **zero-copy wire opening (`FrsePage::open` / `open_trusted`)** and **materialization (`decode().all` / `range` / `indices` / `row`)**, using several non-obvious techniques to reach multi-GB/s throughput in 100% safe Rust.
 
 ### A. What Happens Upfront in `FrsePage::open()` vs `open_trusted()`
 
@@ -457,7 +457,7 @@ Instead of unpacking nibbles or 6-bit fields character-by-character, all three r
 
 #### 6. Two-Pass PFOR Patching & Exponential Constant-Run Doubling
 - **Deferred PFOR exception patching:** During the uniform SIMD decode loop of `Nibble16`, `SkeletonNibble16`, or `Radix64`, an exception or `NULL` row simply has `ps == pe` (0 compressed bytes) and is skipped without touching `RadixExceptions`. Once all rows finish, the post-pass iterates only the few outlier entries and copies their raw bytes into place.
-- **`WholeDictionary` constant-run doubling:** When a 64-row mini-block is `GroupKind::Constant(c)`, [`src/page/decode.rs`](../crates/frse/src/page/decode.rs) copies the string once and then uses `copy_within` doubling (`1 → 2 → 4 → 8 → 16 → 32 → 64`), filling 64 rows in `6` vectorized copies instead of `64`.
+- **`WholeDictionary` constant-run doubling:** When a 64-row mini-block is `GroupKind::Constant(c)`, [`src/page/decode/whole_dict.rs`](../crates/frse/src/page/decode/whole_dict.rs) copies the string once and then uses `copy_within` doubling (`1 → 2 → 4 → 8 → 16 → 32 → 64`), filling 64 rows in `6` vectorized copies instead of `64`.
 
 ---
 
@@ -469,7 +469,7 @@ Random access takes a specialized low-latency path rather than reusing the bulk 
 2. **`Direct + Symbol` ultra-fast path:** Reads `[tok_start..tok_end]` from the `IndexedPackedU32` token-offset directory and runs `symbol_table.decode_ra_tokens` directly into `dst` (handling optional `const_prefix` or Token-0 `LongPrefix`).
 3. **`Delta16` backward-skip reconstruction (`O(|row_r|)`):** Within row `r`'s 16-row restart group, walks `prefix_lens` backward to find the minimal suffix segments contributing bytes to `row[r]` and decodes only those segments straight into their target spans in `dst`.
 4. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
-5. **Vectorized range & take (`range`, `indices`, `mask` in [`src/page/decode.rs`](../crates/frse/src/page/decode.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.
+5. **Vectorized range & take (`range`, `indices`, `mask` in [`src/page/decode/`](../crates/frse/src/page/decode/mod.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.
 
 ---
 
