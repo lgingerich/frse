@@ -6,8 +6,6 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u32x4};
-
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::symbol::{SymbolTable, read_u12_token};
 use crate::codecs::{BetweenVerdict, Verdict};
@@ -120,54 +118,31 @@ impl LenRange {
         rlen >= self.min && rlen <= self.max_incl
     }
 
-    /// Scalar bit-extraction path for very sparse active masks (`<= 4` active lanes in a 64-row
-    /// group, where scalar touches at most 4 elements vs 16 `u32x4` loads).
     #[inline(always)]
-    fn filter_active_scalar(self, mut active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
-        let mut cand = 0u64;
-        while active != 0 {
-            let lane = active.trailing_zeros() as usize;
-            active &= active - 1;
-            if self.matches(rlen_buf[lane]) {
-                cand |= 1u64 << lane;
-            }
-        }
-        cand
-    }
-
-    #[inline(always)]
-    pub(super) fn filter_active_simd<S: Simd>(
-        self,
-        simd: S,
-        active: u64,
-        rlen_buf: &[u32; PACKED_GROUP_SIZE],
-    ) -> u64 {
+    pub(super) fn filter_active(self, active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
         if self.is_any() {
             return active;
         }
         if active == 0 {
             return 0;
         }
-        // Crossover: 16 `u32x4` loads + bitmask packs (~12-16 cycles) beats scalar bit extraction
-        // once more than 4 lanes are active; at `<= 4` lanes (e.g. 1% selection mask) scalar only
-        // touches those 1..=4 elements.
-        if active.count_ones() <= 4 {
-            return self.filter_active_scalar(active, rlen_buf);
-        }
-        let span = self.max_incl - self.min;
+        let lo = self.min;
+        let span = self.max_incl - lo;
         let mut bits = 0u64;
         if span == 0 {
-            let target = u32x4::splat(simd, self.min);
-            for (q, chunk) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
-                let m = u32x4::from_slice(simd, chunk).simd_eq(target).to_bitmask() & 0x0F;
+            for (q, &[a, b, c, d]) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
+                let m = u64::from(a == lo)
+                    | (u64::from(b == lo) << 1)
+                    | (u64::from(c == lo) << 2)
+                    | (u64::from(d == lo) << 3);
                 bits |= m << (q * 4);
             }
         } else {
-            let lo_v = u32x4::splat(simd, self.min);
-            let span_v = u32x4::splat(simd, span);
-            for (q, chunk) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
-                let v = u32x4::from_slice(simd, chunk);
-                let m = (v - lo_v).simd_le(span_v).to_bitmask() & 0x0F;
+            for (q, &[a, b, c, d]) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
+                let m = u64::from(a.wrapping_sub(lo) <= span)
+                    | (u64::from(b.wrapping_sub(lo) <= span) << 1)
+                    | (u64::from(c.wrapping_sub(lo) <= span) << 2)
+                    | (u64::from(d.wrapping_sub(lo) <= span) << 3);
                 bits |= m << (q * 4);
             }
         }
@@ -834,30 +809,28 @@ impl<'a> FramedScan<'a> {
             }
             return Ok(());
         }
-        dispatch!(Level::new(), simd => {
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            match lens.unpack_group_for_range(
+                g,
+                len_range.min,
+                len_range.max_incl,
+                false,
+                &mut rlen_buf,
+            ) {
+                GroupRangeMatch::None => {}
+                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
+                    *out_word = active;
                 }
-                match lens.unpack_group_for_range(
-                    g,
-                    len_range.min,
-                    len_range.max_incl,
-                    false,
-                    &mut rlen_buf,
-                ) {
-                    GroupRangeMatch::None => {}
-                    GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
-                        *out_word = active;
-                    }
-                    GroupRangeMatch::Partial => {
-                        *out_word = len_range.filter_active_simd(simd, active, &rlen_buf);
-                    }
+                GroupRangeMatch::Partial => {
+                    *out_word = len_range.filter_active(active, &rlen_buf);
                 }
             }
-        });
+        }
         Ok(())
     }
 
@@ -938,15 +911,12 @@ impl<'a> FramedScan<'a> {
                     } else {
                         None
                     };
-                    dispatch!(Level::new(), simd => {
-                        self.scan_direct_symbol_last_verdicts_simd(
-                            simd,
-                            (lens, sym_view, table, verdicts),
-                            len_range,
-                            out,
-                            (&mut precheck, &mut check_undecided),
-                        );
-                    });
+                    self.scan_direct_symbol_last_verdicts_inner(
+                        (lens, sym_view, table, verdicts),
+                        len_range,
+                        out,
+                        (&mut precheck, &mut check_undecided),
+                    );
                 },
             );
         });
@@ -954,9 +924,8 @@ impl<'a> FramedScan<'a> {
     }
 
     #[inline(always)]
-    fn scan_direct_symbol_last_verdicts_simd<S: Simd>(
+    fn scan_direct_symbol_last_verdicts_inner(
         self,
-        simd: S,
         (lens, sym_view, table, verdicts): (
             IndexedPackedU32<'_>,
             crate::page::repr::SymbolPayloadView<'_>,
@@ -977,8 +946,7 @@ impl<'a> FramedScan<'a> {
             if active == 0 {
                 continue;
             }
-            let mut cand =
-                unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut rlen_buf);
+            let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
             if cand == 0 {
                 continue;
             }
@@ -1012,8 +980,7 @@ impl<'a> FramedScan<'a> {
 }
 
 #[inline(always)]
-pub(super) fn unpack_group_and_filter_len<S: Simd>(
-    simd: S,
+pub(super) fn unpack_group_and_filter_len(
     lens: IndexedPackedU32<'_>,
     len_range: LenRange,
     g: usize,
@@ -1027,7 +994,7 @@ pub(super) fn unpack_group_and_filter_len<S: Simd>(
     match lens.unpack_group_for_range(g, len_range.min, len_range.max_incl, true, rlen_buf) {
         GroupRangeMatch::None => 0,
         GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => active,
-        GroupRangeMatch::Partial => len_range.filter_active_simd(simd, active, rlen_buf),
+        GroupRangeMatch::Partial => len_range.filter_active(active, rlen_buf),
     }
 }
 

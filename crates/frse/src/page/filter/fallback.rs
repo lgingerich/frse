@@ -415,22 +415,18 @@ impl FramedScan<'_> {
             }
             return Ok(());
         }
-        dispatch!(Level::new(), simd => {
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let cand =
-                    unpack_group_and_filter_len(simd, lens, matcher.lens, g, active, &mut gbuf.rlens);
-                if cand == 0 {
-                    continue;
-                }
-                let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-                *out_word =
-                    matcher.scan_direct_row_lz_word(cand, &gbuf.rlens, cp, lz_view, &comp_offs);
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
             }
-        });
+            let cand = unpack_group_and_filter_len(lens, matcher.lens, g, active, &mut gbuf.rlens);
+            if cand == 0 {
+                continue;
+            }
+            let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
+            *out_word = matcher.scan_direct_row_lz_word(cand, &gbuf.rlens, cp, lz_view, &comp_offs);
+        }
         Ok(())
     }
 
@@ -443,35 +439,32 @@ impl FramedScan<'_> {
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         let lz_view = self.fp.row_lz_view(payload)?;
-        dispatch!(Level::new(), simd => {
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let mut active =
-                    unpack_group_and_filter_len(simd, lens, len_range, g, active, &mut rlen_buf);
-                if active == 0 {
-                    continue;
-                }
-                let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-                let mut bits = 0u64;
-                while active != 0 {
-                    let lane = active.trailing_zeros() as usize;
-                    active &= active - 1;
-                    if eval_row(
-                        lz_view,
-                        comp_offs[lane]..comp_offs[lane + 1],
-                        rlen_buf[lane],
-                    ) {
-                        bits |= 1u64 << lane;
-                    }
-                }
-                *out_word = bits;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
             }
-        });
+            let mut active = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+            if active == 0 {
+                continue;
+            }
+            let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
+            let mut bits = 0u64;
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                if eval_row(
+                    lz_view,
+                    comp_offs[lane]..comp_offs[lane + 1],
+                    rlen_buf[lane],
+                ) {
+                    bits |= 1u64 << lane;
+                }
+            }
+            *out_word = bits;
+        }
         Ok(())
     }
 
