@@ -177,6 +177,8 @@ The encoder selects both stages via a `< 50 µs` zero-BPE 3-tier algebraic plann
 ## Development
 
 ```bash
+cargo run --example basic                   # quick encode, decode, and filter walkthrough
+cargo run -p frse-arrow --example arrow     # Apache Arrow StringArray / StringViewArray example
 cargo test --lib --tests                    # library and integration tests
 cargo bench --bench frse -- real --split dev # benchmark on the canonical real-world corpus (needs .bench_vendor/)
 ```
