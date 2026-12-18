@@ -2851,3 +2851,660 @@ fn page_decoder_all_views_and_range_views_match_flat_decode() {
             .is_err()
     );
 }
+
+fn reference_views_from_flat(
+    flat_data: &[u8],
+    flat_offsets: &[u32],
+    buffer_id: u32,
+) -> (Vec<u128>, bool) {
+    let mut views = Vec::with_capacity(flat_offsets.len().saturating_sub(1));
+    let mut has_outlined = false;
+    for w in flat_offsets.windows(2) {
+        let s = w[0] as usize;
+        let e = w[1] as usize;
+        let bytes = &flat_data[s..e];
+        let len = bytes.len();
+        if len <= 12 {
+            let mut raw = [0u8; 16];
+            raw[..4].copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
+            raw[4..4 + len].copy_from_slice(bytes);
+            views.push(u128::from_le_bytes(raw));
+        } else {
+            has_outlined = true;
+            let prefix = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let view = u128::from(u32::try_from(len).unwrap())
+                | (u128::from(prefix) << 32)
+                | (u128::from(buffer_id) << 64)
+                | (u128::from(w[0]) << 96);
+            views.push(view);
+        }
+    }
+    (views, has_outlined)
+}
+
+fn assert_indices_views_parity(label: &str, page: FrsePage<'_>, row_ids: &[u32], buffer_id: u32) {
+    let dec = page.decode();
+    let mut flat_data = Vec::new();
+    let mut flat_offsets = Vec::new();
+    dec.indices(row_ids, &mut flat_data, &mut flat_offsets)
+        .unwrap_or_else(|e| panic!("{label}: indices failed: {e}"));
+    let (expected_views, expected_outlined) =
+        reference_views_from_flat(&flat_data, &flat_offsets, buffer_id);
+
+    // Fresh empty buffers: also verify inline-only selections never allocate `output`.
+    let mut view_data = Vec::new();
+    let mut views = Vec::new();
+    let has_outlined = dec
+        .indices_views(row_ids, buffer_id, &mut view_data, &mut views)
+        .unwrap_or_else(|e| panic!("{label}: indices_views failed: {e}"));
+    assert_eq!(has_outlined, expected_outlined, "{label}: has_outlined");
+    assert_eq!(views, expected_views, "{label}: views bit-for-bit");
+    if has_outlined {
+        assert_eq!(view_data, flat_data, "{label}: output bytes");
+    } else {
+        assert!(view_data.is_empty(), "{label}: inline-only output cleared");
+        assert_eq!(
+            view_data.capacity(),
+            0,
+            "{label}: inline-only indices_views must not allocate output"
+        );
+    }
+
+    // Reused dirty buffers must produce identical results and clear stale bytes.
+    let mut dirty_data = vec![0xDEu8; 64];
+    let mut dirty_views = vec![0xDEAD_BEEFu128; 16];
+    let has_outlined_dirty = dec
+        .indices_views(row_ids, buffer_id, &mut dirty_data, &mut dirty_views)
+        .unwrap_or_else(|e| panic!("{label}: dirty indices_views failed: {e}"));
+    assert_eq!(has_outlined_dirty, expected_outlined, "{label}: dirty flag");
+    assert_eq!(dirty_views, expected_views, "{label}: dirty views");
+    if has_outlined_dirty {
+        assert_eq!(dirty_data, flat_data, "{label}: dirty output bytes");
+    } else {
+        assert!(dirty_data.is_empty(), "{label}: dirty inline output empty");
+    }
+}
+
+fn assert_range_views_parity(
+    label: &str,
+    page: FrsePage<'_>,
+    range: std::ops::Range<u32>,
+    buffer_id: u32,
+    expect_zero_alloc_inline: bool,
+) {
+    let dec = page.decode();
+    let mut flat_data = Vec::new();
+    let mut flat_offsets = Vec::new();
+    dec.range(range.clone(), &mut flat_data, &mut flat_offsets)
+        .unwrap_or_else(|e| panic!("{label}: range failed: {e}"));
+    let (expected_views, expected_outlined) =
+        reference_views_from_flat(&flat_data, &flat_offsets, buffer_id);
+
+    let mut view_data = Vec::new();
+    let mut views = Vec::new();
+    let has_outlined = dec
+        .range_views(range, buffer_id, &mut view_data, &mut views)
+        .unwrap_or_else(|e| panic!("{label}: range_views failed: {e}"));
+    assert_eq!(has_outlined, expected_outlined, "{label}: has_outlined");
+    assert_eq!(views, expected_views, "{label}: views bit-for-bit");
+    if has_outlined {
+        assert_eq!(view_data, flat_data, "{label}: output bytes");
+    } else {
+        assert!(view_data.is_empty(), "{label}: inline-only output cleared");
+        if expect_zero_alloc_inline {
+            assert_eq!(
+                view_data.capacity(),
+                0,
+                "{label}: O(1) inline-only range_views must not allocate output"
+            );
+        }
+    }
+}
+
+#[test]
+fn page_decoder_indices_views_parity_framed_and_edge_cases() {
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+
+    // 1. Empty / all-null / all-empty pages.
+    let empty_buf = FrseCodec::default().encode(&[] as &[&[u8]]).unwrap();
+    assert_indices_views_parity("empty_0rows", empty_buf.as_page(), &[], 0);
+    assert!(matches!(
+        empty_buf
+            .as_page()
+            .decode()
+            .indices_views(&[0], 0, &mut Vec::new(), &mut Vec::new()),
+        Err(frse::FrseError::IdOutOfBounds { id: 0 })
+    ));
+
+    let empty_rows: Vec<&[u8]> = vec![b""; 20];
+    let all_empty_buf = FrseCodec::default().encode(&empty_rows).unwrap();
+    assert_eq!(all_empty_buf.as_page().residual_mode(), ResidualMode::Empty);
+    assert_indices_views_parity("all_empty", all_empty_buf.as_page(), &[19, 0, 5, 5], 9);
+
+    let all_null_val = [0u8; 3];
+    let all_null_buf = FrseCodec::default()
+        .encode_with(EncodeInput::slices(&empty_rows).with_validity(&all_null_val))
+        .unwrap();
+    assert!(all_null_buf.as_page().all_null());
+    assert_indices_views_parity("all_null", all_null_buf.as_page(), &[10, 0, 19], 3);
+
+    // 2. Direct + Raw: mixed inline (0..=12 B) and outlined (> 12 B), including 12B->3B->0B->1B->12B.
+    let raw_storage: Vec<Vec<u8>> = vec![
+        b"123456789012".to_vec(),
+        b"xyz".to_vec(),
+        b"".to_vec(),
+        b"a".to_vec(),
+        b"abcdefghijkl".to_vec(),
+        b"high-entropy-outlined-\xF0\x9F\x9A\x80-payload-01".to_vec(),
+        b"short-12byte".to_vec(),
+        b"Z9#kL!qW8@mN2$pR5%vT7^yU0&bC4*dF".to_vec(),
+        b"hi".to_vec(),
+        b"".to_vec(), // NULL
+    ];
+    let raw_val = [0xFFu8, 0x01u8]; // row 9 is NULL
+    let raw_refs: Vec<&[u8]> = raw_storage.iter().map(Vec::as_slice).collect();
+    let raw_buf = FrseCodec::with_config(no_wd)
+        .encode_with(EncodeInput::slices(&raw_refs).with_validity(&raw_val))
+        .unwrap();
+    assert_eq!(raw_buf.as_page().anchor_mode(), AnchorMode::Direct);
+    assert_eq!(raw_buf.as_page().residual_mode(), ResidualMode::Raw);
+    assert_indices_views_parity("raw_empty_ids", raw_buf.as_page(), &[], 5);
+    assert_indices_views_parity(
+        "raw_inline_only",
+        raw_buf.as_page(),
+        &[0, 1, 2, 3, 4, 6, 8, 9, 0],
+        5,
+    );
+    assert_indices_views_parity("raw_outlined_only", raw_buf.as_page(), &[7, 5, 7], 11);
+    assert_indices_views_parity(
+        "raw_mixed",
+        raw_buf.as_page(),
+        &[9, 0, 5, 1, 2, 7, 3, 4, 8, 5],
+        42,
+    );
+
+    // Out-of-bounds id must return IdOutOfBounds without mutating caller buffers.
+    let mut keep_data = vec![1, 2, 3];
+    let mut keep_views = vec![99u128];
+    let oob =
+        raw_buf
+            .as_page()
+            .decode()
+            .indices_views(&[0, 10, 1], 0, &mut keep_data, &mut keep_views);
+    assert!(matches!(
+        oob,
+        Err(frse::FrseError::IdOutOfBounds { id: 10 })
+    ));
+    assert_eq!(keep_data, vec![1, 2, 3]);
+    assert_eq!(keep_views, vec![99u128]);
+}
+
+#[test]
+fn page_decoder_indices_views_parity_symbol_and_radix() {
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+
+    // 1. Direct + Symbol (U8 and U12) with mixed inline & outlined rows + nulls.
+    let vocab: Vec<String> = (0..420usize)
+        .map(|i| {
+            let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+            let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+            let c = char::from(b'A' + u8::try_from((i * 7) % 26).unwrap());
+            format!("{a}{b}{c}_{i:03}_tok")
+        })
+        .collect();
+    let mut st = 0x5EED_CAFE_1234_5678u64;
+    let mut next_idx = |bound: usize| -> usize {
+        st = st
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from((st >> 33) % u64::try_from(bound).unwrap()).unwrap()
+    };
+    let mut sym_storage: Vec<Vec<u8>> = Vec::with_capacity(2048);
+    let mut sym_val = vec![0xFFu8; 2048usize.div_ceil(8)];
+    for i in 0..2048usize {
+        if i % 37 == 0 {
+            sym_storage.push(Vec::new());
+            sym_val[i >> 3] &= !(1u8 << (i & 7));
+        } else if i % 11 == 0 {
+            sym_storage.push(format!("s{:03}", i % 997).into_bytes());
+        } else {
+            sym_storage.push(
+                format!(
+                    "{} {} {} {}",
+                    vocab[next_idx(vocab.len())],
+                    vocab[next_idx(vocab.len())],
+                    vocab[next_idx(vocab.len())],
+                    vocab[next_idx(vocab.len())],
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
+    let sym_u8_buf = FrseCodec::with_config(no_wd.with_symbols_max(256).unwrap())
+        .encode_with(EncodeInput::slices(&sym_refs).with_validity(&sym_val))
+        .unwrap();
+    assert_eq!(sym_u8_buf.as_page().residual_mode(), ResidualMode::Symbol);
+    let sym_u12_buf = FrseCodec::with_config(no_wd)
+        .encode_with(EncodeInput::slices(&sym_refs).with_validity(&sym_val))
+        .unwrap();
+    assert_eq!(sym_u12_buf.as_page().residual_mode(), ResidualMode::Symbol);
+    let sym_inline_ids: Vec<u32> = (0..2048u32)
+        .filter(|&i| i % 11 == 0 || i % 37 == 0)
+        .rev()
+        .take(80)
+        .collect();
+    let sym_mixed_ids: Vec<u32> = vec![2047, 0, 11, 37, 63, 64, 65, 512, 1023, 1024, 11, 2000];
+    for (name, buf) in [("sym_u8", &sym_u8_buf), ("sym_u12", &sym_u12_buf)] {
+        assert_indices_views_parity(&format!("{name}_inline"), buf.as_page(), &sym_inline_ids, 2);
+        assert_indices_views_parity(&format!("{name}_mixed"), buf.as_page(), &sym_mixed_ids, 17);
+    }
+
+    // 2. Direct + Radix (Nibble16, SkeletonNibble16, Radix64).
+    let mut rng = 0x1122_3344_5566_7788u64;
+    let hex_storage: Vec<Vec<u8>> = (0..256)
+        .map(|i| {
+            if i == 19 {
+                b"short".to_vec()
+            } else {
+                make_lcg_hex(&mut rng, 32)
+            }
+        })
+        .collect();
+    let hex_refs: Vec<&[u8]> = hex_storage.iter().map(Vec::as_slice).collect();
+    let nib_buf = FrseCodec::with_config(no_wd).encode(&hex_refs).unwrap();
+    assert_eq!(nib_buf.as_page().residual_mode(), ResidualMode::Nibble16);
+    assert_indices_views_parity("nib16_inline", nib_buf.as_page(), &[19, 19], 4);
+    assert_indices_views_parity(
+        "nib16_mixed",
+        nib_buf.as_page(),
+        &[255, 19, 0, 64, 63, 128],
+        4,
+    );
+
+    let uuid_storage: Vec<Vec<u8>> = (0..256)
+        .map(|_| {
+            let h = make_lcg_hex(&mut rng, 32);
+            let s = std::str::from_utf8(&h).unwrap();
+            format!(
+                "{}-{}-{}-{}-{}",
+                &s[0..8],
+                &s[8..12],
+                &s[12..16],
+                &s[16..20],
+                &s[20..32]
+            )
+            .into_bytes()
+        })
+        .collect();
+    let uuid_refs: Vec<&[u8]> = uuid_storage.iter().map(Vec::as_slice).collect();
+    let skel_buf = FrseCodec::with_config(no_wd).encode(&uuid_refs).unwrap();
+    assert_eq!(
+        skel_buf.as_page().residual_mode(),
+        ResidualMode::SkeletonNibble16
+    );
+    assert_indices_views_parity("skel16", skel_buf.as_page(), &[255, 17, 0, 127, 17, 64], 8);
+
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b64_storage: Vec<Vec<u8>> = (0..256)
+        .map(|_| {
+            (0..28)
+                .map(|_| {
+                    rng = rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    B64[usize::try_from((rng >> 58) & 63).unwrap()]
+                })
+                .collect()
+        })
+        .collect();
+    let b64_refs: Vec<&[u8]> = b64_storage.iter().map(Vec::as_slice).collect();
+    let r64_buf = FrseCodec::with_config(no_wd).encode(&b64_refs).unwrap();
+    assert_eq!(r64_buf.as_page().residual_mode(), ResidualMode::Radix64);
+    assert_indices_views_parity("radix64", r64_buf.as_page(), &[200, 1, 0, 255, 65, 64], 6);
+}
+
+#[test]
+fn page_decoder_indices_views_parity_delta16_row_lz_and_whole_dict() {
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+
+    // 1. Delta16 + Symbol and Delta16 + Radix.
+    let mut d16_sym_storage: Vec<String> = (0..640usize)
+        .map(|i| {
+            let g = i / 16;
+            let lane = i % 16;
+            let tag = u32::try_from(g).unwrap().wrapping_mul(0x9E37_79B9);
+            format!(
+                "https://storage.example.org/tenant-{g:03}-{tag:08x}/shard-{g:03}-{:08x}/leaf-{lane:02}-val-{}.parquet",
+                tag.rotate_left(13),
+                (i * 13) % 97
+            )
+        })
+        .collect();
+    d16_sym_storage.sort();
+    let d16_sym_refs: Vec<&[u8]> = d16_sym_storage.iter().map(String::as_bytes).collect();
+    let d16_sym_buf = FrseCodec::with_config(no_wd).encode(&d16_sym_refs).unwrap();
+    assert_eq!(d16_sym_buf.as_page().anchor_mode(), AnchorMode::Delta16);
+    assert_eq!(d16_sym_buf.as_page().residual_mode(), ResidualMode::Symbol);
+    assert_indices_views_parity(
+        "delta16_symbol",
+        d16_sym_buf.as_page(),
+        &[639, 15, 0, 16, 17, 31, 63, 64, 300, 17],
+        12,
+    );
+
+    let mut d16_rad_storage: Vec<String> = (0..512usize)
+        .map(|i| {
+            let bucket = i / 8;
+            let mix = (i as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0x1234_5678_9ABC_DEF0);
+            let digits = format!("{mix:020}{:04}", (mix >> 17) % 10_000);
+            let len = 20 + (i % 5);
+            format!("aaaa-{bucket:03}-bbbb-{bucket:04}-cccc-{}", &digits[..len])
+        })
+        .collect();
+    d16_rad_storage.sort();
+    let d16_rad_refs: Vec<&[u8]> = d16_rad_storage.iter().map(String::as_bytes).collect();
+    let d16_rad_buf = FrseCodec::with_config(no_wd).encode(&d16_rad_refs).unwrap();
+    assert_eq!(d16_rad_buf.as_page().anchor_mode(), AnchorMode::Delta16);
+    assert_eq!(
+        d16_rad_buf.as_page().residual_mode(),
+        ResidualMode::Nibble16
+    );
+    assert_indices_views_parity(
+        "delta16_radix",
+        d16_rad_buf.as_page(),
+        &[511, 15, 16, 1, 0, 257, 15],
+        13,
+    );
+
+    // 2. RowLz (long repetitive JSON records).
+    let lz_storage: Vec<Vec<u8>> = (0..128usize)
+        .map(|i| {
+            let org = format!("organization-{:03}", i % 19);
+            let repo = format!("cloud-service-mesh-gateway-{:02}", i % 13);
+            let mut s = format!(
+                "{{\"event_id\":{i:06},\"repository\":\"https://github.com/{org}/{repo}\",\"commits\":["
+            );
+            for c in 0..6usize {
+                if c > 0 {
+                    s.push(',');
+                }
+                let h = (i * 31 + c).wrapping_mul(2_654_435_761);
+                s.push_str(&format!(
+                    "{{\"sha\":\"{h:08x}\",\"author\":\"release-bot@{org}.example.org\",\
+                     \"url\":\"https://api.github.com/repos/{org}/{repo}/commits/{h:08x}\",\
+                     \"html_url\":\"https://github.com/{org}/{repo}/commit/{h:08x}\"}}"
+                ));
+            }
+            s.push_str("]}");
+            s.into_bytes()
+        })
+        .collect();
+    let lz_refs: Vec<&[u8]> = lz_storage.iter().map(Vec::as_slice).collect();
+    let lz_buf = FrseCodec::with_config(no_wd).encode(&lz_refs).unwrap();
+    assert_eq!(lz_buf.as_page().residual_mode(), ResidualMode::RowLz);
+    assert_indices_views_parity("row_lz", lz_buf.as_page(), &[127, 0, 63, 64, 5, 127], 14);
+
+    // 3. WholeDictionary: flat uncompressed and compressed dictionaries, sparse & dense.
+    let wd_flat_vocab: [&[u8]; 8] = [
+        b"",
+        b"US",
+        b"123456789012",
+        b"GB",
+        b"outlined-dict-value-alpha",
+        b"DE",
+        b"outlined-dict-value-beta-long",
+        b"FR",
+    ];
+    let mut wd_flat_rows: Vec<&[u8]> = Vec::with_capacity(512);
+    let mut wd_flat_val = vec![0xFFu8; 512usize.div_ceil(8)];
+    for i in 0..512usize {
+        if i % 19 == 0 {
+            wd_flat_rows.push(b"");
+            wd_flat_val[i >> 3] &= !(1u8 << (i & 7));
+        } else {
+            wd_flat_rows.push(wd_flat_vocab[i % wd_flat_vocab.len()]);
+        }
+    }
+    let wd_flat_buf = FrseCodec::default()
+        .encode_with(EncodeInput::slices(&wd_flat_rows).with_validity(&wd_flat_val))
+        .unwrap();
+    assert_eq!(
+        wd_flat_buf.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
+    assert!(
+        wd_flat_buf
+            .as_page()
+            .whole_dictionary()
+            .unwrap()
+            .dictionary_data()
+            .is_some(),
+        "expected flat WholeDictionary"
+    );
+    let wd_inline_ids: Vec<u32> = (0..512u32)
+        .filter(|&i| i % 19 == 0 || wd_flat_vocab[(i as usize) % wd_flat_vocab.len()].len() <= 12)
+        .collect();
+    let wd_sparse_ids = vec![511, 0, 4, 6, 19, 2, 1, 6, 38];
+    let wd_dense_ids: Vec<u32> = (0..512u32).rev().collect();
+    assert_indices_views_parity(
+        "wd_flat_inline_dense",
+        wd_flat_buf.as_page(),
+        &wd_inline_ids,
+        21,
+    );
+    assert_indices_views_parity(
+        "wd_flat_inline_sparse",
+        wd_flat_buf.as_page(),
+        &wd_inline_ids[..6],
+        21,
+    );
+    assert_indices_views_parity("wd_flat_sparse", wd_flat_buf.as_page(), &wd_sparse_ids, 22);
+    assert_indices_views_parity("wd_flat_dense", wd_flat_buf.as_page(), &wd_dense_ids, 23);
+
+    let comp_vocab: Vec<Vec<u8>> = (0..80usize)
+        .map(|i| {
+            if i < 8 {
+                format!("k{i:02}").into_bytes()
+            } else {
+                format!(
+                    "https://cdn.example.org/assets/v4/shard-{:02}/bundle-{:04}.js",
+                    i / 8,
+                    i
+                )
+                .into_bytes()
+            }
+        })
+        .collect();
+    let wd_comp_rows: Vec<&[u8]> = (0..1024usize)
+        .map(|i| comp_vocab[i % comp_vocab.len()].as_slice())
+        .collect();
+    let wd_comp_buf = FrseCodec::default().encode(&wd_comp_rows).unwrap();
+    assert_eq!(
+        wd_comp_buf.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
+    assert!(
+        wd_comp_buf
+            .as_page()
+            .whole_dictionary()
+            .unwrap()
+            .dictionary_data()
+            .is_none(),
+        "expected compressed WholeDictionary"
+    );
+    let comp_inline_sparse: Vec<u32> = (0..10u32).map(|k| k * 80 + (k % 8)).collect();
+    let comp_inline_dense: Vec<u32> = (0..1024u32).filter(|&i| (i % 80) < 8).collect();
+    let comp_mixed_sparse = vec![0, 10, 79, 80, 500, 1023, 10];
+    let comp_mixed_dense: Vec<u32> = (0..200u32).map(|i| (i * 7) % 1024).collect();
+    assert_indices_views_parity(
+        "wd_comp_inline_sparse",
+        wd_comp_buf.as_page(),
+        &comp_inline_sparse,
+        31,
+    );
+    assert_indices_views_parity(
+        "wd_comp_inline_dense",
+        wd_comp_buf.as_page(),
+        &comp_inline_dense,
+        32,
+    );
+    assert_indices_views_parity(
+        "wd_comp_mixed_sparse",
+        wd_comp_buf.as_page(),
+        &comp_mixed_sparse,
+        33,
+    );
+    assert_indices_views_parity(
+        "wd_comp_mixed_dense",
+        wd_comp_buf.as_page(),
+        &comp_mixed_dense,
+        34,
+    );
+}
+
+#[test]
+fn page_decoder_range_views_hoisted_delta16_and_inline_only_fast_path() {
+    let no_wd = CodecConfig::default().with_whole_dictionary(false);
+
+    // 1. Multi-tile (> 2048 rows) Delta16 + Symbol with const_prefix & nulls, aligned & unaligned.
+    let n = 2300usize;
+    let mut d16_sym_storage: Vec<Vec<u8>> = Vec::with_capacity(n);
+    let mut d16_sym_val = vec![0xFFu8; n.div_ceil(8)];
+    for i in 0..n {
+        let g = i / 16;
+        let lane = i % 16;
+        if lane == 3 && g % 5 == 0 {
+            d16_sym_storage.push(Vec::new());
+            d16_sym_val[i >> 3] &= !(1u8 << (i & 7));
+        } else {
+            let tag = u32::try_from(g).unwrap().wrapping_mul(0x9E37_79B9);
+            d16_sym_storage.push(
+                format!(
+                    "https://logs.example.net/tenant-{g:03}-{tag:08x}/shard-{g:03}-{:08x}/entry-{lane:02}-{:04}.log",
+                    tag.rotate_left(13),
+                    (i * 17) % 1000
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    let d16_sym_refs: Vec<&[u8]> = d16_sym_storage.iter().map(Vec::as_slice).collect();
+    let d16_sym_buf = FrseCodec::with_config(no_wd)
+        .encode_with(EncodeInput::slices(&d16_sym_refs).with_validity(&d16_sym_val))
+        .unwrap();
+    assert_eq!(d16_sym_buf.as_page().anchor_mode(), AnchorMode::Delta16);
+    assert_eq!(d16_sym_buf.as_page().residual_mode(), ResidualMode::Symbol);
+    for (name, r) in [
+        ("d16_sym_single", 7..8),
+        ("d16_sym_short_unaligned", 3..19),
+        ("d16_sym_mid_multi_tile", 17..2105),
+        ("d16_sym_aligned_multi_tile", 16..2048),
+        ("d16_sym_full", 0..2300),
+    ] {
+        assert_range_views_parity(name, d16_sym_buf.as_page(), r, 5, false);
+    }
+
+    // 2. Multi-tile (> 2048 rows) Delta16 + Radix with exceptions across unaligned ranges.
+    let mut rad_rng = 0xDEAD_BEEF_CAFE_BABEu64;
+    let mut d16_rad_storage: Vec<String> = (0..2200usize)
+        .map(|i| {
+            let bucket = i / 8;
+            let len = 32 + (i % 5);
+            let hex = make_lcg_hex(&mut rad_rng, len);
+            let hex_s = std::str::from_utf8(&hex).unwrap();
+            if i == 33 || i == 1111 {
+                format!("aaaa{bucket:03x}bbbb{bucket:04x}ccccZ{}", &hex_s[..len - 1])
+            } else {
+                format!("aaaa{bucket:03x}bbbb{bucket:04x}cccc{hex_s}")
+            }
+        })
+        .collect();
+    d16_rad_storage.sort();
+    let d16_rad_refs: Vec<&[u8]> = d16_rad_storage.iter().map(String::as_bytes).collect();
+    let d16_rad_buf = FrseCodec::with_config(no_wd).encode(&d16_rad_refs).unwrap();
+    assert_eq!(d16_rad_buf.as_page().anchor_mode(), AnchorMode::Delta16);
+    assert_eq!(
+        d16_rad_buf.as_page().residual_mode(),
+        ResidualMode::Nibble16
+    );
+    for (name, r) in [
+        ("d16_rad_short", 5..21),
+        ("d16_rad_unaligned_multi", 19..2150),
+        ("d16_rad_full", 0..2200),
+    ] {
+        assert_range_views_parity(name, d16_rad_buf.as_page(), r, 6, false);
+    }
+
+    // 3. Bimodal wide-blob (> 16 KiB single row) + short rows on Direct + Symbol.
+    let big_blob = "repeating-pattern-for-symbol-compression/".repeat(600);
+    assert!(big_blob.len() > 16 * 1024);
+    let mut bimodal_storage: Vec<Vec<u8>> = (0..256usize)
+        .map(|i| {
+            if i == 77 {
+                big_blob.as_bytes().to_vec()
+            } else {
+                format!("row-{i:04}-repeating-pattern").into_bytes()
+            }
+        })
+        .collect();
+    bimodal_storage.push(b"tiny".to_vec());
+    let bimodal_refs: Vec<&[u8]> = bimodal_storage.iter().map(Vec::as_slice).collect();
+    let bimodal_buf = FrseCodec::with_config(no_wd).encode(&bimodal_refs).unwrap();
+    assert_range_views_parity("bimodal_full", bimodal_buf.as_page(), 0..257, 9, false);
+    assert_range_views_parity("bimodal_sub", bimodal_buf.as_page(), 50..150, 9, false);
+
+    // 4. O(1) inline-only constant-length (<= 12 B) pages must skip allocating `output` entirely.
+    let mut rng = 0xCAFE_BABE_1357_2468u64;
+    let hex8_storage: Vec<Vec<u8>> = (0..1500).map(|_| make_lcg_hex(&mut rng, 8)).collect();
+    let hex8_refs: Vec<&[u8]> = hex8_storage.iter().map(Vec::as_slice).collect();
+    let hex8_buf = FrseCodec::with_config(no_wd).encode(&hex8_refs).unwrap();
+    assert_range_views_parity("inline_o1_radix_full", hex8_buf.as_page(), 0..1500, 0, true);
+    assert_range_views_parity("inline_o1_radix_sub", hex8_buf.as_page(), 17..1400, 3, true);
+
+    // Constant 12-byte high-entropy raw rows -> Direct + Raw zero-copy inline path.
+    let raw12_storage: Vec<Vec<u8>> = (0..1500)
+        .map(|_| {
+            (0..12)
+                .map(|_| {
+                    rng = rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    u8::try_from((rng >> 56) & 0xFF).unwrap()
+                })
+                .collect()
+        })
+        .collect();
+    let raw12_refs: Vec<&[u8]> = raw12_storage.iter().map(Vec::as_slice).collect();
+    let raw12_buf = FrseCodec::with_config(no_wd).encode(&raw12_refs).unwrap();
+    assert_eq!(raw12_buf.as_page().anchor_mode(), AnchorMode::Direct);
+    assert_eq!(raw12_buf.as_page().residual_mode(), ResidualMode::Raw);
+    assert_range_views_parity("inline_o1_raw_full", raw12_buf.as_page(), 0..1500, 0, true);
+    assert_range_views_parity(
+        "inline_o1_raw_tail",
+        raw12_buf.as_page(),
+        1498..1500,
+        0,
+        true,
+    );
+
+    // Constant 6-byte WholeDictionary codes -> O(1) inline-only scratch path.
+    let codes: [&[u8]; 6] = [
+        b"CODE01", b"CODE02", b"CODE03", b"CODE04", b"CODE05", b"CODE06",
+    ];
+    let wd_const_rows: Vec<&[u8]> = (0..1500).map(|i| codes[i % codes.len()]).collect();
+    let wd_const_buf = FrseCodec::default().encode(&wd_const_rows).unwrap();
+    assert_eq!(
+        wd_const_buf.as_page().anchor_mode(),
+        AnchorMode::WholeDictionary
+    );
+    assert_range_views_parity(
+        "inline_o1_wd_full",
+        wd_const_buf.as_page(),
+        0..1500,
+        0,
+        true,
+    );
+}
