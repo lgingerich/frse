@@ -38,9 +38,8 @@ impl PreparedSymbolEncoder {
             Vec::new()
         };
         for symbol_id in 0..body_count_u16 {
-            let len = symbol_table.lens_pad[usize::from(symbol_id)];
-            let entry = &symbol_table.table16[usize::from(symbol_id)];
-            match len {
+            let entry = symbol_table.phrase(usize::from(symbol_id));
+            match entry.len() {
                 1 => {
                     let byte = entry[0];
                     single[usize::from(byte)] = symbol_id;
@@ -63,7 +62,7 @@ impl PreparedSymbolEncoder {
                 None,
                 (0..body_count_u16)
                     .map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
-                symbol_table.table16.as_slice(),
+                &*symbol_table,
             );
         }
         let long_prefixes =
@@ -293,9 +292,8 @@ impl<'a> SymbolEncoder<'a> {
         };
 
         for symbol_id in 0..body_count_u16 {
-            let len = symbol_table.lens_pad[usize::from(symbol_id)];
-            let entry = &symbol_table.table16[usize::from(symbol_id)];
-            match len {
+            let entry = symbol_table.phrase(usize::from(symbol_id));
+            match entry.len() {
                 1 => {
                     let byte = entry[0];
                     single[usize::from(byte)] = symbol_id;
@@ -618,13 +616,8 @@ impl EncodeView<'_> {
 
     #[inline(always)]
     fn match_fast8(&self, source: &[u8], position: usize, short2: &[u16]) -> (usize, u16) {
-        self.index.match_fast8_lut(
-            source,
-            position,
-            &self.symbol_table.table16[..],
-            self.single,
-            short2,
-        )
+        self.index
+            .match_fast8_lut(source, position, self.symbol_table, self.single, short2)
     }
 
     #[inline(always)]

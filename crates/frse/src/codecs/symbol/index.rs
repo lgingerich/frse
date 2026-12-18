@@ -584,6 +584,13 @@ impl PhraseTail for [[u8; 16]] {
     }
 }
 
+impl PhraseTail for super::SymbolTable {
+    #[inline(always)]
+    fn tail_slice(&self, slot: &HashSlot) -> &[u8] {
+        &self.phrase(usize::from(slot.code))[8..usize::from(slot.len)]
+    }
+}
+
 #[inline(always)]
 fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
     ((prefix3.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize

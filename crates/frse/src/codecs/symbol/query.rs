@@ -11,7 +11,7 @@ use std::ops::{ControlFlow, Range};
 use fearless_simd::{Simd, SimdBase, SimdMask, mask8x16, mask16x8, prelude::*, u8x16, u16x8};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{SymbolTable, SymbolWidth, u12_byte_offset};
+use super::{SymbolTable, SymbolWidth, U12_META_LEN_SHIFT, U12_META_OFF_MASK, u12_byte_offset};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::util::bytes::{ascii_lower_word, lcp_len, lcp_len_case, mask8x16_any};
 use crate::util::slop::padded_tail_copy;
@@ -1626,10 +1626,21 @@ impl SymbolTable {
     /// entry's padding (callers mask to the phrase length), and its length (`1..=16`).
     #[inline(always)]
     fn phrase_be(&self, symbol_index: usize) -> (u128, usize) {
-        (
-            u128::from_be_bytes(self.table16[symbol_index]),
-            usize::from(self.lens_pad[symbol_index]),
-        )
+        match self.width {
+            SymbolWidth::U8 => (
+                u128::from_be_bytes(self.table16[symbol_index]),
+                usize::from(self.lens_pad[symbol_index]),
+            ),
+            SymbolWidth::U12 => {
+                let meta = self.u12_meta[symbol_index];
+                let off = (meta & U12_META_OFF_MASK) as usize;
+                let len = (meta >> U12_META_LEN_SHIFT) as usize;
+                let bytes: [u8; 16] = self.u12_bytes[off..off + 16]
+                    .try_into()
+                    .expect("u12_bytes carries 16-byte tail padding past every active phrase");
+                (u128::from_be_bytes(bytes), len)
+            }
+        }
     }
 
     /// Fill `verdicts[..body_count]` via SWAR `phrase_be` and `verdicts[body_count..symbol_count]`
@@ -1962,8 +1973,7 @@ impl SymbolTable {
         };
         let body_count = usize::from(self.body_count);
         for idx in 0..body_count {
-            let len = usize::from(self.lens_pad[idx]);
-            for &b in &self.table16[idx][..len] {
+            for &b in self.phrase(idx) {
                 freq[norm(b)] += 1;
             }
         }
@@ -2307,8 +2317,7 @@ impl SymbolTable {
             }
         };
         for symbol_index in 0..body_count {
-            let phrase_len = usize::from(self.lens_pad[symbol_index]);
-            record(symbol_index, &self.table16[symbol_index][..phrase_len]);
+            record(symbol_index, self.phrase(symbol_index));
         }
         for symbol_index in body_count..symbol_count {
             record(symbol_index, self.long_prefix(symbol_index - body_count));

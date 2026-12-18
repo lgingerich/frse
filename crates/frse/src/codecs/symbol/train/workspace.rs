@@ -648,7 +648,7 @@ impl BpeWorkspace {
             &mut self.index_build,
             None,
             (0..body_count_u16).map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
-            symbol_table.table16.as_slice(),
+            symbol_table,
         );
     }
 

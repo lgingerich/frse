@@ -1963,15 +1963,28 @@ fn decode_direct_symbol_plain<S: Simd>(
     row_offsets: &[u32],
 ) {
     let n = range.end - range.start;
-    let quarters = (output.len() >= SYMBOL_4Q_MIN_BYTES && n >= 16).then(|| {
-        let (q1, q2, q3) = (n / 4, n / 2, (n * 3) / 4);
-        let (o1, o2, o3) = (
-            row_offsets[q1] as usize,
-            row_offsets[q2] as usize,
-            row_offsets[q3] as usize,
-        );
-        ([q1, q2, q3], [o1, o2 - o1, o3 - o2])
-    });
+    let total_out = row_offsets[n];
+    let quarters = (total_out as usize >= SYMBOL_4Q_MIN_BYTES && n >= 16)
+        .then(|| {
+            // Byte-balanced 4-quarter splits over monotonic `row_offsets[..=n]` so skewed/bimodal
+            // or null-clustered pages keep all four quarters busy instead of draining single-stream.
+            let offs = &row_offsets[..=n];
+            let q1 = offs.partition_point(|&off| off < total_out / 4).min(n);
+            let q2 = offs
+                .partition_point(|&off| off < total_out / 2)
+                .clamp(q1, n);
+            let q3 = offs
+                .partition_point(|&off| off < total_out - total_out / 4)
+                .clamp(q2, n);
+            let (o1, o2, o3) = (
+                row_offsets[q1] as usize,
+                row_offsets[q2] as usize,
+                row_offsets[q3] as usize,
+            );
+            (o1 > 0 && o2 > o1 && o3 > o2 && o3 < total_out as usize)
+                .then_some(([q1, q2, q3], [o1, o2 - o1, o3 - o2]))
+        })
+        .flatten();
     decode_symbol_4q_or_span(simd, table, sym_view, range, output, quarters);
 }
 
@@ -4072,5 +4085,85 @@ mod tests {
             u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
             1234
         );
+    }
+
+    #[test]
+    fn direct_symbol_byte_balanced_splits_roundtrip_skewed_null_and_giant_pages() {
+        use crate::{CodecConfig, EncodeInput, FrseEncoder};
+
+        let mut encoder =
+            FrseEncoder::with_config(CodecConfig::default().with_whole_dictionary(false));
+
+        // 1. Bimodal skewed rows: 512 short 8B rows followed by 128 long 256B rows.
+        let mut bimodal: Vec<String> = Vec::with_capacity(640);
+        for i in 0..512usize {
+            bimodal.push(format!("k{:07}", i % 97));
+        }
+        for i in 0..128usize {
+            let chunk = format!("payload_segment_{:03}_alpha_beta_", i % 37);
+            bimodal.push(chunk.repeat(8));
+        }
+        let refs: Vec<&[u8]> = bimodal.iter().map(|s| s.as_bytes()).collect();
+        let encoded = encoder.encode(EncodeInput::slices(&refs)).unwrap();
+        let page = encoded.as_page();
+        let mut out = Vec::new();
+        let mut offs = Vec::new();
+        page.decode().all(&mut out, &mut offs);
+        assert_eq!(offs.len(), refs.len() + 1);
+        for (i, expected) in refs.iter().enumerate() {
+            assert_eq!(
+                &out[offs[i] as usize..offs[i + 1] as usize],
+                *expected,
+                "bimodal row {i}"
+            );
+        }
+
+        // 2. Leading-NULL clustered page (first 512 rows NULL, remaining 256 rows non-empty).
+        let mut null_rows: Vec<String> = Vec::with_capacity(768);
+        let mut validity = vec![0u8; 768usize.div_ceil(8)];
+        for i in 0..768usize {
+            if i < 512 {
+                null_rows.push(String::new());
+            } else {
+                validity[i / 8] |= 1u8 << (i % 8);
+                null_rows.push(format!(
+                    "event_type=click&user_id={:06}&region=us-west-{}",
+                    i * 13,
+                    i % 4
+                ));
+            }
+        }
+        let nrefs: Vec<&[u8]> = null_rows.iter().map(|s| s.as_bytes()).collect();
+        let null_encoded = encoder
+            .encode(EncodeInput::slices(&nrefs).with_validity(&validity))
+            .unwrap();
+        let null_page = null_encoded.as_page();
+        null_page.decode().all(&mut out, &mut offs);
+        for i in 0..768usize {
+            let slice = &out[offs[i] as usize..offs[i + 1] as usize];
+            if i < 512 {
+                assert!(slice.is_empty(), "null row {i}");
+            } else {
+                assert_eq!(slice, nrefs[i], "valid row {i}");
+            }
+        }
+
+        // 3. Single giant row > 50% of page bytes (triggers balanced-split fallback to single-stream).
+        let mut giant_rows: Vec<String> = Vec::with_capacity(64);
+        for i in 0..63usize {
+            giant_rows.push(format!("short_header_item_{:04}_ok", i));
+        }
+        giant_rows.push("repeated_structured_json_field_value_0123456789_".repeat(200));
+        let grefs: Vec<&[u8]> = giant_rows.iter().map(|s| s.as_bytes()).collect();
+        let giant_encoded = encoder.encode(EncodeInput::slices(&grefs)).unwrap();
+        let giant_page = giant_encoded.as_page();
+        giant_page.decode().all(&mut out, &mut offs);
+        for (i, expected) in grefs.iter().enumerate() {
+            assert_eq!(
+                &out[offs[i] as usize..offs[i + 1] as usize],
+                *expected,
+                "giant-row page row {i}"
+            );
+        }
     }
 }
