@@ -587,6 +587,31 @@ fn page_to_dictionary_array<T: ByteArrayType<Offset = i32>, const VALIDATE_UTF8:
     Ok(Some(DictionaryArray::try_new(key_array, Arc::new(values))?))
 }
 
+/// Optimistically validate a flat `WholeDictionary` once in `O(|dict|)` when the dictionary is
+/// strictly smaller than `expanded_bytes`. Returns `Ok(true)` if the entire flat dictionary is
+/// valid UTF-8, `Ok(false)` to fall back to validating the decoded buffer (non-flat, dictionary
+/// not smaller, or an unreferenced dictionary entry is non-UTF-8), or `Err` on structural
+/// corruption.
+fn try_validate_utf8_flat_whole_dict(
+    page: FrsePage<'_>,
+    expanded_bytes: usize,
+) -> Result<bool, FrseArrowError> {
+    let Some(wd) = page.whole_dictionary() else {
+        return Ok(false);
+    };
+    let Some(dict_bytes) = wd.dictionary_data() else {
+        return Ok(false);
+    };
+    if dict_bytes.len() >= expanded_bytes {
+        return Ok(false);
+    }
+    match validate_utf8_flat_whole_dict(&wd, dict_bytes) {
+        Ok(()) => Ok(true),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_))) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Finish a `range_to_string_array` / `take_to_string_array` / `mask_to_string_array` decode,
 /// using `O(|dict|)` validation on flat `WholeDictionary` pages when the decoded selection
 /// exceeds the dictionary size (falling back to validating the selected buffer if an unreferenced
@@ -597,19 +622,7 @@ fn page_finish_selected_string_array(
     byte_offsets: Vec<u32>,
     nulls: Option<NullBuffer>,
 ) -> Result<StringArray, FrseArrowError> {
-    let whole_dict_utf8_checked = if let Some(wd) = page.whole_dictionary()
-        && let Some(dict_bytes) = wd.dictionary_data()
-        && data.len() > dict_bytes.len()
-    {
-        match validate_utf8_flat_whole_dict(&wd, dict_bytes) {
-            Ok(()) => true,
-            Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_))) => false,
-            Err(err) => return Err(err),
-        }
-    } else {
-        false
-    };
-    if !whole_dict_utf8_checked {
+    if !try_validate_utf8_flat_whole_dict(page, data.len())? {
         validate_utf8_with_offsets(&data, &byte_offsets)?;
     }
     let offset_buffer =
@@ -634,19 +647,8 @@ where
     // unreferenced dictionary entry is non-UTF-8). Compressed dictionaries are decoded once by
     // `page.decode().all` and validated on the output buffer (with an instant ASCII fast path) to
     // avoid decompressing the dictionary twice.
-    let whole_dict_utf8_checked = if VALIDATE_UTF8
-        && let Some(wd) = page.whole_dictionary()
-        && let Some(dict_bytes) = wd.dictionary_data()
-        && dict_bytes.len() < page.total_raw_bytes() as usize
-    {
-        match validate_utf8_flat_whole_dict(&wd, dict_bytes) {
-            Ok(()) => true,
-            Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_))) => false,
-            Err(err) => return Err(err),
-        }
-    } else {
-        false
-    };
+    let whole_dict_utf8_checked =
+        VALIDATE_UTF8 && try_validate_utf8_flat_whole_dict(page, page.total_raw_bytes() as usize)?;
     let mut data = Vec::new();
     let mut byte_offsets = Vec::new();
     page.decode().all(&mut data, &mut byte_offsets);
@@ -748,12 +750,13 @@ fn validate_view_layout(
     Ok(())
 }
 
-/// Validate UTF-8 over layout-valid Arrow `ByteView`s produced by `PageDecoder::range_views`.
+/// Validate UTF-8 over layout-valid Arrow `ByteView`s produced by `PageDecoder::range_views` or
+/// `PageDecoder::indices_views`.
 ///
-/// `PageDecoder::range_views` already enforces all Arrow `ByteView` layout invariants (even on
-/// corrupt `open_trusted` pages): inline views are `<= 12B` with zeroed trailing bytes, and when
-/// `has_outlined` is true, `data` is the exact concatenation of every row in the range and byte 4
-/// of every non-empty view (inline or out-of-line) holds that row's first byte (`0x00` if empty).
+/// Both decoders enforce all Arrow `ByteView` layout invariants (even on corrupt `open_trusted`
+/// pages): inline views are `<= 12B` with zeroed trailing bytes, and when `has_outlined` is true,
+/// `data` is the exact concatenation of every selected row and byte 4 of every non-empty view
+/// (inline or out-of-line) holds that row's first byte (`0x00` if empty).
 fn validate_range_views_utf8(
     raw_views: &[u128],
     data: &[u8],
@@ -812,6 +815,37 @@ fn page_build_views<const VALIDATE_UTF8: bool>(
     page_build_range_views::<VALIDATE_UTF8>(page, 0..page.row_count())
 }
 
+fn finish_decoded_views<const VALIDATE_UTF8: bool>(
+    raw_views: Vec<u128>,
+    data: Vec<u8>,
+    has_outlined: bool,
+    expected_len: usize,
+) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    // O(n) layout verification kept debug-only on hot path: `PageDecoder::{range_views,
+    // indices_views}` enforce all Arrow ByteView layout invariants (buffer index 0, contiguous
+    // offsets spanning `0..data.len()`, matching 4B prefixes, zero-padded inline views) even on
+    // corrupt `open_trusted` pages.
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        validate_view_layout(&raw_views, &data, has_outlined).is_ok(),
+        "PageDecoder view decode must produce layout-valid Arrow ByteViews"
+    );
+    if VALIDATE_UTF8 {
+        validate_range_views_utf8(&raw_views, &data, has_outlined)?;
+    }
+    assert_eq!(raw_views.len(), expected_len, "one view per decoded row");
+    if !has_outlined {
+        return Ok((raw_views, Vec::new()));
+    }
+    if data.len() > i32::MAX as usize {
+        return Err(FrseError::OffsetOverflow {
+            detail: "Arrow ByteView buffer exceeds i32::MAX",
+        }
+        .into());
+    }
+    Ok((raw_views, vec![Buffer::from_vec(data)]))
+}
+
 fn page_build_range_views<const VALIDATE_UTF8: bool>(
     page: FrsePage<'_>,
     range: Range<u32>,
@@ -834,33 +868,7 @@ fn page_build_range_views<const VALIDATE_UTF8: bool>(
     let has_outlined = page
         .decode()
         .range_views(range.clone(), 0, &mut data, &mut raw_views)?;
-    // O(n) layout verification kept debug-only on hot path: `PageDecoder::range_views` enforces
-    // all Arrow ByteView layout invariants (buffer index 0, contiguous offsets spanning
-    // `0..data.len()`, matching 4B prefixes, zero-padded inline views) even on corrupt
-    // `open_trusted` pages.
-    #[cfg(debug_assertions)]
-    debug_assert!(
-        validate_view_layout(&raw_views, &data, has_outlined).is_ok(),
-        "PageDecoder::range_views must produce layout-valid Arrow ByteViews"
-    );
-    if VALIDATE_UTF8 {
-        validate_range_views_utf8(&raw_views, &data, has_outlined)?;
-    }
-    assert_eq!(
-        raw_views.len(),
-        range.len(),
-        "one view per decoded range row"
-    );
-    if !has_outlined {
-        return Ok((raw_views, Vec::new()));
-    }
-    if data.len() > i32::MAX as usize {
-        return Err(FrseError::OffsetOverflow {
-            detail: "Arrow ByteView buffer exceeds i32::MAX",
-        }
-        .into());
-    }
-    Ok((raw_views, vec![Buffer::from_vec(data)]))
+    finish_decoded_views::<VALIDATE_UTF8>(raw_views, data, has_outlined, range.len())
 }
 
 fn page_dictionary_view_parts<const VALIDATE_UTF8: bool>(
@@ -1371,10 +1379,11 @@ pub(crate) fn page_take_to_string_view_array(
         page_whole_dict_take_views::<true>(&wd, indices)?
     } else {
         let mut data = Vec::new();
-        let mut byte_offsets = Vec::new();
-        page.decode()
-            .indices(indices, &mut data, &mut byte_offsets)?;
-        flat_views::<true>(data, &byte_offsets)?
+        let mut raw_views = Vec::new();
+        let has_outlined = page
+            .decode()
+            .indices_views(indices, 0, &mut data, &mut raw_views)?;
+        finish_decoded_views::<true>(raw_views, data, has_outlined, indices.len())?
     };
     let nulls = if page.has_nulls() {
         exported_nulls(indices.len(), |validity_bytes| {

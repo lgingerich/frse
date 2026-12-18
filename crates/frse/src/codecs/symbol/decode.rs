@@ -1099,28 +1099,20 @@ fn decode_four_quarter_u12_quads<
 ) -> (usize, [usize; 4]) {
     if !HAS_LP {
         if max_len_le_8 {
-            decode_four_quarter_u12_body_quads::<N, BYTES_LEN, OFF_MASK>(
+            decode_four_quarter_u12_body_quads::<N, BYTES_LEN, OFF_MASK, _>(
+                U12Store64,
                 tables.meta,
                 tables.dict_bytes,
                 streams,
                 outs,
-                |codes, meta, dict_bytes, windows| {
-                    emit_four_tokens_four_quarter_64_u12::<N, BYTES_LEN, OFF_MASK>(
-                        codes, meta, dict_bytes, windows,
-                    )
-                },
             )
         } else {
-            decode_four_quarter_u12_body_quads::<N, BYTES_LEN, OFF_MASK>(
+            decode_four_quarter_u12_body_quads::<N, BYTES_LEN, OFF_MASK, _>(
+                U12Store128(simd),
                 tables.meta,
                 tables.dict_bytes,
                 streams,
                 outs,
-                |codes, meta, dict_bytes, windows| {
-                    emit_four_tokens_four_quarter_128_u12::<S, N, BYTES_LEN, OFF_MASK>(
-                        simd, codes, meta, dict_bytes, windows,
-                    )
-                },
             )
         }
     } else {
@@ -1133,12 +1125,13 @@ fn decode_four_quarter_u12_body_quads<
     const N: usize,
     const BYTES_LEN: usize,
     const OFF_MASK: usize,
+    W: U12WindowStore,
 >(
+    store: W,
     meta: &[u32; N],
     dict_bytes: &[u8; BYTES_LEN],
     streams: [&[u8]; 4],
     [quarter_out0, quarter_out1, quarter_out2, quarter_out3]: [&mut [u8]; 4],
-    emit_quad: impl Fn([[usize; 4]; 4], &[u32; N], &[u8; BYTES_LEN], [&mut [u8; 128]; 4]) -> [usize; 4],
 ) -> (usize, [usize; 4]) {
     let mut quad_count = 0usize;
     let mut offsets = [0usize; 4];
@@ -1160,7 +1153,9 @@ fn decode_four_quarter_u12_body_quads<
             unpack_u12_quad::<N>(*chunks[2], 0),
             unpack_u12_quad::<N>(*chunks[3], 0),
         ];
-        let advance = emit_quad(codes, meta, dict_bytes, windows);
+        let advance = emit_four_tokens_four_quarter_u12::<N, BYTES_LEN, OFF_MASK, W>(
+            store, codes, meta, dict_bytes, windows,
+        );
         offsets[0] += advance[0];
         offsets[1] += advance[1];
         offsets[2] += advance[2];
@@ -1470,73 +1465,63 @@ fn emit_four_tokens_four_quarter_128_simd<S: Simd, const N: usize>(
     [position0, position1, position2, position3]
 }
 
-/// Emit 4 packed `U12` phrases (`len_max <= 8`) per quarter across four disjoint 128B windows
-/// using 8-byte GPR loads/stores with zero per-token bounds checks (`3 * 31 + 8 = 101 <= 128`).
-#[inline(always)]
-fn emit_four_tokens_four_quarter_64_u12<
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
->(
-    codes: [[usize; 4]; 4],
-    meta: &[u32; N],
-    dict_bytes: &[u8; BYTES_LEN],
-    [window0, window1, window2, window3]: [&mut [u8; 128]; 4],
-) -> [usize; 4] {
-    let [codes0, codes1, codes2, codes3] = codes;
-    let m0 = meta[codes0[0]];
-    let m1 = meta[codes1[0]];
-    let m2 = meta[codes2[0]];
-    let m3 = meta[codes3[0]];
-    let o0 = (m0 as usize) & OFF_MASK;
-    let o1 = (m1 as usize) & OFF_MASK;
-    let o2 = (m2 as usize) & OFF_MASK;
-    let o3 = (m3 as usize) & OFF_MASK;
-    window0[0..8].copy_from_slice(&dict_bytes[o0..o0 + 8]);
-    window1[0..8].copy_from_slice(&dict_bytes[o1..o1 + 8]);
-    window2[0..8].copy_from_slice(&dict_bytes[o2..o2 + 8]);
-    window3[0..8].copy_from_slice(&dict_bytes[o3..o3 + 8]);
-    let mut position0 = (m0 >> U12_META_LEN_SHIFT) as usize;
-    let mut position1 = (m1 >> U12_META_LEN_SHIFT) as usize;
-    let mut position2 = (m2 >> U12_META_LEN_SHIFT) as usize;
-    let mut position3 = (m3 >> U12_META_LEN_SHIFT) as usize;
-
-    macro_rules! emit_step {
-        ($index:literal) => {
-            let m0 = meta[codes0[$index]];
-            let m1 = meta[codes1[$index]];
-            let m2 = meta[codes2[$index]];
-            let m3 = meta[codes3[$index]];
-            let o0 = (m0 as usize) & OFF_MASK;
-            let o1 = (m1 as usize) & OFF_MASK;
-            let o2 = (m2 as usize) & OFF_MASK;
-            let o3 = (m3 as usize) & OFF_MASK;
-            window0[position0..position0 + 8].copy_from_slice(&dict_bytes[o0..o0 + 8]);
-            window1[position1..position1 + 8].copy_from_slice(&dict_bytes[o1..o1 + 8]);
-            window2[position2..position2 + 8].copy_from_slice(&dict_bytes[o2..o2 + 8]);
-            window3[position3..position3 + 8].copy_from_slice(&dict_bytes[o3..o3 + 8]);
-            position0 += (m0 >> U12_META_LEN_SHIFT) as usize;
-            position1 += (m1 >> U12_META_LEN_SHIFT) as usize;
-            position2 += (m2 >> U12_META_LEN_SHIFT) as usize;
-            position3 += (m3 >> U12_META_LEN_SHIFT) as usize;
-        };
-    }
-    emit_step!(1);
-    emit_step!(2);
-    emit_step!(3);
-    [position0, position1, position2, position3]
+/// Store strategy for batched 4-quarter packed `U12` decoding into 128-byte windows:
+/// 8-byte GPR loads/stores when `len_max <= 8` (`U12Store64`) or 16-byte `u8x16` SIMD stores
+/// (`U12Store128`).
+trait U12WindowStore: Copy {
+    fn copy_phrase<const BYTES_LEN: usize>(
+        self,
+        dict_bytes: &[u8; BYTES_LEN],
+        off: usize,
+        window: &mut [u8; 128],
+        pos: usize,
+    );
 }
 
-/// Emit 4 packed `U12` phrases (`len_max <= 16`) per quarter across four disjoint 128B windows
-/// using 16-byte `u8x16` SIMD loads/stores with zero per-token bounds checks.
+#[derive(Clone, Copy)]
+struct U12Store64;
+
+impl U12WindowStore for U12Store64 {
+    #[inline(always)]
+    fn copy_phrase<const BYTES_LEN: usize>(
+        self,
+        dict_bytes: &[u8; BYTES_LEN],
+        off: usize,
+        window: &mut [u8; 128],
+        pos: usize,
+    ) {
+        window[pos..pos + 8].copy_from_slice(&dict_bytes[off..off + 8]);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct U12Store128<S: Simd>(S);
+
+impl<S: Simd> U12WindowStore for U12Store128<S> {
+    #[inline(always)]
+    fn copy_phrase<const BYTES_LEN: usize>(
+        self,
+        dict_bytes: &[u8; BYTES_LEN],
+        off: usize,
+        window: &mut [u8; 128],
+        pos: usize,
+    ) {
+        u8x16::from_slice(self.0, &dict_bytes[off..off + 16])
+            .store_slice(&mut window[pos..pos + 16]);
+    }
+}
+
+/// Emit 4 packed `U12` phrases per quarter across four disjoint 128B windows using `store`
+/// (8-byte GPR stores when `len_max <= 8` or 16-byte `u8x16` SIMD stores when `len_max <= 16`)
+/// with zero per-token bounds checks (`3 * 31 + 16 = 109 <= 128`).
 #[inline(always)]
-fn emit_four_tokens_four_quarter_128_u12<
-    S: Simd,
+fn emit_four_tokens_four_quarter_u12<
     const N: usize,
     const BYTES_LEN: usize,
     const OFF_MASK: usize,
+    W: U12WindowStore,
 >(
-    simd: S,
+    store: W,
     codes: [[usize; 4]; 4],
     meta: &[u32; N],
     dict_bytes: &[u8; BYTES_LEN],
@@ -1551,10 +1536,10 @@ fn emit_four_tokens_four_quarter_128_u12<
     let o1 = (m1 as usize) & OFF_MASK;
     let o2 = (m2 as usize) & OFF_MASK;
     let o3 = (m3 as usize) & OFF_MASK;
-    u8x16::from_slice(simd, &dict_bytes[o0..o0 + 16]).store_slice(&mut window0[0..16]);
-    u8x16::from_slice(simd, &dict_bytes[o1..o1 + 16]).store_slice(&mut window1[0..16]);
-    u8x16::from_slice(simd, &dict_bytes[o2..o2 + 16]).store_slice(&mut window2[0..16]);
-    u8x16::from_slice(simd, &dict_bytes[o3..o3 + 16]).store_slice(&mut window3[0..16]);
+    store.copy_phrase(dict_bytes, o0, window0, 0);
+    store.copy_phrase(dict_bytes, o1, window1, 0);
+    store.copy_phrase(dict_bytes, o2, window2, 0);
+    store.copy_phrase(dict_bytes, o3, window3, 0);
     let mut position0 = (m0 >> U12_META_LEN_SHIFT) as usize;
     let mut position1 = (m1 >> U12_META_LEN_SHIFT) as usize;
     let mut position2 = (m2 >> U12_META_LEN_SHIFT) as usize;
@@ -1570,14 +1555,10 @@ fn emit_four_tokens_four_quarter_128_u12<
             let o1 = (m1 as usize) & OFF_MASK;
             let o2 = (m2 as usize) & OFF_MASK;
             let o3 = (m3 as usize) & OFF_MASK;
-            u8x16::from_slice(simd, &dict_bytes[o0..o0 + 16])
-                .store_slice(&mut window0[position0..position0 + 16]);
-            u8x16::from_slice(simd, &dict_bytes[o1..o1 + 16])
-                .store_slice(&mut window1[position1..position1 + 16]);
-            u8x16::from_slice(simd, &dict_bytes[o2..o2 + 16])
-                .store_slice(&mut window2[position2..position2 + 16]);
-            u8x16::from_slice(simd, &dict_bytes[o3..o3 + 16])
-                .store_slice(&mut window3[position3..position3 + 16]);
+            store.copy_phrase(dict_bytes, o0, window0, position0);
+            store.copy_phrase(dict_bytes, o1, window1, position1);
+            store.copy_phrase(dict_bytes, o2, window2, position2);
+            store.copy_phrase(dict_bytes, o3, window3, position3);
             position0 += (m0 >> U12_META_LEN_SHIFT) as usize;
             position1 += (m1 >> U12_META_LEN_SHIFT) as usize;
             position2 += (m2 >> U12_META_LEN_SHIFT) as usize;

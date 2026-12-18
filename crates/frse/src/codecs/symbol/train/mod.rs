@@ -1249,8 +1249,7 @@ fn build_symbol_table_from_ordered(
                 table16[target_id][..phrase_len].copy_from_slice(span.bytes(&table.bytes));
                 len_max = len_max.max(lens_pad[target_id]);
             }
-            Arc::new(SymbolTable::new_with_long_prefixes(
-                SymbolWidth::U8,
+            Arc::new(SymbolTable::new_u8(
                 lens_pad,
                 table16,
                 narrow(body_count),
@@ -1276,7 +1275,7 @@ fn build_symbol_table_from_ordered(
                 off += phrase_len;
                 len_max = len_max.max(len_u8);
             }
-            Arc::new(SymbolTable::new_u12_packed(
+            Arc::new(SymbolTable::new_u12(
                 u12_meta,
                 u12_bytes,
                 narrow(off),
