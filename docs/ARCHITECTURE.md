@@ -95,7 +95,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
     - `page/encode/plan.rs`: Zero-BPE 3-tier orthogonal algebraic planner (`plan_block`, `plan_block_scaled`, `plan_block_for_encode`).
     - `page/encode/estimate.rs`: Unified block-wide wire-size estimation (`SizeEstimate`, `estimate_source`) built directly on `plan_block`, powering `FrseEncoder::estimate`.
     - `page/encode/mod.rs`: Public encoder facade (`FrseCodec`, `EncodeInput`, `FrseEncoder`), Stage 1 anchor builders (`WholeDictionary` dedup/sort with budget-divergence abort, exact `const_prefix` verification, single-pass `Delta16` prefix-length encoding with fused `all_ascii`), and direct-to-`WireBlockBuilder` page-emission orchestration.
-  - `page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade, `scan.rs` for `FilterScope`/`PageScan`/`FramedScan`/`LenRange`/per-thread `QueryScratch`, `needle_set.rs` for `IN`-list membership sets and 16B prefix indices, plus `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `delta16.rs`, `radix.rs`, and `fallback.rs`).
+  - `page/filter/`: `PageFilter` vectorized 64-bit bitmap filters with `selection_mask` / `row_range` pushdown (`mod.rs` facade, `scan.rs` for `FilterScope`/`PageScan`/`FramedScan`/`LenRange`/per-thread `QueryScratch`, `needle_set.rs` for `IN`-list membership sets and 16B prefix indices, plus `eq_in.rs`, `range.rs`, `prefix_suffix.rs`, `contains.rs`, `like.rs`, `delta16.rs`, `radix/` [`mod.rs`, `fixed_stride.rs`, `contains.rs`], and `fallback.rs`).
 
 ## Design Tradeoffs
 
