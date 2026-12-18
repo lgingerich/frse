@@ -1,7 +1,7 @@
 //! Zero-copy [`PageDecoder`] over [`FrsePage`]: full-block (`all`, `all_into`, `all_views`),
 //! contiguous range (`range`, `append_range`, `range_views`), gather (`indices`, `indices_views`,
 //! `mask`, `mask_range`), and `O(|row_i|)` single-row (`row`, `row_into`) decoding using 64-row
-//! stack-unpacked `IndexedPackedU32` offsets, 4-quarter SIMD `Symbol` decoding, and in-stream
+//! stack-unpacked `IndexedPackedU32` offsets, 2-half SIMD `Symbol` decoding, and in-stream
 //! `Delta16` backward-skip random access.
 
 use std::ops::{ControlFlow, Range};
@@ -1749,7 +1749,7 @@ impl<'a> Delta16Chain<'a> {
         self.row_offsets[u64_to_usize(self.out_row)] = narrow(write_off);
     }
 
-    /// Tight L1d-streaming assembly of an aligned `Delta16 + Symbol` 4-quarter tile.
+    /// Tight L1d-streaming assembly of an aligned `Delta16 + Symbol` 2-half tile.
     fn assemble_tile(
         &mut self,
         tile_start: usize,
@@ -1900,7 +1900,7 @@ fn decode_delta16_raw_range(
 }
 
 // ================================================================================================
-// Symbol SIMD decoders (`Direct` 4-quarter plain, direct-to-output `const_prefix`, tiled `Delta16`)
+// Symbol SIMD decoders (`Direct` 2-half plain, direct-to-output `const_prefix`, tiled `Delta16`)
 // ================================================================================================
 
 #[inline(never)]
@@ -1953,28 +1953,18 @@ fn decode_direct_symbol_plain<S: Simd>(
 ) {
     let n = range.end - range.start;
     let total_out = row_offsets[n];
-    let quarters = (total_out as usize >= SYMBOL_4Q_MIN_BYTES && n >= 16)
+    let midpoint = (total_out as usize >= SYMBOL_2H_MIN_BYTES && n >= 2)
         .then(|| {
-            // Byte-balanced 4-quarter splits over monotonic `row_offsets[..=n]` so skewed/bimodal
-            // or null-clustered pages keep all four quarters busy instead of draining single-stream.
+            // Byte-balanced midpoint split over monotonic `row_offsets[..=n]` so skewed/bimodal
+            // or null-clustered pages keep both halves busy instead of draining single-stream.
             let offs = &row_offsets[..=n];
-            let q1 = offs.partition_point(|&off| off < total_out / 4).min(n);
-            let q2 = offs
-                .partition_point(|&off| off < total_out / 2)
-                .clamp(q1, n);
-            let q3 = offs
-                .partition_point(|&off| off < total_out - total_out / 4)
-                .clamp(q2, n);
-            let (o1, o2, o3) = (
-                row_offsets[q1] as usize,
-                row_offsets[q2] as usize,
-                row_offsets[q3] as usize,
-            );
-            (o1 > 0 && o2 > o1 && o3 > o2 && o3 < total_out as usize)
-                .then_some(([q1, q2, q3], [o1, o2 - o1, o3 - o2]))
+            let mid_row = offs.partition_point(|&off| off < total_out / 2).min(n);
+            let mid_byte = row_offsets[mid_row] as usize;
+            (mid_byte >= 128 && (total_out as usize) - mid_byte >= 128)
+                .then_some((mid_row, mid_byte))
         })
         .flatten();
-    decode_symbol_4q_or_span(simd, table, sym_view, range, output, quarters);
+    decode_symbol_2h_or_span(simd, table, sym_view, range, output, midpoint);
 }
 
 #[inline]
@@ -3916,13 +3906,15 @@ fn decode_range_views_tiled(
 }
 
 // ================================================================================================
-// Shared tiled 4-quarter `Symbol` and SIMD `Radix` decode helpers (shared with `page::filter`)
+// Shared tiled 2-half `Symbol` and SIMD `Radix` decode helpers (shared with `page::filter`)
 // ================================================================================================
 
-/// Minimum decoded suffix bytes to amortize 4-quarter SIMD dispatch (`decode_four_quarter`).
-pub(super) const SYMBOL_4Q_MIN_BYTES: usize = 512;
-/// Target per-tile scratch byte cap for tiled 4-quarter symbol suffix decoding (`Delta16 +
-/// Symbol`): keeps `<= 1 MiB` pages in a single 4-quarter pass while bounding peak scratch memory
+/// Minimum decoded suffix bytes to amortize 2-half SIMD dispatch (`decode_two_half`):
+/// `2 * 256 B` guarantees each half enters the 128B fast-quad window loop for multiple iterations
+/// even on 16-byte phrases.
+pub(super) const SYMBOL_2H_MIN_BYTES: usize = 512;
+/// Target per-tile scratch byte cap for tiled 2-half symbol suffix decoding (`Delta16 +
+/// Symbol`): keeps `<= 1 MiB` pages in a single 2-half pass while bounding peak scratch memory
 /// and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB pages.
 const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 1024 * 1024;
 /// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`16K * 8 B = 128 KiB` for
@@ -3931,38 +3923,29 @@ const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 1024 * 1024;
 const DELTA16_TILE_ROWS_MAX: usize = 16_384;
 
 #[inline(never)]
-pub(super) fn decode_symbol_4q_or_span<S: Simd>(
+pub(super) fn decode_symbol_2h_or_span<S: Simd>(
     simd: S,
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
     rows: Range<usize>,
     dst: &mut [u8],
-    quarter_splits: Option<([usize; 3], [usize; 3])>,
+    midpoint: Option<(usize, usize)>,
 ) {
     if dst.is_empty() {
         return;
     }
     let tok_start = sym_view.tok_counts.offset_at(rows.start) as usize;
     let tok_end = sym_view.tok_counts.offset_at(rows.end) as usize;
-    if dst.len() >= SYMBOL_4Q_MIN_BYTES
-        && let Some(([q1, q2, q3], [s0_len, s1_len, s2_len])) = quarter_splits
+    if dst.len() >= SYMBOL_2H_MIN_BYTES
+        && let Some((mid_row, mid_byte)) = midpoint
     {
-        let t1 = sym_view.tok_counts.offset_at(rows.start + q1) as usize;
-        let t2 = sym_view.tok_counts.offset_at(rows.start + q2) as usize;
-        let t3 = sym_view.tok_counts.offset_at(rows.start + q3) as usize;
-        let (first_half, second_half) = dst.split_at_mut(s0_len + s1_len);
-        let (s0, s1) = first_half.split_at_mut(s0_len);
-        let (s2, s3) = second_half.split_at_mut(s2_len);
-        let quarters = [
-            (tok_start..t1, s0),
-            (t1..t2, s1),
-            (t2..t3, s2),
-            (t3..tok_end, s3),
-        ];
+        let tok_mid = sym_view.tok_counts.offset_at(rows.start + mid_row) as usize;
+        let (s0, s1) = dst.split_at_mut(mid_byte);
+        let halves = [(tok_start..tok_mid, s0), (tok_mid..tok_end, s1)];
         if table.has_long_prefixes() {
-            table.decode_four_quarter_long_prefix(simd, sym_view.stream, quarters);
+            table.decode_two_half_long_prefix(simd, sym_view.stream, halves);
         } else {
-            table.decode_four_quarter(simd, sym_view.stream, quarters);
+            table.decode_two_half(simd, sym_view.stream, halves);
         }
     } else if table.has_long_prefixes() {
         table.decode_tokens_long_prefix_simd(simd, sym_view.stream, tok_start..tok_end, dst);
@@ -3971,7 +3954,7 @@ pub(super) fn decode_symbol_4q_or_span<S: Simd>(
     }
 }
 
-/// Decode one `Delta16 + Symbol` tile's suffixes (`rows`) into `dst` using 4-quarter SIMD when
+/// Decode one `Delta16 + Symbol` tile's suffixes (`rows`) into `dst` using 2-half SIMD when
 /// the tile spans at least one full 64-row group.
 #[inline(never)]
 pub(super) fn decode_delta16_symbol_tile<S: Simd>(
@@ -3983,16 +3966,15 @@ pub(super) fn decode_delta16_symbol_tile<S: Simd>(
     dst: &mut [u8],
 ) {
     let n = rows.end - rows.start;
-    let quarters = (dst.len() >= SYMBOL_4Q_MIN_BYTES && n >= PACKED_GROUP_SIZE).then(|| {
-        let q1 = (n / 4) & !(DELTA16_GROUP_SIZE - 1);
-        let q2 = (n / 2) & !(DELTA16_GROUP_SIZE - 1);
-        let q3 = ((n * 3) / 4) & !(DELTA16_GROUP_SIZE - 1);
-        let s0 = delta16_slice_suffix_bytes(&tile_rlens[..q1], &tile_plens[..q1], cp_len);
-        let s1 = delta16_slice_suffix_bytes(&tile_rlens[q1..q2], &tile_plens[q1..q2], cp_len);
-        let s2 = delta16_slice_suffix_bytes(&tile_rlens[q2..q3], &tile_plens[q2..q3], cp_len);
-        ([q1, q2, q3], [s0, s1, s2])
-    });
-    decode_symbol_4q_or_span(simd, table, sym_view, rows, dst, quarters);
+    let midpoint = (dst.len() >= SYMBOL_2H_MIN_BYTES && n >= PACKED_GROUP_SIZE)
+        .then(|| {
+            let mid_row = (n / 2) & !(DELTA16_GROUP_SIZE - 1);
+            let mid_byte =
+                delta16_slice_suffix_bytes(&tile_rlens[..mid_row], &tile_plens[..mid_row], cp_len);
+            (mid_byte >= 128 && dst.len() - mid_byte >= 128).then_some((mid_row, mid_byte))
+        })
+        .flatten();
+    decode_symbol_2h_or_span(simd, table, sym_view, rows, dst, midpoint);
 }
 
 /// Unpack `row_lens` and `plens` for one L2-bounded tile starting at `rows.start` (aligned to

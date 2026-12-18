@@ -12,7 +12,7 @@
 //!   ([`FrseEncoder`], [`SizeEstimate`], `wire_cost`, `inspect`, `residual`, `plan`, `estimate`).
 //! - [`validate`]: Hardened zero-allocation `O(wire_bytes)` canonical validation (`open`).
 //! - [`decode`]: [`PageDecoder`] (`all`, `all_into`, `all_views`, `range`, `append_range`,
-//!   `range_views`, `indices`, `indices_views`, `mask`, `row`, `row_into`) and shared 4-quarter
+//!   `range_views`, `indices`, `indices_views`, `mask`, `row`, `row_into`) and shared 2-half
 //!   `Symbol` / SIMD `Radix` tile decode kernels.
 //! - [`rows`]: [`PageRows`] (`is_valid`, `byte_len`, `byte_lengths`, `eq`, `ne`).
 //! - [`prune`]: [`PagePruner`] (strictly `O(1)` / `O(log D)` non-materializing pruning),
