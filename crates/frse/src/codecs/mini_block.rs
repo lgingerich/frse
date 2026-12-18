@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16, u32x4};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use crate::config::BLOCK_UNCOMPRESSED_BYTES_MAX;
 use crate::errors::FrseError;
@@ -1651,19 +1651,16 @@ impl<'a> MiniBlockIdsView<'a> {
             });
             return;
         }
-        dispatch!(Level::new(), simd => {
-            let target_v = u32x4::splat(simd, target_id);
-            self.filter_groups_with(
-                active_rows,
-                out_bitmap,
-                true,
-                |id| id == target_id,
-                |off, count, buf| {
-                    self.unpack_packed_lanes_at(off, count, buf);
-                    eval_u32_64_simd(simd, buf, count, |v| v.simd_eq(target_v).to_bitmask())
-                },
-            );
-        });
+        self.filter_groups_with(
+            active_rows,
+            out_bitmap,
+            true,
+            |id| id == target_id,
+            |off, count, buf| {
+                self.unpack_packed_lanes_at(off, count, buf);
+                eval_u32_64(buf, |v| v == target_id)
+            },
+        );
     }
 
     /// Evaluate `id_range.contains(&id)` across all active rows, writing 64-bit mask words into
@@ -1723,19 +1720,9 @@ impl<'a> MiniBlockIdsView<'a> {
         }
         let lo_u32 = id_range.start;
         let span_u32 = id_range.end - id_range.start;
-        dispatch!(Level::new(), simd => {
-            let lo_v = u32x4::splat(simd, lo_u32);
-            let span_v = u32x4::splat(simd, span_u32);
-            self.filter_groups_with(
-                active_rows,
-                out_bitmap,
-                false,
-                pred,
-                |off, count, buf| {
-                    self.unpack_packed_lanes_at(off, count, buf);
-                    eval_u32_64_simd(simd, buf, count, |v| (v - lo_v).simd_lt(span_v).to_bitmask())
-                },
-            );
+        self.filter_groups_with(active_rows, out_bitmap, false, pred, |off, count, buf| {
+            self.unpack_packed_lanes_at(off, count, buf);
+            eval_u32_64(buf, |v| v.wrapping_sub(lo_u32) < span_u32)
         });
     }
 
@@ -1759,15 +1746,36 @@ impl<'a> MiniBlockIdsView<'a> {
             let mask_7 = u8x16::splat(simd, 7);
             let zero = u8x16::splat(simd, 0);
             if bw < 8 {
-                dispatch_u8_width!(bw, W => {
-                    self.filter_groups_with(active_rows, out_bitmap, false, pred, |off, count, _| {
-                        eval_packed_u8_64_const::<_, W>(simd, self.packed_data, off, count, |v| {
-                            let byte_val = tbl_lo.swizzle_dyn(v >> 3);
-                            let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
-                            (!((byte_val & bit_mask).simd_eq(zero).to_bitmask())) & 0xFFFF
-                        })
-                    });
-                });
+                macro_rules! eval_lo {
+                    ($W:literal) => {
+                        self.filter_groups_with(
+                            active_rows,
+                            out_bitmap,
+                            false,
+                            pred,
+                            |off, count, _| {
+                                eval_packed_u8_64_const::<_, $W>(
+                                    simd,
+                                    self.packed_data,
+                                    off,
+                                    count,
+                                    |v| {
+                                        let byte_val = tbl_lo.swizzle_dyn(v >> 3);
+                                        let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
+                                        (!((byte_val & bit_mask).simd_eq(zero).to_bitmask()))
+                                            & 0xFFFF
+                                    },
+                                )
+                            },
+                        )
+                    };
+                }
+                match bw {
+                    5 => eval_lo!(5),
+                    6 => eval_lo!(6),
+                    7 => eval_lo!(7),
+                    _ => unreachable!("filter_hit_set_5_to_8 requires bw in 5..=8, got {bw}"),
+                }
             } else {
                 let tbl_hi = u8x16::from_slice(simd, &hit_bytes[16..32]);
                 let mask_15 = u8x16::splat(simd, 0x0F);
@@ -1827,13 +1835,21 @@ impl<'a> MiniBlockIdsView<'a> {
             dispatch!(Level::new(), simd => {
                 let lut_v = u8x16::from_slice(simd, &lut);
                 let ff_v = u8x16::splat(simd, 0xFF);
-                dispatch_u8_width!(bw, W => {
-                    self.filter_groups_with(active_rows, out_bitmap, false, pred, |off, count, _| {
-                        eval_packed_u8_64_const::<_, W>(simd, self.packed_data, off, count, |v| {
-                            lut_v.swizzle_dyn(v).simd_eq(ff_v).to_bitmask() & 0xFFFF
+                macro_rules! scan_u8_width_2_to_4 {
+                    ($W:literal) => {
+                        self.filter_groups_with(active_rows, out_bitmap, false, pred, |off, count, _| {
+                            eval_packed_u8_64_const::<_, $W>(simd, self.packed_data, off, count, |v| {
+                                lut_v.swizzle_dyn(v).simd_eq(ff_v).to_bitmask() & 0xFFFF
+                            })
                         })
-                    });
-                });
+                    };
+                }
+                match bw {
+                    2 => scan_u8_width_2_to_4!(2),
+                    3 => scan_u8_width_2_to_4!(3),
+                    4 => scan_u8_width_2_to_4!(4),
+                    _ => unreachable!("filter_hit_set 2..=4 branch requires bw in 2..=4, got {bw}"),
+                }
             });
             return;
         }
@@ -2007,18 +2023,14 @@ fn eval_packed_u8_64_const<S: Simd, const W: usize>(
 }
 
 #[inline(always)]
-fn eval_u32_64_simd<S: Simd>(
-    simd: S,
-    buf: &[u32; MINI_BLOCK_ROWS],
-    count: usize,
-    mut eval4: impl FnMut(u32x4<S>) -> u64,
-) -> u64 {
+fn eval_u32_64(buf: &[u32; MINI_BLOCK_ROWS], mut pred: impl FnMut(u32) -> bool) -> u64 {
     let mut bits = 0u64;
-    let quads = count.div_ceil(4);
-    for q in 0..quads {
-        let base = q * 4;
-        let m = eval4(u32x4::from_slice(simd, &buf[base..base + 4])) & 0x0F;
-        bits |= m << base;
+    for (q, &[a, b, c, d]) in buf.as_chunks::<4>().0.iter().enumerate() {
+        let m = u64::from(pred(a))
+            | (u64::from(pred(b)) << 1)
+            | (u64::from(pred(c)) << 2)
+            | (u64::from(pred(d)) << 3);
+        bits |= m << (q * 4);
     }
     bits
 }

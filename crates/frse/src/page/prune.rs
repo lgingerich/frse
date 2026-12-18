@@ -950,7 +950,7 @@ fn compute_min_max_direct_symbol(
                 if row_buf.len() < body_len {
                     row_buf.resize(body_len, 0);
                 }
-                let written = table.decode_random_access_tokens::<true>(
+                let written = table.decode_random_access_tokens(
                     stream,
                     tstart..tend,
                     &mut row_buf[..body_len],

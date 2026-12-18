@@ -6,8 +6,6 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u32x4};
-
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::symbol::{SymbolTable, read_u12_token};
 use crate::codecs::{BetweenVerdict, Verdict};
@@ -120,60 +118,6 @@ impl LenRange {
         rlen >= self.min && rlen <= self.max_incl
     }
 
-    /// Scalar bit-extraction path for very sparse active masks (`<= 4` active lanes in a 64-row
-    /// group, where scalar touches at most 4 elements vs 16 `u32x4` loads).
-    #[inline(always)]
-    fn filter_active_scalar(self, mut active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
-        let mut cand = 0u64;
-        while active != 0 {
-            let lane = active.trailing_zeros() as usize;
-            active &= active - 1;
-            if self.matches(rlen_buf[lane]) {
-                cand |= 1u64 << lane;
-            }
-        }
-        cand
-    }
-
-    #[inline(always)]
-    pub(super) fn filter_active_simd<S: Simd>(
-        self,
-        simd: S,
-        active: u64,
-        rlen_buf: &[u32; PACKED_GROUP_SIZE],
-    ) -> u64 {
-        if self.is_any() {
-            return active;
-        }
-        if active == 0 {
-            return 0;
-        }
-        // Crossover: 16 `u32x4` loads + bitmask packs (~12-16 cycles) beats scalar bit extraction
-        // once more than 4 lanes are active; at `<= 4` lanes (e.g. 1% selection mask) scalar only
-        // touches those 1..=4 elements.
-        if active.count_ones() <= 4 {
-            return self.filter_active_scalar(active, rlen_buf);
-        }
-        let span = self.max_incl - self.min;
-        let mut bits = 0u64;
-        if span == 0 {
-            let target = u32x4::splat(simd, self.min);
-            for (q, chunk) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
-                let m = u32x4::from_slice(simd, chunk).simd_eq(target).to_bitmask() & 0x0F;
-                bits |= m << (q * 4);
-            }
-        } else {
-            let lo_v = u32x4::splat(simd, self.min);
-            let span_v = u32x4::splat(simd, span);
-            for (q, chunk) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
-                let v = u32x4::from_slice(simd, chunk);
-                let m = (v - lo_v).simd_le(span_v).to_bitmask() & 0x0F;
-                bits |= m << (q * 4);
-            }
-        }
-        bits & active
-    }
-
     #[inline(always)]
     pub(super) fn filter_active(self, active: u64, rlen_buf: &[u32; PACKED_GROUP_SIZE]) -> u64 {
         if self.is_any() {
@@ -182,10 +126,27 @@ impl LenRange {
         if active == 0 {
             return 0;
         }
-        if active.count_ones() <= 4 {
-            return self.filter_active_scalar(active, rlen_buf);
+        let lo = self.min;
+        let span = self.max_incl - lo;
+        let mut bits = 0u64;
+        if span == 0 {
+            for (q, &[a, b, c, d]) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
+                let m = u64::from(a == lo)
+                    | (u64::from(b == lo) << 1)
+                    | (u64::from(c == lo) << 2)
+                    | (u64::from(d == lo) << 3);
+                bits |= m << (q * 4);
+            }
+        } else {
+            for (q, &[a, b, c, d]) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
+                let m = u64::from(a.wrapping_sub(lo) <= span)
+                    | (u64::from(b.wrapping_sub(lo) <= span) << 1)
+                    | (u64::from(c.wrapping_sub(lo) <= span) << 2)
+                    | (u64::from(d.wrapping_sub(lo) <= span) << 3);
+                bits |= m << (q * 4);
+            }
         }
-        dispatch!(Level::new(), simd => self.filter_active_simd(simd, active, rlen_buf))
+        bits & active
     }
 }
 
@@ -848,30 +809,28 @@ impl<'a> FramedScan<'a> {
             }
             return Ok(());
         }
-        dispatch!(Level::new(), simd => {
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            match lens.unpack_group_for_range(
+                g,
+                len_range.min,
+                len_range.max_incl,
+                false,
+                &mut rlen_buf,
+            ) {
+                GroupRangeMatch::None => {}
+                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
+                    *out_word = active;
                 }
-                match lens.unpack_group_for_range(
-                    g,
-                    len_range.min,
-                    len_range.max_incl,
-                    false,
-                    &mut rlen_buf,
-                ) {
-                    GroupRangeMatch::None => {}
-                    GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
-                        *out_word = active;
-                    }
-                    GroupRangeMatch::Partial => {
-                        *out_word = len_range.filter_active_simd(simd, active, &rlen_buf);
-                    }
+                GroupRangeMatch::Partial => {
+                    *out_word = len_range.filter_active(active, &rlen_buf);
                 }
             }
-        });
+        }
         Ok(())
     }
 
@@ -947,49 +906,76 @@ impl<'a> FramedScan<'a> {
                     if use_verdicts {
                         build_verdicts(table, vbuf);
                     }
-                    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-                    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                    for (g, out_word) in self.groups(out) {
-                        let active = self.active_word(g);
-                        if active == 0 {
-                            continue;
-                        }
-                        let mut cand =
-                            unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-                        if cand == 0 {
-                            continue;
-                        }
-                        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-                        let mut bits = 0u64;
-                        while cand != 0 {
-                            let lane = cand.trailing_zeros() as usize;
-                            cand &= cand - 1;
-                            let rlen = rlen_buf[lane];
-                            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-                            let matched = match precheck(table, sym_view.stream, rlen, toks.clone())
-                            {
-                                Some(decided) => decided,
-                                None if !use_verdicts => {
-                                    check_undecided(table, sym_view.stream, rlen, toks)
-                                }
-                                None => match vbuf[table.token_at(sym_view.stream, toks.end - 1)] {
-                                    Verdict::Reject => false,
-                                    Verdict::Accept => true,
-                                    Verdict::Undecided => {
-                                        check_undecided(table, sym_view.stream, rlen, toks)
-                                    }
-                                },
-                            };
-                            if matched {
-                                bits |= 1u64 << lane;
-                            }
-                        }
-                        *out_word = bits;
-                    }
+                    let verdicts = if use_verdicts {
+                        Some(vbuf.as_slice())
+                    } else {
+                        None
+                    };
+                    self.scan_direct_symbol_last_verdicts_inner(
+                        (lens, sym_view, table, verdicts),
+                        len_range,
+                        out,
+                        (&mut precheck, &mut check_undecided),
+                    );
                 },
             );
         });
         Ok(())
+    }
+
+    #[inline(always)]
+    fn scan_direct_symbol_last_verdicts_inner(
+        self,
+        (lens, sym_view, table, verdicts): (
+            IndexedPackedU32<'_>,
+            crate::page::repr::SymbolPayloadView<'_>,
+            &SymbolTable,
+            Option<&[Verdict]>,
+        ),
+        len_range: LenRange,
+        out: &mut [u64],
+        (precheck, check_undecided): (
+            &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
+            &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
+        ),
+    ) {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+            if cand == 0 {
+                continue;
+            }
+            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+            let mut bits = 0u64;
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let rlen = rlen_buf[lane];
+                let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                let matched = match precheck(table, sym_view.stream, rlen, toks.clone()) {
+                    Some(decided) => decided,
+                    None => match verdicts {
+                        None => check_undecided(table, sym_view.stream, rlen, toks),
+                        Some(vbuf) => match vbuf[table.token_at(sym_view.stream, toks.end - 1)] {
+                            Verdict::Reject => false,
+                            Verdict::Accept => true,
+                            Verdict::Undecided => {
+                                check_undecided(table, sym_view.stream, rlen, toks)
+                            }
+                        },
+                    },
+                };
+                if matched {
+                    bits |= 1u64 << lane;
+                }
+            }
+            *out_word = bits;
+        }
     }
 }
 

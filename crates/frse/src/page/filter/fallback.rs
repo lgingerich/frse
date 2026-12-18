@@ -8,7 +8,7 @@ use crate::codecs::row_lz::{ROW_LZ_DECODE_PAD, RowLzPayloadView};
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::decode::{
-    RadixRegs, RadixRow, decode_delta16_symbol_tile, decode_symbol_4q_or_span,
+    RadixRegs, RadixRow, SYMBOL_4Q_MIN_BYTES, decode_delta16_symbol_tile, decode_symbol_4q_or_span,
     delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
 };
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -166,7 +166,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
         bits
     }
 
-    /// Fast padded `Direct + Symbol` scan using `decode_random_access_tokens::<false>` (16B
+    /// Fast padded `Direct + Symbol` scan using `decode_random_access_tokens` (16B
     /// unrolled wild copies with `PHRASE_LEN_MAX` scratch headroom and one-time `cp` copy).
     #[inline]
     fn scan_direct_symbol_word(
@@ -204,7 +204,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                         self.row_buf[..cp.len()].copy_from_slice(cp);
                     }
                 }
-                let _ = table.decode_random_access_tokens::<false>(
+                let _ = table.decode_random_access_tokens(
                     stream,
                     tok_offs[lane]..tok_offs[lane + 1],
                     &mut self.row_buf[cp.len()..rlen + pad],
@@ -369,7 +369,7 @@ impl FramedScan<'_> {
                 let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
                 *out_word = if plens.is_some() {
                     matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
-                        let _ = table.decode_random_access_tokens::<true>(
+                        let _ = table.decode_random_access_tokens(
                             sym_view.stream,
                             tok_offs[lane]..tok_offs[lane + 1],
                             dst,
@@ -1093,21 +1093,22 @@ impl FramedScan<'_> {
                 if body_buf.len() < total_body {
                     body_buf.resize(total_body, 0);
                 }
+                let n = tile_row_end - tile_row_start;
+                let quarters =
+                    (total_body >= SYMBOL_4Q_MIN_BYTES && n >= PACKED_GROUP_SIZE).then(|| {
+                        let (q1, q2, q3) = (n / 4, n / 2, (n * 3) / 4);
+                        let s0: usize = tile_blens[..q1].iter().sum();
+                        let s1: usize = tile_blens[q1..q2].iter().sum();
+                        let s2: usize = tile_blens[q2..q3].iter().sum();
+                        ([q1, q2, q3], [s0, s1, s2])
+                    });
                 decode_symbol_4q_or_span(
                     simd,
                     table,
                     sym_view,
                     tile_row_start..tile_row_end,
                     &mut body_buf[..total_body],
-                    |n| {
-                        (n >= PACKED_GROUP_SIZE).then(|| {
-                            let (q1, q2, q3) = (n / 4, n / 2, (n * 3) / 4);
-                            let s0: usize = tile_blens[..q1].iter().sum();
-                            let s1: usize = tile_blens[q1..q2].iter().sum();
-                            let s2: usize = tile_blens[q2..q3].iter().sum();
-                            ([q1, q2, q3], [s0, s1, s2])
-                        })
-                    },
+                    quarters,
                 );
                 self.eval_direct_symbol_body_tile(
                     (g, g_end, g_range.start),

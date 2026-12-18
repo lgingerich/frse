@@ -1097,10 +1097,10 @@ impl FramedScan<'_> {
         packed: &[u8],
         out: &mut [u64],
     ) {
+        let row_count = self.fp.num_rows() as usize;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        let row_count = self.fp.num_rows() as usize;
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
             if active == 0 {
@@ -1184,10 +1184,10 @@ impl FramedScan<'_> {
             return;
         }
         let target_range = LenRange::exact(target_rlen);
+        let row_count = self.fp.num_rows() as usize;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        let row_count = self.fp.num_rows() as usize;
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
             if active == 0 {
