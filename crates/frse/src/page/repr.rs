@@ -21,10 +21,18 @@ use crate::errors::FrseError;
 use crate::util::bitmap::{is_valid_bit, validity_word, validity_word_raw};
 use crate::util::bytes::lcp_len;
 use crate::util::indexed_packed::IndexedPackedU32;
-use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
+use crate::util::{narrow, shrink_if_oversized};
 
 const SYMBOL_TABLE_TLS_SLOTS: usize = 16;
+/// Maximum `[1] SYMBOL_TABLE` wire section size retained per slot in `PAGE_SYMBOL_TABLE`
+/// (`128 KiB`): covers all typical `U8` (~4 KiB) and `U12` (~30–80 KiB) dictionaries while
+/// preventing `LongPrefix`-heavy tables from pinning megabytes across 16 per-thread TLS slots.
+const SYMBOL_WIRE_TLS_BYTES_MAX: usize = 128 * 1024;
+/// Maximum `[6] EXCEPTIONS` TLS retention footprint (`1 MiB`, wire + unpacked `RadixExceptions`):
+/// keeps normal page exception tables cached across repeat scans while preventing multi-hundred-MiB
+/// pages from pinning huge exception tables in per-thread TLS.
+const RADIX_EXCEPTIONS_TLS_BYTES_MAX: usize = 1024 * 1024;
 
 struct SymbolTableCacheEntry {
     tag: u64,
@@ -1403,7 +1411,9 @@ impl ParsedRadixMeta {
 }
 
 /// Access optional `[6] EXCEPTIONS` via a thread-local cache keyed by `(row_count, wire bytes)`
-/// (zero heap allocation on repeat queries against the same page).
+/// (zero heap allocation on repeat queries against the same page), capped at
+/// [`RADIX_EXCEPTIONS_TLS_BYTES_MAX`] (1 MiB) so oversized exception tables are never pinned in
+/// per-thread TLS.
 #[inline]
 fn with_page_radix_exceptions<R>(
     span: Option<SectionSpan>,
@@ -1415,30 +1425,53 @@ fn with_page_radix_exceptions<R>(
         return Ok(f(None));
     };
     let section = span.slice(bytes);
+    if section.len() > RADIX_EXCEPTIONS_TLS_BYTES_MAX {
+        let mut reader = WireReader::new(section);
+        let exceptions = RadixExceptions::read_wire(&mut reader, row_count as usize)?;
+        reader.finish()?;
+        return Ok(f(Some(&exceptions)));
+    }
     let cached = PAGE_RADIX_EXCEPTIONS.take();
-    let (cached_wire, exceptions) = match cached {
-        Some((cached_rows, wire, ex))
+    match cached {
+        Some((cached_rows, wire, exceptions))
             if cached_rows == row_count && !wire.is_empty() && wire.as_slice() == section =>
         {
-            (wire, ex)
+            let result = f(Some(&exceptions));
+            PAGE_RADIX_EXCEPTIONS.set(Some((row_count, wire, exceptions)));
+            Ok(result)
         }
         other => {
             let mut reader = WireReader::new(section);
-            let ex = RadixExceptions::read_wire(&mut reader, row_count as usize)?;
+            let exceptions = RadixExceptions::read_wire(&mut reader, row_count as usize)?;
             reader.finish()?;
-            let mut wire = other.map_or_else(Vec::new, |(_, w, _)| w);
-            wire.clear();
-            wire.extend_from_slice(section);
-            (wire, ex)
+            let result = f(Some(&exceptions));
+            let retain = section.len().saturating_add(exceptions.approx_heap_bytes())
+                <= RADIX_EXCEPTIONS_TLS_BYTES_MAX;
+            if retain {
+                let mut wire = other.map_or_else(Vec::new, |(_, w, _)| w);
+                wire.clear();
+                wire.extend_from_slice(section);
+                if wire.capacity() > RADIX_EXCEPTIONS_TLS_BYTES_MAX {
+                    wire = section.to_vec();
+                } else {
+                    shrink_if_oversized(&mut wire);
+                }
+                PAGE_RADIX_EXCEPTIONS.set(Some((row_count, wire, exceptions)));
+            } else if let Some((prev_rows, prev_wire, prev_ex)) = other
+                && prev_wire
+                    .capacity()
+                    .saturating_add(prev_ex.approx_heap_bytes())
+                    <= RADIX_EXCEPTIONS_TLS_BYTES_MAX
+            {
+                PAGE_RADIX_EXCEPTIONS.set(Some((prev_rows, prev_wire, prev_ex)));
+            }
+            Ok(result)
         }
-    };
-    let result = f(Some(&exceptions));
-    PAGE_RADIX_EXCEPTIONS.set(Some((row_count, cached_wire, exceptions)));
-    Ok(result)
+    }
 }
 
 /// Cold cache-miss path for [`with_page_symbol_table`]: reloads `section` into a recycled or
-/// newly allocated slot at index 0.
+/// newly allocated slot at index 0, trimming oversized wire buffer capacity.
 #[cold]
 #[inline(never)]
 fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u8], tag: u64) {
@@ -1459,14 +1492,28 @@ fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u
     entry.tag = tag;
     entry.wire.clear();
     entry.wire.extend_from_slice(section);
+    if entry.wire.capacity() > SYMBOL_WIRE_TLS_BYTES_MAX {
+        entry.wire = section.to_vec();
+    } else {
+        shrink_if_oversized(&mut entry.wire);
+    }
     cache.insert(0, entry);
 }
 
 /// Unpack `[1] SYMBOL_TABLE` into a reusable 16-slot per-thread LRU `SymbolTable` cache keyed by
 /// wire bytes (zero heap allocation and zero reload on repeat queries across up to 16 concurrent
-/// columns per worker thread) and run `f(&symbol_table)`.
+/// columns per worker thread) and run `f(&symbol_table)`. Sections exceeding
+/// [`SYMBOL_WIRE_TLS_BYTES_MAX`] (128 KiB) bypass TLS retention.
 #[inline]
 fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTable) -> R) -> R {
+    if section.len() > SYMBOL_WIRE_TLS_BYTES_MAX {
+        let mut reader = WireReader::new(section);
+        let mut table = SymbolTable::empty();
+        table
+            .reload_from_wire(&mut reader)
+            .expect("trusted or validated SymbolTable wire section");
+        return f(&table);
+    }
     let tag = symbol_section_tag(section);
     let mut cache = PAGE_SYMBOL_TABLE.take();
     let hit_first = cache
@@ -2652,5 +2699,111 @@ fn bsearch_delta16_range(
             &mut cmp_row_lcp,
         ),
         Delta16LowerBound::End => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_radix_exceptions_tls_cap_skips_oversized_and_preserves_small_entry() {
+        PAGE_RADIX_EXCEPTIONS.set(None);
+
+        let small = RadixExceptions::new(vec![0], vec![0, 5], b"hello".to_vec());
+        let mut small_wire = Vec::new();
+        small.write_wire(&mut small_wire);
+        let small_span = SectionSpan {
+            offset: 0,
+            len: narrow(small_wire.len()),
+        };
+
+        let got = with_page_radix_exceptions(Some(small_span), &small_wire, 16, |ex| {
+            ex.expect("small exceptions").get(0).map(<[u8]>::to_vec)
+        })
+        .expect("parse small exceptions");
+        assert_eq!(got.as_deref(), Some(b"hello".as_slice()));
+
+        // Small entry is retained in TLS.
+        let cached = PAGE_RADIX_EXCEPTIONS.take();
+        assert!(cached.is_some());
+        PAGE_RADIX_EXCEPTIONS.set(cached);
+
+        // Oversized (> 1 MiB) exception table decodes accurately without replacing TLS.
+        let big_payload = vec![b'Z'; RADIX_EXCEPTIONS_TLS_BYTES_MAX + 128];
+        let big = RadixExceptions::new(vec![3], vec![0, narrow(big_payload.len())], big_payload);
+        let mut big_wire = Vec::new();
+        big.write_wire(&mut big_wire);
+        assert!(big_wire.len() > RADIX_EXCEPTIONS_TLS_BYTES_MAX);
+        let big_span = SectionSpan {
+            offset: 0,
+            len: narrow(big_wire.len()),
+        };
+
+        let big_len = with_page_radix_exceptions(Some(big_span), &big_wire, 16, |ex| {
+            ex.expect("big exceptions").get(3).map(<[u8]>::len)
+        })
+        .expect("parse big exceptions");
+        assert_eq!(big_len, Some(RADIX_EXCEPTIONS_TLS_BYTES_MAX + 128));
+
+        // TLS must still hold the small entry (and never the oversized > 1 MiB entry).
+        let after = PAGE_RADIX_EXCEPTIONS.take().expect("small entry preserved");
+        assert_eq!(after.1, small_wire);
+        assert!(after.1.capacity() + after.2.approx_heap_bytes() <= RADIX_EXCEPTIONS_TLS_BYTES_MAX);
+    }
+
+    #[test]
+    fn page_symbol_table_tls_cap_skips_oversized_wire_section() {
+        use crate::codecs::symbol::SymbolWidth;
+
+        PAGE_SYMBOL_TABLE.set(Vec::new());
+
+        let mut small_lens = vec![0u8; 256];
+        let mut small_t16 = vec![[0u8; 16]; 256];
+        small_lens[0] = 5;
+        small_t16[0][..5].copy_from_slice(b"alpha");
+        small_lens[1] = 4;
+        small_t16[1][..4].copy_from_slice(b"beta");
+        let small_tbl = SymbolTable::new(SymbolWidth::U8, small_lens, small_t16, 2, 5);
+        let mut small_wire = Vec::new();
+        small_tbl.write_wire(&mut small_wire);
+        let count = with_page_symbol_table(&small_wire, SymbolTable::symbol_count);
+        assert_eq!(count, 2);
+
+        // Build an oversized (> 128 KiB) U12 symbol table with LongPrefixes.
+        let mut big_lens = vec![0u8; 1024];
+        let mut big_t16 = vec![[0u8; 16]; 1024];
+        big_lens[0] = 1;
+        big_t16[0][0] = b'x';
+        let mut prefix_offsets = Vec::with_capacity(601);
+        let mut prefix_bytes = Vec::with_capacity(600 * 250);
+        prefix_offsets.push(0u32);
+        for i in 0u16..600 {
+            let mut p = [b'a'; 250];
+            p[0] = (i & 0xFF) as u8;
+            p[1] = (i >> 8) as u8;
+            prefix_bytes.extend_from_slice(&p);
+            prefix_offsets.push(narrow(prefix_bytes.len()));
+        }
+        let big_tbl = SymbolTable::new_with_long_prefixes(
+            SymbolWidth::U12,
+            big_lens,
+            big_t16,
+            1,
+            1,
+            (prefix_offsets, prefix_bytes),
+        );
+        let mut big_wire = Vec::new();
+        big_tbl.write_wire(&mut big_wire);
+        assert!(big_wire.len() > SYMBOL_WIRE_TLS_BYTES_MAX);
+
+        let big_count = with_page_symbol_table(&big_wire, SymbolTable::symbol_count);
+        assert_eq!(big_count, 601);
+
+        // TLS must retain only the small table and never the oversized > 128 KiB wire buffer.
+        let cache = PAGE_SYMBOL_TABLE.take();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].wire, small_wire);
+        assert!(cache[0].wire.capacity() <= SYMBOL_WIRE_TLS_BYTES_MAX);
     }
 }

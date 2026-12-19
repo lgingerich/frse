@@ -23,8 +23,9 @@ use std::ops::Range;
 
 use framed::decode_framed_range;
 pub(in crate::page) use framed::{
-    RadixRegs, RadixRow, SYMBOL_2H_MIN_BYTES, decode_delta16_symbol_tile, decode_symbol_2h_or_span,
-    delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
+    RadixRegs, RadixRow, SYMBOL_2H_MIN_BYTES, SYMBOL_SCRATCH_TILE_BYTES_MAX,
+    decode_delta16_symbol_tile, decode_symbol_2h_or_span, delta16_slice_suffix_bytes,
+    unpack_delta16_tile_meta,
 };
 use gather::{
     checked_next_offset, collect_tile_ids, compact_masked_tile, count_tile_mask_bits,
@@ -81,7 +82,7 @@ impl<'a> PageDecoder<'a> {
         }
         resize_for_overwrite_u32(row_offsets, row_count + 1);
         let written = with_slop_vec(output, 0, total_raw, |buf| {
-            self.decode_range_into(0..self.page.row_count(), buf, row_offsets)
+            self.decode_range_into(0..self.page.row_count(), buf, row_offsets, total_raw)
                 .expect("total_raw_bytes and row_count + 1 are exact")
         });
         debug_assert_eq!(written as usize, total_raw);
@@ -109,6 +110,7 @@ impl<'a> PageDecoder<'a> {
             0..self.page.row_count(),
             &mut output[..total_raw],
             &mut row_offsets[..row_count + 1],
+            total_raw,
         )
     }
 
@@ -143,7 +145,7 @@ impl<'a> PageDecoder<'a> {
             })?;
         resize_for_overwrite_u32(row_offsets, count + 1);
         let result = with_slop_vec(output, 0, range_bytes, |buf| {
-            self.decode_range_into(range, buf, row_offsets)
+            self.decode_range_into(range, buf, row_offsets, range_bytes)
         });
         match result {
             Ok(written) => {
@@ -171,19 +173,24 @@ impl<'a> PageDecoder<'a> {
     ) -> Result<(), FrseError> {
         FrseError::check_range(&range, self.page.row_count())?;
         let count = (range.end - range.start) as usize;
-        resize_zeroed_u32(row_offsets, count + 1);
         if count == 0 || self.page.total_raw_bytes() == 0 {
+            resize_zeroed_u32(row_offsets, count + 1);
             return Ok(());
         }
         let range_bytes = self.range_byte_len(range.clone())?;
+        if range_bytes == 0 {
+            resize_zeroed_u32(row_offsets, count + 1);
+            return Ok(());
+        }
         let base = output.len();
         base.checked_add(range_bytes)
             .and_then(|n| n.checked_add(SIMD_SLOP))
             .ok_or(FrseError::LimitExceeded {
                 detail: "decoded output length overflow",
             })?;
+        resize_for_overwrite_u32(row_offsets, count + 1);
         let written = with_slop_vec(output, base, range_bytes, |buf| {
-            self.decode_range_into(range, buf, row_offsets)
+            self.decode_range_into(range, buf, row_offsets, range_bytes)
         })?;
         debug_assert_eq!(written as usize, range_bytes);
         Ok(())
@@ -357,17 +364,20 @@ impl<'a> PageDecoder<'a> {
                 return Err(FrseError::id_out_of_bounds(id));
             }
         }
-        output.clear();
         row_offsets.clear();
         row_offsets.reserve(row_ids.len() + 1);
         row_offsets.push(0);
         if row_ids.is_empty() || self.page.total_raw_bytes() == 0 {
+            output.clear();
             row_offsets.resize(row_ids.len() + 1, 0);
             return Ok(());
         }
         match self.page.kind() {
-            PageKind::WholeDict(wd) => decode_indices_whole_dict(wd, row_ids, output, row_offsets),
-            PageKind::Framed(fp) => decode_indices_framed(fp, row_ids, output, row_offsets),
+            PageKind::WholeDict(wd) => {
+                output.clear();
+                decode_indices_whole_dict(wd, row_ids, output, row_offsets)
+            }
+            PageKind::Framed(fp) => decode_indices_framed(fp, row_ids, 0, output, row_offsets),
         }
     }
 
@@ -490,9 +500,14 @@ impl<'a> PageDecoder<'a> {
                     - lens.offset_at(tile_start as usize))
                     as usize;
                 if tile_sel.saturating_mul(4) >= tile_len && tile_bytes <= TILE_MAX_BYTES {
-                    self.range(tile_start..tile_end, &mut tile_data, &mut tile_offs)?;
+                    let tile_slice = self.decode_tile_into_scratch(
+                        tile_start..tile_end,
+                        tile_bytes,
+                        &mut tile_data,
+                        &mut tile_offs,
+                    )?;
                     compact_masked_tile(
-                        (&tile_data, &tile_offs),
+                        (&tile_slice[..tile_bytes], &tile_offs),
                         tile_mask,
                         tile_len,
                         output,
@@ -500,7 +515,8 @@ impl<'a> PageDecoder<'a> {
                     )?;
                 } else {
                     collect_tile_ids(tile_start, tile_mask, tile_len, &mut sparse_ids);
-                    decode_indices_framed(fp, &sparse_ids, output, row_offsets)?;
+                    let base = output.len();
+                    decode_indices_framed(fp, &sparse_ids, base, output, row_offsets)?;
                 }
             }
             tile_rel += tile_len;
@@ -652,12 +668,19 @@ impl<'a> PageDecoder<'a> {
         (output, out_views): (&mut Vec<u8>, &mut Vec<u128>),
     ) -> Result<bool, FrseError> {
         let tile_len = (tile_range.end - tile_range.start) as usize;
+        let tile_bytes = (lens.offset_at(tile_range.end as usize)
+            - lens.offset_at(tile_range.start as usize)) as usize;
         if tile_sel == tile_len {
             let cp = fp.const_prefix();
             if inline_only {
-                self.range(tile_range, &mut scratch.tile_data, &mut scratch.tile_offs)?;
+                let tile_slice = self.decode_tile_into_scratch(
+                    tile_range,
+                    tile_bytes,
+                    &mut scratch.tile_data,
+                    &mut scratch.tile_offs,
+                )?;
                 let _ = push_views_from_tile(
-                    &scratch.tile_data,
+                    tile_slice,
                     &scratch.tile_offs,
                     cp,
                     (0, buffer_id),
@@ -677,12 +700,15 @@ impl<'a> PageDecoder<'a> {
                 out_views,
             ));
         }
-        let tile_bytes = (lens.offset_at(tile_range.end as usize)
-            - lens.offset_at(tile_range.start as usize)) as usize;
         if tile_sel.saturating_mul(4) >= tile_len && tile_bytes <= tile_max_bytes {
-            self.range(tile_range, &mut scratch.tile_data, &mut scratch.tile_offs)?;
+            let tile_slice = self.decode_tile_into_scratch(
+                tile_range,
+                tile_bytes,
+                &mut scratch.tile_data,
+                &mut scratch.tile_offs,
+            )?;
             return compact_masked_tile_views(
-                (&scratch.tile_data, &scratch.tile_offs),
+                (tile_slice, &scratch.tile_offs),
                 (tile_mask, tile_len),
                 (buffer_id, inline_only),
                 output,
@@ -867,11 +893,42 @@ impl<'a> PageDecoder<'a> {
         }
     }
 
+    /// Decode a tile into a reusable high-water scratch buffer (`scratch_data`) whose length never
+    /// shrinks between tiles, avoiding per-tile `memset(0)` while returning the decoded slice with
+    /// `SIMD_SLOP` trailing headroom (empty when `tile_bytes == 0`).
+    fn decode_tile_into_scratch<'s>(
+        &self,
+        range: Range<u32>,
+        tile_bytes: usize,
+        scratch_data: &'s mut Vec<u8>,
+        scratch_offs: &mut Vec<u32>,
+    ) -> Result<&'s [u8], FrseError> {
+        let count = (range.end - range.start) as usize;
+        if count == 0 || tile_bytes == 0 {
+            resize_zeroed_u32(scratch_offs, count + 1);
+            return Ok(&[]);
+        }
+        let need = tile_bytes
+            .checked_add(SIMD_SLOP)
+            .ok_or(FrseError::LimitExceeded {
+                detail: "decoded output length overflow",
+            })?;
+        if scratch_data.len() < need {
+            scratch_data.resize(need, 0);
+        }
+        resize_for_overwrite_u32(scratch_offs, count + 1);
+        let written =
+            self.decode_range_into(range, &mut scratch_data[..need], scratch_offs, tile_bytes)?;
+        debug_assert_eq!(written as usize, tile_bytes);
+        Ok(&scratch_data[..need])
+    }
+
     fn decode_range_into(
         &self,
         range: Range<u32>,
         output: &mut [u8],
         row_offsets: &mut [u32],
+        exact_bytes: usize,
     ) -> Result<u32, FrseError> {
         row_offsets[0] = 0;
         let out = RangeOut {
@@ -879,7 +936,9 @@ impl<'a> PageDecoder<'a> {
             row_offsets,
         };
         match self.page.kind() {
-            PageKind::WholeDict(wd) => Ok(decode_whole_dictionary_range(wd, range, out)),
+            PageKind::WholeDict(wd) => {
+                Ok(decode_whole_dictionary_range(wd, range, out, exact_bytes))
+            }
             PageKind::Framed(fp) => decode_framed_range(fp, range, out),
         }
     }

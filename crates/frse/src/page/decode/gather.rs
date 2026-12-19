@@ -7,6 +7,7 @@ use crate::page::repr::{FramedPage, PageValidity, WholeDictPage};
 use crate::util::bitmap::{BITMAP_WORD_BITS, word_tail_mask};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
+use crate::util::slop::with_slop_vec;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
@@ -156,17 +157,18 @@ fn decode_indices_whole_dict_sparse_compressed(
     if total_bytes == 0 {
         return Ok(());
     }
-    output.resize(base_len + total_bytes, 0);
-    decode_framed_targets(
-        dict_fp,
-        dict_row_lens,
-        dict_plens,
-        RowTargets::Gather {
-            row_ids: &dict_ids,
-            offsets: &row_offsets[offsets_start..],
-            output,
-        },
-    )
+    with_slop_vec(output, base_len, total_bytes, |buf| {
+        decode_framed_targets(
+            dict_fp,
+            dict_row_lens,
+            dict_plens,
+            RowTargets::Gather {
+                row_ids: &dict_ids,
+                offsets: &row_offsets[offsets_start..],
+                output: buf,
+            },
+        )
+    })
 }
 
 pub(super) fn precompute_gather_offsets(
@@ -255,33 +257,46 @@ pub(super) fn compact_masked_tile(
 pub(super) fn decode_indices_framed(
     fp: FramedPage<'_>,
     row_ids: &[u32],
+    base_len: usize,
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
     if matches!(fp.layout.residuals, ResidualLayout::Empty) {
-        row_offsets.resize(row_ids.len() + 1, 0);
+        if base_len == 0 {
+            output.clear();
+        }
+        let base_u32: u32 = narrow(base_len);
+        row_offsets.resize(row_offsets.len() + row_ids.len(), base_u32);
         return Ok(());
     }
     let lens = fp.row_lens()?;
-    let base_len = output.len();
     let offsets_start = row_offsets.len() - 1;
     let total_bytes =
         precompute_gather_offsets(fp.validity(), lens, row_ids, base_len, row_offsets)?;
     if total_bytes == 0 {
+        if base_len == 0 {
+            output.clear();
+        }
         return Ok(());
     }
-    output.resize(base_len + total_bytes, 0);
     let plens = fp.delta16_prefix_lens()?;
-    decode_framed_targets(
-        fp,
-        lens,
-        plens,
-        RowTargets::Gather {
-            row_ids,
-            offsets: &row_offsets[offsets_start..],
-            output,
-        },
-    )
+    let res = with_slop_vec(output, base_len, total_bytes, |buf| {
+        decode_framed_targets(
+            fp,
+            lens,
+            plens,
+            RowTargets::Gather {
+                row_ids,
+                offsets: &row_offsets[offsets_start..],
+                output: buf,
+            },
+        )
+    });
+    if let Err(err) = res {
+        output.truncate(base_len);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[inline]

@@ -104,9 +104,10 @@ fn decode_direct_row_lz_range(
                 }
                 let res_len = rlen - cp_len;
                 if res_len > 0 {
-                    lz_view.decode_span(
+                    lz_view.decode_span_padded(
                         comp_offs[idx]..comp_offs[idx + 1],
-                        &mut out.output[write_off + cp_len..write_off + rlen],
+                        &mut out.output[write_off + cp_len..],
+                        res_len,
                     );
                 }
                 write_off += rlen;
@@ -145,7 +146,7 @@ fn decode_delta16_row_lz_range(
                     let _ = lz_view.decode_span_prefix(comp_offs[k]..comp_offs[k + 1], d);
                 },
                 |res_len, dst| {
-                    lz_view.decode_span(comp_offs[idx]..comp_offs[idx + 1], &mut dst[..res_len]);
+                    lz_view.decode_span_padded(comp_offs[idx]..comp_offs[idx + 1], dst, res_len);
                 },
             );
         }
@@ -385,12 +386,15 @@ fn decode_direct_raw_range(
         out.output[..raw_end - raw_start].copy_from_slice(&raw_view.data[raw_start..raw_end]);
         let mut write_off = 0u32;
         let mut out_row = 0usize;
+        // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
+        // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
         for_each_packed_range_chunk(row_lens, range, |chunk| {
-            for &rlen in chunk {
-                write_off += rlen;
-                out_row += 1;
-                out.row_offsets[out_row] = write_off;
+            let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
+            for (slot, &rlen) in dst.iter_mut().zip(chunk) {
+                write_off = write_off.wrapping_add(rlen);
+                *slot = write_off;
             }
+            out_row += chunk.len();
         });
         return write_off;
     }
@@ -477,12 +481,15 @@ fn decode_direct_symbol_range(
 ) -> u32 {
     let mut write_off = 0u32;
     let mut out_row = 0usize;
+    // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
+    // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
     for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
-        for &rlen in chunk {
-            write_off += rlen;
-            out_row += 1;
-            out.row_offsets[out_row] = write_off;
+        let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
+        for (slot, &rlen) in dst.iter_mut().zip(chunk) {
+            write_off = write_off.wrapping_add(rlen);
+            *slot = write_off;
         }
+        out_row += chunk.len();
     });
     let total_out = write_off as usize;
     if total_out == 0 {
@@ -820,7 +827,10 @@ fn decode_delta16_symbol_tiles<S: Simd>(
             &mut tile_rlens,
             &mut tile_plens,
         );
-        suf_scratch.resize(tile_suf + SIMD_SLOP, 0);
+        let need = tile_suf + SIMD_SLOP;
+        if suf_scratch.len() < need {
+            suf_scratch.resize(need, 0);
+        }
         decode_delta16_symbol_tile(
             simd,
             src.table,
@@ -943,7 +953,7 @@ macro_rules! dispatch_radix_regs {
                 $body
             }
             (
-                &RadixRegs::SkeletonNibble16 { nibble, skel },
+                &RadixRegs::SkeletonNibble16Fast { nibble, skel },
                 ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
             ) => {
                 let $decode_row = |row: RadixRow, target: &mut [u8]| {
@@ -953,7 +963,24 @@ macro_rules! dispatch_radix_regs {
                         target,
                         #[inline(always)]
                         |packed, _packed_len, _res_len, dst| {
-                            skeleton.decode_row_simd($simd, packed, nibble, skel, dst);
+                            skeleton.decode_fast_simd($simd, packed, nibble, skel, dst);
+                        },
+                    );
+                };
+                $body
+            }
+            (
+                &RadixRegs::SkeletonNibble16General(nibble),
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode_row = |row: RadixRow, target: &mut [u8]| {
+                    decode_radix_row_with(
+                        $ctx,
+                        row,
+                        target,
+                        #[inline(always)]
+                        |packed, _packed_len, _res_len, dst| {
+                            skeleton.decode_simd($simd, packed, nibble, dst);
                         },
                     );
                 };
@@ -977,14 +1004,15 @@ pub(super) fn decode_direct_radix_const_len<S: Simd>(
         #[inline(always)]
         || {
             dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
-                decode_direct_radix_const_len_with(ctx, const_len, range, out, decode_row)
+                decode_direct_radix_const_len_with(simd, ctx, const_len, range, out, decode_row)
             })
         },
     )
 }
 
 #[inline(always)]
-fn decode_direct_radix_const_len_with(
+fn decode_direct_radix_const_len_with<S: Simd>(
+    simd: S,
     ctx: RadixGroupCtx<'_>,
     const_len: u32,
     range: Range<usize>,
@@ -993,6 +1021,7 @@ fn decode_direct_radix_const_len_with(
 ) -> u32 {
     let rlen = const_len as usize;
     let pref = ctx.cp;
+    let cp_vec = make_cp_vec(simd, pref);
     let res_len = const_len.saturating_sub(ctx.cp_len());
     let step = if res_len > 0 {
         ctx.meta.packed_len_for_clean_row(res_len as usize)
@@ -1010,7 +1039,7 @@ fn decode_direct_radix_const_len_with(
         for offset in 0..take {
             if rlen > 0 {
                 if !pref.is_empty() {
-                    out.output[write_off..write_off + pref.len()].copy_from_slice(pref);
+                    write_const_prefix(pref, cp_vec, out.output, write_off);
                 }
                 if res_len > 0 {
                     let pend = pstart + step;
@@ -1122,14 +1151,22 @@ fn decode_delta16_radix_tile_with(
 /// `2 * 256 B` guarantees each half enters the 128B fast-quad window loop for multiple iterations
 /// even on 16-byte phrases.
 pub(in crate::page) const SYMBOL_2H_MIN_BYTES: usize = 512;
-/// Target per-tile scratch byte cap for tiled 2-half symbol suffix decoding (`Delta16 +
-/// Symbol`): keeps `<= 1 MiB` pages in a single 2-half pass while bounding peak scratch memory
-/// and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB pages.
-const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 256 * 1024;
-/// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`16K * 8 B = 128 KiB` for
-/// `tile_rlens` + `tile_plens`, keeping metadata L2-hot on 122K-row+ groups while decoding all
-/// `<= 16K`-row pages in one pass).
-const DELTA16_TILE_ROWS_MAX: usize = 16_384;
+/// Target per-tile scratch byte cap for L1D-resident 2-half symbol suffix/body decoding
+/// (`Delta16 + Symbol` decode/filter and `Direct + Symbol` body-tiled filter).
+///
+/// Derived from L1D cache geometry: on Graviton4 (`neoverse-v2`, 64 KiB L1D), `24 KiB` scratch
+/// sits comfortably inside L1D alongside the hot `SymbolTable` (`4.25 KiB` `U8` or hot `U12`
+/// working set) plus tile metadata (`<= 16 KiB`), and minimizes spillover on 32–48 KiB x86 L1D,
+/// while still spanning hundreds of rows (`>> SYMBOL_2H_MIN_BYTES = 512 B`) to amortize 2-half
+/// SIMD dispatch.
+pub(in crate::page) const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 24 * 1024;
+/// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`2048 * 8 B = 16 KiB` for
+/// `tile_rlens` + `tile_plens`, keeping metadata + `24 KiB` suffix scratch `<= 40 KiB` inside
+/// 64 KiB L1D even on 1-byte-suffix `Delta16` pages).
+const DELTA16_TILE_ROWS_MAX: usize = 2048;
+
+const _: () = assert!(SYMBOL_SCRATCH_TILE_BYTES_MAX >= SYMBOL_2H_MIN_BYTES * 4);
+const _: () = assert!(DELTA16_TILE_ROWS_MAX.is_multiple_of(PACKED_GROUP_SIZE));
 
 #[inline(never)]
 pub(in crate::page) fn decode_symbol_2h_or_span<S: Simd>(
@@ -1247,10 +1284,11 @@ pub(in crate::page) struct RadixRow {
 
 pub(in crate::page) enum RadixRegs<S: Simd> {
     Nibble16(NibbleSimdRegisters<S>),
-    SkeletonNibble16 {
+    SkeletonNibble16Fast {
         nibble: NibbleSimdRegisters<S>,
         skel: SkeletonSimdRegisters<S>,
     },
+    SkeletonNibble16General(NibbleSimdRegisters<S>),
     Radix64(Radix64SimdRegisters<S>),
 }
 
@@ -1261,10 +1299,15 @@ impl<S: Simd> RadixRegs<S> {
             ParsedRadixMeta::Nibble16 { alphabet } => {
                 Self::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
             }
-            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => Self::SkeletonNibble16 {
-                nibble: NibbleSimdRegisters::load(simd, alphabet),
-                skel: SkeletonSimdRegisters::load(simd, skeleton),
-            },
+            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                let nibble = NibbleSimdRegisters::load(simd, alphabet);
+                let skel = SkeletonSimdRegisters::load(simd, skeleton);
+                if skel.uses_fast_path() {
+                    Self::SkeletonNibble16Fast { nibble, skel }
+                } else {
+                    Self::SkeletonNibble16General(nibble)
+                }
+            }
             ParsedRadixMeta::Radix64 { alphabet } => {
                 Self::Radix64(Radix64SimdRegisters::load(simd, alphabet))
             }
@@ -1289,10 +1332,16 @@ impl<S: Simd> RadixRegs<S> {
                 decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
             }
             (
-                &Self::SkeletonNibble16 { nibble, skel },
+                &Self::SkeletonNibble16Fast { nibble, skel },
                 ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
             ) => {
-                skeleton.decode_row_simd(simd, packed, nibble, skel, dst);
+                skeleton.decode_fast_simd(simd, packed, nibble, skel, dst);
+            }
+            (
+                &Self::SkeletonNibble16General(nibble),
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                skeleton.decode_simd(simd, packed, nibble, dst);
             }
             _ => unreachable!("RadixRegs::load always matches ctx.meta"),
         });
@@ -1358,19 +1407,28 @@ pub(super) fn decode_direct_radix_general_tile<S: Simd>(
         #[inline(always)]
         || {
             dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
-                decode_direct_radix_general_tile_with(ctx, (row_lens, rbuf, range), out, decode_row)
+                decode_direct_radix_general_tile_with(
+                    simd,
+                    ctx,
+                    (row_lens, rbuf, range),
+                    out,
+                    decode_row,
+                )
             })
         },
     )
 }
 
 #[inline(always)]
-fn decode_direct_radix_general_tile_with(
+fn decode_direct_radix_general_tile_with<S: Simd>(
+    simd: S,
     ctx: RadixGroupCtx<'_>,
     (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
     out: RangeOut<'_>,
     mut decode_row: impl FnMut(RadixRow, &mut [u8]),
 ) -> u32 {
+    let pref = ctx.cp;
+    let cp_vec = make_cp_vec(simd, pref);
     let mut write_off = 0usize;
     let mut out_row = 0usize;
     let mut row = range.start;
@@ -1383,9 +1441,8 @@ fn decode_direct_radix_general_tile_with(
             let idx = lane + offset;
             let rlen = rbuf.lens.rlens[idx] as usize;
             if rlen > 0 {
-                let pref = ctx.cp;
                 if !pref.is_empty() {
-                    out.output[write_off..write_off + pref.len()].copy_from_slice(pref);
+                    write_const_prefix(pref, cp_vec, out.output, write_off);
                 }
                 let res_len = rbuf.res_lens[idx];
                 if res_len > 0 {

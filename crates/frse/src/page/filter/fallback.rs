@@ -8,12 +8,14 @@ use crate::codecs::row_lz::{ROW_LZ_DECODE_PAD, RowLzPayloadView};
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::decode::{
-    RadixRegs, RadixRow, SYMBOL_2H_MIN_BYTES, decode_delta16_symbol_tile, decode_symbol_2h_or_span,
-    delta16_slice_suffix_bytes, unpack_delta16_tile_meta,
+    RadixRegs, RadixRow, SYMBOL_2H_MIN_BYTES, SYMBOL_SCRATCH_TILE_BYTES_MAX,
+    decode_delta16_symbol_tile, decode_symbol_2h_or_span, delta16_slice_suffix_bytes,
+    unpack_delta16_tile_meta,
 };
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
 use crate::page::repr::{GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx, RawPayloadView};
 use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::slop::SIMD_SLOP;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
@@ -1058,17 +1060,20 @@ impl FramedScan<'_> {
                     &mut tile_rlens,
                     &mut tile_plens,
                 );
-                if suf_scratch.len() < tile_suf {
-                    suf_scratch.resize(tile_suf, 0);
+                if tile_suf > 0 {
+                    let need = tile_suf + SIMD_SLOP;
+                    if suf_scratch.len() < need {
+                        suf_scratch.resize(need, 0);
+                    }
+                    decode_delta16_symbol_tile(
+                        simd,
+                        table,
+                        sym_view,
+                        row..next_row,
+                        (&tile_rlens, &tile_plens, cp_len_u32),
+                        &mut suf_scratch[..need],
+                    );
                 }
-                decode_delta16_symbol_tile(
-                    simd,
-                    table,
-                    sym_view,
-                    row..next_row,
-                    (&tile_rlens, &tile_plens, cp_len_u32),
-                    &mut suf_scratch[..tile_suf],
-                );
                 self.eval_delta16_tile_groups(
                     (row, next_row, g_range.start),
                     (cp, len_range),
@@ -1113,7 +1118,45 @@ impl FramedScan<'_> {
         }
     }
 
-    /// Dense-scan L2-tiled 2-half SIMD body-only decode for `Direct + Symbol` (skips copying
+    /// Plan one L1D byte-budgeted (`<= SYMBOL_SCRATCH_TILE_BYTES_MAX`, `1..=16` groups) body tile.
+    #[inline]
+    fn plan_direct_symbol_body_tile(
+        lens: IndexedPackedU32<'_>,
+        cp_len_u32: u32,
+        (g, g_cap): (usize, usize),
+        tile_blens: &mut Vec<usize>,
+    ) -> (usize, usize) {
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut group_blens = [0usize; PACKED_GROUP_SIZE];
+        tile_blens.clear();
+        let mut total_body = 0usize;
+        let mut g_end = g;
+        while g_end < g_cap {
+            let glen = lens.unpack_group(g_end, &mut rlen_buf);
+            let mut group_body = 0usize;
+            for (dst_blen, &rlen) in group_blens[..glen].iter_mut().zip(&rlen_buf[..glen]) {
+                let blen = if rlen > cp_len_u32 {
+                    (rlen - cp_len_u32) as usize
+                } else {
+                    0
+                };
+                *dst_blen = blen;
+                group_body += blen;
+            }
+            if g_end > g && total_body + group_body > SYMBOL_SCRATCH_TILE_BYTES_MAX {
+                break;
+            }
+            tile_blens.extend_from_slice(&group_blens[..glen]);
+            total_body += group_body;
+            g_end += 1;
+            if total_body >= SYMBOL_SCRATCH_TILE_BYTES_MAX {
+                break;
+            }
+        }
+        (g_end, total_body)
+    }
+
+    /// Dense-scan L1D-tiled 2-half SIMD body-only decode for `Direct + Symbol` (skips copying
     /// `const_prefix` when the predicate depends only on the variable body).
     #[inline(always)]
     pub(super) fn filter_direct_symbol_body_tiled<
@@ -1127,55 +1170,49 @@ impl FramedScan<'_> {
         out: &mut [u64],
         mut pred: P,
     ) -> Result<(), FrseError> {
-        const TILE_GROUPS: usize = 16;
+        const TILE_GROUPS_MAX: usize = 16;
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
         let cp_len_u32 = self.fp.cp_len();
         let num_rows = self.fp.num_rows() as usize;
         let g_range = self.scope.group_range();
         self.fp.with_symbol_table(symbol_table, |table| {
-            let mut tile_blens = Vec::with_capacity(TILE_GROUPS * PACKED_GROUP_SIZE);
+            let mut tile_blens = Vec::with_capacity(TILE_GROUPS_MAX * PACKED_GROUP_SIZE);
             let mut body_buf = Vec::new();
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
             let mut g = g_range.start;
             while g < g_range.end {
-                let g_end = (g + TILE_GROUPS).min(g_range.end);
+                let g_cap = (g + TILE_GROUPS_MAX).min(g_range.end);
                 let tile_row_start = g * PACKED_GROUP_SIZE;
-                let tile_row_end = (g_end * PACKED_GROUP_SIZE).min(num_rows);
-                tile_blens.clear();
-                let mut total_body = 0usize;
-                for cur_g in g..g_end {
-                    let glen = lens.unpack_group(cur_g, &mut rlen_buf);
-                    for &rlen in &rlen_buf[..glen] {
-                        let blen = if rlen > cp_len_u32 {
-                            (rlen - cp_len_u32) as usize
-                        } else {
-                            0
-                        };
-                        tile_blens.push(blen);
-                        total_body += blen;
-                    }
-                }
-                if body_buf.len() < total_body {
-                    body_buf.resize(total_body, 0);
-                }
-                let n = tile_row_end - tile_row_start;
-                let midpoint = (total_body >= SYMBOL_2H_MIN_BYTES && n >= PACKED_GROUP_SIZE)
-                    .then(|| {
-                        let mid_row = n / 2;
-                        let mid_byte: usize = tile_blens[..mid_row].iter().sum();
-                        (mid_byte >= 128 && total_body - mid_byte >= 128)
-                            .then_some((mid_row, mid_byte))
-                    })
-                    .flatten();
-                decode_symbol_2h_or_span(
-                    simd,
-                    table,
-                    sym_view,
-                    tile_row_start..tile_row_end,
-                    &mut body_buf[..total_body],
-                    midpoint,
+                let (g_end, total_body) = Self::plan_direct_symbol_body_tile(
+                    lens,
+                    cp_len_u32,
+                    (g, g_cap),
+                    &mut tile_blens,
                 );
+                let tile_row_end = (g_end * PACKED_GROUP_SIZE).min(num_rows);
+                if total_body > 0 {
+                    let need = total_body + SIMD_SLOP;
+                    if body_buf.len() < need {
+                        body_buf.resize(need, 0);
+                    }
+                    let n = tile_row_end - tile_row_start;
+                    let midpoint = (total_body >= SYMBOL_2H_MIN_BYTES && n >= PACKED_GROUP_SIZE)
+                        .then(|| {
+                            let mid_row = n / 2;
+                            let mid_byte: usize = tile_blens[..mid_row].iter().sum();
+                            (mid_byte >= 128 && total_body - mid_byte >= 128)
+                                .then_some((mid_row, mid_byte))
+                        })
+                        .flatten();
+                    decode_symbol_2h_or_span(
+                        simd,
+                        table,
+                        sym_view,
+                        tile_row_start..tile_row_end,
+                        &mut body_buf[..need],
+                        midpoint,
+                    );
+                }
                 self.eval_direct_symbol_body_tile(
                     (g, g_end, g_range.start),
                     (&tile_blens, &body_buf, min_body_len),

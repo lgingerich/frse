@@ -14,7 +14,8 @@ use crate::errors::FrseError;
 use crate::util::narrow;
 use crate::util::wire::{
     PACKED_GROUP_SIZE, PackedLens, PackedValues, WireReader, parse_group, read_group_lane,
-    unpack_group_checked, write_packed_group,
+    unpack_group_checked, write_constant_packed_group, write_packed_group,
+    write_packed_group_and_sum,
 };
 
 const MODE_CONSTANT: u8 = 0;
@@ -44,43 +45,56 @@ pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &m
     if count == 0 {
         return;
     }
+    let group_count = count.div_ceil(PACKED_GROUP_SIZE);
     let mut group_buf = [0u32; PACKED_GROUP_SIZE];
     let first_end = count.min(PACKED_GROUP_SIZE);
     let first_group = values.group(0..first_end, &mut group_buf);
     let first = first_group[0];
-    let mut all_equal = first_group.iter().all(|&v| v == first);
-    if all_equal && count > PACKED_GROUP_SIZE {
-        let mut start = PACKED_GROUP_SIZE;
-        while start < count {
+    if count <= PACKED_GROUP_SIZE {
+        if first_group.iter().all(|&v| v == first) {
+            write_indexed_packed_u32_constant(first, count, out);
+        } else {
+            out.push(MODE_SINGLE_GROUP);
+            write_packed_group(first_group, out);
+        }
+        return;
+    }
+    let mut first_diff_group: Option<usize> = first_group.iter().any(|&v| v != first).then_some(0);
+    if first_diff_group.is_none() {
+        for g in 1..group_count {
+            let start = g * PACKED_GROUP_SIZE;
             let end = (start + PACKED_GROUP_SIZE).min(count);
             if values
                 .group(start..end, &mut group_buf)
                 .iter()
                 .any(|&v| v != first)
             {
-                all_equal = false;
+                first_diff_group = Some(g);
                 break;
             }
-            start = end;
         }
     }
-    if all_equal {
+    let Some(diff_g) = first_diff_group else {
         write_indexed_packed_u32_constant(first, count, out);
         return;
-    }
-    if count <= PACKED_GROUP_SIZE {
-        let group = values.group(0..count, &mut group_buf);
-        out.push(MODE_SINGLE_GROUP);
-        write_packed_group(group, out);
-        return;
-    }
-    let group_count = count.div_ceil(PACKED_GROUP_SIZE);
+    };
     out.push(MODE_INDEXED);
     let dir_start = out.len();
     out.resize(dir_start + group_count * DIR_ENTRY_BYTES, 0);
     let payload_start = out.len();
     let mut cumulative_sum = 0u32;
-    for group_index in 0..group_count {
+    let const_group_sum = u64::from(first) * (PACKED_GROUP_SIZE as u64);
+    for group_index in 0..diff_g {
+        let wire_offset = u32::try_from(out.len() - payload_start)
+            .expect("indexed packed u32 payload fits in u32");
+        let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
+        out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
+        out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
+        write_constant_packed_group(first, out);
+        cumulative_sum = u32::try_from(u64::from(cumulative_sum) + const_group_sum)
+            .expect("indexed packed u32 cumulative sum fits in u32");
+    }
+    for group_index in diff_g..group_count {
         let start = group_index * PACKED_GROUP_SIZE;
         let end = (start + PACKED_GROUP_SIZE).min(count);
         let wire_offset = u32::try_from(out.len() - payload_start)
@@ -89,8 +103,7 @@ pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &m
         out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
         out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
         let group = values.group(start..end, &mut group_buf);
-        write_packed_group(group, out);
-        let group_sum: u64 = group.iter().map(|&v| u64::from(v)).sum();
+        let group_sum = write_packed_group_and_sum(group, out);
         cumulative_sum = u32::try_from(u64::from(cumulative_sum) + group_sum)
             .expect("indexed packed u32 cumulative sum fits in u32");
     }

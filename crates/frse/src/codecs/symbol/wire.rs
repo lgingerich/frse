@@ -9,8 +9,8 @@ use super::{
     SymbolWidth, U12_META_LEN_SHIFT, symbol_table_capacity, u12_byte_offset, u12_bytes_capacity,
 };
 use crate::errors::FrseError;
-use crate::util::narrow;
 use crate::util::wire::{WireReader, WireSink};
+use crate::util::{narrow, shrink_if_oversized};
 
 /// Bit 7 of `width_tag` signals a token-0 `LongPrefix` tier (`17..=272 B`) immediately after
 /// `width_tag`. When cleared (`0`), the wire encoding is byte-for-byte identical to body-only
@@ -298,17 +298,18 @@ impl SymbolTable {
         }) = Self::parse_wire_slices(reader)?
         else {
             self.width = SymbolWidth::U8;
-            self.lens_pad.clear();
-            self.table16.clear();
+            self.lens_pad = Vec::new();
+            self.table16 = Vec::new();
             self.u12_meta = Vec::new();
             self.u12_bytes = Vec::new();
             self.u12_body_bytes = 0;
             self.body_count = 0;
             self.prefix_count = 0;
-            self.prefix_offsets.clear();
-            self.prefix_bytes.clear();
+            self.prefix_offsets = Vec::new();
+            self.prefix_bytes = Vec::new();
             self.len_max = 0;
             self.present_bytes = std::sync::OnceLock::new();
+            self.utf8_info = std::sync::OnceLock::new();
             return Ok(());
         };
         let prev_width = self.width;
@@ -328,7 +329,7 @@ impl SymbolTable {
                 );
             }
             SymbolWidth::U12 => {
-                self.reload_u12_body(table_capacity, raw_lens, raw_bytes);
+                self.reload_u12_body(table_capacity, prev_width, raw_lens, raw_bytes);
             }
         }
         self.prefix_offsets.clear();
@@ -343,11 +344,14 @@ impl SymbolTable {
             }
             self.prefix_bytes.extend_from_slice(prefix_bytes);
         }
+        shrink_if_oversized(&mut self.prefix_offsets);
+        shrink_if_oversized(&mut self.prefix_bytes);
         self.width = width;
         self.body_count = narrow(body_count);
         self.prefix_count = narrow(prefix_count);
         self.len_max = len_max;
         self.present_bytes = std::sync::OnceLock::new();
+        self.utf8_info = std::sync::OnceLock::new();
         Ok(())
     }
 
@@ -393,8 +397,19 @@ impl SymbolTable {
         self.u12_body_bytes = 0;
     }
 
-    fn reload_u12_body(&mut self, table_capacity: usize, raw_lens: &[u8], raw_bytes: &[u8]) {
+    fn reload_u12_body(
+        &mut self,
+        table_capacity: usize,
+        prev_width: SymbolWidth,
+        raw_lens: &[u8],
+        raw_bytes: &[u8],
+    ) {
         let body_count = raw_lens.len();
+        if prev_width == SymbolWidth::U8 || !self.lens_pad.is_empty() || !self.table16.is_empty() {
+            // Release unused U8 TLS backing buffers when a cached slot transitions to U12.
+            self.lens_pad = Vec::new();
+            self.table16 = Vec::new();
+        }
         if self.u12_meta.len() < table_capacity {
             self.u12_meta.resize(table_capacity, 0);
         } else {
@@ -788,5 +803,76 @@ mod tests {
                 detail: "symbol dictionary body + long prefixes exceeds code-width capacity"
             })
         ));
+    }
+
+    #[test]
+    fn reload_from_wire_releases_unused_width_buffers_and_invalidates_lazy_caches() {
+        let mut u8_lens = vec![0u8; 256];
+        let mut u8_t16 = vec![[0u8; 16]; 256];
+        u8_lens[0] = 5;
+        u8_t16[0][..5].copy_from_slice(b"hello");
+        u8_lens[1] = 5;
+        u8_t16[1][..5].copy_from_slice(b"world");
+        let mut lp_offs = vec![0u32];
+        let mut lp_bytes = Vec::new();
+        for i in 0u8..8 {
+            let mut p = [b'x'; 200];
+            p[0] = b'A' + i;
+            lp_bytes.extend_from_slice(&p);
+            lp_offs.push(narrow(lp_bytes.len()));
+        }
+        let u8_ascii = SymbolTable::new_with_long_prefixes(
+            SymbolWidth::U8,
+            u8_lens,
+            u8_t16,
+            2,
+            5,
+            (lp_offs, lp_bytes),
+        );
+        let mut u8_wire = Vec::new();
+        u8_ascii.write_wire(&mut u8_wire);
+
+        // Non-UTF-8 U12 table without long prefixes.
+        let mut u12_lens = vec![0u8; 1024];
+        let mut u12_t16 = vec![[0u8; 16]; 1024];
+        u12_lens[0] = 2;
+        u12_t16[0][..2].copy_from_slice(&[0xFF, 0xFE]);
+        u12_lens[1] = 3;
+        u12_t16[1][..3].copy_from_slice(b"abc");
+        let u12_non_utf8 = SymbolTable::new(SymbolWidth::U12, u12_lens, u12_t16, 2, 3);
+        let mut u12_wire = Vec::new();
+        u12_non_utf8.write_wire(&mut u12_wire);
+
+        let mut slot = SymbolTable::empty();
+        // 1. Load U8 ASCII with long prefixes and populate both lazy OnceLocks.
+        let mut r_u8 = WireReader::new(&u8_wire);
+        slot.reload_from_wire(&mut r_u8).expect("reload U8");
+        assert!(slot.present_bytes().covers(b"h", false));
+        assert!(slot.stream_all_phrases_utf8(&[0, 1]));
+        assert!(slot.table16.capacity() >= 256);
+        assert!(slot.lens_pad.capacity() >= 256);
+        assert!(slot.prefix_bytes.capacity() >= 1600);
+
+        // 2. Reload U12 non-UTF-8 without long prefixes: must release U8 buffers, shrink prefix
+        //    buffers, and invalidate both `present_bytes` and `utf8_info`.
+        let mut r_u12 = WireReader::new(&u12_wire);
+        slot.reload_from_wire(&mut r_u12).expect("reload U12");
+        assert_eq!(slot.width(), SymbolWidth::U12);
+        assert_eq!(slot.table16.capacity(), 0);
+        assert_eq!(slot.lens_pad.capacity(), 0);
+        assert!(slot.prefix_bytes.capacity() <= 256);
+        assert!(!slot.present_bytes().covers(b"h", false));
+        assert!(slot.present_bytes().covers(&[0xFF], false));
+        assert!(!slot.stream_all_phrases_utf8(&[0, 0, 0]));
+
+        // 3. Reload back to U8 ASCII: must release U12 buffers and refresh lazy caches.
+        let mut r_u8_again = WireReader::new(&u8_wire);
+        slot.reload_from_wire(&mut r_u8_again)
+            .expect("reload back to U8");
+        assert_eq!(slot.width(), SymbolWidth::U8);
+        assert_eq!(slot.u12_meta.capacity(), 0);
+        assert_eq!(slot.u12_bytes.capacity(), 0);
+        assert!(slot.stream_all_phrases_utf8(&[0, 1]));
+        assert!(slot.present_bytes().covers(b"h", false));
     }
 }

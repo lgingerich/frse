@@ -370,3 +370,112 @@ fn is_validated_utf8_and_narrow_id_unpack_contracts() {
         assert_eq!(u32::from(ids_u16[i]), ids_u32[i]);
     }
 }
+
+fn verify_whole_dict_decode_case(label: &str, rows: &[String]) {
+    use crate::page::{AnchorMode, FrseCodec};
+
+    let codec = FrseCodec::default();
+    let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
+    let buf = codec.encode(&refs).expect("encode");
+    let page = buf.as_page();
+    assert_eq!(
+        page.anchor_mode(),
+        AnchorMode::WholeDictionary,
+        "{label} should encode as WholeDictionary"
+    );
+    let dec = page.decode();
+    let (mut flat, mut offs) = (Vec::new(), Vec::new());
+    dec.all(&mut flat, &mut offs);
+    assert_eq!(offs.len(), rows.len() + 1, "{label}: all offsets len");
+
+    // Exact caller-sized `all_into` with zero trailing slop.
+    let mut exact_out = vec![0xAAu8; page.total_raw_bytes() as usize];
+    let mut exact_offs = vec![0xFFFF_FFFFu32; rows.len() + 1];
+    let written = dec
+        .all_into(&mut exact_out, &mut exact_offs)
+        .expect("all_into");
+    assert_eq!(written, page.total_raw_bytes(), "{label}: all_into written");
+    assert_eq!(exact_out, flat, "{label}: all_into bytes");
+    assert_eq!(exact_offs, offs, "{label}: all_into offs");
+
+    // `append_range` preserving existing prefix and overwriting reused offsets.
+    let mut appended = b"PRE:".to_vec();
+    let mut app_offs = vec![999u32; 50];
+    dec.append_range(13..1_111, &mut appended, &mut app_offs)
+        .expect("append_range");
+    assert_eq!(&appended[..4], b"PRE:", "{label}: append_range prefix");
+    let expected_sub: Vec<u8> = refs[13..1_111]
+        .iter()
+        .flat_map(|r| r.iter().copied())
+        .collect();
+    assert_eq!(
+        &appended[4..],
+        expected_sub.as_slice(),
+        "{label}: append_range bytes"
+    );
+
+    // Multi-tile `all_views`.
+    let (mut vdata, mut views) = (Vec::new(), Vec::new());
+    let has_outlined = dec.all_views(0, &mut vdata, &mut views);
+    assert_eq!(views.len(), rows.len(), "{label}: all_views len");
+    for (i, &v) in views.iter().enumerate() {
+        let len = (v & 0xFFFF_FFFF) as usize;
+        assert_eq!(len, refs[i].len(), "{label}: view len row {i}");
+        if len <= 12 {
+            assert_eq!(
+                &v.to_le_bytes()[4..4 + len],
+                refs[i],
+                "{label}: inline row {i}"
+            );
+        } else {
+            assert!(has_outlined, "{label}: outlined flag");
+            let off = (v >> 96) as usize;
+            assert_eq!(&vdata[off..off + len], refs[i], "{label}: outlined row {i}");
+        }
+    }
+}
+
+#[test]
+fn whole_dict_all_short_mixed_and_tiled_views_parity() {
+    let cases: [(&str, Vec<String>); 4] = [
+        (
+            "all_short_16",
+            (0..2_500usize)
+                .map(|i| match i % 20 {
+                    0 => String::new(),
+                    k => format!("k{k:02}_val"),
+                })
+                .collect(),
+        ),
+        (
+            "all_short_32",
+            (0..2_500usize)
+                .map(|i| format!("entry_medium_len_{:02}_payload", i % 24))
+                .collect(),
+        ),
+        (
+            "mixed_16_and_long",
+            (0..2_500usize)
+                .map(|i| match i % 15 {
+                    0 => "L".repeat(80),
+                    k => format!("s{k:02}"),
+                })
+                .collect(),
+        ),
+        (
+            "compressed_dict_tiled_views",
+            (0..2_600usize)
+                .map(|i| {
+                    format!(
+                        "https://cdn.example.org/service/v1/resource_{:04}/item",
+                        i % 300
+                    )
+                })
+                .collect(),
+        ),
+    ];
+
+    for (label, rows) in cases {
+        verify_whole_dict_decode_case(label, &rows);
+    }
+}

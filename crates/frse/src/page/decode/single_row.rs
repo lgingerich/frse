@@ -66,7 +66,7 @@ pub(super) struct GatherViewsSink<'a> {
 }
 
 impl GatherViewsSink<'_> {
-    #[inline(always)]
+    #[inline]
     fn for_each(self, mut decode_row: impl FnMut(usize, &mut [u8])) {
         let const_len = self.lens.constant_value();
         let mut cached_len_group = usize::MAX;
@@ -144,7 +144,7 @@ pub(super) enum RowTargets<'a> {
 }
 
 impl RowTargets<'_> {
-    #[inline(always)]
+    #[inline]
     fn for_each(self, mut f: impl FnMut(usize, &mut [u8])) {
         match self {
             Self::Single { row_id, target } => f(row_id as usize, target),
@@ -153,9 +153,10 @@ impl RowTargets<'_> {
                 offsets,
                 output,
             } => {
+                let base = offsets[0] as usize;
                 for (idx, &id) in row_ids.iter().enumerate() {
-                    let start = offsets[idx] as usize;
-                    let end = offsets[idx + 1] as usize;
+                    let start = offsets[idx] as usize - base;
+                    let end = offsets[idx + 1] as usize - base;
                     if start < end {
                         f(id as usize, &mut output[start..end]);
                     }

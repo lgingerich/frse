@@ -479,6 +479,15 @@ impl RadixExceptions {
         self.row_ids.len()
     }
 
+    /// Approximate heap bytes retained by this exception table's backing `Vec`s.
+    #[inline]
+    #[must_use]
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        self.row_ids.capacity() * size_of::<u32>()
+            + self.byte_offsets.capacity() * size_of::<u32>()
+            + self.data.capacity()
+    }
+
     /// Raw residual of `row_id` if it is an exception row, or `None` if it is not (a miss is
     /// the normal answer for clean rows, so `.ok()` on the search result is the intended mapping).
     #[inline]

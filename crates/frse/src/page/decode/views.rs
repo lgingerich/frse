@@ -9,7 +9,7 @@ use super::framed::{
 };
 use super::gather::{checked_next_offset, for_each_whole_dict_id};
 use super::single_row::{GatherViewsSink, RowTargets, decode_framed_targets};
-use super::whole_dict::{FlatDictSlice, copy_flat_entry};
+use super::whole_dict::{FlatDictSlice, PreparedWholeDict, copy_flat_entry};
 use super::{PageDecoder, RangeOut, unpack_all_offsets};
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::row_lz::RowLzPayloadView;
@@ -1044,7 +1044,7 @@ fn decode_direct_row_lz_views(
                 }
                 let res_len = rlen - cp_len;
                 if res_len > 0 {
-                    lz_view.decode_span(span, &mut out.output[dst_off + cp_len..dst_off + rlen]);
+                    lz_view.decode_span_padded(span, &mut out.output[dst_off + cp_len..], res_len);
                 }
                 let (view, outlined) = make_german_view_padded(
                     out.output,
@@ -1591,7 +1591,52 @@ pub(super) fn decode_range_views_into(
         }
     }
 
+    if let PageKind::WholeDict(wd) = page.kind()
+        && let Some(prepared) =
+            PreparedWholeDict::try_prepare(wd, (range.end - range.start) as usize)
+    {
+        return decode_whole_dict_views(&prepared, range, views_out);
+    }
+
     decode_range_views_tiled(page, range, views_out)
+}
+
+fn decode_whole_dict_views(
+    prepared: &PreparedWholeDict<'_>,
+    range: Range<u32>,
+    mut views_out: ViewsOut<'_>,
+) -> Result<bool, FrseError> {
+    let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
+    let mut has_outlined = false;
+    let mut write_off = 0usize;
+    let mut cur = range.start;
+    while cur < range.end {
+        let tile_end = cur
+            .saturating_add(narrow::<u32, _>(VIEW_TILE_ROWS))
+            .min(range.end);
+        let tile_len = (tile_end - cur) as usize;
+        let tile_bytes = prepared.range_byte_len(cur..tile_end);
+        has_outlined |= views_out.decode_tile(
+            &mut write_off,
+            tile_bytes,
+            &mut tile_offsets[..=tile_len],
+            (&[], false),
+            |tile_out, offs| {
+                offs[0] = 0;
+                Ok(prepared.decode_range(
+                    cur..tile_end,
+                    RangeOut {
+                        output: tile_out,
+                        row_offsets: offs,
+                    },
+                    tile_bytes,
+                ) as usize)
+            },
+        )?;
+        cur = tile_end;
+    }
+    views_out.check_exact(write_off)?;
+    Ok(has_outlined)
 }
 
 fn decode_range_views_tiled(
@@ -1619,7 +1664,9 @@ fn decode_range_views_tiled(
             tile_bytes,
             &mut tile_offsets[..=tile_len],
             (cp, false),
-            |tile_out, offs| Ok(decoder.decode_range_into(cur..tile_end, tile_out, offs)? as usize),
+            |tile_out, offs| {
+                Ok(decoder.decode_range_into(cur..tile_end, tile_out, offs, tile_bytes)? as usize)
+            },
         )?;
         cur = tile_end;
     }

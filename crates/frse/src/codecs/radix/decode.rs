@@ -82,9 +82,8 @@ pub(crate) struct SkeletonSimdRegisters<S: Simd> {
 }
 
 impl<S: Simd> SkeletonSimdRegisters<S> {
-    #[cfg(test)]
     #[inline(always)]
-    pub(super) const fn uses_fast_path(&self) -> bool {
+    pub(crate) const fn uses_fast_path(&self) -> bool {
         self.use_fast_path
     }
 
@@ -152,6 +151,7 @@ impl SkeletonTemplate {
     /// and ISO timestamps) and falls back to the general 64B SIMD scatter path otherwise — always
     /// passing the padded payload slice so `variable_len <= 30` never drops to the scalar nibble
     /// loop.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn decode_row_simd<S: Simd>(
         &self,
@@ -175,9 +175,10 @@ impl SkeletonTemplate {
     }
 
     /// Preloaded-register SIMD decode for `variable_len <= 32` and `total_len <= 48` (e.g. 36B
-    /// UUIDs).
+    /// UUIDs). Callers must pass `compressed` with `>= 16` readable bytes (guaranteed by
+    /// `SIMD_SLOP` / padded-tail helpers).
     #[inline(always)]
-    fn decode_fast_simd<S: Simd>(
+    pub(crate) fn decode_fast_simd<S: Simd>(
         &self,
         simd: S,
         compressed: &[u8],
@@ -205,7 +206,7 @@ impl SkeletonTemplate {
 
     /// General pure `fearless_simd` decode of any skeleton-nibble row (`total_len <= 64`).
     #[inline(always)]
-    fn decode_simd<S: Simd>(
+    pub(crate) fn decode_simd<S: Simd>(
         &self,
         simd: S,
         compressed_padded: &[u8],
@@ -450,11 +451,13 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
         && out_offset + 16 <= target.len()
     {
         let indices0 = unpack.indices(&compressed_padded[input_offset..input_offset + 16]);
-        let (out16, _) = registers
-            .low_half
-            .concat_swizzle_dyn(registers.high_half, indices0.combine(indices0))
-            .split();
-        out16.store_slice(&mut target[out_offset..out_offset + 16]);
+        // Direct 16B 64-entry LUT lookup (`0..32` | `32..64`) avoids computing and discarding a
+        // duplicate upper 16B lane via 32B `concat_swizzle_dyn`.
+        let (lut0, lut1) = registers.low_half.split();
+        let (lut2, lut3) = registers.high_half.split();
+        let lo = lut0.concat_swizzle_dyn_precise(lut1, indices0);
+        let hi = lut2.concat_swizzle_dyn_precise(lut3, indices0 - u8x16::splat(indices0.simd, 32));
+        (lo | hi).store_slice(&mut target[out_offset..out_offset + 16]);
         input_offset += 12;
         out_offset += 16;
     }
