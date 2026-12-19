@@ -321,24 +321,69 @@ const fn bit_mask(bit_width: u8) -> u32 {
     }
 }
 
-/// Unpack `count` `W`-bit IDs (`1 <= W <= 7`) from `data` (which carries `+8B` tail padding past
-/// the group) into `dst`, extracting 8 byte-aligned lanes (`8 * W` bits = `W` bytes) per 64-bit
-/// load.
+/// Unpack `count` `W`-bit IDs (`1 <= W <= 8`) from `data` (which carries `+8B` tail padding past
+/// the group) into `dst`, extracting 8 byte-aligned lanes (`8 * W` bits = `W` bytes) per load.
 #[inline(always)]
 fn unpack_octets_u8<const W: usize>(data: &[u8], count: usize, dst: &mut [u8; MINI_BLOCK_ROWS]) {
     const {
         assert!(W >= 1 && W <= 8, "octet u8 unpack handles 1..=8 bit widths");
     }
-    let mask = narrow::<u8, u32>((1u32 << W) - 1);
     let octets = count.div_ceil(8);
+    if octets == 0 {
+        return;
+    }
+    if W == 1 {
+        let (chunks, _) = dst.as_chunks_mut::<8>();
+        for (chunk, &b) in chunks[..octets].iter_mut().zip(&data[..octets]) {
+            chunk[0] = b & 1;
+            chunk[1] = (b >> 1) & 1;
+            chunk[2] = (b >> 2) & 1;
+            chunk[3] = (b >> 3) & 1;
+            chunk[4] = (b >> 4) & 1;
+            chunk[5] = (b >> 5) & 1;
+            chunk[6] = (b >> 6) & 1;
+            chunk[7] = b >> 7;
+        }
+        return;
+    }
+    if W == 2 {
+        let (chunks, _) = dst.as_chunks_mut::<4>();
+        let byte_count = count.div_ceil(4);
+        for (chunk, &b) in chunks[..byte_count].iter_mut().zip(&data[..byte_count]) {
+            chunk[0] = b & 0x03;
+            chunk[1] = (b >> 2) & 0x03;
+            chunk[2] = (b >> 4) & 0x03;
+            chunk[3] = b >> 6;
+        }
+        return;
+    }
+    if W == 4 {
+        let (chunks, _) = dst.as_chunks_mut::<2>();
+        let byte_count = count.div_ceil(2);
+        for (chunk, &b) in chunks[..byte_count].iter_mut().zip(&data[..byte_count]) {
+            chunk[0] = b & 0x0F;
+            chunk[1] = b >> 4;
+        }
+        return;
+    }
+    let mask = narrow::<u8, u32>((1u32 << W) - 1);
+    assert!(
+        (octets - 1) * W + 8 <= data.len(),
+        "packed_data carries +8B tail padding past every group"
+    );
     let (chunks, _) = dst.as_chunks_mut::<8>();
     for (octet_idx, chunk) in chunks[..octets].iter_mut().enumerate() {
-        let byte_offset = octet_idx * W;
-        let word = u64::from_le_bytes(
-            *data[byte_offset..]
-                .first_chunk::<8>()
-                .expect("packed_data carries +8B tail padding past every group"),
-        );
+        let b = octet_idx * W;
+        let word = u64::from_le_bytes([
+            data[b],
+            data[b + 1],
+            data[b + 2],
+            data[b + 3],
+            data[b + 4],
+            data[b + 5],
+            data[b + 6],
+            data[b + 7],
+        ]);
         chunk[0] = ((word & 0xFF) as u8) & mask;
         chunk[1] = (((word >> W) & 0xFF) as u8) & mask;
         chunk[2] = (((word >> (W * 2)) & 0xFF) as u8) & mask;
@@ -350,20 +395,116 @@ fn unpack_octets_u8<const W: usize>(data: &[u8], count: usize, dst: &mut [u8; MI
     }
 }
 
+/// Unpack `out.len()` `W`-bit IDs (`W` in `{9, 10, 11, 12}`) with compile-time constant shifts
+/// and a single hoisted bounds check so `WholeDictionary` 512..4096-entry groups unpack at peak
+/// throughput without dynamic shifts or per-chunk panic branches.
+#[inline(always)]
+fn unpack_word_lanes_const<const W: usize>(data: &[u8], out: &mut [u32]) {
+    const {
+        assert!(
+            W >= 9 && W <= 12,
+            "constant-width wide unpack specializes 9..=12 bit widths"
+        );
+    }
+    if out.is_empty() {
+        return;
+    }
+    let mask = (1u32 << W) - 1;
+    let last_byte_off = ((out.len() - 1) * W) >> BYTE_SHIFT;
+    assert!(
+        last_byte_off + 8 <= data.len(),
+        "packed_data carries +8B tail padding past every group"
+    );
+    let read_u64 = |b: usize| -> u64 {
+        u64::from_le_bytes([
+            data[b],
+            data[b + 1],
+            data[b + 2],
+            data[b + 3],
+            data[b + 4],
+            data[b + 5],
+            data[b + 6],
+            data[b + 7],
+        ])
+    };
+    if W == 10 || W == 12 {
+        // 4 * 10 = 40 bits (5 B), 4 * 12 = 48 bits (6 B): byte-aligned every 4 lanes (`shift == 0`).
+        let stride = (4 * W) / 8;
+        let (chunks, tail) = out.as_chunks_mut::<4>();
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
+            let word = read_u64(idx * stride);
+            chunk[0] = low_u32(word) & mask;
+            chunk[1] = low_u32(word >> W) & mask;
+            chunk[2] = low_u32(word >> (W * 2)) & mask;
+            chunk[3] = low_u32(word >> (W * 3)) & mask;
+        }
+        if !tail.is_empty() {
+            let mut word = read_u64(chunks.len() * stride);
+            for slot in tail {
+                *slot = low_u32(word) & mask;
+                word >>= W;
+            }
+        }
+        return;
+    }
+    // W == 9 (8 lanes = 9 B) or W == 11 (8 lanes = 11 B): byte-aligned every 8 lanes;
+    // lanes 0..4 start at shift 0, lanes 4..8 start at byte `4*W/8` with shift 4.
+    let half_byte = (4 * W) / 8;
+    let (chunks, tail) = out.as_chunks_mut::<8>();
+    for (idx, chunk) in chunks.iter_mut().enumerate() {
+        let base = idx * W;
+        let w0 = read_u64(base);
+        chunk[0] = low_u32(w0) & mask;
+        chunk[1] = low_u32(w0 >> W) & mask;
+        chunk[2] = low_u32(w0 >> (W * 2)) & mask;
+        chunk[3] = low_u32(w0 >> (W * 3)) & mask;
+        let w1 = read_u64(base + half_byte) >> 4;
+        chunk[4] = low_u32(w1) & mask;
+        chunk[5] = low_u32(w1 >> W) & mask;
+        chunk[6] = low_u32(w1 >> (W * 2)) & mask;
+        chunk[7] = low_u32(w1 >> (W * 3)) & mask;
+    }
+    if !tail.is_empty() {
+        let mut bit_offset = chunks.len() * W * 8;
+        for slot in tail {
+            let b = bit_offset >> BYTE_SHIFT;
+            let shift = bit_offset & BYTE_BIT_MASK;
+            *slot = low_u32(read_u64(b) >> shift) & mask;
+            bit_offset += W;
+        }
+    }
+}
+
 /// Unpack `out.len()` `width`-bit IDs from `data` (which carries `+8B` tail padding past the
 /// group) by loading 64-bit words and extracting `LANES` IDs per load.
 #[inline(always)]
 fn unpack_word_lanes<const LANES: usize>(data: &[u8], width: usize, mask: u32, out: &mut [u32]) {
+    if out.is_empty() {
+        return;
+    }
+    let last_byte_off = ((out.len() - 1) * width) >> BYTE_SHIFT;
+    assert!(
+        last_byte_off + 8 <= data.len(),
+        "packed_data carries +8B tail padding past every group"
+    );
+    let read_u64 = |b: usize| -> u64 {
+        u64::from_le_bytes([
+            data[b],
+            data[b + 1],
+            data[b + 2],
+            data[b + 3],
+            data[b + 4],
+            data[b + 5],
+            data[b + 6],
+            data[b + 7],
+        ])
+    };
     let (chunks, tail) = out.as_chunks_mut::<LANES>();
     let mut bit_offset = 0usize;
     for chunk in chunks {
         let byte_offset = bit_offset >> BYTE_SHIFT;
         let shift = bit_offset & BYTE_BIT_MASK;
-        let mut word = u64::from_le_bytes(
-            *data[byte_offset..]
-                .first_chunk::<8>()
-                .expect("packed_data carries +8B tail padding past every group"),
-        ) >> shift;
+        let mut word = read_u64(byte_offset) >> shift;
         for slot in chunk {
             *slot = low_u32(word) & mask;
             word >>= width;
@@ -373,11 +514,7 @@ fn unpack_word_lanes<const LANES: usize>(data: &[u8], width: usize, mask: u32, o
     if !tail.is_empty() {
         let byte_offset = bit_offset >> BYTE_SHIFT;
         let shift = bit_offset & BYTE_BIT_MASK;
-        let mut word = u64::from_le_bytes(
-            *data[byte_offset..]
-                .first_chunk::<8>()
-                .expect("packed_data carries +8B tail padding past every group"),
-        ) >> shift;
+        let mut word = read_u64(byte_offset) >> shift;
         for slot in tail {
             *slot = low_u32(word) & mask;
             word >>= width;
@@ -2098,14 +2235,14 @@ fn load_u64_le_tail_safe(data: &[u8], byte_pos: usize) -> u64 {
 
 #[inline(always)]
 fn unpack_wide_slice(data: &[u8], width: usize, mask: u32, target: &mut [u32]) {
-    if width <= 12 {
-        unpack_word_lanes::<4>(data, width, mask, target);
-    } else if width <= 16 {
-        unpack_word_lanes::<3>(data, width, mask, target);
-    } else if width <= 28 {
-        unpack_word_lanes::<2>(data, width, mask, target);
-    } else {
-        unpack_word_lanes::<1>(data, width, mask, target);
+    match width {
+        9 => unpack_word_lanes_const::<9>(data, target),
+        10 => unpack_word_lanes_const::<10>(data, target),
+        11 => unpack_word_lanes_const::<11>(data, target),
+        12 => unpack_word_lanes_const::<12>(data, target),
+        13..=16 => unpack_word_lanes::<3>(data, width, mask, target),
+        17..=28 => unpack_word_lanes::<2>(data, width, mask, target),
+        _ => unpack_word_lanes::<1>(data, width, mask, target),
     }
 }
 

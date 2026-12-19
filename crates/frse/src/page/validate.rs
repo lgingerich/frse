@@ -40,7 +40,11 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
         });
     }
 
-    let page = FrsePage { bytes, layout };
+    let page = FrsePage {
+        bytes,
+        layout,
+        validated: true,
+    };
     validate_validity_section(page)?;
 
     match page.kind() {

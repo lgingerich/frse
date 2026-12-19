@@ -90,11 +90,9 @@ pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &m
         out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
         let group = values.group(start..end, &mut group_buf);
         write_packed_group(group, out);
-        for &v in group {
-            cumulative_sum = cumulative_sum
-                .checked_add(v)
-                .expect("indexed packed u32 cumulative sum fits in u32");
-        }
+        let group_sum: u64 = group.iter().map(|&v| u64::from(v)).sum();
+        cumulative_sum = u32::try_from(u64::from(cumulative_sum) + group_sum)
+            .expect("indexed packed u32 cumulative sum fits in u32");
     }
 }
 
@@ -627,11 +625,12 @@ fn validate_indexed_groups(
             }
         }
         unpack_group_checked::<true>(group, group_len, &mut buf)?;
-        for &v in &buf[..group_len] {
-            running_sum = running_sum.checked_add(v).ok_or(FrseError::CorruptBlock {
+        let group_sum: u64 = buf[..group_len].iter().map(|&v| u64::from(v)).sum();
+        running_sum = u32::try_from(u64::from(running_sum) + group_sum).map_err(|_| {
+            FrseError::CorruptBlock {
                 detail: "indexed packed u32 sum overflow",
-            })?;
-        }
+            }
+        })?;
         if running_sum > max_sum {
             return Err(FrseError::LimitExceeded {
                 detail: "indexed packed u32 sum exceeds limit",

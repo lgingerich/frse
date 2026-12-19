@@ -570,12 +570,10 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
     ) -> Result<bool, FrseError> {
         FrseError::check_range(&range, self.page.row_count())?;
-        let count = (range.end - range.start) as usize;
-        Ok(pack_validity_bits(
+        Ok(pack_validity_range(
             self.page.page_validity(),
-            count,
-            output,
             range.start as usize..range.end as usize,
+            output,
         ))
     }
 
@@ -888,6 +886,77 @@ impl Iterator for MaskBitIter<'_> {
         let bit = self.bits.trailing_zeros() as usize;
         self.bits &= self.bits - 1;
         Some((self.word_idx as usize - 1) * BITMAP_WORD_BITS + bit)
+    }
+}
+
+/// Fast byte-aligned / `u64`-shifted contiguous validity slice copy (avoids 1-bit-at-a-time
+/// extraction for `validity_range`).
+#[inline]
+fn pack_validity_range(
+    validity: PageValidity<'_>,
+    range: Range<usize>,
+    output: &mut Vec<u8>,
+) -> bool {
+    output.clear();
+    let count = range.end - range.start;
+    if count == 0 {
+        return false;
+    }
+    let out_bytes = count.div_ceil(8);
+    match validity {
+        PageValidity::AllValid => false,
+        PageValidity::AllNull => {
+            output.resize(out_bytes, 0);
+            true
+        }
+        PageValidity::Bitmap(src) => {
+            output.resize(out_bytes, 0);
+            let start_byte = range.start >> BYTE_SHIFT;
+            let bit_shift = range.start & BYTE_BIT_MASK;
+            if bit_shift == 0 {
+                output.copy_from_slice(&src[start_byte..start_byte + out_bytes]);
+            } else {
+                let rshift = 64 - bit_shift;
+                let mut dst_off = 0usize;
+                while dst_off + 8 <= out_bytes && start_byte + dst_off + 9 <= src.len() {
+                    let sb = start_byte + dst_off;
+                    let lo = u64::from_le_bytes([
+                        src[sb],
+                        src[sb + 1],
+                        src[sb + 2],
+                        src[sb + 3],
+                        src[sb + 4],
+                        src[sb + 5],
+                        src[sb + 6],
+                        src[sb + 7],
+                    ]);
+                    let hi = u64::from(src[sb + 8]);
+                    let word = (lo >> bit_shift) | (hi << rshift);
+                    output[dst_off..dst_off + 8].copy_from_slice(&word.to_le_bytes());
+                    dst_off += 8;
+                }
+                while dst_off < out_bytes {
+                    let sb = start_byte + dst_off;
+                    let lo = src[sb] >> bit_shift;
+                    let hi = src.get(sb + 1).copied().unwrap_or(0) << (8 - bit_shift);
+                    output[dst_off] = lo | hi;
+                    dst_off += 1;
+                }
+            }
+            let full_bytes = count >> BYTE_SHIFT;
+            let rem_bits = count & BYTE_BIT_MASK;
+            if rem_bits != 0 {
+                output[out_bytes - 1] &= (1u8 << rem_bits) - 1;
+            }
+            let (words, tail_full) = output[..full_bytes].as_chunks::<8>();
+            let any_null = words.iter().any(|&w| u64::from_le_bytes(w) != u64::MAX)
+                || tail_full.iter().any(|&b| b != u8::MAX)
+                || (rem_bits != 0 && output[out_bytes - 1] != ((1u8 << rem_bits) - 1));
+            if !any_null {
+                output.clear();
+            }
+            any_null
+        }
     }
 }
 

@@ -71,7 +71,11 @@ impl<'a> FrsePage<'a> {
     #[inline]
     pub fn open_trusted(bytes: &'a [u8]) -> Result<Self, FrseError> {
         let layout = ValidatedLayout::parse(bytes)?;
-        Ok(Self { bytes, layout })
+        Ok(Self {
+            bytes,
+            layout,
+            validated: false,
+        })
     }
 
     /// Borrow a vectorized compressed-domain bitmap filter view over this page.
@@ -120,7 +124,11 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
     pub fn open(buf: B, opts: &DecodeOptions) -> Result<Self, FrseError> {
         let page = FrsePage::open(buf.as_ref(), opts)?;
         let layout = page.layout;
-        Ok(Self { buf, layout })
+        Ok(Self {
+            buf,
+            layout,
+            validated: true,
+        })
     }
 
     /// Open an owned or refcounted wire buffer in strict `O(1)` time (for trusted/CRC-verified
@@ -131,6 +139,10 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
     #[inline]
     pub fn open_trusted(buf: B) -> Result<Self, FrseError> {
         let layout = ValidatedLayout::parse(buf.as_ref())?;
-        Ok(Self { buf, layout })
+        Ok(Self {
+            buf,
+            layout,
+            validated: false,
+        })
     }
 }

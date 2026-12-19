@@ -1687,3 +1687,35 @@ fn inline_only_framed_views_ascii_and_multibyte_roundtrip() {
     assert!(utf8_range.data_buffers().is_empty());
     assert_string_views_match(&utf8_range, &utf8_refs[10..60]);
 }
+
+#[test]
+fn forged_open_trusted_all_ascii_flag_still_validates_utf8() {
+    let codec = FrseCodec::default();
+    let bad_rows: Vec<&[u8]> = (0..64)
+        .map(|i| {
+            if i == 17 {
+                &b"bad_\xFF_utf8_payload_long_enough"[..]
+            } else {
+                &b"normal_ascii_payload_0123456789"[..]
+            }
+        })
+        .collect();
+    let buf = codec.encode(&bad_rows).unwrap();
+    assert!(!buf.as_page().is_ascii());
+    assert!(!buf.as_page().is_validated_ascii());
+
+    // Forge FLAG_ALL_ASCII (bit 8 in header flags at bytes 6..8) and open via open_trusted.
+    let mut forged = buf.as_bytes().to_vec();
+    let flags = u16::from_le_bytes([forged[6], forged[7]]) | (1u16 << 8);
+    forged[6..8].copy_from_slice(&flags.to_le_bytes());
+
+    let trusted = FrsePage::open_trusted(&forged).unwrap();
+    assert!(trusted.is_ascii());
+    assert!(!trusted.is_validated_ascii());
+    assert!(trusted.to_string_array().is_err());
+    assert!(trusted.to_string_view_array().is_err());
+    assert!(trusted.range_to_string_array(0..64).is_err());
+    assert!(trusted.range_to_string_view_array(0..64).is_err());
+    assert!(trusted.take_to_string_array(&[17]).is_err());
+    assert!(trusted.take_to_string_view_array(&[17]).is_err());
+}

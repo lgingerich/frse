@@ -355,6 +355,7 @@ impl FrseEncoder {
         Ok(FrsePage {
             bytes: out.as_slice(),
             layout,
+            validated: true,
         })
     }
 

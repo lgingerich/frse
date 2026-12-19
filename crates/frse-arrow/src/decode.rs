@@ -44,23 +44,19 @@ fn encode_inline_byte_view(bytes: &[u8]) -> u128 {
 
 /// View of an out-of-line (`> 12B`) value at `offset` in Arrow buffer 0 (every view array here
 /// has at most one data buffer).
-#[inline]
+#[inline(always)]
 fn encode_out_of_line_byte_view(bytes: &[u8], offset: u32, len: u32) -> u128 {
     assert!(
         bytes.len() > VIEW_INLINE_LEN_MAX,
         "out-of-line Arrow ByteView values exceed 12 bytes"
     );
-    let mut raw = [0u8; 16];
-    raw[0..4].copy_from_slice(&len.to_le_bytes());
-    // Bytes 8..12 hold the buffer index, which is always 0 and already zeroed.
-    raw[4..8].copy_from_slice(&bytes[0..4]);
-    raw[12..16].copy_from_slice(&offset.to_le_bytes());
-    u128::from_le_bytes(raw)
+    let prefix = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    u128::from(len) | (u128::from(prefix) << 32) | (u128::from(offset) << 96)
 }
 
 /// View of `data[range]` in Arrow buffer 0 (every view array here has at most one data buffer);
 /// `range` holds the `u32` offsets FRSE already produced, so the view length needs no narrowing.
-#[inline]
+#[inline(always)]
 fn encode_byte_view(data: &[u8], range: Range<u32>) -> u128 {
     assert!(
         range.start <= range.end,
@@ -86,9 +82,9 @@ fn build_views_from_u32_offsets(data: &[u8], byte_offsets: &[u32]) -> (Vec<u128>
         .expect("decoded row offsets are a prefix-sum array that starts with offsets[0]");
     let mut views = Vec::with_capacity(row_count);
     let mut any_out_of_line = false;
-    for row_index in 0..row_count {
-        let start = byte_offsets[row_index];
-        let end = byte_offsets[row_index + 1];
+    for pair in byte_offsets.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
         views.push(encode_byte_view(data, start..end));
         any_out_of_line |= (end - start) as usize > VIEW_INLINE_LEN_MAX;
     }
@@ -282,11 +278,12 @@ trait DictionaryIdSource {
     ) -> Result<(), FrseArrowError>;
 }
 
-fn flat_views<const VALIDATE_UTF8: bool>(
+fn flat_views(
     data: Vec<u8>,
     byte_offsets: &[u32],
+    validate_utf8: bool,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
-    if VALIDATE_UTF8 {
+    if validate_utf8 {
         validate_utf8_with_offsets(&data, byte_offsets)?;
     }
     let (raw_views, any_out_of_line) = build_views_from_u32_offsets(&data, byte_offsets);
@@ -556,9 +553,10 @@ fn page_to_dictionary_array<T: ByteArrayType<Offset = i32>, const VALIDATE_UTF8:
     let Some(wd) = page.whole_dictionary() else {
         return Ok(None);
     };
+    let need_utf8 = VALIDATE_UTF8 && !wd.is_validated_ascii();
     let (dict_buf, dict_offsets, dict_len) = if let Some(dict_data) = wd.dictionary_data() {
         let dict_offsets = checked_flat_dict_offsets(&wd, dict_data)?;
-        if VALIDATE_UTF8 {
+        if need_utf8 {
             validate_utf8_with_offsets(dict_data, &dict_offsets)?;
         }
         (
@@ -568,7 +566,7 @@ fn page_to_dictionary_array<T: ByteArrayType<Offset = i32>, const VALIDATE_UTF8:
         )
     } else {
         let (dict_data, dict_offsets) = materialize_checked_dict(&wd)?;
-        if VALIDATE_UTF8 {
+        if need_utf8 {
             validate_utf8_with_offsets(&dict_data, &dict_offsets)?;
         }
         let dict_len = dict_data.len();
@@ -622,7 +620,7 @@ fn page_finish_selected_string_array(
     byte_offsets: Vec<u32>,
     nulls: Option<NullBuffer>,
 ) -> Result<StringArray, FrseArrowError> {
-    if !try_validate_utf8_flat_whole_dict(page, data.len())? {
+    if !page.is_validated_ascii() && !try_validate_utf8_flat_whole_dict(page, data.len())? {
         validate_utf8_with_offsets(&data, &byte_offsets)?;
     }
     let offset_buffer =
@@ -647,12 +645,13 @@ where
     // unreferenced dictionary entry is non-UTF-8). Compressed dictionaries are decoded once by
     // `page.decode().all` and validated on the output buffer (with an instant ASCII fast path) to
     // avoid decompressing the dictionary twice.
+    let need_utf8 = VALIDATE_UTF8 && !page.is_validated_ascii();
     let whole_dict_utf8_checked =
-        VALIDATE_UTF8 && try_validate_utf8_flat_whole_dict(page, page.total_raw_bytes() as usize)?;
+        need_utf8 && try_validate_utf8_flat_whole_dict(page, page.total_raw_bytes() as usize)?;
     let mut data = Vec::new();
     let mut byte_offsets = Vec::new();
     page.decode().all(&mut data, &mut byte_offsets);
-    if VALIDATE_UTF8 && !whole_dict_utf8_checked {
+    if need_utf8 && !whole_dict_utf8_checked {
         validate_utf8_with_offsets(&data, &byte_offsets)?;
     }
     let offset_buffer = T::Offset::from_u32_offsets(byte_offsets, data.len(), overflow_detail)?;
@@ -815,11 +814,12 @@ fn page_build_views<const VALIDATE_UTF8: bool>(
     page_build_range_views::<VALIDATE_UTF8>(page, 0..page.row_count())
 }
 
-fn finish_decoded_views<const VALIDATE_UTF8: bool>(
+fn finish_decoded_views(
     raw_views: Vec<u128>,
     data: Vec<u8>,
     has_outlined: bool,
     expected_len: usize,
+    validate_utf8: bool,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
     // O(n) layout verification kept debug-only on hot path: `PageDecoder::{range_views,
     // indices_views}` enforce all Arrow ByteView layout invariants (buffer index 0, contiguous
@@ -830,7 +830,7 @@ fn finish_decoded_views<const VALIDATE_UTF8: bool>(
         validate_view_layout(&raw_views, &data, has_outlined).is_ok(),
         "PageDecoder view decode must produce layout-valid Arrow ByteViews"
     );
-    if VALIDATE_UTF8 {
+    if validate_utf8 {
         validate_range_views_utf8(&raw_views, &data, has_outlined)?;
     }
     assert_eq!(raw_views.len(), expected_len, "one view per decoded row");
@@ -868,15 +868,22 @@ fn page_build_range_views<const VALIDATE_UTF8: bool>(
     let has_outlined = page
         .decode()
         .range_views(range.clone(), 0, &mut data, &mut raw_views)?;
-    finish_decoded_views::<VALIDATE_UTF8>(raw_views, data, has_outlined, range.len())
+    finish_decoded_views(
+        raw_views,
+        data,
+        has_outlined,
+        range.len(),
+        VALIDATE_UTF8 && !page.is_validated_ascii(),
+    )
 }
 
 fn page_dictionary_view_parts<const VALIDATE_UTF8: bool>(
     wd: &WholeDictView<'_>,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    let need_utf8 = VALIDATE_UTF8 && !wd.is_validated_ascii();
     if let Some(dictionary_bytes) = wd.dictionary_data() {
         let dict_offsets = checked_flat_dict_offsets(wd, dictionary_bytes)?;
-        if VALIDATE_UTF8 {
+        if need_utf8 {
             validate_utf8_with_offsets(dictionary_bytes, &dict_offsets)?;
         }
         let (views, any_out_of_line) =
@@ -894,7 +901,7 @@ fn page_dictionary_view_parts<const VALIDATE_UTF8: bool>(
     }
 
     let (dict_data, dict_offsets) = materialize_checked_dict(wd)?;
-    if VALIDATE_UTF8 {
+    if need_utf8 {
         validate_utf8_with_offsets(&dict_data, &dict_offsets)?;
     }
     let (views, any_out_of_line) = build_views_from_u32_offsets(&dict_data, &dict_offsets);
@@ -1248,7 +1255,11 @@ fn page_mask_to_byte_view_array<T: ByteViewType, const VALIDATE_UTF8: bool>(
         let mut data = Vec::new();
         let mut byte_offsets = Vec::new();
         page.decode().mask(mask, &mut data, &mut byte_offsets)?;
-        flat_views::<VALIDATE_UTF8>(data, &byte_offsets)?
+        flat_views(
+            data,
+            &byte_offsets,
+            VALIDATE_UTF8 && !page.is_validated_ascii(),
+        )?
     };
     let nulls = if page.has_nulls() {
         exported_nulls(selected_rows, |validity_bytes| {
@@ -1383,7 +1394,13 @@ pub(crate) fn page_take_to_string_view_array(
         let has_outlined = page
             .decode()
             .indices_views(indices, 0, &mut data, &mut raw_views)?;
-        finish_decoded_views::<true>(raw_views, data, has_outlined, indices.len())?
+        finish_decoded_views(
+            raw_views,
+            data,
+            has_outlined,
+            indices.len(),
+            !page.is_validated_ascii(),
+        )?
     };
     let nulls = if page.has_nulls() {
         exported_nulls(indices.len(), |validity_bytes| {

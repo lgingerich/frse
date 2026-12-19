@@ -86,6 +86,7 @@ thread_local! {
 pub struct FrsePage<'a> {
     pub(super) bytes: &'a [u8],
     pub(super) layout: ValidatedLayout,
+    pub(super) validated: bool,
 }
 
 impl<'a> FrsePage<'a> {
@@ -94,7 +95,11 @@ impl<'a> FrsePage<'a> {
     #[inline(always)]
     #[must_use]
     pub(super) const fn from_validated(bytes: &'a [u8], layout: ValidatedLayout) -> Self {
-        Self { bytes, layout }
+        Self {
+            bytes,
+            layout,
+            validated: true,
+        }
     }
 
     /// Project the embedded `DICT_PAGE` of a `WholeDictionary` page as a borrowed `Framed`
@@ -108,6 +113,7 @@ impl<'a> FrsePage<'a> {
         FrsePage {
             bytes: dict_span.slice(self.bytes),
             layout: ValidatedLayout::Framed(dict_layout),
+            validated: self.validated,
         }
     }
 
@@ -151,6 +157,19 @@ impl<'a> FrsePage<'a> {
     #[must_use]
     pub const fn is_ascii(&self) -> bool {
         self.layout.header().all_ascii()
+    }
+
+    /// Returns `true` iff this page was opened with full canonical validation (or freshly encoded
+    /// by this crate) AND its verified `all_ascii` flag guarantees every valid row is pure ASCII
+    /// (`<= 0x7F`).
+    ///
+    /// Always returns `false` for pages opened via [`Self::open_trusted`], even when the header
+    /// flag is set, so callers constructing Rust/Arrow UTF-8 containers can soundly skip a
+    /// redundant post-decode UTF-8 scan without trusting unvalidated wire headers.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_validated_ascii(&self) -> bool {
+        self.validated && self.is_ascii()
     }
 
     /// Stage 1 anchor framing mode.
@@ -293,13 +312,18 @@ fn whole_dict_flat_payload(
 pub struct FrseBuf<B: AsRef<[u8]> = Vec<u8>> {
     pub(super) buf: B,
     pub(super) layout: ValidatedLayout,
+    pub(super) validated: bool,
 }
 
 impl<B: AsRef<[u8]>> FrseBuf<B> {
     /// Construct from an already-validated wire buffer and layout (internal encoder fast path).
     #[inline]
     pub(super) const fn from_validated(buf: B, layout: ValidatedLayout) -> Self {
-        Self { buf, layout }
+        Self {
+            buf,
+            layout,
+            validated: true,
+        }
     }
 
     /// Project a zero-copy [`FrsePage`] view borrowing `self`.
@@ -309,6 +333,7 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
         FrsePage {
             bytes: self.buf.as_ref(),
             layout: self.layout,
+            validated: self.validated,
         }
     }
 
@@ -360,6 +385,13 @@ pub struct WholeDictView<'a> {
 }
 
 impl<'a> WholeDictView<'a> {
+    /// Returns `true` iff the embedded dictionary page was opened with full canonical validation
+    /// (or freshly encoded) and is proven pure ASCII (`<= 0x7F`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_validated_ascii(&self) -> bool {
+        self.dict_page.is_validated_ascii()
+    }
     /// Number of unique sorted entries in the dictionary.
     #[inline(always)]
     #[must_use]

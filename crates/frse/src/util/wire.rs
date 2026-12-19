@@ -565,18 +565,31 @@ fn write_packed_deltas(deltas: &[u32], bit_width: u8, out: &mut impl WireSink) {
     match bit_width {
         0 => {}
         8 => {
+            assert!(
+                deltas.iter().fold(0u32, |acc, &d| acc | d) <= u32::from(u8::MAX),
+                "8-bit packed deltas must fit in u8"
+            );
             let mut buffer = [0u8; PACKED_GROUP_SIZE];
             for (target, &delta) in buffer[..count].iter_mut().zip(deltas.iter()) {
-                *target = narrow(delta);
+                *target = delta.to_le_bytes()[0];
             }
             out.extend_bytes(&buffer[..count]);
         }
         16 => {
+            assert!(
+                deltas.iter().fold(0u32, |acc, &d| acc | d) <= u32::from(u16::MAX),
+                "16-bit packed deltas must fit in u16"
+            );
             let mut buffer = [0u8; PACKED_GROUP_SIZE * 2];
-            for (index, &delta) in deltas.iter().enumerate() {
-                let le = narrow::<u16, _>(delta).to_le_bytes();
-                buffer[index * 2] = le[0];
-                buffer[index * 2 + 1] = le[1];
+            for (dst, &delta) in buffer[..count * 2]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(deltas.iter())
+            {
+                let le = delta.to_le_bytes();
+                dst[0] = le[0];
+                dst[1] = le[1];
             }
             out.extend_bytes(&buffer[..count * 2]);
         }
@@ -1100,12 +1113,17 @@ fn unpack_deltas_octet<const W: usize>(packed: &[u8], out: &mut [u32]) {
     padded[..packed.len()].copy_from_slice(packed);
     let (chunks, tail) = out.as_chunks_mut::<8>();
     for (octet_idx, chunk) in chunks.iter_mut().enumerate() {
-        let byte_offset = octet_idx * W;
-        let word = u64::from_le_bytes(
-            *padded[byte_offset..]
-                .first_chunk::<8>()
-                .expect("count <= 64 and W <= 7 keeps every octet + 8 bytes within 64B"),
-        );
+        let b = octet_idx * W;
+        let word = u64::from_le_bytes([
+            padded[b],
+            padded[b + 1],
+            padded[b + 2],
+            padded[b + 3],
+            padded[b + 4],
+            padded[b + 5],
+            padded[b + 6],
+            padded[b + 7],
+        ]);
         chunk[0] = low_u32(word & mask);
         chunk[1] = low_u32((word >> W) & mask);
         chunk[2] = low_u32((word >> (W * 2)) & mask);
@@ -1116,12 +1134,17 @@ fn unpack_deltas_octet<const W: usize>(packed: &[u8], out: &mut [u32]) {
         chunk[7] = low_u32((word >> (W * 7)) & mask);
     }
     if !tail.is_empty() {
-        let byte_offset = chunks.len() * W;
-        let mut word = u64::from_le_bytes(
-            *padded[byte_offset..]
-                .first_chunk::<8>()
-                .expect("tail octet + 8 bytes fits within 64B"),
-        );
+        let b = chunks.len() * W;
+        let mut word = u64::from_le_bytes([
+            padded[b],
+            padded[b + 1],
+            padded[b + 2],
+            padded[b + 3],
+            padded[b + 4],
+            padded[b + 5],
+            padded[b + 6],
+            padded[b + 7],
+        ]);
         for slot in tail {
             *slot = low_u32(word & mask);
             word >>= W;
