@@ -7,6 +7,7 @@ use super::repr::{
     FramedPage, FrsePage, GroupLens, PageKind, RadixGroupBuf, delta16_backward_walk,
     for_each_packed_range_chunk,
 };
+use crate::codecs::row_lz::RowLzPayloadView;
 use crate::errors::FrseError;
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT};
 use crate::util::indexed_packed::IndexedPackedU32;
@@ -258,6 +259,56 @@ fn eq_framed(fp: FramedPage<'_>, row_idx: usize, needle: &[u8]) -> Result<bool, 
     }
 }
 
+/// Stack decode buffer threshold for [`eq_framed_row_lz`]: short rows avoid both heap allocation
+/// and TLS access; longer rows reuse the per-thread `QUERY_SCRATCH.decode_buf`.
+const ROW_LZ_EQ_STACK_BUF_BYTES: usize = 1024;
+
+fn eq_framed_row_lz_with_buf(
+    lz_view: RowLzPayloadView<'_>,
+    fp: FramedPage<'_>,
+    row_idx: usize,
+    (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
+    body_needle: &[u8],
+    buf: &mut [u8],
+) -> bool {
+    if plens.is_none() {
+        let dst = &mut buf[..body_needle.len()];
+        lz_view.decode_row(row_idx, dst);
+        return dst == body_needle;
+    }
+    let g = row_idx >> BITMAP_WORD_SHIFT;
+    let lane = row_idx & BITMAP_WORD_MASK;
+    let base = g * PACKED_GROUP_SIZE;
+    let mut gbuf = GroupLens::new();
+    let _ = gbuf.unpack(g, lens, plens);
+    let plen = gbuf.plens[lane] as usize;
+    let suf = &body_needle[plen..];
+    let suf_dst = &mut buf[..suf.len()];
+    lz_view.decode_row(row_idx, suf_dst);
+    if suf_dst != suf {
+        return false;
+    }
+    if plen == 0 {
+        return true;
+    }
+    delta16_backward_walk(
+        &gbuf.rlens,
+        &gbuf.plens,
+        fp.cp_len(),
+        lane,
+        plen,
+        |k, pk, needed| {
+            let pref = &body_needle[pk..needed];
+            let pref_dst = &mut buf[..pref.len()];
+            if lz_view.decode_row_prefix(base + k, pref_dst) == pref.len() && pref_dst == pref {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(false)
+            }
+        },
+    )
+}
+
 fn eq_framed_row_lz(
     fp: FramedPage<'_>,
     row_idx: usize,
@@ -267,35 +318,23 @@ fn eq_framed_row_lz(
     body_needle: &[u8],
 ) -> Result<bool, FrseError> {
     let lz_view = fp.row_lz_view(payload)?;
-    let mut buf = Vec::new();
-    if plens.is_none() {
-        buf.resize(body_needle.len(), 0);
-        lz_view.decode_row(row_idx, &mut buf);
-        return Ok(buf.as_slice() == body_needle);
+    if body_needle.len() <= ROW_LZ_EQ_STACK_BUF_BYTES {
+        let mut stack_buf = [0u8; ROW_LZ_EQ_STACK_BUF_BYTES];
+        return Ok(eq_framed_row_lz_with_buf(
+            lz_view,
+            fp,
+            row_idx,
+            (lens, plens),
+            body_needle,
+            &mut stack_buf,
+        ));
     }
-    let g = row_idx >> BITMAP_WORD_SHIFT;
-    let lane = row_idx & BITMAP_WORD_MASK;
-    let base = g * PACKED_GROUP_SIZE;
-    let mut gbuf = GroupLens::new();
-    let _ = gbuf.unpack(g, lens, plens);
-    let mut suf_buf = Vec::new();
-    let mut pref_buf = Vec::new();
-    Ok(eq_framed_lane(
-        &gbuf,
-        fp.cp_len(),
-        lane,
-        body_needle,
-        |suf| {
-            suf_buf.resize(suf.len(), 0);
-            lz_view.decode_row(row_idx, &mut suf_buf);
-            suf_buf.as_slice() == suf
-        },
-        |k, pref| {
-            pref_buf.resize(pref.len(), 0);
-            lz_view.decode_row_prefix(base + k, &mut pref_buf) == pref.len()
-                && pref_buf.as_slice() == pref
-        },
-    ))
+    Ok(super::filter::with_decode_scratch(|buf| {
+        if buf.len() < body_needle.len() {
+            buf.resize(body_needle.len(), 0);
+        }
+        eq_framed_row_lz_with_buf(lz_view, fp, row_idx, (lens, plens), body_needle, buf)
+    }))
 }
 
 fn eq_framed_radix(
@@ -370,4 +409,117 @@ fn eq_framed_symbol(
             },
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::page::layout::{AnchorMode, ResidualMode};
+    use crate::{CodecConfig, DecodeOptions, EncodeInput, FrseCodec, FrsePage};
+
+    fn make_row_lz_dataset(row_count: usize, long_rows: bool, sorted_prefix: bool) -> Vec<Vec<u8>> {
+        // Each row repeats a row-unique 48-byte pseudo-random-like token many times so `RowLz`'s
+        // intra-row back-references crush it far beyond a 16-byte `Symbol` dictionary.
+        let repeat_count = if long_rows { 32 } else { 10 };
+        (0..row_count)
+            .map(|i| {
+                let mut row = Vec::new();
+                if sorted_prefix {
+                    // Unique 140-byte prefix per 2-row pair (32 distinct prefixes across 64 rows,
+                    // too many for LongPrefix but huge adjacent LCP for Delta16).
+                    let pair = i / 2;
+                    let mut x = (pair as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0x1357_9BDF;
+                    for _ in 0..140 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        row.push(b'a' + (x.to_le_bytes()[0] % 26));
+                    }
+                    row.push(b':');
+                }
+                let mut token = Vec::with_capacity(48);
+                let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+                for _ in 0..48 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    token.push(b'!' + (x.to_le_bytes()[0] % 90));
+                }
+                for _ in 0..repeat_count {
+                    row.extend_from_slice(&token);
+                }
+                row.extend_from_slice(format!("|seq={i:05}").as_bytes());
+                row
+            })
+            .collect()
+    }
+
+    fn verify_row_lz_eq(rows: &[Vec<u8>], validity: Option<&[u8]>, expected_anchor: AnchorMode) {
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let input = match validity {
+            Some(bm) => EncodeInput::slices(&refs).with_validity(bm),
+            None => EncodeInput::slices(&refs),
+        };
+        let cfg = CodecConfig::default().with_whole_dictionary(false);
+        let buf = FrseCodec::with_config(cfg)
+            .encode_with(input)
+            .expect("encode RowLz page");
+        let page = FrsePage::open(buf.as_bytes(), &DecodeOptions::new()).expect("valid page");
+        assert_eq!(page.residual_mode(), ResidualMode::RowLz);
+        assert_eq!(page.anchor_mode(), expected_anchor);
+
+        let view = page.rows();
+        for (i, expected) in rows.iter().enumerate() {
+            let row_id = u32::try_from(i).expect("fits");
+            let is_valid = validity.is_none_or(|bm| ((bm[i >> 3] >> (i & 7)) & 1) != 0);
+            if !is_valid {
+                assert!(!view.eq(row_id, expected).expect("eq null"));
+                assert!(!view.ne(row_id, expected).expect("ne null"));
+                continue;
+            }
+            assert!(view.eq(row_id, expected).expect("eq exact"), "row {i}");
+            assert!(!view.ne(row_id, expected).expect("ne exact"), "row {i}");
+
+            let mut bad_end = expected.clone();
+            let last = bad_end.len() - 1;
+            bad_end[last] ^= 0x01;
+            assert!(!view.eq(row_id, &bad_end).expect("eq bad end"), "row {i}");
+            assert!(view.ne(row_id, &bad_end).expect("ne bad end"), "row {i}");
+
+            let mut bad_start = expected.clone();
+            bad_start[0] ^= 0x01;
+            assert!(
+                !view.eq(row_id, &bad_start).expect("eq bad start"),
+                "row {i}"
+            );
+            assert!(
+                !view
+                    .eq(row_id, &expected[..expected.len() - 1])
+                    .expect("eq shorter"),
+                "row {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_lz_eq_reuses_stack_and_tls_scratch_for_direct_and_delta16() {
+        let mut validity = vec![0xFFu8; 64usize.div_ceil(8)];
+        validity[0] &= !(1u8 << 3);
+        validity[2] &= !(1u8 << 5);
+
+        let short_direct = make_row_lz_dataset(64, false, false);
+        assert!(short_direct[0].len() <= super::ROW_LZ_EQ_STACK_BUF_BYTES);
+        verify_row_lz_eq(&short_direct, Some(&validity), AnchorMode::Direct);
+
+        let long_direct = make_row_lz_dataset(64, true, false);
+        assert!(long_direct[0].len() > super::ROW_LZ_EQ_STACK_BUF_BYTES);
+        verify_row_lz_eq(&long_direct, Some(&validity), AnchorMode::Direct);
+
+        let short_delta = make_row_lz_dataset(64, false, true);
+        assert!(short_delta[0].len() <= super::ROW_LZ_EQ_STACK_BUF_BYTES);
+        verify_row_lz_eq(&short_delta, Some(&validity), AnchorMode::Delta16);
+
+        let long_delta = make_row_lz_dataset(64, true, true);
+        assert!(long_delta[0].len() > super::ROW_LZ_EQ_STACK_BUF_BYTES);
+        verify_row_lz_eq(&long_delta, Some(&validity), AnchorMode::Delta16);
+    }
 }

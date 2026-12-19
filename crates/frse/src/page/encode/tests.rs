@@ -858,3 +858,64 @@ fn delta16_skips_empty_and_null_rows_without_breaking_chain() {
     for_each_delta16_group_row_stripped(rows.len(), 0, |i| rows[i], |_, _, plen| plens.push(plen));
     assert_eq!(plens, vec![0, 0, 0, 0, 0, 21, 22]);
 }
+
+#[test]
+fn page_encode_scratch_reuses_and_trims_transient_buffers() {
+    let mut encoder = FrseEncoder::new();
+    let sym_rows: Vec<Vec<u8>> = (0..512)
+        .map(|i| {
+            format!("https://service.internal/v2/orders/{i:06}/details?region=us-east-1")
+                .into_bytes()
+        })
+        .collect();
+    let sym_refs: Vec<&[u8]> = sym_rows.iter().map(Vec::as_slice).collect();
+    let mut wire = Vec::new();
+    let page = encoder
+        .encode_into(EncodeInput::slices(&sym_refs), &mut wire)
+        .expect("encode symbol page");
+    assert_eq!(page.residual_mode(), ResidualMode::Symbol);
+    let retained_tok_cap = encoder.scratch.token_offsets.capacity();
+    assert!(
+        retained_tok_cap > sym_refs.len() && retained_tok_cap <= SCRATCH_OFFSETS_RETAIN_MAX,
+        "token_offsets capacity {retained_tok_cap} should be retained within cap"
+    );
+    assert!(encoder.scratch.token_offsets.is_empty());
+
+    // Spike both scratch buffers past their retention ceilings and verify trimming releases excess.
+    encoder
+        .scratch
+        .token_offsets
+        .reserve(SCRATCH_OFFSETS_RETAIN_MAX + 4096);
+    PageEncodeScratch::trim_offsets(&mut encoder.scratch.token_offsets);
+    assert!(encoder.scratch.token_offsets.is_empty());
+    assert!(encoder.scratch.token_offsets.capacity() <= SCRATCH_OFFSETS_RETAIN_MAX);
+
+    encoder
+        .scratch
+        .row_lz_payload
+        .reserve(SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX + 4096);
+    PageEncodeScratch::trim_row_lz_payload(&mut encoder.scratch.row_lz_payload);
+    assert!(encoder.scratch.row_lz_payload.is_empty());
+    assert!(encoder.scratch.row_lz_payload.capacity() <= SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX);
+
+    // Encode a RowLz page and confirm comp_offsets and row_lz_payload are reused & cleared.
+    let lz_rows: Vec<Vec<u8>> = (0..64)
+        .map(|i| {
+            let mut s = format!("{{\"record_id\":{i:04},\"body\":\"");
+            for _ in 0..24 {
+                s.push_str("repeated_json_schema_token_payload_");
+            }
+            s.push_str("\"}");
+            s.into_bytes()
+        })
+        .collect();
+    let lz_refs: Vec<&[u8]> = lz_rows.iter().map(Vec::as_slice).collect();
+    let lz_page = encoder
+        .encode_into(EncodeInput::slices(&lz_refs), &mut wire)
+        .expect("encode row_lz page");
+    assert_eq!(lz_page.residual_mode(), ResidualMode::RowLz);
+    assert!(encoder.scratch.comp_offsets.is_empty());
+    assert!(encoder.scratch.comp_offsets.capacity() > lz_refs.len());
+    assert!(encoder.scratch.row_lz_payload.is_empty());
+    assert!(encoder.scratch.row_lz_payload.capacity() > 0);
+}

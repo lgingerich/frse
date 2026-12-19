@@ -119,8 +119,8 @@ pub(crate) fn for_each_coprime_phase(
 /// Calls `visit(pass, row_index, row)` (`pass == 0` on the primary pass, `pass >= 1` on secondary
 /// passes); stops immediately and returns `false` if `visit` returns `true`, or returns `true` iff
 /// every matching row was visited without early stop.
-pub(crate) fn visit_strided_rows<'a, R: RowSource<'a>>(
-    rows: &R,
+pub(crate) fn visit_strided_rows<'a>(
+    rows: &dyn RowSource<'a>,
     population_count: usize,
     target_items: usize,
     skip_empty: bool,
@@ -163,8 +163,8 @@ pub(crate) fn visit_strided_rows<'a, R: RowSource<'a>>(
     visit_sparse_scan_rows(rows, population_count, target_items, skip_empty, visit)
 }
 
-fn visit_sparse_bitmap_rows<'a, R: RowSource<'a>>(
-    rows: &R,
+fn visit_sparse_bitmap_rows<'a>(
+    rows: &dyn RowSource<'a>,
     bm: &[u8],
     valid_count: usize,
     target_valid: usize,
@@ -235,8 +235,8 @@ fn visit_sparse_bitmap_rows<'a, R: RowSource<'a>>(
     true
 }
 
-fn visit_sparse_scan_rows<'a, R: RowSource<'a>>(
-    rows: &R,
+fn visit_sparse_scan_rows<'a>(
+    rows: &dyn RowSource<'a>,
     population_count: usize,
     target_items: usize,
     skip_empty: bool,

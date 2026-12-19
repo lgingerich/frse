@@ -18,19 +18,23 @@ const _: () = assert!(LONG_LEN_BUCKETS == 14);
 /// binary search (`O(log S)` instead of `O(S)` on shared 3-byte prefixes).
 const OVERFLOW_BINARY_SEARCH_MIN: usize = 16;
 
+/// Number of `u64` words in the inline bucket-occupancy bitset (`SYMBOLS_MAX / 64 = 64`, 512 B).
+const BUCKET_BITMAP_WORDS: usize = SYMBOLS_MAX >> 6;
+const _: () =
+    assert!(BUCKET_BITMAP_WORDS.is_power_of_two() && (BUCKET_BITMAP_WORDS << 6) == SYMBOLS_MAX);
+
 /// Lossless 4-way cache-line hash-of-3-bytes (+ overflow) index for phrases of length `3..=16`.
 #[derive(Debug, Clone)]
 pub(super) struct PhraseIndex {
-    /// L1d occupancy bitmap (`1 bit/bucket`, 64B-512B) to skip empty buckets in 1 cycle.
-    bucket_nonempty: Vec<u64>,
+    /// Fixed inline L1d occupancy bitmap (`1 bit/bucket`, 512 B) to skip empty buckets in 1 cycle
+    /// without pointer indirection or dynamic bounds checks.
+    bucket_nonempty: [u64; BUCKET_BITMAP_WORDS],
     /// 4-way cache-line direct hash table keyed by first 3 bytes (sorted longest-first).
     hash3: Vec<[HashSlot; 4]>,
     /// Each bucket's run of lossless `overflow` slots (touched only if `slots[3].has_overflow`).
     overflow_span: Vec<OverflowSpan>,
     /// Flat overflow slots sorted longest-first within each bucket span.
     overflow: Vec<HashSlot>,
-    /// `bucket_count - 1` (a power of two minus one).
-    hash_mask: u32,
     hash_shift: u32,
 }
 
@@ -38,18 +42,17 @@ impl PhraseIndex {
     pub(super) fn with_buckets(bucket_count: usize) -> Self {
         assert!(
             bucket_count.is_power_of_two(),
-            "hash_mask = bucket_count - 1 needs a power of two"
+            "PhraseIndex bucket_count must be a power of two"
         );
         assert!(
-            bucket_count >= 64,
-            "bucket_nonempty holds one u64 word per 64 buckets"
+            (64..=SYMBOLS_MAX).contains(&bucket_count),
+            "bucket_count must fit inside the fixed 64..=SYMBOLS_MAX bucket_nonempty bitmap"
         );
         Self {
-            bucket_nonempty: vec![0u64; bucket_count >> 6],
+            bucket_nonempty: [0u64; BUCKET_BITMAP_WORDS],
             hash3: vec![[HashSlot::default(); 4]; bucket_count],
             overflow_span: vec![OverflowSpan::default(); bucket_count],
             overflow: Vec::with_capacity(512),
-            hash_mask: narrow(bucket_count - 1),
             hash_shift: 32 - bucket_count.trailing_zeros(),
         }
     }
@@ -94,14 +97,12 @@ impl PhraseIndex {
             return;
         }
         assert!(
-            target_buckets.is_power_of_two() && target_buckets >= 64,
-            "PhraseIndex bucket_count must be a power of two >= 64"
+            target_buckets.is_power_of_two() && (64..=SYMBOLS_MAX).contains(&target_buckets),
+            "PhraseIndex bucket_count must be a power of two in 64..=SYMBOLS_MAX"
         );
         self.hash3.resize(target_buckets, [HashSlot::default(); 4]);
         self.overflow_span
             .resize(target_buckets, OverflowSpan::default());
-        self.bucket_nonempty.resize(target_buckets >> 6, 0u64);
-        self.hash_mask = narrow(target_buckets - 1);
         self.hash_shift = 32 - target_buckets.trailing_zeros();
     }
 
@@ -305,8 +306,11 @@ impl PhraseIndex {
         position: usize,
         tails: &T,
     ) -> Option<(usize, u16)> {
-        let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
-        if ((self.bucket_nonempty[bucket >> 6] >> (bucket & 63)) & 1) == 0 {
+        let hash_mask = self.hash3.len().checked_sub(1)?;
+        let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, hash_mask);
+        if ((self.bucket_nonempty[(bucket >> 6) & (BUCKET_BITMAP_WORDS - 1)] >> (bucket & 63)) & 1)
+            == 0
+        {
             return None;
         }
         let remaining = source.len() - position;
@@ -339,8 +343,11 @@ impl PhraseIndex {
     /// `word = read_le_prefix8(&source[position..])`.
     #[inline(always)]
     fn match_tail(&self, word: u64, remaining: usize) -> Option<(usize, u16)> {
-        let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, self.hash_mask);
-        if ((self.bucket_nonempty[bucket >> 6] >> (bucket & 63)) & 1) == 0 {
+        let hash_mask = self.hash3.len().checked_sub(1)?;
+        let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, hash_mask);
+        if ((self.bucket_nonempty[(bucket >> 6) & (BUCKET_BITMAP_WORDS - 1)] >> (bucket & 63)) & 1)
+            == 0
+        {
             return None;
         }
         let slots = &self.hash3[bucket];
@@ -474,7 +481,7 @@ impl PhraseIndexBuilder<'_> {
         let bucket = hash3_bucket(
             (entry.word & 0x00FF_FFFF) as u32,
             self.index.hash_shift,
-            self.index.hash_mask,
+            self.index.hash3.len() - 1,
         );
         let slots = &mut self.index.hash3[bucket];
         if slots[0].len == 0 {
@@ -614,8 +621,8 @@ impl PhraseTail for super::SymbolTable {
 }
 
 #[inline(always)]
-fn hash3_bucket(prefix3: u32, shift: u32, mask: u32) -> usize {
-    ((prefix3.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) & mask) as usize
+fn hash3_bucket(prefix3: u32, shift: u32, mask: usize) -> usize {
+    ((prefix3.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> shift) as usize) & mask
 }
 
 #[inline(always)]

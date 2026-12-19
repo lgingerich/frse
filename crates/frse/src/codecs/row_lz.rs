@@ -285,7 +285,7 @@ impl SeedSlot {
     };
 }
 
-fn collect_dict_sample<'a, R: RowSource<'a>>(rows: &R) -> Vec<&'a [u8]> {
+fn collect_dict_sample<'a>(rows: &dyn RowSource<'a>) -> Vec<&'a [u8]> {
     let valid_est = rows.len().saturating_sub(rows.null_count());
     if valid_est < 2 {
         return Vec::new();
@@ -362,8 +362,8 @@ fn mine_hot_seeds(sample: &[&[u8]], table: &mut Vec<SeedSlot>) -> Vec<SeedSlot> 
 /// exact repeated substrings across `rows` in `< 0.5 ms`, ordered coldest-first so the hottest
 /// phrases sit at the end of `dict` (smallest back-reference distance from `row[0]`), writing into
 /// `dict_out` and reusing `seed_table` / `dict_ht`.
-fn build_preset_dict_into<'a, R: RowSource<'a>>(
-    rows: &R,
+fn build_preset_dict_into<'a>(
+    rows: &dyn RowSource<'a>,
     budget: usize,
     seed_table: &mut Vec<SeedSlot>,
     dict_ht: &mut [[u16; 2]],
@@ -510,9 +510,9 @@ impl RowLzScratch {
 
     /// Mine a preset dictionary (`<= budget.min(LZ_DICT_MAX_LEN)` bytes) into internal scratch
     /// storage and return it.
-    pub(crate) fn build_preset_dict<'a, R: RowSource<'a>>(
+    pub(crate) fn build_preset_dict<'a>(
         &mut self,
-        rows: &R,
+        rows: &dyn RowSource<'a>,
         budget: usize,
     ) -> &[u8] {
         build_preset_dict_into(

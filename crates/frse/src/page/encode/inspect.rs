@@ -11,7 +11,7 @@ use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemet
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::page::layout::DELTA16_GROUP_SIZE;
 use crate::util::bytes::{FastBytesBuildHasher, lcp_len};
-use crate::util::input::RowSource;
+use crate::util::input::{ROW_BATCH_SIZE, RowSource};
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{f64_to_usize, narrow};
 
@@ -344,7 +344,7 @@ impl<'a> AnchorSample<'a> {
     /// (`N <= 512 && raw <= 128 KiB`), byte-capped tiled samples for small long-row blocks, or
     /// smooth `sqrt(N)` jittered 64-row stratified chunks (with bitmap-guided sparse-NULL
     /// discovery when `valid_count * 2 < N`).
-    pub(super) fn collect<R: RowSource<'a>>(rows: &R) -> Self {
+    pub(super) fn collect(rows: &dyn RowSource<'a>) -> Self {
         let SampledChunks {
             slots: sample_slots,
             radix_rows,
@@ -552,8 +552,8 @@ fn resolve_standard_cp_len(
     }
 }
 
-fn build_radix_sample<'a, R: RowSource<'a>>(
-    rows: &R,
+fn build_radix_sample<'a>(
+    rows: &dyn RowSource<'a>,
     radix_rows: Vec<&'a [u8]>,
     telemetry: &RadixTelemetry,
     valid_count: usize,
@@ -659,7 +659,7 @@ pub(super) fn stratified_chunk_start(row_count: usize, c_eff: usize, k: usize) -
 }
 
 /// Exact or `O(1)`-probed total uncompressed byte length of `rows`.
-fn resolve_total_raw_bytes<'a, R: RowSource<'a>>(rows: &R) -> (usize, Option<u32>) {
+fn resolve_total_raw_bytes<'a>(rows: &dyn RowSource<'a>) -> (usize, Option<u32>) {
     if let Some(exact) = rows.total_raw_bytes() {
         return (exact as usize, Some(exact));
     }
@@ -703,16 +703,23 @@ impl<'a> SampledChunks<'a> {
     }
 
     #[inline]
-    fn push_range<R: RowSource<'a>>(&mut self, rows: &R, start: usize, end: usize) -> bool {
+    fn push_range(&mut self, rows: &dyn RowSource<'a>, start: usize, end: usize) -> bool {
         let mut has_valid = false;
-        for row_index in start..end {
-            if let Some(row) = rows.row_opt(row_index) {
-                has_valid = true;
-                self.slots.push((true, row));
-                self.radix_rows.push(row);
-            } else {
-                self.slots.push((false, &[]));
+        let mut batch = [None; ROW_BATCH_SIZE];
+        let mut pos = start;
+        while pos < end {
+            let chunk_len = (end - pos).min(ROW_BATCH_SIZE);
+            let filled = rows.fill_batch(pos, &mut batch[..chunk_len]);
+            for &row_opt in &batch[..filled] {
+                if let Some(row) = row_opt {
+                    has_valid = true;
+                    self.slots.push((true, row));
+                    self.radix_rows.push(row);
+                } else {
+                    self.slots.push((false, &[]));
+                }
             }
+            pos += filled;
         }
         has_valid
     }
@@ -755,11 +762,7 @@ pub(super) fn record_chunk_majority<T: Copy + Eq>(
 }
 
 #[inline]
-fn group_has_valid<'a, R: RowSource<'a>>(
-    rows: &R,
-    bitmap: Option<&[u8]>,
-    group_idx: usize,
-) -> bool {
+fn group_has_valid<'a>(rows: &dyn RowSource<'a>, bitmap: Option<&[u8]>, group_idx: usize) -> bool {
     if bitmap.is_some() {
         return crate::util::bitmap::validity_word(bitmap, group_idx, rows.len()) != 0;
     }
@@ -769,8 +772,8 @@ fn group_has_valid<'a, R: RowSource<'a>>(
 
 /// Bitmap-guided sparse-NULL discovery: selects `min(c_eff, nonzero_groups)` uniformly across
 /// valid-bearing 64-row mini-blocks so 99.9% clustered NULLs still hit 100% valid-bearing strata.
-fn collect_bitmap_guided_chunks<'a, R: RowSource<'a>>(
-    rows: &R,
+fn collect_bitmap_guided_chunks<'a>(
+    rows: &dyn RowSource<'a>,
     c_eff: usize,
     exact_total_raw_bytes: Option<u32>,
 ) -> SampledChunks<'a> {
@@ -817,7 +820,7 @@ fn collect_bitmap_guided_chunks<'a, R: RowSource<'a>>(
 /// - `N <= 512 && raw > 128 KiB`: byte-capped small-block tiled inspect.
 /// - `N > 512`: smooth `sqrt(N)` jittered 64-row strata, switching to bitmap-guided sparse-NULL
 ///   discovery when `valid_count * 2 < N` or the blind pass hits `< c_eff / 2` valid-bearing strata.
-fn collect_aligned_chunks<'a, R: RowSource<'a>>(rows: &R) -> SampledChunks<'a> {
+fn collect_aligned_chunks<'a>(rows: &dyn RowSource<'a>) -> SampledChunks<'a> {
     let row_count = rows.len();
     let valid_count = row_count - rows.null_count();
     let (total_raw_bytes, exact_total_raw_bytes) = resolve_total_raw_bytes(rows);

@@ -70,8 +70,9 @@ impl SizeEstimate {
 }
 
 /// Estimate the compressed wire size and winning modes for `rows` without emitting payloads.
-pub(super) fn estimate_source<'a, R: RowSource<'a>>(
-    rows: &R,
+#[inline(never)]
+pub(super) fn estimate_source<'a>(
+    rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
 ) -> SizeEstimate {
@@ -221,8 +222,8 @@ impl EstimateTarget {
 
 /// Run the exact same zero-BPE planner as [`plan_block`], then estimate the winning mode's
 /// compressed body wire size without emitting payloads.
-fn estimate_block_mode<'a, R: RowSource<'a>>(
-    rows: &R,
+fn estimate_block_mode<'a>(
+    rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
@@ -348,8 +349,8 @@ fn estimate_whole_dictionary(
     )
 }
 
-fn estimate_framed_from_plan<'a, R: RowSource<'a>>(
-    rows: &R,
+fn estimate_framed_from_plan<'a>(
+    rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     plan: FramedPlan,
     target: EstimateTarget,
@@ -414,8 +415,8 @@ const ROW_LZ_PROBE_BUDGET: usize = 64 * 1024;
 
 /// Sample contiguous untiled row prefixes for strided `Direct` `RowLz` probing and return
 /// `(dict_len, scaled_stream_bytes, comp_offsets)`.
-fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
-    orig: &O,
+fn probe_row_lz_direct_strided<'a>(
+    orig: &dyn RowSource<'a>,
     cp_len: usize,
     target_bytes: usize,
     dict_budget: usize,
@@ -505,9 +506,9 @@ impl FramedEvalCtx<'_, '_> {
     /// One out-of-sample (when `!self.is_exact_full && target > sample`)
     /// `SymbolTable::probe_wire_sizes` call returning total `[1] SYMBOL_TABLE + [7] RESIDUALS`
     /// wire bytes, or `None` when the table has no multi-byte phrases.
-    fn probe_symbol_wire<'r, R: RowSource<'r>>(
+    fn probe_symbol_wire<'r>(
         &self,
-        residual_rows: &R,
+        residual_rows: &dyn RowSource<'r>,
         config: &CodecConfig,
         scratch: &mut PageEncodeScratch,
     ) -> Option<u64> {
@@ -546,10 +547,10 @@ impl FramedEvalCtx<'_, '_> {
 
     /// Bounded sample probe for `ResidualMode::RowLz`, mirroring `try_emit_row_lz_into` without
     /// allocating the full stream payload.
-    fn probe_row_lz_wire<'r, 'b, R: RowSource<'r>, O: RowSource<'b>>(
+    fn probe_row_lz_wire<'r, 'b>(
         &self,
-        residual_rows: &R,
-        orig_direct: Option<(&O, usize)>,
+        residual_rows: &dyn RowSource<'r>,
+        orig_direct: Option<(&dyn RowSource<'b>, usize)>,
         row_lz: &mut RowLzScratch,
     ) -> Option<u64> {
         let target_bytes = u64_to_usize(self.target_res_bytes);
@@ -604,9 +605,9 @@ impl FramedEvalCtx<'_, '_> {
         Some(wire_cost::row_lz_residual_wire_len(dict_len, scaled_stream, offsets_wire) as u64)
     }
 
-    fn consider_framed_radix<'r, R: RowSource<'r>>(
+    fn consider_framed_radix<'r>(
         &self,
-        residual_rows: &R,
+        residual_rows: &dyn RowSource<'r>,
         radix_sample: Option<&RadixSample<'_>>,
         consider: &mut impl FnMut(ModeEstimate),
     ) {
@@ -645,10 +646,10 @@ impl FramedEvalCtx<'_, '_> {
     /// Evaluate `Raw`, `Radix`, `Symbol`, and `RowLz` over
     /// `residual_rows` and return the lowest-wire [`ModeEstimate`] comparing total framed wire
     /// bytes (including directory slot-count deltas).
-    fn evaluate_framed_residuals<'r, 'b, R: RowSource<'r>, O: RowSource<'b>>(
+    fn evaluate_framed_residuals<'r, 'b>(
         &self,
-        residual_rows: &R,
-        orig_direct: Option<(&O, usize)>,
+        residual_rows: &dyn RowSource<'r>,
+        orig_direct: Option<(&dyn RowSource<'b>, usize)>,
         radix_sample: Option<&RadixSample<'_>>,
         config: &CodecConfig,
         scratch: &mut PageEncodeScratch,
@@ -804,8 +805,8 @@ fn strip_direct_cp_sample<'a>(
     (stripped, stripped_bytes as u64, target_body)
 }
 
-fn estimate_direct_strided<'a, R: RowSource<'a>>(
-    rows: &R,
+fn estimate_direct_strided<'a>(
+    rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     target: EstimateTarget,
     (row_lens_wire, skip_symbol): (u64, bool),
@@ -879,8 +880,8 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
 
 /// Determine verified `const_prefix` length for `Delta16` estimation, mirroring
 /// `delta16_const_prefix` (`clears_standard_threshold && leaders * cp.len() > 4 + cp.len()`).
-fn resolve_delta16_estimate_cp_len<'a, R: RowSource<'a>>(
-    rows: &R,
+fn resolve_delta16_estimate_cp_len<'a>(
+    rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
 ) -> usize {
@@ -916,8 +917,8 @@ fn resolve_delta16_estimate_cp_len<'a, R: RowSource<'a>>(
     }
 }
 
-fn estimate_delta16_strided<'a, R: RowSource<'a>>(
-    rows: &R,
+fn estimate_delta16_strided<'a>(
+    rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     target: EstimateTarget,
     (row_lens_wire, skip_symbol): (u64, bool),
@@ -980,13 +981,7 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
         visited_valid: collected.visited_valid,
         visited_nonempty: collected.visited_nonempty_residuals,
     };
-    ctx.evaluate_framed_residuals(
-        &collected.residuals.as_slice(),
-        None::<(&R, usize)>,
-        None,
-        config,
-        scratch,
-    )
+    ctx.evaluate_framed_residuals(&collected.residuals.as_slice(), None, None, config, scratch)
 }
 
 // ================================================================================================
@@ -1025,6 +1020,23 @@ impl<'a, 'b> RowSource<'a> for SampledRowsWithHeads<'a, 'b> {
     fn row_is_head(&self, index: usize) -> bool {
         self.is_head[index]
     }
+    #[inline(always)]
+    fn all_rows_are_heads(&self) -> bool {
+        false
+    }
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let count = self.rows.len().saturating_sub(start).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        for (dst, &row) in out[..count]
+            .iter_mut()
+            .zip(&self.rows[start..start + count])
+        {
+            *dst = Some(row);
+        }
+        count
+    }
 }
 
 /// Result of block-wide strided `Direct` estimation sampling.
@@ -1051,8 +1063,8 @@ struct StridedDelta16Sample<'a> {
 
 /// Collect a block-wide `coprime_stride` sample of valid rows from `rows` up to `budget` bytes
 /// (or every valid row verbatim when both `exact_total_raw` and `rows.len()` fit within `budget`).
-fn collect_strided_estimate_rows<'a, R: RowSource<'a>>(
-    rows: &R,
+fn collect_strided_estimate_rows<'a>(
+    rows: &dyn RowSource<'a>,
     valid_count: usize,
     exact_total_raw: usize,
     budget: usize,
@@ -1158,9 +1170,9 @@ impl<'a> Delta16SampleAccum<'a> {
         }
     }
 
-    fn ingest_group<R: RowSource<'a>>(
+    fn ingest_group(
         &mut self,
-        rows: &R,
+        rows: &dyn RowSource<'a>,
         start: usize,
         cp_len: usize,
         max_group_bytes: usize,
@@ -1272,8 +1284,8 @@ impl<'a> Delta16SampleAccum<'a> {
 /// Collect block-wide `coprime_stride` aligned 16-row groups from `rows` for `Delta16` estimation
 /// until sampled suffix bytes reach `budget`. Giant suffixes are tiled via [`LongRowTiler`] to
 /// keep `estimate()` strictly `O(budget)` while preserving exact `prefix_lens` and suffix ratios.
-fn collect_strided_delta16_sample<'a, R: RowSource<'a>>(
-    rows: &R,
+fn collect_strided_delta16_sample<'a>(
+    rows: &dyn RowSource<'a>,
     valid_count: usize,
     source_raw_bytes: usize,
     target_raw_bytes: usize,

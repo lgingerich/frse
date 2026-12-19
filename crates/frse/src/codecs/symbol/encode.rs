@@ -4,12 +4,13 @@
 //! direct `[u16; 65536]` 2-byte LUT with sparse setup/teardown, emitting a continuous bit-packed
 //! token stream for `U12`.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::index::{IndexBuildScratch, PhraseIndex, Short2Scratch};
 use super::{SYMBOLS_MAX, SymbolTable, SymbolWidth};
 use crate::util::bytes::PrefixHashMatcher;
-use crate::util::input::RowSource;
+use crate::util::input::{RowSource, for_each_row_batch, try_for_each_row_batch};
 use crate::util::narrow;
 
 /// Owned, immutable, `Send + Sync` phrase encoder tables built once from a [`SymbolTable`] and
@@ -96,20 +97,23 @@ impl PreparedSymbolEncoder {
 
     /// True iff every byte present across `rows` has a single-byte fallback in this dictionary.
     #[must_use]
-    pub(crate) fn covers_rows<'r, R: RowSource<'r>>(&self, rows: &R) -> bool {
+    pub(crate) fn covers_rows<'r>(&self, rows: &dyn RowSource<'r>) -> bool {
         if self.covers_all_bytes() {
             return true;
         }
-        for i in 0..rows.len() {
-            if let Some(row) = rows.row_opt(i) {
-                for &b in row {
-                    if self.single[usize::from(b)] == u16::MAX {
-                        return false;
+        try_for_each_row_batch(rows, |_, batch| {
+            for &row_opt in batch {
+                if let Some(row) = row_opt {
+                    for &b in row {
+                        if self.single[usize::from(b)] == u16::MAX {
+                            return ControlFlow::Break(());
+                        }
                     }
                 }
             }
-        }
-        true
+            ControlFlow::Continue(())
+        })
+        .is_continue()
     }
 
     /// Probe a small stratified sample of `rows` (~4 KiB / up to 64 valid non-empty rows, capped
@@ -119,9 +123,9 @@ impl PreparedSymbolEncoder {
     /// Returns `None` if an uncovered byte is encountered; otherwise returns
     /// `Some((sample_raw_bytes, sample_stream_bytes))`.
     #[must_use]
-    pub(crate) fn probe_sample<'r, R: RowSource<'r>>(
+    pub(crate) fn probe_sample<'r>(
         &self,
-        rows: &R,
+        rows: &dyn RowSource<'r>,
         allow_long_prefixes: bool,
         short2: &mut Short2Scratch,
     ) -> Option<(usize, usize)> {
@@ -174,9 +178,9 @@ impl PreparedSymbolEncoder {
     /// Encode `rows` into `row_token_offsets` and `payload` reusing caller-owned `short2`.
     /// When `allow_long_prefixes` is `false` (required for `Delta16`), token-0 `LongPrefix`
     /// matching is suppressed so every emitted code stays strictly `< body_count`.
-    pub(crate) fn encode_rows_uniform<'r, R: RowSource<'r>>(
+    pub(crate) fn encode_rows_uniform<'r>(
         &self,
-        rows: &R,
+        rows: &dyn RowSource<'r>,
         allow_long_prefixes: bool,
         short2: &mut Short2Scratch,
         row_token_offsets: &mut Vec<u32>,
@@ -211,9 +215,9 @@ struct EncodeView<'a> {
 }
 
 impl<'a> EncodeView<'a> {
-    fn encode_rows_uniform<'r, R: RowSource<'r>>(
+    fn encode_rows_uniform<'r>(
         self,
-        rows: &R,
+        rows: &dyn RowSource<'r>,
         short2_entries: &[(u16, u16)],
         short2: &mut Short2Scratch,
         row_token_offsets: &mut Vec<u32>,
@@ -342,9 +346,9 @@ impl<'a> SymbolEncoder<'a> {
     /// - for `SymbolWidth::U8`, 1 token == 1 byte (`payload.len() == total_tokens`);
     /// - for `SymbolWidth::U12`, tokens are packed continuously across row boundaries with zero
     ///   per-row alignment padding (`payload.len() == (total_tokens * 3).div_ceil(2)`).
-    pub(crate) fn encode_rows_uniform<'r, R: RowSource<'r>>(
+    pub(crate) fn encode_rows_uniform<'r>(
         &mut self,
-        rows: &R,
+        rows: &dyn RowSource<'r>,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
@@ -419,40 +423,46 @@ impl EncodeView<'_> {
         }
     }
 
-    fn encode_rows_u8_uniform<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn encode_rows_u8_uniform<'a>(
         &self,
-        rows: &R,
+        rows: &dyn RowSource<'a>,
         lut: &[u16; 65_536],
         base_len: usize,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
         if let Some(lp) = self.long_prefixes {
-            for row_index in 0..rows.len() {
-                row_token_offsets.push(narrow(payload.len() - base_len));
-                if let Some(row) = rows.row_opt(row_index) {
-                    if let Some((plen, lp_code)) = self.match_long_prefix(lp, row) {
-                        payload.push(narrow(self.checked_any_code(lp_code)));
-                        self.encode_u8_with(&row[plen..], lut, payload);
-                    } else {
+            for_each_row_batch(rows, |_, batch| {
+                for &row_opt in batch {
+                    row_token_offsets.push(narrow(payload.len() - base_len));
+                    if let Some(row) = row_opt {
+                        if let Some((plen, lp_code)) = self.match_long_prefix(lp, row) {
+                            payload.push(narrow(self.checked_any_code(lp_code)));
+                            self.encode_u8_with(&row[plen..], lut, payload);
+                        } else {
+                            self.encode_u8_with(row, lut, payload);
+                        }
+                    }
+                }
+            });
+        } else {
+            for_each_row_batch(rows, |_, batch| {
+                for &row_opt in batch {
+                    row_token_offsets.push(narrow(payload.len() - base_len));
+                    if let Some(row) = row_opt {
                         self.encode_u8_with(row, lut, payload);
                     }
                 }
-            }
-        } else {
-            for row_index in 0..rows.len() {
-                row_token_offsets.push(narrow(payload.len() - base_len));
-                if let Some(row) = rows.row_opt(row_index) {
-                    self.encode_u8_with(row, lut, payload);
-                }
-            }
+            });
         }
         row_token_offsets.push(narrow(payload.len() - base_len));
     }
 
-    fn encode_rows_u12_uniform<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn encode_rows_u12_uniform<'a>(
         &self,
-        rows: &R,
+        rows: &dyn RowSource<'a>,
         lut: &[u16; 65_536],
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
@@ -460,31 +470,35 @@ impl EncodeView<'_> {
         let mut pending = None;
         let mut total_tokens = 0u32;
         if let Some(lp) = self.long_prefixes {
-            for row_index in 0..rows.len() {
-                row_token_offsets.push(total_tokens);
-                if let Some(row) = rows.row_opt(row_index) {
-                    let tail = if let Some((plen, lp_code)) = self.match_long_prefix(lp, row) {
-                        let lp_code = self.checked_any_code(lp_code);
-                        if let Some(first) = pending.take() {
-                            push_u12_pair(first, lp_code, payload);
+            for_each_row_batch(rows, |_, batch| {
+                for &row_opt in batch {
+                    row_token_offsets.push(total_tokens);
+                    if let Some(row) = row_opt {
+                        let tail = if let Some((plen, lp_code)) = self.match_long_prefix(lp, row) {
+                            let lp_code = self.checked_any_code(lp_code);
+                            if let Some(first) = pending.take() {
+                                push_u12_pair(first, lp_code, payload);
+                            } else {
+                                pending = Some(lp_code);
+                            }
+                            total_tokens += 1;
+                            &row[plen..]
                         } else {
-                            pending = Some(lp_code);
-                        }
-                        total_tokens += 1;
-                        &row[plen..]
-                    } else {
-                        row
-                    };
-                    self.encode_u12_stream(tail, lut, payload, &mut pending, &mut total_tokens);
+                            row
+                        };
+                        self.encode_u12_stream(tail, lut, payload, &mut pending, &mut total_tokens);
+                    }
                 }
-            }
+            });
         } else {
-            for row_index in 0..rows.len() {
-                row_token_offsets.push(total_tokens);
-                if let Some(row) = rows.row_opt(row_index) {
-                    self.encode_u12_stream(row, lut, payload, &mut pending, &mut total_tokens);
+            for_each_row_batch(rows, |_, batch| {
+                for &row_opt in batch {
+                    row_token_offsets.push(total_tokens);
+                    if let Some(row) = row_opt {
+                        self.encode_u12_stream(row, lut, payload, &mut pending, &mut total_tokens);
+                    }
                 }
-            }
+            });
         }
         row_token_offsets.push(total_tokens);
         if let Some(code) = pending {

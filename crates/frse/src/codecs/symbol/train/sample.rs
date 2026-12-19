@@ -3,7 +3,7 @@
 use super::super::{LONG_PREFIX_LEN_MAX, SYMBOLS_MAX};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::util::bytes::coprime_stride;
-use crate::util::input::RowSource;
+use crate::util::input::{RowSource, for_each_row_batch};
 use crate::util::sample::{
     LongRowTiler, MIN_LONG_ROWS_PER_BUDGET, RowTilePlan, for_each_coprime_phase,
     golden_coprime_step, visit_strided_rows,
@@ -52,36 +52,45 @@ impl ByteScan {
 }
 
 #[inline(always)]
-fn accumulate_present(row: &[u8], total_raw: &mut usize, present: &mut [u64; 4]) {
-    *total_raw += row.len();
-    let (chunks, remainder) = row.as_chunks::<8>();
-    for chunk in chunks {
-        for &byte in chunk {
-            present[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-        }
+fn accumulate_present(row: &[u8], present: &mut [u64; 4]) {
+    let mut p = *present;
+    let (chunks, remainder) = row.as_chunks::<4>();
+    for &[b0, b1, b2, b3] in chunks {
+        p[usize::from(b0 >> 6)] |= 1u64 << (b0 & 63);
+        p[usize::from(b1 >> 6)] |= 1u64 << (b1 & 63);
+        p[usize::from(b2 >> 6)] |= 1u64 << (b2 & 63);
+        p[usize::from(b3 >> 6)] |= 1u64 << (b3 & 63);
     }
     for &byte in remainder {
-        present[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+        p[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
     }
+    *present = p;
 }
 
 /// Single fused pass computing total raw bytes, non-empty valid row count, and a 256-bit
 /// byte-presence bitmap (guaranteeing zero escapes for every byte occurring in the block).
-pub(super) fn scan_present_bytes<'a, R: RowSource<'a>>(rows: &R) -> ByteScan {
+pub(super) fn scan_present_bytes<'a>(rows: &dyn RowSource<'a>) -> ByteScan {
     let mut rows_raw = 0usize;
     let mut rows_valid_nonempty = 0usize;
     let mut rows_valid_nonempty_heads = 0usize;
     let mut present = [0u64; 4];
-    for row_index in 0..rows.len() {
-        if let Some(row) = rows.row_opt(row_index)
-            && !row.is_empty()
-        {
-            rows_valid_nonempty += 1;
-            if rows.row_is_head(row_index) {
-                rows_valid_nonempty_heads += 1;
+    let all_heads = rows.all_rows_are_heads();
+    for_each_row_batch(rows, |start, batch| {
+        for (i, &row_opt) in batch.iter().enumerate() {
+            if let Some(row) = row_opt
+                && !row.is_empty()
+            {
+                rows_valid_nonempty += 1;
+                if !all_heads && rows.row_is_head(start + i) {
+                    rows_valid_nonempty_heads += 1;
+                }
+                rows_raw += row.len();
+                accumulate_present(row, &mut present);
             }
-            accumulate_present(row, &mut rows_raw, &mut present);
         }
+    });
+    if all_heads {
+        rows_valid_nonempty_heads = rows_valid_nonempty;
     }
     assert!(
         rows_valid_nonempty <= rows_raw,
@@ -478,8 +487,8 @@ impl<'a> SampleCollector<'a> {
     }
 }
 
-fn sample_source_into<'a, R: RowSource<'a>>(
-    source: &R,
+fn sample_source_into<'a>(
+    source: &dyn RowSource<'a>,
     source_raw: usize,
     source_valid_nonempty: usize,
     target_budget: usize,
@@ -561,8 +570,8 @@ fn validation_split_plan(
 /// Collect a chunk-aware coprime-strided training sample of `train_budget` bytes, plus a strictly
 /// disjoint out-of-sample validation split whenever `allow_validation` is true and training
 /// subsamples the target block.
-pub(super) fn collect_training_and_validation_samples<'a, R: RowSource<'a>>(
-    rows: &R,
+pub(super) fn collect_training_and_validation_samples<'a>(
+    rows: &dyn RowSource<'a>,
     scan: &ByteScan,
     projected_raw: usize,
     train_budget: usize,

@@ -40,6 +40,8 @@ use wire_cost::{
     for_each_delta16_group_row_stripped,
 };
 
+use std::ops::ControlFlow;
+
 use super::layout::{
     AnchorMode, BlockHeader, DELTA16_GROUP_SIZE, FLAG_ALL_ASCII, FLAG_ALL_NULL,
     FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CHECKSUM, FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS,
@@ -63,6 +65,7 @@ use crate::util::indexed_packed::{
 };
 use crate::util::input::{
     ColumnOffset, FlatRows, OffsetSlice, RowSource, SliceRows, ViewRows, erase_offsets,
+    for_each_row_batch, try_for_each_row_batch,
 };
 use crate::util::{narrow, shrink_if_oversized, u64_to_usize};
 
@@ -193,14 +196,26 @@ impl<'a> EncodeInput<'a> {
     }
 }
 
+/// Maximum retained element capacity for `PageEncodeScratch::{token_offsets, comp_offsets}`
+/// (`128K * 4 B = 512 KiB`, matching [`WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX`] while covering
+/// 122K-row DuckDB row groups without per-page reallocation).
+const SCRATCH_OFFSETS_RETAIN_MAX: usize = 128 * 1024;
+/// Maximum retained byte capacity for `PageEncodeScratch::row_lz_payload` (`1 MiB`, covering
+/// standard 1 MiB pages while releasing multi-hundred-MiB transient spikes on exit).
+const SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX: usize = 1024 * 1024;
+
 /// Reusable per-encoder heap workspaces across Stage 1 (`WholeDictionary` deduplication) and
-/// Stage 2 (`Symbol` training/encoding and `RowLz` preset-dictionary/hash tables).
+/// Stage 2 (`Symbol` training/encoding, transient offset/payload buffers, and `RowLz`
+/// preset-dictionary/hash tables).
 ///
 /// Sub-workspaces allocate lazily on first use so stateless `FrseCodec::encode` calls on `Radix` /
 /// `Empty` / `Raw` blocks pay zero scratch allocation.
 #[derive(Debug, Default)]
 pub(super) struct PageEncodeScratch {
     pub(super) symbol: EncodeScratch,
+    pub(super) token_offsets: Vec<u32>,
+    pub(super) comp_offsets: Vec<u32>,
+    pub(super) row_lz_payload: Vec<u8>,
     row_lz: Option<Box<RowLzScratch>>,
     whole_dict: Option<Box<WholeDictScratch>>,
 }
@@ -213,9 +228,33 @@ impl PageEncodeScratch {
     }
 
     #[inline]
+    pub(super) fn row_lz_parts_mut(&mut self) -> (&mut RowLzScratch, &mut Vec<u32>, &mut Vec<u8>) {
+        let row_lz = self
+            .row_lz
+            .get_or_insert_with(|| Box::new(RowLzScratch::new()));
+        (row_lz, &mut self.comp_offsets, &mut self.row_lz_payload)
+    }
+
+    #[inline]
     pub(super) fn whole_dict_mut(&mut self) -> &mut WholeDictScratch {
         self.whole_dict
             .get_or_insert_with(|| Box::new(WholeDictScratch::default()))
+    }
+
+    #[inline]
+    pub(super) fn trim_offsets(buf: &mut Vec<u32>) {
+        buf.clear();
+        if buf.capacity() > SCRATCH_OFFSETS_RETAIN_MAX {
+            buf.shrink_to(SCRATCH_OFFSETS_RETAIN_MAX);
+        }
+    }
+
+    #[inline]
+    pub(super) fn trim_row_lz_payload(buf: &mut Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX {
+            buf.shrink_to(SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX);
+        }
     }
 }
 
@@ -404,7 +443,7 @@ impl FrseEncoder {
     ) -> Result<(), FrseError> {
         let symbol_cache = self.symbol_cache_enabled.then_some(&mut self.symbol_cache);
         dispatch_encode_input!(input, |rows_source| encode_source_into(
-            rows_source,
+            &rows_source,
             &self.config,
             &mut self.scratch,
             symbol_cache,
@@ -473,8 +512,9 @@ struct EmittedFramed {
 }
 
 /// Encode `rows` directly into `out` (clearing `out` first without shrinking its capacity).
-fn encode_source_into<'a, R: RowSource<'a>>(
-    rows: R,
+#[inline(never)]
+fn encode_source_into<'a>(
+    rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
     symbol_cache: Option<&mut Option<CachedSymbolTable>>,
@@ -486,7 +526,7 @@ fn encode_source_into<'a, R: RowSource<'a>>(
         return finish_zero_payload_appending(rows, config, 0, out);
     }
 
-    let sample = AnchorSample::collect(&rows);
+    let sample = AnchorSample::collect(rows);
     let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
     let (plan, prebuilt_radix) = plan_block_for_encode(
         &sample,
@@ -494,11 +534,11 @@ fn encode_source_into<'a, R: RowSource<'a>>(
         WholeDictionaryCandidate::Included,
         false,
     );
-    let (rows, framed_plan, prebuilt_radix) = match plan {
+    let (framed_plan, prebuilt_radix) = match plan {
         BlockPlan::WholeDictionary => {
             match encode_whole_dictionary_into(rows, &effective_config, scratch, out)? {
                 WholeDictOutcome::Emitted => return Ok(()),
-                WholeDictOutcome::Fallback(rows) => {
+                WholeDictOutcome::Fallback => {
                     let (fb_plan, fb_prebuilt) = plan_block_for_encode(
                         &sample,
                         &effective_config,
@@ -511,11 +551,11 @@ fn encode_source_into<'a, R: RowSource<'a>>(
                             unreachable!("WholeDictionary disabled on fallback selection")
                         }
                     };
-                    (rows, framed, fb_prebuilt)
+                    (framed, fb_prebuilt)
                 }
             }
         }
-        BlockPlan::Framed(framed) => (rows, framed, prebuilt_radix),
+        BlockPlan::Framed(framed) => (framed, prebuilt_radix),
     };
 
     let mut ctx = FramedEmitCtx {
@@ -531,14 +571,15 @@ fn encode_source_into<'a, R: RowSource<'a>>(
 
 /// Encode a `Framed` block (`Delta16` or `Direct`) appending directly onto `out` (reused by both
 /// top-level blocks and `WholeDictionary`'s recursive `dict_page` with `FLAG_SORTED_UNIQUE`).
-fn encode_framed_appending<'a, R: RowSource<'a>>(
-    rows: R,
+#[inline(never)]
+fn encode_framed_appending<'a>(
+    rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     extra_flags: u16,
     scratch: &mut PageEncodeScratch,
     out: &mut Vec<u8>,
 ) -> Result<EmittedFramed, FrseError> {
-    let sample = AnchorSample::collect(&rows);
+    let sample = AnchorSample::collect(rows);
     let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
     let is_sorted_unique = (extra_flags & FLAG_SORTED_UNIQUE) != 0;
     let (raw_plan, prebuilt_radix) = plan_block_for_encode(
@@ -573,9 +614,10 @@ struct FramedEmitCtx<'a, 'b> {
 }
 
 impl FramedEmitCtx<'_, '_> {
-    fn encode_framed_plan_appending<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn encode_framed_plan_appending<'a>(
         &mut self,
-        rows: R,
+        rows: &dyn RowSource<'a>,
         plan: FramedPlan,
         prebuilt_radix: Option<PrebuiltRadixPlan>,
         sample: &AnchorSample<'a>,
@@ -607,9 +649,10 @@ impl FramedEmitCtx<'_, '_> {
         }
     }
 
-    fn emit_delta16_residuals_into<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn emit_delta16_residuals_into<'a>(
         &mut self,
-        residual_view: &Delta16Residuals<'_, R>,
+        residual_view: &Delta16Residuals<'a, '_>,
         cp_len: usize,
         raw: RawResidualSpec,
         prebuilt_radix: Option<PrebuiltRadixPlan>,
@@ -653,22 +696,23 @@ impl FramedEmitCtx<'_, '_> {
         Ok(emitted)
     }
 
-    fn encode_delta16_appending<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn encode_delta16_appending<'a>(
         &mut self,
-        rows: R,
+        rows: &dyn RowSource<'a>,
         sample: &AnchorSample<'a>,
         prebuilt_radix: Option<PrebuiltRadixPlan>,
         out: &mut Vec<u8>,
     ) -> Result<EmittedFramed, FrseError> {
         let row_count = rows.len();
-        let (exact_cp, cp) = delta16_const_prefix(&rows, sample, self.config);
+        let (exact_cp, cp) = delta16_const_prefix(rows, sample, self.config);
         let Delta16Anchors {
             prefix_lens,
             row_out_offsets,
             total_raw_bytes,
             total_residual_bytes,
             all_ascii,
-        } = encode_delta16_prefix_lens(&rows, cp.len());
+        } = encode_delta16_prefix_lens(rows, cp.len());
         if total_raw_bytes == 0 {
             finish_zero_payload_appending(rows, self.config, self.extra_flags, out)?;
             return Ok(EmittedFramed {
@@ -677,9 +721,9 @@ impl FramedEmitCtx<'_, '_> {
         }
         let total_res = u64_to_usize(total_residual_bytes);
         let expected_slots =
-            3 + usize::from(has_validity_section(&rows, self.config)) + usize::from(!cp.is_empty());
+            3 + usize::from(has_validity_section(rows, self.config)) + usize::from(!cp.is_empty());
         let mut builder = WireBlockBuilder::new_appending(out, 64 + total_res / 2, expected_slots);
-        let null_count = push_optional_validity(&rows, self.config, &mut builder)?;
+        let null_count = push_optional_validity(rows, self.config, &mut builder)?;
         if !cp.is_empty() {
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
         }
@@ -695,7 +739,7 @@ impl FramedEmitCtx<'_, '_> {
             group_offsets: !cp.is_empty() && (null_count > 0 || allows_empty),
         };
         let residual_view = Delta16Residuals {
-            rows: &rows,
+            rows,
             prefix_lens: &prefix_lens,
             cp_len: narrow(cp.len()),
         };
@@ -721,9 +765,10 @@ impl FramedEmitCtx<'_, '_> {
         )
     }
 
-    fn encode_direct_appending<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn encode_direct_appending<'a>(
         &mut self,
-        rows: R,
+        rows: &dyn RowSource<'a>,
         sample: &AnchorSample<'a>,
         prebuilt_radix: Option<PrebuiltRadixPlan>,
         out: &mut Vec<u8>,
@@ -736,15 +781,15 @@ impl FramedEmitCtx<'_, '_> {
                 is_direct_raw: false,
             });
         }
-        let expected_slots = 4 + usize::from(has_validity_section(&rows, self.config));
+        let expected_slots = 4 + usize::from(has_validity_section(rows, self.config));
         let mut builder =
             WireBlockBuilder::new_appending(out, 64 + total_raw_bytes / 2, expected_slots);
-        let null_count = push_optional_validity(&rows, self.config, &mut builder)?;
+        let null_count = push_optional_validity(rows, self.config, &mut builder)?;
         emit_row_lens_section(&row_out_offsets, &mut builder)?;
 
         let res = if let Some(prebuilt) = prebuilt_radix
             && let Some(done) = try_emit_prebuilt_direct_radix(
-                &rows,
+                rows,
                 sample,
                 prebuilt,
                 (null_count, total_raw_bytes),
@@ -754,19 +799,13 @@ impl FramedEmitCtx<'_, '_> {
             done
         } else {
             let plan = DirectConstPrefixPlan::build(
-                &rows,
+                rows,
                 sample,
                 self.config,
                 null_count,
                 total_raw_bytes,
             );
-            self.emit_direct_payload_and_prefix(
-                &rows,
-                sample,
-                &plan,
-                total_raw_bytes,
-                &mut builder,
-            )?
+            self.emit_direct_payload_and_prefix(rows, sample, &plan, total_raw_bytes, &mut builder)?
         };
 
         let all_ascii = res.emitted.all_ascii;
@@ -784,9 +823,10 @@ impl FramedEmitCtx<'_, '_> {
         )
     }
 
-    fn emit_direct_payload_and_prefix<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn emit_direct_payload_and_prefix<'a>(
         &mut self,
-        rows: &R,
+        rows: &dyn RowSource<'a>,
         sample: &AnchorSample<'a>,
         plan: &DirectConstPrefixPlan<'a>,
         total_raw_bytes: usize,
@@ -830,9 +870,10 @@ impl FramedEmitCtx<'_, '_> {
         Ok(DirectPayloadResult::with_cp(emitted, used_cp))
     }
 
-    fn emit_framed_residuals_into<'a, R: RowSource<'a>>(
+    #[inline(never)]
+    fn emit_framed_residuals_into<'a>(
         &mut self,
-        residuals: &R,
+        residuals: &dyn RowSource<'a>,
         raw: RawResidualSpec,
         mine_long_prefixes: bool,
         deferred_radix: Option<DeferredRadix>,
@@ -890,21 +931,20 @@ impl FramedEmitCtx<'_, '_> {
 }
 
 /// Outcome of attempting [`encode_whole_dictionary_into`].
-enum WholeDictOutcome<R> {
+enum WholeDictOutcome {
     /// Whole-dictionary block was emitted into `out`.
     Emitted,
-    /// Whole-dictionary aborted mid-dedup or failed `MiniBlockIds`; return `rows` for framed
-    /// fallback.
-    Fallback(R),
+    /// Whole-dictionary aborted mid-dedup or failed `MiniBlockIds`; fall back to framed encoding.
+    Fallback,
 }
 
 #[inline]
-fn has_validity_section<'a, R: RowSource<'a>>(rows: &R, config: &CodecConfig) -> bool {
+fn has_validity_section<'a>(rows: &dyn RowSource<'a>, config: &CodecConfig) -> bool {
     config.store_validity() && rows.has_nulls() && rows.null_count() < rows.len()
 }
 
-fn push_optional_validity<'a, R: RowSource<'a>>(
-    rows: &R,
+fn push_optional_validity<'a>(
+    rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<u32, FrseError> {
@@ -933,17 +973,18 @@ fn emit_row_lens_section(
     Ok(())
 }
 
-fn finish_zero_payload_appending<'a, R: RowSource<'a>>(
-    rows: R,
+#[inline(never)]
+fn finish_zero_payload_appending<'a>(
+    rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     extra_flags: u16,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
     let expected_slots =
-        usize::from(has_validity_section(&rows, config)) + usize::from(row_count > 0);
+        usize::from(has_validity_section(rows, config)) + usize::from(row_count > 0);
     let mut builder = WireBlockBuilder::new_appending(out, 64, expected_slots);
-    let stored_nulls = push_optional_validity(&rows, config, &mut builder)?;
+    let stored_nulls = push_optional_validity(rows, config, &mut builder)?;
     let flags = base_flags(stored_nulls, row_count, true, config.checksum()) | extra_flags;
     if row_count > 0 {
         let lens_start = builder.begin_section(SLOT_ROW_LENS);
@@ -959,15 +1000,16 @@ fn finish_zero_payload_appending<'a, R: RowSource<'a>>(
     ))
 }
 
-fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
-    rows: R,
+#[inline(never)]
+fn encode_whole_dictionary_into<'a>(
+    rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
     out: &mut Vec<u8>,
-) -> Result<WholeDictOutcome<R>, FrseError> {
+) -> Result<WholeDictOutcome, FrseError> {
     let row_count = rows.len();
-    let Some(dedup) = deduplicate_whole_dictionary_rows(&rows, scratch.whole_dict_mut()) else {
-        return Ok(WholeDictOutcome::Fallback(rows));
+    let Some(dedup) = deduplicate_whole_dictionary_rows(rows, scratch.whole_dict_mut()) else {
+        return Ok(WholeDictOutcome::Fallback);
     };
     if dedup.total_raw == 0 {
         finish_zero_payload_appending(rows, config, 0, out)?;
@@ -981,20 +1023,20 @@ fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
     } = dedup.sort_and_materialize();
     let distinct = anchor_offsets.len() - 1;
     let Some(mini_ids) = MiniBlockIds::encode(&ids, distinct) else {
-        return Ok(WholeDictOutcome::Fallback(rows));
+        return Ok(WholeDictOutcome::Fallback);
     };
     drop(ids);
 
     // Every unique valid string is in `anchor_data`, so `O(U)` check is exact.
     let all_ascii = anchor_data.is_ascii();
-    let has_val = has_validity_section(&rows, config);
+    let has_val = has_validity_section(rows, config);
     let validity_hint = if has_val { row_count.div_ceil(8) } else { 0 };
     let mut builder = WireBlockBuilder::new_in(
         out,
         64 + validity_hint + anchor_data.len().min(total_raw as usize) + row_count / 2,
         wire_cost::whole_dict_section_count(has_val),
     );
-    let null_count = push_optional_validity(&rows, config, &mut builder)?;
+    let null_count = push_optional_validity(rows, config, &mut builder)?;
 
     let dict_start = builder.begin_section(SLOT_DICT_PAGE);
     emit_whole_dict_page_appending(
@@ -1059,7 +1101,7 @@ fn emit_whole_dict_page_appending(
             .expect("sorted whole-dictionary anchor offsets are valid");
         let start = out.len();
         let emitted =
-            encode_framed_appending(dict_rows, &dict_config, FLAG_SORTED_UNIQUE, scratch, out)?;
+            encode_framed_appending(&dict_rows, &dict_config, FLAG_SORTED_UNIQUE, scratch, out)?;
         let compact_len = out.len() - start;
         let compact_max_pct = 100 - config.anchor_compact_margin_percent();
         let page_savings_ok = flat_page_len.saturating_sub(compact_len) * 100
@@ -1107,8 +1149,8 @@ fn emit_direct_raw_dict_page_appending(
 
 /// Detect an exact global `const_prefix` for `Delta16`, requiring it to clear both the standard
 /// threshold and the leader savings floor (`leaders * cp.len() > 4 + cp.len()`).
-fn delta16_const_prefix<'a, R: RowSource<'a>>(
-    rows: &R,
+fn delta16_const_prefix<'a>(
+    rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
 ) -> (ExactConstPrefix<'a>, &'a [u8]) {
@@ -1137,8 +1179,8 @@ struct DirectConstPrefixPlan<'a> {
 }
 
 impl<'a> DirectConstPrefixPlan<'a> {
-    fn build<R: RowSource<'a>>(
-        rows: &R,
+    fn build(
+        rows: &dyn RowSource<'a>,
         sample: &AnchorSample<'a>,
         config: &CodecConfig,
         null_count: u32,
@@ -1195,9 +1237,9 @@ impl<'a> DirectConstPrefixPlan<'a> {
         Ok(Some(self.allows_empty))
     }
 
-    fn try_radix_step<R: RowSource<'a>>(
+    fn try_radix_step(
         &self,
-        rows: &R,
+        rows: &dyn RowSource<'a>,
         sample: &AnchorSample<'a>,
         cp_stripped_sample: Option<&RadixSample<'_>>,
         (budget, is_radix64): (RadixBudget, bool),
@@ -1253,9 +1295,9 @@ impl<'a> DirectConstPrefixPlan<'a> {
     /// Fast-path Radix priority order when the tail alphabet admits Radix:
     ///   1. `(const_prefix +) Radix4` (`SkeletonNibble16` / `Nibble16`, 4 bits/char).
     ///   2. `(const_prefix +) Radix64` (6 bits/char).
-    fn try_radix_fast_paths<R: RowSource<'a>>(
+    fn try_radix_fast_paths(
         &self,
-        rows: &R,
+        rows: &dyn RowSource<'a>,
         sample: &AnchorSample<'a>,
         total_raw_bytes: usize,
         builder: &mut WireBlockBuilder<'_>,
@@ -1317,8 +1359,8 @@ enum DirectRadixFastOutcome {
 /// Fast-path emission using the pre-discovered Tier-1 `Direct` Radix candidate, avoiding
 /// redundant `detect_exact_const_prefix`, `Radix4Candidate::discover`, and entropy checks.
 /// Returns `Ok(None)` (leaving `builder` rolled back) if the full block diverges from the sample.
-fn try_emit_prebuilt_direct_radix<'a, R: RowSource<'a>>(
-    rows: &R,
+fn try_emit_prebuilt_direct_radix<'a>(
+    rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     prebuilt: PrebuiltRadixPlan,
     (null_count, total_raw_bytes): (u32, usize),
@@ -1393,15 +1435,12 @@ fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: 
 
 /// Zero-allocation `RowSource` view stripping a verified constant prefix of length `cp_len` from
 /// every valid non-empty row (`row.len() == 0` and exact `const_prefix` rows yield `b""`).
-struct ConstPrefixStripped<'b, R> {
-    rows: &'b R,
+struct ConstPrefixStripped<'a, 'b> {
+    rows: &'b dyn RowSource<'a>,
     cp_len: u32,
 }
 
-impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for ConstPrefixStripped<'b, R>
-where
-    'a: 'b,
-{
+impl<'a> RowSource<'a> for ConstPrefixStripped<'a, '_> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.rows.len()
@@ -1415,14 +1454,14 @@ where
         self.rows.null_count()
     }
     #[inline(always)]
-    fn row(&self, index: usize) -> &'b [u8] {
+    fn row(&self, index: usize) -> &'a [u8] {
         match self.row_opt(index) {
             Some(row) => row,
             None => &[],
         }
     }
     #[inline(always)]
-    fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
+    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         let row = self.rows.row_opt(index)?;
         let cp_len = self.cp_len as usize;
         if row.len() <= cp_len {
@@ -1438,6 +1477,25 @@ where
     #[inline(always)]
     fn row_is_head(&self, index: usize) -> bool {
         self.rows.row_is_head(index)
+    }
+    #[inline(always)]
+    fn all_rows_are_heads(&self) -> bool {
+        self.rows.all_rows_are_heads()
+    }
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let count = self.rows.fill_batch(start, out);
+        if count == 0 {
+            return 0;
+        }
+        let cp_len = self.cp_len as usize;
+        for row in out[..count].iter_mut().flatten() {
+            *row = if row.len() <= cp_len {
+                &[]
+            } else {
+                &row[cp_len..]
+            };
+        }
+        count
     }
 }
 
@@ -1475,8 +1533,8 @@ impl ExactConstPrefix<'_> {
 
 /// Verify and refine `candidate_cp` (from `AnchorSample::sample_const_prefix`) to the exact global
 /// LCP across all valid non-empty rows in `rows`, exiting immediately if any row drops the LCP to 0.
-fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
-    rows: &R,
+fn detect_exact_const_prefix<'a>(
+    rows: &dyn RowSource<'a>,
     candidate_cp: &'a [u8],
 ) -> ExactConstPrefix<'a> {
     if candidate_cp.is_empty() {
@@ -1485,20 +1543,27 @@ fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
     let mut cp = candidate_cp;
     let mut nonempty_rows = 0u32;
     let mut has_valid_empty = false;
-    for row_index in 0..rows.len() {
-        let Some(row) = rows.row_opt(row_index) else {
-            continue;
-        };
-        if row.is_empty() {
-            has_valid_empty = true;
-            continue;
+    if try_for_each_row_batch(rows, |_, batch| {
+        for &row_opt in batch {
+            let Some(row) = row_opt else {
+                continue;
+            };
+            if row.is_empty() {
+                has_valid_empty = true;
+                continue;
+            }
+            nonempty_rows += 1;
+            let common = lcp_len(cp, row);
+            if common == 0 {
+                return ControlFlow::Break(());
+            }
+            cp = &cp[..common];
         }
-        nonempty_rows += 1;
-        let common = lcp_len(cp, row);
-        if common == 0 {
-            return ExactConstPrefix::EMPTY;
-        }
-        cp = &cp[..common];
+        ControlFlow::Continue(())
+    })
+    .is_break()
+    {
+        return ExactConstPrefix::EMPTY;
     }
     if nonempty_rows == 0 {
         return ExactConstPrefix::EMPTY;
@@ -1512,16 +1577,13 @@ fn detect_exact_const_prefix<'a, R: RowSource<'a>>(
 
 /// Zero-allocation `RowSource` view of `Delta16` residual suffixes
 /// (`&rows.row(i)[cp_len + prefix_lens[i]..]`, yielding `&[]` for rows with `row.len() <= cp_len`).
-struct Delta16Residuals<'b, R> {
-    rows: &'b R,
+struct Delta16Residuals<'a, 'b> {
+    rows: &'b dyn RowSource<'a>,
     prefix_lens: &'b [u32],
     cp_len: u32,
 }
 
-impl<'a, 'b, R: RowSource<'a>> RowSource<'b> for Delta16Residuals<'b, R>
-where
-    'a: 'b,
-{
+impl<'a> RowSource<'a> for Delta16Residuals<'a, '_> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.rows.len()
@@ -1535,14 +1597,14 @@ where
         self.rows.null_count()
     }
     #[inline(always)]
-    fn row(&self, index: usize) -> &'b [u8] {
+    fn row(&self, index: usize) -> &'a [u8] {
         match self.row_opt(index) {
             Some(row) => row,
             None => &[],
         }
     }
     #[inline(always)]
-    fn row_opt(&self, index: usize) -> Option<&'b [u8]> {
+    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         let row = self.rows.row_opt(index)?;
         let cp_len = self.cp_len as usize;
         if row.len() <= cp_len {
@@ -1554,6 +1616,26 @@ where
     #[inline(always)]
     fn validity_bitmap(&self) -> Option<&[u8]> {
         self.rows.validity_bitmap()
+    }
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let count = self.rows.fill_batch(start, out);
+        if count == 0 {
+            return 0;
+        }
+        let cp_len = self.cp_len as usize;
+        for (slot, &plen) in out[..count]
+            .iter_mut()
+            .zip(&self.prefix_lens[start..start + count])
+        {
+            if let Some(row) = slot {
+                *row = if row.len() <= cp_len {
+                    &[]
+                } else {
+                    &row[cp_len + plen as usize..]
+                };
+            }
+        }
+        count
     }
 }
 
@@ -1747,8 +1829,8 @@ impl WholeDictScratch {
     }
 }
 
-fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
-    rows: &R,
+fn deduplicate_whole_dictionary_rows<'a>(
+    rows: &dyn RowSource<'a>,
     scratch: &mut WholeDictScratch,
 ) -> Option<WholeDictionaryDedup<'a>> {
     let result = deduplicate_whole_dictionary_rows_inner(rows, scratch);
@@ -1787,80 +1869,112 @@ fn ensure_empty_anchor(
     })
 }
 
-fn deduplicate_whole_dictionary_rows_inner<'a, R: RowSource<'a>>(
-    rows: &R,
+struct WholeDictDedupState<'a> {
+    unique_rows: Vec<&'a [u8]>,
+    unique_bytes: u32,
+    total_raw: u32,
+    seen_valid: u32,
+    empty_anchor_id: Option<u32>,
+}
+
+impl<'a> WholeDictDedupState<'a> {
+    #[inline]
+    fn intern(&mut self, row: &'a [u8], scratch: &mut WholeDictScratch) -> Option<u32> {
+        if row.is_empty()
+            && let Some(id) = self.empty_anchor_id
+        {
+            return Some(id);
+        }
+        let hash = fast_hash_bytes(row);
+        match scratch.find(row, hash, &self.unique_rows) {
+            Ok(id) => Some(id),
+            Err(slot_idx) => {
+                let next_unique_bytes = (self.unique_bytes as usize) + row.len();
+                if whole_dictionary_mid_dedup_aborts(
+                    self.seen_valid as usize,
+                    self.unique_rows.len() + 1,
+                    next_unique_bytes,
+                    self.total_raw,
+                ) {
+                    return None;
+                }
+                let new_id: u32 = narrow(self.unique_rows.len());
+                self.unique_rows.push(row);
+                self.unique_bytes = narrow(next_unique_bytes);
+                scratch.insert_at(slot_idx, hash, new_id);
+                if row.is_empty() {
+                    self.empty_anchor_id = Some(new_id);
+                }
+                Some(new_id)
+            }
+        }
+    }
+}
+
+fn deduplicate_whole_dictionary_rows_inner<'a>(
+    rows: &dyn RowSource<'a>,
     scratch: &mut WholeDictScratch,
 ) -> Option<WholeDictionaryDedup<'a>> {
     let row_count = rows.len();
     scratch.reset(row_count);
-    let mut unique_rows: Vec<&'a [u8]> = Vec::with_capacity(512);
-    let mut unique_bytes = 0usize;
+    let mut state = WholeDictDedupState {
+        unique_rows: Vec::with_capacity(512),
+        unique_bytes: 0,
+        total_raw: 0,
+        seen_valid: 0,
+        empty_anchor_id: None,
+    };
     let mut ids = Vec::with_capacity(row_count);
-    let mut total_raw = 0u32;
-    let mut seen_valid = 0usize;
-    let mut empty_anchor_id: Option<u32> = None;
     let mut last_row: Option<(&'a [u8], u32)> = None;
 
-    for row_index in 0..row_count {
-        let Some(row) = rows.row_opt(row_index) else {
-            ids.push(ensure_empty_anchor(
-                &mut empty_anchor_id,
-                &mut unique_rows,
-                scratch,
-            ));
-            continue;
-        };
-        total_raw += narrow::<u32, _>(row.len());
-        seen_valid += 1;
-        if let Some((prev_row, prev_id)) = last_row
-            && row == prev_row
-        {
-            ids.push(prev_id);
-            continue;
-        }
-        let anchor_id = if row.is_empty()
-            && let Some(id) = empty_anchor_id
-        {
-            id
-        } else {
-            let hash = fast_hash_bytes(row);
-            match scratch.find(row, hash, &unique_rows) {
-                Ok(id) => id,
-                Err(slot_idx) => {
-                    let next_unique_bytes = unique_bytes + row.len();
-                    if whole_dictionary_mid_dedup_aborts(
-                        seen_valid,
-                        unique_rows.len() + 1,
-                        next_unique_bytes,
-                        total_raw,
-                    ) {
-                        return None;
-                    }
-                    let new_id: u32 = narrow(unique_rows.len());
-                    unique_rows.push(row);
-                    unique_bytes = next_unique_bytes;
-                    scratch.insert_at(slot_idx, hash, new_id);
-                    if row.is_empty() {
-                        empty_anchor_id = Some(new_id);
-                    }
-                    new_id
-                }
+    if try_for_each_row_batch(rows, |_, batch| {
+        for &row_opt in batch {
+            let Some(row) = row_opt else {
+                ids.push(ensure_empty_anchor(
+                    &mut state.empty_anchor_id,
+                    &mut state.unique_rows,
+                    scratch,
+                ));
+                continue;
+            };
+            state.total_raw += narrow::<u32, _>(row.len());
+            state.seen_valid += 1;
+            if let Some((prev_row, prev_id)) = last_row
+                && row == prev_row
+            {
+                ids.push(prev_id);
+                continue;
             }
-        };
-        last_row = Some((row, anchor_id));
-        ids.push(anchor_id);
+            let Some(anchor_id) = state.intern(row, scratch) else {
+                return ControlFlow::Break(());
+            };
+            last_row = Some((row, anchor_id));
+            ids.push(anchor_id);
+        }
+        ControlFlow::Continue(())
+    })
+    .is_break()
+    {
+        return None;
     }
-    let total_raw_usize = total_raw as usize;
-    if whole_dictionary_exceeds_raw(seen_valid, unique_rows.len(), unique_bytes, total_raw_usize)
-        || (unique_rows.len() * 2 > seen_valid && unique_bytes * 4 > total_raw_usize * 3)
+    let total_raw_usize = state.total_raw as usize;
+    let unique_bytes_usize = state.unique_bytes as usize;
+    let seen_valid_usize = state.seen_valid as usize;
+    if whole_dictionary_exceeds_raw(
+        seen_valid_usize,
+        state.unique_rows.len(),
+        unique_bytes_usize,
+        total_raw_usize,
+    ) || (state.unique_rows.len() * 2 > seen_valid_usize
+        && unique_bytes_usize * 4 > total_raw_usize * 3)
     {
         return None;
     }
     Some(WholeDictionaryDedup {
-        unique_rows,
-        unique_bytes: narrow(unique_bytes),
+        unique_rows: state.unique_rows,
+        unique_bytes: state.unique_bytes,
         ids,
-        total_raw,
+        total_raw: state.total_raw,
     })
 }
 
@@ -1882,9 +1996,9 @@ struct Delta16Anchors {
 /// Compute per-row `Delta16` shared prefix lengths (over post-`const_prefix` bodies), fused
 /// `row_out_offsets` (original full decoded lengths), total residual bytes, and `all_ascii` in a
 /// single pass over `rows`.
-fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(rows: &R, cp_len: usize) -> Delta16Anchors {
+#[inline(never)]
+fn encode_delta16_prefix_lens<'a>(rows: &dyn RowSource<'a>, cp_len: usize) -> Delta16Anchors {
     let row_count = rows.len();
-    let group_count = row_count.div_ceil(DELTA16_GROUP_SIZE);
     let mut prefix_lens = Vec::with_capacity(row_count);
     let mut row_out_offsets = Vec::with_capacity(row_count + 1);
     row_out_offsets.push(0u32);
@@ -1892,31 +2006,33 @@ fn encode_delta16_prefix_lens<'a, R: RowSource<'a>>(rows: &R, cp_len: usize) -> 
     let mut total_residual_bytes = 0usize;
     let mut all_ascii = true;
 
-    for group_index in 0..group_count {
-        let base_row = group_index * DELTA16_GROUP_SIZE;
-        let group_len = (row_count - base_row).min(DELTA16_GROUP_SIZE);
-        for_each_delta16_group_row_stripped(
-            group_len,
-            cp_len,
-            |i| rows.row_opt(base_row + i),
-            |_, row_opt, prefix_len| {
-                let Some(row) = row_opt else {
-                    prefix_lens.push(0u32);
+    // `ROW_BATCH_SIZE` (64) is an exact multiple of `DELTA16_GROUP_SIZE` (16), so each batch
+    // yields 1..=4 aligned 16-row Delta16 groups with one virtual `fill_batch` call per 64 rows.
+    for_each_row_batch(rows, |_, batch| {
+        for group in batch.chunks(DELTA16_GROUP_SIZE) {
+            for_each_delta16_group_row_stripped(
+                group.len(),
+                cp_len,
+                |i| group[i],
+                |_, row_opt, prefix_len| {
+                    let Some(row) = row_opt else {
+                        prefix_lens.push(0u32);
+                        row_out_offsets.push(running_offset);
+                        return;
+                    };
+                    running_offset += narrow::<u32, _>(row.len());
                     row_out_offsets.push(running_offset);
-                    return;
-                };
-                running_offset += narrow::<u32, _>(row.len());
-                row_out_offsets.push(running_offset);
-                if all_ascii && !row.is_ascii() {
-                    all_ascii = false;
-                }
-                prefix_lens.push(narrow(prefix_len));
-                if row.len() > cp_len {
-                    total_residual_bytes += row.len() - cp_len - prefix_len;
-                }
-            },
-        );
-    }
+                    if all_ascii && !row.is_ascii() {
+                        all_ascii = false;
+                    }
+                    prefix_lens.push(narrow(prefix_len));
+                    if row.len() > cp_len {
+                        total_residual_bytes += row.len() - cp_len - prefix_len;
+                    }
+                },
+            );
+        }
+    });
     assert_eq!(prefix_lens.len(), row_count, "one prefix length per row");
     Delta16Anchors {
         prefix_lens,

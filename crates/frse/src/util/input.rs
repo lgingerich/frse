@@ -2,10 +2,22 @@
 //! over `i32`, `u32`, `i64`, and 16-byte German-string views with optional LSB-first validity
 //! bitmaps).
 
+use std::ops::ControlFlow;
+
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
 use crate::errors::FrseError;
-use crate::util::bitmap::{is_valid_bit, normalize_validity_at};
+use crate::util::bitmap::{
+    BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, is_valid_bit, normalize_validity_at,
+    validity_word, word_tail_mask,
+};
+use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
+
+/// Number of rows populated per [`RowSource::fill_batch`] call (`64`), matching
+/// [`PACKED_GROUP_SIZE`] so grouped emitters (`Raw`, `Radix`, `Symbol`) pay one virtual call per
+/// 64-row group with zero heap allocation.
+pub(crate) const ROW_BATCH_SIZE: usize = PACKED_GROUP_SIZE;
+const _: () = assert!(ROW_BATCH_SIZE == BITMAP_WORD_BITS);
 
 mod private {
     /// Erased borrowed offset slice for [`EncodeInput`](crate::EncodeInput).
@@ -126,19 +138,100 @@ pub(crate) trait RowSource<'a> {
         true
     }
 
+    /// True iff [`Self::row_is_head`] returns `true` for every row (`0..self.len()`).
+    ///
+    /// Allows sequential scanners over `&dyn RowSource<'a>` to skip per-row virtual `row_is_head`
+    /// calls on all real columnar inputs.
+    #[inline(always)]
+    fn all_rows_are_heads(&self) -> bool {
+        true
+    }
+
+    /// Populate `out[..count]` with `self.row_opt(start..start + count)` in a single monomorphic
+    /// pass, returning `count = self.len().saturating_sub(start).min(out.len())`.
+    ///
+    /// Concrete sources override this so type-erased `&dyn RowSource<'a>` sequential loops pay one
+    /// virtual call per [`ROW_BATCH_SIZE`] rows while keeping offset decoding and validity checks
+    /// specialized per input representation.
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let count = self.len().saturating_sub(start).min(out.len());
+        for (i, slot) in out[..count].iter_mut().enumerate() {
+            *slot = self.row_opt(start + i);
+        }
+        count
+    }
+
     /// Materialize 0-based cumulative `u32` byte offsets (`len() + 1` entries) and total raw byte
     /// length across valid rows (`NULL` rows contribute length `0`).
     fn collect_row_offsets(&self) -> (Vec<u32>, usize) {
-        let mut row_out_offsets = Vec::with_capacity(self.len() + 1);
+        let row_count = self.len();
+        let mut row_out_offsets = Vec::with_capacity(row_count + 1);
         row_out_offsets.push(0u32);
         let mut running_offset = 0u32;
-        for row_index in 0..self.len() {
-            if let Some(row) = self.row_opt(row_index) {
-                running_offset += narrow::<u32, _>(row.len());
+        let mut batch = [None; ROW_BATCH_SIZE];
+        let mut start = 0usize;
+        while start < row_count {
+            let count = self.fill_batch(start, &mut batch);
+            for row_opt in &batch[..count] {
+                if let Some(row) = row_opt {
+                    running_offset += narrow::<u32, _>(row.len());
+                }
+                row_out_offsets.push(running_offset);
             }
-            row_out_offsets.push(running_offset);
+            start += count;
         }
         (row_out_offsets, running_offset as usize)
+    }
+}
+
+/// Visit all rows of `rows` in contiguous chunks of up to [`ROW_BATCH_SIZE`] (`64`) rows,
+/// passing `(start_row_index, batch)` to `visit`.
+#[inline(always)]
+pub(crate) fn for_each_row_batch<'a>(
+    rows: &dyn RowSource<'a>,
+    mut visit: impl FnMut(usize, &[Option<&'a [u8]>]),
+) {
+    let row_count = rows.len();
+    let mut batch = [None; ROW_BATCH_SIZE];
+    let mut start = 0usize;
+    while start < row_count {
+        let count = rows.fill_batch(start, &mut batch);
+        visit(start, &batch[..count]);
+        start += count;
+    }
+}
+
+/// Visit rows of `rows` in chunks of up to [`ROW_BATCH_SIZE`] (`64`) rows until `visit` returns
+/// `ControlFlow::Break(value)` or all rows are visited.
+#[inline(always)]
+pub(crate) fn try_for_each_row_batch<'a, B>(
+    rows: &dyn RowSource<'a>,
+    mut visit: impl FnMut(usize, &[Option<&'a [u8]>]) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let row_count = rows.len();
+    let mut batch = [None; ROW_BATCH_SIZE];
+    let mut start = 0usize;
+    while start < row_count {
+        let count = rows.fill_batch(start, &mut batch);
+        visit(start, &batch[..count])?;
+        start += count;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Load a single 64-bit validity word for `start..start + count` when `start` is 64-row aligned
+/// and `count <= 64`, returning `Some(word)` on the fast aligned path or `None` otherwise.
+#[inline(always)]
+fn aligned_batch_validity_word(
+    bm: &[u8],
+    start: usize,
+    count: usize,
+    row_count: usize,
+) -> Option<u64> {
+    if (start & BITMAP_WORD_MASK) == 0 && count <= BITMAP_WORD_BITS {
+        Some(validity_word(Some(bm), start >> BITMAP_WORD_SHIFT, row_count) & word_tail_mask(count))
+    } else {
+        None
     }
 }
 
@@ -166,6 +259,17 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         Some(self[index])
+    }
+
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let count = self.len().saturating_sub(start).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        for (dst, &row) in out[..count].iter_mut().zip(&self[start..start + count]) {
+            *dst = Some(row);
+        }
+        count
     }
 }
 
@@ -304,6 +408,43 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
     fn validity_bitmap(&self) -> Option<&[u8]> {
         self.validity.as_deref()
     }
+
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let row_count = self.rows.len();
+        let count = row_count.saturating_sub(start).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        let src = &self.rows[start..start + count];
+        let dst = &mut out[..count];
+        match self.validity.as_deref() {
+            None => {
+                for (d, &row) in dst.iter_mut().zip(src) {
+                    *d = Some(row);
+                }
+            }
+            Some(bm) => {
+                if let Some(word) = aligned_batch_validity_word(bm, start, count, row_count) {
+                    if word == 0 {
+                        dst.fill(None);
+                    } else if word == word_tail_mask(count) {
+                        for (d, &row) in dst.iter_mut().zip(src) {
+                            *d = Some(row);
+                        }
+                    } else {
+                        for (i, (d, &row)) in dst.iter_mut().zip(src).enumerate() {
+                            *d = (((word >> i) & 1) != 0).then_some(row);
+                        }
+                    }
+                } else {
+                    for (i, (d, &row)) in dst.iter_mut().zip(src).enumerate() {
+                        *d = is_valid_bit(Some(bm), start + i).then_some(row);
+                    }
+                }
+            }
+        }
+        count
+    }
 }
 
 /// Zero-copy flat-buffer + offset-array row source (`i32` / `u32` / `i64`) with optional
@@ -421,6 +562,64 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     #[inline(always)]
     fn validity_bitmap(&self) -> Option<&[u8]> {
         self.validity.as_deref()
+    }
+
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let row_count = self.row_count as usize;
+        let count = row_count.saturating_sub(start).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        let offsets = &self.byte_offsets[start..start + count + 1];
+        let dst = &mut out[..count];
+        let data = self.data;
+        match self.validity.as_deref() {
+            None => {
+                let mut prev = offsets[0].to_usize_validated();
+                for (d, &next_off) in dst.iter_mut().zip(&offsets[1..]) {
+                    let next = next_off.to_usize_validated();
+                    *d = Some(&data[prev..next]);
+                    prev = next;
+                }
+            }
+            Some(bm) => {
+                if let Some(word) = aligned_batch_validity_word(bm, start, count, row_count) {
+                    if word == 0 {
+                        dst.fill(None);
+                    } else if word == word_tail_mask(count) {
+                        let mut prev = offsets[0].to_usize_validated();
+                        for (d, &next_off) in dst.iter_mut().zip(&offsets[1..]) {
+                            let next = next_off.to_usize_validated();
+                            *d = Some(&data[prev..next]);
+                            prev = next;
+                        }
+                    } else {
+                        let mut prev = offsets[0].to_usize_validated();
+                        for (i, (d, &next_off)) in dst.iter_mut().zip(&offsets[1..]).enumerate() {
+                            let next = next_off.to_usize_validated();
+                            *d = if ((word >> i) & 1) != 0 {
+                                Some(&data[prev..next])
+                            } else {
+                                None
+                            };
+                            prev = next;
+                        }
+                    }
+                } else {
+                    let mut prev = offsets[0].to_usize_validated();
+                    for (i, (d, &next_off)) in dst.iter_mut().zip(&offsets[1..]).enumerate() {
+                        let next = next_off.to_usize_validated();
+                        *d = if is_valid_bit(Some(bm), start + i) {
+                            Some(&data[prev..next])
+                        } else {
+                            None
+                        };
+                        prev = next;
+                    }
+                }
+            }
+        }
+        count
     }
 
     fn collect_row_offsets(&self) -> (Vec<u32>, usize) {
@@ -660,6 +859,19 @@ impl<'a> ViewRows<'a> {
     }
 }
 
+/// Decode one already-validated 16-byte German-string view to its borrowed byte slice.
+#[inline(always)]
+fn decode_validated_view<'a>(view: &'a [u8; 16], buffers: &'a [&'a [u8]]) -> &'a [u8] {
+    let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
+    if len <= VIEW_INLINE_LEN_MAX {
+        &view[4..4 + len]
+    } else {
+        let buf_idx = u32::from_le_bytes([view[8], view[9], view[10], view[11]]) as usize;
+        let offset = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
+        &buffers[buf_idx][offset..offset + len]
+    }
+}
+
 impl<'a> RowSource<'a> for ViewRows<'a> {
     #[inline(always)]
     fn len(&self) -> usize {
@@ -690,15 +902,7 @@ impl<'a> RowSource<'a> for ViewRows<'a> {
         if !is_valid_bit(self.validity.as_deref(), index) {
             return None;
         }
-        let view = &self.views[index];
-        let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
-        if len <= VIEW_INLINE_LEN_MAX {
-            Some(&view[4..4 + len])
-        } else {
-            let buf_idx = u32::from_le_bytes([view[8], view[9], view[10], view[11]]) as usize;
-            let offset = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
-            Some(&self.buffers[buf_idx][offset..offset + len])
-        }
+        Some(decode_validated_view(&self.views[index], self.buffers))
     }
 
     #[inline(always)]
@@ -709,6 +913,52 @@ impl<'a> RowSource<'a> for ViewRows<'a> {
     #[inline(always)]
     fn validity_bitmap(&self) -> Option<&[u8]> {
         self.validity.as_deref()
+    }
+
+    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
+        let row_count = self.views.len();
+        let count = row_count.saturating_sub(start).min(out.len());
+        if count == 0 {
+            return 0;
+        }
+        let views = &self.views[start..start + count];
+        let dst = &mut out[..count];
+        let buffers = self.buffers;
+        match self.validity.as_deref() {
+            None => {
+                for (d, view) in dst.iter_mut().zip(views) {
+                    *d = Some(decode_validated_view(view, buffers));
+                }
+            }
+            Some(bm) => {
+                if let Some(word) = aligned_batch_validity_word(bm, start, count, row_count) {
+                    if word == 0 {
+                        dst.fill(None);
+                    } else if word == word_tail_mask(count) {
+                        for (d, view) in dst.iter_mut().zip(views) {
+                            *d = Some(decode_validated_view(view, buffers));
+                        }
+                    } else {
+                        for (i, (d, view)) in dst.iter_mut().zip(views).enumerate() {
+                            *d = if ((word >> i) & 1) != 0 {
+                                Some(decode_validated_view(view, buffers))
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                } else {
+                    for (i, (d, view)) in dst.iter_mut().zip(views).enumerate() {
+                        *d = if is_valid_bit(Some(bm), start + i) {
+                            Some(decode_validated_view(view, buffers))
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+        }
+        count
     }
 }
 
@@ -831,6 +1081,91 @@ mod tests {
                     detail: "offset exceeds data buffer length"
                 })
             ));
+        }
+    }
+
+    fn assert_fill_batch_matches(src: &dyn RowSource<'_>) {
+        let mut visited = 0usize;
+        for_each_row_batch(src, |start, batch| {
+            assert_eq!(start, visited);
+            for (i, &got) in batch.iter().enumerate() {
+                assert_eq!(got, src.row_opt(start + i), "row {}", start + i);
+            }
+            visited += batch.len();
+        });
+        assert_eq!(visited, src.len());
+
+        let mut small = [None; 17];
+        for start in [0usize, 1, 63, 64, 65, 127, 195, src.len(), src.len() + 5] {
+            let n = src.fill_batch(start, &mut small);
+            let expected_n = src.len().saturating_sub(start).min(small.len());
+            assert_eq!(n, expected_n);
+            for (i, &got) in small[..n].iter().enumerate() {
+                assert_eq!(got, src.row_opt(start + i));
+            }
+        }
+    }
+
+    #[test]
+    fn fill_batch_matches_row_opt_across_all_sources_and_null_patterns() {
+        let row_count = 205usize;
+        let owned: Vec<Vec<u8>> = (0..row_count)
+            .map(|i| match i % 5 {
+                0 => Vec::new(),
+                1 => format!("s{i}").into_bytes(),
+                2 => format!("inline_{i:04}").into_bytes(),
+                _ => format!("long_outline_string_payload_{i:05}").into_bytes(),
+            })
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let mut data = b"pad".to_vec();
+        let (mut i32_offs, mut u32_offs, mut i64_offs) = (vec![3i32], vec![3u32], vec![3i64]);
+        let mut views = Vec::with_capacity(row_count);
+        for &row in &refs {
+            let off = data.len();
+            data.extend_from_slice(row);
+            let end = data.len();
+            i32_offs.push(i32::try_from(end).expect("fits"));
+            u32_offs.push(u32::try_from(end).expect("fits"));
+            i64_offs.push(i64::try_from(end).expect("fits"));
+            let mut v = [0u8; 16];
+            v[0..4].copy_from_slice(&u32::try_from(row.len()).expect("fits").to_le_bytes());
+            if row.len() <= VIEW_INLINE_LEN_MAX {
+                v[4..4 + row.len()].copy_from_slice(row);
+            } else {
+                v[4..8].copy_from_slice(&row[..4]);
+                v[8..12].copy_from_slice(&0u32.to_le_bytes());
+                v[12..16].copy_from_slice(&u32::try_from(off).expect("fits").to_le_bytes());
+            }
+            views.push(v);
+        }
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        validity[..8].fill(0xFF);
+        validity[8..16].fill(0x00);
+        for r in 128..row_count {
+            if r % 3 != 0 {
+                validity[r >> 3] |= 1u8 << (r & 7);
+            }
+        }
+        let mut null_views = views.clone();
+        for (r, view) in null_views.iter_mut().enumerate() {
+            if !is_valid_bit(Some(&validity), r) {
+                *view = [0xFFu8; 16];
+            }
+        }
+        let buffers = [data.as_slice()];
+        let slice_plain = refs.as_slice();
+        assert_fill_batch_matches(&slice_plain);
+        for val in [None, Some(validity.as_slice())] {
+            let sr = SliceRows::new(&refs, val).expect("valid SliceRows");
+            let f32 = FlatRows::new(&data, &i32_offs, val).expect("valid FlatRows<i32>");
+            let fu32 = FlatRows::new(&data, &u32_offs, val).expect("valid FlatRows<u32>");
+            let f64 = FlatRows::new(&data, &i64_offs, val).expect("valid FlatRows<i64>");
+            let vr_views = if val.is_some() { &null_views } else { &views };
+            let vr = ViewRows::new_at(vr_views, &buffers, val, 0).expect("valid ViewRows");
+            for src in [&sr as &dyn RowSource<'_>, &f32, &fu32, &f64, &vr] {
+                assert_fill_batch_matches(src);
+            }
         }
     }
 }

@@ -37,7 +37,7 @@ use super::{
 };
 use crate::config::CodecConfig;
 use crate::util::bytes::PrefixHashMatcher;
-use crate::util::input::RowSource;
+use crate::util::input::{RowSource, for_each_row_batch};
 use crate::util::sample::golden_coprime_step;
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
@@ -209,8 +209,8 @@ impl SymbolTable {
     /// Set `mine_long_prefixes` to `true` on `Direct` blocks when prefix framing is enabled, and
     /// `false` on `Delta16` residuals or when prefix framing is disabled.
     #[must_use]
-    pub(crate) fn train<'a, 's, R: RowSource<'a>>(
-        rows: &R,
+    pub(crate) fn train<'a, 's>(
+        rows: &dyn RowSource<'a>,
         config: &CodecConfig,
         mine_long_prefixes: bool,
         scratch: &'s mut EncodeScratch,
@@ -228,8 +228,8 @@ impl SymbolTable {
     /// `target_raw_bytes`.
     #[cfg(test)]
     #[must_use]
-    fn train_scaled<'a, 's, R: RowSource<'a>>(
-        rows: &R,
+    fn train_scaled<'a, 's>(
+        rows: &dyn RowSource<'a>,
         target_raw_bytes: usize,
         config: &CodecConfig,
         mine_long_prefixes: bool,
@@ -251,8 +251,8 @@ impl SymbolTable {
     /// Returns `None` when the training input contains zero bytes (matching an empty
     /// [`SymbolTable`]).
     #[must_use]
-    pub(crate) fn probe_wire_sizes<'a, R: RowSource<'a>>(
-        rows: &R,
+    pub(crate) fn probe_wire_sizes<'a>(
+        rows: &dyn RowSource<'a>,
         config: &CodecConfig,
         opts: SymbolProbeOptions,
         scratch: &mut EncodeScratch,
@@ -278,8 +278,8 @@ impl SymbolTable {
         )
     }
 
-    fn train_impl<'a, 's, R: RowSource<'a>>(
-        rows: &R,
+    fn train_impl<'a, 's>(
+        rows: &dyn RowSource<'a>,
         options: TrainOptions<'_>,
         scratch: &'s mut EncodeScratch,
     ) -> (Arc<Self>, SymbolEncoder<'s>) {
@@ -397,8 +397,8 @@ fn build_schedule(scan: &ByteScan, options: &TrainOptions<'_>) -> StageSchedule 
 }
 
 /// Shared training pipeline for [`SymbolTable::probe_wire_sizes`] and [`SymbolTable::train_impl`].
-fn run_training_and_select<'a, R: RowSource<'a>, T>(
-    rows: &R,
+fn run_training_and_select<'a, T>(
+    rows: &dyn RowSource<'a>,
     options: TrainOptions<'_>,
     scratch: &mut EncodeScratch,
     finish: impl FnOnce(
@@ -492,10 +492,10 @@ fn is_incompressible_binary(samples: &[&[u8]]) -> bool {
     h0 > INCOMPRESSIBLE_H0_MIN
 }
 
-fn train_all_256_bytes<'a, R: RowSource<'a>>(
+fn train_all_256_bytes<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
-    rows: &R,
+    rows: &dyn RowSource<'a>,
     scan: &ByteScan,
     schedule: StageSchedule,
 ) -> (SelectedTable, Option<TrainingSplit<'a>>) {
@@ -522,10 +522,10 @@ fn train_all_256_bytes<'a, R: RowSource<'a>>(
     (run_u12_and_select(bpe, short2, &ctx, None), Some(split))
 }
 
-fn train_and_select_winner<'a, R: RowSource<'a>>(
+fn train_and_select_winner<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
-    rows: &R,
+    rows: &dyn RowSource<'a>,
     scan: &ByteScan,
     schedule: StageSchedule,
 ) -> (SelectedTable, Option<TrainingSplit<'a>>) {
@@ -999,21 +999,23 @@ fn evaluate_candidate(
 
 /// Exact wire-size probe for a single-byte-only `U8` table (1 token == 1 raw byte), avoiding
 /// `PhraseIndex` / `short2` setup entirely.
-fn measure_single_byte_probe_targets<'a, R: RowSource<'a>>(
+fn measure_single_byte_probe_targets<'a>(
     table_wire_len: usize,
-    rows: &R,
+    rows: &dyn RowSource<'a>,
 ) -> SymbolProbeResult {
     let (residual_token_offsets, residual_payload_bytes) = if rows.len() == 0 {
         (Vec::new(), 0u64)
     } else {
         let mut token_offsets = Vec::with_capacity(rows.len() + 1);
         let mut total_bytes = 0usize;
-        for idx in 0..rows.len() {
-            token_offsets.push(narrow(total_bytes));
-            if let Some(row) = rows.row_opt(idx) {
-                total_bytes += row.len();
+        for_each_row_batch(rows, |_, batch| {
+            for &row_opt in batch {
+                token_offsets.push(narrow(total_bytes));
+                if let Some(row) = row_opt {
+                    total_bytes += row.len();
+                }
             }
-        }
+        });
         token_offsets.push(narrow(total_bytes));
         (token_offsets, total_bytes as u64)
     };
@@ -1140,10 +1142,10 @@ fn collect_probe_token_offsets<'a>(
     }
 }
 
-fn measure_probe_residuals<'a, R: RowSource<'a>>(
+fn measure_probe_residuals<'a>(
     loaded: &LoadedCandidate<'_>,
     width: SymbolWidth,
-    rows: &R,
+    rows: &dyn RowSource<'a>,
     ctx: &ProbeContext<'_, '_>,
 ) -> (Vec<u32>, u64) {
     let row_count = rows.len();
@@ -1204,11 +1206,11 @@ fn measure_probe_residuals<'a, R: RowSource<'a>>(
 
 /// Measure wire sizes directly in `bpe` + `short2` over `rows`, skipping `PhraseIndex`
 /// rebuild when the winning candidate is already loaded or has only single-byte phrases.
-fn measure_probe_targets<'a, R: RowSource<'a>>(
+fn measure_probe_targets<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     winner: SelectedTable,
-    rows: &R,
+    rows: &dyn RowSource<'a>,
     ctx: &ProbeContext<'_, '_>,
 ) -> SymbolProbeResult {
     let candidate_table = bpe.candidate_table(winner.slot);

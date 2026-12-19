@@ -848,6 +848,9 @@ impl<'a> RowSource<'a> for TiledRowsWithHeads<'a> {
     fn row_is_head(&self, index: usize) -> bool {
         self.is_head[index]
     }
+    fn all_rows_are_heads(&self) -> bool {
+        false
+    }
 }
 
 fn make_tiled_long_row_probe_data(
@@ -1183,4 +1186,25 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
         train_scale,
     );
     assert!(u8_gate_est > stale_est);
+}
+
+#[test]
+fn scan_present_bytes_covers_all_lengths_and_byte_values() {
+    let owned: Vec<Vec<u8>> = (0u8..=17)
+        .map(|len| {
+            (0..len)
+                .map(|j| len.wrapping_mul(13).wrapping_add(j))
+                .collect()
+        })
+        .chain(std::iter::once((0u8..=255).collect::<Vec<u8>>()))
+        .collect();
+    let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+    let slice = refs.as_slice();
+    let scan = scan_present_bytes(&slice);
+    let expected_raw: usize = refs.iter().map(|r| r.len()).sum();
+    let expected_nonempty = refs.iter().filter(|r| !r.is_empty()).count();
+    assert_eq!(scan.scanned_raw(), expected_raw as u64);
+    assert_eq!(scan.valid_nonempty(), expected_nonempty as u64);
+    assert_eq!(scan.valid_nonempty_heads(), expected_nonempty as u64);
+    assert_eq!(scan.present, [u64::MAX; 4]);
 }

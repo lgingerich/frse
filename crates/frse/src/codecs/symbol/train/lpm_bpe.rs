@@ -321,20 +321,21 @@ fn for_each_short2_match(
     mut on_token: impl FnMut(u16),
 ) {
     let mut pos = 0usize;
-    while pos < row.len() {
-        let (tok, step) = if pos + 1 < row.len() {
-            let key = usize::from(row[pos]) | (usize::from(row[pos + 1]) << 8);
-            let pair_code = short2_lut[key];
-            if pair_code != u16::MAX {
-                (pair_code, 2usize)
-            } else {
-                (single[usize::from(row[pos])], 1usize)
-            }
+    let end = row.len();
+    while pos + 1 < end {
+        let b0 = usize::from(row[pos]);
+        let key = b0 | (usize::from(row[pos + 1]) << 8);
+        let pair_code = short2_lut[key];
+        if pair_code != u16::MAX {
+            on_token(pair_code);
+            pos += 2;
         } else {
-            (single[usize::from(row[pos])], 1usize)
-        };
-        on_token(tok);
-        pos += step;
+            on_token(single[b0]);
+            pos += 1;
+        }
+    }
+    if pos < end {
+        on_token(single[usize::from(row[pos])]);
     }
 }
 
@@ -358,18 +359,19 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
 
     match tier {
         LpmMatcherTier::Singles => {
-            let single = &bpe.loaded_single;
-            let counts = &mut bpe.symbol_counts;
-            let pairs = &mut bpe.pairs;
+            let (single, counts, pairs) =
+                (&bpe.loaded_single, &mut bpe.symbol_counts, &mut bpe.pairs);
             source.for_each_row(|row| {
-                let mut prev = TOKEN_SENTINEL;
-                for &byte in row {
+                let Some((&first, rest)) = row.split_first() else {
+                    return;
+                };
+                let mut prev = single[usize::from(first)];
+                counts[usize::from(prev)] += 1;
+                for &byte in rest {
                     let tok = single[usize::from(byte)];
                     counts[usize::from(tok)] += 1;
                     if COUNT_PAIRS {
-                        if prev != TOKEN_SENTINEL {
-                            pairs.inc(prev, tok);
-                        }
+                        pairs.inc(prev, tok);
                         prev = tok;
                     }
                 }
@@ -377,10 +379,8 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
         }
         LpmMatcherTier::UpToPairs => {
             bpe.load_live_short2(short2, live_ids);
-            let single = &bpe.loaded_single;
-            let short2_lut = short2.lut();
-            let counts = &mut bpe.symbol_counts;
-            let pairs = &mut bpe.pairs;
+            let (single, short2_lut) = (&bpe.loaded_single, short2.lut());
+            let (counts, pairs) = (&mut bpe.symbol_counts, &mut bpe.pairs);
             source.for_each_row(|row| {
                 let mut prev = TOKEN_SENTINEL;
                 for_each_short2_match(row, single, short2_lut, |tok| {
@@ -397,12 +397,9 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
         }
         LpmMatcherTier::FullIndex => {
             bpe.rebuild_live_index(short2, live_ids);
-            let index = &bpe.index;
-            let table_bytes = bpe.active.bytes.as_slice();
-            let single = &bpe.loaded_single;
-            let short2_lut = short2.lut();
-            let counts = &mut bpe.symbol_counts;
-            let pairs = &mut bpe.pairs;
+            let (index, table_bytes) = (&bpe.index, bpe.active.bytes.as_slice());
+            let (single, short2_lut) = (&bpe.loaded_single, short2.lut());
+            let (counts, pairs) = (&mut bpe.symbol_counts, &mut bpe.pairs);
             let phrase_len_max = usize::from(PHRASE_LEN_MAX);
             source.for_each_row(|row| {
                 let mut prev = TOKEN_SENTINEL;
