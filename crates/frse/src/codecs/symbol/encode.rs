@@ -514,12 +514,24 @@ impl EncodeView<'_> {
 
     #[inline(always)]
     fn encode_u8_with(&self, source: &[u8], short2: &[u16; 65_536], out: &mut Vec<u8>) {
+        let body_count = self.symbol_table.body_count();
+        assert!(
+            body_count <= 256,
+            "U8 symbol table has at most 256 body codes"
+        );
+        out.reserve(source.len());
         self.index.for_each_match(
             source,
             self.symbol_table.table16.as_slice(),
             self.single,
             short2,
-            |code| out.push(narrow(self.checked_code(code))),
+            |code| {
+                assert!(
+                    code < body_count,
+                    "body symbol encoder callers check covers_all_bytes before encoding"
+                );
+                out.push((code & 0xFF) as u8);
+            },
         );
     }
 
@@ -535,6 +547,10 @@ impl EncodeView<'_> {
         if source.is_empty() {
             return;
         }
+        // Each byte emits at most one 12-bit token; together with an optional pending token,
+        // `encode_u12_stream` emits at most `source.len().div_ceil(2) * 3` bytes as pairs.
+        out.reserve(source.len().div_ceil(2) * 3);
+        let body_count = self.symbol_table.body_count();
         let mut position = 0usize;
         let mut pending_code = *pending;
         let mut token_count = *total_tokens;
@@ -552,15 +568,18 @@ impl EncodeView<'_> {
 
         while position + 8 <= source.len() {
             let (len0, code0) = self.match_fast8(source, position, short2);
-            let code0 = self.checked_code(code0);
             position += len0;
             if position + 8 <= source.len() {
                 let (len1, code1) = self.match_fast8(source, position, short2);
                 position += len1;
-                push_u12_pair(code0, self.checked_code(code1), out);
+                assert!(
+                    code0.max(code1) < body_count,
+                    "body symbol encoder callers check covers_all_bytes before encoding"
+                );
+                push_u12_pair(code0, code1, out);
                 token_count += 2;
             } else {
-                pending_code = Some(code0);
+                pending_code = Some(self.checked_code(code0));
                 token_count += 1;
                 break;
             }
@@ -631,15 +650,15 @@ impl EncodeView<'_> {
 fn push_u12_pair(code0: u16, code1: u16, out: &mut Vec<u8>) {
     // Codes are 12 bits (`checked_code`), packed LSB-first: 8 + 4 bits of `code0`, then
     // 4 + 8 bits of `code1`.
-    out.push((code0 & 0xFF) as u8);
-    out.push(((code0 >> 8) as u8) | (((code1 & 0x0F) as u8) << 4));
-    out.push(((code1 >> 4) & 0xFF) as u8);
+    let b0 = (code0 & 0xFF) as u8;
+    let b1 = ((code0 >> 8) as u8) | (((code1 & 0x0F) as u8) << 4);
+    let b2 = ((code1 >> 4) & 0xFF) as u8;
+    out.extend_from_slice(&[b0, b1, b2]);
 }
 
 #[inline(always)]
 fn push_u12_single(code: u16, out: &mut Vec<u8>) {
-    out.push((code & 0xFF) as u8);
-    out.push((code >> 8) as u8);
+    out.extend_from_slice(&[(code & 0xFF) as u8, (code >> 8) as u8]);
 }
 
 #[cfg(test)]

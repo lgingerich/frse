@@ -786,7 +786,8 @@ fn whole_dictionary_dedup_roundtrip_and_anchor_cap_abort() {
         offsets.push(narrow(data.len()));
     }
     let src = FlatRows::new(&data, &offsets, Some(&val)).expect("valid");
-    let sorted = deduplicate_whole_dictionary_rows(&src)
+    let mut dedup_scratch = WholeDictScratch::default();
+    let sorted = deduplicate_whole_dictionary_rows(&src, &mut dedup_scratch)
         .expect("fits")
         .sort_and_materialize();
     let slices: Vec<&[u8]> = sorted
@@ -808,7 +809,38 @@ fn whole_dictionary_dedup_roundtrip_and_anchor_cap_abort() {
         row_len,
         row_count: distinct * 2,
     };
-    assert!(deduplicate_whole_dictionary_rows(&big).is_none());
+    assert!(deduplicate_whole_dictionary_rows(&big, &mut dedup_scratch).is_none());
+
+    // Reuse the same WholeDictScratch across a >1024-distinct growth page (exercising rehash +
+    // consecutive duplicates + NULL/empty ordering) followed by a small page.
+    let mut grown_storage: Vec<Vec<u8>> = (0..1_200usize)
+        .map(|i| format!("dict_value_{i:04}_payload").into_bytes())
+        .collect();
+    grown_storage.push(Vec::new());
+    let mut grown_refs: Vec<&[u8]> = Vec::with_capacity(4_804);
+    for (idx, item) in grown_storage.iter().enumerate() {
+        for _ in 0..4 {
+            grown_refs.push(item.as_slice());
+        }
+        if idx == 0 {
+            grown_refs.push(b"");
+        }
+    }
+    let mut grown_val = vec![0xFFu8; grown_refs.len().div_ceil(8)];
+    grown_val[0] &= !1u8; // row 0 is NULL before any valid empty string
+    let grown_src = SliceRows::new(&grown_refs, Some(&grown_val)).expect("grown rows");
+    let grown_sorted = deduplicate_whole_dictionary_rows(&grown_src, &mut dedup_scratch)
+        .expect("grown page fits")
+        .sort_and_materialize();
+    assert_eq!(grown_sorted.anchor_offsets.len() - 1, grown_storage.len());
+
+    let small_refs = [b"zeta".as_slice(), b"alpha", b"alpha", b"zeta"];
+    let small_src = SliceRows::new(&small_refs, None).expect("small rows");
+    let small_sorted = deduplicate_whole_dictionary_rows(&small_src, &mut dedup_scratch)
+        .expect("reused scratch small page fits")
+        .sort_and_materialize();
+    assert_eq!(small_sorted.anchor_offsets.len() - 1, 2);
+    assert_eq!(small_sorted.ids, vec![1, 0, 0, 1]);
 }
 
 #[test]

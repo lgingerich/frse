@@ -9,6 +9,7 @@
 //!   (`visit_strided_rows` + `LongRowTiler`) and runs at most one out-of-sample `Symbol` probe
 //!   against `DeferredRadix` and `Raw`.
 
+use super::PageEncodeScratch;
 use super::inspect::AnchorSample;
 use super::plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block, plan_block_scaled};
 use super::residual::{
@@ -21,8 +22,8 @@ use super::wire_cost::{
     scale_bytes,
 };
 use crate::codecs::radix::RadixSample;
-use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
-use crate::codecs::symbol::{EncodeScratch, SymbolProbeOptions, SymbolProbeResult, SymbolTable};
+use crate::codecs::row_lz::RowLzScratch;
+use crate::codecs::symbol::{SymbolProbeOptions, SymbolProbeResult, SymbolTable};
 use crate::config::{CodecConfig, TRAINING_SAMPLE_CHUNK_BYTES_MAX};
 use crate::page::layout::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
 use crate::util::bytes::lcp_len;
@@ -72,7 +73,7 @@ impl SizeEstimate {
 pub(super) fn estimate_source<'a, R: RowSource<'a>>(
     rows: &R,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
 ) -> SizeEstimate {
     let row_count = rows.len();
     let null_count = rows.null_count();
@@ -224,7 +225,7 @@ fn estimate_block_mode<'a, R: RowSource<'a>>(
     rows: &R,
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
 ) -> ModeEstimate {
     let row_count = sample.row_count();
     let exact_total_raw = sample.estimated_total_raw_bytes();
@@ -264,7 +265,7 @@ fn estimate_compact_dict_page_wire(
     sample: &AnchorSample<'_>,
     target: EstimateTarget,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
 ) -> usize {
     let mut sorted_unique = sample.unique_rows.clone();
     sorted_unique.sort_unstable();
@@ -306,7 +307,7 @@ fn estimate_compact_dict_page_wire(
 fn estimate_whole_dictionary(
     sample: &AnchorSample<'_>,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
 ) -> ModeEstimate {
     let (est_distinct_valid, est_unique_bytes) = sample.extrapolate_whole_dictionary_cardinality();
     let est_distinct = est_distinct_valid + usize::from(sample.has_nulls());
@@ -353,7 +354,7 @@ fn estimate_framed_from_plan<'a, R: RowSource<'a>>(
     plan: FramedPlan,
     target: EstimateTarget,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
 ) -> ModeEstimate {
     let row_lens_wire = if target.rows() == sample.row_count() {
         sample.estimated_row_lens_wire() as u64
@@ -418,6 +419,7 @@ fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
     cp_len: usize,
     target_bytes: usize,
     dict_budget: usize,
+    row_lz: &mut RowLzScratch,
 ) -> Option<(usize, usize, Vec<u32>)> {
     let mut slices: Vec<&[u8]> = Vec::with_capacity(256);
     let mut full_lens: Vec<usize> = Vec::with_capacity(256);
@@ -450,8 +452,8 @@ fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
         return None;
     }
     let src = SliceRows::new_at(&slices, None, 0).expect("sampled RowLz slices valid");
-    let dict = build_preset_dict(&src, dict_budget);
-    let mut enc = RowLzEncoder::new(&dict);
+    let dict_len = row_lz.build_preset_dict(&src, dict_budget).len();
+    let mut enc = row_lz.encoder();
     let mut comp_buf = Vec::new();
     let mut comp_offsets = Vec::with_capacity(slices.len() + 1);
     let mut est_comp_sum = 0.0f64;
@@ -479,7 +481,7 @@ fn probe_row_lz_direct_strided<'a, O: RowSource<'a>>(
     comp_offsets.push(narrow::<u32, _>(raw_comp_off));
     let scale = (target_bytes as f64) / (visited_raw as f64);
     Some((
-        dict.len(),
+        dict_len,
         f64_to_usize((est_comp_sum * scale).round()),
         comp_offsets,
     ))
@@ -507,7 +509,7 @@ impl FramedEvalCtx<'_, '_> {
         &self,
         residual_rows: &R,
         config: &CodecConfig,
-        scratch: &mut EncodeScratch,
+        scratch: &mut PageEncodeScratch,
     ) -> Option<u64> {
         let SymbolProbeResult {
             table_wire_len,
@@ -524,7 +526,7 @@ impl FramedEvalCtx<'_, '_> {
                 out_of_sample: !self.is_exact_full && self.target_res_bytes > self.sample_res_bytes,
                 active_slot_counts: self.represented_slot_counts(),
             },
-            scratch,
+            &mut scratch.symbol,
         )?;
         if !has_multi_byte_phrases {
             return None;
@@ -548,6 +550,7 @@ impl FramedEvalCtx<'_, '_> {
         &self,
         residual_rows: &R,
         orig_direct: Option<(&O, usize)>,
+        row_lz: &mut RowLzScratch,
     ) -> Option<u64> {
         let target_bytes = u64_to_usize(self.target_res_bytes);
         let valid_rows = if self.target.rows() == self.sample.row_count() {
@@ -564,10 +567,10 @@ impl FramedEvalCtx<'_, '_> {
         }
         let dict_budget = (target_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
         let (dict_len, scaled_stream, comp_offsets) = if let Some((orig, cp_len)) = orig_direct {
-            probe_row_lz_direct_strided(orig, cp_len, target_bytes, dict_budget)?
+            probe_row_lz_direct_strided(orig, cp_len, target_bytes, dict_budget, row_lz)?
         } else {
-            let dict = build_preset_dict(residual_rows, dict_budget);
-            let mut enc = RowLzEncoder::new(&dict);
+            let dict_len = row_lz.build_preset_dict(residual_rows, dict_budget).len();
+            let mut enc = row_lz.encoder();
             let mut comp_buf = Vec::new();
             let mut comp_offsets = Vec::with_capacity(residual_rows.len() + 1);
             let mut stream_len = 0usize;
@@ -587,7 +590,7 @@ impl FramedEvalCtx<'_, '_> {
             }
             comp_offsets.push(narrow::<u32, _>(stream_len));
             (
-                dict.len(),
+                dict_len,
                 scale_bytes(stream_len, self.eval_scale),
                 comp_offsets,
             )
@@ -648,7 +651,7 @@ impl FramedEvalCtx<'_, '_> {
         orig_direct: Option<(&O, usize)>,
         radix_sample: Option<&RadixSample<'_>>,
         config: &CodecConfig,
-        scratch: &mut EncodeScratch,
+        scratch: &mut PageEncodeScratch,
     ) -> ModeEstimate {
         let has_const_prefix = matches!(self.prefix, FramedPrefixSpec::ConstPrefix);
         let raw_wire = wire_cost::raw_residual_wire_len(
@@ -686,7 +689,8 @@ impl FramedEvalCtx<'_, '_> {
             ));
         }
         if config.allow_row_lz()
-            && let Some(lz_wire) = self.probe_row_lz_wire(residual_rows, orig_direct)
+            && let Some(lz_wire) =
+                self.probe_row_lz_wire(residual_rows, orig_direct, scratch.row_lz_mut())
         {
             let cand = ModeEstimate::new(
                 self.base_wire + lz_wire,
@@ -806,7 +810,7 @@ fn estimate_direct_strided<'a, R: RowSource<'a>>(
     target: EstimateTarget,
     (row_lens_wire, skip_symbol): (u64, bool),
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
 ) -> ModeEstimate {
     let sampled = collect_strided_estimate_rows(
         rows,
@@ -918,7 +922,7 @@ fn estimate_delta16_strided<'a, R: RowSource<'a>>(
     target: EstimateTarget,
     (row_lens_wire, skip_symbol): (u64, bool),
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
 ) -> ModeEstimate {
     let cp_len = resolve_delta16_estimate_cp_len(rows, sample, config);
     let has_const_prefix = cp_len > 0;
@@ -1621,7 +1625,7 @@ mod tests {
         let refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
         let src = SliceRows::new(&refs, None).expect("rows");
         let sample = AnchorSample::collect(&src);
-        let mut scratch = EncodeScratch::default();
+        let mut scratch = PageEncodeScratch::default();
         let row_lens_wire =
             wire_cost::estimate_indexed_packed_u32_slice_scaled(&sample.slot_lens, refs.len())
                 as u64;

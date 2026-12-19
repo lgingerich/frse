@@ -3,6 +3,7 @@
 //! prefix upper-bound helpers).
 
 use std::cmp::Reverse;
+use std::hash::{BuildHasher, Hasher};
 
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
@@ -104,6 +105,131 @@ pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
         }
     }
     hash | 1
+}
+
+/// Odd 64-bit mixing constants (golden ratio + WyHash/SplitMix primes) for [`fast_hash_bytes`].
+const FAST_HASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+const FAST_HASH_K1: u64 = 0xA076_1D64_78BD_642F;
+const FAST_HASH_K2: u64 = 0xE703_7ED1_A0B4_28DB;
+const FAST_HASH_K3: u64 = 0x8EBC_6AF0_9C88_C6E3;
+
+/// 64x64 -> 128-bit folded multiply (`lo ^ hi`), giving full 64-bit avalanche (including the
+/// top 7 bits `hashbrown` uses as its H2 SIMD tag) in two instructions (`mul` + `umulh`).
+#[inline(always)]
+const fn folded_mul(a: u64, b: u64) -> u64 {
+    let full = (a as u128).wrapping_mul(b as u128);
+    let lo = (full & 0xFFFF_FFFF_FFFF_FFFF) as u64;
+    let hi = (full >> 64) as u64;
+    lo ^ hi
+}
+
+#[inline(always)]
+fn read_u64_le(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+#[inline(always)]
+fn read_u32_le(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Fast, deterministic, non-cryptographic 64-bit byte-slice hash with full 64-bit avalanche.
+#[inline]
+#[must_use]
+pub(crate) fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    fast_hash_bytes_with_seed(FAST_HASH_SEED, bytes)
+}
+
+#[inline]
+fn fast_hash_bytes_with_seed(seed: u64, bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let len_u64: u64 = narrow(len);
+    let mut state = seed ^ len_u64;
+    let (lo, hi) = if len <= 16 {
+        if len >= 8 {
+            (read_u64_le(&bytes[..8]), read_u64_le(&bytes[len - 8..]))
+        } else if len >= 4 {
+            (
+                u64::from(read_u32_le(&bytes[..4])),
+                u64::from(read_u32_le(&bytes[len - 4..])),
+            )
+        } else if len > 0 {
+            let packed = (u64::from(bytes[0]) << 16)
+                | (u64::from(bytes[len >> 1]) << 8)
+                | u64::from(bytes[len - 1]);
+            (packed, 0)
+        } else {
+            (0, 0)
+        }
+    } else {
+        let (chunks, rem) = bytes.as_chunks::<16>();
+        for chunk in chunks {
+            let a = read_u64_le(&chunk[..8]);
+            let b = read_u64_le(&chunk[8..]);
+            state = folded_mul(a ^ state, b ^ FAST_HASH_K1);
+        }
+        if rem.is_empty() {
+            return folded_mul(state ^ FAST_HASH_K2, len_u64 ^ FAST_HASH_K3);
+        }
+        (
+            read_u64_le(&bytes[len - 16..len - 8]),
+            read_u64_le(&bytes[len - 8..]),
+        )
+    };
+    folded_mul(lo ^ state ^ FAST_HASH_K1, hi ^ FAST_HASH_K2)
+}
+
+/// Fast, deterministic, non-cryptographic 64-bit [`Hasher`] for internal deduplication and
+/// sample-tallying hash maps.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FastBytesHasher {
+    state: u64,
+}
+
+impl Default for FastBytesHasher {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            state: FAST_HASH_SEED,
+        }
+    }
+}
+
+impl Hasher for FastBytesHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        self.state = fast_hash_bytes_with_seed(self.state, bytes);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.state = folded_mul(self.state ^ narrow::<u64, _>(i), FAST_HASH_K1);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.state = folded_mul(self.state ^ i, FAST_HASH_K1);
+    }
+}
+
+/// Deterministic [`BuildHasher`] producing [`FastBytesHasher`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FastBytesBuildHasher;
+
+impl BuildHasher for FastBytesBuildHasher {
+    type Hasher = FastBytesHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastBytesHasher::default()
+    }
 }
 
 /// Population count of a 256-bit byte-presence bitmask.
@@ -1851,5 +1977,33 @@ mod tests {
         assert!(!mask.covers(b"{", true));
         assert!(mask.covers(&[0xC1], true));
         assert!(!mask.covers(&[0xE1], true));
+    }
+
+    #[test]
+    fn fast_hash_bytes_distinguishes_lengths_and_spreads_high_bits() {
+        assert_ne!(fast_hash_bytes(b""), fast_hash_bytes(&[0]));
+        assert_ne!(fast_hash_bytes(&[0]), fast_hash_bytes(&[0, 0]));
+        assert_ne!(fast_hash_bytes(&[0; 16]), fast_hash_bytes(&[0; 32]));
+        // Single-bit flips across all length regimes (1..=64) must change the hash.
+        for len in 1..=64 {
+            let base = vec![0x5Au8; len];
+            let h_base = fast_hash_bytes(&base);
+            for pos in [0, len / 2, len - 1] {
+                let mut flipped = base.clone();
+                flipped[pos] ^= 0x01;
+                assert_ne!(fast_hash_bytes(&flipped), h_base, "len={len}, pos={pos}");
+            }
+        }
+        // Top 7 bits (used as hashbrown H2 control tags) must span many distinct values.
+        let mut h2_seen = [false; 128];
+        for i in 0..512u32 {
+            let h = fast_hash_bytes(&i.to_le_bytes());
+            h2_seen[(h >> 57) as usize] = true;
+        }
+        let distinct_h2 = h2_seen.iter().filter(|&&b| b).count();
+        assert!(
+            distinct_h2 >= 100,
+            "expected well-spread top-7-bit tags, got {distinct_h2}/128"
+        );
     }
 }

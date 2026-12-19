@@ -25,9 +25,6 @@ mod wire_cost;
 
 pub use estimate::SizeEstimate;
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-
 use estimate::estimate_source;
 use inspect::AnchorSample;
 use plan::{
@@ -53,13 +50,14 @@ use super::layout::{
 use super::repr::{FrseBuf, FrsePage};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
+use crate::codecs::row_lz::RowLzScratch;
 use crate::codecs::symbol::EncodeScratch;
 use crate::config::{
     CodecConfig, DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
     WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
 };
 use crate::errors::FrseError;
-use crate::util::bytes::lcp_len;
+use crate::util::bytes::{fast_hash_bytes, lcp_len};
 use crate::util::indexed_packed::{
     write_indexed_packed, write_indexed_packed_u32_constant, write_indexed_packed_u32_lens,
 };
@@ -195,6 +193,32 @@ impl<'a> EncodeInput<'a> {
     }
 }
 
+/// Reusable per-encoder heap workspaces across Stage 1 (`WholeDictionary` deduplication) and
+/// Stage 2 (`Symbol` training/encoding and `RowLz` preset-dictionary/hash tables).
+///
+/// Sub-workspaces allocate lazily on first use so stateless `FrseCodec::encode` calls on `Radix` /
+/// `Empty` / `Raw` blocks pay zero scratch allocation.
+#[derive(Debug, Default)]
+pub(super) struct PageEncodeScratch {
+    pub(super) symbol: EncodeScratch,
+    row_lz: Option<Box<RowLzScratch>>,
+    whole_dict: Option<Box<WholeDictScratch>>,
+}
+
+impl PageEncodeScratch {
+    #[inline]
+    pub(super) fn row_lz_mut(&mut self) -> &mut RowLzScratch {
+        self.row_lz
+            .get_or_insert_with(|| Box::new(RowLzScratch::new()))
+    }
+
+    #[inline]
+    pub(super) fn whole_dict_mut(&mut self) -> &mut WholeDictScratch {
+        self.whole_dict
+            .get_or_insert_with(|| Box::new(WholeDictScratch::default()))
+    }
+}
+
 /// Reusable stateful FRSE page encoder owning [`CodecConfig`], internal training/encoding scratch
 /// buffers, and an optional in-memory `SymbolTable` cache with zero hidden thread-local storage.
 ///
@@ -223,7 +247,7 @@ impl<'a> EncodeInput<'a> {
 #[derive(Debug)]
 pub struct FrseEncoder {
     config: CodecConfig,
-    scratch: EncodeScratch,
+    scratch: PageEncodeScratch,
     symbol_cache: Option<CachedSymbolTable>,
     symbol_cache_enabled: bool,
 }
@@ -284,7 +308,7 @@ impl FrseEncoder {
     pub fn with_config(config: CodecConfig) -> Self {
         Self {
             config,
-            scratch: EncodeScratch::default(),
+            scratch: PageEncodeScratch::default(),
             symbol_cache: None,
             symbol_cache_enabled: true,
         }
@@ -452,7 +476,7 @@ struct EmittedFramed {
 fn encode_source_into<'a, R: RowSource<'a>>(
     rows: R,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
     symbol_cache: Option<&mut Option<CachedSymbolTable>>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
@@ -511,7 +535,7 @@ fn encode_framed_appending<'a, R: RowSource<'a>>(
     rows: R,
     config: &CodecConfig,
     extra_flags: u16,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
     out: &mut Vec<u8>,
 ) -> Result<EmittedFramed, FrseError> {
     let sample = AnchorSample::collect(&rows);
@@ -545,7 +569,7 @@ struct FramedEmitCtx<'a, 'b> {
     symbol_cache: Option<&'b mut Option<CachedSymbolTable>>,
     extra_flags: u16,
     skip_symbol: bool,
-    scratch: &'b mut EncodeScratch,
+    scratch: &'b mut PageEncodeScratch,
 }
 
 impl FramedEmitCtx<'_, '_> {
@@ -938,11 +962,11 @@ fn finish_zero_payload_appending<'a, R: RowSource<'a>>(
 fn encode_whole_dictionary_into<'a, R: RowSource<'a>>(
     rows: R,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
     out: &mut Vec<u8>,
 ) -> Result<WholeDictOutcome<R>, FrseError> {
     let row_count = rows.len();
-    let Some(dedup) = deduplicate_whole_dictionary_rows(&rows) else {
+    let Some(dedup) = deduplicate_whole_dictionary_rows(&rows, scratch.whole_dict_mut()) else {
         return Ok(WholeDictOutcome::Fallback(rows));
     };
     if dedup.total_raw == 0 {
@@ -1017,7 +1041,7 @@ struct DictPageInput<'a> {
 fn emit_whole_dict_page_appending(
     input: DictPageInput<'_>,
     config: &CodecConfig,
-    scratch: &mut EncodeScratch,
+    scratch: &mut PageEncodeScratch,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let distinct = input.offsets.len() - 1;
@@ -1622,65 +1646,213 @@ fn whole_dictionary_exceeds_raw(
     unique_bytes + mini_ids_floor >= seen_raw_bytes
 }
 
+/// Empty-slot sentinel for [`WholeDictDedupSlot::id_plus_one`].
+const DEDUP_SLOT_EMPTY: u32 = 0;
+
+/// Maximum retained open-addressing slots in [`WholeDictScratch`] between pages (`64K * 8 B =
+/// 512 KiB`) so one high-cardinality page does not permanently pin multi-MiB scratch memory.
+const WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WholeDictDedupSlot {
+    /// Upper 32 bits of the 64-bit row hash; filters bucket collisions without touching row data.
+    fp: u32,
+    /// `0` when empty; otherwise `unique_id + 1`.
+    id_plus_one: u32,
+}
+
+/// Reusable flat open-addressing hash table for `WholeDictionary` deduplication (8 B per slot,
+/// zero per-page table allocation in steady state, L1d-resident for `<= 512` distinct rows).
+#[derive(Debug, Default)]
+pub(super) struct WholeDictScratch {
+    slots: Vec<WholeDictDedupSlot>,
+    hashes: Vec<u64>,
+}
+
+impl WholeDictScratch {
+    fn reset(&mut self, row_count: usize) {
+        let initial = row_count.next_power_of_two().clamp(64, 1024);
+        self.slots.clear();
+        self.slots.resize(initial, WholeDictDedupSlot::default());
+        self.hashes.clear();
+    }
+
+    #[inline(always)]
+    fn find(&self, row: &[u8], hash: u64, unique_rows: &[&[u8]]) -> Result<u32, usize> {
+        let fp = (hash >> 32) as u32;
+        let mask = self.slots.len() - 1;
+        let mut idx = u64_to_usize(hash) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.id_plus_one == DEDUP_SLOT_EMPTY {
+                return Err(idx);
+            }
+            let id = slot.id_plus_one - 1;
+            if slot.fp == fp && unique_rows[id as usize] == row {
+                return Ok(id);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn insert_at(&mut self, slot_idx: usize, hash: u64, new_id: u32) {
+        self.slots[slot_idx] = WholeDictDedupSlot {
+            fp: (hash >> 32) as u32,
+            id_plus_one: new_id + 1,
+        };
+        self.hashes.push(hash);
+        if self.hashes.len() * 2 >= self.slots.len() {
+            self.grow();
+        }
+    }
+
+    fn insert_absent(&mut self, hash: u64, new_id: u32) {
+        let mask = self.slots.len() - 1;
+        let mut idx = u64_to_usize(hash) & mask;
+        while self.slots[idx].id_plus_one != DEDUP_SLOT_EMPTY {
+            idx = (idx + 1) & mask;
+        }
+        self.insert_at(idx, hash, new_id);
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_len = self.slots.len() * 2;
+        self.slots.clear();
+        self.slots.resize(new_len, WholeDictDedupSlot::default());
+        let mask = new_len - 1;
+        for (id, &hash) in self.hashes.iter().enumerate() {
+            let mut idx = u64_to_usize(hash) & mask;
+            while self.slots[idx].id_plus_one != DEDUP_SLOT_EMPTY {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = WholeDictDedupSlot {
+                fp: (hash >> 32) as u32,
+                id_plus_one: narrow::<u32, _>(id + 1),
+            };
+        }
+    }
+
+    fn trim_excess(&mut self) {
+        if self.slots.capacity() > WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX {
+            self.slots.clear();
+            self.slots.shrink_to(WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX);
+        }
+        if self.hashes.capacity() > WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX / 2 {
+            self.hashes.clear();
+            self.hashes
+                .shrink_to(WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX / 2);
+        }
+    }
+}
+
 fn deduplicate_whole_dictionary_rows<'a, R: RowSource<'a>>(
     rows: &R,
+    scratch: &mut WholeDictScratch,
+) -> Option<WholeDictionaryDedup<'a>> {
+    let result = deduplicate_whole_dictionary_rows_inner(rows, scratch);
+    scratch.trim_excess();
+    result
+}
+
+#[inline]
+fn whole_dictionary_mid_dedup_aborts(
+    seen_valid: usize,
+    next_distinct: usize,
+    next_unique_bytes: usize,
+    total_raw: u32,
+) -> bool {
+    next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
+        || (seen_valid >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
+            && whole_dictionary_exceeds_raw(
+                seen_valid,
+                next_distinct,
+                next_unique_bytes,
+                total_raw as usize,
+            ))
+}
+
+#[inline]
+fn ensure_empty_anchor(
+    empty_anchor_id: &mut Option<u32>,
+    unique_rows: &mut Vec<&[u8]>,
+    scratch: &mut WholeDictScratch,
+) -> u32 {
+    *empty_anchor_id.get_or_insert_with(|| {
+        let new_id: u32 = narrow(unique_rows.len());
+        scratch.insert_absent(fast_hash_bytes(&[]), new_id);
+        unique_rows.push(&b""[..]);
+        new_id
+    })
+}
+
+fn deduplicate_whole_dictionary_rows_inner<'a, R: RowSource<'a>>(
+    rows: &R,
+    scratch: &mut WholeDictScratch,
 ) -> Option<WholeDictionaryDedup<'a>> {
     let row_count = rows.len();
+    scratch.reset(row_count);
     let mut unique_rows: Vec<&'a [u8]> = Vec::with_capacity(512);
     let mut unique_bytes = 0usize;
-    let mut seen_values: HashMap<&'a [u8], u32> = HashMap::with_capacity(512);
     let mut ids = Vec::with_capacity(row_count);
     let mut total_raw = 0u32;
     let mut seen_valid = 0usize;
     let mut empty_anchor_id: Option<u32> = None;
+    let mut last_row: Option<(&'a [u8], u32)> = None;
 
     for row_index in 0..row_count {
         let Some(row) = rows.row_opt(row_index) else {
-            let anchor_id = *empty_anchor_id.get_or_insert_with(|| {
-                *seen_values.entry(&b""[..]).or_insert_with(|| {
-                    let new_id: u32 = narrow(unique_rows.len());
-                    unique_rows.push(&b""[..]);
-                    new_id
-                })
-            });
-            ids.push(anchor_id);
+            ids.push(ensure_empty_anchor(
+                &mut empty_anchor_id,
+                &mut unique_rows,
+                scratch,
+            ));
             continue;
         };
-        let row_len: u32 = narrow(row.len());
-        total_raw += row_len;
+        total_raw += narrow::<u32, _>(row.len());
         seen_valid += 1;
-        let anchor_id = match seen_values.entry(row) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let next_unique_bytes = unique_bytes + row.len();
-                let next_distinct = unique_rows.len() + 1;
-                if next_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
-                    || (seen_valid >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
-                        && whole_dictionary_exceeds_raw(
-                            seen_valid,
-                            next_distinct,
-                            next_unique_bytes,
-                            total_raw as usize,
-                        ))
-                {
-                    return None;
+        if let Some((prev_row, prev_id)) = last_row
+            && row == prev_row
+        {
+            ids.push(prev_id);
+            continue;
+        }
+        let anchor_id = if row.is_empty()
+            && let Some(id) = empty_anchor_id
+        {
+            id
+        } else {
+            let hash = fast_hash_bytes(row);
+            match scratch.find(row, hash, &unique_rows) {
+                Ok(id) => id,
+                Err(slot_idx) => {
+                    let next_unique_bytes = unique_bytes + row.len();
+                    if whole_dictionary_mid_dedup_aborts(
+                        seen_valid,
+                        unique_rows.len() + 1,
+                        next_unique_bytes,
+                        total_raw,
+                    ) {
+                        return None;
+                    }
+                    let new_id: u32 = narrow(unique_rows.len());
+                    unique_rows.push(row);
+                    unique_bytes = next_unique_bytes;
+                    scratch.insert_at(slot_idx, hash, new_id);
+                    if row.is_empty() {
+                        empty_anchor_id = Some(new_id);
+                    }
+                    new_id
                 }
-                let new_id: u32 = narrow(unique_rows.len());
-                unique_rows.push(row);
-                unique_bytes = next_unique_bytes;
-                entry.insert(new_id);
-                if row.is_empty() {
-                    empty_anchor_id = Some(new_id);
-                }
-                new_id
             }
         };
+        last_row = Some((row, anchor_id));
         ids.push(anchor_id);
     }
-    let distinct = unique_rows.len();
     let total_raw_usize = total_raw as usize;
-    if whole_dictionary_exceeds_raw(seen_valid, distinct, unique_bytes, total_raw_usize)
-        || (distinct * 2 > seen_valid && unique_bytes * 4 > total_raw_usize * 3)
+    if whole_dictionary_exceeds_raw(seen_valid, unique_rows.len(), unique_bytes, total_raw_usize)
+        || (unique_rows.len() * 2 > seen_valid && unique_bytes * 4 > total_raw_usize * 3)
     {
         return None;
     }

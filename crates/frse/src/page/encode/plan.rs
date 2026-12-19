@@ -1509,7 +1509,7 @@ mod tests {
 
     #[test]
     fn tier0_and_post_dedup_reject_high_distinct_bimodal_with_giant_outlier() {
-        use super::super::deduplicate_whole_dictionary_rows;
+        use super::super::{WholeDictScratch, deduplicate_whole_dictionary_rows};
 
         let config = CodecConfig::default();
         // ~93% distinct short rows (~20 B) + a single 600 KB outlier blob (LoDa class).
@@ -1538,8 +1538,9 @@ mod tests {
             BlockPlan::WholeDictionary,
             "93%-distinct bimodal block with 600 KB outlier must reject WholeDictionary in Tier 0"
         );
+        let mut scratch = WholeDictScratch::default();
         assert!(
-            deduplicate_whole_dictionary_rows(&rows).is_none(),
+            deduplicate_whole_dictionary_rows(&rows, &mut scratch).is_none(),
             "post-dedup high-uniqueness guard must also reject 93%-distinct bimodal outlier block"
         );
     }

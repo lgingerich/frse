@@ -2,6 +2,7 @@
 //! byte-budgeted sample telemetry feeding Stage 1 anchor selection and Stage 2 radix discovery.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
 use super::wire_cost::{self, for_each_delta16_group_row_stripped, scale_bytes};
@@ -9,7 +10,7 @@ use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{RADIX64_DISTINCT_BYTES_MAX, RadixSample, RadixTelemetry};
 use crate::config::TRAINING_SAMPLE_CHUNK_BYTES_MAX;
 use crate::page::layout::DELTA16_GROUP_SIZE;
-use crate::util::bytes::lcp_len;
+use crate::util::bytes::{FastBytesBuildHasher, lcp_len};
 use crate::util::input::RowSource;
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{f64_to_usize, narrow};
@@ -937,12 +938,13 @@ impl Hash for SampleRowKey<'_> {
 struct AnchorSampleTally<'a> {
     telemetry: RadixTelemetry,
     sampled_bytes: u32,
-    /// Distinct row -> (last chunk id, chunk incidence count). Uses randomized SipHash and
+    /// Distinct row -> (last chunk id, chunk incidence count). Uses [`FastBytesBuildHasher`] and
     /// bounded `(len, head, mid, tail)` keys for rows `> 1 KiB`.
-    unique_map: HashMap<SampleRowKey<'a>, (u16, u16)>,
+    unique_map: HashMap<SampleRowKey<'a>, (u16, u16), FastBytesBuildHasher>,
     /// Distinct rows in first-seen order (never iterated from `unique_map`).
     unique_rows: Vec<&'a [u8]>,
     unique_bytes: u32,
+    incidence: ChunkIncidence,
     constant_chunks: u32,
     chunk_exception_rates: Vec<f32>,
     const_prefix: Option<&'a [u8]>,
@@ -950,6 +952,7 @@ struct AnchorSampleTally<'a> {
 }
 
 /// Chunk-incidence counts of the distinct sample rows (Chao2 inputs).
+#[derive(Clone, Copy)]
 struct ChunkIncidence {
     /// Rows seen in exactly one chunk.
     singleton_count: u32,
@@ -964,9 +967,14 @@ impl<'a> AnchorSampleTally<'a> {
         Self {
             telemetry: RadixTelemetry::new(),
             sampled_bytes: 0,
-            unique_map: HashMap::with_capacity(valid_capacity),
+            unique_map: HashMap::with_capacity_and_hasher(valid_capacity, FastBytesBuildHasher),
             unique_rows: Vec::with_capacity(valid_capacity),
             unique_bytes: 0,
+            incidence: ChunkIncidence {
+                singleton_count: 0,
+                doubleton_count: 0,
+                singleton_bytes: 0,
+            },
             constant_chunks: 0,
             chunk_exception_rates: Vec::with_capacity(chunk_capacity),
             const_prefix: None,
@@ -1008,45 +1016,35 @@ impl<'a> AnchorSampleTally<'a> {
                 Some(_) => {}
             }
         }
-        let key = SampleRowKey(row);
-        match self.unique_map.get_mut(&key) {
-            Some(entry) => {
-                if entry.0 != chunk_id {
-                    entry.0 = chunk_id;
-                    entry.1 += 1; // At most `CHUNKS_MAX` (128): cannot overflow `u16`.
+        match self.unique_map.entry(SampleRowKey(row)) {
+            Entry::Occupied(mut slot) => {
+                let (last_chunk, count) = slot.get_mut();
+                if *last_chunk != chunk_id {
+                    *last_chunk = chunk_id;
+                    *count += 1; // At most `CHUNKS_MAX` (128): cannot overflow `u16`.
+                    if *count == 2 {
+                        self.incidence.singleton_count -= 1;
+                        self.incidence.singleton_bytes -= row_len;
+                        self.incidence.doubleton_count += 1;
+                    } else if *count == 3 {
+                        self.incidence.doubleton_count -= 1;
+                    }
                 }
             }
-            None => {
-                self.unique_map.insert(key, (chunk_id, 1));
+            Entry::Vacant(slot) => {
+                slot.insert((chunk_id, 1));
                 self.unique_rows.push(row);
                 self.unique_bytes += row_len;
+                self.incidence.singleton_count += 1;
+                self.incidence.singleton_bytes += row_len;
             }
         }
     }
 
     /// Count the distinct rows seen in exactly one and exactly two chunks.
+    #[inline]
     fn incidence(&self) -> ChunkIncidence {
-        let mut incidence = ChunkIncidence {
-            singleton_count: 0,
-            doubleton_count: 0,
-            singleton_bytes: 0,
-        };
-        for &row in &self.unique_rows {
-            let chunk_count = self.unique_map[&SampleRowKey(row)].1;
-            assert!(
-                chunk_count >= 1,
-                "a distinct row was seen in at least one chunk"
-            );
-            if chunk_count == 1 {
-                incidence.singleton_count += 1;
-                incidence.singleton_bytes += narrow::<u32, _>(row.len());
-            } else if chunk_count == 2 {
-                incidence.doubleton_count += 1;
-            } else {
-                // Seen in three or more chunks: neither a singleton nor a doubleton.
-            }
-        }
-        incidence
+        self.incidence
     }
 }
 

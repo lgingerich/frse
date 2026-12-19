@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use super::PageEncodeScratch;
 use super::wire_cost::{self, scale_bytes};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted,
@@ -16,8 +17,8 @@ use crate::codecs::radix::{
     nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
     skeleton_beats_ceiling, skeleton_entropy_stats,
 };
-use crate::codecs::row_lz::{RowLzEncoder, build_preset_dict};
-use crate::codecs::symbol::{EncodeScratch, PreparedSymbolEncoder, SymbolEncoder, SymbolTable};
+use crate::codecs::row_lz::RowLzScratch;
+use crate::codecs::symbol::{PreparedSymbolEncoder, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::page::layout::{
@@ -167,11 +168,11 @@ fn radix4_is_high_entropy(
             skeleton_entropy_stats(sample, skeleton, alphabet)
         }
         Radix4Candidate::Nibble16 { alphabet, .. } => {
-            let primary = radix_entropy_stats(sample, alphabet.inverse());
+            let primary = radix_entropy_stats(sample, alphabet);
             if primary.bigrams < NIBBLE16_ENTROPY_BIGRAMS_MIN
                 && let Some(fb) = entropy_fallback
             {
-                radix_entropy_stats(fb, alphabet.inverse())
+                radix_entropy_stats(fb, alphabet)
             } else {
                 primary
             }
@@ -843,7 +844,7 @@ impl PendingSymbolCache {
 /// Mutable Stage 2 symbol-encoding context carrying trainer scratch and optional in-memory cache.
 pub(super) struct SymbolEmitCtx<'a> {
     pub(super) config: &'a CodecConfig,
-    pub(super) scratch: &'a mut EncodeScratch,
+    pub(super) scratch: &'a mut PageEncodeScratch,
     pub(super) cache: Option<&'a mut Option<CachedSymbolTable>>,
     pub(super) allow_long_prefixes: bool,
     pub(super) skip_symbol: bool,
@@ -949,7 +950,7 @@ impl SymbolEmitCtx<'_> {
         let Some((sample_raw, sample_stream)) = cached.encoder.probe_sample(
             residuals,
             self.allow_long_prefixes,
-            self.scratch.short2_mut(),
+            self.scratch.symbol.short2_mut(),
         ) else {
             return Ok(None);
         };
@@ -982,7 +983,7 @@ impl SymbolEmitCtx<'_> {
                 cached.encoder.encode_rows_uniform(
                     residuals,
                     allow_lp,
-                    self.scratch.short2_mut(),
+                    self.scratch.symbol.short2_mut(),
                     offs,
                     buf,
                 );
@@ -1018,7 +1019,7 @@ impl SymbolEmitCtx<'_> {
             residuals,
             self.config,
             self.allow_long_prefixes,
-            self.scratch,
+            &mut self.scratch.symbol,
         );
         if !symbol_table.has_multi_byte_phrases() {
             return Ok(None);
@@ -1065,14 +1066,65 @@ impl SymbolEmitCtx<'_> {
             cp,
             builder,
         )?;
-        finish_symbol_or_radix_or_raw_into(
+        self.finish_symbol_or_radix_or_raw_into(
             residuals,
-            raw,
-            raw_wire,
-            symbol_emitted,
-            (deferred_radix, self.config.allow_row_lz(), cp),
+            (raw, raw_wire),
+            (symbol_emitted, deferred_radix, cp),
             builder,
         )
+    }
+
+    /// Shared post-Symbol MDL cascade (`DeferredRadix` -> `RowLz` -> kept `Symbol` -> `Raw`).
+    fn finish_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
+        &mut self,
+        residuals: &R,
+        (raw, raw_wire): (RawResidualSpec, usize),
+        (symbol_emitted, deferred_radix, cp): (
+            Option<EmittedSymbol>,
+            Option<DeferredRadix>,
+            BuilderCheckpoint,
+        ),
+        builder: &mut WireBlockBuilder<'_>,
+    ) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
+        let total_residual_bytes = u64_to_usize(raw.total_bytes);
+        let ceiling = symbol_emitted
+            .as_ref()
+            .map_or(raw_wire, |&(wire, _, _)| wire);
+        assert!(ceiling <= raw_wire, "a kept Symbol beats Raw");
+        if let Some(deferred) = deferred_radix
+            && let Some(emitted) = try_emit_deferred_radix_into(
+                residuals,
+                total_residual_bytes,
+                ceiling,
+                deferred,
+                symbol_emitted.is_some().then_some(cp),
+                builder,
+            )?
+        {
+            return Ok((emitted, None));
+        }
+        if self.config.allow_row_lz()
+            && let Some(emitted) = try_emit_row_lz_into(
+                residuals,
+                total_residual_bytes,
+                ceiling,
+                symbol_emitted.is_some().then_some(cp),
+                self.scratch.row_lz_mut(),
+                builder,
+            )?
+        {
+            return Ok((emitted, None));
+        }
+        if let Some((_, all_ascii, pending)) = symbol_emitted {
+            return Ok((
+                EmittedResidual::new(ResidualMode::Symbol, false, all_ascii),
+                pending,
+            ));
+        }
+        Ok((
+            emit_raw_into(residuals, total_residual_bytes, raw.group_offsets, builder)?,
+            None,
+        ))
     }
 }
 
@@ -1117,6 +1169,7 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
     total_residual_bytes: usize,
     ceiling: usize,
     rollback_cp: Option<BuilderCheckpoint>,
+    row_lz: &mut RowLzScratch,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let effective_ceiling = if rollback_cp.is_some() {
@@ -1132,7 +1185,7 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
         return Ok(None);
     }
     let dict_budget = (total_residual_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
-    let dict = build_preset_dict(residuals, dict_budget);
+    let dict = row_lz.build_preset_dict(residuals, dict_budget);
     let hdr_len = wire_cost::row_lz_residual_wire_len(dict.len(), 0, 0);
     if hdr_len >= effective_ceiling {
         return Ok(None);
@@ -1140,12 +1193,12 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
 
     let mut payload = Vec::with_capacity(effective_ceiling.min(total_residual_bytes + hdr_len));
     payload.extend_from_slice(&narrow::<u16, _>(dict.len()).to_le_bytes());
-    payload.extend_from_slice(&dict);
+    payload.extend_from_slice(dict);
     let stream_len_pos = payload.len();
     payload.extend_from_slice(&0u32.to_le_bytes());
     let stream_start = payload.len();
 
-    let mut enc = RowLzEncoder::new(&dict);
+    let mut enc = row_lz.encoder();
     let mut comp_offsets = Vec::with_capacity(residuals.len() + 1);
     let mut all_ascii = true;
     for i in 0..residuals.len() {
@@ -1184,55 +1237,6 @@ fn try_emit_row_lz_into<'a, R: RowSource<'a>>(
         false,
         all_ascii,
     )))
-}
-
-/// Shared post-Symbol MDL cascade (`DeferredRadix` -> `RowLz` -> kept `Symbol` -> `Raw`).
-fn finish_symbol_or_radix_or_raw_into<'a, R: RowSource<'a>>(
-    residuals: &R,
-    raw: RawResidualSpec,
-    raw_wire: usize,
-    symbol_emitted: Option<EmittedSymbol>,
-    (deferred_radix, allow_row_lz, cp): (Option<DeferredRadix>, bool, BuilderCheckpoint),
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
-    let total_residual_bytes = u64_to_usize(raw.total_bytes);
-    let ceiling = symbol_emitted
-        .as_ref()
-        .map_or(raw_wire, |&(wire, _, _)| wire);
-    assert!(ceiling <= raw_wire, "a kept Symbol beats Raw");
-    if let Some(deferred) = deferred_radix
-        && let Some(emitted) = try_emit_deferred_radix_into(
-            residuals,
-            total_residual_bytes,
-            ceiling,
-            deferred,
-            symbol_emitted.is_some().then_some(cp),
-            builder,
-        )?
-    {
-        return Ok((emitted, None));
-    }
-    if allow_row_lz
-        && let Some(emitted) = try_emit_row_lz_into(
-            residuals,
-            total_residual_bytes,
-            ceiling,
-            symbol_emitted.is_some().then_some(cp),
-            builder,
-        )?
-    {
-        return Ok((emitted, None));
-    }
-    if let Some((_, all_ascii, pending)) = symbol_emitted {
-        return Ok((
-            EmittedResidual::new(ResidualMode::Symbol, false, all_ascii),
-            pending,
-        ));
-    }
-    Ok((
-        emit_raw_into(residuals, total_residual_bytes, raw.group_offsets, builder)?,
-        None,
-    ))
 }
 
 /// Stream raw literal residuals directly into `SLOT_RESIDUALS` in `builder`, fusing `all_ascii`.
@@ -1441,7 +1445,7 @@ mod tests {
 
         let sample = RadixSample::from_source(&src);
         let alphabet = Alphabet16::from_digit_bytes(*HEX);
-        let stats = radix_entropy_stats(&sample, alphabet.inverse());
+        let stats = radix_entropy_stats(&sample, &alphabet);
         assert!(
             stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
             "uniform hex entropy {:.3} should pass >= {NIBBLE16_ENTROPY_BPC_MIN}",
@@ -1490,7 +1494,7 @@ mod tests {
         let mut digit_bytes = [0u8; 16];
         digit_bytes[..10].copy_from_slice(DIGITS);
         let alphabet = Alphabet16::from_digit_bytes(digit_bytes);
-        let stats = radix_entropy_stats(&sample, alphabet.inverse());
+        let stats = radix_entropy_stats(&sample, &alphabet);
         assert!(
             !stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
             "base-10 decimal entropy {:.3} should be < {NIBBLE16_ENTROPY_BPC_MIN}",
@@ -1550,7 +1554,7 @@ mod tests {
 
         let sample = RadixSample::from_source(&src);
         let alphabet = Alphabet16::from_digit_bytes(*HEX);
-        let stats = radix_entropy_stats(&sample, alphabet.inverse());
+        let stats = radix_entropy_stats(&sample, &alphabet);
         assert!(
             stats.entropy_bpc < 1.0,
             "95%-zero hex bloom entropy {:.3} should be well below 1.0",
@@ -1626,7 +1630,7 @@ mod tests {
             })
             .collect();
         let rand_refs: Vec<&[u8]> = rand_hex.iter().map(Vec::as_slice).collect();
-        let rand_st = radix_entropy_stats(&RadixSample::from_rows(&rand_refs), hex_alpha.inverse());
+        let rand_st = radix_entropy_stats(&RadixSample::from_rows(&rand_refs), &hex_alpha);
         assert!(rand_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
 
         // 2. Zero-padded 16B hex ("00" + 14 random hex) -> passes Nibble16 gate.
@@ -1641,12 +1645,12 @@ mod tests {
             })
             .collect();
         let zp_refs: Vec<&[u8]> = zero_pad.iter().map(Vec::as_slice).collect();
-        let zp_st = radix_entropy_stats(&RadixSample::from_rows(&zp_refs), hex_alpha.inverse());
+        let zp_st = radix_entropy_stats(&RadixSample::from_rows(&zp_refs), &hex_alpha);
         assert!(zp_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
 
         // 3. Repeating "0123456789abcdef" -> ~2.0 bpc, blocked.
         let rep_hex: Vec<&[u8]> = vec![b"0123456789abcdef0123456789abcdef"; 512];
-        let rep_st = radix_entropy_stats(&RadixSample::from_rows(&rep_hex), hex_alpha.inverse());
+        let rep_st = radix_entropy_stats(&RadixSample::from_rows(&rep_hex), &hex_alpha);
         assert!(!rep_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
 
         // 4. hex_token_pairs_32B (100 random 16B hex tokens paired) -> blocked by 8-gram check.
@@ -1668,7 +1672,7 @@ mod tests {
             })
             .collect();
         let tok_refs: Vec<&[u8]> = tok_pairs.iter().map(Vec::as_slice).collect();
-        let tok_st = radix_entropy_stats(&RadixSample::from_rows(&tok_refs), hex_alpha.inverse());
+        let tok_st = radix_entropy_stats(&RadixSample::from_rows(&tok_refs), &hex_alpha);
         assert!(!tok_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
         let tok_buf = crate::FrseCodec::default()
             .encode(&tok_refs)
@@ -1685,7 +1689,7 @@ mod tests {
             })
             .collect();
         let b10_refs: Vec<&[u8]> = b10.iter().map(Vec::as_slice).collect();
-        let b10_st = radix_entropy_stats(&RadixSample::from_rows(&b10_refs), b10_alpha.inverse());
+        let b10_st = radix_entropy_stats(&RadixSample::from_rows(&b10_refs), &b10_alpha);
         assert!(!b10_st.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN));
     }
 
@@ -1749,7 +1753,7 @@ mod tests {
             })
             .collect();
         let b64_refs: Vec<&[u8]> = b64_eq.iter().map(Vec::as_slice).collect();
-        let b64_st = radix_entropy_stats(&RadixSample::from_rows(&b64_refs), b64_alpha.inverse());
+        let b64_st = radix_entropy_stats(&RadixSample::from_rows(&b64_refs), &b64_alpha);
         assert!(b64_st.is_high_entropy(RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN));
         assert_radix64_fast_path(&b64_eq);
 

@@ -1,7 +1,7 @@
 //! Radix sample telemetry, alphabet/skeleton discovery, bit-packing encoders, and shared PFOR
 //! sparse exception collection.
 
-use super::{Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
+use super::{Alphabet, Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
 #[cfg(test)]
 use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bitmap::BITMAP_WORD_BITS;
@@ -81,6 +81,7 @@ const RADIX_SAMPLE_BYTES_MAX: usize = 128 * 1024;
 /// Target row count for `RadixSample::from_source`.
 const RADIX_SAMPLE_ROWS_MAX: usize = 512;
 const _: () = assert!(ENTROPY_BIGRAMS_CAP <= u16::MAX as usize);
+const _: () = assert!(NO_DIGIT & 0x80 != 0);
 
 /// Uncorrected Shannon bigram entropy (`-0.5 * sum(p * log2(p))` bits/char) and 8-gram uniqueness
 /// telemetry over a radix sample.
@@ -108,16 +109,22 @@ impl RadixEntropyStats {
     }
 }
 
-struct EntropyAccumulator {
-    bigram_counts: [u16; 4096],
+struct EntropyAccumulator<const BUCKETS: usize, const SHIFT: u32> {
+    bigram_counts: [u16; BUCKETS],
     bigrams: u32,
     eight_grams: Vec<u64>,
 }
 
-impl EntropyAccumulator {
+impl<const BUCKETS: usize, const SHIFT: u32> EntropyAccumulator<BUCKETS, SHIFT> {
     fn new() -> Self {
+        const {
+            assert!(
+                (1usize << (2 * SHIFT)) == BUCKETS,
+                "bigram table size must equal (1 << SHIFT)^2"
+            );
+        }
         Self {
-            bigram_counts: [0u16; 4096],
+            bigram_counts: [0u16; BUCKETS],
             bigrams: 0,
             eight_grams: Vec::new(),
         }
@@ -134,7 +141,7 @@ impl EntropyAccumulator {
                     continue;
                 }
                 if prev != NO_DIGIT {
-                    let idx = (usize::from(prev) << 6) | usize::from(d);
+                    let idx = (usize::from(prev) << SHIFT) | usize::from(d);
                     self.bigram_counts[idx] += 1;
                     self.bigrams += 1;
                     if (self.bigrams as usize) >= ENTROPY_BIGRAMS_CAP {
@@ -182,17 +189,11 @@ impl EntropyAccumulator {
     }
 }
 
-/// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over
-/// `sample.rows` mapped through `inverse` (`Alphabet16` or `Alphabet64`).
-///
-/// Steps across `sample.rows` using [`golden_coprime_step`] so distribution shifts (e.g., first
-/// half high-entropy hex + second half low-entropy/structured) cannot fool the entropy gate.
-#[must_use]
-pub(crate) fn radix_entropy_stats(
+fn radix_entropy_stats_impl<const BUCKETS: usize, const SHIFT: u32>(
     sample: &RadixSample<'_>,
     inverse: &[u8; 256],
 ) -> RadixEntropyStats {
-    let mut acc = EntropyAccumulator::new();
+    let mut acc = EntropyAccumulator::<BUCKETS, SHIFT>::new();
     let n = sample.rows.len();
     if n == 0 {
         return acc.finish();
@@ -222,6 +223,23 @@ pub(crate) fn radix_entropy_stats(
     acc.finish()
 }
 
+/// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over
+/// `sample.rows` mapped through `alphabet` (`Alphabet16` uses 256 buckets, `Alphabet64` uses 4096).
+///
+/// Steps across `sample.rows` using [`golden_coprime_step`] so distribution shifts (e.g., first
+/// half high-entropy hex + second half low-entropy/structured) cannot fool the entropy gate.
+#[must_use]
+pub(crate) fn radix_entropy_stats<const N: usize>(
+    sample: &RadixSample<'_>,
+    alphabet: &Alphabet<N>,
+) -> RadixEntropyStats {
+    match N {
+        16 => radix_entropy_stats_impl::<256, 4>(sample, alphabet.inverse()),
+        64 => radix_entropy_stats_impl::<4096, 6>(sample, alphabet.inverse()),
+        _ => unreachable!("Alphabet<N> is only instantiated for N=16 and N=64"),
+    }
+}
+
 /// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over the
 /// extracted variable digits of skeleton-matching rows in `sample.rows`.
 ///
@@ -233,7 +251,7 @@ pub(crate) fn skeleton_entropy_stats(
     skeleton: &SkeletonTemplate,
     alphabet: &Alphabet16,
 ) -> RadixEntropyStats {
-    let mut acc = EntropyAccumulator::new();
+    let mut acc = EntropyAccumulator::<256, 4>::new();
     let n = sample.rows.len();
     if n == 0 {
         return acc.finish();
@@ -276,11 +294,23 @@ pub(crate) fn skeleton_entropy_stats(
 /// Byte-stream sink for radix bit-packers, shared by [`Vec<u8>`] (single-needle encoding),
 /// [`DirectPforSink`] (full block encoding), and [`CountingPforSink`] (wire-size probing).
 pub(crate) trait PayloadSink {
+    /// True for count-only sinks that validate bytes and advance length without packing payload.
+    const IS_COUNTING_ONLY: bool = false;
+
     /// Current packed payload byte length.
     fn payload_len(&self) -> usize;
 
-    /// Append one packed payload byte.
-    fn push_payload_byte(&mut self, byte: u8);
+    /// Ensure capacity for `additional` packed payload bytes.
+    fn reserve_payload(&mut self, additional: usize);
+
+    /// Append a slice of packed payload bytes.
+    fn extend_payload(&mut self, bytes: &[u8]);
+
+    /// Advance payload length without writing bytes (only called when `IS_COUNTING_ONLY`).
+    #[inline(always)]
+    fn advance_counting(&mut self, _bytes: usize) {
+        unreachable!("advance_counting is only called on count-only sinks")
+    }
 
     /// Roll back the payload to `len` when a row turns out to be a PFOR exception.
     fn truncate_payload(&mut self, len: usize);
@@ -293,8 +323,13 @@ impl PayloadSink for Vec<u8> {
     }
 
     #[inline(always)]
-    fn push_payload_byte(&mut self, byte: u8) {
-        self.push(byte);
+    fn reserve_payload(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+
+    #[inline(always)]
+    fn extend_payload(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
     }
 
     #[inline(always)]
@@ -334,8 +369,13 @@ impl PayloadSink for DirectPforSink<'_> {
     }
 
     #[inline(always)]
-    fn push_payload_byte(&mut self, byte: u8) {
-        self.out.push(byte);
+    fn reserve_payload(&mut self, additional: usize) {
+        self.out.reserve(additional);
+    }
+
+    #[inline(always)]
+    fn extend_payload(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
     }
 
     #[inline(always)]
@@ -382,8 +422,13 @@ impl PayloadSink for AllocatingPforSink {
     }
 
     #[inline(always)]
-    fn push_payload_byte(&mut self, byte: u8) {
-        self.payload.push(byte);
+    fn reserve_payload(&mut self, additional: usize) {
+        self.payload.reserve(additional);
+    }
+
+    #[inline(always)]
+    fn extend_payload(&mut self, bytes: &[u8]) {
+        self.payload.extend_from_slice(bytes);
     }
 
     #[inline(always)]
@@ -417,14 +462,24 @@ pub(crate) struct CountingPforSink {
 }
 
 impl PayloadSink for CountingPforSink {
+    const IS_COUNTING_ONLY: bool = true;
+
     #[inline(always)]
     fn payload_len(&self) -> usize {
         u64_to_usize(self.payload_bytes)
     }
 
     #[inline(always)]
-    fn push_payload_byte(&mut self, _byte: u8) {
-        self.payload_bytes += 1;
+    fn reserve_payload(&mut self, _additional: usize) {}
+
+    #[inline(always)]
+    fn extend_payload(&mut self, bytes: &[u8]) {
+        self.payload_bytes += narrow::<u64, _>(bytes.len());
+    }
+
+    #[inline(always)]
+    fn advance_counting(&mut self, bytes: usize) {
+        self.payload_bytes += narrow::<u64, _>(bytes);
     }
 
     #[inline(always)]
@@ -448,6 +503,195 @@ impl PforSink for CountingPforSink {
     }
 }
 
+#[inline]
+fn all_in_alphabet(source: &[u8], inv: &[u8; 256]) -> bool {
+    let (chunks, rem) = source.as_chunks::<8>();
+    for c in chunks {
+        let invalid = (inv[usize::from(c[0])] | inv[usize::from(c[1])])
+            | (inv[usize::from(c[2])] | inv[usize::from(c[3])])
+            | (inv[usize::from(c[4])] | inv[usize::from(c[5])])
+            | (inv[usize::from(c[6])] | inv[usize::from(c[7])]);
+        if invalid & 0x80 != 0 {
+            return false;
+        }
+    }
+    let mut invalid = 0u8;
+    for &b in rem {
+        invalid |= inv[usize::from(b)];
+    }
+    invalid & 0x80 == 0
+}
+
+#[inline(always)]
+fn pack_nibble16_16(c: &[u8; 16], inv: &[u8; 256]) -> Option<[u8; 8]> {
+    let d0 = inv[usize::from(c[0])];
+    let d1 = inv[usize::from(c[1])];
+    let d2 = inv[usize::from(c[2])];
+    let d3 = inv[usize::from(c[3])];
+    let d4 = inv[usize::from(c[4])];
+    let d5 = inv[usize::from(c[5])];
+    let d6 = inv[usize::from(c[6])];
+    let d7 = inv[usize::from(c[7])];
+    let d8 = inv[usize::from(c[8])];
+    let d9 = inv[usize::from(c[9])];
+    let d10 = inv[usize::from(c[10])];
+    let d11 = inv[usize::from(c[11])];
+    let d12 = inv[usize::from(c[12])];
+    let d13 = inv[usize::from(c[13])];
+    let d14 = inv[usize::from(c[14])];
+    let d15 = inv[usize::from(c[15])];
+    let invalid =
+        (d0 | d1 | d2 | d3) | (d4 | d5 | d6 | d7) | (d8 | d9 | d10 | d11) | (d12 | d13 | d14 | d15);
+    if invalid & 0x80 != 0 {
+        return None;
+    }
+    Some([
+        d0 | (d1 << 4),
+        d2 | (d3 << 4),
+        d4 | (d5 << 4),
+        d6 | (d7 << 4),
+        d8 | (d9 << 4),
+        d10 | (d11 << 4),
+        d12 | (d13 << 4),
+        d14 | (d15 << 4),
+    ])
+}
+
+#[inline(always)]
+fn pack_nibble16_4(c: &[u8; 4], inv: &[u8; 256]) -> Option<[u8; 2]> {
+    let d0 = inv[usize::from(c[0])];
+    let d1 = inv[usize::from(c[1])];
+    let d2 = inv[usize::from(c[2])];
+    let d3 = inv[usize::from(c[3])];
+    if (d0 | d1 | d2 | d3) & 0x80 != 0 {
+        return None;
+    }
+    Some([d0 | (d1 << 4), d2 | (d3 << 4)])
+}
+
+#[inline(always)]
+fn pack_nibble16_tail(rem: &[u8], inv: &[u8; 256], sink: &mut impl PayloadSink) -> bool {
+    match *rem {
+        [] => true,
+        [a] => {
+            let d0 = inv[usize::from(a)];
+            if d0 & 0x80 != 0 {
+                return false;
+            }
+            sink.extend_payload(&[d0]);
+            true
+        }
+        [a, b] => {
+            let d0 = inv[usize::from(a)];
+            let d1 = inv[usize::from(b)];
+            if (d0 | d1) & 0x80 != 0 {
+                return false;
+            }
+            sink.extend_payload(&[d0 | (d1 << 4)]);
+            true
+        }
+        [a, b, c] => {
+            let d0 = inv[usize::from(a)];
+            let d1 = inv[usize::from(b)];
+            let d2 = inv[usize::from(c)];
+            if (d0 | d1 | d2) & 0x80 != 0 {
+                return false;
+            }
+            sink.extend_payload(&[d0 | (d1 << 4), d2]);
+            true
+        }
+        _ => unreachable!("remainder of as_chunks::<4> has length 0..=3"),
+    }
+}
+
+#[inline(always)]
+fn pack_radix64_16(c: &[u8; 16], inv: &[u8; 256]) -> Option<[u8; 12]> {
+    let d0 = inv[usize::from(c[0])];
+    let d1 = inv[usize::from(c[1])];
+    let d2 = inv[usize::from(c[2])];
+    let d3 = inv[usize::from(c[3])];
+    let d4 = inv[usize::from(c[4])];
+    let d5 = inv[usize::from(c[5])];
+    let d6 = inv[usize::from(c[6])];
+    let d7 = inv[usize::from(c[7])];
+    let d8 = inv[usize::from(c[8])];
+    let d9 = inv[usize::from(c[9])];
+    let d10 = inv[usize::from(c[10])];
+    let d11 = inv[usize::from(c[11])];
+    let d12 = inv[usize::from(c[12])];
+    let d13 = inv[usize::from(c[13])];
+    let d14 = inv[usize::from(c[14])];
+    let d15 = inv[usize::from(c[15])];
+    let invalid =
+        (d0 | d1 | d2 | d3) | (d4 | d5 | d6 | d7) | (d8 | d9 | d10 | d11) | (d12 | d13 | d14 | d15);
+    if invalid & 0x80 != 0 {
+        return None;
+    }
+    let p0 = u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12) | (u32::from(d3) << 18);
+    let p1 = u32::from(d4) | (u32::from(d5) << 6) | (u32::from(d6) << 12) | (u32::from(d7) << 18);
+    let p2 = u32::from(d8) | (u32::from(d9) << 6) | (u32::from(d10) << 12) | (u32::from(d11) << 18);
+    let p3 =
+        u32::from(d12) | (u32::from(d13) << 6) | (u32::from(d14) << 12) | (u32::from(d15) << 18);
+    let w0 = (u64::from(p0) | (u64::from(p1) << 24) | (u64::from(p2 & 0xFFFF) << 48)).to_le_bytes();
+    let w1 = ((p2 >> 16) | (p3 << 8)).to_le_bytes();
+    Some([
+        w0[0], w0[1], w0[2], w0[3], w0[4], w0[5], w0[6], w0[7], w1[0], w1[1], w1[2], w1[3],
+    ])
+}
+
+#[inline(always)]
+fn pack_radix64_4(c: &[u8; 4], inv: &[u8; 256]) -> Option<[u8; 3]> {
+    let d0 = inv[usize::from(c[0])];
+    let d1 = inv[usize::from(c[1])];
+    let d2 = inv[usize::from(c[2])];
+    let d3 = inv[usize::from(c[3])];
+    if (d0 | d1 | d2 | d3) & 0x80 != 0 {
+        return None;
+    }
+    let packed =
+        u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12) | (u32::from(d3) << 18);
+    let b = packed.to_le_bytes();
+    Some([b[0], b[1], b[2]])
+}
+
+#[inline(always)]
+fn pack_radix64_tail(rem: &[u8], inv: &[u8; 256], sink: &mut impl PayloadSink) -> bool {
+    match *rem {
+        [] => true,
+        [a] => {
+            let d0 = inv[usize::from(a)];
+            if d0 & 0x80 != 0 {
+                return false;
+            }
+            sink.extend_payload(&[d0]);
+            true
+        }
+        [a, b] => {
+            let d0 = inv[usize::from(a)];
+            let d1 = inv[usize::from(b)];
+            if (d0 | d1) & 0x80 != 0 {
+                return false;
+            }
+            let bytes = (u32::from(d0) | (u32::from(d1) << 6)).to_le_bytes();
+            sink.extend_payload(&[bytes[0], bytes[1]]);
+            true
+        }
+        [a, b, c] => {
+            let d0 = inv[usize::from(a)];
+            let d1 = inv[usize::from(b)];
+            let d2 = inv[usize::from(c)];
+            if (d0 | d1 | d2) & 0x80 != 0 {
+                return false;
+            }
+            let bytes =
+                (u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12)).to_le_bytes();
+            sink.extend_payload(&[bytes[0], bytes[1], bytes[2]]);
+            true
+        }
+        _ => unreachable!("remainder of as_chunks::<4> has length 0..=3"),
+    }
+}
+
 impl Alphabet16 {
     /// Pack bytes into 4-bit nibbles (2 chars -> 1 byte, 2.0x compression).
     #[inline]
@@ -461,27 +705,36 @@ impl Alphabet16 {
     /// Fused alphabet-check and 4-bit nibble pack into `sink`, looking up `inverse` once per byte
     /// and rolling back `sink` only if a byte falls outside the alphabet.
     #[inline]
-    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PayloadSink) -> bool {
-        let start_len = sink.payload_len();
-        let mut byte_index = 0usize;
-        while byte_index + 1 < source.len() {
-            let low_nibble = self.inverse[usize::from(source[byte_index])];
-            let high_nibble = self.inverse[usize::from(source[byte_index + 1])];
-            // Valid 4-bit digits are in `0..16`, so `low | high == NO_DIGIT` iff either is absent.
-            if (low_nibble | high_nibble) == NO_DIGIT {
-                sink.truncate_payload(start_len);
+    pub(crate) fn try_encode_row<S: PayloadSink>(&self, source: &[u8], sink: &mut S) -> bool {
+        let packed_len = source.len().div_ceil(2);
+        if S::IS_COUNTING_ONLY {
+            if !all_in_alphabet(source, &self.inverse) {
                 return false;
             }
-            sink.push_payload_byte(low_nibble | (high_nibble << 4));
-            byte_index += 2;
+            sink.advance_counting(packed_len);
+            return true;
         }
-        if byte_index < source.len() {
-            let nibble = self.inverse[usize::from(source[byte_index])];
-            if nibble == NO_DIGIT {
+        let start_len = sink.payload_len();
+        sink.reserve_payload(packed_len);
+        let (chunks16, rem16) = source.as_chunks::<16>();
+        for chunk in chunks16 {
+            let Some(packed) = pack_nibble16_16(chunk, &self.inverse) else {
                 sink.truncate_payload(start_len);
                 return false;
-            }
-            sink.push_payload_byte(nibble);
+            };
+            sink.extend_payload(&packed);
+        }
+        let (chunks4, rem4) = rem16.as_chunks::<4>();
+        for chunk in chunks4 {
+            let Some(packed) = pack_nibble16_4(chunk, &self.inverse) else {
+                sink.truncate_payload(start_len);
+                return false;
+            };
+            sink.extend_payload(&packed);
+        }
+        if !pack_nibble16_tail(rem4, &self.inverse, sink) {
+            sink.truncate_payload(start_len);
+            return false;
         }
         true
     }
@@ -500,47 +753,36 @@ impl Alphabet64 {
     /// Fused alphabet-check and 6-bit triple pack into `sink`, looking up `inverse` once per byte
     /// and rolling back `sink` only if a byte falls outside the alphabet.
     #[inline]
-    pub(crate) fn try_encode_row(&self, source: &[u8], sink: &mut impl PayloadSink) -> bool {
-        let start_len = sink.payload_len();
-        let (chunks, remainder) = source.as_chunks::<4>();
-        for chunk in chunks {
-            let d0 = self.inverse[usize::from(chunk[0])];
-            let d1 = self.inverse[usize::from(chunk[1])];
-            let d2 = self.inverse[usize::from(chunk[2])];
-            let d3 = self.inverse[usize::from(chunk[3])];
-            // Valid 6-bit digits are in `0..64`, so their OR equals `NO_DIGIT` iff any is absent.
-            if (d0 | d1 | d2 | d3) == NO_DIGIT {
-                sink.truncate_payload(start_len);
+    pub(crate) fn try_encode_row<S: PayloadSink>(&self, source: &[u8], sink: &mut S) -> bool {
+        let packed_len = (source.len() * 3).div_ceil(4);
+        if S::IS_COUNTING_ONLY {
+            if !all_in_alphabet(source, &self.inverse) {
                 return false;
             }
-            let packed = u32::from(d0)
-                | (u32::from(d1) << 6)
-                | (u32::from(d2) << 12)
-                | (u32::from(d3) << 18);
-            sink.push_payload_byte((packed & 0xFF) as u8);
-            sink.push_payload_byte(((packed >> 8) & 0xFF) as u8);
-            sink.push_payload_byte(((packed >> 16) & 0xFF) as u8);
+            sink.advance_counting(packed_len);
+            return true;
         }
-        if !remainder.is_empty() {
-            let mut bit_buffer = 0u32;
-            let mut bits = 0u32;
-            for &byte in remainder {
-                let digit = self.inverse[usize::from(byte)];
-                if digit == NO_DIGIT {
-                    sink.truncate_payload(start_len);
-                    return false;
-                }
-                bit_buffer |= u32::from(digit) << bits;
-                bits += 6;
-                while bits >= 8 {
-                    sink.push_payload_byte((bit_buffer & 0xFF) as u8);
-                    bit_buffer >>= 8;
-                    bits -= 8;
-                }
-            }
-            if bits > 0 {
-                sink.push_payload_byte((bit_buffer & 0xFF) as u8);
-            }
+        let start_len = sink.payload_len();
+        sink.reserve_payload(packed_len);
+        let (chunks16, rem16) = source.as_chunks::<16>();
+        for chunk in chunks16 {
+            let Some(packed) = pack_radix64_16(chunk, &self.inverse) else {
+                sink.truncate_payload(start_len);
+                return false;
+            };
+            sink.extend_payload(&packed);
+        }
+        let (chunks4, remainder) = rem16.as_chunks::<4>();
+        for chunk in chunks4 {
+            let Some(packed) = pack_radix64_4(chunk, &self.inverse) else {
+                sink.truncate_payload(start_len);
+                return false;
+            };
+            sink.extend_payload(&packed);
+        }
+        if !pack_radix64_tail(remainder, &self.inverse, sink) {
+            sink.truncate_payload(start_len);
+            return false;
         }
         true
     }
@@ -560,11 +802,11 @@ impl SkeletonTemplate {
     /// into `sink`, looking up each byte once and rolling back `sink` only if a variable byte falls
     /// outside `alphabet`.
     #[inline]
-    pub(crate) fn try_encode_row(
+    pub(crate) fn try_encode_row<S: PayloadSink>(
         &self,
         row: &[u8],
         alphabet: &Alphabet16,
-        sink: &mut impl PayloadSink,
+        sink: &mut S,
     ) -> bool {
         if row.len() != usize::from(self.total_len) {
             return false;
@@ -572,31 +814,42 @@ impl SkeletonTemplate {
         if !matches_constant_mask(row, &self.template_bytes, self.constant_mask) {
             return false;
         }
-        let start_len = sink.payload_len();
         let variable_len = usize::from(self.variable_len);
+        let packed_len = variable_len.div_ceil(2);
         let inverse = alphabet.inverse();
-        let mut variable_index = 0usize;
-        while variable_index + 1 < variable_len {
-            let low_nibble =
-                inverse[usize::from(row[usize::from(self.variable_positions[variable_index])])];
-            let high_nibble =
-                inverse[usize::from(row[usize::from(self.variable_positions[variable_index + 1])])];
-            if (low_nibble | high_nibble) == NO_DIGIT {
-                sink.truncate_payload(start_len);
+        let positions = &self.variable_positions[..variable_len];
+        if S::IS_COUNTING_ONLY {
+            let mut invalid = 0u8;
+            for &pos in positions {
+                invalid |= inverse[usize::from(row[usize::from(pos)])];
+            }
+            if invalid & 0x80 != 0 {
                 return false;
             }
-            sink.push_payload_byte(low_nibble | (high_nibble << 4));
-            variable_index += 2;
+            sink.advance_counting(packed_len);
+            return true;
         }
-        if variable_index < variable_len {
-            let nibble =
-                inverse[usize::from(row[usize::from(self.variable_positions[variable_index])])];
-            if nibble == NO_DIGIT {
-                sink.truncate_payload(start_len);
-                return false;
-            }
-            sink.push_payload_byte(nibble);
+        let mut buf = [0u8; 32];
+        let mut out_idx = 0usize;
+        let (pairs, rem) = positions.as_chunks::<2>();
+        let mut invalid = 0u8;
+        for &[p0, p1] in pairs {
+            let lo = inverse[usize::from(row[usize::from(p0)])];
+            let hi = inverse[usize::from(row[usize::from(p1)])];
+            invalid |= lo | hi;
+            buf[out_idx] = lo | (hi << 4);
+            out_idx += 1;
         }
+        if let &[p0] = rem {
+            let lo = inverse[usize::from(row[usize::from(p0)])];
+            invalid |= lo;
+            buf[out_idx] = lo;
+            out_idx += 1;
+        }
+        if invalid & 0x80 != 0 {
+            return false;
+        }
+        sink.extend_payload(&buf[..out_idx]);
         true
     }
 }
@@ -1393,7 +1646,7 @@ pub(crate) fn discover_radix64_sample(sample: &RadixSample<'_>) -> Option<Radix6
         (alphabet, false)
     };
 
-    let stats = radix_entropy_stats(sample, alphabet.inverse());
+    let stats = radix_entropy_stats(sample, &alphabet);
     let high_entropy = stats.is_high_entropy(RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN);
     Some(Radix64Candidate {
         alphabet: Box::new(alphabet),
@@ -1711,7 +1964,7 @@ mod tests {
         let refs: Vec<&[u8]> = storage.iter().map(Vec::as_slice).collect();
         let sample = RadixSample::from_rows(&refs);
         let alphabet = Alphabet16::from_mask(sample.byte_mask);
-        let stats = radix_entropy_stats(&sample, alphabet.inverse());
+        let stats = radix_entropy_stats(&sample, &alphabet);
         assert!(
             !stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
             "distribution-shifted block must not pass high-entropy gate: {stats:?}"
@@ -1827,5 +2080,70 @@ mod tests {
             ),
             "92% UUIDs + 1% outlier + 7% empty residuals must discover SkeletonNibble16"
         );
+    }
+
+    #[test]
+    fn chunked_radix_packers_roundtrip_and_rollback_every_length_and_exception_offset() {
+        use super::super::{decode_nibble16_scalar, decode_radix64_scalar};
+
+        let a16 = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+        let a64 = Alphabet64::from_digit_bytes(
+            *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        );
+        for len in 0..=40usize {
+            let row16: Vec<u8> = (0..len)
+                .map(|i| a16.digit_bytes()[(i * 7 + 3) % 16])
+                .collect();
+            let mut packed16 = vec![0xAAu8; 3];
+            assert!(a16.try_encode_row(&row16, &mut packed16));
+            let mut count16 = CountingPforSink {
+                payload_bytes: 0,
+                exception_data_bytes: 0,
+            };
+            assert!(a16.try_encode_row(&row16, &mut count16));
+            assert_eq!(packed16.len() - 3, count16.payload_len());
+            let mut decoded16 = vec![0u8; len];
+            decode_nibble16_scalar(&packed16[3..], len, &a16, &mut decoded16);
+            assert_eq!(decoded16, row16);
+
+            let row64: Vec<u8> = (0..len)
+                .map(|i| a64.digit_bytes()[(i * 13 + 5) % 64])
+                .collect();
+            let mut packed64 = vec![0xBBu8; 5];
+            assert!(a64.try_encode_row(&row64, &mut packed64));
+            let mut count64 = CountingPforSink {
+                payload_bytes: 0,
+                exception_data_bytes: 0,
+            };
+            assert!(a64.try_encode_row(&row64, &mut count64));
+            assert_eq!(packed64.len() - 5, count64.payload_len());
+            let mut decoded64 = vec![0u8; len];
+            decode_radix64_scalar(&packed64[5..], len, &a64, &mut decoded64);
+            assert_eq!(decoded64, row64);
+
+            for bad_pos in 0..len {
+                let mut bad16 = row16.clone();
+                bad16[bad_pos] = b'!';
+                let prev_len16 = packed16.len();
+                assert!(!a16.try_encode_row(&bad16, &mut packed16));
+                assert_eq!(
+                    packed16.len(),
+                    prev_len16,
+                    "nibble16 rollback len={len} pos={bad_pos}"
+                );
+                assert!(!a16.try_encode_row(&bad16, &mut count16));
+
+                let mut bad64 = row64.clone();
+                bad64[bad_pos] = b'!';
+                let prev_len64 = packed64.len();
+                assert!(!a64.try_encode_row(&bad64, &mut packed64));
+                assert_eq!(
+                    packed64.len(),
+                    prev_len64,
+                    "radix64 rollback len={len} pos={bad_pos}"
+                );
+                assert!(!a64.try_encode_row(&bad64, &mut count64));
+            }
+        }
     }
 }

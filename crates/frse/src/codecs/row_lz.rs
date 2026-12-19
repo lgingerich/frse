@@ -53,9 +53,14 @@ const SEED_SAMPLE_MAX_BYTES: usize = 96 * 1024;
 const SEED_ROW_CAP_BYTES: usize = 4096;
 
 #[inline(always)]
-fn hash4_bits(bytes: &[u8], pos: usize, bits: u32) -> usize {
+fn hash4_raw(bytes: &[u8], pos: usize) -> u32 {
     let w = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-    (w.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) >> (32 - bits)) as usize
+    w.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
+}
+
+#[inline(always)]
+fn hash4_slot(h: u32, bits: u32) -> usize {
+    (h >> (32 - bits)) as usize
 }
 
 #[inline(always)]
@@ -259,7 +264,7 @@ impl<'a> RowLzPayloadView<'a> {
 // Preset Dictionary Builder (Two-Occurrence Bidirectional Exact Substring Miner)
 // ================================================================================================
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct SeedSlot {
     fp: u32,
     count: u16,
@@ -317,8 +322,11 @@ fn extend_seed_pair<'a>(a: &'a [u8], pos_a: usize, b: &'a [u8], pos_b: usize) ->
     &a[la..ra]
 }
 
-fn mine_hot_seeds(sample: &[&[u8]]) -> Vec<SeedSlot> {
-    let mut table = vec![SeedSlot::EMPTY; SEED_SIZE];
+fn mine_hot_seeds(sample: &[&[u8]], table: &mut Vec<SeedSlot>) -> Vec<SeedSlot> {
+    if table.len() != SEED_SIZE {
+        table.resize(SEED_SIZE, SeedSlot::EMPTY);
+    }
+    table.fill(SeedSlot::EMPTY);
     for (ri, &row) in sample.iter().enumerate() {
         let mut p = 0usize;
         while p + 6 <= row.len() {
@@ -345,26 +353,34 @@ fn mine_hot_seeds(sample: &[&[u8]]) -> Vec<SeedSlot> {
             p += 2;
         }
     }
-    let mut hot: Vec<SeedSlot> = table.into_iter().filter(|s| s.count >= 3).collect();
+    let mut hot: Vec<SeedSlot> = table.iter().copied().filter(|s| s.count >= 3).collect();
     hot.sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.fp.cmp(&b.fp)));
     hot
 }
 
 /// Build a compact static preset dictionary (`<= budget.min(LZ_DICT_MAX_LEN)` bytes) of frequent
 /// exact repeated substrings across `rows` in `< 0.5 ms`, ordered coldest-first so the hottest
-/// phrases sit at the end of `dict` (smallest back-reference distance from `row[0]`).
-pub(crate) fn build_preset_dict<'a, R: RowSource<'a>>(rows: &R, budget: usize) -> Vec<u8> {
+/// phrases sit at the end of `dict` (smallest back-reference distance from `row[0]`), writing into
+/// `dict_out` and reusing `seed_table` / `dict_ht`.
+fn build_preset_dict_into<'a, R: RowSource<'a>>(
+    rows: &R,
+    budget: usize,
+    seed_table: &mut Vec<SeedSlot>,
+    dict_ht: &mut [[u16; 2]],
+    dict_out: &mut Vec<u8>,
+) {
+    dict_out.clear();
     let cap = budget.min(LZ_DICT_MAX_LEN);
     if cap < 64 {
-        return Vec::new();
+        return;
     }
     let sample = collect_dict_sample(rows);
     if sample.len() < 2 {
-        return Vec::new();
+        return;
     }
-    let hot = mine_hot_seeds(&sample);
+    let hot = mine_hot_seeds(&sample, seed_table);
     if hot.is_empty() {
-        return Vec::new();
+        return;
     }
     // Extend the hottest seeds and re-rank by estimated gross byte savings `count * (len - 3)`
     // so long repeated JSON/URL schemas outrank short 6-byte fragments.
@@ -386,10 +402,10 @@ pub(crate) fn build_preset_dict<'a, R: RowSource<'a>>(rows: &R, budget: usize) -
 
     let mut chosen: Vec<&[u8]> = Vec::with_capacity(256);
     let mut scratch_dict = Vec::with_capacity(cap.min(8192));
-    let mut dict_ht = vec![[0u16; 2]; DICT_HASH_SIZE];
+    dict_ht.fill([0u16; 2]);
     for (_, _, snippet) in candidates {
         if scratch_dict.len() + snippet.len() > cap
-            || is_covered_in_dict(&scratch_dict, &dict_ht, snippet)
+            || is_covered_in_dict(&scratch_dict, dict_ht, snippet)
         {
             continue;
         }
@@ -399,7 +415,7 @@ pub(crate) fn build_preset_dict<'a, R: RowSource<'a>>(rows: &R, budget: usize) -
         for off in 0..snippet.len().saturating_sub(3) {
             let abs = base + off;
             if abs + 4 <= scratch_dict.len() {
-                let b = &mut dict_ht[hash4_bits(&scratch_dict, abs, DICT_HASH_BITS)];
+                let b = &mut dict_ht[hash4_slot(hash4_raw(&scratch_dict, abs), DICT_HASH_BITS)];
                 b[1] = b[0];
                 b[0] = narrow::<u16, _>(abs + 1);
             }
@@ -409,15 +425,14 @@ pub(crate) fn build_preset_dict<'a, R: RowSource<'a>>(rows: &R, budget: usize) -
         }
     }
     if scratch_dict.len() < 32 {
-        return Vec::new();
+        return;
     }
     // Emit coldest-first so hottest snippets sit at the end of `dict` (closest to `row[0]`),
     // keeping them inside the 64 KiB LZ4 window even deep inside 32–60 KiB rows.
-    let mut dict = Vec::with_capacity(scratch_dict.len());
+    dict_out.reserve(scratch_dict.len());
     for snippet in chosen.into_iter().rev() {
-        dict.extend_from_slice(snippet);
+        dict_out.extend_from_slice(snippet);
     }
-    dict
 }
 
 fn is_covered_in_dict(scratch_dict: &[u8], dict_ht: &[[u16; 2]], snippet: &[u8]) -> bool {
@@ -425,7 +440,7 @@ fn is_covered_in_dict(scratch_dict: &[u8], dict_ht: &[[u16; 2]], snippet: &[u8])
     let mut hits = 0usize;
     let mut q = 0usize;
     while q + 4 <= snippet.len() {
-        let bucket = dict_ht[hash4_bits(snippet, q, DICT_HASH_BITS)];
+        let bucket = dict_ht[hash4_slot(hash4_raw(snippet, q), DICT_HASH_BITS)];
         let matched = bucket.iter().any(|&entry| {
             entry != 0 && {
                 let dpos = (entry - 1) as usize;
@@ -444,7 +459,7 @@ fn is_covered_in_dict(scratch_dict: &[u8], dict_ht: &[[u16; 2]], snippet: &[u8])
 // Fast 2-Way Dual-Hash LZ4 Row Encoder (O(1) Per-Row Reset, Zero-Alloc Per Row)
 // ================================================================================================
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct RowSlot {
     epoch: u32,
     pos: u32,
@@ -454,53 +469,110 @@ impl RowSlot {
     const EMPTY: Self = Self { epoch: 0, pos: 0 };
 }
 
-/// Reusable encoder state for compressing all rows of a page against a static `dict`.
-pub(crate) struct RowLzEncoder<'d> {
-    dict: &'d [u8],
+/// Reusable hash tables for [`RowLzEncoder`] and preset dictionary mining.
+#[derive(Debug)]
+struct RowLzTables {
     dict_ht: Vec<[u16; 2]>,
     row_ht: Vec<[RowSlot; 2]>,
+    seed_table: Vec<SeedSlot>,
     epoch: u32,
 }
 
-impl<'d> RowLzEncoder<'d> {
-    /// Build encoder tables once per page (`dict.len() <= LZ_DICT_MAX_LEN`).
+impl RowLzTables {
+    fn new() -> Self {
+        Self {
+            dict_ht: vec![[0u16; 2]; DICT_HASH_SIZE],
+            row_ht: vec![[RowSlot::EMPTY; 2]; ROW_HASH_SIZE],
+            seed_table: Vec::new(),
+            epoch: 0,
+        }
+    }
+}
+
+/// Caller-owned reusable workspace for `RowLz` preset dictionary mining and row encoding,
+/// eliminating per-page allocation of `dict_ht` (32 KiB), `row_ht` (64 KiB), `seed_table`
+/// (256 KiB), and the preset dictionary buffer.
+#[derive(Debug)]
+pub(crate) struct RowLzScratch {
+    tables: RowLzTables,
+    dict_buf: Vec<u8>,
+}
+
+impl RowLzScratch {
+    /// Allocate a reusable `RowLz` encoder scratch workspace.
     #[must_use]
-    pub(crate) fn new(dict: &'d [u8]) -> Self {
+    pub(crate) fn new() -> Self {
+        Self {
+            tables: RowLzTables::new(),
+            dict_buf: Vec::new(),
+        }
+    }
+
+    /// Mine a preset dictionary (`<= budget.min(LZ_DICT_MAX_LEN)` bytes) into internal scratch
+    /// storage and return it.
+    pub(crate) fn build_preset_dict<'a, R: RowSource<'a>>(
+        &mut self,
+        rows: &R,
+        budget: usize,
+    ) -> &[u8] {
+        build_preset_dict_into(
+            rows,
+            budget,
+            &mut self.tables.seed_table,
+            &mut self.tables.dict_ht,
+            &mut self.dict_buf,
+        );
+        &self.dict_buf
+    }
+
+    /// Build a [`RowLzEncoder`] bound to the dictionary produced by [`Self::build_preset_dict`],
+    /// reusing `row_ht` in `O(1)` via the persistent epoch counter.
+    #[must_use]
+    pub(crate) fn encoder(&mut self) -> RowLzEncoder<'_, '_> {
+        RowLzEncoder::with_tables(&self.dict_buf, &mut self.tables)
+    }
+}
+
+/// Reusable encoder state for compressing all rows of a page against a static `dict`.
+pub(crate) struct RowLzEncoder<'d, 's> {
+    dict: &'d [u8],
+    tables: &'s mut RowLzTables,
+}
+
+impl<'d, 's> RowLzEncoder<'d, 's> {
+    /// Prepare encoder tables once per page against `dict` (`dict.len() <= LZ_DICT_MAX_LEN`),
+    /// reusing `tables.dict_ht` and `tables.row_ht` without heap allocation.
+    #[must_use]
+    fn with_tables(dict: &'d [u8], tables: &'s mut RowLzTables) -> Self {
         assert!(
             dict.len() <= LZ_DICT_MAX_LEN,
             "RowLz preset dictionary exceeds 32 KiB limit"
         );
-        let mut dict_ht = vec![[0u16; 2]; DICT_HASH_SIZE];
         if dict.len() >= LZ_MIN_MATCH {
+            tables.dict_ht.fill([0u16; 2]);
             for pos in 0..=dict.len() - LZ_MIN_MATCH {
-                let b = &mut dict_ht[hash4_bits(dict, pos, DICT_HASH_BITS)];
+                let b = &mut tables.dict_ht[hash4_slot(hash4_raw(dict, pos), DICT_HASH_BITS)];
                 b[1] = b[0];
                 b[0] = narrow::<u16, _>(pos + 1);
             }
         }
-        Self {
-            dict,
-            dict_ht,
-            row_ht: vec![[RowSlot::EMPTY; 2]; ROW_HASH_SIZE],
-            epoch: 0,
-        }
+        Self { dict, tables }
     }
 
     #[inline]
     fn next_row_epoch(&mut self) -> u32 {
-        if self.epoch == u32::MAX {
-            self.row_ht.fill([RowSlot::EMPTY; 2]);
-            self.epoch = 1;
+        if self.tables.epoch == u32::MAX {
+            self.tables.row_ht.fill([RowSlot::EMPTY; 2]);
+            self.tables.epoch = 1;
         } else {
-            self.epoch += 1;
+            self.tables.epoch += 1;
         }
-        self.epoch
+        self.tables.epoch
     }
 
     #[inline(always)]
-    fn insert_row(&mut self, row: &[u8], pos: usize, epoch: u32) {
-        let h = hash4_bits(row, pos, ROW_HASH_BITS);
-        let b = &mut self.row_ht[h];
+    fn insert_row_hashed(&mut self, h: u32, pos: usize, epoch: u32) {
+        let b = &mut self.tables.row_ht[hash4_slot(h, ROW_HASH_BITS)];
         b[1] = b[0];
         b[0] = RowSlot {
             epoch,
@@ -509,12 +581,11 @@ impl<'d> RowLzEncoder<'d> {
     }
 
     #[inline(always)]
-    fn best_match_at(&self, row: &[u8], pos: usize, epoch: u32) -> (usize, usize) {
+    fn best_match_at(&self, row: &[u8], pos: usize, h: u32, epoch: u32) -> (usize, usize) {
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
 
-        let hr = hash4_bits(row, pos, ROW_HASH_BITS);
-        let rbucket = self.row_ht[hr];
+        let rbucket = self.tables.row_ht[hash4_slot(h, ROW_HASH_BITS)];
         for slot in rbucket {
             if slot.epoch != epoch {
                 continue;
@@ -530,9 +601,8 @@ impl<'d> RowLzEncoder<'d> {
             }
         }
 
-        if !self.dict.is_empty() {
-            let hd = hash4_bits(row, pos, DICT_HASH_BITS);
-            let dbucket = self.dict_ht[hd];
+        if self.dict.len() >= LZ_MIN_MATCH {
+            let dbucket = self.tables.dict_ht[hash4_slot(h, DICT_HASH_BITS)];
             for entry in dbucket {
                 if entry == 0 {
                     continue;
@@ -571,8 +641,9 @@ impl<'d> RowLzEncoder<'d> {
         let mut pos = 0usize;
 
         while pos <= limit {
-            let (mut mlen, mut mdist) = self.best_match_at(row, pos, epoch);
-            self.insert_row(row, pos, epoch);
+            let h = hash4_raw(row, pos);
+            let (mut mlen, mut mdist) = self.best_match_at(row, pos, h, epoch);
+            self.insert_row_hashed(h, pos, epoch);
 
             if mlen < LZ_MIN_MATCH {
                 // LZ4 skip-step acceleration on incompressible runs (>64 B literals).
@@ -581,10 +652,11 @@ impl<'d> RowLzEncoder<'d> {
             }
             // One-step lazy match check for medium matches (< 24 B): improves ratio ~3-5%.
             if mlen < 24 && pos < limit {
-                let (next_len, next_dist) = self.best_match_at(row, pos + 1, epoch);
+                let next_h = hash4_raw(row, pos + 1);
+                let (next_len, next_dist) = self.best_match_at(row, pos + 1, next_h, epoch);
                 if next_len >= mlen + 2 {
                     pos += 1;
-                    self.insert_row(row, pos, epoch);
+                    self.insert_row_hashed(next_h, pos, epoch);
                     mlen = next_len;
                     mdist = next_dist;
                 }
@@ -593,7 +665,8 @@ impl<'d> RowLzEncoder<'d> {
             emit_sequence(&row[anchor..pos], mdist, mlen, out);
             let next_pos = pos + mlen;
             if next_pos <= limit && mlen >= 6 {
-                self.insert_row(row, next_pos - 2, epoch);
+                let tail_pos = next_pos - 2;
+                self.insert_row_hashed(hash4_raw(row, tail_pos), tail_pos, epoch);
             }
             pos = next_pos;
             anchor = pos;
@@ -669,7 +742,6 @@ fn copy_overlap(out: &mut [u8], dst: usize, src: usize, len: usize) {
 /// Safe-Rust 16B/8B/4B wildcard copy from an external slice (`comp` or `dict`) into `out`,
 /// avoiding libc `memcpy` call overhead on short 1–48 B runs (including snippets at the very end
 /// of the preset dictionary where `sp + 16 > src.len()`) while keeping strict bounds safety.
-#[inline(always)]
 fn copy_wild_external(out: &mut [u8], op: usize, src: &[u8], sp: usize, len: usize) {
     if len <= 16 {
         if op + 16 <= out.len() && sp + 16 <= src.len() {
@@ -1058,13 +1130,14 @@ mod tests {
             .collect();
         let refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
         let src = SliceRows::new(&refs, None).expect("slice rows");
-        let dict = build_preset_dict(&src, 4096);
+        let mut scratch = RowLzScratch::new();
+        let dict = scratch.build_preset_dict(&src, 4096).to_vec();
         assert!(
             !dict.is_empty(),
             "repeated JSON keys should produce a preset dict"
         );
 
-        let mut enc = RowLzEncoder::new(&dict);
+        let mut enc = scratch.encoder();
         let mut comp = Vec::new();
         let mut out = Vec::new();
         let mut total_raw = 0usize;
@@ -1106,7 +1179,8 @@ mod tests {
             );
         }
         let dict = b"https://cdn.example.org/assets/bundle.js";
-        let mut enc = RowLzEncoder::new(dict);
+        let mut tables = RowLzTables::new();
+        let mut enc = RowLzEncoder::with_tables(dict, &mut tables);
         let mut comp = Vec::new();
         enc.encode_row(&giant, &mut comp);
         validate_row_lz(dict.len(), &comp, giant.len(), true, None).expect("valid giant");
@@ -1141,5 +1215,42 @@ mod tests {
             .is_err()
         );
         assert!(validate_row_lz(non_ascii_dict.len(), &bad_ascii_ref, 6, false, None).is_ok());
+    }
+
+    #[test]
+    fn row_lz_scratch_reuse_across_full_empty_and_short_dicts_has_no_stale_refs() {
+        let mut scratch = RowLzScratch::new();
+        let page1_owned: Vec<Vec<u8>> = (0..32)
+            .map(|i| {
+                format!("{{\"shared_schema_key\":\"value_{i:04}_payload_repeat\"}}").into_bytes()
+            })
+            .collect();
+        let page1_refs: Vec<&[u8]> = page1_owned.iter().map(Vec::as_slice).collect();
+        let src1 = SliceRows::new(&page1_refs, None).expect("page1");
+        let dict1 = scratch.build_preset_dict(&src1, 4096).to_vec();
+        assert!(!dict1.is_empty());
+        let mut comp = Vec::new();
+        {
+            let mut enc = scratch.encoder();
+            for &row in &page1_refs {
+                comp.clear();
+                enc.encode_row(row, &mut comp);
+                validate_row_lz(dict1.len(), &comp, row.len(), true, None).expect("page1 valid");
+            }
+        }
+        // Reuse the exact same scratch tables with a 3-byte dict (< LZ_MIN_MATCH) and empty dict
+        // on rows containing the exact bytes from page1's dict: must emit zero stale dict refs.
+        for short_dict in [&b""[..], &b"abc"[..]] {
+            let mut enc = RowLzEncoder::with_tables(short_dict, &mut scratch.tables);
+            for &row in &page1_refs {
+                comp.clear();
+                enc.encode_row(row, &mut comp);
+                validate_row_lz(short_dict.len(), &comp, row.len(), true, None)
+                    .expect("short-dict valid without stale dict_ht refs");
+                let mut out = vec![0u8; row.len()];
+                decode_row_lz(short_dict, &comp, &mut out);
+                assert_eq!(out.as_slice(), row);
+            }
+        }
     }
 }
