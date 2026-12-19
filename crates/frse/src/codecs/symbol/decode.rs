@@ -368,6 +368,175 @@ impl SymbolTable {
         let _ = self.decode_stream(emitter, payload, rest_tokens, &mut target[written_prefix..]);
     }
 
+    /// Single-pass direct-to-output prefixed row decoder for `const_prefix`-framed rows with
+    /// `LongPrefix`es or longer average bodies (`> 32 B`), hoisting `SymbolWidth`, `U12` tier,
+    /// `len_max <= 8`, and `has_long_prefixes` once across the entire range.
+    #[inline]
+    pub(crate) fn decode_prefixed_direct_simd<S: Simd>(
+        &self,
+        simd: S,
+        (payload, cp): (&[u8], &[u8]),
+        (output, row_offsets): (&mut [u8], &[u32]),
+        next_group: impl FnMut(&mut [usize; 65]) -> usize,
+    ) {
+        if self.has_long_prefixes() {
+            self.decode_prefixed_direct_dispatch::<S, true>(
+                simd,
+                (payload, cp),
+                (output, row_offsets),
+                next_group,
+            );
+        } else {
+            self.decode_prefixed_direct_dispatch::<S, false>(
+                simd,
+                (payload, cp),
+                (output, row_offsets),
+                next_group,
+            );
+        }
+    }
+
+    #[inline]
+    fn decode_prefixed_direct_dispatch<S: Simd, const HAS_LP: bool>(
+        &self,
+        simd: S,
+        (payload, cp): (&[u8], &[u8]),
+        out: (&mut [u8], &[u32]),
+        next_group: impl FnMut(&mut [usize; 65]) -> usize,
+    ) {
+        let emitter = SimdEmitter(simd);
+        match self.width {
+            SymbolWidth::U8 => {
+                if self.len_max <= 8 {
+                    self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                        simd,
+                        (payload, cp),
+                        out,
+                        next_group,
+                        #[inline(always)]
+                        |toks, dst| {
+                            let _ = self.decode_u8_stream_store(U8Store64, &payload[toks], dst);
+                        },
+                    );
+                } else {
+                    self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                        simd,
+                        (payload, cp),
+                        out,
+                        next_group,
+                        #[inline(always)]
+                        |toks, dst| {
+                            let _ = self.decode_u8_stream_store(
+                                emitter.u8_store_128(),
+                                &payload[toks],
+                                dst,
+                            );
+                        },
+                    );
+                }
+            }
+            SymbolWidth::U12 => {
+                dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                    if self.len_max <= 8 {
+                        self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                            simd,
+                            (payload, cp),
+                            out,
+                            next_group,
+                            #[inline(always)]
+                            |toks, dst| {
+                                let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
+                                    U12Store64, payload, toks, dst,
+                                );
+                            },
+                        );
+                    } else {
+                        self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                            simd,
+                            (payload, cp),
+                            out,
+                            next_group,
+                            #[inline(always)]
+                            |toks, dst| {
+                                let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
+                                    emitter.u12_store_128(),
+                                    payload,
+                                    toks,
+                                    dst,
+                                );
+                            },
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn decode_prefixed_direct_inner<S: Simd, const HAS_LP: bool>(
+        &self,
+        simd: S,
+        (payload, cp): (&[u8], &[u8]),
+        (output, row_offsets): (&mut [u8], &[u32]),
+        mut next_group: impl FnMut(&mut [usize; 65]) -> usize,
+        mut decode_body: impl FnMut(Range<usize>, &mut [u8]),
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let emitter = SimdEmitter(simd);
+                let cp_vec = (1..=16).contains(&cp.len()).then(|| {
+                    let mut pad = [0u8; 16];
+                    pad[..cp.len()].copy_from_slice(cp);
+                    u8x16::from_slice(simd, &pad)
+                });
+                let mut tok_offs = [0usize; 65];
+                let mut out_idx = 0usize;
+                while let count = next_group(&mut tok_offs)
+                    && count > 0
+                {
+                    for idx in 0..count {
+                        let row_start = row_offsets[out_idx] as usize;
+                        let row_end = row_offsets[out_idx + 1] as usize;
+                        out_idx += 1;
+                        if row_end <= row_start {
+                            continue;
+                        }
+                        if let Some(vec) = cp_vec
+                            && row_start + 16 <= output.len()
+                        {
+                            vec.store_slice(&mut output[row_start..row_start + 16]);
+                        } else if !cp.is_empty() {
+                            output[row_start..row_start + cp.len()].copy_from_slice(cp);
+                        }
+                        let body_start = row_start + cp.len();
+                        if row_end <= body_start || self.body_count == 0 {
+                            continue;
+                        }
+                        let toks = tok_offs[idx]..tok_offs[idx + 1];
+                        if toks.is_empty() {
+                            continue;
+                        }
+                        let (lp_written, rest_tokens) = if HAS_LP {
+                            self.decode_prefix_long_token0(
+                                emitter,
+                                payload,
+                                toks,
+                                &mut output[body_start..row_end],
+                            )
+                        } else {
+                            (0, toks)
+                        };
+                        if rest_tokens.is_empty() {
+                            continue;
+                        }
+                        decode_body(rest_tokens, &mut output[body_start + lp_written..]);
+                    }
+                }
+            },
+        );
+    }
+
     /// Read a single token code (`U8` or `U12`) at `token_index` from `payload`.
     #[inline(always)]
     #[must_use]

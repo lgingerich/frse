@@ -1113,17 +1113,12 @@ fn unpack_deltas_octet<const W: usize>(packed: &[u8], out: &mut [u32]) {
     padded[..packed.len()].copy_from_slice(packed);
     let (chunks, tail) = out.as_chunks_mut::<8>();
     for (octet_idx, chunk) in chunks.iter_mut().enumerate() {
-        let b = octet_idx * W;
-        let word = u64::from_le_bytes([
-            padded[b],
-            padded[b + 1],
-            padded[b + 2],
-            padded[b + 3],
-            padded[b + 4],
-            padded[b + 5],
-            padded[b + 6],
-            padded[b + 7],
-        ]);
+        let byte_offset = octet_idx * W;
+        let word = u64::from_le_bytes(
+            *padded[byte_offset..]
+                .first_chunk::<8>()
+                .expect("count <= 64 and W <= 7 keeps every octet + 8 bytes within 64B"),
+        );
         chunk[0] = low_u32(word & mask);
         chunk[1] = low_u32((word >> W) & mask);
         chunk[2] = low_u32((word >> (W * 2)) & mask);
@@ -1134,17 +1129,12 @@ fn unpack_deltas_octet<const W: usize>(packed: &[u8], out: &mut [u32]) {
         chunk[7] = low_u32((word >> (W * 7)) & mask);
     }
     if !tail.is_empty() {
-        let b = chunks.len() * W;
-        let mut word = u64::from_le_bytes([
-            padded[b],
-            padded[b + 1],
-            padded[b + 2],
-            padded[b + 3],
-            padded[b + 4],
-            padded[b + 5],
-            padded[b + 6],
-            padded[b + 7],
-        ]);
+        let byte_offset = chunks.len() * W;
+        let mut word = u64::from_le_bytes(
+            *padded[byte_offset..]
+                .first_chunk::<8>()
+                .expect("tail octet + 8 bytes fits within 64B"),
+        );
         for slot in tail {
             *slot = low_u32(word & mask);
             word >>= W;

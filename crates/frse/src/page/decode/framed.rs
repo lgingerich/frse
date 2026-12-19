@@ -656,8 +656,16 @@ fn scatter_prefixed_tile<S: Simd>(
     );
 }
 
+/// Maximum average decoded body bytes per row for which the 2-pass L1D-tiled 2-half batch decode +
+/// SIMD scatter beats single-pass per-row decoding. Derived from `scatter_prefixed_tile`'s 32B
+/// SIMD register copy ceiling: when `avg_body <= 32 B` (timestamps/IDs/short codes), scatter runs
+/// in 1–2 register stores with zero `memcpy` and eliminates per-row `TOK_LENS` unpacking + short-
+/// row quad branch mispredicts; above 32 B (or with token-0 `LongPrefix`es), single-pass direct
+/// decode runs full 4-token quads per row without copying bodies twice.
+const PREFIXED_TILED_AVG_BODY_MAX: usize = 32;
+
 #[inline]
-pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
+fn decode_direct_symbol_prefixed_tiled<S: Simd>(
     simd: S,
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
     cp: &[u8],
@@ -666,9 +674,6 @@ pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
     body_scratch: &mut Vec<u8>,
 ) {
     let n = range.end - range.start;
-    if n == 0 {
-        return;
-    }
     let mut rel = 0usize;
     while rel < n {
         let (rel_end, tile_body, midpoint) = plan_prefixed_tile(out.row_offsets, cp.len(), rel);
@@ -714,6 +719,48 @@ pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
         }
         rel = rel_end;
     }
+}
+
+#[inline]
+pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
+    simd: S,
+    (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+    body_scratch: &mut Vec<u8>,
+) {
+    let n = range.end - range.start;
+    if n == 0 {
+        return;
+    }
+    let total_out = out.row_offsets[n] as usize;
+    let use_tiled = !table.has_long_prefixes()
+        && n >= 2
+        && total_out <= n.saturating_mul(cp.len() + PREFIXED_TILED_AVG_BODY_MAX);
+    if use_tiled {
+        decode_direct_symbol_prefixed_tiled(simd, (table, sym_view), cp, range, out, body_scratch);
+        return;
+    }
+    let mut cur_row = range.start;
+    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    table.decode_prefixed_direct_simd(
+        simd,
+        (sym_view.stream, cp),
+        (out.output, out.row_offsets),
+        |tok_offs| {
+            if cur_row >= range.end {
+                return 0;
+            }
+            let g = cur_row >> 6;
+            let lane = cur_row & 63;
+            let glen = sym_view.unpack_group_tok_offsets(g, &mut raw_offs);
+            let take = (glen - lane).min(range.end - cur_row);
+            tok_offs[..=take].copy_from_slice(&raw_offs[lane..=lane + take]);
+            cur_row += take;
+            take
+        },
+    );
 }
 
 #[derive(Clone, Copy)]

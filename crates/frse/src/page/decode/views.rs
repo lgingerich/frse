@@ -13,7 +13,7 @@ use super::whole_dict::{FlatDictSlice, copy_flat_entry};
 use super::{PageDecoder, RangeOut, unpack_all_offsets};
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::row_lz::RowLzPayloadView;
-use crate::codecs::symbol::SymbolTable;
+use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout};
 use crate::page::repr::{
@@ -31,13 +31,17 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 
 /// Tile row cap for `range_views`: multiple of both `PACKED_GROUP_SIZE` (64) and
 /// `DELTA16_GROUP_SIZE` (16) so every tile aligns cleanly with packed groups and `Delta16` reset
-/// boundaries while keeping stack offsets tiny (`513 * 4 B = 2 KiB`).
-pub(super) const VIEW_TILE_ROWS: usize = 512;
+/// boundaries while keeping stack offsets tiny (`1025 * 4 B = 4 KiB`).
+pub(super) const VIEW_TILE_ROWS: usize = 1024;
 
-/// Target L1d working-set ceiling for view tiles (`8 KiB` keeps `u12_meta (16K) + active
-/// u12_bytes (~24K) + tile_out (8K) + tile_offs (2K) + out_views (8K) <= 58 KiB < 64 KiB`
-/// Graviton4/x86 L1d so decoded bytes remain L1d-hot when `push_views_from_tile` reads them).
-const VIEW_TILE_MAX_BYTES: usize = 8 * 1024;
+/// Default L1d working-set ceiling for view tiles (`16 KiB` for `WholeDictionary`/`Raw`/`Radix`/
+/// `U8` Symbol where lookup tables are `<= 4 KiB`).
+const VIEW_TILE_MAX_BYTES: usize = 16 * 1024;
+
+/// Tighter L1d view-tile ceiling for `U12` Symbol tables (`8 KiB`), keeping
+/// `u12_meta (16K) + active u12_bytes (~24K) + tile_out (8K) + tile_offs (4K) + out_views (8K) <= 60 KiB`
+/// inside Graviton4's 64 KiB L1d.
+const U12_VIEW_TILE_MAX_BYTES: usize = 8 * 1024;
 
 // Inline-only pages (`len <= 12` for every row) always fit a full `VIEW_TILE_ROWS` tile inside
 // a reusable stack scratch buffer of size `VIEW_TILE_MAX_BYTES + SIMD_SLOP`.
@@ -792,6 +796,7 @@ fn fill_symbol_view_tile_offsets(
     row_lens: IndexedPackedU32<'_>,
     cur: &mut usize,
     range_end: usize,
+    tile_max_bytes: usize,
     tile_offsets: &mut [u32; VIEW_TILE_ROWS + 1],
 ) -> Result<(usize, u32), FrseError> {
     let mut tile_rows = 0usize;
@@ -814,7 +819,7 @@ fn fill_symbol_view_tile_offsets(
             tile_offsets[tile_rows] = tile_bytes;
         }
         *cur += take;
-        if tile_bytes as usize >= VIEW_TILE_MAX_BYTES {
+        if tile_bytes as usize >= tile_max_bytes {
             break;
         }
     }
@@ -830,6 +835,11 @@ fn decode_direct_symbol_views(
     range: Range<usize>,
     mut views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
+    let tile_max_bytes = if table.width() == SymbolWidth::U12 {
+        U12_VIEW_TILE_MAX_BYTES
+    } else {
+        VIEW_TILE_MAX_BYTES
+    };
     let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
     let mut has_outlined = false;
     let mut write_off = 0usize;
@@ -838,8 +848,13 @@ fn decode_direct_symbol_views(
     dispatch!(Level::new(), simd => {
         while cur < range.end {
             let tile_start = cur;
-            let (tile_rows, tile_bytes) =
-                fill_symbol_view_tile_offsets(row_lens, &mut cur, range.end, &mut tile_offsets)?;
+            let (tile_rows, tile_bytes) = fill_symbol_view_tile_offsets(
+                row_lens,
+                &mut cur,
+                range.end,
+                tile_max_bytes,
+                &mut tile_offsets,
+            )?;
             let written = tile_bytes as usize;
             has_outlined |= views_out.decode_tile(
                 &mut write_off,
