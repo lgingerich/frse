@@ -453,8 +453,9 @@ fn probe_row_lz_direct_strided<'a>(
         return None;
     }
     let src = SliceRows::new_at(&slices, None, 0).expect("sampled RowLz slices valid");
-    let dict_len = row_lz.build_preset_dict(&src, dict_budget).len();
-    let mut enc = row_lz.encoder();
+    let prepared = row_lz.prepare_dict(&src, dict_budget);
+    let dict_len = prepared.dict().len();
+    let mut enc = prepared.into_encoder();
     let mut comp_buf = Vec::new();
     let mut comp_offsets = Vec::with_capacity(slices.len() + 1);
     let mut est_comp_sum = 0.0f64;
@@ -570,8 +571,9 @@ impl FramedEvalCtx<'_, '_> {
         let (dict_len, scaled_stream, comp_offsets) = if let Some((orig, cp_len)) = orig_direct {
             probe_row_lz_direct_strided(orig, cp_len, target_bytes, dict_budget, row_lz)?
         } else {
-            let dict_len = row_lz.build_preset_dict(residual_rows, dict_budget).len();
-            let mut enc = row_lz.encoder();
+            let prepared = row_lz.prepare_dict(residual_rows, dict_budget);
+            let dict_len = prepared.dict().len();
+            let mut enc = prepared.into_encoder();
             let mut comp_buf = Vec::new();
             let mut comp_offsets = Vec::with_capacity(residual_rows.len() + 1);
             let mut stream_len = 0usize;

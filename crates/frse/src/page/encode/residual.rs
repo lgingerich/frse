@@ -1250,7 +1250,8 @@ fn try_emit_row_lz_into_inner<'a>(
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let (row_lz, comp_offsets, payload) = scratch.row_lz_parts_mut();
     let dict_budget = (total_residual_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
-    let dict = row_lz.build_preset_dict(residuals, dict_budget);
+    let prepared = row_lz.prepare_dict(residuals, dict_budget);
+    let dict = prepared.dict();
     let hdr_len = wire_cost::row_lz_residual_wire_len(dict.len(), 0, 0);
     if hdr_len >= effective_ceiling {
         return Ok(None);
@@ -1264,7 +1265,7 @@ fn try_emit_row_lz_into_inner<'a>(
     payload.extend_from_slice(&0u32.to_le_bytes());
     let stream_start = payload.len();
 
-    let mut enc = row_lz.encoder();
+    let mut enc = prepared.into_encoder();
     comp_offsets.clear();
     comp_offsets.reserve(residuals.len() + 1);
     let mut all_ascii = true;

@@ -498,6 +498,29 @@ pub(crate) struct RowLzScratch {
     dict_buf: Vec<u8>,
 }
 
+/// Typestate handle returned by [`RowLzScratch::prepare_dict`], proving that the preset dictionary
+/// has been mined for the current page before constructing a [`RowLzEncoder`].
+#[derive(Debug)]
+pub(crate) struct PreparedRowLzDict<'s> {
+    scratch: &'s mut RowLzScratch,
+}
+
+impl<'s> PreparedRowLzDict<'s> {
+    /// Borrow the mined preset dictionary bytes (`<= budget.min(LZ_DICT_MAX_LEN)`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn dict(&self) -> &[u8] {
+        &self.scratch.dict_buf
+    }
+
+    /// Consume this handle and build a [`RowLzEncoder`] bound to the prepared dictionary,
+    /// reusing `row_ht` in `O(1)` via the persistent epoch counter.
+    #[must_use]
+    pub(crate) fn into_encoder(self) -> RowLzEncoder<'s, 's> {
+        RowLzEncoder::with_tables(&self.scratch.dict_buf, &mut self.scratch.tables)
+    }
+}
+
 impl RowLzScratch {
     /// Allocate a reusable `RowLz` encoder scratch workspace.
     #[must_use]
@@ -509,12 +532,14 @@ impl RowLzScratch {
     }
 
     /// Mine a preset dictionary (`<= budget.min(LZ_DICT_MAX_LEN)` bytes) into internal scratch
-    /// storage and return it.
-    pub(crate) fn build_preset_dict<'a>(
+    /// storage and return a [`PreparedRowLzDict`] handle to inspect the dictionary or build an
+    /// encoder.
+    #[must_use]
+    pub(crate) fn prepare_dict<'a>(
         &mut self,
         rows: &dyn RowSource<'a>,
         budget: usize,
-    ) -> &[u8] {
+    ) -> PreparedRowLzDict<'_> {
         build_preset_dict_into(
             rows,
             budget,
@@ -522,14 +547,7 @@ impl RowLzScratch {
             &mut self.tables.dict_ht,
             &mut self.dict_buf,
         );
-        &self.dict_buf
-    }
-
-    /// Build a [`RowLzEncoder`] bound to the dictionary produced by [`Self::build_preset_dict`],
-    /// reusing `row_ht` in `O(1)` via the persistent epoch counter.
-    #[must_use]
-    pub(crate) fn encoder(&mut self) -> RowLzEncoder<'_, '_> {
-        RowLzEncoder::with_tables(&self.dict_buf, &mut self.tables)
+        PreparedRowLzDict { scratch: self }
     }
 }
 
@@ -1131,13 +1149,14 @@ mod tests {
         let refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
         let src = SliceRows::new(&refs, None).expect("slice rows");
         let mut scratch = RowLzScratch::new();
-        let dict = scratch.build_preset_dict(&src, 4096).to_vec();
+        let prepared = scratch.prepare_dict(&src, 4096);
+        let dict = prepared.dict().to_vec();
         assert!(
             !dict.is_empty(),
             "repeated JSON keys should produce a preset dict"
         );
 
-        let mut enc = scratch.encoder();
+        let mut enc = prepared.into_encoder();
         let mut comp = Vec::new();
         let mut out = Vec::new();
         let mut total_raw = 0usize;
@@ -1227,11 +1246,12 @@ mod tests {
             .collect();
         let page1_refs: Vec<&[u8]> = page1_owned.iter().map(Vec::as_slice).collect();
         let src1 = SliceRows::new(&page1_refs, None).expect("page1");
-        let dict1 = scratch.build_preset_dict(&src1, 4096).to_vec();
+        let prepared = scratch.prepare_dict(&src1, 4096);
+        let dict1 = prepared.dict().to_vec();
         assert!(!dict1.is_empty());
         let mut comp = Vec::new();
         {
-            let mut enc = scratch.encoder();
+            let mut enc = prepared.into_encoder();
             for &row in &page1_refs {
                 comp.clear();
                 enc.encode_row(row, &mut comp);
