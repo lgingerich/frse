@@ -336,7 +336,8 @@ pub(super) fn normalize_validity_at(
             detail: "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
         });
     }
-    let (out, valid_count) = extract_shifted_validity_bytes(raw, byte_offset, bit_shift, row_count);
+    let mut out = Vec::new();
+    let valid_count = extract_validity_range(raw, narrow(bit_offset), row_count as usize, &mut out);
     let null_count = row_count - narrow::<u32, _>(valid_count);
     if null_count == 0 {
         return Ok((None, 0));
@@ -344,33 +345,57 @@ pub(super) fn normalize_validity_at(
     Ok((Some(out), null_count))
 }
 
-fn extract_shifted_validity_bytes(
-    raw: &[u8],
-    byte_offset: usize,
-    bit_shift: usize,
-    row_count: u32,
-) -> (Vec<u8>, u64) {
-    let out_bytes_len = (row_count as usize).div_ceil(8);
-    let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
+/// Extract `count` LSB-first validity bits from `src` starting at `bit_offset` into `out`
+/// (clearing `out` first and masking trailing bits past `count`), returning the exact count of
+/// set (`1`) bits in a single pass.
+///
+/// Caller must guarantee `bit_offset + count <= src.len() * 8`.
+pub(crate) fn extract_validity_range(
+    src: &[u8],
+    bit_offset: usize,
+    count: usize,
+    out: &mut Vec<u8>,
+) -> u64 {
+    out.clear();
+    if count == 0 {
+        return 0;
+    }
+    let out_bytes_len = count.div_ceil(8);
+    let byte_offset = bit_offset >> BYTE_SHIFT;
+    let bit_shift = bit_offset & BYTE_BIT_MASK;
+    let tail_bits = count & BYTE_BIT_MASK;
     let tail_mask = if tail_bits != 0 {
         (1u8 << tail_bits) - 1
     } else {
         u8::MAX
     };
     let full_bytes = out_bytes_len - 1;
+    out.resize(out_bytes_len, 0);
+    let mut valid_count = 0u64;
+    if bit_shift == 0 {
+        out.copy_from_slice(&src[byte_offset..byte_offset + out_bytes_len]);
+        out[full_bytes] &= tail_mask;
+        let (words, remainder) = out[..full_bytes].as_chunks::<8>();
+        for &word in words {
+            valid_count += u64::from(u64::from_le_bytes(word).count_ones());
+        }
+        for &byte in remainder {
+            valid_count += u64::from(byte.count_ones());
+        }
+        valid_count += u64::from(out[full_bytes].count_ones());
+        return valid_count;
+    }
     let rshift = BITMAP_WORD_BITS - bit_shift;
     let inv_shift = 8 - bit_shift;
-    let mut out = vec![0u8; out_bytes_len];
-    let mut valid_count = 0u64;
     let mut dst_off = 0usize;
-    while dst_off + 8 <= full_bytes && byte_offset + dst_off + 9 <= raw.len() {
+    while dst_off + 8 <= full_bytes && byte_offset + dst_off + 9 <= src.len() {
         let sb = byte_offset + dst_off;
         let lo = u64::from_le_bytes(
-            *raw[sb..]
+            *src[sb..]
                 .first_chunk::<8>()
-                .expect("sb + 9 <= raw.len() guarantees an 8-byte chunk"),
+                .expect("sb + 9 <= src.len() guarantees an 8-byte chunk"),
         );
-        let hi = u64::from(raw[sb + 8]);
+        let hi = u64::from(src[sb + 8]);
         let word = (lo >> bit_shift) | (hi << rshift);
         valid_count += u64::from(word.count_ones());
         out[dst_off..dst_off + 8].copy_from_slice(&word.to_le_bytes());
@@ -378,20 +403,22 @@ fn extract_shifted_validity_bytes(
     }
     while dst_off < full_bytes {
         let sb = byte_offset + dst_off;
-        let lo = raw[sb] >> bit_shift;
-        let hi = raw.get(sb + 1).map_or(0, |&b| b << inv_shift);
+        let lo = src[sb] >> bit_shift;
+        // Final source byte may have no successor when all remaining bits sit within `src[sb]`.
+        let hi = src.get(sb + 1).map_or(0, |&b| b << inv_shift);
         let byte = lo | hi;
         valid_count += u64::from(byte.count_ones());
         out[dst_off] = byte;
         dst_off += 1;
     }
     let last_sb = byte_offset + full_bytes;
-    let last_lo = raw[last_sb] >> bit_shift;
-    let last_hi = raw.get(last_sb + 1).map_or(0, |&b| b << inv_shift);
+    let last_lo = src[last_sb] >> bit_shift;
+    // The final partial byte may sit wholly within `src[last_sb]` with no successor byte in `src`.
+    let last_hi = src.get(last_sb + 1).map_or(0, |&b| b << inv_shift);
     let last_byte = (last_lo | last_hi) & tail_mask;
     valid_count += u64::from(last_byte.count_ones());
     out[full_bytes] = last_byte;
-    (out, valid_count)
+    valid_count
 }
 
 /// Count `NULL` (`0`) bits in a validity bitmap of at least `ceil(row_count / 8)` bytes,

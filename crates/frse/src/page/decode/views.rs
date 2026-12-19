@@ -269,7 +269,11 @@ pub(super) fn compact_masked_tile_views(
                 continue;
             }
             if inline_only {
-                assert!(len <= 12, "inline-only masked tile row must be <= 12 bytes");
+                if len > 12 {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "inline-only masked tile row exceeds 12 bytes",
+                    });
+                }
                 out_views.push(make_inline_view_padded(tile_data, s, len));
                 continue;
             }
@@ -435,7 +439,11 @@ pub(super) fn decode_range_views_inline_scratch(
             views: out_views,
         },
     )?;
-    debug_assert!(!has_outlined);
+    if has_outlined {
+        return Err(FrseError::CorruptBlock {
+            detail: "inline-only view range contained out-of-line row",
+        });
+    }
     Ok(())
 }
 
@@ -749,23 +757,45 @@ fn measure_gather_views(
     Ok((total, has_outlined))
 }
 
-pub(super) fn decode_indices_views_framed(
+#[derive(Clone, Copy)]
+enum FramedGatherViewsMode {
+    Replace,
+    Append { inline_only: bool },
+}
+
+fn decode_indices_views_framed_impl(
     fp: FramedPage<'_>,
     out: IndicesViewsOut<'_>,
+    mode: FramedGatherViewsMode,
 ) -> Result<bool, FrseError> {
+    if out.row_ids.is_empty() {
+        return Ok(false);
+    }
     if matches!(fp.layout.residuals, ResidualLayout::Empty) {
-        out.views.resize(out.row_ids.len(), 0u128);
+        out.views.resize(out.views.len() + out.row_ids.len(), 0u128);
         return Ok(false);
     }
     let lens = fp.row_lens()?;
     let validity = fp.validity();
     let (total_bytes, has_outlined) = measure_gather_views(validity, lens, out.row_ids)?;
     if total_bytes == 0 {
-        out.views.resize(out.row_ids.len(), 0u128);
+        out.views.resize(out.views.len() + out.row_ids.len(), 0u128);
         return Ok(false);
     }
+    let use_inline_only = match mode {
+        FramedGatherViewsMode::Replace => !has_outlined,
+        FramedGatherViewsMode::Append { inline_only: true } => {
+            if has_outlined {
+                return Err(FrseError::CorruptBlock {
+                    detail: "inline-only gather tile contained out-of-line row",
+                });
+            }
+            true
+        }
+        FramedGatherViewsMode::Append { inline_only: false } => false,
+    };
     let plens = fp.delta16_prefix_lens()?;
-    if !has_outlined {
+    if use_inline_only {
         decode_framed_targets(
             fp,
             lens,
@@ -782,7 +812,15 @@ pub(super) fn decode_indices_views_framed(
         )?;
         return Ok(false);
     }
-    with_slop_vec(out.output, 0, total_bytes, |buf| {
+    let base = match mode {
+        FramedGatherViewsMode::Replace => 0,
+        FramedGatherViewsMode::Append { .. } => {
+            let base = out.output.len();
+            let _ = checked_next_offset(base, total_bytes)?;
+            base
+        }
+    };
+    with_slop_vec(out.output, base, total_bytes, |buf| {
         decode_framed_targets(
             fp,
             lens,
@@ -792,77 +830,31 @@ pub(super) fn decode_indices_views_framed(
                 lens,
                 row_ids: out.row_ids,
                 buffer_id: out.buffer_id,
-                base_offset: 0,
-                output: Some(buf),
-                out_views: out.views,
-            }),
-        )
-    })?;
-    Ok(true)
-}
-
-/// Append gather-decoded views for `row_ids` onto existing `(output, out_views)` (preserving
-/// existing bytes in `output` when `!inline_only`, so `output` stays the exact concatenation of
-/// all emitted rows across tiles in `mask_range_views_tiled`).
-pub(super) fn decode_indices_views_framed_append(
-    fp: FramedPage<'_>,
-    row_ids: &[u32],
-    buffer_id: u32,
-    inline_only: bool,
-    output: &mut Vec<u8>,
-    out_views: &mut Vec<u128>,
-) -> Result<bool, FrseError> {
-    if row_ids.is_empty() {
-        return Ok(false);
-    }
-    if matches!(fp.layout.residuals, ResidualLayout::Empty) {
-        out_views.resize(out_views.len() + row_ids.len(), 0u128);
-        return Ok(false);
-    }
-    let lens = fp.row_lens()?;
-    let validity = fp.validity();
-    let (total_bytes, has_outlined) = measure_gather_views(validity, lens, row_ids)?;
-    if total_bytes == 0 {
-        out_views.resize(out_views.len() + row_ids.len(), 0u128);
-        return Ok(false);
-    }
-    let plens = fp.delta16_prefix_lens()?;
-    if inline_only {
-        decode_framed_targets(
-            fp,
-            lens,
-            plens,
-            RowTargets::GatherViews(GatherViewsSink {
-                validity,
-                lens,
-                row_ids,
-                buffer_id,
-                base_offset: 0,
-                output: None,
-                out_views,
-            }),
-        )?;
-        return Ok(false);
-    }
-    let base = output.len();
-    let _ = checked_next_offset(base, total_bytes)?;
-    with_slop_vec(output, base, total_bytes, |buf| {
-        decode_framed_targets(
-            fp,
-            lens,
-            plens,
-            RowTargets::GatherViews(GatherViewsSink {
-                validity,
-                lens,
-                row_ids,
-                buffer_id,
                 base_offset: narrow(base),
                 output: Some(buf),
-                out_views,
+                out_views: out.views,
             }),
         )
     })?;
     Ok(has_outlined)
+}
+
+pub(super) fn decode_indices_views_framed(
+    fp: FramedPage<'_>,
+    out: IndicesViewsOut<'_>,
+) -> Result<bool, FrseError> {
+    decode_indices_views_framed_impl(fp, out, FramedGatherViewsMode::Replace)
+}
+
+/// Append gather-decoded views for `out.row_ids` onto existing `(out.output, out.views)`
+/// (preserving existing bytes in `out.output` when `!inline_only`, so `out.output` stays the exact
+/// concatenation of all emitted rows across tiles in `mask_range_views_tiled`).
+pub(super) fn decode_indices_views_framed_append(
+    fp: FramedPage<'_>,
+    out: IndicesViewsOut<'_>,
+    inline_only: bool,
+) -> Result<bool, FrseError> {
+    decode_indices_views_framed_impl(fp, out, FramedGatherViewsMode::Append { inline_only })
 }
 
 fn decode_direct_raw_views(
@@ -1408,6 +1400,7 @@ fn decode_direct_radix_views(
     ctx: RadixGroupCtx<'_>,
     row_lens: IndexedPackedU32<'_>,
     range: Range<usize>,
+    can_trust_cp_all_outlined: bool,
     mut views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
     let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
@@ -1418,8 +1411,7 @@ fn decode_direct_radix_views(
         .then(|| row_lens.constant_value())
         .flatten();
     let const_step = const_clean.map_or(VIEW_TILE_ROWS, const_radix_view_tile_rows);
-    let all_outlined = const_clean.is_some_and(|c| c > 12)
-        || (ctx.cp.len() > 12 && matches!(ctx.validity, PageValidity::AllValid));
+    let all_outlined = const_clean.is_some_and(|c| c > 12) || can_trust_cp_all_outlined;
     dispatch!(Level::new(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
         let mut rbuf = RadixGroupBuf::new();
@@ -1479,16 +1471,16 @@ fn decode_direct_radix_views(
 #[inline(never)]
 fn decode_delta16_radix_views(
     ctx: RadixGroupCtx<'_>,
-    row_lens: IndexedPackedU32<'_>,
-    plens: IndexedPackedU32<'_>,
+    (row_lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
     range: Range<usize>,
+    can_trust_cp_all_outlined: bool,
     mut views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
     let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
     let mut has_outlined = false;
     let mut write_off = 0usize;
     let mut cur = range.start;
-    let all_outlined = ctx.cp.len() > 12 && matches!(ctx.validity, PageValidity::AllValid);
+    let all_outlined = can_trust_cp_all_outlined;
     dispatch!(Level::new(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
         let mut rbuf = RadixGroupBuf::new();
@@ -1523,82 +1515,94 @@ fn decode_delta16_radix_views(
     Ok(has_outlined)
 }
 
+fn decode_framed_range_views(
+    page: FrsePage<'_>,
+    fp: FramedPage<'_>,
+    range: Range<u32>,
+    views_out: ViewsOut<'_>,
+) -> Result<bool, FrseError> {
+    let plens = fp.delta16_prefix_lens()?;
+    let row_lens = fp.row_lens()?;
+    let cp = fp.const_prefix();
+    let can_trust_cp_all_outlined = page.validated
+        && !fp.layout.header.const_prefix_allows_empty()
+        && cp.len() > 12
+        && matches!(fp.validity(), PageValidity::AllValid);
+    let r = (range.start as usize)..(range.end as usize);
+    match (plens, fp.layout.residuals) {
+        (None, ResidualLayout::Raw { payload }) if cp.is_empty() => {
+            decode_direct_raw_views(fp.raw_view(payload)?, row_lens, r, views_out)
+        }
+        (None, ResidualLayout::RowLz { payload }) => {
+            decode_direct_row_lz_views(fp.row_lz_view(payload)?, row_lens, cp, r, views_out)
+        }
+        (
+            None,
+            ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            },
+        ) => {
+            let sym_view = fp.symbol_view(payload)?;
+            fp.with_symbol_table(symbol_table, |table| {
+                decode_direct_symbol_views(table, sym_view, row_lens, cp, r, views_out)
+            })
+        }
+        (None, ResidualLayout::Radix { .. }) => fp.with_radix_ctx(|ctx| {
+            decode_direct_radix_views(ctx, row_lens, r, can_trust_cp_all_outlined, views_out)
+        })?,
+        (
+            Some(plens),
+            ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            },
+        ) => {
+            let sym_view = fp.symbol_view(payload)?;
+            fp.with_symbol_table(symbol_table, |table| {
+                decode_delta16_symbol_views(
+                    Delta16SymSrc {
+                        table,
+                        sym_view,
+                        row_lens,
+                        plens,
+                    },
+                    cp,
+                    r,
+                    views_out,
+                )
+            })
+        }
+        (Some(plens), ResidualLayout::Radix { .. }) => fp.with_radix_ctx(|ctx| {
+            decode_delta16_radix_views(
+                ctx,
+                (row_lens, plens),
+                r,
+                can_trust_cp_all_outlined,
+                views_out,
+            )
+        })?,
+        _ => decode_range_views_tiled(page, range, views_out),
+    }
+}
+
 #[inline(never)]
 pub(super) fn decode_range_views_into(
     page: FrsePage<'_>,
     range: Range<u32>,
     views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
-    if let PageKind::Framed(fp) = page.kind() {
-        let plens = fp.delta16_prefix_lens()?;
-        let row_lens = fp.row_lens()?;
-        let cp = fp.const_prefix();
-        let r = (range.start as usize)..(range.end as usize);
-        match (plens, fp.layout.residuals) {
-            (None, ResidualLayout::Raw { payload }) if cp.is_empty() => {
-                let raw_view = fp.raw_view(payload)?;
-                return decode_direct_raw_views(raw_view, row_lens, r, views_out);
+    match page.kind() {
+        PageKind::Framed(fp) => decode_framed_range_views(page, fp, range, views_out),
+        PageKind::WholeDict(wd) => {
+            if let Some(prepared) =
+                PreparedWholeDict::try_prepare(wd, (range.end - range.start) as usize)
+            {
+                return decode_whole_dict_views(&prepared, range, views_out);
             }
-            (None, ResidualLayout::RowLz { payload }) => {
-                let lz_view = fp.row_lz_view(payload)?;
-                return decode_direct_row_lz_views(lz_view, row_lens, cp, r, views_out);
-            }
-            (
-                None,
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ) => {
-                let sym_view = fp.symbol_view(payload)?;
-                return fp.with_symbol_table(symbol_table, |table| {
-                    decode_direct_symbol_views(table, sym_view, row_lens, cp, r, views_out)
-                });
-            }
-            (None, ResidualLayout::Radix { .. }) => {
-                return fp.with_radix_ctx(|ctx| {
-                    decode_direct_radix_views(ctx, row_lens, r, views_out)
-                })?;
-            }
-            (
-                Some(plens),
-                ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                },
-            ) => {
-                let sym_view = fp.symbol_view(payload)?;
-                return fp.with_symbol_table(symbol_table, |table| {
-                    decode_delta16_symbol_views(
-                        Delta16SymSrc {
-                            table,
-                            sym_view,
-                            row_lens,
-                            plens,
-                        },
-                        cp,
-                        r,
-                        views_out,
-                    )
-                });
-            }
-            (Some(plens), ResidualLayout::Radix { .. }) => {
-                return fp.with_radix_ctx(|ctx| {
-                    decode_delta16_radix_views(ctx, row_lens, plens, r, views_out)
-                })?;
-            }
-            _ => {}
+            decode_range_views_tiled(page, range, views_out)
         }
     }
-
-    if let PageKind::WholeDict(wd) = page.kind()
-        && let Some(prepared) =
-            PreparedWholeDict::try_prepare(wd, (range.end - range.start) as usize)
-    {
-        return decode_whole_dict_views(&prepared, range, views_out);
-    }
-
-    decode_range_views_tiled(page, range, views_out)
 }
 
 fn decode_whole_dict_views(

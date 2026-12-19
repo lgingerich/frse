@@ -52,7 +52,7 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
 - **Tier 0 — `util/`** (pure utilities; zero codec or block dependencies):
   - `util/mod.rs`: Module facade and checked integer narrowing/widening helpers (`narrow`, `u64_to_usize`, `f64_to_usize`, `shrink_if_oversized`).
   - `util/bytes.rs`: Byte primitives (`lcp_len`, `coprime_stride`, `fnv1a_64`, `fnv64_parts`, `ByteMask`, `PrefixHashMatcher`, `mine_branch_intervals` / `BranchInterval`, `mask_popcount`, linear-time Crochemore-Perrin Two-Way substring search, `next_prefix_upper_bound`).
-  - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-row helpers (`init_bitmap`, `ActiveRows`, `is_valid_bit`, `normalize_validity_at`, `copy_validity_range`, `copy_validity_indices`, etc.).
+  - `util/bitmap.rs`: 64-bit output bitmap & Arrow LSB-first validity / `selection_mask` active-row helpers (`init_bitmap`, `ActiveRows`, `is_valid_bit`, `normalize_validity_at`, `extract_validity_range`, etc.).
   - `util/wire.rs`: `WireSink` (`Vec<u8>`, `CountingSink`), checked `WireReader` cursor, and 64-element Frame-of-Reference packed `u32` group primitives.
   - `util/indexed_packed.rs`: Zero-copy directory-indexed 64-element FoR `IndexedPackedU32<'a>` view (`O(1)` open, `O(1)` `value_at` / `offset_at` / `group_cum`) and direct writers (`write_indexed_packed`, `write_indexed_packed_u32_constant`, `write_indexed_packed_u32_lens`).
   - `util/input.rs`: Sealed `ColumnOffset` (`i32`/`u32`/`i64`), zero-copy `RowSource<'a>` trait, `SliceRows`, `FlatRows`, and `ViewRows` (`EncodeInput::views`, 16-byte German-string views).

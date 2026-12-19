@@ -320,11 +320,11 @@ impl CompactedViewCache {
         let mut slot = (key.wrapping_mul(FIBONACCI_HASH_32) >> self.shift) as usize;
         loop {
             let (stored_key, view_pos) = self.slots[slot];
-            if stored_key == key {
-                return Some(view_pos as usize);
-            }
             if stored_key == CACHE_EMPTY_KEY {
                 return None;
+            }
+            if stored_key == key {
+                return Some(view_pos as usize);
             }
             slot = (slot + 1) & mask;
         }
@@ -332,6 +332,10 @@ impl CompactedViewCache {
 
     #[inline]
     fn insert(&mut self, key: u32, view_pos: u32) {
+        assert_ne!(
+            key, CACHE_EMPTY_KEY,
+            "CompactedViewCache key must not collide with CACHE_EMPTY_KEY"
+        );
         let mask = self.mask();
         let mut slot = (key.wrapping_mul(FIBONACCI_HASH_32) >> self.shift) as usize;
         loop {
@@ -1090,10 +1094,14 @@ impl<'a> FlatDictLookup<'a> {
 fn page_push_compacted_dictionary_view<const VALIDATE_UTF8: bool>(
     lookup: &FlatDictLookup<'_>,
     dictionary_id: u32,
+    dict_count: u32,
     seen_views: &mut Option<CompactedViewCache>,
     raw_views: &mut Vec<u128>,
     out_of_line_data: &mut Vec<u8>,
 ) -> Result<(), FrseArrowError> {
+    if dictionary_id >= dict_count {
+        return Err(FrseError::IdOutOfBounds { id: dictionary_id }.into());
+    }
     // Check `seen_views` FIRST (covering empty, inline, and out-of-line entries) so repeated IDs
     // skip dictionary lookup, view construction, and UTF-8 validation completely.
     if let Some(cache) = seen_views.as_ref()
@@ -1253,7 +1261,7 @@ impl DictionaryIdSource for PageDictIdTake<'_> {
 struct PageDictIdMask<'a> {
     wd: &'a WholeDictView<'a>,
     mask: &'a [u64],
-    selected_rows: usize,
+    selected_rows: u32,
 }
 
 impl DictionaryIdSource for PageDictIdMask<'_> {
@@ -1299,10 +1307,11 @@ impl DictionaryIdSource for PageDictIdMask<'_> {
         raw_views: &mut Vec<u128>,
     ) -> Result<(), FrseArrowError> {
         let row_count = self.wd.row_count() as usize;
+        let selected_rows = self.selected_rows as usize;
         // At >= 25% selectivity, unpack 1024-row (16-mini-block) chunks per cross-crate call
         // instead of 64-row `unpack_ids_range` calls, staging each 64-row word into a stack array
         // so masked words emit with one `extend_from_slice` instead of 32 `Vec::push` checks.
-        if self.selected_rows.saturating_mul(4) >= row_count {
+        if selected_rows.saturating_mul(4) >= row_count {
             if !dictionary_views.is_empty() && dictionary_views.len().is_power_of_two() {
                 return self.fill_views_dense::<true>(dictionary_views, raw_views);
             }
@@ -1427,46 +1436,64 @@ fn page_whole_dict_compacted_views<const VALIDATE_UTF8: bool>(
     page_whole_dict_compacted_views_inner::<VALIDATE_UTF8>(wd, selected_len, source)
 }
 
+fn page_whole_dict_compacted_compressed_views<const VALIDATE_UTF8: bool>(
+    wd: &WholeDictView<'_>,
+    selected_len: usize,
+    source: impl DictionaryIdSource,
+) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    let dict_count_u32 = wd.dictionary_count();
+    let max_distinct = selected_len.min(dict_count_u32 as usize);
+    // Compressed dictionary: deduplicate unique dictionary IDs and batch-decode them once via
+    // `gather_dictionary_entries` (hoisting `SymbolTable` / section setup once per call).
+    let mut unique_ids = Vec::with_capacity(max_distinct);
+    let mut row_slots = Vec::with_capacity(selected_len);
+    let mut seen = (selected_len > 2 && max_distinct < COMPACTED_VIEW_CACHE_ENTRIES_MAX)
+        .then(|| CompactedViewCache::new(max_distinct));
+    source.for_each_id(|dictionary_id| {
+        if dictionary_id >= dict_count_u32 {
+            return Err(FrseError::IdOutOfBounds { id: dictionary_id }.into());
+        }
+        if let Some(cache) = seen.as_ref()
+            && let Some(slot) = cache.lookup(dictionary_id)
+        {
+            row_slots.push(u32::try_from(slot).expect("unique slot fits in u32"));
+            return Ok(());
+        }
+        let slot = u32::try_from(unique_ids.len()).expect("unique count fits in u32");
+        unique_ids.push(dictionary_id);
+        if let Some(cache) = seen.as_mut() {
+            cache.insert(dictionary_id, slot);
+        }
+        row_slots.push(slot);
+        Ok(())
+    })?;
+    let mut gathered_data = Vec::new();
+    let mut gathered_offsets = Vec::new();
+    wd.gather_dictionary_entries(&unique_ids, &mut gathered_data, &mut gathered_offsets)?;
+    let (unique_views, buffers) = flat_views(gathered_data, &gathered_offsets, VALIDATE_UTF8)?;
+    let raw_views: Vec<u128> = row_slots
+        .into_iter()
+        .map(|slot| unique_views[slot as usize])
+        .collect();
+    assert_eq!(raw_views.len(), selected_len, "one view per selected row");
+    Ok((raw_views, buffers))
+}
+
 fn page_whole_dict_compacted_views_inner<const VALIDATE_UTF8: bool>(
     wd: &WholeDictView<'_>,
     selected_len: usize,
     source: impl DictionaryIdSource,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
-    let dict_count = wd.dictionary_count() as usize;
-    let max_distinct = selected_len.min(dict_count);
     let Some(dict_data) = wd.dictionary_data() else {
-        // Compressed dictionary: deduplicate unique dictionary IDs and batch-decode them once via
-        // `gather_dictionary_entries` (hoisting `SymbolTable` / section setup once per call).
-        let mut unique_ids = Vec::with_capacity(max_distinct);
-        let mut row_slots = Vec::with_capacity(selected_len);
-        let mut seen = (selected_len > 2 && max_distinct < COMPACTED_VIEW_CACHE_ENTRIES_MAX)
-            .then(|| CompactedViewCache::new(max_distinct));
-        source.for_each_id(|dictionary_id| {
-            if let Some(cache) = seen.as_ref()
-                && let Some(slot) = cache.lookup(dictionary_id)
-            {
-                row_slots.push(u32::try_from(slot).expect("unique slot fits in u32"));
-                return Ok(());
-            }
-            let slot = u32::try_from(unique_ids.len()).expect("unique count fits in u32");
-            unique_ids.push(dictionary_id);
-            if let Some(cache) = seen.as_mut() {
-                cache.insert(dictionary_id, slot);
-            }
-            row_slots.push(slot);
-            Ok(())
-        })?;
-        let mut gathered_data = Vec::new();
-        let mut gathered_offsets = Vec::new();
-        wd.gather_dictionary_entries(&unique_ids, &mut gathered_data, &mut gathered_offsets)?;
-        let (unique_views, buffers) = flat_views(gathered_data, &gathered_offsets, VALIDATE_UTF8)?;
-        let raw_views: Vec<u128> = row_slots
-            .into_iter()
-            .map(|slot| unique_views[slot as usize])
-            .collect();
-        assert_eq!(raw_views.len(), selected_len, "one view per selected row");
-        return Ok((raw_views, buffers));
+        return page_whole_dict_compacted_compressed_views::<VALIDATE_UTF8>(
+            wd,
+            selected_len,
+            source,
+        );
     };
+    let dict_count_u32 = wd.dictionary_count();
+    let dict_count = dict_count_u32 as usize;
+    let max_distinct = selected_len.min(dict_count);
 
     let mut raw_views = Vec::with_capacity(selected_len);
     let mut out_of_line_data = Vec::new();
@@ -1488,6 +1515,7 @@ fn page_whole_dict_compacted_views_inner<const VALIDATE_UTF8: bool>(
         page_push_compacted_dictionary_view::<VALIDATE_UTF8>(
             &lookup,
             dictionary_id,
+            dict_count_u32,
             &mut seen_views,
             &mut raw_views,
             &mut out_of_line_data,
@@ -1564,13 +1592,15 @@ fn page_whole_dict_mask_views<const VALIDATE_UTF8: bool>(
     if selected_rows == wd.row_count() as usize {
         return page_whole_dict_range_views::<VALIDATE_UTF8>(wd, 0..wd.row_count());
     }
+    let selected_rows_u32 =
+        u32::try_from(selected_rows).expect("selected_rows is bounded by wd.row_count() (u32)");
     page_whole_dict_views::<VALIDATE_UTF8>(
         wd,
         selected_rows,
         PageDictIdMask {
             wd,
             mask,
-            selected_rows,
+            selected_rows: selected_rows_u32,
         },
     )
 }
@@ -1822,4 +1852,40 @@ pub(crate) fn page_mask_to_string_view_array(
     mask: &[u64],
 ) -> Result<StringViewArray, FrseArrowError> {
     page_mask_to_byte_view_array::<StringViewType, true>(page, mask)
+}
+
+#[cfg(test)]
+pub(crate) fn test_compacted_cache_lookup_sentinel() {
+    let mut cache = CompactedViewCache::new(4);
+    assert_eq!(cache.lookup(CACHE_EMPTY_KEY), None);
+    cache.insert(0, 7);
+    assert_eq!(cache.lookup(0), Some(7));
+    assert_eq!(cache.lookup(CACHE_EMPTY_KEY), None);
+}
+
+#[cfg(test)]
+pub(crate) fn test_compacted_views_with_raw_ids(
+    wd: &WholeDictView<'_>,
+    ids: &[u32],
+) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    struct RawIds<'a>(&'a [u32]);
+    impl DictionaryIdSource for RawIds<'_> {
+        fn for_each_id(
+            self,
+            mut visit: impl FnMut(u32) -> Result<(), FrseArrowError>,
+        ) -> Result<(), FrseArrowError> {
+            for &id in self.0 {
+                visit(id)?;
+            }
+            Ok(())
+        }
+        fn fill_views(
+            self,
+            _dictionary_views: &[u128],
+            _raw_views: &mut Vec<u128>,
+        ) -> Result<(), FrseArrowError> {
+            unreachable!("test helper only exercises compacted views")
+        }
+    }
+    page_whole_dict_compacted_views_inner::<false>(wd, ids.len(), RawIds(ids))
 }

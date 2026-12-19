@@ -291,18 +291,18 @@ impl<'a> FrsePage<'a> {
             return None;
         };
         let ids = wd.ids_view().ok()?;
-        let (flat_data, flat_payload_offset) = wd.flat_payload();
-        let flat_lens = if flat_data.is_some() {
-            wd.dict_row_lens().ok()
-        } else {
-            None
+        let flat = match wd.flat_payload() {
+            (Some(data), payload_offset) => Some(FlatDictRef {
+                data,
+                lens: wd.dict_row_lens().ok()?,
+                payload_offset,
+            }),
+            (None, _) => None,
         };
         Some(WholeDictView {
             dict_page: wd.dict_page(),
             dict_layout: wd.dict_layout,
-            flat_data,
-            flat_lens,
-            flat_payload_offset,
+            flat,
             ids,
             validity: self.validity_bitmap(),
             row_count: self.row_count(),
@@ -433,6 +433,13 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FlatDictRef<'a> {
+    pub(super) data: &'a [u8],
+    pub(super) lens: IndexedPackedU32<'a>,
+    pub(super) payload_offset: u32,
+}
+
 /// Zero-copy dictionary and ID view for [`AnchorMode::WholeDictionary`] pages.
 ///
 /// Exposes [`Self::flat_bytes_range`] relative to the start of the full [`FrsePage`] wire buffer
@@ -443,9 +450,7 @@ impl<B: AsRef<[u8]>> FrseBuf<B> {
 pub struct WholeDictView<'a> {
     pub(super) dict_page: FrsePage<'a>,
     pub(super) dict_layout: FramedLayout,
-    pub(super) flat_data: Option<&'a [u8]>,
-    pub(super) flat_lens: Option<IndexedPackedU32<'a>>,
-    flat_payload_offset: u32,
+    pub(super) flat: Option<FlatDictRef<'a>>,
     pub(super) ids: MiniBlockIdsView<'a>,
     validity: Option<&'a [u8]>,
     pub(super) row_count: u32,
@@ -489,10 +494,10 @@ impl<'a> WholeDictView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn flat_bytes_range(&self) -> Option<Range<usize>> {
-        match self.flat_data {
-            Some(data) => {
-                let start = self.flat_payload_offset as usize;
-                Some(start..start + data.len())
+        match self.flat {
+            Some(flat) => {
+                let start = flat.payload_offset as usize;
+                Some(start..start + flat.data.len())
             }
             None => None,
         }
@@ -504,7 +509,10 @@ impl<'a> WholeDictView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn dictionary_data(&self) -> Option<&'a [u8]> {
-        self.flat_data
+        match self.flat {
+            Some(flat) => Some(flat.data),
+            None => None,
+        }
     }
 
     /// Cumulative byte offset `index` (`0..=self.dictionary_count()`) into
@@ -516,7 +524,7 @@ impl<'a> WholeDictView<'a> {
     #[inline]
     #[must_use]
     pub fn dictionary_offset(&self, index: u32) -> Option<u32> {
-        self.flat_data?;
+        let flat = self.flat?;
         let count = self.dictionary_count();
         assert!(
             index <= count,
@@ -525,14 +533,7 @@ impl<'a> WholeDictView<'a> {
         if index == count {
             return Some(self.dict_layout.header.total_raw_bytes);
         }
-        let lens = self.flat_lens.unwrap_or_else(|| {
-            IndexedPackedU32::open_trusted(
-                self.dict_layout.row_lens.slice(self.dict_page.bytes),
-                count,
-            )
-            .expect("trusted or validated dict_page row_lens")
-        });
-        Some(lens.offset_at(index as usize))
+        Some(flat.lens.offset_at(index as usize))
     }
 
     /// Copy all `dictionary_count() + 1` cumulative byte offsets into `output` (clearing `output`
@@ -543,9 +544,9 @@ impl<'a> WholeDictView<'a> {
     /// Panics only if this page was opened via [`FrsePage::open_trusted`] on corrupt bytes.
     #[inline]
     pub fn copy_flat_dictionary_offsets(&self, output: &mut Vec<u32>) -> bool {
-        if self.flat_data.is_none() {
+        let Some(flat) = self.flat else {
             return false;
-        }
+        };
         let count = self.dictionary_count();
         output.clear();
         output.reserve(count as usize + 1);
@@ -553,15 +554,8 @@ impl<'a> WholeDictView<'a> {
         if count == 0 {
             return true;
         }
-        let lens = self.flat_lens.unwrap_or_else(|| {
-            IndexedPackedU32::open_trusted(
-                self.dict_layout.row_lens.slice(self.dict_page.bytes),
-                count,
-            )
-            .expect("trusted or validated dict_page row_lens")
-        });
         let mut cum = 0u32;
-        for_each_packed_range_chunk(lens, 0..count as usize, |chunk| {
+        for_each_packed_range_chunk(flat.lens, 0..count as usize, |chunk| {
             for &len in chunk {
                 cum += len;
                 output.push(cum);
@@ -642,18 +636,11 @@ impl<'a> WholeDictView<'a> {
         if dictionary_id >= count {
             return Err(FrseError::id_out_of_bounds(dictionary_id));
         }
-        let Some(flat) = self.flat_data else {
+        let Some(flat) = self.flat else {
             return Ok(None);
         };
-        let lens = match self.flat_lens {
-            Some(lens) => lens,
-            None => IndexedPackedU32::open_trusted(
-                self.dict_layout.row_lens.slice(self.dict_page.bytes),
-                count,
-            )?,
-        };
-        let (off, len) = lens.offset_and_len_at(dictionary_id as usize);
-        Ok(Some(&flat[off as usize..(off + len) as usize]))
+        let (off, len) = flat.lens.offset_and_len_at(dictionary_id as usize);
+        Ok(Some(&flat.data[off as usize..(off + len) as usize]))
     }
 
     /// Total number of rows in the page.

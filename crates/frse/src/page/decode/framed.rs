@@ -645,18 +645,13 @@ fn scatter_prefixed_tile<S: Simd>(
                     continue;
                 }
                 let body_len = row_end - body_start;
-                if body_len <= 16 && body_start + 16 <= output.len() {
-                    u8x16::from_slice(simd, &body_buf[src_off..src_off + 16])
-                        .store_slice(&mut output[body_start..body_start + 16]);
-                } else if body_len <= 32 && body_start + 32 <= output.len() {
-                    u8x16::from_slice(simd, &body_buf[src_off..src_off + 16])
-                        .store_slice(&mut output[body_start..body_start + 16]);
-                    u8x16::from_slice(simd, &body_buf[src_off + 16..src_off + 32])
-                        .store_slice(&mut output[body_start + 16..body_start + 32]);
-                } else {
-                    output[body_start..row_end]
-                        .copy_from_slice(&body_buf[src_off..src_off + body_len]);
-                }
+                copy_slop_short(
+                    simd,
+                    body_buf,
+                    src_off,
+                    output,
+                    (body_start, body_len, output.len()),
+                );
                 src_off += body_len;
             }
         },

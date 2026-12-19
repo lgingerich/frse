@@ -2078,3 +2078,264 @@ fn compressed_whole_dict_utf8_valid_invalid_used_and_invalid_unreferenced() {
             .eq(expected.iter().copied())
     );
 }
+
+/// Regression test (Pass A #1): `Direct + Radix` and `Delta16 + Radix` with a `> 12 B`
+/// `const_prefix` AND an empty string `""` must emit zero-padded inline views (`0u128`) that pass
+/// `ArrayData::validate_full()` and round-trip cleanly on both validated and `open_trusted` pages.
+#[test]
+fn radix_const_prefix_gt_12_with_empty_row_string_view_roundtrip() {
+    use frse::{CodecConfig, ResidualMode};
+
+    let codec = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    // 1. Direct + Radix with >12B const_prefix and `""`.
+    let mut direct_rows: Vec<String> = (0..512)
+        .map(|_| {
+            format!(
+                "https://example.com/item/{:016x}{:016x}",
+                next_u64(),
+                next_u64()
+            )
+        })
+        .collect();
+    direct_rows[0].clear();
+    direct_rows[137].clear();
+    let direct_arr = StringArray::from(direct_rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let direct_buf = codec.encode_arrow(&direct_arr).unwrap();
+    assert_eq!(direct_buf.as_page().anchor_mode(), AnchorMode::Direct);
+    assert!(matches!(
+        direct_buf.as_page().residual_mode(),
+        ResidualMode::Nibble16 | ResidualMode::Radix64 | ResidualMode::SkeletonNibble16
+    ));
+
+    // 2. Delta16 + Radix with >12B const_prefix and `""`.
+    let mut delta_rows: Vec<String> = (0..512u32)
+        .map(|i| {
+            let grp = i / 16;
+            format!(
+                "https://example.com/item/{grp:08x}{:08x}{:08x}{:016x}",
+                grp.wrapping_mul(0x9E37_79B9),
+                grp.wrapping_mul(0x85EB_CA6B),
+                next_u64()
+            )
+        })
+        .collect();
+    delta_rows.sort();
+    delta_rows[0].clear();
+    delta_rows[137].clear();
+    let delta_arr = StringArray::from(delta_rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let delta_buf = codec.encode_arrow(&delta_arr).unwrap();
+    assert_eq!(delta_buf.as_page().anchor_mode(), AnchorMode::Delta16);
+    assert!(matches!(
+        delta_buf.as_page().residual_mode(),
+        ResidualMode::Nibble16 | ResidualMode::Radix64 | ResidualMode::SkeletonNibble16
+    ));
+
+    for (rows, buf) in [(&direct_rows, &direct_buf), (&delta_rows, &delta_buf)] {
+        let expected: Vec<Option<&str>> = rows.iter().map(|s| Some(s.as_str())).collect();
+        for page in [
+            buf.as_page(),
+            FrsePage::open_trusted(buf.as_bytes()).unwrap(),
+        ] {
+            let sv = page.to_string_view_array().unwrap();
+            sv.to_data().validate_full().unwrap();
+            assert_string_views_match(&sv, &expected);
+
+            let sv_range = page.range_to_string_view_array(0..150).unwrap();
+            sv_range.to_data().validate_full().unwrap();
+            assert_string_views_match(&sv_range, &expected[..150]);
+
+            let bv = page.to_binary_view_array().unwrap();
+            bv.to_data().validate_full().unwrap();
+            assert_eq!(bv.value(0), b"");
+            assert_eq!(bv.value(137), b"");
+        }
+    }
+}
+
+/// Regression test (Pass A #2): safe-Rust `open_trusted` page with forged `total_raw_bytes = 12`
+/// on a 512-row 20B-string compressed `Framed` page must never cause release UB or panics across
+/// full-selected tile, partial dense tile, sparse tile, and `range_views` inline scratch.
+#[test]
+fn open_trusted_forged_total_raw_bytes_mask_and_range_views_are_safe() {
+    use frse::{CodecConfig, ResidualMode};
+
+    let codec = FrseCodec::with_config(
+        CodecConfig::default()
+            .with_whole_dictionary(false)
+            .with_checksum(false),
+    );
+    let rows: Vec<String> = (0..512)
+        .map(|i| format!("row_payload_{i:04}_end")) // 20 bytes (> 12)
+        .collect();
+    let input = StringArray::from(rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let buf = codec.encode_arrow(&input).unwrap();
+    assert_ne!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert!(!matches!(
+        buf.as_page().residual_mode(),
+        ResidualMode::Raw | ResidualMode::Empty
+    ));
+
+    let mut forged = buf.as_bytes().to_vec();
+    forged[12..16].copy_from_slice(&12u32.to_le_bytes());
+    let page = FrsePage::open_trusted(&forged).unwrap();
+
+    // (a) Full-selected tile 0 (`0..256`), (b) partial dense tile 0 (`0..200`),
+    // (c) sparse tile 1 inside dense mask (`0..256` + `256..264`).
+    let mask_cases: [([u64; 8], Vec<&str>); 3] = [
+        (
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0, 0, 0],
+            rows[..256].iter().map(String::as_str).collect(),
+        ),
+        (
+            [u64::MAX, u64::MAX, u64::MAX, 0xFF, 0, 0, 0, 0],
+            rows[..200].iter().map(String::as_str).collect(),
+        ),
+        (
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0xFF, 0, 0, 0],
+            rows[..256]
+                .iter()
+                .chain(rows[256..264].iter())
+                .map(String::as_str)
+                .collect(),
+        ),
+    ];
+    for (mask, exp) in &mask_cases {
+        match page.mask_to_binary_view_array(mask) {
+            Ok(bv) => {
+                bv.to_data().validate_full().unwrap();
+                assert_eq!(bv.len(), exp.len());
+                for (i, &e) in exp.iter().enumerate() {
+                    assert_eq!(bv.value(i), e.as_bytes());
+                }
+            }
+            Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. })) => {}
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+        match page.mask_to_string_view_array(mask) {
+            Ok(sv) => {
+                sv.to_data().validate_full().unwrap();
+                let exp_opt: Vec<Option<&str>> = exp.iter().copied().map(Some).collect();
+                assert_string_views_match(&sv, &exp_opt);
+            }
+            Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. })) => {}
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    // (d) Full-page view decode (`range_views(0..512)`) enters inline scratch and returns
+    // `Err(CorruptBlock)` rather than panicking or producing a dangling ByteView buffer.
+    assert!(matches!(
+        page.to_binary_view_array(),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+    assert!(matches!(
+        page.to_string_view_array(),
+        Err(FrseArrowError::Codec(FrseError::CorruptBlock { .. }))
+    ));
+}
+
+fn build_forged_whole_dict_page_with_const_ids(
+    dict_page_bytes: &[u8],
+    bit_width: u8,
+    group_const_ids: &[u16],
+) -> Vec<u8> {
+    let num_rows = u32::try_from(group_const_ids.len() * 64).unwrap();
+    let mut ids_bytes = Vec::with_capacity(4 + group_const_ids.len() * 2);
+    ids_bytes.push(bit_width);
+    ids_bytes.push(0x03); // MINI_FLAG_ALL_CONST | MINI_FLAG_CONST_U16
+    ids_bytes.extend_from_slice(&[0u8, 0u8]);
+    for &id in group_const_ids {
+        ids_bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"FRSE");
+    wire.push(1);
+    wire.push((1 << 1) | (1 << 2));
+    wire.extend_from_slice(&1u16.to_le_bytes()); // FLAG_WHOLE_DICT
+    wire.extend_from_slice(&num_rows.to_le_bytes());
+    wire.extend_from_slice(&(num_rows * 64).to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(dict_page_bytes.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(ids_bytes.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(dict_page_bytes);
+    wire.extend_from_slice(&ids_bytes);
+    wire
+}
+
+/// Regression test (Pass A #3): `CompactedViewCache` must reject out-of-bounds dictionary IDs
+/// (preventing infinite-loop DoS when distinct corrupt IDs exceed cache capacity) and must not
+/// collide with `CACHE_EMPTY_KEY = u32::MAX` on either flat or compressed `WholeDictionary` pages.
+#[test]
+fn open_trusted_compacted_view_cache_rejects_oob_and_u32_max_sentinel() {
+    crate::decode::test_compacted_cache_lookup_sentinel();
+
+    let codec = FrseCodec::default();
+    let shared_prefix = format!(
+        "https://cdn.example.org/warehouse/partition_alpha/{}/item_",
+        "segment_".repeat(40)
+    );
+    let mut dict_entries: Vec<Vec<u8>> = (0..3usize)
+        .map(|k| format!("{shared_prefix}valid_entry_{k:02}_payload_0123456789abcdef").into_bytes())
+        .collect();
+    let mut bad_entry = shared_prefix.as_bytes().to_vec();
+    bad_entry.extend_from_slice(b"zzz_\xFF\xFE_invalid_utf8_payload_0123456789abcdef");
+    dict_entries.push(bad_entry);
+
+    let comp_rows: Vec<&[u8]> = (0..256usize)
+        .map(|i| dict_entries[i % 4].as_slice())
+        .collect();
+    let comp_buf = codec
+        .encode_arrow(&BinaryArray::from_iter_values(comp_rows))
+        .unwrap();
+    let comp_wd = comp_buf.as_page().whole_dictionary().unwrap();
+    assert_eq!(comp_wd.dictionary_count(), 4);
+    assert!(comp_wd.dictionary_data().is_none());
+
+    // (a) 17 distinct corrupt IDs `0..17` on a 4-entry compressed dictionary with invalid UTF-8
+    // entry -> enters `page_whole_dict_compacted_views` and returns `IdOutOfBounds { id: 4 }`.
+    let (dict_off, dict_len) = wire_section_span(comp_buf.as_bytes(), 1).unwrap();
+    let corrupt_ids: Vec<u16> = (0..17u16).collect();
+    let forged_comp = build_forged_whole_dict_page_with_const_ids(
+        &comp_buf.as_bytes()[dict_off..dict_off + dict_len],
+        2,
+        &corrupt_ids,
+    );
+    let trusted_comp = FrsePage::open_trusted(&forged_comp).unwrap();
+    assert!(matches!(
+        trusted_comp.to_string_view_array(),
+        Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id: 4 }))
+    ));
+
+    // (b) `dictionary_id == u32::MAX` sentinel collision check on both compressed AND flat pages.
+    let flat_rows: Vec<&[u8]> = (0..128usize)
+        .map(|i| match i % 4 {
+            0 => &b"alpha_flat_dict_entry_long_00"[..],
+            1 => &b"beta__flat_dict_entry_long_01"[..],
+            2 => &b"gamma_flat_dict_entry_long_02"[..],
+            _ => &b"delta_flat_dict_entry_long_03"[..],
+        })
+        .collect();
+    let flat_buf = codec
+        .encode_arrow(&BinaryArray::from_iter_values(flat_rows))
+        .unwrap();
+    let flat_wd = flat_buf.as_page().whole_dictionary().unwrap();
+    assert!(flat_wd.dictionary_data().is_some());
+
+    for wd in [&comp_wd, &flat_wd] {
+        assert!(matches!(
+            crate::decode::test_compacted_views_with_raw_ids(wd, &[u32::MAX, 0, 1]),
+            Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == u32::MAX
+        ));
+        assert!(matches!(
+            crate::decode::test_compacted_views_with_raw_ids(wd, &[0, 1, u32::MAX]),
+            Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == u32::MAX
+        ));
+    }
+}

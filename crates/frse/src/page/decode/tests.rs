@@ -595,3 +595,288 @@ fn direct_symbol_utf8_buf_as_page_fast_path_and_reused_indices_views_output() {
         .expect("indices");
     assert_eq!(out_data, expected_data);
 }
+
+fn verify_views_exact(
+    views: &[u128],
+    data: &[u8],
+    has_ool: bool,
+    expected: &[&[u8]],
+    buffer_id: u32,
+) {
+    assert_eq!(views.len(), expected.len());
+    let mut saw_ool = false;
+    for (row_idx, (&view, &exp)) in views.iter().zip(expected).enumerate() {
+        let raw = view.to_le_bytes();
+        let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        assert_eq!(len, exp.len(), "row {row_idx} length mismatch");
+        if len <= 12 {
+            assert_eq!(&raw[4..4 + len], exp, "row {row_idx} inline bytes mismatch");
+            assert!(
+                raw[4 + len..16].iter().all(|&b| b == 0),
+                "row {row_idx} inline view has non-zero trailing padding: {raw:?}"
+            );
+        } else {
+            saw_ool = true;
+            assert!(has_ool, "row {row_idx} out-of-line view with has_ool=false");
+            assert_eq!(&raw[4..8], &exp[..4], "row {row_idx} 4B prefix mismatch");
+            let bid = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let off = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+            assert_eq!(bid, buffer_id, "row {row_idx} buffer_id mismatch");
+            assert_eq!(
+                &data[off..off + len],
+                exp,
+                "row {row_idx} outlined bytes mismatch"
+            );
+        }
+    }
+    assert_eq!(saw_ool, has_ool);
+}
+
+fn assert_radix_const_prefix_empty_views(label: &str, buf: &crate::FrseBuf, refs: &[&[u8]]) {
+    use crate::FrsePage;
+
+    for page in [
+        buf.as_page(),
+        FrsePage::open_trusted(buf.as_bytes()).expect("open_trusted"),
+    ] {
+        let mut data = Vec::new();
+        let mut views = Vec::new();
+        let has_ool = page.decode().all_views(3, &mut data, &mut views);
+        verify_views_exact(&views, &data, has_ool, refs, 3);
+        assert_eq!(views[0], 0u128, "{label}: empty row 0 must be zero u128");
+        assert_eq!(
+            views[137], 0u128,
+            "{label}: empty row 137 must be zero u128"
+        );
+
+        let has_ool_range = page
+            .decode()
+            .range_views(0..150, 5, &mut data, &mut views)
+            .expect("range_views");
+        verify_views_exact(&views, &data, has_ool_range, &refs[..150], 5);
+        assert_eq!(
+            views[0], 0u128,
+            "{label}: range empty row 0 must be zero u128"
+        );
+        assert_eq!(
+            views[137], 0u128,
+            "{label}: range empty row 137 must be zero u128"
+        );
+    }
+}
+
+#[test]
+fn radix_views_with_const_prefix_gt_12_and_empty_row_zero_pads_inline_views() {
+    use crate::{AnchorMode, CodecConfig, FrseCodec, ResidualMode};
+
+    let codec = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    // 1. Direct + Radix (unsorted high-entropy hex suffixes) with >12B const_prefix + `""`.
+    let mut direct_rows: Vec<String> = (0..512)
+        .map(|_| {
+            format!(
+                "https://example.com/item/{:016x}{:016x}",
+                next_u64(),
+                next_u64()
+            )
+        })
+        .collect();
+    direct_rows[0].clear();
+    direct_rows[137].clear();
+    let direct_refs: Vec<&[u8]> = direct_rows.iter().map(String::as_bytes).collect();
+    let direct_buf = codec.encode(&direct_refs).expect("encode direct radix");
+    assert_eq!(direct_buf.as_page().anchor_mode(), AnchorMode::Direct);
+    assert!(matches!(
+        direct_buf.as_page().residual_mode(),
+        ResidualMode::Nibble16 | ResidualMode::Radix64 | ResidualMode::SkeletonNibble16
+    ));
+    assert_radix_const_prefix_empty_views("direct_radix", &direct_buf, &direct_refs);
+
+    // 2. Delta16 + Radix (sorted 24-hex-char group prefix + high-entropy hex tail) with >12B
+    // const_prefix + `""`.
+    let mut delta_rows: Vec<String> = (0..512u32)
+        .map(|i| {
+            let grp = i / 16;
+            format!(
+                "https://example.com/item/{grp:08x}{:08x}{:08x}{:016x}",
+                grp.wrapping_mul(0x9E37_79B9),
+                grp.wrapping_mul(0x85EB_CA6B),
+                next_u64()
+            )
+        })
+        .collect();
+    delta_rows.sort();
+    delta_rows[0].clear();
+    delta_rows[137].clear();
+    let delta_refs: Vec<&[u8]> = delta_rows.iter().map(String::as_bytes).collect();
+    let delta_buf = codec.encode(&delta_refs).expect("encode delta16 radix");
+    assert_eq!(delta_buf.as_page().anchor_mode(), AnchorMode::Delta16);
+    assert!(matches!(
+        delta_buf.as_page().residual_mode(),
+        ResidualMode::Nibble16 | ResidualMode::Radix64 | ResidualMode::SkeletonNibble16
+    ));
+    assert_radix_const_prefix_empty_views("delta16_radix", &delta_buf, &delta_refs);
+}
+
+#[test]
+fn open_trusted_forged_total_raw_bytes_mask_and_range_views_never_corrupt() {
+    use crate::{AnchorMode, CodecConfig, FrseCodec, FrseError, FrsePage, ResidualMode};
+
+    let codec = FrseCodec::with_config(
+        CodecConfig::default()
+            .with_whole_dictionary(false)
+            .with_checksum(false),
+    );
+    let rows: Vec<String> = (0..512)
+        .map(|i| format!("row_payload_{i:04}_end!"))
+        .collect();
+    let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
+    let buf = codec.encode(&refs).expect("encode framed");
+    assert_ne!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert!(!matches!(
+        buf.as_page().residual_mode(),
+        ResidualMode::Raw | ResidualMode::Empty
+    ));
+
+    let mut forged = buf.as_bytes().to_vec();
+    forged[12..16].copy_from_slice(&12u32.to_le_bytes());
+    let page =
+        FrsePage::open_trusted(&forged).expect("open_trusted accepts forged total_raw_bytes");
+
+    let (mut data, mut views) = (Vec::new(), Vec::new());
+    // (a) Full-selected tile 0 (`0..256`), tile 1 unselected -> selectivity = 50% >= 25%.
+    let mask_full_tile = [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0, 0, 0];
+    let has_ool = page
+        .decode()
+        .mask_views(&mask_full_tile, 0, &mut data, &mut views)
+        .expect("forged total_raw_bytes must not trick mask_views into inline_only");
+    verify_views_exact(&views, &data, has_ool, &refs[..256], 0);
+
+    // (b) Partially selected dense tile 0 (200/256 selected) -> overall selectivity >= 25%.
+    let mask_partial_dense = [u64::MAX, u64::MAX, u64::MAX, 0xFF, 0, 0, 0, 0];
+    let has_ool_partial = page
+        .decode()
+        .mask_views(&mask_partial_dense, 0, &mut data, &mut views)
+        .expect("partial dense mask_views");
+    verify_views_exact(&views, &data, has_ool_partial, &refs[..200], 0);
+
+    // (c) Sparse tile 1 inside dense mask (tile 0 full 256/256 + 8 rows in tile 1).
+    let mask_sparse_tile = [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0xFF, 0, 0, 0];
+    let has_ool_sparse = page
+        .decode()
+        .mask_views(&mask_sparse_tile, 0, &mut data, &mut views)
+        .expect("sparse tile mask_views");
+    let mut expected_sparse = Vec::with_capacity(264);
+    expected_sparse.extend_from_slice(&refs[..256]);
+    expected_sparse.extend_from_slice(&refs[256..264]);
+    verify_views_exact(&views, &data, has_ool_sparse, &expected_sparse, 0);
+
+    // (d) `range_views(0..512)` hits `decode_range_views_inline_scratch` -> `CorruptBlock`.
+    assert!(matches!(
+        page.decode().range_views(0..512, 0, &mut data, &mut views),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
+
+#[test]
+fn inline_only_tile_guards_return_corrupt_block() {
+    use super::views::decode_range_views_inline_scratch;
+    use super::{MaskTile, MaskTileScratch};
+    use crate::page::repr::PageKind;
+    use crate::{CodecConfig, FrseCodec, FrseError};
+
+    let codec = FrseCodec::with_config(
+        CodecConfig::default()
+            .with_whole_dictionary(false)
+            .with_checksum(false),
+    );
+    let rows: Vec<String> = (0..512)
+        .map(|i| format!("var_row_{i:04}_{}", "x".repeat(8 + (i % 9))))
+        .collect();
+    let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
+    let buf = codec.encode(&refs).expect("encode framed");
+    let page = buf.as_page();
+    let PageKind::Framed(fp) = page.kind() else {
+        panic!("expected framed page");
+    };
+    let lens = fp.row_lens().expect("row_lens");
+    let mut scratch = MaskTileScratch {
+        tile_data: Vec::new(),
+        tile_offs: Vec::new(),
+        sparse_ids: Vec::with_capacity(256),
+    };
+    let (mut data, mut views) = (Vec::new(), Vec::new());
+    let dec = page.decode();
+    let masks: [([u64; 4], std::ops::Range<u32>, u32); 3] = [
+        ([u64::MAX, u64::MAX, u64::MAX, u64::MAX], 0..256, 256),
+        ([u64::MAX, u64::MAX, u64::MAX, 0xFF], 0..256, 200),
+        ([0xFF, 0, 0, 0], 256..512, 8),
+    ];
+    for (mask, tile_range, selected) in masks {
+        let tile_bytes =
+            lens.offset_at(tile_range.end as usize) - lens.offset_at(tile_range.start as usize);
+        assert!(matches!(
+            dec.mask_views_tile_step(
+                fp,
+                MaskTile {
+                    range: tile_range,
+                    mask: &mask,
+                    len: 256,
+                    selected,
+                    bytes: tile_bytes,
+                },
+                (0, true),
+                &mut scratch,
+                (&mut data, &mut views),
+            ),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+    }
+    views.clear();
+    assert!(matches!(
+        decode_range_views_inline_scratch(page, 0..1, 0, refs[0].len(), &mut views),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
+
+#[test]
+fn non_monotonic_row_lens_mask_returns_corrupt_block() {
+    use crate::page::repr::PageKind;
+    use crate::{CodecConfig, FrseCodec, FrseError, FrsePage};
+
+    let codec = FrseCodec::with_config(
+        CodecConfig::default()
+            .with_whole_dictionary(false)
+            .with_checksum(false),
+    );
+    let rows: Vec<String> = (0..512)
+        .map(|i| format!("var_row_{i:04}_{}", "x".repeat(8 + (i % 9))))
+        .collect();
+    let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
+    let buf = codec.encode(&refs).expect("encode framed");
+    let PageKind::Framed(fp) = buf.as_page().kind() else {
+        panic!("expected framed page");
+    };
+    let rl_start = fp.layout.row_lens.offset as usize;
+    let mut forged = buf.as_bytes().to_vec();
+    let g4_cum_pos = rl_start + 1 + 4 * 8 + 4;
+    forged[g4_cum_pos..g4_cum_pos + 4].copy_from_slice(&(u32::MAX - 4).to_le_bytes());
+    let page = FrsePage::open_trusted(&forged).expect("open_trusted non-monotonic row_lens");
+    let mask = [u64::MAX, u64::MAX, 0, 0, u64::MAX, u64::MAX, 0, 0];
+    let (mut data, mut offs, mut views) = (Vec::new(), Vec::new(), Vec::new());
+    assert!(matches!(
+        page.decode().mask(&mask, &mut data, &mut offs),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+    assert!(matches!(
+        page.decode().mask_views(&mask, 0, &mut data, &mut views),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
