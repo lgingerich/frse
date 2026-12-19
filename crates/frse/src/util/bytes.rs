@@ -715,13 +715,6 @@ pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: boo
     v_second_mask: u8x16<S>,
 }
 
-/// Returns `true` if any lane in a 16-byte SIMD comparison mask is active.
-#[inline(always)]
-pub(crate) fn mask8x16_any<S: Simd>(mask: mask8x16<S>) -> bool {
-    let raw: [i8; 16] = mask.into();
-    u128::from_ne_bytes(raw.map(i8::cast_unsigned)) != 0
-}
-
 impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE> {
     #[inline(always)]
     const fn normalize(byte: u8) -> u8 {
@@ -928,7 +921,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq1 = self.eq_first_16(&chunk[16..32]);
             let eq2 = self.eq_first_16(&chunk[32..48]);
             let eq3 = self.eq_first_16(&chunk[48..64]);
-            if mask8x16_any(eq0 | eq1 | eq2 | eq3) {
+            if (eq0 | eq1 | eq2 | eq3).any_true() {
                 let m0 = eq0.to_bitmask() & 0xFFFF;
                 let m1 = eq1.to_bitmask() & 0xFFFF;
                 let m2 = eq2.to_bitmask() & 0xFFFF;
@@ -940,7 +933,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         let (chunks16, tail) = rem64.as_chunks::<16>();
         for chunk in chunks16 {
             let eq = self.eq_first_16(chunk);
-            if mask8x16_any(eq) {
+            if eq.any_true() {
                 on_hit_block(pos, eq.to_bitmask() & 0xFFFF);
             }
             pos += 16;
@@ -966,7 +959,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq1 = self.eq_first_16(&chunk[16..32]);
             let eq2 = self.eq_first_16(&chunk[32..48]);
             let eq3 = self.eq_first_16(&chunk[48..64]);
-            if mask8x16_any(eq0 | eq1 | eq2 | eq3) {
+            if (eq0 | eq1 | eq2 | eq3).any_true() {
                 return Some(self.find_single_in_block64(ci * 64, chunk));
             }
         }
@@ -974,7 +967,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         let (chunks16, tail) = rem64.as_chunks::<16>();
         for chunk in chunks16 {
             let eq = self.eq_first_16(chunk);
-            if mask8x16_any(eq) {
+            if eq.any_true() {
                 let mask = eq.to_bitmask() & 0xFFFF;
                 return Some(pos + mask.trailing_zeros() as usize);
             }
@@ -1004,7 +997,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq1 = self.eq_pair_16(&c0[16..32], &c1[16..32]);
             let eq2 = self.eq_pair_16(&c0[32..48], &c1[32..48]);
             let eq3 = self.eq_pair_16(&c0[48..64], &c1[48..64]);
-            if mask8x16_any(eq0 | eq1 | eq2 | eq3) {
+            if (eq0 | eq1 | eq2 | eq3).any_true() {
                 match self.verify_block64(haystack, ci * 64, c0, c1, &mut verify_budget) {
                     VerifyStep::Found(hit) => return Some(hit),
                     VerifyStep::Continue => {}
@@ -1019,7 +1012,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         let (rem1_16, _) = rem1.as_chunks::<16>();
         for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
             let eq = self.eq_pair_16(c0, c1);
-            if mask8x16_any(eq) {
+            if eq.any_true() {
                 let mask = eq.to_bitmask() & 0xFFFF;
                 match self.verify_mask(haystack, pos, mask, &mut verify_budget) {
                     VerifyStep::Found(hit) => return Some(hit),

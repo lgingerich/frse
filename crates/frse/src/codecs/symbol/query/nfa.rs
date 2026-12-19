@@ -9,7 +9,6 @@ use fearless_simd::{Simd, SimdBase, SimdMask, mask8x16, mask16x8, prelude::*, u8
 use crate::codecs::symbol::SymbolWidth;
 use crate::codecs::symbol::decode::{read_u12_token, unpack_u12_pair};
 use crate::codecs::symbol::{SymbolTable, u12_byte_offset};
-use crate::util::bytes::mask8x16_any;
 use crate::util::slop::padded_tail_copy;
 use crate::util::{narrow, u64_to_usize};
 
@@ -215,12 +214,6 @@ fn u12_code_in_tile_or_payload<const N: usize>(
     } else {
         read_u12_token(payload, ti) & mask
     }
-}
-
-#[inline(always)]
-fn mask16x8_any<S: Simd>(mask: mask16x8<S>) -> bool {
-    let raw: [i16; 8] = mask.into();
-    (raw[0] | raw[1] | raw[2] | raw[3] | raw[4] | raw[5] | raw[6] | raw[7]) != 0
 }
 
 /// Maximum `popcount(bloom_lo) * popcount(bloom_hi)` for [`U12NfaKind::Bloom`]:
@@ -555,7 +548,7 @@ impl<'a> NfaFilter<'a> {
         while pos + 32 <= len {
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[pos..pos + 16]));
             let m1 = anchor_mask(u8x16::from_slice(simd, &compressed[pos + 16..pos + 32]));
-            if !mask8x16_any(m0 | m1) {
+            if !(m0 | m1).any_true() {
                 pos += 32;
                 continue;
             }
@@ -573,7 +566,7 @@ impl<'a> NfaFilter<'a> {
         }
         if pos + 16 <= len {
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[pos..pos + 16]));
-            if mask8x16_any(m0) {
+            if m0.any_true() {
                 let mut bits = m0.to_bitmask() & 0xFFFF;
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
@@ -592,7 +585,7 @@ impl<'a> NfaFilter<'a> {
             let tail_start = len - 16;
             let skip = pos - tail_start;
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[tail_start..len]));
-            if mask8x16_any(m0) {
+            if m0.any_true() {
                 let mut bits = (m0.to_bitmask() & 0xFFFF) & (u64::MAX << skip);
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
@@ -851,7 +844,7 @@ impl<'a> NfaFilter<'a> {
         while pos + 16 <= len {
             let m0 = anchor_eq(u16x8::from_slice(simd, &tile[pos..pos + 8]));
             let m1 = anchor_eq(u16x8::from_slice(simd, &tile[pos + 8..pos + 16]));
-            if mask16x8_any(m0 | m1) {
+            if (m0 | m1).any_true() {
                 let bits = (m0.to_bitmask() & 0xFF) | ((m1.to_bitmask() & 0xFF) << 8);
                 if let Some(hit) =
                     self.verify_u12_tile_bits::<N, false>(tables, ctx, bounds, pos, bits)
@@ -863,7 +856,7 @@ impl<'a> NfaFilter<'a> {
         }
         if pos + 8 <= len {
             let m0 = anchor_eq(u16x8::from_slice(simd, &tile[pos..pos + 8]));
-            if mask16x8_any(m0)
+            if m0.any_true()
                 && let Some(hit) = self.verify_u12_tile_bits::<N, false>(
                     tables,
                     ctx,
@@ -880,7 +873,7 @@ impl<'a> NfaFilter<'a> {
             let tail_start = len - 8;
             let skip = pos - tail_start;
             let m0 = anchor_eq(u16x8::from_slice(simd, &tile[tail_start..len]));
-            if mask16x8_any(m0) {
+            if m0.any_true() {
                 let bits = (m0.to_bitmask() & 0xFF) & (u64::MAX << skip);
                 if let Some(hit) =
                     self.verify_u12_tile_bits::<N, false>(tables, ctx, bounds, tail_start, bits)
@@ -922,7 +915,7 @@ impl<'a> NfaFilter<'a> {
         let mut pos = 0usize;
         while pos + 16 <= len {
             let cand = probe16(pos);
-            if mask8x16_any(cand)
+            if cand.any_true()
                 && let Some(hit) = self.verify_u12_tile_bits::<N, true>(
                     tables,
                     ctx,
@@ -939,7 +932,7 @@ impl<'a> NfaFilter<'a> {
             let tail_start = len - 16;
             let skip = pos - tail_start;
             let cand = probe16(tail_start);
-            if mask8x16_any(cand) {
+            if cand.any_true() {
                 let bits = (cand.to_bitmask() & 0xFFFF) & (u64::MAX << skip);
                 if let Some(hit) =
                     self.verify_u12_tile_bits::<N, true>(tables, ctx, bounds, tail_start, bits)

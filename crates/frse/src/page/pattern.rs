@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use fearless_simd::{Level, dispatch};
 use fearless_simd::{Simd, prelude::*, u8x16};
 
-use crate::util::bytes::{NeedlePlan, PreparedSubstring, SimdSubstringScanner, mask8x16_any};
+use crate::util::bytes::{NeedlePlan, PreparedSubstring, SimdSubstringScanner};
 use crate::util::{narrow, u64_to_usize};
 
 /// Necessary literal condition extracted from a complex SQL `LIKE` pattern.
@@ -902,7 +902,7 @@ fn match_masked_pair16<S: Simd, const IGNORE_ASCII_CASE: bool>(
         c1.simd_eq(v1)
     };
     let both = eq0 & eq1;
-    mask8x16_any(both).then(|| both.to_bitmask() & 0xFFFF)
+    both.any_true().then(|| both.to_bitmask() & 0xFFFF)
 }
 
 #[inline(always)]

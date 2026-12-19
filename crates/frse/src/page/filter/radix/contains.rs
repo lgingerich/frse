@@ -12,7 +12,7 @@ use crate::codecs::radix::{
 use crate::errors::FrseError;
 use crate::page::filter::scan::{FramedScan, LenRange, has_prefix_needle_overlap};
 use crate::page::repr::{ParsedRadixMeta, RadixGroupCtx};
-use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner, mask8x16_any};
+use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -407,8 +407,6 @@ impl FramedScan<'_> {
             let scanner = finder.scanner(simd);
             let vd0 = u8x16::splat(simd, d0_byte);
             let vd1 = u8x16::splat(simd, d1_byte);
-            let shift1 =
-                u8x16::from_slice(simd, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
             let mut row_buf = vec![0u8; res_len];
             let mut p = 0usize;
             if payload.len() >= 64 {
@@ -418,14 +416,14 @@ impl FramedScan<'_> {
                     let c2 = unpack.indices(&payload[p + 24..p + 40]);
                     let c3 = unpack.indices(&payload[p + 36..p + 52]);
                     let c4 = unpack.indices(&payload[p + 48..p + 64]);
-                    let m0 = c0.simd_eq(vd0) & c0.concat_swizzle_dyn_precise(c1, shift1).simd_eq(vd1);
-                    let m1 = c1.simd_eq(vd0) & c1.concat_swizzle_dyn_precise(c2, shift1).simd_eq(vd1);
-                    let m2 = c2.simd_eq(vd0) & c2.concat_swizzle_dyn_precise(c3, shift1).simd_eq(vd1);
-                    let m3 = c3.simd_eq(vd0) & c3.concat_swizzle_dyn_precise(c4, shift1).simd_eq(vd1);
-                    if mask8x16_any(m0 | m1 | m2 | m3) {
+                    let m0 = c0.simd_eq(vd0) & c0.slide::<1>(c1).simd_eq(vd1);
+                    let m1 = c1.simd_eq(vd0) & c1.slide::<1>(c2).simd_eq(vd1);
+                    let m2 = c2.simd_eq(vd0) & c2.slide::<1>(c3).simd_eq(vd1);
+                    let m3 = c3.simd_eq(vd0) & c3.slide::<1>(c4).simd_eq(vd1);
+                    if (m0 | m1 | m2 | m3).any_true() {
                         self.verify_radix64_digit_block(
                             (payload, p, base_row, g_start, res_len, step),
-                            (unpack, shift1, vd0, vd1),
+                            (unpack, vd0, vd1),
                             (alphabet, &scanner, &mut row_buf),
                             out,
                         );
@@ -456,7 +454,7 @@ impl FramedScan<'_> {
     fn verify_radix64_digit_block<S: Simd>(
         self,
         (payload, p, base_row, g_start, res_len, step): (&[u8], usize, usize, usize, usize, usize),
-        (unpack, shift1, vd0, vd1): (Radix64Unpack<S>, u8x16<S>, u8x16<S>, u8x16<S>),
+        (unpack, vd0, vd1): (Radix64Unpack<S>, u8x16<S>, u8x16<S>),
         (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
         out: &mut [u64],
     ) {
@@ -474,9 +472,7 @@ impl FramedScan<'_> {
                 let mut last_row: Option<usize> = None;
                 for chunk_i in 0..4usize {
                     let m = c[chunk_i].simd_eq(vd0)
-                        & c[chunk_i]
-                            .concat_swizzle_dyn_precise(c[chunk_i + 1], shift1)
-                            .simd_eq(vd1);
+                        & c[chunk_i].slide::<1>(c[chunk_i + 1]).simd_eq(vd1);
                     let mut bits = m.to_bitmask() & 0xFFFF;
                     while bits != 0 {
                         let lane_bit = bits.trailing_zeros() as usize;

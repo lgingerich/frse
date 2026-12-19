@@ -53,6 +53,41 @@ pub(crate) fn is_valid_bit(validity: Option<&[u8]>, row_id: usize) -> bool {
     }
 }
 
+/// Pack 64 `u32` predicate results into a 64-bit LSB-first mask in four 16-lane quarters.
+///
+/// Accumulating four contiguous 4-lane `u32` masks per quarter keeps all comparisons and
+/// bit-weight reductions in 32-bit lanes before combining the four 16-bit quarters into `u64`,
+/// preventing LLVM from emitting `ld4` deinterleaves and SVE `z`-register stack spills on
+/// ARMv9/Neoverse-V2.
+#[inline(always)]
+pub(crate) fn pack_mask64_u32(
+    buf: &[u32; BITMAP_WORD_BITS],
+    mut pred: impl FnMut(u32) -> bool,
+) -> u64 {
+    #[inline(always)]
+    fn pack16(chunk: &[u32; 16], pred: &mut impl FnMut(u32) -> bool) -> u32 {
+        const WEIGHTS: [[u32; 4]; 4] = [
+            [1, 2, 4, 8],
+            [16, 32, 64, 128],
+            [256, 512, 1024, 2048],
+            [4096, 8192, 16384, 32768],
+        ];
+        let mut acc = [0u32; 4];
+        for (quad, weights) in chunk.as_chunks::<4>().0.iter().zip(WEIGHTS.iter()) {
+            for lane in 0..4 {
+                let mask = 0u32.wrapping_sub(u32::from(pred(quad[lane])));
+                acc[lane] |= mask & weights[lane];
+            }
+        }
+        acc[0] | acc[1] | acc[2] | acc[3]
+    }
+    let chunks = buf.as_chunks::<16>().0;
+    u64::from(pack16(&chunks[0], &mut pred))
+        | (u64::from(pack16(&chunks[1], &mut pred)) << 16)
+        | (u64::from(pack16(&chunks[2], &mut pred)) << 32)
+        | (u64::from(pack16(&chunks[3], &mut pred)) << 48)
+}
+
 /// Load the `word_index`-th 64-bit little-endian word from a validity byte slice, zero-padding
 /// trailing bytes on a partial final word (`word_index * 8 < validity_bytes.len()`).
 ///

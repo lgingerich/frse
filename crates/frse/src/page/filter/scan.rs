@@ -128,24 +128,11 @@ impl LenRange {
         }
         let lo = self.min;
         let span = self.max_incl - lo;
-        let mut bits = 0u64;
-        if span == 0 {
-            for (q, &[a, b, c, d]) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
-                let m = u64::from(a == lo)
-                    | (u64::from(b == lo) << 1)
-                    | (u64::from(c == lo) << 2)
-                    | (u64::from(d == lo) << 3);
-                bits |= m << (q * 4);
-            }
+        let bits = if span == 0 {
+            crate::util::bitmap::pack_mask64_u32(rlen_buf, |v| v == lo)
         } else {
-            for (q, &[a, b, c, d]) in rlen_buf.as_chunks::<4>().0.iter().enumerate() {
-                let m = u64::from(a.wrapping_sub(lo) <= span)
-                    | (u64::from(b.wrapping_sub(lo) <= span) << 1)
-                    | (u64::from(c.wrapping_sub(lo) <= span) << 2)
-                    | (u64::from(d.wrapping_sub(lo) <= span) << 3);
-                bits |= m << (q * 4);
-            }
-        }
+            crate::util::bitmap::pack_mask64_u32(rlen_buf, |v| v.wrapping_sub(lo) <= span)
+        };
         bits & active
     }
 }

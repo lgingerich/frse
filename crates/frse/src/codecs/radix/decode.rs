@@ -526,10 +526,9 @@ impl<S: Simd> Radix64Unpack<S> {
     #[inline(always)]
     pub(crate) fn new(simd: S) -> Self {
         Self {
-            shuffle: u8x16::from_slice(
-                simd,
-                &[0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16],
-            ),
+            // Lane 3 of each `u32` is shifted/masked out by `mask_digit0..3`, so index `0` avoids
+            // out-of-range zeroing (`swizzle_dyn_precise`) on x86_64 AVX2/AVX-512.
+            shuffle: u8x16::from_slice(simd, &[0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0]),
             mask_digit0: u32x4::splat(simd, 0x0000_003F),
             mask_digit1: u32x4::splat(simd, 0x0000_3F00),
             mask_digit2: u32x4::splat(simd, 0x003F_0000),
@@ -540,7 +539,7 @@ impl<S: Simd> Radix64Unpack<S> {
     #[inline(always)]
     pub(crate) fn indices(self, window: &[u8]) -> u8x16<S> {
         let word = u8x16::from_slice(self.shuffle.simd, window)
-            .swizzle_dyn_precise(self.shuffle)
+            .swizzle_dyn(self.shuffle)
             .bitcast::<u32x4<S>>();
         ((word & self.mask_digit0)
             | ((word << 2) & self.mask_digit1)

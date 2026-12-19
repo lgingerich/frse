@@ -1778,14 +1778,9 @@ impl<'a> MiniBlockIdsView<'a> {
                 }
             } else {
                 let tbl_hi = u8x16::from_slice(simd, &hit_bytes[16..32]);
-                let mask_15 = u8x16::splat(simd, 0x0F);
-                let hi_thresh = u8x16::splat(simd, 128);
                 self.filter_groups_with(active_rows, out_bitmap, false, pred, |off, count, _| {
                     eval_packed_u8_64_const::<_, 8>(simd, self.packed_data, off, count, |v| {
-                        let byte_idx = (v >> 3) & mask_15;
-                        let lo = tbl_lo.swizzle_dyn(byte_idx);
-                        let hi = tbl_hi.swizzle_dyn(byte_idx);
-                        let byte_val = v.simd_ge(hi_thresh).select(hi, lo);
+                        let byte_val = tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3);
                         let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
                         (!((byte_val & bit_mask).simd_eq(zero).to_bitmask())) & 0xFFFF
                     })
@@ -2023,16 +2018,8 @@ fn eval_packed_u8_64_const<S: Simd, const W: usize>(
 }
 
 #[inline(always)]
-fn eval_u32_64(buf: &[u32; MINI_BLOCK_ROWS], mut pred: impl FnMut(u32) -> bool) -> u64 {
-    let mut bits = 0u64;
-    for (q, &[a, b, c, d]) in buf.as_chunks::<4>().0.iter().enumerate() {
-        let m = u64::from(pred(a))
-            | (u64::from(pred(b)) << 1)
-            | (u64::from(pred(c)) << 2)
-            | (u64::from(pred(d)) << 3);
-        bits |= m << (q * 4);
-    }
-    bits
+fn eval_u32_64(buf: &[u32; MINI_BLOCK_ROWS], pred: impl FnMut(u32) -> bool) -> u64 {
+    crate::util::bitmap::pack_mask64_u32(buf, pred)
 }
 
 struct GroupValidateState {
