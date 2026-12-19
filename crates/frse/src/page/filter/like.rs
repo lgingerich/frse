@@ -1,6 +1,6 @@
 use fearless_simd::{Level, Simd, dispatch};
 
-use super::fallback::RowPred;
+use super::fallback::{RowPredCase, RowPredForCase};
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{
     FilterScope, FramedScan, LenRange, PageScan, bytes_contains, bytes_eq,
@@ -14,6 +14,7 @@ use crate::page::pattern::{
 use crate::page::repr::{FramedPage, PageKind, ParsedRadixMeta};
 use crate::util::bytes::PreparedSubstring;
 use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
+use crate::util::narrow;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
@@ -57,21 +58,6 @@ fn filter_out_min_len(
 
 impl PageScan<'_> {
     pub(super) fn like(self, pattern: &[u8], out: &mut Vec<u64>) -> Result<(), FrseError> {
-        if self.ignore_ascii_case {
-            self.like_case::<true>(pattern, out)
-        } else {
-            self.like_case::<false>(pattern, out)
-        }
-    }
-
-    fn like_case<const IGNORE_ASCII_CASE: bool>(
-        self,
-        pattern: &[u8],
-        out: &mut Vec<u64>,
-    ) -> Result<(), FrseError>
-    where
-        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
-    {
         match LikePattern::parse(pattern) {
             LikePattern::Any => self.all_active_valid(out),
             LikePattern::Equals(lit) => self.eq(&lit, out),
@@ -79,18 +65,14 @@ impl PageScan<'_> {
             LikePattern::EndsWith(lit) => self.ends_with(&lit, out),
             LikePattern::Contains(lit) => self.contains(&lit, out),
             LikePattern::StartsAndEnds(pre, suf) => {
-                self.like_starts_and_ends::<IGNORE_ASCII_CASE>(pattern, (&pre, &suf), out)
+                self.like_starts_and_ends(pattern, (&pre, &suf), out)
             }
-            LikePattern::CharLen { min, exact } => {
-                self.like_char_len::<IGNORE_ASCII_CASE>(pattern, min, exact, out)
-            }
-            LikePattern::Complex(prefilters) => {
-                self.like_complex::<IGNORE_ASCII_CASE>(pattern, &prefilters, out)
-            }
+            LikePattern::CharLen { min, exact } => self.like_char_len(pattern, min, exact, out),
+            LikePattern::Complex(prefilters) => self.like_complex(pattern, &prefilters, out),
         }
     }
 
-    fn like_starts_and_ends<const IGNORE_ASCII_CASE: bool>(
+    fn like_starts_and_ends(
         self,
         pattern: &[u8],
         (pre, suf): (&[u8], &[u8]),
@@ -120,11 +102,11 @@ impl PageScan<'_> {
             return Ok(());
         }
         let cp = fp.const_prefix();
-        let need_len_check =
-            lens.constant_value().is_none() && affixes_can_overlap(pre, suf, IGNORE_ASCII_CASE);
+        let need_len_check = lens.constant_value().is_none()
+            && affixes_can_overlap(pre, suf, self.ignore_ascii_case);
         if !cp.is_empty() {
             if pre.len() <= cp.len() {
-                if !bytes_eq(&cp[..pre.len()], pre, IGNORE_ASCII_CASE) {
+                if !bytes_eq(&cp[..pre.len()], pre, self.ignore_ascii_case) {
                     return Ok(());
                 }
                 // Every non-empty row starts with `pre`, and `suf` is non-empty so `ends_with`
@@ -134,7 +116,7 @@ impl PageScan<'_> {
                     filter_out_min_len(self.framed(fp), lens, min_len, out);
                 }
                 return Ok(());
-            } else if !bytes_eq(&pre[..cp.len()], cp, IGNORE_ASCII_CASE) {
+            } else if !bytes_eq(&pre[..cp.len()], cp, self.ignore_ascii_case) {
                 return Ok(());
             }
         }
@@ -165,18 +147,15 @@ impl PageScan<'_> {
         )
     }
 
-    fn like_char_len<const IGNORE_ASCII_CASE: bool>(
+    fn like_char_len(
         self,
         pattern: &[u8],
         min: u64,
         exact: bool,
         out: &mut Vec<u64>,
-    ) -> Result<(), FrseError>
-    where
-        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
-    {
+    ) -> Result<(), FrseError> {
         if !self.page.is_ascii() {
-            return self.like_complex::<IGNORE_ASCII_CASE>(pattern, &[], out);
+            return self.like_complex(pattern, &[], out);
         }
         if !self.prepare_output(out) {
             return Ok(());
@@ -208,27 +187,20 @@ impl PageScan<'_> {
         lit: &[u8],
         windows: [(u32, u32); 2],
         scratch: &mut Vec<u64>,
-    ) -> Result<(usize, usize), FrseError> {
+    ) -> Result<(usize, usize), FrseError>
+    where
+        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
+    {
         let Some(len_range) = LenRange::at_least(lit.len()) else {
             return Ok((0, 0));
         };
-        if IGNORE_ASCII_CASE {
-            let finder = PreparedSubstring::<true>::new(lit);
-            dispatch!(Level::new(), simd => {
-                let scanner = finder.scanner(simd);
-                self.run_probe_windows(fp, windows, scratch, |scan, out| {
-                    scan.filter_rows_simd(simd, out, len_range, RowPred::SubstringCi(&scanner))
-                })
+        let finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit);
+        dispatch!(Level::new(), simd => {
+            let scanner = finder.scanner(simd);
+            self.run_probe_windows(fp, windows, scratch, |scan, out| {
+                scan.filter_rows_simd(simd, out, len_range, RowPredCase::substring(&scanner))
             })
-        } else {
-            let finder = PreparedSubstring::<false>::new(lit);
-            dispatch!(Level::new(), simd => {
-                let scanner = finder.scanner(simd);
-                self.run_probe_windows(fp, windows, scratch, |scan, out| {
-                    scan.filter_rows_simd(simd, out, len_range, RowPred::SubstringExact(&scanner))
-                })
-            })
-        }
+        })
     }
 
     fn run_probe_windows(
@@ -265,7 +237,7 @@ impl PageScan<'_> {
     /// Probe two 64-row groups (start and middle) with `Contains(lit)` before paying for a full-page
     /// compressed NFA/SIMD scan. Skipping a >75%-selective `Contains` prefilter is always sound
     /// because `SimdLikeMatcher` verifies every active row.
-    fn contains_prefilter_is_high_selectivity<const IGNORE_ASCII_CASE: bool>(
+    fn contains_prefilter_is_high_selectivity(
         self,
         fp: FramedPage<'_>,
         lit: &[u8],
@@ -301,12 +273,11 @@ impl PageScan<'_> {
             bytes <= 65_536
         };
         let (probe_hits, probe_rows) = if use_decoded_probe {
-            self.probe_contains_decoded::<IGNORE_ASCII_CASE>(
-                fp,
-                lit,
-                [(s0, e0), (s1, e1)],
-                scratch,
-            )?
+            if self.ignore_ascii_case {
+                self.probe_contains_decoded::<true>(fp, lit, [(s0, e0), (s1, e1)], scratch)?
+            } else {
+                self.probe_contains_decoded::<false>(fp, lit, [(s0, e0), (s1, e1)], scratch)?
+            }
         } else {
             let mut hits = 0usize;
             let mut rows = 0usize;
@@ -332,7 +303,7 @@ impl PageScan<'_> {
         Ok(probe_hits.saturating_mul(4) > probe_rows.saturating_mul(3))
     }
 
-    fn run_like_prefilters<const IGNORE_ASCII_CASE: bool>(
+    fn run_like_prefilters(
         self,
         fp: FramedPage<'_>,
         prefilters: &[LikePreFilter],
@@ -343,7 +314,7 @@ impl PageScan<'_> {
         let total_rows = (self.scope.end - self.scope.start) as usize;
         let mut prev_hits = self.scope.max_active_rows();
         for pf in prefilters.iter().take(LIKE_PREFILTER_STAGES_MAX) {
-            if !like_prefilter_worthwhile(fp, pf, IGNORE_ASCII_CASE)? {
+            if !like_prefilter_worthwhile(fp, pf, self.ignore_ascii_case)? {
                 continue;
             }
             let cur_scan = if has_cand {
@@ -353,8 +324,7 @@ impl PageScan<'_> {
             };
             if let LikePreFilter::Contains(lit) = pf
                 && !has_cand
-                && cur_scan
-                    .contains_prefilter_is_high_selectivity::<IGNORE_ASCII_CASE>(fp, lit, scratch)?
+                && cur_scan.contains_prefilter_is_high_selectivity(fp, lit, scratch)?
             {
                 continue;
             }
@@ -432,15 +402,12 @@ impl PageScan<'_> {
         }
     }
 
-    fn like_complex<const IGNORE_ASCII_CASE: bool>(
+    fn like_complex(
         self,
         pattern: &[u8],
         prefilters: &[LikePreFilter],
         out: &mut Vec<u64>,
-    ) -> Result<(), FrseError>
-    where
-        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
-    {
+    ) -> Result<(), FrseError> {
         if !self.prepare_output(out) {
             return Ok(());
         }
@@ -450,6 +417,23 @@ impl PageScan<'_> {
         let PageKind::Framed(fp) = self.page.kind() else {
             unreachable!("WholeDict handled above");
         };
+        if self.ignore_ascii_case {
+            self.like_complex_framed::<true>(fp, pattern, prefilters, out)
+        } else {
+            self.like_complex_framed::<false>(fp, pattern, prefilters, out)
+        }
+    }
+
+    fn like_complex_framed<const IGNORE_ASCII_CASE: bool>(
+        self,
+        fp: FramedPage<'_>,
+        pattern: &[u8],
+        prefilters: &[LikePreFilter],
+        out: &mut Vec<u64>,
+    ) -> Result<(), FrseError>
+    where
+        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
+    {
         let mut matcher = CompiledLikeMatcher::<IGNORE_ASCII_CASE>::compile(pattern);
         let cp = fp.const_prefix();
         if let Some((seg1_end, seg2)) = matcher.two_seg_after_const_prefix(cp) {
@@ -471,9 +455,8 @@ impl PageScan<'_> {
                 with_query_scratch(
                     |s| &s.like_scratch,
                     |scratch| {
-                        let Some(has_cand) = self.run_like_prefilters::<IGNORE_ASCII_CASE>(
-                            fp, prefilters, cand, scratch,
-                        )?
+                        let Some(has_cand) =
+                            self.run_like_prefilters(fp, prefilters, cand, scratch)?
                         else {
                             return Ok(());
                         };
@@ -558,7 +541,10 @@ impl FramedScan<'_> {
         (lit, k): (&[u8], usize),
         (cp_skip, len_range): (usize, LenRange),
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
+    ) -> Result<(), FrseError>
+    where
+        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
+    {
         let cp = self.fp.const_prefix();
         let cp_tail = &cp[cp_skip.min(cp.len())..];
         let finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit);
@@ -593,35 +579,17 @@ impl FramedScan<'_> {
                 |body| scanner.contains(&body[..body.len() - k]),
             );
         }
-        if IGNORE_ASCII_CASE {
-            let ci_finder = PreparedSubstring::<true>::new(lit);
-            let ci_scanner = ci_finder.scanner(simd);
-            self.filter_rows_simd(
-                simd,
-                out,
-                len_range,
-                RowPred::TrailingUnderscoresCi {
-                    scanner: &ci_scanner,
-                    cp_skip,
-                    k,
-                    min_tail: lit.len() + k,
-                },
-            )
-        } else {
-            let ex_finder = PreparedSubstring::<false>::new(lit);
-            let ex_scanner = ex_finder.scanner(simd);
-            self.filter_rows_simd(
-                simd,
-                out,
-                len_range,
-                RowPred::TrailingUnderscoresExact {
-                    scanner: &ex_scanner,
-                    cp_skip,
-                    k,
-                    min_tail: lit.len() + k,
-                },
-            )
-        }
+        self.filter_rows_simd(
+            simd,
+            out,
+            len_range,
+            RowPredCase::trailing_underscores(
+                &scanner,
+                narrow(cp_skip),
+                narrow(k),
+                narrow(lit.len() + k),
+            ),
+        )
     }
 
     fn eval_like_complex_rows<const IGNORE_ASCII_CASE: bool>(
@@ -632,7 +600,7 @@ impl FramedScan<'_> {
         out: &mut [u64],
     ) -> Result<(), FrseError>
     where
-        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
+        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
     {
         dispatch!(Level::new(), simd => {
             if is_ascii
@@ -668,58 +636,13 @@ impl FramedScan<'_> {
                     |body| simd_matcher.matches(body),
                 );
             }
-            matcher.filter_rows_with_like((self, simd), (is_ascii, cp_skip, len_range), out)
+            let simd_matcher = matcher.scanner(simd, is_ascii);
+            self.filter_rows_simd(
+                simd,
+                out,
+                len_range,
+                RowPredCase::like(&simd_matcher, narrow(cp_skip)),
+            )
         })
-    }
-}
-
-trait LikeMatcherFilterRows {
-    fn filter_rows_with_like<S: Simd>(
-        &self,
-        scan_simd: (FramedScan<'_>, S),
-        cfg: (bool, usize, LenRange),
-        out: &mut [u64],
-    ) -> Result<(), FrseError>;
-}
-
-impl LikeMatcherFilterRows for CompiledLikeMatcher<false> {
-    #[inline(always)]
-    fn filter_rows_with_like<S: Simd>(
-        &self,
-        (scan, simd): (FramedScan<'_>, S),
-        (is_ascii, cp_skip, len_range): (bool, usize, LenRange),
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let simd_matcher = self.scanner(simd, is_ascii);
-        scan.filter_rows_simd(
-            simd,
-            out,
-            len_range,
-            RowPred::LikeExact {
-                matcher: &simd_matcher,
-                cp_skip,
-            },
-        )
-    }
-}
-
-impl LikeMatcherFilterRows for CompiledLikeMatcher<true> {
-    #[inline(always)]
-    fn filter_rows_with_like<S: Simd>(
-        &self,
-        (scan, simd): (FramedScan<'_>, S),
-        (is_ascii, cp_skip, len_range): (bool, usize, LenRange),
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let simd_matcher = self.scanner(simd, is_ascii);
-        scan.filter_rows_simd(
-            simd,
-            out,
-            len_range,
-            RowPred::LikeCi {
-                matcher: &simd_matcher,
-                cp_skip,
-            },
-        )
     }
 }

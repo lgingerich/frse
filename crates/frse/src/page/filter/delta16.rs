@@ -2,12 +2,11 @@ use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow};
 
 use super::scan::{
-    FramedScan, LenRange, bytes_eq, unpack_group_and_filter_len, with_query_scratch,
+    FramedScan, LenRange, bytes_eq, read_sym_tok, unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
-    PHRASE_LEN_MAX, SuffixMatch, SymbolTable, SymbolWidth, TOK0_LCP_MATCHED, TOK0_ORD_GT_BASE,
-    TOK0_ORD_UNDECIDED, read_u12_token,
+    SuffixMatch, SymbolTable, SymbolWidth, TOK0_LCP_MATCHED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -367,15 +366,6 @@ trait Delta16GroupOps {
 }
 
 #[inline(always)]
-fn read_symbol_code<const IS_U8: bool>(stream: &[u8], tok_idx: usize) -> usize {
-    if IS_U8 {
-        usize::from(stream[tok_idx])
-    } else {
-        read_u12_token(stream, tok_idx)
-    }
-}
-
-#[inline(always)]
 fn eval_tok0_ord_lcp<const IS_U8: bool>(
     table: &SymbolTable,
     stream: &[u8],
@@ -384,7 +374,7 @@ fn eval_tok0_ord_lcp<const IS_U8: bool>(
     bound: &[u8],
 ) -> (Ordering, usize) {
     if !tok0.is_empty() && toks.start < toks.end {
-        let v = tok0[read_symbol_code::<IS_U8>(stream, toks.start)];
+        let v = tok0[read_sym_tok::<IS_U8>(stream, toks.start)];
         if v < TOK0_ORD_GT_BASE {
             return (Ordering::Less, usize::from(v));
         }
@@ -458,7 +448,7 @@ impl<const IS_U8: bool> Delta16GroupOps for Delta16SymbolGroup<'_, IS_U8> {
     ) -> usize {
         let toks = self.tok_offs[lane]..self.tok_offs[lane + 1];
         if !self.tok0_lo.is_empty() && toks.start < toks.end {
-            let v = self.tok0_lo[read_symbol_code::<IS_U8>(self.stream, toks.start)];
+            let v = self.tok0_lo[read_sym_tok::<IS_U8>(self.stream, toks.start)];
             if v < TOK0_LCP_MATCHED {
                 return usize::from(v);
             }
@@ -582,69 +572,6 @@ fn delta16_prefix_word<O: Delta16GroupOps, const IGNORE_ASCII_CASE: bool>(
     bits
 }
 
-/// Fast padded `Delta16 + Symbol` quarter scan using `decode_random_access_tokens`
-/// (16B wild copies with `PHRASE_LEN_MAX` scratch headroom and zero per-row zero-fill).
-#[inline]
-pub(super) fn scan_delta16_symbol_padded(
-    (cand, glen, cp): (u64, usize, &[u8]),
-    (table, stream): (&SymbolTable, &[u8]),
-    (gbuf, tok_offs): (&GroupLens, &[usize; PACKED_GROUP_SIZE + 1]),
-    row_buf: &mut Vec<u8>,
-    mut pred: impl FnMut(&[u8]) -> bool,
-) -> u64 {
-    let cp_len = cp.len();
-    let pad = usize::from(PHRASE_LEN_MAX);
-    let mut bits = 0u64;
-    let mut q_start = 0usize;
-    while q_start < glen {
-        let q_len = (glen - q_start).min(DELTA16_GROUP_SIZE);
-        let q_cand = u16::try_from((cand >> q_start) & ((1u64 << q_len) - 1))
-            .expect("q_len <= DELTA16_GROUP_SIZE (16) fits in u16");
-        if q_cand == 0 {
-            q_start += DELTA16_GROUP_SIZE;
-            continue;
-        }
-        let last_off = (u16::BITS - 1 - q_cand.leading_zeros()) as usize;
-        if row_buf.len() < cp_len + pad {
-            row_buf.resize(cp_len + pad, 0);
-        }
-        if cp_len > 0 {
-            row_buf[..cp_len].copy_from_slice(cp);
-        }
-        for off in 0..=last_off {
-            let lane = q_start + off;
-            let rlen = gbuf.rlens[lane] as usize;
-            let is_cand = ((q_cand >> off) & 1) != 0;
-            if rlen == 0 {
-                if is_cand && pred(b"") {
-                    bits |= 1u64 << lane;
-                }
-                continue;
-            }
-            if rlen == cp_len {
-                if is_cand && pred(cp) {
-                    bits |= 1u64 << lane;
-                }
-                continue;
-            }
-            if row_buf.len() < rlen + pad {
-                row_buf.resize(rlen + pad, 0);
-            }
-            let dst_start = cp_len + gbuf.plens[lane] as usize;
-            let _ = table.decode_random_access_tokens(
-                stream,
-                tok_offs[lane]..tok_offs[lane + 1],
-                &mut row_buf[dst_start..rlen + pad],
-            );
-            if is_cand && pred(&row_buf[..rlen]) {
-                bits |= 1u64 << lane;
-            }
-        }
-        q_start += DELTA16_GROUP_SIZE;
-    }
-    bits
-}
-
 #[cold]
 #[inline(never)]
 fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
@@ -732,7 +659,7 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
         for lane in 0..PACKED_GROUP_SIZE {
             let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
             let (acc, und) = if ts < te {
-                verdicts[read_symbol_code::<IS_U8>(stream, te - 1)].accept_undecided_bits()
+                verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
             } else {
                 (0, 1)
             };
@@ -746,7 +673,7 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
         active &= active - 1;
         let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
         let (acc, und) = if ts < te {
-            verdicts[read_symbol_code::<IS_U8>(stream, te - 1)].accept_undecided_bits()
+            verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
         } else {
             (0, 1)
         };

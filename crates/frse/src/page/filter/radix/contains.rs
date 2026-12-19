@@ -147,8 +147,74 @@ fn decode_radix64_group_into_buf<S: fearless_simd::Simd>(
     (count, total_len)
 }
 
-/// Inline byte-slice equality avoiding libc `memcmp` call/stub overhead for packed radix rows.
+/// Contiguous packed-payload range for a clean fixed-stride `Direct + Radix` scan.
+#[derive(Clone, Copy)]
+struct FlatConstLenRange<'a> {
+    payload: &'a [u8],
+    g_start: u32,
+    base_row: u32,
+    num_rows: u32,
+}
+
 impl FramedScan<'_> {
+    #[inline(always)]
+    fn flat_const_len_range<'a>(
+        self,
+        ctx: RadixGroupCtx<'a>,
+        step: usize,
+    ) -> Option<FlatConstLenRange<'a>> {
+        let g_range = self.scope.group_range();
+        let (g_start, g_end) = (g_range.start, g_range.end);
+        if g_start >= g_end {
+            return None;
+        }
+        let base_row = g_start * PACKED_GROUP_SIZE;
+        let end_row = (g_end * PACKED_GROUP_SIZE).min(self.fp.num_rows() as usize);
+        let num_rows = end_row.saturating_sub(base_row);
+        if num_rows == 0 {
+            return None;
+        }
+        let byte_start = ctx.radix_view.group_packed_offset(g_start);
+        let payload = &ctx.radix_view.payload[byte_start..byte_start + num_rows * step];
+        Some(FlatConstLenRange {
+            payload,
+            g_start: narrow(g_start),
+            base_row: narrow(base_row),
+            num_rows: narrow(num_rows),
+        })
+    }
+
+    #[inline(always)]
+    fn scan_radix_flat_const_len(
+        self,
+        flat: FlatConstLenRange<'_>,
+        step: usize,
+        mut find_candidate: impl FnMut(&[u8]) -> Option<usize>,
+        mut verify_row: impl FnMut(&[u8], Range<usize>) -> bool,
+        out: &mut [u64],
+    ) {
+        let g_start = flat.g_start as usize;
+        let base_row = flat.base_row as usize;
+        let payload = flat.payload;
+        let step_div = FastDivU32::new(narrow(step));
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            let Some(rel) = find_candidate(&payload[pos..]) else {
+                break;
+            };
+            let abs_off = pos + rel;
+            let local_row = step_div.div_usize(abs_off);
+            let row_start = local_row * step;
+            let row_end = row_start + step;
+            let row_idx = base_row + local_row;
+            let g = row_idx / PACKED_GROUP_SIZE;
+            let lane = row_idx % PACKED_GROUP_SIZE;
+            if ((self.active_word(g) >> lane) & 1) != 0 && verify_row(payload, row_start..row_end) {
+                out[g - g_start] |= 1u64 << lane;
+            }
+            pos = row_end;
+        }
+    }
     #[inline(always)]
     fn scan_direct_radix_clean_rows_inner(
         self,
@@ -235,44 +301,21 @@ impl FramedScan<'_> {
         mut verify_row: impl FnMut(&[u8]) -> bool,
         out: &mut [u64],
     ) {
+        let Some(flat) = self.flat_const_len_range(ctx, step) else {
+            return;
+        };
         simd.vectorize(
             #[inline(always)]
             || {
-                let g_range = self.scope.group_range();
-                let (g_start, g_end) = (g_range.start, g_range.end);
-                if g_start >= g_end {
-                    return;
-                }
-                let base_row = g_start * PACKED_GROUP_SIZE;
-                let end_row = (g_end * PACKED_GROUP_SIZE).min(self.fp.num_rows() as usize);
-                let num_rows = end_row.saturating_sub(base_row);
-                if num_rows == 0 {
-                    return;
-                }
-                let byte_start = ctx.radix_view.group_packed_offset(g_start);
-                let byte_end = byte_start + num_rows * step;
-                let payload = ctx.radix_view.payload;
-                let step_div = FastDivU32::new(narrow(step));
-                let mut pos = byte_start;
-                while pos < byte_end {
-                    let Some(rel) = needle_simd.find_candidate_byte(simd, &payload[pos..byte_end])
-                    else {
-                        break;
-                    };
-                    let abs_off = pos + rel;
-                    let local_row = step_div.div_usize(abs_off - byte_start);
-                    let row_start = byte_start + local_row * step;
-                    let row_end = row_start + step;
-                    let row_idx = base_row + local_row;
-                    let g = row_idx / PACKED_GROUP_SIZE;
-                    let lane = row_idx % PACKED_GROUP_SIZE;
-                    if ((self.active_word(g) >> lane) & 1) != 0
-                        && verify_row(&payload[row_start..row_end])
-                    {
-                        out[g - g_start] |= 1u64 << lane;
-                    }
-                    pos = row_end;
-                }
+                self.scan_radix_flat_const_len(
+                    flat,
+                    step,
+                    #[inline(always)]
+                    |rem| needle_simd.find_candidate_byte(simd, rem),
+                    #[inline(always)]
+                    |payload, span| verify_row(&payload[span]),
+                    out,
+                );
             },
         );
     }
@@ -408,20 +451,9 @@ impl FramedScan<'_> {
         (alphabet, target, finder): (&Alphabet64, &[u8], PreparedSubstring<'_, false>),
         out: &mut [u64],
     ) {
-        let g_range = self.scope.group_range();
-        let (g_start, g_end) = (g_range.start, g_range.end);
-        if g_start >= g_end {
+        let Some(flat) = self.flat_const_len_range(ctx, step) else {
             return;
-        }
-        let base_row = g_start * PACKED_GROUP_SIZE;
-        let end_row = (g_end * PACKED_GROUP_SIZE).min(self.fp.num_rows() as usize);
-        let num_rows = end_row.saturating_sub(base_row);
-        if num_rows == 0 {
-            return;
-        }
-        let byte_start = ctx.radix_view.group_packed_offset(g_start);
-        let payload = &ctx.radix_view.payload[byte_start..byte_start + num_rows * step];
-        let step_div = FastDivU32::new(narrow(step));
+        };
         with_query_scratch(
             |s| &s.decode_buf,
             |row_buf| {
@@ -433,33 +465,20 @@ impl FramedScan<'_> {
                     let needle_simd = Radix64NeedleSimd::prepare(simd, target, alphabet);
                     let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
                     let scanner = finder.scanner(simd);
-                    let mut pos = 0usize;
-                    while pos < payload.len() {
-                        let Some(rel) = needle_simd.find_candidate_byte(simd, &payload[pos..]) else {
-                            break;
-                        };
-                        let abs_off = pos + rel;
-                        let local_row = step_div.div_usize(abs_off);
-                        let row_start = local_row * step;
-                        let row_end = row_start + step;
-                        let row_idx = base_row + local_row;
-                        let g = row_idx / PACKED_GROUP_SIZE;
-                        let lane = row_idx % PACKED_GROUP_SIZE;
-                        if ((self.active_word(g) >> lane) & 1) != 0 {
+                    self.scan_radix_flat_const_len(
+                        flat,
+                        step,
+                        #[inline(always)]
+                        |rem| needle_simd.find_candidate_byte(simd, rem),
+                        #[inline(always)]
+                        |payload, span| {
                             decode_radix64_row_simd(
-                                payload,
-                                row_start..row_end,
-                                res_len,
-                                r64_regs,
-                                alphabet,
-                                row_buf,
+                                payload, span, res_len, r64_regs, alphabet, row_buf,
                             );
-                            if scanner.contains(&row_buf[..res_len]) {
-                                out[g - g_start] |= 1u64 << lane;
-                            }
-                        }
-                        pos = row_end;
-                    }
+                            scanner.contains(&row_buf[..res_len])
+                        },
+                        out,
+                    );
                 });
             },
         );
@@ -474,19 +493,9 @@ impl FramedScan<'_> {
         (alphabet, target, finder): (&Alphabet64, &[u8], PreparedSubstring<'_, false>),
         out: &mut [u64],
     ) {
-        let g_range = self.scope.group_range();
-        let (g_start, g_end) = (g_range.start, g_range.end);
-        if g_start >= g_end {
+        let Some(flat) = self.flat_const_len_range(ctx, step) else {
             return;
-        }
-        let base_row = g_start * PACKED_GROUP_SIZE;
-        let end_row = (g_end * PACKED_GROUP_SIZE).min(self.fp.num_rows() as usize);
-        let num_rows = end_row.saturating_sub(base_row);
-        if num_rows == 0 {
-            return;
-        }
-        let byte_start = ctx.radix_view.group_packed_offset(g_start);
-        let payload = &ctx.radix_view.payload[byte_start..byte_start + num_rows * step];
+        };
         let d0_byte = alphabet.inverse()[usize::from(target[0])];
         let d1_byte = alphabet.inverse()[usize::from(target[1])];
         let res_len_div = FastDivU32::new(narrow(res_len));
@@ -500,7 +509,7 @@ impl FramedScan<'_> {
                 dispatch!(Level::new(), simd => {
                     self.scan_radix64_len2_flat_const_len_simd(
                         simd,
-                        (payload, base_row, g_start, num_rows, res_len, step),
+                        (flat, res_len, step),
                         (d0_byte, d1_byte, res_len_div),
                         (alphabet, &finder.scanner(simd), row_buf),
                         out,
@@ -514,18 +523,12 @@ impl FramedScan<'_> {
     fn scan_radix64_len2_flat_const_len_simd<S: Simd>(
         self,
         simd: S,
-        (payload, base_row, g_start, num_rows, res_len, step): (
-            &[u8],
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-        ),
+        (flat, res_len, step): (FlatConstLenRange<'_>, usize, usize),
         (d0_byte, d1_byte, res_len_div): (u8, u8, FastDivU32),
         (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
         out: &mut [u64],
     ) {
+        let payload = flat.payload;
         let unpack = Radix64Unpack::new(simd);
         let vd0 = u8x16::splat(simd, d0_byte);
         let vd1 = u8x16::splat(simd, d1_byte);
@@ -545,7 +548,7 @@ impl FramedScan<'_> {
                     let mask = pack_mask64_u8x16(simd, m0, m1, m2, m3);
                     self.verify_radix64_digit_block(
                         simd,
-                        (payload, (p / 3) * 4, base_row, g_start, res_len, step),
+                        (flat, (p / 3) * 4, res_len, step),
                         (mask, res_len_div),
                         (alphabet, scanner, row_buf),
                         out,
@@ -556,7 +559,10 @@ impl FramedScan<'_> {
             }
         }
         let tail_start_row = res_len_div.div_usize((p / 3) * 4);
+        let num_rows = flat.num_rows as usize;
         if tail_start_row < num_rows {
+            let base_row = flat.base_row as usize;
+            let g_start = flat.g_start as usize;
             let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
             for local_row in tail_start_row..num_rows {
                 let row_idx = base_row + local_row;
@@ -579,18 +585,14 @@ impl FramedScan<'_> {
     fn verify_radix64_digit_block<S: Simd>(
         self,
         simd: S,
-        (payload, base_digit, base_row, g_start, res_len, step): (
-            &[u8],
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-        ),
+        (flat, base_digit, res_len, step): (FlatConstLenRange<'_>, usize, usize, usize),
         (mut bits, res_len_div): (u64, FastDivU32),
         (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
         out: &mut [u64],
     ) {
+        let payload = flat.payload;
+        let base_row = flat.base_row as usize;
+        let g_start = flat.g_start as usize;
         simd.vectorize(
             #[inline(always)]
             || {

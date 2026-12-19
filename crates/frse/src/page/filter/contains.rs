@@ -2,8 +2,7 @@ use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch};
 
-use super::delta16::scan_delta16_symbol_padded;
-use super::fallback::{RowMatcher, RowPred};
+use super::fallback::{RowMatcher, RowPredCase, RowPredForCase};
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{FramedScan, LenRange, PageScan, bytes_contains, with_query_scratch};
 use crate::codecs::symbol::{
@@ -52,20 +51,15 @@ impl FramedScan<'_> {
         len_range: LenRange,
         needle: &[u8],
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        if CI {
-            let finder = PreparedSubstring::<true>::new(needle);
-            dispatch!(Level::new(), simd => {
-                let scanner = finder.scanner(simd);
-                self.filter_rows_simd(simd, out, len_range, RowPred::SubstringCi(&scanner))
-            })
-        } else {
-            let finder = PreparedSubstring::<false>::new(needle);
-            dispatch!(Level::new(), simd => {
-                let scanner = finder.scanner(simd);
-                self.filter_rows_simd(simd, out, len_range, RowPred::SubstringExact(&scanner))
-            })
-        }
+    ) -> Result<(), FrseError>
+    where
+        RowPredCase: RowPredForCase<CI>,
+    {
+        let finder = PreparedSubstring::<CI>::new(needle);
+        dispatch!(Level::new(), simd => {
+            let scanner = finder.scanner(simd);
+            self.filter_rows_simd(simd, out, len_range, RowPredCase::substring(&scanner))
+        })
     }
 
     #[inline(always)]
@@ -370,16 +364,22 @@ impl FramedScan<'_> {
         let finder = PreparedSubstring::<CI>::new(needle);
         let table = cfg.0;
         let stream = views.2.stream;
-        let mut row_buf = Vec::new();
         dispatch!(Level::new(), simd => {
             let scanner = finder.scanner(simd);
+            let mut matcher = RowMatcher::new(LenRange::ANY, |row: &[u8]| scanner.contains(row));
             self.run_delta16_nfa_group_loop(cfg, views, out, |glen, gbuf, tok_offsets, cand| {
-                scan_delta16_symbol_padded(
-                    (cand, glen, cp),
-                    (table, stream),
-                    (gbuf, tok_offsets),
-                    &mut row_buf,
-                    |row: &[u8]| scanner.contains(row),
+                matcher.scan_delta16_word::<{ PHRASE_LEN_MAX as usize }>(
+                    cand,
+                    glen,
+                    cp,
+                    gbuf,
+                    |lane, dst| {
+                        let _ = table.decode_random_access_tokens(
+                            stream,
+                            tok_offsets[lane]..tok_offsets[lane + 1],
+                            dst,
+                        );
+                    },
                 )
             });
         });
