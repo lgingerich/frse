@@ -85,6 +85,26 @@ impl PhraseIndex {
         }
     }
 
+    /// Resize the active hash table to `target_buckets` (a power of two in `64..=SYMBOLS_MAX`)
+    /// after `self.clear(scratch)`. Shrinking truncates `len` without freeing capacity so switching
+    /// between `U8` (`256` buckets = 16 KiB, L1d-resident) and `U12` (`512..=4096` buckets) never
+    /// reallocates after warmup.
+    fn set_bucket_count(&mut self, target_buckets: usize) {
+        if self.hash3.len() == target_buckets {
+            return;
+        }
+        assert!(
+            target_buckets.is_power_of_two() && target_buckets >= 64,
+            "PhraseIndex bucket_count must be a power of two >= 64"
+        );
+        self.hash3.resize(target_buckets, [HashSlot::default(); 4]);
+        self.overflow_span
+            .resize(target_buckets, OverflowSpan::default());
+        self.bucket_nonempty.resize(target_buckets >> 6, 0u64);
+        self.hash_mask = narrow(target_buckets - 1);
+        self.hash_shift = 32 - target_buckets.trailing_zeros();
+    }
+
     /// Sparse-clear and rebuild `self` (and optionally `short2`) from an iterator of
     /// `(code, offset_in_tails, phrase_bytes)` entries in `O(N)` time using 14 length buckets
     /// (`3..=16` bytes) instead of comparison sorting.
@@ -104,6 +124,8 @@ impl PhraseIndex {
             s2.clear();
         }
         self.clear(scratch);
+        let target_buckets = phrase_count.next_power_of_two().clamp(256, SYMBOLS_MAX);
+        self.set_bucket_count(target_buckets);
         for bucket in &mut scratch.by_len {
             bucket.clear();
         }
@@ -345,7 +367,7 @@ impl PhraseIndex {
         position: usize,
         tails: &T,
         single: &[u16; 256],
-        short2_lut: &[u16],
+        short2_lut: &[u16; 65_536],
     ) -> (usize, u16) {
         let word = u64::from_le_bytes([
             source[position],
@@ -374,7 +396,7 @@ impl PhraseIndex {
         source: &[u8],
         position: usize,
         single: &[u16; 256],
-        short2_lut: &[u16],
+        short2_lut: &[u16; 65_536],
     ) -> (usize, u16) {
         let remaining = source.len() - position;
         if remaining >= 3 {
@@ -407,7 +429,7 @@ impl PhraseIndex {
         source: &[u8],
         tails: &T,
         single: &[u16; 256],
-        short2_lut: &[u16],
+        short2_lut: &[u16; 65_536],
         mut on_match: impl FnMut(usize, u16),
     ) {
         let mut position = 0usize;
@@ -431,7 +453,7 @@ impl PhraseIndex {
         source: &[u8],
         tails: &T,
         single: &[u16; 256],
-        short2_lut: &[u16],
+        short2_lut: &[u16; 65_536],
         mut on_code: impl FnMut(u16),
     ) {
         self.for_each_match_with_len(source, tails, single, short2_lut, |_, code| on_code(code));
@@ -647,13 +669,13 @@ impl PhraseSpan {
 /// RAII guard returned by [`Short2Scratch::load_short2`] that restores every loaded key back to
 /// `u16::MAX` on drop, even on unwind, so the shared 64K 2-byte LUT stays clean between uses.
 pub(super) struct Short2LutGuard<'a> {
-    lut: &'a mut [u16],
+    lut: &'a mut [u16; 65_536],
     entries: &'a [(u16, u16)],
 }
 
 impl Short2LutGuard<'_> {
     #[inline(always)]
-    pub(super) fn lut(&self) -> &[u16] {
+    pub(super) fn lut(&self) -> &[u16; 65_536] {
         self.lut
     }
 }
@@ -686,8 +708,10 @@ impl Short2Scratch {
 
     /// Borrow the 64K 2-byte lookup table for read-only matching during training.
     #[inline(always)]
-    pub(super) fn lut(&self) -> &[u16] {
-        &self.short2
+    pub(super) fn lut(&self) -> &[u16; 65_536] {
+        self.short2
+            .first_chunk::<65_536>()
+            .expect("Short2Scratch::short2 always has exactly 65_536 entries")
     }
 
     /// Insert one `(key, code)` entry during trainer `PhraseIndex` rebuilds, recording `key` for
@@ -708,7 +732,10 @@ impl Short2Scratch {
             self.used2.is_empty(),
             "trainer sparse entries must be cleared before SymbolEncoder loads short2"
         );
-        let lut = &mut self.short2[..];
+        let lut = self
+            .short2
+            .first_chunk_mut::<65_536>()
+            .expect("Short2Scratch::short2 always has exactly 65_536 entries");
         for &(key, code) in entries {
             lut[usize::from(key)] = code;
         }

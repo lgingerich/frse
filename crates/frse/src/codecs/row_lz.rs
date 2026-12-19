@@ -666,30 +666,49 @@ fn copy_overlap(out: &mut [u8], dst: usize, src: usize, len: usize) {
     }
 }
 
-/// Safe-Rust 16B/8B wildcard copy from an external slice (`comp` or `dict`) into `out`,
-/// avoiding libc `memcpy` call overhead on short 1–48 B runs while keeping strict bounds safety.
+/// Safe-Rust 16B/8B/4B wildcard copy from an external slice (`comp` or `dict`) into `out`,
+/// avoiding libc `memcpy` call overhead on short 1–48 B runs (including snippets at the very end
+/// of the preset dictionary where `sp + 16 > src.len()`) while keeping strict bounds safety.
 #[inline(always)]
 fn copy_wild_external(out: &mut [u8], op: usize, src: &[u8], sp: usize, len: usize) {
-    if len <= 16 && op + 16 <= out.len() && sp + 16 <= src.len() {
-        let chunk: [u8; 16] = src[sp..sp + 16].try_into().expect("16B headroom verified");
-        out[op..op + 16].copy_from_slice(&chunk);
-        return;
-    }
-    if len <= 48 && op + len + 16 <= out.len() && sp + len + 16 <= src.len() {
-        let mut k = 0usize;
-        while k < len {
-            let chunk: [u8; 16] = src[sp + k..sp + k + 16]
-                .try_into()
-                .expect("16B loop headroom verified");
-            out[op + k..op + k + 16].copy_from_slice(&chunk);
-            k += 16;
+    if len <= 16 {
+        if op + 16 <= out.len() && sp + 16 <= src.len() {
+            let chunk: [u8; 16] = src[sp..sp + 16].try_into().expect("16B headroom verified");
+            out[op..op + 16].copy_from_slice(&chunk);
+            return;
         }
-        return;
-    }
-    if len <= 8 && op + 8 <= out.len() && sp + 8 <= src.len() {
-        let chunk: [u8; 8] = src[sp..sp + 8].try_into().expect("8B headroom verified");
-        out[op..op + 8].copy_from_slice(&chunk);
-        return;
+        if len >= 8 {
+            let head: [u8; 8] = src[sp..sp + 8].try_into().expect("len >= 8");
+            let tail: [u8; 8] = src[sp + len - 8..sp + len].try_into().expect("len >= 8");
+            out[op..op + 8].copy_from_slice(&head);
+            out[op + len - 8..op + len].copy_from_slice(&tail);
+            return;
+        }
+        if op + 8 <= out.len() && sp + 8 <= src.len() {
+            let chunk: [u8; 8] = src[sp..sp + 8].try_into().expect("8B headroom verified");
+            out[op..op + 8].copy_from_slice(&chunk);
+            return;
+        }
+        if len >= 4 {
+            let head: [u8; 4] = src[sp..sp + 4].try_into().expect("len >= 4");
+            let tail: [u8; 4] = src[sp + len - 4..sp + len].try_into().expect("len >= 4");
+            out[op..op + 4].copy_from_slice(&head);
+            out[op + len - 4..op + len].copy_from_slice(&tail);
+            return;
+        }
+    } else if len <= 48 {
+        let need = len.next_multiple_of(16);
+        if op + need <= out.len() && sp + need <= src.len() {
+            let mut k = 0usize;
+            while k < len {
+                let chunk: [u8; 16] = src[sp + k..sp + k + 16]
+                    .try_into()
+                    .expect("16B loop headroom verified");
+                out[op + k..op + k + 16].copy_from_slice(&chunk);
+                k += 16;
+            }
+            return;
+        }
     }
     out[op..op + len].copy_from_slice(&src[sp..sp + len]);
 }
@@ -707,7 +726,7 @@ fn copy_match_intra(out: &mut [u8], op: usize, offset: usize, len: usize) {
             out[op..op + 16].copy_from_slice(&chunk);
             return;
         }
-        if len <= 48 && op + len + 16 <= out.len() {
+        if len <= 48 && op + len.next_multiple_of(16) <= out.len() {
             let mut k = 0usize;
             while k < len {
                 let chunk: [u8; 16] = out[src + k..src + k + 16]

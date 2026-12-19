@@ -31,13 +31,13 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 
 /// Tile row cap for `range_views`: multiple of both `PACKED_GROUP_SIZE` (64) and
 /// `DELTA16_GROUP_SIZE` (16) so every tile aligns cleanly with packed groups and `Delta16` reset
-/// boundaries while keeping stack offsets tiny (`1025 * 4 B = 4 KiB`).
-pub(super) const VIEW_TILE_ROWS: usize = 1024;
+/// boundaries while keeping stack offsets tiny (`513 * 4 B = 2 KiB`).
+pub(super) const VIEW_TILE_ROWS: usize = 512;
 
-/// Target L1d working-set ceiling for view tiles (`16 KiB` stays inside 64 KiB Graviton4/x86 L1d
-/// alongside `table16` (~20–30 KiB) so decoded bytes remain L1d-hot when `push_views_from_tile`
-/// reads them).
-const VIEW_TILE_MAX_BYTES: usize = 16 * 1024;
+/// Target L1d working-set ceiling for view tiles (`8 KiB` keeps `u12_meta (16K) + active
+/// u12_bytes (~24K) + tile_out (8K) + tile_offs (2K) + out_views (8K) <= 58 KiB < 64 KiB`
+/// Graviton4/x86 L1d so decoded bytes remain L1d-hot when `push_views_from_tile` reads them).
+const VIEW_TILE_MAX_BYTES: usize = 8 * 1024;
 
 // Inline-only pages (`len <= 12` for every row) always fit a full `VIEW_TILE_ROWS` tile inside
 // a reusable stack scratch buffer of size `VIEW_TILE_MAX_BYTES + SIMD_SLOP`.
@@ -1004,11 +1004,9 @@ fn decode_delta16_symbol_views_tiles<S: Simd>(
             &mut tile_offsets[..=tile_rows],
             cp,
             |tile_out, offs| {
-                if tile_suf > 0 {
+                let suf_buf = if tile_suf > 0 {
                     let needed = tile_suf + SIMD_SLOP;
-                    if suf_scratch.capacity() == 0 {
-                        suf_scratch = vec![0u8; needed];
-                    } else if suf_scratch.len() < needed {
+                    if suf_scratch.len() < needed {
                         suf_scratch.resize(needed, 0);
                     }
                     decode_delta16_symbol_tile(
@@ -1019,7 +1017,10 @@ fn decode_delta16_symbol_views_tiles<S: Simd>(
                         (&tile_rlens[..tile_rows], &tile_plens[..tile_rows], cp_len),
                         &mut suf_scratch[..needed],
                     );
-                }
+                    &suf_scratch[..needed]
+                } else {
+                    &[]
+                };
                 offs[0] = 0;
                 let mut chain = Delta16Chain::new(
                     cp,
@@ -1029,10 +1030,10 @@ fn decode_delta16_symbol_views_tiles<S: Simd>(
                     },
                 );
                 chain.assemble_tile(
+                    simd,
                     cur,
-                    &tile_rlens[..tile_rows],
-                    &tile_plens[..tile_rows],
-                    &suf_scratch[..tile_suf],
+                    (&tile_rlens[..tile_rows], &tile_plens[..tile_rows]),
+                    (suf_buf, tile_suf),
                 );
                 Ok(chain.written_u32() as usize)
             },

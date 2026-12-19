@@ -243,62 +243,132 @@ impl<'a> Delta16Chain<'a> {
     }
 
     /// Tight L1d-streaming assembly of an aligned `Delta16 + Symbol` 2-half tile.
-    pub(super) fn assemble_tile(
+    ///
+    /// Uses slop-padded 16B/32B SIMD loads/stores for short prefix/suffix runs (`<= 32 B`) so
+    /// common `Delta16` chains avoid libc `memmove`/`memcpy` calls. `suf_buf` must carry
+    /// `SIMD_SLOP` trailing bytes whenever `suf_len > 0`.
+    #[inline(never)]
+    pub(super) fn assemble_tile<S: Simd>(
         &mut self,
+        simd: S,
         tile_start: usize,
-        tile_rlens: &[u32],
-        tile_plens: &[u32],
-        suf_bytes: &[u8],
+        (tile_rlens, tile_plens): (&[u32], &[u32]),
+        (suf_buf, suf_len): (&[u8], usize),
     ) {
         assert!(
             tile_start.is_multiple_of(DELTA16_GROUP_SIZE),
             "Delta16 bulk tile must begin on a DELTA16_GROUP_SIZE leader boundary"
         );
-        let cp_len = self.cp.len();
-        let mut suf_pos = 0usize;
-        let mut write_off = u64_to_usize(self.write_off);
-        let mut out_row = u64_to_usize(self.out_row);
-        let mut prev_body_start = self.prev_body_start.map(u64_to_usize);
-        for (idx, (&rlen_u32, &plen_u32)) in tile_rlens.iter().zip(tile_plens).enumerate() {
-            if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
-                prev_body_start = None;
-            }
-            let rlen = rlen_u32 as usize;
-            if rlen > 0 {
-                let row_start = write_off;
-                if cp_len > 0 {
-                    self.output[row_start..row_start + cp_len].copy_from_slice(self.cp);
-                }
-                let body_start = row_start + cp_len;
-                let body_len = rlen - cp_len;
-                if body_len > 0 {
-                    let plen = plen_u32 as usize;
-                    let res_len = body_len - plen;
-                    if plen > 0 {
-                        let pstart =
-                            prev_body_start.expect("aligned Delta16 group chains off previous row");
-                        self.output.copy_within(pstart..pstart + plen, body_start);
-                    }
-                    if res_len > 0 {
-                        self.output[body_start + plen..row_start + rlen]
-                            .copy_from_slice(&suf_bytes[suf_pos..suf_pos + res_len]);
-                        suf_pos += res_len;
-                    }
-                    prev_body_start = Some(body_start);
-                }
-                write_off = row_start + rlen;
-            }
-            out_row += 1;
-            self.row_offsets[out_row] = narrow(write_off);
-        }
-        assert_eq!(
-            suf_pos,
-            suf_bytes.len(),
-            "Delta16 tile assembly must consume every decoded suffix byte"
+        assert!(
+            suf_len == 0 || suf_buf.len() >= suf_len + SIMD_SLOP,
+            "Delta16 assemble_tile requires SIMD_SLOP trailing headroom on suf_buf"
         );
-        self.write_off = write_off as u64;
-        self.out_row = out_row as u64;
-        self.prev_body_start = prev_body_start.map(|v| v as u64);
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let cp_len = self.cp.len();
+                let cp_vec = make_cp_vec(simd, self.cp);
+                let out_len = self.output.len();
+                let mut suf_pos = 0usize;
+                let mut write_off = u64_to_usize(self.write_off);
+                let mut out_row = u64_to_usize(self.out_row);
+                let mut prev_body_start = self.prev_body_start.map(u64_to_usize);
+                for (idx, (&rlen_u32, &plen_u32)) in tile_rlens.iter().zip(tile_plens).enumerate() {
+                    if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
+                        prev_body_start = None;
+                    }
+                    let rlen = rlen_u32 as usize;
+                    if rlen > 0 {
+                        let row_start = write_off;
+                        if cp_len > 0 {
+                            write_const_prefix(self.cp, cp_vec, self.output, row_start);
+                        }
+                        let body_start = row_start + cp_len;
+                        let body_len = rlen - cp_len;
+                        if body_len > 0 {
+                            let plen = plen_u32 as usize;
+                            let res_len = body_len - plen;
+                            if plen > 0 {
+                                let pstart = prev_body_start
+                                    .expect("aligned Delta16 group chains off previous row");
+                                copy_delta16_prefix(simd, self.output, pstart, body_start, plen);
+                            }
+                            if res_len > 0 {
+                                let suf_dst = body_start + plen;
+                                copy_slop_short(
+                                    simd,
+                                    suf_buf,
+                                    suf_pos,
+                                    self.output,
+                                    (suf_dst, res_len, out_len),
+                                );
+                                suf_pos += res_len;
+                            }
+                            prev_body_start = Some(body_start);
+                        }
+                        write_off = row_start + rlen;
+                    }
+                    out_row += 1;
+                    self.row_offsets[out_row] = narrow(write_off);
+                }
+                assert_eq!(
+                    suf_pos, suf_len,
+                    "Delta16 tile assembly must consume every decoded suffix byte"
+                );
+                self.write_off = write_off as u64;
+                self.out_row = out_row as u64;
+                self.prev_body_start = prev_body_start.map(|v| v as u64);
+            },
+        );
+    }
+}
+
+/// Copy `plen` non-overlapping prefix bytes from `output[pstart..]` into `output[body_start..]`.
+/// For `<= 32 B` with output slop, loads into SIMD registers before storing so even if
+/// `pstart + 16 > body_start` the over-read never aliases the destination write.
+#[inline(always)]
+fn copy_delta16_prefix<S: Simd>(
+    simd: S,
+    output: &mut [u8],
+    pstart: usize,
+    body_start: usize,
+    plen: usize,
+) {
+    if plen <= 16 && body_start + 16 <= output.len() {
+        let v0 = u8x16::from_slice(simd, &output[pstart..pstart + 16]);
+        v0.store_slice(&mut output[body_start..body_start + 16]);
+    } else if plen <= 32 && body_start + 32 <= output.len() {
+        let v0 = u8x16::from_slice(simd, &output[pstart..pstart + 16]);
+        let v1 = u8x16::from_slice(simd, &output[pstart + 16..pstart + 32]);
+        v0.store_slice(&mut output[body_start..body_start + 16]);
+        v1.store_slice(&mut output[body_start + 16..body_start + 32]);
+    } else {
+        // `pstart + plen <= body_start` by Delta16 invariant: split proves non-overlap (`memcpy`).
+        let (prev_part, cur_part) = output.split_at_mut(body_start);
+        cur_part[..plen].copy_from_slice(&prev_part[pstart..pstart + plen]);
+    }
+}
+
+/// Copy `len` bytes from slop-padded `src[src_off..]` to `dst[dst_off..]`, using 16B/32B SIMD
+/// stores when `len <= 32` and `dst_off + 16/32 <= dst_len`.
+#[inline(always)]
+fn copy_slop_short<S: Simd>(
+    simd: S,
+    src: &[u8],
+    src_off: usize,
+    dst: &mut [u8],
+    (dst_off, len, dst_len): (usize, usize, usize),
+) {
+    if len <= 16 && dst_off + 16 <= dst_len {
+        u8x16::from_slice(simd, &src[src_off..src_off + 16])
+            .store_slice(&mut dst[dst_off..dst_off + 16]);
+    } else if len <= 32 && dst_off + 32 <= dst_len {
+        u8x16::from_slice(simd, &src[src_off..src_off + 16])
+            .store_slice(&mut dst[dst_off..dst_off + 16]);
+        u8x16::from_slice(simd, &src[src_off + 16..src_off + 32])
+            .store_slice(&mut dst[dst_off + 16..dst_off + 32]);
+    } else {
+        dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
     }
 }
 
@@ -712,7 +782,12 @@ fn decode_delta16_symbol_tiles<S: Simd>(
             (&tile_rlens, &tile_plens, cp_len),
             &mut suf_scratch[..tile_suf + SIMD_SLOP],
         );
-        chain.assemble_tile(row, &tile_rlens, &tile_plens, &suf_scratch[..tile_suf]);
+        let suf_buf = if tile_suf > 0 {
+            &suf_scratch[..tile_suf + SIMD_SLOP]
+        } else {
+            &[]
+        };
+        chain.assemble_tile(simd, row, (&tile_rlens, &tile_plens), (suf_buf, tile_suf));
         row = next_row;
     }
 }
@@ -1003,7 +1078,7 @@ pub(in crate::page) const SYMBOL_2H_MIN_BYTES: usize = 512;
 /// Target per-tile scratch byte cap for tiled 2-half symbol suffix decoding (`Delta16 +
 /// Symbol`): keeps `<= 1 MiB` pages in a single 2-half pass while bounding peak scratch memory
 /// and keeping `suf_scratch` L2/L3-hot on multi-hundred-MiB pages.
-const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 1024 * 1024;
+const SYMBOL_SCRATCH_TILE_BYTES_MAX: usize = 256 * 1024;
 /// Maximum rows unpacked into a single `Delta16 + Symbol` tile (`16K * 8 B = 128 KiB` for
 /// `tile_rlens` + `tile_plens`, keeping metadata L2-hot on 122K-row+ groups while decoding all
 /// `<= 16K`-row pages in one pass).

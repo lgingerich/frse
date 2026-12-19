@@ -1179,6 +1179,9 @@ fn decode_two_half_u8_lp_quads<S: Simd>(
     let mut in_off = 0usize;
 
     while in_off + 4 <= byte_len {
+        if out0.len().min(out1.len()) < 128 {
+            break;
+        }
         let (Some(ch0), Some(ch1)) = (
             s0.get(in_off..).and_then(|s| s.first_chunk::<4>()),
             s1.get(in_off..).and_then(|s| s.first_chunk::<4>()),
@@ -1368,6 +1371,9 @@ fn decode_two_half_u12_lp_quads<
     let mut in_off = 0usize;
 
     while in_off + 8 <= stream_len {
+        if out0.len().min(out1.len()) < 128 {
+            break;
+        }
         let (Some(ch0), Some(ch1)) = (
             s0.get(in_off..).and_then(|s| s.first_chunk::<8>()),
             s1.get(in_off..).and_then(|s| s.first_chunk::<8>()),

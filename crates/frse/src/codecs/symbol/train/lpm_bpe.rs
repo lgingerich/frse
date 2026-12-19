@@ -317,7 +317,7 @@ impl LpmSampleSource<'_> {
 fn for_each_short2_match(
     row: &[u8],
     single: &[u16; 256],
-    short2_lut: &[u16],
+    short2_lut: &[u16; 65_536],
     mut on_token: impl FnMut(u16),
 ) {
     let mut pos = 0usize;

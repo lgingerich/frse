@@ -53,6 +53,11 @@ thread_local! {
     static QUERY_SCRATCH: QueryScratch = const { QueryScratch::new() };
 }
 
+/// Maximum per-slot byte capacity retained in [`QUERY_SCRATCH`] TLS after a call (`64 KiB` covers
+/// bitmaps for up to 524K-row pages with zero re-allocation while releasing multi-million-row
+/// transient spikes).
+const QUERY_SCRATCH_RETAIN_BYTES_MAX: usize = 64 * 1024;
+
 #[inline]
 pub(super) fn with_query_scratch<T, R>(
     select: impl FnOnce(&QueryScratch) -> &Cell<Vec<T>>,
@@ -62,6 +67,9 @@ pub(super) fn with_query_scratch<T, R>(
         let cell = select(scratch);
         let mut buffer = cell.take();
         let result = body(&mut buffer);
+        if buffer.capacity().saturating_mul(size_of::<T>()) > QUERY_SCRATCH_RETAIN_BYTES_MAX {
+            buffer = Vec::new();
+        }
         cell.set(buffer);
         result
     })

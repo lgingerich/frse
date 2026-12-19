@@ -475,7 +475,7 @@ pub(super) struct LoadedCandidate<'a> {
     table: &'a mut CandidateTable,
     index: &'a PhraseIndex,
     single: &'a [u16; 256],
-    short2_lut: &'a [u16],
+    short2_lut: &'a [u16; 65_536],
 }
 
 impl LoadedCandidate<'_> {
@@ -601,7 +601,7 @@ impl BpeWorkspace {
     #[must_use]
     pub(super) fn new() -> Self {
         Self {
-            index: PhraseIndex::with_buckets(SYMBOLS_MAX),
+            index: PhraseIndex::with_buckets(256),
             index_build: IndexBuildScratch::new(),
             loaded: None,
             loaded_single: [u16::MAX; 256],

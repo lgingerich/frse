@@ -70,13 +70,14 @@ impl<'a> PageDecoder<'a> {
     /// # Panics
     /// Panics only if a trusted wire buffer contains corrupt inner payloads.
     pub fn all(&self, output: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
-        output.clear();
         let row_count = self.page.row_count() as usize;
         let total_raw = self.page.total_raw_bytes() as usize;
-        resize_zeroed_u32(row_offsets, row_count + 1);
         if row_count == 0 || total_raw == 0 {
+            output.clear();
+            resize_zeroed_u32(row_offsets, row_count + 1);
             return;
         }
+        resize_for_overwrite_u32(row_offsets, row_count + 1);
         let written = with_slop_vec(output, 0, total_raw, |buf| {
             self.decode_range_into(0..self.page.row_count(), buf, row_offsets)
                 .expect("total_raw_bytes and row_count + 1 are exact")
@@ -120,8 +121,38 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        output.clear();
-        self.append_range(range, output, row_offsets)
+        FrseError::check_range(&range, self.page.row_count())?;
+        let count = (range.end - range.start) as usize;
+        if count == 0 || self.page.total_raw_bytes() == 0 {
+            output.clear();
+            resize_zeroed_u32(row_offsets, count + 1);
+            return Ok(());
+        }
+        let range_bytes = self.range_byte_len(range.clone())?;
+        if range_bytes == 0 {
+            output.clear();
+            resize_zeroed_u32(row_offsets, count + 1);
+            return Ok(());
+        }
+        range_bytes
+            .checked_add(SIMD_SLOP)
+            .ok_or(FrseError::LimitExceeded {
+                detail: "decoded output length overflow",
+            })?;
+        resize_for_overwrite_u32(row_offsets, count + 1);
+        let result = with_slop_vec(output, 0, range_bytes, |buf| {
+            self.decode_range_into(range, buf, row_offsets)
+        });
+        match result {
+            Ok(written) => {
+                debug_assert_eq!(written as usize, range_bytes);
+                Ok(())
+            }
+            Err(err) => {
+                output.clear();
+                Err(err)
+            }
+        }
     }
 
     /// Decode a contiguous slice `range` of rows, appending decoded bytes onto `output` while
@@ -200,28 +231,31 @@ impl<'a> PageDecoder<'a> {
         out_views: &mut Vec<u128>,
     ) -> Result<bool, FrseError> {
         FrseError::check_range(&range, self.page.row_count())?;
-        output.clear();
         out_views.clear();
         let count = (range.end - range.start) as usize;
         if count == 0 {
+            output.clear();
             return Ok(false);
         }
         if self.page.total_raw_bytes() == 0 {
+            output.clear();
             out_views.resize(count, 0u128);
             return Ok(false);
         }
         let range_bytes = self.range_byte_len(range.clone())?;
         if range_bytes == 0 {
+            output.clear();
             out_views.resize(count, 0u128);
             return Ok(false);
         }
         out_views.reserve(count);
         if is_inline_only_o1(self.page, range_bytes)? {
+            output.clear();
             decode_range_views_inline_scratch(self.page, range, buffer_id, range_bytes, out_views)?;
             debug_assert_eq!(out_views.len(), count);
             return Ok(false);
         }
-        let has_outlined = with_slop_vec(output, 0, range_bytes, |buf| {
+        let result = with_slop_vec(output, 0, range_bytes, |buf| {
             decode_range_views_into(
                 self.page,
                 range,
@@ -233,7 +267,14 @@ impl<'a> PageDecoder<'a> {
                     views: out_views,
                 },
             )
-        })?;
+        });
+        let has_outlined = match result {
+            Ok(outlined) => outlined,
+            Err(err) => {
+                output.clear();
+                return Err(err);
+            }
+        };
         debug_assert_eq!(out_views.len(), count);
         if !has_outlined {
             output.clear();
@@ -772,6 +813,21 @@ fn resize_zeroed_u32(vec: &mut Vec<u32>, len: usize) {
         *vec = vec![0u32; len];
     } else {
         vec.resize(len, 0);
+    }
+}
+
+/// Resize `vec` to `len` without clearing already-initialized elements so reused offset buffers
+/// skip a full-buffer `memset(0)` when the decoder overwrites `vec[1..len]`. Always resets
+/// `vec[0] = 0` when `len > 0`.
+#[inline]
+fn resize_for_overwrite_u32(vec: &mut Vec<u32>, len: usize) {
+    if vec.capacity() == 0 {
+        *vec = vec![0u32; len];
+    } else {
+        vec.resize(len, 0);
+        if let Some(first) = vec.first_mut() {
+            *first = 0;
+        }
     }
 }
 

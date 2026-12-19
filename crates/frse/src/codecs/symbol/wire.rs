@@ -300,6 +300,8 @@ impl SymbolTable {
             self.width = SymbolWidth::U8;
             self.lens_pad.clear();
             self.table16.clear();
+            self.u12_meta = Vec::new();
+            self.u12_bytes = Vec::new();
             self.u12_body_bytes = 0;
             self.body_count = 0;
             self.prefix_count = 0;
@@ -358,6 +360,12 @@ impl SymbolTable {
         raw_bytes: &[u8],
     ) {
         let body_count = raw_lens.len();
+        if prev_width == SymbolWidth::U12 {
+            // Release U12 TLS backing buffers when a cached slot transitions back to U8.
+            self.u12_meta = Vec::new();
+            self.u12_bytes = Vec::new();
+            self.u12_body_bytes = 0;
+        }
         self.lens_pad.clear();
         self.lens_pad.resize(table_capacity, 0);
         self.lens_pad[..body_count].copy_from_slice(raw_lens);
