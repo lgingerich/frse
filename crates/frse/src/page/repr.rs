@@ -221,11 +221,12 @@ impl<'a> FrsePage<'a> {
                 if std::str::from_utf8(fp.const_prefix()).is_err() {
                     return false;
                 }
-                let Ok(sym_view) = fp.symbol_view(payload) else {
-                    return false;
-                };
                 fp.with_symbol_table(symbol_table, |table| {
-                    table.stream_all_phrases_utf8(sym_view.stream)
+                    if table.all_slots_utf8() {
+                        return true;
+                    }
+                    fp.symbol_view(payload)
+                        .is_ok_and(|sym_view| table.stream_all_phrases_utf8(sym_view.stream))
                 })
             }
         }
@@ -445,9 +446,9 @@ pub struct WholeDictView<'a> {
     pub(super) flat_data: Option<&'a [u8]>,
     pub(super) flat_lens: Option<IndexedPackedU32<'a>>,
     flat_payload_offset: u32,
-    ids: MiniBlockIdsView<'a>,
+    pub(super) ids: MiniBlockIdsView<'a>,
     validity: Option<&'a [u8]>,
-    row_count: u32,
+    pub(super) row_count: u32,
 }
 
 impl<'a> WholeDictView<'a> {
@@ -466,11 +467,20 @@ impl<'a> WholeDictView<'a> {
     pub fn is_validated_utf8(&self) -> bool {
         self.dict_page.is_validated_utf8()
     }
+
     /// Number of unique sorted entries in the dictionary.
     #[inline(always)]
     #[must_use]
     pub const fn dictionary_count(&self) -> u32 {
         self.dict_layout.header.num_rows
+    }
+
+    /// Total uncompressed byte length across all unique entries in the embedded dictionary (`O(1)`
+    /// from the embedded dictionary page header).
+    #[inline(always)]
+    #[must_use]
+    pub const fn dictionary_total_bytes(&self) -> u32 {
+        self.dict_layout.header.total_raw_bytes
     }
 
     /// Byte range of the contiguous flat dictionary byte payload relative to the start of the

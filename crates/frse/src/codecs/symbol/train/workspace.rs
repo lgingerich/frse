@@ -1,7 +1,7 @@
 //! Reusable [`BpeWorkspace`], [`CandidateTable`], [`PairTable`], and shared symbol pruning
 //! primitives for unified `Geo-LPM-BPE` training.
 
-use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Scratch};
+use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Lut, Short2Scratch};
 use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, PrefixHashMatcher, fnv64_parts};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
@@ -351,11 +351,15 @@ impl PairTable {
         }
     }
 
-    pub(super) fn prepare(&mut self, width: SymbolWidth) {
+    /// Clear the previously active region and size the active hash window for `live_count` live
+    /// symbols: `32_768` slots (256 KiB, L2-resident) while `live_count <= 256` (all `U8` rounds
+    /// and early `U12` rounds), growing lazily to `131_072` slots once `live_count > 256`.
+    pub(super) fn prepare_for_live(&mut self, live_count: usize) {
         self.clear();
-        let target_size = match width {
-            SymbolWidth::U12 => PAIR_TABLE_SIZE_U12,
-            SymbolWidth::U8 => PAIR_TABLE_SIZE_U8,
+        let target_size = if live_count <= 256 {
+            PAIR_TABLE_SIZE_U8
+        } else {
+            PAIR_TABLE_SIZE_U12
         };
         if self.slots.len() < target_size {
             self.slots.resize(target_size, PairSlot::EMPTY);
@@ -475,7 +479,7 @@ pub(super) struct LoadedCandidate<'a> {
     table: &'a mut CandidateTable,
     index: &'a PhraseIndex,
     single: &'a [u16; 256],
-    short2_lut: &'a [u16; 65_536],
+    short2_lut: Short2Lut<'a>,
 }
 
 impl LoadedCandidate<'_> {
@@ -824,14 +828,14 @@ impl BpeWorkspace {
         (new_id, merged_len, is_new)
     }
 
-    pub(super) fn reset_round_tables(&mut self, symbol_count: usize) {
+    pub(super) fn reset_round_tables(&mut self, symbol_count: usize, live_count: usize) {
         assert!(
             symbol_count <= POOL_CAP,
             "the BPE symbol pool holds at most POOL_CAP phrases"
         );
         self.symbol_counts.clear();
         self.symbol_counts.resize(symbol_count, 0);
-        self.pairs.clear();
+        self.pairs.prepare_for_live(live_count);
     }
 }
 

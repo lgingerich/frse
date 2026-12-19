@@ -683,28 +683,6 @@ impl<S: Simd> Radix64NeedleSimd<S> {
         }
     }
 
-    /// Evaluate both byte-0 and byte-1 4-phase LUT masks from a single 16-byte load, sharing
-    /// the nibble split (`v & 0x0F`, `v >> 4`) across both phases so the 64B loop issues 4
-    /// contiguous loads instead of 8 overlapping +1 loads.
-    #[inline(always)]
-    fn eval_chunk(&self, simd: S, chunk: &[u8]) -> (u8x16<S>, u8x16<S>) {
-        let v = u8x16::from_slice(simd, chunk);
-        let lo = v & self.mask_0f;
-        let hi = v >> 4;
-        let m0 = self.lo_lut0.swizzle_dyn(lo) & self.hi_lut0.swizzle_dyn(hi);
-        let m1 = self.lo_lut1.swizzle_dyn(lo) & self.hi_lut1.swizzle_dyn(hi);
-        (m0, m1)
-    }
-
-    #[inline(always)]
-    fn lane_hits(&self, simd: S, c0: &[u8], c1: &[u8]) -> u8x16<S> {
-        let v0 = u8x16::from_slice(simd, c0);
-        let v1 = u8x16::from_slice(simd, c1);
-        let m0 = self.lo_lut0.swizzle_dyn(v0 & self.mask_0f) & self.hi_lut0.swizzle_dyn(v0 >> 4);
-        let m1 = self.lo_lut1.swizzle_dyn(v1 & self.mask_0f) & self.hi_lut1.swizzle_dyn(v1 >> 4);
-        m0 & m1
-    }
-
     /// Whole-buffer 64B-unrolled SIMD prefilter over a contiguous `Radix64` packed payload.
     #[inline(never)]
     #[must_use]
@@ -716,28 +694,38 @@ impl<S: Simd> Radix64NeedleSimd<S> {
                 if limit == 0 {
                     return None;
                 }
+                // Copy LUT vectors into locals before the hot loop so they stay pinned in SIMD
+                // registers instead of reloading through `&self` under register pressure.
+                let lo_lut0 = self.lo_lut0;
+                let hi_lut0 = self.hi_lut0;
+                let lo_lut1 = self.lo_lut1;
+                let hi_lut1 = self.hi_lut1;
+                let mask_0f = self.mask_0f;
+                let eval_chunk = |chunk: &[u8]| -> (u8x16<S>, u8x16<S>) {
+                    let v = u8x16::from_slice(simd, chunk);
+                    let lo = v & mask_0f;
+                    let hi = v >> 4;
+                    let m0 = lo_lut0.swizzle_dyn(lo) & hi_lut0.swizzle_dyn(hi);
+                    let m1 = lo_lut1.swizzle_dyn(lo) & hi_lut1.swizzle_dyn(hi);
+                    (m0, m1)
+                };
+
                 let mut pos = 0usize;
                 if payload.len() >= 80 {
-                    let (mut m0_0, mut m1_0) = self.eval_chunk(simd, &payload[0..16]);
+                    let (mut m0_0, mut m1_0) = eval_chunk(&payload[0..16]);
                     while pos + 80 <= payload.len() {
-                        let (m0_1, m1_1) = self.eval_chunk(simd, &payload[pos + 16..pos + 32]);
+                        let (m0_1, m1_1) = eval_chunk(&payload[pos + 16..pos + 32]);
                         let h0 = m0_0 & m1_0.slide::<1>(m1_1);
-                        let (m0_2, m1_2) = self.eval_chunk(simd, &payload[pos + 32..pos + 48]);
-                        let h1 = m0_1 & m1_1.slide::<1>(m1_2);
-                        let (m0_3, m1_3) = self.eval_chunk(simd, &payload[pos + 48..pos + 64]);
+                        let (m0_2, m1_2) = eval_chunk(&payload[pos + 32..pos + 48]);
+                        let h01 = h0 | (m0_1 & m1_1.slide::<1>(m1_2));
+                        let (m0_3, m1_3) = eval_chunk(&payload[pos + 48..pos + 64]);
                         let h2 = m0_2 & m1_2.slide::<1>(m1_3);
-                        let (m0_4, m1_4) = self.eval_chunk(simd, &payload[pos + 64..pos + 80]);
-                        let h3 = m0_3 & m1_3.slide::<1>(m1_4);
-                        if ((h0 | h1) | (h2 | h3)).reduce_max() != 0 {
-                            let zero = u8x16::splat(simd, 0);
-                            let mask = pack_mask64_u8x16(
-                                simd,
-                                !h0.simd_eq(zero),
-                                !h1.simd_eq(zero),
-                                !h2.simd_eq(zero),
-                                !h3.simd_eq(zero),
-                            );
-                            return Some(pos + mask.trailing_zeros() as usize);
+                        let (m0_4, m1_4) = eval_chunk(&payload[pos + 64..pos + 80]);
+                        let h23 = h2 | (m0_3 & m1_3.slide::<1>(m1_4));
+                        if (h01 | h23).reduce_max() != 0 {
+                            // Cold hit branch: keep `h0..h3` dead in the hot 64B loop and let
+                            // the 16B loop below locate the exact first matching byte in `pos..pos+64`.
+                            break;
                         }
                         m0_0 = m0_4;
                         m1_0 = m1_4;
@@ -745,8 +733,11 @@ impl<S: Simd> Radix64NeedleSimd<S> {
                     }
                 }
                 while pos + 16 <= limit {
-                    let h =
-                        self.lane_hits(simd, &payload[pos..pos + 16], &payload[pos + 1..pos + 17]);
+                    let v0 = u8x16::from_slice(simd, &payload[pos..pos + 16]);
+                    let v1 = u8x16::from_slice(simd, &payload[pos + 1..pos + 17]);
+                    let m0 = lo_lut0.swizzle_dyn(v0 & mask_0f) & hi_lut0.swizzle_dyn(v0 >> 4);
+                    let m1 = lo_lut1.swizzle_dyn(v1 & mask_0f) & hi_lut1.swizzle_dyn(v1 >> 4);
+                    let h = m0 & m1;
                     if h.reduce_max() != 0 {
                         let zero = u8x16::splat(simd, 0);
                         let bits = (!h.simd_eq(zero)).to_bitmask() & 0xFFFF;

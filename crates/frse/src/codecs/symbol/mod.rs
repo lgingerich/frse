@@ -779,6 +779,17 @@ impl SymbolTable {
         body_ascii && self.prefix_bytes.is_ascii()
     }
 
+    /// True iff every active body phrase (`0..body_count`) and every `LongPrefix` phrase in this
+    /// dictionary is standalone valid UTF-8 (padded slots `body_count..N` are empty `""`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn all_slots_utf8(&self) -> bool {
+        matches!(
+            self.utf8_info.get_or_init(|| self.compute_utf8_info()),
+            SymbolUtf8Info::AllValid
+        )
+    }
+
     /// True iff every token emitted in a validated `Direct + Symbol` `stream` maps to a
     /// standalone valid UTF-8 phrase (body or `LongPrefix`).
     ///

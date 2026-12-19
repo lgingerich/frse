@@ -226,16 +226,23 @@ impl SkeletonTemplate {
             nibble_registers,
             &mut variable_buffer,
         );
-        let variable_low = u8x32::from_slice(simd, &variable_buffer[0..32]);
-        let variable_high = u8x32::from_slice(simd, &variable_buffer[32..64]);
+        let v0 = u8x16::from_slice(simd, &variable_buffer[0..16]);
+        let v1 = u8x16::from_slice(simd, &variable_buffer[16..32]);
+        let v2 = u8x16::from_slice(simd, &variable_buffer[32..48]);
+        let v3 = u8x16::from_slice(simd, &variable_buffer[48..64]);
+        let offset32 = u8x16::splat(simd, 32);
 
         let scatter = |out: &mut [u8]| {
             for chunk_index in 0..chunk_count {
                 let source_index =
                     u8x16::from_slice(simd, &self.output_source_indices[chunk_index]);
-                let (scattered, _) = variable_low
-                    .concat_swizzle_dyn_precise(variable_high, source_index.combine(source_index))
-                    .split();
+                // Two 16B `concat_swizzle_dyn_precise` lookups cover all 64 variable positions
+                // without a 32B `u8x32` split:
+                // - `idx in 0..32`: low returns `variable_buffer[idx]`, high sees `idx - 32 >= 224` -> 0.
+                // - `idx in 32..64`: low sees `idx >= 32` -> 0, high returns `variable_buffer[idx]`.
+                // - `idx == 64` (constant/tail sentinel): low sees `64 >= 32` -> 0, high sees `32 >= 32` -> 0.
+                let scattered = v0.concat_swizzle_dyn_precise(v1, source_index)
+                    | v2.concat_swizzle_dyn_precise(v3, source_index - offset32);
                 let constant_values =
                     u8x16::from_slice(simd, &self.output_constant_values[chunk_index]);
                 (scattered | constant_values)

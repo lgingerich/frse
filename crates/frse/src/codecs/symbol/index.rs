@@ -374,7 +374,7 @@ impl PhraseIndex {
         position: usize,
         tails: &T,
         single: &[u16; 256],
-        short2_lut: &[u16; 65_536],
+        short2_lut: Short2Lut<'_>,
     ) -> (usize, u16) {
         let word = u64::from_le_bytes([
             source[position],
@@ -389,7 +389,7 @@ impl PhraseIndex {
         if let Some(hit) = self.match_fast8(word, source, position, tails) {
             return hit;
         }
-        let pair_code = short2_lut[(word & 0xFFFF) as usize];
+        let pair_code = short2_lut.get((word & 0xFFFF) as usize);
         if pair_code != u16::MAX {
             return (2, pair_code);
         }
@@ -403,7 +403,7 @@ impl PhraseIndex {
         source: &[u8],
         position: usize,
         single: &[u16; 256],
-        short2_lut: &[u16; 65_536],
+        short2_lut: Short2Lut<'_>,
     ) -> (usize, u16) {
         let remaining = source.len() - position;
         if remaining >= 3 {
@@ -411,13 +411,13 @@ impl PhraseIndex {
             if let Some(hit) = self.match_tail(word, remaining) {
                 return hit;
             }
-            let pair_code = short2_lut[(word & 0xFFFF) as usize];
+            let pair_code = short2_lut.get((word & 0xFFFF) as usize);
             if pair_code != u16::MAX {
                 return (2, pair_code);
             }
         } else if remaining == 2 {
             let key = usize::from(source[position]) | (usize::from(source[position + 1]) << 8);
-            let pair_code = short2_lut[key];
+            let pair_code = short2_lut.get(key);
             if pair_code != u16::MAX {
                 return (2, pair_code);
             }
@@ -436,7 +436,7 @@ impl PhraseIndex {
         source: &[u8],
         tails: &T,
         single: &[u16; 256],
-        short2_lut: &[u16; 65_536],
+        short2_lut: Short2Lut<'_>,
         mut on_match: impl FnMut(usize, u16),
     ) {
         let mut position = 0usize;
@@ -460,7 +460,7 @@ impl PhraseIndex {
         source: &[u8],
         tails: &T,
         single: &[u16; 256],
-        short2_lut: &[u16; 65_536],
+        short2_lut: Short2Lut<'_>,
         mut on_code: impl FnMut(u16),
     ) {
         self.for_each_match_with_len(source, tails, single, short2_lut, |_, code| on_code(code));
@@ -673,17 +673,44 @@ impl PhraseSpan {
     }
 }
 
-/// RAII guard returned by [`Short2Scratch::load_short2`] that restores every loaded key back to
-/// `u16::MAX` on drop, even on unwind, so the shared 64K 2-byte LUT stays clean between uses.
+/// Copyable read-only view of the 64K 2-byte LUT paired with an 8 KiB L1D-resident occupancy
+/// bitset (`1024 × u64` = 1 bit per 2-byte key).
+///
+/// Probing the 8 KiB `present` bitset before indexing the 128 KiB `lut` avoids L1D cache-line
+/// fetches on bigram misses during `scan_lpm` and `SymbolEncoder`.
+#[derive(Clone, Copy)]
+pub(super) struct Short2Lut<'a> {
+    lut: &'a [u16; 65_536],
+    present: &'a [u64; 1024],
+}
+
+impl Short2Lut<'_> {
+    /// Look up 2-byte key `key` (`0..65_536`), returning its symbol code or `u16::MAX` on miss.
+    #[inline(always)]
+    pub(super) fn get(self, key: usize) -> u16 {
+        let key = key & 0xFFFF;
+        if ((self.present[key >> 6] >> (key & 63)) & 1) == 0 {
+            return u16::MAX;
+        }
+        self.lut[key]
+    }
+}
+
+/// RAII guard returned by [`Short2Scratch::load_short2`] that clears every loaded occupancy bit
+/// on drop, even on unwind, so the shared 64K 2-byte LUT stays clean between uses.
 pub(super) struct Short2LutGuard<'a> {
     lut: &'a mut [u16; 65_536],
+    present: &'a mut [u64; 1024],
     entries: &'a [(u16, u16)],
 }
 
 impl Short2LutGuard<'_> {
     #[inline(always)]
-    pub(super) fn lut(&self) -> &[u16; 65_536] {
-        self.lut
+    pub(super) fn lut(&self) -> Short2Lut<'_> {
+        Short2Lut {
+            lut: self.lut,
+            present: self.present,
+        }
     }
 }
 
@@ -691,69 +718,96 @@ impl Drop for Short2LutGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         for &(key, _) in self.entries {
-            self.lut[usize::from(key)] = u16::MAX;
+            let idx = usize::from(key);
+            self.present[idx >> 6] &= !(1u64 << (idx & 63));
         }
     }
 }
 
-/// Reusable 64K direct 2-byte lookup table (`[u16; 65536]`, 128 KiB) shared between symbol
-/// training and batch row encoding, with sparse setup/teardown.
+/// Reusable 64K direct 2-byte lookup table (`[u16; 65536]`, 128 KiB) guarded by an 8 KiB
+/// L1D-resident occupancy bitset (`[u64; 1024]`), shared between symbol training and batch row
+/// encoding with `O(used2)` sparse setup/teardown.
 #[derive(Debug)]
 pub(crate) struct Short2Scratch {
-    short2: Vec<u16>,
+    short2: Box<[u16; 65_536]>,
+    present: Box<[u64; 1024]>,
     used2: Vec<u16>,
 }
 
 impl Short2Scratch {
     #[must_use]
     pub(crate) fn new() -> Self {
+        let short2: Box<[u16; 65_536]> = vec![u16::MAX; 65_536]
+            .into_boxed_slice()
+            .try_into()
+            .expect("Short2Scratch::short2 always has exactly 65_536 entries");
+        let present: Box<[u64; 1024]> = vec![0u64; 1024]
+            .into_boxed_slice()
+            .try_into()
+            .expect("Short2Scratch::present always has exactly 1024 u64 words");
         Self {
-            short2: vec![u16::MAX; 65_536],
+            short2,
+            present,
             used2: Vec::with_capacity(1024),
         }
     }
 
-    /// Borrow the 64K 2-byte lookup table for read-only matching during training.
+    /// Borrow the 64K 2-byte lookup table and its 8 KiB occupancy bitset for read-only matching.
     #[inline(always)]
-    pub(super) fn lut(&self) -> &[u16; 65_536] {
-        self.short2
-            .first_chunk::<65_536>()
-            .expect("Short2Scratch::short2 always has exactly 65_536 entries")
+    pub(super) fn lut(&self) -> Short2Lut<'_> {
+        Short2Lut {
+            lut: &self.short2,
+            present: &self.present,
+        }
     }
 
     /// Insert one `(key, code)` entry during trainer `PhraseIndex` rebuilds, recording `key` for
     /// sparse teardown.
     #[inline(always)]
     pub(super) fn insert(&mut self, key: u16, code: u16) {
-        if self.short2[usize::from(key)] == u16::MAX {
+        let idx = usize::from(key);
+        let word = &mut self.present[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        if (*word & bit) == 0 {
+            *word |= bit;
             self.used2.push(key);
         }
-        self.short2[usize::from(key)] = code;
+        self.short2[idx] = code;
     }
 
-    /// Populate `short2` with `entries` and return an RAII guard that resets them to `u16::MAX`
-    /// when dropped.
+    /// Populate `short2` and its occupancy bitset with `entries`, returning an RAII guard that
+    /// clears every loaded bit when dropped.
     #[inline]
     pub(super) fn load_short2<'a>(&'a mut self, entries: &'a [(u16, u16)]) -> Short2LutGuard<'a> {
         assert!(
             self.used2.is_empty(),
             "trainer sparse entries must be cleared before SymbolEncoder loads short2"
         );
-        let lut = self
-            .short2
-            .first_chunk_mut::<65_536>()
-            .expect("Short2Scratch::short2 always has exactly 65_536 entries");
+        // O(1024) scan is debug-only to keep per-page `load_short2` strictly O(entries.len()).
+        debug_assert!(
+            self.present.iter().all(|&w| w == 0),
+            "Short2Scratch occupancy bitset must be empty before load_short2"
+        );
+        let lut = &mut *self.short2;
+        let present = &mut *self.present;
         for &(key, code) in entries {
-            lut[usize::from(key)] = code;
+            let idx = usize::from(key);
+            lut[idx] = code;
+            present[idx >> 6] |= 1u64 << (idx & 63);
         }
-        Short2LutGuard { lut, entries }
+        Short2LutGuard {
+            lut,
+            present,
+            entries,
+        }
     }
 
-    /// Sparse-reset `short2` back to all `u16::MAX` so batch encoding can safely reuse it.
+    /// Sparse-reset `present` back to all zeros so batch encoding can safely reuse `self`.
     #[inline]
     pub(super) fn clear(&mut self) {
         for &key in &self.used2 {
-            self.short2[usize::from(key)] = u16::MAX;
+            let idx = usize::from(key);
+            self.present[idx >> 6] &= !(1u64 << (idx & 63));
         }
         self.used2.clear();
     }
@@ -954,6 +1008,47 @@ mod tests {
                 |len, code| remap_out.push((len, code)),
             );
             assert_eq!(remap_out, ref_out, "remap_codes parity failed on {probe:?}");
+        }
+    }
+
+    #[test]
+    fn short2_scratch_occupancy_bitset_insert_clear_and_guard_drop() {
+        let mut s2 = Short2Scratch::new();
+        assert_eq!(s2.lut().get(0), u16::MAX);
+        assert_eq!(s2.lut().get(0xFFFF), u16::MAX);
+
+        // Trainer insert + overwrite + sparse clear.
+        s2.insert(0, 10);
+        s2.insert(63, 11);
+        s2.insert(64, 12);
+        s2.insert(0xFFFF, 13);
+        s2.insert(63, 99); // overwrite existing key
+        assert_eq!(s2.used2.len(), 4);
+        assert_eq!(s2.lut().get(0), 10);
+        assert_eq!(s2.lut().get(63), 99);
+        assert_eq!(s2.lut().get(64), 12);
+        assert_eq!(s2.lut().get(0xFFFF), 13);
+        assert_eq!(s2.lut().get(1), u16::MAX);
+        assert_eq!(s2.lut().get(62), u16::MAX);
+
+        s2.clear();
+        assert!(s2.used2.is_empty());
+        for k in [0usize, 1, 63, 64, 0xFFFF] {
+            assert_eq!(s2.lut().get(k), u16::MAX);
+        }
+
+        // RAII guard load + drop leaves bitset completely clean.
+        let entries = [(0x0102u16, 42u16), (0x8001, 77), (0xFFFF, 300)];
+        {
+            let guard = s2.load_short2(&entries);
+            let lut = guard.lut();
+            assert_eq!(lut.get(0x0102), 42);
+            assert_eq!(lut.get(0x8001), 77);
+            assert_eq!(lut.get(0xFFFF), 300);
+            assert_eq!(lut.get(0x0103), u16::MAX);
+        }
+        for k in [0x0102usize, 0x8001, 0xFFFF] {
+            assert_eq!(s2.lut().get(k), u16::MAX);
         }
     }
 }

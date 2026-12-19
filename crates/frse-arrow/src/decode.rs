@@ -721,12 +721,40 @@ where
     T::Offset: ArrowByteOffset,
 {
     T::Offset::check_total_bytes(page.total_raw_bytes(), overflow_detail)?;
+    let need_utf8 = VALIDATE_UTF8 && !page.is_validated_utf8();
+    // Compressed `WholeDictionary` single-decode `O(|dict|)` UTF-8 fast path: when the
+    // uncompressed dictionary is strictly smaller than 3/4 of the expanded output, materialize
+    // the dictionary once, validate UTF-8 once over `dict_data`, and expand directly from
+    // `(dict_data, dict_offsets)` with zero double-decompression (falling back to validating the
+    // expanded output only if an unreferenced dictionary entry is non-UTF-8).
+    if need_utf8
+        && let Some(wd) = page.whole_dictionary()
+        && wd.dictionary_data().is_none()
+        && u64::from(wd.dictionary_total_bytes()) * 4 < u64::from(page.total_raw_bytes()) * 3
+    {
+        let (dict_data, dict_offsets) = materialize_checked_dict(&wd)?;
+        let dict_utf8_ok = match validate_utf8_with_offsets(&dict_data, &dict_offsets) {
+            Ok(()) => true,
+            Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_))) => false,
+            Err(err) => return Err(err),
+        };
+        let mut data = Vec::new();
+        let mut byte_offsets = Vec::new();
+        wd.decode_all_from_dict(&dict_data, &dict_offsets, &mut data, &mut byte_offsets)?;
+        if !dict_utf8_ok {
+            validate_utf8_with_offsets(&data, &byte_offsets)?;
+        }
+        let offset_buffer = T::Offset::from_u32_offsets(byte_offsets, data.len(), overflow_detail)?;
+        let nulls = build_page_arrow_nulls(page);
+        return Ok(new_validated_byte_array::<T>(
+            offset_buffer,
+            Buffer::from_vec(data),
+            nulls,
+        ));
+    }
     // Optimistically validate a flat `WholeDictionary` once in O(|dict|) when the dictionary is
     // smaller than the expanded output (falling back to per-decoded-buffer validation if an
-    // unreferenced dictionary entry is non-UTF-8). Compressed dictionaries are decoded once by
-    // `page.decode().all` and validated on the output buffer (with an instant ASCII/Symbol UTF-8
-    // fast path) to avoid decompressing the dictionary twice.
-    let need_utf8 = VALIDATE_UTF8 && !page.is_validated_utf8();
+    // unreferenced dictionary entry is non-UTF-8).
     let whole_dict_utf8_checked =
         need_utf8 && try_validate_utf8_flat_whole_dict(page, page.total_raw_bytes() as usize)?;
     let mut data = Vec::new();

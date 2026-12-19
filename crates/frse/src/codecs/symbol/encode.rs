@@ -7,7 +7,7 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use super::index::{IndexBuildScratch, PhraseIndex, Short2Scratch};
+use super::index::{IndexBuildScratch, PhraseIndex, Short2Lut, Short2Scratch};
 use super::{SYMBOLS_MAX, SymbolTable, SymbolWidth};
 use crate::util::bytes::PrefixHashMatcher;
 use crate::util::input::{RowSource, for_each_row_batch, try_for_each_row_batch};
@@ -229,7 +229,7 @@ impl<'a> EncodeView<'a> {
         );
         let base_len = payload.len();
         let guard = short2.load_short2(short2_entries);
-        let lut: &[u16; 65_536] = guard.lut();
+        let lut = guard.lut();
         match self.symbol_table.width {
             SymbolWidth::U8 => {
                 self.encode_rows_u8_uniform(rows, lut, base_len, row_token_offsets, payload);
@@ -383,7 +383,7 @@ impl EncodeView<'_> {
 
     #[cfg(test)]
     #[inline]
-    fn encode_with_lut(&self, source: &[u8], lut: &[u16; 65_536], out: &mut Vec<u8>) {
+    fn encode_with_lut(&self, source: &[u8], lut: Short2Lut<'_>, out: &mut Vec<u8>) {
         match self.symbol_table.width {
             SymbolWidth::U8 => {
                 if let Some(lp) = self.long_prefixes
@@ -427,7 +427,7 @@ impl EncodeView<'_> {
     fn encode_rows_u8_uniform<'a>(
         &self,
         rows: &dyn RowSource<'a>,
-        lut: &[u16; 65_536],
+        lut: Short2Lut<'_>,
         base_len: usize,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
@@ -463,7 +463,7 @@ impl EncodeView<'_> {
     fn encode_rows_u12_uniform<'a>(
         &self,
         rows: &dyn RowSource<'a>,
-        lut: &[u16; 65_536],
+        lut: Short2Lut<'_>,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
@@ -527,7 +527,7 @@ impl EncodeView<'_> {
     }
 
     #[inline(always)]
-    fn encode_u8_with(&self, source: &[u8], short2: &[u16; 65_536], out: &mut Vec<u8>) {
+    fn encode_u8_with(&self, source: &[u8], short2: Short2Lut<'_>, out: &mut Vec<u8>) {
         let body_count = self.symbol_table.body_count();
         assert!(
             body_count <= 256,
@@ -553,7 +553,7 @@ impl EncodeView<'_> {
     fn encode_u12_stream(
         &self,
         source: &[u8],
-        short2: &[u16; 65_536],
+        short2: Short2Lut<'_>,
         out: &mut Vec<u8>,
         pending: &mut Option<u16>,
         total_tokens: &mut u32,
@@ -617,7 +617,7 @@ impl EncodeView<'_> {
 
     /// Count tokens for one row without writing output, returning `None` immediately if any byte
     /// lacks a single-byte fallback (`u16::MAX`).
-    fn try_count_row_tokens(&self, row: &[u8], short2: &[u16; 65_536]) -> Option<usize> {
+    fn try_count_row_tokens(&self, row: &[u8], short2: Short2Lut<'_>) -> Option<usize> {
         let mut tokens = 0usize;
         let tail = if let Some(lp) = self.long_prefixes
             && let Some((plen, _)) = self.match_long_prefix(lp, row)
@@ -648,13 +648,13 @@ impl EncodeView<'_> {
     }
 
     #[inline(always)]
-    fn match_fast8(&self, source: &[u8], position: usize, short2: &[u16; 65_536]) -> (usize, u16) {
+    fn match_fast8(&self, source: &[u8], position: usize, short2: Short2Lut<'_>) -> (usize, u16) {
         self.index
             .match_fast8_lut(source, position, self.symbol_table, self.single, short2)
     }
 
     #[inline(always)]
-    fn match_tail(&self, source: &[u8], position: usize, short2: &[u16; 65_536]) -> (usize, u16) {
+    fn match_tail(&self, source: &[u8], position: usize, short2: Short2Lut<'_>) -> (usize, u16) {
         self.index
             .match_tail_lut(source, position, self.single, short2)
     }

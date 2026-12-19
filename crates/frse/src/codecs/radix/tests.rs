@@ -671,3 +671,75 @@ fn radix_exceptions_rejects_constant_run_bomb_without_oom() {
         Err(FrseError::CorruptBlock { .. })
     ));
 }
+
+#[test]
+fn skeleton_decode_simd_covers_all_64_var_positions_and_constants() {
+    use fearless_simd::{Level, dispatch};
+
+    use super::decode::NibbleSimdRegisters;
+
+    let hex = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+    // Test total lengths 33..=64 with variable counts spanning 0..32 and 32..63 plus constants
+    // at chunk/32-byte boundaries (0, 15, 16, 31, 32, 47, 48, 63).
+    let const_masks: [u64; 5] = [
+        1u64 << 0,
+        (1u64 << 15) | (1u64 << 31) | (1u64 << 32),
+        (1u64 << 8) | (1u64 << 24) | (1u64 << 40) | (1u64 << 56),
+        (1u64 << 0) | (1u64 << 16) | (1u64 << 32) | (1u64 << 48) | (1u64 << 63),
+        0b1010_0001_0010_0000_0000_1000_0000_0001u64,
+    ];
+    for total_len in [33usize, 47, 48, 49, 55, 63, 64] {
+        let len_mask = if total_len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << total_len) - 1
+        };
+        for &raw_mask in &const_masks {
+            let cm = raw_mask & len_mask;
+            if cm == 0 || cm.count_ones() as usize >= total_len {
+                continue;
+            }
+            let mut tpl = [0u8; 64];
+            let mut row = Vec::with_capacity(total_len);
+            for (pos, tpl_slot) in tpl.iter_mut().enumerate().take(total_len) {
+                if ((cm >> pos) & 1) != 0 {
+                    let c = b'-' + narrow::<u8, _>(pos % 13);
+                    *tpl_slot = c;
+                    row.push(c);
+                } else {
+                    row.push(hex.digit_bytes()[(pos * 7 + 3) % 16]);
+                }
+            }
+            let sk = SkeletonTemplate::from_parts(narrow(total_len), tpl, cm);
+            let mut packed = Vec::new();
+            sk.encode(&row, &hex, &mut packed);
+            let mut packed_padded = packed.clone();
+            packed_padded.resize(packed.len() + 32, 0);
+
+            let mut scalar_out = vec![0xAAu8; total_len];
+            sk.decode_row_scalar(&packed, &hex, &mut scalar_out);
+            assert_eq!(scalar_out, row);
+
+            // Both exact-sized target (`target.len() == total_len`) and padded target (`>= 64`).
+            dispatch!(Level::new(), simd => {
+                let nregs = NibbleSimdRegisters::load(simd, &hex);
+                let mut simd_exact = vec![0x55u8; total_len];
+                sk.decode_simd(simd, &packed_padded, nregs, &mut simd_exact);
+                assert_eq!(
+                    simd_exact, row,
+                    "exact decode_simd mismatch for total_len={total_len}, var_len={}",
+                    sk.variable_len()
+                );
+
+                let mut simd_padded = vec![0x55u8; 64];
+                sk.decode_simd(simd, &packed_padded, nregs, &mut simd_padded);
+                assert_eq!(
+                    &simd_padded[..total_len],
+                    row.as_slice(),
+                    "padded decode_simd mismatch for total_len={total_len}, var_len={}",
+                    sk.variable_len()
+                );
+            });
+        }
+    }
+}

@@ -36,28 +36,31 @@ pub(super) fn quarter_min_plen_tail(
     q_len: usize,
 ) -> u32 {
     if q_len == DELTA16_GROUP_SIZE {
+        // Explicit contiguous 4-wide tree min over `p[1..16]` so LLVM emits contiguous 128-bit
+        // `ldr q` + `umin` + `uminv` instead of strided `ld4` de-interleaving loads.
         let p = &plens[q_start..q_start + DELTA16_GROUP_SIZE];
-        let mut acc = [u32::MAX, p[1], p[2], p[3]];
-        for chunk in p[4..].as_chunks::<4>().0 {
-            for i in 0..4 {
-                acc[i] = acc[i].min(chunk[i]);
-            }
-        }
-        acc[0].min(acc[1]).min(acc[2]).min(acc[3])
+        let m01 = [p[4], p[1].min(p[5]), p[2].min(p[6]), p[3].min(p[7])];
+        let m23 = [
+            p[8].min(p[12]),
+            p[9].min(p[13]),
+            p[10].min(p[14]),
+            p[11].min(p[15]),
+        ];
+        let m = [
+            m01[0].min(m23[0]),
+            m01[1].min(m23[1]),
+            m01[2].min(m23[2]),
+            m01[3].min(m23[3]),
+        ];
+        m[0].min(m[1]).min(m[2].min(m[3]))
+    } else if q_len > 1 {
+        plens[q_start + 1..q_start + q_len]
+            .iter()
+            .copied()
+            .min()
+            .expect("q_len > 1 guarantees a non-empty tail slice")
     } else {
-        let tail = &plens[q_start + 1..q_start + q_len];
-        let (chunks, rem) = tail.as_chunks::<4>();
-        let mut acc = [u32::MAX; 4];
-        for chunk in chunks {
-            for i in 0..4 {
-                acc[i] = acc[i].min(chunk[i]);
-            }
-        }
-        let mut min = acc[0].min(acc[1]).min(acc[2]).min(acc[3]);
-        for &v in rem {
-            min = min.min(v);
-        }
-        min
+        u32::MAX
     }
 }
 
@@ -1513,6 +1516,33 @@ mod tests {
                 &in_lists,
                 &[0..135, 0..1, 1..17, 15..33, 63..135],
             );
+        }
+    }
+
+    #[test]
+    fn quarter_min_plen_tail_matches_scalar_reference_all_positions() {
+        use super::{DELTA16_GROUP_SIZE, PACKED_GROUP_SIZE, quarter_min_plen_tail};
+
+        for q_start in [0usize, 16, 32, 48] {
+            for q_len in 0..=DELTA16_GROUP_SIZE {
+                let mut plens = [100u32; PACKED_GROUP_SIZE];
+                // Leader `plens[q_start] == 0` must always be ignored.
+                plens[q_start] = 0;
+                if q_len <= 1 {
+                    assert_eq!(quarter_min_plen_tail(&plens, q_start, q_len), u32::MAX);
+                    continue;
+                }
+                for min_lane in 1..q_len {
+                    plens.fill(100);
+                    plens[q_start] = 0;
+                    plens[q_start + min_lane] = 7;
+                    assert_eq!(
+                        quarter_min_plen_tail(&plens, q_start, q_len),
+                        7,
+                        "q_start={q_start}, q_len={q_len}, min_lane={min_lane}"
+                    );
+                }
+            }
         }
     }
 }

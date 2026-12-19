@@ -38,13 +38,14 @@ use views::{
     decode_range_views_inline_scratch, decode_range_views_into, is_inline_only_o1,
     push_views_from_tile,
 };
-use whole_dict::decode_whole_dictionary_range;
+use whole_dict::{FlatDictSlice, decode_from_flat_dict_slice, decode_whole_dictionary_range};
 
 use super::layout::ResidualLayout;
 use super::repr::{
     FramedPage, FrsePage, PageKind, PageValidity, WholeDictView, for_each_packed_range_chunk,
 };
 use super::rows::PageRows;
+use crate::codecs::mini_block::IdRangeRun;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
     BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, is_valid_bit, word_tail_mask,
@@ -69,6 +70,10 @@ impl<'a> PageDecoder<'a> {
     /// Decode the entire page sequentially into reusable `output` and `row_offsets`.
     ///
     /// For nullable pages, `NULL` rows emit zero bytes (`row_offsets[r + 1] == row_offsets[r]`).
+    ///
+    /// **Reuse tip:** Pass a previously decoded `output` buffer directly without calling
+    /// `output.clear()` first; reusing the populated length avoids zero-filling the buffer before
+    /// overwriting it.
     ///
     /// # Panics
     /// Panics only if a trusted wire buffer contains corrupt inner payloads.
@@ -115,6 +120,10 @@ impl<'a> PageDecoder<'a> {
     }
 
     /// Decode a contiguous slice `range` of rows into reusable flat `output` and `row_offsets`.
+    ///
+    /// **Reuse tip:** Pass a previously decoded `output` buffer directly without calling
+    /// `output.clear()` first; reusing the populated length avoids zero-filling the buffer before
+    /// overwriting it.
     ///
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
@@ -320,12 +329,13 @@ impl<'a> PageDecoder<'a> {
                 return Err(FrseError::id_out_of_bounds(id));
             }
         }
-        output.clear();
         out_views.clear();
         if row_ids.is_empty() {
+            output.clear();
             return Ok(false);
         }
         if self.page.total_raw_bytes() == 0 {
+            output.clear();
             out_views.resize(row_ids.len(), 0u128);
             return Ok(false);
         }
@@ -336,9 +346,16 @@ impl<'a> PageDecoder<'a> {
             output,
             views: out_views,
         };
-        let has_outlined = match self.page.kind() {
-            PageKind::WholeDict(wd) => decode_indices_views_whole_dict(wd, out)?,
-            PageKind::Framed(fp) => decode_indices_views_framed(fp, out)?,
+        let result = match self.page.kind() {
+            PageKind::WholeDict(wd) => decode_indices_views_whole_dict(wd, out),
+            PageKind::Framed(fp) => decode_indices_views_framed(fp, out),
+        };
+        let has_outlined = match result {
+            Ok(outlined) => outlined,
+            Err(err) => {
+                output.clear();
+                return Err(err);
+            }
         };
         debug_assert_eq!(out_views.len(), row_ids.len());
         if !has_outlined {
@@ -373,10 +390,7 @@ impl<'a> PageDecoder<'a> {
             return Ok(());
         }
         match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                output.clear();
-                decode_indices_whole_dict(wd, row_ids, output, row_offsets)
-            }
+            PageKind::WholeDict(wd) => decode_indices_whole_dict(wd, row_ids, output, row_offsets),
             PageKind::Framed(fp) => decode_indices_framed(fp, row_ids, 0, output, row_offsets),
         }
     }
@@ -963,6 +977,113 @@ impl WholeDictView<'_> {
     #[inline]
     pub fn materialize_dict(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
         PageDecoder::new(self.dict_page).all(data, offsets);
+    }
+
+    /// Expand all rows of this `WholeDictionary` page directly from a caller-materialized
+    /// `(dict_data, dict_offsets)` table (such as from [`Self::materialize_dict`]) into `output`
+    /// and `row_offsets`, reusing the fast small-table and repeat-doubling gather kernels without
+    /// re-decompressing the embedded dictionary page.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::CorruptBlock`] if `dict_offsets` does not hold
+    /// `self.dictionary_count() + 1` monotonic offsets starting at `0` within `dict_data.len()`
+    /// or if an unvalidated page contains an out-of-bounds dictionary ID,
+    /// [`FrseError::OffsetOverflow`] if the expanded byte length exceeds `u32::MAX`, or
+    /// [`FrseError::LimitExceeded`] if adding SIMD padding overflows `usize`.
+    pub fn decode_all_from_dict(
+        &self,
+        dict_data: &[u8],
+        dict_offsets: &[u32],
+        output: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+    ) -> Result<(), FrseError> {
+        let dict_count = self.dictionary_count() as usize;
+        if dict_offsets.len() != dict_count + 1
+            || dict_offsets[0] != 0
+            || dict_offsets[dict_count] as usize > dict_data.len()
+            || !dict_offsets.is_sorted()
+        {
+            return Err(FrseError::CorruptBlock {
+                detail: "dict_offsets must be monotonic, start at 0, and stay within dict_data",
+            });
+        }
+        let row_count = self.row_count as usize;
+        if row_count == 0 {
+            output.clear();
+            resize_zeroed_u32(row_offsets, 1);
+            return Ok(());
+        }
+        let exact_u32 = self.checked_decoded_bytes(dict_offsets, dict_count)?;
+        if exact_u32 == 0 {
+            output.clear();
+            resize_zeroed_u32(row_offsets, row_count + 1);
+            return Ok(());
+        }
+        let exact = exact_u32 as usize;
+        exact
+            .checked_add(SIMD_SLOP)
+            .ok_or(FrseError::LimitExceeded {
+                detail: "decoded output length overflow",
+            })?;
+        resize_for_overwrite_u32(row_offsets, row_count + 1);
+        let written = with_slop_vec(output, 0, exact, |buf| {
+            decode_from_flat_dict_slice(
+                FlatDictSlice {
+                    data: dict_data,
+                    offsets: dict_offsets,
+                },
+                self.ids,
+                0..self.row_count,
+                RangeOut {
+                    output: buf,
+                    row_offsets,
+                },
+                exact,
+            )
+        });
+        debug_assert_eq!(written, exact_u32);
+        Ok(())
+    }
+
+    fn checked_decoded_bytes(
+        &self,
+        dict_offsets: &[u32],
+        dict_count: usize,
+    ) -> Result<u32, FrseError> {
+        let mut total_bytes = 0u64;
+        let mut id_oob = false;
+        self.ids
+            .for_each_range_runs(0..self.row_count as usize, |run| match run {
+                IdRangeRun::Repeat { id, count } => {
+                    let i = id as usize;
+                    if i >= dict_count {
+                        id_oob = true;
+                        return;
+                    }
+                    let entry_len = u64::from(dict_offsets[i + 1] - dict_offsets[i]);
+                    total_bytes =
+                        total_bytes.saturating_add(entry_len.saturating_mul(count as u64));
+                }
+                IdRangeRun::Slice(chunk) => {
+                    for &id in chunk {
+                        let i = id as usize;
+                        if i >= dict_count {
+                            id_oob = true;
+                            return;
+                        }
+                        total_bytes = total_bytes
+                            .saturating_add(u64::from(dict_offsets[i + 1] - dict_offsets[i]));
+                    }
+                }
+            });
+        if id_oob {
+            return Err(FrseError::CorruptBlock {
+                detail: "WholeDictionary ID out of bounds",
+            });
+        }
+        u32::try_from(total_bytes).map_err(|_| FrseError::OffsetOverflow {
+            detail: "decoded WholeDictionary output exceeds u32::MAX",
+        })
     }
 
     /// Decode a single 16-entry dictionary group `group_index` into `out_data` and `out_offsets`

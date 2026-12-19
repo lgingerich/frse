@@ -479,3 +479,119 @@ fn whole_dict_all_short_mixed_and_tiled_views_parity() {
         verify_whole_dict_decode_case(label, &rows);
     }
 }
+
+#[test]
+fn whole_dict_decode_all_from_dict_parity_and_validation() {
+    use crate::{AnchorMode, FrseCodec, FrseError};
+
+    let codec = FrseCodec::default();
+    let rows: Vec<String> = (0..2048)
+        .map(|i| {
+            format!(
+                "東京データセンター/分区={:02}/項目={:03} — payload_{:03}",
+                (i % 128) / 16,
+                i % 128,
+                i % 128
+            )
+        })
+        .collect();
+    let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
+    let buf = codec.encode(&refs).expect("encode wd");
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::WholeDictionary);
+    let wd = page.whole_dictionary().expect("wd");
+    assert!(wd.dictionary_data().is_none(), "expected compressed dict");
+    assert!(u64::from(wd.dictionary_total_bytes()) * 4 < u64::from(page.total_raw_bytes()) * 3);
+
+    let (mut dict_data, mut dict_offsets) = (Vec::new(), Vec::new());
+    wd.materialize_dict(&mut dict_data, &mut dict_offsets);
+    assert_eq!(dict_data.len(), wd.dictionary_total_bytes() as usize);
+
+    let (mut ref_data, mut ref_offsets) = (Vec::new(), Vec::new());
+    page.decode().all(&mut ref_data, &mut ref_offsets);
+
+    // Pre-filled output buffer verifies reuse overwrite semantics.
+    let mut out_data = vec![0xEEu8; 32];
+    let mut out_offsets = vec![99u32; 5];
+    wd.decode_all_from_dict(&dict_data, &dict_offsets, &mut out_data, &mut out_offsets)
+        .expect("decode_all_from_dict");
+    assert_eq!(out_data, ref_data);
+    assert_eq!(out_offsets, ref_offsets);
+
+    // Invalid `dict_offsets` shapes return typed `CorruptBlock` errors instead of panicking.
+    assert!(matches!(
+        wd.decode_all_from_dict(
+            &dict_data,
+            &dict_offsets[..1],
+            &mut out_data,
+            &mut out_offsets
+        ),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+    let mut bad_start = dict_offsets.clone();
+    bad_start[0] = 1;
+    assert!(matches!(
+        wd.decode_all_from_dict(&dict_data, &bad_start, &mut out_data, &mut out_offsets),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+    let mut non_mono = dict_offsets.clone();
+    non_mono[2] = 0;
+    assert!(matches!(
+        wd.decode_all_from_dict(&dict_data, &non_mono, &mut out_data, &mut out_offsets),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+    assert!(matches!(
+        wd.decode_all_from_dict(
+            &dict_data[..dict_data.len() - 1],
+            &dict_offsets,
+            &mut out_data,
+            &mut out_offsets
+        ),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
+
+#[test]
+fn direct_symbol_utf8_buf_as_page_fast_path_and_reused_indices_views_output() {
+    use crate::{AnchorMode, CodecConfig, FrseCodec, ResidualMode};
+
+    // Pure-UTF-8 `Direct + Symbol` page: `FrseBuf::as_page().is_validated_utf8()` returns `true`
+    // without needing `FrsePage::open` when every emitted phrase is standalone valid UTF-8.
+    let codec = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
+    let rows: Vec<String> = (0..512)
+        .map(|i| match i % 2 {
+            0 => format!("alpha_{i:04}_café_{}", i % 17),
+            _ => format!("beta_{i:04}_Жизнь_{}", i % 19),
+        })
+        .collect();
+    let refs: Vec<&[u8]> = rows.iter().map(String::as_bytes).collect();
+    let buf = codec.encode(&refs).expect("encode direct symbol utf8");
+    let page = buf.as_page();
+    assert_eq!(page.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(page.residual_mode(), ResidualMode::Symbol);
+    assert!(!page.is_ascii());
+    assert!(
+        page.is_validated_utf8(),
+        "pure-UTF-8 Direct + Symbol FrseBuf::as_page() must hit the fast path"
+    );
+    let trusted = crate::FrsePage::open_trusted(buf.as_bytes()).expect("open_trusted");
+    assert!(!trusted.is_validated_utf8());
+
+    // Also verify reused `output` buffers in `indices` and `indices_views` overwrite cleanly
+    // without requiring caller `.clear()`.
+    let mut out_data = vec![0xDDu8; 4096];
+    let mut out_views = vec![u128::MAX; 16];
+    let ids = [0u32, 17, 255, 511];
+    let has_ool = page
+        .decode()
+        .indices_views(&ids, 0, &mut out_data, &mut out_views)
+        .expect("indices_views");
+    assert!(has_ool);
+    assert_eq!(out_views.len(), ids.len());
+    let mut expected_data = Vec::new();
+    let mut expected_offs = Vec::new();
+    page.decode()
+        .indices(&ids, &mut expected_data, &mut expected_offs)
+        .expect("indices");
+    assert_eq!(out_data, expected_data);
+}

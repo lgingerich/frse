@@ -54,6 +54,7 @@ pub(super) fn decode_indices_whole_dict(
 
     if let (Some(flat_bytes), _) = wd.flat_payload() {
         let dict_row_lens = wd.dict_row_lens()?;
+        output.clear();
         if row_ids.len() >= (dict_count / 4).max(16) {
             let mut offsets = Vec::new();
             let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
@@ -96,6 +97,7 @@ pub(super) fn decode_indices_whole_dict(
         let mut dict_data = Vec::new();
         let mut dict_offsets = Vec::new();
         PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
+        output.clear();
         return gather_whole_dict_ids(
             validity,
             ids_view,
@@ -133,10 +135,9 @@ fn decode_indices_whole_dict_sparse_compressed(
     let dict_fp = wd.dict_framed();
     let dict_row_lens = wd.dict_row_lens()?;
     let dict_plens = dict_fp.delta16_prefix_lens()?;
-    let base_len = output.len();
     let offsets_start = row_offsets.len() - 1;
     let mut dict_ids = Vec::with_capacity(row_ids.len());
-    let mut pos = base_len;
+    let mut pos = 0usize;
     for_each_whole_dict_id(validity, ids_view, row_ids, |did| {
         match did {
             Some(did) => {
@@ -153,11 +154,12 @@ fn decode_indices_whole_dict_sparse_compressed(
         }
         Ok(())
     })?;
-    let total_bytes = pos - base_len;
+    let total_bytes = pos;
     if total_bytes == 0 {
+        output.clear();
         return Ok(());
     }
-    with_slop_vec(output, base_len, total_bytes, |buf| {
+    let res = with_slop_vec(output, 0, total_bytes, |buf| {
         decode_framed_targets(
             dict_fp,
             dict_row_lens,
@@ -168,7 +170,12 @@ fn decode_indices_whole_dict_sparse_compressed(
                 output: buf,
             },
         )
-    })
+    });
+    if let Err(err) = res {
+        output.clear();
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(super) fn precompute_gather_offsets(

@@ -1208,3 +1208,42 @@ fn scan_present_bytes_covers_all_lengths_and_byte_values() {
     assert_eq!(scan.valid_nonempty_heads(), expected_nonempty as u64);
     assert_eq!(scan.present, [u64::MAX; 4]);
 }
+
+#[test]
+fn pair_table_transitions_32k_to_131k_and_back_without_stale_slots() {
+    let mut bpe = BpeWorkspace::new();
+    let lens = vec![1u8; 512];
+
+    // 1. Start in 32K mode (`live_count <= 256`), push past dense threshold (> 8,192 distinct
+    //    pairs) so dense-clear runs on growth.
+    bpe.pairs.prepare_for_live(128);
+    for a in 0u16..100 {
+        for b in 0u16..100 {
+            bpe.pairs.inc(a, b);
+        }
+    }
+    assert!(bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0) == 0); // all count == 1
+
+    // 2. Grow to 131K (`live_count > 256`): all prior 32K slots must be wiped cleanly.
+    bpe.pairs.prepare_for_live(400);
+    for _ in 0..20 {
+        bpe.pairs.inc(300, 301);
+    }
+    let found = bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0);
+    assert_eq!(found, 1);
+    assert_eq!(bpe.pairs.cands()[0], (20, (300u32 << 16) | 301));
+
+    // 3. Shrink back to 32K (`live_count <= 256`): prior 131K slots (including slots >= 32K)
+    //    must be wiped cleanly before `mask` narrows.
+    bpe.pairs.prepare_for_live(64);
+    for _ in 0..18 {
+        bpe.pairs.inc(10, 11);
+    }
+    let found_small = bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0);
+    assert_eq!(found_small, 1);
+    assert_eq!(bpe.pairs.cands()[0], (18, (10u32 << 16) | 11));
+
+    // 4. Re-grow to 131K: no stale `(300, 301)` from step 2 may reappear!
+    bpe.pairs.prepare_for_live(512);
+    assert_eq!(bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0), 0);
+}

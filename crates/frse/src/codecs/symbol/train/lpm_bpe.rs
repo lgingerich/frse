@@ -7,7 +7,7 @@
 //! bigrams from flooding cross-word or cross-UTF-8 boundaries before longer `3..=16`-byte phrases
 //! form.
 
-use super::super::index::Short2Scratch;
+use super::super::index::{Short2Lut, Short2Scratch};
 use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use super::sample::for_each_strided_budget;
 use super::workspace::{
@@ -119,7 +119,6 @@ pub(super) fn run_lpm_bpe(
         "all mandatory single-byte fallback phrases fit in final_cap"
     );
 
-    bpe.pairs.prepare(stage.width);
     bpe.seed_active_singles(stage.present, distinct_bytes);
     let mut live_ids: Vec<u16> = Vec::with_capacity(final_cap.clamp(256, SYMBOLS_MAX));
     live_ids.extend(0..narrow::<u16, _>(distinct_bytes));
@@ -317,7 +316,7 @@ impl LpmSampleSource<'_> {
 fn for_each_short2_match(
     row: &[u8],
     single: &[u16; 256],
-    short2_lut: &[u16; 65_536],
+    short2_lut: Short2Lut<'_>,
     mut on_token: impl FnMut(u16),
 ) {
     let mut pos = 0usize;
@@ -325,7 +324,7 @@ fn for_each_short2_match(
     while pos + 1 < end {
         let b0 = usize::from(row[pos]);
         let key = b0 | (usize::from(row[pos + 1]) << 8);
-        let pair_code = short2_lut[key];
+        let pair_code = short2_lut.get(key);
         if pair_code != u16::MAX {
             on_token(pair_code);
             pos += 2;
@@ -351,7 +350,7 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
 ) -> (usize, bool) {
     let cur_syms = bpe.active.spans.len();
     if COUNT_PAIRS {
-        bpe.reset_round_tables(cur_syms);
+        bpe.reset_round_tables(cur_syms, live_ids.len());
     } else {
         bpe.symbol_counts.clear();
         bpe.symbol_counts.resize(cur_syms, 0);

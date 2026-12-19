@@ -162,6 +162,81 @@ enum SmallDictTable {
     },
 }
 
+impl SmallDictTable {
+    fn from_dict(dict: FlatDictSlice<'_>) -> Self {
+        let dict_count = dict.offsets.len() - 1;
+        if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
+            let (table, lens, all_short) = build_small_table::<256, 16>(dict);
+            Self::Table16 {
+                table,
+                lens,
+                all_short,
+            }
+        } else if dict_count <= 128 && dict.data.len() <= dict_count.saturating_mul(40) {
+            let (table, lens, all_short) = build_small_table::<128, 32>(dict);
+            Self::Table32 {
+                table,
+                lens,
+                all_short,
+            }
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    fn decode_range(
+        &self,
+        dict: FlatDictSlice<'_>,
+        ids: MiniBlockIdsView<'_>,
+        range: Range<u32>,
+        out: RangeOut<'_>,
+        exact_bytes: usize,
+    ) -> u32 {
+        let has_slop = out.output.len() >= exact_bytes.saturating_add(SIMD_SLOP);
+        match self {
+            Self::Table16 {
+                table,
+                lens,
+                all_short,
+            } => dispatch_small_table::<256, 16, 128>(
+                dict,
+                (table, lens),
+                (*all_short, has_slop),
+                ids,
+                (range, exact_bytes),
+                out,
+            ),
+            Self::Table32 {
+                table,
+                lens,
+                all_short,
+            } => dispatch_small_table::<128, 32, 256>(
+                dict,
+                (table, lens),
+                (*all_short, has_slop),
+                ids,
+                (range, exact_bytes),
+                out,
+            ),
+            Self::None => gather_from_flat_dict_general(dict, ids, range, out),
+        }
+    }
+}
+
+/// Expand `range` from an already-materialized flat `(dict.data, dict.offsets)` table using the
+/// small-table / repeat-doubling gather kernels without re-decompressing `DICT_PAGE`.
+pub(super) fn decode_from_flat_dict_slice(
+    dict: FlatDictSlice<'_>,
+    ids: MiniBlockIdsView<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+    exact_bytes: usize,
+) -> u32 {
+    let small = SmallDictTable::from_dict(dict);
+    small.decode_range(dict, ids, range, out, exact_bytes)
+}
+
 /// Hoisted `WholeDictionary` decode state (unpacked offsets / materialized compressed dictionary
 /// plus optional 4 KiB L1D small-entry table), built once and reused across tiled range/view
 /// decodes instead of rebuilding per tile.
@@ -197,23 +272,7 @@ impl<'a> PreparedWholeDict<'a> {
             data: backing.as_slice(),
             offsets: &offsets,
         };
-        let small = if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
-            let (table, lens, all_short) = build_small_table::<256, 16>(dict);
-            SmallDictTable::Table16 {
-                table,
-                lens,
-                all_short,
-            }
-        } else if dict_count <= 128 && dict.data.len() <= dict_count.saturating_mul(40) {
-            let (table, lens, all_short) = build_small_table::<128, 32>(dict);
-            SmallDictTable::Table32 {
-                table,
-                lens,
-                all_short,
-            }
-        } else {
-            SmallDictTable::None
-        };
+        let small = SmallDictTable::from_dict(dict);
         Some(Self {
             ids,
             backing,
@@ -254,34 +313,8 @@ impl<'a> PreparedWholeDict<'a> {
             data: self.backing.as_slice(),
             offsets: &self.offsets,
         };
-        let has_slop = out.output.len() >= exact_bytes.saturating_add(SIMD_SLOP);
-        match &self.small {
-            SmallDictTable::Table16 {
-                table,
-                lens,
-                all_short,
-            } => dispatch_small_table::<256, 16, 128>(
-                dict,
-                (table, lens),
-                (*all_short, has_slop),
-                self.ids,
-                (range, exact_bytes),
-                out,
-            ),
-            SmallDictTable::Table32 {
-                table,
-                lens,
-                all_short,
-            } => dispatch_small_table::<128, 32, 256>(
-                dict,
-                (table, lens),
-                (*all_short, has_slop),
-                self.ids,
-                (range, exact_bytes),
-                out,
-            ),
-            SmallDictTable::None => gather_from_flat_dict_general(dict, self.ids, range, out),
-        }
+        self.small
+            .decode_range(dict, self.ids, range, out, exact_bytes)
     }
 }
 

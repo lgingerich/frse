@@ -1958,3 +1958,123 @@ fn multibyte_utf8_compressed_whole_dictionary_take_and_views() {
         assert_string_views_match(&wd_buf.take_to_string_view_array(&ids).unwrap(), &exp);
     }
 }
+
+fn build_all_zero_id_whole_dict_page(
+    bad_buf: &FrseBuf,
+    bad_wd: &frse::WholeDictView<'_>,
+    num_groups: usize,
+) -> (Vec<u8>, String, usize) {
+    let (dict_off, dict_len) = wire_section_span(bad_buf.as_bytes(), 1).unwrap();
+    let dict_page_bytes = &bad_buf.as_bytes()[dict_off..dict_off + dict_len];
+    let mut entry0 = Vec::new();
+    bad_wd.dictionary_entry_into(0, &mut entry0).unwrap();
+    let entry0_str = std::str::from_utf8(&entry0).unwrap().to_owned();
+    let num_rows_usize = num_groups * 64;
+    let num_rows = u32::try_from(num_rows_usize).unwrap();
+    let total_raw = u32::try_from(entry0.len() * num_rows_usize).unwrap();
+    assert!(
+        u64::from(bad_wd.dictionary_total_bytes()) * 4 < u64::from(total_raw) * 3,
+        "unreferenced test must enter the compressed WholeDictionary O(|dict|) fast path"
+    );
+    let dict_count = bad_wd.dictionary_count();
+    let bit_width = u8::try_from(u32::BITS - (dict_count - 1).leading_zeros()).unwrap();
+    // Canonical ALL_CONST | CONST_U16 MiniBlockIds: 4B header + `num_groups` u16 constant IDs (0).
+    let mut ids_bytes = Vec::with_capacity(4 + num_groups * 2);
+    ids_bytes.push(bit_width);
+    ids_bytes.push(0x03); // ALL_CONST | CONST_U16
+    ids_bytes.resize(4 + num_groups * 2, 0u8);
+    let mut canonical = Vec::new();
+    canonical.extend_from_slice(b"FRSE");
+    canonical.push(1);
+    canonical.push((1 << 1) | (1 << 2));
+    canonical.extend_from_slice(&1u16.to_le_bytes());
+    canonical.extend_from_slice(&num_rows.to_le_bytes());
+    canonical.extend_from_slice(&total_raw.to_le_bytes());
+    canonical.extend_from_slice(&u32::try_from(dict_page_bytes.len()).unwrap().to_le_bytes());
+    canonical.extend_from_slice(&u32::try_from(ids_bytes.len()).unwrap().to_le_bytes());
+    canonical.extend_from_slice(dict_page_bytes);
+    canonical.extend_from_slice(&ids_bytes);
+    (canonical, entry0_str, num_rows_usize)
+}
+
+/// Compressed `WholeDictionary` single-decode `O(|dict|)` UTF-8 validation covers:
+/// 1. Valid multibyte UTF-8 (`to_string_array` & `to_large_string_array`),
+/// 2. Invalid UTF-8 in a referenced row (rejected),
+/// 3. Invalid UTF-8 only in an unreferenced dictionary entry (falls back and succeeds).
+#[test]
+fn compressed_whole_dict_utf8_valid_invalid_used_and_invalid_unreferenced() {
+    let codec = FrseCodec::default();
+    let valid_rows: Vec<String> = (0..2048)
+        .map(|i| {
+            let k = i % 128;
+            format!(
+                "東京データセンター/分区={:02}/項目={:03} — محرك التخزين العمودي 🚀 [id={:03}]",
+                k / 16,
+                k,
+                k
+            )
+        })
+        .collect();
+
+    // 1. Valid multibyte UTF-8 compressed WholeDictionary (`dict_bytes < 3/4 * total_raw`).
+    let valid_refs: Vec<&str> = valid_rows.iter().map(String::as_str).collect();
+    let valid_arr = StringArray::from(valid_refs.clone());
+    let valid_large = LargeStringArray::from(valid_refs);
+    let valid_buf = codec.encode_arrow(&valid_arr).unwrap();
+    let valid_wd = valid_buf.as_page().whole_dictionary().unwrap();
+    assert!(valid_wd.dictionary_data().is_none());
+    assert!(
+        u64::from(valid_wd.dictionary_total_bytes()) * 4
+            < u64::from(valid_buf.as_page().total_raw_bytes()) * 3
+    );
+    for page in [
+        valid_buf.as_page(),
+        FrsePage::open_trusted(valid_buf.as_bytes()).unwrap(),
+    ] {
+        assert_eq!(page.to_string_array().unwrap(), valid_arr);
+        assert_eq!(page.to_large_string_array().unwrap(), valid_large);
+    }
+
+    // 2. Invalid UTF-8 in a referenced row on a compressed WholeDictionary must be rejected.
+    let mut bad_rows: Vec<Vec<u8>> = valid_rows.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let bad_entry =
+        b"\xFF\xFE_invalid_utf8_entry_compressed_dict_payload_with_shared_prefix_0123456789";
+    for r in bad_rows.iter_mut().step_by(128) {
+        *r = bad_entry.to_vec();
+    }
+    let bad_buf = codec
+        .encode_arrow(&BinaryArray::from_iter_values(
+            bad_rows.iter().map(Vec::as_slice),
+        ))
+        .unwrap();
+    let bad_wd = bad_buf.as_page().whole_dictionary().unwrap();
+    assert!(bad_wd.dictionary_data().is_none());
+    assert!(matches!(
+        bad_buf.to_string_array(),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+    assert!(matches!(
+        bad_buf.to_large_string_array(),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+
+    // 3. Invalid UTF-8 ONLY in an unreferenced entry of the compressed dictionary.
+    let (canonical, entry0_str, num_rows_usize) =
+        build_all_zero_id_whole_dict_page(&bad_buf, &bad_wd, 8);
+    let unref_page = FrsePage::open(&canonical, &frse::DecodeOptions::new()).unwrap();
+    let expected = vec![Some(entry0_str.as_str()); num_rows_usize];
+    assert!(
+        unref_page
+            .to_string_array()
+            .unwrap()
+            .iter()
+            .eq(expected.iter().copied())
+    );
+    assert!(
+        unref_page
+            .to_large_string_array()
+            .unwrap()
+            .iter()
+            .eq(expected.iter().copied())
+    );
+}
