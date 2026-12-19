@@ -545,25 +545,23 @@ impl FramedScan<'_> {
         self.filter_rows(out, len_range, |row| set.contains(row))
     }
 
-    /// Build `Direct + Symbol` last-token suffix verdicts for `IN` lists; returns `true` when every
-    /// symbol is `Verdict::Reject` (proving no non-empty body can match).
+    /// Build `Direct + Symbol` last-token suffix verdicts for `IN` lists against an already-opened
+    /// `table`; returns `true` when every symbol is `Verdict::Reject` (proving no non-empty body
+    /// can match). Always clears `tail_verdicts` first so reused `QUERY_SCRATCH` slots never leak.
     fn build_in_symbol_tail_verdicts<const IGNORE_ASCII_CASE: bool>(
         self,
+        table: &SymbolTable,
         body_needles: &[&[u8]],
         tail_verdicts: &mut Vec<Verdict>,
     ) -> bool {
-        let ResidualLayout::Symbol { symbol_table, .. } = self.fp.layout.residuals else {
-            return false;
-        };
-        let tails = NeedleTails::new::<IGNORE_ASCII_CASE>(body_needles);
+        tail_verdicts.clear();
         let max_active = self.max_active_rows();
-        self.fp.with_symbol_table(symbol_table, |table| {
-            if max_active.saturating_mul(2) < usize::from(table.symbol_count()) {
-                return false;
-            }
-            let tv = table.build_in_suffix_verdicts::<IGNORE_ASCII_CASE>(&tails, tail_verdicts);
-            tv.iter().all(|&x| x == Verdict::Reject)
-        })
+        if max_active.saturating_mul(2) < usize::from(table.symbol_count()) {
+            return false;
+        }
+        let tails = NeedleTails::new::<IGNORE_ASCII_CASE>(body_needles);
+        let tv = table.build_in_suffix_verdicts::<IGNORE_ASCII_CASE>(&tails, tail_verdicts);
+        tv.iter().all(|&x| x == Verdict::Reject)
     }
 
     /// Strip `const_prefix` from `needles` and handle the degenerate case where `const_prefix` is
@@ -631,45 +629,74 @@ impl FramedScan<'_> {
         let full_set = matches!(index.mode(), PrefixIndexMode::Colliding)
             .then(|| NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles));
         let heads = NeedleHeads::new::<IGNORE_ASCII_CASE>(body_needles);
-        let mut tail_verdicts = Vec::new();
-        if self.build_in_symbol_tail_verdicts::<IGNORE_ASCII_CASE>(body_needles, &mut tail_verdicts)
-            && !has_empty
-            && !has_exact_cp
-        {
-            return Ok(());
-        }
         let max_active = self.max_active_rows();
+        let cfg = (cp_len_u32, has_empty, has_exact_cp, len_range);
+        let ctx = (body_needles, &index, full_set.as_ref());
         self.fp.with_symbol_table(symbol_table, |table| {
-            let use_verdicts = should_build_symbol_verdicts(max_active, table.symbol_count());
-            with_query_scratch(
-                |s| &s.verdicts,
-                |vbuf| {
-                    if use_verdicts {
-                        let _ = table.build_in_verdicts::<IGNORE_ASCII_CASE>(&heads, vbuf);
-                        if !has_empty && !has_exact_cp && vbuf.iter().all(|&v| v == Verdict::Reject)
-                        {
-                            return;
-                        }
-                    }
-                    let head_v: &[Verdict] = if use_verdicts { vbuf.as_slice() } else { &[] };
-                    let views = (table, sym_view, lens);
-                    let cfg = (cp_len_u32, has_empty, has_exact_cp, len_range);
-                    let verdicts = (head_v, tail_verdicts.as_slice());
-                    let ctx = (body_needles, &index, full_set.as_ref());
-                    match table.width() {
-                        SymbolWidth::U8 => self
-                            .scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
-                                views, cfg, verdicts, ctx, out,
-                            ),
-                        SymbolWidth::U12 => self
-                            .scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
-                                views, cfg, verdicts, ctx, out,
-                            ),
-                    }
-                },
+            self.run_in_direct_symbol_table::<IGNORE_ASCII_CASE>(
+                (table, sym_view, lens),
+                (cfg, max_active, &heads),
+                ctx,
+                out,
             );
         });
         Ok(())
+    }
+
+    fn run_in_direct_symbol_table<const IGNORE_ASCII_CASE: bool>(
+        self,
+        (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+        (cfg, max_active, heads): ((u32, bool, bool, LenRange), usize, &NeedleHeads),
+        ctx: (
+            &[&[u8]],
+            &PrefixNeedleIndex<'_, IGNORE_ASCII_CASE>,
+            Option<&NeedleSet<'_, IGNORE_ASCII_CASE>>,
+        ),
+        out: &mut [u64],
+    ) {
+        let (_, has_empty, has_exact_cp, _) = cfg;
+        with_query_scratch(
+            |s| &s.tail_verdicts,
+            |tail_verdicts| {
+                if self.build_in_symbol_tail_verdicts::<IGNORE_ASCII_CASE>(
+                    table,
+                    ctx.0,
+                    tail_verdicts,
+                ) && !has_empty
+                    && !has_exact_cp
+                {
+                    return;
+                }
+                let use_verdicts = should_build_symbol_verdicts(max_active, table.symbol_count());
+                with_query_scratch(
+                    |s| &s.verdicts,
+                    |vbuf| {
+                        if use_verdicts {
+                            let _ = table.build_in_verdicts::<IGNORE_ASCII_CASE>(heads, vbuf);
+                            if !has_empty
+                                && !has_exact_cp
+                                && vbuf.iter().all(|&v| v == Verdict::Reject)
+                            {
+                                return;
+                            }
+                        }
+                        let head_v: &[Verdict] = if use_verdicts { vbuf.as_slice() } else { &[] };
+                        let views = (table, sym_view, lens);
+                        let verdicts = (head_v, tail_verdicts.as_slice());
+                        match table.width() {
+                            SymbolWidth::U8 => self
+                                .scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
+                                    views, cfg, verdicts, ctx, out,
+                                ),
+                            SymbolWidth::U12 => self
+                                .scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
+                                    views, cfg, verdicts, ctx, out,
+                                ),
+                        }
+                    },
+                );
+            },
+        );
     }
 
     #[inline(never)]
@@ -1158,45 +1185,76 @@ impl FramedScan<'_> {
             return Ok(());
         };
         let set = NeedleSet::<IGNORE_ASCII_CASE>::new(&sorted_bodies);
-        // Building a per-token tail-verdict table costs `O(T * K)` against `T <= 4096` symbols;
-        // past 32 distinct needles, the setup cost outweighs per-row suffix skipping.
-        const DELTA16_IN_TAIL_VERDICT_MAX_NEEDLES: usize = 32;
-        let mut tail_verdicts = Vec::new();
-        if sorted_bodies.len() <= DELTA16_IN_TAIL_VERDICT_MAX_NEEDLES
-            && self.build_in_symbol_tail_verdicts::<IGNORE_ASCII_CASE>(
-                &sorted_bodies,
-                &mut tail_verdicts,
-            )
-            && !has_empty
-            && !has_exact_cp
-        {
-            return Ok(());
-        }
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
+        let cfg = (&sorted_bodies[..], &set, len_range, has_empty, has_exact_cp);
         self.fp.with_symbol_table(symbol_table, |table| {
-            with_query_scratch(
-                |s| &s.nfa_start,
-                |tok0_buf| {
-                    let tok0_max_lcp =
-                        table.build_in_tok0_max_lcp::<IGNORE_ASCII_CASE>(&sorted_bodies, tok0_buf);
-                    let cfg = (&sorted_bodies[..], &set, len_range, has_empty, has_exact_cp);
-                    let views = (lens, plens, sym_view);
-                    let tables = (table, tok0_max_lcp, &tail_verdicts[..]);
-                    match table.width() {
-                        SymbolWidth::U8 => self
-                            .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, true>(
-                                views, tables, cfg, out,
-                            ),
-                        SymbolWidth::U12 => self
-                            .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, false>(
-                                views, tables, cfg, out,
-                            ),
-                    }
-                },
+            self.run_in_delta16_symbol_table::<IGNORE_ASCII_CASE>(
+                table,
+                (lens, plens, sym_view),
+                cfg,
+                out,
             );
         });
         Ok(())
+    }
+
+    fn run_in_delta16_symbol_table<const IGNORE_ASCII_CASE: bool>(
+        self,
+        table: &SymbolTable,
+        views: (
+            IndexedPackedU32<'_>,
+            IndexedPackedU32<'_>,
+            SymbolPayloadView<'_>,
+        ),
+        cfg: (
+            &[&[u8]],
+            &NeedleSet<'_, IGNORE_ASCII_CASE>,
+            LenRange,
+            bool,
+            bool,
+        ),
+        out: &mut [u64],
+    ) {
+        // Building a per-token tail-verdict table costs `O(T * K)` against `T <= 4096` symbols;
+        // past 32 distinct needles, the setup cost outweighs per-row suffix skipping.
+        const DELTA16_IN_TAIL_VERDICT_MAX_NEEDLES: usize = 32;
+        let (sorted_bodies, _, _, has_empty, has_exact_cp) = cfg;
+        with_query_scratch(
+            |s| &s.tail_verdicts,
+            |tail_verdicts| {
+                tail_verdicts.clear();
+                if sorted_bodies.len() <= DELTA16_IN_TAIL_VERDICT_MAX_NEEDLES
+                    && self.build_in_symbol_tail_verdicts::<IGNORE_ASCII_CASE>(
+                        table,
+                        sorted_bodies,
+                        tail_verdicts,
+                    )
+                    && !has_empty
+                    && !has_exact_cp
+                {
+                    return;
+                }
+                with_query_scratch(
+                    |s| &s.nfa_start,
+                    |tok0_buf| {
+                        let tok0_max_lcp = table
+                            .build_in_tok0_max_lcp::<IGNORE_ASCII_CASE>(sorted_bodies, tok0_buf);
+                        let tables = (table, tok0_max_lcp, tail_verdicts.as_slice());
+                        match table.width() {
+                            SymbolWidth::U8 => self
+                                .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, true>(
+                                    views, tables, cfg, out,
+                                ),
+                            SymbolWidth::U12 => self
+                                .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, false>(
+                                    views, tables, cfg, out,
+                                ),
+                        }
+                    },
+                );
+            },
+        );
     }
 }
 

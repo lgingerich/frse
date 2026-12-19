@@ -48,7 +48,7 @@ pub(super) fn packed_slice_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn scan_fixed_stride_groups_with(
+fn scan_fixed_stride_groups_with_inner(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     step: usize,
@@ -82,6 +82,32 @@ pub(super) fn scan_fixed_stride_groups_with(
         }
         *out_word = bits;
     }
+}
+
+#[inline(never)]
+pub(super) fn scan_fixed_stride_groups_with(
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    step: usize,
+    out: &mut [u64],
+    pred: impl FnMut(&[u8]) -> bool,
+) {
+    scan_fixed_stride_groups_with_inner(scan, ctx, step, out, pred);
+}
+
+#[inline(never)]
+pub(super) fn scan_fixed_stride_groups_with_simd<S: fearless_simd::Simd>(
+    simd: S,
+    scan: FramedScan<'_>,
+    ctx: RadixGroupCtx<'_>,
+    step: usize,
+    out: &mut [u64],
+    pred: impl FnMut(&[u8]) -> bool,
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || scan_fixed_stride_groups_with_inner(scan, ctx, step, out, pred),
+    );
 }
 
 #[inline(always)]
@@ -166,7 +192,7 @@ pub(super) fn scan_fixed_stride_eq_groups(
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn scan_fixed_stride_lut_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
@@ -394,7 +420,7 @@ pub(super) fn scan_fixed_stride_last_probe_groups(
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn scan_fixed_stride_cand_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
@@ -668,7 +694,7 @@ pub(super) fn clean_radix_const_res_len(
     Some((res_len, ctx.meta.packed_len_for_clean_row(res_len)))
 }
 
-#[inline(always)]
+#[inline(never)]
 fn scan_fixed_stride_u16_chunks(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,

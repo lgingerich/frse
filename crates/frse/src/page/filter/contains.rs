@@ -3,7 +3,7 @@ use std::ops::Range;
 use fearless_simd::{Level, Simd, dispatch};
 
 use super::delta16::scan_delta16_symbol_padded;
-use super::fallback::RowMatcher;
+use super::fallback::{RowMatcher, RowPred};
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{FramedScan, LenRange, PageScan, bytes_contains, with_query_scratch};
 use crate::codecs::symbol::{
@@ -15,6 +15,7 @@ use crate::page::repr::{GroupLens, PageKind, RawPayloadView, SymbolPayloadView};
 use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::util::{FastDivU32, narrow};
 
 // ================================================================================================
 // Substring `contains` (Direct+Symbol NFA, Direct+Radix SIMD, Delta16 quarter-skip)
@@ -52,16 +53,19 @@ impl FramedScan<'_> {
         needle: &[u8],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let finder = PreparedSubstring::<CI>::new(needle);
-        dispatch!(Level::new(), simd => {
-            let scanner = finder.scanner(simd);
-            self.filter_rows_simd(simd, out, len_range, &mut |row| {
-                simd.vectorize(
-                    #[inline(always)]
-                    || scanner.contains(row),
-                )
+        if CI {
+            let finder = PreparedSubstring::<true>::new(needle);
+            dispatch!(Level::new(), simd => {
+                let scanner = finder.scanner(simd);
+                self.filter_rows_simd(simd, out, len_range, RowPred::SubstringCi(&scanner))
             })
-        })
+        } else {
+            let finder = PreparedSubstring::<false>::new(needle);
+            dispatch!(Level::new(), simd => {
+                let scanner = finder.scanner(simd);
+                self.filter_rows_simd(simd, out, len_range, RowPred::SubstringExact(&scanner))
+            })
+        }
     }
 
     #[inline(always)]
@@ -77,7 +81,8 @@ impl FramedScan<'_> {
         }
         let g_range = self.scope.group_range();
         let (g_start, g_end) = (g_range.start, g_range.end);
-        let mut cur_row = byte_start / step;
+        let step_div = FastDivU32::new(narrow(step));
+        let mut cur_row = step_div.div_usize(byte_start);
         let mut cur_row_end = (cur_row + 1) * step;
         let linear_cap = step.saturating_mul(8);
         scanner.scan_single_blocks64(&data[byte_start..byte_end], |rel_base, mut mask| {
@@ -93,7 +98,7 @@ impl FramedScan<'_> {
                             cur_row_end += step;
                         }
                     } else {
-                        cur_row = abs_off / step;
+                        cur_row = step_div.div_usize(abs_off);
                         cur_row_end = (cur_row + 1) * step;
                     }
                 }
@@ -125,13 +130,14 @@ impl FramedScan<'_> {
         }
         let g_range = self.scope.group_range();
         let (g_start, g_end) = (g_range.start, g_range.end);
+        let step_div = FastDivU32::new(narrow(step));
         let mut pos = byte_start;
         while pos + nlen <= byte_end {
             let Some(rel) = find_next(&data[pos..byte_end]) else {
                 break;
             };
             let abs_off = pos + rel;
-            let row_idx = abs_off / step;
+            let row_idx = step_div.div_usize(abs_off);
             let row_end = (row_idx + 1) * step;
             if abs_off + nlen <= row_end {
                 let g = row_idx / PACKED_GROUP_SIZE;
@@ -373,7 +379,7 @@ impl FramedScan<'_> {
                     (table, stream),
                     (gbuf, tok_offsets),
                     &mut row_buf,
-                    |row| scanner.contains(row),
+                    |row: &[u8]| scanner.contains(row),
                 )
             });
         });
@@ -457,7 +463,6 @@ impl FramedScan<'_> {
         Ok(handled)
     }
 
-    #[inline(always)]
     fn run_delta16_nfa_group_loop(
         self,
         cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
@@ -480,7 +485,7 @@ impl FramedScan<'_> {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn run_delta16_nfa_group_loop_width<const IS_U8: bool, const N: usize>(
         self,
         cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
@@ -494,41 +499,47 @@ impl FramedScan<'_> {
     ) {
         let mut gbuf = GroupLens::new();
         let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-        let mut state_at = vec![0u32; 256];
-        let mut dirty_hi = 0usize;
+        with_query_scratch(
+            |s| &s.nfa_state,
+            |state_at| {
+                state_at.clear();
+                state_at.resize(256, 0);
+                let mut dirty_hi = 0usize;
 
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let glen = gbuf.unpack(g, lens, Some(plens));
-            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-            let mut bits = 0u64;
-            for q in 0..4usize {
-                let q_start = q * DELTA16_GROUP_SIZE;
-                if q_start >= glen {
-                    break;
+                for (g, out_word) in self.groups(out) {
+                    let active = self.active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let glen = gbuf.unpack(g, lens, Some(plens));
+                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                    let mut bits = 0u64;
+                    for q in 0..4usize {
+                        let q_start = q * DELTA16_GROUP_SIZE;
+                        if q_start >= glen {
+                            break;
+                        }
+                        let q_active = active & (0xFFFFu64 << q_start);
+                        if q_active == 0 {
+                            continue;
+                        }
+                        let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
+                            .min((q_start + DELTA16_GROUP_SIZE).min(glen));
+                        bits |= scan_delta16_nfa_quarter::<IS_U8, N>(
+                            cfg,
+                            sym_view.stream,
+                            (&gbuf.rlens, &gbuf.plens, &tok_offsets),
+                            (q_start, q_stop, q_active),
+                            (state_at, &mut dirty_hi),
+                        );
+                    }
+                    if bits != 0 {
+                        bits = verify_group(glen, &gbuf, &tok_offsets, bits);
+                    }
+                    *out_word = bits;
                 }
-                let q_active = active & (0xFFFFu64 << q_start);
-                if q_active == 0 {
-                    continue;
-                }
-                let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
-                    .min((q_start + DELTA16_GROUP_SIZE).min(glen));
-                bits |= scan_delta16_nfa_quarter::<IS_U8, N>(
-                    cfg,
-                    sym_view.stream,
-                    (&gbuf.rlens, &gbuf.plens, &tok_offsets),
-                    (q_start, q_stop, q_active),
-                    (&mut state_at, &mut dirty_hi),
-                );
-            }
-            if bits != 0 {
-                bits = verify_group(glen, &gbuf, &tok_offsets, bits);
-            }
-            *out_word = bits;
-        }
+            },
+        );
     }
 
     fn scan_direct_symbol_contains_rows<const CI: bool>(
@@ -547,7 +558,7 @@ impl FramedScan<'_> {
                     min: min_row_len,
                     max_incl: u32::MAX,
                 },
-                |row| scanner.contains(row),
+                |row: &[u8]| scanner.contains(row),
             );
             let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
             let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
@@ -704,7 +715,7 @@ impl FramedScan<'_> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn run_direct_nfa_group_loop_verified<S: fearless_simd::Simd, const CI: bool>(
         self,
         (simd, cfg): (S, &NfaScanBase<'_>),
@@ -786,8 +797,7 @@ impl FramedScan<'_> {
         );
     }
 
-    #[inline(always)]
-    fn run_direct_nfa_group_loop<S: fearless_simd::Simd>(
+    fn run_direct_nfa_group_loop<S: Simd>(
         self,
         simd: S,
         (cfg, is_exact): (&NfaScanBase<'_>, bool),
@@ -798,8 +808,8 @@ impl FramedScan<'_> {
         match cfg.table.width() {
             SymbolWidth::U8 => {
                 let u8_simd = cfg.nfa.u8_simd(simd);
-                self.run_direct_nfa_group_loop_with::<true>(
-                    (cfg, is_exact),
+                self.run_direct_nfa_group_loop_with::<_, true>(
+                    (simd, cfg, is_exact),
                     (lens, sym_view),
                     out,
                     |stream, toks, state| {
@@ -813,8 +823,8 @@ impl FramedScan<'_> {
             SymbolWidth::U12 => {
                 let u12_simd = cfg.nfa.u12_simd(simd);
                 dispatch_u12_tier!(cfg.table.table_capacity(), N => {
-                    self.run_direct_nfa_group_loop_with::<false>(
-                        (cfg, is_exact),
+                    self.run_direct_nfa_group_loop_with::<_, false>(
+                        (simd, cfg, is_exact),
                         (lens, sym_view),
                         out,
                         |stream, toks, state| {
@@ -828,86 +838,62 @@ impl FramedScan<'_> {
         }
     }
 
-    #[inline(always)]
-    fn run_direct_nfa_group_loop_with<const IS_U8: bool>(
+    #[inline(never)]
+    fn run_direct_nfa_group_loop_with<S: Simd, const IS_U8: bool>(
         self,
-        (cfg, is_exact): (&NfaScanBase<'_>, bool),
+        (simd, cfg, is_exact): (S, &NfaScanBase<'_>, bool),
         (lens, sym_view): (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
         out: &mut [u64],
         mut find_hit: impl FnMut(&[u8], Range<usize>, u32) -> Option<usize>,
         mut verify_row: impl FnMut(&[u8], usize, Range<usize>, Option<usize>) -> bool,
     ) {
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-        let total_groups = sym_view.tok_counts.group_count();
-        for (g, out_word) in self.groups(out) {
-            let mut active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            // Group-wide resumable scan assumes each row enters from `state == 0` and `cp` does not
-            // already contain the 16-byte NFA window. Require `> 16` active lanes (>25% of a 64-row
-            // group) so sparse selection masks scan only active rows rather than all 64.
-            if cfg.init_state == 0 && !cfg.cp_contains_window && active.count_ones() > 16 {
-                // For interior groups, `TOK_LENS.group_cum` gives the exact token span in O(1),
-                // letting us skip both `TOK_LENS` and `ROW_LENS` unpacking when the group has no
-                // NFA hits.
-                let first_hit = if g + 1 < total_groups {
-                    let g_start = sym_view.tok_counts.group_cum(g) as usize;
-                    let g_end = sym_view.tok_counts.group_cum(g + 1) as usize;
-                    let Some(hit) = find_hit(sym_view.stream, g_start..g_end, 0) else {
-                        continue;
-                    };
-                    Some((g_start, hit))
-                } else {
-                    None
-                };
-                let glen = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-                let rlens_opt = if is_exact {
-                    None
-                } else {
-                    let _ = lens.unpack_group(g, &mut rlen_buf);
-                    Some(&rlen_buf)
-                };
-                *out_word = scan_direct_nfa_group_resumable::<IS_U8>(
-                    cfg,
-                    sym_view.stream,
-                    (rlens_opt, &tok_offsets),
-                    (active, glen, first_hit),
-                    &mut find_hit,
-                    &mut verify_row,
-                );
-                continue;
-            }
-            if !is_exact {
-                let _ = lens.unpack_group(g, &mut rlen_buf);
-            }
-            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if !is_exact && rlen_buf[lane] < cfg.min_row_len {
-                    continue;
-                }
-                let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-                let hit_tok = if cfg.cp_contains_window {
-                    None
-                } else {
-                    if toks.is_empty() {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+                let total_groups = sym_view.tok_counts.group_count();
+                for (g, out_word) in self.groups(out) {
+                    let active = self.active_word(g);
+                    if active == 0 {
                         continue;
                     }
-                    let Some(h) = find_hit(sym_view.stream, toks.clone(), cfg.init_state) else {
+                    if cfg.init_state == 0 && !cfg.cp_contains_window && active.count_ones() > 16 {
+                        let first_hit = if g + 1 < total_groups {
+                            let g_start = sym_view.tok_counts.group_cum(g) as usize;
+                            let g_end = sym_view.tok_counts.group_cum(g + 1) as usize;
+                            let Some(hit) = find_hit(sym_view.stream, g_start..g_end, 0) else {
+                                continue;
+                            };
+                            Some((g_start, hit))
+                        } else {
+                            None
+                        };
+                        let glen = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                        let rlens_opt = (!is_exact).then(|| {
+                            let _ = lens.unpack_group(g, &mut rlen_buf);
+                            &rlen_buf
+                        });
+                        *out_word = scan_direct_nfa_group_resumable::<IS_U8>(
+                            cfg,
+                            sym_view.stream,
+                            (rlens_opt, &tok_offsets),
+                            (active, glen, first_hit),
+                            &mut find_hit,
+                            &mut verify_row,
+                        );
                         continue;
-                    };
-                    Some(h)
-                };
-                if is_exact || verify_row(sym_view.stream, rlen_buf[lane] as usize, toks, hit_tok) {
-                    bits |= 1u64 << lane;
+                    }
+                    *out_word = scan_direct_nfa_group_sparse(
+                        (cfg, is_exact),
+                        (lens, sym_view, g, active),
+                        (&mut rlen_buf, &mut tok_offsets),
+                        &mut find_hit,
+                        &mut verify_row,
+                    );
                 }
-            }
-            *out_word = bits;
-        }
+            },
+        );
     }
 }
 
@@ -1076,7 +1062,7 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
             if state_at.len() <= nplen {
                 state_at.resize(nplen + 1, 0);
             }
-            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix_width::<IS_U8>(
+            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix_width::<IS_U8, N>(
                 table,
                 stream,
                 toks.clone(),
@@ -1112,7 +1098,47 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
     bits
 }
 
-#[inline(always)]
+#[inline]
+fn scan_direct_nfa_group_sparse(
+    (cfg, is_exact): (&NfaScanBase<'_>, bool),
+    (lens, sym_view, g, mut active): (IndexedPackedU32<'_>, SymbolPayloadView<'_>, usize, u64),
+    (rlen_buf, tok_offsets): (
+        &mut [u32; PACKED_GROUP_SIZE],
+        &mut [usize; PACKED_GROUP_SIZE + 1],
+    ),
+    find_hit: &mut impl FnMut(&[u8], Range<usize>, u32) -> Option<usize>,
+    verify_row: &mut impl FnMut(&[u8], usize, Range<usize>, Option<usize>) -> bool,
+) -> u64 {
+    if !is_exact {
+        let _ = lens.unpack_group(g, rlen_buf);
+    }
+    let _ = sym_view.unpack_group_tok_offsets(g, tok_offsets);
+    let mut bits = 0u64;
+    while active != 0 {
+        let lane = active.trailing_zeros() as usize;
+        active &= active - 1;
+        if !is_exact && rlen_buf[lane] < cfg.min_row_len {
+            continue;
+        }
+        let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+        let hit_tok = if cfg.cp_contains_window {
+            None
+        } else {
+            if toks.is_empty() {
+                continue;
+            }
+            let Some(h) = find_hit(sym_view.stream, toks.clone(), cfg.init_state) else {
+                continue;
+            };
+            Some(h)
+        };
+        if is_exact || verify_row(sym_view.stream, rlen_buf[lane] as usize, toks, hit_tok) {
+            bits |= 1u64 << lane;
+        }
+    }
+    bits
+}
+
 fn scan_direct_nfa_remaining_lanes(
     cfg: &NfaScanBase<'_>,
     stream: &[u8],
@@ -1142,7 +1168,6 @@ fn scan_direct_nfa_remaining_lanes(
     bits
 }
 
-#[inline(always)]
 fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
     cfg: &NfaScanBase<'_>,
     stream: &[u8],

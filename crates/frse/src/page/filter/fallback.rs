@@ -13,7 +13,9 @@ use crate::page::decode::{
     unpack_delta16_tile_meta,
 };
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
+use crate::page::pattern::SimdLikeMatcher;
 use crate::page::repr::{GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx, RawPayloadView};
+use crate::util::bytes::SimdSubstringScanner;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::slop::SIMD_SLOP;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -22,7 +24,86 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 // General Framed row scanner (`Direct` and in-place-chaining `Delta16`)
 // ================================================================================================
 
-type DynRowMatcher<'a> = RowMatcher<&'a mut dyn FnMut(&[u8]) -> bool>;
+/// Maximum decoded bytes buffered per `Direct + Radix` batch before evaluating the row predicate.
+/// Fits comfortably in L1d (16 KiB = 64 rows × 256 B) while keeping `RadixRegs` completely dead
+/// during predicate evaluation and bounding peak RAM for multi-MiB rows.
+const RADIX_BATCH_BYTES_MAX: usize = 16 * 1024;
+
+/// Row-predicate abstraction allowing [`RowMatcher`] to run both statically dispatched SIMD
+/// matchers ([`RowPred`]) without per-row `simd.vectorize` re-entry / indirect `blr` calls and
+/// arbitrary closures (`FnMut(&[u8]) -> bool`).
+pub(super) trait RowPredicate {
+    fn matches(&mut self, row: &[u8]) -> bool;
+}
+
+impl<F: FnMut(&[u8]) -> bool> RowPredicate for F {
+    #[inline(always)]
+    fn matches(&mut self, row: &[u8]) -> bool {
+        self(row)
+    }
+}
+
+/// Closed row-predicate enum for [`FramedScan::filter_rows_simd`], avoiding indirect `dyn FnMut`
+/// calls and per-row `simd.vectorize` re-entry for hot internal substring/`LIKE` matchers while
+/// keeping `filter_rows_simd` monomorphized once per SIMD level `S`.
+pub(super) enum RowPred<'a, S: fearless_simd::Simd> {
+    SubstringExact(&'a SimdSubstringScanner<'a, S, false>),
+    SubstringCi(&'a SimdSubstringScanner<'a, S, true>),
+    TrailingUnderscoresExact {
+        scanner: &'a SimdSubstringScanner<'a, S, false>,
+        cp_skip: usize,
+        k: usize,
+        min_tail: usize,
+    },
+    TrailingUnderscoresCi {
+        scanner: &'a SimdSubstringScanner<'a, S, true>,
+        cp_skip: usize,
+        k: usize,
+        min_tail: usize,
+    },
+    LikeExact {
+        matcher: &'a SimdLikeMatcher<'a, S, false>,
+        cp_skip: usize,
+    },
+    LikeCi {
+        matcher: &'a SimdLikeMatcher<'a, S, true>,
+        cp_skip: usize,
+    },
+    Custom(&'a mut dyn FnMut(&[u8]) -> bool),
+}
+
+impl<S: fearless_simd::Simd> RowPredicate for RowPred<'_, S> {
+    #[inline(always)]
+    fn matches(&mut self, row: &[u8]) -> bool {
+        match self {
+            Self::SubstringExact(scanner) => scanner.contains(row),
+            Self::SubstringCi(scanner) => scanner.contains(row),
+            Self::TrailingUnderscoresExact {
+                scanner,
+                cp_skip,
+                k,
+                min_tail,
+            } => {
+                let tail = &row[*cp_skip..];
+                tail.len() >= *min_tail && scanner.contains(&tail[..tail.len() - *k])
+            }
+            Self::TrailingUnderscoresCi {
+                scanner,
+                cp_skip,
+                k,
+                min_tail,
+            } => {
+                let tail = &row[*cp_skip..];
+                tail.len() >= *min_tail && scanner.contains(&tail[..tail.len() - *k])
+            }
+            Self::LikeExact { matcher, cp_skip } => matcher.matches(&row[*cp_skip..]),
+            Self::LikeCi { matcher, cp_skip } => matcher.matches(&row[*cp_skip..]),
+            Self::Custom(pred) => pred(row),
+        }
+    }
+}
+
+type SimdRowMatcher<'a, S> = RowMatcher<RowPred<'a, S>>;
 
 pub(super) struct RowMatcher<P> {
     lens: LenRange,
@@ -30,7 +111,7 @@ pub(super) struct RowMatcher<P> {
     pred: P,
 }
 
-impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
+impl<P: RowPredicate> RowMatcher<P> {
     #[inline]
     pub(super) fn new(lens: LenRange, pred: P) -> Self {
         Self {
@@ -100,13 +181,13 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                 let lane = q_start + off;
                 let rlen = gbuf.rlens[lane] as usize;
                 if rlen == 0 {
-                    if ((q_cand >> off) & 1) != 0 && (self.pred)(b"") {
+                    if ((q_cand >> off) & 1) != 0 && self.pred.matches(b"") {
                         bits |= 1u64 << lane;
                     }
                     continue;
                 }
                 if rlen == cp_len {
-                    if ((q_cand >> off) & 1) != 0 && (self.pred)(cp) {
+                    if ((q_cand >> off) & 1) != 0 && self.pred.matches(cp) {
                         bits |= 1u64 << lane;
                     }
                     continue;
@@ -118,7 +199,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                 if rlen > keep {
                     decode_suffix(lane, &mut self.row_buf[keep..rlen]);
                 }
-                if ((q_cand >> off) & 1) != 0 && (self.pred)(&self.row_buf[..rlen]) {
+                if ((q_cand >> off) & 1) != 0 && self.pred.matches(&self.row_buf[..rlen]) {
                     bits |= 1u64 << lane;
                 }
             }
@@ -147,11 +228,11 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
             }
             let rlen = rlen_u32 as usize;
             let matched = if rlen == 0 {
-                (self.pred)(b"")
+                self.pred.matches(b"")
             } else {
                 let pref = row_prefix(lane);
                 if rlen == pref.len() {
-                    (self.pred)(pref)
+                    self.pred.matches(pref)
                 } else {
                     if self.row_buf.len() < rlen {
                         self.row_buf.resize(rlen, 0);
@@ -160,7 +241,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                         self.row_buf[..pref.len()].copy_from_slice(pref);
                     }
                     decode_tail(lane, &mut self.row_buf[pref.len()..rlen]);
-                    (self.pred)(&self.row_buf[..rlen])
+                    self.pred.matches(&self.row_buf[..rlen])
                 }
             };
             if matched {
@@ -198,9 +279,9 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
             }
             let rlen = rlen_u32 as usize;
             let matched = if rlen == 0 {
-                (self.pred)(b"")
+                self.pred.matches(b"")
             } else if rlen == cp.len() {
-                (self.pred)(cp)
+                self.pred.matches(cp)
             } else {
                 if self.row_buf.len() < rlen + pad {
                     self.row_buf.resize(rlen + pad, 0);
@@ -213,7 +294,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                     tok_offs[lane]..tok_offs[lane + 1],
                     &mut self.row_buf[cp.len()..rlen + pad],
                 );
-                (self.pred)(&self.row_buf[..rlen])
+                self.pred.matches(&self.row_buf[..rlen])
             };
             if matched {
                 bits |= 1u64 << lane;
@@ -246,9 +327,9 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
             active &= active - 1;
             let rlen = rlens[lane] as usize;
             let matched = if rlen == 0 {
-                (self.pred)(b"")
+                self.pred.matches(b"")
             } else if rlen == cp_len {
-                (self.pred)(cp)
+                self.pred.matches(cp)
             } else {
                 if self.row_buf.len() < rlen + ROW_LZ_DECODE_PAD {
                     self.row_buf.resize(rlen + ROW_LZ_DECODE_PAD, 0);
@@ -261,7 +342,7 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
                     &mut self.row_buf[cp_len..rlen + ROW_LZ_DECODE_PAD],
                     rlen - cp_len,
                 );
-                (self.pred)(&self.row_buf[..rlen])
+                self.pred.matches(&self.row_buf[..rlen])
             };
             if matched {
                 bits |= 1u64 << lane;
@@ -283,14 +364,14 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
         if active == u64::MAX {
             if self.lens.is_any() {
                 for lane in 0..PACKED_GROUP_SIZE {
-                    if (self.pred)(&raw[offs[lane]..offs[lane + 1]]) {
+                    if self.pred.matches(&raw[offs[lane]..offs[lane + 1]]) {
                         bits |= 1u64 << lane;
                     }
                 }
             } else {
                 for lane in 0..PACKED_GROUP_SIZE {
                     if self.lens.matches(rlens[lane])
-                        && (self.pred)(&raw[offs[lane]..offs[lane + 1]])
+                        && self.pred.matches(&raw[offs[lane]..offs[lane + 1]])
                     {
                         bits |= 1u64 << lane;
                     }
@@ -301,7 +382,8 @@ impl<P: FnMut(&[u8]) -> bool> RowMatcher<P> {
         while active != 0 {
             let lane = active.trailing_zeros() as usize;
             active &= active - 1;
-            if self.lens.matches(rlens[lane]) && (self.pred)(&raw[offs[lane]..offs[lane + 1]]) {
+            if self.lens.matches(rlens[lane]) && self.pred.matches(&raw[offs[lane]..offs[lane + 1]])
+            {
                 bits |= 1u64 << lane;
             }
         }
@@ -317,33 +399,38 @@ impl FramedScan<'_> {
         mut pred: impl FnMut(&[u8]) -> bool,
     ) -> Result<(), FrseError> {
         dispatch!(Level::new(), simd => {
-            self.filter_rows_simd(simd, out, len_range, &mut pred)
+            self.filter_rows_simd(simd, out, len_range, RowPred::Custom(&mut pred))
         })
     }
 
-    /// Type-erased decoded-row fallback reusing an already-dispatched `simd` token, eliminating
-    /// nested `dispatch!` (`L × L`) fan-out and monomorphizing the decoded fallback once per SIMD
-    /// level instead of once per predicate closure.
+    /// Decoded-row fallback reusing an already-dispatched `simd` token and closed [`RowPred`],
+    /// eliminating nested `dispatch!` (`L × L`) fan-out, per-row `simd.vectorize` re-entry, and
+    /// indirect `dyn FnMut` calls for internal SIMD substring/`LIKE` matchers.
     #[inline(never)]
     pub(super) fn filter_rows_simd<S: fearless_simd::Simd>(
         self,
         simd: S,
         out: &mut [u64],
         len_range: LenRange,
-        pred: &mut dyn FnMut(&[u8]) -> bool,
+        pred: RowPred<'_, S>,
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         let plens = self.fp.delta16_prefix_lens()?;
         let mut matcher = RowMatcher::new(len_range, pred);
         match self.fp.layout.residuals {
             ResidualLayout::Empty => {
-                if matcher.lens.matches(0) && (matcher.pred)(b"") {
+                if matcher.lens.matches(0)
+                    && simd.vectorize(
+                        #[inline(always)]
+                        || matcher.pred.matches(b""),
+                    )
+                {
                     self.fill_all_active(out);
                 }
                 Ok(())
             }
             ResidualLayout::Raw { payload } => {
-                self.filter_raw(lens, plens, payload, out, &mut matcher)
+                self.filter_raw(simd, (lens, plens), payload, out, &mut matcher)
             }
             ResidualLayout::Symbol {
                 symbol_table,
@@ -357,7 +444,7 @@ impl FramedScan<'_> {
             ),
             ResidualLayout::Radix { .. } => self.filter_radix(simd, lens, plens, out, &mut matcher),
             ResidualLayout::RowLz { payload } => {
-                self.filter_row_lz(lens, plens, payload, out, &mut matcher)
+                self.filter_row_lz(simd, (lens, plens), payload, out, &mut matcher)
             }
         }
     }
@@ -368,7 +455,7 @@ impl FramedScan<'_> {
         (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
         (symbol_table, payload): (SectionSpan, SectionSpan),
         out: &mut [u64],
-        matcher: &mut DynRowMatcher<'_>,
+        matcher: &mut SimdRowMatcher<'_, S>,
     ) -> Result<(), FrseError> {
         if let Some(plens) = plens
             && self.should_use_tiled_symbol_scan()
@@ -378,94 +465,107 @@ impl FramedScan<'_> {
                 (symbol_table, payload),
                 (plens, matcher.lens),
                 out,
-                matcher.pred,
+                &mut matcher.pred,
             );
         }
-        self.filter_symbol_untiled(lens, plens, (symbol_table, payload), out, matcher)
+        self.filter_symbol_untiled(simd, (lens, plens), (symbol_table, payload), out, matcher)
     }
 
     #[inline(never)]
-    fn filter_symbol_untiled(
+    fn filter_symbol_untiled<S: fearless_simd::Simd>(
         self,
-        lens: IndexedPackedU32<'_>,
-        plens: Option<IndexedPackedU32<'_>>,
+        simd: S,
+        (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
         (symbol_table, payload): (SectionSpan, SectionSpan),
         out: &mut [u64],
-        matcher: &mut DynRowMatcher<'_>,
+        matcher: &mut SimdRowMatcher<'_, S>,
     ) -> Result<(), FrseError> {
         let sym_view = self.fp.symbol_view(payload)?;
         let cp = self.fp.const_prefix();
         self.fp.with_symbol_table(symbol_table, |table| {
-            let mut gbuf = GroupLens::new();
-            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let glen = gbuf.unpack(g, lens, plens);
-                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                *out_word = if plens.is_some() {
-                    matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
-                        let _ = table.decode_random_access_tokens(
-                            sym_view.stream,
-                            tok_offs[lane]..tok_offs[lane + 1],
-                            dst,
-                        );
-                    })
-                } else {
-                    matcher.scan_direct_symbol_word(
-                        active,
-                        &gbuf.rlens,
-                        cp,
-                        (table, sym_view.stream),
-                        &tok_offs,
-                    )
-                };
-            }
+            simd.vectorize(
+                #[inline(always)]
+                || {
+                    let mut gbuf = GroupLens::new();
+                    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+                    for (g, out_word) in self.groups(out) {
+                        let active = self.active_word(g);
+                        if active == 0 {
+                            continue;
+                        }
+                        let glen = gbuf.unpack(g, lens, plens);
+                        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                        *out_word = if plens.is_some() {
+                            matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
+                                let _ = table.decode_random_access_tokens(
+                                    sym_view.stream,
+                                    tok_offs[lane]..tok_offs[lane + 1],
+                                    dst,
+                                );
+                            })
+                        } else {
+                            matcher.scan_direct_symbol_word(
+                                active,
+                                &gbuf.rlens,
+                                cp,
+                                (table, sym_view.stream),
+                                &tok_offs,
+                            )
+                        };
+                    }
+                },
+            );
         });
         Ok(())
     }
 
     #[inline(never)]
-    fn filter_row_lz(
+    fn filter_row_lz<S: fearless_simd::Simd>(
         self,
-        lens: IndexedPackedU32<'_>,
-        plens: Option<IndexedPackedU32<'_>>,
+        simd: S,
+        (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
         payload: SectionSpan,
         out: &mut [u64],
-        matcher: &mut DynRowMatcher<'_>,
+        matcher: &mut SimdRowMatcher<'_, S>,
     ) -> Result<(), FrseError> {
         let lz_view = self.fp.row_lz_view(payload)?;
         let cp = self.fp.const_prefix();
-        let mut gbuf = GroupLens::new();
-        let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        if let Some(plens) = plens {
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let mut gbuf = GroupLens::new();
+                let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+                if let Some(plens) = plens {
+                    for (g, out_word) in self.groups(out) {
+                        let active = self.active_word(g);
+                        if active == 0 {
+                            continue;
+                        }
+                        let glen = gbuf.unpack(g, lens, Some(plens));
+                        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
+                        *out_word =
+                            matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
+                                lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
+                            });
+                    }
+                    return;
                 }
-                let glen = gbuf.unpack(g, lens, Some(plens));
-                let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-                *out_word = matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
-                    lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
-                });
-            }
-            return Ok(());
-        }
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let cand = unpack_group_and_filter_len(lens, matcher.lens, g, active, &mut gbuf.rlens);
-            if cand == 0 {
-                continue;
-            }
-            let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-            *out_word = matcher.scan_direct_row_lz_word(cand, &gbuf.rlens, cp, lz_view, &comp_offs);
-        }
+                for (g, out_word) in self.groups(out) {
+                    let active = self.active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let cand =
+                        unpack_group_and_filter_len(lens, matcher.lens, g, active, &mut gbuf.rlens);
+                    if cand == 0 {
+                        continue;
+                    }
+                    let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
+                    *out_word =
+                        matcher.scan_direct_row_lz_word(cand, &gbuf.rlens, cp, lz_view, &comp_offs);
+                }
+            },
+        );
         Ok(())
     }
 
@@ -655,7 +755,7 @@ impl FramedScan<'_> {
         })
     }
 
-    fn scan_raw_const_len<P: FnMut(&[u8]) -> bool>(
+    fn scan_raw_const_len<P: RowPredicate>(
         self,
         data: &[u8],
         step: usize,
@@ -663,7 +763,7 @@ impl FramedScan<'_> {
         matcher: &mut RowMatcher<P>,
     ) {
         if step == 0 {
-            if (matcher.pred)(b"") {
+            if matcher.pred.matches(b"") {
                 self.fill_all_active(out);
             }
             return;
@@ -680,7 +780,7 @@ impl FramedScan<'_> {
                     .chunks_exact(step)
                     .enumerate()
                 {
-                    if (matcher.pred)(row) {
+                    if matcher.pred.matches(row) {
                         bits |= 1u64 << lane;
                     }
                 }
@@ -689,7 +789,7 @@ impl FramedScan<'_> {
                     let lane = active.trailing_zeros() as usize;
                     active &= active - 1;
                     let s = base + lane * step;
-                    if (matcher.pred)(&data[s..s + step]) {
+                    if matcher.pred.matches(&data[s..s + step]) {
                         bits |= 1u64 << lane;
                     }
                 }
@@ -765,49 +865,90 @@ impl FramedScan<'_> {
     }
 
     #[inline(never)]
-    fn filter_raw(
+    fn filter_raw<S: fearless_simd::Simd>(
         self,
-        lens: IndexedPackedU32<'_>,
-        plens: Option<IndexedPackedU32<'_>>,
+        simd: S,
+        (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
         payload: SectionSpan,
         out: &mut [u64],
-        matcher: &mut DynRowMatcher<'_>,
+        matcher: &mut SimdRowMatcher<'_, S>,
     ) -> Result<(), FrseError> {
         let raw_view = self.fp.raw_view(payload)?;
         let cp = self.fp.const_prefix();
-        if plens.is_none()
-            && cp.is_empty()
-            && let Some(const_len) = lens.constant_value()
-        {
-            if matcher.lens.matches(const_len) {
-                self.scan_raw_const_len(raw_view.data, const_len as usize, out, matcher);
-            }
-            return Ok(());
-        }
-        let mut gbuf = GroupLens::new();
-        let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let glen = raw_view.unpack_group_offsets(g, lens, plens, &mut gbuf, &mut offs);
-            *out_word = if plens.is_some() {
-                matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
-                    dst.copy_from_slice(&raw_view.data[offs[lane]..offs[lane + 1]]);
-                })
-            } else if cp.is_empty() {
-                matcher.scan_direct_raw_nocp(active, &gbuf.rlens, raw_view.data, &offs)
-            } else {
-                matcher.scan_direct_word(
-                    active,
-                    &gbuf.rlens,
-                    |_| cp,
-                    |lane, dst| dst.copy_from_slice(&raw_view.data[offs[lane]..offs[lane + 1]]),
-                )
-            };
-        }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                if plens.is_none()
+                    && cp.is_empty()
+                    && let Some(const_len) = lens.constant_value()
+                {
+                    if matcher.lens.matches(const_len) {
+                        self.scan_raw_const_len(raw_view.data, const_len as usize, out, matcher);
+                    }
+                    return;
+                }
+                let mut gbuf = GroupLens::new();
+                let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
+                for (g, out_word) in self.groups(out) {
+                    let active = self.active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let glen = raw_view.unpack_group_offsets(g, lens, plens, &mut gbuf, &mut offs);
+                    *out_word = if plens.is_some() {
+                        matcher.scan_delta16_word(active, glen, cp, &gbuf, |lane, dst| {
+                            dst.copy_from_slice(&raw_view.data[offs[lane]..offs[lane + 1]]);
+                        })
+                    } else if cp.is_empty() {
+                        matcher.scan_direct_raw_nocp(active, &gbuf.rlens, raw_view.data, &offs)
+                    } else {
+                        matcher.scan_direct_word(
+                            active,
+                            &gbuf.rlens,
+                            |_| cp,
+                            |lane, dst| {
+                                dst.copy_from_slice(&raw_view.data[offs[lane]..offs[lane + 1]]);
+                            },
+                        )
+                    };
+                }
+            },
+        );
         Ok(())
+    }
+
+    /// Out-of-line batch decoder for constant-length `Direct + Radix` rows so `RadixRegs` (up to
+    /// 9 vector registers for `Radix64`) stays exclusively inside this decode frame and is
+    /// completely dead during predicate evaluation.
+    #[inline(never)]
+    fn decode_radix_const_len_batch<S: fearless_simd::Simd>(
+        simd: S,
+        ctx: RadixGroupCtx<'_>,
+        (base, group_off, step_u32, rlen, res_len_u32): (usize, u32, u32, usize, u32),
+        lanes: &[u8],
+        decode_buf: &mut [u8],
+    ) {
+        let plen = ctx.cp.len();
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let regs = RadixRegs::load(simd, ctx.meta);
+                for (idx, &lane_u8) in lanes.iter().enumerate() {
+                    let lane = usize::from(lane_u8);
+                    let dst_off = idx * rlen;
+                    if plen > 0 {
+                        decode_buf[dst_off..dst_off + plen].copy_from_slice(ctx.cp);
+                    }
+                    let ps = group_off + u32::from(lane_u8) * step_u32;
+                    let row = RadixRow {
+                        id: u32::try_from(base + lane).expect("row_id < num_rows fits in u32"),
+                        span: (ps, ps + step_u32),
+                        res_len: res_len_u32,
+                    };
+                    regs.decode_row(simd, ctx, row, &mut decode_buf[dst_off + plen..]);
+                }
+            },
+        );
     }
 
     #[inline(never)]
@@ -817,7 +958,7 @@ impl FramedScan<'_> {
         ctx: RadixGroupCtx<'_>,
         lens: IndexedPackedU32<'_>,
         out: &mut [u64],
-        matcher: &mut DynRowMatcher<'_>,
+        matcher: &mut SimdRowMatcher<'_, S>,
     ) -> bool {
         if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
             return false;
@@ -837,16 +978,15 @@ impl FramedScan<'_> {
         let res_len_u32 = u32::try_from(res_len).expect("res_len < const_len fits u32");
         let step_u32 = u32::try_from(ctx.meta.packed_len_for_clean_row(res_len))
             .expect("packed row step fits u32");
-        if matcher.row_buf.len() < rlen + 64 {
-            matcher.row_buf.resize(rlen + 64, 0);
+        let batch_cap = (RADIX_BATCH_BYTES_MAX / rlen).clamp(1, PACKED_GROUP_SIZE);
+        let buf_need = batch_cap * rlen + SIMD_SLOP;
+        if matcher.row_buf.len() < buf_need {
+            matcher.row_buf.resize(buf_need, 0);
         }
-        if !ctx.cp.is_empty() {
-            matcher.row_buf[..plen].copy_from_slice(ctx.cp);
-        }
+        let mut lanes = [0u8; PACKED_GROUP_SIZE];
         simd.vectorize(
             #[inline(always)]
             || {
-                let regs = RadixRegs::load(simd, ctx.meta);
                 for (g, out_word) in self.groups(out) {
                     let mut active = self.active_word(g);
                     if active == 0 {
@@ -857,18 +997,26 @@ impl FramedScan<'_> {
                     let base = g * PACKED_GROUP_SIZE;
                     let mut bits = 0u64;
                     while active != 0 {
-                        let lane = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        let ps =
-                            group_off + u32::try_from(lane).expect("lane < 64 fits u32") * step_u32;
-                        let row = RadixRow {
-                            id: u32::try_from(base + lane).expect("row_id < num_rows fits in u32"),
-                            span: (ps, ps + step_u32),
-                            res_len: res_len_u32,
-                        };
-                        regs.decode_row(simd, ctx, row, &mut matcher.row_buf[plen..]);
-                        if (matcher.pred)(&matcher.row_buf[..rlen]) {
-                            bits |= 1u64 << lane;
+                        let mut count = 0usize;
+                        while active != 0 && count < batch_cap {
+                            let lane = active.trailing_zeros() as usize;
+                            active &= active - 1;
+                            lanes[count] =
+                                u8::try_from(lane).expect("lane < PACKED_GROUP_SIZE (64)");
+                            count += 1;
+                        }
+                        Self::decode_radix_const_len_batch(
+                            simd,
+                            ctx,
+                            (base, group_off, step_u32, rlen, res_len_u32),
+                            &lanes[..count],
+                            &mut matcher.row_buf,
+                        );
+                        for (idx, &lane_u8) in lanes[..count].iter().enumerate() {
+                            let start = idx * rlen;
+                            if matcher.pred.matches(&matcher.row_buf[start..start + rlen]) {
+                                bits |= 1u64 << lane_u8;
+                            }
                         }
                     }
                     *out_word = bits;
@@ -879,26 +1027,98 @@ impl FramedScan<'_> {
     }
 
     #[inline(never)]
-    fn filter_radix_delta16(
+    fn filter_radix_delta16<S: fearless_simd::Simd>(
         self,
+        simd: S,
         ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
-        plens: IndexedPackedU32<'_>,
+        (lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
         out: &mut [u64],
-        matcher: &mut DynRowMatcher<'_>,
+        matcher: &mut SimdRowMatcher<'_, S>,
     ) {
-        let mut rbuf = RadixGroupBuf::new();
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let glen = rbuf.unpack(ctx, g, lens, Some(plens));
-            let base = g * PACKED_GROUP_SIZE;
-            *out_word = matcher.scan_delta16_word(active, glen, ctx.cp, &rbuf.lens, |lane, dst| {
-                ctx.decode_row_prefix(base + lane, rbuf.spans[lane], dst);
-            });
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let mut rbuf = RadixGroupBuf::new();
+                for (g, out_word) in self.groups(out) {
+                    let active = self.active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let glen = rbuf.unpack(ctx, g, lens, Some(plens));
+                    let base = g * PACKED_GROUP_SIZE;
+                    *out_word =
+                        matcher.scan_delta16_word(active, glen, ctx.cp, &rbuf.lens, |lane, dst| {
+                            ctx.decode_row_prefix(base + lane, rbuf.spans[lane], dst);
+                        });
+                }
+            },
+        );
+    }
+
+    /// Out-of-line batch decoder for variable-length `Direct + Radix` rows so `RadixRegs` never
+    /// spills around predicate evaluation.
+    #[inline(never)]
+    fn decode_radix_var_batch<S: fearless_simd::Simd>(
+        simd: S,
+        ctx: RadixGroupCtx<'_>,
+        base: usize,
+        items: &[(u8, u32, (u32, u32))],
+        row_offs: &mut [usize; PACKED_GROUP_SIZE],
+        decode_buf: &mut Vec<u8>,
+    ) {
+        let plen = ctx.cp.len();
+        let plen_u32 = u32::try_from(plen).expect("prefix len fits in u32");
+        let mut total = 0usize;
+        for (idx, &(_, rlen_u32, _)) in items.iter().enumerate() {
+            row_offs[idx] = total;
+            total += rlen_u32 as usize;
         }
+        let need = total + SIMD_SLOP;
+        if decode_buf.len() < need {
+            decode_buf.resize(need, 0);
+        }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let regs = RadixRegs::load(simd, ctx.meta);
+                for (idx, &(lane_u8, rlen_u32, span)) in items.iter().enumerate() {
+                    let dst_off = row_offs[idx];
+                    if plen > 0 {
+                        decode_buf[dst_off..dst_off + plen].copy_from_slice(ctx.cp);
+                    }
+                    let row = RadixRow {
+                        id: u32::try_from(base + usize::from(lane_u8))
+                            .expect("row_id < num_rows fits in u32"),
+                        span,
+                        res_len: rlen_u32 - plen_u32,
+                    };
+                    regs.decode_row(simd, ctx, row, &mut decode_buf[dst_off + plen..]);
+                }
+            },
+        );
+    }
+
+    #[inline(always)]
+    fn flush_radix_var_batch<S: fearless_simd::Simd>(
+        simd: S,
+        ctx: RadixGroupCtx<'_>,
+        base: usize,
+        items: &[(u8, u32, (u32, u32))],
+        row_offs: &mut [usize; PACKED_GROUP_SIZE],
+        matcher: &mut SimdRowMatcher<'_, S>,
+    ) -> u64 {
+        Self::decode_radix_var_batch(simd, ctx, base, items, row_offs, &mut matcher.row_buf);
+        let mut bits = 0u64;
+        for (idx, &(lane_u8, item_rlen, _)) in items.iter().enumerate() {
+            let s = row_offs[idx];
+            if matcher
+                .pred
+                .matches(&matcher.row_buf[s..s + item_rlen as usize])
+            {
+                bits |= 1u64 << lane_u8;
+            }
+        }
+        bits
     }
 
     fn filter_radix<S: fearless_simd::Simd>(
@@ -907,128 +1127,151 @@ impl FramedScan<'_> {
         lens: IndexedPackedU32<'_>,
         plens: Option<IndexedPackedU32<'_>>,
         out: &mut [u64],
-        matcher: &mut DynRowMatcher<'_>,
+        matcher: &mut SimdRowMatcher<'_, S>,
     ) -> Result<(), FrseError> {
         self.fp.with_radix_ctx(|ctx| {
             if let Some(plens) = plens {
-                self.filter_radix_delta16(ctx, lens, plens, out, matcher);
+                self.filter_radix_delta16(simd, ctx, (lens, plens), out, matcher);
                 return;
             }
             if self.try_scan_radix_const_len(simd, ctx, lens, out, matcher) {
                 return;
             }
-            let mut rbuf = RadixGroupBuf::new();
-            simd.vectorize(
-                #[inline(always)]
-                || {
-                    let regs = RadixRegs::load(simd, ctx.meta);
-                    for (g, out_word) in self.groups(out) {
-                        let mut active = self.active_word(g);
-                        if active == 0 {
-                            continue;
-                        }
-                        let _ = rbuf.unpack(ctx, g, lens, None);
-                        let base = g * PACKED_GROUP_SIZE;
-                        let mut bits = 0u64;
-                        while active != 0 {
-                            let lane = active.trailing_zeros() as usize;
-                            active &= active - 1;
-                            let rlen_u32 = rbuf.lens.rlens[lane];
-                            if !matcher.lens.matches(rlen_u32) {
-                                continue;
-                            }
-                            let rlen = rlen_u32 as usize;
-                            let matched = if rlen == 0 {
-                                (matcher.pred)(b"")
-                            } else {
-                                let pref = ctx.cp;
-                                if rlen == pref.len() {
-                                    (matcher.pred)(pref)
-                                } else {
-                                    if matcher.row_buf.len() < rlen + 64 {
-                                        matcher.row_buf.resize(rlen + 64, 0);
-                                    }
-                                    if !pref.is_empty() {
-                                        matcher.row_buf[..pref.len()].copy_from_slice(pref);
-                                    }
-                                    let row = RadixRow {
-                                        id: u32::try_from(base + lane)
-                                            .expect("row_id < num_rows fits in u32"),
-                                        span: rbuf.spans[lane],
-                                        res_len: rlen_u32
-                                            - u32::try_from(pref.len())
-                                                .expect("prefix len fits in u32"),
-                                    };
-                                    regs.decode_row(
-                                        simd,
-                                        ctx,
-                                        row,
-                                        &mut matcher.row_buf[pref.len()..],
-                                    );
-                                    (matcher.pred)(&matcher.row_buf[..rlen])
-                                }
-                            };
-                            if matched {
-                                bits |= 1u64 << lane;
-                            }
-                        }
-                        *out_word = bits;
-                    }
-                },
-            );
+            self.filter_radix_var_len(simd, ctx, lens, out, matcher);
         })
     }
 
     #[inline(never)]
-    fn eval_delta16_tile_groups(
+    fn filter_radix_var_len<S: fearless_simd::Simd>(
         self,
-        (row, next_row, g_range_start): (usize, usize, usize),
+        simd: S,
+        ctx: RadixGroupCtx<'_>,
+        lens: IndexedPackedU32<'_>,
+        out: &mut [u64],
+        matcher: &mut SimdRowMatcher<'_, S>,
+    ) {
+        let mut rbuf = RadixGroupBuf::new();
+        let mut items = [(0u8, 0u32, (0u32, 0u32)); PACKED_GROUP_SIZE];
+        let mut row_offs = [0usize; PACKED_GROUP_SIZE];
+        let pref = ctx.cp;
+        let plen = pref.len();
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                for (g, out_word) in self.groups(out) {
+                    let mut active = self.active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let _ = rbuf.unpack(ctx, g, lens, None);
+                    let base = g * PACKED_GROUP_SIZE;
+                    let (mut bits, mut count, mut batch_bytes) = (0u64, 0usize, 0usize);
+                    while active != 0 {
+                        let lane = active.trailing_zeros() as usize;
+                        active &= active - 1;
+                        let rlen_u32 = rbuf.lens.rlens[lane];
+                        if !matcher.lens.matches(rlen_u32) {
+                            continue;
+                        }
+                        let rlen = rlen_u32 as usize;
+                        if rlen == 0 || rlen == plen {
+                            let slice = if rlen == 0 { b"" } else { pref };
+                            if matcher.pred.matches(slice) {
+                                bits |= 1u64 << lane;
+                            }
+                            continue;
+                        }
+                        if count > 0 && batch_bytes + rlen > RADIX_BATCH_BYTES_MAX {
+                            bits |= Self::flush_radix_var_batch(
+                                simd,
+                                ctx,
+                                base,
+                                &items[..count],
+                                &mut row_offs,
+                                matcher,
+                            );
+                            count = 0;
+                            batch_bytes = 0;
+                        }
+                        items[count] = (
+                            u8::try_from(lane).expect("lane < PACKED_GROUP_SIZE (64)"),
+                            rlen_u32,
+                            rbuf.spans[lane],
+                        );
+                        count += 1;
+                        batch_bytes += rlen;
+                    }
+                    if count > 0 {
+                        bits |= Self::flush_radix_var_batch(
+                            simd,
+                            ctx,
+                            base,
+                            &items[..count],
+                            &mut row_offs,
+                            matcher,
+                        );
+                    }
+                    *out_word = bits;
+                }
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn eval_delta16_tile_groups<S: fearless_simd::Simd>(
+        self,
+        (simd, row, next_row, g_range_start): (S, usize, usize, usize),
         (cp, len_range): (&[u8], LenRange),
         (tile_rlens, tile_plens, suf_scratch): (&[u32], &[u32], &[u8]),
         (row_buf, out): (&mut Vec<u8>, &mut [u64]),
-        pred: &mut dyn FnMut(&[u8]) -> bool,
+        pred: &mut RowPred<'_, S>,
     ) {
-        let cp_len_u32 = crate::util::narrow(cp.len());
-        let g_start = row / PACKED_GROUP_SIZE;
-        let g_end = next_row.div_ceil(PACKED_GROUP_SIZE);
-        let tile_len = next_row - row;
-        let mut suf_off = 0usize;
-        for cur_g in g_start..g_end {
-            let base = (cur_g - g_start) * PACKED_GROUP_SIZE;
-            let glen = (tile_len - base).min(PACKED_GROUP_SIZE);
-            let active = self.active_word(cur_g);
-            if active == 0 {
-                suf_off += delta16_slice_suffix_bytes(
-                    &tile_rlens[base..base + glen],
-                    &tile_plens[base..base + glen],
-                    cp_len_u32,
-                );
-                continue;
-            }
-            let mut bits = 0u64;
-            let mut q_start = 0usize;
-            while q_start < glen {
-                let q_len = (glen - q_start).min(DELTA16_GROUP_SIZE);
-                let q_active = u16::try_from((active >> q_start) & ((1u64 << q_len) - 1))
-                    .expect("q_len <= DELTA16_GROUP_SIZE (16) fits in u16");
-                let lo = base + q_start;
-                let hi = lo + q_len;
-                let (q_bits, consumed) = eval_delta16_tile_quarter(
-                    (q_active, cp, len_range),
-                    (
-                        &tile_rlens[lo..hi],
-                        &tile_plens[lo..hi],
-                        &suf_scratch[suf_off..],
-                    ),
-                    row_buf,
-                    pred,
-                );
-                bits |= u64::from(q_bits) << q_start;
-                suf_off += consumed;
-                q_start += DELTA16_GROUP_SIZE;
-            }
-            out[cur_g - g_range_start] = bits;
-        }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let cp_len_u32 = crate::util::narrow(cp.len());
+                let g_start = row / PACKED_GROUP_SIZE;
+                let g_end = next_row.div_ceil(PACKED_GROUP_SIZE);
+                let tile_len = next_row - row;
+                let mut suf_off = 0usize;
+                for cur_g in g_start..g_end {
+                    let base = (cur_g - g_start) * PACKED_GROUP_SIZE;
+                    let glen = (tile_len - base).min(PACKED_GROUP_SIZE);
+                    let active = self.active_word(cur_g);
+                    if active == 0 {
+                        suf_off += delta16_slice_suffix_bytes(
+                            &tile_rlens[base..base + glen],
+                            &tile_plens[base..base + glen],
+                            cp_len_u32,
+                        );
+                        continue;
+                    }
+                    let mut bits = 0u64;
+                    let mut q_start = 0usize;
+                    while q_start < glen {
+                        let q_len = (glen - q_start).min(DELTA16_GROUP_SIZE);
+                        let q_active = u16::try_from((active >> q_start) & ((1u64 << q_len) - 1))
+                            .expect("q_len <= DELTA16_GROUP_SIZE (16) fits in u16");
+                        let lo = base + q_start;
+                        let hi = lo + q_len;
+                        let (q_bits, consumed) = eval_delta16_tile_quarter(
+                            (q_active, cp, len_range),
+                            (
+                                &tile_rlens[lo..hi],
+                                &tile_plens[lo..hi],
+                                &suf_scratch[suf_off..],
+                            ),
+                            row_buf,
+                            pred,
+                        );
+                        bits |= u64::from(q_bits) << q_start;
+                        suf_off += consumed;
+                        q_start += DELTA16_GROUP_SIZE;
+                    }
+                    out[cur_g - g_range_start] = bits;
+                }
+            },
+        );
     }
 
     /// Dense-scan L2-tiled 2-half SIMD suffix decode + in-place L1 chaining for `Delta16 + Symbol`.
@@ -1038,7 +1281,7 @@ impl FramedScan<'_> {
         (symbol_table, payload): (SectionSpan, SectionSpan),
         (plens, len_range): (IndexedPackedU32<'_>, LenRange),
         out: &mut [u64],
-        pred: &mut dyn FnMut(&[u8]) -> bool,
+        pred: &mut RowPred<'_, S>,
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
@@ -1075,7 +1318,7 @@ impl FramedScan<'_> {
                     );
                 }
                 self.eval_delta16_tile_groups(
-                    (row, next_row, g_range.start),
+                    (simd, row, next_row, g_range.start),
                     (cp, len_range),
                     (&tile_rlens, &tile_plens, &suf_scratch[..tile_suf]),
                     (&mut row_buf, out),
@@ -1269,11 +1512,11 @@ fn eval_probe_bound(
 /// Evaluate one 16-row `Delta16` quarter from pre-decoded `suf_scratch` by chaining `row_buf`
 /// in-place in L1 cache, returning `(quarter_bits, consumed_suffix_bytes)`.
 #[inline]
-fn eval_delta16_tile_quarter(
+fn eval_delta16_tile_quarter<P: RowPredicate>(
     (q_active, cp, len_range): (u16, &[u8], LenRange),
     (rlens, plens, suf_bytes): (&[u32], &[u32], &[u8]),
     row_buf: &mut Vec<u8>,
-    pred: &mut dyn FnMut(&[u8]) -> bool,
+    pred: &mut P,
 ) -> (u16, usize) {
     let cp_len = cp.len();
     let cp_len_u32 = crate::util::narrow(cp_len);
@@ -1307,13 +1550,13 @@ fn eval_delta16_tile_quarter(
         let rlen = rlens[off] as usize;
         let is_cand = ((q_cand >> off) & 1) != 0;
         if rlen == 0 {
-            if is_cand && pred(b"") {
+            if is_cand && pred.matches(b"") {
                 bits |= 1u16 << off;
             }
             continue;
         }
         if rlen == cp_len {
-            if is_cand && pred(cp) {
+            if is_cand && pred.matches(cp) {
                 bits |= 1u16 << off;
             }
             continue;
@@ -1325,7 +1568,7 @@ fn eval_delta16_tile_quarter(
         }
         row_buf[keep..rlen].copy_from_slice(&suf_bytes[suf_off..suf_off + res_len]);
         suf_off += res_len;
-        if is_cand && pred(&row_buf[..rlen]) {
+        if is_cand && pred.matches(&row_buf[..rlen]) {
             bits |= 1u16 << off;
         }
     }

@@ -8,6 +8,7 @@ use std::hash::{BuildHasher, Hasher};
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
 
 use crate::config::BLOCK_ROWS_MAX;
+use crate::util::bitmap::pack_mask64_u8x16;
 use crate::util::{narrow, u64_to_usize};
 
 /// Multiplier for 32-bit Fibonacci (multiplicative) hashing: Knuth's `2_654_435_761`, a prime
@@ -577,6 +578,38 @@ fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
         .map(|rel| tail_offset + rel)
 }
 
+/// 8-byte SWAR ASCII case-insensitive byte search (`lower_needle` must already be ASCII-lowercased).
+///
+/// For `lower_needle` in `b'a'..=b'z'`, `(b | 0x20) == lower_needle` holds iff `b` is either the
+/// uppercase or lowercase ASCII letter (no other byte in `0..=255` matches). Non-letter targets
+/// fall straight through to exact `find_byte_swar`.
+#[inline]
+fn find_byte_swar_ci(haystack: &[u8], lower_needle: u8) -> Option<usize> {
+    if !lower_needle.is_ascii_lowercase() {
+        return find_byte_swar(haystack, lower_needle);
+    }
+    if haystack.len() < 16 {
+        return haystack.iter().position(|&b| (b | 0x20) == lower_needle);
+    }
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CASE_BIT: u64 = 0x2020_2020_2020_2020;
+    let broadcast = u64::from(lower_needle) * LO;
+    let (chunks, remainder) = haystack.as_chunks::<8>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let xor = (u64::from_le_bytes(*chunk) | CASE_BIT) ^ broadcast;
+        let has_zero = xor.wrapping_sub(LO) & !xor & HI;
+        if has_zero != 0 {
+            return Some(chunk_idx * 8 + (has_zero.trailing_zeros() as usize >> 3));
+        }
+    }
+    let tail_offset = chunks.len() * 8;
+    remainder
+        .iter()
+        .position(|&b| (b | 0x20) == lower_needle)
+        .map(|rel| tail_offset + rel)
+}
+
 /// Compute the second prefilter byte offset for [`SimdSubstringScanner`] once per prepared needle.
 #[inline]
 fn simd_second_offset<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> u64 {
@@ -751,15 +784,16 @@ fn find_short_with_strategy<const IGNORE_ASCII_CASE: bool>(
     let needle_len = needle.len();
     let position_max = haystack.len() - needle_len;
     if IGNORE_ASCII_CASE {
-        for position in 0..=position_max {
-            // Deliberate short-circuit prefilter: the first and last bytes reject most
-            // positions before the full compare.
-            if haystack[position].to_ascii_lowercase() == first
-                && haystack[position + needle_len - 1].to_ascii_lowercase() == last
+        let mut position = 0usize;
+        while position <= position_max {
+            let rel = find_byte_swar_ci(&haystack[position..=position_max], first)?;
+            position += rel;
+            if haystack[position + needle_len - 1].to_ascii_lowercase() == last
                 && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)
             {
                 return Some(position);
             }
+            position += 1;
         }
     } else {
         let mut position = 0usize;
@@ -787,9 +821,7 @@ fn find_with_strategy<const IGNORE_ASCII_CASE: bool>(
         TwoWayStrategy::Empty => Some(0),
         TwoWayStrategy::Single { byte } => {
             if IGNORE_ASCII_CASE {
-                haystack
-                    .iter()
-                    .position(|&candidate| candidate.to_ascii_lowercase() == byte)
+                find_byte_swar_ci(haystack, byte)
             } else {
                 find_byte_swar(haystack, byte)
             }
@@ -1001,53 +1033,6 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         VerifyStep::Continue
     }
 
-    #[cold]
-    #[inline(never)]
-    fn verify_block64(
-        &self,
-        haystack: &[u8],
-        base: usize,
-        c0: &[u8; 64],
-        c1: &[u8; 64],
-        verify_budget: &mut usize,
-    ) -> VerifyStep {
-        self.simd.vectorize(
-            #[inline(always)]
-            || {
-                for offset in [0usize, 16, 32, 48] {
-                    let mask = self
-                        .eq_pair_16(&c0[offset..offset + 16], &c1[offset..offset + 16])
-                        .to_bitmask()
-                        & 0xFFFF;
-                    if mask != 0 {
-                        match self.verify_mask(haystack, base + offset, mask, verify_budget) {
-                            VerifyStep::Continue => {}
-                            step => return step,
-                        }
-                    }
-                }
-                VerifyStep::Continue
-            },
-        )
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn find_single_in_block64(&self, base: usize, chunk: &[u8; 64]) -> usize {
-        self.simd.vectorize(
-            #[inline(always)]
-            || {
-                for offset in [0usize, 16, 32, 48] {
-                    let mask = self.eq_first_16(&chunk[offset..offset + 16]).to_bitmask() & 0xFFFF;
-                    if mask != 0 {
-                        return base + offset + mask.trailing_zeros() as usize;
-                    }
-                }
-                unreachable!("find_single_in_block64 called only when at least one lane matched")
-            },
-        )
-    }
-
     /// Scan `haystack` in 64-byte SIMD chunks for a single-byte needle (`self.needle.len() == 1`),
     /// invoking `on_hit_block(chunk_offset, mask64)` for each block with at least one match.
     #[inline(always)]
@@ -1067,12 +1052,8 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq1 = self.eq_first_16(&chunk[16..32]);
             let eq2 = self.eq_first_16(&chunk[32..48]);
             let eq3 = self.eq_first_16(&chunk[48..64]);
-            if (eq0 | eq1 | eq2 | eq3).any_true() {
-                let m0 = eq0.to_bitmask() & 0xFFFF;
-                let m1 = eq1.to_bitmask() & 0xFFFF;
-                let m2 = eq2.to_bitmask() & 0xFFFF;
-                let m3 = eq3.to_bitmask() & 0xFFFF;
-                on_hit_block(ci * 64, m0 | (m1 << 16) | (m2 << 32) | (m3 << 48));
+            if ((eq0 | eq1) | (eq2 | eq3)).any_true() {
+                on_hit_block(ci * 64, pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3));
             }
         }
         let mut pos = chunks64.len() * 64;
@@ -1105,8 +1086,9 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq1 = self.eq_first_16(&chunk[16..32]);
             let eq2 = self.eq_first_16(&chunk[32..48]);
             let eq3 = self.eq_first_16(&chunk[48..64]);
-            if (eq0 | eq1 | eq2 | eq3).any_true() {
-                return Some(self.find_single_in_block64(ci * 64, chunk));
+            if ((eq0 | eq1) | (eq2 | eq3)).any_true() {
+                let mask = pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3);
+                return Some(ci * 64 + mask.trailing_zeros() as usize);
             }
         }
         let mut pos = chunks64.len() * 64;
@@ -1143,8 +1125,9 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq1 = self.eq_pair_16(&c0[16..32], &c1[16..32]);
             let eq2 = self.eq_pair_16(&c0[32..48], &c1[32..48]);
             let eq3 = self.eq_pair_16(&c0[48..64], &c1[48..64]);
-            if (eq0 | eq1 | eq2 | eq3).any_true() {
-                match self.verify_block64(haystack, ci * 64, c0, c1, &mut verify_budget) {
+            if ((eq0 | eq1) | (eq2 | eq3)).any_true() {
+                let mask = pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3);
+                match self.verify_mask(haystack, ci * 64, mask, &mut verify_budget) {
                     VerifyStep::Found(hit) => return Some(hit),
                     VerifyStep::Continue => {}
                     VerifyStep::BudgetExhausted(resume) => {
@@ -1417,10 +1400,29 @@ pub(crate) fn slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) 
 #[inline(always)]
 pub(crate) fn lcp_len_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> usize {
     if IGNORE_ASCII_CASE {
-        a.iter()
-            .zip(b.iter())
-            .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
-            .count()
+        let len_min = a.len().min(b.len());
+        let mut offset = 0usize;
+        while offset + 8 <= len_min {
+            let aw = ascii_lower_word(u64::from_le_bytes(
+                *a[offset..]
+                    .first_chunk::<8>()
+                    .expect("offset + 8 <= len_min"),
+            ));
+            let bw = ascii_lower_word(u64::from_le_bytes(
+                *b[offset..]
+                    .first_chunk::<8>()
+                    .expect("offset + 8 <= len_min"),
+            ));
+            let diff = aw ^ bw;
+            if diff != 0 {
+                return offset + (diff.trailing_zeros() / u8::BITS) as usize;
+            }
+            offset += 8;
+        }
+        while offset < len_min && a[offset].eq_ignore_ascii_case(&b[offset]) {
+            offset += 1;
+        }
+        offset
     } else {
         lcp_len(a, b)
     }
@@ -2005,5 +2007,53 @@ mod tests {
             distinct_h2 >= 100,
             "expected well-spread top-7-bit tags, got {distinct_h2}/128"
         );
+    }
+
+    #[test]
+    fn swar_ascii_ci_find_and_lcp_match_scalar_across_all_bytes() {
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        for target in 0u8..=255 {
+            let lower = target.to_ascii_lowercase();
+            let expected = all_bytes
+                .iter()
+                .position(|&b| b.to_ascii_lowercase() == lower);
+            assert_eq!(
+                find_byte_swar_ci(&all_bytes, lower),
+                expected,
+                "target={target}"
+            );
+            for len in [0usize, 1, 7, 8, 15, 16, 17, 24, 31, 32] {
+                let mut hay = vec![b'-'; len];
+                assert_eq!(find_byte_swar_ci(&hay, b'a'), None);
+                if len > 0 {
+                    for pos in [0, len / 2, len - 1] {
+                        hay[pos] = b'A';
+                        assert_eq!(find_byte_swar_ci(&hay, b'a'), Some(pos));
+                        hay[pos] = b'-';
+                    }
+                }
+            }
+        }
+        // Check `lcp_len_case::<true>` across all lengths, case mixes, and non-ASCII edge bytes.
+        let left: Vec<u8> = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789@[`{\xC1\xE1\xFF".to_vec();
+        let right: Vec<u8> = b"aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789@[`{\xC1\xE1\xFF".to_vec();
+        assert_eq!(lcp_len_case::<true>(&left, &right), left.len());
+        for diff_pos in 0..left.len() {
+            let mut mutated = right.clone();
+            mutated[diff_pos] = if mutated[diff_pos].eq_ignore_ascii_case(&b'x') {
+                b'y'
+            } else {
+                b'x'
+            };
+            // Also test non-ASCII byte differing by 0x20 (`0xC1` vs `0xE1`), which must NOT match.
+            if diff_pos == left.len() - 3 {
+                mutated[diff_pos] = 0xE1;
+            }
+            assert_eq!(
+                lcp_len_case::<true>(&left, &mutated),
+                diff_pos,
+                "diff_pos={diff_pos}"
+            );
+        }
     }
 }

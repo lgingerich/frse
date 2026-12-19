@@ -728,15 +728,13 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
     if active == u64::MAX {
         for lane in 0..PACKED_GROUP_SIZE {
             let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
-            if ts < te {
-                match verdicts[read_symbol_code::<IS_U8>(stream, te - 1)] {
-                    Verdict::Reject => {}
-                    Verdict::Accept => bits |= 1u64 << lane,
-                    Verdict::Undecided => undecided |= 1u64 << lane,
-                }
+            let (acc, und) = if ts < te {
+                verdicts[read_symbol_code::<IS_U8>(stream, te - 1)].accept_undecided_bits()
             } else {
-                undecided |= 1u64 << lane;
-            }
+                (0, 1)
+            };
+            bits |= acc << lane;
+            undecided |= und << lane;
         }
         return (bits, undecided);
     }
@@ -744,15 +742,13 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
         let lane = active.trailing_zeros() as usize;
         active &= active - 1;
         let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
-        if ts < te {
-            match verdicts[read_symbol_code::<IS_U8>(stream, te - 1)] {
-                Verdict::Reject => {}
-                Verdict::Accept => bits |= 1u64 << lane,
-                Verdict::Undecided => undecided |= 1u64 << lane,
-            }
+        let (acc, und) = if ts < te {
+            verdicts[read_symbol_code::<IS_U8>(stream, te - 1)].accept_undecided_bits()
         } else {
-            undecided |= 1u64 << lane;
-        }
+            (0, 1)
+        };
+        bits |= acc << lane;
+        undecided |= und << lane;
     }
     (bits, undecided)
 }

@@ -69,7 +69,6 @@ pub(crate) struct U12BloomRegs<S: Simd> {
     tbl_hi1: u8x16<S>,
     bit_lut: u8x16<S>,
     mask_7: u8x16<S>,
-    zero: u8x16<S>,
 }
 
 /// Preloaded `fearless_simd` anchor-symbol predicate for `U12` [`NfaFilter`] scans when
@@ -84,142 +83,56 @@ pub(super) enum U12NfaKind<S: Simd> {
     Two(u16x8<S>, u16x8<S>),
     /// Three or four anchor symbols (`4` `u16x8::simd_eq` + `3` ORs per 8 unpacked tokens).
     Four(u16x8<S>, u16x8<S>, u16x8<S>, u16x8<S>),
-    /// Two-projection 256-bit SIMD Bloom filter (`code & 0xFF` and `code >> 4`) over 16 unpacked
+    /// Two-projection 256-bit SIMD Bloom filter (`code & 0xFF` and `code >> 4`) over 16 in-flight
     /// `U12` tokens at a time. Used only when `pop_lo * pop_hi <= U12_BLOOM_MAX_PRODUCT`.
     Bloom(U12BloomRegs<S>),
     /// Too many anchors for the 2-projection Bloom filter; 8-way unrolled `start_flags`
-    /// OR-reduction directly over the unpacked `[u16; 64]` stack tile.
+    /// OR-reduction directly over paired `U12` tokens (zero stack tile).
     Scalar,
 }
 
-/// Preloaded `fearless_simd` anchor-symbol matcher and `U12` unpack constants for `U12`
-/// [`NfaFilter`] scans when `state == 0`.
+/// Preloaded `fearless_simd` anchor-symbol matcher for `U12` [`NfaFilter`] scans when `state == 0`.
 ///
 /// Built once per page scan inside `dispatch!` and reused across every group and row.
 #[derive(Clone, Copy)]
 pub(crate) struct U12NfaSimd<S: Simd> {
-    regs: U12UnpackRegs<S>,
     pub(super) kind: U12NfaKind<S>,
 }
 
-/// Stack-tile size (in `U12` tokens) for unified SIMD `U12` NFA scanning (`128 B` = 2 cache lines,
-/// 4 × 16-token SIMD iterations). Small enough that early-matching rows (e.g. JSON header keys)
-/// exit after unpacking at most 64 tokens instead of 256, while still amortizing tile setup on
-/// full-row scans.
+#[cfg(test)]
 pub(super) const U12_TILE_TOKENS: usize = 64;
 
-/// Shared constants for unpacking 8 `U12` tokens (12 bytes) into `u16x8<S>`.
+/// Tier-specialized constants for unpacking 8 even-aligned `U12` tokens (12 bytes) directly into a
+/// `& (N - 1)` masked `u16x8<S>` register without a stack tile buffer.
 #[derive(Clone, Copy)]
-struct U12UnpackRegs<S: Simd> {
+struct U12TierUnpack<S: Simd> {
     shuf: u8x16<S>,
     even_mask: u16x8<S>,
     odd_mask: u16x8<S>,
-    pack_lo: u8x16<S>,
 }
 
-impl<S: Simd> U12UnpackRegs<S> {
+impl<S: Simd> U12TierUnpack<S> {
     #[inline(always)]
-    fn new(simd: S) -> Self {
+    fn new<const N: usize>(simd: S) -> Self {
         const U12_SHUF: [u8; 16] = [0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11];
-        const EVEN_MASK: [u16; 8] = [0x0FFF, 0, 0x0FFF, 0, 0x0FFF, 0, 0x0FFF, 0];
-        const ODD_MASK: [u16; 8] = [0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF, 0, 0xFFFF];
-        const PACK_LO: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
+        let m: u16 = narrow(N - 1);
+        let even_mask = [m, 0, m, 0, m, 0, m, 0];
+        let odd_mask = [0, m, 0, m, 0, m, 0, m];
         Self {
             shuf: u8x16::from_slice(simd, &U12_SHUF),
-            even_mask: u16x8::from_slice(simd, &EVEN_MASK),
-            odd_mask: u16x8::from_slice(simd, &ODD_MASK),
-            pack_lo: u8x16::from_slice(simd, &PACK_LO),
+            even_mask: u16x8::from_slice(simd, &even_mask),
+            odd_mask: u16x8::from_slice(simd, &odd_mask),
         }
     }
 
-    /// Unpack 8 even-aligned `U12` tokens from a 16-byte load (`chunk[0..12]` used) into `u16x8`.
+    /// Unpack 8 even-aligned `U12` tokens from a 16-byte load (`chunk[0..12]` used) into a masked
+    /// `u16x8<S>` (`< N`).
     #[inline(always)]
     fn unpack8(self, simd: S, chunk: &[u8; 16]) -> u16x8<S> {
         let words: u16x8<S> = u8x16::from_slice(simd, chunk)
             .swizzle_dyn(self.shuf)
             .bitcast();
         (words & self.even_mask) | ((words >> 4) & self.odd_mask)
-    }
-}
-
-/// Unpack `tokens` (`<= U12_TILE_TOKENS` tokens) from `payload` into `out[..len]`, masking each
-/// code with `& (N - 1)`. Handles arbitrary even or odd `tokens.start` and unpadded tails.
-#[inline(always)]
-fn unpack_u12_tile<S: Simd, const N: usize>(
-    simd: S,
-    regs: U12UnpackRegs<S>,
-    payload: &[u8],
-    Range {
-        start: mut tok,
-        end: tok_end,
-    }: Range<usize>,
-    out: &mut [u16; U12_TILE_TOKENS],
-) -> usize {
-    let mask = N - 1;
-    let mask_u16: u16 = narrow(mask);
-    let mask_vec = u16x8::splat(simd, mask_u16);
-    let mut dst = 0usize;
-    if tok < tok_end && (tok & 1) != 0 {
-        out[0] = narrow(read_u12_token(payload, tok) & mask);
-        tok += 1;
-        dst = 1;
-    }
-    let mut byte_off = u12_byte_offset(tok);
-    while tok + 8 <= tok_end && byte_off + 16 <= payload.len() {
-        let chunk16: &[u8; 16] = payload[byte_off..byte_off + 16]
-            .try_into()
-            .expect("byte_off + 16 <= payload.len()");
-        let v = regs.unpack8(simd, chunk16) & mask_vec;
-        let lanes: [u16; 8] = v.into();
-        out[dst..dst + 8].copy_from_slice(&lanes);
-        tok += 8;
-        byte_off += 12;
-        dst += 8;
-    }
-    while tok + 8 <= tok_end {
-        let pad = padded_tail_copy::<16>(&payload[byte_off..]);
-        let v = regs.unpack8(simd, &pad) & mask_vec;
-        let lanes: [u16; 8] = v.into();
-        out[dst..dst + 8].copy_from_slice(&lanes);
-        tok += 8;
-        byte_off += 12;
-        dst += 8;
-    }
-    while tok + 2 <= tok_end {
-        let (c0, c1) = unpack_u12_pair([
-            payload[byte_off],
-            payload[byte_off + 1],
-            payload[byte_off + 2],
-        ]);
-        out[dst] = narrow(c0 & mask);
-        out[dst + 1] = narrow(c1 & mask);
-        tok += 2;
-        byte_off += 3;
-        dst += 2;
-    }
-    if tok < tok_end {
-        out[dst] = narrow(read_u12_token(payload, tok) & mask);
-        dst += 1;
-    }
-    dst
-}
-
-/// Look up the masked `U12` code at `ti`, reading directly from the unpacked L1 `tile` when `ti`
-/// lies inside `tile_base..tile_base + tile.len()` and falling back to `payload` only when an
-/// anchor verification window straddles a tile boundary.
-#[inline(always)]
-fn u12_code_in_tile_or_payload<const N: usize>(
-    payload: &[u8],
-    tile: &[u16],
-    tile_base: usize,
-    ti: usize,
-) -> usize {
-    let mask = N - 1;
-    let rel = ti.wrapping_sub(tile_base);
-    if let Some(&c) = tile.get(rel) {
-        usize::from(c) & mask
-    } else {
-        read_u12_token(payload, ti) & mask
     }
 }
 
@@ -387,14 +300,10 @@ impl<'a> NfaFilter<'a> {
                 tbl_hi1: u8x16::from_slice(simd, &self.u12_bloom_hi[16..32]),
                 bit_lut: u8x16::from_slice(simd, &BIT_LUT),
                 mask_7: u8x16::splat(simd, 7),
-                zero: u8x16::splat(simd, 0),
             }),
             _ => U12NfaKind::Scalar,
         };
-        U12NfaSimd {
-            regs: U12UnpackRegs::new(simd),
-            kind,
-        }
+        U12NfaSimd { kind }
     }
 
     /// Advance the Shift-And NFA byte-by-byte through `prefix` starting from state `0`, returning
@@ -484,18 +393,16 @@ impl<'a> NfaFilter<'a> {
     /// Verify a candidate anchor token at `anchor_idx` in `payload` (`U12`), returning the exact
     /// token index where a match completes if one exists in its `[anchor - k .. anchor + m - k)`
     /// window clamped to `token_start..token_end`.
-    ///
-    /// Reads directly from the L1-hot unpacked `tile` for indices inside `tile_base..tile_base +
-    /// tile.len()` and falls back to `payload` only when the window straddles a tile boundary.
     #[cold]
     #[inline(never)]
     fn verify_u12_anchor<const N: usize>(
         &self,
         (nfa_masks, start_flags): (&[u64; N], &[u8; N]),
-        (payload, tile, tile_base): (&[u8], &[u16], usize),
+        payload: &[u8],
         (token_start, token_end): (usize, usize),
         (anchor_idx, anchor_code): (usize, usize),
     ) -> Option<usize> {
+        let mask = N - 1;
         let anchor_flags = start_flags[anchor_code];
         if (anchor_flags & START_MASK) >= START_HIT {
             return Some(anchor_idx);
@@ -504,8 +411,7 @@ impl<'a> NfaFilter<'a> {
         // that `anchor_idx - 1` cannot produce, or needs a following token that does not exist.
         if (anchor_flags & START_MASK) == START_NONE
             && (anchor_idx == token_start
-                || (start_flags
-                    [u12_code_in_tile_or_payload::<N>(payload, tile, tile_base, anchor_idx - 1)]
+                || (start_flags[read_u12_token(payload, anchor_idx - 1) & mask]
                     & EXIT_NONZERO_FLAG)
                     == 0)
         {
@@ -519,10 +425,7 @@ impl<'a> NfaFilter<'a> {
         let floor = anchor_idx.saturating_sub(k).max(token_start);
         let mut win_start = anchor_idx;
         while win_start > floor
-            && (start_flags
-                [u12_code_in_tile_or_payload::<N>(payload, tile, tile_base, win_start - 1)]
-                & EXIT_NONZERO_FLAG)
-                != 0
+            && (start_flags[read_u12_token(payload, win_start - 1) & mask] & EXIT_NONZERO_FLAG) != 0
         {
             win_start -= 1;
         }
@@ -530,7 +433,7 @@ impl<'a> NfaFilter<'a> {
         let mut state = 0u32;
         let mut hit = 0u32;
         for ti in win_start..win_end {
-            let code = u12_code_in_tile_or_payload::<N>(payload, tile, tile_base, ti);
+            let code = read_u12_token(payload, ti) & mask;
             Self::step(nfa_masks[code], &mut state, &mut hit);
             if hit != 0 {
                 return Some(ti);
@@ -814,27 +717,25 @@ impl<'a> NfaFilter<'a> {
         None
     }
 
-    /// Verify every candidate anchor bit set in `bits` (relative to `tile[chunk_start..]`).
+    /// Verify every candidate anchor bit set in `bits` (relative to `tok_base`).
     #[inline(always)]
-    fn verify_u12_tile_bits<const N: usize, const CHECK_FLAG: bool>(
+    fn verify_u12_bits<const N: usize, const CHECK_FLAG: bool>(
         &self,
         tables: (&[u64; N], &[u8; N]),
-        ctx: (&[u8], &[u16], usize),
+        payload: &[u8],
         bounds: (usize, usize),
-        chunk_start: usize,
+        tok_base: usize,
         mut bits: u64,
     ) -> Option<usize> {
         let mask = N - 1;
         let start_flags = tables.1;
-        let (_, tile, tile_base) = ctx;
         while bits != 0 {
             let tz = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            let rel = chunk_start + tz;
-            let code = usize::from(tile[rel]) & mask;
+            let ti = tok_base + tz;
+            let code = read_u12_token(payload, ti) & mask;
             if (!CHECK_FLAG || (start_flags[code] & ANCHOR_FLAG) != 0)
-                && let Some(hit) =
-                    self.verify_u12_anchor(tables, ctx, bounds, (tile_base + rel, code))
+                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (ti, code))
             {
                 return Some(hit);
             }
@@ -842,23 +743,21 @@ impl<'a> NfaFilter<'a> {
         None
     }
 
-    /// Scalar anchor tail over `tile[start..]`.
+    /// Scalar anchor tail over `tok..bounds.1`.
     #[inline(always)]
-    fn scan_u12_tile_scalar_tail<const N: usize>(
+    fn scan_u12_scalar_tail<const N: usize>(
         &self,
         tables: (&[u64; N], &[u8; N]),
-        ctx: (&[u8], &[u16], usize),
+        payload: &[u8],
         bounds: (usize, usize),
-        start: usize,
+        start_tok: usize,
     ) -> Option<usize> {
         let mask = N - 1;
         let start_flags = tables.1;
-        let (_, tile, tile_base) = ctx;
-        for (off, &code_u16) in tile[start..].iter().enumerate() {
-            let code = usize::from(code_u16) & mask;
+        for ti in start_tok..bounds.1 {
+            let code = read_u12_token(payload, ti) & mask;
             if (start_flags[code] & ANCHOR_FLAG) != 0
-                && let Some(hit) =
-                    self.verify_u12_anchor(tables, ctx, bounds, (tile_base + start + off, code))
+                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (ti, code))
             {
                 return Some(hit);
             }
@@ -866,183 +765,273 @@ impl<'a> NfaFilter<'a> {
         None
     }
 
-    /// Exact SIMD `u16x8` anchor-skip scan over an unpacked `U12` tile (`1..=4` anchor codes).
+    /// Direct-register SIMD `u16x8` anchor-skip scan over packed `U12` tokens (`1..=4` anchor
+    /// codes), unpacking 16 tokens per iteration into two `u16x8` registers with zero stack tile.
     #[inline(always)]
-    fn scan_u12_tile_eq<S: Simd, const N: usize>(
+    fn scan_u12_stream_eq<S: Simd, const N: usize>(
         &self,
         simd: S,
         tables: (&[u64; N], &[u8; N]),
-        ctx: (&[u8], &[u16], usize),
+        payload: &[u8],
         bounds: (usize, usize),
         mut anchor_eq: impl FnMut(u16x8<S>) -> mask16x8<S>,
     ) -> Option<usize> {
-        let tile = ctx.1;
-        let len = tile.len();
-        let mut pos = 0usize;
-        while pos + 16 <= len {
-            let m0 = anchor_eq(u16x8::from_slice(simd, &tile[pos..pos + 8]));
-            let m1 = anchor_eq(u16x8::from_slice(simd, &tile[pos + 8..pos + 16]));
+        let unpack = U12TierUnpack::new::<N>(simd);
+        let mask = N - 1;
+        let mut tok = bounds.0;
+        let tok_end = bounds.1;
+        if tok < tok_end && (tok & 1) != 0 {
+            let code = read_u12_token(payload, tok) & mask;
+            if (tables.1[code] & ANCHOR_FLAG) != 0
+                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (tok, code))
+            {
+                return Some(hit);
+            }
+            tok += 1;
+        }
+        let mut byte_off = u12_byte_offset(tok);
+        while tok + 16 <= tok_end && byte_off + 28 <= payload.len() {
+            let c0: &[u8; 16] = payload[byte_off..byte_off + 16]
+                .try_into()
+                .expect("byte_off + 16 <= payload.len()");
+            let c1: &[u8; 16] = payload[byte_off + 12..byte_off + 28]
+                .try_into()
+                .expect("byte_off + 28 <= payload.len()");
+            let m0 = anchor_eq(unpack.unpack8(simd, c0));
+            let m1 = anchor_eq(unpack.unpack8(simd, c1));
             if (m0 | m1).any_true() {
                 let bits = (m0.to_bitmask() & 0xFF) | ((m1.to_bitmask() & 0xFF) << 8);
                 if let Some(hit) =
-                    self.verify_u12_tile_bits::<N, false>(tables, ctx, bounds, pos, bits)
+                    self.verify_u12_bits::<N, false>(tables, payload, bounds, tok, bits)
                 {
                     return Some(hit);
                 }
             }
-            pos += 16;
+            tok += 16;
+            byte_off += 24;
         }
-        if pos + 8 <= len {
-            let m0 = anchor_eq(u16x8::from_slice(simd, &tile[pos..pos + 8]));
+        while tok + 8 <= tok_end {
+            let v0 = if byte_off + 16 <= payload.len() {
+                let c0: &[u8; 16] = payload[byte_off..byte_off + 16]
+                    .try_into()
+                    .expect("byte_off + 16 <= payload.len()");
+                unpack.unpack8(simd, c0)
+            } else {
+                let pad = padded_tail_copy::<16>(&payload[byte_off..]);
+                unpack.unpack8(simd, &pad)
+            };
+            let m0 = anchor_eq(v0);
             if m0.any_true()
-                && let Some(hit) = self.verify_u12_tile_bits::<N, false>(
+                && let Some(hit) = self.verify_u12_bits::<N, false>(
                     tables,
-                    ctx,
+                    payload,
                     bounds,
-                    pos,
+                    tok,
                     m0.to_bitmask() & 0xFF,
                 )
             {
                 return Some(hit);
             }
-            pos += 8;
+            tok += 8;
+            byte_off += 12;
         }
-        if pos < len && len >= 8 {
-            let tail_start = len - 8;
-            let skip = pos - tail_start;
-            let m0 = anchor_eq(u16x8::from_slice(simd, &tile[tail_start..len]));
-            if m0.any_true() {
-                let bits = (m0.to_bitmask() & 0xFF) & (u64::MAX << skip);
-                if let Some(hit) =
-                    self.verify_u12_tile_bits::<N, false>(tables, ctx, bounds, tail_start, bits)
-                {
-                    return Some(hit);
-                }
-            }
-            return None;
-        }
-        self.scan_u12_tile_scalar_tail(tables, ctx, bounds, pos)
+        self.scan_u12_scalar_tail(tables, payload, bounds, tok)
     }
 
-    /// Two-projection 256-bit SIMD Bloom anchor-skip scan over an unpacked `U12` tile.
-    #[inline(always)]
-    fn scan_u12_tile_bloom<S: Simd, const N: usize>(
+    #[inline(never)]
+    fn scan_u12_tier_one<S: Simd, const N: usize>(
         &self,
-        (simd, pack_lo, bloom): (S, u8x16<S>, U12BloomRegs<S>),
+        simd: S,
+        s0: u16x8<S>,
         tables: (&[u64; N], &[u8; N]),
-        ctx: (&[u8], &[u16], usize),
+        payload: &[u8],
         bounds: (usize, usize),
     ) -> Option<usize> {
-        let tile = ctx.1;
-        let len = tile.len();
-        let probe16 = |off: usize| -> mask8x16<S> {
-            let v0 = u16x8::from_slice(simd, &tile[off..off + 8]);
-            let v1 = u16x8::from_slice(simd, &tile[off + 8..off + 16]);
-            let lo16 = v0
-                .bitcast::<u8x16<S>>()
-                .concat_swizzle_dyn(v1.bitcast::<u8x16<S>>(), pack_lo);
-            let hi16 = (v0 >> 4)
-                .bitcast::<u8x16<S>>()
-                .concat_swizzle_dyn((v1 >> 4).bitcast::<u8x16<S>>(), pack_lo);
-            let b_lo = bloom.tbl_lo0.concat_swizzle_dyn(bloom.tbl_lo1, lo16 >> 3)
-                & bloom.bit_lut.swizzle_dyn(lo16 & bloom.mask_7);
-            let b_hi = bloom.tbl_hi0.concat_swizzle_dyn(bloom.tbl_hi1, hi16 >> 3)
-                & bloom.bit_lut.swizzle_dyn(hi16 & bloom.mask_7);
-            (!b_lo.simd_eq(bloom.zero)) & (!b_hi.simd_eq(bloom.zero))
-        };
-        let mut pos = 0usize;
-        while pos + 16 <= len {
-            let cand = probe16(pos);
-            if cand.any_true()
-                && let Some(hit) = self.verify_u12_tile_bits::<N, true>(
-                    tables,
-                    ctx,
-                    bounds,
-                    pos,
-                    cand.to_bitmask() & 0xFFFF,
-                )
-            {
-                return Some(hit);
-            }
-            pos += 16;
-        }
-        if pos < len && len >= 16 {
-            let tail_start = len - 16;
-            let skip = pos - tail_start;
-            let cand = probe16(tail_start);
-            if cand.any_true() {
-                let bits = (cand.to_bitmask() & 0xFFFF) & (u64::MAX << skip);
-                if let Some(hit) =
-                    self.verify_u12_tile_bits::<N, true>(tables, ctx, bounds, tail_start, bits)
-                {
-                    return Some(hit);
-                }
-            }
-            return None;
-        }
-        self.scan_u12_tile_scalar_tail(tables, ctx, bounds, pos)
+        simd.vectorize(
+            #[inline(always)]
+            || self.scan_u12_stream_eq(simd, tables, payload, bounds, |v| v.simd_eq(s0)),
+        )
     }
 
-    /// 8-way unrolled `start_flags` OR-reduction over an unpacked `U12` tile (zero bit-unpacking).
-    #[inline(always)]
-    fn scan_u12_tile_scalar<const N: usize>(
+    #[inline(never)]
+    fn scan_u12_tier_two<S: Simd, const N: usize>(
+        &self,
+        simd: S,
+        (s0, s1): (u16x8<S>, u16x8<S>),
+        tables: (&[u64; N], &[u8; N]),
+        payload: &[u8],
+        bounds: (usize, usize),
+    ) -> Option<usize> {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                self.scan_u12_stream_eq(simd, tables, payload, bounds, |v| {
+                    v.simd_eq(s0) | v.simd_eq(s1)
+                })
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn scan_u12_tier_four<S: Simd, const N: usize>(
+        &self,
+        simd: S,
+        (s0, s1, s2, s3): (u16x8<S>, u16x8<S>, u16x8<S>, u16x8<S>),
+        tables: (&[u64; N], &[u8; N]),
+        payload: &[u8],
+        bounds: (usize, usize),
+    ) -> Option<usize> {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                self.scan_u12_stream_eq(simd, tables, payload, bounds, |v| {
+                    (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
+                })
+            },
+        )
+    }
+
+    /// Out-of-line direct-register two-projection 256-bit SIMD Bloom anchor-skip scan for `U12`.
+    #[inline(never)]
+    fn scan_u12_tier_bloom<S: Simd, const N: usize>(
+        &self,
+        simd: S,
+        bloom: U12BloomRegs<S>,
+        tables: (&[u64; N], &[u8; N]),
+        payload: &[u8],
+        bounds: (usize, usize),
+    ) -> Option<usize> {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let unpack = U12TierUnpack::new::<N>(simd);
+                let zero = u8x16::splat(simd, 0);
+                let (mut tok, tok_end) = bounds;
+                if tok < tok_end && (tok & 1) != 0 {
+                    let code = read_u12_token(payload, tok) & (N - 1);
+                    if (tables.1[code] & ANCHOR_FLAG) != 0
+                        && let Some(hit) =
+                            self.verify_u12_anchor(tables, payload, bounds, (tok, code))
+                    {
+                        return Some(hit);
+                    }
+                    tok += 1;
+                }
+                let probe16 = |v0: u16x8<S>, v1: u16x8<S>| -> mask8x16<S> {
+                    let (lo16, hi16) = (v0.narrow(v1), (v0 >> 4).narrow(v1 >> 4));
+                    let b_lo = bloom.tbl_lo0.concat_swizzle_dyn(bloom.tbl_lo1, lo16 >> 3)
+                        & bloom.bit_lut.swizzle_dyn(lo16 & bloom.mask_7);
+                    let b_hi = bloom.tbl_hi0.concat_swizzle_dyn(bloom.tbl_hi1, hi16 >> 3)
+                        & bloom.bit_lut.swizzle_dyn(hi16 & bloom.mask_7);
+                    (!b_lo.simd_eq(zero)) & (!b_hi.simd_eq(zero))
+                };
+                let mut byte_off = u12_byte_offset(tok);
+                while tok + 16 <= tok_end && byte_off + 28 <= payload.len() {
+                    let c0 = payload[byte_off..byte_off + 16]
+                        .try_into()
+                        .expect("in bounds");
+                    let c1 = payload[byte_off + 12..byte_off + 28]
+                        .try_into()
+                        .expect("in bounds");
+                    let cand = probe16(unpack.unpack8(simd, c0), unpack.unpack8(simd, c1));
+                    if cand.any_true()
+                        && let Some(hit) = self.verify_u12_bits::<N, true>(
+                            tables,
+                            payload,
+                            bounds,
+                            tok,
+                            cand.to_bitmask() & 0xFFFF,
+                        )
+                    {
+                        return Some(hit);
+                    }
+                    tok += 16;
+                    byte_off += 24;
+                }
+                if tok + 16 <= tok_end {
+                    let pad = padded_tail_copy::<32>(&payload[byte_off..]);
+                    let c0 = pad[0..16].try_into().expect("32 >= 16");
+                    let c1 = pad[12..28].try_into().expect("32 >= 28");
+                    let cand = probe16(unpack.unpack8(simd, c0), unpack.unpack8(simd, c1));
+                    if cand.any_true()
+                        && let Some(hit) = self.verify_u12_bits::<N, true>(
+                            tables,
+                            payload,
+                            bounds,
+                            tok,
+                            cand.to_bitmask() & 0xFFFF,
+                        )
+                    {
+                        return Some(hit);
+                    }
+                    tok += 16;
+                }
+                self.scan_u12_scalar_tail(tables, payload, bounds, tok)
+            },
+        )
+    }
+
+    /// Out-of-line 8-way unrolled `start_flags` OR-reduction directly over paired `U12` tokens
+    /// (zero stack tile, zero SIMD register pressure).
+    #[inline(never)]
+    fn scan_u12_tier_scalar<const N: usize>(
         &self,
         tables: (&[u64; N], &[u8; N]),
-        ctx: (&[u8], &[u16], usize),
+        payload: &[u8],
         bounds: (usize, usize),
     ) -> Option<usize> {
         let mask = N - 1;
         let start_flags = tables.1;
-        let (_, tile, tile_base) = ctx;
-        let (chunks8, _) = tile.as_chunks::<8>();
-        let mut pos = 0usize;
-        for chunk in chunks8 {
-            let flags = start_flags[usize::from(chunk[0]) & mask]
-                | start_flags[usize::from(chunk[1]) & mask]
-                | start_flags[usize::from(chunk[2]) & mask]
-                | start_flags[usize::from(chunk[3]) & mask]
-                | start_flags[usize::from(chunk[4]) & mask]
-                | start_flags[usize::from(chunk[5]) & mask]
-                | start_flags[usize::from(chunk[6]) & mask]
-                | start_flags[usize::from(chunk[7]) & mask];
+        let mut tok = bounds.0;
+        let tok_end = bounds.1;
+        if tok < tok_end && (tok & 1) != 0 {
+            let code = read_u12_token(payload, tok) & mask;
+            if (start_flags[code] & ANCHOR_FLAG) != 0
+                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (tok, code))
+            {
+                return Some(hit);
+            }
+            tok += 1;
+        }
+        let mut byte_off = u12_byte_offset(tok);
+        while tok + 8 <= tok_end {
+            let s = &payload[byte_off..byte_off + 12];
+            let (c0, c1) = unpack_u12_pair([s[0], s[1], s[2]]);
+            let (c2, c3) = unpack_u12_pair([s[3], s[4], s[5]]);
+            let (c4, c5) = unpack_u12_pair([s[6], s[7], s[8]]);
+            let (c6, c7) = unpack_u12_pair([s[9], s[10], s[11]]);
+            let codes = [
+                c0 & mask,
+                c1 & mask,
+                c2 & mask,
+                c3 & mask,
+                c4 & mask,
+                c5 & mask,
+                c6 & mask,
+                c7 & mask,
+            ];
+            let flags = start_flags[codes[0]]
+                | start_flags[codes[1]]
+                | start_flags[codes[2]]
+                | start_flags[codes[3]]
+                | start_flags[codes[4]]
+                | start_flags[codes[5]]
+                | start_flags[codes[6]]
+                | start_flags[codes[7]];
             if (flags & ANCHOR_FLAG) != 0 {
-                for (j, &code_u16) in chunk.iter().enumerate() {
-                    let code = usize::from(code_u16) & mask;
+                for (j, &code) in codes.iter().enumerate() {
                     if (start_flags[code] & ANCHOR_FLAG) != 0
                         && let Some(hit) =
-                            self.verify_u12_anchor(tables, ctx, bounds, (tile_base + pos + j, code))
+                            self.verify_u12_anchor(tables, payload, bounds, (tok + j, code))
                     {
                         return Some(hit);
                     }
                 }
             }
-            pos += 8;
+            tok += 8;
+            byte_off += 12;
         }
-        self.scan_u12_tile_scalar_tail(tables, ctx, bounds, pos)
-    }
-
-    /// Run the tiled `U12` unpack-and-scan loop with a single monomorphized tile predicate so
-    /// `matcher.kind` is dispatched once per call instead of once per 64-token tile.
-    #[inline(always)]
-    fn scan_u12_tiles<S: Simd, const N: usize>(
-        simd: S,
-        regs: U12UnpackRegs<S>,
-        payload: &[u8],
-        bounds: (usize, usize),
-        mut scan_tile: impl FnMut((&[u8], &[u16], usize)) -> Option<usize>,
-    ) -> Option<usize> {
-        let mut tile_buf = [0u16; U12_TILE_TOKENS];
-        let mut tile_base = bounds.0;
-        while tile_base < bounds.1 {
-            let tile_end = (tile_base + U12_TILE_TOKENS).min(bounds.1);
-            let tile_len =
-                unpack_u12_tile::<S, N>(simd, regs, payload, tile_base..tile_end, &mut tile_buf);
-            if let Some(hit) = scan_tile((payload, &tile_buf[..tile_len], tile_base)) {
-                return Some(hit);
-            }
-            tile_base = tile_end;
-        }
-        None
+        self.scan_u12_scalar_tail(tables, payload, bounds, tok)
     }
 
     #[inline(always)]
@@ -1069,8 +1058,9 @@ impl<'a> NfaFilter<'a> {
         Ok(pos)
     }
 
-    /// SIMD-accelerated `U12` NFA scan over unified `[u16; 64]` stack tiles, returning the
-    /// **exact** token index (relative to `payload` token 0) where a match completes, or `None`.
+    /// SIMD-accelerated `U12` NFA scan with direct in-register unpack (zero stack tile) and
+    /// outlined per-strategy kernels, returning the **exact** token index (relative to `payload`
+    /// token 0) where a match completes, or `None`.
     #[inline(never)]
     #[must_use]
     pub(crate) fn scan_u12_tier_find_simd<S: Simd, const N: usize>(
@@ -1081,74 +1071,46 @@ impl<'a> NfaFilter<'a> {
         tokens: Range<usize>,
         state: u32,
     ) -> Option<usize> {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                if self.pattern_len == 0 {
-                    return Some(tokens.start);
-                }
-                if tokens.is_empty() || (state == 0 && self.no_start_symbols) {
-                    return None;
-                }
-                let (Some(nfa_masks), Some(start_flags)) = (
-                    self.nfa_masks.first_chunk::<N>(),
-                    self.start_flags.first_chunk::<N>(),
-                ) else {
-                    unreachable!("the U12 NFA table size matches its dispatched power-of-two tier");
-                };
-                let tables = (nfa_masks, start_flags);
-                let tile_base = if state != 0 {
-                    match Self::drain_u12_nonzero_state(nfa_masks, payload, tokens.clone(), state) {
-                        Err(hit_pos) => return Some(hit_pos),
-                        Ok(p) if p >= tokens.end || self.no_start_symbols => return None,
-                        Ok(p) => p,
-                    }
-                } else {
-                    tokens.start
-                };
-                if tokens.end - tile_base < 8 {
-                    return Self::scan_u12_tier_short(tables, payload, (tile_base, tokens.end), 0);
-                }
-                let bounds = (tile_base, tokens.end);
-                match matcher.kind {
-                    U12NfaKind::Empty => None,
-                    U12NfaKind::One(s0) => {
-                        Self::scan_u12_tiles::<S, N>(simd, matcher.regs, payload, bounds, |ctx| {
-                            self.scan_u12_tile_eq(simd, tables, ctx, bounds, |v| v.simd_eq(s0))
-                        })
-                    }
-                    U12NfaKind::Two(s0, s1) => {
-                        Self::scan_u12_tiles::<S, N>(simd, matcher.regs, payload, bounds, |ctx| {
-                            self.scan_u12_tile_eq(simd, tables, ctx, bounds, |v| {
-                                v.simd_eq(s0) | v.simd_eq(s1)
-                            })
-                        })
-                    }
-                    U12NfaKind::Four(s0, s1, s2, s3) => {
-                        Self::scan_u12_tiles::<S, N>(simd, matcher.regs, payload, bounds, |ctx| {
-                            self.scan_u12_tile_eq(simd, tables, ctx, bounds, |v| {
-                                (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
-                            })
-                        })
-                    }
-                    U12NfaKind::Bloom(bloom) => {
-                        Self::scan_u12_tiles::<S, N>(simd, matcher.regs, payload, bounds, |ctx| {
-                            self.scan_u12_tile_bloom(
-                                (simd, matcher.regs.pack_lo, bloom),
-                                tables,
-                                ctx,
-                                bounds,
-                            )
-                        })
-                    }
-                    U12NfaKind::Scalar => {
-                        Self::scan_u12_tiles::<S, N>(simd, matcher.regs, payload, bounds, |ctx| {
-                            self.scan_u12_tile_scalar(tables, ctx, bounds)
-                        })
-                    }
-                }
-            },
-        )
+        if self.pattern_len == 0 {
+            return Some(tokens.start);
+        }
+        if tokens.is_empty() || (state == 0 && self.no_start_symbols) {
+            return None;
+        }
+        let (Some(nfa_masks), Some(start_flags)) = (
+            self.nfa_masks.first_chunk::<N>(),
+            self.start_flags.first_chunk::<N>(),
+        ) else {
+            unreachable!("the U12 NFA table size matches its dispatched power-of-two tier");
+        };
+        let tables = (nfa_masks, start_flags);
+        let tile_base = if state != 0 {
+            match Self::drain_u12_nonzero_state(nfa_masks, payload, tokens.clone(), state) {
+                Err(hit_pos) => return Some(hit_pos),
+                Ok(p) if p >= tokens.end || self.no_start_symbols => return None,
+                Ok(p) => p,
+            }
+        } else {
+            tokens.start
+        };
+        if tokens.end - tile_base < 8 {
+            return Self::scan_u12_tier_short(tables, payload, (tile_base, tokens.end), 0);
+        }
+        let bounds = (tile_base, tokens.end);
+        match matcher.kind {
+            U12NfaKind::Empty => None,
+            U12NfaKind::One(s0) => self.scan_u12_tier_one(simd, s0, tables, payload, bounds),
+            U12NfaKind::Two(s0, s1) => {
+                self.scan_u12_tier_two(simd, (s0, s1), tables, payload, bounds)
+            }
+            U12NfaKind::Four(s0, s1, s2, s3) => {
+                self.scan_u12_tier_four(simd, (s0, s1, s2, s3), tables, payload, bounds)
+            }
+            U12NfaKind::Bloom(bloom) => {
+                self.scan_u12_tier_bloom(simd, bloom, tables, payload, bounds)
+            }
+            U12NfaKind::Scalar => self.scan_u12_tier_scalar(tables, payload, bounds),
+        }
     }
 
     /// Branchless 4/2/1-token `U12` NFA scan for short per-row suffix tails (used by `Delta16`).
@@ -1291,33 +1253,35 @@ impl<'a> NfaFilter<'a> {
     ) -> (usize, u32, bool) {
         let mut dirty_hi = target_pos;
         match symbol_table.width {
-            SymbolWidth::U8 => self.step_tokens_prefix_width::<true>(
+            SymbolWidth::U8 => self.step_tokens_prefix_width::<true, 256>(
                 symbol_table,
                 payload,
                 tokens,
                 (start_pos, target_pos, 0),
                 (state, state_at, &mut dirty_hi, match_end),
             ),
-            SymbolWidth::U12 => self.step_tokens_prefix_width::<false>(
-                symbol_table,
-                payload,
-                tokens,
-                (start_pos, target_pos, 0),
-                (state, state_at, &mut dirty_hi, match_end),
-            ),
+            SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
+                self.step_tokens_prefix_width::<false, N>(
+                    symbol_table,
+                    payload,
+                    tokens,
+                    (start_pos, target_pos, 0),
+                    (state, state_at, &mut dirty_hi, match_end),
+                )
+            }),
         }
     }
 
-    /// Width-specialized (`IS_U8` -> `U8`, `!IS_U8` -> `U12`) prefix stepper with homomorphic
-    /// fast-stepping below `min_read_pos`, `PHRASE_HAS_FIRST_BYTE_BIT` dead-phrase skipping, and
-    /// `dirty_hi` zero-write elision.
+    /// Width- and tier-specialized (`IS_U8` -> `U8`, `!IS_U8` -> `U12`) prefix stepper with
+    /// homomorphic fast-stepping below `min_read_pos`, `PHRASE_HAS_FIRST_BYTE_BIT` dead-phrase
+    /// skipping, trusted-stream code masking (`& (N - 1)`), and `dirty_hi` zero-write elision.
     ///
     /// Tokens that finish at `pos + phrase_len <= min_read_pos` are stepped in O(1) via
     /// [`Self::step`] without writing `state_at` (no later row in the quarter reads below
     /// `min_read_pos`). If a hit occurs in such a token, `*match_end` is set to `<= min_read_pos`.
     #[inline]
     #[must_use]
-    pub(crate) fn step_tokens_prefix_width<const IS_U8: bool>(
+    pub(crate) fn step_tokens_prefix_width<const IS_U8: bool, const N: usize>(
         &self,
         symbol_table: &SymbolTable,
         payload: &[u8],
@@ -1325,19 +1289,22 @@ impl<'a> NfaFilter<'a> {
         (start_pos, target_pos, min_read_pos): (usize, usize, usize),
         (mut state, state_at, dirty_hi, match_end): (u32, &mut [u32], &mut usize, &mut usize),
     ) -> (usize, u32, bool) {
+        let Some(nfa_masks) = self.nfa_masks.first_chunk::<N>() else {
+            unreachable!("NFA table size matches dispatched power-of-two tier");
+        };
+        let code_mask = N - 1;
         let accept_bit = 1u32 << (self.pattern_len - 1);
         let mut pos = start_pos;
         let mut tok_idx = tokens.start;
         let mut matched_any = false;
-        let nfa_masks = self.nfa_masks;
         while tok_idx < tokens.end && pos < target_pos {
             let code = if IS_U8 {
-                usize::from(payload[tok_idx])
+                usize::from(payload[tok_idx]) & code_mask
             } else {
-                read_u12_token(payload, tok_idx)
+                read_u12_token(payload, tok_idx) & code_mask
             };
             let mask = nfa_masks[code];
-            let plen = symbol_table.any_phrase_len(code);
+            let plen = symbol_table.any_phrase_len_width::<IS_U8>(code);
             let new_pos = pos + plen;
             if new_pos <= min_read_pos {
                 if state != 0 || (mask & PHRASE_HAS_FIRST_BYTE_BIT) != 0 {

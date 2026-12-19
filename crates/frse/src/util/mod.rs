@@ -84,6 +84,47 @@ fn narrow_failed<S: Debug>(value: S) -> ! {
     panic!("{value:?} does not fit the narrower integer type its invariant promises")
 }
 
+/// Precomputed reciprocal divider for exact `u32` unsigned division (`n / d`) using a single
+/// 64×64→128 high-half multiply (`umulh` on AArch64 / `mul` on x86-64) with zero hardware `udiv`.
+///
+/// Derivation: for any `d in 2..=u32::MAX`, let `m = floor((2^64 - 1) / d) + 1 = ceil(2^64 / d)`.
+/// Then `m * d = 2^64 + r` with `0 <= r < d <= 2^32 - 1`. For every `n in 0..=u32::MAX`,
+/// `n * r <= (2^32 - 1)(2^32 - 2) = 2^64 - 3 * 2^32 + 2 < 2^64`, so
+/// `floor(n * m / 2^64) = floor(n / d + n * r / (d * 2^64)) = floor(n / d)` holds identically.
+/// For `d == 1`, `magic == 0` acts as a loop-invariant sentinel returning `n`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastDivU32 {
+    magic: u64,
+}
+
+impl FastDivU32 {
+    #[inline]
+    pub(crate) const fn new(divisor: u32) -> Self {
+        assert!(divisor != 0, "FastDivU32 divisor must be non-zero");
+        let magic = if divisor == 1 {
+            0
+        } else {
+            (u64::MAX / (divisor as u64)) + 1
+        };
+        Self { magic }
+    }
+
+    #[inline(always)]
+    pub(crate) fn div(self, n: u32) -> u32 {
+        if self.magic == 0 {
+            return n;
+        }
+        // `n <= 2^32 - 1` and `magic <= 2^63`, so `(n * magic) >> 64 < 2^31 <= u32::MAX`.
+        let hi = (u128::from(n) * u128::from(self.magic)) >> 64;
+        narrow::<u32, u128>(hi)
+    }
+
+    #[inline(always)]
+    pub(crate) fn div_usize(self, n: usize) -> usize {
+        self.div(narrow::<u32, usize>(n)) as usize
+    }
+}
+
 /// Reclaim excess heap capacity from a finished `Vec` when slack exceeds `max(len/8, 256B)`.
 #[inline]
 pub(crate) fn shrink_if_oversized<T>(vec: &mut Vec<T>) {
@@ -94,5 +135,108 @@ pub(crate) fn shrink_if_oversized<T>(vec: &mut Vec<T>) {
     // Cannot overflow: a non-zero-sized `Vec` holds at most `isize::MAX` elements.
     if vec.capacity() > vec.len() + slack {
         vec.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FastDivU32;
+
+    const EDGE_DIVISORS: &[u32] = &[
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        12,
+        15,
+        16,
+        17,
+        24,
+        31,
+        32,
+        33,
+        48,
+        63,
+        64,
+        65,
+        100,
+        127,
+        128,
+        255,
+        256,
+        257,
+        1000,
+        4095,
+        4096,
+        65_535,
+        65_536,
+        65_537,
+        1 << 20,
+        (1 << 20) + 1,
+        (1 << 31) - 1,
+        1 << 31,
+        (1 << 31) + 1,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+
+    const EDGE_NUMERATORS: &[u32] = &[
+        0,
+        1,
+        2,
+        3,
+        7,
+        15,
+        16,
+        31,
+        32,
+        63,
+        64,
+        255,
+        256,
+        65_535,
+        65_536,
+        (1 << 24) - 1,
+        1 << 24,
+        (1 << 31) - 2,
+        (1 << 31) - 1,
+        1 << 31,
+        (1 << 31) + 1,
+        u32::MAX - 2,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+
+    #[test]
+    fn fast_div_u32_exact_boundaries_and_ranges() {
+        for &d in EDGE_DIVISORS {
+            let fd = FastDivU32::new(d);
+            for &n in EDGE_NUMERATORS {
+                assert_eq!(fd.div(n), n / d, "n={n}, d={d}");
+            }
+            let max_q = u32::MAX / d;
+            for q in [0, 1, 2, max_q / 2, max_q.saturating_sub(1), max_q] {
+                let base = q.saturating_mul(d);
+                for delta in [0u32, 1, d.saturating_sub(1), d] {
+                    if let Some(n) = base.checked_add(delta) {
+                        assert_eq!(fd.div(n), n / d, "n={n}, d={d}");
+                    }
+                    let n = base.saturating_sub(delta);
+                    assert_eq!(fd.div(n), n / d, "n={n}, d={d}");
+                }
+            }
+        }
+        for d in 1u32..=256 {
+            let fd = FastDivU32::new(d);
+            for n in 0u32..=4096 {
+                assert_eq!(fd.div(n), n / d, "n={n}, d={d}");
+            }
+        }
     }
 }

@@ -1,5 +1,9 @@
 //! 64-bit word-packed selection bitmap helpers and Arrow-compatible LSB-first validity bitmaps.
 
+use fearless_simd::{Simd, mask8x16};
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use fearless_simd::{prelude::*, u8x16, u64x2};
+
 use crate::errors::FrseError;
 use crate::util::narrow;
 
@@ -86,6 +90,44 @@ pub(crate) fn pack_mask64_u32(
         | (u64::from(pack16(&chunks[1], &mut pred)) << 16)
         | (u64::from(pack16(&chunks[2], &mut pred)) << 32)
         | (u64::from(pack16(&chunks[3], &mut pred)) << 48)
+}
+
+/// Pack four 16-lane `mask8x16` vectors into a single 64-bit LSB-first bitmask (`m0` -> bits
+/// `0..16`, `m1` -> `16..32`, `m2` -> `32..48`, `m3` -> `48..64`).
+///
+/// On little-endian AArch64 NEON, folds all 64 lanes simultaneously with 4 `and` + 3 pairwise
+/// `addp` (`unzip_low + unzip_high`) + 1 `fmov` (~8 instructions instead of ~24 for four separate
+/// `to_bitmask()` calls). On x86-64 / other targets, uses `to_bitmask()` (`pmovmskb`).
+#[inline(always)]
+pub(crate) fn pack_mask64_u8x16<S: Simd>(
+    simd: S,
+    m0: mask8x16<S>,
+    m1: mask8x16<S>,
+    m2: mask8x16<S>,
+    m3: mask8x16<S>,
+) -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let w = u8x16::from_slice(simd, &WEIGHTS);
+        let p0 = m0.to_vector().bitcast::<u8x16<S>>() & w;
+        let p1 = m1.to_vector().bitcast::<u8x16<S>>() & w;
+        let p2 = m2.to_vector().bitcast::<u8x16<S>>() & w;
+        let p3 = m3.to_vector().bitcast::<u8x16<S>>() & w;
+        let t01 = p0.unzip_low(p1) + p0.unzip_high(p1);
+        let t23 = p2.unzip_low(p3) + p2.unzip_high(p3);
+        let t0123 = t01.unzip_low(t23) + t01.unzip_high(t23);
+        let packed = t0123.unzip_low(t0123) + t0123.unzip_high(t0123);
+        packed.bitcast::<u64x2<S>>()[0]
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    {
+        let _ = simd;
+        (m0.to_bitmask() & 0xFFFF)
+            | ((m1.to_bitmask() & 0xFFFF) << 16)
+            | ((m2.to_bitmask() & 0xFFFF) << 32)
+            | ((m3.to_bitmask() & 0xFFFF) << 48)
+    }
 }
 
 /// Load the `word_index`-th 64-bit little-endian word from a validity byte slice, zero-padding
@@ -534,6 +576,45 @@ mod tests {
                     (None, 0)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pack_mask64_u8x16_matches_scalar_bits() {
+        use fearless_simd::{Level, dispatch, prelude::*, u8x16};
+
+        let check = |expected: u64| {
+            let mut bytes = [0u8; 64];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = u8::from(((expected >> i) & 1) != 0);
+            }
+            let got = dispatch!(Level::new(), simd => {
+                let one = u8x16::splat(simd, 1);
+                let m0 = u8x16::from_slice(simd, &bytes[0..16]).simd_eq(one);
+                let m1 = u8x16::from_slice(simd, &bytes[16..32]).simd_eq(one);
+                let m2 = u8x16::from_slice(simd, &bytes[32..48]).simd_eq(one);
+                let m3 = u8x16::from_slice(simd, &bytes[48..64]).simd_eq(one);
+                pack_mask64_u8x16(simd, m0, m1, m2, m3)
+            });
+            assert_eq!(got, expected, "expected={expected:#018x}, got={got:#018x}");
+        };
+
+        check(0);
+        check(u64::MAX);
+        check(0x5555_5555_5555_5555);
+        check(0xAAAA_AAAA_AAAA_AAAA);
+        check(0x0123_4567_89AB_CDEF);
+        check(0xFEDC_BA98_7654_3210);
+        for bit in 0..64u32 {
+            check(1u64 << bit);
+            check(!(1u64 << bit));
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..256 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(x);
         }
     }
 }

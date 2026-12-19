@@ -558,47 +558,7 @@ impl<'a> ExactPrefix<'a> {
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<bool, FrseError> {
-        match self {
-            Self::Len1(b0) => {
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| r.first().copied() == Some(b0))
-            }
-            Self::Len2_3(h, last, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.get(..n).is_some_and(|head| {
-                        u16::from_ne_bytes(*head.first_chunk::<2>().expect("len >= 2")) == h
-                            && head[n - 1] == last
-                    })
-                })
-            }
-            Self::Len4_7(h, t, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.get(..n).is_some_and(|head| {
-                        u32::from_ne_bytes(*head.first_chunk::<4>().expect("len >= 4")) == h
-                            && u32::from_ne_bytes(*head.last_chunk::<4>().expect("len >= 4")) == t
-                    })
-                })
-            }
-            Self::Len8_15(h, t, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.get(..n).is_some_and(|head| {
-                        u64::from_ne_bytes(*head.first_chunk::<8>().expect("len >= 8")) == h
-                            && u64::from_ne_bytes(*head.last_chunk::<8>().expect("len >= 8")) == t
-                    })
-                })
-            }
-            Self::Len16(target) => scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                r.first_chunk::<16>()
-                    .is_some_and(|&c| u128::from_ne_bytes(c) == target)
-            }),
-            Self::Long(head, rest) => scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                r.split_first_chunk::<16>().is_some_and(|(&c, tail)| {
-                    u128::from_ne_bytes(c) == head && tail.get(..rest.len()) == Some(rest)
-                })
-            }),
-        }
+        scan.try_filter_direct_raw_nocp(len_range, out, |r| self.matches(r))
     }
 }
 
@@ -658,32 +618,7 @@ impl<'a> CiPrefix<'a> {
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<bool, FrseError> {
-        match self {
-            Self::Short(p) => scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                r.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))
-            }),
-            Self::Len4_7(hm, ht, tm, tt, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.get(..n).is_some_and(|head| {
-                        (u32::from_ne_bytes(*head.first_chunk::<4>().expect("len >= 4")) | hm) == ht
-                            && (u32::from_ne_bytes(*head.last_chunk::<4>().expect("len >= 4")) | tm)
-                                == tt
-                    })
-                })
-            }
-            Self::Long(mask, target, rest) => {
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.split_first_chunk::<8>().is_some_and(|(&c, tail)| {
-                        (u64::from_ne_bytes(c) | mask) == target
-                            && (rest.is_empty()
-                                || tail
-                                    .get(..rest.len())
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(rest)))
-                    })
-                })
-            }
-        }
+        scan.try_filter_direct_raw_nocp(len_range, out, |r| self.matches(r))
     }
 }
 
@@ -778,54 +713,7 @@ impl<'a> ExactSuffix<'a> {
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<bool, FrseError> {
-        match self {
-            Self::Len1(b0) => {
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| r.last().copied() == Some(b0))
-            }
-            Self::Len2_3(first, t, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.len().checked_sub(n).is_some_and(|start| {
-                        let tail = &r[start..];
-                        u16::from_ne_bytes(*tail.last_chunk::<2>().expect("len >= 2")) == t
-                            && tail[0] == first
-                    })
-                })
-            }
-            Self::Len4_7(h, t, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.len().checked_sub(n).is_some_and(|start| {
-                        let tail = &r[start..];
-                        u32::from_ne_bytes(*tail.last_chunk::<4>().expect("len >= 4")) == t
-                            && u32::from_ne_bytes(*tail.first_chunk::<4>().expect("len >= 4")) == h
-                    })
-                })
-            }
-            Self::Len8_15(h, t, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.len().checked_sub(n).is_some_and(|start| {
-                        let tail = &r[start..];
-                        u64::from_ne_bytes(*tail.last_chunk::<8>().expect("len >= 8")) == t
-                            && u64::from_ne_bytes(*tail.first_chunk::<8>().expect("len >= 8")) == h
-                    })
-                })
-            }
-            Self::Len16(target) => scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                r.last_chunk::<16>()
-                    .is_some_and(|&c| u128::from_ne_bytes(c) == target)
-            }),
-            Self::Long(lead, tail) => scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                r.split_last_chunk::<16>().is_some_and(|(head, &c)| {
-                    u128::from_ne_bytes(c) == tail
-                        && head
-                            .len()
-                            .checked_sub(lead.len())
-                            .is_some_and(|s| &head[s..] == lead)
-                })
-            }),
-        }
+        scan.try_filter_direct_raw_nocp(len_range, out, |r| self.matches(r))
     }
 }
 
@@ -892,36 +780,6 @@ impl<'a> CiSuffix<'a> {
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<bool, FrseError> {
-        match self {
-            Self::Short(s) => scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                r.len()
-                    .checked_sub(s.len())
-                    .is_some_and(|start| r[start..].eq_ignore_ascii_case(s))
-            }),
-            Self::Len4_7(hm, ht, tm, tt, len) => {
-                let n = usize::from(len);
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.len().checked_sub(n).is_some_and(|start| {
-                        let tail = &r[start..];
-                        (u32::from_ne_bytes(*tail.last_chunk::<4>().expect("len >= 4")) | tm) == tt
-                            && (u32::from_ne_bytes(*tail.first_chunk::<4>().expect("len >= 4"))
-                                | hm)
-                                == ht
-                    })
-                })
-            }
-            Self::Long(lead, mask, target) => {
-                scan.try_filter_direct_raw_nocp(len_range, out, |r| {
-                    r.split_last_chunk::<8>().is_some_and(|(head, &c)| {
-                        (u64::from_ne_bytes(c) | mask) == target
-                            && (lead.is_empty()
-                                || head
-                                    .len()
-                                    .checked_sub(lead.len())
-                                    .is_some_and(|s| head[s..].eq_ignore_ascii_case(lead)))
-                    })
-                })
-            }
-        }
+        scan.try_filter_direct_raw_nocp(len_range, out, |r| self.matches(r))
     }
 }

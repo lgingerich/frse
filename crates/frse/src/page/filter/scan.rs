@@ -7,14 +7,14 @@ use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
 use crate::codecs::mini_block::MiniBlockIdsView;
-use crate::codecs::symbol::{SymbolTable, read_u12_token};
+use crate::codecs::symbol::{SymbolTable, SymbolWidth, read_u12_token};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{FramedPage, FrsePage, PageValidity, WholeDictPage};
 use crate::util::bitmap::{
-    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, validity_word_raw,
-    word_tail_mask,
+    ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, pack_mask64_u32,
+    validity_word_raw, word_tail_mask,
 };
 use crate::util::bytes::PreparedSubstring;
 use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
@@ -25,9 +25,12 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 /// Every slot uses [`Cell::take`] / [`Cell::set`] so re-entrant and unwinding calls are safe.
 pub(super) struct QueryScratch {
     pub(super) packed_needle: Cell<Vec<u8>>,
+    pub(super) decode_buf: Cell<Vec<u8>>,
     pub(super) nfa_mask: Cell<Vec<u64>>,
     pub(super) nfa_start: Cell<Vec<u8>>,
+    pub(super) nfa_state: Cell<Vec<u32>>,
     pub(super) verdicts: Cell<Vec<Verdict>>,
+    pub(super) tail_verdicts: Cell<Vec<Verdict>>,
     pub(super) between_verdicts: Cell<Vec<BetweenVerdict>>,
     pub(super) like_cand: Cell<Vec<u64>>,
     pub(super) like_scratch: Cell<Vec<u64>>,
@@ -38,9 +41,12 @@ impl QueryScratch {
     const fn new() -> Self {
         Self {
             packed_needle: Cell::new(Vec::new()),
+            decode_buf: Cell::new(Vec::new()),
             nfa_mask: Cell::new(Vec::new()),
             nfa_start: Cell::new(Vec::new()),
+            nfa_state: Cell::new(Vec::new()),
             verdicts: Cell::new(Vec::new()),
+            tail_verdicts: Cell::new(Vec::new()),
             between_verdicts: Cell::new(Vec::new()),
             like_cand: Cell::new(Vec::new()),
             like_scratch: Cell::new(Vec::new()),
@@ -847,14 +853,8 @@ impl<'a> FramedScan<'a> {
             if active == 0 {
                 continue;
             }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            let mut bits = 0u64;
-            for (lane, &rlen) in rlen_buf[..glen].iter().enumerate() {
-                if pred(rlen) {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits & active;
+            let _ = lens.unpack_group(g, &mut rlen_buf);
+            *out_word = pack_mask64_u32(&rlen_buf, &mut pred) & active;
         }
         Ok(())
     }
@@ -934,42 +934,105 @@ impl<'a> FramedScan<'a> {
             &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
         ),
     ) {
+        match table.width() {
+            SymbolWidth::U8 => self.scan_direct_symbol_last_verdicts_width::<true>(
+                (lens, sym_view, table, verdicts),
+                len_range,
+                out,
+                (precheck, check_undecided),
+            ),
+            SymbolWidth::U12 => self.scan_direct_symbol_last_verdicts_width::<false>(
+                (lens, sym_view, table, verdicts),
+                len_range,
+                out,
+                (precheck, check_undecided),
+            ),
+        }
+    }
+
+    #[inline(never)]
+    fn scan_direct_symbol_last_verdicts_width<const IS_U8: bool>(
+        self,
+        (lens, sym_view, table, verdicts): (
+            IndexedPackedU32<'_>,
+            crate::page::repr::SymbolPayloadView<'_>,
+            &SymbolTable,
+            Option<&[Verdict]>,
+        ),
+        len_range: LenRange,
+        out: &mut [u64],
+        (precheck, check_undecided): (
+            &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> Option<bool>,
+            &mut impl FnMut(&SymbolTable, &[u8], u32, Range<usize>) -> bool,
+        ),
+    ) {
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-            if cand == 0 {
-                continue;
-            }
-            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-            let mut bits = 0u64;
-            while cand != 0 {
-                let lane = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let rlen = rlen_buf[lane];
-                let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-                let matched = match precheck(table, sym_view.stream, rlen, toks.clone()) {
-                    Some(decided) => decided,
-                    None => match verdicts {
-                        None => check_undecided(table, sym_view.stream, rlen, toks),
-                        Some(vbuf) => match vbuf[table.token_at(sym_view.stream, toks.end - 1)] {
-                            Verdict::Reject => false,
-                            Verdict::Accept => true,
-                            Verdict::Undecided => {
-                                check_undecided(table, sym_view.stream, rlen, toks)
-                            }
-                        },
-                    },
-                };
-                if matched {
-                    bits |= 1u64 << lane;
+        if let Some(vbuf) = verdicts {
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
                 }
+                let mut cand =
+                    unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+                if cand == 0 {
+                    continue;
+                }
+                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                let (mut bits, mut undecided) = (0u64, 0u64);
+                while cand != 0 {
+                    let lane = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    let rlen = rlen_buf[lane];
+                    let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                    match precheck(table, sym_view.stream, rlen, toks.clone()) {
+                        Some(decided) => bits |= u64::from(decided) << lane,
+                        None => {
+                            let (acc, und) = vbuf
+                                [read_sym_tok::<IS_U8>(sym_view.stream, toks.end - 1)]
+                            .accept_undecided_bits();
+                            bits |= acc << lane;
+                            undecided |= und << lane;
+                        }
+                    }
+                }
+                while undecided != 0 {
+                    let lane = undecided.trailing_zeros() as usize;
+                    undecided &= undecided - 1;
+                    let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                    if check_undecided(table, sym_view.stream, rlen_buf[lane], toks) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+                *out_word = bits;
             }
-            *out_word = bits;
+        } else {
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let mut cand =
+                    unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+                if cand == 0 {
+                    continue;
+                }
+                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                let mut bits = 0u64;
+                while cand != 0 {
+                    let lane = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    let rlen = rlen_buf[lane];
+                    let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+                    let matched = match precheck(table, sym_view.stream, rlen, toks.clone()) {
+                        Some(decided) => decided,
+                        None => check_undecided(table, sym_view.stream, rlen, toks),
+                    };
+                    bits |= u64::from(matched) << lane;
+                }
+                *out_word = bits;
+            }
         }
     }
 }

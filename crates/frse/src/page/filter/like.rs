@@ -1,5 +1,6 @@
 use fearless_simd::{Level, Simd, dispatch};
 
+use super::fallback::RowPred;
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{
     FilterScope, FramedScan, LenRange, PageScan, bytes_contains, bytes_eq,
@@ -67,7 +68,10 @@ impl PageScan<'_> {
         self,
         pattern: &[u8],
         out: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
+    ) -> Result<(), FrseError>
+    where
+        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
+    {
         match LikePattern::parse(pattern) {
             LikePattern::Any => self.all_active_valid(out),
             LikePattern::Equals(lit) => self.eq(&lit, out),
@@ -167,7 +171,10 @@ impl PageScan<'_> {
         min: u64,
         exact: bool,
         out: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
+    ) -> Result<(), FrseError>
+    where
+        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
+    {
         if !self.page.is_ascii() {
             return self.like_complex::<IGNORE_ASCII_CASE>(pattern, &[], out);
         }
@@ -205,46 +212,53 @@ impl PageScan<'_> {
         let Some(len_range) = LenRange::at_least(lit.len()) else {
             return Ok((0, 0));
         };
-        let finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit);
+        if IGNORE_ASCII_CASE {
+            let finder = PreparedSubstring::<true>::new(lit);
+            dispatch!(Level::new(), simd => {
+                let scanner = finder.scanner(simd);
+                self.run_probe_windows(fp, windows, scratch, |scan, out| {
+                    scan.filter_rows_simd(simd, out, len_range, RowPred::SubstringCi(&scanner))
+                })
+            })
+        } else {
+            let finder = PreparedSubstring::<false>::new(lit);
+            dispatch!(Level::new(), simd => {
+                let scanner = finder.scanner(simd);
+                self.run_probe_windows(fp, windows, scratch, |scan, out| {
+                    scan.filter_rows_simd(simd, out, len_range, RowPred::SubstringExact(&scanner))
+                })
+            })
+        }
+    }
+
+    fn run_probe_windows(
+        self,
+        fp: FramedPage<'_>,
+        windows: [(u32, u32); 2],
+        scratch: &mut Vec<u64>,
+        mut eval: impl FnMut(FramedScan<'_>, &mut [u64]) -> Result<(), FrseError>,
+    ) -> Result<(usize, usize), FrseError> {
         let mut probe_hits = 0usize;
         let mut probe_rows = 0usize;
-        let mut res: Result<(), FrseError> = Ok(());
-        dispatch!(Level::new(), simd => {
-            let scanner = finder.scanner(simd);
-            for (ps, pe) in windows {
-                let pscan = PageScan {
-                    page: self.page,
-                    scope: FilterScope {
-                        selection_mask: None,
-                        start: ps,
-                        end: pe,
-                    },
-                    ignore_ascii_case: self.ignore_ascii_case,
-                };
-                if pscan.prepare_output(scratch) {
-                    if let Err(err) = pscan.framed(fp).filter_rows_simd(
-                        simd,
-                        scratch,
-                        len_range,
-                        &mut |row| {
-                            simd.vectorize(
-                                #[inline(always)]
-                                || scanner.contains(row),
-                            )
-                        },
-                    ) {
-                        res = Err(err);
-                        break;
-                    }
-                    probe_hits += scratch
-                        .iter()
-                        .map(|w| w.count_ones() as usize)
-                        .sum::<usize>();
-                }
-                probe_rows += (pe - ps) as usize;
+        for (ps, pe) in windows {
+            let pscan = PageScan {
+                page: self.page,
+                scope: FilterScope {
+                    selection_mask: None,
+                    start: ps,
+                    end: pe,
+                },
+                ignore_ascii_case: self.ignore_ascii_case,
+            };
+            if pscan.prepare_output(scratch) {
+                eval(pscan.framed(fp), scratch)?;
+                probe_hits += scratch
+                    .iter()
+                    .map(|w| w.count_ones() as usize)
+                    .sum::<usize>();
             }
-        });
-        res?;
+            probe_rows += (pe - ps) as usize;
+        }
         Ok((probe_hits, probe_rows))
     }
 
@@ -423,7 +437,10 @@ impl PageScan<'_> {
         pattern: &[u8],
         prefilters: &[LikePreFilter],
         out: &mut Vec<u64>,
-    ) -> Result<(), FrseError> {
+    ) -> Result<(), FrseError>
+    where
+        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
+    {
         if !self.prepare_output(out) {
             return Ok(());
         }
@@ -576,15 +593,35 @@ impl FramedScan<'_> {
                 |body| scanner.contains(&body[..body.len() - k]),
             );
         }
-        self.filter_rows_simd(simd, out, len_range, &mut |row| {
-            simd.vectorize(
-                #[inline(always)]
-                || {
-                    let tail = &row[cp_skip..];
-                    tail.len() >= lit.len() + k && scanner.contains(&tail[..tail.len() - k])
+        if IGNORE_ASCII_CASE {
+            let ci_finder = PreparedSubstring::<true>::new(lit);
+            let ci_scanner = ci_finder.scanner(simd);
+            self.filter_rows_simd(
+                simd,
+                out,
+                len_range,
+                RowPred::TrailingUnderscoresCi {
+                    scanner: &ci_scanner,
+                    cp_skip,
+                    k,
+                    min_tail: lit.len() + k,
                 },
             )
-        })
+        } else {
+            let ex_finder = PreparedSubstring::<false>::new(lit);
+            let ex_scanner = ex_finder.scanner(simd);
+            self.filter_rows_simd(
+                simd,
+                out,
+                len_range,
+                RowPred::TrailingUnderscoresExact {
+                    scanner: &ex_scanner,
+                    cp_skip,
+                    k,
+                    min_tail: lit.len() + k,
+                },
+            )
+        }
     }
 
     fn eval_like_complex_rows<const IGNORE_ASCII_CASE: bool>(
@@ -593,7 +630,10 @@ impl FramedScan<'_> {
         matcher: &CompiledLikeMatcher<IGNORE_ASCII_CASE>,
         (cp_skip, len_range): (usize, LenRange),
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
+    ) -> Result<(), FrseError>
+    where
+        CompiledLikeMatcher<IGNORE_ASCII_CASE>: LikeMatcherFilterRows,
+    {
         dispatch!(Level::new(), simd => {
             if is_ascii
                 && let Some((lit, k)) = matcher.trailing_underscores_contains()
@@ -605,7 +645,6 @@ impl FramedScan<'_> {
                     out,
                 );
             }
-            let simd_matcher = matcher.scanner(simd, is_ascii);
             let cp = self.fp.const_prefix();
             let cp_tail = &cp[cp_skip.min(cp.len())..];
             if let Some(first_lit) = matcher.leading_anyseq_literal()
@@ -620,6 +659,7 @@ impl FramedScan<'_> {
                 } = self.fp.layout.residuals
                 && self.should_use_tiled_symbol_scan()
             {
+                let simd_matcher = matcher.scanner(simd, is_ascii);
                 return self.filter_direct_symbol_body_tiled(
                     simd,
                     (symbol_table, payload),
@@ -628,12 +668,58 @@ impl FramedScan<'_> {
                     |body| simd_matcher.matches(body),
                 );
             }
-            self.filter_rows_simd(simd, out, len_range, &mut |row| {
-                simd.vectorize(
-                    #[inline(always)]
-                    || simd_matcher.matches(&row[cp_skip..]),
-                )
-            })
+            matcher.filter_rows_with_like((self, simd), (is_ascii, cp_skip, len_range), out)
         })
+    }
+}
+
+trait LikeMatcherFilterRows {
+    fn filter_rows_with_like<S: Simd>(
+        &self,
+        scan_simd: (FramedScan<'_>, S),
+        cfg: (bool, usize, LenRange),
+        out: &mut [u64],
+    ) -> Result<(), FrseError>;
+}
+
+impl LikeMatcherFilterRows for CompiledLikeMatcher<false> {
+    #[inline(always)]
+    fn filter_rows_with_like<S: Simd>(
+        &self,
+        (scan, simd): (FramedScan<'_>, S),
+        (is_ascii, cp_skip, len_range): (bool, usize, LenRange),
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        let simd_matcher = self.scanner(simd, is_ascii);
+        scan.filter_rows_simd(
+            simd,
+            out,
+            len_range,
+            RowPred::LikeExact {
+                matcher: &simd_matcher,
+                cp_skip,
+            },
+        )
+    }
+}
+
+impl LikeMatcherFilterRows for CompiledLikeMatcher<true> {
+    #[inline(always)]
+    fn filter_rows_with_like<S: Simd>(
+        &self,
+        (scan, simd): (FramedScan<'_>, S),
+        (is_ascii, cp_skip, len_range): (bool, usize, LenRange),
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        let simd_matcher = self.scanner(simd, is_ascii);
+        scan.filter_rows_simd(
+            simd,
+            out,
+            len_range,
+            RowPred::LikeCi {
+                matcher: &simd_matcher,
+                cp_skip,
+            },
+        )
     }
 }

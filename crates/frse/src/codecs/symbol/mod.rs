@@ -740,6 +740,24 @@ impl SymbolTable {
         }
     }
 
+    /// Width-specialized exact byte length of any active symbol (`IS_U8` -> `U8`, `!IS_U8` -> `U12`),
+    /// avoiding a per-token `match self.width` branch in hot `Delta16` NFA loops.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn any_phrase_len_width<const IS_U8: bool>(&self, symbol_index: usize) -> usize {
+        let body = usize::from(self.body_count);
+        if symbol_index < body {
+            if IS_U8 {
+                usize::from(self.lens_pad[symbol_index & 0xFF])
+            } else {
+                (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize
+            }
+        } else {
+            let pi = symbol_index - body;
+            (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize
+        }
+    }
+
     /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).
     ///
     /// Active `U8` entries zero-pad unused tail bytes in `table16`, and `U12` packs all active
