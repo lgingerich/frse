@@ -294,6 +294,20 @@ pub(super) fn normalize_validity_at(
             detail: "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
         });
     }
+    let (out, valid_count) = extract_shifted_validity_bytes(raw, byte_offset, bit_shift, row_count);
+    let null_count = row_count - narrow::<u32, _>(valid_count);
+    if null_count == 0 {
+        return Ok((None, 0));
+    }
+    Ok((Some(out), null_count))
+}
+
+fn extract_shifted_validity_bytes(
+    raw: &[u8],
+    byte_offset: usize,
+    bit_shift: usize,
+    row_count: u32,
+) -> (Vec<u8>, u64) {
     let out_bytes_len = (row_count as usize).div_ceil(8);
     let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
     let tail_mask = if tail_bits != 0 {
@@ -301,26 +315,41 @@ pub(super) fn normalize_validity_at(
     } else {
         u8::MAX
     };
+    let full_bytes = out_bytes_len - 1;
+    let rshift = BITMAP_WORD_BITS - bit_shift;
     let inv_shift = 8 - bit_shift;
-    let mut out = Vec::with_capacity(out_bytes_len);
+    let mut out = vec![0u8; out_bytes_len];
     let mut valid_count = 0u64;
-    for out_idx in 0..out_bytes_len {
-        let lo = raw[byte_offset + out_idx] >> bit_shift;
-        let hi = raw
-            .get(byte_offset + out_idx + 1)
-            .map_or(0, |&b| b << inv_shift);
-        let mut byte = lo | hi;
-        if out_idx + 1 == out_bytes_len {
-            byte &= tail_mask;
-        }
+    let mut dst_off = 0usize;
+    while dst_off + 8 <= full_bytes && byte_offset + dst_off + 9 <= raw.len() {
+        let sb = byte_offset + dst_off;
+        let lo = u64::from_le_bytes(
+            *raw[sb..]
+                .first_chunk::<8>()
+                .expect("sb + 9 <= raw.len() guarantees an 8-byte chunk"),
+        );
+        let hi = u64::from(raw[sb + 8]);
+        let word = (lo >> bit_shift) | (hi << rshift);
+        valid_count += u64::from(word.count_ones());
+        out[dst_off..dst_off + 8].copy_from_slice(&word.to_le_bytes());
+        dst_off += 8;
+    }
+    while dst_off < full_bytes {
+        let sb = byte_offset + dst_off;
+        let lo = raw[sb] >> bit_shift;
+        let hi = raw.get(sb + 1).map_or(0, |&b| b << inv_shift);
+        let byte = lo | hi;
         valid_count += u64::from(byte.count_ones());
-        out.push(byte);
+        out[dst_off] = byte;
+        dst_off += 1;
     }
-    let null_count = row_count - narrow::<u32, _>(valid_count);
-    if null_count == 0 {
-        return Ok((None, 0));
-    }
-    Ok((Some(out), null_count))
+    let last_sb = byte_offset + full_bytes;
+    let last_lo = raw[last_sb] >> bit_shift;
+    let last_hi = raw.get(last_sb + 1).map_or(0, |&b| b << inv_shift);
+    let last_byte = (last_lo | last_hi) & tail_mask;
+    valid_count += u64::from(last_byte.count_ones());
+    out[full_bytes] = last_byte;
+    (out, valid_count)
 }
 
 /// Count `NULL` (`0`) bits in a validity bitmap of at least `ceil(row_count / 8)` bytes,
@@ -453,5 +482,58 @@ mod tests {
             normalize_validity_at(Some(&raw), u64::MAX, 1),
             Err(FrseError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn normalize_validity_at_u64_word_shifts_all_bit_offsets_and_boundaries() {
+        let total_bits = 300usize;
+        let bits: Vec<bool> = (0..total_bits)
+            .map(|i| !(i % 7 == 0 || i % 29 == 3 || i == 1 || i == 299))
+            .collect();
+        let raw = build_bitmap(&bits);
+
+        let lengths = [
+            1u32, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 71, 72, 73, 127, 128, 129, 192, 256, 260,
+        ];
+        for bit_offset in 0u64..16 {
+            for &row_count in &lengths {
+                let start = usize::try_from(bit_offset).expect("fits");
+                let end = start + row_count as usize;
+                let exp = &bits[start..end];
+                let exp_nulls = u32::try_from(exp.iter().filter(|&&b| !b).count()).expect("fits");
+                // Pass the exact minimal prefix of `raw` required for `[bit_offset..end]` to test
+                // tight buffer boundaries (no slack trailing bytes).
+                let req_bytes = end.div_ceil(8);
+                let (norm, nulls) =
+                    normalize_validity_at(Some(&raw[..req_bytes]), bit_offset, row_count)
+                        .expect("minimal valid slice");
+                assert_eq!(nulls, exp_nulls, "bit_offset={bit_offset}, len={row_count}");
+                if exp_nulls == 0 {
+                    assert!(norm.is_none());
+                } else {
+                    assert_eq!(
+                        norm.expect("has nulls"),
+                        build_bitmap(exp),
+                        "bit_offset={bit_offset}, len={row_count}"
+                    );
+                }
+                // One byte shorter must be rejected with `InvalidInput`.
+                assert!(matches!(
+                    normalize_validity_at(Some(&raw[..req_bytes - 1]), bit_offset, row_count),
+                    Err(FrseError::InvalidInput { .. })
+                ));
+            }
+        }
+
+        // All-valid across multiple u64 words with unaligned offsets normalizes to `(None, 0)`.
+        let all_true = vec![0xFFu8; 32];
+        for bit_offset in 1u64..8 {
+            for row_count in [1u32, 64, 65, 128, 129, 200] {
+                assert_eq!(
+                    normalize_validity_at(Some(&all_true), bit_offset, row_count).expect("valid"),
+                    (None, 0)
+                );
+            }
+        }
     }
 }

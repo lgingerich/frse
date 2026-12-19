@@ -28,18 +28,69 @@ use crate::errors::FrseArrowError;
 /// (`arrow_data::MAX_INLINE_VIEW_LEN`, not a dependency here).
 const VIEW_INLINE_LEN_MAX: usize = 12;
 
-/// View of an inline (`<= 12B`) value.
-#[inline]
+/// Bitmasks selecting the `len` inline payload bytes (bits `32..32 + 8 * len`) of a little-endian
+/// 16-byte Arrow ByteView after shifting a 16-byte load left by 32 bits.
+const INLINE_VIEW_MASKS: [u128; 13] = [
+    0x0000_0000_0000_0000_0000_0000_0000_0000,
+    0x0000_0000_0000_0000_0000_00FF_0000_0000,
+    0x0000_0000_0000_0000_0000_FFFF_0000_0000,
+    0x0000_0000_0000_0000_00FF_FFFF_0000_0000,
+    0x0000_0000_0000_0000_FFFF_FFFF_0000_0000,
+    0x0000_0000_0000_00FF_FFFF_FFFF_0000_0000,
+    0x0000_0000_0000_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_0000_00FF_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_0000_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_00FF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+];
+
+/// View of an inline (`<= 12B`) value using overlapping fixed-width loads (zero `memcpy@plt`).
+#[inline(always)]
 fn encode_inline_byte_view(bytes: &[u8]) -> u128 {
+    let len = bytes.len();
     assert!(
-        bytes.len() <= VIEW_INLINE_LEN_MAX,
+        len <= VIEW_INLINE_LEN_MAX,
         "inline Arrow ByteView values are at most 12 bytes"
     );
-    let mut raw = [0u8; 16];
-    let len = u32::try_from(bytes.len()).expect("inline length is at most 12");
-    raw[0..4].copy_from_slice(&len.to_le_bytes());
-    raw[4..4 + bytes.len()].copy_from_slice(bytes);
-    u128::from_le_bytes(raw)
+    if len == 0 {
+        return 0u128;
+    }
+    let len_u128 = u128::from(u32::try_from(len).expect("inline length is at most 12"));
+    if len >= 8 {
+        let lo = u64::from_le_bytes(
+            *bytes
+                .first_chunk::<8>()
+                .expect("len >= 8 has an 8-byte head"),
+        );
+        let hi = u64::from_le_bytes(
+            *bytes[len - 8..]
+                .first_chunk::<8>()
+                .expect("len >= 8 has an 8-byte tail"),
+        );
+        let payload = u128::from(lo) | (u128::from(hi) << ((len - 8) * 8));
+        len_u128 | (payload << 32)
+    } else if len >= 4 {
+        let lo = u32::from_le_bytes(
+            *bytes
+                .first_chunk::<4>()
+                .expect("len >= 4 has a 4-byte head"),
+        );
+        let hi = u32::from_le_bytes(
+            *bytes[len - 4..]
+                .first_chunk::<4>()
+                .expect("len >= 4 has a 4-byte tail"),
+        );
+        let payload = u64::from(lo) | (u64::from(hi) << ((len - 4) * 8));
+        len_u128 | (u128::from(payload) << 32)
+    } else {
+        let mid = len >> 1;
+        let payload = u32::from(bytes[0])
+            | (u32::from(bytes[mid]) << (mid * 8))
+            | (u32::from(bytes[len - 1]) << ((len - 1) * 8));
+        len_u128 | (u128::from(payload) << 32)
+    }
 }
 
 /// View of an out-of-line (`> 12B`) value at `offset` in Arrow buffer 0 (every view array here
@@ -54,40 +105,48 @@ fn encode_out_of_line_byte_view(bytes: &[u8], offset: u32, len: u32) -> u128 {
     u128::from(len) | (u128::from(prefix) << 32) | (u128::from(offset) << 96)
 }
 
-/// View of `data[range]` in Arrow buffer 0 (every view array here has at most one data buffer);
-/// `range` holds the `u32` offsets FRSE already produced, so the view length needs no narrowing.
-#[inline(always)]
-fn encode_byte_view(data: &[u8], range: Range<u32>) -> u128 {
-    assert!(
-        range.start <= range.end,
-        "decoded offsets are non-decreasing"
-    );
-    assert!(
-        range.end as usize <= data.len(),
-        "decoded offsets end inside the decoded bytes"
-    );
-    let bytes = &data[range.start as usize..range.end as usize];
-    if bytes.len() <= VIEW_INLINE_LEN_MAX {
-        encode_inline_byte_view(bytes)
-    } else {
-        encode_out_of_line_byte_view(bytes, range.start, range.end - range.start)
-    }
-}
-
 /// Build Arrow byte views from `u32` offsets and report whether any view is out-of-line (`> 12B`).
 fn build_views_from_u32_offsets(data: &[u8], byte_offsets: &[u32]) -> (Vec<u128>, bool) {
     let row_count = byte_offsets
         .len()
         .checked_sub(1)
         .expect("decoded row offsets are a prefix-sum array that starts with offsets[0]");
-    let mut views = Vec::with_capacity(row_count);
-    let mut any_out_of_line = false;
-    for pair in byte_offsets.windows(2) {
-        let start = pair[0];
-        let end = pair[1];
-        views.push(encode_byte_view(data, start..end));
-        any_out_of_line |= (end - start) as usize > VIEW_INLINE_LEN_MAX;
+    assert!(
+        byte_offsets.last().copied().unwrap_or(0) as usize <= data.len(),
+        "decoded offsets end inside the decoded bytes"
+    );
+    if row_count == 0 {
+        return (Vec::new(), false);
     }
+    let mut any_out_of_line = false;
+    let views: Vec<u128> = byte_offsets
+        .windows(2)
+        .map(|pair| {
+            let start = pair[0];
+            let end = pair[1];
+            let len = end
+                .checked_sub(start)
+                .expect("decoded offsets are non-decreasing");
+            let start_usize = start as usize;
+            if let Some(chunk16) = data.get(start_usize..).and_then(|s| s.first_chunk::<16>()) {
+                let word = u128::from_le_bytes(*chunk16);
+                if (len as usize) <= VIEW_INLINE_LEN_MAX {
+                    u128::from(len) | ((word << 32) & INLINE_VIEW_MASKS[len as usize])
+                } else {
+                    any_out_of_line = true;
+                    u128::from(len) | ((word & 0xFFFF_FFFF) << 32) | (u128::from(start) << 96)
+                }
+            } else {
+                let bytes = &data[start_usize..end as usize];
+                if bytes.len() <= VIEW_INLINE_LEN_MAX {
+                    encode_inline_byte_view(bytes)
+                } else {
+                    any_out_of_line = true;
+                    encode_out_of_line_byte_view(bytes, start, len)
+                }
+            }
+        })
+        .collect();
     assert_eq!(views.len(), row_count, "one view per decoded row");
     (views, any_out_of_line)
 }
@@ -139,23 +198,45 @@ fn validate_and_count_mask(mask: &[u64], row_count: usize) -> Result<usize, Frse
 }
 
 fn validate_utf8_with_offsets(bytes: &[u8], offsets: &[u32]) -> Result<(), FrseArrowError> {
+    assert!(
+        offsets.last().copied().unwrap_or(0) as usize <= bytes.len(),
+        "validate_utf8_with_offsets requires offsets within bytes.len()"
+    );
+    // O(n) check kept debug-only on hot path: callers guarantee `offsets` is monotonic.
+    debug_assert!(
+        offsets.is_sorted(),
+        "validate_utf8_with_offsets requires monotonic offsets"
+    );
     if bytes.is_ascii() {
-        // O(n) check kept debug-only on hot path: callers guarantee `offsets` is monotonic and
-        // spans `0..=bytes.len()`, and in pure ASCII every offset in `0..=bytes.len()` is a
-        // valid UTF-8 char boundary.
-        debug_assert!(
-            offsets.is_sorted() && offsets.last().copied().unwrap_or(0) as usize <= bytes.len(),
-            "validate_utf8_with_offsets requires monotonic offsets within bytes.len()"
-        );
         return Ok(());
     }
     simdutf8::basic::from_utf8(bytes)
         .map_err(|err| ArrowError::InvalidArgumentError(format!("invalid utf-8: {err}")))?;
-    for &offset in offsets {
-        let idx = offset as usize;
-        let is_boundary =
-            idx == bytes.len() || bytes.get(idx).is_some_and(|&byte| (byte & 0xC0) != 0x80);
-        if !is_boundary {
+    // Trailing offsets equal to `bytes.len()` are always valid UTF-8 boundaries; stripping them
+    // once removes the per-offset `idx == bytes.len()` branch and `Option` check from the loop.
+    let mut check = offsets;
+    while check.last().is_some_and(|&off| off as usize == bytes.len()) {
+        check = &check[..check.len() - 1];
+    }
+    let (chunks, rem) = check.as_chunks::<4>();
+    for &[o0, o1, o2, o3] in chunks {
+        let bad = ((bytes[o0 as usize] & 0xC0) == 0x80)
+            | ((bytes[o1 as usize] & 0xC0) == 0x80)
+            | ((bytes[o2 as usize] & 0xC0) == 0x80)
+            | ((bytes[o3 as usize] & 0xC0) == 0x80);
+        if bad {
+            for offset in [o0, o1, o2, o3] {
+                if (bytes[offset as usize] & 0xC0) == 0x80 {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "invalid utf-8: byte offset {offset} is not a UTF-8 char boundary"
+                    ))
+                    .into());
+                }
+            }
+        }
+    }
+    for &offset in rem {
+        if (bytes[offset as usize] & 0xC0) == 0x80 {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "invalid utf-8: byte offset {offset} is not a UTF-8 char boundary"
             ))
@@ -553,7 +634,7 @@ fn page_to_dictionary_array<T: ByteArrayType<Offset = i32>, const VALIDATE_UTF8:
     let Some(wd) = page.whole_dictionary() else {
         return Ok(None);
     };
-    let need_utf8 = VALIDATE_UTF8 && !wd.is_validated_ascii();
+    let need_utf8 = VALIDATE_UTF8 && !wd.is_validated_utf8();
     let (dict_buf, dict_offsets, dict_len) = if let Some(dict_data) = wd.dictionary_data() {
         let dict_offsets = checked_flat_dict_offsets(&wd, dict_data)?;
         if need_utf8 {
@@ -620,7 +701,7 @@ fn page_finish_selected_string_array(
     byte_offsets: Vec<u32>,
     nulls: Option<NullBuffer>,
 ) -> Result<StringArray, FrseArrowError> {
-    if !page.is_validated_ascii() && !try_validate_utf8_flat_whole_dict(page, data.len())? {
+    if !page.is_validated_utf8() && !try_validate_utf8_flat_whole_dict(page, data.len())? {
         validate_utf8_with_offsets(&data, &byte_offsets)?;
     }
     let offset_buffer =
@@ -643,9 +724,9 @@ where
     // Optimistically validate a flat `WholeDictionary` once in O(|dict|) when the dictionary is
     // smaller than the expanded output (falling back to per-decoded-buffer validation if an
     // unreferenced dictionary entry is non-UTF-8). Compressed dictionaries are decoded once by
-    // `page.decode().all` and validated on the output buffer (with an instant ASCII fast path) to
-    // avoid decompressing the dictionary twice.
-    let need_utf8 = VALIDATE_UTF8 && !page.is_validated_ascii();
+    // `page.decode().all` and validated on the output buffer (with an instant ASCII/Symbol UTF-8
+    // fast path) to avoid decompressing the dictionary twice.
+    let need_utf8 = VALIDATE_UTF8 && !page.is_validated_utf8();
     let whole_dict_utf8_checked =
         need_utf8 && try_validate_utf8_flat_whole_dict(page, page.total_raw_bytes() as usize)?;
     let mut data = Vec::new();
@@ -762,11 +843,21 @@ fn validate_range_views_utf8(
     has_outlined: bool,
 ) -> Result<(), FrseArrowError> {
     if !has_outlined {
-        // Branchless OR-reduction across all inline bytes (bytes 4..16); zero trailing padding
-        // guarantees the high-bit mask is 0 iff every inline view is pure ASCII.
-        let any_non_ascii =
-            raw_views.iter().copied().fold(0u128, |acc, v| acc | v) & INLINE_NON_ASCII_MASK;
-        if any_non_ascii == 0 {
+        // 4-way unrolled branchless OR-reduction across all inline bytes (bytes 4..16); zero
+        // trailing padding guarantees the high-bit mask is 0 iff every inline view is pure ASCII.
+        let (chunks, rem) = raw_views.as_chunks::<4>();
+        let (mut a0, mut a1, mut a2, mut a3) = (0u128, 0u128, 0u128, 0u128);
+        for &[v0, v1, v2, v3] in chunks {
+            a0 |= v0;
+            a1 |= v1;
+            a2 |= v2;
+            a3 |= v3;
+        }
+        let mut combined = a0 | a1 | a2 | a3;
+        for &v in rem {
+            combined |= v;
+        }
+        if (combined & INLINE_NON_ASCII_MASK) == 0 {
             return Ok(());
         }
         for &view in raw_views {
@@ -785,8 +876,29 @@ fn validate_range_views_utf8(
         .map_err(|err| ArrowError::InvalidArgumentError(format!("invalid utf-8: {err}")))?;
     // Since `data` is valid UTF-8 and partitions contiguously across `raw_views`, every row slice
     // is valid UTF-8 iff no row begins with a UTF-8 continuation byte (`0x80..=0xBF`).
-    for (row_index, &view) in raw_views.iter().enumerate() {
+    let (chunks, rem) = raw_views.as_chunks::<4>();
+    for (chunk_idx, &[v0, v1, v2, v3]) in chunks.iter().enumerate() {
+        let bad = ((v0.to_le_bytes()[4] & 0xC0) == 0x80)
+            | ((v1.to_le_bytes()[4] & 0xC0) == 0x80)
+            | ((v2.to_le_bytes()[4] & 0xC0) == 0x80)
+            | ((v3.to_le_bytes()[4] & 0xC0) == 0x80);
+        if bad {
+            let base = chunk_idx * 4;
+            for (lane, view) in [v0, v1, v2, v3].into_iter().enumerate() {
+                if (view.to_le_bytes()[4] & 0xC0) == 0x80 {
+                    let row_index = base + lane;
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "invalid utf-8: row {row_index} starts with a UTF-8 continuation byte"
+                    ))
+                    .into());
+                }
+            }
+        }
+    }
+    let rem_base = chunks.len() * 4;
+    for (lane, &view) in rem.iter().enumerate() {
         if (view.to_le_bytes()[4] & 0xC0) == 0x80 {
+            let row_index = rem_base + lane;
             return Err(ArrowError::InvalidArgumentError(format!(
                 "invalid utf-8: row {row_index} starts with a UTF-8 continuation byte"
             ))
@@ -873,14 +985,14 @@ fn page_build_range_views<const VALIDATE_UTF8: bool>(
         data,
         has_outlined,
         range.len(),
-        VALIDATE_UTF8 && !page.is_validated_ascii(),
+        VALIDATE_UTF8 && !page.is_validated_utf8(),
     )
 }
 
 fn page_dictionary_view_parts<const VALIDATE_UTF8: bool>(
     wd: &WholeDictView<'_>,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
-    let need_utf8 = VALIDATE_UTF8 && !wd.is_validated_ascii();
+    let need_utf8 = VALIDATE_UTF8 && !wd.is_validated_utf8();
     if let Some(dictionary_bytes) = wd.dictionary_data() {
         let dict_offsets = checked_flat_dict_offsets(wd, dictionary_bytes)?;
         if need_utf8 {
@@ -917,60 +1029,84 @@ fn page_dictionary_view_parts<const VALIDATE_UTF8: bool>(
     Ok((views, vec![Buffer::from_vec(dict_data)]))
 }
 
+/// Entry lookup strategy for flat `WholeDictionary` view compaction: unpacked `O(1)` offset table
+/// when selection amortizes unpacking (`>= dict_count / 32`), or direct pre-opened `IndexedPackedU32`
+/// lookup when ultra-sparse.
+enum FlatDictLookup<'a> {
+    Offsets { data: &'a [u8], offsets: &'a [u32] },
+    Sparse(&'a WholeDictView<'a>),
+}
+
+impl<'a> FlatDictLookup<'a> {
+    #[inline(always)]
+    fn entry(&self, dictionary_id: u32) -> Result<&'a [u8], FrseArrowError> {
+        match self {
+            Self::Offsets { data, offsets } => {
+                let id = dictionary_id as usize;
+                let Some(&start) = offsets.get(id) else {
+                    return Err(FrseError::IdOutOfBounds { id: dictionary_id }.into());
+                };
+                let Some(&end) = offsets.get(id + 1) else {
+                    return Err(FrseError::IdOutOfBounds { id: dictionary_id }.into());
+                };
+                Ok(&data[start as usize..end as usize])
+            }
+            Self::Sparse(wd) => Ok(wd
+                .flat_dictionary_entry(dictionary_id)?
+                .expect("FlatDictLookup::Sparse is only constructed for flat dictionaries")),
+        }
+    }
+}
+
 #[inline]
 fn page_push_compacted_dictionary_view<const VALIDATE_UTF8: bool>(
-    wd: &WholeDictView<'_>,
+    lookup: &FlatDictLookup<'_>,
     dictionary_id: u32,
-    entry_scratch: &mut Vec<u8>,
     seen_views: &mut Option<CompactedViewCache>,
     raw_views: &mut Vec<u128>,
     out_of_line_data: &mut Vec<u8>,
 ) -> Result<(), FrseArrowError> {
-    let bytes: &[u8] = if let Some(flat_entry) = wd.flat_dictionary_entry(dictionary_id)? {
-        flat_entry
-    } else {
-        wd.dictionary_entry_into(dictionary_id, entry_scratch)?;
-        entry_scratch.as_slice()
-    };
-    if bytes.is_empty() {
-        raw_views.push(0);
-        return Ok(());
-    }
-    if bytes.len() <= VIEW_INLINE_LEN_MAX {
-        let view = encode_inline_byte_view(bytes);
-        if VALIDATE_UTF8 && (view & INLINE_NON_ASCII_MASK) != 0 {
-            validate_utf8_slice(bytes)?;
-        }
-        raw_views.push(view);
-        return Ok(());
-    }
+    // Check `seen_views` FIRST (covering empty, inline, and out-of-line entries) so repeated IDs
+    // skip dictionary lookup, view construction, and UTF-8 validation completely.
     if let Some(cache) = seen_views.as_ref()
         && let Some(view_pos) = cache.lookup(dictionary_id)
     {
         raw_views.push(raw_views[view_pos]);
         return Ok(());
     }
-    if VALIDATE_UTF8 && (bytes[0] & 0xC0) == 0x80 {
-        return Err(ArrowError::InvalidArgumentError(
-            "invalid utf-8: dictionary entry begins with a UTF-8 continuation byte".to_string(),
-        )
-        .into());
-    }
-    if out_of_line_data
-        .len()
-        .checked_add(bytes.len())
-        .is_none_or(|len| len > i32::MAX as usize)
-    {
-        return Err(FrseError::OffsetOverflow {
-            detail: "Arrow ByteView buffer exceeds i32::MAX",
+    let bytes = lookup.entry(dictionary_id)?;
+    let view = if bytes.is_empty() {
+        0u128
+    } else if bytes.len() <= VIEW_INLINE_LEN_MAX {
+        let view = encode_inline_byte_view(bytes);
+        if VALIDATE_UTF8 && (view & INLINE_NON_ASCII_MASK) != 0 {
+            validate_utf8_slice(bytes)?;
         }
-        .into());
-    }
-    let offset = u32::try_from(out_of_line_data.len())
-        .expect("out_of_line_data length is bounded by i32::MAX");
-    let len = u32::try_from(bytes.len()).expect("dictionary entry length is bounded by i32::MAX");
-    out_of_line_data.extend_from_slice(bytes);
-    let view = encode_out_of_line_byte_view(bytes, offset, len);
+        view
+    } else {
+        if VALIDATE_UTF8 && (bytes[0] & 0xC0) == 0x80 {
+            return Err(ArrowError::InvalidArgumentError(
+                "invalid utf-8: dictionary entry begins with a UTF-8 continuation byte".to_string(),
+            )
+            .into());
+        }
+        if out_of_line_data
+            .len()
+            .checked_add(bytes.len())
+            .is_none_or(|len| len > i32::MAX as usize)
+        {
+            return Err(FrseError::OffsetOverflow {
+                detail: "Arrow ByteView buffer exceeds i32::MAX",
+            }
+            .into());
+        }
+        let offset = u32::try_from(out_of_line_data.len())
+            .expect("out_of_line_data length is bounded by i32::MAX");
+        let len =
+            u32::try_from(bytes.len()).expect("dictionary entry length is bounded by i32::MAX");
+        out_of_line_data.extend_from_slice(bytes);
+        encode_out_of_line_byte_view(bytes, offset, len)
+    };
     if let Some(cache) = seen_views.as_mut() {
         let view_pos = u32::try_from(raw_views.len())
             .expect("selected view count is bounded by page row_count (u32)");
@@ -1089,6 +1225,7 @@ impl DictionaryIdSource for PageDictIdTake<'_> {
 struct PageDictIdMask<'a> {
     wd: &'a WholeDictView<'a>,
     mask: &'a [u64],
+    selected_rows: usize,
 }
 
 impl DictionaryIdSource for PageDictIdMask<'_> {
@@ -1133,6 +1270,37 @@ impl DictionaryIdSource for PageDictIdMask<'_> {
         dictionary_views: &[u128],
         raw_views: &mut Vec<u128>,
     ) -> Result<(), FrseArrowError> {
+        let row_count = self.wd.row_count() as usize;
+        // At >= 25% selectivity, unpack 1024-row (16-mini-block) chunks per cross-crate call
+        // instead of 64-row `unpack_ids_range` calls.
+        if self.selected_rows.saturating_mul(4) >= row_count {
+            let mut word_index = 0usize;
+            let ControlFlow::Continue(()) =
+                self.wd
+                    .try_for_each_id_chunk(0..self.wd.row_count(), |id_chunk| {
+                        for sub_ids in id_chunk.chunks(BITMAP_WORD_BITS) {
+                            let tail_mask = word_tail_mask(sub_ids.len());
+                            let mut active = self.mask[word_index] & tail_mask;
+                            word_index += 1;
+                            if active == 0 {
+                                continue;
+                            }
+                            if active == tail_mask {
+                                raw_views.extend(
+                                    sub_ids.iter().map(|&id| dictionary_views[id as usize]),
+                                );
+                            } else {
+                                while active != 0 {
+                                    let bit = active.trailing_zeros() as usize;
+                                    active &= active - 1;
+                                    raw_views.push(dictionary_views[sub_ids[bit] as usize]);
+                                }
+                            }
+                        }
+                        ControlFlow::<std::convert::Infallible>::Continue(())
+                    })?;
+            return Ok(());
+        }
         self.for_each_id(|dictionary_id| {
             raw_views.push(dictionary_views[dictionary_id as usize]);
             Ok(())
@@ -1145,17 +1313,73 @@ fn page_whole_dict_compacted_views<const VALIDATE_UTF8: bool>(
     selected_len: usize,
     source: impl DictionaryIdSource,
 ) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    if VALIDATE_UTF8 && wd.is_validated_utf8() {
+        return page_whole_dict_compacted_views_inner::<false>(wd, selected_len, source);
+    }
+    page_whole_dict_compacted_views_inner::<VALIDATE_UTF8>(wd, selected_len, source)
+}
+
+fn page_whole_dict_compacted_views_inner<const VALIDATE_UTF8: bool>(
+    wd: &WholeDictView<'_>,
+    selected_len: usize,
+    source: impl DictionaryIdSource,
+) -> Result<(Vec<u128>, Vec<Buffer>), FrseArrowError> {
+    let dict_count = wd.dictionary_count() as usize;
+    let max_distinct = selected_len.min(dict_count);
+    let Some(dict_data) = wd.dictionary_data() else {
+        // Compressed dictionary: deduplicate unique dictionary IDs and batch-decode them once via
+        // `gather_dictionary_entries` (hoisting `SymbolTable` / section setup once per call).
+        let mut unique_ids = Vec::with_capacity(max_distinct);
+        let mut row_slots = Vec::with_capacity(selected_len);
+        let mut seen = (selected_len > 2 && max_distinct < COMPACTED_VIEW_CACHE_ENTRIES_MAX)
+            .then(|| CompactedViewCache::new(max_distinct));
+        source.for_each_id(|dictionary_id| {
+            if let Some(cache) = seen.as_ref()
+                && let Some(slot) = cache.lookup(dictionary_id)
+            {
+                row_slots.push(u32::try_from(slot).expect("unique slot fits in u32"));
+                return Ok(());
+            }
+            let slot = u32::try_from(unique_ids.len()).expect("unique count fits in u32");
+            unique_ids.push(dictionary_id);
+            if let Some(cache) = seen.as_mut() {
+                cache.insert(dictionary_id, slot);
+            }
+            row_slots.push(slot);
+            Ok(())
+        })?;
+        let mut gathered_data = Vec::new();
+        let mut gathered_offsets = Vec::new();
+        wd.gather_dictionary_entries(&unique_ids, &mut gathered_data, &mut gathered_offsets)?;
+        let (unique_views, buffers) = flat_views(gathered_data, &gathered_offsets, VALIDATE_UTF8)?;
+        let raw_views: Vec<u128> = row_slots
+            .into_iter()
+            .map(|slot| unique_views[slot as usize])
+            .collect();
+        assert_eq!(raw_views.len(), selected_len, "one view per selected row");
+        return Ok((raw_views, buffers));
+    };
+
     let mut raw_views = Vec::with_capacity(selected_len);
     let mut out_of_line_data = Vec::new();
-    let mut entry_scratch = Vec::new();
-    let max_distinct = selected_len.min(wd.dictionary_count() as usize);
     let mut seen_views = (selected_len > 2 && max_distinct < COMPACTED_VIEW_CACHE_ENTRIES_MAX)
         .then(|| CompactedViewCache::new(max_distinct));
+    // Unpacking all flat offsets once (`O(dict_count)` / 64-entry groups) beats per-row 64-entry
+    // group unpacking as soon as `selected_len >= dict_count / 32`.
+    let unpacked_offsets = (selected_len >= (dict_count / 32).max(16))
+        .then(|| checked_flat_dict_offsets(wd, dict_data))
+        .transpose()?;
+    let lookup = match unpacked_offsets.as_deref() {
+        Some(offsets) => FlatDictLookup::Offsets {
+            data: dict_data,
+            offsets,
+        },
+        None => FlatDictLookup::Sparse(wd),
+    };
     source.for_each_id(|dictionary_id| {
         page_push_compacted_dictionary_view::<VALIDATE_UTF8>(
-            wd,
+            &lookup,
             dictionary_id,
-            &mut entry_scratch,
             &mut seen_views,
             &mut raw_views,
             &mut out_of_line_data,
@@ -1222,7 +1446,15 @@ fn page_whole_dict_mask_views<const VALIDATE_UTF8: bool>(
     if selected_rows == wd.row_count() as usize {
         return page_whole_dict_range_views::<VALIDATE_UTF8>(wd, 0..wd.row_count());
     }
-    page_whole_dict_views::<VALIDATE_UTF8>(wd, selected_rows, PageDictIdMask { wd, mask })
+    page_whole_dict_views::<VALIDATE_UTF8>(
+        wd,
+        selected_rows,
+        PageDictIdMask {
+            wd,
+            mask,
+            selected_rows,
+        },
+    )
 }
 
 fn page_to_byte_view_array<T: ByteViewType, const VALIDATE_UTF8: bool>(
@@ -1253,12 +1485,16 @@ fn page_mask_to_byte_view_array<T: ByteViewType, const VALIDATE_UTF8: bool>(
         page_whole_dict_mask_views::<VALIDATE_UTF8>(&wd, mask, selected_rows)?
     } else {
         let mut data = Vec::new();
-        let mut byte_offsets = Vec::new();
-        page.decode().mask(mask, &mut data, &mut byte_offsets)?;
-        flat_views(
+        let mut raw_views = Vec::new();
+        let has_outlined = page
+            .decode()
+            .mask_views(mask, 0, &mut data, &mut raw_views)?;
+        finish_decoded_views(
+            raw_views,
             data,
-            &byte_offsets,
-            VALIDATE_UTF8 && !page.is_validated_ascii(),
+            has_outlined,
+            selected_rows,
+            VALIDATE_UTF8 && !page.is_validated_utf8(),
         )?
     };
     let nulls = if page.has_nulls() {
@@ -1399,7 +1635,7 @@ pub(crate) fn page_take_to_string_view_array(
             data,
             has_outlined,
             indices.len(),
-            !page.is_validated_ascii(),
+            !page.is_validated_utf8(),
         )?
     };
     let nulls = if page.has_nulls() {

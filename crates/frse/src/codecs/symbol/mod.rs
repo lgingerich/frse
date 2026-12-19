@@ -245,6 +245,19 @@ pub(crate) struct SymbolTable {
     /// Lazily computed 256-bit presence bitmask of every byte occurring in at least one active
     /// body or `LongPrefix` phrase.
     present_bytes: OnceLock<ByteMask>,
+    /// Lazily computed UTF-8 validity summary of all active body and `LongPrefix` phrases.
+    utf8_info: OnceLock<SymbolUtf8Info>,
+}
+
+/// Cached per-symbol standalone UTF-8 validity metadata for fast compressed-stream UTF-8 checks.
+#[derive(Debug, Clone)]
+enum SymbolUtf8Info {
+    /// Every active body and `LongPrefix` phrase is standalone valid UTF-8.
+    AllValid,
+    /// `U8` table: `1` iff code `c` is NOT standalone valid UTF-8 (including unused slots).
+    NonUtf8U8(Box<[u8; 256]>),
+    /// `U12` 4096-bit bitset: bit `c` is `1` iff code `c` is NOT standalone valid UTF-8.
+    NonUtf8U12(Box<[u64; 64]>),
 }
 
 impl Clone for SymbolTable {
@@ -253,6 +266,11 @@ impl Clone for SymbolTable {
             .present_bytes
             .get()
             .copied()
+            .map_or_else(OnceLock::new, OnceLock::from);
+        let utf8_info = self
+            .utf8_info
+            .get()
+            .cloned()
             .map_or_else(OnceLock::new, OnceLock::from);
         let (lens_pad, table16, u12_meta, u12_bytes, u12_body_bytes) = if self.body_count == 0 {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
@@ -287,6 +305,7 @@ impl Clone for SymbolTable {
             prefix_bytes: self.prefix_bytes.clone(),
             len_max: self.len_max,
             present_bytes,
+            utf8_info,
         }
     }
 }
@@ -433,6 +452,7 @@ impl SymbolTable {
             prefix_bytes,
             len_max,
             present_bytes: OnceLock::new(),
+            utf8_info: OnceLock::new(),
         }
     }
 
@@ -486,6 +506,7 @@ impl SymbolTable {
             prefix_bytes,
             len_max,
             present_bytes: OnceLock::new(),
+            utf8_info: OnceLock::new(),
         }
     }
 
@@ -738,6 +759,117 @@ impl SymbolTable {
             }
         };
         body_ascii && self.prefix_bytes.is_ascii()
+    }
+
+    /// True iff every token emitted in a validated `Direct + Symbol` `stream` maps to a
+    /// standalone valid UTF-8 phrase (body or `LongPrefix`).
+    ///
+    /// Lazily caches per-symbol UTF-8 status on `self` (stored in the per-thread `SymbolTable`
+    /// LRU cache), short-circuiting in `O(1)` when all phrases are standalone UTF-8 and bailing
+    /// out within 64 tokens if any emitted token splits a multi-byte codepoint or is invalid
+    /// UTF-8.
+    #[inline]
+    #[must_use]
+    pub(crate) fn stream_all_phrases_utf8(&self, stream: &[u8]) -> bool {
+        let info = self.utf8_info.get_or_init(|| self.compute_utf8_info());
+        match info {
+            SymbolUtf8Info::AllValid => true,
+            SymbolUtf8Info::NonUtf8U8(lut) => {
+                let (chunks, rem) = stream.as_chunks::<64>();
+                for chunk in chunks {
+                    let mut bad = 0u8;
+                    for &[a, b, c, d] in chunk.as_chunks::<4>().0 {
+                        bad |= lut[usize::from(a)]
+                            | lut[usize::from(b)]
+                            | lut[usize::from(c)]
+                            | lut[usize::from(d)];
+                    }
+                    if bad != 0 {
+                        return false;
+                    }
+                }
+                for &t in rem {
+                    if lut[usize::from(t)] != 0 {
+                        return false;
+                    }
+                }
+                true
+            }
+            SymbolUtf8Info::NonUtf8U12(bits) => {
+                let (triples, rem) = stream.as_chunks::<3>();
+                for &triple in triples {
+                    let (t0, t1) = decode::unpack_u12_pair(triple);
+                    let bad = ((bits[t0 >> 6] >> (t0 & 63)) | (bits[t1 >> 6] >> (t1 & 63))) & 1;
+                    if bad != 0 {
+                        return false;
+                    }
+                }
+                if rem.len() == 2 {
+                    let t0 = usize::from(rem[0]) | (usize::from(rem[1] & 0x0F) << 8);
+                    if ((bits[t0 >> 6] >> (t0 & 63)) & 1) != 0 {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn compute_utf8_info(&self) -> SymbolUtf8Info {
+        if self.is_ascii() {
+            return SymbolUtf8Info::AllValid;
+        }
+        let body = usize::from(self.body_count);
+        let prefix_count = usize::from(self.prefix_count);
+        match self.width {
+            SymbolWidth::U8 => {
+                let mut lut = Box::new([1u8; 256]);
+                let mut any_invalid = false;
+                for (code, slot) in lut.iter_mut().enumerate().take(body) {
+                    if std::str::from_utf8(self.phrase(code)).is_ok() {
+                        *slot = 0;
+                    } else {
+                        any_invalid = true;
+                    }
+                }
+                for pi in 0..prefix_count {
+                    if std::str::from_utf8(self.long_prefix(pi)).is_ok() {
+                        lut[body + pi] = 0;
+                    } else {
+                        any_invalid = true;
+                    }
+                }
+                if !any_invalid {
+                    SymbolUtf8Info::AllValid
+                } else {
+                    SymbolUtf8Info::NonUtf8U8(lut)
+                }
+            }
+            SymbolWidth::U12 => {
+                let mut bits = Box::new([u64::MAX; 64]);
+                let mut any_invalid = false;
+                for code in 0..body {
+                    if std::str::from_utf8(self.phrase(code)).is_ok() {
+                        bits[code >> 6] &= !(1u64 << (code & 63));
+                    } else {
+                        any_invalid = true;
+                    }
+                }
+                for pi in 0..prefix_count {
+                    let code = body + pi;
+                    if std::str::from_utf8(self.long_prefix(pi)).is_ok() {
+                        bits[code >> 6] &= !(1u64 << (code & 63));
+                    } else {
+                        any_invalid = true;
+                    }
+                }
+                if !any_invalid {
+                    SymbolUtf8Info::AllValid
+                } else {
+                    SymbolUtf8Info::NonUtf8U12(bits)
+                }
+            }
+        }
     }
 
     /// Build a 4096-bit stack bitset where bit `code` is `1` iff active symbol `code` (body or

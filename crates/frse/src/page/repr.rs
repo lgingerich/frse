@@ -172,6 +172,57 @@ impl<'a> FrsePage<'a> {
         self.validated && self.is_ascii()
     }
 
+    /// Returns `true` iff this page was opened with full canonical validation (or freshly encoded
+    /// by this crate) AND is provably valid UTF-8 at every row boundary without decoding the full
+    /// output buffer.
+    ///
+    /// Always returns `false` for pages opened via [`Self::open_trusted`] (whose wire headers and
+    /// symbol-stream row boundaries have not been canonically validated).
+    ///
+    /// Sound fast paths:
+    /// - `is_validated_ascii()` or zero uncompressed bytes (`O(1)`).
+    /// - `Direct + Symbol` pages whose `const_prefix` and every emitted symbol-stream phrase
+    ///   (body or `LongPrefix`) are standalone valid UTF-8 (`O(|SymbolTable| + |stream|)`).
+    /// - `WholeDictionary` pages whose embedded `DICT_PAGE` satisfies this check.
+    ///
+    /// Returns `false` conservatively when a page uses another codec (`Delta16`, `Raw`, `Radix`,
+    /// `RowLz`) or when any emitted symbol phrase splits a multi-byte UTF-8 codepoint; callers
+    /// then fall back to standard UTF-8 validation over decoded bytes.
+    #[inline]
+    #[must_use]
+    pub fn is_validated_utf8(&self) -> bool {
+        if !self.validated {
+            return false;
+        }
+        if self.is_ascii() || self.row_count() == 0 || self.total_raw_bytes() == 0 {
+            return true;
+        }
+        match self.kind() {
+            PageKind::WholeDict(wd) => wd.dict_page().is_validated_utf8(),
+            PageKind::Framed(fp) => {
+                if fp.layout.delta16_prefix_lens.is_some() {
+                    return false;
+                }
+                let ResidualLayout::Symbol {
+                    symbol_table,
+                    payload,
+                } = fp.layout.residuals
+                else {
+                    return false;
+                };
+                if std::str::from_utf8(fp.const_prefix()).is_err() {
+                    return false;
+                }
+                let Ok(sym_view) = fp.symbol_view(payload) else {
+                    return false;
+                };
+                fp.with_symbol_table(symbol_table, |table| {
+                    table.stream_all_phrases_utf8(sym_view.stream)
+                })
+            }
+        }
+    }
+
     /// Stage 1 anchor framing mode.
     #[inline(always)]
     #[must_use]
@@ -232,10 +283,16 @@ impl<'a> FrsePage<'a> {
         };
         let ids = wd.ids_view().ok()?;
         let (flat_data, flat_payload_offset) = wd.flat_payload();
+        let flat_lens = if flat_data.is_some() {
+            wd.dict_row_lens().ok()
+        } else {
+            None
+        };
         Some(WholeDictView {
             dict_page: wd.dict_page(),
             dict_layout: wd.dict_layout,
             flat_data,
+            flat_lens,
             flat_payload_offset,
             ids,
             validity: self.validity_bitmap(),
@@ -378,6 +435,7 @@ pub struct WholeDictView<'a> {
     pub(super) dict_page: FrsePage<'a>,
     pub(super) dict_layout: FramedLayout,
     pub(super) flat_data: Option<&'a [u8]>,
+    pub(super) flat_lens: Option<IndexedPackedU32<'a>>,
     flat_payload_offset: u32,
     ids: MiniBlockIdsView<'a>,
     validity: Option<&'a [u8]>,
@@ -391,6 +449,14 @@ impl<'a> WholeDictView<'a> {
     #[must_use]
     pub const fn is_validated_ascii(&self) -> bool {
         self.dict_page.is_validated_ascii()
+    }
+
+    /// Returns `true` iff the embedded dictionary page is canonically validated and provably
+    /// valid UTF-8 at every dictionary entry boundary without decompressing the dictionary.
+    #[inline]
+    #[must_use]
+    pub fn is_validated_utf8(&self) -> bool {
+        self.dict_page.is_validated_utf8()
     }
     /// Number of unique sorted entries in the dictionary.
     #[inline(always)]
@@ -441,11 +507,13 @@ impl<'a> WholeDictView<'a> {
         if index == count {
             return Some(self.dict_layout.header.total_raw_bytes);
         }
-        let lens = IndexedPackedU32::open_trusted(
-            self.dict_layout.row_lens.slice(self.dict_page.bytes),
-            count,
-        )
-        .expect("trusted or validated dict_page row_lens");
+        let lens = self.flat_lens.unwrap_or_else(|| {
+            IndexedPackedU32::open_trusted(
+                self.dict_layout.row_lens.slice(self.dict_page.bytes),
+                count,
+            )
+            .expect("trusted or validated dict_page row_lens")
+        });
         Some(lens.offset_at(index as usize))
     }
 
@@ -467,11 +535,13 @@ impl<'a> WholeDictView<'a> {
         if count == 0 {
             return true;
         }
-        let lens = IndexedPackedU32::open_trusted(
-            self.dict_layout.row_lens.slice(self.dict_page.bytes),
-            count,
-        )
-        .expect("trusted or validated dict_page row_lens");
+        let lens = self.flat_lens.unwrap_or_else(|| {
+            IndexedPackedU32::open_trusted(
+                self.dict_layout.row_lens.slice(self.dict_page.bytes),
+                count,
+            )
+            .expect("trusted or validated dict_page row_lens")
+        });
         let mut cum = 0u32;
         for_each_packed_range_chunk(lens, 0..count as usize, |chunk| {
             for &len in chunk {
@@ -557,10 +627,13 @@ impl<'a> WholeDictView<'a> {
         let Some(flat) = self.flat_data else {
             return Ok(None);
         };
-        let lens = IndexedPackedU32::open_trusted(
-            self.dict_layout.row_lens.slice(self.dict_page.bytes),
-            count,
-        )?;
+        let lens = match self.flat_lens {
+            Some(lens) => lens,
+            None => IndexedPackedU32::open_trusted(
+                self.dict_layout.row_lens.slice(self.dict_page.bytes),
+                count,
+            )?,
+        };
         let (off, len) = lens.offset_and_len_at(dictionary_id as usize);
         Ok(Some(&flat[off as usize..(off + len) as usize]))
     }
@@ -634,7 +707,9 @@ impl<'a> WholeDictView<'a> {
                 detail: "dictionary IDs do not fit in u8",
             });
         }
-        self.unpack_ids_mapped_range(range, output, narrow::<u8, u32>)
+        // `bit_width <= 8` bounds every unpacked ID to `0..=255`, so taking the low byte is
+        // lossless and auto-vectorizes (`xtn`) without per-element narrowing checks.
+        self.unpack_ids_mapped_range(range, output, |id| id.to_le_bytes()[0])
     }
 
     /// Unpack dictionary IDs for `range` directly into `u16` `output[..range.len()]`.
@@ -653,7 +728,12 @@ impl<'a> WholeDictView<'a> {
                 detail: "dictionary IDs do not fit in u16",
             });
         }
-        self.unpack_ids_mapped_range(range, output, narrow::<u16, u32>)
+        // `bit_width <= 16` bounds every unpacked ID to `0..=65535`, so taking the low 16 bits is
+        // lossless and auto-vectorizes (`xtn`) without per-element narrowing checks.
+        self.unpack_ids_mapped_range(range, output, |id| {
+            let b = id.to_le_bytes();
+            u16::from_le_bytes([b[0], b[1]])
+        })
     }
 
     fn unpack_ids_mapped_range<T>(

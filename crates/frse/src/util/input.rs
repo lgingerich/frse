@@ -5,7 +5,7 @@
 use crate::config::{BLOCK_ROWS_MAX, BLOCK_UNCOMPRESSED_BYTES_MAX};
 use crate::errors::FrseError;
 use crate::util::bitmap::{is_valid_bit, normalize_validity_at};
-use crate::util::narrow;
+use crate::util::{narrow, u64_to_usize};
 
 mod private {
     /// Erased borrowed offset slice for [`EncodeInput`](crate::EncodeInput).
@@ -16,13 +16,16 @@ mod private {
         I64(&'a [i64]),
     }
 
-    pub trait Sealed: Sized {
+    pub trait Sealed: Copy + Ord + Sized {
         fn as_offset_slice(slice: &[Self]) -> OffsetSlice<'_>;
         /// Convert this offset to `usize`, returning `None` if negative or out of `usize` range.
         ///
         /// The implementations map `try_from`'s error to `None` with `.ok()`: the only failure is
         /// "does not fit", which `FlatRows::new` reports as [`FrseError::InvalidInput`].
         fn to_usize_checked(self) -> Option<usize>;
+        /// Convert a non-negative offset already validated by [`FlatRows::new_at`] to `usize`
+        /// without per-element error branches.
+        fn to_usize_validated(self) -> usize;
     }
     impl Sealed for i32 {
         #[inline(always)]
@@ -32,6 +35,11 @@ mod private {
         #[inline(always)]
         fn to_usize_checked(self) -> Option<usize> {
             usize::try_from(self).ok()
+        }
+        #[inline(always)]
+        fn to_usize_validated(self) -> usize {
+            // Non-negative `i32` has the exact same bit pattern as `u32` (lossless widening to 64-bit `usize`).
+            u32::from_ne_bytes(self.to_ne_bytes()) as usize
         }
     }
     impl Sealed for u32 {
@@ -43,6 +51,10 @@ mod private {
         fn to_usize_checked(self) -> Option<usize> {
             usize::try_from(self).ok()
         }
+        #[inline(always)]
+        fn to_usize_validated(self) -> usize {
+            self as usize
+        }
     }
     impl Sealed for i64 {
         #[inline(always)]
@@ -52,6 +64,11 @@ mod private {
         #[inline(always)]
         fn to_usize_checked(self) -> Option<usize> {
             usize::try_from(self).ok()
+        }
+        #[inline(always)]
+        fn to_usize_validated(self) -> usize {
+            // Non-negative `i64` has the exact same bit pattern as `u64` (lossless under 64-bit `usize`).
+            super::u64_to_usize(u64::from_ne_bytes(self.to_ne_bytes()))
         }
     }
 }
@@ -341,9 +358,9 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
             normalize_validity_at(validity, validity_bit_offset, row_count)?;
         let validity_ref = norm_validity.as_deref();
         let (previous_offset, total_bytes) = if validity_ref.is_none() {
-            validate_flat_offsets_nonnull(data.len(), first, &byte_offsets[1..])?
+            validate_flat_offsets_nonnull(data.len(), first, byte_offsets)?
         } else {
-            validate_flat_offsets_nullable(data.len(), first, &byte_offsets[1..], validity_ref)?
+            validate_flat_offsets_nullable(data.len(), first, byte_offsets, validity_ref)?
         };
         assert!(
             previous_offset <= data.len(),
@@ -391,13 +408,8 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
         if !is_valid_bit(self.validity.as_deref(), index) {
             return None;
         }
-        const VALIDATED: &str = "FlatRows::new converted and bounds-checked every offset";
-        let start = self.byte_offsets[index]
-            .to_usize_checked()
-            .expect(VALIDATED);
-        let end = self.byte_offsets[index + 1]
-            .to_usize_checked()
-            .expect(VALIDATED);
+        let start = self.byte_offsets[index].to_usize_validated();
+        let end = self.byte_offsets[index + 1].to_usize_validated();
         Some(&self.data[start..end])
     }
 
@@ -416,39 +428,84 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
             return (vec![0u32], 0);
         }
         if !self.has_nulls() {
-            let first = self.byte_offsets[0]
-                .to_usize_checked()
-                .expect("FlatRows::new validated every offset");
-            let mut out = Vec::with_capacity(self.byte_offsets.len());
-            for &offset in self.byte_offsets {
-                let pos = offset
-                    .to_usize_checked()
-                    .expect("FlatRows::new validated every offset");
-                out.push(narrow::<u32, _>(pos - first));
-            }
-            let total = *out.last().expect("non-empty byte_offsets") as usize;
-            return (out, total);
+            let first = self.byte_offsets[0].to_usize_validated();
+            // `FlatRows::new_at` verified `0 <= pos - first <= total_raw_bytes <= u32::MAX`, so
+            // low 4 little-endian bytes are exact and auto-vectorize without per-element checks.
+            let out: Vec<u32> = self
+                .byte_offsets
+                .iter()
+                .map(|&offset| {
+                    let b = (offset.to_usize_validated() - first).to_le_bytes();
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                })
+                .collect();
+            return (out, self.total_raw_bytes as usize);
         }
-        let mut row_out_offsets = Vec::with_capacity(self.len() + 1);
-        row_out_offsets.push(0u32);
+        let row_count = self.len();
+        let mut row_out_offsets = vec![0u32; row_count + 1];
+        let validity = self.validity.as_deref();
         let mut running_offset = 0u32;
-        for row_index in 0..self.len() {
-            if let Some(row) = self.row_opt(row_index) {
-                running_offset += narrow::<u32, _>(row.len());
+        for (row_index, dst) in row_out_offsets[1..].iter_mut().enumerate() {
+            if is_valid_bit(validity, row_index) {
+                let start = self.byte_offsets[row_index].to_usize_validated();
+                let end = self.byte_offsets[row_index + 1].to_usize_validated();
+                let b = (end - start).to_le_bytes();
+                running_offset += u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             }
-            row_out_offsets.push(running_offset);
+            *dst = running_offset;
         }
         (row_out_offsets, running_offset as usize)
     }
 }
 
+/// Branchless chunked monotonicity check (`offsets[i] <= offsets[i + 1]` for all `i`),
+/// auto-vectorizing cleanly without early-exit branches inside chunks.
+#[inline]
+fn is_monotonic_slice<O: Copy + Ord>(offsets: &[O]) -> bool {
+    if offsets.len() <= 1 {
+        return true;
+    }
+    const CHUNK: usize = 32;
+    let lhs = &offsets[..offsets.len() - 1];
+    let rhs = &offsets[1..];
+    let (lhs_chunks, lhs_rem) = lhs.as_chunks::<CHUNK>();
+    let (rhs_chunks, rhs_rem) = rhs.as_chunks::<CHUNK>();
+    for (a, b) in lhs_chunks.iter().zip(rhs_chunks) {
+        let mut bad = false;
+        for i in 0..CHUNK {
+            bad |= a[i] > b[i];
+        }
+        if bad {
+            return false;
+        }
+    }
+    let mut bad = false;
+    for (&a, &b) in lhs_rem.iter().zip(rhs_rem) {
+        bad |= a > b;
+    }
+    !bad
+}
+
 fn validate_flat_offsets_nonnull<O: ColumnOffset>(
     data_len: usize,
     first: usize,
-    tail_offsets: &[O],
+    byte_offsets: &[O],
 ) -> Result<(usize, u64), FrseError> {
+    // Since `byte_offsets[0] >= 0` was already checked, monotonicity implies every offset is
+    // non-negative and `<= byte_offsets.last()`.
+    if is_monotonic_slice(byte_offsets) {
+        let last = byte_offsets[byte_offsets.len() - 1].to_usize_validated();
+        if last > data_len {
+            return Err(FrseError::InvalidInput {
+                detail: "offset exceeds data buffer length",
+            });
+        }
+        let total_bytes = add_row_len(0, last - first)?;
+        return Ok((last, total_bytes));
+    }
+    // Cold error path: report the exact first invalid offset (negative vs non-monotonic).
     let mut previous_offset = first;
-    for &offset in tail_offsets {
+    for &offset in &byte_offsets[1..] {
         let current_offset = offset.to_usize_checked().ok_or(FrseError::InvalidInput {
             detail: "negative or out-of-range offset",
         })?;
@@ -459,24 +516,67 @@ fn validate_flat_offsets_nonnull<O: ColumnOffset>(
         }
         previous_offset = current_offset;
     }
-    if previous_offset > data_len {
-        return Err(FrseError::InvalidInput {
-            detail: "offset exceeds data buffer length",
-        });
-    }
-    let total_bytes = add_row_len(0, previous_offset - first)?;
-    Ok((previous_offset, total_bytes))
+    unreachable!("is_monotonic_slice returned false so the scalar scan must fail")
 }
 
 fn validate_flat_offsets_nullable<O: ColumnOffset>(
     data_len: usize,
     first: usize,
-    tail_offsets: &[O],
+    byte_offsets: &[O],
     validity_ref: Option<&[u8]>,
 ) -> Result<(usize, u64), FrseError> {
+    if is_monotonic_slice(byte_offsets) {
+        let last = byte_offsets[byte_offsets.len() - 1].to_usize_validated();
+        if last <= data_len {
+            let row_count = byte_offsets.len() - 1;
+            let span_fits_limit = last - first <= BLOCK_UNCOMPRESSED_BYTES_MAX as usize;
+            if span_fits_limit && let Some(validity_bytes) = validity_ref {
+                // Every valid row sum is bounded by `last - first <= BLOCK_UNCOMPRESSED_BYTES_MAX`.
+                let mut total_bytes = 0u64;
+                let full_groups = row_count >> 3;
+                for (byte_idx, &vbyte) in validity_bytes[..full_groups].iter().enumerate() {
+                    let base = byte_idx << 3;
+                    if vbyte == u8::MAX {
+                        total_bytes += (byte_offsets[base + 8].to_usize_validated()
+                            - byte_offsets[base].to_usize_validated())
+                            as u64;
+                    } else if vbyte != 0 {
+                        let mut bits = vbyte;
+                        while bits != 0 {
+                            let lane = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let r = base + lane;
+                            total_bytes += (byte_offsets[r + 1].to_usize_validated()
+                                - byte_offsets[r].to_usize_validated())
+                                as u64;
+                        }
+                    }
+                }
+                let rem_base = full_groups << 3;
+                for r in rem_base..row_count {
+                    if is_valid_bit(Some(validity_bytes), r) {
+                        total_bytes += (byte_offsets[r + 1].to_usize_validated()
+                            - byte_offsets[r].to_usize_validated())
+                            as u64;
+                    }
+                }
+                return Ok((last, total_bytes));
+            }
+            let mut total_bytes = 0u64;
+            let mut previous_offset = first;
+            for (row_index, &offset) in byte_offsets[1..].iter().enumerate() {
+                let current_offset = offset.to_usize_validated();
+                if is_valid_bit(validity_ref, row_index) {
+                    total_bytes = add_row_len(total_bytes, current_offset - previous_offset)?;
+                }
+                previous_offset = current_offset;
+            }
+            return Ok((last, total_bytes));
+        }
+    }
     let mut previous_offset = first;
     let mut total_bytes = 0u64;
-    for (row_index, &offset) in tail_offsets.iter().enumerate() {
+    for (row_index, &offset) in byte_offsets[1..].iter().enumerate() {
         let current_offset = offset.to_usize_checked().ok_or(FrseError::InvalidInput {
             detail: "negative or out-of-range offset",
         })?;
@@ -609,5 +709,128 @@ impl<'a> RowSource<'a> for ViewRows<'a> {
     #[inline(always)]
     fn validity_bitmap(&self) -> Option<&[u8]> {
         self.validity.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_flat_data(row_count: usize) -> (Vec<u8>, Vec<i32>, Vec<u32>, Vec<i64>) {
+        // Prepend 7 unused bytes so `first > 0` is exercised as well.
+        let mut data = b"prefix!".to_vec();
+        let mut i32_offs = vec![7i32];
+        let mut u32_offs = vec![7u32];
+        let mut i64_offs = vec![7i64];
+        for i in 0..row_count {
+            let s = format!("row_{i:04}");
+            data.extend_from_slice(s.as_bytes());
+            let end = data.len();
+            i32_offs.push(i32::try_from(end).expect("fits"));
+            u32_offs.push(u32::try_from(end).expect("fits"));
+            i64_offs.push(i64::try_from(end).expect("fits"));
+        }
+        (data, i32_offs, u32_offs, i64_offs)
+    }
+
+    #[test]
+    fn flat_rows_collect_offsets_nonnull_and_nullable() {
+        let row_count = 105usize;
+        let (data, i32_offs, u32_offs, i64_offs) = build_flat_data(row_count);
+        let expected_nonnull: Vec<u32> = u32_offs.iter().map(|&o| o - 7).collect();
+        let expected_total = *expected_nonnull.last().expect("non-empty") as usize;
+
+        let f_i32 = FlatRows::new(&data, &i32_offs, None).expect("valid i32");
+        let f_u32 = FlatRows::new(&data, &u32_offs, None).expect("valid u32");
+        let f_i64 = FlatRows::new(&data, &i64_offs, None).expect("valid i64");
+        assert_eq!(
+            f_i32.collect_row_offsets(),
+            (expected_nonnull.clone(), expected_total)
+        );
+        assert_eq!(
+            f_u32.collect_row_offsets(),
+            (expected_nonnull.clone(), expected_total)
+        );
+        assert_eq!(
+            f_i64.collect_row_offsets(),
+            (expected_nonnull, expected_total)
+        );
+
+        let mut validity = vec![0u8; row_count.div_ceil(8)];
+        validity[0] = 0xFF;
+        validity[1] = 0x00;
+        for r in 16..row_count {
+            if r % 3 != 0 {
+                validity[r >> 3] |= 1u8 << (r & 7);
+            }
+        }
+        let f_null = FlatRows::new(&data, &i32_offs, Some(&validity)).expect("valid nullable");
+        let (offs, total) = f_null.collect_row_offsets();
+        let mut exp_offs = vec![0u32];
+        let mut run = 0u32;
+        for r in 0..row_count {
+            if is_valid_bit(Some(&validity), r) {
+                run += u32_offs[r + 1] - u32_offs[r];
+                assert_eq!(
+                    f_null.row_opt(r),
+                    Some(&data[u32_offs[r] as usize..u32_offs[r + 1] as usize])
+                );
+            } else {
+                assert_eq!(f_null.row_opt(r), None);
+            }
+            exp_offs.push(run);
+        }
+        assert_eq!((offs, total), (exp_offs, run as usize));
+        assert_eq!(f_null.total_raw_bytes(), Some(run));
+    }
+
+    #[test]
+    fn flat_rows_rejects_negative_non_monotonic_and_oob_offsets() {
+        let row_count = 105usize;
+        let (data, i32_offs, u32_offs, i64_offs) = build_flat_data(row_count);
+        let validity = vec![0xAAu8; row_count.div_ceil(8)];
+
+        for bad_idx in [1usize, 33, 104] {
+            let mut neg_i32 = i32_offs.clone();
+            neg_i32[bad_idx] = -1;
+            assert!(matches!(
+                FlatRows::new(&data, &neg_i32, None),
+                Err(FrseError::InvalidInput {
+                    detail: "negative or out-of-range offset"
+                })
+            ));
+            let mut neg_i64 = i64_offs.clone();
+            neg_i64[bad_idx] = -5;
+            assert!(matches!(
+                FlatRows::new(&data, &neg_i64, Some(&validity)),
+                Err(FrseError::InvalidInput {
+                    detail: "negative or out-of-range offset"
+                })
+            ));
+        }
+
+        for bad_idx in [2usize, 35, 103] {
+            let mut bad_u32 = u32_offs.clone();
+            bad_u32[bad_idx] = bad_u32[bad_idx - 1] - 1;
+            for val in [None, Some(validity.as_slice())] {
+                assert!(matches!(
+                    FlatRows::new(&data, &bad_u32, val),
+                    Err(FrseError::InvalidInput {
+                        detail: "offsets must be monotonically non-decreasing"
+                    })
+                ));
+            }
+        }
+
+        let mut oob = u32_offs;
+        *oob.last_mut().expect("non-empty") += 1;
+        for val in [None, Some(validity.as_slice())] {
+            assert!(matches!(
+                FlatRows::new(&data, &oob, val),
+                Err(FrseError::InvalidInput {
+                    detail: "offset exceeds data buffer length"
+                })
+            ));
+        }
     }
 }

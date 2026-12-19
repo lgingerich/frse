@@ -60,6 +60,7 @@ pub(super) struct GatherViewsSink<'a> {
     pub(super) lens: IndexedPackedU32<'a>,
     pub(super) row_ids: &'a [u32],
     pub(super) buffer_id: u32,
+    pub(super) base_offset: u32,
     pub(super) output: Option<&'a mut [u8]>,
     pub(super) out_views: &'a mut Vec<u128>,
 }
@@ -100,7 +101,7 @@ impl GatherViewsSink<'_> {
                     write_off,
                     rlen,
                     self.buffer_id,
-                    narrow(write_off),
+                    self.base_offset + narrow::<u32, _>(write_off),
                 );
                 self.out_views.push(view);
                 write_off += rlen;

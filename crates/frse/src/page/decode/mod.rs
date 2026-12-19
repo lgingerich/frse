@@ -32,8 +32,10 @@ use gather::{
 };
 use single_row::decode_framed_valid_row;
 use views::{
-    IndicesViewsOut, ViewsOut, decode_indices_views_framed, decode_indices_views_whole_dict,
+    IndicesViewsOut, ViewsOut, compact_masked_tile_views, decode_indices_views_framed,
+    decode_indices_views_framed_append, decode_indices_views_whole_dict,
     decode_range_views_inline_scratch, decode_range_views_into, is_inline_only_o1,
+    push_views_from_tile,
 };
 use whole_dict::decode_whole_dictionary_range;
 
@@ -506,6 +508,203 @@ impl<'a> PageDecoder<'a> {
         Ok(())
     }
 
+    /// Gather-decode all rows selected by a 64-bit LSB-first `selection_mask` directly into a flat
+    /// data buffer `output` and 16-byte little-endian German-string views (`out_views`), using
+    /// `buffer_id` for out-of-line (`len > 12`) entries.
+    ///
+    /// Returns `Ok(true)` iff at least one selected row had `len > 12` and references `output`
+    /// (in which case `output` holds the exact concatenation of all selected rows). When
+    /// `Ok(false)`, `output` is cleared so callers need not retain a backing buffer.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::BufferTooSmall`] if `selection_mask` has fewer than
+    /// `ceil(row_count / 64)` words.
+    pub fn mask_views(
+        &self,
+        selection_mask: &[u64],
+        buffer_id: u32,
+        output: &mut Vec<u8>,
+        out_views: &mut Vec<u128>,
+    ) -> Result<bool, FrseError> {
+        self.mask_range_views(
+            0..self.page.row_count(),
+            selection_mask,
+            buffer_id,
+            output,
+            out_views,
+        )
+    }
+
+    /// Gather-decode all rows within `range` selected by a range-relative 64-bit LSB-first
+    /// `selection_mask` directly into a flat data buffer `output` and 16-byte little-endian
+    /// German-string views (`out_views`), using `buffer_id` for out-of-line (`len > 12`) entries.
+    ///
+    /// On compressed `Framed` pages at selectivity `>= 25%`, decodes 256-row L1d-hot tiles and
+    /// compacts selected rows directly into `(output, out_views)` in a single pass, avoiding an
+    /// intermediate `byte_offsets` allocation and cold-cache second pass.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::RangeOutOfBounds`] if `range` is invalid, or
+    /// [`FrseError::BufferTooSmall`] if `selection_mask` is shorter than `ceil(range.len() / 64)`.
+    pub fn mask_range_views(
+        &self,
+        range: Range<u32>,
+        selection_mask: &[u64],
+        buffer_id: u32,
+        output: &mut Vec<u8>,
+        out_views: &mut Vec<u128>,
+    ) -> Result<bool, FrseError> {
+        FrseError::check_range(&range, self.page.row_count())?;
+        let range_len = (range.end - range.start) as usize;
+        let (selected_count, all_selected) = count_mask_bits(selection_mask, range_len)?;
+        if all_selected {
+            return self.range_views(range, buffer_id, output, out_views);
+        }
+        if selected_count == 0 || self.page.total_raw_bytes() == 0 {
+            output.clear();
+            out_views.clear();
+            out_views.resize(selected_count, 0u128);
+            return Ok(false);
+        }
+        if selected_count.saturating_mul(4) >= range_len
+            && let PageKind::Framed(fp) = self.page.kind()
+            && !matches!(
+                fp.layout.residuals,
+                ResidualLayout::Raw { .. } | ResidualLayout::Empty
+            )
+        {
+            return self.mask_range_views_tiled(
+                fp,
+                range,
+                (selection_mask, selected_count),
+                (buffer_id, output, out_views),
+            );
+        }
+        let mut selected_ids = Vec::with_capacity(selected_count);
+        for bit_idx in MaskBitIter::new(selection_mask, range_len) {
+            selected_ids.push(range.start + narrow::<u32, _>(bit_idx));
+        }
+        self.indices_views(&selected_ids, buffer_id, output, out_views)
+    }
+
+    fn mask_range_views_tiled(
+        &self,
+        fp: FramedPage<'_>,
+        range: Range<u32>,
+        (selection_mask, selected_count): (&[u64], usize),
+        (buffer_id, output, out_views): (u32, &mut Vec<u8>, &mut Vec<u128>),
+    ) -> Result<bool, FrseError> {
+        const TILE_WORDS: usize = 4;
+        const TILE_ROWS: usize = TILE_WORDS * BITMAP_WORD_BITS;
+        const TILE_MAX_BYTES: usize = 256 * 1024;
+
+        let lens = fp.row_lens()?;
+        let inline_only = is_inline_only_o1(self.page, self.page.total_raw_bytes() as usize)?;
+        let range_len = (range.end - range.start) as usize;
+        output.clear();
+        if !inline_only {
+            let est_bytes = (u64::from(self.page.total_raw_bytes()) * selected_count as u64)
+                / u64::from(self.page.row_count().max(1));
+            output.reserve(u64_to_usize(est_bytes));
+        }
+        out_views.clear();
+        out_views.reserve(selected_count);
+
+        let mut scratch = MaskViewsTileScratch {
+            tile_data: Vec::new(),
+            tile_offs: Vec::new(),
+            sparse_ids: Vec::with_capacity(TILE_ROWS),
+        };
+        let mut has_outlined = false;
+        let mut tile_rel = 0usize;
+        while tile_rel < range_len {
+            let tile_len = (range_len - tile_rel).min(TILE_ROWS);
+            let tile_word_start = tile_rel >> BITMAP_WORD_SHIFT;
+            let tile_words = tile_len.div_ceil(BITMAP_WORD_BITS);
+            let tile_mask = &selection_mask[tile_word_start..tile_word_start + tile_words];
+            let tile_sel = count_tile_mask_bits(tile_mask, tile_len);
+            if tile_sel > 0 {
+                let tile_start = range.start + narrow::<u32, _>(tile_rel);
+                let tile_end = tile_start + narrow::<u32, _>(tile_len);
+                has_outlined |= self.mask_views_tile_step(
+                    (fp, lens),
+                    (tile_start..tile_end, tile_mask, tile_sel, TILE_MAX_BYTES),
+                    (buffer_id, inline_only),
+                    &mut scratch,
+                    (output, out_views),
+                )?;
+            }
+            tile_rel += tile_len;
+        }
+        debug_assert_eq!(out_views.len(), selected_count);
+        if !has_outlined {
+            output.clear();
+        }
+        Ok(has_outlined)
+    }
+
+    fn mask_views_tile_step(
+        &self,
+        (fp, lens): (FramedPage<'_>, IndexedPackedU32<'_>),
+        (tile_range, tile_mask, tile_sel, tile_max_bytes): (Range<u32>, &[u64], usize, usize),
+        (buffer_id, inline_only): (u32, bool),
+        scratch: &mut MaskViewsTileScratch,
+        (output, out_views): (&mut Vec<u8>, &mut Vec<u128>),
+    ) -> Result<bool, FrseError> {
+        let tile_len = (tile_range.end - tile_range.start) as usize;
+        if tile_sel == tile_len {
+            let cp = fp.const_prefix();
+            if inline_only {
+                self.range(tile_range, &mut scratch.tile_data, &mut scratch.tile_offs)?;
+                let _ = push_views_from_tile(
+                    &scratch.tile_data,
+                    &scratch.tile_offs,
+                    cp,
+                    (0, buffer_id),
+                    false,
+                    out_views,
+                );
+                return Ok(false);
+            }
+            let base = output.len();
+            self.append_range(tile_range, output, &mut scratch.tile_offs)?;
+            return Ok(push_views_from_tile(
+                &output[base..],
+                &scratch.tile_offs,
+                cp,
+                (narrow(base), buffer_id),
+                false,
+                out_views,
+            ));
+        }
+        let tile_bytes = (lens.offset_at(tile_range.end as usize)
+            - lens.offset_at(tile_range.start as usize)) as usize;
+        if tile_sel.saturating_mul(4) >= tile_len && tile_bytes <= tile_max_bytes {
+            self.range(tile_range, &mut scratch.tile_data, &mut scratch.tile_offs)?;
+            return compact_masked_tile_views(
+                (&scratch.tile_data, &scratch.tile_offs),
+                (tile_mask, tile_len),
+                (buffer_id, inline_only),
+                output,
+                out_views,
+            );
+        }
+        collect_tile_ids(
+            tile_range.start,
+            tile_mask,
+            tile_len,
+            &mut scratch.sparse_ids,
+        );
+        decode_indices_views_framed_append(
+            fp,
+            &scratch.sparse_ids,
+            buffer_id,
+            inline_only,
+            output,
+            out_views,
+        )
+    }
+
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
     ///
     /// Returns `Ok(true)` if `row_id` is non-null (writing its bytes into `output`), or
@@ -749,6 +948,23 @@ impl WholeDictView<'_> {
         Ok(())
     }
 
+    /// Gather-decode arbitrary `dictionary_ids` from the embedded dictionary page into flat
+    /// `output` and cumulative `offsets` (`dictionary_ids.len() + 1` entries starting at `0`),
+    /// hoisting dictionary section/table setup once across the batch.
+    ///
+    /// # Errors
+    /// Returns [`FrseError::IdOutOfBounds`] if any id is `>= self.dictionary_count()`, or
+    /// [`FrseError::OffsetOverflow`] if the gathered bytes exceed `u32::MAX`.
+    #[inline]
+    pub fn gather_dictionary_entries(
+        &self,
+        dictionary_ids: &[u32],
+        output: &mut Vec<u8>,
+        offsets: &mut Vec<u32>,
+    ) -> Result<(), FrseError> {
+        PageDecoder::new(self.dict_page).indices(dictionary_ids, output, offsets)
+    }
+
     /// Visit every `(id, entry)` in ascending ID order.
     ///
     /// # Panics
@@ -799,6 +1015,12 @@ impl WholeDictView<'_> {
 struct RangeOut<'a> {
     output: &'a mut [u8],
     row_offsets: &'a mut [u32],
+}
+
+struct MaskViewsTileScratch {
+    tile_data: Vec<u8>,
+    tile_offs: Vec<u32>,
+    sparse_ids: Vec<u32>,
 }
 
 /// Resize `vec` to `len` zeroed `u32`s using `alloc_zeroed` (`vec![0u32; len]`) when `vec` has no

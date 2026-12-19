@@ -1,5 +1,5 @@
-use super::PageDecoder;
 use super::single_row::{RowTargets, decode_framed_targets};
+use super::{PageDecoder, unpack_all_offsets};
 use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
@@ -53,6 +53,24 @@ pub(super) fn decode_indices_whole_dict(
 
     if let (Some(flat_bytes), _) = wd.flat_payload() {
         let dict_row_lens = wd.dict_row_lens()?;
+        if row_ids.len() >= (dict_count / 4).max(16) {
+            let mut offsets = Vec::new();
+            let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
+            return gather_whole_dict_ids(
+                validity,
+                ids_view,
+                row_ids,
+                output,
+                row_offsets,
+                |did, out| {
+                    let i = did as usize;
+                    let entry = &flat_bytes[offsets[i] as usize..offsets[i + 1] as usize];
+                    let next = checked_next_offset(out.len(), entry.len())?;
+                    out.extend_from_slice(entry);
+                    Ok(next)
+                },
+            );
+        }
         return gather_whole_dict_ids(
             validity,
             ids_view,
@@ -69,7 +87,11 @@ pub(super) fn decode_indices_whole_dict(
     }
 
     let dict_page = wd.dict_page();
-    if row_ids.len() >= (dict_count / 2).max(32) {
+    // Bulk-decoding a compressed dictionary in SIMD runs ~5–10 GB/s, whereas random-accessing
+    // `dict_count / 8` entries touches >99.9% of 64-entry groups and ~88% of 16-entry Delta16
+    // groups. Below that threshold, hoist `decode_framed_targets` once over the gathered dict IDs
+    // so `SymbolTable` / section views are opened once instead of per row.
+    if row_ids.len() >= (dict_count / 8).max(32) {
         let mut dict_data = Vec::new();
         let mut dict_offsets = Vec::new();
         PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
@@ -89,23 +111,60 @@ pub(super) fn decode_indices_whole_dict(
         );
     }
 
-    let dict_row_lens = wd.dict_row_lens()?;
-    gather_whole_dict_ids(
+    decode_indices_whole_dict_sparse_compressed(
+        wd,
         validity,
         ids_view,
         row_ids,
         output,
         row_offsets,
-        |did, out| {
-            let entry_len = dict_row_lens.value_at(did as usize) as usize;
-            let next = checked_next_offset(out.len(), entry_len)?;
-            if entry_len > 0 {
-                let base = out.len();
-                out.resize(base + entry_len, 0);
-                let _ =
-                    PageDecoder::new(dict_page).row_into(did, &mut out[base..base + entry_len])?;
+    )
+}
+
+fn decode_indices_whole_dict_sparse_compressed(
+    wd: WholeDictPage<'_>,
+    validity: PageValidity<'_>,
+    ids_view: MiniBlockIdsView<'_>,
+    row_ids: &[u32],
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+) -> Result<(), FrseError> {
+    let dict_fp = wd.dict_framed();
+    let dict_row_lens = wd.dict_row_lens()?;
+    let dict_plens = dict_fp.delta16_prefix_lens()?;
+    let base_len = output.len();
+    let offsets_start = row_offsets.len() - 1;
+    let mut dict_ids = Vec::with_capacity(row_ids.len());
+    let mut pos = base_len;
+    for_each_whole_dict_id(validity, ids_view, row_ids, |did| {
+        match did {
+            Some(did) => {
+                dict_ids.push(did);
+                let entry_len = dict_row_lens.value_at(did as usize) as usize;
+                let next = checked_next_offset(pos, entry_len)?;
+                pos = next as usize;
+                row_offsets.push(next);
             }
-            Ok(next)
+            None => {
+                dict_ids.push(0);
+                row_offsets.push(narrow(pos));
+            }
+        }
+        Ok(())
+    })?;
+    let total_bytes = pos - base_len;
+    if total_bytes == 0 {
+        return Ok(());
+    }
+    output.resize(base_len + total_bytes, 0);
+    decode_framed_targets(
+        dict_fp,
+        dict_row_lens,
+        dict_plens,
+        RowTargets::Gather {
+            row_ids: &dict_ids,
+            offsets: &row_offsets[offsets_start..],
+            output,
         },
     )
 }

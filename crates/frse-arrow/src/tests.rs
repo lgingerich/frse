@@ -1719,3 +1719,242 @@ fn forged_open_trusted_all_ascii_flag_still_validates_utf8() {
     assert!(trusted.take_to_string_array(&[17]).is_err());
     assert!(trusted.take_to_string_view_array(&[17]).is_err());
 }
+
+/// Every inline ByteView length `0..=12` and out-of-line cutoff `13..=20` roundtrips cleanly both
+/// in the middle of the buffer (16B padded load) and at the unpadded tail (`< 16 B` remaining).
+#[test]
+fn build_views_inline_lengths_0_to_12_middle_and_tail_roundtrip() {
+    let codec = FrseCodec::default();
+    let all_lengths: Vec<String> = (0..=20)
+        .map(|len| {
+            (0..len)
+                .map(|j| char::from(b'a' + u8::try_from(j % 26).expect("fits")))
+                .collect()
+        })
+        .collect();
+    // Test each length as the final row in a block (exercising the unpadded tail path).
+    for final_len in 0..=20 {
+        let mut rows: Vec<&str> = all_lengths.iter().map(String::as_str).collect();
+        rows.push(all_lengths[final_len].as_str());
+        let arr = StringArray::from(rows.clone());
+        let block = codec.encode_arrow(&arr).unwrap();
+        let views = block.to_string_view_array().unwrap();
+        let expected: Vec<Option<&str>> = rows.iter().map(|&s| Some(s)).collect();
+        assert_string_views_match(&views, &expected);
+        let bin_views = block.to_binary_view_array().unwrap();
+        assert!(bin_views.iter().eq(rows.iter().map(|s| Some(s.as_bytes()))));
+    }
+}
+
+/// `WholeDictionary` `mask_to_string_view_array` / `mask_to_binary_view_array` across high
+/// selectivity (50%, 100%), compacted-unpacked-offsets (`dict_count / 32 <= sel < dict_count / 2`),
+/// and ultra-low selectivity (`< dict_count / 32`), on both flat and compressed dictionaries.
+#[test]
+fn whole_dictionary_mask_views_across_selectivities_flat_and_compressed() {
+    let codec = FrseCodec::default();
+    // Flat dictionary: ~128 distinct short/medium entries across 2048 rows.
+    let flat_owned: Vec<Option<String>> = (0..2048)
+        .map(|i| match i % 29 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some(format!("in_{:02}", i % 16)),
+            _ => Some(format!("flat_dict_entry_{:03}_suffix_payload", i % 128)),
+        })
+        .collect();
+    // Compressed dictionary: ~256 distinct long structured entries across 4096 rows.
+    let comp_owned: Vec<Option<String>> = (0..4096)
+        .map(|i| match i % 31 {
+            0 => None,
+            1 => Some("short_val".to_string()),
+            _ => Some(format!(
+                "https://warehouse.example.org/region=us-east-1/tenant={:03}/partition={:03}/item=value",
+                (i % 256) / 16,
+                i % 256
+            )),
+        })
+        .collect();
+
+    for owned in [&flat_owned, &comp_owned] {
+        let expected: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();
+        let block = codec
+            .encode_arrow(&StringArray::from(expected.clone()))
+            .unwrap();
+        assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+        let row_count = owned.len();
+        let words = row_count.div_ceil(64);
+
+        // Selectivities: ultra-low (~2 rows), compacted-unpacked (~20 rows), 50%, 100%.
+        let mut ultra_low = vec![0u64; words];
+        ultra_low[0] = 0b101;
+        let mut compacted_mid = vec![0u64; words];
+        for r in (0..row_count).step_by(row_count / 24) {
+            compacted_mid[r >> 6] |= 1u64 << (r & 63);
+        }
+        let half = vec![0x5555_5555_5555_5555u64; words];
+        let full = vec![u64::MAX; words];
+
+        for mask in [&ultra_low, &compacted_mid, &half, &full] {
+            let masked_str = block.mask_to_string_array(mask).unwrap();
+            let masked_exp: Vec<Option<&str>> = masked_str.iter().collect();
+            let masked_views = block.mask_to_string_view_array(mask).unwrap();
+            assert_string_views_match(&masked_views, &masked_exp);
+            let masked_bin_views = block.mask_to_binary_view_array(mask).unwrap();
+            assert!(
+                masked_bin_views
+                    .iter()
+                    .eq(masked_exp.iter().map(|o| o.map(str::as_bytes)))
+            );
+        }
+    }
+}
+
+fn sample_multibyte_rows(count: usize, modulo: Option<usize>) -> Vec<String> {
+    let cjk = [
+        "列式存储引擎高效压缩多字节字符串数据",
+        "東京データセンターのリアルタイム分析基盤",
+        "高速な文字列圧縮フォーマットのベンチマーク結果",
+    ];
+    let arabic = [
+        "محرك التخزين العمودي يضغط النصوص بسرعة فائقة",
+        "تحليل البيانات في الوقت الفعلي مع الوصول العشوائي",
+    ];
+    let emojis = ["🚀🔥⚡", "📊📈💾", "🦀⚙️🏎️"];
+    (0..count)
+        .map(|i| {
+            let suffix = modulo.map_or(i, |m| i % m);
+            format!(
+                "{} — {} {} [{}]",
+                cjk[i % cjk.len()],
+                arabic[i % arabic.len()],
+                emojis[i % emojis.len()],
+                suffix
+            )
+        })
+        .collect()
+}
+
+/// Framed multibyte UTF-8 (`Direct + Symbol`) roundtrips across all Arrow decoders, while split
+/// multi-byte codepoints across row boundaries are strictly rejected.
+#[test]
+fn multibyte_utf8_framed_symbol_roundtrip_and_split_rejection() {
+    let framed_codec =
+        FrseCodec::with_config(frse::CodecConfig::default().with_whole_dictionary(false));
+    let framed_rows = sample_multibyte_rows(1024, None);
+    let framed_arr = StringArray::from(framed_rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let framed_buf = framed_codec.encode_arrow(&framed_arr).unwrap();
+    let framed_exp: Vec<Option<&str>> = framed_rows.iter().map(|s| Some(s.as_str())).collect();
+
+    assert_eq!(framed_buf.to_string_array().unwrap(), framed_arr);
+    assert_string_views_match(&framed_buf.to_string_view_array().unwrap(), &framed_exp);
+    assert_string_views_match(
+        &framed_buf.range_to_string_view_array(100..600).unwrap(),
+        &framed_exp[100..600],
+    );
+    let take_ids: Vec<u32> = (0..1024u32).step_by(16).collect();
+    let take_exp: Vec<Option<&str>> = take_ids
+        .iter()
+        .map(|&i| Some(framed_rows[i as usize].as_str()))
+        .collect();
+    assert!(
+        framed_buf
+            .take_to_string_array(&take_ids)
+            .unwrap()
+            .iter()
+            .eq(take_exp.iter().copied())
+    );
+    assert_string_views_match(
+        &framed_buf.take_to_string_view_array(&take_ids).unwrap(),
+        &take_exp,
+    );
+    let mask50 = vec![0x5555_5555_5555_5555u64; 16];
+    let mask_exp: Vec<Option<&str>> = (0..1024)
+        .step_by(2)
+        .map(|i| Some(framed_rows[i].as_str()))
+        .collect();
+    assert!(
+        framed_buf
+            .mask_to_string_array(&mask50)
+            .unwrap()
+            .iter()
+            .eq(mask_exp.iter().copied())
+    );
+    assert_string_views_match(
+        &framed_buf.mask_to_string_view_array(&mask50).unwrap(),
+        &mask_exp,
+    );
+
+    // Split multi-byte codepoints across row boundaries on Framed Symbol MUST be rejected.
+    let mut split_rows: Vec<Vec<u8>> = framed_rows
+        .iter()
+        .take(256)
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    let euro = "€".as_bytes(); // [0xE2, 0x82, 0xAC]
+    split_rows[50] = [b"prefix_split_".as_slice(), &euro[..2]].concat();
+    split_rows[51] = [&euro[2..], b"_suffix_split"].concat();
+    let split_arr = BinaryArray::from_iter_values(split_rows.iter().map(Vec::as_slice));
+    let split_buf = framed_codec.encode_arrow(&split_arr).unwrap();
+    assert!(!split_buf.as_page().is_validated_utf8());
+    assert!(matches!(
+        split_buf.to_string_array(),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+    assert!(matches!(
+        split_buf.to_string_view_array(),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+    assert!(matches!(
+        split_buf.mask_to_string_view_array(&[u64::MAX; 4]),
+        Err(FrseArrowError::Arrow(ArrowError::InvalidArgumentError(_)))
+    ));
+}
+
+/// Compressed `WholeDictionary` multibyte UTF-8 roundtrips across full, sparse `take`, and
+/// medium `take` decoders.
+#[test]
+fn multibyte_utf8_compressed_whole_dictionary_take_and_views() {
+    let wd_codec = FrseCodec::default();
+    let wd_rows: Vec<String> = (0..4096)
+        .map(|i| {
+            let k = i % 160;
+            format!(
+                "東京データセンター/分区={:02}/項目={:03} — محرك التخزين العمودي 🚀🔥⚡ [payload_{:03}_{:03}]",
+                k / 16,
+                k,
+                k,
+                (k * 7) % 97
+            )
+        })
+        .collect();
+    let wd_arr = StringArray::from(wd_rows.iter().map(String::as_str).collect::<Vec<_>>());
+    let wd_buf = wd_codec.encode_arrow(&wd_arr).unwrap();
+    assert_eq!(wd_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert!(
+        wd_buf
+            .as_page()
+            .whole_dictionary()
+            .unwrap()
+            .dictionary_data()
+            .is_none(),
+        "dictionary page should be compressed"
+    );
+    assert_eq!(wd_buf.to_string_array().unwrap(), wd_arr);
+    let wd_exp: Vec<Option<&str>> = wd_rows.iter().map(|s| Some(s.as_str())).collect();
+    assert_string_views_match(&wd_buf.to_string_view_array().unwrap(), &wd_exp);
+    // Sparse take (< dict_count / 8) and medium take (>= dict_count / 8).
+    for step in [256usize, 32] {
+        let ids: Vec<u32> = (0..4096u32).step_by(step).collect();
+        let exp: Vec<Option<&str>> = ids
+            .iter()
+            .map(|&i| Some(wd_rows[i as usize].as_str()))
+            .collect();
+        assert!(
+            wd_buf
+                .take_to_string_array(&ids)
+                .unwrap()
+                .iter()
+                .eq(exp.iter().copied())
+        );
+        assert_string_views_match(&wd_buf.take_to_string_view_array(&ids).unwrap(), &exp);
+    }
+}

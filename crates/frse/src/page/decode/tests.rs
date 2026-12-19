@@ -159,7 +159,7 @@ fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
     let mut plens_ok = Vec::new();
     write_indexed_packed(&[0u32, 0, 5, 4][..], &mut plens_ok);
     let plens_ok = IndexedPackedU32::open_trusted(&plens_ok, 4).unwrap();
-    let (rows, bytes, suf) = unpack_delta16_view_tile_meta(
+    let (rows, bytes, suf, all_outlined) = unpack_delta16_view_tile_meta(
         row_lens,
         plens_ok,
         4,
@@ -168,5 +168,205 @@ fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
         &mut tile_plens,
     )
     .unwrap();
-    assert_eq!((rows, bytes, suf), (4, 30, 6 + 3));
+    assert_eq!((rows, bytes, suf, all_outlined), (4, 30, 6 + 3, false));
+
+    // Case 4: every row > 12 bytes sets `all_outlined = true`.
+    let mut long_rlens_wire = Vec::new();
+    write_indexed_packed(&[13u32, 20, 15, 32][..], &mut long_rlens_wire);
+    let long_rlens = IndexedPackedU32::open_trusted(&long_rlens_wire, 4).unwrap();
+    let (long_rows, long_bytes, long_suf, long_all_outlined) = unpack_delta16_view_tile_meta(
+        long_rlens,
+        plens_ok,
+        4,
+        0..4,
+        &mut tile_rlens,
+        &mut tile_plens,
+    )
+    .unwrap();
+    assert_eq!(
+        (long_rows, long_bytes, long_suf, long_all_outlined),
+        (4, 80, 9 + 16 + 6 + 24, true)
+    );
+}
+
+fn materialize_german_views(data: &[u8], views: &[u128], has_outlined: bool) -> Vec<Vec<u8>> {
+    if !has_outlined {
+        assert!(data.is_empty(), "inline-only views must clear data buffer");
+    }
+    views
+        .iter()
+        .map(|&v| {
+            let b = v.to_le_bytes();
+            let len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            if len <= 12 {
+                assert!(
+                    b[4 + len..].iter().all(|&pad| pad == 0),
+                    "inline view trailing padding must be zero"
+                );
+                b[4..4 + len].to_vec()
+            } else {
+                assert!(has_outlined, "outlined view requires has_outlined == true");
+                let buf_idx = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+                let off = u32::from_le_bytes([b[12], b[13], b[14], b[15]]) as usize;
+                assert_eq!(buf_idx, 7, "buffer_id must propagate");
+                assert_eq!(&b[4..8], &data[off..off + 4], "4B prefix must match");
+                data[off..off + len].to_vec()
+            }
+        })
+        .collect()
+}
+
+fn build_mask_view_datasets(row_count: usize) -> Vec<Vec<Vec<u8>>> {
+    vec![
+        (0..row_count)
+            .map(|i| {
+                format!(
+                    "https://logs.example.com/service={:02}/req={i:06}/status={}",
+                    i % 7,
+                    if i % 5 == 0 { "ok" } else { "retry" }
+                )
+                .into_bytes()
+            })
+            .collect(),
+        (0..row_count)
+            .map(|i| format!("{:010x}", (i as u64).wrapping_mul(2_654_435_761)).into_bytes())
+            .collect(),
+        (0..row_count)
+            .map(|i| match i % 5 {
+                0 => Vec::new(),
+                1 => format!("k{i:03}").into_bytes(),
+                2 => b"exact12bytes".to_vec(),
+                3 => b"exact13bytes!".to_vec(),
+                _ => format!("long_mixed_payload_{i:05}_with_extra_tail").into_bytes(),
+            })
+            .collect(),
+        (0..row_count)
+            .map(|i| {
+                format!("region_cluster_partition_{:02}_primary_endpoint", i % 19).into_bytes()
+            })
+            .collect(),
+    ]
+}
+
+#[test]
+fn mask_views_matches_mask_across_modes_selectivities_and_mixed_tiles() {
+    use crate::{CodecConfig, EncodeInput, FrseCodec};
+
+    let row_count = 1024usize;
+    let datasets = build_mask_view_datasets(row_count);
+    let mut validity = vec![0xFFu8; row_count.div_ceil(8)];
+    for i in (0..row_count).step_by(13) {
+        validity[i >> 3] &= !(1u8 << (i & 7));
+    }
+    let masks: Vec<Vec<u64>> = vec![
+        vec![0u64; 16],
+        vec![0x0000_0000_0000_0005u64; 16],
+        vec![0x5555_5555_5555_5555u64; 16],
+        vec![u64::MAX; 16],
+        vec![
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0xFFFF_0000_FFFF_0000,
+            0x0F0F_0F0F_0F0F_0F0F,
+            1,
+            0,
+            0,
+            0,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ];
+    let codec = FrseCodec::with_config(CodecConfig::default());
+    for rows in &datasets {
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        for with_nulls in [false, true] {
+            let input = if with_nulls {
+                EncodeInput::slices(&refs).with_validity(&validity)
+            } else {
+                EncodeInput::slices(&refs)
+            };
+            let buf = codec.encode_with(input).expect("encode");
+            let page = buf.as_page();
+            for mask in &masks {
+                let (mut ref_data, mut ref_offs) = (Vec::new(), Vec::new());
+                page.decode()
+                    .mask(mask, &mut ref_data, &mut ref_offs)
+                    .expect("mask");
+                let expected: Vec<Vec<u8>> = ref_offs
+                    .windows(2)
+                    .map(|w| ref_data[w[0] as usize..w[1] as usize].to_vec())
+                    .collect();
+                let (mut view_data, mut views) = (Vec::new(), Vec::new());
+                let has_outlined = page
+                    .decode()
+                    .mask_views(mask, 7, &mut view_data, &mut views)
+                    .expect("mask_views");
+                assert_eq!(
+                    materialize_german_views(&view_data, &views, has_outlined),
+                    expected
+                );
+                if has_outlined {
+                    assert_eq!(view_data, ref_data);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn is_validated_utf8_and_narrow_id_unpack_contracts() {
+    use crate::{AnchorMode, CodecConfig, FrseCodec, FrsePage};
+
+    let codec = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
+    // Pure multibyte UTF-8 rows (`Direct + Symbol` or `Delta16 + Symbol`).
+    let utf8_rows: Vec<String> = (0..512)
+        .map(|i| {
+            format!(
+                "東京データセンター_{:02} — 🚀🔥⚡ [{}]",
+                i % 4,
+                (i * 37) % 509
+            )
+        })
+        .collect();
+    let utf8_refs: Vec<&[u8]> = utf8_rows.iter().map(String::as_bytes).collect();
+    let utf8_buf = codec.encode(&utf8_refs).expect("encode utf8");
+    let trusted = FrsePage::open_trusted(utf8_buf.as_bytes()).expect("open_trusted");
+    // `open_trusted` must NEVER report `is_validated_utf8() == true`.
+    assert!(!trusted.is_validated_utf8());
+
+    // Invalid UTF-8 page must NEVER report `is_validated_utf8() == true`.
+    let mut bad_rows: Vec<Vec<u8>> = utf8_rows.iter().map(|s| s.as_bytes().to_vec()).collect();
+    bad_rows[123].push(0xFF);
+    let bad_refs: Vec<&[u8]> = bad_rows.iter().map(Vec::as_slice).collect();
+    let bad_buf = codec.encode(&bad_refs).expect("encode bad");
+    assert!(!bad_buf.as_page().is_validated_utf8());
+
+    // WholeDictionary `unpack_ids_u8_range` and `unpack_ids_u16_range`.
+    let wd_codec = FrseCodec::default();
+    let wd_rows: Vec<String> = (0..600)
+        .map(|i| format!("dict_value_entry_long_{:03}", i % 40))
+        .collect();
+    let wd_refs: Vec<&[u8]> = wd_rows.iter().map(String::as_bytes).collect();
+    let wd_buf = wd_codec.encode(&wd_refs).expect("encode wd");
+    assert_eq!(wd_buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    let wd = wd_buf.as_page().whole_dictionary().expect("wd");
+    let mut ids_u32 = vec![0u32; 600];
+    let mut ids_u8 = vec![0u8; 600];
+    let mut ids_u16 = vec![0u16; 600];
+    wd.unpack_ids_range(17..583, &mut ids_u32[..566])
+        .expect("u32");
+    wd.unpack_ids_u8_range(17..583, &mut ids_u8[..566])
+        .expect("u8");
+    wd.unpack_ids_u16_range(17..583, &mut ids_u16[..566])
+        .expect("u16");
+    for i in 0..566 {
+        assert_eq!(u32::from(ids_u8[i]), ids_u32[i]);
+        assert_eq!(u32::from(ids_u16[i]), ids_u32[i]);
+    }
 }
