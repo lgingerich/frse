@@ -1888,6 +1888,7 @@ impl<'a> MiniBlockIdsView<'a> {
         bits & active_bits
     }
 
+    #[inline(always)]
     fn filter_groups_with(
         &self,
         active_rows: ActiveRows<'_>,

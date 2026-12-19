@@ -542,6 +542,26 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
         Self { needle, plan }
     }
 
+    /// First byte offset of the prepared needle inside `haystack`, or `None`, reusing an
+    /// already-dispatched SIMD token `simd` to avoid nested runtime dispatch.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn find_with_simd<S: Simd>(&self, simd: S, haystack: &[u8]) -> Option<usize> {
+        let needle_len = self.needle.len();
+        if needle_len > haystack.len() {
+            return None;
+        }
+        if haystack.len() >= SIMD_SUBSTRING_HAYSTACK_LEN_MIN && needle_len != 0 {
+            return SimdSubstringScanner::<_, IGNORE_ASCII_CASE>::from_plan(
+                simd,
+                self.needle,
+                self.plan,
+            )
+            .find(haystack);
+        }
+        find_with_strategy::<IGNORE_ASCII_CASE>(haystack, self.needle, self.plan.strategy)
+    }
+
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
     #[inline]
     #[must_use]
@@ -742,7 +762,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     }
 
     /// Preload SIMD search registers reusing a precomputed [`NeedlePlan`].
-    #[inline]
+    #[inline(always)]
     fn from_plan(simd: S, needle: &'a [u8], plan: NeedlePlan) -> Self {
         assert!(
             !needle.is_empty(),

@@ -44,7 +44,7 @@ pub(super) fn unpack_direct_radix_res_lens<'a>(
 
 /// Scan a single L1-hot group buffer of decoded rows with one flat SIMD substring search,
 /// rejecting matches that straddle row boundaries.
-#[inline]
+#[inline(always)]
 fn scan_tiled_group_contains(
     group_buf: &[u8],
     total_len: usize,
@@ -284,7 +284,7 @@ impl FramedScan<'_> {
                             simd,
                             (ctx, step),
                             &needle_simd,
-                            |row| needle_simd.verify_row(row, res_len, target, alphabet),
+                            |row| needle_simd.verify_row(simd, row, res_len, target, alphabet),
                             out,
                         );
                     } else {
@@ -866,7 +866,12 @@ impl FramedScan<'_> {
             self.filter_contains_direct_radix_clean::<IGNORE_ASCII_CASE>(
                 ctx, lens, min_len, needle, out,
             );
-            self.patch_page_exceptions(ctx.exceptions, out, |raw| exc_finder.contains(raw));
+            if ctx.exceptions.is_some() {
+                dispatch!(Level::new(), simd => {
+                    let scanner = exc_finder.scanner(simd);
+                    self.patch_page_exceptions(ctx.exceptions, out, |raw| scanner.contains(raw));
+                });
+            }
         })
     }
 }

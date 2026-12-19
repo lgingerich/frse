@@ -20,6 +20,8 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 // General Framed row scanner (`Direct` and in-place-chaining `Delta16`)
 // ================================================================================================
 
+type DynRowMatcher<'a> = RowMatcher<&'a mut dyn FnMut(&[u8]) -> bool>;
+
 pub(super) struct RowMatcher<P> {
     lens: LenRange,
     row_buf: Vec<u8>,
@@ -310,7 +312,23 @@ impl FramedScan<'_> {
         self,
         out: &mut [u64],
         len_range: LenRange,
-        pred: impl FnMut(&[u8]) -> bool,
+        mut pred: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), FrseError> {
+        dispatch!(Level::new(), simd => {
+            self.filter_rows_simd(simd, out, len_range, &mut pred)
+        })
+    }
+
+    /// Type-erased decoded-row fallback reusing an already-dispatched `simd` token, eliminating
+    /// nested `dispatch!` (`L × L`) fan-out and monomorphizing the decoded fallback once per SIMD
+    /// level instead of once per predicate closure.
+    #[inline(never)]
+    pub(super) fn filter_rows_simd<S: fearless_simd::Simd>(
+        self,
+        simd: S,
+        out: &mut [u64],
+        len_range: LenRange,
+        pred: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         let plens = self.fp.delta16_prefix_lens()?;
@@ -328,33 +346,51 @@ impl FramedScan<'_> {
             ResidualLayout::Symbol {
                 symbol_table,
                 payload,
-            } => self.filter_symbol(lens, plens, (symbol_table, payload), out, &mut matcher),
-            ResidualLayout::Radix { .. } => self.filter_radix(lens, plens, out, &mut matcher),
+            } => self.filter_symbol(
+                simd,
+                (lens, plens),
+                (symbol_table, payload),
+                out,
+                &mut matcher,
+            ),
+            ResidualLayout::Radix { .. } => self.filter_radix(simd, lens, plens, out, &mut matcher),
             ResidualLayout::RowLz { payload } => {
                 self.filter_row_lz(lens, plens, payload, out, &mut matcher)
             }
         }
     }
 
-    fn filter_symbol<P: FnMut(&[u8]) -> bool>(
+    fn filter_symbol<S: fearless_simd::Simd>(
+        self,
+        simd: S,
+        (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
+        (symbol_table, payload): (SectionSpan, SectionSpan),
+        out: &mut [u64],
+        matcher: &mut DynRowMatcher<'_>,
+    ) -> Result<(), FrseError> {
+        if let Some(plens) = plens
+            && self.should_use_tiled_symbol_scan()
+        {
+            return self.filter_delta16_symbol_tiled_in_place_simd(
+                simd,
+                (symbol_table, payload),
+                (plens, matcher.lens),
+                out,
+                matcher.pred,
+            );
+        }
+        self.filter_symbol_untiled(lens, plens, (symbol_table, payload), out, matcher)
+    }
+
+    #[inline(never)]
+    fn filter_symbol_untiled(
         self,
         lens: IndexedPackedU32<'_>,
         plens: Option<IndexedPackedU32<'_>>,
         (symbol_table, payload): (SectionSpan, SectionSpan),
         out: &mut [u64],
-        matcher: &mut RowMatcher<P>,
+        matcher: &mut DynRowMatcher<'_>,
     ) -> Result<(), FrseError> {
-        if let Some(plens) = plens
-            && self.should_use_tiled_symbol_scan()
-        {
-            return self.filter_delta16_symbol_tiled_in_place(
-                (symbol_table, payload),
-                plens,
-                matcher.lens,
-                out,
-                &mut matcher.pred,
-            );
-        }
         let sym_view = self.fp.symbol_view(payload)?;
         let cp = self.fp.const_prefix();
         self.fp.with_symbol_table(symbol_table, |table| {
@@ -389,13 +425,14 @@ impl FramedScan<'_> {
         Ok(())
     }
 
-    fn filter_row_lz<P: FnMut(&[u8]) -> bool>(
+    #[inline(never)]
+    fn filter_row_lz(
         self,
         lens: IndexedPackedU32<'_>,
         plens: Option<IndexedPackedU32<'_>>,
         payload: SectionSpan,
         out: &mut [u64],
-        matcher: &mut RowMatcher<P>,
+        matcher: &mut DynRowMatcher<'_>,
     ) -> Result<(), FrseError> {
         let lz_view = self.fp.row_lz_view(payload)?;
         let cp = self.fp.const_prefix();
@@ -725,13 +762,14 @@ impl FramedScan<'_> {
         Ok(true)
     }
 
-    fn filter_raw<P: FnMut(&[u8]) -> bool>(
+    #[inline(never)]
+    fn filter_raw(
         self,
         lens: IndexedPackedU32<'_>,
         plens: Option<IndexedPackedU32<'_>>,
         payload: SectionSpan,
         out: &mut [u64],
-        matcher: &mut RowMatcher<P>,
+        matcher: &mut DynRowMatcher<'_>,
     ) -> Result<(), FrseError> {
         let raw_view = self.fp.raw_view(payload)?;
         let cp = self.fp.const_prefix();
@@ -770,12 +808,14 @@ impl FramedScan<'_> {
         Ok(())
     }
 
-    fn try_scan_radix_const_len<P: FnMut(&[u8]) -> bool>(
+    #[inline(never)]
+    fn try_scan_radix_const_len<S: fearless_simd::Simd>(
         self,
+        simd: S,
         ctx: RadixGroupCtx<'_>,
         lens: IndexedPackedU32<'_>,
         out: &mut [u64],
-        matcher: &mut RowMatcher<P>,
+        matcher: &mut DynRowMatcher<'_>,
     ) -> bool {
         if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
             return false;
@@ -801,124 +841,150 @@ impl FramedScan<'_> {
         if !ctx.cp.is_empty() {
             matcher.row_buf[..plen].copy_from_slice(ctx.cp);
         }
-        dispatch!(Level::new(), simd => {
-            let regs = RadixRegs::load(simd, ctx.meta);
-            for (g, out_word) in self.groups(out) {
-                let mut active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let group_off = u32::try_from(ctx.radix_view.group_packed_offset(g))
-                    .expect("group packed offset fits u32");
-                let base = g * PACKED_GROUP_SIZE;
-                let mut bits = 0u64;
-                while active != 0 {
-                    let lane = active.trailing_zeros() as usize;
-                    active &= active - 1;
-                    let ps =
-                        group_off + u32::try_from(lane).expect("lane < 64 fits u32") * step_u32;
-                    let row = RadixRow {
-                        id: u32::try_from(base + lane).expect("row_id < num_rows fits in u32"),
-                        span: (ps, ps + step_u32),
-                        res_len: res_len_u32,
-                    };
-                    regs.decode_row(simd, ctx, row, &mut matcher.row_buf[plen..]);
-                    if (matcher.pred)(&matcher.row_buf[..rlen]) {
-                        bits |= 1u64 << lane;
-                    }
-                }
-                *out_word = bits;
-            }
-        });
-        true
-    }
-
-    fn filter_radix<P: FnMut(&[u8]) -> bool>(
-        self,
-        lens: IndexedPackedU32<'_>,
-        plens: Option<IndexedPackedU32<'_>>,
-        out: &mut [u64],
-        matcher: &mut RowMatcher<P>,
-    ) -> Result<(), FrseError> {
-        self.fp.with_radix_ctx(|ctx| {
-            let mut rbuf = RadixGroupBuf::new();
-            if plens.is_some() {
-                for (g, out_word) in self.groups(out) {
-                    let active = self.active_word(g);
-                    if active == 0 {
-                        continue;
-                    }
-                    let glen = rbuf.unpack(ctx, g, lens, plens);
-                    let base = g * PACKED_GROUP_SIZE;
-                    *out_word =
-                        matcher.scan_delta16_word(active, glen, ctx.cp, &rbuf.lens, |lane, dst| {
-                            ctx.decode_row_prefix(base + lane, rbuf.spans[lane], dst);
-                        });
-                }
-                return;
-            }
-            if self.try_scan_radix_const_len(ctx, lens, out, matcher) {
-                return;
-            }
-            dispatch!(Level::new(), simd => {
+        simd.vectorize(
+            #[inline(always)]
+            || {
                 let regs = RadixRegs::load(simd, ctx.meta);
                 for (g, out_word) in self.groups(out) {
                     let mut active = self.active_word(g);
                     if active == 0 {
                         continue;
                     }
-                    let _ = rbuf.unpack(ctx, g, lens, None);
+                    let group_off = u32::try_from(ctx.radix_view.group_packed_offset(g))
+                        .expect("group packed offset fits u32");
                     let base = g * PACKED_GROUP_SIZE;
                     let mut bits = 0u64;
                     while active != 0 {
                         let lane = active.trailing_zeros() as usize;
                         active &= active - 1;
-                        let rlen_u32 = rbuf.lens.rlens[lane];
-                        if !matcher.lens.matches(rlen_u32) {
-                            continue;
-                        }
-                        let rlen = rlen_u32 as usize;
-                        let matched = if rlen == 0 {
-                            (matcher.pred)(b"")
-                        } else {
-                            let pref = ctx.cp;
-                            if rlen == pref.len() {
-                                (matcher.pred)(pref)
-                            } else {
-                                if matcher.row_buf.len() < rlen + 64 {
-                                    matcher.row_buf.resize(rlen + 64, 0);
-                                }
-                                if !pref.is_empty() {
-                                    matcher.row_buf[..pref.len()].copy_from_slice(pref);
-                                }
-                                let row = RadixRow {
-                                    id: u32::try_from(base + lane)
-                                        .expect("row_id < num_rows fits in u32"),
-                                    span: rbuf.spans[lane],
-                                    res_len: rlen_u32 - u32::try_from(pref.len())
-                                        .expect("prefix len fits in u32"),
-                                };
-                                regs.decode_row(simd, ctx, row, &mut matcher.row_buf[pref.len()..]);
-                                (matcher.pred)(&matcher.row_buf[..rlen])
-                            }
+                        let ps =
+                            group_off + u32::try_from(lane).expect("lane < 64 fits u32") * step_u32;
+                        let row = RadixRow {
+                            id: u32::try_from(base + lane).expect("row_id < num_rows fits in u32"),
+                            span: (ps, ps + step_u32),
+                            res_len: res_len_u32,
                         };
-                        if matched {
+                        regs.decode_row(simd, ctx, row, &mut matcher.row_buf[plen..]);
+                        if (matcher.pred)(&matcher.row_buf[..rlen]) {
                             bits |= 1u64 << lane;
                         }
                     }
                     *out_word = bits;
                 }
+            },
+        );
+        true
+    }
+
+    #[inline(never)]
+    fn filter_radix_delta16(
+        self,
+        ctx: RadixGroupCtx<'_>,
+        lens: IndexedPackedU32<'_>,
+        plens: IndexedPackedU32<'_>,
+        out: &mut [u64],
+        matcher: &mut DynRowMatcher<'_>,
+    ) {
+        let mut rbuf = RadixGroupBuf::new();
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let glen = rbuf.unpack(ctx, g, lens, Some(plens));
+            let base = g * PACKED_GROUP_SIZE;
+            *out_word = matcher.scan_delta16_word(active, glen, ctx.cp, &rbuf.lens, |lane, dst| {
+                ctx.decode_row_prefix(base + lane, rbuf.spans[lane], dst);
             });
+        }
+    }
+
+    fn filter_radix<S: fearless_simd::Simd>(
+        self,
+        simd: S,
+        lens: IndexedPackedU32<'_>,
+        plens: Option<IndexedPackedU32<'_>>,
+        out: &mut [u64],
+        matcher: &mut DynRowMatcher<'_>,
+    ) -> Result<(), FrseError> {
+        self.fp.with_radix_ctx(|ctx| {
+            if let Some(plens) = plens {
+                self.filter_radix_delta16(ctx, lens, plens, out, matcher);
+                return;
+            }
+            if self.try_scan_radix_const_len(simd, ctx, lens, out, matcher) {
+                return;
+            }
+            let mut rbuf = RadixGroupBuf::new();
+            simd.vectorize(
+                #[inline(always)]
+                || {
+                    let regs = RadixRegs::load(simd, ctx.meta);
+                    for (g, out_word) in self.groups(out) {
+                        let mut active = self.active_word(g);
+                        if active == 0 {
+                            continue;
+                        }
+                        let _ = rbuf.unpack(ctx, g, lens, None);
+                        let base = g * PACKED_GROUP_SIZE;
+                        let mut bits = 0u64;
+                        while active != 0 {
+                            let lane = active.trailing_zeros() as usize;
+                            active &= active - 1;
+                            let rlen_u32 = rbuf.lens.rlens[lane];
+                            if !matcher.lens.matches(rlen_u32) {
+                                continue;
+                            }
+                            let rlen = rlen_u32 as usize;
+                            let matched = if rlen == 0 {
+                                (matcher.pred)(b"")
+                            } else {
+                                let pref = ctx.cp;
+                                if rlen == pref.len() {
+                                    (matcher.pred)(pref)
+                                } else {
+                                    if matcher.row_buf.len() < rlen + 64 {
+                                        matcher.row_buf.resize(rlen + 64, 0);
+                                    }
+                                    if !pref.is_empty() {
+                                        matcher.row_buf[..pref.len()].copy_from_slice(pref);
+                                    }
+                                    let row = RadixRow {
+                                        id: u32::try_from(base + lane)
+                                            .expect("row_id < num_rows fits in u32"),
+                                        span: rbuf.spans[lane],
+                                        res_len: rlen_u32
+                                            - u32::try_from(pref.len())
+                                                .expect("prefix len fits in u32"),
+                                    };
+                                    regs.decode_row(
+                                        simd,
+                                        ctx,
+                                        row,
+                                        &mut matcher.row_buf[pref.len()..],
+                                    );
+                                    (matcher.pred)(&matcher.row_buf[..rlen])
+                                }
+                            };
+                            if matched {
+                                bits |= 1u64 << lane;
+                            }
+                        }
+                        *out_word = bits;
+                    }
+                },
+            );
         })
     }
 
-    fn eval_delta16_tile_groups<P: FnMut(&[u8]) -> bool>(
+    #[inline(never)]
+    fn eval_delta16_tile_groups(
         self,
         (row, next_row, g_range_start): (usize, usize, usize),
         (cp, len_range): (&[u8], LenRange),
         (tile_rlens, tile_plens, suf_scratch): (&[u32], &[u32], &[u8]),
         (row_buf, out): (&mut Vec<u8>, &mut [u64]),
-        pred: &mut P,
+        pred: &mut dyn FnMut(&[u8]) -> bool,
     ) {
         let cp_len_u32 = crate::util::narrow(cp.len());
         let g_start = row / PACKED_GROUP_SIZE;
@@ -964,13 +1030,13 @@ impl FramedScan<'_> {
     }
 
     /// Dense-scan L2-tiled 2-half SIMD suffix decode + in-place L1 chaining for `Delta16 + Symbol`.
-    pub(super) fn filter_delta16_symbol_tiled_in_place<P: FnMut(&[u8]) -> bool>(
+    pub(super) fn filter_delta16_symbol_tiled_in_place_simd<S: fearless_simd::Simd>(
         self,
+        simd: S,
         (symbol_table, payload): (SectionSpan, SectionSpan),
-        plens: IndexedPackedU32<'_>,
-        len_range: LenRange,
+        (plens, len_range): (IndexedPackedU32<'_>, LenRange),
         out: &mut [u64],
-        mut pred: P,
+        pred: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
@@ -980,44 +1046,43 @@ impl FramedScan<'_> {
         let g_range = self.scope.group_range();
         let row_end = (g_range.end * PACKED_GROUP_SIZE).min(num_rows);
         self.fp.with_symbol_table(symbol_table, |table| {
-            dispatch!(Level::new(), simd => {
-                let (mut tile_rlens, mut tile_plens) = (Vec::new(), Vec::new());
-                let (mut suf_scratch, mut row_buf) = (Vec::new(), Vec::new());
-                let mut row = g_range.start * PACKED_GROUP_SIZE;
-                while row < row_end {
-                    let (next_row, tile_suf) = unpack_delta16_tile_meta(
-                        lens,
-                        plens,
-                        cp_len_u32,
-                        row..row_end,
-                        &mut tile_rlens,
-                        &mut tile_plens,
-                    );
-                    if suf_scratch.len() < tile_suf {
-                        suf_scratch.resize(tile_suf, 0);
-                    }
-                    decode_delta16_symbol_tile(
-                        simd,
-                        table,
-                        sym_view,
-                        row..next_row,
-                        (&tile_rlens, &tile_plens, cp_len_u32),
-                        &mut suf_scratch[..tile_suf],
-                    );
-                    self.eval_delta16_tile_groups(
-                        (row, next_row, g_range.start),
-                        (cp, len_range),
-                        (&tile_rlens, &tile_plens, &suf_scratch[..tile_suf]),
-                        (&mut row_buf, out),
-                        &mut pred,
-                    );
-                    row = next_row;
+            let (mut tile_rlens, mut tile_plens) = (Vec::new(), Vec::new());
+            let (mut suf_scratch, mut row_buf) = (Vec::new(), Vec::new());
+            let mut row = g_range.start * PACKED_GROUP_SIZE;
+            while row < row_end {
+                let (next_row, tile_suf) = unpack_delta16_tile_meta(
+                    lens,
+                    plens,
+                    cp_len_u32,
+                    row..row_end,
+                    &mut tile_rlens,
+                    &mut tile_plens,
+                );
+                if suf_scratch.len() < tile_suf {
+                    suf_scratch.resize(tile_suf, 0);
                 }
-            });
+                decode_delta16_symbol_tile(
+                    simd,
+                    table,
+                    sym_view,
+                    row..next_row,
+                    (&tile_rlens, &tile_plens, cp_len_u32),
+                    &mut suf_scratch[..tile_suf],
+                );
+                self.eval_delta16_tile_groups(
+                    (row, next_row, g_range.start),
+                    (cp, len_range),
+                    (&tile_rlens, &tile_plens, &suf_scratch[..tile_suf]),
+                    (&mut row_buf, out),
+                    pred,
+                );
+                row = next_row;
+            }
         });
         Ok(())
     }
 
+    #[inline(always)]
     fn eval_direct_symbol_body_tile<P: FnMut(&[u8]) -> bool>(
         self,
         (g, g_end, g_range_start): (usize, usize, usize),
@@ -1050,6 +1115,7 @@ impl FramedScan<'_> {
 
     /// Dense-scan L2-tiled 2-half SIMD body-only decode for `Direct + Symbol` (skips copying
     /// `const_prefix` when the predicate depends only on the variable body).
+    #[inline(always)]
     pub(super) fn filter_direct_symbol_body_tiled<
         S: fearless_simd::Simd,
         P: FnMut(&[u8]) -> bool,
@@ -1166,11 +1232,11 @@ fn eval_probe_bound(
 /// Evaluate one 16-row `Delta16` quarter from pre-decoded `suf_scratch` by chaining `row_buf`
 /// in-place in L1 cache, returning `(quarter_bits, consumed_suffix_bytes)`.
 #[inline]
-fn eval_delta16_tile_quarter<P: FnMut(&[u8]) -> bool>(
+fn eval_delta16_tile_quarter(
     (q_active, cp, len_range): (u16, &[u8], LenRange),
     (rlens, plens, suf_bytes): (&[u32], &[u32], &[u8]),
     row_buf: &mut Vec<u8>,
-    pred: &mut P,
+    pred: &mut dyn FnMut(&[u8]) -> bool,
 ) -> (u16, usize) {
     let cp_len = cp.len();
     let cp_len_u32 = crate::util::narrow(cp_len);

@@ -435,6 +435,7 @@ impl SymbolTable {
                     (payload, cp),
                     out,
                     next_group,
+                    #[inline(always)]
                     |toks, dst| {
                         let _ = self.decode_u8_stream(emitter, &payload[toks], dst);
                     },
@@ -447,6 +448,7 @@ impl SymbolTable {
                         (payload, cp),
                         out,
                         next_group,
+                        #[inline(always)]
                         |toks, dst| {
                             let _ = self.decode_u12_stream_tier::<N, BYTES_LEN, OFF_MASK, _>(
                                 emitter, payload, toks, dst,

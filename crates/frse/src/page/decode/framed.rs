@@ -565,6 +565,7 @@ fn decode_delta16_symbol_tiles<S: Simd>(
     }
 }
 
+#[inline(never)]
 pub(super) fn decode_delta16_symbol_lanes<S: Simd>(
     simd: S,
     src: Delta16SymSrc<'_>,
@@ -645,6 +646,7 @@ macro_rules! dispatch_radix_regs {
                         $ctx,
                         row,
                         target,
+                        #[inline(always)]
                         |packed, _packed_len, res_len, dst| {
                             decode_nibble16_simd($simd, packed, res_len, nibble, dst);
                         },
@@ -654,9 +656,15 @@ macro_rules! dispatch_radix_regs {
             }
             (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
                 let $decode_row = |row: RadixRow, target: &mut [u8]| {
-                    decode_radix_row_with($ctx, row, target, |packed, packed_len, res_len, dst| {
-                        decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
-                    });
+                    decode_radix_row_with(
+                        $ctx,
+                        row,
+                        target,
+                        #[inline(always)]
+                        |packed, packed_len, res_len, dst| {
+                            decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
+                        },
+                    );
                 };
                 $body
             }
@@ -669,6 +677,7 @@ macro_rules! dispatch_radix_regs {
                         $ctx,
                         row,
                         target,
+                        #[inline(always)]
                         |packed, _packed_len, _res_len, dst| {
                             skeleton.decode_row_simd($simd, packed, nibble, skel, dst);
                         },
@@ -972,6 +981,7 @@ pub(in crate::page) enum RadixRegs<S: Simd> {
 }
 
 impl<S: Simd> RadixRegs<S> {
+    #[inline(always)]
     pub(in crate::page) fn load(simd: S, meta: &ParsedRadixMeta) -> Self {
         match meta {
             ParsedRadixMeta::Nibble16 { alphabet } => {
@@ -1062,6 +1072,7 @@ pub(super) fn decode_radix_row_scalar(meta: &ParsedRadixMeta, packed: &[u8], tar
     }
 }
 
+#[inline(never)]
 pub(super) fn decode_direct_radix_general_tile<S: Simd>(
     simd: S,
     regs: &RadixRegs<S>,

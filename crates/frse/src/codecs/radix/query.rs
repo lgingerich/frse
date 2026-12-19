@@ -65,7 +65,7 @@ fn pack_nibble_pair(alphabet: &Alphabet16, first: u8, second: u8) -> u8 {
 }
 
 impl<S: Simd> NibbleNeedleSimd<S> {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn prepare(simd: S, needle: &[u8], alphabet: &Alphabet16) -> Self {
         // Once per query, outside the row loop. An uncovered byte would pack the `NO_DIGIT`
         // sentinel into the patterns and the pre-filter would drop real matches.
@@ -217,44 +217,49 @@ impl<S: Simd> NibbleNeedleSimd<S> {
     /// Returns the earliest byte offset in `payload` where a needle of length `>= 3` could start
     /// (for `needle.len() >= 5`, requires two consecutive matching packed bytes for a `2/65536`
     /// false-positive rate).
-    #[inline]
+    #[inline(never)]
     #[must_use]
     pub(crate) fn find_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
-        assert!(
-            self.has_odd,
-            "find_candidate_byte requires needle.len() >= 3"
-        );
-        if self.has_pair2 {
-            return self.find_pair2_candidate_byte(simd, payload);
-        }
-        let (chunks, rem) = payload.as_chunks::<64>();
-        for (ci, chunk) in chunks.iter().enumerate() {
-            let m0 = self.pair1_mask(simd, &chunk[0..16]);
-            let m1 = self.pair1_mask(simd, &chunk[16..32]);
-            let m2 = self.pair1_mask(simd, &chunk[32..48]);
-            let m3 = self.pair1_mask(simd, &chunk[48..64]);
-            if (m0 | m1 | m2 | m3).any_true() {
-                return Some(self.first_pair1_in_64(simd, ci * 64, chunk));
-            }
-        }
-        let mut pos = chunks.len() * 64;
-        let (rem16, tail) = rem.as_chunks::<16>();
-        for chunk in rem16 {
-            let m = self.pair1_mask(simd, chunk);
-            if m.any_true() {
-                let bits = m.to_bitmask() & 0xFFFF;
-                return Some(pos + bits.trailing_zeros() as usize);
-            }
-            pos += 16;
-        }
-        let pe0 = <[u8; 16]>::from(self.pattern_even0)[0];
-        let po0 = <[u8; 16]>::from(self.pattern_odd0)[0];
-        for (i, &b) in tail.iter().enumerate() {
-            if b == pe0 || b == po0 {
-                return Some(pos + i);
-            }
-        }
-        None
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                assert!(
+                    self.has_odd,
+                    "find_candidate_byte requires needle.len() >= 3"
+                );
+                if self.has_pair2 {
+                    return self.find_pair2_candidate_byte(simd, payload);
+                }
+                let (chunks, rem) = payload.as_chunks::<64>();
+                for (ci, chunk) in chunks.iter().enumerate() {
+                    let m0 = self.pair1_mask(simd, &chunk[0..16]);
+                    let m1 = self.pair1_mask(simd, &chunk[16..32]);
+                    let m2 = self.pair1_mask(simd, &chunk[32..48]);
+                    let m3 = self.pair1_mask(simd, &chunk[48..64]);
+                    if (m0 | m1 | m2 | m3).any_true() {
+                        return Some(self.first_pair1_in_64(simd, ci * 64, chunk));
+                    }
+                }
+                let mut pos = chunks.len() * 64;
+                let (rem16, tail) = rem.as_chunks::<16>();
+                for chunk in rem16 {
+                    let m = self.pair1_mask(simd, chunk);
+                    if m.any_true() {
+                        let bits = m.to_bitmask() & 0xFFFF;
+                        return Some(pos + bits.trailing_zeros() as usize);
+                    }
+                    pos += 16;
+                }
+                let pe0 = <[u8; 16]>::from(self.pattern_even0)[0];
+                let po0 = <[u8; 16]>::from(self.pattern_odd0)[0];
+                for (i, &b) in tail.iter().enumerate() {
+                    if b == pe0 || b == po0 {
+                        return Some(pos + i);
+                    }
+                }
+                None
+            },
+        )
     }
 
     /// Exact SIMD match for a 2-byte `Nibble16` needle (`needle.len() == 2`).
@@ -297,16 +302,18 @@ impl<S: Simd> NibbleNeedleSimd<S> {
     }
 
     /// Exact `O(n + m)` verification of a single packed `Nibble16` row after a prefilter hit.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub(crate) fn verify_row(
         &self,
+        simd: S,
         compressed: &[u8],
         decoded_len: usize,
         needle: &[u8],
         alphabet: &Alphabet16,
     ) -> bool {
         nibble16_compressed_contains_covered(
+            simd,
             compressed,
             decoded_len,
             needle,
@@ -399,6 +406,7 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
     }
     if needle.len() < 3 {
         return nibble16_compressed_contains_covered(
+            simd,
             compressed,
             decoded_len,
             needle,
@@ -430,6 +438,7 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
         }
     }
     nibble16_compressed_contains_covered(
+        simd,
         compressed,
         decoded_len,
         needle,
@@ -439,9 +448,10 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
 }
 
 /// Inner `Nibble16` verifier when the caller already proved `alphabet.covers(needle)`.
-#[inline]
+#[inline(always)]
 #[must_use]
-fn nibble16_compressed_contains_covered(
+fn nibble16_compressed_contains_covered<S: Simd>(
+    simd: S,
     compressed: &[u8],
     decoded_len: usize,
     needle: &[u8],
@@ -478,6 +488,7 @@ fn nibble16_compressed_contains_covered(
             let odd_matcher =
                 PreparedNeedle::from_plan(&odd_packed[..(needle_len - 1) / 2], *odd_plan);
             nibble16_contains_packed(
+                simd,
                 compressed,
                 position_max,
                 needle_len,
@@ -496,6 +507,7 @@ fn nibble16_compressed_contains_covered(
             let even_matcher = PreparedNeedle::from_plan(even_packed, *even_plan);
             let odd_matcher = PreparedNeedle::from_plan(odd_packed, *odd_plan);
             nibble16_contains_packed(
+                simd,
                 compressed,
                 position_max,
                 needle_len,
@@ -509,7 +521,9 @@ fn nibble16_compressed_contains_covered(
 /// Search compressed nibbles in `O(decoded_len + needle_len)` time with zero allocations by
 /// matching byte-aligned even/odd packed needle interiors via precomputed [`PreparedNeedle`]
 /// plans and checking only the 0–2 boundary nibbles in `O(1)` per hit.
-fn nibble16_contains_packed(
+#[inline(always)]
+fn nibble16_contains_packed<S: Simd>(
+    simd: S,
     compressed: &[u8],
     position_max: usize,
     needle_len: usize,
@@ -520,7 +534,7 @@ fn nibble16_contains_packed(
     let even_end = position_max / 2 + even_len;
     let mut start = 0usize;
     while start + even_len <= even_end {
-        let Some(rel) = even_matcher.find(&compressed[start..even_end]) else {
+        let Some(rel) = even_matcher.find_with_simd(simd, &compressed[start..even_end]) else {
             break;
         };
         let byte_pos = start + rel;
@@ -540,7 +554,7 @@ fn nibble16_contains_packed(
     let odd_end = max_odd_byte + 1 + odd_len;
     let mut interior = 1usize;
     while interior + odd_len <= odd_end {
-        let Some(rel) = odd_matcher.find(&compressed[interior..odd_end]) else {
+        let Some(rel) = odd_matcher.find_with_simd(simd, &compressed[interior..odd_end]) else {
             break;
         };
         let hit = interior + rel;
@@ -650,7 +664,7 @@ fn fill_nibble_phase_luts(phases: [(u8, u8); 4], lo_lut: &mut [u8; 16], hi_lut: 
 }
 
 impl<S: Simd> Radix64NeedleSimd<S> {
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub(crate) fn prepare(simd: S, needle: &[u8], alphabet: &Alphabet64) -> Self {
         assert!(

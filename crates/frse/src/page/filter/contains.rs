@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use fearless_simd::{Level, dispatch};
+use fearless_simd::{Level, Simd, dispatch};
 
 use super::delta16::scan_delta16_symbol_padded;
 use super::fallback::RowMatcher;
@@ -55,7 +55,12 @@ impl FramedScan<'_> {
         let finder = PreparedSubstring::<CI>::new(needle);
         dispatch!(Level::new(), simd => {
             let scanner = finder.scanner(simd);
-            self.filter_rows(out, len_range, |row| scanner.contains(row))
+            self.filter_rows_simd(simd, out, len_range, &mut |row| {
+                simd.vectorize(
+                    #[inline(always)]
+                    || scanner.contains(row),
+                )
+            })
         })
     }
 
@@ -107,6 +112,7 @@ impl FramedScan<'_> {
         });
     }
 
+    #[inline(always)]
     fn scan_contains_direct_raw_const(
         self,
         data: &[u8],
@@ -138,6 +144,7 @@ impl FramedScan<'_> {
         }
     }
 
+    #[inline(always)]
     fn scan_contains_direct_raw_var(
         self,
         lens: IndexedPackedU32<'_>,
@@ -450,6 +457,7 @@ impl FramedScan<'_> {
         Ok(handled)
     }
 
+    #[inline(always)]
     fn run_delta16_nfa_group_loop(
         self,
         cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
@@ -472,6 +480,7 @@ impl FramedScan<'_> {
         }
     }
 
+    #[inline(always)]
     fn run_delta16_nfa_group_loop_width<const IS_U8: bool, const N: usize>(
         self,
         cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
@@ -1133,7 +1142,7 @@ fn scan_direct_nfa_remaining_lanes(
     bits
 }
 
-#[inline]
+#[inline(always)]
 fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
     cfg: &NfaScanBase<'_>,
     stream: &[u8],
