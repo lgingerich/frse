@@ -571,39 +571,60 @@ fn pack_nibble16_4(c: &[u8; 4], inv: &[u8; 256]) -> Option<[u8; 2]> {
     Some([d0 | (d1 << 4), d2 | (d3 << 4)])
 }
 
+/// Pack up to 64 `Nibble16` source bytes into a stack `[u8; 32]` buffer, returning the packed byte
+/// count (`<= 32`) or `None` if any byte falls outside the alphabet.
 #[inline(always)]
-fn pack_nibble16_tail(rem: &[u8], inv: &[u8; 256], sink: &mut impl PayloadSink) -> bool {
-    match *rem {
-        [] => true,
+fn pack_nibble16_short(source: &[u8], inv: &[u8; 256], buf: &mut [u8; 32]) -> Option<usize> {
+    assert!(
+        source.len() <= 64,
+        "pack_nibble16_short handles at most 64 bytes"
+    );
+    let mut out = 0usize;
+    let (chunks16, rem16) = source.as_chunks::<16>();
+    for chunk in chunks16 {
+        let packed = pack_nibble16_16(chunk, inv)?;
+        buf[out..out + 8].copy_from_slice(&packed);
+        out += 8;
+    }
+    let (chunks4, rem4) = rem16.as_chunks::<4>();
+    for chunk in chunks4 {
+        let packed = pack_nibble16_4(chunk, inv)?;
+        buf[out..out + 2].copy_from_slice(&packed);
+        out += 2;
+    }
+    match *rem4 {
+        [] => {}
         [a] => {
             let d0 = inv[usize::from(a)];
             if d0 & 0x80 != 0 {
-                return false;
+                return None;
             }
-            sink.extend_payload(&[d0]);
-            true
+            buf[out] = d0;
+            out += 1;
         }
         [a, b] => {
             let d0 = inv[usize::from(a)];
             let d1 = inv[usize::from(b)];
             if (d0 | d1) & 0x80 != 0 {
-                return false;
+                return None;
             }
-            sink.extend_payload(&[d0 | (d1 << 4)]);
-            true
+            buf[out] = d0 | (d1 << 4);
+            out += 1;
         }
         [a, b, c] => {
             let d0 = inv[usize::from(a)];
             let d1 = inv[usize::from(b)];
             let d2 = inv[usize::from(c)];
             if (d0 | d1 | d2) & 0x80 != 0 {
-                return false;
+                return None;
             }
-            sink.extend_payload(&[d0 | (d1 << 4), d2]);
-            true
+            buf[out] = d0 | (d1 << 4);
+            buf[out + 1] = d2;
+            out += 2;
         }
         _ => unreachable!("remainder of as_chunks::<4> has length 0..=3"),
     }
+    Some(out)
 }
 
 #[inline(always)]
@@ -656,42 +677,65 @@ fn pack_radix64_4(c: &[u8; 4], inv: &[u8; 256]) -> Option<[u8; 3]> {
     Some([b[0], b[1], b[2]])
 }
 
+/// Pack up to 64 `Radix64` source bytes into a stack `[u8; 48]` buffer, returning the packed byte
+/// count (`<= 48`) or `None` if any byte falls outside the alphabet.
 #[inline(always)]
-fn pack_radix64_tail(rem: &[u8], inv: &[u8; 256], sink: &mut impl PayloadSink) -> bool {
-    match *rem {
-        [] => true,
+fn pack_radix64_short(source: &[u8], inv: &[u8; 256], buf: &mut [u8; 48]) -> Option<usize> {
+    assert!(
+        source.len() <= 64,
+        "pack_radix64_short handles at most 64 bytes"
+    );
+    let mut out = 0usize;
+    let (chunks16, rem16) = source.as_chunks::<16>();
+    for chunk in chunks16 {
+        let packed = pack_radix64_16(chunk, inv)?;
+        buf[out..out + 12].copy_from_slice(&packed);
+        out += 12;
+    }
+    let (chunks4, rem4) = rem16.as_chunks::<4>();
+    for chunk in chunks4 {
+        let packed = pack_radix64_4(chunk, inv)?;
+        buf[out..out + 3].copy_from_slice(&packed);
+        out += 3;
+    }
+    match *rem4 {
+        [] => {}
         [a] => {
             let d0 = inv[usize::from(a)];
             if d0 & 0x80 != 0 {
-                return false;
+                return None;
             }
-            sink.extend_payload(&[d0]);
-            true
+            buf[out] = d0;
+            out += 1;
         }
         [a, b] => {
             let d0 = inv[usize::from(a)];
             let d1 = inv[usize::from(b)];
             if (d0 | d1) & 0x80 != 0 {
-                return false;
+                return None;
             }
             let bytes = (u32::from(d0) | (u32::from(d1) << 6)).to_le_bytes();
-            sink.extend_payload(&[bytes[0], bytes[1]]);
-            true
+            buf[out] = bytes[0];
+            buf[out + 1] = bytes[1];
+            out += 2;
         }
         [a, b, c] => {
             let d0 = inv[usize::from(a)];
             let d1 = inv[usize::from(b)];
             let d2 = inv[usize::from(c)];
             if (d0 | d1 | d2) & 0x80 != 0 {
-                return false;
+                return None;
             }
             let bytes =
                 (u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12)).to_le_bytes();
-            sink.extend_payload(&[bytes[0], bytes[1], bytes[2]]);
-            true
+            buf[out] = bytes[0];
+            buf[out + 1] = bytes[1];
+            buf[out + 2] = bytes[2];
+            out += 3;
         }
         _ => unreachable!("remainder of as_chunks::<4> has length 0..=3"),
     }
+    Some(out)
 }
 
 impl Alphabet16 {
@@ -716,27 +760,30 @@ impl Alphabet16 {
             sink.advance_counting(packed_len);
             return true;
         }
+        let mut buf = [0u8; 32];
+        if source.len() <= 64 {
+            let Some(out_len) = pack_nibble16_short(source, &self.inverse, &mut buf) else {
+                return false;
+            };
+            sink.extend_payload(&buf[..out_len]);
+            return true;
+        }
         let start_len = sink.payload_len();
         sink.reserve_payload(packed_len);
-        let (chunks16, rem16) = source.as_chunks::<16>();
-        for chunk in chunks16 {
-            let Some(packed) = pack_nibble16_16(chunk, &self.inverse) else {
+        let (blocks64, rem64) = source.as_chunks::<64>();
+        for block in blocks64 {
+            let Some(out_len) = pack_nibble16_short(block, &self.inverse, &mut buf) else {
                 sink.truncate_payload(start_len);
                 return false;
             };
-            sink.extend_payload(&packed);
+            sink.extend_payload(&buf[..out_len]);
         }
-        let (chunks4, rem4) = rem16.as_chunks::<4>();
-        for chunk in chunks4 {
-            let Some(packed) = pack_nibble16_4(chunk, &self.inverse) else {
+        if !rem64.is_empty() {
+            let Some(out_len) = pack_nibble16_short(rem64, &self.inverse, &mut buf) else {
                 sink.truncate_payload(start_len);
                 return false;
             };
-            sink.extend_payload(&packed);
-        }
-        if !pack_nibble16_tail(rem4, &self.inverse, sink) {
-            sink.truncate_payload(start_len);
-            return false;
+            sink.extend_payload(&buf[..out_len]);
         }
         true
     }
@@ -764,27 +811,30 @@ impl Alphabet64 {
             sink.advance_counting(packed_len);
             return true;
         }
+        let mut buf = [0u8; 48];
+        if source.len() <= 64 {
+            let Some(out_len) = pack_radix64_short(source, &self.inverse, &mut buf) else {
+                return false;
+            };
+            sink.extend_payload(&buf[..out_len]);
+            return true;
+        }
         let start_len = sink.payload_len();
         sink.reserve_payload(packed_len);
-        let (chunks16, rem16) = source.as_chunks::<16>();
-        for chunk in chunks16 {
-            let Some(packed) = pack_radix64_16(chunk, &self.inverse) else {
+        let (blocks64, rem64) = source.as_chunks::<64>();
+        for block in blocks64 {
+            let Some(out_len) = pack_radix64_short(block, &self.inverse, &mut buf) else {
                 sink.truncate_payload(start_len);
                 return false;
             };
-            sink.extend_payload(&packed);
+            sink.extend_payload(&buf[..out_len]);
         }
-        let (chunks4, remainder) = rem16.as_chunks::<4>();
-        for chunk in chunks4 {
-            let Some(packed) = pack_radix64_4(chunk, &self.inverse) else {
+        if !rem64.is_empty() {
+            let Some(out_len) = pack_radix64_short(rem64, &self.inverse, &mut buf) else {
                 sink.truncate_payload(start_len);
                 return false;
             };
-            sink.extend_payload(&packed);
-        }
-        if !pack_radix64_tail(remainder, &self.inverse, sink) {
-            sink.truncate_payload(start_len);
-            return false;
+            sink.extend_payload(&buf[..out_len]);
         }
         true
     }

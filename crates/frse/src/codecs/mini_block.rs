@@ -1647,56 +1647,66 @@ impl<'a> MiniBlockIdsView<'a> {
         }
     }
 
-    /// Unpack `count` bit-packed lanes starting at byte offset `group_start` into `out[..count]`
-    /// using explicit 128-bit `fearless_simd` widening for common bit widths (`1, 2, 4, 8, 16`
-    /// plus `u8 -> u32` widening for `3, 5, 6, 7`), preventing LLVM from emitting slow SVE
-    /// auto-vectorization on ARM64 `neoverse-v2` while keeping exact parity for all `0..=32`.
-    #[inline(always)]
-    fn unpack_packed_lanes_at_simd<S: Simd>(
+    /// Pure 128-bit `fearless_simd` unpack for hot power-of-two bit widths (`1, 2, 4, 8, 16`),
+    /// compiled once per SIMD level without scalar-fallback SVE auto-vectorization or caller bloat.
+    #[inline(never)]
+    fn unpack_packed_pow2_simd<S: Simd>(
         &self,
         simd: S,
         group_start: usize,
         count: usize,
         out: &mut [u32; MINI_BLOCK_ROWS],
     ) {
-        if count == 0 {
-            return;
+        simd.vectorize(
+            #[inline(always)]
+            || match self.bit_width {
+                1 => self.unpack_packed_1bit_simd(simd, group_start, count, out),
+                2 => self.unpack_packed_2bit_simd(simd, group_start, count, out),
+                4 => self.unpack_packed_4bit_simd(simd, group_start, count, out),
+                8 => self.unpack_packed_8bit_simd(simd, group_start, count, out),
+                16 => self.unpack_packed_16bit_simd(simd, group_start, count, out),
+                _ => unreachable!("unpack_packed_pow2_simd handles bit widths 1, 2, 4, 8, 16"),
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn unpack_packed_u8_odd(
+        &self,
+        bw: u8,
+        group_start: usize,
+        count: usize,
+        u8_buf: &mut [u8; MINI_BLOCK_ROWS],
+    ) {
+        match bw {
+            3 => self.unpack_packed_u8_const::<3>(group_start, count, u8_buf),
+            5 => self.unpack_packed_u8_const::<5>(group_start, count, u8_buf),
+            6 => self.unpack_packed_u8_const::<6>(group_start, count, u8_buf),
+            7 => self.unpack_packed_u8_const::<7>(group_start, count, u8_buf),
+            _ => unreachable!("unpack_packed_u8_odd handles bit widths 3, 5, 6, 7"),
         }
-        match self.bit_width {
-            0 => {
-                out[..count].fill(0);
-                return;
-            }
-            1 => {
-                self.unpack_packed_1bit_simd(simd, group_start, count, out);
-                return;
-            }
-            2 => {
-                self.unpack_packed_2bit_simd(simd, group_start, count, out);
-                return;
-            }
-            4 => {
-                self.unpack_packed_4bit_simd(simd, group_start, count, out);
-                return;
-            }
-            8 => {
-                self.unpack_packed_8bit_simd(simd, group_start, count, out);
-                return;
-            }
-            bw @ (3 | 5 | 6 | 7) => {
-                let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
-                dispatch_u8_width!(bw, WIDTH => {
-                    self.unpack_packed_u8_const::<WIDTH>(group_start, count, &mut u8_buf);
-                });
-                widen_u8_64_to_u32(simd, &u8_buf, count, out);
-                return;
-            }
-            16 => {
-                self.unpack_packed_16bit_simd(simd, group_start, count, out);
-                return;
-            }
-            _ => {}
-        }
+    }
+
+    #[inline(never)]
+    fn widen_u8_64_to_u32_simd<S: Simd>(
+        simd: S,
+        src: &[u8; MINI_BLOCK_ROWS],
+        count: usize,
+        out: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || widen_u8_64_to_u32(simd, src, count, out),
+        );
+    }
+
+    #[inline(never)]
+    fn unpack_packed_wide_lanes_at(
+        &self,
+        group_start: usize,
+        count: usize,
+        out: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
         let width = usize::from(self.bit_width);
         let group_bytes = packed_group_bytes(count, width);
         let mask = self.id_mask;
@@ -1713,6 +1723,46 @@ impl<'a> MiniBlockIdsView<'a> {
     }
 
     /// Unpack `count` bit-packed lanes starting at byte offset `group_start` into `out[..count]`
+    /// using explicit 128-bit `fearless_simd` widening for common bit widths (`1, 2, 4, 8, 16`
+    /// plus `u8 -> u32` widening for `3, 5, 6, 7`), compiled once per SIMD level so caller loops
+    /// never duplicate the 14-width unpack table.
+    #[inline(never)]
+    fn unpack_packed_lanes_at_simd<S: Simd>(
+        &self,
+        simd: S,
+        group_start: usize,
+        count: usize,
+        out: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
+        if count == 0 {
+            return;
+        }
+        match self.bit_width {
+            0 => out[..count].fill(0),
+            1 | 2 | 4 | 8 | 16 => self.unpack_packed_pow2_simd(simd, group_start, count, out),
+            bw @ (3 | 5 | 6 | 7) => {
+                let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
+                self.unpack_packed_u8_odd(bw, group_start, count, &mut u8_buf);
+                Self::widen_u8_64_to_u32_simd(simd, &u8_buf, count, out);
+            }
+            _ => self.unpack_packed_wide_lanes_at(group_start, count, out),
+        }
+    }
+
+    #[inline(never)]
+    fn unpack_packed_lanes_at_level(
+        &self,
+        level: Level,
+        group_start: usize,
+        count: usize,
+        out: &mut [u32; MINI_BLOCK_ROWS],
+    ) {
+        dispatch!(level, simd => {
+            self.unpack_packed_lanes_at_simd(simd, group_start, count, out);
+        });
+    }
+
+    /// Unpack `count` bit-packed lanes starting at byte offset `group_start` into `out[..count]`
     /// with safe stack-tail handling.
     #[inline(never)]
     fn unpack_packed_lanes_at(
@@ -1721,15 +1771,10 @@ impl<'a> MiniBlockIdsView<'a> {
         count: usize,
         out: &mut [u32; MINI_BLOCK_ROWS],
     ) {
-        dispatch!(Level::new(), simd => {
-            simd.vectorize(
-                #[inline(always)]
-                || self.unpack_packed_lanes_at_simd(simd, group_start, count, out),
-            );
-        });
+        self.unpack_packed_lanes_at_level(Level::new(), group_start, count, out);
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn unpack_group_simd<S: Simd>(
         &self,
         simd: S,
@@ -1782,6 +1827,16 @@ impl<'a> MiniBlockIdsView<'a> {
         count
     }
 
+    #[inline(never)]
+    fn unpack_group_at_level(
+        &self,
+        level: Level,
+        group_index: usize,
+        out: &mut [u32; MINI_BLOCK_ROWS],
+    ) -> usize {
+        dispatch!(level, simd => self.unpack_group_simd(simd, group_index, out))
+    }
+
     /// Materialize all dictionary IDs of 64-row group `group_index` (`Constant`, `Packed`, or
     /// `Sparse`) into `out[..count]` and return `count` (`1..=64`).
     #[inline]
@@ -1790,12 +1845,7 @@ impl<'a> MiniBlockIdsView<'a> {
         group_index: usize,
         out: &mut [u32; MINI_BLOCK_ROWS],
     ) -> usize {
-        dispatch!(Level::new(), simd => {
-            simd.vectorize(
-                #[inline(always)]
-                || self.unpack_group_simd(simd, group_index, out),
-            )
-        })
+        self.unpack_group_at_level(Level::new(), group_index, out)
     }
 
     /// Visit dictionary IDs for `range` (`range.end <= self.row_count()`) yielding
@@ -1821,60 +1871,54 @@ impl<'a> MiniBlockIdsView<'a> {
             });
             return;
         }
-        dispatch!(Level::new(), simd => {
-            simd.vectorize(
-                #[inline(always)]
-                || {
-                    let mut row = range.start;
-                    let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-                    while row < range.end {
-                        let group_index = row >> MINI_BLOCK_ROW_SHIFT;
-                        let lane = row & MINI_BLOCK_ROW_MASK;
-                        let group_len = group_row_count(self.row_count as usize, group_index);
-                        let take = (group_len - lane).min(range.end - row);
-                        match self.group_kind(group_index) {
-                            GroupKind::Constant(id) => {
-                                visit(IdRangeRun::Repeat { id, count: take });
-                            }
-                            GroupKind::Rle => {
-                                let offset = self.group_offset(group_index);
-                                let num_runs = usize::from(self.packed_data[offset]);
-                                let lens = &self.packed_data[offset + 1..offset + 1 + num_runs];
-                                self.unpack_packed_lanes_at_simd(
-                                    simd,
-                                    offset + 1 + num_runs,
-                                    num_runs,
-                                    &mut group_buf,
-                                );
-                                let end_lane = lane + take;
-                                let mut pos = 0usize;
-                                for r in 0..num_runs {
-                                    let run_len = usize::from(lens[r]) + 1;
-                                    let run_end = pos + run_len;
-                                    let overlap_start = pos.max(lane);
-                                    let overlap_end = run_end.min(end_lane);
-                                    if overlap_start < overlap_end {
-                                        visit(IdRangeRun::Repeat {
-                                            id: group_buf[r],
-                                            count: overlap_end - overlap_start,
-                                        });
-                                    }
-                                    pos = run_end;
-                                    if pos >= end_lane {
-                                        break;
-                                    }
-                                }
-                            }
-                            GroupKind::Packed | GroupKind::Sparse { .. } => {
-                                let _ = self.unpack_group_simd(simd, group_index, &mut group_buf);
-                                visit(IdRangeRun::Slice(&group_buf[lane..lane + take]));
-                            }
+        let level = Level::new();
+        let mut row = range.start;
+        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
+        while row < range.end {
+            let group_index = row >> MINI_BLOCK_ROW_SHIFT;
+            let lane = row & MINI_BLOCK_ROW_MASK;
+            let group_len = group_row_count(self.row_count as usize, group_index);
+            let take = (group_len - lane).min(range.end - row);
+            match self.group_kind(group_index) {
+                GroupKind::Constant(id) => {
+                    visit(IdRangeRun::Repeat { id, count: take });
+                }
+                GroupKind::Rle => {
+                    let offset = self.group_offset(group_index);
+                    let num_runs = usize::from(self.packed_data[offset]);
+                    let lens = &self.packed_data[offset + 1..offset + 1 + num_runs];
+                    self.unpack_packed_lanes_at_level(
+                        level,
+                        offset + 1 + num_runs,
+                        num_runs,
+                        &mut group_buf,
+                    );
+                    let end_lane = lane + take;
+                    let mut pos = 0usize;
+                    for r in 0..num_runs {
+                        let run_len = usize::from(lens[r]) + 1;
+                        let run_end = pos + run_len;
+                        let overlap_start = pos.max(lane);
+                        let overlap_end = run_end.min(end_lane);
+                        if overlap_start < overlap_end {
+                            visit(IdRangeRun::Repeat {
+                                id: group_buf[r],
+                                count: overlap_end - overlap_start,
+                            });
                         }
-                        row += take;
+                        pos = run_end;
+                        if pos >= end_lane {
+                            break;
+                        }
                     }
-                },
-            );
-        });
+                }
+                GroupKind::Packed | GroupKind::Sparse { .. } => {
+                    let _ = self.unpack_group_at_level(level, group_index, &mut group_buf);
+                    visit(IdRangeRun::Slice(&group_buf[lane..lane + take]));
+                }
+            }
+            row += take;
+        }
     }
 
     /// Visit dictionary IDs for `range` (`range.end <= self.row_count()`) in 64-row group chunks.
@@ -1884,52 +1928,41 @@ impl<'a> MiniBlockIdsView<'a> {
             range.start <= range.end && range.end <= self.row_count as usize,
             "for_each_range_chunk out of bounds"
         );
-        dispatch!(Level::new(), simd => {
-            simd.vectorize(
-                #[inline(always)]
-                || {
-                    let mut row = range.start;
-                    let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-                    while row < range.end {
-                        let group_index = row >> MINI_BLOCK_ROW_SHIFT;
-                        let lane = row & MINI_BLOCK_ROW_MASK;
-                        let group_len = self.unpack_group_simd(simd, group_index, &mut group_buf);
-                        let take = (group_len - lane).min(range.end - row);
-                        visit(&group_buf[lane..lane + take]);
-                        row += take;
-                    }
-                },
-            );
-        });
+        let level = Level::new();
+        let mut row = range.start;
+        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
+        while row < range.end {
+            let group_index = row >> MINI_BLOCK_ROW_SHIFT;
+            let lane = row & MINI_BLOCK_ROW_MASK;
+            let group_len = self.unpack_group_at_level(level, group_index, &mut group_buf);
+            let take = (group_len - lane).min(range.end - row);
+            visit(&group_buf[lane..lane + take]);
+            row += take;
+        }
     }
 
     #[inline(never)]
     fn unpack_range_simd<S: Simd>(&self, simd: S, range: Range<usize>, out: &mut [u32]) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let mut row = range.start;
-                let mut out_pos = 0usize;
-                let mut group_buf = [0u32; MINI_BLOCK_ROWS];
-                while row < range.end {
-                    let group_index = row >> MINI_BLOCK_ROW_SHIFT;
-                    let lane = row & MINI_BLOCK_ROW_MASK;
-                    let group_len = group_row_count(self.row_count as usize, group_index);
-                    let take = (group_len - lane).min(range.end - row);
-                    if lane == 0
-                        && take == MINI_BLOCK_ROWS
-                        && let Some(dst_chunk) = out[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
-                    {
-                        let _ = self.unpack_group_simd(simd, group_index, dst_chunk);
-                    } else {
-                        let _ = self.unpack_group_simd(simd, group_index, &mut group_buf);
-                        out[out_pos..out_pos + take].copy_from_slice(&group_buf[lane..lane + take]);
-                    }
-                    out_pos += take;
-                    row += take;
-                }
-            },
-        );
+        let mut row = range.start;
+        let mut out_pos = 0usize;
+        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
+        while row < range.end {
+            let group_index = row >> MINI_BLOCK_ROW_SHIFT;
+            let lane = row & MINI_BLOCK_ROW_MASK;
+            let group_len = group_row_count(self.row_count as usize, group_index);
+            let take = (group_len - lane).min(range.end - row);
+            if lane == 0
+                && take == MINI_BLOCK_ROWS
+                && let Some(dst_chunk) = out[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
+            {
+                let _ = self.unpack_group_simd(simd, group_index, dst_chunk);
+            } else {
+                let _ = self.unpack_group_simd(simd, group_index, &mut group_buf);
+                out[out_pos..out_pos + take].copy_from_slice(&group_buf[lane..lane + take]);
+            }
+            out_pos += take;
+            row += take;
+        }
     }
 
     /// Unpack dictionary IDs for `range` (`range.end <= self.row_count()`) into

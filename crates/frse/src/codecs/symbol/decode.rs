@@ -596,7 +596,7 @@ impl SymbolTable {
 
     /// Unified single-stream `U8` decoder (4-token 128B quads, 1-token 8B/16B stores, and exact
     /// tail copies only when fewer than `W::WIDTH` bytes remain in `target`).
-    #[inline]
+    #[inline(always)]
     fn decode_u8_stream<E: PhraseEmitter>(
         &self,
         emitter: E,
@@ -613,7 +613,7 @@ impl SymbolTable {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_u8_stream_store<W: U8WindowStore>(
         &self,
         store: W,
@@ -650,7 +650,7 @@ impl SymbolTable {
     /// Unified single-stream `U12` decoder for tier capacity `N` using packed `u12_meta` +
     /// `u12_bytes` (4-token 128B quads, 1-token 8B/16B stores, and exact tail copies only when
     /// fewer than `W::WIDTH` bytes remain in `target`).
-    #[inline]
+    #[inline(always)]
     fn decode_u12_stream_tier<
         const N: usize,
         const BYTES_LEN: usize,
@@ -677,7 +677,7 @@ impl SymbolTable {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_u12_stream_store<
         const N: usize,
         const BYTES_LEN: usize,
@@ -1419,23 +1419,8 @@ fn decode_two_half_u8_lp_quads<S: Simd>(
         };
         let c0 = unpack_u8_quad(*ch0);
         let c1 = unpack_u8_quad(*ch1);
-        if c0[0] >= body_count || c1[0] >= body_count {
-            if c0[0] >= body_count {
-                let prefix = tables.sym.long_prefix(c0[0] - body_count);
-                copy_long_prefix_simd(simd, prefix, &mut out0[..prefix.len()]);
-                out0 = &mut out0[prefix.len()..];
-                tok0 += 1;
-            }
-            if c1[0] >= body_count {
-                let prefix = tables.sym.long_prefix(c1[0] - body_count);
-                copy_long_prefix_simd(simd, prefix, &mut out1[..prefix.len()]);
-                out1 = &mut out1[prefix.len()..];
-                tok1 += 1;
-            }
-            continue;
-        }
-        let clean0 = c0[1].max(c0[2]).max(c0[3]) < body_count;
-        let clean1 = c1[1].max(c1[2]).max(c1[3]) < body_count;
+        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
+        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
         if clean0
             && clean1
             && let (Some(w0), Some(w1)) =
@@ -1615,23 +1600,8 @@ fn decode_two_half_u12_lp_quads<
         };
         let c0 = unpack_u12_quad::<N>(*ch0, (tok0 & 1) * 4);
         let c1 = unpack_u12_quad::<N>(*ch1, (tok1 & 1) * 4);
-        if c0[0] >= body_count || c1[0] >= body_count {
-            if c0[0] >= body_count {
-                let prefix = tables.sym.long_prefix(c0[0] - body_count);
-                copy_long_prefix_simd(simd, prefix, &mut out0[..prefix.len()]);
-                out0 = &mut out0[prefix.len()..];
-                tok0 += 1;
-            }
-            if c1[0] >= body_count {
-                let prefix = tables.sym.long_prefix(c1[0] - body_count);
-                copy_long_prefix_simd(simd, prefix, &mut out1[..prefix.len()]);
-                out1 = &mut out1[prefix.len()..];
-                tok1 += 1;
-            }
-            continue;
-        }
-        let clean0 = c0[1].max(c0[2]).max(c0[3]) < body_count;
-        let clean1 = c1[1].max(c1[2]).max(c1[3]) < body_count;
+        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
+        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
         if clean0
             && clean1
             && let (Some(w0), Some(w1)) =
@@ -1815,14 +1785,7 @@ fn decode_lp_tail_stream_u8<S: Simd>(
             break;
         };
         let qc = unpack_u8_quad(*chunk);
-        if qc[0] >= body_count {
-            let prefix = tables.sym.long_prefix(qc[0] - body_count);
-            copy_long_prefix_simd(simd, prefix, &mut target[..prefix.len()]);
-            target = &mut target[prefix.len()..];
-            tok += 1;
-            continue;
-        }
-        if qc[1].max(qc[2]).max(qc[3]) < body_count
+        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
             && let Some(window) = target.first_chunk_mut::<128>()
         {
             let adv = emit_quad_u8(store, qc, tables.table, tables.lens, window);
@@ -1866,14 +1829,7 @@ fn decode_lp_tail_stream_u12<
             break;
         };
         let qc = unpack_u12_quad::<N>(*chunk, (tok & 1) * 4);
-        if qc[0] >= body_count {
-            let prefix = tables.sym.long_prefix(qc[0] - body_count);
-            copy_long_prefix_simd(simd, prefix, &mut target[..prefix.len()]);
-            target = &mut target[prefix.len()..];
-            tok += 1;
-            continue;
-        }
-        if qc[1].max(qc[2]).max(qc[3]) < body_count
+        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
             && let Some(window) = target.first_chunk_mut::<128>()
         {
             let adv = emit_quad_u12::<N, BYTES_LEN, OFF_MASK, _>(

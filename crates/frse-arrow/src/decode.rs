@@ -1272,39 +1272,119 @@ impl DictionaryIdSource for PageDictIdMask<'_> {
     ) -> Result<(), FrseArrowError> {
         let row_count = self.wd.row_count() as usize;
         // At >= 25% selectivity, unpack 1024-row (16-mini-block) chunks per cross-crate call
-        // instead of 64-row `unpack_ids_range` calls.
+        // instead of 64-row `unpack_ids_range` calls, staging each 64-row word into a stack array
+        // so masked words emit with one `extend_from_slice` instead of 32 `Vec::push` checks.
         if self.selected_rows.saturating_mul(4) >= row_count {
-            let mut word_index = 0usize;
-            let ControlFlow::Continue(()) =
-                self.wd
-                    .try_for_each_id_chunk(0..self.wd.row_count(), |id_chunk| {
-                        for sub_ids in id_chunk.chunks(BITMAP_WORD_BITS) {
-                            let tail_mask = word_tail_mask(sub_ids.len());
-                            let mut active = self.mask[word_index] & tail_mask;
-                            word_index += 1;
-                            if active == 0 {
-                                continue;
-                            }
-                            if active == tail_mask {
-                                raw_views.extend(
-                                    sub_ids.iter().map(|&id| dictionary_views[id as usize]),
-                                );
-                            } else {
-                                while active != 0 {
-                                    let bit = active.trailing_zeros() as usize;
-                                    active &= active - 1;
-                                    raw_views.push(dictionary_views[sub_ids[bit] as usize]);
-                                }
-                            }
-                        }
-                        ControlFlow::<std::convert::Infallible>::Continue(())
-                    })?;
-            return Ok(());
+            if !dictionary_views.is_empty() && dictionary_views.len().is_power_of_two() {
+                return self.fill_views_dense::<true>(dictionary_views, raw_views);
+            }
+            return self.fill_views_dense::<false>(dictionary_views, raw_views);
         }
         self.for_each_id(|dictionary_id| {
             raw_views.push(dictionary_views[dictionary_id as usize]);
             Ok(())
         })
+    }
+}
+
+#[inline(always)]
+fn lookup_dict_view<const POW2_DICT: bool>(
+    dictionary_views: &[u128],
+    dict_mask: usize,
+    id: u32,
+) -> u128 {
+    if POW2_DICT {
+        // Validated/trusted IDs are `< dict_count <= dictionary_views.len()`; masking by
+        // `len - 1` is a no-op that lets LLVM statically elide per-row bounds checks.
+        dictionary_views[(id as usize) & dict_mask]
+    } else {
+        dictionary_views[id as usize]
+    }
+}
+
+#[inline(always)]
+fn stage_full_word_views<const POW2_DICT: bool>(
+    dictionary_views: &[u128],
+    dict_mask: usize,
+    sub_ids: &[u32; BITMAP_WORD_BITS],
+    mut active: u64,
+    stage: &mut [u128; BITMAP_WORD_BITS],
+    raw_views: &mut Vec<u128>,
+) {
+    if active == u64::MAX {
+        for (dst, &id) in stage.iter_mut().zip(sub_ids) {
+            *dst = lookup_dict_view::<POW2_DICT>(dictionary_views, dict_mask, id);
+        }
+        raw_views.extend_from_slice(stage);
+    } else if active != 0 {
+        let count = active.count_ones() as usize;
+        for dst in &mut stage[..count] {
+            let bit = active.trailing_zeros() as usize;
+            active &= active - 1;
+            *dst = lookup_dict_view::<POW2_DICT>(
+                dictionary_views,
+                dict_mask,
+                sub_ids[bit & (BITMAP_WORD_BITS - 1)],
+            );
+        }
+        raw_views.extend_from_slice(&stage[..count]);
+    }
+}
+
+impl PageDictIdMask<'_> {
+    fn fill_views_dense<const POW2_DICT: bool>(
+        self,
+        dictionary_views: &[u128],
+        raw_views: &mut Vec<u128>,
+    ) -> Result<(), FrseArrowError> {
+        let dict_mask = if POW2_DICT {
+            assert!(
+                !dictionary_views.is_empty() && dictionary_views.len().is_power_of_two(),
+                "POW2_DICT requires non-empty power-of-two dictionary_views"
+            );
+            dictionary_views.len() - 1
+        } else {
+            0
+        };
+        let mut word_index = 0usize;
+        let mut stage = [0u128; BITMAP_WORD_BITS];
+        let ControlFlow::Continue(()) =
+            self.wd
+                .try_for_each_id_chunk(0..self.wd.row_count(), |id_chunk| {
+                    let (full_words, tail_ids) = id_chunk.as_chunks::<BITMAP_WORD_BITS>();
+                    for sub_ids in full_words {
+                        let active = self.mask[word_index];
+                        word_index += 1;
+                        stage_full_word_views::<POW2_DICT>(
+                            dictionary_views,
+                            dict_mask,
+                            sub_ids,
+                            active,
+                            &mut stage,
+                            raw_views,
+                        );
+                    }
+                    if !tail_ids.is_empty() {
+                        let tail_mask = word_tail_mask(tail_ids.len());
+                        let mut active = self.mask[word_index] & tail_mask;
+                        word_index += 1;
+                        let count = active.count_ones() as usize;
+                        if count > 0 {
+                            for dst in &mut stage[..count] {
+                                let bit = active.trailing_zeros() as usize;
+                                active &= active - 1;
+                                *dst = lookup_dict_view::<POW2_DICT>(
+                                    dictionary_views,
+                                    dict_mask,
+                                    tail_ids[bit],
+                                );
+                            }
+                            raw_views.extend_from_slice(&stage[..count]);
+                        }
+                    }
+                    ControlFlow::<std::convert::Infallible>::Continue(())
+                })?;
+        Ok(())
     }
 }
 
@@ -1409,7 +1489,17 @@ fn page_whole_dict_views<const VALIDATE_UTF8: bool>(
         return page_whole_dict_compacted_views::<VALIDATE_UTF8>(wd, selected_len, source);
     }
     match page_dictionary_view_parts::<VALIDATE_UTF8>(wd) {
-        Ok((dictionary_views, buffers)) => {
+        Ok((mut dictionary_views, buffers)) => {
+            // Pad `dictionary_views` to a power of two when cheap so dense `fill_views` can use
+            // `(id as usize) & (len - 1)` (a no-op on validated IDs `< dict_count` that lets LLVM
+            // elide per-row slice bounds checks).
+            let dict_len = dictionary_views.len();
+            if dict_len > 0 {
+                let pow2 = dict_len.next_power_of_two();
+                if pow2 > dict_len && pow2 - dict_len <= selected_len {
+                    dictionary_views.resize(pow2, 0u128);
+                }
+            }
             let mut raw_views = Vec::with_capacity(selected_len);
             source.fill_views(&dictionary_views, &mut raw_views)?;
             assert_eq!(raw_views.len(), selected_len, "one view per selected row");

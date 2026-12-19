@@ -4,6 +4,9 @@ use std::ops::{Bound, Range};
 use fearless_simd::{Level, dispatch};
 
 use super::scan::{FramedScan, LenRange, bytes_eq, unpack_group_and_filter_len};
+use crate::codecs::radix::{
+    Alphabet16, NibbleSimdRegisters, SkeletonSimdRegisters, SkeletonTemplate, decode_nibble16_simd,
+};
 use crate::codecs::row_lz::{ROW_LZ_DECODE_PAD, RowLzPayloadView};
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
@@ -14,10 +17,12 @@ use crate::page::decode::{
 };
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
 use crate::page::pattern::SimdLikeMatcher;
-use crate::page::repr::{GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx, RawPayloadView};
+use crate::page::repr::{
+    GroupLens, PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx, RawPayloadView,
+};
 use crate::util::bytes::SimdSubstringScanner;
 use crate::util::indexed_packed::IndexedPackedU32;
-use crate::util::slop::SIMD_SLOP;
+use crate::util::slop::{SIMD_SLOP, padded_tail_copy};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
@@ -951,33 +956,128 @@ impl FramedScan<'_> {
         );
     }
 
-    #[inline(never)]
-    fn try_scan_radix_const_len<S: fearless_simd::Simd>(
+    /// Single-row direct loop for low-register-pressure clean constant-length radix modes
+    /// (`Nibble16` / `SkeletonNibble16Fast`) paired with statically dispatched [`RowPred`]
+    /// variants, avoiding 64-row `decode_buf` write+re-read roundtrips.
+    #[inline(always)]
+    fn scan_radix_const_len_direct_loop<S: fearless_simd::Simd>(
         self,
-        simd: S,
         ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
+        (plen, rlen, step): (usize, usize, usize),
         out: &mut [u64],
         matcher: &mut SimdRowMatcher<'_, S>,
-    ) -> bool {
-        if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
-            return false;
+        mut decode_clean: impl FnMut(&[u8], &mut [u8]),
+    ) {
+        let payload = ctx.radix_view.payload;
+        for (g, out_word) in self.groups(out) {
+            let mut active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let group_off = ctx.radix_view.group_packed_offset(g);
+            let group_has_slop =
+                group_off + (PACKED_GROUP_SIZE - 1) * step + SIMD_SLOP <= payload.len();
+            let mut bits = 0u64;
+            if active == u64::MAX && group_has_slop {
+                let mut pstart = group_off;
+                for lane in 0..PACKED_GROUP_SIZE {
+                    decode_clean(&payload[pstart..], &mut matcher.row_buf[plen..]);
+                    if matcher.pred.matches(&matcher.row_buf[..rlen]) {
+                        bits |= 1u64 << lane;
+                    }
+                    pstart += step;
+                }
+            } else if group_has_slop {
+                while active != 0 {
+                    let lane = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let pstart = group_off + lane * step;
+                    decode_clean(&payload[pstart..], &mut matcher.row_buf[plen..]);
+                    if matcher.pred.matches(&matcher.row_buf[..rlen]) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            } else {
+                while active != 0 {
+                    let lane = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let pstart = group_off + lane * step;
+                    if pstart + SIMD_SLOP <= payload.len() {
+                        decode_clean(&payload[pstart..], &mut matcher.row_buf[plen..]);
+                    } else {
+                        let padded = padded_tail_copy::<96>(&payload[pstart..pstart + step]);
+                        decode_clean(&padded, &mut matcher.row_buf[plen..]);
+                    }
+                    if matcher.pred.matches(&matcher.row_buf[..rlen]) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            }
+            *out_word = bits;
         }
-        let Some(const_len) = lens.constant_value() else {
-            return false;
-        };
-        let plen = ctx.cp.len();
-        if (const_len as usize) <= plen {
-            return false;
-        }
-        if !matcher.lens.matches(const_len) {
-            return true;
-        }
-        let rlen = const_len as usize;
-        let res_len = rlen - plen;
+    }
+
+    #[inline(never)]
+    fn scan_radix_const_len_direct_nibble16<S: fearless_simd::Simd>(
+        self,
+        (simd, ctx): (S, RadixGroupCtx<'_>),
+        alphabet: &Alphabet16,
+        (plen, rlen, res_len, step): (usize, usize, usize, usize),
+        out: &mut [u64],
+        matcher: &mut SimdRowMatcher<'_, S>,
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let nibble = NibbleSimdRegisters::load(simd, alphabet);
+                self.scan_radix_const_len_direct_loop(
+                    ctx,
+                    (plen, rlen, step),
+                    out,
+                    matcher,
+                    #[inline(always)]
+                    |packed, dst| decode_nibble16_simd(simd, packed, res_len, nibble, dst),
+                );
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn scan_radix_const_len_direct_skeleton_fast<S: fearless_simd::Simd>(
+        self,
+        (simd, ctx): (S, RadixGroupCtx<'_>),
+        (alphabet, skeleton): (&Alphabet16, &SkeletonTemplate),
+        (plen, rlen, step): (usize, usize, usize),
+        out: &mut [u64],
+        matcher: &mut SimdRowMatcher<'_, S>,
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let nibble = NibbleSimdRegisters::load(simd, alphabet);
+                let skel = SkeletonSimdRegisters::load(simd, skeleton);
+                self.scan_radix_const_len_direct_loop(
+                    ctx,
+                    (plen, rlen, step),
+                    out,
+                    matcher,
+                    #[inline(always)]
+                    |packed, dst| skeleton.decode_fast_simd(simd, packed, nibble, skel, dst),
+                );
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn scan_radix_const_len_batched<S: fearless_simd::Simd>(
+        self,
+        (simd, ctx): (S, RadixGroupCtx<'_>),
+        (rlen, res_len, step): (usize, usize, usize),
+        out: &mut [u64],
+        matcher: &mut SimdRowMatcher<'_, S>,
+    ) {
         let res_len_u32 = u32::try_from(res_len).expect("res_len < const_len fits u32");
-        let step_u32 = u32::try_from(ctx.meta.packed_len_for_clean_row(res_len))
-            .expect("packed row step fits u32");
+        let step_u32 = u32::try_from(step).expect("packed row step fits u32");
         let batch_cap = (RADIX_BATCH_BYTES_MAX / rlen).clamp(1, PACKED_GROUP_SIZE);
         let buf_need = batch_cap * rlen + SIMD_SLOP;
         if matcher.row_buf.len() < buf_need {
@@ -1023,6 +1123,75 @@ impl FramedScan<'_> {
                 }
             },
         );
+    }
+
+    #[inline(never)]
+    fn try_scan_radix_const_len<S: fearless_simd::Simd>(
+        self,
+        simd: S,
+        ctx: RadixGroupCtx<'_>,
+        lens: IndexedPackedU32<'_>,
+        out: &mut [u64],
+        matcher: &mut SimdRowMatcher<'_, S>,
+    ) -> bool {
+        if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
+            return false;
+        }
+        let Some(const_len) = lens.constant_value() else {
+            return false;
+        };
+        let plen = ctx.cp.len();
+        if (const_len as usize) <= plen {
+            return false;
+        }
+        if !matcher.lens.matches(const_len) {
+            return true;
+        }
+        let rlen = const_len as usize;
+        let res_len = rlen - plen;
+        let step = ctx.meta.packed_len_for_clean_row(res_len);
+        // Statically dispatched `RowPred` variants (no indirect `blr`) paired with low-register
+        // `Nibble16` / `SkeletonNibble16Fast` evaluate directly on one L1-hot row buffer without
+        // writing and re-reading 64 rows through `decode_buf`.
+        if !matches!(matcher.pred, RowPred::Custom(_)) {
+            let prep_row_buf = |row_buf: &mut Vec<u8>| {
+                let buf_need = rlen + SIMD_SLOP;
+                if row_buf.len() < buf_need {
+                    row_buf.resize(buf_need, 0);
+                }
+                if plen > 0 {
+                    row_buf[..plen].copy_from_slice(ctx.cp);
+                }
+            };
+            match ctx.meta {
+                ParsedRadixMeta::Nibble16 { alphabet } => {
+                    prep_row_buf(&mut matcher.row_buf);
+                    self.scan_radix_const_len_direct_nibble16(
+                        (simd, ctx),
+                        alphabet,
+                        (plen, rlen, res_len, step),
+                        out,
+                        matcher,
+                    );
+                    return true;
+                }
+                ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton }
+                    if skeleton.variable_len() <= 32 && skeleton.total_len() <= 48 =>
+                {
+                    prep_row_buf(&mut matcher.row_buf);
+                    self.scan_radix_const_len_direct_skeleton_fast(
+                        (simd, ctx),
+                        (alphabet, skeleton),
+                        (plen, rlen, step),
+                        out,
+                        matcher,
+                    );
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.scan_radix_const_len_batched((simd, ctx), (rlen, res_len, step), out, matcher);
         true
     }
 
