@@ -834,6 +834,7 @@ fn decode_direct_symbol_views(
     let mut has_outlined = false;
     let mut write_off = 0usize;
     let mut cur = range.start;
+    let mut body_scratch = Vec::new();
     dispatch!(Level::new(), simd => {
         while cur < range.end {
             let tile_start = cur;
@@ -859,14 +860,14 @@ fn decode_direct_symbol_views(
                         } else {
                             decode_direct_symbol_prefixed(
                                 simd,
-                                table,
-                                sym_view,
+                                (table, sym_view),
                                 cp,
                                 tile_start..cur,
                                 RangeOut {
                                     output: tile_out,
                                     row_offsets: offs,
                                 },
+                                &mut body_scratch,
                             );
                         }
                     }

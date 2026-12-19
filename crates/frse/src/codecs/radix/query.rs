@@ -47,8 +47,11 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
     pattern_odd0: u8x16<S>,
     pattern_even1: u8x16<S>,
     pattern_odd1: u8x16<S>,
-    /// Preloaded SIMD registers for exact 2-byte (`needle.len() == 2`) `Nibble16` matching:
-    /// `d0_hi = d0 << 4`, `d1_lo = d1`, `d1_sentinel = d1 ^ 0x0F` (never matches `d1` under `& 0x0F`).
+    /// Mask applied to `v1` for 3–4-byte needles (`0x0F` for len 3, `0xFF` for len 4).
+    even1_mask: u8x16<S>,
+    /// Preloaded SIMD registers for exact 2-byte (`needle.len() == 2`) and 3–4-byte `Nibble16`
+    /// matching: `d0_hi = d0 << 4`, `d1_lo = d1`, `d1_sentinel = d1 ^ 0x0F` (never matches `d1`
+    /// under `& 0x0F`).
     len2_d0_hi: u8x16<S>,
     len2_d1_lo: u8x16<S>,
     len2_d1_sentinel: u8x16<S>,
@@ -85,17 +88,19 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         } else {
             0
         };
-        let pattern_even1 = if has_pair2 {
-            pack_nibble_pair(alphabet, needle[2], needle[3])
+        let (pattern_even1, even1_mask) = if needle.len() >= 4 {
+            (pack_nibble_pair(alphabet, needle[2], needle[3]), 0xFF)
+        } else if needle.len() == 3 {
+            (alphabet.inverse[usize::from(needle[2])], NIBBLE_DIGIT_MASK)
         } else {
-            0
+            (0, 0)
         };
         let pattern_odd1 = if has_pair2 {
             pack_nibble_pair(alphabet, needle[3], needle[4])
         } else {
             0
         };
-        let (d0_hi, d1_lo) = if needle.len() == 2 {
+        let (d0_hi, d1_lo) = if needle.len() >= 2 {
             (
                 alphabet.inverse[usize::from(needle[0])] << 4,
                 alphabet.inverse[usize::from(needle[1])],
@@ -108,6 +113,7 @@ impl<S: Simd> NibbleNeedleSimd<S> {
             pattern_odd0: u8x16::splat(simd, pattern_odd0),
             pattern_even1: u8x16::splat(simd, pattern_even1),
             pattern_odd1: u8x16::splat(simd, pattern_odd1),
+            even1_mask: u8x16::splat(simd, even1_mask),
             len2_d0_hi: u8x16::splat(simd, d0_hi),
             len2_d1_lo: u8x16::splat(simd, d1_lo),
             len2_d1_sentinel: u8x16::splat(simd, d1_lo ^ NIBBLE_DIGIT_MASK),
@@ -120,9 +126,13 @@ impl<S: Simd> NibbleNeedleSimd<S> {
     }
 
     #[inline(always)]
-    fn pair1_mask(&self, simd: S, chunk: &[u8]) -> mask8x16<S> {
-        let v = u8x16::from_slice(simd, chunk);
-        v.simd_eq(self.pattern_even0) | v.simd_eq(self.pattern_odd0)
+    fn pair34_mask(&self, simd: S, c0: &[u8], c1: &[u8]) -> mask8x16<S> {
+        let v0 = u8x16::from_slice(simd, c0);
+        let v1 = u8x16::from_slice(simd, c1);
+        let even =
+            v0.simd_eq(self.pattern_even0) & (v1 & self.even1_mask).simd_eq(self.pattern_even1);
+        let odd = (v0 & self.len2_hi_mask).simd_eq(self.len2_d0_hi) & v1.simd_eq(self.pattern_odd0);
+        even | odd
     }
 
     #[inline(always)]
@@ -135,17 +145,20 @@ impl<S: Simd> NibbleNeedleSimd<S> {
 
     #[cold]
     #[inline(never)]
-    fn first_pair1_in_64(&self, simd: S, base: usize, chunk: &[u8; 64]) -> usize {
+    fn first_pair34_in_64(&self, simd: S, base: usize, c0: &[u8; 64], c1: &[u8; 64]) -> usize {
         simd.vectorize(
             #[inline(always)]
             || {
                 for off in [0usize, 16, 32, 48] {
-                    let m = self.pair1_mask(simd, &chunk[off..off + 16]).to_bitmask() & 0xFFFF;
+                    let m = self
+                        .pair34_mask(simd, &c0[off..off + 16], &c1[off..off + 16])
+                        .to_bitmask()
+                        & 0xFFFF;
                     if m != 0 {
                         return base + off + m.trailing_zeros() as usize;
                     }
                 }
-                unreachable!("first_pair1_in_64 called only when a lane matched")
+                unreachable!("first_pair34_in_64 called only when a lane matched")
             },
         )
     }
@@ -171,7 +184,12 @@ impl<S: Simd> NibbleNeedleSimd<S> {
     }
 
     #[inline(always)]
-    fn find_pair2_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
+    fn find_adjacent_candidate_byte(
+        payload: &[u8],
+        mut mask16: impl FnMut(&[u8], &[u8]) -> mask8x16<S>,
+        mut first64: impl FnMut(usize, &[u8; 64], &[u8; 64]) -> usize,
+        mut scalar_pair: impl FnMut(u8, u8) -> bool,
+    ) -> Option<usize> {
         let limit = payload.len().saturating_sub(1);
         if limit == 0 {
             return None;
@@ -179,32 +197,27 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         let (chunks0, rem0) = payload[..limit].as_chunks::<64>();
         let (chunks1, rem1) = payload[1..1 + limit].as_chunks::<64>();
         for (ci, (c0, c1)) in chunks0.iter().zip(chunks1.iter()).enumerate() {
-            let m0 = self.pair2_mask(simd, &c0[0..16], &c1[0..16]);
-            let m1 = self.pair2_mask(simd, &c0[16..32], &c1[16..32]);
-            let m2 = self.pair2_mask(simd, &c0[32..48], &c1[32..48]);
-            let m3 = self.pair2_mask(simd, &c0[48..64], &c1[48..64]);
+            let m0 = mask16(&c0[0..16], &c1[0..16]);
+            let m1 = mask16(&c0[16..32], &c1[16..32]);
+            let m2 = mask16(&c0[32..48], &c1[32..48]);
+            let m3 = mask16(&c0[48..64], &c1[48..64]);
             if (m0 | m1 | m2 | m3).any_true() {
-                return Some(self.first_pair2_in_64(simd, ci * 64, c0, c1));
+                return Some(first64(ci * 64, c0, c1));
             }
         }
         let mut pos = chunks0.len() * 64;
         let (rem0_16, _) = rem0.as_chunks::<16>();
         let (rem1_16, _) = rem1.as_chunks::<16>();
         for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
-            let m = self.pair2_mask(simd, c0, c1);
+            let m = mask16(c0, c1);
             if m.any_true() {
                 let bits = m.to_bitmask() & 0xFFFF;
                 return Some(pos + bits.trailing_zeros() as usize);
             }
             pos += 16;
         }
-        let pe0 = <[u8; 16]>::from(self.pattern_even0)[0];
-        let pe1 = <[u8; 16]>::from(self.pattern_even1)[0];
-        let po0 = <[u8; 16]>::from(self.pattern_odd0)[0];
-        let po1 = <[u8; 16]>::from(self.pattern_odd1)[0];
         while pos < limit {
-            let (b0, b1) = (payload[pos], payload[pos + 1]);
-            if (b0 == pe0 && b1 == pe1) || (b0 == po0 && b1 == po1) {
+            if scalar_pair(payload[pos], payload[pos + 1]) {
                 return Some(pos);
             }
             pos += 1;
@@ -214,9 +227,10 @@ impl<S: Simd> NibbleNeedleSimd<S> {
 
     /// Whole-buffer 64B-unrolled SIMD prefilter over a contiguous `Nibble16` packed payload.
     ///
-    /// Returns the earliest byte offset in `payload` where a needle of length `>= 3` could start
-    /// (for `needle.len() >= 5`, requires two consecutive matching packed bytes for a `2/65536`
-    /// false-positive rate).
+    /// Returns the earliest byte offset in `payload` where a needle of length `>= 3` could start:
+    /// - `needle.len() >= 5`: two consecutive packed bytes in both alignments (`2/65536` FP/byte).
+    /// - `needle.len() == 4`: 4 nibbles even + 3 nibbles odd (`1/65536 + 1/4096` FP/byte).
+    /// - `needle.len() == 3`: 3 nibbles in both alignments (`2/4096` FP/byte).
     #[inline(never)]
     #[must_use]
     pub(crate) fn find_candidate_byte(&self, simd: S, payload: &[u8]) -> Option<usize> {
@@ -227,37 +241,28 @@ impl<S: Simd> NibbleNeedleSimd<S> {
                     self.has_odd,
                     "find_candidate_byte requires needle.len() >= 3"
                 );
-                if self.has_pair2 {
-                    return self.find_pair2_candidate_byte(simd, payload);
-                }
-                let (chunks, rem) = payload.as_chunks::<64>();
-                for (ci, chunk) in chunks.iter().enumerate() {
-                    let m0 = self.pair1_mask(simd, &chunk[0..16]);
-                    let m1 = self.pair1_mask(simd, &chunk[16..32]);
-                    let m2 = self.pair1_mask(simd, &chunk[32..48]);
-                    let m3 = self.pair1_mask(simd, &chunk[48..64]);
-                    if (m0 | m1 | m2 | m3).any_true() {
-                        return Some(self.first_pair1_in_64(simd, ci * 64, chunk));
-                    }
-                }
-                let mut pos = chunks.len() * 64;
-                let (rem16, tail) = rem.as_chunks::<16>();
-                for chunk in rem16 {
-                    let m = self.pair1_mask(simd, chunk);
-                    if m.any_true() {
-                        let bits = m.to_bitmask() & 0xFFFF;
-                        return Some(pos + bits.trailing_zeros() as usize);
-                    }
-                    pos += 16;
-                }
                 let pe0 = <[u8; 16]>::from(self.pattern_even0)[0];
+                let pe1 = <[u8; 16]>::from(self.pattern_even1)[0];
                 let po0 = <[u8; 16]>::from(self.pattern_odd0)[0];
-                for (i, &b) in tail.iter().enumerate() {
-                    if b == pe0 || b == po0 {
-                        return Some(pos + i);
-                    }
+                if self.has_pair2 {
+                    let po1 = <[u8; 16]>::from(self.pattern_odd1)[0];
+                    return Self::find_adjacent_candidate_byte(
+                        payload,
+                        |c0, c1| self.pair2_mask(simd, c0, c1),
+                        |base, c0, c1| self.first_pair2_in_64(simd, base, c0, c1),
+                        |b0, b1| (b0 == pe0 && b1 == pe1) || (b0 == po0 && b1 == po1),
+                    );
                 }
-                None
+                let e1m = <[u8; 16]>::from(self.even1_mask)[0];
+                let d0_hi = <[u8; 16]>::from(self.len2_d0_hi)[0];
+                Self::find_adjacent_candidate_byte(
+                    payload,
+                    |c0, c1| self.pair34_mask(simd, c0, c1),
+                    |base, c0, c1| self.first_pair34_in_64(simd, base, c0, c1),
+                    |b0, b1| {
+                        (b0 == pe0 && (b1 & e1m) == pe1) || ((b0 & 0xF0) == d0_hi && b1 == po0)
+                    },
+                )
             },
         )
     }
@@ -1414,6 +1419,59 @@ impl SkeletonContainsPlan {
                     .iter()
                     .all(|&(v, mask)| ((mask >> nibble_at(packed, usize::from(v))) & 1) != 0)
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fearless_simd::{Level, dispatch};
+
+    use super::*;
+
+    fn pack_nibble16(raw: &[u8], alphabet: &Alphabet16) -> Vec<u8> {
+        let mut packed = Vec::with_capacity(raw.len().div_ceil(2));
+        for pair in raw.chunks(2) {
+            let lo = alphabet.inverse[usize::from(pair[0])];
+            let hi = pair
+                .get(1)
+                .map_or(0, |&b| alphabet.inverse[usize::from(b)] << 4);
+            packed.push(lo | hi);
+        }
+        packed
+    }
+
+    #[test]
+    fn nibble16_prefilter_3_and_4_byte_needles_cover_all_alignments_and_boundaries() {
+        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+        for needle in [&b"def"[..], &b"dead"[..], &b"cafe"[..], &b"f0e"[..]] {
+            // Place the needle at every nibble position across 64B chunk, 16B remainder, and tail.
+            for total_nibbles in [6usize, 7, 32, 33, 160, 165] {
+                for start_nib in 0..=total_nibbles.saturating_sub(needle.len()) {
+                    let mut raw = vec![b'0'; total_nibbles];
+                    raw[start_nib..start_nib + needle.len()].copy_from_slice(needle);
+                    let packed = pack_nibble16(&raw, &alphabet);
+                    dispatch!(Level::new(), simd => {
+                        let pat = NibbleNeedleSimd::prepare(simd, needle, &alphabet);
+                        let hit = pat.find_candidate_byte(simd, &packed);
+                        assert_eq!(
+                            hit,
+                            Some(start_nib / 2),
+                            "needle={:?} total={total_nibbles} start={start_nib}",
+                            std::str::from_utf8(needle)
+                        );
+                        assert!(pat.verify_row(simd, &packed, raw.len(), needle, &alphabet));
+                    });
+                }
+            }
+            // Negative case: no false drops and zero spurious matches on uniform non-matching data.
+            let raw = vec![b'1'; 200];
+            let packed = pack_nibble16(&raw, &alphabet);
+            dispatch!(Level::new(), simd => {
+                let pat = NibbleNeedleSimd::prepare(simd, needle, &alphabet);
+                assert_eq!(pat.find_candidate_byte(simd, &packed), None);
+                assert!(!pat.verify_row(simd, &packed, raw.len(), needle, &alphabet));
+            });
         }
     }
 }

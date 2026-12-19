@@ -1,6 +1,6 @@
 use std::ops::{ControlFlow, Range};
 
-use fearless_simd::{Level, Simd, dispatch};
+use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use super::RangeOut;
 use crate::codecs::radix::{
@@ -429,7 +429,15 @@ fn decode_direct_symbol_range(
                 out.row_offsets,
             );
         } else {
-            decode_direct_symbol_prefixed(simd, table, sym_view, cp, range, out);
+            let mut body_scratch = Vec::new();
+            decode_direct_symbol_prefixed(
+                simd,
+                (table, sym_view),
+                cp,
+                range,
+                out,
+                &mut body_scratch,
+            );
         }
     });
     write_off
@@ -464,34 +472,178 @@ pub(super) fn decode_direct_symbol_plain<S: Simd>(
     decode_symbol_2h_or_span(simd, table, sym_view, range, output, midpoint);
 }
 
+/// Maximum decoded body bytes per L1D-resident tile in [`decode_direct_symbol_prefixed`].
+/// `16 KiB` fits inside 64 KiB L1D alongside `U8`/`U12` lookup tables while giving the 2-half
+/// symbol decoder `8 KiB` per half (~2,000+ tokens) with zero per-row `TOK_LENS` unpacking.
+const PREFIXED_TILE_BODY_MAX: usize = 16 * 1024;
+
+#[inline(always)]
+fn make_cp_vec<S: Simd>(simd: S, cp: &[u8]) -> Option<u8x16<S>> {
+    (1..=16).contains(&cp.len()).then(|| {
+        let mut pad = [0u8; 16];
+        pad[..cp.len()].copy_from_slice(cp);
+        u8x16::from_slice(simd, &pad)
+    })
+}
+
+#[inline(always)]
+fn write_const_prefix<S: Simd>(cp: &[u8], cp_vec: Option<u8x16<S>>, dst: &mut [u8], pos: usize) {
+    if let Some(vec) = cp_vec
+        && pos + 16 <= dst.len()
+    {
+        vec.store_slice(&mut dst[pos..pos + 16]);
+    } else if !cp.is_empty() {
+        dst[pos..pos + cp.len()].copy_from_slice(cp);
+    }
+}
+
+/// Plan one L1D-bounded body tile over `row_offsets[start_rel..]` and compute its byte-balanced
+/// 2-half midpoint when the tile is large enough for 2-half SIMD decoding.
+#[inline]
+fn plan_prefixed_tile(
+    row_offsets: &[u32],
+    cp_len: usize,
+    start_rel: usize,
+) -> (usize, usize, Option<(usize, usize)>) {
+    let n = row_offsets.len() - 1;
+    let mut rel_end = start_rel;
+    let mut tile_body = 0usize;
+    while rel_end < n {
+        let row_len = (row_offsets[rel_end + 1] - row_offsets[rel_end]) as usize;
+        let body_len = row_len.saturating_sub(cp_len);
+        if rel_end > start_rel && tile_body + body_len > PREFIXED_TILE_BODY_MAX {
+            break;
+        }
+        tile_body += body_len;
+        rel_end += 1;
+    }
+    let tile_rows = rel_end - start_rel;
+    let midpoint = if tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2 {
+        let target = tile_body / 2;
+        let mut acc = 0usize;
+        let mut mid = None;
+        for i in 0..tile_rows {
+            let row_len = (row_offsets[start_rel + i + 1] - row_offsets[start_rel + i]) as usize;
+            acc += row_len.saturating_sub(cp_len);
+            if acc >= target {
+                let mid_row = i + 1;
+                if mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128 {
+                    mid = Some((mid_row, acc));
+                }
+                break;
+            }
+        }
+        mid
+    } else {
+        None
+    };
+    (rel_end, tile_body, midpoint)
+}
+
+/// Scatter `const_prefix` + contiguous L1D-hot `body_buf` into `output` using slop-padded 16B/32B
+/// SIMD copies for short bodies (`<= 32 B`, covering timestamps/URLs/UUIDs with zero `memcpy`).
+#[inline(never)]
+fn scatter_prefixed_tile<S: Simd>(
+    simd: S,
+    cp: &[u8],
+    body_buf: &[u8],
+    output: &mut [u8],
+    row_offsets: &[u32],
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let cp_len = cp.len();
+            let cp_vec = make_cp_vec(simd, cp);
+            let mut src_off = 0usize;
+            for pair in row_offsets.windows(2) {
+                let row_start = pair[0] as usize;
+                let row_end = pair[1] as usize;
+                if row_end <= row_start {
+                    continue;
+                }
+                write_const_prefix(cp, cp_vec, output, row_start);
+                let body_start = row_start + cp_len;
+                if row_end <= body_start {
+                    continue;
+                }
+                let body_len = row_end - body_start;
+                if body_len <= 16 && body_start + 16 <= output.len() {
+                    u8x16::from_slice(simd, &body_buf[src_off..src_off + 16])
+                        .store_slice(&mut output[body_start..body_start + 16]);
+                } else if body_len <= 32 && body_start + 32 <= output.len() {
+                    u8x16::from_slice(simd, &body_buf[src_off..src_off + 16])
+                        .store_slice(&mut output[body_start..body_start + 16]);
+                    u8x16::from_slice(simd, &body_buf[src_off + 16..src_off + 32])
+                        .store_slice(&mut output[body_start + 16..body_start + 32]);
+                } else {
+                    output[body_start..row_end]
+                        .copy_from_slice(&body_buf[src_off..src_off + body_len]);
+                }
+                src_off += body_len;
+            }
+        },
+    );
+}
+
 #[inline]
 pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
     simd: S,
-    table: &SymbolTable,
-    sym_view: SymbolPayloadView<'_>,
+    (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
     cp: &[u8],
     range: Range<usize>,
     out: RangeOut<'_>,
+    body_scratch: &mut Vec<u8>,
 ) {
-    let mut cur_row = range.start;
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    table.decode_prefixed_rows_simd(
-        simd,
-        (sym_view.stream, cp),
-        (out.output, out.row_offsets),
-        |tok_offs| {
-            if cur_row >= range.end {
-                return 0;
+    let n = range.end - range.start;
+    if n == 0 {
+        return;
+    }
+    let mut rel = 0usize;
+    while rel < n {
+        let (rel_end, tile_body, midpoint) = plan_prefixed_tile(out.row_offsets, cp.len(), rel);
+        if rel_end == rel + 1 {
+            let row_start = out.row_offsets[rel] as usize;
+            let row_end = out.row_offsets[rel_end] as usize;
+            if row_end > row_start {
+                out.output[row_start..row_start + cp.len()].copy_from_slice(cp);
+                if tile_body > 0 {
+                    let dst_end = out.output.len().min(row_end + SIMD_SLOP);
+                    decode_symbol_2h_or_span(
+                        simd,
+                        table,
+                        sym_view,
+                        (range.start + rel)..(range.start + rel_end),
+                        &mut out.output[row_start + cp.len()..dst_end],
+                        None,
+                    );
+                }
             }
-            let g = cur_row >> 6;
-            let lane = cur_row & 63;
-            let glen = sym_view.unpack_group_tok_offsets(g, &mut raw_offs);
-            let take = (glen - lane).min(range.end - cur_row);
-            tok_offs[..=take].copy_from_slice(&raw_offs[lane..=lane + take]);
-            cur_row += take;
-            take
-        },
-    );
+        } else {
+            if tile_body > 0 {
+                let need = tile_body + SIMD_SLOP;
+                if body_scratch.len() < need {
+                    body_scratch.resize(need, 0);
+                }
+                decode_symbol_2h_or_span(
+                    simd,
+                    table,
+                    sym_view,
+                    (range.start + rel)..(range.start + rel_end),
+                    &mut body_scratch[..need],
+                    midpoint,
+                );
+            }
+            scatter_prefixed_tile(
+                simd,
+                cp,
+                body_scratch,
+                out.output,
+                &out.row_offsets[rel..=rel_end],
+            );
+        }
+        rel = rel_end;
+    }
 }
 
 #[derive(Clone, Copy)]
