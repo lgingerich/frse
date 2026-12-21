@@ -20,6 +20,7 @@ use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, U12_META_LEN_SHIFT, u12_byte_offset};
 use crate::config::RESIDUAL_PADDING_BYTES;
+use crate::util::slop::{PreloadedPrefix, copy_simd_inline};
 use crate::util::u64_to_usize;
 
 // The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
@@ -31,24 +32,6 @@ const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
 /// (`3 * 31 + 16 <= 128`), so the copies compile without bounds checks.
 const PHRASE_LEN_BOUND_MASK: u8 = 31;
 const _: () = assert!(PHRASE_LEN_MAX <= PHRASE_LEN_BOUND_MASK);
-
-/// Inline 16-byte SIMD copy for `LongPrefix` entries (`17..=272 B`), avoiding libc `memmove`
-/// call/stub overhead on every row in hot `Direct + Symbol` decode loops.
-#[inline(always)]
-fn copy_long_prefix_simd<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
-    let len = src.len();
-    if len < 16 {
-        dst[..len].copy_from_slice(src);
-        return;
-    }
-    let mut off = 0usize;
-    while off + 16 < len {
-        u8x16::from_slice(simd, &src[off..off + 16]).store_slice(&mut dst[off..off + 16]);
-        off += 16;
-    }
-    let tail = len - 16;
-    u8x16::from_slice(simd, &src[tail..len]).store_slice(&mut dst[tail..len]);
-}
 
 impl SymbolTable {
     /// Branchless single-row random-access decode of token range `tokens` directly into `target`
@@ -391,7 +374,7 @@ impl SymbolTable {
     }
 
     /// Single-pass direct-to-output prefixed row decoder for `const_prefix`-framed rows with
-    /// `LongPrefix`es or longer average bodies (`> 32 B`), hoisting `SymbolWidth`, `U12` tier,
+    /// `LongPrefix`es or longer average bodies (`> 256 B`), hoisting `SymbolWidth`, `U12` tier,
     /// `len_max <= 8`, and `has_long_prefixes` once across the entire range.
     #[inline]
     pub(crate) fn decode_prefixed_direct_simd<S: Simd>(
@@ -507,11 +490,7 @@ impl SymbolTable {
             #[inline(always)]
             || {
                 let emitter = SimdEmitter(simd);
-                let cp_vec = (1..=16).contains(&cp.len()).then(|| {
-                    let mut pad = [0u8; 16];
-                    pad[..cp.len()].copy_from_slice(cp);
-                    u8x16::from_slice(simd, &pad)
-                });
+                let cp_vecs = PreloadedPrefix::new(simd, cp);
                 let mut tok_offs = [0usize; 65];
                 let mut out_idx = 0usize;
                 while let count = next_group(&mut tok_offs)
@@ -524,13 +503,7 @@ impl SymbolTable {
                         if row_end <= row_start {
                             continue;
                         }
-                        if let Some(vec) = cp_vec
-                            && row_start + 16 <= output.len()
-                        {
-                            vec.store_slice(&mut output[row_start..row_start + 16]);
-                        } else if !cp.is_empty() {
-                            output[row_start..row_start + cp.len()].copy_from_slice(cp);
-                        }
+                        cp_vecs.write(simd, cp, output, row_start);
                         let body_start = row_start + cp.len();
                         if row_end <= body_start || self.body_count == 0 {
                             continue;
@@ -1093,7 +1066,7 @@ impl<S: Simd> PhraseEmitter for SimdEmitter<S> {
 
     #[inline(always)]
     fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
-        copy_long_prefix_simd(self.0, src, dst);
+        copy_simd_inline(self.0, src, dst);
     }
 }
 
@@ -1725,7 +1698,7 @@ fn emit_lp_or_body_u8<S: Simd>(
         }
     } else {
         let prefix = tables.sym.long_prefix(code - body_count);
-        copy_long_prefix_simd(simd, prefix, &mut out[p..p + prefix.len()]);
+        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
         *pos = p + prefix.len();
     }
 }
@@ -1757,7 +1730,7 @@ fn emit_lp_or_body_u12<S: Simd, const N: usize, const BYTES_LEN: usize, const OF
         *pos = p + len;
     } else {
         let prefix = tables.sym.long_prefix(code - body_count);
-        copy_long_prefix_simd(simd, prefix, &mut out[p..p + prefix.len()]);
+        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
         *pos = p + prefix.len();
     }
 }
@@ -2166,7 +2139,7 @@ mod tests {
             let src: Vec<u8> = (0..len).map(|i| narrow((i * 37 + 13) & 0xFF)).collect();
             let mut dst = vec![0xA5u8; len + 8];
             dispatch!(Level::new(), simd => {
-                copy_long_prefix_simd(simd, &src, &mut dst[..len]);
+                copy_simd_inline(simd, &src, &mut dst[..len]);
             });
             assert_eq!(&dst[..len], src.as_slice(), "len={len}");
             assert!(

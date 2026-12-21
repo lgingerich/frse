@@ -1069,7 +1069,7 @@ fn fill_symbol_view_tile_offsets(
     range_end: usize,
     tile_max_bytes: usize,
     tile_offsets: &mut [u32; VIEW_TILE_ROWS + 1],
-) -> Result<(usize, u32, bool), FrseError> {
+) -> Result<(usize, u32, u32), FrseError> {
     let mut tile_rows = 0usize;
     let mut tile_bytes = 0u32;
     let mut min_rlen = u32::MAX;
@@ -1096,7 +1096,7 @@ fn fill_symbol_view_tile_offsets(
             break;
         }
     }
-    Ok((tile_rows, tile_bytes, tile_rows > 0 && min_rlen > 12))
+    Ok((tile_rows, tile_bytes, min_rlen))
 }
 
 #[inline(never)]
@@ -1121,13 +1121,15 @@ fn decode_direct_symbol_views(
     dispatch!(Level::new(), simd => {
         while cur < range.end {
             let tile_start = cur;
-            let (tile_rows, tile_bytes, all_outlined) = fill_symbol_view_tile_offsets(
+            let (tile_rows, tile_bytes, min_rlen) = fill_symbol_view_tile_offsets(
                 row_lens,
                 &mut cur,
                 range.end,
                 tile_max_bytes,
                 &mut tile_offsets,
             )?;
+            let all_outlined = tile_rows > 0 && min_rlen > 12;
+            let no_empty = tile_rows > 0 && min_rlen as usize >= cp.len();
             let written = tile_bytes as usize;
             has_outlined |= views_out.decode_tile(
                 &mut write_off,
@@ -1149,7 +1151,7 @@ fn decode_direct_symbol_views(
                             decode_direct_symbol_prefixed(
                                 simd,
                                 (table, sym_view),
-                                cp,
+                                (cp, no_empty),
                                 tile_start..cur,
                                 RangeOut {
                                     output: tile_out,

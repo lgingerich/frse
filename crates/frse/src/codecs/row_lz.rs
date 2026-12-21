@@ -760,6 +760,7 @@ fn copy_overlap(out: &mut [u8], dst: usize, src: usize, len: usize) {
 /// Safe-Rust 16B/8B/4B wildcard copy from an external slice (`comp` or `dict`) into `out`,
 /// avoiding libc `memcpy` call overhead on short 1–48 B runs (including snippets at the very end
 /// of the preset dictionary where `sp + 16 > src.len()`) while keeping strict bounds safety.
+#[inline(always)]
 fn copy_wild_external(out: &mut [u8], op: usize, src: &[u8], sp: usize, len: usize) {
     if len <= 16 {
         if op + 16 <= out.len() && sp + 16 <= src.len() {

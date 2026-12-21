@@ -6,10 +6,104 @@
 //! via a `Drop` guard; [`padded_tail_copy`] copies a short wire tail into a zeroed stack array so
 //! tiny pages and final rows stay on SIMD paths instead of falling back to scalar loops.
 
+use fearless_simd::{Simd, prelude::*, u8x16};
+
 /// Trailing SIMD tail-padding bytes temporarily appended to `Vec<u8>` decode buffers (`64 B`).
 ///
 /// Checked in `config.rs` not to overflow `usize` when added to `u32::MAX`.
 pub(crate) const SIMD_SLOP: usize = crate::config::DECODE_BUFFER_PADDING as usize;
+
+/// Maximum byte length for inline 32B/16B `u8x16` slice copies (`copy_simd_inline`) before
+/// delegating to libc `memcpy`. Covers L1d-hot prefixes, `LongPrefix` entries (`<= 272 B`), and
+/// medium `Delta16`/prefixed bodies without `memcpy` PLT/dispatch overhead.
+pub(crate) const SIMD_INLINE_COPY_MAX: usize = 512;
+
+/// Inline 32B/16B `u8x16` copy for non-overlapping `src` -> `dst` slices, avoiding libc `memcpy`
+/// call/PLT overhead on short and medium runs (`16..=SIMD_INLINE_COPY_MAX` B).
+#[inline(always)]
+pub(crate) fn copy_simd_inline<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
+    let len = src.len();
+    if len < 16 {
+        dst[..len].copy_from_slice(src);
+        return;
+    }
+    let mut off = 0usize;
+    while off + 32 < len {
+        let v0 = u8x16::from_slice(simd, &src[off..off + 16]);
+        let v1 = u8x16::from_slice(simd, &src[off + 16..off + 32]);
+        v0.store_slice(&mut dst[off..off + 16]);
+        v1.store_slice(&mut dst[off + 16..off + 32]);
+        off += 32;
+    }
+    if off + 16 < len {
+        u8x16::from_slice(simd, &src[off..off + 16]).store_slice(&mut dst[off..off + 16]);
+    }
+    let tail = len - 16;
+    u8x16::from_slice(simd, &src[tail..len]).store_slice(&mut dst[tail..len]);
+}
+
+/// Preloaded `u8x16` SIMD registers for inline `const_prefix` writes (`1..=16 B` or `17..=32 B`),
+/// making the prefix-width state explicit without invalid `(None, Some(_))` combinations.
+#[derive(Clone, Copy)]
+pub(crate) enum PreloadedPrefix<S: Simd> {
+    /// Empty prefix (`0 B`) or long prefix (`> 32 B`, emitted via `copy_simd_inline` / `memcpy`).
+    None,
+    /// `1..=16 B` prefix zero-padded into one `u8x16` register.
+    One(u8x16<S>),
+    /// `17..=32 B` prefix split across two `u8x16` registers (`[0..16]` and zero-padded `[16..]`).
+    Two(u8x16<S>, u8x16<S>),
+}
+
+impl<S: Simd> PreloadedPrefix<S> {
+    #[inline(always)]
+    pub(crate) fn new(simd: S, cp: &[u8]) -> Self {
+        let len = cp.len();
+        if (1..=16).contains(&len) {
+            let mut pad = [0u8; 16];
+            pad[..len].copy_from_slice(cp);
+            Self::One(u8x16::from_slice(simd, &pad))
+        } else if (17..=32).contains(&len) {
+            let mut pad1 = [0u8; 16];
+            pad1[..len - 16].copy_from_slice(&cp[16..]);
+            Self::Two(
+                u8x16::from_slice(simd, &cp[..16]),
+                u8x16::from_slice(simd, &pad1),
+            )
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn write(self, simd: S, cp: &[u8], dst: &mut [u8], pos: usize) {
+        match self {
+            Self::One(v0) => {
+                if pos + 16 <= dst.len() {
+                    v0.store_slice(&mut dst[pos..pos + 16]);
+                } else {
+                    dst[pos..pos + cp.len()].copy_from_slice(cp);
+                }
+            }
+            Self::Two(v0, v1) => {
+                if pos + 32 <= dst.len() {
+                    v0.store_slice(&mut dst[pos..pos + 16]);
+                    v1.store_slice(&mut dst[pos + 16..pos + 32]);
+                } else {
+                    copy_simd_inline(simd, cp, &mut dst[pos..pos + cp.len()]);
+                }
+            }
+            Self::None => {
+                if !cp.is_empty() {
+                    if cp.len() <= SIMD_INLINE_COPY_MAX {
+                        copy_simd_inline(simd, cp, &mut dst[pos..pos + cp.len()]);
+                    } else {
+                        dst[pos..pos + cp.len()].copy_from_slice(cp);
+                    }
+                }
+            }
+        }
+    }
+}
 
 struct TruncateGuard<'a> {
     vec: &'a mut Vec<u8>,

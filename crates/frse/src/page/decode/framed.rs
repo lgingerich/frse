@@ -16,7 +16,9 @@ use crate::page::repr::{
     RawPayloadView, SymbolPayloadView, delta16_backward_walk, for_each_packed_range_chunk,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
-use crate::util::slop::{SIMD_SLOP, padded_tail_copy};
+use crate::util::slop::{
+    PreloadedPrefix, SIMD_INLINE_COPY_MAX, SIMD_SLOP, copy_simd_inline, padded_tail_copy,
+};
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
@@ -268,7 +270,7 @@ impl<'a> Delta16Chain<'a> {
             #[inline(always)]
             || {
                 let cp_len = self.cp.len();
-                let cp_vec = make_cp_vec(simd, self.cp);
+                let cp_vec = PreloadedPrefix::new(simd, self.cp);
                 let out_len = self.output.len();
                 let mut suf_pos = 0usize;
                 let mut write_off = u64_to_usize(self.write_off);
@@ -282,7 +284,7 @@ impl<'a> Delta16Chain<'a> {
                     if rlen > 0 {
                         let row_start = write_off;
                         if cp_len > 0 {
-                            write_const_prefix(self.cp, cp_vec, self.output, row_start);
+                            cp_vec.write(simd, self.cp, self.output, row_start);
                         }
                         let body_start = row_start + cp_len;
                         let body_len = rlen - cp_len;
@@ -326,7 +328,9 @@ impl<'a> Delta16Chain<'a> {
 
 /// Copy `plen` non-overlapping prefix bytes from `output[pstart..]` into `output[body_start..]`.
 /// For `<= 32 B` with output slop, loads into SIMD registers before storing so even if
-/// `pstart + 16 > body_start` the over-read never aliases the destination write.
+/// `pstart + 16 > body_start` the over-read never aliases the destination write. For
+/// `16..=SIMD_INLINE_COPY_MAX` B, splits at `body_start` and runs an inline 32B/16B SIMD loop
+/// without libc `memcpy` call overhead.
 #[inline(always)]
 fn copy_delta16_prefix<S: Simd>(
     simd: S,
@@ -344,14 +348,23 @@ fn copy_delta16_prefix<S: Simd>(
         v0.store_slice(&mut output[body_start..body_start + 16]);
         v1.store_slice(&mut output[body_start + 16..body_start + 32]);
     } else {
-        // `pstart + plen <= body_start` by Delta16 invariant: split proves non-overlap (`memcpy`).
+        // `pstart + plen <= body_start` by Delta16 invariant: split proves non-overlap.
         let (prev_part, cur_part) = output.split_at_mut(body_start);
-        cur_part[..plen].copy_from_slice(&prev_part[pstart..pstart + plen]);
+        if (16..=SIMD_INLINE_COPY_MAX).contains(&plen) {
+            copy_simd_inline(
+                simd,
+                &prev_part[pstart..pstart + plen],
+                &mut cur_part[..plen],
+            );
+        } else {
+            cur_part[..plen].copy_from_slice(&prev_part[pstart..pstart + plen]);
+        }
     }
 }
 
 /// Copy `len` bytes from slop-padded `src[src_off..]` to `dst[dst_off..]`, using 16B/32B SIMD
-/// stores when `len <= 32` and `dst_off + 16/32 <= dst_len`.
+/// stores for `<= 32 B` and an inline 32B/16B SIMD loop for `16..=SIMD_INLINE_COPY_MAX` B
+/// (zero `memcpy` calls).
 #[inline(always)]
 fn copy_slop_short<S: Simd>(
     simd: S,
@@ -368,6 +381,12 @@ fn copy_slop_short<S: Simd>(
             .store_slice(&mut dst[dst_off..dst_off + 16]);
         u8x16::from_slice(simd, &src[src_off + 16..src_off + 32])
             .store_slice(&mut dst[dst_off + 16..dst_off + 32]);
+    } else if (16..=SIMD_INLINE_COPY_MAX).contains(&len) {
+        copy_simd_inline(
+            simd,
+            &src[src_off..src_off + len],
+            &mut dst[dst_off..dst_off + len],
+        );
     } else {
         dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
     }
@@ -481,11 +500,13 @@ fn decode_direct_symbol_range(
 ) -> u32 {
     let mut write_off = 0u32;
     let mut out_row = 0usize;
+    let mut min_rlen = u32::MAX;
     // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
     // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
     for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
         let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
         for (slot, &rlen) in dst.iter_mut().zip(chunk) {
+            min_rlen = min_rlen.min(rlen);
             write_off = write_off.wrapping_add(rlen);
             *slot = write_off;
         }
@@ -495,6 +516,7 @@ fn decode_direct_symbol_range(
     if total_out == 0 {
         return 0;
     }
+    let no_empty = min_rlen as usize >= cp.len();
     dispatch!(Level::new(), simd => {
         if cp.is_empty() {
             decode_direct_symbol_plain(
@@ -510,7 +532,7 @@ fn decode_direct_symbol_range(
             decode_direct_symbol_prefixed(
                 simd,
                 (table, sym_view),
-                cp,
+                (cp, no_empty),
                 range,
                 out,
                 &mut body_scratch,
@@ -554,35 +576,59 @@ pub(super) fn decode_direct_symbol_plain<S: Simd>(
 /// symbol decoder `8 KiB` per half (~2,000+ tokens) with zero per-row `TOK_LENS` unpacking.
 const PREFIXED_TILE_BODY_MAX: usize = 16 * 1024;
 
-#[inline(always)]
-fn make_cp_vec<S: Simd>(simd: S, cp: &[u8]) -> Option<u8x16<S>> {
-    (1..=16).contains(&cp.len()).then(|| {
-        let mut pad = [0u8; 16];
-        pad[..cp.len()].copy_from_slice(cp);
-        u8x16::from_slice(simd, &pad)
-    })
-}
-
-#[inline(always)]
-fn write_const_prefix<S: Simd>(cp: &[u8], cp_vec: Option<u8x16<S>>, dst: &mut [u8], pos: usize) {
-    if let Some(vec) = cp_vec
-        && pos + 16 <= dst.len()
-    {
-        vec.store_slice(&mut dst[pos..pos + 16]);
-    } else if !cp.is_empty() {
-        dst[pos..pos + cp.len()].copy_from_slice(cp);
-    }
-}
-
 /// Plan one L1D-bounded body tile over `row_offsets[start_rel..]` and compute its byte-balanced
 /// 2-half midpoint when the tile is large enough for 2-half SIMD decoding.
+///
+/// When `no_empty` is true (every row in `row_offsets` has `row_len >= cp_len`), cumulative body
+/// bytes at any index `k` equal `(row_offsets[k] - row_offsets[start_rel]) - (k - start_rel) *
+/// cp_len`, reducing both tile sizing and midpoint lookup from `O(tile_rows)` linear scans to two
+/// `O(log N)` binary searches.
 #[inline]
 fn plan_prefixed_tile(
     row_offsets: &[u32],
     cp_len: usize,
     start_rel: usize,
+    no_empty: bool,
 ) -> (usize, usize, Option<(usize, usize)>) {
     let n = row_offsets.len() - 1;
+    if no_empty {
+        let base_off = row_offsets[start_rel] as usize;
+        let body_at =
+            |k: usize| -> usize { (row_offsets[k] as usize - base_off) - (k - start_rel) * cp_len };
+        // Binary search the largest `k in (start_rel + 1)..=n` with `body_at(k) <= PREFIXED_TILE_BODY_MAX`.
+        let mut lo = start_rel + 1;
+        let mut hi = n + 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if body_at(mid) <= PREFIXED_TILE_BODY_MAX {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let rel_end = (lo - 1).max(start_rel + 1);
+        let tile_body = body_at(rel_end);
+        let tile_rows = rel_end - start_rel;
+        let midpoint = if tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2 {
+            let target = tile_body / 2;
+            let mut mlo = start_rel + 1;
+            let mut mhi = rel_end;
+            while mlo < mhi {
+                let mid = mlo + (mhi - mlo) / 2;
+                if body_at(mid) < target {
+                    mlo = mid + 1;
+                } else {
+                    mhi = mid;
+                }
+            }
+            let acc = body_at(mlo);
+            let mid_row = mlo - start_rel;
+            (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128).then_some((mid_row, acc))
+        } else {
+            None
+        };
+        return (rel_end, tile_body, midpoint);
+    }
     let mut rel_end = start_rel;
     let mut tile_body = 0usize;
     while rel_end < n {
@@ -617,8 +663,8 @@ fn plan_prefixed_tile(
     (rel_end, tile_body, midpoint)
 }
 
-/// Scatter `const_prefix` + contiguous L1D-hot `body_buf` into `output` using slop-padded 16B/32B
-/// SIMD copies for short bodies (`<= 32 B`, covering timestamps/URLs/UUIDs with zero `memcpy`).
+/// Scatter `const_prefix` + contiguous L1D-hot `body_buf` into `output` using inline SIMD copies
+/// for short and medium bodies (`<= SIMD_INLINE_COPY_MAX`, zero `memcpy` calls).
 #[inline(never)]
 fn scatter_prefixed_tile<S: Simd>(
     simd: S,
@@ -631,7 +677,7 @@ fn scatter_prefixed_tile<S: Simd>(
         #[inline(always)]
         || {
             let cp_len = cp.len();
-            let cp_vec = make_cp_vec(simd, cp);
+            let cp_vec = PreloadedPrefix::new(simd, cp);
             let mut src_off = 0usize;
             for pair in row_offsets.windows(2) {
                 let row_start = pair[0] as usize;
@@ -639,7 +685,7 @@ fn scatter_prefixed_tile<S: Simd>(
                 if row_end <= row_start {
                     continue;
                 }
-                write_const_prefix(cp, cp_vec, output, row_start);
+                cp_vec.write(simd, cp, output, row_start);
                 let body_start = row_start + cp_len;
                 if row_end <= body_start {
                     continue;
@@ -659,18 +705,19 @@ fn scatter_prefixed_tile<S: Simd>(
 }
 
 /// Maximum average decoded body bytes per row for which the 2-pass L1D-tiled 2-half batch decode +
-/// SIMD scatter beats single-pass per-row decoding. Derived from `scatter_prefixed_tile`'s 32B
-/// SIMD register copy ceiling: when `avg_body <= 32 B` (timestamps/IDs/short codes), scatter runs
-/// in 1–2 register stores with zero `memcpy` and eliminates per-row `TOK_LENS` unpacking + short-
-/// row quad branch mispredicts; above 32 B (or with token-0 `LongPrefix`es), single-pass direct
-/// decode runs full 4-token quads per row without copying bodies twice.
-const PREFIXED_TILED_AVG_BODY_MAX: usize = 32;
+/// inline SIMD scatter beats single-pass per-row decoding. Derived from `PREFIXED_TILE_BODY_MAX`
+/// (`16 KiB`) and `SIMD_INLINE_COPY_MAX` (`512 B`): up to `256 B` average body keeps `>= 64` rows
+/// per 16 KiB tile and stays inside the inline SIMD copy ceiling so continuous 2-half 0-spill SIMD
+/// decode + L1d-hot scatter beats single-stream per-row decode without unpacking per-row
+/// `TOK_LENS`; above `256 B` (or with token-0 `LongPrefix`es, where single-pass peels token-0 once
+/// per row without per-quad LP checks), single-pass direct decode avoids copying long bodies twice.
+const PREFIXED_TILED_AVG_BODY_MAX: usize = 256;
 
 #[inline]
 fn decode_direct_symbol_prefixed_tiled<S: Simd>(
     simd: S,
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
-    cp: &[u8],
+    (cp, no_empty): (&[u8], bool),
     range: Range<usize>,
     out: RangeOut<'_>,
     body_scratch: &mut Vec<u8>,
@@ -678,7 +725,8 @@ fn decode_direct_symbol_prefixed_tiled<S: Simd>(
     let n = range.end - range.start;
     let mut rel = 0usize;
     while rel < n {
-        let (rel_end, tile_body, midpoint) = plan_prefixed_tile(out.row_offsets, cp.len(), rel);
+        let (rel_end, tile_body, midpoint) =
+            plan_prefixed_tile(out.row_offsets, cp.len(), rel, no_empty);
         if rel_end == rel + 1 {
             let row_start = out.row_offsets[rel] as usize;
             let row_end = out.row_offsets[rel_end] as usize;
@@ -727,7 +775,7 @@ fn decode_direct_symbol_prefixed_tiled<S: Simd>(
 pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
     simd: S,
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
-    cp: &[u8],
+    (cp, no_empty): (&[u8], bool),
     range: Range<usize>,
     out: RangeOut<'_>,
     body_scratch: &mut Vec<u8>,
@@ -741,7 +789,14 @@ pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
         && n >= 2
         && total_out <= n.saturating_mul(cp.len() + PREFIXED_TILED_AVG_BODY_MAX);
     if use_tiled {
-        decode_direct_symbol_prefixed_tiled(simd, (table, sym_view), cp, range, out, body_scratch);
+        decode_direct_symbol_prefixed_tiled(
+            simd,
+            (table, sym_view),
+            (cp, no_empty),
+            range,
+            out,
+            body_scratch,
+        );
         return;
     }
     let mut cur_row = range.start;
@@ -1115,8 +1170,8 @@ fn decode_direct_radix_const_len_inner<S: Simd, const HAS_PREFIX: bool>(
 
 #[inline(always)]
 fn decode_const_len_tail_rows<S: Simd, const HAS_PREFIX: bool>(
+    (simd, cp_vec): (S, PreloadedPrefix<S>),
     ctx: RadixGroupCtx<'_>,
-    cp_vec: Option<u8x16<S>>,
     (const_len, res_len, step): (u32, usize, usize),
     (mut pstart, mut write_off, mut write_off_u32): (usize, usize, u32),
     (output, row_offs_chunk): (&mut [u8], &mut [u32]),
@@ -1128,7 +1183,7 @@ fn decode_const_len_tail_rows<S: Simd, const HAS_PREFIX: bool>(
     let payload = ctx.radix_view.payload;
     for off_slot in row_offs_chunk {
         if HAS_PREFIX {
-            write_const_prefix(pref, cp_vec, output, write_off);
+            cp_vec.write(simd, pref, output, write_off);
         }
         let dst = &mut output[write_off + plen..];
         if res_len + SIMD_SLOP <= dst.len() {
@@ -1166,9 +1221,9 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
     let pref = ctx.cp;
     let plen = if HAS_PREFIX { pref.len() } else { 0 };
     let cp_vec = if HAS_PREFIX {
-        make_cp_vec(simd, pref)
+        PreloadedPrefix::new(simd, pref)
     } else {
-        None
+        PreloadedPrefix::None
     };
     let payload = ctx.radix_view.payload;
     let out_len = out.output.len();
@@ -1187,7 +1242,7 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
         {
             for off_slot in row_offs_chunk {
                 if HAS_PREFIX {
-                    write_const_prefix(pref, cp_vec, out.output, write_off);
+                    cp_vec.write(simd, pref, out.output, write_off);
                 }
                 decode_simd_row(&payload[pstart..], &mut out.output[write_off + plen..]);
                 pstart += step;
@@ -1197,8 +1252,8 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
             }
         } else {
             (write_off, write_off_u32) = decode_const_len_tail_rows::<S, HAS_PREFIX>(
+                (simd, cp_vec),
                 ctx,
-                cp_vec,
                 (const_len, res_len, step),
                 (pstart, write_off, write_off_u32),
                 (out.output, row_offs_chunk),
@@ -1576,7 +1631,7 @@ fn decode_direct_radix_general_tile_with<S: Simd>(
     mut decode_row: impl FnMut(RadixRow, &mut [u8]),
 ) -> u32 {
     let pref = ctx.cp;
-    let cp_vec = make_cp_vec(simd, pref);
+    let cp_vec = PreloadedPrefix::new(simd, pref);
     let mut write_off = 0usize;
     let mut out_row = 0usize;
     let mut row = range.start;
@@ -1590,7 +1645,7 @@ fn decode_direct_radix_general_tile_with<S: Simd>(
             let rlen = rbuf.lens.rlens[idx] as usize;
             if rlen > 0 {
                 if !pref.is_empty() {
-                    write_const_prefix(pref, cp_vec, out.output, write_off);
+                    cp_vec.write(simd, pref, out.output, write_off);
                 }
                 let res_len = rbuf.res_lens[idx];
                 if res_len > 0 {

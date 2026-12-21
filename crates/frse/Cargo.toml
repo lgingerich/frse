@@ -42,5 +42,11 @@ name = "filter"
 harness = false
 test = false
 
+# Criterion decode & scan microbenchmarks for long repetitive strings (no C++ FFI needed).
+[[bench]]
+name = "decode"
+harness = false
+test = false
+
 [lints]
 workspace = true
