@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::num::NonZeroU64;
 use std::ops::{Bound, ControlFlow, Range};
 
 use super::layout::{
@@ -35,6 +36,7 @@ const SYMBOL_WIRE_TLS_BYTES_MAX: usize = 128 * 1024;
 const RADIX_EXCEPTIONS_TLS_BYTES_MAX: usize = 1024 * 1024;
 
 struct SymbolTableCacheEntry {
+    id: NonZeroU64,
     tag: u64,
     wire: Vec<u8>,
     table: SymbolTable,
@@ -80,6 +82,8 @@ thread_local! {
     /// wire bytes (avoids multi-column thrashing when a worker thread scans several string columns
     /// concurrently; taken/returned via `Cell` so re-entrancy and unwinds stay safe).
     static PAGE_SYMBOL_TABLE: Cell<Vec<SymbolTableCacheEntry>> = const { Cell::new(Vec::new()) };
+    /// Monotonic per-thread identity counter for [`SymbolTableCacheEntry::id`].
+    static NEXT_SYMBOL_TABLE_ID: Cell<NonZeroU64> = const { Cell::new(NonZeroU64::MIN) };
     /// Reusable per-thread `RadixExceptions` cached by `(row_count, [6] EXCEPTIONS)` wire bytes.
     static PAGE_RADIX_EXCEPTIONS: Cell<Option<(u32, Vec<u8>, RadixExceptions)>> =
         const { Cell::new(None) };
@@ -909,7 +913,18 @@ impl<'a> FramedPage<'a> {
         symbol_table: SectionSpan,
         f: impl FnOnce(&SymbolTable) -> R,
     ) -> R {
-        with_page_symbol_table(self.slice(symbol_table), f)
+        with_page_symbol_table_id(self.slice(symbol_table), |_, table| f(table))
+    }
+
+    /// Borrow the unpacked [`SymbolTable`] together with its exact per-thread cache identity
+    /// (`None` when the table bypassed TLS retention).
+    #[inline]
+    pub(super) fn with_symbol_table_id<R>(
+        self,
+        symbol_table: SectionSpan,
+        f: impl FnOnce(Option<NonZeroU64>, &SymbolTable) -> R,
+    ) -> R {
+        with_page_symbol_table_id(self.slice(symbol_table), f)
     }
 
     /// Open `ParsedRadixMeta`, `RadixPayloadView`, and cached
@@ -1474,6 +1489,7 @@ fn with_page_radix_exceptions<R>(
 fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u8], tag: u64) {
     let mut entry = if cache.len() < SYMBOL_TABLE_TLS_SLOTS {
         SymbolTableCacheEntry {
+            id: NonZeroU64::MIN,
             tag: 0,
             wire: Vec::new(),
             table: SymbolTable::empty(),
@@ -1486,6 +1502,11 @@ fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u
         .table
         .reload_from_wire(&mut reader)
         .expect("trusted or validated SymbolTable wire section");
+    entry.id = NEXT_SYMBOL_TABLE_ID.with(|counter| {
+        let id = counter.get();
+        counter.set(id.checked_add(1).unwrap_or(NonZeroU64::MIN));
+        id
+    });
     entry.tag = tag;
     entry.wire.clear();
     entry.wire.extend_from_slice(section);
@@ -1499,17 +1520,20 @@ fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u
 
 /// Unpack `[1] SYMBOL_TABLE` into a reusable 16-slot per-thread LRU `SymbolTable` cache keyed by
 /// wire bytes (zero heap allocation and zero reload on repeat queries across up to 16 concurrent
-/// columns per worker thread) and run `f(&symbol_table)`. Sections exceeding
-/// [`SYMBOL_WIRE_TLS_BYTES_MAX`] (128 KiB) bypass TLS retention.
+/// columns per worker thread) and run `f(table_id, &symbol_table)`. Sections exceeding
+/// [`SYMBOL_WIRE_TLS_BYTES_MAX`] (128 KiB) bypass TLS retention and pass `None`.
 #[inline]
-fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTable) -> R) -> R {
+fn with_page_symbol_table_id<R>(
+    section: &[u8],
+    f: impl FnOnce(Option<NonZeroU64>, &SymbolTable) -> R,
+) -> R {
     if section.len() > SYMBOL_WIRE_TLS_BYTES_MAX {
         let mut reader = WireReader::new(section);
         let mut table = SymbolTable::empty();
         table
             .reload_from_wire(&mut reader)
             .expect("trusted or validated SymbolTable wire section");
-        return f(&table);
+        return f(None, &table);
     }
     let tag = symbol_section_tag(section);
     let mut cache = PAGE_SYMBOL_TABLE.take();
@@ -1528,7 +1552,7 @@ fn with_page_symbol_table<R>(section: &[u8], f: impl FnOnce(&SymbolTable) -> R) 
         }
     }
 
-    let result = f(&cache[0].table);
+    let result = f(Some(cache[0].id), &cache[0].table);
     PAGE_SYMBOL_TABLE.set(cache);
     result
 }
@@ -2764,7 +2788,9 @@ mod tests {
         let small_tbl = SymbolTable::new(SymbolWidth::U8, small_lens, small_t16, 2, 5);
         let mut small_wire = Vec::new();
         small_tbl.write_wire(&mut small_wire);
-        let count = with_page_symbol_table(&small_wire, SymbolTable::symbol_count);
+        let (small_id, count) =
+            with_page_symbol_table_id(&small_wire, |id, t| (id, t.symbol_count()));
+        assert!(small_id.is_some());
         assert_eq!(count, 2);
 
         // Build an oversized (> 128 KiB) U12 symbol table with LongPrefixes.
@@ -2794,7 +2820,9 @@ mod tests {
         big_tbl.write_wire(&mut big_wire);
         assert!(big_wire.len() > SYMBOL_WIRE_TLS_BYTES_MAX);
 
-        let big_count = with_page_symbol_table(&big_wire, SymbolTable::symbol_count);
+        let (big_id, big_count) =
+            with_page_symbol_table_id(&big_wire, |id, t| (id, t.symbol_count()));
+        assert!(big_id.is_none());
         assert_eq!(big_count, 601);
 
         // TLS must retain only the small table and never the oversized > 128 KiB wire buffer.

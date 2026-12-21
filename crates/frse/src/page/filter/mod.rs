@@ -6,8 +6,8 @@
 //! - ASCII case-insensitive mode ([`PageFilter::ignore_ascii_case`]).
 //! - `O(log D)` binary-search and recursive `DICT_PAGE`-delegated `WholeDictionary` filters.
 //! - Unified `<= 16B` exact and `> 16B` 16-byte-window `NfaFilter` compressed-domain prefilter
-//!   for `Direct + Symbol` residuals, compressed-domain SIMD filters for `Direct + Radix`, and
-//!   quarter-skipping in-place chaining for `Delta16`.
+//!   for `Direct + Symbol` and `Delta16 + Symbol` residuals, compressed-domain SIMD filters for
+//!   `Direct + Radix`, and quarter-skipping in-place chaining for `Delta16`.
 
 mod contains;
 mod delta16;
@@ -221,9 +221,9 @@ impl<'a> PageFilter<'a> {
 
     /// Vectorized `LIKE '%needle%'` substring filter (honors [`Self::ignore_ascii_case`]).
     ///
-    /// Uses `NfaFilter` directly for `<= 16B` needles on `Direct + Symbol` residuals, and runs
-    /// `NfaFilter` on the rarest 16B window as a compressed-domain prefilter for `> 16B` needles
-    /// before verifying candidate rows.
+    /// Uses `NfaFilter` directly for `<= 16B` needles on `Direct + Symbol` and `Delta16 + Symbol`
+    /// residuals, and runs `NfaFilter` on the rarest 16B window as a compressed-domain prefilter
+    /// for `> 16B` needles before verifying candidate rows.
     ///
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] or [`FrseError::BufferTooSmall`].
@@ -464,6 +464,163 @@ mod tests {
                             verify_scope_filters(page, &rows, r.clone(), mask, &mut out);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    fn assert_contains_chunks_match_oracle(
+        page: crate::FrsePage<'_>,
+        rows: &[Vec<u8>],
+        needle: &[u8],
+        ci: bool,
+        out: &mut Vec<u64>,
+    ) {
+        let expected: Vec<bool> = rows
+            .iter()
+            .map(|r| {
+                if ci {
+                    r.windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle))
+                } else {
+                    r.windows(needle.len()).any(|w| w == needle)
+                }
+            })
+            .collect();
+        let f = if ci {
+            page.filter().ignore_ascii_case()
+        } else {
+            page.filter()
+        };
+        f.contains(needle, out).expect("full contains");
+        for (i, &exp) in expected.iter().enumerate() {
+            assert_eq!(bit_is_set(out, i), exp, "full mismatch row {i}");
+        }
+        for chunk in [7u32, 64u32] {
+            let mut start = 0u32;
+            while start < page.row_count() {
+                let end = (start + chunk).min(page.row_count());
+                let cf = if ci {
+                    page.filter().with_row_range(start..end).ignore_ascii_case()
+                } else {
+                    page.filter().with_row_range(start..end)
+                };
+                cf.contains(needle, out).expect("chunk contains");
+                for row in start..end {
+                    assert_eq!(
+                        bit_is_set(out, (row - start) as usize),
+                        expected[row as usize],
+                        "chunk {chunk} mismatch at row {row}"
+                    );
+                }
+                start = end;
+            }
+        }
+    }
+
+    #[test]
+    fn nfa_cache_lru_and_chunked_contains_match_oracle() {
+        let codec = FrseCodec::default();
+        // 6 distinct Symbol pages (> 4-slot PAGE_NFA_CACHE) to exercise LRU eviction and exact
+        // per-table identity isolation across needles, case modes, and row-range chunks.
+        let mut pages = Vec::new();
+        for p in 0..6u32 {
+            let mut rows = Vec::with_capacity(260);
+            for i in 0..260u32 {
+                let mut s = format!(
+                    "otel.page{p}.row{i:04}: service=checkout-{:02} trace={:08x} payload=",
+                    i % 13,
+                    i.wrapping_mul(2_654_435_761) ^ p
+                );
+                for k in 0..8u32 {
+                    s.push_str(&format!(
+                        "seg{}_{:02x}_",
+                        (i + k + p) % 19,
+                        (i * 7 + k) & 0xFF
+                    ));
+                }
+                if i % 17 == p % 17 {
+                    s.push_str("Order Processing Failed!");
+                } else if i % 23 == 0 {
+                    s.push_str("order processing failed!");
+                }
+                rows.push(s.into_bytes());
+            }
+            let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+            let buf = codec.encode(&refs).expect("encode");
+            pages.push((buf, rows));
+        }
+
+        let needles: &[&[u8]] = &[
+            b"er",
+            b"failed",
+            b"Order",
+            b"Order Processing Failed!",
+            b"nonexistent_xyz",
+        ];
+        let mut out = Vec::new();
+        for (buf, rows) in &pages {
+            let page = buf.as_page();
+            for &needle in needles {
+                for ci in [false, true] {
+                    assert_contains_chunks_match_oracle(page, rows, needle, ci, &mut out);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delta16_symbol_simd_tail_contains_matches_oracle() {
+        let codec = FrseCodec::default();
+        let prefixes = [
+            "https://otel.prod.us-east-1.internal/v1/logs/checkout-service/",
+            "https://otel.prod.us-east-1.internal/v1/logs/payment-gateway/",
+            "https://otel.prod.us-west-2.internal/v1/logs/inventory-service/",
+        ];
+        let mut rows: Vec<Vec<u8>> = (0..512u32)
+            .map(|i| {
+                let pre = prefixes[(i as usize) % prefixes.len()];
+                let mut s = format!("{pre}2026/12/20/row_{i:04}_");
+                // Long variable suffix (> 16 tokens) to exercise SIMD Delta16 tail scanning.
+                for k in 0..24u32 {
+                    s.push_str(&format!("field{k}={:04x};", (i * 31 + k * 17) & 0xFFFF));
+                }
+                if i % 19 == 0 {
+                    s.push_str("Order Processing Failed!");
+                }
+                s.into_bytes()
+            })
+            .collect();
+        rows.sort_unstable();
+        let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let buf = codec.encode(&refs).expect("encode delta16");
+        let page = buf.as_page();
+        assert_eq!(page.anchor_mode(), crate::AnchorMode::Delta16);
+        assert_eq!(page.residual_mode(), crate::ResidualMode::Symbol);
+
+        let mut out = Vec::new();
+        for needle in [
+            b"failed".as_slice(),
+            b"order".as_slice(),
+            b"payment-gateway".as_slice(),
+            b"Order Processing Failed!".as_slice(),
+            b"missing_needle".as_slice(),
+        ] {
+            for ci in [false, true] {
+                let f = if ci {
+                    page.filter().ignore_ascii_case()
+                } else {
+                    page.filter()
+                };
+                f.contains(needle, &mut out).expect("delta16 contains");
+                for (i, row) in rows.iter().enumerate() {
+                    let exp = if ci {
+                        row.windows(needle.len())
+                            .any(|w| w.eq_ignore_ascii_case(needle))
+                    } else {
+                        row.windows(needle.len()).any(|w| w == needle)
+                    };
+                    assert_eq!(bit_is_set(&out, i), exp, "delta16 mismatch row {i}");
                 }
             }
         }

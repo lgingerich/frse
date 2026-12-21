@@ -234,13 +234,11 @@ proptest! {
         pattern in prop::collection::vec(prop::sample::select(vec![b'a', b'A', b'b', b'B', b'c']), 1..17),
     ) {
         let table = table_of(&phrases);
-        let mut masks = Vec::new();
-        let mut starts = Vec::new();
         for ignore_case in [false, true] {
             let nfa = if ignore_case {
-                table.build_nfa_filter_ignore_ascii_case(&pattern, &mut masks, &mut starts)
+                table.build_nfa_filter_ignore_ascii_case(&pattern)
             } else {
-                table.build_nfa_filter(&pattern, &mut masks, &mut starts)
+                table.build_nfa_filter(&pattern)
             };
             for (index, phrase) in phrases.iter().enumerate() {
                 let (expected_mask, expected_start) =
@@ -312,12 +310,9 @@ fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
 
 #[test]
 fn nfa_empty_pattern_matches_empty_and_non_empty_u8_and_u12_streams() {
-    let mut masks = Vec::new();
-    let mut starts = Vec::new();
-
     // Empty SymbolTable with empty stream.
     let empty_table = SymbolTable::empty();
-    let empty_nfa = empty_table.build_nfa_filter(b"", &mut masks, &mut starts);
+    let empty_nfa = empty_table.build_nfa_filter(b"");
     assert_eq!(
         empty_nfa.scan_tokens_find(&empty_table, &[], 0..0, 0),
         Some(0)
@@ -330,9 +325,9 @@ fn nfa_empty_pattern_matches_empty_and_non_empty_u8_and_u12_streams() {
         let stream = encode_tokens(width, &[0, 1, 2, 3, 0, 1, 2, 3, 1]);
         for ignore_case in [false, true] {
             let nfa = if ignore_case {
-                table.build_nfa_filter_ignore_ascii_case(b"", &mut masks, &mut starts)
+                table.build_nfa_filter_ignore_ascii_case(b"")
             } else {
-                table.build_nfa_filter(b"", &mut masks, &mut starts)
+                table.build_nfa_filter(b"")
             };
             // Empty and non-empty token ranges (even and odd start offsets for U12) must
             // all return `Some(range.start)` regardless of incoming NFA state.
@@ -361,12 +356,10 @@ fn nfa_step_tokens_prefix_handles_long_prefix_token() {
         let table = table_with_width_and_long_prefixes(width, body, &[long_prefix]);
         let lp_code = usize::from(table.body_count());
         let stream = encode_tokens(width, &[lp_code, 0, 1]);
-        let mut masks = Vec::new();
-        let mut starts = Vec::new();
 
         // Case 1: needle matches inside the LongPrefix before `target_pos`.
         {
-            let nfa = table.build_nfa_filter(b"example", &mut masks, &mut starts);
+            let nfa = table.build_nfa_filter(b"example");
             let target_pos = 18usize;
             let mut state_at = vec![0u32; target_pos + 1];
             let mut match_end = usize::MAX;
@@ -389,7 +382,7 @@ fn nfa_step_tokens_prefix_handles_long_prefix_token() {
 
         // Case 2: needle crosses the boundary from LongPrefix (token 0) into body token 1 ("tail").
         {
-            let nfa = table.build_nfa_filter(b"/ptail", &mut masks, &mut starts);
+            let nfa = table.build_nfa_filter(b"/ptail");
             let target_pos = 10usize;
             let mut state_at = vec![0u32; target_pos + 1];
             let mut match_end = usize::MAX;
@@ -414,7 +407,7 @@ fn nfa_step_tokens_prefix_handles_long_prefix_token() {
         // Case 3: needle finishes inside LongPrefix AFTER `target_pos` (token 0 overshoots
         // `target_pos`): `matched_any` is true, `match_end` stays `usize::MAX`.
         {
-            let nfa = table.build_nfa_filter(b".org/p", &mut masks, &mut starts);
+            let nfa = table.build_nfa_filter(b".org/p");
             let target_pos = 12usize;
             let mut state_at = vec![0u32; target_pos + 1];
             let mut match_end = usize::MAX;
@@ -443,12 +436,10 @@ fn assert_nfa_matches_for_pattern(
 ) {
     use fearless_simd::{Level, dispatch};
 
-    let mut masks = Vec::new();
-    let mut starts = Vec::new();
     let nfa = if ignore_case {
-        table.build_nfa_filter_ignore_ascii_case(pat, &mut masks, &mut starts)
+        table.build_nfa_filter_ignore_ascii_case(pat)
     } else {
-        table.build_nfa_filter(pat, &mut masks, &mut starts)
+        table.build_nfa_filter(pat)
     };
     let contains_ref = |hay: &[u8]| -> bool {
         if ignore_case {
@@ -626,10 +617,8 @@ fn u12_simd_nfa_matches_scalar_across_all_matcher_variants() {
     let stream = encode_tokens(SymbolWidth::U12, &codes);
 
     let needles: [&[u8]; 7] = [b"~", b"010!", b"021@", b"032#", b"043$", b"059%", b"145^"];
-    let mut nfa_masks = Vec::new();
-    let mut start_flags = Vec::new();
     for &needle in &needles {
-        let nfa = table.build_nfa_filter(needle, &mut nfa_masks, &mut start_flags);
+        let nfa = table.build_nfa_filter(needle);
         fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
             let matcher = nfa.u12_simd(simd);
             for start in [0usize, 1, 2, 17, 34, 35, 36, 60] {
@@ -688,10 +677,8 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
         (b"abcdefg%ijklmnop", 33, 3),
         (b"abcdefg^ijklmnop", last_caret, 4),
     ];
-    let mut nfa_masks = Vec::new();
-    let mut start_flags = Vec::new();
     for (needle, anchor_code, expected_kind) in cases {
-        let nfa = table.build_nfa_filter(needle, &mut nfa_masks, &mut start_flags);
+        let nfa = table.build_nfa_filter(needle);
         let match_codes = [
             0,
             1,

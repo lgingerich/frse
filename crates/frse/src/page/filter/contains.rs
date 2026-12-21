@@ -1,10 +1,14 @@
+use std::num::NonZeroU64;
 use std::ops::Range;
 
 use fearless_simd::{Level, Simd, dispatch};
 
 use super::fallback::{RowMatcher, RowPredCase, RowPredForCase};
 use super::radix::can_use_direct_radix_contains;
-use super::scan::{FramedScan, LenRange, PageScan, bytes_contains, with_query_scratch};
+use super::scan::{
+    FramedScan, LenRange, PageScan, bytes_contains, has_cached_nfa_for_table, with_cached_nfa_if,
+    with_query_scratch,
+};
 use crate::codecs::symbol::{
     NFA_PATTERN_LEN_MAX, NfaFilter, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, dispatch_u12_tier,
 };
@@ -270,8 +274,7 @@ impl FramedScan<'_> {
     ) -> Result<bool, FrseError> {
         match self.fp.layout.residuals {
             ResidualLayout::Symbol { .. } => {
-                self.filter_contains_direct_symbol_nfa(needle, ignore_ascii_case, out)?;
-                Ok(true)
+                self.filter_contains_direct_symbol_nfa(needle, ignore_ascii_case, out)
             }
             ResidualLayout::Radix { .. }
                 if can_use_direct_radix_contains(cp, needle, ignore_ascii_case) =>
@@ -336,13 +339,6 @@ impl FramedScan<'_> {
         } else if self.filter_contains_direct(cp, needle, ignore_ascii_case, out)? {
             return Ok(());
         }
-        if let ResidualLayout::Symbol { symbol_table, .. } = self.fp.layout.residuals
-            && !self.fp.with_symbol_table(symbol_table, |table| {
-                symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
-            })
-        {
-            return Ok(());
-        }
         if ignore_ascii_case {
             self.filter_contains_rows_simd::<true>(len_range, needle, out)
         } else {
@@ -350,9 +346,10 @@ impl FramedScan<'_> {
         }
     }
 
-    fn run_delta16_nfa_verified<const CI: bool>(
+    fn run_delta16_nfa_verified<S: Simd, const CI: bool>(
         self,
-        cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
+        simd: S,
+        cfg: (&SymbolTable, &NfaFilter, u32, u32, u32),
         views: (
             IndexedPackedU32<'_>,
             IndexedPackedU32<'_>,
@@ -364,25 +361,47 @@ impl FramedScan<'_> {
         let finder = PreparedSubstring::<CI>::new(needle);
         let table = cfg.0;
         let stream = views.2.stream;
-        dispatch!(Level::new(), simd => {
-            let scanner = finder.scanner(simd);
-            let mut matcher = RowMatcher::new(LenRange::ANY, |row: &[u8]| scanner.contains(row));
-            self.run_delta16_nfa_group_loop(cfg, views, out, |glen, gbuf, tok_offsets, cand| {
-                matcher.scan_delta16_word::<{ PHRASE_LEN_MAX as usize }>(
-                    cand,
-                    glen,
-                    cp,
-                    gbuf,
-                    |lane, dst| {
-                        let _ = table.decode_random_access_tokens(
-                            stream,
-                            tok_offsets[lane]..tok_offsets[lane + 1],
-                            dst,
-                        );
-                    },
-                )
-            });
+        let scanner = finder.scanner(simd);
+        let mut matcher = RowMatcher::new(LenRange::ANY, |row: &[u8]| scanner.contains(row));
+        self.run_delta16_nfa_group_loop(simd, cfg, views, out, |glen, gbuf, tok_offsets, cand| {
+            matcher.scan_delta16_word::<{ PHRASE_LEN_MAX as usize }>(
+                cand,
+                glen,
+                cp,
+                gbuf,
+                |lane, dst| {
+                    let _ = table.decode_random_access_tokens(
+                        stream,
+                        tok_offsets[lane]..tok_offsets[lane + 1],
+                        dst,
+                    );
+                },
+            )
         });
+    }
+
+    /// Select the `<= 16 B` NFA window for `needle`, returning `Ok(Some((win_off, window)))` to
+    /// run NFA, `Ok(None)` when the dictionary provably lacks a byte of `needle` (0 matches), or
+    /// `Err(())` when a cold `> 16 B` query should fall back to decoded scanning without paying
+    /// for `select_rarest_nfa_window`.
+    #[inline]
+    fn select_nfa_window<'n>(
+        self,
+        table_id: Option<NonZeroU64>,
+        table: &SymbolTable,
+        cp: &[u8],
+        needle: &'n [u8],
+        ignore_ascii_case: bool,
+    ) -> Result<Option<(usize, &'n [u8])>, ()> {
+        if needle.len() <= NFA_PATTERN_LEN_MAX {
+            return Ok(Some((0, needle)));
+        }
+        if !has_cached_nfa_for_table(table_id, ignore_ascii_case)
+            && !self.cold_nfa_worthwhile(table, NFA_PATTERN_LEN_MAX)
+        {
+            return Err(());
+        }
+        Ok(table.select_rarest_nfa_window(cp, needle, ignore_ascii_case))
     }
 
     fn filter_contains_delta16_symbol_nfa(
@@ -401,71 +420,74 @@ impl FramedScan<'_> {
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
 
-        let mut handled = true;
-        self.fp.with_symbol_table(symbol_table, |table| {
-            if table.has_present_bytes()
-                && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
-            {
-                return;
-            }
-            let nfa_window = if is_exact {
-                needle
-            } else {
-                let Some((_, win)) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case)
-                else {
-                    return;
+        let handled = self
+            .fp
+            .with_symbol_table_id(symbol_table, |table_id, table| {
+                if table.has_present_bytes()
+                    && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
+                {
+                    return true;
+                }
+                let nfa_window = match self.select_nfa_window(
+                    table_id,
+                    table,
+                    cp,
+                    needle,
+                    ignore_ascii_case,
+                ) {
+                    Ok(Some((_, win))) => win,
+                    Ok(None) => return true,
+                    Err(()) => return false,
                 };
-                win
-            };
-            if !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case) {
-                handled = false;
-                return;
-            }
-            with_query_scratch(
-                |s| &s.nfa_mask,
-                |masks| {
-                    with_query_scratch(
-                        |s| &s.nfa_start,
-                        |starts| {
-                            let nfa = if ignore_ascii_case {
-                                table.build_nfa_filter_ignore_ascii_case(nfa_window, masks, starts)
-                            } else {
-                                table.build_nfa_filter(nfa_window, masks, starts)
-                            };
-                            let init_state = nfa.eval_tail_state(cp);
-                            if init_state == 0 && nfa.no_start_symbols() {
-                                return;
-                            }
-                            let cfg = (table, &nfa, init_state, min_row_len, self.fp.cp_len());
-                            let views = (lens, plens, sym_view);
+                if !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case)
+                {
+                    return false;
+                }
+                with_cached_nfa_if(
+                    table_id,
+                    table,
+                    nfa_window,
+                    ignore_ascii_case,
+                    || self.cold_nfa_worthwhile(table, nfa_window.len()),
+                    |nfa| {
+                        let init_state = nfa.eval_tail_state(cp);
+                        if init_state == 0 && nfa.no_start_symbols() {
+                            return;
+                        }
+                        let cfg = (table, nfa, init_state, min_row_len, self.fp.cp_len());
+                        let views = (lens, plens, sym_view);
+                        dispatch!(Level::new(), simd => {
                             if is_exact {
-                                self.run_delta16_nfa_group_loop(cfg, views, out, |_, _, _, c| c);
+                                self.run_delta16_nfa_group_loop(simd, cfg, views, out, |_, _, _, c| c);
                             } else if ignore_ascii_case {
-                                self.run_delta16_nfa_verified::<true>(
+                                self.run_delta16_nfa_verified::<_, true>(
+                                    simd,
                                     cfg,
                                     views,
                                     (cp, needle),
                                     out,
                                 );
                             } else {
-                                self.run_delta16_nfa_verified::<false>(
+                                self.run_delta16_nfa_verified::<_, false>(
+                                    simd,
                                     cfg,
                                     views,
                                     (cp, needle),
                                     out,
                                 );
                             }
-                        },
-                    );
-                },
-            );
-        });
+                        });
+                    },
+                )
+                .is_some()
+            });
         Ok(handled)
     }
 
-    fn run_delta16_nfa_group_loop(
+    fn run_delta16_nfa_group_loop<S: Simd>(
         self,
-        cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
+        simd: S,
+        cfg: (&SymbolTable, &NfaFilter, u32, u32, u32),
         views: (
             IndexedPackedU32<'_>,
             IndexedPackedU32<'_>,
@@ -474,180 +496,194 @@ impl FramedScan<'_> {
         out: &mut [u64],
         verify_group: impl FnMut(usize, &GroupLens, &[usize; PACKED_GROUP_SIZE + 1], u64) -> u64,
     ) {
-        let table = cfg.0;
+        let (table, nfa) = (cfg.0, cfg.1);
         match table.width() {
             SymbolWidth::U8 => {
-                self.run_delta16_nfa_group_loop_width::<true, 256>(cfg, views, out, verify_group);
+                let u8_simd = nfa.u8_simd(simd);
+                self.run_delta16_nfa_group_loop_width::<_, true, 256>(
+                    (simd, cfg),
+                    views,
+                    out,
+                    |stream, toks, state| {
+                        if toks.len() >= 16 {
+                            nfa.scan_u8_find_simd(simd, &u8_simd, &stream[toks], state)
+                                .is_some()
+                        } else {
+                            nfa.scan_u8_find(&stream[toks], state).is_some()
+                        }
+                    },
+                    verify_group,
+                );
             }
-            SymbolWidth::U12 => dispatch_u12_tier!(table.table_capacity(), N => {
-                self.run_delta16_nfa_group_loop_width::<false, N>(cfg, views, out, verify_group);
-            }),
+            SymbolWidth::U12 => {
+                let u12_simd = nfa.u12_simd(simd);
+                dispatch_u12_tier!(table.table_capacity(), N => {
+                    self.run_delta16_nfa_group_loop_width::<_, false, N>(
+                        (simd, cfg),
+                        views,
+                        out,
+                        |stream, toks, state| {
+                            if toks.len() >= 16 {
+                                nfa.scan_u12_tier_find_simd::<_, N>(
+                                    simd, &u12_simd, stream, toks, state,
+                                )
+                                .is_some()
+                            } else {
+                                nfa.scan_u12_tier_short_find::<N>(stream, toks, state)
+                                    .is_some()
+                            }
+                        },
+                        verify_group,
+                    );
+                });
+            }
         }
     }
 
     #[inline(never)]
-    fn run_delta16_nfa_group_loop_width<const IS_U8: bool, const N: usize>(
+    fn run_delta16_nfa_group_loop_width<S: Simd, const IS_U8: bool, const N: usize>(
         self,
-        cfg: (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
+        (simd, cfg): (S, (&SymbolTable, &NfaFilter, u32, u32, u32)),
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
             IndexedPackedU32<'_>,
             SymbolPayloadView<'_>,
         ),
         out: &mut [u64],
+        mut scan_tail: impl FnMut(&[u8], Range<usize>, u32) -> bool,
         mut verify_group: impl FnMut(usize, &GroupLens, &[usize; PACKED_GROUP_SIZE + 1], u64) -> u64,
     ) {
-        let mut gbuf = GroupLens::new();
-        let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-        with_query_scratch(
-            |s| &s.nfa_state,
-            |state_at| {
-                state_at.clear();
-                state_at.resize(256, 0);
-                let mut dirty_hi = 0usize;
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let mut gbuf = GroupLens::new();
+                let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+                with_query_scratch(
+                    |s| &s.nfa_state,
+                    |state_at| {
+                        state_at.clear();
+                        state_at.resize(256, 0);
+                        let mut dirty_hi = 0usize;
 
-                for (g, out_word) in self.groups(out) {
-                    let active = self.active_word(g);
-                    if active == 0 {
-                        continue;
-                    }
-                    let glen = gbuf.unpack(g, lens, Some(plens));
-                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-                    let mut bits = 0u64;
-                    for q in 0..4usize {
-                        let q_start = q * DELTA16_GROUP_SIZE;
-                        if q_start >= glen {
-                            break;
+                        for (g, out_word) in self.groups(out) {
+                            let active = self.active_word(g);
+                            if active == 0 {
+                                continue;
+                            }
+                            let glen = gbuf.unpack(g, lens, Some(plens));
+                            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                            let mut bits = 0u64;
+                            for q in 0..4usize {
+                                let q_start = q * DELTA16_GROUP_SIZE;
+                                if q_start >= glen {
+                                    break;
+                                }
+                                let q_active = active & (0xFFFFu64 << q_start);
+                                if q_active == 0 {
+                                    continue;
+                                }
+                                let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
+                                    .min((q_start + DELTA16_GROUP_SIZE).min(glen));
+                                bits |= scan_delta16_nfa_quarter::<IS_U8, N>(
+                                    cfg,
+                                    sym_view.stream,
+                                    (&gbuf.rlens, &gbuf.plens, &tok_offsets),
+                                    (q_start, q_stop, q_active),
+                                    (state_at, &mut dirty_hi),
+                                    &mut scan_tail,
+                                );
+                            }
+                            if bits != 0 {
+                                bits = verify_group(glen, &gbuf, &tok_offsets, bits);
+                            }
+                            *out_word = bits;
                         }
-                        let q_active = active & (0xFFFFu64 << q_start);
-                        if q_active == 0 {
-                            continue;
-                        }
-                        let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
-                            .min((q_start + DELTA16_GROUP_SIZE).min(glen));
-                        bits |= scan_delta16_nfa_quarter::<IS_U8, N>(
-                            cfg,
-                            sym_view.stream,
-                            (&gbuf.rlens, &gbuf.plens, &tok_offsets),
-                            (q_start, q_stop, q_active),
-                            (state_at, &mut dirty_hi),
-                        );
-                    }
-                    if bits != 0 {
-                        bits = verify_group(glen, &gbuf, &tok_offsets, bits);
-                    }
-                    *out_word = bits;
-                }
+                    },
+                );
             },
         );
     }
 
-    fn scan_direct_symbol_contains_rows<const CI: bool>(
-        self,
-        (table, cp): (&SymbolTable, &[u8]),
-        (lens, sym_view): (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
-        min_row_len: u32,
-        needle: &[u8],
-        out: &mut [u64],
-    ) {
-        let finder = PreparedSubstring::<CI>::new(needle);
-        dispatch!(Level::new(), simd => {
-            let scanner = finder.scanner(simd);
-            let mut matcher = RowMatcher::new(
-                LenRange {
-                    min: min_row_len,
-                    max_incl: u32::MAX,
-                },
-                |row: &[u8]| scanner.contains(row),
-            );
-            let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let _ = lens.unpack_group(g, &mut rlen_buf);
-                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                *out_word = matcher.scan_direct_word(
-                    active,
-                    &rlen_buf,
-                    |_| cp,
-                    |lane, dst| {
-                        let _ = table.decode_random_access_tokens(
-                            sym_view.stream,
-                            tok_offs[lane]..tok_offs[lane + 1],
-                            dst,
-                        );
-                    },
-                );
-            }
-        });
+    /// Returns whether a cold `O(S)` [`NfaFilter`] build amortizes over decoding and SIMD-scanning
+    /// the active rows of this page.
+    ///
+    /// Cold NFA construction walks `~symbol_count * 6` phrase bytes (~12 ops/symbol), while decode
+    /// and SIMD scan scales with active payload bytes (~0.75 ops/raw-byte), giving a byte-based
+    /// break-even of `active_bytes >= symbol_count * 16` (`>= 4` active rows). Short 1–2 byte
+    /// needles have high anchor density (`U12NfaKind::Scalar` + frequent anchor verification),
+    /// reducing per-byte NFA savings and requiring `symbol_count * 96` active bytes to amortize a
+    /// cold build (cached NFAs bypass this check via [`with_cached_nfa_if`]).
+    #[inline]
+    fn cold_nfa_worthwhile(self, table: &SymbolTable, window_len: usize) -> bool {
+        let num_rows = self.fp.num_rows() as usize;
+        // `num_rows == 0` has zero active rows, so `checked_div` returning `None` safely falls
+        // back to `1` and `active_rows_capped(nfa_min_rows) >= nfa_min_rows` returns `false`.
+        let avg_row_len = (self.fp.layout.header.total_raw_bytes as usize)
+            .checked_div(num_rows)
+            .map_or(1, |avg| avg.max(1));
+        let bytes_per_symbol = if window_len <= 2 { 96 } else { 16 };
+        let min_active_bytes = usize::from(table.symbol_count()).saturating_mul(bytes_per_symbol);
+        let nfa_min_rows = min_active_bytes.div_ceil(avg_row_len).max(4);
+        self.active_rows_capped(nfa_min_rows) >= nfa_min_rows
     }
 
     fn run_direct_symbol_contains_nfa(
         self,
+        table_id: Option<NonZeroU64>,
         table: &SymbolTable,
         views: (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
         query: (&[u8], bool, u32),
         out: &mut [u64],
-    ) {
+    ) -> bool {
         let (lens, sym_view) = views;
         let (needle, ignore_ascii_case, min_row_len) = query;
         let cp = self.fp.const_prefix();
         let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
-        let (win_off, nfa_window) = if is_exact {
-            (0usize, needle)
-        } else {
-            let Some(sel) = table.select_rarest_nfa_window(cp, needle, ignore_ascii_case) else {
-                return;
+        let (win_off, nfa_window) =
+            match self.select_nfa_window(table_id, table, cp, needle, ignore_ascii_case) {
+                Ok(Some(sel)) => sel,
+                Ok(None) => return true,
+                Err(()) => return false,
             };
-            sel
-        };
         let cp_contains_window =
             !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case);
-        with_query_scratch(
-            |s| &s.nfa_mask,
-            |masks| {
-                with_query_scratch(
-                    |s| &s.nfa_start,
-                    |starts| {
-                        let nfa = if ignore_ascii_case {
-                            table.build_nfa_filter_ignore_ascii_case(nfa_window, masks, starts)
-                        } else {
-                            table.build_nfa_filter(nfa_window, masks, starts)
-                        };
-                        let init_state = if cp_contains_window || cp.is_empty() {
-                            0
-                        } else {
-                            nfa.eval_tail_state(cp)
-                        };
-                        if init_state == 0 && !cp_contains_window && nfa.no_start_symbols() {
-                            return;
-                        }
-                        let base_cfg = NfaScanBase {
-                            table,
-                            nfa: &nfa,
-                            cp,
-                            init_state,
-                            cp_contains_window,
-                            min_row_len,
-                        };
-                        dispatch!(Level::new(), simd => {
-                            if is_exact {
-                                self.run_direct_nfa_group_loop(simd, (&base_cfg, true), (lens, sym_view), out, |_, _, _, _| true);
-                            } else if ignore_ascii_case {
-                                let finder = PreparedSubstring::<true>::new(needle);
-                                self.run_direct_nfa_group_loop_verified((simd, &base_cfg), (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out);
-                            } else {
-                                let finder = PreparedSubstring::<false>::new(needle);
-                                self.run_direct_nfa_group_loop_verified((simd, &base_cfg), (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out);
-                            }
-                        });
-                    },
-                );
+        with_cached_nfa_if(
+            table_id,
+            table,
+            nfa_window,
+            ignore_ascii_case,
+            || self.cold_nfa_worthwhile(table, nfa_window.len()),
+            |nfa| {
+                let init_state = if cp_contains_window || cp.is_empty() {
+                    0
+                } else {
+                    nfa.eval_tail_state(cp)
+                };
+                if init_state == 0 && !cp_contains_window && nfa.no_start_symbols() {
+                    return;
+                }
+                let base_cfg = NfaScanBase {
+                    table,
+                    nfa,
+                    cp,
+                    init_state,
+                    cp_contains_window,
+                    min_row_len,
+                };
+                dispatch!(Level::new(), simd => {
+                    if is_exact {
+                        self.run_direct_nfa_group_loop(simd, (&base_cfg, true), (lens, sym_view), out, |_, _, _, _| true);
+                    } else if ignore_ascii_case {
+                        let finder = PreparedSubstring::<true>::new(needle);
+                        self.run_direct_nfa_group_loop_verified((simd, &base_cfg), (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out);
+                    } else {
+                        let finder = PreparedSubstring::<false>::new(needle);
+                        self.run_direct_nfa_group_loop_verified((simd, &base_cfg), (lens, sym_view), (win_off, needle.len()), finder.scanner(simd), out);
+                    }
+                });
             },
-        );
+        )
+        .is_some()
     }
 
     fn filter_contains_direct_symbol_nfa(
@@ -655,7 +691,7 @@ impl FramedScan<'_> {
         needle: &[u8],
         ignore_ascii_case: bool,
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
+    ) -> Result<bool, FrseError> {
         let ResidualLayout::Symbol {
             symbol_table,
             payload,
@@ -664,55 +700,32 @@ impl FramedScan<'_> {
             unreachable!("filter_contains_direct_symbol_nfa requires ResidualLayout::Symbol");
         };
         let Ok(min_row_len) = u32::try_from(needle.len()) else {
-            return Ok(());
+            return Ok(true);
         };
         let cp = self.fp.const_prefix();
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
 
-        self.fp.with_symbol_table(symbol_table, |table| {
-            // Building an `NfaFilter` walks every byte of all `S` symbols (~12 * S ops). When the
-            // active row count is tiny (`active_rows * 16 < S`, e.g. 4 KiB pages, narrow
-            // `with_row_range`, or sparse `selection_mask` from a prior predicate), decoding only
-            // active rows + hoisted SIMD scan skips both `present_bytes` and the `O(S)` NFA build.
-            let nfa_min_rows = usize::from(table.symbol_count()).div_ceil(16);
-            let active_capped = self.active_rows_capped(nfa_min_rows);
-            if active_capped == 0 {
-                return;
-            }
-            if active_capped < nfa_min_rows {
-                if ignore_ascii_case {
-                    self.scan_direct_symbol_contains_rows::<true>(
-                        (table, cp),
-                        (lens, sym_view),
-                        min_row_len,
-                        needle,
-                        out,
-                    );
-                } else {
-                    self.scan_direct_symbol_contains_rows::<false>(
-                        (table, cp),
-                        (lens, sym_view),
-                        min_row_len,
-                        needle,
-                        out,
-                    );
+        let handled = self
+            .fp
+            .with_symbol_table_id(symbol_table, |table_id, table| {
+                if self.active_rows_capped(1) == 0 {
+                    return true;
                 }
-                return;
-            }
-            if table.has_present_bytes()
-                && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
-            {
-                return;
-            }
-            self.run_direct_symbol_contains_nfa(
-                table,
-                (lens, sym_view),
-                (needle, ignore_ascii_case, min_row_len),
-                out,
-            );
-        });
-        Ok(())
+                if table.has_present_bytes()
+                    && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
+                {
+                    return true;
+                }
+                self.run_direct_symbol_contains_nfa(
+                    table_id,
+                    table,
+                    (lens, sym_view),
+                    (needle, ignore_ascii_case, min_row_len),
+                    out,
+                )
+            });
+        Ok(handled)
     }
 
     #[inline(never)]
@@ -950,26 +963,11 @@ fn symbol_table_covers_needle(
 
 struct NfaScanBase<'a> {
     table: &'a SymbolTable,
-    nfa: &'a NfaFilter<'a>,
+    nfa: &'a NfaFilter,
     cp: &'a [u8],
     init_state: u32,
     cp_contains_window: bool,
     min_row_len: u32,
-}
-
-#[inline(always)]
-fn scan_nfa_tail<const IS_U8: bool, const N: usize>(
-    nfa: &NfaFilter<'_>,
-    stream: &[u8],
-    toks: Range<usize>,
-    state: u32,
-) -> bool {
-    if IS_U8 {
-        nfa.scan_u8_find(&stream[toks], state).is_some()
-    } else {
-        nfa.scan_u12_tier_short_find::<N>(stream, toks, state)
-            .is_some()
-    }
 }
 
 #[inline(always)]
@@ -1022,7 +1020,7 @@ fn accept_remaining_quarter_lanes(
 
 #[inline]
 fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
-    (table, nfa, init_state, min_row_len, cp_len): (&SymbolTable, &NfaFilter<'_>, u32, u32, u32),
+    (table, nfa, init_state, min_row_len, cp_len): (&SymbolTable, &NfaFilter, u32, u32, u32),
     stream: &[u8],
     (rlen_buf, plen_buf, tok_offsets): (
         &[u32; PACKED_GROUP_SIZE],
@@ -1031,6 +1029,7 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
     ),
     (q_start, q_stop, q_active): (usize, usize, u64),
     (state_at, dirty_hi): (&mut Vec<u32>, &mut usize),
+    scan_tail: &mut impl FnMut(&[u8], Range<usize>, u32) -> bool,
 ) -> u64 {
     let q_len = q_stop - q_start;
     let (next_plen, min_read) =
@@ -1073,8 +1072,7 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
             if is_active
                 && rlen >= min_row_len
                 && (row_matched
-                    || (next_tok < toks.end
-                        && scan_nfa_tail::<IS_U8, N>(nfa, stream, next_tok..toks.end, end_state)))
+                    || (next_tok < toks.end && scan_tail(stream, next_tok..toks.end, end_state)))
             {
                 bits |= 1u64 << lane;
             }
@@ -1088,9 +1086,7 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
             }
         } else if is_active
             && rlen >= min_row_len
-            && (row_matched
-                || (!toks.is_empty()
-                    && scan_nfa_tail::<IS_U8, N>(nfa, stream, toks, state_at[plen])))
+            && (row_matched || (!toks.is_empty() && scan_tail(stream, toks, state_at[plen])))
         {
             bits |= 1u64 << lane;
         }

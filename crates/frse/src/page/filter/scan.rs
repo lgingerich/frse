@@ -4,10 +4,13 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::num::NonZeroU64;
 use std::ops::{Bound, Range};
 
 use crate::codecs::mini_block::MiniBlockIdsView;
-use crate::codecs::symbol::{SymbolTable, SymbolWidth, read_u12_token};
+use crate::codecs::symbol::{
+    NFA_PATTERN_LEN_MAX, NfaFilter, SymbolTable, SymbolWidth, read_u12_token,
+};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
@@ -26,7 +29,6 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 pub(super) struct QueryScratch {
     pub(super) packed_needle: Cell<Vec<u8>>,
     pub(super) decode_buf: Cell<Vec<u8>>,
-    pub(super) nfa_mask: Cell<Vec<u64>>,
     pub(super) nfa_start: Cell<Vec<u8>>,
     pub(super) nfa_state: Cell<Vec<u32>>,
     pub(super) verdicts: Cell<Vec<Verdict>>,
@@ -42,7 +44,6 @@ impl QueryScratch {
         Self {
             packed_needle: Cell::new(Vec::new()),
             decode_buf: Cell::new(Vec::new()),
-            nfa_mask: Cell::new(Vec::new()),
             nfa_start: Cell::new(Vec::new()),
             nfa_state: Cell::new(Vec::new()),
             verdicts: Cell::new(Vec::new()),
@@ -57,6 +58,109 @@ impl QueryScratch {
 
 thread_local! {
     static QUERY_SCRATCH: QueryScratch = const { QueryScratch::new() };
+    /// Small 4-slot per-thread LRU cache of compiled [`NfaFilter`]s keyed by exact
+    /// `(symbol_table_id, ignore_ascii_case, pattern_window)` (`<= 4 × 37 KiB = 148 KiB` max
+    /// footprint per thread). Eliminates repeated `O(S)` NFA rebuilds across `with_row_range`
+    /// batches and across consecutive pages sharing `FrseEncoder`'s cached `SymbolTable`.
+    static PAGE_NFA_CACHE: Cell<Vec<NfaCacheEntry>> = const { Cell::new(Vec::new()) };
+}
+
+const NFA_CACHE_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NfaCacheKey {
+    table_id: NonZeroU64,
+    pattern: [u8; NFA_PATTERN_LEN_MAX],
+    pattern_len: u8,
+    ignore_ascii_case: bool,
+}
+
+impl NfaCacheKey {
+    #[inline(always)]
+    fn new(table_id: NonZeroU64, pattern: &[u8], ignore_ascii_case: bool) -> Self {
+        let tail = &pattern[pattern.len().saturating_sub(NFA_PATTERN_LEN_MAX)..];
+        let mut buf = [0u8; NFA_PATTERN_LEN_MAX];
+        buf[..tail.len()].copy_from_slice(tail);
+        Self {
+            table_id,
+            pattern: buf,
+            pattern_len: crate::util::narrow(tail.len()),
+            ignore_ascii_case,
+        }
+    }
+}
+
+struct NfaCacheEntry {
+    key: NfaCacheKey,
+    nfa: NfaFilter,
+}
+
+/// Returns `true` iff any compiled [`NfaFilter`] for `(table_id, ignore_ascii_case)` is currently
+/// resident in the per-thread LRU cache (used to skip `O(S)` `select_rarest_nfa_window` scans on
+/// cold small-window queries with `> 16 B` needles).
+#[inline]
+pub(super) fn has_cached_nfa_for_table(
+    table_id: Option<NonZeroU64>,
+    ignore_ascii_case: bool,
+) -> bool {
+    let Some(id) = table_id else {
+        return false;
+    };
+    let cache = PAGE_NFA_CACHE.take();
+    let hit = cache
+        .iter()
+        .any(|e| e.key.table_id == id && e.key.ignore_ascii_case == ignore_ascii_case);
+    PAGE_NFA_CACHE.set(cache);
+    hit
+}
+
+/// Borrow a compiled [`NfaFilter`] for `(table, pattern, ignore_ascii_case)` in a single
+/// `PAGE_NFA_CACHE` probe: hits run immediately with zero build cost and zero metadata copy,
+/// while misses build only when `allow_cold_build()` returns `true` (returning `None` otherwise).
+#[inline]
+pub(super) fn with_cached_nfa_if<R>(
+    table_id: Option<NonZeroU64>,
+    table: &SymbolTable,
+    pattern: &[u8],
+    ignore_ascii_case: bool,
+    allow_cold_build: impl FnOnce() -> bool,
+    body: impl FnOnce(&NfaFilter) -> R,
+) -> Option<R> {
+    let Some(id) = table_id else {
+        if !allow_cold_build() {
+            return None;
+        }
+        let mut nfa = NfaFilter::new();
+        table.rebuild_nfa_filter(pattern, ignore_ascii_case, &mut nfa);
+        return Some(body(&nfa));
+    };
+    let key = NfaCacheKey::new(id, pattern, ignore_ascii_case);
+    let mut cache = PAGE_NFA_CACHE.take();
+    let hit_first = cache.first().is_some_and(|e| e.key == key);
+    if !hit_first {
+        if let Some(pos) = cache.iter().skip(1).position(|e| e.key == key) {
+            cache[..=pos + 1].rotate_right(1);
+        } else {
+            if !allow_cold_build() {
+                PAGE_NFA_CACHE.set(cache);
+                return None;
+            }
+            let mut entry = if cache.len() < NFA_CACHE_SLOTS {
+                NfaCacheEntry {
+                    key,
+                    nfa: NfaFilter::new(),
+                }
+            } else {
+                cache.pop().expect("cache non-empty")
+            };
+            entry.key = key;
+            table.rebuild_nfa_filter(pattern, ignore_ascii_case, &mut entry.nfa);
+            cache.insert(0, entry);
+        }
+    }
+    let result = body(&cache[0].nfa);
+    PAGE_NFA_CACHE.set(cache);
+    Some(result)
 }
 
 /// Maximum per-slot byte capacity retained in [`QUERY_SCRATCH`] TLS after a call (`64 KiB` covers

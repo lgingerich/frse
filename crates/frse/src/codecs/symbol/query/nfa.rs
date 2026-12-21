@@ -141,12 +141,6 @@ impl<S: Simd> U12TierUnpack<S> {
 /// table lookups (`FP_16 = 1 - (1 - 512/65536)^16 = 11.8%`, roughly `<= 22` random anchors).
 pub(super) const U12_BLOOM_MAX_PRODUCT: u32 = 512;
 
-/// Zipf-rank weight numerator for `0..4096` `U12` symbol indices (`ZIPF_WEIGHT_NUM / (idx + 16)`).
-/// `8192 / (4095 + 16) == 1 >= 1` guarantees every valid `U12` symbol has strictly positive weight,
-/// so `freq[b] == 0` in `select_rarest_nfa_window` remains an exact missing-byte proof.
-pub(super) const ZIPF_WEIGHT_NUM: u32 = 8192;
-const _: () = assert!(ZIPF_WEIGHT_NUM / (4095 + 16) >= 1);
-
 /// Homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
 ///
 /// Packs each symbol's complete Shift-And transition
@@ -159,10 +153,12 @@ const _: () = assert!(ZIPF_WEIGHT_NUM / (4095 + 16) >= 1);
 ///   `state == 0` scans skip 32 `U8` tokens at a time via `fearless_simd` ([`U8NfaSimd`]) or 16
 ///   `U12` tokens (24 bytes) at a time via [`U12NfaSimd`], running the exact Shift-And transition
 ///   only across the tiny `<= pattern_len`-token window around each anchor hit.
+/// - Owns its `nfa_masks` / `start_flags` buffers so [`SymbolTable::rebuild_nfa_filter`] can
+///   rebuild cached instances in-place with zero heap allocation and zero per-hit metadata copy.
 #[derive(Debug, Clone)]
-pub(crate) struct NfaFilter<'a> {
-    pub(super) nfa_masks: &'a [u64],
-    pub(super) start_flags: &'a [u8],
+pub(crate) struct NfaFilter {
+    pub(super) nfa_masks: Vec<u64>,
+    pub(super) start_flags: Vec<u8>,
     /// Per-byte bitmask of matching positions in the tracked `<= 16`-byte pattern (used by
     /// [`Self::eval_tail_state`] for `const_prefix` boundary crossings).
     pub(super) char_mask: [u32; 256],
@@ -188,16 +184,14 @@ pub(crate) struct NfaFilter<'a> {
     pub(super) u12_bloom_eligible: bool,
 }
 
-impl<'a> NfaFilter<'a> {
-    pub(super) fn empty(
-        nfa_masks: &'a [u64],
-        start_flags: &'a [u8],
-        char_mask: [u32; 256],
-    ) -> Self {
+impl NfaFilter {
+    /// Construct an empty, reusable [`NfaFilter`] ready for [`SymbolTable::rebuild_nfa_filter`].
+    #[must_use]
+    pub(crate) const fn new() -> Self {
         Self {
-            nfa_masks,
-            start_flags,
-            char_mask,
+            nfa_masks: Vec::new(),
+            start_flags: Vec::new(),
+            char_mask: [0u32; 256],
             anchor_bloom_lo: [0u8; 32],
             u12_bloom_hi: [0u8; 32],
             anchors: [0u16; 4],
@@ -208,6 +202,19 @@ impl<'a> NfaFilter<'a> {
             no_start_symbols: false,
             u12_bloom_eligible: false,
         }
+    }
+
+    pub(super) fn reset_empty(&mut self, char_mask: [u32; 256]) {
+        self.char_mask = char_mask;
+        self.anchor_bloom_lo = [0u8; 32];
+        self.u12_bloom_hi = [0u8; 32];
+        self.anchors = [0u16; 4];
+        self.anchor_count = 0;
+        self.state_mask = 0;
+        self.pattern_len = 0;
+        self.anchor_pos = 0;
+        self.no_start_symbols = false;
+        self.u12_bloom_eligible = false;
     }
 
     /// Length in bytes of the tracked pattern (`0..=16`).
