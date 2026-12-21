@@ -167,17 +167,19 @@ Additional header invariants:
 - **`[2] DICT_IDS`:** `MiniBlockIds` (§1.4) mapping `num_rows` rows into `0..dict_num_rows`. When `FLAG_HAS_NULLS == 1`, `entry[0]` MUST be `""` and every `NULL` row MUST reference ID `0` (if an input has valid `""` rows alongside `NULL`, both share ID `0` and `[0] VALIDITY` distinguishes them).
 
 #### `[1] SYMBOL_TABLE` (`Framed` + `Symbol`)
-- `body_count: u16 LE` (`1..=256` for `U8`, `1..=4096` for `U12`)
+- `body_count: u16 LE` (`1..=256` for `U8`, `1..=4096` for `U12` / `Huff12`)
 - `width_tag: u8`:
-  - bits `0..=6`: `0` = `SymbolWidth::U8`, `1` = `SymbolWidth::U12` (others invalid)
+  - bits `0..=6`: `0` = `SymbolWidth::U8`, `1` = `SymbolWidth::U12`, `2` = `SymbolWidth::Huff12` (others invalid)
   - bit `7` (`0x80`, `HAS_LONG_PREFIXES_FLAG`): `1` iff a token-0 `LongPrefix` tier follows immediately
 - **If `HAS_LONG_PREFIXES_FLAG` is set:**
-  - `prefix_count: u16 LE` (`>= 1`, `body_count + prefix_count <= 256` for `U8` or `<= 4096` for `U12`)
+  - `prefix_count: u16 LE` (`>= 1`, `body_count + prefix_count <= 256` for `U8` or `<= 4096` for `U12` / `Huff12`)
   - `prefix_lens_minus_17: [u8; prefix_count]` (each entry `d` encodes length `d + 17` in `17..=272`)
   - `prefix_bytes: [u8; sum(d + 17)]` (concatenated raw long-prefix bytes; token codes `body_count .. body_count + prefix_count` are valid ONLY at token index 0 of a row, and are forbidden when `FLAG_PREFIX_DELTA16 == 1`)
-- `max_len: u8` (`1..=16`; MUST equal `max(lens)`)
-- `lens: [u8; body_count]` (each in `1..=16`)
+- `max_len: u8` (`1..=128`; MUST equal `max(lens)`)
+- `lens: [u8; body_count]` (each in `1..=max_len`; canonically, all short body phrases `1..=16` MUST precede any long interior body phrases `17..=128`)
 - `phrases: [u8; sum(lens)]` (concatenated raw body phrase bytes)
+- **If `width_tag & 0x7F == 2` (`SymbolWidth::Huff12`):**
+  - `code_lens: [u8; ceil((body_count + prefix_count) / 2)]` (packed 4-bit canonical Huffman bit lengths in `0..=12`, low nibble = even symbol, high nibble = odd symbol; trailing high nibble MUST be `0` when total symbols is odd; `0` = unused; at least `2` active symbols MUST be present and `sum_{L > 0} 2^(12 - L)` MUST equal `4096` for a complete prefix-free canonical tree)
 
 #### `[2] RADIX_META` (`Framed` + `Radix`)
 - **Canonical `Alphabet16` (`16` B) / `Alphabet64` (`64` B):** Let `digits` be the leading run of pairwise-distinct bytes; every entry at index `>= digits` MUST be `0x00`.
@@ -209,8 +211,8 @@ Additional header invariants:
   - Otherwise: concatenated raw residual bytes (64-row group offsets derived in `O(1)` from `[4] ROW_LENS` and optional `[5] AUX` `prefix_lens`).
 - **`Symbol`:**
   - **`stream_len: u32 LE`** (`4` bytes)
-  - **`sym_stream: [u8; stream_len]`** (continuous `U8` or packed `U12` stream; trailing odd `U12` high nibble MUST be `0`)
-  - **`tok_wire: IndexedPackedU32(num_rows)`** (per-row token counts; `payload_byte_len(total_tokens)` MUST equal `stream_len`)
+  - **`sym_stream: [u8; stream_len]`** (continuous `U8`, packed `U12`, or LSB-first bit-reversed canonical `Huff12` bitstream; trailing odd `U12` high nibble or unused trailing `Huff12` pad bits MUST be `0`)
+  - **`tok_wire: IndexedPackedU32(num_rows)`** (per-row token counts for `U8`/`U12`, or per-row bit lengths for `Huff12`; `payload_byte_len(total_sum)` MUST equal `stream_len`)
   *(Placing `[stream_len][sym_stream]` before `tok_wire` lets encoders stream `sym_stream` directly into the wire buffer, patch `stream_len` in place, and append `tok_wire` with zero intermediate copy while keeping `O(1)` open.)*
 - **`SkeletonNibble16` / `Nibble16` / `Radix64`:**
   - `group_offsets: [u32 LE; G]` (`4 * ceil(num_rows / 64)` bytes)

@@ -385,7 +385,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                             &expected,
                             selection_mask,
                             &bitmap,
-                            |row| std::ops::RangeBounds::contains(&(lower, upper), &row),
+                            |row| std::ops::RangeBounds::<&[u8]>::contains(&(lower, upper), &row),
                             &format!("{name}/{mask_label}/between {lower:?}..{upper:?}"),
                         );
                     }
@@ -2179,9 +2179,17 @@ fn like_fast_paths_row_lz_prefix_and_between_verdicts_match_reference() {
                 2 => format!("mmm_{shared_80}_variant_{:04}", i + 500),
                 _ => format!("zzz_{shared_80}_variant_{i:04}"),
             };
+            let mut rng = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+            let mut unique_chunk = String::with_capacity(260);
+            for _ in 0..32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                unique_chunk.push_str(&format!("{:08x}", rng & 0xFFFF_FFFF));
+            }
             let body = format!(
                 "{{\"header\":\"{head}\",\"payload\":\"{}\"}}",
-                "repeated_json_block_0123456789abcdef_".repeat(90)
+                unique_chunk.repeat(8)
             );
             Some(body.into_bytes())
         })
@@ -2543,10 +2551,18 @@ fn in_values_shared_prefix_suffix_bloom_and_row_lz_parity() {
     // 2) Repetitive long JSON rows -> `Direct+RowLz` (exercises `filter_in_direct_row_lz`).
     let lz_rows: Vec<Vec<u8>> = (0..200)
         .map(|i| {
+            let mut rng = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xE703_7ED1_A0B4_28DB;
+            let mut unique_chunk = String::with_capacity(260);
+            for _ in 0..32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                unique_chunk.push_str(&format!("{:08x}", rng & 0xFFFF_FFFF));
+            }
             format!(
                 "{{\"id\":\"item_{i:04}_{:08x}\",\"body\":\"{}\"}}",
                 i * 2654435761usize,
-                "repeated_json_payload_0123456789abcdef_".repeat(80)
+                unique_chunk.repeat(8)
             )
             .into_bytes()
         })
@@ -4432,5 +4448,337 @@ fn pruner_zero_false_negatives_and_compute_min_max_parity_across_layouts() {
         // Long >256B escaped pattern must not panic.
         let _ = p.might_contain_like(&long_escaped);
         let _ = p.might_contain_like(b"trailing\\");
+    }
+}
+
+#[test]
+fn long_interior_body_phrases_u8_and_u12_query_and_ra_parity() {
+    let mut rng = crate::TestRng::new(0x51A0_128B);
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(600);
+    let bodies = [
+        "INFO [http-nio-8080-exec] c.e.o.controller.OrderController - Completed request method=POST path=/api/v2/orders/checkout status=200",
+        "WARN [grpc-default-executor] c.e.o.client.RetryInterceptor - Upstream deadline soft-exceeded target=checkout.prod.svc.cluster.local",
+        "ERROR [kafka-consumer-group] c.e.o.stream.EventHandler - Failed to deserialize message topic=orders.events.v2 err=\"connection reset\"",
+    ];
+    for i in 0..600usize {
+        let head = rng.next_u64();
+        let tail = rng.next_u64();
+        let body = bodies[i % bodies.len()];
+        rows.push(format!("{head:016x}::{body}::{tail:016x}").into_bytes());
+    }
+    let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+    let expected: Vec<Option<Vec<u8>>> = rows.iter().cloned().map(Some).collect();
+
+    for (label, max_syms) in [("u8", 256u16), ("u12", 4096u16)] {
+        let cfg = crate::test_config(max_syms, 3);
+        let buf = FrseCodec::with_config(cfg).encode(&refs).unwrap();
+        let wire = buf.as_bytes();
+        assert_eq!(
+            buf.as_page().residual_mode(),
+            ResidualMode::Symbol,
+            "{label}"
+        );
+
+        // Verify `[1] SYMBOL_TABLE` actually emits `len_max > 16` interior body phrases.
+        let (s1_off, s1_len) = crate::section_span(wire, 1).expect("symbol table section");
+        let s1 = &wire[s1_off..s1_off + s1_len];
+        let body_count = u16::from_le_bytes([s1[0], s1[1]]) as usize;
+        let has_lp = (s1[2] & 0x80) != 0;
+        let lens_off = if has_lp { 5 } else { 3 };
+        let max_body_len = s1[lens_off..lens_off + body_count]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_body_len > 16,
+            "{label}: expected long interior body phrase (> 16 B), got max_body_len={max_body_len}"
+        );
+
+        // Full decode + wire re-open parity.
+        let opened = FrsePage::open(wire, &frse::DecodeOptions::new()).unwrap();
+        let mut out = Vec::new();
+        let mut offs = Vec::new();
+        opened.decode().all(&mut out, &mut offs);
+        assert_eq!(offs.len(), rows.len() + 1, "{label} offsets len");
+        for (i, row) in rows.iter().enumerate() {
+            let s = offs[i] as usize;
+            let e = offs[i + 1] as usize;
+            assert_eq!(&out[s..e], row.as_slice(), "{label} decode all row {i}");
+        }
+
+        // Random access across every row.
+        let mut ra_buf = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            ra_buf.clear();
+            let valid = opened
+                .decode()
+                .row(u32::try_from(i).unwrap(), &mut ra_buf)
+                .unwrap();
+            assert!(valid, "{label} RA row {i} valid");
+            assert_eq!(ra_buf.as_slice(), row.as_slice(), "{label} RA row {i}");
+        }
+
+        // Predicate pushdown parity (`eq`, `starts_with`, `ends_with`, `lt`, `between`, `contains`, `like`).
+        let mut bitmap = Vec::new();
+        let f = opened.filter();
+        for &probe in &[
+            rows[0].as_slice(),
+            rows[1].as_slice(),
+            rows[2].as_slice(),
+            b"absent".as_slice(),
+        ] {
+            f.eq(probe, &mut bitmap).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &bitmap,
+                |r| r == probe,
+                &format!("{label}/eq"),
+            );
+            f.lt(probe, &mut bitmap).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &bitmap,
+                |r| r < probe,
+                &format!("{label}/lt"),
+            );
+        }
+        let (lo, hi) = if rows[0] <= rows[1] {
+            (rows[0].as_slice(), rows[1].as_slice())
+        } else {
+            (rows[1].as_slice(), rows[0].as_slice())
+        };
+        f.between(Bound::Included(lo), Bound::Included(hi), &mut bitmap)
+            .unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| r >= lo && r <= hi,
+            &format!("{label}/between"),
+        );
+
+        for &needle in &[
+            b"OrderController - Completed request".as_slice(),
+            b"RetryInterceptor".as_slice(),
+            b"connection reset".as_slice(),
+            b"ZZZ_NEVER_MATCHES".as_slice(),
+        ] {
+            f.contains(needle, &mut bitmap).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &bitmap,
+                |r| r.windows(needle.len()).any(|w| w == needle),
+                &format!("{label}/contains"),
+            );
+        }
+        f.starts_with(&rows[0][..24], &mut bitmap).unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| r.starts_with(&rows[0][..24]),
+            &format!("{label}/starts_with"),
+        );
+        f.ends_with(&rows[2][rows[2].len() - 20..], &mut bitmap)
+            .unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| r.ends_with(&rows[2][rows[2].len() - 20..]),
+            &format!("{label}/ends_with"),
+        );
+        f.like(b"%OrderController%status=200%", &mut bitmap)
+            .unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| {
+                r.windows(15).any(|w| w == b"OrderController")
+                    && r.windows(10).any(|w| w == b"status=200")
+            },
+            &format!("{label}/like"),
+        );
+    }
+}
+
+#[test]
+fn huff12_direct_and_delta16_roundtrip_query_and_wire_safety() {
+    // Generate a skewed structured log workload (~64 KiB) that triggers `SymbolWidth::Huff12`
+    // under both unsorted (`Direct`) and sorted (`Delta16`) layouts.
+    let mut rng = crate::TestRng::new(0x00FF_1212);
+    let services = [
+        "checkout-service",
+        "payment-processor",
+        "inventory-worker",
+        "auth-gateway",
+    ];
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(1600);
+    for i in 0..1600usize {
+        let svc = services[i % services.len()];
+        let trace = rng.next_u64();
+        let span = rng.next_u64();
+        let s = format!(
+            "{{\"service.name\":\"{svc}\",\"service.namespace\":\"production\",\"cloud.provider\":\"aws\",\"cloud.region\":\"us-east-1\",\"http.response.status_code\":200,\"trace.id\":\"{trace:016x}{span:016x}\",\"seq\":{i:04}}}"
+        );
+        rows.push(s.into_bytes());
+    }
+    let mut sorted_rows = rows.clone();
+    sorted_rows.sort();
+
+    for (label, dataset) in [("direct_huff12", &rows), ("delta16_huff12", &sorted_rows)] {
+        let refs: Vec<&[u8]> = dataset.iter().map(Vec::as_slice).collect();
+        let expected: Vec<Option<Vec<u8>>> = dataset.iter().cloned().map(Some).collect();
+        let buf = FrseCodec::default().encode(&refs).unwrap();
+        let wire = buf.as_bytes();
+        assert_eq!(
+            buf.as_page().residual_mode(),
+            ResidualMode::Symbol,
+            "{label}"
+        );
+
+        // Verify `[1] SYMBOL_TABLE` actually emitted `SymbolWidth::Huff12` (`width_tag & 0x7F == 2`).
+        let (s1_off, s1_len) = crate::section_span(wire, 1).expect("symbol table section");
+        let s1 = &wire[s1_off..s1_off + s1_len];
+        assert_eq!(
+            s1[2] & 0x7F,
+            2,
+            "{label}: expected SymbolWidth::Huff12 (width_tag base 2), got {:#x}",
+            s1[2]
+        );
+
+        // Wire re-open + full decode + random access parity.
+        let opened = FrsePage::open(wire, &frse::DecodeOptions::new()).unwrap();
+        let mut out = Vec::new();
+        let mut offs = Vec::new();
+        opened.decode().all(&mut out, &mut offs);
+        assert_eq!(offs.len(), dataset.len() + 1, "{label} offsets len");
+        for (i, row) in dataset.iter().enumerate() {
+            assert_eq!(
+                &out[offs[i] as usize..offs[i + 1] as usize],
+                row.as_slice(),
+                "{label} decode all row {i}"
+            );
+        }
+        let mut ra_buf = Vec::new();
+        for (i, row) in dataset.iter().enumerate() {
+            ra_buf.clear();
+            assert!(
+                opened
+                    .decode()
+                    .row(u32::try_from(i).unwrap(), &mut ra_buf)
+                    .unwrap()
+            );
+            assert_eq!(ra_buf.as_slice(), row.as_slice(), "{label} RA row {i}");
+        }
+
+        // Full predicate pushdown parity (`eq`, `lt`, `between`, `in_values`, `starts_with`,
+        // `ends_with`, `contains`, `like`, `compute_min_max`).
+        let mut bitmap = Vec::new();
+        let f = opened.filter();
+        let p0 = dataset[0].as_slice();
+        let p1 = dataset[17].as_slice();
+        let p2 = dataset[dataset.len() - 1].as_slice();
+        for &probe in &[p0, p1, p2, b"absent_probe".as_slice()] {
+            f.eq(probe, &mut bitmap).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &bitmap,
+                |r| r == probe,
+                &format!("{label}/eq"),
+            );
+            f.lt(probe, &mut bitmap).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &bitmap,
+                |r| r < probe,
+                &format!("{label}/lt"),
+            );
+        }
+        let (lo, hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
+        f.between(Bound::Included(lo), Bound::Included(hi), &mut bitmap)
+            .unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| r >= lo && r <= hi,
+            &format!("{label}/between"),
+        );
+        f.in_values(&[p0, p2, b"missing".as_slice()], &mut bitmap)
+            .unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| r == p0 || r == p2,
+            &format!("{label}/in_values"),
+        );
+        f.starts_with(&p0[..32], &mut bitmap).unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| r.starts_with(&p0[..32]),
+            &format!("{label}/starts_with"),
+        );
+        f.ends_with(&p2[p2.len() - 12..], &mut bitmap).unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| r.ends_with(&p2[p2.len() - 12..]),
+            &format!("{label}/ends_with"),
+        );
+        for &needle in &[
+            b"payment-processor".as_slice(),
+            b"us-east-1".as_slice(),
+            b"status_code\":200".as_slice(),
+            b"ZZZ_NEVER_MATCHES".as_slice(),
+        ] {
+            f.contains(needle, &mut bitmap).unwrap();
+            assert_bitmap_masked(
+                &expected,
+                None,
+                &bitmap,
+                |r| r.windows(needle.len()).any(|w| w == needle),
+                &format!("{label}/contains"),
+            );
+        }
+        f.like(b"%payment-processor%status_code\":200%", &mut bitmap)
+            .unwrap();
+        assert_bitmap_masked(
+            &expected,
+            None,
+            &bitmap,
+            |r| {
+                r.windows(17).any(|w| w == b"payment-processor")
+                    && r.windows(16).any(|w| w == b"status_code\":200")
+            },
+            &format!("{label}/like"),
+        );
+
+        let min_row = dataset.iter().min().unwrap().clone();
+        let max_row = dataset.iter().max().unwrap().clone();
+        assert_eq!(
+            opened.compute_min_max(),
+            Some((min_row, max_row)),
+            "{label} min_max"
+        );
+
+        // Wire safety: corrupting the Huff12 code-length table must be rejected cleanly.
+        let mut corrupt_lut = wire.to_vec();
+        corrupt_lut[s1_off + s1_len - 1] ^= 0xFF;
+        assert!(
+            FrsePage::open(&corrupt_lut, &frse::DecodeOptions::new()).is_err(),
+            "{label}: corrupt Huff12 code lengths must be rejected"
+        );
     }
 }

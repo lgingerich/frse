@@ -50,6 +50,7 @@ macro_rules! dispatch_u12_tier {
 
 mod decode;
 mod encode;
+mod huff12;
 mod index;
 mod query;
 mod train;
@@ -60,6 +61,7 @@ use std::sync::OnceLock;
 pub(crate) use decode::read_u12_token;
 pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
+pub(crate) use huff12::{Huff12Tables, compute_code_lens};
 pub(crate) use query::{
     NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter, SuffixMatch, TOK0_LCP_MATCHED,
     TOK0_LCP_UNDECIDED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted,
@@ -92,8 +94,13 @@ pub(super) const LEN_MASK: [u64; 9] = [
 /// fits the trainer's fixed-size tables.
 pub(crate) const SYMBOLS_MAX: usize = *CodecConfig::SYMBOLS_MAX_RANGE.end() as usize;
 
-/// Maximum byte length of a single body phrase (`16` bytes -> single 128-bit `u8x16` load/store).
+/// Maximum byte length of a single short body phrase (`16` bytes -> single 128-bit `u8x16`
+/// load/store).
 pub(crate) const PHRASE_LEN_MAX: u8 = 16;
+
+/// Maximum byte length of any body phrase (`128` bytes), including long interior phrases
+/// (`17..=128 B`) stored in `long_offsets`/`long_bytes` right after short `1..=16 B` phrases.
+pub(crate) const BODY_PHRASE_LEN_MAX: u8 = 128;
 
 /// Minimum byte length of a token-0 `LongPrefix` phrase (`17` bytes, strictly longer than body
 /// `table16` phrases).
@@ -125,6 +132,8 @@ pub(crate) const fn u12_bytes_capacity(tier: usize) -> usize {
 const _: () = assert!(SYMBOLS_MAX == (1usize << 12));
 const _: () = assert!(SYMBOLS_MAX.is_power_of_two());
 const _: () = assert!(PHRASE_LEN_MAX as usize == 16);
+const _: () = assert!(BODY_PHRASE_LEN_MAX as usize == 128);
+const _: () = assert!(BODY_PHRASE_LEN_MAX > PHRASE_LEN_MAX);
 const _: () = assert!(LONG_PREFIX_LEN_MIN == (PHRASE_LEN_MAX as usize) + 1);
 const _: () = assert!(LONG_PREFIX_LEN_MAX == 272);
 // 4-phrase unrolled SIMD decode writes up to `4 * PHRASE_LEN_MAX` bytes within output tail padding.
@@ -146,27 +155,48 @@ pub enum SymbolWidth {
     U8,
     /// Packed 12-bit codes (`0..4096`, 3 bytes per 2 codes), zero escapes.
     U12,
+    /// Bit-aligned canonical 12-bit length-limited Huffman codes (`0..4096`), zero escapes.
+    Huff12,
 }
 
 impl SymbolWidth {
+    /// Wire / const-generic tag for [`Self::U8`].
+    pub(crate) const TAG_U8: u8 = 0;
+    /// Wire / const-generic tag for [`Self::U12`].
+    pub(crate) const TAG_U12: u8 = 1;
+    /// Wire / const-generic tag for [`Self::Huff12`].
+    pub(crate) const TAG_HUFF12: u8 = 2;
+
+    /// Whether random-access `O(1)` indexing of a row's last token (`end - 1`) is supported.
+    ///
+    /// `Huff12` streams are variable-bit-length per token, so only token 0 (at the row's start bit
+    /// offset) can be peeked in `O(1)` without scanning the row.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn supports_last_token_index(self) -> bool {
+        !matches!(self, Self::Huff12)
+    }
+
     /// Wire byte cost per emitted symbol code (`1.0` for `U8`, `1.5` for `U12`).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn code_bytes(self) -> f64 {
         match self {
             Self::U8 => 1.0,
-            Self::U12 => 1.5,
+            Self::U12 | Self::Huff12 => 1.5,
         }
     }
 
     /// Packed payload byte length for `total_tokens` continuous symbols (`1 B/token` for `U8`,
-    /// `ceil(1.5 * total_tokens)` for `U12`, written without intermediate multiplication overflow).
+    /// `ceil(1.5 * total_tokens)` for `U12`, or `ceil(total_bits / 8)` for `Huff12` where the
+    /// counter tracks total bitstream bits).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn payload_byte_len(self, total_tokens: u64) -> u64 {
         match self {
             Self::U8 => total_tokens,
             Self::U12 => total_tokens + total_tokens.div_ceil(2),
+            Self::Huff12 => total_tokens.div_ceil(8),
         }
     }
 }
@@ -176,7 +206,8 @@ impl SymbolWidth {
 ///
 /// - `symbol_count == 0`: `0` (zero heap allocation for empty dictionaries).
 /// - `SymbolWidth::U8`: `256` (fixed 4.25 KiB L1d table).
-/// - `SymbolWidth::U12`: smallest tier in `{1024, 4096}` covering `symbol_count`.
+/// - `SymbolWidth::U12` / `SymbolWidth::Huff12`: smallest tier in `{1024, 4096}` covering
+///   `symbol_count`.
 #[inline]
 #[must_use]
 pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usize) -> usize {
@@ -189,7 +220,7 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
     }
     let capacity = match width {
         SymbolWidth::U8 => 256,
-        SymbolWidth::U12 => {
+        SymbolWidth::U12 | SymbolWidth::Huff12 => {
             if symbol_count <= 1024 {
                 1024
             } else {
@@ -230,23 +261,33 @@ pub(crate) struct SymbolTable {
     u12_bytes: Vec<u8>,
     /// Active byte count in `u12_bytes` (`0` for `U8` or empty tables).
     u12_body_bytes: u32,
-    /// Number of active body phrases (`0..body_count`, lengths `1..=16`).
+    /// Number of active `1..=16 B` short body phrases (`0..short_body_count`) stored in
+    /// `table16`/`lens_pad` (`U8`) or `u12_meta`/`u12_bytes` (`U12`). Equals `body_count` whenever
+    /// `len_max <= 16`.
+    short_body_count: u16,
+    /// Total number of active body phrases (`0..body_count`, lengths `1..=BODY_PHRASE_LEN_MAX`).
+    /// Codes `short_body_count..body_count` are long interior phrases (`17..=128 B`) stored at the
+    /// front of `long_offsets`/`long_bytes`.
     body_count: u16,
     /// Number of active token-0 `LongPrefix` phrases (`body_count..symbol_count`, lengths
-    /// `17..=272`). Always `0` when `body_count == 0`.
+    /// `17..=272 B`), stored immediately after long interior phrases in `long_offsets`/`long_bytes`.
+    /// Always `0` when `body_count == 0`.
     prefix_count: u16,
-    /// Monotonic byte offsets (`len == prefix_count + 1` when `prefix_count > 0`, empty when `0`)
-    /// indexing `prefix_bytes`.
-    prefix_offsets: Vec<u32>,
-    /// Contiguous raw bytes of all `LongPrefix` phrases (empty when `prefix_count == 0`).
-    prefix_bytes: Vec<u8>,
-    /// Maximum body phrase length present (`0` if empty, else `1..=16`).
+    /// Monotonic byte offsets (`len == long_body_count + prefix_count + 1` when non-empty, empty
+    /// when `0`) indexing `long_bytes` for all codes `short_body_count..symbol_count`.
+    long_offsets: Vec<u32>,
+    /// Contiguous raw bytes of all long interior body phrases (`short_body_count..body_count`)
+    /// followed by token-0 `LongPrefix` phrases (`body_count..symbol_count`).
+    long_bytes: Vec<u8>,
+    /// Maximum body phrase length present (`0` if empty, else `1..=BODY_PHRASE_LEN_MAX`).
     len_max: u8,
     /// Lazily computed 256-bit presence bitmask of every byte occurring in at least one active
     /// body or `LongPrefix` phrase.
     present_bytes: OnceLock<ByteMask>,
     /// Lazily computed UTF-8 validity summary of all active body and `LongPrefix` phrases.
     utf8_info: OnceLock<SymbolUtf8Info>,
+    /// Canonical 12-bit Huffman tables (`Some` iff `width == SymbolWidth::Huff12`).
+    huff: Option<Huff12Tables>,
 }
 
 /// Cached per-symbol standalone UTF-8 validity metadata for fast compressed-stream UTF-8 checks.
@@ -283,7 +324,7 @@ impl Clone for SymbolTable {
                     Vec::new(),
                     0,
                 ),
-                SymbolWidth::U12 => (
+                SymbolWidth::U12 | SymbolWidth::Huff12 => (
                     Vec::new(),
                     Vec::new(),
                     self.u12_meta.clone(),
@@ -299,13 +340,15 @@ impl Clone for SymbolTable {
             u12_meta,
             u12_bytes,
             u12_body_bytes,
+            short_body_count: self.short_body_count,
             body_count: self.body_count,
             prefix_count: self.prefix_count,
-            prefix_offsets: self.prefix_offsets.clone(),
-            prefix_bytes: self.prefix_bytes.clone(),
+            long_offsets: self.long_offsets.clone(),
+            long_bytes: self.long_bytes.clone(),
             len_max: self.len_max,
             present_bytes,
             utf8_info,
+            huff: self.huff.clone(),
         }
     }
 }
@@ -313,11 +356,12 @@ impl Clone for SymbolTable {
 impl PartialEq for SymbolTable {
     fn eq(&self, other: &Self) -> bool {
         if self.width != other.width
+            || self.short_body_count != other.short_body_count
             || self.body_count != other.body_count
             || self.prefix_count != other.prefix_count
             || self.len_max != other.len_max
-            || self.prefix_offsets != other.prefix_offsets
-            || self.prefix_bytes != other.prefix_bytes
+            || self.long_offsets != other.long_offsets
+            || self.long_bytes != other.long_bytes
         {
             return false;
         }
@@ -326,11 +370,13 @@ impl PartialEq for SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => self.lens_pad == other.lens_pad && self.table16 == other.table16,
-            SymbolWidth::U12 => {
+            SymbolWidth::U12 | SymbolWidth::Huff12 => {
                 self.u12_body_bytes == other.u12_body_bytes
                     && self.u12_meta == other.u12_meta
                     && self.u12_bytes[..self.u12_body_bytes as usize]
                         == other.u12_bytes[..other.u12_body_bytes as usize]
+                    && self.huff.as_ref().map(Huff12Tables::code_lens)
+                        == other.huff.as_ref().map(Huff12Tables::code_lens)
             }
         }
     }
@@ -346,38 +392,49 @@ pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
     token_index * 3 / 2
 }
 
-/// Validate `long_prefixes` shape invariants and return `prefix_count`.
-fn validate_long_prefixes_shape(prefix_offsets: &[u32], prefix_bytes: &[u8]) -> usize {
-    if prefix_offsets.is_empty() {
+/// Validate `long_offsets`/`long_bytes` shape invariants and return total long phrase count.
+fn validate_long_phrases_shape(long_offsets: &[u32], long_bytes: &[u8]) -> usize {
+    if long_offsets.is_empty() {
         assert!(
-            prefix_bytes.is_empty(),
-            "prefix_bytes must be empty when prefix_offsets is empty"
+            long_bytes.is_empty(),
+            "long_bytes must be empty when long_offsets is empty"
         );
         0usize
     } else {
         assert!(
-            prefix_offsets.len() >= 2,
-            "non-empty prefix_offsets must have at least one prefix"
+            long_offsets.len() >= 2,
+            "non-empty long_offsets must have at least one entry"
         );
-        assert_eq!(prefix_offsets[0], 0, "prefix_offsets must start at 0");
+        assert_eq!(long_offsets[0], 0, "long_offsets must start at 0");
         assert_eq!(
-            *prefix_offsets.last().expect("non-empty prefix_offsets") as usize,
-            prefix_bytes.len(),
-            "prefix_offsets last entry must match prefix_bytes length"
+            *long_offsets.last().expect("non-empty long_offsets") as usize,
+            long_bytes.len(),
+            "long_offsets last entry must match long_bytes length"
         );
-        prefix_offsets.len() - 1
+        long_offsets.len() - 1
     }
 }
 
 /// Validate shared `SymbolTable` shape invariants and return `(prefix_count, capacity)`.
 fn validate_table_shape(
     width: SymbolWidth,
+    short_body_count: u16,
     body_count: u16,
     len_max: u8,
-    prefix_offsets: &[u32],
-    prefix_bytes: &[u8],
+    long_offsets: &[u32],
+    long_bytes: &[u8],
 ) -> (usize, usize) {
-    let prefix_count = validate_long_prefixes_shape(prefix_offsets, prefix_bytes);
+    assert!(
+        short_body_count <= body_count,
+        "short_body_count cannot exceed body_count"
+    );
+    let long_body_count = usize::from(body_count - short_body_count);
+    let total_long = validate_long_phrases_shape(long_offsets, long_bytes);
+    assert!(
+        total_long >= long_body_count,
+        "long_offsets must cover every long interior body phrase"
+    );
+    let prefix_count = total_long - long_body_count;
     let body = usize::from(body_count);
     if prefix_count > 0 {
         assert!(
@@ -394,40 +451,43 @@ fn validate_table_shape(
         assert!(total_count <= 256, "U8 symbol codes are one byte");
     }
     assert!(
-        len_max <= PHRASE_LEN_MAX,
-        "a symbol phrase fits one 16-byte load"
+        len_max <= BODY_PHRASE_LEN_MAX,
+        "a body phrase cannot exceed BODY_PHRASE_LEN_MAX"
     );
     assert_eq!(
         body == 0,
         len_max == 0,
         "len_max is 0 exactly when the table is empty"
     );
+    assert_eq!(
+        long_body_count > 0,
+        len_max > PHRASE_LEN_MAX,
+        "long interior body phrases exist iff len_max > PHRASE_LEN_MAX"
+    );
     let capacity = symbol_table_capacity(width, total_count);
     (prefix_count, capacity)
 }
 
 impl SymbolTable {
-    /// Construct a `SymbolWidth::U8` table with an optional token-0 `LongPrefix` tier (`17..=272 B`).
-    ///
-    /// Asserts the O(1) shape invariants: total `body_count + prefix_count <= 256`,
-    /// `table16`/`lens_pad` padded to `symbol_table_capacity(U8, body_count + prefix_count)`,
-    /// `len_max` in `1..=16` iff `body_count > 0`, and `prefix_count > 0` only when
-    /// `body_count > 0` with valid monotonic `prefix_offsets`.
+    /// Construct a `SymbolWidth::U8` table with optional long interior phrases (`17..=128 B`) and
+    /// token-0 `LongPrefix`es (`17..=272 B`) stored contiguously in `long_phrases`.
     #[must_use]
     pub(crate) fn new_u8(
         lens_pad: Vec<u8>,
         table16: Vec<[u8; 16]>,
+        short_body_count: u16,
         body_count: u16,
         len_max: u8,
-        long_prefixes: (Vec<u32>, Vec<u8>),
+        long_phrases: (Vec<u32>, Vec<u8>),
     ) -> Self {
-        let (prefix_offsets, prefix_bytes) = long_prefixes;
+        let (long_offsets, long_bytes) = long_phrases;
         let (prefix_count, capacity) = validate_table_shape(
             SymbolWidth::U8,
+            short_body_count,
             body_count,
             len_max,
-            &prefix_offsets,
-            &prefix_bytes,
+            &long_offsets,
+            &long_bytes,
         );
         assert_eq!(
             lens_pad.len(),
@@ -446,34 +506,38 @@ impl SymbolTable {
             u12_meta: Vec::new(),
             u12_bytes: Vec::new(),
             u12_body_bytes: 0,
+            short_body_count,
             body_count,
             prefix_count: narrow(prefix_count),
-            prefix_offsets,
-            prefix_bytes,
+            long_offsets,
+            long_bytes,
             len_max,
             present_bytes: OnceLock::new(),
             utf8_info: OnceLock::new(),
+            huff: None,
         }
     }
 
     /// Construct a packed `SymbolWidth::U12` table directly from `(u12_meta, u12_bytes)` without
-    /// allocating an intermediate 64 KiB `table16`.
+    /// allocating an intermediate 64 KiB `table16`, with optional long interior phrases and
+    /// token-0 `LongPrefix`es stored contiguously in `long_phrases`.
     #[must_use]
     pub(crate) fn new_u12(
         u12_meta: Vec<u32>,
         u12_bytes: Vec<u8>,
         u12_body_bytes: u32,
-        body_count: u16,
+        (short_body_count, body_count): (u16, u16),
         len_max: u8,
-        long_prefixes: (Vec<u32>, Vec<u8>),
+        long_phrases: (Vec<u32>, Vec<u8>),
     ) -> Self {
-        let (prefix_offsets, prefix_bytes) = long_prefixes;
+        let (long_offsets, long_bytes) = long_phrases;
         let (prefix_count, capacity) = validate_table_shape(
             SymbolWidth::U12,
+            short_body_count,
             body_count,
             len_max,
-            &prefix_offsets,
-            &prefix_bytes,
+            &long_offsets,
+            &long_bytes,
         );
         assert_eq!(
             u12_meta.len(),
@@ -500,14 +564,70 @@ impl SymbolTable {
             u12_meta,
             u12_bytes,
             u12_body_bytes,
+            short_body_count,
             body_count,
             prefix_count: narrow(prefix_count),
-            prefix_offsets,
-            prefix_bytes,
+            long_offsets,
+            long_bytes,
             len_max,
             present_bytes: OnceLock::new(),
             utf8_info: OnceLock::new(),
+            huff: None,
         }
+    }
+
+    /// Upgrade an existing `U8` or `U12` symbol table into `SymbolWidth::Huff12`, attaching `huff`
+    /// and packing short body phrases into `u12_meta`/`u12_bytes` if the source was `U8`.
+    #[must_use]
+    pub(crate) fn to_huff12(&self, huff: Huff12Tables) -> Self {
+        let total = usize::from(self.symbol_count());
+        assert_eq!(
+            huff.code_lens().len(),
+            total,
+            "Huff12 code_lens length must equal total symbol count"
+        );
+        let (u12_meta, u12_bytes, u12_body_bytes) = match self.width {
+            SymbolWidth::U8 => {
+                let capacity = symbol_table_capacity(SymbolWidth::Huff12, total);
+                pack_u12_from_table16(
+                    capacity,
+                    usize::from(self.short_body_count),
+                    &self.lens_pad,
+                    &self.table16,
+                )
+            }
+            SymbolWidth::U12 | SymbolWidth::Huff12 => (
+                self.u12_meta.clone(),
+                self.u12_bytes.clone(),
+                self.u12_body_bytes,
+            ),
+        };
+        Self {
+            width: SymbolWidth::Huff12,
+            lens_pad: Vec::new(),
+            table16: Vec::new(),
+            u12_meta,
+            u12_bytes,
+            u12_body_bytes,
+            short_body_count: self.short_body_count,
+            body_count: self.body_count,
+            prefix_count: self.prefix_count,
+            long_offsets: self.long_offsets.clone(),
+            long_bytes: self.long_bytes.clone(),
+            len_max: self.len_max,
+            present_bytes: OnceLock::new(),
+            utf8_info: OnceLock::new(),
+            huff: Some(huff),
+        }
+    }
+
+    /// Borrow the `Huff12` tables, panicking if `self.width != SymbolWidth::Huff12`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn huff_tables(&self) -> &Huff12Tables {
+        self.huff
+            .as_ref()
+            .expect("SymbolWidth::Huff12 table always carries Huff12Tables")
     }
 
     /// Test helper: construct a body-only `SymbolTable` from `table16`/`lens_pad` for either width.
@@ -543,10 +663,18 @@ impl SymbolTable {
         long_prefixes: (Vec<u32>, Vec<u8>),
     ) -> Self {
         match width {
-            SymbolWidth::U8 => Self::new_u8(lens_pad, table16, body_count, len_max, long_prefixes),
-            SymbolWidth::U12 => {
+            SymbolWidth::U8 => Self::new_u8(
+                lens_pad,
+                table16,
+                body_count,
+                body_count,
+                len_max,
+                long_prefixes,
+            ),
+            SymbolWidth::U12 | SymbolWidth::Huff12 => {
                 let (_, capacity) = validate_table_shape(
-                    SymbolWidth::U12,
+                    width,
+                    body_count,
                     body_count,
                     len_max,
                     &long_prefixes.0,
@@ -563,7 +691,7 @@ impl SymbolTable {
                     u12_meta,
                     u12_bytes,
                     u12_body_bytes,
-                    body_count,
+                    (body_count, body_count),
                     len_max,
                     long_prefixes,
                 )
@@ -574,7 +702,7 @@ impl SymbolTable {
     /// Empty stub dictionary (zero heap allocation).
     #[must_use]
     pub(crate) fn empty() -> Self {
-        Self::new_u8(Vec::new(), Vec::new(), 0, 0, (Vec::new(), Vec::new()))
+        Self::new_u8(Vec::new(), Vec::new(), 0, 0, 0, (Vec::new(), Vec::new()))
     }
 
     /// Symbol code width.
@@ -584,7 +712,14 @@ impl SymbolTable {
         self.width
     }
 
-    /// Number of active `1..=16 B` body phrases (`0..body_count`).
+    /// Number of active `17..=128 B` long interior body phrases (`short_body_count..body_count`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn long_body_count(&self) -> usize {
+        (self.body_count - self.short_body_count) as usize
+    }
+
+    /// Number of active body phrases (`0..body_count`, lengths `1..=128 B`).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn body_count(&self) -> u16 {
@@ -598,11 +733,26 @@ impl SymbolTable {
         self.prefix_count
     }
 
+    /// True iff this dictionary carries one or more `17..=128 B` long interior body phrases.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_long_body(&self) -> bool {
+        self.short_body_count < self.body_count
+    }
+
     /// True iff this dictionary carries one or more token-0 `LongPrefix` phrases.
     #[inline(always)]
     #[must_use]
     pub(crate) const fn has_long_prefixes(&self) -> bool {
         self.prefix_count > 0
+    }
+
+    /// True iff this dictionary carries any `> 16 B` phrase (either long interior body phrases or
+    /// token-0 `LongPrefix`es).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn has_long_phrases(&self) -> bool {
+        self.short_body_count < self.body_count || self.prefix_count > 0
     }
 
     /// Total number of active symbols (`body_count + prefix_count`).
@@ -633,7 +783,7 @@ impl SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => self.table16.len(),
-            SymbolWidth::U12 => self.u12_meta.len(),
+            SymbolWidth::U12 | SymbolWidth::Huff12 => self.u12_meta.len(),
         }
     }
 
@@ -679,12 +829,16 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) fn phrase(&self, symbol_index: usize) -> &[u8] {
+        let short = usize::from(self.short_body_count);
+        if symbol_index >= short {
+            return self.long_phrase(symbol_index - short);
+        }
         match self.width {
             SymbolWidth::U8 => {
                 let len = usize::from(self.lens_pad[symbol_index]);
                 &self.table16[symbol_index][..len]
             }
-            SymbolWidth::U12 => {
+            SymbolWidth::U12 | SymbolWidth::Huff12 => {
                 let meta = self.u12_meta[symbol_index];
                 let off = (meta & U12_META_OFF_MASK) as usize;
                 let len = (meta >> U12_META_LEN_SHIFT) as usize;
@@ -698,46 +852,41 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) fn phrase_len(&self, symbol_index: usize) -> usize {
+        let short = usize::from(self.short_body_count);
+        if symbol_index >= short {
+            return self.long_phrase_len(symbol_index - short);
+        }
         match self.width {
             SymbolWidth::U8 => usize::from(self.lens_pad[symbol_index]),
-            SymbolWidth::U12 => (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize,
+            SymbolWidth::U12 | SymbolWidth::Huff12 => {
+                (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize
+            }
         }
+    }
+
+    /// Borrow the exact byte slice for long phrase `long_index` (`code - short_body_count`),
+    /// spanning long interior body phrases (`0..long_body_count`) followed by token-0 `LongPrefix`es
+    /// (`long_body_count..long_body_count + prefix_count`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn long_phrase(&self, long_index: usize) -> &[u8] {
+        let start = self.long_offsets[long_index] as usize;
+        let end = self.long_offsets[long_index + 1] as usize;
+        &self.long_bytes[start..end]
+    }
+
+    /// Exact byte length of long phrase `long_index` (`code - short_body_count`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn long_phrase_len(&self, long_index: usize) -> usize {
+        (self.long_offsets[long_index + 1] - self.long_offsets[long_index]) as usize
     }
 
     /// Borrow the exact byte slice for `LongPrefix` `prefix_index` (`0..self.prefix_count`).
     #[inline(always)]
     #[must_use]
     pub(crate) fn long_prefix(&self, prefix_index: usize) -> &[u8] {
-        let start = self.prefix_offsets[prefix_index] as usize;
-        let end = self.prefix_offsets[prefix_index + 1] as usize;
-        &self.prefix_bytes[start..end]
-    }
-
-    /// Borrow the exact byte slice for any active symbol `symbol_index` (`0..self.symbol_count()`),
-    /// spanning both body phrases (`0..body_count`) and token-0 `LongPrefix`es
-    /// (`body_count..symbol_count`).
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn any_phrase(&self, symbol_index: usize) -> &[u8] {
-        let body = usize::from(self.body_count);
-        if symbol_index < body {
-            self.phrase(symbol_index)
-        } else {
-            self.long_prefix(symbol_index - body)
-        }
-    }
-
-    /// Exact byte length of any active symbol `symbol_index` (`0..self.symbol_count()`).
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn any_phrase_len(&self, symbol_index: usize) -> usize {
-        let body = usize::from(self.body_count);
-        if symbol_index < body {
-            self.phrase_len(symbol_index)
-        } else {
-            let pi = symbol_index - body;
-            (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize
-        }
+        self.long_phrase(self.long_body_count() + prefix_index)
     }
 
     /// Width-specialized exact byte length of any active symbol (`IS_U8` -> `U8`, `!IS_U8` -> `U12`),
@@ -745,38 +894,39 @@ impl SymbolTable {
     #[inline(always)]
     #[must_use]
     pub(crate) fn any_phrase_len_width<const IS_U8: bool>(&self, symbol_index: usize) -> usize {
-        let body = usize::from(self.body_count);
-        if symbol_index < body {
+        let short = usize::from(self.short_body_count);
+        if symbol_index < short {
             if IS_U8 {
                 usize::from(self.lens_pad[symbol_index & 0xFF])
             } else {
                 (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize
             }
         } else {
-            let pi = symbol_index - body;
-            (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize
+            self.long_phrase_len(symbol_index - short)
         }
     }
 
     /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).
     ///
     /// Active `U8` entries zero-pad unused tail bytes in `table16`, and `U12` packs all active
-    /// phrases contiguously into `u12_bytes[..u12_body_bytes]`, so a single SIMD `is_ascii()` scan
-    /// over body bytes plus `prefix_bytes` is exact.
+    /// short phrases contiguously into `u12_bytes[..u12_body_bytes]`, so a single SIMD `is_ascii()`
+    /// scan over short body bytes plus `long_bytes` is exact.
     #[inline]
     #[must_use]
     pub(crate) fn is_ascii(&self) -> bool {
-        let body_ascii = if self.body_count == 0 {
+        let body_ascii = if self.short_body_count == 0 {
             true
         } else {
             match self.width {
-                SymbolWidth::U8 => self.table16[..usize::from(self.body_count)]
+                SymbolWidth::U8 => self.table16[..usize::from(self.short_body_count)]
                     .as_flattened()
                     .is_ascii(),
-                SymbolWidth::U12 => self.u12_bytes[..self.u12_body_bytes as usize].is_ascii(),
+                SymbolWidth::U12 | SymbolWidth::Huff12 => {
+                    self.u12_bytes[..self.u12_body_bytes as usize].is_ascii()
+                }
             }
         };
-        body_ascii && self.prefix_bytes.is_ascii()
+        body_ascii && self.long_bytes.is_ascii()
     }
 
     /// True iff every active body phrase (`0..body_count`) and every `LongPrefix` phrase in this
@@ -825,6 +975,9 @@ impl SymbolTable {
                 true
             }
             SymbolUtf8Info::NonUtf8U12(bits) => {
+                if self.width == SymbolWidth::Huff12 {
+                    return false;
+                }
                 let (triples, rem) = stream.as_chunks::<3>();
                 for &triple in triples {
                     let (t0, t1) = decode::unpack_u12_pair(triple);
@@ -874,10 +1027,14 @@ impl SymbolTable {
                     SymbolUtf8Info::NonUtf8U8(lut)
                 }
             }
-            SymbolWidth::U12 => {
+            SymbolWidth::U12 | SymbolWidth::Huff12 => {
                 let mut bits = Box::new([u64::MAX; 64]);
                 let mut any_invalid = false;
+                let huff_lens = self.huff.as_ref().map(Huff12Tables::code_lens);
                 for code in 0..body {
+                    if huff_lens.is_some_and(|l| l[code] == 0) {
+                        continue;
+                    }
                     if std::str::from_utf8(self.phrase(code)).is_ok() {
                         bits[code >> 6] &= !(1u64 << (code & 63));
                     } else {
@@ -886,6 +1043,9 @@ impl SymbolTable {
                 }
                 for pi in 0..prefix_count {
                     let code = body + pi;
+                    if huff_lens.is_some_and(|l| l[code] == 0) {
+                        continue;
+                    }
                     if std::str::from_utf8(self.long_prefix(pi)).is_ok() {
                         bits[code >> 6] &= !(1u64 << (code & 63));
                     } else {
@@ -934,12 +1094,12 @@ impl SymbolTable {
                 SymbolWidth::U8 => compute_present_bytes_u8(
                     &self.table16,
                     &self.lens_pad,
-                    usize::from(self.body_count),
-                    &self.prefix_bytes,
+                    usize::from(self.short_body_count),
+                    &self.long_bytes,
                 ),
-                SymbolWidth::U12 => compute_present_bytes_flat(
+                SymbolWidth::U12 | SymbolWidth::Huff12 => compute_present_bytes_flat(
                     &self.u12_bytes[..self.u12_body_bytes as usize],
-                    &self.prefix_bytes,
+                    &self.long_bytes,
                 ),
             }
         })
@@ -1001,7 +1161,6 @@ impl SymbolTable {
 }
 
 /// Pack `table16`/`lens_pad` into `U12` `(u12_meta, u12_bytes, u12_body_bytes)`.
-#[cfg(test)]
 fn pack_u12_from_table16(
     capacity: usize,
     body: usize,

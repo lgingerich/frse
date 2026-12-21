@@ -313,7 +313,7 @@ impl SymbolTable {
                 u128::from_be_bytes(self.table16[symbol_index]),
                 usize::from(self.lens_pad[symbol_index]),
             ),
-            SymbolWidth::U12 => {
+            SymbolWidth::U12 | SymbolWidth::Huff12 => {
                 let meta = self.u12_meta[symbol_index];
                 let off = (meta & U12_META_OFF_MASK) as usize;
                 let len = (meta >> U12_META_LEN_SHIFT) as usize;
@@ -325,8 +325,8 @@ impl SymbolTable {
         }
     }
 
-    /// Fill `verdicts[..body_count]` via SWAR `phrase_be` and `verdicts[body_count..symbol_count]`
-    /// via `long_prefix`.
+    /// Fill `verdicts[..short_body_count]` via SWAR `phrase_be` and
+    /// `verdicts[short_body_count..symbol_count]` via `long_phrase`.
     #[inline(always)]
     fn fill_verdicts_dual<'v>(
         &self,
@@ -335,13 +335,14 @@ impl SymbolTable {
         mut on_prefix: impl FnMut(&[u8]) -> Verdict,
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
-        let body_count = usize::from(self.body_count);
-        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
+        let short_body = usize::from(self.short_body_count);
+        let total = usize::from(self.symbol_count());
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(short_body) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             *slot = on_body(phrase, phrase_len);
         }
-        for pi in 0..usize::from(self.prefix_count) {
-            verdicts[body_count + pi] = on_prefix(self.long_prefix(pi));
+        for (li, slot) in verdicts[short_body..total].iter_mut().enumerate() {
+            *slot = on_prefix(self.long_phrase(li));
         }
         verdicts
     }
@@ -359,7 +360,7 @@ impl SymbolTable {
             .enumerate()
             .take(usize::from(self.symbol_count()))
         {
-            *slot = on_phrase(self.any_phrase(symbol_index));
+            *slot = on_phrase(self.phrase(symbol_index));
         }
         verdicts
     }
@@ -375,15 +376,15 @@ impl SymbolTable {
     ) {
         let bound_head = head_be(bound);
         let bound_len = bound.len();
-        let body_count = usize::from(self.body_count);
-        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
+        let short_body = usize::from(self.short_body_count);
+        let total = usize::from(self.symbol_count());
+        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(short_body) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             let mask = high_bytes_mask(phrase_len.min(bound_len));
             on_slot(slot, (phrase & mask).cmp(&(bound_head & mask)), phrase_len);
         }
-        for pi in 0..usize::from(self.prefix_count) {
-            let slot = &mut verdicts[body_count + pi];
-            let phrase = self.long_prefix(pi);
+        for (li, slot) in verdicts[short_body..total].iter_mut().enumerate() {
+            let phrase = self.long_phrase(li);
             let check_len = phrase.len().min(bound_len);
             on_slot(
                 slot,
@@ -585,8 +586,9 @@ impl SymbolTable {
             (Verdict::Accept, Verdict::Undecided) => BetweenVerdict::CheckUpper,
             (Verdict::Undecided, Verdict::Undecided) => BetweenVerdict::CheckBoth,
         };
-        let body_count = usize::from(self.body_count);
-        for (symbol_index, slot) in buffer.iter_mut().enumerate().take(body_count) {
+        let short_body = usize::from(self.short_body_count);
+        let total = usize::from(self.symbol_count());
+        for (symbol_index, slot) in buffer.iter_mut().enumerate().take(short_body) {
             let (phrase, phrase_len) = self.phrase_be(symbol_index);
             let lo_mask = high_bytes_mask(phrase_len.min(lo_len));
             let lo_v = lower_bound_verdict(
@@ -607,8 +609,8 @@ impl SymbolTable {
             );
             *slot = combine(lo_v, hi_v);
         }
-        for pi in 0..usize::from(self.prefix_count) {
-            let phrase = self.long_prefix(pi);
+        for (li, slot) in buffer[short_body..total].iter_mut().enumerate() {
+            let phrase = self.long_phrase(li);
             let lo_check = phrase.len().min(lo_len);
             let lo_v = lower_bound_verdict(
                 phrase[..lo_check].cmp(&lower[..lo_check]),
@@ -626,7 +628,7 @@ impl SymbolTable {
                 hi_len,
                 upper_incl,
             );
-            buffer[body_count + pi] = combine(lo_v, hi_v);
+            *slot = combine(lo_v, hi_v);
         }
         buffer
     }
@@ -653,13 +655,13 @@ impl SymbolTable {
                 b
             })
         };
-        let body_count = usize::from(self.body_count);
-        for idx in 0..body_count {
+        let short_body = usize::from(self.short_body_count);
+        for idx in 0..short_body {
             for &b in self.phrase(idx) {
                 freq[norm(b)] += 1;
             }
         }
-        for &b in &self.prefix_bytes {
+        for &b in &self.long_bytes {
             freq[norm(b)] += 1;
         }
         // Reject immediately if any byte of `needle` is absent from both the dictionary and `cp`.
@@ -837,7 +839,7 @@ impl SymbolTable {
             .enumerate()
             .take(usize::from(self.symbol_count()))
         {
-            let phrase = self.any_phrase(sym);
+            let phrase = self.phrase(sym);
             let lcp = lcp_len_case::<IGNORE_ASCII_CASE>(phrase, target);
             *slot = if lcp == tlen {
                 TOK0_LCP_MATCHED
@@ -870,7 +872,7 @@ impl SymbolTable {
             .enumerate()
             .take(usize::from(self.symbol_count()))
         {
-            let phrase = self.any_phrase(sym);
+            let phrase = self.phrase(sym);
             let check = phrase.len().min(blen);
             let lcp = lcp_len(&phrase[..check], &bound[..check]);
             *slot = if lcp < check {
@@ -916,7 +918,7 @@ impl SymbolTable {
             .enumerate()
             .take(usize::from(self.symbol_count()))
         {
-            let phrase = self.any_phrase(sym);
+            let phrase = self.phrase(sym);
             let (max_lcp, _) = max_lcp_in_sorted::<IGNORE_ASCII_CASE>(phrase, sorted_needles);
             *slot = if max_lcp < phrase.len() && max_lcp < usize::from(TOK0_LCP_UNDECIDED) {
                 narrow(max_lcp)
@@ -1273,14 +1275,9 @@ fn build_symbol_nfa_entry(
 fn try_for_each_symbol_phrase<T>(
     symbol_table: &SymbolTable,
     payload: &[u8],
-    mut tokens: Range<usize>,
+    tokens: Range<usize>,
     mut visitor: impl FnMut(&[u8]) -> ControlFlow<T>,
 ) -> ControlFlow<T> {
-    if symbol_table.has_long_prefixes() && !tokens.is_empty() {
-        let code0 = symbol_table.token_at(payload, tokens.start);
-        visitor(symbol_table.any_phrase(code0))?;
-        tokens.start += 1;
-    }
     match symbol_table.width {
         SymbolWidth::U8 => {
             for &code in &payload[tokens] {
@@ -1312,12 +1309,22 @@ fn try_for_each_symbol_phrase<T>(
                 visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
             }
         }
+        SymbolWidth::Huff12 => {
+            let huff = symbol_table.huff_tables();
+            let mut bit_pos = tokens.start;
+            let bit_end = tokens.end;
+            while bit_pos < bit_end {
+                let (sym, blen) = huff.decode_one(payload, bit_pos);
+                bit_pos += blen;
+                visitor(symbol_table.phrase(usize::from(sym)))?;
+            }
+        }
     }
     ControlFlow::Continue(())
 }
 
-/// Iterate backward over decoded phrase slices in a `Symbol` token range `tokens` (`U8` or `U12`)
-/// with zero allocations and early exit via `ControlFlow`.
+/// Iterate backward over decoded phrase slices in a `Symbol` token range `tokens` (`U8`, `U12`, or
+/// `Huff12`) with zero allocations on `<= 256`-token rows and early exit via `ControlFlow`.
 #[inline(always)]
 fn try_for_each_symbol_phrase_reverse<T>(
     symbol_table: &SymbolTable,
@@ -1328,15 +1335,9 @@ fn try_for_each_symbol_phrase_reverse<T>(
     if tokens.is_empty() {
         return ControlFlow::Continue(());
     }
-    let has_lp = symbol_table.has_long_prefixes();
-    let body_range = if has_lp {
-        tokens.start + 1..tokens.end
-    } else {
-        tokens.clone()
-    };
     match symbol_table.width {
         SymbolWidth::U8 => {
-            for &code in payload[body_range].iter().rev() {
+            for &code in payload[tokens].iter().rev() {
                 visitor(symbol_table.phrase(usize::from(code)))?;
             }
         }
@@ -1344,16 +1345,41 @@ fn try_for_each_symbol_phrase_reverse<T>(
             let Range {
                 start: token_start,
                 end: mut token_index,
-            } = body_range;
+            } = tokens;
             while token_index > token_start {
                 token_index -= 1;
                 visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
             }
         }
-    }
-    if has_lp {
-        let code0 = symbol_table.token_at(payload, tokens.start);
-        visitor(symbol_table.any_phrase(code0))?;
+        SymbolWidth::Huff12 => {
+            let huff = symbol_table.huff_tables();
+            let mut bit_pos = tokens.start;
+            let bit_end = tokens.end;
+            let mut stack_syms = [0u16; 256];
+            let mut stack_len = 0usize;
+            let mut heap_syms: Vec<u16> = Vec::new();
+            while bit_pos < bit_end {
+                let (sym, blen) = huff.decode_one(payload, bit_pos);
+                bit_pos += blen;
+                if heap_syms.is_empty() && stack_len < stack_syms.len() {
+                    stack_syms[stack_len] = sym;
+                    stack_len += 1;
+                } else {
+                    if heap_syms.is_empty() {
+                        heap_syms.extend_from_slice(&stack_syms[..stack_len]);
+                    }
+                    heap_syms.push(sym);
+                }
+            }
+            let syms = if heap_syms.is_empty() {
+                &stack_syms[..stack_len]
+            } else {
+                heap_syms.as_slice()
+            };
+            for &sym in syms.iter().rev() {
+                visitor(symbol_table.phrase(usize::from(sym)))?;
+            }
+        }
     }
     ControlFlow::Continue(())
 }

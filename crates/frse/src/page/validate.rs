@@ -319,28 +319,37 @@ impl<'a> ValidatedFramed<'a> {
         };
         const EMPTY_BITS: [u64; 64] = [0u64; 64];
         match (sym_table.width(), non_ascii_bits.as_ref()) {
-            (SymbolWidth::U8, None) => self.validate_symbol_rows_inner::<false, false>(
+            (SymbolWidth::U8, None) => self.validate_symbol_rows_inner::<0, false>(
                 sym_table,
                 tok_counts,
                 stream,
                 &EMPTY_BITS,
             ),
             (SymbolWidth::U8, Some(bits)) => {
-                self.validate_symbol_rows_inner::<false, true>(sym_table, tok_counts, stream, bits)
+                self.validate_symbol_rows_inner::<0, true>(sym_table, tok_counts, stream, bits)
             }
-            (SymbolWidth::U12, None) => self.validate_symbol_rows_inner::<true, false>(
+            (SymbolWidth::U12, None) => self.validate_symbol_rows_inner::<1, false>(
                 sym_table,
                 tok_counts,
                 stream,
                 &EMPTY_BITS,
             ),
             (SymbolWidth::U12, Some(bits)) => {
-                self.validate_symbol_rows_inner::<true, true>(sym_table, tok_counts, stream, bits)
+                self.validate_symbol_rows_inner::<1, true>(sym_table, tok_counts, stream, bits)
+            }
+            (SymbolWidth::Huff12, None) => self.validate_symbol_rows_inner::<2, false>(
+                sym_table,
+                tok_counts,
+                stream,
+                &EMPTY_BITS,
+            ),
+            (SymbolWidth::Huff12, Some(bits)) => {
+                self.validate_symbol_rows_inner::<2, true>(sym_table, tok_counts, stream, bits)
             }
         }
     }
 
-    fn validate_symbol_rows_inner<const IS_U12: bool, const CHECK_NON_ASCII: bool>(
+    fn validate_symbol_rows_inner<const WIDTH: u8, const CHECK_NON_ASCII: bool>(
         self,
         sym_table: &SymbolTable,
         tok_counts: IndexedPackedU32<'_>,
@@ -368,19 +377,24 @@ impl<'a> ValidatedFramed<'a> {
                     }
                     continue;
                 }
-                let decoded = if IS_U12 {
-                    sym_table.validate_tokens_u12::<CHECK_NON_ASCII>(
+                let decoded = match WIDTH {
+                    0 => sym_table.validate_tokens_u8::<CHECK_NON_ASCII>(
+                        &stream[tok_pos..tok_end],
+                        allow_long_prefix,
+                        non_ascii_bits,
+                    )?,
+                    1 => sym_table.validate_tokens_u12::<CHECK_NON_ASCII>(
                         stream,
                         tok_pos..tok_end,
                         allow_long_prefix,
                         non_ascii_bits,
-                    )?
-                } else {
-                    sym_table.validate_tokens_u8::<CHECK_NON_ASCII>(
-                        &stream[tok_pos..tok_end],
+                    )?,
+                    _ => sym_table.validate_tokens_huff12::<CHECK_NON_ASCII>(
+                        stream,
+                        tok_pos..tok_end,
                         allow_long_prefix,
                         non_ascii_bits,
-                    )?
+                    )?,
                 };
                 if decoded != res_len as u64 {
                     return Err(FrseError::CorruptBlock {
@@ -458,6 +472,14 @@ impl<'a> ValidatedFramed<'a> {
             return Err(FrseError::CorruptBlock {
                 detail: "non-zero padding nibble after trailing U12 symbol code",
             });
+        }
+        if sym_table.width() == SymbolWidth::Huff12 && (total_tokens & 7) != 0 {
+            let used_bits = total_tokens & 7;
+            if (stream[stream.len() - 1] >> used_bits) != 0 {
+                return Err(FrseError::CorruptBlock {
+                    detail: "non-zero padding bits after trailing Huff12 bitstream",
+                });
+            }
         }
         self.validate_symbol_rows(&sym_table, tok_counts, stream)
     }
@@ -833,6 +855,7 @@ mod tests {
                 }
                 out
             }
+            SymbolWidth::Huff12 => unreachable!("pack_codes only packs U8/U12"),
         }
     }
 

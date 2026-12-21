@@ -8,7 +8,7 @@
 //! form.
 
 use super::super::index::{Short2Lut, Short2Scratch};
-use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
+use super::super::{BODY_PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use super::sample::for_each_strided_budget;
 use super::workspace::{
     BYTES_PER_SLOT, BpeWorkspace, POOL_CAP, REFILL_ROUNDS_MAX, TOKEN_SENTINEL, multi_byte_net_gain,
@@ -399,7 +399,7 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
             let (index, table_bytes) = (&bpe.index, bpe.active.bytes.as_slice());
             let (single, short2_lut) = (&bpe.loaded_single, short2.lut());
             let (counts, pairs) = (&mut bpe.symbol_counts, &mut bpe.pairs);
-            let phrase_len_max = usize::from(PHRASE_LEN_MAX);
+            let phrase_len_max = usize::from(BODY_PHRASE_LEN_MAX);
             source.for_each_row(|row| {
                 let mut prev = TOKEN_SENTINEL;
                 let mut prev_len = 0usize;

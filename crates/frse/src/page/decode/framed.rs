@@ -785,7 +785,7 @@ pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
         return;
     }
     let total_out = out.row_offsets[n] as usize;
-    let use_tiled = !table.has_long_prefixes()
+    let use_tiled = !table.has_long_phrases()
         && n >= 2
         && total_out <= n.saturating_mul(cp.len() + PREFIXED_TILED_AVG_BODY_MAX);
     if use_tiled {
@@ -1395,12 +1395,12 @@ pub(in crate::page) fn decode_symbol_2h_or_span<S: Simd>(
         );
         let (s0, s1) = dst.split_at_mut(mid_byte);
         let halves = [(tok_start..tok_mid, s0), (tok_mid..tok_end, s1)];
-        if table.has_long_prefixes() {
+        if table.has_long_phrases() {
             table.decode_two_half_long_prefix(simd, sym_view.stream, halves);
         } else {
             table.decode_two_half(simd, sym_view.stream, halves);
         }
-    } else if table.has_long_prefixes() {
+    } else if table.has_long_phrases() {
         table.decode_tokens_long_prefix_simd(simd, sym_view.stream, tok_start..tok_end, dst);
     } else {
         table.decode_tokens_simd(simd, sym_view.stream, tok_start..tok_end, dst);

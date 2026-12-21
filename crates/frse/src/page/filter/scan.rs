@@ -806,13 +806,18 @@ pub(super) struct FramedScan<'a> {
     pub(super) scope: FilterScope<'a>,
 }
 
-/// Read a single `U8` or `U12` token code at `idx` from `stream` with width hoisted into `IS_U8`.
+/// Read a single `U8` (`TAG_U8`), `U12` (`TAG_U12`), or `Huff12` (`TAG_HUFF12`, `idx` = bit
+/// offset) token code from `stream`.
 #[inline(always)]
-pub(super) fn read_sym_tok<const IS_U8: bool>(stream: &[u8], idx: usize) -> usize {
-    if IS_U8 {
-        usize::from(stream[idx])
-    } else {
-        read_u12_token(stream, idx)
+pub(super) fn read_sym_tok_width<const WIDTH: u8>(
+    table: &SymbolTable,
+    stream: &[u8],
+    idx: usize,
+) -> usize {
+    match WIDTH {
+        SymbolWidth::TAG_U8 => usize::from(stream[idx]),
+        SymbolWidth::TAG_U12 => read_u12_token(stream, idx),
+        _ => usize::from(table.huff_tables().peek_first_sym(stream, idx)),
     }
 }
 
@@ -998,7 +1003,9 @@ impl<'a> FramedScan<'a> {
         let sym_view = self.fp.symbol_view(payload)?;
         let max_active = self.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
-            if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
+            if !table.width().supports_last_token_index()
+                || !should_build_symbol_verdicts(max_active, table.symbol_count())
+            {
                 self.scan_direct_symbol_last_no_verdicts(
                     (lens, sym_view, table),
                     len_range,
@@ -1012,18 +1019,25 @@ impl<'a> FramedScan<'a> {
                 |vbuf| {
                     build_verdicts(table, vbuf);
                     match table.width() {
-                        SymbolWidth::U8 => self.scan_direct_symbol_last_verdicts_width::<true>(
-                            (lens, sym_view, table, vbuf),
-                            len_range,
-                            out,
-                            (&mut precheck, &mut check_undecided),
-                        ),
-                        SymbolWidth::U12 => self.scan_direct_symbol_last_verdicts_width::<false>(
-                            (lens, sym_view, table, vbuf),
-                            len_range,
-                            out,
-                            (&mut precheck, &mut check_undecided),
-                        ),
+                        SymbolWidth::U8 => {
+                            self.scan_direct_symbol_last_verdicts_width::<{ SymbolWidth::TAG_U8 }>(
+                                (lens, sym_view, table, vbuf),
+                                len_range,
+                                out,
+                                (&mut precheck, &mut check_undecided),
+                            );
+                        }
+                        SymbolWidth::U12 => {
+                            self.scan_direct_symbol_last_verdicts_width::<{ SymbolWidth::TAG_U12 }>(
+                                (lens, sym_view, table, vbuf),
+                                len_range,
+                                out,
+                                (&mut precheck, &mut check_undecided),
+                            );
+                        }
+                        SymbolWidth::Huff12 => {
+                            unreachable!("Huff12 handled above via !supports_last_token_index()")
+                        }
                     }
                 },
             );
@@ -1075,7 +1089,7 @@ impl<'a> FramedScan<'a> {
     }
 
     #[inline(never)]
-    fn scan_direct_symbol_last_verdicts_width<const IS_U8: bool>(
+    fn scan_direct_symbol_last_verdicts_width<const WIDTH: u8>(
         self,
         (lens, sym_view, table, vbuf): (
             IndexedPackedU32<'_>,
@@ -1111,8 +1125,9 @@ impl<'a> FramedScan<'a> {
                 match precheck(table, sym_view.stream, rlen, toks.clone()) {
                     Some(decided) => bits |= u64::from(decided) << lane,
                     None => {
-                        let (acc, und) = vbuf[read_sym_tok::<IS_U8>(sym_view.stream, toks.end - 1)]
-                            .accept_undecided_bits();
+                        let (acc, und) = vbuf
+                            [read_sym_tok_width::<WIDTH>(table, sym_view.stream, toks.end - 1)]
+                        .accept_undecided_bits();
                         bits |= acc << lane;
                         undecided |= und << lane;
                     }

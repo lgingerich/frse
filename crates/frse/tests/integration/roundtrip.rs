@@ -25,10 +25,10 @@ fn symbol_info(buf: &FrseBuf<Vec<u8>>) -> (u16, SymbolWidth) {
     } else {
         0
     };
-    let width = if (width_tag & 0x7F) == 1 {
-        SymbolWidth::U12
-    } else {
-        SymbolWidth::U8
+    let width = match width_tag & 0x7F {
+        1 => SymbolWidth::U12,
+        2 => SymbolWidth::Huff12,
+        _ => SymbolWidth::U8,
     };
     (body_count + prefix_count, width)
 }
@@ -42,8 +42,9 @@ pub(crate) fn verify_block_roundtrip_and_queries(block: &FrseBuf<Vec<u8>>, rows:
         "compressed_bytes must equal as_bytes().len()"
     );
     let page = block.as_page();
-    let Ok(decoded_page) = FrsePage::open(wire, &DecodeOptions::new()) else {
-        panic!("wire deserialization must succeed");
+    let decoded_page = match FrsePage::open(wire, &DecodeOptions::new()) {
+        Ok(p) => p,
+        Err(err) => panic!("wire deserialization must succeed: {err:?}"),
     };
     assert_eq!(decoded_page.row_count() as usize, rows.len());
     assert_eq!(decoded_page.is_empty(), rows.is_empty());
@@ -726,8 +727,15 @@ fn encoding_is_deterministic() {
 fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     // 1. Direct/Sym/U12: generate rich natural text + explicit duplicate rows spaced by odd-length
     //    rows so identical strings land on both even and odd U12 token offsets.
-    let column = generate_column(Regime::NaturalText, 1024 * 1024);
-    let base_rows = column.rows();
+    let vocab: Vec<String> = (0..500usize)
+        .map(|i| {
+            let a = char::from(b'a' + u8::try_from(i % 26).unwrap());
+            let b = char::from(b'a' + u8::try_from((i / 26) % 26).unwrap());
+            let c = char::from(b'A' + u8::try_from((i * 7 + 3) % 26).unwrap());
+            format!("{a}{b}{c}{i:03} ")
+        })
+        .collect();
+    let mut rng = crate::TestRng::new(0x0012_0012);
     let mut direct_storage: Vec<Vec<u8>> = Vec::with_capacity(4800);
     let probe_a = b"The quick brown fox jumps over the lazy dog near the river!".to_vec();
     let probe_b = b"short".to_vec();
@@ -746,8 +754,11 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
         } else if row_idx % 47 == 1 {
             direct_storage.push(probe_c.clone());
         } else {
-            let mut row = format!("{:02}|", row_idx % 97).into_bytes();
-            row.extend_from_slice(base_rows[row_idx % base_rows.len()]);
+            let mut row = Vec::with_capacity(72);
+            for _ in 0..10 {
+                let w = &vocab[usize::try_from(rng.next_u64() % (vocab.len() as u64)).unwrap()];
+                row.extend_from_slice(w.as_bytes());
+            }
             direct_storage.push(row);
         }
     }
@@ -770,6 +781,8 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
 
     // 2. Stride8Prefix/Sym/U12: per-8-row sorted prefixes + rich natural-text suffixes with
     //    duplicates landing on varying odd/even U12 residual token parities.
+    let column = generate_column(Regime::NaturalText, 1024 * 1024);
+    let base_rows = column.rows();
     let mut url_storage: Vec<Vec<u8>> = (0..2400usize)
         .map(|row_idx| {
             let g = row_idx / 8;
@@ -801,7 +814,13 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
         stride8_block.as_page().residual_mode(),
         ResidualMode::Symbol
     );
-    assert_eq!(symbol_info(&stride8_block).1, SymbolWidth::U12);
+    assert!(
+        matches!(
+            symbol_info(&stride8_block).1,
+            SymbolWidth::U12 | SymbolWidth::Huff12
+        ),
+        "expected U12 or Huff12"
+    );
     verify_block_roundtrip_and_queries(&stride8_block, &url_refs);
     let stride8_page = stride8_block.as_page();
     assert!(stride8_page.rows().eq(11, &sample0).unwrap());
@@ -1021,14 +1040,14 @@ fn codec_config_max_symbols_bounds_sym_width() {
         .unwrap();
     assert_eq!(block_u8.as_page().residual_mode(), ResidualMode::Symbol);
     let (u8_count, u8_width) = symbol_info(&block_u8);
-    assert_eq!(u8_width, SymbolWidth::U8);
+    assert!(matches!(u8_width, SymbolWidth::U8 | SymbolWidth::Huff12));
     assert!(u8_count <= 256);
     verify_block_roundtrip_and_queries(&block_u8, &rows);
 
     let block_u12 = FrseCodec::default().encode(&rows).unwrap();
     assert_eq!(block_u12.as_page().residual_mode(), ResidualMode::Symbol);
     let (u12_count, u12_width) = symbol_info(&block_u12);
-    assert_eq!(u12_width, SymbolWidth::U12);
+    assert!(matches!(u12_width, SymbolWidth::U12 | SymbolWidth::Huff12));
     assert!(u12_count > 256);
     verify_block_roundtrip_and_queries(&block_u12, &rows);
 }
@@ -1081,12 +1100,14 @@ fn u8_fallback_matches_u8_native_without_u12_pool_fragmentation() {
         .unwrap();
     let default_block = FrseCodec::default().encode(&rows).unwrap();
     assert_eq!(u8_only.as_page().residual_mode(), ResidualMode::Symbol);
-    assert_eq!(symbol_info(&u8_only).1, SymbolWidth::U8);
+    let (u8_syms, u8_width) = symbol_info(&u8_only);
+    assert!(u8_syms <= 256 && matches!(u8_width, SymbolWidth::U8 | SymbolWidth::Huff12));
     assert_eq!(
         default_block.as_page().residual_mode(),
         ResidualMode::Symbol
     );
-    assert_eq!(symbol_info(&default_block).1, SymbolWidth::U8);
+    let (def_syms, def_width) = symbol_info(&default_block);
+    assert!(def_syms <= 256 && matches!(def_width, SymbolWidth::U8 | SymbolWidth::Huff12));
     // Allow at most 2% sampling difference (val split vs full train), never the ~6-10% penalty of
     // slicing a fragmented U12 pool.
     let u8_bytes = u8_only.as_bytes().len();

@@ -32,8 +32,8 @@ use workspace::{BYTES_PER_SLOT, BpeWorkspace, LoadedCandidate, SelectedTable, Ta
 use super::encode::SymbolEncoder;
 use super::index::Short2Scratch;
 use super::{
-    LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, U12_META_LEN_SHIFT,
-    symbol_table_capacity, u12_bytes_capacity,
+    BODY_PHRASE_LEN_MAX, LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
+    U12_META_LEN_SHIFT, symbol_table_capacity, u12_bytes_capacity,
 };
 use crate::config::CodecConfig;
 use crate::util::bytes::PrefixHashMatcher;
@@ -60,8 +60,9 @@ const INCOMPRESSIBLE_DISTINCT_BIGRAMS_MIN: usize = 14_100;
 /// full disjoint holdout (strictly exceeding [`VALIDATION_BUDGET_MAX`]).
 const ESTIMATE_VALIDATION_HEADROOM: usize = 2 * VALIDATION_BUDGET_MAX;
 
-// `P_12_min` below divides `total_raw_bytes` by 16 because no phrase exceeds `PHRASE_LEN_MAX`.
+// `P_12_min` below divides `total_raw_bytes` by `BODY_PHRASE_LEN_MAX` (128).
 const _: () = assert!(PHRASE_LEN_MAX as u64 == 16);
+const _: () = assert!(BODY_PHRASE_LEN_MAX as u64 == 128);
 const _: () = assert!(ESTIMATE_VALIDATION_HEADROOM > VALIDATION_BUDGET_MAX);
 
 /// Caller-owned reusable encoder scratch holding [`BpeWorkspace`] and [`Short2Scratch`].
@@ -150,9 +151,9 @@ const fn u12_wire_floor(
     let min_tokens = if mine_long_prefixes {
         let lp_covered = valid_nonempty.saturating_mul(LONG_PREFIX_LEN_MAX as u64);
         let remainder = total_raw_bytes.saturating_sub(lp_covered);
-        valid_nonempty + remainder.div_ceil(PHRASE_LEN_MAX as u64)
+        valid_nonempty + remainder.div_ceil(BODY_PHRASE_LEN_MAX as u64)
     } else {
-        let min_from_bytes = total_raw_bytes.div_ceil(PHRASE_LEN_MAX as u64);
+        let min_from_bytes = total_raw_bytes.div_ceil(BODY_PHRASE_LEN_MAX as u64);
         if valid_nonempty > min_from_bytes {
             valid_nonempty
         } else {
@@ -725,17 +726,6 @@ enum StageTokens {
     NeedsRecount,
 }
 
-/// Scale `projected_raw` down proportionally to `stripped_bytes / original_bytes` when
-/// `LongPrefix` stripping removes prefix bytes from the training sample, keeping body BPE
-/// break-even thresholds unbiased.
-#[inline]
-fn scaled_stripped_projected(projected_raw: u64, orig_bytes: u32, stripped_bytes: usize) -> u64 {
-    narrow(
-        ((u128::from(projected_raw) * (stripped_bytes as u128)) / u128::from(orig_bytes))
-            .max(stripped_bytes as u128),
-    )
-}
-
 fn select_long_prefix_candidates<'a>(
     ctx: &StageCtx<'a>,
     slot_cap: usize,
@@ -791,22 +781,18 @@ fn train_slot_stage<'a>(
         }
         None
     } else {
-        let (samples, train_bytes, projected_raw) = match stripped.as_ref() {
-            None => (train.samples, train.bytes, ctx.schedule.projected_raw),
-            Some((rows, bytes)) => (
-                rows.as_slice(),
-                narrow(*bytes),
-                scaled_stripped_projected(ctx.schedule.projected_raw, train.bytes, *bytes),
-            ),
-        };
+        // Train body BPE on the unstripped samples whenever non-empty tails remain: with `128 B`
+        // interior body phrases, shared prefix segments compress into 1–2 body tokens without
+        // starving slots, and any `LongPrefix` later dropped by `validation_prune` never degrades
+        // to single-byte literals (or overfits `eval_samples`).
         let stage = LpmBpeStage {
-            train_samples: samples,
-            train_bytes,
+            train_samples: train.samples,
+            train_bytes: train.bytes,
             present: ctx.present,
             distinct_bytes: ctx.schedule.distinct_bytes,
             final_cap: body_cap,
             rounds: ctx.schedule.bpe_rounds,
-            projected_raw,
+            projected_raw: ctx.schedule.projected_raw,
             width,
         };
         let (mut selected, exact_train_tokens) = run_lpm_bpe(bpe, short2, &stage);
@@ -1231,20 +1217,56 @@ fn measure_probe_targets<'a>(
 }
 
 /// Build a `U8` (`table16` + `lens_pad`) or packed `U12` (`u12_meta` + `u12_bytes`) `SymbolTable`
-/// from `table` ordered by `ordered`, returning `(symbol_table, len_max)`.
+/// from `table` ordered by `ordered` (with all `<= 16 B` short body phrases preceding any
+/// `17..=128 B` long interior body phrases), returning `(symbol_table, len_max)`.
+fn pack_ordered_long_phrases(
+    table: &workspace::CandidateTable,
+    ordered_long: &[usize],
+    len_max: &mut u8,
+) -> (Vec<u32>, Vec<u8>) {
+    if ordered_long.is_empty() {
+        return (table.lp_offsets.clone(), table.lp_bytes.clone());
+    }
+    let prefix_count = table.prefix_count();
+    let mut offsets = Vec::with_capacity(ordered_long.len() + prefix_count + 1);
+    let mut bytes = Vec::with_capacity(ordered_long.len() * 32 + table.lp_bytes.len());
+    offsets.push(0u32);
+    for &old_index in ordered_long {
+        let phrase = table.spans[old_index].bytes(&table.bytes);
+        *len_max = (*len_max).max(narrow::<u8, _>(phrase.len()));
+        bytes.extend_from_slice(phrase);
+        offsets.push(narrow(bytes.len()));
+    }
+    if prefix_count > 0 {
+        let base = narrow::<u32, _>(bytes.len());
+        for &lp_end in &table.lp_offsets[1..] {
+            offsets.push(base + lp_end);
+        }
+        bytes.extend_from_slice(&table.lp_bytes);
+    }
+    (offsets, bytes)
+}
+
 fn build_symbol_table_from_ordered(
     width: SymbolWidth,
     table: &workspace::CandidateTable,
     ordered: &[usize],
 ) -> (Arc<SymbolTable>, u8) {
     let body_count = table.spans.len();
+    let short_body_count = ordered
+        .iter()
+        .take_while(|&&old_index| table.spans[old_index].len() <= usize::from(PHRASE_LEN_MAX))
+        .count();
     let table_capacity = symbol_table_capacity(width, table.total_symbol_count());
     let mut len_max = 0u8;
+    let (long_offsets, long_bytes) =
+        pack_ordered_long_phrases(table, &ordered[short_body_count..], &mut len_max);
+
     let symbol_table = match width {
         SymbolWidth::U8 => {
             let mut lens_pad = vec![0u8; table_capacity];
             let mut table16 = vec![[0u8; 16]; table_capacity];
-            for (target_id, &old_index) in ordered.iter().enumerate() {
+            for (target_id, &old_index) in ordered[..short_body_count].iter().enumerate() {
                 let span = table.spans[old_index];
                 let phrase_len = span.len();
                 lens_pad[target_id] = narrow(phrase_len);
@@ -1254,9 +1276,10 @@ fn build_symbol_table_from_ordered(
             Arc::new(SymbolTable::new_u8(
                 lens_pad,
                 table16,
+                narrow(short_body_count),
                 narrow(body_count),
                 len_max,
-                (table.lp_offsets.clone(), table.lp_bytes.clone()),
+                (long_offsets, long_bytes),
             ))
         }
         SymbolWidth::U12 => {
@@ -1267,7 +1290,7 @@ fn build_symbol_table_from_ordered(
                 vec![0u8; u12_bytes_capacity(table_capacity)]
             };
             let mut off = 0usize;
-            for (target_id, &old_index) in ordered.iter().enumerate() {
+            for (target_id, &old_index) in ordered[..short_body_count].iter().enumerate() {
                 let span = table.spans[old_index];
                 let phrase_len = span.len();
                 let len_u8: u8 = narrow(phrase_len);
@@ -1281,19 +1304,23 @@ fn build_symbol_table_from_ordered(
                 u12_meta,
                 u12_bytes,
                 narrow(off),
-                narrow(body_count),
+                (narrow(short_body_count), narrow(body_count)),
                 len_max,
-                (table.lp_offsets.clone(), table.lp_bytes.clone()),
+                (long_offsets, long_bytes),
             ))
+        }
+        SymbolWidth::Huff12 => {
+            unreachable!("trainer builds U8 or U12; Huff12 upgrades post-tokenization")
         }
     };
     (symbol_table, len_max)
 }
 
 /// Materialize the winning `U8` or `U12` candidate as `Arc<SymbolTable>` and prepare `bpe.index`
-/// in place for [`SymbolEncoder::from_prepared`], ordering body symbols by descending training
-/// usage (deterministic tie-break by index) so hot phrases pack into the first cache lines of
-/// `table16` / `lens_pad`, and preserving any surviving token-0 `LongPrefix` tier.
+/// in place for [`SymbolEncoder::from_prepared`], ordering `<= 16 B` short body phrases before
+/// `17..=128 B` long interior body phrases (each group by descending training usage, deterministic
+/// tie-break by index) so hot short phrases pack into the first cache lines of `table16`/`lens_pad`,
+/// and preserving any surviving token-0 `LongPrefix` tier.
 fn materialize_winner(bpe: &mut BpeWorkspace, winner: SelectedTable) -> Arc<SymbolTable> {
     let was_loaded = bpe.is_loaded(winner.slot);
     let table = bpe.candidate_table(winner.slot);
@@ -1308,7 +1335,13 @@ fn materialize_winner(bpe: &mut BpeWorkspace, winner: SelectedTable) -> Arc<Symb
         "usage holds one count per phrase, so ordering by it ranks the right phrases"
     );
     let mut ordered: Vec<usize> = (0..body_count).collect();
-    ordered.sort_unstable_by_key(|&index| (Reverse(table.usage[index]), index));
+    ordered.sort_unstable_by_key(|&index| {
+        (
+            table.spans[index].len() > usize::from(PHRASE_LEN_MAX),
+            Reverse(table.usage[index]),
+            index,
+        )
+    });
 
     let (symbol_table, len_max) = build_symbol_table_from_ordered(winner.width, table, &ordered);
     symbol_table.assert_wire_rules();

@@ -25,7 +25,7 @@ use super::wire_cost::{
 };
 use crate::codecs::radix::RadixSample;
 use crate::codecs::symbol::{
-    LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, PHRASE_LEN_MAX,
+    BODY_PHRASE_LEN_MAX, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
     estimate_sample_savings,
 };
 use crate::config::{
@@ -1060,7 +1060,7 @@ fn symbol_cannot_amortize_exact(
     let min_tokens = if allow_lp {
         res_nonempty
     } else {
-        res_nonempty.max(res_bytes.div_ceil(usize::from(PHRASE_LEN_MAX)))
+        res_nonempty.max(res_bytes.div_ceil(usize::from(BODY_PHRASE_LEN_MAX)))
     };
     let sym_wire_floor = 20 + 2 * (sample.body_distinct_bytes as usize) + min_tokens;
     let raw_group_offsets = effective_cp_len > 0

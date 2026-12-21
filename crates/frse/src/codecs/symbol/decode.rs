@@ -52,6 +52,12 @@ impl SymbolTable {
         if tokens.is_empty() || self.body_count == 0 {
             return 0;
         }
+        if self.width == SymbolWidth::Huff12 {
+            return self.decode_huff12_span(payload, tokens, target);
+        }
+        if self.has_long_body() {
+            return self.decode_stream_with_long(payload, tokens, target);
+        }
         let (written_prefix, rest_tokens) =
             self.decode_prefix_long_token0(ScalarEmitter, payload, tokens, target);
         written_prefix
@@ -61,6 +67,70 @@ impl SymbolTable {
                 rest_tokens,
                 &mut target[written_prefix..],
             )
+    }
+
+    /// Scalar random-access decoder for token streams that may contain long interior body phrases
+    /// (`short_body_count..body_count`) and/or token-0 `LongPrefix`es (`body_count..symbol_count`).
+    #[inline]
+    fn decode_stream_with_long(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &mut [u8],
+    ) -> usize {
+        let short_body = usize::from(self.short_body_count);
+        let mut position = 0usize;
+        match self.width {
+            SymbolWidth::U8 => {
+                let (table, lens) = self.tables_u8();
+                for &b in &payload[tokens] {
+                    let code = usize::from(b);
+                    if code < short_body {
+                        let len = usize::from(lens[code]);
+                        if position + 16 <= target.len() {
+                            target[position..position + 16].copy_from_slice(&table[code]);
+                        } else {
+                            target[position..position + len].copy_from_slice(&table[code][..len]);
+                        }
+                        position += len;
+                    } else {
+                        let phrase = self.long_phrase(code - short_body);
+                        target[position..position + phrase.len()].copy_from_slice(phrase);
+                        position += phrase.len();
+                    }
+                }
+            }
+            SymbolWidth::U12 => {
+                dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                    let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
+                    let mask = N - 1;
+                    for ti in tokens {
+                        let code = read_u12_token(payload, ti) & mask;
+                        if code < short_body {
+                            let m = meta[code];
+                            let off = (m as usize) & OFF_MASK;
+                            let len = (m >> U12_META_LEN_SHIFT) as usize;
+                            if position + 16 <= target.len() {
+                                target[position..position + 16]
+                                    .copy_from_slice(&dict_bytes[off..off + 16]);
+                            } else {
+                                target[position..position + len]
+                                    .copy_from_slice(&dict_bytes[off..off + len]);
+                            }
+                            position += len;
+                        } else {
+                            let phrase = self.long_phrase(code - short_body);
+                            target[position..position + phrase.len()].copy_from_slice(phrase);
+                            position += phrase.len();
+                        }
+                    }
+                });
+            }
+            SymbolWidth::Huff12 => {
+                position = self.decode_huff12_span(payload, tokens, target);
+            }
+        }
+        position
     }
 
     /// If `tokens` begins with a token-0 `LongPrefix` (`code >= body_count`), copy it into
@@ -73,6 +143,11 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &mut [u8],
     ) -> (usize, Range<usize>) {
+        assert_ne!(
+            self.width,
+            SymbolWidth::Huff12,
+            "Huff12 uses bit offsets and must dispatch to decode_huff12_span"
+        );
         if !self.has_long_prefixes() {
             return (0, tokens);
         }
@@ -101,6 +176,28 @@ impl SymbolTable {
         if tokens.is_empty() || target.is_empty() || self.body_count == 0 {
             return 0;
         }
+        if self.width == SymbolWidth::Huff12 {
+            return self.decode_huff12_prefix_exact(payload, tokens, target);
+        }
+        if self.has_long_body() {
+            let short_body = usize::from(self.short_body_count);
+            let mut position = 0usize;
+            for ti in tokens {
+                if position >= target.len() {
+                    break;
+                }
+                let code = self.token_at(payload, ti);
+                let phrase = if code < short_body {
+                    self.phrase(code)
+                } else {
+                    self.long_phrase(code - short_body)
+                };
+                let take = phrase.len().min(target.len() - position);
+                target[position..position + take].copy_from_slice(&phrase[..take]);
+                position += take;
+            }
+            return position;
+        }
         let (written_prefix, rest_tokens) =
             self.decode_prefix_long_token0(ScalarEmitter, payload, tokens, target);
         let target_rest = &mut target[written_prefix..];
@@ -124,6 +221,7 @@ impl SymbolTable {
                     )
                 })
             }
+            SymbolWidth::Huff12 => unreachable!("Huff12 returned early above"),
         };
         written_prefix + body_written
     }
@@ -146,8 +244,9 @@ impl SymbolTable {
         }
         if IS_U8 {
             let (table, lens) = self.tables_u8();
-            let mut pos = if self.has_long_prefixes() && first_tok >= usize::from(self.body_count) {
-                let phrase = self.long_prefix(first_tok - usize::from(self.body_count));
+            let short_body = usize::from(self.short_body_count);
+            let mut pos = if first_tok >= short_body {
+                let phrase = self.long_phrase(first_tok - short_body);
                 let take = phrase.len().min(want);
                 buf[..take].copy_from_slice(&phrase[..take]);
                 take
@@ -160,12 +259,30 @@ impl SymbolTable {
             if pos >= want || rest_tokens.is_empty() {
                 return;
             }
-            for &b in &payload[rest_tokens] {
-                let code = usize::from(b);
-                buf[pos..pos + 16].copy_from_slice(&table[code]);
-                pos += usize::from(lens[code]);
-                if pos >= want {
-                    break;
+            if self.has_long_body() {
+                for &b in &payload[rest_tokens] {
+                    let code = usize::from(b);
+                    if code < short_body {
+                        buf[pos..pos + 16].copy_from_slice(&table[code]);
+                        pos += usize::from(lens[code]);
+                    } else {
+                        let phrase = self.long_phrase(code - short_body);
+                        let take = phrase.len().min(want - pos);
+                        buf[pos..pos + take].copy_from_slice(&phrase[..take]);
+                        pos += take;
+                    }
+                    if pos >= want {
+                        break;
+                    }
+                }
+            } else {
+                for &b in &payload[rest_tokens] {
+                    let code = usize::from(b);
+                    buf[pos..pos + 16].copy_from_slice(&table[code]);
+                    pos += usize::from(lens[code]);
+                    if pos >= want {
+                        break;
+                    }
                 }
             }
         } else {
@@ -193,8 +310,9 @@ fn decode_head16_from_first_u12<const N: usize, const BYTES_LEN: usize, const OF
 ) {
     // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
     let mask = N - 1;
-    let mut pos = if sym.has_long_prefixes() && first_tok >= usize::from(sym.body_count) {
-        let phrase = sym.long_prefix(first_tok - usize::from(sym.body_count));
+    let short_body = usize::from(sym.short_body_count);
+    let mut pos = if first_tok >= short_body {
+        let phrase = sym.long_phrase(first_tok - short_body);
         let take = phrase.len().min(want);
         buf[..take].copy_from_slice(&phrase[..take]);
         take
@@ -208,15 +326,36 @@ fn decode_head16_from_first_u12<const N: usize, const BYTES_LEN: usize, const OF
         return;
     }
     let mut ti = rest_tokens.start;
-    while ti < rest_tokens.end {
-        let code = read_u12_token(payload, ti) & mask;
-        let m = meta[code];
-        let off = (m as usize) & OFF_MASK;
-        buf[pos..pos + 16].copy_from_slice(&dict_bytes[off..off + 16]);
-        pos += (m >> U12_META_LEN_SHIFT) as usize;
-        ti += 1;
-        if pos >= want {
-            break;
+    if sym.has_long_body() {
+        while ti < rest_tokens.end {
+            let code = read_u12_token(payload, ti) & mask;
+            if code < short_body {
+                let m = meta[code];
+                let off = (m as usize) & OFF_MASK;
+                buf[pos..pos + 16].copy_from_slice(&dict_bytes[off..off + 16]);
+                pos += (m >> U12_META_LEN_SHIFT) as usize;
+            } else {
+                let phrase = sym.long_phrase(code - short_body);
+                let take = phrase.len().min(want - pos);
+                buf[pos..pos + take].copy_from_slice(&phrase[..take]);
+                pos += take;
+            }
+            ti += 1;
+            if pos >= want {
+                break;
+            }
+        }
+    } else {
+        while ti < rest_tokens.end {
+            let code = read_u12_token(payload, ti) & mask;
+            let m = meta[code];
+            let off = (m as usize) & OFF_MASK;
+            buf[pos..pos + 16].copy_from_slice(&dict_bytes[off..off + 16]);
+            pos += (m >> U12_META_LEN_SHIFT) as usize;
+            ti += 1;
+            if pos >= want {
+                break;
+            }
         }
     }
 }
@@ -349,6 +488,9 @@ impl SymbolTable {
                             );
                         });
                     }
+                    SymbolWidth::Huff12 => {
+                        let _ = self.decode_huff12_span(payload, tokens, target);
+                    }
                 }
             },
         );
@@ -367,6 +509,14 @@ impl SymbolTable {
         if tokens.is_empty() || self.body_count == 0 {
             return;
         }
+        if self.width == SymbolWidth::Huff12 {
+            let _ = self.decode_huff12_span(payload, tokens, target);
+            return;
+        }
+        if self.has_long_body() {
+            self.decode_tokens_long_prefix_simd(simd, payload, tokens, target);
+            return;
+        }
         let emitter = SimdEmitter(simd);
         let (written_prefix, rest_tokens) =
             self.decode_prefix_long_token0(emitter, payload, tokens, target);
@@ -375,7 +525,7 @@ impl SymbolTable {
 
     /// Single-pass direct-to-output prefixed row decoder for `const_prefix`-framed rows with
     /// `LongPrefix`es or longer average bodies (`> 256 B`), hoisting `SymbolWidth`, `U12` tier,
-    /// `len_max <= 8`, and `has_long_prefixes` once across the entire range.
+    /// `len_max <= 8`, and `has_long_phrases` once across the entire range.
     #[inline]
     pub(crate) fn decode_prefixed_direct_simd<S: Simd>(
         &self,
@@ -384,7 +534,27 @@ impl SymbolTable {
         (output, row_offsets): (&mut [u8], &[u32]),
         next_group: impl FnMut(&mut [usize; 65]) -> usize,
     ) {
-        if self.has_long_prefixes() {
+        if self.width == SymbolWidth::Huff12 {
+            self.decode_prefixed_direct_inner::<S, false>(
+                simd,
+                (payload, cp),
+                (output, row_offsets),
+                next_group,
+                #[inline(always)]
+                |bits, dst| {
+                    let _ = self.decode_huff12_span(payload, bits, dst);
+                },
+            );
+            return;
+        }
+        if self.has_long_body() {
+            self.decode_prefixed_direct_long_body(
+                simd,
+                (payload, cp),
+                (output, row_offsets),
+                next_group,
+            );
+        } else if self.has_long_prefixes() {
             self.decode_prefixed_direct_dispatch::<S, true>(
                 simd,
                 (payload, cp),
@@ -402,6 +572,59 @@ impl SymbolTable {
     }
 
     #[inline]
+    fn decode_prefixed_direct_long_body<S: Simd>(
+        &self,
+        simd: S,
+        (payload, cp): (&[u8], &[u8]),
+        out: (&mut [u8], &[u32]),
+        next_group: impl FnMut(&mut [usize; 65]) -> usize,
+    ) {
+        match self.width {
+            SymbolWidth::U8 => {
+                let (table, lens) = self.tables_u8();
+                let tables = LpTablesU8 {
+                    sym: self,
+                    table,
+                    lens,
+                };
+                self.decode_prefixed_direct_inner::<S, false>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    #[inline(always)]
+                    |toks, dst| decode_lp_tail_stream_u8(simd, tables, payload, toks, dst),
+                );
+            }
+            SymbolWidth::U12 => {
+                dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                    let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
+                    let tables = LpTablesU12 {
+                        sym: self,
+                        meta,
+                        dict_bytes,
+                    };
+                    self.decode_prefixed_direct_inner::<S, false>(
+                        simd,
+                        (payload, cp),
+                        out,
+                        next_group,
+                        #[inline(always)]
+                        |toks, dst| {
+                            decode_lp_tail_stream_u12::<S, N, BYTES_LEN, OFF_MASK>(
+                                simd, tables, payload, toks, dst,
+                            );
+                        },
+                    );
+                });
+            }
+            SymbolWidth::Huff12 => {
+                unreachable!("Huff12 handled in decode_prefixed_direct_simd")
+            }
+        }
+    }
+
+    #[inline]
     fn decode_prefixed_direct_dispatch<S: Simd, const HAS_LP: bool>(
         &self,
         simd: S,
@@ -411,34 +634,33 @@ impl SymbolTable {
     ) {
         let emitter = SimdEmitter(simd);
         match self.width {
+            SymbolWidth::U8 if self.len_max <= 8 => {
+                self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    #[inline(always)]
+                    |toks, dst| {
+                        let _ = self.decode_u8_stream_store(U8Store64, &payload[toks], dst);
+                    },
+                );
+            }
             SymbolWidth::U8 => {
-                if self.len_max <= 8 {
-                    self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                        simd,
-                        (payload, cp),
-                        out,
-                        next_group,
-                        #[inline(always)]
-                        |toks, dst| {
-                            let _ = self.decode_u8_stream_store(U8Store64, &payload[toks], dst);
-                        },
-                    );
-                } else {
-                    self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                        simd,
-                        (payload, cp),
-                        out,
-                        next_group,
-                        #[inline(always)]
-                        |toks, dst| {
-                            let _ = self.decode_u8_stream_store(
-                                emitter.u8_store_128(),
-                                &payload[toks],
-                                dst,
-                            );
-                        },
-                    );
-                }
+                self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    #[inline(always)]
+                    |toks, dst| {
+                        let _ = self.decode_u8_stream_store(
+                            emitter.u8_store_128(),
+                            &payload[toks],
+                            dst,
+                        );
+                    },
+                );
             }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
@@ -474,6 +696,7 @@ impl SymbolTable {
                     }
                 });
             }
+            SymbolWidth::Huff12 => unreachable!("Huff12 handled before dispatch"),
         }
     }
 
@@ -539,6 +762,9 @@ impl SymbolTable {
         match self.width {
             SymbolWidth::U8 => usize::from(payload[token_index]),
             SymbolWidth::U12 => read_u12_token(payload, token_index),
+            SymbolWidth::Huff12 => {
+                usize::from(self.huff_tables().peek_first_sym(payload, token_index))
+            }
         }
     }
 
@@ -564,6 +790,7 @@ impl SymbolTable {
                     )
                 })
             }
+            SymbolWidth::Huff12 => self.decode_huff12_span(payload, tokens, target),
         }
     }
 
@@ -717,8 +944,8 @@ impl SymbolTable {
         halves: [(Range<usize>, &mut [u8]); 2],
     ) {
         assert!(
-            !self.has_long_prefixes(),
-            "decode_two_half requires a body-only SymbolTable without LongPrefix tokens"
+            !self.has_long_phrases(),
+            "decode_two_half requires a short-body-only SymbolTable without >16B phrases"
         );
         self.decode_two_half_impl::<S, false>(simd, payload, halves);
     }
@@ -758,7 +985,214 @@ impl SymbolTable {
                     )
                 });
             }
+            SymbolWidth::Huff12 => {
+                dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                    self.decode_two_half_huff12_tier::<N, BYTES_LEN, OFF_MASK>(payload, halves);
+                });
+            }
         }
+    }
+
+    /// Decode a `Huff12` bit range `bits` from `payload` into `target` using 4-tokens-per-`u64`-load
+    /// bulk decoding and a scalar tail.
+    #[inline]
+    pub(crate) fn decode_huff12_span(
+        &self,
+        payload: &[u8],
+        bits: Range<usize>,
+        target: &mut [u8],
+    ) -> usize {
+        if bits.is_empty() || self.body_count == 0 {
+            return 0;
+        }
+        dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+            self.decode_huff12_span_tier::<N, BYTES_LEN, OFF_MASK>(payload, bits, target)
+        })
+    }
+
+    #[inline(always)]
+    fn emit_huff12_sym<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
+        &self,
+        (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
+        short_body: usize,
+        code: usize,
+        target: &mut [u8],
+        pos: &mut usize,
+    ) {
+        if code < short_body {
+            let m = meta[code];
+            let off = (m as usize) & OFF_MASK;
+            let len = (m >> U12_META_LEN_SHIFT) as usize;
+            if *pos + 16 <= target.len() {
+                target[*pos..*pos + 16].copy_from_slice(&dict_bytes[off..off + 16]);
+            } else {
+                target[*pos..*pos + len].copy_from_slice(&dict_bytes[off..off + len]);
+            }
+            *pos += len;
+        } else {
+            let phrase = self.long_phrase(code - short_body);
+            target[*pos..*pos + phrase.len()].copy_from_slice(phrase);
+            *pos += phrase.len();
+        }
+    }
+
+    #[inline(always)]
+    fn decode_huff12_quad(
+        lut: &[u16; 4096],
+        mask: usize,
+        payload: &[u8],
+        bit_pos: &mut usize,
+    ) -> [usize; 4] {
+        let (syms, _, adv) = super::huff12::Huff12Tables::decode_quad(lut, mask, payload, *bit_pos);
+        *bit_pos += adv;
+        syms
+    }
+
+    #[inline(always)]
+    fn decode_huff12_span_tier<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
+        &self,
+        payload: &[u8],
+        bits: Range<usize>,
+        target: &mut [u8],
+    ) -> usize {
+        let huff = self.huff_tables();
+        let lut = huff.lut();
+        let tables = self.tables_u12::<N, BYTES_LEN>();
+        let (meta, dict_bytes) = tables;
+        let mask = N - 1;
+        let short_body = usize::from(self.short_body_count);
+        let safe_stream_bits = payload.len().saturating_sub(8) * 8;
+        let mut bit_pos = bits.start;
+        let bit_end = bits.end;
+        let mut pos = 0usize;
+
+        while bit_pos + 48 <= bit_end && bit_pos < safe_stream_bits && pos + 64 <= target.len() {
+            let syms = Self::decode_huff12_quad(lut, mask, payload, &mut bit_pos);
+            if syms.iter().all(|&s| s < short_body) {
+                for s in syms {
+                    let m = meta[s];
+                    let off = (m as usize) & OFF_MASK;
+                    let len = (m >> U12_META_LEN_SHIFT) as usize;
+                    target[pos..pos + 16].copy_from_slice(&dict_bytes[off..off + 16]);
+                    pos += len;
+                }
+            } else {
+                for s in syms {
+                    self.emit_huff12_sym::<N, BYTES_LEN, OFF_MASK>(
+                        tables, short_body, s, target, &mut pos,
+                    );
+                }
+            }
+        }
+
+        while bit_pos < bit_end {
+            let (sym, blen) = huff.decode_one(payload, bit_pos);
+            bit_pos += blen;
+            let code = usize::from(sym) & mask;
+            self.emit_huff12_sym::<N, BYTES_LEN, OFF_MASK>(
+                tables, short_body, code, target, &mut pos,
+            );
+        }
+        pos
+    }
+
+    #[inline]
+    fn decode_huff12_prefix_exact(
+        &self,
+        payload: &[u8],
+        bits: Range<usize>,
+        target: &mut [u8],
+    ) -> usize {
+        let huff = self.huff_tables();
+        let short_body = usize::from(self.short_body_count);
+        let mut bit_pos = bits.start;
+        let bit_end = bits.end;
+        let mut pos = 0usize;
+        while bit_pos < bit_end && pos < target.len() {
+            let (sym, blen) = huff.decode_one(payload, bit_pos);
+            bit_pos += blen;
+            let code = usize::from(sym);
+            let phrase = if code < short_body {
+                self.phrase(code)
+            } else {
+                self.long_phrase(code - short_body)
+            };
+            let take = phrase.len().min(target.len() - pos);
+            target[pos..pos + take].copy_from_slice(&phrase[..take]);
+            pos += take;
+        }
+        pos
+    }
+
+    /// Two-half interleaved 4-tokens/refill `Huff12` decoder breaking the serial `bit_pos += len`
+    /// dependency chain across two independent output halves.
+    #[inline(never)]
+    fn decode_two_half_huff12_tier<
+        const N: usize,
+        const BYTES_LEN: usize,
+        const OFF_MASK: usize,
+    >(
+        &self,
+        payload: &[u8],
+        [(bits0, out0), (bits1, out1)]: [(Range<usize>, &mut [u8]); 2],
+    ) {
+        let lut = self.huff_tables().lut();
+        let tables = self.tables_u12::<N, BYTES_LEN>();
+        let mask = N - 1;
+        let short_body = usize::from(self.short_body_count);
+        let safe_stream_bits = payload.len().saturating_sub(8) * 8;
+
+        let (mut b0, mut b1) = (bits0.start, bits1.start);
+        let (e0_end, e1_end) = (bits0.end, bits1.end);
+        let (mut p0, mut p1) = (0usize, 0usize);
+
+        while b0 + 48 <= e0_end
+            && b1 + 48 <= e1_end
+            && b0 < safe_stream_bits
+            && b1 < safe_stream_bits
+            && p0 + 64 <= out0.len()
+            && p1 + 64 <= out1.len()
+        {
+            let syms0 = Self::decode_huff12_quad(lut, mask, payload, &mut b0);
+            let syms1 = Self::decode_huff12_quad(lut, mask, payload, &mut b1);
+            for s in syms0 {
+                self.emit_huff12_sym::<N, BYTES_LEN, OFF_MASK>(
+                    tables, short_body, s, out0, &mut p0,
+                );
+            }
+            for s in syms1 {
+                self.emit_huff12_sym::<N, BYTES_LEN, OFF_MASK>(
+                    tables, short_body, s, out1, &mut p1,
+                );
+            }
+        }
+
+        let _ = self.decode_huff12_span_tier::<N, BYTES_LEN, OFF_MASK>(
+            payload,
+            b0..e0_end,
+            &mut out0[p0..],
+        );
+        let _ = self.decode_huff12_span_tier::<N, BYTES_LEN, OFF_MASK>(
+            payload,
+            b1..e1_end,
+            &mut out1[p1..],
+        );
+    }
+
+    /// Decode up to `want <= 16` leading bytes of a `Huff12` row into `buf`.
+    #[inline(always)]
+    pub(crate) fn decode_head16_huff12(
+        &self,
+        payload: &[u8],
+        bits: Range<usize>,
+        want: usize,
+        buf: &mut [u8; 32],
+    ) {
+        assert!(want <= 16, "decode_head16_huff12 requires want <= 16");
+        if want == 0 || bits.is_empty() || self.body_count == 0 {
+            return;
+        }
+        let _ = self.decode_huff12_prefix_exact(payload, bits, &mut buf[..want]);
     }
 
     #[inline(never)]
@@ -1375,7 +1809,7 @@ fn decode_two_half_u8_lp_quads<S: Simd>(
     [tokens0, tokens1]: [Range<usize>; 2],
     [mut out0, mut out1]: [&mut [u8]; 2],
 ) -> ([usize; 2], [usize; 2]) {
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let store = U8Store128(simd);
     let orig_lens = [out0.len(), out1.len()];
     let mut tok0 = tokens0.start;
@@ -1392,8 +1826,8 @@ fn decode_two_half_u8_lp_quads<S: Simd>(
         };
         let c0 = unpack_u8_quad(*ch0);
         let c1 = unpack_u8_quad(*ch1);
-        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
-        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
+        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < short_body;
+        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < short_body;
         if clean0
             && clean1
             && let (Some(w0), Some(w1)) =
@@ -1447,11 +1881,11 @@ fn emit_lp_until_after_lp_u8<S: Simd>(
     codes: [usize; 4],
     out: &mut [u8],
 ) -> (usize, usize) {
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let mut written = 0usize;
     for (k, code) in codes.into_iter().enumerate() {
         emit_lp_or_body_u8(simd, tables, code, out, &mut written);
-        if code >= body_count {
+        if code >= short_body {
             return (k + 1, written);
         }
     }
@@ -1554,7 +1988,7 @@ fn decode_two_half_u12_lp_quads<
     [tokens0, tokens1]: [Range<usize>; 2],
     [mut out0, mut out1]: [&mut [u8]; 2],
 ) -> ([usize; 2], [usize; 2]) {
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let store = U12Store128(simd);
     let orig_lens = [out0.len(), out1.len()];
     let mut tok0 = tokens0.start;
@@ -1573,8 +2007,8 @@ fn decode_two_half_u12_lp_quads<
         };
         let c0 = unpack_u12_quad::<N>(*ch0, (tok0 & 1) * 4);
         let c1 = unpack_u12_quad::<N>(*ch1, (tok1 & 1) * 4);
-        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
-        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
+        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < short_body;
+        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < short_body;
         if clean0
             && clean1
             && let (Some(w0), Some(w1)) =
@@ -1645,11 +2079,11 @@ fn emit_lp_until_after_lp_u12<
     codes: [usize; 4],
     out: &mut [u8],
 ) -> (usize, usize) {
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let mut written = 0usize;
     for (k, code) in codes.into_iter().enumerate() {
         emit_lp_or_body_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, code, out, &mut written);
-        if code >= body_count {
+        if code >= short_body {
             return (k + 1, written);
         }
     }
@@ -1682,9 +2116,9 @@ fn emit_lp_or_body_u8<S: Simd>(
     out: &mut [u8],
     pos: &mut usize,
 ) {
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let p = *pos;
-    if code < body_count {
+    if code < short_body {
         if let Some(dst) = out
             .get_mut(p..)
             .and_then(|slice| slice.first_chunk_mut::<16>())
@@ -1697,14 +2131,14 @@ fn emit_lp_or_body_u8<S: Simd>(
             *pos = p + len;
         }
     } else {
-        let prefix = tables.sym.long_prefix(code - body_count);
-        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
-        *pos = p + prefix.len();
+        let phrase = tables.sym.long_phrase(code - short_body);
+        copy_simd_inline(simd, phrase, &mut out[p..p + phrase.len()]);
+        *pos = p + phrase.len();
     }
 }
 
-/// Emit one packed `U12` token that may be either a body phrase (`code < body_count`) or a
-/// self-delimiting token-0 `LongPrefix` (`code >= body_count`).
+/// Emit one packed `U12` token that may be either a short body phrase (`code < short_body_count`)
+/// or a `> 16 B` long phrase (`code >= short_body_count`).
 #[inline(always)]
 fn emit_lp_or_body_u12<S: Simd, const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
     simd: S,
@@ -1713,9 +2147,9 @@ fn emit_lp_or_body_u12<S: Simd, const N: usize, const BYTES_LEN: usize, const OF
     out: &mut [u8],
     pos: &mut usize,
 ) {
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let p = *pos;
-    if code < body_count {
+    if code < short_body {
         let m = tables.meta[code];
         let off = (m as usize) & OFF_MASK;
         let len = (m >> U12_META_LEN_SHIFT) as usize;
@@ -1729,15 +2163,15 @@ fn emit_lp_or_body_u12<S: Simd, const N: usize, const BYTES_LEN: usize, const OF
         }
         *pos = p + len;
     } else {
-        let prefix = tables.sym.long_prefix(code - body_count);
-        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
-        *pos = p + prefix.len();
+        let phrase = tables.sym.long_phrase(code - short_body);
+        copy_simd_inline(simd, phrase, &mut out[p..p + phrase.len()]);
+        *pos = p + phrase.len();
     }
 }
 
-/// Single-stream `LongPrefix`-aware `U8` SIMD decoder used by
-/// [`SymbolTable::decode_tokens_long_prefix_simd`] and the 2-half `LongPrefix` tail.
-/// Peels leading `LongPrefix` tokens inline and runs 128B fast quads on all-body quads.
+/// Single-stream long-phrase-aware `U8` SIMD decoder used by
+/// [`SymbolTable::decode_tokens_long_prefix_simd`] and the 2-half long-phrase tail.
+/// Peels long tokens inline and runs 128B fast quads on all-short-body quads.
 #[inline(always)]
 fn decode_lp_tail_stream_u8<S: Simd>(
     simd: S,
@@ -1749,7 +2183,7 @@ fn decode_lp_tail_stream_u8<S: Simd>(
     if tokens.is_empty() {
         return;
     }
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let store = U8Store128(simd);
     let mut tok = tokens.start;
     let end = tokens.end;
@@ -1758,7 +2192,7 @@ fn decode_lp_tail_stream_u8<S: Simd>(
             break;
         };
         let qc = unpack_u8_quad(*chunk);
-        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
+        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < short_body
             && let Some(window) = target.first_chunk_mut::<128>()
         {
             let adv = emit_quad_u8(store, qc, tables.table, tables.lens, window);
@@ -1776,9 +2210,9 @@ fn decode_lp_tail_stream_u8<S: Simd>(
     }
 }
 
-/// Single-stream `LongPrefix`-aware packed `U12` SIMD decoder used by
-/// [`SymbolTable::decode_tokens_long_prefix_simd`] and the 2-half `LongPrefix` tail.
-/// Peels leading `LongPrefix` tokens inline and runs 128B fast quads on all-body quads.
+/// Single-stream long-phrase-aware packed `U12` SIMD decoder used by
+/// [`SymbolTable::decode_tokens_long_prefix_simd`] and the 2-half long-phrase tail.
+/// Peels long tokens inline and runs 128B fast quads on all-short-body quads.
 #[inline(always)]
 fn decode_lp_tail_stream_u12<
     S: Simd,
@@ -1792,7 +2226,7 @@ fn decode_lp_tail_stream_u12<
     tokens: Range<usize>,
     mut target: &mut [u8],
 ) {
-    let body_count = usize::from(tables.sym.body_count);
+    let short_body = usize::from(tables.sym.short_body_count);
     let store = U12Store128(simd);
     let mut tok = tokens.start;
     let end = tokens.end;
@@ -1802,7 +2236,7 @@ fn decode_lp_tail_stream_u12<
             break;
         };
         let qc = unpack_u12_quad::<N>(*chunk, (tok & 1) * 4);
-        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
+        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < short_body
             && let Some(window) = target.first_chunk_mut::<128>()
         {
             let adv = emit_quad_u12::<N, BYTES_LEN, OFF_MASK, _>(
@@ -1955,6 +2389,7 @@ mod tests {
                         }
                         bytes
                     }
+                    SymbolWidth::Huff12 => unreachable!("test only exercises U8 and U12"),
                 };
 
                 let mut out = vec![0xAAu8; expected.len()];
@@ -2075,6 +2510,7 @@ mod tests {
                 }
                 bytes
             }
+            SymbolWidth::Huff12 => unreachable!("pack_test_codes only packs U8/U12"),
         }
     }
 
@@ -2298,7 +2734,7 @@ mod tests {
                 let mut byte_offs = vec![0usize];
                 let mut expected = Vec::new();
                 for &c in &codes {
-                    expected.extend_from_slice(table.any_phrase(c));
+                    expected.extend_from_slice(table.phrase(c));
                     byte_offs.push(expected.len());
                 }
                 let payload = pack_test_codes(width, &codes);
@@ -2365,5 +2801,75 @@ mod tests {
             .reload_from_wire(&mut WireReader::new(&wire_u12_4k))
             .expect("reload U12 4K again");
         assert_eq!(reused, table);
+    }
+
+    #[test]
+    fn huff12_with_long_prefix_and_no_long_body_decodes_via_all_ra_and_simd_paths() {
+        use super::super::huff12::{Huff12Tables, compute_code_lens};
+
+        // Construct a Huff12 table with short-only body phrases (`has_long_body() == false`) and a
+        // Token-0 LongPrefix (`has_long_prefixes() == true`), exercising the exact edge case where
+        // `decode_random_access_tokens` and `decode_row_tokens_simd` must dispatch to Huff12
+        // before `decode_prefix_long_token0`.
+        let lp = b"https://api.example.com/v2/items/";
+        let mut lens_pad = vec![0u8; 1024];
+        let mut table16 = vec![[0u8; 16]; 1024];
+        for (i, p) in [b"a".as_slice(), b"bc".as_slice(), b"def".as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            lens_pad[i] = u8::try_from(p.len()).expect("len <= 16");
+            table16[i][..p.len()].copy_from_slice(p);
+        }
+        let base = SymbolTable::new_with_long_prefixes(
+            SymbolWidth::U12,
+            lens_pad,
+            table16,
+            3,
+            3,
+            (
+                vec![0, u32::try_from(lp.len()).expect("lp len fits u32")],
+                lp.to_vec(),
+            ),
+        );
+        assert!(!base.has_long_body());
+        assert!(base.has_long_prefixes());
+
+        let (code_lens, _) = compute_code_lens(&[100, 30, 10, 5]).expect("valid code lens");
+        let huff = Huff12Tables::from_code_lens(code_lens, true).expect("valid huff12");
+        let table = base.to_huff12(huff);
+        assert_eq!(table.width(), SymbolWidth::Huff12);
+        assert!(!table.has_long_body());
+        assert!(table.has_long_prefixes());
+
+        // Row 0 starts with LongPrefix (sym 3) followed by body symbols (0, 1, 2).
+        let codes = [3u16, 0, 1, 2];
+        let mut payload = Vec::new();
+        let mut bit_buf = 0u64;
+        let mut bit_count = 0u32;
+        let row_bits =
+            table
+                .huff_tables()
+                .pack_row_codes(&codes, &mut bit_buf, &mut bit_count, &mut payload)
+                as usize;
+        Huff12Tables::flush_bits(bit_buf, bit_count, &mut payload);
+
+        let expected: Vec<u8> = [lp.as_slice(), b"a", b"bc", b"def"].concat();
+
+        let mut out_ra = vec![0u8; expected.len()];
+        let n_ra = table.decode_random_access_tokens(&payload, 0..row_bits, &mut out_ra);
+        assert_eq!(n_ra, expected.len());
+        assert_eq!(out_ra, expected);
+
+        let mut out_simd = vec![0u8; expected.len()];
+        dispatch!(Level::new(), simd => {
+            table.decode_row_tokens_simd(simd, &payload, 0..row_bits, &mut out_simd);
+        });
+        assert_eq!(out_simd, expected);
+
+        let mut out_prefix = vec![0u8; lp.len() + 2];
+        let n_pref = table.decode_prefix_exact(&payload, 0..row_bits, &mut out_prefix);
+        assert_eq!(n_pref, lp.len() + 2);
+        assert_eq!(out_prefix, expected[..lp.len() + 2]);
     }
 }

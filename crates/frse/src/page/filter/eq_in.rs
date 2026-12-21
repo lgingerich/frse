@@ -9,13 +9,13 @@ use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
 };
 use super::scan::{
-    FramedScan, LenRange, PageScan, ascii_ci_word8, bytes_eq, read_sym_tok,
+    FramedScan, LenRange, PageScan, ascii_ci_word8, bytes_eq, read_sym_tok_width,
     should_build_symbol_verdicts, unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
     NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, TOK0_LCP_UNDECIDED,
-    cmp_bytes_case, max_lcp_in_sorted, read_u12_token,
+    cmp_bytes_case, max_lcp_in_sorted,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -165,7 +165,7 @@ fn scan_symbol_eq_direct(
 /// each group by `LenRange::exact(target_len)` first (skipping `TOK_LENS` unpacking on groups with
 /// zero length matches), then probes `vbuf` with `SymbolWidth::U8` vs `U12` hoisted outside the loop.
 #[inline(never)]
-fn scan_symbol_eq_verdicts<const IS_U8: bool>(
+fn scan_symbol_eq_verdicts<const WIDTH: u8>(
     scan: FramedScan<'_>,
     (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
     (target_len, vbuf): (u32, &[Verdict]),
@@ -192,7 +192,7 @@ fn scan_symbol_eq_verdicts<const IS_U8: bool>(
             cand &= cand - 1;
             let s = tok_offsets[lane];
             let e = tok_offsets[lane + 1];
-            match vbuf[read_sym_tok::<IS_U8>(stream, s)] {
+            match vbuf[read_sym_tok_width::<WIDTH>(table, stream, s)] {
                 Verdict::Reject => {}
                 Verdict::Accept => bits |= 1u64 << lane,
                 Verdict::Undecided => {
@@ -248,14 +248,21 @@ impl FramedScan<'_> {
                         return;
                     }
                     match table.width() {
-                        SymbolWidth::U8 => scan_symbol_eq_verdicts::<true>(
+                        SymbolWidth::U8 => scan_symbol_eq_verdicts::<0>(
                             self,
                             (table, sym_view, lens),
                             (target_len, vbuf),
                             out,
                             check_row,
                         ),
-                        SymbolWidth::U12 => scan_symbol_eq_verdicts::<false>(
+                        SymbolWidth::U12 => scan_symbol_eq_verdicts::<1>(
+                            self,
+                            (table, sym_view, lens),
+                            (target_len, vbuf),
+                            out,
+                            check_row,
+                        ),
+                        SymbolWidth::Huff12 => scan_symbol_eq_verdicts::<2>(
                             self,
                             (table, sym_view, lens),
                             (target_len, vbuf),
@@ -685,11 +692,15 @@ impl FramedScan<'_> {
                         let verdicts = (head_v, tail_verdicts.as_slice());
                         match table.width() {
                             SymbolWidth::U8 => self
-                                .scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
+                                .scan_in_direct_symbol_width::<0, IGNORE_ASCII_CASE>(
                                     views, cfg, verdicts, ctx, out,
                                 ),
                             SymbolWidth::U12 => self
-                                .scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
+                                .scan_in_direct_symbol_width::<1, IGNORE_ASCII_CASE>(
+                                    views, cfg, verdicts, ctx, out,
+                                ),
+                            SymbolWidth::Huff12 => self
+                                .scan_in_direct_symbol_width::<2, IGNORE_ASCII_CASE>(
                                     views, cfg, verdicts, ctx, out,
                                 ),
                         }
@@ -700,7 +711,7 @@ impl FramedScan<'_> {
     }
 
     #[inline(never)]
-    fn scan_in_direct_symbol_width<const IS_U8: bool, const IGNORE_ASCII_CASE: bool>(
+    fn scan_in_direct_symbol_width<const WIDTH: u8, const IGNORE_ASCII_CASE: bool>(
         self,
         (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
         (cp_len_u32, has_empty, has_exact_cp, len_range): (u32, bool, bool, LenRange),
@@ -749,14 +760,16 @@ impl FramedScan<'_> {
                 }
                 let s = tok_offsets[lane];
                 let e = tok_offsets[lane + 1];
-                let first_tok = read_sym_tok::<IS_U8>(stream, s);
+                let first_tok = read_sym_tok_width::<WIDTH>(table, stream, s);
                 if (!head_v.is_empty() && head_v[first_tok] == Verdict::Reject)
-                    || (!tail_v.is_empty()
-                        && tail_v[read_sym_tok::<IS_U8>(stream, e - 1)] == Verdict::Reject)
+                    || (WIDTH != 2
+                        && !tail_v.is_empty()
+                        && tail_v[read_sym_tok_width::<WIDTH>(table, stream, e - 1)]
+                            == Verdict::Reject)
                 {
                     continue;
                 }
-                if eval_in_direct_symbol_row_width::<IS_U8, IGNORE_ASCII_CASE>(
+                if eval_in_direct_symbol_row_width::<WIDTH, IGNORE_ASCII_CASE>(
                     (table, stream, first_tok, blen_u32, s..e),
                     (body_needles, index, full_set),
                     (&mut head_buf, &mut row_buf),
@@ -986,7 +999,7 @@ impl FramedScan<'_> {
     }
 
     #[inline(always)]
-    fn eval_in_delta16_anchor<const IGNORE_ASCII_CASE: bool, const IS_U8: bool>(
+    fn eval_in_delta16_anchor<const IGNORE_ASCII_CASE: bool, const WIDTH: u8>(
         (q_start, q_len, q_cand, cp_len_u32): (usize, usize, u16, u32),
         (table, stream, tok0_max_lcp, sorted_bodies): (&SymbolTable, &[u8], &[u8], &[&[u8]]),
         (gbuf, tok_offs, row_buf): (&GroupLens, &[usize; PACKED_GROUP_SIZE + 1], &mut Vec<u8>),
@@ -994,11 +1007,7 @@ impl FramedScan<'_> {
         let (ts0, te0) = (tok_offs[q_start], tok_offs[q_start + 1]);
         let min_plen = quarter_min_plen_tail(&gbuf.plens, q_start, q_len) as usize;
         if ts0 < te0 {
-            let code0 = if IS_U8 {
-                usize::from(stream[ts0])
-            } else {
-                read_u12_token(stream, ts0)
-            };
+            let code0 = read_sym_tok_width::<WIDTH>(table, stream, ts0);
             let m0 = tok0_max_lcp[code0];
             if m0 < TOK0_LCP_UNDECIDED && min_plen > usize::from(m0) {
                 return std::ops::ControlFlow::Break(0);
@@ -1025,7 +1034,7 @@ impl FramedScan<'_> {
     }
 
     #[inline]
-    fn eval_in_delta16_quarter<const IGNORE_ASCII_CASE: bool, const IS_U8: bool>(
+    fn eval_in_delta16_quarter<const IGNORE_ASCII_CASE: bool, const WIDTH: u8>(
         (q_start, q_len, q_cand, cp_len_u32): (usize, usize, u16, u32),
         (table, stream, tok0_max_lcp, tail_verdicts): (&SymbolTable, &[u8], &[u8], &[Verdict]),
         (sorted_bodies, set, has_empty, has_exact_cp): (
@@ -1040,7 +1049,7 @@ impl FramedScan<'_> {
         let pad = usize::from(PHRASE_LEN_MAX);
         let last_off = (u16::BITS - 1 - q_cand.leading_zeros()) as usize;
         let (mut bits, start_off) = if gbuf.rlens[q_start] > cp_len_u32 {
-            match Self::eval_in_delta16_anchor::<IGNORE_ASCII_CASE, IS_U8>(
+            match Self::eval_in_delta16_anchor::<IGNORE_ASCII_CASE, WIDTH>(
                 (q_start, q_len, q_cand, cp_len_u32),
                 (table, stream, tok0_max_lcp, sorted_bodies),
                 (gbuf, tok_offs, row_buf),
@@ -1079,13 +1088,11 @@ impl FramedScan<'_> {
                 &mut row_buf[dst_start..blen + pad],
             );
             if is_cand && set.may_match_len(blen) {
-                let tail_ok = tail_verdicts.is_empty()
+                let tail_ok = WIDTH == 2
+                    || tail_verdicts.is_empty()
                     || ts >= te
-                    || tail_verdicts[if IS_U8 {
-                        usize::from(stream[te - 1])
-                    } else {
-                        read_u12_token(stream, te - 1)
-                    }] != Verdict::Reject;
+                    || tail_verdicts[read_sym_tok_width::<WIDTH>(table, stream, te - 1)]
+                        != Verdict::Reject;
                 if tail_ok && set.contains(&row_buf[..blen]) {
                     bits |= 1u64 << lane;
                 }
@@ -1094,7 +1101,7 @@ impl FramedScan<'_> {
         bits
     }
 
-    fn scan_in_delta16_symbol_width<const IGNORE_ASCII_CASE: bool, const IS_U8: bool>(
+    fn scan_in_delta16_symbol_width<const IGNORE_ASCII_CASE: bool, const WIDTH: u8>(
         self,
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
@@ -1133,7 +1140,7 @@ impl FramedScan<'_> {
                 let q_cand = u16::try_from((len_cand >> q_start) & ((1u64 << q_len) - 1))
                     .expect("q_len <= DELTA16_GROUP_SIZE (16) fits in u16");
                 if q_cand != 0 {
-                    bits |= Self::eval_in_delta16_quarter::<IGNORE_ASCII_CASE, IS_U8>(
+                    bits |= Self::eval_in_delta16_quarter::<IGNORE_ASCII_CASE, WIDTH>(
                         (q_start, q_len, q_cand, cp_len_u32),
                         (table, sym_view.stream, tok0_max_lcp, tail_verdicts),
                         (sorted_bodies, set, has_empty, has_exact_cp),
@@ -1243,11 +1250,15 @@ impl FramedScan<'_> {
                         let tables = (table, tok0_max_lcp, tail_verdicts.as_slice());
                         match table.width() {
                             SymbolWidth::U8 => self
-                                .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, true>(
+                                .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, 0>(
                                     views, tables, cfg, out,
                                 ),
                             SymbolWidth::U12 => self
-                                .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, false>(
+                                .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, 1>(
+                                    views, tables, cfg, out,
+                                ),
+                            SymbolWidth::Huff12 => self
+                                .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, 2>(
                                     views, tables, cfg, out,
                                 ),
                         }
@@ -1326,7 +1337,7 @@ fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
 }
 
 #[inline(always)]
-fn eval_in_direct_symbol_row_width<const IS_U8: bool, const IGNORE_ASCII_CASE: bool>(
+fn eval_in_direct_symbol_row_width<const WIDTH: u8, const IGNORE_ASCII_CASE: bool>(
     (table, stream, first_tok, blen_u32, toks): (&SymbolTable, &[u8], usize, u32, Range<usize>),
     (body_needles, index, full_set): (
         &[&[u8]],
@@ -1339,13 +1350,23 @@ fn eval_in_direct_symbol_row_width<const IS_U8: bool, const IGNORE_ASCII_CASE: b
     match index.mode() {
         PrefixIndexMode::Hashed(ht) => {
             let prefix_len = blen.min(16);
-            table.decode_head16_from_first::<IS_U8>(
-                stream,
-                first_tok,
-                toks.start + 1..toks.end,
-                prefix_len,
-                head_buf,
-            );
+            match WIDTH {
+                0 => table.decode_head16_from_first::<true>(
+                    stream,
+                    first_tok,
+                    toks.start + 1..toks.end,
+                    prefix_len,
+                    head_buf,
+                ),
+                1 => table.decode_head16_from_first::<false>(
+                    stream,
+                    first_tok,
+                    toks.start + 1..toks.end,
+                    prefix_len,
+                    head_buf,
+                ),
+                _ => table.decode_head16_huff12(stream, toks.clone(), prefix_len, head_buf),
+            }
             let head16 = pack_head16::<IGNORE_ASCII_CASE>(&head_buf[..prefix_len]);
             ht.probe_head16(head16, blen_u32, |bn| {
                 table.early_exit_eq::<IGNORE_ASCII_CASE>(stream, toks.clone(), bn)

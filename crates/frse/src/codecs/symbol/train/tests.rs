@@ -404,12 +404,12 @@ fn u12_break_even_gate_skips_short_rows_and_high_compression_blocks() {
     assert!(!u12_beats_margin(1_050_000, floor_short, 3));
     assert!(!u12_beats_margin(1_500_000, floor_short, 0));
 
-    // 2. High-compression 1 MiB block: P_12_min = ceil(1.5 * ceil(1 MiB / 16)) = 98,304 B.
-    //    When U8 already achieves <= 100 KiB total, U12 cannot clear even 0% or 3% margin.
+    // 2. High-compression 1 MiB block: P_12_min = ceil(1.5 * ceil(1 MiB / BODY_PHRASE_LEN_MAX)) = 12,288 B.
+    //    When U8 already achieves <= 13 KiB total, U12 cannot clear even 0% or 3% margin.
     let raw_1mib = 1024 * 1024u64;
     let floor_1mib = u12_wire_floor(raw_1mib, 8_192, 64, false);
-    assert_eq!(floor_1mib, 98_304 + (4 + 128 + 3 * 193));
-    assert!(!u12_beats_margin(100_000, floor_1mib, 3));
+    assert_eq!(floor_1mib, 12_288 + (4 + 128 + 3 * 193));
+    assert!(!u12_beats_margin(13_000, floor_1mib, 3));
     //    When U8 is 300 KiB, U12 is allowed to compete.
     assert!(u12_beats_margin(300_000, floor_1mib, 3));
 
@@ -1117,25 +1117,27 @@ fn make_structured_log_rows(count: usize) -> Vec<Vec<u8>> {
 
 #[test]
 fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases() {
-    let rows_owned = make_structured_log_rows(512);
+    let mut rows_owned = make_structured_log_rows(512);
+    // Inject 320 repeated 4-byte ASCII tags so profitable phrases exceed U8's 256 cap.
+    for (i, row) in rows_owned.iter_mut().enumerate() {
+        let tag = format!(" #{:03} #{:03}", (i * 5) % 320, (i * 7 + 13) % 320);
+        row.extend_from_slice(tag.as_bytes());
+    }
     let rows_refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
     let rows = rows_refs.as_slice();
     let scan = scan_present_bytes(&rows);
-    let cfg = CodecConfig::default();
-    let schedule = build_schedule(
-        &scan,
-        &TrainOptions {
-            target_raw_bytes: scan.scanned_raw(),
-            config: &cfg,
-            keep_validation: true,
-            mine_long_prefixes: false,
-        },
-    );
+    let opts = TrainOptions {
+        target_raw_bytes: scan.scanned_raw(),
+        config: &CodecConfig::default(),
+        keep_validation: true,
+        mine_long_prefixes: false,
+    };
+    let schedule = build_schedule(&scan, &opts);
     assert!(schedule.allow_u12);
-    let scanned_raw = u64_to_usize(schedule.scanned_raw);
-    let u8_budget = stage_sample_budget(256, scanned_raw);
-    let budget = stage_sample_budget(usize::from(schedule.symbols_max), scanned_raw).max(u8_budget);
-    let split = collect_training_and_validation_samples(&rows, &scan, scanned_raw, budget, true);
+    let scanned = u64_to_usize(schedule.scanned_raw);
+    let u8_budget = stage_sample_budget(256, scanned);
+    let budget = stage_sample_budget(usize::from(schedule.symbols_max), scanned).max(u8_budget);
+    let split = collect_training_and_validation_samples(&rows, &scan, scanned, budget, true);
     let (sub_rows, sub_heads, sub_bytes) = split.sub_stride_train(u8_budget);
     let u8_slice = TrainSlice {
         samples: &sub_rows,
@@ -1144,7 +1146,6 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
     };
     let mut scratch = EncodeScratch::default();
     let (bpe, short2) = scratch.bpe_and_short2_mut();
-
     let stage = LpmBpeStage {
         train_samples: u8_slice.samples,
         train_bytes: u8_slice.bytes,
@@ -1155,10 +1156,8 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
         projected_raw: schedule.projected_raw,
         width: SymbolWidth::U8,
     };
-    let (_sel, exact_toks) = run_lpm_bpe(bpe, short2, &stage);
-    assert!(exact_toks.is_none());
-    let unpruned_train_tokens: usize = bpe.symbol_counts.iter().map(|&c| c as usize).sum();
-
+    assert!(run_lpm_bpe(bpe, short2, &stage).1.is_none());
+    let unpruned_toks: usize = bpe.symbol_counts.iter().map(|&c| c as usize).sum();
     let ctx = StageCtx {
         split: &split,
         present: scan.present,
@@ -1167,22 +1166,23 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
     };
     let (u8_gate_est, u8_eval_est) = run_u8_stage(bpe, short2, u8_slice, &ctx);
     assert_eq!(Some(u8_gate_est), u8_eval_est);
-
-    let (eval_samples, eval_is_head, eval_scale, _) = split.eval_samples(scanned_raw);
-    let expected_eval = evaluate_candidate(
-        bpe,
-        short2,
-        SelectedTable::U8_STASH,
-        eval_samples,
-        eval_is_head,
-        eval_scale,
+    let (eval_s, eval_h, eval_scale, _) = split.eval_samples(scanned);
+    assert_eq!(
+        u8_gate_est,
+        evaluate_candidate(
+            bpe,
+            short2,
+            SelectedTable::U8_STASH,
+            eval_s,
+            eval_h,
+            eval_scale
+        )
     );
-    assert_eq!(u8_gate_est, expected_eval);
     let train_scale = (schedule.projected_raw as f64) / f64::from(u8_slice.bytes);
     let stale_est = wire_estimate(
         bpe.u8_stash.wire_len(),
         SymbolWidth::U8,
-        unpruned_train_tokens,
+        unpruned_toks,
         train_scale,
     );
     assert!(u8_gate_est > stale_est);

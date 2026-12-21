@@ -863,17 +863,17 @@ fn compute_min_max_direct_raw(
 #[inline(always)]
 fn tok0_strictly_between(
     table: &SymbolTable,
-    is_u8: bool,
+    width: SymbolWidth,
     stream: &[u8],
     tstart: usize,
     tracker: &MinMaxTracker,
 ) -> bool {
-    let tok0 = if is_u8 {
-        usize::from(stream[tstart])
-    } else {
-        read_u12_token(stream, tstart)
+    let tok0 = match width {
+        SymbolWidth::U8 => usize::from(stream[tstart]),
+        SymbolWidth::U12 => read_u12_token(stream, tstart),
+        SymbolWidth::Huff12 => usize::from(table.huff_tables().peek_first_sym(stream, tstart)),
     };
-    let p = table.any_phrase(tok0);
+    let p = table.phrase(tok0);
     let b0 = p[0];
     if b0 > tracker.min_val[0] && b0 < tracker.max_val[0] {
         return true;
@@ -899,7 +899,7 @@ fn compute_min_max_direct_symbol(
     let validity = fp.validity();
 
     fp.with_symbol_table(symbol_table, |table| {
-        let is_u8 = matches!(table.width(), SymbolWidth::U8);
+        let width = table.width();
         let stream = sym_view.stream;
         let mut tracker = MinMaxTracker::new();
         let mut has_empty_row = false;
@@ -938,7 +938,7 @@ fn compute_min_max_direct_symbol(
                     }
                     continue;
                 }
-                if tracker.has_any && tok0_strictly_between(table, is_u8, stream, tstart, &tracker)
+                if tracker.has_any && tok0_strictly_between(table, width, stream, tstart, &tracker)
                 {
                     continue;
                 }

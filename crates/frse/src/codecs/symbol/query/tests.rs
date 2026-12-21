@@ -305,6 +305,7 @@ fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
             }
             out
         }
+        SymbolWidth::Huff12 => unreachable!("encode_tokens only packs U8/U12"),
     }
 }
 
@@ -451,7 +452,7 @@ fn assert_nfa_matches_for_pattern(
     let decode_range = |r: Range<usize>| -> Vec<u8> {
         let mut out = Vec::new();
         for &c in &base_codes[r] {
-            out.extend_from_slice(table.any_phrase(c));
+            out.extend_from_slice(table.phrase(c));
         }
         out
     };
