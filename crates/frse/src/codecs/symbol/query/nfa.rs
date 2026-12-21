@@ -5,8 +5,10 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, SimdBase, SimdMask, mask8x16, mask16x8, prelude::*, u8x16, u16x8};
 
+#[cfg(test)]
+use crate::codecs::symbol::SymbolWidth;
 use crate::codecs::symbol::decode::{read_u12_token, unpack_u12_pair};
-use crate::codecs::symbol::{SymbolTable, SymbolWidth, u12_byte_offset};
+use crate::codecs::symbol::{SymbolTable, u12_byte_offset};
 use crate::util::slop::padded_tail_copy;
 use crate::util::{narrow, u64_to_usize};
 
@@ -1218,81 +1220,6 @@ impl NfaFilter {
         None
     }
 
-    /// 4-tokens-per-`u64`-load `Huff12` token-domain Shift-And NFA scan returning the bit offset
-    /// of the first hit inside `bits`, or `None` if no hit occurs.
-    #[inline]
-    #[must_use]
-    pub(crate) fn scan_huff12_tier_find<const N: usize>(
-        &self,
-        symbol_table: &SymbolTable,
-        payload: &[u8],
-        bits: Range<usize>,
-        mut state: u32,
-    ) -> Option<usize> {
-        if self.pattern_len == 0 {
-            return Some(bits.start);
-        }
-        if bits.is_empty() || (state == 0 && self.no_start_symbols) {
-            return None;
-        }
-        let (Some(nfa_masks), Some(start_flags)) = (
-            self.nfa_masks.first_chunk::<N>(),
-            self.start_flags.first_chunk::<N>(),
-        ) else {
-            unreachable!("the Huff12 NFA table size matches its dispatched power-of-two tier");
-        };
-        let huff = symbol_table.huff_tables();
-        let lut = huff.lut();
-        let mask = N - 1;
-        let safe_stream_bits = payload.len().saturating_sub(8) * 8;
-        let mut bit_pos = bits.start;
-        let bit_end = bits.end;
-        let mut hit = 0u32;
-
-        while bit_pos + 48 <= bit_end && bit_pos < safe_stream_bits {
-            let (codes, lens) = Self::decode_huff12_nfa_quad(lut, mask, payload, bit_pos);
-            let chunk_start = bit_pos;
-            let prev_state = state;
-            bit_pos += lens[0] + lens[1] + lens[2] + lens[3];
-
-            if Self::step_codes(nfa_masks, start_flags, codes, &mut state, &mut hit) {
-                let mut s = prev_state;
-                let mut h = 0u32;
-                let mut cur_bit = chunk_start;
-                for (code, blen) in codes.into_iter().zip(lens) {
-                    Self::step(nfa_masks[code], &mut s, &mut h);
-                    if h != 0 {
-                        return Some(cur_bit);
-                    }
-                    cur_bit += blen;
-                }
-                return Some(chunk_start);
-            }
-        }
-
-        while bit_pos < bit_end {
-            let (sym, blen) = huff.decode_one(payload, bit_pos);
-            let code = usize::from(sym) & mask;
-            if Self::step_codes(nfa_masks, start_flags, [code], &mut state, &mut hit) {
-                return Some(bit_pos);
-            }
-            bit_pos += blen;
-        }
-        None
-    }
-
-    #[inline(always)]
-    fn decode_huff12_nfa_quad(
-        lut: &[u16; 4096],
-        mask: usize,
-        payload: &[u8],
-        bit_pos: usize,
-    ) -> ([usize; 4], [usize; 4]) {
-        let (codes, lens, _) =
-            crate::codecs::symbol::huff12::Huff12Tables::decode_quad(lut, mask, payload, bit_pos);
-        (codes, lens)
-    }
-
     /// Scan compressed symbol token range `tokens` starting from `init_state` and return the
     /// token offset of the first hit (relative to `payload` token 0), or `None` if no hit occurs.
     #[cfg(test)]
@@ -1311,9 +1238,6 @@ impl NfaFilter {
                 .map(|rel| tokens.start + rel),
             SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
                 self.scan_u12_tier_short_find::<N>(payload, tokens, init_state)
-            }),
-            SymbolWidth::Huff12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
-                self.scan_huff12_tier_find::<N>(symbol_table, payload, tokens, init_state)
             }),
         }
     }
@@ -1336,7 +1260,7 @@ impl NfaFilter {
     ) -> (usize, u32, bool) {
         let mut dirty_hi = target_pos;
         match symbol_table.width {
-            SymbolWidth::U8 => self.step_tokens_prefix_width::<{ SymbolWidth::TAG_U8 }, 256>(
+            SymbolWidth::U8 => self.step_tokens_prefix_width::<true, 256>(
                 symbol_table,
                 payload,
                 tokens,
@@ -1344,16 +1268,7 @@ impl NfaFilter {
                 (state, state_at, &mut dirty_hi, match_end),
             ),
             SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
-                self.step_tokens_prefix_width::<{ SymbolWidth::TAG_U12 }, N>(
-                    symbol_table,
-                    payload,
-                    tokens,
-                    (start_pos, target_pos, 0),
-                    (state, state_at, &mut dirty_hi, match_end),
-                )
-            }),
-            SymbolWidth::Huff12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
-                self.step_tokens_prefix_width::<{ SymbolWidth::TAG_HUFF12 }, N>(
+                self.step_tokens_prefix_width::<false, N>(
                     symbol_table,
                     payload,
                     tokens,
@@ -1364,47 +1279,16 @@ impl NfaFilter {
         }
     }
 
-    #[inline(always)]
-    fn step_phrase_bytes(
-        &self,
-        phrase: &[u8],
-        (pos, target_pos): (&mut usize, usize),
-        (state, state_at, dirty_hi, match_end): (&mut u32, &mut [u32], &mut usize, &mut usize),
-    ) -> bool {
-        let accept_bit = 1u32 << (self.pattern_len - 1);
-        let mut matched = false;
-        for &byte in phrase {
-            let next = ((*state << 1) | 1) & self.char_mask[usize::from(byte)];
-            let hit = (next & accept_bit) != 0;
-            *state = next & self.state_mask;
-            *pos += 1;
-            if hit {
-                matched = true;
-                if *pos <= target_pos && *match_end == usize::MAX {
-                    *match_end = *pos;
-                }
-            }
-            if *pos <= target_pos {
-                state_at[*pos] = *state;
-                if *state != 0 && *pos > *dirty_hi {
-                    *dirty_hi = *pos;
-                }
-            }
-        }
-        matched
-    }
-
-    /// Width- and tier-specialized (`TAG_U8` -> `U8`, `TAG_U12` -> `U12`, `TAG_HUFF12` ->
-    /// `Huff12`) prefix stepper with homomorphic fast-stepping below `min_read_pos`,
-    /// `PHRASE_HAS_FIRST_BYTE_BIT` dead-phrase skipping, trusted-stream code masking (`& (N - 1)`),
-    /// and `dirty_hi` zero-write elision.
+    /// Width- and tier-specialized (`IS_U8` -> `U8`, `!IS_U8` -> `U12`) prefix stepper with
+    /// homomorphic fast-stepping below `min_read_pos`, `PHRASE_HAS_FIRST_BYTE_BIT` dead-phrase
+    /// skipping, trusted-stream code masking (`& (N - 1)`), and `dirty_hi` zero-write elision.
     ///
     /// Tokens that finish at `pos + phrase_len <= min_read_pos` are stepped in O(1) via
     /// [`Self::step`] without writing `state_at` (no later row in the quarter reads below
     /// `min_read_pos`). If a hit occurs in such a token, `*match_end` is set to `<= min_read_pos`.
     #[inline]
     #[must_use]
-    pub(crate) fn step_tokens_prefix_width<const WIDTH: u8, const N: usize>(
+    pub(crate) fn step_tokens_prefix_width<const IS_U8: bool, const N: usize>(
         &self,
         symbol_table: &SymbolTable,
         payload: &[u8],
@@ -1416,24 +1300,18 @@ impl NfaFilter {
             unreachable!("NFA table size matches dispatched power-of-two tier");
         };
         let code_mask = N - 1;
+        let accept_bit = 1u32 << (self.pattern_len - 1);
         let mut pos = start_pos;
         let mut tok_idx = tokens.start;
         let mut matched_any = false;
         while tok_idx < tokens.end && pos < target_pos {
-            let (code, adv) = if WIDTH == SymbolWidth::TAG_U8 {
-                (usize::from(payload[tok_idx]) & code_mask, 1)
-            } else if WIDTH == SymbolWidth::TAG_U12 {
-                (read_u12_token(payload, tok_idx) & code_mask, 1)
+            let code = if IS_U8 {
+                usize::from(payload[tok_idx]) & code_mask
             } else {
-                let (sym, blen) = symbol_table.huff_tables().decode_one(payload, tok_idx);
-                (usize::from(sym) & code_mask, blen)
+                read_u12_token(payload, tok_idx) & code_mask
             };
             let mask = nfa_masks[code];
-            let plen = if WIDTH == SymbolWidth::TAG_U8 {
-                symbol_table.any_phrase_len_width::<true>(code)
-            } else {
-                symbol_table.any_phrase_len_width::<false>(code)
-            };
+            let plen = symbol_table.any_phrase_len_width::<IS_U8>(code);
             let new_pos = pos + plen;
             if new_pos <= min_read_pos {
                 if state != 0 || (mask & PHRASE_HAS_FIRST_BYTE_BIT) != 0 {
@@ -1453,7 +1331,7 @@ impl NfaFilter {
                     }
                 }
                 pos = new_pos;
-                tok_idx += adv;
+                tok_idx += 1;
                 continue;
             }
             if state == 0 && (mask & PHRASE_HAS_FIRST_BYTE_BIT) == 0 {
@@ -1462,15 +1340,28 @@ impl NfaFilter {
                     state_at[pos + 1..=clear_end].fill(0);
                 }
                 pos = new_pos;
-                tok_idx += adv;
+                tok_idx += 1;
                 continue;
             }
-            matched_any |= self.step_phrase_bytes(
-                symbol_table.phrase(code),
-                (&mut pos, target_pos),
-                (&mut state, state_at, dirty_hi, match_end),
-            );
-            tok_idx += adv;
+            for &byte in symbol_table.any_phrase(code) {
+                let next = ((state << 1) | 1) & self.char_mask[usize::from(byte)];
+                let hit = (next & accept_bit) != 0;
+                state = next & self.state_mask;
+                pos += 1;
+                if hit {
+                    matched_any = true;
+                    if pos <= target_pos && *match_end == usize::MAX {
+                        *match_end = pos;
+                    }
+                }
+                if pos <= target_pos {
+                    state_at[pos] = state;
+                    if state != 0 && pos > *dirty_hi {
+                        *dirty_hi = pos;
+                    }
+                }
+            }
+            tok_idx += 1;
         }
         (tok_idx, state, matched_any)
     }

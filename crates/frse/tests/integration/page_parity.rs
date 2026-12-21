@@ -2549,11 +2549,9 @@ fn const_prefix_radix64_unlock_and_ablation_toggle() {
 }
 
 fn build_nested_lp_fixture() -> (Vec<Vec<u8>>, Vec<u8>) {
-    // Prefixes > 128 B (above BODY_PHRASE_LEN_MAX) so the token-0 `LongPrefix` tier (`17..=272 B`)
-    // saves multiple body tokens per row even with `128 B` interior body phrases.
-    let base_a = "https://service.example.org/v1/platform/gateway/internal/telemetry/dispatch/routing/region/cluster/shard/tenant/workspace/pipeline/endpoint/";
-    let child_a = "https://service.example.org/v1/platform/gateway/internal/telemetry/dispatch/routing/region/cluster/shard/tenant/workspace/pipeline/endpoint/orders/us-east-1/checkout/v2/confirm/";
-    let pfx_b = "arn:aws:lambda:us-west-2:123456789012:function:prod-core-platform-payments-settlement-ledger-reconciliation-worker-east-primary-shard-001-handler-invocation-stream:";
+    let base_a = "https://service.example.org/v1/";
+    let child_a = "https://service.example.org/v1/orders/us-east-1/";
+    let pfx_b = "arn:aws:lambda:us-west-2:123456789012:function:";
     let vocab: Vec<String> = (0..450usize)
         .map(|i| {
             let a = char::from(b'a' + u8::try_from(i % 26).expect("mod 26"));
@@ -2631,11 +2629,7 @@ fn symbol_long_prefix_u8_u12_nested_full_parity() {
         // SymbolTable wire header: u16 body_count, u8 width_tag (bit 7 = HAS_LONG_PREFIXES),
         // followed by u16 prefix_count when bit 7 is set.
         let width_tag = sym_wire[2];
-        assert!(
-            (width_tag & 0x7F) == want_width_tag || (width_tag & 0x7F) == 2,
-            "expected width tag {want_width_tag} or Huff12 (2), got {}",
-            width_tag & 0x7F
-        );
+        assert_eq!(width_tag & 0x7F, want_width_tag);
         assert_ne!(width_tag & 0x80, 0, "expected LongPrefix tier");
         let prefix_count = u16::from_le_bytes([sym_wire[3], sym_wire[4]]);
         assert!(prefix_count >= 2);
@@ -3228,25 +3222,21 @@ fn page_decoder_indices_views_parity_delta16_row_lz_and_whole_dict() {
     // 2. RowLz (long repetitive JSON records).
     let lz_storage: Vec<Vec<u8>> = (0..128usize)
         .map(|i| {
-            let mut rng = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95;
-            let mut unique_chunk = String::with_capacity(260);
-            for _ in 0..32 {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                unique_chunk.push_str(&format!("{:08x}", rng & 0xFFFF_FFFF));
-            }
-            // Per-row unique 256-byte chunk repeated 6 times inside the same row: intra-row LZ
-            // backreferences collapse it in 3 bytes per repeat while a shared symbol dictionary
-            // cannot store per-row unique chunks.
-            let mut s = format!("{{\"event_id\":{i:06},\"chunks\":[");
+            let org = format!("organization-{:03}", i % 19);
+            let repo = format!("cloud-service-mesh-gateway-{:02}", i % 13);
+            let mut s = format!(
+                "{{\"event_id\":{i:06},\"repository\":\"https://github.com/{org}/{repo}\",\"commits\":["
+            );
             for c in 0..6usize {
                 if c > 0 {
                     s.push(',');
                 }
-                s.push('"');
-                s.push_str(&unique_chunk);
-                s.push('"');
+                let h = (i * 31 + c).wrapping_mul(2_654_435_761);
+                s.push_str(&format!(
+                    "{{\"sha\":\"{h:08x}\",\"author\":\"release-bot@{org}.example.org\",\
+                     \"url\":\"https://api.github.com/repos/{org}/{repo}/commits/{h:08x}\",\
+                     \"html_url\":\"https://github.com/{org}/{repo}/commit/{h:08x}\"}}"
+                ));
             }
             s.push_str("]}");
             s.into_bytes()

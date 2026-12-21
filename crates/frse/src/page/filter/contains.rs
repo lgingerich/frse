@@ -500,7 +500,7 @@ impl FramedScan<'_> {
         match table.width() {
             SymbolWidth::U8 => {
                 let u8_simd = nfa.u8_simd(simd);
-                self.run_delta16_nfa_group_loop_width::<_, { SymbolWidth::TAG_U8 }, 256>(
+                self.run_delta16_nfa_group_loop_width::<_, true, 256>(
                     (simd, cfg),
                     views,
                     out,
@@ -518,7 +518,7 @@ impl FramedScan<'_> {
             SymbolWidth::U12 => {
                 let u12_simd = nfa.u12_simd(simd);
                 dispatch_u12_tier!(table.table_capacity(), N => {
-                    self.run_delta16_nfa_group_loop_width::<_, { SymbolWidth::TAG_U12 }, N>(
+                    self.run_delta16_nfa_group_loop_width::<_, false, N>(
                         (simd, cfg),
                         views,
                         out,
@@ -537,23 +537,11 @@ impl FramedScan<'_> {
                     );
                 });
             }
-            SymbolWidth::Huff12 => dispatch_u12_tier!(table.table_capacity(), N => {
-                self.run_delta16_nfa_group_loop_width::<_, { SymbolWidth::TAG_HUFF12 }, N>(
-                    (simd, cfg),
-                    views,
-                    out,
-                    |stream, toks, state| {
-                        nfa.scan_huff12_tier_find::<N>(table, stream, toks, state)
-                            .is_some()
-                    },
-                    verify_group,
-                );
-            }),
         }
     }
 
     #[inline(never)]
-    fn run_delta16_nfa_group_loop_width<S: Simd, const WIDTH: u8, const N: usize>(
+    fn run_delta16_nfa_group_loop_width<S: Simd, const IS_U8: bool, const N: usize>(
         self,
         (simd, cfg): (S, (&SymbolTable, &NfaFilter, u32, u32, u32)),
         (lens, plens, sym_view): (
@@ -596,7 +584,7 @@ impl FramedScan<'_> {
                                 }
                                 let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
                                     .min((q_start + DELTA16_GROUP_SIZE).min(glen));
-                                bits |= scan_delta16_nfa_quarter::<WIDTH, N>(
+                                bits |= scan_delta16_nfa_quarter::<IS_U8, N>(
                                     cfg,
                                     sym_view.stream,
                                     (&gbuf.rlens, &gbuf.plens, &tok_offsets),
@@ -775,7 +763,7 @@ impl FramedScan<'_> {
                         (win_off, nlen),
                     );
                     if local.end - local.start < toks.end - toks.start {
-                        let max_decoded = if table.has_long_phrases() {
+                        let max_decoded = if table.has_long_prefixes() {
                             rlen - cp.len()
                         } else {
                             (local.end - local.start)
@@ -833,7 +821,7 @@ impl FramedScan<'_> {
         match cfg.table.width() {
             SymbolWidth::U8 => {
                 let u8_simd = cfg.nfa.u8_simd(simd);
-                self.run_direct_nfa_group_loop_with::<_, 0>(
+                self.run_direct_nfa_group_loop_with::<_, true>(
                     (simd, cfg, is_exact),
                     (lens, sym_view),
                     out,
@@ -848,7 +836,7 @@ impl FramedScan<'_> {
             SymbolWidth::U12 => {
                 let u12_simd = cfg.nfa.u12_simd(simd);
                 dispatch_u12_tier!(cfg.table.table_capacity(), N => {
-                    self.run_direct_nfa_group_loop_with::<_, 1>(
+                    self.run_direct_nfa_group_loop_with::<_, false>(
                         (simd, cfg, is_exact),
                         (lens, sym_view),
                         out,
@@ -860,25 +848,11 @@ impl FramedScan<'_> {
                     );
                 });
             }
-            SymbolWidth::Huff12 => {
-                dispatch_u12_tier!(cfg.table.table_capacity(), N => {
-                    self.run_direct_nfa_group_loop_with::<_, 2>(
-                        (simd, cfg, is_exact),
-                        (lens, sym_view),
-                        out,
-                        |stream, bits, state| {
-                            cfg.nfa
-                                .scan_huff12_tier_find::<N>(cfg.table, stream, bits, state)
-                        },
-                        verify_row,
-                    );
-                });
-            }
         }
     }
 
     #[inline(never)]
-    fn run_direct_nfa_group_loop_with<S: Simd, const WIDTH: u8>(
+    fn run_direct_nfa_group_loop_with<S: Simd, const IS_U8: bool>(
         self,
         (simd, cfg, is_exact): (S, &NfaScanBase<'_>, bool),
         (lens, sym_view): (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
@@ -913,7 +887,7 @@ impl FramedScan<'_> {
                             let _ = lens.unpack_group(g, &mut rlen_buf);
                             &rlen_buf
                         });
-                        *out_word = scan_direct_nfa_group_resumable::<WIDTH>(
+                        *out_word = scan_direct_nfa_group_resumable::<IS_U8>(
                             cfg,
                             sym_view.stream,
                             (rlens_opt, &tok_offsets),
@@ -944,9 +918,6 @@ fn local_verify_token_window(
     hit_tok: usize,
     (win_off, nlen): (usize, usize),
 ) -> Range<usize> {
-    if table.width() == SymbolWidth::Huff12 {
-        return toks;
-    }
     // The 16-byte NFA window ends at `needle[win_off + 15]`, which lies inside `hit_tok`.
     // Walk backward until at least `win_off + 15` bytes precede `hit_tok`, and forward until at
     // least `nlen - (win_off + 16)` bytes follow `hit_tok`.
@@ -956,12 +927,12 @@ fn local_verify_token_window(
     let mut before = 0usize;
     while local_start > toks.start && before < need_before {
         local_start -= 1;
-        before += table.phrase_len(table.token_at(stream, local_start));
+        before += table.any_phrase_len(table.token_at(stream, local_start));
     }
     let mut local_end = (hit_tok + 1).clamp(toks.start, toks.end);
     let mut after = 0usize;
     while local_end < toks.end && after < need_after {
-        after += table.phrase_len(table.token_at(stream, local_end));
+        after += table.any_phrase_len(table.token_at(stream, local_end));
         local_end += 1;
     }
     local_start..local_end
@@ -1048,7 +1019,7 @@ fn accept_remaining_quarter_lanes(
 }
 
 #[inline]
-fn scan_delta16_nfa_quarter<const WIDTH: u8, const N: usize>(
+fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
     (table, nfa, init_state, min_row_len, cp_len): (&SymbolTable, &NfaFilter, u32, u32, u32),
     stream: &[u8],
     (rlen_buf, plen_buf, tok_offsets): (
@@ -1090,7 +1061,7 @@ fn scan_delta16_nfa_quarter<const WIDTH: u8, const N: usize>(
             if state_at.len() <= nplen {
                 state_at.resize(nplen + 1, 0);
             }
-            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix_width::<WIDTH, N>(
+            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix_width::<IS_U8, N>(
                 table,
                 stream,
                 toks.clone(),
@@ -1193,25 +1164,7 @@ fn scan_direct_nfa_remaining_lanes(
     bits
 }
 
-#[inline(always)]
-fn is_intra_row_nfa_hit<const WIDTH: u8>(
-    cfg: &NfaScanBase<'_>,
-    stream: &[u8],
-    (scan_start, toks_start, hit_tok): (usize, usize, usize),
-) -> bool {
-    let hit_code = super::scan::read_sym_tok_width::<WIDTH>(cfg.table, stream, hit_tok);
-    let max_prev_toks = cfg.nfa.pattern_len().saturating_sub(1);
-    let min_intra_offset = if WIDTH == SymbolWidth::TAG_HUFF12 {
-        max_prev_toks * 12
-    } else {
-        max_prev_toks
-    };
-    scan_start == toks_start
-        || hit_tok >= toks_start + min_intra_offset
-        || cfg.nfa.is_start_hit(hit_code)
-}
-
-fn scan_direct_nfa_group_resumable<const WIDTH: u8>(
+fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
     cfg: &NfaScanBase<'_>,
     stream: &[u8],
     (rlen_buf, tok_offsets): (
@@ -1254,12 +1207,16 @@ fn scan_direct_nfa_group_resumable<const WIDTH: u8>(
             // (`hit_tok - (m - 1) ..= hit_tok`). Thus the match is guaranteed intra-row (zero
             // cross-row state) whenever `scan_start == toks.start`, `hit_tok >= toks.start + m - 1`,
             // or the hitting token itself is `START_HIT`.
-            let verified_hit =
-                if is_intra_row_nfa_hit::<WIDTH>(cfg, stream, (scan_start, toks.start, hit_tok)) {
-                    Some(hit_tok)
-                } else {
-                    find_hit(stream, toks.clone(), 0)
-                };
+            let hit_code = super::scan::read_sym_tok::<IS_U8>(stream, hit_tok);
+            let max_prev_toks = cfg.nfa.pattern_len().saturating_sub(1);
+            let verified_hit = if scan_start == toks.start
+                || hit_tok >= toks.start + max_prev_toks
+                || cfg.nfa.is_start_hit(hit_code)
+            {
+                Some(hit_tok)
+            } else {
+                find_hit(stream, toks.clone(), 0)
+            };
             if let Some(row_hit_tok) = verified_hit
                 && rlen_buf
                     .is_none_or(|rb| verify_row(stream, rb[lane] as usize, toks, Some(row_hit_tok)))

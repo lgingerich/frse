@@ -38,12 +38,7 @@ impl PreparedSymbolEncoder {
         } else {
             Vec::new()
         };
-        let huff_lens = (symbol_table.width() == SymbolWidth::Huff12)
-            .then(|| symbol_table.huff_tables().code_lens());
         for symbol_id in 0..body_count_u16 {
-            if huff_lens.is_some_and(|l| l[usize::from(symbol_id)] == 0) {
-                continue;
-            }
             let entry = symbol_table.phrase(usize::from(symbol_id));
             match entry.len() {
                 1 => {
@@ -66,30 +61,15 @@ impl PreparedSymbolEncoder {
             index.rebuild_from_phrases(
                 &mut scratch,
                 None,
-                (0..body_count_u16).map(|code| {
-                    let bytes = if huff_lens.is_some_and(|l| l[usize::from(code)] == 0) {
-                        &[][..]
-                    } else {
-                        symbol_table.phrase(usize::from(code))
-                    };
-                    (code, 0u32, bytes)
-                }),
+                (0..body_count_u16)
+                    .map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
                 &*symbol_table,
             );
         }
-        // Only expose LongPrefixes in cached Huff12 encoders when every LongPrefix has a non-zero
-        // Huffman codeword; otherwise skip LongPrefix matching in the cached encoder (body phrases
-        // still cover every row).
-        let all_lp_coded = huff_lens.is_none_or(|l| {
-            (0..usize::from(symbol_table.prefix_count())).all(|pi| l[body_count + pi] > 0)
-        });
-        let long_prefixes = if all_lp_coded {
+        let long_prefixes =
             PrefixHashMatcher::build(usize::from(symbol_table.prefix_count()), |pi| {
                 symbol_table.long_prefix(pi)
-            })
-        } else {
-            PrefixHashMatcher::build(0, |_| &[])
-        };
+            });
         Self {
             symbol_table,
             single,
@@ -256,9 +236,6 @@ impl<'a> EncodeView<'a> {
             }
             SymbolWidth::U12 => {
                 self.encode_rows_u12_uniform(rows, lut, row_token_offsets, payload);
-            }
-            SymbolWidth::Huff12 => {
-                self.encode_rows_huff12_uniform(rows, lut, row_token_offsets, payload);
             }
         }
         assert_eq!(
@@ -440,18 +417,6 @@ impl EncodeView<'_> {
                     "U12 tokens pack 12 bits each, so the payload is ceil(1.5 * tokens) bytes"
                 );
             }
-            SymbolWidth::Huff12 => {
-                let mut codes = Vec::new();
-                let mut bit_buf = 0u64;
-                let mut bit_count = 0u32;
-                let _ = self.encode_huff12_row_into(
-                    source,
-                    lut,
-                    &mut codes,
-                    (&mut bit_buf, &mut bit_count, out),
-                );
-                super::huff12::Huff12Tables::flush_bits(bit_buf, bit_count, out);
-            }
         }
         if source.is_empty() {
             assert!(out.is_empty(), "an empty source encodes to no tokens");
@@ -569,14 +534,19 @@ impl EncodeView<'_> {
             "U8 symbol table has at most 256 body codes"
         );
         out.reserve(source.len());
-        self.index
-            .for_each_match(source, self.symbol_table, self.single, short2, |code| {
+        self.index.for_each_match(
+            source,
+            self.symbol_table.table16.as_slice(),
+            self.single,
+            short2,
+            |code| {
                 assert!(
                     code < body_count,
                     "body symbol encoder callers check covers_all_bytes before encoding"
                 );
                 out.push((code & 0xFF) as u8);
-            });
+            },
+        );
     }
 
     #[inline(always)]
@@ -645,89 +615,14 @@ impl EncodeView<'_> {
         *total_tokens = token_count;
     }
 
-    #[inline]
-    fn encode_huff12_row_into(
-        &self,
-        row: &[u8],
-        lut: Short2Lut<'_>,
-        row_codes: &mut Vec<u16>,
-        (bit_buf, bit_count, out): (&mut u64, &mut u32, &mut Vec<u8>),
-    ) -> u32 {
-        row_codes.clear();
-        let tail = if let Some(lp) = self.long_prefixes
-            && let Some((plen, lp_code)) = self.match_long_prefix(lp, row)
-        {
-            row_codes.push(self.checked_any_code(lp_code));
-            &row[plen..]
-        } else {
-            row
-        };
-        let mut pos = 0usize;
-        while pos + 8 <= tail.len() {
-            let (len, code) = self.match_fast8(tail, pos, lut);
-            row_codes.push(self.checked_code(code));
-            pos += len;
-        }
-        while pos < tail.len() {
-            let (len, code) = self.match_tail(tail, pos, lut);
-            row_codes.push(self.checked_code(code));
-            pos += len;
-        }
-        self.symbol_table
-            .huff_tables()
-            .pack_row_codes(row_codes, bit_buf, bit_count, out)
-    }
-
-    #[inline(never)]
-    fn encode_rows_huff12_uniform<'a>(
-        &self,
-        rows: &dyn RowSource<'a>,
-        lut: Short2Lut<'_>,
-        row_bit_offsets: &mut Vec<u32>,
-        payload: &mut Vec<u8>,
-    ) {
-        let mut bit_buf = 0u64;
-        let mut bit_count = 0u32;
-        let mut cum_bits = 0u32;
-        let mut row_codes = Vec::new();
-        row_bit_offsets.push(0);
-        for_each_row_batch(rows, |_, batch| {
-            for &row_opt in batch {
-                if let Some(row) = row_opt
-                    && !row.is_empty()
-                {
-                    let row_bits = self.encode_huff12_row_into(
-                        row,
-                        lut,
-                        &mut row_codes,
-                        (&mut bit_buf, &mut bit_count, payload),
-                    );
-                    cum_bits = cum_bits
-                        .checked_add(row_bits)
-                        .expect("Huff12 cumulative bit offsets fit in u32");
-                }
-                row_bit_offsets.push(cum_bits);
-            }
-        });
-        super::huff12::Huff12Tables::flush_bits(bit_buf, bit_count, payload);
-    }
-
-    /// Count tokens (or total Huffman bits for `SymbolWidth::Huff12`) for one row without writing
-    /// output, returning `None` immediately if any byte lacks a single-byte fallback (`u16::MAX`).
+    /// Count tokens for one row without writing output, returning `None` immediately if any byte
+    /// lacks a single-byte fallback (`u16::MAX`).
     fn try_count_row_tokens(&self, row: &[u8], short2: Short2Lut<'_>) -> Option<usize> {
-        let huff_lens = (self.symbol_table.width() == SymbolWidth::Huff12)
-            .then(|| self.symbol_table.huff_tables().code_lens());
-        let cost = |code: u16| -> usize {
-            match huff_lens {
-                Some(l) => usize::from(l[usize::from(code)]),
-                None => 1,
-            }
-        };
         let mut tokens = 0usize;
         let tail = if let Some(lp) = self.long_prefixes
-            && let Some((plen, lp_code)) = self.match_long_prefix(lp, row)
+            && let Some((plen, _)) = self.match_long_prefix(lp, row)
         {
-            tokens = cost(lp_code);
+            tokens = 1;
             &row[plen..]
         } else {
             row
@@ -739,7 +634,7 @@ impl EncodeView<'_> {
                 return None;
             }
             pos += len;
-            tokens += cost(code);
+            tokens += 1;
         }
         while pos < tail.len() {
             let (len, code) = self.match_tail(tail, pos, short2);
@@ -747,7 +642,7 @@ impl EncodeView<'_> {
                 return None;
             }
             pos += len;
-            tokens += cost(code);
+            tokens += 1;
         }
         Some(tokens)
     }

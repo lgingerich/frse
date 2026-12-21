@@ -3,7 +3,7 @@ use std::ops::{Bound, Range};
 
 use super::delta16::delta16_supports_lcp_scan;
 use super::scan::{
-    FramedScan, LenRange, PageScan, cmp_matches_bounds, matches_bounds, read_sym_tok_width,
+    FramedScan, LenRange, PageScan, cmp_matches_bounds, matches_bounds, read_sym_tok,
     should_build_symbol_verdicts, with_query_scratch,
 };
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
@@ -258,9 +258,9 @@ impl ZeroTokAction {
 /// Branchless first-token verdict scan for `Direct + Symbol` range queries (`Verdict` or
 /// `BetweenVerdict`), avoiding `ROW_LENS` unpacking except on groups with ambiguous 0-token rows.
 #[inline(always)]
-fn scan_symbol_range_verdicts<const WIDTH: u8, V: Copy>(
+fn scan_symbol_range_verdicts<const IS_U8: bool, V: Copy>(
     scan: FramedScan<'_>,
-    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+    (sym_view, lens): (SymbolPayloadView<'_>, IndexedPackedU32<'_>),
     (vbuf, zero_action): (&[V], ZeroTokAction),
     out: &mut [u64],
     mut classify: impl FnMut(V) -> (u64, u64),
@@ -279,7 +279,7 @@ fn scan_symbol_range_verdicts<const WIDTH: u8, V: Copy>(
         let mut step_lane = |lane: usize| {
             let s = tok_offsets[lane];
             if s < tok_offsets[lane + 1] {
-                let (acc, und) = classify(vbuf[read_sym_tok_width::<WIDTH>(table, stream, s)]);
+                let (acc, und) = classify(vbuf[read_sym_tok::<IS_U8>(stream, s)]);
                 bits |= acc << lane;
                 undecided |= und << lane;
             } else {
@@ -318,7 +318,7 @@ fn scan_symbol_range_verdicts<const WIDTH: u8, V: Copy>(
             let lane = undecided.trailing_zeros() as usize;
             undecided &= undecided - 1;
             let s = tok_offsets[lane];
-            let v = vbuf[read_sym_tok_width::<WIDTH>(table, stream, s)];
+            let v = vbuf[read_sym_tok::<IS_U8>(stream, s)];
             if verify_undecided(v, s..tok_offsets[lane + 1]) {
                 bits |= 1u64 << lane;
             }
@@ -337,25 +337,17 @@ fn dispatch_symbol_range_verdicts<V: Copy>(
     verify_undecided: impl FnMut(V, Range<usize>) -> bool,
 ) {
     match table.width() {
-        SymbolWidth::U8 => scan_symbol_range_verdicts::<0, _>(
+        SymbolWidth::U8 => scan_symbol_range_verdicts::<true, _>(
             scan,
-            (table, sym_view, lens),
+            (sym_view, lens),
             verdicts_and_zero,
             out,
             classify,
             verify_undecided,
         ),
-        SymbolWidth::U12 => scan_symbol_range_verdicts::<1, _>(
+        SymbolWidth::U12 => scan_symbol_range_verdicts::<false, _>(
             scan,
-            (table, sym_view, lens),
-            verdicts_and_zero,
-            out,
-            classify,
-            verify_undecided,
-        ),
-        SymbolWidth::Huff12 => scan_symbol_range_verdicts::<2, _>(
-            scan,
-            (table, sym_view, lens),
+            (sym_view, lens),
             verdicts_and_zero,
             out,
             classify,

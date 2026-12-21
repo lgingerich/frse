@@ -2,7 +2,7 @@
 //! primitives for unified `Geo-LPM-BPE` training.
 
 use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Lut, Short2Scratch};
-use super::super::{BODY_PHRASE_LEN_MAX, PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
+use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, PrefixHashMatcher, fnv64_parts};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
@@ -411,15 +411,14 @@ impl PairTable {
     ) -> usize {
         let scale_extra = (train_scale - 1.0).max(0.0);
         // Precompute exact integer count threshold `min_cnt[merged_len]` for each merged phrase
-        // length `2..=BODY_PHRASE_LEN_MAX` so the hot slot loop performs zero floating-point math.
-        // Because `code_bytes >= 1.0` and `scale_extra >= 0.0`, `cnt = BODY_PHRASE_LEN_MAX + 2`
-        // always satisfies `expected * code_bytes > 1 + BODY_PHRASE_LEN_MAX`.
-        let mut min_cnt = [u32::MAX; BODY_PHRASE_LEN_MAX as usize + 1];
-        let max_min = u32::from(BODY_PHRASE_LEN_MAX) + 2;
+        // length `2..=PHRASE_LEN_MAX` so the hot slot loop performs zero floating-point math.
+        // Because `code_bytes >= 1.0` and `scale_extra >= 0.0`, `cnt = 18` always satisfies
+        // `expected * code_bytes > 1 + 16 = 17.0`.
+        let mut min_cnt = [u32::MAX; PHRASE_LEN_MAX as usize + 1];
         let mut cur_min: u32 = 2;
         for (len, slot_min) in min_cnt.iter_mut().enumerate().skip(2) {
             let wire_cost = (1 + len) as f64;
-            while cur_min < max_min {
+            while cur_min < 18 {
                 let c = f64::from(cur_min);
                 let expected = c + (c - TRAIN_HIT_DISCOUNT) * scale_extra;
                 if expected * code_bytes <= wire_cost {
@@ -815,7 +814,7 @@ impl BpeWorkspace {
         let second_span = self.active.spans[second];
         let first_len = first_span.len();
         let merged_len = first_len + second_span.len();
-        let mut tmp = [0u8; BODY_PHRASE_LEN_MAX as usize];
+        let mut tmp = [0u8; PHRASE_LEN_MAX as usize];
         tmp[..first_len].copy_from_slice(first_span.bytes(&self.active.bytes));
         tmp[first_len..merged_len].copy_from_slice(second_span.bytes(&self.active.bytes));
         let phrase = &tmp[..merged_len];

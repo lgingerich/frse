@@ -2,8 +2,7 @@ use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow};
 
 use super::scan::{
-    FramedScan, LenRange, bytes_eq, read_sym_tok_width, unpack_group_and_filter_len,
-    with_query_scratch,
+    FramedScan, LenRange, bytes_eq, read_sym_tok, unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
@@ -367,7 +366,7 @@ trait Delta16GroupOps {
 }
 
 #[inline(always)]
-fn eval_tok0_ord_lcp<const WIDTH: u8>(
+fn eval_tok0_ord_lcp<const IS_U8: bool>(
     table: &SymbolTable,
     stream: &[u8],
     toks: std::ops::Range<usize>,
@@ -375,7 +374,7 @@ fn eval_tok0_ord_lcp<const WIDTH: u8>(
     bound: &[u8],
 ) -> (Ordering, usize) {
     if !tok0.is_empty() && toks.start < toks.end {
-        let v = tok0[read_sym_tok_width::<WIDTH>(table, stream, toks.start)];
+        let v = tok0[read_sym_tok::<IS_U8>(stream, toks.start)];
         if v < TOK0_ORD_GT_BASE {
             return (Ordering::Less, usize::from(v));
         }
@@ -386,7 +385,7 @@ fn eval_tok0_ord_lcp<const WIDTH: u8>(
     table.early_exit_compare_lcp(stream, toks, bound)
 }
 
-struct Delta16SymbolGroup<'a, const WIDTH: u8> {
+struct Delta16SymbolGroup<'a, const IS_U8: bool> {
     table: &'a SymbolTable,
     stream: &'a [u8],
     tok0_lo: &'a [u8],
@@ -394,7 +393,7 @@ struct Delta16SymbolGroup<'a, const WIDTH: u8> {
     tok_offs: [usize; PACKED_GROUP_SIZE + 1],
 }
 
-impl<const WIDTH: u8> Delta16GroupOps for Delta16SymbolGroup<'_, WIDTH> {
+impl<const IS_U8: bool> Delta16GroupOps for Delta16SymbolGroup<'_, IS_U8> {
     #[inline(always)]
     fn cmp_suffix_lcp(&self, lane: usize, _: usize, rem: &[u8]) -> (Ordering, usize) {
         self.table.early_exit_compare_lcp(
@@ -406,7 +405,7 @@ impl<const WIDTH: u8> Delta16GroupOps for Delta16SymbolGroup<'_, WIDTH> {
 
     #[inline(always)]
     fn cmp_suffix_lcp_lo_plen0(&self, lane: usize, _: usize, bound: &[u8]) -> (Ordering, usize) {
-        eval_tok0_ord_lcp::<WIDTH>(
+        eval_tok0_ord_lcp::<IS_U8>(
             self.table,
             self.stream,
             self.tok_offs[lane]..self.tok_offs[lane + 1],
@@ -417,7 +416,7 @@ impl<const WIDTH: u8> Delta16GroupOps for Delta16SymbolGroup<'_, WIDTH> {
 
     #[inline(always)]
     fn cmp_suffix_lcp_hi_plen0(&self, lane: usize, _: usize, bound: &[u8]) -> (Ordering, usize) {
-        eval_tok0_ord_lcp::<WIDTH>(
+        eval_tok0_ord_lcp::<IS_U8>(
             self.table,
             self.stream,
             self.tok_offs[lane]..self.tok_offs[lane + 1],
@@ -449,7 +448,7 @@ impl<const WIDTH: u8> Delta16GroupOps for Delta16SymbolGroup<'_, WIDTH> {
     ) -> usize {
         let toks = self.tok_offs[lane]..self.tok_offs[lane + 1];
         if !self.tok0_lo.is_empty() && toks.start < toks.end {
-            let v = self.tok0_lo[read_sym_tok_width::<WIDTH>(self.table, self.stream, toks.start)];
+            let v = self.tok0_lo[read_sym_tok::<IS_U8>(self.stream, toks.start)];
             if v < TOK0_LCP_MATCHED {
                 return usize::from(v);
             }
@@ -648,23 +647,19 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
 }
 
 #[inline(always)]
-fn scan_ends_with_delta16_symbol_verdicts<const WIDTH: u8>(
+fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
     mut active: u64,
-    table: &SymbolTable,
     stream: &[u8],
     verdicts: &[Verdict],
     tok_offs: &[usize; PACKED_GROUP_SIZE + 1],
 ) -> (u64, u64) {
-    if WIDTH == 2 {
-        return (0, active);
-    }
     let mut bits = 0u64;
     let mut undecided = 0u64;
     if active == u64::MAX {
         for lane in 0..PACKED_GROUP_SIZE {
             let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
             let (acc, und) = if ts < te {
-                verdicts[read_sym_tok_width::<WIDTH>(table, stream, te - 1)].accept_undecided_bits()
+                verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
             } else {
                 (0, 1)
             };
@@ -678,7 +673,7 @@ fn scan_ends_with_delta16_symbol_verdicts<const WIDTH: u8>(
         active &= active - 1;
         let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
         let (acc, und) = if ts < te {
-            verdicts[read_sym_tok_width::<WIDTH>(table, stream, te - 1)].accept_undecided_bits()
+            verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
         } else {
             (0, 1)
         };
@@ -735,7 +730,7 @@ fn resolve_ends_with_delta16_symbol_undecided<const IGNORE_ASCII_CASE: bool>(
 }
 
 impl FramedScan<'_> {
-    fn scan_delta16_between_symbol_width<const WIDTH: u8>(
+    fn scan_delta16_between_symbol_width<const IS_U8: bool>(
         self,
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
@@ -748,7 +743,7 @@ impl FramedScan<'_> {
     ) {
         let cp_len = self.fp.cp_len();
         let mut gbuf = GroupLens::new();
-        let mut grp = Delta16SymbolGroup::<WIDTH> {
+        let mut grp = Delta16SymbolGroup::<IS_U8> {
             table,
             stream: sym_view.stream,
             tok0_lo,
@@ -794,24 +789,19 @@ impl FramedScan<'_> {
                                 _ => &[],
                             };
                             match table.width() {
-                                SymbolWidth::U8 => self.scan_delta16_between_symbol_width::<0>(
+                                SymbolWidth::U8 => self.scan_delta16_between_symbol_width::<true>(
                                     (lens, plens, sym_view),
                                     (table, tok0_lo, tok0_hi),
                                     query,
                                     out,
                                 ),
-                                SymbolWidth::U12 => self.scan_delta16_between_symbol_width::<1>(
-                                    (lens, plens, sym_view),
-                                    (table, tok0_lo, tok0_hi),
-                                    query,
-                                    out,
-                                ),
-                                SymbolWidth::Huff12 => self.scan_delta16_between_symbol_width::<2>(
-                                    (lens, plens, sym_view),
-                                    (table, tok0_lo, tok0_hi),
-                                    query,
-                                    out,
-                                ),
+                                SymbolWidth::U12 => self
+                                    .scan_delta16_between_symbol_width::<false>(
+                                        (lens, plens, sym_view),
+                                        (table, tok0_lo, tok0_hi),
+                                        query,
+                                        out,
+                                    ),
                             }
                         },
                     );
@@ -913,7 +903,7 @@ impl FramedScan<'_> {
         }
     }
 
-    fn scan_delta16_prefix_symbol_width<const IGNORE_ASCII_CASE: bool, const WIDTH: u8>(
+    fn scan_delta16_prefix_symbol_width<const IGNORE_ASCII_CASE: bool, const IS_U8: bool>(
         self,
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
@@ -926,7 +916,7 @@ impl FramedScan<'_> {
     ) {
         let cp_len = self.fp.cp_len();
         let mut gbuf = GroupLens::new();
-        let mut grp = Delta16SymbolGroup::<WIDTH> {
+        let mut grp = Delta16SymbolGroup::<IS_U8> {
             table,
             stream: sym_view.stream,
             tok0_lo: tok0_lcp,
@@ -969,21 +959,14 @@ impl FramedScan<'_> {
                         table.build_prefix_tok0_lcp::<IGNORE_ASCII_CASE>(target, tok0_buf);
                     match table.width() {
                         SymbolWidth::U8 => self
-                            .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, 0>(
+                            .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, true>(
                                 (lens, plens, sym_view),
                                 (table, tok0_lcp),
                                 (len_range, target),
                                 out,
                             ),
                         SymbolWidth::U12 => self
-                            .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, 1>(
-                                (lens, plens, sym_view),
-                                (table, tok0_lcp),
-                                (len_range, target),
-                                out,
-                            ),
-                        SymbolWidth::Huff12 => self
-                            .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, 2>(
+                            .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, false>(
                                 (lens, plens, sym_view),
                                 (table, tok0_lcp),
                                 (len_range, target),
@@ -1093,7 +1076,7 @@ impl FramedScan<'_> {
         }
     }
 
-    fn scan_ends_with_delta16_symbol_width<const IGNORE_ASCII_CASE: bool, const WIDTH: u8>(
+    fn scan_ends_with_delta16_symbol_width<const IGNORE_ASCII_CASE: bool, const IS_U8: bool>(
         self,
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
@@ -1112,9 +1095,8 @@ impl FramedScan<'_> {
                 continue;
             }
             let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-            let (mut bits, undecided) = scan_ends_with_delta16_symbol_verdicts::<WIDTH>(
+            let (mut bits, undecided) = scan_ends_with_delta16_symbol_verdicts::<IS_U8>(
                 active,
-                table,
                 sym_view.stream,
                 verdicts,
                 &tok_offs,
@@ -1144,13 +1126,6 @@ impl FramedScan<'_> {
         let sym_view = self.fp.symbol_view(payload)?;
         let cp = self.fp.const_prefix();
         self.fp.with_symbol_table(symbol_table, |table| {
-            if !table.width().supports_last_token_index() {
-                self.scan_ends_with_delta16_symbol_width::<
-                    IGNORE_ASCII_CASE,
-                    { SymbolWidth::TAG_HUFF12 },
-                >((lens, plens, sym_view), (table, &[], cp, suffix, min_rlen), out);
-                return;
-            }
             with_query_scratch(
                 |s| &s.verdicts,
                 |vbuf| {
@@ -1160,25 +1135,18 @@ impl FramedScan<'_> {
                         table.build_suffix_verdicts(suffix, vbuf)
                     };
                     match table.width() {
-                        SymbolWidth::U8 => self.scan_ends_with_delta16_symbol_width::<
-                            IGNORE_ASCII_CASE,
-                            { SymbolWidth::TAG_U8 },
-                        >(
-                            (lens, plens, sym_view),
-                            (table, verdicts, cp, suffix, min_rlen),
-                            out,
-                        ),
-                        SymbolWidth::U12 => self.scan_ends_with_delta16_symbol_width::<
-                            IGNORE_ASCII_CASE,
-                            { SymbolWidth::TAG_U12 },
-                        >(
-                            (lens, plens, sym_view),
-                            (table, verdicts, cp, suffix, min_rlen),
-                            out,
-                        ),
-                        SymbolWidth::Huff12 => {
-                            unreachable!("Huff12 handled above via !supports_last_token_index()")
-                        }
+                        SymbolWidth::U8 => self
+                            .scan_ends_with_delta16_symbol_width::<IGNORE_ASCII_CASE, true>(
+                                (lens, plens, sym_view),
+                                (table, verdicts, cp, suffix, min_rlen),
+                                out,
+                            ),
+                        SymbolWidth::U12 => self
+                            .scan_ends_with_delta16_symbol_width::<IGNORE_ASCII_CASE, false>(
+                                (lens, plens, sym_view),
+                                (table, verdicts, cp, suffix, min_rlen),
+                                out,
+                            ),
                     }
                 },
             );

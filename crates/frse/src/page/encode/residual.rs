@@ -18,10 +18,7 @@ use crate::codecs::radix::{
     nibble16_beats_ceiling, radix_entropy_stats, radix64_beats_ceiling, refine_radix64_alphabet,
     skeleton_beats_ceiling, skeleton_entropy_stats,
 };
-use crate::codecs::symbol::{
-    Huff12Tables, PreparedSymbolEncoder, SymbolEncoder, SymbolTable, SymbolWidth,
-    compute_code_lens, read_u12_token,
-};
+use crate::codecs::symbol::{PreparedSymbolEncoder, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::page::layout::{
@@ -897,8 +894,7 @@ fn emit_symbol_residual_section(
         token_offsets,
         builder,
         encode_stream,
-    )
-    .map(|opt| opt.map(|(combined, _)| combined));
+    );
     PageEncodeScratch::trim_offsets(token_offsets);
     result
 }
@@ -909,7 +905,7 @@ fn emit_symbol_residual_section_inner(
     token_offsets: &mut Vec<u32>,
     builder: &mut WireBlockBuilder<'_>,
     encode_stream: impl FnOnce(&mut Vec<u32>, &mut Vec<u8>),
-) -> Result<Option<(usize, usize)>, FrseError> {
+) -> Result<Option<usize>, FrseError> {
     let res_start = builder.begin_section(SLOT_RESIDUALS);
     builder.buf_mut().extend_from_slice(&0u32.to_le_bytes());
     let stream_start = builder.buf_mut().len();
@@ -928,205 +924,12 @@ fn emit_symbol_residual_section_inner(
         return Ok(None);
     }
     builder.finish_section(SLOT_RESIDUALS, res_start)?;
-    Ok(Some((prefix_wire + res_len, stream_len)))
-}
-
-/// Minimum fixed-width (`U8`/`U12`) symbol stream byte length before evaluating `Huff12`.
-/// Below `4 KiB`, the `N/2`-byte code-length header and wider bit-offset directory rarely clear
-/// the `5%` wire-savings margin over fixed-width SIMD codes.
-const HUFF12_MIN_STREAM_BYTES: usize = 4096;
-
-/// Minimum total `Symbol` wire savings (`5%`) required to upgrade a `U8`/`U12` page to
-/// `SymbolWidth::Huff12`, preserving full-speed SIMD `U8`/`U12` decoding when fixed-width codes
-/// are already near entropy.
-const HUFF12_MIN_SAVINGS_PERCENT: usize = 5;
-
-/// Attempt to upgrade an already-emitted `U8`/`U12` symbol payload in `builder` to
-/// `SymbolWidth::Huff12` by transcoding the exact token stream when `Huff12` saves at least
-/// `HUFF12_MIN_SAVINGS_PERCENT`% of total `Symbol` wire bytes and fits `u32` cumulative bit
-/// offsets.
-type Huff12Upgrade = (usize, usize, usize, Arc<SymbolTable>);
-type EmittedDirectSymbol = (usize, usize, usize, Option<Arc<SymbolTable>>);
-
-/// Compute the exact `IndexedPackedU32` wire bytes for per-row `Huff12` bit lengths.
-fn compute_huff12_tok_wire(
-    width: SymbolWidth,
-    src: &[u8],
-    token_offsets: &[u32],
-    code_lens: &[u8],
-) -> Vec<u8> {
-    let mut bit_offsets = Vec::with_capacity(token_offsets.len());
-    bit_offsets.push(0u32);
-    let mut cum_bits = 0u32;
-    let mut prev = token_offsets[0] as usize;
-    for &end_u32 in &token_offsets[1..] {
-        let end = end_u32 as usize;
-        let mut row_bits = 0u32;
-        match width {
-            SymbolWidth::U8 => {
-                for &b in &src[prev..end] {
-                    row_bits += u32::from(code_lens[usize::from(b)]);
-                }
-            }
-            SymbolWidth::U12 => {
-                for ti in prev..end {
-                    row_bits += u32::from(code_lens[read_u12_token(src, ti)]);
-                }
-            }
-            SymbolWidth::Huff12 => unreachable!("guarded by caller"),
-        }
-        cum_bits = cum_bits
-            .checked_add(row_bits)
-            .expect("total_bits <= u32::MAX was checked before computing bit offsets");
-        bit_offsets.push(cum_bits);
-        prev = end;
-    }
-    let mut tok_wire = Vec::new();
-    write_indexed_packed_u32_lens(&bit_offsets, &mut tok_wire);
-    tok_wire
-}
-
-/// Count symbol frequencies in `src`, run length-limited `Huff12` Package-Merge with floor weight 1
-/// on single-byte fallbacks, and return `(code_lens, huff_stream_len, huff_tok_wire)` when exact
-/// `Huff12` wire bytes beat `fixed_combined` by at least `HUFF12_MIN_SAVINGS_PERCENT`% and fit
-/// `u32` cumulative bit offsets.
-fn plan_huff12_upgrade(
-    symbol_table: &SymbolTable,
-    src: &[u8],
-    token_offsets: &[u32],
-    (sym_len, fixed_combined, total_tokens): (usize, usize, usize),
-) -> Option<(Vec<u8>, usize, Vec<u8>)> {
-    let total_symbols = usize::from(symbol_table.symbol_count());
-    let mut freqs = vec![0u32; total_symbols];
-    match symbol_table.width() {
-        SymbolWidth::U8 => {
-            for &b in src {
-                freqs[usize::from(b)] += 1;
-            }
-        }
-        SymbolWidth::U12 => {
-            for ti in 0..total_tokens {
-                freqs[read_u12_token(src, ti)] += 1;
-            }
-        }
-        SymbolWidth::Huff12 => return None,
-    }
-    let mut pm_freqs = freqs.clone();
-    for (sym, slot) in pm_freqs
-        .iter_mut()
-        .enumerate()
-        .take(usize::from(symbol_table.body_count()))
-    {
-        if *slot == 0 && symbol_table.phrase_len(sym) == 1 {
-            *slot = 1;
-        }
-    }
-    let (code_lens, _) = compute_code_lens(&pm_freqs)?;
-    let total_bits: u64 = freqs
-        .iter()
-        .zip(&code_lens)
-        .map(|(&f, &l)| u64::from(f) * u64::from(l))
-        .sum();
-    if total_bits > u64::from(u32::MAX) {
-        return None;
-    }
-    let huff_sym_extra = Huff12Tables::wire_len(total_symbols);
-    let huff_stream_len = u64_to_usize(total_bits.div_ceil(8));
-    let min_huff_wire = sym_len + huff_sym_extra + 4 + huff_stream_len;
-    let max_allowed = fixed_combined.saturating_mul(100 - HUFF12_MIN_SAVINGS_PERCENT);
-    if min_huff_wire.saturating_mul(100) > max_allowed {
-        return None;
-    }
-    let huff_tok_wire =
-        compute_huff12_tok_wire(symbol_table.width(), src, token_offsets, &code_lens);
-    let exact_huff_wire = min_huff_wire + huff_tok_wire.len();
-    if exact_huff_wire.saturating_mul(100) > max_allowed {
-        return None;
-    }
-    Some((code_lens, huff_stream_len, huff_tok_wire))
-}
-
-fn try_upgrade_symbol_to_huff12(
-    symbol_table: &SymbolTable,
-    sym_cp: BuilderCheckpoint,
-    (sym_start, sym_len, fixed_combined, stream_len): (usize, usize, usize, usize),
-    row_count: usize,
-    token_offsets: &mut [u32],
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<Huff12Upgrade>, FrseError> {
-    if symbol_table.width() == SymbolWidth::Huff12
-        || row_count == 0
-        || stream_len < HUFF12_MIN_STREAM_BYTES
-    {
-        return Ok(None);
-    }
-    let stream_start = sym_start + sym_len + 4;
-    let total_tokens = token_offsets[row_count] as usize;
-    let Some((code_lens, huff_stream_len, huff_tok_wire)) = plan_huff12_upgrade(
-        symbol_table,
-        &builder.buf_mut()[stream_start..stream_start + stream_len],
-        token_offsets,
-        (sym_len, fixed_combined, total_tokens),
-    ) else {
-        return Ok(None);
-    };
-
-    let huff = Huff12Tables::from_code_lens(code_lens, true)
-        .expect("Package-Merge always produces valid canonical Huff12Tables");
-    let huff_table = symbol_table.to_huff12(huff);
-    let src_copy = builder.buf_mut()[stream_start..stream_start + stream_len].to_vec();
-
-    builder.rollback(sym_cp);
-    let new_sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
-    huff_table.write_wire(builder.buf_mut());
-    let new_sym_len = builder.buf_mut().len() - new_sym_start;
-    builder.finish_section(SLOT_SYMBOL_TABLE, new_sym_start)?;
-
-    let new_res_start = builder.begin_section(SLOT_RESIDUALS);
-    let stream_len_u32 = u32::try_from(huff_stream_len).map_err(|_| FrseError::LimitExceeded {
-        detail: "wire section exceeds 4 GiB limit",
-    })?;
-    builder
-        .buf_mut()
-        .extend_from_slice(&stream_len_u32.to_le_bytes());
-    let new_stream_start = builder.buf_mut().len();
-    builder
-        .buf_mut()
-        .reserve(huff_stream_len + huff_tok_wire.len());
-    let huff_tbl = huff_table.huff_tables();
-    match symbol_table.width() {
-        SymbolWidth::U8 => {
-            huff_tbl.transcode_u8_stream(&src_copy, token_offsets, builder.buf_mut());
-        }
-        SymbolWidth::U12 => {
-            huff_tbl.transcode_u12_stream(&src_copy, token_offsets, builder.buf_mut());
-        }
-        SymbolWidth::Huff12 => unreachable!("guarded above"),
-    }
-    let actual_stream_len = builder.buf_mut().len() - new_stream_start;
-    assert_eq!(
-        actual_stream_len, huff_stream_len,
-        "transcoded Huff12 stream length must match Package-Merge total_bits"
-    );
-    builder.buf_mut().extend_from_slice(&huff_tok_wire);
-    let new_res_len = builder.buf_mut().len() - new_res_start;
-    let new_combined = new_sym_len + new_res_len;
-    assert!(
-        new_combined <= fixed_combined,
-        "exact Huff12 upgrade gate must never exceed fixed-width Symbol wire length"
-    );
-    builder.finish_section(SLOT_RESIDUALS, new_res_start)?;
-    Ok(Some((
-        new_sym_start,
-        new_sym_len,
-        new_combined,
-        Arc::new(huff_table),
-    )))
+    Ok(Some(prefix_wire + res_len))
 }
 
 /// Emit `SLOT_SYMBOL_TABLE` and `SLOT_RESIDUALS` (`[stream_len: u32][sym_stream][tok_wire]`)
-/// directly into `builder`, returning `Ok(Some((sym_start, sym_len, combined_wire_len, huff_table)))`
-/// iff the combined size strictly beats `ceiling_wire`.
+/// directly into `builder`, returning `Ok(Some((sym_start, sym_len, combined_wire_len)))` iff the
+/// combined size strictly beats `ceiling_wire`.
 fn emit_symbol_sections_direct<'a>(
     symbol_table: &SymbolTable,
     encoder: &mut SymbolEncoder<'_>,
@@ -1134,8 +937,7 @@ fn emit_symbol_sections_direct<'a>(
     ceiling_wire: usize,
     token_offsets: &mut Vec<u32>,
     builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<EmittedDirectSymbol>, FrseError> {
-    let sym_cp = builder.checkpoint();
+) -> Result<Option<(usize, usize, usize)>, FrseError> {
     let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
     symbol_table.write_wire(builder.buf_mut());
     let sym_len = builder.buf_mut().len() - sym_start;
@@ -1143,35 +945,20 @@ fn emit_symbol_sections_direct<'a>(
         return Ok(None);
     }
     builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
-    token_offsets.clear();
-    token_offsets.reserve(residuals.len() + 1);
-    let result = (|| {
-        let Some((combined, stream_len)) = emit_symbol_residual_section_inner(
-            sym_len,
-            ceiling_wire,
-            token_offsets,
-            builder,
-            |offs, buf| {
-                encoder.encode_rows_uniform(residuals, offs, buf);
-            },
-        )?
-        else {
-            return Ok(None);
-        };
-        if let Some((h_start, h_len, h_combined, huff_table)) = try_upgrade_symbol_to_huff12(
-            symbol_table,
-            sym_cp,
-            (sym_start, sym_len, combined, stream_len),
-            residuals.len(),
-            token_offsets,
-            builder,
-        )? {
-            return Ok(Some((h_start, h_len, h_combined, Some(huff_table))));
-        }
-        Ok(Some((sym_start, sym_len, combined, None)))
-    })();
-    PageEncodeScratch::trim_offsets(token_offsets);
-    result
+    let Some(combined) = emit_symbol_residual_section(
+        residuals.len(),
+        sym_len,
+        ceiling_wire,
+        token_offsets,
+        builder,
+        |offs, buf| {
+            encoder.encode_rows_uniform(residuals, offs, buf);
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((sym_start, sym_len, combined)))
 }
 
 type EmittedSymbol = (usize, bool, Option<PendingSymbolCache>);
@@ -1193,18 +980,7 @@ impl SymbolEmitCtx<'_> {
         };
         let table = cached.encoder.table();
         let sym_len = cached.table_wire.len();
-        // Huff12 stores cumulative per-row bit offsets in `IndexedPackedU32` (`u32`). Worst-case
-        // 12 bits per residual byte guarantees `cum_bits <= u32::MAX` without aborting mid-encode;
-        // giant >357 MiB pages fall back to local training which checks exact `total_bits`.
-        let huff_bit_budget_exceeded = table.width() == SymbolWidth::Huff12
-            && u64::try_from(total_residual_bytes)
-                .ok()
-                .and_then(|b| b.checked_mul(12))
-                .is_none_or(|max_bits| max_bits > u64::from(u32::MAX));
-        if (!self.allow_long_prefixes && table.has_long_prefixes())
-            || sym_len >= raw_wire
-            || huff_bit_budget_exceeded
-        {
+        if (!self.allow_long_prefixes && table.has_long_prefixes()) || sym_len >= raw_wire {
             return Ok(None);
         }
         let Some((sample_raw, sample_stream)) = cached.encoder.probe_sample(
@@ -1285,7 +1061,7 @@ impl SymbolEmitCtx<'_> {
         if !symbol_table.has_multi_byte_phrases() {
             return Ok(None);
         }
-        if let Some((sym_start, sym_len, combined_wire, huff_table)) = emit_symbol_sections_direct(
+        if let Some((sym_start, sym_len, combined_wire)) = emit_symbol_sections_direct(
             &symbol_table,
             &mut encoder,
             residuals,
@@ -1293,11 +1069,10 @@ impl SymbolEmitCtx<'_> {
             &mut self.scratch.token_offsets,
             builder,
         )? {
-            let final_table = huff_table.unwrap_or(symbol_table);
-            let ascii = final_table.is_ascii();
+            let ascii = symbol_table.is_ascii();
             let pending = (self.cache.is_some() && total_residual_bytes >= CACHED_SYMBOL_MIN_BYTES)
                 .then_some(PendingSymbolCache {
-                    symbol_table: final_table,
+                    symbol_table,
                     sym_start,
                     sym_len,
                     combined_wire,

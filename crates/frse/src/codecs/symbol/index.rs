@@ -6,13 +6,13 @@
 use std::cmp::{Ordering, Reverse};
 use std::ops::Range;
 
-use super::{BODY_PHRASE_LEN_MAX, LEN_MASK, SYMBOLS_MAX};
+use super::{LEN_MASK, PHRASE_LEN_MAX, SYMBOLS_MAX};
 use crate::util::bytes::FIBONACCI_HASH_MULTIPLIER;
 use crate::util::narrow;
 
-/// Number of distinct phrase lengths stored in [`PhraseIndex`] (`3..=BODY_PHRASE_LEN_MAX`).
-const LONG_LEN_BUCKETS: usize = (BODY_PHRASE_LEN_MAX as usize) - 2;
-const _: () = assert!(LONG_LEN_BUCKETS == 126);
+/// Number of distinct phrase lengths stored in [`PhraseIndex`] (`3..=PHRASE_LEN_MAX`).
+const LONG_LEN_BUCKETS: usize = (PHRASE_LEN_MAX as usize) - 2;
+const _: () = assert!(LONG_LEN_BUCKETS == 14);
 
 /// Minimum overflow run length before [`PhraseIndex`] switches from a linear scan to per-length
 /// binary search (`O(log S)` instead of `O(S)` on shared 3-byte prefixes).
