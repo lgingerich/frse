@@ -172,7 +172,8 @@ impl KeepAwake {
 }
 
 pub fn local_time() -> String {
-    output(Command::new("date").arg("+%Y-%m-%d %H:%M:%S")).map_or_default(|s| s.trim().to_owned())
+    output(Command::new("date").arg("+%Y-%m-%d %H:%M:%S"))
+        .map_or_else(String::new, |s| s.trim().to_owned())
 }
 
 fn parse_sleeps(reader: impl Read, start: &str, end: &str, max_bytes: u64) -> Vec<String> {
