@@ -54,6 +54,7 @@ impl<'a> PageRows<'a> {
                 let dict_id = wd.ids_view()?.id_at(row_id as usize);
                 PageRows::new(wd.dict_page()).byte_len(dict_id)
             }
+            PageKind::Constant(cp) => Ok(cp.value_span.len),
             PageKind::Framed(fp) => Ok(fp.row_lens()?.value_at(row_id as usize)),
         }
     }
@@ -114,6 +115,23 @@ impl<'a> PageRows<'a> {
                     out_pos += chunk.len();
                 });
             }
+            PageKind::Constant(cp) => {
+                let vlen = cp.value_span.len;
+                let validity = cp.validity();
+                match validity {
+                    crate::page::repr::PageValidity::AllValid => output[..len].fill(vlen),
+                    crate::page::repr::PageValidity::AllNull => output[..len].fill(0),
+                    _ => {
+                        for (i, dst) in output[..len].iter_mut().enumerate() {
+                            *dst = if validity.is_valid(r.start + i) {
+                                vlen
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+            }
             PageKind::Framed(fp) => {
                 let lens = fp.row_lens()?;
                 let mut out_pos = 0usize;
@@ -144,6 +162,7 @@ impl<'a> PageRows<'a> {
                 let dict_id = wd.ids_view()?.id_at(row_idx);
                 PageRows::new(wd.dict_page()).eq(dict_id, needle)
             }
+            PageKind::Constant(cp) => Ok(cp.value() == needle),
             PageKind::Framed(fp) => eq_framed(fp, row_idx, needle),
         }
     }
@@ -372,13 +391,9 @@ fn eq_framed_symbol(
     let sym_view = fp.symbol_view(payload)?;
     if plens.is_none() {
         // Strict O(1) fast path for `Direct + Symbol`.
-        let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_idx);
+        let tok_range = sym_view.tok_span_at(row_idx);
         return Ok(fp.with_symbol_table(symbol_table, |table| {
-            table.early_exit_eq::<false>(
-                sym_view.stream,
-                tok_start as usize..(tok_start + tok_len) as usize,
-                body_needle,
-            )
+            table.early_exit_eq::<false>(sym_view.stream, tok_range, body_needle)
         }));
     }
     let g = row_idx >> BITMAP_WORD_SHIFT;

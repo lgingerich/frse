@@ -342,10 +342,7 @@ pub(super) const fn delta16_symbol_tok_counts_floor(
         return 0;
     }
     if !has_zero_suffix_rows {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    if row_count <= PACKED_GROUP_SIZE {
-        return 1 + packed_group_wire_len(row_count, 0..=1);
+        return INDEXED_PACKED_CONSTANT_BYTES + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD;
     }
     let full_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
     let active = if active_groups < full_groups {
@@ -356,7 +353,8 @@ pub(super) const fn delta16_symbol_tok_counts_floor(
     let inactive = full_groups - active;
     1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
         + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
-        + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
+        + inactive * 2
+        + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD
 }
 
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
@@ -691,12 +689,15 @@ mod tests {
         let bytes = page.bytes;
         let row_count = page.row_count() as usize;
         let has_val = framed.validity.is_some();
-        let null_count = if page.all_null() {
-            row_count
+        let expected_validity = if let Some(val_span) = framed.validity {
+            if framed.header.folded_validity() {
+                val_span.len as usize
+            } else {
+                validity_wire_len(row_count, 1, true)
+            }
         } else {
-            usize::from(has_val)
+            0
         };
-        let expected_validity = validity_wire_len(row_count, null_count, has_val);
         assert_eq!(
             read_slot(bytes, SLOT_VALIDITY),
             expected_validity,
@@ -751,6 +752,42 @@ mod tests {
         );
     }
 
+    fn assert_constant_page_parity(
+        bytes: &[u8],
+        header: crate::page::layout::BlockHeader,
+        validity: Option<crate::page::layout::SectionSpan>,
+        value: crate::page::layout::SectionSpan,
+        label: &str,
+    ) {
+        let row_count = header.num_rows as usize;
+        let has_val = validity.is_some();
+        let expected_validity = match validity {
+            Some(val_span) if header.folded_validity() => val_span.len as usize,
+            Some(_) => validity_wire_len(row_count, 1, true),
+            None => 0,
+        };
+        assert_eq!(
+            read_slot(bytes, SLOT_VALIDITY),
+            expected_validity,
+            "{label}: SLOT_VALIDITY"
+        );
+        let section_count = 1 + usize::from(has_val);
+        assert_eq!(
+            header.section_mask.count_ones() as usize,
+            section_count,
+            "{label}: constant section_count"
+        );
+        let total = header_and_dir_wire_len(section_count)
+            + checksum_wire_len(header.has_checksum())
+            + expected_validity
+            + value.len as usize;
+        assert_eq!(
+            total,
+            bytes.len(),
+            "{label}: total constant wire_cost != compressed_bytes()"
+        );
+    }
+
     /// Reconstruct the exact total wire byte count of any encoded `FrseBuf` using ONLY
     /// `wire_cost::*` formulas over its parsed layout/sections, and assert byte-for-byte parity
     /// with `buf.compressed_bytes()`.
@@ -767,7 +804,11 @@ mod tests {
                 ids,
             } => {
                 let has_val = validity.is_some();
-                let expected_validity = validity_wire_len(row_count, usize::from(has_val), has_val);
+                let expected_validity = match validity {
+                    Some(val_span) if header.folded_validity() => val_span.len as usize,
+                    Some(_) => validity_wire_len(row_count, 1, true),
+                    None => 0,
+                };
                 assert_eq!(
                     read_slot(bytes, SLOT_VALIDITY),
                     expected_validity,
@@ -812,6 +853,11 @@ mod tests {
                     "{label}: total wire_cost != compressed_bytes()"
                 );
             }
+            ValidatedLayout::Constant {
+                header,
+                validity,
+                value,
+            } => assert_constant_page_parity(bytes, header, validity, value, label),
             ValidatedLayout::Framed(framed) => {
                 assert_framed_page_parity(page, framed, label);
             }

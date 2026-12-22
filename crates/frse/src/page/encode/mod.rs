@@ -44,10 +44,10 @@ use std::ops::ControlFlow;
 
 use super::layout::{
     AnchorMode, BlockHeader, DELTA16_GROUP_SIZE, FLAG_ALL_ASCII, FLAG_ALL_NULL,
-    FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_HAS_CHECKSUM, FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS,
-    FLAG_HAS_NULLS, FLAG_SORTED_UNIQUE, ResidualMode, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS,
-    SLOT_DICT_PAGE, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout,
-    WireBlockBuilder,
+    FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_CONSTANT, FLAG_FOLDED_VALIDITY, FLAG_HAS_CHECKSUM,
+    FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, FLAG_LEX_SORTED_SYMS,
+    FLAG_SORTED_UNIQUE, ResidualMode, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE,
+    SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
 };
 use super::repr::{FrseBuf, FrsePage};
 use crate::codecs::mini_block::MiniBlockIds;
@@ -723,7 +723,8 @@ impl FramedEmitCtx<'_, '_> {
         let expected_slots =
             3 + usize::from(has_validity_section(rows, self.config)) + usize::from(!cp.is_empty());
         let mut builder = WireBlockBuilder::new_appending(out, 64 + total_res / 2, expected_slots);
-        let null_count = push_optional_validity(rows, self.config, &mut builder)?;
+        let (null_count, folded_validity) =
+            push_optional_validity(rows, self.config, &mut builder)?;
         if !cp.is_empty() {
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
         }
@@ -757,6 +758,7 @@ impl FramedEmitCtx<'_, '_> {
             FramedHeaderMeta {
                 anchor_mode: AnchorMode::Delta16,
                 null_count,
+                folded_validity,
                 row_count: narrow(row_count),
                 total_raw_bytes: narrow(total_raw_bytes),
                 all_ascii,
@@ -784,7 +786,8 @@ impl FramedEmitCtx<'_, '_> {
         let expected_slots = 4 + usize::from(has_validity_section(rows, self.config));
         let mut builder =
             WireBlockBuilder::new_appending(out, 64 + total_raw_bytes / 2, expected_slots);
-        let null_count = push_optional_validity(rows, self.config, &mut builder)?;
+        let (null_count, folded_validity) =
+            push_optional_validity(rows, self.config, &mut builder)?;
         emit_row_lens_section(&row_out_offsets, &mut builder)?;
 
         let res = if let Some(prebuilt) = prebuilt_radix
@@ -815,6 +818,7 @@ impl FramedEmitCtx<'_, '_> {
             FramedHeaderMeta {
                 anchor_mode: AnchorMode::Direct,
                 null_count,
+                folded_validity,
                 row_count: narrow(row_count),
                 total_raw_bytes: narrow(total_raw_bytes),
                 all_ascii,
@@ -913,8 +917,14 @@ impl FramedEmitCtx<'_, '_> {
                 flags |= FLAG_CONST_PREFIX_ALLOWS_EMPTY;
             }
         }
+        if meta.folded_validity {
+            flags |= FLAG_FOLDED_VALIDITY;
+        }
         if emitted.has_exceptions {
             flags |= FLAG_HAS_EXCEPTIONS;
+        }
+        if emitted.mode == ResidualMode::Symbol {
+            flags |= FLAG_LEX_SORTED_SYMS;
         }
         let is_direct_raw = meta.anchor_mode == AnchorMode::Direct
             && emitted.mode == ResidualMode::Raw
@@ -947,18 +957,24 @@ fn push_optional_validity<'a>(
     rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     builder: &mut WireBlockBuilder<'_>,
-) -> Result<u32, FrseError> {
+) -> Result<(u32, bool), FrseError> {
     if !config.store_validity() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let null_count: u32 = narrow(rows.null_count());
     if null_count > 0
         && (null_count as usize) < rows.len()
         && let Some(bitmap) = rows.validity_bitmap()
     {
-        builder.push_section(SLOT_VALIDITY, bitmap)?;
+        let start = builder.begin_section(SLOT_VALIDITY);
+        if crate::util::bitmap::try_write_folded_validity(bitmap, rows.len(), builder.buf_mut()) {
+            builder.finish_section(SLOT_VALIDITY, start)?;
+            return Ok((null_count, true));
+        }
+        builder.buf_mut().extend_from_slice(bitmap);
+        builder.finish_section(SLOT_VALIDITY, start)?;
     }
-    Ok(null_count)
+    Ok((null_count, false))
 }
 
 fn emit_row_lens_section(
@@ -984,8 +1000,11 @@ fn finish_zero_payload_appending<'a>(
     let expected_slots =
         usize::from(has_validity_section(rows, config)) + usize::from(row_count > 0);
     let mut builder = WireBlockBuilder::new_appending(out, 64, expected_slots);
-    let stored_nulls = push_optional_validity(rows, config, &mut builder)?;
-    let flags = base_flags(stored_nulls, row_count, true, config.checksum()) | extra_flags;
+    let (stored_nulls, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
+    let mut flags = base_flags(stored_nulls, row_count, true, config.checksum()) | extra_flags;
+    if folded_validity {
+        flags |= FLAG_FOLDED_VALIDITY;
+    }
     if row_count > 0 {
         let lens_start = builder.begin_section(SLOT_ROW_LENS);
         write_indexed_packed_u32_constant(0, row_count, builder.buf_mut());
@@ -997,6 +1016,35 @@ fn finish_zero_payload_appending<'a>(
         flags,
         narrow(row_count),
         0,
+    ))
+}
+
+#[inline(never)]
+fn finish_constant_into<'a>(
+    rows: &dyn RowSource<'a>,
+    config: &CodecConfig,
+    value: &[u8],
+    total_raw: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), FrseError> {
+    let row_count = rows.len();
+    let has_val = has_validity_section(rows, config);
+    let expected_slots = 1 + usize::from(has_val);
+    let mut builder = WireBlockBuilder::new_in(out, 64 + value.len(), expected_slots);
+    let (stored_nulls, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
+    builder.push_section(SLOT_CONST_PREFIX, value)?;
+    let mut flags = base_flags(stored_nulls, row_count, value.is_ascii(), config.checksum())
+        | FLAG_CONSTANT
+        | FLAG_HAS_CONST_PREFIX;
+    if folded_validity {
+        flags |= FLAG_FOLDED_VALIDITY;
+    }
+    builder.finish(BlockHeader::new(
+        AnchorMode::Direct,
+        ResidualMode::Empty,
+        flags,
+        narrow(row_count),
+        total_raw,
     ))
 }
 
@@ -1022,6 +1070,19 @@ fn encode_whole_dictionary_into<'a>(
         total_raw,
     } = dedup.sort_and_materialize();
     let distinct = anchor_offsets.len() - 1;
+    let stored_nulls = if config.store_validity() {
+        rows.null_count()
+    } else {
+        0
+    };
+    let valid_count = row_count - stored_nulls;
+    let is_constant = (distinct == 1 || (distinct == 2 && anchor_offsets[1] == 0))
+        && !anchor_data.is_empty()
+        && (valid_count as u64).checked_mul(anchor_data.len() as u64) == Some(u64::from(total_raw));
+    if is_constant {
+        finish_constant_into(rows, config, &anchor_data, total_raw, out)?;
+        return Ok(WholeDictOutcome::Emitted);
+    }
     let Some(mini_ids) = MiniBlockIds::encode(&ids, distinct) else {
         return Ok(WholeDictOutcome::Fallback);
     };
@@ -1036,7 +1097,7 @@ fn encode_whole_dictionary_into<'a>(
         64 + validity_hint + anchor_data.len().min(total_raw as usize) + row_count / 2,
         wire_cost::whole_dict_section_count(has_val),
     );
-    let null_count = push_optional_validity(rows, config, &mut builder)?;
+    let (null_count, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
 
     let dict_start = builder.begin_section(SLOT_DICT_PAGE);
     emit_whole_dict_page_appending(
@@ -1056,7 +1117,10 @@ fn encode_whole_dictionary_into<'a>(
     mini_ids.write_indexed_wire(builder.buf_mut());
     builder.finish_section(SLOT_DICT_IDS, ids_start)?;
 
-    let flags = base_flags(null_count, row_count, all_ascii, config.checksum());
+    let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum());
+    if folded_validity {
+        flags |= FLAG_FOLDED_VALIDITY;
+    }
     let header = BlockHeader::new(
         AnchorMode::WholeDictionary,
         ResidualMode::Empty,
@@ -1405,6 +1469,7 @@ fn try_emit_prebuilt_direct_radix<'a>(
 struct FramedHeaderMeta {
     anchor_mode: AnchorMode,
     null_count: u32,
+    folded_validity: bool,
     row_count: u32,
     total_raw_bytes: u32,
     all_ascii: bool,

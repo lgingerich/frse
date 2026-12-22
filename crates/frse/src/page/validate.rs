@@ -12,7 +12,7 @@ use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
-use crate::util::bitmap::is_valid_bit;
+use crate::util::bitmap::FoldedValidityView;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
@@ -49,6 +49,7 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
 
     match page.kind() {
         PageKind::WholeDict(wd) => validate_whole_dictionary(wd, opts)?,
+        PageKind::Constant(cp) => validate_constant(cp)?,
         PageKind::Framed(fp) => validate_framed(page, fp, opts)?,
     }
 
@@ -56,9 +57,15 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
 }
 
 fn validate_validity_section(page: FrsePage<'_>) -> Result<(), FrseError> {
-    let Some(bitmap) = page.validity_bitmap() else {
+    let Some(span) = page.layout.validity() else {
         return Ok(());
     };
+    let section = span.slice(page.bytes);
+    if page.layout.header().folded_validity() {
+        let _ = FoldedValidityView::validate(section, page.row_count())?;
+        return Ok(());
+    }
+    let bitmap = section;
     let num_rows = page.row_count() as usize;
     let rem_bits = num_rows & 7;
     if rem_bits != 0 && (bitmap[bitmap.len() - 1] >> rem_bits) != 0 {
@@ -75,6 +82,40 @@ fn validate_validity_section(page: FrsePage<'_>) -> Result<(), FrseError> {
     if ones == num_rows {
         return Err(FrseError::CorruptBlock {
             detail: "non-null block cannot carry validity bitmap",
+        });
+    }
+    Ok(())
+}
+
+fn validate_constant(cp: crate::page::repr::ConstantPage<'_>) -> Result<(), FrseError> {
+    let val = cp.value();
+    let header = cp.page.layout.header();
+    if header.all_ascii() && !val.is_ascii() {
+        return Err(FrseError::CorruptBlock {
+            detail: "all_ascii Constant page contains non-ASCII byte",
+        });
+    }
+    let validity = cp.validity();
+    let n = header.num_rows as usize;
+    let valid_count: u64 = match validity {
+        crate::page::repr::PageValidity::AllValid => n as u64,
+        crate::page::repr::PageValidity::AllNull => 0,
+        _ => {
+            let mut count = 0u64;
+            for g in 0..n.div_ceil(64) {
+                count += u64::from(validity.word(g, n).count_ones());
+            }
+            count
+        }
+    };
+    let expected = valid_count
+        .checked_mul(val.len() as u64)
+        .ok_or(FrseError::CorruptBlock {
+            detail: "Constant page decoded byte sum overflows u64",
+        })?;
+    if expected != u64::from(header.total_raw_bytes) {
+        return Err(FrseError::CorruptBlock {
+            detail: "Constant page decoded byte sum does not match header total_raw_bytes",
         });
     }
     Ok(())
@@ -108,7 +149,7 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         dict_lens.extend_from_slice(chunk);
     });
 
-    let validity = wd.page.validity_bitmap();
+    let validity = wd.page.page_validity();
     let mut running_bytes = 0u64;
     let mut id_buf = [0u32; MINI_BLOCK_ROWS];
     for group_index in 0..ids.group_count() {
@@ -116,7 +157,7 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         let group_len = ids.unpack_group(group_index, &mut id_buf);
         for (lane, &dict_id) in id_buf[..group_len].iter().enumerate() {
             let entry_len = dict_lens[dict_id as usize];
-            if !is_valid_bit(validity, group_start + lane) {
+            if !validity.is_valid(group_start + lane) {
                 if entry_len != 0 {
                     return Err(FrseError::CorruptBlock {
                         detail: "NULL row in WholeDictionary must reference empty anchor",
@@ -309,7 +350,7 @@ impl<'a> ValidatedFramed<'a> {
     fn validate_symbol_rows(
         self,
         sym_table: &SymbolTable,
-        tok_counts: IndexedPackedU32<'_>,
+        tok_index: crate::util::tok_index::SymbolTokIndexView<'_>,
         stream: &[u8],
     ) -> Result<(), FrseError> {
         let non_ascii_bits = if self.check_ascii() && !sym_table.is_ascii() {
@@ -321,21 +362,21 @@ impl<'a> ValidatedFramed<'a> {
         match (sym_table.width(), non_ascii_bits.as_ref()) {
             (SymbolWidth::U8, None) => self.validate_symbol_rows_inner::<false, false>(
                 sym_table,
-                tok_counts,
+                tok_index,
                 stream,
                 &EMPTY_BITS,
             ),
             (SymbolWidth::U8, Some(bits)) => {
-                self.validate_symbol_rows_inner::<false, true>(sym_table, tok_counts, stream, bits)
+                self.validate_symbol_rows_inner::<false, true>(sym_table, tok_index, stream, bits)
             }
             (SymbolWidth::U12, None) => self.validate_symbol_rows_inner::<true, false>(
                 sym_table,
-                tok_counts,
+                tok_index,
                 stream,
                 &EMPTY_BITS,
             ),
             (SymbolWidth::U12, Some(bits)) => {
-                self.validate_symbol_rows_inner::<true, true>(sym_table, tok_counts, stream, bits)
+                self.validate_symbol_rows_inner::<true, true>(sym_table, tok_index, stream, bits)
             }
         }
     }
@@ -343,23 +384,23 @@ impl<'a> ValidatedFramed<'a> {
     fn validate_symbol_rows_inner<const IS_U12: bool, const CHECK_NON_ASCII: bool>(
         self,
         sym_table: &SymbolTable,
-        tok_counts: IndexedPackedU32<'_>,
+        tok_index: crate::util::tok_index::SymbolTokIndexView<'_>,
         stream: &[u8],
         non_ascii_bits: &[u64; 64],
     ) -> Result<(), FrseError> {
         let cp_len = self.cp_len();
         let allow_long_prefix = self.prefix_lens.is_none();
         let mut gbuf = GroupLens::new();
-        let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
         for group_index in 0..self.row_lens.group_count() {
             let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
-            let _ = tok_counts.unpack_group(group_index, &mut tcnt_buf);
-            let mut tok_pos = tok_counts.group_cum(group_index) as usize;
+            let _ = tok_index.unpack_group_tok_offsets(group_index, &mut tok_offs);
             for lane in 0..group_len {
                 let res_len =
                     RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane]);
-                let row_tokens = tcnt_buf[lane] as usize;
-                let tok_end = tok_pos + row_tokens;
+                let tok_pos = tok_offs[lane];
+                let tok_end = tok_offs[lane + 1];
+                let row_tokens = tok_end - tok_pos;
                 if res_len == 0 {
                     if row_tokens != 0 {
                         return Err(FrseError::CorruptBlock {
@@ -387,7 +428,6 @@ impl<'a> ValidatedFramed<'a> {
                         detail: "symbol payload decoded length does not match row residual length",
                     });
                 }
-                tok_pos = tok_end;
             }
         }
         Ok(())
@@ -412,6 +452,11 @@ impl<'a> ValidatedFramed<'a> {
         if self.prefix_lens.is_some() && sym_table.has_long_prefixes() {
             return Err(FrseError::CorruptBlock {
                 detail: "Delta16 Symbol block cannot contain LongPrefix entries",
+            });
+        }
+        if self.fp.layout.header.lex_sorted_syms() && !sym_table.is_lex_sorted() {
+            return Err(FrseError::CorruptBlock {
+                detail: "FLAG_LEX_SORTED_SYMS set on unsorted symbol dictionary",
             });
         }
 
@@ -440,10 +485,9 @@ impl<'a> ValidatedFramed<'a> {
             });
         }
         let stream = &payload_section[size_of::<u32>()..tok_start];
-        let (tok_counts, total_tokens) = IndexedPackedU32::validate(
+        let (tok_index, total_tokens) = crate::util::tok_index::SymbolTokIndexView::validate(
             &payload_section[tok_start..],
             self.fp.num_rows(),
-            u32::MAX,
         )?;
         let expected_stream_bytes = sym_table.checked_payload_byte_len(total_tokens as usize)?;
         if stream.len() != expected_stream_bytes {
@@ -459,7 +503,7 @@ impl<'a> ValidatedFramed<'a> {
                 detail: "non-zero padding nibble after trailing U12 symbol code",
             });
         }
-        self.validate_symbol_rows(&sym_table, tok_counts, stream)
+        self.validate_symbol_rows(&sym_table, tok_index, stream)
     }
 
     fn validate_radix_residuals(self) -> Result<(), FrseError> {
@@ -845,11 +889,12 @@ mod tests {
             let (row_lens, _) =
                 IndexedPackedU32::validate(&row_lens_wire, 3, u32::MAX).expect("row_lens");
 
-            let mut tok_counts_wire = Vec::new();
+            let mut tok_index_wire = Vec::new();
             // row 0: 1 token [0], row 1: 0 tokens [], row 2: 2 tokens [1, 0] (odd total = 3)
-            write_indexed_packed_u32_lens(&[0, 1, 1, 3], &mut tok_counts_wire);
-            let (tok_counts, _) =
-                IndexedPackedU32::validate(&tok_counts_wire, 3, u32::MAX).expect("tok_counts");
+            crate::util::tok_index::write_symbol_tok_index(&[0, 1, 1, 3], &mut tok_index_wire);
+            let (tok_index, _) =
+                crate::util::tok_index::SymbolTokIndexView::validate(&tok_index_wire, 3)
+                    .expect("tok_index");
 
             // 1. All-ASCII table -> accepted.
             let ascii_table = make_table(width, &[b"abc", b"de"]);
@@ -864,7 +909,7 @@ mod tests {
             assert!(ascii_table.is_ascii());
             assert!(
                 vf_ok
-                    .validate_symbol_rows(&ascii_table, tok_counts, &stream_ascii)
+                    .validate_symbol_rows(&ascii_table, tok_index, &stream_ascii)
                     .is_ok()
             );
 
@@ -873,20 +918,20 @@ mod tests {
             assert!(!mixed_table.is_ascii());
             assert!(
                 vf_ascii
-                    .validate_symbol_rows(&mixed_table, tok_counts, &stream_ascii)
+                    .validate_symbol_rows(&mixed_table, tok_index, &stream_ascii)
                     .is_ok()
             );
 
             // 3. Table with USED non-ASCII phrase (code 2, len 2) -> rejected with check_ascii = true!
             let stream_non_ascii = pack_codes(width, &[0, 2, 0]);
             assert!(matches!(
-                vf_ascii.validate_symbol_rows(&mixed_table, tok_counts, &stream_non_ascii),
+                vf_ascii.validate_symbol_rows(&mixed_table, tok_index, &stream_non_ascii),
                 Err(FrseError::CorruptBlock { .. })
             ));
             // Accepted when check_ascii = false.
             assert!(
                 vf_no_ascii
-                    .validate_symbol_rows(&mixed_table, tok_counts, &stream_non_ascii)
+                    .validate_symbol_rows(&mixed_table, tok_index, &stream_non_ascii)
                     .is_ok()
             );
         }
@@ -1285,7 +1330,7 @@ mod tests {
         let stream_len = u32::try_from(stream.len()).expect("stream len fits u32");
         res_wire.extend_from_slice(&stream_len.to_le_bytes());
         res_wire.extend_from_slice(stream);
-        write_indexed_packed([tok_count].as_slice(), &mut res_wire);
+        crate::util::tok_index::write_symbol_tok_index(&[0, tok_count], &mut res_wire);
         let mut wire = Vec::new();
         let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 3);
         wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)

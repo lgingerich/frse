@@ -82,13 +82,12 @@ Used by `WholeDictionary` (`[2] DICT_IDS`) for `O(1)` row-to-entry ID lookup wit
 - `group_offsets` (omitted when `ALL_CONST`, else `G` entries of `u16` when `OFFSET_U16` else `u32`): byte offset into `packed_data` for each non-`Constant` group (`0` for `Constant`).
 - `packed_data: [u8]`: concatenated `Packed`, `Rle`, and `Sparse` group payloads.
 
-### 1.5 Validity Bitmap (`Arrow` LSB-First)
+### 1.5 Validity Bitmap (`Arrow` LSB-First or Per-64-Row Folded)
 
-- Length: `ceil(num_rows / 8)` bytes.
-- Bit `i` (row `i` is in byte `i >> 3`, bit `i & 7`): `1` = non-null (`VALID`), `0` = SQL `NULL`.
+- **Flat (`FLAG_FOLDED_VALIDITY == 0`):** `ceil(num_rows / 8)` bytes, LSB-first (`1` = `VALID`, `0` = `NULL`). Unused high bits in the final byte MUST be `0`.
+- **Folded (`FLAG_FOLDED_VALIDITY == 1`, emitted iff strictly smaller than flat):** per-64-row 2-bit block tags (`0 = all_valid`, `1 = all_null`, `2 = 8B u64 LE bitmap`, `3` invalid) + raw `u64` bitmap words for tag-2 groups.
 - **Canonical rules:**
   - `[0] VALIDITY` is present iff `FLAG_HAS_NULLS == 1 && FLAG_ALL_NULL == 0`.
-  - Unused high bits in the final byte (`>= num_rows % 8` when `num_rows % 8 != 0`) MUST be `0`.
   - Every `NULL` row MUST have decoded byte length `0` and residual length `0`.
 
 ### 1.6 CRC32C Checksum (Castagnoli)
@@ -151,9 +150,10 @@ Directory invariants:
 | `9` | `0x0200` | `FLAG_HAS_CHECKSUM` | Trailing 4-byte LE CRC32C present |
 | `10` | `0x0400` | `FLAG_HAS_CONST_PREFIX` | `Framed` only: `[3] CONST_PREFIX` present |
 | `11` | `0x0800` | `FLAG_SORTED_UNIQUE` | `Framed` only: valid rows are strictly ascending in unsigned byte lexicographic order (required on embedded `DICT_PAGE`) |
-| `12` | `0x1000` | *reserved* | MUST be `0` |
+| `12` | `0x1000` | `FLAG_CONSTANT` | Zero-ID constant page: every valid row equals `[3] CONST_PREFIX` (absent if `""`) |
 | `13` | `0x2000` | `FLAG_CONST_PREFIX_ALLOWS_EMPTY` | Valid ONLY with `FLAG_HAS_CONST_PREFIX`: valid non-null empty strings (`row_len == 0`) may appear alongside non-empty prefixed rows |
-| `14..15` | `0xC000` | *reserved* | MUST be `0` |
+| `14` | `0x4000` | `FLAG_FOLDED_VALIDITY` | `[0] VALIDITY` uses per-64-row block-folded encoding (§1.5) instead of a flat bitmap |
+| `15` | `0x8000` | `FLAG_LEX_SORTED_SYMS` | `Framed` + `Symbol` only: `[1] SYMBOL_TABLE` body phrases are strictly lexicographically sorted (`P[0] < P[1] < ... < P[M-1]`) |
 
 Additional header invariants:
 - `FLAG_ALL_NULL == 1` requires `FLAG_HAS_NULLS == 1`, `num_rows > 0`, `total_raw_bytes == 0`, `FLAG_ALL_ASCII == 1`, and `residual_mode == Empty`.
@@ -169,7 +169,8 @@ Additional header invariants:
 #### `[1] SYMBOL_TABLE` (`Framed` + `Symbol`)
 - `body_count: u16 LE` (`1..=256` for `U8`, `1..=4096` for `U12`)
 - `width_tag: u8`:
-  - bits `0..=6`: `0` = `SymbolWidth::U8`, `1` = `SymbolWidth::U12` (others invalid)
+  - bits `0..=5`: `0` = `SymbolWidth::U8`, `1` = `SymbolWidth::U12` (others invalid)
+  - bit `6` (`0x40`, `SHARED_POOL_FLAG`): `1` iff body phrases are packed into a shared overlapping byte pool (`pool_len: u16 LE` + 2B/3B `(off, len)` descriptors + `pool_bytes`, emitted iff strictly smaller than flat `lens + phrases`)
   - bit `7` (`0x80`, `HAS_LONG_PREFIXES_FLAG`): `1` iff a token-0 `LongPrefix` tier follows immediately
 - **If `HAS_LONG_PREFIXES_FLAG` is set:**
   - `prefix_count: u16 LE` (`>= 1`, `body_count + prefix_count <= 256` for `U8` or `<= 4096` for `U12`)
@@ -210,8 +211,8 @@ Additional header invariants:
 - **`Symbol`:**
   - **`stream_len: u32 LE`** (`4` bytes)
   - **`sym_stream: [u8; stream_len]`** (continuous `U8` or packed `U12` stream; trailing odd `U12` high nibble MUST be `0`)
-  - **`tok_wire: IndexedPackedU32(num_rows)`** (per-row token counts; `payload_byte_len(total_tokens)` MUST equal `stream_len`)
-  *(Placing `[stream_len][sym_stream]` before `tok_wire` lets encoders stream `sym_stream` directly into the wire buffer, patch `stream_len` in place, and append `tok_wire` with zero intermediate copy while keeping `O(1)` open.)*
+  - **`tok_wire: SymbolTokIndexView(num_rows)`** (constant mode or 64-row `block_dir` + cumulative linear-slope `local_tok_ends` for `O(1)` 2-read `tok_start..tok_end` lookup; `payload_byte_len(total_tokens)` MUST equal `stream_len`)
+  - **`tail_pad: [u8; 16]`** (`SYMBOL_WIRE_TAIL_PAD` zero bytes enabling branchless `u64` loads at stream/index tails)
 - **`SkeletonNibble16` / `Nibble16` / `Radix64`:**
   - `group_offsets: [u32 LE; G]` (`4 * ceil(num_rows / 64)` bytes)
   - `packed_payload: [u8]` (4-bit LSB-first nibbles or 6-bit LSB-first packed digits per non-null non-exception row; trailing pad bits MUST be `0`; `NULL`, empty, and exception rows occupy `0` bytes)

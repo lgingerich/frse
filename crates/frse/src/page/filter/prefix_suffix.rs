@@ -49,6 +49,12 @@ impl PageScan<'_> {
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.starts_with(prefix, hits))
             }
+            PageKind::Constant(cp) => {
+                let val = cp.value();
+                let matched = val.len() >= prefix.len()
+                    && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case);
+                self.fill_if(matched, out)
+            }
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_starts_with(prefix, self.ignore_ascii_case, out)
@@ -70,6 +76,16 @@ impl PageScan<'_> {
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.ends_with(suffix, hits))
             }
+            PageKind::Constant(cp) => {
+                let val = cp.value();
+                let matched = val.len() >= suffix.len()
+                    && bytes_eq(
+                        &val[val.len() - suffix.len()..],
+                        suffix,
+                        self.ignore_ascii_case,
+                    );
+                self.fill_if(matched, out)
+            }
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_ends_with(suffix, self.ignore_ascii_case, out)
@@ -85,8 +101,8 @@ impl PageScan<'_> {
 fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
     scan: FramedScan<'_>,
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
-    vbuf: &[Verdict],
     out: &mut [u64],
+    mut classify: impl FnMut(usize) -> Verdict,
     mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
 ) {
     let stream = sym_view.stream;
@@ -105,7 +121,7 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
                     let (acc, und) =
-                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                        classify(read_sym_tok::<IS_U8>(stream, idx)).accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
                 }
@@ -119,7 +135,7 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
                     let (acc, und) =
-                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                        classify(read_sym_tok::<IS_U8>(stream, idx)).accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
                 }
@@ -196,15 +212,15 @@ impl FramedScan<'_> {
                         SymbolWidth::U8 => scan_symbol_token_verdicts::<true, PROBE_LAST>(
                             self,
                             (table, sym_view),
-                            vbuf,
                             out,
+                            |tok| vbuf[tok],
                             check_undecided,
                         ),
                         SymbolWidth::U12 => scan_symbol_token_verdicts::<false, PROBE_LAST>(
                             self,
                             (table, sym_view),
-                            vbuf,
                             out,
+                            |tok| vbuf[tok],
                             check_undecided,
                         ),
                     }
@@ -220,6 +236,54 @@ impl FramedScan<'_> {
         ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
+        if !ignore_ascii_case && self.fp.layout.header.lex_sorted_syms() {
+            let ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } = self.fp.layout.residuals
+            else {
+                unreachable!("filter_starts_with_direct_symbol requires ResidualLayout::Symbol");
+            };
+            let sym_view = self.fp.symbol_view(payload)?;
+            let mut handled = false;
+            self.fp.with_symbol_table(symbol_table, |table| {
+                if table.has_present_bytes() && !table.present_bytes().covers(body_prefix, false) {
+                    handled = true;
+                    return;
+                }
+                let plan = table.build_lex_prefix_plan(body_prefix);
+                if plan.is_empty() {
+                    handled = true;
+                    return;
+                }
+                if !plan.overflowed() {
+                    let check = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
+                        t.early_exit_starts_with::<false>(s, toks, body_prefix)
+                    };
+                    let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
+                    match table.width() {
+                        SymbolWidth::U8 => scan_symbol_token_verdicts::<true, false>(
+                            self,
+                            (table, sym_view),
+                            out,
+                            classify,
+                            check,
+                        ),
+                        SymbolWidth::U12 => scan_symbol_token_verdicts::<false, false>(
+                            self,
+                            (table, sym_view),
+                            out,
+                            classify,
+                            check,
+                        ),
+                    }
+                    handled = true;
+                }
+            });
+            if handled {
+                return Ok(());
+            }
+        }
         self.scan_direct_symbol_affix::<false>(
             out,
             |t, v| {

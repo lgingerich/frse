@@ -1629,4 +1629,298 @@ impl SymbolTable {
             ControlFlow::Continue(()) => matched,
         }
     }
+
+    /// Build a zero-allocation `O(log M)` first-token equality plan on a strictly lex-sorted
+    /// dictionary (`FLAG_LEX_SORTED_SYMS`).
+    ///
+    /// Sound for arbitrary valid (including non-greedy/untrusted) token streams: collects every
+    /// body and `LongPrefix` symbol whose phrase is a prefix of `needle`.
+    pub(crate) fn build_lex_eq_plan(&self, needle: &[u8]) -> LexEqPlan {
+        let mut plan = LexEqPlan::empty();
+        if needle.is_empty() || self.body_count == 0 {
+            return plan;
+        }
+        let mut col = LexPrefixCollector {
+            exact_tok: &mut plan.exact_tok,
+            out: &mut plan.prefix_toks,
+            out_len: &mut plan.prefix_len,
+            out_mask: &mut plan.prefix_mask,
+            overflowed: &mut plan.overflowed,
+        };
+        let body_count = usize::from(self.body_count);
+        let body_cap = needle.len().min(usize::from(super::PHRASE_LEN_MAX));
+        collect_lex_prefixes(
+            body_count,
+            |i| self.phrase(i),
+            &needle[..body_cap],
+            (needle.len(), 0),
+            &mut col,
+        );
+        let lp_count = usize::from(self.prefix_count);
+        if lp_count > 0 && needle.len() >= super::LONG_PREFIX_LEN_MIN {
+            let lp_cap = needle.len().min(super::LONG_PREFIX_LEN_MAX);
+            collect_lex_prefixes(
+                lp_count,
+                |i| self.long_prefix(i),
+                &needle[..lp_cap],
+                (needle.len(), self.body_count),
+                &mut col,
+            );
+        }
+        plan
+    }
+
+    /// Build a zero-allocation `O(log M)` first-token `starts_with` plan on a strictly lex-sorted
+    /// dictionary (`FLAG_LEX_SORTED_SYMS`).
+    pub(crate) fn build_lex_prefix_plan(&self, prefix: &[u8]) -> LexPrefixPlan {
+        let mut plan = LexPrefixPlan::empty();
+        if prefix.is_empty() || self.body_count == 0 {
+            return plan;
+        }
+        let body_count = usize::from(self.body_count);
+        if prefix.len() <= usize::from(super::PHRASE_LEN_MAX)
+            && let Some((lo, hi)) = lex_prefix_range(body_count, |i| self.phrase(i), prefix)
+        {
+            plan.body_accept_lo = narrow(lo);
+            plan.body_accept_hi = narrow(hi);
+        }
+        let lp_count = usize::from(self.prefix_count);
+        if lp_count > 0
+            && prefix.len() <= super::LONG_PREFIX_LEN_MAX
+            && let Some((lo, hi)) = lex_prefix_range(lp_count, |i| self.long_prefix(i), prefix)
+        {
+            plan.lp_accept_lo = self.body_count + narrow::<u16, _>(lo);
+            plan.lp_accept_hi = self.body_count + narrow::<u16, _>(hi);
+        }
+        let mut ignored_exact = u16::MAX;
+        if prefix.len() > 1 {
+            let mut col = LexPrefixCollector {
+                exact_tok: &mut ignored_exact,
+                out: &mut plan.undecided_toks,
+                out_len: &mut plan.undecided_len,
+                out_mask: &mut plan.undecided_mask,
+                overflowed: &mut plan.overflowed,
+            };
+            let strict_body = (prefix.len() - 1).min(usize::from(super::PHRASE_LEN_MAX));
+            collect_lex_prefixes(
+                body_count,
+                |i| self.phrase(i),
+                &prefix[..strict_body],
+                (usize::MAX, 0),
+                &mut col,
+            );
+            if lp_count > 0 && prefix.len() > super::LONG_PREFIX_LEN_MIN {
+                let strict_lp = (prefix.len() - 1).min(super::LONG_PREFIX_LEN_MAX);
+                collect_lex_prefixes(
+                    lp_count,
+                    |i| self.long_prefix(i),
+                    &prefix[..strict_lp],
+                    (usize::MAX, self.body_count),
+                    &mut col,
+                );
+            }
+        }
+        plan
+    }
+}
+
+/// Zero-allocation `O(log M)` first-token classification plan for `eq` on lex-sorted `SymbolTable`s.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LexEqPlan {
+    exact_tok: u16,
+    prefix_mask: u64,
+    prefix_toks: [u16; 24],
+    prefix_len: u8,
+    overflowed: bool,
+}
+
+impl LexEqPlan {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self {
+            exact_tok: u16::MAX,
+            prefix_mask: 0,
+            prefix_toks: [u16::MAX; 24],
+            prefix_len: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.exact_tok == u16::MAX && self.prefix_len == 0 && !self.overflowed
+    }
+
+    #[inline(always)]
+    pub(crate) const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[inline(always)]
+    pub(crate) fn classify_tok0(&self, tok0: u16) -> Verdict {
+        if tok0 == self.exact_tok {
+            return Verdict::Accept;
+        }
+        if (self.prefix_mask & (1u64 << (tok0 & 63))) == 0 {
+            return Verdict::Reject;
+        }
+        let n = usize::from(self.prefix_len);
+        for &cand in &self.prefix_toks[..n] {
+            if tok0 == cand {
+                return Verdict::Undecided;
+            }
+        }
+        Verdict::Reject
+    }
+}
+
+/// Zero-allocation `O(log M)` first-token classification plan for `starts_with` on lex-sorted
+/// `SymbolTable`s: contiguous `[lo, hi]` accept ranges + `<= 24` strict-prefix undecided tokens.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LexPrefixPlan {
+    body_accept_lo: u16,
+    body_accept_hi: u16,
+    lp_accept_lo: u16,
+    lp_accept_hi: u16,
+    undecided_mask: u64,
+    undecided_toks: [u16; 24],
+    undecided_len: u8,
+    overflowed: bool,
+}
+
+impl LexPrefixPlan {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self {
+            body_accept_lo: u16::MAX,
+            body_accept_hi: 0,
+            lp_accept_lo: u16::MAX,
+            lp_accept_hi: 0,
+            undecided_mask: 0,
+            undecided_toks: [u16::MAX; 24],
+            undecided_len: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.body_accept_lo > self.body_accept_hi
+            && self.lp_accept_lo > self.lp_accept_hi
+            && self.undecided_len == 0
+            && !self.overflowed
+    }
+
+    #[inline(always)]
+    pub(crate) const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[inline(always)]
+    pub(crate) fn classify_tok0(&self, tok0: u16) -> Verdict {
+        if (tok0 >= self.body_accept_lo && tok0 <= self.body_accept_hi)
+            || (tok0 >= self.lp_accept_lo && tok0 <= self.lp_accept_hi)
+        {
+            return Verdict::Accept;
+        }
+        if (self.undecided_mask & (1u64 << (tok0 & 63))) == 0 {
+            return Verdict::Reject;
+        }
+        let n = usize::from(self.undecided_len);
+        for &cand in &self.undecided_toks[..n] {
+            if tok0 == cand {
+                return Verdict::Undecided;
+            }
+        }
+        Verdict::Reject
+    }
+}
+
+#[inline]
+fn lex_prefix_range<'a>(
+    count: usize,
+    phrase: impl Fn(usize) -> &'a [u8],
+    prefix: &[u8],
+) -> Option<(usize, usize)> {
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if phrase(mid) < prefix {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= count || !phrase(lo).starts_with(prefix) {
+        return None;
+    }
+    let (mut l, mut r) = (lo + 1, count);
+    while l < r {
+        let mid = l + ((r - l) >> 1);
+        if phrase(mid).starts_with(prefix) {
+            l = mid + 1;
+        } else {
+            r = mid;
+        }
+    }
+    Some((lo, l - 1))
+}
+
+struct LexPrefixCollector<'a> {
+    exact_tok: &'a mut u16,
+    out: &'a mut [u16; 24],
+    out_len: &'a mut u8,
+    out_mask: &'a mut u64,
+    overflowed: &'a mut bool,
+}
+
+fn collect_lex_prefixes<'a>(
+    count: usize,
+    phrase: impl Fn(usize) -> &'a [u8],
+    mut probe: &[u8],
+    (full_needle_len, id_base): (usize, u16),
+    col: &mut LexPrefixCollector<'_>,
+) {
+    let mut hi = count;
+    while !probe.is_empty() && hi > 0 {
+        let (mut lo, mut r) = (0usize, hi);
+        while lo < r {
+            let mid = lo + ((r - lo) >> 1);
+            if phrase(mid) <= probe {
+                lo = mid + 1;
+            } else {
+                r = mid;
+            }
+        }
+        if lo == 0 {
+            break;
+        }
+        let idx = lo - 1;
+        let ph = phrase(idx);
+        if probe.starts_with(ph) {
+            let tok_id = id_base + narrow::<u16, _>(idx);
+            if ph.len() == full_needle_len {
+                *col.exact_tok = tok_id;
+            } else if usize::from(*col.out_len) < col.out.len() {
+                col.out[usize::from(*col.out_len)] = tok_id;
+                *col.out_mask |= 1u64 << (tok_id & 63);
+                *col.out_len += 1;
+            } else {
+                *col.overflowed = true;
+                break;
+            }
+            if ph.len() <= 1 {
+                break;
+            }
+            probe = &probe[..ph.len() - 1];
+            hi = idx;
+        } else {
+            let lcp = lcp_len(ph, probe);
+            if lcp == 0 {
+                break;
+            }
+            probe = &probe[..lcp];
+            hi = idx;
+        }
+    }
 }

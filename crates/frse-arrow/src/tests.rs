@@ -310,9 +310,16 @@ fn empty_all_null_inline_cutoff_and_bounds_transitions() {
     assert!(cutoff_block.to_dictionary_string_array().unwrap().is_none());
 
     // Out-of-bounds take on WholeDictionary and Framed blocks.
-    let dict_block = codec
-        .encode_arrow(&StringArray::from(vec!["same_long_value"; 64]))
-        .unwrap();
+    let dict_vals: Vec<&str> = (0..64)
+        .map(|i| {
+            if i % 2 == 0 {
+                "same_long_value_a"
+            } else {
+                "same_long_value_b"
+            }
+        })
+        .collect();
+    let dict_block = codec.encode_arrow(&StringArray::from(dict_vals)).unwrap();
     assert_eq!(
         dict_block.as_page().anchor_mode(),
         AnchorMode::WholeDictionary

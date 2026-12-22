@@ -441,7 +441,10 @@ fn compare(saved: &str, current: &str, symbol: Option<&str>, dir: &Path) {
                     .arg(&a)
                     .arg(&b)
                     .output()
-                    .map_or_default(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+                    .map_or_else(
+                        |_| String::new(),
+                        |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+                    );
                 println!("diff of {}:", entry.name);
                 let body: Vec<&str> = diff.lines().skip(2).collect();
                 for line in body.iter().take(DIFF_LINES_MAX) {

@@ -918,7 +918,7 @@ fn emit_symbol_residual_section_inner(
         detail: "wire section exceeds 4 GiB limit",
     })?;
     builder.buf_mut()[res_start..res_start + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
-    write_indexed_packed_u32_lens(token_offsets, builder.buf_mut());
+    crate::util::tok_index::write_symbol_tok_index(token_offsets, builder.buf_mut());
     let res_len = builder.buf_mut().len() - res_start;
     if prefix_wire.saturating_add(res_len) >= ceiling_wire {
         return Ok(None);

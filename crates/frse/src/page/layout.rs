@@ -26,15 +26,17 @@
 //! │   bit   9      FLAG_HAS_CHECKSUM             (1 = trailing 4B LE CRC32C)    │
 //! │   bit   10     FLAG_HAS_CONST_PREFIX         (1 = [3] CONST_PREFIX, Framed) │
 //! │   bit   11     FLAG_SORTED_UNIQUE            (1 = strictly sorted, Framed)  │
-//! │   bit   12     reserved                      (must be 0)                    │
+//! │   bit   12     FLAG_CONSTANT                 (1 = zero-ID constant page)    │
 //! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
-//! │   bits 14..15  reserved                      (must be 0)                    │
+//! │   bit   14     FLAG_FOLDED_VALIDITY          (1 = per-64-row folded bitmap) │
+//! │   bit   15     FLAG_LEX_SORTED_SYMS          (1 = lex-sorted SymbolTable)   │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ 16..16+4*k  Compact Section Directory (k = popcount(section_mask) <= 8)     │
 //! │             [len: u32 LE; k] in ascending slot order; every present len > 0 │
 //! │             Payloads follow contiguously in ascending slot order.           │
 //! │                                                                             │
-//! │   Common:      [0] VALIDITY        Arrow LSB-first bitmap                   │
+//! │   Common:      [0] VALIDITY        Arrow LSB-first or folded 64-row bitmap  │
+//! │   Constant:    [3] CONST_PREFIX    Constant value bytes (when non-empty)    │
 //! │   WholeDict:   [1] DICT_PAGE       Embedded Framed FrsePage (depth <= 1)    │
 //! │                [2] DICT_IDS        MiniBlockIds                             │
 //! │                [3..=7]             forbidden                                │
@@ -262,9 +264,11 @@ pub(super) const FLAG_ALL_ASCII: u16 = 1 << 8;
 pub(super) const FLAG_HAS_CHECKSUM: u16 = 1 << 9;
 pub(super) const FLAG_HAS_CONST_PREFIX: u16 = 1 << 10;
 pub(super) const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
+pub(super) const FLAG_CONSTANT: u16 = 1 << 12;
 pub(super) const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
+pub(super) const FLAG_FOLDED_VALIDITY: u16 = 1 << 14;
+pub(super) const FLAG_LEX_SORTED_SYMS: u16 = 1 << 15;
 const FLAG_MODE_MASK: u16 = FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16 | FLAG_RESIDUAL_MASK;
-const FLAG_RESERVED_MASK: u16 = !0x2FFF;
 
 /// Exact byte length of the `16 + 4*k` header and compact directory for `section_count` present
 /// sections (`0..=8`).
@@ -423,6 +427,24 @@ impl BlockHeader {
     #[must_use]
     pub(super) const fn const_prefix_allows_empty(self) -> bool {
         (self.flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(super) const fn is_constant(self) -> bool {
+        (self.flags & FLAG_CONSTANT) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(super) const fn folded_validity(self) -> bool {
+        (self.flags & FLAG_FOLDED_VALIDITY) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(super) const fn lex_sorted_syms(self) -> bool {
+        (self.flags & FLAG_LEX_SORTED_SYMS) != 0
     }
 
     /// Encode this header and its compact section-length directory into `out[..header_and_dir_bytes]`.
@@ -593,6 +615,13 @@ pub(super) enum ValidatedLayout {
         dict_layout: FramedLayout,
         ids: SectionSpan,
     },
+    /// Zero-ID constant page (`FLAG_CONSTANT`): every valid row equals `value` (`[3] CONST_PREFIX`),
+    /// every NULL row (from optional `[0] VALIDITY`) is `NULL`.
+    Constant {
+        header: BlockHeader,
+        validity: Option<SectionSpan>,
+        value: SectionSpan,
+    },
     Framed(FramedLayout),
 }
 
@@ -625,7 +654,37 @@ impl ValidatedLayout {
         header: BlockHeader,
         dir: &[SectionSpan; SECTION_SLOTS],
     ) -> Result<Self, FrseError> {
-        let validity = validate_validity_slot(header, dir)?;
+        let validity = validate_validity_slot(bytes, header, dir)?;
+        if header.is_constant() {
+            require_absent_slots(
+                dir,
+                &[
+                    SLOT_SYMBOL_TABLE,
+                    SLOT_RADIX_META,
+                    SLOT_ROW_LENS,
+                    SLOT_AUX,
+                    SLOT_EXCEPTIONS,
+                    SLOT_RESIDUALS,
+                ],
+                "Constant page may only contain VALIDITY and CONST_PREFIX sections",
+            )?;
+            let value = require_present(dir[SLOT_CONST_PREFIX], "Constant page missing value")?;
+            let max_bytes = u64::from(header.num_rows) * u64::from(value.len);
+            if header.total_raw_bytes == 0
+                || u64::from(header.total_raw_bytes) > max_bytes
+                || !header.total_raw_bytes.is_multiple_of(value.len)
+                || (!header.has_nulls() && u64::from(header.total_raw_bytes) != max_bytes)
+            {
+                return Err(FrseError::CorruptBlock {
+                    detail: "Constant page total_raw_bytes inconsistent with row count and value length",
+                });
+            }
+            return Ok(Self::Constant {
+                header,
+                validity,
+                value,
+            });
+        }
         if header.anchor_mode == AnchorMode::WholeDictionary {
             return validate_whole_dictionary_layout(bytes, header, validity, dir);
         }
@@ -653,7 +712,7 @@ impl ValidatedLayout {
     #[must_use]
     pub(super) const fn header(self) -> BlockHeader {
         match self {
-            Self::WholeDictionary { header, .. } => header,
+            Self::WholeDictionary { header, .. } | Self::Constant { header, .. } => header,
             Self::Framed(layout) => layout.header,
         }
     }
@@ -662,7 +721,7 @@ impl ValidatedLayout {
     #[must_use]
     pub(super) const fn validity(self) -> Option<SectionSpan> {
         match self {
-            Self::WholeDictionary { validity, .. } => validity,
+            Self::WholeDictionary { validity, .. } | Self::Constant { validity, .. } => validity,
             Self::Framed(layout) => layout.validity,
         }
     }
@@ -683,6 +742,9 @@ impl ValidatedLayout {
                     + header.checksum_bytes()
                     + dict_layout.fixed_overhead_bytes()
             }
+            Self::Constant { header, value, .. } => {
+                header.header_and_dir_bytes() + header.checksum_bytes() + value.len as usize
+            }
             Self::Framed(layout) => layout.fixed_overhead_bytes(),
         }
     }
@@ -700,6 +762,9 @@ impl ValidatedLayout {
             } => {
                 (SectionSpan::opt_len(validity) as u64) + (dict_page.len as u64) + (ids.len as u64)
             }
+            Self::Constant {
+                validity, value, ..
+            } => (SectionSpan::opt_len(validity) as u64) + (value.len as u64),
             Self::Framed(layout) => layout.total_section_bytes(),
         }
     }
@@ -748,9 +813,6 @@ fn parse_header(bytes: &[u8]) -> Result<BlockHeader, FrseError> {
     }
     let section_mask = bytes[5];
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    if (flags & FLAG_RESERVED_MASK) != 0 {
-        return Err(FrseError::InvalidHeader);
-    }
     let is_whole_dict = (flags & FLAG_IS_WHOLE_DICT) != 0;
     let prefix_delta16 = (flags & FLAG_PREFIX_DELTA16) != 0;
     if is_whole_dict && prefix_delta16 {
@@ -779,6 +841,22 @@ fn parse_header(bytes: &[u8]) -> Result<BlockHeader, FrseError> {
     Ok(header)
 }
 
+fn validate_constant_header(header: BlockHeader) -> Result<(), FrseError> {
+    if header.num_rows == 0
+        || header.all_null()
+        || header.anchor_mode != AnchorMode::Direct
+        || header.residual_mode != ResidualMode::Empty
+        || !header.has_const_prefix()
+        || header.sorted_unique()
+        || header.const_prefix_allows_empty()
+        || header.has_exceptions()
+        || header.lex_sorted_syms()
+    {
+        return Err(FrseError::InvalidHeader);
+    }
+    Ok(())
+}
+
 fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
     let residual_mode = header.residual_mode;
     if header.all_null() && !header.has_nulls() {
@@ -803,8 +881,17 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
     if header.has_exceptions() && !is_radix_mode(residual_mode) {
         return Err(FrseError::InvalidHeader);
     }
+    if header.folded_validity() && (!header.has_nulls() || header.all_null()) {
+        return Err(FrseError::InvalidHeader);
+    }
+    if header.lex_sorted_syms() && residual_mode != ResidualMode::Symbol {
+        return Err(FrseError::InvalidHeader);
+    }
     if header.const_prefix_allows_empty() && !header.has_const_prefix() {
         return Err(FrseError::InvalidHeader);
+    }
+    if header.is_constant() {
+        return validate_constant_header(header);
     }
     match header.anchor_mode {
         AnchorMode::WholeDictionary => {
@@ -941,6 +1028,7 @@ fn require_nonempty_rows_slot(
 }
 
 fn validate_validity_slot(
+    bytes: &[u8],
     header: BlockHeader,
     dir: &[SectionSpan; SECTION_SLOTS],
 ) -> Result<Option<SectionSpan>, FrseError> {
@@ -950,12 +1038,17 @@ fn validate_validity_slot(
         "missing validity bitmap section",
         "unexpected validity section without partial nulls",
     )?;
-    if let Some(span) = validity
-        && span.len as usize != (header.num_rows as usize).div_ceil(8)
-    {
-        return Err(FrseError::CorruptBlock {
-            detail: "validity section length does not match row count",
-        });
+    if let Some(span) = validity {
+        if header.folded_validity() {
+            let _ = crate::util::bitmap::FoldedValidityView::open_trusted(
+                span.slice(bytes),
+                header.num_rows,
+            )?;
+        } else if span.len as usize != (header.num_rows as usize).div_ceil(8) {
+            return Err(FrseError::CorruptBlock {
+                detail: "validity section length does not match row count",
+            });
+        }
     }
     Ok(validity)
 }
@@ -1003,7 +1096,7 @@ fn validate_whole_dictionary_layout(
             detail: "WholeDictionary dict_page must be non-empty and FLAG_SORTED_UNIQUE",
         });
     }
-    let dict_validity = validate_validity_slot(dict_header, &dict_dir)?;
+    let dict_validity = validate_validity_slot(dict_bytes, dict_header, &dict_dir)?;
     let dict_layout = build_framed_layout(dict_header, dict_validity, &dict_dir)?;
 
     Ok(ValidatedLayout::WholeDictionary {
@@ -1499,7 +1592,9 @@ mod tests {
                 assert!(dict_layout.header.sorted_unique());
                 assert_eq!(ids.slice(&wire), b"ids!");
             }
-            ValidatedLayout::Framed(_) => panic!("expected WholeDictionary"),
+            ValidatedLayout::Framed(_) | ValidatedLayout::Constant { .. } => {
+                panic!("expected WholeDictionary")
+            }
         }
 
         let mut bad_crc = wire.clone();

@@ -79,7 +79,7 @@ pub(super) fn decode_framed_range(
     }
 }
 
-fn decode_direct_row_lz_range(
+pub(super) fn decode_direct_row_lz_range(
     lz_view: RowLzPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     cp: &[u8],
@@ -122,7 +122,7 @@ fn decode_direct_row_lz_range(
     narrow(write_off)
 }
 
-fn decode_delta16_row_lz_range(
+pub(super) fn decode_delta16_row_lz_range(
     lz_view: RowLzPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
@@ -392,7 +392,7 @@ fn copy_slop_short<S: Simd>(
     }
 }
 
-fn decode_direct_raw_range(
+pub(super) fn decode_direct_raw_range(
     raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     cp: &[u8],
@@ -451,7 +451,7 @@ fn decode_direct_raw_range(
     narrow(write_off)
 }
 
-fn decode_delta16_raw_range(
+pub(super) fn decode_delta16_raw_range(
     raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
@@ -490,7 +490,7 @@ fn decode_delta16_raw_range(
 // ================================================================================================
 
 #[inline(never)]
-fn decode_direct_symbol_range(
+pub(super) fn decode_direct_symbol_range(
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
@@ -542,6 +542,10 @@ fn decode_direct_symbol_range(
     write_off
 }
 
+/// Minimum output bytes to engage 4-way quarter-chunk parallel `Symbol` decoding (each quarter
+/// receives at least ~512 bytes so the 128B SIMD window loop dominates).
+const SYMBOL_4Q_MIN_BYTES: usize = 2048;
+
 #[inline]
 pub(super) fn decode_direct_symbol_plain<S: Simd>(
     simd: S,
@@ -553,6 +557,32 @@ pub(super) fn decode_direct_symbol_plain<S: Simd>(
 ) {
     let n = range.end - range.start;
     let total_out = row_offsets[n];
+    if !table.has_long_prefixes() && total_out as usize >= SYMBOL_4Q_MIN_BYTES && n >= 4 {
+        let offs = &row_offsets[..=n];
+        let q1 = offs.partition_point(|&off| off < total_out / 4);
+        let q2 = q1 + offs[q1..].partition_point(|&off| off < total_out / 2);
+        let q3 = q2 + offs[q2..].partition_point(|&off| off < (total_out / 4) * 3);
+        let b1 = row_offsets[q1] as usize;
+        let b2 = row_offsets[q2] as usize;
+        let b3 = row_offsets[q3] as usize;
+        let b4 = total_out as usize;
+        if b1 >= 128 && b2 - b1 >= 128 && b3 - b2 >= 128 && b4 - b3 >= 128 && b4 <= output.len() {
+            let t0 = sym_view.tok_offset_at(range.start);
+            let t1 = sym_view.tok_offset_at(range.start + q1);
+            let t2 = sym_view.tok_offset_at(range.start + q2);
+            let t3 = sym_view.tok_offset_at(range.start + q3);
+            let t4 = sym_view.tok_offset_at(range.end);
+            let (o0, rest) = output.split_at_mut(b1);
+            let (o1, rest) = rest.split_at_mut(b2 - b1);
+            let (o2, o3) = rest.split_at_mut(b3 - b2);
+            table.decode_four_quarter(
+                simd,
+                sym_view.stream,
+                [(t0..t1, o0), (t1..t2, o1), (t2..t3, o2), (t3..t4, o3)],
+            );
+            return;
+        }
+    }
     let midpoint = (total_out as usize >= SYMBOL_2H_MIN_BYTES && n >= 2)
         .then(|| {
             // Byte-balanced midpoint split over monotonic `row_offsets[..=n]` so skewed/bimodal
@@ -829,7 +859,7 @@ pub(super) struct Delta16SymSrc<'a> {
 }
 
 #[inline(never)]
-fn decode_delta16_symbol_range(
+pub(super) fn decode_delta16_symbol_range(
     src: Delta16SymSrc<'_>,
     cp: &[u8],
     range: Range<usize>,
@@ -950,7 +980,7 @@ pub(super) fn decode_delta16_symbol_lanes<S: Simd>(
 // ================================================================================================
 
 #[inline(never)]
-fn decode_direct_radix_range(
+pub(super) fn decode_direct_radix_range(
     ctx: RadixGroupCtx<'_>,
     row_lens: IndexedPackedU32<'_>,
     range: Range<usize>,
@@ -1267,7 +1297,7 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
 }
 
 #[inline(never)]
-fn decode_delta16_radix_range(
+pub(super) fn decode_delta16_radix_range(
     ctx: RadixGroupCtx<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
@@ -1383,12 +1413,12 @@ pub(in crate::page) fn decode_symbol_2h_or_span<S: Simd>(
     if dst.is_empty() {
         return;
     }
-    let tok_start = sym_view.tok_counts.offset_at(rows.start) as usize;
-    let tok_end = sym_view.tok_counts.offset_at(rows.end) as usize;
+    let tok_start = sym_view.tok_offset_at(rows.start);
+    let tok_end = sym_view.tok_offset_at(rows.end);
     if dst.len() >= SYMBOL_2H_MIN_BYTES
         && let Some((mid_row, mid_byte)) = midpoint
     {
-        let tok_mid = sym_view.tok_counts.offset_at(rows.start + mid_row) as usize;
+        let tok_mid = sym_view.tok_offset_at(rows.start + mid_row);
         assert!(
             tok_start <= tok_mid && tok_mid <= tok_end && mid_byte <= dst.len(),
             "decode_symbol_2h_or_span requires monotonic token/byte midpoint within span"

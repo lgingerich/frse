@@ -57,7 +57,7 @@ mod wire;
 
 use std::sync::OnceLock;
 
-pub(crate) use decode::read_u12_token;
+pub(crate) use decode::{InlineSymEntry, read_u12_token};
 pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
@@ -327,10 +327,7 @@ impl PartialEq for SymbolTable {
         match self.width {
             SymbolWidth::U8 => self.lens_pad == other.lens_pad && self.table16 == other.table16,
             SymbolWidth::U12 => {
-                self.u12_body_bytes == other.u12_body_bytes
-                    && self.u12_meta == other.u12_meta
-                    && self.u12_bytes[..self.u12_body_bytes as usize]
-                        == other.u12_bytes[..other.u12_body_bytes as usize]
+                (0..usize::from(self.body_count)).all(|i| self.phrase(i) == other.phrase(i))
             }
         }
     }
@@ -756,6 +753,25 @@ impl SymbolTable {
             let pi = symbol_index - body;
             (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize
         }
+    }
+
+    /// True iff both body phrases (`0..body_count`) and `LongPrefix` phrases
+    /// (`body_count..symbol_count`) are strictly lexicographically sorted (`P[i] < P[i + 1]`).
+    #[must_use]
+    pub(crate) fn is_lex_sorted(&self) -> bool {
+        let body = usize::from(self.body_count);
+        for i in 1..body {
+            if self.phrase(i - 1) >= self.phrase(i) {
+                return false;
+            }
+        }
+        let lp = usize::from(self.prefix_count);
+        for j in 1..lp {
+            if self.long_prefix(j - 1) >= self.long_prefix(j) {
+                return false;
+            }
+        }
+        true
     }
 
     /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).

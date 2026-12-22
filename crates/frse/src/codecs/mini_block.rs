@@ -2597,8 +2597,13 @@ mod tests {
             return;
         }
         let g = view.group_count();
-        let active =
-            ActiveRows::new(None, None, view.row_count(), 0..view.row_count()).expect("active");
+        let active = ActiveRows::new(
+            None,
+            crate::util::bitmap::ValidityBits::AllValid,
+            view.row_count(),
+            0..view.row_count(),
+        )
+        .expect("active");
         let mut bitmap = vec![u64::MAX; g];
 
         let target = ids[ids.len() - 1];

@@ -41,6 +41,10 @@ impl PageScan<'_> {
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.contains(needle, hits))
             }
+            PageKind::Constant(c) => self.fill_if(
+                bytes_contains(c.value(), needle, self.ignore_ascii_case),
+                out,
+            ),
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_contains(needle, self.ignore_ascii_case, out)
@@ -865,7 +869,7 @@ impl FramedScan<'_> {
             || {
                 let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
                 let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-                let total_groups = sym_view.tok_counts.group_count();
+                let total_groups = sym_view.tok_index.group_count();
                 for (g, out_word) in self.groups(out) {
                     let active = self.active_word(g);
                     if active == 0 {
@@ -873,8 +877,8 @@ impl FramedScan<'_> {
                     }
                     if cfg.init_state == 0 && !cfg.cp_contains_window && active.count_ones() > 16 {
                         let first_hit = if g + 1 < total_groups {
-                            let g_start = sym_view.tok_counts.group_cum(g) as usize;
-                            let g_end = sym_view.tok_counts.group_cum(g + 1) as usize;
+                            let g_start = sym_view.tok_index.group_tok_base(g);
+                            let g_end = sym_view.tok_index.group_tok_base(g + 1);
                             let Some(hit) = find_hit(sym_view.stream, g_start..g_end, 0) else {
                                 continue;
                             };

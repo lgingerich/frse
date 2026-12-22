@@ -19,7 +19,7 @@ use crate::codecs::radix::{
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
-use crate::util::bitmap::{is_valid_bit, validity_word, validity_word_raw};
+use crate::util::bitmap::{FoldedValidityView, ValidityBits};
 use crate::util::bytes::lcp_len;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
@@ -211,6 +211,7 @@ impl<'a> FrsePage<'a> {
         }
         match self.kind() {
             PageKind::WholeDict(wd) => wd.dict_page().is_validated_utf8(),
+            PageKind::Constant(cp) => std::str::from_utf8(cp.value()).is_ok(),
             PageKind::Framed(fp) => {
                 if fp.layout.delta16_prefix_lens.is_some() {
                     return false;
@@ -265,10 +266,15 @@ impl<'a> FrsePage<'a> {
     }
 
     /// Borrow the raw Arrow-compatible LSB-first validity bitmap (`Some` iff the page has partial
-    /// nulls: `has_nulls() && !all_null()`).
+    /// nulls stored as an uncompressed flat bitmap; `None` when non-null, all-null, or stored
+    /// with per-64-row block validity folding — use [`crate::PageDecoder::validity_range`] for any
+    /// nullable page).
     #[inline(always)]
     #[must_use]
     pub fn validity_bitmap(&self) -> Option<&'a [u8]> {
+        if self.layout.header().folded_validity() {
+            return None;
+        }
         self.layout.validity().map(|span| span.slice(self.bytes))
     }
 
@@ -285,6 +291,20 @@ impl<'a> FrsePage<'a> {
     #[must_use]
     pub const fn fixed_overhead_bytes(&self) -> usize {
         self.layout.fixed_overhead_bytes()
+    }
+
+    /// Returns the single repeated value slice when this page uses the zero-ID constant encoding
+    /// (`FLAG_CONSTANT`), or `None` for non-constant pages.
+    ///
+    /// When `Some(val)` is returned, every non-null row in the page equals `val`; check
+    /// [`Self::has_nulls`] and [`crate::PageDecoder::validity_range`] if nullable.
+    #[inline(always)]
+    #[must_use]
+    pub fn constant_value(&self) -> Option<&'a [u8]> {
+        match self.layout {
+            ValidatedLayout::Constant { value, .. } => Some(value.slice(self.bytes)),
+            ValidatedLayout::WholeDictionary { .. } | ValidatedLayout::Framed(_) => None,
+        }
     }
 
     /// Borrow a zero-copy [`WholeDictView`] if this page uses [`AnchorMode::WholeDictionary`].
@@ -309,6 +329,7 @@ impl<'a> FrsePage<'a> {
             flat,
             ids,
             validity: self.validity_bitmap(),
+            has_nulls: self.has_nulls(),
             row_count: self.row_count(),
         })
     }
@@ -327,6 +348,10 @@ impl<'a> FrsePage<'a> {
                 dict_layout,
                 ids_span: ids,
             }),
+            ValidatedLayout::Constant { value, .. } => PageKind::Constant(ConstantPage {
+                page: self,
+                value_span: value,
+            }),
             ValidatedLayout::Framed(layout) => PageKind::Framed(FramedPage {
                 bytes: self.bytes,
                 layout,
@@ -336,9 +361,12 @@ impl<'a> FrsePage<'a> {
 
     #[inline(always)]
     pub(super) fn page_validity(&self) -> PageValidity<'a> {
+        let hdr = self.layout.header();
         page_validity_from(
             self.bytes,
-            self.layout.header().all_null(),
+            hdr.all_null(),
+            hdr.folded_validity(),
+            hdr.num_rows,
             self.layout.validity(),
         )
     }
@@ -457,6 +485,7 @@ pub struct WholeDictView<'a> {
     pub(super) flat: Option<FlatDictRef<'a>>,
     pub(super) ids: MiniBlockIdsView<'a>,
     validity: Option<&'a [u8]>,
+    has_nulls: bool,
     pub(super) row_count: u32,
 }
 
@@ -609,21 +638,34 @@ impl<'a> WholeDictView<'a> {
         if len == 0 {
             return Ok(());
         }
+        if dict_count == 0 {
+            out_views.resize(out_views.len() + len, 0u128);
+            return Ok(());
+        }
         out_views.reserve(len);
         let buf_patch = u128::from(buffer_id) << 64;
         self.ids
-            .for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
-                if buffer_id == 0 {
-                    out_views.extend(chunk.iter().map(|&id| dict_views[id as usize]));
-                } else {
-                    out_views.extend(chunk.iter().map(|&id| {
-                        let view = dict_views[id as usize];
-                        if (view & 0xffff_ffff) > 12 {
-                            view | buf_patch
-                        } else {
-                            view
-                        }
-                    }));
+            .for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+                crate::codecs::mini_block::IdRangeRun::Repeat { id, count } => {
+                    let mut view = dict_views[id as usize];
+                    if buffer_id != 0 && (view & 0xffff_ffff) > 12 {
+                        view |= buf_patch;
+                    }
+                    out_views.resize(out_views.len() + count, view);
+                }
+                crate::codecs::mini_block::IdRangeRun::Slice(chunk) => {
+                    if buffer_id == 0 {
+                        out_views.extend(chunk.iter().map(|&id| dict_views[id as usize]));
+                    } else {
+                        out_views.extend(chunk.iter().map(|&id| {
+                            let view = dict_views[id as usize];
+                            if (view & 0xffff_ffff) > 12 {
+                                view | buf_patch
+                            } else {
+                                view
+                            }
+                        }));
+                    }
                 }
             });
         Ok(())
@@ -654,7 +696,17 @@ impl<'a> WholeDictView<'a> {
         self.row_count
     }
 
-    /// Optional Arrow-compatible LSB-first validity bitmap (`None` when non-nullable).
+    /// Returns `true` iff this `WholeDictionary` page contains any `NULL` rows (including pages
+    /// using per-64-row block-folded validity where [`Self::validity_bitmap`] returns `None`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_nulls(&self) -> bool {
+        self.has_nulls
+    }
+
+    /// Optional raw flat Arrow-compatible LSB-first validity bitmap (`None` when non-nullable or
+    /// when the page uses per-64-row block-folded validity — check [`Self::has_nulls`] and use
+    /// [`crate::PageDecoder::validity_range`] for any nullable page).
     #[inline(always)]
     #[must_use]
     pub const fn validity_bitmap(&self) -> Option<&'a [u8]> {
@@ -817,12 +869,22 @@ impl<'a> WholeDictView<'a> {
 fn page_validity_from(
     bytes: &[u8],
     all_null: bool,
+    folded: bool,
+    num_rows: u32,
     validity: Option<SectionSpan>,
 ) -> PageValidity<'_> {
     if all_null {
         PageValidity::AllNull
     } else if let Some(span) = validity {
-        PageValidity::Bitmap(span.slice(bytes))
+        let slice = span.slice(bytes);
+        if folded {
+            PageValidity::Folded(
+                FoldedValidityView::open_trusted(slice, num_rows)
+                    .expect("validated folded validity section"),
+            )
+        } else {
+            PageValidity::Bitmap(slice)
+        }
     } else {
         PageValidity::AllValid
     }
@@ -851,6 +913,8 @@ impl<'a> FramedPage<'a> {
         page_validity_from(
             self.bytes,
             self.layout.header.all_null(),
+            self.layout.header.folded_validity(),
+            self.layout.header.num_rows,
             self.layout.validity,
         )
     }
@@ -1011,9 +1075,29 @@ impl<'a> WholeDictPage<'a> {
     }
 }
 
+/// Borrowed `Copy` handle for a zero-ID constant page (`FLAG_CONSTANT`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConstantPage<'a> {
+    pub(super) page: FrsePage<'a>,
+    pub(super) value_span: SectionSpan,
+}
+
+impl<'a> ConstantPage<'a> {
+    #[inline(always)]
+    pub(super) fn value(self) -> &'a [u8] {
+        self.value_span.slice(self.page.bytes)
+    }
+
+    #[inline(always)]
+    pub(super) fn validity(self) -> PageValidity<'a> {
+        self.page.page_validity()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PageKind<'a> {
     WholeDict(WholeDictPage<'a>),
+    Constant(ConstantPage<'a>),
     Framed(FramedPage<'a>),
 }
 
@@ -1068,51 +1152,14 @@ impl GroupLens {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum PageValidity<'a> {
-    AllValid,
-    AllNull,
-    Bitmap(&'a [u8]),
-}
-
-impl<'a> PageValidity<'a> {
-    #[inline(always)]
-    pub(super) fn is_valid(self, row_idx: usize) -> bool {
-        match self {
-            Self::AllValid => true,
-            Self::AllNull => false,
-            Self::Bitmap(bitmap) => is_valid_bit(Some(bitmap), row_idx),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn word(self, word_index: usize, row_count: usize) -> u64 {
-        match self {
-            Self::AllValid => validity_word(None, word_index, row_count),
-            Self::AllNull => 0,
-            Self::Bitmap(bitmap) => validity_word(Some(bitmap), word_index, row_count),
-        }
-    }
-
-    /// 64-bit validity word for an in-range group `word_index` (`word_index * 64 < end <= row_count`).
-    ///
-    /// Bits past `row_count` are NOT masked off; callers always intersect with a `start..end`
-    /// range mask (`selected_word`), which clears all bits `>= end`.
-    #[inline(always)]
-    pub(super) fn word_in_range(self, word_index: usize) -> u64 {
-        match self {
-            Self::AllValid => u64::MAX,
-            Self::AllNull => 0,
-            Self::Bitmap(bitmap) => validity_word_raw(bitmap, word_index),
-        }
-    }
-}
+pub(super) type PageValidity<'a> = ValidityBits<'a>;
 
 /// Parsed `[7] RESIDUALS` layout for `ResidualMode::Symbol`:
-/// `stream_len: u32 LE` + raw symbol stream + `IndexedPackedU32` `tok_counts`.
+/// `stream_len: u32 LE` + raw symbol stream + `SymbolTokIndexView` (`block_dir` + linear-slope
+/// `local_tok_ends` + 16-byte zero pad).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SymbolPayloadView<'a> {
-    pub(super) tok_counts: IndexedPackedU32<'a>,
+    pub(super) tok_index: crate::util::tok_index::SymbolTokIndexView<'a>,
     pub(super) stream: &'a [u8],
 }
 
@@ -1121,7 +1168,7 @@ impl<'a> SymbolPayloadView<'a> {
     pub(super) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
         if num_rows == 0 {
             return Ok(Self {
-                tok_counts: IndexedPackedU32::open_trusted(&[], 0)?,
+                tok_index: crate::util::tok_index::SymbolTokIndexView::open_trusted(&[], 0)?,
                 stream: &[],
             });
         }
@@ -1141,25 +1188,32 @@ impl<'a> SymbolPayloadView<'a> {
             });
         }
         let stream = &section[size_of::<u32>()..tok_start];
-        let tok_counts = IndexedPackedU32::open_trusted(&section[tok_start..], num_rows)?;
-        Ok(Self { tok_counts, stream })
+        let tok_index = crate::util::tok_index::SymbolTokIndexView::open_trusted(
+            &section[tok_start..],
+            num_rows,
+        )?;
+        Ok(Self { tok_index, stream })
     }
 
-    /// Unpack token counts for 64-row group `g` and fill cumulative token offsets
-    /// `tok_offs[0..=glen]`, returning `glen`.
+    #[inline(always)]
+    pub(super) fn tok_span_at(&self, row_idx: usize) -> Range<usize> {
+        self.tok_index.tok_span_at(row_idx)
+    }
+
+    #[inline(always)]
+    pub(super) fn tok_offset_at(&self, row_idx: usize) -> usize {
+        self.tok_index.tok_offset_at(row_idx)
+    }
+
+    /// Unpack cumulative token offsets for 64-row group `g` into `tok_offs[0..=glen]`, returning
+    /// `glen`.
     #[inline]
     pub(super) fn unpack_group_tok_offsets(
         &self,
         g: usize,
         tok_offs: &mut [usize; PACKED_GROUP_SIZE + 1],
     ) -> usize {
-        let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-        let glen = self.tok_counts.unpack_group(g, &mut tcnt_buf);
-        tok_offs[0] = self.tok_counts.group_cum(g) as usize;
-        for i in 0..glen {
-            tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
-        }
-        glen
+        self.tok_index.unpack_group_tok_offsets(g, tok_offs)
     }
 }
 
@@ -2224,24 +2278,9 @@ impl FramedPage<'_> {
         (symbol_table, payload): (SectionSpan, SectionSpan),
     ) -> Result<SortedOutcome, FrseError> {
         let sym_view = self.symbol_view(payload)?;
-        let mut cached_g = usize::MAX;
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
         Ok(self.with_symbol_table(symbol_table, |table| {
             eval_direct_query(start_id, self.num_rows(), query, |mid, rhs, is_prefix| {
-                let row = mid as usize;
-                let g = row >> 6;
-                let lane = row & 63;
-                let range = if g == cached_g {
-                    tok_offs[lane]..tok_offs[lane + 1]
-                } else if lane == 0 {
-                    let start = sym_view.tok_counts.group_cum(g) as usize;
-                    let len = sym_view.tok_counts.value_at(row) as usize;
-                    start..start + len
-                } else {
-                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                    cached_g = g;
-                    tok_offs[lane]..tok_offs[lane + 1]
-                };
+                let range = sym_view.tok_span_at(mid as usize);
                 if is_prefix {
                     if table.early_exit_starts_with::<false>(sym_view.stream, range, rhs) {
                         Ordering::Equal
@@ -2395,25 +2434,9 @@ impl FramedPage<'_> {
         (symbol_table, payload): (SectionSpan, SectionSpan),
     ) -> Result<SortedOutcome, FrseError> {
         let sym_view = self.symbol_view(payload)?;
-        let mut cached_g = usize::MAX;
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
         Ok(self.with_symbol_table(symbol_table, |table| {
             eval_delta16_query(bounds, plens, query, |row, rhs| {
-                let g = row >> 6;
-                let lane = row & 63;
-                let range = if g == cached_g {
-                    tok_offs[lane]..tok_offs[lane + 1]
-                } else if lane == 0 {
-                    // Group-boundary leaders (`0, 64, 128, ...`) resolve in O(1) without unpacking
-                    // all 64 token counts of group `g`.
-                    let start = sym_view.tok_counts.group_cum(g) as usize;
-                    let len = sym_view.tok_counts.value_at(row) as usize;
-                    start..start + len
-                } else {
-                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                    cached_g = g;
-                    tok_offs[lane]..tok_offs[lane + 1]
-                };
+                let range = sym_view.tok_span_at(row);
                 table.early_exit_compare_lcp(sym_view.stream, range, rhs)
             })
         }))

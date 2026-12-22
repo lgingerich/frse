@@ -213,7 +213,7 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
     }
 
     // Unsupported wire format version (byte 4 != 1) must fail with InvalidHeader.
-    for bad_version in [0u8, 2u8, 255u8] {
+    for bad_version in [0u8, 2u8, 3u8, 255u8] {
         let mut wire = valid.clone();
         wire[4] = bad_version;
         assert_eq!(
@@ -311,14 +311,15 @@ fn rejects_oom_and_overflow_bombs() {
         Err(FrseError::LimitExceeded { .. })
     ));
 
-    // 4. WholeDictionary constant-run block with 100_000 identical rows stays tiny and opens in
-    //    O(1) without allocating per-row arrays.
+    // 4. Constant block with 100_000 identical rows stays tiny (zero-ID FLAG_CONSTANT) and opens
+    //    in O(1) without allocating per-row arrays.
     let many_identical = vec![b"constant_value".as_slice(); 100_000];
     let buf = FrseCodec::default().encode(&many_identical).unwrap();
-    assert_eq!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
+    assert_eq!(buf.as_page().residual_mode(), ResidualMode::Empty);
     assert!(
-        buf.compressed_bytes() < 16_000,
-        "WholeDictionary constant runs must stay tiny: {}B",
+        buf.compressed_bytes() < 64,
+        "Constant page must stay tiny: {}B",
         buf.compressed_bytes()
     );
     let roundtrip = FrseBuf::open(buf.into_inner(), &opts).unwrap();
@@ -810,7 +811,8 @@ fn rejects_delta16_symbol_with_long_prefixes() {
     let mut residuals = Vec::new();
     residuals.extend_from_slice(&1u32.to_le_bytes()); // stream_len = 1
     residuals.push(1u8); // token 0 = LongPrefix code (body_count + 0 = 1)
-    residuals.extend_from_slice(&indexed_packed_const(1)); // tok_counts = [1]
+    residuals.extend_from_slice(&indexed_packed_const(1)); // tok_index = const(1)
+    residuals.extend_from_slice(&[0u8; 16]); // SYMBOL_WIRE_TAIL_PAD
 
     // Baseline Direct + Symbol + LongPrefix is valid and decodes cleanly.
     let direct_flags = (2u16 << 2) | FLAG_ALL_ASCII;
@@ -856,7 +858,8 @@ fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
     let row_lens = indexed_packed_const(3);
     let mut residuals = Vec::new();
     residuals.extend_from_slice(&0u32.to_le_bytes()); // stream_len = 0
-    residuals.extend_from_slice(&indexed_packed_const(0)); // tok_counts = [0]
+    residuals.extend_from_slice(&indexed_packed_const(0)); // tok_index = const(0)
+    residuals.extend_from_slice(&[0u8; 16]); // SYMBOL_WIRE_TAIL_PAD
 
     // Baseline with body_count == 1 is accepted and decodes `"abc"`.
     let valid_sym_table = [1u8, 0, 0, 1, 1, b'a'];

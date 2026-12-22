@@ -56,6 +56,7 @@ impl<'a> PagePruner<'a> {
                     .sorted_binary_search(needle)
                     .map_or(true, |r| r.is_ok())
             }
+            PageKind::Constant(cp) => cp.value() == needle,
             PageKind::Framed(fp) => framed_might_match(fp, needle, false),
         }
     }
@@ -76,6 +77,7 @@ impl<'a> PagePruner<'a> {
                     .sorted_range_overlaps(lower, upper)
                     .unwrap_or(true)
             }
+            PageKind::Constant(cp) => bounds_overlap_min_max(lower, upper, cp.value(), cp.value()),
             PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
                 bounds_overlap_min_max(lower, upper, b"", b"")
             }
@@ -105,6 +107,7 @@ impl<'a> PagePruner<'a> {
                     .sorted_prefix_overlaps(prefix)
                     .unwrap_or(true)
             }
+            PageKind::Constant(cp) => cp.value().starts_with(prefix),
             PageKind::Framed(fp) => framed_might_match(fp, prefix, true),
         }
     }
@@ -124,6 +127,7 @@ impl<'a> PagePruner<'a> {
             PageKind::WholeDict(wd) => {
                 PagePruner::new(wd.dict_page()).might_contain_substring(needle)
             }
+            PageKind::Constant(cp) => cp.value().windows(needle.len()).any(|w| w == needle),
             PageKind::Framed(fp) => framed_might_contain_substring(fp, needle),
         }
     }
@@ -167,6 +171,12 @@ impl<'a> PagePruner<'a> {
                     |bounds| like_len_bounds_ok(const_len, all_ascii, bounds),
                 )
             }
+            PageKind::Constant(cp) => {
+                let matcher = super::pattern::CompiledLikeMatcher::<false>::compile(pattern);
+                fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+                    matcher.scanner(simd, self.page.is_ascii()).matches(cp.value())
+                })
+            }
             PageKind::WholeDict(wd) => {
                 if wd.dict_count() == 0 {
                     return false;
@@ -175,7 +185,7 @@ impl<'a> PagePruner<'a> {
                 let all_ascii = self.page.is_ascii();
                 let dict_const_len = match wd.dict_page().kind() {
                     PageKind::Framed(dfp) => framed_const_len(dfp),
-                    PageKind::WholeDict(_) => None,
+                    PageKind::WholeDict(_) | PageKind::Constant(_) => None,
                 };
                 eval_like_prune(
                     pattern,
@@ -301,6 +311,24 @@ fn framed_symbol_might_contain_like(
 }
 
 #[inline]
+fn symbol_first_token_might_match(
+    fp: FramedPage<'_>,
+    table: &SymbolTable,
+    body: &[u8],
+    is_prefix: bool,
+) -> bool {
+    if fp.layout.header.lex_sorted_syms() {
+        if is_prefix {
+            !table.build_lex_prefix_plan(body).is_empty()
+        } else {
+            !table.build_lex_eq_plan(body).is_empty()
+        }
+    } else {
+        table.any_first_token_matches(body)
+    }
+}
+
+#[inline]
 fn framed_symbol_matches_with_table(
     fp: FramedPage<'_>,
     cp: &[u8],
@@ -314,7 +342,8 @@ fn framed_symbol_matches_with_table(
         std::ops::ControlFlow::Continue(body) => body,
     };
     body.is_empty()
-        || (table.might_contain_bytes(body) && (is_delta16 || table.any_first_token_matches(body)))
+        || (table.might_contain_bytes(body)
+            && (is_delta16 || symbol_first_token_might_match(fp, table, body, is_prefix)))
 }
 
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
@@ -351,7 +380,7 @@ fn framed_body_might_match(fp: FramedPage<'_>, body: &[u8], is_prefix: bool) -> 
             // Under Direct, token 0 (body or LongPrefix) must also match the start of `body`.
             fp.with_symbol_table(symbol_table, |table| {
                 table.might_contain_bytes(body)
-                    && (is_delta16 || table.any_first_token_matches(body))
+                    && (is_delta16 || symbol_first_token_might_match(fp, table, body, is_prefix))
             })
         }
         _ => true,
@@ -714,6 +743,7 @@ pub(super) fn compute_min_max(page: FrsePage<'_>) -> Option<(Vec<u8>, Vec<u8>)> 
     }
     match page.kind() {
         PageKind::WholeDict(wd) => compute_min_max_whole_dict(wd),
+        PageKind::Constant(cp) => Some((cp.value().to_vec(), cp.value().to_vec())),
         PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
             Some((Vec::new(), Vec::new()))
         }
@@ -908,7 +938,7 @@ fn compute_min_max_direct_symbol(
         let mut rlens = [0u32; PACKED_GROUP_SIZE];
         let mut row_buf = Vec::new();
 
-        for g in 0..sym_view.tok_counts.group_count() {
+        for g in 0..sym_view.tok_index.group_count() {
             let mut mask = validity.word(g, row_count);
             if mask == 0 {
                 continue;

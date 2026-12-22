@@ -2,12 +2,14 @@
 //! primitives for unified `Geo-LPM-BPE` training.
 
 use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Lut, Short2Scratch};
-use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
+use super::super::{PHRASE_LEN_MAX, SymbolWidth};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, PrefixHashMatcher, fnv64_parts};
 use crate::util::{f64_to_usize, narrow, u64_to_usize};
 
 /// Empty-slot sentinel for [`PairSlot::key`].
 const PAIR_EMPTY: u32 = u32::MAX;
+/// Pair-table slot count for small `U8` stages (`<= 128` live symbols, 64 KiB L1/L2-resident).
+const PAIR_TABLE_SIZE_SMALL: usize = 8_192;
 /// Pair-table slot count for `U8` training (`32_768` slots, L2-friendly).
 const PAIR_TABLE_SIZE_U8: usize = 32_768;
 /// Pair-table slot count for `U12` training (`131_072` slots).
@@ -15,19 +17,24 @@ const PAIR_TABLE_SIZE_U12: usize = 131_072;
 /// Linear-probe steps before a pair is left uncounted for this round. Pair counts only rank
 /// merge candidates, so a dropped pair costs at most one missed merge, never correctness.
 const PAIR_TABLE_PROBES_MAX: usize = 12;
+const _: () = assert!(PAIR_TABLE_SIZE_SMALL.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U8.is_power_of_two());
 const _: () = assert!(PAIR_TABLE_SIZE_U12.is_power_of_two());
+const _: () = assert!(PAIR_TABLE_SIZE_SMALL <= PAIR_TABLE_SIZE_U8);
 const _: () = assert!(PAIR_TABLE_SIZE_U8 <= PAIR_TABLE_SIZE_U12);
 
 /// Maximum cumulative symbols (including reclaimed dead stepping stones) materialized across BPE
 /// rounds before final pruning down to `<= final_cap <= SYMBOLS_MAX`.
 pub(super) const POOL_CAP: usize = 16_384;
-/// Capacity of `FlatPhraseSet` (`2 * POOL_CAP`), keeping load factor strictly `< 50%`.
+/// Initial capacity of `FlatPhraseSet` (`512` slots, ~5 KiB); grows lazily up to `2 * POOL_CAP`.
+const DEDUP_INIT_CAPACITY: usize = 512;
+/// Maximum capacity of `FlatPhraseSet` (`2 * POOL_CAP`), keeping load factor strictly `< 50%`.
 const DEDUP_CAPACITY: usize = 2 * POOL_CAP;
 /// Sentinel symbol ID representing "no previous token" during adjacent-pair scanning (disjoint
 /// from all symbol IDs `< POOL_CAP`).
 pub(super) const TOKEN_SENTINEL: u16 = u16::MAX;
 const _: () = assert!(POOL_CAP < TOKEN_SENTINEL as usize);
+const _: () = assert!(DEDUP_INIT_CAPACITY.is_power_of_two());
 const _: () = assert!(DEDUP_CAPACITY.is_power_of_two());
 
 /// Training sample bytes budgeted per target dictionary slot (`64 * K`: `16 KiB` for `U8`, up to
@@ -139,12 +146,20 @@ impl CandidateTable {
     /// `1B` len/body-symbol + body phrase bytes).
     #[inline]
     pub(super) fn wire_len(&self) -> usize {
+        if self.spans.is_empty() {
+            return size_of::<u16>();
+        }
         let lp_wire = if self.lp_offsets.is_empty() {
             0
         } else {
             size_of::<u16>() + self.prefix_count() + self.lp_bytes.len()
         };
-        4 + lp_wire + self.spans.len() + self.bytes.len()
+        let flat_body = self.spans.len() + self.bytes.len();
+        let body_wire =
+            super::super::wire::packed_body_wire_len(self.spans.len(), flat_body, |i| {
+                self.spans[i].bytes(&self.bytes)
+            });
+        4 + lp_wire + body_wire
     }
 
     /// `true` when every phrase in `self` is a 1-byte fallback and no `LongPrefix`es exist.
@@ -225,8 +240,35 @@ impl FlatPhraseSet {
             hashes: vec![0u64; capacity_pow2],
             ids: vec![0u16; capacity_pow2],
             mask: narrow(capacity_pow2 - 1),
-            touched: Vec::with_capacity(SYMBOLS_MAX),
+            touched: Vec::with_capacity(512),
         }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = (self.hashes.len() * 2).min(DEDUP_CAPACITY);
+        assert!(
+            new_cap > self.hashes.len(),
+            "FlatPhraseSet cannot grow beyond DEDUP_CAPACITY"
+        );
+        let new_mask = new_cap - 1;
+        let mut new_hashes = vec![0u64; new_cap];
+        let mut new_ids = vec![0u16; new_cap];
+        for slot_ref in &mut self.touched {
+            let old_slot = *slot_ref as usize;
+            let h = self.hashes[old_slot];
+            let id = self.ids[old_slot];
+            let mut idx = u64_to_usize((h >> 1) & (new_mask as u64));
+            while new_hashes[idx] != 0 {
+                idx = (idx + 1) & new_mask;
+            }
+            new_hashes[idx] = h;
+            new_ids[idx] = id;
+            *slot_ref = narrow(idx);
+        }
+        self.hashes = new_hashes;
+        self.ids = new_ids;
+        self.mask = narrow(new_mask);
     }
 
     fn clear(&mut self) {
@@ -244,6 +286,9 @@ impl FlatPhraseSet {
         total_len: usize,
         table: &mut CandidateTable,
     ) -> (u16, bool) {
+        if self.touched.len() * 2 + 1 >= self.hashes.len() {
+            self.grow();
+        }
         // Hash `0` marks an empty slot, so a phrase that hashes to `0` is stored as `1`;
         // colliding phrases are still told apart by the byte comparison below.
         let hash = if hash == 0 { 1 } else { hash };
@@ -328,12 +373,12 @@ pub(super) struct PairTable {
 impl PairTable {
     fn new_u8() -> Self {
         Self {
-            slots: vec![PairSlot::EMPTY; PAIR_TABLE_SIZE_U8],
-            touched: Vec::with_capacity(POOL_CAP),
+            slots: vec![PairSlot::EMPTY; PAIR_TABLE_SIZE_SMALL],
+            touched: Vec::with_capacity(512),
             dense: false,
-            cands: Vec::with_capacity(POOL_CAP),
-            mask: narrow(PAIR_TABLE_SIZE_U8 - 1),
-            hash_shift: u32::BITS - PAIR_TABLE_SIZE_U8.trailing_zeros(),
+            cands: Vec::with_capacity(512),
+            mask: narrow(PAIR_TABLE_SIZE_SMALL - 1),
+            hash_shift: u32::BITS - PAIR_TABLE_SIZE_SMALL.trailing_zeros(),
         }
     }
 
@@ -356,7 +401,9 @@ impl PairTable {
     /// and early `U12` rounds), growing lazily to `131_072` slots once `live_count > 256`.
     pub(super) fn prepare_for_live(&mut self, live_count: usize) {
         self.clear();
-        let target_size = if live_count <= 256 {
+        let target_size = if live_count <= 128 {
+            PAIR_TABLE_SIZE_SMALL
+        } else if live_count <= 256 {
             PAIR_TABLE_SIZE_U8
         } else {
             PAIR_TABLE_SIZE_U12
@@ -610,11 +657,11 @@ impl BpeWorkspace {
             loaded: None,
             loaded_single: [u16::MAX; 256],
             pairs: PairTable::new_u8(),
-            dedup: FlatPhraseSet::new(DEDUP_CAPACITY),
-            active: CandidateTable::with_capacity(POOL_CAP * 8, POOL_CAP),
-            active_lens: Vec::with_capacity(POOL_CAP),
-            u8_stash: CandidateTable::with_capacity(256 * usize::from(PHRASE_LEN_MAX), 256),
-            symbol_counts: Vec::with_capacity(POOL_CAP),
+            dedup: FlatPhraseSet::new(DEDUP_INIT_CAPACITY),
+            active: CandidateTable::with_capacity(2048, 512),
+            active_lens: Vec::with_capacity(512),
+            u8_stash: CandidateTable::with_capacity(2048, 256),
+            symbol_counts: Vec::with_capacity(512),
         }
     }
 

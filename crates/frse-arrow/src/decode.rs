@@ -544,8 +544,25 @@ fn u32_offsets_to_i64(byte_offsets: &[u32], data_len: usize) -> OffsetBuffer<i64
 fn build_page_arrow_nulls(page: FrsePage<'_>) -> Option<NullBuffer> {
     if page.all_null() {
         Some(NullBuffer::new_null(page.row_count() as usize))
+    } else if !page.has_nulls() {
+        None
+    } else if let Some(bitmap) = page.validity_bitmap() {
+        build_arrow_nulls(Some(bitmap), page.row_count() as usize)
     } else {
-        build_arrow_nulls(page.validity_bitmap(), page.row_count() as usize)
+        let mut unpacked = Vec::new();
+        let any_null = page
+            .decode()
+            .validity_range(0..page.row_count(), &mut unpacked)
+            .expect("0..row_count is in bounds");
+        if any_null {
+            Some(NullBuffer::new(BooleanBuffer::new(
+                Buffer::from_vec(unpacked),
+                0,
+                page.row_count() as usize,
+            )))
+        } else {
+            None
+        }
     }
 }
 
