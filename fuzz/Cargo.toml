@@ -12,10 +12,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 frse = { path = "../crates/frse" }
+frse-arrow = { path = "../crates/frse-arrow" }
 
 [[bin]]
 name = "frse_page_open"
 path = "fuzz_targets/frse_page_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_mutate"
+path = "fuzz_targets/wire_mutate.rs"
 test = false
 doc = false
 bench = false

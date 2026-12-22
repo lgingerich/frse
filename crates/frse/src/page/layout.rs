@@ -1990,3 +1990,23 @@ mod tests {
         assert!(matches!(parsed, ValidatedLayout::WholeDictionary { .. }));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn validated_layout_parse_never_panics_and_bounds_spans() {
+        let bytes: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let slice = &bytes[..len];
+        if let Ok(layout) = ValidatedLayout::parse(slice) {
+            assert!(layout.total_section_bytes() <= len as u64);
+            if let Some(v) = layout.validity() {
+                assert!((v.offset as usize) + (v.len as usize) <= len);
+            }
+        }
+    }
+}

@@ -1021,3 +1021,24 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn folded_validity_validate_never_panics_and_word_safe() {
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        let num_rows: u32 = kani::any();
+        kani::assume(len <= bytes.len());
+        kani::assume(num_rows <= 64);
+        if let Ok(view) = FoldedValidityView::validate(&bytes[..len], num_rows) {
+            let w = view.word(0, num_rows as usize);
+            let r: usize = kani::any();
+            kani::assume(r < num_rows as usize);
+            assert_eq!(view.is_valid(r), ((w >> r) & 1) != 0);
+        }
+    }
+}

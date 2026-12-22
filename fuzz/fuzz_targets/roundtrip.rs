@@ -10,9 +10,9 @@
 //! inputs.
 
 use frse::{
-    CodecConfig, CompressionLevel, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder,
-    FrsePage,
+    CodecConfig, DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage,
 };
+use frse_arrow::FrsePageArrowExt;
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
 
@@ -65,13 +65,8 @@ impl Case {
         let u = &mut Unstructured::new(header);
         // First, so a seed generator can choose it by setting bit 0 of byte 0.
         let literal: bool = u.arbitrary()?;
-        let level = *u.choose(&[
-            CompressionLevel::Fast,
-            CompressionLevel::Balanced,
-            CompressionLevel::Best,
-        ])?;
         let config = CodecConfig::default()
-            .with_compression_level(level)
+            .with_whole_dictionary(u.arbitrary()?)
             .with_checksum(u.arbitrary()?);
         let offset_width = *u.choose(&[OffsetWidth::I32, OffsetWidth::U32, OffsetWidth::I64])?;
         let all_valid_bitmap = u.arbitrary()?;
@@ -214,8 +209,10 @@ fn check_buf(
     let wire = buf.as_bytes();
     assert_eq!(buf.compressed_bytes(), wire.len());
     let page = FrsePage::open(wire, options).expect("encoder output must parse");
-    page.verify_checksum()
-        .expect("encoder output must pass checksum check");
+    if case.config.checksum() {
+        page.verify_checksum()
+            .expect("encoder output must pass checksum check");
+    }
     assert_eq!(page.anchor_mode(), buf.as_page().anchor_mode());
     assert_eq!(page.residual_mode(), buf.as_page().residual_mode());
 
@@ -339,6 +336,93 @@ fn check_decodes(page: FrsePage<'_>, expected: &[Option<&[u8]>], case: &Case) {
             "decode_row_into_slice {row_id}"
         );
     }
+
+    // Pinned decoder + views parity.
+    let pinned = page
+        .into_pinned()
+        .expect("valid page must open into_pinned");
+    pinned.all(&mut output, &mut offsets);
+    assert_rows(
+        &output,
+        &offsets,
+        (0..page.row_count()).map(bytes_of),
+        "pinned_all",
+    );
+    pinned.range(start..end, &mut output, &mut offsets).unwrap();
+    assert_rows(
+        &output,
+        &offsets,
+        (start..end).map(bytes_of),
+        "pinned_range",
+    );
+    pinned
+        .indices(&case.indices, &mut output, &mut offsets)
+        .unwrap();
+    assert_rows(
+        &output,
+        &offsets,
+        case.indices.iter().map(|&row_id| bytes_of(row_id)),
+        "pinned_indices",
+    );
+
+    let (mut vdata, mut views) = (Vec::new(), Vec::new());
+    let has_ool = pinned.all_views(0, &mut vdata, &mut views);
+    assert_eq!(views.len(), expected.len());
+    let mut saw_ool = false;
+    for (i, (&v, opt)) in views.iter().zip(expected).enumerate() {
+        let want = opt.unwrap_or_default();
+        let b = v.to_le_bytes();
+        let len = u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
+        assert_eq!(len, want.len(), "pinned_all_views len row {i}");
+        if len <= 12 {
+            assert_eq!(&b[4..4 + len], want, "pinned_all_views inline row {i}");
+            assert!(b[4 + len..16].iter().all(|&x| x == 0), "inline padding row {i}");
+        } else {
+            saw_ool = true;
+            let off = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+            assert_eq!(&vdata[off..off + len], want, "pinned_all_views ool row {i}");
+            assert_eq!(&b[4..8], &want[..4], "pinned_all_views prefix row {i}");
+        }
+    }
+    assert_eq!(has_ool, saw_ool);
+
+    // Filter parity on a representative probe (first non-null row or b"a").
+    let probe = expected
+        .iter()
+        .flatten()
+        .next()
+        .copied()
+        .unwrap_or(b"a");
+    let mut bm = Vec::new();
+    page.filter().eq(probe, &mut bm).unwrap();
+    for (i, opt) in expected.iter().enumerate() {
+        let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+        assert_eq!(got, *opt == Some(probe), "filter eq row {i}");
+    }
+    let prefix = &probe[..probe.len().min(4)];
+    page.filter().starts_with(prefix, &mut bm).unwrap();
+    for (i, opt) in expected.iter().enumerate() {
+        let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+        assert_eq!(
+            got,
+            opt.is_some_and(|r| r.starts_with(prefix)),
+            "filter starts_with row {i}"
+        );
+    }
+    page.filter().contains(prefix, &mut bm).unwrap();
+    for (i, opt) in expected.iter().enumerate() {
+        let got = ((bm[i >> 6] >> (i & 63)) & 1) != 0;
+        let want = opt.is_some_and(|r| {
+            prefix.is_empty() || r.windows(prefix.len()).any(|w| w == prefix)
+        });
+        assert_eq!(got, want, "filter contains row {i}");
+    }
+
+    // Arrow adapter parity (BinaryArray & BinaryViewArray always succeed).
+    let ba = page.to_binary_array().expect("to_binary_array");
+    assert!(ba.iter().eq(expected.iter().copied()));
+    let bva = page.to_binary_view_array().expect("to_binary_view_array");
+    assert!(bva.iter().eq(expected.iter().copied()));
 }
 
 fn longest_row(expected: &[Option<&[u8]>]) -> usize {

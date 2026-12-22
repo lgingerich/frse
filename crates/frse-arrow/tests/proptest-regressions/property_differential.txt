@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0f9f1e97c5b156f67e241d4da51a6ca3a103618176951ad396183fd329f344ce # shrinks to col = [None, Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), None, Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte"), Some("thirteen_byte")], slice_off = 0, checksum = false, whole_dictionary = true
