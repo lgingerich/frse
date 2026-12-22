@@ -12,7 +12,10 @@ use super::framed::{
     decode_direct_raw_range, decode_direct_row_lz_range, decode_direct_symbol_range,
 };
 use super::gather::{checked_next_offset, gather_whole_dict_ids, precompute_gather_offsets};
-use super::single_row::{GatherViewsSink, RowTargets, decode_framed_row_from_group};
+use super::single_row::{
+    GatherViewsSink, RowTargets, decode_framed_row_from_group, decode_lz_targets,
+    decode_radix_targets, decode_raw_targets,
+};
 use super::views::{
     ViewsOut, build_flat_dict_views, decode_constant_indices_views, decode_constant_range_views,
     decode_delta16_radix_views, decode_delta16_symbol_views, decode_direct_radix_views,
@@ -33,8 +36,7 @@ use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{
     ConstantPage, FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta,
-    RadixGroupBuf, RadixGroupCtx, RadixPayloadView, RawPayloadView, SymbolPayloadView,
-    WholeDictPage,
+    RadixGroupCtx, RadixPayloadView, RawPayloadView, SymbolPayloadView, WholeDictPage,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
@@ -1032,17 +1034,17 @@ impl<'a> FrsePinnedPage<'a> {
                 row_lens,
                 plens,
                 raw_view,
-            } => {
-                decode_pinned_raw_targets(fp.const_prefix(), *row_lens, *plens, *raw_view, targets)
-            }
+            } => decode_raw_targets(fp.const_prefix(), *row_lens, *plens, *raw_view, targets),
             PinnedState::FramedSymbol(sym) => decode_pinned_symbol_targets(sym, targets),
-            PinnedState::FramedRadix(rad) => decode_pinned_radix_targets(rad, targets),
+            PinnedState::FramedRadix(rad) => {
+                decode_radix_targets(rad.ctx(), rad.row_lens, rad.plens, targets)
+            }
             PinnedState::FramedRowLz {
                 fp,
                 row_lens,
                 plens,
                 lz_view,
-            } => decode_pinned_lz_targets(fp.const_prefix(), *row_lens, *plens, *lz_view, targets),
+            } => decode_lz_targets(fp.const_prefix(), *row_lens, *plens, *lz_view, targets),
         }
     }
 }
@@ -1204,34 +1206,6 @@ fn decode_row_into_lz_direct(
     Ok(Some(len))
 }
 
-fn decode_pinned_raw_targets(
-    cp: &[u8],
-    row_lens: IndexedPackedU32<'_>,
-    plens: Option<IndexedPackedU32<'_>>,
-    raw_view: RawPayloadView<'_>,
-    targets: RowTargets<'_>,
-) {
-    let mut cached_g = usize::MAX;
-    let mut gbuf = GroupLens::new();
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
-            let _ = raw_view.unpack_group_offsets(g, row_lens, plens, &mut gbuf, &mut raw_offs);
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        decode_framed_row_from_group(
-            cp,
-            &gbuf,
-            lane,
-            dst,
-            |k, d| d.copy_from_slice(&raw_view.data[raw_offs[k]..raw_offs[k] + d.len()]),
-            |d| d.copy_from_slice(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]]),
-        );
-    });
-}
-
 fn decode_pinned_symbol_targets(sym: &PinnedFramedSymbol<'_>, targets: RowTargets<'_>) {
     let cp = sym.fp.const_prefix();
     if sym.plens.is_none() {
@@ -1295,61 +1269,6 @@ fn decode_pinned_symbol_targets(sym: &PinnedFramedSymbol<'_>, targets: RowTarget
                     d,
                 );
             },
-        );
-    });
-}
-
-fn decode_pinned_radix_targets(rad: &PinnedFramedRadix<'_>, targets: RowTargets<'_>) {
-    let ctx = rad.ctx();
-    let mut cached_g = usize::MAX;
-    let mut rbuf = RadixGroupBuf::new();
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
-            let _ = rbuf.unpack(ctx, g, rad.row_lens, rad.plens);
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        let base = g * PACKED_GROUP_SIZE;
-        decode_framed_row_from_group(
-            ctx.cp,
-            &rbuf.lens,
-            lane,
-            dst,
-            |k, d| ctx.decode_row_prefix(base + k, rbuf.spans[k], d),
-            |d| ctx.decode_row_prefix(row_idx, rbuf.spans[lane], d),
-        );
-    });
-}
-
-fn decode_pinned_lz_targets(
-    cp: &[u8],
-    row_lens: IndexedPackedU32<'_>,
-    plens: Option<IndexedPackedU32<'_>>,
-    lz_view: RowLzPayloadView<'_>,
-    targets: RowTargets<'_>,
-) {
-    let mut cached_g = usize::MAX;
-    let mut gbuf = GroupLens::new();
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
-            if let Some(p) = plens {
-                let _ = gbuf.unpack(g, row_lens, Some(p));
-            }
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        let base = g * PACKED_GROUP_SIZE;
-        decode_framed_row_from_group(
-            cp,
-            &gbuf,
-            lane,
-            dst,
-            |k, d| {
-                let _ = lz_view.decode_row_prefix(base + k, d);
-            },
-            |d| lz_view.decode_row(row_idx, d),
         );
     });
 }
