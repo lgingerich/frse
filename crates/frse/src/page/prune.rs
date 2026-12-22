@@ -13,7 +13,7 @@ use super::repr::{
 };
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
-use crate::codecs::symbol::{SymbolTable, SymbolWidth, read_packed_token};
+use crate::codecs::symbol::{SymbolTable, SymbolWidth, read_u12_token};
 use crate::util::bytes::{ByteMask, next_prefix_upper_bound};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -901,7 +901,7 @@ fn tok0_strictly_between(
     let tok0 = if is_u8 {
         usize::from(stream[tstart])
     } else {
-        read_packed_token(table.width(), stream, tstart)
+        read_u12_token(stream, tstart)
     };
     let p = table.any_phrase(tok0);
     let b0 = p[0];

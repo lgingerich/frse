@@ -21,7 +21,7 @@ pub(crate) use nfa::{NFA_PATTERN_LEN_MAX, NfaFilter};
 use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
-use super::decode::{read_packed_token, read_u12_token, unpack_u12_pair};
+use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{SymbolTable, SymbolWidth, U12_META_LEN_SHIFT, U12_META_OFF_MASK, u12_byte_offset};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::util::bytes::{ascii_lower_word, lcp_len, lcp_len_case};
@@ -313,7 +313,7 @@ impl SymbolTable {
                 u128::from_be_bytes(self.table16[symbol_index]),
                 usize::from(self.lens_pad[symbol_index]),
             ),
-            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+            SymbolWidth::U12 => {
                 let meta = self.u12_meta[symbol_index];
                 let off = (meta & U12_META_OFF_MASK) as usize;
                 let len = (meta >> U12_META_LEN_SHIFT) as usize;
@@ -1287,15 +1287,6 @@ fn try_for_each_symbol_phrase<T>(
                 visitor(symbol_table.phrase(usize::from(code)))?;
             }
         }
-        SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
-            for token_index in tokens {
-                visitor(symbol_table.phrase(read_packed_token(
-                    symbol_table.width,
-                    payload,
-                    token_index,
-                )))?;
-            }
-        }
         SymbolWidth::U12 => {
             let Range {
                 start: mut token_index,
@@ -1347,20 +1338,6 @@ fn try_for_each_symbol_phrase_reverse<T>(
         SymbolWidth::U8 => {
             for &code in payload[body_range].iter().rev() {
                 visitor(symbol_table.phrase(usize::from(code)))?;
-            }
-        }
-        SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
-            let Range {
-                start: token_start,
-                end: mut token_index,
-            } = body_range;
-            while token_index > token_start {
-                token_index -= 1;
-                visitor(symbol_table.phrase(read_packed_token(
-                    symbol_table.width,
-                    payload,
-                    token_index,
-                )))?;
             }
         }
         SymbolWidth::U12 => {

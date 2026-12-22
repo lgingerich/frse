@@ -522,21 +522,6 @@ impl FramedScan<'_> {
                     verify_group,
                 );
             }
-            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
-                let width = table.width();
-                dispatch_u12_tier!(table.table_capacity(), N => {
-                    self.run_delta16_nfa_group_loop_width::<_, false, N>(
-                        (simd, cfg),
-                        views,
-                        out,
-                        |stream, toks, state| {
-                            nfa.scan_packed_tier_find::<N>(width, stream, toks, state)
-                                .is_some()
-                        },
-                        verify_group,
-                    );
-                });
-            }
             SymbolWidth::U12 => {
                 let u12_simd = nfa.u12_simd(simd);
                 dispatch_u12_tier!(table.table_capacity(), N => {
@@ -854,21 +839,6 @@ impl FramedScan<'_> {
                     },
                     verify_row,
                 );
-            }
-            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
-                let width = cfg.table.width();
-                dispatch_u12_tier!(cfg.table.table_capacity(), N => {
-                    self.run_direct_nfa_group_loop_with::<_, false>(
-                        (simd, cfg, is_exact),
-                        (lens, sym_view),
-                        out,
-                        |stream, toks, state| {
-                            cfg.nfa
-                                .scan_packed_tier_find::<N>(width, stream, toks, state)
-                        },
-                        verify_row,
-                    );
-                });
             }
             SymbolWidth::U12 => {
                 let u12_simd = cfg.nfa.u12_simd(simd);
@@ -1244,7 +1214,7 @@ fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
             // (`hit_tok - (m - 1) ..= hit_tok`). Thus the match is guaranteed intra-row (zero
             // cross-row state) whenever `scan_start == toks.start`, `hit_tok >= toks.start + m - 1`,
             // or the hitting token itself is `START_HIT`.
-            let hit_code = super::scan::read_sym_tok::<IS_U8>(cfg.table.width(), stream, hit_tok);
+            let hit_code = super::scan::read_sym_tok::<IS_U8>(stream, hit_tok);
             let max_prev_toks = cfg.nfa.pattern_len().saturating_sub(1);
             let verified_hit = if scan_start == toks.start
                 || hit_tok >= toks.start + max_prev_toks

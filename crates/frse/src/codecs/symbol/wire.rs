@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::decode::{read_packed_token, read_u12_token, unpack_u12_pair};
+use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{
     LONG_PREFIX_LEN_MAX, LONG_PREFIX_LEN_MIN, PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable,
     SymbolWidth, U12_META_LEN_SHIFT, symbol_table_capacity, u12_byte_offset, u12_bytes_capacity,
@@ -183,14 +183,14 @@ impl SymbolTable {
     /// Overflow-checked packed payload byte length for untrusted wire inputs.
     #[inline]
     pub(crate) fn checked_payload_byte_len(&self, total_tokens: usize) -> Result<usize, FrseError> {
-        let bits = self.width.bits() as u64;
-        let bytes = (total_tokens as u64)
-            .checked_mul(bits)
-            .map(|total_bits| total_bits.div_ceil(8))
-            .and_then(|bytes_u64| usize::try_from(bytes_u64).ok())
-            .ok_or(FrseError::CorruptBlock {
-                detail: "packed symbol payload byte length overflow",
-            })?;
+        let bytes = match self.width {
+            SymbolWidth::U8 => total_tokens,
+            SymbolWidth::U12 => total_tokens.checked_add(total_tokens.div_ceil(2)).ok_or(
+                FrseError::CorruptBlock {
+                    detail: "U12 symbol payload byte length overflow",
+                },
+            )?,
+        };
         assert_eq!(
             bytes,
             self.payload_byte_len(total_tokens),
@@ -221,8 +221,8 @@ impl SymbolTable {
             "a symbol table holds at most SYMBOLS_MAX phrases"
         );
         assert!(
-            total_count <= self.width.max_symbols(),
-            "symbol codes must fit within the chosen SymbolWidth"
+            self.width != SymbolWidth::U8 || total_count <= 256,
+            "U8 symbol codes must fit in 0..256"
         );
         if prefix_count > 0 {
             assert!(
@@ -303,9 +303,6 @@ impl SymbolTable {
         let mut width_tag = match self.width {
             SymbolWidth::U8 => 0u8,
             SymbolWidth::U12 => 1u8,
-            SymbolWidth::U9 => 2u8,
-            SymbolWidth::U10 => 3u8,
-            SymbolWidth::U11 => 4u8,
         };
         if self.prefix_count > 0 {
             width_tag |= HAS_LONG_PREFIXES_FLAG;
@@ -380,9 +377,6 @@ impl SymbolTable {
         let width = match width_tag & !(HAS_LONG_PREFIXES_FLAG | SHARED_POOL_FLAG) {
             0 => SymbolWidth::U8,
             1 => SymbolWidth::U12,
-            2 => SymbolWidth::U9,
-            3 => SymbolWidth::U10,
-            4 => SymbolWidth::U11,
             _ => {
                 return Err(FrseError::InvalidTag {
                     field: "SymbolWidth",
@@ -390,7 +384,10 @@ impl SymbolTable {
                 });
             }
         };
-        let max_symbols = width.max_symbols();
+        let max_symbols = match width {
+            SymbolWidth::U8 => 256,
+            SymbolWidth::U12 => SYMBOLS_MAX,
+        };
         if body_count > max_symbols {
             return Err(FrseError::CorruptBlock {
                 detail: "symbol dictionary exceeds width symbol capacity",
@@ -529,7 +526,7 @@ impl SymbolTable {
             SymbolWidth::U8 => {
                 self.reload_u8_body(table_capacity, prev_width, prev_body_count, body);
             }
-            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+            SymbolWidth::U12 => {
                 self.reload_u12_body(table_capacity, prev_width, body);
             }
         }
@@ -780,28 +777,6 @@ impl SymbolTable {
             return Ok(0);
         }
         let mut decoded = 0u64;
-        if self.width != SymbolWidth::U12 {
-            if allow_long_prefix && self.prefix_count > 0 {
-                let code0 = read_packed_token(self.width, payload, token_index);
-                decoded += self.validate_token0_code::<CHECK_NON_ASCII>(
-                    code0,
-                    symbol_count,
-                    non_ascii_bits,
-                )?;
-                token_index += 1;
-            }
-            while token_index < token_end {
-                let code = read_packed_token(self.width, payload, token_index);
-                decoded += self.validate_body_code::<CHECK_NON_ASCII>(
-                    code,
-                    body_count,
-                    symbol_count,
-                    non_ascii_bits,
-                )?;
-                token_index += 1;
-            }
-            return Ok(decoded);
-        }
         if allow_long_prefix && self.prefix_count > 0 {
             let code0 = read_u12_token(payload, token_index);
             decoded +=
@@ -917,10 +892,10 @@ mod tests {
             Err(FrseError::CorruptBlock { .. })
         ));
 
-        // Invalid `width_tag = 5`.
+        // Invalid `width_tag = 2`.
         assert!(matches!(
-            read_wire_for_test(&[1, 0, 5, 8, 1, b'a']),
-            Err(FrseError::InvalidTag { tag: 5, .. })
+            read_wire_for_test(&[1, 0, 2, 8, 1, b'a']),
+            Err(FrseError::InvalidTag { tag: 2, .. })
         ));
 
         // 1-symbol U12 dictionary allocates the compact U12 power-of-two tier (1024 entries).
@@ -932,15 +907,11 @@ mod tests {
 
     #[test]
     fn read_wire_rejects_bad_shared_pool_and_width_overflow() {
-        // Width capacity overflow for U9 (`513 > 512`), U10 (`1025 > 1024`), U11 (`2049 > 2048`).
-        for (tag, bad_count) in [(2u8, 513u16), (3u8, 1025u16), (4u8, 2049u16)] {
-            let mut buf = bad_count.to_le_bytes().to_vec();
-            buf.extend_from_slice(&[tag, 1]);
-            assert!(matches!(
-                read_wire_for_test(&buf),
-                Err(FrseError::CorruptBlock { .. })
-            ));
-        }
+        // Width capacity overflow for U8 (`257 > 256`).
+        assert!(matches!(
+            read_wire_for_test(&[1, 1, 0, 1]),
+            Err(FrseError::CorruptBlock { .. })
+        ));
 
         // Corrupt SHARED_POOL_FLAG cases: pool_len < len_max, off + len > pool_len, non-canonical len_max.
         assert!(matches!(

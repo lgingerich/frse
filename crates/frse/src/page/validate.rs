@@ -369,18 +369,15 @@ impl<'a> ValidatedFramed<'a> {
             (SymbolWidth::U8, Some(bits)) => {
                 self.validate_symbol_rows_inner::<false, true>(sym_table, tok_index, stream, bits)
             }
-            (SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12, None) => {
-                self.validate_symbol_rows_inner::<true, false>(
-                    sym_table,
-                    tok_index,
-                    stream,
-                    &EMPTY_BITS,
-                )
+            (SymbolWidth::U12, None) => self.validate_symbol_rows_inner::<true, false>(
+                sym_table,
+                tok_index,
+                stream,
+                &EMPTY_BITS,
+            ),
+            (SymbolWidth::U12, Some(bits)) => {
+                self.validate_symbol_rows_inner::<true, true>(sym_table, tok_index, stream, bits)
             }
-            (
-                SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12,
-                Some(bits),
-            ) => self.validate_symbol_rows_inner::<true, true>(sym_table, tok_index, stream, bits),
         }
     }
 
@@ -498,10 +495,12 @@ impl<'a> ValidatedFramed<'a> {
                 detail: "Symbol stream byte length does not match total token count",
             });
         }
-        let rem_bits = ((u64::from(total_tokens)) * (sym_table.width().bits() as u64)) & 7;
-        if rem_bits != 0 && (stream[stream.len() - 1] >> rem_bits) != 0 {
+        if sym_table.width() == SymbolWidth::U12
+            && (total_tokens & 1) == 1
+            && (stream[stream.len() - 1] >> 4) != 0
+        {
             return Err(FrseError::CorruptBlock {
-                detail: "non-zero padding bits after trailing packed symbol code",
+                detail: "non-zero padding nibble after trailing U12 symbol code",
             });
         }
         self.validate_symbol_rows(&sym_table, tok_index, stream)
@@ -861,37 +860,29 @@ mod tests {
     }
 
     fn pack_codes(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
-        let w: u32 = narrow(width.bits());
-        if w == 8 {
-            return codes.iter().map(|&c| narrow::<u8, _>(c)).collect();
-        }
-        let mut out = Vec::with_capacity((codes.len() * width.bits()).div_ceil(8));
-        let mut acc = 0u64;
-        let mut bits = 0u32;
-        for &c in codes {
-            acc |= (c as u64) << bits;
-            bits += w;
-            while bits >= 8 {
-                out.push((acc & 0xFF) as u8);
-                acc >>= 8;
-                bits -= 8;
+        match width {
+            SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
+            SymbolWidth::U12 => {
+                let mut out = Vec::new();
+                let mut it = codes.iter().copied();
+                while let Some(c0) = it.next() {
+                    if let Some(c1) = it.next() {
+                        out.push(narrow::<u8, _>(c0 & 0xFF));
+                        out.push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
+                        out.push(narrow::<u8, _>(c1 >> 4));
+                    } else {
+                        out.push(narrow::<u8, _>(c0 & 0xFF));
+                        out.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
+                    }
+                }
+                out
             }
         }
-        if bits > 0 {
-            out.push((acc & 0xFF) as u8);
-        }
-        out
     }
 
     #[test]
     fn validate_symbol_rows_all_ascii_fast_path_and_unused_non_ascii_phrase() {
-        for width in [
-            SymbolWidth::U8,
-            SymbolWidth::U9,
-            SymbolWidth::U10,
-            SymbolWidth::U11,
-            SymbolWidth::U12,
-        ] {
+        for width in [SymbolWidth::U8, SymbolWidth::U12] {
             let mut row_lens_wire = Vec::new();
             // 3 rows: len 3 ("abc"), len 0 (""), len 5 ("defab")
             write_indexed_packed_u32_lens(&[0, 3, 3, 8], &mut row_lens_wire);

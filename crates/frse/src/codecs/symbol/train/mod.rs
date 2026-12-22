@@ -935,11 +935,11 @@ fn run_u12_and_select<'a>(
     };
     let u12_outcome = train_slot_stage(bpe, short2, TableSlot::Active, train, ctx);
 
-    let active_width = SymbolWidth::for_symbol_count(bpe.active.total_symbol_count());
-    let active_fits_u8 = active_width == SymbolWidth::U8;
-    let active_cand = SelectedTable {
-        slot: TableSlot::Active,
-        width: active_width,
+    let active_fits_u8 = bpe.active.total_symbol_count() <= 256;
+    let active_cand = if active_fits_u8 {
+        SelectedTable::ACTIVE_U8
+    } else {
+        SelectedTable::ACTIVE_U12
     };
     let active_total_est = match u12_outcome {
         StageTokens::Eval(eval_tokens) => wire_estimate(
@@ -968,7 +968,7 @@ fn run_u12_and_select<'a>(
         active_total_est,
         usize::from(ctx.schedule.margin_percent),
     ) {
-        active_cand
+        SelectedTable::ACTIVE_U12
     } else {
         SelectedTable::U8_STASH
     }
@@ -1282,7 +1282,7 @@ fn build_symbol_table_from_ordered(
                 (lp_offsets, lp_bytes),
             ))
         }
-        SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+        SymbolWidth::U12 => {
             let mut u12_meta = vec![0u32; table_capacity];
             let mut u12_bytes = if table_capacity == 0 {
                 Vec::new()
@@ -1300,9 +1300,10 @@ fn build_symbol_table_from_ordered(
                 off += phrase_len;
                 len_max = len_max.max(len_u8);
             }
-            Arc::new(SymbolTable::new_packed(
-                width,
-                (u12_meta, u12_bytes, narrow(off)),
+            Arc::new(SymbolTable::new_u12(
+                u12_meta,
+                u12_bytes,
+                narrow(off),
                 narrow(body_count),
                 len_max,
                 (lp_offsets, lp_bytes),

@@ -75,6 +75,10 @@ impl SelectedTable {
         slot: TableSlot::Active,
         width: SymbolWidth::U8,
     };
+    pub(super) const ACTIVE_U12: Self = Self {
+        slot: TableSlot::Active,
+        width: SymbolWidth::U12,
+    };
 }
 
 /// Self-contained candidate phrase dictionary stored as a flat byte arena, phrase spans,

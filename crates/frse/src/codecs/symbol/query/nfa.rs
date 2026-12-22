@@ -5,8 +5,9 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, SimdBase, SimdMask, mask8x16, mask16x8, prelude::*, u8x16, u16x8};
 
+#[cfg(test)]
 use crate::codecs::symbol::SymbolWidth;
-use crate::codecs::symbol::decode::{read_packed_token, read_u12_token, unpack_u12_pair};
+use crate::codecs::symbol::decode::{read_u12_token, unpack_u12_pair};
 use crate::codecs::symbol::{SymbolTable, u12_byte_offset};
 use crate::util::slop::padded_tail_copy;
 use crate::util::{narrow, u64_to_usize};
@@ -1221,42 +1222,6 @@ impl NfaFilter {
 
     /// Scan compressed symbol token range `tokens` starting from `init_state` and return the
     /// token offset of the first hit (relative to `payload` token 0), or `None` if no hit occurs.
-    /// Fast NFA scan over arbitrary bit-packed `SymbolWidth` (`U9 | U10 | U11`) streams with
-    /// `PHRASE_HAS_FIRST_BYTE_BIT` dead-token skipping.
-    #[inline]
-    #[must_use]
-    pub(crate) fn scan_packed_tier_find<const N: usize>(
-        &self,
-        width: SymbolWidth,
-        payload: &[u8],
-        tokens: Range<usize>,
-        mut state: u32,
-    ) -> Option<usize> {
-        if self.pattern_len == 0 {
-            return Some(tokens.start);
-        }
-        if tokens.is_empty() || (state == 0 && self.no_start_symbols) {
-            return None;
-        }
-        let Some(nfa_masks) = self.nfa_masks.first_chunk::<N>() else {
-            unreachable!("NFA table size matches dispatched power-of-two tier");
-        };
-        let mask = N - 1;
-        for ti in tokens {
-            let code = read_packed_token(width, payload, ti) & mask;
-            let m = nfa_masks[code];
-            if state == 0 && (m & PHRASE_HAS_FIRST_BYTE_BIT) == 0 {
-                continue;
-            }
-            let mut hit = 0u32;
-            Self::step(m, &mut state, &mut hit);
-            if hit != 0 {
-                return Some(ti);
-            }
-        }
-        None
-    }
-
     #[cfg(test)]
     #[inline]
     #[must_use]
@@ -1271,11 +1236,6 @@ impl NfaFilter {
             SymbolWidth::U8 => self
                 .scan_u8_find(&payload[tokens.start..tokens.end], init_state)
                 .map(|rel| tokens.start + rel),
-            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
-                dispatch_u12_tier!(symbol_table.table_capacity(), N => {
-                    self.scan_packed_tier_find::<N>(symbol_table.width, payload, tokens, init_state)
-                })
-            }
             SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
                 self.scan_u12_tier_short_find::<N>(payload, tokens, init_state)
             }),
@@ -1307,17 +1267,15 @@ impl NfaFilter {
                 (start_pos, target_pos, 0),
                 (state, state_at, &mut dirty_hi, match_end),
             ),
-            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
-                dispatch_u12_tier!(symbol_table.table_capacity(), N => {
-                    self.step_tokens_prefix_width::<false, N>(
-                        symbol_table,
-                        payload,
-                        tokens,
-                        (start_pos, target_pos, 0),
-                        (state, state_at, &mut dirty_hi, match_end),
-                    )
-                })
-            }
+            SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
+                self.step_tokens_prefix_width::<false, N>(
+                    symbol_table,
+                    payload,
+                    tokens,
+                    (start_pos, target_pos, 0),
+                    (state, state_at, &mut dirty_hi, match_end),
+                )
+            }),
         }
     }
 
@@ -1350,7 +1308,7 @@ impl NfaFilter {
             let code = if IS_U8 {
                 usize::from(payload[tok_idx]) & code_mask
             } else {
-                read_packed_token(symbol_table.width, payload, tok_idx) & code_mask
+                read_u12_token(payload, tok_idx) & code_mask
             };
             let mask = nfa_masks[code];
             let plen = symbol_table.any_phrase_len_width::<IS_U8>(code);

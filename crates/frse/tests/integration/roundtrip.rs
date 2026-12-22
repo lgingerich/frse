@@ -25,12 +25,10 @@ fn symbol_info(buf: &FrseBuf<Vec<u8>>) -> (u16, SymbolWidth) {
     } else {
         0
     };
-    let width = match width_tag & 0x3F {
-        1 => SymbolWidth::U12,
-        2 => SymbolWidth::U9,
-        3 => SymbolWidth::U10,
-        4 => SymbolWidth::U11,
-        _ => SymbolWidth::U8,
+    let width = if (width_tag & 0x3F) == 1 {
+        SymbolWidth::U12
+    } else {
+        SymbolWidth::U8
     };
     (body_count + prefix_count, width)
 }
@@ -759,7 +757,7 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
         .unwrap();
     assert_eq!(direct_block.as_page().anchor_mode(), AnchorMode::Direct);
     assert_eq!(direct_block.as_page().residual_mode(), ResidualMode::Symbol);
-    assert_ne!(symbol_info(&direct_block).1, SymbolWidth::U8);
+    assert_eq!(symbol_info(&direct_block).1, SymbolWidth::U12);
     verify_block_roundtrip_and_queries(&direct_block, &direct_refs);
 
     let direct_page = direct_block.as_page();
@@ -803,7 +801,7 @@ fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
         stride8_block.as_page().residual_mode(),
         ResidualMode::Symbol
     );
-    assert_ne!(symbol_info(&stride8_block).1, SymbolWidth::U8);
+    assert_eq!(symbol_info(&stride8_block).1, SymbolWidth::U12);
     verify_block_roundtrip_and_queries(&stride8_block, &url_refs);
     let stride8_page = stride8_block.as_page();
     assert!(stride8_page.rows().eq(11, &sample0).unwrap());
@@ -1030,7 +1028,7 @@ fn codec_config_max_symbols_bounds_sym_width() {
     let block_u12 = FrseCodec::default().encode(&rows).unwrap();
     assert_eq!(block_u12.as_page().residual_mode(), ResidualMode::Symbol);
     let (u12_count, u12_width) = symbol_info(&block_u12);
-    assert_ne!(u12_width, SymbolWidth::U8);
+    assert_eq!(u12_width, SymbolWidth::U12);
     assert!(u12_count > 256);
     verify_block_roundtrip_and_queries(&block_u12, &rows);
 }

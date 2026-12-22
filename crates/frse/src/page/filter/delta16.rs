@@ -374,7 +374,7 @@ fn eval_tok0_ord_lcp<const IS_U8: bool>(
     bound: &[u8],
 ) -> (Ordering, usize) {
     if !tok0.is_empty() && toks.start < toks.end {
-        let v = tok0[read_sym_tok::<IS_U8>(table.width(), stream, toks.start)];
+        let v = tok0[read_sym_tok::<IS_U8>(stream, toks.start)];
         if v < TOK0_ORD_GT_BASE {
             return (Ordering::Less, usize::from(v));
         }
@@ -448,8 +448,7 @@ impl<const IS_U8: bool> Delta16GroupOps for Delta16SymbolGroup<'_, IS_U8> {
     ) -> usize {
         let toks = self.tok_offs[lane]..self.tok_offs[lane + 1];
         if !self.tok0_lo.is_empty() && toks.start < toks.end {
-            let v =
-                self.tok0_lo[read_sym_tok::<IS_U8>(self.table.width(), self.stream, toks.start)];
+            let v = self.tok0_lo[read_sym_tok::<IS_U8>(self.stream, toks.start)];
             if v < TOK0_LCP_MATCHED {
                 return usize::from(v);
             }
@@ -650,7 +649,6 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
 #[inline(always)]
 fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
     mut active: u64,
-    width: SymbolWidth,
     stream: &[u8],
     verdicts: &[Verdict],
     tok_offs: &[usize; PACKED_GROUP_SIZE + 1],
@@ -661,7 +659,7 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
         for lane in 0..PACKED_GROUP_SIZE {
             let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
             let (acc, und) = if ts < te {
-                verdicts[read_sym_tok::<IS_U8>(width, stream, te - 1)].accept_undecided_bits()
+                verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
             } else {
                 (0, 1)
             };
@@ -675,7 +673,7 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
         active &= active - 1;
         let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
         let (acc, und) = if ts < te {
-            verdicts[read_sym_tok::<IS_U8>(width, stream, te - 1)].accept_undecided_bits()
+            verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
         } else {
             (0, 1)
         };
@@ -797,10 +795,7 @@ impl FramedScan<'_> {
                                     query,
                                     out,
                                 ),
-                                SymbolWidth::U9
-                                | SymbolWidth::U10
-                                | SymbolWidth::U11
-                                | SymbolWidth::U12 => self
+                                SymbolWidth::U12 => self
                                     .scan_delta16_between_symbol_width::<false>(
                                         (lens, plens, sym_view),
                                         (table, tok0_lo, tok0_hi),
@@ -970,10 +965,7 @@ impl FramedScan<'_> {
                                 (len_range, target),
                                 out,
                             ),
-                        SymbolWidth::U9
-                        | SymbolWidth::U10
-                        | SymbolWidth::U11
-                        | SymbolWidth::U12 => self
+                        SymbolWidth::U12 => self
                             .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, false>(
                                 (lens, plens, sym_view),
                                 (table, tok0_lcp),
@@ -1105,7 +1097,6 @@ impl FramedScan<'_> {
             let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
             let (mut bits, undecided) = scan_ends_with_delta16_symbol_verdicts::<IS_U8>(
                 active,
-                table.width(),
                 sym_view.stream,
                 verdicts,
                 &tok_offs,
@@ -1150,10 +1141,7 @@ impl FramedScan<'_> {
                                 (table, verdicts, cp, suffix, min_rlen),
                                 out,
                             ),
-                        SymbolWidth::U9
-                        | SymbolWidth::U10
-                        | SymbolWidth::U11
-                        | SymbolWidth::U12 => self
+                        SymbolWidth::U12 => self
                             .scan_ends_with_delta16_symbol_width::<IGNORE_ASCII_CASE, false>(
                                 (lens, plens, sym_view),
                                 (table, verdicts, cp, suffix, min_rlen),
