@@ -1,6 +1,6 @@
 //! Two-stage FRSE page encoding pipeline ([`FrseEncoder`], [`FrseCodec::encode`],
 //! [`FrseCodec::encode_with`]) emitting the compact `16 + 4*k`-byte directory-indexed `FRSE`
-//! (`version = 2`) wire format directly into [`FrseBuf<Vec<u8>>`] or a caller-owned `Vec<u8>`.
+//! (`version = 1`) wire format directly into [`FrseBuf<Vec<u8>>`] or a caller-owned `Vec<u8>`.
 //!
 //! Submodules (strictly acyclic DAG):
 //! - [`wire_cost`]: Single-source-of-truth wire-length formulas, block-sizing constants, and

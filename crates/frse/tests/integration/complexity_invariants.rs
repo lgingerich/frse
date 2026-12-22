@@ -209,7 +209,7 @@ fn whole_dictionary_forged_anchor_count_bomb_rejected_by_page() {
     // Minimal embedded Framed DICT_PAGE claiming num_rows = u32::MAX, SORTED_UNIQUE (bit 11).
     let mut dict_page = vec![0u8; 20];
     dict_page[0..4].copy_from_slice(b"FRSE");
-    dict_page[4] = 2; // version
+    dict_page[4] = 1; // version
     dict_page[5] = 1 << 4; // SLOT_ROW_LENS only
     dict_page[6..8].copy_from_slice(&(1u16 << 11).to_le_bytes()); // Direct + Empty + SORTED_UNIQUE
     dict_page[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // forged dict_count = u32::MAX
@@ -221,7 +221,7 @@ fn whole_dictionary_forged_anchor_count_bomb_rejected_by_page() {
     // Outer WholeDictionary page: section_mask = (1<<1) | (1<<2) = 0x06, header+dir = 16 + 8 = 24B.
     let mut wire = vec![0u8; 24];
     wire[0..4].copy_from_slice(b"FRSE");
-    wire[4] = 2; // version
+    wire[4] = 1; // version
     wire[5] = (1 << 1) | (1 << 2); // SLOT_DICT_PAGE | SLOT_DICT_IDS
     wire[6..8].copy_from_slice(&1u16.to_le_bytes()); // FLAG_IS_WHOLE_DICT
     wire[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_rows = 1

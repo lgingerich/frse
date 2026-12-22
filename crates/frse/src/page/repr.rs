@@ -91,7 +91,7 @@ thread_local! {
         const { Cell::new(None) };
 }
 
-/// Zero-copy borrowed view over an `FRSE` (`version = 2`) directory-indexed block (`&'a [u8]`).
+/// Zero-copy borrowed view over an `FRSE` (`version = 1`) directory-indexed block (`&'a [u8]`).
 ///
 /// Opens with full zero-allocation canonical validation via [`Self::open`], or in `O(1)` (~15 ns)
 /// for integrity-verified storage via [`Self::open_trusted`] (with optional hardware CRC32C check

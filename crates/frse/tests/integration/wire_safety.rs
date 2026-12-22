@@ -212,8 +212,8 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         );
     }
 
-    // Unsupported wire format version (byte 4 != 2) must fail with InvalidHeader.
-    for bad_version in [0u8, 1u8, 3u8, 255u8] {
+    // Unsupported wire format version (byte 4 != 1) must fail with InvalidHeader.
+    for bad_version in [0u8, 2u8, 3u8, 255u8] {
         let mut wire = valid.clone();
         wire[4] = bad_version;
         assert_eq!(
@@ -770,7 +770,7 @@ fn build_frse_v1_page(
     }
     let mut out = Vec::new();
     out.extend_from_slice(b"FRSE");
-    out.push(2u8);
+    out.push(1u8);
     out.push(section_mask);
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&num_rows.to_le_bytes());

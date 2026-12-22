@@ -1519,7 +1519,7 @@ fn whole_dictionary_unreferenced_non_utf8_dict_entry_succeeds_for_string_decoder
     let ids_bytes = [2u8, 0x03, 0, 0, 0, 0];
     let mut canonical = Vec::new();
     canonical.extend_from_slice(b"FRSE");
-    canonical.push(2);
+    canonical.push(1);
     canonical.push((1 << 1) | (1 << 2));
     canonical.extend_from_slice(&1u16.to_le_bytes());
     canonical.extend_from_slice(&64u32.to_le_bytes());
@@ -1992,7 +1992,7 @@ fn build_all_zero_id_whole_dict_page(
     ids_bytes.resize(4 + num_groups * 2, 0u8);
     let mut canonical = Vec::new();
     canonical.extend_from_slice(b"FRSE");
-    canonical.push(2);
+    canonical.push(1);
     canonical.push((1 << 1) | (1 << 2));
     canonical.extend_from_slice(&1u16.to_le_bytes());
     canonical.extend_from_slice(&num_rows.to_le_bytes());
@@ -2264,7 +2264,7 @@ fn build_forged_whole_dict_page_with_const_ids(
     }
     let mut wire = Vec::new();
     wire.extend_from_slice(b"FRSE");
-    wire.push(2);
+    wire.push(1);
     wire.push((1 << 1) | (1 << 2));
     wire.extend_from_slice(&1u16.to_le_bytes()); // FLAG_WHOLE_DICT
     wire.extend_from_slice(&num_rows.to_le_bytes());

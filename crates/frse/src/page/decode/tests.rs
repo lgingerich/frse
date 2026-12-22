@@ -1161,7 +1161,7 @@ fn phase2_folded_validity_constant_and_lex_sorted_rejections() {
         | crate::page::layout::FLAG_LEX_SORTED_SYMS;
     let mut wire = Vec::new();
     wire.extend_from_slice(b"FRSE");
-    wire.push(2);
+    wire.push(1);
     wire.push((1 << 1) | (1 << 4) | (1 << 7));
     wire.extend_from_slice(&flags.to_le_bytes());
     wire.extend_from_slice(&1u32.to_le_bytes());

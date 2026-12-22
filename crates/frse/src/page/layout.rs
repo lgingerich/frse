@@ -58,7 +58,7 @@ use crate::errors::FrseError;
 use crate::util::{narrow, u64_to_usize};
 
 const WIRE_MAGIC: [u8; 4] = *b"FRSE";
-const WIRE_VERSION: u8 = 2;
+const WIRE_VERSION: u8 = 1;
 
 /// Rows per in-stream `Delta16` restart group (`16` rows, dividing `PACKED_GROUP_SIZE = 64`
 /// evenly into 4 independent quarters).
