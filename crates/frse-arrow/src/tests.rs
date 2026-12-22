@@ -2346,3 +2346,47 @@ fn open_trusted_compacted_view_cache_rejects_oob_and_u32_max_sentinel() {
         ));
     }
 }
+
+/// Regression test: `FLAG_CONSTANT` pages with an out-of-line (`> 12B`) value and `>= 2` valid
+/// rows share a single backing copy at `offset = 0` in `PageDecoder::*_views`; `frse-arrow`'s
+/// debug view-layout validator must accept shared constant views across full, range, take, and
+/// mask `*view_array` decoders (with and without NULLs, and with multibyte UTF-8).
+#[test]
+fn constant_page_out_of_line_views_roundtrip_without_debug_panic() {
+    let codec = FrseCodec::default();
+    for val in ["thirteen_byte", "constant_multibyte_café_🦀_payload"] {
+        let with_nulls: Vec<Option<&str>> = (0..16).map(|i| (i % 5 != 0).then_some(val)).collect();
+        let all_valid: Vec<Option<&str>> = vec![Some(val); 16];
+        for expected in [&with_nulls, &all_valid] {
+            let buf = codec
+                .encode_arrow(&StringArray::from(expected.clone()))
+                .unwrap();
+            assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
+            assert_eq!(buf.as_page().residual_mode(), frse::ResidualMode::Empty);
+
+            assert_string_views_match(&buf.to_string_view_array().unwrap(), expected);
+            assert_eq!(buf.to_binary_view_array().unwrap().len(), expected.len());
+            assert_string_views_match(
+                &buf.range_to_string_view_array(0..10).unwrap(),
+                &expected[0..10],
+            );
+            let take_ids = [15u32, 0, 1, 1, 5];
+            let take_exp: Vec<Option<&str>> =
+                take_ids.iter().map(|&i| expected[i as usize]).collect();
+            assert_string_views_match(
+                &buf.take_to_string_view_array(&take_ids).unwrap(),
+                &take_exp,
+            );
+            let mask = [0b1011_0111u64];
+            let mask_exp: Vec<Option<&str>> = (0..expected.len())
+                .filter(|&i| ((mask[0] >> i) & 1) != 0)
+                .map(|i| expected[i])
+                .collect();
+            assert_string_views_match(&buf.mask_to_string_view_array(&mask).unwrap(), &mask_exp);
+            assert_eq!(
+                buf.mask_to_binary_view_array(&mask).unwrap().len(),
+                mask_exp.len()
+            );
+        }
+    }
+}
