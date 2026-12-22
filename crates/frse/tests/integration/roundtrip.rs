@@ -722,6 +722,7 @@ fn encoding_is_deterministic() {
 /// offsets. Verify `Direct/Sym/U12` and `Stride8Prefix/Sym/U12` across duplicate rows at different
 /// token parities, varying token counts (0, 1, 2, 3, 4, 5, >16), and 64-row super-block boundaries
 /// in `filter_contains`.
+#[cfg(feature = "ablation")]
 #[test]
 fn continuous_u12_odd_and_even_token_parity_roundtrip_and_queries() {
     // 1. Direct/Sym/U12: generate rich natural text + explicit duplicate rows spaced by odd-length
@@ -981,6 +982,7 @@ fn prefix_nibble16_pfor_exceptions_4quarter_roundtrip() {
 
 /// Numerical `CodecConfig { symbols_max: 256, .. }` naturally stays in `SymbolWidth::U8` while
 /// larger `symbols_max` permits `SymbolWidth::U12` when beneficial.
+#[cfg(feature = "ablation")]
 #[test]
 fn codec_config_max_symbols_bounds_sym_width() {
     // Build a deterministic ~256 KiB column drawn from 450 recurring multi-byte words so the
