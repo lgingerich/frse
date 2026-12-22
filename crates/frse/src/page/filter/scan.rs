@@ -780,7 +780,7 @@ impl<'a> PageScan<'a> {
         let ids = wd.ids_view()?;
         let active = ActiveRows::new(
             self.scope.selection_mask,
-            wd.page.page_validity().as_validity_bits(),
+            wd.page.page_validity(),
             wd.page.row_count(),
             self.scope.start..self.scope.end,
         )?;

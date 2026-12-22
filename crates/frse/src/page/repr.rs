@@ -19,9 +19,7 @@ use crate::codecs::radix::{
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
-use crate::util::bitmap::{
-    FoldedValidityView, ValidityBits, is_valid_bit, validity_word, validity_word_raw,
-};
+use crate::util::bitmap::{FoldedValidityView, ValidityBits};
 use crate::util::bytes::lcp_len;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
@@ -1154,59 +1152,7 @@ impl GroupLens {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum PageValidity<'a> {
-    AllValid,
-    AllNull,
-    Bitmap(&'a [u8]),
-    Folded(FoldedValidityView<'a>),
-}
-
-impl<'a> PageValidity<'a> {
-    #[inline(always)]
-    pub(super) const fn as_validity_bits(self) -> ValidityBits<'a> {
-        match self {
-            Self::AllValid => ValidityBits::AllValid,
-            Self::AllNull => ValidityBits::AllNull,
-            Self::Bitmap(b) => ValidityBits::Flat(b),
-            Self::Folded(fv) => ValidityBits::Folded(fv),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn is_valid(self, row_idx: usize) -> bool {
-        match self {
-            Self::AllValid => true,
-            Self::AllNull => false,
-            Self::Bitmap(bitmap) => is_valid_bit(Some(bitmap), row_idx),
-            Self::Folded(fv) => fv.is_valid(row_idx),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn word(self, word_index: usize, row_count: usize) -> u64 {
-        match self {
-            Self::AllValid => validity_word(None, word_index, row_count),
-            Self::AllNull => 0,
-            Self::Bitmap(bitmap) => validity_word(Some(bitmap), word_index, row_count),
-            Self::Folded(fv) => fv.word(word_index, row_count),
-        }
-    }
-
-    /// 64-bit validity word for an in-range group `word_index` (`word_index * 64 < end <= row_count`).
-    ///
-    /// Bits past `row_count` are NOT masked off; callers always intersect with a `start..end`
-    /// range mask (`selected_word`), which clears all bits `>= end`.
-    #[inline(always)]
-    pub(super) fn word_in_range(self, word_index: usize) -> u64 {
-        match self {
-            Self::AllValid => u64::MAX,
-            Self::AllNull => 0,
-            Self::Bitmap(bitmap) => validity_word_raw(bitmap, word_index),
-            Self::Folded(fv) => fv.word_in_range(word_index),
-        }
-    }
-}
+pub(super) type PageValidity<'a> = ValidityBits<'a>;
 
 /// Parsed `[7] RESIDUALS` layout for `ResidualMode::Symbol`:
 /// `stream_len: u32 LE` + raw symbol stream + `SymbolTokIndexView` (`block_dir` + linear-slope

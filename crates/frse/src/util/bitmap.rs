@@ -510,13 +510,48 @@ pub(crate) fn try_write_folded_validity(bitmap: &[u8], num_rows: usize, out: &mu
     true
 }
 
-/// Borrowed validity source passed into [`ActiveRows`].
+/// Borrowed validity source shared across page views, decoders, and [`ActiveRows`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ValidityBits<'a> {
     AllValid,
     AllNull,
-    Flat(&'a [u8]),
+    Bitmap(&'a [u8]),
     Folded(FoldedValidityView<'a>),
+}
+
+impl ValidityBits<'_> {
+    #[inline(always)]
+    pub(crate) fn is_valid(self, row_idx: usize) -> bool {
+        match self {
+            Self::AllValid => true,
+            Self::AllNull => false,
+            Self::Bitmap(bitmap) => is_valid_bit(Some(bitmap), row_idx),
+            Self::Folded(fv) => fv.is_valid(row_idx),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn word(self, word_index: usize, row_count: usize) -> u64 {
+        match self {
+            Self::AllValid => validity_word(None, word_index, row_count),
+            Self::AllNull => 0,
+            Self::Bitmap(bitmap) => validity_word(Some(bitmap), word_index, row_count),
+            Self::Folded(fv) => fv.word(word_index, row_count),
+        }
+    }
+
+    /// 64-bit validity word for an in-range group `word_index` (`word_index * 64 < end <= row_count`).
+    ///
+    /// Bits past `row_count` are NOT masked off; callers intersect with a `start..end` range mask.
+    #[inline(always)]
+    pub(crate) fn word_in_range(self, word_index: usize) -> u64 {
+        match self {
+            Self::AllValid => u64::MAX,
+            Self::AllNull => 0,
+            Self::Bitmap(bitmap) => validity_word_raw(bitmap, word_index),
+            Self::Folded(fv) => fv.word_in_range(word_index),
+        }
+    }
 }
 
 /// Rows a filter may emit: enabled in an optional `selection_mask` (aligned to `0..(end - start)`),
@@ -623,12 +658,7 @@ impl<'a> ActiveRows<'a> {
     #[inline(always)]
     pub(crate) fn word(self, word_index: usize) -> u64 {
         let sel = selected_range_word(self.selection_mask, self.start, self.end, word_index);
-        match self.validity {
-            ValidityBits::AllValid => sel,
-            ValidityBits::AllNull => 0,
-            ValidityBits::Flat(bitmap) => sel & validity_word_raw(bitmap, word_index),
-            ValidityBits::Folded(fv) => sel & fv.word_in_range(word_index),
-        }
+        sel & self.validity.word_in_range(word_index)
     }
 
     /// True iff a selection mask, row range, or validity bitmap may exclude rows inside the

@@ -6,7 +6,7 @@ use super::scan::{
     has_prefix_needle_overlap, read_sym_tok, should_build_symbol_verdicts, with_query_scratch,
 };
 use crate::codecs::Verdict;
-use crate::codecs::symbol::{LexPrefixPlan, SymbolTable, SymbolWidth};
+use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{PageKind, SymbolPayloadView};
@@ -101,8 +101,8 @@ impl PageScan<'_> {
 fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
     scan: FramedScan<'_>,
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
-    vbuf: &[Verdict],
     out: &mut [u64],
+    mut classify: impl FnMut(usize) -> Verdict,
     mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
 ) {
     let stream = sym_view.stream;
@@ -121,7 +121,7 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
                     let (acc, und) =
-                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                        classify(read_sym_tok::<IS_U8>(stream, idx)).accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
                 }
@@ -135,7 +135,7 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
                     let (acc, und) =
-                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                        classify(read_sym_tok::<IS_U8>(stream, idx)).accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
                 }
@@ -160,60 +160,6 @@ fn cp_can_straddle_suffix(cp: &[u8], suffix: &[u8], ignore_ascii_case: bool) -> 
     (cp.len() >= suffix.len()
         && bytes_eq(&cp[cp.len() - suffix.len()..], suffix, ignore_ascii_case))
         || has_prefix_needle_overlap(cp, suffix, ignore_ascii_case)
-}
-
-#[inline(never)]
-fn scan_symbol_prefix_lex<const IS_U8: bool>(
-    scan: FramedScan<'_>,
-    (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
-    plan: &LexPrefixPlan,
-    out: &mut [u64],
-    mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-) {
-    let stream = sym_view.stream;
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let mut active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let (mut bits, mut undecided) = (0u64, 0u64);
-        if active == u64::MAX {
-            for lane in 0..PACKED_GROUP_SIZE {
-                let s = tok_offsets[lane];
-                let e = tok_offsets[lane + 1];
-                if s < e {
-                    let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
-                    let (acc, und) = plan.classify_tok0(tok0).accept_undecided_bits();
-                    bits |= acc << lane;
-                    undecided |= und << lane;
-                }
-            }
-        } else {
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                let s = tok_offsets[lane];
-                let e = tok_offsets[lane + 1];
-                if s < e {
-                    let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
-                    let (acc, und) = plan.classify_tok0(tok0).accept_undecided_bits();
-                    bits |= acc << lane;
-                    undecided |= und << lane;
-                }
-            }
-        }
-        while undecided != 0 {
-            let lane = undecided.trailing_zeros() as usize;
-            undecided &= undecided - 1;
-            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
-            if check_undecided(table, stream, toks) {
-                bits |= 1u64 << lane;
-            }
-        }
-        *out_word = bits;
-    }
 }
 
 impl FramedScan<'_> {
@@ -266,15 +212,15 @@ impl FramedScan<'_> {
                         SymbolWidth::U8 => scan_symbol_token_verdicts::<true, PROBE_LAST>(
                             self,
                             (table, sym_view),
-                            vbuf,
                             out,
+                            |tok| vbuf[tok],
                             check_undecided,
                         ),
                         SymbolWidth::U12 => scan_symbol_token_verdicts::<false, PROBE_LAST>(
                             self,
                             (table, sym_view),
-                            vbuf,
                             out,
+                            |tok| vbuf[tok],
                             check_undecided,
                         ),
                     }
@@ -314,19 +260,20 @@ impl FramedScan<'_> {
                     let check = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
                         t.early_exit_starts_with::<false>(s, toks, body_prefix)
                     };
+                    let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
                     match table.width() {
-                        SymbolWidth::U8 => scan_symbol_prefix_lex::<true>(
+                        SymbolWidth::U8 => scan_symbol_token_verdicts::<true, false>(
                             self,
                             (table, sym_view),
-                            &plan,
                             out,
+                            classify,
                             check,
                         ),
-                        SymbolWidth::U12 => scan_symbol_prefix_lex::<false>(
+                        SymbolWidth::U12 => scan_symbol_token_verdicts::<false, false>(
                             self,
                             (table, sym_view),
-                            &plan,
                             out,
+                            classify,
                             check,
                         ),
                     }

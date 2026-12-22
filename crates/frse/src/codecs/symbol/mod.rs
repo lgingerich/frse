@@ -61,9 +61,8 @@ pub(crate) use decode::{InlineSymEntry, read_u12_token};
 pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
-    LexEqPlan, LexPrefixPlan, NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter,
-    SuffixMatch, TOK0_LCP_MATCHED, TOK0_LCP_UNDECIDED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED,
-    cmp_bytes_case, max_lcp_in_sorted,
+    NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter, SuffixMatch, TOK0_LCP_MATCHED,
+    TOK0_LCP_UNDECIDED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted,
 };
 pub(crate) use train::{
     EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,

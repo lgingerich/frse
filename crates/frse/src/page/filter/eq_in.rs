@@ -14,8 +14,8 @@ use super::scan::{
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
-    LexEqPlan, NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
-    TOK0_LCP_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted, read_u12_token,
+    NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, TOK0_LCP_UNDECIDED,
+    cmp_bytes_case, max_lcp_in_sorted, read_u12_token,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -178,8 +178,9 @@ fn scan_symbol_eq_direct(
 fn scan_symbol_eq_verdicts<const IS_U8: bool>(
     scan: FramedScan<'_>,
     (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    (target_len, vbuf): (u32, &[Verdict]),
+    target_len: u32,
     out: &mut [u64],
+    mut classify: impl FnMut(usize) -> Verdict,
     mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
 ) {
     let stream = sym_view.stream;
@@ -202,50 +203,7 @@ fn scan_symbol_eq_verdicts<const IS_U8: bool>(
             cand &= cand - 1;
             let s = tok_offsets[lane];
             let e = tok_offsets[lane + 1];
-            match vbuf[read_sym_tok::<IS_U8>(stream, s)] {
-                Verdict::Reject => {}
-                Verdict::Accept => bits |= 1u64 << lane,
-                Verdict::Undecided => {
-                    if check_undecided(table, stream, s..e) {
-                        bits |= 1u64 << lane;
-                    }
-                }
-            }
-        }
-        *out_word = bits;
-    }
-}
-
-#[inline(never)]
-fn scan_symbol_eq_lex<const IS_U8: bool>(
-    scan: FramedScan<'_>,
-    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    (target_len, plan): (u32, &LexEqPlan),
-    out: &mut [u64],
-    mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-) {
-    let stream = sym_view.stream;
-    let len_range = LenRange::exact(target_len);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-        if cand == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let mut bits = 0u64;
-        while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
-            match plan.classify_tok0(tok0) {
+            match classify(read_sym_tok::<IS_U8>(stream, s)) {
                 Verdict::Reject => {}
                 Verdict::Accept => bits |= 1u64 << lane,
                 Verdict::Undecided => {
@@ -277,22 +235,25 @@ fn try_scan_symbol_eq_lex(
     if plan.overflowed() {
         return false;
     }
+    let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
     match table.width() {
         SymbolWidth::U8 => {
-            scan_symbol_eq_lex::<true>(
+            scan_symbol_eq_verdicts::<true>(
                 scan,
                 (table, sym_view, lens),
-                (target_len, &plan),
+                target_len,
                 out,
+                classify,
                 check_row,
             );
         }
         SymbolWidth::U12 => {
-            scan_symbol_eq_lex::<false>(
+            scan_symbol_eq_verdicts::<false>(
                 scan,
                 (table, sym_view, lens),
-                (target_len, &plan),
+                target_len,
                 out,
+                classify,
                 check_row,
             );
         }
@@ -357,15 +318,17 @@ impl FramedScan<'_> {
                         SymbolWidth::U8 => scan_symbol_eq_verdicts::<true>(
                             self,
                             (table, sym_view, lens),
-                            (target_len, vbuf),
+                            target_len,
                             out,
+                            |tok| vbuf[tok],
                             check_row,
                         ),
                         SymbolWidth::U12 => scan_symbol_eq_verdicts::<false>(
                             self,
                             (table, sym_view, lens),
-                            (target_len, vbuf),
+                            target_len,
                             out,
+                            |tok| vbuf[tok],
                             check_row,
                         ),
                     }
