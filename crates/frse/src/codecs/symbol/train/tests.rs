@@ -190,7 +190,7 @@ fn scratch_probe_matches_symbol_table_and_encoder_on_u8_u12_and_empty() {
         })
         .collect();
     let u12_r: Vec<&[u8]> = u12_s.iter().map(Vec::as_slice).collect();
-    assert_probe_matches(&u12_r, 512 * 1024, false, SymbolWidth::U12);
+    assert_probe_matches(&u12_r, 512 * 1024, false, SymbolWidth::U11);
 
     let empty: &[&[u8]] = &[b"", b""];
     let mut scratch = EncodeScratch::default();
@@ -812,7 +812,7 @@ fn u12_full_long_prefix_strip_preserves_usage_and_roundtrips() {
         true,
         &mut scratch,
     );
-    assert_eq!(tbl.width(), SymbolWidth::U12);
+    assert_eq!(tbl.width(), SymbolWidth::U9);
     assert_eq!(tbl.prefix_count(), 8);
     assert_eq!(tbl.body_count(), 256);
     let (mut offsets, mut payload) = (Vec::new(), Vec::new());

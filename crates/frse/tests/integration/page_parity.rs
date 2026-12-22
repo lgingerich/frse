@@ -2626,10 +2626,15 @@ fn symbol_long_prefix_u8_u12_nested_full_parity() {
         let buf = assert_parity_for_store_validity(&refs, Some(&validity), cfg, needles, likes);
         assert_eq!(buf.as_page().residual_mode(), ResidualMode::Symbol);
         let sym_wire = symbol_table_wire(buf.as_bytes());
-        // SymbolTable wire header: u16 body_count, u8 width_tag (bit 7 = HAS_LONG_PREFIXES),
-        // followed by u16 prefix_count when bit 7 is set.
+        // SymbolTable wire header: u16 body_count, u8 width_tag (bit 7 = HAS_LONG_PREFIXES,
+        // bit 6 = SHARED_POOL_FLAG, bits 0..6 = width), followed by u16 prefix_count when bit 7 is set.
         let width_tag = sym_wire[2];
-        assert_eq!(width_tag & 0x7F, want_width_tag);
+        let base_width = width_tag & 0x3F;
+        if want_width_tag == 0 {
+            assert_eq!(base_width, 0);
+        } else {
+            assert!((1..=4).contains(&base_width));
+        }
         assert_ne!(width_tag & 0x80, 0, "expected LongPrefix tier");
         let prefix_count = u16::from_le_bytes([sym_wire[3], sym_wire[4]]);
         assert!(prefix_count >= 2);

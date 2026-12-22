@@ -287,25 +287,28 @@ fn table_with_width_and_long_prefixes(
     )
 }
 
-/// Pack symbol codes into a `U8` or continuous `U12` payload.
+/// Pack symbol codes into a `U8`..`U12` payload.
 fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
-    match width {
-        SymbolWidth::U8 => codes.iter().map(|&c| narrow(c)).collect(),
-        SymbolWidth::U12 => {
-            let mut out = Vec::with_capacity(codes.len() + codes.len().div_ceil(2));
-            let (pairs, remainder) = codes.as_chunks::<2>();
-            for &[c0, c1] in pairs {
-                out.push(narrow(c0 & 0xFF));
-                out.push(narrow(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
-                out.push(narrow((c1 >> 4) & 0xFF));
-            }
-            if let Some(&c0) = remainder.first() {
-                out.push(narrow(c0 & 0xFF));
-                out.push(narrow((c0 >> 8) & 0x0F));
-            }
-            out
+    let w: u32 = narrow(width.bits());
+    if w == 8 {
+        return codes.iter().map(|&c| narrow(c)).collect();
+    }
+    let mut out = Vec::with_capacity((codes.len() * width.bits()).div_ceil(8));
+    let mut acc = 0u64;
+    let mut bits = 0u32;
+    for &c in codes {
+        acc |= (c as u64) << bits;
+        bits += w;
+        while bits >= 8 {
+            out.push((acc & 0xFF) as u8);
+            acc >>= 8;
+            bits -= 8;
         }
     }
+    if bits > 0 {
+        out.push((acc & 0xFF) as u8);
+    }
+    out
 }
 
 #[test]

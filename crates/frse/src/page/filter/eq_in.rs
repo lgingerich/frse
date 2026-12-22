@@ -15,7 +15,7 @@ use super::scan::{
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
     LexEqPlan, NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
-    TOK0_LCP_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted, read_u12_token,
+    TOK0_LCP_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted, read_packed_token,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -208,7 +208,7 @@ fn scan_symbol_eq_verdicts<const IS_U8: bool>(
             cand &= cand - 1;
             let s = tok_offsets[lane];
             let e = tok_offsets[lane + 1];
-            match vbuf[read_sym_tok::<IS_U8>(stream, s)] {
+            match vbuf[read_sym_tok::<IS_U8>(table.width(), stream, s)] {
                 Verdict::Reject => {}
                 Verdict::Accept => bits |= 1u64 << lane,
                 Verdict::Undecided => {
@@ -250,7 +250,7 @@ fn scan_symbol_eq_lex<const IS_U8: bool>(
             cand &= cand - 1;
             let s = tok_offsets[lane];
             let e = tok_offsets[lane + 1];
-            let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
+            let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(table.width(), stream, s));
             match plan.classify_tok0(tok0) {
                 Verdict::Reject => {}
                 Verdict::Accept => bits |= 1u64 << lane,
@@ -293,7 +293,7 @@ fn try_scan_symbol_eq_lex(
                 check_row,
             );
         }
-        SymbolWidth::U12 => {
+        SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
             scan_symbol_eq_lex::<false>(
                 scan,
                 (table, sym_view, lens),
@@ -367,7 +367,10 @@ impl FramedScan<'_> {
                             out,
                             check_row,
                         ),
-                        SymbolWidth::U12 => scan_symbol_eq_verdicts::<false>(
+                        SymbolWidth::U9
+                        | SymbolWidth::U10
+                        | SymbolWidth::U11
+                        | SymbolWidth::U12 => scan_symbol_eq_verdicts::<false>(
                             self,
                             (table, sym_view, lens),
                             (target_len, vbuf),
@@ -800,7 +803,10 @@ impl FramedScan<'_> {
                                 .scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
                                     views, cfg, verdicts, ctx, out,
                                 ),
-                            SymbolWidth::U12 => self
+                            SymbolWidth::U9
+                            | SymbolWidth::U10
+                            | SymbolWidth::U11
+                            | SymbolWidth::U12 => self
                                 .scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
                                     views, cfg, verdicts, ctx, out,
                                 ),
@@ -861,10 +867,11 @@ impl FramedScan<'_> {
                 }
                 let s = tok_offsets[lane];
                 let e = tok_offsets[lane + 1];
-                let first_tok = read_sym_tok::<IS_U8>(stream, s);
+                let first_tok = read_sym_tok::<IS_U8>(table.width(), stream, s);
                 if (!head_v.is_empty() && head_v[first_tok] == Verdict::Reject)
                     || (!tail_v.is_empty()
-                        && tail_v[read_sym_tok::<IS_U8>(stream, e - 1)] == Verdict::Reject)
+                        && tail_v[read_sym_tok::<IS_U8>(table.width(), stream, e - 1)]
+                            == Verdict::Reject)
                 {
                     continue;
                 }
@@ -1109,7 +1116,7 @@ impl FramedScan<'_> {
             let code0 = if IS_U8 {
                 usize::from(stream[ts0])
             } else {
-                read_u12_token(stream, ts0)
+                read_packed_token(table.width(), stream, ts0)
             };
             let m0 = tok0_max_lcp[code0];
             if m0 < TOK0_LCP_UNDECIDED && min_plen > usize::from(m0) {
@@ -1196,7 +1203,7 @@ impl FramedScan<'_> {
                     || tail_verdicts[if IS_U8 {
                         usize::from(stream[te - 1])
                     } else {
-                        read_u12_token(stream, te - 1)
+                        read_packed_token(table.width(), stream, te - 1)
                     }] != Verdict::Reject;
                 if tail_ok && set.contains(&row_buf[..blen]) {
                     bits |= 1u64 << lane;
@@ -1358,7 +1365,10 @@ impl FramedScan<'_> {
                                 .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, true>(
                                     views, tables, cfg, out,
                                 ),
-                            SymbolWidth::U12 => self
+                            SymbolWidth::U9
+                            | SymbolWidth::U10
+                            | SymbolWidth::U11
+                            | SymbolWidth::U12 => self
                                 .scan_in_delta16_symbol_width::<IGNORE_ASCII_CASE, false>(
                                     views, tables, cfg, out,
                                 ),

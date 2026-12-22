@@ -52,7 +52,7 @@ impl PhraseIndex {
             bucket_nonempty: [0u64; BUCKET_BITMAP_WORDS],
             hash3: vec![[HashSlot::default(); 4]; bucket_count],
             overflow_span: vec![OverflowSpan::default(); bucket_count],
-            overflow: Vec::with_capacity(512),
+            overflow: Vec::with_capacity(64),
             hash_shift: 32 - bucket_count.trailing_zeros(),
         }
     }
@@ -737,7 +737,9 @@ pub(crate) struct Short2Scratch {
 impl Short2Scratch {
     #[must_use]
     pub(crate) fn new() -> Self {
-        let short2: Box<[u16; 65_536]> = vec![u16::MAX; 65_536]
+        // `Short2Lut::get` always gates reads on `self.present`, so OS zero-pages suffice without
+        // eagerly faulting or memsetting 128 KiB on cold small-page encodes.
+        let short2: Box<[u16; 65_536]> = vec![0u16; 65_536]
             .into_boxed_slice()
             .try_into()
             .expect("Short2Scratch::short2 always has exactly 65_536 entries");
@@ -826,9 +828,9 @@ pub(super) struct IndexBuildScratch {
 impl IndexBuildScratch {
     pub(super) fn new() -> Self {
         Self {
-            used3: Vec::with_capacity(2048),
+            used3: Vec::with_capacity(256),
             by_len: std::array::from_fn(|_| Vec::new()),
-            overflow_pending: Vec::with_capacity(512),
+            overflow_pending: Vec::with_capacity(64),
         }
     }
 }

@@ -1278,7 +1278,7 @@ pub(super) fn decode_direct_symbol_views(
     range: Range<usize>,
     mut views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
-    let tile_max_bytes = if table.width() == SymbolWidth::U12 {
+    let tile_max_bytes = if table.width() != SymbolWidth::U8 {
         U12_VIEW_TILE_MAX_BYTES
     } else {
         VIEW_TILE_MAX_BYTES

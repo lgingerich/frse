@@ -234,6 +234,15 @@ impl<'a> EncodeView<'a> {
             SymbolWidth::U8 => {
                 self.encode_rows_u8_uniform(rows, lut, base_len, row_token_offsets, payload);
             }
+            SymbolWidth::U9 => {
+                self.encode_rows_bitpacked_uniform::<9>(rows, lut, row_token_offsets, payload);
+            }
+            SymbolWidth::U10 => {
+                self.encode_rows_bitpacked_uniform::<10>(rows, lut, row_token_offsets, payload);
+            }
+            SymbolWidth::U11 => {
+                self.encode_rows_bitpacked_uniform::<11>(rows, lut, row_token_offsets, payload);
+            }
             SymbolWidth::U12 => {
                 self.encode_rows_u12_uniform(rows, lut, row_token_offsets, payload);
             }
@@ -395,6 +404,9 @@ impl EncodeView<'_> {
                     self.encode_u8_with(source, lut, out);
                 }
             }
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
+                self.encode_bitpacked_single_with_lut(source, lut, out);
+            }
             SymbolWidth::U12 => {
                 let mut pending = None;
                 let mut total_tokens = 0u32;
@@ -421,6 +433,56 @@ impl EncodeView<'_> {
         if source.is_empty() {
             assert!(out.is_empty(), "an empty source encodes to no tokens");
         }
+    }
+
+    #[cfg(test)]
+    fn encode_bitpacked_single_with_lut(
+        &self,
+        source: &[u8],
+        lut: Short2Lut<'_>,
+        out: &mut Vec<u8>,
+    ) {
+        let mut acc = 0u64;
+        let mut bits = 0u32;
+        let mut total_tokens = 0u32;
+        let w: u32 = narrow(self.symbol_table.width.bits());
+        let tail = if let Some(lp) = self.long_prefixes
+            && let Some((plen, lp_code)) = self.match_long_prefix(lp, source)
+        {
+            acc |= u64::from(self.checked_any_code(lp_code));
+            bits = w;
+            total_tokens = 1;
+            &source[plen..]
+        } else {
+            source
+        };
+        match self.symbol_table.width {
+            SymbolWidth::U9 => self.encode_bitpacked_stream::<9>(
+                tail,
+                lut,
+                out,
+                (&mut acc, &mut bits, &mut total_tokens),
+            ),
+            SymbolWidth::U10 => self.encode_bitpacked_stream::<10>(
+                tail,
+                lut,
+                out,
+                (&mut acc, &mut bits, &mut total_tokens),
+            ),
+            SymbolWidth::U11 => self.encode_bitpacked_stream::<11>(
+                tail,
+                lut,
+                out,
+                (&mut acc, &mut bits, &mut total_tokens),
+            ),
+            _ => unreachable!(),
+        }
+        flush_bitpacked_tail(acc, bits, out);
+        assert_eq!(
+            out.len(),
+            self.symbol_table.payload_byte_len(total_tokens as usize),
+            "packed tokens pack W bits each"
+        );
     }
 
     #[inline(never)]
@@ -457,6 +519,118 @@ impl EncodeView<'_> {
             });
         }
         row_token_offsets.push(narrow(payload.len() - base_len));
+    }
+
+    #[inline(never)]
+    fn encode_rows_bitpacked_uniform<'a, const W: usize>(
+        &self,
+        rows: &dyn RowSource<'a>,
+        lut: Short2Lut<'_>,
+        row_token_offsets: &mut Vec<u32>,
+        payload: &mut Vec<u8>,
+    ) {
+        let mut acc = 0u64;
+        let mut bits = 0u32;
+        let mut total_tokens = 0u32;
+        let w_u32: u32 = narrow(W);
+        if let Some(lp) = self.long_prefixes {
+            for_each_row_batch(rows, |_, batch| {
+                for &row_opt in batch {
+                    row_token_offsets.push(total_tokens);
+                    if let Some(row) = row_opt {
+                        let tail = if let Some((plen, lp_code)) = self.match_long_prefix(lp, row) {
+                            let code = self.checked_any_code(lp_code);
+                            acc |= u64::from(code) << bits;
+                            bits += w_u32;
+                            if bits >= 32 {
+                                payload.extend_from_slice(&crate::util::low_u32(acc).to_le_bytes());
+                                acc >>= 32;
+                                bits -= 32;
+                            }
+                            total_tokens += 1;
+                            &row[plen..]
+                        } else {
+                            row
+                        };
+                        self.encode_bitpacked_stream::<W>(
+                            tail,
+                            lut,
+                            payload,
+                            (&mut acc, &mut bits, &mut total_tokens),
+                        );
+                    }
+                }
+            });
+        } else {
+            for_each_row_batch(rows, |_, batch| {
+                for &row_opt in batch {
+                    row_token_offsets.push(total_tokens);
+                    if let Some(row) = row_opt {
+                        self.encode_bitpacked_stream::<W>(
+                            row,
+                            lut,
+                            payload,
+                            (&mut acc, &mut bits, &mut total_tokens),
+                        );
+                    }
+                }
+            });
+        }
+        row_token_offsets.push(total_tokens);
+        flush_bitpacked_tail(acc, bits, payload);
+    }
+
+    #[inline(always)]
+    fn encode_bitpacked_stream<const W: usize>(
+        &self,
+        source: &[u8],
+        short2: Short2Lut<'_>,
+        out: &mut Vec<u8>,
+        (acc_ref, bits_ref, total_tokens): (&mut u64, &mut u32, &mut u32),
+    ) {
+        if source.is_empty() {
+            return;
+        }
+        out.reserve((source.len() * W).div_ceil(8) + 4);
+        let body_count = self.symbol_table.body_count();
+        let w_u32: u32 = narrow(W);
+        let mut position = 0usize;
+        let mut acc = *acc_ref;
+        let mut bits = *bits_ref;
+        let mut token_count = *total_tokens;
+
+        while position + 8 <= source.len() {
+            let (len, code) = self.match_fast8(source, position, short2);
+            assert!(
+                code < body_count,
+                "body symbol encoder callers check covers_all_bytes before encoding"
+            );
+            position += len;
+            acc |= u64::from(code) << bits;
+            bits += w_u32;
+            if bits >= 32 {
+                out.extend_from_slice(&crate::util::low_u32(acc).to_le_bytes());
+                acc >>= 32;
+                bits -= 32;
+            }
+            token_count += 1;
+        }
+        while position < source.len() {
+            let (len, code) = self.match_tail(source, position, short2);
+            let code = self.checked_code(code);
+            position += len;
+            acc |= u64::from(code) << bits;
+            bits += w_u32;
+            if bits >= 32 {
+                out.extend_from_slice(&crate::util::low_u32(acc).to_le_bytes());
+                acc >>= 32;
+                bits -= 32;
+            }
+            token_count += 1;
+        }
+        *acc_ref = acc;
+        *bits_ref = bits;
+        *total_tokens = token_count;
     }
 
     #[inline(never)]
@@ -673,6 +847,15 @@ fn push_u12_pair(code0: u16, code1: u16, out: &mut Vec<u8>) {
 #[inline(always)]
 fn push_u12_single(code: u16, out: &mut Vec<u8>) {
     out.extend_from_slice(&[(code & 0xFF) as u8, (code >> 8) as u8]);
+}
+
+#[inline(always)]
+fn flush_bitpacked_tail(mut acc: u64, mut bits: u32, out: &mut Vec<u8>) {
+    while bits > 0 {
+        out.push((acc & 0xFF) as u8);
+        acc >>= 8;
+        bits = bits.saturating_sub(8);
+    }
 }
 
 #[cfg(test)]

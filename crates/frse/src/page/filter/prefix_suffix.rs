@@ -126,8 +126,8 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 let e = tok_offsets[lane + 1];
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
-                    let (acc, und) =
-                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                    let (acc, und) = vbuf[read_sym_tok::<IS_U8>(table.width(), stream, idx)]
+                        .accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
                 }
@@ -140,8 +140,8 @@ fn scan_symbol_token_verdicts<const IS_U8: bool, const PROBE_LAST: bool>(
                 let e = tok_offsets[lane + 1];
                 if s < e {
                     let idx = if PROBE_LAST { e - 1 } else { s };
-                    let (acc, und) =
-                        vbuf[read_sym_tok::<IS_U8>(stream, idx)].accept_undecided_bits();
+                    let (acc, und) = vbuf[read_sym_tok::<IS_U8>(table.width(), stream, idx)]
+                        .accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
                 }
@@ -190,7 +190,8 @@ fn scan_symbol_prefix_lex<const IS_U8: bool>(
                 let s = tok_offsets[lane];
                 let e = tok_offsets[lane + 1];
                 if s < e {
-                    let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
+                    let tok0: u16 =
+                        crate::util::narrow(read_sym_tok::<IS_U8>(table.width(), stream, s));
                     let (acc, und) = plan.classify_tok0(tok0).accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
@@ -203,7 +204,8 @@ fn scan_symbol_prefix_lex<const IS_U8: bool>(
                 let s = tok_offsets[lane];
                 let e = tok_offsets[lane + 1];
                 if s < e {
-                    let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
+                    let tok0: u16 =
+                        crate::util::narrow(read_sym_tok::<IS_U8>(table.width(), stream, s));
                     let (acc, und) = plan.classify_tok0(tok0).accept_undecided_bits();
                     bits |= acc << lane;
                     undecided |= und << lane;
@@ -276,7 +278,10 @@ impl FramedScan<'_> {
                             out,
                             check_undecided,
                         ),
-                        SymbolWidth::U12 => scan_symbol_token_verdicts::<false, PROBE_LAST>(
+                        SymbolWidth::U9
+                        | SymbolWidth::U10
+                        | SymbolWidth::U11
+                        | SymbolWidth::U12 => scan_symbol_token_verdicts::<false, PROBE_LAST>(
                             self,
                             (table, sym_view),
                             vbuf,
@@ -328,7 +333,10 @@ impl FramedScan<'_> {
                             out,
                             check,
                         ),
-                        SymbolWidth::U12 => scan_symbol_prefix_lex::<false>(
+                        SymbolWidth::U9
+                        | SymbolWidth::U10
+                        | SymbolWidth::U11
+                        | SymbolWidth::U12 => scan_symbol_prefix_lex::<false>(
                             self,
                             (table, sym_view),
                             &plan,

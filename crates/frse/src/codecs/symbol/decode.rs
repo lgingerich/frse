@@ -33,6 +33,26 @@ const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
 const PHRASE_LEN_BOUND_MASK: u8 = 31;
 const _: () = assert!(PHRASE_LEN_MAX <= PHRASE_LEN_BOUND_MASK);
 
+macro_rules! dispatch_bitpacked_width {
+    ($width:expr, $w:ident => $call:expr) => {
+        match $width {
+            SymbolWidth::U9 => {
+                const $w: usize = 9;
+                $call
+            }
+            SymbolWidth::U10 => {
+                const $w: usize = 10;
+                $call
+            }
+            SymbolWidth::U11 => {
+                const $w: usize = 11;
+                $call
+            }
+            _ => unreachable!("dispatch_bitpacked_width only accepts U9..=U11"),
+        }
+    };
+}
+
 impl SymbolTable {
     /// Branchless single-row random-access decode of token range `tokens` directly into `target`
     /// with zero table bounds checks and zero parity branches.
@@ -112,10 +132,11 @@ impl SymbolTable {
                 let (table, lens) = self.tables_u8();
                 decode_prefix_u8_body(&payload[rest_tokens], table, lens, target_rest)
             }
-            SymbolWidth::U12 => {
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
                     let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-                    decode_prefix_u12_body::<N, BYTES_LEN, OFF_MASK>(
+                    decode_prefix_packed_body::<N, BYTES_LEN, OFF_MASK>(
+                        self.width,
                         payload,
                         rest_tokens,
                         meta,
@@ -209,7 +230,7 @@ fn decode_head16_from_first_u12<const N: usize, const BYTES_LEN: usize, const OF
     }
     let mut ti = rest_tokens.start;
     while ti < rest_tokens.end {
-        let code = read_u12_token(payload, ti) & mask;
+        let code = read_packed_token(sym.width, payload, ti) & mask;
         let m = meta[code];
         let off = (m as usize) & OFF_MASK;
         buf[pos..pos + 16].copy_from_slice(&dict_bytes[off..off + 16]);
@@ -248,7 +269,8 @@ fn decode_prefix_u8_body(
 }
 
 #[inline]
-fn decode_prefix_u12_body<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
+fn decode_prefix_packed_body<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
+    width: SymbolWidth,
     payload: &[u8],
     tokens: Range<usize>,
     meta: &[u32; N],
@@ -260,7 +282,7 @@ fn decode_prefix_u12_body<const N: usize, const BYTES_LEN: usize, const OFF_MASK
     let token_end = tokens.end;
     let mut position = 0usize;
     while token_index < token_end && position + 16 <= target.len() {
-        let code = read_u12_token(payload, token_index) & mask;
+        let code = read_packed_token(width, payload, token_index) & mask;
         let m = meta[code];
         let off = (m as usize) & OFF_MASK;
         target[position..position + 16].copy_from_slice(&dict_bytes[off..off + 16]);
@@ -268,7 +290,7 @@ fn decode_prefix_u12_body<const N: usize, const BYTES_LEN: usize, const OFF_MASK
         token_index += 1;
     }
     while token_index < token_end && position < target.len() {
-        let code = read_u12_token(payload, token_index) & mask;
+        let code = read_packed_token(width, payload, token_index) & mask;
         let m = meta[code];
         let off = (m as usize) & OFF_MASK;
         let len = (m >> U12_META_LEN_SHIFT) as usize;
@@ -331,6 +353,23 @@ impl SymbolTable {
                             tokens,
                             target,
                         );
+                    }
+                    SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
+                        dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                            let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
+                            let tables = LpTablesU12 {
+                                sym: self,
+                                meta,
+                                dict_bytes,
+                            };
+                            decode_lp_tail_stream_packed::<S, N, BYTES_LEN, OFF_MASK>(
+                                simd,
+                                tables,
+                                payload,
+                                tokens,
+                                target,
+                            );
+                        });
                     }
                     SymbolWidth::U12 => {
                         dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
@@ -440,41 +479,69 @@ impl SymbolTable {
                     );
                 }
             }
-            SymbolWidth::U12 => {
-                dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                    if self.len_max <= 8 {
-                        self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                            simd,
-                            (payload, cp),
-                            out,
-                            next_group,
-                            #[inline(always)]
-                            |toks, dst| {
-                                let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
-                                    U12Store64, payload, toks, dst,
-                                );
-                            },
-                        );
-                    } else {
-                        self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                            simd,
-                            (payload, cp),
-                            out,
-                            next_group,
-                            #[inline(always)]
-                            |toks, dst| {
-                                let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
-                                    emitter.u12_store_128(),
-                                    payload,
-                                    toks,
-                                    dst,
-                                );
-                            },
-                        );
-                    }
-                });
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
+                self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    #[inline(always)]
+                    |toks, dst| {
+                        let _ = self.decode_stream(SimdEmitter(simd), payload, toks, dst);
+                    },
+                );
             }
+            SymbolWidth::U12 => self.decode_prefixed_direct_u12::<S, HAS_LP>(
+                simd,
+                emitter,
+                (payload, cp),
+                out,
+                next_group,
+            ),
         }
+    }
+
+    #[inline(always)]
+    fn decode_prefixed_direct_u12<S: Simd, const HAS_LP: bool>(
+        &self,
+        simd: S,
+        emitter: SimdEmitter<S>,
+        (payload, cp): (&[u8], &[u8]),
+        out: (&mut [u8], &[u32]),
+        next_group: impl FnMut(&mut [usize; 65]) -> usize,
+    ) {
+        dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+            if self.len_max <= 8 {
+                self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    #[inline(always)]
+                    |toks, dst| {
+                        let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
+                            U12Store64, payload, toks, dst,
+                        );
+                    },
+                );
+            } else {
+                self.decode_prefixed_direct_inner::<S, HAS_LP>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                    #[inline(always)]
+                    |toks, dst| {
+                        let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
+                            emitter.u12_store_128(),
+                            payload,
+                            toks,
+                            dst,
+                        );
+                    },
+                );
+            }
+        });
     }
 
     #[inline(never)]
@@ -532,17 +599,14 @@ impl SymbolTable {
         );
     }
 
-    /// Read a single token code (`U8` or `U12`) at `token_index` from `payload`.
+    /// Read a single token code (`U8`..`U12`) at `token_index` from `payload`.
     #[inline(always)]
     #[must_use]
     pub(crate) fn token_at(&self, payload: &[u8], token_index: usize) -> usize {
-        match self.width {
-            SymbolWidth::U8 => usize::from(payload[token_index]),
-            SymbolWidth::U12 => read_u12_token(payload, token_index),
-        }
+        read_packed_token(self.width, payload, token_index)
     }
 
-    /// Unified single-stream decoder across `U8` and `U12` tiers, parameterized over scalar vs.
+    /// Unified single-stream decoder across `U8`..`U12` tiers, parameterized over scalar vs.
     /// SIMD 16-byte phrase emission (`E`).
     #[inline]
     fn decode_stream<E: PhraseEmitter>(
@@ -557,6 +621,15 @@ impl SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => self.decode_u8_stream(emitter, &payload[tokens], target),
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
+                dispatch_bitpacked_width!(self.width, W => {
+                    dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                        self.decode_bitpacked_stream_tier::<W, N, BYTES_LEN, OFF_MASK, _>(
+                            emitter, payload, tokens, target,
+                        )
+                    })
+                })
+            }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
                     self.decode_u12_stream_tier::<N, BYTES_LEN, OFF_MASK, _>(
@@ -729,6 +802,15 @@ impl SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => self.decode_four_quarter_u8(simd, payload, quarters),
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
+                dispatch_bitpacked_width!(self.width, W => {
+                    dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                        self.decode_four_quarter_bitpacked_tier::<S, W, N, BYTES_LEN, OFF_MASK>(
+                            simd, payload, quarters,
+                        )
+                    });
+                });
+            }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
                     self.decode_four_quarter_u12_tier::<S, N, BYTES_LEN, OFF_MASK>(
@@ -782,6 +864,187 @@ impl SymbolTable {
                     let tail = tokens.start + decoded_tokens..tokens.end;
                     let _ =
                         self.decode_u8_stream(SimdEmitter(simd), &payload[tail], &mut out[off..]);
+                }
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn decode_bitpacked_stream_tier<
+        const W: usize,
+        const N: usize,
+        const BYTES_LEN: usize,
+        const OFF_MASK: usize,
+        E: PhraseEmitter,
+    >(
+        &self,
+        emitter: E,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &mut [u8],
+    ) -> usize {
+        if self.len_max <= 8 {
+            self.decode_bitpacked_stream_store::<W, N, BYTES_LEN, OFF_MASK, _>(
+                U12Store64, payload, tokens, target,
+            )
+        } else {
+            self.decode_bitpacked_stream_store::<W, N, BYTES_LEN, OFF_MASK, _>(
+                emitter.u12_store_128(),
+                payload,
+                tokens,
+                target,
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn decode_bitpacked_stream_store<
+        const W: usize,
+        const N: usize,
+        const BYTES_LEN: usize,
+        const OFF_MASK: usize,
+        S: U12WindowStore,
+    >(
+        &self,
+        store: S,
+        payload: &[u8],
+        tokens: Range<usize>,
+        mut target: &mut [u8],
+    ) -> usize {
+        let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
+        let orig_len = target.len();
+        let avail_quads = bitpacked_avail_quads::<W>(payload.len(), tokens.start, tokens.end);
+        let mut ti = tokens.start;
+        let quad_end = tokens.start + avail_quads * 4;
+        while ti < quad_end {
+            let Some(window) = target.first_chunk_mut::<128>() else {
+                break;
+            };
+            let codes = unpack_bitpacked_quad::<W, N>(payload, ti);
+            let adv =
+                emit_quad_u12::<N, BYTES_LEN, OFF_MASK, S>(store, codes, meta, dict_bytes, window);
+            target = &mut target[adv..];
+            ti += 4;
+        }
+        let mask = N - 1;
+        while ti < tokens.end {
+            let code = read_bitpacked_token::<W>(payload, ti) & mask;
+            let m = meta[code];
+            let off = (m as usize) & OFF_MASK;
+            let len = (m >> U12_META_LEN_SHIFT) as usize;
+            if target.len() >= 16 {
+                target[..16].copy_from_slice(&dict_bytes[off..off + 16]);
+            } else {
+                target[..len].copy_from_slice(&dict_bytes[off..off + len]);
+            }
+            target = &mut target[len..];
+            ti += 1;
+        }
+        orig_len - target.len()
+    }
+
+    #[inline(never)]
+    fn decode_two_half_bitpacked_tier<
+        S: Simd,
+        const W: usize,
+        const N: usize,
+        const BYTES_LEN: usize,
+        const OFF_MASK: usize,
+    >(
+        &self,
+        simd: S,
+        payload: &[u8],
+        [(t0, o0), (t1, o1)]: [(Range<usize>, &mut [u8]); 2],
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
+                let max_quads = bitpacked_avail_quads::<W>(payload.len(), t0.start, t0.end)
+                    .min(bitpacked_avail_quads::<W>(payload.len(), t1.start, t1.end));
+                let (decoded_tokens, [off0, off1]) = if self.len_max <= 8 {
+                    decode_two_half_bitpacked_body_quads::<W, N, BYTES_LEN, OFF_MASK, _>(
+                        U12Store64,
+                        (meta, dict_bytes),
+                        payload,
+                        ([t0.start, t1.start], max_quads),
+                        [&mut *o0, &mut *o1],
+                    )
+                } else {
+                    decode_two_half_bitpacked_body_quads::<W, N, BYTES_LEN, OFF_MASK, _>(
+                        U12Store128(simd),
+                        (meta, dict_bytes),
+                        payload,
+                        ([t0.start, t1.start], max_quads),
+                        [&mut *o0, &mut *o1],
+                    )
+                };
+                for (tokens, out, off) in [(t0, o0, off0), (t1, o1, off1)] {
+                    let tail = tokens.start + decoded_tokens..tokens.end;
+                    let _ = self.decode_bitpacked_stream_tier::<W, N, BYTES_LEN, OFF_MASK, _>(
+                        SimdEmitter(simd),
+                        payload,
+                        tail,
+                        &mut out[off..],
+                    );
+                }
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn decode_four_quarter_bitpacked_tier<
+        S: Simd,
+        const W: usize,
+        const N: usize,
+        const BYTES_LEN: usize,
+        const OFF_MASK: usize,
+    >(
+        &self,
+        simd: S,
+        payload: &[u8],
+        [(t0, o0), (t1, o1), (t2, o2), (t3, o3)]: [(Range<usize>, &mut [u8]); 4],
+    ) {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
+                let max_quads = bitpacked_avail_quads::<W>(payload.len(), t0.start, t0.end)
+                    .min(bitpacked_avail_quads::<W>(payload.len(), t1.start, t1.end))
+                    .min(bitpacked_avail_quads::<W>(payload.len(), t2.start, t2.end))
+                    .min(bitpacked_avail_quads::<W>(payload.len(), t3.start, t3.end));
+                let starts = [t0.start, t1.start, t2.start, t3.start];
+                let outs = [&mut *o0, &mut *o1, &mut *o2, &mut *o3];
+                let (decoded_tokens, [off0, off1, off2, off3]) = if self.len_max <= 8 {
+                    decode_four_quarter_bitpacked_body_quads::<W, N, BYTES_LEN, OFF_MASK, _>(
+                        U12Store64,
+                        (meta, dict_bytes),
+                        payload,
+                        (starts, max_quads),
+                        outs,
+                    )
+                } else {
+                    decode_four_quarter_bitpacked_body_quads::<W, N, BYTES_LEN, OFF_MASK, _>(
+                        U12Store128(simd),
+                        (meta, dict_bytes),
+                        payload,
+                        (starts, max_quads),
+                        outs,
+                    )
+                };
+                for (tokens, out, off) in [
+                    (t0, o0, off0),
+                    (t1, o1, off1),
+                    (t2, o2, off2),
+                    (t3, o3, off3),
+                ] {
+                    let tail = tokens.start + decoded_tokens..tokens.end;
+                    let _ = self.decode_bitpacked_stream_tier::<W, N, BYTES_LEN, OFF_MASK, _>(
+                        SimdEmitter(simd),
+                        payload,
+                        tail,
+                        &mut out[off..],
+                    );
                 }
             },
         );
@@ -907,6 +1170,21 @@ impl SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => self.decode_two_half_u8::<S, HAS_LP>(simd, payload, halves),
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 => {
+                if HAS_LP {
+                    for (tokens, out) in halves {
+                        self.decode_tokens_long_prefix_simd(simd, payload, tokens, out);
+                    }
+                } else {
+                    dispatch_bitpacked_width!(self.width, W => {
+                        dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                            self.decode_two_half_bitpacked_tier::<S, W, N, BYTES_LEN, OFF_MASK>(
+                                simd, payload, halves,
+                            )
+                        });
+                    });
+                }
+            }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
                     self.decode_two_half_u12_tier::<S, N, BYTES_LEN, OFF_MASK, HAS_LP>(
@@ -1718,6 +1996,112 @@ fn peel_odd_u12_start<S: Simd, const N: usize, const BYTES_LEN: usize, const OFF
 /// Run the 0-spill interleaved 2-half `U12` body loop (`HAS_LP = false`) over even-aligned
 /// streams (`bit_shift == 0`), slicing both input halves to the same `stream_len = max_quads * 6 + 2`
 /// and advancing shrinking output slices guarded by `out0.len().min(out1.len()) < 128`.
+#[inline(always)]
+fn decode_two_half_bitpacked_body_quads<
+    const W: usize,
+    const N: usize,
+    const BYTES_LEN: usize,
+    const OFF_MASK: usize,
+    S: U12WindowStore,
+>(
+    store: S,
+    (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
+    payload: &[u8],
+    (starts, max_quads): ([usize; 2], usize),
+    [mut out0, mut out1]: [&mut [u8]; 2],
+) -> (usize, [usize; 2]) {
+    let orig_lens = [out0.len(), out1.len()];
+    let mut done = 0usize;
+    let total = max_quads * 4;
+    while done < total {
+        if out0.len().min(out1.len()) < 128 {
+            break;
+        }
+        let (Some(w0), Some(w1)) = (out0.first_chunk_mut::<128>(), out1.first_chunk_mut::<128>())
+        else {
+            break;
+        };
+        let (a0, a1) = emit_quad_u12_interleaved2::<N, BYTES_LEN, OFF_MASK, S>(
+            store,
+            (
+                unpack_bitpacked_quad::<W, N>(payload, starts[0] + done),
+                unpack_bitpacked_quad::<W, N>(payload, starts[1] + done),
+            ),
+            (meta, dict_bytes),
+            (w0, w1),
+        );
+        out0 = &mut out0[a0..];
+        out1 = &mut out1[a1..];
+        done += 4;
+    }
+    (done, [orig_lens[0] - out0.len(), orig_lens[1] - out1.len()])
+}
+
+#[inline(always)]
+fn decode_four_quarter_bitpacked_body_quads<
+    const W: usize,
+    const N: usize,
+    const BYTES_LEN: usize,
+    const OFF_MASK: usize,
+    S: U12WindowStore,
+>(
+    store: S,
+    (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
+    payload: &[u8],
+    (starts, max_quads): ([usize; 4], usize),
+    [mut out0, mut out1, mut out2, mut out3]: [&mut [u8]; 4],
+) -> (usize, [usize; 4]) {
+    let orig_lens = [out0.len(), out1.len(), out2.len(), out3.len()];
+    let mut done = 0usize;
+    let total = max_quads * 4;
+    while done < total {
+        if out0.len().min(out1.len()).min(out2.len()).min(out3.len()) < 128 {
+            break;
+        }
+        let (Some(w0), Some(w1)) = (out0.first_chunk_mut::<128>(), out1.first_chunk_mut::<128>())
+        else {
+            break;
+        };
+        let (a0, a1) = emit_quad_u12_interleaved2::<N, BYTES_LEN, OFF_MASK, S>(
+            store,
+            (
+                unpack_bitpacked_quad::<W, N>(payload, starts[0] + done),
+                unpack_bitpacked_quad::<W, N>(payload, starts[1] + done),
+            ),
+            (meta, dict_bytes),
+            (w0, w1),
+        );
+        out0 = &mut out0[a0..];
+        out1 = &mut out1[a1..];
+
+        let (Some(w2), Some(w3)) = (out2.first_chunk_mut::<128>(), out3.first_chunk_mut::<128>())
+        else {
+            break;
+        };
+        let (a2, a3) = emit_quad_u12_interleaved2::<N, BYTES_LEN, OFF_MASK, S>(
+            store,
+            (
+                unpack_bitpacked_quad::<W, N>(payload, starts[2] + done),
+                unpack_bitpacked_quad::<W, N>(payload, starts[3] + done),
+            ),
+            (meta, dict_bytes),
+            (w2, w3),
+        );
+        out2 = &mut out2[a2..];
+        out3 = &mut out3[a3..];
+        done += 4;
+    }
+    (
+        done,
+        [
+            orig_lens[0] - out0.len(),
+            orig_lens[1] - out1.len(),
+            orig_lens[2] - out2.len(),
+            orig_lens[3] - out3.len(),
+        ],
+    )
+}
+
 /// Run the 4-way quarter-chunk `U12` body-only SIMD loop (`!has_long_prefixes`) with 4 independent
 /// output-pointer chains to saturate modern OoO load/store pipes.
 #[inline(always)]
@@ -2139,6 +2523,127 @@ fn decode_lp_tail_stream_u12<
     }
 }
 
+/// Branchless single `W`-bit (`W in {9, 10, 11}`) token read at `token_index`.
+#[inline(always)]
+pub(crate) fn read_bitpacked_token<const W: usize>(payload: &[u8], token_index: usize) -> usize {
+    let bit_pos = token_index * W;
+    let byte_off = bit_pos >> 3;
+    let bit_rem = bit_pos & 7;
+    let mask = (1usize << W) - 1;
+    if let Some(chunk) = payload.get(byte_off..).and_then(|s| s.first_chunk::<4>()) {
+        ((u32::from_le_bytes(*chunk) as usize) >> bit_rem) & mask
+    } else {
+        let b0 = usize::from(payload[byte_off]);
+        let b1 = usize::from(payload.get(byte_off + 1).copied().unwrap_or(0));
+        let b2 = usize::from(payload.get(byte_off + 2).copied().unwrap_or(0));
+        ((b0 | (b1 << 8) | (b2 << 16)) >> bit_rem) & mask
+    }
+}
+
+/// Read a single token code at `token_index` for any [`SymbolWidth`].
+#[inline(always)]
+pub(crate) fn read_packed_token(width: SymbolWidth, payload: &[u8], token_index: usize) -> usize {
+    match width {
+        SymbolWidth::U8 => usize::from(payload[token_index]),
+        SymbolWidth::U9 => read_bitpacked_token::<9>(payload, token_index),
+        SymbolWidth::U10 => read_bitpacked_token::<10>(payload, token_index),
+        SymbolWidth::U11 => read_bitpacked_token::<11>(payload, token_index),
+        SymbolWidth::U12 => read_u12_token(payload, token_index),
+    }
+}
+
+#[inline(always)]
+fn unpack_bitpacked_quad<const W: usize, const N: usize>(payload: &[u8], ti: usize) -> [usize; 4] {
+    let bit_pos = ti * W;
+    let byte_off = bit_pos >> 3;
+    let bit_rem = bit_pos & 7;
+    let word = u64::from_le_bytes(
+        *payload[byte_off..]
+            .first_chunk::<8>()
+            .expect("bitpacked quad fits inside payload"),
+    ) >> bit_rem;
+    let mask = ((1u64 << W) - 1) & ((N - 1) as u64);
+    [
+        crate::util::u64_to_usize(word & mask),
+        crate::util::u64_to_usize((word >> W) & mask),
+        crate::util::u64_to_usize((word >> (2 * W)) & mask),
+        crate::util::u64_to_usize((word >> (3 * W)) & mask),
+    ]
+}
+
+#[inline(always)]
+fn bitpacked_avail_quads<const W: usize>(payload_len: usize, start: usize, end: usize) -> usize {
+    if payload_len < 8 || end <= start {
+        return 0;
+    }
+    let safe_end_tok = (((payload_len - 8) * 8 + 7) / W + 1).min(end);
+    safe_end_tok.saturating_sub(start) / 4
+}
+
+fn decode_lp_tail_stream_packed<
+    S: Simd,
+    const N: usize,
+    const BYTES_LEN: usize,
+    const OFF_MASK: usize,
+>(
+    simd: S,
+    tables: LpTablesU12<'_, N, BYTES_LEN>,
+    payload: &[u8],
+    tokens: Range<usize>,
+    target: &mut [u8],
+) {
+    let mask = N - 1;
+    let width = tables.sym.width;
+    let mut written = 0usize;
+    for tok_idx in tokens {
+        let code = read_packed_token(width, payload, tok_idx) & mask;
+        emit_lp_or_body_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, code, target, &mut written);
+    }
+}
+
+#[inline]
+fn decode_ra_inline_bitpacked<const W: usize, const ALL_INLINE: bool>(
+    table: &SymbolTable,
+    entries: &[InlineSymEntry],
+    payload: &[u8],
+    tokens: Range<usize>,
+    dst: &mut [u8],
+) -> usize {
+    let mask = entries.len() - 1;
+    let mut pos = 0usize;
+    let mut ti = tokens.start;
+    let end = tokens.end;
+    while ti < end && pos + 16 <= dst.len() {
+        let code = read_bitpacked_token::<W>(payload, ti) & mask;
+        let e = entries[code];
+        if ALL_INLINE || e.is_inline() {
+            e.write_16(&mut dst[pos..pos + 16]);
+            pos += e.inline_len();
+        } else {
+            let p = table.phrase(code);
+            dst[pos..pos + p.len()].copy_from_slice(p);
+            pos += p.len();
+        }
+        ti += 1;
+    }
+    while ti < end && pos < dst.len() {
+        let code = read_bitpacked_token::<W>(payload, ti) & mask;
+        let e = entries[code];
+        if ALL_INLINE || e.is_inline() {
+            let take = e.inline_len().min(dst.len() - pos);
+            e.write_exact(&mut dst[pos..], take);
+            pos += take;
+        } else {
+            let p = table.phrase(code);
+            let take = p.len().min(dst.len() - pos);
+            dst[pos..pos + take].copy_from_slice(&p[..take]);
+            pos += take;
+        }
+        ti += 1;
+    }
+    pos
+}
+
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `token_index`.
 #[inline(always)]
 pub(crate) fn read_u12_token(payload: &[u8], token_index: usize) -> usize {
@@ -2276,6 +2781,20 @@ impl SymbolTable {
             (SymbolWidth::U8, false) => {
                 decode_ra_inline_u8::<false>(self, entries, &payload[rest_tokens], body_dst)
             }
+            (SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11, true) => {
+                dispatch_bitpacked_width!(self.width, W => {
+                    decode_ra_inline_bitpacked::<W, true>(
+                        self, entries, payload, rest_tokens, body_dst,
+                    )
+                })
+            }
+            (SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11, false) => {
+                dispatch_bitpacked_width!(self.width, W => {
+                    decode_ra_inline_bitpacked::<W, false>(
+                        self, entries, payload, rest_tokens, body_dst,
+                    )
+                })
+            }
             (SymbolWidth::U12, true) => {
                 decode_ra_inline_u12::<true>(self, entries, payload, rest_tokens, body_dst)
             }
@@ -2311,10 +2830,7 @@ impl SymbolTable {
         let mut ti = rest_tokens.start;
         let end = rest_tokens.end;
         while ti < end && pos + 16 <= dst.len() {
-            let code = match self.width {
-                SymbolWidth::U8 => usize::from(payload[ti]),
-                SymbolWidth::U12 => read_u12_token(payload, ti) & mask,
-            };
+            let code = read_packed_token(self.width, payload, ti) & mask;
             let e = entries[code];
             if all_inline || e.is_inline() {
                 e.write_16(&mut dst[pos..pos + 16]);
@@ -2327,10 +2843,7 @@ impl SymbolTable {
             ti += 1;
         }
         while ti < end && pos < dst.len() {
-            let code = match self.width {
-                SymbolWidth::U8 => usize::from(payload[ti]),
-                SymbolWidth::U12 => read_u12_token(payload, ti) & mask,
-            };
+            let code = read_packed_token(self.width, payload, ti) & mask;
             let e = entries[code];
             if all_inline || e.is_inline() {
                 let take = e.inline_len().min(dst.len() - pos);
@@ -2546,7 +3059,13 @@ mod tests {
 
     #[test]
     fn decode_trusted_matches_decode_checked_u8_and_u12() {
-        for (width, phrase_count) in [(SymbolWidth::U8, 40usize), (SymbolWidth::U12, 320usize)] {
+        for (width, phrase_count) in [
+            (SymbolWidth::U8, 40usize),
+            (SymbolWidth::U9, 320usize),
+            (SymbolWidth::U10, 600usize),
+            (SymbolWidth::U11, 1100usize),
+            (SymbolWidth::U12, 320usize),
+        ] {
             let phrases: Vec<Vec<u8>> = (0..phrase_count)
                 .map(|i| {
                     (0..(i % 16) + 1)
@@ -2568,25 +3087,7 @@ mod tests {
                     .iter()
                     .flat_map(|&c| phrases[c].iter().copied())
                     .collect();
-                let compressed = match width {
-                    SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
-                    SymbolWidth::U12 => {
-                        let mut bytes = Vec::with_capacity(count * 3 / 2 + 2);
-                        let mut iter = codes.iter().copied();
-                        while let Some(c0) = iter.next() {
-                            if let Some(c1) = iter.next() {
-                                bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                                bytes
-                                    .push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
-                                bytes.push(narrow::<u8, _>(c1 >> 4));
-                            } else {
-                                bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                                bytes.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
-                            }
-                        }
-                        bytes
-                    }
-                };
+                let compressed = pack_test_codes(width, &codes);
 
                 let mut out = vec![0xAAu8; expected.len()];
                 table.decode_random_access_tokens(&compressed, 0..count, &mut out);
@@ -2689,24 +3190,26 @@ mod tests {
     }
 
     fn pack_test_codes(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
-        match width {
-            SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
-            SymbolWidth::U12 => {
-                let mut bytes = Vec::with_capacity(codes.len() * 3 / 2 + 2);
-                let mut iter = codes.iter().copied();
-                while let Some(c0) = iter.next() {
-                    if let Some(c1) = iter.next() {
-                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                        bytes.push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
-                        bytes.push(narrow::<u8, _>(c1 >> 4));
-                    } else {
-                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                        bytes.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
-                    }
-                }
-                bytes
+        let w: u32 = narrow(width.bits());
+        if w == 8 {
+            return codes.iter().map(|&c| narrow::<u8, _>(c)).collect();
+        }
+        let mut out = Vec::with_capacity((codes.len() * width.bits()).div_ceil(8));
+        let mut acc = 0u64;
+        let mut bits = 0u32;
+        for &c in codes {
+            acc |= (c as u64) << bits;
+            bits += w;
+            while bits >= 8 {
+                out.push((acc & 0xFF) as u8);
+                acc >>= 8;
+                bits -= 8;
             }
         }
+        if bits > 0 {
+            out.push((acc & 0xFF) as u8);
+        }
+        out
     }
 
     #[test]

@@ -57,7 +57,7 @@ mod wire;
 
 use std::sync::OnceLock;
 
-pub(crate) use decode::{InlineSymEntry, read_u12_token};
+pub(crate) use decode::{InlineSymEntry, read_packed_token};
 pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
@@ -145,28 +145,79 @@ const _: () = assert!(U12_META_OFF_MASK < (1u32 << U12_META_LEN_SHIFT));
 pub enum SymbolWidth {
     /// 1-byte codes (`0..=255`), zero escapes.
     U8,
+    /// Bit-packed 9-bit codes (`0..512`, 1.125 B/code), zero escapes.
+    U9,
+    /// Bit-packed 10-bit codes (`0..1024`, 1.25 B/code), zero escapes.
+    U10,
+    /// Bit-packed 11-bit codes (`0..2048`, 1.375 B/code), zero escapes.
+    U11,
     /// Packed 12-bit codes (`0..4096`, 3 bytes per 2 codes), zero escapes.
     U12,
 }
 
 impl SymbolWidth {
-    /// Wire byte cost per emitted symbol code (`1.0` for `U8`, `1.5` for `U12`).
+    /// Bit width per emitted symbol code (`8..=12`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn bits(self) -> usize {
+        match self {
+            Self::U8 => 8,
+            Self::U9 => 9,
+            Self::U10 => 10,
+            Self::U11 => 11,
+            Self::U12 => 12,
+        }
+    }
+
+    /// Maximum total symbols representable at this width (`1 << bits`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn max_symbols(self) -> usize {
+        1usize << self.bits()
+    }
+
+    /// Tightest `SymbolWidth` covering `symbol_count` total symbols (`<= 4096`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn for_symbol_count(symbol_count: usize) -> Self {
+        if symbol_count <= 256 {
+            Self::U8
+        } else if symbol_count <= 512 {
+            Self::U9
+        } else if symbol_count <= 1024 {
+            Self::U10
+        } else if symbol_count <= 2048 {
+            Self::U11
+        } else {
+            Self::U12
+        }
+    }
+
+    /// Wire byte cost per emitted symbol code (`1.0` for `U8` .. `1.5` for `U12`).
     #[inline(always)]
     #[must_use]
     pub(crate) const fn code_bytes(self) -> f64 {
         match self {
             Self::U8 => 1.0,
+            Self::U9 => 1.125,
+            Self::U10 => 1.25,
+            Self::U11 => 1.375,
             Self::U12 => 1.5,
         }
     }
 
-    /// Packed payload byte length for `total_tokens` continuous symbols (`1 B/token` for `U8`,
-    /// `ceil(1.5 * total_tokens)` for `U12`, written without intermediate multiplication overflow).
+    /// Packed payload byte length for `total_tokens` continuous symbols (`ceil(bits * total_tokens / 8)`),
+    /// written without intermediate multiplication overflow.
     #[inline(always)]
     #[must_use]
     pub(crate) const fn payload_byte_len(self, total_tokens: u64) -> u64 {
         match self {
             Self::U8 => total_tokens,
+            Self::U9 => total_tokens + total_tokens.div_ceil(8),
+            Self::U10 => total_tokens + total_tokens.div_ceil(4),
+            Self::U11 => {
+                total_tokens + (total_tokens / 8) * 3 + ((total_tokens % 8) * 3).div_ceil(8)
+            }
             Self::U12 => total_tokens + total_tokens.div_ceil(2),
         }
     }
@@ -177,7 +228,8 @@ impl SymbolWidth {
 ///
 /// - `symbol_count == 0`: `0` (zero heap allocation for empty dictionaries).
 /// - `SymbolWidth::U8`: `256` (fixed 4.25 KiB L1d table).
-/// - `SymbolWidth::U12`: smallest tier in `{1024, 4096}` covering `symbol_count`.
+/// - `SymbolWidth::U9 | U10`: `1024` (L1d-resident tier).
+/// - `SymbolWidth::U11 | U12`: smallest tier in `{1024, 4096}` covering `symbol_count`.
 #[inline]
 #[must_use]
 pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usize) -> usize {
@@ -190,7 +242,8 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
     }
     let capacity = match width {
         SymbolWidth::U8 => 256,
-        SymbolWidth::U12 => {
+        SymbolWidth::U9 | SymbolWidth::U10 => 1024,
+        SymbolWidth::U11 | SymbolWidth::U12 => {
             if symbol_count <= 1024 {
                 1024
             } else {
@@ -200,7 +253,7 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
     };
     assert!(
         capacity >= symbol_count,
-        "the tier covers every symbol code (U8 tables hold at most 256)"
+        "the tier covers every symbol code"
     );
     capacity
 }
@@ -284,7 +337,7 @@ impl Clone for SymbolTable {
                     Vec::new(),
                     0,
                 ),
-                SymbolWidth::U12 => (
+                SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => (
                     Vec::new(),
                     Vec::new(),
                     self.u12_meta.clone(),
@@ -327,11 +380,8 @@ impl PartialEq for SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => self.lens_pad == other.lens_pad && self.table16 == other.table16,
-            SymbolWidth::U12 => {
-                self.u12_body_bytes == other.u12_body_bytes
-                    && self.u12_meta == other.u12_meta
-                    && self.u12_bytes[..self.u12_body_bytes as usize]
-                        == other.u12_bytes[..other.u12_body_bytes as usize]
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+                (0..usize::from(self.body_count)).all(|i| self.phrase(i) == other.phrase(i))
             }
         }
     }
@@ -391,9 +441,10 @@ fn validate_table_shape(
         total_count <= SYMBOLS_MAX,
         "a symbol table holds at most SYMBOLS_MAX phrases"
     );
-    if width == SymbolWidth::U8 {
-        assert!(total_count <= 256, "U8 symbol codes are one byte");
-    }
+    assert!(
+        total_count <= width.max_symbols(),
+        "symbol count must fit within the chosen SymbolWidth"
+    );
     assert!(
         len_max <= PHRASE_LEN_MAX,
         "a symbol phrase fits one 16-byte load"
@@ -457,29 +508,24 @@ impl SymbolTable {
         }
     }
 
-    /// Construct a packed `SymbolWidth::U12` table directly from `(u12_meta, u12_bytes)` without
-    /// allocating an intermediate 64 KiB `table16`.
+    /// Construct a packed (`U9`/`U10`/`U11`/`U12`) table directly from `(u12_meta, u12_bytes)`
+    /// without allocating an intermediate 64 KiB `table16`.
     #[must_use]
-    pub(crate) fn new_u12(
-        u12_meta: Vec<u32>,
-        u12_bytes: Vec<u8>,
-        u12_body_bytes: u32,
+    pub(crate) fn new_packed(
+        width: SymbolWidth,
+        (u12_meta, u12_bytes, u12_body_bytes): (Vec<u32>, Vec<u8>, u32),
         body_count: u16,
         len_max: u8,
         long_prefixes: (Vec<u32>, Vec<u8>),
     ) -> Self {
+        assert!(width != SymbolWidth::U8, "new_packed requires width > U8");
         let (prefix_offsets, prefix_bytes) = long_prefixes;
-        let (prefix_count, capacity) = validate_table_shape(
-            SymbolWidth::U12,
-            body_count,
-            len_max,
-            &prefix_offsets,
-            &prefix_bytes,
-        );
+        let (prefix_count, capacity) =
+            validate_table_shape(width, body_count, len_max, &prefix_offsets, &prefix_bytes);
         assert_eq!(
             u12_meta.len(),
             capacity,
-            "u12_meta is padded to the U12 capacity tier"
+            "u12_meta is padded to the packed capacity tier"
         );
         if capacity == 0 {
             assert!(u12_bytes.is_empty() && u12_body_bytes == 0);
@@ -495,7 +541,7 @@ impl SymbolTable {
             );
         }
         Self {
-            width: SymbolWidth::U12,
+            width,
             lens_pad: Vec::new(),
             table16: Vec::new(),
             u12_meta,
@@ -511,7 +557,7 @@ impl SymbolTable {
         }
     }
 
-    /// Test helper: construct a body-only `SymbolTable` from `table16`/`lens_pad` for either width.
+    /// Test helper: construct a body-only `SymbolTable` from `table16`/`lens_pad` for any width.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new(
@@ -532,7 +578,7 @@ impl SymbolTable {
     }
 
     /// Test helper: construct a `SymbolTable` with optional token-0 `LongPrefix`es from
-    /// `table16`/`lens_pad`, packing into `u12_meta`/`u12_bytes` when `width == SymbolWidth::U12`.
+    /// `table16`/`lens_pad`, packing into `u12_meta`/`u12_bytes` when `width != SymbolWidth::U8`.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new_with_long_prefixes(
@@ -545,9 +591,9 @@ impl SymbolTable {
     ) -> Self {
         match width {
             SymbolWidth::U8 => Self::new_u8(lens_pad, table16, body_count, len_max, long_prefixes),
-            SymbolWidth::U12 => {
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
                 let (_, capacity) = validate_table_shape(
-                    SymbolWidth::U12,
+                    width,
                     body_count,
                     len_max,
                     &long_prefixes.0,
@@ -560,10 +606,9 @@ impl SymbolTable {
                 } else {
                     pack_u12_from_table16(capacity, usize::from(body_count), &lens_pad, &table16)
                 };
-                Self::new_u12(
-                    u12_meta,
-                    u12_bytes,
-                    u12_body_bytes,
+                Self::new_packed(
+                    width,
+                    (u12_meta, u12_bytes, u12_body_bytes),
                     body_count,
                     len_max,
                     long_prefixes,
@@ -634,7 +679,9 @@ impl SymbolTable {
         }
         match self.width {
             SymbolWidth::U8 => self.table16.len(),
-            SymbolWidth::U12 => self.u12_meta.len(),
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+                self.u12_meta.len()
+            }
         }
     }
 
@@ -685,7 +732,7 @@ impl SymbolTable {
                 let len = usize::from(self.lens_pad[symbol_index]);
                 &self.table16[symbol_index][..len]
             }
-            SymbolWidth::U12 => {
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
                 let meta = self.u12_meta[symbol_index];
                 let off = (meta & U12_META_OFF_MASK) as usize;
                 let len = (meta >> U12_META_LEN_SHIFT) as usize;
@@ -701,7 +748,9 @@ impl SymbolTable {
     pub(crate) fn phrase_len(&self, symbol_index: usize) -> usize {
         match self.width {
             SymbolWidth::U8 => usize::from(self.lens_pad[symbol_index]),
-            SymbolWidth::U12 => (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize,
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+                (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize
+            }
         }
     }
 
@@ -793,7 +842,9 @@ impl SymbolTable {
                 SymbolWidth::U8 => self.table16[..usize::from(self.body_count)]
                     .as_flattened()
                     .is_ascii(),
-                SymbolWidth::U12 => self.u12_bytes[..self.u12_body_bytes as usize].is_ascii(),
+                SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+                    self.u12_bytes[..self.u12_body_bytes as usize].is_ascii()
+                }
             }
         };
         body_ascii && self.prefix_bytes.is_ascii()
@@ -845,6 +896,16 @@ impl SymbolTable {
                 true
             }
             SymbolUtf8Info::NonUtf8U12(bits) => {
+                if self.width != SymbolWidth::U12 {
+                    let token_count = (stream.len() * 8) / self.width.bits();
+                    for ti in 0..token_count {
+                        let t = read_packed_token(self.width, stream, ti);
+                        if ((bits[t >> 6] >> (t & 63)) & 1) != 0 {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
                 let (triples, rem) = stream.as_chunks::<3>();
                 for &triple in triples {
                     let (t0, t1) = decode::unpack_u12_pair(triple);
@@ -894,7 +955,7 @@ impl SymbolTable {
                     SymbolUtf8Info::NonUtf8U8(lut)
                 }
             }
-            SymbolWidth::U12 => {
+            SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
                 let mut bits = Box::new([u64::MAX; 64]);
                 let mut any_invalid = false;
                 for code in 0..body {
@@ -957,10 +1018,12 @@ impl SymbolTable {
                     usize::from(self.body_count),
                     &self.prefix_bytes,
                 ),
-                SymbolWidth::U12 => compute_present_bytes_flat(
-                    &self.u12_bytes[..self.u12_body_bytes as usize],
-                    &self.prefix_bytes,
-                ),
+                SymbolWidth::U9 | SymbolWidth::U10 | SymbolWidth::U11 | SymbolWidth::U12 => {
+                    compute_present_bytes_flat(
+                        &self.u12_bytes[..self.u12_body_bytes as usize],
+                        &self.prefix_bytes,
+                    )
+                }
             }
         })
     }
