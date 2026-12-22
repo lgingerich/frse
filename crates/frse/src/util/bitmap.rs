@@ -1,5 +1,7 @@
 //! 64-bit word-packed selection bitmap helpers and Arrow-compatible LSB-first validity bitmaps.
 
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+use fearless_simd::SimdMask;
 use fearless_simd::{Simd, mask8x16};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use fearless_simd::{prelude::*, u8x16, u64x2};
