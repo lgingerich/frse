@@ -160,13 +160,7 @@ impl PageScan<'_> {
                     ids.filter_id_range(start..end, active, out);
                 })
             }
-            PageKind::Constant(c) => {
-                if matches_bounds(c.value(), lower, upper) {
-                    self.all_active_valid(out)
-                } else {
-                    Ok(())
-                }
-            }
+            PageKind::Constant(c) => self.fill_if(matches_bounds(c.value(), lower, upper), out),
             PageKind::Framed(fp) => self.framed(fp).filter_between(lower, upper, out),
         }
     }

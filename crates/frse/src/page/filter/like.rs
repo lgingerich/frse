@@ -97,10 +97,10 @@ impl PageScan<'_> {
                 return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
             }
             PageKind::Constant(c) => {
-                if constant_matches_starts_and_ends(c.value(), (pre, suf), self.ignore_ascii_case) {
-                    return self.all_active_valid(out);
-                }
-                return Ok(());
+                return self.fill_if(
+                    constant_matches_starts_and_ends(c.value(), (pre, suf), self.ignore_ascii_case),
+                    out,
+                );
             }
             PageKind::Framed(fp) => fp,
         };
@@ -182,12 +182,7 @@ impl PageScan<'_> {
         }
         if let PageKind::Constant(c) = self.page.kind() {
             let len = c.value().len() as u64;
-            let matches = if exact { len == min } else { len >= min };
-            return if matches {
-                self.all_active_valid(out)
-            } else {
-                Ok(())
-            };
+            return self.fill_if(if exact { len == min } else { len >= min }, out);
         }
         let Ok(min_u32) = u32::try_from(min) else {
             return Ok(());
@@ -450,11 +445,7 @@ impl PageScan<'_> {
                 let matcher = CompiledLikeMatcher::<false>::compile(pattern);
                 dispatch!(Level::new(), simd => matcher.scanner(simd, is_ascii).matches(v))
             };
-            return if matches {
-                self.all_active_valid(out)
-            } else {
-                Ok(())
-            };
+            return self.fill_if(matches, out);
         }
         let PageKind::Framed(fp) = self.page.kind() else {
             unreachable!("WholeDict handled above");

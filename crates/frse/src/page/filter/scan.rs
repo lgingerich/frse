@@ -740,6 +740,15 @@ impl<'a> PageScan<'a> {
     }
 
     #[inline]
+    pub(super) fn fill_if(self, matched: bool, out: &mut Vec<u64>) -> Result<(), FrseError> {
+        if matched {
+            self.all_active_valid(out)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
     pub(super) fn invert_within_active(self, out: &mut [u64]) {
         self.scope
             .invert_within_active(self.page.page_validity(), out);

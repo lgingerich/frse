@@ -55,10 +55,7 @@ impl PageScan<'_> {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.eq(needle, hits))
             }
             PageKind::Constant(cp) => {
-                if bytes_eq(cp.value(), needle, self.ignore_ascii_case) {
-                    self.scope.fill_active_valid(cp.validity(), out);
-                }
-                Ok(())
+                self.fill_if(bytes_eq(cp.value(), needle, self.ignore_ascii_case), out)
             }
             PageKind::Framed(fp) => self
                 .framed(fp)
@@ -117,13 +114,10 @@ impl PageScan<'_> {
             }
             PageKind::Constant(cp) => {
                 let val = cp.value();
-                if needles
+                let matched = needles
                     .iter()
-                    .any(|&n| bytes_eq(val, n, self.ignore_ascii_case))
-                {
-                    self.scope.fill_active_valid(cp.validity(), out);
-                }
-                Ok(())
+                    .any(|&n| bytes_eq(val, n, self.ignore_ascii_case));
+                self.fill_if(matched, out)
             }
             PageKind::Framed(fp) => {
                 let scan = self.framed(fp);

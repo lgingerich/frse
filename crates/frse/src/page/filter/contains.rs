@@ -41,13 +41,10 @@ impl PageScan<'_> {
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.contains(needle, hits))
             }
-            PageKind::Constant(c) => {
-                if bytes_contains(c.value(), needle, self.ignore_ascii_case) {
-                    self.all_active_valid(out)
-                } else {
-                    Ok(())
-                }
-            }
+            PageKind::Constant(c) => self.fill_if(
+                bytes_contains(c.value(), needle, self.ignore_ascii_case),
+                out,
+            ),
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_contains(needle, self.ignore_ascii_case, out)

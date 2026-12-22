@@ -53,10 +53,7 @@ impl PageScan<'_> {
                 let val = cp.value();
                 let matched = val.len() >= prefix.len()
                     && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case);
-                if matched {
-                    self.scope.fill_active_valid(cp.validity(), out);
-                }
-                Ok(())
+                self.fill_if(matched, out)
             }
             PageKind::Framed(fp) => {
                 self.framed(fp)
@@ -87,10 +84,7 @@ impl PageScan<'_> {
                         suffix,
                         self.ignore_ascii_case,
                     );
-                if matched {
-                    self.scope.fill_active_valid(cp.validity(), out);
-                }
-                Ok(())
+                self.fill_if(matched, out)
             }
             PageKind::Framed(fp) => {
                 self.framed(fp)
