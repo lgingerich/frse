@@ -3137,21 +3137,27 @@ fn page_decoder_indices_views_parity_symbol_and_radix() {
         }
     }
     let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
-    let sym_u8_buf = FrseCodec::with_config(no_wd.with_symbols_max(256).unwrap())
-        .encode_with(EncodeInput::slices(&sym_refs).with_validity(&sym_val))
-        .unwrap();
-    assert_eq!(sym_u8_buf.as_page().residual_mode(), ResidualMode::Symbol);
+    let mut sym_bufs: Vec<(&str, frse::FrseBuf<Vec<u8>>)> = Vec::new();
+    #[cfg(feature = "ablation")]
+    {
+        let sym_u8_buf = FrseCodec::with_config(no_wd.with_symbols_max(256).unwrap())
+            .encode_with(EncodeInput::slices(&sym_refs).with_validity(&sym_val))
+            .unwrap();
+        assert_eq!(sym_u8_buf.as_page().residual_mode(), ResidualMode::Symbol);
+        sym_bufs.push(("sym_u8", sym_u8_buf));
+    }
     let sym_u12_buf = FrseCodec::with_config(no_wd)
         .encode_with(EncodeInput::slices(&sym_refs).with_validity(&sym_val))
         .unwrap();
     assert_eq!(sym_u12_buf.as_page().residual_mode(), ResidualMode::Symbol);
+    sym_bufs.push(("sym_u12", sym_u12_buf));
     let sym_inline_ids: Vec<u32> = (0..2048u32)
         .filter(|&i| i % 11 == 0 || i % 37 == 0)
         .rev()
         .take(80)
         .collect();
     let sym_mixed_ids: Vec<u32> = vec![2047, 0, 11, 37, 63, 64, 65, 512, 1023, 1024, 11, 2000];
-    for (name, buf) in [("sym_u8", &sym_u8_buf), ("sym_u12", &sym_u12_buf)] {
+    for (name, buf) in &sym_bufs {
         assert_indices_views_parity(&format!("{name}_inline"), buf.as_page(), &sym_inline_ids, 2);
         assert_indices_views_parity(&format!("{name}_mixed"), buf.as_page(), &sym_mixed_ids, 17);
     }
