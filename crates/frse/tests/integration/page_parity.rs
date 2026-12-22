@@ -2882,8 +2882,45 @@ fn reference_views_from_flat(
     (views, has_outlined)
 }
 
+fn assert_views_resolve_to_flat(
+    label: &str,
+    (views, view_data, has_outlined): (&[u128], &[u8], bool),
+    (flat_data, flat_offsets): (&[u8], &[u32]),
+    buffer_id: u32,
+) {
+    assert_eq!(views.len() + 1, flat_offsets.len(), "{label}: views len");
+    let mut any_outlined = false;
+    for (i, &view) in views.iter().enumerate() {
+        let expected = &flat_data[flat_offsets[i] as usize..flat_offsets[i + 1] as usize];
+        let b = view.to_le_bytes();
+        let len = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        assert_eq!(len, expected.len(), "{label}: row {i} len");
+        if len <= 12 {
+            assert_eq!(&b[4..4 + len], expected, "{label}: row {i} inline bytes");
+            assert!(
+                b[4 + len..16].iter().all(|&x| x == 0),
+                "{label}: row {i} inline padding non-zero"
+            );
+        } else {
+            any_outlined = true;
+            assert!(has_outlined, "{label}: row {i} outlined but flag false");
+            assert_eq!(&b[4..8], &expected[..4], "{label}: row {i} prefix");
+            let got_buf = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+            let got_off = u32::from_le_bytes([b[12], b[13], b[14], b[15]]) as usize;
+            assert_eq!(got_buf, buffer_id, "{label}: row {i} buffer_id");
+            assert_eq!(
+                &view_data[got_off..got_off + len],
+                expected,
+                "{label}: row {i} outlined bytes"
+            );
+        }
+    }
+    assert_eq!(has_outlined, any_outlined, "{label}: has_outlined");
+}
+
 fn assert_indices_views_parity(label: &str, page: FrsePage<'_>, row_ids: &[u32], buffer_id: u32) {
     let dec = page.decode();
+    let is_wd = page.anchor_mode() == AnchorMode::WholeDictionary;
     let mut flat_data = Vec::new();
     let mut flat_offsets = Vec::new();
     dec.indices(row_ids, &mut flat_data, &mut flat_offsets)
@@ -2898,10 +2935,19 @@ fn assert_indices_views_parity(label: &str, page: FrsePage<'_>, row_ids: &[u32],
         .indices_views(row_ids, buffer_id, &mut view_data, &mut views)
         .unwrap_or_else(|e| panic!("{label}: indices_views failed: {e}"));
     assert_eq!(has_outlined, expected_outlined, "{label}: has_outlined");
-    assert_eq!(views, expected_views, "{label}: views bit-for-bit");
+    assert_views_resolve_to_flat(
+        label,
+        (&views, &view_data, has_outlined),
+        (&flat_data, &flat_offsets),
+        buffer_id,
+    );
     if has_outlined {
-        assert_eq!(view_data, flat_data, "{label}: output bytes");
+        if !is_wd {
+            assert_eq!(views, expected_views, "{label}: views bit-for-bit");
+            assert_eq!(view_data, flat_data, "{label}: output bytes");
+        }
     } else {
+        assert_eq!(views, expected_views, "{label}: inline views bit-for-bit");
         assert!(view_data.is_empty(), "{label}: inline-only output cleared");
         assert_eq!(
             view_data.capacity(),
@@ -2917,9 +2963,9 @@ fn assert_indices_views_parity(label: &str, page: FrsePage<'_>, row_ids: &[u32],
         .indices_views(row_ids, buffer_id, &mut dirty_data, &mut dirty_views)
         .unwrap_or_else(|e| panic!("{label}: dirty indices_views failed: {e}"));
     assert_eq!(has_outlined_dirty, expected_outlined, "{label}: dirty flag");
-    assert_eq!(dirty_views, expected_views, "{label}: dirty views");
+    assert_eq!(dirty_views, views, "{label}: dirty views");
     if has_outlined_dirty {
-        assert_eq!(dirty_data, flat_data, "{label}: dirty output bytes");
+        assert_eq!(dirty_data, view_data, "{label}: dirty output bytes");
     } else {
         assert!(dirty_data.is_empty(), "{label}: dirty inline output empty");
     }
@@ -2933,6 +2979,7 @@ fn assert_range_views_parity(
     expect_zero_alloc_inline: bool,
 ) {
     let dec = page.decode();
+    let is_wd = page.anchor_mode() == AnchorMode::WholeDictionary;
     let mut flat_data = Vec::new();
     let mut flat_offsets = Vec::new();
     dec.range(range.clone(), &mut flat_data, &mut flat_offsets)
@@ -2946,10 +2993,19 @@ fn assert_range_views_parity(
         .range_views(range, buffer_id, &mut view_data, &mut views)
         .unwrap_or_else(|e| panic!("{label}: range_views failed: {e}"));
     assert_eq!(has_outlined, expected_outlined, "{label}: has_outlined");
-    assert_eq!(views, expected_views, "{label}: views bit-for-bit");
+    assert_views_resolve_to_flat(
+        label,
+        (&views, &view_data, has_outlined),
+        (&flat_data, &flat_offsets),
+        buffer_id,
+    );
     if has_outlined {
-        assert_eq!(view_data, flat_data, "{label}: output bytes");
+        if !is_wd {
+            assert_eq!(views, expected_views, "{label}: views bit-for-bit");
+            assert_eq!(view_data, flat_data, "{label}: output bytes");
+        }
     } else {
+        assert_eq!(views, expected_views, "{label}: inline views bit-for-bit");
         assert!(view_data.is_empty(), "{label}: inline-only output cleared");
         if expect_zero_alloc_inline {
             assert_eq!(

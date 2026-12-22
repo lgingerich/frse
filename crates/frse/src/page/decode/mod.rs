@@ -13,11 +13,14 @@
 
 mod framed;
 mod gather;
+mod pinned;
 mod single_row;
 #[cfg(test)]
 mod tests;
 mod views;
 mod whole_dict;
+
+pub use pinned::FrsePinnedPage;
 
 use std::ops::Range;
 
@@ -36,7 +39,7 @@ use views::{
     IndicesViewsOut, ViewsOut, compact_masked_tile_views, decode_indices_views_framed,
     decode_indices_views_framed_append, decode_indices_views_whole_dict,
     decode_range_views_inline_scratch, decode_range_views_into, is_inline_only_o1,
-    push_views_from_tile,
+    push_views_from_tile, try_decode_range_views_whole_dict_zero_exp,
 };
 use whole_dict::{FlatDictSlice, decode_from_flat_dict_slice, decode_whole_dictionary_range};
 
@@ -261,6 +264,18 @@ impl<'a> PageDecoder<'a> {
             out_views.resize(count, 0u128);
             return Ok(false);
         }
+        if let PageKind::WholeDict(wd) = self.page.kind()
+            && let Some(has_outlined) = try_decode_range_views_whole_dict_zero_exp(
+                wd,
+                range.clone(),
+                buffer_id,
+                output,
+                out_views,
+            )?
+        {
+            debug_assert_eq!(out_views.len(), count);
+            return Ok(has_outlined);
+        }
         let range_bytes = self.range_byte_len(range.clone())?;
         if range_bytes == 0 {
             output.clear();
@@ -310,9 +325,9 @@ impl<'a> PageDecoder<'a> {
     /// - `len > 12`: `[len: u32][prefix: 4B][buffer_id: u32][offset: u32]`
     ///
     /// Returns `Ok(true)` iff at least one selected row had `len > 12` and references `output`
-    /// (in which case `output` holds the exact concatenation of all selected rows). When
-    /// `Ok(false)`, `output` is cleared without allocating a backing buffer so callers need not
-    /// retain one.
+    /// (for `WholeDictionary` pages, `output` holds the deduplicated dictionary buffer rather than
+    /// expanded row copies). When `Ok(false)`, `output` is cleared without allocating a backing
+    /// buffer so callers need not retain one.
     ///
     /// # Errors
     /// Returns [`FrseError::IdOutOfBounds`] if any id is `>= page.row_count()`, or

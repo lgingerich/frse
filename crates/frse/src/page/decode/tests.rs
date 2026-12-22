@@ -311,7 +311,7 @@ fn mask_views_matches_mask_across_modes_selectivities_and_mixed_tiles() {
                     materialize_german_views(&view_data, &views, has_outlined),
                     expected
                 );
-                if has_outlined {
+                if has_outlined && page.anchor_mode() != crate::AnchorMode::WholeDictionary {
                     assert_eq!(view_data, ref_data);
                 }
             }
@@ -879,4 +879,195 @@ fn non_monotonic_row_lens_mask_returns_corrupt_block() {
         page.decode().mask_views(&mask, 0, &mut data, &mut views),
         Err(FrseError::CorruptBlock { .. })
     ));
+}
+
+fn assert_pinned_range_and_bulk_parity(label: &str, page: crate::FrsePage<'_>) {
+    let pinned = page.into_pinned().expect("into_pinned");
+    let dec = page.decode();
+    let n = page.row_count();
+
+    let (mut d_ref, mut o_ref) = (Vec::new(), Vec::new());
+    let (mut d_pin, mut o_pin) = (Vec::new(), Vec::new());
+    dec.all(&mut d_ref, &mut o_ref);
+    pinned.all(&mut d_pin, &mut o_pin);
+    assert_eq!(d_pin, d_ref, "{label}: all data");
+    assert_eq!(o_pin, o_ref, "{label}: all offsets");
+
+    let (mut vd_pin, mut v_pin) = (Vec::new(), Vec::new());
+    let has_ool = pinned.all_views(7, &mut vd_pin, &mut v_pin);
+    let expected_rows: Vec<Vec<u8>> = o_ref
+        .windows(2)
+        .map(|w| d_ref[w[0] as usize..w[1] as usize].to_vec())
+        .collect();
+    assert_eq!(
+        materialize_german_views(&vd_pin, &v_pin, has_ool),
+        expected_rows,
+        "{label}: all_views"
+    );
+
+    if n > 0 {
+        let r = (n / 5)..(n * 4 / 5).max(1);
+        let (mut rd_ref, mut ro_ref) = (Vec::new(), Vec::new());
+        let (mut rd_pin, mut ro_pin) = (Vec::new(), Vec::new());
+        dec.range(r.clone(), &mut rd_ref, &mut ro_ref)
+            .expect("dec range");
+        pinned
+            .range(r.clone(), &mut rd_pin, &mut ro_pin)
+            .expect("pinned range");
+        assert_eq!(rd_pin, rd_ref, "{label}: range data");
+        assert_eq!(ro_pin, ro_ref, "{label}: range offsets");
+
+        let (mut rvd, mut rv) = (Vec::new(), Vec::new());
+        let r_ool = pinned
+            .range_views(r, 7, &mut rvd, &mut rv)
+            .expect("pinned range_views");
+        let r_exp: Vec<Vec<u8>> = ro_ref
+            .windows(2)
+            .map(|w| rd_ref[w[0] as usize..w[1] as usize].to_vec())
+            .collect();
+        assert_eq!(
+            materialize_german_views(&rvd, &rv, r_ool),
+            r_exp,
+            "{label}: range_views"
+        );
+    }
+}
+
+fn assert_pinned_ra_and_indices_parity(label: &str, page: crate::FrsePage<'_>) {
+    use crate::FrseError;
+
+    let pinned = page.into_pinned().expect("into_pinned");
+    let dec = page.decode();
+    let n = page.row_count();
+
+    let mut r_ref = Vec::new();
+    let mut r_pin = Vec::new();
+    let step = (n / 32).max(1) as usize;
+    for id in (0..n).step_by(step) {
+        let valid_ref = dec.row(id, &mut r_ref).expect("dec row");
+        let valid_pin = pinned.row(id, &mut r_pin).expect("pinned row");
+        assert_eq!(valid_pin, valid_ref, "{label}: row {id} valid");
+        assert_eq!(r_pin, r_ref, "{label}: row {id} bytes");
+
+        let mut exact = vec![0xCCu8; r_ref.len()];
+        let got = pinned.row_into(id, &mut exact).expect("pinned row_into");
+        if valid_ref {
+            assert_eq!(
+                got,
+                Some(u32::try_from(r_ref.len()).expect("row len fits u32")),
+                "{label}: row_into {id} len"
+            );
+            assert_eq!(exact, r_ref, "{label}: row_into {id} bytes");
+        } else {
+            assert_eq!(got, None, "{label}: row_into {id} null");
+        }
+    }
+    assert!(matches!(
+        pinned.row(n, &mut r_pin),
+        Err(FrseError::IdOutOfBounds { .. })
+    ));
+
+    let ids: Vec<u32> = if n == 0 {
+        Vec::new()
+    } else {
+        (0..n.min(40))
+            .map(|i: u32| (i.wrapping_mul(37) + 3) % n)
+            .collect()
+    };
+    let (mut id_ref, mut io_ref) = (Vec::new(), Vec::new());
+    let (mut id_pin, mut io_pin) = (Vec::new(), Vec::new());
+    dec.indices(&ids, &mut id_ref, &mut io_ref)
+        .expect("dec indices");
+    pinned
+        .indices(&ids, &mut id_pin, &mut io_pin)
+        .expect("pinned indices");
+    assert_eq!(id_pin, id_ref, "{label}: indices data");
+    assert_eq!(io_pin, io_ref, "{label}: indices offsets");
+
+    let (mut ivd, mut iv) = (Vec::new(), Vec::new());
+    let i_ool = pinned
+        .indices_views(&ids, 7, &mut ivd, &mut iv)
+        .expect("pinned indices_views");
+    let i_exp: Vec<Vec<u8>> = io_ref
+        .windows(2)
+        .map(|w| id_ref[w[0] as usize..w[1] as usize].to_vec())
+        .collect();
+    assert_eq!(
+        materialize_german_views(&ivd, &iv, i_ool),
+        i_exp,
+        "{label}: indices_views"
+    );
+}
+
+#[test]
+fn pinned_page_matches_page_decoder_across_all_modes_and_edges() {
+    use crate::{CodecConfig, EncodeInput, FrseCodec};
+
+    let check = |label: &str, page: crate::FrsePage<'_>| {
+        assert_pinned_range_and_bulk_parity(label, page);
+        assert_pinned_ra_and_indices_parity(label, page);
+    };
+
+    let default_codec = FrseCodec::default();
+    let no_wd_codec = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false));
+
+    let empty = default_codec.encode(&[] as &[&[u8]]).expect("empty");
+    check("empty", empty.as_page());
+    let one = default_codec
+        .encode(&[b"single_row_payload_value".as_slice()])
+        .expect("one");
+    check("one_row", one.as_page());
+    let all_null = default_codec
+        .encode_with(EncodeInput::slices(&[b"".as_slice(); 64]).with_validity(&[0u8; 8]))
+        .expect("all_null");
+    check("all_null", all_null.as_page());
+
+    let wd_rows: Vec<String> = (0..1024)
+        .map(|i| {
+            format!(
+                "https://cdn.example.com/category_{:02}/item_{:02}",
+                i % 11,
+                i % 7
+            )
+        })
+        .collect();
+    let wd_refs: Vec<&[u8]> = wd_rows.iter().map(String::as_bytes).collect();
+    let mut wd_valid = vec![0xFFu8; 128];
+    wd_valid[0] = 0b1010_1010;
+    let wd_buf = default_codec
+        .encode_with(EncodeInput::slices(&wd_refs).with_validity(&wd_valid))
+        .expect("wd");
+    check("whole_dict_nullable", wd_buf.as_page());
+
+    let sym_rows: Vec<String> = (0..600)
+        .map(|i| {
+            format!(
+                "https://api.service.example.org/v2/users/{i:06}/profile?lang=ja_東京_{:03}",
+                (i * 19) % 997
+            )
+        })
+        .collect();
+    let sym_refs: Vec<&[u8]> = sym_rows.iter().map(String::as_bytes).collect();
+    let sym_buf = no_wd_codec.encode(&sym_refs).expect("sym");
+    check("framed_symbol", sym_buf.as_page());
+
+    let uuid_rows: Vec<String> = (0..512)
+        .map(|i| format!("{i:08x}-1234-5678-9abc-{:012x}", i * 7919))
+        .collect();
+    let uuid_refs: Vec<&[u8]> = uuid_rows.iter().map(String::as_bytes).collect();
+    let uuid_buf = no_wd_codec.encode(&uuid_refs).expect("uuid");
+    check("framed_radix", uuid_buf.as_page());
+
+    let lz_rows: Vec<String> = (0..128)
+        .map(|i| {
+            format!(
+                "{{\"id\":{i},\"payload\":\"{}\",\"tail\":\"{}\"}}",
+                "abcdefghij0123456789".repeat(12),
+                format!("entry_{i:04}_suffix").repeat(4)
+            )
+        })
+        .collect();
+    let lz_refs: Vec<&[u8]> = lz_rows.iter().map(String::as_bytes).collect();
+    let lz_buf = no_wd_codec.encode(&lz_refs).expect("row_lz");
+    check("framed_row_lz", lz_buf.as_page());
 }

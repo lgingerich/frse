@@ -609,21 +609,34 @@ impl<'a> WholeDictView<'a> {
         if len == 0 {
             return Ok(());
         }
+        if dict_count == 0 {
+            out_views.resize(out_views.len() + len, 0u128);
+            return Ok(());
+        }
         out_views.reserve(len);
         let buf_patch = u128::from(buffer_id) << 64;
         self.ids
-            .for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
-                if buffer_id == 0 {
-                    out_views.extend(chunk.iter().map(|&id| dict_views[id as usize]));
-                } else {
-                    out_views.extend(chunk.iter().map(|&id| {
-                        let view = dict_views[id as usize];
-                        if (view & 0xffff_ffff) > 12 {
-                            view | buf_patch
-                        } else {
-                            view
-                        }
-                    }));
+            .for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+                crate::codecs::mini_block::IdRangeRun::Repeat { id, count } => {
+                    let mut view = dict_views[id as usize];
+                    if buffer_id != 0 && (view & 0xffff_ffff) > 12 {
+                        view |= buf_patch;
+                    }
+                    out_views.resize(out_views.len() + count, view);
+                }
+                crate::codecs::mini_block::IdRangeRun::Slice(chunk) => {
+                    if buffer_id == 0 {
+                        out_views.extend(chunk.iter().map(|&id| dict_views[id as usize]));
+                    } else {
+                        out_views.extend(chunk.iter().map(|&id| {
+                            let view = dict_views[id as usize];
+                            if (view & 0xffff_ffff) > 12 {
+                                view | buf_patch
+                            } else {
+                                view
+                            }
+                        }));
+                    }
                 }
             });
         Ok(())

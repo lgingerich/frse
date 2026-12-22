@@ -18,7 +18,7 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 /// Reconstruct one non-empty framed row into `target` from an already-unpacked 64-row group,
 /// handling constant prefixes and `O(|row_i|)` `Delta16` backward-skip prefix chaining.
 #[inline]
-fn decode_framed_row_from_group(
+pub(super) fn decode_framed_row_from_group(
     pref: &[u8],
     gbuf: &GroupLens,
     lane: usize,
@@ -145,7 +145,7 @@ pub(super) enum RowTargets<'a> {
 
 impl RowTargets<'_> {
     #[inline]
-    fn for_each(self, mut f: impl FnMut(usize, &mut [u8])) {
+    pub(super) fn for_each(self, mut f: impl FnMut(usize, &mut [u8])) {
         match self {
             Self::Single { row_id, target } => f(row_id as usize, target),
             Self::Gather {

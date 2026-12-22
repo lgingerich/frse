@@ -133,14 +133,14 @@ pub(super) fn build_small_table<const CAP: usize, const STRIDE: usize>(
     (table, lens, all_short)
 }
 
-enum DictBacking<'a> {
+pub(super) enum DictBacking<'a> {
     Borrowed(&'a [u8]),
     Owned(Vec<u8>),
 }
 
 impl DictBacking<'_> {
     #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(s) => s,
             Self::Owned(v) => v,
@@ -148,7 +148,7 @@ impl DictBacking<'_> {
     }
 }
 
-enum SmallDictTable {
+pub(super) enum SmallDictTable {
     None,
     Table16 {
         table: [[u8; 16]; 256],
@@ -163,7 +163,7 @@ enum SmallDictTable {
 }
 
 impl SmallDictTable {
-    fn from_dict(dict: FlatDictSlice<'_>) -> Self {
+    pub(super) fn from_dict(dict: FlatDictSlice<'_>) -> Self {
         let dict_count = dict.offsets.len() - 1;
         if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
             let (table, lens, all_short) = build_small_table::<256, 16>(dict);
@@ -185,7 +185,7 @@ impl SmallDictTable {
     }
 
     #[inline]
-    fn decode_range(
+    pub(super) fn decode_range(
         &self,
         dict: FlatDictSlice<'_>,
         ids: MiniBlockIdsView<'_>,
@@ -279,27 +279,6 @@ impl<'a> PreparedWholeDict<'a> {
             offsets,
             small,
         })
-    }
-
-    #[inline]
-    pub(super) fn range_byte_len(&self, range: Range<u32>) -> usize {
-        let offsets = &self.offsets;
-        let mut total = 0usize;
-        self.ids
-            .for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
-                IdRangeRun::Repeat { id, count } => {
-                    let i = id as usize;
-                    let len = (offsets[i + 1] - offsets[i]) as usize;
-                    total += len * count;
-                }
-                IdRangeRun::Slice(chunk) => {
-                    for &id in chunk {
-                        let i = id as usize;
-                        total += (offsets[i + 1] - offsets[i]) as usize;
-                    }
-                }
-            });
-        total
     }
 
     #[inline]

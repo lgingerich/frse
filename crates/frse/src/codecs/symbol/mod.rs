@@ -57,7 +57,7 @@ mod wire;
 
 use std::sync::OnceLock;
 
-pub(crate) use decode::read_u12_token;
+pub(crate) use decode::{InlineSymEntry, read_u12_token};
 pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{

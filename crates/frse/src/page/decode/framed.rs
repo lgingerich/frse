@@ -79,7 +79,7 @@ pub(super) fn decode_framed_range(
     }
 }
 
-fn decode_direct_row_lz_range(
+pub(super) fn decode_direct_row_lz_range(
     lz_view: RowLzPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     cp: &[u8],
@@ -122,7 +122,7 @@ fn decode_direct_row_lz_range(
     narrow(write_off)
 }
 
-fn decode_delta16_row_lz_range(
+pub(super) fn decode_delta16_row_lz_range(
     lz_view: RowLzPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
@@ -392,7 +392,7 @@ fn copy_slop_short<S: Simd>(
     }
 }
 
-fn decode_direct_raw_range(
+pub(super) fn decode_direct_raw_range(
     raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     cp: &[u8],
@@ -451,7 +451,7 @@ fn decode_direct_raw_range(
     narrow(write_off)
 }
 
-fn decode_delta16_raw_range(
+pub(super) fn decode_delta16_raw_range(
     raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
@@ -490,7 +490,7 @@ fn decode_delta16_raw_range(
 // ================================================================================================
 
 #[inline(never)]
-fn decode_direct_symbol_range(
+pub(super) fn decode_direct_symbol_range(
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
@@ -829,7 +829,7 @@ pub(super) struct Delta16SymSrc<'a> {
 }
 
 #[inline(never)]
-fn decode_delta16_symbol_range(
+pub(super) fn decode_delta16_symbol_range(
     src: Delta16SymSrc<'_>,
     cp: &[u8],
     range: Range<usize>,
@@ -950,7 +950,7 @@ pub(super) fn decode_delta16_symbol_lanes<S: Simd>(
 // ================================================================================================
 
 #[inline(never)]
-fn decode_direct_radix_range(
+pub(super) fn decode_direct_radix_range(
     ctx: RadixGroupCtx<'_>,
     row_lens: IndexedPackedU32<'_>,
     range: Range<usize>,
@@ -1267,7 +1267,7 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
 }
 
 #[inline(never)]
-fn decode_delta16_radix_range(
+pub(super) fn decode_delta16_radix_range(
     ctx: RadixGroupCtx<'_>,
     row_lens: IndexedPackedU32<'_>,
     plens: IndexedPackedU32<'_>,
