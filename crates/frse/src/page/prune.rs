@@ -938,7 +938,7 @@ fn compute_min_max_direct_symbol(
         let mut rlens = [0u32; PACKED_GROUP_SIZE];
         let mut row_buf = Vec::new();
 
-        for g in 0..sym_view.tok_counts.group_count() {
+        for g in 0..sym_view.tok_index.group_count() {
             let mut mask = validity.word(g, row_count);
             if mask == 0 {
                 continue;

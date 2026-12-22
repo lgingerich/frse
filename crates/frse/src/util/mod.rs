@@ -16,6 +16,7 @@ pub(crate) mod indexed_packed;
 pub(crate) mod input;
 pub(crate) mod sample;
 pub(crate) mod slop;
+pub(crate) mod tok_index;
 pub(crate) mod wire;
 
 use std::fmt::Debug;

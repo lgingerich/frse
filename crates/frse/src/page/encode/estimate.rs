@@ -545,7 +545,7 @@ impl FramedEvalCtx<'_, '_> {
             self.target.rows(),
             self.sample.has_nulls(),
             self.sample.active_groups_for(self.target.rows()),
-        );
+        ) + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD;
         Some(wire_cost::symbol_residual_total_wire_len(
             table_wire_len as usize,
             scale_bytes(u64_to_usize(residual_payload_bytes), self.eval_scale),

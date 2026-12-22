@@ -1209,10 +1209,11 @@ impl<'a> PageValidity<'a> {
 }
 
 /// Parsed `[7] RESIDUALS` layout for `ResidualMode::Symbol`:
-/// `stream_len: u32 LE` + raw symbol stream + `IndexedPackedU32` `tok_counts`.
+/// `stream_len: u32 LE` + raw symbol stream + `SymbolTokIndexView` (`block_dir` + linear-slope
+/// `local_tok_ends` + 16-byte zero pad).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SymbolPayloadView<'a> {
-    pub(super) tok_counts: IndexedPackedU32<'a>,
+    pub(super) tok_index: crate::util::tok_index::SymbolTokIndexView<'a>,
     pub(super) stream: &'a [u8],
 }
 
@@ -1221,7 +1222,7 @@ impl<'a> SymbolPayloadView<'a> {
     pub(super) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
         if num_rows == 0 {
             return Ok(Self {
-                tok_counts: IndexedPackedU32::open_trusted(&[], 0)?,
+                tok_index: crate::util::tok_index::SymbolTokIndexView::open_trusted(&[], 0)?,
                 stream: &[],
             });
         }
@@ -1241,25 +1242,32 @@ impl<'a> SymbolPayloadView<'a> {
             });
         }
         let stream = &section[size_of::<u32>()..tok_start];
-        let tok_counts = IndexedPackedU32::open_trusted(&section[tok_start..], num_rows)?;
-        Ok(Self { tok_counts, stream })
+        let tok_index = crate::util::tok_index::SymbolTokIndexView::open_trusted(
+            &section[tok_start..],
+            num_rows,
+        )?;
+        Ok(Self { tok_index, stream })
     }
 
-    /// Unpack token counts for 64-row group `g` and fill cumulative token offsets
-    /// `tok_offs[0..=glen]`, returning `glen`.
+    #[inline(always)]
+    pub(super) fn tok_span_at(&self, row_idx: usize) -> Range<usize> {
+        self.tok_index.tok_span_at(row_idx)
+    }
+
+    #[inline(always)]
+    pub(super) fn tok_offset_at(&self, row_idx: usize) -> usize {
+        self.tok_index.tok_offset_at(row_idx)
+    }
+
+    /// Unpack cumulative token offsets for 64-row group `g` into `tok_offs[0..=glen]`, returning
+    /// `glen`.
     #[inline]
     pub(super) fn unpack_group_tok_offsets(
         &self,
         g: usize,
         tok_offs: &mut [usize; PACKED_GROUP_SIZE + 1],
     ) -> usize {
-        let mut tcnt_buf = [0u32; PACKED_GROUP_SIZE];
-        let glen = self.tok_counts.unpack_group(g, &mut tcnt_buf);
-        tok_offs[0] = self.tok_counts.group_cum(g) as usize;
-        for i in 0..glen {
-            tok_offs[i + 1] = tok_offs[i] + tcnt_buf[i] as usize;
-        }
-        glen
+        self.tok_index.unpack_group_tok_offsets(g, tok_offs)
     }
 }
 
@@ -2324,24 +2332,9 @@ impl FramedPage<'_> {
         (symbol_table, payload): (SectionSpan, SectionSpan),
     ) -> Result<SortedOutcome, FrseError> {
         let sym_view = self.symbol_view(payload)?;
-        let mut cached_g = usize::MAX;
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
         Ok(self.with_symbol_table(symbol_table, |table| {
             eval_direct_query(start_id, self.num_rows(), query, |mid, rhs, is_prefix| {
-                let row = mid as usize;
-                let g = row >> 6;
-                let lane = row & 63;
-                let range = if g == cached_g {
-                    tok_offs[lane]..tok_offs[lane + 1]
-                } else if lane == 0 {
-                    let start = sym_view.tok_counts.group_cum(g) as usize;
-                    let len = sym_view.tok_counts.value_at(row) as usize;
-                    start..start + len
-                } else {
-                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                    cached_g = g;
-                    tok_offs[lane]..tok_offs[lane + 1]
-                };
+                let range = sym_view.tok_span_at(mid as usize);
                 if is_prefix {
                     if table.early_exit_starts_with::<false>(sym_view.stream, range, rhs) {
                         Ordering::Equal
@@ -2495,25 +2488,9 @@ impl FramedPage<'_> {
         (symbol_table, payload): (SectionSpan, SectionSpan),
     ) -> Result<SortedOutcome, FrseError> {
         let sym_view = self.symbol_view(payload)?;
-        let mut cached_g = usize::MAX;
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
         Ok(self.with_symbol_table(symbol_table, |table| {
             eval_delta16_query(bounds, plens, query, |row, rhs| {
-                let g = row >> 6;
-                let lane = row & 63;
-                let range = if g == cached_g {
-                    tok_offs[lane]..tok_offs[lane + 1]
-                } else if lane == 0 {
-                    // Group-boundary leaders (`0, 64, 128, ...`) resolve in O(1) without unpacking
-                    // all 64 token counts of group `g`.
-                    let start = sym_view.tok_counts.group_cum(g) as usize;
-                    let len = sym_view.tok_counts.value_at(row) as usize;
-                    start..start + len
-                } else {
-                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                    cached_g = g;
-                    tok_offs[lane]..tok_offs[lane + 1]
-                };
+                let range = sym_view.tok_span_at(row);
                 table.early_exit_compare_lcp(sym_view.stream, range, rhs)
             })
         }))

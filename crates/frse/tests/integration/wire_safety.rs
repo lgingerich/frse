@@ -811,7 +811,8 @@ fn rejects_delta16_symbol_with_long_prefixes() {
     let mut residuals = Vec::new();
     residuals.extend_from_slice(&1u32.to_le_bytes()); // stream_len = 1
     residuals.push(1u8); // token 0 = LongPrefix code (body_count + 0 = 1)
-    residuals.extend_from_slice(&indexed_packed_const(1)); // tok_counts = [1]
+    residuals.extend_from_slice(&indexed_packed_const(1)); // tok_index = const(1)
+    residuals.extend_from_slice(&[0u8; 16]); // SYMBOL_WIRE_TAIL_PAD
 
     // Baseline Direct + Symbol + LongPrefix is valid and decodes cleanly.
     let direct_flags = (2u16 << 2) | FLAG_ALL_ASCII;
@@ -857,7 +858,8 @@ fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
     let row_lens = indexed_packed_const(3);
     let mut residuals = Vec::new();
     residuals.extend_from_slice(&0u32.to_le_bytes()); // stream_len = 0
-    residuals.extend_from_slice(&indexed_packed_const(0)); // tok_counts = [0]
+    residuals.extend_from_slice(&indexed_packed_const(0)); // tok_index = const(0)
+    residuals.extend_from_slice(&[0u8; 16]); // SYMBOL_WIRE_TAIL_PAD
 
     // Baseline with body_count == 1 is accepted and decodes `"abc"`.
     let valid_sym_table = [1u8, 0, 0, 1, 1, b'a'];

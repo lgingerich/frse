@@ -1082,8 +1082,7 @@ fn decode_row_symbol_direct(sym: &PinnedFramedSymbol<'_>, row_idx: usize, output
         output.extend_from_slice(&cp[..len]);
         return;
     }
-    let (tok_start, tok_len) = sym.sym_view.tok_counts.offset_and_len_at(row_idx);
-    let ts = tok_start as usize;
+    let tok_range = sym.sym_view.tok_span_at(row_idx);
     output.resize(len + 16, 0);
     if !cp.is_empty() {
         output[..cp.len()].copy_from_slice(cp);
@@ -1092,7 +1091,7 @@ fn decode_row_symbol_direct(sym: &PinnedFramedSymbol<'_>, row_idx: usize, output
         &sym.inline_entries,
         sym.all_inline,
         sym.sym_view.stream,
-        ts..ts + tok_len as usize,
+        tok_range,
         &mut output[cp.len()..],
     );
     output.truncate(len);
@@ -1143,13 +1142,12 @@ fn decode_row_into_symbol_direct(
             return Ok(Some(len));
         }
     }
-    let (tok_start, tok_len) = sym.sym_view.tok_counts.offset_and_len_at(row_idx);
-    let ts = tok_start as usize;
+    let tok_range = sym.sym_view.tok_span_at(row_idx);
     let _ = sym.table.decode_ra_inline(
         &sym.inline_entries,
         sym.all_inline,
         sym.sym_view.stream,
-        ts..ts + tok_len as usize,
+        tok_range,
         &mut target[cp.len()..],
     );
     Ok(Some(len))
@@ -1236,6 +1234,31 @@ fn decode_pinned_raw_targets(
 
 fn decode_pinned_symbol_targets(sym: &PinnedFramedSymbol<'_>, targets: RowTargets<'_>) {
     let cp = sym.fp.const_prefix();
+    if sym.plens.is_none() {
+        // Strict O(1) per-row fast path: `SymbolTokIndexView::tok_span_at` reads only 2 bit-packed
+        // cumulative ends per row without unpacking all 64 rows of a group.
+        targets.for_each(|row_idx, dst| {
+            if dst.is_empty() {
+                return;
+            }
+            if !cp.is_empty() {
+                let take = cp.len().min(dst.len());
+                dst[..take].copy_from_slice(&cp[..take]);
+                if dst.len() <= cp.len() {
+                    return;
+                }
+            }
+            let tok_range = sym.sym_view.tok_span_at(row_idx);
+            let _ = sym.table.decode_ra_inline(
+                &sym.inline_entries,
+                sym.all_inline,
+                sym.sym_view.stream,
+                tok_range,
+                &mut dst[cp.len()..],
+            );
+        });
+        return;
+    }
     let mut cached_g = usize::MAX;
     let mut gbuf = GroupLens::new();
     let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];

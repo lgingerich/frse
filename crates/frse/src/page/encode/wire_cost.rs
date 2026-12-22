@@ -342,10 +342,7 @@ pub(super) const fn delta16_symbol_tok_counts_floor(
         return 0;
     }
     if !has_zero_suffix_rows {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    if row_count <= PACKED_GROUP_SIZE {
-        return 1 + packed_group_wire_len(row_count, 0..=1);
+        return INDEXED_PACKED_CONSTANT_BYTES + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD;
     }
     let full_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
     let active = if active_groups < full_groups {
@@ -356,7 +353,8 @@ pub(super) const fn delta16_symbol_tok_counts_floor(
     let inactive = full_groups - active;
     1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
         + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
-        + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
+        + inactive * 2
+        + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD
 }
 
 /// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.

@@ -336,11 +336,11 @@ pub(super) fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target:
                 }
             }
             let sym_view = fp.symbol_view(payload).expect("trusted symbol payload");
-            let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_id);
+            let tok_range = sym_view.tok_span_at(row_id);
             fp.with_symbol_table(symbol_table, |table| {
                 let _ = table.decode_random_access_tokens(
                     sym_view.stream,
-                    tok_start as usize..(tok_start + tok_len) as usize,
+                    tok_range,
                     &mut target[cp.len()..],
                 );
             });

@@ -1154,7 +1154,8 @@ fn phase2_folded_validity_constant_and_lex_sorted_rejections() {
     // 2. Unsorted symbol dictionary with FLAG_LEX_SORTED_SYMS must be rejected by open().
     let sym_table = [2u8, 0, 0, 1, 1, 1, b'z', b'a']; // "z" > "a" (unsorted!)
     let row_lens = [0u8, 1, 0, 0, 0];
-    let residuals = [1u8, 0, 0, 0, 0u8, 0u8, 1, 0, 0, 0]; // stream=[0], tok_counts=const(1)
+    let mut residuals = vec![1u8, 0, 0, 0, 0u8, 0u8, 1, 0, 0, 0]; // stream=[0], tok_index=const(1)
+    residuals.resize(residuals.len() + 16, 0); // SYMBOL_WIRE_TAIL_PAD
     let flags = (2u16 << 2)
         | crate::page::layout::FLAG_ALL_ASCII
         | crate::page::layout::FLAG_LEX_SORTED_SYMS;

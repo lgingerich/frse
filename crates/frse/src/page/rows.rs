@@ -391,13 +391,9 @@ fn eq_framed_symbol(
     let sym_view = fp.symbol_view(payload)?;
     if plens.is_none() {
         // Strict O(1) fast path for `Direct + Symbol`.
-        let (tok_start, tok_len) = sym_view.tok_counts.offset_and_len_at(row_idx);
+        let tok_range = sym_view.tok_span_at(row_idx);
         return Ok(fp.with_symbol_table(symbol_table, |table| {
-            table.early_exit_eq::<false>(
-                sym_view.stream,
-                tok_start as usize..(tok_start + tok_len) as usize,
-                body_needle,
-            )
+            table.early_exit_eq::<false>(sym_view.stream, tok_range, body_needle)
         }));
     }
     let g = row_idx >> BITMAP_WORD_SHIFT;
