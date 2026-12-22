@@ -78,7 +78,14 @@ pub(super) fn estimate_source<'a>(
 ) -> SizeEstimate {
     let row_count = rows.len();
     let null_count = rows.null_count();
-    let validity_len = wire_cost::validity_wire_len(row_count, null_count, config.store_validity());
+    let validity_len = if config.store_validity() && null_count > 0 && null_count < row_count {
+        match rows.validity_bitmap() {
+            Some(bitmap) => crate::util::bitmap::encoded_validity_wire_len(bitmap, row_count),
+            None => wire_cost::validity_wire_len(row_count, null_count, true),
+        }
+    } else {
+        0
+    };
     let has_validity_section = validity_len > 0;
     let checksum_len = wire_cost::checksum_wire_len(config.checksum());
 

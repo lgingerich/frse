@@ -169,7 +169,7 @@ fn canonical_wire_vectors_are_deterministic_and_roundtrip() {
     let v1_b = FrseCodec::default().encode(&[]).unwrap();
     assert_eq!(v1_a.as_bytes(), v1_b.as_bytes());
     assert_eq!(v1_a.compressed_bytes(), 16);
-    assert_eq!(&v1_a.as_bytes()[0..5], b"FRSE\x01");
+    assert_eq!(&v1_a.as_bytes()[0..5], b"FRSE\x02");
     let v1_page = FrsePage::open(v1_a.as_bytes(), &DecodeOptions::default()).unwrap();
     assert_eq!(v1_page.row_count(), 0);
 

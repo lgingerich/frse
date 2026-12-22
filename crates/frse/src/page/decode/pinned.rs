@@ -14,15 +14,16 @@ use super::framed::{
 use super::gather::{checked_next_offset, gather_whole_dict_ids, precompute_gather_offsets};
 use super::single_row::{GatherViewsSink, RowTargets, decode_framed_row_from_group};
 use super::views::{
-    ViewsOut, build_flat_dict_views, decode_delta16_radix_views, decode_delta16_symbol_views,
-    decode_direct_radix_views, decode_direct_raw_views, decode_direct_row_lz_views,
-    decode_direct_symbol_views, decode_range_views_inline_scratch_with, decode_range_views_tiled,
-    gather_dict_views_indices, gather_dict_views_range, is_inline_only_o1, make_german_view_padded,
-    measure_gather_views,
+    ViewsOut, build_flat_dict_views, decode_constant_indices_views, decode_constant_range_views,
+    decode_delta16_radix_views, decode_delta16_symbol_views, decode_direct_radix_views,
+    decode_direct_raw_views, decode_direct_row_lz_views, decode_direct_symbol_views,
+    decode_range_views_inline_scratch_with, decode_range_views_tiled, gather_dict_views_indices,
+    gather_dict_views_range, is_inline_only_o1, make_german_view_padded, measure_gather_views,
 };
 use super::whole_dict::{DictBacking, FlatDictSlice, SmallDictTable};
 use super::{
-    PageDecoder, RangeOut, resize_for_overwrite_u32, resize_zeroed_u32, unpack_all_offsets,
+    PageDecoder, RangeOut, constant_range_byte_len, decode_constant_indices, decode_constant_range,
+    resize_for_overwrite_u32, resize_zeroed_u32, unpack_all_offsets,
 };
 use crate::codecs::mini_block::{IdRangeRun, MiniBlockIdsView};
 use crate::codecs::radix::RadixExceptions;
@@ -31,8 +32,9 @@ use crate::codecs::symbol::{InlineSymEntry, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{
-    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RadixGroupBuf,
-    RadixGroupCtx, RadixPayloadView, RawPayloadView, SymbolPayloadView, WholeDictPage,
+    ConstantPage, FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta,
+    RadixGroupBuf, RadixGroupCtx, RadixPayloadView, RawPayloadView, SymbolPayloadView,
+    WholeDictPage,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
@@ -54,6 +56,7 @@ impl fmt::Debug for FrsePinnedPage<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = match &self.state {
             PinnedState::Empty => "Empty",
+            PinnedState::Constant(_) => "Constant",
             PinnedState::WholeDict(_) => "WholeDict",
             PinnedState::FramedRaw { .. } => "FramedRaw",
             PinnedState::FramedSymbol(_) => "FramedSymbol",
@@ -98,6 +101,7 @@ struct PinnedFramedRadix<'a> {
 
 enum PinnedState<'a> {
     Empty,
+    Constant(ConstantPage<'a>),
     WholeDict(Box<PinnedWholeDict<'a>>),
     FramedRaw {
         fp: FramedPage<'a>,
@@ -338,6 +342,7 @@ impl<'a> FrsePinnedPage<'a> {
                 Some(prepared) => PinnedState::WholeDict(Box::new(prepared)),
                 None => PinnedState::Empty,
             },
+            PageKind::Constant(c) => PinnedState::Constant(c),
             PageKind::Framed(fp) => PinnedState::prepare_framed(fp)?,
         };
         Ok(Self { page, state })
@@ -461,6 +466,11 @@ impl<'a> FrsePinnedPage<'a> {
             out_views.resize(count, 0u128);
             return Ok(false);
         }
+        if let PinnedState::Constant(c) = self.state {
+            return Ok(decode_constant_range_views(
+                c, range, buffer_id, output, out_views,
+            ));
+        }
         if let PinnedState::WholeDict(wd) = &self.state {
             return Ok(range_views_whole_dict(
                 wd, range, buffer_id, output, out_views,
@@ -529,6 +539,10 @@ impl<'a> FrsePinnedPage<'a> {
         }
         match &self.state {
             PinnedState::Empty => Ok(true),
+            PinnedState::Constant(c) => {
+                output.extend_from_slice(c.value());
+                Ok(true)
+            }
             PinnedState::WholeDict(wd) => {
                 let did = wd.ids.id_at(row_idx);
                 let entry = wd.entry_slice(did)?;
@@ -602,6 +616,14 @@ impl<'a> FrsePinnedPage<'a> {
         }
         match &self.state {
             PinnedState::Empty => Ok(Some(0)),
+            PinnedState::Constant(c) => {
+                let val = c.value();
+                if output.len() < val.len() {
+                    return Err(FrseError::buffer_too_small(val.len() as u64));
+                }
+                output[..val.len()].copy_from_slice(val);
+                Ok(Some(narrow(val.len())))
+            }
             PinnedState::WholeDict(wd) => {
                 let did = wd.ids.id_at(row_idx);
                 let entry = wd.entry_slice(did)?;
@@ -674,6 +696,7 @@ impl<'a> FrsePinnedPage<'a> {
         }
         match &self.state {
             PinnedState::Empty => Ok(()),
+            PinnedState::Constant(c) => decode_constant_indices(*c, row_ids, output, row_offsets),
             PinnedState::WholeDict(wd) => {
                 output.clear();
                 gather_whole_dict_ids(
@@ -746,6 +769,9 @@ impl<'a> FrsePinnedPage<'a> {
         out_views.reserve(row_ids.len());
         match &self.state {
             PinnedState::Empty => Ok(false),
+            PinnedState::Constant(c) => Ok(decode_constant_indices_views(
+                *c, row_ids, buffer_id, output, out_views,
+            )),
             PinnedState::WholeDict(wd) => {
                 let has_outlined = gather_dict_views_indices(
                     wd.validity,
@@ -821,7 +847,7 @@ impl<'a> FrsePinnedPage<'a> {
             }
             PinnedState::FramedSymbol(sym) => sym.row_lens,
             PinnedState::FramedRadix(rad) => rad.row_lens,
-            PinnedState::Empty | PinnedState::WholeDict(_) => {
+            PinnedState::Empty | PinnedState::Constant(_) | PinnedState::WholeDict(_) => {
                 unreachable!("framed_row_lens called on non-framed pinned page")
             }
         }
@@ -838,6 +864,7 @@ impl<'a> FrsePinnedPage<'a> {
         }
         match &self.state {
             PinnedState::Empty => Ok(0),
+            PinnedState::Constant(c) => constant_range_byte_len(*c, range),
             PinnedState::WholeDict(wd) => Ok(wd.range_byte_len(range)),
             _ => {
                 let row_lens = self.framed_row_lens();
@@ -868,6 +895,7 @@ impl<'a> FrsePinnedPage<'a> {
         let r = (range.start as usize)..(range.end as usize);
         match &self.state {
             PinnedState::Empty => Ok(0),
+            PinnedState::Constant(c) => decode_constant_range(*c, range, out),
             PinnedState::WholeDict(wd) => Ok(wd.decode_range(range, out, exact_bytes)),
             PinnedState::FramedRaw {
                 fp,
@@ -998,7 +1026,7 @@ impl<'a> FrsePinnedPage<'a> {
 
     fn decode_framed_targets_pinned(&self, targets: RowTargets<'_>) {
         match &self.state {
-            PinnedState::Empty | PinnedState::WholeDict(_) => {}
+            PinnedState::Empty | PinnedState::Constant(_) | PinnedState::WholeDict(_) => {}
             PinnedState::FramedRaw {
                 fp,
                 row_lens,

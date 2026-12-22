@@ -1244,7 +1244,7 @@ fn fill_repeated_entry_short_output_range_views_and_untrusted_open() {
 
         let mut canonical = Vec::new();
         canonical.extend_from_slice(b"FRSE");
-        canonical.push(1); // version
+        canonical.push(2); // version
         canonical.push((1 << 1) | (1 << 2)); // DICT_PAGE | DICT_IDS
         let mut flags = 1u16; // FLAG_IS_WHOLE_DICT
         if entry.is_ascii() {

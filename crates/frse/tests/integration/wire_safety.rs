@@ -212,8 +212,8 @@ fn rejects_bad_headers_reserved_flags_and_trailing_bytes() {
         );
     }
 
-    // Unsupported wire format version (byte 4 != 1) must fail with InvalidHeader.
-    for bad_version in [0u8, 2u8, 255u8] {
+    // Unsupported wire format version (byte 4 != 2) must fail with InvalidHeader.
+    for bad_version in [0u8, 1u8, 3u8, 255u8] {
         let mut wire = valid.clone();
         wire[4] = bad_version;
         assert_eq!(
@@ -311,14 +311,15 @@ fn rejects_oom_and_overflow_bombs() {
         Err(FrseError::LimitExceeded { .. })
     ));
 
-    // 4. WholeDictionary constant-run block with 100_000 identical rows stays tiny and opens in
-    //    O(1) without allocating per-row arrays.
+    // 4. Constant block with 100_000 identical rows stays tiny (zero-ID FLAG_CONSTANT) and opens
+    //    in O(1) without allocating per-row arrays.
     let many_identical = vec![b"constant_value".as_slice(); 100_000];
     let buf = FrseCodec::default().encode(&many_identical).unwrap();
-    assert_eq!(buf.as_page().anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
+    assert_eq!(buf.as_page().residual_mode(), ResidualMode::Empty);
     assert!(
-        buf.compressed_bytes() < 16_000,
-        "WholeDictionary constant runs must stay tiny: {}B",
+        buf.compressed_bytes() < 64,
+        "Constant page must stay tiny: {}B",
         buf.compressed_bytes()
     );
     let roundtrip = FrseBuf::open(buf.into_inner(), &opts).unwrap();
@@ -769,7 +770,7 @@ fn build_frse_v1_page(
     }
     let mut out = Vec::new();
     out.extend_from_slice(b"FRSE");
-    out.push(1u8);
+    out.push(2u8);
     out.push(section_mask);
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&num_rows.to_le_bytes());

@@ -36,16 +36,17 @@ use gather::{
 };
 use single_row::decode_framed_valid_row;
 use views::{
-    IndicesViewsOut, ViewsOut, compact_masked_tile_views, decode_indices_views_framed,
-    decode_indices_views_framed_append, decode_indices_views_whole_dict,
-    decode_range_views_inline_scratch, decode_range_views_into, is_inline_only_o1,
-    push_views_from_tile, try_decode_range_views_whole_dict_zero_exp,
+    IndicesViewsOut, ViewsOut, compact_masked_tile_views, decode_constant_indices_views,
+    decode_constant_range_views, decode_indices_views_framed, decode_indices_views_framed_append,
+    decode_indices_views_whole_dict, decode_range_views_inline_scratch, decode_range_views_into,
+    is_inline_only_o1, push_views_from_tile, try_decode_range_views_whole_dict_zero_exp,
 };
 use whole_dict::{FlatDictSlice, decode_from_flat_dict_slice, decode_whole_dictionary_range};
 
 use super::layout::ResidualLayout;
 use super::repr::{
-    FramedPage, FrsePage, PageKind, PageValidity, WholeDictView, for_each_packed_range_chunk,
+    ConstantPage, FramedPage, FrsePage, PageKind, PageValidity, WholeDictView,
+    for_each_packed_range_chunk,
 };
 use super::rows::PageRows;
 use crate::codecs::mini_block::IdRangeRun;
@@ -264,6 +265,11 @@ impl<'a> PageDecoder<'a> {
             out_views.resize(count, 0u128);
             return Ok(false);
         }
+        if let PageKind::Constant(c) = self.page.kind() {
+            let has_outlined = decode_constant_range_views(c, range, buffer_id, output, out_views);
+            debug_assert_eq!(out_views.len(), count);
+            return Ok(has_outlined);
+        }
         if let PageKind::WholeDict(wd) = self.page.kind()
             && let Some(has_outlined) = try_decode_range_views_whole_dict_zero_exp(
                 wd,
@@ -364,6 +370,13 @@ impl<'a> PageDecoder<'a> {
         };
         let result = match self.page.kind() {
             PageKind::WholeDict(wd) => decode_indices_views_whole_dict(wd, out),
+            PageKind::Constant(c) => Ok(decode_constant_indices_views(
+                c,
+                out.row_ids,
+                out.buffer_id,
+                out.output,
+                out.views,
+            )),
             PageKind::Framed(fp) => decode_indices_views_framed(fp, out),
         };
         let has_outlined = match result {
@@ -407,6 +420,7 @@ impl<'a> PageDecoder<'a> {
         }
         match self.page.kind() {
             PageKind::WholeDict(wd) => decode_indices_whole_dict(wd, row_ids, output, row_offsets),
+            PageKind::Constant(c) => decode_constant_indices(c, row_ids, output, row_offsets),
             PageKind::Framed(fp) => decode_indices_framed(fp, row_ids, 0, output, row_offsets),
         }
     }
@@ -894,6 +908,7 @@ impl<'a> PageDecoder<'a> {
                 });
                 Ok(total)
             }
+            PageKind::Constant(c) => constant_range_byte_len(c, range),
             PageKind::Framed(fp) => {
                 let row_lens = fp.row_lens()?;
                 let start_off = row_lens.offset_at(range.start as usize);
@@ -954,6 +969,7 @@ impl<'a> PageDecoder<'a> {
             PageKind::WholeDict(wd) => {
                 Ok(decode_whole_dictionary_range(wd, range, out, exact_bytes))
             }
+            PageKind::Constant(c) => decode_constant_range(c, range, out),
             PageKind::Framed(fp) => decode_framed_range(fp, range, out),
         }
     }
@@ -966,6 +982,7 @@ impl<'a> PageDecoder<'a> {
                     .row_into(dict_id, target)
                     .expect("validated dict_page row");
             }
+            PageKind::Constant(c) => target.copy_from_slice(c.value()),
             PageKind::Framed(fp) => decode_framed_valid_row(fp, row_id, target),
         }
     }
@@ -1383,6 +1400,14 @@ fn pack_validity_range(
             }
             any_null
         }
+        PageValidity::Folded(fv) => {
+            let valid_count = fv.extract_range(range.start, count, output);
+            let any_null = valid_count < count as u64;
+            if !any_null {
+                output.clear();
+            }
+            any_null
+        }
     }
 }
 
@@ -1418,6 +1443,21 @@ fn pack_validity_bits(
             }
             any_null
         }
+        PageValidity::Folded(fv) => {
+            output.resize(count.div_ceil(8), 0);
+            let mut any_null = false;
+            for (out_idx, row_idx) in row_ids.enumerate() {
+                if fv.is_valid(row_idx) {
+                    output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
+                } else {
+                    any_null = true;
+                }
+            }
+            if !any_null {
+                output.clear();
+            }
+            any_null
+        }
     }
 }
 
@@ -1435,4 +1475,172 @@ fn unpack_all_offsets(view: &IndexedPackedU32<'_>, count: usize, offsets: &mut V
         }
     });
     max_len
+}
+
+fn constant_range_byte_len(c: ConstantPage<'_>, range: Range<u32>) -> Result<usize, FrseError> {
+    let val_len = c.value().len() as u64;
+    let count = (range.end - range.start) as usize;
+    let validity = c.validity();
+    let valid_count: u64 = if matches!(validity, PageValidity::AllValid) {
+        count as u64
+    } else {
+        let num_rows = c.page.row_count() as usize;
+        let mut valid = 0u64;
+        let mut pos = range.start as usize;
+        let end = range.end as usize;
+        while pos < end {
+            let g = pos >> BITMAP_WORD_SHIFT;
+            let lane = pos & (BITMAP_WORD_BITS - 1);
+            let take = (BITMAP_WORD_BITS - lane).min(end - pos);
+            let w = (validity.word(g, num_rows) >> lane) & word_tail_mask(take);
+            valid += u64::from(w.count_ones());
+            pos += take;
+        }
+        valid
+    };
+    let bytes = valid_count
+        .checked_mul(val_len)
+        .filter(|&b| b <= u64::from(c.page.total_raw_bytes()))
+        .ok_or(FrseError::CorruptBlock {
+            detail: "Constant page range byte length exceeds total_raw_bytes",
+        })?;
+    Ok(u64_to_usize(bytes))
+}
+
+fn fill_constant_copies(val: &[u8], dst: &mut [u8], count: usize) -> Result<(), FrseError> {
+    let vlen = val.len();
+    let total = count * vlen;
+    if total == 0 {
+        return Ok(());
+    }
+    if dst.len() < total {
+        return Err(FrseError::CorruptBlock {
+            detail: "Constant page decoded bytes exceed output buffer",
+        });
+    }
+    dst[..vlen].copy_from_slice(val);
+    let mut filled = vlen;
+    while filled < total {
+        let step = filled.min(total - filled);
+        dst.copy_within(0..step, filled);
+        filled += step;
+    }
+    Ok(())
+}
+
+fn decode_constant_range(
+    c: ConstantPage<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+) -> Result<u32, FrseError> {
+    let val = c.value();
+    let vlen = val.len();
+    let count = (range.end - range.start) as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    let step_u32: u32 = narrow(vlen);
+    let validity = c.validity();
+    if matches!(validity, PageValidity::AllValid) {
+        fill_constant_copies(val, out.output, count)?;
+        let mut off = 0u32;
+        for dst in &mut out.row_offsets[1..=count] {
+            off += step_u32;
+            *dst = off;
+        }
+        return Ok(off);
+    }
+    let num_rows = c.page.row_count() as usize;
+    let mut off = 0u32;
+    let mut pos = range.start as usize;
+    let end = range.end as usize;
+    let mut out_idx = 0usize;
+    while pos < end {
+        let g = pos >> BITMAP_WORD_SHIFT;
+        let lane = pos & (BITMAP_WORD_BITS - 1);
+        let take = (BITMAP_WORD_BITS - lane).min(end - pos);
+        let mask = word_tail_mask(take);
+        let w = (validity.word(g, num_rows) >> lane) & mask;
+        if w == 0 {
+            out.row_offsets[out_idx + 1..=out_idx + take].fill(off);
+        } else if w == mask {
+            fill_constant_copies(val, &mut out.output[off as usize..], take)?;
+            for dst in &mut out.row_offsets[out_idx + 1..=out_idx + take] {
+                off += step_u32;
+                *dst = off;
+            }
+        } else {
+            let mut bits = w;
+            for i in 0..take {
+                if (bits & 1) != 0 {
+                    fill_constant_copies(val, &mut out.output[off as usize..], 1)?;
+                    off += step_u32;
+                }
+                bits >>= 1;
+                out.row_offsets[out_idx + i + 1] = off;
+            }
+        }
+        pos += take;
+        out_idx += take;
+    }
+    Ok(off)
+}
+
+fn decode_constant_indices(
+    c: ConstantPage<'_>,
+    row_ids: &[u32],
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+) -> Result<(), FrseError> {
+    let val = c.value();
+    let vlen = val.len();
+    let validity = c.validity();
+    let valid_count = if matches!(validity, PageValidity::AllValid) {
+        row_ids.len()
+    } else {
+        row_ids
+            .iter()
+            .filter(|&&id| validity.is_valid(id as usize))
+            .count()
+    };
+    let total_u64 =
+        (valid_count as u64)
+            .checked_mul(vlen as u64)
+            .ok_or(FrseError::OffsetOverflow {
+                detail: "gathered output length exceeds u32::MAX",
+            })?;
+    let total = u32::try_from(total_u64).map_err(|_| FrseError::OffsetOverflow {
+        detail: "gathered output length exceeds u32::MAX",
+    })? as usize;
+    output.clear();
+    if total == 0 {
+        row_offsets.resize(row_ids.len() + 1, 0);
+        return Ok(());
+    }
+    output.reserve(total);
+    let step_u32: u32 = narrow(vlen);
+    let mut off = 0u32;
+    if matches!(validity, PageValidity::AllValid) {
+        output.resize(total, 0);
+        output[..vlen].copy_from_slice(val);
+        let mut filled = vlen;
+        while filled < total {
+            let step = filled.min(total - filled);
+            output.copy_within(0..step, filled);
+            filled += step;
+        }
+        for _ in 0..row_ids.len() {
+            off += step_u32;
+            row_offsets.push(off);
+        }
+    } else {
+        for &id in row_ids {
+            if validity.is_valid(id as usize) {
+                output.extend_from_slice(val);
+                off += step_u32;
+            }
+            row_offsets.push(off);
+        }
+    }
+    Ok(())
 }

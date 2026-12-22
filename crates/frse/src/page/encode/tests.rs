@@ -46,7 +46,8 @@ fn frse_encoder_encode_into_reuses_buffer_without_shrinking_and_matches_encode()
         .encode_into(EncodeInput::slices(&rows2), &mut out)
         .expect("encode_into 2");
     assert_eq!(page2.wire_bytes(), owned2.as_bytes());
-    assert_eq!(page2.anchor_mode(), AnchorMode::WholeDictionary);
+    assert_eq!(page2.anchor_mode(), AnchorMode::Direct);
+    assert_eq!(page2.residual_mode(), ResidualMode::Empty);
     assert_eq!(
         out.capacity(),
         initial_cap,

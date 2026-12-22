@@ -6,7 +6,7 @@ use super::scan::{
     has_prefix_needle_overlap, read_sym_tok, should_build_symbol_verdicts, with_query_scratch,
 };
 use crate::codecs::Verdict;
-use crate::codecs::symbol::{SymbolTable, SymbolWidth};
+use crate::codecs::symbol::{LexPrefixPlan, SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{PageKind, SymbolPayloadView};
@@ -49,6 +49,15 @@ impl PageScan<'_> {
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.starts_with(prefix, hits))
             }
+            PageKind::Constant(cp) => {
+                let val = cp.value();
+                let matched = val.len() >= prefix.len()
+                    && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case);
+                if matched {
+                    self.scope.fill_active_valid(cp.validity(), out);
+                }
+                Ok(())
+            }
             PageKind::Framed(fp) => {
                 self.framed(fp)
                     .filter_starts_with(prefix, self.ignore_ascii_case, out)
@@ -69,6 +78,19 @@ impl PageScan<'_> {
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.ends_with(suffix, hits))
+            }
+            PageKind::Constant(cp) => {
+                let val = cp.value();
+                let matched = val.len() >= suffix.len()
+                    && bytes_eq(
+                        &val[val.len() - suffix.len()..],
+                        suffix,
+                        self.ignore_ascii_case,
+                    );
+                if matched {
+                    self.scope.fill_active_valid(cp.validity(), out);
+                }
+                Ok(())
             }
             PageKind::Framed(fp) => {
                 self.framed(fp)
@@ -146,6 +168,60 @@ fn cp_can_straddle_suffix(cp: &[u8], suffix: &[u8], ignore_ascii_case: bool) -> 
         || has_prefix_needle_overlap(cp, suffix, ignore_ascii_case)
 }
 
+#[inline(never)]
+fn scan_symbol_prefix_lex<const IS_U8: bool>(
+    scan: FramedScan<'_>,
+    (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
+    plan: &LexPrefixPlan,
+    out: &mut [u64],
+    mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
+) {
+    let stream = sym_view.stream;
+    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+    for (g, out_word) in scan.groups(out) {
+        let mut active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+        let (mut bits, mut undecided) = (0u64, 0u64);
+        if active == u64::MAX {
+            for lane in 0..PACKED_GROUP_SIZE {
+                let s = tok_offsets[lane];
+                let e = tok_offsets[lane + 1];
+                if s < e {
+                    let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
+                    let (acc, und) = plan.classify_tok0(tok0).accept_undecided_bits();
+                    bits |= acc << lane;
+                    undecided |= und << lane;
+                }
+            }
+        } else {
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let s = tok_offsets[lane];
+                let e = tok_offsets[lane + 1];
+                if s < e {
+                    let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
+                    let (acc, und) = plan.classify_tok0(tok0).accept_undecided_bits();
+                    bits |= acc << lane;
+                    undecided |= und << lane;
+                }
+            }
+        }
+        while undecided != 0 {
+            let lane = undecided.trailing_zeros() as usize;
+            undecided &= undecided - 1;
+            let toks = tok_offsets[lane]..tok_offsets[lane + 1];
+            if check_undecided(table, stream, toks) {
+                bits |= 1u64 << lane;
+            }
+        }
+        *out_word = bits;
+    }
+}
+
 impl FramedScan<'_> {
     fn scan_direct_symbol_affix<const PROBE_LAST: bool>(
         self,
@@ -220,6 +296,53 @@ impl FramedScan<'_> {
         ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
+        if !ignore_ascii_case && self.fp.layout.header.lex_sorted_syms() {
+            let ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } = self.fp.layout.residuals
+            else {
+                unreachable!("filter_starts_with_direct_symbol requires ResidualLayout::Symbol");
+            };
+            let sym_view = self.fp.symbol_view(payload)?;
+            let mut handled = false;
+            self.fp.with_symbol_table(symbol_table, |table| {
+                if table.has_present_bytes() && !table.present_bytes().covers(body_prefix, false) {
+                    handled = true;
+                    return;
+                }
+                let plan = table.build_lex_prefix_plan(body_prefix);
+                if plan.is_empty() {
+                    handled = true;
+                    return;
+                }
+                if !plan.overflowed() {
+                    let check = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
+                        t.early_exit_starts_with::<false>(s, toks, body_prefix)
+                    };
+                    match table.width() {
+                        SymbolWidth::U8 => scan_symbol_prefix_lex::<true>(
+                            self,
+                            (table, sym_view),
+                            &plan,
+                            out,
+                            check,
+                        ),
+                        SymbolWidth::U12 => scan_symbol_prefix_lex::<false>(
+                            self,
+                            (table, sym_view),
+                            &plan,
+                            out,
+                            check,
+                        ),
+                    }
+                    handled = true;
+                }
+            });
+            if handled {
+                return Ok(());
+            }
+        }
         self.scan_direct_symbol_affix::<false>(
             out,
             |t, v| {

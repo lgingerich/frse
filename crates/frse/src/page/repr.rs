@@ -19,7 +19,9 @@ use crate::codecs::radix::{
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
-use crate::util::bitmap::{is_valid_bit, validity_word, validity_word_raw};
+use crate::util::bitmap::{
+    FoldedValidityView, ValidityBits, is_valid_bit, validity_word, validity_word_raw,
+};
 use crate::util::bytes::lcp_len;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
@@ -89,7 +91,7 @@ thread_local! {
         const { Cell::new(None) };
 }
 
-/// Zero-copy borrowed view over an `FRSE` (`version = 1`) directory-indexed block (`&'a [u8]`).
+/// Zero-copy borrowed view over an `FRSE` (`version = 2`) directory-indexed block (`&'a [u8]`).
 ///
 /// Opens with full zero-allocation canonical validation via [`Self::open`], or in `O(1)` (~15 ns)
 /// for integrity-verified storage via [`Self::open_trusted`] (with optional hardware CRC32C check
@@ -211,6 +213,7 @@ impl<'a> FrsePage<'a> {
         }
         match self.kind() {
             PageKind::WholeDict(wd) => wd.dict_page().is_validated_utf8(),
+            PageKind::Constant(cp) => std::str::from_utf8(cp.value()).is_ok(),
             PageKind::Framed(fp) => {
                 if fp.layout.delta16_prefix_lens.is_some() {
                     return false;
@@ -265,10 +268,15 @@ impl<'a> FrsePage<'a> {
     }
 
     /// Borrow the raw Arrow-compatible LSB-first validity bitmap (`Some` iff the page has partial
-    /// nulls: `has_nulls() && !all_null()`).
+    /// nulls stored as an uncompressed flat bitmap; `None` when non-null, all-null, or stored
+    /// with per-64-row block validity folding — use [`crate::PageDecoder::validity_range`] for any
+    /// nullable page).
     #[inline(always)]
     #[must_use]
     pub fn validity_bitmap(&self) -> Option<&'a [u8]> {
+        if self.layout.header().folded_validity() {
+            return None;
+        }
         self.layout.validity().map(|span| span.slice(self.bytes))
     }
 
@@ -285,6 +293,20 @@ impl<'a> FrsePage<'a> {
     #[must_use]
     pub const fn fixed_overhead_bytes(&self) -> usize {
         self.layout.fixed_overhead_bytes()
+    }
+
+    /// Returns the single repeated value slice when this page uses the zero-ID constant encoding
+    /// (`FLAG_CONSTANT`), or `None` for non-constant pages.
+    ///
+    /// When `Some(val)` is returned, every non-null row in the page equals `val`; check
+    /// [`Self::has_nulls`] and [`crate::PageDecoder::validity_range`] if nullable.
+    #[inline(always)]
+    #[must_use]
+    pub fn constant_value(&self) -> Option<&'a [u8]> {
+        match self.layout {
+            ValidatedLayout::Constant { value, .. } => Some(value.slice(self.bytes)),
+            ValidatedLayout::WholeDictionary { .. } | ValidatedLayout::Framed(_) => None,
+        }
     }
 
     /// Borrow a zero-copy [`WholeDictView`] if this page uses [`AnchorMode::WholeDictionary`].
@@ -309,6 +331,7 @@ impl<'a> FrsePage<'a> {
             flat,
             ids,
             validity: self.validity_bitmap(),
+            has_nulls: self.has_nulls(),
             row_count: self.row_count(),
         })
     }
@@ -327,6 +350,10 @@ impl<'a> FrsePage<'a> {
                 dict_layout,
                 ids_span: ids,
             }),
+            ValidatedLayout::Constant { value, .. } => PageKind::Constant(ConstantPage {
+                page: self,
+                value_span: value,
+            }),
             ValidatedLayout::Framed(layout) => PageKind::Framed(FramedPage {
                 bytes: self.bytes,
                 layout,
@@ -336,9 +363,12 @@ impl<'a> FrsePage<'a> {
 
     #[inline(always)]
     pub(super) fn page_validity(&self) -> PageValidity<'a> {
+        let hdr = self.layout.header();
         page_validity_from(
             self.bytes,
-            self.layout.header().all_null(),
+            hdr.all_null(),
+            hdr.folded_validity(),
+            hdr.num_rows,
             self.layout.validity(),
         )
     }
@@ -457,6 +487,7 @@ pub struct WholeDictView<'a> {
     pub(super) flat: Option<FlatDictRef<'a>>,
     pub(super) ids: MiniBlockIdsView<'a>,
     validity: Option<&'a [u8]>,
+    has_nulls: bool,
     pub(super) row_count: u32,
 }
 
@@ -667,7 +698,17 @@ impl<'a> WholeDictView<'a> {
         self.row_count
     }
 
-    /// Optional Arrow-compatible LSB-first validity bitmap (`None` when non-nullable).
+    /// Returns `true` iff this `WholeDictionary` page contains any `NULL` rows (including pages
+    /// using per-64-row block-folded validity where [`Self::validity_bitmap`] returns `None`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_nulls(&self) -> bool {
+        self.has_nulls
+    }
+
+    /// Optional raw flat Arrow-compatible LSB-first validity bitmap (`None` when non-nullable or
+    /// when the page uses per-64-row block-folded validity — check [`Self::has_nulls`] and use
+    /// [`crate::PageDecoder::validity_range`] for any nullable page).
     #[inline(always)]
     #[must_use]
     pub const fn validity_bitmap(&self) -> Option<&'a [u8]> {
@@ -830,12 +871,22 @@ impl<'a> WholeDictView<'a> {
 fn page_validity_from(
     bytes: &[u8],
     all_null: bool,
+    folded: bool,
+    num_rows: u32,
     validity: Option<SectionSpan>,
 ) -> PageValidity<'_> {
     if all_null {
         PageValidity::AllNull
     } else if let Some(span) = validity {
-        PageValidity::Bitmap(span.slice(bytes))
+        let slice = span.slice(bytes);
+        if folded {
+            PageValidity::Folded(
+                FoldedValidityView::open_trusted(slice, num_rows)
+                    .expect("validated folded validity section"),
+            )
+        } else {
+            PageValidity::Bitmap(slice)
+        }
     } else {
         PageValidity::AllValid
     }
@@ -864,6 +915,8 @@ impl<'a> FramedPage<'a> {
         page_validity_from(
             self.bytes,
             self.layout.header.all_null(),
+            self.layout.header.folded_validity(),
+            self.layout.header.num_rows,
             self.layout.validity,
         )
     }
@@ -1024,9 +1077,29 @@ impl<'a> WholeDictPage<'a> {
     }
 }
 
+/// Borrowed `Copy` handle for a zero-ID constant page (`FLAG_CONSTANT`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConstantPage<'a> {
+    pub(super) page: FrsePage<'a>,
+    pub(super) value_span: SectionSpan,
+}
+
+impl<'a> ConstantPage<'a> {
+    #[inline(always)]
+    pub(super) fn value(self) -> &'a [u8] {
+        self.value_span.slice(self.page.bytes)
+    }
+
+    #[inline(always)]
+    pub(super) fn validity(self) -> PageValidity<'a> {
+        self.page.page_validity()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PageKind<'a> {
     WholeDict(WholeDictPage<'a>),
+    Constant(ConstantPage<'a>),
     Framed(FramedPage<'a>),
 }
 
@@ -1086,15 +1159,27 @@ pub(super) enum PageValidity<'a> {
     AllValid,
     AllNull,
     Bitmap(&'a [u8]),
+    Folded(FoldedValidityView<'a>),
 }
 
 impl<'a> PageValidity<'a> {
+    #[inline(always)]
+    pub(super) const fn as_validity_bits(self) -> ValidityBits<'a> {
+        match self {
+            Self::AllValid => ValidityBits::AllValid,
+            Self::AllNull => ValidityBits::AllNull,
+            Self::Bitmap(b) => ValidityBits::Flat(b),
+            Self::Folded(fv) => ValidityBits::Folded(fv),
+        }
+    }
+
     #[inline(always)]
     pub(super) fn is_valid(self, row_idx: usize) -> bool {
         match self {
             Self::AllValid => true,
             Self::AllNull => false,
             Self::Bitmap(bitmap) => is_valid_bit(Some(bitmap), row_idx),
+            Self::Folded(fv) => fv.is_valid(row_idx),
         }
     }
 
@@ -1104,6 +1189,7 @@ impl<'a> PageValidity<'a> {
             Self::AllValid => validity_word(None, word_index, row_count),
             Self::AllNull => 0,
             Self::Bitmap(bitmap) => validity_word(Some(bitmap), word_index, row_count),
+            Self::Folded(fv) => fv.word(word_index, row_count),
         }
     }
 
@@ -1117,6 +1203,7 @@ impl<'a> PageValidity<'a> {
             Self::AllValid => u64::MAX,
             Self::AllNull => 0,
             Self::Bitmap(bitmap) => validity_word_raw(bitmap, word_index),
+            Self::Folded(fv) => fv.word_in_range(word_index),
         }
     }
 }

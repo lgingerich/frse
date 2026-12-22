@@ -14,7 +14,6 @@ mod lpm_bpe;
 mod sample;
 mod workspace;
 
-use std::cmp::Reverse;
 use std::sync::Arc;
 
 pub(crate) use long_prefix::{
@@ -1230,6 +1229,29 @@ fn measure_probe_targets<'a>(
     }
 }
 
+fn sort_long_prefixes_lex(lp_offsets: &[u32], lp_bytes: &[u8]) -> (Vec<u32>, Vec<u8>) {
+    if lp_offsets.len() <= 2 {
+        return (lp_offsets.to_vec(), lp_bytes.to_vec());
+    }
+    let lp_count = lp_offsets.len() - 1;
+    let mut lp_order: Vec<usize> = (0..lp_count).collect();
+    lp_order.sort_unstable_by(|&a, &b| {
+        let sa = &lp_bytes[lp_offsets[a] as usize..lp_offsets[a + 1] as usize];
+        let sb = &lp_bytes[lp_offsets[b] as usize..lp_offsets[b + 1] as usize];
+        sa.cmp(sb)
+    });
+    let mut offs = Vec::with_capacity(lp_count + 1);
+    let mut bytes = Vec::with_capacity(lp_bytes.len());
+    offs.push(0u32);
+    for i in lp_order {
+        let s = lp_offsets[i] as usize;
+        let e = lp_offsets[i + 1] as usize;
+        bytes.extend_from_slice(&lp_bytes[s..e]);
+        offs.push(narrow(bytes.len()));
+    }
+    (offs, bytes)
+}
+
 /// Build a `U8` (`table16` + `lens_pad`) or packed `U12` (`u12_meta` + `u12_bytes`) `SymbolTable`
 /// from `table` ordered by `ordered`, returning `(symbol_table, len_max)`.
 fn build_symbol_table_from_ordered(
@@ -1240,6 +1262,7 @@ fn build_symbol_table_from_ordered(
     let body_count = table.spans.len();
     let table_capacity = symbol_table_capacity(width, table.total_symbol_count());
     let mut len_max = 0u8;
+    let (lp_offsets, lp_bytes) = sort_long_prefixes_lex(&table.lp_offsets, &table.lp_bytes);
     let symbol_table = match width {
         SymbolWidth::U8 => {
             let mut lens_pad = vec![0u8; table_capacity];
@@ -1256,7 +1279,7 @@ fn build_symbol_table_from_ordered(
                 table16,
                 narrow(body_count),
                 len_max,
-                (table.lp_offsets.clone(), table.lp_bytes.clone()),
+                (lp_offsets, lp_bytes),
             ))
         }
         SymbolWidth::U12 => {
@@ -1283,7 +1306,7 @@ fn build_symbol_table_from_ordered(
                 narrow(off),
                 narrow(body_count),
                 len_max,
-                (table.lp_offsets.clone(), table.lp_bytes.clone()),
+                (lp_offsets, lp_bytes),
             ))
         }
     };
@@ -1291,9 +1314,9 @@ fn build_symbol_table_from_ordered(
 }
 
 /// Materialize the winning `U8` or `U12` candidate as `Arc<SymbolTable>` and prepare `bpe.index`
-/// in place for [`SymbolEncoder::from_prepared`], ordering body symbols by descending training
-/// usage (deterministic tie-break by index) so hot phrases pack into the first cache lines of
-/// `table16` / `lens_pad`, and preserving any surviving token-0 `LongPrefix` tier.
+/// in place for [`SymbolEncoder::from_prepared`], ordering body phrases (and any surviving token-0
+/// `LongPrefix` tier) strictly lexicographically (`FLAG_LEX_SORTED_SYMS`) for `O(log M)` zero-alloc
+/// equality and prefix query planning.
 fn materialize_winner(bpe: &mut BpeWorkspace, winner: SelectedTable) -> Arc<SymbolTable> {
     let was_loaded = bpe.is_loaded(winner.slot);
     let table = bpe.candidate_table(winner.slot);
@@ -1308,7 +1331,11 @@ fn materialize_winner(bpe: &mut BpeWorkspace, winner: SelectedTable) -> Arc<Symb
         "usage holds one count per phrase, so ordering by it ranks the right phrases"
     );
     let mut ordered: Vec<usize> = (0..body_count).collect();
-    ordered.sort_unstable_by_key(|&index| (Reverse(table.usage[index]), index));
+    ordered.sort_unstable_by(|&a, &b| {
+        table.spans[a]
+            .bytes(&table.bytes)
+            .cmp(table.spans[b].bytes(&table.bytes))
+    });
 
     let (symbol_table, len_max) = build_symbol_table_from_ordered(winner.width, table, &ordered);
     symbol_table.assert_wire_rules();

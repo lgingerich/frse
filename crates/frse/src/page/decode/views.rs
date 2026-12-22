@@ -17,10 +17,10 @@ use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout};
 use crate::page::repr::{
-    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, RadixGroupBuf, RadixGroupCtx,
-    RawPayloadView, SymbolPayloadView, WholeDictPage, for_each_packed_range_chunk,
+    ConstantPage, FramedPage, FrsePage, GroupLens, PageKind, PageValidity, RadixGroupBuf,
+    RadixGroupCtx, RawPayloadView, SymbolPayloadView, WholeDictPage, for_each_packed_range_chunk,
 };
-use crate::util::bitmap::{BITMAP_WORD_BITS, word_tail_mask};
+use crate::util::bitmap::{BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, word_tail_mask};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::slop::{SIMD_SLOP, with_slop_vec};
@@ -159,6 +159,7 @@ pub(super) fn is_inline_only_o1(page: FrsePage<'_>, range_bytes: usize) -> Resul
     let const_len = match page.kind() {
         PageKind::Framed(fp) => fp.row_lens()?.constant_value(),
         PageKind::WholeDict(wd) => wd.dict_row_lens()?.constant_value(),
+        PageKind::Constant(c) => Some(narrow(c.value().len())),
     };
     Ok(const_len.is_some_and(|v| v <= 12))
 }
@@ -1765,7 +1766,96 @@ pub(super) fn decode_range_views_into(
 ) -> Result<bool, FrseError> {
     match page.kind() {
         PageKind::Framed(fp) => decode_framed_range_views(page, fp, range, views_out),
-        PageKind::WholeDict(_) => decode_range_views_tiled(page, range, views_out),
+        PageKind::WholeDict(_) | PageKind::Constant(_) => {
+            decode_range_views_tiled(page, range, views_out)
+        }
+    }
+}
+
+pub(super) fn decode_constant_range_views(
+    c: ConstantPage<'_>,
+    range: Range<u32>,
+    buffer_id: u32,
+    output: &mut Vec<u8>,
+    out_views: &mut Vec<u128>,
+) -> bool {
+    let val = c.value();
+    let count = (range.end - range.start) as usize;
+    let (val_view, outlined) = make_german_view_padded(val, 0, val.len(), buffer_id, 0);
+    let validity = c.validity();
+    let any_valid = if matches!(validity, PageValidity::AllValid) {
+        out_views.resize(count, val_view);
+        count > 0
+    } else {
+        out_views.reserve(count);
+        let num_rows = c.page.row_count() as usize;
+        let mut any = false;
+        let mut pos = range.start as usize;
+        let end = range.end as usize;
+        while pos < end {
+            let g = pos >> BITMAP_WORD_SHIFT;
+            let lane = pos & (BITMAP_WORD_BITS - 1);
+            let take = (BITMAP_WORD_BITS - lane).min(end - pos);
+            let mask = word_tail_mask(take);
+            let w = (validity.word(g, num_rows) >> lane) & mask;
+            if w == 0 {
+                out_views.resize(out_views.len() + take, 0u128);
+            } else if w == mask {
+                any = true;
+                out_views.resize(out_views.len() + take, val_view);
+            } else {
+                any = true;
+                let mut bits = w;
+                for _ in 0..take {
+                    out_views.push(if (bits & 1) != 0 { val_view } else { 0u128 });
+                    bits >>= 1;
+                }
+            }
+            pos += take;
+        }
+        any
+    };
+    output.clear();
+    if outlined && any_valid {
+        output.extend_from_slice(val);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn decode_constant_indices_views(
+    c: ConstantPage<'_>,
+    row_ids: &[u32],
+    buffer_id: u32,
+    output: &mut Vec<u8>,
+    out_views: &mut Vec<u128>,
+) -> bool {
+    let val = c.value();
+    let (val_view, outlined) = make_german_view_padded(val, 0, val.len(), buffer_id, 0);
+    let validity = c.validity();
+    let any_valid = if matches!(validity, PageValidity::AllValid) {
+        out_views.resize(row_ids.len(), val_view);
+        !row_ids.is_empty()
+    } else {
+        out_views.reserve(row_ids.len());
+        let mut any = false;
+        for &id in row_ids {
+            if validity.is_valid(id as usize) {
+                any = true;
+                out_views.push(val_view);
+            } else {
+                out_views.push(0u128);
+            }
+        }
+        any
+    };
+    output.clear();
+    if outlined && any_valid {
+        output.extend_from_slice(val);
+        true
+    } else {
+        false
     }
 }
 
@@ -1777,7 +1867,7 @@ pub(super) fn decode_range_views_tiled(
     let decoder = PageDecoder::new(page);
     let cp = match page.kind() {
         PageKind::Framed(fp) => fp.const_prefix(),
-        PageKind::WholeDict(_) => &[],
+        PageKind::WholeDict(_) | PageKind::Constant(_) => &[],
     };
     let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
     let mut has_outlined = false;

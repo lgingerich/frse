@@ -12,7 +12,7 @@ use crate::codecs::mini_block::{MINI_BLOCK_ROWS, MiniBlockIdsView};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
-use crate::util::bitmap::is_valid_bit;
+use crate::util::bitmap::FoldedValidityView;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
@@ -49,6 +49,7 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
 
     match page.kind() {
         PageKind::WholeDict(wd) => validate_whole_dictionary(wd, opts)?,
+        PageKind::Constant(cp) => validate_constant(cp)?,
         PageKind::Framed(fp) => validate_framed(page, fp, opts)?,
     }
 
@@ -56,9 +57,15 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
 }
 
 fn validate_validity_section(page: FrsePage<'_>) -> Result<(), FrseError> {
-    let Some(bitmap) = page.validity_bitmap() else {
+    let Some(span) = page.layout.validity() else {
         return Ok(());
     };
+    let section = span.slice(page.bytes);
+    if page.layout.header().folded_validity() {
+        let _ = FoldedValidityView::validate(section, page.row_count())?;
+        return Ok(());
+    }
+    let bitmap = section;
     let num_rows = page.row_count() as usize;
     let rem_bits = num_rows & 7;
     if rem_bits != 0 && (bitmap[bitmap.len() - 1] >> rem_bits) != 0 {
@@ -75,6 +82,40 @@ fn validate_validity_section(page: FrsePage<'_>) -> Result<(), FrseError> {
     if ones == num_rows {
         return Err(FrseError::CorruptBlock {
             detail: "non-null block cannot carry validity bitmap",
+        });
+    }
+    Ok(())
+}
+
+fn validate_constant(cp: crate::page::repr::ConstantPage<'_>) -> Result<(), FrseError> {
+    let val = cp.value();
+    let header = cp.page.layout.header();
+    if header.all_ascii() && !val.is_ascii() {
+        return Err(FrseError::CorruptBlock {
+            detail: "all_ascii Constant page contains non-ASCII byte",
+        });
+    }
+    let validity = cp.validity();
+    let n = header.num_rows as usize;
+    let valid_count: u64 = match validity {
+        crate::page::repr::PageValidity::AllValid => n as u64,
+        crate::page::repr::PageValidity::AllNull => 0,
+        _ => {
+            let mut count = 0u64;
+            for g in 0..n.div_ceil(64) {
+                count += u64::from(validity.word(g, n).count_ones());
+            }
+            count
+        }
+    };
+    let expected = valid_count
+        .checked_mul(val.len() as u64)
+        .ok_or(FrseError::CorruptBlock {
+            detail: "Constant page decoded byte sum overflows u64",
+        })?;
+    if expected != u64::from(header.total_raw_bytes) {
+        return Err(FrseError::CorruptBlock {
+            detail: "Constant page decoded byte sum does not match header total_raw_bytes",
         });
     }
     Ok(())
@@ -108,7 +149,7 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         dict_lens.extend_from_slice(chunk);
     });
 
-    let validity = wd.page.validity_bitmap();
+    let validity = wd.page.page_validity();
     let mut running_bytes = 0u64;
     let mut id_buf = [0u32; MINI_BLOCK_ROWS];
     for group_index in 0..ids.group_count() {
@@ -116,7 +157,7 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         let group_len = ids.unpack_group(group_index, &mut id_buf);
         for (lane, &dict_id) in id_buf[..group_len].iter().enumerate() {
             let entry_len = dict_lens[dict_id as usize];
-            if !is_valid_bit(validity, group_start + lane) {
+            if !validity.is_valid(group_start + lane) {
                 if entry_len != 0 {
                     return Err(FrseError::CorruptBlock {
                         detail: "NULL row in WholeDictionary must reference empty anchor",
@@ -412,6 +453,11 @@ impl<'a> ValidatedFramed<'a> {
         if self.prefix_lens.is_some() && sym_table.has_long_prefixes() {
             return Err(FrseError::CorruptBlock {
                 detail: "Delta16 Symbol block cannot contain LongPrefix entries",
+            });
+        }
+        if self.fp.layout.header.lex_sorted_syms() && !sym_table.is_lex_sorted() {
+            return Err(FrseError::CorruptBlock {
+                detail: "FLAG_LEX_SORTED_SYMS set on unsorted symbol dictionary",
             });
         }
 

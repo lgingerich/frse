@@ -758,8 +758,6 @@ fn columnar_decode_targets_range_indices_and_exact_ra() {
 fn whole_dict_export_handles_constant_groups_across_bit_widths() {
     let codec = FrseCodec::default();
 
-    // Case A: bit_width = 0 (single distinct value, multiple constant groups).
-    let width0_rows: Vec<&[u8]> = vec![b"only_value"; 135];
     // Case B: bit_width = 1 (Constant group 0, Packed group 1, Constant group 2).
     let mut width1_rows: Vec<&[u8]> = vec![b"alpha_const"; 64];
     for row_idx in 0..64 {
@@ -792,7 +790,6 @@ fn whole_dict_export_handles_constant_groups_across_bit_widths() {
     }
 
     for (label, rows) in [
-        ("bw0_all_const", width0_rows),
         ("bw1_const_packed_const", width1_rows),
         ("bw8_all_const", width8_rows),
         ("bw9_const_and_packed", width9_rows),
@@ -860,12 +857,9 @@ fn whole_dict_export_narrow_unpack_and_chunk_iteration() {
 
     let codec = FrseCodec::default();
 
-    // Build blocks exercising bit widths 0, 1, 2..=8, 9, and 16 with Constant, Sparse, and
+    // Build blocks exercising bit widths 1, 2..=8, 9, and 16 with Constant, Sparse, and
     // Packed 64-row groups plus a partial trailing group and > 1024 rows for chunking.
     let mut cases: Vec<(&str, Vec<Vec<u8>>)> = Vec::new();
-
-    // Bit width 0: 1 distinct value, 1100 rows (> 1024, partial tail).
-    cases.push(("bw0", vec![b"only_value".to_vec(); 1100]));
 
     // Bit widths 1..=8: distinct counts 2, 3, 5, 9, 17, 33, 65, 130.
     // Mix Constant groups, Sparse groups (62 base + 2 exceptions), Packed groups, and partial tail.
@@ -1208,7 +1202,15 @@ fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
         AnchorMode::WholeDictionary
     );
 
-    let dict_rows: Vec<&[u8]> = vec![b"repeated_dict_value"; 64];
+    let dict_rows: Vec<&[u8]> = (0..64)
+        .map(|i| {
+            if i % 2 == 0 {
+                b"repeated_dict_a".as_slice()
+            } else {
+                b"repeated_dict_b".as_slice()
+            }
+        })
+        .collect();
     let dict_block = FrseCodec::default()
         .encode(&dict_rows)
         .expect("encodable dictionary rows");
@@ -1217,7 +1219,12 @@ fn decode_indices_leaves_buffers_untouched_when_an_index_is_out_of_bounds() {
         AnchorMode::WholeDictionary
     );
 
-    for block in [&framed_block, &dict_block] {
+    let const_rows: Vec<&[u8]> = vec![b"repeated_const_value"; 64];
+    let const_block = FrseCodec::default()
+        .encode(&const_rows)
+        .expect("encodable constant rows");
+
+    for block in [&framed_block, &dict_block, &const_block] {
         let oob = block.as_page().row_count();
         // Pre-populated caller buffers stay untouched.
         let mut output = b"caller bytes".to_vec();

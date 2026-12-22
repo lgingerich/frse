@@ -14,8 +14,8 @@ use super::scan::{
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
-    NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, TOK0_LCP_UNDECIDED,
-    cmp_bytes_case, max_lcp_in_sorted, read_u12_token,
+    LexEqPlan, NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
+    TOK0_LCP_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted, read_u12_token,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -53,6 +53,12 @@ impl PageScan<'_> {
             }
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.eq(needle, hits))
+            }
+            PageKind::Constant(cp) => {
+                if bytes_eq(cp.value(), needle, self.ignore_ascii_case) {
+                    self.scope.fill_active_valid(cp.validity(), out);
+                }
+                Ok(())
             }
             PageKind::Framed(fp) => self
                 .framed(fp)
@@ -108,6 +114,16 @@ impl PageScan<'_> {
             }
             PageKind::WholeDict(wd) => {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.in_values(needles, hits))
+            }
+            PageKind::Constant(cp) => {
+                let val = cp.value();
+                if needles
+                    .iter()
+                    .any(|&n| bytes_eq(val, n, self.ignore_ascii_case))
+                {
+                    self.scope.fill_active_valid(cp.validity(), out);
+                }
+                Ok(())
             }
             PageKind::Framed(fp) => {
                 let scan = self.framed(fp);
@@ -206,6 +222,90 @@ fn scan_symbol_eq_verdicts<const IS_U8: bool>(
     }
 }
 
+#[inline(never)]
+fn scan_symbol_eq_lex<const IS_U8: bool>(
+    scan: FramedScan<'_>,
+    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+    (target_len, plan): (u32, &LexEqPlan),
+    out: &mut [u64],
+    mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
+) {
+    let stream = sym_view.stream;
+    let len_range = LenRange::exact(target_len);
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+    for (g, out_word) in scan.groups(out) {
+        let active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+        if cand == 0 {
+            continue;
+        }
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+        let mut bits = 0u64;
+        while cand != 0 {
+            let lane = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            let s = tok_offsets[lane];
+            let e = tok_offsets[lane + 1];
+            let tok0: u16 = crate::util::narrow(read_sym_tok::<IS_U8>(stream, s));
+            match plan.classify_tok0(tok0) {
+                Verdict::Reject => {}
+                Verdict::Accept => bits |= 1u64 << lane,
+                Verdict::Undecided => {
+                    if check_undecided(table, stream, s..e) {
+                        bits |= 1u64 << lane;
+                    }
+                }
+            }
+        }
+        *out_word = bits;
+    }
+}
+
+#[inline]
+fn try_scan_symbol_eq_lex(
+    scan: FramedScan<'_>,
+    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+    (target_len, body_needle): (u32, &[u8]),
+    out: &mut [u64],
+    check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
+) -> bool {
+    if table.has_present_bytes() && !table.present_bytes().covers(body_needle, false) {
+        return true;
+    }
+    let plan = table.build_lex_eq_plan(body_needle);
+    if plan.is_empty() {
+        return true;
+    }
+    if plan.overflowed() {
+        return false;
+    }
+    match table.width() {
+        SymbolWidth::U8 => {
+            scan_symbol_eq_lex::<true>(
+                scan,
+                (table, sym_view, lens),
+                (target_len, &plan),
+                out,
+                check_row,
+            );
+        }
+        SymbolWidth::U12 => {
+            scan_symbol_eq_lex::<false>(
+                scan,
+                (table, sym_view, lens),
+                (target_len, &plan),
+                out,
+                check_row,
+            );
+        }
+    }
+    true
+}
+
 impl FramedScan<'_> {
     fn filter_eq_direct_symbol(
         self,
@@ -224,6 +324,7 @@ impl FramedScan<'_> {
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
         let max_active = self.max_active_rows();
+        let lex_sorted = !ignore_ascii_case && self.fp.layout.header.lex_sorted_syms();
         let check_row = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
             if ignore_ascii_case {
                 t.early_exit_eq::<true>(s, toks, body_needle)
@@ -232,6 +333,17 @@ impl FramedScan<'_> {
             }
         };
         self.fp.with_symbol_table(symbol_table, |table| {
+            if lex_sorted
+                && try_scan_symbol_eq_lex(
+                    self,
+                    (table, sym_view, lens),
+                    (target_len, body_needle),
+                    out,
+                    check_row,
+                )
+            {
+                return;
+            }
             if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
                 scan_symbol_eq_direct(self, (table, sym_view, lens), target_len, out, check_row);
                 return;

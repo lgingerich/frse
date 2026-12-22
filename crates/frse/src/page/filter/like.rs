@@ -23,6 +23,17 @@ const LIKE_PREFILTER_STAGES_MAX: usize = 4;
 /// length `< pre.len() + suf.len()` could simultaneously satisfy `starts_with(pre)` and
 /// `ends_with(suf)`.
 #[inline]
+fn constant_matches_starts_and_ends(
+    v: &[u8],
+    (pre, suf): (&[u8], &[u8]),
+    ignore_ascii_case: bool,
+) -> bool {
+    v.len() >= pre.len().saturating_add(suf.len())
+        && bytes_eq(&v[..pre.len()], pre, ignore_ascii_case)
+        && bytes_eq(&v[v.len() - suf.len()..], suf, ignore_ascii_case)
+}
+
+#[inline]
 fn affixes_can_overlap(pre: &[u8], suf: &[u8], ignore_ascii_case: bool) -> bool {
     let max_k = pre.len().min(suf.len());
     (1..=max_k).any(|k| bytes_eq(&pre[pre.len() - k..], &suf[..k], ignore_ascii_case))
@@ -81,9 +92,18 @@ impl PageScan<'_> {
         if !self.prepare_output(out) {
             return Ok(());
         }
-        if let PageKind::WholeDict(wd) = self.page.kind() {
-            return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
-        }
+        let fp = match self.page.kind() {
+            PageKind::WholeDict(wd) => {
+                return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
+            }
+            PageKind::Constant(c) => {
+                if constant_matches_starts_and_ends(c.value(), (pre, suf), self.ignore_ascii_case) {
+                    return self.all_active_valid(out);
+                }
+                return Ok(());
+            }
+            PageKind::Framed(fp) => fp,
+        };
         if self.page.is_ascii() && (!pre.is_ascii() || !suf.is_ascii()) {
             return Ok(());
         }
@@ -93,9 +113,6 @@ impl PageScan<'_> {
             .and_then(|n| u32::try_from(n).ok())
         else {
             return Ok(());
-        };
-        let PageKind::Framed(fp) = self.page.kind() else {
-            unreachable!("WholeDict handled above");
         };
         let lens = fp.row_lens()?;
         if lens.constant_value().is_some_and(|c| c < min_len) {
@@ -162,6 +179,15 @@ impl PageScan<'_> {
         }
         if let PageKind::WholeDict(wd) = self.page.kind() {
             return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
+        }
+        if let PageKind::Constant(c) = self.page.kind() {
+            let len = c.value().len() as u64;
+            let matches = if exact { len == min } else { len >= min };
+            return if matches {
+                self.all_active_valid(out)
+            } else {
+                Ok(())
+            };
         }
         let Ok(min_u32) = u32::try_from(min) else {
             return Ok(());
@@ -413,6 +439,22 @@ impl PageScan<'_> {
         }
         if let PageKind::WholeDict(wd) = self.page.kind() {
             return self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits));
+        }
+        if let PageKind::Constant(c) = self.page.kind() {
+            let is_ascii = self.page.is_ascii();
+            let v = c.value();
+            let matches = if self.ignore_ascii_case {
+                let matcher = CompiledLikeMatcher::<true>::compile(pattern);
+                dispatch!(Level::new(), simd => matcher.scanner(simd, is_ascii).matches(v))
+            } else {
+                let matcher = CompiledLikeMatcher::<false>::compile(pattern);
+                dispatch!(Level::new(), simd => matcher.scanner(simd, is_ascii).matches(v))
+            };
+            return if matches {
+                self.all_active_valid(out)
+            } else {
+                Ok(())
+            };
         }
         let PageKind::Framed(fp) = self.page.kind() else {
             unreachable!("WholeDict handled above");

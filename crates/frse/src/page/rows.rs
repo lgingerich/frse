@@ -54,6 +54,7 @@ impl<'a> PageRows<'a> {
                 let dict_id = wd.ids_view()?.id_at(row_id as usize);
                 PageRows::new(wd.dict_page()).byte_len(dict_id)
             }
+            PageKind::Constant(cp) => Ok(cp.value_span.len),
             PageKind::Framed(fp) => Ok(fp.row_lens()?.value_at(row_id as usize)),
         }
     }
@@ -114,6 +115,23 @@ impl<'a> PageRows<'a> {
                     out_pos += chunk.len();
                 });
             }
+            PageKind::Constant(cp) => {
+                let vlen = cp.value_span.len;
+                let validity = cp.validity();
+                match validity {
+                    crate::page::repr::PageValidity::AllValid => output[..len].fill(vlen),
+                    crate::page::repr::PageValidity::AllNull => output[..len].fill(0),
+                    _ => {
+                        for (i, dst) in output[..len].iter_mut().enumerate() {
+                            *dst = if validity.is_valid(r.start + i) {
+                                vlen
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+            }
             PageKind::Framed(fp) => {
                 let lens = fp.row_lens()?;
                 let mut out_pos = 0usize;
@@ -144,6 +162,7 @@ impl<'a> PageRows<'a> {
                 let dict_id = wd.ids_view()?.id_at(row_idx);
                 PageRows::new(wd.dict_page()).eq(dict_id, needle)
             }
+            PageKind::Constant(cp) => Ok(cp.value() == needle),
             PageKind::Framed(fp) => eq_framed(fp, row_idx, needle),
         }
     }

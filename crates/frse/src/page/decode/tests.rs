@@ -1071,3 +1071,108 @@ fn pinned_page_matches_page_decoder_across_all_modes_and_edges() {
     let lz_buf = no_wd_codec.encode(&lz_refs).expect("row_lz");
     check("framed_row_lz", lz_buf.as_page());
 }
+
+#[test]
+fn pinned_page_matches_page_decoder_on_constant_and_folded_validity() {
+    use crate::{EncodeInput, FrseCodec};
+
+    let default_codec = FrseCodec::default();
+    let const_rows = vec![b"https://constant.example.org/v2/static_endpoint".as_slice(); 3000];
+    let const_buf = default_codec.encode(&const_rows).expect("const");
+    assert!(const_buf.compressed_bytes() < 80);
+    let mut sparse_val = vec![0u8; const_rows.len().div_ceil(8)];
+    sparse_val[0] = 0b0000_0101;
+    sparse_val[256] = 0xFF;
+    sparse_val[374] = 0x0F;
+    let const_null_buf = default_codec
+        .encode_with(EncodeInput::slices(&const_rows).with_validity(&sparse_val))
+        .expect("const_nullable");
+    assert!(const_null_buf.as_page().layout.header().is_constant());
+    assert!(const_null_buf.as_page().layout.header().folded_validity());
+    for page in [const_buf.as_page(), const_null_buf.as_page()] {
+        let pinned = page.into_pinned().expect("pin");
+        let (mut d1, mut o1, mut d2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        page.decode().all(&mut d1, &mut o1);
+        pinned.all(&mut d2, &mut o2);
+        assert_eq!((d1, o1), (d2, o2));
+        let (mut vd1, mut v1, mut vd2, mut v2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let h1 = page.decode().all_views(7, &mut vd1, &mut v1);
+        let h2 = pinned.all_views(7, &mut vd2, &mut v2);
+        assert_eq!((h1, vd1, v1), (h2, vd2, v2));
+        let ids = [0u32, 1, 2, 100, 2048, 2999];
+        let (mut id1, mut io1, mut id2, mut io2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        page.decode().indices(&ids, &mut id1, &mut io1).unwrap();
+        pinned.indices(&ids, &mut id2, &mut io2).unwrap();
+        assert_eq!((id1, io1), (id2, io2));
+    }
+}
+
+#[test]
+fn phase2_folded_validity_constant_and_lex_sorted_rejections() {
+    use crate::{DecodeOptions, EncodeInput, FrseCodec, FrseError, FrsePage};
+
+    let opts = DecodeOptions::default();
+    let codec = FrseCodec::default();
+
+    // 1. Constant page filter + prune + corrupt total_raw_bytes rejection.
+    let rows = vec![b"constant_alpha_value".as_slice(); 256];
+    let mut val = vec![0xFFu8; 32];
+    val[0] = 0b1111_1101; // row 1 is NULL
+    let buf = codec
+        .encode_with(EncodeInput::slices(&rows).with_validity(&val))
+        .expect("encode constant");
+    let page = buf.as_page();
+    assert!(page.layout.header().is_constant());
+    assert!(page.prune().might_contain(b"constant_alpha_value"));
+    assert!(!page.prune().might_contain(b"other"));
+    assert!(page.prune().might_contain_prefix(b"constant_"));
+    assert!(!page.prune().might_contain_prefix(b"other_"));
+    assert_eq!(
+        page.compute_min_max(),
+        Some((
+            b"constant_alpha_value".to_vec(),
+            b"constant_alpha_value".to_vec()
+        ))
+    );
+    let mut hits = Vec::new();
+    page.filter()
+        .eq(b"constant_alpha_value", &mut hits)
+        .unwrap();
+    let count: u32 = hits.iter().map(|w| w.count_ones()).sum();
+    assert_eq!(count, 255);
+    page.filter().eq(b"miss", &mut hits).unwrap();
+    assert!(hits.iter().all(|&w| w == 0));
+
+    let mut bad_total = buf.as_bytes().to_vec();
+    let orig_total = u32::from_le_bytes(bad_total[12..16].try_into().unwrap());
+    bad_total[12..16].copy_from_slice(&(orig_total + 1).to_le_bytes());
+    assert!(matches!(
+        FrsePage::open(&bad_total, &opts),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+
+    // 2. Unsorted symbol dictionary with FLAG_LEX_SORTED_SYMS must be rejected by open().
+    let sym_table = [2u8, 0, 0, 1, 1, 1, b'z', b'a']; // "z" > "a" (unsorted!)
+    let row_lens = [0u8, 1, 0, 0, 0];
+    let residuals = [1u8, 0, 0, 0, 0u8, 0u8, 1, 0, 0, 0]; // stream=[0], tok_counts=const(1)
+    let flags = (2u16 << 2)
+        | crate::page::layout::FLAG_ALL_ASCII
+        | crate::page::layout::FLAG_LEX_SORTED_SYMS;
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"FRSE");
+    wire.push(2);
+    wire.push((1 << 1) | (1 << 4) | (1 << 7));
+    wire.extend_from_slice(&flags.to_le_bytes());
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.extend_from_slice(&1u32.to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(sym_table.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(row_lens.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(residuals.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(&sym_table);
+    wire.extend_from_slice(&row_lens);
+    wire.extend_from_slice(&residuals);
+    assert!(matches!(
+        FrsePage::open(&wire, &opts),
+        Err(FrseError::CorruptBlock { .. })
+    ));
+}
