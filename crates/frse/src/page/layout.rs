@@ -26,15 +26,17 @@
 //! │   bit   9      FLAG_HAS_CHECKSUM             (1 = trailing 4B LE CRC32C)    │
 //! │   bit   10     FLAG_HAS_CONST_PREFIX         (1 = [3] CONST_PREFIX, Framed) │
 //! │   bit   11     FLAG_SORTED_UNIQUE            (1 = strictly sorted, Framed)  │
-//! │   bit   12     reserved                      (must be 0)                    │
+//! │   bit   12     FLAG_CONSTANT                 (1 = zero-ID constant page)    │
 //! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
-//! │   bits 14..15  reserved                      (must be 0)                    │
+//! │   bit   14     FLAG_FOLDED_VALIDITY          (1 = per-64-row folded bitmap) │
+//! │   bit   15     FLAG_LEX_SORTED_SYMS          (1 = lex-sorted SymbolTable)   │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ 16..16+4*k  Compact Section Directory (k = popcount(section_mask) <= 8)     │
 //! │             [len: u32 LE; k] in ascending slot order; every present len > 0 │
 //! │             Payloads follow contiguously in ascending slot order.           │
 //! │                                                                             │
-//! │   Common:      [0] VALIDITY        Arrow LSB-first bitmap                   │
+//! │   Common:      [0] VALIDITY        Arrow LSB-first or folded 64-row bitmap  │
+//! │   Constant:    [3] CONST_PREFIX    Constant value bytes (when non-empty)    │
 //! │   WholeDict:   [1] DICT_PAGE       Embedded Framed FrsePage (depth <= 1)    │
 //! │                [2] DICT_IDS        MiniBlockIds                             │
 //! │                [3..=7]             forbidden                                │
