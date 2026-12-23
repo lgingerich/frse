@@ -105,17 +105,14 @@ impl SymbolTable {
         }
         let body_written = match self.width {
             SymbolWidth::U8 => {
-                let (table, lens) = self.tables_u8();
-                decode_prefix_u8_body(&payload[rest_tokens], table, lens, target_rest)
+                decode_prefix_body(self.u8_codec(), payload, rest_tokens, target_rest)
             }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                    let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-                    decode_prefix_u12_body::<N, BYTES_LEN, OFF_MASK>(
+                    decode_prefix_body(
+                        self.u12_codec::<N, BYTES_LEN, OFF_MASK>(),
                         payload,
                         rest_tokens,
-                        meta,
-                        dict_bytes,
                         target_rest,
                     )
                 })
@@ -141,35 +138,16 @@ impl SymbolTable {
             return;
         }
         if IS_U8 {
-            let (table, lens) = self.tables_u8();
-            let mut pos = if self.has_long_prefixes() && first_tok >= usize::from(self.body_count) {
-                let phrase = self.long_prefix(first_tok - usize::from(self.body_count));
-                let take = phrase.len().min(want);
-                buf[..take].copy_from_slice(&phrase[..take]);
-                take
-            } else {
-                // Trusted-stream mask: a no-op on valid U8 codes (`0..256`).
-                let code = first_tok & 0xFF;
-                buf[..16].copy_from_slice(&table[code]);
-                usize::from(lens[code])
-            };
-            if pos >= want || rest_tokens.is_empty() {
-                return;
-            }
-            for &b in &payload[rest_tokens] {
-                let code = usize::from(b);
-                buf[pos..pos + 16].copy_from_slice(&table[code]);
-                pos += usize::from(lens[code]);
-                if pos >= want {
-                    break;
-                }
-            }
+            decode_head16_with_codec(
+                self.u8_codec(),
+                payload,
+                (first_tok, rest_tokens, want),
+                buf,
+            );
         } else {
             dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-                decode_head16_from_first_u12::<N, BYTES_LEN, OFF_MASK>(
-                    self,
-                    (meta, dict_bytes),
+                decode_head16_with_codec(
+                    self.u12_codec::<N, BYTES_LEN, OFF_MASK>(),
                     payload,
                     (first_tok, rest_tokens, want),
                     buf,
@@ -177,106 +155,7 @@ impl SymbolTable {
             });
         }
     }
-}
 
-#[inline(always)]
-fn decode_head16_from_first_u12<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
-    sym: &SymbolTable,
-    (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
-    payload: &[u8],
-    (first_tok, rest_tokens, want): (usize, Range<usize>, usize),
-    buf: &mut [u8; 32],
-) {
-    // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-    let mask = N - 1;
-    let mut pos = if sym.has_long_prefixes() && first_tok >= usize::from(sym.body_count) {
-        let phrase = sym.long_prefix(first_tok - usize::from(sym.body_count));
-        let take = phrase.len().min(want);
-        buf[..take].copy_from_slice(&phrase[..take]);
-        take
-    } else {
-        let m = meta[first_tok & mask];
-        let off = (m as usize) & OFF_MASK;
-        buf[..16].copy_from_slice(&dict_bytes[off..off + 16]);
-        (m >> U12_META_LEN_SHIFT) as usize
-    };
-    if pos >= want || rest_tokens.is_empty() {
-        return;
-    }
-    let mut ti = rest_tokens.start;
-    while ti < rest_tokens.end {
-        let code = read_u12_token(payload, ti) & mask;
-        let m = meta[code];
-        let off = (m as usize) & OFF_MASK;
-        buf[pos..pos + 16].copy_from_slice(&dict_bytes[off..off + 16]);
-        pos += (m >> U12_META_LEN_SHIFT) as usize;
-        ti += 1;
-        if pos >= want {
-            break;
-        }
-    }
-}
-
-#[inline]
-fn decode_prefix_u8_body(
-    compressed: &[u8],
-    table: &[[u8; 16]; 256],
-    lens: &[u8; 256],
-    target: &mut [u8],
-) -> usize {
-    let mut token_index = 0usize;
-    let mut position = 0usize;
-    while token_index < compressed.len() && position + 16 <= target.len() {
-        let code = usize::from(compressed[token_index]);
-        target[position..position + 16].copy_from_slice(&table[code]);
-        position += usize::from(lens[code]);
-        token_index += 1;
-    }
-    while token_index < compressed.len() && position < target.len() {
-        let code = usize::from(compressed[token_index]);
-        let len = usize::from(lens[code]);
-        let take = len.min(target.len() - position);
-        target[position..position + take].copy_from_slice(&table[code][..take]);
-        position += take;
-        token_index += 1;
-    }
-    position
-}
-
-#[inline]
-fn decode_prefix_u12_body<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
-    payload: &[u8],
-    tokens: Range<usize>,
-    meta: &[u32; N],
-    dict_bytes: &[u8; BYTES_LEN],
-    target: &mut [u8],
-) -> usize {
-    let mask = N - 1;
-    let mut token_index = tokens.start;
-    let token_end = tokens.end;
-    let mut position = 0usize;
-    while token_index < token_end && position + 16 <= target.len() {
-        let code = read_u12_token(payload, token_index) & mask;
-        let m = meta[code];
-        let off = (m as usize) & OFF_MASK;
-        target[position..position + 16].copy_from_slice(&dict_bytes[off..off + 16]);
-        position += (m >> U12_META_LEN_SHIFT) as usize;
-        token_index += 1;
-    }
-    while token_index < token_end && position < target.len() {
-        let code = read_u12_token(payload, token_index) & mask;
-        let m = meta[code];
-        let off = (m as usize) & OFF_MASK;
-        let len = (m >> U12_META_LEN_SHIFT) as usize;
-        let take = len.min(target.len() - position);
-        target[position..position + take].copy_from_slice(&dict_bytes[off..off + take]);
-        position += take;
-        token_index += 1;
-    }
-    position
-}
-
-impl SymbolTable {
     /// Decode a contiguous span of body-only tokens (`code < body_count`) from `payload` into
     /// `target` using 128B batched SIMD windows, falling back to 16B stores and then exact copies
     /// near the end.
@@ -315,30 +194,13 @@ impl SymbolTable {
                 }
                 match self.width {
                     SymbolWidth::U8 => {
-                        let (table, lens) = self.tables_u8();
-                        decode_lp_tail_stream_u8(
-                            simd,
-                            LpTablesU8 {
-                                sym: self,
-                                table,
-                                lens,
-                            },
-                            payload,
-                            tokens,
-                            target,
-                        );
+                        decode_lp_tail_stream(simd, self.u8_codec(), payload, tokens, target);
                     }
                     SymbolWidth::U12 => {
                         dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                            let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-                            let tables = LpTablesU12 {
-                                sym: self,
-                                meta,
-                                dict_bytes,
-                            };
-                            decode_lp_tail_stream_u12::<S, N, BYTES_LEN, OFF_MASK>(
+                            decode_lp_tail_stream(
                                 simd,
-                                tables,
+                                self.u12_codec::<N, BYTES_LEN, OFF_MASK>(),
                                 payload,
                                 tokens,
                                 target,
@@ -405,127 +267,55 @@ impl SymbolTable {
         out: (&mut [u8], &[u32]),
         next_group: impl FnMut(&mut [usize; 65]) -> usize,
     ) {
-        let emitter = SimdEmitter(simd);
         match self.width {
             SymbolWidth::U8 => {
-                if self.len_max <= 8 {
-                    self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                        simd,
-                        (payload, cp),
-                        out,
-                        next_group,
-                        #[inline(always)]
-                        |toks, dst| {
-                            let _ = self.decode_u8_stream_store(U8Store64, &payload[toks], dst);
-                        },
-                    );
-                } else {
-                    self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                        simd,
-                        (payload, cp),
-                        out,
-                        next_group,
-                        #[inline(always)]
-                        |toks, dst| {
-                            let _ = self.decode_u8_stream_store(
-                                emitter.u8_store_128(),
-                                &payload[toks],
-                                dst,
-                            );
-                        },
-                    );
-                }
+                self.decode_prefixed_direct_codec::<S, HAS_LP, U8CodecSpec>(
+                    simd,
+                    (payload, cp),
+                    out,
+                    next_group,
+                );
             }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                    if self.len_max <= 8 {
-                        self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                            simd,
-                            (payload, cp),
-                            out,
-                            next_group,
-                            #[inline(always)]
-                            |toks, dst| {
-                                let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
-                                    U12Store64, payload, toks, dst,
-                                );
-                            },
-                        );
-                    } else {
-                        self.decode_prefixed_direct_inner::<S, HAS_LP>(
-                            simd,
-                            (payload, cp),
-                            out,
-                            next_group,
-                            #[inline(always)]
-                            |toks, dst| {
-                                let _ = self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
-                                    emitter.u12_store_128(),
-                                    payload,
-                                    toks,
-                                    dst,
-                                );
-                            },
-                        );
-                    }
+                    self.decode_prefixed_direct_codec::<S, HAS_LP, U12CodecSpec<N, BYTES_LEN, OFF_MASK>>(
+                        simd,
+                        (payload, cp),
+                        out,
+                        next_group,
+                    );
                 });
             }
         }
     }
 
-    #[inline(never)]
-    fn decode_prefixed_direct_inner<S: Simd, const HAS_LP: bool>(
+    #[inline]
+    fn decode_prefixed_direct_codec<S: Simd, const HAS_LP: bool, Spec: SymCodecSpec>(
         &self,
         simd: S,
         (payload, cp): (&[u8], &[u8]),
-        (output, row_offsets): (&mut [u8], &[u32]),
-        mut next_group: impl FnMut(&mut [usize; 65]) -> usize,
-        mut decode_body: impl FnMut(Range<usize>, &mut [u8]),
+        out: (&mut [u8], &[u32]),
+        next_group: impl FnMut(&mut [usize; 65]) -> usize,
     ) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let emitter = SimdEmitter(simd);
-                let cp_vecs = PreloadedPrefix::new(simd, cp);
-                let mut tok_offs = [0usize; 65];
-                let mut out_idx = 0usize;
-                while let count = next_group(&mut tok_offs)
-                    && count > 0
-                {
-                    for idx in 0..count {
-                        let row_start = row_offsets[out_idx] as usize;
-                        let row_end = row_offsets[out_idx + 1] as usize;
-                        out_idx += 1;
-                        if row_end <= row_start {
-                            continue;
-                        }
-                        cp_vecs.write(simd, cp, output, row_start);
-                        let body_start = row_start + cp.len();
-                        if row_end <= body_start || self.body_count == 0 {
-                            continue;
-                        }
-                        let toks = tok_offs[idx]..tok_offs[idx + 1];
-                        if toks.is_empty() {
-                            continue;
-                        }
-                        let (lp_written, rest_tokens) = if HAS_LP {
-                            self.decode_prefix_long_token0(
-                                emitter,
-                                payload,
-                                toks,
-                                &mut output[body_start..row_end],
-                            )
-                        } else {
-                            (0, toks)
-                        };
-                        if rest_tokens.is_empty() {
-                            continue;
-                        }
-                        decode_body(rest_tokens, &mut output[body_start + lp_written..]);
-                    }
-                }
-            },
-        );
+        if self.len_max <= 8 {
+            decode_prefixed_direct_inner::<S, HAS_LP, Spec, Store64>(
+                self,
+                simd,
+                Store64,
+                (payload, cp),
+                out,
+                next_group,
+            );
+        } else {
+            decode_prefixed_direct_inner::<S, HAS_LP, Spec, Store128<S>>(
+                self,
+                simd,
+                Store128(simd),
+                (payload, cp),
+                out,
+                next_group,
+            );
+        }
     }
 
     /// Read a single token code (`U8` or `U12`) at `token_index` from `payload`.
@@ -552,155 +342,21 @@ impl SymbolTable {
             return 0;
         }
         match self.width {
-            SymbolWidth::U8 => self.decode_u8_stream(emitter, &payload[tokens], target),
+            SymbolWidth::U8 => {
+                decode_stream_codec(self.u8_codec(), emitter, payload, tokens, target)
+            }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                    self.decode_u12_stream_tier::<N, BYTES_LEN, OFF_MASK, _>(
-                        emitter, payload, tokens, target,
+                    decode_stream_codec(
+                        self.u12_codec::<N, BYTES_LEN, OFF_MASK>(),
+                        emitter,
+                        payload,
+                        tokens,
+                        target,
                     )
                 })
             }
         }
-    }
-
-    /// Unified single-stream `U8` decoder (4-token 128B quads, 1-token 8B/16B stores, and exact
-    /// tail copies only when fewer than `W::WIDTH` bytes remain in `target`).
-    #[inline(always)]
-    fn decode_u8_stream<E: PhraseEmitter>(
-        &self,
-        emitter: E,
-        compressed: &[u8],
-        target: &mut [u8],
-    ) -> usize {
-        if compressed.is_empty() || self.body_count == 0 {
-            return 0;
-        }
-        if self.len_max <= 8 {
-            self.decode_u8_stream_store(U8Store64, compressed, target)
-        } else {
-            self.decode_u8_stream_store(emitter.u8_store_128(), compressed, target)
-        }
-    }
-
-    #[inline(always)]
-    fn decode_u8_stream_store<W: U8WindowStore>(
-        &self,
-        store: W,
-        compressed: &[u8],
-        target: &mut [u8],
-    ) -> usize {
-        let (table, lens) = self.tables_u8();
-        let mut token_index = 0usize;
-        let mut position = 0usize;
-        while let Some(chunk) = compressed
-            .get(token_index..)
-            .and_then(|slice| slice.first_chunk::<4>())
-            && let Some(window) = target
-                .get_mut(position..)
-                .and_then(|slice| slice.first_chunk_mut::<128>())
-        {
-            position += emit_quad_u8(store, unpack_u8_quad(*chunk), table, lens, window);
-            token_index += 4;
-        }
-        while token_index < compressed.len() && position + W::WIDTH <= target.len() {
-            let code = usize::from(compressed[token_index]);
-            store.copy_phrase(&table[code], &mut target[position..position + W::WIDTH]);
-            position += usize::from(lens[code]);
-            token_index += 1;
-        }
-        for &code in &compressed[token_index..] {
-            let phrase = self.phrase(usize::from(code));
-            target[position..position + phrase.len()].copy_from_slice(phrase);
-            position += phrase.len();
-        }
-        position
-    }
-
-    /// Unified single-stream `U12` decoder for tier capacity `N` using packed `u12_meta` +
-    /// `u12_bytes` (4-token 128B quads, 1-token 8B/16B stores, and exact tail copies only when
-    /// fewer than `W::WIDTH` bytes remain in `target`).
-    #[inline(always)]
-    fn decode_u12_stream_tier<
-        const N: usize,
-        const BYTES_LEN: usize,
-        const OFF_MASK: usize,
-        E: PhraseEmitter,
-    >(
-        &self,
-        emitter: E,
-        payload: &[u8],
-        tokens: Range<usize>,
-        target: &mut [u8],
-    ) -> usize {
-        if self.len_max <= 8 {
-            self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
-                U12Store64, payload, tokens, target,
-            )
-        } else {
-            self.decode_u12_stream_store::<N, BYTES_LEN, OFF_MASK, _>(
-                emitter.u12_store_128(),
-                payload,
-                tokens,
-                target,
-            )
-        }
-    }
-
-    #[inline(always)]
-    fn decode_u12_stream_store<
-        const N: usize,
-        const BYTES_LEN: usize,
-        const OFF_MASK: usize,
-        W: U12WindowStore,
-    >(
-        &self,
-        store: W,
-        payload: &[u8],
-        Range {
-            start: mut token_index,
-            end: token_end,
-        }: Range<usize>,
-        target: &mut [u8],
-    ) -> usize {
-        let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-        let mask = N - 1;
-        let bit_shift = (token_index & 1) * 4;
-        let mut byte_offset = u12_byte_offset(token_index);
-        let mut position = 0usize;
-        while token_index + 4 <= token_end
-            && let Some(chunk) = payload
-                .get(byte_offset..)
-                .and_then(|slice| slice.first_chunk::<8>())
-            && let Some(window) = target
-                .get_mut(position..)
-                .and_then(|slice| slice.first_chunk_mut::<128>())
-        {
-            position += emit_quad_u12::<N, BYTES_LEN, OFF_MASK, W>(
-                store,
-                unpack_u12_quad::<N>(*chunk, bit_shift),
-                meta,
-                dict_bytes,
-                window,
-            );
-            byte_offset += 6;
-            token_index += 4;
-        }
-        while token_index < token_end && position + W::WIDTH <= target.len() {
-            let code = read_u12_token(payload, token_index) & mask;
-            let m = meta[code];
-            let off = (m as usize) & OFF_MASK;
-            store.copy_phrase(dict_bytes, off, &mut target[position..position + W::WIDTH]);
-            position += (m >> U12_META_LEN_SHIFT) as usize;
-            token_index += 1;
-        }
-        while token_index < token_end {
-            let phrase = self.phrase(read_u12_token(payload, token_index));
-            target[position..position + phrase.len()].copy_from_slice(phrase);
-            position += phrase.len();
-            token_index += 1;
-        }
-        position
     }
 
     /// 4-way quarter-chunk interleaved zero-bounds-check `fearless_simd` decoder for `U8` and
@@ -724,139 +380,20 @@ impl SymbolTable {
             return;
         }
         match self.width {
-            SymbolWidth::U8 => self.decode_four_quarter_u8(simd, payload, quarters),
+            SymbolWidth::U8 => {
+                decode_four_quarter_codec::<S, U8CodecSpec>(self, simd, payload, quarters)
+            }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                    self.decode_four_quarter_u12_tier::<S, N, BYTES_LEN, OFF_MASK>(
-                        simd, payload, quarters,
-                    )
+                    decode_four_quarter_codec::<S, U12CodecSpec<N, BYTES_LEN, OFF_MASK>>(
+                        self,
+                        simd,
+                        payload,
+                        quarters,
+                    );
                 });
             }
         }
-    }
-
-    #[inline(never)]
-    fn decode_four_quarter_u8<S: Simd>(
-        &self,
-        simd: S,
-        payload: &[u8],
-        [(t0, o0), (t1, o1), (t2, o2), (t3, o3)]: [(Range<usize>, &mut [u8]); 4],
-    ) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let (table, lens) = self.tables_u8();
-                let max_quads = ((t0.end - t0.start) / 4)
-                    .min((t1.end - t1.start) / 4)
-                    .min((t2.end - t2.start) / 4)
-                    .min((t3.end - t3.start) / 4);
-                let starts = [t0.start, t1.start, t2.start, t3.start];
-                let outs = [&mut *o0, &mut *o1, &mut *o2, &mut *o3];
-                let (decoded_tokens, [off0, off1, off2, off3]) = if self.len_max <= 8 {
-                    decode_four_quarter_u8_body_quads(
-                        U8Store64,
-                        (table, lens),
-                        payload,
-                        (starts, max_quads),
-                        outs,
-                    )
-                } else {
-                    decode_four_quarter_u8_body_quads(
-                        U8Store128(simd),
-                        (table, lens),
-                        payload,
-                        (starts, max_quads),
-                        outs,
-                    )
-                };
-                for (tokens, out, off) in [
-                    (t0, o0, off0),
-                    (t1, o1, off1),
-                    (t2, o2, off2),
-                    (t3, o3, off3),
-                ] {
-                    let tail = tokens.start + decoded_tokens..tokens.end;
-                    let _ =
-                        self.decode_u8_stream(SimdEmitter(simd), &payload[tail], &mut out[off..]);
-                }
-            },
-        );
-    }
-
-    #[inline(never)]
-    fn decode_four_quarter_u12_tier<
-        S: Simd,
-        const N: usize,
-        const BYTES_LEN: usize,
-        const OFF_MASK: usize,
-    >(
-        &self,
-        simd: S,
-        payload: &[u8],
-        mut quarters: [(Range<usize>, &mut [u8]); 4],
-    ) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-                for (tokens, out) in &mut quarters {
-                    peel_odd_u12_start::<S, N, BYTES_LEN, OFF_MASK>(
-                        simd,
-                        (meta, dict_bytes),
-                        payload,
-                        tokens,
-                        out,
-                    );
-                }
-                let [(t0, o0), (t1, o1), (t2, o2), (t3, o3)] = quarters;
-                let max_quads = u12_avail_quads(payload.len(), t0.start, t0.end)
-                    .min(u12_avail_quads(payload.len(), t1.start, t1.end))
-                    .min(u12_avail_quads(payload.len(), t2.start, t2.end))
-                    .min(u12_avail_quads(payload.len(), t3.start, t3.end));
-                let byte_starts = [
-                    u12_byte_offset(t0.start),
-                    u12_byte_offset(t1.start),
-                    u12_byte_offset(t2.start),
-                    u12_byte_offset(t3.start),
-                ];
-                let outs = [&mut *o0, &mut *o1, &mut *o2, &mut *o3];
-                let (decoded_tokens, [off0, off1, off2, off3]) = if self.len_max <= 8 {
-                    decode_four_quarter_u12_body_quads::<N, BYTES_LEN, OFF_MASK, _>(
-                        U12Store64,
-                        (meta, dict_bytes),
-                        payload,
-                        (byte_starts, max_quads),
-                        outs,
-                    )
-                } else {
-                    decode_four_quarter_u12_body_quads::<N, BYTES_LEN, OFF_MASK, _>(
-                        U12Store128(simd),
-                        (meta, dict_bytes),
-                        payload,
-                        (byte_starts, max_quads),
-                        outs,
-                    )
-                };
-                for (tokens, out, off) in [
-                    (t0, o0, off0),
-                    (t1, o1, off1),
-                    (t2, o2, off2),
-                    (t3, o3, off3),
-                ] {
-                    let tail = tokens.start + decoded_tokens..tokens.end;
-                    assert!(
-                        tail.is_empty() || (tail.start & 1) == 0,
-                        "peeled U12 quarters plus whole 4-token quads leave even tail starts"
-                    );
-                    let _ = self.decode_u12_stream_tier::<N, BYTES_LEN, OFF_MASK, _>(
-                        SimdEmitter(simd),
-                        payload,
-                        tail,
-                        &mut out[off..],
-                    );
-                }
-            },
-        );
     }
 
     /// 2-half interleaved zero-bounds-check `fearless_simd` decoder for `U8` and `U12` body-only
@@ -872,7 +409,26 @@ impl SymbolTable {
             !self.has_long_prefixes(),
             "decode_two_half requires a body-only SymbolTable without LongPrefix tokens"
         );
-        self.decode_two_half_impl::<S, false>(simd, payload, halves);
+        assert!(
+            halves[0].0.start <= halves[0].0.end && halves[1].0.start <= halves[1].0.end,
+            "decode_two_half requires non-inverted token ranges"
+        );
+        if self.body_count == 0 || halves.iter().all(|(t, _)| t.is_empty()) {
+            return;
+        }
+        match self.width {
+            SymbolWidth::U8 => decode_two_half_codec::<S, U8CodecSpec>(self, simd, payload, halves),
+            SymbolWidth::U12 => {
+                dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
+                    decode_two_half_codec::<S, U12CodecSpec<N, BYTES_LEN, OFF_MASK>>(
+                        self,
+                        simd,
+                        payload,
+                        halves,
+                    );
+                });
+            }
+        }
     }
 
     /// 2-half batched `fearless_simd` decoder for `U8` and `U12` streams carrying self-delimiting
@@ -884,241 +440,1123 @@ impl SymbolTable {
         payload: &[u8],
         halves: [(Range<usize>, &mut [u8]); 2],
     ) {
-        self.decode_two_half_impl::<S, true>(simd, payload, halves);
-    }
-
-    #[inline]
-    fn decode_two_half_impl<S: Simd, const HAS_LP: bool>(
-        &self,
-        simd: S,
-        payload: &[u8],
-        halves: [(Range<usize>, &mut [u8]); 2],
-    ) {
         assert!(
             halves[0].0.start <= halves[0].0.end && halves[1].0.start <= halves[1].0.end,
-            "decode_two_half requires non-inverted token ranges"
+            "decode_two_half_long_prefix requires non-inverted token ranges"
         );
-        if self.body_count == 0 || halves.iter().all(|(tokens, _)| tokens.is_empty()) {
+        if self.body_count == 0 || halves.iter().all(|(t, _)| t.is_empty()) {
             return;
         }
         match self.width {
-            SymbolWidth::U8 => self.decode_two_half_u8::<S, HAS_LP>(simd, payload, halves),
+            SymbolWidth::U8 => {
+                decode_two_half_lp_codec::<S, U8CodecSpec>(self, simd, payload, halves)
+            }
             SymbolWidth::U12 => {
                 dispatch_u12_tier!(self.table_capacity(), (N, BYTES_LEN, OFF_MASK) => {
-                    self.decode_two_half_u12_tier::<S, N, BYTES_LEN, OFF_MASK, HAS_LP>(
-                        simd, payload, halves,
-                    )
+                    decode_two_half_lp_codec::<S, U12CodecSpec<N, BYTES_LEN, OFF_MASK>>(
+                        self,
+                        simd,
+                        payload,
+                        halves,
+                    );
                 });
             }
         }
     }
 
-    #[inline(never)]
-    fn decode_two_half_u8<S: Simd, const HAS_LP: bool>(
-        &self,
-        simd: S,
-        payload: &[u8],
-        [(tokens0, out0), (tokens1, out1)]: [(Range<usize>, &mut [u8]); 2],
-    ) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let (table, lens) = self.tables_u8();
-                if HAS_LP {
-                    let tables = LpTablesU8 {
-                        sym: self,
-                        table,
-                        lens,
-                    };
-                    let ([tok0, tok1], [off0, off1]) = decode_two_half_u8_lp_quads(
-                        simd,
-                        tables,
-                        payload,
-                        [tokens0.clone(), tokens1.clone()],
-                        [&mut *out0, &mut *out1],
-                    );
-                    decode_lp_tail_stream_u8(
-                        simd,
-                        tables,
-                        payload,
-                        tok0..tokens0.end,
-                        &mut out0[off0..],
-                    );
-                    decode_lp_tail_stream_u8(
-                        simd,
-                        tables,
-                        payload,
-                        tok1..tokens1.end,
-                        &mut out1[off1..],
-                    );
-                    return;
-                }
-                let max_quads =
-                    ((tokens0.end - tokens0.start) / 4).min((tokens1.end - tokens1.start) / 4);
-                let starts = [tokens0.start, tokens1.start];
-                let outs = [&mut *out0, &mut *out1];
-                let (decoded_tokens, [off0, off1]) = if self.len_max <= 8 {
-                    decode_two_half_u8_body_quads(
-                        U8Store64,
-                        (table, lens),
-                        payload,
-                        (starts, max_quads),
-                        outs,
-                    )
-                } else {
-                    decode_two_half_u8_body_quads(
-                        U8Store128(simd),
-                        (table, lens),
-                        payload,
-                        (starts, max_quads),
-                        outs,
-                    )
-                };
-
-                for (tokens, out, off) in [(tokens0, out0, off0), (tokens1, out1, off1)] {
-                    let tail = tokens.start + decoded_tokens..tokens.end;
-                    let _ =
-                        self.decode_u8_stream(SimdEmitter(simd), &payload[tail], &mut out[off..]);
-                }
-            },
-        );
-    }
-
-    #[inline(never)]
-    fn decode_two_half_u12_tier<
-        S: Simd,
-        const N: usize,
-        const BYTES_LEN: usize,
-        const OFF_MASK: usize,
-        const HAS_LP: bool,
-    >(
-        &self,
-        simd: S,
-        payload: &[u8],
-        halves: [(Range<usize>, &mut [u8]); 2],
-    ) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                self.decode_two_half_u12_tier_body::<S, N, BYTES_LEN, OFF_MASK, HAS_LP>(
-                    simd, payload, halves,
-                );
-            },
-        );
+    #[inline(always)]
+    fn u8_codec(&self) -> U8Codec<'_> {
+        let (table, lens) = self.tables_u8();
+        U8Codec {
+            sym: self,
+            table,
+            lens,
+        }
     }
 
     #[inline(always)]
-    fn decode_two_half_u12_lp_tier_body<
-        S: Simd,
-        const N: usize,
-        const BYTES_LEN: usize,
-        const OFF_MASK: usize,
-    >(
+    fn u12_codec<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
         &self,
-        simd: S,
-        payload: &[u8],
-        [(tokens0, out0), (tokens1, out1)]: [(Range<usize>, &mut [u8]); 2],
-    ) {
+    ) -> U12Codec<'_, N, BYTES_LEN, OFF_MASK> {
         let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-        let tables = LpTablesU12 {
+        U12Codec {
             sym: self,
             meta,
             dict_bytes,
-        };
-        let ([tok0, tok1], [off0, off1]) = decode_two_half_u12_lp_quads::<S, N, BYTES_LEN, OFF_MASK>(
-            simd,
-            tables,
-            payload,
-            [tokens0.clone(), tokens1.clone()],
-            [&mut *out0, &mut *out1],
-        );
-        decode_lp_tail_stream_u12::<S, N, BYTES_LEN, OFF_MASK>(
-            simd,
-            tables,
-            payload,
-            tok0..tokens0.end,
-            &mut out0[off0..],
-        );
-        decode_lp_tail_stream_u12::<S, N, BYTES_LEN, OFF_MASK>(
-            simd,
-            tables,
-            payload,
-            tok1..tokens1.end,
-            &mut out1[off1..],
-        );
+        }
+    }
+}
+
+/// Fixed-width phrase copy strategy shared across `U8` and `U12` decoders: 8-byte GPR copies
+/// (`Store64`, when `len_max <= 8`), 16-byte `u8x16` SIMD stores (`Store128`), or scalar 16-byte
+/// copies (`StoreScalar128`).
+trait CopyStore: Copy {
+    const WIDTH: usize;
+    fn copy_fixed(self, src: &[u8], dst: &mut [u8]);
+}
+
+#[derive(Clone, Copy)]
+struct Store64;
+
+impl CopyStore for Store64 {
+    const WIDTH: usize = 8;
+
+    #[inline(always)]
+    fn copy_fixed(self, src: &[u8], dst: &mut [u8]) {
+        dst[..8].copy_from_slice(&src[..8]);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Store128<S: Simd>(S);
+
+impl<S: Simd> CopyStore for Store128<S> {
+    const WIDTH: usize = 16;
+
+    #[inline(always)]
+    fn copy_fixed(self, src: &[u8], dst: &mut [u8]) {
+        u8x16::from_slice(self.0, &src[..16]).store_slice(&mut dst[..16]);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StoreScalar128;
+
+impl CopyStore for StoreScalar128 {
+    const WIDTH: usize = 16;
+
+    #[inline(always)]
+    fn copy_fixed(self, src: &[u8], dst: &mut [u8]) {
+        dst[..16].copy_from_slice(&src[..16]);
+    }
+}
+
+/// 16-byte phrase store strategy for single-stream symbol decoding: scalar slice copies
+/// (`ScalarEmitter`) or `u8x16` SIMD stores (`SimdEmitter`).
+trait PhraseEmitter: Copy {
+    type Store128: CopyStore;
+
+    fn store_128(self) -> Self::Store128;
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]);
+}
+
+#[derive(Clone, Copy)]
+struct ScalarEmitter;
+
+impl PhraseEmitter for ScalarEmitter {
+    type Store128 = StoreScalar128;
+
+    #[inline(always)]
+    fn store_128(self) -> Self::Store128 {
+        StoreScalar128
     }
 
     #[inline(always)]
-    fn decode_two_half_u12_tier_body<
-        S: Simd,
-        const N: usize,
-        const BYTES_LEN: usize,
-        const OFF_MASK: usize,
-        const HAS_LP: bool,
-    >(
-        &self,
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
+        dst.copy_from_slice(src);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SimdEmitter<S: Simd>(S);
+
+impl<S: Simd> PhraseEmitter for SimdEmitter<S> {
+    type Store128 = Store128<S>;
+
+    #[inline(always)]
+    fn store_128(self) -> Self::Store128 {
+        Store128(self.0)
+    }
+
+    #[inline(always)]
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
+        copy_simd_inline(self.0, src, dst);
+    }
+}
+
+/// Width-specialized (`U8` or packed `U12`) table & stream view allowing single-stream, multi-way,
+/// and `LongPrefix` decoders to share one monomorphized implementation with identical LLVM codegen.
+trait SymCodec<'a>: Copy {
+    type Entry: Copy;
+    type QuadRef<'b>: Copy;
+
+    /// Bytes loaded per 4-token quad (`4` for `U8`, `8` for `U12`).
+    const QUAD_LOAD_BYTES: usize;
+    /// Byte stride between consecutive 4-token quads (`4` for `U8`, `6` for `U12`).
+    const QUAD_STEP_BYTES: usize;
+    /// Trailing lookahead bytes beyond `max_quads * QUAD_STEP_BYTES` (`0` for `U8`, `2` for `U12`).
+    const QUAD_OVERREAD: usize = Self::QUAD_LOAD_BYTES - Self::QUAD_STEP_BYTES;
+
+    fn sym(self) -> &'a SymbolTable;
+    fn read_token(self, payload: &[u8], token_index: usize) -> usize;
+    fn token_byte_offset(self, token_index: usize) -> usize;
+    fn avail_quads(self, payload_len: usize, start: usize, end: usize) -> usize;
+    fn load_quad_at<'b>(self, payload: &'b [u8], token_index: usize) -> Option<Self::QuadRef<'b>>;
+    fn load_even_quad_at<'b>(self, slice: &'b [u8], byte_off: usize) -> Option<Self::QuadRef<'b>>;
+    fn unpack_quad(self, chunk: Self::QuadRef<'_>, token_index: usize) -> [usize; 4];
+    fn unpack_quad_shifted(self, chunk: Self::QuadRef<'_>, bit_shift: usize) -> [usize; 4];
+    fn unpack_even_quad(self, chunk: Self::QuadRef<'_>) -> [usize; 4];
+    fn load_entry(self, code: usize) -> Self::Entry;
+    fn store_entry<W: CopyStore>(self, store: W, entry: Self::Entry, dst: &mut [u8]);
+    fn entry_len_bounded(self, entry: Self::Entry) -> usize;
+    fn emit_16_scalar(self, code: usize, dst: &mut [u8]) -> usize;
+    fn emit_16_or_exact_simd<S: Simd>(
+        self,
+        simd: S,
+        code: usize,
+        dst: &mut [u8],
+        pos: usize,
+    ) -> usize;
+    fn phrase_exact(self, code: usize) -> &'a [u8];
+    fn peel_odd_start<S: Simd>(
+        self,
         simd: S,
         payload: &[u8],
-        mut halves: [(Range<usize>, &mut [u8]); 2],
+        tokens: &mut Range<usize>,
+        out: &mut &mut [u8],
+    );
+    fn assert_even_tail(self, tail: &Range<usize>);
+}
+
+#[derive(Clone, Copy)]
+struct U8Codec<'a> {
+    sym: &'a SymbolTable,
+    table: &'a [[u8; 16]; 256],
+    lens: &'a [u8; 256],
+}
+
+impl<'a> SymCodec<'a> for U8Codec<'a> {
+    type Entry = usize;
+    type QuadRef<'b> = &'b [u8; 4];
+
+    const QUAD_LOAD_BYTES: usize = 4;
+    const QUAD_STEP_BYTES: usize = 4;
+
+    #[inline(always)]
+    fn sym(self) -> &'a SymbolTable {
+        self.sym
+    }
+
+    #[inline(always)]
+    fn read_token(self, payload: &[u8], token_index: usize) -> usize {
+        usize::from(payload[token_index])
+    }
+
+    #[inline(always)]
+    fn token_byte_offset(self, token_index: usize) -> usize {
+        token_index
+    }
+
+    #[inline(always)]
+    fn avail_quads(self, _payload_len: usize, start: usize, end: usize) -> usize {
+        (end - start) / 4
+    }
+
+    #[inline(always)]
+    fn load_quad_at(self, payload: &[u8], token_index: usize) -> Option<&[u8; 4]> {
+        payload
+            .get(token_index..)
+            .and_then(|s| s.first_chunk::<4>())
+    }
+
+    #[inline(always)]
+    fn load_even_quad_at(self, slice: &[u8], byte_off: usize) -> Option<&[u8; 4]> {
+        slice.get(byte_off..).and_then(|s| s.first_chunk::<4>())
+    }
+
+    #[inline(always)]
+    fn unpack_quad(self, chunk: &[u8; 4], _token_index: usize) -> [usize; 4] {
+        unpack_u8_quad(*chunk)
+    }
+
+    #[inline(always)]
+    fn unpack_quad_shifted(self, chunk: &[u8; 4], _bit_shift: usize) -> [usize; 4] {
+        unpack_u8_quad(*chunk)
+    }
+
+    #[inline(always)]
+    fn unpack_even_quad(self, chunk: &[u8; 4]) -> [usize; 4] {
+        unpack_u8_quad(*chunk)
+    }
+
+    #[inline(always)]
+    fn load_entry(self, code: usize) -> usize {
+        code
+    }
+
+    #[inline(always)]
+    fn store_entry<W: CopyStore>(self, store: W, code: usize, dst: &mut [u8]) {
+        store.copy_fixed(&self.table[code], dst);
+    }
+
+    #[inline(always)]
+    fn entry_len_bounded(self, code: usize) -> usize {
+        usize::from(self.lens[code] & PHRASE_LEN_BOUND_MASK)
+    }
+
+    #[inline(always)]
+    fn emit_16_scalar(self, code: usize, dst: &mut [u8]) -> usize {
+        // Trusted-stream mask: a no-op on valid U8 codes (`0..256`).
+        let c = code & 0xFF;
+        dst[..16].copy_from_slice(&self.table[c]);
+        usize::from(self.lens[c])
+    }
+
+    #[inline(always)]
+    fn emit_16_or_exact_simd<S: Simd>(
+        self,
+        simd: S,
+        code: usize,
+        dst: &mut [u8],
+        pos: usize,
+    ) -> usize {
+        let len = usize::from(self.lens[code]);
+        if let Some(chunk) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<16>()) {
+            u8x16::from_slice(simd, &self.table[code]).store_slice(chunk);
+        } else {
+            dst[pos..pos + len].copy_from_slice(&self.table[code][..len]);
+        }
+        len
+    }
+
+    #[inline(always)]
+    fn phrase_exact(self, code: usize) -> &'a [u8] {
+        let len = usize::from(self.lens[code]);
+        &self.table[code][..len]
+    }
+
+    #[inline(always)]
+    fn peel_odd_start<S: Simd>(
+        self,
+        _simd: S,
+        _payload: &[u8],
+        _tokens: &mut Range<usize>,
+        _out: &mut &mut [u8],
     ) {
-        if HAS_LP {
-            self.decode_two_half_u12_lp_tier_body::<S, N, BYTES_LEN, OFF_MASK>(
-                simd, payload, halves,
-            );
+    }
+
+    #[inline(always)]
+    fn assert_even_tail(self, _tail: &Range<usize>) {}
+}
+
+#[derive(Clone, Copy)]
+struct U12Codec<'a, const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize> {
+    sym: &'a SymbolTable,
+    meta: &'a [u32; N],
+    dict_bytes: &'a [u8; BYTES_LEN],
+}
+
+impl<'a, const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize> SymCodec<'a>
+    for U12Codec<'a, N, BYTES_LEN, OFF_MASK>
+{
+    type Entry = u32;
+    type QuadRef<'b> = &'b [u8; 8];
+
+    const QUAD_LOAD_BYTES: usize = 8;
+    const QUAD_STEP_BYTES: usize = 6;
+
+    #[inline(always)]
+    fn sym(self) -> &'a SymbolTable {
+        self.sym
+    }
+
+    #[inline(always)]
+    fn read_token(self, payload: &[u8], token_index: usize) -> usize {
+        // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
+        read_u12_token(payload, token_index) & (N - 1)
+    }
+
+    #[inline(always)]
+    fn token_byte_offset(self, token_index: usize) -> usize {
+        u12_byte_offset(token_index)
+    }
+
+    #[inline(always)]
+    fn avail_quads(self, payload_len: usize, start: usize, end: usize) -> usize {
+        u12_avail_quads(payload_len, start, end)
+    }
+
+    #[inline(always)]
+    fn load_quad_at(self, payload: &[u8], token_index: usize) -> Option<&[u8; 8]> {
+        let bo = u12_byte_offset(token_index);
+        payload.get(bo..).and_then(|s| s.first_chunk::<8>())
+    }
+
+    #[inline(always)]
+    fn load_even_quad_at(self, slice: &[u8], byte_off: usize) -> Option<&[u8; 8]> {
+        slice.get(byte_off..).and_then(|s| s.first_chunk::<8>())
+    }
+
+    #[inline(always)]
+    fn unpack_quad(self, chunk: &[u8; 8], token_index: usize) -> [usize; 4] {
+        unpack_u12_quad::<N>(*chunk, (token_index & 1) * 4)
+    }
+
+    #[inline(always)]
+    fn unpack_quad_shifted(self, chunk: &[u8; 8], bit_shift: usize) -> [usize; 4] {
+        unpack_u12_quad::<N>(*chunk, bit_shift)
+    }
+
+    #[inline(always)]
+    fn unpack_even_quad(self, chunk: &[u8; 8]) -> [usize; 4] {
+        unpack_u12_quad::<N>(*chunk, 0)
+    }
+
+    #[inline(always)]
+    fn load_entry(self, code: usize) -> u32 {
+        self.meta[code]
+    }
+
+    #[inline(always)]
+    fn store_entry<W: CopyStore>(self, store: W, m: u32, dst: &mut [u8]) {
+        let off = (m as usize) & OFF_MASK;
+        store.copy_fixed(&self.dict_bytes[off..off + W::WIDTH], dst);
+    }
+
+    #[inline(always)]
+    fn entry_len_bounded(self, m: u32) -> usize {
+        (m >> U12_META_LEN_SHIFT) as usize
+    }
+
+    #[inline(always)]
+    fn emit_16_scalar(self, code: usize, dst: &mut [u8]) -> usize {
+        let m = self.meta[code & (N - 1)];
+        let off = (m as usize) & OFF_MASK;
+        dst[..16].copy_from_slice(&self.dict_bytes[off..off + 16]);
+        (m >> U12_META_LEN_SHIFT) as usize
+    }
+
+    #[inline(always)]
+    fn emit_16_or_exact_simd<S: Simd>(
+        self,
+        simd: S,
+        code: usize,
+        dst: &mut [u8],
+        pos: usize,
+    ) -> usize {
+        let m = self.meta[code];
+        let off = (m as usize) & OFF_MASK;
+        let len = (m >> U12_META_LEN_SHIFT) as usize;
+        if let Some(chunk) = dst.get_mut(pos..).and_then(|s| s.first_chunk_mut::<16>()) {
+            u8x16::from_slice(simd, &self.dict_bytes[off..off + 16]).store_slice(chunk);
+        } else {
+            dst[pos..pos + len].copy_from_slice(&self.dict_bytes[off..off + len]);
+        }
+        len
+    }
+
+    #[inline(always)]
+    fn phrase_exact(self, code: usize) -> &'a [u8] {
+        let m = self.meta[code];
+        let off = (m as usize) & OFF_MASK;
+        let len = (m >> U12_META_LEN_SHIFT) as usize;
+        &self.dict_bytes[off..off + len]
+    }
+
+    #[inline(always)]
+    fn peel_odd_start<S: Simd>(
+        self,
+        simd: S,
+        payload: &[u8],
+        tokens: &mut Range<usize>,
+        out: &mut &mut [u8],
+    ) {
+        if tokens.start >= tokens.end || (tokens.start & 1) == 0 {
             return;
         }
-        let (meta, dict_bytes) = self.tables_u12::<N, BYTES_LEN>();
-        // Peel 0 or 1 odd-indexed start token per half so both streams enter the 2-half
-        // hot loop even-aligned (`bit_shift == 0` compile-time constant), eliminating runtime
-        // `>> bit_shift` and freeing live shift registers.
-        for (tokens, out) in &mut halves {
-            peel_odd_u12_start::<S, N, BYTES_LEN, OFF_MASK>(
-                simd,
-                (meta, dict_bytes),
-                payload,
-                tokens,
-                out,
-            );
-        }
-        let [(tokens0, out0), (tokens1, out1)] = halves;
-        let max_quads = u12_avail_quads(payload.len(), tokens0.start, tokens0.end)
-            .min(u12_avail_quads(payload.len(), tokens1.start, tokens1.end));
-        let byte_starts = [
-            u12_byte_offset(tokens0.start),
-            u12_byte_offset(tokens1.start),
-        ];
-        let outs = [&mut *out0, &mut *out1];
-        let (decoded_tokens, [off0, off1]) = if self.len_max <= 8 {
-            decode_two_half_u12_body_quads::<N, BYTES_LEN, OFF_MASK, _>(
-                U12Store64,
-                (meta, dict_bytes),
-                payload,
-                (byte_starts, max_quads),
-                outs,
-            )
-        } else {
-            decode_two_half_u12_body_quads::<N, BYTES_LEN, OFF_MASK, _>(
-                U12Store128(simd),
-                (meta, dict_bytes),
-                payload,
-                (byte_starts, max_quads),
-                outs,
-            )
-        };
+        let code = self.read_token(payload, tokens.start);
+        let len = self.emit_16_or_exact_simd(simd, code, out, 0);
+        tokens.start += 1;
+        let slice = std::mem::take(out);
+        *out = &mut slice[len..];
+    }
 
-        for (tokens, out, off) in [(tokens0, out0, off0), (tokens1, out1, off1)] {
-            let tail = tokens.start + decoded_tokens..tokens.end;
-            assert!(
-                tail.is_empty() || (tail.start & 1) == 0,
-                "peeled U12 halves plus whole 4-token quads leave even tail starts"
-            );
-            let _ = self.decode_u12_stream_tier::<N, BYTES_LEN, OFF_MASK, _>(
-                SimdEmitter(simd),
-                payload,
-                tail,
-                &mut out[off..],
-            );
+    #[inline(always)]
+    fn assert_even_tail(self, tail: &Range<usize>) {
+        assert!(
+            tail.is_empty() || (tail.start & 1) == 0,
+            "peeled U12 lanes plus whole 4-token quads leave even tail starts"
+        );
+    }
+}
+
+#[inline(never)]
+fn decode_prefixed_direct_inner<S: Simd, const HAS_LP: bool, Spec: SymCodecSpec, W: CopyStore>(
+    sym: &SymbolTable,
+    simd: S,
+    store: W,
+    (payload, cp): (&[u8], &[u8]),
+    (output, row_offsets): (&mut [u8], &[u32]),
+    mut next_group: impl FnMut(&mut [usize; 65]) -> usize,
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let emitter = SimdEmitter(simd);
+            let cp_vecs = PreloadedPrefix::new(simd, cp);
+            let mut tok_offs = [0usize; 65];
+            let mut out_idx = 0usize;
+            while let count = next_group(&mut tok_offs)
+                && count > 0
+            {
+                for idx in 0..count {
+                    let row_start = row_offsets[out_idx] as usize;
+                    let row_end = row_offsets[out_idx + 1] as usize;
+                    out_idx += 1;
+                    if row_end <= row_start {
+                        continue;
+                    }
+                    cp_vecs.write(simd, cp, output, row_start);
+                    let body_start = row_start + cp.len();
+                    if row_end <= body_start || sym.body_count == 0 {
+                        continue;
+                    }
+                    let toks = tok_offs[idx]..tok_offs[idx + 1];
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    let (lp_written, rest_tokens) = if HAS_LP {
+                        sym.decode_prefix_long_token0(
+                            emitter,
+                            payload,
+                            toks,
+                            &mut output[body_start..row_end],
+                        )
+                    } else {
+                        (0, toks)
+                    };
+                    if rest_tokens.is_empty() {
+                        continue;
+                    }
+                    // Bind inside the per-row call so `(meta, dict_bytes)` stay in registers
+                    // across the quad loop instead of spilling across `next_group`.
+                    let codec = Spec::bind(sym);
+                    let _ = decode_stream_store(
+                        codec,
+                        store,
+                        payload,
+                        rest_tokens,
+                        &mut output[body_start + lp_written..],
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[inline(always)]
+fn decode_head16_with_codec<'a, C: SymCodec<'a>>(
+    codec: C,
+    payload: &[u8],
+    (first_tok, rest_tokens, want): (usize, Range<usize>, usize),
+    buf: &mut [u8; 32],
+) {
+    let sym = codec.sym();
+    let mut pos = if sym.has_long_prefixes() && first_tok >= usize::from(sym.body_count) {
+        let phrase = sym.long_prefix(first_tok - usize::from(sym.body_count));
+        let take = phrase.len().min(want);
+        buf[..take].copy_from_slice(&phrase[..take]);
+        take
+    } else {
+        codec.emit_16_scalar(first_tok, buf)
+    };
+    if pos >= want || rest_tokens.is_empty() {
+        return;
+    }
+    let mut ti = rest_tokens.start;
+    while ti < rest_tokens.end {
+        let code = codec.read_token(payload, ti);
+        pos += codec.emit_16_scalar(code, &mut buf[pos..]);
+        ti += 1;
+        if pos >= want {
+            break;
         }
+    }
+}
+
+#[inline]
+fn decode_prefix_body<'a, C: SymCodec<'a>>(
+    codec: C,
+    payload: &[u8],
+    tokens: Range<usize>,
+    target: &mut [u8],
+) -> usize {
+    let mut token_index = tokens.start;
+    let token_end = tokens.end;
+    let mut position = 0usize;
+    while token_index < token_end && position + 16 <= target.len() {
+        let code = codec.read_token(payload, token_index);
+        position += codec.emit_16_scalar(code, &mut target[position..]);
+        token_index += 1;
+    }
+    while token_index < token_end && position < target.len() {
+        let code = codec.read_token(payload, token_index);
+        let phrase = codec.phrase_exact(code);
+        let take = phrase.len().min(target.len() - position);
+        target[position..position + take].copy_from_slice(&phrase[..take]);
+        position += take;
+        token_index += 1;
+    }
+    position
+}
+
+/// Emit 4 phrases into a proven 128B output window (zero bounds checks).
+/// Written straight-line (not `for i in 0..4`) so LLVM sees constant SSA range bounds
+/// `0 <= off <= 3 * 31 = 93` and statically elides all 4 slice bounds checks.
+#[inline(always)]
+fn emit_quad<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    [c0, c1, c2, c3]: [usize; 4],
+    window: &mut [u8; 128],
+) -> usize {
+    let e0 = codec.load_entry(c0);
+    codec.store_entry(store, e0, &mut window[0..W::WIDTH]);
+    let p1 = codec.entry_len_bounded(e0);
+
+    let e1 = codec.load_entry(c1);
+    codec.store_entry(store, e1, &mut window[p1..p1 + W::WIDTH]);
+    let p2 = p1 + codec.entry_len_bounded(e1);
+
+    let e2 = codec.load_entry(c2);
+    codec.store_entry(store, e2, &mut window[p2..p2 + W::WIDTH]);
+    let p3 = p2 + codec.entry_len_bounded(e2);
+
+    let e3 = codec.load_entry(c3);
+    codec.store_entry(store, e3, &mut window[p3..p3 + W::WIDTH]);
+    p3 + codec.entry_len_bounded(e3)
+}
+
+/// Emit 4 phrases per lane across two disjoint 128B windows, interleaving `k = 0..4` across both
+/// lanes for 2-way ILP with 0 register spills on ARM64 and x86_64.
+/// Written straight-line so LLVM statically proves `0 <= p <= 93` and elides every bounds check.
+#[inline(always)]
+fn emit_quad_interleaved2<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    (c0, c1): ([usize; 4], [usize; 4]),
+    (w0, w1): (&mut [u8; 128], &mut [u8; 128]),
+) -> (usize, usize) {
+    let (a0, b0) = (codec.load_entry(c0[0]), codec.load_entry(c1[0]));
+    codec.store_entry(store, a0, &mut w0[0..W::WIDTH]);
+    codec.store_entry(store, b0, &mut w1[0..W::WIDTH]);
+    let mut p0 = codec.entry_len_bounded(a0);
+    let mut p1 = codec.entry_len_bounded(b0);
+
+    let (a1, b1) = (codec.load_entry(c0[1]), codec.load_entry(c1[1]));
+    codec.store_entry(store, a1, &mut w0[p0..p0 + W::WIDTH]);
+    codec.store_entry(store, b1, &mut w1[p1..p1 + W::WIDTH]);
+    p0 += codec.entry_len_bounded(a1);
+    p1 += codec.entry_len_bounded(b1);
+
+    let (a2, b2) = (codec.load_entry(c0[2]), codec.load_entry(c1[2]));
+    codec.store_entry(store, a2, &mut w0[p0..p0 + W::WIDTH]);
+    codec.store_entry(store, b2, &mut w1[p1..p1 + W::WIDTH]);
+    p0 += codec.entry_len_bounded(a2);
+    p1 += codec.entry_len_bounded(b2);
+
+    let (a3, b3) = (codec.load_entry(c0[3]), codec.load_entry(c1[3]));
+    codec.store_entry(store, a3, &mut w0[p0..p0 + W::WIDTH]);
+    codec.store_entry(store, b3, &mut w1[p1..p1 + W::WIDTH]);
+    (
+        p0 + codec.entry_len_bounded(a3),
+        p1 + codec.entry_len_bounded(b3),
+    )
+}
+
+/// Unified single-stream decoder selecting 8B GPR stores when `len_max <= 8` or `E::Store128`.
+#[inline(always)]
+fn decode_stream_codec<'a, C: SymCodec<'a>, E: PhraseEmitter>(
+    codec: C,
+    emitter: E,
+    payload: &[u8],
+    tokens: Range<usize>,
+    target: &mut [u8],
+) -> usize {
+    if tokens.is_empty() || codec.sym().body_count == 0 {
+        return 0;
+    }
+    if codec.sym().len_max <= 8 {
+        decode_stream_store(codec, Store64, payload, tokens, target)
+    } else {
+        decode_stream_store(codec, emitter.store_128(), payload, tokens, target)
+    }
+}
+
+#[inline(always)]
+fn decode_stream_store<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    payload: &[u8],
+    Range {
+        start: mut token_index,
+        end: mut token_end,
+    }: Range<usize>,
+    target: &mut [u8],
+) -> usize {
+    let payload = if C::QUAD_STEP_BYTES == 4 {
+        let slice = &payload[token_index..token_end];
+        token_end -= token_index;
+        token_index = 0;
+        slice
+    } else {
+        payload
+    };
+    let bit_shift = (token_index & 1) * 4;
+    let mut byte_offset = codec.token_byte_offset(token_index);
+    let mut position = 0usize;
+    while token_index + 4 <= token_end
+        && let Some(chunk) = codec.load_even_quad_at(payload, byte_offset)
+        && let Some(window) = target
+            .get_mut(position..)
+            .and_then(|slice| slice.first_chunk_mut::<128>())
+    {
+        position += emit_quad(
+            codec,
+            store,
+            codec.unpack_quad_shifted(chunk, bit_shift),
+            window,
+        );
+        byte_offset += C::QUAD_STEP_BYTES;
+        token_index += 4;
+    }
+    while token_index < token_end && position + W::WIDTH <= target.len() {
+        let code = codec.read_token(payload, token_index);
+        let e = codec.load_entry(code);
+        codec.store_entry(store, e, &mut target[position..position + W::WIDTH]);
+        position += codec.entry_len_bounded(e);
+        token_index += 1;
+    }
+    while token_index < token_end {
+        let phrase = codec.sym().phrase(codec.read_token(payload, token_index));
+        target[position..position + phrase.len()].copy_from_slice(phrase);
+        position += phrase.len();
+        token_index += 1;
+    }
+    position
+}
+
+/// Zero-sized codec selector so `#[inline(never)]` SIMD entrypoints take only `&SymbolTable`
+/// (1 pointer register) instead of passing a 24-byte `SymCodec` struct through the ABI.
+trait SymCodecSpec {
+    type Codec<'a>: SymCodec<'a>;
+    fn bind(sym: &SymbolTable) -> Self::Codec<'_>;
+}
+
+struct U8CodecSpec;
+impl SymCodecSpec for U8CodecSpec {
+    type Codec<'a> = U8Codec<'a>;
+
+    #[inline(always)]
+    fn bind(sym: &SymbolTable) -> U8Codec<'_> {
+        sym.u8_codec()
+    }
+}
+
+struct U12CodecSpec<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>;
+impl<const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize> SymCodecSpec
+    for U12CodecSpec<N, BYTES_LEN, OFF_MASK>
+{
+    type Codec<'a> = U12Codec<'a, N, BYTES_LEN, OFF_MASK>;
+
+    #[inline(always)]
+    fn bind(sym: &SymbolTable) -> U12Codec<'_, N, BYTES_LEN, OFF_MASK> {
+        sym.u12_codec::<N, BYTES_LEN, OFF_MASK>()
+    }
+}
+
+/// 4-quarter body-only `fearless_simd` decoder monomorphized per `(S, Spec)`.
+#[inline(never)]
+fn decode_four_quarter_codec<S: Simd, Spec: SymCodecSpec>(
+    sym: &SymbolTable,
+    simd: S,
+    payload: &[u8],
+    mut quarters: [(Range<usize>, &mut [u8]); 4],
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let codec = Spec::bind(sym);
+            for (tokens, out) in &mut quarters {
+                codec.peel_odd_start(simd, payload, tokens, out);
+            }
+            let [(t0, o0), (t1, o1), (t2, o2), (t3, o3)] = quarters;
+            let max_quads = codec
+                .avail_quads(payload.len(), t0.start, t0.end)
+                .min(codec.avail_quads(payload.len(), t1.start, t1.end))
+                .min(codec.avail_quads(payload.len(), t2.start, t2.end))
+                .min(codec.avail_quads(payload.len(), t3.start, t3.end));
+            let byte_starts = [
+                codec.token_byte_offset(t0.start),
+                codec.token_byte_offset(t1.start),
+                codec.token_byte_offset(t2.start),
+                codec.token_byte_offset(t3.start),
+            ];
+            let outs = [&mut *o0, &mut *o1, &mut *o2, &mut *o3];
+            let (decoded_tokens, [off0, off1, off2, off3]) = if codec.sym().len_max <= 8 {
+                decode_four_quarter_body_quads(
+                    codec,
+                    Store64,
+                    payload,
+                    (byte_starts, max_quads),
+                    outs,
+                )
+            } else {
+                decode_four_quarter_body_quads(
+                    codec,
+                    Store128(simd),
+                    payload,
+                    (byte_starts, max_quads),
+                    outs,
+                )
+            };
+            for (tokens, out, off) in [
+                (t0, o0, off0),
+                (t1, o1, off1),
+                (t2, o2, off2),
+                (t3, o3, off3),
+            ] {
+                let tail = tokens.start + decoded_tokens..tokens.end;
+                codec.assert_even_tail(&tail);
+                let _ =
+                    decode_stream_codec(codec, SimdEmitter(simd), payload, tail, &mut out[off..]);
+            }
+        },
+    );
+}
+
+/// 2-half body-only `fearless_simd` decoder monomorphized per `(S, Spec)`.
+#[inline(never)]
+fn decode_two_half_codec<S: Simd, Spec: SymCodecSpec>(
+    sym: &SymbolTable,
+    simd: S,
+    payload: &[u8],
+    mut halves: [(Range<usize>, &mut [u8]); 2],
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let codec = Spec::bind(sym);
+            for (tokens, out) in &mut halves {
+                codec.peel_odd_start(simd, payload, tokens, out);
+            }
+            let [(t0, o0), (t1, o1)] = halves;
+            let max_quads = codec
+                .avail_quads(payload.len(), t0.start, t0.end)
+                .min(codec.avail_quads(payload.len(), t1.start, t1.end));
+            let byte_starts = [
+                codec.token_byte_offset(t0.start),
+                codec.token_byte_offset(t1.start),
+            ];
+            let outs = [&mut *o0, &mut *o1];
+            let (decoded_tokens, [off0, off1]) = if codec.sym().len_max <= 8 {
+                decode_two_half_body_quads(codec, Store64, payload, (byte_starts, max_quads), outs)
+            } else {
+                decode_two_half_body_quads(
+                    codec,
+                    Store128(simd),
+                    payload,
+                    (byte_starts, max_quads),
+                    outs,
+                )
+            };
+            for (tokens, out, off) in [(t0, o0, off0), (t1, o1, off1)] {
+                let tail = tokens.start + decoded_tokens..tokens.end;
+                codec.assert_even_tail(&tail);
+                let _ =
+                    decode_stream_codec(codec, SimdEmitter(simd), payload, tail, &mut out[off..]);
+            }
+        },
+    );
+}
+
+#[inline(always)]
+fn decode_two_half_body_quads<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    payload: &[u8],
+    (byte_starts, max_quads): ([usize; 2], usize),
+    [mut o0, mut o1]: [&mut [u8]; 2],
+) -> (usize, [usize; 2]) {
+    if max_quads == 0 {
+        return (0, [0; 2]);
+    }
+    let stream_len = max_quads * C::QUAD_STEP_BYTES + C::QUAD_OVERREAD;
+    let s0 = &payload[byte_starts[0]..byte_starts[0] + stream_len];
+    let s1 = &payload[byte_starts[1]..byte_starts[1] + stream_len];
+    let orig_lens = [o0.len(), o1.len()];
+    let mut in_off = 0usize;
+
+    while in_off + C::QUAD_LOAD_BYTES <= stream_len {
+        if o0.len().min(o1.len()) < 128 {
+            break;
+        }
+        if let (Some(ch0), Some(ch1), Some(w0), Some(w1)) = (
+            codec.load_even_quad_at(s0, in_off),
+            codec.load_even_quad_at(s1, in_off),
+            o0.first_chunk_mut::<128>(),
+            o1.first_chunk_mut::<128>(),
+        ) {
+            let (a0, a1) = emit_quad_interleaved2(
+                codec,
+                store,
+                (codec.unpack_even_quad(ch0), codec.unpack_even_quad(ch1)),
+                (w0, w1),
+            );
+            o0 = &mut o0[a0..];
+            o1 = &mut o1[a1..];
+        }
+        in_off += C::QUAD_STEP_BYTES;
+    }
+    (
+        (in_off / C::QUAD_STEP_BYTES) * 4,
+        [orig_lens[0] - o0.len(), orig_lens[1] - o1.len()],
+    )
+}
+
+#[inline(always)]
+fn decode_four_quarter_body_quads<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    payload: &[u8],
+    (byte_starts, max_quads): ([usize; 4], usize),
+    [mut o0, mut o1, mut o2, mut o3]: [&mut [u8]; 4],
+) -> (usize, [usize; 4]) {
+    if max_quads == 0 {
+        return (0, [0; 4]);
+    }
+    let stream_len = max_quads * C::QUAD_STEP_BYTES + C::QUAD_OVERREAD;
+    let s0 = &payload[byte_starts[0]..byte_starts[0] + stream_len];
+    let s1 = &payload[byte_starts[1]..byte_starts[1] + stream_len];
+    let s2 = &payload[byte_starts[2]..byte_starts[2] + stream_len];
+    let s3 = &payload[byte_starts[3]..byte_starts[3] + stream_len];
+    let orig_lens = [o0.len(), o1.len(), o2.len(), o3.len()];
+    let mut in_off = 0usize;
+
+    while in_off + C::QUAD_LOAD_BYTES <= stream_len {
+        if o0.len().min(o1.len()).min(o2.len()).min(o3.len()) < 128 {
+            break;
+        }
+        let (Some(ch0), Some(ch1), Some(w0), Some(w1)) = (
+            codec.load_even_quad_at(s0, in_off),
+            codec.load_even_quad_at(s1, in_off),
+            o0.first_chunk_mut::<128>(),
+            o1.first_chunk_mut::<128>(),
+        ) else {
+            break;
+        };
+        let (a0, a1) = emit_quad_interleaved2(
+            codec,
+            store,
+            (codec.unpack_even_quad(ch0), codec.unpack_even_quad(ch1)),
+            (w0, w1),
+        );
+        o0 = &mut o0[a0..];
+        o1 = &mut o1[a1..];
+
+        let (Some(ch2), Some(ch3), Some(w2), Some(w3)) = (
+            codec.load_even_quad_at(s2, in_off),
+            codec.load_even_quad_at(s3, in_off),
+            o2.first_chunk_mut::<128>(),
+            o3.first_chunk_mut::<128>(),
+        ) else {
+            break;
+        };
+        let (a2, a3) = emit_quad_interleaved2(
+            codec,
+            store,
+            (codec.unpack_even_quad(ch2), codec.unpack_even_quad(ch3)),
+            (w2, w3),
+        );
+        o2 = &mut o2[a2..];
+        o3 = &mut o3[a3..];
+        in_off += C::QUAD_STEP_BYTES;
+    }
+    (
+        (in_off / C::QUAD_STEP_BYTES) * 4,
+        [
+            orig_lens[0] - o0.len(),
+            orig_lens[1] - o1.len(),
+            orig_lens[2] - o2.len(),
+            orig_lens[3] - o3.len(),
+        ],
+    )
+}
+
+/// 2-half `LongPrefix`-aware `fearless_simd` decoder monomorphized per `(S, Spec)`.
+#[inline(never)]
+fn decode_two_half_lp_codec<S: Simd, Spec: SymCodecSpec>(
+    sym: &SymbolTable,
+    simd: S,
+    payload: &[u8],
+    [(tokens0, out0), (tokens1, out1)]: [(Range<usize>, &mut [u8]); 2],
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let codec = Spec::bind(sym);
+            let ([tok0, tok1], [off0, off1]) = decode_two_half_lp_quads(
+                simd,
+                codec,
+                payload,
+                [tokens0.clone(), tokens1.clone()],
+                [&mut *out0, &mut *out1],
+            );
+            decode_lp_tail_stream(simd, codec, payload, tok0..tokens0.end, &mut out0[off0..]);
+            decode_lp_tail_stream(simd, codec, payload, tok1..tokens1.end, &mut out1[off1..]);
+        },
+    );
+}
+
+/// Run the 2-half `LongPrefix`-aware loop: runs interleaved 128B fast quads when all lanes are
+/// body-only, and otherwise advances each LP half just past its LP token so the next iteration
+/// aligns immediately on the new row's body tokens.
+#[inline(always)]
+fn decode_two_half_lp_quads<'a, S: Simd, C: SymCodec<'a>>(
+    simd: S,
+    codec: C,
+    payload: &[u8],
+    [tokens0, tokens1]: [Range<usize>; 2],
+    [mut out0, mut out1]: [&mut [u8]; 2],
+) -> ([usize; 2], [usize; 2]) {
+    let body_count = usize::from(codec.sym().body_count);
+    let store = Store128(simd);
+    let orig_lens = [out0.len(), out1.len()];
+    let mut tok0 = tokens0.start;
+    let mut tok1 = tokens1.start;
+    let end0 = tokens0.end;
+    let end1 = tokens1.end;
+
+    while tok0 + 4 <= end0 && tok1 + 4 <= end1 && out0.len().min(out1.len()) >= 128 {
+        let (Some(ch0), Some(ch1)) = (
+            codec.load_quad_at(payload, tok0),
+            codec.load_quad_at(payload, tok1),
+        ) else {
+            break;
+        };
+        let c0 = codec.unpack_quad(ch0, tok0);
+        let c1 = codec.unpack_quad(ch1, tok1);
+        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
+        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
+        if clean0
+            && clean1
+            && let (Some(w0), Some(w1)) =
+                (out0.first_chunk_mut::<128>(), out1.first_chunk_mut::<128>())
+        {
+            let (a0, a1) = emit_quad_interleaved2(codec, store, (c0, c1), (w0, w1));
+            out0 = &mut out0[a0..];
+            out1 = &mut out1[a1..];
+            tok0 += 4;
+            tok1 += 4;
+        } else {
+            tok0 += emit_lp_half(simd, codec, c0, clean0, &mut out0);
+            tok1 += emit_lp_half(simd, codec, c1, clean1, &mut out1);
+        }
+    }
+    (
+        [tok0, tok1],
+        [orig_lens[0] - out0.len(), orig_lens[1] - out1.len()],
+    )
+}
+
+#[inline(always)]
+fn emit_lp_half<'a, S: Simd, C: SymCodec<'a>>(
+    simd: S,
+    codec: C,
+    codes: [usize; 4],
+    clean: bool,
+    out: &mut &mut [u8],
+) -> usize {
+    let (consumed, adv) = if clean && let Some(w) = out.first_chunk_mut::<128>() {
+        (4, emit_quad(codec, Store128(simd), codes, w))
+    } else {
+        emit_lp_until_after_lp(simd, codec, codes, out)
+    };
+    let slice = std::mem::take(out);
+    *out = &mut slice[adv..];
+    consumed
+}
+
+/// Emit body tokens in `codes` up through the first `LongPrefix` token inline (no `simd.vectorize`
+/// re-entry), returning `(tokens_consumed, bytes_written)` so the caller's next quad starts right
+/// after the `LongPrefix` on the new row's body tokens.
+#[inline(always)]
+fn emit_lp_until_after_lp<'a, S: Simd, C: SymCodec<'a>>(
+    simd: S,
+    codec: C,
+    codes: [usize; 4],
+    out: &mut [u8],
+) -> (usize, usize) {
+    let body_count = usize::from(codec.sym().body_count);
+    let mut written = 0usize;
+    for (k, code) in codes.into_iter().enumerate() {
+        emit_lp_or_body(simd, codec, code, out, &mut written);
+        if code >= body_count {
+            return (k + 1, written);
+        }
+    }
+    (4, written)
+}
+
+/// Emit one token that may be either a body phrase (`code < body_count`) or a self-delimiting
+/// token-0 `LongPrefix` (`code >= body_count`).
+#[inline(always)]
+fn emit_lp_or_body<'a, S: Simd, C: SymCodec<'a>>(
+    simd: S,
+    codec: C,
+    code: usize,
+    out: &mut [u8],
+    pos: &mut usize,
+) {
+    let body_count = usize::from(codec.sym().body_count);
+    let p = *pos;
+    if code < body_count {
+        *pos = p + codec.emit_16_or_exact_simd(simd, code, out, p);
+    } else {
+        let prefix = codec.sym().long_prefix(code - body_count);
+        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
+        *pos = p + prefix.len();
+    }
+}
+
+/// Single-stream `LongPrefix`-aware SIMD decoder used by
+/// [`SymbolTable::decode_tokens_long_prefix_simd`] and the 2-half `LongPrefix` tail.
+#[inline(always)]
+fn decode_lp_tail_stream<'a, S: Simd, C: SymCodec<'a>>(
+    simd: S,
+    codec: C,
+    payload: &[u8],
+    tokens: Range<usize>,
+    mut target: &mut [u8],
+) {
+    if tokens.is_empty() {
+        return;
+    }
+    let body_count = usize::from(codec.sym().body_count);
+    let store = Store128(simd);
+    let mut tok = tokens.start;
+    let end = tokens.end;
+    while tok + 4 <= end {
+        let Some(chunk) = codec.load_quad_at(payload, tok) else {
+            break;
+        };
+        let qc = codec.unpack_quad(chunk, tok);
+        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
+            && let Some(window) = target.first_chunk_mut::<128>()
+        {
+            let adv = emit_quad(codec, store, qc, window);
+            target = &mut target[adv..];
+            tok += 4;
+        } else {
+            let (consumed, written) = emit_lp_until_after_lp(simd, codec, qc, target);
+            target = &mut target[written..];
+            tok += consumed;
+        }
+    }
+    let mut written = 0usize;
+    for tok_idx in tok..end {
+        let code = codec.read_token(payload, tok_idx);
+        emit_lp_or_body(simd, codec, code, target, &mut written);
     }
 }
 
@@ -1164,976 +1602,6 @@ fn u12_avail_quads(payload_len: usize, tok_start: usize, tok_end: usize) -> usiz
         return 0;
     }
     q.min((payload_len - byte_start - 2) / 6)
-}
-
-/// 16-byte phrase store strategy for single-stream symbol decoding: scalar slice copies
-/// (`ScalarEmitter`) or `u8x16` SIMD stores (`SimdEmitter`).
-trait PhraseEmitter: Copy {
-    type U8Store128: U8WindowStore;
-    type U12Store128: U12WindowStore;
-
-    fn u8_store_128(self) -> Self::U8Store128;
-    fn u12_store_128(self) -> Self::U12Store128;
-    fn copy_slice(self, src: &[u8], dst: &mut [u8]);
-}
-
-#[derive(Clone, Copy)]
-struct ScalarEmitter;
-
-impl PhraseEmitter for ScalarEmitter {
-    type U8Store128 = U8StoreScalar128;
-    type U12Store128 = U12StoreScalar128;
-
-    #[inline(always)]
-    fn u8_store_128(self) -> Self::U8Store128 {
-        U8StoreScalar128
-    }
-
-    #[inline(always)]
-    fn u12_store_128(self) -> Self::U12Store128 {
-        U12StoreScalar128
-    }
-
-    #[inline(always)]
-    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
-        dst.copy_from_slice(src);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SimdEmitter<S: Simd>(S);
-
-impl<S: Simd> PhraseEmitter for SimdEmitter<S> {
-    type U8Store128 = U8Store128<S>;
-    type U12Store128 = U12Store128<S>;
-
-    #[inline(always)]
-    fn u8_store_128(self) -> Self::U8Store128 {
-        U8Store128(self.0)
-    }
-
-    #[inline(always)]
-    fn u12_store_128(self) -> Self::U12Store128 {
-        U12Store128(self.0)
-    }
-
-    #[inline(always)]
-    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
-        copy_simd_inline(self.0, src, dst);
-    }
-}
-
-/// Store strategy for `U8` 128-byte windows and single-stream decoding:
-/// 8-byte GPR copies when `len_max <= 8` (`U8Store64`), 16-byte `u8x16` SIMD stores
-/// (`U8Store128`), or scalar 16-byte copies (`U8StoreScalar128`).
-trait U8WindowStore: Copy {
-    const WIDTH: usize;
-    fn copy_phrase(self, entry: &[u8; 16], dst: &mut [u8]);
-}
-
-#[derive(Clone, Copy)]
-struct U8Store64;
-
-impl U8WindowStore for U8Store64 {
-    const WIDTH: usize = 8;
-
-    #[inline(always)]
-    fn copy_phrase(self, entry: &[u8; 16], dst: &mut [u8]) {
-        dst[..8].copy_from_slice(&entry[..8]);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct U8Store128<S: Simd>(S);
-
-impl<S: Simd> U8WindowStore for U8Store128<S> {
-    const WIDTH: usize = 16;
-
-    #[inline(always)]
-    fn copy_phrase(self, entry: &[u8; 16], dst: &mut [u8]) {
-        u8x16::from_slice(self.0, entry).store_slice(&mut dst[..16]);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct U8StoreScalar128;
-
-impl U8WindowStore for U8StoreScalar128 {
-    const WIDTH: usize = 16;
-
-    #[inline(always)]
-    fn copy_phrase(self, entry: &[u8; 16], dst: &mut [u8]) {
-        dst[..16].copy_from_slice(entry);
-    }
-}
-
-/// Store strategy for packed `U12` 128-byte windows and single-stream decoding:
-/// 8-byte GPR loads/stores when `len_max <= 8` (`U12Store64`), 16-byte `u8x16` SIMD stores
-/// (`U12Store128`), or scalar 16-byte copies (`U12StoreScalar128`).
-trait U12WindowStore: Copy {
-    const WIDTH: usize;
-    fn copy_phrase<const BYTES_LEN: usize>(
-        self,
-        dict_bytes: &[u8; BYTES_LEN],
-        off: usize,
-        dst: &mut [u8],
-    );
-}
-
-#[derive(Clone, Copy)]
-struct U12Store64;
-
-impl U12WindowStore for U12Store64 {
-    const WIDTH: usize = 8;
-
-    #[inline(always)]
-    fn copy_phrase<const BYTES_LEN: usize>(
-        self,
-        dict_bytes: &[u8; BYTES_LEN],
-        off: usize,
-        dst: &mut [u8],
-    ) {
-        dst[..8].copy_from_slice(&dict_bytes[off..off + 8]);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct U12Store128<S: Simd>(S);
-
-impl<S: Simd> U12WindowStore for U12Store128<S> {
-    const WIDTH: usize = 16;
-
-    #[inline(always)]
-    fn copy_phrase<const BYTES_LEN: usize>(
-        self,
-        dict_bytes: &[u8; BYTES_LEN],
-        off: usize,
-        dst: &mut [u8],
-    ) {
-        u8x16::from_slice(self.0, &dict_bytes[off..off + 16]).store_slice(&mut dst[..16]);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct U12StoreScalar128;
-
-impl U12WindowStore for U12StoreScalar128 {
-    const WIDTH: usize = 16;
-
-    #[inline(always)]
-    fn copy_phrase<const BYTES_LEN: usize>(
-        self,
-        dict_bytes: &[u8; BYTES_LEN],
-        off: usize,
-        dst: &mut [u8],
-    ) {
-        dst[..16].copy_from_slice(&dict_bytes[off..off + 16]);
-    }
-}
-
-/// Emit 4 `U8` phrases into a proven 128B output window (zero bounds checks).
-#[inline(always)]
-fn emit_quad_u8<W: U8WindowStore>(
-    store: W,
-    codes: [usize; 4],
-    table: &[[u8; 16]; 256],
-    lens: &[u8; 256],
-    window: &mut [u8; 128],
-) -> usize {
-    store.copy_phrase(&table[codes[0]], &mut window[0..W::WIDTH]);
-    let mut off = usize::from(lens[codes[0]] & PHRASE_LEN_BOUND_MASK);
-    store.copy_phrase(&table[codes[1]], &mut window[off..off + W::WIDTH]);
-    off += usize::from(lens[codes[1]] & PHRASE_LEN_BOUND_MASK);
-    store.copy_phrase(&table[codes[2]], &mut window[off..off + W::WIDTH]);
-    off += usize::from(lens[codes[2]] & PHRASE_LEN_BOUND_MASK);
-    store.copy_phrase(&table[codes[3]], &mut window[off..off + W::WIDTH]);
-    off + usize::from(lens[codes[3]] & PHRASE_LEN_BOUND_MASK)
-}
-
-/// Emit 4 packed `U12` phrases into a proven 128B output window (zero bounds checks).
-#[inline(always)]
-fn emit_quad_u12<
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
-    W: U12WindowStore,
->(
-    store: W,
-    codes: [usize; 4],
-    meta: &[u32; N],
-    dict_bytes: &[u8; BYTES_LEN],
-    window: &mut [u8; 128],
-) -> usize {
-    let m0 = meta[codes[0]];
-    store.copy_phrase(
-        dict_bytes,
-        (m0 as usize) & OFF_MASK,
-        &mut window[0..W::WIDTH],
-    );
-    let mut off = (m0 >> U12_META_LEN_SHIFT) as usize;
-
-    let m1 = meta[codes[1]];
-    store.copy_phrase(
-        dict_bytes,
-        (m1 as usize) & OFF_MASK,
-        &mut window[off..off + W::WIDTH],
-    );
-    off += (m1 >> U12_META_LEN_SHIFT) as usize;
-
-    let m2 = meta[codes[2]];
-    store.copy_phrase(
-        dict_bytes,
-        (m2 as usize) & OFF_MASK,
-        &mut window[off..off + W::WIDTH],
-    );
-    off += (m2 >> U12_META_LEN_SHIFT) as usize;
-
-    let m3 = meta[codes[3]];
-    store.copy_phrase(
-        dict_bytes,
-        (m3 as usize) & OFF_MASK,
-        &mut window[off..off + W::WIDTH],
-    );
-    off + ((m3 >> U12_META_LEN_SHIFT) as usize)
-}
-
-/// Emit 4 `U8` phrases per half across two disjoint 128B windows, interleaving `k = 0..4`
-/// across both halves for 2-way ILP with 0 register spills on ARM64 and x86_64.
-#[inline(always)]
-fn emit_quad_u8_interleaved2<W: U8WindowStore>(
-    store: W,
-    (c0, c1): ([usize; 4], [usize; 4]),
-    (table, lens): (&[[u8; 16]; 256], &[u8; 256]),
-    (w0, w1): (&mut [u8; 128], &mut [u8; 128]),
-) -> (usize, usize) {
-    store.copy_phrase(&table[c0[0]], &mut w0[0..W::WIDTH]);
-    store.copy_phrase(&table[c1[0]], &mut w1[0..W::WIDTH]);
-    let mut p0 = usize::from(lens[c0[0]] & PHRASE_LEN_BOUND_MASK);
-    let mut p1 = usize::from(lens[c1[0]] & PHRASE_LEN_BOUND_MASK);
-    macro_rules! step {
-        ($i:literal) => {
-            store.copy_phrase(&table[c0[$i]], &mut w0[p0..p0 + W::WIDTH]);
-            store.copy_phrase(&table[c1[$i]], &mut w1[p1..p1 + W::WIDTH]);
-            p0 += usize::from(lens[c0[$i]] & PHRASE_LEN_BOUND_MASK);
-            p1 += usize::from(lens[c1[$i]] & PHRASE_LEN_BOUND_MASK);
-        };
-    }
-    step!(1);
-    step!(2);
-    step!(3);
-    (p0, p1)
-}
-
-/// Emit 4 packed `U12` phrases per half across two disjoint 128B windows, interleaving `k = 0..4`
-/// across both halves (`2 * 4 = 8` live codes, 0 register spills on ARM64 and x86_64, and zero
-/// per-token bounds checks since `3 * 31 + 16 = 109 <= 128`).
-#[inline(always)]
-fn emit_quad_u12_interleaved2<
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
-    W: U12WindowStore,
->(
-    store: W,
-    (c0, c1): ([usize; 4], [usize; 4]),
-    (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
-    (w0, w1): (&mut [u8; 128], &mut [u8; 128]),
-) -> (usize, usize) {
-    let m0 = meta[c0[0]];
-    let m1 = meta[c1[0]];
-    store.copy_phrase(dict_bytes, (m0 as usize) & OFF_MASK, &mut w0[0..W::WIDTH]);
-    store.copy_phrase(dict_bytes, (m1 as usize) & OFF_MASK, &mut w1[0..W::WIDTH]);
-    let mut p0 = (m0 >> U12_META_LEN_SHIFT) as usize;
-    let mut p1 = (m1 >> U12_META_LEN_SHIFT) as usize;
-    macro_rules! step {
-        ($i:literal) => {
-            let m0 = meta[c0[$i]];
-            let m1 = meta[c1[$i]];
-            store.copy_phrase(
-                dict_bytes,
-                (m0 as usize) & OFF_MASK,
-                &mut w0[p0..p0 + W::WIDTH],
-            );
-            store.copy_phrase(
-                dict_bytes,
-                (m1 as usize) & OFF_MASK,
-                &mut w1[p1..p1 + W::WIDTH],
-            );
-            p0 += (m0 >> U12_META_LEN_SHIFT) as usize;
-            p1 += (m1 >> U12_META_LEN_SHIFT) as usize;
-        };
-    }
-    step!(1);
-    step!(2);
-    step!(3);
-    (p0, p1)
-}
-
-/// Run the 0-spill interleaved 2-half `U8` body loop (`HAS_LP = false`), slicing both input
-/// halves to the same `byte_len = max_quads * 4` so LLVM CSEs stream lengths and uses shrinking
-/// output slices guarded by `out0.len().min(out1.len()) < 128`.
-/// Run the 4-way quarter-chunk `U8` body-only SIMD loop (`!has_long_prefixes`) with 4 independent
-/// output-pointer chains to saturate modern OoO load/store pipes.
-#[inline(always)]
-fn decode_four_quarter_u8_body_quads<W: U8WindowStore>(
-    store: W,
-    (table, lens): (&[[u8; 16]; 256], &[u8; 256]),
-    payload: &[u8],
-    (starts, max_quads): ([usize; 4], usize),
-    [mut out0, mut out1, mut out2, mut out3]: [&mut [u8]; 4],
-) -> (usize, [usize; 4]) {
-    if max_quads == 0 {
-        return (0, [0; 4]);
-    }
-    let byte_len = max_quads * 4;
-    let s0 = &payload[starts[0]..starts[0] + byte_len];
-    let s1 = &payload[starts[1]..starts[1] + byte_len];
-    let s2 = &payload[starts[2]..starts[2] + byte_len];
-    let s3 = &payload[starts[3]..starts[3] + byte_len];
-    let orig_lens = [out0.len(), out1.len(), out2.len(), out3.len()];
-    let mut in_off = 0usize;
-
-    while in_off + 4 <= byte_len {
-        if out0.len().min(out1.len()).min(out2.len()).min(out3.len()) < 128 {
-            break;
-        }
-        let (Some(c0), Some(c1), Some(w0), Some(w1)) = (
-            s0.get(in_off..).and_then(|s| s.first_chunk::<4>()),
-            s1.get(in_off..).and_then(|s| s.first_chunk::<4>()),
-            out0.first_chunk_mut::<128>(),
-            out1.first_chunk_mut::<128>(),
-        ) else {
-            break;
-        };
-        let (a0, a1) = emit_quad_u8_interleaved2(
-            store,
-            (unpack_u8_quad(*c0), unpack_u8_quad(*c1)),
-            (table, lens),
-            (w0, w1),
-        );
-        out0 = &mut out0[a0..];
-        out1 = &mut out1[a1..];
-
-        let (Some(c2), Some(c3), Some(w2), Some(w3)) = (
-            s2.get(in_off..).and_then(|s| s.first_chunk::<4>()),
-            s3.get(in_off..).and_then(|s| s.first_chunk::<4>()),
-            out2.first_chunk_mut::<128>(),
-            out3.first_chunk_mut::<128>(),
-        ) else {
-            break;
-        };
-        let (a2, a3) = emit_quad_u8_interleaved2(
-            store,
-            (unpack_u8_quad(*c2), unpack_u8_quad(*c3)),
-            (table, lens),
-            (w2, w3),
-        );
-        out2 = &mut out2[a2..];
-        out3 = &mut out3[a3..];
-        in_off += 4;
-    }
-    (
-        in_off,
-        [
-            orig_lens[0] - out0.len(),
-            orig_lens[1] - out1.len(),
-            orig_lens[2] - out2.len(),
-            orig_lens[3] - out3.len(),
-        ],
-    )
-}
-
-/// Run the 2-half `U8` body-only SIMD loop (`HAS_LP = false`), slicing both input halves to the
-/// same `byte_len = max_quads * 4` so LLVM CSEs stream lengths and uses shrinking output slices
-/// guarded by `out0.len().min(out1.len()) < 128`.
-#[inline(always)]
-fn decode_two_half_u8_body_quads<W: U8WindowStore>(
-    store: W,
-    (table, lens): (&[[u8; 16]; 256], &[u8; 256]),
-    payload: &[u8],
-    (starts, max_quads): ([usize; 2], usize),
-    [mut out0, mut out1]: [&mut [u8]; 2],
-) -> (usize, [usize; 2]) {
-    if max_quads == 0 {
-        return (0, [0; 2]);
-    }
-    let byte_len = max_quads * 4;
-    let s0 = &payload[starts[0]..starts[0] + byte_len];
-    let s1 = &payload[starts[1]..starts[1] + byte_len];
-    let orig_lens = [out0.len(), out1.len()];
-    let mut in_off = 0usize;
-
-    while in_off + 4 <= byte_len {
-        if out0.len().min(out1.len()) < 128 {
-            break;
-        }
-        if let (Some(c0), Some(c1), Some(w0), Some(w1)) = (
-            s0.get(in_off..).and_then(|s| s.first_chunk::<4>()),
-            s1.get(in_off..).and_then(|s| s.first_chunk::<4>()),
-            out0.first_chunk_mut::<128>(),
-            out1.first_chunk_mut::<128>(),
-        ) {
-            let (a0, a1) = emit_quad_u8_interleaved2(
-                store,
-                (unpack_u8_quad(*c0), unpack_u8_quad(*c1)),
-                (table, lens),
-                (w0, w1),
-            );
-            out0 = &mut out0[a0..];
-            out1 = &mut out1[a1..];
-        }
-        in_off += 4;
-    }
-    (
-        in_off,
-        [orig_lens[0] - out0.len(), orig_lens[1] - out1.len()],
-    )
-}
-
-/// Run the 2-half `U8` `LongPrefix`-aware loop (`HAS_LP = true`): peels any leading LP token at
-/// lane 0 of either half directly inline (without re-entering `simd.vectorize`), runs interleaved
-/// 128B fast quads when all remaining body lanes are clean, and otherwise advances each LP half
-/// just past its LP token so the next iteration aligns immediately on the new row's body tokens.
-#[inline(always)]
-fn decode_two_half_u8_lp_quads<S: Simd>(
-    simd: S,
-    tables: LpTablesU8<'_>,
-    payload: &[u8],
-    [tokens0, tokens1]: [Range<usize>; 2],
-    [mut out0, mut out1]: [&mut [u8]; 2],
-) -> ([usize; 2], [usize; 2]) {
-    let body_count = usize::from(tables.sym.body_count);
-    let store = U8Store128(simd);
-    let orig_lens = [out0.len(), out1.len()];
-    let mut tok0 = tokens0.start;
-    let mut tok1 = tokens1.start;
-    let end0 = tokens0.end;
-    let end1 = tokens1.end;
-
-    while tok0 + 4 <= end0 && tok1 + 4 <= end1 && out0.len().min(out1.len()) >= 128 {
-        let (Some(ch0), Some(ch1)) = (
-            payload.get(tok0..).and_then(|s| s.first_chunk::<4>()),
-            payload.get(tok1..).and_then(|s| s.first_chunk::<4>()),
-        ) else {
-            break;
-        };
-        let c0 = unpack_u8_quad(*ch0);
-        let c1 = unpack_u8_quad(*ch1);
-        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
-        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
-        if clean0
-            && clean1
-            && let (Some(w0), Some(w1)) =
-                (out0.first_chunk_mut::<128>(), out1.first_chunk_mut::<128>())
-        {
-            let (a0, a1) =
-                emit_quad_u8_interleaved2(store, (c0, c1), (tables.table, tables.lens), (w0, w1));
-            out0 = &mut out0[a0..];
-            out1 = &mut out1[a1..];
-            tok0 += 4;
-            tok1 += 4;
-        } else {
-            tok0 += emit_lp_half_u8(simd, tables, c0, clean0, &mut out0);
-            tok1 += emit_lp_half_u8(simd, tables, c1, clean1, &mut out1);
-        }
-    }
-    (
-        [tok0, tok1],
-        [orig_lens[0] - out0.len(), orig_lens[1] - out1.len()],
-    )
-}
-
-#[inline(always)]
-fn emit_lp_half_u8<S: Simd>(
-    simd: S,
-    tables: LpTablesU8<'_>,
-    codes: [usize; 4],
-    clean: bool,
-    out: &mut &mut [u8],
-) -> usize {
-    let (consumed, adv) = if clean && let Some(w) = out.first_chunk_mut::<128>() {
-        (
-            4,
-            emit_quad_u8(U8Store128(simd), codes, tables.table, tables.lens, w),
-        )
-    } else {
-        emit_lp_until_after_lp_u8(simd, tables, codes, out)
-    };
-    let slice = std::mem::take(out);
-    *out = &mut slice[adv..];
-    consumed
-}
-
-/// Emit body tokens in `codes` up through the first `LongPrefix` token inline (no `simd.vectorize`
-/// re-entry), returning `(tokens_consumed, bytes_written)` so the caller's next quad starts right
-/// after the `LongPrefix` on the new row's body tokens.
-#[inline(always)]
-fn emit_lp_until_after_lp_u8<S: Simd>(
-    simd: S,
-    tables: LpTablesU8<'_>,
-    codes: [usize; 4],
-    out: &mut [u8],
-) -> (usize, usize) {
-    let body_count = usize::from(tables.sym.body_count);
-    let mut written = 0usize;
-    for (k, code) in codes.into_iter().enumerate() {
-        emit_lp_or_body_u8(simd, tables, code, out, &mut written);
-        if code >= body_count {
-            return (k + 1, written);
-        }
-    }
-    (4, written)
-}
-
-/// Peel 0 or 1 leading odd-indexed body-only `U12` token from one stream so the 2-half body quad
-/// loop always starts on an even token boundary (`bit_shift == 0`).
-#[inline(always)]
-fn peel_odd_u12_start<S: Simd, const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
-    simd: S,
-    (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
-    payload: &[u8],
-    tokens: &mut Range<usize>,
-    out: &mut &mut [u8],
-) {
-    if tokens.start >= tokens.end || (tokens.start & 1) == 0 {
-        return;
-    }
-    let code = read_u12_token(payload, tokens.start) & (N - 1);
-    let m = meta[code];
-    let off = (m as usize) & OFF_MASK;
-    let len = (m >> U12_META_LEN_SHIFT) as usize;
-    if let Some(dst) = out.first_chunk_mut::<16>() {
-        u8x16::from_slice(simd, &dict_bytes[off..off + 16]).store_slice(dst);
-    } else {
-        out[..len].copy_from_slice(&dict_bytes[off..off + len]);
-    }
-    tokens.start += 1;
-    let slice = std::mem::take(out);
-    *out = &mut slice[len..];
-}
-
-/// Run the 0-spill interleaved 2-half `U12` body loop (`HAS_LP = false`) over even-aligned
-/// streams (`bit_shift == 0`), slicing both input halves to the same `stream_len = max_quads * 6 + 2`
-/// and advancing shrinking output slices guarded by `out0.len().min(out1.len()) < 128`.
-/// Run the 4-way quarter-chunk `U12` body-only SIMD loop (`!has_long_prefixes`) with 4 independent
-/// output-pointer chains to saturate modern OoO load/store pipes.
-#[inline(always)]
-fn decode_four_quarter_u12_body_quads<
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
-    W: U12WindowStore,
->(
-    store: W,
-    (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
-    payload: &[u8],
-    (byte_starts, max_quads): ([usize; 4], usize),
-    [mut out0, mut out1, mut out2, mut out3]: [&mut [u8]; 4],
-) -> (usize, [usize; 4]) {
-    if max_quads == 0 {
-        return (0, [0; 4]);
-    }
-    let stream_len = max_quads * 6 + 2;
-    let s0 = &payload[byte_starts[0]..byte_starts[0] + stream_len];
-    let s1 = &payload[byte_starts[1]..byte_starts[1] + stream_len];
-    let s2 = &payload[byte_starts[2]..byte_starts[2] + stream_len];
-    let s3 = &payload[byte_starts[3]..byte_starts[3] + stream_len];
-    let orig_lens = [out0.len(), out1.len(), out2.len(), out3.len()];
-    let mut in_off = 0usize;
-
-    while in_off + 8 <= stream_len {
-        if out0.len().min(out1.len()).min(out2.len()).min(out3.len()) < 128 {
-            break;
-        }
-        let (Some(c0), Some(c1), Some(w0), Some(w1)) = (
-            s0.get(in_off..).and_then(|s| s.first_chunk::<8>()),
-            s1.get(in_off..).and_then(|s| s.first_chunk::<8>()),
-            out0.first_chunk_mut::<128>(),
-            out1.first_chunk_mut::<128>(),
-        ) else {
-            break;
-        };
-        let (a0, a1) = emit_quad_u12_interleaved2::<N, BYTES_LEN, OFF_MASK, W>(
-            store,
-            (unpack_u12_quad::<N>(*c0, 0), unpack_u12_quad::<N>(*c1, 0)),
-            (meta, dict_bytes),
-            (w0, w1),
-        );
-        out0 = &mut out0[a0..];
-        out1 = &mut out1[a1..];
-
-        let (Some(c2), Some(c3), Some(w2), Some(w3)) = (
-            s2.get(in_off..).and_then(|s| s.first_chunk::<8>()),
-            s3.get(in_off..).and_then(|s| s.first_chunk::<8>()),
-            out2.first_chunk_mut::<128>(),
-            out3.first_chunk_mut::<128>(),
-        ) else {
-            break;
-        };
-        let (a2, a3) = emit_quad_u12_interleaved2::<N, BYTES_LEN, OFF_MASK, W>(
-            store,
-            (unpack_u12_quad::<N>(*c2, 0), unpack_u12_quad::<N>(*c3, 0)),
-            (meta, dict_bytes),
-            (w2, w3),
-        );
-        out2 = &mut out2[a2..];
-        out3 = &mut out3[a3..];
-        in_off += 6;
-    }
-    (
-        (in_off / 6) * 4,
-        [
-            orig_lens[0] - out0.len(),
-            orig_lens[1] - out1.len(),
-            orig_lens[2] - out2.len(),
-            orig_lens[3] - out3.len(),
-        ],
-    )
-}
-
-/// Run the 2-half `U12` body-only SIMD loop (`HAS_LP = false`), slicing both input halves to the
-/// same `stream_len = max_quads * 6 + 2` and advancing shrinking output slices guarded by
-/// `out0.len().min(out1.len()) < 128`.
-#[inline(always)]
-fn decode_two_half_u12_body_quads<
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
-    W: U12WindowStore,
->(
-    store: W,
-    (meta, dict_bytes): (&[u32; N], &[u8; BYTES_LEN]),
-    payload: &[u8],
-    (byte_starts, max_quads): ([usize; 2], usize),
-    [mut out0, mut out1]: [&mut [u8]; 2],
-) -> (usize, [usize; 2]) {
-    if max_quads == 0 {
-        return (0, [0; 2]);
-    }
-    let stream_len = max_quads * 6 + 2;
-    let s0 = &payload[byte_starts[0]..byte_starts[0] + stream_len];
-    let s1 = &payload[byte_starts[1]..byte_starts[1] + stream_len];
-    let orig_lens = [out0.len(), out1.len()];
-    let mut in_off = 0usize;
-
-    while in_off + 8 <= stream_len {
-        if out0.len().min(out1.len()) < 128 {
-            break;
-        }
-        if let (Some(c0), Some(c1), Some(w0), Some(w1)) = (
-            s0.get(in_off..).and_then(|s| s.first_chunk::<8>()),
-            s1.get(in_off..).and_then(|s| s.first_chunk::<8>()),
-            out0.first_chunk_mut::<128>(),
-            out1.first_chunk_mut::<128>(),
-        ) {
-            let (a0, a1) = emit_quad_u12_interleaved2::<N, BYTES_LEN, OFF_MASK, W>(
-                store,
-                (unpack_u12_quad::<N>(*c0, 0), unpack_u12_quad::<N>(*c1, 0)),
-                (meta, dict_bytes),
-                (w0, w1),
-            );
-            out0 = &mut out0[a0..];
-            out1 = &mut out1[a1..];
-        }
-        in_off += 6;
-    }
-    (
-        (in_off / 6) * 4,
-        [orig_lens[0] - out0.len(), orig_lens[1] - out1.len()],
-    )
-}
-
-/// Run the 2-half `U12` `LongPrefix`-aware loop (`HAS_LP = true`): peels any leading LP token at
-/// lane 0 of either half directly inline (without re-entering `simd.vectorize`), runs interleaved
-/// 128B fast quads when all remaining body lanes are clean, and otherwise advances each LP half
-/// just past its LP token so the next iteration aligns immediately on the new row's body tokens.
-#[inline(always)]
-fn decode_two_half_u12_lp_quads<
-    S: Simd,
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
->(
-    simd: S,
-    tables: LpTablesU12<'_, N, BYTES_LEN>,
-    payload: &[u8],
-    [tokens0, tokens1]: [Range<usize>; 2],
-    [mut out0, mut out1]: [&mut [u8]; 2],
-) -> ([usize; 2], [usize; 2]) {
-    let body_count = usize::from(tables.sym.body_count);
-    let store = U12Store128(simd);
-    let orig_lens = [out0.len(), out1.len()];
-    let mut tok0 = tokens0.start;
-    let mut tok1 = tokens1.start;
-    let end0 = tokens0.end;
-    let end1 = tokens1.end;
-
-    while tok0 + 4 <= end0 && tok1 + 4 <= end1 && out0.len().min(out1.len()) >= 128 {
-        let bo0 = u12_byte_offset(tok0);
-        let bo1 = u12_byte_offset(tok1);
-        let (Some(ch0), Some(ch1)) = (
-            payload.get(bo0..).and_then(|s| s.first_chunk::<8>()),
-            payload.get(bo1..).and_then(|s| s.first_chunk::<8>()),
-        ) else {
-            break;
-        };
-        let c0 = unpack_u12_quad::<N>(*ch0, (tok0 & 1) * 4);
-        let c1 = unpack_u12_quad::<N>(*ch1, (tok1 & 1) * 4);
-        let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
-        let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
-        if clean0
-            && clean1
-            && let (Some(w0), Some(w1)) =
-                (out0.first_chunk_mut::<128>(), out1.first_chunk_mut::<128>())
-        {
-            let (a0, a1) = emit_quad_u12_interleaved2::<N, BYTES_LEN, OFF_MASK, _>(
-                store,
-                (c0, c1),
-                (tables.meta, tables.dict_bytes),
-                (w0, w1),
-            );
-            out0 = &mut out0[a0..];
-            out1 = &mut out1[a1..];
-            tok0 += 4;
-            tok1 += 4;
-        } else {
-            tok0 +=
-                emit_lp_half_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, c0, clean0, &mut out0);
-            tok1 +=
-                emit_lp_half_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, c1, clean1, &mut out1);
-        }
-    }
-    (
-        [tok0, tok1],
-        [orig_lens[0] - out0.len(), orig_lens[1] - out1.len()],
-    )
-}
-
-#[inline(always)]
-fn emit_lp_half_u12<S: Simd, const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
-    simd: S,
-    tables: LpTablesU12<'_, N, BYTES_LEN>,
-    codes: [usize; 4],
-    clean: bool,
-    out: &mut &mut [u8],
-) -> usize {
-    let (consumed, adv) = if clean && let Some(w) = out.first_chunk_mut::<128>() {
-        (
-            4,
-            emit_quad_u12::<N, BYTES_LEN, OFF_MASK, _>(
-                U12Store128(simd),
-                codes,
-                tables.meta,
-                tables.dict_bytes,
-                w,
-            ),
-        )
-    } else {
-        emit_lp_until_after_lp_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, codes, out)
-    };
-    let slice = std::mem::take(out);
-    *out = &mut slice[adv..];
-    consumed
-}
-
-/// Emit body tokens in `codes` up through the first `LongPrefix` token inline (no `simd.vectorize`
-/// re-entry), returning `(tokens_consumed, bytes_written)` so the caller's next quad starts right
-/// after the `LongPrefix` on the new row's body tokens.
-#[inline(always)]
-fn emit_lp_until_after_lp_u12<
-    S: Simd,
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
->(
-    simd: S,
-    tables: LpTablesU12<'_, N, BYTES_LEN>,
-    codes: [usize; 4],
-    out: &mut [u8],
-) -> (usize, usize) {
-    let body_count = usize::from(tables.sym.body_count);
-    let mut written = 0usize;
-    for (k, code) in codes.into_iter().enumerate() {
-        emit_lp_or_body_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, code, out, &mut written);
-        if code >= body_count {
-            return (k + 1, written);
-        }
-    }
-    (4, written)
-}
-
-/// Borrowed `SymbolTable` + `U8` decode arrays for `LongPrefix`-aware SIMD loops.
-#[derive(Clone, Copy)]
-struct LpTablesU8<'a> {
-    sym: &'a SymbolTable,
-    table: &'a [[u8; 16]; 256],
-    lens: &'a [u8; 256],
-}
-
-/// Borrowed `SymbolTable` + packed `U12` decode arrays for `LongPrefix`-aware SIMD loops.
-#[derive(Clone, Copy)]
-struct LpTablesU12<'a, const N: usize, const BYTES_LEN: usize> {
-    sym: &'a SymbolTable,
-    meta: &'a [u32; N],
-    dict_bytes: &'a [u8; BYTES_LEN],
-}
-
-/// Emit one `U8` token that may be either a `table16` body phrase (`code < body_count`) or a
-/// self-delimiting token-0 `LongPrefix` (`code >= body_count`).
-#[inline(always)]
-fn emit_lp_or_body_u8<S: Simd>(
-    simd: S,
-    tables: LpTablesU8<'_>,
-    code: usize,
-    out: &mut [u8],
-    pos: &mut usize,
-) {
-    let body_count = usize::from(tables.sym.body_count);
-    let p = *pos;
-    if code < body_count {
-        if let Some(dst) = out
-            .get_mut(p..)
-            .and_then(|slice| slice.first_chunk_mut::<16>())
-        {
-            u8x16::from_slice(simd, &tables.table[code]).store_slice(dst);
-            *pos = p + usize::from(tables.lens[code]);
-        } else {
-            let len = usize::from(tables.lens[code]);
-            out[p..p + len].copy_from_slice(&tables.table[code][..len]);
-            *pos = p + len;
-        }
-    } else {
-        let prefix = tables.sym.long_prefix(code - body_count);
-        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
-        *pos = p + prefix.len();
-    }
-}
-
-/// Emit one packed `U12` token that may be either a body phrase (`code < body_count`) or a
-/// self-delimiting token-0 `LongPrefix` (`code >= body_count`).
-#[inline(always)]
-fn emit_lp_or_body_u12<S: Simd, const N: usize, const BYTES_LEN: usize, const OFF_MASK: usize>(
-    simd: S,
-    tables: LpTablesU12<'_, N, BYTES_LEN>,
-    code: usize,
-    out: &mut [u8],
-    pos: &mut usize,
-) {
-    let body_count = usize::from(tables.sym.body_count);
-    let p = *pos;
-    if code < body_count {
-        let m = tables.meta[code];
-        let off = (m as usize) & OFF_MASK;
-        let len = (m >> U12_META_LEN_SHIFT) as usize;
-        if let Some(dst) = out
-            .get_mut(p..)
-            .and_then(|slice| slice.first_chunk_mut::<16>())
-        {
-            u8x16::from_slice(simd, &tables.dict_bytes[off..off + 16]).store_slice(dst);
-        } else {
-            out[p..p + len].copy_from_slice(&tables.dict_bytes[off..off + len]);
-        }
-        *pos = p + len;
-    } else {
-        let prefix = tables.sym.long_prefix(code - body_count);
-        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
-        *pos = p + prefix.len();
-    }
-}
-
-/// Single-stream `LongPrefix`-aware `U8` SIMD decoder used by
-/// [`SymbolTable::decode_tokens_long_prefix_simd`] and the 2-half `LongPrefix` tail.
-/// Peels leading `LongPrefix` tokens inline and runs 128B fast quads on all-body quads.
-#[inline(always)]
-fn decode_lp_tail_stream_u8<S: Simd>(
-    simd: S,
-    tables: LpTablesU8<'_>,
-    payload: &[u8],
-    tokens: Range<usize>,
-    mut target: &mut [u8],
-) {
-    if tokens.is_empty() {
-        return;
-    }
-    let body_count = usize::from(tables.sym.body_count);
-    let store = U8Store128(simd);
-    let mut tok = tokens.start;
-    let end = tokens.end;
-    while tok + 4 <= end {
-        let Some(chunk) = payload.get(tok..).and_then(|s| s.first_chunk::<4>()) else {
-            break;
-        };
-        let qc = unpack_u8_quad(*chunk);
-        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
-            && let Some(window) = target.first_chunk_mut::<128>()
-        {
-            let adv = emit_quad_u8(store, qc, tables.table, tables.lens, window);
-            target = &mut target[adv..];
-            tok += 4;
-        } else {
-            let (consumed, written) = emit_lp_until_after_lp_u8(simd, tables, qc, target);
-            target = &mut target[written..];
-            tok += consumed;
-        }
-    }
-    let mut written = 0usize;
-    for &byte in &payload[tok..end] {
-        emit_lp_or_body_u8(simd, tables, usize::from(byte), target, &mut written);
-    }
-}
-
-/// Single-stream `LongPrefix`-aware packed `U12` SIMD decoder used by
-/// [`SymbolTable::decode_tokens_long_prefix_simd`] and the 2-half `LongPrefix` tail.
-/// Peels leading `LongPrefix` tokens inline and runs 128B fast quads on all-body quads.
-#[inline(always)]
-fn decode_lp_tail_stream_u12<
-    S: Simd,
-    const N: usize,
-    const BYTES_LEN: usize,
-    const OFF_MASK: usize,
->(
-    simd: S,
-    tables: LpTablesU12<'_, N, BYTES_LEN>,
-    payload: &[u8],
-    tokens: Range<usize>,
-    mut target: &mut [u8],
-) {
-    let body_count = usize::from(tables.sym.body_count);
-    let store = U12Store128(simd);
-    let mut tok = tokens.start;
-    let end = tokens.end;
-    while tok + 4 <= end {
-        let bo = u12_byte_offset(tok);
-        let Some(chunk) = payload.get(bo..).and_then(|s| s.first_chunk::<8>()) else {
-            break;
-        };
-        let qc = unpack_u12_quad::<N>(*chunk, (tok & 1) * 4);
-        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
-            && let Some(window) = target.first_chunk_mut::<128>()
-        {
-            let adv = emit_quad_u12::<N, BYTES_LEN, OFF_MASK, _>(
-                store,
-                qc,
-                tables.meta,
-                tables.dict_bytes,
-                window,
-            );
-            target = &mut target[adv..];
-            tok += 4;
-        } else {
-            let (consumed, written) =
-                emit_lp_until_after_lp_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, qc, target);
-            target = &mut target[written..];
-            tok += consumed;
-        }
-    }
-    // Trusted-stream mask: a no-op on validated codes (see the `decode.rs` module docs).
-    let mask = N - 1;
-    let mut written = 0usize;
-    for tok_idx in tok..end {
-        let code = read_u12_token(payload, tok_idx) & mask;
-        emit_lp_or_body_u12::<S, N, BYTES_LEN, OFF_MASK>(simd, tables, code, target, &mut written);
-    }
 }
 
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `token_index`.
@@ -2303,46 +1771,74 @@ impl SymbolTable {
         if dst.is_empty() || rest_tokens.is_empty() {
             return written_prefix;
         }
-        let mask = entries.len() - 1;
-        let mut pos = 0usize;
-        let mut ti = rest_tokens.start;
-        let end = rest_tokens.end;
-        while ti < end && pos + 16 <= dst.len() {
-            let code = match self.width {
-                SymbolWidth::U8 => usize::from(payload[ti]),
-                SymbolWidth::U12 => read_u12_token(payload, ti) & mask,
-            };
-            let e = entries[code];
-            if all_inline || e.is_inline() {
-                e.write_16(&mut dst[pos..pos + 16]);
-                pos += e.inline_len();
-            } else {
-                let p = self.phrase(code);
-                dst[pos..pos + p.len()].copy_from_slice(p);
-                pos += p.len();
+        let pos = match (self.width, all_inline) {
+            (SymbolWidth::U8, true) => {
+                decode_inline_tail::<true, true>(self, entries, payload, rest_tokens, dst)
             }
-            ti += 1;
-        }
-        while ti < end && pos < dst.len() {
-            let code = match self.width {
-                SymbolWidth::U8 => usize::from(payload[ti]),
-                SymbolWidth::U12 => read_u12_token(payload, ti) & mask,
-            };
-            let e = entries[code];
-            if all_inline || e.is_inline() {
-                let take = e.inline_len().min(dst.len() - pos);
-                e.write_exact(&mut dst[pos..], take);
-                pos += take;
-            } else {
-                let p = self.phrase(code);
-                let take = p.len().min(dst.len() - pos);
-                dst[pos..pos + take].copy_from_slice(&p[..take]);
-                pos += take;
+            (SymbolWidth::U8, false) => {
+                decode_inline_tail::<false, true>(self, entries, payload, rest_tokens, dst)
             }
-            ti += 1;
-        }
+            (SymbolWidth::U12, true) => {
+                decode_inline_tail::<true, false>(self, entries, payload, rest_tokens, dst)
+            }
+            (SymbolWidth::U12, false) => {
+                decode_inline_tail::<false, false>(self, entries, payload, rest_tokens, dst)
+            }
+        };
         written_prefix + pos
     }
+}
+
+/// Shared 16B-padded + exact-tail loop for [`InlineSymEntry`] random-access and prefix decoders.
+#[inline(always)]
+fn decode_inline_tail<const ALL_INLINE: bool, const IS_U8: bool>(
+    table: &SymbolTable,
+    entries: &[InlineSymEntry],
+    payload: &[u8],
+    tokens: Range<usize>,
+    target: &mut [u8],
+) -> usize {
+    let mask = entries.len() - 1;
+    let mut ti = tokens.start;
+    let end = tokens.end;
+    let mut pos = 0usize;
+    while ti < end && pos + 16 <= target.len() {
+        let code = if IS_U8 {
+            usize::from(payload[ti])
+        } else {
+            read_u12_token(payload, ti) & mask
+        };
+        let e = entries[code];
+        if ALL_INLINE || e.is_inline() {
+            e.write_16(&mut target[pos..pos + 16]);
+            pos += e.inline_len();
+        } else {
+            let p = table.phrase(code);
+            target[pos..pos + p.len()].copy_from_slice(p);
+            pos += p.len();
+        }
+        ti += 1;
+    }
+    while ti < end && pos < target.len() {
+        let code = if IS_U8 {
+            usize::from(payload[ti])
+        } else {
+            read_u12_token(payload, ti) & mask
+        };
+        let e = entries[code];
+        if ALL_INLINE || e.is_inline() {
+            let take = e.inline_len().min(target.len() - pos);
+            e.write_exact(&mut target[pos..], take);
+            pos += take;
+        } else {
+            let p = table.phrase(code);
+            let take = p.len().min(target.len() - pos);
+            target[pos..pos + take].copy_from_slice(&p[..take]);
+            pos += take;
+        }
+        ti += 1;
+    }
+    pos
 }
 
 #[inline]
@@ -2377,35 +1873,13 @@ fn decode_ra_inline_u8<const ALL_INLINE: bool>(
             ti += 4;
         }
     }
-    while ti < compressed.len() && pos + 16 <= target.len() {
-        let code = usize::from(compressed[ti]);
-        let e = entries[code];
-        if ALL_INLINE || e.is_inline() {
-            e.write_16(&mut target[pos..pos + 16]);
-            pos += e.inline_len();
-        } else {
-            let p = table.phrase(code);
-            target[pos..pos + p.len()].copy_from_slice(p);
-            pos += p.len();
-        }
-        ti += 1;
-    }
-    for &b in &compressed[ti..] {
-        let code = usize::from(b);
-        let e = entries[code];
-        if ALL_INLINE || e.is_inline() {
-            let len = e.inline_len();
-            let take = len.min(target.len() - pos);
-            e.write_exact(&mut target[pos..], take);
-            pos += take;
-        } else {
-            let p = table.phrase(code);
-            let take = p.len().min(target.len() - pos);
-            target[pos..pos + take].copy_from_slice(&p[..take]);
-            pos += take;
-        }
-    }
-    pos
+    pos + decode_inline_tail::<ALL_INLINE, true>(
+        table,
+        entries,
+        compressed,
+        ti..compressed.len(),
+        &mut target[pos..],
+    )
 }
 
 #[inline]
@@ -2447,36 +1921,13 @@ fn decode_ra_inline_u12<const ALL_INLINE: bool>(
             ti += 2;
         }
     }
-    while ti < end && pos + 16 <= target.len() {
-        let code = read_u12_token(payload, ti) & mask;
-        let e = entries[code];
-        if ALL_INLINE || e.is_inline() {
-            e.write_16(&mut target[pos..pos + 16]);
-            pos += e.inline_len();
-        } else {
-            let p = table.phrase(code);
-            target[pos..pos + p.len()].copy_from_slice(p);
-            pos += p.len();
-        }
-        ti += 1;
-    }
-    while ti < end {
-        let code = read_u12_token(payload, ti) & mask;
-        let e = entries[code];
-        if ALL_INLINE || e.is_inline() {
-            let len = e.inline_len();
-            let take = len.min(target.len() - pos);
-            e.write_exact(&mut target[pos..], take);
-            pos += take;
-        } else {
-            let p = table.phrase(code);
-            let take = p.len().min(target.len() - pos);
-            target[pos..pos + take].copy_from_slice(&p[..take]);
-            pos += take;
-        }
-        ti += 1;
-    }
-    pos
+    pos + decode_inline_tail::<ALL_INLINE, false>(
+        table,
+        entries,
+        payload,
+        ti..end,
+        &mut target[pos..],
+    )
 }
 
 #[cfg(test)]
@@ -2487,28 +1938,84 @@ mod tests {
     use crate::codecs::symbol::symbol_table_capacity;
     use crate::util::narrow;
 
-    #[test]
-    fn u8_single_and_random_access_decode_batched_and_tails() {
-        let phrases: Vec<Vec<u8>> = (0..32usize)
-            .map(|i| {
-                (0..(i % 16) + 1)
-                    .map(|j| b'a' + narrow::<u8, _>((i * 7 + j * 3) % 26))
-                    .collect()
-            })
-            .collect();
-        let cap = symbol_table_capacity(SymbolWidth::U8, phrases.len());
+    fn build_test_table(
+        width: SymbolWidth,
+        phrases: &[Vec<u8>],
+        len_max: usize,
+        lp_list: &[&[u8]],
+    ) -> SymbolTable {
+        let cap = symbol_table_capacity(width, phrases.len() + lp_list.len());
         let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
         for (i, p) in phrases.iter().enumerate() {
             lens_pad[i] = narrow(p.len());
             table16[i][..p.len()].copy_from_slice(p);
         }
-        let table = SymbolTable::new(
-            SymbolWidth::U8,
-            lens_pad,
-            table16,
-            narrow(phrases.len()),
-            16,
-        );
+        if lp_list.is_empty() {
+            SymbolTable::new(
+                width,
+                lens_pad,
+                table16,
+                narrow(phrases.len()),
+                narrow(len_max),
+            )
+        } else {
+            let mut lp_offsets = vec![0u32];
+            let mut lp_bytes = Vec::new();
+            for &p in lp_list {
+                lp_bytes.extend_from_slice(p);
+                lp_offsets.push(narrow(lp_bytes.len()));
+            }
+            SymbolTable::new_with_long_prefixes(
+                width,
+                lens_pad,
+                table16,
+                narrow(phrases.len()),
+                narrow(len_max),
+                (lp_offsets, lp_bytes),
+            )
+        }
+    }
+
+    fn make_synthetic_phrases(count: usize, len_max: usize, stride: usize) -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|i| {
+                let len = if count == 4096 && len_max == 16 {
+                    16
+                } else {
+                    (i % len_max) + 1
+                };
+                (0..len)
+                    .map(|j| b'a' + narrow::<u8, _>((i * stride + j * 3) % 26))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn pack_test_codes(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
+        match width {
+            SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
+            SymbolWidth::U12 => {
+                let mut bytes = Vec::with_capacity(codes.len() * 3 / 2 + 2);
+                let mut iter = codes.iter().copied();
+                while let Some(c0) = iter.next() {
+                    if let Some(c1) = iter.next() {
+                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
+                        bytes.push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
+                        bytes.push(narrow::<u8, _>(c1 >> 4));
+                    } else {
+                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
+                        bytes.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
+                    }
+                }
+                bytes
+            }
+        }
+    }
+
+    #[test]
+    fn u8_single_and_random_access_decode_batched_and_tails() {
+        let phrases = make_synthetic_phrases(32, 16, 7);
+        let table = build_test_table(SymbolWidth::U8, &phrases, 16, &[]);
 
         for count in [0usize, 1, 3, 4, 7, 8, 64, 67] {
             let tokens: Vec<u8> = (0..count)
@@ -2525,7 +2032,7 @@ mod tests {
             for extra in [0usize, 16, 64, 127, 128] {
                 let mut single = vec![0xA5u8; expected.len() + extra];
                 dispatch!(Level::new(), simd => {
-                    let _ = table.decode_u8_stream(SimdEmitter(simd), &tokens, &mut single);
+                    let _ = table.decode_stream(SimdEmitter(simd), &tokens, 0..count, &mut single);
                 });
                 assert_eq!(&single[..expected.len()], expected.as_slice());
 
@@ -2544,20 +2051,8 @@ mod tests {
     #[test]
     fn decode_trusted_matches_decode_checked_u8_and_u12() {
         for (width, phrase_count) in [(SymbolWidth::U8, 40usize), (SymbolWidth::U12, 320usize)] {
-            let phrases: Vec<Vec<u8>> = (0..phrase_count)
-                .map(|i| {
-                    (0..(i % 16) + 1)
-                        .map(|j| b'a' + narrow::<u8, _>((i * 7 + j * 3) % 26))
-                        .collect()
-                })
-                .collect();
-            let cap = symbol_table_capacity(width, phrases.len());
-            let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
-            for (i, p) in phrases.iter().enumerate() {
-                lens_pad[i] = narrow(p.len());
-                table16[i][..p.len()].copy_from_slice(p);
-            }
-            let table = SymbolTable::new(width, lens_pad, table16, narrow(phrases.len()), 16);
+            let phrases = make_synthetic_phrases(phrase_count, 16, 7);
+            let table = build_test_table(width, &phrases, 16, &[]);
 
             for count in [0usize, 1, 2, 3, 4, 5, 7, 8, 63, 64, 65, 67] {
                 let codes: Vec<usize> = (0..count).map(|i| (i * 19 + 5) % phrases.len()).collect();
@@ -2565,25 +2060,7 @@ mod tests {
                     .iter()
                     .flat_map(|&c| phrases[c].iter().copied())
                     .collect();
-                let compressed = match width {
-                    SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
-                    SymbolWidth::U12 => {
-                        let mut bytes = Vec::with_capacity(count * 3 / 2 + 2);
-                        let mut iter = codes.iter().copied();
-                        while let Some(c0) = iter.next() {
-                            if let Some(c1) = iter.next() {
-                                bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                                bytes
-                                    .push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
-                                bytes.push(narrow::<u8, _>(c1 >> 4));
-                            } else {
-                                bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                                bytes.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
-                            }
-                        }
-                        bytes
-                    }
-                };
+                let compressed = pack_test_codes(width, &codes);
 
                 let mut out = vec![0xAAu8; expected.len()];
                 table.decode_random_access_tokens(&compressed, 0..count, &mut out);
@@ -2621,33 +2098,8 @@ mod tests {
         body_count: usize,
         lp_list: &[&[u8]],
     ) -> LpStreamFixture {
-        let phrases: Vec<Vec<u8>> = (0..body_count)
-            .map(|i| {
-                (0..(i % 16) + 1)
-                    .map(|j| b'a' + narrow::<u8, _>((i * 7 + j * 5) % 26))
-                    .collect()
-            })
-            .collect();
-        let cap = symbol_table_capacity(width, body_count + lp_list.len());
-        let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
-        for (i, p) in phrases.iter().enumerate() {
-            lens_pad[i] = narrow(p.len());
-            table16[i][..p.len()].copy_from_slice(p);
-        }
-        let mut lp_offsets = vec![0u32];
-        let mut lp_bytes = Vec::new();
-        for &p in lp_list {
-            lp_bytes.extend_from_slice(p);
-            lp_offsets.push(narrow(lp_bytes.len()));
-        }
-        let table = SymbolTable::new_with_long_prefixes(
-            width,
-            lens_pad,
-            table16,
-            narrow(body_count),
-            16,
-            (lp_offsets, lp_bytes),
-        );
+        let phrases = make_synthetic_phrases(body_count, 16, 7);
+        let table = build_test_table(width, &phrases, 16, lp_list);
 
         let mut codes = Vec::new();
         let mut row_tok_ends = vec![0u32];
@@ -2685,27 +2137,6 @@ mod tests {
         }
     }
 
-    fn pack_test_codes(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
-        match width {
-            SymbolWidth::U8 => codes.iter().map(|&c| narrow::<u8, _>(c)).collect(),
-            SymbolWidth::U12 => {
-                let mut bytes = Vec::with_capacity(codes.len() * 3 / 2 + 2);
-                let mut iter = codes.iter().copied();
-                while let Some(c0) = iter.next() {
-                    if let Some(c1) = iter.next() {
-                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                        bytes.push(narrow::<u8, _>(((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)));
-                        bytes.push(narrow::<u8, _>(c1 >> 4));
-                    } else {
-                        bytes.push(narrow::<u8, _>(c0 & 0xFF));
-                        bytes.push(narrow::<u8, _>((c0 >> 8) & 0x0F));
-                    }
-                }
-                bytes
-            }
-        }
-    }
-
     #[test]
     fn two_half_long_prefix_matches_reference_u8_and_u12() {
         let lp_list: [&[u8]; 3] = [
@@ -2727,7 +2158,7 @@ mod tests {
             });
             assert_eq!(single_out, fx.expected);
 
-            // Also verify odd-start single-stream LP decoding (tests `peel_odd_u12_start`).
+            // Also verify odd-start single-stream LP decoding (tests `peel_odd_start`).
             for start_row in [1usize, 2, 3] {
                 let ts = fx.row_tok_ends[start_row] as usize;
                 let bs = fx.row_byte_ends[start_row] as usize;
@@ -2813,31 +2244,8 @@ mod tests {
             (SymbolWidth::U12, 4096, 8),
             (SymbolWidth::U12, 4096, 16),
         ] {
-            let phrases: Vec<Vec<u8>> = (0..phrase_count)
-                .map(|i| {
-                    let len = if phrase_count == 4096 && len_max == 16 {
-                        16
-                    } else {
-                        (i % len_max) + 1
-                    };
-                    (0..len)
-                        .map(|j| b'a' + narrow::<u8, _>((i * 11 + j * 5) % 26))
-                        .collect()
-                })
-                .collect();
-            let cap = symbol_table_capacity(width, phrase_count);
-            let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
-            for (i, p) in phrases.iter().enumerate() {
-                lens_pad[i] = narrow(p.len());
-                table16[i][..p.len()].copy_from_slice(p);
-            }
-            let table = SymbolTable::new(
-                width,
-                lens_pad,
-                table16,
-                narrow(phrase_count),
-                narrow(len_max),
-            );
+            let phrases = make_synthetic_phrases(phrase_count, len_max, 11);
+            let table = build_test_table(width, &phrases, len_max, &[]);
             let codes: Vec<usize> = (0..260usize)
                 .map(|i| {
                     if i % 7 == 0 {
@@ -2885,23 +2293,8 @@ mod tests {
             (SymbolWidth::U12, 300),
             (SymbolWidth::U12, 1100),
         ] {
-            let cap = symbol_table_capacity(width, body_count + 1);
-            let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
-            for i in 0..body_count {
-                let len = (i % 16) + 1;
-                lens_pad[i] = narrow(len);
-                for (j, slot) in table16[i].iter_mut().enumerate().take(len) {
-                    *slot = b'a' + narrow::<u8, _>((i * 5 + j * 3) % 26);
-                }
-            }
-            let table = SymbolTable::new_with_long_prefixes(
-                width,
-                lens_pad,
-                table16,
-                narrow(body_count),
-                16,
-                (vec![0, narrow(lp0.len())], lp0.to_vec()),
-            );
+            let phrases = make_synthetic_phrases(body_count, 16, 5);
+            let table = build_test_table(width, &phrases, 16, &[lp0]);
 
             // Test LP tokens ONLY in half 0, ONLY in half 1, mixed across both halves, and dense
             // consecutive / unaligned LP patterns (so token-0 LP peeling, both-clean interleaved
@@ -2943,24 +2336,8 @@ mod tests {
         use crate::util::wire::WireReader;
 
         let lp0: &[u8] = b"https://cdn.example.com/assets/v2/";
-        let body_count = 1100usize;
-        let cap = symbol_table_capacity(SymbolWidth::U12, body_count + 1);
-        let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
-        for i in 0..body_count {
-            let len = (i % 16) + 1;
-            lens_pad[i] = narrow(len);
-            for (j, slot) in table16[i].iter_mut().enumerate().take(len) {
-                *slot = b'a' + narrow::<u8, _>((i * 5 + j * 3) % 26);
-            }
-        }
-        let table = SymbolTable::new_with_long_prefixes(
-            SymbolWidth::U12,
-            lens_pad,
-            table16,
-            narrow(body_count),
-            16,
-            (vec![0, narrow(lp0.len())], lp0.to_vec()),
-        );
+        let phrases = make_synthetic_phrases(1100, 16, 5);
+        let table = build_test_table(SymbolWidth::U12, &phrases, 16, &[lp0]);
         // Verify `reload_from_wire` reusing one `SymbolTable` across U12(4096) -> U8 -> U12(1024) -> empty -> U12(4096).
         let mut wire_u12_4k = Vec::new();
         table.write_wire(&mut wire_u12_4k);
