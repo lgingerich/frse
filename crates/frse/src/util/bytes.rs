@@ -515,30 +515,33 @@ enum TwoWayStrategy {
 
 impl TwoWayStrategy {
     #[inline]
-    fn new<N: ByteNormalizer>(needle: &[u8], prefilter_len_max: usize) -> Self {
+    fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8], prefilter_len_max: usize) -> Self {
         let needle_len = needle.len();
         if needle_len == 0 {
             return Self::Empty;
         }
-        let first = N::normalize(needle[0]);
+        let first = norm_byte::<IGNORE_ASCII_CASE>(needle[0]);
         if needle_len == 1 {
             return Self::Single { byte: first };
         }
         if needle_len <= prefilter_len_max {
             return Self::Short {
                 first,
-                last: N::normalize(needle[needle_len - 1]),
+                last: norm_byte::<IGNORE_ASCII_CASE>(needle[needle_len - 1]),
             };
         }
-        let (split_forward, period_forward) = two_way_suffix_max::<N>(needle, false);
-        let (split_reverse, period_reverse) = two_way_suffix_max::<N>(needle, true);
+        let (split_forward, period_forward) =
+            two_way_suffix_max::<IGNORE_ASCII_CASE>(needle, false);
+        let (split_reverse, period_reverse) = two_way_suffix_max::<IGNORE_ASCII_CASE>(needle, true);
         let (split, period) = if split_forward > split_reverse {
             (split_forward, period_forward)
         } else {
             (split_reverse, period_reverse)
         };
-        let prefix_periodic = (0..split)
-            .all(|index| N::normalize(needle[index]) == N::normalize(needle[period + index]));
+        let prefix_periodic = (0..split).all(|index| {
+            norm_byte::<IGNORE_ASCII_CASE>(needle[index])
+                == norm_byte::<IGNORE_ASCII_CASE>(needle[period + index])
+        });
         if prefix_periodic {
             Self::TwoWayPeriodic {
                 split: narrow(split),
@@ -554,50 +557,29 @@ impl TwoWayStrategy {
     }
 }
 
-/// SWAR 8-byte-at-a-time exact byte search with zero SIMD dispatch overhead.
-#[inline]
-fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
-    if haystack.len() < 16 {
-        return haystack.iter().position(|&b| b == needle);
-    }
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let broadcast = u64::from(needle) * LO;
-    let (chunks, remainder) = haystack.as_chunks::<8>();
-    for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let xor = u64::from_le_bytes(*chunk) ^ broadcast;
-        let has_zero = xor.wrapping_sub(LO) & !xor & HI;
-        if has_zero != 0 {
-            return Some(chunk_idx * 8 + (has_zero.trailing_zeros() as usize >> 3));
+/// SWAR 8-byte-at-a-time byte search (exact when `!CASE_FOLD`, or ASCII-letter folded when
+/// `CASE_FOLD` and `needle` is in `b'a'..=b'z'`, since `(b | 0x20) == needle` matches iff `b` is
+/// that uppercase or lowercase ASCII letter).
+#[inline(always)]
+fn find_byte_swar_inner<const CASE_FOLD: bool>(haystack: &[u8], needle: u8) -> Option<usize> {
+    let matches_byte = |b: u8| {
+        if CASE_FOLD {
+            (b | 0x20) == needle
+        } else {
+            b == needle
         }
-    }
-    let tail_offset = chunks.len() * 8;
-    remainder
-        .iter()
-        .position(|&b| b == needle)
-        .map(|rel| tail_offset + rel)
-}
-
-/// 8-byte SWAR ASCII case-insensitive byte search (`lower_needle` must already be ASCII-lowercased).
-///
-/// For `lower_needle` in `b'a'..=b'z'`, `(b | 0x20) == lower_needle` holds iff `b` is either the
-/// uppercase or lowercase ASCII letter (no other byte in `0..=255` matches). Non-letter targets
-/// fall straight through to exact `find_byte_swar`.
-#[inline]
-fn find_byte_swar_ci(haystack: &[u8], lower_needle: u8) -> Option<usize> {
-    if !lower_needle.is_ascii_lowercase() {
-        return find_byte_swar(haystack, lower_needle);
-    }
+    };
     if haystack.len() < 16 {
-        return haystack.iter().position(|&b| (b | 0x20) == lower_needle);
+        return haystack.iter().position(|&b| matches_byte(b));
     }
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     const CASE_BIT: u64 = 0x2020_2020_2020_2020;
-    let broadcast = u64::from(lower_needle) * LO;
+    let broadcast = u64::from(needle) * LO;
     let (chunks, remainder) = haystack.as_chunks::<8>();
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let xor = (u64::from_le_bytes(*chunk) | CASE_BIT) ^ broadcast;
+        let word = u64::from_le_bytes(*chunk);
+        let xor = (if CASE_FOLD { word | CASE_BIT } else { word }) ^ broadcast;
         let has_zero = xor.wrapping_sub(LO) & !xor & HI;
         if has_zero != 0 {
             return Some(chunk_idx * 8 + (has_zero.trailing_zeros() as usize >> 3));
@@ -606,8 +588,24 @@ fn find_byte_swar_ci(haystack: &[u8], lower_needle: u8) -> Option<usize> {
     let tail_offset = chunks.len() * 8;
     remainder
         .iter()
-        .position(|&b| (b | 0x20) == lower_needle)
+        .position(|&b| matches_byte(b))
         .map(|rel| tail_offset + rel)
+}
+
+/// SWAR 8-byte-at-a-time exact byte search with zero SIMD dispatch overhead.
+#[inline]
+fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+    find_byte_swar_inner::<false>(haystack, needle)
+}
+
+/// 8-byte SWAR ASCII case-insensitive byte search (`lower_needle` must already be ASCII-lowercased).
+#[inline]
+fn find_byte_swar_ci(haystack: &[u8], lower_needle: u8) -> Option<usize> {
+    if !lower_needle.is_ascii_lowercase() {
+        find_byte_swar_inner::<false>(haystack, lower_needle)
+    } else {
+        find_byte_swar_inner::<true>(haystack, lower_needle)
+    }
 }
 
 /// Compute the second prefilter byte offset for [`SimdSubstringScanner`] once per prepared needle.
@@ -656,9 +654,9 @@ impl NeedlePlan {
     #[must_use]
     pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
         let strategy = if IGNORE_ASCII_CASE {
-            TwoWayStrategy::new::<AsciiLowerByte>(needle, ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX)
+            TwoWayStrategy::new::<true>(needle, ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX)
         } else {
-            TwoWayStrategy::new::<ExactByte>(needle, SUBSTRING_PREFILTER_LEN_MAX)
+            TwoWayStrategy::new::<false>(needle, SUBSTRING_PREFILTER_LEN_MAX)
         };
         Self {
             second_offset: simd_second_offset::<IGNORE_ASCII_CASE>(needle),
@@ -830,38 +828,20 @@ fn find_with_strategy<const IGNORE_ASCII_CASE: bool>(
             find_short_with_strategy::<IGNORE_ASCII_CASE>(haystack, needle, first, last)
         }
         TwoWayStrategy::TwoWayPeriodic { split, period } => {
-            if IGNORE_ASCII_CASE {
-                find_substring_two_way_periodic::<AsciiLowerByte>(
-                    haystack,
-                    needle,
-                    u64_to_usize(split),
-                    u64_to_usize(period),
-                )
-            } else {
-                find_substring_two_way_periodic::<ExactByte>(
-                    haystack,
-                    needle,
-                    u64_to_usize(split),
-                    u64_to_usize(period),
-                )
-            }
+            find_substring_two_way::<IGNORE_ASCII_CASE, true>(
+                haystack,
+                needle,
+                u64_to_usize(split),
+                u64_to_usize(period),
+            )
         }
         TwoWayStrategy::TwoWayAperiodic { split, shift } => {
-            if IGNORE_ASCII_CASE {
-                find_substring_two_way_aperiodic::<AsciiLowerByte>(
-                    haystack,
-                    needle,
-                    u64_to_usize(split),
-                    u64_to_usize(shift),
-                )
-            } else {
-                find_substring_two_way_aperiodic::<ExactByte>(
-                    haystack,
-                    needle,
-                    u64_to_usize(split),
-                    u64_to_usize(shift),
-                )
-            }
+            find_substring_two_way::<IGNORE_ASCII_CASE, false>(
+                haystack,
+                needle,
+                u64_to_usize(split),
+                u64_to_usize(shift),
+            )
         }
     }
 }
@@ -1209,30 +1189,21 @@ pub(crate) fn next_prefix_upper_bound<'b>(
     Some(buffer)
 }
 
-/// Zero-sized byte normalizer for allocation-free exact and ASCII case-insensitive Two-Way search.
-trait ByteNormalizer {
-    fn normalize(byte: u8) -> u8;
-}
-
-struct ExactByte;
-impl ByteNormalizer for ExactByte {
-    #[inline(always)]
-    fn normalize(byte: u8) -> u8 {
-        byte
-    }
-}
-
-struct AsciiLowerByte;
-impl ByteNormalizer for AsciiLowerByte {
-    #[inline(always)]
-    fn normalize(byte: u8) -> u8 {
+#[inline(always)]
+const fn norm_byte<const IGNORE_ASCII_CASE: bool>(byte: u8) -> u8 {
+    if IGNORE_ASCII_CASE {
         byte.to_ascii_lowercase()
+    } else {
+        byte
     }
 }
 
 /// Maximal suffix helper for Crochemore-Perrin Two-Way substring search.
 #[inline]
-fn two_way_suffix_max<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize, usize) {
+fn two_way_suffix_max<const IGNORE_ASCII_CASE: bool>(
+    needle: &[u8],
+    reverse: bool,
+) -> (usize, usize) {
     let needle_len = needle.len();
     // The maximal suffix starts at `suffix_max + 1`, so -1 (stored as `usize::MAX`) means the
     // whole needle; the `wrapping_add` and `wrapping_sub` calls below read it as -1.
@@ -1249,8 +1220,8 @@ fn two_way_suffix_max<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
             iterations <= 2 * needle_len,
             "the maximal-suffix scan runs at most 2 * needle_len steps"
         );
-        let candidate_byte = N::normalize(needle[candidate + offset]);
-        let suffix_byte = N::normalize(needle[suffix_max.wrapping_add(offset)]);
+        let candidate_byte = norm_byte::<IGNORE_ASCII_CASE>(needle[candidate + offset]);
+        let suffix_byte = norm_byte::<IGNORE_ASCII_CASE>(needle[suffix_max.wrapping_add(offset)]);
         let is_smaller = if reverse {
             candidate_byte > suffix_byte
         } else {
@@ -1287,80 +1258,48 @@ fn two_way_suffix_max<N: ByteNormalizer>(needle: &[u8], reverse: bool) -> (usize
     (split, period)
 }
 
-/// Two-Way search for a needle whose left half repeats with `period`: after a full match
-/// attempt, `memory` remembers the needle prefix already known to match at the next position.
+/// Crochemore-Perrin Two-Way substring search (`PERIODIC` tracks `memory` across `step = period`;
+/// `!PERIODIC` keeps `memory = 0` and shifts by `step = max(split, len - split) + 1`).
 #[inline(always)]
-fn find_substring_two_way_periodic<N: ByteNormalizer>(
+fn find_substring_two_way<const IGNORE_ASCII_CASE: bool, const PERIODIC: bool>(
     haystack: &[u8],
     needle: &[u8],
     split: usize,
-    period: usize,
+    step: usize,
 ) -> Option<usize> {
     let needle_len = needle.len();
     let position_max = haystack.len() - needle_len;
     let mut position = 0usize;
     let mut memory = 0usize;
     while position <= position_max {
-        let mut right_index = split.max(memory);
+        let floor = if PERIODIC { memory } else { 0 };
+        let mut right_index = split.max(floor);
         while right_index < needle_len
-            && N::normalize(needle[right_index]) == N::normalize(haystack[position + right_index])
+            && norm_byte::<IGNORE_ASCII_CASE>(needle[right_index])
+                == norm_byte::<IGNORE_ASCII_CASE>(haystack[position + right_index])
         {
             right_index += 1;
         }
         if right_index < needle_len {
             position += right_index - split + 1;
-            memory = 0;
+            if PERIODIC {
+                memory = 0;
+            }
         } else {
             let mut left_index = split;
-            while left_index > memory
-                && N::normalize(needle[left_index - 1])
-                    == N::normalize(haystack[position + left_index - 1])
+            while left_index > floor
+                && norm_byte::<IGNORE_ASCII_CASE>(needle[left_index - 1])
+                    == norm_byte::<IGNORE_ASCII_CASE>(haystack[position + left_index - 1])
             {
                 left_index -= 1;
             }
-            if left_index <= memory {
+            if left_index <= floor {
                 return Some(position);
             }
-            position += period;
-            memory = needle_len - period;
-        }
-    }
-    None
-}
-
-/// Two-Way search for a needle without a periodic left half: a failed left scan shifts past
-/// the longer half.
-#[inline(always)]
-fn find_substring_two_way_aperiodic<N: ByteNormalizer>(
-    haystack: &[u8],
-    needle: &[u8],
-    split: usize,
-    shift: usize,
-) -> Option<usize> {
-    let needle_len = needle.len();
-    let position_max = haystack.len() - needle_len;
-    let mut position = 0usize;
-    while position <= position_max {
-        let mut right_index = split;
-        while right_index < needle_len
-            && N::normalize(needle[right_index]) == N::normalize(haystack[position + right_index])
-        {
-            right_index += 1;
-        }
-        if right_index < needle_len {
-            position += right_index - split + 1;
-        } else {
-            let mut left_index = split;
-            while left_index > 0
-                && N::normalize(needle[left_index - 1])
-                    == N::normalize(haystack[position + left_index - 1])
-            {
-                left_index -= 1;
+            position += step;
+            if PERIODIC {
+                memory = needle_len - step;
             }
-            if left_index == 0 {
-                return Some(position);
-            }
-            position += shift;
         }
     }
     None

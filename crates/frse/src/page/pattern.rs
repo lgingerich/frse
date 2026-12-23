@@ -1008,6 +1008,43 @@ enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     },
 }
 
+#[inline(always)]
+fn match_anchored_segments<P, M>(
+    haystack: &[u8],
+    (prefix, suffix): (Option<P>, Option<P>),
+    (require_end, min_len): (bool, u64),
+    middle: &[M],
+    mut match_affix: impl FnMut(&[u8], P, bool) -> Option<usize>,
+    mut find_middle: impl FnMut(&[u8], &M) -> Option<usize>,
+) -> bool {
+    if haystack.len() < u64_to_usize(min_len) {
+        return false;
+    }
+    let mut start = 0usize;
+    let mut end = haystack.len();
+    if let Some(p) = prefix {
+        let Some(slen) = match_affix(haystack, p, false) else {
+            return false;
+        };
+        start = slen;
+    }
+    if let Some(s) = suffix {
+        let Some(slen) = match_affix(&haystack[start..end], s, true) else {
+            return false;
+        };
+        end -= slen;
+    } else if require_end {
+        return start == end;
+    }
+    for seg in middle {
+        let Some(next) = find_middle(&haystack[start..end], seg) else {
+            return false;
+        };
+        start += next;
+    }
+    true
+}
+
 impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
     #[inline]
     fn matches_segments(
@@ -1018,76 +1055,49 @@ impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII
         middle: &[(&[u8], SimdSubstringScanner<'_, S, IGNORE_ASCII_CASE>)],
         min_len: u64,
     ) -> bool {
-        if haystack.len() < u64_to_usize(min_len) {
-            return false;
-        }
-        let mut start = 0usize;
-        let mut end = haystack.len();
-        if let Some(lit) = prefix {
-            if end < lit.len() || !bytes_eq_inline::<IGNORE_ASCII_CASE>(&haystack[..lit.len()], lit)
-            {
-                return false;
-            }
-            start = lit.len();
-        }
-        if let Some(lit) = suffix {
-            if end - start < lit.len()
-                || !bytes_eq_inline::<IGNORE_ASCII_CASE>(&haystack[end - lit.len()..end], lit)
-            {
-                return false;
-            }
-            end -= lit.len();
-        } else if require_end {
-            return start == end;
-        }
-        for (seg, scanner) in middle {
-            let Some(rel) = scanner.find(&haystack[start..end]) else {
-                return false;
-            };
-            start += rel + seg.len();
-        }
-        true
+        match_anchored_segments(
+            haystack,
+            (prefix, suffix),
+            (require_end, min_len),
+            middle,
+            |slice, lit, is_suffix| {
+                let target = if is_suffix {
+                    slice.len().checked_sub(lit.len()).map(|s| &slice[s..])
+                } else {
+                    slice.get(..lit.len())
+                }?;
+                bytes_eq_inline::<IGNORE_ASCII_CASE>(target, lit).then_some(lit.len())
+            },
+            |slice, (seg, scanner)| scanner.find(slice).map(|rel| rel + seg.len()),
+        )
     }
 
     #[inline]
     fn matches_ascii_segments(
         simd: S,
         haystack: &[u8],
-        (prefix, suffix): (Option<&AsciiSegSpec>, Option<&AsciiSegSpec>),
+        affixes: (Option<&AsciiSegSpec>, Option<&AsciiSegSpec>),
         require_end: bool,
         middle: &[SimdAsciiSeg<'_, S, IGNORE_ASCII_CASE>],
         min_len: u64,
     ) -> bool {
-        if haystack.len() < u64_to_usize(min_len) {
-            return false;
-        }
-        let mut start = 0usize;
-        let mut end = haystack.len();
-        if let Some(seg) = prefix {
-            let slen = seg.len();
-            if end < slen || !seg.matches_anchored::<IGNORE_ASCII_CASE>(&haystack[..slen]) {
-                return false;
-            }
-            start = slen;
-        }
-        if let Some(seg) = suffix {
-            let slen = seg.len();
-            if end - start < slen
-                || !seg.matches_anchored::<IGNORE_ASCII_CASE>(&haystack[end - slen..end])
-            {
-                return false;
-            }
-            end -= slen;
-        } else if require_end {
-            return start == end;
-        }
-        for seg in middle {
-            let Some(rel) = seg.find(simd, &haystack[start..end]) else {
-                return false;
-            };
-            start += rel + seg.len();
-        }
-        true
+        match_anchored_segments(
+            haystack,
+            affixes,
+            (require_end, min_len),
+            middle,
+            |slice, seg, is_suffix| {
+                let slen = seg.len();
+                let target = if is_suffix {
+                    slice.len().checked_sub(slen).map(|s| &slice[s..])
+                } else {
+                    slice.get(..slen)
+                }?;
+                seg.matches_anchored::<IGNORE_ASCII_CASE>(target)
+                    .then_some(slen)
+            },
+            |slice, seg| seg.find(simd, slice).map(|rel| rel + seg.len()),
+        )
     }
 
     #[inline]
@@ -1416,6 +1426,28 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         }
     }
 
+    fn split_anchored_segments<T>(
+        anchored_start: bool,
+        anchored_end: bool,
+        segments: &[T],
+    ) -> (Option<&T>, Option<&T>, bool, &[T]) {
+        if segments.is_empty() {
+            return (None, None, anchored_start && anchored_end, &[]);
+        }
+        let mut first = 0usize;
+        let mut last = segments.len();
+        let prefix = anchored_start.then(|| {
+            first = 1;
+            &segments[0]
+        });
+        let suffix = (anchored_end && last > first).then(|| {
+            last -= 1;
+            &segments[last]
+        });
+        let require_end = anchored_end && suffix.is_none() && first == last;
+        (prefix, suffix, require_end, &segments[first..last])
+    }
+
     fn build_segments_scanner<'a, S: Simd>(
         simd: S,
         anchored_start: bool,
@@ -1423,27 +1455,9 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         segments: &'a [(Vec<u8>, NeedlePlan)],
         min_len: u64,
     ) -> SimdLikeMatcherInner<'a, S, IGNORE_ASCII_CASE> {
-        if segments.is_empty() {
-            return SimdLikeMatcherInner::Segments {
-                prefix: None,
-                suffix: None,
-                require_end: anchored_start && anchored_end,
-                middle: Vec::new(),
-                min_len,
-            };
-        }
-        let mut first = 0usize;
-        let mut last = segments.len();
-        let prefix = anchored_start.then(|| {
-            first = 1;
-            segments[0].0.as_slice()
-        });
-        let suffix = (anchored_end && last > first).then(|| {
-            last -= 1;
-            segments[last].0.as_slice()
-        });
-        let require_end = anchored_end && suffix.is_none() && first == last;
-        let middle = segments[first..last]
+        let (prefix, suffix, require_end, middle_slice) =
+            Self::split_anchored_segments(anchored_start, anchored_end, segments);
+        let middle = middle_slice
             .iter()
             .map(|(seg, plan)| {
                 let s = seg.as_slice();
@@ -1454,8 +1468,8 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
             })
             .collect();
         SimdLikeMatcherInner::Segments {
-            prefix,
-            suffix,
+            prefix: prefix.map(|(s, _)| s.as_slice()),
+            suffix: suffix.map(|(s, _)| s.as_slice()),
             require_end,
             middle,
             min_len,
@@ -1466,28 +1480,9 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         simd: S,
         segs: &'a AsciiSegments,
     ) -> SimdLikeMatcherInner<'a, S, IGNORE_ASCII_CASE> {
-        if segs.segments.is_empty() {
-            return SimdLikeMatcherInner::AsciiSegments {
-                simd,
-                prefix: None,
-                suffix: None,
-                require_end: segs.anchored_start && segs.anchored_end,
-                middle: Vec::new(),
-                min_len: segs.min_len,
-            };
-        }
-        let mut first = 0usize;
-        let mut last = segs.segments.len();
-        let prefix = segs.anchored_start.then(|| {
-            first = 1;
-            &segs.segments[0]
-        });
-        let suffix = (segs.anchored_end && last > first).then(|| {
-            last -= 1;
-            &segs.segments[last]
-        });
-        let require_end = segs.anchored_end && suffix.is_none() && first == last;
-        let middle = segs.segments[first..last]
+        let (prefix, suffix, require_end, middle_slice) =
+            Self::split_anchored_segments(segs.anchored_start, segs.anchored_end, &segs.segments);
+        let middle = middle_slice
             .iter()
             .map(|spec| SimdAsciiSeg::from_spec(simd, spec))
             .collect();
