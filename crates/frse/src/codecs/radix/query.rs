@@ -256,6 +256,8 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         let odd_pairs = (decoded_len - 1) / 2;
         if decoded_len == 32 && compressed.len() >= 16 {
             let v0 = u8x16::from_slice(simd, &compressed[0..16]);
+            // Shift in `d1 ^ 0x0F` at lane 15 so the odd-aligned pair `(hi_15, lo_16)` can never
+            // false-match past the 32-nibble row end.
             let v1 = v0.slide::<1>(self.len2_d1_sentinel);
             let even = v0.simd_eq(self.pattern_even0);
             let odd = (v0 & self.len2_hi_mask).simd_eq(self.len2_d0_hi)
@@ -634,6 +636,8 @@ impl<S: Simd> Radix64NeedleSimd<S> {
         let d0 = inv[usize::from(needle[0])];
         let d1 = inv[usize::from(needle[1])];
         let d2 = inv[usize::from(needle[2])];
+        // 4-phase 6-bit-in-3-bytes LSB-first layout:
+        // byte0 = d0 | (d1[1:0] << 6), byte1 = d1[5:2] | (d2[3:0] << 4), byte2 = d2[5:4] | (d3 << 2).
         let (phases0, phases1) = if needle.len() >= 4 {
             let d3 = inv[usize::from(needle[3])];
             (
@@ -1218,7 +1222,15 @@ impl RadixLastProbe {
             }
             Self::Skeleton { lut } => lut[usize::from(packed[packed.len() - 1])],
             Self::Radix64 { lut } => {
+                // Hot per-row probe: debug-only check that `packed` holds the final 6-bit digit.
+                debug_assert!(
+                    !packed.is_empty() && ((res_len & 3) != 2 || packed.len() >= 2),
+                    "Radix64 last probe requires non-empty packed slice (and >= 2 B when res_len % 4 == 2)"
+                );
                 let last = packed.len() - 1;
+                // 4x6-bit-in-3-byte tail alignment: res_len % 4 == 0 -> bits 7..2 of byte2,
+                // 1 -> bits 5..0 of byte0, 2 -> bits 7..6 of byte0 + 3..0 of byte1,
+                // 3 -> bits 7..4 of byte1 + 1..0 of byte2.
                 let digit = match res_len & 3 {
                     0 => packed[last] >> 2,
                     1 => packed[last] & RADIX64_DIGIT_MASK,

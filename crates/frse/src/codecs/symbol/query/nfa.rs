@@ -129,6 +129,8 @@ impl<S: Simd> U12TierUnpack<S> {
     /// `u16x8<S>` (`< N`).
     #[inline(always)]
     fn unpack8(self, simd: S, chunk: &[u8; 16]) -> u16x8<S> {
+        // Duplicate the middle byte of each 3-byte pair into two u16 lanes so even 12-bit codes
+        // sit at bits 0..12 and odd codes sit at bits 4..16.
         let words: u16x8<S> = u8x16::from_slice(simd, chunk)
             .swizzle_dyn(self.shuf)
             .bitcast();
@@ -339,6 +341,8 @@ impl NfaFilter {
 
     #[inline(always)]
     fn step(transition: u64, state: &mut u32, hit: &mut u32) {
+        // Packed u64 layout (from query/mod.rs): [56] self_match | [51:48] shift |
+        // [47:32] hit_mask | [31:16] cont_mask | [15:0] init_mask.
         *hit |= (((transition >> 56) as u32) & 1) | (*state & ((transition >> 32) as u32) & 0xFFFF);
         // The result keeps 16 state bits, so only the low 16 bits of each field matter.
         *state = (((*state << ((transition >> 48) & 15)) & (((transition >> 16) & 0xFFFF) as u32))
@@ -926,6 +930,8 @@ impl NfaFilter {
                     tok += 1;
                 }
                 let probe16 = |v0: u16x8<S>, v1: u16x8<S>| -> mask8x16<S> {
+                    // `narrow` truncates each 12-bit lane to its low 8 bits, yielding
+                    // `code & 0xFF` and `(code >> 4) & 0xFF` for the 2-projection Bloom filter.
                     let (lo16, hi16) = (v0.narrow(v1), (v0 >> 4).narrow(v1 >> 4));
                     let b_lo = bloom.tbl_lo0.concat_swizzle_dyn(bloom.tbl_lo1, lo16 >> 3)
                         & bloom.bit_lut.swizzle_dyn(lo16 & bloom.mask_7);

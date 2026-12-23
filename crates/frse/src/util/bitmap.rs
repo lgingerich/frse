@@ -362,13 +362,23 @@ impl<'a> FoldedValidityView<'a> {
                     (tag_word & 0xAAAA_AAAA_AAAA_AAAA & lane_mask).count_ones() as usize
                 };
                 let rank = base + local_rank;
+                // Validated pages guarantee `rank` is in bounds; debug-only on hot per-word
+                // lookup, with a defensive `0` fallback for unvalidated `open_trusted` buffers.
+                debug_assert!(
+                    (rank + 1) * 8 <= self.mixed_words.len(),
+                    "folded validity mixed_word rank out of bounds"
+                );
                 if (rank + 1) * 8 <= self.mixed_words.len() {
                     self.mixed_word(rank)
                 } else {
                     0
                 }
             }
-            _ => 0,
+            // Tag `3` is forbidden by validation; return 0 defensively on unvalidated buffers.
+            _ => {
+                debug_assert!(false, "folded validity tag 3 is reserved");
+                0
+            }
         }
     }
 
@@ -725,6 +735,18 @@ pub(super) fn normalize_validity_at(
     Ok((Some(out), null_count))
 }
 
+fn popcount_bytes(bytes: &[u8]) -> u64 {
+    let mut ones = 0u64;
+    let (words, remainder) = bytes.as_chunks::<8>();
+    for &word in words {
+        ones += u64::from(u64::from_le_bytes(word).count_ones());
+    }
+    for &byte in remainder {
+        ones += u64::from(byte.count_ones());
+    }
+    ones
+}
+
 /// Extract `count` LSB-first validity bits from `src` starting at `bit_offset` into `out`
 /// (clearing `out` first and masking trailing bits past `count`), returning the exact count of
 /// set (`1`) bits in a single pass.
@@ -740,6 +762,13 @@ pub(crate) fn extract_validity_range(
     if count == 0 {
         return 0;
     }
+    assert!(
+        bit_offset
+            .checked_add(count)
+            .is_some_and(|end_bit| end_bit.div_ceil(8) <= src.len()),
+        "extract_validity_range out of bounds: bit_offset={bit_offset}, count={count}, src_bytes={}",
+        src.len()
+    );
     let out_bytes_len = count.div_ceil(8);
     let byte_offset = bit_offset >> BYTE_SHIFT;
     let bit_shift = bit_offset & BYTE_BIT_MASK;
@@ -751,50 +780,46 @@ pub(crate) fn extract_validity_range(
     };
     let full_bytes = out_bytes_len - 1;
     out.resize(out_bytes_len, 0);
-    let mut valid_count = 0u64;
     if bit_shift == 0 {
         out.copy_from_slice(&src[byte_offset..byte_offset + out_bytes_len]);
         out[full_bytes] &= tail_mask;
-        let (words, remainder) = out[..full_bytes].as_chunks::<8>();
-        for &word in words {
-            valid_count += u64::from(u64::from_le_bytes(word).count_ones());
-        }
-        for &byte in remainder {
-            valid_count += u64::from(byte.count_ones());
-        }
-        valid_count += u64::from(out[full_bytes].count_ones());
-        return valid_count;
+        return popcount_bytes(out);
     }
-    let rshift = BITMAP_WORD_BITS - bit_shift;
-    let inv_shift = 8 - bit_shift;
-    let mut dst_off = 0usize;
-    while dst_off + 8 <= full_bytes && byte_offset + dst_off + 9 <= src.len() {
-        let sb = byte_offset + dst_off;
+    let mut valid_count = 0u64;
+    let word_hi_shift = BITMAP_WORD_BITS - bit_shift;
+    let byte_hi_shift = 8 - bit_shift;
+    let mut dst_byte_offset = 0usize;
+    while dst_byte_offset + 8 <= full_bytes && byte_offset + dst_byte_offset + 9 <= src.len() {
+        let src_byte_offset = byte_offset + dst_byte_offset;
         let lo = u64::from_le_bytes(
-            *src[sb..]
+            *src[src_byte_offset..]
                 .first_chunk::<8>()
-                .expect("sb + 9 <= src.len() guarantees an 8-byte chunk"),
+                .expect("src_byte_offset + 9 <= src.len() guarantees an 8-byte chunk"),
         );
-        let hi = u64::from(src[sb + 8]);
-        let word = (lo >> bit_shift) | (hi << rshift);
+        let hi = u64::from(src[src_byte_offset + 8]);
+        let word = (lo >> bit_shift) | (hi << word_hi_shift);
         valid_count += u64::from(word.count_ones());
-        out[dst_off..dst_off + 8].copy_from_slice(&word.to_le_bytes());
-        dst_off += 8;
+        out[dst_byte_offset..dst_byte_offset + 8].copy_from_slice(&word.to_le_bytes());
+        dst_byte_offset += 8;
     }
-    while dst_off < full_bytes {
-        let sb = byte_offset + dst_off;
-        let lo = src[sb] >> bit_shift;
-        // Final source byte may have no successor when all remaining bits sit within `src[sb]`.
-        let hi = src.get(sb + 1).map_or(0, |&b| b << inv_shift);
+    while dst_byte_offset < full_bytes {
+        let src_byte_offset = byte_offset + dst_byte_offset;
+        let lo = src[src_byte_offset] >> bit_shift;
+        // Final source byte may have no successor when all remaining bits sit within `src[src_byte_offset]`.
+        let hi = src
+            .get(src_byte_offset + 1)
+            .map_or(0, |&b| b << byte_hi_shift);
         let byte = lo | hi;
         valid_count += u64::from(byte.count_ones());
-        out[dst_off] = byte;
-        dst_off += 1;
+        out[dst_byte_offset] = byte;
+        dst_byte_offset += 1;
     }
-    let last_sb = byte_offset + full_bytes;
-    let last_lo = src[last_sb] >> bit_shift;
-    // The final partial byte may sit wholly within `src[last_sb]` with no successor byte in `src`.
-    let last_hi = src.get(last_sb + 1).map_or(0, |&b| b << inv_shift);
+    let last_src_byte_offset = byte_offset + full_bytes;
+    let last_lo = src[last_src_byte_offset] >> bit_shift;
+    // The final partial byte may sit wholly within `src[last_src_byte_offset]` with no successor byte in `src`.
+    let last_hi = src
+        .get(last_src_byte_offset + 1)
+        .map_or(0, |&b| b << byte_hi_shift);
     let last_byte = (last_lo | last_hi) & tail_mask;
     valid_count += u64::from(last_byte.count_ones());
     out[full_bytes] = last_byte;
