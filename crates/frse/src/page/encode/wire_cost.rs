@@ -108,30 +108,11 @@ pub(super) const fn flat_dict_page_wire_len(
             ResidualMode::Empty
         },
         row_count,
-        prefix: FramedPrefixSpec::None,
+        has_const_prefix: false,
         has_validity_section: false,
-        has_exceptions: false,
-        has_raw_payload: raw_nonempty,
+        has_extra_slot: raw_nonempty,
     });
     header_and_dir_wire_len(slots) + row_lens_wire + unique_bytes
-}
-
-/// Optional `CONST_PREFIX` section presence on a `Framed` block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FramedPrefixSpec {
-    None,
-    ConstPrefix,
-}
-
-impl FramedPrefixSpec {
-    #[inline]
-    pub(super) const fn from_bool(has_const_prefix: bool) -> Self {
-        if has_const_prefix {
-            Self::ConstPrefix
-        } else {
-            Self::None
-        }
-    }
 }
 
 /// Section-presence specification for a `Framed` block (`Direct` or `Delta16`).
@@ -140,10 +121,10 @@ pub(super) struct FramedSectionSpec {
     pub(super) anchor_mode: AnchorMode,
     pub(super) residual_mode: ResidualMode,
     pub(super) row_count: u32,
-    pub(super) prefix: FramedPrefixSpec,
+    pub(super) has_const_prefix: bool,
     pub(super) has_validity_section: bool,
-    pub(super) has_exceptions: bool,
-    pub(super) has_raw_payload: bool,
+    /// `has_raw_payload` for `ResidualMode::Raw`, `has_exceptions` for Radix modes.
+    pub(super) has_extra_slot: bool,
 }
 
 /// Number of present directory slots in a `Framed` block (`Direct` or `Delta16`).
@@ -151,18 +132,17 @@ pub(super) struct FramedSectionSpec {
 #[must_use]
 pub(super) const fn framed_section_count(spec: FramedSectionSpec) -> usize {
     let has_rows = spec.row_count > 0;
-    let has_const_prefix = matches!(spec.prefix, FramedPrefixSpec::ConstPrefix);
     let has_aux = matches!(spec.anchor_mode, AnchorMode::Delta16);
     let mut count = (spec.has_validity_section as usize)
-        + (has_const_prefix as usize)
+        + (spec.has_const_prefix as usize)
         + (has_aux as usize)
         + (has_rows as usize);
     count += match spec.residual_mode {
         ResidualMode::Empty => 0,
-        ResidualMode::Raw => spec.has_raw_payload as usize,
+        ResidualMode::Raw => spec.has_extra_slot as usize,
         ResidualMode::Symbol => 1 + (has_rows as usize),
         ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
-            1 + (has_rows as usize) + (spec.has_exceptions as usize)
+            1 + (has_rows as usize) + (spec.has_extra_slot as usize)
         }
         ResidualMode::RowLz => has_rows as usize,
     };
@@ -644,10 +624,9 @@ mod tests {
             anchor_mode: framed.header.anchor_mode,
             residual_mode: framed.header.residual_mode,
             row_count: framed.header.num_rows,
-            prefix: FramedPrefixSpec::from_bool(framed.const_prefix.is_some()),
+            has_const_prefix: framed.const_prefix.is_some(),
             has_validity_section: has_val,
-            has_exceptions: framed.header.has_exceptions(),
-            has_raw_payload,
+            has_extra_slot: framed.header.has_exceptions() || has_raw_payload,
         });
         assert_eq!(
             framed.header.section_mask.count_ones() as usize,

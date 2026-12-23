@@ -50,21 +50,6 @@ pub(crate) fn coprime_stride(raw_stride: usize) -> usize {
     unreachable!("one of three consecutive odd numbers is coprime to 3 and 5")
 }
 
-/// Non-zero 64-bit FNV-1a hash across concatenated byte-slice parts (LSB forced to `1` for
-/// open-addressed hash tables using `0` as the empty-slot sentinel).
-#[inline(always)]
-#[must_use]
-pub(crate) fn fnv64_parts(parts: &[&[u8]]) -> u64 {
-    let mut hash = 0xCBF2_9CE4_8422_2325u64;
-    for part in parts {
-        for &byte in *part {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-    }
-    hash | 1
-}
-
 /// Odd 64-bit mixing constants (golden ratio + WyHash/SplitMix primes) for [`fast_hash_bytes`].
 const FAST_HASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const FAST_HASH_K1: u64 = 0xA076_1D64_78BD_642F;

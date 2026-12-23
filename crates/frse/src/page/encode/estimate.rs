@@ -16,8 +16,8 @@ use super::inspect::AnchorSample;
 use super::plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block};
 use super::scratch::PageEncodeScratch;
 use super::wire_cost::{
-    self, COMPACT_ANCHOR_MIN_BYTES, FramedPrefixSpec, FramedSectionSpec,
-    INDEXED_PACKED_CONSTANT_BYTES, effective_block_config, scale_bytes,
+    self, COMPACT_ANCHOR_MIN_BYTES, FramedSectionSpec, INDEXED_PACKED_CONSTANT_BYTES,
+    effective_block_config, scale_bytes,
 };
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
@@ -149,10 +149,9 @@ fn direct_raw_estimate(
         anchor_mode: AnchorMode::Direct,
         residual_mode: ResidualMode::Raw,
         row_count: narrow(row_count),
-        prefix: FramedPrefixSpec::None,
+        has_const_prefix: false,
         has_validity_section: framing.has_validity,
-        has_exceptions: false,
-        has_raw_payload: true,
+        has_extra_slot: true,
     });
     SizeEstimate {
         estimated_bytes: framing.total_for_sections(slots) + (row_lens_wire + full_raw) as u64,
@@ -170,10 +169,9 @@ fn estimate_radix_fast(
         anchor_mode: radix.anchor_mode,
         residual_mode: radix.residual_mode,
         row_count: narrow(sample.row_count()),
-        prefix: FramedPrefixSpec::from_bool(radix.has_const_prefix),
+        has_const_prefix: radix.has_const_prefix,
         has_validity_section: framing.has_validity,
-        has_exceptions: radix.has_exceptions,
-        has_raw_payload: false,
+        has_extra_slot: radix.has_exceptions,
     });
     SizeEstimate {
         estimated_bytes: framing.total_for_sections(section_count)
@@ -558,10 +556,9 @@ fn scale_framed_page(
         anchor_mode: fl.header.anchor_mode,
         residual_mode: fl.header.residual_mode,
         row_count: narrow(target.full_rows),
-        prefix: FramedPrefixSpec::from_bool(fl.const_prefix.is_some()),
+        has_const_prefix: fl.const_prefix.is_some(),
         has_validity_section: framing.has_validity,
-        has_exceptions,
-        has_raw_payload,
+        has_extra_slot: has_exceptions || has_raw_payload,
     });
     framing.total_for_sections(section_count) + body as u64
 }

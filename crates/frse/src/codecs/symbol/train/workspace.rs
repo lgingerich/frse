@@ -1,10 +1,13 @@
 //! Reusable [`BpeWorkspace`], [`CandidateTable`], [`PairTable`], and shared symbol pruning
 //! primitives for unified `Geo-LPM-BPE` training.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Lut, Short2Scratch};
 use super::super::{PHRASE_LEN_MAX, SymbolWidth};
-use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, PrefixHashMatcher, fnv64_parts};
-use crate::util::{f64_to_usize, narrow, u64_to_usize};
+use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, FastBytesBuildHasher, PrefixHashMatcher};
+use crate::util::{f64_to_usize, narrow};
 
 /// Empty-slot sentinel for [`PairSlot::key`].
 const PAIR_EMPTY: u32 = u32::MAX;
@@ -26,16 +29,10 @@ const _: () = assert!(PAIR_TABLE_SIZE_U8 <= PAIR_TABLE_SIZE_U12);
 /// Maximum cumulative symbols (including reclaimed dead stepping stones) materialized across BPE
 /// rounds before final pruning down to `<= final_cap <= SYMBOLS_MAX`.
 pub(super) const POOL_CAP: usize = 16_384;
-/// Initial capacity of `FlatPhraseSet` (`512` slots, ~5 KiB); grows lazily up to `2 * POOL_CAP`.
-const DEDUP_INIT_CAPACITY: usize = 512;
-/// Maximum capacity of `FlatPhraseSet` (`2 * POOL_CAP`), keeping load factor strictly `< 50%`.
-const DEDUP_CAPACITY: usize = 2 * POOL_CAP;
 /// Sentinel symbol ID representing "no previous token" during adjacent-pair scanning (disjoint
 /// from all symbol IDs `< POOL_CAP`).
 pub(super) const TOKEN_SENTINEL: u16 = u16::MAX;
 const _: () = assert!(POOL_CAP < TOKEN_SENTINEL as usize);
-const _: () = assert!(DEDUP_INIT_CAPACITY.is_power_of_two());
-const _: () = assert!(DEDUP_CAPACITY.is_power_of_two());
 
 /// Training sample bytes budgeted per target dictionary slot (`64 * K`: `16 KiB` for `U8`, up to
 /// `256 KiB` for `U12`).
@@ -211,126 +208,23 @@ impl CandidateTable {
             }
         }
     }
+
+    /// Clear `self` and seed one 1-byte phrase per set bit in `present` in ascending byte order.
+    fn seed_singles(&mut self, present: [u64; 4]) {
+        self.clear();
+        for byte in 0u8..=u8::MAX {
+            if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
+                let offset = self.bytes.len();
+                self.bytes.push(byte);
+                self.spans.push(PhraseSpan::new(offset, 1));
+                self.usage.push(1);
+            }
+        }
+    }
 }
 
-/// Open-addressed deduplication set of byte slices stored inside a [`CandidateTable`].
-#[derive(Debug)]
-struct FlatPhraseSet {
-    hashes: Vec<u64>,
-    ids: Vec<u16>,
-    /// `capacity - 1` for a power-of-two capacity.
-    mask: u32,
-    /// Occupied slot indices, so `clear` touches only those.
-    touched: Vec<u32>,
-}
-
-impl FlatPhraseSet {
-    fn new(capacity_pow2: usize) -> Self {
-        assert!(
-            capacity_pow2.is_power_of_two(),
-            "mask = capacity - 1 needs a power of two"
-        );
-        Self {
-            hashes: vec![0u64; capacity_pow2],
-            ids: vec![0u16; capacity_pow2],
-            mask: narrow(capacity_pow2 - 1),
-            touched: Vec::with_capacity(512),
-        }
-    }
-
-    #[cold]
-    fn grow(&mut self) {
-        let new_cap = (self.hashes.len() * 2).min(DEDUP_CAPACITY);
-        assert!(
-            new_cap > self.hashes.len(),
-            "FlatPhraseSet cannot grow beyond DEDUP_CAPACITY"
-        );
-        let new_mask = new_cap - 1;
-        let mut new_hashes = vec![0u64; new_cap];
-        let mut new_ids = vec![0u16; new_cap];
-        for slot_ref in &mut self.touched {
-            let old_slot = *slot_ref as usize;
-            let h = self.hashes[old_slot];
-            let id = self.ids[old_slot];
-            let mut idx = u64_to_usize((h >> 1) & (new_mask as u64));
-            while new_hashes[idx] != 0 {
-                idx = (idx + 1) & new_mask;
-            }
-            new_hashes[idx] = h;
-            new_ids[idx] = id;
-            *slot_ref = narrow(idx);
-        }
-        self.hashes = new_hashes;
-        self.ids = new_ids;
-        self.mask = narrow(new_mask);
-    }
-
-    fn clear(&mut self) {
-        for &slot in &self.touched {
-            self.hashes[slot as usize] = 0;
-        }
-        self.touched.clear();
-    }
-
-    #[inline]
-    fn insert_or_get(
-        &mut self,
-        hash: u64,
-        parts: &[&[u8]],
-        total_len: usize,
-        table: &mut CandidateTable,
-    ) -> (u16, bool) {
-        if self.touched.len() * 2 + 1 >= self.hashes.len() {
-            self.grow();
-        }
-        // Hash `0` marks an empty slot, so a phrase that hashes to `0` is stored as `1`;
-        // colliding phrases are still told apart by the byte comparison below.
-        let hash = if hash == 0 { 1 } else { hash };
-        assert!(
-            self.touched.len() * 2 < self.hashes.len(),
-            "POOL_CAP < DEDUP_CAPACITY / 2 keeps the phrase set under half full"
-        );
-        // `fnv64_parts` sets bit 0 to 1, so shift right by 1 to use every bucket instead of only
-        // odd slots.
-        let mut slot_index = u64_to_usize((hash >> 1) & u64::from(self.mask));
-        for _ in 0..self.hashes.len() {
-            let existing_hash = self.hashes[slot_index];
-            if existing_hash == 0 {
-                let id: u16 = narrow(table.spans.len());
-                let offset = table.bytes.len();
-                for part in parts {
-                    table.bytes.extend_from_slice(part);
-                }
-                table.spans.push(PhraseSpan::new(offset, total_len));
-                self.hashes[slot_index] = hash;
-                self.ids[slot_index] = id;
-                self.touched.push(narrow(slot_index));
-                return (id, true);
-            }
-            if existing_hash == hash {
-                let id = self.ids[slot_index];
-                let span = table.spans[usize::from(id)];
-                if span.len() == total_len {
-                    let existing = span.bytes(&table.bytes);
-                    let mut matches = true;
-                    let mut position = 0usize;
-                    for part in parts {
-                        if &existing[position..position + part.len()] != *part {
-                            matches = false;
-                            break;
-                        }
-                        position += part.len();
-                    }
-                    if matches {
-                        return (id, false);
-                    }
-                }
-            }
-            slot_index = (slot_index + 1) & self.mask as usize;
-        }
-        unreachable!("the phrase set is under half full (asserted above), so a slot is empty")
-    }
-}
+/// Fixed-width (`<= PHRASE_LEN_MAX` = 16 B) phrase key for deduplication during BPE merges.
+type PhraseKey = ([u8; PHRASE_LEN_MAX as usize], u8);
 
 /// Packed AoS pair-frequency hash slot (`8` bytes).
 #[derive(Debug, Clone, Copy)]
@@ -550,26 +444,6 @@ impl LoadedCandidate<'_> {
         tokens
     }
 
-    /// Count greedy tokens for `source`, stripping any matching token-0 `LongPrefix` on row heads.
-    #[inline(always)]
-    pub(super) fn count_row_tokens(
-        &self,
-        source: &[u8],
-        is_head: bool,
-        lp_matcher: &PrefixHashMatcher,
-    ) -> usize {
-        let (lp_tok, body) = if is_head
-            && !lp_matcher.is_empty()
-            && let Some((plen, _)) =
-                lp_matcher.match_table(source, &self.table.lp_offsets, &self.table.lp_bytes)
-        {
-            (1usize, &source[plen..])
-        } else {
-            (0usize, source)
-        };
-        lp_tok + self.count_body_tokens(body)
-    }
-
     /// Count greedy tokens across `(samples, is_head)` using the table's attached `LongPrefix`es,
     /// optionally recording per-phrase body hit counts into `self.table.usage` so
     /// `materialize_winner` packs hot phrases into the first cache lines of `table16`/`lens_pad`.
@@ -584,14 +458,9 @@ impl LoadedCandidate<'_> {
         }
         let lp_matcher =
             PrefixHashMatcher::from_table(&self.table.lp_offsets, &self.table.lp_bytes);
-        if !record_usage {
-            return samples
-                .iter()
-                .zip(is_head)
-                .map(|(&row, &head)| self.count_row_tokens(row, head, &lp_matcher))
-                .sum();
+        if record_usage {
+            self.table.usage.fill(0);
         }
-        self.table.usage.fill(0);
         let mut tokens = 0usize;
         for (&row, &head) in samples.iter().zip(is_head) {
             let body = if head
@@ -615,7 +484,9 @@ impl LoadedCandidate<'_> {
                         u16::MAX,
                         "every byte in probed input has a single-byte fallback"
                     );
-                    self.table.usage[usize::from(code)] += 1;
+                    if record_usage {
+                        self.table.usage[usize::from(code)] += 1;
+                    }
                     tokens += 1;
                 },
             );
@@ -631,7 +502,7 @@ pub(super) struct BpeWorkspace {
     loaded: Option<TableSlot>,
     pub(super) loaded_single: [u16; 256],
     pub(super) pairs: PairTable,
-    dedup: FlatPhraseSet,
+    dedup: HashMap<PhraseKey, u16, FastBytesBuildHasher>,
     pub(super) active: CandidateTable,
     /// Compact per-symbol byte lengths mirroring `active.spans` during training.
     pub(super) active_lens: Vec<u8>,
@@ -651,7 +522,7 @@ impl BpeWorkspace {
             loaded: None,
             loaded_single: [u16::MAX; 256],
             pairs: PairTable::new_u8(),
-            dedup: FlatPhraseSet::new(DEDUP_INIT_CAPACITY),
+            dedup: HashMap::with_capacity_and_hasher(512, FastBytesBuildHasher),
             active: CandidateTable::with_capacity(2048, 512),
             active_lens: Vec::with_capacity(512),
             u8_stash: CandidateTable::with_capacity(2048, 256),
@@ -765,15 +636,7 @@ impl BpeWorkspace {
         if self.loaded == Some(TableSlot::U8Stash) {
             self.loaded = None;
         }
-        self.u8_stash.clear();
-        for byte in 0u8..=u8::MAX {
-            if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-                let offset = self.u8_stash.bytes.len();
-                self.u8_stash.bytes.push(byte);
-                self.u8_stash.spans.push(PhraseSpan::new(offset, 1));
-                self.u8_stash.usage.push(1);
-            }
-        }
+        self.u8_stash.seed_singles(present);
         let present_count: u32 = present.iter().map(|word| word.count_ones()).sum();
         assert_eq!(
             self.u8_stash.spans.len(),
@@ -787,24 +650,17 @@ impl BpeWorkspace {
     /// (`0..distinct_bytes`).
     pub(super) fn seed_active_singles(&mut self, present: [u64; 4], distinct_bytes: usize) {
         self.loaded = None;
-        self.active.clear();
+        self.active.seed_singles(present);
         self.active_lens.clear();
+        self.active_lens.resize(self.active.spans.len(), 1);
         self.dedup.clear();
         self.loaded_single.fill(TOKEN_SENTINEL);
-        for byte in 0u8..=u8::MAX {
-            if ((present[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
-                let hash = fnv64_parts(&[&[byte]]);
-                let (id, is_new) = self
-                    .dedup
-                    .insert_or_get(hash, &[&[byte]], 1, &mut self.active);
-                assert!(
-                    is_new,
-                    "single bytes are inserted once in ascending byte order"
-                );
-                self.active.usage.push(1);
-                self.active_lens.push(1);
-                self.loaded_single[usize::from(byte)] = id;
-            }
+        for (id, &byte) in self.active.bytes.iter().enumerate() {
+            let id_u16: u16 = narrow(id);
+            let mut key = [0u8; PHRASE_LEN_MAX as usize];
+            key[0] = byte;
+            self.dedup.insert((key, 1), id_u16);
+            self.loaded_single[usize::from(byte)] = id_u16;
         }
         assert_eq!(
             self.active.spans.len(),
@@ -858,15 +714,18 @@ impl BpeWorkspace {
         let mut tmp = [0u8; PHRASE_LEN_MAX as usize];
         tmp[..first_len].copy_from_slice(first_span.bytes(&self.active.bytes));
         tmp[first_len..merged_len].copy_from_slice(second_span.bytes(&self.active.bytes));
-        let phrase = &tmp[..merged_len];
-        let hash = fnv64_parts(&[phrase]);
-        let (new_id, is_new) =
-            self.dedup
-                .insert_or_get(hash, &[phrase], merged_len, &mut self.active);
-        if is_new {
-            self.active_lens.push(narrow(merged_len));
+        match self.dedup.entry((tmp, narrow(merged_len))) {
+            Entry::Occupied(slot) => (*slot.get(), merged_len, false),
+            Entry::Vacant(slot) => {
+                let new_id: u16 = narrow(self.active.spans.len());
+                let offset = self.active.bytes.len();
+                self.active.bytes.extend_from_slice(&tmp[..merged_len]);
+                self.active.spans.push(PhraseSpan::new(offset, merged_len));
+                self.active_lens.push(narrow(merged_len));
+                slot.insert(new_id);
+                (new_id, merged_len, true)
+            }
         }
-        (new_id, merged_len, is_new)
     }
 
     pub(super) fn reset_round_tables(&mut self, symbol_count: usize, live_count: usize) {

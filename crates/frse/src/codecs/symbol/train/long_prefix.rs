@@ -300,67 +300,12 @@ pub(super) fn strip_train_samples<'a>(
     (out, total_bytes)
 }
 
-/// Drop every failing prefix that has no failing strictly longer descendant, so a failing ancestor
-/// gets re-evaluated in the next iteration after absorbing dropped children's hits.
-fn drop_failing_leaves(
-    candidates: &[&[u8]],
-    alive_map: &[usize],
-    failing: &[bool],
-    alive: &mut [bool],
-) {
-    let mut dropped_any = false;
-    for &i in alive_map {
-        if !failing[i] {
-            continue;
-        }
-        let p = candidates[i];
-        let has_failing_child = alive_map
-            .iter()
-            .any(|&c| failing[c] && candidates[c].len() > p.len() && candidates[c].starts_with(p));
-        if !has_failing_child {
-            alive[i] = false;
-            dropped_any = true;
-        }
-    }
-    assert!(
-        dropped_any,
-        "a finite poset of failing prefixes always has at least one maximal failing leaf"
-    );
-}
-
-fn finalize_pruned_prefixes<'a>(
-    candidates: &[&'a [u8]],
-    alive_map: &[usize],
-    body_tokens: &[usize],
-    hits: &[u32],
-    (eval_count, row_scale, token_bytes): (usize, f64, f64),
-) -> (Vec<&'a [u8]>, f64) {
-    let mut total_hits = 0usize;
-    let mut total_savings = 0.0f64;
-    let mut total_wire = size_of::<u16>() as f64;
-    let mut surviving = Vec::with_capacity(alive_map.len());
-    for &i in alive_map {
-        let p = candidates[i];
-        let extra = body_tokens[i].saturating_sub(1);
-        total_hits += hits[i] as usize;
-        total_savings += f64::from(hits[i]) * row_scale * (extra as f64) * token_bytes;
-        total_wire += 1.0 + (p.len() as f64);
-        surviving.push(p);
-    }
-    let net_savings = total_savings - total_wire;
-    if total_hits * 100 < eval_count * LONG_PREFIX_MIN_COVERAGE_PERCENT
-        || net_savings < LONG_PREFIX_NET_SAVINGS_MIN_BYTES
-    {
-        return (Vec::new(), 0.0);
-    }
-    (surviving, net_savings)
-}
-
 /// Post-BPE validation pruner (zero retraining): computes capped body-token counts for every
-/// candidate `LongPrefix` (breaking the pre-BPE stripping self-fulfilling prophecy), iteratively
-/// drops failing leaves so their hits re-attribute to shorter surviving ancestors before those
-/// ancestors are judged, enforces the `>= 15%` coverage and `>= 64 B` net-savings floor, and
-/// returns `(surviving_prefixes, net_savings_bytes)`.
+/// candidate `LongPrefix` (breaking the pre-BPE stripping self-fulfilling prophecy), matches
+/// `eval_heads` once, walks candidates bottom-up from longest to shortest so any failing leaf
+/// re-attributes its hits to its nearest shorter ancestor before that ancestor is judged, enforces
+/// the `>= 15%` coverage and `>= 64 B` net-savings floor, and returns
+/// `(surviving_prefixes, net_savings_bytes)`.
 pub(super) fn validation_prune<'a>(
     candidates: &[&'a [u8]],
     eval_heads: &[(&[u8], u32)],
@@ -376,66 +321,58 @@ pub(super) fn validation_prune<'a>(
         .iter()
         .map(|&p| capped_body_tokens(count_body_tokens(p), p.len()))
         .collect();
-    let mut alive = vec![true; m];
-    let mut alive_slices: Vec<&[u8]> = Vec::with_capacity(m);
-    let mut alive_map: Vec<usize> = Vec::with_capacity(m);
+    let matcher = PrefixHashMatcher::from_slices(candidates);
     let mut hits = vec![0u32; m];
-    let mut failing = vec![false; m];
+    for &(head, _) in eval_heads {
+        if let Some((_, pi)) = matcher.match_slices(head, candidates) {
+            hits[pi] += 1;
+        }
+    }
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_unstable_by(|&a, &b| candidates[b].len().cmp(&candidates[a].len()));
 
-    loop {
-        alive_slices.clear();
-        alive_map.clear();
-        for (i, &is_alive) in alive.iter().enumerate() {
-            if is_alive {
-                alive_slices.push(candidates[i]);
-                alive_map.push(i);
+    let mut alive = vec![true; m];
+    for &i in &order {
+        let p = candidates[i];
+        let parent = (0..m)
+            .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
+            .max_by_key(|&j| candidates[j].len());
+        let extra_tokens = match parent {
+            Some(j) => {
+                let delta = &p[candidates[j].len()..];
+                capped_body_tokens(count_body_tokens(delta), delta.len())
+            }
+            None => body_tokens[i].saturating_sub(1),
+        };
+        let scaled_savings = f64::from(hits[i]) * row_scale * (extra_tokens as f64) * token_bytes;
+        if scaled_savings <= 1.0 + (p.len() as f64) {
+            alive[i] = false;
+            if let Some(j) = parent {
+                hits[j] += hits[i];
             }
         }
-        if alive_slices.is_empty() {
-            return (Vec::new(), 0.0);
-        }
-        let matcher = PrefixHashMatcher::from_slices(&alive_slices);
-        hits.fill(0);
-        for &(head, _) in eval_heads {
-            if let Some((_, local_pi)) = matcher.match_slices(head, &alive_slices) {
-                hits[alive_map[local_pi]] += 1;
-            }
-        }
-
-        failing.fill(false);
-        let mut any_failing = false;
-        for &i in &alive_map {
-            let p = candidates[i];
-            let parent = alive_map
-                .iter()
-                .copied()
-                .filter(|&j| candidates[j].len() < p.len() && p.starts_with(candidates[j]))
-                .max_by_key(|&j| candidates[j].len());
-            let extra_tokens = match parent {
-                Some(j) => {
-                    let delta = &p[candidates[j].len()..];
-                    capped_body_tokens(count_body_tokens(delta), delta.len())
-                }
-                None => body_tokens[i].saturating_sub(1),
-            };
-            let scaled_savings =
-                f64::from(hits[i]) * row_scale * (extra_tokens as f64) * token_bytes;
-            if scaled_savings <= 1.0 + (p.len() as f64) {
-                failing[i] = true;
-                any_failing = true;
-            }
-        }
-        if !any_failing {
-            break;
-        }
-        drop_failing_leaves(candidates, &alive_map, &failing, &mut alive);
     }
 
-    finalize_pruned_prefixes(
-        candidates,
-        &alive_map,
-        &body_tokens,
-        &hits,
-        (eval_heads.len(), row_scale, token_bytes),
-    )
+    let mut total_hits = 0usize;
+    let mut total_savings = 0.0f64;
+    let mut total_wire = size_of::<u16>() as f64;
+    let mut surviving = Vec::with_capacity(m);
+    for (i, &is_alive) in alive.iter().enumerate() {
+        if !is_alive {
+            continue;
+        }
+        let p = candidates[i];
+        let extra = body_tokens[i].saturating_sub(1);
+        total_hits += hits[i] as usize;
+        total_savings += f64::from(hits[i]) * row_scale * (extra as f64) * token_bytes;
+        total_wire += 1.0 + (p.len() as f64);
+        surviving.push(p);
+    }
+    let net_savings = total_savings - total_wire;
+    if total_hits * 100 < eval_heads.len() * LONG_PREFIX_MIN_COVERAGE_PERCENT
+        || net_savings < LONG_PREFIX_NET_SAVINGS_MIN_BYTES
+    {
+        return (Vec::new(), 0.0);
+    }
+    (surviving, net_savings)
 }

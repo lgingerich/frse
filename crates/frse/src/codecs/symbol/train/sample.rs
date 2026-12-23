@@ -238,29 +238,18 @@ pub(super) fn for_each_strided_budget(
         }
         return (total_bytes, true);
     }
-    let visited = visit_strided_budget(src, budget, &mut visit);
-    assert!(
-        visited > 0,
-        "a non-empty training slice with positive budget always visits at least one byte"
-    );
-    (visited, visited >= total_bytes)
-}
-
-/// Visit slices from `src` in golden-ratio coprime order until at least `budget` bytes are seen.
-#[inline]
-fn visit_strided_budget(src: &[&[u8]], budget: usize, visit: &mut impl FnMut(&[u8])) -> usize {
     if src.is_empty() || budget == 0 {
-        return 0;
+        return (0, total_bytes == 0);
     }
     let n = src.len();
     let step = golden_coprime_step(n);
     let mut idx = 0usize;
-    let mut taken = 0usize;
+    let mut visited = 0usize;
     for _ in 0..n {
         let row = src[idx];
         visit(row);
-        taken += row.len();
-        if taken >= budget {
+        visited += row.len();
+        if visited >= budget {
             break;
         }
         idx += step;
@@ -268,7 +257,11 @@ fn visit_strided_budget(src: &[&[u8]], budget: usize, visit: &mut impl FnMut(&[u
             idx -= n;
         }
     }
-    taken
+    assert!(
+        visited > 0,
+        "a non-empty training slice with positive budget always visits at least one byte"
+    );
+    (visited, visited >= total_bytes)
 }
 
 /// Uniformly sub-stride `src` (with known byte total `src_bytes`) into `out` up to `budget` bytes
@@ -381,53 +374,43 @@ impl<'a> SampleCollector<'a> {
         let split = &mut self.split;
         let taken = &mut self.taken;
         let seed = *taken as usize;
-        if row_disjoint {
+        let row_to_val = if row_disjoint {
             *taken += 1;
-            let row_to_val = Self::is_validation_tile(val_stride, seed);
-            if source_is_head {
-                split.push_head(row, row_idx, row_to_val);
-            }
-            // A single bimodal outlier row emitting `>= val_stride` initial tiles already spans at
-            // least one full validation-stride period on its own (`row.len() >= val_stride * unit`).
-            // Split its initial tiles tile-disjointly so neither `train` nor `validation` is
-            // starved even if short rows fill the remaining budget before `top_up_long_row_tiles`.
-            // Homogeneous long-row blocks emit `1` initial tile per row and stay strictly
-            // row-disjoint.
-            let split_outlier_tiles =
-                val_stride > 0 && plan.initial_tiles_for(row.len()) >= (val_stride as usize);
-            let mut tile_seq = 0usize;
-            self.tiler.push_row(
-                row,
-                seed,
-                plan,
-                (row_to_val, source_is_head),
-                |tile, (to_val, src_head), tile_is_head| {
-                    let slice_to_val = if split_outlier_tiles {
-                        let v = Self::is_validation_tile(val_stride, tile_seq);
-                        tile_seq += 1;
-                        v
-                    } else {
-                        to_val
-                    };
-                    split.push_slice(tile, slice_to_val, src_head && tile_is_head);
-                },
-            );
+            Self::is_validation_tile(val_stride, seed)
         } else {
-            if source_is_head {
-                split.push_head(row, row_idx, false);
-            }
-            self.tiler.push_row(
-                row,
-                seed,
-                plan,
-                (false, source_is_head),
-                |tile, (_, src_head), tile_is_head| {
-                    let to_val = Self::is_validation_tile(val_stride, *taken as usize);
-                    *taken += 1;
-                    split.push_slice(tile, to_val, src_head && tile_is_head);
-                },
-            );
+            false
+        };
+        if source_is_head {
+            split.push_head(row, row_idx, row_to_val);
         }
+        // A single bimodal outlier row emitting `>= val_stride` initial tiles already spans at
+        // least one full validation-stride period on its own (`row.len() >= val_stride * unit`).
+        // Split its initial tiles tile-disjointly so neither `train` nor `validation` is starved
+        // even if short rows fill the remaining budget before `top_up_long_row_tiles`.
+        let split_outlier_tiles = row_disjoint
+            && val_stride > 0
+            && plan.initial_tiles_for(row.len()) >= (val_stride as usize);
+        let mut tile_seq = 0usize;
+        self.tiler.push_row(
+            row,
+            seed,
+            plan,
+            (row_to_val, source_is_head),
+            |tile, (to_val, src_head), tile_is_head| {
+                let slice_to_val = if !row_disjoint {
+                    let v = Self::is_validation_tile(val_stride, *taken as usize);
+                    *taken += 1;
+                    v
+                } else if split_outlier_tiles {
+                    let v = Self::is_validation_tile(val_stride, tile_seq);
+                    tile_seq += 1;
+                    v
+                } else {
+                    to_val
+                };
+                split.push_slice(tile, slice_to_val, src_head && tile_is_head);
+            },
+        );
     }
 
     /// Top up long rows up to `target_budget` by stepping each long row with a stride coprime to

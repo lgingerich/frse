@@ -603,7 +603,7 @@ impl FramedEmitCtx<'_, '_> {
     #[inline(never)]
     fn emit_delta16_residuals_into<'a>(
         &mut self,
-        residual_view: &Delta16Residuals<'a, '_>,
+        residual_view: &StrippedRows<'a, '_>,
         cp_len: usize,
         raw: RawResidualSpec,
         prebuilt_radix: Option<PrebuiltRadixPlan>,
@@ -690,10 +690,10 @@ impl FramedEmitCtx<'_, '_> {
             total_bytes: total_residual_bytes,
             group_offsets: !cp.is_empty() && (null_count > 0 || allows_empty),
         };
-        let residual_view = Delta16Residuals {
+        let residual_view = StrippedRows {
             rows,
-            prefix_lens: &prefix_lens,
             cp_len: narrow(cp.len()),
+            prefix_lens: Some(&prefix_lens),
         };
         let emitted = self.emit_delta16_residuals_into(
             &residual_view,
@@ -799,9 +799,10 @@ impl FramedEmitCtx<'_, '_> {
         let mine_lp = self.config.allow_long_prefix();
         let (emitted, pending, used_cp) = if plan.standard {
             builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
-            let stripped = ConstPrefixStripped {
+            let stripped = StrippedRows {
                 rows,
                 cp_len: narrow(plan.cp.len()),
+                prefix_lens: None,
             };
             let raw = RawResidualSpec {
                 total_bytes: u64::from(plan.body_bytes),
@@ -1269,9 +1270,10 @@ impl<'a> DirectConstPrefixPlan<'a> {
             if !stripped_sample.tail_admits_radix(valid_count) {
                 return Ok(FastResidual::Deferred(None));
             }
-            let stripped = ConstPrefixStripped {
+            let stripped = StrippedRows {
                 rows,
                 cp_len: narrow(self.cp.len()),
+                prefix_lens: None,
             };
             let cp_budget = RadixBudget {
                 total_bytes: u64::from(self.body_bytes),
@@ -1324,32 +1326,26 @@ impl<'a> DirectConstPrefixPlan<'a> {
         let row_count = rows.len();
         let budget = self.radix_budget(row_count, total_raw_bytes);
         let cp_stripped_sample = (!self.cp.is_empty() && self.body_bytes > 0).then(|| {
-            let stripped = ConstPrefixStripped {
+            let stripped = StrippedRows {
                 rows,
                 cp_len: narrow(self.cp.len()),
+                prefix_lens: None,
             };
             RadixSample::from_source(&stripped)
         });
         let mut deferred_radix = None;
-        let r4 = self.try_radix_step(
-            rows,
-            sample,
-            cp_stripped_sample.as_ref(),
-            (budget, false),
-            builder,
-        )?;
-        if let Some(done) = self.apply_radix_fast_result(r4, &mut deferred_radix, builder)? {
-            return Ok(done);
-        }
-        if deferred_radix.is_none() {
-            let r64 = self.try_radix_step(
+        for is_radix64 in [false, true] {
+            if is_radix64 && deferred_radix.is_some() {
+                break;
+            }
+            let fast = self.try_radix_step(
                 rows,
                 sample,
                 cp_stripped_sample.as_ref(),
-                (budget, true),
+                (budget, is_radix64),
                 builder,
             )?;
-            if let Some(done) = self.apply_radix_fast_result(r64, &mut deferred_radix, builder)? {
+            if let Some(done) = self.apply_radix_fast_result(fast, &mut deferred_radix, builder)? {
                 return Ok(done);
             }
         }
@@ -1404,9 +1400,10 @@ fn try_emit_prebuilt_direct_radix<'a>(
                     total_bytes: u64::from(plan.body_bytes),
                     ..plan.radix_budget(rows.len(), total_raw_bytes)
                 };
-                let stripped = ConstPrefixStripped {
+                let stripped = StrippedRows {
                     rows,
                     cp_len: narrow(plan.cp.len()),
+                    prefix_lens: None,
                 };
                 if let Some(mut emitted) =
                     try_emit_prebuilt_radix_into(&stripped, radix, budget, builder)?
@@ -1453,14 +1450,15 @@ fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: 
 // Stage 1 Anchor Framing Builders (WholeDictionary, Exact const_prefix, Delta16)
 // ================================================================================================
 
-/// Zero-allocation `RowSource` view stripping a verified constant prefix of length `cp_len` from
-/// every valid non-empty row (`row.len() == 0` and exact `const_prefix` rows yield `b""`).
-struct ConstPrefixStripped<'a, 'b> {
+/// Zero-allocation `RowSource` view stripping a verified constant prefix of length `cp_len` and
+/// optional per-row `Delta16` `prefix_lens` (`row.len() <= cp_len` yields `b""`).
+struct StrippedRows<'a, 'b> {
     rows: &'b dyn RowSource<'a>,
     cp_len: u32,
+    prefix_lens: Option<&'b [u32]>,
 }
 
-impl<'a> RowSource<'a> for ConstPrefixStripped<'a, '_> {
+impl<'a> RowSource<'a> for StrippedRows<'a, '_> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.rows.len()
@@ -1480,7 +1478,8 @@ impl<'a> RowSource<'a> for ConstPrefixStripped<'a, '_> {
         if row.len() <= cp_len {
             Some(&[])
         } else {
-            Some(&row[cp_len..])
+            let skip = cp_len + self.prefix_lens.map_or(0, |p| p[index] as usize);
+            Some(&row[skip..])
         }
     }
     #[inline(always)]
@@ -1489,11 +1488,11 @@ impl<'a> RowSource<'a> for ConstPrefixStripped<'a, '_> {
     }
     #[inline(always)]
     fn row_is_head(&self, index: usize) -> bool {
-        self.rows.row_is_head(index)
+        self.prefix_lens.is_some() || self.rows.row_is_head(index)
     }
     #[inline(always)]
     fn all_rows_are_heads(&self) -> bool {
-        self.rows.all_rows_are_heads()
+        self.prefix_lens.is_some() || self.rows.all_rows_are_heads()
     }
     fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
         let count = self.rows.fill_batch(start, out);
@@ -1501,12 +1500,27 @@ impl<'a> RowSource<'a> for ConstPrefixStripped<'a, '_> {
             return 0;
         }
         let cp_len = self.cp_len as usize;
-        for row in out[..count].iter_mut().flatten() {
-            *row = if row.len() <= cp_len {
-                &[]
-            } else {
-                &row[cp_len..]
-            };
+        match self.prefix_lens {
+            Some(plens) => {
+                for (slot, &plen) in out[..count].iter_mut().zip(&plens[start..start + count]) {
+                    if let Some(row) = slot {
+                        *row = if row.len() <= cp_len {
+                            &[]
+                        } else {
+                            &row[cp_len + plen as usize..]
+                        };
+                    }
+                }
+            }
+            None => {
+                for row in out[..count].iter_mut().flatten() {
+                    *row = if row.len() <= cp_len {
+                        &[]
+                    } else {
+                        &row[cp_len..]
+                    };
+                }
+            }
         }
         count
     }
@@ -1585,63 +1599,6 @@ fn detect_exact_const_prefix<'a>(
         cp,
         nonempty_rows,
         has_valid_empty,
-    }
-}
-
-/// Zero-allocation `RowSource` view of `Delta16` residual suffixes
-/// (`&rows.row(i)[cp_len + prefix_lens[i]..]`, yielding `&[]` for rows with `row.len() <= cp_len`).
-struct Delta16Residuals<'a, 'b> {
-    rows: &'b dyn RowSource<'a>,
-    prefix_lens: &'b [u32],
-    cp_len: u32,
-}
-
-impl<'a> RowSource<'a> for Delta16Residuals<'a, '_> {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-    #[inline(always)]
-    fn has_nulls(&self) -> bool {
-        self.rows.has_nulls()
-    }
-    #[inline(always)]
-    fn null_count(&self) -> usize {
-        self.rows.null_count()
-    }
-    #[inline(always)]
-    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
-        let row = self.rows.row_opt(index)?;
-        let cp_len = self.cp_len as usize;
-        if row.len() <= cp_len {
-            Some(&[])
-        } else {
-            Some(&row[cp_len + self.prefix_lens[index] as usize..])
-        }
-    }
-    #[inline(always)]
-    fn validity_bitmap(&self) -> Option<&[u8]> {
-        self.rows.validity_bitmap()
-    }
-    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
-        let count = self.rows.fill_batch(start, out);
-        if count == 0 {
-            return 0;
-        }
-        let cp_len = self.cp_len as usize;
-        for (slot, &plen) in out[..count]
-            .iter_mut()
-            .zip(&self.prefix_lens[start..start + count])
-        {
-            if let Some(row) = slot {
-                *row = if row.len() <= cp_len {
-                    &[]
-                } else {
-                    &row[cp_len + plen as usize..]
-                };
-            }
-        }
-        count
     }
 }
 
