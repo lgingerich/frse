@@ -459,66 +459,68 @@ fn find_next_like_byte<const IGNORE_ASCII_CASE: bool>(
 /// time, `O(1)` stack space, never exponential on `%a%a%a...%b`). Used when the pattern contains
 /// `_` wildcards; underscore-free patterns use the linear-time [`LiteralSegments`] matcher.
 fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[LikeToken]) -> bool {
-    let mut si = 0usize;
-    let mut pi = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_si = 0usize;
+    let mut haystack_idx = 0usize;
+    let mut tok_idx = 0usize;
+    let mut star_tok_idx: Option<usize> = None;
+    let mut star_haystack_idx = 0usize;
 
-    while si < haystack.len() {
-        if pi < tokens.len() {
-            match tokens[pi] {
+    while haystack_idx < haystack.len() {
+        if tok_idx < tokens.len() {
+            match tokens[tok_idx] {
                 LikeToken::AnySeq => {
-                    if pi + 1 == tokens.len() {
+                    if tok_idx + 1 == tokens.len() {
                         return true;
                     }
-                    star_pi = Some(pi);
-                    star_si = si;
-                    pi += 1;
+                    star_tok_idx = Some(tok_idx);
+                    star_haystack_idx = haystack_idx;
+                    tok_idx += 1;
                     continue;
                 }
                 LikeToken::AnyChar => {
-                    si += next_char_len(&haystack[si..]);
-                    pi += 1;
+                    haystack_idx += next_char_len(&haystack[haystack_idx..]);
+                    tok_idx += 1;
                     continue;
                 }
                 LikeToken::Byte(expected) => {
                     let matched = if IGNORE_ASCII_CASE {
-                        haystack[si].eq_ignore_ascii_case(&expected)
+                        haystack[haystack_idx].eq_ignore_ascii_case(&expected)
                     } else {
-                        haystack[si] == expected
+                        haystack[haystack_idx] == expected
                     };
                     if matched {
-                        si += 1;
-                        pi += 1;
+                        haystack_idx += 1;
+                        tok_idx += 1;
                         continue;
                     }
                 }
             }
         }
-        if let Some(sp) = star_pi {
+        if let Some(star_pos) = star_tok_idx {
             // Advance `%` by full UTF-8 characters when `_` immediately follows so `%_` never
             // splits a multi-byte character into continuation bytes; when a literal byte follows,
             // skip directly to the next matching byte instead of re-entering the token match.
-            match tokens.get(sp + 1) {
+            match tokens.get(star_pos + 1) {
                 Some(&LikeToken::AnyChar) => {
-                    star_si += next_char_len(&haystack[star_si..]);
-                    si = star_si;
-                    pi = sp + 1;
+                    star_haystack_idx += next_char_len(&haystack[star_haystack_idx..]);
+                    haystack_idx = star_haystack_idx;
+                    tok_idx = star_pos + 1;
                 }
                 Some(&LikeToken::Byte(expected)) => {
-                    let Some(next) =
-                        find_next_like_byte::<IGNORE_ASCII_CASE>(haystack, star_si + 1, expected)
-                    else {
+                    let Some(next) = find_next_like_byte::<IGNORE_ASCII_CASE>(
+                        haystack,
+                        star_haystack_idx + 1,
+                        expected,
+                    ) else {
                         return false;
                     };
-                    star_si = next;
-                    si = next + 1;
-                    pi = sp + 2;
+                    star_haystack_idx = next;
+                    haystack_idx = next + 1;
+                    tok_idx = star_pos + 2;
                 }
                 _ => {
-                    star_si += 1;
-                    si = star_si;
-                    pi = sp + 1;
+                    star_haystack_idx += 1;
+                    haystack_idx = star_haystack_idx;
+                    tok_idx = star_pos + 1;
                 }
             }
         } else {
@@ -526,10 +528,10 @@ fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[L
         }
     }
 
-    while pi < tokens.len() && tokens[pi] == LikeToken::AnySeq {
-        pi += 1;
+    while tok_idx < tokens.len() && tokens[tok_idx] == LikeToken::AnySeq {
+        tok_idx += 1;
     }
-    pi == tokens.len()
+    tok_idx == tokens.len()
 }
 
 /// Inline byte-slice equality avoiding libc `memcmp` call overhead on short affixes.
@@ -568,6 +570,8 @@ const fn normalize_byte<const IGNORE_ASCII_CASE: bool>(byte: u8) -> u8 {
     }
 }
 
+/// Bit 5 (`0x20`) mask for ASCII-CI SIMD matching: only ASCII letters fold to `b'a'..=b'z'`
+/// when OR'd with `0x20`, so non-letters use `0x00` for exact equality.
 #[inline(always)]
 const fn ci_case_mask<const IGNORE_ASCII_CASE: bool>(normalized: u8) -> u8 {
     if IGNORE_ASCII_CASE && normalized.is_ascii_lowercase() {
@@ -891,6 +895,8 @@ fn match_masked_pair16<S: Simd, const IGNORE_ASCII_CASE: bool>(
 ) -> Option<u64> {
     let c0 = u8x16::from_slice(simd, k0);
     let c1 = u8x16::from_slice(simd, k1);
+    // OR-ing `m0`/`m1` (`0x20` on ASCII letters, `0x00` otherwise) folds `'A'..='Z'` onto
+    // `'a'..='z'` with zero collisions against non-letters; `& 0xFFFF` keeps the 16 lane bits.
     let eq0 = if IGNORE_ASCII_CASE {
         (c0 | m0).simd_eq(v0)
     } else {
@@ -914,6 +920,11 @@ fn find_masked_simd<S: Simd, const IGNORE_ASCII_CASE: bool>(
     (off1, b1, v1, m1): (usize, u8, u8x16<S>, u8x16<S>),
     rest_lits: &[(u32, u8)],
 ) -> Option<usize> {
+    // Hot SIMD scan: debug-only check that segment and anchor offsets stay within `haystack`.
+    debug_assert!(
+        haystack.len() >= seg_len && off0 < seg_len && off1 < seg_len,
+        "find_masked_simd requires haystack.len() >= seg_len and anchor offsets < seg_len"
+    );
     let limit = haystack.len() - seg_len + 1;
     if limit >= 16 {
         let aligned = limit & !15;
@@ -1231,56 +1242,59 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         if cp.is_empty() {
             return ConstPrefixAsciiOutcome::Continue { cp_skip: 0 };
         }
-        if let CompiledLikeMatcherInner::Tokens {
+        let fallback_skip = |matcher: &mut Self| {
+            let cp_skip = u32::try_from(matcher.strip_const_prefix_tokens(cp))
+                .expect("const_prefix skip fits u32");
+            ConstPrefixAsciiOutcome::Continue { cp_skip }
+        };
+        let CompiledLikeMatcherInner::Tokens {
             tokens,
             lead_lit,
             ascii_segs: Some(segs),
             min_len,
         } = &mut self.0
-            && segs.anchored_start
-            && let Some(first) = segs.segments.first()
-            && first.len() <= cp.len()
-        {
-            let first_len = first.len();
-            if !first.matches_anchored::<IGNORE_ASCII_CASE>(&cp[..first_len]) {
-                return ConstPrefixAsciiOutcome::NoMatch;
-            }
-            if segs.segments.len() == 1 {
-                if segs.anchored_end {
-                    let Ok(exact) = u32::try_from(first_len) else {
-                        return ConstPrefixAsciiOutcome::NoMatch;
-                    };
-                    return ConstPrefixAsciiOutcome::ExactLen(exact);
-                }
-                return ConstPrefixAsciiOutcome::AllNonEmpty;
-            }
-            if segs.segments.len() == 2
-                && segs.anchored_end
-                && let Some(suf) = segs.segments[1].as_pure_literal()
-                && let Ok(prefix_len) = u32::try_from(first_len)
-            {
-                return ConstPrefixAsciiOutcome::EndsWith {
-                    prefix_len,
-                    suffix: suf.to_vec(),
-                };
-            }
-            // Strip the matched anchored prefix segment and leave the leading `%` for the rest.
-            segs.segments.remove(0);
-            segs.anchored_start = false;
-            segs.min_len = segs
-                .min_len
-                .checked_sub(first_len as u64)
-                .expect("removed anchored prefix length <= segs.min_len");
-            tokens.drain(0..first_len);
-            *lead_lit = extract_leading_anyseq_lit::<IGNORE_ASCII_CASE>(tokens);
-            *min_len = min_len
-                .checked_sub(first_len as u64)
-                .expect("removed anchored prefix length <= min_len");
-            let cp_skip = u32::try_from(first_len).expect("const_prefix length fits u32");
-            return ConstPrefixAsciiOutcome::Continue { cp_skip };
+        else {
+            return fallback_skip(self);
+        };
+        if !segs.anchored_start || segs.segments.first().is_none_or(|f| f.len() > cp.len()) {
+            return fallback_skip(self);
         }
-        let cp_skip =
-            u32::try_from(self.strip_const_prefix_tokens(cp)).expect("const_prefix skip fits u32");
+        let first_len = segs.segments[0].len();
+        if !segs.segments[0].matches_anchored::<IGNORE_ASCII_CASE>(&cp[..first_len]) {
+            return ConstPrefixAsciiOutcome::NoMatch;
+        }
+        if segs.segments.len() == 1 {
+            if segs.anchored_end {
+                let Ok(exact) = u32::try_from(first_len) else {
+                    return ConstPrefixAsciiOutcome::NoMatch;
+                };
+                return ConstPrefixAsciiOutcome::ExactLen(exact);
+            }
+            return ConstPrefixAsciiOutcome::AllNonEmpty;
+        }
+        if segs.segments.len() == 2
+            && segs.anchored_end
+            && let Some(suf) = segs.segments[1].as_pure_literal()
+            && let Ok(prefix_len) = u32::try_from(first_len)
+        {
+            return ConstPrefixAsciiOutcome::EndsWith {
+                prefix_len,
+                suffix: suf.to_vec(),
+            };
+        }
+        // Strip the matched anchored prefix segment and leave the leading `%` for the rest.
+        segs.segments.remove(0);
+        segs.anchored_start = false;
+        segs.min_len = segs
+            .min_len
+            .checked_sub(first_len as u64)
+            .expect("removed anchored prefix length <= segs.min_len");
+        tokens.drain(0..first_len);
+        *lead_lit = extract_leading_anyseq_lit::<IGNORE_ASCII_CASE>(tokens);
+        *min_len = min_len
+            .checked_sub(first_len as u64)
+            .expect("removed anchored prefix length <= min_len");
+        let cp_skip = u32::try_from(first_len).expect("const_prefix length fits u32");
         ConstPrefixAsciiOutcome::Continue { cp_skip }
     }
 

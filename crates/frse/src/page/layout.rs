@@ -1531,39 +1531,52 @@ fn canonicalize_sections_in_place(
     mut order: [u8; SECTION_SLOTS],
     count: usize,
 ) -> u8 {
+    assert!(
+        count <= SECTION_SLOTS,
+        "section count cannot exceed SECTION_SLOTS"
+    );
     let mut lens = [0usize; SECTION_SLOTS];
     let mut section_mask = 0u8;
     let mut already_sorted = true;
+    let mut total_bytes = 0usize;
     for i in 0..count {
         let slot = usize::from(order[i]);
         section_mask |= 1u8 << slot;
-        lens[i] = dir[slot].len as usize;
+        let section_len_bytes = dir[slot].len as usize;
+        lens[i] = section_len_bytes;
+        total_bytes += section_len_bytes;
         if i > 0 && order[i] <= order[i - 1] {
             already_sorted = false;
         }
     }
+    assert_eq!(
+        total_bytes,
+        payload.len(),
+        "present sections must partition the wire payload contiguously"
+    );
     if !already_sorted {
-        let mut pos_i = lens[0];
+        let mut byte_offset_i = lens[0];
         for i in 1..count {
             let slot_i = order[i];
-            let len_i = lens[i];
+            let section_len_bytes = lens[i];
             let mut j = 0usize;
-            let mut pos_j = 0usize;
+            let mut byte_offset_j = 0usize;
             while j < i && order[j] < slot_i {
-                pos_j += lens[j];
+                byte_offset_j += lens[j];
                 j += 1;
             }
             if j < i {
-                payload[pos_j..pos_i + len_i].rotate_right(len_i);
+                payload[byte_offset_j..byte_offset_i + section_len_bytes]
+                    .rotate_right(section_len_bytes);
                 order[j..=i].rotate_right(1);
                 lens[j..=i].rotate_right(1);
             }
-            pos_i += len_i;
+            byte_offset_i += section_len_bytes;
         }
         assert_eq!(
-            pos_i,
+            byte_offset_i,
             payload.len(),
-            "present sections must partition the wire payload contiguously"
+            "canonicalized sections must partition the wire payload contiguously"
         );
     }
     section_mask

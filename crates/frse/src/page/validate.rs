@@ -278,22 +278,24 @@ impl<'a> ValidatedFramed<'a> {
                     continue;
                 }
                 let body_len = compute_framed_body_len(row_len, cp_len)?;
-                if is_delta16 {
-                    if body_len == 0 {
-                        if plen != 0 {
-                            return Err(FrseError::CorruptBlock {
-                                detail: "exact const_prefix row must have zero Delta16 prefix_len",
-                            });
-                        }
-                        continue;
-                    }
-                    if plen > prev_body_len || plen > body_len {
+                if !is_delta16 {
+                    total_residual_bytes += u64::from(body_len);
+                    continue;
+                }
+                if body_len == 0 {
+                    if plen != 0 {
                         return Err(FrseError::CorruptBlock {
-                            detail: "Delta16 prefix length exceeds previous or current row length",
+                            detail: "exact const_prefix row must have zero Delta16 prefix_len",
                         });
                     }
-                    prev_body_len = body_len;
+                    continue;
                 }
+                if plen > prev_body_len || plen > body_len {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "Delta16 prefix length exceeds previous or current row length",
+                    });
+                }
+                prev_body_len = body_len;
                 total_residual_bytes += u64::from(body_len - plen);
             }
         }

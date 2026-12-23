@@ -439,6 +439,7 @@ fn estimate_framed_algebraic_floor(
         );
         let d16_sym_floor = (d16_res_bytes / c_upper).max(d16_nonempty_suffix_rows);
         let w_d16_sym = (framed_overhead
+            // +4 B directory entry for SLOT_AUX (4 slots total vs 3 in framed_overhead).
             + 4
             + cp_overhead
             + row_lens_wire
@@ -646,7 +647,7 @@ fn price_tier1_direct_slice(
         scale,
     };
     let (rc, prebuilt) = estimate_best_radix_count_with_candidate(&slice_rows, rs, None, scaling)?;
-    let (has_const_prefix, aux, slots, plan) = if cp_len > 0 {
+    let (has_const_prefix, aux_bytes, dir_delta_bytes, plan) = if cp_len > 0 {
         let plan = PrebuiltRadixPlan::DirectConstPrefix {
             expected_cp_len: narrow(cp_len),
             radix: prebuilt,
@@ -659,8 +660,8 @@ fn price_tier1_direct_slice(
         AnchorMode::Direct,
         has_const_prefix,
         rc,
-        aux,
-        slots,
+        aux_bytes,
+        dir_delta_bytes,
         plan,
     ))
 }

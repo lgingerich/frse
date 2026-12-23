@@ -890,6 +890,7 @@ fn emit_symbol_residual_section(
     token_offsets.clear();
     token_offsets.reserve(row_count + 1);
     let result = emit_symbol_residual_section_inner(
+        row_count,
         prefix_wire,
         ceiling_wire,
         token_offsets,
@@ -901,6 +902,7 @@ fn emit_symbol_residual_section(
 }
 
 fn emit_symbol_residual_section_inner(
+    row_count: usize,
     prefix_wire: usize,
     ceiling_wire: usize,
     token_offsets: &mut Vec<u32>,
@@ -912,6 +914,11 @@ fn emit_symbol_residual_section_inner(
     sec.buf_mut().extend_from_slice(&0u32.to_le_bytes());
     let stream_start = sec.buf_mut().len();
     encode_stream(token_offsets, sec.buf_mut());
+    assert_eq!(
+        token_offsets.len(),
+        row_count + 1,
+        "symbol token_offsets must hold row_count + 1 cumulative entries"
+    );
     let stream_len = sec.buf_mut().len() - stream_start;
     if prefix_wire.saturating_add(4).saturating_add(stream_len) >= ceiling_wire {
         return Ok(None);
@@ -1297,6 +1304,11 @@ fn try_emit_row_lz_into_inner<'a>(
         return Ok(None);
     };
     comp_offsets.push(stream_len_u32);
+    assert_eq!(
+        comp_offsets.len(),
+        residuals.len() + 1,
+        "row_lz comp_offsets must hold row_count + 1 cumulative entries"
+    );
     payload[stream_len_pos..stream_len_pos + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
     write_indexed_packed_u32_lens(comp_offsets, payload);
     if payload.len() >= effective_ceiling {
@@ -1343,10 +1355,17 @@ pub(super) fn emit_raw_into<'a>(
     if raw_group_offsets {
         buf.resize(res_start + dir_bytes, 0);
     }
+    const { assert!(crate::util::input::ROW_BATCH_SIZE == PACKED_GROUP_SIZE) };
     let mut all_ascii = true;
     let mut data_written = 0usize;
     for_each_row_batch(residuals, |start, batch| {
         if raw_group_offsets {
+            // Hot per-batch emit: debug-only check that batch starts align to 64-row groups.
+            debug_assert_eq!(
+                start % PACKED_GROUP_SIZE,
+                0,
+                "batch starts must align to 64-row group boundaries"
+            );
             let group_index = start / PACKED_GROUP_SIZE;
             let off_pos = res_start + group_index * size_of::<u32>();
             buf[off_pos..off_pos + size_of::<u32>()]

@@ -46,6 +46,11 @@ impl WholeDictScratch {
 
     #[inline(always)]
     pub(super) fn find(&self, row: &[u8], hash: u64, unique_rows: &[&[u8]]) -> Result<u32, usize> {
+        // Hot open-addressing probe: debug-only guard against infinite loop on full/non-pow2 table.
+        debug_assert!(
+            self.slots.len().is_power_of_two() && self.hashes.len() < self.slots.len(),
+            "WholeDictScratch table must be power-of-two with at least one empty slot"
+        );
         let fp = (hash >> 32) as u32;
         let mask = self.slots.len() - 1;
         let mut idx = u64_to_usize(hash) & mask;
@@ -64,6 +69,13 @@ impl WholeDictScratch {
 
     #[inline(always)]
     pub(super) fn insert_at(&mut self, slot_idx: usize, hash: u64, new_id: u32) {
+        // Hot open-addressing insert: debug-only check that slot is empty and IDs stay dense
+        // (required by `grow()` re-indexing `self.hashes` via `enumerate()`).
+        debug_assert!(
+            self.slots[slot_idx].id_plus_one == DEDUP_SLOT_EMPTY
+                && new_id as usize == self.hashes.len(),
+            "insert_at requires empty slot and dense sequential new_id"
+        );
         self.slots[slot_idx] = WholeDictDedupSlot {
             fp: (hash >> 32) as u32,
             id_plus_one: new_id + 1,
@@ -75,6 +87,11 @@ impl WholeDictScratch {
     }
 
     pub(super) fn insert_absent(&mut self, hash: u64, new_id: u32) {
+        // Hot open-addressing insert: debug-only guard against infinite loop on full/non-pow2 table.
+        debug_assert!(
+            self.slots.len().is_power_of_two() && self.hashes.len() < self.slots.len(),
+            "WholeDictScratch table must be power-of-two with at least one empty slot"
+        );
         let mask = self.slots.len() - 1;
         let mut idx = u64_to_usize(hash) & mask;
         while self.slots[idx].id_plus_one != DEDUP_SLOT_EMPTY {
@@ -86,6 +103,10 @@ impl WholeDictScratch {
     #[cold]
     fn grow(&mut self) {
         let new_len = self.slots.len() * 2;
+        assert!(
+            self.slots.len().is_power_of_two() && self.hashes.len() < new_len,
+            "WholeDictScratch grow requires power-of-two capacity larger than entry count"
+        );
         self.slots.clear();
         self.slots.resize(new_len, WholeDictDedupSlot::default());
         let mask = new_len - 1;
