@@ -1008,43 +1008,6 @@ enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     },
 }
 
-#[inline(always)]
-fn match_anchored_segments<P, M>(
-    haystack: &[u8],
-    (prefix, suffix): (Option<P>, Option<P>),
-    (require_end, min_len): (bool, u64),
-    middle: &[M],
-    mut match_affix: impl FnMut(&[u8], P, bool) -> Option<usize>,
-    mut find_middle: impl FnMut(&[u8], &M) -> Option<usize>,
-) -> bool {
-    if haystack.len() < u64_to_usize(min_len) {
-        return false;
-    }
-    let mut start = 0usize;
-    let mut end = haystack.len();
-    if let Some(p) = prefix {
-        let Some(slen) = match_affix(haystack, p, false) else {
-            return false;
-        };
-        start = slen;
-    }
-    if let Some(s) = suffix {
-        let Some(slen) = match_affix(&haystack[start..end], s, true) else {
-            return false;
-        };
-        end -= slen;
-    } else if require_end {
-        return start == end;
-    }
-    for seg in middle {
-        let Some(next) = find_middle(&haystack[start..end], seg) else {
-            return false;
-        };
-        start += next;
-    }
-    true
-}
-
 impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
     #[inline]
     fn matches_segments(
@@ -1055,49 +1018,76 @@ impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII
         middle: &[(&[u8], SimdSubstringScanner<'_, S, IGNORE_ASCII_CASE>)],
         min_len: u64,
     ) -> bool {
-        match_anchored_segments(
-            haystack,
-            (prefix, suffix),
-            (require_end, min_len),
-            middle,
-            |slice, lit, is_suffix| {
-                let target = if is_suffix {
-                    slice.len().checked_sub(lit.len()).map(|s| &slice[s..])
-                } else {
-                    slice.get(..lit.len())
-                }?;
-                bytes_eq_inline::<IGNORE_ASCII_CASE>(target, lit).then_some(lit.len())
-            },
-            |slice, (seg, scanner)| scanner.find(slice).map(|rel| rel + seg.len()),
-        )
+        if haystack.len() < u64_to_usize(min_len) {
+            return false;
+        }
+        let mut start = 0usize;
+        let mut end = haystack.len();
+        if let Some(lit) = prefix {
+            if end < lit.len() || !bytes_eq_inline::<IGNORE_ASCII_CASE>(&haystack[..lit.len()], lit)
+            {
+                return false;
+            }
+            start = lit.len();
+        }
+        if let Some(lit) = suffix {
+            if end - start < lit.len()
+                || !bytes_eq_inline::<IGNORE_ASCII_CASE>(&haystack[end - lit.len()..end], lit)
+            {
+                return false;
+            }
+            end -= lit.len();
+        } else if require_end {
+            return start == end;
+        }
+        for (seg, scanner) in middle {
+            let Some(rel) = scanner.find(&haystack[start..end]) else {
+                return false;
+            };
+            start += rel + seg.len();
+        }
+        true
     }
 
     #[inline]
     fn matches_ascii_segments(
         simd: S,
         haystack: &[u8],
-        affixes: (Option<&AsciiSegSpec>, Option<&AsciiSegSpec>),
+        (prefix, suffix): (Option<&AsciiSegSpec>, Option<&AsciiSegSpec>),
         require_end: bool,
         middle: &[SimdAsciiSeg<'_, S, IGNORE_ASCII_CASE>],
         min_len: u64,
     ) -> bool {
-        match_anchored_segments(
-            haystack,
-            affixes,
-            (require_end, min_len),
-            middle,
-            |slice, seg, is_suffix| {
-                let slen = seg.len();
-                let target = if is_suffix {
-                    slice.len().checked_sub(slen).map(|s| &slice[s..])
-                } else {
-                    slice.get(..slen)
-                }?;
-                seg.matches_anchored::<IGNORE_ASCII_CASE>(target)
-                    .then_some(slen)
-            },
-            |slice, seg| seg.find(simd, slice).map(|rel| rel + seg.len()),
-        )
+        if haystack.len() < u64_to_usize(min_len) {
+            return false;
+        }
+        let mut start = 0usize;
+        let mut end = haystack.len();
+        if let Some(seg) = prefix {
+            let slen = seg.len();
+            if end < slen || !seg.matches_anchored::<IGNORE_ASCII_CASE>(&haystack[..slen]) {
+                return false;
+            }
+            start = slen;
+        }
+        if let Some(seg) = suffix {
+            let slen = seg.len();
+            if end - start < slen
+                || !seg.matches_anchored::<IGNORE_ASCII_CASE>(&haystack[end - slen..end])
+            {
+                return false;
+            }
+            end -= slen;
+        } else if require_end {
+            return start == end;
+        }
+        for seg in middle {
+            let Some(rel) = seg.find(simd, &haystack[start..end]) else {
+                return false;
+            };
+            start += rel + seg.len();
+        }
+        true
     }
 
     #[inline]

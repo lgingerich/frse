@@ -48,49 +48,30 @@ impl<F: FnMut(&[u8]) -> bool> RowPredicate for F {
     }
 }
 
-pub(super) enum SubstringRef<'a, S: fearless_simd::Simd> {
-    Exact(&'a SimdSubstringScanner<'a, S, false>),
-    Ci(&'a SimdSubstringScanner<'a, S, true>),
-}
-
-impl<S: fearless_simd::Simd> SubstringRef<'_, S> {
-    #[inline(always)]
-    fn contains(&self, haystack: &[u8]) -> bool {
-        match self {
-            Self::Exact(s) => s.contains(haystack),
-            Self::Ci(s) => s.contains(haystack),
-        }
-    }
-}
-
-pub(super) enum LikeRef<'a, S: fearless_simd::Simd> {
-    Exact(&'a SimdLikeMatcher<'a, S, false>),
-    Ci(&'a SimdLikeMatcher<'a, S, true>),
-}
-
-impl<S: fearless_simd::Simd> LikeRef<'_, S> {
-    #[inline(always)]
-    fn matches(&self, haystack: &[u8]) -> bool {
-        match self {
-            Self::Exact(m) => m.matches(haystack),
-            Self::Ci(m) => m.matches(haystack),
-        }
-    }
-}
-
 /// Closed row-predicate enum for [`FramedScan::filter_rows_simd`], avoiding indirect `dyn FnMut`
 /// calls and per-row `simd.vectorize` re-entry for hot internal substring/`LIKE` matchers while
 /// keeping `filter_rows_simd` monomorphized once per SIMD level `S`.
 pub(super) enum RowPred<'a, S: fearless_simd::Simd> {
-    Substring(SubstringRef<'a, S>),
-    TrailingUnderscores {
-        scanner: SubstringRef<'a, S>,
+    SubstringExact(&'a SimdSubstringScanner<'a, S, false>),
+    SubstringCi(&'a SimdSubstringScanner<'a, S, true>),
+    TrailingUnderscoresExact {
+        scanner: &'a SimdSubstringScanner<'a, S, false>,
         cp_skip: u32,
         trailing_bytes: u32,
         min_tail: u32,
     },
-    Like {
-        matcher: LikeRef<'a, S>,
+    TrailingUnderscoresCi {
+        scanner: &'a SimdSubstringScanner<'a, S, true>,
+        cp_skip: u32,
+        trailing_bytes: u32,
+        min_tail: u32,
+    },
+    LikeExact {
+        matcher: &'a SimdLikeMatcher<'a, S, false>,
+        cp_skip: u32,
+    },
+    LikeCi {
+        matcher: &'a SimdLikeMatcher<'a, S, true>,
         cp_skip: u32,
     },
     Custom(&'a mut dyn FnMut(&[u8]) -> bool),
@@ -101,24 +82,34 @@ pub(super) enum RowPred<'a, S: fearless_simd::Simd> {
 pub(super) enum RowPredCase {}
 
 pub(super) trait RowPredForCase<const CI: bool> {
-    fn wrap_substring<'a, S: fearless_simd::Simd>(
-        scanner: &'a SimdSubstringScanner<'a, S, CI>,
-    ) -> SubstringRef<'a, S>;
-
-    fn wrap_like<'a, S: fearless_simd::Simd>(
-        matcher: &'a SimdLikeMatcher<'a, S, CI>,
-    ) -> LikeRef<'a, S>;
-
-    #[inline(always)]
     fn substring<'a, S: fearless_simd::Simd>(
         scanner: &'a SimdSubstringScanner<'a, S, CI>,
+    ) -> RowPred<'a, S>;
+
+    fn trailing_underscores<'a, S: fearless_simd::Simd>(
+        scanner: &'a SimdSubstringScanner<'a, S, CI>,
+        cp_skip: u32,
+        trailing_bytes: u32,
+        min_tail: u32,
+    ) -> RowPred<'a, S>;
+
+    fn like<'a, S: fearless_simd::Simd>(
+        matcher: &'a SimdLikeMatcher<'a, S, CI>,
+        cp_skip: u32,
+    ) -> RowPred<'a, S>;
+}
+
+impl RowPredForCase<false> for RowPredCase {
+    #[inline(always)]
+    fn substring<'a, S: fearless_simd::Simd>(
+        scanner: &'a SimdSubstringScanner<'a, S, false>,
     ) -> RowPred<'a, S> {
-        RowPred::Substring(Self::wrap_substring(scanner))
+        RowPred::SubstringExact(scanner)
     }
 
     #[inline(always)]
     fn trailing_underscores<'a, S: fearless_simd::Simd>(
-        scanner: &'a SimdSubstringScanner<'a, S, CI>,
+        scanner: &'a SimdSubstringScanner<'a, S, false>,
         cp_skip: u32,
         trailing_bytes: u32,
         min_tail: u32,
@@ -127,8 +118,8 @@ pub(super) trait RowPredForCase<const CI: bool> {
             min_tail >= trailing_bytes,
             "trailing_underscores requires min_tail >= trailing_bytes"
         );
-        RowPred::TrailingUnderscores {
-            scanner: Self::wrap_substring(scanner),
+        RowPred::TrailingUnderscoresExact {
+            scanner,
             cp_skip,
             trailing_bytes,
             min_tail,
@@ -137,45 +128,46 @@ pub(super) trait RowPredForCase<const CI: bool> {
 
     #[inline(always)]
     fn like<'a, S: fearless_simd::Simd>(
-        matcher: &'a SimdLikeMatcher<'a, S, CI>,
+        matcher: &'a SimdLikeMatcher<'a, S, false>,
         cp_skip: u32,
     ) -> RowPred<'a, S> {
-        RowPred::Like {
-            matcher: Self::wrap_like(matcher),
-            cp_skip,
-        }
-    }
-}
-
-impl RowPredForCase<false> for RowPredCase {
-    #[inline(always)]
-    fn wrap_substring<'a, S: fearless_simd::Simd>(
-        scanner: &'a SimdSubstringScanner<'a, S, false>,
-    ) -> SubstringRef<'a, S> {
-        SubstringRef::Exact(scanner)
-    }
-
-    #[inline(always)]
-    fn wrap_like<'a, S: fearless_simd::Simd>(
-        matcher: &'a SimdLikeMatcher<'a, S, false>,
-    ) -> LikeRef<'a, S> {
-        LikeRef::Exact(matcher)
+        RowPred::LikeExact { matcher, cp_skip }
     }
 }
 
 impl RowPredForCase<true> for RowPredCase {
     #[inline(always)]
-    fn wrap_substring<'a, S: fearless_simd::Simd>(
+    fn substring<'a, S: fearless_simd::Simd>(
         scanner: &'a SimdSubstringScanner<'a, S, true>,
-    ) -> SubstringRef<'a, S> {
-        SubstringRef::Ci(scanner)
+    ) -> RowPred<'a, S> {
+        RowPred::SubstringCi(scanner)
     }
 
     #[inline(always)]
-    fn wrap_like<'a, S: fearless_simd::Simd>(
+    fn trailing_underscores<'a, S: fearless_simd::Simd>(
+        scanner: &'a SimdSubstringScanner<'a, S, true>,
+        cp_skip: u32,
+        trailing_bytes: u32,
+        min_tail: u32,
+    ) -> RowPred<'a, S> {
+        assert!(
+            min_tail >= trailing_bytes,
+            "trailing_underscores requires min_tail >= trailing_bytes"
+        );
+        RowPred::TrailingUnderscoresCi {
+            scanner,
+            cp_skip,
+            trailing_bytes,
+            min_tail,
+        }
+    }
+
+    #[inline(always)]
+    fn like<'a, S: fearless_simd::Simd>(
         matcher: &'a SimdLikeMatcher<'a, S, true>,
-    ) -> LikeRef<'a, S> {
-        LikeRef::Ci(matcher)
+        cp_skip: u32,
+    ) -> RowPred<'a, S> {
+        RowPred::LikeCi { matcher, cp_skip }
     }
 }
 
@@ -183,8 +175,9 @@ impl<S: fearless_simd::Simd> RowPredicate for RowPred<'_, S> {
     #[inline(always)]
     fn matches(&mut self, row: &[u8]) -> bool {
         match self {
-            Self::Substring(scanner) => scanner.contains(row),
-            Self::TrailingUnderscores {
+            Self::SubstringExact(scanner) => scanner.contains(row),
+            Self::SubstringCi(scanner) => scanner.contains(row),
+            Self::TrailingUnderscoresExact {
                 scanner,
                 cp_skip,
                 trailing_bytes,
@@ -194,7 +187,18 @@ impl<S: fearless_simd::Simd> RowPredicate for RowPred<'_, S> {
                 tail.len() >= *min_tail as usize
                     && scanner.contains(&tail[..tail.len() - *trailing_bytes as usize])
             }
-            Self::Like { matcher, cp_skip } => matcher.matches(&row[*cp_skip as usize..]),
+            Self::TrailingUnderscoresCi {
+                scanner,
+                cp_skip,
+                trailing_bytes,
+                min_tail,
+            } => {
+                let tail = &row[*cp_skip as usize..];
+                tail.len() >= *min_tail as usize
+                    && scanner.contains(&tail[..tail.len() - *trailing_bytes as usize])
+            }
+            Self::LikeExact { matcher, cp_skip } => matcher.matches(&row[*cp_skip as usize..]),
+            Self::LikeCi { matcher, cp_skip } => matcher.matches(&row[*cp_skip as usize..]),
             Self::Custom(pred) => pred(row),
         }
     }
