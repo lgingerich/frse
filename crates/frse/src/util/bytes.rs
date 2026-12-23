@@ -2,7 +2,6 @@
 //! [`PrefixHashMatcher`], [`mine_branch_intervals`], linear-time Two-Way substring search, and
 //! prefix upper-bound helpers).
 
-use std::cmp::Reverse;
 use std::hash::{BuildHasher, Hasher};
 
 use fearless_simd::{Level, Simd, dispatch, mask8x16, prelude::*, u8x16};
@@ -16,17 +15,8 @@ use crate::util::{narrow, u64_to_usize};
 /// so hash tables take their slot index from the top bits.
 pub(crate) const FIBONACCI_HASH_MULTIPLIER: u32 = 0x9E37_79B1;
 
-/// Longest needle [`PreparedNeedle`] scans with a first/last-byte prefilter instead of Two-Way
-/// search, whose setup (two maximal-suffix scans of the needle) costs more than it saves on
-/// needles this short.
-const SUBSTRING_PREFILTER_LEN_MAX: usize = 4;
-
-/// [`SUBSTRING_PREFILTER_LEN_MAX`] for [`PreparedAsciiCiNeedle`]: case-folding every needle byte
-/// makes its Two-Way setup costlier, so the prefilter scan covers longer needles.
-const ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX: usize = 8;
-
 /// Minimum haystack length for [`PreparedNeedle::find`] and [`PreparedAsciiCiNeedle::find`] to
-/// dispatch into [`SimdSubstringScanner`]; shorter slices stay on SWAR/Two-Way to avoid SIMD
+/// dispatch into [`SimdSubstringScanner`]; shorter slices stay on Two-Way to avoid SIMD
 /// dispatch overhead.
 const SIMD_SUBSTRING_HAYSTACK_LEN_MIN: usize = 64;
 
@@ -34,40 +24,7 @@ const SIMD_SUBSTRING_HAYSTACK_LEN_MIN: usize = 64;
 #[inline]
 #[must_use]
 pub(crate) fn lcp_len(left: &[u8], right: &[u8]) -> usize {
-    let len_min = left.len().min(right.len());
-    let mut offset = 0usize;
-    while offset + 8 <= len_min {
-        let left_word = u64::from_le_bytes([
-            left[offset],
-            left[offset + 1],
-            left[offset + 2],
-            left[offset + 3],
-            left[offset + 4],
-            left[offset + 5],
-            left[offset + 6],
-            left[offset + 7],
-        ]);
-        let right_word = u64::from_le_bytes([
-            right[offset],
-            right[offset + 1],
-            right[offset + 2],
-            right[offset + 3],
-            right[offset + 4],
-            right[offset + 5],
-            right[offset + 6],
-            right[offset + 7],
-        ]);
-        let diff = left_word ^ right_word;
-        if diff != 0 {
-            // Floor: the first differing bit's byte is the first differing byte.
-            return offset + (diff.trailing_zeros() / u8::BITS) as usize;
-        }
-        offset += 8;
-    }
-    while offset < len_min && left[offset] == right[offset] {
-        offset += 1;
-    }
-    offset
+    lcp_len_case::<false>(left, right)
 }
 
 /// Choose a sampling stride coprime to `2, 3, 5` so periodic multi-format columns never alias.
@@ -345,14 +302,13 @@ pub(crate) struct PrefixHashMatcher {
     buckets: Vec<u16>,
     next: Vec<u16>,
     head4: Vec<u32>,
-    short_ids: Vec<u16>,
     mask: u32,
     disc_off: u32,
     min_long_len: u32,
 }
 
 impl PrefixHashMatcher {
-    /// Build a longest-prefix index over `0..count` where `get(i)` yields prefix `i`.
+    /// Build a longest-prefix index over `0..count` where every `get(i)` has length `>= 4`.
     #[must_use]
     pub(crate) fn build<'a>(count: usize, get: impl Fn(usize) -> &'a [u8]) -> Self {
         if count == 0 {
@@ -362,27 +318,19 @@ impl PrefixHashMatcher {
             count < usize::from(u16::MAX),
             "PrefixHashMatcher stores u16 indices with u16::MAX as empty sentinel"
         );
-        let mut long_ids: Vec<usize> = Vec::new();
-        let mut short_ids: Vec<u16> = Vec::new();
-        for i in 0..count {
-            if get(i).len() >= 4 {
-                long_ids.push(i);
-            } else {
-                short_ids.push(narrow(i));
-            }
-        }
-        short_ids.sort_unstable_by_key(|&id| Reverse(get(usize::from(id)).len()));
-        if long_ids.is_empty() {
-            return Self {
-                short_ids,
-                ..Self::default()
-            };
-        }
-        let first = get(long_ids[0]);
+        let first = get(0);
+        assert!(
+            first.len() >= 4,
+            "PrefixHashMatcher requires prefixes of length >= 4"
+        );
         let mut min_long_len = first.len();
         let mut common = first.len();
-        for &pi in &long_ids[1..] {
-            let p = get(pi);
+        for i in 1..count {
+            let p = get(i);
+            assert!(
+                p.len() >= 4,
+                "PrefixHashMatcher requires prefixes of length >= 4"
+            );
             min_long_len = min_long_len.min(p.len());
             if common > 0 {
                 common = common.min(lcp_len(first, p));
@@ -393,20 +341,21 @@ impl PrefixHashMatcher {
         } else {
             0
         };
-        let num_buckets = (long_ids.len() * 4).next_power_of_two().max(64);
+        let num_buckets = (count * 4).next_power_of_two().max(64);
         let mask: u32 = narrow(num_buckets - 1);
         let mut buckets = vec![u16::MAX; num_buckets];
         let mut next = vec![u16::MAX; count];
         let mut head4 = vec![0u32; count];
-        for &pi in &long_ids {
+        let mut ids: Vec<usize> = (0..count).collect();
+        for &pi in &ids {
             let chunk = *get(pi)[disc_off..]
                 .first_chunk::<4>()
                 .expect("disc_off + 4 <= min_long_len");
             head4[pi] = u32::from_le_bytes(chunk);
         }
         // Insert shortest first so prepending puts longest prefixes at bucket heads.
-        long_ids.sort_unstable_by_key(|&pi| get(pi).len());
-        for pi in long_ids {
+        ids.sort_unstable_by_key(|&pi| get(pi).len());
+        for pi in ids {
             let slot = (mix_head4(head4[pi]) & mask) as usize;
             next[pi] = buckets[slot];
             buckets[slot] = narrow(pi);
@@ -415,7 +364,6 @@ impl PrefixHashMatcher {
             buckets,
             next,
             head4,
-            short_ids,
             mask,
             disc_off: narrow(disc_off),
             min_long_len: narrow(min_long_len),
@@ -442,7 +390,7 @@ impl PrefixHashMatcher {
     #[inline(always)]
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.buckets.is_empty() && self.short_ids.is_empty()
+        self.buckets.is_empty()
     }
 
     /// Return `Some((prefix_len, prefix_idx))` for the longest prefix matching the start of `row`.
@@ -453,32 +401,23 @@ impl PrefixHashMatcher {
         row: &[u8],
         get: impl Fn(usize) -> &'a [u8],
     ) -> Option<(usize, usize)> {
-        if !self.buckets.is_empty() && row.len() >= self.min_long_len as usize {
-            let off = self.disc_off as usize;
-            if let Some(chunk) = row.get(off..).and_then(|s| s.first_chunk::<4>()) {
-                let h4 = u32::from_le_bytes(*chunk);
-                let slot = (mix_head4(h4) & self.mask) as usize;
-                let mut idx = self.buckets[slot];
-                while idx != u16::MAX {
-                    let pi = usize::from(idx);
-                    if self.head4[pi] == h4 {
-                        let p = get(pi);
-                        if row.len() >= p.len() && row[..p.len()] == *p {
-                            return Some((p.len(), pi));
-                        }
-                    }
-                    idx = self.next[pi];
-                }
-            }
+        if self.buckets.is_empty() || row.len() < self.min_long_len as usize {
+            return None;
         }
-        if !self.short_ids.is_empty() {
-            for &id in &self.short_ids {
-                let pi = usize::from(id);
+        let off = self.disc_off as usize;
+        let chunk = row.get(off..)?.first_chunk::<4>()?;
+        let h4 = u32::from_le_bytes(*chunk);
+        let slot = (mix_head4(h4) & self.mask) as usize;
+        let mut idx = self.buckets[slot];
+        while idx != u16::MAX {
+            let pi = usize::from(idx);
+            if self.head4[pi] == h4 {
                 let p = get(pi);
                 if row.len() >= p.len() && row[..p.len()] == *p {
                     return Some((p.len(), pi));
                 }
             }
+            idx = self.next[pi];
         }
         None
     }
@@ -508,26 +447,20 @@ impl PrefixHashMatcher {
 enum TwoWayStrategy {
     Empty,
     Single { byte: u8 },
-    Short { first: u8, last: u8 },
     TwoWayPeriodic { split: u64, period: u64 },
     TwoWayAperiodic { split: u64, shift: u64 },
 }
 
 impl TwoWayStrategy {
     #[inline]
-    fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8], prefilter_len_max: usize) -> Self {
+    fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
         let needle_len = needle.len();
         if needle_len == 0 {
             return Self::Empty;
         }
-        let first = norm_byte::<IGNORE_ASCII_CASE>(needle[0]);
         if needle_len == 1 {
-            return Self::Single { byte: first };
-        }
-        if needle_len <= prefilter_len_max {
-            return Self::Short {
-                first,
-                last: norm_byte::<IGNORE_ASCII_CASE>(needle[needle_len - 1]),
+            return Self::Single {
+                byte: norm_byte::<IGNORE_ASCII_CASE>(needle[0]),
             };
         }
         let (split_forward, period_forward) =
@@ -554,57 +487,6 @@ impl TwoWayStrategy {
                 shift: narrow(shift),
             }
         }
-    }
-}
-
-/// SWAR 8-byte-at-a-time byte search (exact when `!CASE_FOLD`, or ASCII-letter folded when
-/// `CASE_FOLD` and `needle` is in `b'a'..=b'z'`, since `(b | 0x20) == needle` matches iff `b` is
-/// that uppercase or lowercase ASCII letter).
-#[inline(always)]
-fn find_byte_swar_inner<const CASE_FOLD: bool>(haystack: &[u8], needle: u8) -> Option<usize> {
-    let matches_byte = |b: u8| {
-        if CASE_FOLD {
-            (b | 0x20) == needle
-        } else {
-            b == needle
-        }
-    };
-    if haystack.len() < 16 {
-        return haystack.iter().position(|&b| matches_byte(b));
-    }
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    const CASE_BIT: u64 = 0x2020_2020_2020_2020;
-    let broadcast = u64::from(needle) * LO;
-    let (chunks, remainder) = haystack.as_chunks::<8>();
-    for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let word = u64::from_le_bytes(*chunk);
-        let xor = (if CASE_FOLD { word | CASE_BIT } else { word }) ^ broadcast;
-        let has_zero = xor.wrapping_sub(LO) & !xor & HI;
-        if has_zero != 0 {
-            return Some(chunk_idx * 8 + (has_zero.trailing_zeros() as usize >> 3));
-        }
-    }
-    let tail_offset = chunks.len() * 8;
-    remainder
-        .iter()
-        .position(|&b| matches_byte(b))
-        .map(|rel| tail_offset + rel)
-}
-
-/// SWAR 8-byte-at-a-time exact byte search with zero SIMD dispatch overhead.
-#[inline]
-fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
-    find_byte_swar_inner::<false>(haystack, needle)
-}
-
-/// 8-byte SWAR ASCII case-insensitive byte search (`lower_needle` must already be ASCII-lowercased).
-#[inline]
-fn find_byte_swar_ci(haystack: &[u8], lower_needle: u8) -> Option<usize> {
-    if !lower_needle.is_ascii_lowercase() {
-        find_byte_swar_inner::<false>(haystack, lower_needle)
-    } else {
-        find_byte_swar_inner::<true>(haystack, lower_needle)
     }
 }
 
@@ -653,14 +535,9 @@ impl NeedlePlan {
     #[inline]
     #[must_use]
     pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
-        let strategy = if IGNORE_ASCII_CASE {
-            TwoWayStrategy::new::<true>(needle, ASCII_CI_SUBSTRING_PREFILTER_LEN_MAX)
-        } else {
-            TwoWayStrategy::new::<false>(needle, SUBSTRING_PREFILTER_LEN_MAX)
-        };
         Self {
             second_offset: simd_second_offset::<IGNORE_ASCII_CASE>(needle),
-            strategy,
+            strategy: TwoWayStrategy::new::<IGNORE_ASCII_CASE>(needle),
         }
     }
 }
@@ -773,43 +650,6 @@ impl<const IGNORE_ASCII_CASE: bool> AsRef<[u8]> for PreparedSubstring<'_, IGNORE
 }
 
 #[inline]
-fn find_short_with_strategy<const IGNORE_ASCII_CASE: bool>(
-    haystack: &[u8],
-    needle: &[u8],
-    first: u8,
-    last: u8,
-) -> Option<usize> {
-    let needle_len = needle.len();
-    let position_max = haystack.len() - needle_len;
-    if IGNORE_ASCII_CASE {
-        let mut position = 0usize;
-        while position <= position_max {
-            let rel = find_byte_swar_ci(&haystack[position..=position_max], first)?;
-            position += rel;
-            if haystack[position + needle_len - 1].to_ascii_lowercase() == last
-                && haystack[position..position + needle_len].eq_ignore_ascii_case(needle)
-            {
-                return Some(position);
-            }
-            position += 1;
-        }
-    } else {
-        let mut position = 0usize;
-        while position <= position_max {
-            let rel = find_byte_swar(&haystack[position..=position_max], first)?;
-            position += rel;
-            if haystack[position + needle_len - 1] == last
-                && haystack[position..position + needle_len] == *needle
-            {
-                return Some(position);
-            }
-            position += 1;
-        }
-    }
-    None
-}
-
-#[inline]
 fn find_with_strategy<const IGNORE_ASCII_CASE: bool>(
     haystack: &[u8],
     needle: &[u8],
@@ -817,16 +657,9 @@ fn find_with_strategy<const IGNORE_ASCII_CASE: bool>(
 ) -> Option<usize> {
     match strategy {
         TwoWayStrategy::Empty => Some(0),
-        TwoWayStrategy::Single { byte } => {
-            if IGNORE_ASCII_CASE {
-                find_byte_swar_ci(haystack, byte)
-            } else {
-                find_byte_swar(haystack, byte)
-            }
-        }
-        TwoWayStrategy::Short { first, last } => {
-            find_short_with_strategy::<IGNORE_ASCII_CASE>(haystack, needle, first, last)
-        }
+        TwoWayStrategy::Single { byte } => haystack
+            .iter()
+            .position(|&b| norm_byte::<IGNORE_ASCII_CASE>(b) == byte),
         TwoWayStrategy::TwoWayPeriodic { split, period } => {
             find_substring_two_way::<IGNORE_ASCII_CASE, true>(
                 haystack,
@@ -1013,13 +846,11 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         VerifyStep::Continue
     }
 
-    /// Scan `haystack` in 64-byte SIMD chunks for a single-byte needle (`self.needle.len() == 1`),
-    /// invoking `on_hit_block(chunk_offset, mask64)` for each block with at least one match.
     #[inline(always)]
-    pub(crate) fn scan_single_blocks64(
+    fn scan_single_blocks64_until(
         &self,
         haystack: &[u8],
-        mut on_hit_block: impl FnMut(usize, u64),
+        mut on_hit_block: impl FnMut(usize, u64) -> bool,
     ) {
         assert_eq!(
             self.needle.len(),
@@ -1032,16 +863,18 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq1 = self.eq_first_16(&chunk[16..32]);
             let eq2 = self.eq_first_16(&chunk[32..48]);
             let eq3 = self.eq_first_16(&chunk[48..64]);
-            if ((eq0 | eq1) | (eq2 | eq3)).any_true() {
-                on_hit_block(ci * 64, pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3));
+            if ((eq0 | eq1) | (eq2 | eq3)).any_true()
+                && on_hit_block(ci * 64, pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3))
+            {
+                return;
             }
         }
         let mut pos = chunks64.len() * 64;
         let (chunks16, tail) = rem64.as_chunks::<16>();
         for chunk in chunks16 {
             let eq = self.eq_first_16(chunk);
-            if eq.any_true() {
-                on_hit_block(pos, eq.to_bitmask() & 0xFFFF);
+            if eq.any_true() && on_hit_block(pos, eq.to_bitmask() & 0xFFFF) {
+                return;
             }
             pos += 16;
         }
@@ -1053,40 +886,33 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
                 }
             }
             if mask != 0 {
-                on_hit_block(pos, mask);
+                let _ = on_hit_block(pos, mask);
             }
         }
     }
 
+    /// Scan `haystack` in 64-byte SIMD chunks for a single-byte needle (`self.needle.len() == 1`),
+    /// invoking `on_hit_block(chunk_offset, mask64)` for each block with at least one match.
+    #[inline(always)]
+    pub(crate) fn scan_single_blocks64(
+        &self,
+        haystack: &[u8],
+        mut on_hit_block: impl FnMut(usize, u64),
+    ) {
+        self.scan_single_blocks64_until(haystack, |off, mask| {
+            on_hit_block(off, mask);
+            false
+        });
+    }
+
     #[inline(always)]
     fn find_single(&self, haystack: &[u8]) -> Option<usize> {
-        let (chunks64, rem64) = haystack.as_chunks::<64>();
-        for (ci, chunk) in chunks64.iter().enumerate() {
-            let eq0 = self.eq_first_16(&chunk[0..16]);
-            let eq1 = self.eq_first_16(&chunk[16..32]);
-            let eq2 = self.eq_first_16(&chunk[32..48]);
-            let eq3 = self.eq_first_16(&chunk[48..64]);
-            if ((eq0 | eq1) | (eq2 | eq3)).any_true() {
-                let mask = pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3);
-                return Some(ci * 64 + mask.trailing_zeros() as usize);
-            }
-        }
-        let mut pos = chunks64.len() * 64;
-        let (chunks16, tail) = rem64.as_chunks::<16>();
-        for chunk in chunks16 {
-            let eq = self.eq_first_16(chunk);
-            if eq.any_true() {
-                let mask = eq.to_bitmask() & 0xFFFF;
-                return Some(pos + mask.trailing_zeros() as usize);
-            }
-            pos += 16;
-        }
-        for (i, &b) in tail.iter().enumerate() {
-            if Self::normalize(b) == self.first {
-                return Some(pos + i);
-            }
-        }
-        None
+        let mut hit = None;
+        self.scan_single_blocks64_until(haystack, |off, mask| {
+            hit = Some(off + mask.trailing_zeros() as usize);
+            true
+        });
+        hit
     }
 
     #[inline(always)]
@@ -1412,33 +1238,35 @@ pub(crate) fn slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) 
 
 #[inline(always)]
 pub(crate) fn lcp_len_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> usize {
-    if IGNORE_ASCII_CASE {
-        let len_min = a.len().min(b.len());
-        let mut offset = 0usize;
-        while offset + 8 <= len_min {
-            let aw = ascii_lower_word(u64::from_le_bytes(
-                *a[offset..]
-                    .first_chunk::<8>()
-                    .expect("offset + 8 <= len_min"),
-            ));
-            let bw = ascii_lower_word(u64::from_le_bytes(
-                *b[offset..]
-                    .first_chunk::<8>()
-                    .expect("offset + 8 <= len_min"),
-            ));
-            let diff = aw ^ bw;
-            if diff != 0 {
-                return offset + (diff.trailing_zeros() / u8::BITS) as usize;
-            }
-            offset += 8;
+    let len_min = a.len().min(b.len());
+    let mut offset = 0usize;
+    while offset + 8 <= len_min {
+        let mut aw = u64::from_le_bytes(
+            *a[offset..]
+                .first_chunk::<8>()
+                .expect("offset + 8 <= len_min"),
+        );
+        let mut bw = u64::from_le_bytes(
+            *b[offset..]
+                .first_chunk::<8>()
+                .expect("offset + 8 <= len_min"),
+        );
+        if IGNORE_ASCII_CASE {
+            aw = ascii_lower_word(aw);
+            bw = ascii_lower_word(bw);
         }
-        while offset < len_min && a[offset].eq_ignore_ascii_case(&b[offset]) {
-            offset += 1;
+        let diff = aw ^ bw;
+        if diff != 0 {
+            return offset + (diff.trailing_zeros() / u8::BITS) as usize;
         }
-        offset
-    } else {
-        lcp_len(a, b)
+        offset += 8;
     }
+    while offset < len_min
+        && norm_byte::<IGNORE_ASCII_CASE>(a[offset]) == norm_byte::<IGNORE_ASCII_CASE>(b[offset])
+    {
+        offset += 1;
+    }
+    offset
 }
 
 /// Maximal right-branching LCP interval `[start..end)` of shared length `height` inside
@@ -1950,15 +1778,13 @@ mod tests {
     }
 
     #[test]
-    fn prefix_hash_matcher_disc_off_nested_and_short_prefixes() {
-        // Shared `"https://"` prefix exercises `disc_off = 8` alongside nested and short prefixes.
-        let prefixes: [&[u8]; 6] = [
+    fn prefix_hash_matcher_disc_off_and_nested_prefixes() {
+        // Shared `"https://"` prefix exercises `disc_off = 8` alongside nested prefixes.
+        let prefixes: [&[u8]; 4] = [
             b"https://alpha.example.com/",
             b"https://alpha.example.com/api/v2/",
             b"https://bravo.example.com/",
             b"https://charlie.example.com/",
-            b"NA",
-            b"X",
         ];
         let matcher = PrefixHashMatcher::from_slices(&prefixes);
         assert_eq!(matcher.disc_off, 8);
@@ -1974,8 +1800,6 @@ mod tests {
             matcher.match_slices(b"https://bravo.example.com/index", &prefixes),
             Some((prefixes[2].len(), 2))
         );
-        assert_eq!(matcher.match_slices(b"NA_value", &prefixes), Some((2, 4)));
-        assert_eq!(matcher.match_slices(b"XYZ", &prefixes), Some((1, 5)));
         assert_eq!(matcher.match_slices(b"unmatched", &prefixes), None);
     }
 
@@ -2023,25 +1847,27 @@ mod tests {
     }
 
     #[test]
-    fn swar_ascii_ci_find_and_lcp_match_scalar_across_all_bytes() {
+    fn ascii_ci_single_find_and_lcp_match_scalar_across_all_bytes() {
         let all_bytes: Vec<u8> = (0u8..=255).collect();
         for target in 0u8..=255 {
+            let needle = [target];
             let lower = target.to_ascii_lowercase();
             let expected = all_bytes
                 .iter()
                 .position(|&b| b.to_ascii_lowercase() == lower);
             assert_eq!(
-                find_byte_swar_ci(&all_bytes, lower),
+                PreparedAsciiCiNeedle::new(&needle).find(&all_bytes),
                 expected,
                 "target={target}"
             );
+            let ci_a = PreparedAsciiCiNeedle::new(b"a");
             for len in [0usize, 1, 7, 8, 15, 16, 17, 24, 31, 32] {
                 let mut hay = vec![b'-'; len];
-                assert_eq!(find_byte_swar_ci(&hay, b'a'), None);
+                assert_eq!(ci_a.find(&hay), None);
                 if len > 0 {
                     for pos in [0, len / 2, len - 1] {
                         hay[pos] = b'A';
-                        assert_eq!(find_byte_swar_ci(&hay, b'a'), Some(pos));
+                        assert_eq!(ci_a.find(&hay), Some(pos));
                         hay[pos] = b'-';
                     }
                 }
