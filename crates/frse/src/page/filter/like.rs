@@ -300,26 +300,9 @@ impl PageScan<'_> {
                 self.probe_contains_decoded::<false>(fp, lit, [(s0, e0), (s1, e1)], scratch)?
             }
         } else {
-            let mut hits = 0usize;
-            let mut rows = 0usize;
-            for (ps, pe) in [(s0, e0), (s1, e1)] {
-                let pscan = PageScan {
-                    page: self.page,
-                    scope: FilterScope {
-                        selection_mask: None,
-                        start: ps,
-                        end: pe,
-                    },
-                    ignore_ascii_case: self.ignore_ascii_case,
-                };
-                pscan.contains(lit, scratch)?;
-                hits += scratch
-                    .iter()
-                    .map(|w| w.count_ones() as usize)
-                    .sum::<usize>();
-                rows += (pe - ps) as usize;
-            }
-            (hits, rows)
+            self.run_probe_windows(fp, [(s0, e0), (s1, e1)], scratch, |fscan, out| {
+                fscan.filter_contains(lit, self.ignore_ascii_case, out)
+            })?
         };
         Ok(probe_hits.saturating_mul(4) > probe_rows.saturating_mul(3))
     }

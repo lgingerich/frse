@@ -517,76 +517,83 @@ impl FramedScan<'_> {
         self.filter_symbol_untiled(simd, (lens, plens), (symbol_table, payload), out, matcher)
     }
 
+    #[inline(always)]
+    fn scan_framed_padded_groups<
+        S: fearless_simd::Simd,
+        const D16_PAD: usize,
+        const DIR_PAD: usize,
+    >(
+        self,
+        (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
+        (out, matcher): (&mut [u64], &mut SimdRowMatcher<'_, S>),
+        mut unpack_group_offs: impl FnMut(usize, &mut [usize; PACKED_GROUP_SIZE + 1]),
+        mut decode_d16: impl FnMut(Range<usize>, &mut [u8]),
+        mut decode_direct: impl FnMut(Range<usize>, &mut [u8], usize),
+    ) {
+        let cp = self.fp.const_prefix();
+        let mut gbuf = GroupLens::new();
+        let mut offs = [0usize; PACKED_GROUP_SIZE + 1];
+        if let Some(plens) = plens {
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let glen = gbuf.unpack(g, lens, Some(plens));
+                unpack_group_offs(g, &mut offs);
+                *out_word =
+                    matcher.scan_delta16_word::<D16_PAD>(active, glen, cp, &gbuf, |lane, dst| {
+                        decode_d16(offs[lane]..offs[lane + 1], dst)
+                    });
+            }
+            return;
+        }
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let cand = unpack_group_and_filter_len(lens, matcher.lens, g, active, &mut gbuf.rlens);
+            if cand == 0 {
+                continue;
+            }
+            unpack_group_offs(g, &mut offs);
+            *out_word = matcher.scan_direct_padded_word::<DIR_PAD>(
+                cand,
+                &gbuf.rlens,
+                cp,
+                |lane, dst, body_len| decode_direct(offs[lane]..offs[lane + 1], dst, body_len),
+            );
+        }
+    }
+
     #[inline(never)]
     fn filter_symbol_untiled<S: fearless_simd::Simd>(
         self,
         simd: S,
-        (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
+        lens_plens: (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
         (symbol_table, payload): (SectionSpan, SectionSpan),
         out: &mut [u64],
         matcher: &mut SimdRowMatcher<'_, S>,
     ) -> Result<(), FrseError> {
         let sym_view = self.fp.symbol_view(payload)?;
-        let cp = self.fp.const_prefix();
         self.fp.with_symbol_table(symbol_table, |table| {
             simd.vectorize(
                 #[inline(always)]
                 || {
-                    let mut gbuf = GroupLens::new();
-                    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-                    if let Some(plens) = plens {
-                        for (g, out_word) in self.groups(out) {
-                            let active = self.active_word(g);
-                            if active == 0 {
-                                continue;
-                            }
-                            let glen = gbuf.unpack(g, lens, Some(plens));
-                            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                            *out_word = matcher.scan_delta16_word::<{ PHRASE_LEN_MAX as usize }>(
-                                active,
-                                glen,
-                                cp,
-                                &gbuf,
-                                |lane, dst| {
-                                    let _ = table.decode_random_access_tokens(
-                                        sym_view.stream,
-                                        tok_offs[lane]..tok_offs[lane + 1],
-                                        dst,
-                                    );
-                                },
-                            );
-                        }
-                        return;
-                    }
-                    for (g, out_word) in self.groups(out) {
-                        let active = self.active_word(g);
-                        if active == 0 {
-                            continue;
-                        }
-                        let cand = unpack_group_and_filter_len(
-                            lens,
-                            matcher.lens,
-                            g,
-                            active,
-                            &mut gbuf.rlens,
-                        );
-                        if cand == 0 {
-                            continue;
-                        }
-                        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                        *out_word = matcher.scan_direct_padded_word::<{ PHRASE_LEN_MAX as usize }>(
-                            cand,
-                            &gbuf.rlens,
-                            cp,
-                            |lane, dst, _| {
-                                let _ = table.decode_random_access_tokens(
-                                    sym_view.stream,
-                                    tok_offs[lane]..tok_offs[lane + 1],
-                                    dst,
-                                );
-                            },
-                        );
-                    }
+                    self.scan_framed_padded_groups::<_, { PHRASE_LEN_MAX as usize }, { PHRASE_LEN_MAX as usize }>(
+                        lens_plens,
+                        (out, matcher),
+                        |g, offs| {
+                            let _ = sym_view.unpack_group_tok_offsets(g, offs);
+                        },
+                        |span, dst| {
+                            let _ = table.decode_random_access_tokens(sym_view.stream, span, dst);
+                        },
+                        |span, dst, _| {
+                            let _ = table.decode_random_access_tokens(sym_view.stream, span, dst);
+                        },
+                    );
                 },
             );
         });
@@ -597,57 +604,24 @@ impl FramedScan<'_> {
     fn filter_row_lz<S: fearless_simd::Simd>(
         self,
         simd: S,
-        (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
+        lens_plens: (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
         payload: SectionSpan,
         out: &mut [u64],
         matcher: &mut SimdRowMatcher<'_, S>,
     ) -> Result<(), FrseError> {
         let lz_view = self.fp.row_lz_view(payload)?;
-        let cp = self.fp.const_prefix();
         simd.vectorize(
             #[inline(always)]
             || {
-                let mut gbuf = GroupLens::new();
-                let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
-                if let Some(plens) = plens {
-                    for (g, out_word) in self.groups(out) {
-                        let active = self.active_word(g);
-                        if active == 0 {
-                            continue;
-                        }
-                        let glen = gbuf.unpack(g, lens, Some(plens));
-                        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-                        *out_word =
-                            matcher.scan_delta16_word::<0>(active, glen, cp, &gbuf, |lane, dst| {
-                                lz_view.decode_span(comp_offs[lane]..comp_offs[lane + 1], dst);
-                            });
-                    }
-                    return;
-                }
-                for (g, out_word) in self.groups(out) {
-                    let active = self.active_word(g);
-                    if active == 0 {
-                        continue;
-                    }
-                    let cand =
-                        unpack_group_and_filter_len(lens, matcher.lens, g, active, &mut gbuf.rlens);
-                    if cand == 0 {
-                        continue;
-                    }
-                    let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-                    *out_word = matcher.scan_direct_padded_word::<ROW_LZ_DECODE_PAD>(
-                        cand,
-                        &gbuf.rlens,
-                        cp,
-                        |lane, dst, body_len| {
-                            lz_view.decode_span_padded(
-                                comp_offs[lane]..comp_offs[lane + 1],
-                                dst,
-                                body_len,
-                            );
-                        },
-                    );
-                }
+                self.scan_framed_padded_groups::<_, 0, ROW_LZ_DECODE_PAD>(
+                    lens_plens,
+                    (out, matcher),
+                    |g, offs| {
+                        let _ = lz_view.unpack_group_offsets(g, offs);
+                    },
+                    |span, dst| lz_view.decode_span(span, dst),
+                    |span, dst, body_len| lz_view.decode_span_padded(span, dst, body_len),
+                );
             },
         );
         Ok(())
@@ -691,87 +665,52 @@ impl FramedScan<'_> {
         Ok(())
     }
 
-    pub(super) fn filter_eq_direct_row_lz(
+    pub(super) fn filter_prefix_or_eq_direct_row_lz<const EXACT: bool>(
         self,
         payload: SectionSpan,
-        target_len: u32,
-        body_needle: &[u8],
+        min_or_exact_len: u32,
+        body_target: &[u8],
         ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let probe_len = body_needle.len().min(64);
-        let mut prefix_buf = [0u8; 64];
-        let mut full_buf = Vec::new();
-        self.scan_direct_row_lz_groups(
-            payload,
-            LenRange::exact(target_len),
-            out,
-            |lz_view, span, _| {
-                let _ = lz_view.decode_span_prefix(span.clone(), &mut prefix_buf[..probe_len]);
-                if !bytes_eq(
-                    &prefix_buf[..probe_len],
-                    &body_needle[..probe_len],
-                    ignore_ascii_case,
-                ) {
-                    return false;
-                }
-                if body_needle.len() <= probe_len {
-                    return true;
-                }
-                if full_buf.len() < body_needle.len() + ROW_LZ_DECODE_PAD {
-                    full_buf.resize(body_needle.len() + ROW_LZ_DECODE_PAD, 0);
-                }
-                lz_view.decode_span_padded(span, &mut full_buf, body_needle.len());
-                bytes_eq(
-                    &full_buf[..body_needle.len()],
-                    body_needle,
-                    ignore_ascii_case,
-                )
-            },
-        )
-    }
-
-    pub(super) fn filter_starts_with_direct_row_lz(
-        self,
-        payload: SectionSpan,
-        min_len: u32,
-        body_prefix: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let probe_len = body_prefix.len().min(64);
+        let len_range = if EXACT {
+            LenRange::exact(min_or_exact_len)
+        } else {
+            LenRange {
+                min: min_or_exact_len,
+                max_incl: u32::MAX,
+            }
+        };
+        let probe_len = body_target.len().min(64);
         let mut probe_buf = [0u8; 64];
         let mut full_buf = Vec::new();
-        self.scan_direct_row_lz_groups(
-            payload,
-            LenRange {
-                min: min_len,
-                max_incl: u32::MAX,
-            },
-            out,
-            |lz_view, span, _| {
-                let _ = lz_view.decode_span_prefix(span.clone(), &mut probe_buf[..probe_len]);
-                if !bytes_eq(
-                    &probe_buf[..probe_len],
-                    &body_prefix[..probe_len],
-                    ignore_ascii_case,
-                ) {
-                    return false;
-                }
-                if body_prefix.len() <= probe_len {
-                    return true;
-                }
-                if full_buf.len() < body_prefix.len() {
-                    full_buf.resize(body_prefix.len(), 0);
-                }
-                let _ = lz_view.decode_span_prefix(span, &mut full_buf[..body_prefix.len()]);
-                bytes_eq(
-                    &full_buf[..body_prefix.len()],
-                    body_prefix,
-                    ignore_ascii_case,
-                )
-            },
-        )
+        self.scan_direct_row_lz_groups(payload, len_range, out, |lz_view, span, _| {
+            let _ = lz_view.decode_span_prefix(span.clone(), &mut probe_buf[..probe_len]);
+            if !bytes_eq(
+                &probe_buf[..probe_len],
+                &body_target[..probe_len],
+                ignore_ascii_case,
+            ) {
+                return false;
+            }
+            if body_target.len() <= probe_len {
+                return true;
+            }
+            let need = body_target.len() + if EXACT { ROW_LZ_DECODE_PAD } else { 0 };
+            if full_buf.len() < need {
+                full_buf.resize(need, 0);
+            }
+            if EXACT {
+                lz_view.decode_span_padded(span, &mut full_buf, body_target.len());
+            } else {
+                let _ = lz_view.decode_span_prefix(span, &mut full_buf[..body_target.len()]);
+            }
+            bytes_eq(
+                &full_buf[..body_target.len()],
+                body_target,
+                ignore_ascii_case,
+            )
+        })
     }
 
     pub(super) fn filter_between_direct_row_lz(

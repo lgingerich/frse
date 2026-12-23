@@ -350,71 +350,27 @@ impl NfaFilter {
             & 0xFFFF;
     }
 
-    /// Verify a candidate anchor token at `anchor_idx` in `compressed` (`U8`), returning the exact
-    /// token offset where a match completes if one exists in its `[anchor - k .. anchor + m - k)`
-    /// window.
-    #[cold]
-    #[inline(never)]
-    fn verify_u8_anchor(
-        &self,
-        nfa_masks: &[u64; 256],
-        start_flags: &[u8; 256],
-        compressed: &[u8],
-        anchor_idx: usize,
-    ) -> Option<usize> {
-        let code = usize::from(compressed[anchor_idx]);
-        let anchor_flags = start_flags[code];
-        if (anchor_flags & START_MASK) >= START_HIT {
-            return Some(anchor_idx);
+    #[inline(always)]
+    fn read_tok<const IS_U8: bool, const N: usize>(payload: &[u8], idx: usize) -> usize {
+        if IS_U8 {
+            usize::from(payload[idx])
+        } else {
+            read_u12_token(payload, idx) & (N - 1)
         }
-        // L1d neighbor pruning: if `anchor_code` cannot start a match from state 0 (`START_NONE`)
-        // and the preceding token cannot exit with non-zero state, no match can pass through here.
-        if (anchor_flags & START_MASK) == START_NONE
-            && (anchor_idx == 0
-                || (start_flags[usize::from(compressed[anchor_idx - 1])] & EXIT_NONZERO_FLAG) == 0)
-        {
-            return None;
-        }
-        if (anchor_flags & FINISH_FLAG) == 0 && anchor_idx + 1 >= compressed.len() {
-            return None;
-        }
-        let k = usize::from(self.anchor_pos);
-        let m = usize::from(self.pattern_len);
-        let floor = anchor_idx.saturating_sub(k);
-        let mut win_start = anchor_idx;
-        while win_start > floor
-            && (start_flags[usize::from(compressed[win_start - 1])] & EXIT_NONZERO_FLAG) != 0
-        {
-            win_start -= 1;
-        }
-        let win_end = (anchor_idx + m - k).min(compressed.len());
-        let mut state = 0u32;
-        let mut hit = 0u32;
-        for (rel, &b) in compressed[win_start..win_end].iter().enumerate() {
-            Self::step(nfa_masks[usize::from(b)], &mut state, &mut hit);
-            if hit != 0 {
-                return Some(win_start + rel);
-            }
-            if win_start + rel >= anchor_idx && state == 0 {
-                return None;
-            }
-        }
-        None
     }
 
-    /// Verify a candidate anchor token at `anchor_idx` in `payload` (`U12`), returning the exact
-    /// token index where a match completes if one exists in its `[anchor - k .. anchor + m - k)`
-    /// window clamped to `token_start..token_end`.
+    /// Verify a candidate anchor token at `anchor_idx` (`U8` or `U12`), returning the exact token
+    /// index where a match completes if one exists in `[anchor - k .. anchor + m - k)` clamped to
+    /// `token_start..token_end`.
     #[cold]
     #[inline(never)]
-    fn verify_u12_anchor<const N: usize>(
+    fn verify_anchor<const IS_U8: bool, const N: usize>(
         &self,
         (nfa_masks, start_flags): (&[u64; N], &[u8; N]),
         payload: &[u8],
         (token_start, token_end): (usize, usize),
         (anchor_idx, anchor_code): (usize, usize),
     ) -> Option<usize> {
-        let mask = N - 1;
         let anchor_flags = start_flags[anchor_code];
         if (anchor_flags & START_MASK) >= START_HIT {
             return Some(anchor_idx);
@@ -423,7 +379,7 @@ impl NfaFilter {
         // that `anchor_idx - 1` cannot produce, or needs a following token that does not exist.
         if (anchor_flags & START_MASK) == START_NONE
             && (anchor_idx == token_start
-                || (start_flags[read_u12_token(payload, anchor_idx - 1) & mask]
+                || (start_flags[Self::read_tok::<IS_U8, N>(payload, anchor_idx - 1)]
                     & EXIT_NONZERO_FLAG)
                     == 0)
         {
@@ -437,7 +393,8 @@ impl NfaFilter {
         let floor = anchor_idx.saturating_sub(k).max(token_start);
         let mut win_start = anchor_idx;
         while win_start > floor
-            && (start_flags[read_u12_token(payload, win_start - 1) & mask] & EXIT_NONZERO_FLAG) != 0
+            && (start_flags[Self::read_tok::<IS_U8, N>(payload, win_start - 1)] & EXIT_NONZERO_FLAG)
+                != 0
         {
             win_start -= 1;
         }
@@ -445,7 +402,7 @@ impl NfaFilter {
         let mut state = 0u32;
         let mut hit = 0u32;
         for ti in win_start..win_end {
-            let code = read_u12_token(payload, ti) & mask;
+            let code = Self::read_tok::<IS_U8, N>(payload, ti);
             Self::step(nfa_masks[code], &mut state, &mut hit);
             if hit != 0 {
                 return Some(ti);
@@ -457,18 +414,45 @@ impl NfaFilter {
         None
     }
 
+    /// Verify every candidate anchor bit set in `bits` (relative to `tok_base`).
+    #[inline(always)]
+    fn verify_bits<const IS_U8: bool, const N: usize, const CHECK_FLAG: bool>(
+        &self,
+        tables: (&[u64; N], &[u8; N]),
+        payload: &[u8],
+        bounds: (usize, usize),
+        tok_base: usize,
+        mut bits: u64,
+    ) -> Option<usize> {
+        let start_flags = tables.1;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let ti = tok_base + tz;
+            let code = Self::read_tok::<IS_U8, N>(payload, ti);
+            if (!CHECK_FLAG || (start_flags[code] & ANCHOR_FLAG) != 0)
+                && let Some(hit) =
+                    self.verify_anchor::<IS_U8, N>(tables, payload, bounds, (ti, code))
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     /// Core 32B/16B SIMD anchor-skip loop for `U8`, specialized on `anchor_mask` so there is zero
     /// enum dispatch inside the hot SIMD loop and zero scalar tail when `len >= 16`.
     #[inline(always)]
     fn scan_u8_anchor_loop<S: Simd>(
         &self,
         simd: S,
-        (nfa_masks, start_flags): (&[u64; 256], &[u8; 256]),
+        tables: (&[u64; 256], &[u8; 256]),
         compressed: &[u8],
         mut pos: usize,
         mut anchor_mask: impl FnMut(u8x16<S>) -> mask8x16<S>,
     ) -> Option<usize> {
         let len = compressed.len();
+        let bounds = (0, len);
         while pos + 32 <= len {
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[pos..pos + 16]));
             let m1 = anchor_mask(u8x16::from_slice(simd, &compressed[pos + 16..pos + 32]));
@@ -476,31 +460,26 @@ impl NfaFilter {
                 pos += 32;
                 continue;
             }
-            let mut bits = (m0.to_bitmask() & 0xFFFF) | ((m1.to_bitmask() & 0xFFFF) << 16);
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if let Some(hit) =
-                    self.verify_u8_anchor(nfa_masks, start_flags, compressed, pos + tz)
-                {
-                    return Some(hit);
-                }
+            let bits = (m0.to_bitmask() & 0xFFFF) | ((m1.to_bitmask() & 0xFFFF) << 16);
+            if let Some(hit) =
+                self.verify_bits::<true, 256, false>(tables, compressed, bounds, pos, bits)
+            {
+                return Some(hit);
             }
             pos += 32;
         }
         if pos + 16 <= len {
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[pos..pos + 16]));
-            if m0.any_true() {
-                let mut bits = m0.to_bitmask() & 0xFFFF;
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if let Some(hit) =
-                        self.verify_u8_anchor(nfa_masks, start_flags, compressed, pos + tz)
-                    {
-                        return Some(hit);
-                    }
-                }
+            if m0.any_true()
+                && let Some(hit) = self.verify_bits::<true, 256, false>(
+                    tables,
+                    compressed,
+                    bounds,
+                    pos,
+                    m0.to_bitmask() & 0xFFFF,
+                )
+            {
+                return Some(hit);
             }
             pos += 16;
         }
@@ -510,22 +489,20 @@ impl NfaFilter {
             let skip = pos - tail_start;
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[tail_start..len]));
             if m0.any_true() {
-                let mut bits = (m0.to_bitmask() & 0xFFFF) & (u64::MAX << skip);
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if let Some(hit) =
-                        self.verify_u8_anchor(nfa_masks, start_flags, compressed, tail_start + tz)
-                    {
-                        return Some(hit);
-                    }
+                let bits = (m0.to_bitmask() & 0xFFFF) & (u64::MAX << skip);
+                if let Some(hit) = self
+                    .verify_bits::<true, 256, false>(tables, compressed, bounds, tail_start, bits)
+                {
+                    return Some(hit);
                 }
             }
             return None;
         }
         while pos < len {
-            if (start_flags[usize::from(compressed[pos])] & ANCHOR_FLAG) != 0
-                && let Some(hit) = self.verify_u8_anchor(nfa_masks, start_flags, compressed, pos)
+            let code = usize::from(compressed[pos]);
+            if (tables.1[code] & ANCHOR_FLAG) != 0
+                && let Some(hit) =
+                    self.verify_anchor::<true, 256>(tables, compressed, bounds, (pos, code))
             {
                 return Some(hit);
             }
@@ -535,16 +512,17 @@ impl NfaFilter {
     }
 
     #[inline(always)]
-    fn drain_u8_nonzero_state(
-        nfa_masks: &[u64; 256],
-        compressed: &[u8],
+    fn drain_nonzero_state<const IS_U8: bool, const N: usize>(
+        nfa_masks: &[u64; N],
+        payload: &[u8],
+        tokens: Range<usize>,
         mut state: u32,
     ) -> Result<usize, usize> {
-        let mut pos = 0usize;
+        let mut pos = tokens.start;
         let mut hit = 0u32;
-        while pos < compressed.len() && state != 0 {
+        while pos < tokens.end && state != 0 {
             Self::step(
-                nfa_masks[usize::from(compressed[pos])],
+                nfa_masks[Self::read_tok::<IS_U8, N>(payload, pos)],
                 &mut state,
                 &mut hit,
             );
@@ -585,8 +563,14 @@ impl NfaFilter {
                 ) else {
                     unreachable!("a non-empty U8 NFA table has exactly 256 entries");
                 };
+                let tables = (nfa_masks, start_flags);
                 let pos = if state != 0 {
-                    match Self::drain_u8_nonzero_state(nfa_masks, compressed, state) {
+                    match Self::drain_nonzero_state::<true, 256>(
+                        nfa_masks,
+                        compressed,
+                        0..compressed.len(),
+                        state,
+                    ) {
                         Err(hit_pos) => return Some(hit_pos),
                         Ok(p) if p >= compressed.len() || self.no_start_symbols => return None,
                         Ok(p) => p,
@@ -596,44 +580,30 @@ impl NfaFilter {
                 };
                 match *matcher {
                     U8NfaSimd::Empty => None,
-                    U8NfaSimd::One(s0) => self.scan_u8_anchor_loop(
-                        simd,
-                        (nfa_masks, start_flags),
-                        compressed,
-                        pos,
-                        |v| v.simd_eq(s0),
-                    ),
-                    U8NfaSimd::Two(s0, s1) => self.scan_u8_anchor_loop(
-                        simd,
-                        (nfa_masks, start_flags),
-                        compressed,
-                        pos,
-                        |v| v.simd_eq(s0) | v.simd_eq(s1),
-                    ),
-                    U8NfaSimd::Four(s0, s1, s2, s3) => self.scan_u8_anchor_loop(
-                        simd,
-                        (nfa_masks, start_flags),
-                        compressed,
-                        pos,
-                        |v| (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3)),
-                    ),
+                    U8NfaSimd::One(s0) => {
+                        self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| v.simd_eq(s0))
+                    }
+                    U8NfaSimd::Two(s0, s1) => {
+                        self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                            v.simd_eq(s0) | v.simd_eq(s1)
+                        })
+                    }
+                    U8NfaSimd::Four(s0, s1, s2, s3) => {
+                        self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                            (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
+                        })
+                    }
                     U8NfaSimd::Bitset {
                         tbl_lo,
                         tbl_hi,
                         bit_lut,
                         mask_7,
                         zero,
-                    } => self.scan_u8_anchor_loop(
-                        simd,
-                        (nfa_masks, start_flags),
-                        compressed,
-                        pos,
-                        |v| {
-                            let byte_val = tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3);
-                            let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
-                            !(byte_val & bit_mask).simd_eq(zero)
-                        },
-                    ),
+                    } => self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                        let byte_val = tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3);
+                        let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
+                        !(byte_val & bit_mask).simd_eq(zero)
+                    }),
                 }
             },
         )
@@ -729,30 +699,26 @@ impl NfaFilter {
         None
     }
 
-    /// Verify every candidate anchor bit set in `bits` (relative to `tok_base`).
+    /// Align an odd starting `U12` token index onto an even byte-aligned pair boundary.
     #[inline(always)]
-    fn verify_u12_bits<const N: usize, const CHECK_FLAG: bool>(
+    fn align_u12_even<const N: usize>(
         &self,
         tables: (&[u64; N], &[u8; N]),
         payload: &[u8],
         bounds: (usize, usize),
-        tok_base: usize,
-        mut bits: u64,
-    ) -> Option<usize> {
-        let mask = N - 1;
-        let start_flags = tables.1;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let ti = tok_base + tz;
-            let code = read_u12_token(payload, ti) & mask;
-            if (!CHECK_FLAG || (start_flags[code] & ANCHOR_FLAG) != 0)
-                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (ti, code))
+    ) -> Result<usize, usize> {
+        let (mut tok, tok_end) = bounds;
+        if tok < tok_end && (tok & 1) != 0 {
+            let code = read_u12_token(payload, tok) & (N - 1);
+            if (tables.1[code] & ANCHOR_FLAG) != 0
+                && let Some(hit) =
+                    self.verify_anchor::<false, N>(tables, payload, bounds, (tok, code))
             {
-                return Some(hit);
+                return Err(hit);
             }
+            tok += 1;
         }
-        None
+        Ok(tok)
     }
 
     /// Scalar anchor tail over `tok..bounds.1`.
@@ -769,7 +735,8 @@ impl NfaFilter {
         for ti in start_tok..bounds.1 {
             let code = read_u12_token(payload, ti) & mask;
             if (start_flags[code] & ANCHOR_FLAG) != 0
-                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (ti, code))
+                && let Some(hit) =
+                    self.verify_anchor::<false, N>(tables, payload, bounds, (ti, code))
             {
                 return Some(hit);
             }
@@ -789,18 +756,11 @@ impl NfaFilter {
         mut anchor_eq: impl FnMut(u16x8<S>) -> mask16x8<S>,
     ) -> Option<usize> {
         let unpack = U12TierUnpack::new::<N>(simd);
-        let mask = N - 1;
-        let mut tok = bounds.0;
         let tok_end = bounds.1;
-        if tok < tok_end && (tok & 1) != 0 {
-            let code = read_u12_token(payload, tok) & mask;
-            if (tables.1[code] & ANCHOR_FLAG) != 0
-                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (tok, code))
-            {
-                return Some(hit);
-            }
-            tok += 1;
-        }
+        let mut tok = match self.align_u12_even(tables, payload, bounds) {
+            Ok(t) => t,
+            Err(hit) => return Some(hit),
+        };
         let mut byte_off = u12_byte_offset(tok);
         while tok + 16 <= tok_end && byte_off + 28 <= payload.len() {
             let c0: &[u8; 16] = payload[byte_off..byte_off + 16]
@@ -814,7 +774,7 @@ impl NfaFilter {
             if (m0 | m1).any_true() {
                 let bits = (m0.to_bitmask() & 0xFF) | ((m1.to_bitmask() & 0xFF) << 8);
                 if let Some(hit) =
-                    self.verify_u12_bits::<N, false>(tables, payload, bounds, tok, bits)
+                    self.verify_bits::<false, N, false>(tables, payload, bounds, tok, bits)
                 {
                     return Some(hit);
                 }
@@ -834,7 +794,7 @@ impl NfaFilter {
             };
             let m0 = anchor_eq(v0);
             if m0.any_true()
-                && let Some(hit) = self.verify_u12_bits::<N, false>(
+                && let Some(hit) = self.verify_bits::<false, N, false>(
                     tables,
                     payload,
                     bounds,
@@ -918,17 +878,11 @@ impl NfaFilter {
             || {
                 let unpack = U12TierUnpack::new::<N>(simd);
                 let zero = u8x16::splat(simd, 0);
-                let (mut tok, tok_end) = bounds;
-                if tok < tok_end && (tok & 1) != 0 {
-                    let code = read_u12_token(payload, tok) & (N - 1);
-                    if (tables.1[code] & ANCHOR_FLAG) != 0
-                        && let Some(hit) =
-                            self.verify_u12_anchor(tables, payload, bounds, (tok, code))
-                    {
-                        return Some(hit);
-                    }
-                    tok += 1;
-                }
+                let tok_end = bounds.1;
+                let mut tok = match self.align_u12_even(tables, payload, bounds) {
+                    Ok(t) => t,
+                    Err(hit) => return Some(hit),
+                };
                 let probe16 = |v0: u16x8<S>, v1: u16x8<S>| -> mask8x16<S> {
                     // `narrow` truncates each 12-bit lane to its low 8 bits, yielding
                     // `code & 0xFF` and `(code >> 4) & 0xFF` for the 2-projection Bloom filter.
@@ -949,7 +903,7 @@ impl NfaFilter {
                         .expect("in bounds");
                     let cand = probe16(unpack.unpack8(simd, c0), unpack.unpack8(simd, c1));
                     if cand.any_true()
-                        && let Some(hit) = self.verify_u12_bits::<N, true>(
+                        && let Some(hit) = self.verify_bits::<false, N, true>(
                             tables,
                             payload,
                             bounds,
@@ -968,7 +922,7 @@ impl NfaFilter {
                     let c1 = pad[12..28].try_into().expect("32 >= 28");
                     let cand = probe16(unpack.unpack8(simd, c0), unpack.unpack8(simd, c1));
                     if cand.any_true()
-                        && let Some(hit) = self.verify_u12_bits::<N, true>(
+                        && let Some(hit) = self.verify_bits::<false, N, true>(
                             tables,
                             payload,
                             bounds,
@@ -996,17 +950,11 @@ impl NfaFilter {
     ) -> Option<usize> {
         let mask = N - 1;
         let start_flags = tables.1;
-        let mut tok = bounds.0;
         let tok_end = bounds.1;
-        if tok < tok_end && (tok & 1) != 0 {
-            let code = read_u12_token(payload, tok) & mask;
-            if (start_flags[code] & ANCHOR_FLAG) != 0
-                && let Some(hit) = self.verify_u12_anchor(tables, payload, bounds, (tok, code))
-            {
-                return Some(hit);
-            }
-            tok += 1;
-        }
+        let mut tok = match self.align_u12_even(tables, payload, bounds) {
+            Ok(t) => t,
+            Err(hit) => return Some(hit),
+        };
         let mut byte_off = u12_byte_offset(tok);
         while tok + 8 <= tok_end {
             let s = &payload[byte_off..byte_off + 12];
@@ -1036,7 +984,7 @@ impl NfaFilter {
                 for (j, &code) in codes.iter().enumerate() {
                     if (start_flags[code] & ANCHOR_FLAG) != 0
                         && let Some(hit) =
-                            self.verify_u12_anchor(tables, payload, bounds, (tok + j, code))
+                            self.verify_anchor::<false, N>(tables, payload, bounds, (tok + j, code))
                     {
                         return Some(hit);
                     }
@@ -1046,30 +994,6 @@ impl NfaFilter {
             byte_off += 12;
         }
         self.scan_u12_scalar_tail(tables, payload, bounds, tok)
-    }
-
-    #[inline(always)]
-    fn drain_u12_nonzero_state<const N: usize>(
-        nfa_masks: &[u64; N],
-        payload: &[u8],
-        tokens: Range<usize>,
-        mut state: u32,
-    ) -> Result<usize, usize> {
-        let mask = N - 1;
-        let mut pos = tokens.start;
-        let mut hit = 0u32;
-        while pos < tokens.end && state != 0 {
-            Self::step(
-                nfa_masks[read_u12_token(payload, pos) & mask],
-                &mut state,
-                &mut hit,
-            );
-            if hit != 0 {
-                return Err(pos);
-            }
-            pos += 1;
-        }
-        Ok(pos)
     }
 
     /// SIMD-accelerated `U12` NFA scan with direct in-register unpack (zero stack tile) and
@@ -1099,7 +1023,7 @@ impl NfaFilter {
         };
         let tables = (nfa_masks, start_flags);
         let tile_base = if state != 0 {
-            match Self::drain_u12_nonzero_state(nfa_masks, payload, tokens.clone(), state) {
+            match Self::drain_nonzero_state::<false, N>(nfa_masks, payload, tokens.clone(), state) {
                 Err(hit_pos) => return Some(hit_pos),
                 Ok(p) if p >= tokens.end || self.no_start_symbols => return None,
                 Ok(p) => p,

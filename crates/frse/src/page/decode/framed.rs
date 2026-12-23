@@ -1046,76 +1046,106 @@ pub(super) fn decode_direct_radix_range(
     })
 }
 
-/// Hoist the 3-way `(RadixRegs, ParsedRadixMeta)` match above a row loop, invoking `$body` with
-/// a monomorphized `decode_row: impl FnMut(RadixRow, &mut [u8])` closure.
-macro_rules! dispatch_radix_regs {
-    ($simd:expr, $regs:expr, $ctx:expr, |$decode_row:ident| $body:expr) => {
-        match ($regs, $ctx.meta) {
-            (&RadixRegs::Nibble16(nibble), _) => {
-                let $decode_row = |row: RadixRow, target: &mut [u8]| {
-                    decode_radix_row_with(
-                        $ctx,
-                        row,
-                        target,
-                        #[inline(always)]
-                        |packed, _packed_len, res_len, dst| {
-                            decode_nibble16_simd($simd, packed, res_len, nibble, dst);
-                        },
-                    );
-                };
-                $body
-            }
-            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-                let $decode_row = |row: RadixRow, target: &mut [u8]| {
-                    decode_radix_row_with(
-                        $ctx,
-                        row,
-                        target,
-                        #[inline(always)]
-                        |packed, packed_len, res_len, dst| {
-                            decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
-                        },
-                    );
-                };
-                $body
+/// Monomorphized per-mode SIMD kernel for a `(RadixRegs, ParsedRadixMeta)` pair, replacing
+/// repeated 4-arm matches across const-len, general, Delta16, and single-row Radix decoders.
+trait RadixSimdKernel: Copy {
+    fn decode_simd(self, packed: &[u8], packed_len: usize, res_len: usize, dst: &mut [u8]);
+}
+
+#[derive(Clone, Copy)]
+struct Nibble16Kernel<S: Simd> {
+    simd: S,
+    nibble: NibbleSimdRegisters<S>,
+}
+
+impl<S: Simd> RadixSimdKernel for Nibble16Kernel<S> {
+    #[inline(always)]
+    fn decode_simd(self, packed: &[u8], _packed_len: usize, res_len: usize, dst: &mut [u8]) {
+        decode_nibble16_simd(self.simd, packed, res_len, self.nibble, dst);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Radix64Kernel<'a, S: Simd> {
+    r64: Radix64SimdRegisters<S>,
+    alphabet: &'a crate::codecs::radix::Alphabet64,
+}
+
+impl<S: Simd> RadixSimdKernel for Radix64Kernel<'_, S> {
+    #[inline(always)]
+    fn decode_simd(self, packed: &[u8], packed_len: usize, res_len: usize, dst: &mut [u8]) {
+        decode_radix64_simd(packed, 0..packed_len, res_len, self.r64, self.alphabet, dst);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SkelFastKernel<'a, S: Simd> {
+    simd: S,
+    nibble: NibbleSimdRegisters<S>,
+    skel: SkeletonSimdRegisters<S>,
+    skeleton: &'a crate::codecs::radix::SkeletonTemplate,
+}
+
+impl<S: Simd> RadixSimdKernel for SkelFastKernel<'_, S> {
+    #[inline(always)]
+    fn decode_simd(self, packed: &[u8], _packed_len: usize, _res_len: usize, dst: &mut [u8]) {
+        self.skeleton
+            .decode_fast_simd(self.simd, packed, self.nibble, self.skel, dst);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SkelGeneralKernel<'a, S: Simd> {
+    simd: S,
+    nibble: NibbleSimdRegisters<S>,
+    skeleton: &'a crate::codecs::radix::SkeletonTemplate,
+}
+
+impl<S: Simd> RadixSimdKernel for SkelGeneralKernel<'_, S> {
+    #[inline(always)]
+    fn decode_simd(self, packed: &[u8], _packed_len: usize, _res_len: usize, dst: &mut [u8]) {
+        self.skeleton
+            .decode_simd(self.simd, packed, self.nibble, dst);
+    }
+}
+
+trait RadixKernelVisitor<R> {
+    fn visit<K: RadixSimdKernel>(self, kernel: K) -> R;
+}
+
+impl<S: Simd> RadixRegs<S> {
+    #[inline(always)]
+    fn visit_kernel<R>(
+        &self,
+        simd: S,
+        meta: &ParsedRadixMeta,
+        visitor: impl RadixKernelVisitor<R>,
+    ) -> R {
+        match (self, meta) {
+            (&Self::Nibble16(nibble), _) => visitor.visit(Nibble16Kernel { simd, nibble }),
+            (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+                visitor.visit(Radix64Kernel { r64, alphabet })
             }
             (
-                &RadixRegs::SkeletonNibble16Fast { nibble, skel },
+                &Self::SkeletonNibble16Fast { nibble, skel },
                 ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => {
-                let $decode_row = |row: RadixRow, target: &mut [u8]| {
-                    decode_radix_row_with(
-                        $ctx,
-                        row,
-                        target,
-                        #[inline(always)]
-                        |packed, _packed_len, _res_len, dst| {
-                            skeleton.decode_fast_simd($simd, packed, nibble, skel, dst);
-                        },
-                    );
-                };
-                $body
-            }
+            ) => visitor.visit(SkelFastKernel {
+                simd,
+                nibble,
+                skel,
+                skeleton,
+            }),
             (
-                &RadixRegs::SkeletonNibble16General(nibble),
+                &Self::SkeletonNibble16General(nibble),
                 ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => {
-                let $decode_row = |row: RadixRow, target: &mut [u8]| {
-                    decode_radix_row_with(
-                        $ctx,
-                        row,
-                        target,
-                        #[inline(always)]
-                        |packed, _packed_len, _res_len, dst| {
-                            skeleton.decode_simd($simd, packed, nibble, dst);
-                        },
-                    );
-                };
-                $body
-            }
+            ) => visitor.visit(SkelGeneralKernel {
+                simd,
+                nibble,
+                skeleton,
+            }),
             _ => unreachable!("RadixRegs::load always matches ctx.meta"),
         }
-    };
+    }
 }
 
 #[inline(never)]
@@ -1187,60 +1217,46 @@ fn decode_direct_radix_const_len_inner<S: Simd, const HAS_PREFIX: bool>(
     simd: S,
     regs: &RadixRegs<S>,
     ctx: RadixGroupCtx<'_>,
-    (const_len, res_len, step): (u32, usize, usize),
+    dims: (u32, usize, usize),
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
+    struct Visitor<'a, S: Simd, const HAS_PREFIX: bool> {
+        simd: S,
+        ctx: RadixGroupCtx<'a>,
+        dims: (u32, usize, usize),
+        range: Range<usize>,
+        out: RangeOut<'a>,
+    }
+    impl<S: Simd, const HAS_PREFIX: bool> RadixKernelVisitor<u32> for Visitor<'_, S, HAS_PREFIX> {
+        #[inline(always)]
+        fn visit<K: RadixSimdKernel>(self, kernel: K) -> u32 {
+            let (_, res_len, step) = self.dims;
+            decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
+                self.simd,
+                self.ctx,
+                self.dims,
+                self.range,
+                self.out,
+                #[inline(always)]
+                |packed, dst| kernel.decode_simd(packed, step, res_len, dst),
+            )
+        }
+    }
     simd.vectorize(
         #[inline(always)]
-        || match (regs, ctx.meta) {
-            (&RadixRegs::Nibble16(nibble), _) => {
-                decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
+        || {
+            regs.visit_kernel(
+                simd,
+                ctx.meta,
+                Visitor::<S, HAS_PREFIX> {
                     simd,
                     ctx,
-                    (const_len, res_len, step),
+                    dims,
                     range,
                     out,
-                    #[inline(always)]
-                    |packed, dst| decode_nibble16_simd(simd, packed, res_len, nibble, dst),
-                )
-            }
-            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-                decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
-                    simd,
-                    ctx,
-                    (const_len, res_len, step),
-                    range,
-                    out,
-                    #[inline(always)]
-                    |packed, dst| decode_radix64_simd(packed, 0..step, res_len, r64, alphabet, dst),
-                )
-            }
-            (
-                &RadixRegs::SkeletonNibble16Fast { nibble, skel },
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
-                simd,
-                ctx,
-                (const_len, res_len, step),
-                range,
-                out,
-                #[inline(always)]
-                |packed, dst| skeleton.decode_fast_simd(simd, packed, nibble, skel, dst),
-            ),
-            (
-                &RadixRegs::SkeletonNibble16General(nibble),
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
-                simd,
-                ctx,
-                (const_len, res_len, step),
-                range,
-                out,
-                #[inline(always)]
-                |packed, dst| skeleton.decode_simd(simd, packed, nibble, dst),
-            ),
-            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+                },
+            )
         },
     )
 }
@@ -1373,7 +1389,7 @@ pub(super) fn decode_delta16_radix_tile<S: Simd>(
     simd: S,
     regs: &RadixRegs<S>,
     ctx: RadixGroupCtx<'_>,
-    (row_lens, plens, rbuf, range): (
+    args: (
         IndexedPackedU32<'_>,
         IndexedPackedU32<'_>,
         &mut RadixGroupBuf,
@@ -1381,13 +1397,30 @@ pub(super) fn decode_delta16_radix_tile<S: Simd>(
     ),
     out: RangeOut<'_>,
 ) -> u32 {
+    struct Visitor<'a> {
+        ctx: RadixGroupCtx<'a>,
+        args: (
+            IndexedPackedU32<'a>,
+            IndexedPackedU32<'a>,
+            &'a mut RadixGroupBuf,
+            Range<usize>,
+        ),
+        out: RangeOut<'a>,
+    }
+    impl RadixKernelVisitor<u32> for Visitor<'_> {
+        #[inline(always)]
+        fn visit<K: RadixSimdKernel>(self, kernel: K) -> u32 {
+            let ctx = self.ctx;
+            decode_delta16_radix_tile_with(ctx, self.args, self.out, |row, target| {
+                decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
+                    kernel.decode_simd(packed, packed_len, res_len, dst);
+                });
+            })
+        }
+    }
     simd.vectorize(
         #[inline(always)]
-        || {
-            dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
-                decode_delta16_radix_tile_with(ctx, (row_lens, plens, rbuf, range), out, decode_row)
-            })
-        },
+        || regs.visit_kernel(simd, ctx.meta, Visitor { ctx, args, out }),
     )
 }
 
@@ -1614,29 +1647,20 @@ impl<S: Simd> RadixRegs<S> {
         row: RadixRow,
         target: &mut [u8],
     ) {
-        decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| match (
-            self, ctx.meta,
-        ) {
-            (&Self::Nibble16(nibble), _) => {
-                decode_nibble16_simd(simd, packed, res_len, nibble, dst);
+        struct Visitor<'a> {
+            ctx: RadixGroupCtx<'a>,
+            row: RadixRow,
+            target: &'a mut [u8],
+        }
+        impl RadixKernelVisitor<()> for Visitor<'_> {
+            #[inline(always)]
+            fn visit<K: RadixSimdKernel>(self, kernel: K) {
+                decode_radix_row_with(self.ctx, self.row, self.target, |p, plen, rlen, dst| {
+                    kernel.decode_simd(p, plen, rlen, dst);
+                });
             }
-            (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-                decode_radix64_simd(packed, 0..packed_len, res_len, r64, alphabet, dst);
-            }
-            (
-                &Self::SkeletonNibble16Fast { nibble, skel },
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => {
-                skeleton.decode_fast_simd(simd, packed, nibble, skel, dst);
-            }
-            (
-                &Self::SkeletonNibble16General(nibble),
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => {
-                skeleton.decode_simd(simd, packed, nibble, dst);
-            }
-            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
-        });
+        }
+        self.visit_kernel(simd, ctx.meta, Visitor { ctx, row, target });
     }
 }
 
@@ -1692,21 +1716,45 @@ pub(super) fn decode_direct_radix_general_tile<S: Simd>(
     simd: S,
     regs: &RadixRegs<S>,
     ctx: RadixGroupCtx<'_>,
-    (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
+    args: (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
     out: RangeOut<'_>,
 ) -> u32 {
+    struct Visitor<'a, S: Simd> {
+        simd: S,
+        ctx: RadixGroupCtx<'a>,
+        args: (IndexedPackedU32<'a>, &'a mut RadixGroupBuf, Range<usize>),
+        out: RangeOut<'a>,
+    }
+    impl<S: Simd> RadixKernelVisitor<u32> for Visitor<'_, S> {
+        #[inline(always)]
+        fn visit<K: RadixSimdKernel>(self, kernel: K) -> u32 {
+            let ctx = self.ctx;
+            decode_direct_radix_general_tile_with(
+                self.simd,
+                ctx,
+                self.args,
+                self.out,
+                |row, target| {
+                    decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
+                        kernel.decode_simd(packed, packed_len, res_len, dst);
+                    });
+                },
+            )
+        }
+    }
     simd.vectorize(
         #[inline(always)]
         || {
-            dispatch_radix_regs!(simd, regs, ctx, |decode_row| {
-                decode_direct_radix_general_tile_with(
+            regs.visit_kernel(
+                simd,
+                ctx.meta,
+                Visitor {
                     simd,
                     ctx,
-                    (row_lens, rbuf, range),
+                    args,
                     out,
-                    decode_row,
-                )
-            })
+                },
+            )
         },
     )
 }

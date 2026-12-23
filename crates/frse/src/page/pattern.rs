@@ -1416,6 +1416,28 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         }
     }
 
+    fn split_anchored_segments<T>(
+        anchored_start: bool,
+        anchored_end: bool,
+        segments: &[T],
+    ) -> (Option<&T>, Option<&T>, bool, &[T]) {
+        if segments.is_empty() {
+            return (None, None, anchored_start && anchored_end, &[]);
+        }
+        let mut first = 0usize;
+        let mut last = segments.len();
+        let prefix = anchored_start.then(|| {
+            first = 1;
+            &segments[0]
+        });
+        let suffix = (anchored_end && last > first).then(|| {
+            last -= 1;
+            &segments[last]
+        });
+        let require_end = anchored_end && suffix.is_none() && first == last;
+        (prefix, suffix, require_end, &segments[first..last])
+    }
+
     fn build_segments_scanner<'a, S: Simd>(
         simd: S,
         anchored_start: bool,
@@ -1423,27 +1445,9 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         segments: &'a [(Vec<u8>, NeedlePlan)],
         min_len: u64,
     ) -> SimdLikeMatcherInner<'a, S, IGNORE_ASCII_CASE> {
-        if segments.is_empty() {
-            return SimdLikeMatcherInner::Segments {
-                prefix: None,
-                suffix: None,
-                require_end: anchored_start && anchored_end,
-                middle: Vec::new(),
-                min_len,
-            };
-        }
-        let mut first = 0usize;
-        let mut last = segments.len();
-        let prefix = anchored_start.then(|| {
-            first = 1;
-            segments[0].0.as_slice()
-        });
-        let suffix = (anchored_end && last > first).then(|| {
-            last -= 1;
-            segments[last].0.as_slice()
-        });
-        let require_end = anchored_end && suffix.is_none() && first == last;
-        let middle = segments[first..last]
+        let (prefix, suffix, require_end, middle_slice) =
+            Self::split_anchored_segments(anchored_start, anchored_end, segments);
+        let middle = middle_slice
             .iter()
             .map(|(seg, plan)| {
                 let s = seg.as_slice();
@@ -1454,8 +1458,8 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
             })
             .collect();
         SimdLikeMatcherInner::Segments {
-            prefix,
-            suffix,
+            prefix: prefix.map(|(s, _)| s.as_slice()),
+            suffix: suffix.map(|(s, _)| s.as_slice()),
             require_end,
             middle,
             min_len,
@@ -1466,28 +1470,9 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         simd: S,
         segs: &'a AsciiSegments,
     ) -> SimdLikeMatcherInner<'a, S, IGNORE_ASCII_CASE> {
-        if segs.segments.is_empty() {
-            return SimdLikeMatcherInner::AsciiSegments {
-                simd,
-                prefix: None,
-                suffix: None,
-                require_end: segs.anchored_start && segs.anchored_end,
-                middle: Vec::new(),
-                min_len: segs.min_len,
-            };
-        }
-        let mut first = 0usize;
-        let mut last = segs.segments.len();
-        let prefix = segs.anchored_start.then(|| {
-            first = 1;
-            &segs.segments[0]
-        });
-        let suffix = (segs.anchored_end && last > first).then(|| {
-            last -= 1;
-            &segs.segments[last]
-        });
-        let require_end = segs.anchored_end && suffix.is_none() && first == last;
-        let middle = segs.segments[first..last]
+        let (prefix, suffix, require_end, middle_slice) =
+            Self::split_anchored_segments(segs.anchored_start, segs.anchored_end, &segs.segments);
+        let middle = middle_slice
             .iter()
             .map(|spec| SimdAsciiSeg::from_spec(simd, spec))
             .collect();

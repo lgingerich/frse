@@ -351,7 +351,7 @@ impl FramedScan<'_> {
                 self.filter_eq_direct_radix(target_len, body_needle, ignore_ascii_case, out)?;
             }
             ResidualLayout::RowLz { payload } => {
-                self.filter_eq_direct_row_lz(
+                self.filter_prefix_or_eq_direct_row_lz::<true>(
                     payload,
                     target_len,
                     body_needle,

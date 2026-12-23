@@ -310,7 +310,7 @@ impl FramedScan<'_> {
         }
     }
 
-    fn filter_contains(
+    pub(super) fn filter_contains(
         self,
         needle: &[u8],
         ignore_ascii_case: bool,
@@ -414,13 +414,16 @@ impl FramedScan<'_> {
         Ok(table.select_rarest_nfa_window(cp, needle, ignore_ascii_case))
     }
 
-    fn filter_contains_delta16_symbol_nfa(
+    fn with_prepared_symbol_nfa(
         self,
         (symbol_table, payload): (SectionSpan, SectionSpan),
-        plens: IndexedPackedU32<'_>,
-        needle: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
+        (needle, ignore_ascii_case): (&[u8], bool),
+        allow_cp_window_hit: bool,
+        run: impl FnOnce(
+            (&SymbolTable, &NfaFilter, usize, bool),
+            (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
+            u32,
+        ),
     ) -> Result<bool, FrseError> {
         let Ok(min_row_len) = u32::try_from(needle.len()) else {
             return Ok(true);
@@ -433,24 +436,24 @@ impl FramedScan<'_> {
         let handled = self
             .fp
             .with_symbol_table_id(symbol_table, |table_id, table| {
+                if self.active_rows_capped(1) == 0 {
+                    return true;
+                }
                 if table.has_present_bytes()
                     && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
                 {
                     return true;
                 }
-                let nfa_window = match self.select_nfa_window(
-                    table_id,
-                    table,
-                    cp,
-                    needle,
-                    ignore_ascii_case,
-                ) {
-                    Ok(Some((_, win))) => win,
-                    Ok(None) => return true,
-                    Err(()) => return false,
-                };
-                if !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case)
-                {
+                let (win_off, nfa_window) =
+                    match self.select_nfa_window(table_id, table, cp, needle, ignore_ascii_case) {
+                        Ok(Some(sel)) => sel,
+                        Ok(None) => return true,
+                        Err(()) => return false,
+                    };
+                let cp_contains_window = !is_exact
+                    && !cp.is_empty()
+                    && bytes_contains(cp, nfa_window, ignore_ascii_case);
+                if cp_contains_window && !allow_cp_window_hit {
                     return false;
                 }
                 with_cached_nfa_if(
@@ -460,38 +463,62 @@ impl FramedScan<'_> {
                     ignore_ascii_case,
                     || self.cold_nfa_worthwhile(table, nfa_window.len()),
                     |nfa| {
-                        let init_state = nfa.eval_tail_state(cp);
-                        if init_state == 0 && nfa.no_start_symbols() {
-                            return;
-                        }
-                        let cfg = (table, nfa, init_state, min_row_len, self.fp.cp_len());
-                        let views = (lens, plens, sym_view);
-                        dispatch!(Level::new(), simd => {
-                            if is_exact {
-                                self.run_delta16_nfa_group_loop(simd, cfg, views, out, |_, _, _, c| c);
-                            } else if ignore_ascii_case {
-                                self.run_delta16_nfa_verified::<_, true>(
-                                    simd,
-                                    cfg,
-                                    views,
-                                    (cp, needle),
-                                    out,
-                                );
-                            } else {
-                                self.run_delta16_nfa_verified::<_, false>(
-                                    simd,
-                                    cfg,
-                                    views,
-                                    (cp, needle),
-                                    out,
-                                );
-                            }
-                        });
+                        run(
+                            (table, nfa, win_off, cp_contains_window),
+                            (lens, sym_view),
+                            min_row_len,
+                        );
                     },
                 )
                 .is_some()
             });
         Ok(handled)
+    }
+
+    fn filter_contains_delta16_symbol_nfa(
+        self,
+        sym_spans: (SectionSpan, SectionSpan),
+        plens: IndexedPackedU32<'_>,
+        needle: &[u8],
+        ignore_ascii_case: bool,
+        out: &mut [u64],
+    ) -> Result<bool, FrseError> {
+        let cp = self.fp.const_prefix();
+        let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
+        self.with_prepared_symbol_nfa(
+            sym_spans,
+            (needle, ignore_ascii_case),
+            false,
+            |(table, nfa, _, _), (lens, sym_view), min_row_len| {
+                let init_state = nfa.eval_tail_state(cp);
+                if init_state == 0 && nfa.no_start_symbols() {
+                    return;
+                }
+                let cfg = (table, nfa, init_state, min_row_len, self.fp.cp_len());
+                let views = (lens, plens, sym_view);
+                dispatch!(Level::new(), simd => {
+                    if is_exact {
+                        self.run_delta16_nfa_group_loop(simd, cfg, views, out, |_, _, _, c| c);
+                    } else if ignore_ascii_case {
+                        self.run_delta16_nfa_verified::<_, true>(
+                            simd,
+                            cfg,
+                            views,
+                            (cp, needle),
+                            out,
+                        );
+                    } else {
+                        self.run_delta16_nfa_verified::<_, false>(
+                            simd,
+                            cfg,
+                            views,
+                            (cp, needle),
+                            out,
+                        );
+                    }
+                });
+            },
+        )
     }
 
     fn run_delta16_nfa_group_loop<S: Simd>(
@@ -637,33 +664,26 @@ impl FramedScan<'_> {
         self.active_rows_capped(nfa_min_rows) >= nfa_min_rows
     }
 
-    fn run_direct_symbol_contains_nfa(
+    fn filter_contains_direct_symbol_nfa(
         self,
-        table_id: Option<NonZeroU64>,
-        table: &SymbolTable,
-        views: (IndexedPackedU32<'_>, SymbolPayloadView<'_>),
-        query: (&[u8], bool, u32),
+        needle: &[u8],
+        ignore_ascii_case: bool,
         out: &mut [u64],
-    ) -> bool {
-        let (lens, sym_view) = views;
-        let (needle, ignore_ascii_case, min_row_len) = query;
+    ) -> Result<bool, FrseError> {
+        let ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } = self.fp.layout.residuals
+        else {
+            unreachable!("filter_contains_direct_symbol_nfa requires ResidualLayout::Symbol");
+        };
         let cp = self.fp.const_prefix();
         let is_exact = needle.len() <= NFA_PATTERN_LEN_MAX;
-        let (win_off, nfa_window) =
-            match self.select_nfa_window(table_id, table, cp, needle, ignore_ascii_case) {
-                Ok(Some(sel)) => sel,
-                Ok(None) => return true,
-                Err(()) => return false,
-            };
-        let cp_contains_window =
-            !is_exact && !cp.is_empty() && bytes_contains(cp, nfa_window, ignore_ascii_case);
-        with_cached_nfa_if(
-            table_id,
-            table,
-            nfa_window,
-            ignore_ascii_case,
-            || self.cold_nfa_worthwhile(table, nfa_window.len()),
-            |nfa| {
+        self.with_prepared_symbol_nfa(
+            (symbol_table, payload),
+            (needle, ignore_ascii_case),
+            true,
+            |(table, nfa, win_off, cp_contains_window), (lens, sym_view), min_row_len| {
                 let init_state = if cp_contains_window || cp.is_empty() {
                     0
                 } else {
@@ -693,49 +713,6 @@ impl FramedScan<'_> {
                 });
             },
         )
-        .is_some()
-    }
-
-    fn filter_contains_direct_symbol_nfa(
-        self,
-        needle: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
-    ) -> Result<bool, FrseError> {
-        let ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } = self.fp.layout.residuals
-        else {
-            unreachable!("filter_contains_direct_symbol_nfa requires ResidualLayout::Symbol");
-        };
-        let Ok(min_row_len) = u32::try_from(needle.len()) else {
-            return Ok(true);
-        };
-        let cp = self.fp.const_prefix();
-        let lens = self.fp.row_lens()?;
-        let sym_view = self.fp.symbol_view(payload)?;
-
-        let handled = self
-            .fp
-            .with_symbol_table_id(symbol_table, |table_id, table| {
-                if self.active_rows_capped(1) == 0 {
-                    return true;
-                }
-                if table.has_present_bytes()
-                    && !symbol_table_covers_needle(table, cp, needle, ignore_ascii_case)
-                {
-                    return true;
-                }
-                self.run_direct_symbol_contains_nfa(
-                    table_id,
-                    table,
-                    (lens, sym_view),
-                    (needle, ignore_ascii_case, min_row_len),
-                    out,
-                )
-            });
-        Ok(handled)
     }
 
     #[inline(never)]

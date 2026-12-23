@@ -818,10 +818,20 @@ pub(crate) fn write_packed_u32_lens(prefix_offsets: &[u32], out: &mut impl WireS
     write_packed(&PackedLens::new(prefix_offsets), out);
 }
 
-/// Exact payload byte length (excluding `payload_len` header) for a `count`-element packed array.
-fn count_packed_payload_len(values: &(impl PackedValues + ?Sized), count: usize) -> usize {
+enum PackedRun<'a> {
+    Const(u32, usize),
+    Group(&'a [u32], GroupStats),
+}
+
+/// Visit all groups of a `count`-element packed array, coalescing runs of constant groups into
+/// `PackedRun::Const` and passing non-constant groups as `PackedRun::Group`.
+#[inline(always)]
+fn visit_packed_runs(
+    values: &(impl PackedValues + ?Sized),
+    count: usize,
+    mut on_run: impl FnMut(PackedRun<'_>),
+) {
     let mut scratch = [0u32; PACKED_GROUP_SIZE];
-    let mut payload_len = 0usize;
     let mut pending_const: Option<(u32, usize)> = None;
     for range in group_ranges(count) {
         let group = values.group(range, &mut scratch);
@@ -832,19 +842,28 @@ fn count_packed_payload_len(values: &(impl PackedValues + ?Sized), count: usize)
                     pending_const = Some((prev_val, run + 1));
                     continue;
                 }
-                payload_len += const_run_wire_len(prev_val, run);
+                on_run(PackedRun::Const(prev_val, run));
             }
             pending_const = Some((stats.value_min, 1));
         } else {
             if let Some((prev_val, run)) = pending_const.take() {
-                payload_len += const_run_wire_len(prev_val, run);
+                on_run(PackedRun::Const(prev_val, run));
             }
-            payload_len += stats.wire_len(group.len());
+            on_run(PackedRun::Group(group, stats));
         }
     }
     if let Some((prev_val, run)) = pending_const {
-        payload_len += const_run_wire_len(prev_val, run);
+        on_run(PackedRun::Const(prev_val, run));
     }
+}
+
+/// Exact payload byte length (excluding `payload_len` header) for a `count`-element packed array.
+fn count_packed_payload_len(values: &(impl PackedValues + ?Sized), count: usize) -> usize {
+    let mut payload_len = 0usize;
+    visit_packed_runs(values, count, |run| match run {
+        PackedRun::Const(val, n) => payload_len += const_run_wire_len(val, n),
+        PackedRun::Group(group, stats) => payload_len += stats.wire_len(group.len()),
+    });
     payload_len
 }
 
@@ -867,36 +886,17 @@ fn write_packed(values: &(impl PackedValues + ?Sized), out: &mut impl WireSink) 
         out.skip_bytes(header_len + count_packed_payload_len(values, count));
         return;
     }
-    let mut scratch = [0u32; PACKED_GROUP_SIZE];
     if header_len == 0 {
+        let mut scratch = [0u32; PACKED_GROUP_SIZE];
         write_packed_group(values.group(0..count, &mut scratch), out);
         return;
     }
     let len_pos = out.reserve_u32_le();
     let payload_start = out.written_bytes();
-    let mut pending_const: Option<(u32, usize)> = None;
-    for range in group_ranges(count) {
-        let group = values.group(range, &mut scratch);
-        let stats = GroupStats::of(group);
-        if stats.value_min == stats.value_max {
-            if let Some((prev_val, run)) = pending_const {
-                if prev_val == stats.value_min {
-                    pending_const = Some((prev_val, run + 1));
-                    continue;
-                }
-                write_const_run(prev_val, run, out);
-            }
-            pending_const = Some((stats.value_min, 1));
-        } else {
-            if let Some((prev_val, run)) = pending_const.take() {
-                write_const_run(prev_val, run, out);
-            }
-            write_packed_group(group, out);
-        }
-    }
-    if let Some((prev_val, run)) = pending_const {
-        write_const_run(prev_val, run, out);
-    }
+    visit_packed_runs(values, count, |run| match run {
+        PackedRun::Const(val, n) => write_const_run(val, n, out),
+        PackedRun::Group(group, _) => write_packed_group(group, out),
+    });
     let payload_len = out.written_bytes() - payload_start;
     let payload_len_u32 =
         u32::try_from(payload_len).expect("block limits keep a packed array payload under 4 GiB");
@@ -1062,10 +1062,10 @@ fn unpack_deltas_checked<const VALIDATE: bool>(
         }
     }
     match bit_width {
-        1 => unpack_deltas_1bit(packed, &mut deltas[..count]),
-        2 => unpack_deltas_2bit(packed, &mut deltas[..count]),
+        1 => unpack_deltas_subbyte::<1, 8>(packed, &mut deltas[..count]),
+        2 => unpack_deltas_subbyte::<2, 4>(packed, &mut deltas[..count]),
         3 => unpack_deltas_octet::<3>(packed, count, deltas),
-        4 => unpack_deltas_4bit(packed, &mut deltas[..count]),
+        4 => unpack_deltas_subbyte::<4, 2>(packed, &mut deltas[..count]),
         5 => unpack_deltas_octet::<5>(packed, count, deltas),
         6 => unpack_deltas_octet::<6>(packed, count, deltas),
         7 => unpack_deltas_octet::<7>(packed, count, deltas),
@@ -1105,54 +1105,23 @@ fn unpack_deltas_checked<const VALIDATE: bool>(
 }
 
 #[inline]
-fn unpack_deltas_1bit(packed: &[u8], out: &mut [u32]) {
-    let (chunks, tail) = out.as_chunks_mut::<8>();
+fn unpack_deltas_subbyte<const W: usize, const PER_BYTE: usize>(packed: &[u8], out: &mut [u32]) {
+    const {
+        assert!(W * PER_BYTE == 8, "subbyte widths divide 8 evenly");
+    }
+    let mask = (1u8 << W) - 1;
+    let (chunks, tail) = out.as_chunks_mut::<PER_BYTE>();
     for (chunk, &byte) in chunks.iter_mut().zip(packed.iter()) {
-        chunk[0] = u32::from(byte & 1);
-        chunk[1] = u32::from((byte >> 1) & 1);
-        chunk[2] = u32::from((byte >> 2) & 1);
-        chunk[3] = u32::from((byte >> 3) & 1);
-        chunk[4] = u32::from((byte >> 4) & 1);
-        chunk[5] = u32::from((byte >> 5) & 1);
-        chunk[6] = u32::from((byte >> 6) & 1);
-        chunk[7] = u32::from(byte >> 7);
+        for (i, slot) in chunk.iter_mut().enumerate() {
+            *slot = u32::from((byte >> (i * W)) & mask);
+        }
     }
     if !tail.is_empty() {
         let mut byte = packed[chunks.len()];
         for slot in tail {
-            *slot = u32::from(byte & 1);
-            byte >>= 1;
+            *slot = u32::from(byte & mask);
+            byte >>= W;
         }
-    }
-}
-
-#[inline]
-fn unpack_deltas_2bit(packed: &[u8], out: &mut [u32]) {
-    let (chunks, tail) = out.as_chunks_mut::<4>();
-    for (chunk, &byte) in chunks.iter_mut().zip(packed.iter()) {
-        chunk[0] = u32::from(byte & 0x03);
-        chunk[1] = u32::from((byte >> 2) & 0x03);
-        chunk[2] = u32::from((byte >> 4) & 0x03);
-        chunk[3] = u32::from(byte >> 6);
-    }
-    if !tail.is_empty() {
-        let mut byte = packed[chunks.len()];
-        for slot in tail {
-            *slot = u32::from(byte & 0x03);
-            byte >>= 2;
-        }
-    }
-}
-
-#[inline]
-fn unpack_deltas_4bit(packed: &[u8], out: &mut [u32]) {
-    let (chunks, tail) = out.as_chunks_mut::<2>();
-    for (chunk, &byte) in chunks.iter_mut().zip(packed.iter()) {
-        chunk[0] = u32::from(byte & 0x0F);
-        chunk[1] = u32::from(byte >> 4);
-    }
-    if let [last] = tail {
-        *last = u32::from(packed[chunks.len()] & 0x0F);
     }
 }
 
