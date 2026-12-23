@@ -588,10 +588,18 @@ pub(super) fn decode_direct_symbol_range(
     // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
     for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
         let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
-        for (slot, &rlen) in dst.iter_mut().zip(chunk) {
-            min_rlen = min_rlen.min(rlen);
-            write_off = write_off.wrapping_add(rlen.saturating_sub(cp_strip_u32));
-            *slot = write_off;
+        if strip_cp {
+            for (slot, &rlen) in dst.iter_mut().zip(chunk) {
+                min_rlen = min_rlen.min(rlen);
+                write_off = write_off.wrapping_add(rlen.saturating_sub(cp_strip_u32));
+                *slot = write_off;
+            }
+        } else {
+            for (slot, &rlen) in dst.iter_mut().zip(chunk) {
+                min_rlen = min_rlen.min(rlen);
+                write_off = write_off.wrapping_add(rlen);
+                *slot = write_off;
+            }
         }
         out_row += chunk.len();
     });
@@ -775,38 +783,42 @@ fn plan_prefixed_tile(
 /// Scatter `const_prefix` + contiguous L1D-hot `body_buf` into `output` using inline SIMD copies
 /// for short and medium bodies (`<= SIMD_INLINE_COPY_MAX`, zero `memcpy` calls).
 #[inline(never)]
-fn scatter_prefixed_tile(cp: &[u8], body_buf: &[u8], output: &mut [u8], row_offsets: &[u32]) {
-    dispatch!(simd_level(), simd => {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let cp_len = cp.len();
-                let cp_vec = PreloadedPrefix::new(simd, cp);
-                let mut src_off = 0usize;
-                for pair in row_offsets.windows(2) {
-                    let row_start = pair[0] as usize;
-                    let row_end = pair[1] as usize;
-                    if row_end <= row_start {
-                        continue;
-                    }
-                    cp_vec.write(simd, cp, output, row_start);
-                    let body_start = row_start + cp_len;
-                    if row_end <= body_start {
-                        continue;
-                    }
-                    let body_len = row_end - body_start;
-                    copy_slop_short(
-                        simd,
-                        body_buf,
-                        src_off,
-                        output,
-                        (body_start, body_len, output.len()),
-                    );
-                    src_off += body_len;
+fn scatter_prefixed_tile<S: Simd>(
+    simd: S,
+    cp: &[u8],
+    body_buf: &[u8],
+    output: &mut [u8],
+    row_offsets: &[u32],
+) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let cp_len = cp.len();
+            let cp_vec = PreloadedPrefix::new(simd, cp);
+            let mut src_off = 0usize;
+            for pair in row_offsets.windows(2) {
+                let row_start = pair[0] as usize;
+                let row_end = pair[1] as usize;
+                if row_end <= row_start {
+                    continue;
                 }
-            },
-        );
-    });
+                cp_vec.write(simd, cp, output, row_start);
+                let body_start = row_start + cp_len;
+                if row_end <= body_start {
+                    continue;
+                }
+                let body_len = row_end - body_start;
+                copy_slop_short(
+                    simd,
+                    body_buf,
+                    src_off,
+                    output,
+                    (body_start, body_len, output.len()),
+                );
+                src_off += body_len;
+            }
+        },
+    );
 }
 
 /// Maximum average decoded body bytes per row for which the 2-pass L1D-tiled 2-half batch decode +
@@ -826,52 +838,55 @@ fn decode_direct_symbol_prefixed_tiled(
     out: RangeOut<'_>,
     body_scratch: &mut Vec<u8>,
 ) {
-    let n = range.end - range.start;
-    let mut rel = 0usize;
-    while rel < n {
-        let plan = plan_prefixed_tile(out.row_offsets, cp.len(), rel, no_empty);
-        let rel_end = plan.rel_end_row as usize;
-        let tile_body = plan.body_bytes as usize;
-        let midpoint = plan.midpoint.map(|(r, b)| (r as usize, b as usize));
-        if rel_end == rel + 1 {
-            let row_start = out.row_offsets[rel] as usize;
-            let row_end = out.row_offsets[rel_end] as usize;
-            if row_end > row_start {
-                out.output[row_start..row_start + cp.len()].copy_from_slice(cp);
+    dispatch!(simd_level(), simd => {
+        let n = range.end - range.start;
+        let mut rel = 0usize;
+        while rel < n {
+            let plan = plan_prefixed_tile(out.row_offsets, cp.len(), rel, no_empty);
+            let rel_end = plan.rel_end_row as usize;
+            let tile_body = plan.body_bytes as usize;
+            let midpoint = plan.midpoint.map(|(r, b)| (r as usize, b as usize));
+            if rel_end == rel + 1 {
+                let row_start = out.row_offsets[rel] as usize;
+                let row_end = out.row_offsets[rel_end] as usize;
+                if row_end > row_start {
+                    out.output[row_start..row_start + cp.len()].copy_from_slice(cp);
+                    if tile_body > 0 {
+                        let dst_end = out.output.len().min(row_end + SIMD_SLOP);
+                        decode_symbol_2h_or_span(
+                            table,
+                            sym_view,
+                            (range.start + rel)..(range.start + rel_end),
+                            &mut out.output[row_start + cp.len()..dst_end],
+                            None,
+                        );
+                    }
+                }
+            } else {
                 if tile_body > 0 {
-                    let dst_end = out.output.len().min(row_end + SIMD_SLOP);
+                    let need = tile_body + SIMD_SLOP;
+                    if body_scratch.len() < need {
+                        body_scratch.resize(need, 0);
+                    }
                     decode_symbol_2h_or_span(
                         table,
                         sym_view,
                         (range.start + rel)..(range.start + rel_end),
-                        &mut out.output[row_start + cp.len()..dst_end],
-                        None,
+                        &mut body_scratch[..need],
+                        midpoint,
                     );
                 }
-            }
-        } else {
-            if tile_body > 0 {
-                let need = tile_body + SIMD_SLOP;
-                if body_scratch.len() < need {
-                    body_scratch.resize(need, 0);
-                }
-                decode_symbol_2h_or_span(
-                    table,
-                    sym_view,
-                    (range.start + rel)..(range.start + rel_end),
-                    &mut body_scratch[..need],
-                    midpoint,
+                scatter_prefixed_tile(
+                    simd,
+                    cp,
+                    body_scratch,
+                    out.output,
+                    &out.row_offsets[rel..=rel_end],
                 );
             }
-            scatter_prefixed_tile(
-                cp,
-                body_scratch,
-                out.output,
-                &out.row_offsets[rel..=rel_end],
-            );
+            rel = rel_end;
         }
-        rel = rel_end;
-    }
+    });
 }
 
 #[inline]
