@@ -496,7 +496,10 @@ pub(super) fn gather_dict_views_range(
     buffer_id_patch: u32,
     out_views: &mut Vec<u128>,
 ) {
-    debug_assert!(dict_views.len().is_power_of_two());
+    assert!(
+        dict_views.len().is_power_of_two(),
+        "dict_views length must be a power of two for bitmask indexing"
+    );
     let mask = dict_views.len() - 1;
     let buf_patch = u128::from(buffer_id_patch) << 64;
     ids.for_each_range_runs(range, |run| match run {
@@ -535,7 +538,10 @@ pub(super) fn gather_dict_views_indices(
     buffer_id_patch: u32,
     out_views: &mut Vec<u128>,
 ) -> Result<bool, FrseError> {
-    debug_assert!(dict_views.len().is_power_of_two());
+    assert!(
+        dict_views.len().is_power_of_two(),
+        "dict_views length must be a power of two for bitmask indexing"
+    );
     let mask = dict_views.len() - 1;
     let buf_patch = u128::from(buffer_id_patch) << 64;
     let mut has_outlined = false;

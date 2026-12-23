@@ -144,12 +144,15 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
     )?;
 
     let dict_row_lens = wd.dict_row_lens()?;
+    let validity = wd.page.page_validity();
+    if let Some(entry_len) = dict_row_lens.constant_value() {
+        return validate_whole_dictionary_const_len(header, validity, entry_len);
+    }
     let mut dict_lens = Vec::with_capacity(dict_count as usize);
     for_each_packed_range_chunk(dict_row_lens, 0..dict_count as usize, |chunk| {
         dict_lens.extend_from_slice(chunk);
     });
 
-    let validity = wd.page.page_validity();
     let mut running_bytes = 0u64;
     let mut id_buf = [0u32; MINI_BLOCK_ROWS];
     for group_index in 0..ids.group_count() {
@@ -181,6 +184,36 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
     Ok(())
 }
 
+fn validate_whole_dictionary_const_len(
+    header: crate::page::layout::BlockHeader,
+    validity: crate::page::repr::PageValidity<'_>,
+    entry_len: u32,
+) -> Result<(), FrseError> {
+    let valid_count: u64 = match validity {
+        crate::page::repr::PageValidity::AllValid => u64::from(header.num_rows),
+        _ => {
+            if header.num_rows > 0 && entry_len != 0 {
+                return Err(FrseError::CorruptBlock {
+                    detail: "NULL row in WholeDictionary must reference empty anchor",
+                });
+            }
+            0
+        }
+    };
+    let running_bytes =
+        valid_count
+            .checked_mul(u64::from(entry_len))
+            .ok_or(FrseError::CorruptBlock {
+                detail: "WholeDictionary decoded byte sum exceeds header total_raw_bytes",
+            })?;
+    if running_bytes != u64::from(header.total_raw_bytes) {
+        return Err(FrseError::CorruptBlock {
+            detail: "WholeDictionary decoded byte sum does not match header total_raw_bytes",
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct ValidatedFramed<'a> {
     fp: FramedPage<'a>,
@@ -201,10 +234,32 @@ impl<'a> ValidatedFramed<'a> {
 
     fn validate_lengths(self) -> Result<u64, FrseError> {
         let num_rows = self.fp.num_rows() as usize;
+        if num_rows == 0 {
+            return Ok(0);
+        }
         let validity = self.fp.validity();
         let cp_len = self.cp_len();
         let allows_empty = self.fp.layout.header.const_prefix_allows_empty();
         let is_delta16 = self.prefix_lens.is_some();
+        if let Some(const_row_len) = self.row_lens.constant_value()
+            && !is_delta16
+        {
+            match validity {
+                crate::page::repr::PageValidity::AllNull => {
+                    validate_zero_len_row(false, const_row_len, 0, cp_len, allows_empty)?;
+                    return Ok(0);
+                }
+                crate::page::repr::PageValidity::AllValid => {
+                    if const_row_len == 0 {
+                        validate_zero_len_row(true, 0, 0, cp_len, allows_empty)?;
+                        return Ok(0);
+                    }
+                    let body_len = compute_framed_body_len(const_row_len, cp_len)?;
+                    return Ok(u64::from(body_len) * (num_rows as u64));
+                }
+                _ => {}
+            }
+        }
         let mut total_residual_bytes = 0u64;
         let mut gbuf = GroupLens::new();
         for group_index in 0..self.row_lens.group_count() {
@@ -273,6 +328,13 @@ impl<'a> ValidatedFramed<'a> {
         }
         let lz_view =
             RowLzPayloadView::validate_header(self.fp.slice(payload), self.fp.num_rows())?;
+        if self.row_lens.constant_value() == Some(0)
+            && lz_view.comp_lens().constant_value() == Some(0)
+        {
+            // Every row has `row_len == 0` (`res_len == 0`) and empty compressed span (`0..0`),
+            // which `validate_header` already verified matches `stream.len() == 0`.
+            return Ok(());
+        }
         let check_ascii = self.check_ascii();
         let dict_non_ascii = lz_view.build_dict_non_ascii_prefix(check_ascii);
         let cp_len = self.cp_len();
@@ -1400,5 +1462,36 @@ mod tests {
             FrsePage::open(&wire, &DecodeOptions::new()),
             Err(FrseError::CorruptBlock { .. })
         ));
+    }
+
+    #[test]
+    fn open_huge_constant_zero_framed_page_is_o1() {
+        use crate::page::layout::{
+            AnchorMode, BlockHeader, ResidualMode, SLOT_ROW_LENS, WireBlockBuilder,
+        };
+        use crate::util::indexed_packed::write_indexed_packed_u32_constant;
+
+        // A ~25-byte wire page with `num_rows = u32::MAX` and `Constant(0)` row lengths must
+        // validate in O(1) time without iterating `u32::MAX` rows.
+        let mut out = Vec::new();
+        let mut builder = WireBlockBuilder::new_in(&mut out, 64, 1);
+        let start = builder.begin_section(SLOT_ROW_LENS);
+        write_indexed_packed_u32_constant(0, u32::MAX as usize, builder.buf_mut());
+        builder
+            .finish_section(SLOT_ROW_LENS, start)
+            .expect("write row_lens");
+        builder
+            .finish(BlockHeader::new(
+                AnchorMode::Direct,
+                ResidualMode::Empty,
+                0,
+                u32::MAX,
+                0,
+            ))
+            .expect("finish block");
+
+        let page = FrsePage::open(&out, &DecodeOptions::new()).expect("O(1) valid empty page");
+        assert_eq!(page.row_count(), u32::MAX);
+        assert_eq!(page.total_raw_bytes(), 0);
     }
 }

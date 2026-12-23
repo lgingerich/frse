@@ -254,6 +254,39 @@ fn validate_utf8_slice(bytes: &[u8]) -> Result<(), FrseArrowError> {
     Ok(())
 }
 
+#[cfg(any(test, debug_assertions))]
+fn assert_byte_view_invariants(raw_views: &[u128], buffers: &[Buffer]) {
+    for &view in raw_views {
+        let bytes = view.to_le_bytes();
+        let len_u32 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let len = len_u32 as usize;
+        if len <= VIEW_INLINE_LEN_MAX {
+            assert!(
+                validate_inline_view_padding(view, len_u32).is_ok(),
+                "inline ByteView must have zeroed trailing padding bytes"
+            );
+        } else {
+            let buf_idx = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            let off = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+            let buf = buffers
+                .get(buf_idx)
+                .expect("out-of-line ByteView buffer_idx must be in bounds");
+            let end = off
+                .checked_add(len)
+                .expect("out-of-line ByteView offset + len must not overflow");
+            assert!(
+                end <= buf.len(),
+                "out-of-line ByteView range must fit within backing buffer"
+            );
+            assert_eq!(
+                &bytes[4..8],
+                &buf.as_slice()[off..off + 4],
+                "out-of-line ByteView 4-byte prefix must match backing buffer"
+            );
+        }
+    }
+}
+
 /// Build a `StringViewArray` or `BinaryViewArray` from views and buffers already validated by
 /// this module (`VALIDATE_UTF8 = true` for `StringViewType`).
 #[allow(
@@ -271,6 +304,9 @@ fn new_validated_byte_view_array<T: ByteViewType>(
             .is_none_or(|null_buffer| null_buffer.len() == raw_views.len()),
         "Arrow null buffer length must match view count"
     );
+    // O(N) postcondition check: debug/test-only to preserve release decode throughput.
+    #[cfg(any(test, debug_assertions))]
+    assert_byte_view_invariants(&raw_views, &buffers);
     // SAFETY: `raw_views` and `buffers` were built by this module's view builders: inline views
     // are <= 12B with zeroed trailing bytes, out-of-line views reference `buffers[0]` in-bounds
     // with matching 4B prefixes, `StringViewType` bytes were UTF-8 validated, and `nulls.len()`
@@ -295,17 +331,20 @@ fn should_compact_dictionary_views(selected_len: usize, dictionary_count: u32) -
 struct CompactedViewCache {
     slots: Vec<(u32, u32)>,
     shift: u32,
+    len: usize,
 }
 
 impl CompactedViewCache {
     fn new(max_entries: usize) -> Self {
-        let cap = max_entries
-            .saturating_mul(2)
-            .next_power_of_two()
-            .clamp(16, 1 << 30);
+        assert!(
+            max_entries <= COMPACTED_VIEW_CACHE_ENTRIES_MAX,
+            "CompactedViewCache max_entries exceeds COMPACTED_VIEW_CACHE_ENTRIES_MAX"
+        );
+        let cap = (max_entries * 2).next_power_of_two().max(16);
         Self {
             slots: vec![(CACHE_EMPTY_KEY, 0); cap],
             shift: 32 - cap.trailing_zeros(),
+            len: 0,
         }
     }
 
@@ -336,11 +375,16 @@ impl CompactedViewCache {
             key, CACHE_EMPTY_KEY,
             "CompactedViewCache key must not collide with CACHE_EMPTY_KEY"
         );
+        assert!(
+            self.len + 1 < self.slots.len(),
+            "CompactedViewCache must retain at least one empty sentinel slot"
+        );
         let mask = self.mask();
         let mut slot = (key.wrapping_mul(FIBONACCI_HASH_32) >> self.shift) as usize;
         loop {
             if self.slots[slot].0 == CACHE_EMPTY_KEY {
                 self.slots[slot] = (key, view_pos);
+                self.len += 1;
                 return;
             }
             slot = (slot + 1) & mask;

@@ -134,7 +134,7 @@ where
 {
     if alphabet.try_fold_ascii_ci(needle, folded) {
         let ok = alphabet.try_pack_needle(folded, packed);
-        debug_assert!(ok, "try_fold_ascii_ci guarantees alphabet coverage");
+        assert!(ok, "try_fold_ascii_ci guarantees alphabet coverage");
         TryPackCi::Packed
     } else if !alphabet_covers_ci(alphabet, needle) {
         TryPackCi::Impossible

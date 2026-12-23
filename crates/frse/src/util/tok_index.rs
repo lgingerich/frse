@@ -162,7 +162,10 @@ fn bitpack_ends_lsb(vals: &[u32], tw: u8, out: &mut Vec<u8>) {
 /// linear-slope residual (`hdr=0x80|tw_lin`).
 fn write_group_ends(ends: &[u32], out: &mut Vec<u8>) {
     let n_g = ends.len();
-    debug_assert!((1..=PACKED_GROUP_SIZE).contains(&n_g));
+    assert!(
+        (1..=PACKED_GROUP_SIZE).contains(&n_g),
+        "tok_index group size must be in 1..=PACKED_GROUP_SIZE"
+    );
     let ctc = ends[0];
     let is_const = ends
         .iter()
