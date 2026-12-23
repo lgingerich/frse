@@ -19,120 +19,6 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 // Range comparisons (`lt`, `le`, `gt`, `ge`, `between`)
 // ================================================================================================
 
-#[inline]
-fn pad_zero_be(bytes: &[u8]) -> u64 {
-    if let Some(&chunk) = bytes.first_chunk::<8>() {
-        u64::from_be_bytes(chunk)
-    } else {
-        let mut buf = [0u8; 8];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        u64::from_be_bytes(buf)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn matches_bounds_cold(row: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
-    matches_bounds(row, lower, upper)
-}
-
-/// Precomputed 64-bit big-endian head intervals for branch-light lexicographic range comparisons.
-///
-/// For any `row` with `row.len() >= 8` and `w = u64::from_be_bytes(row[..8])`:
-/// - `w < possible_lo || w > possible_hi` guarantees `false` (out of range).
-/// - `w >= accept_lo && w <= accept_hi` guarantees `true` (strictly inside range).
-/// - Only boundary ties (`w == lo_head` or `w == hi_head`) and short rows (`row.len() < 8`) call
-///   the `#[cold]` exact fallback, keeping the hot loop inline with one `ldr + rev` per row.
-#[derive(Clone, Copy)]
-struct FastRangeHead<'a> {
-    possible_lo: u64,
-    possible_hi: u64,
-    accept_lo: u64,
-    accept_hi: u64,
-    lower: Bound<&'a [u8]>,
-    upper: Bound<&'a [u8]>,
-}
-
-impl<'a> FastRangeHead<'a> {
-    /// Precompute big-endian 8-byte `u64` fast-accept and possible intervals for rows with
-    /// `row.len() >= 8`: whenever `b.len() < 8` and `head == pad_zero_be(b)`, `row` is strictly
-    /// longer than `b` (`row > b`). Empty intervals are encoded as `(1, 0)`.
-    #[inline]
-    fn new(lower: Bound<&'a [u8]>, upper: Bound<&'a [u8]>) -> Self {
-        let (lo_possible, lo_accept) = match lower {
-            Bound::Unbounded => (0u64, Some(0u64)),
-            Bound::Included(b) => {
-                let h = pad_zero_be(b);
-                if b.len() <= 8 {
-                    (h, Some(h))
-                } else {
-                    (h, h.checked_add(1))
-                }
-            }
-            Bound::Excluded(b) => {
-                let h = pad_zero_be(b);
-                if b.len() < 8 {
-                    (h, Some(h))
-                } else {
-                    (h, h.checked_add(1))
-                }
-            }
-        };
-        let (hi_possible, hi_accept) = match upper {
-            Bound::Unbounded => (Some(u64::MAX), Some(u64::MAX)),
-            Bound::Included(b) => {
-                let h = pad_zero_be(b);
-                if b.len() < 8 {
-                    let prev = h.checked_sub(1);
-                    (prev, prev)
-                } else {
-                    (Some(h), h.checked_sub(1))
-                }
-            }
-            Bound::Excluded(b) => {
-                let h = pad_zero_be(b);
-                if b.len() <= 8 {
-                    let prev = h.checked_sub(1);
-                    (prev, prev)
-                } else {
-                    (Some(h), h.checked_sub(1))
-                }
-            }
-        };
-        let (possible_lo, possible_hi) = match hi_possible {
-            Some(hi) if lo_possible <= hi => (lo_possible, hi),
-            _ => (1, 0),
-        };
-        let (accept_lo, accept_hi) = match (lo_accept, hi_accept) {
-            (Some(lo), Some(hi)) if lo <= hi => (lo, hi),
-            _ => (1, 0),
-        };
-        Self {
-            possible_lo,
-            possible_hi,
-            accept_lo,
-            accept_hi,
-            lower,
-            upper,
-        }
-    }
-
-    #[inline(always)]
-    fn matches(&self, row: &[u8]) -> bool {
-        let Some(&chunk) = row.first_chunk::<8>() else {
-            return matches_bounds_cold(row, self.lower, self.upper);
-        };
-        let w = u64::from_be_bytes(chunk);
-        if w < self.possible_lo || w > self.possible_hi {
-            return false;
-        }
-        if w >= self.accept_lo && w <= self.accept_hi {
-            return true;
-        }
-        matches_bounds_cold(row, self.lower, self.upper)
-    }
-}
-
 impl PageScan<'_> {
     pub(super) fn between(
         self,
@@ -632,8 +518,7 @@ impl FramedScan<'_> {
         upper: Bound<&[u8]>,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let fast = FastRangeHead::new(lower, upper);
-        self.filter_rows(out, LenRange::ANY, |row| fast.matches(row))
+        self.filter_rows(out, LenRange::ANY, |row| matches_bounds(row, lower, upper))
     }
 }
 
@@ -662,10 +547,16 @@ fn build_single_bound_verdicts<'v>(
             vbuf.resize(table.table_capacity(), Verdict::Accept);
             vbuf
         }
-        (Bound::Unbounded, Bound::Excluded(hi)) => table.build_lt_verdicts(hi, vbuf),
-        (Bound::Unbounded, Bound::Included(hi)) => table.build_le_verdicts(hi, vbuf),
-        (Bound::Excluded(lo), Bound::Unbounded) => table.build_gt_verdicts(lo, vbuf),
-        (Bound::Included(lo), Bound::Unbounded) => table.build_ge_verdicts(lo, vbuf),
+        (Bound::Unbounded, Bound::Excluded(hi)) => {
+            table.build_bound_verdicts(hi, true, false, vbuf)
+        }
+        (Bound::Unbounded, Bound::Included(hi)) => table.build_bound_verdicts(hi, true, true, vbuf),
+        (Bound::Excluded(lo), Bound::Unbounded) => {
+            table.build_bound_verdicts(lo, false, false, vbuf)
+        }
+        (Bound::Included(lo), Bound::Unbounded) => {
+            table.build_bound_verdicts(lo, false, true, vbuf)
+        }
         _ => unreachable!("two-sided bounds use build_between_verdicts"),
     }
 }

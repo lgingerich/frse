@@ -50,27 +50,33 @@ proptest! {
         let table = table_of(&phrases);
         let in_refs: Vec<&[u8]> = in_targets.iter().map(Vec::as_slice).collect();
         let mut buffer = Vec::new();
-        let heads = NeedleHeads::new::<false>(&in_refs);
+        let heads = NeedleAffixes::heads::<false>(&in_refs);
         for (index, phrase) in phrases.iter().map(Vec::as_slice).enumerate() {
             let eq = reference(target.starts_with(phrase), phrase.len() == target.len());
-            prop_assert_eq!(table.build_eq_verdicts(&target, &mut buffer)[index], eq);
+            prop_assert_eq!(table.build_eq_verdicts(&target, false, &mut buffer)[index], eq);
             let common = phrase.len().min(target.len());
             let prefix = reference(
                 phrase[..common] == target[..common],
                 phrase.len() >= target.len(),
             );
-            prop_assert_eq!(table.build_prefix_verdicts(&target, &mut buffer)[index], prefix);
+            prop_assert_eq!(
+                table.build_prefix_verdicts(&target, false, &mut buffer)[index],
+                prefix
+            );
             let suffix = reference(
                 phrase[phrase.len() - common..] == target[target.len() - common..],
                 phrase.len() >= target.len(),
             );
-            prop_assert_eq!(table.build_suffix_verdicts(&target, &mut buffer)[index], suffix);
+            prop_assert_eq!(
+                table.build_suffix_verdicts(&target, false, &mut buffer)[index],
+                suffix
+            );
             let in_list = reference(
                 in_refs.iter().any(|in_target| in_target.starts_with(phrase)),
                 false,
             );
             prop_assert_eq!(
-                table.build_in_verdicts::<false>(&heads, &mut buffer)[index],
+                table.build_in_affix_verdicts::<false, false>(&heads, &mut buffer)[index],
                 in_list
             );
         }
@@ -672,7 +678,7 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
     assert_eq!(table.table_capacity(), SYMBOLS_MAX);
     let cases: [(&[u8], usize, u8); 5] = [
         (b"abcdefg!ijklmnop", 17, 0),
-        (b"abcdefg@ijklmnop", 19, 1),
+        (b"abcdefg@ijklmnop", 19, 2),
         (b"abcdefg#ijklmnop", 23, 2),
         (b"abcdefg%ijklmnop", 33, 3),
         (b"abcdefg^ijklmnop", last_caret, 4),
@@ -706,7 +712,6 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
                 let matcher = nfa.u12_simd(simd);
                 let got_kind = match matcher.kind {
                     U12NfaKind::One(_) => 0,
-                    U12NfaKind::Two(_, _) => 1,
                     U12NfaKind::Four(_, _, _, _) => 2,
                     U12NfaKind::Bloom(_) => 3,
                     U12NfaKind::Scalar => 4,

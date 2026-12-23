@@ -24,7 +24,7 @@ use std::ops::{ControlFlow, Range};
 use super::decode::{read_u12_token, unpack_u12_pair};
 use super::{SymbolTable, SymbolWidth, U12_META_LEN_SHIFT, U12_META_OFF_MASK, u12_byte_offset};
 use crate::codecs::{BetweenVerdict, Verdict};
-use crate::util::bytes::{ascii_lower_word, lcp_len, lcp_len_case};
+use crate::util::bytes::{ascii_lower_word, fast_slice_eq, lcp_len, lcp_len_case};
 use crate::util::narrow;
 
 /// Sentinel in `tok0_lcp` tables: token 0 starts with all of `target` (`cur_lcp == target.len()`).
@@ -161,27 +161,20 @@ fn check_needle_affix(entries: &[NeedleHead], phrase_be: u128, check_len: usize)
     }
 }
 
-/// The [`NeedleHead`]s of an `IN` list, sorted and deduplicated, as
-/// [`SymbolTable::build_in_verdicts`] takes them. Built once per list and reused across blocks.
+/// Sorted and deduplicated 16-byte heads or reversed tails of an `IN` list, used by
+/// [`SymbolTable::build_in_affix_verdicts`].
 #[derive(Debug, Clone)]
-pub(crate) struct NeedleHeads(Box<[NeedleHead]>);
+pub(crate) struct NeedleAffixes(Box<[NeedleHead]>);
 
-impl NeedleHeads {
-    pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
+impl NeedleAffixes {
+    pub(crate) fn heads<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
         Self(build_sorted_needle_heads(
             targets,
             head_be_case::<IGNORE_ASCII_CASE>,
         ))
     }
-}
 
-/// Reversed last 16 bytes of each `IN` target, sorted and deduplicated, for
-/// [`SymbolTable::build_in_suffix_verdicts`].
-#[derive(Debug, Clone)]
-pub(crate) struct NeedleTails(Box<[NeedleHead]>);
-
-impl NeedleTails {
-    pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
+    pub(crate) fn tails<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
         Self(build_sorted_needle_heads(
             targets,
             rev_tail_be_case::<IGNORE_ASCII_CASE>,
@@ -421,17 +414,21 @@ impl SymbolTable {
         }
     }
 
-    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_eq(target)`.
-    ///
-    /// Caller must reject rows with `row_len != target.len()` before consulting `Verdict::Accept`
-    /// (since every phrase is non-empty, a row of length `target.len()` whose first token equals
-    /// `target` in full cannot have any remaining tokens).
+    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_eq(target)` (exact or CI).
     #[must_use]
     pub(crate) fn build_eq_verdicts<'v>(
         &self,
         target: &[u8],
+        ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
+        if ignore_ascii_case {
+            return self.fill_verdicts_all(buffer, |phrase| {
+                let is_prefix = phrase.len() <= target.len()
+                    && phrase.eq_ignore_ascii_case(&target[..phrase.len()]);
+                verdict_from_match(is_prefix, phrase.len() == target.len())
+            });
+        }
         let target_head = head_be(target);
         self.fill_verdicts_dual(
             buffer,
@@ -447,27 +444,23 @@ impl SymbolTable {
         )
     }
 
-    /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive equality.
-    #[must_use]
-    pub(crate) fn build_eq_ignore_ascii_case_verdicts<'v>(
-        &self,
-        target: &[u8],
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.fill_verdicts_all(buffer, |phrase| {
-            let is_prefix = phrase.len() <= target.len()
-                && phrase.eq_ignore_ascii_case(&target[..phrase.len()]);
-            verdict_from_match(is_prefix, phrase.len() == target.len())
-        })
-    }
-
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
     #[must_use]
     pub(crate) fn build_prefix_verdicts<'v>(
         &self,
         prefix: &[u8],
+        ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
+        if ignore_ascii_case {
+            return self.fill_verdicts_all(buffer, |phrase| {
+                let check_len = phrase.len().min(prefix.len());
+                verdict_from_match(
+                    phrase[..check_len].eq_ignore_ascii_case(&prefix[..check_len]),
+                    phrase.len() >= prefix.len(),
+                )
+            });
+        }
         let prefix_head = head_be(prefix);
         self.fill_verdicts_dual(
             buffer,
@@ -488,35 +481,28 @@ impl SymbolTable {
         )
     }
 
-    /// Build per-symbol first-token [`Verdict`] table for O(1) ASCII case-insensitive prefix.
-    #[must_use]
-    pub(crate) fn build_prefix_ignore_ascii_case_verdicts<'v>(
-        &self,
-        prefix: &[u8],
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.fill_verdicts_all(buffer, |phrase| {
-            let check_len = phrase.len().min(prefix.len());
-            verdict_from_match(
-                phrase[..check_len].eq_ignore_ascii_case(&prefix[..check_len]),
-                phrase.len() >= prefix.len(),
-            )
-        })
-    }
-
     /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_ends_with(suffix)`.
     #[must_use]
     pub(crate) fn build_suffix_verdicts<'v>(
         &self,
         suffix: &[u8],
+        ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
+        if ignore_ascii_case {
+            return self.fill_verdicts_all(buffer, |phrase| {
+                let check_len = phrase.len().min(suffix.len());
+                verdict_from_match(
+                    phrase[phrase.len() - check_len..]
+                        .eq_ignore_ascii_case(&suffix[suffix.len() - check_len..]),
+                    phrase.len() >= suffix.len(),
+                )
+            });
+        }
         let suffix_tail = tail_be(suffix);
-        // A single-token row can have a LongPrefix as both its first and last token.
         self.fill_verdicts_dual(
             buffer,
             |phrase, len| {
-                // Right-align the phrase: a phrase is never empty, so the shift is below 128.
                 let phrase_tail = phrase >> (8 * (PHRASE_BYTES - len));
                 let check_len = len.min(suffix.len());
                 verdict_from_match(
@@ -534,61 +520,26 @@ impl SymbolTable {
         )
     }
 
-    /// Build per-symbol last-token [`Verdict`] table for O(1) ASCII case-insensitive suffix.
+    /// Build per-symbol first-token [`Verdict`] table for one-sided range bounds
+    /// (`is_upper`: `lt`/`le`; `!is_upper`: `gt`/`ge`).
     #[must_use]
-    pub(crate) fn build_suffix_ignore_ascii_case_verdicts<'v>(
-        &self,
-        suffix: &[u8],
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.fill_verdicts_all(buffer, |phrase| {
-            let check_len = phrase.len().min(suffix.len());
-            verdict_from_match(
-                phrase[phrase.len() - check_len..]
-                    .eq_ignore_ascii_case(&suffix[suffix.len() - check_len..]),
-                phrase.len() >= suffix.len(),
-            )
-        })
-    }
-
-    /// Shared `u128` big-endian SWAR range verdict builder for `lt`, `le`, `gt`, and `ge`.
-    #[inline(always)]
-    fn build_range_verdicts_be<'v>(
+    pub(crate) fn build_bound_verdicts<'v>(
         &self,
         bound: &[u8],
+        is_upper: bool,
+        inclusive: bool,
         buffer: &'v mut Vec<Verdict>,
-        classify: impl Fn(Ordering, usize, usize) -> Verdict,
     ) -> &'v [Verdict] {
         let verdicts = self.reset_verdicts(buffer);
         let bound_len = bound.len();
         self.for_each_range_order(bound, verdicts, |slot, order, phrase_len| {
-            *slot = classify(order, phrase_len, bound_len);
+            *slot = if is_upper {
+                upper_bound_verdict(order, phrase_len, bound_len, inclusive)
+            } else {
+                lower_bound_verdict(order, phrase_len, bound_len, inclusive)
+            };
         });
         verdicts
-    }
-
-    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_lt(bound)`.
-    #[must_use]
-    pub(crate) fn build_lt_verdicts<'v>(
-        &self,
-        bound: &[u8],
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| {
-            upper_bound_verdict(order, phrase_len, bound_len, false)
-        })
-    }
-
-    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_le(bound)`.
-    #[must_use]
-    pub(crate) fn build_le_verdicts<'v>(
-        &self,
-        bound: &[u8],
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| {
-            upper_bound_verdict(order, phrase_len, bound_len, true)
-        })
     }
 
     /// Build a 5-state per-symbol first-token [`BetweenVerdict`] table in one pass over the symbol
@@ -730,92 +681,39 @@ impl SymbolTable {
         Some((best_off, &needle[best_off..best_off + win]))
     }
 
-    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_gt(bound)`.
+    /// Build per-symbol first-token (`!IS_SUFFIX`) or last-token (`IS_SUFFIX`) [`Verdict`] table
+    /// for `O(1)` `filter_in(targets)` rejection.
     #[must_use]
-    pub(crate) fn build_gt_verdicts<'v>(
+    pub(crate) fn build_in_affix_verdicts<
+        'v,
+        const IS_SUFFIX: bool,
+        const IGNORE_ASCII_CASE: bool,
+    >(
         &self,
-        bound: &[u8],
+        affixes: &NeedleAffixes,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| {
-            lower_bound_verdict(order, phrase_len, bound_len, false)
-        })
-    }
-
-    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_ge(bound)`.
-    #[must_use]
-    pub(crate) fn build_ge_verdicts<'v>(
-        &self,
-        bound: &[u8],
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        self.build_range_verdicts_be(bound, buffer, |order, phrase_len, bound_len| {
-            lower_bound_verdict(order, phrase_len, bound_len, true)
-        })
-    }
-
-    /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
-    ///
-    /// Returns `Reject` if `phrase` is not a prefix of any target in `targets`, otherwise
-    /// `Undecided` (safe fast rejection for multi-target `IN` lists). `heads` holds the targets'
-    /// first 16 bytes, sorted so each symbol binary-searches them instead of comparing every
-    /// target (`O(S log T)` per block instead of `O(S * T)`).
-    #[must_use]
-    pub(crate) fn build_in_verdicts<'v, const IGNORE_ASCII_CASE: bool>(
-        &self,
-        heads: &NeedleHeads,
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        let entries = &*heads.0;
-        // LongPrefix phrases are >= 17 bytes, so any matching target has `needle.len == 16` and
-        // exact 16-byte head equality.
+        let entries = &*affixes.0;
         self.fill_verdicts_dual(
             buffer,
             |phrase, len| {
-                let norm = if IGNORE_ASCII_CASE {
+                let key = if IS_SUFFIX {
+                    let bytes = phrase.to_be_bytes();
+                    rev_tail_be_case::<IGNORE_ASCII_CASE>(&bytes[..len])
+                } else if IGNORE_ASCII_CASE {
                     ascii_lower_u128_be(phrase)
                 } else {
                     phrase
                 };
-                check_needle_affix(entries, norm, len)
+                check_needle_affix(entries, key, len)
             },
             |phrase| {
-                check_needle_affix(
-                    entries,
-                    head_be_case::<IGNORE_ASCII_CASE>(phrase),
-                    PHRASE_BYTES,
-                )
-            },
-        )
-    }
-
-    /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_in(targets)` rejection.
-    ///
-    /// A row's final token of decoded length `L` can end a matching target only if its last
-    /// `min(L, 16)` bytes match the suffix of at least one target of length `>= min(L, 16)`.
-    #[must_use]
-    pub(crate) fn build_in_suffix_verdicts<'v, const IGNORE_ASCII_CASE: bool>(
-        &self,
-        tails: &NeedleTails,
-        buffer: &'v mut Vec<Verdict>,
-    ) -> &'v [Verdict] {
-        let entries = &*tails.0;
-        self.fill_verdicts_dual(
-            buffer,
-            |phrase, len| {
-                let bytes = phrase.to_be_bytes();
-                check_needle_affix(
-                    entries,
-                    rev_tail_be_case::<IGNORE_ASCII_CASE>(&bytes[..len]),
-                    len,
-                )
-            },
-            |phrase| {
-                check_needle_affix(
-                    entries,
-                    rev_tail_be_case::<IGNORE_ASCII_CASE>(phrase),
-                    PHRASE_BYTES,
-                )
+                let key = if IS_SUFFIX {
+                    rev_tail_be_case::<IGNORE_ASCII_CASE>(phrase)
+                } else {
+                    head_be_case::<IGNORE_ASCII_CASE>(phrase)
+                };
+                check_needle_affix(entries, key, PHRASE_BYTES)
             },
         )
     }
@@ -1030,23 +928,6 @@ impl SymbolTable {
     }
 }
 
-/// Zipf-rank weight numerator for `0..4096` `U12` symbol indices (`ZIPF_WEIGHT_NUM / (bucket * 64 + 16)`).
-const ZIPF_WEIGHT_NUM: u32 = 8192;
-
-/// Precomputed Zipf-rank weights `ZIPF_WEIGHT_NUM / (bucket * 64 + 16)` for `symbol_index >> 6`
-/// (`0..64`, covering all `0..4096` `U12` symbols), eliminating a hardware `u32` division per
-/// non-zero symbol while keeping every weight `>= 1`.
-const ZIPF_WEIGHT_LUT: [u32; 64] = {
-    let mut lut = [0u32; 64];
-    let mut i = 0u32;
-    while i < 64 {
-        lut[i as usize] = ZIPF_WEIGHT_NUM / (i * 64 + 16);
-        i += 1;
-    }
-    lut
-};
-const _: () = assert!(ZIPF_WEIGHT_LUT[63] >= 1);
-
 #[inline(always)]
 fn accumulate_cover_weights(
     symbol_index: usize,
@@ -1054,7 +935,8 @@ fn accumulate_cover_weights(
     pos_counts: &mut [u16; NFA_PATTERN_LEN_MAX],
     pos_weights: &mut [u32; NFA_PATTERN_LEN_MAX],
 ) {
-    let w = ZIPF_WEIGHT_LUT[symbol_index >> 6];
+    // Zipf-rank weight `8192 / (bucket * 64 + 16)` (`>= 1` for all `0..4096` symbols).
+    let w = 8192u32 / ((narrow::<u32, _>(symbol_index) & !63) + 16);
     while bits != 0 {
         let bit = bits.trailing_zeros() as usize;
         pos_counts[bit] += 1;
@@ -1359,48 +1241,7 @@ fn try_for_each_symbol_phrase_reverse<T>(
     ControlFlow::Continue(())
 }
 
-/// Inline equality for two equal-length byte slices, avoiding libc `memcmp` call/stub overhead on
-/// `1..=16`-byte symbol phrases.
-#[inline(always)]
-fn short_slice_eq(a: &[u8], b: &[u8]) -> bool {
-    assert_eq!(a.len(), b.len(), "short_slice_eq requires equal lengths");
-    let len = a.len();
-    match len {
-        0 => true,
-        1 => a[0] == b[0],
-        2 => {
-            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 2"))
-                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 2"))
-        }
-        3 => {
-            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 3"))
-                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 3"))
-                && a[2] == b[2]
-        }
-        4..=7 => {
-            let tail = len - 4;
-            u32::from_ne_bytes(*a.first_chunk::<4>().expect("len >= 4"))
-                == u32::from_ne_bytes(*b.first_chunk::<4>().expect("len >= 4"))
-                && u32::from_ne_bytes(*a[tail..].first_chunk::<4>().expect("tail >= 4"))
-                    == u32::from_ne_bytes(*b[tail..].first_chunk::<4>().expect("tail >= 4"))
-        }
-        8..=15 => {
-            let tail = len - 8;
-            u64::from_ne_bytes(*a.first_chunk::<8>().expect("len >= 8"))
-                == u64::from_ne_bytes(*b.first_chunk::<8>().expect("len >= 8"))
-                && u64::from_ne_bytes(*a[tail..].first_chunk::<8>().expect("tail >= 8"))
-                    == u64::from_ne_bytes(*b[tail..].first_chunk::<8>().expect("tail >= 8"))
-        }
-        16 => {
-            u128::from_ne_bytes(*a.first_chunk::<16>().expect("len == 16"))
-                == u128::from_ne_bytes(*b.first_chunk::<16>().expect("len == 16"))
-        }
-        _ => a == b,
-    }
-}
-
-/// Inline single-phrase comparison + LCP step for [`SymbolTable::early_exit_compare_lcp`],
-/// avoiding out-of-line closure and `lcp_len` calls on `1..=16`-byte phrases.
+/// Inline single-phrase comparison + LCP step for [`SymbolTable::early_exit_compare_lcp`].
 #[inline(always)]
 fn cmp_phrase_lcp(
     phrase: &[u8],
@@ -1411,23 +1252,8 @@ fn cmp_phrase_lcp(
     let check = phrase.len().min(remaining);
     let p_slice = &phrase[..check];
     let b_slice = &bound[*bound_position..*bound_position + check];
-    if !short_slice_eq(p_slice, b_slice) {
-        let mut lcp = 0usize;
-        if check >= 8 {
-            let x = u64::from_le_bytes(*p_slice.first_chunk::<8>().expect("check >= 8"))
-                ^ u64::from_le_bytes(*b_slice.first_chunk::<8>().expect("check >= 8"));
-            if x != 0 {
-                lcp = (x.trailing_zeros() >> 3) as usize;
-                return ControlFlow::Break((
-                    p_slice[lcp].cmp(&b_slice[lcp]),
-                    *bound_position + lcp,
-                ));
-            }
-            lcp = 8;
-        }
-        while lcp < check && p_slice[lcp] == b_slice[lcp] {
-            lcp += 1;
-        }
+    if !fast_slice_eq(p_slice, b_slice) {
+        let lcp = lcp_len(p_slice, b_slice);
         return ControlFlow::Break((p_slice[lcp].cmp(&b_slice[lcp]), *bound_position + lcp));
     }
     *bound_position += check;
@@ -1442,7 +1268,7 @@ fn short_slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bo
     if IGNORE_ASCII_CASE {
         a.eq_ignore_ascii_case(b)
     } else {
-        short_slice_eq(a, b)
+        fast_slice_eq(a, b)
     }
 }
 
@@ -1605,99 +1431,69 @@ impl SymbolTable {
         }
     }
 
-    /// Build a zero-allocation `O(log M)` first-token equality plan on a strictly lex-sorted
-    /// dictionary (`FLAG_LEX_SORTED_SYMS`).
-    ///
-    /// Sound for arbitrary valid (including non-greedy/untrusted) token streams: collects every
-    /// body and `LongPrefix` symbol whose phrase is a prefix of `needle`.
-    pub(crate) fn build_lex_eq_plan(&self, needle: &[u8]) -> LexPlan<LexEqPlan> {
-        let mut plan = LexEqPlan::empty();
-        if needle.is_empty() || self.body_count == 0 {
+    /// Build a zero-allocation `O(log M)` first-token plan for exact equality (`!IS_PREFIX`) or
+    /// `starts_with` (`IS_PREFIX`) on the strictly lex-sorted dictionary.
+    pub(crate) fn build_lex_tok0_plan<const IS_PREFIX: bool>(
+        &self,
+        query: &[u8],
+    ) -> LexPlan<LexTok0Plan> {
+        let mut plan = LexTok0Plan::empty();
+        if query.is_empty() || self.body_count == 0 {
             return LexPlan::Empty;
         }
-        let mut overflowed = false;
-        let mut col = LexPrefixCollector {
-            exact_tok: &mut plan.exact_tok,
-            undecided: &mut plan.prefixes,
-            overflowed: &mut overflowed,
-        };
         let body_count = usize::from(self.body_count);
-        let body_cap = needle.len().min(usize::from(super::PHRASE_LEN_MAX));
-        collect_lex_prefixes(
-            body_count,
-            |i| self.phrase(i),
-            &needle[..body_cap],
-            (needle.len(), 0),
-            &mut col,
-        );
         let lp_count = usize::from(self.prefix_count);
-        if lp_count > 0 && needle.len() >= super::LONG_PREFIX_LEN_MIN {
-            let lp_cap = needle.len().min(super::LONG_PREFIX_LEN_MAX);
-            collect_lex_prefixes(
-                lp_count,
-                |i| self.long_prefix(i),
-                &needle[..lp_cap],
-                (needle.len(), self.body_count),
-                &mut col,
-            );
+        if IS_PREFIX {
+            if query.len() <= usize::from(super::PHRASE_LEN_MAX)
+                && let Some((lo, hi)) = lex_prefix_range(body_count, |i| self.phrase(i), query)
+            {
+                plan.body_accept_lo = narrow(lo);
+                plan.body_accept_hi = narrow(hi);
+            }
+            if lp_count > 0
+                && query.len() <= super::LONG_PREFIX_LEN_MAX
+                && let Some((lo, hi)) = lex_prefix_range(lp_count, |i| self.long_prefix(i), query)
+            {
+                plan.lp_accept_lo = self.body_count + narrow::<u16, _>(lo);
+                plan.lp_accept_hi = self.body_count + narrow::<u16, _>(hi);
+            }
         }
-        if overflowed {
-            LexPlan::Overflowed
-        } else if plan.exact_tok == u16::MAX && plan.prefixes.is_empty() {
-            LexPlan::Empty
+        let mut overflowed = false;
+        let mut exact_tok = u16::MAX;
+        let max_prefix_len = if IS_PREFIX {
+            query.len() - 1
         } else {
-            LexPlan::Ready(plan)
-        }
-    }
-
-    /// Build a zero-allocation `O(log M)` first-token `starts_with` plan on a strictly lex-sorted
-    /// dictionary (`FLAG_LEX_SORTED_SYMS`).
-    pub(crate) fn build_lex_prefix_plan(&self, prefix: &[u8]) -> LexPlan<LexPrefixPlan> {
-        let mut plan = LexPrefixPlan::empty();
-        if prefix.is_empty() || self.body_count == 0 {
-            return LexPlan::Empty;
-        }
-        let body_count = usize::from(self.body_count);
-        if prefix.len() <= usize::from(super::PHRASE_LEN_MAX)
-            && let Some((lo, hi)) = lex_prefix_range(body_count, |i| self.phrase(i), prefix)
-        {
-            plan.body_accept_lo = narrow(lo);
-            plan.body_accept_hi = narrow(hi);
-        }
-        let lp_count = usize::from(self.prefix_count);
-        if lp_count > 0
-            && prefix.len() <= super::LONG_PREFIX_LEN_MAX
-            && let Some((lo, hi)) = lex_prefix_range(lp_count, |i| self.long_prefix(i), prefix)
-        {
-            plan.lp_accept_lo = self.body_count + narrow::<u16, _>(lo);
-            plan.lp_accept_hi = self.body_count + narrow::<u16, _>(hi);
-        }
-        let mut overflowed = false;
-        let mut ignored_exact = u16::MAX;
-        if prefix.len() > 1 {
+            query.len()
+        };
+        if max_prefix_len > 0 {
+            let full_len = if IS_PREFIX { usize::MAX } else { query.len() };
             let mut col = LexPrefixCollector {
-                exact_tok: &mut ignored_exact,
+                exact_tok: &mut exact_tok,
                 undecided: &mut plan.undecided,
                 overflowed: &mut overflowed,
             };
-            let strict_body = (prefix.len() - 1).min(usize::from(super::PHRASE_LEN_MAX));
+            let body_cap = max_prefix_len.min(usize::from(super::PHRASE_LEN_MAX));
             collect_lex_prefixes(
                 body_count,
                 |i| self.phrase(i),
-                &prefix[..strict_body],
-                (usize::MAX, 0),
+                &query[..body_cap],
+                (full_len, 0),
                 &mut col,
             );
-            if lp_count > 0 && prefix.len() > super::LONG_PREFIX_LEN_MIN {
-                let strict_lp = (prefix.len() - 1).min(super::LONG_PREFIX_LEN_MAX);
+            if lp_count > 0 && max_prefix_len >= super::LONG_PREFIX_LEN_MIN {
+                let lp_cap = max_prefix_len.min(super::LONG_PREFIX_LEN_MAX);
                 collect_lex_prefixes(
                     lp_count,
                     |i| self.long_prefix(i),
-                    &prefix[..strict_lp],
-                    (usize::MAX, self.body_count),
+                    &query[..lp_cap],
+                    (full_len, self.body_count),
                     &mut col,
                 );
             }
+        }
+        if !IS_PREFIX && exact_tok != u16::MAX {
+            plan.body_accept_lo = exact_tok;
+            plan.body_accept_hi = exact_tok;
         }
         if overflowed {
             LexPlan::Overflowed
@@ -1775,36 +1571,10 @@ impl Tok0UndecidedSet {
     }
 }
 
-/// Zero-allocation `O(log M)` first-token classification plan for `eq` on lex-sorted `SymbolTable`s.
+/// Zero-allocation `O(log M)` first-token classification plan for `eq` and `starts_with` on
+/// lex-sorted `SymbolTable`s: contiguous `[lo, hi]` accept ranges + `<= 24` undecided tokens.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LexEqPlan {
-    exact_tok: u16,
-    prefixes: Tok0UndecidedSet,
-}
-
-impl LexEqPlan {
-    #[inline(always)]
-    const fn empty() -> Self {
-        Self {
-            exact_tok: u16::MAX,
-            prefixes: Tok0UndecidedSet::EMPTY,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn classify_tok0(&self, tok0: u16) -> Verdict {
-        if tok0 == self.exact_tok {
-            Verdict::Accept
-        } else {
-            self.prefixes.classify_or_reject(tok0)
-        }
-    }
-}
-
-/// Zero-allocation `O(log M)` first-token classification plan for `starts_with` on lex-sorted
-/// `SymbolTable`s: contiguous `[lo, hi]` accept ranges + `<= 24` strict-prefix undecided tokens.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LexPrefixPlan {
+pub(crate) struct LexTok0Plan {
     body_accept_lo: u16,
     body_accept_hi: u16,
     lp_accept_lo: u16,
@@ -1812,7 +1582,7 @@ pub(crate) struct LexPrefixPlan {
     undecided: Tok0UndecidedSet,
 }
 
-impl LexPrefixPlan {
+impl LexTok0Plan {
     #[inline(always)]
     const fn empty() -> Self {
         Self {

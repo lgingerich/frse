@@ -46,9 +46,7 @@ pub(crate) enum U8NfaSimd<S: Simd> {
     Empty,
     /// Single anchor symbol (`1` `simd_eq` per 16 tokens).
     One(u8x16<S>),
-    /// Two anchor symbols (`2` `simd_eq` + `1` OR per 16 tokens).
-    Two(u8x16<S>, u8x16<S>),
-    /// Three or four anchor symbols (`4` `simd_eq` + `3` ORs per 16 tokens).
+    /// Two to four anchor symbols (padded with repeats; `4` `simd_eq` + `3` ORs per 16 tokens).
     Four(u8x16<S>, u8x16<S>, u8x16<S>, u8x16<S>),
     /// General 256-bit anchor bitset (`concat_swizzle_dyn` + `swizzle_dyn` bit lookup per 16 tokens).
     Bitset {
@@ -79,9 +77,7 @@ pub(super) enum U12NfaKind<S: Simd> {
     Empty,
     /// Single anchor symbol (`1` `u16x8::simd_eq` per 8 unpacked tokens).
     One(u16x8<S>),
-    /// Two anchor symbols (`2` `u16x8::simd_eq` + `1` OR per 8 unpacked tokens).
-    Two(u16x8<S>, u16x8<S>),
-    /// Three or four anchor symbols (`4` `u16x8::simd_eq` + `3` ORs per 8 unpacked tokens).
+    /// Two to four anchor symbols (padded with repeats; `4` `u16x8::simd_eq` + `3` ORs per 8 tokens).
     Four(u16x8<S>, u16x8<S>, u16x8<S>, u16x8<S>),
     /// Two-projection 256-bit SIMD Bloom filter (`code & 0xFF` and `code >> 4`) over 16 in-flight
     /// `U12` tokens at a time. Used only when `pop_lo * pop_hi <= U12_BLOOM_MAX_PRODUCT`.
@@ -256,25 +252,14 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn u8_simd<S: Simd>(&self, simd: S) -> U8NfaSimd<S> {
+        let splat = |i: usize| u8x16::splat(simd, narrow(self.anchors[i]));
         match self.anchor_count {
             0 => U8NfaSimd::Empty,
-            1 => U8NfaSimd::One(u8x16::splat(simd, narrow(self.anchors[0]))),
-            2 => U8NfaSimd::Two(
-                u8x16::splat(simd, narrow(self.anchors[0])),
-                u8x16::splat(simd, narrow(self.anchors[1])),
-            ),
-            3 => U8NfaSimd::Four(
-                u8x16::splat(simd, narrow(self.anchors[0])),
-                u8x16::splat(simd, narrow(self.anchors[1])),
-                u8x16::splat(simd, narrow(self.anchors[2])),
-                u8x16::splat(simd, narrow(self.anchors[2])),
-            ),
-            4 => U8NfaSimd::Four(
-                u8x16::splat(simd, narrow(self.anchors[0])),
-                u8x16::splat(simd, narrow(self.anchors[1])),
-                u8x16::splat(simd, narrow(self.anchors[2])),
-                u8x16::splat(simd, narrow(self.anchors[3])),
-            ),
+            1 => U8NfaSimd::One(splat(0)),
+            2..=4 => {
+                let n = usize::from(self.anchor_count);
+                U8NfaSimd::Four(splat(0), splat(1), splat(2.min(n - 1)), splat(n - 1))
+            }
             _ => U8NfaSimd::Bitset {
                 tbl_lo: u8x16::from_slice(simd, &self.anchor_bloom_lo[0..16]),
                 tbl_hi: u8x16::from_slice(simd, &self.anchor_bloom_lo[16..32]),
@@ -289,25 +274,14 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn u12_simd<S: Simd>(&self, simd: S) -> U12NfaSimd<S> {
+        let splat = |i: usize| u16x8::splat(simd, self.anchors[i]);
         let kind = match self.anchor_count {
             0 => U12NfaKind::Empty,
-            1 => U12NfaKind::One(u16x8::splat(simd, self.anchors[0])),
-            2 => U12NfaKind::Two(
-                u16x8::splat(simd, self.anchors[0]),
-                u16x8::splat(simd, self.anchors[1]),
-            ),
-            3 => U12NfaKind::Four(
-                u16x8::splat(simd, self.anchors[0]),
-                u16x8::splat(simd, self.anchors[1]),
-                u16x8::splat(simd, self.anchors[2]),
-                u16x8::splat(simd, self.anchors[2]),
-            ),
-            4 => U12NfaKind::Four(
-                u16x8::splat(simd, self.anchors[0]),
-                u16x8::splat(simd, self.anchors[1]),
-                u16x8::splat(simd, self.anchors[2]),
-                u16x8::splat(simd, self.anchors[3]),
-            ),
+            1 => U12NfaKind::One(splat(0)),
+            2..=4 => {
+                let n = usize::from(self.anchor_count);
+                U12NfaKind::Four(splat(0), splat(1), splat(2.min(n - 1)), splat(n - 1))
+            }
             _ if self.u12_bloom_eligible => U12NfaKind::Bloom(U12BloomRegs {
                 tbl_lo0: u8x16::from_slice(simd, &self.anchor_bloom_lo[0..16]),
                 tbl_lo1: u8x16::from_slice(simd, &self.anchor_bloom_lo[16..32]),
@@ -588,11 +562,6 @@ impl NfaFilter {
                     U8NfaSimd::One(s0) => {
                         self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| v.simd_eq(s0))
                     }
-                    U8NfaSimd::Two(s0, s1) => {
-                        self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
-                            v.simd_eq(s0) | v.simd_eq(s1)
-                        })
-                    }
                     U8NfaSimd::Four(s0, s1, s2, s3) => {
                         self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
                             (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
@@ -663,7 +632,7 @@ impl NfaFilter {
         };
         let mut hit = 0u32;
         let mut offset = 0usize;
-        let (chunks8, remainder8) = compressed.as_chunks::<8>();
+        let (chunks8, tail) = compressed.as_chunks::<8>();
         for chunk in chunks8 {
             if Self::step_codes(
                 nfa_masks,
@@ -675,19 +644,6 @@ impl NfaFilter {
                 return Some(offset);
             }
             offset += 8;
-        }
-        let (chunks4, tail) = remainder8.as_chunks::<4>();
-        for chunk in chunks4 {
-            if Self::step_codes(
-                nfa_masks,
-                start_flags,
-                chunk.map(usize::from),
-                &mut state,
-                &mut hit,
-            ) {
-                return Some(offset);
-            }
-            offset += 4;
         }
         for &code in tail {
             if Self::step_codes(
@@ -816,55 +772,17 @@ impl NfaFilter {
     }
 
     #[inline(never)]
-    fn scan_u12_tier_one<S: Simd, const N: usize>(
+    fn scan_u12_tier_eq<S: Simd, const N: usize>(
         &self,
         simd: S,
-        s0: u16x8<S>,
         tables: (&[u64; N], &[u8; N]),
         payload: &[u8],
         bounds: (usize, usize),
+        mut anchor_eq: impl FnMut(u16x8<S>) -> mask16x8<S>,
     ) -> Option<usize> {
         simd.vectorize(
             #[inline(always)]
-            || self.scan_u12_stream_eq(simd, tables, payload, bounds, |v| v.simd_eq(s0)),
-        )
-    }
-
-    #[inline(never)]
-    fn scan_u12_tier_two<S: Simd, const N: usize>(
-        &self,
-        simd: S,
-        (s0, s1): (u16x8<S>, u16x8<S>),
-        tables: (&[u64; N], &[u8; N]),
-        payload: &[u8],
-        bounds: (usize, usize),
-    ) -> Option<usize> {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                self.scan_u12_stream_eq(simd, tables, payload, bounds, |v| {
-                    v.simd_eq(s0) | v.simd_eq(s1)
-                })
-            },
-        )
-    }
-
-    #[inline(never)]
-    fn scan_u12_tier_four<S: Simd, const N: usize>(
-        &self,
-        simd: S,
-        (s0, s1, s2, s3): (u16x8<S>, u16x8<S>, u16x8<S>, u16x8<S>),
-        tables: (&[u64; N], &[u8; N]),
-        payload: &[u8],
-        bounds: (usize, usize),
-    ) -> Option<usize> {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                self.scan_u12_stream_eq(simd, tables, payload, bounds, |v| {
-                    (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
-                })
-            },
+            || self.scan_u12_stream_eq(simd, tables, payload, bounds, &mut anchor_eq),
         )
     }
 
@@ -1042,12 +960,13 @@ impl NfaFilter {
         let bounds = (tile_base, tokens.end);
         match matcher.kind {
             U12NfaKind::Empty => None,
-            U12NfaKind::One(s0) => self.scan_u12_tier_one(simd, s0, tables, payload, bounds),
-            U12NfaKind::Two(s0, s1) => {
-                self.scan_u12_tier_two(simd, (s0, s1), tables, payload, bounds)
+            U12NfaKind::One(s0) => {
+                self.scan_u12_tier_eq(simd, tables, payload, bounds, move |v| v.simd_eq(s0))
             }
             U12NfaKind::Four(s0, s1, s2, s3) => {
-                self.scan_u12_tier_four(simd, (s0, s1, s2, s3), tables, payload, bounds)
+                self.scan_u12_tier_eq(simd, tables, payload, bounds, move |v| {
+                    (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
+                })
             }
             U12NfaKind::Bloom(bloom) => {
                 self.scan_u12_tier_bloom(simd, bloom, tables, payload, bounds)
@@ -1126,24 +1045,6 @@ impl NfaFilter {
                     }
                 }
                 return Some(chunk_start);
-            }
-        }
-        while token_index + 2 <= token_end
-            && let Some(chunk) = payload
-                .get(byte_offset..)
-                .and_then(|slice| slice.first_chunk::<4>())
-        {
-            let word = u32::from_le_bytes(*chunk) >> bit_shift;
-            let codes = [word as usize & mask, (word >> 12) as usize & mask];
-            let chunk_start = token_index;
-            let prev_state = state;
-            byte_offset += 3;
-            token_index += 2;
-            if Self::step_codes(nfa_masks, start_flags, codes, &mut state, &mut hit) {
-                let mut s = prev_state;
-                let mut h = 0u32;
-                Self::step(nfa_masks[codes[0]], &mut s, &mut h);
-                return Some(chunk_start + usize::from(h == 0));
             }
         }
         while token_index < token_end {

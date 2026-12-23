@@ -308,9 +308,9 @@ fn framed_symbol_might_contain_like(
 #[inline]
 fn symbol_first_token_might_match(table: &SymbolTable, body: &[u8], is_prefix: bool) -> bool {
     if is_prefix {
-        !table.build_lex_prefix_plan(body).is_empty()
+        !table.build_lex_tok0_plan::<true>(body).is_empty()
     } else {
-        !table.build_lex_eq_plan(body).is_empty()
+        !table.build_lex_tok0_plan::<false>(body).is_empty()
     }
 }
 

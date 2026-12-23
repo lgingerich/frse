@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use super::delta16::delta16_supports_lcp_scan;
 use super::scan::{
-    FramedScan, LenRange, PageScan, ascii_ci_word4, ascii_ci_word8, bytes_eq,
-    has_prefix_needle_overlap, read_sym_tok, should_build_symbol_verdicts, with_query_scratch,
+    FramedScan, LenRange, PageScan, bytes_eq, has_prefix_needle_overlap, read_sym_tok,
+    should_build_symbol_verdicts, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
@@ -246,7 +246,7 @@ impl FramedScan<'_> {
                     handled = true;
                     return;
                 }
-                let plan = match table.build_lex_prefix_plan(body_prefix) {
+                let plan = match table.build_lex_tok0_plan::<true>(body_prefix) {
                     crate::codecs::symbol::LexPlan::Empty => {
                         handled = true;
                         return;
@@ -283,11 +283,7 @@ impl FramedScan<'_> {
         self.scan_direct_symbol_affix::<false>(
             out,
             |t, v| {
-                let _ = if ignore_ascii_case {
-                    t.build_prefix_ignore_ascii_case_verdicts(body_prefix, v)
-                } else {
-                    t.build_prefix_verdicts(body_prefix, v)
-                };
+                let _ = t.build_prefix_verdicts(body_prefix, ignore_ascii_case, v);
             },
             |t, s, toks| {
                 if ignore_ascii_case {
@@ -393,11 +389,7 @@ impl FramedScan<'_> {
             return self.scan_direct_symbol_affix::<true>(
                 out,
                 |t, v| {
-                    if ignore_ascii_case {
-                        let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);
-                    } else {
-                        let _ = t.build_suffix_verdicts(suffix, v);
-                    }
+                    let _ = t.build_suffix_verdicts(suffix, ignore_ascii_case, v);
                 },
                 |t, s, toks| {
                     if ignore_ascii_case {
@@ -416,11 +408,7 @@ impl FramedScan<'_> {
                 max_incl: u32::MAX,
             },
             |t, v| {
-                if ignore_ascii_case {
-                    let _ = t.build_suffix_ignore_ascii_case_verdicts(suffix, v);
-                } else {
-                    let _ = t.build_suffix_verdicts(suffix, v);
-                }
+                let _ = t.build_suffix_verdicts(suffix, ignore_ascii_case, v);
             },
             |table, stream, rlen, toks| {
                 if (rlen as usize) < cp_plus_suf {
@@ -523,241 +511,23 @@ impl FramedScan<'_> {
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        if ignore_ascii_case {
-            let matcher = CiAffix::new::<IS_SUFFIX>(affix);
-            if !self
-                .try_filter_direct_raw_nocp(len_range, out, |r| matcher.matches::<IS_SUFFIX>(r))?
-            {
-                self.filter_rows(out, len_range, |row| matcher.matches::<IS_SUFFIX>(row))?;
-            }
-        } else {
-            let matcher = ExactAffix::new::<IS_SUFFIX>(affix);
-            if !self
-                .try_filter_direct_raw_nocp(len_range, out, |r| matcher.matches::<IS_SUFFIX>(r))?
-            {
-                self.filter_rows(out, len_range, |row| matcher.matches::<IS_SUFFIX>(row))?;
-            }
+        let matches = |row: &[u8]| {
+            let slice = if IS_SUFFIX {
+                row.len().checked_sub(affix.len()).map(|s| &row[s..])
+            } else {
+                row.get(..affix.len())
+            };
+            slice.is_some_and(|s| {
+                if ignore_ascii_case {
+                    s.eq_ignore_ascii_case(affix)
+                } else {
+                    crate::util::bytes::fast_slice_eq(s, affix)
+                }
+            })
+        };
+        if !self.try_filter_direct_raw_nocp(len_range, out, matches)? {
+            self.filter_rows(out, len_range, matches)?;
         }
         Ok(())
-    }
-}
-
-/// Inline zero-`memcmp` prefix/suffix matcher for `filter_rows` (single monomorphization across
-/// all lengths).
-#[derive(Clone, Copy)]
-enum ExactAffix<'a> {
-    Len1(u8),
-    Len2_3(u16, u8, u8),
-    Len4_7(u32, u32, u8),
-    Len8_15(u64, u64, u8),
-    Len16(u128),
-    Long(u128, &'a [u8]),
-}
-
-impl<'a> ExactAffix<'a> {
-    #[inline]
-    fn new<const IS_SUFFIX: bool>(affix: &'a [u8]) -> Self {
-        let len = affix.len();
-        match len {
-            1 => Self::Len1(affix[0]),
-            2..=3 => {
-                let (word, edge) = if IS_SUFFIX {
-                    (
-                        u16::from_ne_bytes(*affix.last_chunk::<2>().expect("len >= 2")),
-                        affix[0],
-                    )
-                } else {
-                    (
-                        u16::from_ne_bytes(*affix.first_chunk::<2>().expect("len >= 2")),
-                        affix[len - 1],
-                    )
-                };
-                Self::Len2_3(word, edge, u8::try_from(len).expect("len in 2..=3 fits u8"))
-            }
-            4..=7 => Self::Len4_7(
-                u32::from_ne_bytes(*affix.first_chunk::<4>().expect("len >= 4")),
-                u32::from_ne_bytes(*affix.last_chunk::<4>().expect("len >= 4")),
-                u8::try_from(len).expect("len in 4..=7 fits u8"),
-            ),
-            8..=15 => Self::Len8_15(
-                u64::from_ne_bytes(*affix.first_chunk::<8>().expect("len >= 8")),
-                u64::from_ne_bytes(*affix.last_chunk::<8>().expect("len >= 8")),
-                u8::try_from(len).expect("len in 8..=15 fits u8"),
-            ),
-            16 => Self::Len16(u128::from_ne_bytes(
-                *affix.first_chunk::<16>().expect("len == 16"),
-            )),
-            _ => {
-                let (chunk, rest) = if IS_SUFFIX {
-                    let (lead, &t) = affix.split_last_chunk::<16>().expect("len > 16");
-                    (t, lead)
-                } else {
-                    let (&h, tail) = affix.split_first_chunk::<16>().expect("len > 16");
-                    (h, tail)
-                };
-                Self::Long(u128::from_ne_bytes(chunk), rest)
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn slice_affix<const IS_SUFFIX: bool>(row: &[u8], len: usize) -> Option<&[u8]> {
-        if IS_SUFFIX {
-            row.len().checked_sub(len).map(|start| &row[start..])
-        } else {
-            row.get(..len)
-        }
-    }
-
-    #[inline(always)]
-    fn matches<const IS_SUFFIX: bool>(self, row: &[u8]) -> bool {
-        match self {
-            Self::Len1(b0) => {
-                let edge = if IS_SUFFIX { row.last() } else { row.first() };
-                edge.copied() == Some(b0)
-            }
-            Self::Len2_3(word, edge, len) => Self::slice_affix::<IS_SUFFIX>(row, usize::from(len))
-                .is_some_and(|s| {
-                    if IS_SUFFIX {
-                        u16::from_ne_bytes(*s.last_chunk::<2>().expect("len >= 2")) == word
-                            && s[0] == edge
-                    } else {
-                        u16::from_ne_bytes(*s.first_chunk::<2>().expect("len >= 2")) == word
-                            && s[s.len() - 1] == edge
-                    }
-                }),
-            Self::Len4_7(h, t, len) => Self::slice_affix::<IS_SUFFIX>(row, usize::from(len))
-                .is_some_and(|s| {
-                    #[expect(
-                        clippy::if_same_then_else,
-                        reason = "short-circuit order differs: suffixes diverge at the trailing chunk first"
-                    )]
-                    if IS_SUFFIX {
-                        u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) == t
-                            && u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) == h
-                    } else {
-                        u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) == h
-                            && u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) == t
-                    }
-                }),
-            Self::Len8_15(h, t, len) => Self::slice_affix::<IS_SUFFIX>(row, usize::from(len))
-                .is_some_and(|s| {
-                    #[expect(
-                        clippy::if_same_then_else,
-                        reason = "short-circuit order differs: suffixes diverge at the trailing chunk first"
-                    )]
-                    if IS_SUFFIX {
-                        u64::from_ne_bytes(*s.last_chunk::<8>().expect("len >= 8")) == t
-                            && u64::from_ne_bytes(*s.first_chunk::<8>().expect("len >= 8")) == h
-                    } else {
-                        u64::from_ne_bytes(*s.first_chunk::<8>().expect("len >= 8")) == h
-                            && u64::from_ne_bytes(*s.last_chunk::<8>().expect("len >= 8")) == t
-                    }
-                }),
-            Self::Len16(target) => {
-                let chunk = if IS_SUFFIX {
-                    row.last_chunk::<16>()
-                } else {
-                    row.first_chunk::<16>()
-                };
-                chunk.is_some_and(|&c| u128::from_ne_bytes(c) == target)
-            }
-            Self::Long(anchor, rest) => {
-                if IS_SUFFIX {
-                    row.split_last_chunk::<16>().is_some_and(|(head, &c)| {
-                        u128::from_ne_bytes(c) == anchor
-                            && head
-                                .len()
-                                .checked_sub(rest.len())
-                                .is_some_and(|s| &head[s..] == rest)
-                    })
-                } else {
-                    row.split_first_chunk::<16>().is_some_and(|(&c, tail)| {
-                        u128::from_ne_bytes(c) == anchor && tail.get(..rest.len()) == Some(rest)
-                    })
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CiAffix<'a> {
-    Short(&'a [u8]),
-    Len4_7(u32, u32, u32, u32, u8),
-    Long(u64, u64, &'a [u8]),
-}
-
-impl<'a> CiAffix<'a> {
-    #[inline]
-    fn new<const IS_SUFFIX: bool>(affix: &'a [u8]) -> Self {
-        if affix.len() >= 8 {
-            let (chunk, rest) = if IS_SUFFIX {
-                let (lead, &tail) = affix.split_last_chunk::<8>().expect("len >= 8");
-                (tail, lead)
-            } else {
-                let (&head, tail) = affix.split_first_chunk::<8>().expect("len >= 8");
-                (head, tail)
-            };
-            let (mask, target) = ascii_ci_word8(chunk);
-            Self::Long(mask, target, rest)
-        } else if let Some(&head) = affix.first_chunk::<4>() {
-            let (hm, ht) = ascii_ci_word4(head);
-            let (tm, tt) = ascii_ci_word4(*affix.last_chunk::<4>().expect("len >= 4"));
-            Self::Len4_7(
-                hm,
-                ht,
-                tm,
-                tt,
-                u8::try_from(affix.len()).expect("len in 4..=7 fits u8"),
-            )
-        } else {
-            Self::Short(affix)
-        }
-    }
-
-    #[inline(always)]
-    fn matches<const IS_SUFFIX: bool>(self, row: &[u8]) -> bool {
-        match self {
-            Self::Short(p) => ExactAffix::slice_affix::<IS_SUFFIX>(row, p.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(p)),
-            Self::Len4_7(hm, ht, tm, tt, len) => {
-                ExactAffix::slice_affix::<IS_SUFFIX>(row, usize::from(len)).is_some_and(|s| {
-                    #[expect(
-                        clippy::if_same_then_else,
-                        reason = "short-circuit order differs: suffixes diverge at the trailing chunk first"
-                    )]
-                    if IS_SUFFIX {
-                        (u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) | tm) == tt
-                            && (u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) | hm)
-                                == ht
-                    } else {
-                        (u32::from_ne_bytes(*s.first_chunk::<4>().expect("len >= 4")) | hm) == ht
-                            && (u32::from_ne_bytes(*s.last_chunk::<4>().expect("len >= 4")) | tm)
-                                == tt
-                    }
-                })
-            }
-            Self::Long(mask, target, rest) => {
-                if IS_SUFFIX {
-                    row.split_last_chunk::<8>().is_some_and(|(head, &c)| {
-                        (u64::from_ne_bytes(c) | mask) == target
-                            && (rest.is_empty()
-                                || head
-                                    .len()
-                                    .checked_sub(rest.len())
-                                    .is_some_and(|s| head[s..].eq_ignore_ascii_case(rest)))
-                    })
-                } else {
-                    row.split_first_chunk::<8>().is_some_and(|(&c, tail)| {
-                        (u64::from_ne_bytes(c) | mask) == target
-                            && (rest.is_empty()
-                                || tail
-                                    .get(..rest.len())
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(rest)))
-                    })
-                }
-            }
-        }
     }
 }

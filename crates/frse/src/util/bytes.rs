@@ -27,6 +27,47 @@ pub(crate) fn lcp_len(left: &[u8], right: &[u8]) -> usize {
     lcp_len_case::<false>(left, right)
 }
 
+/// Inline equality for two equal-length byte slices, avoiding libc `memcmp` call/stub overhead on
+/// short (`<= 16`-byte) phrases, needles, and packed radix slices.
+#[inline(always)]
+#[must_use]
+pub(crate) fn fast_slice_eq(a: &[u8], b: &[u8]) -> bool {
+    assert_eq!(a.len(), b.len(), "fast_slice_eq requires equal lengths");
+    let len = a.len();
+    match len {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => {
+            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 2"))
+                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 2"))
+        }
+        3 => {
+            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 3"))
+                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 3"))
+                && a[2] == b[2]
+        }
+        4..=7 => {
+            let tail = len - 4;
+            u32::from_ne_bytes(*a.first_chunk::<4>().expect("len >= 4"))
+                == u32::from_ne_bytes(*b.first_chunk::<4>().expect("len >= 4"))
+                && u32::from_ne_bytes(*a[tail..].first_chunk::<4>().expect("tail >= 4"))
+                    == u32::from_ne_bytes(*b[tail..].first_chunk::<4>().expect("tail >= 4"))
+        }
+        8..=15 => {
+            let tail = len - 8;
+            u64::from_ne_bytes(*a.first_chunk::<8>().expect("len >= 8"))
+                == u64::from_ne_bytes(*b.first_chunk::<8>().expect("len >= 8"))
+                && u64::from_ne_bytes(*a[tail..].first_chunk::<8>().expect("tail >= 8"))
+                    == u64::from_ne_bytes(*b[tail..].first_chunk::<8>().expect("tail >= 8"))
+        }
+        16 => {
+            u128::from_ne_bytes(*a.first_chunk::<16>().expect("len == 16"))
+                == u128::from_ne_bytes(*b.first_chunk::<16>().expect("len == 16"))
+        }
+        _ => a == b,
+    }
+}
+
 /// Choose a sampling stride coprime to `2, 3, 5` so periodic multi-format columns never alias.
 #[inline]
 #[must_use]

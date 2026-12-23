@@ -1079,11 +1079,7 @@ impl FramedScan<'_> {
             with_query_scratch(
                 |s| &s.verdicts,
                 |vbuf| {
-                    let verdicts = if IGNORE_ASCII_CASE {
-                        table.build_suffix_ignore_ascii_case_verdicts(suffix, vbuf)
-                    } else {
-                        table.build_suffix_verdicts(suffix, vbuf)
-                    };
+                    let verdicts = table.build_suffix_verdicts(suffix, IGNORE_ASCII_CASE, vbuf);
                     match table.width() {
                         SymbolWidth::U8 => self
                             .scan_ends_with_delta16_symbol_width::<IGNORE_ASCII_CASE, true>(

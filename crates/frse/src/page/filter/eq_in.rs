@@ -14,8 +14,8 @@ use super::scan::{
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
-    NeedleHeads, NeedleTails, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, TOK0_LCP_UNDECIDED,
-    cmp_bytes_case, max_lcp_in_sorted, read_u12_token,
+    NeedleAffixes, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, TOK0_LCP_UNDECIDED, cmp_bytes_case,
+    max_lcp_in_sorted, read_u12_token,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -228,7 +228,7 @@ fn try_scan_symbol_eq_lex(
     if table.has_present_bytes() && !table.present_bytes().covers(body_needle, false) {
         return true;
     }
-    let plan = match table.build_lex_eq_plan(body_needle) {
+    let plan = match table.build_lex_tok0_plan::<false>(body_needle) {
         crate::codecs::symbol::LexPlan::Empty => return true,
         crate::codecs::symbol::LexPlan::Overflowed => return false,
         crate::codecs::symbol::LexPlan::Ready(plan) => plan,
@@ -304,11 +304,7 @@ impl FramedScan<'_> {
             with_query_scratch(
                 |s| &s.verdicts,
                 |vbuf| {
-                    let _ = if ignore_ascii_case {
-                        table.build_eq_ignore_ascii_case_verdicts(body_needle, vbuf)
-                    } else {
-                        table.build_eq_verdicts(body_needle, vbuf)
-                    };
+                    let _ = table.build_eq_verdicts(body_needle, ignore_ascii_case, vbuf);
                     if vbuf.iter().all(|&v| v == Verdict::Reject) {
                         return;
                     }
@@ -626,8 +622,8 @@ impl FramedScan<'_> {
         if max_active.saturating_mul(2) < usize::from(table.symbol_count()) {
             return false;
         }
-        let tails = NeedleTails::new::<IGNORE_ASCII_CASE>(body_needles);
-        let tv = table.build_in_suffix_verdicts::<IGNORE_ASCII_CASE>(&tails, tail_verdicts);
+        let tails = NeedleAffixes::tails::<IGNORE_ASCII_CASE>(body_needles);
+        let tv = table.build_in_affix_verdicts::<true, IGNORE_ASCII_CASE>(&tails, tail_verdicts);
         tv.iter().all(|&x| x == Verdict::Reject)
     }
 
@@ -695,7 +691,7 @@ impl FramedScan<'_> {
         let index = PrefixNeedleIndex::<IGNORE_ASCII_CASE>::new(body_needles);
         let full_set = matches!(index.mode(), PrefixIndexMode::Colliding)
             .then(|| NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles));
-        let heads = NeedleHeads::new::<IGNORE_ASCII_CASE>(body_needles);
+        let heads = NeedleAffixes::heads::<IGNORE_ASCII_CASE>(body_needles);
         let max_active = self.max_active_rows();
         let cfg = (cp_len_u32, has_empty, has_exact_cp, len_range);
         let ctx = (body_needles, &index, full_set.as_ref());
@@ -713,7 +709,7 @@ impl FramedScan<'_> {
     fn run_in_direct_symbol_table<const IGNORE_ASCII_CASE: bool>(
         self,
         (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-        (cfg, max_active, heads): ((u32, bool, bool, LenRange), usize, &NeedleHeads),
+        (cfg, max_active, heads): ((u32, bool, bool, LenRange), usize, &NeedleAffixes),
         ctx: (
             &[&[u8]],
             &PrefixNeedleIndex<'_, IGNORE_ASCII_CASE>,
@@ -739,7 +735,8 @@ impl FramedScan<'_> {
                     |s| &s.verdicts,
                     |vbuf| {
                         if use_verdicts {
-                            let _ = table.build_in_verdicts::<IGNORE_ASCII_CASE>(heads, vbuf);
+                            let _ = table
+                                .build_in_affix_verdicts::<false, IGNORE_ASCII_CASE>(heads, vbuf);
                             if !has_empty
                                 && !has_exact_cp
                                 && vbuf.iter().all(|&v| v == Verdict::Reject)
