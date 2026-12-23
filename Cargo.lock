@@ -547,6 +547,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "frse",
+ "proptest",
  "simdutf8",
 ]
 

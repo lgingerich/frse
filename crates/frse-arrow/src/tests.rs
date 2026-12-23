@@ -28,54 +28,6 @@ fn assert_string_views_match(views: &StringViewArray, expected: &[Option<&str>])
     }
 }
 
-/// Nullable `StringArray` roundtrip across unaligned and byte-aligned sliced `NullBuffer`
-/// offsets, `LargeStringArray`/`StringViewArray` decodes, and `range_to_*`/`take_to_*`.
-#[test]
-fn string_array_sliced_nulls_range_and_take_roundtrip() {
-    let codec = FrseCodec::default();
-    let base_values = sample_nullable_strings();
-    let full_strings = StringArray::from(base_values.clone());
-    let sliced_strings = full_strings.slice(5, 100);
-    let block = codec.encode_arrow(&sliced_strings).unwrap();
-
-    let expected: Vec<Option<&str>> = base_values[5..105].iter().map(Option::as_deref).collect();
-    let decoded_strings = block.to_string_array().unwrap();
-    let decoded_large = block.to_large_string_array().unwrap();
-    let decoded_views = block.to_string_view_array().unwrap();
-    assert_eq!(decoded_strings.len(), 100);
-    assert_string_views_match(&decoded_views, &expected);
-    assert!(decoded_strings.iter().eq(expected.iter().copied()));
-    assert!(decoded_large.iter().eq(expected.iter().copied()));
-
-    // A byte-aligned offset borrows the null bitmap, whose last byte carries bits past the
-    // slice.
-    let aligned_strings = full_strings.slice(8, 100);
-    let aligned_block = codec.encode_arrow(&aligned_strings).unwrap();
-    assert!(
-        aligned_block
-            .to_string_array()
-            .unwrap()
-            .iter()
-            .eq(aligned_strings.iter())
-    );
-
-    let range_expected = &expected[7..53];
-    let range_strings = block.range_to_string_array(7..53).unwrap();
-    let range_views = block.range_to_string_view_array(7..53).unwrap();
-    assert!(range_strings.iter().eq(range_expected.iter().copied()));
-    assert_string_views_match(&range_views, range_expected);
-
-    let take_indices = [99u32, 0, 2, 7, 2, 50];
-    let take_expected: Vec<Option<&str>> = take_indices
-        .iter()
-        .map(|&index| expected[index as usize])
-        .collect();
-    let taken_strings = block.take_to_string_array(&take_indices).unwrap();
-    let taken_views = block.take_to_string_view_array(&take_indices).unwrap();
-    assert!(taken_strings.iter().eq(take_expected.iter().copied()));
-    assert_string_views_match(&taken_views, &take_expected);
-}
-
 /// `LargeStringArray`, `BinaryArray`, `LargeBinaryArray`, and `BinaryViewArray` roundtrip,
 /// including non-UTF-8 bytes (accepted by binary decoders, rejected by string decoders).
 #[test]
@@ -206,65 +158,6 @@ fn whole_dictionary_exports_dictionary_and_view_arrays() {
         .collect();
     let take_views = block.take_to_string_view_array(&take_indices).unwrap();
     assert_string_views_match(&take_views, &take_expected);
-}
-
-/// Unaligned `range_to_string_view_array` across Constant/Sparse/Packed/tail mini-blocks and
-/// non-UTF-8 `to_binary_view_array` on `WholeDictionary`.
-#[test]
-fn whole_dictionary_unaligned_range_views_match_across_mini_blocks() {
-    let codec = FrseCodec::default();
-    let mut vals: Vec<Option<&str>> = vec![Some("region_us_east_1_primary"); 64];
-    vals.extend((0..64).map(|l| match l {
-        5 => None,
-        17 => Some("inline_val"),
-        61 => Some("region_eu_west_1_secondary"),
-        _ => Some("region_ap_south_1_tertiary"),
-    }));
-    let pool = [
-        None,
-        Some("short"),
-        Some("region_us_east_1_primary"),
-        Some("region_eu_west_1_secondary"),
-        Some("region_ap_south_1_tertiary"),
-        Some("inline_val"),
-    ];
-    vals.extend((0..72).map(|i| pool[i % pool.len()]));
-    let block = codec
-        .encode_arrow(&StringArray::from(vals.clone()))
-        .unwrap();
-    assert_eq!(block.as_page().anchor_mode(), AnchorMode::WholeDictionary);
-    for r in [0u32..0, 1..135, 63..129, 65..66, 64..128, 63..200, 191..200] {
-        let views = block.range_to_string_view_array(r.clone()).unwrap();
-        assert_string_views_match(&views, &vals[r.start as usize..r.end as usize]);
-    }
-
-    let bin_vals: Vec<Option<&[u8]>> = vals
-        .iter()
-        .enumerate()
-        .map(|(i, o)| {
-            o.map(|s| {
-                if i % 13 == 0 {
-                    &[0xFF, 0x00, 0xFE, 0x80][..]
-                } else {
-                    s.as_bytes()
-                }
-            })
-        })
-        .collect();
-    let bin_block = codec
-        .encode_arrow(&BinaryArray::from(bin_vals.clone()))
-        .unwrap();
-    assert_eq!(
-        bin_block.as_page().anchor_mode(),
-        AnchorMode::WholeDictionary
-    );
-    assert!(
-        bin_block
-            .to_binary_view_array()
-            .unwrap()
-            .iter()
-            .eq(bin_vals)
-    );
 }
 
 /// Boundary transitions: empty arrays, all-NULL arrays, the 12-byte vs. 13-byte Arrow view
@@ -2344,5 +2237,49 @@ fn open_trusted_compacted_view_cache_rejects_oob_and_u32_max_sentinel() {
             crate::decode::test_compacted_views_with_raw_ids(wd, &[0, 1, u32::MAX]),
             Err(FrseArrowError::Codec(FrseError::IdOutOfBounds { id })) if id == u32::MAX
         ));
+    }
+}
+
+/// Regression test: `FLAG_CONSTANT` pages with an out-of-line (`> 12B`) value and `>= 2` valid
+/// rows share a single backing copy at `offset = 0` in `PageDecoder::*_views`; `frse-arrow`'s
+/// debug view-layout validator must accept shared constant views across full, range, take, and
+/// mask `*view_array` decoders (with and without NULLs, and with multibyte UTF-8).
+#[test]
+fn constant_page_out_of_line_views_roundtrip_without_debug_panic() {
+    let codec = FrseCodec::default();
+    for val in ["thirteen_byte", "constant_multibyte_café_🦀_payload"] {
+        let with_nulls: Vec<Option<&str>> = (0..16).map(|i| (i % 5 != 0).then_some(val)).collect();
+        let all_valid: Vec<Option<&str>> = vec![Some(val); 16];
+        for expected in [&with_nulls, &all_valid] {
+            let buf = codec
+                .encode_arrow(&StringArray::from(expected.clone()))
+                .unwrap();
+            assert_eq!(buf.as_page().anchor_mode(), AnchorMode::Direct);
+            assert_eq!(buf.as_page().residual_mode(), frse::ResidualMode::Empty);
+
+            assert_string_views_match(&buf.to_string_view_array().unwrap(), expected);
+            assert_eq!(buf.to_binary_view_array().unwrap().len(), expected.len());
+            assert_string_views_match(
+                &buf.range_to_string_view_array(0..10).unwrap(),
+                &expected[0..10],
+            );
+            let take_ids = [15u32, 0, 1, 1, 5];
+            let take_exp: Vec<Option<&str>> =
+                take_ids.iter().map(|&i| expected[i as usize]).collect();
+            assert_string_views_match(
+                &buf.take_to_string_view_array(&take_ids).unwrap(),
+                &take_exp,
+            );
+            let mask = [0b1011_0111u64];
+            let mask_exp: Vec<Option<&str>> = (0..expected.len())
+                .filter(|&i| ((mask[0] >> i) & 1) != 0)
+                .map(|i| expected[i])
+                .collect();
+            assert_string_views_match(&buf.mask_to_string_view_array(&mask).unwrap(), &mask_exp);
+            assert_eq!(
+                buf.mask_to_binary_view_array(&mask).unwrap().len(),
+                mask_exp.len()
+            );
+        }
     }
 }

@@ -1020,4 +1020,32 @@ mod tests {
             check(x);
         }
     }
+
+    #[test]
+    fn folded_validity_rejects_u32_max_row_count_without_overflow_or_alloc() {
+        assert!(FoldedValidityView::validate(&[], u32::MAX).is_err());
+        assert!(FoldedValidityView::validate(&[0u8; 32], u32::MAX).is_err());
+        assert!(FoldedValidityView::open_trusted(&[0u8; 32], u32::MAX).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn folded_validity_validate_never_panics_and_word_safe() {
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        let num_rows: u32 = kani::any();
+        kani::assume(len <= bytes.len());
+        kani::assume(num_rows <= 64);
+        if let Ok(view) = FoldedValidityView::validate(&bytes[..len], num_rows) {
+            let w = view.word(0, num_rows as usize);
+            let r: usize = kani::any();
+            kani::assume(r < num_rows as usize);
+            assert_eq!(view.is_valid(r), ((w >> r) & 1) != 0);
+        }
+    }
 }

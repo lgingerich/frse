@@ -810,6 +810,23 @@ fn validate_inline_view_padding(view: u128, len_u32: u32) -> Result<(), FrseArro
 /// trailing padding, and when `has_outlined` is true, views partition `data` contiguously across
 /// `0..data.len()` with matching inline bytes and out-of-line buffer index 0, offset, and 4B
 /// prefix.
+/// Returns `true` when `raw_views` is a zero-expansion `FLAG_CONSTANT` layout: `data` holds one
+/// out-of-line (`> 12B`) copy and every view is either `0u128` (NULL) or points to `data[0..len]`.
+#[cfg(any(test, debug_assertions))]
+fn is_shared_constant_view_layout(raw_views: &[u128], data: &[u8]) -> bool {
+    let Ok(const_len) = u32::try_from(data.len()) else {
+        return false;
+    };
+    if data.len() <= VIEW_INLINE_LEN_MAX {
+        return false;
+    }
+    let mut const_view_bytes = [0u8; 16];
+    const_view_bytes[0..4].copy_from_slice(&const_len.to_le_bytes());
+    const_view_bytes[4..8].copy_from_slice(&data[0..4]);
+    let const_view = u128::from_le_bytes(const_view_bytes);
+    raw_views.contains(&const_view) && raw_views.iter().all(|&v| v == 0 || v == const_view)
+}
+
 #[cfg(any(test, debug_assertions))]
 fn validate_view_layout(
     raw_views: &[u128],
@@ -828,6 +845,9 @@ fn validate_view_layout(
             }
             validate_inline_view_padding(view, len_u32)?;
         }
+        return Ok(());
+    }
+    if is_shared_constant_view_layout(raw_views, data) {
         return Ok(());
     }
     let mut running_off = 0usize;

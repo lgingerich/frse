@@ -55,6 +55,29 @@ jobs:
       # Not `--all-targets`: the `frse` bench links the official C++ baselines from the untracked
       # `.bench_vendor/`, which CI does not have. Clippy above still type-checks it.
       - run: cargo nextest run --locked --workspace --exclude official_baselines --lib --tests --all-features --no-tests pass
+      - name: x86_64 AVX2 SIMD tier (x86-64-v3)
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: cargo nextest run --locked -p frse -p frse-arrow --lib --tests --all-features --no-tests pass
+      - name: x86_64 scalar fallback (-avx2,-sse4.2)
+        env:
+          RUSTFLAGS: -C target-feature=-avx2,-sse4.2
+        run: cargo nextest run --locked -p frse -p frse-arrow --lib --tests --all-features --no-tests pass
+
+  macos-neon:
+    # Lean ARM64 NEON verification (skips redundant fmt/clippy/doc already checked on Linux).
+    runs-on: macos-latest
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-neon
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked -p frse -p frse-arrow --lib --tests --all-features --no-tests pass
 
   msrv:
     # Verify the declared `rust-version` (`1.89.0`) compiles and passes all tests across `frse`

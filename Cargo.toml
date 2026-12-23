@@ -54,6 +54,7 @@ unsafe_op_in_unsafe_fn = "deny"
 dead_code = "warn"
 unused_imports = "warn"
 unused_variables = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

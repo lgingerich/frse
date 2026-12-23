@@ -385,7 +385,7 @@ fn all_sql_filter_operators_and_in_mask_pushdown() {
                             &expected,
                             selection_mask,
                             &bitmap,
-                            |row| std::ops::RangeBounds::contains(&(lower, upper), &row),
+                            |row| std::ops::RangeBounds::<&[u8]>::contains(&(lower, upper), &row),
                             &format!("{name}/{mask_label}/between {lower:?}..{upper:?}"),
                         );
                     }

@@ -16,6 +16,9 @@ arrow-schema = { version = "58", default-features = false }
 frse = { version = "0.1.0", path = "../frse" }
 simdutf8 = { version = "0.1", default-features = false, features = ["std"] }
 
+[dev-dependencies]
+proptest = "1"
+
 [lints]
 workspace = true
 
