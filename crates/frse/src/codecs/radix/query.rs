@@ -13,6 +13,21 @@ use crate::util::bitmap::pack_mask64_u8x16;
 use crate::util::bytes::{NeedlePlan, PreparedNeedle, slices_eq_case};
 use crate::util::narrow;
 
+enum PackedNeedleBuf {
+    Inline([u8; 32], u8),
+    Heap(Vec<u8>),
+}
+
+impl PackedNeedleBuf {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(arr, len) => &arr[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// Precomputed packed-needle verifier hoisted once per query in [`NibbleNeedleSimd::prepare`],
 /// avoiding per-row heap allocations and Two-Way factorizations across all needle lengths.
 enum NibbleVerifier {
@@ -21,21 +36,12 @@ enum NibbleVerifier {
     Short {
         digits: [u8; 3],
     },
-    /// `4..=64` byte needle packed inline on the stack with precomputed Two-Way plans.
-    Inline {
+    /// `>= 4` byte needle packed inline (`<= 64 B`) or on the heap with precomputed Two-Way plans.
+    Packed {
         first_digit: u8,
         last_digit: u8,
-        even_packed: [u8; 32],
-        odd_packed: [u8; 32],
-        even_plan: NeedlePlan,
-        odd_plan: NeedlePlan,
-    },
-    /// `> 64` byte needle packed once into heap buffers with precomputed Two-Way plans.
-    Heap {
-        first_digit: u8,
-        last_digit: u8,
-        even_packed: Vec<u8>,
-        odd_packed: Vec<u8>,
+        even_packed: PackedNeedleBuf,
+        odd_packed: PackedNeedleBuf,
         even_plan: NeedlePlan,
         odd_plan: NeedlePlan,
     },
@@ -326,41 +332,34 @@ fn build_verifier(needle: &[u8], alphabet: &Alphabet16) -> NibbleVerifier {
     let last_digit = alphabet.inverse[usize::from(needle[needle_len - 1])];
     let even_len = needle_len / 2;
     let odd_len = (needle_len - 1) / 2;
-    if needle_len <= 64 {
-        let mut even_packed = [0u8; 32];
-        for (j, slot) in even_packed[..even_len].iter_mut().enumerate() {
-            *slot = pack_nibble_pair(alphabet, needle[2 * j], needle[2 * j + 1]);
+    let pack_phase = |len: usize, start_offset: usize| -> PackedNeedleBuf {
+        if len <= 32 {
+            let mut arr = [0u8; 32];
+            for (j, slot) in arr[..len].iter_mut().enumerate() {
+                *slot = pack_nibble_pair(
+                    alphabet,
+                    needle[2 * j + start_offset],
+                    needle[2 * j + start_offset + 1],
+                );
+            }
+            PackedNeedleBuf::Inline(arr, narrow(len))
+        } else {
+            let mut vec = Vec::with_capacity(len);
+            for j in 0..len {
+                vec.push(pack_nibble_pair(
+                    alphabet,
+                    needle[2 * j + start_offset],
+                    needle[2 * j + start_offset + 1],
+                ));
+            }
+            PackedNeedleBuf::Heap(vec)
         }
-        let mut odd_packed = [0u8; 32];
-        for (j, slot) in odd_packed[..odd_len].iter_mut().enumerate() {
-            *slot = pack_nibble_pair(alphabet, needle[2 * j + 1], needle[2 * j + 2]);
-        }
-        let even_plan = NeedlePlan::exact(&even_packed[..even_len]);
-        let odd_plan = NeedlePlan::exact(&odd_packed[..odd_len]);
-        return NibbleVerifier::Inline {
-            first_digit,
-            last_digit,
-            even_packed,
-            odd_packed,
-            even_plan,
-            odd_plan,
-        };
-    }
-    let mut even_packed = Vec::with_capacity(even_len);
-    for j in 0..even_len {
-        even_packed.push(pack_nibble_pair(alphabet, needle[2 * j], needle[2 * j + 1]));
-    }
-    let mut odd_packed = Vec::with_capacity(odd_len);
-    for j in 0..odd_len {
-        odd_packed.push(pack_nibble_pair(
-            alphabet,
-            needle[2 * j + 1],
-            needle[2 * j + 2],
-        ));
-    }
-    let even_plan = NeedlePlan::exact(&even_packed);
-    let odd_plan = NeedlePlan::exact(&odd_packed);
-    NibbleVerifier::Heap {
+    };
+    let even_packed = pack_phase(even_len, 0);
+    let odd_packed = pack_phase(odd_len, 1);
+    let even_plan = NeedlePlan::exact(even_packed.as_slice());
+    let odd_plan = NeedlePlan::exact(odd_packed.as_slice());
+    NibbleVerifier::Packed {
         first_digit,
         last_digit,
         even_packed,
@@ -462,7 +461,7 @@ fn nibble16_compressed_contains_covered<S: Simd>(
         NibbleVerifier::Short { digits } => {
             nibble16_contains_short(compressed, position_max, digits[0], &digits[1..needle_len])
         }
-        NibbleVerifier::Inline {
+        NibbleVerifier::Packed {
             first_digit,
             last_digit,
             even_packed,
@@ -470,29 +469,8 @@ fn nibble16_compressed_contains_covered<S: Simd>(
             even_plan,
             odd_plan,
         } => {
-            let even_matcher =
-                PreparedNeedle::from_plan(&even_packed[..needle_len / 2], *even_plan);
-            let odd_matcher =
-                PreparedNeedle::from_plan(&odd_packed[..(needle_len - 1) / 2], *odd_plan);
-            nibble16_contains_packed(
-                simd,
-                compressed,
-                position_max,
-                needle_len,
-                (*first_digit, *last_digit),
-                (even_matcher, odd_matcher),
-            )
-        }
-        NibbleVerifier::Heap {
-            first_digit,
-            last_digit,
-            even_packed,
-            odd_packed,
-            even_plan,
-            odd_plan,
-        } => {
-            let even_matcher = PreparedNeedle::from_plan(even_packed, *even_plan);
-            let odd_matcher = PreparedNeedle::from_plan(odd_packed, *odd_plan);
+            let even_matcher = PreparedNeedle::from_plan(even_packed.as_slice(), *even_plan);
+            let odd_matcher = PreparedNeedle::from_plan(odd_packed.as_slice(), *odd_plan);
             nibble16_contains_packed(
                 simd,
                 compressed,
@@ -904,61 +882,124 @@ pub(crate) fn eval_suffix_ends_with<const IGNORE_ASCII_CASE: bool>(
     }
 }
 
-/// 1-byte compressed-domain first-chunk verdict LUT for `Direct + Radix` filters (`eq`,
-/// `starts_with`, `between`).
+struct VerdictTracker {
+    any_possible: bool,
+    all_accept: bool,
+}
+
+impl VerdictTracker {
+    const fn new() -> Self {
+        Self {
+            any_possible: false,
+            all_accept: true,
+        }
+    }
+
+    #[inline(always)]
+    fn record(&mut self, verdict: Verdict) -> Verdict {
+        self.any_possible |= verdict != Verdict::Reject;
+        self.all_accept &= verdict == Verdict::Accept;
+        verdict
+    }
+
+    #[inline(always)]
+    fn finish(self, fallback: RadixByteProbe) -> RadixByteProbe {
+        if !self.any_possible {
+            RadixByteProbe::All(Verdict::Reject)
+        } else if self.all_accept {
+            RadixByteProbe::All(Verdict::Accept)
+        } else {
+            fallback
+        }
+    }
+}
+
+/// 1-byte compressed-domain first- or last-chunk verdict LUT for `Direct + Radix` filters (`eq`,
+/// `starts_with`, `ends_with`, `between`).
 ///
-/// Inspects only `packed[0]` (and `res_len` for 1-byte `Nibble16` rows) to resolve 98–99.6% of
-/// clean rows in a single L1 table lookup without decoding.
-pub(crate) enum RadixFirstProbe {
+/// Inspects only the first or last packed byte (and `res_len` for 1-byte/odd `Nibble16` or
+/// `Radix64` tail alignment) to resolve 98–99.6% of clean rows in a single L1 table lookup.
+pub(crate) enum RadixByteProbe {
     /// Every canonical clean row has the same verdict.
     All(Verdict),
-    /// `Nibble16`: `pair[packed[0]]` for `res_len >= 2`, `single[packed[0] & 0x0F]` for `res_len == 1`.
+    /// `Nibble16`: `pair[byte]` for 2-digit chunks (`res_len >= 2` first, even `res_len` last),
+    /// `single[byte & 0x0F]` for 1-digit chunks (`res_len == 1` first, odd `res_len` last).
     Nibble16 {
         pair: [Verdict; 256],
         single: [Verdict; 16],
     },
-    /// `SkeletonNibble16`: `lut[packed[0]]` checks `0..prefix_end` (all leading constants, first
-    /// 1–2 variable bytes, and intervening/following constants before the 3rd variable position).
+    /// `SkeletonNibble16`: `lut[byte]` checks the first or last 1–2 variable bytes plus adjacent
+    /// constants.
     Skeleton { lut: [Verdict; 256] },
-    /// `Radix64`: `lut[packed[0] & 0x3F]` checks the first 6-bit digit.
+    /// `Radix64`: `lut[digit]` checks the first or last 6-bit digit.
     Radix64 { lut: [Verdict; 64] },
 }
 
-impl RadixFirstProbe {
-    #[must_use]
-    pub(crate) fn for_nibble16(
+impl RadixByteProbe {
+    fn build_nibble16(
         alphabet: &Alphabet16,
+        single_exact: bool,
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
     ) -> Self {
         let digits = alphabet.digits();
         let db = alphabet.digit_bytes();
         let mut pair = [Verdict::Reject; 256];
         let mut single = [Verdict::Reject; 16];
-        let mut any_possible = false;
-        let mut all_accept = true;
+        let mut tracker = VerdictTracker::new();
         for d0 in 0..digits {
-            let v1 = eval(&[db[d0]], true, false);
-            single[d0] = v1;
-            any_possible |= v1 != Verdict::Reject;
-            all_accept &= v1 == Verdict::Accept;
+            single[d0] = tracker.record(eval(&[db[d0]], single_exact, false));
             for d1 in 0..digits {
-                let v2 = eval(&[db[d0], db[d1]], false, false);
-                pair[d0 | (d1 << 4)] = v2;
-                any_possible |= v2 != Verdict::Reject;
-                all_accept &= v2 == Verdict::Accept;
+                pair[d0 | (d1 << 4)] = tracker.record(eval(&[db[d0], db[d1]], false, false));
             }
         }
-        if !any_possible {
-            Self::All(Verdict::Reject)
-        } else if all_accept {
-            Self::All(Verdict::Accept)
-        } else {
-            Self::Nibble16 { pair, single }
+        tracker.finish(Self::Nibble16 { pair, single })
+    }
+
+    fn build_radix64(alphabet: &Alphabet64, eval: impl Fn(&[u8], bool, bool) -> Verdict) -> Self {
+        let digits = alphabet.digits();
+        let db = alphabet.digit_bytes();
+        let mut lut = [Verdict::Reject; 64];
+        let mut tracker = VerdictTracker::new();
+        for d0 in 0..digits {
+            lut[d0] = tracker.record(eval(&[db[d0]], false, false));
         }
+        tracker.finish(Self::Radix64 { lut })
     }
 
     #[must_use]
-    pub(crate) fn for_skeleton(
+    pub(crate) fn first_nibble16(
+        alphabet: &Alphabet16,
+        eval: impl Fn(&[u8], bool, bool) -> Verdict,
+    ) -> Self {
+        Self::build_nibble16(alphabet, true, eval)
+    }
+
+    #[must_use]
+    pub(crate) fn last_nibble16(
+        alphabet: &Alphabet16,
+        eval: impl Fn(&[u8], bool) -> Verdict,
+    ) -> Self {
+        Self::build_nibble16(alphabet, false, |s, exact, _| eval(s, exact))
+    }
+
+    #[must_use]
+    pub(crate) fn first_radix64(
+        alphabet: &Alphabet64,
+        eval: impl Fn(&[u8], bool, bool) -> Verdict,
+    ) -> Self {
+        Self::build_radix64(alphabet, eval)
+    }
+
+    #[must_use]
+    pub(crate) fn last_radix64(
+        alphabet: &Alphabet64,
+        eval: impl Fn(&[u8], bool) -> Verdict,
+    ) -> Self {
+        Self::build_radix64(alphabet, |s, exact, _| eval(s, exact))
+    }
+
+    #[must_use]
+    pub(crate) fn first_skeleton(
         alphabet: &Alphabet16,
         skeleton: &SkeletonTemplate,
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
@@ -973,20 +1014,15 @@ impl RadixFirstProbe {
         } else {
             skeleton.var_pos(2)
         };
-        let exact_len = var_len <= 2;
-        let strictly_longer = var_len > 2;
+        let (exact_len, strictly_longer) = (var_len <= 2, var_len > 2);
         let mut buf = [0u8; 64];
         buf[..prefix_end].copy_from_slice(&skeleton.template_bytes()[..prefix_end]);
         let mut lut = [Verdict::Reject; 256];
-        let mut any_possible = false;
-        let mut all_accept = true;
+        let mut tracker = VerdictTracker::new();
         if var_len == 1 {
             for d0 in 0..digits {
                 buf[p0] = db[d0];
-                let v = eval(&buf[..prefix_end], exact_len, strictly_longer);
-                lut[d0] = v;
-                any_possible |= v != Verdict::Reject;
-                all_accept &= v == Verdict::Accept;
+                lut[d0] = tracker.record(eval(&buf[..prefix_end], exact_len, strictly_longer));
             }
         } else {
             let p1 = skeleton.var_pos(1);
@@ -994,45 +1030,53 @@ impl RadixFirstProbe {
                 buf[p0] = db[d0];
                 for d1 in 0..digits {
                     buf[p1] = db[d1];
-                    let v = eval(&buf[..prefix_end], exact_len, strictly_longer);
-                    lut[d0 | (d1 << 4)] = v;
-                    any_possible |= v != Verdict::Reject;
-                    all_accept &= v == Verdict::Accept;
+                    lut[d0 | (d1 << 4)] =
+                        tracker.record(eval(&buf[..prefix_end], exact_len, strictly_longer));
                 }
             }
         }
-        if !any_possible {
-            Self::All(Verdict::Reject)
-        } else if all_accept {
-            Self::All(Verdict::Accept)
-        } else {
-            Self::Skeleton { lut }
-        }
+        tracker.finish(Self::Skeleton { lut })
     }
 
     #[must_use]
-    pub(crate) fn for_radix64(
-        alphabet: &Alphabet64,
-        eval: impl Fn(&[u8], bool, bool) -> Verdict,
+    pub(crate) fn last_skeleton(
+        alphabet: &Alphabet16,
+        skeleton: &SkeletonTemplate,
+        eval: impl Fn(&[u8], bool) -> Verdict,
     ) -> Self {
         let digits = alphabet.digits();
         let db = alphabet.digit_bytes();
-        let mut lut = [Verdict::Reject; 64];
-        let mut any_possible = false;
-        let mut all_accept = true;
-        for d0 in 0..digits {
-            let v = eval(&[db[d0]], false, false);
-            lut[d0] = v;
-            any_possible |= v != Verdict::Reject;
-            all_accept &= v == Verdict::Accept;
-        }
-        if !any_possible {
-            Self::All(Verdict::Reject)
-        } else if all_accept {
-            Self::All(Verdict::Accept)
+        let total_len = usize::from(skeleton.total_len());
+        let var_len = usize::from(skeleton.variable_len());
+        let mut buf = [0u8; 64];
+        let mut lut = [Verdict::Reject; 256];
+        let mut tracker = VerdictTracker::new();
+        let is_odd = (var_len & 1) == 1;
+        let suf_start = if var_len <= if is_odd { 1 } else { 2 } {
+            0
         } else {
-            Self::Radix64 { lut }
+            skeleton.var_pos(var_len - if is_odd { 2 } else { 3 }) + 1
+        };
+        let is_full = suf_start == 0;
+        let tail_len = total_len - suf_start;
+        buf[..tail_len].copy_from_slice(&skeleton.template_bytes()[suf_start..total_len]);
+        let p_last = skeleton.var_pos(var_len - 1) - suf_start;
+        if is_odd {
+            for d0 in 0..digits {
+                buf[p_last] = db[d0];
+                lut[d0] = tracker.record(eval(&buf[..tail_len], is_full));
+            }
+        } else {
+            let p_prev = skeleton.var_pos(var_len - 2) - suf_start;
+            for d0 in 0..digits {
+                buf[p_prev] = db[d0];
+                for d1 in 0..digits {
+                    buf[p_last] = db[d1];
+                    lut[d0 | (d1 << 4)] = tracker.record(eval(&buf[..tail_len], is_full));
+                }
+            }
         }
+        tracker.finish(Self::Skeleton { lut })
     }
 
     #[inline(always)]
@@ -1049,7 +1093,7 @@ impl RadixFirstProbe {
 
     #[inline(always)]
     #[must_use]
-    pub(crate) fn probe(&self, packed: &[u8], res_len: usize) -> Verdict {
+    pub(crate) fn probe_first(&self, packed: &[u8], res_len: usize) -> Verdict {
         match self {
             Self::All(v) => *v,
             Self::Nibble16 { pair, single } => {
@@ -1064,160 +1108,18 @@ impl RadixFirstProbe {
             Self::Radix64 { lut } => lut[usize::from(packed[0] & RADIX64_DIGIT_MASK)],
         }
     }
-}
-
-/// 1-byte compressed-domain last-chunk verdict LUT for `Direct + Radix` `ends_with` (exact & CI).
-pub(crate) enum RadixLastProbe {
-    All(Verdict),
-    Nibble16 {
-        even: [Verdict; 256],
-        odd: [Verdict; 16],
-    },
-    Skeleton {
-        lut: [Verdict; 256],
-    },
-    Radix64 {
-        lut: [Verdict; 64],
-    },
-}
-
-impl RadixLastProbe {
-    #[must_use]
-    pub(crate) fn for_nibble16(
-        alphabet: &Alphabet16,
-        eval: impl Fn(&[u8], bool) -> Verdict,
-    ) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
-        let mut even = [Verdict::Reject; 256];
-        let mut odd = [Verdict::Reject; 16];
-        let mut any_possible = false;
-        let mut all_accept = true;
-        for d0 in 0..digits {
-            let v1 = eval(&[db[d0]], false);
-            odd[d0] = v1;
-            any_possible |= v1 != Verdict::Reject;
-            all_accept &= v1 == Verdict::Accept;
-            for d1 in 0..digits {
-                let v2 = eval(&[db[d0], db[d1]], false);
-                even[d0 | (d1 << 4)] = v2;
-                any_possible |= v2 != Verdict::Reject;
-                all_accept &= v2 == Verdict::Accept;
-            }
-        }
-        if !any_possible {
-            Self::All(Verdict::Reject)
-        } else if all_accept {
-            Self::All(Verdict::Accept)
-        } else {
-            Self::Nibble16 { even, odd }
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn for_skeleton(
-        alphabet: &Alphabet16,
-        skeleton: &SkeletonTemplate,
-        eval: impl Fn(&[u8], bool) -> Verdict,
-    ) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
-        let total_len = usize::from(skeleton.total_len());
-        let var_len = usize::from(skeleton.variable_len());
-        let mut buf = [0u8; 64];
-        let mut lut = [Verdict::Reject; 256];
-        let mut any_possible = false;
-        let mut all_accept = true;
-        if (var_len & 1) == 1 {
-            let suf_start = if var_len == 1 {
-                0
-            } else {
-                skeleton.var_pos(var_len - 2) + 1
-            };
-            let is_full = suf_start == 0;
-            let p_last = skeleton.var_pos(var_len - 1) - suf_start;
-            let tail_len = total_len - suf_start;
-            buf[..tail_len].copy_from_slice(&skeleton.template_bytes()[suf_start..total_len]);
-            for d0 in 0..digits {
-                buf[p_last] = db[d0];
-                let v = eval(&buf[..tail_len], is_full);
-                lut[d0] = v;
-                any_possible |= v != Verdict::Reject;
-                all_accept &= v == Verdict::Accept;
-            }
-        } else {
-            let suf_start = if var_len == 2 {
-                0
-            } else {
-                skeleton.var_pos(var_len - 3) + 1
-            };
-            let is_full = suf_start == 0;
-            let p_prev = skeleton.var_pos(var_len - 2) - suf_start;
-            let p_last = skeleton.var_pos(var_len - 1) - suf_start;
-            let tail_len = total_len - suf_start;
-            buf[..tail_len].copy_from_slice(&skeleton.template_bytes()[suf_start..total_len]);
-            for d0 in 0..digits {
-                buf[p_prev] = db[d0];
-                for d1 in 0..digits {
-                    buf[p_last] = db[d1];
-                    let v = eval(&buf[..tail_len], is_full);
-                    lut[d0 | (d1 << 4)] = v;
-                    any_possible |= v != Verdict::Reject;
-                    all_accept &= v == Verdict::Accept;
-                }
-            }
-        }
-        if !any_possible {
-            Self::All(Verdict::Reject)
-        } else if all_accept {
-            Self::All(Verdict::Accept)
-        } else {
-            Self::Skeleton { lut }
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn for_radix64(
-        alphabet: &Alphabet64,
-        eval: impl Fn(&[u8], bool) -> Verdict,
-    ) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
-        let mut lut = [Verdict::Reject; 64];
-        let mut any_possible = false;
-        let mut all_accept = true;
-        for d0 in 0..digits {
-            let v = eval(&[db[d0]], false);
-            lut[d0] = v;
-            any_possible |= v != Verdict::Reject;
-            all_accept &= v == Verdict::Accept;
-        }
-        if !any_possible {
-            Self::All(Verdict::Reject)
-        } else if all_accept {
-            Self::All(Verdict::Accept)
-        } else {
-            Self::Radix64 { lut }
-        }
-    }
 
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn is_all_reject(&self) -> bool {
-        matches!(self, Self::All(Verdict::Reject))
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn probe(&self, packed: &[u8], res_len: usize) -> Verdict {
+    pub(crate) fn probe_last(&self, packed: &[u8], res_len: usize) -> Verdict {
         match self {
             Self::All(v) => *v,
-            Self::Nibble16 { even, odd } => {
+            Self::Nibble16 { pair, single } => {
                 let last = packed[packed.len() - 1];
                 if (res_len & 1) == 0 {
-                    even[usize::from(last)]
+                    pair[usize::from(last)]
                 } else {
-                    odd[usize::from(last & NIBBLE_DIGIT_MASK)]
+                    single[usize::from(last & NIBBLE_DIGIT_MASK)]
                 }
             }
             Self::Skeleton { lut } => lut[usize::from(packed[packed.len() - 1])],

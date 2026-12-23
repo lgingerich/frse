@@ -422,9 +422,7 @@ fn build_preset_dict_into<'a>(
         for off in 0..snippet.len().saturating_sub(3) {
             let abs = base + off;
             if abs + 4 <= scratch_dict.len() {
-                let b = &mut dict_ht[hash4_slot(hash4_raw(&scratch_dict, abs), DICT_HASH_BITS)];
-                b[1] = b[0];
-                b[0] = narrow::<u16, _>(abs + 1);
+                insert_dict_hash(dict_ht, &scratch_dict, abs);
             }
         }
         if scratch_dict.len() + 16 >= cap {
@@ -440,6 +438,13 @@ fn build_preset_dict_into<'a>(
     for snippet in chosen.into_iter().rev() {
         dict_out.extend_from_slice(snippet);
     }
+}
+
+#[inline(always)]
+fn insert_dict_hash(dict_ht: &mut [[u16; 2]], dict: &[u8], pos: usize) {
+    let b = &mut dict_ht[hash4_slot(hash4_raw(dict, pos), DICT_HASH_BITS)];
+    b[1] = b[0];
+    b[0] = narrow::<u16, _>(pos + 1);
 }
 
 fn is_covered_in_dict(scratch_dict: &[u8], dict_ht: &[[u16; 2]], snippet: &[u8]) -> bool {
@@ -576,9 +581,7 @@ impl<'d, 's> RowLzEncoder<'d, 's> {
         if dict.len() >= LZ_MIN_MATCH {
             tables.dict_ht.fill([0u16; 2]);
             for pos in 0..=dict.len() - LZ_MIN_MATCH {
-                let b = &mut tables.dict_ht[hash4_slot(hash4_raw(dict, pos), DICT_HASH_BITS)];
-                b[1] = b[0];
-                b[0] = narrow::<u16, _>(pos + 1);
+                insert_dict_hash(&mut tables.dict_ht, dict, pos);
             }
         }
         Self { dict, tables }
@@ -878,53 +881,7 @@ fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
 
 #[inline]
 fn decode_row_lz_inner(dict: &[u8], comp: &[u8], out: &mut [u8], expected_len: usize) {
-    let mut comp_byte_offset = 0usize;
-    let mut out_byte_offset = 0usize;
-    let comp_len_bytes = comp.len();
-    let dict_len_bytes = dict.len();
-    while comp_byte_offset < comp_len_bytes {
-        let token = comp[comp_byte_offset];
-        comp_byte_offset += 1;
-        let mut lit_len = usize::from(token >> 4);
-        if lit_len == 15 {
-            lit_len = read_ext_len_trusted(comp, &mut comp_byte_offset, lit_len);
-        }
-        if lit_len > 0 {
-            copy_wild_external(out, out_byte_offset, comp, comp_byte_offset, lit_len);
-            comp_byte_offset += lit_len;
-            out_byte_offset += lit_len;
-        }
-        if comp_byte_offset >= comp_len_bytes {
-            break;
-        }
-        let offset = usize::from(u16::from_le_bytes([
-            comp[comp_byte_offset],
-            comp[comp_byte_offset + 1],
-        ]));
-        comp_byte_offset += 2;
-        let mut match_len = LZ_MIN_MATCH + usize::from(token & 0x0F);
-        if (token & 0x0F) == 15 {
-            match_len = read_ext_len_trusted(comp, &mut comp_byte_offset, match_len);
-        }
-        if offset <= out_byte_offset {
-            copy_match_intra(out, out_byte_offset, offset, match_len);
-            out_byte_offset += match_len;
-        } else {
-            let dict_back = offset - out_byte_offset;
-            let dict_start = dict_len_bytes - dict_back;
-            if match_len <= dict_back {
-                copy_wild_external(out, out_byte_offset, dict, dict_start, match_len);
-                out_byte_offset += match_len;
-            } else {
-                out[out_byte_offset..out_byte_offset + dict_back]
-                    .copy_from_slice(&dict[dict_start..dict_start + dict_back]);
-                out_byte_offset += dict_back;
-                let rem = match_len - dict_back;
-                copy_overlap(out, out_byte_offset, 0, rem);
-                out_byte_offset += rem;
-            }
-        }
-    }
+    let out_byte_offset = decode_row_lz_core::<false>(dict, comp, out, expected_len);
     // Debug-only on hot per-row decode path; wire validation already verified exact row length.
     debug_assert_eq!(
         out_byte_offset, expected_len,
@@ -940,25 +897,41 @@ fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) -> usize {
         return 0;
     }
     let want = target.len();
+    decode_row_lz_core::<true>(dict, comp, target, want)
+}
+
+#[inline(always)]
+fn decode_row_lz_core<const PREFIX: bool>(
+    dict: &[u8],
+    comp: &[u8],
+    out: &mut [u8],
+    want: usize,
+) -> usize {
     let mut comp_byte_offset = 0usize;
     let mut out_byte_offset = 0usize;
     let comp_len_bytes = comp.len();
     let dict_len_bytes = dict.len();
-    while comp_byte_offset < comp_len_bytes && out_byte_offset < want {
+    while comp_byte_offset < comp_len_bytes && (!PREFIX || out_byte_offset < want) {
         let token = comp[comp_byte_offset];
         comp_byte_offset += 1;
         let mut lit_len = usize::from(token >> 4);
         if lit_len == 15 {
             lit_len = read_ext_len_trusted(comp, &mut comp_byte_offset, lit_len);
         }
-        let take_lit = lit_len.min(want - out_byte_offset);
-        if take_lit > 0 {
-            target[out_byte_offset..out_byte_offset + take_lit]
-                .copy_from_slice(&comp[comp_byte_offset..comp_byte_offset + take_lit]);
-            out_byte_offset += take_lit;
+        if PREFIX {
+            let take_lit = lit_len.min(want - out_byte_offset);
+            if take_lit > 0 {
+                out[out_byte_offset..out_byte_offset + take_lit]
+                    .copy_from_slice(&comp[comp_byte_offset..comp_byte_offset + take_lit]);
+                out_byte_offset += take_lit;
+            }
+            comp_byte_offset += lit_len;
+        } else if lit_len > 0 {
+            copy_wild_external(out, out_byte_offset, comp, comp_byte_offset, lit_len);
+            comp_byte_offset += lit_len;
+            out_byte_offset += lit_len;
         }
-        comp_byte_offset += lit_len;
-        if out_byte_offset >= want || comp_byte_offset >= comp_len_bytes {
+        if (PREFIX && out_byte_offset >= want) || comp_byte_offset >= comp_len_bytes {
             break;
         }
         let offset = usize::from(u16::from_le_bytes([
@@ -970,26 +943,34 @@ fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) -> usize {
         if (token & 0x0F) == 15 {
             match_len = read_ext_len_trusted(comp, &mut comp_byte_offset, match_len);
         }
-        let take_match = match_len.min(want - out_byte_offset);
+        let take_match = if PREFIX {
+            match_len.min(want - out_byte_offset)
+        } else {
+            match_len
+        };
         if offset <= out_byte_offset {
-            copy_overlap(
-                target,
-                out_byte_offset,
-                out_byte_offset - offset,
-                take_match,
-            );
+            if PREFIX {
+                copy_overlap(out, out_byte_offset, out_byte_offset - offset, take_match);
+            } else {
+                copy_match_intra(out, out_byte_offset, offset, take_match);
+            }
             out_byte_offset += take_match;
         } else {
             let dict_back = offset - out_byte_offset;
             let dict_start = dict_len_bytes - dict_back;
-            let from_dict = take_match.min(dict_back);
-            target[out_byte_offset..out_byte_offset + from_dict]
-                .copy_from_slice(&dict[dict_start..dict_start + from_dict]);
-            out_byte_offset += from_dict;
-            let rem = take_match - from_dict;
-            if rem > 0 {
-                copy_overlap(target, out_byte_offset, 0, rem);
-                out_byte_offset += rem;
+            if !PREFIX && take_match <= dict_back {
+                copy_wild_external(out, out_byte_offset, dict, dict_start, take_match);
+                out_byte_offset += take_match;
+            } else {
+                let from_dict = take_match.min(dict_back);
+                out[out_byte_offset..out_byte_offset + from_dict]
+                    .copy_from_slice(&dict[dict_start..dict_start + from_dict]);
+                out_byte_offset += from_dict;
+                let rem = take_match - from_dict;
+                if rem > 0 {
+                    copy_overlap(out, out_byte_offset, 0, rem);
+                    out_byte_offset += rem;
+                }
             }
         }
     }

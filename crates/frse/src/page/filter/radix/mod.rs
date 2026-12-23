@@ -24,8 +24,8 @@ use super::scan::{
 };
 use crate::codecs::Verdict;
 use crate::codecs::radix::{
-    Alphabet, NO_DIGIT, PackedAlphabet, RadixExceptions, RadixFirstProbe, RadixLastProbe,
-    eval_prefix_between, eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
+    Alphabet, NO_DIGIT, PackedAlphabet, RadixByteProbe, RadixExceptions, eval_prefix_between,
+    eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
 };
 use crate::errors::FrseError;
 use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx};
@@ -59,13 +59,13 @@ pub(super) fn fill_cp_res_lens(
 fn build_radix_first_probe(
     meta: &ParsedRadixMeta,
     eval: impl Fn(&[u8], bool, bool) -> Verdict,
-) -> RadixFirstProbe {
+) -> RadixByteProbe {
     match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => RadixFirstProbe::for_nibble16(alphabet, eval),
+        ParsedRadixMeta::Nibble16 { alphabet } => RadixByteProbe::first_nibble16(alphabet, eval),
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            RadixFirstProbe::for_skeleton(alphabet, skeleton, eval)
+            RadixByteProbe::first_skeleton(alphabet, skeleton, eval)
         }
-        ParsedRadixMeta::Radix64 { alphabet } => RadixFirstProbe::for_radix64(alphabet, eval),
+        ParsedRadixMeta::Radix64 { alphabet } => RadixByteProbe::first_radix64(alphabet, eval),
     }
 }
 
@@ -73,13 +73,13 @@ fn build_radix_first_probe(
 fn build_radix_last_probe(
     meta: &ParsedRadixMeta,
     eval: impl Fn(&[u8], bool) -> Verdict,
-) -> RadixLastProbe {
+) -> RadixByteProbe {
     match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => RadixLastProbe::for_nibble16(alphabet, eval),
+        ParsedRadixMeta::Nibble16 { alphabet } => RadixByteProbe::last_nibble16(alphabet, eval),
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            RadixLastProbe::for_skeleton(alphabet, skeleton, eval)
+            RadixByteProbe::last_skeleton(alphabet, skeleton, eval)
         }
-        ParsedRadixMeta::Radix64 { alphabet } => RadixLastProbe::for_radix64(alphabet, eval),
+        ParsedRadixMeta::Radix64 { alphabet } => RadixByteProbe::last_radix64(alphabet, eval),
     }
 }
 
@@ -205,7 +205,7 @@ pub(in crate::page::filter) fn try_pack_radix_eq_needle_ci(
 #[inline(always)]
 pub(super) fn eval_first_probe_lanes(
     ctx: RadixGroupCtx<'_>,
-    probe: &RadixFirstProbe,
+    probe: &RadixByteProbe,
     spans: &[(u32, u32); PACKED_GROUP_SIZE],
     lens_ref: &[u32; PACKED_GROUP_SIZE],
     mut check: u64,
@@ -221,7 +221,7 @@ pub(super) fn eval_first_probe_lanes(
         }
         let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
         let res_len = lens_ref[lane] as usize;
-        match probe.probe(packed, res_len) {
+        match probe.probe_first(packed, res_len) {
             Verdict::Reject => {}
             Verdict::Accept => bits |= 1u64 << lane,
             Verdict::Undecided => {
@@ -251,7 +251,7 @@ pub(in crate::page::filter) fn unpack_radix_cp_spans<'a>(
 #[inline(always)]
 pub(super) fn eval_ends_with_radix_lanes<const IGNORE_ASCII_CASE: bool>(
     ctx: RadixGroupCtx<'_>,
-    probe: &RadixLastProbe,
+    probe: &RadixByteProbe,
     rbuf: &RadixGroupBuf,
     base: usize,
     mut check: u64,
@@ -268,7 +268,7 @@ pub(super) fn eval_ends_with_radix_lanes<const IGNORE_ASCII_CASE: bool>(
                 continue;
             }
             let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
-            match probe.probe(packed, res_len) {
+            match probe.probe_last(packed, res_len) {
                 Verdict::Reject => {}
                 Verdict::Accept => bits |= 1u64 << lane,
                 Verdict::Undecided => {
@@ -513,7 +513,7 @@ impl FramedScan<'_> {
 
     fn scan_between_direct_radix_general(
         self,
-        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixFirstProbe),
+        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixByteProbe),
         (body_lower, body_upper): ByteBounds<'_>,
         (empty_matches, exact_cp_matches): (bool, bool),
         out: &mut [u64],
@@ -624,7 +624,7 @@ impl FramedScan<'_> {
 
     fn scan_starts_with_direct_radix_general<const IGNORE_ASCII_CASE: bool>(
         self,
-        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixFirstProbe),
+        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixByteProbe),
         body_prefix: &[u8],
         min_rlen: u32,
         out: &mut [u64],
@@ -716,7 +716,7 @@ impl FramedScan<'_> {
 
     fn scan_ends_with_direct_radix_general<const IGNORE_ASCII_CASE: bool>(
         self,
-        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixLastProbe),
+        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixByteProbe),
         (suffix, min_rlen, cp_len): (&[u8], u32, u32),
         out: &mut [u64],
     ) {

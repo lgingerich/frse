@@ -1,6 +1,6 @@
 use super::fold_alphabet_needle;
 use crate::codecs::Verdict;
-use crate::codecs::radix::{Alphabet64, NO_DIGIT, RadixFirstProbe, RadixLastProbe};
+use crate::codecs::radix::{Alphabet64, NO_DIGIT, RadixByteProbe};
 use crate::page::filter::scan::FramedScan;
 use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupCtx};
 use crate::util::indexed_packed::IndexedPackedU32;
@@ -249,17 +249,17 @@ fn scan_fixed_stride_lut_groups(
 pub(super) fn scan_fixed_stride_first_probe_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
-    probe: &RadixFirstProbe,
+    probe: &RadixByteProbe,
     (step, res_len): (usize, usize),
     out: &mut [u64],
     verify_undecided: impl FnMut(&[u8]) -> bool,
 ) {
     match probe {
-        RadixFirstProbe::All(Verdict::Reject) => {}
-        RadixFirstProbe::All(Verdict::Accept) => {
+        RadixByteProbe::All(Verdict::Reject) => {}
+        RadixByteProbe::All(Verdict::Accept) => {
             scan.fill_all_active(out);
         }
-        RadixFirstProbe::All(Verdict::Undecided) => {
+        RadixByteProbe::All(Verdict::Undecided) => {
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
@@ -269,7 +269,7 @@ pub(super) fn scan_fixed_stride_first_probe_groups(
                 verify_undecided,
             );
         }
-        RadixFirstProbe::Nibble16 { single, .. } if res_len == 1 => {
+        RadixByteProbe::Nibble16 { single, .. } if res_len == 1 => {
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
@@ -279,7 +279,7 @@ pub(super) fn scan_fixed_stride_first_probe_groups(
                 verify_undecided,
             );
         }
-        RadixFirstProbe::Nibble16 { pair: lut, .. } | RadixFirstProbe::Skeleton { lut } => {
+        RadixByteProbe::Nibble16 { pair: lut, .. } | RadixByteProbe::Skeleton { lut } => {
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
@@ -289,7 +289,7 @@ pub(super) fn scan_fixed_stride_first_probe_groups(
                 verify_undecided,
             );
         }
-        RadixFirstProbe::Radix64 { lut } => {
+        RadixByteProbe::Radix64 { lut } => {
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
@@ -370,15 +370,15 @@ fn scan_fixed_stride_radix64_last_probe(
 pub(super) fn scan_fixed_stride_last_probe_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
-    probe: &RadixLastProbe,
+    probe: &RadixByteProbe,
     (step, res_len): (usize, usize),
     out: &mut [u64],
     verify_undecided: impl FnMut(&[u8]) -> bool,
 ) {
     match probe {
-        RadixLastProbe::All(Verdict::Reject) => {}
-        RadixLastProbe::All(Verdict::Accept) => scan.fill_all_active(out),
-        RadixLastProbe::All(Verdict::Undecided) => {
+        RadixByteProbe::All(Verdict::Reject) => {}
+        RadixByteProbe::All(Verdict::Accept) => scan.fill_all_active(out),
+        RadixByteProbe::All(Verdict::Undecided) => {
             scan_fixed_stride_lut_groups(
                 scan,
                 ctx,
@@ -388,29 +388,7 @@ pub(super) fn scan_fixed_stride_last_probe_groups(
                 verify_undecided,
             );
         }
-        RadixLastProbe::Nibble16 { even, .. } if (res_len & 1) == 0 => {
-            let last = step - 1;
-            scan_fixed_stride_lut_groups(
-                scan,
-                ctx,
-                step,
-                out,
-                |row| even[usize::from(row[last])],
-                verify_undecided,
-            );
-        }
-        RadixLastProbe::Nibble16 { odd, .. } => {
-            let last = step - 1;
-            scan_fixed_stride_lut_groups(
-                scan,
-                ctx,
-                step,
-                out,
-                |row| odd[usize::from(row[last] & 0x0F)],
-                verify_undecided,
-            );
-        }
-        RadixLastProbe::Skeleton { lut } => {
+        RadixByteProbe::Nibble16 { pair: lut, .. } if (res_len & 1) == 0 => {
             let last = step - 1;
             scan_fixed_stride_lut_groups(
                 scan,
@@ -421,7 +399,29 @@ pub(super) fn scan_fixed_stride_last_probe_groups(
                 verify_undecided,
             );
         }
-        RadixLastProbe::Radix64 { lut } => {
+        RadixByteProbe::Nibble16 { single, .. } => {
+            let last = step - 1;
+            scan_fixed_stride_lut_groups(
+                scan,
+                ctx,
+                step,
+                out,
+                |row| single[usize::from(row[last] & 0x0F)],
+                verify_undecided,
+            );
+        }
+        RadixByteProbe::Skeleton { lut } => {
+            let last = step - 1;
+            scan_fixed_stride_lut_groups(
+                scan,
+                ctx,
+                step,
+                out,
+                |row| lut[usize::from(row[last])],
+                verify_undecided,
+            );
+        }
+        RadixByteProbe::Radix64 { lut } => {
             scan_fixed_stride_radix64_last_probe(
                 scan,
                 ctx,
@@ -507,7 +507,7 @@ fn radix64_ci_digit_pair(alphabet: &Alphabet64, byte: u8) -> Option<(u8, u8)> {
 pub(super) fn scan_fixed_stride_ambiguous_ci_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
-    (probe, step, res_len, needle): (&RadixFirstProbe, usize, usize, &[u8]),
+    (probe, step, res_len, needle): (&RadixByteProbe, usize, usize, &[u8]),
     out: &mut [u64],
 ) {
     if let ParsedRadixMeta::Radix64 { alphabet } = ctx.meta
@@ -544,7 +544,7 @@ pub(super) fn scan_fixed_stride_ambiguous_ci_groups(
         return;
     }
     scan_fixed_stride_groups_with(scan, ctx, step, out, |row| {
-        match probe.probe(row, res_len) {
+        match probe.probe_first(row, res_len) {
             Verdict::Reject => false,
             Verdict::Accept => true,
             Verdict::Undecided => ctx.meta.clean_row_starts_with_case::<true>(row, needle),
