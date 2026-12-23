@@ -40,7 +40,7 @@ enum Commands {
     Asm(asm::Args),
     /// Profile one benchmark with samply or macOS `sample` (`--text` / `--breakdown`).
     Profile(profile::Args),
-    /// Enforce acyclic module layering, TigerStyle hygiene, and file-size guardrails.
+    /// Enforce acyclic module layering and TigerStyle hygiene (`unsafe` allowlist, reasoned lints).
     ArchCheck,
 }
 

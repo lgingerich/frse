@@ -118,10 +118,10 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
 - Never introduce `unsafe`, `core::arch`, `std::arch`, inline assembly, or C/C++ FFI in `src/`.
 - Never make `src/` depend on `benches/` or Arrow crates.
 - Never break `O(1)` / bounded-16-row random access with unbounded prefix chains or whole-block LZ/entropy wrappers inside an `FRSE` page.
-- Never violate the module layering DAG, add unreasoned lint suppressions (`#[allow]` is denied; use `#[expect(..., reason = "...")]`), or grow files past the `cargo xtask arch-check` guardrails.
+- Never violate the module layering DAG or add unreasoned lint suppressions (`#[allow]` is denied; use `#[expect(..., reason = "...")]`).
 
 ## Mechanical Enforcement & Verification Philosophy
 
-- **Architecture & TigerStyle Gate (`cargo xtask arch-check`):** Runs in PR CI to enforce the crate-tier DAG, inter-codec isolation, intra-`page/` / `page/encode/` / `page/decode/` DAGs, `frse-arrow` DAG, `unsafe` allowlist, reasoned lint suppressions, and non-test file-size guardrails.
+- **Architecture & TigerStyle Gate (`cargo xtask arch-check`):** Runs in PR CI to enforce the crate-tier DAG, inter-codec isolation, intra-`page/` / `page/encode/` / `page/decode/` DAGs, `frse-arrow` DAG, explicit `unsafe` allowlist, and reasoned lint suppressions.
 - **Explicit State Machines & Cohesive Encapsulation:** Prefer enums/typestates (e.g., `SectionWriter`, `SymbolCacheState`, `WholeDictValidity`, `LexPlan`, `ZeroTokAction`) over correlated `bool`/`Option` pairs, and encapsulate repeated parameter clusters onto cohesive structs/methods (zero-cost `Copy` views on hot paths).
 - **Testing Philosophy:** See [TESTING_PHILOSOPHY.md](TESTING_PHILOSOPHY.md) for the 6-layer differential oracle, `proptest`, wire-mutation fuzzing, Miri, and Kani verification suite.

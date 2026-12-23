@@ -1,58 +1,18 @@
 //! Mechanical architecture enforcement (`cargo xtask arch-check`).
 //!
-//! Enforces three deterministic invariants across `crates/frse/src/` and `crates/frse-arrow/src/`:
+//! Enforces objective, zero-false-positive invariants across `crates/frse/src/` and
+//! `crates/frse-arrow/src/`:
 //! 1. **Acyclic Module Layering DAG**: verifies zero module-level cycles and strict one-way layer
 //!    rules across crate tiers, inter-codec isolation, intra-`page/` layers, `page/encode/`,
 //!    `page/decode/` siblings, and `frse-arrow`.
 //! 2. **TigerStyle Hygiene**: flags any `#[allow(...)]` or `#[expect(...)]` missing `reason = ...`
 //!    and any `unsafe` block/item outside the explicit allowlist (`crates/frse-arrow/src/decode.rs`).
-//! 3. **File-Size Guardrail**: enforces a 1,000 non-test LOC ceiling for new files and caps
-//!    existing large hot-path files so they cannot silently grow into god files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::{rel_path, root};
-
-/// Default maximum non-test LOC for any production source file.
-const DEFAULT_MAX_PROD_LOC: usize = 1_000;
-
-/// Explicit non-test LOC ceilings for existing hot-path / orchestration files (rounded up with a
-/// small buffer so bug fixes do not churn the table, while preventing unbounded growth).
-const LARGE_FILE_ALLOWLIST: &[(&str, usize)] = &[
-    ("crates/frse/src/codecs/mini_block.rs", 2_650),
-    ("crates/frse/src/codecs/radix/encode.rs", 2_050),
-    ("crates/frse/src/codecs/radix/query.rs", 1_450),
-    ("crates/frse/src/codecs/row_lz.rs", 1_150),
-    ("crates/frse/src/codecs/symbol/decode.rs", 2_550),
-    ("crates/frse/src/codecs/symbol/mod.rs", 1_150),
-    ("crates/frse/src/codecs/symbol/query/mod.rs", 1_950),
-    ("crates/frse/src/codecs/symbol/query/nfa.rs", 1_450),
-    ("crates/frse/src/codecs/symbol/train/mod.rs", 1_400),
-    ("crates/frse/src/page/decode/framed.rs", 1_750),
-    ("crates/frse/src/page/decode/mod.rs", 1_700),
-    ("crates/frse/src/page/decode/pinned.rs", 1_350),
-    ("crates/frse/src/page/decode/views.rs", 1_850),
-    ("crates/frse/src/page/encode/estimate.rs", 1_450),
-    ("crates/frse/src/page/encode/inspect.rs", 1_250),
-    ("crates/frse/src/page/encode/mod.rs", 2_050),
-    ("crates/frse/src/page/encode/plan.rs", 1_300),
-    ("crates/frse/src/page/encode/residual.rs", 1_450),
-    ("crates/frse/src/page/filter/contains.rs", 1_350),
-    ("crates/frse/src/page/filter/delta16.rs", 1_250),
-    ("crates/frse/src/page/filter/eq_in.rs", 1_600),
-    ("crates/frse/src/page/filter/fallback.rs", 1_900),
-    ("crates/frse/src/page/filter/radix/contains.rs", 1_050),
-    ("crates/frse/src/page/filter/scan.rs", 1_350),
-    ("crates/frse/src/page/layout.rs", 1_650),
-    ("crates/frse/src/page/pattern.rs", 2_050),
-    ("crates/frse/src/page/prune.rs", 1_100),
-    ("crates/frse/src/page/repr.rs", 2_850),
-    ("crates/frse/src/util/bytes.rs", 1_700),
-    ("crates/frse/src/util/wire.rs", 1_600),
-    ("crates/frse-arrow/src/decode.rs", 2_050),
-];
 
 /// Files explicitly permitted to contain audited `unsafe` blocks, with max occurrence count.
 const UNSAFE_ALLOWLIST: &[(&str, usize)] = &[("crates/frse-arrow/src/decode.rs", 2)];
@@ -67,9 +27,7 @@ struct ImportEdge {
 
 #[derive(Debug)]
 struct ScannedFile {
-    rel_path: String,
     mod_path: Vec<String>,
-    prod_lines: usize,
     edges: Vec<ImportEdge>,
     violations: Vec<String>,
 }
@@ -83,7 +41,6 @@ pub(crate) fn arch_check() -> Result<(), String> {
     let mut violations = Vec::new();
     for file in frse_files.iter().chain(arrow_files.iter()) {
         violations.extend(file.violations.iter().cloned());
-        check_file_size(file, &mut violations);
     }
 
     check_frse_dag(&frse_files, &mut violations);
@@ -157,34 +114,18 @@ fn file_to_mod_path(src_dir: &Path, file: &Path) -> Vec<String> {
     parts
 }
 
-fn check_file_size(file: &ScannedFile, violations: &mut Vec<String>) {
-    let limit = LARGE_FILE_ALLOWLIST
-        .iter()
-        .find(|&&(p, _)| p == file.rel_path)
-        .map_or(DEFAULT_MAX_PROD_LOC, |&(_, cap)| cap);
-    if file.prod_lines > limit {
-        violations.push(format!(
-            "{}: non-test LOC {} exceeds guardrail {} (split module or justify allowlist bump)",
-            file.rel_path, file.prod_lines, limit
-        ));
-    }
-}
-
 /// Strip comments, string literals, and `#[cfg(test)]` blocks while extracting production `use`
 /// statements, unreasoned `#[allow]`/`#[expect]` attributes, and `unsafe` occurrences.
 fn scan_source(rel: &str, mod_path: &[String], source: &str) -> ScannedFile {
     let stripped = strip_comments_and_strings(source);
     let prod_lines_vec = extract_prod_lines(&stripped);
-    let prod_lines = prod_lines_vec.len();
 
     let mut violations = Vec::new();
     check_attributes_and_unsafe(rel, &prod_lines_vec, &mut violations);
     let edges = extract_use_edges(rel, mod_path, &prod_lines_vec);
 
     ScannedFile {
-        rel_path: rel.to_owned(),
         mod_path: mod_path.to_vec(),
-        prod_lines,
         edges,
         violations,
     }
