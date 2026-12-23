@@ -906,11 +906,11 @@ mod tests {
             Err(FrseError::InvalidTag { tag: 2, .. })
         ));
 
-        // 1-symbol U12 dictionary allocates the compact U12 power-of-two tier (1024 entries).
+        // 1-symbol U12 dictionary allocates the fixed U12 table capacity (`SYMBOLS_MAX`).
         let symbol_table = read_wire_for_test(&[1, 0, 1, 1, 1, b'a'])
             .expect("1-symbol U12 symbol table should parse");
         assert_eq!(symbol_table.width, SymbolWidth::U12);
-        assert_eq!(symbol_table.table_capacity(), 1024);
+        assert_eq!(symbol_table.table_capacity(), SYMBOLS_MAX);
     }
 
     #[test]
@@ -1113,8 +1113,8 @@ mod tests {
         u8_ascii.write_wire(&mut u8_wire);
 
         // Non-UTF-8 U12 table without long prefixes.
-        let mut u12_lens = vec![0u8; 1024];
-        let mut u12_t16 = vec![[0u8; 16]; 1024];
+        let mut u12_lens = vec![0u8; SYMBOLS_MAX];
+        let mut u12_t16 = vec![[0u8; 16]; SYMBOLS_MAX];
         u12_lens[0] = 2;
         u12_t16[0][..2].copy_from_slice(&[0xFF, 0xFE]);
         u12_lens[1] = 3;

@@ -1,6 +1,6 @@
 use std::ops::{ControlFlow, Range};
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
+use fearless_simd::{Simd, dispatch, prelude::*, u8x16};
 
 use super::RangeOut;
 use crate::codecs::radix::{
@@ -18,6 +18,7 @@ use crate::page::repr::{
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::slop::{
     PreloadedPrefix, SIMD_INLINE_COPY_MAX, SIMD_SLOP, copy_simd_inline, padded_tail_copy,
+    simd_level,
 };
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
@@ -247,22 +248,17 @@ impl<'a> Delta16Chain<'a> {
 
     /// Tight L1d-streaming assembly of an aligned `Delta16 + Symbol` 2-half tile.
     ///
-    /// Uses slop-padded 16B/32B SIMD loads/stores for short prefix/suffix runs (`<= 32 B`) so
-    /// common `Delta16` chains avoid libc `memmove`/`memcpy` calls. `suf_buf` must carry
-    /// `SIMD_SLOP` trailing bytes whenever `suf_len > 0`.
+    /// Uses slop-padded 16B/32B loads/stores for short prefix/suffix runs (`<= 32 B`) so common
+    /// `Delta16` chains avoid libc `memmove`/`memcpy` calls. `suf_buf` must carry `SIMD_SLOP`
+    /// trailing bytes whenever `suf_len > 0`.
     #[inline(never)]
-    pub(super) fn assemble_tile<S: Simd>(
+    pub(super) fn assemble_tile(
         &mut self,
-        simd: S,
         tile_start: usize,
         (tile_rlens, tile_plens): (&[u32], &[u32]),
         (suf_buf, suf_len): (&[u8], usize),
     ) {
-        assert_eq!(
-            tile_rlens.len(),
-            tile_plens.len(),
-            "Delta16 tile rlens/plens length mismatch"
-        );
+        assert_eq!(tile_rlens.len(), tile_plens.len(), "tile rlens/plens len");
         assert!(
             tile_start.is_multiple_of(DELTA16_GROUP_SIZE),
             "Delta16 bulk tile must begin on a DELTA16_GROUP_SIZE leader boundary"
@@ -271,71 +267,69 @@ impl<'a> Delta16Chain<'a> {
             suf_len == 0 || suf_buf.len() >= suf_len + SIMD_SLOP,
             "Delta16 assemble_tile requires SIMD_SLOP trailing headroom on suf_buf"
         );
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let cp_len = self.cp.len();
-                let cp_vec = PreloadedPrefix::new(simd, self.cp);
-                let out_len = self.output.len();
-                let mut suf_pos = 0usize;
-                let mut write_off = u64_to_usize(self.write_off);
-                let mut out_row = u64_to_usize(self.out_row);
-                let mut prev_body_start = self.prev_body_start.map(u64_to_usize);
-                for (idx, (&rlen_u32, &plen_u32)) in tile_rlens.iter().zip(tile_plens).enumerate() {
-                    if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
-                        prev_body_start = None;
-                    }
-                    let rlen = rlen_u32 as usize;
-                    if rlen > 0 {
-                        let row_start = write_off;
-                        if cp_len > 0 {
-                            cp_vec.write(simd, self.cp, self.output, row_start);
+        dispatch!(simd_level(), simd => {
+            simd.vectorize(
+                #[inline(always)]
+                || {
+                    let cp_len = self.cp.len();
+                    let cp_vec = PreloadedPrefix::new(simd, self.cp);
+                    let out_len = self.output.len();
+                    let mut suf_pos = 0usize;
+                    let mut write_off = u64_to_usize(self.write_off);
+                    let mut out_row = u64_to_usize(self.out_row);
+                    let mut prev_body_start = self.prev_body_start.map(u64_to_usize);
+                    for (idx, (&rlen_u32, &plen_u32)) in tile_rlens.iter().zip(tile_plens).enumerate() {
+                        if (idx & (DELTA16_GROUP_SIZE - 1)) == 0 {
+                            prev_body_start = None;
                         }
-                        let body_start = row_start + cp_len;
-                        let body_len = rlen - cp_len;
-                        if body_len > 0 {
-                            let plen = plen_u32 as usize;
-                            let res_len = body_len - plen;
-                            if plen > 0 {
-                                let pstart = prev_body_start
-                                    .expect("aligned Delta16 group chains off previous row");
-                                copy_delta16_prefix(simd, self.output, pstart, body_start, plen);
+                        let rlen = rlen_u32 as usize;
+                        if rlen > 0 {
+                            let row_start = write_off;
+                            if cp_len > 0 {
+                                cp_vec.write(simd, self.cp, self.output, row_start);
                             }
-                            if res_len > 0 {
-                                let suf_dst = body_start + plen;
-                                copy_slop_short(
-                                    simd,
-                                    suf_buf,
-                                    suf_pos,
-                                    self.output,
-                                    (suf_dst, res_len, out_len),
-                                );
-                                suf_pos += res_len;
+                            let body_start = row_start + cp_len;
+                            let body_len = rlen - cp_len;
+                            if body_len > 0 {
+                                let plen = plen_u32 as usize;
+                                let res_len = body_len - plen;
+                                if plen > 0 {
+                                    let pstart = prev_body_start
+                                        .expect("aligned Delta16 group chains off previous row");
+                                    copy_delta16_prefix(simd, self.output, pstart, body_start, plen);
+                                }
+                                if res_len > 0 {
+                                    let suf_dst = body_start + plen;
+                                    copy_slop_short(
+                                        simd,
+                                        suf_buf,
+                                        suf_pos,
+                                        self.output,
+                                        (suf_dst, res_len, out_len),
+                                    );
+                                    suf_pos += res_len;
+                                }
+                                prev_body_start = Some(body_start);
                             }
-                            prev_body_start = Some(body_start);
+                            write_off = row_start + rlen;
                         }
-                        write_off = row_start + rlen;
+                        out_row += 1;
+                        self.row_offsets[out_row] = narrow(write_off);
                     }
-                    out_row += 1;
-                    self.row_offsets[out_row] = narrow(write_off);
-                }
-                assert_eq!(
-                    suf_pos, suf_len,
-                    "Delta16 tile assembly must consume every decoded suffix byte"
-                );
-                self.write_off = write_off as u64;
-                self.out_row = out_row as u64;
-                self.prev_body_start = prev_body_start.map(|v| v as u64);
-            },
-        );
+                    assert_eq!(
+                        suf_pos, suf_len,
+                        "Delta16 tile assembly must consume every decoded suffix byte"
+                    );
+                    self.write_off = write_off as u64;
+                    self.out_row = out_row as u64;
+                    self.prev_body_start = prev_body_start.map(|v| v as u64);
+                },
+            );
+        });
     }
 }
 
 /// Copy `plen` non-overlapping prefix bytes from `output[pstart..]` into `output[body_start..]`.
-/// For `<= 32 B` with output slop, loads into SIMD registers before storing so even if
-/// `pstart + 16 > body_start` the over-read never aliases the destination write. For
-/// `16..=SIMD_INLINE_COPY_MAX` B, splits at `body_start` and runs an inline 32B/16B SIMD loop
-/// without libc `memcpy` call overhead.
 #[inline(always)]
 fn copy_delta16_prefix<S: Simd>(
     simd: S,
@@ -368,8 +362,7 @@ fn copy_delta16_prefix<S: Simd>(
 }
 
 /// Copy `len` bytes from slop-padded `src[src_off..]` to `dst[dst_off..]`, using 16B/32B SIMD
-/// stores for `<= 32 B` and an inline 32B/16B SIMD loop for `16..=SIMD_INLINE_COPY_MAX` B
-/// (zero `memcpy` calls).
+/// stores for `<= 32 B` and an inline 32B/16B SIMD loop for `16..=SIMD_INLINE_COPY_MAX` B.
 #[inline(always)]
 fn copy_slop_short<S: Simd>(
     simd: S,
@@ -522,38 +515,27 @@ pub(super) fn decode_direct_symbol_range(
         return 0;
     }
     let no_empty = min_rlen as usize >= cp.len();
-    dispatch!(Level::new(), simd => {
-        if cp.is_empty() {
-            decode_direct_symbol_plain(
-                simd,
-                table,
-                sym_view,
-                range,
-                out.output,
-                out.row_offsets,
-            );
-        } else {
-            let mut body_scratch = Vec::new();
-            decode_direct_symbol_prefixed(
-                simd,
-                (table, sym_view),
-                (cp, no_empty),
-                range,
-                out,
-                &mut body_scratch,
-            );
-        }
-    });
+    if cp.is_empty() {
+        decode_direct_symbol_plain(table, sym_view, range, out.output, out.row_offsets);
+    } else {
+        let mut body_scratch = Vec::new();
+        decode_direct_symbol_prefixed(
+            (table, sym_view),
+            (cp, no_empty),
+            range,
+            out,
+            &mut body_scratch,
+        );
+    }
     write_off
 }
 
 /// Minimum output bytes to engage 4-way quarter-chunk parallel `Symbol` decoding (each quarter
-/// receives at least ~512 bytes so the 128B SIMD window loop dominates).
+/// receives at least ~512 bytes so the 128B window loop dominates).
 const SYMBOL_4Q_MIN_BYTES: usize = 2048;
 
 #[inline]
-pub(super) fn decode_direct_symbol_plain<S: Simd>(
-    simd: S,
+pub(super) fn decode_direct_symbol_plain(
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
     range: Range<usize>,
@@ -581,7 +563,6 @@ pub(super) fn decode_direct_symbol_plain<S: Simd>(
             let (o1, rest) = rest.split_at_mut(b2 - b1);
             let (o2, o3) = rest.split_at_mut(b3 - b2);
             table.decode_four_quarter(
-                simd,
                 sym_view.stream,
                 [(t0..t1, o0), (t1..t2, o1), (t2..t3, o2), (t3..t4, o3)],
             );
@@ -603,7 +584,7 @@ pub(super) fn decode_direct_symbol_plain<S: Simd>(
             .then_some((mid_row, mid_byte))
         })
         .flatten();
-    decode_symbol_2h_or_span(simd, table, sym_view, range, output, midpoint);
+    decode_symbol_2h_or_span(table, sym_view, range, output, midpoint);
 }
 
 /// Maximum decoded body bytes per L1D-resident tile in [`decode_direct_symbol_prefixed`].
@@ -741,56 +722,51 @@ fn plan_prefixed_tile_general(
 /// Scatter `const_prefix` + contiguous L1D-hot `body_buf` into `output` using inline SIMD copies
 /// for short and medium bodies (`<= SIMD_INLINE_COPY_MAX`, zero `memcpy` calls).
 #[inline(never)]
-fn scatter_prefixed_tile<S: Simd>(
-    simd: S,
-    cp: &[u8],
-    body_buf: &[u8],
-    output: &mut [u8],
-    row_offsets: &[u32],
-) {
-    simd.vectorize(
-        #[inline(always)]
-        || {
-            let cp_len = cp.len();
-            let cp_vec = PreloadedPrefix::new(simd, cp);
-            let mut src_off = 0usize;
-            for pair in row_offsets.windows(2) {
-                let row_start = pair[0] as usize;
-                let row_end = pair[1] as usize;
-                if row_end <= row_start {
-                    continue;
+fn scatter_prefixed_tile(cp: &[u8], body_buf: &[u8], output: &mut [u8], row_offsets: &[u32]) {
+    dispatch!(simd_level(), simd => {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                let cp_len = cp.len();
+                let cp_vec = PreloadedPrefix::new(simd, cp);
+                let mut src_off = 0usize;
+                for pair in row_offsets.windows(2) {
+                    let row_start = pair[0] as usize;
+                    let row_end = pair[1] as usize;
+                    if row_end <= row_start {
+                        continue;
+                    }
+                    cp_vec.write(simd, cp, output, row_start);
+                    let body_start = row_start + cp_len;
+                    if row_end <= body_start {
+                        continue;
+                    }
+                    let body_len = row_end - body_start;
+                    copy_slop_short(
+                        simd,
+                        body_buf,
+                        src_off,
+                        output,
+                        (body_start, body_len, output.len()),
+                    );
+                    src_off += body_len;
                 }
-                cp_vec.write(simd, cp, output, row_start);
-                let body_start = row_start + cp_len;
-                if row_end <= body_start {
-                    continue;
-                }
-                let body_len = row_end - body_start;
-                copy_slop_short(
-                    simd,
-                    body_buf,
-                    src_off,
-                    output,
-                    (body_start, body_len, output.len()),
-                );
-                src_off += body_len;
-            }
-        },
-    );
+            },
+        );
+    });
 }
 
 /// Maximum average decoded body bytes per row for which the 2-pass L1D-tiled 2-half batch decode +
-/// inline SIMD scatter beats single-pass per-row decoding. Derived from `PREFIXED_TILE_BODY_MAX`
+/// inline scatter beats single-pass per-row decoding. Derived from `PREFIXED_TILE_BODY_MAX`
 /// (`16 KiB`) and `SIMD_INLINE_COPY_MAX` (`512 B`): up to `256 B` average body keeps `>= 64` rows
-/// per 16 KiB tile and stays inside the inline SIMD copy ceiling so continuous 2-half 0-spill SIMD
-/// decode + L1d-hot scatter beats single-stream per-row decode without unpacking per-row
-/// `TOK_LENS`; above `256 B` (or with token-0 `LongPrefix`es, where single-pass peels token-0 once
-/// per row without per-quad LP checks), single-pass direct decode avoids copying long bodies twice.
+/// per 16 KiB tile and stays inside the inline copy ceiling so continuous 2-half decode + L1d-hot
+/// scatter beats single-stream per-row decode without unpacking per-row `TOK_LENS`; above `256 B`
+/// (or with token-0 `LongPrefix`es, where single-pass peels token-0 once per row without per-quad
+/// LP checks), single-pass direct decode avoids copying long bodies twice.
 const PREFIXED_TILED_AVG_BODY_MAX: usize = 256;
 
 #[inline]
-fn decode_direct_symbol_prefixed_tiled<S: Simd>(
-    simd: S,
+fn decode_direct_symbol_prefixed_tiled(
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
     (cp, no_empty): (&[u8], bool),
     range: Range<usize>,
@@ -812,7 +788,6 @@ fn decode_direct_symbol_prefixed_tiled<S: Simd>(
                 if tile_body > 0 {
                     let dst_end = out.output.len().min(row_end + SIMD_SLOP);
                     decode_symbol_2h_or_span(
-                        simd,
                         table,
                         sym_view,
                         (range.start + rel)..(range.start + rel_end),
@@ -828,7 +803,6 @@ fn decode_direct_symbol_prefixed_tiled<S: Simd>(
                     body_scratch.resize(need, 0);
                 }
                 decode_symbol_2h_or_span(
-                    simd,
                     table,
                     sym_view,
                     (range.start + rel)..(range.start + rel_end),
@@ -837,7 +811,6 @@ fn decode_direct_symbol_prefixed_tiled<S: Simd>(
                 );
             }
             scatter_prefixed_tile(
-                simd,
                 cp,
                 body_scratch,
                 out.output,
@@ -849,8 +822,7 @@ fn decode_direct_symbol_prefixed_tiled<S: Simd>(
 }
 
 #[inline]
-pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
-    simd: S,
+pub(super) fn decode_direct_symbol_prefixed(
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
     (cp, no_empty): (&[u8], bool),
     range: Range<usize>,
@@ -867,7 +839,6 @@ pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
         && total_out <= n.saturating_mul(cp.len() + PREFIXED_TILED_AVG_BODY_MAX);
     if use_tiled {
         decode_direct_symbol_prefixed_tiled(
-            simd,
             (table, sym_view),
             (cp, no_empty),
             range,
@@ -878,8 +849,7 @@ pub(super) fn decode_direct_symbol_prefixed<S: Simd>(
     }
     let mut cur_row = range.start;
     let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    table.decode_prefixed_direct_simd(
-        simd,
+    table.decode_prefixed_direct(
         (sym_view.stream, cp),
         (out.output, out.row_offsets),
         |tok_offs| {
@@ -912,26 +882,26 @@ pub(super) fn decode_delta16_symbol_range(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
-    dispatch!(Level::new(), simd => {
-        let mut chain = Delta16Chain::new(cp, out);
-        if range.end - range.start < PACKED_GROUP_SIZE {
-            decode_delta16_symbol_lanes(simd, src, range, &mut chain);
-            return chain.written_u32();
-        }
-        // Peel any unaligned leading partial 16-row group (<= 15 rows) via the backward-skip
-        // lane path so every subsequent tile begins on a `DELTA16_GROUP_SIZE` leader boundary.
-        let aligned_start = range.start.next_multiple_of(DELTA16_GROUP_SIZE).min(range.end);
-        if aligned_start > range.start {
-            decode_delta16_symbol_lanes(simd, src, range.start..aligned_start, &mut chain);
-        }
-        decode_delta16_symbol_tiles(simd, src, aligned_start..range.end, &mut chain);
-        chain.written_u32()
-    })
+    let mut chain = Delta16Chain::new(cp, out);
+    if range.end - range.start < PACKED_GROUP_SIZE {
+        decode_delta16_symbol_lanes(src, range, &mut chain);
+        return chain.written_u32();
+    }
+    // Peel any unaligned leading partial 16-row group (<= 15 rows) via the backward-skip lane
+    // path so every subsequent tile begins on a `DELTA16_GROUP_SIZE` leader boundary.
+    let aligned_start = range
+        .start
+        .next_multiple_of(DELTA16_GROUP_SIZE)
+        .min(range.end);
+    if aligned_start > range.start {
+        decode_delta16_symbol_lanes(src, range.start..aligned_start, &mut chain);
+    }
+    decode_delta16_symbol_tiles(src, aligned_start..range.end, &mut chain);
+    chain.written_u32()
 }
 
 #[inline]
-fn decode_delta16_symbol_tiles<S: Simd>(
-    simd: S,
+fn decode_delta16_symbol_tiles(
     src: Delta16SymSrc<'_>,
     range: Range<usize>,
     chain: &mut Delta16Chain<'_>,
@@ -943,7 +913,7 @@ fn decode_delta16_symbol_tiles<S: Simd>(
     let mut row = range.start;
     while row < range.end {
         if range.end - row < PACKED_GROUP_SIZE {
-            decode_delta16_symbol_lanes(simd, src, row..range.end, chain);
+            decode_delta16_symbol_lanes(src, row..range.end, chain);
             break;
         }
         let (next_row, tile_suf) = unpack_delta16_tile_meta(
@@ -959,7 +929,6 @@ fn decode_delta16_symbol_tiles<S: Simd>(
             suf_scratch.resize(need, 0);
         }
         decode_delta16_symbol_tile(
-            simd,
             src.table,
             src.sym_view,
             row..next_row,
@@ -971,55 +940,48 @@ fn decode_delta16_symbol_tiles<S: Simd>(
         } else {
             &[]
         };
-        chain.assemble_tile(simd, row, (&tile_rlens, &tile_plens), (suf_buf, tile_suf));
+        chain.assemble_tile(row, (&tile_rlens, &tile_plens), (suf_buf, tile_suf));
         row = next_row;
     }
 }
 
 #[inline(never)]
-pub(super) fn decode_delta16_symbol_lanes<S: Simd>(
-    simd: S,
+pub(super) fn decode_delta16_symbol_lanes(
     src: Delta16SymSrc<'_>,
     range: Range<usize>,
     chain: &mut Delta16Chain<'_>,
 ) {
-    simd.vectorize(
-        #[inline(always)]
-        || {
-            let mut row = range.start;
-            let mut gbuf = GroupLens::new();
-            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-            while row < range.end {
-                let g = row >> 6;
-                let lane = row & 63;
-                let glen = gbuf.unpack(g, src.row_lens, Some(src.plens));
-                let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                let take = (glen - lane).min(range.end - row);
-                for idx in lane..lane + take {
-                    chain.push_lane(
-                        &gbuf,
-                        idx,
-                        |k, dst| {
-                            let _ = src.table.decode_prefix_exact(
-                                src.sym_view.stream,
-                                tok_offs[k]..tok_offs[k + 1],
-                                dst,
-                            );
-                        },
-                        |_res_len, dst| {
-                            src.table.decode_row_tokens_simd(
-                                simd,
-                                src.sym_view.stream,
-                                tok_offs[idx]..tok_offs[idx + 1],
-                                dst,
-                            );
-                        },
+    let mut row = range.start;
+    let mut gbuf = GroupLens::new();
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let glen = gbuf.unpack(g, src.row_lens, Some(src.plens));
+        let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+        let take = (glen - lane).min(range.end - row);
+        for idx in lane..lane + take {
+            chain.push_lane(
+                &gbuf,
+                idx,
+                |k, dst| {
+                    let _ = src.table.decode_prefix_exact(
+                        src.sym_view.stream,
+                        tok_offs[k]..tok_offs[k + 1],
+                        dst,
                     );
-                }
-                row += take;
-            }
-        },
-    );
+                },
+                |_res_len, dst| {
+                    src.table.decode_random_access_tokens(
+                        src.sym_view.stream,
+                        tok_offs[idx]..tok_offs[idx + 1],
+                        dst,
+                    );
+                },
+            );
+        }
+        row += take;
+    }
 }
 
 // ================================================================================================
@@ -1033,7 +995,7 @@ pub(super) fn decode_direct_radix_range(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
-    dispatch!(Level::new(), simd => {
+    dispatch!(simd_level(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
         if ctx.exceptions.is_none()
             && matches!(ctx.validity, PageValidity::AllValid)
@@ -1377,7 +1339,7 @@ pub(super) fn decode_delta16_radix_range(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
-    dispatch!(Level::new(), simd => {
+    dispatch!(simd_level(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
         let mut rbuf = RadixGroupBuf::new();
         decode_delta16_radix_tile(simd, &regs, ctx, (row_lens, plens, &mut rbuf, range), out)
@@ -1492,8 +1454,7 @@ const _: () = assert!(SYMBOL_SCRATCH_TILE_BYTES_MAX >= SYMBOL_2H_MIN_BYTES * 4);
 const _: () = assert!(DELTA16_TILE_ROWS_MAX.is_multiple_of(PACKED_GROUP_SIZE));
 
 #[inline(never)]
-pub(in crate::page) fn decode_symbol_2h_or_span<S: Simd>(
-    simd: S,
+pub(in crate::page) fn decode_symbol_2h_or_span(
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
     rows: Range<usize>,
@@ -1516,22 +1477,21 @@ pub(in crate::page) fn decode_symbol_2h_or_span<S: Simd>(
         let (s0, s1) = dst.split_at_mut(mid_byte);
         let halves = [(tok_start..tok_mid, s0), (tok_mid..tok_end, s1)];
         if table.has_long_prefixes() {
-            table.decode_two_half_long_prefix(simd, sym_view.stream, halves);
+            table.decode_two_half_long_prefix(sym_view.stream, halves);
         } else {
-            table.decode_two_half(simd, sym_view.stream, halves);
+            table.decode_two_half(sym_view.stream, halves);
         }
     } else if table.has_long_prefixes() {
-        table.decode_tokens_long_prefix_simd(simd, sym_view.stream, tok_start..tok_end, dst);
+        table.decode_tokens_long_prefix(sym_view.stream, tok_start..tok_end, dst);
     } else {
-        table.decode_tokens_simd(simd, sym_view.stream, tok_start..tok_end, dst);
+        table.decode_tokens(sym_view.stream, tok_start..tok_end, dst);
     }
 }
 
-/// Decode one `Delta16 + Symbol` tile's suffixes (`rows`) into `dst` using 2-half SIMD when
-/// the tile spans at least one full 64-row group.
+/// Decode one `Delta16 + Symbol` tile's suffixes (`rows`) into `dst` using 2-half decode when the
+/// tile spans at least one full 64-row group.
 #[inline(never)]
-pub(in crate::page) fn decode_delta16_symbol_tile<S: Simd>(
-    simd: S,
+pub(in crate::page) fn decode_delta16_symbol_tile(
     table: &SymbolTable,
     sym_view: SymbolPayloadView<'_>,
     rows: Range<usize>,
@@ -1549,7 +1509,7 @@ pub(in crate::page) fn decode_delta16_symbol_tile<S: Simd>(
             (mid_byte >= 128 && dst.len() - mid_byte >= 128).then_some((mid_row, mid_byte))
         })
         .flatten();
-    decode_symbol_2h_or_span(simd, table, sym_view, rows, dst, midpoint);
+    decode_symbol_2h_or_span(table, sym_view, rows, dst, midpoint);
 }
 
 /// Unpack `row_lens` and `plens` for one L2-bounded tile starting at `rows.start` (aligned to

@@ -10,7 +10,7 @@ use super::scan::{
     with_query_scratch,
 };
 use crate::codecs::symbol::{
-    NFA_PATTERN_LEN_MAX, NfaFilter, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, dispatch_u12_tier,
+    NFA_PATTERN_LEN_MAX, NfaFilter, PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -554,25 +554,23 @@ impl FramedScan<'_> {
             }
             SymbolWidth::U12 => {
                 let u12_simd = nfa.u12_simd(simd);
-                dispatch_u12_tier!(table.table_capacity(), N => {
-                    self.run_delta16_nfa_group_loop_width::<_, false, N>(
-                        (simd, cfg),
-                        views,
-                        out,
-                        |stream, toks, state| {
-                            if toks.len() >= 16 {
-                                nfa.scan_u12_tier_find_simd::<_, N>(
-                                    simd, &u12_simd, stream, toks, state,
-                                )
+                self.run_delta16_nfa_group_loop_width::<_, false, SYMBOLS_MAX>(
+                    (simd, cfg),
+                    views,
+                    out,
+                    |stream, toks, state| {
+                        if toks.len() >= 16 {
+                            nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
+                                simd, &u12_simd, stream, toks, state,
+                            )
+                            .is_some()
+                        } else {
+                            nfa.scan_u12_tier_short_find::<SYMBOLS_MAX>(stream, toks, state)
                                 .is_some()
-                            } else {
-                                nfa.scan_u12_tier_short_find::<N>(stream, toks, state)
-                                    .is_some()
-                            }
-                        },
-                        verify_group,
-                    );
-                });
+                        }
+                    },
+                    verify_group,
+                );
             }
         }
     }
@@ -822,18 +820,17 @@ impl FramedScan<'_> {
             }
             SymbolWidth::U12 => {
                 let u12_simd = cfg.nfa.u12_simd(simd);
-                dispatch_u12_tier!(cfg.table.table_capacity(), N => {
-                    self.run_direct_nfa_group_loop_with::<_, false>(
-                        (simd, cfg, is_exact),
-                        (lens, sym_view),
-                        out,
-                        |stream, toks, state| {
-                            cfg.nfa
-                                .scan_u12_tier_find_simd::<_, N>(simd, &u12_simd, stream, toks, state)
-                        },
-                        verify_row,
-                    );
-                });
+                self.run_direct_nfa_group_loop_with::<_, false>(
+                    (simd, cfg, is_exact),
+                    (lens, sym_view),
+                    out,
+                    |stream, toks, state| {
+                        cfg.nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
+                            simd, &u12_simd, stream, toks, state,
+                        )
+                    },
+                    verify_row,
+                );
             }
         }
     }

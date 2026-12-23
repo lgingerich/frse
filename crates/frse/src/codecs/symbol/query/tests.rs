@@ -2,7 +2,7 @@ use super::nfa::{START_MASK, U12_TILE_TOKENS, U12NfaKind};
 use proptest::prelude::*;
 
 use super::*;
-use crate::codecs::symbol::symbol_table_capacity;
+use crate::codecs::symbol::{SYMBOLS_MAX, symbol_table_capacity};
 
 /// A `U8` table holding `phrases` (each `1..=16` bytes), padded like a trained one.
 fn table_of(phrases: &[Vec<u8>]) -> SymbolTable {
@@ -604,7 +604,7 @@ fn u12_simd_nfa_matches_scalar_across_all_matcher_variants() {
     }
     let body: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
     let table = table_with_width_and_long_prefixes(SymbolWidth::U12, &body, &[]);
-    assert_eq!(table.table_capacity(), 1024);
+    assert_eq!(table.table_capacity(), SYMBOLS_MAX);
 
     // Place each anchor at varied even/odd positions inside a 96-token stream.
     let mut codes = vec![0usize; 96];
@@ -623,8 +623,8 @@ fn u12_simd_nfa_matches_scalar_across_all_matcher_variants() {
             let matcher = nfa.u12_simd(simd);
             for start in [0usize, 1, 2, 17, 34, 35, 36, 60] {
                 for end in [start, (start + 10).min(codes.len()), codes.len()] {
-                    let expected = nfa.scan_u12_tier_short_find::<1024>(&stream, start..end, 0);
-                    let got = nfa.scan_u12_tier_find_simd::<_, 1024>(
+                    let expected = nfa.scan_u12_tier_short_find::<SYMBOLS_MAX>(&stream, start..end, 0);
+                    let got = nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
                         simd,
                         &matcher,
                         &stream,
@@ -669,7 +669,7 @@ fn build_u12_boundary_test_table() -> (SymbolTable, usize) {
 #[test]
 fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
     let (table, last_caret) = build_u12_boundary_test_table();
-    assert_eq!(table.table_capacity(), 1024);
+    assert_eq!(table.table_capacity(), SYMBOLS_MAX);
     let cases: [(&[u8], usize, u8); 5] = [
         (b"abcdefg!ijklmnop", 17, 0),
         (b"abcdefg@ijklmnop", 19, 1),
@@ -716,8 +716,8 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
                 for start in [0usize, 1] {
                     for end in [codes.len(), match_start + 16, match_start + 15] {
                         let expected =
-                            nfa.scan_u12_tier_short_find::<1024>(&stream, start..end, 0);
-                        let got = nfa.scan_u12_tier_find_simd::<_, 1024>(
+                            nfa.scan_u12_tier_short_find::<SYMBOLS_MAX>(&stream, start..end, 0);
+                        let got = nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
                             simd,
                             &matcher,
                             &stream,

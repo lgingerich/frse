@@ -963,8 +963,17 @@ impl SymbolTable {
             symbol_count <= 4096,
             "U12 symbol tables contain at most 4096 symbols"
         );
-        prepare_scratch_tail(&mut out.nfa_masks, symbol_count, capacity, 0);
-        prepare_scratch_tail(&mut out.start_flags, symbol_count, capacity, START_NONE);
+        let prev_populated = usize::from(out.populated);
+        if out.nfa_masks.len() != capacity {
+            out.nfa_masks.resize(capacity, 0);
+            out.start_flags.resize(capacity, START_NONE);
+        }
+        if symbol_count < prev_populated {
+            let clear_end = prev_populated.min(capacity);
+            out.nfa_masks[symbol_count..clear_end].fill(0);
+            out.start_flags[symbol_count..clear_end].fill(START_NONE);
+        }
+        out.populated = narrow(symbol_count);
         let pattern = &needle[needle.len().saturating_sub(NFA_PATTERN_LEN_MAX)..];
         let pattern_len = pattern.len();
         let char_mask = build_nfa_char_mask(pattern, ignore_ascii_case);
@@ -1052,16 +1061,6 @@ fn accumulate_cover_weights(
         pos_weights[bit] = pos_weights[bit].saturating_add(w);
         bits &= bits - 1;
     }
-}
-
-#[inline(always)]
-fn prepare_scratch_tail<T: Copy>(buf: &mut Vec<T>, active: usize, capacity: usize, zero: T) {
-    if buf.len() < capacity {
-        buf.resize(capacity, zero);
-    } else {
-        buf.truncate(capacity);
-    }
-    buf[active..capacity].fill(zero);
 }
 
 struct NfaAnchorsInfo {

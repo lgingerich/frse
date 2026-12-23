@@ -5,9 +5,9 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, SimdBase, SimdMask, mask8x16, mask16x8, prelude::*, u8x16, u16x8};
 
-#[cfg(test)]
-use crate::codecs::symbol::SymbolWidth;
 use crate::codecs::symbol::decode::{read_u12_token, unpack_u12_pair};
+#[cfg(test)]
+use crate::codecs::symbol::{SYMBOLS_MAX, SymbolWidth};
 use crate::codecs::symbol::{SymbolTable, u12_byte_offset};
 use crate::util::slop::padded_tail_copy;
 use crate::util::{narrow, u64_to_usize};
@@ -182,6 +182,10 @@ pub(crate) struct NfaFilter {
     /// True when no valid match can occur from `state == 0` (either no starter symbol or some
     /// pattern position has zero covering symbols).
     pub(super) no_start_symbols: bool,
+    /// Number of leading symbol slots (`0..populated`) written by the previous rebuild so
+    /// subsequent rebuilds clear only `symbol_count..prev_populated` instead of zeroing the full
+    /// `SYMBOLS_MAX` tail.
+    pub(super) populated: u16,
     /// True when the `U12` 2-projection Bloom filter clears [`U12_BLOOM_MAX_PRODUCT`].
     pub(super) u12_bloom_eligible: bool,
 }
@@ -205,6 +209,7 @@ impl NfaFilter {
             pattern_len: 0,
             anchor_pos: 0,
             no_start_symbols: false,
+            populated: 0,
             u12_bloom_eligible: false,
         }
     }
@@ -1167,9 +1172,9 @@ impl NfaFilter {
             SymbolWidth::U8 => self
                 .scan_u8_find(&payload[tokens.start..tokens.end], init_state)
                 .map(|rel| tokens.start + rel),
-            SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
-                self.scan_u12_tier_short_find::<N>(payload, tokens, init_state)
-            }),
+            SymbolWidth::U12 => {
+                self.scan_u12_tier_short_find::<SYMBOLS_MAX>(payload, tokens, init_state)
+            }
         }
     }
 
@@ -1198,15 +1203,13 @@ impl NfaFilter {
                 (start_pos, target_pos, 0),
                 (state, state_at, &mut dirty_hi, match_end),
             ),
-            SymbolWidth::U12 => dispatch_u12_tier!(symbol_table.table_capacity(), N => {
-                self.step_tokens_prefix_width::<false, N>(
-                    symbol_table,
-                    payload,
-                    tokens,
-                    (start_pos, target_pos, 0),
-                    (state, state_at, &mut dirty_hi, match_end),
-                )
-            }),
+            SymbolWidth::U12 => self.step_tokens_prefix_width::<false, SYMBOLS_MAX>(
+                symbol_table,
+                payload,
+                tokens,
+                (start_pos, target_pos, 0),
+                (state, state_at, &mut dirty_hi, match_end),
+            ),
         }
     }
 

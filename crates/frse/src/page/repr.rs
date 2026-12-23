@@ -2629,8 +2629,8 @@ mod tests {
         assert_eq!(count, 2);
 
         // Build an oversized (> 128 KiB) U12 symbol table with LongPrefixes.
-        let mut big_lens = vec![0u8; 1024];
-        let mut big_t16 = vec![[0u8; 16]; 1024];
+        let mut big_lens = vec![0u8; crate::codecs::symbol::SYMBOLS_MAX];
+        let mut big_t16 = vec![[0u8; 16]; crate::codecs::symbol::SYMBOLS_MAX];
         big_lens[0] = 1;
         big_t16[0][0] = b'x';
         let mut prefix_offsets = Vec::with_capacity(601);

@@ -588,7 +588,6 @@ impl FramedScan<'_> {
             && self.should_use_tiled_symbol_scan()
         {
             return self.filter_direct_symbol_body_tiled(
-                simd,
                 (symbol_table, payload),
                 lit.len() + k,
                 out,
@@ -645,7 +644,6 @@ impl FramedScan<'_> {
             {
                 let simd_matcher = matcher.scanner(simd, is_ascii);
                 return self.filter_direct_symbol_body_tiled(
-                    simd,
                     (symbol_table, payload),
                     matcher.min_len(),
                     out,

@@ -10,44 +10,6 @@
 //! - [`wire`]: `SymbolTable` serialization, deserialization, and stream validation.
 //! - [`query`]: First-token verdicts, early-exit token predicates, and Shift-And NFA `CONTAINS`.
 
-/// Run `$call` with the const `$tier` bound to the `U12` power-of-two table tier equal to
-/// `$capacity` (`{1024, 4096}`), so each tier gets its own monomorphized copy with constant masks
-/// and table lengths. The 3-const form additionally binds the packed byte-buffer capacity
-/// `$bytes_len = tier * 16 + 16` and offset mask `$off_mask = tier * 16 - 1`.
-macro_rules! dispatch_u12_tier {
-    ($capacity:expr, $tier:ident => $call:expr) => {
-        match $capacity {
-            1024 => {
-                const $tier: usize = 1024;
-                $call
-            }
-            $crate::codecs::symbol::SYMBOLS_MAX => {
-                const $tier: usize = $crate::codecs::symbol::SYMBOLS_MAX;
-                $call
-            }
-            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
-        }
-    };
-    ($capacity:expr, ($tier:ident, $bytes_len:ident, $off_mask:ident) => $call:expr) => {
-        match $capacity {
-            1024 => {
-                const $tier: usize = 1024;
-                const $bytes_len: usize = $crate::codecs::symbol::u12_bytes_capacity(1024);
-                const $off_mask: usize = 1024 * 16 - 1;
-                $call
-            }
-            $crate::codecs::symbol::SYMBOLS_MAX => {
-                const $tier: usize = $crate::codecs::symbol::SYMBOLS_MAX;
-                const $bytes_len: usize =
-                    $crate::codecs::symbol::u12_bytes_capacity($crate::codecs::symbol::SYMBOLS_MAX);
-                const $off_mask: usize = $crate::codecs::symbol::SYMBOLS_MAX * 16 - 1;
-                $call
-            }
-            other => unreachable!("U12 table capacity {other} is not a power-of-two tier"),
-        }
-    };
-}
-
 mod decode;
 mod encode;
 mod index;
@@ -58,7 +20,6 @@ mod wire;
 use std::sync::OnceLock;
 
 pub(crate) use decode::read_u12_token;
-pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
     LexPlan, NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter, SuffixMatch,
@@ -114,9 +75,12 @@ pub(super) const U12_META_LEN_SHIFT: u32 = 27;
 /// Bitmask covering every valid `U12` body phrase start offset (`<= 4095 * 16 = 65_520 <= 0xFFFF`).
 pub(super) const U12_META_OFF_MASK: u32 = 0xFFFF;
 
-/// Padded `u12_bytes` backing capacity for power-of-two `U12` tier `tier` (`tier * 16 + 16`), so
-/// masking `off & (tier * 16 - 1)` proves `off + 16 <= u12_bytes.len()` for zero-bounds-check 16B
-/// loads while only `0..u12_body_bytes + 16` is ever touched in L1d (~32–40 KiB active).
+/// Fixed backing capacity for `u12_bytes` (`4096 * 16 + 16 = 65_552`), so masking
+/// `off & U12_OFF_MASK` proves `off + 16 <= u12_bytes.len()` for zero-bounds-check 16B loads
+/// while only `0..u12_body_bytes + 16` is ever touched in L1d.
+pub(super) const U12_BYTES_LEN: usize = u12_bytes_capacity(SYMBOLS_MAX);
+pub(super) const U12_OFF_MASK: usize = SYMBOLS_MAX * (PHRASE_LEN_MAX as usize) - 1;
+
 #[inline(always)]
 #[must_use]
 const fn u12_bytes_capacity(tier: usize) -> usize {
@@ -190,13 +154,7 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
     }
     let capacity = match width {
         SymbolWidth::U8 => 256,
-        SymbolWidth::U12 => {
-            if symbol_count <= 1024 {
-                1024
-            } else {
-                SYMBOLS_MAX
-            }
-        }
+        SymbolWidth::U12 => SYMBOLS_MAX,
     };
     assert!(
         capacity >= symbol_count,
@@ -656,16 +614,16 @@ impl SymbolTable {
         (table, lens)
     }
 
-    /// Fixed `N`-entry packed `U12` descriptor and byte arrays for zero-bounds-check `U12` lookup
-    /// (`N == self.table_capacity()`, `BYTES_LEN == u12_bytes_capacity(N)`).
+    /// Fixed `SYMBOLS_MAX`-entry packed `U12` descriptor and byte arrays for zero-bounds-check
+    /// `U12` lookup.
     #[inline(always)]
     #[must_use]
-    fn tables_u12<const N: usize, const BYTES_LEN: usize>(&self) -> (&[u32; N], &[u8; BYTES_LEN]) {
-        let Some(meta) = self.u12_meta.first_chunk::<N>() else {
-            unreachable!("u12_meta capacity must match dispatched power-of-two tier");
+    fn tables_u12(&self) -> (&[u32; SYMBOLS_MAX], &[u8; U12_BYTES_LEN]) {
+        let Some(meta) = self.u12_meta.first_chunk::<SYMBOLS_MAX>() else {
+            unreachable!("u12_meta capacity must be SYMBOLS_MAX");
         };
-        let Some(bytes) = self.u12_bytes.first_chunk::<BYTES_LEN>() else {
-            unreachable!("u12_bytes capacity must match dispatched power-of-two tier");
+        let Some(bytes) = self.u12_bytes.first_chunk::<U12_BYTES_LEN>() else {
+            unreachable!("u12_bytes capacity must be U12_BYTES_LEN");
         };
         (meta, bytes)
     }

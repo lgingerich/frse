@@ -1501,7 +1501,6 @@ impl FramedScan<'_> {
                         suf_scratch.resize(need, 0);
                     }
                     decode_delta16_symbol_tile(
-                        simd,
                         table,
                         sym_view,
                         row..next_row,
@@ -1591,15 +1590,11 @@ impl FramedScan<'_> {
         (g_end, total_body)
     }
 
-    /// Dense-scan L1D-tiled 2-half SIMD body-only decode for `Direct + Symbol` (skips copying
+    /// Dense-scan L1D-tiled 2-half body-only decode for `Direct + Symbol` (skips copying
     /// `const_prefix` when the predicate depends only on the variable body).
     #[inline(always)]
-    pub(super) fn filter_direct_symbol_body_tiled<
-        S: fearless_simd::Simd,
-        P: FnMut(&[u8]) -> bool,
-    >(
+    pub(super) fn filter_direct_symbol_body_tiled<P: FnMut(&[u8]) -> bool>(
         self,
-        simd: S,
         (symbol_table, payload): (SectionSpan, SectionSpan),
         min_body_len: usize,
         out: &mut [u64],
@@ -1640,7 +1635,6 @@ impl FramedScan<'_> {
                         })
                         .flatten();
                     decode_symbol_2h_or_span(
-                        simd,
                         table,
                         sym_view,
                         tile_row_start..tile_row_end,

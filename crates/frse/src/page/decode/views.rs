@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use fearless_simd::{Level, Simd, dispatch};
+use fearless_simd::{Level, dispatch};
 
 use super::framed::{
     Delta16Chain, Delta16SymSrc, RadixRegs, decode_delta16_radix_tile, decode_delta16_symbol_lanes,
@@ -1176,55 +1176,50 @@ pub(super) fn decode_direct_symbol_views(
     let mut write_off = 0usize;
     let mut cur = range.start;
     let mut body_scratch = Vec::new();
-    dispatch!(Level::new(), simd => {
-        while cur < range.end {
-            let tile_start = cur;
-            let (tile_rows, tile_bytes, min_rlen) = fill_symbol_view_tile_offsets(
-                row_lens,
-                &mut cur,
-                range.end,
-                tile_max_bytes,
-                &mut tile_offsets,
-            )?;
-            let all_outlined = tile_rows > 0 && min_rlen > 12;
-            let no_empty = tile_rows > 0 && min_rlen as usize >= cp.len();
-            let written = tile_bytes as usize;
-            has_outlined |= views_out.decode_tile(
-                &mut write_off,
-                written,
-                &mut tile_offsets[..=tile_rows],
-                (cp, all_outlined),
-                |tile_out, offs| {
-                    if written > 0 {
-                        if cp.is_empty() {
-                            decode_direct_symbol_plain(
-                                simd,
-                                table,
-                                sym_view,
-                                tile_start..cur,
-                                tile_out,
-                                offs,
-                            );
-                        } else {
-                            decode_direct_symbol_prefixed(
-                                simd,
-                                (table, sym_view),
-                                (cp, no_empty),
-                                tile_start..cur,
-                                RangeOut {
-                                    output: tile_out,
-                                    row_offsets: offs,
-                                },
-                                &mut body_scratch,
-                            );
-                        }
+    while cur < range.end {
+        let tile_start = cur;
+        let (tile_rows, tile_bytes, min_rlen) = fill_symbol_view_tile_offsets(
+            row_lens,
+            &mut cur,
+            range.end,
+            tile_max_bytes,
+            &mut tile_offsets,
+        )?;
+        let all_outlined = tile_rows > 0 && min_rlen > 12;
+        let no_empty = tile_rows > 0 && min_rlen as usize >= cp.len();
+        let written = tile_bytes as usize;
+        has_outlined |= views_out.decode_tile(
+            &mut write_off,
+            written,
+            &mut tile_offsets[..=tile_rows],
+            (cp, all_outlined),
+            |tile_out, offs| {
+                if written > 0 {
+                    if cp.is_empty() {
+                        decode_direct_symbol_plain(
+                            table,
+                            sym_view,
+                            tile_start..cur,
+                            tile_out,
+                            offs,
+                        );
+                    } else {
+                        decode_direct_symbol_prefixed(
+                            (table, sym_view),
+                            (cp, no_empty),
+                            tile_start..cur,
+                            RangeOut {
+                                output: tile_out,
+                                row_offsets: offs,
+                            },
+                            &mut body_scratch,
+                        );
                     }
-                    Ok(written)
-                },
-            )?;
-        }
-        Ok::<(), FrseError>(())
-    })?;
+                }
+                Ok(written)
+            },
+        )?;
+    }
     views_out.check_exact(write_off)?;
     Ok(has_outlined)
 }
@@ -1295,8 +1290,7 @@ pub(super) fn unpack_delta16_view_tile_meta(
     })
 }
 
-fn decode_delta16_symbol_lanes_views<S: Simd>(
-    simd: S,
+fn decode_delta16_symbol_lanes_views(
     src: Delta16SymSrc<'_>,
     cp: &[u8],
     rows: Range<usize>,
@@ -1319,14 +1313,13 @@ fn decode_delta16_symbol_lanes_views<S: Simd>(
                     row_offsets: offs,
                 },
             );
-            decode_delta16_symbol_lanes(simd, src, rows, &mut chain);
+            decode_delta16_symbol_lanes(src, rows, &mut chain);
             Ok(chain.written_u32() as usize)
         },
     )
 }
 
-fn decode_delta16_symbol_views_tiles<S: Simd>(
-    simd: S,
+fn decode_delta16_symbol_views_tiles(
     src: Delta16SymSrc<'_>,
     cp: &[u8],
     range: Range<usize>,
@@ -1342,7 +1335,6 @@ fn decode_delta16_symbol_views_tiles<S: Simd>(
     while cur < range.end {
         if range.end - cur < PACKED_GROUP_SIZE {
             has_outlined |= decode_delta16_symbol_lanes_views(
-                simd,
                 src,
                 cp,
                 cur..range.end,
@@ -1372,7 +1364,6 @@ fn decode_delta16_symbol_views_tiles<S: Simd>(
                         suf_scratch.resize(needed, 0);
                     }
                     decode_delta16_symbol_tile(
-                        simd,
                         src.table,
                         src.sym_view,
                         cur..(cur + tile_rows),
@@ -1392,7 +1383,6 @@ fn decode_delta16_symbol_views_tiles<S: Simd>(
                     },
                 );
                 chain.assemble_tile(
-                    simd,
                     cur,
                     (&tile_rlens[..tile_rows], &tile_plens[..tile_rows]),
                     (suf_buf, tile_suf),
@@ -1415,22 +1405,21 @@ pub(super) fn decode_delta16_symbol_views(
     let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
     let mut has_outlined = false;
     let mut write_off = 0usize;
-    dispatch!(Level::new(), simd => {
-        if range.end - range.start < PACKED_GROUP_SIZE {
-            has_outlined |= decode_delta16_symbol_lanes_views(
-                simd,
-                src,
-                cp,
-                range,
-                (&mut write_off, &mut tile_offsets),
-                &mut views_out,
-            )?;
-            return Ok::<(), FrseError>(());
-        }
-        let aligned_start = range.start.next_multiple_of(DELTA16_GROUP_SIZE).min(range.end);
+    if range.end - range.start < PACKED_GROUP_SIZE {
+        has_outlined |= decode_delta16_symbol_lanes_views(
+            src,
+            cp,
+            range,
+            (&mut write_off, &mut tile_offsets),
+            &mut views_out,
+        )?;
+    } else {
+        let aligned_start = range
+            .start
+            .next_multiple_of(DELTA16_GROUP_SIZE)
+            .min(range.end);
         if aligned_start > range.start {
             has_outlined |= decode_delta16_symbol_lanes_views(
-                simd,
                 src,
                 cp,
                 range.start..aligned_start,
@@ -1439,15 +1428,13 @@ pub(super) fn decode_delta16_symbol_views(
             )?;
         }
         has_outlined |= decode_delta16_symbol_views_tiles(
-            simd,
             src,
             cp,
             aligned_start..range.end,
             (&mut write_off, &mut tile_offsets),
             &mut views_out,
         )?;
-        Ok::<(), FrseError>(())
-    })?;
+    }
     views_out.check_exact(write_off)?;
     Ok(has_outlined)
 }
