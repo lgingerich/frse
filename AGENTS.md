@@ -48,6 +48,14 @@ Understand the problem and trace the real flow first, then stop at the first run
 - **Performance**: measure a release-with-symbols build before optimizing, and keep the benchmark justifying any custom hasher. Keep hot paths zero-allocation, bounded, contiguous, and statically dispatched (`dyn Trait`/`Arc`/`Box` at boundaries). Never add `unsafe` for speed without measurements and sign-off.
 - **Macro before micro**: profile cumulatively across representative workloads before tuning. When a hotspot appears, trace the full path into it and inspect surrounding/sibling code to ask *why* the work happens—prefer architectural fixes that eliminate work (zero-copy, lazy materialization, upstream selection/pushdown, or refactoring shared paths) over local micro-tweaks. Reserve local fixes for clear algorithmic wins (e.g., linear to binary search) or simple, contained improvements rather than layering micro-optimizations into spaghetti.
 
+## TigerStyle Qualitative Rules
+Principles that complement mechanical CI checks (`clippy`, `cargo xtask arch-check`) by keeping code readable, unit-safe, and invariant-obvious:
+- **Verbose, unit-bearing names**: Prefer descriptive names with explicit units (`row_count`, `byte_offset`, `payload_len_bytes`, `bit_width`, `group_index`, `token_count`) over cryptic abbreviations (`n`, `off`, `len`, `w`, `cnt`, `idx`, `sz`) whenever units or roles could be confused—especially when byte offsets, row indices, token indices, and bit offsets sit side by side. Use big-endian noun/unit ordering (`src_byte_offset`, `dst_byte_offset`, `page_row_count`).
+- **Paired assertions**: Assert non-trivial invariants at *both* producer and consumer (or precondition + postcondition). Use always-on `assert!` for cheap `O(1)` invariants and `debug_assert!` for hot inner-loop invariants (with a brief comment explaining why it is debug-only).
+- **Explicit upper bounds**: Every loop, queue, scratch buffer, and wire scan must have an explicit, obvious upper bound.
+- **Shallow control flow**: Prefer early returns, guard clauses, and flat `match` arms over deep nested `if`/`else` ladders.
+- **"Why" comments, not "what" comments**: Every non-obvious bit-twiddle, SIMD swizzle, endian trick, or wire-layout invariant gets a 1–2 line comment explaining *why* it is sound.
+
 ## Tests
 - Group integration tests under `tests/integration/main.rs` (plus `tests/live/main.rs` only for network/credentials) with submodules. Never place `.rs` files directly in `tests/` and never set `autotests = false`. Build fixture paths from `env!("CARGO_MANIFEST_DIR")`.
 - Test observable contracts, invariants, edge cases, and failure isolation—not implementation details or incidental formatting.
