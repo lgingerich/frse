@@ -131,6 +131,7 @@ fn read_u32_le(bytes: &[u8]) -> u32 {
 }
 
 /// Fast, deterministic, non-cryptographic 64-bit byte-slice hash with full 64-bit avalanche.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) fn fast_hash_bytes(bytes: &[u8]) -> u64 {

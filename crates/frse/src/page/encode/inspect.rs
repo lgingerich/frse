@@ -68,8 +68,6 @@ pub(super) struct AnchorSample<'a> {
     /// Number of valid (non-null) rows inside `sample_slots` (before any `radix` backfill); the
     /// row count `unique_rows` is drawn from. Not `radix.rows.len()`, which the backfill changes.
     pub(super) sampled_valid_count: u32,
-    /// Per-slot byte lengths (0 for NULL slots) for accurate `row_out_offsets` MDL estimation.
-    pub(super) slot_lens: Vec<u32>,
     pub(super) sampled_bytes: u32,
     pub(super) chunk_count: u32,
     /// Total 64-row groups in the population `sample_slots` was drawn from (`nonzero_groups` when
@@ -145,17 +143,6 @@ impl AnchorSample<'_> {
         (self.population_chunks as usize).min(self.row_count().div_ceil(CHUNK_ROWS))
     }
 
-    /// Active valid-bearing 64-row groups for `target_row_count` (preserving sparse-NULL group
-    /// counts when estimating the sampled block itself).
-    #[inline]
-    pub(super) fn active_groups_for(&self, target_row_count: usize) -> usize {
-        if target_row_count == self.row_count() {
-            self.active_group_count()
-        } else {
-            target_row_count.div_ceil(CHUNK_ROWS)
-        }
-    }
-
     /// Total row slots covered by active (valid-bearing) 64-row groups.
     pub(super) fn active_slot_count(&self) -> usize {
         self.active_group_count()
@@ -172,8 +159,10 @@ impl AnchorSample<'_> {
         if self.sampled_valid_count == 0 {
             return 0;
         }
-        let scale_valid = (self.block_valid_count as f64) / (self.sampled_valid_count as f64);
-        scale_bytes(self.sampled_bytes as usize, scale_valid)
+        scale_bytes(
+            self.sampled_bytes as usize,
+            (self.block_valid_count as f64) / (self.sampled_valid_count as f64),
+        )
     }
 
     /// True iff `Inspect` visited every row of the block and knows the exact total raw byte count.
@@ -182,51 +171,52 @@ impl AnchorSample<'_> {
         (self.sampled_slots as usize) >= self.row_count() && self.exact_total_raw_bytes.is_some()
     }
 
+    #[inline]
+    fn scale_valid(&self, sampled: u32) -> usize {
+        if self.sampled_valid_count == 0 {
+            return 0;
+        }
+        f64_to_usize(
+            ((sampled as f64) * (self.valid_count() as f64) / (self.sampled_valid_count as f64))
+                .round(),
+        )
+        .min(self.valid_count())
+    }
+
     /// Estimated non-empty valid rows across the full block.
     #[inline]
     pub(super) fn estimated_nonempty_rows(&self) -> usize {
-        scale_valid_count(
-            self.sampled_nonempty_count,
-            self.sampled_valid_count,
-            self.valid_count(),
-        )
+        self.scale_valid(self.sampled_nonempty_count)
     }
 
     /// Estimated valid rows with non-empty post-`standard_cp_len` body across the full block.
     #[inline]
     pub(super) fn estimated_nonempty_body_rows(&self) -> usize {
-        scale_valid_count(
-            self.sampled_nonempty_body_rows,
-            self.sampled_valid_count,
-            self.valid_count(),
-        )
+        self.scale_valid(self.sampled_nonempty_body_rows)
     }
 
-    /// Estimated full-block `[4] ROW_LENS` (`IndexedPackedU32`) wire length.
+    /// Estimated full-block `[4] ROW_LENS` (`IndexedPackedU32`) wire length (zero allocations).
     #[inline]
     pub(super) fn estimated_row_lens_wire(&self) -> usize {
-        wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
-            &self.slot_lens,
+        let lens = wire_cost::MappedLens(&self.sample_slots, |&(valid, row)| {
+            if valid { narrow(row.len()) } else { 0 }
+        });
+        wire_cost::estimate_indexed_packed_scaled_with_nulls(
+            &lens,
             self.row_count(),
             self.has_nulls(),
             self.active_group_count(),
         )
     }
 
-    /// Estimated `MiniBlockIds` wire length for `target_row_count` rows and `distinct_estimate`
-    /// IDs given sampled constant-chunk and Boyer-Moore sparse exception rates.
-    pub(super) fn estimate_mini_block_ids_wire_for(
-        &self,
-        target_row_count: usize,
-        distinct_estimate: usize,
-        constant_chunks: u32,
-        sampled_chunks: u32,
-        exception_rates: &[f32],
-    ) -> usize {
-        let total_groups = target_row_count.div_ceil(CHUNK_ROWS);
-        let active_groups = self.active_groups_for(target_row_count);
+    /// Estimated full-block `MiniBlockIds` wire length using sampled 64-row constant runs and
+    /// Boyer-Moore sparse exception rates (capturing sorted runs and clustered NULLs).
+    pub(super) fn estimate_whole_dict_ids_wire(&self, distinct_estimate: usize) -> usize {
+        let total_groups = self.row_count().div_ceil(CHUNK_ROWS);
+        let active_groups = self.active_group_count();
         let inactive_groups = total_groups - active_groups;
-        let sampled_const_frac = f64::from(constant_chunks) / f64::from(sampled_chunks.max(1));
+        let sampled_const_frac =
+            f64::from(self.constant_chunks) / f64::from(self.chunk_count.max(1));
         let constant_fraction = if total_groups == 0 {
             1.0
         } else {
@@ -239,30 +229,18 @@ impl AnchorSample<'_> {
             (distinct_estimate - 1).ilog2() as usize + 1
         };
         wire_cost::estimate_mini_block_ids_wire(
-            target_row_count,
+            self.row_count(),
             bit_width,
             constant_fraction,
-            exception_rates,
-        )
-    }
-
-    /// Estimated full-block `MiniBlockIds` wire length using sampled 64-row constant runs and
-    /// Boyer-Moore sparse exception rates (capturing sorted runs and clustered NULLs).
-    pub(super) fn estimate_whole_dict_ids_wire(&self, distinct_estimate: usize) -> usize {
-        self.estimate_mini_block_ids_wire_for(
-            self.row_count(),
-            distinct_estimate,
-            self.constant_chunks,
-            self.chunk_count,
             &self.chunk_exception_rates,
         )
     }
 
     /// Estimated `IndexedPackedU32` `ROW_LENS` wire length for `WholeDictionary`'s embedded
-    /// `dict_page` scaled to `est_distinct` unique entries.
+    /// `dict_page` scaled to `est_distinct` unique entries (zero allocations).
     pub(super) fn estimate_unique_row_lens_wire(&self, est_distinct: usize) -> usize {
-        let lens: Vec<u32> = self.unique_rows.iter().map(|r| narrow(r.len())).collect();
-        wire_cost::estimate_indexed_packed_u32_slice_scaled(&lens, est_distinct)
+        let lens = wire_cost::MappedLens(&self.unique_rows, |r| narrow(r.len()));
+        wire_cost::estimate_indexed_packed_scaled(&lens, est_distinct)
     }
 
     /// Extrapolate full-block distinct value count and unique byte volume from chunk incidence
@@ -353,16 +331,20 @@ impl<'a> AnchorSample<'a> {
         } = collect_aligned_chunks(rows);
 
         let sampled_valid_count = radix_rows.len();
-        let slot_lens: Vec<u32> = sample_slots
-            .iter()
-            .map(|&(valid, row)| if valid { narrow(row.len()) } else { 0 })
-            .collect();
         let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
-        let (tally, incidence) =
-            tally_sample_chunks(&sample_slots, sampled_valid_count, chunk_count);
-
+        let tally = AnchorSampleTally::from_slots(&sample_slots, sampled_valid_count, chunk_count);
         let valid_count = rows.len() - rows.null_count();
-        let radix = build_radix_sample(rows, radix_rows, &tally.telemetry, valid_count);
+        let radix = if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
+            RadixSample::from_source(rows)
+        } else {
+            let t = &tally.telemetry;
+            RadixSample::from_telemetry(
+                radix_rows,
+                t.byte_mask,
+                t.tail_byte_mask,
+                t.length_histogram,
+            )
+        };
         let sample_const_prefix = tally.const_prefix.unwrap_or(&[]);
         let standard_cp_len = resolve_standard_cp_len(
             sample_const_prefix,
@@ -387,7 +369,6 @@ impl<'a> AnchorSample<'a> {
             block_valid_count: narrow(valid_count),
             exact_total_raw_bytes,
             sampled_valid_count: narrow(sampled_valid_count),
-            slot_lens,
             sampled_bytes: tally.sampled_bytes,
             chunk_count: narrow(chunk_count),
             population_chunks,
@@ -395,9 +376,9 @@ impl<'a> AnchorSample<'a> {
             chunk_exception_rates: tally.chunk_exception_rates,
             unique_rows: tally.unique_rows,
             unique_bytes: tally.unique_bytes,
-            singleton_count: incidence.singleton_count,
-            doubleton_count: incidence.doubleton_count,
-            singleton_bytes: incidence.singleton_bytes,
+            singleton_count: tally.incidence.singleton_count,
+            doubleton_count: tally.incidence.doubleton_count,
+            singleton_bytes: tally.incidence.singleton_bytes,
             sample_const_prefix,
             standard_cp_len: narrow(standard_cp_len),
             sampled_nonempty_count: tally.nonempty_count,
@@ -415,12 +396,25 @@ impl<'a> AnchorSample<'a> {
 }
 
 #[inline]
-fn scale_valid_count(sampled_count: u32, sampled_valid: u32, block_valid: usize) -> usize {
-    if sampled_valid == 0 {
+fn resolve_standard_cp_len(
+    sample_const_prefix: &[u8],
+    sampled_nonempty: u32,
+    sampled_valid: usize,
+    valid_count: usize,
+) -> usize {
+    let cp = sample_const_prefix.len();
+    if cp < 2 || sampled_valid == 0 {
         return 0;
     }
-    f64_to_usize(((sampled_count as f64) * (block_valid as f64) / (sampled_valid as f64)).round())
-        .min(block_valid)
+    let est_nonempty = f64_to_usize(
+        ((sampled_nonempty as f64) * (valid_count as f64) / (sampled_valid as f64)).round(),
+    )
+    .min(valid_count);
+    if est_nonempty.saturating_mul(cp) > 4 + cp + 16 {
+        cp
+    } else {
+        0
+    }
 }
 
 /// Post-`standard_cp_len` body byte entropy and `Delta16` telemetry accumulated in a single pass
@@ -509,8 +503,8 @@ fn compute_post_prefix_stats(
 
     let (body_entropy_bits, body_distinct_bytes) = shannon_entropy_bits(&byte_counts, hist_total);
     let delta16_plen_wire_scaled = if delta16_saved_bytes > 0 {
-        wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
-            &d16_plens,
+        wire_cost::estimate_indexed_packed_scaled_with_nulls(
+            d16_plens.as_slice(),
             row_count,
             has_nulls,
             active_groups,
@@ -532,61 +526,6 @@ fn compute_post_prefix_stats(
     }
 }
 
-#[inline]
-fn resolve_standard_cp_len(
-    sample_const_prefix: &[u8],
-    sampled_nonempty_count: u32,
-    sampled_valid_count: usize,
-    valid_count: usize,
-) -> usize {
-    let est_nonempty = scale_valid_count(
-        sampled_nonempty_count,
-        narrow(sampled_valid_count),
-        valid_count,
-    );
-    let cp = sample_const_prefix.len();
-    if cp >= 2 && est_nonempty.saturating_mul(cp) > 4 + cp + 16 {
-        cp
-    } else {
-        0
-    }
-}
-
-fn build_radix_sample<'a>(
-    rows: &dyn RowSource<'a>,
-    radix_rows: Vec<&'a [u8]>,
-    telemetry: &RadixTelemetry,
-    valid_count: usize,
-) -> RadixSample<'a> {
-    if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
-        RadixSample::from_source(rows)
-    } else {
-        RadixSample::from_telemetry(
-            radix_rows,
-            telemetry.byte_mask,
-            telemetry.tail_byte_mask,
-            telemetry.length_histogram,
-        )
-    }
-}
-
-fn tally_sample_chunks<'a>(
-    sample_slots: &[SampleSlot<'a>],
-    sampled_valid_count: usize,
-    chunk_count: usize,
-) -> (AnchorSampleTally<'a>, ChunkIncidence) {
-    let mut tally = AnchorSampleTally::new(sampled_valid_count, chunk_count);
-    for (chunk_index, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
-        tally.add_chunk(chunk, narrow(chunk_index));
-    }
-    let incidence = tally.incidence();
-    assert!(
-        tally.unique_rows.len() <= sampled_valid_count,
-        "distinct rows are drawn from the valid sample rows"
-    );
-    (tally, incidence)
-}
-
 /// Rows sampled by [`collect_aligned_chunks`].
 struct SampledChunks<'a> {
     /// Every sampled row as `(is_valid, bytes)`; NULL rows carry empty bytes. The sampled chunks
@@ -601,24 +540,6 @@ struct SampledChunks<'a> {
     exact_total_raw_bytes: Option<u32>,
 }
 
-/// Integer `ceil(sqrt(n))`.
-#[inline]
-fn isqrt_ceil(n: usize) -> usize {
-    let root = n.isqrt();
-    if root * root < n { root + 1 } else { root }
-}
-
-/// Clamp `value` into `[lo, hi]` and round down to an even integer (preserving `>= lo`).
-#[inline]
-fn even_clamp(value: usize, lo: usize, hi: usize) -> usize {
-    assert!(
-        lo.is_multiple_of(2),
-        "even_clamp requires an even lower bound"
-    );
-    let hi_even = (hi & !1).max(lo);
-    value.clamp(lo, hi_even) & !1
-}
-
 /// Smooth `sqrt(N)` chunk count capped to keep full 64-row chunks within [`SAMPLE_BYTES_MAX`].
 pub(super) fn smooth_chunk_count(
     row_count: usize,
@@ -628,27 +549,19 @@ pub(super) fn smooth_chunk_count(
     let avg_len = total_raw_bytes
         .div_ceil(valid_count.max(1))
         .clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-    // When bitmap-guided (`valid_count * 2 < row_count`), sampling draws from valid-bearing
-    // 64-row groups rather than all `row_count / 64` groups, so scale `sqrt` by `valid_count`
-    // to avoid over-sampling sparse-NULL blocks while keeping `total_groups` as the block cap.
     let effective_rows = if valid_count * 2 < row_count {
         valid_count
     } else {
         row_count
     };
-    // Floor at `8` chunks (512 rows) before applying `budget_chunks` so sampling is continuous
-    // across `EXACT_SMALL_BLOCK_ROWS_MAX = 512` (no 4x drop at 512 -> 513), while `budget_chunks`
-    // still scales smoothly down to `CHUNKS_MIN = 2` on long rows.
-    let sqrt_chunks = isqrt_ceil(effective_rows)
+    let root = effective_rows.isqrt();
+    let isqrt = root + usize::from(root * root < effective_rows);
+    let sqrt_chunks = isqrt
         .div_ceil(16)
         .max(EXACT_SMALL_BLOCK_ROWS_MAX / CHUNK_ROWS);
     let budget_chunks = SAMPLE_BYTES_MAX / (CHUNK_ROWS * avg_len);
-    let total_groups = row_count / CHUNK_ROWS;
-    even_clamp(
-        sqrt_chunks.min(budget_chunks),
-        CHUNKS_MIN,
-        CHUNKS_MAX.min(total_groups),
-    )
+    let hi_even = (CHUNKS_MAX.min(row_count / CHUNK_ROWS) & !1).max(CHUNKS_MIN);
+    sqrt_chunks.min(budget_chunks).clamp(CHUNKS_MIN, hi_even) & !1
 }
 
 /// Deterministic starting row of stratified chunk `k` (`0..c_eff`) in a block of `row_count` rows.
@@ -661,8 +574,7 @@ pub(super) fn stratified_chunk_start(row_count: usize, c_eff: usize, k: usize) -
     );
     let lo = (k * total_groups) / c_eff;
     let hi = ((k + 1) * total_groups) / c_eff;
-    let width = hi - lo;
-    let jitter = (((k as u64).wrapping_mul(GOLDEN_RATIO_64) >> 32) as usize) % width;
+    let jitter = (((k as u64).wrapping_mul(GOLDEN_RATIO_64) >> 32) as usize) % (hi - lo);
     (lo + jitter) * CHUNK_ROWS
 }
 
@@ -673,27 +585,20 @@ fn resolve_total_raw_bytes<'a>(rows: &dyn RowSource<'a>) -> (usize, Option<u32>)
     }
     let n = rows.len();
     if n <= EXACT_SMALL_BLOCK_ROWS_MAX {
-        let mut sum = 0usize;
-        for idx in 0..n {
-            if let Some(row) = rows.row_opt(idx) {
-                sum += row.len();
-            }
-        }
+        let sum: usize = (0..n)
+            .filter_map(|i| rows.row_opt(i).map(<[u8]>::len))
+            .sum();
         return (sum, Some(narrow(sum)));
     }
-    let probes = 16usize;
-    let mut valid = 0usize;
-    let mut bytes = 0usize;
-    for k in 0..probes {
-        let idx = (k * (n - 1)) / (probes - 1);
-        if let Some(row) = rows.row_opt(idx) {
+    let (mut valid, mut bytes) = (0usize, 0usize);
+    for k in 0..16usize {
+        if let Some(row) = rows.row_opt((k * (n - 1)) / 15) {
             valid += 1;
             bytes += row.len();
         }
     }
-    let valid_count = n - rows.null_count();
     let avg = bytes.checked_div(valid).unwrap_or(0);
-    (avg.saturating_mul(valid_count), None)
+    (avg.saturating_mul(n - rows.null_count()), None)
 }
 
 impl<'a> SampledChunks<'a> {
@@ -974,8 +879,12 @@ struct ChunkIncidence {
 }
 
 impl<'a> AnchorSampleTally<'a> {
-    fn new(valid_capacity: usize, chunk_capacity: usize) -> Self {
-        Self {
+    fn from_slots(
+        sample_slots: &[SampleSlot<'a>],
+        valid_capacity: usize,
+        chunk_capacity: usize,
+    ) -> Self {
+        let mut tally = Self {
             telemetry: RadixTelemetry::new(),
             sampled_bytes: 0,
             unique_map: HashMap::with_capacity_and_hasher(valid_capacity, FastBytesBuildHasher),
@@ -990,7 +899,15 @@ impl<'a> AnchorSampleTally<'a> {
             chunk_exception_rates: Vec::with_capacity(chunk_capacity),
             const_prefix: None,
             nonempty_count: 0,
+        };
+        for (chunk_index, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
+            tally.add_chunk(chunk, narrow(chunk_index));
         }
+        assert!(
+            tally.unique_rows.len() <= valid_capacity,
+            "distinct rows are drawn from the valid sample rows"
+        );
+        tally
     }
 
     /// Add one sampled chunk (`chunk_id` is its position among the sampled chunks).
@@ -1050,12 +967,6 @@ impl<'a> AnchorSampleTally<'a> {
                 self.incidence.singleton_bytes += row_len;
             }
         }
-    }
-
-    /// Count the distinct rows seen in exactly one and exactly two chunks.
-    #[inline]
-    fn incidence(&self) -> ChunkIncidence {
-        self.incidence
     }
 }
 

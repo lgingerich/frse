@@ -696,20 +696,6 @@ impl CachedSymbolTable {
         let rhs = u128::from(self.baseline_total_wire) * u128::from(raw_bytes as u64) * num;
         lhs <= rhs
     }
-
-    #[inline]
-    fn within_drift(&self, total_wire_bytes: usize, raw_bytes: usize) -> bool {
-        self.within_ratio(total_wire_bytes, raw_bytes, CACHED_SYMBOL_DRIFT_RATIO_NUM)
-    }
-
-    #[inline]
-    fn within_sample_drift(&self, projected_total_wire: usize, raw_bytes: usize) -> bool {
-        self.within_ratio(
-            projected_total_wire,
-            raw_bytes,
-            CACHED_SYMBOL_PROBE_DRIFT_NUM,
-        )
-    }
 }
 
 /// Deferred cache-population token returned when a freshly trained `SymbolTable` wins Stage 2.
@@ -774,53 +760,37 @@ fn emit_symbol_residual_section(
 ) -> Result<Option<usize>, FrseError> {
     token_offsets.clear();
     token_offsets.reserve(row_count + 1);
-    let result = emit_symbol_residual_section_inner(
-        row_count,
-        prefix_wire,
-        ceiling_wire,
-        token_offsets,
-        builder,
-        encode_stream,
-    );
+    let result = (|| {
+        let mut sec = builder.start_section(SLOT_RESIDUALS);
+        let res_start = sec.start();
+        sec.buf_mut().extend_from_slice(&0u32.to_le_bytes());
+        let stream_start = sec.buf_mut().len();
+        if !encode_stream(token_offsets, sec.buf_mut()) {
+            return Ok(None);
+        }
+        assert_eq!(
+            token_offsets.len(),
+            row_count + 1,
+            "symbol token_offsets must hold row_count + 1 cumulative entries"
+        );
+        let stream_len = sec.buf_mut().len() - stream_start;
+        if prefix_wire.saturating_add(4).saturating_add(stream_len) >= ceiling_wire {
+            return Ok(None);
+        }
+        let stream_len_u32 = u32::try_from(stream_len).map_err(|_| FrseError::LimitExceeded {
+            detail: "wire section exceeds 4 GiB limit",
+        })?;
+        sec.buf_mut()[res_start..res_start + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
+        crate::util::tok_index::write_symbol_tok_index(token_offsets, sec.buf_mut());
+        let res_len = sec.len();
+        if prefix_wire.saturating_add(res_len) >= ceiling_wire {
+            return Ok(None);
+        }
+        sec.finish()?;
+        Ok(Some(prefix_wire + res_len))
+    })();
     PageEncodeScratch::trim_offsets(token_offsets);
     result
-}
-
-fn emit_symbol_residual_section_inner(
-    row_count: usize,
-    prefix_wire: usize,
-    ceiling_wire: usize,
-    token_offsets: &mut Vec<u32>,
-    builder: &mut WireBlockBuilder<'_>,
-    encode_stream: impl FnOnce(&mut Vec<u32>, &mut Vec<u8>) -> bool,
-) -> Result<Option<usize>, FrseError> {
-    let mut sec = builder.start_section(SLOT_RESIDUALS);
-    let res_start = sec.start();
-    sec.buf_mut().extend_from_slice(&0u32.to_le_bytes());
-    let stream_start = sec.buf_mut().len();
-    if !encode_stream(token_offsets, sec.buf_mut()) {
-        return Ok(None);
-    }
-    assert_eq!(
-        token_offsets.len(),
-        row_count + 1,
-        "symbol token_offsets must hold row_count + 1 cumulative entries"
-    );
-    let stream_len = sec.buf_mut().len() - stream_start;
-    if prefix_wire.saturating_add(4).saturating_add(stream_len) >= ceiling_wire {
-        return Ok(None);
-    }
-    let stream_len_u32 = u32::try_from(stream_len).map_err(|_| FrseError::LimitExceeded {
-        detail: "wire section exceeds 4 GiB limit",
-    })?;
-    sec.buf_mut()[res_start..res_start + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
-    crate::util::tok_index::write_symbol_tok_index(token_offsets, sec.buf_mut());
-    let res_len = sec.len();
-    if prefix_wire.saturating_add(res_len) >= ceiling_wire {
-        return Ok(None);
-    }
-    sec.finish()?;
-    Ok(Some(prefix_wire + res_len))
 }
 
 /// Emit `SLOT_SYMBOL_TABLE` and `SLOT_RESIDUALS` (`[stream_len: u32][sym_stream][tok_wire]`)
@@ -896,7 +866,11 @@ impl SymbolEmitCtx<'_> {
                 .saturating_add(4)
                 .saturating_add(usize::try_from(projected_stream).unwrap_or(usize::MAX));
             if projected_total >= raw_wire
-                || !cached.within_sample_drift(projected_total, total_residual_bytes)
+                || !cached.within_ratio(
+                    projected_total,
+                    total_residual_bytes,
+                    CACHED_SYMBOL_PROBE_DRIFT_NUM,
+                )
             {
                 return Ok(None);
             }
@@ -920,7 +894,11 @@ impl SymbolEmitCtx<'_> {
             },
         )?;
         if let Some(combined_wire) = combined
-            && cached.within_drift(combined_wire, total_residual_bytes)
+            && cached.within_ratio(
+                combined_wire,
+                total_residual_bytes,
+                CACHED_SYMBOL_DRIFT_RATIO_NUM,
+            )
         {
             let ascii = table.is_ascii() || rows_are_ascii(residuals);
             return Ok(Some((combined_wire, ascii)));

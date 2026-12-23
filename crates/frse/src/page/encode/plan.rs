@@ -31,7 +31,7 @@ use crate::codecs::symbol::{
 use crate::config::{
     CodecConfig, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX, WHOLE_DICTIONARY_MAX_DISTINCT,
 };
-use crate::page::layout::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode};
+use crate::page::layout::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode, header_and_dir_bytes};
 use crate::util::{narrow, u64_to_usize};
 
 /// Required algebraic wire ratio (`W_wd < W_framed * 0.96`) for `WholeDictionary` to outweigh
@@ -80,19 +80,10 @@ pub(super) enum FramedPlan {
 }
 
 /// Pre-discovered Tier-1 fast-emit execution plan paired with [`FramedPlan::RadixFast`].
-pub(super) enum PrebuiltRadixPlan {
-    /// Plain `Direct + Radix` (no `const_prefix`).
-    DirectPlain(PrebuiltRadix),
-    /// `const_prefix + Direct + Radix` (reusable whenever `exact_cp.len() == expected_cp_len`).
-    DirectConstPrefix {
-        expected_cp_len: u32,
-        radix: PrebuiltRadix,
-    },
-    /// `Delta16 (+ const_prefix) + Radix`.
-    Delta16 {
-        expected_cp_len: u32,
-        radix: PrebuiltRadix,
-    },
+pub(super) struct PrebuiltRadixPlan {
+    pub(super) anchor_mode: AnchorMode,
+    pub(super) expected_cp_len: u32,
+    pub(super) radix: PrebuiltRadix,
 }
 
 /// Stage-1 block plan returned by [`plan_block`] (zero heap allocations, zero BPE).
@@ -115,34 +106,7 @@ pub(super) fn plan_block_for_encode(
     whole_dictionary: WholeDictionaryCandidate,
     is_sorted_unique: bool,
 ) -> (BlockPlan, Option<PrebuiltRadixPlan>) {
-    plan_block_scaled_impl(
-        sample,
-        sample.row_count(),
-        sample.estimated_total_raw_bytes(),
-        config,
-        whole_dictionary,
-        is_sorted_unique,
-    )
-}
-
-/// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`.
-#[must_use]
-pub(super) fn plan_block(
-    sample: &AnchorSample<'_>,
-    config: &CodecConfig,
-    whole_dictionary: WholeDictionaryCandidate,
-) -> BlockPlan {
-    plan_block_for_encode(sample, config, whole_dictionary, false).0
-}
-
-fn plan_block_scaled_impl(
-    sample: &AnchorSample<'_>,
-    target_row_count: usize,
-    target_raw_bytes: usize,
-    config: &CodecConfig,
-    whole_dictionary: WholeDictionaryCandidate,
-    is_sorted_unique: bool,
-) -> (BlockPlan, Option<PrebuiltRadixPlan>) {
+    let target_raw_bytes = sample.estimated_total_raw_bytes();
     if sample.sampled_valid_count == 0 || sample.sampled_bytes == 0 || target_raw_bytes == 0 {
         return (
             BlockPlan::Framed(FramedPlan::Direct { skip_symbol: false }),
@@ -154,27 +118,21 @@ fn plan_block_scaled_impl(
     if whole_dictionary == WholeDictionaryCandidate::Included
         && config.whole_dictionary()
         && (config.force_whole_dictionary()
-            || select_tier0_whole_dictionary(sample, config, target_row_count, target_raw_bytes))
+            || select_tier0_whole_dictionary(sample, config, target_raw_bytes))
     {
         return (BlockPlan::WholeDictionary, None);
     }
 
     // Tier 1: Tail-filtered prefix-aware Radix (`CountingPforSink`, zero BPE).
     let deferred_radix = if config.allow_radix() && sample.tail_admits_radix() {
-        match plan_tier1_radix(
-            sample,
-            target_row_count,
-            target_raw_bytes,
-            config,
-            is_sorted_unique,
-        ) {
-            Tier1Outcome::FastEmit(radix_fast, prebuilt) => {
+        match plan_tier1_radix(sample, target_raw_bytes, config, is_sorted_unique) {
+            Ok((radix_fast, prebuilt)) => {
                 return (
                     BlockPlan::Framed(FramedPlan::RadixFast(radix_fast)),
                     Some(prebuilt),
                 );
             }
-            Tier1Outcome::Deferred(deferred) => deferred,
+            Err(deferred) => deferred,
         }
     } else {
         Tier1Deferred::default()
@@ -184,7 +142,6 @@ fn plan_block_scaled_impl(
     (
         BlockPlan::Framed(plan_tier2_framed(
             sample,
-            target_row_count,
             target_raw_bytes,
             deferred_radix,
             config,
@@ -192,6 +149,16 @@ fn plan_block_scaled_impl(
         )),
         None,
     )
+}
+
+/// Run the zero-BPE 3-tier orthogonal algebraic planner over `sample`.
+#[must_use]
+pub(super) fn plan_block(
+    sample: &AnchorSample<'_>,
+    config: &CodecConfig,
+    whole_dictionary: WholeDictionaryCandidate,
+) -> BlockPlan {
+    plan_block_for_encode(sample, config, whole_dictionary, false).0
 }
 
 // ================================================================================================
@@ -307,8 +274,8 @@ fn estimate_dict_page_payload_algebraic(sample: &AnchorSample<'_>, spec: DictPay
     let sample_suffix_bytes = sample_body_bytes.saturating_sub(d16_stripped);
     let est_dict_delta16_bytes =
         dict_body_f * (sample_suffix_bytes as f64) / (sample_body_bytes as f64);
-    let dict_d16_plen_wire = wire_cost::estimate_indexed_packed_u32_slice_scaled(
-        &d16_plens,
+    let dict_d16_plen_wire = wire_cost::estimate_indexed_packed_scaled(
+        d16_plens.as_slice(),
         spec.est_total_distinct as usize,
     );
     let d16_res_est = (est_dict_delta16_bytes / spec.c_upper)
@@ -357,7 +324,6 @@ impl PostCpBody {
 fn estimate_framed_algebraic_floor(
     sample: &AnchorSample<'_>,
     config: &CodecConfig,
-    target_row_count: usize,
     body: PostCpBody,
     c_upper: f64,
 ) -> f64 {
@@ -366,15 +332,14 @@ fn estimate_framed_algebraic_floor(
     let est_nonempty_body_rows = body.est_nonempty_body_rows as usize;
     let cp_overhead = if cp_len > 0 { 4 + cp_len } else { 0 };
     let row_lens_wire = sample.estimated_row_lens_wire();
-    let framed_overhead = wire_cost::header_and_dir_wire_len(3);
+    let framed_overhead = header_and_dir_bytes(3);
     // Irreducible `Symbol` wire framing beyond `header_and_dir(3) + row_lens`:
     // `4` (SymbolTable header) + `2 * |Sigma|` (single-byte fallback entries) + `4` (`stream_len`)
     // + `5` (minimum constant `IndexedPackedU32` token-offset header).
     let sym_base_overhead = 8 + 2 * (sample.body_distinct_bytes as usize);
     let sym_min_overhead = sym_base_overhead + 5;
 
-    let w_framed_raw =
-        (wire_cost::header_and_dir_wire_len(2) + cp_overhead + row_lens_wire + body_bytes) as f64;
+    let w_framed_raw = (header_and_dir_bytes(2) + cp_overhead + row_lens_wire + body_bytes) as f64;
     let direct_floor = ((body_bytes as f64) / c_upper).max(est_nonempty_body_rows as f64);
     let w_framed_direct =
         (framed_overhead + cp_overhead + row_lens_wire + sym_min_overhead) as f64 + direct_floor;
@@ -382,9 +347,6 @@ fn estimate_framed_algebraic_floor(
         && sample.delta16_saved_bytes > 0
         && sample.sampled_body_bytes > 0
     {
-        // Every 16-row Delta16 group emits at least one standalone leader (`plen == 0`), so
-        // residual bytes and non-empty suffix rows are bounded below by `leaders` and
-        // `leader_bytes` respectively.
         let leaders = est_nonempty_body_rows.div_ceil(DELTA16_GROUP_SIZE);
         let leader_bytes =
             (leaders as f64) * (body_bytes as f64) / (est_nonempty_body_rows.max(1) as f64);
@@ -397,20 +359,15 @@ fn estimate_framed_algebraic_floor(
         let d16_nonempty_suffix_rows =
             ((est_nonempty_body_rows as f64) - d16_zero_full).max(leaders as f64);
         let d16_plen_wire = sample.delta16_plen_wire_scaled as f64;
-        // Exact wire floor for `Delta16 + Raw` (`header_and_dir(3) + cp + row_lens + plen + res`).
         let w_d16_raw =
             (framed_overhead + cp_overhead + row_lens_wire) as f64 + d16_plen_wire + d16_res_bytes;
-        // Exact wire floor for `Delta16 + Symbol`: whenever duplicate zero-suffix rows exist,
-        // `tok_counts` mixes leaders (`>= 1`) with duplicates (`0`) and cannot use `mode = 0`
-        // (`Constant`), paying the full `IndexedPackedU32` directory + `0..=1` FoR floor.
         let d16_tok_counts = wire_cost::delta16_symbol_tok_counts_floor(
-            target_row_count,
-            sample.active_groups_for(target_row_count),
+            sample.row_count(),
+            sample.active_group_count(),
             sample.delta16_zero_suffix_rows > 0,
         );
         let d16_sym_floor = (d16_res_bytes / c_upper).max(d16_nonempty_suffix_rows);
         let w_d16_sym = (framed_overhead
-            // +4 B directory entry for SLOT_AUX (4 slots total vs 3 in framed_overhead).
             + 4
             + cp_overhead
             + row_lens_wire
@@ -430,7 +387,6 @@ fn estimate_framed_algebraic_floor(
 fn select_tier0_whole_dictionary(
     sample: &AnchorSample<'_>,
     config: &CodecConfig,
-    target_row_count: usize,
     target_raw_bytes: usize,
 ) -> bool {
     let sampled_valid = sample.sampled_valid_count as usize;
@@ -439,17 +395,12 @@ fn select_tier0_whole_dictionary(
     }
     let (est_distinct_valid, est_unique_bytes) = sample.extrapolate_whole_dictionary_cardinality();
     let est_total_distinct = est_distinct_valid + usize::from(sample.has_nulls());
-    if est_total_distinct >= target_row_count
+    if est_total_distinct >= sample.row_count()
         || est_total_distinct > WHOLE_DICTIONARY_MAX_DISTINCT
         || est_unique_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
     {
         return false;
     }
-    // High-uniqueness fast reject: when >50% of valid rows are distinct AND >75% of raw bytes
-    // remain in the dictionary (e.g., bimodal 30% short/empty + 70% unique URLs or random blobs),
-    // deduplication saves <25% of bytes and `WholeDictionary` would merely pay `O(U log U)` sort +
-    // `MiniBlockIds` indirection to permute singletons. Using Chao2-extrapolated `est_distinct_valid`
-    // avoids birthday-paradox false rejects when `sampled_valid < U << valid_count`.
     if est_distinct_valid * 2 > sample.valid_count() && est_unique_bytes * 4 > target_raw_bytes * 3
     {
         return false;
@@ -457,11 +408,8 @@ fn select_tier0_whole_dictionary(
 
     let ids_wire_est = sample.estimate_whole_dict_ids_wire(est_total_distinct);
     let dict_row_lens_est = sample.estimate_unique_row_lens_wire(est_total_distinct);
-    let wd_overhead = wire_cost::header_and_dir_wire_len(2) + wire_cost::header_and_dir_wire_len(2);
+    let wd_overhead = 2 * header_and_dir_bytes(2);
 
-    // Single constant non-empty string (`standard_cp_len` consumed the entire value): prefer
-    // `WholeDictionary` whenever it shrinks raw bytes so callers get zero-copy `WholeDictView`
-    // and `O(1)` dictionary pruning/filtering.
     if sample.standard_cp_len > 0 && sample.sampled_nonempty_body_rows == 0 {
         let w_wd_flat = wd_overhead + ids_wire_est + dict_row_lens_est + est_unique_bytes;
         return sample.sampled_nonempty_count >= 2 && w_wd_flat < target_raw_bytes;
@@ -474,7 +422,7 @@ fn select_tier0_whole_dictionary(
         sample.body_entropy_bits,
         avg_body_len,
     );
-    let w_framed = estimate_framed_algebraic_floor(sample, config, target_row_count, body, c_upper);
+    let w_framed = estimate_framed_algebraic_floor(sample, config, body, c_upper);
     let dict_payload_est = estimate_dict_page_payload_algebraic(
         sample,
         DictPayloadSpec {
@@ -569,7 +517,6 @@ fn price_tier1_direct_slice(
     sample: &AnchorSample<'_>,
     valid_rows: &[&[u8]],
     valid_bytes: usize,
-    target_row_count: usize,
     target_raw_bytes: usize,
     cp_len: usize,
 ) -> Option<Tier1Candidate> {
@@ -594,13 +541,11 @@ fn price_tier1_direct_slice(
             None,
         )
     } else {
-        let same_rows = valid_rows.len() == sample.radix.rows.len();
-        let scale = (target_raw_bytes as f64) / (valid_bytes as f64);
         (
             valid_rows,
             valid_bytes,
-            scale,
-            same_rows.then_some(&sample.radix),
+            (target_raw_bytes as f64) / (valid_bytes as f64),
+            (valid_rows.len() == sample.radix.rows.len()).then_some(&sample.radix),
         )
     };
     let owned_rs;
@@ -613,64 +558,41 @@ fn price_tier1_direct_slice(
     };
     let scaling = RadixCountScale {
         sample_bytes: sample_bytes as u64,
-        target_row_count: narrow(target_row_count),
+        target_row_count: narrow(sample.row_count()),
         valid_count: narrow(sample.valid_count()),
         scale,
     };
-    let (rc, prebuilt) = estimate_best_radix_count_with_candidate(&slice_rows, rs, None, scaling)?;
-    let (has_const_prefix, aux_bytes, dir_delta_bytes, plan) = if cp_len > 0 {
-        let plan = PrebuiltRadixPlan::DirectConstPrefix {
-            expected_cp_len: narrow(cp_len),
-            radix: prebuilt,
-        };
-        (true, cp_len as u64, 4, plan)
-    } else {
-        (false, 0, 0, PrebuiltRadixPlan::DirectPlain(prebuilt))
-    };
+    let (rc, radix) = estimate_best_radix_count_with_candidate(&slice_rows, rs, None, scaling)?;
+    let has_cp = cp_len > 0;
     Some(Tier1Candidate::from_count(
         AnchorMode::Direct,
-        has_const_prefix,
+        has_cp,
         rc,
-        aux_bytes,
-        dir_delta_bytes,
-        plan,
+        cp_len as u64,
+        if has_cp { 4 } else { 0 },
+        PrebuiltRadixPlan {
+            anchor_mode: AnchorMode::Direct,
+            expected_cp_len: narrow(cp_len),
+            radix,
+        },
     ))
-}
-
-enum DirectTier1Outcome {
-    /// Exception-free high-entropy plain `Direct + Radix` with no `const_prefix` and `< 10%`
-    /// adjacent `Delta16` prefix overlap: short-circuit Tier 1 immediately.
-    ShortCircuit(Tier1Candidate),
-    Best(Option<Tier1Candidate>),
 }
 
 fn price_tier1_direct_radix(
     sample: &AnchorSample<'_>,
-    target_row_count: usize,
     target_raw_bytes: usize,
     raw_cmp_baseline: u64,
     config: &CodecConfig,
-) -> DirectTier1Outcome {
+) -> Result<Tier1Candidate, Option<Tier1Candidate>> {
     let (valid_rows, valid_bytes) = collect_tier1_valid_sample(sample);
     if valid_rows.is_empty() || valid_bytes == 0 {
-        return DirectTier1Outcome::Best(None);
+        return Err(None);
     }
     let price = |cp_len| {
-        price_tier1_direct_slice(
-            sample,
-            &valid_rows,
-            valid_bytes,
-            target_row_count,
-            target_raw_bytes,
-            cp_len,
-        )
+        price_tier1_direct_slice(sample, &valid_rows, valid_bytes, target_raw_bytes, cp_len)
     };
     let mut best: Option<Tier1Candidate> = None;
 
-    // 1a. Plain `Direct + Radix` FIRST when no shared `const_prefix` exists (or prefix framing is
-    //     disabled): if clean (zero exceptions), high-entropy, and < 10% Delta16 overlap,
-    //     short-circuit immediately so hot hex/UUID/ULID blocks skip `const_prefix` and `Delta16`
-    //     discovery entirely.
     let try_cp = config.allow_const_prefix() && !sample.sample_const_prefix.is_empty();
     if !try_cp && let Some(cand) = price(0) {
         let low_delta16_overlap =
@@ -680,12 +602,11 @@ fn price_tier1_direct_radix(
             && !cand.estimate.has_exceptions
             && low_delta16_overlap
         {
-            return DirectTier1Outcome::ShortCircuit(cand);
+            return Ok(cand);
         }
         keep_better_tier1(&mut best, cand, raw_cmp_baseline);
     }
 
-    // 1b. `const_prefix + Direct + Radix` (both standard `cp >= 2` and 1-byte radix unlock).
     if try_cp {
         if let Some(cand) = price(sample.sample_const_prefix.len()) {
             keep_better_tier1(&mut best, cand, raw_cmp_baseline);
@@ -696,7 +617,7 @@ fn price_tier1_direct_radix(
         }
     }
 
-    DirectTier1Outcome::Best(best)
+    Err(best)
 }
 
 struct Tier1Delta16Sample<'a> {
@@ -756,27 +677,8 @@ fn collect_tier1_delta16_sample<'a>(
     }
 }
 
-fn delta16_plen_wire_estimate(
-    sample: &AnchorSample<'_>,
-    plens: &[u32],
-    cp_len: usize,
-    std_cp: usize,
-    target_row_count: usize,
-) -> u64 {
-    if cp_len == std_cp && target_row_count == sample.row_count() {
-        return sample.delta16_plen_wire_scaled;
-    }
-    wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
-        plens,
-        target_row_count,
-        sample.has_nulls(),
-        sample.active_groups_for(target_row_count),
-    ) as u64
-}
-
 fn price_tier1_delta16_radix(
     sample: &AnchorSample<'_>,
-    target_row_count: usize,
     target_raw_bytes: usize,
     raw_cmp_baseline: u64,
     config: &CodecConfig,
@@ -805,22 +707,29 @@ fn price_tier1_delta16_radix(
     let suffix_sample = RadixSample::from_source(&suffix_slice);
     let entropy_fallback = (sample.radix.distinct_bytes <= 16).then_some(&sample.radix);
     let scale = (target_raw_bytes as f64) / (d16.sample_raw_bytes as f64);
-    let (rc, prebuilt) = estimate_best_radix_count_with_candidate(
+    let (rc, radix) = estimate_best_radix_count_with_candidate(
         &suffix_slice,
         &suffix_sample,
         entropy_fallback,
         RadixCountScale {
             sample_bytes: d16.sample_suffix_bytes,
-            target_row_count: narrow(target_row_count),
+            target_row_count: narrow(sample.row_count()),
             valid_count: narrow(sample.valid_count()),
             scale,
         },
     )?;
 
-    let plen_wire =
-        delta16_plen_wire_estimate(sample, &d16.plens, cp_len, std_cp, target_row_count);
-    let d16_raw_res = scale_bytes(u64_to_usize(d16.sample_suffix_bytes), scale) as u64;
-    if rc.wire_len >= d16_raw_res {
+    let plen_wire = if cp_len == std_cp {
+        sample.delta16_plen_wire_scaled
+    } else {
+        wire_cost::estimate_indexed_packed_scaled_with_nulls(
+            d16.plens.as_slice(),
+            sample.row_count(),
+            sample.has_nulls(),
+            sample.active_group_count(),
+        ) as u64
+    };
+    if rc.wire_len >= scale_bytes(u64_to_usize(d16.sample_suffix_bytes), scale) as u64 {
         return None;
     }
 
@@ -830,60 +739,38 @@ fn price_tier1_delta16_radix(
         rc,
         (cp_len as u64) + plen_wire,
         4 + if cp_len > 0 { 4 } else { 0 },
-        PrebuiltRadixPlan::Delta16 {
+        PrebuiltRadixPlan {
+            anchor_mode: AnchorMode::Delta16,
             expected_cp_len: narrow(cp_len),
-            radix: prebuilt,
+            radix,
         },
     );
     (cand.compare_wire < raw_cmp_baseline).then_some(cand)
 }
 
-/// Low-entropy Tier-1 Radix wire bounds forwarded to Tier 2 (`Delta16` vs `Direct`) so structured
-/// fixed-length templates (e.g., `const_prefix + Direct + SkeletonNibble16` on sorted URLs) are
-/// not overshadowed by a `Delta16 + Symbol` estimate.
 #[derive(Default, Clone, Copy)]
 struct Tier1Deferred {
     direct_radix_wire: Option<u64>,
     delta16_radix_wire: Option<u64>,
 }
 
-enum Tier1Outcome {
-    FastEmit(Tier1RadixEstimate, PrebuiltRadixPlan),
-    Deferred(Tier1Deferred),
-}
-
 fn plan_tier1_radix(
     sample: &AnchorSample<'_>,
-    target_row_count: usize,
     target_raw_bytes: usize,
     config: &CodecConfig,
     is_sorted_unique: bool,
-) -> Tier1Outcome {
+) -> Result<(Tier1RadixEstimate, PrebuiltRadixPlan), Tier1Deferred> {
     let raw_cmp_baseline =
-        wire_cost::raw_residual_wire_len(target_row_count, target_raw_bytes, false) as u64;
+        wire_cost::raw_residual_wire_len(sample.row_count(), target_raw_bytes, false) as u64;
     let direct = if config.force_delta16() && !is_sorted_unique {
         None
     } else {
-        match price_tier1_direct_radix(
-            sample,
-            target_row_count,
-            target_raw_bytes,
-            raw_cmp_baseline,
-            config,
-        ) {
-            DirectTier1Outcome::ShortCircuit(cand) => {
-                return Tier1Outcome::FastEmit(cand.estimate, cand.prebuilt);
-            }
-            DirectTier1Outcome::Best(best) => best,
+        match price_tier1_direct_radix(sample, target_raw_bytes, raw_cmp_baseline, config) {
+            Ok(cand) => return Ok((cand.estimate, cand.prebuilt)),
+            Err(best) => best,
         }
     };
-    let delta16 = price_tier1_delta16_radix(
-        sample,
-        target_row_count,
-        target_raw_bytes,
-        raw_cmp_baseline,
-        config,
-    );
+    let delta16 = price_tier1_delta16_radix(sample, target_raw_bytes, raw_cmp_baseline, config);
     let margin = crate::config::INDIRECTION_MARGIN_PERCENT as u64;
 
     match (direct, delta16) {
@@ -891,20 +778,20 @@ fn plan_tier1_radix(
             if u128::from(d16.compare_wire) * 100
                 <= u128::from(dir.compare_wire) * u128::from(100 - margin)
             {
-                Tier1Outcome::FastEmit(d16.estimate, d16.prebuilt)
+                Ok((d16.estimate, d16.prebuilt))
             } else {
-                Tier1Outcome::FastEmit(dir.estimate, dir.prebuilt)
+                Ok((dir.estimate, dir.prebuilt))
             }
         }
         (Some(dir), Some(d16)) if d16.high_entropy && d16.compare_wire <= dir.compare_wire => {
-            Tier1Outcome::FastEmit(d16.estimate, d16.prebuilt)
+            Ok((d16.estimate, d16.prebuilt))
         }
         (Some(dir), Some(d16)) if dir.high_entropy && dir.compare_wire <= d16.compare_wire => {
-            Tier1Outcome::FastEmit(dir.estimate, dir.prebuilt)
+            Ok((dir.estimate, dir.prebuilt))
         }
-        (Some(dir), None) if dir.high_entropy => Tier1Outcome::FastEmit(dir.estimate, dir.prebuilt),
-        (None, Some(d16)) if d16.high_entropy => Tier1Outcome::FastEmit(d16.estimate, d16.prebuilt),
-        (direct, delta16) => Tier1Outcome::Deferred(Tier1Deferred {
+        (Some(dir), None) if dir.high_entropy => Ok((dir.estimate, dir.prebuilt)),
+        (None, Some(d16)) if d16.high_entropy => Ok((d16.estimate, d16.prebuilt)),
+        (direct, delta16) => Err(Tier1Deferred {
             direct_radix_wire: direct.map(|c| c.compare_wire),
             delta16_radix_wire: delta16.map(|c| c.compare_wire),
         }),
@@ -987,32 +874,29 @@ fn tier2_symbol_compression_factor(body_distinct_bytes: u32, body_entropy_bits: 
 #[inline]
 fn symbol_cannot_amortize_exact(
     sample: &AnchorSample<'_>,
-    target_row_count: usize,
     is_delta16: bool,
     cp_len: usize,
     config: &CodecConfig,
 ) -> bool {
     let exact_post_cp = config.allow_const_prefix() || sample.standard_cp_len == 0;
-    if !exact_post_cp || !sample.is_full_block() || target_row_count != sample.row_count() {
+    if !exact_post_cp || !sample.is_full_block() {
         return false;
     }
     let delta16_drops_cp = is_delta16
         && cp_len > 0
         && !delta16_const_prefix_worthwhile(sample.sampled_nonempty_count as usize, cp_len);
     if delta16_drops_cp && sample.sampled_nonempty_body_rows < sample.sampled_nonempty_count {
-        // Exact `const_prefix` rows change `Delta16` `prev_body` chaining once `const_prefix` is
-        // dropped; stay conservative and let `Symbol` compete.
         return false;
     }
     let effective_cp_len = if delta16_drops_cp { 0 } else { cp_len };
     let res_bytes = if is_delta16 {
         let extra_leader_bytes = if delta16_drops_cp {
-            let active_leaders = sample
+            sample
                 .sample_slots
                 .chunks(DELTA16_GROUP_SIZE)
                 .filter(|group| group.iter().any(|&(valid, row)| valid && !row.is_empty()))
-                .count();
-            active_leaders.saturating_mul(cp_len)
+                .count()
+                .saturating_mul(cp_len)
         } else {
             0
         };
@@ -1028,8 +912,7 @@ fn symbol_cannot_amortize_exact(
     } else {
         sample.sampled_nonempty_body_rows as usize
     };
-    let allow_lp = !is_delta16 && config.allow_long_prefix();
-    let min_tokens = if allow_lp {
+    let min_tokens = if !is_delta16 && config.allow_long_prefix() {
         res_nonempty
     } else {
         res_nonempty.max(res_bytes.div_ceil(usize::from(PHRASE_LEN_MAX)))
@@ -1037,14 +920,14 @@ fn symbol_cannot_amortize_exact(
     let sym_wire_floor = 20 + 2 * (sample.body_distinct_bytes as usize) + min_tokens;
     let raw_group_offsets = effective_cp_len > 0
         && (sample.has_nulls() || sample.sampled_nonempty_count < sample.sampled_valid_count);
-    let raw_wire = wire_cost::raw_residual_wire_len(target_row_count, res_bytes, raw_group_offsets);
+    let raw_wire =
+        wire_cost::raw_residual_wire_len(sample.row_count(), res_bytes, raw_group_offsets);
     sym_wire_floor >= raw_wire
 }
 
 fn should_pick_delta16_tier2(
     sample: &AnchorSample<'_>,
     body: PostCpBody,
-    target_row_count: usize,
     deferred_radix: Tier1Deferred,
     config: &CodecConfig,
     is_sorted_unique: bool,
@@ -1058,27 +941,15 @@ fn should_pick_delta16_tier2(
         tier2_symbol_compression_factor(sample.body_distinct_bytes, sample.body_entropy_bits);
     let d16_saved_full = (body_bytes as f64) * (sample.delta16_saved_bytes as f64)
         / (sample.sampled_body_bytes as f64);
-    let row_ratio = if target_row_count == sample.row_count() {
-        1.0
-    } else {
-        (target_row_count as f64) / (sample.row_count().max(1) as f64)
-    };
-    let d16_plen_wire = (sample.delta16_plen_wire_scaled as f64) * row_ratio;
-    let est_split_rows =
-        (est_nonempty_body_rows as f64) * row_ratio * (sample.delta16_split_rows as f64)
-            / (sample.sampled_nonempty_body_rows.max(1) as f64);
+    let d16_plen_wire = sample.delta16_plen_wire_scaled as f64;
+    let est_split_rows = (est_nonempty_body_rows as f64) * (sample.delta16_split_rows as f64)
+        / (sample.sampled_nonempty_body_rows.max(1) as f64);
     let split_frag_bytes = if is_sorted_unique {
         0.0
     } else {
         est_split_rows * 0.5
     };
-    // Gate purely on derived algebraic break-even (`d16_saved_full > d16_plen_wire + 4.0 +
-    // split_frag_bytes`) and let `margin_pct` below guard decode-speed indirection on top-level
-    // pages (eliminating the arbitrary 25% cliff that falsely rejected partially-sorted columns).
     let d16_meaningful = d16_saved_full > d16_plen_wire + 4.0 + split_frag_bytes;
-    // Both `w_delta16_sym` and `w_direct_sym` include `cp_overhead` (canceling the common 4 B
-    // codec-metadata slot between `SYMBOL_TABLE` and `RADIX_META`) so deferred Radix bounds
-    // compare apples-to-apples against Symbol estimates.
     let w_delta16_sym = if d16_meaningful {
         cp_overhead
             + 4.0
@@ -1097,8 +968,6 @@ fn should_pick_delta16_tier2(
     let w_direct = deferred_radix
         .direct_radix_wire
         .map_or(w_direct_sym, |r| w_direct_sym.min(r as f64));
-    // Require at least `INDIRECTION_MARGIN_PERCENT` (3%) on top-level pages so `Direct` wins
-    // near-ties for 3-5x faster decode; `0%` on sorted-unique `dict_page`s.
     let margin_pct = if is_sorted_unique {
         0
     } else {
@@ -1109,7 +978,6 @@ fn should_pick_delta16_tier2(
 
 fn plan_tier2_framed(
     sample: &AnchorSample<'_>,
-    target_row_count: usize,
     target_raw_bytes: usize,
     deferred_radix: Tier1Deferred,
     config: &CodecConfig,
@@ -1121,22 +989,10 @@ fn plan_tier2_framed(
         && sample.sampled_body_bytes > 0
         && body.body_bytes > 0
         && ((config.force_delta16() && !is_sorted_unique)
-            || should_pick_delta16_tier2(
-                sample,
-                body,
-                target_row_count,
-                deferred_radix,
-                config,
-                is_sorted_unique,
-            ));
+            || should_pick_delta16_tier2(sample, body, deferred_radix, config, is_sorted_unique));
 
-    let skip_symbol = symbol_cannot_amortize_exact(
-        sample,
-        target_row_count,
-        is_delta16,
-        body.cp_len as usize,
-        config,
-    );
+    let skip_symbol =
+        symbol_cannot_amortize_exact(sample, is_delta16, body.cp_len as usize, config);
     if is_delta16 {
         FramedPlan::Delta16 { skip_symbol }
     } else {
@@ -1368,7 +1224,14 @@ mod tests {
             false,
         );
         assert!(matches!(plan, BlockPlan::Framed(FramedPlan::RadixFast(_))));
-        assert!(matches!(prebuilt, Some(PrebuiltRadixPlan::DirectPlain(_))));
+        assert!(matches!(
+            prebuilt,
+            Some(PrebuiltRadixPlan {
+                anchor_mode: AnchorMode::Direct,
+                expected_cp_len: 0,
+                ..
+            })
+        ));
 
         // Distribution shift: first 80% pure 64B hex, last 20% non-hex UTF-8 text.
         // Even if the sample picks `DirectPlain`, full-block encode must roll back cleanly.
@@ -1481,7 +1344,6 @@ mod tests {
     #[test]
     fn tier0_and_post_dedup_reject_high_distinct_bimodal_with_giant_outlier() {
         use super::super::deduplicate_whole_dictionary_rows;
-        use super::super::scratch::WholeDictScratch;
 
         let config = CodecConfig::default();
         // ~93% distinct short rows (~20 B) + a single 600 KB outlier blob (LoDa class).
@@ -1510,9 +1372,8 @@ mod tests {
             BlockPlan::WholeDictionary,
             "93%-distinct bimodal block with 600 KB outlier must reject WholeDictionary in Tier 0"
         );
-        let mut scratch = WholeDictScratch::default();
         assert!(
-            deduplicate_whole_dictionary_rows(&rows, &mut scratch).is_none(),
+            deduplicate_whole_dictionary_rows(&rows).is_none(),
             "post-dedup high-uniqueness guard must also reject 93%-distinct bimodal outlier block"
         );
     }

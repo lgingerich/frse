@@ -16,13 +16,14 @@ use super::inspect::AnchorSample;
 use super::plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block};
 use super::scratch::PageEncodeScratch;
 use super::wire_cost::{
-    self, COMPACT_ANCHOR_MIN_BYTES, FramedSectionSpec, INDEXED_PACKED_CONSTANT_BYTES,
-    effective_block_config, scale_bytes,
+    self, COMPACT_ANCHOR_MIN_BYTES, INDEXED_PACKED_CONSTANT_BYTES, effective_block_config,
+    scale_bytes,
 };
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::page::layout::{
-    AnchorMode, FramedLayout, ResidualLayout, ResidualMode, ValidatedLayout,
+    AnchorMode, CHECKSUM_BYTES, FramedLayout, ResidualLayout, ResidualMode, ValidatedLayout,
+    header_and_dir_bytes,
 };
 use crate::util::input::{RowSource, SliceRows};
 use crate::util::sample::visit_strided_rows;
@@ -115,25 +116,20 @@ impl FramingCost {
         Self {
             has_validity: validity_len > 0,
             validity_len,
-            checksum_len: wire_cost::checksum_wire_len(config.checksum()),
+            checksum_len: usize::from(config.checksum()) * CHECKSUM_BYTES,
         }
     }
 
     fn total_for_sections(self, section_count: usize) -> u64 {
-        (wire_cost::header_and_dir_wire_len(section_count) + self.validity_len + self.checksum_len)
-            as u64
+        (header_and_dir_bytes(section_count) + self.validity_len + self.checksum_len) as u64
     }
 }
 
 fn empty_estimate(row_count: usize, framing: FramingCost) -> SizeEstimate {
     let section_count = usize::from(row_count > 0) + usize::from(framing.has_validity);
-    let row_lens_bytes = if row_count > 0 {
-        INDEXED_PACKED_CONSTANT_BYTES as u64
-    } else {
-        0
-    };
     SizeEstimate {
-        estimated_bytes: framing.total_for_sections(section_count) + row_lens_bytes,
+        estimated_bytes: framing.total_for_sections(section_count)
+            + (usize::from(row_count > 0) * INDEXED_PACKED_CONSTANT_BYTES) as u64,
         anchor_mode: AnchorMode::Direct,
         residual_mode: ResidualMode::Empty,
     }
@@ -145,14 +141,14 @@ fn direct_raw_estimate(
     full_raw: usize,
     framing: FramingCost,
 ) -> SizeEstimate {
-    let slots = wire_cost::framed_section_count(FramedSectionSpec {
-        anchor_mode: AnchorMode::Direct,
-        residual_mode: ResidualMode::Raw,
-        row_count: narrow(row_count),
-        has_const_prefix: false,
-        has_validity_section: framing.has_validity,
-        has_extra_slot: true,
-    });
+    let slots = wire_cost::framed_section_count(
+        AnchorMode::Direct,
+        ResidualMode::Raw,
+        row_count,
+        false,
+        framing.has_validity,
+        true,
+    );
     SizeEstimate {
         estimated_bytes: framing.total_for_sections(slots) + (row_lens_wire + full_raw) as u64,
         anchor_mode: AnchorMode::Direct,
@@ -165,14 +161,14 @@ fn estimate_radix_fast(
     radix: super::plan::Tier1RadixEstimate,
     framing: FramingCost,
 ) -> SizeEstimate {
-    let section_count = wire_cost::framed_section_count(FramedSectionSpec {
-        anchor_mode: radix.anchor_mode,
-        residual_mode: radix.residual_mode,
-        row_count: narrow(sample.row_count()),
-        has_const_prefix: radix.has_const_prefix,
-        has_validity_section: framing.has_validity,
-        has_extra_slot: radix.has_exceptions,
-    });
+    let section_count = wire_cost::framed_section_count(
+        radix.anchor_mode,
+        radix.residual_mode,
+        sample.row_count(),
+        radix.has_const_prefix,
+        framing.has_validity,
+        radix.has_exceptions,
+    );
     SizeEstimate {
         estimated_bytes: framing.total_for_sections(section_count)
             + sample.estimated_row_lens_wire() as u64
@@ -333,7 +329,7 @@ fn estimate_whole_dictionary(
                 flat_dict_page_wire
             }
         };
-    let section_count = wire_cost::whole_dict_section_count(framing.has_validity);
+    let section_count = 2 + usize::from(framing.has_validity);
     SizeEstimate {
         estimated_bytes: framing.total_for_sections(section_count)
             + (dict_page_wire + mini_ids_wire) as u64,
@@ -552,14 +548,14 @@ fn scale_framed_page(
     let (res_bytes, has_exceptions, has_raw_payload) =
         scale_residual_section(wire, fl.residuals, byte_scale, scale_for_section);
     let body = target.row_lens_wire + cp_len + d16_bytes + res_bytes;
-    let section_count = wire_cost::framed_section_count(FramedSectionSpec {
-        anchor_mode: fl.header.anchor_mode,
-        residual_mode: fl.header.residual_mode,
-        row_count: narrow(target.full_rows),
-        has_const_prefix: fl.const_prefix.is_some(),
-        has_validity_section: framing.has_validity,
-        has_extra_slot: has_exceptions || has_raw_payload,
-    });
+    let section_count = wire_cost::framed_section_count(
+        fl.header.anchor_mode,
+        fl.header.residual_mode,
+        target.full_rows,
+        fl.const_prefix.is_some(),
+        framing.has_validity,
+        has_exceptions || has_raw_payload,
+    );
     framing.total_for_sections(section_count) + body as u64
 }
 
@@ -728,8 +724,8 @@ mod tests {
         );
 
         let fixed_sample = vec![36u32; 1024];
-        let row_lens_est = wire_cost::estimate_indexed_packed_u32_slice_scaled_with_nulls(
-            &fixed_sample,
+        let row_lens_est = wire_cost::estimate_indexed_packed_scaled_with_nulls(
+            fixed_sample.as_slice(),
             65_536,
             true,
             1024,
