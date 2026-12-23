@@ -82,15 +82,18 @@ Every Kani proof harness MUST be gated under `#[cfg(kani)]`, stay strictly bound
     2. **Exact boundary & wire-golden pinning** (`0`-row pages, `63/64/65` block boundaries, `12`-byte inline view threshold, `u32::MAX` overflow guards, `WIRE_VERSION = 1` golden bytes).
     3. **Fast-path & exact error-contract assertions** — things differential oracles do not check (e.g., confirming `FLAG_CONSTANT` / `FLAG_LEX_SORTED_SYMS` / `WholeDictionary` fast paths actually fired, and asserting exact `FrseError` variants on malformed inputs).
     4. **Sub-second inner-loop dev feedback.**
-- **Tier 1 (Fast PR Gate — < 2 min):**
-  - `cargo fmt --check`
-  - `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --all-features -- -D warnings`
-  - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`
-  - `cargo test --doc`
-  - `cargo nextest run --lib --tests --all-features` (default `PROPTEST_CASES`)
-  - `cargo check --release --all-features`
-- **Tier 2 (Deep Nightly / Pre-Release Gate):**
-  - High-volume `PROPTEST_CASES=512` (or `1024`) differential run across `frse` and `frse-arrow`
-  - `cargo +nightly miri test` on `frse-arrow` and `frse` unit tests
-  - Timed `cargo +nightly fuzz run` across `frse_page_open`, `wire_mutate`, and `roundtrip`
-  - `cargo kani` on bounded `#[cfg(kani)]` harnesses
+- **Tier 1 — PR CI (`.github/workflows/ci.yml`):**
+  - `check` (`ubuntu-24.04`, x86_64):
+    - `cargo fmt --all -- --check`
+    - `CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`
+    - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --exclude official_baselines --no-deps --all-features`
+    - `cargo test --locked --doc --workspace --exclude official_baselines`
+    - `cargo nextest run --locked --workspace --exclude official_baselines --lib --tests --all-features --no-tests pass`
+    - x86_64 AVX2 SIMD tier (`RUSTFLAGS="-C target-cpu=x86-64-v3"`) and scalar fallback (`RUSTFLAGS="-C target-feature=-avx2,-sse4.2"`) across `frse` and `frse-arrow`
+  - `macos-neon` (`macos-latest`, ARM64 NEON): lean fast `cargo nextest run --locked -p frse -p frse-arrow --lib --tests --all-features --no-tests pass` (with `Swatinem/rust-cache`, skipping redundant `fmt`/`clippy`/`doc`)
+  - `msrv` (`ubuntu-24.04`, Rust `1.89.0`): verifies declared MSRV compiles and passes all unit/integration/doc tests
+- **Tier 2 — Nightly & Manual Deep Verification (`.github/workflows/nightly.yml`, `cron: "0 6 * * *"` + `workflow_dispatch`):**
+  - `deep-proptest`: `PROPTEST_CASES=512` differential runs across `frse` and `frse-arrow`
+  - `fuzz`: cached 10-minute (`-max_total_time=600`) libFuzzer campaigns across `frse_page_open`, `wire_mutate`, and `roundtrip` (with `actions/cache` on `fuzz/corpus/` and crash artifact upload)
+  - `miri`: `cargo +nightly miri test` on `frse-arrow` (`unsafe` Arrow constructors) and `frse` (`layout`, `bitmap`, `tok_index`, `symbol::wire`)
+  - `kani`: `cargo kani -p frse --lib --no-default-features` on the bounded `#[cfg(kani)]` harnesses

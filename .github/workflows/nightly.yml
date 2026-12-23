@@ -1,0 +1,103 @@
+name: Nightly Deep Verification
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTC_WRAPPER: ""
+
+jobs:
+  deep-proptest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-proptest
+      - uses: taiki-e/install-action@nextest
+      - name: High-volume differential proptest (512 cases)
+        env:
+          PROPTEST_CASES: "512"
+        run: cargo nextest run --locked -p frse -p frse-arrow --test integration property_differential --all-features
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [frse_page_open, wire_mutate, roundtrip]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> target"
+          key: nightly-fuzz-${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+      - name: Run 10-minute fuzz campaign (${{ matrix.target }})
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -rss_limit_mb=2048
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal --component miri --component rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-miri
+      - name: Miri on frse-arrow unsafe constructors
+        run: |
+          cargo +nightly miri test --locked -p frse-arrow --lib -- \
+            constant_page_out_of_line_views \
+            validate_utf8_views_locally \
+            single_pass_string_views \
+            build_views_inline_lengths \
+            open_trusted_corrupt_framed_views \
+            large_string_and_binary_arrays_roundtrip
+      - name: Miri on frse layout, bitmap, tok_index, and symbol wire
+        run: |
+          cargo +nightly miri test --locked -p frse --lib -- \
+            util::tok_index \
+            page::layout::tests \
+            util::bitmap::tests::normalize_validity \
+            codecs::symbol::wire
+
+  kani:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-kani
+      - name: Install and setup Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run bounded Kani proofs
+        run: cargo kani -p frse --lib --no-default-features
