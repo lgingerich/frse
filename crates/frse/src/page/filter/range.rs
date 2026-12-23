@@ -54,6 +54,9 @@ struct FastRangeHead<'a> {
 }
 
 impl<'a> FastRangeHead<'a> {
+    /// Precompute big-endian 8-byte `u64` fast-accept and possible intervals for rows with
+    /// `row.len() >= 8`: whenever `b.len() < 8` and `head == pad_zero_be(b)`, `row` is strictly
+    /// longer than `b` (`row > b`). Empty intervals are encoded as `(1, 0)`.
     #[inline]
     fn new(lower: Bound<&'a [u8]>, upper: Bound<&'a [u8]>) -> Self {
         let (lo_possible, lo_accept) = match lower {

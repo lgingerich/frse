@@ -57,13 +57,13 @@ pub(super) enum RowPred<'a, S: fearless_simd::Simd> {
     TrailingUnderscoresExact {
         scanner: &'a SimdSubstringScanner<'a, S, false>,
         cp_skip: u32,
-        k: u32,
+        trailing_bytes: u32,
         min_tail: u32,
     },
     TrailingUnderscoresCi {
         scanner: &'a SimdSubstringScanner<'a, S, true>,
         cp_skip: u32,
-        k: u32,
+        trailing_bytes: u32,
         min_tail: u32,
     },
     LikeExact {
@@ -89,7 +89,7 @@ pub(super) trait RowPredForCase<const CI: bool> {
     fn trailing_underscores<'a, S: fearless_simd::Simd>(
         scanner: &'a SimdSubstringScanner<'a, S, CI>,
         cp_skip: u32,
-        k: u32,
+        trailing_bytes: u32,
         min_tail: u32,
     ) -> RowPred<'a, S>;
 
@@ -111,13 +111,17 @@ impl RowPredForCase<false> for RowPredCase {
     fn trailing_underscores<'a, S: fearless_simd::Simd>(
         scanner: &'a SimdSubstringScanner<'a, S, false>,
         cp_skip: u32,
-        k: u32,
+        trailing_bytes: u32,
         min_tail: u32,
     ) -> RowPred<'a, S> {
+        assert!(
+            min_tail >= trailing_bytes,
+            "trailing_underscores requires min_tail >= trailing_bytes"
+        );
         RowPred::TrailingUnderscoresExact {
             scanner,
             cp_skip,
-            k,
+            trailing_bytes,
             min_tail,
         }
     }
@@ -143,13 +147,17 @@ impl RowPredForCase<true> for RowPredCase {
     fn trailing_underscores<'a, S: fearless_simd::Simd>(
         scanner: &'a SimdSubstringScanner<'a, S, true>,
         cp_skip: u32,
-        k: u32,
+        trailing_bytes: u32,
         min_tail: u32,
     ) -> RowPred<'a, S> {
+        assert!(
+            min_tail >= trailing_bytes,
+            "trailing_underscores requires min_tail >= trailing_bytes"
+        );
         RowPred::TrailingUnderscoresCi {
             scanner,
             cp_skip,
-            k,
+            trailing_bytes,
             min_tail,
         }
     }
@@ -172,22 +180,22 @@ impl<S: fearless_simd::Simd> RowPredicate for RowPred<'_, S> {
             Self::TrailingUnderscoresExact {
                 scanner,
                 cp_skip,
-                k,
+                trailing_bytes,
                 min_tail,
             } => {
                 let tail = &row[*cp_skip as usize..];
                 tail.len() >= *min_tail as usize
-                    && scanner.contains(&tail[..tail.len() - *k as usize])
+                    && scanner.contains(&tail[..tail.len() - *trailing_bytes as usize])
             }
             Self::TrailingUnderscoresCi {
                 scanner,
                 cp_skip,
-                k,
+                trailing_bytes,
                 min_tail,
             } => {
                 let tail = &row[*cp_skip as usize..];
                 tail.len() >= *min_tail as usize
-                    && scanner.contains(&tail[..tail.len() - *k as usize])
+                    && scanner.contains(&tail[..tail.len() - *trailing_bytes as usize])
             }
             Self::LikeExact { matcher, cp_skip } => matcher.matches(&row[*cp_skip as usize..]),
             Self::LikeCi { matcher, cp_skip } => matcher.matches(&row[*cp_skip as usize..]),
@@ -1004,7 +1012,7 @@ impl FramedScan<'_> {
         lanes: &[u8],
         decode_buf: &mut [u8],
     ) {
-        let plen = ctx.cp.len();
+        let cp_len = ctx.cp.len();
         simd.vectorize(
             #[inline(always)]
             || {
@@ -1012,8 +1020,8 @@ impl FramedScan<'_> {
                 for (idx, &lane_u8) in lanes.iter().enumerate() {
                     let lane = usize::from(lane_u8);
                     let dst_off = idx * rlen;
-                    if plen > 0 {
-                        decode_buf[dst_off..dst_off + plen].copy_from_slice(ctx.cp);
+                    if cp_len > 0 {
+                        decode_buf[dst_off..dst_off + cp_len].copy_from_slice(ctx.cp);
                     }
                     let ps = group_off + u32::from(lane_u8) * step_u32;
                     let row = RadixRow {
@@ -1021,7 +1029,7 @@ impl FramedScan<'_> {
                         span: (ps, ps + step_u32),
                         res_len: res_len_u32,
                     };
-                    regs.decode_row(simd, ctx, row, &mut decode_buf[dst_off + plen..]);
+                    regs.decode_row(simd, ctx, row, &mut decode_buf[dst_off + cp_len..]);
                 }
             },
         );
@@ -1034,7 +1042,7 @@ impl FramedScan<'_> {
     fn scan_radix_const_len_direct_loop<S: fearless_simd::Simd>(
         self,
         ctx: RadixGroupCtx<'_>,
-        (plen, rlen, step): (usize, usize, usize),
+        (cp_len, rlen, step): (usize, usize, usize),
         out: &mut [u64],
         matcher: &mut SimdRowMatcher<'_, S>,
         mut decode_clean: impl FnMut(&[u8], &mut [u8]),
@@ -1052,7 +1060,7 @@ impl FramedScan<'_> {
             if active == u64::MAX && group_has_slop {
                 let mut pstart = group_off;
                 for lane in 0..PACKED_GROUP_SIZE {
-                    decode_clean(&payload[pstart..], &mut matcher.row_buf[plen..]);
+                    decode_clean(&payload[pstart..], &mut matcher.row_buf[cp_len..]);
                     if matcher.pred.matches(&matcher.row_buf[..rlen]) {
                         bits |= 1u64 << lane;
                     }
@@ -1063,7 +1071,7 @@ impl FramedScan<'_> {
                     let lane = active.trailing_zeros() as usize;
                     active &= active - 1;
                     let pstart = group_off + lane * step;
-                    decode_clean(&payload[pstart..], &mut matcher.row_buf[plen..]);
+                    decode_clean(&payload[pstart..], &mut matcher.row_buf[cp_len..]);
                     if matcher.pred.matches(&matcher.row_buf[..rlen]) {
                         bits |= 1u64 << lane;
                     }
@@ -1074,10 +1082,10 @@ impl FramedScan<'_> {
                     active &= active - 1;
                     let pstart = group_off + lane * step;
                     if pstart + SIMD_SLOP <= payload.len() {
-                        decode_clean(&payload[pstart..], &mut matcher.row_buf[plen..]);
+                        decode_clean(&payload[pstart..], &mut matcher.row_buf[cp_len..]);
                     } else {
                         let padded = padded_tail_copy::<96>(&payload[pstart..pstart + step]);
-                        decode_clean(&padded, &mut matcher.row_buf[plen..]);
+                        decode_clean(&padded, &mut matcher.row_buf[cp_len..]);
                     }
                     if matcher.pred.matches(&matcher.row_buf[..rlen]) {
                         bits |= 1u64 << lane;
@@ -1093,7 +1101,7 @@ impl FramedScan<'_> {
         self,
         (simd, ctx): (S, RadixGroupCtx<'_>),
         alphabet: &Alphabet16,
-        (plen, rlen, res_len, step): (usize, usize, usize, usize),
+        (cp_len, rlen, res_len, step): (usize, usize, usize, usize),
         out: &mut [u64],
         matcher: &mut SimdRowMatcher<'_, S>,
     ) {
@@ -1103,7 +1111,7 @@ impl FramedScan<'_> {
                 let nibble = NibbleSimdRegisters::load(simd, alphabet);
                 self.scan_radix_const_len_direct_loop(
                     ctx,
-                    (plen, rlen, step),
+                    (cp_len, rlen, step),
                     out,
                     matcher,
                     #[inline(always)]
@@ -1118,7 +1126,7 @@ impl FramedScan<'_> {
         self,
         (simd, ctx): (S, RadixGroupCtx<'_>),
         (alphabet, skeleton): (&Alphabet16, &SkeletonTemplate),
-        (plen, rlen, step): (usize, usize, usize),
+        (cp_len, rlen, step): (usize, usize, usize),
         out: &mut [u64],
         matcher: &mut SimdRowMatcher<'_, S>,
     ) {
@@ -1129,7 +1137,7 @@ impl FramedScan<'_> {
                 let skel = SkeletonSimdRegisters::load(simd, skeleton);
                 self.scan_radix_const_len_direct_loop(
                     ctx,
-                    (plen, rlen, step),
+                    (cp_len, rlen, step),
                     out,
                     matcher,
                     #[inline(always)]
@@ -1211,15 +1219,15 @@ impl FramedScan<'_> {
         let Some(const_len) = lens.constant_value() else {
             return false;
         };
-        let plen = ctx.cp.len();
-        if (const_len as usize) <= plen {
+        let cp_len = ctx.cp.len();
+        if (const_len as usize) <= cp_len {
             return false;
         }
         if !matcher.lens.matches(const_len) {
             return true;
         }
         let rlen = const_len as usize;
-        let res_len = rlen - plen;
+        let res_len = rlen - cp_len;
         let step = ctx.meta.packed_len_for_clean_row(res_len);
         // Statically dispatched `RowPred` variants (no indirect `blr`) paired with low-register
         // `Nibble16` / `SkeletonNibble16Fast` evaluate directly on one L1-hot row buffer without
@@ -1230,8 +1238,8 @@ impl FramedScan<'_> {
                 if row_buf.len() < buf_need {
                     row_buf.resize(buf_need, 0);
                 }
-                if plen > 0 {
-                    row_buf[..plen].copy_from_slice(ctx.cp);
+                if cp_len > 0 {
+                    row_buf[..cp_len].copy_from_slice(ctx.cp);
                 }
             };
             match ctx.meta {
@@ -1240,7 +1248,7 @@ impl FramedScan<'_> {
                     self.scan_radix_const_len_direct_nibble16(
                         (simd, ctx),
                         alphabet,
-                        (plen, rlen, res_len, step),
+                        (cp_len, rlen, res_len, step),
                         out,
                         matcher,
                     );
@@ -1253,7 +1261,7 @@ impl FramedScan<'_> {
                     self.scan_radix_const_len_direct_skeleton_fast(
                         (simd, ctx),
                         (alphabet, skeleton),
-                        (plen, rlen, step),
+                        (cp_len, rlen, step),
                         out,
                         matcher,
                     );
@@ -1311,8 +1319,8 @@ impl FramedScan<'_> {
         row_offs: &mut [usize; PACKED_GROUP_SIZE],
         decode_buf: &mut Vec<u8>,
     ) {
-        let plen = ctx.cp.len();
-        let plen_u32 = u32::try_from(plen).expect("prefix len fits in u32");
+        let cp_len = ctx.cp.len();
+        let cp_len_u32 = u32::try_from(cp_len).expect("prefix len fits in u32");
         let mut total = 0usize;
         for (idx, &(_, rlen_u32, _)) in items.iter().enumerate() {
             row_offs[idx] = total;
@@ -1328,16 +1336,16 @@ impl FramedScan<'_> {
                 let regs = RadixRegs::load(simd, ctx.meta);
                 for (idx, &(lane_u8, rlen_u32, span)) in items.iter().enumerate() {
                     let dst_off = row_offs[idx];
-                    if plen > 0 {
-                        decode_buf[dst_off..dst_off + plen].copy_from_slice(ctx.cp);
+                    if cp_len > 0 {
+                        decode_buf[dst_off..dst_off + cp_len].copy_from_slice(ctx.cp);
                     }
                     let row = RadixRow {
                         id: u32::try_from(base + usize::from(lane_u8))
                             .expect("row_id < num_rows fits in u32"),
                         span,
-                        res_len: rlen_u32 - plen_u32,
+                        res_len: rlen_u32 - cp_len_u32,
                     };
-                    regs.decode_row(simd, ctx, row, &mut decode_buf[dst_off + plen..]);
+                    regs.decode_row(simd, ctx, row, &mut decode_buf[dst_off + cp_len..]);
                 }
             },
         );
@@ -1399,7 +1407,7 @@ impl FramedScan<'_> {
         let mut items = [(0u8, 0u32, (0u32, 0u32)); PACKED_GROUP_SIZE];
         let mut row_offs = [0usize; PACKED_GROUP_SIZE];
         let pref = ctx.cp;
-        let plen = pref.len();
+        let cp_len = pref.len();
         simd.vectorize(
             #[inline(always)]
             || {
@@ -1419,7 +1427,7 @@ impl FramedScan<'_> {
                             continue;
                         }
                         let rlen = rlen_u32 as usize;
-                        if rlen == 0 || rlen == plen {
+                        if rlen == 0 || rlen == cp_len {
                             let slice = if rlen == 0 { b"" } else { pref };
                             if matcher.pred.matches(slice) {
                                 bits |= 1u64 << lane;

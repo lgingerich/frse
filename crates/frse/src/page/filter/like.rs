@@ -19,9 +19,6 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
 
-/// Returns `true` iff some non-empty suffix of `pre` equals a prefix of `suf`, meaning a row of
-/// length `< pre.len() + suf.len()` could simultaneously satisfy `starts_with(pre)` and
-/// `ends_with(suf)`.
 #[inline]
 fn constant_matches_starts_and_ends(
     v: &[u8],
@@ -33,6 +30,9 @@ fn constant_matches_starts_and_ends(
         && bytes_eq(&v[v.len() - suf.len()..], suf, ignore_ascii_case)
 }
 
+/// Returns `true` iff some non-empty suffix of `pre` equals a prefix of `suf`, meaning a row of
+/// length `< pre.len() + suf.len()` could simultaneously satisfy `starts_with(pre)` and
+/// `ends_with(suf)`.
 #[inline]
 fn affixes_can_overlap(pre: &[u8], suf: &[u8], ignore_ascii_case: bool) -> bool {
     let max_k = pre.len().min(suf.len());

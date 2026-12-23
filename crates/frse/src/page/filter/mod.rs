@@ -256,6 +256,14 @@ impl<'a> PageFilter<'a> {
 }
 
 fn shift_window_bitmap_in_place(bitmap: &mut Vec<u64>, bit_shift: usize, range_len: usize) {
+    assert!(
+        range_len > 0,
+        "shift_window_bitmap_in_place requires non-empty range"
+    );
+    assert!(
+        bit_shift > 0 && bit_shift < BITMAP_WORD_BITS,
+        "bit_shift must be in 1..64"
+    );
     let out_words = range_len.div_ceil(BITMAP_WORD_BITS);
     let src_len = bitmap.len();
     assert!(

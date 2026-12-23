@@ -86,6 +86,11 @@ fn delta16_step_bound(
         *state = (ord, bound.len());
         return ord;
     }
+    // Hot per-row range step: debug-only check since `state.1 <= bound.len()` and `plen <= state.1`.
+    debug_assert!(
+        plen <= bound.len(),
+        "delta16_step_bound requires plen <= bound.len()"
+    );
     let (s_ord, s_lcp) = cmp_suffix(&bound[plen..]);
     *state = (s_ord, plen + s_lcp);
     s_ord
@@ -582,9 +587,13 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
 ) -> bool {
     let rlen = gbuf.rlens[lane] as usize;
     let cp_len = cp.len();
-    let body_len = rlen - cp_len;
     let plen = gbuf.plens[lane] as usize;
-    let s_len = body_len - plen;
+    assert!(
+        rlen >= cp_len && rlen >= suffix.len() && plen <= rlen - cp_len,
+        "ends_with_across_prefix requires valid rlen/cp_len/plen"
+    );
+    let (body_len, s_len) = (rlen - cp_len, rlen - cp_len - plen);
+    assert!(s_len < suffix.len(), "suffix must extend past row suffix");
     if body_len < suffix.len() {
         let cp_need = suffix.len() - body_len;
         if !bytes_eq(
@@ -617,8 +626,7 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
         lane,
         plen,
         |k, pk, needed| {
-            let lo = pk.max(check_start);
-            let hi = needed;
+            let (lo, hi) = (pk.max(check_start), needed);
             if lo < hi {
                 let dec_len = hi - pk;
                 walk_buf.resize(dec_len, 0);
@@ -627,8 +635,9 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
                     tok_offs[k]..tok_offs[k + 1],
                     &mut walk_buf[..dec_len],
                 );
-                let suf_lo = suf_end - (plen - lo);
-                let suf_hi = suf_end - (plen - hi);
+                // `body[lo..hi]` aligns to `suffix[suf_lo..suf_hi]` relative to split point
+                // `suf_end = suffix.len() - s_len` (where row body position `plen` meets `s_len`).
+                let (suf_lo, suf_hi) = (suf_end - (plen - lo), suf_end - (plen - hi));
                 if !bytes_eq(
                     &walk_buf[lo - pk..hi - pk],
                     &suffix[suf_lo..suf_hi],

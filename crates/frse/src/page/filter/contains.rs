@@ -110,7 +110,13 @@ impl FramedScan<'_> {
                     out[g - g_start] |= 1u64 << lane;
                 }
                 if cur_row_end < chunk_end {
+                    // Skip remaining match bits within the already-matched row.
                     let next_bit = cur_row_end - chunk_start;
+                    // Hot scan loop: debug-only check since `cur_row_end < chunk_start + 64`.
+                    debug_assert!(
+                        next_bit < 64,
+                        "cur_row_end < chunk_end guarantees next_bit < 64"
+                    );
                     mask &= !((1u64 << next_bit) - 1);
                 } else {
                     break;
@@ -1035,6 +1041,11 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
     (state_at, dirty_hi): (&mut Vec<u32>, &mut usize),
     scan_tail: &mut impl FnMut(&[u8], Range<usize>, u32) -> bool,
 ) -> u64 {
+    // Hot quarter loop: debug-only guard paired with the caller's 16-row quarter slicing.
+    debug_assert!(
+        q_stop > q_start && q_stop - q_start <= DELTA16_GROUP_SIZE,
+        "scan_delta16_nfa_quarter requires non-empty quarter <= DELTA16_GROUP_SIZE"
+    );
     let q_len = q_stop - q_start;
     let (next_plen, min_read) =
         compute_quarter_plen_meta(rlen_buf, plen_buf, q_start, q_len, cp_len);
@@ -1080,6 +1091,9 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
             {
                 bits |= 1u64 << lane;
             }
+            // `min_read[local]` is the minimum `plen` of all subsequent non-empty rows in the
+            // quarter (0 when none exist), so every remaining non-empty row inherits `0..min_read_pos`,
+            // which already contains a complete match ending at `match_end`.
             if match_end <= min_read_pos && min_read_pos > 0 {
                 bits |= accept_remaining_quarter_lanes(
                     rlen_buf,
@@ -1203,6 +1217,11 @@ fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
         };
         let lane =
             search_lo + tok_offsets[search_lo + 1..=glen].partition_point(|&off| off <= hit_tok);
+        // Hot NFA hit loop: debug-only check that `hit_tok < tok_offsets[glen]` yields `lane < glen`.
+        debug_assert!(
+            lane < glen,
+            "partition_point over hit_tok must resolve to a valid lane < glen"
+        );
         let len_ok = rlen_buf.is_none_or(|rb| rb[lane] >= cfg.min_row_len);
         if ((active >> lane) & 1) != 0 && len_ok {
             let toks = tok_offsets[lane]..tok_offsets[lane + 1];

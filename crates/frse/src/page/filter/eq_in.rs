@@ -814,17 +814,22 @@ impl FramedScan<'_> {
                 if !index.may_match_len(blen_u32 as usize) {
                     continue;
                 }
-                let s = tok_offsets[lane];
-                let e = tok_offsets[lane + 1];
-                let first_tok = read_sym_tok::<IS_U8>(stream, s);
+                let tok_start = tok_offsets[lane];
+                let tok_end = tok_offsets[lane + 1];
+                // Hot inner loop: debug-only guard since `blen_u32 > 0` implies >= 1 token.
+                debug_assert!(
+                    tok_start < tok_end,
+                    "non-empty symbol body must have at least one token"
+                );
+                let first_tok = read_sym_tok::<IS_U8>(stream, tok_start);
                 if (!head_v.is_empty() && head_v[first_tok] == Verdict::Reject)
                     || (!tail_v.is_empty()
-                        && tail_v[read_sym_tok::<IS_U8>(stream, e - 1)] == Verdict::Reject)
+                        && tail_v[read_sym_tok::<IS_U8>(stream, tok_end - 1)] == Verdict::Reject)
                 {
                     continue;
                 }
                 if eval_in_direct_symbol_row_width::<IS_U8, IGNORE_ASCII_CASE>(
-                    (table, stream, first_tok, blen_u32, s..e),
+                    (table, stream, first_tok, blen_u32, tok_start..tok_end),
                     (body_needles, index, full_set),
                     (&mut head_buf, &mut row_buf),
                 ) {
