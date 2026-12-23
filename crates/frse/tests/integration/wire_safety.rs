@@ -1078,8 +1078,12 @@ fn rejects_radix_page_with_empty_exception_entry() {
     assert_eq!(row.as_slice(), b"ab");
 
     // Same page with [6] EXCEPTIONS containing 1 empty (0-byte) entry for row 0 must be rejected.
-    // RadixExceptions wire: count=1, row_ids=[0] (const 0 -> [0x00]), lens=[0] (const 0 -> [0x00]), data=[].
-    let empty_exc = [1u8, 0, 0, 0, 0x00, 0x00];
+    // RadixExceptions wire: count=1, ids_len=5 + MODE_CONSTANT(0), lens_len=5 + MODE_CONSTANT(0), data=[].
+    let empty_exc = [
+        1u8, 0, 0, 0, // exception_count = 1
+        5, 0, 0, 0, 0, 0, 0, 0, 0, // ids: len=5, MODE_CONSTANT(0)
+        5, 0, 0, 0, 0, 0, 0, 0, 0, // lens: len=5, MODE_CONSTANT(0)
+    ];
     let with_empty_exc = build_frse_v1_page(
         (4u16 << 2) | FLAG_HAS_EXCEPTIONS | FLAG_ALL_ASCII,
         2,

@@ -214,7 +214,7 @@ impl<'a> IndexedPackedU32<'a> {
             }
             IndexedMode::SingleGroup(raw) => {
                 let mut reader = WireReader::new(raw);
-                let group = parse_group(&mut reader, count as usize, 1)?;
+                let group = parse_group(&mut reader, count as usize)?;
                 reader.finish()?;
                 if group.bit_width == 0 {
                     return Err(FrseError::CorruptBlock {
@@ -389,7 +389,7 @@ impl<'a> IndexedPackedU32<'a> {
             IndexedMode::Constant(val) => val,
             IndexedMode::SingleGroup(raw) => {
                 let mut reader = WireReader::new(raw);
-                let group = parse_group(&mut reader, self.count as usize, 1)
+                let group = parse_group(&mut reader, self.count as usize)
                     .expect("trusted or validated IndexedPackedU32 group header");
                 read_group_lane(group, index)
             }
@@ -399,7 +399,7 @@ impl<'a> IndexedPackedU32<'a> {
                 let group_len = (self.count as usize - group_start).min(PACKED_GROUP_SIZE);
                 let wire_offset = read_dir_entry(dir, group_index).0 as usize;
                 let mut reader = WireReader::new(&payload[wire_offset..]);
-                let group = parse_group(&mut reader, group_len, 1)
+                let group = parse_group(&mut reader, group_len)
                     .expect("trusted or validated IndexedPackedU32 group header");
                 read_group_lane(group, index & (PACKED_GROUP_SIZE - 1))
             }
@@ -547,7 +547,7 @@ fn read_dir_entry(dir: &[u8], group_index: usize) -> (u32, u32) {
 #[inline]
 fn unpack_single_group_trusted(raw: &[u8], group_len: usize, out: &mut [u32; PACKED_GROUP_SIZE]) {
     let mut reader = WireReader::new(raw);
-    let group = parse_group(&mut reader, group_len, 1)
+    let group = parse_group(&mut reader, group_len)
         .expect("trusted or validated IndexedPackedU32 group header");
     unpack_group_checked::<false>(group, group_len, out)
         .expect("trusted or validated IndexedPackedU32 group payload");
@@ -563,7 +563,7 @@ fn unpack_single_group_for_range_trusted(
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> GroupRangeMatch {
     let mut reader = WireReader::new(raw);
-    let group = parse_group(&mut reader, group_len, 1)
+    let group = parse_group(&mut reader, group_len)
         .expect("trusted or validated IndexedPackedU32 group header");
     let min_val = group.value_min;
     if group.bit_width == 0 {
@@ -625,7 +625,7 @@ fn validate_indexed_groups(
         }
         let group_start = group_index * PACKED_GROUP_SIZE;
         let group_len = (count - group_start).min(PACKED_GROUP_SIZE);
-        let group = parse_group(&mut reader, group_len, 1)?;
+        let group = parse_group(&mut reader, group_len)?;
         if all_equal {
             if group.bit_width != 0 {
                 all_equal = false;

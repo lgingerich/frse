@@ -440,16 +440,14 @@ fn radix_exceptions_wire_roundtrip_and_rejects_unsorted_or_empty() {
         })
     ));
 
-    // Unsorted row_ids must be rejected.
-    // `new` leaves ordering to the encoder and reader, so this builds a table only the
-    // reader rejects.
-    let unsorted = RadixExceptions::new(vec![10, 5], vec![0, 1, 2], b"ab".to_vec());
+    // Out-of-bounds row_id (row_ids = [5, 70] in a 64-row page) must be rejected.
+    let oob = RadixExceptions::new(vec![5, 70], vec![0, 1, 2], b"ab".to_vec());
     let mut bad_wire = Vec::new();
-    unsorted.write_wire(&mut bad_wire);
+    oob.write_wire(&mut bad_wire);
     let mut bad_reader = WireReader::new(&bad_wire);
     assert!(matches!(
         RadixExceptions::read_wire(&mut bad_reader, 64),
-        Err(FrseError::CorruptBlock { .. })
+        Err(FrseError::LimitExceeded { .. } | FrseError::CorruptBlock { .. })
     ));
 }
 
@@ -641,34 +639,20 @@ fn alphabets_is_canonical_tail_lengths_and_rejections() {
 
 #[test]
 fn radix_exceptions_rejects_constant_run_bomb_without_oom() {
-    // Forge `exception_count = u32::MAX` encoded as a tiny all-zero constant run:
-    // must fail immediately on group 0 without allocating 16 GiB.
+    // Forge `exception_count = u32::MAX` using 5-byte `MODE_CONSTANT` IndexedPackedU32 arrays:
+    // must fail immediately without allocating 16 GiB.
     let huge_count = u32::MAX as usize;
     let mut wire = Vec::new();
     wire.extend_from_slice(&u32::MAX.to_le_bytes());
-    let mut body = Vec::new();
-    // `CONSTANT_RUN_BIT_WIDTH_TAG` (62), `extra_groups` varint for `ceil(u32::MAX / 64) - 2`,
-    // `value_min = 0`.
-    body.push(62u8);
-    let extra_groups = huge_count.div_ceil(64) - 2;
-    let mut v: u32 = narrow(extra_groups);
-    loop {
-        let mut b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            b |= 0x80;
-        }
-        body.push(b);
-        if v == 0 {
-            break;
-        }
-    }
-    body.push(0u8);
-    wire.extend_from_slice(&narrow::<u32, _>(body.len()).to_le_bytes());
-    wire.extend_from_slice(&body);
+    // ids: MODE_CONSTANT(0) -> gaps all 0 (valid sum = 0 <= row_count - exception_count)
+    wire.extend_from_slice(&5u32.to_le_bytes());
+    wire.extend_from_slice(&[0u8, 0, 0, 0, 0]);
+    // lens: MODE_CONSTANT(1) -> sum = u32::MAX > remaining bytes
+    wire.extend_from_slice(&5u32.to_le_bytes());
+    wire.extend_from_slice(&[0u8, 1, 0, 0, 0]);
     assert!(matches!(
         RadixExceptions::read_wire(&mut WireReader::new(&wire), huge_count),
-        Err(FrseError::CorruptBlock { .. })
+        Err(FrseError::LimitExceeded { .. } | FrseError::CorruptBlock { .. })
     ));
 }
 

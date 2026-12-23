@@ -34,10 +34,10 @@ pub(crate) use query::{
 use crate::errors::FrseError;
 use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
 use crate::util::bytes::mask_popcount;
-use crate::util::wire::{
-    CountingSink, WireReader, WireSink, read_packed_u32_lens, try_for_each_packed_u32_group,
-    write_packed_u32_lens, write_packed_u32_slice,
+use crate::util::indexed_packed::{
+    IndexedPackedU32, write_indexed_packed, write_indexed_packed_u32_lens,
 };
+use crate::util::wire::{CountingSink, PACKED_GROUP_SIZE, PackedValues, WireReader, WireSink};
 use crate::util::{narrow, u64_to_usize};
 
 /// `inverse` entry for a byte outside the alphabet (every real digit is below 64).
@@ -551,9 +551,9 @@ impl RadixExceptions {
     /// Exact [`Self::write_wire`] size of an exception table with these row ids, data offsets,
     /// and `data_len` data bytes, without building the table.
     fn wire_len_of(row_ids: &[u32], byte_offsets: &[u32], data_len: usize) -> usize {
-        let mut sink = CountingSink::default();
-        Self::write_wire_parts(row_ids, byte_offsets, &mut sink);
-        u64_to_usize(sink.written_bytes()) + data_len
+        let mut wire = Vec::new();
+        Self::write_wire_parts(row_ids, byte_offsets, &mut wire);
+        wire.len() + data_len
     }
 
     /// True iff every byte across all exception rows is ASCII (`<= 0x7F`).
@@ -563,13 +563,13 @@ impl RadixExceptions {
         self.data.is_ascii()
     }
 
-    pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
+    pub(crate) fn write_wire(&self, out: &mut Vec<u8>) {
         Self::write_wire_parts(&self.row_ids, &self.byte_offsets, out);
-        out.extend_bytes(&self.data);
+        out.extend_from_slice(&self.data);
     }
 
     /// Everything [`Self::write_wire`] writes except the trailing data bytes.
-    fn write_wire_parts(row_ids: &[u32], byte_offsets: &[u32], out: &mut impl WireSink) {
+    fn write_wire_parts(row_ids: &[u32], byte_offsets: &[u32], out: &mut Vec<u8>) {
         assert!(
             !row_ids.is_empty(),
             "an exception table is written only when some row is an exception"
@@ -579,50 +579,123 @@ impl RadixExceptions {
             row_ids.len() + 1,
             "one data offset per exception row plus the end"
         );
-        out.write_u32_le(narrow(row_ids.len()));
-        write_packed_u32_slice(row_ids, out);
-        write_packed_u32_lens(byte_offsets, out);
+        out.extend_from_slice(&narrow::<u32, _>(row_ids.len()).to_le_bytes());
+        write_len_prefixed_indexed(out, |buf| {
+            write_indexed_packed(&PackedRowIdGaps(row_ids), buf);
+        });
+        write_len_prefixed_indexed(out, |buf| {
+            write_indexed_packed_u32_lens(byte_offsets, buf);
+        });
     }
 
     pub(crate) fn read_wire(
         reader: &mut WireReader<'_>,
         row_count: usize,
     ) -> Result<Self, FrseError> {
-        let exception_count = reader.read_u32_le()? as usize;
+        let exception_count_u32 = reader.read_u32_le()?;
+        let exception_count = exception_count_u32 as usize;
         if !(1..=row_count).contains(&exception_count) {
             return Err(FrseError::CorruptBlock {
                 detail: "radix exception count must be in 1..=num_rows",
             });
         }
-        let mut row_ids = Vec::new();
-        let mut prev: Option<u32> = None;
-        try_for_each_packed_u32_group(reader, exception_count, |group| {
-            for &value in group {
-                if prev.is_some_and(|p| value <= p) {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "radix exception row_ids must be strictly ascending",
-                    });
-                }
-                if value as usize >= row_count {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "radix exception row_id out of bounds",
-                    });
-                }
-                prev = Some(value);
-            }
-            row_ids.extend_from_slice(group);
-            Ok(())
-        })?;
-        let byte_offsets = read_packed_u32_lens(reader, exception_count)?;
-        if byte_offsets.windows(2).any(|w| w[1] == w[0]) {
+        let ids_wire_len = reader.read_u32_le()? as usize;
+        let ids_wire = reader.read_bytes(ids_wire_len)?;
+        let max_gap_sum =
+            u32::try_from(row_count - exception_count).map_err(|_| FrseError::CorruptBlock {
+                detail: "radix exception row_id out of bounds",
+            })?;
+        let (ids_view, _) = IndexedPackedU32::validate(ids_wire, exception_count_u32, max_gap_sum)?;
+
+        let lens_wire_len = reader.read_u32_le()? as usize;
+        let lens_wire = reader.read_bytes(lens_wire_len)?;
+        let max_data_bytes =
+            u32::try_from(reader.remaining().min(u32::MAX as usize)).expect("clamped to u32::MAX");
+        let (lens_view, total_bytes_u32) =
+            IndexedPackedU32::validate(lens_wire, exception_count_u32, max_data_bytes)?;
+        let total_bytes = total_bytes_u32 as usize;
+        // Every exception entry is non-empty (>= 1 byte), so checking `total_bytes >= exception_count`
+        // before reading `data` bounds `exception_count <= reader.remaining()` and prevents OOM.
+        if total_bytes < exception_count {
             return Err(FrseError::CorruptBlock {
                 detail: "radix exception entry cannot be empty",
             });
         }
-        let total_bytes = byte_offsets[exception_count] as usize;
         let data = reader.read_bytes(total_bytes)?.to_vec();
+
+        let mut row_ids = Vec::with_capacity(exception_count);
+        let mut group_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut next_row_id = 0u32;
+        for group_index in 0..ids_view.group_count() {
+            let group_len = ids_view.unpack_group(group_index, &mut group_buf);
+            for &gap in &group_buf[..group_len] {
+                let row_id = next_row_id + gap;
+                row_ids.push(row_id);
+                next_row_id = row_id.wrapping_add(1);
+            }
+        }
+
+        let mut byte_offsets = Vec::with_capacity(exception_count + 1);
+        byte_offsets.push(0u32);
+        let mut offset = 0u32;
+        for group_index in 0..lens_view.group_count() {
+            let group_len = lens_view.unpack_group(group_index, &mut group_buf);
+            for &entry_len in &group_buf[..group_len] {
+                if entry_len == 0 {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "radix exception entry cannot be empty",
+                    });
+                }
+                offset += entry_len;
+                byte_offsets.push(offset);
+            }
+        }
         Ok(Self::new(row_ids, byte_offsets, data))
     }
+}
+
+/// Strictly ascending row IDs represented as non-negative gaps: `gaps[0] = row_ids[0]`,
+/// `gaps[i] = row_ids[i] - row_ids[i - 1] - 1`. Sum is `<= row_count - len` (fits in `u32`).
+struct PackedRowIdGaps<'a>(&'a [u32]);
+
+impl PackedValues for PackedRowIdGaps<'_> {
+    #[inline]
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn group<'s>(
+        &'s self,
+        range: std::ops::Range<usize>,
+        scratch: &'s mut [u32; PACKED_GROUP_SIZE],
+    ) -> &'s [u32] {
+        let out = &mut scratch[..range.len()];
+        let mut prev = range.start.checked_sub(1).map(|i| self.0[i]);
+        for (slot, &row_id) in out.iter_mut().zip(&self.0[range]) {
+            *slot = match prev {
+                None => row_id,
+                Some(p) => {
+                    assert!(
+                        row_id > p,
+                        "radix exception row_ids must be strictly ascending"
+                    );
+                    row_id - p - 1
+                }
+            };
+            prev = Some(row_id);
+        }
+        out
+    }
+}
+
+fn write_len_prefixed_indexed(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
+    let len_pos = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    write(out);
+    let payload_len =
+        u32::try_from(out.len() - len_pos - 4).expect("radix exception index payload fits in u32");
+    out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_le_bytes());
 }
 
 /// Fixed-length skeleton template: constant delimiter bytes at fixed positions plus variable
