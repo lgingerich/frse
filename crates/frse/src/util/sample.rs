@@ -442,49 +442,6 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         added
     }
 
-    /// Emit `row` directly if `<= max_bytes`, otherwise emit `floor(max_bytes / 512)` evenly-strided
-    /// `512 B` tiles and record remaining tiles for [`Self::top_up`]. The third callback argument
-    /// is `true` iff the emitted slice begins at byte offset `0` of `row`.
-    pub(crate) fn push_capped(
-        &mut self,
-        row: &'a [u8],
-        seed: usize,
-        max_bytes: usize,
-        tag: T,
-        mut emit: impl FnMut(&'a [u8], T, bool),
-    ) -> usize {
-        if row.len() <= max_bytes {
-            emit(row, tag, true);
-            return row.len();
-        }
-        let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
-        let initial_tiles = (max_bytes / TRAINING_SAMPLE_CHUNK_BYTES_MAX).clamp(1, tile_count);
-        let init_tile = seed.wrapping_mul(7) % tile_count;
-        let step = if tile_count <= 1 {
-            1
-        } else {
-            tile_coprime_step(tile_count, (tile_count / initial_tiles).max(1))
-        };
-        let mut added = 0usize;
-        for k in 0..initial_tiles {
-            let tile_idx = (init_tile + k * step) % tile_count;
-            let tile = row_tile(row, tile_idx);
-            emit(tile, tag, tile_idx == 0);
-            added += tile.len();
-        }
-        if initial_tiles < tile_count {
-            self.entries.push(LongRowEntry {
-                row,
-                init_tile: narrow(init_tile),
-                tile_count: narrow(tile_count),
-                step: narrow(step),
-                next_k: narrow(initial_tiles),
-                tag,
-            });
-        }
-        added
-    }
-
     /// Round-robin emit remaining unseen `512 B` tiles across recorded long rows until at least
     /// `bytes_needed` bytes are emitted or every tile is exhausted. The third callback argument is
     /// `true` iff the emitted slice begins at byte offset `0` of `entry.row`. Returns total bytes

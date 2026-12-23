@@ -162,12 +162,6 @@ impl CandidateTable {
         4 + lp_wire + body_wire
     }
 
-    /// `true` when every phrase in `self` is a 1-byte fallback and no `LongPrefix`es exist.
-    #[inline]
-    pub(super) fn all_single_byte(&self) -> bool {
-        self.bytes.len() == self.spans.len() && self.lp_offsets.is_empty()
-    }
-
     /// Copy the phrases indexed by `selected` from `src` into `self` (replacing `self`).
     fn copy_selected_from(&mut self, src: &Self, selected: &[usize]) {
         self.clear();

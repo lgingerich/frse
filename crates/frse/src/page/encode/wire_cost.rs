@@ -5,8 +5,6 @@
 //! [`crate::page::layout`], [`crate::codecs::mini_block`], and [`crate::util::indexed_packed`],
 //! and is locked by a byte-exact golden parity test against [`crate::FrseBuf::compressed_bytes`].
 
-use std::ops::RangeInclusive;
-
 #[cfg(test)]
 use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
 use crate::codecs::mini_block::{
@@ -25,7 +23,7 @@ use crate::util::wire::{
 use crate::util::{f64_to_usize, u64_to_usize};
 
 /// `IndexedPackedU32` mode tag byte + 4-byte constant value (`mode = 0`).
-const INDEXED_PACKED_CONSTANT_BYTES: usize = 1 + size_of::<u32>();
+pub(super) const INDEXED_PACKED_CONSTANT_BYTES: usize = 1 + size_of::<u32>();
 /// `IndexedPackedU32` per-group directory entry: `(wire_offset: u32, cumulative_sum: u32)`.
 const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
 
@@ -317,30 +315,6 @@ pub(super) fn estimate_indexed_packed_u32_slice_scaled_with_nulls(
     estimate_indexed_packed_scaled_with_nulls(sample_values, full_count, has_nulls, active_groups)
 }
 
-/// Sparse-NULL-aware scaled `IndexedPackedU32` wire-length estimate for `full_count` lengths
-/// extrapolating from sample prefix-sum `sample_offsets` drawn from `active_groups` valid-bearing
-/// 64-element groups.
-#[must_use]
-pub(super) fn estimate_indexed_packed_u32_lens_scaled_with_nulls(
-    sample_offsets: &[u32],
-    full_count: usize,
-    has_nulls: bool,
-    active_groups: usize,
-) -> usize {
-    if full_count == 0 {
-        return 0;
-    }
-    if sample_offsets.len() <= 1 {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    estimate_indexed_packed_scaled_with_nulls(
-        &PackedLens::new(sample_offsets),
-        full_count,
-        has_nulls,
-        active_groups,
-    )
-}
-
 /// Exact wire bytes of a `Delta16 + Symbol` `IndexedPackedU32` token-count floor.
 ///
 /// When `has_zero_suffix_rows` is true, every active 64-row group mixes `Delta16` leaders
@@ -371,39 +345,6 @@ pub(super) const fn delta16_symbol_tok_counts_floor(
         + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
         + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
         + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD
-}
-
-/// Upper-bound `IndexedPackedU32` wire length for `count` values bounded by `values`.
-#[must_use]
-pub(super) const fn estimate_indexed_packed_u32_range(
-    count: usize,
-    values: RangeInclusive<u32>,
-) -> usize {
-    if count == 0 {
-        return 0;
-    }
-    if *values.start() == *values.end() {
-        return INDEXED_PACKED_CONSTANT_BYTES;
-    }
-    let full_groups = count / PACKED_GROUP_SIZE;
-    let tail_len = count % PACKED_GROUP_SIZE;
-    let full_bytes = if full_groups > 0 {
-        full_groups * packed_group_wire_len(PACKED_GROUP_SIZE, *values.start()..=*values.end())
-    } else {
-        0
-    };
-    let tail_bytes = if tail_len > 0 {
-        packed_group_wire_len(tail_len, values)
-    } else {
-        0
-    };
-    let group_bytes = full_bytes + tail_bytes;
-    if count <= PACKED_GROUP_SIZE {
-        1 + group_bytes
-    } else {
-        let total_groups = count.div_ceil(PACKED_GROUP_SIZE);
-        1 + total_groups * INDEXED_PACKED_DIR_ENTRY_BYTES + group_bytes
-    }
 }
 
 // ================================================================================================
@@ -532,29 +473,6 @@ pub(super) const fn raw_residual_wire_len(
     }
 }
 
-/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Symbol`:
-/// `stream_len (4) + stream_bytes + tok_counts_wire_len`.
-#[inline]
-#[must_use]
-const fn symbol_residual_section_wire_len(
-    stream_bytes: usize,
-    tok_counts_wire_len: usize,
-) -> usize {
-    size_of::<u32>() + stream_bytes + tok_counts_wire_len
-}
-
-/// Exact wire bytes of a `Symbol` residual across `[1] SYMBOL_TABLE` + `[7] RESIDUALS`:
-/// `symbol_table_wire_len + 4 + stream_bytes + tok_counts_wire_len`.
-#[inline]
-#[must_use]
-pub(super) const fn symbol_residual_total_wire_len(
-    symbol_table_wire_len: usize,
-    stream_bytes: usize,
-    tok_counts_wire_len: usize,
-) -> usize {
-    symbol_table_wire_len + symbol_residual_section_wire_len(stream_bytes, tok_counts_wire_len)
-}
-
 /// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::RowLz`:
 /// `dict_len (2) + dict_bytes + stream_len (4) + stream_bytes + offsets_wire_len`.
 #[inline]
@@ -656,14 +574,13 @@ mod tests {
                     u32::from_le_bytes([res_bytes[0], res_bytes[1], res_bytes[2], res_bytes[3]])
                         as usize;
                 let tok_len = res_bytes.len() - (4 + stream_len);
-                let expected_res = symbol_residual_section_wire_len(stream_len, tok_len);
+                let expected_res = size_of::<u32>() + stream_len + tok_len;
                 assert_eq!(
                     read_slot(bytes, SLOT_RESIDUALS),
                     expected_res,
                     "{label}: Symbol SLOT_RESIDUALS"
                 );
-                let expected_total =
-                    symbol_residual_total_wire_len(symbol_table.len as usize, stream_len, tok_len);
+                let expected_total = symbol_table.len as usize + expected_res;
                 assert_eq!(
                     read_slot(bytes, SLOT_SYMBOL_TABLE) + read_slot(bytes, SLOT_RESIDUALS),
                     expected_total,

@@ -380,6 +380,7 @@ impl FrseEncoder {
             &rows_source,
             &self.config,
             &mut self.scratch,
+            |sub_rows, sub_cfg, sc, out| encode_source_into(sub_rows, sub_cfg, sc, None, out),
         )))
     }
 

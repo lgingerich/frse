@@ -132,36 +132,7 @@ pub(super) fn plan_block(
     config: &CodecConfig,
     whole_dictionary: WholeDictionaryCandidate,
 ) -> BlockPlan {
-    plan_block_scaled(
-        sample,
-        sample.row_count(),
-        sample.estimated_total_raw_bytes(),
-        config,
-        whole_dictionary,
-        false,
-    )
-}
-
-/// Zero-BPE 3-tier planner scaled to explicit `(target_row_count, target_raw_bytes)` (reused by
-/// `estimate.rs` for scaled recursive `WholeDictionary` `dict_page` planning).
-#[must_use]
-pub(super) fn plan_block_scaled(
-    sample: &AnchorSample<'_>,
-    target_row_count: usize,
-    target_raw_bytes: usize,
-    config: &CodecConfig,
-    whole_dictionary: WholeDictionaryCandidate,
-    is_sorted_unique: bool,
-) -> BlockPlan {
-    plan_block_scaled_impl(
-        sample,
-        target_row_count,
-        target_raw_bytes,
-        config,
-        whole_dictionary,
-        is_sorted_unique,
-    )
-    .0
+    plan_block_for_encode(sample, config, whole_dictionary, false).0
 }
 
 fn plan_block_scaled_impl(

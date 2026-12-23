@@ -153,12 +153,6 @@ pub(super) struct PageEncodeScratch {
 
 impl PageEncodeScratch {
     #[inline]
-    pub(super) fn row_lz_mut(&mut self) -> &mut RowLzScratch {
-        self.row_lz
-            .get_or_insert_with(|| Box::new(RowLzScratch::new()))
-    }
-
-    #[inline]
     pub(super) fn row_lz_parts_mut(&mut self) -> (&mut RowLzScratch, &mut Vec<u32>, &mut Vec<u8>) {
         let row_lz = self
             .row_lz

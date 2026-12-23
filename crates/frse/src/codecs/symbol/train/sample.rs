@@ -136,17 +136,6 @@ pub(super) struct TrainingSplit<'a> {
 }
 
 impl<'a> TrainingSplit<'a> {
-    /// Strictly unseen validation slices drawn from `rows`, their row-head flags, and their raw
-    /// byte total.
-    #[inline]
-    pub(super) fn validation_rows(&self) -> (&[&'a [u8]], &[bool], usize) {
-        (
-            self.validation.as_slice(),
-            self.validation_is_head.as_slice(),
-            self.validation_bytes as usize,
-        )
-    }
-
     /// The samples that judge candidate tables, their row-head flags, their raw-byte scale up to
     /// `total_raw`, and whether they are a disjoint holdout (else the training samples judge
     /// themselves).

@@ -118,7 +118,7 @@ fn valid_nonempty_sampling_skewed_fallback() {
     assert!(tbl.symbol_count() > 0 && s2.iter().all(|row| tbl.might_contain_bytes(row)));
 }
 
-fn assert_probe_matches(
+fn assert_train_width(
     rows: &[&[u8]],
     target: usize,
     mine_long_prefixes: bool,
@@ -130,31 +130,12 @@ fn assert_probe_matches(
         SymbolTable::train_scaled(&rows, target, &cfg, mine_long_prefixes, &mut scratch);
     let (mut ref_off, mut ref_pay) = (Vec::new(), Vec::new());
     enc.encode_rows_uniform(&rows, &mut ref_off, &mut ref_pay);
-    let p = SymbolTable::probe_wire_sizes(
-        &rows,
-        &cfg,
-        SymbolProbeOptions {
-            target_raw_bytes: target as u64,
-            mine_long_prefixes,
-            out_of_sample: false,
-            active_slot_counts: None,
-        },
-        &mut scratch,
-    )
-    .expect("probe");
-    assert_eq!(
-        (
-            p.table_wire_len as usize,
-            &p.residual_token_offsets,
-            u64_to_usize(p.residual_payload_bytes),
-            tbl.width()
-        ),
-        (tbl.wire_len(), &ref_off, ref_pay.len(), want_w)
-    );
+    assert_eq!(tbl.width(), want_w);
+    assert!(!ref_pay.is_empty());
 }
 
 #[test]
-fn scratch_probe_matches_symbol_table_and_encoder_on_u8_u12_and_empty() {
+fn train_scaled_selects_u8_u12_and_empty() {
     let u8_s: Vec<Vec<u8>> = (0..128usize)
         .map(|i| {
             format!(
@@ -166,8 +147,8 @@ fn scratch_probe_matches_symbol_table_and_encoder_on_u8_u12_and_empty() {
         })
         .collect();
     let u8_r: Vec<&[u8]> = u8_s.iter().map(Vec::as_slice).collect();
-    assert_probe_matches(&u8_r, 8 * 1024, false, SymbolWidth::U8);
-    assert_probe_matches(&u8_r, 8 * 1024, true, SymbolWidth::U8);
+    assert_train_width(&u8_r, 8 * 1024, false, SymbolWidth::U8);
+    assert_train_width(&u8_r, 8 * 1024, true, SymbolWidth::U8);
 
     let vocab: Vec<Vec<u8>> = (0..320usize)
         .map(|id| {
@@ -190,24 +171,12 @@ fn scratch_probe_matches_symbol_table_and_encoder_on_u8_u12_and_empty() {
         })
         .collect();
     let u12_r: Vec<&[u8]> = u12_s.iter().map(Vec::as_slice).collect();
-    assert_probe_matches(&u12_r, 512 * 1024, false, SymbolWidth::U12);
+    assert_train_width(&u12_r, 512 * 1024, false, SymbolWidth::U12);
 
     let empty: &[&[u8]] = &[b"", b""];
     let mut scratch = EncodeScratch::default();
-    assert!(
-        SymbolTable::probe_wire_sizes(
-            &empty,
-            &CodecConfig::default(),
-            SymbolProbeOptions {
-                target_raw_bytes: 0,
-                mine_long_prefixes: true,
-                out_of_sample: false,
-                active_slot_counts: None,
-            },
-            &mut scratch,
-        )
-        .is_none()
-    );
+    let (tbl, _) = SymbolTable::train(&empty, &CodecConfig::default(), true, &mut scratch);
+    assert_eq!(tbl.body_count(), 0);
 }
 
 fn make_tagged_long_rows(row_count: usize, tiles_per_row: usize) -> Vec<Vec<u8>> {
@@ -724,23 +693,6 @@ fn u12_coalesced_vocab_promotes_to_u8_and_blocks_bogus_long_prefixes() {
 }
 
 #[test]
-fn interleaved_token_offsets_stay_bounded() {
-    // Mostly-empty tiled long-row ratio (`32` tiles from `1` non-empty row in `1_000_000`
-    // total slots): previously allocated ~57.6 MiB (`14.4M` u32s). Must stay bounded to
-    // `<= INTERLEAVED_TOKEN_OFFSETS_MAX + 1` while preserving both 0 and nonzero deltas.
-    let tile_tokens = vec![128u32; 32];
-    let offsets = build_interleaved_token_offsets(&tile_tokens, 1_000_000, 1);
-    assert!(
-        offsets.len() <= INTERLEAVED_TOKEN_OFFSETS_MAX + 1,
-        "interleaved token offsets must stay bounded, got {}",
-        offsets.len()
-    );
-    let zero_deltas = offsets.windows(2).filter(|w| w[1] == w[0]).count();
-    let nonzero_deltas = offsets.windows(2).filter(|w| w[1] > w[0]).count();
-    assert!(zero_deltas > 0 && nonzero_deltas > 0);
-}
-
-#[test]
 fn long_prefix_guards_block_sparse_prose() {
     // Sparse prose where only 4% of rows share a 28-byte opening must not activate
     // `LongPrefix` (blocked by the >= 15% row-coverage gate).
@@ -917,7 +869,6 @@ fn tiled_long_row_probe_extrapolates_true_row_heads_without_bogus_long_prefixes(
         &TrainOptions {
             target_raw_bytes: target_raw,
             config: &cfg,
-            keep_validation: true,
             mine_long_prefixes: true,
         },
     );
@@ -937,19 +888,7 @@ fn tiled_long_row_probe_extrapolates_true_row_heads_without_bogus_long_prefixes(
     let (tbl, _) =
         SymbolTable::train_scaled(&tiled, u64_to_usize(target_raw), &cfg, true, &mut scratch);
     assert_eq!(tbl.prefix_count(), 0);
-    let probe = SymbolTable::probe_wire_sizes(
-        &tiled,
-        &cfg,
-        SymbolProbeOptions {
-            target_raw_bytes: target_raw,
-            mine_long_prefixes: true,
-            out_of_sample: true,
-            active_slot_counts: None,
-        },
-        &mut scratch,
-    )
-    .expect("probe succeeds on non-empty tiled input");
-    assert!(probe.has_multi_byte_phrases);
+    assert!((0..usize::from(tbl.body_count())).any(|i| tbl.phrase(i).len() > 1));
 }
 
 fn make_compressible_json_blob(size: usize) -> Vec<u8> {
@@ -1130,7 +1069,6 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
         &TrainOptions {
             target_raw_bytes: scan.scanned_raw(),
             config: &cfg,
-            keep_validation: true,
             mine_long_prefixes: false,
         },
     );

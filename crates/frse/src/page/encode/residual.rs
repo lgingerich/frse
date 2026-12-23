@@ -545,24 +545,6 @@ pub(super) fn estimate_best_radix_count_with_candidate<'a>(
     best
 }
 
-/// Count the best `Radix4` (`SkeletonNibble16` / `Nibble16`) or `Radix64` residual wire bytes for
-/// `residual_rows` scaled by `scaling.scale`, preferring 4-bit Radix over 6-bit Radix when smaller.
-/// Shared by Tier-1 planning and `estimate.rs`.
-pub(super) fn estimate_best_radix_count<'a>(
-    residual_rows: &dyn RowSource<'a>,
-    radix_sample: &RadixSample<'_>,
-    radix4_entropy_fallback: Option<&RadixSample<'_>>,
-    scaling: RadixCountScale,
-) -> Option<RadixCountEstimate> {
-    estimate_best_radix_count_with_candidate(
-        residual_rows,
-        radix_sample,
-        radix4_entropy_fallback,
-        scaling,
-    )
-    .map(|(est, _)| est)
-}
-
 /// A radix candidate deferred from [`emit_fast_residual_into`] to compete against `Symbol` by exact
 /// wire size in [`SymbolEmitCtx::emit_symbol_or_radix_or_raw_into`].
 pub(super) enum DeferredRadix {

@@ -67,7 +67,7 @@ pub(crate) use query::{
 };
 pub(crate) use train::{
     EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
-    SymbolProbeOptions, SymbolProbeResult, estimate_sample_savings,
+    estimate_sample_savings,
 };
 
 use crate::config::{CodecConfig, DECODE_BUFFER_PADDING};
