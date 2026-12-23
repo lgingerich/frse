@@ -151,11 +151,7 @@ impl CandidateTable {
         } else {
             size_of::<u16>() + self.prefix_count() + self.lp_bytes.len()
         };
-        let flat_body = self.spans.len() + self.bytes.len();
-        let body_wire =
-            super::super::wire::packed_body_wire_len(self.spans.len(), flat_body, |i| {
-                self.spans[i].bytes(&self.bytes)
-            });
+        let body_wire = self.spans.len() + self.bytes.len();
         4 + lp_wire + body_wire
     }
 
