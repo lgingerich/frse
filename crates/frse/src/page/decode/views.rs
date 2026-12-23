@@ -3,7 +3,7 @@ use std::ops::Range;
 use fearless_simd::dispatch;
 
 use super::framed::{
-    Delta16SymScratch, Delta16SymSrc, RadixRegs, decode_delta16_radix_tile,
+    Delta16SymSrc, FramedTileScratch, RadixRegs, decode_delta16_radix_tile,
     decode_delta16_symbol_range_with_scratch, decode_direct_radix_const_len,
     decode_direct_radix_general_tile, decode_direct_row_lz_range, decode_direct_symbol_plain,
     decode_direct_symbol_prefixed,
@@ -1175,7 +1175,7 @@ fn decode_framed_range_views(
                         row_lens,
                         plens,
                     };
-                    let mut scratch = Delta16SymScratch::default();
+                    let mut scratch = FramedTileScratch::default();
                     decode_framed_views_tiled(row_lens, cp, r, all_out, views_out, |tile, out| {
                         decode_delta16_symbol_range_with_scratch(src, cp, tile, out, &mut scratch)
                     })

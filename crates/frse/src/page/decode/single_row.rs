@@ -1,15 +1,21 @@
 use std::ops::ControlFlow;
 
+use fearless_simd::{Simd, dispatch};
+
+use crate::codecs::radix::{
+    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_simd,
+    decode_radix64_simd,
+};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::errors::FrseError;
 use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::page::repr::{
-    FramedPage, GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx, RawPayloadView,
-    delta16_backward_walk,
+    FramedPage, GroupLens, PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx,
+    RawPayloadView, delta16_backward_walk,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
-use crate::util::slop::SIMD_SLOP;
+use crate::util::slop::{SIMD_SLOP, padded_tail_copy, simd_level};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 /// Bitmasks selecting the `len` inline payload bytes (bits `32..32 + 8 * len`) of a little-endian
@@ -340,12 +346,123 @@ pub(super) fn decode_raw_targets(
     });
 }
 
+#[inline(always)]
+fn gather_clean_radix_loop<S: Simd>(
+    simd: S,
+    ctx: RadixGroupCtx<'_>,
+    (res_len, step): (usize, usize),
+    (row_ids, offsets, output): (&[u32], &[u32], &mut [u8]),
+    mut decode: impl FnMut(&[u8], &mut [u8]),
+) {
+    let cp = ctx.cp;
+    let cp_len = cp.len();
+    let payload = ctx.radix_view.payload;
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            for (i, &id) in row_ids.iter().enumerate() {
+                let start = offsets[i] as usize;
+                let end = offsets[i + 1] as usize;
+                if end <= start {
+                    continue;
+                }
+                if cp_len > 0 {
+                    output[start..start + cp_len].copy_from_slice(cp);
+                }
+                if res_len == 0 {
+                    continue;
+                }
+                let row_idx = id as usize;
+                let pstart =
+                    ctx.radix_view.group_packed_offset(row_idx >> 6) + (row_idx & 63) * step;
+                let dst = &mut output[start + cp_len..];
+                if pstart + SIMD_SLOP <= payload.len() {
+                    decode(&payload[pstart..], dst);
+                } else {
+                    let padded = padded_tail_copy::<96>(&payload[pstart..pstart + step]);
+                    decode(&padded, dst);
+                }
+            }
+        },
+    );
+}
+
+#[inline(never)]
+fn decode_direct_radix_const_len_gather(
+    ctx: RadixGroupCtx<'_>,
+    const_len: u32,
+    row_ids: &[u32],
+    offsets: &[u32],
+    output: &mut [u8],
+) {
+    let res_len = (const_len as usize).saturating_sub(ctx.cp.len());
+    let step = ctx.meta.packed_len_for_clean_row(res_len);
+    dispatch!(simd_level(), simd => {
+        match ctx.meta {
+            ParsedRadixMeta::Nibble16 { alphabet } => {
+                let nibble = NibbleSimdRegisters::load(simd, alphabet);
+                gather_clean_radix_loop(
+                    simd,
+                    ctx,
+                    (res_len, step),
+                    (row_ids, offsets, output),
+                    |p, d| decode_nibble16_simd(simd, p, res_len, nibble, d),
+                );
+            }
+            ParsedRadixMeta::Radix64 { alphabet } => {
+                let r64 = Radix64SimdRegisters::load(simd, alphabet);
+                gather_clean_radix_loop(
+                    simd,
+                    ctx,
+                    (res_len, step),
+                    (row_ids, offsets, output),
+                    |p, d| decode_radix64_simd(p, 0..step, res_len, r64, alphabet, d),
+                );
+            }
+            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                let nibble = NibbleSimdRegisters::load(simd, alphabet);
+                let skel = SkeletonSimdRegisters::load(simd, skeleton);
+                if skel.uses_fast_path() {
+                    gather_clean_radix_loop(
+                        simd,
+                        ctx,
+                        (res_len, step),
+                        (row_ids, offsets, output),
+                        |p, d| skeleton.decode_fast_simd(simd, p, nibble, skel, d),
+                    );
+                } else {
+                    gather_clean_radix_loop(
+                        simd,
+                        ctx,
+                        (res_len, step),
+                        (row_ids, offsets, output),
+                        |p, d| skeleton.decode_simd(simd, p, nibble, d),
+                    );
+                }
+            }
+        }
+    });
+}
+
 pub(super) fn decode_radix_targets(
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
     targets: RowTargets<'_>,
 ) {
+    if plens.is_none()
+        && ctx.exceptions.is_none()
+        && matches!(ctx.validity, PageValidity::AllValid)
+        && let Some(const_len) = lens.constant_value()
+        && let RowTargets::Gather {
+            row_ids,
+            offsets,
+            output,
+        } = targets
+    {
+        decode_direct_radix_const_len_gather(ctx, const_len, row_ids, offsets, output);
+        return;
+    }
     let mut cached_g = usize::MAX;
     let mut rbuf = RadixGroupBuf::new();
     targets.for_each(|row_idx, dst| {

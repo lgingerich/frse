@@ -26,13 +26,12 @@ use std::ops::Range;
 
 use framed::decode_framed_range;
 pub(in crate::page) use framed::{
-    RadixRegs, RadixRow, SYMBOL_2H_MIN_BYTES, SYMBOL_SCRATCH_TILE_BYTES_MAX,
-    decode_delta16_symbol_tile, decode_symbol_2h_or_span, delta16_slice_suffix_bytes,
-    unpack_delta16_tile_meta,
+    FramedTileScratch, decode_framed_range_with_scratch, scan_clean_direct_radix_const_len,
 };
+pub(in crate::page) use gather::decode_indices_framed;
 use gather::{
     checked_next_offset, collect_tile_ids, compact_masked_tile, count_tile_mask_bits,
-    decode_indices_framed, decode_indices_whole_dict,
+    decode_indices_whole_dict,
 };
 use single_row::decode_framed_valid_row;
 use views::{
@@ -1249,9 +1248,9 @@ impl WholeDictView<'_> {
     }
 }
 
-struct RangeOut<'a> {
-    output: &'a mut [u8],
-    row_offsets: &'a mut [u32],
+pub(in crate::page) struct RangeOut<'a> {
+    pub(in crate::page) output: &'a mut [u8],
+    pub(in crate::page) row_offsets: &'a mut [u32],
 }
 
 const MASK_TILE_WORDS: usize = 4;

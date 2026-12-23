@@ -1,6 +1,5 @@
-use fearless_simd::{Level, Simd, dispatch};
+use fearless_simd::{Simd, dispatch};
 
-use super::fallback::{RowPredCase, RowPredForCase};
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{
     FilterScope, FramedScan, LenRange, PageScan, bytes_contains, bytes_eq,
@@ -14,7 +13,7 @@ use crate::page::pattern::{
 use crate::page::repr::{FramedPage, PageKind, ParsedRadixMeta};
 use crate::util::bytes::PreparedSubstring;
 use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
-use crate::util::narrow;
+use crate::util::slop::simd_level;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
@@ -208,18 +207,15 @@ impl PageScan<'_> {
         lit: &[u8],
         windows: [(u32, u32); 2],
         scratch: &mut Vec<u64>,
-    ) -> Result<(usize, usize), FrseError>
-    where
-        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
-    {
+    ) -> Result<(usize, usize), FrseError> {
         let Some(len_range) = LenRange::at_least(lit.len()) else {
             return Ok((0, 0));
         };
         let finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit);
-        dispatch!(Level::new(), simd => {
+        dispatch!(simd_level(), simd => {
             let scanner = finder.scanner(simd);
             self.run_probe_windows(fp, windows, scratch, |scan, out| {
-                scan.filter_rows_simd(simd, out, len_range, RowPredCase::substring(&scanner))
+                scan.filter_rows_simd(simd, out, len_range, |row| scanner.contains(row))
             })
         })
     }
@@ -423,10 +419,10 @@ impl PageScan<'_> {
             let v = c.value();
             let matches = if self.ignore_ascii_case {
                 let matcher = CompiledLikeMatcher::<true>::compile(pattern);
-                dispatch!(Level::new(), simd => matcher.scanner(simd, is_ascii).matches(v))
+                dispatch!(simd_level(), simd => matcher.scanner(simd, is_ascii).matches(v))
             } else {
                 let matcher = CompiledLikeMatcher::<false>::compile(pattern);
-                dispatch!(Level::new(), simd => matcher.scanner(simd, is_ascii).matches(v))
+                dispatch!(simd_level(), simd => matcher.scanner(simd, is_ascii).matches(v))
             };
             return self.fill_if(matches, out);
         }
@@ -446,10 +442,7 @@ impl PageScan<'_> {
         pattern: &[u8],
         prefilters: &[LikePreFilter],
         out: &mut Vec<u64>,
-    ) -> Result<(), FrseError>
-    where
-        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
-    {
+    ) -> Result<(), FrseError> {
         let mut matcher = CompiledLikeMatcher::<IGNORE_ASCII_CASE>::compile(pattern);
         let cp = fp.const_prefix();
         if let Some((seg1_end, seg2)) = matcher.two_seg_after_const_prefix(cp) {
@@ -557,10 +550,7 @@ impl FramedScan<'_> {
         (lit, k): (&[u8], usize),
         (cp_skip, len_range): (usize, LenRange),
         out: &mut [u64],
-    ) -> Result<(), FrseError>
-    where
-        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
-    {
+    ) -> Result<(), FrseError> {
         let cp = self.fp.const_prefix();
         let cp_tail = &cp[cp_skip.min(cp.len())..];
         let finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit);
@@ -579,32 +569,21 @@ impl FramedScan<'_> {
             return self.filter_by_len_range(LenRange::at_least_u32(min_rlen), out);
         }
         let scanner = finder.scanner(simd);
-        if !has_prefix_needle_overlap(cp_tail, lit, IGNORE_ASCII_CASE)
+        let min_tail = lit.len() + k;
+        if !cp.is_empty()
+            && !has_prefix_needle_overlap(cp_tail, lit, IGNORE_ASCII_CASE)
+            && matches!(self.fp.layout.residuals, ResidualLayout::Symbol { .. })
             && self.fp.layout.delta16_prefix_lens().is_none()
-            && let ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } = self.fp.layout.residuals
-            && self.should_use_tiled_symbol_scan()
+            && let Some(body_len_range) = LenRange::at_least(cp.len() + min_tail)
         {
-            return self.filter_direct_symbol_body_tiled(
-                (symbol_table, payload),
-                lit.len() + k,
-                out,
-                |body| scanner.contains(&body[..body.len() - k]),
-            );
+            return self.filter_rows_body_simd(simd, out, body_len_range, |body| {
+                body.len() >= min_tail && scanner.contains(&body[..body.len() - k])
+            });
         }
-        self.filter_rows_simd(
-            simd,
-            out,
-            len_range,
-            RowPredCase::trailing_underscores(
-                &scanner,
-                narrow(cp_skip),
-                narrow(k),
-                narrow(lit.len() + k),
-            ),
-        )
+        self.filter_rows_simd(simd, out, len_range, |row| {
+            let tail = &row[cp_skip..];
+            tail.len() >= min_tail && scanner.contains(&tail[..tail.len() - k])
+        })
     }
 
     fn eval_like_complex_rows<const IGNORE_ASCII_CASE: bool>(
@@ -613,11 +592,8 @@ impl FramedScan<'_> {
         matcher: &CompiledLikeMatcher<IGNORE_ASCII_CASE>,
         (cp_skip, len_range): (usize, LenRange),
         out: &mut [u64],
-    ) -> Result<(), FrseError>
-    where
-        RowPredCase: RowPredForCase<IGNORE_ASCII_CASE>,
-    {
-        dispatch!(Level::new(), simd => {
+    ) -> Result<(), FrseError> {
+        dispatch!(simd_level(), simd => {
             if is_ascii
                 && let Some((lit, k)) = matcher.trailing_underscores_contains()
             {
@@ -628,35 +604,31 @@ impl FramedScan<'_> {
                     out,
                 );
             }
-            let cp = self.fp.const_prefix();
-            let cp_tail = &cp[cp_skip.min(cp.len())..];
-            if let Some(first_lit) = matcher.leading_anyseq_literal()
-                && PreparedSubstring::<IGNORE_ASCII_CASE>::new(first_lit)
-                    .find_with_simd(simd, cp_tail)
-                    .is_none()
-                && !has_prefix_needle_overlap(cp_tail, first_lit, IGNORE_ASCII_CASE)
-                && self.fp.layout.delta16_prefix_lens().is_none()
-                && let ResidualLayout::Symbol {
-                    symbol_table,
-                    payload,
-                } = self.fp.layout.residuals
-                && self.should_use_tiled_symbol_scan()
-            {
-                let simd_matcher = matcher.scanner(simd, is_ascii);
-                return self.filter_direct_symbol_body_tiled(
-                    (symbol_table, payload),
-                    matcher.min_len(),
-                    out,
-                    |body| simd_matcher.matches(body),
-                );
-            }
             let simd_matcher = matcher.scanner(simd, is_ascii);
-            self.filter_rows_simd(
-                simd,
-                out,
-                len_range,
-                RowPredCase::like(&simd_matcher, narrow(cp_skip)),
-            )
+            let cp = self.fp.const_prefix();
+            if !cp.is_empty()
+                && matches!(self.fp.layout.residuals, ResidualLayout::Symbol { .. })
+                && self.fp.layout.delta16_prefix_lens().is_none()
+            {
+                let cp_tail = &cp[cp_skip.min(cp.len())..];
+                let can_strip_cp = cp_skip == cp.len()
+                    || matcher.leading_anyseq_literal().is_some_and(|first_lit| {
+                        PreparedSubstring::<IGNORE_ASCII_CASE>::new(first_lit)
+                            .find_with_simd(simd, cp_tail)
+                            .is_none()
+                            && !has_prefix_needle_overlap(cp_tail, first_lit, IGNORE_ASCII_CASE)
+                    });
+                if can_strip_cp
+                    && let Some(body_len_range) = LenRange::at_least(cp.len() + matcher.min_len())
+                {
+                    return self.filter_rows_body_simd(simd, out, body_len_range, |body| {
+                        simd_matcher.matches(body)
+                    });
+                }
+            }
+            self.filter_rows_simd(simd, out, len_range, |row| {
+                simd_matcher.matches(&row[cp_skip..])
+            })
         })
     }
 }

@@ -307,7 +307,7 @@ pub(super) fn compact_masked_tile(
     })
 }
 
-pub(super) fn decode_indices_framed(
+pub(in crate::page) fn decode_indices_framed(
     fp: FramedPage<'_>,
     row_ids: &[u32],
     base_len: usize,

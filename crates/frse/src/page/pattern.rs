@@ -1396,9 +1396,10 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         Some((pos + seg1.len(), seg2))
     }
 
-    /// If this matcher starts with `%` (`AnySeq`) followed by a non-empty literal byte run, return
-    /// that literal slice so callers can skip `const_prefix` when it cannot contain or overlap it.
-    #[must_use]
+    /// Returns the first non-empty literal segment when the pattern starts with `%<lit>...`,
+    /// allowing `Direct + Symbol` scans to skip `const_prefix` materialization when `<lit>` cannot
+    /// match inside or overlap `const_prefix`.
+    #[inline]
     pub(super) fn leading_anyseq_literal(&self) -> Option<&[u8]> {
         match &self.0 {
             CompiledLikeMatcherInner::Segments {

@@ -1,9 +1,8 @@
 use std::num::NonZeroU64;
 use std::ops::Range;
 
-use fearless_simd::{Level, Simd, dispatch};
+use fearless_simd::{Simd, dispatch};
 
-use super::fallback::{RowMatcher, RowPredCase, RowPredForCase};
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{
     FramedScan, LenRange, PageScan, bytes_contains, has_cached_nfa_for_table, with_cached_nfa_if,
@@ -17,6 +16,7 @@ use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
 use crate::page::repr::{GroupLens, PageKind, RawPayloadView, SymbolPayloadView};
 use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner};
 use crate::util::indexed_packed::IndexedPackedU32;
+use crate::util::slop::simd_level;
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{FastDivU32, narrow};
 
@@ -59,14 +59,11 @@ impl FramedScan<'_> {
         len_range: LenRange,
         needle: &[u8],
         out: &mut [u64],
-    ) -> Result<(), FrseError>
-    where
-        RowPredCase: RowPredForCase<CI>,
-    {
+    ) -> Result<(), FrseError> {
         let finder = PreparedSubstring::<CI>::new(needle);
-        dispatch!(Level::new(), simd => {
+        dispatch!(simd_level(), simd => {
             let scanner = finder.scanner(simd);
-            self.filter_rows_simd(simd, out, len_range, RowPredCase::substring(&scanner))
+            self.filter_rows_simd(simd, out, len_range, |row| scanner.contains(row))
         })
     }
 
@@ -244,7 +241,7 @@ impl FramedScan<'_> {
             return Ok(());
         }
         let finder = PreparedSubstring::<CI>::new(needle);
-        dispatch!(Level::new(), simd => {
+        dispatch!(simd_level(), simd => {
             let scanner = finder.scanner(simd);
             if let Some(const_len) = lens.constant_value() {
                 if nlen == 1 {
@@ -372,12 +369,11 @@ impl FramedScan<'_> {
         let table = cfg.0;
         let stream = views.2.stream;
         let scanner = finder.scanner(simd);
-        let mut matcher = RowMatcher::new(LenRange::ANY, |row: &[u8]| scanner.contains(row));
+        let mut row_buf = Vec::new();
         self.run_delta16_nfa_group_loop(simd, cfg, views, out, |glen, gbuf, tok_offsets, cand| {
-            matcher.scan_delta16_word::<{ PHRASE_LEN_MAX as usize }>(
-                cand,
-                glen,
-                cp,
+            scan_delta16_nfa_word(
+                &mut row_buf,
+                (cand, glen, cp),
                 gbuf,
                 |lane, dst| {
                     let _ = table.decode_random_access_tokens(
@@ -386,6 +382,7 @@ impl FramedScan<'_> {
                         dst,
                     );
                 },
+                |row| scanner.contains(row),
             )
         });
     }
@@ -496,7 +493,7 @@ impl FramedScan<'_> {
                 }
                 let cfg = (table, nfa, init_state, min_row_len, self.fp.cp_len());
                 let views = (lens, plens, sym_view);
-                dispatch!(Level::new(), simd => {
+                dispatch!(simd_level(), simd => {
                     if is_exact {
                         self.run_delta16_nfa_group_loop(simd, cfg, views, out, |_, _, _, c| c);
                     } else if ignore_ascii_case {
@@ -698,7 +695,7 @@ impl FramedScan<'_> {
                     cp_contains_window,
                     min_row_len,
                 };
-                dispatch!(Level::new(), simd => {
+                dispatch!(simd_level(), simd => {
                     if is_exact {
                         self.run_direct_nfa_group_loop(simd, (&base_cfg, true), (lens, sym_view), out, |_, _, _, _| true);
                     } else if ignore_ascii_case {
@@ -1243,6 +1240,67 @@ fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
             break;
         }
         start_lane = next_mask.trailing_zeros() as usize;
+    }
+    bits
+}
+
+/// Chain `Delta16` quarters in-place inside `row_buf` for NFA-verified candidates, skipping
+/// inactive quarters and stopping at the last candidate lane of each active quarter.
+#[inline]
+fn scan_delta16_nfa_word(
+    row_buf: &mut Vec<u8>,
+    (active, glen, cp): (u64, usize, &[u8]),
+    gbuf: &GroupLens,
+    mut decode_suffix: impl FnMut(usize, &mut [u8]),
+    mut pred: impl FnMut(&[u8]) -> bool,
+) -> u64 {
+    const PAD: usize = PHRASE_LEN_MAX as usize;
+    let cp_len = cp.len();
+    let mut bits = 0u64;
+    let mut q_start = 0usize;
+    while q_start < glen {
+        let q_len = (glen - q_start).min(DELTA16_GROUP_SIZE);
+        let q_cand = u16::try_from((active >> q_start) & ((1u64 << q_len) - 1))
+            .expect("q_len <= DELTA16_GROUP_SIZE (16) fits in u16");
+        if q_cand == 0 {
+            q_start += DELTA16_GROUP_SIZE;
+            continue;
+        }
+        let last_off = (u16::BITS - 1 - q_cand.leading_zeros()) as usize;
+        if row_buf.len() < cp_len + PAD {
+            row_buf.resize(cp_len + PAD, 0);
+        }
+        if cp_len > 0 {
+            row_buf[..cp_len].copy_from_slice(cp);
+        }
+        for off in 0..=last_off {
+            let lane = q_start + off;
+            let rlen = gbuf.rlens[lane] as usize;
+            let is_cand = ((q_cand >> off) & 1) != 0;
+            if rlen == 0 {
+                if is_cand && pred(b"") {
+                    bits |= 1u64 << lane;
+                }
+                continue;
+            }
+            if rlen == cp_len {
+                if is_cand && pred(cp) {
+                    bits |= 1u64 << lane;
+                }
+                continue;
+            }
+            let keep = cp_len + gbuf.plens[lane] as usize;
+            if row_buf.len() < rlen + PAD {
+                row_buf.resize(rlen + PAD, 0);
+            }
+            if rlen > keep {
+                decode_suffix(lane, &mut row_buf[keep..rlen + PAD]);
+            }
+            if is_cand && pred(&row_buf[..rlen]) {
+                bits |= 1u64 << lane;
+            }
+        }
+        q_start += DELTA16_GROUP_SIZE;
     }
     bits
 }

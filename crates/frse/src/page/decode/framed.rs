@@ -23,12 +23,22 @@ use crate::util::slop::{
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
-/// Reusable scratch buffers for tiled `Delta16 + Symbol` range and view decoding.
+/// Reusable scratch buffers for tiled framed range and view decoding.
 #[derive(Default)]
-pub(super) struct Delta16SymScratch {
+pub(in crate::page) struct FramedTileScratch {
     tile_rlens: Vec<u32>,
     tile_plens: Vec<u32>,
     suf_scratch: Vec<u8>,
+    body_scratch: Vec<u8>,
+}
+
+impl FramedTileScratch {
+    pub(in crate::page) fn shrink_oversized(&mut self) {
+        crate::util::shrink_if_oversized(&mut self.tile_rlens);
+        crate::util::shrink_if_oversized(&mut self.tile_plens);
+        crate::util::shrink_if_oversized(&mut self.suf_scratch);
+        crate::util::shrink_if_oversized(&mut self.body_scratch);
+    }
 }
 
 /// Dispatch a monomorphized SIMD row-decode closure for `(regs, meta)` without trait/visitor
@@ -82,6 +92,18 @@ pub(super) fn decode_framed_range(
     range: Range<u32>,
     out: RangeOut<'_>,
 ) -> Result<u32, FrseError> {
+    let mut scratch = FramedTileScratch::default();
+    decode_framed_range_with_scratch(fp, range, out, &mut scratch, None, false)
+}
+
+pub(in crate::page) fn decode_framed_range_with_scratch(
+    fp: FramedPage<'_>,
+    range: Range<u32>,
+    out: RangeOut<'_>,
+    scratch: &mut FramedTileScratch,
+    sym_table: Option<&SymbolTable>,
+    strip_cp: bool,
+) -> Result<u32, FrseError> {
     let row_lens = fp.row_lens()?;
     let cp = fp.const_prefix();
     let r = (range.start as usize)..(range.end as usize);
@@ -101,8 +123,8 @@ pub(super) fn decode_framed_range(
             payload,
         } => {
             let sym_view = fp.symbol_view(payload)?;
-            Ok(fp.with_symbol_table(symbol_table, |table| match plens {
-                Some(plens) => decode_delta16_symbol_range(
+            let run = |table: &SymbolTable| match plens {
+                Some(plens) => decode_delta16_symbol_range_with_scratch(
                     Delta16SymSrc {
                         table,
                         sym_view,
@@ -112,9 +134,21 @@ pub(super) fn decode_framed_range(
                     cp,
                     r,
                     out,
+                    scratch,
                 ),
-                None => decode_direct_symbol_range(table, sym_view, row_lens, cp, r, out),
-            }))
+                None => decode_direct_symbol_range(
+                    (table, sym_view, row_lens),
+                    cp,
+                    strip_cp,
+                    r,
+                    out,
+                    &mut scratch.body_scratch,
+                ),
+            };
+            Ok(match sym_table {
+                Some(table) => run(table),
+                None => fp.with_symbol_table(symbol_table, run),
+            })
         }
         ResidualLayout::Radix { .. } => fp.with_radix_ctx(|ctx| match plens {
             None => decode_direct_radix_range(ctx, row_lens, r, out),
@@ -539,23 +573,24 @@ pub(super) fn decode_delta16_raw_range(
 
 #[inline(never)]
 pub(super) fn decode_direct_symbol_range(
-    table: &SymbolTable,
-    sym_view: SymbolPayloadView<'_>,
-    row_lens: IndexedPackedU32<'_>,
+    (table, sym_view, row_lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
     cp: &[u8],
+    strip_cp: bool,
     range: Range<usize>,
     out: RangeOut<'_>,
+    body_scratch: &mut Vec<u8>,
 ) -> u32 {
     let mut write_off = 0u32;
     let mut out_row = 0usize;
     let mut min_rlen = u32::MAX;
+    let cp_strip_u32: u32 = if strip_cp { narrow(cp.len()) } else { 0 };
     // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
     // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
     for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
         let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
         for (slot, &rlen) in dst.iter_mut().zip(chunk) {
             min_rlen = min_rlen.min(rlen);
-            write_off = write_off.wrapping_add(rlen);
+            write_off = write_off.wrapping_add(rlen.saturating_sub(cp_strip_u32));
             *slot = write_off;
         }
         out_row += chunk.len();
@@ -563,16 +598,15 @@ pub(super) fn decode_direct_symbol_range(
     if write_off == 0 {
         return 0;
     }
-    if cp.is_empty() {
+    if cp.is_empty() || strip_cp {
         decode_direct_symbol_plain(table, sym_view, range, out.output, out.row_offsets);
     } else {
-        let mut body_scratch = Vec::new();
         decode_direct_symbol_prefixed(
             (table, sym_view),
             (cp, min_rlen as usize >= cp.len()),
             range,
             out,
-            &mut body_scratch,
+            body_scratch,
         );
     }
     write_off
@@ -895,23 +929,12 @@ pub(super) struct Delta16SymSrc<'a> {
 }
 
 #[inline(never)]
-pub(super) fn decode_delta16_symbol_range(
-    src: Delta16SymSrc<'_>,
-    cp: &[u8],
-    range: Range<usize>,
-    out: RangeOut<'_>,
-) -> u32 {
-    let mut scratch = Delta16SymScratch::default();
-    decode_delta16_symbol_range_with_scratch(src, cp, range, out, &mut scratch)
-}
-
-#[inline(never)]
 pub(super) fn decode_delta16_symbol_range_with_scratch(
     src: Delta16SymSrc<'_>,
     cp: &[u8],
     range: Range<usize>,
     out: RangeOut<'_>,
-    scratch: &mut Delta16SymScratch,
+    scratch: &mut FramedTileScratch,
 ) -> u32 {
     let mut chain = Delta16Chain::new(cp, out);
     if range.end - range.start < PACKED_GROUP_SIZE {
@@ -936,7 +959,7 @@ fn decode_delta16_symbol_tiles(
     src: Delta16SymSrc<'_>,
     range: Range<usize>,
     chain: &mut Delta16Chain<'_>,
-    scratch: &mut Delta16SymScratch,
+    scratch: &mut FramedTileScratch,
 ) {
     let cp_len: u32 = narrow(chain.cp.len());
     let mut row = range.start;
@@ -1020,6 +1043,82 @@ pub(super) fn decode_delta16_symbol_lanes(
 // ================================================================================================
 // Radix range SIMD decoders (`Direct` and `Delta16`)
 // ================================================================================================
+
+#[inline(never)]
+pub(in crate::page) fn scan_clean_direct_radix_const_len<S: Simd>(
+    simd: S,
+    ctx: RadixGroupCtx<'_>,
+    (rlen, res_len, step): (usize, usize, usize),
+    (g_start, row_buf, out): (usize, &mut Vec<u8>, &mut [u64]),
+    mut active_word: impl FnMut(usize) -> u64,
+    mut pred: impl FnMut(&[u8]) -> bool,
+) {
+    let cp_len = ctx.cp.len();
+    let need = rlen + SIMD_SLOP;
+    if row_buf.len() < need {
+        row_buf.resize(need, 0);
+    }
+    if cp_len > 0 {
+        row_buf[..cp_len].copy_from_slice(ctx.cp);
+    }
+    let regs = RadixRegs::load(simd, ctx.meta);
+    let payload = ctx.radix_view.payload;
+    dispatch_radix_kernel!(simd, &regs, ctx.meta, |decode| {
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                for (gi, out_word) in out.iter_mut().enumerate() {
+                    let g = g_start + gi;
+                    let mut active = active_word(g);
+                    if active == 0 {
+                        continue;
+                    }
+                    let group_off = ctx.radix_view.group_packed_offset(g);
+                    let group_has_slop =
+                        group_off + (PACKED_GROUP_SIZE - 1) * step + SIMD_SLOP <= payload.len();
+                    let mut bits = 0u64;
+                    if active == u64::MAX && group_has_slop {
+                        let mut pstart = group_off;
+                        for lane in 0..PACKED_GROUP_SIZE {
+                            decode(&payload[pstart..], step, res_len, &mut row_buf[cp_len..]);
+                            if pred(&row_buf[..rlen]) {
+                                bits |= 1u64 << lane;
+                            }
+                            pstart += step;
+                        }
+                    } else if group_has_slop {
+                        while active != 0 {
+                            let lane = active.trailing_zeros() as usize;
+                            active &= active - 1;
+                            let pstart = group_off + lane * step;
+                            decode(&payload[pstart..], step, res_len, &mut row_buf[cp_len..]);
+                            if pred(&row_buf[..rlen]) {
+                                bits |= 1u64 << lane;
+                            }
+                        }
+                    } else {
+                        while active != 0 {
+                            let lane = active.trailing_zeros() as usize;
+                            active &= active - 1;
+                            let pstart = group_off + lane * step;
+                            if pstart + SIMD_SLOP <= payload.len() {
+                                decode(&payload[pstart..], step, res_len, &mut row_buf[cp_len..]);
+                            } else {
+                                let padded =
+                                    padded_tail_copy::<96>(&payload[pstart..pstart + step]);
+                                decode(&padded, step, res_len, &mut row_buf[cp_len..]);
+                            }
+                            if pred(&row_buf[..rlen]) {
+                                bits |= 1u64 << lane;
+                            }
+                        }
+                    }
+                    *out_word = bits;
+                }
+            },
+        );
+    });
+}
 
 #[inline(never)]
 pub(super) fn decode_direct_radix_range(
@@ -1480,21 +1579,6 @@ impl<S: Simd> RadixRegs<S> {
                 Self::Radix64(Radix64SimdRegisters::load(simd, alphabet))
             }
         }
-    }
-
-    #[inline(always)]
-    pub(in crate::page) fn decode_row(
-        &self,
-        simd: S,
-        ctx: RadixGroupCtx<'_>,
-        row: RadixRow,
-        target: &mut [u8],
-    ) {
-        dispatch_radix_kernel!(simd, self, ctx.meta, |decode| {
-            decode_radix_row_with(ctx, row, target, |p, plen, rlen, dst| {
-                decode(p, plen, rlen, dst);
-            });
-        });
     }
 }
 
