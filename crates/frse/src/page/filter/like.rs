@@ -1,4 +1,4 @@
-use fearless_simd::{Simd, dispatch};
+use fearless_simd::dispatch;
 
 use super::radix::can_use_direct_radix_contains;
 use super::scan::{
@@ -375,6 +375,11 @@ impl PageScan<'_> {
                     .filter_by_len_range(LenRange::exact(exact), out)?;
                 Ok(None)
             }
+            ConstPrefixAsciiOutcome::MinLen(min_rlen) => {
+                self.framed(fp)
+                    .filter_by_len_range(LenRange::at_least_u32(min_rlen), out)?;
+                Ok(None)
+            }
             ConstPrefixAsciiOutcome::AllNonEmpty => {
                 self.framed(fp).filter_nonempty_active(out)?;
                 Ok(None)
@@ -544,48 +549,6 @@ fn like_prefilter_worthwhile(
 }
 
 impl FramedScan<'_> {
-    fn eval_like_trailing_underscores<S: Simd, const IGNORE_ASCII_CASE: bool>(
-        self,
-        simd: S,
-        (lit, k): (&[u8], usize),
-        (cp_skip, len_range): (usize, LenRange),
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let cp = self.fp.const_prefix();
-        let cp_tail = &cp[cp_skip.min(cp.len())..];
-        let finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit);
-        if !cp_tail.is_empty()
-            && let Some(pos) = finder.find_with_simd(simd, cp_tail)
-        {
-            let Some(min_rlen) = cp_skip
-                .checked_add(pos)
-                .and_then(|v| v.checked_add(lit.len()))
-                .and_then(|v| v.checked_add(k))
-                .and_then(|v| u32::try_from(v).ok())
-            else {
-                return Ok(());
-            };
-            assert!(min_rlen >= 2, "non-empty lit and k >= 1");
-            return self.filter_by_len_range(LenRange::at_least_u32(min_rlen), out);
-        }
-        let scanner = finder.scanner(simd);
-        let min_tail = lit.len() + k;
-        if !cp.is_empty()
-            && !has_prefix_needle_overlap(cp_tail, lit, IGNORE_ASCII_CASE)
-            && matches!(self.fp.layout.residuals, ResidualLayout::Symbol { .. })
-            && self.fp.layout.delta16_prefix_lens().is_none()
-            && let Some(body_len_range) = LenRange::at_least(cp.len() + min_tail)
-        {
-            return self.filter_rows_body_simd(simd, out, body_len_range, |body| {
-                body.len() >= min_tail && scanner.contains(&body[..body.len() - k])
-            });
-        }
-        self.filter_rows_simd(simd, out, len_range, |row| {
-            let tail = &row[cp_skip..];
-            tail.len() >= min_tail && scanner.contains(&tail[..tail.len() - k])
-        })
-    }
-
     fn eval_like_complex_rows<const IGNORE_ASCII_CASE: bool>(
         self,
         is_ascii: bool,
@@ -594,16 +557,6 @@ impl FramedScan<'_> {
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         dispatch!(simd_level(), simd => {
-            if is_ascii
-                && let Some((lit, k)) = matcher.trailing_underscores_contains()
-            {
-                return self.eval_like_trailing_underscores::<_, IGNORE_ASCII_CASE>(
-                    simd,
-                    (&lit, k),
-                    (cp_skip, len_range),
-                    out,
-                );
-            }
             let simd_matcher = matcher.scanner(simd, is_ascii);
             let cp = self.fp.const_prefix();
             if !cp.is_empty()

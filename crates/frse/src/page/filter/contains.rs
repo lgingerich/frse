@@ -878,10 +878,16 @@ impl FramedScan<'_> {
                         );
                         continue;
                     }
-                    *out_word = scan_direct_nfa_group_sparse(
-                        (cfg, is_exact),
-                        (lens, sym_view, g, active),
-                        (&mut rlen_buf, &mut tok_offsets),
+                    let rlens_opt = (!is_exact).then(|| {
+                        let _ = lens.unpack_group(g, &mut rlen_buf);
+                        &rlen_buf
+                    });
+                    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+                    *out_word = scan_direct_nfa_lanes(
+                        cfg,
+                        sym_view.stream,
+                        (rlens_opt, &tok_offsets),
+                        active,
                         &mut find_hit,
                         &mut verify_row,
                     );
@@ -1084,25 +1090,22 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
 }
 
 #[inline]
-fn scan_direct_nfa_group_sparse(
-    (cfg, is_exact): (&NfaScanBase<'_>, bool),
-    (lens, sym_view, g, mut active): (IndexedPackedU32<'_>, SymbolPayloadView<'_>, usize, u64),
+fn scan_direct_nfa_lanes(
+    cfg: &NfaScanBase<'_>,
+    stream: &[u8],
     (rlen_buf, tok_offsets): (
-        &mut [u32; PACKED_GROUP_SIZE],
-        &mut [usize; PACKED_GROUP_SIZE + 1],
+        Option<&[u32; PACKED_GROUP_SIZE]>,
+        &[usize; PACKED_GROUP_SIZE + 1],
     ),
+    mut active: u64,
     find_hit: &mut impl FnMut(&[u8], Range<usize>, u32) -> Option<usize>,
     verify_row: &mut impl FnMut(&[u8], usize, Range<usize>, Option<usize>) -> bool,
 ) -> u64 {
-    if !is_exact {
-        let _ = lens.unpack_group(g, rlen_buf);
-    }
-    let _ = sym_view.unpack_group_tok_offsets(g, tok_offsets);
     let mut bits = 0u64;
     while active != 0 {
         let lane = active.trailing_zeros() as usize;
         active &= active - 1;
-        if !is_exact && rlen_buf[lane] < cfg.min_row_len {
+        if rlen_buf.is_some_and(|rb| rb[lane] < cfg.min_row_len) {
             continue;
         }
         let toks = tok_offsets[lane]..tok_offsets[lane + 1];
@@ -1112,42 +1115,13 @@ fn scan_direct_nfa_group_sparse(
             if toks.is_empty() {
                 continue;
             }
-            let Some(h) = find_hit(sym_view.stream, toks.clone(), cfg.init_state) else {
+            let Some(h) = find_hit(stream, toks.clone(), cfg.init_state) else {
                 continue;
             };
             Some(h)
         };
-        if is_exact || verify_row(sym_view.stream, rlen_buf[lane] as usize, toks, hit_tok) {
+        if rlen_buf.is_none_or(|rb| verify_row(stream, rb[lane] as usize, toks, hit_tok)) {
             bits |= 1u64 << lane;
-        }
-    }
-    bits
-}
-
-fn scan_direct_nfa_remaining_lanes(
-    cfg: &NfaScanBase<'_>,
-    stream: &[u8],
-    (rlen_buf, tok_offsets): (
-        Option<&[u32; PACKED_GROUP_SIZE]>,
-        &[usize; PACKED_GROUP_SIZE + 1],
-    ),
-    mut next_mask: u64,
-    find_hit: &mut impl FnMut(&[u8], Range<usize>, u32) -> Option<usize>,
-    verify_row: &mut impl FnMut(&[u8], usize, Range<usize>, Option<usize>) -> bool,
-) -> u64 {
-    let mut bits = 0u64;
-    while next_mask != 0 {
-        let l = next_mask.trailing_zeros() as usize;
-        next_mask &= next_mask - 1;
-        if rlen_buf.is_some_and(|rb| rb[l] < cfg.min_row_len) {
-            continue;
-        }
-        let toks = tok_offsets[l]..tok_offsets[l + 1];
-        if !toks.is_empty()
-            && let Some(hit_tok) = find_hit(stream, toks.clone(), 0)
-            && rlen_buf.is_none_or(|rb| verify_row(stream, rb[l] as usize, toks, Some(hit_tok)))
-        {
-            bits |= 1u64 << l;
         }
     }
     bits
@@ -1229,7 +1203,7 @@ fn scan_direct_nfa_group_resumable<const IS_U8: bool>(
         // Dense-group bailout: after 16 hits in one 64-row group (25% selectivity), per-row
         // `find_hit` avoids repeated `partition_point` lookups across dense groups.
         if hits_in_group >= 16 {
-            bits |= scan_direct_nfa_remaining_lanes(
+            bits |= scan_direct_nfa_lanes(
                 cfg,
                 stream,
                 (rlen_buf, tok_offsets),

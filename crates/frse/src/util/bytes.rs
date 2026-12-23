@@ -1269,7 +1269,7 @@ pub(crate) fn slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) 
     if IGNORE_ASCII_CASE {
         a.eq_ignore_ascii_case(b)
     } else {
-        a == b
+        fast_slice_eq(a, b)
     }
 }
 

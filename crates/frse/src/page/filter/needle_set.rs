@@ -134,79 +134,11 @@ fn choose_window_anchor<'a, const IGNORE_ASCII_CASE: bool>(
     )
 }
 
-/// L1-resident register-blocked Bloom filter (2 bits inside one `u64` word, capped at 4 KiB) over
-/// the highest-diversity 4- or 8-byte window among head, tail, pre-tail, and middle anchors.
-///
-/// Rejects >99% of non-matching rows with a single unaligned word load + L1 bit test before
-/// hashing the full row slice, even when rows share both a common prefix and a common suffix
-/// (e.g., URLs ending in `.json` or paths ending in `.log.gz`).
-struct WordBloom {
-    words: Vec<u64>,
-    mask: u64,
-    /// `4` = 4-byte window, `8` = 8-byte window.
-    width: u8,
-    from_end: bool,
-    /// Byte offset from the chosen anchor (`0..=min_len - width`).
-    offset: u32,
-}
-
-impl WordBloom {
-    #[inline(always)]
-    fn insert_word(words: &mut [u64], mask: u64, word: u64) {
-        let h = mix64(word);
-        let idx = u64_to_usize(h & mask);
-        let bits = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
-        words[idx] |= bits;
-    }
-
-    fn build<'a, const IGNORE_ASCII_CASE: bool>(
-        count: usize,
-        min_len: usize,
-        mut get: impl FnMut(usize) -> &'a [u8],
-    ) -> Self {
-        let (width, from_end, offset) =
-            choose_window_anchor::<IGNORE_ASCII_CASE>(count, min_len, &mut get);
-        // Capped at 512 u64s (4 KiB) to stay L1d-resident; at K=200 gives ~0.015% FP rate.
-        let num_words = (count.saturating_mul(2)).next_power_of_two().clamp(16, 512);
-        let mask = (num_words - 1) as u64;
-        let mut words = vec![0u64; num_words];
-        for i in 0..count {
-            let w = read_window_word_checked::<IGNORE_ASCII_CASE>(
-                get(i),
-                width,
-                from_end,
-                offset as usize,
-            )
-            .expect("needle length >= anchor width + offset");
-            Self::insert_word(&mut words, mask, w);
-        }
-        Self {
-            words,
-            mask,
-            width,
-            from_end,
-            offset,
-        }
-    }
-
-    #[inline(always)]
-    fn may_contain<const IGNORE_ASCII_CASE: bool>(&self, bytes: &[u8]) -> bool {
-        let Some(w) = read_window_word_checked::<IGNORE_ASCII_CASE>(
-            bytes,
-            self.width,
-            self.from_end,
-            self.offset as usize,
-        ) else {
-            return false;
-        };
-        bloom_word_may_hit(&self.words, self.mask, w)
-    }
-}
-
 /// Fast single-word prefilter for `IN` membership sets:
 /// - `Small` (`1..=4` needles, `min_len >= 4`): compares 1 loaded word against 4 register-resident
 ///   anchor words with zero heap allocation, zero hashing, and zero `memcmp` on misses.
-/// - `Bloom` (`>= 5` needles, `min_len >= 4`): L1-resident register-blocked [`WordBloom`].
+/// - `Bloom` (`>= 5` needles, `min_len >= 4`): L1-resident register-blocked Bloom filter (2 bits
+///   inside one `u64` word, capped at 4 KiB) over the highest-diversity 4- or 8-byte window.
 /// - `Disabled` (`count == 0` or `min_len < 4`).
 enum WordPrefilter {
     Disabled,
@@ -216,7 +148,13 @@ enum WordPrefilter {
         from_end: bool,
         offset: u32,
     },
-    Bloom(WordBloom),
+    Bloom {
+        words: Vec<u64>,
+        mask: u64,
+        width: u8,
+        from_end: bool,
+        offset: u32,
+    },
 }
 
 impl WordPrefilter {
@@ -228,26 +166,16 @@ impl WordPrefilter {
         if count == 0 || min_len < 4 {
             return Self::Disabled;
         }
+        let (width, from_end, offset) =
+            choose_window_anchor::<IGNORE_ASCII_CASE>(count, min_len, &mut get);
+        let read_at = |s: &[u8]| {
+            read_window_word_checked::<IGNORE_ASCII_CASE>(s, width, from_end, offset as usize)
+                .expect("needle length >= anchor width + offset")
+        };
         if count < NEEDLE_HASH_SET_MIN {
-            let (width, from_end, offset) =
-                choose_window_anchor::<IGNORE_ASCII_CASE>(count, min_len, &mut get);
-            let mut anchors = [0u64; 4];
-            let first = read_window_word_checked::<IGNORE_ASCII_CASE>(
-                get(0),
-                width,
-                from_end,
-                offset as usize,
-            )
-            .expect("needle length >= anchor width + offset");
-            anchors.fill(first);
+            let mut anchors = [read_at(get(0)); 4];
             for (i, slot) in anchors.iter_mut().enumerate().take(count).skip(1) {
-                *slot = read_window_word_checked::<IGNORE_ASCII_CASE>(
-                    get(i),
-                    width,
-                    from_end,
-                    offset as usize,
-                )
-                .expect("needle length >= anchor width + offset");
+                *slot = read_at(get(i));
             }
             return Self::Small {
                 anchors,
@@ -256,7 +184,22 @@ impl WordPrefilter {
                 offset,
             };
         }
-        Self::Bloom(WordBloom::build::<IGNORE_ASCII_CASE>(count, min_len, get))
+        // Capped at 512 u64s (4 KiB) to stay L1d-resident; at K=200 gives ~0.015% FP rate.
+        let num_words = (count.saturating_mul(2)).next_power_of_two().clamp(16, 512);
+        let mask = (num_words - 1) as u64;
+        let mut words = vec![0u64; num_words];
+        for i in 0..count {
+            let h = mix64(read_at(get(i)));
+            let idx = u64_to_usize(h & mask);
+            words[idx] |= (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
+        }
+        Self::Bloom {
+            words,
+            mask,
+            width,
+            from_end,
+            offset,
+        }
     }
 
     #[inline(always)]
@@ -268,18 +211,57 @@ impl WordPrefilter {
                 width,
                 from_end,
                 offset,
-            } => {
-                let Some(w) = read_window_word_checked::<IGNORE_ASCII_CASE>(
-                    bytes,
-                    *width,
-                    *from_end,
-                    *offset as usize,
-                ) else {
-                    return false;
-                };
+            } => read_window_word_checked::<IGNORE_ASCII_CASE>(
+                bytes,
+                *width,
+                *from_end,
+                *offset as usize,
+            )
+            .is_some_and(|w| {
                 (w == anchors[0]) | (w == anchors[1]) | (w == anchors[2]) | (w == anchors[3])
-            }
-            Self::Bloom(bloom) => bloom.may_contain::<IGNORE_ASCII_CASE>(bytes),
+            }),
+            Self::Bloom {
+                words,
+                mask,
+                width,
+                from_end,
+                offset,
+            } => read_window_word_checked::<IGNORE_ASCII_CASE>(
+                bytes,
+                *width,
+                *from_end,
+                *offset as usize,
+            )
+            .is_some_and(|w| bloom_word_may_hit(words, *mask, w)),
+        }
+    }
+
+    #[inline(always)]
+    fn fast8(&self) -> Fast8Prefilter<'_> {
+        match self {
+            Self::Small {
+                anchors,
+                width: 8,
+                from_end,
+                offset,
+            } => Fast8Prefilter::Small {
+                anchors: *anchors,
+                from_end: *from_end,
+                offset: *offset,
+            },
+            Self::Bloom {
+                words,
+                mask,
+                width: 8,
+                from_end,
+                offset,
+            } => Fast8Prefilter::Bloom {
+                words,
+                mask: *mask,
+                from_end: *from_end,
+                offset: *offset,
+            },
+            _ => Fast8Prefilter::General,
         }
     }
 }
@@ -377,25 +359,25 @@ impl LenFilter {
     }
 }
 
-/// Fast `O(1)` membership set over borrowed byte slices for `IN (v1, ..., vK)` pushdown,
-/// supporting both exact and ASCII case-insensitive matching with a 64-bit length prefilter mask.
-pub(super) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
-    needles: &'a [&'a [u8]],
+/// Shared open-addressed hash table + [`WordPrefilter`] + [`LenFilter`] core used by both
+/// [`NeedleSet`] and [`PackedNeedleSet`].
+struct NeedleHashCore {
     slots: Vec<NeedleSlot>,
     prefilter: WordPrefilter,
     mask: u64,
     lens: LenFilter,
 }
 
-impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
-    /// Build a membership set over `needles`. Uses zero-allocation register-resident anchor
-    /// prefiltering + linear verification for `< NEEDLE_HASH_SET_MIN` needles and a `<= 50%`
-    /// load-factor open-addressed hash table with a [`WordBloom`] prefilter above.
-    #[must_use]
-    pub(super) fn new(needles: &'a [&'a [u8]]) -> Self {
-        if needles.is_empty() {
+impl NeedleHashCore {
+    fn build<'a, const IGNORE_ASCII_CASE: bool>(
+        count: usize,
+        mut key_len: impl FnMut(usize) -> usize,
+        mut bytes_at: impl FnMut(usize) -> &'a [u8],
+        mut hash_and_len: impl FnMut(usize, &[u8]) -> (u64, u32),
+        mut is_dup: impl FnMut(usize, &[u8]) -> bool,
+    ) -> Self {
+        if count == 0 {
             return Self {
-                needles,
                 slots: Vec::new(),
                 prefilter: WordPrefilter::Disabled,
                 mask: 0,
@@ -403,85 +385,109 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
             };
         }
         let mut lens = LenFilter::EMPTY;
-        for &n in needles {
-            lens.record(n.len());
+        let mut min_bytes_len = usize::MAX;
+        for i in 0..count {
+            lens.record(key_len(i));
+            min_bytes_len = min_bytes_len.min(bytes_at(i).len());
         }
         let prefilter =
-            WordPrefilter::build::<IGNORE_ASCII_CASE>(needles.len(), u64_to_usize(lens.min), |i| {
-                needles[i]
-            });
-        if needles.len() < NEEDLE_HASH_SET_MIN || needles.len() >= EMPTY_SLOT_INDEX as usize {
+            WordPrefilter::build::<IGNORE_ASCII_CASE>(count, min_bytes_len, &mut bytes_at);
+        if count < NEEDLE_HASH_SET_MIN || count >= EMPTY_SLOT_INDEX as usize {
             return Self {
-                needles,
                 slots: Vec::new(),
                 prefilter,
                 mask: 0,
                 lens,
             };
         }
-        let cap = (needles.len().saturating_mul(2))
-            .next_power_of_two()
-            .max(16);
+        let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
         let mask = (cap - 1) as u64;
         let mut slots = vec![NeedleSlot::EMPTY; cap];
-        for (idx, &needle) in needles.iter().enumerate() {
-            let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(needle);
-            let nlen = u32::try_from(needle.len()).unwrap_or(u32::MAX);
-            NeedleSlot::insert_slot(&mut slots, mask, (hash, narrow(idx), nlen), |i| {
-                slices_eq_case::<IGNORE_ASCII_CASE>(needles[i], needle)
+        for idx in 0..count {
+            let s = bytes_at(idx);
+            let (hash, len_u32) = hash_and_len(idx, s);
+            NeedleSlot::insert_slot(&mut slots, mask, (hash, narrow(idx), len_u32), |i| {
+                is_dup(i, s)
             });
         }
         Self {
-            needles,
             slots,
             prefilter,
             mask,
             lens,
         }
     }
+}
+
+/// Fast `O(1)` membership set over borrowed byte slices for `IN (v1, ..., vK)` pushdown,
+/// supporting both exact and ASCII case-insensitive matching with a 64-bit length prefilter mask.
+pub(super) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
+    needles: &'a [&'a [u8]],
+    core: NeedleHashCore,
+}
+
+impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
+    /// Build a membership set over `needles`. Uses zero-allocation register-resident anchor
+    /// prefiltering + linear verification for `< NEEDLE_HASH_SET_MIN` needles and a `<= 50%`
+    /// load-factor open-addressed hash table with a Bloom prefilter above.
+    #[must_use]
+    pub(super) fn new(needles: &'a [&'a [u8]]) -> Self {
+        let core = NeedleHashCore::build::<IGNORE_ASCII_CASE>(
+            needles.len(),
+            |i| needles[i].len(),
+            |i| needles[i],
+            |_, s| {
+                (
+                    fast_hash_bytes::<IGNORE_ASCII_CASE>(s),
+                    u32::try_from(s.len()).unwrap_or(u32::MAX),
+                )
+            },
+            |i, s| slices_eq_case::<IGNORE_ASCII_CASE>(needles[i], s),
+        );
+        Self { needles, core }
+    }
 
     #[inline(always)]
     #[must_use]
     pub(super) fn min_len(&self) -> usize {
-        u64_to_usize(self.lens.min)
+        u64_to_usize(self.core.lens.min)
     }
 
     #[inline(always)]
     #[must_use]
     pub(super) fn max_len(&self) -> usize {
-        u64_to_usize(self.lens.max)
+        u64_to_usize(self.core.lens.max)
     }
 
     /// O(1) length-bitmask prefilter (`false` proves no needle in this set has length `len`).
     #[inline(always)]
     #[must_use]
     pub(super) const fn may_match_len(&self, len: usize) -> bool {
-        self.lens.may_match(len)
+        self.core.lens.may_match(len)
     }
 
     /// True iff `candidate` equals at least one needle in this set (under `IGNORE_ASCII_CASE`).
     #[inline(always)]
     #[must_use]
     pub(super) fn contains(&self, candidate: &[u8]) -> bool {
-        if !self.may_match_len(candidate.len()) {
-            return false;
-        }
-        if !self.prefilter.may_contain::<IGNORE_ASCII_CASE>(candidate) {
-            return false;
-        }
-        self.contains_after_prefilter(candidate)
+        self.may_match_len(candidate.len())
+            && self
+                .core
+                .prefilter
+                .may_contain::<IGNORE_ASCII_CASE>(candidate)
+            && self.contains_after_prefilter(candidate)
     }
 
     #[inline(never)]
     pub(super) fn contains_after_prefilter(&self, candidate: &[u8]) -> bool {
-        if self.slots.is_empty() {
+        if self.core.slots.is_empty() {
             return self.needles.iter().any(|&n| {
                 n.len() == candidate.len() && slices_eq_case::<IGNORE_ASCII_CASE>(candidate, n)
             });
         }
         let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(candidate);
         let clen = u32::try_from(candidate.len()).unwrap_or(u32::MAX);
-        NeedleSlot::probe_slot(&self.slots, self.mask, hash, clen, |i| {
+        NeedleSlot::probe_slot(&self.core.slots, self.core.mask, hash, clen, |i| {
             slices_eq_case::<IGNORE_ASCII_CASE>(self.needles[i], candidate)
         })
     }
@@ -489,25 +495,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
     /// Expose the 8-byte prefilter state for static specialization in hot row loops (`filter_rows`).
     #[inline(always)]
     pub(super) fn fast8_prefilter(&self) -> Fast8Prefilter<'_> {
-        match &self.prefilter {
-            WordPrefilter::Small {
-                anchors,
-                width: 8,
-                from_end,
-                offset,
-            } => Fast8Prefilter::Small {
-                anchors: *anchors,
-                from_end: *from_end,
-                offset: *offset,
-            },
-            WordPrefilter::Bloom(bloom) if bloom.width == 8 => Fast8Prefilter::Bloom {
-                words: &bloom.words,
-                mask: bloom.mask,
-                from_end: bloom.from_end,
-                offset: bloom.offset,
-            },
-            _ => Fast8Prefilter::General,
-        }
+        self.core.prefilter.fast8()
     }
 }
 
@@ -525,6 +513,75 @@ pub(super) enum Fast8Prefilter<'a> {
         offset: u32,
     },
     General,
+}
+
+/// Static-dispatch runner for [`Fast8Prefilter::dispatch_const_stride`], avoiding `dyn FnMut`
+/// inside hot constant-stride row loops.
+pub(super) trait ConstStrideRunner {
+    fn run(&mut self, pred: impl FnMut(&[u8]) -> bool);
+}
+
+impl Fast8Prefilter<'_> {
+    /// Dispatch a constant-stride row scanner with hoisted 8-byte window offset and prefilter kind,
+    /// calling `runner.run(pred)` with a statically monomorphized per-row matcher.
+    #[inline(always)]
+    pub(super) fn dispatch_const_stride<const IGNORE_ASCII_CASE: bool, R: ConstStrideRunner>(
+        self,
+        step: usize,
+        mut verify_after_prefilter: impl FnMut(&[u8]) -> bool,
+        verify_general: impl FnMut(&[u8]) -> bool,
+        mut runner: R,
+    ) {
+        let resolve = |from_end: bool, offset: u32| -> Option<usize> {
+            let off = offset as usize;
+            if from_end {
+                step.checked_sub(8 + off)
+            } else {
+                (off + 8 <= step).then_some(off)
+            }
+        };
+        let load8 = |row: &[u8], pos: usize| -> u64 {
+            let w = u64::from_le_bytes(
+                *row[pos..]
+                    .first_chunk::<8>()
+                    .expect("pos + 8 <= step verified"),
+            );
+            if IGNORE_ASCII_CASE {
+                ascii_lower_word(w)
+            } else {
+                w
+            }
+        };
+        match self {
+            Self::Small {
+                anchors: [a0, a1, a2, a3],
+                from_end,
+                offset,
+            } => {
+                if let Some(pos) = resolve(from_end, offset) {
+                    runner.run(|row| {
+                        let w = load8(row, pos);
+                        ((w == a0) | (w == a1) | (w == a2) | (w == a3))
+                            && verify_after_prefilter(row)
+                    });
+                }
+            }
+            Self::Bloom {
+                words,
+                mask,
+                from_end,
+                offset,
+            } => {
+                if let Some(pos) = resolve(from_end, offset) {
+                    runner.run(|row| {
+                        let w = load8(row, pos);
+                        bloom_word_may_hit(words, mask, w) && verify_after_prefilter(row)
+                    });
+                }
+            }
+            Self::General => runner.run(verify_general),
+        }
+    }
 }
 
 /// Mix a single 8-byte window word for [`Fast8Prefilter::Bloom`] lookup.
@@ -727,74 +784,33 @@ pub(super) struct PackedNeedleSet {
     buf: Vec<u8>,
     /// `(start, end, decoded_rlen)` per entry.
     entries: Vec<(u32, u32, u32)>,
-    slots: Vec<NeedleSlot>,
-    prefilter: WordPrefilter,
-    mask: u64,
-    lens: LenFilter,
+    core: NeedleHashCore,
 }
 
 impl PackedNeedleSet {
-    fn build_slots(buf: &[u8], entries: &[(u32, u32, u32)]) -> (Vec<NeedleSlot>, u64) {
-        let cap = (entries.len().saturating_mul(2))
-            .next_power_of_two()
-            .max(16);
-        let mask = (cap - 1) as u64;
-        let mut slots = vec![NeedleSlot::EMPTY; cap];
-        for (idx, &(s, e, rlen)) in entries.iter().enumerate() {
-            let slice = &buf[s as usize..e as usize];
-            let hash = fast_hash_bytes::<false>(slice)
-                ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            NeedleSlot::insert_slot(&mut slots, mask, (hash, narrow(idx), rlen), |i| {
-                let (es, ee, _) = entries[i];
-                &buf[es as usize..ee as usize] == slice
-            });
-        }
-        (slots, mask)
+    #[inline(always)]
+    fn packed_hash(slice: &[u8], rlen: u32) -> u64 {
+        fast_hash_bytes::<false>(slice) ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
 
     /// Build a membership set from `(packed_buf, entries)` where each entry is
     /// `(start, end, decoded_rlen)`.
     #[must_use]
     pub(super) fn new(buf: Vec<u8>, entries: Vec<(u32, u32, u32)>) -> Self {
-        if entries.is_empty() {
-            return Self {
-                buf,
-                entries,
-                slots: Vec::new(),
-                prefilter: WordPrefilter::Disabled,
-                mask: 0,
-                lens: LenFilter::EMPTY,
-            };
-        }
-        let mut lens = LenFilter::EMPTY;
-        let mut min_packed_len = usize::MAX;
-        for &(s, e, rlen) in &entries {
-            lens.record(rlen as usize);
-            min_packed_len = min_packed_len.min((e - s) as usize);
-        }
-        let prefilter = WordPrefilter::build::<false>(entries.len(), min_packed_len, |i| {
-            let (s, e, _) = entries[i];
-            &buf[s as usize..e as usize]
-        });
-        if entries.len() < NEEDLE_HASH_SET_MIN || entries.len() >= EMPTY_SLOT_INDEX as usize {
-            return Self {
-                buf,
-                entries,
-                slots: Vec::new(),
-                prefilter,
-                mask: 0,
-                lens,
-            };
-        }
-        let (slots, mask) = Self::build_slots(&buf, &entries);
-        Self {
-            buf,
-            entries,
-            slots,
-            prefilter,
-            mask,
-            lens,
-        }
+        let core = NeedleHashCore::build::<false>(
+            entries.len(),
+            |i| entries[i].2 as usize,
+            |i| {
+                let (s, e, _) = entries[i];
+                &buf[s as usize..e as usize]
+            },
+            |i, s| (Self::packed_hash(s, entries[i].2), entries[i].2),
+            |i, s| {
+                let (es, ee, _) = entries[i];
+                &buf[es as usize..ee as usize] == s
+            },
+        );
+        Self { buf, entries, core }
     }
 
     #[inline(always)]
@@ -806,29 +822,27 @@ impl PackedNeedleSet {
     #[inline(always)]
     #[must_use]
     pub(super) fn min_rlen(&self) -> usize {
-        u64_to_usize(self.lens.min)
+        u64_to_usize(self.core.lens.min)
     }
 
     #[inline(always)]
     #[must_use]
     pub(super) fn max_rlen(&self) -> usize {
-        u64_to_usize(self.lens.max)
+        u64_to_usize(self.core.lens.max)
     }
 
     #[inline(always)]
     #[must_use]
     pub(super) const fn may_match_rlen(&self, rlen: u32) -> bool {
-        self.lens.may_match(rlen as usize)
+        self.core.lens.may_match(rlen as usize)
     }
 
     /// Check whether `packed` (with already-verified `rlen`) matches any needle in this set.
     #[inline(always)]
     #[must_use]
     pub(super) fn contains_known_len(&self, rlen: u32, packed: &[u8]) -> bool {
-        if !self.prefilter.may_contain::<false>(packed) {
-            return false;
-        }
-        self.contains_after_prefilter(rlen, packed)
+        self.core.prefilter.may_contain::<false>(packed)
+            && self.contains_after_prefilter(rlen, packed)
     }
 
     /// Scan a contiguous 64-row constant-stride packed slice (`64 * step` bytes) and return its
@@ -841,84 +855,55 @@ impl PackedNeedleSet {
         group_bytes: &[u8],
         step: usize,
     ) -> u64 {
-        let mut bits = 0u64;
-        match &self.prefilter {
-            WordPrefilter::Small {
-                anchors,
-                width: 8,
-                from_end,
-                offset,
-            } => {
-                let off = *offset as usize;
-                let Some(byte_off) = (if *from_end {
-                    step.checked_sub(8 + off)
-                } else {
-                    (off + 8 <= step).then_some(off)
-                }) else {
-                    return 0;
-                };
-                let [a0, a1, a2, a3] = *anchors;
-                for (lane, chunk) in group_bytes.chunks_exact(step).enumerate() {
-                    let w = u64::from_le_bytes(
-                        *chunk[byte_off..]
-                            .first_chunk::<8>()
-                            .expect("byte_off + 8 <= step"),
-                    );
-                    if ((w == a0) | (w == a1) | (w == a2) | (w == a3))
-                        && self.contains_after_prefilter(const_len, chunk)
-                    {
-                        bits |= 1u64 << lane;
-                    }
-                }
-            }
-            WordPrefilter::Bloom(bloom) if bloom.width == 8 => {
-                let off = bloom.offset as usize;
-                let Some(byte_off) = (if bloom.from_end {
-                    step.checked_sub(8 + off)
-                } else {
-                    (off + 8 <= step).then_some(off)
-                }) else {
-                    return 0;
-                };
-                let words = bloom.words.as_slice();
-                let mask = bloom.mask;
-                for (lane, chunk) in group_bytes.chunks_exact(step).enumerate() {
-                    let w = u64::from_le_bytes(
-                        *chunk[byte_off..]
-                            .first_chunk::<8>()
-                            .expect("byte_off + 8 <= step"),
-                    );
-                    if bloom_word_may_hit(words, mask, w)
-                        && self.contains_after_prefilter(const_len, chunk)
-                    {
-                        bits |= 1u64 << lane;
-                    }
-                }
-            }
-            _ => {
-                for (lane, chunk) in group_bytes.chunks_exact(step).enumerate() {
-                    if self.contains_known_len(const_len, chunk) {
-                        bits |= 1u64 << lane;
+        struct ChunkRunner<'a> {
+            group_bytes: &'a [u8],
+            step: usize,
+            bits: u64,
+        }
+        impl ConstStrideRunner for &mut ChunkRunner<'_> {
+            #[inline(always)]
+            fn run(&mut self, mut pred: impl FnMut(&[u8]) -> bool) {
+                for (lane, chunk) in self.group_bytes.chunks_exact(self.step).enumerate() {
+                    if pred(chunk) {
+                        self.bits |= 1u64 << lane;
                     }
                 }
             }
         }
-        bits
+        let mut runner = ChunkRunner {
+            group_bytes,
+            step,
+            bits: 0,
+        };
+        self.core
+            .prefilter
+            .fast8()
+            .dispatch_const_stride::<false, _>(
+                step,
+                |row| self.contains_after_prefilter(const_len, row),
+                |row| self.contains_known_len(const_len, row),
+                &mut runner,
+            );
+        runner.bits
     }
 
     #[inline(never)]
     fn contains_after_prefilter(&self, rlen: u32, packed: &[u8]) -> bool {
-        if self.slots.is_empty() {
+        if self.core.slots.is_empty() {
             return self.entries.iter().any(|&(s, e, erlen)| {
                 erlen == rlen && &self.buf[s as usize..e as usize] == packed
             });
         }
-        let hash =
-            fast_hash_bytes::<false>(packed) ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        NeedleSlot::probe_slot(&self.slots, self.mask, hash, rlen, |i| {
-            let (s, e, _) = self.entries[i];
-            &self.buf[s as usize..e as usize] == packed
-        })
+        NeedleSlot::probe_slot(
+            &self.core.slots,
+            self.core.mask,
+            Self::packed_hash(packed, rlen),
+            rlen,
+            |i| {
+                let (s, e, _) = self.entries[i];
+                &self.buf[s as usize..e as usize] == packed
+            },
+        )
     }
 }
 

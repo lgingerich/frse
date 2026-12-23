@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
 use super::delta16::delta16_supports_lcp_scan;
@@ -55,34 +54,6 @@ impl PageScan<'_> {
     }
 }
 
-#[inline]
-fn symbol_matches_lower(
-    table: &SymbolTable,
-    stream: &[u8],
-    toks: Range<usize>,
-    lower: Bound<&[u8]>,
-) -> bool {
-    match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) => table.early_exit_compare(stream, toks, lo) != Ordering::Less,
-        Bound::Excluded(lo) => table.early_exit_compare(stream, toks, lo) == Ordering::Greater,
-    }
-}
-
-#[inline]
-fn symbol_matches_upper(
-    table: &SymbolTable,
-    stream: &[u8],
-    toks: Range<usize>,
-    upper: Bound<&[u8]>,
-) -> bool {
-    match upper {
-        Bound::Unbounded => true,
-        Bound::Included(hi) => table.early_exit_compare(stream, toks, hi) != Ordering::Greater,
-        Bound::Excluded(hi) => table.early_exit_compare(stream, toks, hi) == Ordering::Less,
-    }
-}
-
 #[inline(always)]
 fn resolve_zero_token_lanes(
     lens: IndexedPackedU32<'_>,
@@ -132,11 +103,6 @@ impl ZeroTokAction {
     }
 
     #[inline]
-    const fn allows_all_reject_skip(self) -> bool {
-        matches!(self, Self::AlwaysReject)
-    }
-
-    #[inline]
     const fn check_len_outcomes(self) -> Option<(bool, bool)> {
         match self {
             Self::EmptyOnly => Some((true, false)),
@@ -147,15 +113,15 @@ impl ZeroTokAction {
 }
 
 /// Branchless first-token verdict scan for `Direct + Symbol` range queries (`Verdict` or
-/// `BetweenVerdict`), avoiding `ROW_LENS` unpacking except on groups with ambiguous 0-token rows.
+/// `BetweenVerdict`, or `USE_VERDICTS = false` for direct early-exit compare on sparse windows).
 #[inline(always)]
-fn scan_symbol_range_verdicts<const IS_U8: bool, V: Copy>(
+fn scan_symbol_range_verdicts<const IS_U8: bool, const USE_VERDICTS: bool, V: Copy>(
     scan: FramedScan<'_>,
     (sym_view, lens): (SymbolPayloadView<'_>, IndexedPackedU32<'_>),
     (vbuf, zero_action): (&[V], ZeroTokAction),
     out: &mut [u64],
     mut classify: impl FnMut(V) -> (u64, u64),
-    mut verify_undecided: impl FnMut(V, Range<usize>) -> bool,
+    mut verify_undecided: impl FnMut(Option<V>, Range<usize>) -> bool,
 ) {
     let stream = sym_view.stream;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
@@ -169,10 +135,15 @@ fn scan_symbol_range_verdicts<const IS_U8: bool, V: Copy>(
         let (mut bits, mut undecided, mut zero_mask) = (0u64, 0u64, 0u64);
         let mut step_lane = |lane: usize| {
             let s = tok_offsets[lane];
-            if s < tok_offsets[lane + 1] {
-                let (acc, und) = classify(vbuf[read_sym_tok::<IS_U8>(stream, s)]);
-                bits |= acc << lane;
-                undecided |= und << lane;
+            let e = tok_offsets[lane + 1];
+            if s < e {
+                if USE_VERDICTS {
+                    let (acc, und) = classify(vbuf[read_sym_tok::<IS_U8>(stream, s)]);
+                    bits |= acc << lane;
+                    undecided |= und << lane;
+                } else if verify_undecided(None, s..e) {
+                    bits |= 1u64 << lane;
+                }
             } else {
                 match zero_action {
                     ZeroTokAction::AlwaysReject => {}
@@ -183,7 +154,7 @@ fn scan_symbol_range_verdicts<const IS_U8: bool, V: Copy>(
                 }
             }
         };
-        if active == u64::MAX {
+        if USE_VERDICTS && active == u64::MAX {
             for lane in 0..PACKED_GROUP_SIZE {
                 step_lane(lane);
             }
@@ -199,12 +170,12 @@ fn scan_symbol_range_verdicts<const IS_U8: bool, V: Copy>(
         {
             bits |= resolve_zero_token_lanes(lens, g, zero_mask, outcomes, &mut rlen_buf);
         }
-        while undecided != 0 {
+        while USE_VERDICTS && undecided != 0 {
             let lane = undecided.trailing_zeros() as usize;
             undecided &= undecided - 1;
             let s = tok_offsets[lane];
             let v = vbuf[read_sym_tok::<IS_U8>(stream, s)];
-            if verify_undecided(v, s..tok_offsets[lane + 1]) {
+            if verify_undecided(Some(v), s..tok_offsets[lane + 1]) {
                 bits |= 1u64 << lane;
             }
         }
@@ -219,10 +190,10 @@ fn dispatch_symbol_range_verdicts<V: Copy>(
     verdicts_and_zero: (&[V], ZeroTokAction),
     out: &mut [u64],
     classify: impl FnMut(V) -> (u64, u64),
-    verify_undecided: impl FnMut(V, Range<usize>) -> bool,
+    verify_undecided: impl FnMut(Option<V>, Range<usize>) -> bool,
 ) {
     match table.width() {
-        SymbolWidth::U8 => scan_symbol_range_verdicts::<true, _>(
+        SymbolWidth::U8 => scan_symbol_range_verdicts::<true, true, _>(
             scan,
             (sym_view, lens),
             verdicts_and_zero,
@@ -230,7 +201,7 @@ fn dispatch_symbol_range_verdicts<V: Copy>(
             classify,
             verify_undecided,
         ),
-        SymbolWidth::U12 => scan_symbol_range_verdicts::<false, _>(
+        SymbolWidth::U12 => scan_symbol_range_verdicts::<false, true, _>(
             scan,
             (sym_view, lens),
             verdicts_and_zero,
@@ -238,120 +209,31 @@ fn dispatch_symbol_range_verdicts<V: Copy>(
             classify,
             verify_undecided,
         ),
-    }
-}
-
-fn scan_symbol_range_no_verdicts(
-    scan: FramedScan<'_>,
-    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    (lower, upper): (Bound<&[u8]>, Bound<&[u8]>),
-    zero_action: ZeroTokAction,
-    out: &mut [u64],
-) {
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let mut active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let (mut bits, mut zero_mask) = (0u64, 0u64);
-        while active != 0 {
-            let lane = active.trailing_zeros() as usize;
-            active &= active - 1;
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            if s < e {
-                if symbol_matches_bounds(table, sym_view.stream, s..e, lower, upper) {
-                    bits |= 1u64 << lane;
-                }
-            } else {
-                match zero_action {
-                    ZeroTokAction::AlwaysReject => {}
-                    ZeroTokAction::AlwaysAccept => bits |= 1u64 << lane,
-                    ZeroTokAction::EmptyOnly | ZeroTokAction::ExactCpOnly => {
-                        zero_mask |= 1u64 << lane;
-                    }
-                }
-            }
-        }
-        if zero_mask != 0
-            && let Some(outcomes) = zero_action.check_len_outcomes()
-        {
-            bits |= resolve_zero_token_lanes(lens, g, zero_mask, outcomes, &mut rlen_buf);
-        }
-        *out_word = bits;
-    }
-}
-
-#[inline(always)]
-fn verify_between_verdict(
-    v: BetweenVerdict,
-    table: &SymbolTable,
-    stream: &[u8],
-    toks: Range<usize>,
-    (lower, upper): (Bound<&[u8]>, Bound<&[u8]>),
-) -> bool {
-    match v {
-        BetweenVerdict::CheckLower => symbol_matches_lower(table, stream, toks, lower),
-        BetweenVerdict::CheckUpper => symbol_matches_upper(table, stream, toks, upper),
-        BetweenVerdict::CheckBoth => symbol_matches_bounds(table, stream, toks, lower, upper),
-        BetweenVerdict::Reject | BetweenVerdict::Accept => {
-            unreachable!("only undecided verdicts enter verify")
-        }
     }
 }
 
 impl FramedScan<'_> {
-    fn filter_between_two_sided_direct_symbol(
+    fn run_symbol_between_verdicts(
         self,
-        (lo_bytes, lo_incl): (&[u8], bool),
-        (hi_bytes, hi_incl): (&[u8], bool),
+        (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+        (body_lower, body_upper): (Bound<&[u8]>, Bound<&[u8]>),
         zero_action: ZeroTokAction,
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } = self.fp.layout.residuals
-        else {
-            unreachable!("filter_between_two_sided_direct_symbol requires ResidualLayout::Symbol");
+    ) {
+        let all_reject_skip = matches!(zero_action, ZeroTokAction::AlwaysReject);
+        let two_sided = match (body_lower, body_upper) {
+            (Bound::Included(lo), Bound::Included(hi)) => Some(((lo, true), (hi, true))),
+            (Bound::Included(lo), Bound::Excluded(hi)) => Some(((lo, true), (hi, false))),
+            (Bound::Excluded(lo), Bound::Included(hi)) => Some(((lo, false), (hi, true))),
+            (Bound::Excluded(lo), Bound::Excluded(hi)) => Some(((lo, false), (hi, false))),
+            _ => None,
         };
-        let lower = if lo_incl {
-            Bound::Included(lo_bytes)
-        } else {
-            Bound::Excluded(lo_bytes)
-        };
-        let upper = if hi_incl {
-            Bound::Included(hi_bytes)
-        } else {
-            Bound::Excluded(hi_bytes)
-        };
-        let (lens, sym_view) = (self.fp.row_lens()?, self.fp.symbol_view(payload)?);
-        let max_active = self.max_active_rows();
-        self.fp.with_symbol_table(symbol_table, |table| {
-            if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
-                scan_symbol_range_no_verdicts(
-                    self,
-                    (table, sym_view, lens),
-                    (lower, upper),
-                    zero_action,
-                    out,
-                );
-                return;
-            }
+        if let Some((lo_spec, hi_spec)) = two_sided {
             with_query_scratch(
                 |s| &s.between_verdicts,
                 |vbuf| {
-                    let verdicts = table.build_between_verdicts(
-                        (lo_bytes, lo_incl),
-                        (hi_bytes, hi_incl),
-                        vbuf,
-                    );
-                    if zero_action.allows_all_reject_skip()
-                        && verdicts.iter().all(|&b| b == BetweenVerdict::Reject)
-                    {
+                    let verdicts = table.build_between_verdicts(lo_spec, hi_spec, vbuf);
+                    if all_reject_skip && verdicts.iter().all(|&b| b == BetweenVerdict::Reject) {
                         return;
                     }
                     dispatch_symbol_range_verdicts(
@@ -361,37 +243,48 @@ impl FramedScan<'_> {
                         out,
                         BetweenVerdict::accept_undecided_bits,
                         |v, toks| {
-                            verify_between_verdict(v, table, sym_view.stream, toks, (lower, upper))
+                            let (lo, hi) = match v.expect("USE_VERDICTS passes Some") {
+                                BetweenVerdict::CheckLower => (body_lower, Bound::Unbounded),
+                                BetweenVerdict::CheckUpper => (Bound::Unbounded, body_upper),
+                                BetweenVerdict::CheckBoth => (body_lower, body_upper),
+                                BetweenVerdict::Reject | BetweenVerdict::Accept => {
+                                    unreachable!("only undecided verdicts enter verify")
+                                }
+                            };
+                            symbol_matches_bounds(table, sym_view.stream, toks, lo, hi)
                         },
                     );
                 },
             );
-        });
-        Ok(())
+            return;
+        }
+        with_query_scratch(
+            |s| &s.verdicts,
+            |vbuf| {
+                let verdicts = build_single_bound_verdicts(table, body_lower, body_upper, vbuf);
+                if all_reject_skip && verdicts.iter().all(|&v| v == Verdict::Reject) {
+                    return;
+                }
+                dispatch_symbol_range_verdicts(
+                    self,
+                    (table, sym_view, lens),
+                    (verdicts, zero_action),
+                    out,
+                    Verdict::accept_undecided_bits,
+                    |_, toks| {
+                        symbol_matches_bounds(table, sym_view.stream, toks, body_lower, body_upper)
+                    },
+                );
+            },
+        );
     }
 
     fn filter_between_direct_symbol(
         self,
-        (body_lower, body_upper): (Bound<&[u8]>, Bound<&[u8]>),
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
         (empty_matches, exact_cp_matches): (bool, bool),
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let zero_action = ZeroTokAction::new(
-            self.fp.cp_len(),
-            self.fp.layout.header.const_prefix_allows_empty(),
-            empty_matches,
-            exact_cp_matches,
-        );
-        let two_sided = match (body_lower, body_upper) {
-            (Bound::Included(lo), Bound::Included(hi)) => Some(((lo, true), (hi, true))),
-            (Bound::Included(lo), Bound::Excluded(hi)) => Some(((lo, true), (hi, false))),
-            (Bound::Excluded(lo), Bound::Included(hi)) => Some(((lo, false), (hi, true))),
-            (Bound::Excluded(lo), Bound::Excluded(hi)) => Some(((lo, false), (hi, false))),
-            _ => None,
-        };
-        if let Some((lo_spec, hi_spec)) = two_sided {
-            return self.filter_between_two_sided_direct_symbol(lo_spec, hi_spec, zero_action, out);
-        }
         let ResidualLayout::Symbol {
             symbol_table,
             payload,
@@ -399,47 +292,29 @@ impl FramedScan<'_> {
         else {
             unreachable!("filter_between_direct_symbol requires ResidualLayout::Symbol");
         };
-        let lens = self.fp.row_lens()?;
-        let sym_view = self.fp.symbol_view(payload)?;
+        let zero_action = ZeroTokAction::new(
+            self.fp.cp_len(),
+            self.fp.layout.header.const_prefix_allows_empty(),
+            empty_matches,
+            exact_cp_matches,
+        );
+        let (lens, sym_view) = (self.fp.row_lens()?, self.fp.symbol_view(payload)?);
         let max_active = self.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
             if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
-                scan_symbol_range_no_verdicts(
+                scan_symbol_range_verdicts::<true, false, Verdict>(
                     self,
-                    (table, sym_view, lens),
-                    (body_lower, body_upper),
-                    zero_action,
+                    (sym_view, lens),
+                    (&[], zero_action),
                     out,
+                    |_| (0, 0),
+                    |_, toks| {
+                        symbol_matches_bounds(table, sym_view.stream, toks, bounds.0, bounds.1)
+                    },
                 );
-                return;
+            } else {
+                self.run_symbol_between_verdicts((table, sym_view, lens), bounds, zero_action, out);
             }
-            with_query_scratch(
-                |s| &s.verdicts,
-                |vbuf| {
-                    let verdicts = build_single_bound_verdicts(table, body_lower, body_upper, vbuf);
-                    if zero_action.allows_all_reject_skip()
-                        && verdicts.iter().all(|&v| v == Verdict::Reject)
-                    {
-                        return;
-                    }
-                    dispatch_symbol_range_verdicts(
-                        self,
-                        (table, sym_view, lens),
-                        (verdicts, zero_action),
-                        out,
-                        Verdict::accept_undecided_bits,
-                        |_, toks| {
-                            symbol_matches_bounds(
-                                table,
-                                sym_view.stream,
-                                toks,
-                                body_lower,
-                                body_upper,
-                            )
-                        },
-                    );
-                },
-            );
         });
         Ok(())
     }
@@ -509,15 +384,6 @@ impl FramedScan<'_> {
                 ResidualLayout::Empty | ResidualLayout::Raw { .. } => {}
             }
         }
-        self.filter_between_rows(lower, upper, out)
-    }
-
-    fn filter_between_rows(
-        self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
         self.filter_rows(out, LenRange::ANY, |row| matches_bounds(row, lower, upper))
     }
 }

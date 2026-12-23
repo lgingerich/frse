@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use super::delta16::{delta16_supports_lcp_scan, quarter_min_plen_tail};
 use super::needle_set::{
-    Fast8Prefilter, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixIndexMode,
-    PrefixNeedleIndex, bloom_word_may_hit, pack_head16,
+    ConstStrideRunner, Fast8Prefilter, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet,
+    PrefixIndexMode, PrefixNeedleIndex, bloom_word_may_hit, pack_head16,
 };
 use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
@@ -15,7 +15,7 @@ use super::scan::{
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
     NeedleAffixes, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, TOK0_LCP_UNDECIDED, cmp_bytes_case,
-    max_lcp_in_sorted, read_u12_token,
+    max_lcp_in_sorted,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -137,45 +137,12 @@ struct PreparedInBody<'b> {
     stripped: Vec<&'b [u8]>,
 }
 
-fn scan_symbol_eq_direct(
-    scan: FramedScan<'_>,
-    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    target_len: u32,
-    out: &mut [u64],
-    mut check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-) {
-    let len_range = LenRange::exact(target_len);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-        if cand == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let mut bits = 0u64;
-        while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            if check_row(table, sym_view.stream, s..e) {
-                bits |= 1u64 << lane;
-            }
-        }
-        *out_word = bits;
-    }
-}
-
 /// Width-hoisted first-token verdict scan for `Direct + Symbol` `eq` / `eq_ci` / `ne`: filters
 /// each group by `LenRange::exact(target_len)` first (skipping `TOK_LENS` unpacking on groups with
-/// zero length matches), then probes `vbuf` with `SymbolWidth::U8` vs `U12` hoisted outside the loop.
+/// zero length matches), then optionally probes `classify` with `SymbolWidth::U8` vs `U12` hoisted
+/// outside the loop (`USE_CLASSIFY = false` evaluates `check_undecided` directly).
 #[inline(never)]
-fn scan_symbol_eq_verdicts<const IS_U8: bool>(
+fn scan_symbol_eq_verdicts<const IS_U8: bool, const USE_CLASSIFY: bool>(
     scan: FramedScan<'_>,
     (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
     target_len: u32,
@@ -203,7 +170,12 @@ fn scan_symbol_eq_verdicts<const IS_U8: bool>(
             cand &= cand - 1;
             let s = tok_offsets[lane];
             let e = tok_offsets[lane + 1];
-            match classify(read_sym_tok::<IS_U8>(stream, s)) {
+            let verdict = if USE_CLASSIFY {
+                classify(read_sym_tok::<IS_U8>(stream, s))
+            } else {
+                Verdict::Undecided
+            };
+            match verdict {
                 Verdict::Reject => {}
                 Verdict::Accept => bits |= 1u64 << lane,
                 Verdict::Undecided => {
@@ -218,44 +190,48 @@ fn scan_symbol_eq_verdicts<const IS_U8: bool>(
 }
 
 #[inline]
+fn dispatch_symbol_eq_verdicts(
+    scan: FramedScan<'_>,
+    views: (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+    target_len: u32,
+    out: &mut [u64],
+    classify: impl FnMut(usize) -> Verdict,
+    check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
+) {
+    match views.0.width() {
+        SymbolWidth::U8 => {
+            scan_symbol_eq_verdicts::<true, true>(scan, views, target_len, out, classify, check_row)
+        }
+        SymbolWidth::U12 => scan_symbol_eq_verdicts::<false, true>(
+            scan, views, target_len, out, classify, check_row,
+        ),
+    }
+}
+
+#[inline]
 fn try_scan_symbol_eq_lex(
     scan: FramedScan<'_>,
-    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
+    views: (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
     (target_len, body_needle): (u32, &[u8]),
     out: &mut [u64],
     check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
 ) -> bool {
-    if table.has_present_bytes() && !table.present_bytes().covers(body_needle, false) {
+    if views.0.has_present_bytes() && !views.0.present_bytes().covers(body_needle, false) {
         return true;
     }
-    let plan = match table.build_lex_tok0_plan::<false>(body_needle) {
+    let plan = match views.0.build_lex_tok0_plan::<false>(body_needle) {
         crate::codecs::symbol::LexPlan::Empty => return true,
         crate::codecs::symbol::LexPlan::Overflowed => return false,
         crate::codecs::symbol::LexPlan::Ready(plan) => plan,
     };
-    let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
-    match table.width() {
-        SymbolWidth::U8 => {
-            scan_symbol_eq_verdicts::<true>(
-                scan,
-                (table, sym_view, lens),
-                target_len,
-                out,
-                classify,
-                check_row,
-            );
-        }
-        SymbolWidth::U12 => {
-            scan_symbol_eq_verdicts::<false>(
-                scan,
-                (table, sym_view, lens),
-                target_len,
-                out,
-                classify,
-                check_row,
-            );
-        }
-    }
+    dispatch_symbol_eq_verdicts(
+        scan,
+        views,
+        target_len,
+        out,
+        |tok| plan.classify_tok0(crate::util::narrow(tok)),
+        check_row,
+    );
     true
 }
 
@@ -298,7 +274,14 @@ impl FramedScan<'_> {
                 return;
             }
             if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
-                scan_symbol_eq_direct(self, (table, sym_view, lens), target_len, out, check_row);
+                scan_symbol_eq_verdicts::<true, false>(
+                    self,
+                    (table, sym_view, lens),
+                    target_len,
+                    out,
+                    |_| Verdict::Undecided,
+                    check_row,
+                );
                 return;
             }
             with_query_scratch(
@@ -308,24 +291,14 @@ impl FramedScan<'_> {
                     if vbuf.iter().all(|&v| v == Verdict::Reject) {
                         return;
                     }
-                    match table.width() {
-                        SymbolWidth::U8 => scan_symbol_eq_verdicts::<true>(
-                            self,
-                            (table, sym_view, lens),
-                            target_len,
-                            out,
-                            |tok| vbuf[tok],
-                            check_row,
-                        ),
-                        SymbolWidth::U12 => scan_symbol_eq_verdicts::<false>(
-                            self,
-                            (table, sym_view, lens),
-                            target_len,
-                            out,
-                            |tok| vbuf[tok],
-                            check_row,
-                        ),
-                    }
+                    dispatch_symbol_eq_verdicts(
+                        self,
+                        (table, sym_view, lens),
+                        target_len,
+                        out,
+                        |tok| vbuf[tok],
+                        check_row,
+                    );
                 },
             );
         });
@@ -473,36 +446,38 @@ impl FramedScan<'_> {
         self.filter_rows_needle_set(&set, len_range, out)
     }
 
-    fn filter_raw_const_len_needle_set<const IGNORE_ASCII_CASE: bool>(
+    fn filter_raw_var_len_needle_set<const IGNORE_ASCII_CASE: bool>(
         self,
-        data: &[u8],
-        step: usize,
+        lens: IndexedPackedU32<'_>,
+        raw_view: crate::page::repr::RawPayloadView<'_>,
         set: &NeedleSet<'_, IGNORE_ASCII_CASE>,
+        len_range: LenRange,
         out: &mut [u64],
     ) {
+        let read8 = |row: &[u8], from_end: bool, off: usize| -> Option<u64> {
+            let pos = if from_end {
+                row.len().checked_sub(8 + off)?
+            } else {
+                off
+            };
+            let w = u64::from_le_bytes(*row.get(pos..)?.first_chunk::<8>()?);
+            Some(if IGNORE_ASCII_CASE {
+                ascii_lower_word(w)
+            } else {
+                w
+            })
+        };
         match set.fast8_prefilter() {
             Fast8Prefilter::Small {
                 anchors: [a0, a1, a2, a3],
                 from_end,
                 offset,
-            } if step >= 8 + offset as usize => {
-                let pos = if from_end {
-                    step - 8 - offset as usize
-                } else {
-                    offset as usize
-                };
-                self.scan_raw_const_len_pred(data, step, out, |row| {
-                    let w = u64::from_le_bytes(
-                        *row[pos..]
-                            .first_chunk::<8>()
-                            .expect("pos + 8 <= step verified"),
-                    );
-                    let w = if IGNORE_ASCII_CASE {
-                        ascii_lower_word(w)
-                    } else {
-                        w
-                    };
-                    ((w == a0) | (w == a1) | (w == a2) | (w == a3))
+            } => {
+                let offset = offset as usize;
+                self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
+                    set.may_match_len(row.len())
+                        && read8(row, from_end, offset)
+                            .is_some_and(|w| (w == a0) | (w == a1) | (w == a2) | (w == a3))
                         && set.contains_after_prefilter(row)
                 });
             }
@@ -511,28 +486,17 @@ impl FramedScan<'_> {
                 mask,
                 from_end,
                 offset,
-            } if step >= 8 + offset as usize => {
-                let pos = if from_end {
-                    step - 8 - offset as usize
-                } else {
-                    offset as usize
-                };
-                self.scan_raw_const_len_pred(data, step, out, |row| {
-                    let w = u64::from_le_bytes(
-                        *row[pos..]
-                            .first_chunk::<8>()
-                            .expect("pos + 8 <= step verified"),
-                    );
-                    let w = if IGNORE_ASCII_CASE {
-                        ascii_lower_word(w)
-                    } else {
-                        w
-                    };
-                    bloom_word_may_hit(words, mask, w) && set.contains_after_prefilter(row)
+            } => {
+                let offset = offset as usize;
+                self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
+                    set.may_match_len(row.len())
+                        && read8(row, from_end, offset)
+                            .is_some_and(|w| bloom_word_may_hit(words, mask, w))
+                        && set.contains_after_prefilter(row)
                 });
             }
-            _ => {
-                self.scan_raw_const_len_pred(data, step, out, |row| set.contains(row));
+            Fast8Prefilter::General => {
+                self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| set.contains(row));
             }
         }
     }
@@ -552,57 +516,35 @@ impl FramedScan<'_> {
             if let Some(const_len) = lens.constant_value() {
                 let step = const_len as usize;
                 if len_range.matches(const_len) && set.may_match_len(step) {
-                    self.filter_raw_const_len_needle_set(raw_view.data, step, set, out);
+                    struct RawConstRunner<'a, 'b> {
+                        scan: FramedScan<'a>,
+                        data: &'a [u8],
+                        step: usize,
+                        out: &'b mut [u64],
+                    }
+                    impl ConstStrideRunner for RawConstRunner<'_, '_> {
+                        #[inline(always)]
+                        fn run(&mut self, pred: impl FnMut(&[u8]) -> bool) {
+                            self.scan
+                                .scan_raw_const_len_pred(self.data, self.step, self.out, pred);
+                        }
+                    }
+                    set.fast8_prefilter()
+                        .dispatch_const_stride::<IGNORE_ASCII_CASE, _>(
+                            step,
+                            |row| set.contains_after_prefilter(row),
+                            |row| set.contains(row),
+                            RawConstRunner {
+                                scan: self,
+                                data: raw_view.data,
+                                step,
+                                out,
+                            },
+                        );
                 }
                 return Ok(());
             }
-            let read8 = |row: &[u8], from_end: bool, off: usize| -> Option<u64> {
-                let pos = if from_end {
-                    row.len().checked_sub(8 + off)?
-                } else {
-                    off
-                };
-                let w = u64::from_le_bytes(*row.get(pos..)?.first_chunk::<8>()?);
-                Some(if IGNORE_ASCII_CASE {
-                    ascii_lower_word(w)
-                } else {
-                    w
-                })
-            };
-            match set.fast8_prefilter() {
-                Fast8Prefilter::Small {
-                    anchors: [a0, a1, a2, a3],
-                    from_end,
-                    offset,
-                } => {
-                    let offset = offset as usize;
-                    self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
-                        set.may_match_len(row.len())
-                            && read8(row, from_end, offset)
-                                .is_some_and(|w| (w == a0) | (w == a1) | (w == a2) | (w == a3))
-                            && set.contains_after_prefilter(row)
-                    });
-                }
-                Fast8Prefilter::Bloom {
-                    words,
-                    mask,
-                    from_end,
-                    offset,
-                } => {
-                    let offset = offset as usize;
-                    self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
-                        set.may_match_len(row.len())
-                            && read8(row, from_end, offset)
-                                .is_some_and(|w| bloom_word_may_hit(words, mask, w))
-                            && set.contains_after_prefilter(row)
-                    });
-                }
-                Fast8Prefilter::General => {
-                    self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
-                        set.contains(row)
-                    });
-                }
-            }
+            self.filter_raw_var_len_needle_set(lens, raw_view, set, len_range, out);
             return Ok(());
         }
         self.filter_rows(out, len_range, |row| set.contains(row))
@@ -627,6 +569,21 @@ impl FramedScan<'_> {
         tv.iter().all(|&x| x == Verdict::Reject)
     }
 
+    fn filter_empty_or_cp(
+        self,
+        cp_len: u32,
+        has_empty: bool,
+        has_exact_cp: bool,
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        match (has_empty, has_exact_cp) {
+            (false, false) => Ok(()),
+            (true, false) => self.filter_by_len_range(LenRange::exact(0), out),
+            (false, true) => self.filter_by_len_range(LenRange::exact(cp_len), out),
+            (true, true) => self.filter_by_row_len(out, |rlen| rlen == 0 || rlen == cp_len),
+        }
+    }
+
     /// Strip `const_prefix` from `needles` and handle the degenerate case where `const_prefix` is
     /// non-empty and no needle extends past it (matching only empty rows and/or exact `cp` rows).
     fn prepare_in_body_needles<'b, const IGNORE_ASCII_CASE: bool>(
@@ -639,14 +596,7 @@ impl FramedScan<'_> {
         let (has_empty, has_exact_cp, stripped) =
             strip_in_body_needles::<IGNORE_ASCII_CASE>(self.fp, needles);
         if !cp.is_empty() && stripped.is_empty() {
-            match (has_empty, has_exact_cp) {
-                (false, false) => {}
-                (true, false) => self.filter_by_len_range(LenRange::exact(0), out)?,
-                (false, true) => self.filter_by_len_range(LenRange::exact(cp_len), out)?,
-                (true, true) => {
-                    self.filter_by_row_len(out, |rlen| rlen == 0 || rlen == cp_len)?;
-                }
-            }
+            self.filter_empty_or_cp(cp_len, has_empty, has_exact_cp, out)?;
             return Ok(None);
         }
         Ok(Some(PreparedInBody {
@@ -1063,12 +1013,7 @@ impl FramedScan<'_> {
         let (ts0, te0) = (tok_offs[q_start], tok_offs[q_start + 1]);
         let min_plen = quarter_min_plen_tail(&gbuf.plens, q_start, q_len) as usize;
         if ts0 < te0 {
-            let code0 = if IS_U8 {
-                usize::from(stream[ts0])
-            } else {
-                read_u12_token(stream, ts0)
-            };
-            let m0 = tok0_max_lcp[code0];
+            let m0 = tok0_max_lcp[read_sym_tok::<IS_U8>(stream, ts0)];
             if m0 < TOK0_LCP_UNDECIDED && min_plen > usize::from(m0) {
                 return std::ops::ControlFlow::Break(0);
             }
@@ -1150,11 +1095,7 @@ impl FramedScan<'_> {
             if is_cand && set.may_match_len(blen) {
                 let tail_ok = tail_verdicts.is_empty()
                     || ts >= te
-                    || tail_verdicts[if IS_U8 {
-                        usize::from(stream[te - 1])
-                    } else {
-                        read_u12_token(stream, te - 1)
-                    }] != Verdict::Reject;
+                    || tail_verdicts[read_sym_tok::<IS_U8>(stream, te - 1)] != Verdict::Reject;
                 if tail_ok && set.contains(&row_buf[..blen]) {
                     bits |= 1u64 << lane;
                 }
@@ -1238,12 +1179,7 @@ impl FramedScan<'_> {
             .filter(|b| !b.is_empty())
             .collect();
         if sorted_bodies.is_empty() {
-            return match (has_empty, has_exact_cp) {
-                (false, false) => Ok(()),
-                (true, false) => self.filter_by_len_range(LenRange::exact(0), out),
-                (false, true) => self.filter_by_len_range(LenRange::exact(cp_len_u32), out),
-                (true, true) => self.filter_by_row_len(out, |rlen| rlen == 0 || rlen == cp_len_u32),
-            };
+            return self.filter_empty_or_cp(cp_len_u32, has_empty, has_exact_cp, out);
         }
         sorted_bodies.sort_unstable_by(|a, b| cmp_bytes_case::<IGNORE_ASCII_CASE>(a, b));
         sorted_bodies.dedup_by(|a, b| bytes_eq(a, b, IGNORE_ASCII_CASE));
