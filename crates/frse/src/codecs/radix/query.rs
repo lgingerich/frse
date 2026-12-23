@@ -13,35 +13,17 @@ use crate::util::bitmap::pack_mask64_u8x16;
 use crate::util::bytes::{NeedlePlan, PreparedNeedle, slices_eq_case};
 use crate::util::narrow;
 
-enum PackedNeedleBuf {
-    Inline([u8; 32], u8),
-    Heap(Vec<u8>),
-}
-
-impl PackedNeedleBuf {
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline(arr, len) => &arr[..usize::from(*len)],
-            Self::Heap(vec) => vec.as_slice(),
-        }
-    }
-}
-
 /// Precomputed packed-needle verifier hoisted once per query in [`NibbleNeedleSimd::prepare`],
 /// avoiding per-row heap allocations and Two-Way factorizations across all needle lengths.
 enum NibbleVerifier {
-    Empty,
-    /// `1..=3` needle digits checked via scalar nibble scan (`O(L)` since `needle.len() <= 3`).
-    Short {
-        digits: [u8; 3],
-    },
-    /// `>= 4` byte needle packed inline (`<= 64 B`) or on the heap with precomputed Two-Way plans.
+    /// `0..=3` needle digits checked via scalar nibble scan (`O(L)` since `needle.len() <= 3`).
+    Short { digits: [u8; 3] },
+    /// `>= 4` byte needle packed into even/odd byte phases with precomputed Two-Way plans.
     Packed {
         first_digit: u8,
         last_digit: u8,
-        even_packed: PackedNeedleBuf,
-        odd_packed: PackedNeedleBuf,
+        even_packed: Vec<u8>,
+        odd_packed: Vec<u8>,
         even_plan: NeedlePlan,
         odd_plan: NeedlePlan,
     },
@@ -318,9 +300,6 @@ impl<S: Simd> NibbleNeedleSimd<S> {
 
 fn build_verifier(needle: &[u8], alphabet: &Alphabet16) -> NibbleVerifier {
     let needle_len = needle.len();
-    if needle_len == 0 {
-        return NibbleVerifier::Empty;
-    }
     if needle_len < 4 {
         let mut digits = [0u8; 3];
         for (slot, &byte) in digits.iter_mut().zip(needle.iter()) {
@@ -328,40 +307,24 @@ fn build_verifier(needle: &[u8], alphabet: &Alphabet16) -> NibbleVerifier {
         }
         return NibbleVerifier::Short { digits };
     }
-    let first_digit = alphabet.inverse[usize::from(needle[0])];
-    let last_digit = alphabet.inverse[usize::from(needle[needle_len - 1])];
-    let even_len = needle_len / 2;
-    let odd_len = (needle_len - 1) / 2;
-    let pack_phase = |len: usize, start_offset: usize| -> PackedNeedleBuf {
-        if len <= 32 {
-            let mut arr = [0u8; 32];
-            for (j, slot) in arr[..len].iter_mut().enumerate() {
-                *slot = pack_nibble_pair(
+    let pack_phase = |len: usize, start_offset: usize| -> Vec<u8> {
+        (0..len)
+            .map(|j| {
+                pack_nibble_pair(
                     alphabet,
                     needle[2 * j + start_offset],
                     needle[2 * j + start_offset + 1],
-                );
-            }
-            PackedNeedleBuf::Inline(arr, narrow(len))
-        } else {
-            let mut vec = Vec::with_capacity(len);
-            for j in 0..len {
-                vec.push(pack_nibble_pair(
-                    alphabet,
-                    needle[2 * j + start_offset],
-                    needle[2 * j + start_offset + 1],
-                ));
-            }
-            PackedNeedleBuf::Heap(vec)
-        }
+                )
+            })
+            .collect()
     };
-    let even_packed = pack_phase(even_len, 0);
-    let odd_packed = pack_phase(odd_len, 1);
-    let even_plan = NeedlePlan::exact(even_packed.as_slice());
-    let odd_plan = NeedlePlan::exact(odd_packed.as_slice());
+    let even_packed = pack_phase(needle_len / 2, 0);
+    let odd_packed = pack_phase((needle_len - 1) / 2, 1);
+    let even_plan = NeedlePlan::exact(&even_packed);
+    let odd_plan = NeedlePlan::exact(&odd_packed);
     NibbleVerifier::Packed {
-        first_digit,
-        last_digit,
+        first_digit: alphabet.inverse[usize::from(needle[0])],
+        last_digit: alphabet.inverse[usize::from(needle[needle_len - 1])],
         even_packed,
         odd_packed,
         even_plan,
@@ -457,7 +420,6 @@ fn nibble16_compressed_contains_covered<S: Simd>(
     );
     let position_max = decoded_len - needle_len;
     match verifier {
-        NibbleVerifier::Empty => false,
         NibbleVerifier::Short { digits } => {
             nibble16_contains_short(compressed, position_max, digits[0], &digits[1..needle_len])
         }
@@ -469,8 +431,8 @@ fn nibble16_compressed_contains_covered<S: Simd>(
             even_plan,
             odd_plan,
         } => {
-            let even_matcher = PreparedNeedle::from_plan(even_packed.as_slice(), *even_plan);
-            let odd_matcher = PreparedNeedle::from_plan(odd_packed.as_slice(), *odd_plan);
+            let even_matcher = PreparedNeedle::from_plan(even_packed, *even_plan);
+            let odd_matcher = PreparedNeedle::from_plan(odd_packed, *odd_plan);
             nibble16_contains_packed(
                 simd,
                 compressed,
@@ -746,6 +708,69 @@ impl<S: Simd> Radix64NeedleSimd<S> {
 // Compressed-domain 1-byte first/last verdict LUTs for `Direct + Radix`
 // ================================================================================================
 
+#[inline]
+fn eval_prefix_bound(
+    pref: &[u8],
+    exact_len: bool,
+    strictly_longer: bool,
+    bound: Bound<&[u8]>,
+    is_upper: bool,
+) -> Verdict {
+    let (target, incl) = match bound {
+        Bound::Unbounded => return Verdict::Accept,
+        Bound::Included(b) => (b, true),
+        Bound::Excluded(b) => (b, false),
+    };
+    let m = pref.len().min(target.len());
+    let (accept_ord, reject_ord) = if is_upper {
+        (Ordering::Less, Ordering::Greater)
+    } else {
+        (Ordering::Greater, Ordering::Less)
+    };
+    match pref[..m].cmp(&target[..m]) {
+        ord if ord == accept_ord => Verdict::Accept,
+        ord if ord == reject_ord => Verdict::Reject,
+        _ if pref.len() > target.len() => {
+            if is_upper {
+                Verdict::Reject
+            } else {
+                Verdict::Accept
+            }
+        }
+        _ if pref.len() == target.len() => {
+            if !exact_len && strictly_longer {
+                if is_upper {
+                    Verdict::Reject
+                } else {
+                    Verdict::Accept
+                }
+            } else if exact_len {
+                if incl {
+                    Verdict::Accept
+                } else {
+                    Verdict::Reject
+                }
+            } else if is_upper != incl {
+                if is_upper {
+                    Verdict::Reject
+                } else {
+                    Verdict::Accept
+                }
+            } else {
+                Verdict::Undecided
+            }
+        }
+        _ if exact_len => {
+            if is_upper {
+                Verdict::Accept
+            } else {
+                Verdict::Reject
+            }
+        }
+        _ => Verdict::Undecided,
+    }
+}
+
 /// Evaluate a row prefix `pref` against lexicographic `(lower, upper)` bounds.
 ///
 /// - `exact_len`: `true` iff `pref` IS the entire row (`|row| == |pref|`).
@@ -760,65 +785,11 @@ pub(crate) fn eval_prefix_between(
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
 ) -> Verdict {
-    let lo_v = match lower {
-        Bound::Unbounded => Verdict::Accept,
-        Bound::Included(lo) | Bound::Excluded(lo) => {
-            let incl = matches!(lower, Bound::Included(_));
-            let m = pref.len().min(lo.len());
-            match pref[..m].cmp(&lo[..m]) {
-                Ordering::Greater => Verdict::Accept,
-                Ordering::Less => Verdict::Reject,
-                Ordering::Equal if pref.len() > lo.len() => Verdict::Accept,
-                Ordering::Equal if pref.len() == lo.len() => {
-                    if incl || (!exact_len && strictly_longer) {
-                        Verdict::Accept
-                    } else if exact_len {
-                        Verdict::Reject
-                    } else {
-                        Verdict::Undecided
-                    }
-                }
-                Ordering::Equal => {
-                    if exact_len {
-                        Verdict::Reject
-                    } else {
-                        Verdict::Undecided
-                    }
-                }
-            }
-        }
-    };
+    let lo_v = eval_prefix_bound(pref, exact_len, strictly_longer, lower, false);
     if lo_v == Verdict::Reject {
         return Verdict::Reject;
     }
-    let hi_v = match upper {
-        Bound::Unbounded => Verdict::Accept,
-        Bound::Included(hi) | Bound::Excluded(hi) => {
-            let incl = matches!(upper, Bound::Included(_));
-            let m = pref.len().min(hi.len());
-            match pref[..m].cmp(&hi[..m]) {
-                Ordering::Less => Verdict::Accept,
-                Ordering::Greater => Verdict::Reject,
-                Ordering::Equal if pref.len() > hi.len() => Verdict::Reject,
-                Ordering::Equal if pref.len() == hi.len() => {
-                    if !incl || (!exact_len && strictly_longer) {
-                        Verdict::Reject
-                    } else if exact_len {
-                        Verdict::Accept
-                    } else {
-                        Verdict::Undecided
-                    }
-                }
-                Ordering::Equal => {
-                    if exact_len {
-                        Verdict::Accept
-                    } else {
-                        Verdict::Undecided
-                    }
-                }
-            }
-        }
-    };
+    let hi_v = eval_prefix_bound(pref, exact_len, strictly_longer, upper, true);
     if hi_v == Verdict::Reject {
         Verdict::Reject
     } else if lo_v == Verdict::Accept && hi_v == Verdict::Accept {
@@ -998,44 +969,61 @@ impl RadixByteProbe {
         Self::build_radix64(alphabet, |s, exact, _| eval(s, exact))
     }
 
+    fn build_skeleton_lut(
+        alphabet: &Alphabet16,
+        template: &[u8],
+        pos_lo: usize,
+        pos_hi: Option<usize>,
+        eval: impl Fn(&[u8]) -> Verdict,
+    ) -> Self {
+        let digits = alphabet.digits();
+        let db = alphabet.digit_bytes();
+        let mut buf = [0u8; 64];
+        let len = template.len();
+        buf[..len].copy_from_slice(template);
+        let mut lut = [Verdict::Reject; 256];
+        let mut tracker = VerdictTracker::new();
+        match pos_hi {
+            None => {
+                for d0 in 0..digits {
+                    buf[pos_lo] = db[d0];
+                    lut[d0] = tracker.record(eval(&buf[..len]));
+                }
+            }
+            Some(p1) => {
+                for d0 in 0..digits {
+                    buf[pos_lo] = db[d0];
+                    for d1 in 0..digits {
+                        buf[p1] = db[d1];
+                        lut[d0 | (d1 << 4)] = tracker.record(eval(&buf[..len]));
+                    }
+                }
+            }
+        }
+        tracker.finish(Self::Skeleton { lut })
+    }
+
     #[must_use]
     pub(crate) fn first_skeleton(
         alphabet: &Alphabet16,
         skeleton: &SkeletonTemplate,
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
     ) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
         let total_len = usize::from(skeleton.total_len());
         let var_len = usize::from(skeleton.variable_len());
-        let p0 = skeleton.var_pos(0);
         let prefix_end = if var_len <= 2 {
             total_len
         } else {
             skeleton.var_pos(2)
         };
         let (exact_len, strictly_longer) = (var_len <= 2, var_len > 2);
-        let mut buf = [0u8; 64];
-        buf[..prefix_end].copy_from_slice(&skeleton.template_bytes()[..prefix_end]);
-        let mut lut = [Verdict::Reject; 256];
-        let mut tracker = VerdictTracker::new();
-        if var_len == 1 {
-            for d0 in 0..digits {
-                buf[p0] = db[d0];
-                lut[d0] = tracker.record(eval(&buf[..prefix_end], exact_len, strictly_longer));
-            }
-        } else {
-            let p1 = skeleton.var_pos(1);
-            for d0 in 0..digits {
-                buf[p0] = db[d0];
-                for d1 in 0..digits {
-                    buf[p1] = db[d1];
-                    lut[d0 | (d1 << 4)] =
-                        tracker.record(eval(&buf[..prefix_end], exact_len, strictly_longer));
-                }
-            }
-        }
-        tracker.finish(Self::Skeleton { lut })
+        Self::build_skeleton_lut(
+            alphabet,
+            &skeleton.template_bytes()[..prefix_end],
+            skeleton.var_pos(0),
+            (var_len > 1).then(|| skeleton.var_pos(1)),
+            |s| eval(s, exact_len, strictly_longer),
+        )
     }
 
     #[must_use]
@@ -1044,13 +1032,8 @@ impl RadixByteProbe {
         skeleton: &SkeletonTemplate,
         eval: impl Fn(&[u8], bool) -> Verdict,
     ) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
         let total_len = usize::from(skeleton.total_len());
         let var_len = usize::from(skeleton.variable_len());
-        let mut buf = [0u8; 64];
-        let mut lut = [Verdict::Reject; 256];
-        let mut tracker = VerdictTracker::new();
         let is_odd = (var_len & 1) == 1;
         let suf_start = if var_len <= if is_odd { 1 } else { 2 } {
             0
@@ -1058,25 +1041,19 @@ impl RadixByteProbe {
             skeleton.var_pos(var_len - if is_odd { 2 } else { 3 }) + 1
         };
         let is_full = suf_start == 0;
-        let tail_len = total_len - suf_start;
-        buf[..tail_len].copy_from_slice(&skeleton.template_bytes()[suf_start..total_len]);
         let p_last = skeleton.var_pos(var_len - 1) - suf_start;
-        if is_odd {
-            for d0 in 0..digits {
-                buf[p_last] = db[d0];
-                lut[d0] = tracker.record(eval(&buf[..tail_len], is_full));
-            }
+        let (pos_lo, pos_hi) = if is_odd {
+            (p_last, None)
         } else {
-            let p_prev = skeleton.var_pos(var_len - 2) - suf_start;
-            for d0 in 0..digits {
-                buf[p_prev] = db[d0];
-                for d1 in 0..digits {
-                    buf[p_last] = db[d1];
-                    lut[d0 | (d1 << 4)] = tracker.record(eval(&buf[..tail_len], is_full));
-                }
-            }
-        }
-        tracker.finish(Self::Skeleton { lut })
+            (skeleton.var_pos(var_len - 2) - suf_start, Some(p_last))
+        };
+        Self::build_skeleton_lut(
+            alphabet,
+            &skeleton.template_bytes()[suf_start..total_len],
+            pos_lo,
+            pos_hi,
+            |s| eval(s, is_full),
+        )
     }
 
     #[inline(always)]
@@ -1163,13 +1140,7 @@ pub(crate) enum SkeletonContainsPlan {
     /// `variable_len <= 32` (`<= 16` packed bytes, e.g. all UUIDs), bit-packed into `(mask, exp)`
     /// `u128` pairs so each alignment is 2 instructions (`(word & mask) == expected`).
     ExactU128(Vec<(u128, u128)>),
-    /// Every variable position across all valid alignments maps to a single 4-bit digit (always
-    /// true for exact match and single-case alphabets like hex/Base32).
-    ExactNibbles {
-        aligns: Vec<(u16, u8)>,
-        checks: Vec<(u8, u8)>,
-    },
-    /// Mixed-case ASCII-CI where at least one variable byte maps to two digits in `Alphabet16`.
+    /// General per-nibble 16-bit digit-mask checks (`variable_len > 32` or mixed-case ASCII-CI).
     MaskNibbles {
         aligns: Vec<(u16, u8)>,
         checks: Vec<(u8, u16)>,
@@ -1224,33 +1195,25 @@ impl SkeletonContainsPlan {
         if aligns.is_empty() {
             return Self::NoneClean;
         }
-        if all_single_digit {
-            if usize::from(skeleton.variable_len()) <= 32 {
-                let mut pairs = Vec::with_capacity(aligns.len());
-                for &(first, count) in &aligns {
-                    let (mut mask, mut expected) = (0u128, 0u128);
-                    for &(v, m) in
-                        &mask_checks[usize::from(first)..usize::from(first) + usize::from(count)]
-                    {
-                        let shift = usize::from(v) * 4;
-                        let digit = u128::from(m.trailing_zeros());
-                        mask |= 0xFu128 << shift;
-                        expected |= digit << shift;
-                    }
-                    pairs.push((mask, expected));
+        if all_single_digit && usize::from(skeleton.variable_len()) <= 32 {
+            let mut pairs = Vec::with_capacity(aligns.len());
+            for &(first, count) in &aligns {
+                let (mut mask, mut expected) = (0u128, 0u128);
+                for &(v, m) in
+                    &mask_checks[usize::from(first)..usize::from(first) + usize::from(count)]
+                {
+                    let shift = usize::from(v) * 4;
+                    let digit = u128::from(m.trailing_zeros());
+                    mask |= 0xFu128 << shift;
+                    expected |= digit << shift;
                 }
-                return Self::ExactU128(pairs);
+                pairs.push((mask, expected));
             }
-            let checks = mask_checks
-                .into_iter()
-                .map(|(v, m)| (v, narrow(m.trailing_zeros() as usize)))
-                .collect();
-            Self::ExactNibbles { aligns, checks }
-        } else {
-            Self::MaskNibbles {
-                aligns,
-                checks: mask_checks,
-            }
+            return Self::ExactU128(pairs);
+        }
+        Self::MaskNibbles {
+            aligns,
+            checks: mask_checks,
         }
     }
 
@@ -1260,7 +1223,7 @@ impl SkeletonContainsPlan {
         match self {
             Self::NoneClean | Self::AllClean => 0,
             Self::ExactU128(pairs) => pairs.len(),
-            Self::ExactNibbles { aligns, .. } | Self::MaskNibbles { aligns, .. } => aligns.len(),
+            Self::MaskNibbles { aligns, .. } => aligns.len(),
         }
     }
 
@@ -1292,12 +1255,6 @@ impl SkeletonContainsPlan {
                     .iter()
                     .any(|&(mask, expected)| (word & mask) == expected)
             }
-            Self::ExactNibbles { aligns, checks } => aligns.iter().any(|&(first, count)| {
-                let slice = &checks[usize::from(first)..usize::from(first) + usize::from(count)];
-                slice
-                    .iter()
-                    .all(|&(v, expected)| nibble_at(packed, usize::from(v)) == expected)
-            }),
             Self::MaskNibbles { aligns, checks } => aligns.iter().any(|&(first, count)| {
                 let slice = &checks[usize::from(first)..usize::from(first) + usize::from(count)];
                 slice

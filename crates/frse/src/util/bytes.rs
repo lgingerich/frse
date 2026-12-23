@@ -64,7 +64,18 @@ pub(crate) fn fast_slice_eq(a: &[u8], b: &[u8]) -> bool {
             u128::from_ne_bytes(*a.first_chunk::<16>().expect("len == 16"))
                 == u128::from_ne_bytes(*b.first_chunk::<16>().expect("len == 16"))
         }
-        _ => a == b,
+        17..=32 => {
+            let tail = len - 16;
+            u128::from_ne_bytes(*a.first_chunk::<16>().expect("len >= 17"))
+                == u128::from_ne_bytes(*b.first_chunk::<16>().expect("len >= 17"))
+                && u128::from_ne_bytes(*a[tail..].first_chunk::<16>().expect("tail >= 16"))
+                    == u128::from_ne_bytes(*b[tail..].first_chunk::<16>().expect("tail >= 16"))
+        }
+        _ => {
+            let (&ah, ar) = a.split_first_chunk::<16>().expect("len > 32");
+            let (&bh, br) = b.split_first_chunk::<16>().expect("len > 32");
+            u128::from_ne_bytes(ah) == u128::from_ne_bytes(bh) && ar == br
+        }
     }
 }
 
