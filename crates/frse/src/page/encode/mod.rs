@@ -227,8 +227,13 @@ impl<'a> EncodeInput<'a> {
 pub struct FrseEncoder {
     config: CodecConfig,
     scratch: PageEncodeScratch,
-    symbol_cache: Option<CachedSymbolTable>,
-    symbol_cache_enabled: bool,
+    symbol_cache: SymbolCacheState,
+}
+
+#[derive(Debug)]
+enum SymbolCacheState {
+    Disabled,
+    Enabled(Option<Box<CachedSymbolTable>>),
 }
 
 impl Default for FrseEncoder {
@@ -288,8 +293,7 @@ impl FrseEncoder {
         Self {
             config,
             scratch: PageEncodeScratch::default(),
-            symbol_cache: None,
-            symbol_cache_enabled: true,
+            symbol_cache: SymbolCacheState::Enabled(None),
         }
     }
 
@@ -300,10 +304,11 @@ impl FrseEncoder {
     #[inline]
     #[must_use]
     pub fn with_symbol_cache(mut self, enabled: bool) -> Self {
-        self.symbol_cache_enabled = enabled;
-        if !enabled {
-            self.symbol_cache = None;
-        }
+        self.symbol_cache = match (enabled, self.symbol_cache) {
+            (false, _) => SymbolCacheState::Disabled,
+            (true, SymbolCacheState::Disabled) => SymbolCacheState::Enabled(None),
+            (true, existing @ SymbolCacheState::Enabled(_)) => existing,
+        };
         self
     }
 
@@ -312,14 +317,16 @@ impl FrseEncoder {
     /// Call this between unrelated columns when pooling one `FrseEncoder` on a worker thread.
     #[inline]
     pub fn reset_cache(&mut self) {
-        self.symbol_cache = None;
+        if let SymbolCacheState::Enabled(slot) = &mut self.symbol_cache {
+            *slot = None;
+        }
     }
 
     /// Return whether cross-page in-memory `SymbolTable` caching is enabled.
     #[inline]
     #[must_use]
     pub const fn symbol_cache_enabled(&self) -> bool {
-        self.symbol_cache_enabled
+        matches!(self.symbol_cache, SymbolCacheState::Enabled(_))
     }
 
     /// Return the active [`CodecConfig`].
@@ -381,7 +388,10 @@ impl FrseEncoder {
         input: EncodeInput<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
-        let symbol_cache = self.symbol_cache_enabled.then_some(&mut self.symbol_cache);
+        let symbol_cache = match &mut self.symbol_cache {
+            SymbolCacheState::Enabled(slot) => Some(slot),
+            SymbolCacheState::Disabled => None,
+        };
         dispatch_encode_input!(input, |rows_source| encode_source_into(
             &rows_source,
             &self.config,
@@ -457,7 +467,7 @@ fn encode_source_into<'a>(
     rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
-    symbol_cache: Option<&mut Option<CachedSymbolTable>>,
+    symbol_cache: Option<&mut Option<Box<CachedSymbolTable>>>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     out.clear();
@@ -547,7 +557,7 @@ fn encode_framed_appending<'a>(
 /// Mutable framing + residual emission context for one `Framed` (`Delta16` or `Direct`) page.
 struct FramedEmitCtx<'a, 'b> {
     config: &'a CodecConfig,
-    symbol_cache: Option<&'b mut Option<CachedSymbolTable>>,
+    symbol_cache: Option<&'b mut Option<Box<CachedSymbolTable>>>,
     extra_flags: u16,
     skip_symbol: bool,
     scratch: &'b mut PageEncodeScratch,
@@ -632,7 +642,7 @@ impl FramedEmitCtx<'_, '_> {
         };
         let (emitted, pending) =
             self.emit_framed_residuals_into(residual_view, raw, false, deferred_radix, builder)?;
-        self.commit_pending_symbol(pending, builder.buf_mut());
+        self.commit_pending_symbol(pending, builder.buf());
         Ok(emitted)
     }
 
@@ -669,9 +679,9 @@ impl FramedEmitCtx<'_, '_> {
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
         }
         emit_row_lens_section(&row_out_offsets, &mut builder)?;
-        let aux_start = builder.begin_section(SLOT_AUX);
-        write_indexed_packed(prefix_lens.as_slice(), builder.buf_mut());
-        builder.finish_section(SLOT_AUX, aux_start)?;
+        let mut aux = builder.start_section(SLOT_AUX);
+        write_indexed_packed(prefix_lens.as_slice(), aux.buf_mut());
+        aux.finish()?;
 
         let allows_empty =
             !cp.is_empty() && exact_cp.allows_empty(rows.has_nulls(), self.config.store_validity());
@@ -810,7 +820,7 @@ impl FramedEmitCtx<'_, '_> {
             (em, pending, None)
         };
 
-        self.commit_pending_symbol(pending, builder.buf_mut());
+        self.commit_pending_symbol(pending, builder.buf());
         Ok(DirectPayloadResult::with_cp(emitted, used_cp))
     }
 
@@ -906,13 +916,13 @@ fn push_optional_validity<'a>(
         && (null_count as usize) < rows.len()
         && let Some(bitmap) = rows.validity_bitmap()
     {
-        let start = builder.begin_section(SLOT_VALIDITY);
-        if crate::util::bitmap::try_write_folded_validity(bitmap, rows.len(), builder.buf_mut()) {
-            builder.finish_section(SLOT_VALIDITY, start)?;
+        let mut sec = builder.start_section(SLOT_VALIDITY);
+        if crate::util::bitmap::try_write_folded_validity(bitmap, rows.len(), sec.buf_mut()) {
+            sec.finish()?;
             return Ok((null_count, true));
         }
-        builder.buf_mut().extend_from_slice(bitmap);
-        builder.finish_section(SLOT_VALIDITY, start)?;
+        sec.buf_mut().extend_from_slice(bitmap);
+        sec.finish()?;
     }
     Ok((null_count, false))
 }
@@ -922,9 +932,9 @@ fn emit_row_lens_section(
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<(), FrseError> {
     if row_out_offsets.len() > 1 {
-        let lens_start = builder.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_lens(row_out_offsets, builder.buf_mut());
-        builder.finish_section(SLOT_ROW_LENS, lens_start)?;
+        let mut sec = builder.start_section(SLOT_ROW_LENS);
+        write_indexed_packed_u32_lens(row_out_offsets, sec.buf_mut());
+        sec.finish()?;
     }
     Ok(())
 }
@@ -946,9 +956,9 @@ fn finish_zero_payload_appending<'a>(
         flags |= FLAG_FOLDED_VALIDITY;
     }
     if row_count > 0 {
-        let lens_start = builder.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_constant(0, row_count, builder.buf_mut());
-        builder.finish_section(SLOT_ROW_LENS, lens_start)?;
+        let mut sec = builder.start_section(SLOT_ROW_LENS);
+        write_indexed_packed_u32_constant(0, row_count, sec.buf_mut());
+        sec.finish()?;
     }
     builder.finish(BlockHeader::new(
         AnchorMode::Direct,
@@ -1039,7 +1049,7 @@ fn encode_whole_dictionary_into<'a>(
     );
     let (null_count, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
 
-    let dict_start = builder.begin_section(SLOT_DICT_PAGE);
+    let mut dict_sec = builder.start_section(SLOT_DICT_PAGE);
     emit_whole_dict_page_appending(
         DictPageInput {
             offsets: &anchor_offsets,
@@ -1049,13 +1059,13 @@ fn encode_whole_dictionary_into<'a>(
         },
         config,
         scratch,
-        builder.buf_mut(),
+        dict_sec.buf_mut(),
     )?;
-    builder.finish_section(SLOT_DICT_PAGE, dict_start)?;
+    dict_sec.finish()?;
 
-    let ids_start = builder.begin_section(SLOT_DICT_IDS);
-    mini_ids.write_indexed_wire(builder.buf_mut());
-    builder.finish_section(SLOT_DICT_IDS, ids_start)?;
+    let mut ids_sec = builder.start_section(SLOT_DICT_IDS);
+    mini_ids.write_indexed_wire(ids_sec.buf_mut());
+    ids_sec.finish()?;
 
     let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum());
     if folded_validity {

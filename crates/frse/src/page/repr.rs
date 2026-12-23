@@ -360,13 +360,20 @@ impl<'a> FrsePage<'a> {
             }),
             (None, _) => None,
         };
+        let validity = if self.has_nulls() {
+            match self.validity_bitmap() {
+                Some(bitmap) => WholeDictValidity::FlatBitmap(bitmap),
+                None => WholeDictValidity::Folded,
+            }
+        } else {
+            WholeDictValidity::AllValid
+        };
         Some(WholeDictView {
             dict_page: wd.dict_page(),
             dict_layout: wd.dict_layout,
             flat,
             ids,
-            validity: self.validity_bitmap(),
-            has_nulls: self.has_nulls(),
+            validity,
             row_count: self.row_count(),
         })
     }
@@ -509,6 +516,13 @@ pub(super) struct FlatDictRef<'a> {
     pub(super) payload_offset: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum WholeDictValidity<'a> {
+    AllValid,
+    FlatBitmap(&'a [u8]),
+    Folded,
+}
+
 /// Zero-copy dictionary and ID view for [`AnchorMode::WholeDictionary`] pages.
 ///
 /// Exposes [`Self::flat_bytes_range`] relative to the start of the full [`FrsePage`] wire buffer
@@ -521,8 +535,7 @@ pub struct WholeDictView<'a> {
     pub(super) dict_layout: FramedLayout,
     pub(super) flat: Option<FlatDictRef<'a>>,
     pub(super) ids: MiniBlockIdsView<'a>,
-    validity: Option<&'a [u8]>,
-    has_nulls: bool,
+    validity: WholeDictValidity<'a>,
     pub(super) row_count: u32,
 }
 
@@ -738,7 +751,7 @@ impl<'a> WholeDictView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn has_nulls(&self) -> bool {
-        self.has_nulls
+        !matches!(self.validity, WholeDictValidity::AllValid)
     }
 
     /// Optional raw flat Arrow-compatible LSB-first validity bitmap (`None` when non-nullable or
@@ -747,7 +760,10 @@ impl<'a> WholeDictView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn validity_bitmap(&self) -> Option<&'a [u8]> {
-        self.validity
+        match self.validity {
+            WholeDictValidity::FlatBitmap(bitmap) => Some(bitmap),
+            WholeDictValidity::AllValid | WholeDictValidity::Folded => None,
+        }
     }
 
     /// `O(1)` dictionary ID lookup for `row_id`.

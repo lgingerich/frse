@@ -288,18 +288,19 @@ fn emit_radix_sections_into<'a>(
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let cp = builder.checkpoint();
-    let meta_start = builder.begin_section(SLOT_RADIX_META);
-    write_meta(builder.buf_mut());
-    builder.finish_section(SLOT_RADIX_META, meta_start)?;
+    let mut meta_sec = builder.start_section(SLOT_RADIX_META);
+    write_meta(meta_sec.buf_mut());
+    meta_sec.finish()?;
 
-    let res_start = builder.begin_section(SLOT_RESIDUALS);
+    let mut res_sec = builder.start_section(SLOT_RESIDUALS);
     let Some(exceptions) =
-        encode_with_pfor_exceptions_into(rows, sizes, builder.buf_mut(), try_encode_row)
+        encode_with_pfor_exceptions_into(rows, sizes, res_sec.buf_mut(), try_encode_row)
     else {
+        drop(res_sec);
         builder.rollback(cp);
         return Ok(None);
     };
-    builder.finish_section(SLOT_RESIDUALS, res_start)?;
+    res_sec.finish()?;
 
     if meta.assert_no_exceptions {
         assert!(
@@ -310,9 +311,9 @@ fn emit_radix_sections_into<'a>(
     let has_exceptions = exceptions.is_some();
     let exc_ascii = exceptions.as_deref().is_none_or(RadixExceptions::is_ascii);
     if let Some(ex) = exceptions {
-        let exc_start = builder.begin_section(SLOT_EXCEPTIONS);
-        ex.write_wire(builder.buf_mut());
-        builder.finish_section(SLOT_EXCEPTIONS, exc_start)?;
+        let mut exc_sec = builder.start_section(SLOT_EXCEPTIONS);
+        ex.write_wire(exc_sec.buf_mut());
+        exc_sec.finish()?;
     }
     Ok(Some(EmittedResidual::new(
         meta.mode,
@@ -840,14 +841,14 @@ pub(super) struct PendingSymbolCache {
 }
 
 impl PendingSymbolCache {
-    pub(super) fn commit(self, slot: &mut Option<CachedSymbolTable>, wire_buf: &[u8]) {
+    pub(super) fn commit(self, slot: &mut Option<Box<CachedSymbolTable>>, wire_buf: &[u8]) {
         let table_wire = wire_buf[self.sym_start..self.sym_start + self.sym_len].to_vec();
-        *slot = Some(CachedSymbolTable::from_trained(
+        *slot = Some(Box::new(CachedSymbolTable::from_trained(
             self.symbol_table,
             table_wire,
             self.combined_wire,
             self.raw_bytes,
-        ));
+        )));
     }
 }
 
@@ -855,7 +856,7 @@ impl PendingSymbolCache {
 pub(super) struct SymbolEmitCtx<'a> {
     pub(super) config: &'a CodecConfig,
     pub(super) scratch: &'a mut PageEncodeScratch,
-    pub(super) cache: Option<&'a mut Option<CachedSymbolTable>>,
+    pub(super) cache: Option<&'a mut Option<Box<CachedSymbolTable>>>,
     pub(super) allow_long_prefixes: bool,
     pub(super) skip_symbol: bool,
 }
@@ -906,24 +907,25 @@ fn emit_symbol_residual_section_inner(
     builder: &mut WireBlockBuilder<'_>,
     encode_stream: impl FnOnce(&mut Vec<u32>, &mut Vec<u8>),
 ) -> Result<Option<usize>, FrseError> {
-    let res_start = builder.begin_section(SLOT_RESIDUALS);
-    builder.buf_mut().extend_from_slice(&0u32.to_le_bytes());
-    let stream_start = builder.buf_mut().len();
-    encode_stream(token_offsets, builder.buf_mut());
-    let stream_len = builder.buf_mut().len() - stream_start;
+    let mut sec = builder.start_section(SLOT_RESIDUALS);
+    let res_start = sec.start();
+    sec.buf_mut().extend_from_slice(&0u32.to_le_bytes());
+    let stream_start = sec.buf_mut().len();
+    encode_stream(token_offsets, sec.buf_mut());
+    let stream_len = sec.buf_mut().len() - stream_start;
     if prefix_wire.saturating_add(4).saturating_add(stream_len) >= ceiling_wire {
         return Ok(None);
     }
     let stream_len_u32 = u32::try_from(stream_len).map_err(|_| FrseError::LimitExceeded {
         detail: "wire section exceeds 4 GiB limit",
     })?;
-    builder.buf_mut()[res_start..res_start + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
-    crate::util::tok_index::write_symbol_tok_index(token_offsets, builder.buf_mut());
-    let res_len = builder.buf_mut().len() - res_start;
+    sec.buf_mut()[res_start..res_start + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
+    crate::util::tok_index::write_symbol_tok_index(token_offsets, sec.buf_mut());
+    let res_len = sec.len();
     if prefix_wire.saturating_add(res_len) >= ceiling_wire {
         return Ok(None);
     }
-    builder.finish_section(SLOT_RESIDUALS, res_start)?;
+    sec.finish()?;
     Ok(Some(prefix_wire + res_len))
 }
 
@@ -938,13 +940,14 @@ fn emit_symbol_sections_direct<'a>(
     token_offsets: &mut Vec<u32>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<(usize, usize, usize)>, FrseError> {
-    let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
-    symbol_table.write_wire(builder.buf_mut());
-    let sym_len = builder.buf_mut().len() - sym_start;
+    let mut sym_sec = builder.start_section(SLOT_SYMBOL_TABLE);
+    let sym_start = sym_sec.start();
+    symbol_table.write_wire(sym_sec.buf_mut());
+    let sym_len = sym_sec.len();
     if sym_len >= ceiling_wire {
         return Ok(None);
     }
-    builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
+    sym_sec.finish()?;
     let Some(combined) = emit_symbol_residual_section(
         residuals.len(),
         sym_len,
@@ -1006,9 +1009,7 @@ impl SymbolEmitCtx<'_> {
         if !cached.encoder.covers_rows(residuals) {
             return Ok(None);
         }
-        let sym_start = builder.begin_section(SLOT_SYMBOL_TABLE);
-        builder.buf_mut().extend_from_slice(&cached.table_wire);
-        builder.finish_section(SLOT_SYMBOL_TABLE, sym_start)?;
+        builder.push_section(SLOT_SYMBOL_TABLE, &cached.table_wire)?;
         let allow_lp = self.allow_long_prefixes;
         let combined = emit_symbol_residual_section(
             residuals.len(),
@@ -1329,14 +1330,15 @@ pub(super) fn emit_raw_into<'a>(
     if total_residual_bytes == 0 {
         return Ok(EmittedResidual::new(ResidualMode::Raw, false, true));
     }
-    let res_start = builder.begin_section(SLOT_RESIDUALS);
+    let mut sec = builder.start_section(SLOT_RESIDUALS);
+    let res_start = sec.start();
     let row_count = residuals.len();
     let dir_bytes = if raw_group_offsets {
         wire_cost::group_offsets_wire_len(row_count)
     } else {
         0
     };
-    let buf = builder.buf_mut();
+    let buf = sec.buf_mut();
     buf.reserve(dir_bytes + total_residual_bytes);
     if raw_group_offsets {
         buf.resize(res_start + dir_bytes, 0);
@@ -1361,7 +1363,7 @@ pub(super) fn emit_raw_into<'a>(
         }
     });
     assert_eq!(data_written, total_residual_bytes, "Raw keeps every byte");
-    builder.finish_section(SLOT_RESIDUALS, res_start)?;
+    sec.finish()?;
     Ok(EmittedResidual::new(ResidualMode::Raw, false, all_ascii))
 }
 

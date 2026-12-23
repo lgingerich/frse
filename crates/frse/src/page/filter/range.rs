@@ -220,38 +220,39 @@ fn resolve_zero_token_lanes(
 
 #[derive(Clone, Copy)]
 enum ZeroTokAction {
-    Fixed(bool),
-    CheckLen {
-        empty_matches: bool,
-        exact_cp_matches: bool,
-    },
+    AlwaysReject,
+    AlwaysAccept,
+    EmptyOnly,
+    ExactCpOnly,
 }
 
 impl ZeroTokAction {
     #[inline]
     fn new(cp_len: u32, allows_empty: bool, empty_matches: bool, exact_cp_matches: bool) -> Self {
         if cp_len > 0 && allows_empty && empty_matches != exact_cp_matches {
-            Self::CheckLen {
-                empty_matches,
-                exact_cp_matches,
-            }
-        } else {
-            Self::Fixed(if cp_len == 0 {
-                empty_matches
+            if empty_matches {
+                Self::EmptyOnly
             } else {
-                exact_cp_matches
-            })
+                Self::ExactCpOnly
+            }
+        } else if (cp_len == 0 && empty_matches) || (cp_len > 0 && exact_cp_matches) {
+            Self::AlwaysAccept
+        } else {
+            Self::AlwaysReject
         }
     }
 
     #[inline]
-    fn allows_all_reject_skip(self) -> bool {
+    const fn allows_all_reject_skip(self) -> bool {
+        matches!(self, Self::AlwaysReject)
+    }
+
+    #[inline]
+    const fn check_len_outcomes(self) -> Option<(bool, bool)> {
         match self {
-            Self::Fixed(m) => !m,
-            Self::CheckLen {
-                empty_matches,
-                exact_cp_matches,
-            } => !empty_matches && !exact_cp_matches,
+            Self::EmptyOnly => Some((true, false)),
+            Self::ExactCpOnly => Some((false, true)),
+            Self::AlwaysReject | Self::AlwaysAccept => None,
         }
     }
 }
@@ -285,8 +286,11 @@ fn scan_symbol_range_verdicts<const IS_U8: bool, V: Copy>(
                 undecided |= und << lane;
             } else {
                 match zero_action {
-                    ZeroTokAction::Fixed(m) => bits |= u64::from(m) << lane,
-                    ZeroTokAction::CheckLen { .. } => zero_mask |= 1u64 << lane,
+                    ZeroTokAction::AlwaysReject => {}
+                    ZeroTokAction::AlwaysAccept => bits |= 1u64 << lane,
+                    ZeroTokAction::EmptyOnly | ZeroTokAction::ExactCpOnly => {
+                        zero_mask |= 1u64 << lane;
+                    }
                 }
             }
         };
@@ -302,18 +306,9 @@ fn scan_symbol_range_verdicts<const IS_U8: bool, V: Copy>(
             }
         }
         if zero_mask != 0
-            && let ZeroTokAction::CheckLen {
-                empty_matches,
-                exact_cp_matches,
-            } = zero_action
+            && let Some(outcomes) = zero_action.check_len_outcomes()
         {
-            bits |= resolve_zero_token_lanes(
-                lens,
-                g,
-                zero_mask,
-                (empty_matches, exact_cp_matches),
-                &mut rlen_buf,
-            );
+            bits |= resolve_zero_token_lanes(lens, g, zero_mask, outcomes, &mut rlen_buf);
         }
         while undecided != 0 {
             let lane = undecided.trailing_zeros() as usize;
@@ -384,24 +379,18 @@ fn scan_symbol_range_no_verdicts(
                 }
             } else {
                 match zero_action {
-                    ZeroTokAction::Fixed(m) => bits |= u64::from(m) << lane,
-                    ZeroTokAction::CheckLen { .. } => zero_mask |= 1u64 << lane,
+                    ZeroTokAction::AlwaysReject => {}
+                    ZeroTokAction::AlwaysAccept => bits |= 1u64 << lane,
+                    ZeroTokAction::EmptyOnly | ZeroTokAction::ExactCpOnly => {
+                        zero_mask |= 1u64 << lane;
+                    }
                 }
             }
         }
         if zero_mask != 0
-            && let ZeroTokAction::CheckLen {
-                empty_matches,
-                exact_cp_matches,
-            } = zero_action
+            && let Some(outcomes) = zero_action.check_len_outcomes()
         {
-            bits |= resolve_zero_token_lanes(
-                lens,
-                g,
-                zero_mask,
-                (empty_matches, exact_cp_matches),
-                &mut rlen_buf,
-            );
+            bits |= resolve_zero_token_lanes(lens, g, zero_mask, outcomes, &mut rlen_buf);
         }
         *out_word = bits;
     }

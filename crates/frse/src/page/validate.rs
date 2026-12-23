@@ -1309,13 +1309,13 @@ mod tests {
         if let Some(cp_bytes) = cp {
             wb.push_section(SLOT_CONST_PREFIX, cp_bytes).expect("cp");
         }
-        let ls = wb.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed(row_lens, wb.buf_mut());
-        wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+        let mut ls = wb.start_section(SLOT_ROW_LENS);
+        write_indexed_packed(row_lens, ls.buf_mut());
+        ls.finish().expect("lens");
         if let Some(plens) = aux_plens {
-            let ax = wb.begin_section(SLOT_AUX);
-            write_indexed_packed(plens, wb.buf_mut());
-            wb.finish_section(SLOT_AUX, ax).expect("aux");
+            let mut ax = wb.start_section(SLOT_AUX);
+            write_indexed_packed(plens, ax.buf_mut());
+            ax.finish().expect("aux");
         }
         wb.push_section(SLOT_RESIDUALS, residuals).expect("res");
         let total: u32 = row_lens.iter().sum();
@@ -1397,9 +1397,9 @@ mod tests {
         let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 3);
         wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)
             .expect("table");
-        let ls = wb.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed([row_len].as_slice(), wb.buf_mut());
-        wb.finish_section(SLOT_ROW_LENS, ls).expect("lens");
+        let mut ls = wb.start_section(SLOT_ROW_LENS);
+        write_indexed_packed([row_len].as_slice(), ls.buf_mut());
+        ls.finish().expect("lens");
         wb.push_section(SLOT_RESIDUALS, &res_wire).expect("res");
         wb.finish(BlockHeader::new(
             AnchorMode::Direct,
@@ -1475,11 +1475,9 @@ mod tests {
         // validate in O(1) time without iterating `u32::MAX` rows.
         let mut out = Vec::new();
         let mut builder = WireBlockBuilder::new_in(&mut out, 64, 1);
-        let start = builder.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_constant(0, u32::MAX as usize, builder.buf_mut());
-        builder
-            .finish_section(SLOT_ROW_LENS, start)
-            .expect("write row_lens");
+        let mut sec = builder.start_section(SLOT_ROW_LENS);
+        write_indexed_packed_u32_constant(0, u32::MAX as usize, sec.buf_mut());
+        sec.finish().expect("write row_lens");
         builder
             .finish(BlockHeader::new(
                 AnchorMode::Direct,

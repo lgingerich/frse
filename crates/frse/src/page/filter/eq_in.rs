@@ -228,13 +228,11 @@ fn try_scan_symbol_eq_lex(
     if table.has_present_bytes() && !table.present_bytes().covers(body_needle, false) {
         return true;
     }
-    let plan = table.build_lex_eq_plan(body_needle);
-    if plan.is_empty() {
-        return true;
-    }
-    if plan.overflowed() {
-        return false;
-    }
+    let plan = match table.build_lex_eq_plan(body_needle) {
+        crate::codecs::symbol::LexPlan::Empty => return true,
+        crate::codecs::symbol::LexPlan::Overflowed => return false,
+        crate::codecs::symbol::LexPlan::Ready(plan) => plan,
+    };
     let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
     match table.width() {
         SymbolWidth::U8 => {

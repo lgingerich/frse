@@ -1635,17 +1635,18 @@ impl SymbolTable {
     ///
     /// Sound for arbitrary valid (including non-greedy/untrusted) token streams: collects every
     /// body and `LongPrefix` symbol whose phrase is a prefix of `needle`.
-    pub(crate) fn build_lex_eq_plan(&self, needle: &[u8]) -> LexEqPlan {
+    pub(crate) fn build_lex_eq_plan(&self, needle: &[u8]) -> LexPlan<LexEqPlan> {
         let mut plan = LexEqPlan::empty();
         if needle.is_empty() || self.body_count == 0 {
-            return plan;
+            return LexPlan::Empty;
         }
+        let mut overflowed = false;
         let mut col = LexPrefixCollector {
             exact_tok: &mut plan.exact_tok,
             out: &mut plan.prefix_toks,
             out_len: &mut plan.prefix_len,
             out_mask: &mut plan.prefix_mask,
-            overflowed: &mut plan.overflowed,
+            overflowed: &mut overflowed,
         };
         let body_count = usize::from(self.body_count);
         let body_cap = needle.len().min(usize::from(super::PHRASE_LEN_MAX));
@@ -1667,15 +1668,21 @@ impl SymbolTable {
                 &mut col,
             );
         }
-        plan
+        if overflowed {
+            LexPlan::Overflowed
+        } else if plan.exact_tok == u16::MAX && plan.prefix_len == 0 {
+            LexPlan::Empty
+        } else {
+            LexPlan::Ready(plan)
+        }
     }
 
     /// Build a zero-allocation `O(log M)` first-token `starts_with` plan on a strictly lex-sorted
     /// dictionary (`FLAG_LEX_SORTED_SYMS`).
-    pub(crate) fn build_lex_prefix_plan(&self, prefix: &[u8]) -> LexPrefixPlan {
+    pub(crate) fn build_lex_prefix_plan(&self, prefix: &[u8]) -> LexPlan<LexPrefixPlan> {
         let mut plan = LexPrefixPlan::empty();
         if prefix.is_empty() || self.body_count == 0 {
-            return plan;
+            return LexPlan::Empty;
         }
         let body_count = usize::from(self.body_count);
         if prefix.len() <= usize::from(super::PHRASE_LEN_MAX)
@@ -1692,6 +1699,7 @@ impl SymbolTable {
             plan.lp_accept_lo = self.body_count + narrow::<u16, _>(lo);
             plan.lp_accept_hi = self.body_count + narrow::<u16, _>(hi);
         }
+        let mut overflowed = false;
         let mut ignored_exact = u16::MAX;
         if prefix.len() > 1 {
             let mut col = LexPrefixCollector {
@@ -1699,7 +1707,7 @@ impl SymbolTable {
                 out: &mut plan.undecided_toks,
                 out_len: &mut plan.undecided_len,
                 out_mask: &mut plan.undecided_mask,
-                overflowed: &mut plan.overflowed,
+                overflowed: &mut overflowed,
             };
             let strict_body = (prefix.len() - 1).min(usize::from(super::PHRASE_LEN_MAX));
             collect_lex_prefixes(
@@ -1720,7 +1728,34 @@ impl SymbolTable {
                 );
             }
         }
-        plan
+        if overflowed {
+            LexPlan::Overflowed
+        } else if plan.body_accept_lo > plan.body_accept_hi
+            && plan.lp_accept_lo > plan.lp_accept_hi
+            && plan.undecided_len == 0
+        {
+            LexPlan::Empty
+        } else {
+            LexPlan::Ready(plan)
+        }
+    }
+}
+
+/// Outcome of building a zero-allocation `O(log M)` lex-sorted first-token plan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LexPlan<T> {
+    /// No dictionary token can match or prefix the query (page can be pruned / rejected).
+    Empty,
+    /// More than 24 candidate prefix tokens matched; fall back to full verdict table.
+    Overflowed,
+    /// Ready to classify first tokens directly via `classify_tok0`.
+    Ready(T),
+}
+
+impl<T> LexPlan<T> {
+    #[inline(always)]
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
     }
 }
 
@@ -1731,7 +1766,6 @@ pub(crate) struct LexEqPlan {
     prefix_mask: u64,
     prefix_toks: [u16; 24],
     prefix_len: u8,
-    overflowed: bool,
 }
 
 impl LexEqPlan {
@@ -1742,18 +1776,7 @@ impl LexEqPlan {
             prefix_mask: 0,
             prefix_toks: [u16::MAX; 24],
             prefix_len: 0,
-            overflowed: false,
         }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.exact_tok == u16::MAX && self.prefix_len == 0 && !self.overflowed
-    }
-
-    #[inline(always)]
-    pub(crate) const fn overflowed(&self) -> bool {
-        self.overflowed
     }
 
     #[inline(always)]
@@ -1785,7 +1808,6 @@ pub(crate) struct LexPrefixPlan {
     undecided_mask: u64,
     undecided_toks: [u16; 24],
     undecided_len: u8,
-    overflowed: bool,
 }
 
 impl LexPrefixPlan {
@@ -1799,21 +1821,7 @@ impl LexPrefixPlan {
             undecided_mask: 0,
             undecided_toks: [u16::MAX; 24],
             undecided_len: 0,
-            overflowed: false,
         }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.body_accept_lo > self.body_accept_hi
-            && self.lp_accept_lo > self.lp_accept_hi
-            && self.undecided_len == 0
-            && !self.overflowed
-    }
-
-    #[inline(always)]
-    pub(crate) const fn overflowed(&self) -> bool {
-        self.overflowed
     }
 
     #[inline(always)]
