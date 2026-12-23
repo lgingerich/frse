@@ -333,13 +333,19 @@ pub(super) struct BlockHeader {
     pub(super) total_raw_bytes: u32,
 }
 
+macro_rules! flag_getters {
+    ($($name:ident => $bit:ident),* $(,)?) => {
+        $(
+            #[inline(always)]
+            #[must_use]
+            pub(super) const fn $name(self) -> bool {
+                (self.flags & $bit) != 0
+            }
+        )*
+    };
+}
+
 impl BlockHeader {
-    /// Construct a `BlockHeader` from its modes, boolean flag bits (`FLAG_HAS_NULLS`,
-    /// `FLAG_ALL_NULL`, `FLAG_HAS_EXCEPTIONS`, `FLAG_ALL_ASCII`, `FLAG_HAS_CHECKSUM`,
-    /// `FLAG_HAS_CONST_PREFIX`, `FLAG_SORTED_UNIQUE`,
-    /// `FLAG_CONST_PREFIX_ALLOWS_EMPTY`), row count, and total uncompressed byte count.
-    ///
-    /// `section_mask` is populated automatically by [`WireBlockBuilder::finish`].
     #[inline]
     #[must_use]
     pub(super) const fn new(
@@ -355,12 +361,11 @@ impl BlockHeader {
             AnchorMode::Direct => 0,
         };
         let mode_bits = anchor_bits | ((residual_mode as u16) << FLAG_RESIDUAL_SHIFT);
-        let flags = mode_bits | (extra_flags & !FLAG_MODE_MASK);
         Self {
             section_mask: 0,
             anchor_mode,
             residual_mode,
-            flags,
+            flags: mode_bits | (extra_flags & !FLAG_MODE_MASK),
             num_rows,
             total_raw_bytes,
         }
@@ -374,36 +379,6 @@ impl BlockHeader {
 
     #[inline(always)]
     #[must_use]
-    pub(super) const fn has_nulls(self) -> bool {
-        (self.flags & FLAG_HAS_NULLS) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn all_null(self) -> bool {
-        (self.flags & FLAG_ALL_NULL) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn has_exceptions(self) -> bool {
-        (self.flags & FLAG_HAS_EXCEPTIONS) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn all_ascii(self) -> bool {
-        (self.flags & FLAG_ALL_ASCII) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn has_checksum(self) -> bool {
-        (self.flags & FLAG_HAS_CHECKSUM) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
     pub(super) const fn checksum_bytes(self) -> usize {
         if self.has_checksum() {
             CHECKSUM_BYTES
@@ -412,34 +387,17 @@ impl BlockHeader {
         }
     }
 
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn has_const_prefix(self) -> bool {
-        (self.flags & FLAG_HAS_CONST_PREFIX) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn sorted_unique(self) -> bool {
-        (self.flags & FLAG_SORTED_UNIQUE) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn const_prefix_allows_empty(self) -> bool {
-        (self.flags & FLAG_CONST_PREFIX_ALLOWS_EMPTY) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn is_constant(self) -> bool {
-        (self.flags & FLAG_CONSTANT) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn folded_validity(self) -> bool {
-        (self.flags & FLAG_FOLDED_VALIDITY) != 0
+    flag_getters! {
+        has_nulls => FLAG_HAS_NULLS,
+        all_null => FLAG_ALL_NULL,
+        has_exceptions => FLAG_HAS_EXCEPTIONS,
+        all_ascii => FLAG_ALL_ASCII,
+        has_checksum => FLAG_HAS_CHECKSUM,
+        has_const_prefix => FLAG_HAS_CONST_PREFIX,
+        sorted_unique => FLAG_SORTED_UNIQUE,
+        const_prefix_allows_empty => FLAG_CONST_PREFIX_ALLOWS_EMPTY,
+        is_constant => FLAG_CONSTANT,
+        folded_validity => FLAG_FOLDED_VALIDITY,
     }
 
     /// Encode this header and its compact section-length directory into `out[..header_and_dir_bytes]`.
@@ -564,35 +522,6 @@ impl FramedLayout {
             + self.header.checksum_bytes()
             + (SectionSpan::opt_len(self.const_prefix) as usize)
             + tables
-    }
-
-    /// Total byte length across all present section spans in this framed layout.
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn total_section_bytes(self) -> u64 {
-        let aux = SectionSpan::opt_len(self.delta16_prefix_lens) as u64;
-        let res = match self.residuals {
-            ResidualLayout::Empty => 0,
-            ResidualLayout::Raw { payload } => payload.len as u64,
-            ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } => (symbol_table.len as u64) + (payload.len as u64),
-            ResidualLayout::Radix {
-                meta,
-                exceptions,
-                payload,
-                ..
-            } => {
-                (meta.len as u64) + (SectionSpan::opt_len(exceptions) as u64) + (payload.len as u64)
-            }
-            ResidualLayout::RowLz { payload } => payload.len as u64,
-        };
-        (SectionSpan::opt_len(self.validity) as u64)
-            + (SectionSpan::opt_len(self.const_prefix) as u64)
-            + aux
-            + (self.row_lens.len as u64)
-            + res
     }
 }
 
@@ -737,26 +666,6 @@ impl ValidatedLayout {
             Self::Framed(layout) => layout.fixed_overhead_bytes(),
         }
     }
-
-    /// Total byte length across all present section spans in this layout.
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn total_section_bytes(self) -> u64 {
-        match self {
-            Self::WholeDictionary {
-                validity,
-                dict_page,
-                ids,
-                ..
-            } => {
-                (SectionSpan::opt_len(validity) as u64) + (dict_page.len as u64) + (ids.len as u64)
-            }
-            Self::Constant {
-                validity, value, ..
-            } => (SectionSpan::opt_len(validity) as u64) + (value.len as u64),
-            Self::Framed(layout) => layout.total_section_bytes(),
-        }
-    }
 }
 
 #[inline]
@@ -830,81 +739,56 @@ fn parse_header(bytes: &[u8]) -> Result<BlockHeader, FrseError> {
     Ok(header)
 }
 
-fn validate_constant_header(header: BlockHeader) -> Result<(), FrseError> {
-    if header.num_rows == 0
-        || header.all_null()
-        || header.anchor_mode != AnchorMode::Direct
-        || header.residual_mode != ResidualMode::Empty
-        || !header.has_const_prefix()
-        || header.sorted_unique()
-        || header.const_prefix_allows_empty()
-        || header.has_exceptions()
-    {
-        return Err(FrseError::InvalidHeader);
-    }
-    Ok(())
-}
-
 fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
-    let residual_mode = header.residual_mode;
-    if (header.flags & FLAG_RESERVED_MASK) != 0 {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.all_null() && !header.has_nulls() {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.num_rows == 0
+    let rm = header.residual_mode;
+    let empty_bad = header.num_rows == 0
         && (header.has_nulls()
             || header.all_null()
             || header.total_raw_bytes != 0
             || !header.all_ascii()
-            || residual_mode != ResidualMode::Empty)
-    {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.all_null()
-        && (header.total_raw_bytes != 0
+            || rm != ResidualMode::Empty);
+    let all_null_bad = header.all_null()
+        && (!header.has_nulls()
+            || header.total_raw_bytes != 0
             || !header.all_ascii()
-            || residual_mode != ResidualMode::Empty)
-    {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.has_exceptions() && !is_radix_mode(residual_mode) {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.folded_validity() && (!header.has_nulls() || header.all_null()) {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.const_prefix_allows_empty() && !header.has_const_prefix() {
+            || rm != ResidualMode::Empty);
+    let flags_bad = (header.flags & FLAG_RESERVED_MASK) != 0
+        || (header.has_exceptions() && !is_radix_mode(rm))
+        || (header.folded_validity() && (!header.has_nulls() || header.all_null()))
+        || (header.const_prefix_allows_empty() && !header.has_const_prefix());
+    if empty_bad || all_null_bad || flags_bad {
         return Err(FrseError::InvalidHeader);
     }
     if header.is_constant() {
-        return validate_constant_header(header);
+        let const_bad = header.num_rows == 0
+            || header.all_null()
+            || header.anchor_mode != AnchorMode::Direct
+            || rm != ResidualMode::Empty
+            || !header.has_const_prefix()
+            || header.sorted_unique()
+            || header.const_prefix_allows_empty()
+            || header.has_exceptions();
+        return if const_bad {
+            Err(FrseError::InvalidHeader)
+        } else {
+            Ok(())
+        };
     }
-    match header.anchor_mode {
+    let mode_bad = match header.anchor_mode {
         AnchorMode::WholeDictionary => {
-            if residual_mode != ResidualMode::Empty
-                || header.has_const_prefix()
-                || header.sorted_unique()
-                || header.const_prefix_allows_empty()
-            {
-                return Err(FrseError::InvalidHeader);
-            }
+            rm != ResidualMode::Empty || header.has_const_prefix() || header.sorted_unique()
         }
         AnchorMode::Direct | AnchorMode::Delta16 => {
-            let is_delta16 = header.anchor_mode == AnchorMode::Delta16;
-            if is_delta16 && residual_mode == ResidualMode::Empty {
-                return Err(FrseError::InvalidHeader);
-            }
-            if header.has_const_prefix() && residual_mode == ResidualMode::Empty {
-                return Err(FrseError::InvalidHeader);
-            }
-            if header.sorted_unique() && header.has_nulls() {
-                return Err(FrseError::InvalidHeader);
-            }
+            (header.anchor_mode == AnchorMode::Delta16 && rm == ResidualMode::Empty)
+                || (header.has_const_prefix() && rm == ResidualMode::Empty)
+                || (header.sorted_unique() && header.has_nulls())
         }
+    };
+    if mode_bad {
+        Err(FrseError::InvalidHeader)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn parse_and_validate_dir(
@@ -1886,7 +1770,7 @@ mod kani_proofs {
         kani::assume(len <= bytes.len());
         let slice = &bytes[..len];
         if let Ok(layout) = ValidatedLayout::parse(slice) {
-            assert!(layout.total_section_bytes() <= len as u64);
+            assert!(layout.header().header_and_dir_bytes() <= len);
             if let Some(v) = layout.validity() {
                 assert!((v.offset as usize) + (v.len as usize) <= len);
             }

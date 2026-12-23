@@ -81,13 +81,6 @@ pub(crate) struct RowLzPayloadView<'a> {
     comp_lens: IndexedPackedU32<'a>,
 }
 
-impl<'a> RowLzPayloadView<'a> {
-    #[inline(always)]
-    pub(crate) const fn comp_lens(&self) -> IndexedPackedU32<'a> {
-        self.comp_lens
-    }
-}
-
 struct RowLzSectionParts<'a> {
     dict: &'a [u8],
     stream: &'a [u8],

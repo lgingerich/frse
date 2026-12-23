@@ -367,9 +367,6 @@ impl Alphabet64 {
 /// Uniform interface over fixed-width packed alphabets ([`Alphabet16`] at 4 bits/char and
 /// [`Alphabet64`] at 6 bits/char) for shared scalar query and first-byte inspection paths.
 pub(crate) trait PackedAlphabet {
-    /// Decode the single byte at logical character index `char_index` from a packed row payload.
-    fn byte_at_index(&self, compressed: &[u8], char_index: usize) -> u8;
-
     /// Packed bytes holding the first `char_count` characters of a row.
     fn packed_len(char_count: usize) -> usize;
 
@@ -379,11 +376,6 @@ pub(crate) trait PackedAlphabet {
 }
 
 impl PackedAlphabet for Alphabet16 {
-    #[inline(always)]
-    fn byte_at_index(&self, compressed: &[u8], char_index: usize) -> u8 {
-        self.byte_at(compressed, char_index)
-    }
-
     #[inline(always)]
     fn packed_len(char_count: usize) -> usize {
         char_count.div_ceil(2)
@@ -396,11 +388,6 @@ impl PackedAlphabet for Alphabet16 {
 }
 
 impl PackedAlphabet for Alphabet64 {
-    #[inline(always)]
-    fn byte_at_index(&self, compressed: &[u8], char_index: usize) -> u8 {
-        self.byte_at(compressed, char_index)
-    }
-
     #[inline(always)]
     fn packed_len(char_count: usize) -> usize {
         (char_count * 6).div_ceil(8)

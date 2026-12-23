@@ -32,14 +32,6 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
         });
     }
 
-    let body_len = bytes.len() - header.checksum_bytes();
-    let expected_payload_bytes = (body_len - header.header_and_dir_bytes()) as u64;
-    if layout.total_section_bytes() != expected_payload_bytes {
-        return Err(FrseError::CorruptBlock {
-            detail: "section directory does not exactly cover wire body",
-        });
-    }
-
     let page = FrsePage {
         bytes,
         layout,
@@ -145,9 +137,6 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
 
     let dict_row_lens = wd.dict_row_lens()?;
     let validity = wd.page.page_validity();
-    if let Some(entry_len) = dict_row_lens.constant_value() {
-        return validate_whole_dictionary_const_len(header, validity, entry_len);
-    }
     let mut dict_lens = Vec::with_capacity(dict_count as usize);
     for_each_packed_range_chunk(dict_row_lens, 0..dict_count as usize, |chunk| {
         dict_lens.extend_from_slice(chunk);
@@ -184,36 +173,6 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
     Ok(())
 }
 
-fn validate_whole_dictionary_const_len(
-    header: crate::page::layout::BlockHeader,
-    validity: crate::page::repr::PageValidity<'_>,
-    entry_len: u32,
-) -> Result<(), FrseError> {
-    let valid_count: u64 = match validity {
-        crate::page::repr::PageValidity::AllValid => u64::from(header.num_rows),
-        _ => {
-            if header.num_rows > 0 && entry_len != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "NULL row in WholeDictionary must reference empty anchor",
-                });
-            }
-            0
-        }
-    };
-    let running_bytes =
-        valid_count
-            .checked_mul(u64::from(entry_len))
-            .ok_or(FrseError::CorruptBlock {
-                detail: "WholeDictionary decoded byte sum exceeds header total_raw_bytes",
-            })?;
-    if running_bytes != u64::from(header.total_raw_bytes) {
-        return Err(FrseError::CorruptBlock {
-            detail: "WholeDictionary decoded byte sum does not match header total_raw_bytes",
-        });
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 struct ValidatedFramed<'a> {
     fp: FramedPage<'a>,
@@ -241,25 +200,6 @@ impl<'a> ValidatedFramed<'a> {
         let cp_len = self.cp_len();
         let allows_empty = self.fp.layout.header.const_prefix_allows_empty();
         let is_delta16 = self.prefix_lens.is_some();
-        if let Some(const_row_len) = self.row_lens.constant_value()
-            && !is_delta16
-        {
-            match validity {
-                crate::page::repr::PageValidity::AllNull => {
-                    validate_zero_len_row(false, const_row_len, 0, cp_len, allows_empty)?;
-                    return Ok(0);
-                }
-                crate::page::repr::PageValidity::AllValid => {
-                    if const_row_len == 0 {
-                        validate_zero_len_row(true, 0, 0, cp_len, allows_empty)?;
-                        return Ok(0);
-                    }
-                    let body_len = compute_framed_body_len(const_row_len, cp_len)?;
-                    return Ok(u64::from(body_len) * (num_rows as u64));
-                }
-                _ => {}
-            }
-        }
         let mut total_residual_bytes = 0u64;
         let mut gbuf = GroupLens::new();
         for group_index in 0..self.row_lens.group_count() {
@@ -330,13 +270,6 @@ impl<'a> ValidatedFramed<'a> {
         }
         let lz_view =
             RowLzPayloadView::validate_header(self.fp.slice(payload), self.fp.num_rows())?;
-        if self.row_lens.constant_value() == Some(0)
-            && lz_view.comp_lens().constant_value() == Some(0)
-        {
-            // Every row has `row_len == 0` (`res_len == 0`) and empty compressed span (`0..0`),
-            // which `validate_header` already verified matches `stream.len() == 0`.
-            return Ok(());
-        }
         let check_ascii = self.check_ascii();
         let dict_non_ascii = lz_view.build_dict_non_ascii_prefix(check_ascii);
         let cp_len = self.cp_len();
@@ -508,33 +441,11 @@ impl<'a> ValidatedFramed<'a> {
             });
         }
 
-        if payload_section.len() < size_of::<u32>() {
-            return Err(FrseError::Truncated {
-                expected: size_of::<u32>() as u64,
-                actual: payload_section.len() as u64,
-            });
-        }
-        let stream_len = u32::from_le_bytes([
-            payload_section[0],
-            payload_section[1],
-            payload_section[2],
-            payload_section[3],
-        ]) as usize;
-        let tok_start =
-            size_of::<u32>()
-                .checked_add(stream_len)
-                .ok_or(FrseError::CorruptBlock {
-                    detail: "Symbol stream length overflow",
-                })?;
-        if payload_section.len() < tok_start {
-            return Err(FrseError::Truncated {
-                expected: tok_start as u64,
-                actual: payload_section.len() as u64,
-            });
-        }
-        let stream = &payload_section[size_of::<u32>()..tok_start];
+        let mut reader = WireReader::new(payload_section);
+        let stream_len = reader.read_u32_le()? as usize;
+        let stream = reader.read_bytes(stream_len)?;
         let (tok_index, total_tokens) = crate::util::tok_index::SymbolTokIndexView::validate(
-            &payload_section[tok_start..],
+            reader.read_rest(),
             self.fp.num_rows(),
         )?;
         let expected_stream_bytes = sym_table.checked_payload_byte_len(total_tokens as usize)?;
