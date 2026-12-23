@@ -144,41 +144,7 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        FrseError::check_range(&range, self.page.row_count())?;
-        let count = (range.end - range.start) as usize;
-        if count == 0 || self.page.total_raw_bytes() == 0 {
-            output.clear();
-            resize_zeroed_u32(row_offsets, count + 1);
-            return Ok(());
-        }
-        let range_bytes = self.range_byte_len(range.clone())?;
-        if range_bytes == 0 {
-            output.clear();
-            resize_zeroed_u32(row_offsets, count + 1);
-            return Ok(());
-        }
-        range_bytes
-            .checked_add(SIMD_SLOP)
-            .ok_or(FrseError::LimitExceeded {
-                detail: "decoded output length overflow",
-            })?;
-        resize_for_overwrite_u32(row_offsets, count + 1);
-        let result = with_slop_vec(output, 0, range_bytes, |buf| {
-            self.decode_range_into(range, buf, row_offsets, range_bytes)
-        });
-        match result {
-            Ok(written) => {
-                assert_eq!(
-                    written as usize, range_bytes,
-                    "decoded byte count must match range_bytes"
-                );
-                Ok(())
-            }
-            Err(err) => {
-                output.clear();
-                Err(err)
-            }
-        }
+        self.range_impl::<false>(range, output, row_offsets)
     }
 
     /// Decode a contiguous slice `range` of rows, appending decoded bytes onto `output` while
@@ -196,32 +162,58 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
+        self.range_impl::<true>(range, output, row_offsets)
+    }
+
+    #[inline(always)]
+    fn range_impl<const APPEND: bool>(
+        &self,
+        range: Range<u32>,
+        output: &mut Vec<u8>,
+        row_offsets: &mut Vec<u32>,
+    ) -> Result<(), FrseError> {
         FrseError::check_range(&range, self.page.row_count())?;
         let count = (range.end - range.start) as usize;
         if count == 0 || self.page.total_raw_bytes() == 0 {
+            if !APPEND {
+                output.clear();
+            }
             resize_zeroed_u32(row_offsets, count + 1);
             return Ok(());
         }
         let range_bytes = self.range_byte_len(range.clone())?;
         if range_bytes == 0 {
+            if !APPEND {
+                output.clear();
+            }
             resize_zeroed_u32(row_offsets, count + 1);
             return Ok(());
         }
-        let base = output.len();
+        let base = if APPEND { output.len() } else { 0 };
         base.checked_add(range_bytes)
             .and_then(|n| n.checked_add(SIMD_SLOP))
             .ok_or(FrseError::LimitExceeded {
                 detail: "decoded output length overflow",
             })?;
         resize_for_overwrite_u32(row_offsets, count + 1);
-        let written = with_slop_vec(output, base, range_bytes, |buf| {
+        let result = with_slop_vec(output, base, range_bytes, |buf| {
             self.decode_range_into(range, buf, row_offsets, range_bytes)
-        })?;
-        assert_eq!(
-            written as usize, range_bytes,
-            "appended byte count must match range_bytes"
-        );
-        Ok(())
+        });
+        match result {
+            Ok(written) => {
+                assert_eq!(
+                    written as usize, range_bytes,
+                    "decoded byte count must match range_bytes"
+                );
+                Ok(())
+            }
+            Err(err) => {
+                if !APPEND {
+                    output.clear();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Decode the entire page directly into a flat data buffer `output` and 16-byte little-endian
@@ -493,35 +485,50 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        FrseError::check_range(&range, self.page.row_count())?;
-        let range_len = (range.end - range.start) as usize;
-        let (selected_count, all_selected) = count_mask_bits(selection_mask, range_len)?;
-        if all_selected {
-            return self.range(range, output, row_offsets);
-        }
-        if selected_count == 0 || self.page.total_raw_bytes() == 0 {
-            output.clear();
-            row_offsets.clear();
-            row_offsets.resize(selected_count + 1, 0);
-            return Ok(());
-        }
-        // On compressed `Framed` pages (`Symbol`, `Radix`, `RowLz`), bulk SIMD tile decode runs
-        // ~3-4x faster per row than scalar `indices` gather, while L1 compaction is ~30 GB/s.
-        // Switch to adaptive 256-row tiled bulk-decode + compact once selectivity >= 25%.
-        if let Some(fp) = self.tiled_mask_framed_page(selected_count, range_len) {
-            return self.mask_range_tiled(
+        match self.plan_mask_range(range.clone(), selection_mask)? {
+            MaskRangePlan::All => self.range(range, output, row_offsets),
+            MaskRangePlan::Empty(selected_count) => {
+                output.clear();
+                row_offsets.clear();
+                row_offsets.resize(selected_count + 1, 0);
+                Ok(())
+            }
+            MaskRangePlan::Tiled(fp, selected_count) => self.mask_range_tiled(
                 fp,
                 range,
                 (selection_mask, selected_count),
                 output,
                 row_offsets,
-            );
+            ),
+            MaskRangePlan::Sparse(selected_ids) => self.indices(&selected_ids, output, row_offsets),
+        }
+    }
+
+    fn plan_mask_range(
+        &self,
+        range: Range<u32>,
+        selection_mask: &[u64],
+    ) -> Result<MaskRangePlan<'a>, FrseError> {
+        FrseError::check_range(&range, self.page.row_count())?;
+        let range_len = (range.end - range.start) as usize;
+        let (selected_count, all_selected) = count_mask_bits(selection_mask, range_len)?;
+        if all_selected {
+            return Ok(MaskRangePlan::All);
+        }
+        if selected_count == 0 || self.page.total_raw_bytes() == 0 {
+            return Ok(MaskRangePlan::Empty(selected_count));
+        }
+        // On compressed `Framed` pages (`Symbol`, `Radix`, `RowLz`), bulk SIMD tile decode runs
+        // ~3-4x faster per row than scalar `indices` gather, while L1 compaction is ~30 GB/s.
+        // Switch to adaptive 256-row tiled bulk-decode + compact once selectivity >= 25%.
+        if let Some(fp) = self.tiled_mask_framed_page(selected_count, range_len) {
+            return Ok(MaskRangePlan::Tiled(fp, selected_count));
         }
         let mut selected_ids = Vec::with_capacity(selected_count);
         for bit_idx in MaskBitIter::new(selection_mask, range_len) {
             selected_ids.push(range.start + narrow::<u32, _>(bit_idx));
         }
-        self.indices(&selected_ids, output, row_offsets)
+        Ok(MaskRangePlan::Sparse(selected_ids))
     }
 
     fn mask_range_tiled(
@@ -621,31 +628,24 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         out_views: &mut Vec<u128>,
     ) -> Result<bool, FrseError> {
-        FrseError::check_range(&range, self.page.row_count())?;
-        let range_len = (range.end - range.start) as usize;
-        let (selected_count, all_selected) = count_mask_bits(selection_mask, range_len)?;
-        if all_selected {
-            return self.range_views(range, buffer_id, output, out_views);
-        }
-        if selected_count == 0 || self.page.total_raw_bytes() == 0 {
-            output.clear();
-            out_views.clear();
-            out_views.resize(selected_count, 0u128);
-            return Ok(false);
-        }
-        if let Some(fp) = self.tiled_mask_framed_page(selected_count, range_len) {
-            return self.mask_range_views_tiled(
+        match self.plan_mask_range(range.clone(), selection_mask)? {
+            MaskRangePlan::All => self.range_views(range, buffer_id, output, out_views),
+            MaskRangePlan::Empty(selected_count) => {
+                output.clear();
+                out_views.clear();
+                out_views.resize(selected_count, 0u128);
+                Ok(false)
+            }
+            MaskRangePlan::Tiled(fp, selected_count) => self.mask_range_views_tiled(
                 fp,
                 range,
                 (selection_mask, selected_count),
                 (buffer_id, output, out_views),
-            );
+            ),
+            MaskRangePlan::Sparse(selected_ids) => {
+                self.indices_views(&selected_ids, buffer_id, output, out_views)
+            }
         }
-        let mut selected_ids = Vec::with_capacity(selected_count);
-        for bit_idx in MaskBitIter::new(selection_mask, range_len) {
-            selected_ids.push(range.start + narrow::<u32, _>(bit_idx));
-        }
-        self.indices_views(&selected_ids, buffer_id, output, out_views)
     }
 
     fn mask_range_views_tiled(
@@ -1464,6 +1464,35 @@ fn pack_validity_range(
     }
 }
 
+enum MaskRangePlan<'a> {
+    All,
+    Empty(usize),
+    Tiled(FramedPage<'a>, usize),
+    Sparse(Vec<u32>),
+}
+
+#[inline(always)]
+fn pack_validity_bits_with(
+    count: usize,
+    output: &mut Vec<u8>,
+    row_ids: impl Iterator<Item = usize>,
+    is_valid: impl Fn(usize) -> bool,
+) -> bool {
+    output.resize(count.div_ceil(8), 0);
+    let mut any_null = false;
+    for (out_idx, row_idx) in row_ids.enumerate() {
+        if is_valid(row_idx) {
+            output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
+        } else {
+            any_null = true;
+        }
+    }
+    if !any_null {
+        output.clear();
+    }
+    any_null
+}
+
 #[inline]
 fn pack_validity_bits(
     validity: PageValidity<'_>,
@@ -1482,36 +1511,34 @@ fn pack_validity_bits(
             true
         }
         PageValidity::Bitmap(src) => {
-            output.resize(count.div_ceil(8), 0);
-            let mut any_null = false;
-            for (out_idx, row_idx) in row_ids.enumerate() {
-                if is_valid_bit(Some(src), row_idx) {
-                    output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
-                } else {
-                    any_null = true;
-                }
-            }
-            if !any_null {
-                output.clear();
-            }
-            any_null
+            pack_validity_bits_with(count, output, row_ids, |r| is_valid_bit(Some(src), r))
         }
         PageValidity::Folded(fv) => {
-            output.resize(count.div_ceil(8), 0);
-            let mut any_null = false;
-            for (out_idx, row_idx) in row_ids.enumerate() {
-                if fv.is_valid(row_idx) {
-                    output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
-                } else {
-                    any_null = true;
-                }
-            }
-            if !any_null {
-                output.clear();
-            }
-            any_null
+            pack_validity_bits_with(count, output, row_ids, |r| fv.is_valid(r))
         }
     }
+}
+
+/// Visit each 64-row validity word slice covering `range`, yielding `(word, full_mask, take)`.
+#[inline(always)]
+pub(super) fn for_each_validity_word(
+    validity: PageValidity<'_>,
+    range: Range<u32>,
+    num_rows: usize,
+    mut on_word: impl FnMut(u64, u64, usize) -> Result<(), FrseError>,
+) -> Result<(), FrseError> {
+    let mut pos = range.start as usize;
+    let end = range.end as usize;
+    while pos < end {
+        let g = pos >> BITMAP_WORD_SHIFT;
+        let lane = pos & (BITMAP_WORD_BITS - 1);
+        let take = (BITMAP_WORD_BITS - lane).min(end - pos);
+        let mask = word_tail_mask(take);
+        let w = (validity.word(g, num_rows) >> lane) & mask;
+        on_word(w, mask, take)?;
+        pos += take;
+    }
+    Ok(())
 }
 
 fn unpack_all_offsets(view: &IndexedPackedU32<'_>, count: usize, offsets: &mut Vec<u32>) -> u32 {
@@ -1537,18 +1564,11 @@ fn constant_range_byte_len(c: ConstantPage<'_>, range: Range<u32>) -> Result<usi
     let valid_count: u64 = if matches!(validity, PageValidity::AllValid) {
         count as u64
     } else {
-        let num_rows = c.page.row_count() as usize;
         let mut valid = 0u64;
-        let mut pos = range.start as usize;
-        let end = range.end as usize;
-        while pos < end {
-            let g = pos >> BITMAP_WORD_SHIFT;
-            let lane = pos & (BITMAP_WORD_BITS - 1);
-            let take = (BITMAP_WORD_BITS - lane).min(end - pos);
-            let w = (validity.word(g, num_rows) >> lane) & word_tail_mask(take);
+        for_each_validity_word(validity, range, c.page.row_count() as usize, |w, _, _| {
             valid += u64::from(w.count_ones());
-            pos += take;
-        }
+            Ok(())
+        })?;
         valid
     };
     let bytes = valid_count
@@ -1603,39 +1623,36 @@ fn decode_constant_range(
         }
         return Ok(off);
     }
-    let num_rows = c.page.row_count() as usize;
     let mut off = 0u32;
-    let mut pos = range.start as usize;
-    let end = range.end as usize;
     let mut out_idx = 0usize;
-    while pos < end {
-        let g = pos >> BITMAP_WORD_SHIFT;
-        let lane = pos & (BITMAP_WORD_BITS - 1);
-        let take = (BITMAP_WORD_BITS - lane).min(end - pos);
-        let mask = word_tail_mask(take);
-        let w = (validity.word(g, num_rows) >> lane) & mask;
-        if w == 0 {
-            out.row_offsets[out_idx + 1..=out_idx + take].fill(off);
-        } else if w == mask {
-            fill_constant_copies(val, &mut out.output[off as usize..], take)?;
-            for dst in &mut out.row_offsets[out_idx + 1..=out_idx + take] {
-                off += step_u32;
-                *dst = off;
-            }
-        } else {
-            let mut bits = w;
-            for i in 0..take {
-                if (bits & 1) != 0 {
-                    fill_constant_copies(val, &mut out.output[off as usize..], 1)?;
+    for_each_validity_word(
+        validity,
+        range,
+        c.page.row_count() as usize,
+        |w, mask, take| {
+            if w == 0 {
+                out.row_offsets[out_idx + 1..=out_idx + take].fill(off);
+            } else if w == mask {
+                fill_constant_copies(val, &mut out.output[off as usize..], take)?;
+                for dst in &mut out.row_offsets[out_idx + 1..=out_idx + take] {
                     off += step_u32;
+                    *dst = off;
                 }
-                bits >>= 1;
-                out.row_offsets[out_idx + i + 1] = off;
+            } else {
+                let mut bits = w;
+                for i in 0..take {
+                    if (bits & 1) != 0 {
+                        fill_constant_copies(val, &mut out.output[off as usize..], 1)?;
+                        off += step_u32;
+                    }
+                    bits >>= 1;
+                    out.row_offsets[out_idx + i + 1] = off;
+                }
             }
-        }
-        pos += take;
-        out_idx += take;
-    }
+            out_idx += take;
+            Ok(())
+        },
+    )?;
     Ok(off)
 }
 
@@ -1675,13 +1692,7 @@ fn decode_constant_indices(
     let mut off = 0u32;
     if matches!(validity, PageValidity::AllValid) {
         output.resize(total, 0);
-        output[..vlen].copy_from_slice(val);
-        let mut filled = vlen;
-        while filled < total {
-            let step = filled.min(total - filled);
-            output.copy_within(0..step, filled);
-            filled += step;
-        }
+        fill_constant_copies(val, output, row_ids.len())?;
         for _ in 0..row_ids.len() {
             off += step_u32;
             row_offsets.push(off);

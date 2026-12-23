@@ -170,65 +170,102 @@ pub(super) struct GatherViewsSink<'a> {
     pub(super) out_views: &'a mut Vec<u128>,
 }
 
+/// 64-row group-cached length lookup over `IndexedPackedU32`, honoring constant-length pages.
+pub(super) struct GroupCachedLens<'a> {
+    lens: IndexedPackedU32<'a>,
+    const_len: Option<u32>,
+    cached_group: usize,
+    buf: [u32; PACKED_GROUP_SIZE],
+}
+
+impl<'a> GroupCachedLens<'a> {
+    #[inline(always)]
+    pub(super) fn new(lens: IndexedPackedU32<'a>) -> Self {
+        Self {
+            lens,
+            const_len: lens.constant_value(),
+            cached_group: usize::MAX,
+            buf: [0u32; PACKED_GROUP_SIZE],
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn len_at(&mut self, row_idx: usize) -> usize {
+        if let Some(c) = self.const_len {
+            return c as usize;
+        }
+        let g = row_idx >> 6;
+        if g != self.cached_group {
+            let _ = self.lens.unpack_group(g, &mut self.buf);
+            self.cached_group = g;
+        }
+        self.buf[row_idx & 63] as usize
+    }
+}
+
 impl GatherViewsSink<'_> {
     #[inline]
-    fn for_each(self, mut decode_row: impl FnMut(usize, &mut [u8])) {
-        let const_len = self.lens.constant_value();
-        let mut cached_len_group = usize::MAX;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut next_rlen = |row_idx: usize| -> usize {
-            if let Some(c) = const_len {
-                return c as usize;
-            }
-            let g = row_idx >> 6;
-            if g != cached_len_group {
-                let _ = self.lens.unpack_group(g, &mut rlen_buf);
-                cached_len_group = g;
-            }
-            rlen_buf[row_idx & 63] as usize
-        };
+    fn for_each(self, decode_row: impl FnMut(usize, &mut [u8])) {
         if let Some(buf) = self.output {
-            let mut write_off = 0usize;
-            for &id in self.row_ids {
-                let row_idx = id as usize;
-                if !self.validity.is_valid(row_idx) {
-                    self.out_views.push(0u128);
-                    continue;
-                }
-                let rlen = next_rlen(row_idx);
-                if rlen == 0 {
-                    self.out_views.push(0u128);
-                    continue;
-                }
-                decode_row(row_idx, &mut buf[write_off..write_off + rlen]);
-                let (view, _) = make_german_view_padded(
-                    buf,
-                    write_off,
-                    rlen,
-                    self.buffer_id,
-                    self.base_offset + narrow::<u32, _>(write_off),
-                );
-                self.out_views.push(view);
-                write_off += rlen;
-            }
+            gather_views_loop::<false>(
+                (self.validity, self.lens),
+                self.row_ids,
+                (self.buffer_id, self.base_offset),
+                buf,
+                self.out_views,
+                decode_row,
+            );
         } else {
             let mut inline_scratch = [0u8; 16 + SIMD_SLOP];
-            for &id in self.row_ids {
-                let row_idx = id as usize;
-                if !self.validity.is_valid(row_idx) {
-                    self.out_views.push(0u128);
-                    continue;
-                }
-                let rlen = next_rlen(row_idx);
-                if rlen == 0 {
-                    self.out_views.push(0u128);
-                    continue;
-                }
-                assert!(rlen <= 12, "inline-only gather row must be <= 12 bytes");
-                decode_row(row_idx, &mut inline_scratch[..rlen]);
-                self.out_views
-                    .push(make_inline_view_padded(&inline_scratch, 0, rlen));
-            }
+            gather_views_loop::<true>(
+                (self.validity, self.lens),
+                self.row_ids,
+                (self.buffer_id, self.base_offset),
+                &mut inline_scratch,
+                self.out_views,
+                decode_row,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+fn gather_views_loop<const INLINE_ONLY: bool>(
+    (validity, lens): (PageValidity<'_>, IndexedPackedU32<'_>),
+    row_ids: &[u32],
+    (buffer_id, base_offset): (u32, u32),
+    buf: &mut [u8],
+    out_views: &mut Vec<u128>,
+    mut decode_row: impl FnMut(usize, &mut [u8]),
+) {
+    let mut cached_lens = GroupCachedLens::new(lens);
+    let mut write_off = 0usize;
+    for &id in row_ids {
+        let row_idx = id as usize;
+        if !validity.is_valid(row_idx) {
+            out_views.push(0u128);
+            continue;
+        }
+        let rlen = cached_lens.len_at(row_idx);
+        if rlen == 0 {
+            out_views.push(0u128);
+            continue;
+        }
+        if INLINE_ONLY {
+            assert!(rlen <= 12, "inline-only gather row must be <= 12 bytes");
+            decode_row(row_idx, &mut buf[..rlen]);
+            out_views.push(make_inline_view_padded(buf, 0, rlen));
+        } else {
+            decode_row(row_idx, &mut buf[write_off..write_off + rlen]);
+            let (view, _) = make_german_view_padded(
+                buf,
+                write_off,
+                rlen,
+                buffer_id,
+                base_offset + narrow::<u32, _>(write_off),
+            );
+            out_views.push(view);
+            write_off += rlen;
         }
     }
 }
@@ -389,6 +426,57 @@ pub(super) fn decode_lz_targets(
     });
 }
 
+/// Shared `Direct + Symbol` (strict `O(1)` `tok_span_at`) and `Delta16 + Symbol` (group-cached)
+/// target decoder used by both [`PageDecoder`] and [`FrsePinnedPage`].
+#[inline(always)]
+pub(super) fn decode_symbol_targets_with(
+    cp: &[u8],
+    (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
+    sym_view: crate::page::repr::SymbolPayloadView<'_>,
+    targets: RowTargets<'_>,
+    mut decode_prefix: impl FnMut(std::ops::Range<usize>, &mut [u8]),
+    mut decode_row: impl FnMut(std::ops::Range<usize>, &mut [u8]),
+) {
+    if plens.is_none() {
+        targets.for_each(|row_idx, dst| {
+            if dst.is_empty() {
+                return;
+            }
+            if !cp.is_empty() {
+                let take = cp.len().min(dst.len());
+                dst[..take].copy_from_slice(&cp[..take]);
+                if dst.len() <= cp.len() {
+                    return;
+                }
+            }
+            decode_row(sym_view.tok_span_at(row_idx), &mut dst[cp.len()..]);
+        });
+        return;
+    }
+    let mut cached_g = usize::MAX;
+    let mut gbuf = GroupLens::new();
+    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    targets.for_each(|row_idx, dst| {
+        let g = row_idx >> 6;
+        if g != cached_g {
+            if let Some(p) = plens {
+                let _ = gbuf.unpack(g, lens, Some(p));
+            }
+            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+            cached_g = g;
+        }
+        let lane = row_idx & 63;
+        decode_framed_row_from_group(
+            cp,
+            &gbuf,
+            lane,
+            dst,
+            |k, d| decode_prefix(tok_offs[k]..tok_offs[k + 1], d),
+            |d| decode_row(tok_offs[lane]..tok_offs[lane + 1], d),
+        );
+    });
+}
+
 fn decode_framed_targets_symbol(
     fp: FramedPage<'_>,
     lens: IndexedPackedU32<'_>,
@@ -399,37 +487,18 @@ fn decode_framed_targets_symbol(
     let cp = fp.const_prefix();
     let sym_view = fp.symbol_view(payload)?;
     fp.with_symbol_table(symbol_table, |table| {
-        let mut cached_g = usize::MAX;
-        let mut gbuf = GroupLens::new();
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        targets.for_each(|row_idx, dst| {
-            let g = row_idx >> 6;
-            if g != cached_g {
-                if let Some(p) = plens {
-                    let _ = gbuf.unpack(g, lens, Some(p));
-                }
-                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                cached_g = g;
-            }
-            let lane = row_idx & 63;
-            decode_framed_row_from_group(
-                cp,
-                &gbuf,
-                lane,
-                dst,
-                |k, d| {
-                    let _ =
-                        table.decode_prefix_exact(sym_view.stream, tok_offs[k]..tok_offs[k + 1], d);
-                },
-                |d| {
-                    let _ = table.decode_random_access_tokens(
-                        sym_view.stream,
-                        tok_offs[lane]..tok_offs[lane + 1],
-                        d,
-                    );
-                },
-            );
-        });
+        decode_symbol_targets_with(
+            cp,
+            (lens, plens),
+            sym_view,
+            targets,
+            |toks, d| {
+                let _ = table.decode_prefix_exact(sym_view.stream, toks, d);
+            },
+            |toks, d| {
+                let _ = table.decode_random_access_tokens(sym_view.stream, toks, d);
+            },
+        );
     });
     Ok(())
 }

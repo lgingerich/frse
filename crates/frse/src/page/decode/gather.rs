@@ -8,7 +8,6 @@ use crate::util::bitmap::{BITMAP_WORD_BITS, word_tail_mask};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::slop::with_slop_vec;
-use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
 // Hoisted gather decoders (`indices` / `mask_range`)
@@ -124,6 +123,38 @@ pub(super) fn decode_indices_whole_dict(
     )
 }
 
+/// Collect `(dict_ids, cumulative_offsets)` for sparse compressed `WholeDictionary` gathers,
+/// returning `(total_bytes, has_outlined)`.
+pub(super) fn collect_sparse_dict_ids_and_offsets(
+    validity: PageValidity<'_>,
+    ids_view: MiniBlockIdsView<'_>,
+    dict_row_lens: IndexedPackedU32<'_>,
+    row_ids: &[u32],
+    dict_ids: &mut Vec<u32>,
+    offsets: &mut Vec<u32>,
+) -> Result<(usize, bool), FrseError> {
+    let mut pos = 0usize;
+    let mut has_outlined = false;
+    for_each_whole_dict_id(validity, ids_view, row_ids, |did| {
+        match did {
+            Some(did) => {
+                dict_ids.push(did);
+                let len = dict_row_lens.value_at(did as usize) as usize;
+                has_outlined |= len > 12;
+                let next = checked_next_offset(pos, len)?;
+                pos = next as usize;
+                offsets.push(next);
+            }
+            None => {
+                dict_ids.push(0);
+                offsets.push(narrow(pos));
+            }
+        }
+        Ok(())
+    })?;
+    Ok((pos, has_outlined))
+}
+
 fn decode_indices_whole_dict_sparse_compressed(
     wd: WholeDictPage<'_>,
     validity: PageValidity<'_>,
@@ -141,24 +172,14 @@ fn decode_indices_whole_dict_sparse_compressed(
     );
     let offsets_start = row_offsets.len() - 1;
     let mut dict_ids = Vec::with_capacity(row_ids.len());
-    let mut pos = 0usize;
-    for_each_whole_dict_id(validity, ids_view, row_ids, |did| {
-        match did {
-            Some(did) => {
-                dict_ids.push(did);
-                let entry_len = dict_row_lens.value_at(did as usize) as usize;
-                let next = checked_next_offset(pos, entry_len)?;
-                pos = next as usize;
-                row_offsets.push(next);
-            }
-            None => {
-                dict_ids.push(0);
-                row_offsets.push(narrow(pos));
-            }
-        }
-        Ok(())
-    })?;
-    let total_bytes = pos;
+    let (total_bytes, _) = collect_sparse_dict_ids_and_offsets(
+        validity,
+        ids_view,
+        dict_row_lens,
+        row_ids,
+        &mut dict_ids,
+        row_offsets,
+    )?;
     if total_bytes == 0 {
         output.clear();
         return Ok(());
@@ -190,24 +211,42 @@ pub(super) fn precompute_gather_offsets(
     row_offsets: &mut Vec<u32>,
 ) -> Result<usize, FrseError> {
     let mut pos = base_len;
-    let mut cached_len_group = usize::MAX;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut cached_lens = super::single_row::GroupCachedLens::new(lens);
     for &id in row_ids {
         let row_idx = id as usize;
         if !validity.is_valid(row_idx) {
             row_offsets.push(narrow(pos));
             continue;
         }
-        let g = row_idx >> 6;
-        if g != cached_len_group {
-            let _ = lens.unpack_group(g, &mut rlen_buf);
-            cached_len_group = g;
-        }
-        let next = checked_next_offset(pos, rlen_buf[row_idx & 63] as usize)?;
+        let next = checked_next_offset(pos, cached_lens.len_at(row_idx))?;
         pos = next as usize;
         row_offsets.push(next);
     }
     Ok(pos - base_len)
+}
+
+#[inline(always)]
+pub(super) fn for_each_tile_mask_bit(
+    tile_mask: &[u64],
+    tile_len: usize,
+    mut visit: impl FnMut(usize) -> Result<(), FrseError>,
+) -> Result<(), FrseError> {
+    assert_eq!(
+        tile_mask.len(),
+        tile_len.div_ceil(BITMAP_WORD_BITS),
+        "tile_mask word count must match tile_len"
+    );
+    for (w, &word) in tile_mask.iter().enumerate() {
+        let word_base = w * BITMAP_WORD_BITS;
+        let bits = (tile_len - word_base).min(BITMAP_WORD_BITS);
+        let mut m = word & word_tail_mask(bits);
+        while m != 0 {
+            let lane = m.trailing_zeros() as usize;
+            m &= m - 1;
+            visit(word_base + lane)?;
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -232,22 +271,11 @@ pub(super) fn collect_tile_ids(
     tile_len: usize,
     out: &mut Vec<u32>,
 ) {
-    assert_eq!(
-        tile_mask.len(),
-        tile_len.div_ceil(BITMAP_WORD_BITS),
-        "tile_mask word count must match tile_len"
-    );
     out.clear();
-    for (w, &word) in tile_mask.iter().enumerate() {
-        let word_base = w * BITMAP_WORD_BITS;
-        let bits = (tile_len - word_base).min(BITMAP_WORD_BITS);
-        let mut m = word & word_tail_mask(bits);
-        while m != 0 {
-            let lane = m.trailing_zeros() as usize;
-            m &= m - 1;
-            out.push(tile_start + narrow::<u32, _>(word_base + lane));
-        }
-    }
+    let _ = for_each_tile_mask_bit(tile_mask, tile_len, |local| {
+        out.push(tile_start + narrow::<u32, _>(local));
+        Ok(())
+    });
 }
 
 #[inline]
@@ -258,26 +286,13 @@ pub(super) fn compact_masked_tile(
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
-    assert_eq!(
-        tile_mask.len(),
-        tile_len.div_ceil(BITMAP_WORD_BITS),
-        "tile_mask word count must match tile_len"
-    );
-    for (w, &word) in tile_mask.iter().enumerate() {
-        let word_base = w * BITMAP_WORD_BITS;
-        let bits = (tile_len - word_base).min(BITMAP_WORD_BITS);
-        let mut m = word & word_tail_mask(bits);
-        while m != 0 {
-            let lane = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let local = word_base + lane;
-            let s = tile_offs[local] as usize;
-            let e = tile_offs[local + 1] as usize;
-            output.extend_from_slice(&tile_data[s..e]);
-            row_offsets.push(checked_next_offset(output.len(), 0)?);
-        }
-    }
-    Ok(())
+    for_each_tile_mask_bit(tile_mask, tile_len, |local| {
+        let s = tile_offs[local] as usize;
+        let e = tile_offs[local + 1] as usize;
+        output.extend_from_slice(&tile_data[s..e]);
+        row_offsets.push(checked_next_offset(output.len(), 0)?);
+        Ok(())
+    })
 }
 
 pub(super) fn decode_indices_framed(

@@ -13,8 +13,8 @@ use super::framed::{
 };
 use super::gather::{checked_next_offset, gather_whole_dict_ids, precompute_gather_offsets};
 use super::single_row::{
-    GatherViewsSink, RowTargets, decode_framed_row_from_group, decode_lz_targets,
-    decode_radix_targets, decode_raw_targets, make_german_view_padded,
+    GatherViewsSink, RowTargets, decode_lz_targets, decode_radix_targets, decode_raw_targets,
+    make_german_view_padded,
 };
 use super::views::{
     ViewsOut, build_flat_dict_views, decode_constant_indices_views, decode_constant_range_views,
@@ -35,13 +35,13 @@ use crate::codecs::symbol::{InlineSymEntry, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{
-    ConstantPage, FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta,
-    RadixGroupCtx, RadixPayloadView, RawPayloadView, SymbolPayloadView, WholeDictPage,
+    ConstantPage, FramedPage, FrsePage, PageKind, PageValidity, ParsedRadixMeta, RadixGroupCtx,
+    RadixPayloadView, RawPayloadView, SymbolPayloadView, WholeDictPage,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::slop::{SIMD_SLOP, with_slop_vec};
-use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
+use crate::util::wire::WireReader;
 
 /// Prepared, reusable decoder handle over a borrowed [`FrsePage`].
 ///
@@ -545,64 +545,8 @@ impl<'a> FrsePinnedPage<'a> {
         if !self.page.is_row_valid(row_idx) {
             return Ok(false);
         }
-        match &self.state {
-            PinnedState::Empty => Ok(true),
-            PinnedState::Constant(c) => {
-                output.extend_from_slice(c.value());
-                Ok(true)
-            }
-            PinnedState::WholeDict(wd) => {
-                let did = wd.ids.id_at(row_idx);
-                let entry = wd.entry_slice(did)?;
-                output.extend_from_slice(entry);
-                Ok(true)
-            }
-            PinnedState::FramedSymbol(sym) if sym.plens.is_none() => {
-                decode_row_symbol_direct(sym, row_idx, output);
-                Ok(true)
-            }
-            PinnedState::FramedRaw {
-                fp,
-                row_lens,
-                plens: None,
-                raw_view,
-            } if fp.const_prefix().is_empty() => {
-                let (off, len) = row_lens.offset_and_len_at(row_idx);
-                if len > 0 {
-                    let s = off as usize;
-                    let slice =
-                        raw_view
-                            .data
-                            .get(s..s + len as usize)
-                            .ok_or(FrseError::CorruptBlock {
-                                detail: "raw row span exceeds payload",
-                            })?;
-                    output.extend_from_slice(slice);
-                }
-                Ok(true)
-            }
-            PinnedState::FramedRowLz {
-                fp,
-                row_lens,
-                plens: None,
-                lz_view,
-            } => {
-                decode_row_lz_direct(fp.const_prefix(), *row_lens, *lz_view, row_idx, output);
-                Ok(true)
-            }
-            _ => {
-                let len = self.framed_row_len(row_idx);
-                if len == 0 {
-                    return Ok(true);
-                }
-                output.resize(len, 0);
-                self.decode_framed_targets_pinned(RowTargets::Single {
-                    row_id,
-                    target: output,
-                });
-                Ok(true)
-            }
-        }
+        let _ = self.decode_valid_row_out(row_id, row_idx, output)?;
+        Ok(true)
     }
 
     /// Strict `O(|row_i|)` exact-slice random-access decode directly into `output`.
@@ -622,27 +566,34 @@ impl<'a> FrsePinnedPage<'a> {
         if !self.page.is_row_valid(row_idx) {
             return Ok(None);
         }
+        self.decode_valid_row_out(row_id, row_idx, output).map(Some)
+    }
+
+    #[inline(always)]
+    fn decode_valid_row_out<O: RowOut>(
+        &self,
+        row_id: u32,
+        row_idx: usize,
+        mut out: O,
+    ) -> Result<u32, FrseError> {
         match &self.state {
-            PinnedState::Empty => Ok(Some(0)),
-            PinnedState::Constant(c) => {
-                let val = c.value();
-                if output.len() < val.len() {
-                    return Err(FrseError::buffer_too_small(val.len() as u64));
-                }
-                output[..val.len()].copy_from_slice(val);
-                Ok(Some(narrow(val.len())))
-            }
+            PinnedState::Empty => Ok(0),
+            PinnedState::Constant(c) => out.write_slice(c.value()),
             PinnedState::WholeDict(wd) => {
                 let did = wd.ids.id_at(row_idx);
-                let entry = wd.entry_slice(did)?;
-                if output.len() < entry.len() {
-                    return Err(FrseError::buffer_too_small(entry.len() as u64));
-                }
-                output[..entry.len()].copy_from_slice(entry);
-                Ok(Some(narrow(entry.len())))
+                out.write_slice(wd.entry_slice(did)?)
             }
             PinnedState::FramedSymbol(sym) if sym.plens.is_none() => {
-                decode_row_into_symbol_direct(sym, row_idx, output)
+                let len = sym.row_lens.value_at(row_idx) as usize;
+                write_prefixed_row_out(sym.fp.const_prefix(), len, 16, out, |dst| {
+                    let _ = sym.table.decode_ra_inline(
+                        &sym.inline_entries,
+                        sym.all_inline,
+                        sym.sym_view.stream,
+                        sym.sym_view.tok_span_at(row_idx),
+                        dst,
+                    );
+                })
             }
             PinnedState::FramedRaw {
                 fp,
@@ -650,26 +601,40 @@ impl<'a> FrsePinnedPage<'a> {
                 plens: None,
                 raw_view,
             } if fp.const_prefix().is_empty() => {
-                decode_row_into_raw_direct(*row_lens, *raw_view, row_idx, output)
+                let (off, len) = row_lens.offset_and_len_at(row_idx);
+                if len == 0 {
+                    return Ok(0);
+                }
+                let s = off as usize;
+                let slice =
+                    raw_view
+                        .data
+                        .get(s..s + len as usize)
+                        .ok_or(FrseError::CorruptBlock {
+                            detail: "raw row span exceeds payload",
+                        })?;
+                out.write_slice(slice)
             }
             PinnedState::FramedRowLz {
                 fp,
                 row_lens,
                 plens: None,
                 lz_view,
-            } => decode_row_into_lz_direct(fp.const_prefix(), *row_lens, *lz_view, row_idx, output),
+            } => {
+                let len = row_lens.value_at(row_idx) as usize;
+                write_prefixed_row_out(fp.const_prefix(), len, 0, out, |dst| {
+                    lz_view.decode_row(row_idx, dst);
+                })
+            }
             _ => {
                 let len = self.framed_row_len(row_idx);
-                if output.len() < len {
-                    return Err(FrseError::buffer_too_small(len as u64));
+                if len == 0 {
+                    return Ok(0);
                 }
-                if len > 0 {
-                    self.decode_framed_targets_pinned(RowTargets::Single {
-                        row_id,
-                        target: &mut output[..len],
-                    });
-                }
-                Ok(Some(narrow(len)))
+                let target = out.prepare(len, 0)?;
+                self.decode_framed_targets_pinned(RowTargets::Single { row_id, target });
+                out.finish(len);
+                Ok(narrow(len))
             }
         }
     }
@@ -1079,204 +1044,98 @@ fn range_views_whole_dict(
     has_outlined
 }
 
-#[inline(always)]
-fn decode_row_symbol_direct(sym: &PinnedFramedSymbol<'_>, row_idx: usize, output: &mut Vec<u8>) {
-    let len = sym.row_lens.value_at(row_idx) as usize;
-    if len == 0 {
-        return;
-    }
-    let cp = sym.fp.const_prefix();
-    if len <= cp.len() {
-        output.extend_from_slice(&cp[..len]);
-        return;
-    }
-    let tok_range = sym.sym_view.tok_span_at(row_idx);
-    // `decode_ra_inline` performs fixed 16-byte `InlineSymEntry` overwrites, requiring 16 B
-    // trailing headroom before truncating back to `len`.
-    output.resize(len + 16, 0);
-    if !cp.is_empty() {
-        output[..cp.len()].copy_from_slice(cp);
-    }
-    let _ = sym.table.decode_ra_inline(
-        &sym.inline_entries,
-        sym.all_inline,
-        sym.sym_view.stream,
-        tok_range,
-        &mut output[cp.len()..],
-    );
-    output.truncate(len);
+/// Single-row output sink unifying `FrsePinnedPage::row` (`&mut Vec<u8>`, allowing trailing slop
+/// for `decode_ra_inline`) and `FrsePinnedPage::row_into` (`&mut [u8]`, exact non-overwriting).
+trait RowOut {
+    fn write_slice(&mut self, src: &[u8]) -> Result<u32, FrseError>;
+    fn prepare(&mut self, exact_len: usize, slop: usize) -> Result<&mut [u8], FrseError>;
+    fn finish(&mut self, exact_len: usize);
 }
 
-#[inline(always)]
-fn decode_row_lz_direct(
-    cp: &[u8],
-    row_lens: IndexedPackedU32<'_>,
-    lz_view: RowLzPayloadView<'_>,
-    row_idx: usize,
-    output: &mut Vec<u8>,
-) {
-    let len = row_lens.value_at(row_idx) as usize;
-    if len == 0 {
-        return;
+impl RowOut for &mut Vec<u8> {
+    #[inline(always)]
+    fn write_slice(&mut self, src: &[u8]) -> Result<u32, FrseError> {
+        self.extend_from_slice(src);
+        Ok(narrow(src.len()))
     }
-    if len <= cp.len() {
-        output.extend_from_slice(&cp[..len]);
-        return;
+
+    #[inline(always)]
+    fn prepare(&mut self, exact_len: usize, slop: usize) -> Result<&mut [u8], FrseError> {
+        self.resize(exact_len + slop, 0);
+        Ok(&mut self[..])
     }
-    output.resize(len, 0);
-    if !cp.is_empty() {
-        output[..cp.len()].copy_from_slice(cp);
+
+    #[inline(always)]
+    fn finish(&mut self, exact_len: usize) {
+        self.truncate(exact_len);
     }
-    lz_view.decode_row(row_idx, &mut output[cp.len()..]);
 }
 
-#[inline(always)]
-fn decode_row_into_symbol_direct(
-    sym: &PinnedFramedSymbol<'_>,
-    row_idx: usize,
-    output: &mut [u8],
-) -> Result<Option<u32>, FrseError> {
-    let len = sym.row_lens.value_at(row_idx);
-    if output.len() < len as usize {
-        return Err(FrseError::buffer_too_small(u64::from(len)));
-    }
-    if len == 0 {
-        return Ok(Some(0));
-    }
-    let cp = sym.fp.const_prefix();
-    let target = &mut output[..len as usize];
-    if !cp.is_empty() {
-        let take = cp.len().min(target.len());
-        target[..take].copy_from_slice(&cp[..take]);
-        if target.len() <= cp.len() {
-            return Ok(Some(len));
+impl RowOut for &mut [u8] {
+    #[inline(always)]
+    fn write_slice(&mut self, src: &[u8]) -> Result<u32, FrseError> {
+        if self.len() < src.len() {
+            return Err(FrseError::buffer_too_small(src.len() as u64));
         }
+        self[..src.len()].copy_from_slice(src);
+        Ok(narrow(src.len()))
     }
-    let tok_range = sym.sym_view.tok_span_at(row_idx);
-    let _ = sym.table.decode_ra_inline(
-        &sym.inline_entries,
-        sym.all_inline,
-        sym.sym_view.stream,
-        tok_range,
-        &mut target[cp.len()..],
-    );
-    Ok(Some(len))
-}
 
-#[inline(always)]
-fn decode_row_into_raw_direct(
-    row_lens: IndexedPackedU32<'_>,
-    raw_view: RawPayloadView<'_>,
-    row_idx: usize,
-    output: &mut [u8],
-) -> Result<Option<u32>, FrseError> {
-    let (off, len) = row_lens.offset_and_len_at(row_idx);
-    if output.len() < len as usize {
-        return Err(FrseError::buffer_too_small(u64::from(len)));
-    }
-    if len > 0 {
-        let s = off as usize;
-        let slice = raw_view
-            .data
-            .get(s..s + len as usize)
-            .ok_or(FrseError::CorruptBlock {
-                detail: "raw row span exceeds payload",
-            })?;
-        output[..len as usize].copy_from_slice(slice);
-    }
-    Ok(Some(len))
-}
-
-#[inline(always)]
-fn decode_row_into_lz_direct(
-    cp: &[u8],
-    row_lens: IndexedPackedU32<'_>,
-    lz_view: RowLzPayloadView<'_>,
-    row_idx: usize,
-    output: &mut [u8],
-) -> Result<Option<u32>, FrseError> {
-    let len = row_lens.value_at(row_idx);
-    if output.len() < len as usize {
-        return Err(FrseError::buffer_too_small(u64::from(len)));
-    }
-    if len == 0 {
-        return Ok(Some(0));
-    }
-    let target = &mut output[..len as usize];
-    if !cp.is_empty() {
-        let take = cp.len().min(target.len());
-        target[..take].copy_from_slice(&cp[..take]);
-        if target.len() <= cp.len() {
-            return Ok(Some(len));
+    #[inline(always)]
+    fn prepare(&mut self, exact_len: usize, _slop: usize) -> Result<&mut [u8], FrseError> {
+        if self.len() < exact_len {
+            return Err(FrseError::buffer_too_small(exact_len as u64));
         }
+        Ok(&mut self[..exact_len])
     }
-    lz_view.decode_row(row_idx, &mut target[cp.len()..]);
-    Ok(Some(len))
+
+    #[inline(always)]
+    fn finish(&mut self, _exact_len: usize) {}
+}
+
+#[inline(always)]
+fn write_prefixed_row_out<O: RowOut>(
+    cp: &[u8],
+    len: usize,
+    slop: usize,
+    mut out: O,
+    decode_body: impl FnOnce(&mut [u8]),
+) -> Result<u32, FrseError> {
+    if len <= cp.len() {
+        return out.write_slice(&cp[..len]);
+    }
+    let target = out.prepare(len, slop)?;
+    if !cp.is_empty() {
+        target[..cp.len()].copy_from_slice(cp);
+    }
+    decode_body(&mut target[cp.len()..]);
+    out.finish(len);
+    Ok(narrow(len))
 }
 
 fn decode_pinned_symbol_targets(sym: &PinnedFramedSymbol<'_>, targets: RowTargets<'_>) {
-    let cp = sym.fp.const_prefix();
-    if sym.plens.is_none() {
-        // Strict O(1) per-row fast path: `SymbolTokIndexView::tok_span_at` reads only 2 bit-packed
-        // cumulative ends per row without unpacking all 64 rows of a group.
-        targets.for_each(|row_idx, dst| {
-            if dst.is_empty() {
-                return;
-            }
-            if !cp.is_empty() {
-                let take = cp.len().min(dst.len());
-                dst[..take].copy_from_slice(&cp[..take]);
-                if dst.len() <= cp.len() {
-                    return;
-                }
-            }
-            let tok_range = sym.sym_view.tok_span_at(row_idx);
+    super::single_row::decode_symbol_targets_with(
+        sym.fp.const_prefix(),
+        (sym.row_lens, sym.plens),
+        sym.sym_view,
+        targets,
+        |toks, d| {
+            let _ = sym.table.decode_prefix_inline(
+                &sym.inline_entries,
+                sym.all_inline,
+                sym.sym_view.stream,
+                toks,
+                d,
+            );
+        },
+        |toks, d| {
             let _ = sym.table.decode_ra_inline(
                 &sym.inline_entries,
                 sym.all_inline,
                 sym.sym_view.stream,
-                tok_range,
-                &mut dst[cp.len()..],
+                toks,
+                d,
             );
-        });
-        return;
-    }
-    let mut cached_g = usize::MAX;
-    let mut gbuf = GroupLens::new();
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
-            if let Some(p) = sym.plens {
-                let _ = gbuf.unpack(g, sym.row_lens, Some(p));
-            }
-            let _ = sym.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        decode_framed_row_from_group(
-            cp,
-            &gbuf,
-            lane,
-            dst,
-            |k, d| {
-                let _ = sym.table.decode_prefix_inline(
-                    &sym.inline_entries,
-                    sym.all_inline,
-                    sym.sym_view.stream,
-                    tok_offs[k]..tok_offs[k + 1],
-                    d,
-                );
-            },
-            |d| {
-                let _ = sym.table.decode_ra_inline(
-                    &sym.inline_entries,
-                    sym.all_inline,
-                    sym.sym_view.stream,
-                    tok_offs[lane]..tok_offs[lane + 1],
-                    d,
-                );
-            },
-        );
-    });
+        },
+    );
 }
