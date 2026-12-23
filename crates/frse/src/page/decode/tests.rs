@@ -1131,26 +1131,24 @@ fn phase2_folded_validity_constant_and_lex_sorted_rejections() {
         Err(FrseError::CorruptBlock { .. })
     ));
 
-    // 2. Unsorted symbol dictionary with FLAG_LEX_SORTED_SYMS must be rejected by open().
+    // 2. Unsorted symbol dictionary must be rejected by open().
     let sym_table = [2u8, 0, 0, 1, 1, 1, b'z', b'a']; // "z" > "a" (unsorted!)
     let row_lens = [0u8, 1, 0, 0, 0];
     let mut residuals = vec![1u8, 0, 0, 0, 0u8, 0u8, 1, 0, 0, 0]; // stream=[0], tok_index=const(1)
     residuals.resize(residuals.len() + 16, 0); // SYMBOL_WIRE_TAIL_PAD
-    let flags = (2u16 << 2)
-        | crate::page::layout::FLAG_ALL_ASCII
-        | crate::page::layout::FLAG_LEX_SORTED_SYMS;
+    let flags = (2u16 << 2) | crate::page::layout::FLAG_ALL_ASCII;
     let mut wire = Vec::new();
     wire.extend_from_slice(b"FRSE");
     wire.push(1);
-    wire.push((1 << 1) | (1 << 4) | (1 << 7));
+    wire.push((1 << 1) | (1 << 4) | (1 << 5)); // ROW_LENS(1), SYMBOL_TABLE(4), RESIDUALS(5)
     wire.extend_from_slice(&flags.to_le_bytes());
     wire.extend_from_slice(&1u32.to_le_bytes());
     wire.extend_from_slice(&1u32.to_le_bytes());
-    wire.extend_from_slice(&u32::try_from(sym_table.len()).unwrap().to_le_bytes());
     wire.extend_from_slice(&u32::try_from(row_lens.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(&u32::try_from(sym_table.len()).unwrap().to_le_bytes());
     wire.extend_from_slice(&u32::try_from(residuals.len()).unwrap().to_le_bytes());
-    wire.extend_from_slice(&sym_table);
     wire.extend_from_slice(&row_lens);
+    wire.extend_from_slice(&sym_table);
     wire.extend_from_slice(&residuals);
     assert!(matches!(
         FrsePage::open(&wire, &opts),

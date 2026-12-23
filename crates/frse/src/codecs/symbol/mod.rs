@@ -939,38 +939,6 @@ impl SymbolTable {
     pub(crate) fn might_contain_bytes_ignore_ascii_case(&self, needle: &[u8]) -> bool {
         needle.is_empty() || self.present_bytes().covers(needle, true)
     }
-
-    /// True iff at least one active symbol (`0..symbol_count()`, including token-0 `LongPrefix`es)
-    /// can begin a row matching non-empty `prefix`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn any_first_token_matches(&self, prefix: &[u8]) -> bool {
-        let Some(&b0) = prefix.first() else {
-            return true;
-        };
-        let body = usize::from(self.body_count);
-        let plen = prefix.len();
-        for code in 0..body {
-            let entry = self.phrase(code);
-            if entry[0] != b0 {
-                continue;
-            }
-            let check = entry.len().min(plen);
-            if check == 1 || short_tail_eq(&entry[1..check], &prefix[1..check]) {
-                return true;
-            }
-        }
-        for pi in 0..usize::from(self.prefix_count) {
-            let lp = self.long_prefix(pi);
-            if lp[0] == b0 {
-                let check = lp.len().min(plen);
-                if lp[1..check] == prefix[1..check] {
-                    return true;
-                }
-            }
-        }
-        false
-    }
 }
 
 /// Pack `table16`/`lens_pad` into `U12` `(u12_meta, u12_bytes, u12_body_bytes)`.
@@ -991,12 +959,6 @@ fn pack_u12_from_table16(
         off += len;
     }
     (u12_meta, u12_bytes, narrow(off))
-}
-
-/// Inline byte-slice equality for short `1..=15`-byte tails (avoids libc `memcmp` call overhead).
-#[inline(always)]
-fn short_tail_eq(a: &[u8], b: &[u8]) -> bool {
-    a.iter().zip(b).all(|(x, y)| x == y)
 }
 
 fn compute_present_bytes_u8(

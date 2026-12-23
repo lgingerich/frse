@@ -12,8 +12,8 @@ const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
 
 // Normative FRSE v1 section directory slot indices (see `docs/WIRE_FORMAT.md`).
 const SLOT_DICT_PAGE: u8 = 1;
-const SLOT_SYMBOL_TABLE: u8 = 1;
-const SLOT_RESIDUALS: u8 = 7;
+const SLOT_SYMBOL_TABLE: u8 = 4;
+const SLOT_RESIDUALS: u8 = 5;
 
 fn wire_flags(wire: &[u8]) -> u16 {
     u16::from_le_bytes([wire[6], wire[7]])

@@ -820,24 +820,24 @@ fn rejects_delta16_symbol_with_long_prefixes() {
         direct_flags,
         1,
         17,
-        &[(1, &sym_table), (4, &row_lens), (7, &residuals)],
+        &[(1, &row_lens), (4, &sym_table), (5, &residuals)],
     );
     let page = FrsePage::open(&valid_direct, &opts).expect("Direct+LongPrefix must be valid");
     let mut row = Vec::new();
     page.decode().row(0, &mut row).unwrap();
     assert_eq!(row.as_slice(), long_prefix);
 
-    // Same payload with FLAG_PREFIX_DELTA16 + [5] AUX must be rejected.
+    // Same payload with FLAG_PREFIX_DELTA16 + [2] AUX must be rejected.
     let delta16_flags = FLAG_PREFIX_DELTA16 | (2u16 << 2) | FLAG_ALL_ASCII;
     let invalid_delta16 = build_frse_v1_page(
         delta16_flags,
         1,
         17,
         &[
-            (1, &sym_table),
-            (4, &row_lens),
-            (5, &aux_plens),
-            (7, &residuals),
+            (1, &row_lens),
+            (2, &aux_plens),
+            (4, &sym_table),
+            (5, &residuals),
         ],
     );
     assert!(
@@ -868,10 +868,10 @@ fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
         1,
         3,
         &[
-            (1, &valid_sym_table),
-            (3, cp),
-            (4, &row_lens),
-            (7, &residuals),
+            (1, &row_lens),
+            (4, &valid_sym_table),
+            (5, &residuals),
+            (7, cp),
         ],
     );
     let page = FrsePage::open(&valid, &opts).expect("non-empty symbol dict must open");
@@ -886,10 +886,10 @@ fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
         1,
         3,
         &[
-            (1, &empty_sym_table),
-            (3, cp),
-            (4, &row_lens),
-            (7, &residuals),
+            (1, &row_lens),
+            (4, &empty_sym_table),
+            (5, &residuals),
+            (7, cp),
         ],
     );
     assert!(
@@ -914,7 +914,7 @@ fn whole_dictionary_compute_min_max_ignores_unreferenced_dict_extremes() {
         (1u16 << 2) | FLAG_SORTED_UNIQUE | FLAG_ALL_ASCII,
         4,
         12,
-        &[(4, &dict_row_lens), (7, b"aaabbbcccddd")],
+        &[(1, &dict_row_lens), (5, b"aaabbbcccddd")],
     );
     let mut dict_ids = Vec::new();
     dict_ids.extend_from_slice(&[2u8, 0x06, 0, 0]); // bit_width = 2, CONST_U16 | OFFSET_U16
@@ -994,8 +994,8 @@ fn rejects_empty_page_without_all_ascii_and_non_empty_residuals_on_empty_or_all_
 
     let empty_bad_modes = [
         build_frse_v1_page((1u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[]),
-        build_frse_v1_page((2u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(1, &sym_table)]),
-        build_frse_v1_page((4u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(2, &alphabet16)]),
+        build_frse_v1_page((2u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(4, &sym_table)]),
+        build_frse_v1_page((4u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[(3, &alphabet16)]),
         build_frse_v1_page((6u16 << 2) | FLAG_ALL_ASCII, 0, 0, &[]),
     ];
     for wire in empty_bad_modes {
@@ -1021,24 +1021,24 @@ fn rejects_empty_page_without_all_ascii_and_non_empty_residuals_on_empty_or_all_
     let radix_zero_res = [0u8; 4]; // 1 group offset = 0
 
     let all_null_bad_modes = [
-        build_frse_v1_page(all_null_base | (1u16 << 2), 4, 0, &[(4, &zero_row_lens)]),
+        build_frse_v1_page(all_null_base | (1u16 << 2), 4, 0, &[(1, &zero_row_lens)]),
         build_frse_v1_page(
             all_null_base | (2u16 << 2),
             4,
             0,
-            &[(1, &sym_table), (4, &zero_row_lens), (7, &sym_zero_res)],
+            &[(1, &zero_row_lens), (4, &sym_table), (5, &sym_zero_res)],
         ),
         build_frse_v1_page(
             all_null_base | (4u16 << 2),
             4,
             0,
-            &[(2, &alphabet16), (4, &zero_row_lens), (7, &radix_zero_res)],
+            &[(1, &zero_row_lens), (3, &alphabet16), (5, &radix_zero_res)],
         ),
         build_frse_v1_page(
             all_null_base | (6u16 << 2),
             4,
             0,
-            &[(4, &zero_row_lens), (7, &row_lz_all_null)],
+            &[(1, &zero_row_lens), (5, &row_lz_all_null)],
         ),
     ];
     for wire in all_null_bad_modes {
@@ -1070,7 +1070,7 @@ fn rejects_radix_page_with_empty_exception_entry() {
         (4u16 << 2) | FLAG_ALL_ASCII,
         2,
         2,
-        &[(2, &alphabet16), (4, &row_lens), (7, &residuals)],
+        &[(1, &row_lens), (3, &alphabet16), (5, &residuals)],
     );
     let page = FrsePage::open(&baseline, &opts).expect("valid Nibble16 page");
     let mut row = Vec::new();
@@ -1091,10 +1091,10 @@ fn rejects_radix_page_with_empty_exception_entry() {
         2,
         2,
         &[
-            (2, &alphabet16),
-            (4, &row_lens),
+            (1, &row_lens),
+            (3, &alphabet16),
+            (5, &residuals),
             (6, &empty_exc),
-            (7, &residuals),
         ],
     );
     assert!(
@@ -1123,7 +1123,7 @@ fn rejects_row_lz_page_with_trailing_zero_token() {
             (6u16 << 2) | FLAG_ALL_ASCII,
             1,
             4,
-            &[(4, &row_lens), (7, &residuals)],
+            &[(1, &row_lens), (5, &residuals)],
         )
     };
 
@@ -1155,7 +1155,7 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
         (1u16 << 2) | FLAG_ALL_ASCII,
         2,
         6,
-        &[(4, &non_canon_single), (7, b"abcdef")],
+        &[(1, &non_canon_single), (5, b"abcdef")],
     );
     assert!(matches!(
         FrsePage::open(&page_single, &opts),
@@ -1170,7 +1170,7 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
     non_canon_indexed.extend_from_slice(&1u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&[0x00, 0x00]);
-    let page_indexed = build_frse_v1_page(FLAG_ALL_ASCII, 65, 0, &[(4, &non_canon_indexed)]);
+    let page_indexed = build_frse_v1_page(FLAG_ALL_ASCII, 65, 0, &[(1, &non_canon_indexed)]);
     assert!(matches!(
         FrsePage::open(&page_indexed, &opts),
         Err(FrseError::CorruptBlock { .. })
@@ -1187,7 +1187,7 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
         (1u16 << 2) | FLAG_ALL_ASCII,
         64,
         200,
-        &[(4, &dense_row_lens), (7, &payload)],
+        &[(1, &dense_row_lens), (5, &payload)],
     );
     assert!(matches!(
         FrsePage::open(&page_dense, &opts),

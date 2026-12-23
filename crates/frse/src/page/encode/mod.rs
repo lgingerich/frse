@@ -49,9 +49,9 @@ use std::ops::ControlFlow;
 use super::layout::{
     AnchorMode, BlockHeader, DELTA16_GROUP_SIZE, FLAG_ALL_ASCII, FLAG_ALL_NULL,
     FLAG_CONST_PREFIX_ALLOWS_EMPTY, FLAG_CONSTANT, FLAG_FOLDED_VALIDITY, FLAG_HAS_CHECKSUM,
-    FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, FLAG_LEX_SORTED_SYMS,
-    FLAG_SORTED_UNIQUE, ResidualMode, SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE,
-    SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
+    FLAG_HAS_CONST_PREFIX, FLAG_HAS_EXCEPTIONS, FLAG_HAS_NULLS, FLAG_SORTED_UNIQUE, ResidualMode,
+    SLOT_AUX, SLOT_CONST_PREFIX, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS, SLOT_ROW_LENS,
+    SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
 };
 use super::repr::{FrseBuf, FrsePage};
 use crate::codecs::mini_block::encode_mini_block_ids;
@@ -676,9 +676,6 @@ impl FramedEmitCtx<'_, '_> {
         let mut builder = WireBlockBuilder::new_appending(out, 64 + total_res / 2, expected_slots);
         let (null_count, folded_validity) =
             push_optional_validity(rows, self.config, &mut builder)?;
-        if !cp.is_empty() {
-            builder.push_section(SLOT_CONST_PREFIX, cp)?;
-        }
         emit_row_lens_section(&row_out_offsets, &mut builder)?;
         let mut aux = builder.start_section(SLOT_AUX);
         write_indexed_packed(prefix_lens.as_slice(), aux.buf_mut());
@@ -702,6 +699,9 @@ impl FramedEmitCtx<'_, '_> {
             prebuilt_radix,
             &mut builder,
         )?;
+        if !cp.is_empty() {
+            builder.push_section(SLOT_CONST_PREFIX, cp)?;
+        }
 
         self.finish_framed_header(
             builder,
@@ -798,7 +798,6 @@ impl FramedEmitCtx<'_, '_> {
 
         let mine_lp = self.config.allow_long_prefix();
         let (emitted, pending, used_cp) = if plan.standard {
-            builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
             let stripped = StrippedRows {
                 rows,
                 cp_len: narrow(plan.cp.len()),
@@ -810,6 +809,7 @@ impl FramedEmitCtx<'_, '_> {
             };
             let (mut em, pending) =
                 self.emit_framed_residuals_into(&stripped, raw, mine_lp, deferred_radix, builder)?;
+            builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
             em.all_ascii &= plan.cp.is_ascii();
             (em, pending, Some(plan.allows_empty))
         } else {
@@ -874,9 +874,6 @@ impl FramedEmitCtx<'_, '_> {
         }
         if emitted.has_exceptions {
             flags |= FLAG_HAS_EXCEPTIONS;
-        }
-        if emitted.mode == ResidualMode::Symbol {
-            flags |= FLAG_LEX_SORTED_SYMS;
         }
         let is_direct_raw = meta.anchor_mode == AnchorMode::Direct
             && emitted.mode == ResidualMode::Raw

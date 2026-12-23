@@ -231,7 +231,7 @@ impl FramedScan<'_> {
         ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        if !ignore_ascii_case && self.fp.layout.header.lex_sorted_syms() {
+        if !ignore_ascii_case {
             let ResidualLayout::Symbol {
                 symbol_table,
                 payload,

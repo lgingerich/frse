@@ -29,24 +29,24 @@
 //! │   bit   12     FLAG_CONSTANT                 (1 = zero-ID constant page)    │
 //! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
 //! │   bit   14     FLAG_FOLDED_VALIDITY          (1 = per-64-row folded bitmap) │
-//! │   bit   15     FLAG_LEX_SORTED_SYMS          (1 = lex-sorted SymbolTable)   │
+//! │   bit   15     reserved (0)                                                 │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ 16..16+4*k  Compact Section Directory (k = popcount(section_mask) <= 8)     │
 //! │             [len: u32 LE; k] in ascending slot order; every present len > 0 │
 //! │             Payloads follow contiguously in ascending slot order.           │
 //! │                                                                             │
 //! │   Common:      [0] VALIDITY        Arrow LSB-first or folded 64-row bitmap  │
-//! │   Constant:    [3] CONST_PREFIX    Constant value bytes (when non-empty)    │
+//! │   Constant:    [7] CONST_PREFIX    Constant value bytes (when non-empty)    │
 //! │   WholeDict:   [1] DICT_PAGE       Embedded Framed FrsePage (depth <= 1)    │
 //! │                [2] DICT_IDS        MiniBlockIds                             │
 //! │                [3..=7]             forbidden                                │
-//! │   Framed:      [1] SYMBOL_TABLE    Compact SymbolTable (U8 or U12)          │
-//! │                [2] RADIX_META      Alphabet16/64 + optional Skeleton        │
-//! │                [3] CONST_PREFIX    Constant prefix bytes (when bit 10 set)  │
-//! │                [4] ROW_LENS        IndexedPackedU32 (decoded row lengths)   │
-//! │                [5] AUX             Delta16 prefix_lens                      │
+//! │   Framed:      [1] ROW_LENS        IndexedPackedU32 (decoded row lengths)   │
+//! │                [2] AUX             Delta16 prefix_lens                      │
+//! │                [3] RADIX_META      Alphabet16/64 + optional Skeleton        │
+//! │                [4] SYMBOL_TABLE    Compact lex-sorted SymbolTable (U8/U12)  │
+//! │                [5] RESIDUALS       Residual payload                         │
 //! │                [6] EXCEPTIONS      RadixExceptions PFOR sidecar             │
-//! │                [7] RESIDUALS       Residual payload                         │
+//! │                [7] CONST_PREFIX    Constant prefix bytes (when bit 10 set)  │
 //! ├─────────────────────────────────────────────────────────────────────────────┤
 //! │ body_len..+4  Optional trailing 4-byte LE Castagnoli CRC32C over            │
 //! │               bytes[0..body_len] when FLAG_HAS_CHECKSUM is set              │
@@ -243,14 +243,15 @@ pub(super) const SLOT_VALIDITY: usize = 0;
 pub(super) const SLOT_DICT_PAGE: usize = 1;
 pub(super) const SLOT_DICT_IDS: usize = 2;
 
-/// Framed-specific slot indices (`IS_WHOLE_DICT == 0`).
-pub(super) const SLOT_SYMBOL_TABLE: usize = 1;
-pub(super) const SLOT_RADIX_META: usize = 2;
-pub(super) const SLOT_CONST_PREFIX: usize = 3;
-pub(super) const SLOT_ROW_LENS: usize = 4;
-pub(super) const SLOT_AUX: usize = 5;
+/// Framed-specific slot indices (`IS_WHOLE_DICT == 0`), ordered by canonical encode write order
+/// so [`WireBlockBuilder`] appends sections directly without post-encode payload rotation.
+pub(super) const SLOT_ROW_LENS: usize = 1;
+pub(super) const SLOT_AUX: usize = 2;
+pub(super) const SLOT_RADIX_META: usize = 3;
+pub(super) const SLOT_SYMBOL_TABLE: usize = 4;
+pub(super) const SLOT_RESIDUALS: usize = 5;
 pub(super) const SLOT_EXCEPTIONS: usize = 6;
-pub(super) const SLOT_RESIDUALS: usize = 7;
+pub(super) const SLOT_CONST_PREFIX: usize = 7;
 
 /// Header `flags: u16` bit layout.
 pub(super) const FLAG_IS_WHOLE_DICT: u16 = 1 << 0;
@@ -267,7 +268,7 @@ pub(super) const FLAG_SORTED_UNIQUE: u16 = 1 << 11;
 pub(super) const FLAG_CONSTANT: u16 = 1 << 12;
 pub(super) const FLAG_CONST_PREFIX_ALLOWS_EMPTY: u16 = 1 << 13;
 pub(super) const FLAG_FOLDED_VALIDITY: u16 = 1 << 14;
-pub(super) const FLAG_LEX_SORTED_SYMS: u16 = 1 << 15;
+const FLAG_RESERVED_MASK: u16 = 1 << 15;
 const FLAG_MODE_MASK: u16 = FLAG_IS_WHOLE_DICT | FLAG_PREFIX_DELTA16 | FLAG_RESIDUAL_MASK;
 
 /// Exact byte length of the `16 + 4*k` header and compact directory for `section_count` present
@@ -439,12 +440,6 @@ impl BlockHeader {
     #[must_use]
     pub(super) const fn folded_validity(self) -> bool {
         (self.flags & FLAG_FOLDED_VALIDITY) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(super) const fn lex_sorted_syms(self) -> bool {
-        (self.flags & FLAG_LEX_SORTED_SYMS) != 0
     }
 
     /// Encode this header and its compact section-length directory into `out[..header_and_dir_bytes]`.
@@ -844,7 +839,6 @@ fn validate_constant_header(header: BlockHeader) -> Result<(), FrseError> {
         || header.sorted_unique()
         || header.const_prefix_allows_empty()
         || header.has_exceptions()
-        || header.lex_sorted_syms()
     {
         return Err(FrseError::InvalidHeader);
     }
@@ -853,6 +847,9 @@ fn validate_constant_header(header: BlockHeader) -> Result<(), FrseError> {
 
 fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
     let residual_mode = header.residual_mode;
+    if (header.flags & FLAG_RESERVED_MASK) != 0 {
+        return Err(FrseError::InvalidHeader);
+    }
     if header.all_null() && !header.has_nulls() {
         return Err(FrseError::InvalidHeader);
     }
@@ -876,9 +873,6 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
         return Err(FrseError::InvalidHeader);
     }
     if header.folded_validity() && (!header.has_nulls() || header.all_null()) {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.lex_sorted_syms() && residual_mode != ResidualMode::Symbol {
         return Err(FrseError::InvalidHeader);
     }
     if header.const_prefix_allows_empty() && !header.has_const_prefix() {
@@ -1129,29 +1123,26 @@ fn build_framed_layout(
     }
 }
 
-/// LIFO rollback snapshot of a [`WireBlockBuilder`]'s output length, section directory, and write
-/// order.
+/// LIFO rollback snapshot of a [`WireBlockBuilder`]'s output length, section directory, and mask.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BuilderCheckpoint {
     buf_len: u64,
     dir: [SectionSpan; SECTION_SLOTS],
-    write_order: [u8; SECTION_SLOTS],
-    order_len: u8,
+    section_mask: u8,
 }
 
 /// Incremental builder for a compact `16 + 4*k`-byte `FRSE` (`version = 1`) wire block writing
 /// directly into a caller-supplied `Vec<u8>`.
 ///
 /// Supports both top-level encoding ([`Self::new_in`]) and zero-copy embedded sub-page encoding
-/// ([`Self::new_appending`]). Sections may be written in any order; [`Self::finish`] restores
-/// canonical ascending slot order in place and compacts any directory slack.
+/// ([`Self::new_appending`]). Non-empty sections must be written in strictly ascending slot order
+/// (matching the canonical wire directory order so [`Self::finish`] performs zero payload rotation).
 pub(super) struct WireBlockBuilder<'a> {
     buf: &'a mut Vec<u8>,
     base_offset: u64,
     reserved_header_bytes: u8,
     dir: [SectionSpan; SECTION_SLOTS],
-    write_order: [u8; SECTION_SLOTS],
-    order_len: u8,
+    section_mask: u8,
 }
 
 /// Typestate guard for writing directly into one wire section of a [`WireBlockBuilder`].
@@ -1216,9 +1207,13 @@ impl SectionWriter<'_, '_> {
                 detail: "wire block exceeds 4 GiB limit",
             });
         }
+        assert!(
+            self.builder.section_mask < (1u8 << slot),
+            "sections must be written in strictly ascending slot order (slot {slot}, mask {:#x})",
+            self.builder.section_mask
+        );
         self.builder.dir[slot] = SectionSpan { offset, len };
-        self.builder.write_order[usize::from(self.builder.order_len)] = self.slot;
-        self.builder.order_len += 1;
+        self.builder.section_mask |= 1u8 << slot;
         self.committed = true;
         Ok(())
     }
@@ -1270,26 +1265,23 @@ impl<'a> WireBlockBuilder<'a> {
             base_offset: narrow(base),
             reserved_header_bytes: narrow(reserved),
             dir: [SectionSpan::EMPTY; SECTION_SLOTS],
-            write_order: [0u8; SECTION_SLOTS],
-            order_len: 0,
+            section_mask: 0,
         }
     }
 
-    /// Capture a LIFO checkpoint of the builder's current buffer length, directory, and write
-    /// order.
+    /// Capture a LIFO checkpoint of the builder's current buffer length, directory, and section mask.
     #[inline]
     #[must_use]
     pub(super) fn checkpoint(&self) -> BuilderCheckpoint {
         BuilderCheckpoint {
             buf_len: narrow(self.buf.len()),
             dir: self.dir,
-            write_order: self.write_order,
-            order_len: self.order_len,
+            section_mask: self.section_mask,
         }
     }
 
     /// Roll back to `cp`, truncating the output buffer (while retaining capacity) and restoring
-    /// the section directory and write order.
+    /// the section directory and section mask.
     #[inline]
     pub(super) fn rollback(&mut self, cp: BuilderCheckpoint) {
         let len = u64_to_usize(cp.buf_len);
@@ -1299,8 +1291,7 @@ impl<'a> WireBlockBuilder<'a> {
         );
         self.buf.truncate(len);
         self.dir = cp.dir;
-        self.write_order = cp.write_order;
-        self.order_len = cp.order_len;
+        self.section_mask = cp.section_mask;
     }
 
     /// Read-only view of the underlying wire buffer (e.g. to snapshot a committed section).
@@ -1335,23 +1326,15 @@ impl<'a> WireBlockBuilder<'a> {
         sec.finish()
     }
 
-    /// Reorder any out-of-order sections into canonical ascending slot order in place, compact
-    /// directory header slack, write the `16 + 4*k` header + directory, and append a trailing
-    /// CRC32C if `header.has_checksum()` is set.
+    /// Compact any directory header slack, write the `16 + 4*k` header + directory, and append a
+    /// trailing CRC32C if `header.has_checksum()` is set.
     pub(super) fn finish(self, mut header: BlockHeader) -> Result<(), FrseError> {
         let base = u64_to_usize(self.base_offset);
         let reserved = usize::from(self.reserved_header_bytes);
-        let count = usize::from(self.order_len);
+        let section_mask = self.section_mask;
+        let count = section_mask.count_ones() as usize;
 
-        // 1. Canonicalize section payload order in place (no-op when already ascending).
-        let section_mask = canonicalize_sections_in_place(
-            &mut self.buf[base + reserved..],
-            &self.dir,
-            self.write_order,
-            count,
-        );
-
-        // 2. Align payload start to the exact `16 + 4 * popcount(section_mask)` boundary.
+        // 1. Align payload start to the exact `16 + 4 * popcount(section_mask)` boundary.
         let actual_header_bytes = header_and_dir_bytes(count);
         let old_end = self.buf.len();
         if actual_header_bytes < reserved {
@@ -1366,7 +1349,7 @@ impl<'a> WireBlockBuilder<'a> {
                 .copy_within(base + reserved..old_end, base + actual_header_bytes);
         }
 
-        // 3. Enforce 4 GiB wire ceiling and write compact header + directory.
+        // 2. Enforce 4 GiB wire ceiling and write compact header + directory.
         let block_len = (self.buf.len() - base) + header.checksum_bytes();
         if block_len > BLOCK_WIRE_BYTES_MAX as usize {
             return Err(FrseError::LimitExceeded {
@@ -1381,63 +1364,6 @@ impl<'a> WireBlockBuilder<'a> {
         }
         Ok(())
     }
-}
-
-fn canonicalize_sections_in_place(
-    payload: &mut [u8],
-    dir: &[SectionSpan; SECTION_SLOTS],
-    mut order: [u8; SECTION_SLOTS],
-    count: usize,
-) -> u8 {
-    assert!(
-        count <= SECTION_SLOTS,
-        "section count cannot exceed SECTION_SLOTS"
-    );
-    let mut lens = [0usize; SECTION_SLOTS];
-    let mut section_mask = 0u8;
-    let mut already_sorted = true;
-    let mut total_bytes = 0usize;
-    for i in 0..count {
-        let slot = usize::from(order[i]);
-        section_mask |= 1u8 << slot;
-        let section_len_bytes = dir[slot].len as usize;
-        lens[i] = section_len_bytes;
-        total_bytes += section_len_bytes;
-        if i > 0 && order[i] <= order[i - 1] {
-            already_sorted = false;
-        }
-    }
-    assert_eq!(
-        total_bytes,
-        payload.len(),
-        "present sections must partition the wire payload contiguously"
-    );
-    if !already_sorted {
-        let mut byte_offset_i = lens[0];
-        for i in 1..count {
-            let slot_i = order[i];
-            let section_len_bytes = lens[i];
-            let mut j = 0usize;
-            let mut byte_offset_j = 0usize;
-            while j < i && order[j] < slot_i {
-                byte_offset_j += lens[j];
-                j += 1;
-            }
-            if j < i {
-                payload[byte_offset_j..byte_offset_i + section_len_bytes]
-                    .rotate_right(section_len_bytes);
-                order[j..=i].rotate_right(1);
-                lens[j..=i].rotate_right(1);
-            }
-            byte_offset_i += section_len_bytes;
-        }
-        assert_eq!(
-            byte_offset_i,
-            payload.len(),
-            "canonicalized sections must partition the wire payload contiguously"
-        );
-    }
-    section_mask
 }
 
 #[cfg(test)]
@@ -1538,14 +1464,13 @@ mod tests {
             64,
             512,
         );
-        // Deliberately write sections out of order to test in-place ascending-slot compaction.
         let wire = WireBlockBuilder::build_vec(128, hdr, |builder| {
-            builder.push_section(SLOT_RESIDUALS, b"res")?;
-            builder.push_section(SLOT_AUX, b"plens")?;
             builder.push_section(SLOT_ROW_LENS, b"lens")?;
-            builder.push_section(SLOT_CONST_PREFIX, b"https://")?;
+            builder.push_section(SLOT_AUX, b"plens")?;
+            builder.push_section(SLOT_RADIX_META, b"alpha64")?;
+            builder.push_section(SLOT_RESIDUALS, b"res")?;
             builder.push_section(SLOT_EXCEPTIONS, b"exc")?;
-            builder.push_section(SLOT_RADIX_META, b"alpha64")
+            builder.push_section(SLOT_CONST_PREFIX, b"https://")
         })
         .expect("finish");
         let ValidatedLayout::Framed(framed) = ValidatedLayout::parse(&wire).expect("parse") else {
@@ -1852,7 +1777,7 @@ mod tests {
         builder.rollback(cp);
         assert!(builder.dir[SLOT_SYMBOL_TABLE].is_empty());
         assert!(builder.dir[SLOT_RESIDUALS].is_empty());
-        assert_eq!(builder.order_len, 1);
+        assert_eq!(builder.section_mask.count_ones(), 1);
         assert!(builder.buf.capacity() >= initial_cap);
 
         builder

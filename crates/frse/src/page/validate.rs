@@ -417,41 +417,15 @@ impl<'a> ValidatedFramed<'a> {
         tok_index: crate::util::tok_index::SymbolTokIndexView<'_>,
         stream: &[u8],
     ) -> Result<(), FrseError> {
+        const EMPTY_BITS: [u64; 64] = [0u64; 64];
         let non_ascii_bits = if self.check_ascii() && !sym_table.is_ascii() {
             Some(sym_table.non_ascii_symbol_bitset())
         } else {
             None
         };
-        const EMPTY_BITS: [u64; 64] = [0u64; 64];
-        match (sym_table.width(), non_ascii_bits.as_ref()) {
-            (SymbolWidth::U8, None) => self.validate_symbol_rows_inner::<false, false>(
-                sym_table,
-                tok_index,
-                stream,
-                &EMPTY_BITS,
-            ),
-            (SymbolWidth::U8, Some(bits)) => {
-                self.validate_symbol_rows_inner::<false, true>(sym_table, tok_index, stream, bits)
-            }
-            (SymbolWidth::U12, None) => self.validate_symbol_rows_inner::<true, false>(
-                sym_table,
-                tok_index,
-                stream,
-                &EMPTY_BITS,
-            ),
-            (SymbolWidth::U12, Some(bits)) => {
-                self.validate_symbol_rows_inner::<true, true>(sym_table, tok_index, stream, bits)
-            }
-        }
-    }
-
-    fn validate_symbol_rows_inner<const IS_U12: bool, const CHECK_NON_ASCII: bool>(
-        self,
-        sym_table: &SymbolTable,
-        tok_index: crate::util::tok_index::SymbolTokIndexView<'_>,
-        stream: &[u8],
-        non_ascii_bits: &[u64; 64],
-    ) -> Result<(), FrseError> {
+        let check_non_ascii = non_ascii_bits.is_some();
+        let bits = non_ascii_bits.as_ref().unwrap_or(&EMPTY_BITS);
+        let is_u12 = sym_table.width() == SymbolWidth::U12;
         let cp_len = self.cp_len();
         let allow_long_prefix = self.prefix_lens.is_none();
         let mut gbuf = GroupLens::new();
@@ -473,19 +447,29 @@ impl<'a> ValidatedFramed<'a> {
                     }
                     continue;
                 }
-                let decoded = if IS_U12 {
-                    sym_table.validate_tokens_u12::<CHECK_NON_ASCII>(
+                let decoded = match (is_u12, check_non_ascii) {
+                    (true, false) => sym_table.validate_tokens_u12::<false>(
                         stream,
                         tok_pos..tok_end,
                         allow_long_prefix,
-                        non_ascii_bits,
-                    )?
-                } else {
-                    sym_table.validate_tokens_u8::<CHECK_NON_ASCII>(
+                        bits,
+                    )?,
+                    (true, true) => sym_table.validate_tokens_u12::<true>(
+                        stream,
+                        tok_pos..tok_end,
+                        allow_long_prefix,
+                        bits,
+                    )?,
+                    (false, false) => sym_table.validate_tokens_u8::<false>(
                         &stream[tok_pos..tok_end],
                         allow_long_prefix,
-                        non_ascii_bits,
-                    )?
+                        bits,
+                    )?,
+                    (false, true) => sym_table.validate_tokens_u8::<true>(
+                        &stream[tok_pos..tok_end],
+                        allow_long_prefix,
+                        bits,
+                    )?,
                 };
                 if decoded != res_len as u64 {
                     return Err(FrseError::CorruptBlock {
@@ -518,9 +502,9 @@ impl<'a> ValidatedFramed<'a> {
                 detail: "Delta16 Symbol block cannot contain LongPrefix entries",
             });
         }
-        if self.fp.layout.header.lex_sorted_syms() && !sym_table.is_lex_sorted() {
+        if !sym_table.is_lex_sorted() {
             return Err(FrseError::CorruptBlock {
-                detail: "FLAG_LEX_SORTED_SYMS set on unsorted symbol dictionary",
+                detail: "Symbol dictionary is not strictly lexicographically sorted",
             });
         }
 
@@ -1191,8 +1175,8 @@ mod tests {
         let build_skel = |lens: &[u8], res: &[u8], raw_bytes: u32| {
             let mut wire = Vec::new();
             let mut b = WireBlockBuilder::new_in(&mut wire, 128, 3);
-            b.push_section(SLOT_RADIX_META, &meta_wire).expect("meta");
             b.push_section(SLOT_ROW_LENS, lens).expect("row_lens");
+            b.push_section(SLOT_RADIX_META, &meta_wire).expect("meta");
             b.push_section(SLOT_RESIDUALS, res).expect("residuals");
             b.finish(BlockHeader::new(
                 AnchorMode::Direct,
@@ -1308,9 +1292,6 @@ mod tests {
 
         let mut wire = Vec::new();
         let mut wb = WireBlockBuilder::new_appending(&mut wire, 64, 4);
-        if let Some(cp_bytes) = cp {
-            wb.push_section(SLOT_CONST_PREFIX, cp_bytes).expect("cp");
-        }
         let mut ls = wb.start_section(SLOT_ROW_LENS);
         write_indexed_packed(row_lens, ls.buf_mut());
         ls.finish().expect("lens");
@@ -1320,6 +1301,9 @@ mod tests {
             ax.finish().expect("aux");
         }
         wb.push_section(SLOT_RESIDUALS, residuals).expect("res");
+        if let Some(cp_bytes) = cp {
+            wb.push_section(SLOT_CONST_PREFIX, cp_bytes).expect("cp");
+        }
         let total: u32 = row_lens.iter().sum();
         let count = u32::try_from(row_lens.len()).expect("len fits u32");
         wb.finish(BlockHeader::new(anchor, res_mode, flags, count, total))
@@ -1397,11 +1381,11 @@ mod tests {
         crate::util::tok_index::write_symbol_tok_index(&[0, tok_count], &mut res_wire);
         let mut wire = Vec::new();
         let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 3);
-        wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)
-            .expect("table");
         let mut ls = wb.start_section(SLOT_ROW_LENS);
         write_indexed_packed([row_len].as_slice(), ls.buf_mut());
         ls.finish().expect("lens");
+        wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)
+            .expect("table");
         wb.push_section(SLOT_RESIDUALS, &res_wire).expect("res");
         wb.finish(BlockHeader::new(
             AnchorMode::Direct,

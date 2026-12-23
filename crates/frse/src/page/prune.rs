@@ -168,7 +168,7 @@ impl<'a> PagePruner<'a> {
             }
             PageKind::Constant(cp) => {
                 let matcher = super::pattern::CompiledLikeMatcher::<false>::compile(pattern);
-                fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+                fearless_simd::dispatch!(crate::util::slop::simd_level(), simd => {
                     matcher.scanner(simd, self.page.is_ascii()).matches(cp.value())
                 })
             }
@@ -306,20 +306,11 @@ fn framed_symbol_might_contain_like(
 }
 
 #[inline]
-fn symbol_first_token_might_match(
-    fp: FramedPage<'_>,
-    table: &SymbolTable,
-    body: &[u8],
-    is_prefix: bool,
-) -> bool {
-    if fp.layout.header.lex_sorted_syms() {
-        if is_prefix {
-            !table.build_lex_prefix_plan(body).is_empty()
-        } else {
-            !table.build_lex_eq_plan(body).is_empty()
-        }
+fn symbol_first_token_might_match(table: &SymbolTable, body: &[u8], is_prefix: bool) -> bool {
+    if is_prefix {
+        !table.build_lex_prefix_plan(body).is_empty()
     } else {
-        table.any_first_token_matches(body)
+        !table.build_lex_eq_plan(body).is_empty()
     }
 }
 
@@ -338,7 +329,7 @@ fn framed_symbol_matches_with_table(
     };
     body.is_empty()
         || (table.might_contain_bytes(body)
-            && (is_delta16 || symbol_first_token_might_match(fp, table, body, is_prefix)))
+            && (is_delta16 || symbol_first_token_might_match(table, body, is_prefix)))
 }
 
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
@@ -375,7 +366,7 @@ fn framed_body_might_match(fp: FramedPage<'_>, body: &[u8], is_prefix: bool) -> 
             // Under Direct, token 0 (body or LongPrefix) must also match the start of `body`.
             fp.with_symbol_table(symbol_table, |table| {
                 table.might_contain_bytes(body)
-                    && (is_delta16 || symbol_first_token_might_match(fp, table, body, is_prefix))
+                    && (is_delta16 || symbol_first_token_might_match(table, body, is_prefix))
             })
         }
         _ => true,

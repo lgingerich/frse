@@ -1073,7 +1073,7 @@ fn open_trusted_corrupt_framed_views_rejected_without_invalid_utf8() {
     assert_eq!(page.anchor_mode(), AnchorMode::Direct);
     assert_eq!(page.residual_mode(), frse::ResidualMode::Raw);
 
-    let (rl_off, _rl_len) = wire_section_span(buf.as_bytes(), 4).unwrap();
+    let (rl_off, _rl_len) = wire_section_span(buf.as_bytes(), 1).unwrap();
     assert_eq!(buf.as_bytes()[rl_off], 2, "ROW_LENS must use Indexed mode");
 
     // Corrupt group 1's cumulative offset in ROW_LENS (entry 1 at rl_off + 1 + 8 + 4) so
@@ -1216,7 +1216,7 @@ fn open_trusted_corrupt_whole_dict_offsets_rejected_without_invalid_utf8() {
     let split_buf = build_flat_whole_dict_66_entries(true);
     let (dict_off, dict_len) = wire_section_span(split_buf.as_bytes(), 1).unwrap();
     let (rl_rel, _) =
-        wire_section_span(&split_buf.as_bytes()[dict_off..dict_off + dict_len], 4).unwrap();
+        wire_section_span(&split_buf.as_bytes()[dict_off..dict_off + dict_len], 1).unwrap();
     let g1_cum_pos = dict_off + rl_rel + 1 + 8 + 4;
 
     let mut forged_split = split_buf.as_bytes().to_vec();
@@ -1241,7 +1241,7 @@ fn open_trusted_corrupt_whole_dict_offsets_rejected_without_invalid_utf8() {
     let valid_buf = build_flat_whole_dict_66_entries(false);
     let (vdict_off, vdict_len) = wire_section_span(valid_buf.as_bytes(), 1).unwrap();
     let (vrl_rel, _) =
-        wire_section_span(&valid_buf.as_bytes()[vdict_off..vdict_off + vdict_len], 4).unwrap();
+        wire_section_span(&valid_buf.as_bytes()[vdict_off..vdict_off + vdict_len], 1).unwrap();
     let vg1_cum_pos = vdict_off + vrl_rel + 1 + 8 + 4;
 
     let mut forged_shift = valid_buf.as_bytes().to_vec();

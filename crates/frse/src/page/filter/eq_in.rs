@@ -277,7 +277,7 @@ impl FramedScan<'_> {
         let lens = self.fp.row_lens()?;
         let sym_view = self.fp.symbol_view(payload)?;
         let max_active = self.max_active_rows();
-        let lex_sorted = !ignore_ascii_case && self.fp.layout.header.lex_sorted_syms();
+        let lex_sorted = !ignore_ascii_case;
         let check_row = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
             if ignore_ascii_case {
                 t.early_exit_eq::<true>(s, toks, body_needle)
