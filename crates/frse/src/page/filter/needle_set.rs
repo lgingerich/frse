@@ -297,6 +297,50 @@ impl NeedleSlot {
         index: EMPTY_SLOT_INDEX,
         len: 0,
     };
+
+    #[inline(always)]
+    fn insert_slot(
+        slots: &mut [Self],
+        mask: u64,
+        (hash, index, len): (u64, u32, u32),
+        mut is_dup: impl FnMut(usize) -> bool,
+    ) {
+        let mask_usize = u64_to_usize(mask);
+        let mut pos = u64_to_usize(hash) & mask_usize;
+        loop {
+            let slot = slots[pos];
+            if slot.index == EMPTY_SLOT_INDEX {
+                slots[pos] = Self { hash, index, len };
+                return;
+            }
+            if slot.hash == hash && slot.len == len && is_dup(slot.index as usize) {
+                return;
+            }
+            pos = (pos + 1) & mask_usize;
+        }
+    }
+
+    #[inline(always)]
+    fn probe_slot(
+        slots: &[Self],
+        mask: u64,
+        hash: u64,
+        len: u32,
+        mut matches_entry: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let mask_usize = u64_to_usize(mask);
+        let mut pos = u64_to_usize(hash) & mask_usize;
+        loop {
+            let slot = slots[pos];
+            if slot.index == EMPTY_SLOT_INDEX {
+                return false;
+            }
+            if slot.hash == hash && slot.len == len && matches_entry(slot.index as usize) {
+                return true;
+            }
+            pos = (pos + 1) & mask_usize;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -383,25 +427,9 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
         for (idx, &needle) in needles.iter().enumerate() {
             let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(needle);
             let nlen = u32::try_from(needle.len()).unwrap_or(u32::MAX);
-            let mut pos = u64_to_usize(hash & mask);
-            loop {
-                let slot = slots[pos];
-                if slot.index == EMPTY_SLOT_INDEX {
-                    slots[pos] = NeedleSlot {
-                        hash,
-                        index: narrow(idx),
-                        len: nlen,
-                    };
-                    break;
-                }
-                if slot.hash == hash
-                    && slot.len == nlen
-                    && slices_eq_case::<IGNORE_ASCII_CASE>(needles[slot.index as usize], needle)
-                {
-                    break;
-                }
-                pos = (pos + 1) & u64_to_usize(mask);
-            }
+            NeedleSlot::insert_slot(&mut slots, mask, (hash, narrow(idx), nlen), |i| {
+                slices_eq_case::<IGNORE_ASCII_CASE>(needles[i], needle)
+            });
         }
         Self {
             needles,
@@ -453,21 +481,9 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
         }
         let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(candidate);
         let clen = u32::try_from(candidate.len()).unwrap_or(u32::MAX);
-        let mask = u64_to_usize(self.mask);
-        let mut pos = u64_to_usize(hash) & mask;
-        loop {
-            let slot = self.slots[pos];
-            if slot.index == EMPTY_SLOT_INDEX {
-                return false;
-            }
-            if slot.hash == hash
-                && slot.len == clen
-                && slices_eq_case::<IGNORE_ASCII_CASE>(self.needles[slot.index as usize], candidate)
-            {
-                return true;
-            }
-            pos = (pos + 1) & mask;
-        }
+        NeedleSlot::probe_slot(&self.slots, self.mask, hash, clen, |i| {
+            slices_eq_case::<IGNORE_ASCII_CASE>(self.needles[i], candidate)
+        })
     }
 
     /// Expose the 8-byte prefilter state for static specialization in hot row loops (`filter_rows`).
@@ -728,25 +744,10 @@ impl PackedNeedleSet {
             let slice = &buf[s as usize..e as usize];
             let hash = fast_hash_bytes::<false>(slice)
                 ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let mut pos = u64_to_usize(hash & mask);
-            loop {
-                let slot = slots[pos];
-                if slot.index == EMPTY_SLOT_INDEX {
-                    slots[pos] = NeedleSlot {
-                        hash,
-                        index: narrow(idx),
-                        len: rlen,
-                    };
-                    break;
-                }
-                if slot.hash == hash && slot.len == rlen {
-                    let (es, ee, _) = entries[slot.index as usize];
-                    if &buf[es as usize..ee as usize] == slice {
-                        break;
-                    }
-                }
-                pos = (pos + 1) & u64_to_usize(mask);
-            }
+            NeedleSlot::insert_slot(&mut slots, mask, (hash, narrow(idx), rlen), |i| {
+                let (es, ee, _) = entries[i];
+                &buf[es as usize..ee as usize] == slice
+            });
         }
         (slots, mask)
     }
@@ -914,21 +915,10 @@ impl PackedNeedleSet {
         }
         let hash =
             fast_hash_bytes::<false>(packed) ^ u64::from(rlen).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mask = u64_to_usize(self.mask);
-        let mut pos = u64_to_usize(hash) & mask;
-        loop {
-            let slot = self.slots[pos];
-            if slot.index == EMPTY_SLOT_INDEX {
-                return false;
-            }
-            if slot.hash == hash && slot.len == rlen {
-                let (s, e, _) = self.entries[slot.index as usize];
-                if &self.buf[s as usize..e as usize] == packed {
-                    return true;
-                }
-            }
-            pos = (pos + 1) & mask;
-        }
+        NeedleSlot::probe_slot(&self.slots, self.mask, hash, rlen, |i| {
+            let (s, e, _) = self.entries[i];
+            &self.buf[s as usize..e as usize] == packed
+        })
     }
 }
 

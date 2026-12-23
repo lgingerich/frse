@@ -376,74 +376,19 @@ impl<'a> FilterScope<'a> {
 
     /// Write `selected(w) & valid(w)` into `out` (replaces `out` without pre-zeroing).
     pub(super) fn write_active_valid(self, validity: PageValidity<'_>, out: &mut Vec<u64>) {
-        if self.start >= self.end {
-            out.clear();
-            return;
-        }
-        let out_words = self.out_words();
-        let (lo_mask, hi_mask) = self.boundary_masks();
-        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
-        out.clear();
-        match validity {
-            PageValidity::AllNull => {
-                out.resize(out_words, 0);
-            }
-            PageValidity::AllValid => match self.selection_mask {
-                None => {
-                    out.resize(out_words, u64::MAX);
-                    out[0] &= lo_mask;
-                    out[out_words - 1] &= hi_mask;
-                }
-                Some(mask) if bit_shift == 0 => {
-                    out.extend_from_slice(&mask[..out_words]);
-                    out[out_words - 1] &= hi_mask;
-                }
-                Some(_) => {
-                    out.reserve(out_words);
-                    out.extend(self.group_range().map(|w| self.selected_word(w)));
-                }
-            },
-            PageValidity::Bitmap(bm) => {
-                let (chunks, tail_word) = self.validity_chunks(bm);
-                match self.selection_mask {
-                    None => {
-                        out.reserve(out_words);
-                        out.extend(chunks.iter().map(|&c| u64::from_le_bytes(c)));
-                        if let Some(tw) = tail_word {
-                            out.push(validity_word_raw(bm, tw));
-                        }
-                        out[0] &= lo_mask;
-                        out[out_words - 1] &= hi_mask;
-                    }
-                    Some(mask) if bit_shift == 0 => {
-                        let full_len = chunks.len();
-                        out.reserve(out_words);
-                        out.extend(
-                            chunks
-                                .iter()
-                                .zip(&mask[..full_len])
-                                .map(|(&c, &m)| m & u64::from_le_bytes(c)),
-                        );
-                        if let Some(tw) = tail_word {
-                            out.push(mask[full_len] & validity_word_raw(bm, tw));
-                        }
-                        out[out_words - 1] &= hi_mask;
-                    }
-                    Some(_) => {
-                        out.reserve(out_words);
-                        out.extend(self.group_range().map(|w| self.active_word(w, validity)));
-                    }
-                }
-            }
-            PageValidity::Folded(_) => {
-                out.reserve(out_words);
-                out.extend(self.group_range().map(|w| self.active_word(w, validity)));
-            }
-        }
+        self.write_validity_vec::<false>(validity, out);
     }
 
     /// Write `selected(w) & !valid(w)` (`IS NULL`) into `out` (replaces `out` without pre-zeroing).
     pub(super) fn write_nulls(self, validity: PageValidity<'_>, out: &mut Vec<u64>) {
+        self.write_validity_vec::<true>(validity, out);
+    }
+
+    fn write_validity_vec<const WANT_NULL: bool>(
+        self,
+        validity: PageValidity<'_>,
+        out: &mut Vec<u64>,
+    ) {
         if self.start >= self.end {
             out.clear();
             return;
@@ -452,11 +397,18 @@ impl<'a> FilterScope<'a> {
         let (lo_mask, hi_mask) = self.boundary_masks();
         let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
         out.clear();
-        match validity {
-            PageValidity::AllValid => {
-                out.resize(out_words, 0);
-            }
-            PageValidity::AllNull => match self.selection_mask {
+        let empty_val = matches!(
+            (WANT_NULL, validity),
+            (false, PageValidity::AllNull) | (true, PageValidity::AllValid)
+        );
+        let full_val = matches!(
+            (WANT_NULL, validity),
+            (false, PageValidity::AllValid) | (true, PageValidity::AllNull)
+        );
+        if empty_val {
+            out.resize(out_words, 0);
+        } else if full_val {
+            match self.selection_mask {
                 None => {
                     out.resize(out_words, u64::MAX);
                     out[0] &= lo_mask;
@@ -470,127 +422,74 @@ impl<'a> FilterScope<'a> {
                     out.reserve(out_words);
                     out.extend(self.group_range().map(|w| self.selected_word(w)));
                 }
-            },
-            PageValidity::Bitmap(bm) => {
-                let (chunks, tail_word) = self.validity_chunks(bm);
-                match self.selection_mask {
-                    None => {
-                        out.reserve(out_words);
-                        out.extend(chunks.iter().map(|&c| !u64::from_le_bytes(c)));
-                        if let Some(tw) = tail_word {
-                            out.push(!validity_word_raw(bm, tw));
-                        }
-                        out[0] &= lo_mask;
-                        out[out_words - 1] &= hi_mask;
-                    }
-                    Some(mask) if bit_shift == 0 => {
-                        let full_len = chunks.len();
-                        out.reserve(out_words);
-                        out.extend(
-                            chunks
-                                .iter()
-                                .zip(&mask[..full_len])
-                                .map(|(&c, &m)| m & !u64::from_le_bytes(c)),
-                        );
-                        if let Some(tw) = tail_word {
-                            out.push(mask[full_len] & !validity_word_raw(bm, tw));
-                        }
-                        out[out_words - 1] &= hi_mask;
-                    }
-                    Some(_) => {
-                        out.reserve(out_words);
-                        out.extend(
-                            self.group_range()
-                                .map(|w| self.selected_word(w) & !validity.word_in_range(w)),
-                        );
-                    }
+            }
+        } else if let PageValidity::Bitmap(bm) = validity {
+            self.write_validity_bitmap::<WANT_NULL>(
+                bm,
+                (out_words, bit_shift, lo_mask, hi_mask),
+                out,
+            );
+        } else {
+            out.reserve(out_words);
+            out.extend(self.group_range().map(|w| {
+                let v = validity.word_in_range(w);
+                self.selected_word(w) & if WANT_NULL { !v } else { v }
+            }));
+        }
+    }
+
+    fn write_validity_bitmap<const WANT_NULL: bool>(
+        self,
+        bm: &[u8],
+        (out_words, bit_shift, lo_mask, hi_mask): (usize, usize, u64, u64),
+        out: &mut Vec<u64>,
+    ) {
+        let val_word = |w: u64| if WANT_NULL { !w } else { w };
+        let (chunks, tail_word) = self.validity_chunks(bm);
+        out.reserve(out_words);
+        match self.selection_mask {
+            None => {
+                out.extend(chunks.iter().map(|&c| val_word(u64::from_le_bytes(c))));
+                if let Some(tw) = tail_word {
+                    out.push(val_word(validity_word_raw(bm, tw)));
                 }
+                out[0] &= lo_mask;
+                out[out_words - 1] &= hi_mask;
             }
-            PageValidity::Folded(_) => {
-                out.reserve(out_words);
+            Some(mask) if bit_shift == 0 => {
+                let full_len = chunks.len();
                 out.extend(
-                    self.group_range()
-                        .map(|w| self.selected_word(w) & !validity.word_in_range(w)),
+                    chunks
+                        .iter()
+                        .zip(&mask[..full_len])
+                        .map(|(&c, &m)| m & val_word(u64::from_le_bytes(c))),
                 );
+                if let Some(tw) = tail_word {
+                    out.push(mask[full_len] & val_word(validity_word_raw(bm, tw)));
+                }
+                out[out_words - 1] &= hi_mask;
             }
+            Some(_) => out.extend(self.group_range().map(|w| {
+                self.selected_word(w) & val_word(PageValidity::Bitmap(bm).word_in_range(w))
+            })),
         }
     }
 
     /// Fill `out[..out_words]` with `selected(w) & valid(w)`.
     pub(super) fn fill_active_valid(self, validity: PageValidity<'_>, out: &mut [u64]) {
-        let out_words = self.out_words().min(out.len());
-        if out_words == 0 {
-            return;
-        }
-        let out = &mut out[..out_words];
-        let (lo_mask, hi_mask) = self.boundary_masks();
-        let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
-        match validity {
-            PageValidity::AllNull => out.fill(0),
-            PageValidity::AllValid => match self.selection_mask {
-                None => {
-                    out.fill(u64::MAX);
-                    out[0] &= lo_mask;
-                    out[out_words - 1] &= hi_mask;
-                }
-                Some(mask) if bit_shift == 0 => {
-                    out.copy_from_slice(&mask[..out_words]);
-                    out[out_words - 1] &= hi_mask;
-                }
-                Some(_) => {
-                    for (w, dst) in self.group_range().zip(out.iter_mut()) {
-                        *dst = self.selected_word(w);
-                    }
-                }
-            },
-            PageValidity::Bitmap(bm) => {
-                let (chunks, tail_word) = self.validity_chunks(bm);
-                let full_len = chunks.len().min(out_words);
-                match self.selection_mask {
-                    None => {
-                        for (&c, dst) in chunks[..full_len].iter().zip(&mut out[..full_len]) {
-                            *dst = u64::from_le_bytes(c);
-                        }
-                        if let Some(tw) = tail_word
-                            && full_len < out_words
-                        {
-                            out[full_len] = validity_word_raw(bm, tw);
-                        }
-                        out[0] &= lo_mask;
-                        out[out_words - 1] &= hi_mask;
-                    }
-                    Some(mask) if bit_shift == 0 => {
-                        for ((&c, &m), dst) in chunks[..full_len]
-                            .iter()
-                            .zip(&mask[..full_len])
-                            .zip(&mut out[..full_len])
-                        {
-                            *dst = m & u64::from_le_bytes(c);
-                        }
-                        if let Some(tw) = tail_word
-                            && full_len < out_words
-                        {
-                            out[full_len] = mask[full_len] & validity_word_raw(bm, tw);
-                        }
-                        out[out_words - 1] &= hi_mask;
-                    }
-                    Some(_) => {
-                        for (w, dst) in self.group_range().zip(out.iter_mut()) {
-                            *dst = self.active_word(w, validity);
-                        }
-                    }
-                }
-            }
-            PageValidity::Folded(_) => {
-                for (w, dst) in self.group_range().zip(out.iter_mut()) {
-                    *dst = self.active_word(w, validity);
-                }
-            }
-        }
+        self.apply_active_slice::<false>(validity, out);
     }
 
     /// Replace each word of `out[..out_words]` with `active(w) & !out[i]`.
     pub(super) fn invert_within_active(self, validity: PageValidity<'_>, out: &mut [u64]) {
+        self.apply_active_slice::<true>(validity, out);
+    }
+
+    fn apply_active_slice<const INVERT_DST: bool>(
+        self,
+        validity: PageValidity<'_>,
+        out: &mut [u64],
+    ) {
         let out_words = self.out_words().min(out.len());
         if out_words == 0 {
             return;
@@ -598,58 +497,71 @@ impl<'a> FilterScope<'a> {
         let out = &mut out[..out_words];
         let (lo_mask, hi_mask) = self.boundary_masks();
         let bit_shift = (self.start as usize) & BITMAP_WORD_MASK;
+        let apply = |dst: &mut u64, active: u64| {
+            *dst = if INVERT_DST { active & !*dst } else { active };
+        };
         match validity {
             PageValidity::AllNull => out.fill(0),
             PageValidity::AllValid => match self.selection_mask {
                 None => {
-                    for dst in out.iter_mut() {
-                        *dst = !*dst;
+                    if INVERT_DST {
+                        for dst in out.iter_mut() {
+                            *dst = !*dst;
+                        }
+                    } else {
+                        out.fill(u64::MAX);
                     }
                     out[0] &= lo_mask;
                     out[out_words - 1] &= hi_mask;
                 }
                 Some(mask) if bit_shift == 0 => {
-                    for (dst, &m) in out.iter_mut().zip(&mask[..out_words]) {
-                        *dst = m & !*dst;
+                    if INVERT_DST {
+                        for (dst, &m) in out.iter_mut().zip(&mask[..out_words]) {
+                            *dst = m & !*dst;
+                        }
+                    } else {
+                        out.copy_from_slice(&mask[..out_words]);
                     }
                     out[out_words - 1] &= hi_mask;
                 }
                 Some(_) => {
                     for (w, dst) in self.group_range().zip(out.iter_mut()) {
-                        *dst = self.selected_word(w) & !*dst;
+                        apply(dst, self.selected_word(w));
                     }
                 }
             },
             PageValidity::Bitmap(bm) => {
-                self.invert_within_active_bitmap(bm, bit_shift, (lo_mask, hi_mask), out);
+                self.apply_active_bitmap::<INVERT_DST>(bm, (bit_shift, lo_mask, hi_mask), out);
             }
             PageValidity::Folded(_) => {
                 for (w, dst) in self.group_range().zip(out.iter_mut()) {
-                    *dst = self.active_word(w, validity) & !*dst;
+                    apply(dst, self.active_word(w, validity));
                 }
             }
         }
     }
 
-    fn invert_within_active_bitmap(
+    fn apply_active_bitmap<const INVERT_DST: bool>(
         self,
         bm: &[u8],
-        bit_shift: usize,
-        (lo_mask, hi_mask): (u64, u64),
+        (bit_shift, lo_mask, hi_mask): (usize, u64, u64),
         out: &mut [u64],
     ) {
         let out_words = out.len();
         let (chunks, tail_word) = self.validity_chunks(bm);
         let full_len = chunks.len().min(out_words);
+        let apply = |dst: &mut u64, active: u64| {
+            *dst = if INVERT_DST { active & !*dst } else { active };
+        };
         match self.selection_mask {
             None => {
                 for (&c, dst) in chunks[..full_len].iter().zip(&mut out[..full_len]) {
-                    *dst = u64::from_le_bytes(c) & !*dst;
+                    apply(dst, u64::from_le_bytes(c));
                 }
                 if let Some(tw) = tail_word
                     && full_len < out_words
                 {
-                    out[full_len] = validity_word_raw(bm, tw) & !out[full_len];
+                    apply(&mut out[full_len], validity_word_raw(bm, tw));
                 }
                 out[0] &= lo_mask;
                 out[out_words - 1] &= hi_mask;
@@ -660,18 +572,21 @@ impl<'a> FilterScope<'a> {
                     .zip(&mask[..full_len])
                     .zip(&mut out[..full_len])
                 {
-                    *dst = m & u64::from_le_bytes(c) & !*dst;
+                    apply(dst, m & u64::from_le_bytes(c));
                 }
                 if let Some(tw) = tail_word
                     && full_len < out_words
                 {
-                    out[full_len] = mask[full_len] & validity_word_raw(bm, tw) & !out[full_len];
+                    apply(
+                        &mut out[full_len],
+                        mask[full_len] & validity_word_raw(bm, tw),
+                    );
                 }
                 out[out_words - 1] &= hi_mask;
             }
             Some(_) => {
                 for (w, dst) in self.group_range().zip(out.iter_mut()) {
-                    *dst = self.active_word(w, PageValidity::Bitmap(bm)) & !*dst;
+                    apply(dst, self.active_word(w, PageValidity::Bitmap(bm)));
                 }
             }
         }

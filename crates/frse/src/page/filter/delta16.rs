@@ -664,22 +664,7 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
 ) -> (u64, u64) {
     let mut bits = 0u64;
     let mut undecided = 0u64;
-    if active == u64::MAX {
-        for lane in 0..PACKED_GROUP_SIZE {
-            let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
-            let (acc, und) = if ts < te {
-                verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
-            } else {
-                (0, 1)
-            };
-            bits |= acc << lane;
-            undecided |= und << lane;
-        }
-        return (bits, undecided);
-    }
-    while active != 0 {
-        let lane = active.trailing_zeros() as usize;
-        active &= active - 1;
+    let mut eval_lane = |lane: usize| {
         let (ts, te) = (tok_offs[lane], tok_offs[lane + 1]);
         let (acc, und) = if ts < te {
             verdicts[read_sym_tok::<IS_U8>(stream, te - 1)].accept_undecided_bits()
@@ -688,6 +673,17 @@ fn scan_ends_with_delta16_symbol_verdicts<const IS_U8: bool>(
         };
         bits |= acc << lane;
         undecided |= und << lane;
+    };
+    if active == u64::MAX {
+        for lane in 0..PACKED_GROUP_SIZE {
+            eval_lane(lane);
+        }
+        return (bits, undecided);
+    }
+    while active != 0 {
+        let lane = active.trailing_zeros() as usize;
+        active &= active - 1;
+        eval_lane(lane);
     }
     (bits, undecided)
 }
@@ -738,8 +734,102 @@ fn resolve_ends_with_delta16_symbol_undecided<const IGNORE_ASCII_CASE: bool>(
     bits
 }
 
+/// Per-group word evaluator shared across `Delta16 + {Symbol, Raw, Radix}` range and prefix scans.
+trait Delta16WordEval: Copy {
+    fn len_filter(self) -> Option<LenRange>;
+
+    fn build_tok0<'a>(
+        self,
+        table: &SymbolTable,
+        lo_buf: &'a mut Vec<u8>,
+        hi_buf: &'a mut Vec<u8>,
+    ) -> (&'a [u8], &'a [u8]);
+
+    fn eval_word<G: Delta16GroupOps>(
+        self,
+        meta: (u64, usize, u32),
+        gbuf: &GroupLens,
+        grp: &G,
+    ) -> u64;
+}
+
+impl Delta16WordEval for BetweenQuery<'_> {
+    #[inline(always)]
+    fn len_filter(self) -> Option<LenRange> {
+        None
+    }
+
+    #[inline]
+    fn build_tok0<'a>(
+        self,
+        table: &SymbolTable,
+        lo_buf: &'a mut Vec<u8>,
+        hi_buf: &'a mut Vec<u8>,
+    ) -> (&'a [u8], &'a [u8]) {
+        let lo = match self.lower {
+            Bound::Included(b) | Bound::Excluded(b) if !b.is_empty() => {
+                table.build_range_tok0_ord_lcp(b, lo_buf)
+            }
+            _ => &[],
+        };
+        let hi = match self.upper {
+            Bound::Included(b) | Bound::Excluded(b) if !b.is_empty() => {
+                table.build_range_tok0_ord_lcp(b, hi_buf)
+            }
+            _ => &[],
+        };
+        (lo, hi)
+    }
+
+    #[inline(always)]
+    fn eval_word<G: Delta16GroupOps>(
+        self,
+        meta: (u64, usize, u32),
+        gbuf: &GroupLens,
+        grp: &G,
+    ) -> u64 {
+        delta16_between_word(meta, gbuf, self, grp)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrefixEval<'a, const IGNORE_ASCII_CASE: bool> {
+    len_range: LenRange,
+    target: &'a [u8],
+}
+
+impl<const IGNORE_ASCII_CASE: bool> Delta16WordEval for PrefixEval<'_, IGNORE_ASCII_CASE> {
+    #[inline(always)]
+    fn len_filter(self) -> Option<LenRange> {
+        Some(self.len_range)
+    }
+
+    #[inline]
+    fn build_tok0<'a>(
+        self,
+        table: &SymbolTable,
+        lo_buf: &'a mut Vec<u8>,
+        _hi_buf: &'a mut Vec<u8>,
+    ) -> (&'a [u8], &'a [u8]) {
+        (
+            table.build_prefix_tok0_lcp::<IGNORE_ASCII_CASE>(self.target, lo_buf),
+            &[],
+        )
+    }
+
+    #[inline(always)]
+    fn eval_word<G: Delta16GroupOps>(
+        self,
+        meta: (u64, usize, u32),
+        gbuf: &GroupLens,
+        grp: &G,
+    ) -> u64 {
+        delta16_prefix_word::<_, IGNORE_ASCII_CASE>(meta, gbuf, self.target, grp)
+    }
+}
+
 impl FramedScan<'_> {
-    fn scan_delta16_between_symbol_width<const IS_U8: bool>(
+    fn scan_delta16_symbol_width<E: Delta16WordEval, const IS_U8: bool>(
         self,
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
@@ -747,7 +837,7 @@ impl FramedScan<'_> {
             crate::page::repr::SymbolPayloadView<'_>,
         ),
         (table, tok0_lo, tok0_hi): (&SymbolTable, &[u8], &[u8]),
-        query: BetweenQuery<'_>,
+        eval: E,
         out: &mut [u64],
     ) {
         let cp_len = self.fp.cp_len();
@@ -764,67 +854,26 @@ impl FramedScan<'_> {
             if active == 0 {
                 continue;
             }
-            let glen = gbuf.unpack(g, lens, Some(plens));
+            let (cand, glen) = match eval.len_filter() {
+                Some(lr) => {
+                    let cand = unpack_group_and_filter_len(lens, lr, g, active, &mut gbuf.rlens);
+                    if cand == 0 {
+                        continue;
+                    }
+                    (cand, plens.unpack_group(g, &mut gbuf.plens))
+                }
+                None => (active, gbuf.unpack(g, lens, Some(plens))),
+            };
             let _ = sym_view.unpack_group_tok_offsets(g, &mut grp.tok_offs);
-            *out_word = delta16_between_word((active, glen, cp_len), &gbuf, query, &grp);
+            *out_word = eval.eval_word((cand, glen, cp_len), &gbuf, &grp);
         }
     }
 
-    fn filter_between_delta16_symbol(
-        self,
-        (symbol_table, payload): (SectionSpan, SectionSpan),
-        (lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
-        query: BetweenQuery<'_>,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let sym_view = self.fp.symbol_view(payload)?;
-        self.fp.with_symbol_table(symbol_table, |table| {
-            with_query_scratch(
-                |s| &s.nfa_start,
-                |lo_buf| {
-                    with_query_scratch(
-                        |s| &s.packed_needle,
-                        |hi_buf| {
-                            let tok0_lo: &[u8] = match query.lower {
-                                Bound::Included(lo) | Bound::Excluded(lo) if !lo.is_empty() => {
-                                    table.build_range_tok0_ord_lcp(lo, lo_buf)
-                                }
-                                _ => &[],
-                            };
-                            let tok0_hi: &[u8] = match query.upper {
-                                Bound::Included(hi) | Bound::Excluded(hi) if !hi.is_empty() => {
-                                    table.build_range_tok0_ord_lcp(hi, hi_buf)
-                                }
-                                _ => &[],
-                            };
-                            match table.width() {
-                                SymbolWidth::U8 => self.scan_delta16_between_symbol_width::<true>(
-                                    (lens, plens, sym_view),
-                                    (table, tok0_lo, tok0_hi),
-                                    query,
-                                    out,
-                                ),
-                                SymbolWidth::U12 => self
-                                    .scan_delta16_between_symbol_width::<false>(
-                                        (lens, plens, sym_view),
-                                        (table, tok0_lo, tok0_hi),
-                                        query,
-                                        out,
-                                    ),
-                            }
-                        },
-                    );
-                },
-            );
-        });
-        Ok(())
-    }
-
-    fn filter_between_delta16_raw(
+    fn scan_delta16_raw<E: Delta16WordEval>(
         self,
         payload: SectionSpan,
         (lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
-        query: BetweenQuery<'_>,
+        eval: E,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         let raw_view = self.fp.raw_view(payload)?;
@@ -839,11 +888,111 @@ impl FramedScan<'_> {
             if active == 0 {
                 continue;
             }
+            let cand = match eval.len_filter() {
+                Some(lr) => {
+                    let c = unpack_group_and_filter_len(lens, lr, g, active, &mut gbuf.rlens);
+                    if c == 0 {
+                        continue;
+                    }
+                    c
+                }
+                None => active,
+            };
             let glen =
                 raw_view.unpack_group_offsets(g, lens, Some(plens), &mut gbuf, &mut grp.offs);
-            *out_word = delta16_between_word((active, glen, cp_len), &gbuf, query, &grp);
+            *out_word = eval.eval_word((cand, glen, cp_len), &gbuf, &grp);
         }
         Ok(())
+    }
+
+    fn scan_delta16_radix<E: Delta16WordEval>(
+        self,
+        (lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
+        eval: E,
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        let cp_len = self.fp.cp_len();
+        self.fp.with_radix_ctx(|ctx| {
+            let mut rbuf = RadixGroupBuf::new();
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let cand = match eval.len_filter() {
+                    Some(lr) => {
+                        let c =
+                            unpack_group_and_filter_len(lens, lr, g, active, &mut rbuf.lens.rlens);
+                        if c == 0 {
+                            continue;
+                        }
+                        c
+                    }
+                    None => active,
+                };
+                let glen = rbuf.unpack(ctx, g, lens, Some(plens));
+                let grp = Delta16RadixGroup {
+                    ctx,
+                    base: g * PACKED_GROUP_SIZE,
+                    spans: &rbuf.spans,
+                };
+                *out_word = eval.eval_word((cand, glen, cp_len), &rbuf.lens, &grp);
+            }
+        })
+    }
+
+    fn scan_delta16_groups<E: Delta16WordEval>(
+        self,
+        plens: IndexedPackedU32<'_>,
+        eval: E,
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        let lens = self.fp.row_lens()?;
+        match self.fp.layout.residuals {
+            ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } => {
+                let sym_view = self.fp.symbol_view(payload)?;
+                self.fp.with_symbol_table(symbol_table, |table| {
+                    with_query_scratch(
+                        |s| &s.nfa_start,
+                        |lo_buf| {
+                            with_query_scratch(
+                                |s| &s.packed_needle,
+                                |hi_buf| {
+                                    let (tok0_lo, tok0_hi) = eval.build_tok0(table, lo_buf, hi_buf);
+                                    match table.width() {
+                                        SymbolWidth::U8 => self
+                                            .scan_delta16_symbol_width::<E, true>(
+                                                (lens, plens, sym_view),
+                                                (table, tok0_lo, tok0_hi),
+                                                eval,
+                                                out,
+                                            ),
+                                        SymbolWidth::U12 => self
+                                            .scan_delta16_symbol_width::<E, false>(
+                                                (lens, plens, sym_view),
+                                                (table, tok0_lo, tok0_hi),
+                                                eval,
+                                                out,
+                                            ),
+                                    }
+                                },
+                            );
+                        },
+                    );
+                });
+                Ok(())
+            }
+            ResidualLayout::Raw { payload } => {
+                self.scan_delta16_raw(payload, (lens, plens), eval, out)
+            }
+            ResidualLayout::Radix { .. } => self.scan_delta16_radix((lens, plens), eval, out),
+            ResidualLayout::Empty | ResidualLayout::RowLz { .. } => {
+                unreachable!("caller checked delta16_supports_lcp_scan")
+            }
+        }
     }
 
     pub(super) fn filter_between_delta16(
@@ -853,48 +1002,13 @@ impl FramedScan<'_> {
         (empty_matches, exact_cp_matches): (bool, bool),
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let lens = self.fp.row_lens()?;
-        let cp_len = self.fp.cp_len();
         let query = BetweenQuery {
             lower,
             upper,
             empty_matches,
             exact_cp_matches,
         };
-        match self.fp.layout.residuals {
-            ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } => self.filter_between_delta16_symbol(
-                (symbol_table, payload),
-                (lens, plens),
-                query,
-                out,
-            ),
-            ResidualLayout::Raw { payload } => {
-                self.filter_between_delta16_raw(payload, (lens, plens), query, out)
-            }
-            ResidualLayout::Radix { .. } => self.fp.with_radix_ctx(|ctx| {
-                let mut rbuf = RadixGroupBuf::new();
-                for (g, out_word) in self.groups(out) {
-                    let active = self.active_word(g);
-                    if active == 0 {
-                        continue;
-                    }
-                    let glen = rbuf.unpack(ctx, g, lens, Some(plens));
-                    let grp = Delta16RadixGroup {
-                        ctx,
-                        base: g * PACKED_GROUP_SIZE,
-                        spans: &rbuf.spans,
-                    };
-                    *out_word =
-                        delta16_between_word((active, glen, cp_len), &rbuf.lens, query, &grp);
-                }
-            }),
-            ResidualLayout::Empty | ResidualLayout::RowLz { .. } => {
-                unreachable!("caller checked delta16_supports_lcp_scan")
-            }
-        }
+        self.scan_delta16_groups(plens, query, out)
     }
 
     pub(super) fn dispatch_prefix_delta16(
@@ -906,182 +1020,9 @@ impl FramedScan<'_> {
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         if ignore_ascii_case {
-            self.filter_prefix_delta16::<true>(plens, len_range, target, out)
+            self.scan_delta16_groups(plens, PrefixEval::<true> { len_range, target }, out)
         } else {
-            self.filter_prefix_delta16::<false>(plens, len_range, target, out)
-        }
-    }
-
-    fn scan_delta16_prefix_symbol_width<const IGNORE_ASCII_CASE: bool, const IS_U8: bool>(
-        self,
-        (lens, plens, sym_view): (
-            IndexedPackedU32<'_>,
-            IndexedPackedU32<'_>,
-            crate::page::repr::SymbolPayloadView<'_>,
-        ),
-        (table, tok0_lcp): (&SymbolTable, &[u8]),
-        (len_range, target): (LenRange, &[u8]),
-        out: &mut [u64],
-    ) {
-        let cp_len = self.fp.cp_len();
-        let mut gbuf = GroupLens::new();
-        let mut grp = Delta16SymbolGroup::<IS_U8> {
-            table,
-            stream: sym_view.stream,
-            tok0_lo: tok0_lcp,
-            tok0_hi: &[],
-            tok_offs: [0usize; PACKED_GROUP_SIZE + 1],
-        };
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut gbuf.rlens);
-            if cand == 0 {
-                continue;
-            }
-            let glen = plens.unpack_group(g, &mut gbuf.plens);
-            let _ = sym_view.unpack_group_tok_offsets(g, &mut grp.tok_offs);
-            *out_word = delta16_prefix_word::<_, IGNORE_ASCII_CASE>(
-                (cand, glen, cp_len),
-                &gbuf,
-                target,
-                &grp,
-            );
-        }
-    }
-
-    fn filter_prefix_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
-        self,
-        (symbol_table, payload): (SectionSpan, SectionSpan),
-        (lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
-        (len_range, target): (LenRange, &[u8]),
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let sym_view = self.fp.symbol_view(payload)?;
-        self.fp.with_symbol_table(symbol_table, |table| {
-            with_query_scratch(
-                |s| &s.nfa_start,
-                |tok0_buf| {
-                    let tok0_lcp =
-                        table.build_prefix_tok0_lcp::<IGNORE_ASCII_CASE>(target, tok0_buf);
-                    match table.width() {
-                        SymbolWidth::U8 => self
-                            .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, true>(
-                                (lens, plens, sym_view),
-                                (table, tok0_lcp),
-                                (len_range, target),
-                                out,
-                            ),
-                        SymbolWidth::U12 => self
-                            .scan_delta16_prefix_symbol_width::<IGNORE_ASCII_CASE, false>(
-                                (lens, plens, sym_view),
-                                (table, tok0_lcp),
-                                (len_range, target),
-                                out,
-                            ),
-                    }
-                },
-            );
-        });
-        Ok(())
-    }
-
-    fn filter_prefix_delta16_raw<const IGNORE_ASCII_CASE: bool>(
-        self,
-        payload: SectionSpan,
-        (lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
-        (len_range, target): (LenRange, &[u8]),
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let raw_view = self.fp.raw_view(payload)?;
-        let cp_len = self.fp.cp_len();
-        let mut gbuf = GroupLens::new();
-        let mut grp = Delta16RawGroup {
-            data: raw_view.data,
-            offs: [0usize; PACKED_GROUP_SIZE + 1],
-        };
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut gbuf.rlens);
-            if cand == 0 {
-                continue;
-            }
-            let glen =
-                raw_view.unpack_group_offsets(g, lens, Some(plens), &mut gbuf, &mut grp.offs);
-            *out_word = delta16_prefix_word::<_, IGNORE_ASCII_CASE>(
-                (cand, glen, cp_len),
-                &gbuf,
-                target,
-                &grp,
-            );
-        }
-        Ok(())
-    }
-
-    fn filter_prefix_delta16<const IGNORE_ASCII_CASE: bool>(
-        self,
-        plens: IndexedPackedU32<'_>,
-        len_range: LenRange,
-        target: &[u8],
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let lens = self.fp.row_lens()?;
-        let cp_len = self.fp.cp_len();
-        match self.fp.layout.residuals {
-            ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } => self.filter_prefix_delta16_symbol::<IGNORE_ASCII_CASE>(
-                (symbol_table, payload),
-                (lens, plens),
-                (len_range, target),
-                out,
-            ),
-            ResidualLayout::Raw { payload } => self.filter_prefix_delta16_raw::<IGNORE_ASCII_CASE>(
-                payload,
-                (lens, plens),
-                (len_range, target),
-                out,
-            ),
-            ResidualLayout::Radix { .. } => self.fp.with_radix_ctx(|ctx| {
-                let mut rbuf = RadixGroupBuf::new();
-                for (g, out_word) in self.groups(out) {
-                    let active = self.active_word(g);
-                    if active == 0 {
-                        continue;
-                    }
-                    let cand = unpack_group_and_filter_len(
-                        lens,
-                        len_range,
-                        g,
-                        active,
-                        &mut rbuf.lens.rlens,
-                    );
-                    if cand == 0 {
-                        continue;
-                    }
-                    let glen = rbuf.unpack(ctx, g, lens, Some(plens));
-                    let grp = Delta16RadixGroup {
-                        ctx,
-                        base: g * PACKED_GROUP_SIZE,
-                        spans: &rbuf.spans,
-                    };
-                    *out_word = delta16_prefix_word::<_, IGNORE_ASCII_CASE>(
-                        (cand, glen, cp_len),
-                        &rbuf.lens,
-                        target,
-                        &grp,
-                    );
-                }
-            }),
-            ResidualLayout::Empty | ResidualLayout::RowLz { .. } => {
-                unreachable!("caller checked delta16_supports_lcp_scan")
-            }
+            self.scan_delta16_groups(plens, PrefixEval::<false> { len_range, target }, out)
         }
     }
 

@@ -37,6 +37,13 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 // Compressed-domain `Direct + Radix` helpers
 // ================================================================================================
 
+#[inline(always)]
+fn clean_const_len(ctx: RadixGroupCtx<'_>, lens: IndexedPackedU32<'_>) -> Option<u32> {
+    (ctx.exceptions.is_none() && matches!(ctx.validity, PageValidity::AllValid))
+        .then(|| lens.constant_value())
+        .flatten()
+}
+
 #[inline]
 pub(super) fn fill_cp_res_lens(
     cp_len: u32,
@@ -330,10 +337,7 @@ impl FramedScan<'_> {
         packed: &[u8],
         out: &mut [u64],
     ) {
-        if ctx.exceptions.is_none()
-            && matches!(ctx.validity, PageValidity::AllValid)
-            && let Some(const_len) = lens.constant_value()
-        {
+        if let Some(const_len) = clean_const_len(ctx, lens) {
             if const_len != target_rlen {
                 return;
             }
@@ -428,10 +432,7 @@ impl FramedScan<'_> {
         if probe.is_all_reject() {
             return;
         }
-        if ctx.exceptions.is_none()
-            && matches!(ctx.validity, PageValidity::AllValid)
-            && let Some(const_len) = lens.constant_value()
-        {
+        if let Some(const_len) = clean_const_len(ctx, lens) {
             if const_len != target_rlen {
                 return;
             }
@@ -572,10 +573,7 @@ impl FramedScan<'_> {
         let lens = self.fp.row_lens()?;
         let cp_len = self.fp.cp_len();
         self.fp.with_radix_ctx(|ctx| {
-            if ctx.exceptions.is_none()
-                && matches!(ctx.validity, PageValidity::AllValid)
-                && let Some(const_len) = lens.constant_value()
-            {
+            if let Some(const_len) = clean_const_len(ctx, lens) {
                 if const_len == 0 {
                     if empty_matches {
                         self.fill_all_active(out);
@@ -674,10 +672,7 @@ impl FramedScan<'_> {
             let probe = build_radix_first_probe(ctx.meta, |p, ex, _| {
                 eval_prefix_starts_with::<IGNORE_ASCII_CASE>(p, ex, body_prefix)
             });
-            if ctx.exceptions.is_none()
-                && matches!(ctx.validity, PageValidity::AllValid)
-                && let Some(const_len) = lens.constant_value()
-            {
+            if let Some(const_len) = clean_const_len(ctx, lens) {
                 if const_len < min_rlen {
                     return;
                 }
@@ -768,10 +763,7 @@ impl FramedScan<'_> {
             let probe = build_radix_last_probe(ctx.meta, |tail, full| {
                 eval_suffix_ends_with::<IGNORE_ASCII_CASE>(tail, full, suffix)
             });
-            if ctx.exceptions.is_none()
-                && matches!(ctx.validity, PageValidity::AllValid)
-                && let Some(const_len) = lens.constant_value()
-            {
+            if let Some(const_len) = clean_const_len(ctx, lens) {
                 if const_len < min_rlen {
                     return;
                 }
