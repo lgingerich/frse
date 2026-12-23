@@ -1,7 +1,7 @@
 //! Fast `O(1)` `IN`-list membership sets and 16-byte prefix indices for compressed-domain filter
 //! pushdown (`Direct + Symbol`, `Direct + Radix`, `Direct + RowLz`, and decoded fallback).
 
-use crate::util::bytes::{ascii_lower_word, mask_popcount, slices_eq_case};
+use crate::util::bytes::{ascii_lower_word, slices_eq_case};
 use crate::util::{narrow, u64_to_usize};
 
 /// Break-even needle count above which [`NeedleSet`] switches from linear scan to open-addressed
@@ -106,26 +106,19 @@ fn choose_window_anchor<'a, const IGNORE_ASCII_CASE: bool>(
             n_cands += 1;
         }
     }
-    let mut sketches = [[0u64; 4]; 4];
+    let mut sketches = [0u64; 4];
     for i in 0..count {
         let s = get(i);
         for c in 0..n_cands {
             let (fe, off) = cands[c];
             let w = read_window_word_checked::<IGNORE_ASCII_CASE>(s, width, fe, off)
                 .expect("needle length >= anchor width + offset");
-            let h = mix64(w);
-            sketches[c][(h & 3) as usize] |= 1u64 << ((h >> 2) & 63);
+            sketches[c] |= 1u64 << (mix64(w) & 63);
         }
     }
-    let mut best_idx = 0usize;
-    let mut best_pop = mask_popcount(sketches[0]);
-    for (c, &sk) in sketches.iter().enumerate().take(n_cands).skip(1) {
-        let pop = mask_popcount(sk);
-        if pop > best_pop {
-            best_pop = pop;
-            best_idx = c;
-        }
-    }
+    let best_idx = (0..n_cands)
+        .max_by_key(|&c| sketches[c].count_ones())
+        .expect("n_cands >= 2");
     let (from_end, offset) = cands[best_idx];
     (
         width,

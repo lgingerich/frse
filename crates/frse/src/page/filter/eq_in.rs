@@ -2,15 +2,15 @@ use std::ops::Range;
 
 use super::delta16::{delta16_supports_lcp_scan, quarter_min_plen_tail};
 use super::needle_set::{
-    ConstStrideRunner, Fast8Prefilter, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet,
-    PrefixIndexMode, PrefixNeedleIndex, bloom_word_may_hit, pack_head16,
+    ConstStrideRunner, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixIndexMode,
+    PrefixNeedleIndex, pack_head16,
 };
 use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
 };
 use super::scan::{
-    FramedScan, LenRange, PageScan, ascii_ci_word8, bytes_eq, read_sym_tok,
-    should_build_symbol_verdicts, unpack_group_and_filter_len, with_query_scratch,
+    FramedScan, LenRange, PageScan, bytes_eq, read_sym_tok, should_build_symbol_verdicts,
+    unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
@@ -24,7 +24,7 @@ use crate::page::repr::{
     SymbolPayloadView,
 };
 use crate::util::bitmap::{BITMAP_WORD_BITS, set_bit};
-use crate::util::bytes::ascii_lower_word;
+use crate::util::bytes::fast_slice_eq;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -353,11 +353,6 @@ impl FramedScan<'_> {
         if lens.constant_value().is_some_and(|c| c != target_len) {
             return Ok(());
         }
-        if self.group_count() <= 4
-            && !self.any_active_row_matches_len(lens, |rlen| rlen == target_len)
-        {
-            return Ok(());
-        }
         let body_needle = if cp.is_empty() {
             needle
         } else if needle.len() < cp.len() || !bytes_eq(&needle[..cp.len()], cp, ignore_ascii_case) {
@@ -382,27 +377,13 @@ impl FramedScan<'_> {
             return Ok(());
         }
         if ignore_ascii_case {
-            if let Some((&head_bytes, tail)) = needle.split_first_chunk::<8>() {
-                let (alpha_mask, target_head) = ascii_ci_word8(head_bytes);
-                self.filter_rows(out, LenRange::exact(target_len), |row| {
-                    row.split_first_chunk::<8>().is_some_and(|(&c, rest)| {
-                        (u64::from_ne_bytes(c) | alpha_mask) == target_head
-                            && rest.eq_ignore_ascii_case(tail)
-                    })
-                })
-            } else {
-                self.filter_rows(out, LenRange::exact(target_len), |row| {
-                    row.eq_ignore_ascii_case(needle)
-                })
-            }
-        } else if let Some((&head_bytes, tail)) = needle.split_first_chunk::<8>() {
-            let head = u64::from_ne_bytes(head_bytes);
             self.filter_rows(out, LenRange::exact(target_len), |row| {
-                row.split_first_chunk::<8>()
-                    .is_some_and(|(&c, rest)| u64::from_ne_bytes(c) == head && rest == tail)
+                row.eq_ignore_ascii_case(needle)
             })
         } else {
-            self.filter_rows(out, LenRange::exact(target_len), |row| row == needle)
+            self.filter_rows(out, LenRange::exact(target_len), |row| {
+                fast_slice_eq(row, needle)
+            })
         }
     }
 
@@ -444,61 +425,6 @@ impl FramedScan<'_> {
             return Ok(());
         };
         self.filter_rows_needle_set(&set, len_range, out)
-    }
-
-    fn filter_raw_var_len_needle_set<const IGNORE_ASCII_CASE: bool>(
-        self,
-        lens: IndexedPackedU32<'_>,
-        raw_view: crate::page::repr::RawPayloadView<'_>,
-        set: &NeedleSet<'_, IGNORE_ASCII_CASE>,
-        len_range: LenRange,
-        out: &mut [u64],
-    ) {
-        let read8 = |row: &[u8], from_end: bool, off: usize| -> Option<u64> {
-            let pos = if from_end {
-                row.len().checked_sub(8 + off)?
-            } else {
-                off
-            };
-            let w = u64::from_le_bytes(*row.get(pos..)?.first_chunk::<8>()?);
-            Some(if IGNORE_ASCII_CASE {
-                ascii_lower_word(w)
-            } else {
-                w
-            })
-        };
-        match set.fast8_prefilter() {
-            Fast8Prefilter::Small {
-                anchors: [a0, a1, a2, a3],
-                from_end,
-                offset,
-            } => {
-                let offset = offset as usize;
-                self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
-                    set.may_match_len(row.len())
-                        && read8(row, from_end, offset)
-                            .is_some_and(|w| (w == a0) | (w == a1) | (w == a2) | (w == a3))
-                        && set.contains_after_prefilter(row)
-                });
-            }
-            Fast8Prefilter::Bloom {
-                words,
-                mask,
-                from_end,
-                offset,
-            } => {
-                let offset = offset as usize;
-                self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| {
-                    set.may_match_len(row.len())
-                        && read8(row, from_end, offset)
-                            .is_some_and(|w| bloom_word_may_hit(words, mask, w))
-                        && set.contains_after_prefilter(row)
-                });
-            }
-            Fast8Prefilter::General => {
-                self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| set.contains(row));
-            }
-        }
     }
 
     fn filter_rows_needle_set<const IGNORE_ASCII_CASE: bool>(
@@ -544,7 +470,7 @@ impl FramedScan<'_> {
                 }
                 return Ok(());
             }
-            self.filter_raw_var_len_needle_set(lens, raw_view, set, len_range, out);
+            self.scan_raw_var_len_pred(lens, raw_view, len_range, out, |row| set.contains(row));
             return Ok(());
         }
         self.filter_rows(out, len_range, |row| set.contains(row))
@@ -576,12 +502,13 @@ impl FramedScan<'_> {
         has_exact_cp: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        match (has_empty, has_exact_cp) {
-            (false, false) => Ok(()),
-            (true, false) => self.filter_by_len_range(LenRange::exact(0), out),
-            (false, true) => self.filter_by_len_range(LenRange::exact(cp_len), out),
-            (true, true) => self.filter_by_row_len(out, |rlen| rlen == 0 || rlen == cp_len),
+        if has_empty {
+            self.filter_by_len_range(LenRange::exact(0), out)?;
         }
+        if has_exact_cp {
+            self.filter_by_len_range(LenRange::exact(cp_len), out)?;
+        }
+        Ok(())
     }
 
     /// Strip `const_prefix` from `needles` and handle the degenerate case where `const_prefix` is
@@ -1439,7 +1366,6 @@ fn build_packed_radix_needle_set<const IGNORE_ASCII_CASE: bool>(
 #[cfg(test)]
 mod tests {
     use super::super::tests::expected_bitmap;
-    use super::ascii_ci_word8;
     use crate::{EncodeInput, FrseCodec};
 
     fn assert_eq_ne_parity(
@@ -1503,19 +1429,6 @@ mod tests {
                         assert_eq!(out, expected_bitmap(rows, r.clone(), mask, ne_pred));
                     }
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn ascii_ci_head8_is_exact_over_all_byte_values() {
-        for base in 0..=255u8 {
-            let head = [base; 8];
-            let (mask, target) = ascii_ci_word8(head);
-            for probe in 0..=255u8 {
-                let c = [probe; 8];
-                let swar = (u64::from_ne_bytes(c) | mask) == target;
-                assert_eq!(swar, probe.eq_ignore_ascii_case(&base));
             }
         }
     }

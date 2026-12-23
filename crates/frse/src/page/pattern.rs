@@ -3,9 +3,9 @@
 
 use std::cmp::Reverse;
 
+use fearless_simd::Simd;
 #[cfg(test)]
 use fearless_simd::{Level, dispatch};
-use fearless_simd::{Simd, prelude::*, u8x16};
 
 use crate::util::bytes::{NeedlePlan, PreparedSubstring, SimdSubstringScanner, slices_eq_case};
 use crate::util::{narrow, u64_to_usize};
@@ -484,17 +484,6 @@ const fn normalize_byte<const IGNORE_ASCII_CASE: bool>(byte: u8) -> u8 {
     }
 }
 
-/// Bit 5 (`0x20`) mask for ASCII-CI SIMD matching: only ASCII letters fold to `b'a'..=b'z'`
-/// when OR'd with `0x20`, so non-letters use `0x00` for exact equality.
-#[inline(always)]
-const fn ci_case_mask<const IGNORE_ASCII_CASE: bool>(normalized: u8) -> u8 {
-    if IGNORE_ASCII_CASE && normalized.is_ascii_lowercase() {
-        0x20
-    } else {
-        0x00
-    }
-}
-
 #[inline(always)]
 const fn byte_matches<const IGNORE_ASCII_CASE: bool>(actual: u8, normalized: u8) -> bool {
     if IGNORE_ASCII_CASE {
@@ -505,67 +494,62 @@ const fn byte_matches<const IGNORE_ASCII_CASE: bool>(actual: u8, normalized: u8)
 }
 
 /// One `%`-delimited fixed-byte-length segment on an all-ASCII page (where every `_` is 1 byte).
-enum AsciiSegSpec {
-    /// Pure `_` wildcards (`len` bytes).
-    AnyOnly { len: u32 },
-    /// All literal bytes are contiguous at `lead .. lead + lit.len()` within a `len`-byte segment.
-    Contiguous {
-        len: u32,
-        lead: u32,
-        lit: Vec<u8>,
-        plan: NeedlePlan,
-    },
-    /// At least two literal bytes separated by one or more `_` wildcards.
-    /// `anchor0` and `anchor1` are the first and last literal `(offset, byte)` pairs; `rest_lits`
-    /// holds any remaining literal `(offset, byte)` pairs between them.
-    Masked {
-        len: u32,
-        anchor0: (u32, u8),
-        anchor1: (u32, u8),
-        rest_lits: Vec<(u32, u8)>,
-    },
+///
+/// Stores the longest contiguous literal run (`best_lit` at `best_off`, empty for pure `_`) for
+/// SIMD substring search plus any remaining literal `(offset, normalized_byte)` pairs in `extra`.
+struct AsciiSeg {
+    len: u32,
+    best_off: u32,
+    best_lit: Vec<u8>,
+    best_plan: NeedlePlan,
+    extra: Vec<(u32, u8)>,
 }
 
-impl AsciiSegSpec {
+impl AsciiSeg {
     #[inline(always)]
     const fn len(&self) -> usize {
-        match self {
-            Self::AnyOnly { len } | Self::Contiguous { len, .. } | Self::Masked { len, .. } => {
-                *len as usize
-            }
-        }
+        self.len as usize
     }
 
     fn from_tokens<const IGNORE_ASCII_CASE: bool>(slice: &[LikeToken]) -> Option<Self> {
         let len = u32::try_from(slice.len()).ok()?;
-        let mut lits: Vec<(u32, u8)> = Vec::new();
-        for (i, &tok) in slice.iter().enumerate() {
-            if let LikeToken::Byte(b) = tok {
-                lits.push((u32::try_from(i).ok()?, b));
+        let (mut best_start, mut best_len) = (0usize, 0usize);
+        let mut i = 0usize;
+        while i < slice.len() {
+            if matches!(slice[i], LikeToken::Byte(_)) {
+                let start = i;
+                while i < slice.len() && matches!(slice[i], LikeToken::Byte(_)) {
+                    i += 1;
+                }
+                if i - start > best_len {
+                    best_start = start;
+                    best_len = i - start;
+                }
+            } else {
+                i += 1;
             }
         }
-        let Some(&(first_off, _)) = lits.first() else {
-            return Some(Self::AnyOnly { len });
-        };
-        let &(last_off, _) = lits.last().expect("non-empty lits");
-        if (last_off - first_off) as usize + 1 == lits.len() {
-            let lit: Vec<u8> = lits.iter().map(|&(_, b)| b).collect();
-            let plan = NeedlePlan::new::<IGNORE_ASCII_CASE>(&lit);
-            return Some(Self::Contiguous {
-                len,
-                lead: first_off,
-                lit,
-                plan,
-            });
+        let mut best_lit = Vec::with_capacity(best_len);
+        let mut extra = Vec::new();
+        for (pos, &tok) in slice.iter().enumerate() {
+            if let LikeToken::Byte(b) = tok {
+                if (best_start..best_start + best_len).contains(&pos) {
+                    best_lit.push(b);
+                } else {
+                    extra.push((
+                        u32::try_from(pos).ok()?,
+                        normalize_byte::<IGNORE_ASCII_CASE>(b),
+                    ));
+                }
+            }
         }
-        let anchor0 = lits[0];
-        let anchor1 = lits[lits.len() - 1];
-        let rest_lits = lits[1..lits.len() - 1].to_vec();
-        Some(Self::Masked {
+        let best_plan = NeedlePlan::new::<IGNORE_ASCII_CASE>(&best_lit);
+        Some(Self {
             len,
-            anchor0,
-            anchor1,
-            rest_lits,
+            best_off: u32::try_from(best_start).ok()?,
+            best_lit,
+            best_plan,
+            extra,
         })
     }
 
@@ -576,49 +560,29 @@ impl AsciiSegSpec {
             self.len(),
             "anchored slice length must equal segment length"
         );
-        match self {
-            Self::AnyOnly { .. } => true,
-            Self::Contiguous { lead, lit, .. } => {
-                let off = *lead as usize;
-                slices_eq_case::<IGNORE_ASCII_CASE>(&slice[off..off + lit.len()], lit)
-            }
-            Self::Masked {
-                anchor0,
-                anchor1,
-                rest_lits,
-                ..
-            } => {
-                byte_matches::<IGNORE_ASCII_CASE>(
-                    slice[anchor0.0 as usize],
-                    normalize_byte::<IGNORE_ASCII_CASE>(anchor0.1),
-                ) && byte_matches::<IGNORE_ASCII_CASE>(
-                    slice[anchor1.0 as usize],
-                    normalize_byte::<IGNORE_ASCII_CASE>(anchor1.1),
-                ) && rest_lits.iter().all(|&(off, b)| {
-                    byte_matches::<IGNORE_ASCII_CASE>(
-                        slice[off as usize],
-                        normalize_byte::<IGNORE_ASCII_CASE>(b),
-                    )
-                })
-            }
-        }
+        let off = self.best_off as usize;
+        (self.best_lit.is_empty()
+            || slices_eq_case::<IGNORE_ASCII_CASE>(
+                &slice[off..off + self.best_lit.len()],
+                &self.best_lit,
+            ))
+            && self
+                .extra
+                .iter()
+                .all(|&(pos, b)| byte_matches::<IGNORE_ASCII_CASE>(slice[pos as usize], b))
     }
 
     #[inline]
     fn as_pure_literal(&self) -> Option<&[u8]> {
-        match self {
-            Self::Contiguous {
-                len, lead: 0, lit, ..
-            } if lit.len() == *len as usize => Some(lit.as_slice()),
-            _ => None,
-        }
+        (self.best_off == 0 && self.best_lit.len() == self.len as usize)
+            .then_some(self.best_lit.as_slice())
     }
 }
 
 struct AsciiSegments {
     anchored_start: bool,
     anchored_end: bool,
-    segments: Vec<AsciiSegSpec>,
+    segments: Vec<AsciiSeg>,
     min_len: u64,
 }
 
@@ -632,7 +596,7 @@ impl AsciiSegments {
             if part.is_empty() {
                 continue;
             }
-            let seg = AsciiSegSpec::from_tokens::<IGNORE_ASCII_CASE>(part)?;
+            let seg = AsciiSeg::from_tokens::<IGNORE_ASCII_CASE>(part)?;
             min_len = min_len.checked_add(seg.len() as u64)?;
             segments.push(seg);
         }
@@ -661,229 +625,63 @@ pub(super) enum ConstPrefixAsciiOutcome {
     Continue { cp_skip: u32 },
 }
 
-enum SimdAsciiSeg<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
-    AnyOnly {
-        len: u32,
-    },
-    Contiguous {
-        len: u32,
-        lead: u32,
-        lit: &'a [u8],
-        scanner: SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE>,
-    },
-    Masked {
-        len: u32,
-        off0: u32,
-        b0: u8,
-        v0: u8x16<S>,
-        m0: u8x16<S>,
-        off1: u32,
-        b1: u8,
-        v1: u8x16<S>,
-        m1: u8x16<S>,
-        rest_lits: &'a [(u32, u8)],
-    },
+struct SimdAsciiSeg<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
+    len: u32,
+    best_off: u32,
+    lit_len: u32,
+    scanner: Option<SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE>>,
+    extra: &'a [(u32, u8)],
 }
 
 impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdAsciiSeg<'a, S, IGNORE_ASCII_CASE> {
-    fn from_spec(simd: S, spec: &'a AsciiSegSpec) -> Self {
-        match spec {
-            AsciiSegSpec::AnyOnly { len } => Self::AnyOnly { len: *len },
-            AsciiSegSpec::Contiguous {
-                len,
-                lead,
-                lit,
-                plan,
-            } => {
-                let s = lit.as_slice();
-                Self::Contiguous {
-                    len: *len,
-                    lead: *lead,
-                    lit: s,
-                    scanner: PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(s, *plan)
-                        .scanner(simd),
-                }
-            }
-            AsciiSegSpec::Masked {
-                len,
-                anchor0,
-                anchor1,
-                rest_lits,
-            } => {
-                let b0 = normalize_byte::<IGNORE_ASCII_CASE>(anchor0.1);
-                let b1 = normalize_byte::<IGNORE_ASCII_CASE>(anchor1.1);
-                Self::Masked {
-                    len: *len,
-                    off0: anchor0.0,
-                    b0,
-                    v0: u8x16::splat(simd, b0),
-                    m0: u8x16::splat(simd, ci_case_mask::<IGNORE_ASCII_CASE>(b0)),
-                    off1: anchor1.0,
-                    b1,
-                    v1: u8x16::splat(simd, b1),
-                    m1: u8x16::splat(simd, ci_case_mask::<IGNORE_ASCII_CASE>(b1)),
-                    rest_lits: rest_lits.as_slice(),
-                }
-            }
+    fn from_spec(simd: S, spec: &'a AsciiSeg) -> Self {
+        let lit = spec.best_lit.as_slice();
+        let scanner = (!lit.is_empty()).then(|| {
+            PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(lit, spec.best_plan).scanner(simd)
+        });
+        Self {
+            len: spec.len,
+            best_off: spec.best_off,
+            lit_len: narrow(lit.len()),
+            scanner,
+            extra: spec.extra.as_slice(),
         }
     }
 
     #[inline(always)]
     const fn len(&self) -> usize {
-        match self {
-            Self::AnyOnly { len } | Self::Contiguous { len, .. } | Self::Masked { len, .. } => {
-                *len as usize
-            }
-        }
+        self.len as usize
     }
 
     #[inline]
-    fn find(&self, simd: S, haystack: &[u8]) -> Option<usize> {
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
         let seg_len = self.len();
         if haystack.len() < seg_len {
             return None;
         }
-        match self {
-            Self::AnyOnly { .. } => Some(0),
-            Self::Contiguous {
-                lead, lit, scanner, ..
-            } => {
-                let lead = *lead as usize;
-                let trail = seg_len - lead - lit.len();
-                scanner.find(&haystack[lead..haystack.len() - trail])
+        let Some(scanner) = &self.scanner else {
+            return Some(0);
+        };
+        let lead = self.best_off as usize;
+        let trail = seg_len - lead - self.lit_len as usize;
+        let window_end = haystack.len() - trail;
+        if self.extra.is_empty() {
+            return scanner.find(&haystack[lead..window_end]);
+        }
+        let limit = haystack.len() - seg_len;
+        let mut pos = 0usize;
+        while pos <= limit {
+            let rel = scanner.find(&haystack[pos + lead..window_end])?;
+            let cand = pos + rel;
+            if self.extra.iter().all(|&(off, b)| {
+                byte_matches::<IGNORE_ASCII_CASE>(haystack[cand + off as usize], b)
+            }) {
+                return Some(cand);
             }
-            Self::Masked {
-                off0,
-                b0,
-                v0,
-                m0,
-                off1,
-                b1,
-                v1,
-                m1,
-                rest_lits,
-                ..
-            } => find_masked_simd::<S, IGNORE_ASCII_CASE>(
-                simd,
-                haystack,
-                seg_len,
-                (*off0 as usize, *b0, *v0, *m0),
-                (*off1 as usize, *b1, *v1, *m1),
-                rest_lits,
-            ),
+            pos = cand + 1;
         }
+        None
     }
-}
-
-#[cold]
-#[inline(never)]
-fn verify_masked_block16<const IGNORE_ASCII_CASE: bool>(
-    haystack: &[u8],
-    base: usize,
-    mut bits: u64,
-    rest_lits: &[(u32, u8)],
-) -> Option<usize> {
-    while bits != 0 {
-        let lane = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        let cand = base + lane;
-        if rest_lits.is_empty()
-            || rest_lits.iter().all(|&(off, b)| {
-                byte_matches::<IGNORE_ASCII_CASE>(
-                    haystack[cand + off as usize],
-                    normalize_byte::<IGNORE_ASCII_CASE>(b),
-                )
-            })
-        {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-#[inline(always)]
-fn match_masked_pair16<S: Simd, const IGNORE_ASCII_CASE: bool>(
-    simd: S,
-    k0: &[u8],
-    k1: &[u8],
-    (v0, m0): (u8x16<S>, u8x16<S>),
-    (v1, m1): (u8x16<S>, u8x16<S>),
-) -> Option<u64> {
-    let c0 = u8x16::from_slice(simd, k0);
-    let c1 = u8x16::from_slice(simd, k1);
-    // OR-ing `m0`/`m1` (`0x20` on ASCII letters, `0x00` otherwise) folds `'A'..='Z'` onto
-    // `'a'..='z'` with zero collisions against non-letters; `& 0xFFFF` keeps the 16 lane bits.
-    let eq0 = if IGNORE_ASCII_CASE {
-        (c0 | m0).simd_eq(v0)
-    } else {
-        c0.simd_eq(v0)
-    };
-    let eq1 = if IGNORE_ASCII_CASE {
-        (c1 | m1).simd_eq(v1)
-    } else {
-        c1.simd_eq(v1)
-    };
-    let both = eq0 & eq1;
-    both.any_true().then(|| both.to_bitmask() & 0xFFFF)
-}
-
-#[inline(always)]
-fn find_masked_simd<S: Simd, const IGNORE_ASCII_CASE: bool>(
-    simd: S,
-    haystack: &[u8],
-    seg_len: usize,
-    (off0, b0, v0, m0): (usize, u8, u8x16<S>, u8x16<S>),
-    (off1, b1, v1, m1): (usize, u8, u8x16<S>, u8x16<S>),
-    rest_lits: &[(u32, u8)],
-) -> Option<usize> {
-    // Hot SIMD scan: debug-only check that segment and anchor offsets stay within `haystack`.
-    debug_assert!(
-        haystack.len() >= seg_len && off0 < seg_len && off1 < seg_len,
-        "find_masked_simd requires haystack.len() >= seg_len and anchor offsets < seg_len"
-    );
-    let limit = haystack.len() - seg_len + 1;
-    if limit >= 16 {
-        let aligned = limit & !15;
-        let (chunks0, _) = haystack[off0..off0 + aligned].as_chunks::<16>();
-        let (chunks1, _) = haystack[off1..off1 + aligned].as_chunks::<16>();
-        let mut p = 0usize;
-        for (k0, k1) in chunks0.iter().zip(chunks1.iter()) {
-            if let Some(bits) =
-                match_masked_pair16::<S, IGNORE_ASCII_CASE>(simd, k0, k1, (v0, m0), (v1, m1))
-                && let Some(hit) =
-                    verify_masked_block16::<IGNORE_ASCII_CASE>(haystack, p, bits, rest_lits)
-            {
-                return Some(hit);
-            }
-            p += 16;
-        }
-        if aligned < limit {
-            let tail_p = limit - 16;
-            if let Some(bits) = match_masked_pair16::<S, IGNORE_ASCII_CASE>(
-                simd,
-                &haystack[tail_p + off0..tail_p + off0 + 16],
-                &haystack[tail_p + off1..tail_p + off1 + 16],
-                (v0, m0),
-                (v1, m1),
-            ) {
-                return verify_masked_block16::<IGNORE_ASCII_CASE>(
-                    haystack, tail_p, bits, rest_lits,
-                );
-            }
-        }
-        return None;
-    }
-    (0..limit).find(|&p| {
-        byte_matches::<IGNORE_ASCII_CASE>(haystack[p + off0], b0)
-            && byte_matches::<IGNORE_ASCII_CASE>(haystack[p + off1], b1)
-            && (rest_lits.is_empty()
-                || rest_lits.iter().all(|&(off, b)| {
-                    byte_matches::<IGNORE_ASCII_CASE>(
-                        haystack[p + off as usize],
-                        normalize_byte::<IGNORE_ASCII_CASE>(b),
-                    )
-                }))
-    })
 }
 
 /// Reusable compiled SQL `LIKE` / `ILIKE` matcher for exact row verification.
@@ -893,9 +691,6 @@ pub(super) struct CompiledLikeMatcher<const IGNORE_ASCII_CASE: bool> {
     segments: Option<AsciiSegments>,
     /// General token matcher fallback for `_`-containing patterns on non-ASCII pages.
     tokens: Vec<LikeToken>,
-    /// Optional leading literal run immediately after an initial `%` (`AnySeq`), plus whether any
-    /// non-trailing `AnySeq` follows.
-    lead_lit: Option<(Vec<u8>, NeedlePlan, bool)>,
     has_underscore: bool,
     min_len: u64,
 }
@@ -908,20 +703,14 @@ pub(super) struct SimdLikeMatcher<'a, S: Simd, const IGNORE_ASCII_CASE: bool>(
 
 enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     Segments {
-        simd: S,
-        prefix: Option<&'a AsciiSegSpec>,
-        suffix: Option<&'a AsciiSegSpec>,
+        prefix: Option<&'a AsciiSeg>,
+        suffix: Option<&'a AsciiSeg>,
         require_end: bool,
         middle: Vec<SimdAsciiSeg<'a, S, IGNORE_ASCII_CASE>>,
         min_len: u64,
     },
     Tokens {
         tokens: &'a [LikeToken],
-        lead_lit: Option<(
-            &'a [u8],
-            SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE>,
-            bool,
-        )>,
         min_len: u64,
     },
 }
@@ -929,9 +718,8 @@ enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
 impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
     #[inline]
     fn matches_segments(
-        simd: S,
         haystack: &[u8],
-        (prefix, suffix): (Option<&AsciiSegSpec>, Option<&AsciiSegSpec>),
+        (prefix, suffix): (Option<&AsciiSeg>, Option<&AsciiSeg>),
         require_end: bool,
         middle: &[SimdAsciiSeg<'_, S, IGNORE_ASCII_CASE>],
         min_len: u64,
@@ -960,7 +748,7 @@ impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII
             return start == end;
         }
         for seg in middle {
-            let Some(rel) = seg.find(simd, &haystack[start..end]) else {
+            let Some(rel) = seg.find(&haystack[start..end]) else {
                 return false;
             };
             start += rel + seg.len();
@@ -973,70 +761,20 @@ impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII
     pub(super) fn matches(&self, haystack: &[u8]) -> bool {
         match &self.0 {
             SimdLikeMatcherInner::Segments {
-                simd,
                 prefix,
                 suffix,
                 require_end,
                 middle,
                 min_len,
-            } => Self::matches_segments(
-                *simd,
-                haystack,
-                (*prefix, *suffix),
-                *require_end,
-                middle,
-                *min_len,
-            ),
-            SimdLikeMatcherInner::Tokens {
-                tokens,
-                lead_lit,
-                min_len,
             } => {
-                if haystack.len() < u64_to_usize(*min_len) {
-                    return false;
-                }
-                if let Some((lit, scanner, rest_has_inner_anyseq)) = lead_lit {
-                    return match_tokens_with_lead_lit(
-                        haystack,
-                        tokens,
-                        lit,
-                        scanner,
-                        *rest_has_inner_anyseq,
-                    );
-                }
-                like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
+                Self::matches_segments(haystack, (*prefix, *suffix), *require_end, middle, *min_len)
+            }
+            SimdLikeMatcherInner::Tokens { tokens, min_len } => {
+                haystack.len() >= u64_to_usize(*min_len)
+                    && like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
             }
         }
     }
-}
-
-#[inline(always)]
-fn match_tokens_with_lead_lit<S: Simd, const IGNORE_ASCII_CASE: bool>(
-    haystack: &[u8],
-    tokens: &[LikeToken],
-    lit: &[u8],
-    scanner: &SimdSubstringScanner<'_, S, IGNORE_ASCII_CASE>,
-    rest_has_inner_anyseq: bool,
-) -> bool {
-    if rest_has_inner_anyseq {
-        let Some(rel) = scanner.find(haystack) else {
-            return false;
-        };
-        return like_tokens_match::<IGNORE_ASCII_CASE>(&haystack[rel..], tokens);
-    }
-    let rest = &tokens[1 + lit.len()..];
-    let mut pos = 0usize;
-    while pos + lit.len() <= haystack.len() {
-        let Some(rel) = scanner.find(&haystack[pos..]) else {
-            return false;
-        };
-        let after = pos + rel + lit.len();
-        if like_tokens_match::<IGNORE_ASCII_CASE>(&haystack[after..], rest) {
-            return true;
-        }
-        pos += rel + 1;
-    }
-    false
 }
 
 impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
@@ -1047,15 +785,9 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         let has_underscore = tokens.contains(&LikeToken::AnyChar);
         let segments = AsciiSegments::from_tokens::<IGNORE_ASCII_CASE>(&tokens);
         let need_tokens = has_underscore || segments.is_none();
-        let lead_lit = if need_tokens {
-            extract_leading_anyseq_lit::<IGNORE_ASCII_CASE>(&tokens)
-        } else {
-            None
-        };
         Self {
             segments,
             tokens: if need_tokens { tokens } else { Vec::new() },
-            lead_lit,
             has_underscore,
             min_len: narrow(min_len),
         }
@@ -1114,7 +846,6 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                 .expect("removed anchored prefix length <= segs.min_len");
             if !self.tokens.is_empty() {
                 self.tokens.drain(0..first_len);
-                self.lead_lit = extract_leading_anyseq_lit::<IGNORE_ASCII_CASE>(&self.tokens);
             }
             self.min_len = self.min_len.checked_sub(first_len as u64).expect("min_len");
             first_len
@@ -1126,16 +857,16 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
             && let Some(segs) = &self.segments
             && !segs.anchored_start
             && !segs.anchored_end
-            && let [
-                AsciiSegSpec::Contiguous {
-                    len, lead: 0, lit, ..
-                },
-            ] = segs.segments.as_slice()
-            && let Some(pos) = PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit).find(cp_tail)
+            && let [seg] = segs.segments.as_slice()
+            && seg.best_off == 0
+            && !seg.best_lit.is_empty()
+            && seg.extra.is_empty()
+            && let Some(pos) =
+                PreparedSubstring::<IGNORE_ASCII_CASE>::new(&seg.best_lit).find(cp_tail)
         {
             return cp_skip
                 .checked_add(pos)
-                .and_then(|v| v.checked_add(*len as usize))
+                .and_then(|v| v.checked_add(seg.len()))
                 .and_then(|v| u32::try_from(v).ok())
                 .map_or(
                     ConstPrefixAsciiOutcome::NoMatch,
@@ -1173,7 +904,6 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         };
         let end1 = pos + lit.len();
         self.tokens.drain(0..i);
-        self.lead_lit = extract_leading_anyseq_lit::<IGNORE_ASCII_CASE>(&self.tokens);
         self.segments = AsciiSegments::from_tokens::<IGNORE_ASCII_CASE>(&self.tokens);
         self.min_len = self
             .min_len
@@ -1206,17 +936,12 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     /// match inside or overlap `const_prefix`.
     #[inline]
     pub(super) fn leading_anyseq_literal(&self) -> Option<&[u8]> {
-        if let Some((s, _, _)) = &self.lead_lit {
-            return Some(s.as_slice());
-        }
         let segs = self.segments.as_ref()?;
         if segs.anchored_start {
             return None;
         }
-        match segs.segments.first()? {
-            AsciiSegSpec::Contiguous { lead: 0, lit, .. } => Some(lit.as_slice()),
-            _ => None,
-        }
+        let first = segs.segments.first()?;
+        (first.best_off == 0 && !first.best_lit.is_empty()).then_some(first.best_lit.as_slice())
     }
 
     fn split_anchored_segments<T>(
@@ -1260,7 +985,6 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                 &segs.segments,
             );
             SimdLikeMatcherInner::Segments {
-                simd,
                 prefix,
                 suffix,
                 require_end,
@@ -1273,18 +997,6 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
         } else {
             SimdLikeMatcherInner::Tokens {
                 tokens: &self.tokens,
-                lead_lit: self
-                    .lead_lit
-                    .as_ref()
-                    .map(|(s, plan, rest_has_inner_anyseq)| {
-                        let slice = s.as_slice();
-                        (
-                            slice,
-                            PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(slice, *plan)
-                                .scanner(simd),
-                            *rest_has_inner_anyseq,
-                        )
-                    }),
                 min_len: self.min_len,
             }
         };
@@ -1298,32 +1010,6 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     pub(super) fn matches(&self, haystack: &[u8]) -> bool {
         dispatch!(Level::new(), simd => self.scanner(simd, haystack.is_ascii()).matches(haystack))
     }
-}
-
-fn extract_leading_anyseq_lit<const IGNORE_ASCII_CASE: bool>(
-    tokens: &[LikeToken],
-) -> Option<(Vec<u8>, NeedlePlan, bool)> {
-    if tokens.first() != Some(&LikeToken::AnySeq) {
-        return None;
-    }
-    let mut lit = Vec::new();
-    for &tok in &tokens[1..] {
-        if let LikeToken::Byte(b) = tok {
-            lit.push(b);
-        } else {
-            break;
-        }
-    }
-    if lit.is_empty() {
-        return None;
-    }
-    let rest = &tokens[1 + lit.len()..];
-    let rest_has_inner_anyseq = rest
-        .iter()
-        .take(rest.len().saturating_sub(1))
-        .any(|t| *t == LikeToken::AnySeq);
-    let plan = NeedlePlan::new::<IGNORE_ASCII_CASE>(&lit);
-    Some((lit, plan, rest_has_inner_anyseq))
 }
 
 #[cfg(test)]
