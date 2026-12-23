@@ -59,6 +59,7 @@ After code changes, run the CI-equivalent checks (prefix with `RUSTC_WRAPPER=""`
 
 ```bash
 cargo fmt --check
+cargo xtask arch-check
 CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo test --doc
