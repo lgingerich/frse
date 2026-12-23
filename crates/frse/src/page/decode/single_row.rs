@@ -35,10 +35,14 @@ const INLINE_VIEW_MASKS: [u128; 13] = [
 #[inline(always)]
 pub(super) fn make_inline_view_scalar(bytes: &[u8]) -> u128 {
     let len = bytes.len();
+    // Debug-only on hot per-row view path; callers guarantee inline length <= 12.
+    debug_assert!(len <= 12, "inline German-string view requires len <= 12");
     if len == 0 {
         return 0u128;
     }
     let len_u128 = u128::from(narrow::<u32, _>(len));
+    // Overlapping head/tail loads cover every byte without variable-length memcpy; overlapping
+    // byte lanes carry identical values so bitwise OR is exact (`x | x == x`).
     if len >= 8 {
         let lo = u64::from_le_bytes(
             *bytes

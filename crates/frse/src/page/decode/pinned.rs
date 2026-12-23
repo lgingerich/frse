@@ -1091,6 +1091,8 @@ fn decode_row_symbol_direct(sym: &PinnedFramedSymbol<'_>, row_idx: usize, output
         return;
     }
     let tok_range = sym.sym_view.tok_span_at(row_idx);
+    // `decode_ra_inline` performs fixed 16-byte `InlineSymEntry` overwrites, requiring 16 B
+    // trailing headroom before truncating back to `len`.
     output.resize(len + 16, 0);
     if !cp.is_empty() {
         output[..cp.len()].copy_from_slice(cp);
