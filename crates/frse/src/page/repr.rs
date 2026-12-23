@@ -1155,6 +1155,10 @@ pub(super) enum PageKind<'a> {
 }
 
 /// Visit elements of `view` over `range` in 64-element stack-unpacked chunks.
+const PACKED_GROUP_SHIFT: usize = 6;
+const PACKED_GROUP_MASK: usize = PACKED_GROUP_SIZE - 1;
+const _: () = assert!(1 << PACKED_GROUP_SHIFT == PACKED_GROUP_SIZE);
+
 #[inline]
 pub(super) fn for_each_packed_range_chunk(
     view: IndexedPackedU32<'_>,
@@ -1164,9 +1168,9 @@ pub(super) fn for_each_packed_range_chunk(
     let mut row = range.start;
     let mut buf = [0u32; PACKED_GROUP_SIZE];
     while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = view.unpack_group(g, &mut buf);
+        let group_idx = row >> PACKED_GROUP_SHIFT;
+        let lane = row & PACKED_GROUP_MASK;
+        let glen = view.unpack_group(group_idx, &mut buf);
         let take = (glen - lane).min(range.end - row);
         visit(&buf[lane..lane + take]);
         row += take;
@@ -1321,7 +1325,13 @@ impl<'a> RawPayloadView<'a> {
         } else {
             let plen_cum = plens.map_or(0u32, |p| p.group_cum(group_index));
             let cp_cum = (group_index * PACKED_GROUP_SIZE) * (self.cp_len as usize);
-            (lens.group_cum(group_index) - plen_cum) as usize - cp_cum
+            let lens_cum = lens.group_cum(group_index);
+            // Hot per-group offset lookup: debug-only check of validated cumulative length bounds.
+            debug_assert!(
+                lens_cum >= plen_cum && (lens_cum - plen_cum) as usize >= cp_cum,
+                "validated cumulative row_lens must cover plen_cum and cp_cum"
+            );
+            (lens_cum - plen_cum) as usize - cp_cum
         }
     }
 
@@ -1331,6 +1341,11 @@ impl<'a> RawPayloadView<'a> {
         if row_len == 0 {
             0
         } else {
+            // Hot per-row length helper: debug-only check of validated `row_len >= cp_len + plen`.
+            debug_assert!(
+                row_len >= cp_len && row_len - cp_len >= plen,
+                "validated non-empty row_len must cover cp_len + plen"
+            );
             (row_len - cp_len - plen) as usize
         }
     }
@@ -2358,12 +2373,12 @@ impl FramedPage<'_> {
             let mut rbuf = RadixGroupBuf::new();
             eval_direct_query(start_id, self.num_rows(), query, |mid, rhs, is_prefix| {
                 let row = mid as usize;
-                let g = row >> 6;
-                if g != cached_g {
-                    let _ = rbuf.unpack(ctx, g, lens, None);
-                    cached_g = g;
+                let group_idx = row >> PACKED_GROUP_SHIFT;
+                if group_idx != cached_g {
+                    let _ = rbuf.unpack(ctx, group_idx, lens, None);
+                    cached_g = group_idx;
                 }
-                let lane = row & 63;
+                let lane = row & PACKED_GROUP_MASK;
                 let (ord, lcp) =
                     ctx.row_cmp_lcp(row, rbuf.res_lens[lane] as usize, rbuf.spans[lane], rhs);
                 if is_prefix {
@@ -2396,12 +2411,18 @@ impl FramedPage<'_> {
             query,
             |mid, rhs, is_prefix| {
                 let row = mid as usize;
-                let g = row >> 6;
-                if g != cached_g {
-                    let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut raw_offs);
-                    cached_g = g;
+                let group_idx = row >> PACKED_GROUP_SHIFT;
+                if group_idx != cached_g {
+                    let _ = raw_view.unpack_group_offsets(
+                        group_idx,
+                        lens,
+                        None,
+                        &mut gbuf,
+                        &mut raw_offs,
+                    );
+                    cached_g = group_idx;
                 }
-                let lane = row & 63;
+                let lane = row & PACKED_GROUP_MASK;
                 cmp_slice_or_prefix(
                     &raw_view.data[raw_offs[lane]..raw_offs[lane + 1]],
                     rhs,
@@ -2431,18 +2452,18 @@ impl FramedPage<'_> {
                 let mut gbuf = GroupLens::new();
                 let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
                 Ok(eval_delta16_query(bounds, plens, query, |row, rhs| {
-                    let g = row >> 6;
-                    if g != cached_g {
+                    let group_idx = row >> PACKED_GROUP_SHIFT;
+                    if group_idx != cached_g {
                         let _ = raw_view.unpack_group_offsets(
-                            g,
+                            group_idx,
                             lens,
                             Some(plens),
                             &mut gbuf,
                             &mut raw_offs,
                         );
-                        cached_g = g;
+                        cached_g = group_idx;
                     }
-                    let lane = row & 63;
+                    let lane = row & PACKED_GROUP_MASK;
                     slice_cmp_lcp(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]], rhs)
                 }))
             }
@@ -2454,12 +2475,12 @@ impl FramedPage<'_> {
                 let mut cached_g = usize::MAX;
                 let mut rbuf = RadixGroupBuf::new();
                 eval_delta16_query(bounds, plens, query, |row, rhs| {
-                    let g = row >> 6;
-                    if g != cached_g {
-                        let _ = rbuf.unpack(ctx, g, lens, Some(plens));
-                        cached_g = g;
+                    let group_idx = row >> PACKED_GROUP_SHIFT;
+                    if group_idx != cached_g {
+                        let _ = rbuf.unpack(ctx, group_idx, lens, Some(plens));
+                        cached_g = group_idx;
                     }
-                    let lane = row & 63;
+                    let lane = row & PACKED_GROUP_MASK;
                     ctx.row_cmp_lcp(row, rbuf.res_lens[lane] as usize, rbuf.spans[lane], rhs)
                 })
             }),
@@ -2686,33 +2707,38 @@ fn delta16_lower_bound(
             Err(group_state) => group_state,
         };
     let (first_body, count) = (bounds.start as usize, bounds.end as usize);
-    let base = delta16_leader_of(cand_group, first_body);
+    let leader_row = delta16_leader_of(cand_group, first_body);
     let group_end = ((cand_group + 1) * DELTA16_GROUP_SIZE).min(count);
     let mut plen_buf = [0u32; PACKED_GROUP_SIZE];
-    let _ = plens.unpack_group(base >> 6, &mut plen_buf);
-    let lane0 = base & 63;
-    let mut matched = leader_matched;
-    for offset in 1..(group_end - base) {
-        let plen_u32 = plen_buf[lane0 + offset];
+    let _ = plens.unpack_group(leader_row >> PACKED_GROUP_SHIFT, &mut plen_buf);
+    let leader_lane = leader_row & PACKED_GROUP_MASK;
+    let mut matched_bytes = leader_matched;
+    for row_offset in 1..(group_end - leader_row) {
+        let plen_u32 = plen_buf[leader_lane + row_offset];
         let plen = plen_u32 as usize;
-        if plen > matched {
+        if plen > matched_bytes {
             continue;
         }
-        let (ord, s_lcp) = cmp_row_lcp(base + offset, &target[plen..]);
+        // Hot binary-search tail: debug-only check of `plen <= matched_bytes <= target.len()`.
+        debug_assert!(
+            plen <= target.len(),
+            "plen <= matched_bytes <= target.len()"
+        );
+        let (ord, suffix_lcp_bytes) = cmp_row_lcp(leader_row + row_offset, &target[plen..]);
         match ord {
             Ordering::Equal => {
                 return Delta16LowerBound::Exact {
-                    row: narrow(base + offset),
+                    row: narrow(leader_row + row_offset),
                 };
             }
             Ordering::Greater => {
                 return Delta16LowerBound::After {
-                    row: narrow(base + offset),
+                    row: narrow(leader_row + row_offset),
                     plen: plen_u32,
-                    lcp: (plen + s_lcp) as u64,
+                    lcp: (plen + suffix_lcp_bytes) as u64,
                 };
             }
-            Ordering::Less => matched = plen + s_lcp,
+            Ordering::Less => matched_bytes = plen + suffix_lcp_bytes,
         }
     }
     if group_end < count {

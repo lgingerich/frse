@@ -1026,6 +1026,9 @@ fn encode_whole_dictionary_into<'a>(
         0
     };
     let valid_count = row_count - stored_nulls;
+    // NULL rows map to the sorted empty anchor at index 0 (`anchor_offsets[1] == 0`), so a
+    // nullable constant page has `distinct == 2` (`[b"", value]`) while `valid_count * len ==
+    // total_raw` excludes valid empty strings.
     let is_constant = (distinct == 1 || (distinct == 2 && anchor_offsets[1] == 0))
         && !anchor_data.is_empty()
         && (valid_count as u64).checked_mul(anchor_data.len() as u64) == Some(u64::from(total_raw));
@@ -1923,6 +1926,7 @@ fn encode_delta16_prefix_lens<'a>(rows: &dyn RowSource<'a>, cp_len: usize) -> De
 
     // `ROW_BATCH_SIZE` (64) is an exact multiple of `DELTA16_GROUP_SIZE` (16), so each batch
     // yields 1..=4 aligned 16-row Delta16 groups with one virtual `fill_batch` call per 64 rows.
+    const { assert!(crate::util::input::ROW_BATCH_SIZE.is_multiple_of(DELTA16_GROUP_SIZE)) };
     for_each_row_batch(rows, |_, batch| {
         for group in batch.chunks(DELTA16_GROUP_SIZE) {
             for_each_delta16_group_row_stripped(
@@ -1949,6 +1953,11 @@ fn encode_delta16_prefix_lens<'a>(rows: &dyn RowSource<'a>, cp_len: usize) -> De
         }
     });
     assert_eq!(prefix_lens.len(), row_count, "one prefix length per row");
+    assert_eq!(
+        row_out_offsets.len(),
+        row_count + 1,
+        "one offset per row plus sentinel"
+    );
     Delta16Anchors {
         prefix_lens,
         row_out_offsets,

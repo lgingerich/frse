@@ -1151,7 +1151,8 @@ fn unpack_u12_quad<const N: usize>(chunk: [u8; 8], bit_shift: usize) -> [usize; 
 }
 
 /// Number of whole 4-token `U12` quads in `tok_start..tok_end` whose 8-byte little-endian loads
-/// stay strictly inside `0..payload_len` (`byte_start + k * 6 + 8 <= payload_len`).
+/// stay strictly inside `0..payload_len`: quad `k - 1` loads 8 bytes at `(k - 1) * 6`, requiring
+/// `(k - 1) * 6 + 8 = k * 6 + 2 <= payload_len - byte_start`.
 #[inline(always)]
 fn u12_avail_quads(payload_len: usize, tok_start: usize, tok_end: usize) -> usize {
     if tok_end <= tok_start {

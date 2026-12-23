@@ -1501,6 +1501,8 @@ impl<'a> MiniBlockIdsView<'a> {
         let one = u8x16::splat(simd, 1);
         let zero = u8x16::splat(simd, 0);
         let (dst_chunks, _) = out.as_chunks_mut::<16>();
+        // Replicate byte 0 across lanes 0..8 and byte 1 across lanes 8..16, then test bit
+        // `lane % 8` in parallel to unpack 16 1-bit codes per iteration.
         for k in 0..count.div_ceil(16) {
             let replicated = bytes.swizzle_dyn(u8x16::from_slice(simd, &BYTE_REPLICATE_IDX[k]));
             let bits = (replicated & bit_masks)
@@ -1530,6 +1532,8 @@ impl<'a> MiniBlockIdsView<'a> {
         let mask = u8x16::splat(simd, 0x03);
         let (b0, b1, b2, b3) = (p & mask, (p >> 2) & mask, (p >> 4) & mask, p >> 6);
         let (dst_chunks, _) = out.as_chunks_mut::<16>();
+        // 4-way transpose of 2-bit bit-planes (b0..b3 = bits 0..1, 2..3, 4..5, 6..7 of each byte):
+        // zip u8 pairs into (b0,b1)/(b2,b3), then zip u16 pairs into sequential row order 0..63.
         let lo01: u16x8<S> = b0.zip_low(b1).bitcast();
         let lo23: u16x8<S> = b2.zip_low(b3).bitcast();
         store_u8x16_as_u32(lo01.zip_low(lo23).bitcast(), &mut dst_chunks[0]);
@@ -2414,6 +2418,7 @@ impl<'a> MiniBlockIdsView<'a> {
             let p = u8x16::from_slice(simd, &self.packed_data[group_start..group_start + 16]);
             let mask = u8x16::splat(simd, 0x03);
             let (b0, b1, b2, b3) = (p & mask, (p >> 2) & mask, (p >> 4) & mask, p >> 6);
+            // 4-way transpose of 2-bit bit-planes into sequential row order 0..63 (same as unpack).
             let lo01: u16x8<S> = b0.zip_low(b1).bitcast();
             let lo23: u16x8<S> = b2.zip_low(b3).bitcast();
             let hi01: u16x8<S> = b0.zip_high(b1).bitcast();

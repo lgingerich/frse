@@ -714,7 +714,11 @@ fn push_ext_len(mut rem: usize, out: &mut Vec<u8>) {
 
 #[inline(always)]
 fn emit_sequence(literals: &[u8], dist: usize, match_len: usize, out: &mut Vec<u8>) {
-    debug_assert!(match_len >= LZ_MIN_MATCH && (1..=LZ_MAX_DIST).contains(&dist));
+    // Debug-only on hot LZ encode sequence emitter; matcher guarantees valid match/distance.
+    debug_assert!(
+        match_len >= LZ_MIN_MATCH && (1..=LZ_MAX_DIST).contains(&dist),
+        "emit_sequence requires match_len >= LZ_MIN_MATCH and 1 <= dist <= LZ_MAX_DIST"
+    );
     let lit_len = literals.len();
     let m_extra = match_len - LZ_MIN_MATCH;
     let tok_lit: u8 = if lit_len >= 15 { 15 } else { narrow(lit_len) };
@@ -747,6 +751,11 @@ fn emit_final_literals(literals: &[u8], out: &mut Vec<u8>) {
 
 #[inline(always)]
 fn copy_overlap(out: &mut [u8], dst: usize, src: usize, len: usize) {
+    // Debug-only on hot LZ decode copy; validated streams guarantee in-bounds back-reference.
+    debug_assert!(
+        src < dst && dst + len <= out.len(),
+        "copy_overlap requires src < dst and dst + len <= out.len()"
+    );
     let dist = dst - src;
     if dist >= len {
         out.copy_within(src..src + len, dst);
@@ -754,6 +763,8 @@ fn copy_overlap(out: &mut [u8], dst: usize, src: usize, len: usize) {
         let b = out[src];
         out[dst..dst + len].fill(b);
     } else {
+        // Seed one full `dist`-byte period at `dst`, then double the copied prefix each step
+        // to tile the period across `len`.
         out.copy_within(src..src + dist, dst);
         let mut copied = dist;
         while copied < len {
@@ -867,51 +878,56 @@ fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
 
 #[inline]
 fn decode_row_lz_inner(dict: &[u8], comp: &[u8], out: &mut [u8], expected_len: usize) {
-    let mut ip = 0usize;
-    let mut op = 0usize;
-    let clen = comp.len();
-    let dlen = dict.len();
-    while ip < clen {
-        let token = comp[ip];
-        ip += 1;
+    let mut comp_byte_offset = 0usize;
+    let mut out_byte_offset = 0usize;
+    let comp_len_bytes = comp.len();
+    let dict_len_bytes = dict.len();
+    while comp_byte_offset < comp_len_bytes {
+        let token = comp[comp_byte_offset];
+        comp_byte_offset += 1;
         let mut lit_len = usize::from(token >> 4);
         if lit_len == 15 {
-            lit_len = read_ext_len_trusted(comp, &mut ip, lit_len);
+            lit_len = read_ext_len_trusted(comp, &mut comp_byte_offset, lit_len);
         }
         if lit_len > 0 {
-            copy_wild_external(out, op, comp, ip, lit_len);
-            ip += lit_len;
-            op += lit_len;
+            copy_wild_external(out, out_byte_offset, comp, comp_byte_offset, lit_len);
+            comp_byte_offset += lit_len;
+            out_byte_offset += lit_len;
         }
-        if ip >= clen {
+        if comp_byte_offset >= comp_len_bytes {
             break;
         }
-        let offset = usize::from(u16::from_le_bytes([comp[ip], comp[ip + 1]]));
-        ip += 2;
+        let offset = usize::from(u16::from_le_bytes([
+            comp[comp_byte_offset],
+            comp[comp_byte_offset + 1],
+        ]));
+        comp_byte_offset += 2;
         let mut match_len = LZ_MIN_MATCH + usize::from(token & 0x0F);
         if (token & 0x0F) == 15 {
-            match_len = read_ext_len_trusted(comp, &mut ip, match_len);
+            match_len = read_ext_len_trusted(comp, &mut comp_byte_offset, match_len);
         }
-        if offset <= op {
-            copy_match_intra(out, op, offset, match_len);
-            op += match_len;
+        if offset <= out_byte_offset {
+            copy_match_intra(out, out_byte_offset, offset, match_len);
+            out_byte_offset += match_len;
         } else {
-            let dict_back = offset - op;
-            let dict_start = dlen - dict_back;
+            let dict_back = offset - out_byte_offset;
+            let dict_start = dict_len_bytes - dict_back;
             if match_len <= dict_back {
-                copy_wild_external(out, op, dict, dict_start, match_len);
-                op += match_len;
+                copy_wild_external(out, out_byte_offset, dict, dict_start, match_len);
+                out_byte_offset += match_len;
             } else {
-                out[op..op + dict_back].copy_from_slice(&dict[dict_start..dict_start + dict_back]);
-                op += dict_back;
+                out[out_byte_offset..out_byte_offset + dict_back]
+                    .copy_from_slice(&dict[dict_start..dict_start + dict_back]);
+                out_byte_offset += dict_back;
                 let rem = match_len - dict_back;
-                copy_overlap(out, op, 0, rem);
-                op += rem;
+                copy_overlap(out, out_byte_offset, 0, rem);
+                out_byte_offset += rem;
             }
         }
     }
+    // Debug-only on hot per-row decode path; wire validation already verified exact row length.
     debug_assert_eq!(
-        op, expected_len,
+        out_byte_offset, expected_len,
         "validated RowLz row must fill target exactly"
     );
 }
@@ -924,49 +940,60 @@ fn decode_row_lz_prefix(dict: &[u8], comp: &[u8], target: &mut [u8]) -> usize {
         return 0;
     }
     let want = target.len();
-    let mut ip = 0usize;
-    let mut op = 0usize;
-    let clen = comp.len();
-    while ip < clen && op < want {
-        let token = comp[ip];
-        ip += 1;
+    let mut comp_byte_offset = 0usize;
+    let mut out_byte_offset = 0usize;
+    let comp_len_bytes = comp.len();
+    let dict_len_bytes = dict.len();
+    while comp_byte_offset < comp_len_bytes && out_byte_offset < want {
+        let token = comp[comp_byte_offset];
+        comp_byte_offset += 1;
         let mut lit_len = usize::from(token >> 4);
         if lit_len == 15 {
-            lit_len = read_ext_len_trusted(comp, &mut ip, lit_len);
+            lit_len = read_ext_len_trusted(comp, &mut comp_byte_offset, lit_len);
         }
-        let take_lit = lit_len.min(want - op);
+        let take_lit = lit_len.min(want - out_byte_offset);
         if take_lit > 0 {
-            target[op..op + take_lit].copy_from_slice(&comp[ip..ip + take_lit]);
-            op += take_lit;
+            target[out_byte_offset..out_byte_offset + take_lit]
+                .copy_from_slice(&comp[comp_byte_offset..comp_byte_offset + take_lit]);
+            out_byte_offset += take_lit;
         }
-        ip += lit_len;
-        if op >= want || ip >= clen {
+        comp_byte_offset += lit_len;
+        if out_byte_offset >= want || comp_byte_offset >= comp_len_bytes {
             break;
         }
-        let offset = usize::from(u16::from_le_bytes([comp[ip], comp[ip + 1]]));
-        ip += 2;
+        let offset = usize::from(u16::from_le_bytes([
+            comp[comp_byte_offset],
+            comp[comp_byte_offset + 1],
+        ]));
+        comp_byte_offset += 2;
         let mut match_len = LZ_MIN_MATCH + usize::from(token & 0x0F);
         if (token & 0x0F) == 15 {
-            match_len = read_ext_len_trusted(comp, &mut ip, match_len);
+            match_len = read_ext_len_trusted(comp, &mut comp_byte_offset, match_len);
         }
-        let take_match = match_len.min(want - op);
-        if offset <= op {
-            copy_overlap(target, op, op - offset, take_match);
-            op += take_match;
+        let take_match = match_len.min(want - out_byte_offset);
+        if offset <= out_byte_offset {
+            copy_overlap(
+                target,
+                out_byte_offset,
+                out_byte_offset - offset,
+                take_match,
+            );
+            out_byte_offset += take_match;
         } else {
-            let dict_back = offset - op;
-            let dict_start = dict.len() - dict_back;
+            let dict_back = offset - out_byte_offset;
+            let dict_start = dict_len_bytes - dict_back;
             let from_dict = take_match.min(dict_back);
-            target[op..op + from_dict].copy_from_slice(&dict[dict_start..dict_start + from_dict]);
-            op += from_dict;
+            target[out_byte_offset..out_byte_offset + from_dict]
+                .copy_from_slice(&dict[dict_start..dict_start + from_dict]);
+            out_byte_offset += from_dict;
             let rem = take_match - from_dict;
             if rem > 0 {
-                copy_overlap(target, op, 0, rem);
-                op += rem;
+                copy_overlap(target, out_byte_offset, 0, rem);
+                out_byte_offset += rem;
             }
         }
     }
-    op
+    out_byte_offset
 }
 
 /// Build an optional non-ASCII prefix-sum array over `dict` (`None` when `dict` is all ASCII or

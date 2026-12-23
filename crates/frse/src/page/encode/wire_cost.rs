@@ -369,7 +369,7 @@ pub(super) const fn delta16_symbol_tok_counts_floor(
     let inactive = full_groups - active;
     1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
         + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
-        + inactive * 2
+        + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
         + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD
 }
 

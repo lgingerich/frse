@@ -167,11 +167,19 @@ fn write_packed_pool(packed: &PackedPool, out: &mut impl WireSink) {
     out.write_u16_le(narrow(packed.pool.len()));
     if packed.pool.len() <= COMPACT_POOL_MAX_LEN {
         for &(off, len) in &packed.descs {
+            assert!(
+                usize::from(off) <= 0x0FFF && (1..=PHRASE_LEN_MAX).contains(&len),
+                "compact pool descriptor out of 12-bit offset / 4-bit length bounds"
+            );
             let code = (off & 0x0FFF) | ((u16::from(len - 1)) << 12);
             out.write_u16_le(code);
         }
     } else {
         for &(off, len) in &packed.descs {
+            assert!(
+                (1..=PHRASE_LEN_MAX).contains(&len),
+                "pool descriptor length out of 1..=16 bounds"
+            );
             out.write_u16_le(off);
             out.push_byte(len - 1);
         }

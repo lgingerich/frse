@@ -94,7 +94,10 @@ impl<'a> PageDecoder<'a> {
             self.decode_range_into(0..self.page.row_count(), buf, row_offsets, total_raw)
                 .expect("total_raw_bytes and row_count + 1 are exact")
         });
-        debug_assert_eq!(written as usize, total_raw);
+        assert_eq!(
+            written as usize, total_raw,
+            "decoded byte count must match page total_raw_bytes"
+        );
     }
 
     /// Decode the entire page sequentially into caller-sized slices.
@@ -132,6 +135,9 @@ impl<'a> PageDecoder<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
     /// `page.row_count()`.
+    ///
+    /// # Panics
+    /// Panics only if an internal decode invariant is violated on a trusted wire buffer.
     pub fn range(
         &self,
         range: Range<u32>,
@@ -162,7 +168,10 @@ impl<'a> PageDecoder<'a> {
         });
         match result {
             Ok(written) => {
-                debug_assert_eq!(written as usize, range_bytes);
+                assert_eq!(
+                    written as usize, range_bytes,
+                    "decoded byte count must match range_bytes"
+                );
                 Ok(())
             }
             Err(err) => {
@@ -178,6 +187,9 @@ impl<'a> PageDecoder<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] if `range` is invalid, or
     /// [`FrseError::LimitExceeded`] if `output.len()` plus decoded bytes overflows `usize`.
+    ///
+    /// # Panics
+    /// Panics only if an internal decode invariant is violated on a trusted wire buffer.
     pub fn append_range(
         &self,
         range: Range<u32>,
@@ -205,7 +217,10 @@ impl<'a> PageDecoder<'a> {
         let written = with_slop_vec(output, base, range_bytes, |buf| {
             self.decode_range_into(range, buf, row_offsets, range_bytes)
         })?;
-        debug_assert_eq!(written as usize, range_bytes);
+        assert_eq!(
+            written as usize, range_bytes,
+            "appended byte count must match range_bytes"
+        );
         Ok(())
     }
 
@@ -245,6 +260,9 @@ impl<'a> PageDecoder<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
     /// `page.row_count()`.
+    ///
+    /// # Panics
+    /// Panics only if an internal decode invariant is violated on a trusted wire buffer.
     pub fn range_views(
         &self,
         range: Range<u32>,
@@ -264,21 +282,9 @@ impl<'a> PageDecoder<'a> {
             out_views.resize(count, 0u128);
             return Ok(false);
         }
-        if let PageKind::Constant(c) = self.page.kind() {
-            let has_outlined = decode_constant_range_views(c, range, buffer_id, output, out_views);
-            debug_assert_eq!(out_views.len(), count);
-            return Ok(has_outlined);
-        }
-        if let PageKind::WholeDict(wd) = self.page.kind()
-            && let Some(has_outlined) = try_decode_range_views_whole_dict_zero_exp(
-                wd,
-                range.clone(),
-                buffer_id,
-                output,
-                out_views,
-            )?
+        if let Some(has_outlined) =
+            self.try_range_views_fast(range.clone(), count, buffer_id, output, out_views)?
         {
-            debug_assert_eq!(out_views.len(), count);
             return Ok(has_outlined);
         }
         let range_bytes = self.range_byte_len(range.clone())?;
@@ -291,7 +297,7 @@ impl<'a> PageDecoder<'a> {
         if is_inline_only_o1(self.page, range_bytes)? {
             output.clear();
             decode_range_views_inline_scratch(self.page, range, buffer_id, range_bytes, out_views)?;
-            debug_assert_eq!(out_views.len(), count);
+            assert_eq!(out_views.len(), count, "inline-scratch view count mismatch");
             return Ok(false);
         }
         let result = with_slop_vec(output, 0, range_bytes, |buf| {
@@ -314,11 +320,34 @@ impl<'a> PageDecoder<'a> {
                 return Err(err);
             }
         };
-        debug_assert_eq!(out_views.len(), count);
+        assert_eq!(out_views.len(), count, "range_views output count mismatch");
         if !has_outlined {
             output.clear();
         }
         Ok(has_outlined)
+    }
+
+    fn try_range_views_fast(
+        &self,
+        range: Range<u32>,
+        count: usize,
+        buffer_id: u32,
+        output: &mut Vec<u8>,
+        out_views: &mut Vec<u128>,
+    ) -> Result<Option<bool>, FrseError> {
+        if let PageKind::Constant(c) = self.page.kind() {
+            let has_outlined = decode_constant_range_views(c, range, buffer_id, output, out_views);
+            assert_eq!(out_views.len(), count, "constant view count mismatch");
+            return Ok(Some(has_outlined));
+        }
+        if let PageKind::WholeDict(wd) = self.page.kind()
+            && let Some(has_outlined) =
+                try_decode_range_views_whole_dict_zero_exp(wd, range, buffer_id, output, out_views)?
+        {
+            assert_eq!(out_views.len(), count, "zero-exp dict view count mismatch");
+            return Ok(Some(has_outlined));
+        }
+        Ok(None)
     }
 
     /// Gather-decode arbitrary `row_ids` directly into a flat data buffer `output` and 16-byte
@@ -337,6 +366,9 @@ impl<'a> PageDecoder<'a> {
     /// # Errors
     /// Returns [`FrseError::IdOutOfBounds`] if any id is `>= page.row_count()`, or
     /// [`FrseError::OffsetOverflow`] if the gathered bytes exceed `u32::MAX`.
+    ///
+    /// # Panics
+    /// Panics only if an internal decode invariant is violated on a trusted wire buffer.
     pub fn indices_views(
         &self,
         row_ids: &[u32],
@@ -385,7 +417,11 @@ impl<'a> PageDecoder<'a> {
                 return Err(err);
             }
         };
-        debug_assert_eq!(out_views.len(), row_ids.len());
+        assert_eq!(
+            out_views.len(),
+            row_ids.len(),
+            "indices_views output count must match row_ids"
+        );
         if !has_outlined {
             output.clear();
         }
@@ -521,7 +557,7 @@ impl<'a> PageDecoder<'a> {
                 compact_masked_tile(
                     (&tile_slice[..tile_bytes], &scratch.tile_offs),
                     tile.mask,
-                    tile.len as usize,
+                    tile.row_count as usize,
                     output,
                     row_offsets,
                 )?;
@@ -529,7 +565,7 @@ impl<'a> PageDecoder<'a> {
                 collect_tile_ids(
                     tile.range.start,
                     tile.mask,
-                    tile.len as usize,
+                    tile.row_count as usize,
                     &mut scratch.sparse_ids,
                 );
                 let base = output.len();
@@ -646,7 +682,11 @@ impl<'a> PageDecoder<'a> {
             output.clear();
             return Err(err);
         }
-        debug_assert_eq!(out_views.len(), selected_count);
+        assert_eq!(
+            out_views.len(),
+            selected_count,
+            "mask_range_views output count must match selected_count"
+        );
         if !has_outlined {
             output.clear();
         }
@@ -661,7 +701,7 @@ impl<'a> PageDecoder<'a> {
         scratch: &mut MaskTileScratch,
         (output, out_views): (&mut Vec<u8>, &mut Vec<u128>),
     ) -> Result<bool, FrseError> {
-        let tile_len = tile.len as usize;
+        let tile_row_count = tile.row_count as usize;
         let tile_bytes = tile.bytes as usize;
         if tile.is_full() {
             let cp = fp.const_prefix();
@@ -706,7 +746,7 @@ impl<'a> PageDecoder<'a> {
             )?;
             return compact_masked_tile_views(
                 (tile_slice, &scratch.tile_offs),
-                (tile.mask, tile_len),
+                (tile.mask, tile_row_count),
                 (buffer_id, inline_only),
                 output,
                 out_views,
@@ -715,7 +755,7 @@ impl<'a> PageDecoder<'a> {
         collect_tile_ids(
             tile.range.start,
             tile.mask,
-            tile_len,
+            tile_row_count,
             &mut scratch.sparse_ids,
         );
         decode_indices_views_framed_append(
@@ -948,7 +988,10 @@ impl<'a> PageDecoder<'a> {
         resize_for_overwrite_u32(scratch_offs, count + 1);
         let written =
             self.decode_range_into(range, &mut scratch_data[..need], scratch_offs, tile_bytes)?;
-        debug_assert_eq!(written as usize, tile_bytes);
+        assert_eq!(
+            written as usize, tile_bytes,
+            "decoded tile byte count must match tile_bytes"
+        );
         Ok(&scratch_data[..need])
     }
 
@@ -1007,6 +1050,9 @@ impl WholeDictView<'_> {
     /// or if an unvalidated page contains an out-of-bounds dictionary ID,
     /// [`FrseError::OffsetOverflow`] if the expanded byte length exceeds `u32::MAX`, or
     /// [`FrseError::LimitExceeded`] if adding SIMD padding overflows `usize`.
+    ///
+    /// # Panics
+    /// Panics only if an internal decode invariant is violated on a trusted wire buffer.
     pub fn decode_all_from_dict(
         &self,
         dict_data: &[u8],
@@ -1058,7 +1104,10 @@ impl WholeDictView<'_> {
                 exact,
             )
         });
-        debug_assert_eq!(written, exact_u32);
+        assert_eq!(
+            written, exact_u32,
+            "decoded dict byte count must match exact_u32"
+        );
         Ok(())
     }
 
@@ -1216,7 +1265,7 @@ const MASK_TILE_MAX_BYTES: usize = 256 * 1024;
 struct MaskTile<'a> {
     range: Range<u32>,
     mask: &'a [u64],
-    len: u32,
+    row_count: u32,
     selected: u32,
     bytes: u32,
 }
@@ -1224,12 +1273,12 @@ struct MaskTile<'a> {
 impl MaskTile<'_> {
     #[inline(always)]
     const fn is_full(&self) -> bool {
-        self.selected == self.len
+        self.selected == self.row_count
     }
 
     #[inline(always)]
     const fn use_bulk_compact(&self) -> bool {
-        (self.selected as usize).saturating_mul(4) >= self.len as usize
+        (self.selected as usize).saturating_mul(4) >= self.row_count as usize
             && (self.bytes as usize) <= MASK_TILE_MAX_BYTES
     }
 }
@@ -1254,14 +1303,14 @@ fn for_each_mask_tile(
     };
     let mut tile_rel = 0usize;
     while tile_rel < range_len {
-        let tile_len = (range_len - tile_rel).min(MASK_TILE_ROWS);
+        let tile_row_count = (range_len - tile_rel).min(MASK_TILE_ROWS);
         let tile_word_start = tile_rel >> BITMAP_WORD_SHIFT;
-        let tile_words = tile_len.div_ceil(BITMAP_WORD_BITS);
+        let tile_words = tile_row_count.div_ceil(BITMAP_WORD_BITS);
         let tile_mask = &selection_mask[tile_word_start..tile_word_start + tile_words];
-        let tile_sel = count_tile_mask_bits(tile_mask, tile_len);
+        let tile_sel = count_tile_mask_bits(tile_mask, tile_row_count);
         if tile_sel > 0 {
             let tile_start = range.start + narrow::<u32, _>(tile_rel);
-            let tile_end = tile_start + narrow::<u32, _>(tile_len);
+            let tile_end = tile_start + narrow::<u32, _>(tile_row_count);
             let tile_bytes = lens
                 .offset_at(tile_end as usize)
                 .checked_sub(lens.offset_at(tile_start as usize))
@@ -1272,14 +1321,14 @@ fn for_each_mask_tile(
                 MaskTile {
                     range: tile_start..tile_end,
                     mask: tile_mask,
-                    len: narrow(tile_len),
+                    row_count: narrow(tile_row_count),
                     selected: narrow(tile_sel),
                     bytes: tile_bytes,
                 },
                 &mut scratch,
             )?;
         }
-        tile_rel += tile_len;
+        tile_rel += tile_row_count;
     }
     Ok(())
 }
@@ -1342,10 +1391,15 @@ struct MaskBitIter<'a> {
 impl<'a> MaskBitIter<'a> {
     #[inline]
     fn new(mask: &'a [u64], row_count: usize) -> Self {
+        let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
+        assert!(
+            mask.len() >= required_words,
+            "selection_mask shorter than required_words"
+        );
         Self {
             mask,
             word_idx: 0,
-            required_words: narrow(row_count.div_ceil(BITMAP_WORD_BITS)),
+            required_words: narrow(required_words),
             row_count: narrow(row_count),
             bits: 0,
         }

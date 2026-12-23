@@ -258,6 +258,11 @@ impl<'a> Delta16Chain<'a> {
         (tile_rlens, tile_plens): (&[u32], &[u32]),
         (suf_buf, suf_len): (&[u8], usize),
     ) {
+        assert_eq!(
+            tile_rlens.len(),
+            tile_plens.len(),
+            "Delta16 tile rlens/plens length mismatch"
+        );
         assert!(
             tile_start.is_multiple_of(DELTA16_GROUP_SIZE),
             "Delta16 bulk tile must begin on a DELTA16_GROUP_SIZE leader boundary"
@@ -613,52 +618,88 @@ const PREFIXED_TILE_BODY_MAX: usize = 16 * 1024;
 /// bytes at any index `k` equal `(row_offsets[k] - row_offsets[start_rel]) - (k - start_rel) *
 /// cp_len`, reducing both tile sizing and midpoint lookup from `O(tile_rows)` linear scans to two
 /// `O(log N)` binary searches.
+struct PrefixedTilePlan {
+    rel_end_row: u32,
+    body_bytes: u32,
+    /// `(mid_row_offset, mid_body_bytes)` split for 2-half SIMD decoding.
+    midpoint: Option<(u32, u32)>,
+}
+
 #[inline]
 fn plan_prefixed_tile(
     row_offsets: &[u32],
     cp_len: usize,
     start_rel: usize,
     no_empty: bool,
-) -> (usize, usize, Option<(usize, usize)>) {
-    let n = row_offsets.len() - 1;
+) -> PrefixedTilePlan {
+    assert!(
+        start_rel + 1 < row_offsets.len(),
+        "plan_prefixed_tile requires non-empty remaining range"
+    );
     if no_empty {
-        let base_off = row_offsets[start_rel] as usize;
-        let body_at =
-            |k: usize| -> usize { (row_offsets[k] as usize - base_off) - (k - start_rel) * cp_len };
-        // Binary search the largest `k in (start_rel + 1)..=n` with `body_at(k) <= PREFIXED_TILE_BODY_MAX`.
-        let mut lo = start_rel + 1;
-        let mut hi = n + 1;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if body_at(mid) <= PREFIXED_TILE_BODY_MAX {
-                lo = mid + 1;
+        plan_prefixed_tile_no_empty(row_offsets, cp_len, start_rel)
+    } else {
+        plan_prefixed_tile_general(row_offsets, cp_len, start_rel)
+    }
+}
+
+#[inline]
+fn plan_prefixed_tile_no_empty(
+    row_offsets: &[u32],
+    cp_len: usize,
+    start_rel: usize,
+) -> PrefixedTilePlan {
+    let n = row_offsets.len() - 1;
+    let base_off = row_offsets[start_rel] as usize;
+    let body_at =
+        |k: usize| -> usize { (row_offsets[k] as usize - base_off) - (k - start_rel) * cp_len };
+    // Binary search the largest `k in (start_rel + 1)..=n` with `body_at(k) <= PREFIXED_TILE_BODY_MAX`.
+    let mut lo = start_rel + 1;
+    let mut hi = n + 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if body_at(mid) <= PREFIXED_TILE_BODY_MAX {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let rel_end = (lo - 1).max(start_rel + 1);
+    let tile_body = body_at(rel_end);
+    let tile_rows = rel_end - start_rel;
+    let midpoint = if tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2 {
+        let target = tile_body / 2;
+        let mut mlo = start_rel + 1;
+        let mut mhi = rel_end;
+        while mlo < mhi {
+            let mid = mlo + (mhi - mlo) / 2;
+            if body_at(mid) < target {
+                mlo = mid + 1;
             } else {
-                hi = mid;
+                mhi = mid;
             }
         }
-        let rel_end = (lo - 1).max(start_rel + 1);
-        let tile_body = body_at(rel_end);
-        let tile_rows = rel_end - start_rel;
-        let midpoint = if tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2 {
-            let target = tile_body / 2;
-            let mut mlo = start_rel + 1;
-            let mut mhi = rel_end;
-            while mlo < mhi {
-                let mid = mlo + (mhi - mlo) / 2;
-                if body_at(mid) < target {
-                    mlo = mid + 1;
-                } else {
-                    mhi = mid;
-                }
-            }
-            let acc = body_at(mlo);
-            let mid_row = mlo - start_rel;
-            (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128).then_some((mid_row, acc))
-        } else {
-            None
-        };
-        return (rel_end, tile_body, midpoint);
+        let acc = body_at(mlo);
+        let mid_row = mlo - start_rel;
+        (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128)
+            .then_some((narrow(mid_row), narrow(acc)))
+    } else {
+        None
+    };
+    PrefixedTilePlan {
+        rel_end_row: narrow(rel_end),
+        body_bytes: narrow(tile_body),
+        midpoint,
     }
+}
+
+#[inline]
+fn plan_prefixed_tile_general(
+    row_offsets: &[u32],
+    cp_len: usize,
+    start_rel: usize,
+) -> PrefixedTilePlan {
+    let n = row_offsets.len() - 1;
     let mut rel_end = start_rel;
     let mut tile_body = 0usize;
     while rel_end < n {
@@ -681,7 +722,7 @@ fn plan_prefixed_tile(
             if acc >= target {
                 let mid_row = i + 1;
                 if mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128 {
-                    mid = Some((mid_row, acc));
+                    mid = Some((narrow(mid_row), narrow(acc)));
                 }
                 break;
             }
@@ -690,7 +731,11 @@ fn plan_prefixed_tile(
     } else {
         None
     };
-    (rel_end, tile_body, midpoint)
+    PrefixedTilePlan {
+        rel_end_row: narrow(rel_end),
+        body_bytes: narrow(tile_body),
+        midpoint,
+    }
 }
 
 /// Scatter `const_prefix` + contiguous L1D-hot `body_buf` into `output` using inline SIMD copies
@@ -755,8 +800,10 @@ fn decode_direct_symbol_prefixed_tiled<S: Simd>(
     let n = range.end - range.start;
     let mut rel = 0usize;
     while rel < n {
-        let (rel_end, tile_body, midpoint) =
-            plan_prefixed_tile(out.row_offsets, cp.len(), rel, no_empty);
+        let plan = plan_prefixed_tile(out.row_offsets, cp.len(), rel, no_empty);
+        let rel_end = plan.rel_end_row as usize;
+        let tile_body = plan.body_bytes as usize;
+        let midpoint = plan.midpoint.map(|(r, b)| (r as usize, b as usize));
         if rel_end == rel + 1 {
             let row_start = out.row_offsets[rel] as usize;
             let row_end = out.row_offsets[rel_end] as usize;
@@ -1203,34 +1250,41 @@ fn decode_const_len_tail_rows<S: Simd, const HAS_PREFIX: bool>(
     (simd, cp_vec): (S, PreloadedPrefix<S>),
     ctx: RadixGroupCtx<'_>,
     (const_len, res_len, step): (u32, usize, usize),
-    (mut pstart, mut write_off, mut write_off_u32): (usize, usize, u32),
+    (mut packed_byte_off, mut write_off, mut write_off_u32): (usize, usize, u32),
     (output, row_offs_chunk): (&mut [u8], &mut [u32]),
     decode_simd_row: &mut impl FnMut(&[u8], &mut [u8]),
 ) -> (usize, u32) {
     let rlen = const_len as usize;
     let pref = ctx.cp;
-    let plen = if HAS_PREFIX { pref.len() } else { 0 };
+    let cp_len = if HAS_PREFIX { pref.len() } else { 0 };
     let payload = ctx.radix_view.payload;
     for off_slot in row_offs_chunk {
         if HAS_PREFIX {
             cp_vec.write(simd, pref, output, write_off);
         }
-        let dst = &mut output[write_off + plen..];
+        let dst = &mut output[write_off + cp_len..];
         if res_len + SIMD_SLOP <= dst.len() {
-            if pstart + SIMD_SLOP <= payload.len() {
-                decode_simd_row(&payload[pstart..], dst);
+            if packed_byte_off + SIMD_SLOP <= payload.len() {
+                decode_simd_row(&payload[packed_byte_off..], dst);
             } else {
-                let padded = padded_tail_copy::<96>(&payload[pstart..pstart + step]);
+                // `packed_byte_off + step <= payload.len() < packed_byte_off + SIMD_SLOP` guarantees
+                // `step < 64`, so a 96 B zero-padded stack copy gives >= 32 B SIMD load headroom.
+                debug_assert!(
+                    step < SIMD_SLOP,
+                    "hot tail copy requires step < SIMD_SLOP (64 B) for 96 B stack buffer"
+                );
+                let padded =
+                    padded_tail_copy::<96>(&payload[packed_byte_off..packed_byte_off + step]);
                 decode_simd_row(&padded, dst);
             }
         } else {
             decode_radix_row_scalar(
                 ctx.meta,
-                &payload[pstart..pstart + step],
+                &payload[packed_byte_off..packed_byte_off + step],
                 &mut dst[..res_len],
             );
         }
-        pstart += step;
+        packed_byte_off += step;
         write_off += rlen;
         write_off_u32 += const_len;
         *off_slot = write_off_u32;
@@ -1249,7 +1303,7 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
 ) -> u32 {
     let rlen = const_len as usize;
     let pref = ctx.cp;
-    let plen = if HAS_PREFIX { pref.len() } else { 0 };
+    let cp_len = if HAS_PREFIX { pref.len() } else { 0 };
     let cp_vec = if HAS_PREFIX {
         PreloadedPrefix::new(simd, pref)
     } else {
@@ -1263,19 +1317,22 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
         let g = row >> 6;
         let lane = row & 63;
         let take = (PACKED_GROUP_SIZE - lane).min(range.end - row);
-        let mut pstart = ctx.radix_view.group_packed_offset(g) + lane * step;
-        let last_pstart = pstart + (take - 1) * step;
-        let last_dst_start = write_off + (take - 1) * rlen + plen;
+        let mut packed_byte_off = ctx.radix_view.group_packed_offset(g) + lane * step;
+        let last_packed_byte_off = packed_byte_off + (take - 1) * step;
+        let last_dst_start = write_off + (take - 1) * rlen + cp_len;
         let row_offs_chunk = &mut out.row_offsets[out_row + 1..out_row + 1 + take];
-        if last_pstart + SIMD_SLOP <= payload.len()
+        if last_packed_byte_off + SIMD_SLOP <= payload.len()
             && last_dst_start + res_len + SIMD_SLOP <= out_len
         {
             for off_slot in row_offs_chunk {
                 if HAS_PREFIX {
                     cp_vec.write(simd, pref, out.output, write_off);
                 }
-                decode_simd_row(&payload[pstart..], &mut out.output[write_off + plen..]);
-                pstart += step;
+                decode_simd_row(
+                    &payload[packed_byte_off..],
+                    &mut out.output[write_off + cp_len..],
+                );
+                packed_byte_off += step;
                 write_off += rlen;
                 write_off_u32 += const_len;
                 *off_slot = write_off_u32;
@@ -1285,7 +1342,7 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
                 (simd, cp_vec),
                 ctx,
                 (const_len, res_len, step),
-                (pstart, write_off, write_off_u32),
+                (packed_byte_off, write_off, write_off_u32),
                 (out.output, row_offs_chunk),
                 &mut decode_simd_row,
             );
@@ -1449,6 +1506,8 @@ pub(in crate::page) fn decode_delta16_symbol_tile<S: Simd>(
     dst: &mut [u8],
 ) {
     let n = rows.end - rows.start;
+    assert_eq!(tile_rlens.len(), n, "tile_rlens must match tile row count");
+    assert_eq!(tile_plens.len(), n, "tile_plens must match tile row count");
     let midpoint = (dst.len() >= SYMBOL_2H_MIN_BYTES && n >= PACKED_GROUP_SIZE)
         .then(|| {
             let mid_row = (n / 2) & !(DELTA16_GROUP_SIZE - 1);

@@ -611,6 +611,10 @@ fn isqrt_ceil(n: usize) -> usize {
 /// Clamp `value` into `[lo, hi]` and round down to an even integer (preserving `>= lo`).
 #[inline]
 fn even_clamp(value: usize, lo: usize, hi: usize) -> usize {
+    assert!(
+        lo.is_multiple_of(2),
+        "even_clamp requires an even lower bound"
+    );
     let hi_even = (hi & !1).max(lo);
     value.clamp(lo, hi_even) & !1
 }
@@ -651,6 +655,10 @@ pub(super) fn smooth_chunk_count(
 #[inline]
 pub(super) fn stratified_chunk_start(row_count: usize, c_eff: usize, k: usize) -> usize {
     let total_groups = row_count / CHUNK_ROWS;
+    assert!(
+        c_eff > 0 && c_eff <= total_groups && k < c_eff,
+        "stratified chunk index and count must be in bounds"
+    );
     let lo = (k * total_groups) / c_eff;
     let hi = ((k + 1) * total_groups) / c_eff;
     let width = hi - lo;

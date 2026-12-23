@@ -23,11 +23,15 @@ pub(crate) const SIMD_INLINE_COPY_MAX: usize = 512;
 #[inline(always)]
 pub(crate) fn copy_simd_inline<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
     let len = src.len();
+    // Debug-only on hot inline decode copy; callers guarantee `dst.len() >= src.len()`.
+    debug_assert!(dst.len() >= len, "copy_simd_inline dst shorter than src");
     if len < 16 {
         dst[..len].copy_from_slice(src);
         return;
     }
     let mut off = 0usize;
+    // Strict `<` leaves 1..=16 bytes for the final overlapping 16B tail store (even when `len` is
+    // a multiple of 16).
     while off + 32 < len {
         let v0 = u8x16::from_slice(simd, &src[off..off + 16]);
         let v1 = u8x16::from_slice(simd, &src[off + 16..off + 32]);

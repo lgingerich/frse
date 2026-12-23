@@ -310,7 +310,13 @@ fn scan_fixed_stride_radix64_last_probe(
     out: &mut [u64],
     verify_undecided: impl FnMut(&[u8]) -> bool,
 ) {
+    assert!(
+        step >= 1,
+        "Radix64 last probe requires non-empty packed row stride"
+    );
     let last = step - 1;
+    // 4x6-bit-in-3-bytes LSB-first tail alignment: res_len % 4 == 0 -> byte2[7:2],
+    // 1 -> byte0[5:0], 2 -> byte0[7:6] | byte1[3:0]<<2, 3 -> byte1[7:4] | byte2[1:0]<<4.
     match res_len & 3 {
         0 => scan_fixed_stride_lut_groups(
             scan,
@@ -329,6 +335,10 @@ fn scan_fixed_stride_radix64_last_probe(
             verify_undecided,
         ),
         2 => {
+            assert!(
+                step >= 2,
+                "Radix64 res_len % 4 == 2 requires packed stride >= 2"
+            );
             let prev = step - 2;
             scan_fixed_stride_lut_groups(
                 scan,
@@ -340,6 +350,10 @@ fn scan_fixed_stride_radix64_last_probe(
             );
         }
         _ => {
+            assert!(
+                step >= 2,
+                "Radix64 res_len % 4 == 3 requires packed stride >= 2"
+            );
             let prev = step - 2;
             scan_fixed_stride_lut_groups(
                 scan,
@@ -506,6 +520,7 @@ pub(super) fn scan_fixed_stride_ambiguous_ci_groups(
         ) else {
             return;
         };
+        // LSB-first 6-bit Radix64 packing: byte0 = d0 | (d1[1:0] << 6), byte1[3:0] = d1[5:2].
         let v0 = d0a | ((d1a & 0x03) << 6);
         let v1 = d0b | ((d1a & 0x03) << 6);
         let v2 = d0a | ((d1b & 0x03) << 6);
@@ -560,6 +575,8 @@ pub(super) fn try_scan_fixed_stride_starts_with_u16<const IGNORE_ASCII_CASE: boo
                 inv[usize::from(target[1])],
                 inv[usize::from(target[2])],
             );
+            // LSB-first 6-bit Radix64 packing: byte0 = d0 | (d1[1:0] << 6),
+            // byte1 = d1[5:2] | (d2[3:0] << 4).
             let exp = u16::from_ne_bytes([d0 | ((d1 & 0x03) << 6), (d1 >> 2) | ((d2 & 0x0F) << 4)]);
             scan_fixed_stride_cand_groups(
                 scan,
@@ -642,6 +659,8 @@ pub(super) fn try_scan_fixed_stride_ends_with_u16<const IGNORE_ASCII_CASE: bool>
                 inv[usize::from(t[n - 2])],
                 inv[usize::from(t[n - 1])],
             );
+            // Final 3 digits of a 4-aligned Radix64 group pack into the last 2 bytes:
+            // byte1 = s0[5:2] | (s1[3:0] << 4), byte2 = s1[5:4] | (s2 << 2).
             let exp = u16::from_ne_bytes([(s0 >> 2) | ((s1 & 0x0F) << 4), (s1 >> 4) | (s2 << 2)]);
             scan_fixed_stride_cand_groups(scan, ctx, step, out, |r| read_tail(r) == exp, verify);
             true
@@ -695,7 +714,7 @@ pub(super) fn clean_radix_const_res_len(
 }
 
 #[inline(never)]
-fn scan_fixed_stride_u16_chunks(
+fn scan_fixed_stride_bytes16_chunks(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     out: &mut [u64],
@@ -774,7 +793,7 @@ pub(super) fn try_scan_fixed_stride_skeleton_halves(
                 return false;
             };
             let off = if use_hi { 8 } else { 0 };
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 (u64::from_le_bytes(*row[off..off + 8].first_chunk::<8>().expect("len 8")) & m0)
                     == e0
             });
@@ -784,7 +803,7 @@ pub(super) fn try_scan_fixed_stride_skeleton_halves(
             let (Some(h0), Some(h1)) = (split_half_u64_pair(*p0), split_half_u64_pair(*p1)) else {
                 return false;
             };
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 let h = load_halves(row);
                 check(h, h0) | check(h, h1)
             });
@@ -798,7 +817,7 @@ pub(super) fn try_scan_fixed_stride_skeleton_halves(
             ) else {
                 return false;
             };
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 let h = load_halves(row);
                 check(h, h0) | check(h, h1) | check(h, h2)
             });
@@ -813,7 +832,7 @@ pub(super) fn try_scan_fixed_stride_skeleton_halves(
             ) else {
                 return false;
             };
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 let h = load_halves(row);
                 check(h, h0) | check(h, h1) | check(h, h2) | check(h, h3)
             });
@@ -842,14 +861,14 @@ pub(super) fn scan_fixed_stride_skeleton_u128(
         }
         [(m0, e0), (m1, e1)] => {
             let ((m0, e0), (m1, e1)) = ((*m0, *e0), (*m1, *e1));
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 let w = u128::from_le_bytes(*row);
                 ((w & m0) == e0) | ((w & m1) == e1)
             });
         }
         [(m0, e0), (m1, e1), (m2, e2)] => {
             let ((m0, e0), (m1, e1), (m2, e2)) = ((*m0, *e0), (*m1, *e1), (*m2, *e2));
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 let w = u128::from_le_bytes(*row);
                 ((w & m0) == e0) | ((w & m1) == e1) | ((w & m2) == e2)
             });
@@ -857,13 +876,13 @@ pub(super) fn scan_fixed_stride_skeleton_u128(
         [(m0, e0), (m1, e1), (m2, e2), (m3, e3)] => {
             let ((m0, e0), (m1, e1), (m2, e2), (m3, e3)) =
                 ((*m0, *e0), (*m1, *e1), (*m2, *e2), (*m3, *e3));
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 let w = u128::from_le_bytes(*row);
                 ((w & m0) == e0) | ((w & m1) == e1) | ((w & m2) == e2) | ((w & m3) == e3)
             });
         }
         _ => {
-            scan_fixed_stride_u16_chunks(scan, ctx, out, |row| {
+            scan_fixed_stride_bytes16_chunks(scan, ctx, out, |row| {
                 let w = u128::from_le_bytes(*row);
                 pairs.iter().any(|&(m, e)| (w & m) == e)
             });

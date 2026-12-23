@@ -528,6 +528,10 @@ impl FramedScan<'_> {
         (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
         out: &mut [u64],
     ) {
+        assert!(
+            res_len.is_multiple_of(4),
+            "len2 digit scan requires res_len % 4 == 0 (no inter-row padding digits)"
+        );
         let payload = flat.payload;
         let unpack = Radix64Unpack::new(simd);
         let vd0 = u8x16::splat(simd, d0_byte);
@@ -535,6 +539,9 @@ impl FramedScan<'_> {
         let mut p = 0usize;
         if payload.len() >= 64 {
             let mut c0 = unpack.indices(&payload[0..16]);
+            // 12 packed bytes = 16 6-bit digits (`unpack.indices` loads 16 B = 12 real + 4 lookahead);
+            // 4 steps cover 48 B = 64 digits, and `c4` supplies the 1-digit lookahead for `c3` while
+            // carrying over as next iteration's `c0`.
             while p + 64 <= payload.len() {
                 let c1 = unpack.indices(&payload[p + 12..p + 28]);
                 let c2 = unpack.indices(&payload[p + 24..p + 40]);

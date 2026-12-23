@@ -771,6 +771,35 @@ fn validate_flat_offsets_nonnull<O: ColumnOffset>(
     unreachable!("is_monotonic_slice returned false so the scalar scan must fail")
 }
 
+fn sum_valid_monotonic_lengths<O: ColumnOffset>(byte_offsets: &[O], validity_bytes: &[u8]) -> u64 {
+    let row_count = byte_offsets.len() - 1;
+    let mut total_bytes = 0u64;
+    let full_groups = row_count >> 3;
+    for (byte_idx, &vbyte) in validity_bytes[..full_groups].iter().enumerate() {
+        let base = byte_idx << 3;
+        if vbyte == u8::MAX {
+            total_bytes += (byte_offsets[base + 8].to_usize_validated()
+                - byte_offsets[base].to_usize_validated()) as u64;
+        } else if vbyte != 0 {
+            let mut bits = vbyte;
+            while bits != 0 {
+                let lane = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let r = base + lane;
+                total_bytes += (byte_offsets[r + 1].to_usize_validated()
+                    - byte_offsets[r].to_usize_validated()) as u64;
+            }
+        }
+    }
+    for r in (full_groups << 3)..row_count {
+        if is_valid_bit(Some(validity_bytes), r) {
+            total_bytes += (byte_offsets[r + 1].to_usize_validated()
+                - byte_offsets[r].to_usize_validated()) as u64;
+        }
+    }
+    total_bytes
+}
+
 fn validate_flat_offsets_nullable<O: ColumnOffset>(
     data_len: usize,
     first: usize,
@@ -780,39 +809,13 @@ fn validate_flat_offsets_nullable<O: ColumnOffset>(
     if is_monotonic_slice(byte_offsets) {
         let last = byte_offsets[byte_offsets.len() - 1].to_usize_validated();
         if last <= data_len {
-            let row_count = byte_offsets.len() - 1;
             let span_fits_limit = last - first <= BLOCK_UNCOMPRESSED_BYTES_MAX as usize;
             if span_fits_limit && let Some(validity_bytes) = validity_ref {
                 // Every valid row sum is bounded by `last - first <= BLOCK_UNCOMPRESSED_BYTES_MAX`.
-                let mut total_bytes = 0u64;
-                let full_groups = row_count >> 3;
-                for (byte_idx, &vbyte) in validity_bytes[..full_groups].iter().enumerate() {
-                    let base = byte_idx << 3;
-                    if vbyte == u8::MAX {
-                        total_bytes += (byte_offsets[base + 8].to_usize_validated()
-                            - byte_offsets[base].to_usize_validated())
-                            as u64;
-                    } else if vbyte != 0 {
-                        let mut bits = vbyte;
-                        while bits != 0 {
-                            let lane = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let r = base + lane;
-                            total_bytes += (byte_offsets[r + 1].to_usize_validated()
-                                - byte_offsets[r].to_usize_validated())
-                                as u64;
-                        }
-                    }
-                }
-                let rem_base = full_groups << 3;
-                for r in rem_base..row_count {
-                    if is_valid_bit(Some(validity_bytes), r) {
-                        total_bytes += (byte_offsets[r + 1].to_usize_validated()
-                            - byte_offsets[r].to_usize_validated())
-                            as u64;
-                    }
-                }
-                return Ok((last, total_bytes));
+                return Ok((
+                    last,
+                    sum_valid_monotonic_lengths(byte_offsets, validity_bytes),
+                ));
             }
             let mut total_bytes = 0u64;
             let mut previous_offset = first;

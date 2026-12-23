@@ -185,6 +185,8 @@ fn write_group_ends(ends: &[u32], out: &mut Vec<u8>) {
     let raw_bytes = 1 + (n_g * usize::from(raw_tw)).div_ceil(8);
 
     // Try linear-slope residual: ends[r] = (r + 1) * base_tc + min_delta + res[r].
+    // `max_end <= i32::MAX` and `base_tc <= 255, n_g <= 64` guarantee `pred <= 16_320`, so
+    // `e.cast_signed() - pred` cannot overflow `i32` and subtracting `min_d` keeps residuals >= 0.
     if max_end <= (i32::MAX as u32) {
         let base_tc = ((u64::from(max_end) + (n_g as u64 / 2)) / (n_g as u64)).min(255) as i32;
         let mut min_d = i32::MAX;
@@ -226,6 +228,7 @@ pub(crate) fn write_symbol_tok_index(token_offsets: &[u32], out: &mut Vec<u8>) {
     if token_offsets.len() <= 1 {
         return;
     }
+    assert_eq!(token_offsets[0], 0, "token_offsets must start at 0");
     let num_rows = token_offsets.len() - 1;
     let first_cnt = token_offsets[1] - token_offsets[0];
     let all_const = token_offsets.windows(2).all(|w| w[1] - w[0] == first_cnt);
@@ -294,47 +297,52 @@ fn parse_dir_entry(block_dir: &[u8], g: usize) -> (u32, u32) {
 /// with a single header/slope parse and a single 64-bit load for `tw <= 24` or `tw == 32`.
 #[inline(always)]
 fn read_adjacent_ends(meta_over: &[u8], pos: usize, lane: usize) -> (u32, u32) {
+    // Debug-only on hot per-row token-span lookup; callers handle lane 0 separately.
+    debug_assert!(lane >= 1, "read_adjacent_ends requires lane >= 1");
     let hdr = meta_over[pos];
     let is_lin = (hdr & 0x80) != 0;
-    let tw = usize::from(hdr & 0x7F);
-    let (base, base_tc, min_delta) = if is_lin {
-        let btc = i32::from(meta_over[pos + 1]);
-        let md = i32::from(i16::from_le_bytes([meta_over[pos + 2], meta_over[pos + 3]]));
-        (pos + 4, btc, md)
+    let bit_width = usize::from(hdr & 0x7F);
+    let (payload_byte_offset, base_tokens_per_row, min_delta) = if is_lin {
+        let base_tokens_per_row = i32::from(meta_over[pos + 1]);
+        let min_delta = i32::from(i16::from_le_bytes([meta_over[pos + 2], meta_over[pos + 3]]));
+        (pos + 4, base_tokens_per_row, min_delta)
     } else {
         (pos + 1, 0i32, 0i32)
     };
     let prev = lane - 1;
-    let (raw_prev, raw_cur) = if tw == 8 {
-        let o = base + prev;
-        (u32::from(meta_over[o]), u32::from(meta_over[o + 1]))
-    } else if tw == 16 {
-        let o = base + prev * 2;
-        let w = u32::from_le_bytes(
-            *meta_over[o..]
+    let (raw_prev, raw_cur) = if bit_width == 8 {
+        let meta_byte_offset = payload_byte_offset + prev;
+        (
+            u32::from(meta_over[meta_byte_offset]),
+            u32::from(meta_over[meta_byte_offset + 1]),
+        )
+    } else if bit_width == 16 {
+        let meta_byte_offset = payload_byte_offset + prev * 2;
+        let word = u32::from_le_bytes(
+            *meta_over[meta_byte_offset..]
                 .first_chunk::<4>()
                 .expect("16-bit pair in bounds"),
         );
-        (w & 0xFFFF, w >> 16)
-    } else if tw == 32 {
-        let o = base + prev * 4;
-        let w = u64::from_le_bytes(
-            *meta_over[o..]
+        (word & 0xFFFF, word >> 16)
+    } else if bit_width == 32 {
+        let meta_byte_offset = payload_byte_offset + prev * 4;
+        let word = u64::from_le_bytes(
+            *meta_over[meta_byte_offset..]
                 .first_chunk::<8>()
                 .expect("32-bit pair in bounds"),
         );
-        (low_u32(w), low_u32(w >> 32))
+        (low_u32(word), low_u32(word >> 32))
     } else {
-        // `tw <= 24`: `2 * tw <= 48 <= 57` valid bits after `load_u64_at_bit`.
-        let mask = (1u64 << tw) - 1;
-        let w = load_u64_at_bit(&meta_over[base..], prev * tw);
-        (low_u32(w & mask), low_u32((w >> tw) & mask))
+        // `bit_width <= 24`: `2 * bit_width <= 48 <= 57` valid bits after `load_u64_at_bit`.
+        let mask = (1u64 << bit_width) - 1;
+        let word = load_u64_at_bit(&meta_over[payload_byte_offset..], prev * bit_width);
+        (low_u32(word & mask), low_u32((word >> bit_width) & mask))
     };
     if is_lin {
         let pred_cur = (narrow::<i32, _>(lane + 1))
-            .wrapping_mul(base_tc)
+            .wrapping_mul(base_tokens_per_row)
             .wrapping_add(min_delta);
-        let pred_prev = pred_cur.wrapping_sub(base_tc);
+        let pred_prev = pred_cur.wrapping_sub(base_tokens_per_row);
         (
             pred_prev
                 .wrapping_add(raw_prev.cast_signed())
@@ -354,28 +362,31 @@ fn read_single_end(meta_over: &[u8], pos: usize, lane: usize) -> u32 {
         return ctc.wrapping_mul(narrow::<u32, _>(lane + 1));
     }
     let is_lin = (hdr & 0x80) != 0;
-    let tw = usize::from(hdr & 0x7F);
-    let (base, base_tc, min_delta) = if is_lin {
-        let btc = i32::from(meta_over[pos + 1]);
-        let md = i32::from(i16::from_le_bytes([meta_over[pos + 2], meta_over[pos + 3]]));
-        (pos + 4, btc, md)
+    let bit_width = usize::from(hdr & 0x7F);
+    let (payload_byte_offset, base_tokens_per_row, min_delta) = if is_lin {
+        let base_tokens_per_row = i32::from(meta_over[pos + 1]);
+        let min_delta = i32::from(i16::from_le_bytes([meta_over[pos + 2], meta_over[pos + 3]]));
+        (pos + 4, base_tokens_per_row, min_delta)
     } else {
         (pos + 1, 0i32, 0i32)
     };
-    let raw = if tw == 4 {
-        let b = meta_over[base + (lane >> 1)];
+    let raw = if bit_width == 4 {
+        let b = meta_over[payload_byte_offset + (lane >> 1)];
         u32::from(if (lane & 1) == 0 { b & 0x0F } else { b >> 4 })
-    } else if tw == 8 {
-        u32::from(meta_over[base + lane])
-    } else if tw == 16 {
-        let o = base + lane * 2;
-        u32::from(u16::from_le_bytes([meta_over[o], meta_over[o + 1]]))
+    } else if bit_width == 8 {
+        u32::from(meta_over[payload_byte_offset + lane])
+    } else if bit_width == 16 {
+        let meta_byte_offset = payload_byte_offset + lane * 2;
+        u32::from(u16::from_le_bytes([
+            meta_over[meta_byte_offset],
+            meta_over[meta_byte_offset + 1],
+        ]))
     } else {
-        read_bits_u32(meta_over, base, lane * tw, tw)
+        read_bits_u32(meta_over, payload_byte_offset, lane * bit_width, bit_width)
     };
     if is_lin {
         let pred = (narrow::<i32, _>(lane + 1))
-            .wrapping_mul(base_tc)
+            .wrapping_mul(base_tokens_per_row)
             .wrapping_add(min_delta);
         pred.wrapping_add(raw.cast_signed()).cast_unsigned()
     } else {
@@ -456,52 +467,59 @@ fn unpack_ends_from_meta(
 #[inline(always)]
 fn unpack_raw_bits(
     meta_over: &[u8],
-    base: usize,
-    n_g: usize,
-    tw: usize,
+    payload_byte_offset: usize,
+    group_row_count: usize,
+    bit_width: usize,
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) {
-    if tw == 4 {
-        let pairs = n_g / 2;
+    if bit_width == 4 {
+        let pairs = group_row_count / 2;
         for p in 0..pairs {
-            let b = meta_over[base + p];
+            let b = meta_over[payload_byte_offset + p];
             out[p * 2] = u32::from(b & 0x0F);
             out[p * 2 + 1] = u32::from(b >> 4);
         }
-        if (n_g & 1) != 0 {
-            out[n_g - 1] = u32::from(meta_over[base + pairs] & 0x0F);
+        if (group_row_count & 1) != 0 {
+            out[group_row_count - 1] = u32::from(meta_over[payload_byte_offset + pairs] & 0x0F);
         }
-    } else if tw == 8 {
-        for (dst, &b) in out[..n_g].iter_mut().zip(&meta_over[base..base + n_g]) {
+    } else if bit_width == 8 {
+        for (dst, &b) in out[..group_row_count]
+            .iter_mut()
+            .zip(&meta_over[payload_byte_offset..payload_byte_offset + group_row_count])
+        {
             *dst = u32::from(b);
         }
-    } else if tw == 16 {
-        for (j, dst) in out[..n_g].iter_mut().enumerate() {
-            let o = base + j * 2;
-            *dst = u32::from(u16::from_le_bytes([meta_over[o], meta_over[o + 1]]));
+    } else if bit_width == 16 {
+        for (lane, dst) in out[..group_row_count].iter_mut().enumerate() {
+            let meta_byte_offset = payload_byte_offset + lane * 2;
+            *dst = u32::from(u16::from_le_bytes([
+                meta_over[meta_byte_offset],
+                meta_over[meta_byte_offset + 1],
+            ]));
         }
-    } else if tw == 32 {
-        for (j, dst) in out[..n_g].iter_mut().enumerate() {
-            let o = base + j * 4;
+    } else if bit_width == 32 {
+        for (lane, dst) in out[..group_row_count].iter_mut().enumerate() {
+            let meta_byte_offset = payload_byte_offset + lane * 4;
             *dst = u32::from_le_bytes(
-                *meta_over[o..]
+                *meta_over[meta_byte_offset..]
                     .first_chunk::<4>()
                     .expect("32-bit end in bounds"),
             );
         }
     } else {
-        let mask = (1u64 << tw) - 1;
-        let mut bp = 0usize;
-        let mut j = 0usize;
-        while j + 2 <= n_g {
-            let w = load_u64_at_bit(&meta_over[base..], bp);
-            out[j] = low_u32(w & mask);
-            out[j + 1] = low_u32((w >> tw) & mask);
-            bp += 2 * tw;
-            j += 2;
+        let mask = (1u64 << bit_width) - 1;
+        let mut bit_offset = 0usize;
+        let mut lane = 0usize;
+        while lane + 2 <= group_row_count {
+            let word = load_u64_at_bit(&meta_over[payload_byte_offset..], bit_offset);
+            out[lane] = low_u32(word & mask);
+            out[lane + 1] = low_u32((word >> bit_width) & mask);
+            bit_offset += 2 * bit_width;
+            lane += 2;
         }
-        if j < n_g {
-            out[j] = low_u32(load_u64_at_bit(&meta_over[base..], bp) & mask);
+        if lane < group_row_count {
+            out[lane] =
+                low_u32(load_u64_at_bit(&meta_over[payload_byte_offset..], bit_offset) & mask);
         }
     }
 }

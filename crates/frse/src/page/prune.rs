@@ -905,6 +905,14 @@ fn tok0_strictly_between(
         read_u12_token(stream, tstart)
     };
     let p = table.any_phrase(tok0);
+    // Hot per-row min/max filter: debug-only guard for non-empty tracker bounds and phrase.
+    debug_assert!(
+        tracker.has_any
+            && !tracker.min_val.is_empty()
+            && !tracker.max_val.is_empty()
+            && !p.is_empty(),
+        "tok0_strictly_between requires non-empty tracker bounds and phrase"
+    );
     let b0 = p[0];
     if b0 > tracker.min_val[0] && b0 < tracker.max_val[0] {
         return true;
@@ -939,42 +947,40 @@ fn compute_min_max_direct_symbol(
         let mut rlens = [0u32; PACKED_GROUP_SIZE];
         let mut row_buf = Vec::new();
 
-        for g in 0..sym_view.tok_index.group_count() {
-            let mut mask = validity.word(g, row_count);
+        for group_idx in 0..sym_view.tok_index.group_count() {
+            let mut mask = validity.word(group_idx, row_count);
             if mask == 0 {
                 continue;
             }
-            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+            let _ = sym_view.unpack_group_tok_offsets(group_idx, &mut tok_offs);
             let mut rlens_unpacked = false;
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let tstart = tok_offs[lane];
-                let tend = tok_offs[lane + 1];
-                if tstart == tend {
-                    if cp.is_empty() {
-                        has_empty_row = true;
-                    } else if !cp_allows_empty {
-                        has_cp_only = true;
-                    } else {
-                        if !rlens_unpacked {
-                            let _ = row_lens.unpack_group(g, &mut rlens);
-                            rlens_unpacked = true;
-                        }
-                        if rlens[lane] == 0 {
-                            has_empty_row = true;
-                        } else {
-                            has_cp_only = true;
+                let tok_start = tok_offs[lane];
+                let tok_end = tok_offs[lane + 1];
+                if tok_start == tok_end {
+                    match (cp.is_empty(), cp_allows_empty) {
+                        (true, _) => has_empty_row = true,
+                        (false, false) => has_cp_only = true,
+                        (false, true) => {
+                            if !rlens_unpacked {
+                                let _ = row_lens.unpack_group(group_idx, &mut rlens);
+                                rlens_unpacked = true;
+                            }
+                            has_empty_row |= rlens[lane] == 0;
+                            has_cp_only |= rlens[lane] != 0;
                         }
                     }
                     continue;
                 }
-                if tracker.has_any && tok0_strictly_between(table, is_u8, stream, tstart, &tracker)
+                if tracker.has_any
+                    && tok0_strictly_between(table, is_u8, stream, tok_start, &tracker)
                 {
                     continue;
                 }
                 if !rlens_unpacked {
-                    let _ = row_lens.unpack_group(g, &mut rlens);
+                    let _ = row_lens.unpack_group(group_idx, &mut rlens);
                     rlens_unpacked = true;
                 }
                 let body_len = RawPayloadView::row_res_len(rlens[lane], cp_len, 0);
@@ -983,7 +989,7 @@ fn compute_min_max_direct_symbol(
                 }
                 let written = table.decode_random_access_tokens(
                     stream,
-                    tstart..tend,
+                    tok_start..tok_end,
                     &mut row_buf[..body_len],
                 );
                 tracker.update(&row_buf[..written]);

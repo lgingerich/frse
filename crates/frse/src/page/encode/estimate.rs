@@ -1338,6 +1338,8 @@ fn collect_strided_delta16_sample<'a>(
         if let Some(bm) = bitmap
             && valid_count * 2 < row_count
         {
+            // DELTA16_GROUP_SIZE (16) rows span exactly 2 bytes in the LSB-first validity bitmap.
+            const { assert!(DELTA16_GROUP_SIZE == 16) };
             let byte0 = bm.get(g * 2).copied().unwrap_or(0);
             let byte1 = bm.get(g * 2 + 1).copied().unwrap_or(0);
             if (byte0 | byte1) == 0 {

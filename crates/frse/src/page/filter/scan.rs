@@ -286,6 +286,8 @@ impl<'a> FilterScope<'a> {
         self.end_word() - self.start_word()
     }
 
+    /// Bind an intermediate word-aligned `PageScan` bitmap whose `mask[0]` bit 0 corresponds to
+    /// `start_word() * 64` (unshifted until `run_filter` shifts by `start & 63`).
     #[inline(always)]
     pub(super) const fn with_aligned_mask<'b>(self, mask: &'b [u64]) -> FilterScope<'b> {
         FilterScope {
@@ -1151,6 +1153,11 @@ impl<'a> FramedScan<'a> {
                 match precheck(table, sym_view.stream, rlen, toks.clone()) {
                     Some(decided) => bits |= u64::from(decided) << lane,
                     None => {
+                        // Hot inner loop: debug-only guard for `precheck` handling all 0-token rows.
+                        debug_assert!(
+                            !toks.is_empty(),
+                            "precheck must decide all 0-token rows before last-token probe"
+                        );
                         let (acc, und) = vbuf[read_sym_tok::<IS_U8>(sym_view.stream, toks.end - 1)]
                             .accept_undecided_bits();
                         bits |= acc << lane;

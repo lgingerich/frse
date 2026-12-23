@@ -161,7 +161,7 @@ fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
     let mut plens_ok = Vec::new();
     write_indexed_packed(&[0u32, 0, 5, 4][..], &mut plens_ok);
     let plens_ok = IndexedPackedU32::open_trusted(&plens_ok, 4).unwrap();
-    let (rows, bytes, suf, all_outlined) = unpack_delta16_view_tile_meta(
+    let meta = unpack_delta16_view_tile_meta(
         row_lens,
         plens_ok,
         4,
@@ -170,13 +170,21 @@ fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
         &mut tile_plens,
     )
     .unwrap();
-    assert_eq!((rows, bytes, suf, all_outlined), (4, 30, 6 + 3, false));
+    assert_eq!(
+        (
+            meta.row_count,
+            meta.total_bytes,
+            meta.suffix_bytes,
+            meta.all_outlined
+        ),
+        (4, 30, 6 + 3, false)
+    );
 
     // Case 4: every row > 12 bytes sets `all_outlined = true`.
     let mut long_rlens_wire = Vec::new();
     write_indexed_packed(&[13u32, 20, 15, 32][..], &mut long_rlens_wire);
     let long_rlens = IndexedPackedU32::open_trusted(&long_rlens_wire, 4).unwrap();
-    let (long_rows, long_bytes, long_suf, long_all_outlined) = unpack_delta16_view_tile_meta(
+    let long_meta = unpack_delta16_view_tile_meta(
         long_rlens,
         plens_ok,
         4,
@@ -186,7 +194,12 @@ fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
     )
     .unwrap();
     assert_eq!(
-        (long_rows, long_bytes, long_suf, long_all_outlined),
+        (
+            long_meta.row_count,
+            long_meta.total_bytes,
+            long_meta.suffix_bytes,
+            long_meta.all_outlined
+        ),
         (4, 80, 9 + 16 + 6 + 24, true)
     );
 }
@@ -830,7 +843,7 @@ fn inline_only_tile_guards_return_corrupt_block() {
                 MaskTile {
                     range: tile_range,
                     mask: &mask,
-                    len: 256,
+                    row_count: 256,
                     selected,
                     bytes: tile_bytes,
                 },

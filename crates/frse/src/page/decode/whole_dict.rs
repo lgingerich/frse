@@ -64,6 +64,8 @@ fn fill_repeated_entry(
     if len == 1 {
         out.output[dst_start..end].fill(entry[0]);
     } else if len <= 16 {
+        // Fixed 16B/32B stores may overwrite trailing bytes past `stride`/`len`; subsequent
+        // iterations or rows overwrite them, and the `<= out_len` guard keeps them in bounds.
         let copies = 16 / len;
         let stride = copies * len;
         let mut buf = [0u8; 16];
@@ -119,7 +121,15 @@ pub(super) struct SmallTableData<const CAP: usize, const STRIDE: usize> {
 
 impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
     fn from_dict(dict: FlatDictSlice<'_>) -> Self {
+        const {
+            assert!(CAP.is_power_of_two());
+            assert!(STRIDE < u8::MAX as usize);
+        }
         let dict_count = dict.offsets.len() - 1;
+        assert!(
+            dict_count <= CAP,
+            "SmallTableData capacity must hold dict_count"
+        );
         let mut table = [[0u8; STRIDE]; CAP];
         let mut lens = [0u8; CAP];
         let mut all_short = true;
@@ -182,7 +192,13 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
         row_offs: &mut [u32],
         mut write_off: u32,
     ) -> u32 {
+        assert!(
+            self.all_short,
+            "gather_all_short_slice requires all_short table"
+        );
         let mask = CAP - 1;
+        // `all_short` guarantees every `self.lens[i] <= STRIDE <= STRIDE * 2 - 1`, so masking
+        // is a value-preserving no-op that proves the upper bound to LLVM and elides bounds checks.
         let len_bound_mask = narrow::<u8, _>(STRIDE * 2 - 1);
         let mut dst = &mut output[write_off as usize..];
         let (quads, tail) = chunk.as_chunks::<4>();

@@ -135,6 +135,10 @@ fn decode_indices_whole_dict_sparse_compressed(
     let dict_fp = wd.dict_framed();
     let dict_row_lens = wd.dict_row_lens()?;
     let dict_plens = dict_fp.delta16_prefix_lens()?;
+    assert!(
+        !row_offsets.is_empty(),
+        "row_offsets must contain initial 0 sentinel"
+    );
     let offsets_start = row_offsets.len() - 1;
     let mut dict_ids = Vec::with_capacity(row_ids.len());
     let mut pos = 0usize;
@@ -208,6 +212,11 @@ pub(super) fn precompute_gather_offsets(
 
 #[inline]
 pub(super) fn count_tile_mask_bits(tile_mask: &[u64], tile_len: usize) -> usize {
+    assert_eq!(
+        tile_mask.len(),
+        tile_len.div_ceil(BITMAP_WORD_BITS),
+        "tile_mask word count must match tile_len"
+    );
     let mut total = 0usize;
     for (w, &word) in tile_mask.iter().enumerate() {
         let bits = (tile_len - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
@@ -223,6 +232,11 @@ pub(super) fn collect_tile_ids(
     tile_len: usize,
     out: &mut Vec<u32>,
 ) {
+    assert_eq!(
+        tile_mask.len(),
+        tile_len.div_ceil(BITMAP_WORD_BITS),
+        "tile_mask word count must match tile_len"
+    );
     out.clear();
     for (w, &word) in tile_mask.iter().enumerate() {
         let word_base = w * BITMAP_WORD_BITS;
@@ -244,6 +258,11 @@ pub(super) fn compact_masked_tile(
     output: &mut Vec<u8>,
     row_offsets: &mut Vec<u32>,
 ) -> Result<(), FrseError> {
+    assert_eq!(
+        tile_mask.len(),
+        tile_len.div_ceil(BITMAP_WORD_BITS),
+        "tile_mask word count must match tile_len"
+    );
     for (w, &word) in tile_mask.iter().enumerate() {
         let word_base = w * BITMAP_WORD_BITS;
         let bits = (tile_len - word_base).min(BITMAP_WORD_BITS);
@@ -277,6 +296,10 @@ pub(super) fn decode_indices_framed(
         return Ok(());
     }
     let lens = fp.row_lens()?;
+    assert!(
+        !row_offsets.is_empty(),
+        "row_offsets must contain initial 0 sentinel"
+    );
     let offsets_start = row_offsets.len() - 1;
     let total_bytes =
         precompute_gather_offsets(fp.validity(), lens, row_ids, base_len, row_offsets)?;

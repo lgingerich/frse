@@ -259,29 +259,27 @@ impl FramedScan<'_> {
                     crate::codecs::symbol::LexPlan::Overflowed => return,
                     crate::codecs::symbol::LexPlan::Ready(plan) => plan,
                 };
-                {
-                    let check = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
-                        t.early_exit_starts_with::<false>(s, toks, body_prefix)
-                    };
-                    let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
-                    match table.width() {
-                        SymbolWidth::U8 => scan_symbol_token_verdicts::<true, false>(
-                            self,
-                            (table, sym_view),
-                            out,
-                            classify,
-                            check,
-                        ),
-                        SymbolWidth::U12 => scan_symbol_token_verdicts::<false, false>(
-                            self,
-                            (table, sym_view),
-                            out,
-                            classify,
-                            check,
-                        ),
-                    }
-                    handled = true;
+                let check = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
+                    t.early_exit_starts_with::<false>(s, toks, body_prefix)
+                };
+                let classify = |tok: usize| plan.classify_tok0(crate::util::narrow(tok));
+                match table.width() {
+                    SymbolWidth::U8 => scan_symbol_token_verdicts::<true, false>(
+                        self,
+                        (table, sym_view),
+                        out,
+                        classify,
+                        check,
+                    ),
+                    SymbolWidth::U12 => scan_symbol_token_verdicts::<false, false>(
+                        self,
+                        (table, sym_view),
+                        out,
+                        classify,
+                        check,
+                    ),
                 }
+                handled = true;
             });
             if handled {
                 return Ok(());
