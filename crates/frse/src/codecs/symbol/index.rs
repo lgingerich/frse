@@ -69,25 +69,6 @@ impl PhraseIndex {
         self.overflow.clear();
     }
 
-    /// Remap every occupied `HashSlot::code` in-place via `old_to_new` without re-hashing,
-    /// re-sorting, or reallocating.
-    ///
-    /// Valid because symbol reordering is a bijection on phrase IDs that preserves phrase bytes,
-    /// lengths, 3-byte hash buckets, and `overflow` sort order.
-    pub(super) fn remap_codes(&mut self, scratch: &IndexBuildScratch, old_to_new: &[u16]) {
-        for &bucket_u16 in &scratch.used3 {
-            for slot in &mut self.hash3[usize::from(bucket_u16)] {
-                if slot.len == 0 {
-                    break;
-                }
-                slot.code = old_to_new[usize::from(slot.code)];
-            }
-        }
-        for slot in &mut self.overflow {
-            slot.code = old_to_new[usize::from(slot.code)];
-        }
-    }
-
     /// Resize the active hash table to `target_buckets` (a power of two in `64..=SYMBOLS_MAX`)
     /// after `self.clear(scratch)`. Shrinking truncates `len` without freeing capacity so switching
     /// between `U8` (`256` buckets = 16 KiB, L1d-resident) and `U12` (`512..=4096` buckets) never
@@ -817,102 +798,6 @@ mod tests {
             .expect("tail 3-byte fallback");
         assert_eq!(tlen3, 3);
         assert_eq!(slices[usize::from(tcode3)].bytes(&table_bytes), b"aaa");
-    }
-
-    fn overflow_parity_fixture() -> (Vec<u8>, Vec<PhraseSpan>, [u16; 256]) {
-        let mut table_bytes = Vec::new();
-        let mut slices = Vec::new();
-        let mut push_phrase = |bytes: &[u8]| {
-            let offset = table_bytes.len();
-            table_bytes.extend_from_slice(bytes);
-            slices.push(PhraseSpan::new(offset, bytes.len()));
-        };
-        // Mix 2B, 3B, 4B, 8B, and 16B phrases sharing 3-byte and 8-byte prefixes, added in
-        // ascending length order so incremental insertion must evict shorter slots into overflow.
-        push_phrase(b"ab");
-        push_phrase(b"aaa");
-        for i in 0u8..8 {
-            push_phrase(&[b'a', b'a', b'a', b'0' + i]);
-        }
-        for i in 0u8..8 {
-            push_phrase(&[b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'0' + i]);
-        }
-        for i in 0u8..20 {
-            let mut p16 = [b'a'; 16];
-            p16[8] = b'0' + (i / 10);
-            p16[15] = b'0' + (i % 10);
-            push_phrase(&p16);
-        }
-        push_phrase(b"xyz123456");
-
-        let mut single = [0u16; 256];
-        for (b, slot) in single.iter_mut().enumerate() {
-            *slot = narrow(b);
-        }
-        (table_bytes, slices, single)
-    }
-
-    const PARITY_PROBES: &[&[u8]] = &[
-        b"ab_tail",
-        b"aaa3_extra_bytes",
-        b"aaaaaaa5_more_bytes",
-        b"aaaaaaaa1aaaaaa7zzzz",
-        b"aaaaaaaa99999999zzzz",
-        b"xyz123456_end",
-        b"aaa4xx",
-    ];
-
-    #[test]
-    fn remap_codes_matches_table16_rebuild() {
-        let (table_bytes, slices, single) = overflow_parity_fixture();
-        let n = slices.len();
-        let old_to_new: Vec<u16> = (0..n).map(|i| narrow(n - 1 - i)).collect();
-        let mut table16 = vec![[0u8; 16]; n];
-        for (old_id, span) in slices.iter().enumerate() {
-            let new_id = usize::from(old_to_new[old_id]);
-            table16[new_id][..span.len()].copy_from_slice(span.bytes(&table_bytes));
-        }
-
-        let mut ref_index = PhraseIndex::with_buckets(64);
-        let mut ref_scratch = IndexBuildScratch::new();
-        let mut ref_short2 = Short2Scratch::new();
-        ref_index.rebuild_from_phrases(
-            &mut ref_scratch,
-            Some(&mut ref_short2),
-            slices
-                .iter()
-                .enumerate()
-                .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table_bytes))),
-            table_bytes.as_slice(),
-        );
-
-        let mut remapped = ref_index.clone();
-        remapped.remap_codes(&ref_scratch, &old_to_new);
-        for &probe in PARITY_PROBES {
-            let (mut ref_out, mut remap_out) = (Vec::new(), Vec::new());
-            ref_index.for_each_match_with_len(
-                probe,
-                table_bytes.as_slice(),
-                &single,
-                ref_short2.lut(),
-                |len, code| {
-                    let mapped = if len >= 3 {
-                        old_to_new[usize::from(code)]
-                    } else {
-                        code
-                    };
-                    ref_out.push((len, mapped));
-                },
-            );
-            remapped.for_each_match_with_len(
-                probe,
-                table16.as_slice(),
-                &single,
-                ref_short2.lut(),
-                |len, code| remap_out.push((len, code)),
-            );
-            assert_eq!(remap_out, ref_out, "remap_codes parity failed on {probe:?}");
-        }
     }
 
     #[test]
