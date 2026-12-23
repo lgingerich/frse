@@ -8,10 +8,13 @@ use std::num::NonZeroU64;
 use std::ops::{Bound, Range};
 
 use crate::codecs::mini_block::MiniBlockIdsView;
-use crate::codecs::symbol::{NFA_PATTERN_LEN_MAX, NfaFilter, SymbolTable, read_u12_token};
+use crate::codecs::symbol::{
+    NFA_PATTERN_LEN_MAX, NfaFilter, SymbolTable, SymbolWidth, read_u12_token,
+};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
-use crate::page::repr::{FramedPage, FrsePage, PageValidity, WholeDictPage};
+use crate::page::layout::ResidualLayout;
+use crate::page::repr::{FramedPage, FrsePage, PageValidity, SymbolPayloadView, WholeDictPage};
 use crate::util::bitmap::{
     ActiveRows, BITMAP_WORD_BITS, BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, word_tail_mask,
 };
@@ -622,6 +625,8 @@ pub(super) fn should_build_symbol_verdicts(max_active: usize, symbol_count: u16)
     max_active.saturating_mul(2) >= usize::from(symbol_count)
 }
 
+pub(super) type LenFilter<'a> = Option<(IndexedPackedU32<'a>, LenRange)>;
+
 impl<'a> FramedScan<'a> {
     #[inline(always)]
     pub(super) const fn new(fp: FramedPage<'a>, scope: FilterScope<'a>) -> Self {
@@ -713,6 +718,212 @@ impl<'a> FramedScan<'a> {
         }
         self.filter_by_len_range(LenRange::at_least_u32(1), out)
     }
+
+    pub(super) fn run_symbol_verdict_query<
+        const PROBE_LAST: bool,
+        const LEX_IS_PREFIX: bool,
+        const TRACK_ZERO: bool,
+    >(
+        self,
+        (lex_needle, len_filter, all_reject_skip): (Option<&[u8]>, LenFilter<'_>, bool),
+        out: &mut [u64],
+        build_verdicts: impl FnOnce(&SymbolTable, &mut Vec<Verdict>),
+        mut resolve: impl FnMut(
+            &SymbolTable,
+            &[u8],
+            usize,
+            u64,
+            u64,
+            &[u32; PACKED_GROUP_SIZE],
+            &[usize; PACKED_GROUP_SIZE + 1],
+        ) -> u64,
+    ) -> Result<(), FrseError> {
+        let ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } = self.fp.layout.residuals
+        else {
+            unreachable!("run_symbol_verdict_query requires ResidualLayout::Symbol");
+        };
+        let sym_view = self.fp.symbol_view(payload)?;
+        let max_active = self.max_active_rows();
+        self.fp.with_symbol_table(symbol_table, |table| {
+            let stream = sym_view.stream;
+            if let Some(needle) = lex_needle {
+                if table.has_present_bytes() && !table.present_bytes().covers(needle, false) {
+                    return;
+                }
+                match table.build_lex_tok0_plan::<LEX_IS_PREFIX>(needle) {
+                    crate::codecs::symbol::LexPlan::Empty => return,
+                    crate::codecs::symbol::LexPlan::Ready(plan) => {
+                        dispatch_symbol_verdicts::<PROBE_LAST, TRACK_ZERO>(
+                            self,
+                            (table, sym_view),
+                            (len_filter, true),
+                            out,
+                            |t| {
+                                plan.classify_tok0(crate::util::narrow(t))
+                                    .accept_undecided_bits()
+                            },
+                            |g, u, z, rl, o| resolve(table, stream, g, u, z, rl, o),
+                        );
+                        return;
+                    }
+                    crate::codecs::symbol::LexPlan::Overflowed => {}
+                }
+            }
+            if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
+                dispatch_symbol_verdicts::<PROBE_LAST, TRACK_ZERO>(
+                    self,
+                    (table, sym_view),
+                    (len_filter, false),
+                    out,
+                    |_| (0, 0),
+                    |g, u, z, rl, o| resolve(table, stream, g, u, z, rl, o),
+                );
+                return;
+            }
+            with_query_scratch(
+                |s| &s.verdicts,
+                |vbuf| {
+                    build_verdicts(table, vbuf);
+                    if all_reject_skip && vbuf.iter().all(|&v| v == Verdict::Reject) {
+                        return;
+                    }
+                    dispatch_symbol_verdicts::<PROBE_LAST, TRACK_ZERO>(
+                        self,
+                        (table, sym_view),
+                        (len_filter, true),
+                        out,
+                        |tok| vbuf[tok].accept_undecided_bits(),
+                        |g, u, z, rl, o| resolve(table, stream, g, u, z, rl, o),
+                    );
+                },
+            );
+        });
+        Ok(())
+    }
+}
+
+/// Width-hoisted first/last-token verdict scanner shared across `Direct + Symbol` (`eq`,
+/// `starts_with`, `ends_with`, `between`) and `Delta16 + Symbol` (`ends_with`).
+#[inline(never)]
+pub(super) fn scan_symbol_verdicts_core<
+    const IS_U8: bool,
+    const PROBE_LAST: bool,
+    const USE_CLASSIFY: bool,
+    const TRACK_ZERO: bool,
+>(
+    scan: FramedScan<'_>,
+    sym_view: SymbolPayloadView<'_>,
+    len_filter: LenFilter<'_>,
+    out: &mut [u64],
+    mut classify: impl FnMut(usize) -> (u64, u64),
+    mut resolve: impl FnMut(
+        usize,
+        u64,
+        u64,
+        &[u32; PACKED_GROUP_SIZE],
+        &[usize; PACKED_GROUP_SIZE + 1],
+    ) -> u64,
+) {
+    let stream = sym_view.stream;
+    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
+    for (g, out_word) in scan.groups(out) {
+        let active = scan.active_word(g);
+        if active == 0 {
+            continue;
+        }
+        let mut cand = match len_filter {
+            Some((lens, lr)) => unpack_group_and_filter_len(lens, lr, g, active, &mut rlen_buf),
+            None => active,
+        };
+        if cand == 0 {
+            continue;
+        }
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
+        let (mut bits, mut undecided, mut zero_mask) = (0u64, 0u64, 0u64);
+        let mut eval_lane = |lane: usize| {
+            let s = tok_offsets[lane];
+            let e = tok_offsets[lane + 1];
+            if s < e {
+                if USE_CLASSIFY {
+                    let idx = if PROBE_LAST { e - 1 } else { s };
+                    let (acc, und) = classify(read_sym_tok::<IS_U8>(stream, idx));
+                    bits |= acc << lane;
+                    undecided |= und << lane;
+                } else {
+                    undecided |= 1u64 << lane;
+                }
+            } else if TRACK_ZERO {
+                zero_mask |= 1u64 << lane;
+            }
+        };
+        if USE_CLASSIFY && cand == u64::MAX {
+            for lane in 0..PACKED_GROUP_SIZE {
+                eval_lane(lane);
+            }
+        } else {
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                eval_lane(lane);
+            }
+        }
+        if (undecided | zero_mask) != 0 {
+            bits |= resolve(g, undecided, zero_mask, &rlen_buf, &tok_offsets);
+        }
+        *out_word = bits;
+    }
+}
+
+#[inline]
+pub(super) fn dispatch_symbol_verdicts<const PROBE_LAST: bool, const TRACK_ZERO: bool>(
+    scan: FramedScan<'_>,
+    (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
+    (len_filter, use_classify): (LenFilter<'_>, bool),
+    out: &mut [u64],
+    classify: impl FnMut(usize) -> (u64, u64),
+    resolve: impl FnMut(
+        usize,
+        u64,
+        u64,
+        &[u32; PACKED_GROUP_SIZE],
+        &[usize; PACKED_GROUP_SIZE + 1],
+    ) -> u64,
+) {
+    if !use_classify {
+        scan_symbol_verdicts_core::<true, PROBE_LAST, false, TRACK_ZERO>(
+            scan, sym_view, len_filter, out, classify, resolve,
+        );
+        return;
+    }
+    match table.width() {
+        SymbolWidth::U8 => scan_symbol_verdicts_core::<true, PROBE_LAST, true, TRACK_ZERO>(
+            scan, sym_view, len_filter, out, classify, resolve,
+        ),
+        SymbolWidth::U12 => scan_symbol_verdicts_core::<false, PROBE_LAST, true, TRACK_ZERO>(
+            scan, sym_view, len_filter, out, classify, resolve,
+        ),
+    }
+}
+
+#[inline(always)]
+pub(super) fn resolve_undecided_lanes(
+    mut undecided: u64,
+    tok_offsets: &[usize; PACKED_GROUP_SIZE + 1],
+    mut check: impl FnMut(usize, Range<usize>) -> bool,
+) -> u64 {
+    let mut bits = 0u64;
+    while undecided != 0 {
+        let lane = undecided.trailing_zeros() as usize;
+        undecided &= undecided - 1;
+        if check(lane, tok_offsets[lane]..tok_offsets[lane + 1]) {
+            bits |= 1u64 << lane;
+        }
+    }
+    bits
 }
 
 #[inline(always)]

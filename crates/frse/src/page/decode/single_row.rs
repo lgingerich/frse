@@ -95,7 +95,7 @@ pub(super) fn make_german_view_padded(
 /// Reconstruct one non-empty framed row into `target` from an already-unpacked 64-row group,
 /// handling constant prefixes and `O(|row_i|)` `Delta16` backward-skip prefix chaining.
 #[inline]
-pub(super) fn decode_framed_row_from_group(
+pub(in crate::page) fn decode_framed_row_from_group(
     pref: &[u8],
     gbuf: &GroupLens,
     lane: usize,

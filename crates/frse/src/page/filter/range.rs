@@ -2,10 +2,10 @@ use std::ops::{Bound, Range};
 
 use super::delta16::delta16_supports_lcp_scan;
 use super::scan::{
-    FramedScan, LenRange, PageScan, cmp_matches_bounds, matches_bounds, read_sym_tok,
-    should_build_symbol_verdicts, with_query_scratch,
+    FramedScan, LenRange, PageScan, cmp_matches_bounds, dispatch_symbol_verdicts, matches_bounds,
+    resolve_undecided_lanes, should_build_symbol_verdicts, with_query_scratch,
 };
-use crate::codecs::symbol::{SymbolTable, SymbolWidth};
+use crate::codecs::symbol::SymbolTable;
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
@@ -103,112 +103,26 @@ impl ZeroTokAction {
     }
 
     #[inline]
-    const fn check_len_outcomes(self) -> Option<(bool, bool)> {
+    fn resolve_zero_mask(
+        self,
+        lens: IndexedPackedU32<'_>,
+        g: usize,
+        zero_mask: u64,
+        rlen_buf: &mut [u32; PACKED_GROUP_SIZE],
+    ) -> u64 {
+        if zero_mask == 0 {
+            return 0;
+        }
         match self {
-            Self::EmptyOnly => Some((true, false)),
-            Self::ExactCpOnly => Some((false, true)),
-            Self::AlwaysReject | Self::AlwaysAccept => None,
-        }
-    }
-}
-
-/// Branchless first-token verdict scan for `Direct + Symbol` range queries (`Verdict` or
-/// `BetweenVerdict`, or `USE_VERDICTS = false` for direct early-exit compare on sparse windows).
-#[inline(always)]
-fn scan_symbol_range_verdicts<const IS_U8: bool, const USE_VERDICTS: bool, V: Copy>(
-    scan: FramedScan<'_>,
-    (sym_view, lens): (SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    (vbuf, zero_action): (&[V], ZeroTokAction),
-    out: &mut [u64],
-    mut classify: impl FnMut(V) -> (u64, u64),
-    mut verify_undecided: impl FnMut(Option<V>, Range<usize>) -> bool,
-) {
-    let stream = sym_view.stream;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let mut active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let (mut bits, mut undecided, mut zero_mask) = (0u64, 0u64, 0u64);
-        let mut step_lane = |lane: usize| {
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            if s < e {
-                if USE_VERDICTS {
-                    let (acc, und) = classify(vbuf[read_sym_tok::<IS_U8>(stream, s)]);
-                    bits |= acc << lane;
-                    undecided |= und << lane;
-                } else if verify_undecided(None, s..e) {
-                    bits |= 1u64 << lane;
-                }
-            } else {
-                match zero_action {
-                    ZeroTokAction::AlwaysReject => {}
-                    ZeroTokAction::AlwaysAccept => bits |= 1u64 << lane,
-                    ZeroTokAction::EmptyOnly | ZeroTokAction::ExactCpOnly => {
-                        zero_mask |= 1u64 << lane;
-                    }
-                }
+            Self::AlwaysReject => 0,
+            Self::AlwaysAccept => zero_mask,
+            Self::EmptyOnly => {
+                resolve_zero_token_lanes(lens, g, zero_mask, (true, false), rlen_buf)
             }
-        };
-        if USE_VERDICTS && active == u64::MAX {
-            for lane in 0..PACKED_GROUP_SIZE {
-                step_lane(lane);
-            }
-        } else {
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                step_lane(lane);
+            Self::ExactCpOnly => {
+                resolve_zero_token_lanes(lens, g, zero_mask, (false, true), rlen_buf)
             }
         }
-        if zero_mask != 0
-            && let Some(outcomes) = zero_action.check_len_outcomes()
-        {
-            bits |= resolve_zero_token_lanes(lens, g, zero_mask, outcomes, &mut rlen_buf);
-        }
-        while USE_VERDICTS && undecided != 0 {
-            let lane = undecided.trailing_zeros() as usize;
-            undecided &= undecided - 1;
-            let s = tok_offsets[lane];
-            let v = vbuf[read_sym_tok::<IS_U8>(stream, s)];
-            if verify_undecided(Some(v), s..tok_offsets[lane + 1]) {
-                bits |= 1u64 << lane;
-            }
-        }
-        *out_word = bits;
-    }
-}
-
-#[inline]
-fn dispatch_symbol_range_verdicts<V: Copy>(
-    scan: FramedScan<'_>,
-    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    verdicts_and_zero: (&[V], ZeroTokAction),
-    out: &mut [u64],
-    classify: impl FnMut(V) -> (u64, u64),
-    verify_undecided: impl FnMut(Option<V>, Range<usize>) -> bool,
-) {
-    match table.width() {
-        SymbolWidth::U8 => scan_symbol_range_verdicts::<true, true, _>(
-            scan,
-            (sym_view, lens),
-            verdicts_and_zero,
-            out,
-            classify,
-            verify_undecided,
-        ),
-        SymbolWidth::U12 => scan_symbol_range_verdicts::<false, true, _>(
-            scan,
-            (sym_view, lens),
-            verdicts_and_zero,
-            out,
-            classify,
-            verify_undecided,
-        ),
     }
 }
 
@@ -228,6 +142,8 @@ impl FramedScan<'_> {
             (Bound::Excluded(lo), Bound::Excluded(hi)) => Some(((lo, false), (hi, false))),
             _ => None,
         };
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let stream = sym_view.stream;
         if let Some((lo_spec, hi_spec)) = two_sided {
             with_query_scratch(
                 |s| &s.between_verdicts,
@@ -236,22 +152,29 @@ impl FramedScan<'_> {
                     if all_reject_skip && verdicts.iter().all(|&b| b == BetweenVerdict::Reject) {
                         return;
                     }
-                    dispatch_symbol_range_verdicts(
+                    dispatch_symbol_verdicts::<false, true>(
                         self,
-                        (table, sym_view, lens),
-                        (verdicts, zero_action),
+                        (table, sym_view),
+                        (None, true),
                         out,
-                        BetweenVerdict::accept_undecided_bits,
-                        |v, toks| {
-                            let (lo, hi) = match v.expect("USE_VERDICTS passes Some") {
-                                BetweenVerdict::CheckLower => (body_lower, Bound::Unbounded),
-                                BetweenVerdict::CheckUpper => (Bound::Unbounded, body_upper),
-                                BetweenVerdict::CheckBoth => (body_lower, body_upper),
-                                BetweenVerdict::Reject | BetweenVerdict::Accept => {
-                                    unreachable!("only undecided verdicts enter verify")
-                                }
-                            };
-                            symbol_matches_bounds(table, sym_view.stream, toks, lo, hi)
+                        |tok| verdicts[tok].accept_undecided_bits(),
+                        |g, und, zero, _, offs| {
+                            zero_action.resolve_zero_mask(lens, g, zero, &mut rlen_buf)
+                                | resolve_undecided_lanes(und, offs, |_, toks| {
+                                    let (lo, hi) = match verdicts
+                                        [table.token_at(stream, toks.start)]
+                                    {
+                                        BetweenVerdict::CheckLower => {
+                                            (body_lower, Bound::Unbounded)
+                                        }
+                                        BetweenVerdict::CheckUpper => {
+                                            (Bound::Unbounded, body_upper)
+                                        }
+                                        BetweenVerdict::CheckBoth => (body_lower, body_upper),
+                                        _ => unreachable!("only undecided verdicts enter verify"),
+                                    };
+                                    symbol_matches_bounds(table, stream, toks, lo, hi)
+                                })
                         },
                     );
                 },
@@ -265,14 +188,17 @@ impl FramedScan<'_> {
                 if all_reject_skip && verdicts.iter().all(|&v| v == Verdict::Reject) {
                     return;
                 }
-                dispatch_symbol_range_verdicts(
+                dispatch_symbol_verdicts::<false, true>(
                     self,
-                    (table, sym_view, lens),
-                    (verdicts, zero_action),
+                    (table, sym_view),
+                    (None, true),
                     out,
-                    Verdict::accept_undecided_bits,
-                    |_, toks| {
-                        symbol_matches_bounds(table, sym_view.stream, toks, body_lower, body_upper)
+                    |tok| verdicts[tok].accept_undecided_bits(),
+                    |g, und, zero, _, offs| {
+                        zero_action.resolve_zero_mask(lens, g, zero, &mut rlen_buf)
+                            | resolve_undecided_lanes(und, offs, |_, toks| {
+                                symbol_matches_bounds(table, stream, toks, body_lower, body_upper)
+                            })
                     },
                 );
             },
@@ -302,14 +228,24 @@ impl FramedScan<'_> {
         let max_active = self.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
             if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
-                scan_symbol_range_verdicts::<true, false, Verdict>(
+                let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+                dispatch_symbol_verdicts::<false, true>(
                     self,
-                    (sym_view, lens),
-                    (&[], zero_action),
+                    (table, sym_view),
+                    (None, false),
                     out,
                     |_| (0, 0),
-                    |_, toks| {
-                        symbol_matches_bounds(table, sym_view.stream, toks, bounds.0, bounds.1)
+                    |g, und, zero, _, offs| {
+                        zero_action.resolve_zero_mask(lens, g, zero, &mut rlen_buf)
+                            | resolve_undecided_lanes(und, offs, |_, toks| {
+                                symbol_matches_bounds(
+                                    table,
+                                    sym_view.stream,
+                                    toks,
+                                    bounds.0,
+                                    bounds.1,
+                                )
+                            })
                     },
                 );
             } else {

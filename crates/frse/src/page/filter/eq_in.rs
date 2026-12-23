@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::delta16::{delta16_supports_lcp_scan, quarter_min_plen_tail};
+use super::delta16::{delta16_supports_lcp_scan, for_each_delta16_quarter, quarter_min_plen_tail};
 use super::needle_set::{
     ConstStrideRunner, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixIndexMode,
     PrefixNeedleIndex, pack_head16,
@@ -9,8 +9,8 @@ use super::radix::{
     TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
 };
 use super::scan::{
-    FramedScan, LenRange, PageScan, bytes_eq, read_sym_tok, should_build_symbol_verdicts,
-    unpack_group_and_filter_len, with_query_scratch,
+    FramedScan, LenRange, PageScan, bytes_eq, read_sym_tok, resolve_undecided_lanes,
+    should_build_symbol_verdicts, unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
@@ -18,7 +18,7 @@ use crate::codecs::symbol::{
     max_lcp_in_sorted,
 };
 use crate::errors::FrseError;
-use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
+use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::page::repr::{
     FramedPage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RadixGroupCtx,
     SymbolPayloadView,
@@ -137,104 +137,6 @@ struct PreparedInBody<'b> {
     stripped: Vec<&'b [u8]>,
 }
 
-/// Width-hoisted first-token verdict scan for `Direct + Symbol` `eq` / `eq_ci` / `ne`: filters
-/// each group by `LenRange::exact(target_len)` first (skipping `TOK_LENS` unpacking on groups with
-/// zero length matches), then optionally probes `classify` with `SymbolWidth::U8` vs `U12` hoisted
-/// outside the loop (`USE_CLASSIFY = false` evaluates `check_undecided` directly).
-#[inline(never)]
-fn scan_symbol_eq_verdicts<const IS_U8: bool, const USE_CLASSIFY: bool>(
-    scan: FramedScan<'_>,
-    (table, sym_view, lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    target_len: u32,
-    out: &mut [u64],
-    mut classify: impl FnMut(usize) -> Verdict,
-    mut check_undecided: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-) {
-    let stream = sym_view.stream;
-    let len_range = LenRange::exact(target_len);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut tok_offsets = [0usize; PACKED_GROUP_SIZE + 1];
-    for (g, out_word) in scan.groups(out) {
-        let active = scan.active_word(g);
-        if active == 0 {
-            continue;
-        }
-        let mut cand = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-        if cand == 0 {
-            continue;
-        }
-        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let mut bits = 0u64;
-        while cand != 0 {
-            let lane = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
-            let s = tok_offsets[lane];
-            let e = tok_offsets[lane + 1];
-            let verdict = if USE_CLASSIFY {
-                classify(read_sym_tok::<IS_U8>(stream, s))
-            } else {
-                Verdict::Undecided
-            };
-            match verdict {
-                Verdict::Reject => {}
-                Verdict::Accept => bits |= 1u64 << lane,
-                Verdict::Undecided => {
-                    if check_undecided(table, stream, s..e) {
-                        bits |= 1u64 << lane;
-                    }
-                }
-            }
-        }
-        *out_word = bits;
-    }
-}
-
-#[inline]
-fn dispatch_symbol_eq_verdicts(
-    scan: FramedScan<'_>,
-    views: (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    target_len: u32,
-    out: &mut [u64],
-    classify: impl FnMut(usize) -> Verdict,
-    check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-) {
-    match views.0.width() {
-        SymbolWidth::U8 => {
-            scan_symbol_eq_verdicts::<true, true>(scan, views, target_len, out, classify, check_row)
-        }
-        SymbolWidth::U12 => scan_symbol_eq_verdicts::<false, true>(
-            scan, views, target_len, out, classify, check_row,
-        ),
-    }
-}
-
-#[inline]
-fn try_scan_symbol_eq_lex(
-    scan: FramedScan<'_>,
-    views: (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
-    (target_len, body_needle): (u32, &[u8]),
-    out: &mut [u64],
-    check_row: impl FnMut(&SymbolTable, &[u8], Range<usize>) -> bool,
-) -> bool {
-    if views.0.has_present_bytes() && !views.0.present_bytes().covers(body_needle, false) {
-        return true;
-    }
-    let plan = match views.0.build_lex_tok0_plan::<false>(body_needle) {
-        crate::codecs::symbol::LexPlan::Empty => return true,
-        crate::codecs::symbol::LexPlan::Overflowed => return false,
-        crate::codecs::symbol::LexPlan::Ready(plan) => plan,
-    };
-    dispatch_symbol_eq_verdicts(
-        scan,
-        views,
-        target_len,
-        out,
-        |tok| plan.classify_tok0(crate::util::narrow(tok)),
-        check_row,
-    );
-    true
-}
-
 impl FramedScan<'_> {
     fn filter_eq_direct_symbol(
         self,
@@ -243,66 +145,27 @@ impl FramedScan<'_> {
         ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } = self.fp.layout.residuals
-        else {
-            unreachable!("filter_eq_direct_symbol requires ResidualLayout::Symbol");
-        };
         let lens = self.fp.row_lens()?;
-        let sym_view = self.fp.symbol_view(payload)?;
-        let max_active = self.max_active_rows();
-        let lex_sorted = !ignore_ascii_case;
-        let check_row = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
-            if ignore_ascii_case {
-                t.early_exit_eq::<true>(s, toks, body_needle)
-            } else {
-                t.early_exit_eq::<false>(s, toks, body_needle)
-            }
-        };
-        self.fp.with_symbol_table(symbol_table, |table| {
-            if lex_sorted
-                && try_scan_symbol_eq_lex(
-                    self,
-                    (table, sym_view, lens),
-                    (target_len, body_needle),
-                    out,
-                    check_row,
-                )
-            {
-                return;
-            }
-            if !should_build_symbol_verdicts(max_active, table.symbol_count()) {
-                scan_symbol_eq_verdicts::<true, false>(
-                    self,
-                    (table, sym_view, lens),
-                    target_len,
-                    out,
-                    |_| Verdict::Undecided,
-                    check_row,
-                );
-                return;
-            }
-            with_query_scratch(
-                |s| &s.verdicts,
-                |vbuf| {
-                    let _ = table.build_eq_verdicts(body_needle, ignore_ascii_case, vbuf);
-                    if vbuf.iter().all(|&v| v == Verdict::Reject) {
-                        return;
+        self.run_symbol_verdict_query::<false, false, false>(
+            (
+                (!ignore_ascii_case).then_some(body_needle),
+                Some((lens, LenRange::exact(target_len))),
+                true,
+            ),
+            out,
+            |t, v| {
+                let _ = t.build_eq_verdicts(body_needle, ignore_ascii_case, v);
+            },
+            |t, s, _, und, _, _, offs| {
+                resolve_undecided_lanes(und, offs, |_, toks| {
+                    if ignore_ascii_case {
+                        t.early_exit_eq::<true>(s, toks, body_needle)
+                    } else {
+                        t.early_exit_eq::<false>(s, toks, body_needle)
                     }
-                    dispatch_symbol_eq_verdicts(
-                        self,
-                        (table, sym_view, lens),
-                        target_len,
-                        out,
-                        |tok| vbuf[tok],
-                        check_row,
-                    );
-                },
-            );
-        });
-        Ok(())
+                })
+            },
+        )
     }
 
     fn filter_eq_direct_residual(
@@ -1063,23 +926,14 @@ impl FramedScan<'_> {
             }
             let glen = plens.unpack_group(g, &mut gbuf.plens);
             let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-            let mut bits = 0u64;
-            let mut q_start = 0usize;
-            while q_start < glen {
-                let q_len = (glen - q_start).min(DELTA16_GROUP_SIZE);
-                let q_cand = u16::try_from((len_cand >> q_start) & ((1u64 << q_len) - 1))
-                    .expect("q_len <= DELTA16_GROUP_SIZE (16) fits in u16");
-                if q_cand != 0 {
-                    bits |= Self::eval_in_delta16_quarter::<IGNORE_ASCII_CASE, IS_U8>(
-                        (q_start, q_len, q_cand, cp_len_u32),
-                        (table, sym_view.stream, tok0_max_lcp, tail_verdicts),
-                        (sorted_bodies, set, has_empty, has_exact_cp),
-                        (&gbuf, &tok_offs, &mut row_buf),
-                    );
-                }
-                q_start += DELTA16_GROUP_SIZE;
-            }
-            *out_word = bits;
+            *out_word = for_each_delta16_quarter(len_cand, glen, |q_start, q_len, q_cand| {
+                Self::eval_in_delta16_quarter::<IGNORE_ASCII_CASE, IS_U8>(
+                    (q_start, q_len, q_cand, cp_len_u32),
+                    (table, sym_view.stream, tok0_max_lcp, tail_verdicts),
+                    (sorted_bodies, set, has_empty, has_exact_cp),
+                    (&gbuf, &tok_offs, &mut row_buf),
+                )
+            });
         }
     }
 

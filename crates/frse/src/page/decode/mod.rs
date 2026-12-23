@@ -33,6 +33,7 @@ use gather::{
     checked_next_offset, collect_tile_ids, compact_masked_tile, count_tile_mask_bits,
     decode_indices_whole_dict,
 };
+pub(in crate::page) use single_row::decode_framed_row_from_group;
 use single_row::decode_framed_valid_row;
 use views::{
     IndicesViewsOut, ViewsOut, compact_masked_tile_views, decode_constant_indices_views,
