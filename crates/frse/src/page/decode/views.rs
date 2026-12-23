@@ -1,11 +1,12 @@
 use std::ops::Range;
 
-use fearless_simd::{Level, dispatch};
+use fearless_simd::dispatch;
 
 use super::framed::{
-    Delta16Chain, Delta16SymSrc, RadixRegs, decode_delta16_radix_tile, decode_delta16_symbol_lanes,
-    decode_delta16_symbol_tile, decode_direct_radix_const_len, decode_direct_radix_general_tile,
-    decode_direct_symbol_plain, decode_direct_symbol_prefixed,
+    Delta16SymScratch, Delta16SymSrc, RadixRegs, decode_delta16_radix_tile,
+    decode_delta16_symbol_range_with_scratch, decode_direct_radix_const_len,
+    decode_direct_radix_general_tile, decode_direct_row_lz_range, decode_direct_symbol_plain,
+    decode_direct_symbol_prefixed,
 };
 use super::gather::{checked_next_offset, for_each_whole_dict_id};
 use super::single_row::{
@@ -15,17 +16,16 @@ use super::single_row::{
 use super::whole_dict::copy_flat_entry;
 use super::{PageDecoder, RangeOut};
 use crate::codecs::mini_block::{IdRangeRun, MiniBlockIdsView};
-use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
-use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout};
+use crate::page::layout::ResidualLayout;
 use crate::page::repr::{
-    ConstantPage, FramedPage, FrsePage, GroupLens, PageKind, PageValidity, RadixGroupBuf,
-    RadixGroupCtx, RawPayloadView, SymbolPayloadView, WholeDictPage, for_each_packed_range_chunk,
+    ConstantPage, FramedPage, FrsePage, PageKind, PageValidity, RadixGroupBuf, RadixGroupCtx,
+    RawPayloadView, SymbolPayloadView, WholeDictPage, for_each_packed_range_chunk,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
-use crate::util::slop::{SIMD_SLOP, with_slop_vec};
+use crate::util::slop::{SIMD_SLOP, simd_level, with_slop_vec};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
@@ -296,53 +296,6 @@ fn plan_framed_view_tile(
     Ok((pos, tile_bytes))
 }
 
-#[inline]
-fn checked_range_row_bytes(
-    row_lens: IndexedPackedU32<'_>,
-    rows: Range<usize>,
-) -> Result<usize, FrseError> {
-    let mut total = 0u32;
-    let mut overflow = false;
-    for_each_packed_range_chunk(row_lens, rows, |chunk| {
-        for &rlen in chunk {
-            if let Some(next) = total.checked_add(rlen) {
-                total = next;
-            } else {
-                overflow = true;
-            }
-        }
-    });
-    if overflow {
-        return Err(FrseError::CorruptBlock {
-            detail: "decoded view tile length overflows u32",
-        });
-    }
-    Ok(total as usize)
-}
-
-#[inline(never)]
-pub(super) fn decode_range_views_inline_scratch_with(
-    buffer_id: u32,
-    range_bytes: usize,
-    out_views: &mut Vec<u128>,
-    decode: impl FnOnce(ViewsOut<'_>) -> Result<bool, FrseError>,
-) -> Result<(), FrseError> {
-    let mut scratch = [0u8; VIEW_TILE_MAX_BYTES + SIMD_SLOP];
-    let has_outlined = decode(ViewsOut {
-        buffer_id,
-        exact_len: narrow(range_bytes),
-        inline_scratch: true,
-        output: &mut scratch,
-        views: out_views,
-    })?;
-    if has_outlined {
-        return Err(FrseError::CorruptBlock {
-            detail: "inline-only view range contained out-of-line row",
-        });
-    }
-    Ok(())
-}
-
 #[inline(never)]
 pub(super) fn decode_range_views_inline_scratch(
     page: FrsePage<'_>,
@@ -351,9 +304,24 @@ pub(super) fn decode_range_views_inline_scratch(
     range_bytes: usize,
     out_views: &mut Vec<u128>,
 ) -> Result<(), FrseError> {
-    decode_range_views_inline_scratch_with(buffer_id, range_bytes, out_views, |views_out| {
-        decode_range_views_into(page, range, views_out)
-    })
+    let mut scratch = [0u8; VIEW_TILE_MAX_BYTES + SIMD_SLOP];
+    let has_outlined = decode_range_views_into(
+        page,
+        range,
+        ViewsOut {
+            buffer_id,
+            exact_len: narrow(range_bytes),
+            inline_scratch: true,
+            output: &mut scratch,
+            views: out_views,
+        },
+    )?;
+    if has_outlined {
+        return Err(FrseError::CorruptBlock {
+            detail: "inline-only view range contained out-of-line row",
+        });
+    }
+    Ok(())
 }
 
 pub(super) struct IndicesViewsOut<'a> {
@@ -586,26 +554,15 @@ fn decode_compressed_dict_views(
     output: &mut Vec<u8>,
     dict_views: &mut Vec<u128>,
 ) -> Result<(bool, Option<Vec<u8>>), FrseError> {
-    let (dict_has_outlined, temp_buf) = if output.capacity() > 0 {
-        let outlined = PageDecoder::new(wd.dict_page()).range_views(
-            0..wd.dict_count(),
-            buffer_id,
-            output,
-            dict_views,
-        )?;
-        (outlined, None)
-    } else {
-        let mut buf = Vec::new();
-        let outlined = PageDecoder::new(wd.dict_page()).range_views(
-            0..wd.dict_count(),
-            buffer_id,
-            &mut buf,
-            dict_views,
-        )?;
-        (outlined, Some(buf))
-    };
-    let pow2 = (wd.dict_count() as usize).next_power_of_two();
-    dict_views.resize(pow2, 0u128);
+    let mut temp_buf = (output.capacity() == 0).then(Vec::new);
+    let dst = temp_buf.as_mut().unwrap_or(output);
+    let dict_has_outlined = PageDecoder::new(wd.dict_page()).range_views(
+        0..wd.dict_count(),
+        buffer_id,
+        dst,
+        dict_views,
+    )?;
+    dict_views.resize((wd.dict_count() as usize).next_power_of_two(), 0u128);
     Ok((dict_has_outlined, temp_buf))
 }
 
@@ -742,29 +699,7 @@ fn decode_indices_views_whole_dict_sparse_compressed(
         out.views.resize(out.row_ids.len(), 0u128);
         return Ok(false);
     }
-    if !has_outlined {
-        let mut scratch = vec![0u8; pos + SIMD_SLOP];
-        decode_framed_targets(
-            dict_fp,
-            dict_row_lens,
-            dict_plens,
-            RowTargets::Gather {
-                row_ids: &dict_ids,
-                offsets: &offsets,
-                output: &mut scratch[..pos],
-            },
-        )?;
-        let _ = push_views_from_tile(
-            &scratch,
-            &offsets,
-            &[],
-            (0, out.buffer_id),
-            false,
-            out.views,
-        );
-        return Ok(false);
-    }
-    with_slop_vec(out.output, 0, pos, |buf| {
+    let mut run = |buf: &mut [u8]| -> Result<(), FrseError> {
         decode_framed_targets(
             dict_fp,
             dict_row_lens,
@@ -776,8 +711,14 @@ fn decode_indices_views_whole_dict_sparse_compressed(
             },
         )?;
         let _ = push_views_from_tile(buf, &offsets, &[], (0, out.buffer_id), false, out.views);
-        Ok::<(), FrseError>(())
-    })?;
+        Ok(())
+    };
+    if !has_outlined {
+        let mut scratch = vec![0u8; pos + SIMD_SLOP];
+        run(&mut scratch)?;
+        return Ok(false);
+    }
+    with_slop_vec(out.output, 0, pos, run)?;
     Ok(true)
 }
 
@@ -933,29 +874,14 @@ pub(super) fn decode_direct_raw_views(
             detail: "raw view payload length mismatch",
         });
     }
-    if out.inline_scratch {
-        return push_direct_raw_inline_views(
-            raw_view.data,
-            raw_start,
-            total,
-            row_lens,
-            range,
-            out.views,
-        );
-    }
-    out.output[..total].copy_from_slice(&raw_view.data[raw_start..raw_end]);
-    if let Some(const_len) = row_lens.constant_value()
-        && const_len > 12
-    {
-        return push_const_outlined_raw_views(
-            out.output,
-            total,
-            range.end - range.start,
-            const_len,
-            out.buffer_id,
-            out.views,
-        );
-    }
+    // Inline-only reads directly from `raw_view.data` (zero copy); otherwise copy into `output`
+    // once so outlined views point at `output` and `make_german_view_padded` enjoys `SIMD_SLOP`.
+    let (src_bytes, src_base) = if out.inline_scratch {
+        (raw_view.data, raw_start)
+    } else {
+        out.output[..total].copy_from_slice(&raw_view.data[raw_start..raw_end]);
+        (&*out.output, 0)
+    };
     let mut has_outlined = false;
     let mut off = 0u32;
     let mut corrupt = false;
@@ -965,12 +891,19 @@ pub(super) fn decode_direct_raw_views(
         }
         for &rlen in chunk {
             let start = off as usize;
-            if start.checked_add(rlen as usize).is_none_or(|e| e > total) {
+            if (out.inline_scratch && rlen > 12)
+                || start.checked_add(rlen as usize).is_none_or(|e| e > total)
+            {
                 corrupt = true;
                 return;
             }
-            let (view, outlined) =
-                make_german_view_padded(out.output, start, rlen as usize, out.buffer_id, off);
+            let (view, outlined) = make_german_view_padded(
+                src_bytes,
+                src_base + start,
+                rlen as usize,
+                out.buffer_id,
+                off,
+            );
             has_outlined |= outlined;
             out.views.push(view);
             off += rlen;
@@ -984,139 +917,42 @@ pub(super) fn decode_direct_raw_views(
     Ok(has_outlined)
 }
 
-fn push_direct_raw_inline_views(
-    data: &[u8],
-    raw_start: usize,
-    total: usize,
-    row_lens: IndexedPackedU32<'_>,
-    range: Range<usize>,
-    out_views: &mut Vec<u128>,
-) -> Result<bool, FrseError> {
-    // Inline-only zero-copy fast path: emit views directly from `data` without copying into
-    // `output`. `make_inline_view_padded` safely handles the final <= 15 B tail.
-    let mut off = 0u32;
-    let mut corrupt = false;
-    for_each_packed_range_chunk(row_lens, range, |chunk| {
-        if corrupt {
-            return;
-        }
-        for &rlen in chunk {
-            let start = off as usize;
-            if rlen > 12 || start.checked_add(rlen as usize).is_none_or(|e| e > total) {
-                corrupt = true;
-                return;
-            }
-            out_views.push(make_inline_view_padded(
-                data,
-                raw_start + start,
-                rlen as usize,
-            ));
-            off += rlen;
-        }
-    });
-    if corrupt || off as usize != total {
-        return Err(FrseError::CorruptBlock {
-            detail: "raw view row lengths do not match range byte length",
-        });
-    }
-    Ok(false)
-}
-
-fn push_const_outlined_raw_views(
-    output: &[u8],
-    total: usize,
-    row_count: usize,
-    const_len: u32,
-    buffer_id: u32,
-    out_views: &mut Vec<u128>,
-) -> Result<bool, FrseError> {
-    if (row_count as u64).checked_mul(u64::from(const_len)) != Some(total as u64) {
-        return Err(FrseError::CorruptBlock {
-            detail: "raw view row lengths do not match range byte length",
-        });
-    }
-    let buf_shifted = u128::from(buffer_id) << 64;
-    let len_u128 = u128::from(const_len);
-    let mut off = 0u32;
-    out_views.extend((0..row_count).map(|_| {
-        let prefix = u32::from_le_bytes(
-            *output[off as usize..]
-                .first_chunk::<4>()
-                .expect("const_len > 12 >= 4"),
-        );
-        let view = len_u128 | (u128::from(prefix) << 32) | buf_shifted | (u128::from(off) << 96);
-        off += const_len;
-        view
-    }));
-    Ok(row_count > 0)
-}
-
-pub(super) fn decode_direct_row_lz_views(
-    lz_view: RowLzPayloadView<'_>,
+/// Shared L1d-bounded tiled view decoder for framed modes (`RowLz`, `Delta16 + Symbol`).
+#[inline]
+fn decode_framed_views_tiled(
     row_lens: IndexedPackedU32<'_>,
     cp: &[u8],
     range: Range<usize>,
-    out: ViewsOut<'_>,
+    all_outlined: bool,
+    mut views_out: ViewsOut<'_>,
+    mut decode_tile: impl FnMut(Range<usize>, RangeOut<'_>) -> u32,
 ) -> Result<bool, FrseError> {
-    let cp_len = cp.len();
-    let mut write_off = 0usize;
+    let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
     let mut has_outlined = false;
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
+    let mut write_off = 0usize;
     let mut cur = range.start;
     while cur < range.end {
-        let g = cur >> 6;
-        let lane = cur & 63;
-        let glen = row_lens.unpack_group(g, &mut rlen_buf);
-        let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-        let take = (glen - lane).min(range.end - cur);
-        for idx in lane..lane + take {
-            let rlen = rlen_buf[idx] as usize;
-            if rlen == 0 {
-                out.views.push(0u128);
-                continue;
-            }
-            let span = comp_offs[idx]..comp_offs[idx + 1];
-            let dst_off = if out.inline_scratch { 0 } else { write_off };
-            if rlen < cp_len
-                || write_off
-                    .checked_add(rlen)
-                    .is_none_or(|end| end > out.exact_len as usize)
-                || dst_off
-                    .checked_add(rlen)
-                    .and_then(|end| end.checked_add(SIMD_SLOP))
-                    .is_none_or(|end| end > out.output.len())
-                || span.end > lz_view.stream_len()
-            {
-                return Err(FrseError::CorruptBlock {
-                    detail: "row_lz view row lengths exceed output or stream bounds",
-                });
-            }
-            if cp_len > 0 {
-                out.output[dst_off..dst_off + cp_len].copy_from_slice(cp);
-            }
-            let res_len = rlen - cp_len;
-            if res_len > 0 {
-                lz_view.decode_span_padded(span, &mut out.output[dst_off + cp_len..], res_len);
-            }
-            let (view, outlined) = make_german_view_padded(
-                out.output,
-                dst_off,
-                rlen,
-                out.buffer_id,
-                narrow(write_off),
-            );
-            has_outlined |= outlined;
-            out.views.push(view);
-            write_off += rlen;
-        }
-        cur += take;
+        let (tile_end, tile_bytes) = plan_framed_view_tile(row_lens, cur, range.end)?;
+        let tile_rows = tile_end - cur;
+        has_outlined |= views_out.decode_tile(
+            &mut write_off,
+            tile_bytes,
+            &mut tile_offsets[..=tile_rows],
+            (cp, all_outlined),
+            |tile_out, offs| {
+                offs[0] = 0;
+                Ok(decode_tile(
+                    cur..tile_end,
+                    RangeOut {
+                        output: tile_out,
+                        row_offsets: offs,
+                    },
+                ) as usize)
+            },
+        )?;
+        cur = tile_end;
     }
-    if write_off != out.exact_len as usize {
-        return Err(FrseError::CorruptBlock {
-            detail: "row_lz view decoded byte length does not match range byte length",
-        });
-    }
+    views_out.check_exact(write_off)?;
     Ok(has_outlined)
 }
 
@@ -1186,7 +1022,6 @@ pub(super) fn decode_direct_symbol_views(
             &mut tile_offsets,
         )?;
         let all_outlined = tile_rows > 0 && min_rlen > 12;
-        let no_empty = tile_rows > 0 && min_rlen as usize >= cp.len();
         let written = tile_bytes as usize;
         has_outlined |= views_out.decode_tile(
             &mut write_off,
@@ -1206,7 +1041,7 @@ pub(super) fn decode_direct_symbol_views(
                     } else {
                         decode_direct_symbol_prefixed(
                             (table, sym_view),
-                            (cp, no_empty),
+                            (cp, min_rlen as usize >= cp.len()),
                             tile_start..cur,
                             RangeOut {
                                 output: tile_out,
@@ -1218,221 +1053,6 @@ pub(super) fn decode_direct_symbol_views(
                 }
                 Ok(written)
             },
-        )?;
-    }
-    views_out.check_exact(write_off)?;
-    Ok(has_outlined)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Delta16ViewTileMeta {
-    pub(super) row_count: u32,
-    pub(super) total_bytes: u32,
-    pub(super) suffix_bytes: u32,
-    pub(super) all_outlined: bool,
-}
-
-pub(super) fn unpack_delta16_view_tile_meta(
-    row_lens: IndexedPackedU32<'_>,
-    plens: IndexedPackedU32<'_>,
-    cp_len: u32,
-    rows: Range<usize>,
-    tile_rlens: &mut [u32; VIEW_TILE_ROWS],
-    tile_plens: &mut [u32; VIEW_TILE_ROWS],
-) -> Result<Delta16ViewTileMeta, FrseError> {
-    let mut gbuf = GroupLens::new();
-    let mut cur = rows.start;
-    let mut tile_rows = 0usize;
-    let mut tile_bytes = 0u32;
-    let mut tile_suf = 0u32;
-    let mut min_rlen = u32::MAX;
-    while cur < rows.end && tile_rows < VIEW_TILE_ROWS {
-        let g = cur >> 6;
-        let lane = cur & 63;
-        let glen = gbuf.unpack(g, row_lens, Some(plens));
-        let take = (glen - lane)
-            .min(rows.end - cur)
-            .min(VIEW_TILE_ROWS - tile_rows);
-        let rslice = &gbuf.rlens[lane..lane + take];
-        let pslice = &gbuf.plens[lane..lane + take];
-        tile_rlens[tile_rows..tile_rows + take].copy_from_slice(rslice);
-        tile_plens[tile_rows..tile_rows + take].copy_from_slice(pslice);
-        for (&rl, &pl) in rslice.iter().zip(pslice) {
-            min_rlen = min_rlen.min(rl);
-            tile_bytes = tile_bytes.checked_add(rl).ok_or(FrseError::CorruptBlock {
-                detail: "decoded view tile length overflows u32",
-            })?;
-            if rl > 0 {
-                let res_len = rl
-                    .checked_sub(cp_len)
-                    .and_then(|b| b.checked_sub(pl))
-                    .ok_or(FrseError::CorruptBlock {
-                        detail: "delta16 prefix length exceeds row body length",
-                    })?;
-                tile_suf = tile_suf
-                    .checked_add(res_len)
-                    .ok_or(FrseError::CorruptBlock {
-                        detail: "delta16 view tile suffix length overflow",
-                    })?;
-            }
-        }
-        tile_rows += take;
-        cur += take;
-        if tile_bytes as usize >= VIEW_TILE_MAX_BYTES {
-            break;
-        }
-    }
-    Ok(Delta16ViewTileMeta {
-        row_count: narrow(tile_rows),
-        total_bytes: tile_bytes,
-        suffix_bytes: tile_suf,
-        all_outlined: tile_rows > 0 && min_rlen > 12,
-    })
-}
-
-fn decode_delta16_symbol_lanes_views(
-    src: Delta16SymSrc<'_>,
-    cp: &[u8],
-    rows: Range<usize>,
-    (write_off, tile_offsets): (&mut usize, &mut [u32; VIEW_TILE_ROWS + 1]),
-    views_out: &mut ViewsOut<'_>,
-) -> Result<bool, FrseError> {
-    let tile_rows = rows.end - rows.start;
-    let tile_bytes = checked_range_row_bytes(src.row_lens, rows.clone())?;
-    views_out.decode_tile(
-        write_off,
-        tile_bytes,
-        &mut tile_offsets[..=tile_rows],
-        (cp, false),
-        |tile_out, offs| {
-            offs[0] = 0;
-            let mut chain = Delta16Chain::new(
-                cp,
-                RangeOut {
-                    output: tile_out,
-                    row_offsets: offs,
-                },
-            );
-            decode_delta16_symbol_lanes(src, rows, &mut chain);
-            Ok(chain.written_u32() as usize)
-        },
-    )
-}
-
-fn decode_delta16_symbol_views_tiles(
-    src: Delta16SymSrc<'_>,
-    cp: &[u8],
-    range: Range<usize>,
-    (write_off, tile_offsets): (&mut usize, &mut [u32; VIEW_TILE_ROWS + 1]),
-    views_out: &mut ViewsOut<'_>,
-) -> Result<bool, FrseError> {
-    let cp_len: u32 = narrow(cp.len());
-    let mut tile_rlens = [0u32; VIEW_TILE_ROWS];
-    let mut tile_plens = [0u32; VIEW_TILE_ROWS];
-    let mut suf_scratch = Vec::new();
-    let mut has_outlined = false;
-    let mut cur = range.start;
-    while cur < range.end {
-        if range.end - cur < PACKED_GROUP_SIZE {
-            has_outlined |= decode_delta16_symbol_lanes_views(
-                src,
-                cp,
-                cur..range.end,
-                (write_off, tile_offsets),
-                views_out,
-            )?;
-            break;
-        }
-        let meta = unpack_delta16_view_tile_meta(
-            src.row_lens,
-            src.plens,
-            cp_len,
-            cur..range.end,
-            &mut tile_rlens,
-            &mut tile_plens,
-        )?;
-        let (tile_rows, tile_suf) = (meta.row_count as usize, meta.suffix_bytes as usize);
-        has_outlined |= views_out.decode_tile(
-            write_off,
-            meta.total_bytes as usize,
-            &mut tile_offsets[..=tile_rows],
-            (cp, meta.all_outlined),
-            |tile_out, offs| {
-                let suf_buf = if tile_suf > 0 {
-                    let needed = tile_suf + SIMD_SLOP;
-                    if suf_scratch.len() < needed {
-                        suf_scratch.resize(needed, 0);
-                    }
-                    decode_delta16_symbol_tile(
-                        src.table,
-                        src.sym_view,
-                        cur..(cur + tile_rows),
-                        (&tile_rlens[..tile_rows], &tile_plens[..tile_rows], cp_len),
-                        &mut suf_scratch[..needed],
-                    );
-                    &suf_scratch[..needed]
-                } else {
-                    &[]
-                };
-                offs[0] = 0;
-                let mut chain = Delta16Chain::new(
-                    cp,
-                    RangeOut {
-                        output: tile_out,
-                        row_offsets: offs,
-                    },
-                );
-                chain.assemble_tile(
-                    cur,
-                    (&tile_rlens[..tile_rows], &tile_plens[..tile_rows]),
-                    (suf_buf, tile_suf),
-                );
-                Ok(chain.written_u32() as usize)
-            },
-        )?;
-        cur += tile_rows;
-    }
-    Ok(has_outlined)
-}
-
-#[inline(never)]
-pub(super) fn decode_delta16_symbol_views(
-    src: Delta16SymSrc<'_>,
-    cp: &[u8],
-    range: Range<usize>,
-    mut views_out: ViewsOut<'_>,
-) -> Result<bool, FrseError> {
-    let mut tile_offsets = [0u32; VIEW_TILE_ROWS + 1];
-    let mut has_outlined = false;
-    let mut write_off = 0usize;
-    if range.end - range.start < PACKED_GROUP_SIZE {
-        has_outlined |= decode_delta16_symbol_lanes_views(
-            src,
-            cp,
-            range,
-            (&mut write_off, &mut tile_offsets),
-            &mut views_out,
-        )?;
-    } else {
-        let aligned_start = range
-            .start
-            .next_multiple_of(DELTA16_GROUP_SIZE)
-            .min(range.end);
-        if aligned_start > range.start {
-            has_outlined |= decode_delta16_symbol_lanes_views(
-                src,
-                cp,
-                range.start..aligned_start,
-                (&mut write_off, &mut tile_offsets),
-                &mut views_out,
-            )?;
-        }
-        has_outlined |= decode_delta16_symbol_views_tiles(
-            src,
-            cp,
-            aligned_start..range.end,
-            (&mut write_off, &mut tile_offsets),
-            &mut views_out,
         )?;
     }
     views_out.check_exact(write_off)?;
@@ -1468,7 +1088,7 @@ fn decode_radix_views_impl(
     .flatten();
     let const_step = const_clean.map_or(VIEW_TILE_ROWS, const_radix_view_tile_rows);
     let all_outlined = const_clean.is_some_and(|c| c > 12) || can_trust_cp_all_outlined;
-    dispatch!(Level::new(), simd => {
+    dispatch!(simd_level(), simd => {
         let regs = RadixRegs::load(simd, ctx.meta);
         let mut rbuf = RadixGroupBuf::new();
         while cur < range.end {
@@ -1514,40 +1134,6 @@ fn decode_radix_views_impl(
     Ok(has_outlined)
 }
 
-#[inline]
-pub(super) fn decode_direct_radix_views(
-    ctx: RadixGroupCtx<'_>,
-    row_lens: IndexedPackedU32<'_>,
-    range: Range<usize>,
-    can_trust_cp_all_outlined: bool,
-    views_out: ViewsOut<'_>,
-) -> Result<bool, FrseError> {
-    decode_radix_views_impl(
-        ctx,
-        (row_lens, None),
-        range,
-        can_trust_cp_all_outlined,
-        views_out,
-    )
-}
-
-#[inline]
-pub(super) fn decode_delta16_radix_views(
-    ctx: RadixGroupCtx<'_>,
-    (row_lens, plens): (IndexedPackedU32<'_>, IndexedPackedU32<'_>),
-    range: Range<usize>,
-    can_trust_cp_all_outlined: bool,
-    views_out: ViewsOut<'_>,
-) -> Result<bool, FrseError> {
-    decode_radix_views_impl(
-        ctx,
-        (row_lens, Some(plens)),
-        range,
-        can_trust_cp_all_outlined,
-        views_out,
-    )
-}
-
 fn decode_framed_range_views(
     page: FrsePage<'_>,
     fp: FramedPage<'_>,
@@ -1557,7 +1143,7 @@ fn decode_framed_range_views(
     let plens = fp.delta16_prefix_lens()?;
     let row_lens = fp.row_lens()?;
     let cp = fp.const_prefix();
-    let can_trust_cp_all_outlined = page.validated
+    let all_out = page.validated
         && !fp.layout.header.const_prefix_allows_empty()
         && cp.len() > 12
         && matches!(fp.validity(), PageValidity::AllValid);
@@ -1567,53 +1153,37 @@ fn decode_framed_range_views(
             decode_direct_raw_views(fp.raw_view(payload)?, row_lens, r, views_out)
         }
         (None, ResidualLayout::RowLz { payload }) => {
-            decode_direct_row_lz_views(fp.row_lz_view(payload)?, row_lens, cp, r, views_out)
-        }
-        (
-            None,
-            ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            },
-        ) => {
-            let sym_view = fp.symbol_view(payload)?;
-            fp.with_symbol_table(symbol_table, |table| {
-                decode_direct_symbol_views(table, sym_view, row_lens, cp, r, views_out)
+            let lz_view = fp.row_lz_view(payload)?;
+            decode_framed_views_tiled(row_lens, cp, r, all_out, views_out, |tile, out| {
+                decode_direct_row_lz_range(lz_view, row_lens, cp, tile, out)
             })
         }
-        (None, ResidualLayout::Radix { .. }) => fp.with_radix_ctx(|ctx| {
-            decode_direct_radix_views(ctx, row_lens, r, can_trust_cp_all_outlined, views_out)
-        })?,
         (
-            Some(plens),
+            plens,
             ResidualLayout::Symbol {
                 symbol_table,
                 payload,
             },
         ) => {
             let sym_view = fp.symbol_view(payload)?;
-            fp.with_symbol_table(symbol_table, |table| {
-                decode_delta16_symbol_views(
-                    Delta16SymSrc {
+            fp.with_symbol_table(symbol_table, |table| match plens {
+                None => decode_direct_symbol_views(table, sym_view, row_lens, cp, r, views_out),
+                Some(plens) => {
+                    let src = Delta16SymSrc {
                         table,
                         sym_view,
                         row_lens,
                         plens,
-                    },
-                    cp,
-                    r,
-                    views_out,
-                )
+                    };
+                    let mut scratch = Delta16SymScratch::default();
+                    decode_framed_views_tiled(row_lens, cp, r, all_out, views_out, |tile, out| {
+                        decode_delta16_symbol_range_with_scratch(src, cp, tile, out, &mut scratch)
+                    })
+                }
             })
         }
-        (Some(plens), ResidualLayout::Radix { .. }) => fp.with_radix_ctx(|ctx| {
-            decode_delta16_radix_views(
-                ctx,
-                (row_lens, plens),
-                r,
-                can_trust_cp_all_outlined,
-                views_out,
-            )
+        (plens, ResidualLayout::Radix { .. }) => fp.with_radix_ctx(|ctx| {
+            decode_radix_views_impl(ctx, (row_lens, plens), r, all_out, views_out)
         })?,
         _ => decode_range_views_tiled(page, range, views_out),
     }
@@ -1752,9 +1322,7 @@ pub(super) fn decode_range_views_tiled(
             tile_bytes,
             &mut tile_offsets[..=tile_len],
             (cp, false),
-            |tile_out, offs| {
-                Ok(decoder.decode_range_into(cur..tile_end, tile_out, offs, tile_bytes)? as usize)
-            },
+            |tile_out, offs| Ok(decoder.decode_range_into(cur..tile_end, tile_out, offs)? as usize),
         )?;
         cur = tile_end;
     }

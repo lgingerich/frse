@@ -171,13 +171,6 @@ impl<'a> RowLzPayloadView<'a> {
         })
     }
 
-    /// Total byte length of the concatenated compressed LZ4 stream.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn stream_len(&self) -> usize {
-        self.stream.len()
-    }
-
     /// Unpack compressed row lengths for 64-row group `group_index` into cumulative stream byte
     /// offsets `comp_offs[0..=glen]`, returning `glen`.
     #[inline]

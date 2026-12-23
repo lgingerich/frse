@@ -41,6 +41,31 @@ pub(super) fn gather_whole_dict_ids(
     })
 }
 
+fn gather_from_dict_table(
+    validity: PageValidity<'_>,
+    ids_view: MiniBlockIdsView<'_>,
+    row_ids: &[u32],
+    (dict_data, dict_offsets): (&[u8], &[u32]),
+    output: &mut Vec<u8>,
+    row_offsets: &mut Vec<u32>,
+) -> Result<(), FrseError> {
+    output.clear();
+    gather_whole_dict_ids(
+        validity,
+        ids_view,
+        row_ids,
+        output,
+        row_offsets,
+        |did, out| {
+            let i = did as usize;
+            let entry = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
+            let next = checked_next_offset(out.len(), entry.len())?;
+            out.extend_from_slice(entry);
+            Ok(next)
+        },
+    )
+}
+
 pub(super) fn decode_indices_whole_dict(
     wd: WholeDictPage<'_>,
     row_ids: &[u32],
@@ -53,25 +78,19 @@ pub(super) fn decode_indices_whole_dict(
 
     if let (Some(flat_bytes), _) = wd.flat_payload() {
         let dict_row_lens = wd.dict_row_lens()?;
-        output.clear();
         if row_ids.len() >= (dict_count / 4).max(16) {
             let mut offsets = Vec::new();
             let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
-            return gather_whole_dict_ids(
+            return gather_from_dict_table(
                 validity,
                 ids_view,
                 row_ids,
+                (flat_bytes, &offsets),
                 output,
                 row_offsets,
-                |did, out| {
-                    let i = did as usize;
-                    let entry = &flat_bytes[offsets[i] as usize..offsets[i + 1] as usize];
-                    let next = checked_next_offset(out.len(), entry.len())?;
-                    out.extend_from_slice(entry);
-                    Ok(next)
-                },
             );
         }
+        output.clear();
         return gather_whole_dict_ids(
             validity,
             ids_view,
@@ -96,20 +115,13 @@ pub(super) fn decode_indices_whole_dict(
         let mut dict_data = Vec::new();
         let mut dict_offsets = Vec::new();
         PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
-        output.clear();
-        return gather_whole_dict_ids(
+        return gather_from_dict_table(
             validity,
             ids_view,
             row_ids,
+            (&dict_data, &dict_offsets),
             output,
             row_offsets,
-            |did, out| {
-                let i = did as usize;
-                let entry = &dict_data[dict_offsets[i] as usize..dict_offsets[i + 1] as usize];
-                let next = checked_next_offset(out.len(), entry.len())?;
-                out.extend_from_slice(entry);
-                Ok(next)
-            },
         );
     }
 

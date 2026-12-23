@@ -23,6 +23,56 @@ use crate::util::slop::{
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
+/// Reusable scratch buffers for tiled `Delta16 + Symbol` range and view decoding.
+#[derive(Default)]
+pub(super) struct Delta16SymScratch {
+    tile_rlens: Vec<u32>,
+    tile_plens: Vec<u32>,
+    suf_scratch: Vec<u8>,
+}
+
+/// Dispatch a monomorphized SIMD row-decode closure for `(regs, meta)` without trait/visitor
+/// boilerplate.
+macro_rules! dispatch_radix_kernel {
+    ($simd:expr, $regs:expr, $meta:expr, |$decode:ident| $body:expr) => {
+        match ($regs, $meta) {
+            (&RadixRegs::Nibble16(nibble), _) => {
+                let $decode = move |packed: &[u8], _plen: usize, res_len: usize, dst: &mut [u8]| {
+                    decode_nibble16_simd($simd, packed, res_len, nibble, dst);
+                };
+                $body
+            }
+            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
+                let $decode = move |packed: &[u8], plen: usize, res_len: usize, dst: &mut [u8]| {
+                    decode_radix64_simd(packed, 0..plen, res_len, r64, alphabet, dst);
+                };
+                $body
+            }
+            (
+                &RadixRegs::SkeletonNibble16Fast { nibble, skel },
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode =
+                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
+                        skeleton.decode_fast_simd($simd, packed, nibble, skel, dst);
+                    };
+                $body
+            }
+            (
+                &RadixRegs::SkeletonNibble16General(nibble),
+                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode =
+                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
+                        skeleton.decode_simd($simd, packed, nibble, dst);
+                    };
+                $body
+            }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        }
+    };
+}
+
 // ================================================================================================
 // Framed range decoders (`Direct` and `Delta16`)
 // ================================================================================================
@@ -510,18 +560,16 @@ pub(super) fn decode_direct_symbol_range(
         }
         out_row += chunk.len();
     });
-    let total_out = write_off as usize;
-    if total_out == 0 {
+    if write_off == 0 {
         return 0;
     }
-    let no_empty = min_rlen as usize >= cp.len();
     if cp.is_empty() {
         decode_direct_symbol_plain(table, sym_view, range, out.output, out.row_offsets);
     } else {
         let mut body_scratch = Vec::new();
         decode_direct_symbol_prefixed(
             (table, sym_view),
-            (cp, no_empty),
+            (cp, min_rlen as usize >= cp.len()),
             range,
             out,
             &mut body_scratch,
@@ -592,13 +640,6 @@ pub(super) fn decode_direct_symbol_plain(
 /// symbol decoder `8 KiB` per half (~2,000+ tokens) with zero per-row `TOK_LENS` unpacking.
 const PREFIXED_TILE_BODY_MAX: usize = 16 * 1024;
 
-/// Plan one L1D-bounded body tile over `row_offsets[start_rel..]` and compute its byte-balanced
-/// 2-half midpoint when the tile is large enough for 2-half SIMD decoding.
-///
-/// When `no_empty` is true (every row in `row_offsets` has `row_len >= cp_len`), cumulative body
-/// bytes at any index `k` equal `(row_offsets[k] - row_offsets[start_rel]) - (k - start_rel) *
-/// cp_len`, reducing both tile sizing and midpoint lookup from `O(tile_rows)` linear scans to two
-/// `O(log N)` binary searches.
 struct PrefixedTilePlan {
     rel_end_row: u32,
     body_bytes: u32,
@@ -606,6 +647,23 @@ struct PrefixedTilePlan {
     midpoint: Option<(u32, u32)>,
 }
 
+#[inline(always)]
+fn bsearch_first(mut lo: usize, mut hi: usize, mut pred: impl FnMut(usize) -> bool) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Plan one L1D-bounded body tile over `row_offsets[start_rel..]` and compute its byte-balanced
+/// 2-half midpoint when the tile is large enough for 2-half SIMD decoding. When `no_empty` is
+/// true (`row_len >= cp_len` for every row), uses `O(log N)` binary searches over cumulative body
+/// offsets instead of linear scans.
 #[inline]
 fn plan_prefixed_tile(
     row_offsets: &[u32],
@@ -617,70 +675,31 @@ fn plan_prefixed_tile(
         start_rel + 1 < row_offsets.len(),
         "plan_prefixed_tile requires non-empty remaining range"
     );
+    let n = row_offsets.len() - 1;
     if no_empty {
-        plan_prefixed_tile_no_empty(row_offsets, cp_len, start_rel)
-    } else {
-        plan_prefixed_tile_general(row_offsets, cp_len, start_rel)
+        let base_off = row_offsets[start_rel] as usize;
+        let body_at = |k: usize| (row_offsets[k] as usize - base_off) - (k - start_rel) * cp_len;
+        let rel_end = (bsearch_first(start_rel + 1, n + 1, |k| {
+            body_at(k) <= PREFIXED_TILE_BODY_MAX
+        }) - 1)
+            .max(start_rel + 1);
+        let tile_body = body_at(rel_end);
+        let tile_rows = rel_end - start_rel;
+        let midpoint = (tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2)
+            .then(|| {
+                let mlo = bsearch_first(start_rel + 1, rel_end, |k| body_at(k) < tile_body / 2);
+                let acc = body_at(mlo);
+                let mid_row = mlo - start_rel;
+                (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128)
+                    .then_some((narrow(mid_row), narrow(acc)))
+            })
+            .flatten();
+        return PrefixedTilePlan {
+            rel_end_row: narrow(rel_end),
+            body_bytes: narrow(tile_body),
+            midpoint,
+        };
     }
-}
-
-#[inline]
-fn plan_prefixed_tile_no_empty(
-    row_offsets: &[u32],
-    cp_len: usize,
-    start_rel: usize,
-) -> PrefixedTilePlan {
-    let n = row_offsets.len() - 1;
-    let base_off = row_offsets[start_rel] as usize;
-    let body_at =
-        |k: usize| -> usize { (row_offsets[k] as usize - base_off) - (k - start_rel) * cp_len };
-    // Binary search the largest `k in (start_rel + 1)..=n` with `body_at(k) <= PREFIXED_TILE_BODY_MAX`.
-    let mut lo = start_rel + 1;
-    let mut hi = n + 1;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if body_at(mid) <= PREFIXED_TILE_BODY_MAX {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let rel_end = (lo - 1).max(start_rel + 1);
-    let tile_body = body_at(rel_end);
-    let tile_rows = rel_end - start_rel;
-    let midpoint = if tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2 {
-        let target = tile_body / 2;
-        let mut mlo = start_rel + 1;
-        let mut mhi = rel_end;
-        while mlo < mhi {
-            let mid = mlo + (mhi - mlo) / 2;
-            if body_at(mid) < target {
-                mlo = mid + 1;
-            } else {
-                mhi = mid;
-            }
-        }
-        let acc = body_at(mlo);
-        let mid_row = mlo - start_rel;
-        (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128)
-            .then_some((narrow(mid_row), narrow(acc)))
-    } else {
-        None
-    };
-    PrefixedTilePlan {
-        rel_end_row: narrow(rel_end),
-        body_bytes: narrow(tile_body),
-        midpoint,
-    }
-}
-
-#[inline]
-fn plan_prefixed_tile_general(
-    row_offsets: &[u32],
-    cp_len: usize,
-    start_rel: usize,
-) -> PrefixedTilePlan {
-    let n = row_offsets.len() - 1;
     let mut rel_end = start_rel;
     let mut tile_body = 0usize;
     while rel_end < n {
@@ -882,6 +901,18 @@ pub(super) fn decode_delta16_symbol_range(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
+    let mut scratch = Delta16SymScratch::default();
+    decode_delta16_symbol_range_with_scratch(src, cp, range, out, &mut scratch)
+}
+
+#[inline(never)]
+pub(super) fn decode_delta16_symbol_range_with_scratch(
+    src: Delta16SymSrc<'_>,
+    cp: &[u8],
+    range: Range<usize>,
+    out: RangeOut<'_>,
+    scratch: &mut Delta16SymScratch,
+) -> u32 {
     let mut chain = Delta16Chain::new(cp, out);
     if range.end - range.start < PACKED_GROUP_SIZE {
         decode_delta16_symbol_lanes(src, range, &mut chain);
@@ -896,7 +927,7 @@ pub(super) fn decode_delta16_symbol_range(
     if aligned_start > range.start {
         decode_delta16_symbol_lanes(src, range.start..aligned_start, &mut chain);
     }
-    decode_delta16_symbol_tiles(src, aligned_start..range.end, &mut chain);
+    decode_delta16_symbol_tiles(src, aligned_start..range.end, &mut chain, scratch);
     chain.written_u32()
 }
 
@@ -905,11 +936,9 @@ fn decode_delta16_symbol_tiles(
     src: Delta16SymSrc<'_>,
     range: Range<usize>,
     chain: &mut Delta16Chain<'_>,
+    scratch: &mut Delta16SymScratch,
 ) {
     let cp_len: u32 = narrow(chain.cp.len());
-    let mut tile_rlens = Vec::new();
-    let mut tile_plens = Vec::new();
-    let mut suf_scratch = Vec::new();
     let mut row = range.start;
     while row < range.end {
         if range.end - row < PACKED_GROUP_SIZE {
@@ -921,26 +950,30 @@ fn decode_delta16_symbol_tiles(
             src.plens,
             cp_len,
             row..range.end,
-            &mut tile_rlens,
-            &mut tile_plens,
+            &mut scratch.tile_rlens,
+            &mut scratch.tile_plens,
         );
         let need = tile_suf + SIMD_SLOP;
-        if suf_scratch.len() < need {
-            suf_scratch.resize(need, 0);
+        if scratch.suf_scratch.len() < need {
+            scratch.suf_scratch.resize(need, 0);
         }
         decode_delta16_symbol_tile(
             src.table,
             src.sym_view,
             row..next_row,
-            (&tile_rlens, &tile_plens, cp_len),
-            &mut suf_scratch[..tile_suf + SIMD_SLOP],
+            (&scratch.tile_rlens, &scratch.tile_plens, cp_len),
+            &mut scratch.suf_scratch[..need],
         );
         let suf_buf = if tile_suf > 0 {
-            &suf_scratch[..tile_suf + SIMD_SLOP]
+            &scratch.suf_scratch[..need]
         } else {
             &[]
         };
-        chain.assemble_tile(row, (&tile_rlens, &tile_plens), (suf_buf, tile_suf));
+        chain.assemble_tile(
+            row,
+            (&scratch.tile_rlens, &scratch.tile_plens),
+            (suf_buf, tile_suf),
+        );
         row = next_row;
     }
 }
@@ -1008,108 +1041,6 @@ pub(super) fn decode_direct_radix_range(
     })
 }
 
-/// Monomorphized per-mode SIMD kernel for a `(RadixRegs, ParsedRadixMeta)` pair, replacing
-/// repeated 4-arm matches across const-len, general, Delta16, and single-row Radix decoders.
-trait RadixSimdKernel: Copy {
-    fn decode_simd(self, packed: &[u8], packed_len: usize, res_len: usize, dst: &mut [u8]);
-}
-
-#[derive(Clone, Copy)]
-struct Nibble16Kernel<S: Simd> {
-    simd: S,
-    nibble: NibbleSimdRegisters<S>,
-}
-
-impl<S: Simd> RadixSimdKernel for Nibble16Kernel<S> {
-    #[inline(always)]
-    fn decode_simd(self, packed: &[u8], _packed_len: usize, res_len: usize, dst: &mut [u8]) {
-        decode_nibble16_simd(self.simd, packed, res_len, self.nibble, dst);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Radix64Kernel<'a, S: Simd> {
-    r64: Radix64SimdRegisters<S>,
-    alphabet: &'a crate::codecs::radix::Alphabet64,
-}
-
-impl<S: Simd> RadixSimdKernel for Radix64Kernel<'_, S> {
-    #[inline(always)]
-    fn decode_simd(self, packed: &[u8], packed_len: usize, res_len: usize, dst: &mut [u8]) {
-        decode_radix64_simd(packed, 0..packed_len, res_len, self.r64, self.alphabet, dst);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SkelFastKernel<'a, S: Simd> {
-    simd: S,
-    nibble: NibbleSimdRegisters<S>,
-    skel: SkeletonSimdRegisters<S>,
-    skeleton: &'a crate::codecs::radix::SkeletonTemplate,
-}
-
-impl<S: Simd> RadixSimdKernel for SkelFastKernel<'_, S> {
-    #[inline(always)]
-    fn decode_simd(self, packed: &[u8], _packed_len: usize, _res_len: usize, dst: &mut [u8]) {
-        self.skeleton
-            .decode_fast_simd(self.simd, packed, self.nibble, self.skel, dst);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SkelGeneralKernel<'a, S: Simd> {
-    simd: S,
-    nibble: NibbleSimdRegisters<S>,
-    skeleton: &'a crate::codecs::radix::SkeletonTemplate,
-}
-
-impl<S: Simd> RadixSimdKernel for SkelGeneralKernel<'_, S> {
-    #[inline(always)]
-    fn decode_simd(self, packed: &[u8], _packed_len: usize, _res_len: usize, dst: &mut [u8]) {
-        self.skeleton
-            .decode_simd(self.simd, packed, self.nibble, dst);
-    }
-}
-
-trait RadixKernelVisitor<R> {
-    fn visit<K: RadixSimdKernel>(self, kernel: K) -> R;
-}
-
-impl<S: Simd> RadixRegs<S> {
-    #[inline(always)]
-    fn visit_kernel<R>(
-        &self,
-        simd: S,
-        meta: &ParsedRadixMeta,
-        visitor: impl RadixKernelVisitor<R>,
-    ) -> R {
-        match (self, meta) {
-            (&Self::Nibble16(nibble), _) => visitor.visit(Nibble16Kernel { simd, nibble }),
-            (&Self::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-                visitor.visit(Radix64Kernel { r64, alphabet })
-            }
-            (
-                &Self::SkeletonNibble16Fast { nibble, skel },
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => visitor.visit(SkelFastKernel {
-                simd,
-                nibble,
-                skel,
-                skeleton,
-            }),
-            (
-                &Self::SkeletonNibble16General(nibble),
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => visitor.visit(SkelGeneralKernel {
-                simd,
-                nibble,
-                skeleton,
-            }),
-            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
-        }
-    }
-}
-
 #[inline(never)]
 pub(super) fn decode_direct_radix_const_len<S: Simd>(
     simd: S,
@@ -1153,24 +1084,11 @@ pub(super) fn decode_direct_radix_const_len<S: Simd>(
         return write_off_u32;
     }
     let step = ctx.meta.packed_len_for_clean_row(res_len);
+    let dims = (const_len, res_len, step);
     if ctx.cp.is_empty() {
-        decode_direct_radix_const_len_inner::<S, false>(
-            simd,
-            regs,
-            ctx,
-            (const_len, res_len, step),
-            range,
-            out,
-        )
+        decode_direct_radix_const_len_inner::<S, false>(simd, regs, ctx, dims, range, out)
     } else {
-        decode_direct_radix_const_len_inner::<S, true>(
-            simd,
-            regs,
-            ctx,
-            (const_len, res_len, step),
-            range,
-            out,
-        )
+        decode_direct_radix_const_len_inner::<S, true>(simd, regs, ctx, dims, range, out)
     }
 }
 
@@ -1183,44 +1101,17 @@ fn decode_direct_radix_const_len_inner<S: Simd, const HAS_PREFIX: bool>(
     range: Range<usize>,
     out: RangeOut<'_>,
 ) -> u32 {
-    struct Visitor<'a, S: Simd, const HAS_PREFIX: bool> {
-        simd: S,
-        ctx: RadixGroupCtx<'a>,
-        dims: (u32, usize, usize),
-        range: Range<usize>,
-        out: RangeOut<'a>,
-    }
-    impl<S: Simd, const HAS_PREFIX: bool> RadixKernelVisitor<u32> for Visitor<'_, S, HAS_PREFIX> {
-        #[inline(always)]
-        fn visit<K: RadixSimdKernel>(self, kernel: K) -> u32 {
-            let (_, res_len, step) = self.dims;
-            decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
-                self.simd,
-                self.ctx,
-                self.dims,
-                self.range,
-                self.out,
-                #[inline(always)]
-                |packed, dst| kernel.decode_simd(packed, step, res_len, dst),
-            )
-        }
-    }
-    simd.vectorize(
-        #[inline(always)]
-        || {
-            regs.visit_kernel(
-                simd,
-                ctx.meta,
-                Visitor::<S, HAS_PREFIX> {
-                    simd,
-                    ctx,
-                    dims,
-                    range,
-                    out,
-                },
-            )
-        },
-    )
+    let (_, res_len, step) = dims;
+    dispatch_radix_kernel!(simd, regs, ctx.meta, |decode| {
+        decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
+            simd,
+            ctx,
+            dims,
+            range,
+            out,
+            move |packed, dst| decode(packed, step, res_len, dst),
+        )
+    })
 }
 
 #[inline(always)]
@@ -1270,7 +1161,7 @@ fn decode_const_len_tail_rows<S: Simd, const HAS_PREFIX: bool>(
     (write_off, write_off_u32)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
     simd: S,
     ctx: RadixGroupCtx<'_>,
@@ -1279,56 +1170,61 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
     out: RangeOut<'_>,
     mut decode_simd_row: impl FnMut(&[u8], &mut [u8]),
 ) -> u32 {
-    let rlen = const_len as usize;
-    let pref = ctx.cp;
-    let cp_len = if HAS_PREFIX { pref.len() } else { 0 };
-    let cp_vec = if HAS_PREFIX {
-        PreloadedPrefix::new(simd, pref)
-    } else {
-        PreloadedPrefix::None
-    };
-    let payload = ctx.radix_view.payload;
-    let out_len = out.output.len();
-    let (mut write_off, mut write_off_u32, mut out_row, mut row) =
-        (0usize, 0u32, 0usize, range.start);
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let take = (PACKED_GROUP_SIZE - lane).min(range.end - row);
-        let mut packed_byte_off = ctx.radix_view.group_packed_offset(g) + lane * step;
-        let last_packed_byte_off = packed_byte_off + (take - 1) * step;
-        let last_dst_start = write_off + (take - 1) * rlen + cp_len;
-        let row_offs_chunk = &mut out.row_offsets[out_row + 1..out_row + 1 + take];
-        if last_packed_byte_off + SIMD_SLOP <= payload.len()
-            && last_dst_start + res_len + SIMD_SLOP <= out_len
-        {
-            for off_slot in row_offs_chunk {
-                if HAS_PREFIX {
-                    cp_vec.write(simd, pref, out.output, write_off);
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let rlen = const_len as usize;
+            let pref = ctx.cp;
+            let cp_len = if HAS_PREFIX { pref.len() } else { 0 };
+            let cp_vec = if HAS_PREFIX {
+                PreloadedPrefix::new(simd, pref)
+            } else {
+                PreloadedPrefix::None
+            };
+            let payload = ctx.radix_view.payload;
+            let out_len = out.output.len();
+            let (mut write_off, mut write_off_u32, mut out_row, mut row) =
+                (0usize, 0u32, 0usize, range.start);
+            while row < range.end {
+                let g = row >> 6;
+                let lane = row & 63;
+                let take = (PACKED_GROUP_SIZE - lane).min(range.end - row);
+                let mut packed_byte_off = ctx.radix_view.group_packed_offset(g) + lane * step;
+                let last_packed_byte_off = packed_byte_off + (take - 1) * step;
+                let last_dst_start = write_off + (take - 1) * rlen + cp_len;
+                let row_offs_chunk = &mut out.row_offsets[out_row + 1..out_row + 1 + take];
+                if last_packed_byte_off + SIMD_SLOP <= payload.len()
+                    && last_dst_start + res_len + SIMD_SLOP <= out_len
+                {
+                    for off_slot in row_offs_chunk {
+                        if HAS_PREFIX {
+                            cp_vec.write(simd, pref, out.output, write_off);
+                        }
+                        decode_simd_row(
+                            &payload[packed_byte_off..],
+                            &mut out.output[write_off + cp_len..],
+                        );
+                        packed_byte_off += step;
+                        write_off += rlen;
+                        write_off_u32 += const_len;
+                        *off_slot = write_off_u32;
+                    }
+                } else {
+                    (write_off, write_off_u32) = decode_const_len_tail_rows::<S, HAS_PREFIX>(
+                        (simd, cp_vec),
+                        ctx,
+                        (const_len, res_len, step),
+                        (packed_byte_off, write_off, write_off_u32),
+                        (out.output, row_offs_chunk),
+                        &mut decode_simd_row,
+                    );
                 }
-                decode_simd_row(
-                    &payload[packed_byte_off..],
-                    &mut out.output[write_off + cp_len..],
-                );
-                packed_byte_off += step;
-                write_off += rlen;
-                write_off_u32 += const_len;
-                *off_slot = write_off_u32;
+                out_row += take;
+                row += take;
             }
-        } else {
-            (write_off, write_off_u32) = decode_const_len_tail_rows::<S, HAS_PREFIX>(
-                (simd, cp_vec),
-                ctx,
-                (const_len, res_len, step),
-                (packed_byte_off, write_off, write_off_u32),
-                (out.output, row_offs_chunk),
-                &mut decode_simd_row,
-            );
-        }
-        out_row += take;
-        row += take;
-    }
-    write_off_u32
+            write_off_u32
+        },
+    )
 }
 
 #[inline(never)]
@@ -1359,30 +1255,17 @@ pub(super) fn decode_delta16_radix_tile<S: Simd>(
     ),
     out: RangeOut<'_>,
 ) -> u32 {
-    struct Visitor<'a> {
-        ctx: RadixGroupCtx<'a>,
-        args: (
-            IndexedPackedU32<'a>,
-            IndexedPackedU32<'a>,
-            &'a mut RadixGroupBuf,
-            Range<usize>,
-        ),
-        out: RangeOut<'a>,
-    }
-    impl RadixKernelVisitor<u32> for Visitor<'_> {
-        #[inline(always)]
-        fn visit<K: RadixSimdKernel>(self, kernel: K) -> u32 {
-            let ctx = self.ctx;
-            decode_delta16_radix_tile_with(ctx, self.args, self.out, |row, target| {
-                decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
-                    kernel.decode_simd(packed, packed_len, res_len, dst);
-                });
-            })
-        }
-    }
     simd.vectorize(
         #[inline(always)]
-        || regs.visit_kernel(simd, ctx.meta, Visitor { ctx, args, out }),
+        || {
+            dispatch_radix_kernel!(simd, regs, ctx.meta, |decode| {
+                decode_delta16_radix_tile_with(ctx, args, out, |row, target| {
+                    decode_radix_row_with(ctx, row, target, |packed, plen, rlen, dst| {
+                        decode(packed, plen, rlen, dst);
+                    });
+                })
+            })
+        },
     )
 }
 
@@ -1607,20 +1490,11 @@ impl<S: Simd> RadixRegs<S> {
         row: RadixRow,
         target: &mut [u8],
     ) {
-        struct Visitor<'a> {
-            ctx: RadixGroupCtx<'a>,
-            row: RadixRow,
-            target: &'a mut [u8],
-        }
-        impl RadixKernelVisitor<()> for Visitor<'_> {
-            #[inline(always)]
-            fn visit<K: RadixSimdKernel>(self, kernel: K) {
-                decode_radix_row_with(self.ctx, self.row, self.target, |p, plen, rlen, dst| {
-                    kernel.decode_simd(p, plen, rlen, dst);
-                });
-            }
-        }
-        self.visit_kernel(simd, ctx.meta, Visitor { ctx, row, target });
+        dispatch_radix_kernel!(simd, self, ctx.meta, |decode| {
+            decode_radix_row_with(ctx, row, target, |p, plen, rlen, dst| {
+                decode(p, plen, rlen, dst);
+            });
+        });
     }
 }
 
@@ -1679,42 +1553,16 @@ pub(super) fn decode_direct_radix_general_tile<S: Simd>(
     args: (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
     out: RangeOut<'_>,
 ) -> u32 {
-    struct Visitor<'a, S: Simd> {
-        simd: S,
-        ctx: RadixGroupCtx<'a>,
-        args: (IndexedPackedU32<'a>, &'a mut RadixGroupBuf, Range<usize>),
-        out: RangeOut<'a>,
-    }
-    impl<S: Simd> RadixKernelVisitor<u32> for Visitor<'_, S> {
-        #[inline(always)]
-        fn visit<K: RadixSimdKernel>(self, kernel: K) -> u32 {
-            let ctx = self.ctx;
-            decode_direct_radix_general_tile_with(
-                self.simd,
-                ctx,
-                self.args,
-                self.out,
-                |row, target| {
-                    decode_radix_row_with(ctx, row, target, |packed, packed_len, res_len, dst| {
-                        kernel.decode_simd(packed, packed_len, res_len, dst);
-                    });
-                },
-            )
-        }
-    }
     simd.vectorize(
         #[inline(always)]
         || {
-            regs.visit_kernel(
-                simd,
-                ctx.meta,
-                Visitor {
-                    simd,
-                    ctx,
-                    args,
-                    out,
-                },
-            )
+            dispatch_radix_kernel!(simd, regs, ctx.meta, |decode| {
+                decode_direct_radix_general_tile_with(simd, ctx, args, out, |row, target| {
+                    decode_radix_row_with(ctx, row, target, |packed, plen, rlen, dst| {
+                        decode(packed, plen, rlen, dst);
+                    });
+                })
+            })
         },
     )
 }

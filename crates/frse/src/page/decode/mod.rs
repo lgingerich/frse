@@ -41,7 +41,9 @@ use views::{
     decode_indices_views_whole_dict, decode_range_views_inline_scratch, decode_range_views_into,
     is_inline_only_o1, push_views_from_tile, try_decode_range_views_whole_dict_zero_exp,
 };
-use whole_dict::{FlatDictSlice, decode_from_flat_dict_slice, decode_whole_dictionary_range};
+use whole_dict::{
+    FlatDictSlice, decode_from_flat_dict_slice, decode_whole_dictionary_range, fill_repeated_bytes,
+};
 
 use super::layout::ResidualLayout;
 use super::repr::{
@@ -91,7 +93,7 @@ impl<'a> PageDecoder<'a> {
         }
         resize_for_overwrite_u32(row_offsets, row_count + 1);
         let written = with_slop_vec(output, 0, total_raw, |buf| {
-            self.decode_range_into(0..self.page.row_count(), buf, row_offsets, total_raw)
+            self.decode_range_into(0..self.page.row_count(), buf, row_offsets)
                 .expect("total_raw_bytes and row_count + 1 are exact")
         });
         assert_eq!(
@@ -122,7 +124,6 @@ impl<'a> PageDecoder<'a> {
             0..self.page.row_count(),
             &mut output[..total_raw],
             &mut row_offsets[..row_count + 1],
-            total_raw,
         )
     }
 
@@ -197,7 +198,7 @@ impl<'a> PageDecoder<'a> {
             })?;
         resize_for_overwrite_u32(row_offsets, count + 1);
         let result = with_slop_vec(output, base, range_bytes, |buf| {
-            self.decode_range_into(range, buf, row_offsets, range_bytes)
+            self.decode_range_into(range, buf, row_offsets)
         });
         match result {
             Ok(written) => {
@@ -986,8 +987,7 @@ impl<'a> PageDecoder<'a> {
             scratch_data.resize(need, 0);
         }
         resize_for_overwrite_u32(scratch_offs, count + 1);
-        let written =
-            self.decode_range_into(range, &mut scratch_data[..need], scratch_offs, tile_bytes)?;
+        let written = self.decode_range_into(range, &mut scratch_data[..need], scratch_offs)?;
         assert_eq!(
             written as usize, tile_bytes,
             "decoded tile byte count must match tile_bytes"
@@ -1000,7 +1000,6 @@ impl<'a> PageDecoder<'a> {
         range: Range<u32>,
         output: &mut [u8],
         row_offsets: &mut [u32],
-        exact_bytes: usize,
     ) -> Result<u32, FrseError> {
         row_offsets[0] = 0;
         let out = RangeOut {
@@ -1008,9 +1007,7 @@ impl<'a> PageDecoder<'a> {
             row_offsets,
         };
         match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                Ok(decode_whole_dictionary_range(wd, range, out, exact_bytes))
-            }
+            PageKind::WholeDict(wd) => Ok(decode_whole_dictionary_range(wd, range, out)),
             PageKind::Constant(c) => decode_constant_range(c, range, out),
             PageKind::Framed(fp) => decode_framed_range(fp, range, out),
         }
@@ -1101,7 +1098,6 @@ impl WholeDictView<'_> {
                     output: buf,
                     row_offsets,
                 },
-                exact,
             )
         });
         assert_eq!(
@@ -1581,23 +1577,12 @@ fn constant_range_byte_len(c: ConstantPage<'_>, range: Range<u32>) -> Result<usi
 }
 
 fn fill_constant_copies(val: &[u8], dst: &mut [u8], count: usize) -> Result<(), FrseError> {
-    let vlen = val.len();
-    let total = count * vlen;
-    if total == 0 {
-        return Ok(());
-    }
-    if dst.len() < total {
+    if dst.len() < count * val.len() {
         return Err(FrseError::CorruptBlock {
             detail: "Constant page decoded bytes exceed output buffer",
         });
     }
-    dst[..vlen].copy_from_slice(val);
-    let mut filled = vlen;
-    while filled < total {
-        let step = filled.min(total - filled);
-        dst.copy_within(0..step, filled);
-        filled += step;
-    }
+    fill_repeated_bytes(val, dst, count);
     Ok(())
 }
 

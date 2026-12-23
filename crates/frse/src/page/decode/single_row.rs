@@ -30,8 +30,7 @@ const INLINE_VIEW_MASKS: [u128; 13] = [
     0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
 ];
 
-/// Build an inline (`len <= 12`) 16-byte little-endian German-string view without variable-length
-/// `memcpy` calls, using overlapping fixed-width loads.
+/// Build an inline (`len <= 12`) 16-byte little-endian German-string view on an unpadded tail.
 #[inline(always)]
 pub(super) fn make_inline_view_scalar(bytes: &[u8]) -> u128 {
     let len = bytes.len();
@@ -40,42 +39,9 @@ pub(super) fn make_inline_view_scalar(bytes: &[u8]) -> u128 {
     if len == 0 {
         return 0u128;
     }
-    let len_u128 = u128::from(narrow::<u32, _>(len));
-    // Overlapping head/tail loads cover every byte without variable-length memcpy; overlapping
-    // byte lanes carry identical values so bitwise OR is exact (`x | x == x`).
-    if len >= 8 {
-        let lo = u64::from_le_bytes(
-            *bytes
-                .first_chunk::<8>()
-                .expect("len >= 8 has an 8-byte head"),
-        );
-        let hi = u64::from_le_bytes(
-            *bytes[len - 8..]
-                .first_chunk::<8>()
-                .expect("len >= 8 has an 8-byte tail"),
-        );
-        let payload = u128::from(lo) | (u128::from(hi) << ((len - 8) * 8));
-        len_u128 | (payload << 32)
-    } else if len >= 4 {
-        let lo = u32::from_le_bytes(
-            *bytes
-                .first_chunk::<4>()
-                .expect("len >= 4 has a 4-byte head"),
-        );
-        let hi = u32::from_le_bytes(
-            *bytes[len - 4..]
-                .first_chunk::<4>()
-                .expect("len >= 4 has a 4-byte tail"),
-        );
-        let payload = u64::from(lo) | (u64::from(hi) << ((len - 4) * 8));
-        len_u128 | (u128::from(payload) << 32)
-    } else {
-        let mid = len >> 1;
-        let payload = u32::from(bytes[0])
-            | (u32::from(bytes[mid]) << (mid * 8))
-            | (u32::from(bytes[len - 1]) << ((len - 1) * 8));
-        len_u128 | (u128::from(payload) << 32)
-    }
+    let mut tmp = [0u8; 16];
+    tmp[4..4 + len].copy_from_slice(bytes);
+    u128::from_le_bytes(tmp) | u128::from(narrow::<u32, _>(len))
 }
 
 /// Build an inline (`len <= 12`) 16-byte little-endian German-string view from `buf[start..start +
@@ -346,6 +312,13 @@ pub(super) fn decode_raw_targets(
     raw_view: RawPayloadView<'_>,
     targets: RowTargets<'_>,
 ) {
+    if plens.is_none() && cp.is_empty() {
+        targets.for_each(|row_idx, dst| {
+            let off = lens.offset_at(row_idx) as usize;
+            dst.copy_from_slice(&raw_view.data[off..off + dst.len()]);
+        });
+        return;
+    }
     let mut cached_g = usize::MAX;
     let mut gbuf = GroupLens::new();
     let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
@@ -506,56 +479,14 @@ fn decode_framed_targets_symbol(
 pub(super) fn decode_framed_valid_row(fp: FramedPage<'_>, row_id: usize, target: &mut [u8]) {
     let row_lens = fp.row_lens().expect("trusted row_lens");
     let plens = fp.delta16_prefix_lens().expect("trusted prefix_lens");
-    let cp = fp.const_prefix();
-    match fp.layout.residuals {
-        ResidualLayout::Empty => {}
-        ResidualLayout::Raw { payload } if plens.is_none() && cp.is_empty() => {
-            // Strict O(1) fast path for plain `Direct + Raw`.
-            let off = row_lens.offset_at(row_id) as usize;
-            let raw = fp.slice(payload);
-            target.copy_from_slice(&raw[off..off + target.len()]);
-        }
-        ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } if plens.is_none() => {
-            // Strict O(1) fast path for `Direct + Symbol`.
-            if !cp.is_empty() {
-                target[..cp.len()].copy_from_slice(cp);
-                if target.len() == cp.len() {
-                    return;
-                }
-            }
-            let sym_view = fp.symbol_view(payload).expect("trusted symbol payload");
-            let tok_range = sym_view.tok_span_at(row_id);
-            fp.with_symbol_table(symbol_table, |table| {
-                let _ = table.decode_random_access_tokens(
-                    sym_view.stream,
-                    tok_range,
-                    &mut target[cp.len()..],
-                );
-            });
-        }
-        ResidualLayout::RowLz { payload } if plens.is_none() => {
-            // Strict O(1) fast path for `Direct + RowLz`.
-            if !cp.is_empty() {
-                target[..cp.len()].copy_from_slice(cp);
-                if target.len() == cp.len() {
-                    return;
-                }
-            }
-            let lz_view = fp.row_lz_view(payload).expect("trusted row_lz payload");
-            lz_view.decode_row(row_id, &mut target[cp.len()..]);
-        }
-        _ => decode_framed_targets(
-            fp,
-            row_lens,
-            plens,
-            RowTargets::Single {
-                row_id: narrow(row_id),
-                target,
-            },
-        )
-        .expect("trusted framed single-row decode"),
-    }
+    decode_framed_targets(
+        fp,
+        row_lens,
+        plens,
+        RowTargets::Single {
+            row_id: narrow(row_id),
+            target,
+        },
+    )
+    .expect("trusted framed single-row decode");
 }

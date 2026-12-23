@@ -127,9 +127,8 @@ fn direct_symbol_byte_balanced_splits_roundtrip_skewed_null_and_giant_pages() {
 }
 
 #[test]
-fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
-    use super::views::{VIEW_TILE_ROWS, unpack_delta16_view_tile_meta};
-    use crate::errors::FrseError;
+fn unpack_delta16_tile_meta_computes_exact_suffix_bytes() {
+    use super::framed::unpack_delta16_tile_meta;
     use crate::util::indexed_packed::{IndexedPackedU32, write_indexed_packed};
 
     let mut rlens_bytes = Vec::new();
@@ -137,70 +136,36 @@ fn unpack_delta16_view_tile_meta_rejects_prefix_exceeding_row_body() {
     write_indexed_packed(&rlens[..], &mut rlens_bytes);
     let row_lens = IndexedPackedU32::open_trusted(&rlens_bytes, 4).unwrap();
 
-    // Case 1: pl > rl - cp_len (10 - 4 = 6, pl = 7 -> must return CorruptBlock, not wrap).
-    let mut plens_bad = Vec::new();
-    write_indexed_packed(&[0u32, 0, 7, 9][..], &mut plens_bad);
-    let plens = IndexedPackedU32::open_trusted(&plens_bad, 4).unwrap();
-    let mut tile_rlens = [0u32; VIEW_TILE_ROWS];
-    let mut tile_plens = [0u32; VIEW_TILE_ROWS];
-    assert!(matches!(
-        unpack_delta16_view_tile_meta(row_lens, plens, 4, 0..4, &mut tile_rlens, &mut tile_plens,),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-
-    // Case 2: cp_len > rl on a non-empty row (rl = 8, cp_len = 9 -> must return CorruptBlock).
-    let mut plens_zero = Vec::new();
-    write_indexed_packed(&[0u32, 0, 0, 0][..], &mut plens_zero);
-    let plens0 = IndexedPackedU32::open_trusted(&plens_zero, 4).unwrap();
-    assert!(matches!(
-        unpack_delta16_view_tile_meta(row_lens, plens0, 9, 0..4, &mut tile_rlens, &mut tile_plens,),
-        Err(FrseError::CorruptBlock { .. })
-    ));
-
-    // Case 3: valid rows including empty row (rl = 0, pl = 0) compute exact bytes and suffixes.
+    // Valid rows including empty row (rl = 0, pl = 0) compute exact suffix bytes.
     let mut plens_ok = Vec::new();
     write_indexed_packed(&[0u32, 0, 5, 4][..], &mut plens_ok);
     let plens_ok = IndexedPackedU32::open_trusted(&plens_ok, 4).unwrap();
-    let meta = unpack_delta16_view_tile_meta(
+    let mut tile_rlens = Vec::new();
+    let mut tile_plens = Vec::new();
+    let (next_row, suf) = unpack_delta16_tile_meta(
         row_lens,
         plens_ok,
         4,
         0..4,
         &mut tile_rlens,
         &mut tile_plens,
-    )
-    .unwrap();
-    assert_eq!(
-        (
-            meta.row_count,
-            meta.total_bytes,
-            meta.suffix_bytes,
-            meta.all_outlined
-        ),
-        (4, 30, 6 + 3, false)
     );
+    assert_eq!((next_row, suf, tile_rlens.len()), (4, 6 + 3, 4));
 
-    // Case 4: every row > 12 bytes sets `all_outlined = true`.
     let mut long_rlens_wire = Vec::new();
     write_indexed_packed(&[13u32, 20, 15, 32][..], &mut long_rlens_wire);
     let long_rlens = IndexedPackedU32::open_trusted(&long_rlens_wire, 4).unwrap();
-    let long_meta = unpack_delta16_view_tile_meta(
+    let (long_next_row, long_suf) = unpack_delta16_tile_meta(
         long_rlens,
         plens_ok,
         4,
         0..4,
         &mut tile_rlens,
         &mut tile_plens,
-    )
-    .unwrap();
+    );
     assert_eq!(
-        (
-            long_meta.row_count,
-            long_meta.total_bytes,
-            long_meta.suffix_bytes,
-            long_meta.all_outlined
-        ),
-        (4, 80, 9 + 16 + 6 + 24, true)
+        (long_next_row, long_suf, tile_rlens.len()),
+        (4, 9 + 16 + 6 + 24, 4)
     );
 }
 
