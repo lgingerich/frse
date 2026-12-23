@@ -10,7 +10,6 @@ use super::layout::{
     AnchorMode, DELTA16_GROUP_SIZE, FramedLayout, ResidualLayout, ResidualMode, SectionSpan,
     ValidatedLayout,
 };
-use super::prune::{is_empty_range, strip_prefix_from_bounds};
 use crate::codecs::mini_block::{MiniBlockIdsView, group_row_count};
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, PackedAlphabet, RadixExceptions, SkeletonTemplate,
@@ -20,7 +19,7 @@ use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::util::bitmap::{FoldedValidityView, ValidityBits};
-use crate::util::bytes::lcp_len;
+use crate::util::bytes::{is_empty_range, lcp_len, strip_prefix_from_bounds};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 use crate::util::{narrow, shrink_if_oversized};
@@ -87,6 +86,25 @@ thread_local! {
     /// Reusable per-thread `RadixExceptions` cached by `(row_count, [6] EXCEPTIONS)` wire bytes.
     static PAGE_RADIX_EXCEPTIONS: Cell<Option<(u32, Vec<u8>, RadixExceptions)>> =
         const { Cell::new(None) };
+    /// Reusable per-thread scratch buffer for long single-row decodes (e.g. `RowLz` equality).
+    static PAGE_DECODE_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// Borrow the per-thread reusable decode scratch buffer with bounded high-water retention on exit.
+///
+/// Uses [`Cell::take`] / [`Cell::set`] via a `Drop` guard so re-entrant and unwinding calls are
+/// safe and never leak oversized buffers across pages.
+#[inline]
+pub(super) fn with_decode_scratch<R>(body: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    struct Guard(Vec<u8>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            shrink_if_oversized(&mut self.0);
+            PAGE_DECODE_SCRATCH.set(std::mem::take(&mut self.0));
+        }
+    }
+    let mut guard = Guard(PAGE_DECODE_SCRATCH.take());
+    body(&mut guard.0)
 }
 
 /// Zero-copy borrowed view over an `FRSE` (`version = 1`) directory-indexed block (`&'a [u8]`).
@@ -263,6 +281,25 @@ impl<'a> FrsePage<'a> {
     #[must_use]
     pub const fn all_null(&self) -> bool {
         self.layout.header().all_null()
+    }
+
+    /// Exact uncompressed byte length of `row_id` in `O(1)` (`0` for `NULL` rows).
+    #[inline]
+    pub(super) fn byte_len(&self, row_id: u32) -> Result<u32, FrseError> {
+        if row_id >= self.row_count() {
+            return Err(FrseError::id_out_of_bounds(row_id));
+        }
+        if !self.is_row_valid(row_id as usize) {
+            return Ok(0);
+        }
+        match self.kind() {
+            PageKind::WholeDict(wd) => {
+                let dict_id = wd.ids_view()?.id_at(row_id as usize);
+                wd.dict_page().byte_len(dict_id)
+            }
+            PageKind::Constant(cp) => Ok(cp.value_span.len),
+            PageKind::Framed(fp) => Ok(fp.row_lens()?.value_at(row_id as usize)),
+        }
     }
 
     /// Borrow the raw Arrow-compatible LSB-first validity bitmap (`Some` iff the page has partial

@@ -48,7 +48,6 @@ use super::repr::{
     ConstantPage, FramedPage, FrsePage, PageKind, PageValidity, WholeDictView,
     for_each_packed_range_chunk,
 };
-use super::rows::PageRows;
 use crate::codecs::mini_block::IdRangeRun;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
@@ -776,7 +775,7 @@ impl<'a> PageDecoder<'a> {
         if !self.page.is_row_valid(row_id as usize) {
             return Ok(false);
         }
-        let len = PageRows::new(self.page).byte_len(row_id)? as usize;
+        let len = self.page.byte_len(row_id)? as usize;
         if len == 0 {
             return Ok(true);
         }
@@ -801,7 +800,7 @@ impl<'a> PageDecoder<'a> {
         if !self.page.is_row_valid(row_id as usize) {
             return Ok(None);
         }
-        let len = PageRows::new(self.page).byte_len(row_id)?;
+        let len = self.page.byte_len(row_id)?;
         if output.len() < len as usize {
             return Err(FrseError::buffer_too_small(u64::from(len)));
         }

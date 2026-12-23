@@ -10,8 +10,8 @@ use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
-use crate::page::prune::{is_empty_range, strip_prefix_from_bounds};
 use crate::page::repr::{PageKind, SymbolPayloadView};
+use crate::util::bytes::{is_empty_range, strip_prefix_from_bounds};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 

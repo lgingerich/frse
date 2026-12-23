@@ -14,14 +14,14 @@ use super::framed::{
 use super::gather::{checked_next_offset, gather_whole_dict_ids, precompute_gather_offsets};
 use super::single_row::{
     GatherViewsSink, RowTargets, decode_framed_row_from_group, decode_lz_targets,
-    decode_radix_targets, decode_raw_targets,
+    decode_radix_targets, decode_raw_targets, make_german_view_padded,
 };
 use super::views::{
     ViewsOut, build_flat_dict_views, decode_constant_indices_views, decode_constant_range_views,
     decode_delta16_radix_views, decode_delta16_symbol_views, decode_direct_radix_views,
     decode_direct_raw_views, decode_direct_row_lz_views, decode_direct_symbol_views,
     decode_range_views_inline_scratch_with, decode_range_views_tiled, gather_dict_views_indices,
-    gather_dict_views_range, is_inline_only_o1, make_german_view_padded, measure_gather_views,
+    gather_dict_views_range, is_inline_only_o1, measure_gather_views,
 };
 use super::whole_dict::{DictBacking, FlatDictSlice, SmallDictTable};
 use super::{

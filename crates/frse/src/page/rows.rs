@@ -43,20 +43,7 @@ impl<'a> PageRows<'a> {
     /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= page.row_count()`.
     #[inline]
     pub fn byte_len(&self, row_id: u32) -> Result<u32, FrseError> {
-        if row_id >= self.page.row_count() {
-            return Err(FrseError::id_out_of_bounds(row_id));
-        }
-        if !self.page.is_row_valid(row_id as usize) {
-            return Ok(0);
-        }
-        match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                let dict_id = wd.ids_view()?.id_at(row_id as usize);
-                PageRows::new(wd.dict_page()).byte_len(dict_id)
-            }
-            PageKind::Constant(cp) => Ok(cp.value_span.len),
-            PageKind::Framed(fp) => Ok(fp.row_lens()?.value_at(row_id as usize)),
-        }
+        self.page.byte_len(row_id)
     }
 
     /// Write the uncompressed byte length of every row into `output[..row_count]` (`0` for `NULL`).
@@ -348,7 +335,7 @@ fn eq_framed_row_lz(
             &mut stack_buf,
         ));
     }
-    Ok(super::filter::with_decode_scratch(|buf| {
+    Ok(super::repr::with_decode_scratch(|buf| {
         if buf.len() < body_needle.len() {
             buf.resize(body_needle.len(), 0);
         }

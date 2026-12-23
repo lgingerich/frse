@@ -1,6 +1,5 @@
 use std::ops::ControlFlow;
 
-use super::views::{make_german_view_padded, make_inline_view_padded};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::errors::FrseError;
 use crate::page::layout::{ResidualLayout, SectionSpan};
@@ -12,6 +11,106 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::slop::SIMD_SLOP;
 use crate::util::wire::PACKED_GROUP_SIZE;
+
+/// Bitmasks selecting the `len` inline payload bytes (bits `32..32 + 8 * len`) of a little-endian
+/// 16-byte German-string view after shifting a 16-byte load left by 32 bits.
+const INLINE_VIEW_MASKS: [u128; 13] = [
+    0x0000_0000_0000_0000_0000_0000_0000_0000,
+    0x0000_0000_0000_0000_0000_00FF_0000_0000,
+    0x0000_0000_0000_0000_0000_FFFF_0000_0000,
+    0x0000_0000_0000_0000_00FF_FFFF_0000_0000,
+    0x0000_0000_0000_0000_FFFF_FFFF_0000_0000,
+    0x0000_0000_0000_00FF_FFFF_FFFF_0000_0000,
+    0x0000_0000_0000_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_0000_00FF_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_0000_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_00FF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0x0000_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+    0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
+];
+
+/// Build an inline (`len <= 12`) 16-byte little-endian German-string view without variable-length
+/// `memcpy` calls, using overlapping fixed-width loads.
+#[inline(always)]
+pub(super) fn make_inline_view_scalar(bytes: &[u8]) -> u128 {
+    let len = bytes.len();
+    if len == 0 {
+        return 0u128;
+    }
+    let len_u128 = u128::from(narrow::<u32, _>(len));
+    if len >= 8 {
+        let lo = u64::from_le_bytes(
+            *bytes
+                .first_chunk::<8>()
+                .expect("len >= 8 has an 8-byte head"),
+        );
+        let hi = u64::from_le_bytes(
+            *bytes[len - 8..]
+                .first_chunk::<8>()
+                .expect("len >= 8 has an 8-byte tail"),
+        );
+        let payload = u128::from(lo) | (u128::from(hi) << ((len - 8) * 8));
+        len_u128 | (payload << 32)
+    } else if len >= 4 {
+        let lo = u32::from_le_bytes(
+            *bytes
+                .first_chunk::<4>()
+                .expect("len >= 4 has a 4-byte head"),
+        );
+        let hi = u32::from_le_bytes(
+            *bytes[len - 4..]
+                .first_chunk::<4>()
+                .expect("len >= 4 has a 4-byte tail"),
+        );
+        let payload = u64::from(lo) | (u64::from(hi) << ((len - 4) * 8));
+        len_u128 | (u128::from(payload) << 32)
+    } else {
+        let mid = len >> 1;
+        let payload = u32::from(bytes[0])
+            | (u32::from(bytes[mid]) << (mid * 8))
+            | (u32::from(bytes[len - 1]) << ((len - 1) * 8));
+        len_u128 | (u128::from(payload) << 32)
+    }
+}
+
+/// Build an inline (`len <= 12`) 16-byte little-endian German-string view from `buf[start..start +
+/// len]` without branches on `len` or `memcpy` whenever `buf` has `>= 16 B` available from `start`
+/// (always true on `SIMD_SLOP`-padded decode buffers), falling back cleanly on an unpadded tail.
+#[inline(always)]
+pub(super) fn make_inline_view_padded(buf: &[u8], start: usize, len: usize) -> u128 {
+    if let Some(chunk16) = buf.get(start..).and_then(|s| s.first_chunk::<16>()) {
+        let word = u128::from_le_bytes(*chunk16);
+        u128::from(narrow::<u32, _>(len)) | ((word << 32) & INLINE_VIEW_MASKS[len])
+    } else {
+        make_inline_view_scalar(&buf[start..start + len])
+    }
+}
+
+#[inline(always)]
+pub(super) fn make_german_view_padded(
+    buf: &[u8],
+    start: usize,
+    len: usize,
+    buffer_id: u32,
+    offset: u32,
+) -> (u128, bool) {
+    if len <= 12 {
+        (make_inline_view_padded(buf, start, len), false)
+    } else {
+        let len_u32: u32 = narrow(len);
+        let prefix = u32::from_le_bytes(
+            *buf[start..]
+                .first_chunk::<4>()
+                .expect("outlined German-string row has len > 12 >= 4"),
+        );
+        let view = u128::from(len_u32)
+            | (u128::from(prefix) << 32)
+            | (u128::from(buffer_id) << 64)
+            | (u128::from(offset) << 96);
+        (view, true)
+    }
+}
 
 // ================================================================================================
 // Shared single-row (`O(|row_i|)`) & gather row-from-group reconstruction

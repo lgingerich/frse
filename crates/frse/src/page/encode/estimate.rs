@@ -9,13 +9,13 @@
 //!   (`visit_strided_rows` + `LongRowTiler`) and runs at most one out-of-sample `Symbol` probe
 //!   against `DeferredRadix` and `Raw`.
 
-use super::PageEncodeScratch;
 use super::inspect::AnchorSample;
 use super::plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block, plan_block_scaled};
 use super::residual::{
     ROW_LZ_DICT_MAX_BUDGET, ROW_LZ_OVER_SYMBOL_MAX_PCT, RadixCountScale, estimate_best_radix_count,
     row_lz_admits_rows,
 };
+use super::scratch::PageEncodeScratch;
 use super::wire_cost::{
     self, COMPACT_ANCHOR_MIN_BYTES, FramedPrefixSpec, FramedSectionSpec,
     delta16_const_prefix_worthwhile, effective_block_config, for_each_delta16_group_row_stripped,

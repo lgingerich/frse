@@ -1509,7 +1509,8 @@ mod tests {
 
     #[test]
     fn tier0_and_post_dedup_reject_high_distinct_bimodal_with_giant_outlier() {
-        use super::super::{WholeDictScratch, deduplicate_whole_dictionary_rows};
+        use super::super::deduplicate_whole_dictionary_rows;
+        use super::super::scratch::WholeDictScratch;
 
         let config = CodecConfig::default();
         // ~93% distinct short rows (~20 B) + a single 600 KB outlier blob (LoDa class).
