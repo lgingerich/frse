@@ -150,7 +150,7 @@ fn skeleton_decode_row_simd_all_length_boundaries() {
         assert!(skeleton.matches_row(&row, &alphabet));
 
         let mut packed = Vec::new();
-        skeleton.encode(&row, &alphabet, &mut packed);
+        assert!(skeleton.try_encode_row(&row, &alphabet, &mut packed));
         packed.resize(packed.len() + 32, 0);
 
         // Both padded target (64B) and exact unpadded target (total_len) must decode bit-exact.
@@ -554,7 +554,7 @@ fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
         &sk_src,
         Alphabet16::WIRE_LEN + sk.wire_len(),
         |r| sk.matches_row(r, &hex),
-        |r, o| sk.encode(r, &hex, o),
+        |r, o| assert!(sk.try_encode_row(r, &hex, o)),
         |r, s| sk.try_encode_row(r, &hex, s),
         |r, s| sk.try_encode_row(r, &hex, s),
     );
@@ -699,7 +699,7 @@ fn skeleton_decode_simd_covers_all_64_var_positions_and_constants() {
             }
             let sk = SkeletonTemplate::from_parts(narrow(total_len), tpl, cm);
             let mut packed = Vec::new();
-            sk.encode(&row, &hex, &mut packed);
+            assert!(sk.try_encode_row(&row, &hex, &mut packed));
             let mut packed_padded = packed.clone();
             packed_padded.resize(packed.len() + 32, 0);
 

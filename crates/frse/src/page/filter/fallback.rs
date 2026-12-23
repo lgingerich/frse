@@ -12,7 +12,7 @@ use crate::page::decode::{
     FramedTileScratch, RangeOut, decode_framed_range_with_scratch, decode_indices_framed,
     scan_clean_direct_radix_const_len,
 };
-use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
+use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::page::repr::{GroupLens, PageValidity, RawPayloadView, SymbolPayloadView};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::slop::{SIMD_SLOP, simd_level};
@@ -446,36 +446,12 @@ impl FramedScan<'_> {
     fn push_sparse_group<S: Simd>(
         self,
         simd: S,
-        (lens, g, out_idx, group_bytes, mut cand, strip_cp): (
-            IndexedPackedU32<'_>,
-            usize,
-            u32,
-            usize,
-            u64,
-            bool,
-        ),
+        (lens, g, out_idx, mut cand, strip_cp): (IndexedPackedU32<'_>, usize, u32, u64, bool),
         bufs: &mut FallbackBuffers,
         out: &mut [u64],
         pred: &mut impl FnMut(&[u8]) -> bool,
     ) -> Result<(), FrseError> {
         let base_row = g * PACKED_GROUP_SIZE;
-        if group_bytes <= FILTER_TILE_BYTES_MAX {
-            let add_rows = cand.count_ones() as usize;
-            if !bufs.sparse_ids.is_empty()
-                && (bufs.sparse_ids.len() + add_rows > SPARSE_BATCH_ROWS_MAX
-                    || bufs.sparse_bytes as usize + group_bytes > FILTER_TILE_BYTES_MAX)
-            {
-                self.flush_sparse_batch(simd, strip_cp, bufs, out, pred)?;
-            }
-            while cand != 0 {
-                let lane = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                bufs.sparse_ids.push(narrow(base_row + lane));
-                bufs.sparse_meta.push((out_idx, narrow(lane)));
-            }
-            bufs.sparse_bytes += narrow::<u32, _>(group_bytes);
-            return Ok(());
-        }
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let _ = lens.unpack_group(g, &mut rlen_buf);
         while cand != 0 {
@@ -493,79 +469,6 @@ impl FramedScan<'_> {
             bufs.sparse_meta.push((out_idx, narrow(lane)));
             bufs.sparse_bytes = bufs.sparse_bytes.saturating_add(rlen);
         }
-        Ok(())
-    }
-
-    /// Decode a dense group whose total bytes exceed `FILTER_TILE_BYTES_MAX` in 16-row quarters
-    /// (`DELTA16_GROUP_SIZE`-aligned) using contiguous `decode_framed_range_with_scratch`.
-    fn scan_dense_large_group<S: Simd>(
-        self,
-        simd: S,
-        (sym_table, strip_cp, lens, g, out_idx, cand): (
-            Option<&SymbolTable>,
-            bool,
-            IndexedPackedU32<'_>,
-            usize,
-            usize,
-            u64,
-        ),
-        bufs: &mut FallbackBuffers,
-        out: &mut [u64],
-        pred: &mut impl FnMut(&[u8]) -> bool,
-    ) -> Result<(), FrseError> {
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let glen = lens.unpack_group(g, &mut rlen_buf);
-        let base_row = g * PACKED_GROUP_SIZE;
-        let mut bits = 0u64;
-        let mut q_start = 0usize;
-        while q_start < glen {
-            let q_len = (glen - q_start).min(DELTA16_GROUP_SIZE);
-            let mut q_cand = (cand >> q_start) & ((1u64 << q_len) - 1);
-            if q_cand != 0 {
-                let q_bytes: usize = rlen_buf[q_start..q_start + q_len]
-                    .iter()
-                    .map(|&l| l as usize)
-                    .sum();
-                bufs.tile_offs.resize(q_len + 1, 0);
-                bufs.tile_offs[0] = 0;
-                let need = q_bytes + SIMD_SLOP;
-                if bufs.tile_buf.len() < need {
-                    bufs.tile_buf.resize(need, 0);
-                }
-                let row_start = base_row + q_start;
-                decode_framed_range_with_scratch(
-                    self.fp,
-                    narrow(row_start)..narrow(row_start + q_len),
-                    RangeOut {
-                        output: &mut bufs.tile_buf,
-                        row_offsets: &mut bufs.tile_offs,
-                    },
-                    &mut bufs.decode_scratch,
-                    sym_table,
-                    strip_cp,
-                )?;
-                let tile_buf = &bufs.tile_buf;
-                let tile_offs = &bufs.tile_offs;
-                bits |= simd.vectorize(
-                    #[inline(always)]
-                    || {
-                        let mut q_bits = 0u64;
-                        while q_cand != 0 {
-                            let off = q_cand.trailing_zeros() as usize;
-                            q_cand &= q_cand - 1;
-                            let s = tile_offs[off] as usize;
-                            let e = tile_offs[off + 1] as usize;
-                            if pred(&tile_buf[s..e]) {
-                                q_bits |= 1u64 << (q_start + off);
-                            }
-                        }
-                        q_bits
-                    },
-                );
-            }
-            q_start += DELTA16_GROUP_SIZE;
-        }
-        out[out_idx] = bits;
         Ok(())
     }
 
@@ -720,11 +623,7 @@ impl FramedScan<'_> {
                     continue;
                 }
                 self.flush_dense_tile(simd, sym_cfg, bufs, out, &mut pred)?;
-                if is_dense && group_bytes <= FILTER_TILE_BYTES_MAX * 8 {
-                    self.flush_sparse_batch(simd, strip_cp, bufs, out, &mut pred)?;
-                    let cfg = (sym_table, strip_cp, lens, g, out_idx, cand);
-                    self.scan_dense_large_group(simd, cfg, bufs, out, &mut pred)?;
-                } else if let Some((table, sym_view)) = direct_sym {
+                if let Some((table, sym_view)) = direct_sym {
                     let gcfg = (lens, rlen_unpacked, &mut rlen_buf, g, cand);
                     out[out_idx] = self.scan_sparse_direct_symbol_group(
                         simd,
@@ -734,7 +633,7 @@ impl FramedScan<'_> {
                         &mut pred,
                     );
                 } else {
-                    let scfg = (lens, g, narrow(out_idx), group_bytes, cand, strip_cp);
+                    let scfg = (lens, g, narrow(out_idx), cand, strip_cp);
                     self.push_sparse_group(simd, scfg, bufs, out, &mut pred)?;
                 }
             }
@@ -902,7 +801,7 @@ impl FramedScan<'_> {
     // Zero-copy `Direct + Raw` (`cp.is_empty()`) scanners
     // ============================================================================================
 
-    fn scan_raw_const_len(
+    pub(super) fn scan_raw_const_len(
         self,
         data: &[u8],
         step: usize,
@@ -945,17 +844,6 @@ impl FramedScan<'_> {
         }
     }
 
-    #[inline]
-    pub(super) fn scan_raw_const_len_pred(
-        self,
-        data: &[u8],
-        step: usize,
-        out: &mut [u64],
-        mut pred: impl FnMut(&[u8]) -> bool,
-    ) {
-        self.scan_raw_const_len(data, step, out, &mut pred);
-    }
-
     pub(super) fn scan_raw_var_len_pred(
         self,
         lens: IndexedPackedU32<'_>,
@@ -973,51 +861,17 @@ impl FramedScan<'_> {
             }
             let _ = raw_view.unpack_group_offsets(g, lens, None, &mut gbuf, &mut offs);
             let mut bits = 0u64;
-            if active == u64::MAX {
-                for lane in 0..PACKED_GROUP_SIZE {
-                    if len_range.matches(gbuf.rlens[lane])
-                        && pred(&raw_view.data[offs[lane]..offs[lane + 1]])
-                    {
-                        bits |= 1u64 << lane;
-                    }
-                }
-            } else {
-                while active != 0 {
-                    let lane = active.trailing_zeros() as usize;
-                    active &= active - 1;
-                    if len_range.matches(gbuf.rlens[lane])
-                        && pred(&raw_view.data[offs[lane]..offs[lane + 1]])
-                    {
-                        bits |= 1u64 << lane;
-                    }
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                if len_range.matches(gbuf.rlens[lane])
+                    && pred(&raw_view.data[offs[lane]..offs[lane + 1]])
+                {
+                    bits |= 1u64 << lane;
                 }
             }
             *out_word = bits;
         }
-    }
-
-    pub(super) fn try_filter_direct_raw_nocp(
-        self,
-        len_range: LenRange,
-        out: &mut [u64],
-        mut pred: impl FnMut(&[u8]) -> bool,
-    ) -> Result<bool, FrseError> {
-        let ResidualLayout::Raw { payload } = self.fp.layout.residuals else {
-            return Ok(false);
-        };
-        if self.fp.delta16_prefix_lens()?.is_some() || !self.fp.const_prefix().is_empty() {
-            return Ok(false);
-        }
-        let lens = self.fp.row_lens()?;
-        let raw_view = self.fp.raw_view(payload)?;
-        if let Some(const_len) = lens.constant_value() {
-            if len_range.matches(const_len) {
-                self.scan_raw_const_len(raw_view.data, const_len as usize, out, &mut pred);
-            }
-            return Ok(true);
-        }
-        self.scan_raw_var_len_pred(lens, raw_view, len_range, out, pred);
-        Ok(true)
     }
 }
 

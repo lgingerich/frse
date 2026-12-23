@@ -11,8 +11,8 @@ mod encode;
 mod query;
 
 pub(crate) use decode::{
-    NibbleSimdRegisters, Radix64SimdRegisters, Radix64Unpack, SkeletonSimdRegisters,
-    decode_nibble16_scalar, decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
+    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
+    decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 pub(crate) use encode::{
     DirectPforSink, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforCounted, PforSizes,

@@ -10,8 +10,7 @@ mod fixed_stride;
 pub(in crate::page::filter) use contains::can_use_direct_radix_contains;
 use contains::unpack_direct_radix_res_lens;
 use fixed_stride::{
-    scan_fixed_stride_ambiguous_ci_groups, scan_fixed_stride_eq_groups, scan_fixed_stride_group_eq,
-    scan_fixed_stride_probe_groups, try_scan_fixed_stride_affix_u16,
+    scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups, try_scan_fixed_stride_affix_u16,
 };
 
 use std::ops::Bound;
@@ -102,20 +101,70 @@ pub(in crate::page::filter) enum TryPackCi {
     AmbiguousCase,
 }
 
-pub(in crate::page::filter) fn try_pack_radix_eq_needle(
+#[inline]
+fn try_pack_alphabet<const N: usize, const IGNORE_ASCII_CASE: bool>(
+    alphabet: &Alphabet<N>,
+    needle: &[u8],
+    folded: &mut Vec<u8>,
+    packed: &mut Vec<u8>,
+) -> TryPackCi
+where
+    Alphabet<N>: PackedAlphabet,
+{
+    if !IGNORE_ASCII_CASE {
+        if alphabet.try_pack_needle(needle, packed) {
+            TryPackCi::Packed
+        } else {
+            TryPackCi::Impossible
+        }
+    } else if alphabet.try_fold_ascii_ci(needle, folded) {
+        let ok = alphabet.try_pack_needle(folded, packed);
+        assert!(ok, "try_fold_ascii_ci guarantees alphabet coverage");
+        TryPackCi::Packed
+    } else if !alphabet_covers_ci(alphabet, needle) {
+        TryPackCi::Impossible
+    } else {
+        TryPackCi::AmbiguousCase
+    }
+}
+
+pub(in crate::page::filter) fn try_pack_radix_eq_needle<const IGNORE_ASCII_CASE: bool>(
     meta: &ParsedRadixMeta,
     needle: &[u8],
     packed: &mut Vec<u8>,
-) -> bool {
+) -> TryPackCi {
     packed.clear();
+    let mut folded = Vec::new();
     match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => alphabet.try_pack_needle(needle, packed),
-        ParsedRadixMeta::Radix64 { alphabet } => alphabet.try_pack_needle(needle, packed),
+        ParsedRadixMeta::Nibble16 { alphabet } => {
+            try_pack_alphabet::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded, packed)
+        }
+        ParsedRadixMeta::Radix64 { alphabet } => {
+            try_pack_alphabet::<64, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded, packed)
+        }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            skeleton.matches_row(needle, alphabet) && {
-                skeleton.encode(needle, alphabet, packed);
-                true
+            if needle.len() != usize::from(skeleton.total_len()) {
+                return TryPackCi::Impossible;
             }
+            let tmpl = skeleton.template_bytes();
+            let mut vars = [0u8; 64];
+            let mut vcount = 0usize;
+            for (pos, &nb) in needle.iter().enumerate() {
+                if skeleton.is_constant_pos(pos) {
+                    if !bytes_eq(&[tmpl[pos]], &[nb], IGNORE_ASCII_CASE) {
+                        return TryPackCi::Impossible;
+                    }
+                } else {
+                    vars[vcount] = nb;
+                    vcount += 1;
+                }
+            }
+            try_pack_alphabet::<16, IGNORE_ASCII_CASE>(
+                alphabet,
+                &vars[..vcount],
+                &mut folded,
+                packed,
+            )
         }
     }
 }
@@ -126,27 +175,6 @@ pub(super) fn alphabet_covers_ci<const N: usize>(alphabet: &Alphabet<N>, needle:
         inv[usize::from(b)] != NO_DIGIT
             || (b.is_ascii_alphabetic() && inv[usize::from(b ^ 0x20)] != NO_DIGIT)
     })
-}
-
-#[inline]
-fn try_pack_alphabet_ci<const N: usize>(
-    alphabet: &Alphabet<N>,
-    needle: &[u8],
-    folded: &mut Vec<u8>,
-    packed: &mut Vec<u8>,
-) -> TryPackCi
-where
-    Alphabet<N>: PackedAlphabet,
-{
-    if alphabet.try_fold_ascii_ci(needle, folded) {
-        let ok = alphabet.try_pack_needle(folded, packed);
-        assert!(ok, "try_fold_ascii_ci guarantees alphabet coverage");
-        TryPackCi::Packed
-    } else if !alphabet_covers_ci(alphabet, needle) {
-        TryPackCi::Impossible
-    } else {
-        TryPackCi::AmbiguousCase
-    }
 }
 
 #[inline]
@@ -161,43 +189,6 @@ pub(super) fn fold_alphabet_needle<'a, const N: usize, const IGNORE_ASCII_CASE: 
         Some(folded.as_slice())
     } else {
         None
-    }
-}
-
-pub(in crate::page::filter) fn try_pack_radix_eq_needle_ci(
-    meta: &ParsedRadixMeta,
-    needle: &[u8],
-    packed: &mut Vec<u8>,
-) -> TryPackCi {
-    packed.clear();
-    let mut folded = Vec::new();
-    match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => {
-            try_pack_alphabet_ci(alphabet, needle, &mut folded, packed)
-        }
-        ParsedRadixMeta::Radix64 { alphabet } => {
-            try_pack_alphabet_ci(alphabet, needle, &mut folded, packed)
-        }
-        ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-            let total_len = usize::from(skeleton.total_len());
-            if needle.len() != total_len {
-                return TryPackCi::Impossible;
-            }
-            let tmpl = skeleton.template_bytes();
-            let mut vars = [0u8; 64];
-            let mut vcount = 0usize;
-            for (pos, &nb) in needle.iter().enumerate() {
-                if skeleton.is_constant_pos(pos) {
-                    if !tmpl[pos].eq_ignore_ascii_case(&nb) {
-                        return TryPackCi::Impossible;
-                    }
-                } else {
-                    vars[vcount] = nb;
-                    vcount += 1;
-                }
-            }
-            try_pack_alphabet_ci(alphabet, &vars[..vcount], &mut folded, packed)
-        }
     }
 }
 
@@ -388,8 +379,17 @@ impl FramedScan<'_> {
                         && ctx.exceptions.is_none_or(|e| e.group_mask(g) == 0) =>
                 {
                     let base = ctx.radix_view.group_packed_offset(g);
-                    *out_word =
-                        scan_fixed_stride_group_eq(ctx.radix_view.payload, base, active, packed);
+                    let step = packed.len();
+                    let (mut mask, mut bits) = (active, 0u64);
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let off = base + lane * step;
+                        if fast_slice_eq(&ctx.radix_view.payload[off..off + step], packed) {
+                            bits |= 1u64 << lane;
+                        }
+                    }
+                    *out_word = bits;
                     continue;
                 }
                 GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
@@ -471,11 +471,16 @@ impl FramedScan<'_> {
             }
             let res_len = (const_len - ctx.cp_len()) as usize;
             let step = ctx.meta.packed_len_for_clean_row(res_len);
-            scan_fixed_stride_ambiguous_ci_groups(
+            scan_fixed_stride_probe_groups::<false>(
                 self,
                 ctx,
-                (&probe, step, res_len, body_needle),
+                &probe,
+                (step, res_len),
                 out,
+                |row| {
+                    ctx.meta
+                        .clean_row_starts_with_case::<true>(row, body_needle)
+                },
             );
             return;
         }
@@ -500,11 +505,9 @@ impl FramedScan<'_> {
                 |s| &s.packed_needle,
                 |packed| {
                     let state = if ignore_ascii_case {
-                        try_pack_radix_eq_needle_ci(ctx.meta, body_needle, packed)
-                    } else if try_pack_radix_eq_needle(ctx.meta, body_needle, packed) {
-                        TryPackCi::Packed
+                        try_pack_radix_eq_needle::<true>(ctx.meta, body_needle, packed)
                     } else {
-                        TryPackCi::Impossible
+                        try_pack_radix_eq_needle::<false>(ctx.meta, body_needle, packed)
                     };
                     match state {
                         TryPackCi::Packed => {

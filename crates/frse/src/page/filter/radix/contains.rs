@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use fearless_simd::{Simd, dispatch, prelude::*, u8x16};
+use fearless_simd::{Simd, dispatch};
 
 use super::fixed_stride::{
     clean_radix_const_res_len, scan_fixed_stride_groups_with, scan_fixed_stride_groups_with_simd,
@@ -8,17 +8,15 @@ use super::fixed_stride::{
 };
 use super::{alphabet_covers_ci, fill_cp_res_lens, fold_alphabet_needle, unpack_radix_cp_spans};
 use crate::codecs::radix::{
-    Alphabet64, NibbleNeedleSimd, NibbleSimdRegisters, Radix64NeedleSimd, Radix64SimdRegisters,
-    Radix64Unpack, SkeletonContainsPlan, decode_nibble16_simd, decode_radix64_simd,
-    nibble16_compressed_contains_simd,
+    Alphabet64, NibbleNeedleSimd, Radix64NeedleSimd, Radix64SimdRegisters, SkeletonContainsPlan,
+    decode_radix64_simd, nibble16_compressed_contains_simd,
 };
 use crate::errors::FrseError;
 use crate::page::filter::scan::{
     FramedScan, LenRange, has_prefix_needle_overlap, with_query_scratch,
 };
 use crate::page::repr::{ParsedRadixMeta, RadixGroupCtx};
-use crate::util::bitmap::pack_mask64_u8x16;
-use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner};
+use crate::util::bytes::PreparedSubstring;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::slop::{SIMD_SLOP, simd_level};
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -91,7 +89,7 @@ fn decode_radix64_lanes_into_buf<S: Simd>(
     alphabet: &Alphabet64,
     mut active: u64,
     mut lane_span: impl FnMut(usize) -> (usize, usize, usize),
-    (row_spans, group_buf): (&mut [(u8, usize, usize); PACKED_GROUP_SIZE], &mut Vec<u8>),
+    (row_spans, group_buf): (&mut [(u8, usize, usize); PACKED_GROUP_SIZE], &mut [u8]),
 ) -> (usize, usize) {
     let (mut count, mut total_len) = (0usize, 0usize);
     while active != 0 {
@@ -100,9 +98,6 @@ fn decode_radix64_lanes_into_buf<S: Simd>(
         let (rlen, ps, pe) = lane_span(lane);
         if ps >= pe {
             continue;
-        }
-        if group_buf.len() < total_len + rlen + SIMD_SLOP {
-            group_buf.resize(total_len + rlen + SIMD_SLOP, 0);
         }
         decode_radix64_simd(
             payload,
@@ -133,7 +128,6 @@ struct FlatConstLenRange<'a> {
     padded_payload: &'a [u8],
     g_start: u32,
     base_row: u32,
-    num_rows: u32,
 }
 
 impl FramedScan<'_> {
@@ -162,7 +156,6 @@ impl FramedScan<'_> {
             padded_payload,
             g_start: narrow(g_start),
             base_row: narrow(base_row),
-            num_rows: narrow(num_rows),
         })
     }
 
@@ -304,51 +297,6 @@ impl FramedScan<'_> {
         );
     }
 
-    fn filter_contains_direct_nibble16_ci_decode(
-        self,
-        ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
-        (min_len, clean_const): (u32, Option<(usize, usize)>),
-        (alphabet, needle): (&crate::codecs::radix::Alphabet16, &[u8]),
-        out: &mut [u64],
-    ) {
-        let finder = PreparedSubstring::<true>::new(needle);
-        dispatch!(simd_level(), simd => {
-            let regs = NibbleSimdRegisters::load(simd, alphabet);
-            let scanner = finder.scanner(simd);
-            let mut row_buf = Vec::new();
-            if let Some((res_len, step)) = clean_const {
-                if res_len < needle.len() {
-                    return;
-                }
-                row_buf.resize(res_len + 32, 0);
-                scan_fixed_stride_groups_with_simd(simd, self, ctx, step, out, |row| {
-                    decode_nibble16_simd(simd, row, res_len, regs, &mut row_buf);
-                    scanner.contains(&row_buf[..res_len])
-                });
-            } else {
-                self.scan_direct_radix_clean_rows_simd(
-                    simd,
-                    (ctx, lens, min_len),
-                    out,
-                    |rlen, (ps, _pe)| {
-                        if row_buf.len() < rlen + 32 {
-                            row_buf.resize(rlen + 32, 0);
-                        }
-                        decode_nibble16_simd(
-                            simd,
-                            &ctx.radix_view.payload[ps..],
-                            rlen,
-                            regs,
-                            &mut row_buf,
-                        );
-                        scanner.contains(&row_buf[..rlen])
-                    },
-                );
-            }
-        });
-    }
-
     fn filter_contains_direct_nibble16<const IGNORE_ASCII_CASE: bool>(
         self,
         ctx: RadixGroupCtx<'_>,
@@ -356,7 +304,7 @@ impl FramedScan<'_> {
         min_len: u32,
         needle: &[u8],
         out: &mut [u64],
-    ) {
+    ) -> bool {
         let ParsedRadixMeta::Nibble16 { alphabet } = ctx.meta else {
             unreachable!("filter_contains_direct_nibble16 requires Nibble16");
         };
@@ -367,7 +315,7 @@ impl FramedScan<'_> {
         {
             if let Some((res_len, step)) = clean_const {
                 if res_len < target.len() {
-                    return;
+                    return true;
                 }
                 dispatch!(simd_level(), simd => {
                     let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
@@ -392,7 +340,7 @@ impl FramedScan<'_> {
                         });
                     }
                 });
-                return;
+                return true;
             }
             dispatch!(simd_level(), simd => {
                 let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
@@ -412,14 +360,9 @@ impl FramedScan<'_> {
                     },
                 );
             });
-        } else if IGNORE_ASCII_CASE && alphabet_covers_ci(alphabet, needle) {
-            self.filter_contains_direct_nibble16_ci_decode(
-                ctx,
-                lens,
-                (min_len, clean_const),
-                (alphabet, needle),
-                out,
-            );
+            true
+        } else {
+            !(IGNORE_ASCII_CASE && alphabet_covers_ci(alphabet, needle))
         }
     }
 
@@ -468,159 +411,6 @@ impl FramedScan<'_> {
         );
     }
 
-    /// Register-only 6-bit digit SIMD scan for 2-byte needles on clean `res_len % 4 == 0` `Radix64`
-    /// pages (exact 2-digit match with zero false positives).
-    fn scan_radix64_len2_flat_const_len(
-        self,
-        ctx: RadixGroupCtx<'_>,
-        (res_len, step): (usize, usize),
-        (alphabet, target, finder): (&Alphabet64, &[u8], PreparedSubstring<'_, false>),
-        out: &mut [u64],
-    ) {
-        let Some(flat) = self.flat_const_len_range(ctx, step) else {
-            return;
-        };
-        let d0_byte = alphabet.inverse()[usize::from(target[0])];
-        let d1_byte = alphabet.inverse()[usize::from(target[1])];
-        let res_len_div = FastDivU32::new(narrow(res_len));
-        with_query_scratch(
-            |s| &s.decode_buf,
-            |row_buf| {
-                let need = res_len + SIMD_SLOP;
-                if row_buf.len() < need {
-                    row_buf.resize(need, 0);
-                }
-                dispatch!(simd_level(), simd => {
-                    self.scan_radix64_len2_flat_const_len_simd(
-                        simd,
-                        (flat, res_len, step),
-                        (d0_byte, d1_byte, res_len_div),
-                        (alphabet, &finder.scanner(simd), row_buf),
-                        out,
-                    );
-                });
-            },
-        );
-    }
-
-    #[inline(always)]
-    fn scan_radix64_len2_flat_const_len_simd<S: Simd>(
-        self,
-        simd: S,
-        (flat, res_len, step): (FlatConstLenRange<'_>, usize, usize),
-        (d0_byte, d1_byte, res_len_div): (u8, u8, FastDivU32),
-        (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
-        out: &mut [u64],
-    ) {
-        assert!(
-            res_len.is_multiple_of(4),
-            "len2 digit scan requires res_len % 4 == 0 (no inter-row padding digits)"
-        );
-        let payload = flat.payload;
-        let unpack = Radix64Unpack::new(simd);
-        let vd0 = u8x16::splat(simd, d0_byte);
-        let vd1 = u8x16::splat(simd, d1_byte);
-        let mut p = 0usize;
-        if payload.len() >= 64 {
-            let mut c0 = unpack.indices(&payload[0..16]);
-            // 12 packed bytes = 16 6-bit digits (`unpack.indices` loads 16 B = 12 real + 4 lookahead);
-            // 4 steps cover 48 B = 64 digits, and `c4` supplies the 1-digit lookahead for `c3` while
-            // carrying over as next iteration's `c0`.
-            while p + 64 <= payload.len() {
-                let c1 = unpack.indices(&payload[p + 12..p + 28]);
-                let c2 = unpack.indices(&payload[p + 24..p + 40]);
-                let c3 = unpack.indices(&payload[p + 36..p + 52]);
-                let c4 = unpack.indices(&payload[p + 48..p + 64]);
-                let m0 = c0.simd_eq(vd0) & c0.slide::<1>(c1).simd_eq(vd1);
-                let m1 = c1.simd_eq(vd0) & c1.slide::<1>(c2).simd_eq(vd1);
-                let m2 = c2.simd_eq(vd0) & c2.slide::<1>(c3).simd_eq(vd1);
-                let m3 = c3.simd_eq(vd0) & c3.slide::<1>(c4).simd_eq(vd1);
-                if ((m0 | m1) | (m2 | m3)).any_true() {
-                    let mask = pack_mask64_u8x16(simd, m0, m1, m2, m3);
-                    self.verify_radix64_digit_block(
-                        simd,
-                        (flat, (p / 3) * 4, res_len, step),
-                        (mask, res_len_div),
-                        (alphabet, scanner, row_buf),
-                        out,
-                    );
-                }
-                c0 = c4;
-                p += 48;
-            }
-        }
-        let tail_start_row = res_len_div.div_usize((p / 3) * 4);
-        let num_rows = flat.num_rows as usize;
-        if tail_start_row < num_rows {
-            let base_row = flat.base_row as usize;
-            let g_start = flat.g_start as usize;
-            let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
-            for local_row in tail_start_row..num_rows {
-                let row_idx = base_row + local_row;
-                let g = row_idx / PACKED_GROUP_SIZE;
-                let lane = row_idx % PACKED_GROUP_SIZE;
-                if ((self.active_word(g) >> lane) & 1) == 0 {
-                    continue;
-                }
-                let s = local_row * step;
-                decode_radix64_simd(
-                    flat.padded_payload,
-                    s..s + step,
-                    res_len,
-                    r64_regs,
-                    alphabet,
-                    row_buf,
-                );
-                if scanner.contains(&row_buf[..res_len]) {
-                    out[g - g_start] |= 1u64 << lane;
-                }
-            }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn verify_radix64_digit_block<S: Simd>(
-        self,
-        simd: S,
-        (flat, base_digit, res_len, step): (FlatConstLenRange<'_>, usize, usize, usize),
-        (mut bits, res_len_div): (u64, FastDivU32),
-        (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
-        out: &mut [u64],
-    ) {
-        let payload = flat.padded_payload;
-        let base_row = flat.base_row as usize;
-        let g_start = flat.g_start as usize;
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                let r64_regs = Radix64SimdRegisters::load(simd, alphabet);
-                let mut last_row: Option<usize> = None;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let digit_idx = base_digit + bit;
-                    let local_row = res_len_div.div_usize(digit_idx);
-                    if last_row == Some(local_row) {
-                        continue;
-                    }
-                    last_row = Some(local_row);
-                    let row_idx = base_row + local_row;
-                    let g = row_idx / PACKED_GROUP_SIZE;
-                    let lane = row_idx % PACKED_GROUP_SIZE;
-                    if ((self.active_word(g) >> lane) & 1) == 0 {
-                        continue;
-                    }
-                    let s = local_row * step;
-                    decode_radix64_simd(payload, s..s + step, res_len, r64_regs, alphabet, row_buf);
-                    if scanner.contains(&row_buf[..res_len]) {
-                        out[g - g_start] |= 1u64 << lane;
-                    }
-                }
-            },
-        );
-    }
-
     fn filter_contains_direct_radix64<const IGNORE_ASCII_CASE: bool>(
         self,
         ctx: RadixGroupCtx<'_>,
@@ -651,29 +441,10 @@ impl FramedScan<'_> {
                     );
                     return;
                 }
-                if target.len() == 2
-                    && res_len.is_multiple_of(4)
-                    && self.scope.selection_mask.is_none()
-                {
-                    self.scan_radix64_len2_flat_const_len(
-                        ctx,
-                        (res_len, step),
-                        (alphabet, target, finder),
-                        out,
-                    );
-                    return;
-                }
-                self.scan_radix64_simd_contains_tiled(
-                    (ctx, lens),
-                    (Some((res_len, step)), min_len),
-                    (alphabet, finder),
-                    out,
-                );
-                return;
             }
             self.scan_radix64_simd_contains_tiled(
                 (ctx, lens),
-                (None, min_len),
+                (clean_const, min_len),
                 (alphabet, finder),
                 out,
             );
@@ -725,8 +496,19 @@ impl FramedScan<'_> {
                                 let lane = active.trailing_zeros() as usize;
                                 active &= active - 1;
                                 let ps = base + lane * step;
-                                decode_radix64_simd(payload, ps..ps + step, res_len, r64_regs, alphabet, &mut group_buf[total_len..]);
-                                row_spans[count] = (u8::try_from(lane).expect("lane < 64"), total_len, total_len + res_len);
+                                decode_radix64_simd(
+                                    payload,
+                                    ps..ps + step,
+                                    res_len,
+                                    r64_regs,
+                                    alphabet,
+                                    &mut group_buf[total_len..],
+                                );
+                                row_spans[count] = (
+                                    u8::try_from(lane).expect("lane < 64"),
+                                    total_len,
+                                    total_len + res_len,
+                                );
                                 count += 1;
                                 total_len += res_len;
                             }
@@ -747,6 +529,10 @@ impl FramedScan<'_> {
                         if active == 0 {
                             continue;
                         }
+                        let need = lr[..glen].iter().map(|&l| l as usize).sum::<usize>() + SIMD_SLOP;
+                        if group_buf.len() < need {
+                            group_buf.resize(need, 0);
+                        }
                         ctx.compute_group_spans(g, lr, &mut rspans);
                         let (count, total_len) = decode_radix64_lanes_into_buf(
                             payload,
@@ -754,7 +540,7 @@ impl FramedScan<'_> {
                             alphabet,
                             active,
                             |l| (lr[l] as usize, rspans[l].0 as usize, rspans[l].1 as usize),
-                            (&mut row_spans, group_buf),
+                            (&mut row_spans, group_buf.as_mut_slice()),
                         );
                         *out_word = scan_tiled_group_contains(group_buf, total_len, min_len as usize, &row_spans[..count], |s| scanner.find(s));
                     }
@@ -911,20 +697,21 @@ impl FramedScan<'_> {
         min_len: u32,
         needle: &[u8],
         out: &mut [u64],
-    ) {
+    ) -> bool {
         match ctx.meta {
-            ParsedRadixMeta::Nibble16 { .. } => {
-                self.filter_contains_direct_nibble16::<IGNORE_ASCII_CASE>(
+            ParsedRadixMeta::Nibble16 { .. } => self
+                .filter_contains_direct_nibble16::<IGNORE_ASCII_CASE>(
                     ctx, lens, min_len, needle, out,
-                );
-            }
+                ),
             ParsedRadixMeta::SkeletonNibble16 { .. } => {
                 self.filter_contains_direct_skeleton::<IGNORE_ASCII_CASE>(ctx, lens, needle, out);
+                true
             }
             ParsedRadixMeta::Radix64 { .. } => {
                 self.filter_contains_direct_radix64::<IGNORE_ASCII_CASE>(
                     ctx, lens, min_len, needle, out,
                 );
+                true
             }
         }
     }
@@ -933,23 +720,26 @@ impl FramedScan<'_> {
         self,
         needle: &[u8],
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
+    ) -> Result<bool, FrseError> {
         let Ok(min_len) = u32::try_from(needle.len()) else {
-            return Ok(());
+            return Ok(true);
         };
         let lens = self.fp.row_lens()?;
         let exc_finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(needle);
 
         self.fp.with_radix_ctx(|ctx| {
-            self.filter_contains_direct_radix_clean::<IGNORE_ASCII_CASE>(
+            if !self.filter_contains_direct_radix_clean::<IGNORE_ASCII_CASE>(
                 ctx, lens, min_len, needle, out,
-            );
+            ) {
+                return false;
+            }
             if ctx.exceptions.is_some() {
                 dispatch!(simd_level(), simd => {
                     let scanner = exc_finder.scanner(simd);
                     self.patch_page_exceptions(ctx.exceptions, out, |raw| scanner.contains(raw));
                 });
             }
+            true
         })
     }
 }

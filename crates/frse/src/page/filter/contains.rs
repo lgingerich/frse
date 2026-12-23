@@ -287,11 +287,10 @@ impl FramedScan<'_> {
                 if can_use_direct_radix_contains(cp, needle, ignore_ascii_case) =>
             {
                 if ignore_ascii_case {
-                    self.filter_contains_direct_radix::<true>(needle, out)?;
+                    self.filter_contains_direct_radix::<true>(needle, out)
                 } else {
-                    self.filter_contains_direct_radix::<false>(needle, out)?;
+                    self.filter_contains_direct_radix::<false>(needle, out)
                 }
-                Ok(true)
             }
             ResidualLayout::Raw { payload }
                 if cp.is_empty() && self.scope.selection_mask.is_none() =>

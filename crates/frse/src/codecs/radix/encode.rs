@@ -664,15 +664,6 @@ impl Alphabet64 {
 }
 
 impl SkeletonTemplate {
-    /// Pack variable bytes of `row` into 4-bit nibbles.
-    #[inline]
-    pub(crate) fn encode(&self, row: &[u8], alphabet: &Alphabet16, out: &mut Vec<u8>) {
-        assert!(
-            self.try_encode_row(row, alphabet, out),
-            "skeleton encoder only sees rows matching the template and alphabet"
-        );
-    }
-
     /// Fused skeleton-check (length, constant delimiters, variable alphabet) and 4-bit nibble pack
     /// into `sink`, looking up each byte once and rolling back `sink` only if a variable byte falls
     /// outside `alphabet`.

@@ -379,9 +379,6 @@ impl FramedScan<'_> {
                 }
             })
         };
-        if !self.try_filter_direct_raw_nocp(len_range, out, matches)? {
-            self.filter_rows(out, len_range, matches)?;
-        }
-        Ok(())
+        self.filter_rows(out, len_range, matches)
     }
 }

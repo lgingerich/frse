@@ -5,9 +5,7 @@ use super::needle_set::{
     ConstStrideRunner, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet, PrefixIndexMode,
     PrefixNeedleIndex, pack_head16,
 };
-use super::radix::{
-    TryPackCi, try_pack_radix_eq_needle, try_pack_radix_eq_needle_ci, unpack_radix_cp_spans,
-};
+use super::radix::{TryPackCi, try_pack_radix_eq_needle, unpack_radix_cp_spans};
 use super::scan::{
     FramedScan, LenRange, PageScan, bytes_eq, read_sym_tok, resolve_undecided_lanes,
     should_build_symbol_verdicts, unpack_group_and_filter_len, with_query_scratch,
@@ -313,9 +311,9 @@ impl FramedScan<'_> {
                     }
                     impl ConstStrideRunner for RawConstRunner<'_, '_> {
                         #[inline(always)]
-                        fn run(&mut self, pred: impl FnMut(&[u8]) -> bool) {
+                        fn run(&mut self, mut pred: impl FnMut(&[u8]) -> bool) {
                             self.scan
-                                .scan_raw_const_len_pred(self.data, self.step, self.out, pred);
+                                .scan_raw_const_len(self.data, self.step, self.out, &mut pred);
                         }
                     }
                     set.fast8_prefilter()
@@ -1198,14 +1196,10 @@ fn build_packed_radix_needle_set<const IGNORE_ASCII_CASE: bool>(
         let Some(rlen) = cp_len.checked_add(bn_len_u32) else {
             continue;
         };
-        let packed = if IGNORE_ASCII_CASE {
-            match try_pack_radix_eq_needle_ci(meta, bn, &mut tmp) {
-                TryPackCi::Packed => true,
-                TryPackCi::Impossible => false,
-                TryPackCi::AmbiguousCase => return None,
-            }
-        } else {
-            try_pack_radix_eq_needle(meta, bn, &mut tmp)
+        let packed = match try_pack_radix_eq_needle::<IGNORE_ASCII_CASE>(meta, bn, &mut tmp) {
+            TryPackCi::Packed => true,
+            TryPackCi::Impossible => false,
+            TryPackCi::AmbiguousCase => return None,
         };
         if packed {
             let start = u32::try_from(packed_buf.len()).ok()?;

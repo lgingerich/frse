@@ -1,6 +1,6 @@
 use super::fold_alphabet_needle;
 use crate::codecs::Verdict;
-use crate::codecs::radix::{Alphabet64, NO_DIGIT, RadixByteProbe};
+use crate::codecs::radix::RadixByteProbe;
 use crate::page::filter::scan::FramedScan;
 use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupCtx};
 use crate::util::bytes::fast_slice_eq;
@@ -68,26 +68,6 @@ pub(super) fn scan_fixed_stride_groups_with_simd<S: fearless_simd::Simd>(
         #[inline(always)]
         || scan_fixed_stride_groups_with_inner(scan, ctx, step, out, pred),
     );
-}
-
-#[inline(always)]
-pub(super) fn scan_fixed_stride_group_eq(
-    payload: &[u8],
-    base: usize,
-    mut active: u64,
-    packed: &[u8],
-) -> u64 {
-    let step = packed.len();
-    let mut bits = 0u64;
-    while active != 0 {
-        let lane = active.trailing_zeros() as usize;
-        active &= active - 1;
-        let off = base + lane * step;
-        if fast_slice_eq(&payload[off..off + step], packed) {
-            bits |= 1u64 << lane;
-        }
-    }
-    bits
 }
 
 pub(super) fn scan_fixed_stride_eq_groups(
@@ -270,70 +250,6 @@ pub(super) fn scan_fixed_stride_probe_groups<const IS_LAST: bool>(
             );
         }
     }
-}
-
-/// Returns `(d_lo, d_hi)` of the 1 or 2 `Alphabet64` digits matching `byte` under ASCII CI,
-/// or `None` if no digit matches.
-#[inline]
-fn radix64_ci_digit_pair(alphabet: &Alphabet64, byte: u8) -> Option<(u8, u8)> {
-    let inv = alphabet.inverse();
-    let d0 = inv[usize::from(byte)];
-    let d1 = if byte.is_ascii_alphabetic() {
-        inv[usize::from(byte ^ 0x20)]
-    } else {
-        NO_DIGIT
-    };
-    match (d0 != NO_DIGIT, d1 != NO_DIGIT) {
-        (true, true) => Some((d0, d1)),
-        (true, false) => Some((d0, d0)),
-        (false, true) => Some((d1, d1)),
-        (false, false) => None,
-    }
-}
-
-pub(super) fn scan_fixed_stride_ambiguous_ci_groups(
-    scan: FramedScan<'_>,
-    ctx: RadixGroupCtx<'_>,
-    (probe, step, res_len, needle): (&RadixByteProbe, usize, usize, &[u8]),
-    out: &mut [u64],
-) {
-    if let ParsedRadixMeta::Radix64 { alphabet } = ctx.meta
-        && needle.len() >= 2
-        && step >= 2
-    {
-        let (Some((d0a, d0b)), Some((d1a, d1b))) = (
-            radix64_ci_digit_pair(alphabet, needle[0]),
-            radix64_ci_digit_pair(alphabet, needle[1]),
-        ) else {
-            return;
-        };
-        // LSB-first 6-bit Radix64 packing: byte0 = d0 | (d1[1:0] << 6), byte1[3:0] = d1[5:2].
-        let (v0, v1, v2, v3) = (
-            d0a | ((d1a & 0x03) << 6),
-            d0b | ((d1a & 0x03) << 6),
-            d0a | ((d1b & 0x03) << 6),
-            d0b | ((d1b & 0x03) << 6),
-        );
-        let (h0, h1) = (d1a >> 2, d1b >> 2);
-        scan_fixed_stride_cand_groups(
-            scan,
-            ctx,
-            step,
-            out,
-            |row| {
-                let b = row[0];
-                (b == v0) | (b == v1) | (b == v2) | (b == v3)
-            },
-            |row| {
-                let h = row[1] & 0x0F;
-                (h == h0 || h == h1) && ctx.meta.clean_row_starts_with_case::<true>(row, needle)
-            },
-        );
-        return;
-    }
-    scan_fixed_stride_probe_groups::<false>(scan, ctx, probe, (step, res_len), out, |row| {
-        ctx.meta.clean_row_starts_with_case::<true>(row, needle)
-    });
 }
 
 /// Fast 2-byte (`u16`) fixed-stride prefilter for `starts_with` (`IS_SUFFIX = false`) or
