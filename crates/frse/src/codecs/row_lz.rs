@@ -23,7 +23,7 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::input::RowSource;
 use crate::util::narrow;
 use crate::util::sample::visit_strided_rows;
-use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 
 /// Maximum preset dictionary length (`32 KiB`, fitting inside a 16-bit LZ4 distance window
 /// alongside up to `32 KiB` of intra-row history).
@@ -97,48 +97,20 @@ struct RowLzSectionParts<'a> {
 impl<'a> RowLzPayloadView<'a> {
     #[inline]
     fn parse_section_parts(section: &'a [u8]) -> Result<RowLzSectionParts<'a>, FrseError> {
-        if section.len() < 2 {
-            return Err(FrseError::Truncated {
-                expected: 2,
-                actual: section.len() as u64,
-            });
-        }
-        let dict_len = usize::from(u16::from_le_bytes([section[0], section[1]]));
+        let mut reader = WireReader::new(section);
+        let dict_len = usize::from(reader.read_u16_le()?);
         if dict_len > LZ_DICT_MAX_LEN {
             return Err(FrseError::CorruptBlock {
                 detail: "RowLz preset dictionary exceeds 32 KiB limit",
             });
         }
-        let stream_hdr = 2 + dict_len;
-        if section.len() < stream_hdr + 4 {
-            return Err(FrseError::Truncated {
-                expected: (stream_hdr + 4) as u64,
-                actual: section.len() as u64,
-            });
-        }
-        let dict = &section[2..stream_hdr];
-        let stream_len = u32::from_le_bytes([
-            section[stream_hdr],
-            section[stream_hdr + 1],
-            section[stream_hdr + 2],
-            section[stream_hdr + 3],
-        ]) as usize;
-        let comp_start =
-            (stream_hdr + 4)
-                .checked_add(stream_len)
-                .ok_or(FrseError::CorruptBlock {
-                    detail: "RowLz stream length overflow",
-                })?;
-        if section.len() < comp_start {
-            return Err(FrseError::Truncated {
-                expected: comp_start as u64,
-                actual: section.len() as u64,
-            });
-        }
+        let dict = reader.read_bytes(dict_len)?;
+        let stream_len = reader.read_u32_le()? as usize;
+        let stream = reader.read_bytes(stream_len)?;
         Ok(RowLzSectionParts {
             dict,
-            stream: &section[stream_hdr + 4..comp_start],
-            comp_wire: &section[comp_start..],
+            stream,
+            comp_wire: reader.read_rest(),
         })
     }
 
@@ -474,56 +446,15 @@ impl RowSlot {
     const EMPTY: Self = Self { epoch: 0, pos: 0 };
 }
 
-/// Reusable hash tables for [`RowLzEncoder`] and preset dictionary mining.
+/// Caller-owned reusable workspace & encoder for `RowLz` preset dictionary mining and row
+/// encoding, eliminating per-page allocation of `dict_ht`, `row_ht`, `seed_table`, and `dict_buf`.
 #[derive(Debug)]
-struct RowLzTables {
+pub(crate) struct RowLzScratch {
     dict_ht: Vec<[u16; 2]>,
     row_ht: Vec<[RowSlot; 2]>,
     seed_table: Vec<SeedSlot>,
-    epoch: u32,
-}
-
-impl RowLzTables {
-    fn new() -> Self {
-        Self {
-            dict_ht: vec![[0u16; 2]; DICT_HASH_SIZE],
-            row_ht: vec![[RowSlot::EMPTY; 2]; ROW_HASH_SIZE],
-            seed_table: Vec::new(),
-            epoch: 0,
-        }
-    }
-}
-
-/// Caller-owned reusable workspace for `RowLz` preset dictionary mining and row encoding,
-/// eliminating per-page allocation of `dict_ht` (32 KiB), `row_ht` (64 KiB), `seed_table`
-/// (256 KiB), and the preset dictionary buffer.
-#[derive(Debug)]
-pub(crate) struct RowLzScratch {
-    tables: RowLzTables,
     dict_buf: Vec<u8>,
-}
-
-/// Typestate handle returned by [`RowLzScratch::prepare_dict`], proving that the preset dictionary
-/// has been mined for the current page before constructing a [`RowLzEncoder`].
-#[derive(Debug)]
-pub(crate) struct PreparedRowLzDict<'s> {
-    scratch: &'s mut RowLzScratch,
-}
-
-impl<'s> PreparedRowLzDict<'s> {
-    /// Borrow the mined preset dictionary bytes (`<= budget.min(LZ_DICT_MAX_LEN)`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn dict(&self) -> &[u8] {
-        &self.scratch.dict_buf
-    }
-
-    /// Consume this handle and build a [`RowLzEncoder`] bound to the prepared dictionary,
-    /// reusing `row_ht` in `O(1)` via the persistent epoch counter.
-    #[must_use]
-    pub(crate) fn into_encoder(self) -> RowLzEncoder<'s, 's> {
-        RowLzEncoder::with_tables(&self.scratch.dict_buf, &mut self.scratch.tables)
-    }
+    epoch: u32,
 }
 
 impl RowLzScratch {
@@ -531,69 +462,63 @@ impl RowLzScratch {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            tables: RowLzTables::new(),
+            dict_ht: vec![[0u16; 2]; DICT_HASH_SIZE],
+            row_ht: vec![[RowSlot::EMPTY; 2]; ROW_HASH_SIZE],
+            seed_table: Vec::new(),
             dict_buf: Vec::new(),
+            epoch: 0,
         }
     }
 
-    /// Mine a preset dictionary (`<= budget.min(LZ_DICT_MAX_LEN)` bytes) into internal scratch
-    /// storage and return a [`PreparedRowLzDict`] handle to inspect the dictionary or build an
-    /// encoder.
+    /// Mine a preset dictionary (`<= budget.min(LZ_DICT_MAX_LEN)` bytes), index it into `dict_ht`,
+    /// and return its slice ready for subsequent [`Self::encode_row`] calls.
     #[must_use]
-    pub(crate) fn prepare_dict<'a>(
-        &mut self,
-        rows: &dyn RowSource<'a>,
-        budget: usize,
-    ) -> PreparedRowLzDict<'_> {
+    pub(crate) fn prepare_dict<'a>(&mut self, rows: &dyn RowSource<'a>, budget: usize) -> &[u8] {
         build_preset_dict_into(
             rows,
             budget,
-            &mut self.tables.seed_table,
-            &mut self.tables.dict_ht,
+            &mut self.seed_table,
+            &mut self.dict_ht,
             &mut self.dict_buf,
         );
-        PreparedRowLzDict { scratch: self }
+        self.index_current_dict();
+        &self.dict_buf
     }
-}
 
-/// Reusable encoder state for compressing all rows of a page against a static `dict`.
-pub(crate) struct RowLzEncoder<'d, 's> {
-    dict: &'d [u8],
-    tables: &'s mut RowLzTables,
-}
-
-impl<'d, 's> RowLzEncoder<'d, 's> {
-    /// Prepare encoder tables once per page against `dict` (`dict.len() <= LZ_DICT_MAX_LEN`),
-    /// reusing `tables.dict_ht` and `tables.row_ht` without heap allocation.
-    #[must_use]
-    fn with_tables(dict: &'d [u8], tables: &'s mut RowLzTables) -> Self {
+    #[cfg(test)]
+    fn set_dict(&mut self, dict: &[u8]) {
         assert!(
             dict.len() <= LZ_DICT_MAX_LEN,
             "RowLz preset dictionary exceeds 32 KiB limit"
         );
-        if dict.len() >= LZ_MIN_MATCH {
-            tables.dict_ht.fill([0u16; 2]);
-            for pos in 0..=dict.len() - LZ_MIN_MATCH {
-                insert_dict_hash(&mut tables.dict_ht, dict, pos);
+        self.dict_buf.clear();
+        self.dict_buf.extend_from_slice(dict);
+        self.index_current_dict();
+    }
+
+    fn index_current_dict(&mut self) {
+        if self.dict_buf.len() >= LZ_MIN_MATCH {
+            self.dict_ht.fill([0u16; 2]);
+            for pos in 0..=self.dict_buf.len() - LZ_MIN_MATCH {
+                insert_dict_hash(&mut self.dict_ht, &self.dict_buf, pos);
             }
         }
-        Self { dict, tables }
     }
 
     #[inline]
     fn next_row_epoch(&mut self) -> u32 {
-        if self.tables.epoch == u32::MAX {
-            self.tables.row_ht.fill([RowSlot::EMPTY; 2]);
-            self.tables.epoch = 1;
+        if self.epoch == u32::MAX {
+            self.row_ht.fill([RowSlot::EMPTY; 2]);
+            self.epoch = 1;
         } else {
-            self.tables.epoch += 1;
+            self.epoch += 1;
         }
-        self.tables.epoch
+        self.epoch
     }
 
     #[inline(always)]
     fn insert_row_hashed(&mut self, h: u32, pos: usize, epoch: u32) {
-        let b = &mut self.tables.row_ht[hash4_slot(h, ROW_HASH_BITS)];
+        let b = &mut self.row_ht[hash4_slot(h, ROW_HASH_BITS)];
         b[1] = b[0];
         b[0] = RowSlot {
             epoch,
@@ -606,8 +531,7 @@ impl<'d, 's> RowLzEncoder<'d, 's> {
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
 
-        let rbucket = self.tables.row_ht[hash4_slot(h, ROW_HASH_BITS)];
-        for slot in rbucket {
+        for slot in self.row_ht[hash4_slot(h, ROW_HASH_BITS)] {
             if slot.epoch != epoch {
                 continue;
             }
@@ -622,17 +546,17 @@ impl<'d, 's> RowLzEncoder<'d, 's> {
             }
         }
 
-        if self.dict.len() >= LZ_MIN_MATCH {
-            let dbucket = self.tables.dict_ht[hash4_slot(h, DICT_HASH_BITS)];
-            for entry in dbucket {
+        let dict = &self.dict_buf;
+        if dict.len() >= LZ_MIN_MATCH {
+            for entry in self.dict_ht[hash4_slot(h, DICT_HASH_BITS)] {
                 if entry == 0 {
                     continue;
                 }
                 let dpos = (entry - 1) as usize;
-                let dist = pos + (self.dict.len() - dpos);
-                if dist <= LZ_MAX_DIST && self.dict[dpos..dpos + 4] == row[pos..pos + 4] {
-                    let in_dict = 4 + lcp_len(&self.dict[dpos + 4..], &row[pos + 4..]);
-                    let total = if dpos + in_dict == self.dict.len() {
+                let dist = pos + (dict.len() - dpos);
+                if dist <= LZ_MAX_DIST && dict[dpos..dpos + 4] == row[pos..pos + 4] {
+                    let in_dict = 4 + lcp_len(&dict[dpos + 4..], &row[pos + 4..]);
+                    let total = if dpos + in_dict == dict.len() {
                         in_dict + lcp_len(row, &row[pos + in_dict..])
                     } else {
                         in_dict
@@ -1158,21 +1082,19 @@ mod tests {
         let refs: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
         let src = SliceRows::new(&refs, None).expect("slice rows");
         let mut scratch = RowLzScratch::new();
-        let prepared = scratch.prepare_dict(&src, 4096);
-        let dict = prepared.dict().to_vec();
+        let dict = scratch.prepare_dict(&src, 4096).to_vec();
         assert!(
             !dict.is_empty(),
             "repeated JSON keys should produce a preset dict"
         );
 
-        let mut enc = prepared.into_encoder();
         let mut comp = Vec::new();
         let mut out = Vec::new();
         let mut total_raw = 0usize;
         let mut total_comp = 0usize;
         for &row in &refs {
             comp.clear();
-            enc.encode_row(row, &mut comp);
+            scratch.encode_row(row, &mut comp);
             total_raw += row.len();
             total_comp += comp.len();
             validate_row_lz(dict.len(), &comp, row.len(), true, None).expect("valid row_lz");
@@ -1207,8 +1129,8 @@ mod tests {
             );
         }
         let dict = b"https://cdn.example.org/assets/bundle.js";
-        let mut tables = RowLzTables::new();
-        let mut enc = RowLzEncoder::with_tables(dict, &mut tables);
+        let mut enc = RowLzScratch::new();
+        enc.set_dict(dict);
         let mut comp = Vec::new();
         enc.encode_row(&giant, &mut comp);
         validate_row_lz(dict.len(), &comp, giant.len(), true, None).expect("valid giant");
@@ -1255,25 +1177,21 @@ mod tests {
             .collect();
         let page1_refs: Vec<&[u8]> = page1_owned.iter().map(Vec::as_slice).collect();
         let src1 = SliceRows::new(&page1_refs, None).expect("page1");
-        let prepared = scratch.prepare_dict(&src1, 4096);
-        let dict1 = prepared.dict().to_vec();
+        let dict1 = scratch.prepare_dict(&src1, 4096).to_vec();
         assert!(!dict1.is_empty());
         let mut comp = Vec::new();
-        {
-            let mut enc = prepared.into_encoder();
-            for &row in &page1_refs {
-                comp.clear();
-                enc.encode_row(row, &mut comp);
-                validate_row_lz(dict1.len(), &comp, row.len(), true, None).expect("page1 valid");
-            }
+        for &row in &page1_refs {
+            comp.clear();
+            scratch.encode_row(row, &mut comp);
+            validate_row_lz(dict1.len(), &comp, row.len(), true, None).expect("page1 valid");
         }
         // Reuse the exact same scratch tables with a 3-byte dict (< LZ_MIN_MATCH) and empty dict
         // on rows containing the exact bytes from page1's dict: must emit zero stale dict refs.
         for short_dict in [&b""[..], &b"abc"[..]] {
-            let mut enc = RowLzEncoder::with_tables(short_dict, &mut scratch.tables);
+            scratch.set_dict(short_dict);
             for &row in &page1_refs {
                 comp.clear();
-                enc.encode_row(row, &mut comp);
+                scratch.encode_row(row, &mut comp);
                 validate_row_lz(short_dict.len(), &comp, row.len(), true, None)
                     .expect("short-dict valid without stale dict_ht refs");
                 let mut out = vec![0u8; row.len()];

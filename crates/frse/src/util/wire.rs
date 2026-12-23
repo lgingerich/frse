@@ -64,6 +64,15 @@ pub(crate) trait WireSink {
     fn write_u64_le(&mut self, value: u64) {
         self.extend_bytes(&value.to_le_bytes());
     }
+
+    #[inline]
+    fn write_varint_u32(&mut self, mut value: u32) {
+        while value >= 0x80 {
+            self.push_byte(narrow::<u8, _>((value & 0x7F) | 0x80));
+            value >>= 7;
+        }
+        self.push_byte(narrow(value));
+    }
 }
 
 impl WireSink for Vec<u8> {
@@ -167,6 +176,41 @@ impl<'a> WireReader<'a> {
         );
         self.offset = end as u64;
         Ok(&self.bytes[start..end])
+    }
+
+    #[inline]
+    pub(crate) fn read_rest(&mut self) -> &'a [u8] {
+        let start = self.position();
+        self.offset = self.bytes.len() as u64;
+        &self.bytes[start..]
+    }
+
+    /// Read a canonical LEB128 `u32` varint (rejecting overflow and overlong encodings).
+    #[inline]
+    pub(crate) fn read_varint_u32(&mut self) -> Result<u32, FrseError> {
+        let mut val = 0u32;
+        let mut shift = 0u32;
+        for _ in 0..5 {
+            let b = self.read_u8()?;
+            if shift == 28 && (b & 0xF0) != 0 {
+                return Err(FrseError::CorruptBlock {
+                    detail: "varint overflows u32",
+                });
+            }
+            val |= u32::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                if shift > 0 && b == 0 {
+                    return Err(FrseError::CorruptBlock {
+                        detail: "non-canonical overlong varint",
+                    });
+                }
+                return Ok(val);
+            }
+            shift += 7;
+        }
+        Err(FrseError::CorruptBlock {
+            detail: "varint exceeds 5 bytes",
+        })
     }
 
     #[inline]

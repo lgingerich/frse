@@ -207,8 +207,8 @@ impl PreparedRadix {
             } => (
                 ResidualMode::SkeletonNibble16,
                 Alphabet16::WIRE_LEN + skeleton.wire_len(),
-                count_with_pfor_exceptions(rows, sizes, |row, sink| {
-                    skeleton.try_encode_row(row, alphabet, sink)
+                count_with_pfor_exceptions(rows, sizes, |row, out| {
+                    skeleton.try_encode_row::<true>(row, alphabet, out)
                 })?,
             ),
             Self::Nibble16 {
@@ -216,15 +216,15 @@ impl PreparedRadix {
             } => (
                 ResidualMode::Nibble16,
                 Alphabet16::WIRE_LEN,
-                count_with_pfor_exceptions(rows, sizes, |row, sink| {
-                    alphabet.try_encode_row(row, sink)
+                count_with_pfor_exceptions(rows, sizes, |row, out| {
+                    alphabet.try_encode_row::<true>(row, out)
                 })?,
             ),
             Self::Radix64 { alphabet, sizes } => (
                 ResidualMode::Radix64,
                 Alphabet64::WIRE_LEN,
-                count_with_pfor_exceptions(rows, sizes, |row, sink| {
-                    alphabet.try_encode_row(row, sink)
+                count_with_pfor_exceptions(rows, sizes, |row, out| {
+                    alphabet.try_encode_row::<true>(row, out)
                 })?,
             ),
         };
@@ -265,7 +265,7 @@ impl PreparedRadix {
                     alphabet.write_wire(out);
                     skeleton.write_wire(out);
                 },
-                |row, sink| skeleton.try_encode_row(row, alphabet, sink),
+                |row, out| skeleton.try_encode_row::<false>(row, alphabet, out),
                 builder,
             ),
             Self::Nibble16 {
@@ -281,7 +281,7 @@ impl PreparedRadix {
                     assert_no_exceptions: *assert_no_exceptions,
                 },
                 |out| alphabet.write_wire(out),
-                |row, sink| alphabet.try_encode_row(row, sink),
+                |row, out| alphabet.try_encode_row::<false>(row, out),
                 builder,
             ),
             Self::Radix64 { alphabet, sizes } => emit_radix_sections_into(
@@ -293,7 +293,7 @@ impl PreparedRadix {
                     assert_no_exceptions: false,
                 },
                 |out| alphabet.write_wire(out),
-                |row, sink| alphabet.try_encode_row(row, sink),
+                |row, out| alphabet.try_encode_row::<false>(row, out),
                 builder,
             ),
         }
@@ -374,7 +374,7 @@ fn emit_radix_sections_into<'a>(
     sizes: &PforSizes,
     meta: RadixSectionMeta,
     write_meta: impl FnOnce(&mut Vec<u8>),
-    try_encode_row: impl FnMut(&[u8], &mut crate::codecs::radix::DirectPforSink<'_>) -> bool,
+    try_encode_row: impl FnMut(&[u8], &mut Vec<u8>) -> Option<usize>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let cp = builder.checkpoint();
@@ -1143,8 +1143,7 @@ fn try_emit_row_lz_into_inner<'a>(
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let (row_lz, comp_offsets, payload) = scratch.row_lz_parts_mut();
     let dict_budget = (total_residual_bytes / 10).min(ROW_LZ_DICT_MAX_BUDGET);
-    let prepared = row_lz.prepare_dict(residuals, dict_budget);
-    let dict = prepared.dict();
+    let dict = row_lz.prepare_dict(residuals, dict_budget);
     let hdr_len = wire_cost::row_lz_residual_wire_len(dict.len(), 0, 0);
     if hdr_len >= effective_ceiling {
         return Ok(None);
@@ -1158,7 +1157,6 @@ fn try_emit_row_lz_into_inner<'a>(
     payload.extend_from_slice(&0u32.to_le_bytes());
     let stream_start = payload.len();
 
-    let mut enc = prepared.into_encoder();
     comp_offsets.clear();
     comp_offsets.reserve(residuals.len() + 1);
     let mut all_ascii = true;
@@ -1173,7 +1171,7 @@ fn try_emit_row_lz_into_inner<'a>(
                 if all_ascii && !row.is_ascii() {
                     all_ascii = false;
                 }
-                enc.encode_row(row, payload);
+                row_lz.encode_row(row, payload);
                 if payload.len() >= effective_ceiling {
                     return ControlFlow::Break(());
                 }

@@ -721,53 +721,39 @@ fn eval_prefix_bound(
         Bound::Included(b) => (b, true),
         Bound::Excluded(b) => (b, false),
     };
-    let m = pref.len().min(target.len());
-    let (accept_ord, reject_ord) = if is_upper {
-        (Ordering::Less, Ordering::Greater)
+    let on_lt = if is_upper {
+        Verdict::Accept
     } else {
-        (Ordering::Greater, Ordering::Less)
+        Verdict::Reject
     };
+    let on_gt = if is_upper {
+        Verdict::Reject
+    } else {
+        Verdict::Accept
+    };
+    let m = pref.len().min(target.len());
     match pref[..m].cmp(&target[..m]) {
-        ord if ord == accept_ord => Verdict::Accept,
-        ord if ord == reject_ord => Verdict::Reject,
-        _ if pref.len() > target.len() => {
-            if is_upper {
-                Verdict::Reject
-            } else {
-                Verdict::Accept
-            }
-        }
-        _ if pref.len() == target.len() => {
-            if !exact_len && strictly_longer {
-                if is_upper {
-                    Verdict::Reject
+        Ordering::Less => on_lt,
+        Ordering::Greater => on_gt,
+        Ordering::Equal => match pref.len().cmp(&target.len()) {
+            Ordering::Greater => on_gt,
+            Ordering::Less => {
+                if exact_len {
+                    on_lt
                 } else {
-                    Verdict::Accept
+                    Verdict::Undecided
                 }
-            } else if exact_len {
+            }
+            Ordering::Equal if exact_len => {
                 if incl {
                     Verdict::Accept
                 } else {
                     Verdict::Reject
                 }
-            } else if is_upper != incl {
-                if is_upper {
-                    Verdict::Reject
-                } else {
-                    Verdict::Accept
-                }
-            } else {
-                Verdict::Undecided
             }
-        }
-        _ if exact_len => {
-            if is_upper {
-                Verdict::Accept
-            } else {
-                Verdict::Reject
-            }
-        }
-        _ => Verdict::Undecided,
+            Ordering::Equal if strictly_longer || (is_upper != incl) => on_gt,
+            Ordering::Equal => Verdict::Undecided,
+        },
     }
 }
 
@@ -853,35 +839,18 @@ pub(crate) fn eval_suffix_ends_with<const IGNORE_ASCII_CASE: bool>(
     }
 }
 
-struct VerdictTracker {
+#[inline(always)]
+fn collapse_probe(
     any_possible: bool,
     all_accept: bool,
-}
-
-impl VerdictTracker {
-    const fn new() -> Self {
-        Self {
-            any_possible: false,
-            all_accept: true,
-        }
-    }
-
-    #[inline(always)]
-    fn record(&mut self, verdict: Verdict) -> Verdict {
-        self.any_possible |= verdict != Verdict::Reject;
-        self.all_accept &= verdict == Verdict::Accept;
-        verdict
-    }
-
-    #[inline(always)]
-    fn finish(self, fallback: RadixByteProbe) -> RadixByteProbe {
-        if !self.any_possible {
-            RadixByteProbe::All(Verdict::Reject)
-        } else if self.all_accept {
-            RadixByteProbe::All(Verdict::Accept)
-        } else {
-            fallback
-        }
+    fallback: RadixByteProbe,
+) -> RadixByteProbe {
+    if !any_possible {
+        RadixByteProbe::All(Verdict::Reject)
+    } else if all_accept {
+        RadixByteProbe::All(Verdict::Accept)
+    } else {
+        fallback
     }
 }
 
@@ -912,29 +881,34 @@ impl RadixByteProbe {
         single_exact: bool,
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
     ) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
-        let mut pair = [Verdict::Reject; 256];
-        let mut single = [Verdict::Reject; 16];
-        let mut tracker = VerdictTracker::new();
+        let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
+        let (mut pair, mut single) = ([Verdict::Reject; 256], [Verdict::Reject; 16]);
+        let (mut any, mut all) = (false, true);
+        let mut rec = |v: Verdict| {
+            any |= v != Verdict::Reject;
+            all &= v == Verdict::Accept;
+            v
+        };
         for d0 in 0..digits {
-            single[d0] = tracker.record(eval(&[db[d0]], single_exact, false));
+            single[d0] = rec(eval(&[db[d0]], single_exact, false));
             for d1 in 0..digits {
-                pair[d0 | (d1 << 4)] = tracker.record(eval(&[db[d0], db[d1]], false, false));
+                pair[d0 | (d1 << 4)] = rec(eval(&[db[d0], db[d1]], false, false));
             }
         }
-        tracker.finish(Self::Nibble16 { pair, single })
+        collapse_probe(any, all, Self::Nibble16 { pair, single })
     }
 
     fn build_radix64(alphabet: &Alphabet64, eval: impl Fn(&[u8], bool, bool) -> Verdict) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
+        let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
         let mut lut = [Verdict::Reject; 64];
-        let mut tracker = VerdictTracker::new();
+        let (mut any, mut all) = (false, true);
         for d0 in 0..digits {
-            lut[d0] = tracker.record(eval(&[db[d0]], false, false));
+            let v = eval(&[db[d0]], false, false);
+            any |= v != Verdict::Reject;
+            all &= v == Verdict::Accept;
+            lut[d0] = v;
         }
-        tracker.finish(Self::Radix64 { lut })
+        collapse_probe(any, all, Self::Radix64 { lut })
     }
 
     #[must_use]
@@ -976,31 +950,29 @@ impl RadixByteProbe {
         pos_hi: Option<usize>,
         eval: impl Fn(&[u8]) -> Verdict,
     ) -> Self {
-        let digits = alphabet.digits();
-        let db = alphabet.digit_bytes();
+        let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
         let mut buf = [0u8; 64];
         let len = template.len();
         buf[..len].copy_from_slice(template);
         let mut lut = [Verdict::Reject; 256];
-        let mut tracker = VerdictTracker::new();
-        match pos_hi {
-            None => {
-                for d0 in 0..digits {
-                    buf[pos_lo] = db[d0];
-                    lut[d0] = tracker.record(eval(&buf[..len]));
+        let (mut any, mut all) = (false, true);
+        let mut rec = |v: Verdict| {
+            any |= v != Verdict::Reject;
+            all &= v == Verdict::Accept;
+            v
+        };
+        for d0 in 0..digits {
+            buf[pos_lo] = db[d0];
+            if let Some(p1) = pos_hi {
+                for d1 in 0..digits {
+                    buf[p1] = db[d1];
+                    lut[d0 | (d1 << 4)] = rec(eval(&buf[..len]));
                 }
-            }
-            Some(p1) => {
-                for d0 in 0..digits {
-                    buf[pos_lo] = db[d0];
-                    for d1 in 0..digits {
-                        buf[p1] = db[d1];
-                        lut[d0 | (d1 << 4)] = tracker.record(eval(&buf[..len]));
-                    }
-                }
+            } else {
+                lut[d0] = rec(eval(&buf[..len]));
             }
         }
-        tracker.finish(Self::Skeleton { lut })
+        collapse_probe(any, all, Self::Skeleton { lut })
     }
 
     #[must_use]
