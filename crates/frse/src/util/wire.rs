@@ -390,28 +390,32 @@ impl PackedValues for PackedLens<'_> {
     }
 }
 
-/// Bit-pack `deltas` (`0..=64` values, each guaranteed to fit in `bit_width` bits by caller)
+/// Bit-pack `values` (`0..=64` values, each guaranteed to fit in `bit_width` bits by caller)
 /// LSB-first into `out`.
-fn write_packed_deltas(deltas: &[u32], bit_width: u8, out: &mut impl WireSink) {
-    let count = deltas.len();
+pub(crate) fn pack_lsb_u32(values: &[u32], bit_width: u8, out: &mut impl WireSink) {
+    let count = values.len();
+    assert!(
+        count <= PACKED_GROUP_SIZE,
+        "pack_lsb_u32 handles at most PACKED_GROUP_SIZE values"
+    );
     match bit_width {
         0 => {}
         8 => {
             let mut buffer = [0u8; PACKED_GROUP_SIZE];
-            for (target, &delta) in buffer[..count].iter_mut().zip(deltas.iter()) {
-                *target = delta.to_le_bytes()[0];
+            for (target, &val) in buffer[..count].iter_mut().zip(values.iter()) {
+                *target = val.to_le_bytes()[0];
             }
             out.extend_bytes(&buffer[..count]);
         }
         16 => {
             let mut buffer = [0u8; PACKED_GROUP_SIZE * 2];
-            for (dst, &delta) in buffer[..count * 2]
+            for (dst, &val) in buffer[..count * 2]
                 .as_chunks_mut::<2>()
                 .0
                 .iter_mut()
-                .zip(deltas.iter())
+                .zip(values.iter())
             {
-                let le = delta.to_le_bytes();
+                let le = val.to_le_bytes();
                 dst[0] = le[0];
                 dst[1] = le[1];
             }
@@ -419,8 +423,8 @@ fn write_packed_deltas(deltas: &[u32], bit_width: u8, out: &mut impl WireSink) {
         }
         32 => {
             let mut buffer = [0u8; PACKED_GROUP_SIZE * 4];
-            for (index, &delta) in deltas.iter().enumerate() {
-                buffer[index * 4..index * 4 + 4].copy_from_slice(&delta.to_le_bytes());
+            for (index, &val) in values.iter().enumerate() {
+                buffer[index * 4..index * 4 + 4].copy_from_slice(&val.to_le_bytes());
             }
             out.extend_bytes(&buffer[..count * 4]);
         }
@@ -430,8 +434,8 @@ fn write_packed_deltas(deltas: &[u32], bit_width: u8, out: &mut impl WireSink) {
             let mut bits_in_buffer = 0u32;
             let mut buffer = [0u8; PACKED_GROUP_SIZE * 4];
             let mut out_len = 0usize;
-            for &delta in deltas {
-                bit_buffer |= u64::from(delta) << bits_in_buffer;
+            for &val in values {
+                bit_buffer |= u64::from(val) << bits_in_buffer;
                 bits_in_buffer += bit_width_u32;
                 while bits_in_buffer >= 8 {
                     buffer[out_len] = (bit_buffer & 0xFF) as u8;
@@ -498,7 +502,7 @@ fn write_sparse_group_deltas(
     out.push_byte(narrow(exception_count));
     out.push_byte(bit_width);
     out.extend_bytes(&exception_indices[..exception_count]);
-    write_packed_deltas(&exception_deltas[..exception_count], bit_width, out);
+    pack_lsb_u32(&exception_deltas[..exception_count], bit_width, out);
 }
 
 /// Write a single canonical FOR mini-block group (`1 <= count <= 64`) from `values` in two passes
@@ -559,7 +563,7 @@ pub(super) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink
     if use_sparse {
         write_sparse_group_deltas(&dense_deltas[..count], exception_count, bit_width, out);
     } else {
-        write_packed_deltas(&dense_deltas[..count], bit_width, out);
+        pack_lsb_u32(&dense_deltas[..count], bit_width, out);
     }
     let expected_payload = if use_sparse {
         sparse_group_payload_bytes(exception_count, usize::from(bit_width))
@@ -682,6 +686,60 @@ pub(super) fn parse_group<'a>(
     })
 }
 
+/// Unpack `count` (`0..=64`) LSB-first `bit_width`-bit unsigned integers from `packed`
+/// (which must hold at least `ceil(count * bit_width / 8)` bytes) into `out[..count]`.
+#[inline(never)]
+pub(crate) fn unpack_lsb_u32(
+    packed: &[u8],
+    count: usize,
+    bit_width: u8,
+    out: &mut [u32; PACKED_GROUP_SIZE],
+) {
+    assert!(
+        count <= PACKED_GROUP_SIZE,
+        "packed group count fits in PACKED_GROUP_SIZE"
+    );
+    if count == 0 {
+        return;
+    }
+    match bit_width {
+        0 => out[..count].fill(0),
+        1 => unpack_deltas_subbyte::<1, 8>(packed, &mut out[..count]),
+        2 => unpack_deltas_subbyte::<2, 4>(packed, &mut out[..count]),
+        3 => unpack_deltas_octet::<3>(packed, count, out),
+        4 => unpack_deltas_subbyte::<4, 2>(packed, &mut out[..count]),
+        5 => unpack_deltas_octet::<5>(packed, count, out),
+        6 => unpack_deltas_octet::<6>(packed, count, out),
+        7 => unpack_deltas_octet::<7>(packed, count, out),
+        8 => {
+            for (target, &byte) in out[..count].iter_mut().zip(packed.iter()) {
+                *target = u32::from(byte);
+            }
+        }
+        9 => unpack_deltas_9_to_12::<9>(packed, count, out),
+        10 => unpack_deltas_9_to_12::<10>(packed, count, out),
+        11 => unpack_deltas_9_to_12::<11>(packed, count, out),
+        12 => unpack_deltas_9_to_12::<12>(packed, count, out),
+        16 => {
+            for (target, chunk) in out[..count]
+                .iter_mut()
+                .zip(packed.as_chunks::<2>().0.iter())
+            {
+                *target = u32::from(u16::from_le_bytes(*chunk));
+            }
+        }
+        32 => {
+            for (target, chunk) in out[..count]
+                .iter_mut()
+                .zip(packed.as_chunks::<4>().0.iter())
+            {
+                *target = u32::from_le_bytes(*chunk);
+            }
+        }
+        _ => unpack_deltas_bit_packed(packed, count, bit_width, out),
+    }
+}
+
 /// Unpack `count` (`1..=64`) LSB-first `bit_width`-bit deltas (`bit_width > 0`) into
 /// `deltas[..count]`. When `VALIDATE` is `true`, verifies zero trailing padding bits and returns
 /// `(non_zero_count, delta_max)`; when `VALIDATE` is `false` (already-validated views), skips the
@@ -711,37 +769,7 @@ fn unpack_deltas_checked<const VALIDATE: bool>(
             });
         }
     }
-    match bit_width {
-        1 => unpack_deltas_subbyte::<1, 8>(packed, &mut deltas[..count]),
-        2 => unpack_deltas_subbyte::<2, 4>(packed, &mut deltas[..count]),
-        3 => unpack_deltas_octet::<3>(packed, count, deltas),
-        4 => unpack_deltas_subbyte::<4, 2>(packed, &mut deltas[..count]),
-        5 => unpack_deltas_octet::<5>(packed, count, deltas),
-        6 => unpack_deltas_octet::<6>(packed, count, deltas),
-        7 => unpack_deltas_octet::<7>(packed, count, deltas),
-        8 => {
-            for (target, &byte) in deltas[..count].iter_mut().zip(packed.iter()) {
-                *target = u32::from(byte);
-            }
-        }
-        16 => {
-            for (target, chunk) in deltas[..count]
-                .iter_mut()
-                .zip(packed.as_chunks::<2>().0.iter())
-            {
-                *target = u32::from(u16::from_le_bytes(*chunk));
-            }
-        }
-        32 => {
-            for (target, chunk) in deltas[..count]
-                .iter_mut()
-                .zip(packed.as_chunks::<4>().0.iter())
-            {
-                *target = u32::from_le_bytes(*chunk);
-            }
-        }
-        _ => unpack_deltas_bit_packed(packed, count, bit_width, deltas),
-    }
+    unpack_lsb_u32(packed, count, bit_width, deltas);
     if !VALIDATE {
         return Ok((0, 0));
     }
@@ -788,16 +816,22 @@ fn unpack_deltas_octet<const W: usize>(
         assert!(7 * W + 8 <= PACKED_GROUP_SIZE);
     }
     let mask = (1u64 << W) - 1;
-    let mut padded = [0u8; PACKED_GROUP_SIZE];
-    padded[..packed.len()].copy_from_slice(packed);
     let octets = count.div_ceil(8);
+    let mut padded = [0u8; PACKED_GROUP_SIZE];
+    let src: &[u8] = if packed.len() >= (octets - 1) * W + 8 {
+        packed
+    } else {
+        let need = (count * W).div_ceil(8);
+        padded[..need].copy_from_slice(&packed[..need]);
+        &padded
+    };
     let (chunks, _) = out.as_chunks_mut::<8>();
     for (octet_idx, chunk) in chunks[..octets].iter_mut().enumerate() {
         let byte_offset = octet_idx * W;
         let word = u64::from_le_bytes(
-            *padded[byte_offset..]
+            *src[byte_offset..]
                 .first_chunk::<8>()
-                .expect("octet_idx < 8 and W <= 7 keeps every octet + 8 bytes within 64B"),
+                .expect("octet_idx < 8 and W <= 7 keeps every octet + 8 bytes within src"),
         );
         chunk[0] = low_u32(word & mask);
         chunk[1] = low_u32((word >> W) & mask);
@@ -810,9 +844,111 @@ fn unpack_deltas_octet<const W: usize>(
     }
 }
 
-/// Unpack `count` (`<= 64`) LSB-first `bit_width`-bit deltas (`bit_width` in `9..=31`), hoisting
-/// the `byte_index + 8 <= packed.len()` guard once per group into a branch-free bulk loop plus a
-/// tiny preloaded `tail_word` loop for the final `1..=6` lanes.
+/// Unpack `count` (`<= 64`) `W`-bit deltas (`W` in `{9, 10, 11, 12}`) with compile-time shifts
+/// and zero runtime division (4 lanes per `u64` load).
+#[inline]
+fn unpack_deltas_9_to_12<const W: usize>(
+    packed: &[u8],
+    count: usize,
+    out: &mut [u32; PACKED_GROUP_SIZE],
+) {
+    let need = (count * W).div_ceil(8);
+    let mut padded = [0u8; PACKED_GROUP_SIZE * 2];
+    let src: &[u8] = if packed.len() >= need + 8 {
+        packed
+    } else {
+        padded[..need].copy_from_slice(&packed[..need]);
+        &padded
+    };
+    let read64 = |off: usize| -> u64 {
+        u64::from_le_bytes(
+            *src[off..]
+                .first_chunk::<8>()
+                .expect("src carries >= 8 readable bytes past every 9..=12-bit chunk"),
+        )
+    };
+    let mask = (1u32 << W) - 1;
+    let target = &mut out[..count];
+    if W == 10 || W == 12 {
+        let stride = (4 * W) / 8;
+        let (chunks, tail) = target.as_chunks_mut::<4>();
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
+            let w = read64(idx * stride);
+            chunk[0] = low_u32(w) & mask;
+            chunk[1] = low_u32(w >> W) & mask;
+            chunk[2] = low_u32(w >> (W * 2)) & mask;
+            chunk[3] = low_u32(w >> (W * 3)) & mask;
+        }
+        if !tail.is_empty() {
+            let mut w = read64(chunks.len() * stride);
+            for slot in tail {
+                *slot = low_u32(w) & mask;
+                w >>= W;
+            }
+        }
+    } else {
+        let half_byte = (4 * W) / 8;
+        let (chunks, tail) = target.as_chunks_mut::<8>();
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
+            let base = idx * W;
+            let w0 = read64(base);
+            chunk[0] = low_u32(w0) & mask;
+            chunk[1] = low_u32(w0 >> W) & mask;
+            chunk[2] = low_u32(w0 >> (W * 2)) & mask;
+            chunk[3] = low_u32(w0 >> (W * 3)) & mask;
+            let w1 = read64(base + half_byte) >> 4;
+            chunk[4] = low_u32(w1) & mask;
+            chunk[5] = low_u32(w1 >> W) & mask;
+            chunk[6] = low_u32(w1 >> (W * 2)) & mask;
+            chunk[7] = low_u32(w1 >> (W * 3)) & mask;
+        }
+        if !tail.is_empty() {
+            let mut bit_off = chunks.len() * W * 8;
+            for slot in tail {
+                *slot = low_u32(read64(bit_off >> 3) >> (bit_off & BYTE_BIT_MASK)) & mask;
+                bit_off += W;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn unpack_padded_lanes<const LANES: usize>(
+    packed: &[u8],
+    bit_width: usize,
+    mask: u32,
+    out: &mut [u32],
+) {
+    let (chunks, tail) = out.as_chunks_mut::<LANES>();
+    let mut bit_pos = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(
+            *packed[bit_pos >> 3..]
+                .first_chunk::<8>()
+                .expect("padded packed slice carries >= 8 bytes past every lane"),
+        ) >> (bit_pos & BYTE_BIT_MASK);
+        let mut w = word;
+        for slot in chunk {
+            *slot = low_u32(w) & mask;
+            w >>= bit_width;
+        }
+        bit_pos += bit_width * LANES;
+    }
+    if !tail.is_empty() {
+        let mut w = u64::from_le_bytes(
+            *packed[bit_pos >> 3..]
+                .first_chunk::<8>()
+                .expect("padded packed slice carries >= 8 bytes past tail"),
+        ) >> (bit_pos & BYTE_BIT_MASK);
+        for slot in tail {
+            *slot = low_u32(w) & mask;
+            w >>= bit_width;
+        }
+    }
+}
+
+/// Unpack `count` (`<= 64`) LSB-first `bit_width`-bit deltas (`bit_width` in `13..=31`).
+/// Takes a zero-division multi-lane fast path when `packed` carries `+8B` trailing padding.
 #[inline]
 fn unpack_deltas_bit_packed(
     packed: &[u8],
@@ -822,6 +958,16 @@ fn unpack_deltas_bit_packed(
 ) {
     let bit_width_usize = usize::from(bit_width);
     let mask = (1u64 << u32::from(bit_width)) - 1;
+    let mask_u32 = low_u32(mask);
+    if packed.len() >= (count * bit_width_usize).div_ceil(8) + 8 {
+        let target = &mut deltas[..count];
+        match bit_width {
+            13..=16 => unpack_padded_lanes::<3>(packed, bit_width_usize, mask_u32, target),
+            17..=28 => unpack_padded_lanes::<2>(packed, bit_width_usize, mask_u32, target),
+            _ => unpack_padded_lanes::<1>(packed, bit_width_usize, mask_u32, target),
+        }
+        return;
+    }
     // Exact bulk lane limit: lane `i` has `(i * W) >> 3 + 8 <= packed.len()` iff
     // `i * W < (packed.len() - 7) * 8`, i.e., `i < ceil((packed.len() - 7) * 8 / W)`.
     let bulk_count = if packed.len() >= 8 {
@@ -988,9 +1134,9 @@ pub(super) fn unpack_group_checked<const VALIDATE: bool>(
     Ok(())
 }
 
-/// Read a single `bit_width`-bit (`1..=32`) LSB-first delta at `index` from `packed` in `O(1)`.
+/// Read a single `bit_width`-bit (`1..=32`) LSB-first unsigned value at `index` from `packed`.
 #[inline]
-fn read_packed_delta(packed: &[u8], bit_width: u8, index: usize) -> u32 {
+pub(crate) fn read_lsb_u32(packed: &[u8], bit_width: u8, index: usize) -> u32 {
     let bit_pos = index * usize::from(bit_width);
     let byte_off = bit_pos >> 3;
     let shift = bit_pos & BYTE_BIT_MASK;
@@ -1020,11 +1166,11 @@ pub(super) fn read_group_lane(group: ParsedGroup<'_>, lane: usize) -> u32 {
     if let Some(indices) = group.sparse_indices {
         let lane_u8 = narrow::<u8, _>(lane);
         return match indices.binary_search(&lane_u8) {
-            Ok(pos) => group.value_min + read_packed_delta(group.packed, group.bit_width, pos),
+            Ok(pos) => group.value_min + read_lsb_u32(group.packed, group.bit_width, pos),
             Err(_) => group.value_min,
         };
     }
-    group.value_min + read_packed_delta(group.packed, group.bit_width, lane)
+    group.value_min + read_lsb_u32(group.packed, group.bit_width, lane)
 }
 
 #[cfg(test)]

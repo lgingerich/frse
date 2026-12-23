@@ -54,7 +54,7 @@ use super::layout::{
     SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_VALIDITY, ValidatedLayout, WireBlockBuilder,
 };
 use super::repr::{FrseBuf, FrsePage};
-use crate::codecs::mini_block::MiniBlockIds;
+use crate::codecs::mini_block::encode_mini_block_ids;
 use crate::codecs::radix::RadixSample;
 use crate::config::{
     CodecConfig, DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
@@ -1037,7 +1037,7 @@ fn encode_whole_dictionary_into<'a>(
         finish_constant_into(rows, config, &anchor_data, total_raw, out)?;
         return Ok(WholeDictOutcome::Emitted);
     }
-    let Some(mini_ids) = MiniBlockIds::encode(&ids, distinct) else {
+    let Some(ids_wire) = encode_mini_block_ids(&ids, distinct) else {
         return Ok(WholeDictOutcome::Fallback);
     };
     drop(ids);
@@ -1048,7 +1048,7 @@ fn encode_whole_dictionary_into<'a>(
     let validity_hint = if has_val { row_count.div_ceil(8) } else { 0 };
     let mut builder = WireBlockBuilder::new_in(
         out,
-        64 + validity_hint + anchor_data.len().min(total_raw as usize) + row_count / 2,
+        64 + validity_hint + anchor_data.len().min(total_raw as usize) + ids_wire.len(),
         wire_cost::whole_dict_section_count(has_val),
     );
     let (null_count, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
@@ -1058,7 +1058,7 @@ fn encode_whole_dictionary_into<'a>(
         DictPageInput {
             offsets: &anchor_offsets,
             data: &anchor_data,
-            ids_wire_len: mini_ids.indexed_wire_len() as u64,
+            ids_wire_len: ids_wire.len() as u64,
             all_ascii,
         },
         config,
@@ -1068,7 +1068,7 @@ fn encode_whole_dictionary_into<'a>(
     dict_sec.finish()?;
 
     let mut ids_sec = builder.start_section(SLOT_DICT_IDS);
-    mini_ids.write_indexed_wire(ids_sec.buf_mut());
+    ids_sec.buf_mut().extend_from_slice(&ids_wire);
     ids_sec.finish()?;
 
     let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum());
