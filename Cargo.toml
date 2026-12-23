@@ -1,9 +1,7 @@
-# `crates/frse` (core codec), `crates/frse-arrow` (Apache Arrow adapter), and the dev-only
-# `crates/frse/benches/ffi` (C++ FFI baselines) share the workspace lockfile and profiles;
-# `fuzz` is an independent `cargo-fuzz` package. Default members leave out the FFI crate, whose
-# tests only link when `.bench_vendor/` is present.
+# `crates/frse` (core codec), `crates/frse-arrow` (Apache Arrow adapter), and `xtask` share the
+# workspace lockfile and profiles; `fuzz` is an independent `cargo-fuzz` package.
 [workspace]
-members = ["crates/frse", "crates/frse-arrow", "crates/frse/benches/ffi", "xtask"]
+members = ["crates/frse", "crates/frse-arrow", "xtask"]
 default-members = ["crates/frse", "crates/frse-arrow"]
 exclude = ["fuzz"]
 resolver = "3"
@@ -58,14 +56,16 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-unwrap_used = "warn"
+unwrap_used = "deny"
 too_many_lines = "warn"
 cognitive_complexity = "warn"
-cast_possible_truncation = "warn"
-cast_possible_wrap = "warn"
-cast_sign_loss = "warn"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
 shadow_unrelated = "warn"
-fn_params_excessive_bools = "warn"
-struct_excessive_bools = "warn"
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
 missing_panics_doc = "warn"
-allow_attributes_without_reason = "warn"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"

@@ -8,7 +8,10 @@ use super::framed::{
     decode_direct_symbol_plain, decode_direct_symbol_prefixed,
 };
 use super::gather::{checked_next_offset, for_each_whole_dict_id};
-use super::single_row::{GatherViewsSink, RowTargets, decode_framed_targets};
+use super::single_row::{
+    GatherViewsSink, RowTargets, decode_framed_targets, make_german_view_padded,
+    make_inline_view_padded,
+};
 use super::whole_dict::copy_flat_entry;
 use super::{PageDecoder, RangeOut};
 use crate::codecs::mini_block::{IdRangeRun, MiniBlockIdsView};
@@ -47,106 +50,6 @@ const U12_VIEW_TILE_MAX_BYTES: usize = 8 * 1024;
 // Inline-only pages (`len <= 12` for every row) always fit a full `VIEW_TILE_ROWS` tile inside
 // a reusable stack scratch buffer of size `VIEW_TILE_MAX_BYTES + SIMD_SLOP`.
 const _: () = assert!(VIEW_TILE_ROWS * 12 <= VIEW_TILE_MAX_BYTES);
-
-/// Bitmasks selecting the `len` inline payload bytes (bits `32..32 + 8 * len`) of a little-endian
-/// 16-byte German-string view after shifting a 16-byte load left by 32 bits.
-const INLINE_VIEW_MASKS: [u128; 13] = [
-    0x0000_0000_0000_0000_0000_0000_0000_0000,
-    0x0000_0000_0000_0000_0000_00FF_0000_0000,
-    0x0000_0000_0000_0000_0000_FFFF_0000_0000,
-    0x0000_0000_0000_0000_00FF_FFFF_0000_0000,
-    0x0000_0000_0000_0000_FFFF_FFFF_0000_0000,
-    0x0000_0000_0000_00FF_FFFF_FFFF_0000_0000,
-    0x0000_0000_0000_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_0000_00FF_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_0000_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_00FF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-];
-
-/// Build an inline (`len <= 12`) 16-byte little-endian German-string view without variable-length
-/// `memcpy` calls, using overlapping fixed-width loads.
-#[inline(always)]
-pub(super) fn make_inline_view_scalar(bytes: &[u8]) -> u128 {
-    let len = bytes.len();
-    if len == 0 {
-        return 0u128;
-    }
-    let len_u128 = u128::from(narrow::<u32, _>(len));
-    if len >= 8 {
-        let lo = u64::from_le_bytes(
-            *bytes
-                .first_chunk::<8>()
-                .expect("len >= 8 has an 8-byte head"),
-        );
-        let hi = u64::from_le_bytes(
-            *bytes[len - 8..]
-                .first_chunk::<8>()
-                .expect("len >= 8 has an 8-byte tail"),
-        );
-        let payload = u128::from(lo) | (u128::from(hi) << ((len - 8) * 8));
-        len_u128 | (payload << 32)
-    } else if len >= 4 {
-        let lo = u32::from_le_bytes(
-            *bytes
-                .first_chunk::<4>()
-                .expect("len >= 4 has a 4-byte head"),
-        );
-        let hi = u32::from_le_bytes(
-            *bytes[len - 4..]
-                .first_chunk::<4>()
-                .expect("len >= 4 has a 4-byte tail"),
-        );
-        let payload = u64::from(lo) | (u64::from(hi) << ((len - 4) * 8));
-        len_u128 | (u128::from(payload) << 32)
-    } else {
-        let mid = len >> 1;
-        let payload = u32::from(bytes[0])
-            | (u32::from(bytes[mid]) << (mid * 8))
-            | (u32::from(bytes[len - 1]) << ((len - 1) * 8));
-        len_u128 | (u128::from(payload) << 32)
-    }
-}
-
-/// Build an inline (`len <= 12`) 16-byte little-endian German-string view from `buf[start..start +
-/// len]` without branches on `len` or `memcpy` whenever `buf` has `>= 16 B` available from `start`
-/// (always true on `SIMD_SLOP`-padded decode buffers), falling back cleanly on an unpadded tail.
-#[inline(always)]
-pub(super) fn make_inline_view_padded(buf: &[u8], start: usize, len: usize) -> u128 {
-    if let Some(chunk16) = buf.get(start..).and_then(|s| s.first_chunk::<16>()) {
-        let word = u128::from_le_bytes(*chunk16);
-        u128::from(narrow::<u32, _>(len)) | ((word << 32) & INLINE_VIEW_MASKS[len])
-    } else {
-        make_inline_view_scalar(&buf[start..start + len])
-    }
-}
-
-#[inline(always)]
-pub(super) fn make_german_view_padded(
-    buf: &[u8],
-    start: usize,
-    len: usize,
-    buffer_id: u32,
-    offset: u32,
-) -> (u128, bool) {
-    if len <= 12 {
-        (make_inline_view_padded(buf, start, len), false)
-    } else {
-        let len_u32: u32 = narrow(len);
-        let prefix = u32::from_le_bytes(
-            *buf[start..]
-                .first_chunk::<4>()
-                .expect("outlined German-string row has len > 12 >= 4"),
-        );
-        let view = u128::from(len_u32)
-            | (u128::from(prefix) << 32)
-            | (u128::from(buffer_id) << 64)
-            | (u128::from(offset) << 96);
-        (view, true)
-    }
-}
 
 /// Return `true` in strict `O(1)` time when every row in the decoded range is guaranteed to fit
 /// inline (`len <= 12`), allowing `range_views` to reuse an L1-hot stack scratch tile instead of
@@ -593,7 +496,10 @@ pub(super) fn gather_dict_views_range(
     buffer_id_patch: u32,
     out_views: &mut Vec<u128>,
 ) {
-    debug_assert!(dict_views.len().is_power_of_two());
+    assert!(
+        dict_views.len().is_power_of_two(),
+        "dict_views length must be a power of two for bitmask indexing"
+    );
     let mask = dict_views.len() - 1;
     let buf_patch = u128::from(buffer_id_patch) << 64;
     ids.for_each_range_runs(range, |run| match run {
@@ -632,7 +538,10 @@ pub(super) fn gather_dict_views_indices(
     buffer_id_patch: u32,
     out_views: &mut Vec<u128>,
 ) -> Result<bool, FrseError> {
-    debug_assert!(dict_views.len().is_power_of_two());
+    assert!(
+        dict_views.len().is_power_of_two(),
+        "dict_views length must be a power of two for bitmask indexing"
+    );
     let mask = dict_views.len() - 1;
     let buf_patch = u128::from(buffer_id_patch) << 64;
     let mut has_outlined = false;

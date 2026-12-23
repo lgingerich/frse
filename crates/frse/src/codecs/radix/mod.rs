@@ -22,6 +22,7 @@ pub(crate) use encode::{
     skeleton_beats_ceiling, skeleton_entropy_stats,
 };
 #[cfg(test)]
+#[cfg(test)]
 pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
 #[cfg(test)]
 use encode::{RadixEncoded, encode_with_pfor_exceptions};
@@ -149,7 +150,7 @@ impl<const N: usize> Alphabet<N> {
     }
 
     #[must_use]
-    pub(crate) fn from_mask(mask: [u64; 4]) -> Self {
+    fn from_mask(mask: [u64; 4]) -> Self {
         assert!(
             mask_popcount(mask) as usize <= N,
             "radix discovery caps the alphabet mask at N bytes"
@@ -249,7 +250,7 @@ impl Alphabet16 {
     /// Bitmask of 4-bit digits (`0..16`) matching `byte` (exact or ASCII-CI).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn digit_mask_for_byte<const IGNORE_ASCII_CASE: bool>(&self, byte: u8) -> u16 {
+    fn digit_mask_for_byte<const IGNORE_ASCII_CASE: bool>(&self, byte: u8) -> u16 {
         let mut mask = 0u16;
         let d = self.inverse[usize::from(byte)];
         if d != NO_DIGIT {
@@ -550,7 +551,7 @@ impl RadixExceptions {
 
     /// Exact [`Self::write_wire`] size of an exception table with these row ids, data offsets,
     /// and `data_len` data bytes, without building the table.
-    pub(crate) fn wire_len_of(row_ids: &[u32], byte_offsets: &[u32], data_len: usize) -> usize {
+    fn wire_len_of(row_ids: &[u32], byte_offsets: &[u32], data_len: usize) -> usize {
         let mut sink = CountingSink::default();
         Self::write_wire_parts(row_ids, byte_offsets, &mut sink);
         u64_to_usize(sink.written_bytes()) + data_len
@@ -740,7 +741,7 @@ impl SkeletonTemplate {
     /// Decoded byte position (`0..total_len`) of variable nibble `var_idx` (`< variable_len`).
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn var_pos(&self, var_idx: usize) -> usize {
+    const fn var_pos(&self, var_idx: usize) -> usize {
         self.variable_positions[var_idx] as usize
     }
 
@@ -748,7 +749,7 @@ impl SkeletonTemplate {
     /// `pos` is a constant template byte.
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn var_index_at(&self, pos: usize) -> Option<usize> {
+    const fn var_index_at(&self, pos: usize) -> Option<usize> {
         let src = self.output_source_indices[pos >> 4][pos & 15];
         if src == 64 { None } else { Some(src as usize) }
     }

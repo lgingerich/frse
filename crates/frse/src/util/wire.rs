@@ -695,7 +695,7 @@ fn write_const_run(value_min: u32, run_groups: usize, out: &mut impl WireSink) {
 /// Write a single constant (`bit_width == 0`) FOR mini-block group whose every element equals
 /// `value` into `out` in `O(1)` time.
 #[inline]
-pub(crate) fn write_constant_packed_group(value: u32, out: &mut impl WireSink) {
+pub(super) fn write_constant_packed_group(value: u32, out: &mut impl WireSink) {
     let code = value_min_code_of(value);
     out.push_byte(code << 6);
     write_value_min(value, code, out);
@@ -732,7 +732,7 @@ fn write_sparse_group_deltas(
 /// (pass 1: `min`, `max`, `sum`; pass 2: `deltas`, `exception_count`, `or_acc`), returning the
 /// group's exact `u64` element sum and automatically selecting Sparse FOR whenever it is strictly
 /// smaller than Dense FOR.
-pub(crate) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink) -> u64 {
+pub(super) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink) -> u64 {
     let count = values.len();
     assert!(
         (1..=PACKED_GROUP_SIZE).contains(&count),

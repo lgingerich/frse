@@ -251,12 +251,15 @@ impl FramedScan<'_> {
                     handled = true;
                     return;
                 }
-                let plan = table.build_lex_prefix_plan(body_prefix);
-                if plan.is_empty() {
-                    handled = true;
-                    return;
-                }
-                if !plan.overflowed() {
+                let plan = match table.build_lex_prefix_plan(body_prefix) {
+                    crate::codecs::symbol::LexPlan::Empty => {
+                        handled = true;
+                        return;
+                    }
+                    crate::codecs::symbol::LexPlan::Overflowed => return,
+                    crate::codecs::symbol::LexPlan::Ready(plan) => plan,
+                };
+                {
                     let check = |t: &SymbolTable, s: &[u8], toks: Range<usize>| {
                         t.early_exit_starts_with::<false>(s, toks, body_prefix)
                     };

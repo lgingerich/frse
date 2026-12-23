@@ -10,16 +10,22 @@
               them once this crate moved under crates/"
 )]
 
-// Bench-support modules shared with `benches/frse`: the synthetic corpus feeds the codec tests,
-// and the Parquet/block baselines are roundtrip-tested here. The tests use only part of them.
-#[expect(dead_code, reason = "shared with benches/frse")]
-#[path = "../../benches/frse/baselines.rs"]
+// Pure-Rust synthetic corpus and Parquet/block baseline fixtures used by roundtrip and wire-safety
+// integration tests (and shared by `crates/frse-arrow/benches/arrow.rs`).
+#[expect(
+    dead_code,
+    reason = "test fixture module shared across integration tests"
+)]
 mod baselines;
-#[expect(dead_code, reason = "shared with benches/frse")]
-#[path = "../../benches/frse/corpus.rs"]
+#[expect(
+    dead_code,
+    reason = "synthetic regime generator shared with frse-arrow bench"
+)]
 mod corpus;
-#[expect(dead_code, reason = "shared with benches/frse")]
-#[path = "../../benches/frse/parquet_codecs.rs"]
+#[expect(
+    dead_code,
+    reason = "pure-Rust Parquet baseline codecs for baselines_roundtrip"
+)]
 mod parquet_codecs;
 
 mod baselines_roundtrip;
@@ -85,13 +91,21 @@ pub(crate) fn bit_is_set(bitmap: &[u64], row_idx: usize) -> bool {
     ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
 }
 
-/// Standard 3-tier codec configurations exercised by roundtrip and wire-safety tests.
+/// Standard codec configurations exercised by roundtrip and wire-safety tests (3 tiers under
+/// `ablation`, or the single default configuration otherwise to avoid redundant triple runs).
+#[cfg(feature = "ablation")]
 pub(crate) fn test_configs() -> [frse::CodecConfig; 3] {
     [
         test_config(256, 2),
         test_config(1024, 3),
         test_config(4096, 4),
     ]
+}
+
+/// Standard codec configuration exercised by roundtrip and wire-safety tests without `ablation`.
+#[cfg(not(feature = "ablation"))]
+pub(crate) fn test_configs() -> [frse::CodecConfig; 1] {
+    [frse::CodecConfig::default()]
 }
 
 /// Deterministic Knuth LCG PRNG for integration test fixtures.

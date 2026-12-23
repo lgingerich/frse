@@ -769,7 +769,7 @@ fn mask_to_arrays_match_take_across_whole_dictionary_and_framed() {
 /// `BinaryViewArray`, `DictionaryArray` (string & binary), range/take/mask, and NULLs
 /// (both partial NULLs and all-NULL).
 #[test]
-#[allow(
+#[expect(
     clippy::cognitive_complexity,
     clippy::too_many_lines,
     reason = "end-to-end Arrow roundtrip test covering all page array targets"

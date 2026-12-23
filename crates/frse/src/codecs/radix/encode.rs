@@ -4,8 +4,6 @@
 use std::ops::ControlFlow;
 
 use super::{Alphabet, Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
-#[cfg(test)]
-use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::bitmap::BITMAP_WORD_BITS;
 use crate::util::bytes::mask_popcount;
 use crate::util::input::{RowSource, try_for_each_row_batch};
@@ -1182,6 +1180,9 @@ pub(crate) fn encode_with_pfor_exceptions_into<'a>(
 /// Returns `None` if exceptions exceed budget (`<= 6.25%` valid rows and `<= 10%` raw bytes) or if
 /// total wire bytes (`payload + meta_bytes + exceptions`) fail to strictly beat `ceiling_bytes`.
 #[cfg(test)]
+pub(super) const TEST_RADIX_PADDING_BYTES: usize = 32;
+
+#[cfg(test)]
 pub(super) fn encode_with_pfor_exceptions<'a>(
     rows: &dyn RowSource<'a>,
     sizes: &PforSizes,
@@ -1190,7 +1191,9 @@ pub(super) fn encode_with_pfor_exceptions<'a>(
     let group_count = rows.len().div_ceil(PACKED_GROUP_SIZE);
     let sink = AllocatingPforSink {
         group_offsets: Vec::with_capacity(group_count + 1),
-        payload: Vec::with_capacity(u64_to_usize(sizes.payload_estimate) + RESIDUAL_PADDING_BYTES),
+        payload: Vec::with_capacity(
+            u64_to_usize(sizes.payload_estimate) + TEST_RADIX_PADDING_BYTES,
+        ),
         exception_data: Vec::new(),
     };
     let PforSinkResult {
@@ -1222,7 +1225,7 @@ pub(super) fn encode_with_pfor_exceptions<'a>(
             exception_data,
         )))
     };
-    payload.resize(payload.len() + RESIDUAL_PADDING_BYTES, 0);
+    payload.resize(payload.len() + TEST_RADIX_PADDING_BYTES, 0);
     shrink_if_oversized(&mut payload);
     Some(RadixEncoded {
         group_offsets,

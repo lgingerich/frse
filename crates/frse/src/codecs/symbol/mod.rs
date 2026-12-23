@@ -61,8 +61,9 @@ pub(crate) use decode::{InlineSymEntry, read_u12_token};
 pub(crate) use dispatch_u12_tier;
 pub(crate) use encode::{PreparedSymbolEncoder, SymbolEncoder};
 pub(crate) use query::{
-    NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter, SuffixMatch, TOK0_LCP_MATCHED,
-    TOK0_LCP_UNDECIDED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED, cmp_bytes_case, max_lcp_in_sorted,
+    LexPlan, NFA_PATTERN_LEN_MAX, NeedleHeads, NeedleTails, NfaFilter, SuffixMatch,
+    TOK0_LCP_MATCHED, TOK0_LCP_UNDECIDED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED, cmp_bytes_case,
+    max_lcp_in_sorted,
 };
 pub(crate) use train::{
     EncodeScratch, LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate,
@@ -118,7 +119,7 @@ pub(super) const U12_META_OFF_MASK: u32 = 0xFFFF;
 /// loads while only `0..u12_body_bytes + 16` is ever touched in L1d (~32–40 KiB active).
 #[inline(always)]
 #[must_use]
-pub(crate) const fn u12_bytes_capacity(tier: usize) -> usize {
+const fn u12_bytes_capacity(tier: usize) -> usize {
     tier * (PHRASE_LEN_MAX as usize) + (PHRASE_LEN_MAX as usize)
 }
 
@@ -152,7 +153,7 @@ impl SymbolWidth {
     /// Wire byte cost per emitted symbol code (`1.0` for `U8`, `1.5` for `U12`).
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn code_bytes(self) -> f64 {
+    const fn code_bytes(self) -> f64 {
         match self {
             Self::U8 => 1.0,
             Self::U12 => 1.5,
@@ -163,7 +164,7 @@ impl SymbolWidth {
     /// `ceil(1.5 * total_tokens)` for `U12`, written without intermediate multiplication overflow).
     #[inline(always)]
     #[must_use]
-    pub(crate) const fn payload_byte_len(self, total_tokens: u64) -> u64 {
+    const fn payload_byte_len(self, total_tokens: u64) -> u64 {
         match self {
             Self::U8 => total_tokens,
             Self::U12 => total_tokens + total_tokens.div_ceil(2),
@@ -411,7 +412,7 @@ impl SymbolTable {
     /// `len_max` in `1..=16` iff `body_count > 0`, and `prefix_count > 0` only when
     /// `body_count > 0` with valid monotonic `prefix_offsets`.
     #[must_use]
-    pub(crate) fn new_u8(
+    fn new_u8(
         lens_pad: Vec<u8>,
         table16: Vec<[u8; 16]>,
         body_count: u16,
@@ -456,7 +457,7 @@ impl SymbolTable {
     /// Construct a packed `SymbolWidth::U12` table directly from `(u12_meta, u12_bytes)` without
     /// allocating an intermediate 64 KiB `table16`.
     #[must_use]
-    pub(crate) fn new_u12(
+    fn new_u12(
         u12_meta: Vec<u32>,
         u12_bytes: Vec<u8>,
         u12_body_bytes: u32,
@@ -637,7 +638,7 @@ impl SymbolTable {
     /// Packed payload byte length for `total_tokens` continuous symbols.
     #[inline(always)]
     #[must_use]
-    pub(crate) fn payload_byte_len(&self, total_tokens: usize) -> usize {
+    fn payload_byte_len(&self, total_tokens: usize) -> usize {
         u64_to_usize(self.width.payload_byte_len(total_tokens as u64))
     }
 
@@ -645,7 +646,7 @@ impl SymbolTable {
     /// symbol table).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn tables_u8(&self) -> (&[[u8; 16]; 256], &[u8; 256]) {
+    fn tables_u8(&self) -> (&[[u8; 16]; 256], &[u8; 256]) {
         let Some(table) = self.table16.first_chunk::<256>() else {
             unreachable!("U8 table16 capacity must be 256");
         };
@@ -659,9 +660,7 @@ impl SymbolTable {
     /// (`N == self.table_capacity()`, `BYTES_LEN == u12_bytes_capacity(N)`).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn tables_u12<const N: usize, const BYTES_LEN: usize>(
-        &self,
-    ) -> (&[u32; N], &[u8; BYTES_LEN]) {
+    fn tables_u12<const N: usize, const BYTES_LEN: usize>(&self) -> (&[u32; N], &[u8; BYTES_LEN]) {
         let Some(meta) = self.u12_meta.first_chunk::<N>() else {
             unreachable!("u12_meta capacity must match dispatched power-of-two tier");
         };
@@ -694,7 +693,7 @@ impl SymbolTable {
     /// slicing into the phrase bytes.
     #[inline(always)]
     #[must_use]
-    pub(crate) fn phrase_len(&self, symbol_index: usize) -> usize {
+    fn phrase_len(&self, symbol_index: usize) -> usize {
         match self.width {
             SymbolWidth::U8 => usize::from(self.lens_pad[symbol_index]),
             SymbolWidth::U12 => (self.u12_meta[symbol_index] >> U12_META_LEN_SHIFT) as usize,
@@ -704,7 +703,7 @@ impl SymbolTable {
     /// Borrow the exact byte slice for `LongPrefix` `prefix_index` (`0..self.prefix_count`).
     #[inline(always)]
     #[must_use]
-    pub(crate) fn long_prefix(&self, prefix_index: usize) -> &[u8] {
+    fn long_prefix(&self, prefix_index: usize) -> &[u8] {
         let start = self.prefix_offsets[prefix_index] as usize;
         let end = self.prefix_offsets[prefix_index + 1] as usize;
         &self.prefix_bytes[start..end]
@@ -741,7 +740,7 @@ impl SymbolTable {
     /// avoiding a per-token `match self.width` branch in hot `Delta16` NFA loops.
     #[inline(always)]
     #[must_use]
-    pub(crate) fn any_phrase_len_width<const IS_U8: bool>(&self, symbol_index: usize) -> usize {
+    fn any_phrase_len_width<const IS_U8: bool>(&self, symbol_index: usize) -> usize {
         let body = usize::from(self.body_count);
         if symbol_index < body {
             if IS_U8 {

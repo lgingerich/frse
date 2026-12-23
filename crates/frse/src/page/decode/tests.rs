@@ -1,4 +1,6 @@
-use super::views::{make_german_view_padded, make_inline_view_padded, make_inline_view_scalar};
+use super::single_row::{
+    make_german_view_padded, make_inline_view_padded, make_inline_view_scalar,
+};
 
 #[test]
 fn branchless_inline_view_matches_scalar_for_all_lengths_and_tails() {

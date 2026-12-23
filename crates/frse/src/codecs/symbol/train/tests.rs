@@ -414,8 +414,11 @@ fn u12_break_even_gate_skips_short_rows_and_high_compression_blocks() {
     assert!(u12_beats_margin(300_000, floor_1mib, 3));
 
     // 3. Respects default 3% U12 margin vs 0% margin.
-    let cfg = CodecConfig::default();
-    assert!(!u12_beats_margin(102, 100, cfg.u12_margin_percent()));
+    assert!(!u12_beats_margin(
+        102,
+        100,
+        crate::config::U12_MARGIN_PERCENT
+    ));
     assert!(u12_beats_margin(102, 100, 0));
 }
 

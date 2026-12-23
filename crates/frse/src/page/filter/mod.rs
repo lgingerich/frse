@@ -24,14 +24,6 @@ use std::ops::{Bound, Range};
 
 use scan::{FilterScope, PageScan};
 
-/// Borrow the per-thread reusable decode scratch buffer (`QUERY_SCRATCH.decode_buf`) with
-/// bounded high-water retention on exit, shared with [`super::rows::PageRows::eq`] for long
-/// `RowLz` rows.
-#[inline]
-pub(super) fn with_decode_scratch<R>(body: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    scan::with_query_scratch(|s| &s.decode_buf, body)
-}
-
 use super::repr::FrsePage;
 use crate::errors::FrseError;
 use crate::util::bitmap::{BITMAP_WORD_BITS, BITMAP_WORD_MASK, word_tail_mask};

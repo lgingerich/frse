@@ -172,26 +172,27 @@ Every page takes one of two physical layouts—**`WholeDictionary`** (whole-stri
 > - **`const_prefix` / `Delta16`** (Stage 1) strip *page-wide* or *local adjacent (16-row)* prefixes.
 > - **`Symbol` + `LongPrefix`** (Stage 2) is a *substring phrase table* (`1..=16 B` body phrases plus `17..=272 B` Token-0 hot prefixes) that compresses individual rows byte-by-byte.
 
-The encoder selects both stages via a `< 50 µs` zero-BPE 3-tier algebraic planner over a stratified 64-row sample, running at most one `SymbolTable::train` per framed page. For a readable pure-Python reference of the core two-stage concepts, see the [Python reference](docs/python_reference) alongside [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The encoder selects both stages via a `< 50 µs` zero-BPE 3-tier algebraic planner over a stratified 64-row sample, running at most one `SymbolTable::train` per framed page. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full pipeline and module layering contract.
 
 ## Development
 
 ```bash
-cargo run --example basic                   # quick encode, decode, and filter walkthrough
-cargo run -p frse-arrow --example arrow     # Apache Arrow StringArray / StringViewArray example
-cargo test --lib --tests                    # library and integration tests
-cargo bench --bench frse -- real --split dev # benchmark on the canonical real-world corpus (needs .bench_vendor/)
+cargo run --example basic                     # quick encode, decode, and filter walkthrough
+cargo run -p frse-arrow --example arrow       # Apache Arrow StringArray / StringViewArray example
+cargo test --workspace --all-features         # unit, integration, and doc tests
+cargo xtask arch-check                        # verify acyclic module DAG and TigerStyle guardrails
+cargo xtask bench decode                      # Criterion decode microbenchmarks
+cargo xtask bench filter                      # Criterion filter microbenchmarks
 ```
 
-The full benchmark suite, including comparisons against FSST, OnPair, and Parquet encodings, is described in [crates/frse/benches/README.md](crates/frse/benches/README.md). The Arrow adapter lives in [`crates/frse-arrow/`](crates/frse-arrow).
+The Apache Arrow adapter lives in [`crates/frse-arrow/`](crates/frse-arrow).
 
 ## Documentation
 
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — Two-stage design, module boundaries, and core invariants.
 - [FUNDAMENTALS.md](docs/FUNDAMENTALS.md) — First-principles walkthrough, visual examples, and SIMD/ILP decode internals.
 - [WIRE_FORMAT.md](docs/WIRE_FORMAT.md) — Normative binary format specification and golden test vectors.
-- [python_reference/](docs/python_reference) — Readable pure-Python implementation of the FRSE two-stage algorithms.
-- [RESEARCH_LOG.md](docs/RESEARCH_LOG.md) — Historical prototyping logs and early benchmark history.
+- [TESTING_PHILOSOPHY.md](docs/TESTING_PHILOSOPHY.md) — Differential oracle, `proptest`, fuzzing, Miri, and Kani verification architecture.
 
 ## License
 

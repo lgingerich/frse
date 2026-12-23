@@ -508,7 +508,11 @@ pub(crate) fn try_write_folded_validity(bitmap: &[u8], num_rows: usize, out: &mu
         };
         out[base + (g >> 2)] |= tag << ((g & 3) * 2);
     }
-    debug_assert_eq!(mixed_off, base + folded_len);
+    assert_eq!(
+        mixed_off,
+        base + folded_len,
+        "folded validity mixed-word write offset must match folded_len"
+    );
     true
 }
 

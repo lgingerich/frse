@@ -21,6 +21,7 @@ mod estimate;
 mod inspect;
 mod plan;
 mod residual;
+mod scratch;
 mod wire_cost;
 
 pub use estimate::SizeEstimate;
@@ -35,6 +36,9 @@ use residual::{
     RadixBudget, RawResidualSpec, SymbolEmitCtx, emit_fast_residual_into, emit_or_defer_radix_step,
     emit_raw_into, try_emit_prebuilt_radix_into,
 };
+use scratch::{PageEncodeScratch, WholeDictScratch};
+#[cfg(test)]
+use scratch::{SCRATCH_OFFSETS_RETAIN_MAX, SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX};
 use wire_cost::{
     COMPACT_ANCHOR_MIN_BYTES, delta16_const_prefix_worthwhile, effective_block_config,
     for_each_delta16_group_row_stripped,
@@ -52,8 +56,6 @@ use super::layout::{
 use super::repr::{FrseBuf, FrsePage};
 use crate::codecs::mini_block::MiniBlockIds;
 use crate::codecs::radix::RadixSample;
-use crate::codecs::row_lz::RowLzScratch;
-use crate::codecs::symbol::EncodeScratch;
 use crate::config::{
     CodecConfig, DECODE_BUFFER_PADDING, WHOLE_DICTIONARY_ANCHOR_BYTES_MAX,
     WHOLE_DICTIONARY_FALLBACK_ROWS_MIN,
@@ -196,68 +198,6 @@ impl<'a> EncodeInput<'a> {
     }
 }
 
-/// Maximum retained element capacity for `PageEncodeScratch::{token_offsets, comp_offsets}`
-/// (`128K * 4 B = 512 KiB`, matching [`WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX`] while covering
-/// 122K-row DuckDB row groups without per-page reallocation).
-const SCRATCH_OFFSETS_RETAIN_MAX: usize = 128 * 1024;
-/// Maximum retained byte capacity for `PageEncodeScratch::row_lz_payload` (`1 MiB`, covering
-/// standard 1 MiB pages while releasing multi-hundred-MiB transient spikes on exit).
-const SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX: usize = 1024 * 1024;
-
-/// Reusable per-encoder heap workspaces across Stage 1 (`WholeDictionary` deduplication) and
-/// Stage 2 (`Symbol` training/encoding, transient offset/payload buffers, and `RowLz`
-/// preset-dictionary/hash tables).
-///
-/// Sub-workspaces allocate lazily on first use so stateless `FrseCodec::encode` calls on `Radix` /
-/// `Empty` / `Raw` blocks pay zero scratch allocation.
-#[derive(Debug, Default)]
-pub(super) struct PageEncodeScratch {
-    pub(super) symbol: EncodeScratch,
-    pub(super) token_offsets: Vec<u32>,
-    pub(super) comp_offsets: Vec<u32>,
-    pub(super) row_lz_payload: Vec<u8>,
-    row_lz: Option<Box<RowLzScratch>>,
-    whole_dict: Option<Box<WholeDictScratch>>,
-}
-
-impl PageEncodeScratch {
-    #[inline]
-    pub(super) fn row_lz_mut(&mut self) -> &mut RowLzScratch {
-        self.row_lz
-            .get_or_insert_with(|| Box::new(RowLzScratch::new()))
-    }
-
-    #[inline]
-    pub(super) fn row_lz_parts_mut(&mut self) -> (&mut RowLzScratch, &mut Vec<u32>, &mut Vec<u8>) {
-        let row_lz = self
-            .row_lz
-            .get_or_insert_with(|| Box::new(RowLzScratch::new()));
-        (row_lz, &mut self.comp_offsets, &mut self.row_lz_payload)
-    }
-
-    #[inline]
-    pub(super) fn whole_dict_mut(&mut self) -> &mut WholeDictScratch {
-        self.whole_dict
-            .get_or_insert_with(|| Box::new(WholeDictScratch::default()))
-    }
-
-    #[inline]
-    pub(super) fn trim_offsets(buf: &mut Vec<u32>) {
-        buf.clear();
-        if buf.capacity() > SCRATCH_OFFSETS_RETAIN_MAX {
-            buf.shrink_to(SCRATCH_OFFSETS_RETAIN_MAX);
-        }
-    }
-
-    #[inline]
-    pub(super) fn trim_row_lz_payload(buf: &mut Vec<u8>) {
-        buf.clear();
-        if buf.capacity() > SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX {
-            buf.shrink_to(SCRATCH_ROW_LZ_PAYLOAD_RETAIN_MAX);
-        }
-    }
-}
-
 /// Reusable stateful FRSE page encoder owning [`CodecConfig`], internal training/encoding scratch
 /// buffers, and an optional in-memory `SymbolTable` cache with zero hidden thread-local storage.
 ///
@@ -287,8 +227,13 @@ impl PageEncodeScratch {
 pub struct FrseEncoder {
     config: CodecConfig,
     scratch: PageEncodeScratch,
-    symbol_cache: Option<CachedSymbolTable>,
-    symbol_cache_enabled: bool,
+    symbol_cache: SymbolCacheState,
+}
+
+#[derive(Debug)]
+enum SymbolCacheState {
+    Disabled,
+    Enabled(Option<Box<CachedSymbolTable>>),
 }
 
 impl Default for FrseEncoder {
@@ -348,8 +293,7 @@ impl FrseEncoder {
         Self {
             config,
             scratch: PageEncodeScratch::default(),
-            symbol_cache: None,
-            symbol_cache_enabled: true,
+            symbol_cache: SymbolCacheState::Enabled(None),
         }
     }
 
@@ -360,10 +304,11 @@ impl FrseEncoder {
     #[inline]
     #[must_use]
     pub fn with_symbol_cache(mut self, enabled: bool) -> Self {
-        self.symbol_cache_enabled = enabled;
-        if !enabled {
-            self.symbol_cache = None;
-        }
+        self.symbol_cache = match (enabled, self.symbol_cache) {
+            (false, _) => SymbolCacheState::Disabled,
+            (true, SymbolCacheState::Disabled) => SymbolCacheState::Enabled(None),
+            (true, existing @ SymbolCacheState::Enabled(_)) => existing,
+        };
         self
     }
 
@@ -372,14 +317,16 @@ impl FrseEncoder {
     /// Call this between unrelated columns when pooling one `FrseEncoder` on a worker thread.
     #[inline]
     pub fn reset_cache(&mut self) {
-        self.symbol_cache = None;
+        if let SymbolCacheState::Enabled(slot) = &mut self.symbol_cache {
+            *slot = None;
+        }
     }
 
     /// Return whether cross-page in-memory `SymbolTable` caching is enabled.
     #[inline]
     #[must_use]
     pub const fn symbol_cache_enabled(&self) -> bool {
-        self.symbol_cache_enabled
+        matches!(self.symbol_cache, SymbolCacheState::Enabled(_))
     }
 
     /// Return the active [`CodecConfig`].
@@ -441,7 +388,10 @@ impl FrseEncoder {
         input: EncodeInput<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
-        let symbol_cache = self.symbol_cache_enabled.then_some(&mut self.symbol_cache);
+        let symbol_cache = match &mut self.symbol_cache {
+            SymbolCacheState::Enabled(slot) => Some(slot),
+            SymbolCacheState::Disabled => None,
+        };
         dispatch_encode_input!(input, |rows_source| encode_source_into(
             &rows_source,
             &self.config,
@@ -517,7 +467,7 @@ fn encode_source_into<'a>(
     rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
-    symbol_cache: Option<&mut Option<CachedSymbolTable>>,
+    symbol_cache: Option<&mut Option<Box<CachedSymbolTable>>>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     out.clear();
@@ -607,7 +557,7 @@ fn encode_framed_appending<'a>(
 /// Mutable framing + residual emission context for one `Framed` (`Delta16` or `Direct`) page.
 struct FramedEmitCtx<'a, 'b> {
     config: &'a CodecConfig,
-    symbol_cache: Option<&'b mut Option<CachedSymbolTable>>,
+    symbol_cache: Option<&'b mut Option<Box<CachedSymbolTable>>>,
     extra_flags: u16,
     skip_symbol: bool,
     scratch: &'b mut PageEncodeScratch,
@@ -692,7 +642,7 @@ impl FramedEmitCtx<'_, '_> {
         };
         let (emitted, pending) =
             self.emit_framed_residuals_into(residual_view, raw, false, deferred_radix, builder)?;
-        self.commit_pending_symbol(pending, builder.buf_mut());
+        self.commit_pending_symbol(pending, builder.buf());
         Ok(emitted)
     }
 
@@ -729,9 +679,9 @@ impl FramedEmitCtx<'_, '_> {
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
         }
         emit_row_lens_section(&row_out_offsets, &mut builder)?;
-        let aux_start = builder.begin_section(SLOT_AUX);
-        write_indexed_packed(prefix_lens.as_slice(), builder.buf_mut());
-        builder.finish_section(SLOT_AUX, aux_start)?;
+        let mut aux = builder.start_section(SLOT_AUX);
+        write_indexed_packed(prefix_lens.as_slice(), aux.buf_mut());
+        aux.finish()?;
 
         let allows_empty =
             !cp.is_empty() && exact_cp.allows_empty(rows.has_nulls(), self.config.store_validity());
@@ -870,7 +820,7 @@ impl FramedEmitCtx<'_, '_> {
             (em, pending, None)
         };
 
-        self.commit_pending_symbol(pending, builder.buf_mut());
+        self.commit_pending_symbol(pending, builder.buf());
         Ok(DirectPayloadResult::with_cp(emitted, used_cp))
     }
 
@@ -966,13 +916,13 @@ fn push_optional_validity<'a>(
         && (null_count as usize) < rows.len()
         && let Some(bitmap) = rows.validity_bitmap()
     {
-        let start = builder.begin_section(SLOT_VALIDITY);
-        if crate::util::bitmap::try_write_folded_validity(bitmap, rows.len(), builder.buf_mut()) {
-            builder.finish_section(SLOT_VALIDITY, start)?;
+        let mut sec = builder.start_section(SLOT_VALIDITY);
+        if crate::util::bitmap::try_write_folded_validity(bitmap, rows.len(), sec.buf_mut()) {
+            sec.finish()?;
             return Ok((null_count, true));
         }
-        builder.buf_mut().extend_from_slice(bitmap);
-        builder.finish_section(SLOT_VALIDITY, start)?;
+        sec.buf_mut().extend_from_slice(bitmap);
+        sec.finish()?;
     }
     Ok((null_count, false))
 }
@@ -982,9 +932,9 @@ fn emit_row_lens_section(
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<(), FrseError> {
     if row_out_offsets.len() > 1 {
-        let lens_start = builder.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_lens(row_out_offsets, builder.buf_mut());
-        builder.finish_section(SLOT_ROW_LENS, lens_start)?;
+        let mut sec = builder.start_section(SLOT_ROW_LENS);
+        write_indexed_packed_u32_lens(row_out_offsets, sec.buf_mut());
+        sec.finish()?;
     }
     Ok(())
 }
@@ -1006,9 +956,9 @@ fn finish_zero_payload_appending<'a>(
         flags |= FLAG_FOLDED_VALIDITY;
     }
     if row_count > 0 {
-        let lens_start = builder.begin_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_constant(0, row_count, builder.buf_mut());
-        builder.finish_section(SLOT_ROW_LENS, lens_start)?;
+        let mut sec = builder.start_section(SLOT_ROW_LENS);
+        write_indexed_packed_u32_constant(0, row_count, sec.buf_mut());
+        sec.finish()?;
     }
     builder.finish(BlockHeader::new(
         AnchorMode::Direct,
@@ -1099,7 +1049,7 @@ fn encode_whole_dictionary_into<'a>(
     );
     let (null_count, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
 
-    let dict_start = builder.begin_section(SLOT_DICT_PAGE);
+    let mut dict_sec = builder.start_section(SLOT_DICT_PAGE);
     emit_whole_dict_page_appending(
         DictPageInput {
             offsets: &anchor_offsets,
@@ -1109,13 +1059,13 @@ fn encode_whole_dictionary_into<'a>(
         },
         config,
         scratch,
-        builder.buf_mut(),
+        dict_sec.buf_mut(),
     )?;
-    builder.finish_section(SLOT_DICT_PAGE, dict_start)?;
+    dict_sec.finish()?;
 
-    let ids_start = builder.begin_section(SLOT_DICT_IDS);
-    mini_ids.write_indexed_wire(builder.buf_mut());
-    builder.finish_section(SLOT_DICT_IDS, ids_start)?;
+    let mut ids_sec = builder.start_section(SLOT_DICT_IDS);
+    mini_ids.write_indexed_wire(ids_sec.buf_mut());
+    ids_sec.finish()?;
 
     let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum());
     if folded_validity {
@@ -1167,11 +1117,12 @@ fn emit_whole_dict_page_appending(
         let emitted =
             encode_framed_appending(&dict_rows, &dict_config, FLAG_SORTED_UNIQUE, scratch, out)?;
         let compact_len = out.len() - start;
-        let compact_max_pct = 100 - config.anchor_compact_margin_percent();
-        let page_savings_ok = flat_page_len.saturating_sub(compact_len) * 100
-            >= flat_whole_page_len * config.indirection_margin_percent();
         if emitted.is_direct_raw
-            || (compact_len * 100 <= flat_page_len * compact_max_pct && page_savings_ok)
+            || wire_cost::whole_dict_compaction_beats_flat(
+                compact_len,
+                flat_page_len,
+                flat_whole_page_len,
+            )
         {
             return Ok(());
         }
@@ -1791,107 +1742,6 @@ fn whole_dictionary_exceeds_raw(
     let bit_width = (distinct - 1).ilog2() as usize + 1;
     let mini_ids_floor = (seen_valid * bit_width) / 8;
     unique_bytes + mini_ids_floor >= seen_raw_bytes
-}
-
-/// Empty-slot sentinel for [`WholeDictDedupSlot::id_plus_one`].
-const DEDUP_SLOT_EMPTY: u32 = 0;
-
-/// Maximum retained open-addressing slots in [`WholeDictScratch`] between pages (`64K * 8 B =
-/// 512 KiB`) so one high-cardinality page does not permanently pin multi-MiB scratch memory.
-const WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX: usize = 64 * 1024;
-
-#[derive(Debug, Clone, Copy, Default)]
-struct WholeDictDedupSlot {
-    /// Upper 32 bits of the 64-bit row hash; filters bucket collisions without touching row data.
-    fp: u32,
-    /// `0` when empty; otherwise `unique_id + 1`.
-    id_plus_one: u32,
-}
-
-/// Reusable flat open-addressing hash table for `WholeDictionary` deduplication (8 B per slot,
-/// zero per-page table allocation in steady state, L1d-resident for `<= 512` distinct rows).
-#[derive(Debug, Default)]
-pub(super) struct WholeDictScratch {
-    slots: Vec<WholeDictDedupSlot>,
-    hashes: Vec<u64>,
-}
-
-impl WholeDictScratch {
-    fn reset(&mut self, row_count: usize) {
-        let initial = row_count.next_power_of_two().clamp(64, 1024);
-        self.slots.clear();
-        self.slots.resize(initial, WholeDictDedupSlot::default());
-        self.hashes.clear();
-    }
-
-    #[inline(always)]
-    fn find(&self, row: &[u8], hash: u64, unique_rows: &[&[u8]]) -> Result<u32, usize> {
-        let fp = (hash >> 32) as u32;
-        let mask = self.slots.len() - 1;
-        let mut idx = u64_to_usize(hash) & mask;
-        loop {
-            let slot = self.slots[idx];
-            if slot.id_plus_one == DEDUP_SLOT_EMPTY {
-                return Err(idx);
-            }
-            let id = slot.id_plus_one - 1;
-            if slot.fp == fp && unique_rows[id as usize] == row {
-                return Ok(id);
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    #[inline(always)]
-    fn insert_at(&mut self, slot_idx: usize, hash: u64, new_id: u32) {
-        self.slots[slot_idx] = WholeDictDedupSlot {
-            fp: (hash >> 32) as u32,
-            id_plus_one: new_id + 1,
-        };
-        self.hashes.push(hash);
-        if self.hashes.len() * 2 >= self.slots.len() {
-            self.grow();
-        }
-    }
-
-    fn insert_absent(&mut self, hash: u64, new_id: u32) {
-        let mask = self.slots.len() - 1;
-        let mut idx = u64_to_usize(hash) & mask;
-        while self.slots[idx].id_plus_one != DEDUP_SLOT_EMPTY {
-            idx = (idx + 1) & mask;
-        }
-        self.insert_at(idx, hash, new_id);
-    }
-
-    #[cold]
-    fn grow(&mut self) {
-        let new_len = self.slots.len() * 2;
-        self.slots.clear();
-        self.slots.resize(new_len, WholeDictDedupSlot::default());
-        let mask = new_len - 1;
-        for (id, &hash) in self.hashes.iter().enumerate() {
-            let mut idx = u64_to_usize(hash) & mask;
-            while self.slots[idx].id_plus_one != DEDUP_SLOT_EMPTY {
-                idx = (idx + 1) & mask;
-            }
-            self.slots[idx] = WholeDictDedupSlot {
-                fp: (hash >> 32) as u32,
-                id_plus_one: narrow::<u32, _>(id + 1),
-            };
-        }
-    }
-
-    fn trim_excess(&mut self) {
-        if self.slots.capacity() > WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX {
-            self.slots.clear();
-            self.slots.shrink_to(WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX);
-        }
-        if self.hashes.capacity() > WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX / 2 {
-            self.hashes.clear();
-            self.hashes
-                .shrink_to(WHOLE_DICT_SCRATCH_RETAIN_SLOTS_MAX / 2);
-        }
-    }
 }
 
 fn deduplicate_whole_dictionary_rows<'a>(

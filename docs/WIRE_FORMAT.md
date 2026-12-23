@@ -45,7 +45,7 @@ Variable-length unsigned integer arrays share a unified 64-element FoR mini-bloc
 
 ### 1.2 Directory-Indexed Packed Integer Arrays (`IndexedPackedU32`)
 
-Used by `[4] ROW_LENS`, `[5] AUX` (`Delta16` `prefix_lens`), and `[7] RESIDUALS` (`Symbol` `tok_wire`, `RowLz` `comp_lens`) for strict `O(1)` random access to both individual values and prefix sums:
+Used by `[4] ROW_LENS`, `[5] AUX` (`Delta16` `prefix_lens`), and `[7] RESIDUALS` (`RowLz` `comp_lens`; `Symbol` `tok_wire` uses `SymbolTokIndexView`, §2.4) for strict `O(1)` random access to both individual values and prefix sums:
 
 - **`count == 0`:** `0` bytes.
 - **`count > 0`:** 1-byte mode tag:
@@ -116,7 +116,7 @@ Used by `WholeDictionary` (`[2] DICT_IDS`) for `O(1)` row-to-entry ID lookup wit
                 [len: u32 LE; k] in ascending slot order; every present len > 0.
                 Payloads follow contiguously at 16 + 4*k in ascending slot order.
 
-  Common:       [0] VALIDITY           Raw Arrow LSB-first bitmap
+  Common:       [0] VALIDITY           Arrow LSB-first bitmap (or per-64-row folded if FLAG_FOLDED_VALIDITY, §1.5)
   WholeDict:    [1] DICT_PAGE          Embedded Framed FrsePage (depth <= 1)
                 [2] DICT_IDS           MiniBlockIds (§1.4)
                 [3..=7]                forbidden

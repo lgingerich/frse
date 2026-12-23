@@ -466,7 +466,7 @@ Instead of unpacking nibbles or 6-bit fields character-by-character, all three r
 Random access takes a specialized low-latency path rather than reusing the bulk 4-quarter machinery:
 
 1. **`WholeDictionary`:** 1 branchless `MiniBlockIdsView::get(row_id)` lookup (`g = row_id >> 6`; constant, inline-sparse `popcount`, or single `u64` shift-and-mask) + 1 lookup into the embedded `DICT_PAGE` (`O(1)` zero-copy slice when flat).
-2. **`Direct + Symbol` ultra-fast path:** Reads `[tok_start..tok_end]` from the `IndexedPackedU32` token-offset directory and runs `symbol_table.decode_ra_tokens` directly into `dst` (handling optional `const_prefix` or Token-0 `LongPrefix`).
+2. **`Direct + Symbol` ultra-fast path:** Reads `[tok_start..tok_end]` from the `SymbolTokIndexView` block-indexed token-offset directory and runs `symbol_table.decode_ra_tokens` directly into `dst` (handling optional `const_prefix` or Token-0 `LongPrefix`).
 3. **`Delta16` backward-skip reconstruction (`O(|row_r|)`):** Within row `r`'s 16-row restart group, walks `prefix_lens` backward to find the minimal suffix segments contributing bytes to `row[r]` and decodes only those segments straight into their target spans in `dst`.
 4. **Zero-overhead radix exceptions on clean rows:** Random access only performs the `O(log k)` binary search in `RadixExceptions` when `ps == pe` — non-exception rows never touch the exception table.
 5. **Vectorized range & take (`range`, `indices`, `mask` in [`src/page/decode/`](../crates/frse/src/page/decode/mod.rs)):** Hoists `Level::new()` SIMD dispatch, LUT registers, and group cursors once across a batch or selection vector for Arrow/columnar late materialization.

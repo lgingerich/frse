@@ -2,6 +2,7 @@
 //!
 //! Run `cargo xtask help` for usage.
 
+mod arch;
 mod asm;
 mod bench;
 mod profile;
@@ -39,6 +40,8 @@ enum Commands {
     Asm(asm::Args),
     /// Profile one benchmark with samply or macOS `sample` (`--text` / `--breakdown`).
     Profile(profile::Args),
+    /// Enforce acyclic module layering and TigerStyle hygiene (`unsafe` allowlist, reasoned lints).
+    ArchCheck,
 }
 
 fn main() -> ExitCode {
@@ -50,6 +53,7 @@ fn main() -> ExitCode {
         Commands::Snapshot(args) => bench::snapshot(&args),
         Commands::Asm(args) => asm::asm(&args),
         Commands::Profile(args) => profile::profile(&args, &raw_args),
+        Commands::ArchCheck => arch::arch_check(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

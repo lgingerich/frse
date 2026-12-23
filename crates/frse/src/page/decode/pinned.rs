@@ -14,14 +14,14 @@ use super::framed::{
 use super::gather::{checked_next_offset, gather_whole_dict_ids, precompute_gather_offsets};
 use super::single_row::{
     GatherViewsSink, RowTargets, decode_framed_row_from_group, decode_lz_targets,
-    decode_radix_targets, decode_raw_targets,
+    decode_radix_targets, decode_raw_targets, make_german_view_padded,
 };
 use super::views::{
     ViewsOut, build_flat_dict_views, decode_constant_indices_views, decode_constant_range_views,
     decode_delta16_radix_views, decode_delta16_symbol_views, decode_direct_radix_views,
     decode_direct_raw_views, decode_direct_row_lz_views, decode_direct_symbol_views,
     decode_range_views_inline_scratch_with, decode_range_views_tiled, gather_dict_views_indices,
-    gather_dict_views_range, is_inline_only_o1, make_german_view_padded, measure_gather_views,
+    gather_dict_views_range, is_inline_only_o1, measure_gather_views,
 };
 use super::whole_dict::{DictBacking, FlatDictSlice, SmallDictTable};
 use super::{
@@ -374,7 +374,10 @@ impl<'a> FrsePinnedPage<'a> {
             self.decode_range_into(0..self.page.row_count(), buf, row_offsets, total_raw)
                 .expect("total_raw_bytes and row_count + 1 are exact")
         });
-        debug_assert_eq!(written as usize, total_raw);
+        assert_eq!(
+            written as usize, total_raw,
+            "pinned all decode length must match total_raw"
+        );
     }
 
     /// Decode a contiguous slice `range` of rows into reusable flat `output` and `row_offsets`.
@@ -382,6 +385,9 @@ impl<'a> FrsePinnedPage<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
     /// `page.row_count()`.
+    ///
+    /// # Panics
+    /// Panics only if a trusted wire buffer violates internal decoded-length invariants.
     pub fn range(
         &self,
         range: Range<u32>,
@@ -415,7 +421,10 @@ impl<'a> FrsePinnedPage<'a> {
         });
         match result {
             Ok(written) => {
-                debug_assert_eq!(written as usize, range_bytes);
+                assert_eq!(
+                    written as usize, range_bytes,
+                    "pinned range decode length must match range_bytes"
+                );
                 Ok(())
             }
             Err(err) => {
@@ -449,6 +458,9 @@ impl<'a> FrsePinnedPage<'a> {
     /// # Errors
     /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
     /// `page.row_count()`.
+    ///
+    /// # Panics
+    /// Panics only if a trusted wire buffer violates internal view-count invariants.
     pub fn range_views(
         &self,
         range: Range<u32>,
@@ -493,7 +505,7 @@ impl<'a> FrsePinnedPage<'a> {
                 out_views,
                 |views_out| self.decode_framed_range_views_into(range, views_out),
             )?;
-            debug_assert_eq!(out_views.len(), count);
+            assert_eq!(out_views.len(), count, "inline range_views count mismatch");
             return Ok(false);
         }
         let result = with_slop_vec(output, 0, range_bytes, |buf| {
@@ -508,14 +520,8 @@ impl<'a> FrsePinnedPage<'a> {
                 },
             )
         });
-        let has_outlined = match result {
-            Ok(outlined) => outlined,
-            Err(err) => {
-                output.clear();
-                return Err(err);
-            }
-        };
-        debug_assert_eq!(out_views.len(), count);
+        let has_outlined = result.inspect_err(|_| output.clear())?;
+        assert_eq!(out_views.len(), count, "range_views count mismatch");
         if !has_outlined {
             output.clear();
         }

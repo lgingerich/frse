@@ -1,7 +1,4 @@
-//! Parquet/block baseline columnar string codecs.
-//!
-//! Official upstream C++ symbol/phrase baselines (FSST-8/12, OptFSST-8/12, OnPair16) live in
-//! `benches/ffi`.
+//! Pure-Rust Parquet/block baseline columnar string codecs for roundtrip test verification.
 
 use crate::parquet_codecs::{
     DeltaByteArrayBlock, DeltaByteArrayZstd3Block, DeltaLengthByteArrayBlock,

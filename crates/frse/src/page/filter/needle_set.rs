@@ -10,13 +10,13 @@ use crate::util::{narrow, u64_to_usize};
 pub(super) const NEEDLE_HASH_SET_MIN: usize = 5;
 
 const EMPTY_SLOT_INDEX: u32 = u32::MAX;
+const HASH_K: u64 = 0x517C_C1B7_2722_0A95;
 
 /// Fast 8-byte word-wise 64-bit hash with Murmur3 `fmix64` avalanche for `IN`-list hash sets
 /// (`~0.4 cycles/byte` vs `~3 cycles/byte` for byte-wise FNV-1a).
 #[inline]
 #[must_use]
 fn fast_hash_bytes<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u64 {
-    const HASH_K: u64 = 0x517C_C1B7_2722_0A95;
     let mut h = (bytes.len() as u64).wrapping_mul(HASH_K);
     let (chunks, tail) = bytes.as_chunks::<8>();
     for chunk in chunks {
@@ -563,7 +563,6 @@ pub(super) fn pack_head16<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> (u64, 
 
 #[inline(always)]
 fn hash_head16_len((lo, hi): (u64, u64), len: u32) -> u64 {
-    const HASH_K: u64 = 0x517C_C1B7_2722_0A95;
     let mut h = (u64::from(len).wrapping_mul(HASH_K) ^ lo).wrapping_mul(HASH_K);
     h = (h.rotate_left(5) ^ hi).wrapping_mul(HASH_K);
     h ^= h >> 33;

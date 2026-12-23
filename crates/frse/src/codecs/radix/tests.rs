@@ -461,7 +461,7 @@ fn assert_pfor_matches(
     try_alloc: impl FnMut(&[u8], &mut encode::AllocatingPforSink) -> bool,
     try_count: impl FnMut(&[u8], &mut encode::CountingPforSink) -> bool,
 ) {
-    use crate::config::RESIDUAL_PADDING_BYTES;
+    use super::encode::TEST_RADIX_PADDING_BYTES;
     use crate::util::input::RowSource;
 
     let (mut ref_off, mut ref_pay, mut exc_ids, mut exc_off, mut exc_data) =
@@ -498,7 +498,7 @@ fn assert_pfor_matches(
     ref_group_off.push(*ref_off.last().expect("final offset"));
     assert_eq!(enc.group_offsets, ref_group_off);
     assert_eq!(
-        &enc.payload[..enc.payload.len() - RESIDUAL_PADDING_BYTES],
+        &enc.payload[..enc.payload.len() - TEST_RADIX_PADDING_BYTES],
         ref_pay.as_slice()
     );
     assert_eq!(
