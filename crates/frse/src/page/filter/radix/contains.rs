@@ -504,11 +504,7 @@ impl FramedScan<'_> {
                                     alphabet,
                                     &mut group_buf[total_len..],
                                 );
-                                row_spans[count] = (
-                                    u8::try_from(lane).expect("lane < 64"),
-                                    total_len,
-                                    total_len + res_len,
-                                );
+                                row_spans[count] = (narrow(lane), total_len, total_len + res_len);
                                 count += 1;
                                 total_len += res_len;
                             }
@@ -535,10 +531,7 @@ impl FramedScan<'_> {
                         }
                         ctx.compute_group_spans(g, lr, &mut rspans);
                         let (count, total_len) = decode_radix64_lanes_into_buf(
-                            payload,
-                            r64_regs,
-                            alphabet,
-                            active,
+                            payload, r64_regs, alphabet, active,
                             |l| (lr[l] as usize, rspans[l].0 as usize, rspans[l].1 as usize),
                             (&mut row_spans, group_buf.as_mut_slice()),
                         );

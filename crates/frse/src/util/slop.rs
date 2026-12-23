@@ -168,23 +168,11 @@ pub(crate) fn with_slop_vec<R>(
     f(&mut guard.vec[base..])
 }
 
-/// Copy `src[..src.len().min(N)]` into a zero-initialized `[u8; N]` stack buffer.
-///
-/// Keeps tiny zero-copy wire inputs (`< 64 B`) and final page rows on fixed-width SIMD paths
-/// instead of dropping to scalar fallback loops.
-#[inline(always)]
-pub(crate) fn padded_tail_copy<const N: usize>(src: &[u8]) -> [u8; N] {
-    let mut buf = [0u8; N];
-    let take = src.len().min(N);
-    buf[..take].copy_from_slice(&src[..take]);
-    buf
-}
-
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use super::{SIMD_SLOP, padded_tail_copy, with_slop_vec};
+    use super::{SIMD_SLOP, with_slop_vec};
 
     #[test]
     fn with_slop_vec_provides_slop_and_truncates_exact() {
@@ -236,13 +224,5 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(buf.len(), 12);
         assert_eq!(&buf[..4], b"keep");
-    }
-
-    #[test]
-    fn padded_tail_copy_handles_all_lengths() {
-        assert_eq!(padded_tail_copy::<8>(b""), [0u8; 8]);
-        assert_eq!(padded_tail_copy::<8>(b"abc"), *b"abc\0\0\0\0\0");
-        assert_eq!(padded_tail_copy::<8>(b"abcdefgh"), *b"abcdefgh");
-        assert_eq!(padded_tail_copy::<8>(b"abcdefghijk"), *b"abcdefgh");
     }
 }

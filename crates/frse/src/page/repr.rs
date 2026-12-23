@@ -248,8 +248,9 @@ impl<'a> FrsePage<'a> {
                     if table.all_slots_utf8() {
                         return true;
                     }
-                    fp.symbol_view(payload)
-                        .is_ok_and(|sym_view| table.stream_all_phrases_utf8(sym_view.stream))
+                    fp.symbol_view(payload).is_ok_and(|sym_view| {
+                        table.stream_all_phrases_utf8(sym_view.exact_stream())
+                    })
                 })
             }
         }
@@ -1214,10 +1215,16 @@ pub(super) type PageValidity<'a> = ValidityBits<'a>;
 /// Parsed `[7] RESIDUALS` layout for `ResidualMode::Symbol`:
 /// `stream_len: u32 LE` + raw symbol stream + `SymbolTokIndexView` (`block_dir` + linear-slope
 /// `local_tok_ends` + 16-byte zero pad).
+///
+/// `stream` borrows `&section[4..]` (the symbol stream plus its trailing `SymbolTokIndexView`
+/// and `SYMBOL_WIRE_TAIL_PAD`), guaranteeing at least `SYMBOL_WIRE_TAIL_PAD` (16) readable bytes
+/// past the last token byte whenever `num_rows > 0` so `U12` quad/SIMD loaders never need tail
+/// overread checks. Call [`Self::exact_stream`] when exact stream byte length is required.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SymbolPayloadView<'a> {
     pub(super) tok_index: crate::util::tok_index::SymbolTokIndexView<'a>,
     pub(super) stream: &'a [u8],
+    stream_len: u32,
 }
 
 impl<'a> SymbolPayloadView<'a> {
@@ -1227,6 +1234,7 @@ impl<'a> SymbolPayloadView<'a> {
             return Ok(Self {
                 tok_index: crate::util::tok_index::SymbolTokIndexView::open_trusted(&[], 0)?,
                 stream: &[],
+                stream_len: 0,
             });
         }
         if section.len() < size_of::<u32>() {
@@ -1235,21 +1243,32 @@ impl<'a> SymbolPayloadView<'a> {
                 actual: section.len() as u64,
             });
         }
-        let stream_len =
-            u32::from_le_bytes([section[0], section[1], section[2], section[3]]) as usize;
-        let tok_start = size_of::<u32>() + stream_len;
+        let stream_len_u32 = u32::from_le_bytes([section[0], section[1], section[2], section[3]]);
+        let tok_start = size_of::<u32>() + stream_len_u32 as usize;
         if section.len() < tok_start {
             return Err(FrseError::Truncated {
                 expected: tok_start as u64,
                 actual: section.len() as u64,
             });
         }
-        let stream = &section[size_of::<u32>()..tok_start];
         let tok_index = crate::util::tok_index::SymbolTokIndexView::open_trusted(
             &section[tok_start..],
             num_rows,
         )?;
-        Ok(Self { tok_index, stream })
+        assert!(
+            section.len() - tok_start >= crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD,
+            "non-empty SymbolTokIndex guarantees >= SYMBOL_WIRE_TAIL_PAD readable tail bytes"
+        );
+        Ok(Self {
+            tok_index,
+            stream: &section[size_of::<u32>()..],
+            stream_len: stream_len_u32,
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn exact_stream(&self) -> &'a [u8] {
+        &self.stream[..self.stream_len as usize]
     }
 
     #[inline(always)]

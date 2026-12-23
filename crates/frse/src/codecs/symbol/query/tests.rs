@@ -293,12 +293,13 @@ fn table_with_width_and_long_prefixes(
     )
 }
 
-/// Pack symbol codes into a `U8` or continuous `U12` payload.
+/// Pack symbol codes into a `U8` or continuous `U12` payload (padded with `SYMBOL_WIRE_TAIL_PAD`
+/// trailing zero bytes for `U12` quad/SIMD loaders, matching `SymbolPayloadView`).
 fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
     match width {
         SymbolWidth::U8 => codes.iter().map(|&c| narrow(c)).collect(),
         SymbolWidth::U12 => {
-            let mut out = Vec::with_capacity(codes.len() + codes.len().div_ceil(2));
+            let mut out = Vec::with_capacity(codes.len() + codes.len().div_ceil(2) + 16);
             let (pairs, remainder) = codes.as_chunks::<2>();
             for &[c0, c1] in pairs {
                 out.push(narrow(c0 & 0xFF));
@@ -309,6 +310,7 @@ fn encode_tokens(width: SymbolWidth, codes: &[usize]) -> Vec<u8> {
                 out.push(narrow(c0 & 0xFF));
                 out.push(narrow((c0 >> 8) & 0x0F));
             }
+            out.extend_from_slice(&[0u8; crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD]);
             out
         }
     }
@@ -629,14 +631,8 @@ fn u12_simd_nfa_matches_scalar_across_all_matcher_variants() {
             let matcher = nfa.u12_simd(simd);
             for start in [0usize, 1, 2, 17, 34, 35, 36, 60] {
                 for end in [start, (start + 10).min(codes.len()), codes.len()] {
-                    let expected = nfa.scan_u12_tier_short_find::<SYMBOLS_MAX>(&stream, start..end, 0);
-                    let got = nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
-                        simd,
-                        &matcher,
-                        &stream,
-                        start..end,
-                        0,
-                    );
+                    let expected = nfa.scan_short_find::<false>(&stream, start..end, 0);
+                    let got = nfa.scan_u12_find_simd(simd, &matcher, &stream, start..end, 0);
                     assert_eq!(got, expected, "needle={needle:?} range={start}..{end}");
                 }
             }
@@ -720,15 +716,8 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
                 assert_eq!(got_kind, expected_kind, "needle={needle:?}");
                 for start in [0usize, 1] {
                     for end in [codes.len(), match_start + 16, match_start + 15] {
-                        let expected =
-                            nfa.scan_u12_tier_short_find::<SYMBOLS_MAX>(&stream, start..end, 0);
-                        let got = nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
-                            simd,
-                            &matcher,
-                            &stream,
-                            start..end,
-                            0,
-                        );
+                        let expected = nfa.scan_short_find::<false>(&stream, start..end, 0);
+                        let got = nfa.scan_u12_find_simd(simd, &matcher, &stream, start..end, 0);
                         assert_eq!(
                             got, expected,
                             "needle={needle:?} offset={offset} range={start}..{end}"

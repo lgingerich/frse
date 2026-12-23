@@ -22,7 +22,7 @@ use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
 use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{SymbolTable, SymbolWidth, U12_META_LEN_SHIFT, U12_META_OFF_MASK, u12_byte_offset};
+use super::{SymbolTable, SymbolWidth, u12_byte_offset};
 use crate::codecs::{BetweenVerdict, Verdict};
 use crate::util::bytes::{ascii_lower_word, fast_slice_eq, lcp_len, lcp_len_case};
 use crate::util::narrow;
@@ -200,13 +200,6 @@ fn rev_tail_be_case<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
     u128::from_be_bytes(rev)
 }
 
-/// The first 16 bytes of `bytes`, zero-padded, as a big-endian `u128`: numeric order is the
-/// lexicographic order of the padded bytes, and byte `i` sits in bits `120 - 8i..128 - 8i`.
-#[inline(always)]
-fn head_be(bytes: &[u8]) -> u128 {
-    head_be_case::<false>(bytes)
-}
-
 #[inline(always)]
 fn ascii_lower_u128_be(value: u128) -> u128 {
     let mut bytes = value.to_be_bytes();
@@ -234,15 +227,6 @@ fn head_be_case<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
     }
 }
 
-/// The last 16 bytes of `bytes` as a big-endian `u128`, right-aligned (the last byte lowest).
-#[inline(always)]
-fn tail_be(bytes: &[u8]) -> u128 {
-    let mut tail = [0u8; PHRASE_BYTES];
-    let len = bytes.len().min(PHRASE_BYTES);
-    tail[PHRASE_BYTES - len..].copy_from_slice(&bytes[bytes.len() - len..]);
-    u128::from_be_bytes(tail)
-}
-
 /// Mask of the top `byte_count` bytes of a `u128` (`0..=16`).
 #[inline(always)]
 fn high_bytes_mask(byte_count: usize) -> u128 {
@@ -257,17 +241,12 @@ fn high_bytes_mask(byte_count: usize) -> u128 {
     }
 }
 
-/// Mask of the low `byte_count` bytes of a `u128` (`0..=16`).
 #[inline(always)]
-fn low_bytes_mask(byte_count: usize) -> u128 {
-    assert!(
-        byte_count <= PHRASE_BYTES,
-        "a phrase compare spans at most 16 bytes"
-    );
-    if byte_count == 0 {
-        0
+fn slices_eq_case(a: &[u8], b: &[u8], ignore_ascii_case: bool) -> bool {
+    if ignore_ascii_case {
+        a.eq_ignore_ascii_case(b)
     } else {
-        u128::MAX >> (8 * (PHRASE_BYTES - byte_count))
+        a == b
     }
 }
 
@@ -318,100 +297,24 @@ const fn lower_bound_verdict(
 }
 
 impl SymbolTable {
-    /// Reset `buffer` to one `Verdict::Reject` per table slot and return it for a builder to fill.
-    fn reset_verdicts<'v>(&self, buffer: &'v mut Vec<Verdict>) -> &'v mut [Verdict] {
-        buffer.clear();
-        buffer.resize(self.table_capacity(), Verdict::Reject);
-        buffer
-    }
-
-    /// Phrase `symbol_index` as a big-endian `u128`: its bytes from the top, then the table
-    /// entry's padding (callers mask to the phrase length), and its length (`1..=16`).
-    #[inline(always)]
-    fn phrase_be(&self, symbol_index: usize) -> (u128, usize) {
-        match self.width {
-            SymbolWidth::U8 => (
-                u128::from_be_bytes(self.table16[symbol_index]),
-                usize::from(self.lens_pad[symbol_index]),
-            ),
-            SymbolWidth::U12 => {
-                let meta = self.u12_meta[symbol_index];
-                let off = (meta & U12_META_OFF_MASK) as usize;
-                let len = (meta >> U12_META_LEN_SHIFT) as usize;
-                let bytes: [u8; 16] = self.u12_bytes[off..off + 16]
-                    .try_into()
-                    .expect("u12_bytes carries 16-byte tail padding past every active phrase");
-                (u128::from_be_bytes(bytes), len)
-            }
-        }
-    }
-
-    /// Fill `verdicts[..body_count]` via SWAR `phrase_be` and `verdicts[body_count..symbol_count]`
-    /// via `long_prefix`.
-    #[inline(always)]
-    fn fill_verdicts_dual<'v>(
-        &self,
-        buffer: &'v mut Vec<Verdict>,
-        mut on_body: impl FnMut(u128, usize) -> Verdict,
-        mut on_prefix: impl FnMut(&[u8]) -> Verdict,
-    ) -> &'v [Verdict] {
-        let verdicts = self.reset_verdicts(buffer);
-        let body_count = usize::from(self.body_count);
-        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
-            let (phrase, phrase_len) = self.phrase_be(symbol_index);
-            *slot = on_body(phrase, phrase_len);
-        }
-        for pi in 0..usize::from(self.prefix_count) {
-            verdicts[body_count + pi] = on_prefix(self.long_prefix(pi));
-        }
-        verdicts
-    }
-
-    /// Fill `verdicts[..symbol_count]` across both body phrases and `LongPrefix`es.
+    /// Fill `verdicts[..symbol_count]` across both body phrases and `LongPrefix`es, padding
+    /// unused table slots with `Verdict::Reject`.
     #[inline(always)]
     fn fill_verdicts_all<'v>(
         &self,
         buffer: &'v mut Vec<Verdict>,
         mut on_phrase: impl FnMut(&[u8]) -> Verdict,
     ) -> &'v [Verdict] {
-        let verdicts = self.reset_verdicts(buffer);
-        for (symbol_index, slot) in verdicts
+        buffer.clear();
+        buffer.resize(self.table_capacity(), Verdict::Reject);
+        for (symbol_index, slot) in buffer
             .iter_mut()
             .enumerate()
             .take(usize::from(self.symbol_count()))
         {
             *slot = on_phrase(self.any_phrase(symbol_index));
         }
-        verdicts
-    }
-
-    /// Visit each active symbol's lexicographic `(Ordering, phrase_len)` against `bound` using
-    /// big-endian `u128` SWAR compares for body phrases and slice compares for `LongPrefix`es.
-    #[inline(always)]
-    fn for_each_range_order(
-        &self,
-        bound: &[u8],
-        verdicts: &mut [Verdict],
-        mut on_slot: impl FnMut(&mut Verdict, Ordering, usize),
-    ) {
-        let bound_head = head_be(bound);
-        let bound_len = bound.len();
-        let body_count = usize::from(self.body_count);
-        for (symbol_index, slot) in verdicts.iter_mut().enumerate().take(body_count) {
-            let (phrase, phrase_len) = self.phrase_be(symbol_index);
-            let mask = high_bytes_mask(phrase_len.min(bound_len));
-            on_slot(slot, (phrase & mask).cmp(&(bound_head & mask)), phrase_len);
-        }
-        for pi in 0..usize::from(self.prefix_count) {
-            let slot = &mut verdicts[body_count + pi];
-            let phrase = self.long_prefix(pi);
-            let check_len = phrase.len().min(bound_len);
-            on_slot(
-                slot,
-                phrase[..check_len].cmp(&bound[..check_len]),
-                phrase.len(),
-            );
-        }
+        buffer
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_eq(target)` (exact or CI).
@@ -422,26 +325,11 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        if ignore_ascii_case {
-            return self.fill_verdicts_all(buffer, |phrase| {
-                let is_prefix = phrase.len() <= target.len()
-                    && phrase.eq_ignore_ascii_case(&target[..phrase.len()]);
-                verdict_from_match(is_prefix, phrase.len() == target.len())
-            });
-        }
-        let target_head = head_be(target);
-        self.fill_verdicts_dual(
-            buffer,
-            |phrase, len| {
-                let is_prefix =
-                    len <= target.len() && (phrase ^ target_head) & high_bytes_mask(len) == 0;
-                verdict_from_match(is_prefix, len == target.len())
-            },
-            |phrase| {
-                let is_prefix = phrase.len() <= target.len() && phrase == &target[..phrase.len()];
-                verdict_from_match(is_prefix, phrase.len() == target.len())
-            },
-        )
+        self.fill_verdicts_all(buffer, |phrase| {
+            let is_prefix = phrase.len() <= target.len()
+                && slices_eq_case(phrase, &target[..phrase.len()], ignore_ascii_case);
+            verdict_from_match(is_prefix, phrase.len() == target.len())
+        })
     }
 
     /// Build per-symbol first-token [`Verdict`] table for O(1) `filter_starts_with(prefix)`.
@@ -452,33 +340,17 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        if ignore_ascii_case {
-            return self.fill_verdicts_all(buffer, |phrase| {
-                let check_len = phrase.len().min(prefix.len());
-                verdict_from_match(
-                    phrase[..check_len].eq_ignore_ascii_case(&prefix[..check_len]),
-                    phrase.len() >= prefix.len(),
-                )
-            });
-        }
-        let prefix_head = head_be(prefix);
-        self.fill_verdicts_dual(
-            buffer,
-            |phrase, len| {
-                let check_len = len.min(prefix.len());
-                verdict_from_match(
-                    (phrase ^ prefix_head) & high_bytes_mask(check_len) == 0,
-                    len >= prefix.len(),
-                )
-            },
-            |phrase| {
-                let check_len = phrase.len().min(prefix.len());
-                verdict_from_match(
-                    phrase[..check_len] == prefix[..check_len],
-                    phrase.len() >= prefix.len(),
-                )
-            },
-        )
+        self.fill_verdicts_all(buffer, |phrase| {
+            let check_len = phrase.len().min(prefix.len());
+            verdict_from_match(
+                slices_eq_case(
+                    &phrase[..check_len],
+                    &prefix[..check_len],
+                    ignore_ascii_case,
+                ),
+                phrase.len() >= prefix.len(),
+            )
+        })
     }
 
     /// Build per-symbol last-token [`Verdict`] table for O(1) `filter_ends_with(suffix)`.
@@ -489,35 +361,17 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        if ignore_ascii_case {
-            return self.fill_verdicts_all(buffer, |phrase| {
-                let check_len = phrase.len().min(suffix.len());
-                verdict_from_match(
-                    phrase[phrase.len() - check_len..]
-                        .eq_ignore_ascii_case(&suffix[suffix.len() - check_len..]),
-                    phrase.len() >= suffix.len(),
-                )
-            });
-        }
-        let suffix_tail = tail_be(suffix);
-        self.fill_verdicts_dual(
-            buffer,
-            |phrase, len| {
-                let phrase_tail = phrase >> (8 * (PHRASE_BYTES - len));
-                let check_len = len.min(suffix.len());
-                verdict_from_match(
-                    (phrase_tail ^ suffix_tail) & low_bytes_mask(check_len) == 0,
-                    len >= suffix.len(),
-                )
-            },
-            |phrase| {
-                let check_len = phrase.len().min(suffix.len());
-                verdict_from_match(
-                    phrase[phrase.len() - check_len..] == suffix[suffix.len() - check_len..],
-                    phrase.len() >= suffix.len(),
-                )
-            },
-        )
+        self.fill_verdicts_all(buffer, |phrase| {
+            let check_len = phrase.len().min(suffix.len());
+            verdict_from_match(
+                slices_eq_case(
+                    &phrase[phrase.len() - check_len..],
+                    &suffix[suffix.len() - check_len..],
+                    ignore_ascii_case,
+                ),
+                phrase.len() >= suffix.len(),
+            )
+        })
     }
 
     /// Build per-symbol first-token [`Verdict`] table for one-sided range bounds
@@ -530,16 +384,16 @@ impl SymbolTable {
         inclusive: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        let verdicts = self.reset_verdicts(buffer);
         let bound_len = bound.len();
-        self.for_each_range_order(bound, verdicts, |slot, order, phrase_len| {
-            *slot = if is_upper {
-                upper_bound_verdict(order, phrase_len, bound_len, inclusive)
+        self.fill_verdicts_all(buffer, |phrase| {
+            let check_len = phrase.len().min(bound_len);
+            let order = phrase[..check_len].cmp(&bound[..check_len]);
+            if is_upper {
+                upper_bound_verdict(order, phrase.len(), bound_len, inclusive)
             } else {
-                lower_bound_verdict(order, phrase_len, bound_len, inclusive)
-            };
-        });
-        verdicts
+                lower_bound_verdict(order, phrase.len(), bound_len, inclusive)
+            }
+        })
     }
 
     /// Build a 5-state per-symbol first-token [`BetweenVerdict`] table in one pass over the symbol
@@ -553,59 +407,36 @@ impl SymbolTable {
     ) -> &'v [BetweenVerdict] {
         buffer.clear();
         buffer.resize(self.table_capacity(), BetweenVerdict::Reject);
-        let lo_head = head_be(lower);
-        let hi_head = head_be(upper);
-        let lo_len = lower.len();
-        let hi_len = upper.len();
-        let combine = |lo_v: Verdict, hi_v: Verdict| match (lo_v, hi_v) {
-            (Verdict::Reject, _) | (_, Verdict::Reject) => BetweenVerdict::Reject,
-            (Verdict::Accept, Verdict::Accept) => BetweenVerdict::Accept,
-            (Verdict::Undecided, Verdict::Accept) => BetweenVerdict::CheckLower,
-            (Verdict::Accept, Verdict::Undecided) => BetweenVerdict::CheckUpper,
-            (Verdict::Undecided, Verdict::Undecided) => BetweenVerdict::CheckBoth,
-        };
-        let body_count = usize::from(self.body_count);
-        for (symbol_index, slot) in buffer.iter_mut().enumerate().take(body_count) {
-            let (phrase, phrase_len) = self.phrase_be(symbol_index);
-            let lo_mask = high_bytes_mask(phrase_len.min(lo_len));
-            let lo_v = lower_bound_verdict(
-                (phrase & lo_mask).cmp(&(lo_head & lo_mask)),
-                phrase_len,
-                lo_len,
-                lower_incl,
-            );
-            if lo_v == Verdict::Reject {
-                continue;
-            }
-            let hi_mask = high_bytes_mask(phrase_len.min(hi_len));
-            let hi_v = upper_bound_verdict(
-                (phrase & hi_mask).cmp(&(hi_head & hi_mask)),
-                phrase_len,
-                hi_len,
-                upper_incl,
-            );
-            *slot = combine(lo_v, hi_v);
-        }
-        for pi in 0..usize::from(self.prefix_count) {
-            let phrase = self.long_prefix(pi);
-            let lo_check = phrase.len().min(lo_len);
+        for (symbol_index, slot) in buffer
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.symbol_count()))
+        {
+            let phrase = self.any_phrase(symbol_index);
+            let lo_check = phrase.len().min(lower.len());
             let lo_v = lower_bound_verdict(
                 phrase[..lo_check].cmp(&lower[..lo_check]),
                 phrase.len(),
-                lo_len,
+                lower.len(),
                 lower_incl,
             );
             if lo_v == Verdict::Reject {
                 continue;
             }
-            let hi_check = phrase.len().min(hi_len);
+            let hi_check = phrase.len().min(upper.len());
             let hi_v = upper_bound_verdict(
                 phrase[..hi_check].cmp(&upper[..hi_check]),
                 phrase.len(),
-                hi_len,
+                upper.len(),
                 upper_incl,
             );
-            buffer[body_count + pi] = combine(lo_v, hi_v);
+            *slot = match (lo_v, hi_v) {
+                (Verdict::Reject, _) | (_, Verdict::Reject) => BetweenVerdict::Reject,
+                (Verdict::Accept, Verdict::Accept) => BetweenVerdict::Accept,
+                (Verdict::Undecided, Verdict::Accept) => BetweenVerdict::CheckLower,
+                (Verdict::Accept, Verdict::Undecided) => BetweenVerdict::CheckUpper,
+                (Verdict::Undecided, Verdict::Undecided) => BetweenVerdict::CheckBoth,
+            };
         }
         buffer
     }
@@ -694,28 +525,14 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         let entries = &*affixes.0;
-        self.fill_verdicts_dual(
-            buffer,
-            |phrase, len| {
-                let key = if IS_SUFFIX {
-                    let bytes = phrase.to_be_bytes();
-                    rev_tail_be_case::<IGNORE_ASCII_CASE>(&bytes[..len])
-                } else if IGNORE_ASCII_CASE {
-                    ascii_lower_u128_be(phrase)
-                } else {
-                    phrase
-                };
-                check_needle_affix(entries, key, len)
-            },
-            |phrase| {
-                let key = if IS_SUFFIX {
-                    rev_tail_be_case::<IGNORE_ASCII_CASE>(phrase)
-                } else {
-                    head_be_case::<IGNORE_ASCII_CASE>(phrase)
-                };
-                check_needle_affix(entries, key, PHRASE_BYTES)
-            },
-        )
+        self.fill_verdicts_all(buffer, |phrase| {
+            let key = if IS_SUFFIX {
+                rev_tail_be_case::<IGNORE_ASCII_CASE>(phrase)
+            } else {
+                head_be_case::<IGNORE_ASCII_CASE>(phrase)
+            };
+            check_needle_affix(entries, key, phrase.len().min(PHRASE_BYTES))
+        })
     }
 
     /// Build per-symbol first-token exact-LCP table for O(1) `Delta16 + Symbol` `eq` / `starts_with`.

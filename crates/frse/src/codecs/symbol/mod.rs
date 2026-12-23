@@ -212,10 +212,8 @@ pub(crate) struct SymbolTable {
 enum SymbolUtf8Info {
     /// Every active body and `LongPrefix` phrase is standalone valid UTF-8.
     AllValid,
-    /// `U8` table: `1` iff code `c` is NOT standalone valid UTF-8 (including unused slots).
-    NonUtf8U8(Box<[u8; 256]>),
-    /// `U12` 4096-bit bitset: bit `c` is `1` iff code `c` is NOT standalone valid UTF-8.
-    NonUtf8U12(Box<[u64; 64]>),
+    /// 4096-bit bitset: bit `c` is `1` iff code `c` is NOT standalone valid UTF-8.
+    NonUtf8(Box<[u64; 64]>),
 }
 
 impl Clone for SymbolTable {
@@ -772,42 +770,24 @@ impl SymbolTable {
     #[inline]
     #[must_use]
     pub(crate) fn stream_all_phrases_utf8(&self, stream: &[u8]) -> bool {
-        let info = self.utf8_info.get_or_init(|| self.compute_utf8_info());
-        match info {
-            SymbolUtf8Info::AllValid => true,
-            SymbolUtf8Info::NonUtf8U8(lut) => {
-                let (chunks, rem) = stream.as_chunks::<64>();
-                for chunk in chunks {
-                    let mut bad = 0u8;
-                    for &[a, b, c, d] in chunk.as_chunks::<4>().0 {
-                        bad |= lut[usize::from(a)]
-                            | lut[usize::from(b)]
-                            | lut[usize::from(c)]
-                            | lut[usize::from(d)];
-                    }
-                    if bad != 0 {
-                        return false;
-                    }
-                }
-                for &t in rem {
-                    if lut[usize::from(t)] != 0 {
-                        return false;
-                    }
-                }
-                true
-            }
-            SymbolUtf8Info::NonUtf8U12(bits) => {
+        let SymbolUtf8Info::NonUtf8(bits) = self.utf8_info.get_or_init(|| self.compute_utf8_info())
+        else {
+            return true;
+        };
+        let is_bad = |code: usize| ((bits[code >> 6] >> (code & 63)) & 1) != 0;
+        match self.width {
+            SymbolWidth::U8 => !stream.iter().any(|&code| is_bad(usize::from(code))),
+            SymbolWidth::U12 => {
                 let (triples, rem) = stream.as_chunks::<3>();
                 for &triple in triples {
                     let (t0, t1) = decode::unpack_u12_pair(triple);
-                    let bad = ((bits[t0 >> 6] >> (t0 & 63)) | (bits[t1 >> 6] >> (t1 & 63))) & 1;
-                    if bad != 0 {
+                    if is_bad(t0) || is_bad(t1) {
                         return false;
                     }
                 }
                 if rem.len() == 2 {
                     let t0 = usize::from(rem[0]) | (usize::from(rem[1] & 0x0F) << 8);
-                    if ((bits[t0 >> 6] >> (t0 & 63)) & 1) != 0 {
+                    if is_bad(t0) {
                         return false;
                     }
                 }
@@ -820,56 +800,19 @@ impl SymbolTable {
         if self.is_ascii() {
             return SymbolUtf8Info::AllValid;
         }
-        let body = usize::from(self.body_count);
-        let prefix_count = usize::from(self.prefix_count);
-        match self.width {
-            SymbolWidth::U8 => {
-                let mut lut = Box::new([1u8; 256]);
-                let mut any_invalid = false;
-                for (code, slot) in lut.iter_mut().enumerate().take(body) {
-                    if std::str::from_utf8(self.phrase(code)).is_ok() {
-                        *slot = 0;
-                    } else {
-                        any_invalid = true;
-                    }
-                }
-                for pi in 0..prefix_count {
-                    if std::str::from_utf8(self.long_prefix(pi)).is_ok() {
-                        lut[body + pi] = 0;
-                    } else {
-                        any_invalid = true;
-                    }
-                }
-                if !any_invalid {
-                    SymbolUtf8Info::AllValid
-                } else {
-                    SymbolUtf8Info::NonUtf8U8(lut)
-                }
+        let mut bits = Box::new([u64::MAX; 64]);
+        let mut any_invalid = false;
+        for code in 0..usize::from(self.symbol_count()) {
+            if std::str::from_utf8(self.any_phrase(code)).is_ok() {
+                bits[code >> 6] &= !(1u64 << (code & 63));
+            } else {
+                any_invalid = true;
             }
-            SymbolWidth::U12 => {
-                let mut bits = Box::new([u64::MAX; 64]);
-                let mut any_invalid = false;
-                for code in 0..body {
-                    if std::str::from_utf8(self.phrase(code)).is_ok() {
-                        bits[code >> 6] &= !(1u64 << (code & 63));
-                    } else {
-                        any_invalid = true;
-                    }
-                }
-                for pi in 0..prefix_count {
-                    let code = body + pi;
-                    if std::str::from_utf8(self.long_prefix(pi)).is_ok() {
-                        bits[code >> 6] &= !(1u64 << (code & 63));
-                    } else {
-                        any_invalid = true;
-                    }
-                }
-                if !any_invalid {
-                    SymbolUtf8Info::AllValid
-                } else {
-                    SymbolUtf8Info::NonUtf8U12(bits)
-                }
-            }
+        }
+        if any_invalid {
+            SymbolUtf8Info::NonUtf8(bits)
+        } else {
+            SymbolUtf8Info::AllValid
         }
     }
 
@@ -878,15 +821,8 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn non_ascii_symbol_bitset(&self) -> [u64; 64] {
         let mut bits = [0u64; 64];
-        let body = usize::from(self.body_count);
-        for code in 0..body {
-            if !self.phrase(code).is_ascii() {
-                bits[code >> 6] |= 1u64 << (code & 63);
-            }
-        }
-        for pi in 0..usize::from(self.prefix_count) {
-            if !self.long_prefix(pi).is_ascii() {
-                let code = body + pi;
+        for code in 0..usize::from(self.symbol_count()) {
+            if !self.any_phrase(code).is_ascii() {
                 bits[code >> 6] |= 1u64 << (code & 63);
             }
         }
@@ -899,21 +835,19 @@ impl SymbolTable {
     #[must_use]
     pub(crate) fn present_bytes(&self) -> &ByteMask {
         self.present_bytes.get_or_init(|| {
-            if self.body_count == 0 {
-                return ByteMask::EMPTY;
+            let mut seen = [0u8; 256];
+            for code in 0..usize::from(self.symbol_count()) {
+                for &b in self.any_phrase(code) {
+                    seen[usize::from(b)] = 1;
+                }
             }
-            match self.width {
-                SymbolWidth::U8 => compute_present_bytes_u8(
-                    &self.table16,
-                    &self.lens_pad,
-                    usize::from(self.body_count),
-                    &self.prefix_bytes,
-                ),
-                SymbolWidth::U12 => compute_present_bytes_flat(
-                    &self.u12_bytes[..self.u12_body_bytes as usize],
-                    &self.prefix_bytes,
-                ),
+            let mut present_bytes = ByteMask::EMPTY;
+            for (b, &flag) in seen.iter().enumerate() {
+                if flag != 0 {
+                    present_bytes.insert(narrow(b));
+                }
             }
+            present_bytes
         })
     }
 
@@ -958,45 +892,4 @@ fn pack_u12_from_table16(
         off += len;
     }
     (u12_meta, u12_bytes, narrow(off))
-}
-
-fn compute_present_bytes_u8(
-    table16: &[[u8; 16]],
-    lens_pad: &[u8],
-    body_count: usize,
-    prefix_bytes: &[u8],
-) -> ByteMask {
-    // Accumulate into a byte table (independent stores, zero RMW store-to-load stalls on ASCII
-    // runs) and pack into the 256-bit `ByteMask` once at the end.
-    let mut seen = [0u8; 256];
-    for (phrase, &phrase_len) in table16[..body_count].iter().zip(&lens_pad[..body_count]) {
-        for &b in &phrase[..usize::from(phrase_len)] {
-            seen[usize::from(b)] = 1;
-        }
-    }
-    for &b in prefix_bytes {
-        seen[usize::from(b)] = 1;
-    }
-    pack_seen_bytes(&seen)
-}
-
-fn compute_present_bytes_flat(body_bytes: &[u8], prefix_bytes: &[u8]) -> ByteMask {
-    let mut seen = [0u8; 256];
-    for &b in body_bytes {
-        seen[usize::from(b)] = 1;
-    }
-    for &b in prefix_bytes {
-        seen[usize::from(b)] = 1;
-    }
-    pack_seen_bytes(&seen)
-}
-
-fn pack_seen_bytes(seen: &[u8; 256]) -> ByteMask {
-    let mut present_bytes = ByteMask::EMPTY;
-    for (b, &flag) in seen.iter().enumerate() {
-        if flag != 0 {
-            present_bytes.insert(narrow(b));
-        }
-    }
-    present_bytes
 }

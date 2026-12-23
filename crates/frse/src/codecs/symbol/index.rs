@@ -154,62 +154,52 @@ impl PhraseIndex {
                 }
             }
         }
-        let mut builder = self.begin_build(&mut scratch.overflow_pending);
-        for len_bucket in scratch.by_len.iter().rev() {
-            for &slot in len_bucket {
-                builder.insert_slot(slot, Some(&mut scratch.used3));
-            }
-        }
-        builder.finish(tails);
-        if let Some(s2) = short2 {
-            assert!(
-                s2.used2.len() <= phrase_count,
-                "each 2-byte phrase marks at most one short2 key"
-            );
-        }
+        self.populate_buckets_and_overflow(scratch, tails);
         assert!(
-            scratch.used3.len() <= long_count,
-            "each long phrase occupies at most one new hash3 bucket"
+            short2.is_none_or(|s2| s2.used2.len() <= phrase_count)
+                && scratch.used3.len() <= long_count,
+            "phrase index occupancy must stay within phrase_count / long_count"
         );
     }
 
-    /// Enter the build phase, clearing `overflow` and `overflow_pending` so every spilled slot is
-    /// finalized exactly once via [`PhraseIndexBuilder::finish`].
-    fn begin_build<'a>(
-        &'a mut self,
-        overflow_pending: &'a mut Vec<(u16, HashSlot)>,
-    ) -> PhraseIndexBuilder<'a> {
+    fn populate_buckets_and_overflow<T: PhraseTail + ?Sized>(
+        &mut self,
+        scratch: &mut IndexBuildScratch,
+        tails: &T,
+    ) {
         self.overflow.clear();
-        overflow_pending.clear();
-        PhraseIndexBuilder {
-            index: self,
-            overflow_pending,
+        scratch.overflow_pending.clear();
+        let hash_mask = self.hash3.len() - 1;
+        for len_bucket in scratch.by_len.iter().rev() {
+            for &entry in len_bucket {
+                let bucket = hash3_bucket(
+                    (entry.word & 0x00FF_FFFF) as u32,
+                    self.hash_shift,
+                    hash_mask,
+                );
+                let slots = &mut self.hash3[bucket];
+                if slots[0].len == 0 {
+                    scratch.used3.push(narrow(bucket));
+                    self.bucket_nonempty[bucket >> 6] |= 1u64 << (bucket & 63);
+                }
+                if let Some(empty) = slots.iter_mut().find(|s| s.len == 0) {
+                    *empty = entry;
+                } else {
+                    scratch.overflow_pending.push((narrow(bucket), entry));
+                }
+            }
         }
-    }
-
-    /// Binary-search `span` (sorted by `(Reverse(len), word)`) for a phrase of length
-    /// `target_len <= 8` matching `word & LEN_MASK[target_len]`.
-    #[inline(always)]
-    fn binary_search_overflow_short(
-        span: &[HashSlot],
-        target_len: usize,
-        word: u64,
-    ) -> Option<(usize, u16)> {
-        let target_len_u8: u8 = narrow(target_len);
-        let key_word = word & LEN_MASK[target_len];
-        let idx =
-            span.partition_point(|s| (Reverse(s.len), s.word) < (Reverse(target_len_u8), key_word));
-        if let Some(slot) = span.get(idx)
-            && slot.len == target_len_u8
-            && slot.word == key_word
-        {
-            return Some((target_len, slot.code));
-        }
-        None
+        finalize_overflow(
+            &mut self.overflow,
+            &mut self.overflow_span,
+            &mut self.hash3,
+            &mut scratch.overflow_pending,
+            tails,
+        );
     }
 
     #[inline(never)]
-    fn match_overflow_fast8<T: PhraseTail + ?Sized>(
+    fn match_overflow<const FAST8: bool, T: PhraseTail + ?Sized>(
         &self,
         bucket: usize,
         word: u64,
@@ -222,14 +212,13 @@ impl PhraseIndex {
         if span.len() <= OVERFLOW_BINARY_SEARCH_MIN {
             for slot in span {
                 let phrase_len = usize::from(slot.len);
-                let matched = if phrase_len <= 8 {
-                    ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
-                } else {
-                    // Deliberate short-circuit: the length check guards the tail slice, and the
-                    // first-word compare rejects most slots before the tail compare.
+                let matched = if FAST8 && phrase_len > 8 {
                     phrase_len <= remaining
                         && word == slot.word
                         && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
+                } else {
+                    (FAST8 || phrase_len <= remaining)
+                        && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
                 };
                 if matched {
                     return Some((phrase_len, slot.code));
@@ -237,15 +226,25 @@ impl PhraseIndex {
             }
             return None;
         }
-        let max_len = remaining.min(usize::from(span[0].len));
+        let max_len =
+            remaining
+                .min(usize::from(span[0].len))
+                .min(if FAST8 { usize::MAX } else { 7 });
         let min_len = usize::from(span[span.len() - 1].len);
         for target_len in (min_len..=max_len).rev() {
-            if target_len <= 8 {
-                if let Some(hit) = Self::binary_search_overflow_short(span, target_len, word) {
-                    return Some(hit);
+            let target_len_u8: u8 = narrow(target_len);
+            if !FAST8 || target_len <= 8 {
+                let key_word = word & LEN_MASK[target_len];
+                let idx = span.partition_point(|s| {
+                    (Reverse(s.len), s.word) < (Reverse(target_len_u8), key_word)
+                });
+                if let Some(slot) = span.get(idx)
+                    && slot.len == target_len_u8
+                    && slot.word == key_word
+                {
+                    return Some((target_len, slot.code));
                 }
             } else {
-                let target_len_u8: u8 = narrow(target_len);
                 let target_tail = &source[position + 8..position + target_len];
                 let idx = span.partition_point(|s| {
                     match Reverse(s.len)
@@ -269,37 +268,10 @@ impl PhraseIndex {
         None
     }
 
-    #[inline(never)]
-    fn match_overflow_tail(
-        &self,
-        bucket: usize,
-        word: u64,
-        remaining: usize,
-    ) -> Option<(usize, u16)> {
-        let span = &self.overflow[self.overflow_span[bucket].range()];
-        if span.len() <= OVERFLOW_BINARY_SEARCH_MIN {
-            for slot in span {
-                let phrase_len = usize::from(slot.len);
-                if phrase_len <= remaining && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0 {
-                    return Some((phrase_len, slot.code));
-                }
-            }
-            return None;
-        }
-        let max_len = remaining.min(usize::from(span[0].len)).min(7);
-        let min_len = usize::from(span[span.len() - 1].len);
-        for target_len in (min_len..=max_len).rev() {
-            if let Some(hit) = Self::binary_search_overflow_short(span, target_len, word) {
-                return Some(hit);
-            }
-        }
-        None
-    }
-
-    /// Match a `len >= 3` phrase at `source[position..]` where `source.len() - position >= 8` and
-    /// `word` holds `source[position..position+8]`.
+    /// Match a `len >= 3` phrase at `source[position..]`. When `FAST8`, `remaining >= 8` and
+    /// `word` holds `source[position..position+8]`; otherwise `3 <= remaining < 8`.
     #[inline(always)]
-    fn match_fast8<T: PhraseTail + ?Sized>(
+    fn match_phrase<const FAST8: bool, T: PhraseTail + ?Sized>(
         &self,
         word: u64,
         source: &[u8],
@@ -320,48 +292,20 @@ impl PhraseIndex {
             if phrase_len == 0 {
                 break;
             }
-            let matched = if phrase_len <= 8 {
-                ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
-            } else {
-                // Deliberate short-circuit: the length check guards the tail slice, and the
-                // first-word compare rejects most slots before the tail compare.
+            let matched = if FAST8 && phrase_len > 8 {
                 phrase_len <= remaining
                     && word == slot.word
                     && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
+            } else {
+                (FAST8 || phrase_len <= remaining)
+                    && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
             };
             if matched {
                 return Some((phrase_len, slot.code));
             }
         }
         if slots[3].has_overflow {
-            return self.match_overflow_fast8(bucket, word, source, position, tails);
-        }
-        None
-    }
-
-    /// Match a `len >= 3` phrase in the `< 8`-byte tail where `remaining >= 3` and
-    /// `word = read_le_prefix8(&source[position..])`.
-    #[inline(always)]
-    fn match_tail(&self, word: u64, remaining: usize) -> Option<(usize, u16)> {
-        let hash_mask = self.hash3.len().checked_sub(1)?;
-        let bucket = hash3_bucket((word & 0x00FF_FFFF) as u32, self.hash_shift, hash_mask);
-        if ((self.bucket_nonempty[(bucket >> 6) & (BUCKET_BITMAP_WORDS - 1)] >> (bucket & 63)) & 1)
-            == 0
-        {
-            return None;
-        }
-        let slots = &self.hash3[bucket];
-        for slot in slots {
-            let phrase_len = usize::from(slot.len);
-            if phrase_len == 0 {
-                break;
-            }
-            if phrase_len <= remaining && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0 {
-                return Some((phrase_len, slot.code));
-            }
-        }
-        if slots[3].has_overflow {
-            return self.match_overflow_tail(bucket, word, remaining);
+            return self.match_overflow::<FAST8, _>(bucket, word, source, position, tails);
         }
         None
     }
@@ -386,7 +330,7 @@ impl PhraseIndex {
             source[position + 6],
             source[position + 7],
         ]);
-        if let Some(hit) = self.match_fast8(word, source, position, tails) {
+        if let Some(hit) = self.match_phrase::<true, _>(word, source, position, tails) {
             return hit;
         }
         let pair_code = short2_lut.get((word & 0xFFFF) as usize);
@@ -408,7 +352,7 @@ impl PhraseIndex {
         let remaining = source.len() - position;
         if remaining >= 3 {
             let word = read_le_prefix8(&source[position..]);
-            if let Some(hit) = self.match_tail(word, remaining) {
+            if let Some(hit) = self.match_phrase::<false, [u8]>(word, source, position, &[]) {
                 return hit;
             }
             let pair_code = short2_lut.get((word & 0xFFFF) as usize);
@@ -464,49 +408,6 @@ impl PhraseIndex {
         mut on_code: impl FnMut(u16),
     ) {
         self.for_each_match_with_len(source, tails, single, short2_lut, |_, code| on_code(code));
-    }
-}
-
-/// Scoped build handle for [`PhraseIndex`] that prevents querying before overflow spans are
-/// finalized and prevents double-finalization by consuming `self` in [`Self::finish`].
-#[must_use = "call finish() to finalize overflow spans before querying PhraseIndex"]
-struct PhraseIndexBuilder<'a> {
-    index: &'a mut PhraseIndex,
-    overflow_pending: &'a mut Vec<(u16, HashSlot)>,
-}
-
-impl PhraseIndexBuilder<'_> {
-    #[inline]
-    fn insert_slot(&mut self, entry: HashSlot, used3: Option<&mut Vec<u16>>) {
-        let bucket = hash3_bucket(
-            (entry.word & 0x00FF_FFFF) as u32,
-            self.index.hash_shift,
-            self.index.hash3.len() - 1,
-        );
-        let slots = &mut self.index.hash3[bucket];
-        if slots[0].len == 0 {
-            if let Some(used_buckets) = used3 {
-                used_buckets.push(narrow(bucket));
-            }
-            self.index.bucket_nonempty[bucket >> 6] |= 1u64 << (bucket & 63);
-        }
-        for slot in slots.iter_mut() {
-            if slot.len == 0 {
-                *slot = entry;
-                return;
-            }
-        }
-        self.overflow_pending.push((narrow(bucket), entry));
-    }
-
-    fn finish<T: PhraseTail + ?Sized>(self, tails: &T) {
-        finalize_overflow(
-            &mut self.index.overflow,
-            &mut self.index.overflow_span,
-            &mut self.index.hash3,
-            self.overflow_pending,
-            tails,
-        );
     }
 }
 
@@ -606,6 +507,7 @@ impl PhraseTail for [u8] {
     }
 }
 
+#[cfg(test)]
 impl PhraseTail for [[u8; 16]] {
     #[inline(always)]
     fn tail_slice(&self, slot: &HashSlot) -> &[u8] {
@@ -884,7 +786,7 @@ mod tests {
         let src16 = b"aaaaaaaa2aaaaaa7zzzz";
         let w16 = read_le_prefix8(src16);
         let (len16, code16) = index
-            .match_fast8(w16, src16, 0, table_bytes.as_slice())
+            .match_phrase::<true, _>(w16, src16, 0, table_bytes.as_slice())
             .expect("16-byte match");
         assert_eq!(len16, 16);
         assert_eq!(
@@ -896,7 +798,7 @@ mod tests {
         let src_miss = b"aaaaaaaa99999999zzzz";
         let w_miss = read_le_prefix8(src_miss);
         let (len3, code3) = index
-            .match_fast8(w_miss, src_miss, 0, table_bytes.as_slice())
+            .match_phrase::<true, _>(w_miss, src_miss, 0, table_bytes.as_slice())
             .expect("3-byte fallback");
         assert_eq!(len3, 3);
         assert_eq!(slices[usize::from(code3)].bytes(&table_bytes), b"aaa");
@@ -904,14 +806,14 @@ mod tests {
         // Tail path (`remaining < 8`): 4-byte hit and 3-byte fallback.
         let tail_hit = b"aaa5xx";
         let (tlen4, tcode4) = index
-            .match_tail(read_le_prefix8(tail_hit), tail_hit.len())
+            .match_phrase::<false, [u8]>(read_le_prefix8(tail_hit), tail_hit, 0, &[])
             .expect("tail 4-byte match");
         assert_eq!(tlen4, 4);
         assert_eq!(slices[usize::from(tcode4)].bytes(&table_bytes), b"aaa5");
 
         let tail_miss = b"aaa~xx";
         let (tlen3, tcode3) = index
-            .match_tail(read_le_prefix8(tail_miss), tail_miss.len())
+            .match_phrase::<false, [u8]>(read_le_prefix8(tail_miss), tail_miss, 0, &[])
             .expect("tail 3-byte fallback");
         assert_eq!(tlen3, 3);
         assert_eq!(slices[usize::from(tcode3)].bytes(&table_bytes), b"aaa");

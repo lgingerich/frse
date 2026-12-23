@@ -9,7 +9,7 @@ use super::scan::{
     with_query_scratch,
 };
 use crate::codecs::symbol::{
-    NFA_PATTERN_LEN_MAX, NfaFilter, PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolTable, SymbolWidth,
+    NFA_PATTERN_LEN_MAX, NfaFilter, PHRASE_LEN_MAX, SymbolTable, SymbolWidth,
 };
 use crate::errors::FrseError;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -533,7 +533,7 @@ impl FramedScan<'_> {
         match table.width() {
             SymbolWidth::U8 => {
                 let u8_simd = nfa.u8_simd(simd);
-                self.run_delta16_nfa_group_loop_width::<_, true, 256>(
+                self.run_delta16_nfa_group_loop_width::<_, true>(
                     (simd, cfg),
                     views,
                     out,
@@ -542,7 +542,7 @@ impl FramedScan<'_> {
                             nfa.scan_u8_find_simd(simd, &u8_simd, &stream[toks], state)
                                 .is_some()
                         } else {
-                            nfa.scan_u8_find(&stream[toks], state).is_some()
+                            nfa.scan_short_find::<true>(stream, toks, state).is_some()
                         }
                     },
                     verify_group,
@@ -550,19 +550,16 @@ impl FramedScan<'_> {
             }
             SymbolWidth::U12 => {
                 let u12_simd = nfa.u12_simd(simd);
-                self.run_delta16_nfa_group_loop_width::<_, false, SYMBOLS_MAX>(
+                self.run_delta16_nfa_group_loop_width::<_, false>(
                     (simd, cfg),
                     views,
                     out,
                     |stream, toks, state| {
                         if toks.len() >= 16 {
-                            nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
-                                simd, &u12_simd, stream, toks, state,
-                            )
-                            .is_some()
-                        } else {
-                            nfa.scan_u12_tier_short_find::<SYMBOLS_MAX>(stream, toks, state)
+                            nfa.scan_u12_find_simd(simd, &u12_simd, stream, toks, state)
                                 .is_some()
+                        } else {
+                            nfa.scan_short_find::<false>(stream, toks, state).is_some()
                         }
                     },
                     verify_group,
@@ -572,7 +569,7 @@ impl FramedScan<'_> {
     }
 
     #[inline(never)]
-    fn run_delta16_nfa_group_loop_width<S: Simd, const IS_U8: bool, const N: usize>(
+    fn run_delta16_nfa_group_loop_width<S: Simd, const IS_U8: bool>(
         self,
         (simd, cfg): (S, (&SymbolTable, &NfaFilter, u32, u32, u32)),
         (lens, plens, sym_view): (
@@ -615,7 +612,7 @@ impl FramedScan<'_> {
                                 }
                                 let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
                                     .min((q_start + DELTA16_GROUP_SIZE).min(glen));
-                                bits |= scan_delta16_nfa_quarter::<IS_U8, N>(
+                                bits |= scan_delta16_nfa_quarter::<IS_U8>(
                                     cfg,
                                     sym_view.stream,
                                     (&gbuf.rlens, &gbuf.plens, &tok_offsets),
@@ -821,9 +818,8 @@ impl FramedScan<'_> {
                     (lens, sym_view),
                     out,
                     |stream, toks, state| {
-                        cfg.nfa.scan_u12_tier_find_simd::<_, SYMBOLS_MAX>(
-                            simd, &u12_simd, stream, toks, state,
-                        )
+                        cfg.nfa
+                            .scan_u12_find_simd(simd, &u12_simd, stream, toks, state)
                     },
                     verify_row,
                 );
@@ -1005,7 +1001,7 @@ fn accept_remaining_quarter_lanes(
 }
 
 #[inline]
-fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
+fn scan_delta16_nfa_quarter<const IS_U8: bool>(
     (table, nfa, init_state, min_row_len, cp_len): (&SymbolTable, &NfaFilter, u32, u32, u32),
     stream: &[u8],
     (rlen_buf, plen_buf, tok_offsets): (
@@ -1052,7 +1048,7 @@ fn scan_delta16_nfa_quarter<const IS_U8: bool, const N: usize>(
             if state_at.len() <= nplen {
                 state_at.resize(nplen + 1, 0);
             }
-            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix_width::<IS_U8, N>(
+            let (next_tok, end_state, hit_prefix) = nfa.step_tokens_prefix_width::<IS_U8>(
                 table,
                 stream,
                 toks.clone(),

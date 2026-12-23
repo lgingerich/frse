@@ -53,61 +53,34 @@ impl SymbolTable {
     pub(super) fn assert_wire_rules(&self) {
         let body_count = usize::from(self.body_count);
         let prefix_count = usize::from(self.prefix_count);
-        let total_count = body_count + prefix_count;
-        assert!(
-            total_count <= SYMBOLS_MAX,
-            "a symbol table holds at most SYMBOLS_MAX phrases"
+        let (parsed_prefixes, _) = super::validate_table_shape(
+            self.width,
+            self.body_count,
+            self.len_max,
+            &self.prefix_offsets,
+            &self.prefix_bytes,
         );
-        assert!(
-            self.width != SymbolWidth::U8 || total_count <= 256,
-            "U8 symbol codes must fit in 0..256"
-        );
-        if prefix_count > 0 {
-            assert!(
-                body_count > 0,
-                "a symbol table with long prefixes must have at least one body phrase"
-            );
-            assert_eq!(
-                self.prefix_offsets.len(),
-                prefix_count + 1,
-                "prefix_offsets has prefix_count + 1 entries"
-            );
-            assert_eq!(self.prefix_offsets[0], 0, "prefix_offsets starts at 0");
-            for pi in 0..prefix_count {
-                let start = self.prefix_offsets[pi];
-                let end = self.prefix_offsets[pi + 1];
-                assert!(end >= start, "prefix_offsets must be monotonic");
-                let len = (end - start) as usize;
-                assert!(
-                    (LONG_PREFIX_LEN_MIN..=LONG_PREFIX_LEN_MAX).contains(&len),
-                    "long prefix length must be in 17..=272"
-                );
-            }
-            assert_eq!(
-                self.prefix_offsets[prefix_count] as usize,
-                self.prefix_bytes.len(),
-                "prefix_offsets end matches prefix_bytes length"
-            );
-        } else {
-            assert!(
-                self.prefix_offsets.is_empty() && self.prefix_bytes.is_empty(),
-                "prefix storage must be empty when prefix_count == 0"
-            );
-        }
-        let mut actual_len_max = 0u8;
-        for symbol_index in 0..body_count {
-            let phrase_len: u8 = narrow(self.phrase_len(symbol_index));
-            assert!(phrase_len > 0, "no symbol phrase is empty");
-            assert!(
-                phrase_len <= PHRASE_LEN_MAX,
-                "a symbol phrase fits one 16-byte table entry"
-            );
-            actual_len_max = actual_len_max.max(phrase_len);
-        }
         assert_eq!(
-            self.len_max, actual_len_max,
-            "len_max is the longest phrase's length"
+            parsed_prefixes, prefix_count,
+            "prefix_count matches offsets"
         );
+        for w in self.prefix_offsets.windows(2) {
+            assert!(
+                w[1] >= w[0]
+                    && (LONG_PREFIX_LEN_MIN..=LONG_PREFIX_LEN_MAX)
+                        .contains(&((w[1] - w[0]) as usize)),
+                "long prefix offsets must be monotonic with lengths in 17..=272"
+            );
+        }
+        let actual_len_max = (0..body_count).fold(0u8, |mx, i| {
+            let len: u8 = narrow(self.phrase_len(i));
+            assert!(
+                (1..=PHRASE_LEN_MAX).contains(&len),
+                "body phrase length must be in 1..=16"
+            );
+            mx.max(len)
+        });
+        assert_eq!(self.len_max, actual_len_max, "len_max matches body phrases");
     }
 
     /// Serialize dictionary into `out`.
@@ -283,19 +256,7 @@ impl SymbolTable {
             prefix_bytes,
         }) = Self::parse_wire_slices(reader)?
         else {
-            self.width = SymbolWidth::U8;
-            self.lens_pad = Vec::new();
-            self.table16 = Vec::new();
-            self.u12_meta = Vec::new();
-            self.u12_bytes = Vec::new();
-            self.u12_body_bytes = 0;
-            self.body_count = 0;
-            self.prefix_count = 0;
-            self.prefix_offsets = Vec::new();
-            self.prefix_bytes = Vec::new();
-            self.len_max = 0;
-            self.present_bytes = std::sync::OnceLock::new();
-            self.utf8_info = std::sync::OnceLock::new();
+            *self = Self::empty();
             return Ok(());
         };
         let prev_width = self.width;
@@ -423,36 +384,17 @@ impl SymbolTable {
     }
 
     #[inline(always)]
-    fn validate_token0_code<const CHECK_NON_ASCII: bool>(
-        &self,
-        code: usize,
-        symbol_count: usize,
-        non_ascii_bits: &[u64; 64],
-    ) -> Result<u64, FrseError> {
-        if code >= symbol_count {
-            return Err(FrseError::CorruptBlock {
-                detail: "symbol code out of dictionary bounds",
-            });
-        }
-        if CHECK_NON_ASCII && (non_ascii_bits[code >> 6] & (1u64 << (code & 63))) != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "all_ascii flag set with non-ASCII symbol phrase",
-            });
-        }
-        Ok(self.any_phrase_len(code) as u64)
-    }
-
-    #[inline(always)]
-    fn validate_body_code<const CHECK_NON_ASCII: bool>(
+    fn validate_code<const CHECK_NON_ASCII: bool, const ALLOW_LP: bool>(
         &self,
         code: usize,
         body_count: usize,
         symbol_count: usize,
         non_ascii_bits: &[u64; 64],
     ) -> Result<u64, FrseError> {
-        if code >= body_count {
+        let limit = if ALLOW_LP { symbol_count } else { body_count };
+        if code >= limit {
             return Err(FrseError::CorruptBlock {
-                detail: if code < symbol_count {
+                detail: if !ALLOW_LP && code < symbol_count {
                     "long prefix token is only valid as token 0 of a row"
                 } else {
                     "symbol code out of dictionary bounds"
@@ -464,7 +406,11 @@ impl SymbolTable {
                 detail: "all_ascii flag set with non-ASCII symbol phrase",
             });
         }
-        Ok(self.phrase_len(code) as u64)
+        Ok(if ALLOW_LP {
+            self.any_phrase_len(code)
+        } else {
+            self.phrase_len(code)
+        } as u64)
     }
 
     /// Validate a single row's `U8` token slice against `symbol_count` (token 0) and `body_count`
@@ -492,8 +438,9 @@ impl SymbolTable {
         }
         let mut decoded = 0u64;
         let tail = if allow_long_prefix && self.prefix_count > 0 {
-            decoded += self.validate_token0_code::<CHECK_NON_ASCII>(
+            decoded += self.validate_code::<CHECK_NON_ASCII, true>(
                 usize::from(compressed[0]),
+                body_count,
                 symbol_count,
                 non_ascii_bits,
             )?;
@@ -502,7 +449,7 @@ impl SymbolTable {
             compressed
         };
         for &code in tail {
-            decoded += self.validate_body_code::<CHECK_NON_ASCII>(
+            decoded += self.validate_code::<CHECK_NON_ASCII, false>(
                 usize::from(code),
                 body_count,
                 symbol_count,
@@ -535,12 +482,16 @@ impl SymbolTable {
         let mut decoded = 0u64;
         if allow_long_prefix && self.prefix_count > 0 {
             let code0 = read_u12_token(payload, token_index);
-            decoded +=
-                self.validate_token0_code::<CHECK_NON_ASCII>(code0, symbol_count, non_ascii_bits)?;
+            decoded += self.validate_code::<CHECK_NON_ASCII, true>(
+                code0,
+                body_count,
+                symbol_count,
+                non_ascii_bits,
+            )?;
             token_index += 1;
         }
         let body = |code| {
-            self.validate_body_code::<CHECK_NON_ASCII>(
+            self.validate_code::<CHECK_NON_ASCII, false>(
                 code,
                 body_count,
                 symbol_count,
