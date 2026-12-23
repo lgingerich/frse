@@ -111,26 +111,204 @@ fn fill_repeated_entry(
     *out_row = start_row + count;
 }
 
-pub(super) fn build_small_table<const CAP: usize, const STRIDE: usize>(
-    dict: FlatDictSlice<'_>,
-) -> ([[u8; STRIDE]; CAP], [u8; CAP], bool) {
-    let dict_count = dict.offsets.len() - 1;
-    let mut table = [[0u8; STRIDE]; CAP];
-    let mut lens = [0u8; CAP];
-    let mut all_short = true;
-    for i in 0..dict_count {
-        let s = dict.offsets[i] as usize;
-        let e = dict.offsets[i + 1] as usize;
-        let l = e - s;
-        if l <= STRIDE {
-            table[i][..l].copy_from_slice(&dict.data[s..e]);
-            lens[i] = narrow(l);
-        } else {
-            lens[i] = u8::MAX;
-            all_short = false;
+pub(super) struct SmallTableData<const CAP: usize, const STRIDE: usize> {
+    table: [[u8; STRIDE]; CAP],
+    lens: [u8; CAP],
+    all_short: bool,
+}
+
+impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
+    fn from_dict(dict: FlatDictSlice<'_>) -> Self {
+        let dict_count = dict.offsets.len() - 1;
+        let mut table = [[0u8; STRIDE]; CAP];
+        let mut lens = [0u8; CAP];
+        let mut all_short = true;
+        for i in 0..dict_count {
+            let s = dict.offsets[i] as usize;
+            let e = dict.offsets[i + 1] as usize;
+            let l = e - s;
+            if l <= STRIDE {
+                table[i][..l].copy_from_slice(&dict.data[s..e]);
+                lens[i] = narrow(l);
+            } else {
+                lens[i] = u8::MAX;
+                all_short = false;
+            }
+        }
+        Self {
+            table,
+            lens,
+            all_short,
         }
     }
-    (table, lens, all_short)
+
+    #[inline(always)]
+    fn write_short_row<const HAS_SLOP: bool>(&self, idx: usize, len: usize, dst: &mut [u8]) {
+        if HAS_SLOP || dst.len() >= STRIDE {
+            dst[..STRIDE].copy_from_slice(&self.table[idx]);
+        } else if len > 0 {
+            dst[..len].copy_from_slice(&self.table[idx][..len]);
+        }
+    }
+
+    #[inline(always)]
+    fn dispatch_range<const QUAD_WIN: usize>(
+        &self,
+        dict: FlatDictSlice<'_>,
+        has_slop: bool,
+        ids: MiniBlockIdsView<'_>,
+        range_bytes: (Range<u32>, usize),
+        out: RangeOut<'_>,
+    ) -> u32 {
+        match (self.all_short, has_slop) {
+            (true, true) => self.gather_range::<QUAD_WIN, true, true>(dict, ids, range_bytes, out),
+            (true, false) => {
+                self.gather_range::<QUAD_WIN, true, false>(dict, ids, range_bytes, out)
+            }
+            (false, true) => {
+                self.gather_range::<QUAD_WIN, false, true>(dict, ids, range_bytes, out)
+            }
+            (false, false) => {
+                self.gather_range::<QUAD_WIN, false, false>(dict, ids, range_bytes, out)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn gather_all_short_slice<const QUAD_WIN: usize, const HAS_SLOP: bool>(
+        &self,
+        chunk: &[u32],
+        output: &mut [u8],
+        row_offs: &mut [u32],
+        mut write_off: u32,
+    ) -> u32 {
+        let mask = CAP - 1;
+        let len_bound_mask = narrow::<u8, _>(STRIDE * 2 - 1);
+        let mut dst = &mut output[write_off as usize..];
+        let (quads, tail) = chunk.as_chunks::<4>();
+        let (off_quads, off_tail) = row_offs.as_chunks_mut::<4>();
+        for (q, oq) in quads.iter().zip(off_quads.iter_mut()) {
+            let i0 = (q[0] as usize) & mask;
+            let i1 = (q[1] as usize) & mask;
+            let i2 = (q[2] as usize) & mask;
+            let i3 = (q[3] as usize) & mask;
+            if let Some(w) = dst.first_chunk_mut::<QUAD_WIN>() {
+                w[0..STRIDE].copy_from_slice(&self.table[i0]);
+                let p1 = usize::from(self.lens[i0] & len_bound_mask);
+                w[p1..p1 + STRIDE].copy_from_slice(&self.table[i1]);
+                let p2 = p1 + usize::from(self.lens[i1] & len_bound_mask);
+                w[p2..p2 + STRIDE].copy_from_slice(&self.table[i2]);
+                let p3 = p2 + usize::from(self.lens[i2] & len_bound_mask);
+                w[p3..p3 + STRIDE].copy_from_slice(&self.table[i3]);
+                let adv = p3 + usize::from(self.lens[i3] & len_bound_mask);
+                oq[0] = write_off.wrapping_add(narrow(p1));
+                oq[1] = write_off.wrapping_add(narrow(p2));
+                oq[2] = write_off.wrapping_add(narrow(p3));
+                write_off = write_off.wrapping_add(narrow(adv));
+                oq[3] = write_off;
+                dst = &mut dst[adv..];
+            } else {
+                for (&id, dst_off) in q.iter().zip(oq.iter_mut()) {
+                    let idx = (id as usize) & mask;
+                    let l = usize::from(self.lens[idx]);
+                    self.write_short_row::<HAS_SLOP>(idx, l, dst);
+                    write_off = write_off.wrapping_add(u32::from(self.lens[idx]));
+                    dst = &mut dst[l..];
+                    *dst_off = write_off;
+                }
+            }
+        }
+        for (&id, dst_off) in tail.iter().zip(off_tail.iter_mut()) {
+            let idx = (id as usize) & mask;
+            let l = usize::from(self.lens[idx]);
+            self.write_short_row::<HAS_SLOP>(idx, l, dst);
+            write_off = write_off.wrapping_add(u32::from(self.lens[idx]));
+            dst = &mut dst[l..];
+            *dst_off = write_off;
+        }
+        write_off
+    }
+
+    #[inline(always)]
+    fn gather_mixed_slice<const HAS_SLOP: bool>(
+        &self,
+        dict: FlatDictSlice<'_>,
+        chunk: &[u32],
+        output: &mut [u8],
+        row_offs: &mut [u32],
+        mut write_off: u32,
+    ) -> u32 {
+        let mask = CAP - 1;
+        for (&id, dst_off) in chunk.iter().zip(row_offs.iter_mut()) {
+            let idx = (id as usize) & mask;
+            let tag = self.lens[idx];
+            if tag != u8::MAX {
+                let l = usize::from(tag);
+                let dst = write_off as usize;
+                self.write_short_row::<HAS_SLOP>(idx, l, &mut output[dst..]);
+                write_off = write_off.wrapping_add(u32::from(tag));
+            } else {
+                let s = dict.offsets[idx] as usize;
+                let e = dict.offsets[idx + 1] as usize;
+                write_off = copy_flat_entry(dict.data, s, e - s, output, write_off);
+            }
+            *dst_off = write_off;
+        }
+        write_off
+    }
+
+    fn gather_range<const QUAD_WIN: usize, const ALL_SHORT: bool, const HAS_SLOP: bool>(
+        &self,
+        dict: FlatDictSlice<'_>,
+        ids: MiniBlockIdsView<'_>,
+        (range, exact_bytes): (Range<u32>, usize),
+        mut out: RangeOut<'_>,
+    ) -> u32 {
+        const {
+            assert!(STRIDE == 16 || STRIDE == 32);
+            assert!(SIMD_SLOP >= STRIDE);
+            // `3 * len_bound_mask + STRIDE <= QUAD_WIN` guarantees all 4 fixed-width stores stay
+            // strictly inside a `QUAD_WIN`-byte window without per-row bounds checks.
+            assert!(3 * (STRIDE * 2 - 1) + STRIDE <= QUAD_WIN);
+        }
+        if HAS_SLOP {
+            assert!(
+                out.output.len() >= exact_bytes + SIMD_SLOP,
+                "slop-backed WholeDict output must carry SIMD_SLOP trailing headroom"
+            );
+        }
+        let mask = CAP - 1;
+        let mut write_off = 0u32;
+        let mut out_row = 0usize;
+        ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
+                let idx = (id as usize) & mask;
+                let tag = self.lens[idx];
+                let entry: &[u8] = if ALL_SHORT || tag != u8::MAX {
+                    &self.table[idx][..usize::from(tag)]
+                } else {
+                    let s = dict.offsets[idx] as usize;
+                    let e = dict.offsets[idx + 1] as usize;
+                    &dict.data[s..e]
+                };
+                fill_repeated_entry(entry, count, &mut out, &mut write_off, &mut out_row);
+            }
+            IdRangeRun::Slice(chunk) => {
+                let row_offs = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
+                write_off = if ALL_SHORT {
+                    self.gather_all_short_slice::<QUAD_WIN, HAS_SLOP>(
+                        chunk, out.output, row_offs, write_off,
+                    )
+                } else {
+                    self.gather_mixed_slice::<HAS_SLOP>(
+                        dict, chunk, out.output, row_offs, write_off,
+                    )
+                };
+                out_row += chunk.len();
+            }
+        });
+        write_off
+    }
 }
 
 pub(super) enum DictBacking<'a> {
@@ -150,35 +328,17 @@ impl DictBacking<'_> {
 
 pub(super) enum SmallDictTable {
     None,
-    Table16 {
-        table: [[u8; 16]; 256],
-        lens: [u8; 256],
-        all_short: bool,
-    },
-    Table32 {
-        table: [[u8; 32]; 128],
-        lens: [u8; 128],
-        all_short: bool,
-    },
+    Table16(SmallTableData<256, 16>),
+    Table32(SmallTableData<128, 32>),
 }
 
 impl SmallDictTable {
     pub(super) fn from_dict(dict: FlatDictSlice<'_>) -> Self {
         let dict_count = dict.offsets.len() - 1;
         if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
-            let (table, lens, all_short) = build_small_table::<256, 16>(dict);
-            Self::Table16 {
-                table,
-                lens,
-                all_short,
-            }
+            Self::Table16(SmallTableData::from_dict(dict))
         } else if dict_count <= 128 && dict.data.len() <= dict_count.saturating_mul(40) {
-            let (table, lens, all_short) = build_small_table::<128, 32>(dict);
-            Self::Table32 {
-                table,
-                lens,
-                all_short,
-            }
+            Self::Table32(SmallTableData::from_dict(dict))
         } else {
             Self::None
         }
@@ -195,30 +355,12 @@ impl SmallDictTable {
     ) -> u32 {
         let has_slop = out.output.len() >= exact_bytes.saturating_add(SIMD_SLOP);
         match self {
-            Self::Table16 {
-                table,
-                lens,
-                all_short,
-            } => dispatch_small_table::<256, 16, 128>(
-                dict,
-                (table, lens),
-                (*all_short, has_slop),
-                ids,
-                (range, exact_bytes),
-                out,
-            ),
-            Self::Table32 {
-                table,
-                lens,
-                all_short,
-            } => dispatch_small_table::<128, 32, 256>(
-                dict,
-                (table, lens),
-                (*all_short, has_slop),
-                ids,
-                (range, exact_bytes),
-                out,
-            ),
+            Self::Table16(data) => {
+                data.dispatch_range::<128>(dict, has_slop, ids, (range, exact_bytes), out)
+            }
+            Self::Table32(data) => {
+                data.dispatch_range::<256>(dict, has_slop, ids, (range, exact_bytes), out)
+            }
             Self::None => gather_from_flat_dict_general(dict, ids, range, out),
         }
     }
@@ -295,217 +437,6 @@ impl<'a> PreparedWholeDict<'a> {
         self.small
             .decode_range(dict, self.ids, range, out, exact_bytes)
     }
-}
-
-#[inline(always)]
-fn dispatch_small_table<const CAP: usize, const STRIDE: usize, const QUAD_WIN: usize>(
-    dict: FlatDictSlice<'_>,
-    table_lens: (&[[u8; STRIDE]; CAP], &[u8; CAP]),
-    (all_short, has_slop): (bool, bool),
-    ids: MiniBlockIdsView<'_>,
-    range_bytes: (Range<u32>, usize),
-    out: RangeOut<'_>,
-) -> u32 {
-    match (all_short, has_slop) {
-        (true, true) => gather_from_small_table_range::<CAP, STRIDE, QUAD_WIN, true, true>(
-            dict,
-            table_lens,
-            ids,
-            range_bytes,
-            out,
-        ),
-        (true, false) => gather_from_small_table_range::<CAP, STRIDE, QUAD_WIN, true, false>(
-            dict,
-            table_lens,
-            ids,
-            range_bytes,
-            out,
-        ),
-        (false, true) => gather_from_small_table_range::<CAP, STRIDE, QUAD_WIN, false, true>(
-            dict,
-            table_lens,
-            ids,
-            range_bytes,
-            out,
-        ),
-        (false, false) => gather_from_small_table_range::<CAP, STRIDE, QUAD_WIN, false, false>(
-            dict,
-            table_lens,
-            ids,
-            range_bytes,
-            out,
-        ),
-    }
-}
-
-#[inline(always)]
-fn write_short_row<const CAP: usize, const STRIDE: usize, const HAS_SLOP: bool>(
-    table: &[[u8; STRIDE]; CAP],
-    idx: usize,
-    len: usize,
-    dst: &mut [u8],
-) {
-    if HAS_SLOP || dst.len() >= STRIDE {
-        dst[..STRIDE].copy_from_slice(&table[idx]);
-    } else if len > 0 {
-        dst[..len].copy_from_slice(&table[idx][..len]);
-    }
-}
-
-#[inline(always)]
-fn gather_small_table_all_short_slice<
-    const CAP: usize,
-    const STRIDE: usize,
-    const QUAD_WIN: usize,
-    const HAS_SLOP: bool,
->(
-    (table, lens): (&[[u8; STRIDE]; CAP], &[u8; CAP]),
-    chunk: &[u32],
-    output: &mut [u8],
-    row_offs: &mut [u32],
-    mut write_off: u32,
-) -> u32 {
-    let mask = CAP - 1;
-    let len_bound_mask = narrow::<u8, _>(STRIDE * 2 - 1);
-    let mut dst = &mut output[write_off as usize..];
-    let (quads, tail) = chunk.as_chunks::<4>();
-    let (off_quads, off_tail) = row_offs.as_chunks_mut::<4>();
-    for (q, oq) in quads.iter().zip(off_quads.iter_mut()) {
-        let i0 = (q[0] as usize) & mask;
-        let i1 = (q[1] as usize) & mask;
-        let i2 = (q[2] as usize) & mask;
-        let i3 = (q[3] as usize) & mask;
-        if let Some(w) = dst.first_chunk_mut::<QUAD_WIN>() {
-            w[0..STRIDE].copy_from_slice(&table[i0]);
-            let p1 = usize::from(lens[i0] & len_bound_mask);
-            w[p1..p1 + STRIDE].copy_from_slice(&table[i1]);
-            let p2 = p1 + usize::from(lens[i1] & len_bound_mask);
-            w[p2..p2 + STRIDE].copy_from_slice(&table[i2]);
-            let p3 = p2 + usize::from(lens[i2] & len_bound_mask);
-            w[p3..p3 + STRIDE].copy_from_slice(&table[i3]);
-            let adv = p3 + usize::from(lens[i3] & len_bound_mask);
-            oq[0] = write_off.wrapping_add(narrow(p1));
-            oq[1] = write_off.wrapping_add(narrow(p2));
-            oq[2] = write_off.wrapping_add(narrow(p3));
-            write_off = write_off.wrapping_add(narrow(adv));
-            oq[3] = write_off;
-            dst = &mut dst[adv..];
-        } else {
-            for (&id, dst_off) in q.iter().zip(oq.iter_mut()) {
-                let idx = (id as usize) & mask;
-                let l = usize::from(lens[idx]);
-                write_short_row::<CAP, STRIDE, HAS_SLOP>(table, idx, l, dst);
-                write_off = write_off.wrapping_add(u32::from(lens[idx]));
-                dst = &mut dst[l..];
-                *dst_off = write_off;
-            }
-        }
-    }
-    for (&id, dst_off) in tail.iter().zip(off_tail.iter_mut()) {
-        let idx = (id as usize) & mask;
-        let l = usize::from(lens[idx]);
-        write_short_row::<CAP, STRIDE, HAS_SLOP>(table, idx, l, dst);
-        write_off = write_off.wrapping_add(u32::from(lens[idx]));
-        dst = &mut dst[l..];
-        *dst_off = write_off;
-    }
-    write_off
-}
-
-#[inline(always)]
-fn gather_small_table_mixed_slice<const CAP: usize, const STRIDE: usize, const HAS_SLOP: bool>(
-    dict: FlatDictSlice<'_>,
-    (table, lens): (&[[u8; STRIDE]; CAP], &[u8; CAP]),
-    chunk: &[u32],
-    output: &mut [u8],
-    row_offs: &mut [u32],
-    mut write_off: u32,
-) -> u32 {
-    let mask = CAP - 1;
-    for (&id, dst_off) in chunk.iter().zip(row_offs.iter_mut()) {
-        let idx = (id as usize) & mask;
-        let tag = lens[idx];
-        if tag != u8::MAX {
-            let l = usize::from(tag);
-            let dst = write_off as usize;
-            write_short_row::<CAP, STRIDE, HAS_SLOP>(table, idx, l, &mut output[dst..]);
-            write_off = write_off.wrapping_add(u32::from(tag));
-        } else {
-            let s = dict.offsets[idx] as usize;
-            let e = dict.offsets[idx + 1] as usize;
-            write_off = copy_flat_entry(dict.data, s, e - s, output, write_off);
-        }
-        *dst_off = write_off;
-    }
-    write_off
-}
-
-fn gather_from_small_table_range<
-    const CAP: usize,
-    const STRIDE: usize,
-    const QUAD_WIN: usize,
-    const ALL_SHORT: bool,
-    const HAS_SLOP: bool,
->(
-    dict: FlatDictSlice<'_>,
-    (table, lens): (&[[u8; STRIDE]; CAP], &[u8; CAP]),
-    ids: MiniBlockIdsView<'_>,
-    (range, exact_bytes): (Range<u32>, usize),
-    mut out: RangeOut<'_>,
-) -> u32 {
-    const {
-        assert!(STRIDE == 16 || STRIDE == 32);
-        assert!(SIMD_SLOP >= STRIDE);
-        // `3 * len_bound_mask + STRIDE <= QUAD_WIN` guarantees all 4 fixed-width stores stay
-        // strictly inside a `QUAD_WIN`-byte window without per-row bounds checks.
-        assert!(3 * (STRIDE * 2 - 1) + STRIDE <= QUAD_WIN);
-    }
-    if HAS_SLOP {
-        assert!(
-            out.output.len() >= exact_bytes + SIMD_SLOP,
-            "slop-backed WholeDict output must carry SIMD_SLOP trailing headroom"
-        );
-    }
-    let mask = CAP - 1;
-    let mut write_off = 0u32;
-    let mut out_row = 0usize;
-    ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
-        IdRangeRun::Repeat { id, count } => {
-            let idx = (id as usize) & mask;
-            let tag = lens[idx];
-            let entry: &[u8] = if ALL_SHORT || tag != u8::MAX {
-                &table[idx][..usize::from(tag)]
-            } else {
-                let s = dict.offsets[idx] as usize;
-                let e = dict.offsets[idx + 1] as usize;
-                &dict.data[s..e]
-            };
-            fill_repeated_entry(entry, count, &mut out, &mut write_off, &mut out_row);
-        }
-        IdRangeRun::Slice(chunk) => {
-            let row_offs = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
-            write_off = if ALL_SHORT {
-                gather_small_table_all_short_slice::<CAP, STRIDE, QUAD_WIN, HAS_SLOP>(
-                    (table, lens),
-                    chunk,
-                    out.output,
-                    row_offs,
-                    write_off,
-                )
-            } else {
-                gather_small_table_mixed_slice::<CAP, STRIDE, HAS_SLOP>(
-                    dict,
-                    (table, lens),
-                    chunk,
-                    out.output,
-                    row_offs,
-                    write_off,
-                )
-            };
-            out_row += chunk.len();
-        }
-    });
-    write_off
 }
 
 fn gather_from_flat_dict_general(

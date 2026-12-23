@@ -225,6 +225,13 @@ fn eq_framed(fp: FramedPage<'_>, row_idx: usize, needle: &[u8]) -> Result<bool, 
     let plens = fp.delta16_prefix_lens()?;
     let g = row_idx >> BITMAP_WORD_SHIFT;
     let lane = row_idx & BITMAP_WORD_MASK;
+    let query = FramedEqQuery {
+        fp,
+        row_idx: crate::util::narrow(row_idx),
+        lens,
+        plens,
+        body_needle,
+    };
 
     match fp.layout.residuals {
         ResidualLayout::Empty => Ok(false),
@@ -250,167 +257,139 @@ fn eq_framed(fp: FramedPage<'_>, row_idx: usize, needle: &[u8]) -> Result<bool, 
         ResidualLayout::Symbol {
             symbol_table,
             payload,
-        } => eq_framed_symbol(
-            fp,
-            row_idx,
-            lens,
-            plens,
-            (symbol_table, payload),
-            body_needle,
-        ),
-        ResidualLayout::Radix { .. } => eq_framed_radix(fp, row_idx, lens, plens, body_needle),
-        ResidualLayout::RowLz { payload } => {
-            eq_framed_row_lz(fp, row_idx, lens, plens, payload, body_needle)
-        }
+        } => query.symbol(symbol_table, payload),
+        ResidualLayout::Radix { .. } => query.radix(),
+        ResidualLayout::RowLz { payload } => query.row_lz(payload),
     }
 }
 
-/// Stack decode buffer threshold for [`eq_framed_row_lz`]: short rows avoid both heap allocation
-/// and TLS access; longer rows reuse the per-thread `QUERY_SCRATCH.decode_buf`.
+/// Stack decode buffer threshold for [`FramedEqQuery::row_lz`]: short rows avoid both heap
+/// allocation and TLS access; longer rows reuse the per-thread decode scratch buffer.
 const ROW_LZ_EQ_STACK_BUF_BYTES: usize = 1024;
 
-fn eq_framed_row_lz_with_buf(
-    lz_view: RowLzPayloadView<'_>,
-    fp: FramedPage<'_>,
-    row_idx: usize,
-    (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
-    body_needle: &[u8],
-    buf: &mut [u8],
-) -> bool {
-    if plens.is_none() {
-        let dst = &mut buf[..body_needle.len()];
-        lz_view.decode_row(row_idx, dst);
-        return dst == body_needle;
-    }
-    let g = row_idx >> BITMAP_WORD_SHIFT;
-    let lane = row_idx & BITMAP_WORD_MASK;
-    let base = g * PACKED_GROUP_SIZE;
-    let mut gbuf = GroupLens::new();
-    let _ = gbuf.unpack(g, lens, plens);
-    let plen = gbuf.plens[lane] as usize;
-    let suf = &body_needle[plen..];
-    let suf_dst = &mut buf[..suf.len()];
-    lz_view.decode_row(row_idx, suf_dst);
-    if suf_dst != suf {
-        return false;
-    }
-    if plen == 0 {
-        return true;
-    }
-    delta16_backward_walk(
-        &gbuf.rlens,
-        &gbuf.plens,
-        fp.cp_len(),
-        lane,
-        plen,
-        |k, pk, needed| {
-            let pref = &body_needle[pk..needed];
-            let pref_dst = &mut buf[..pref.len()];
-            if lz_view.decode_row_prefix(base + k, pref_dst) == pref.len() && pref_dst == pref {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(false)
-            }
-        },
-    )
+#[derive(Clone, Copy)]
+struct FramedEqQuery<'a> {
+    fp: FramedPage<'a>,
+    row_idx: u32,
+    lens: IndexedPackedU32<'a>,
+    plens: Option<IndexedPackedU32<'a>>,
+    body_needle: &'a [u8],
 }
 
-fn eq_framed_row_lz(
-    fp: FramedPage<'_>,
-    row_idx: usize,
-    lens: IndexedPackedU32<'_>,
-    plens: Option<IndexedPackedU32<'_>>,
-    payload: SectionSpan,
-    body_needle: &[u8],
-) -> Result<bool, FrseError> {
-    let lz_view = fp.row_lz_view(payload)?;
-    if body_needle.len() <= ROW_LZ_EQ_STACK_BUF_BYTES {
-        let mut stack_buf = [0u8; ROW_LZ_EQ_STACK_BUF_BYTES];
-        return Ok(eq_framed_row_lz_with_buf(
-            lz_view,
-            fp,
-            row_idx,
-            (lens, plens),
-            body_needle,
-            &mut stack_buf,
-        ));
-    }
-    Ok(super::repr::with_decode_scratch(|buf| {
-        if buf.len() < body_needle.len() {
-            buf.resize(body_needle.len(), 0);
+impl<'a> FramedEqQuery<'a> {
+    #[inline]
+    fn row_lz_with_buf(self, lz_view: RowLzPayloadView<'_>, buf: &mut [u8]) -> bool {
+        let row_idx = self.row_idx as usize;
+        if self.plens.is_none() {
+            let dst = &mut buf[..self.body_needle.len()];
+            lz_view.decode_row(row_idx, dst);
+            return dst == self.body_needle;
         }
-        eq_framed_row_lz_with_buf(lz_view, fp, row_idx, (lens, plens), body_needle, buf)
-    }))
-}
-
-fn eq_framed_radix(
-    fp: FramedPage<'_>,
-    row_idx: usize,
-    lens: IndexedPackedU32<'_>,
-    plens: Option<IndexedPackedU32<'_>>,
-    body_needle: &[u8],
-) -> Result<bool, FrseError> {
-    let g = row_idx >> BITMAP_WORD_SHIFT;
-    let lane = row_idx & BITMAP_WORD_MASK;
-    fp.with_radix_ctx(|ctx| {
-        let mut rbuf = RadixGroupBuf::new();
-        let _ = rbuf.unpack(ctx, g, lens, plens);
+        let g = row_idx >> BITMAP_WORD_SHIFT;
+        let lane = row_idx & BITMAP_WORD_MASK;
         let base = g * PACKED_GROUP_SIZE;
-        eq_framed_lane(
-            &rbuf.lens,
-            fp.cp_len(),
+        let mut gbuf = GroupLens::new();
+        let _ = gbuf.unpack(g, self.lens, self.plens);
+        let plen = gbuf.plens[lane] as usize;
+        let suf = &self.body_needle[plen..];
+        let suf_dst = &mut buf[..suf.len()];
+        lz_view.decode_row(row_idx, suf_dst);
+        if suf_dst != suf {
+            return false;
+        }
+        if plen == 0 {
+            return true;
+        }
+        delta16_backward_walk(
+            &gbuf.rlens,
+            &gbuf.plens,
+            self.fp.cp_len(),
             lane,
-            body_needle,
-            |suf| ctx.row_starts_with(row_idx, rbuf.spans[lane], suf),
-            |k, pref| ctx.row_starts_with(base + k, rbuf.spans[k], pref),
+            plen,
+            |k, pk, needed| {
+                let pref = &self.body_needle[pk..needed];
+                let pref_dst = &mut buf[..pref.len()];
+                if lz_view.decode_row_prefix(base + k, pref_dst) == pref.len() && pref_dst == pref {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(false)
+                }
+            },
         )
-    })
-}
-
-fn eq_framed_symbol(
-    fp: FramedPage<'_>,
-    row_idx: usize,
-    lens: IndexedPackedU32<'_>,
-    plens: Option<IndexedPackedU32<'_>>,
-    (symbol_table, payload): (SectionSpan, SectionSpan),
-    body_needle: &[u8],
-) -> Result<bool, FrseError> {
-    let sym_view = fp.symbol_view(payload)?;
-    if plens.is_none() {
-        // Strict O(1) fast path for `Direct + Symbol`.
-        let tok_range = sym_view.tok_span_at(row_idx);
-        return Ok(fp.with_symbol_table(symbol_table, |table| {
-            table.early_exit_eq::<false>(sym_view.stream, tok_range, body_needle)
-        }));
     }
-    let g = row_idx >> BITMAP_WORD_SHIFT;
-    let lane = row_idx & BITMAP_WORD_MASK;
-    let mut gbuf = GroupLens::new();
-    let _ = gbuf.unpack(g, lens, plens);
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-    Ok(fp.with_symbol_table(symbol_table, |table| {
-        eq_framed_lane(
-            &gbuf,
-            fp.cp_len(),
-            lane,
-            body_needle,
-            |suf| {
-                table.early_exit_eq::<false>(
-                    sym_view.stream,
-                    tok_offs[lane]..tok_offs[lane + 1],
-                    suf,
-                )
-            },
-            |k, pref| {
-                table.early_exit_starts_with::<false>(
-                    sym_view.stream,
-                    tok_offs[k]..tok_offs[k + 1],
-                    pref,
-                )
-            },
-        )
-    }))
+
+    fn row_lz(self, payload: SectionSpan) -> Result<bool, FrseError> {
+        let lz_view = self.fp.row_lz_view(payload)?;
+        if self.body_needle.len() <= ROW_LZ_EQ_STACK_BUF_BYTES {
+            let mut stack_buf = [0u8; ROW_LZ_EQ_STACK_BUF_BYTES];
+            return Ok(self.row_lz_with_buf(lz_view, &mut stack_buf));
+        }
+        Ok(super::repr::with_decode_scratch(|buf| {
+            if buf.len() < self.body_needle.len() {
+                buf.resize(self.body_needle.len(), 0);
+            }
+            self.row_lz_with_buf(lz_view, buf)
+        }))
+    }
+
+    fn radix(self) -> Result<bool, FrseError> {
+        let row_idx = self.row_idx as usize;
+        let g = row_idx >> BITMAP_WORD_SHIFT;
+        let lane = row_idx & BITMAP_WORD_MASK;
+        self.fp.with_radix_ctx(|ctx| {
+            let mut rbuf = RadixGroupBuf::new();
+            let _ = rbuf.unpack(ctx, g, self.lens, self.plens);
+            let base = g * PACKED_GROUP_SIZE;
+            eq_framed_lane(
+                &rbuf.lens,
+                self.fp.cp_len(),
+                lane,
+                self.body_needle,
+                |suf| ctx.row_starts_with(row_idx, rbuf.spans[lane], suf),
+                |k, pref| ctx.row_starts_with(base + k, rbuf.spans[k], pref),
+            )
+        })
+    }
+
+    fn symbol(self, symbol_table: SectionSpan, payload: SectionSpan) -> Result<bool, FrseError> {
+        let row_idx = self.row_idx as usize;
+        let sym_view = self.fp.symbol_view(payload)?;
+        if self.plens.is_none() {
+            // Strict O(1) fast path for `Direct + Symbol`.
+            let tok_range = sym_view.tok_span_at(row_idx);
+            return Ok(self.fp.with_symbol_table(symbol_table, |table| {
+                table.early_exit_eq::<false>(sym_view.stream, tok_range, self.body_needle)
+            }));
+        }
+        let g = row_idx >> BITMAP_WORD_SHIFT;
+        let lane = row_idx & BITMAP_WORD_MASK;
+        let mut gbuf = GroupLens::new();
+        let _ = gbuf.unpack(g, self.lens, self.plens);
+        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+        let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+        Ok(self.fp.with_symbol_table(symbol_table, |table| {
+            eq_framed_lane(
+                &gbuf,
+                self.fp.cp_len(),
+                lane,
+                self.body_needle,
+                |suf| {
+                    table.early_exit_eq::<false>(
+                        sym_view.stream,
+                        tok_offs[lane]..tok_offs[lane + 1],
+                        suf,
+                    )
+                },
+                |k, pref| {
+                    table.early_exit_starts_with::<false>(
+                        sym_view.stream,
+                        tok_offs[k]..tok_offs[k + 1],
+                        pref,
+                    )
+                },
+            )
+        }))
+    }
 }
 
 #[cfg(test)]
