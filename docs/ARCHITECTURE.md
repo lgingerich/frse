@@ -1,6 +1,6 @@
 # Architecture
 
-Project-specific architecture and invariants for `frse`. Universal Rust workflow lives in [AGENTS.md](../AGENTS.md). The normative binary specification lives in [WIRE_FORMAT.md](WIRE_FORMAT.md). For visual pipeline walkthroughs and SIMD decode internals, see [FUNDAMENTALS.md](FUNDAMENTALS.md); for a readable pure-Python implementation of the core two-stage algorithms, see [python_reference/](python_reference).
+Project-specific architecture and invariants for `frse`. Universal Rust workflow lives in [AGENTS.md](../AGENTS.md). The normative binary specification lives in [WIRE_FORMAT.md](WIRE_FORMAT.md). For visual pipeline walkthroughs and SIMD decode internals, see [FUNDAMENTALS.md](FUNDAMENTALS.md).
 
 ## Purpose
 
@@ -33,14 +33,12 @@ Every framed page trains **at most one** `SymbolTable` (zero trial BPE tournamen
 
 ## Module Boundaries
 
-Workspace members are `crates/frse` (`frse`), `crates/frse-arrow` (`frse-arrow`, Apache Arrow adapter), `xtask` (`cargo xtask` bench/profile/asm/arch-check runner), and `crates/frse/benches/ffi` (`official_baselines`, dev-only, excluded from `default-members`). `fuzz/` is a standalone `cargo-fuzz` package excluded from the workspace. Unless prefixed with `crates/`, paths below (`src/`, `tests/`, `benches/`) are relative to `crates/frse/`. Dependency direction is strictly acyclic and **mechanically enforced in CI via `cargo xtask arch-check`** ([`xtask/src/arch.rs`](../xtask/src/arch.rs)):
+Workspace members are `crates/frse` (`frse`), `crates/frse-arrow` (`frse-arrow`, Apache Arrow adapter), and `xtask` (`cargo xtask` bench/profile/asm/arch-check runner). `fuzz/` is a standalone `cargo-fuzz` package excluded from the workspace. Unless prefixed with `crates/`, paths below (`src/`, `tests/`, `benches/`) are relative to `crates/frse/`. Dependency direction is strictly acyclic and **mechanically enforced in CI via `cargo xtask arch-check`** ([`xtask/src/arch.rs`](../xtask/src/arch.rs)):
 
 ```text
-benches/frse (bench target) ──▶ frse (src/)
-                            ──▶ official_baselines (benches/ffi; C++ FFI isolated here only)
-                            ──▶ corpus.rs, baselines.rs, parquet_codecs.rs (bench modules)
+benches/{decode,filter}     ──▶ frse (src/)
 crates/frse-arrow           ──▶ frse (Apache Arrow adapter isolated outside core `frse`)
-tests/integration           ──▶ frse, plus the same bench modules via #[path]
+tests/integration           ──▶ frse
 ```
 
 Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the curated public API) and organized into three strict dependency tiers (`page` → `codecs` → `util`), sharing standalone `config.rs` and `errors.rs`:
@@ -113,12 +111,12 @@ Inside `src/`, all internal modules are crate-private (`lib.rs` re-exports the c
 2. **Fast `O(1)` / Bounded-Group Random Access**: `Direct` and `WholeDictionary` (with flat `DICT_PAGE`) resolve any row in `O(1)`; `Delta16` resolves any row within its 16-row restart group in `O(|row_r|)` via backward-skip reconstruction without decoding unneeded bytes. `PageRows::byte_len(row_id)` and `is_valid(row_id)` are always `O(1)`.
 3. **Honest Byte Accounting**: `FrseBuf::compressed_bytes()` equals `FrseBuf::as_bytes().len()` by construction, covering the `16 + 4*k`-byte header/directory, validity bitmap, symbol/radix tables, constant-prefix metadata, row lengths, `Delta16` / `WholeDictionary` aux sections, sparse radix exceptions, payloads, and optional trailing checksum.
 4. **Exact Roundtrip, SQL Nullability & Hardened Wire Safety**: Encode/decode and all query APIs are byte-exact for arbitrary byte sequences (empty blocks, empty rows vs SQL `NULL`, `0x00`/`0xFF`, multibyte UTF-8, 64 KB+ blobs). Untrusted `FrsePage::open` returns typed `FrseError` without panicking, enforces nesting depth `<= 1`, and bounds allocations by `O(wire_bytes)`. `PagePruner::might_contain*` maintains a strict zero-false-negative invariant.
-5. **Isolated Benchmark Baselines & Ecosystem Crates**: Official upstream C++ baselines live exclusively in `benches/ffi` (`official_baselines`, dev-dependency only), and Apache Arrow adapters live in `crates/frse-arrow`.
+5. **Isolated Ecosystem Crates**: Apache Arrow adapters live exclusively in `crates/frse-arrow` so `arrow-rs` major bumps never break core `frse` SemVer.
 
 ## Forbidden Patterns / Dependencies
 
 - Never introduce `unsafe`, `core::arch`, `std::arch`, inline assembly, or C/C++ FFI in `src/`.
-- Never make `src/` depend on `benches/` code or `official_baselines`; they may only be dev-dependencies or bench/test modules.
+- Never make `src/` depend on `benches/` or Arrow crates.
 - Never break `O(1)` / bounded-16-row random access with unbounded prefix chains or whole-block LZ/entropy wrappers inside an `FRSE` page.
 - Never violate the module layering DAG, add unreasoned lint suppressions (`#[allow]` is denied; use `#[expect(..., reason = "...")]`), or grow files past the `cargo xtask arch-check` guardrails.
 

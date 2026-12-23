@@ -64,6 +64,5 @@ CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --all-features 
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo test --doc
 cargo check --release --all-features # when touching #[cfg(debug_assertions)] or hot paths
-cargo nextest run --all-targets --all-features --no-tests pass # or: cargo test --all-targets --all-features
-# --all-targets links the frse bench, which needs .bench_vendor/; without it use --lib --tests
+cargo nextest run --workspace --all-targets --all-features --no-tests pass # or: cargo test --workspace --all-targets --all-features
 ```

@@ -1,9 +1,7 @@
-# `crates/frse` (core codec), `crates/frse-arrow` (Apache Arrow adapter), and the dev-only
-# `crates/frse/benches/ffi` (C++ FFI baselines) share the workspace lockfile and profiles;
-# `fuzz` is an independent `cargo-fuzz` package. Default members leave out the FFI crate, whose
-# tests only link when `.bench_vendor/` is present.
+# `crates/frse` (core codec), `crates/frse-arrow` (Apache Arrow adapter), and `xtask` share the
+# workspace lockfile and profiles; `fuzz` is an independent `cargo-fuzz` package.
 [workspace]
-members = ["crates/frse", "crates/frse-arrow", "crates/frse/benches/ffi", "xtask"]
+members = ["crates/frse", "crates/frse-arrow", "xtask"]
 default-members = ["crates/frse", "crates/frse-arrow"]
 exclude = ["fuzz"]
 resolver = "3"

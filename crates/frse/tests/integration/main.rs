@@ -10,16 +10,22 @@
               them once this crate moved under crates/"
 )]
 
-// Bench-support modules shared with `benches/frse`: the synthetic corpus feeds the codec tests,
-// and the Parquet/block baselines are roundtrip-tested here. The tests use only part of them.
-#[expect(dead_code, reason = "shared with benches/frse")]
-#[path = "../../benches/frse/baselines.rs"]
+// Pure-Rust synthetic corpus and Parquet/block baseline fixtures used by roundtrip and wire-safety
+// integration tests (and shared by `crates/frse-arrow/benches/arrow.rs`).
+#[expect(
+    dead_code,
+    reason = "test fixture module shared across integration tests"
+)]
 mod baselines;
-#[expect(dead_code, reason = "shared with benches/frse")]
-#[path = "../../benches/frse/corpus.rs"]
+#[expect(
+    dead_code,
+    reason = "synthetic regime generator shared with frse-arrow bench"
+)]
 mod corpus;
-#[expect(dead_code, reason = "shared with benches/frse")]
-#[path = "../../benches/frse/parquet_codecs.rs"]
+#[expect(
+    dead_code,
+    reason = "pure-Rust Parquet baseline codecs for baselines_roundtrip"
+)]
 mod parquet_codecs;
 
 mod baselines_roundtrip;

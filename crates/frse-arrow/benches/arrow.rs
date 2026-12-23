@@ -1,5 +1,5 @@
 //! `frse-arrow` benchmark: Arrow encode, decode, and late-materialization paths on the 8
-//! synthetic regimes of `crates/frse/benches/frse`.
+//! synthetic regimes of `crates/frse/tests/integration/corpus.rs`.
 //!
 //! Run with `cargo bench -p frse-arrow --bench arrow [-- --block-kb N]` (1 MiB blocks by
 //! default). Each cell is effective GB/s (raw column bytes per second), the best of [`ROUNDS`]
@@ -9,8 +9,8 @@
 //! not `WholeDictionary`. Code layout moves cells between builds, so compare two builds with
 //! interleaved runs.
 
-// Shared with `crates/frse/benches/frse`.
-#[path = "../../frse/benches/frse/corpus.rs"]
+// Shared with `crates/frse/tests/integration/corpus.rs`.
+#[path = "../../frse/tests/integration/corpus.rs"]
 mod corpus;
 
 use std::hint::black_box;

@@ -83,10 +83,11 @@ Every Kani proof harness MUST be gated under `#[cfg(kani)]`, stay strictly bound
 - **Tier 1 — PR CI (`.github/workflows/ci.yml`):**
   - `check` (`ubuntu-24.04`, x86_64):
     - `cargo fmt --all -- --check`
+    - `cargo xtask arch-check`
     - `CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`
-    - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --exclude official_baselines --no-deps --all-features`
-    - `cargo test --locked --doc --workspace --exclude official_baselines`
-    - `cargo nextest run --locked --workspace --exclude official_baselines --lib --tests --all-features --no-tests pass`
+    - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features`
+    - `cargo test --locked --doc --workspace`
+    - `cargo nextest run --locked --workspace --all-targets --all-features --no-tests pass`
     - x86_64 AVX2 SIMD tier (`RUSTFLAGS="-C target-cpu=x86-64-v3"`) and scalar fallback (`RUSTFLAGS="-C target-feature=-avx2,-sse4.2"`) across `frse` and `frse-arrow`
   - `macos-neon` (`macos-latest`, ARM64 NEON): lean fast `cargo nextest run --locked -p frse -p frse-arrow --lib --tests --all-features --no-tests pass` (with `Swatinem/rust-cache`, skipping redundant `fmt`/`clippy`/`doc`)
   - `msrv` (`ubuntu-24.04`, Rust `1.89.0`): verifies declared MSRV compiles and passes all unit/integration/doc tests
