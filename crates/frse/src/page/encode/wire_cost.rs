@@ -207,21 +207,13 @@ pub(super) fn estimate_indexed_packed_scaled_with_nulls(
             ((sink.written_bytes() as f64) * (slots as f64) / (sample_count as f64)).ceil(),
         )
     };
-    if full_count <= PACKED_GROUP_SIZE {
-        let group_bytes = if exact_full {
-            u64_to_usize(sink.written_bytes())
-        } else if all_equal && missed_null_breaks_constant {
-            packed_group_wire_len(full_count, 0..=first_value.expect("non-empty sample"))
-        } else {
-            scale_ceil(full_count)
-        };
-        return 1 + group_bytes;
-    }
     let full_groups = full_count.div_ceil(PACKED_GROUP_SIZE);
     let active_groups = active_groups.min(full_groups);
     let inactive_groups = full_groups - active_groups;
     let group_bytes = if exact_full && inactive_groups == 0 {
         u64_to_usize(sink.written_bytes())
+    } else if all_equal && missed_null_breaks_constant && full_count <= PACKED_GROUP_SIZE {
+        packed_group_wire_len(full_count, 0..=first_value.expect("non-empty sample"))
     } else if inactive_groups == 0 {
         scale_ceil(full_count)
     } else {

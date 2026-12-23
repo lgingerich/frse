@@ -388,12 +388,7 @@ impl<'a> FoldedValidityView<'a> {
         if base_row >= row_count {
             return 0;
         }
-        let remaining = row_count - base_row;
-        let mask = if remaining >= BITMAP_WORD_BITS {
-            u64::MAX
-        } else {
-            word_tail_mask(remaining)
-        };
+        let mask = word_tail_mask((row_count - base_row).min(BITMAP_WORD_BITS));
         self.word_in_range(word_index) & mask
     }
 
@@ -406,42 +401,52 @@ impl<'a> FoldedValidityView<'a> {
     /// Extract `count` LSB-first validity bits starting at `start_row` into `out` (clearing `out`
     /// first), returning the exact count of valid (`1`) bits.
     pub(crate) fn extract_range(self, start_row: usize, count: usize, out: &mut Vec<u8>) -> u64 {
-        out.clear();
-        if count == 0 {
-            return 0;
-        }
-        let out_bytes = count.div_ceil(8);
-        out.resize(out_bytes, 0);
-        let bit_shift = start_row & BITMAP_WORD_MASK;
-        let first_word = start_row >> BITMAP_WORD_SHIFT;
-        let out_words = count.div_ceil(BITMAP_WORD_BITS);
-        let mut valid_count = 0u64;
-        let mut cur_word = self.word_in_range(first_word);
-        for w in 0..out_words {
-            let bits = (count - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            let mask = word_tail_mask(bits);
-            let src_w = first_word + w;
-            let next_word = if src_w + 1 < self.num_blocks as usize {
-                self.word_in_range(src_w + 1)
+        let num_blocks = self.num_blocks as usize;
+        extract_words_range(start_row, count, out, |w| {
+            if w < num_blocks {
+                self.word_in_range(w)
             } else {
                 0
-            };
-            let lo = cur_word >> bit_shift;
-            let hi = if bit_shift != 0 {
-                next_word << (BITMAP_WORD_BITS - bit_shift)
-            } else {
-                0
-            };
-            cur_word = next_word;
-            let word = (lo | hi) & mask;
-            valid_count += u64::from(word.count_ones());
-            let bytes = word.to_le_bytes();
-            let dst_off = w * 8;
-            let take = (out_bytes - dst_off).min(8);
-            out[dst_off..dst_off + take].copy_from_slice(&bytes[..take]);
-        }
-        valid_count
+            }
+        })
     }
+}
+
+fn extract_words_range(
+    start_row: usize,
+    count: usize,
+    out: &mut Vec<u8>,
+    mut word_at: impl FnMut(usize) -> u64,
+) -> u64 {
+    out.clear();
+    if count == 0 {
+        return 0;
+    }
+    let out_bytes = count.div_ceil(8);
+    out.resize(out_bytes, 0);
+    let bit_shift = start_row & BITMAP_WORD_MASK;
+    let first_word = start_row >> BITMAP_WORD_SHIFT;
+    let out_words = count.div_ceil(BITMAP_WORD_BITS);
+    let mut valid_count = 0u64;
+    let mut cur_word = word_at(first_word);
+    for w in 0..out_words {
+        let bits = (count - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+        let mask = word_tail_mask(bits);
+        let next_word = word_at(first_word + w + 1);
+        let lo = cur_word >> bit_shift;
+        let hi = if bit_shift != 0 {
+            next_word << (BITMAP_WORD_BITS - bit_shift)
+        } else {
+            0
+        };
+        cur_word = next_word;
+        let word = (lo | hi) & mask;
+        valid_count += u64::from(word.count_ones());
+        let dst_off = w * 8;
+        let take = (out_bytes - dst_off).min(8);
+        out[dst_off..dst_off + take].copy_from_slice(&word.to_le_bytes()[..take]);
+    }
+    valid_count
 }
 
 /// Compute `(num_blocks, tags_bytes, sb_count, folded_len)` for a partial-NULL `bitmap`, returning
@@ -705,16 +710,6 @@ pub(super) fn normalize_validity_at(
     if row_count == 0 {
         return Ok((None, 0));
     }
-    let byte_offset: usize = narrow(bit_offset >> BYTE_SHIFT);
-    let bit_shift: usize = narrow(bit_offset & BYTE_BIT_MASK as u64);
-    if bit_shift == 0 {
-        let Some(aligned) = raw.get(byte_offset..) else {
-            return Err(FrseError::InvalidInput {
-                detail: "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
-            });
-        };
-        return normalize_validity(Some(aligned), row_count);
-    }
     let Some(end_bit) = bit_offset.checked_add(u64::from(row_count)) else {
         return Err(FrseError::InvalidInput {
             detail: "validity bitmap bit_offset overflow",
@@ -726,13 +721,31 @@ pub(super) fn normalize_validity_at(
             detail: "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
         });
     }
+    let byte_offset: usize = narrow(bit_offset >> BYTE_SHIFT);
+    let bit_shift: usize = narrow(bit_offset & BYTE_BIT_MASK as u64);
+    let required_bytes = (row_count as usize).div_ceil(8);
+    if bit_shift == 0 {
+        let slice = &raw[byte_offset..byte_offset + required_bytes];
+        let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
+        let tail_mask = if tail_bits != 0 {
+            (1u8 << tail_bits) - 1
+        } else {
+            u8::MAX
+        };
+        let valid_count = popcount_bytes(&slice[..required_bytes - 1])
+            + u64::from((slice[required_bytes - 1] & tail_mask).count_ones());
+        let null_count = row_count - narrow::<u32, _>(valid_count);
+        if null_count == 0 {
+            return Ok((None, 0));
+        }
+        let mut bytes = slice.to_vec();
+        bytes[required_bytes - 1] &= tail_mask;
+        return Ok((Some(bytes), null_count));
+    }
     let mut out = Vec::new();
     let valid_count = extract_validity_range(raw, narrow(bit_offset), row_count as usize, &mut out);
     let null_count = row_count - narrow::<u32, _>(valid_count);
-    if null_count == 0 {
-        return Ok((None, 0));
-    }
-    Ok((Some(out), null_count))
+    Ok(((null_count != 0).then_some(out), null_count))
 }
 
 fn popcount_bytes(bytes: &[u8]) -> u64 {
@@ -750,16 +763,14 @@ fn popcount_bytes(bytes: &[u8]) -> u64 {
 /// Extract `count` LSB-first validity bits from `src` starting at `bit_offset` into `out`
 /// (clearing `out` first and masking trailing bits past `count`), returning the exact count of
 /// set (`1`) bits in a single pass.
-///
-/// Caller must guarantee `bit_offset + count <= src.len() * 8`.
 pub(crate) fn extract_validity_range(
     src: &[u8],
     bit_offset: usize,
     count: usize,
     out: &mut Vec<u8>,
 ) -> u64 {
-    out.clear();
     if count == 0 {
+        out.clear();
         return 0;
     }
     assert!(
@@ -769,139 +780,29 @@ pub(crate) fn extract_validity_range(
         "extract_validity_range out of bounds: bit_offset={bit_offset}, count={count}, src_bytes={}",
         src.len()
     );
-    let out_bytes_len = count.div_ceil(8);
-    let byte_offset = bit_offset >> BYTE_SHIFT;
     let bit_shift = bit_offset & BYTE_BIT_MASK;
-    let tail_bits = count & BYTE_BIT_MASK;
-    let tail_mask = if tail_bits != 0 {
-        (1u8 << tail_bits) - 1
-    } else {
-        u8::MAX
-    };
-    let full_bytes = out_bytes_len - 1;
-    out.resize(out_bytes_len, 0);
     if bit_shift == 0 {
-        out.copy_from_slice(&src[byte_offset..byte_offset + out_bytes_len]);
-        out[full_bytes] &= tail_mask;
+        let out_bytes = count.div_ceil(8);
+        let byte_offset = bit_offset >> BYTE_SHIFT;
+        let tail_bits = count & BYTE_BIT_MASK;
+        let tail_mask = if tail_bits != 0 {
+            (1u8 << tail_bits) - 1
+        } else {
+            u8::MAX
+        };
+        out.clear();
+        out.extend_from_slice(&src[byte_offset..byte_offset + out_bytes]);
+        out[out_bytes - 1] &= tail_mask;
         return popcount_bytes(out);
     }
-    let mut valid_count = 0u64;
-    let word_hi_shift = BITMAP_WORD_BITS - bit_shift;
-    let byte_hi_shift = 8 - bit_shift;
-    let mut dst_byte_offset = 0usize;
-    while dst_byte_offset + 8 <= full_bytes && byte_offset + dst_byte_offset + 9 <= src.len() {
-        let src_byte_offset = byte_offset + dst_byte_offset;
-        let lo = u64::from_le_bytes(
-            *src[src_byte_offset..]
-                .first_chunk::<8>()
-                .expect("src_byte_offset + 9 <= src.len() guarantees an 8-byte chunk"),
-        );
-        let hi = u64::from(src[src_byte_offset + 8]);
-        let word = (lo >> bit_shift) | (hi << word_hi_shift);
-        valid_count += u64::from(word.count_ones());
-        out[dst_byte_offset..dst_byte_offset + 8].copy_from_slice(&word.to_le_bytes());
-        dst_byte_offset += 8;
-    }
-    while dst_byte_offset < full_bytes {
-        let src_byte_offset = byte_offset + dst_byte_offset;
-        let lo = src[src_byte_offset] >> bit_shift;
-        // Final source byte may have no successor when all remaining bits sit within `src[src_byte_offset]`.
-        let hi = src
-            .get(src_byte_offset + 1)
-            .map_or(0, |&b| b << byte_hi_shift);
-        let byte = lo | hi;
-        valid_count += u64::from(byte.count_ones());
-        out[dst_byte_offset] = byte;
-        dst_byte_offset += 1;
-    }
-    let last_src_byte_offset = byte_offset + full_bytes;
-    let last_lo = src[last_src_byte_offset] >> bit_shift;
-    // The final partial byte may sit wholly within `src[last_src_byte_offset]` with no successor byte in `src`.
-    let last_hi = src
-        .get(last_src_byte_offset + 1)
-        .map_or(0, |&b| b << byte_hi_shift);
-    let last_byte = (last_lo | last_hi) & tail_mask;
-    valid_count += u64::from(last_byte.count_ones());
-    out[full_bytes] = last_byte;
-    valid_count
-}
-
-/// Count `NULL` (`0`) bits in a validity bitmap of at least `ceil(row_count / 8)` bytes,
-/// masking off any trailing padding bits past `row_count`, using word-wise `u64` popcount.
-#[inline]
-fn count_null_bits(validity: &[u8], row_count: u32) -> u32 {
-    if row_count == 0 {
-        return 0;
-    }
-    let required_bytes = (row_count as usize).div_ceil(8);
-    assert!(
-        validity.len() >= required_bytes,
-        "count_null_bits requires at least ceil(row_count / 8) bytes"
-    );
-    let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
-    let tail_mask = if tail_bits != 0 {
-        (1u8 << tail_bits) - 1
-    } else {
-        u8::MAX
-    };
-    let slice = &validity[..required_bytes];
-    let (full_bytes, last_byte) = (
-        &slice[..required_bytes - 1],
-        slice[required_bytes - 1] & tail_mask,
-    );
-    let (words, remainder) = full_bytes.as_chunks::<8>();
-    let mut valid_count = 0u64;
-    for &word in words {
-        valid_count += u64::from(u64::from_le_bytes(word).count_ones());
-    }
-    for &byte in remainder {
-        valid_count += u64::from(byte.count_ones());
-    }
-    valid_count += u64::from(last_byte.count_ones());
-    assert!(
-        valid_count <= u64::from(row_count),
-        "bits past row_count were masked off above"
-    );
-    row_count - narrow::<u32, _>(valid_count)
-}
-
-/// Validate and canonicalize a caller-supplied Arrow LSB-first validity bitmap for `row_count`.
-///
-/// Masks off any trailing bits past `row_count` and normalizes all-valid bitmaps
-/// (`null_count == 0`) to `(None, 0)` so non-nullable and zero-null blocks pay zero wire or runtime
-/// overhead.
-fn normalize_validity(
-    validity: Option<&[u8]>,
-    row_count: u32,
-) -> Result<(Option<Vec<u8>>, u32), FrseError> {
-    let Some(raw) = validity else {
-        return Ok((None, 0));
-    };
-    if row_count == 0 {
-        return Ok((None, 0));
-    }
-    let required_bytes = (row_count as usize).div_ceil(8);
-    if raw.len() < required_bytes {
-        return Err(FrseError::InvalidInput {
-            detail: "validity bitmap shorter than ceil(num_rows / 8)",
-        });
-    }
-    let tail_bits = (row_count as usize) & BYTE_BIT_MASK;
-    let tail_mask = if tail_bits != 0 {
-        (1u8 << tail_bits) - 1
-    } else {
-        u8::MAX
-    };
-    let slice = &raw[..required_bytes];
-    // Popcount word-wise before allocating so all-valid bitmaps return `(None, 0)` with zero heap
-    // allocation.
-    let null_count = count_null_bits(slice, row_count);
-    if null_count == 0 {
-        return Ok((None, 0));
-    }
-    let mut bytes = slice.to_vec();
-    bytes[required_bytes - 1] &= tail_mask;
-    Ok((Some(bytes), null_count))
+    let src_words = src.len().div_ceil(8);
+    extract_words_range(bit_offset, count, out, |w| {
+        if w < src_words {
+            validity_word_raw(src, w)
+        } else {
+            0
+        }
+    })
 }
 
 #[cfg(test)]

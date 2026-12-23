@@ -480,109 +480,34 @@ impl PrefixHashMatcher {
     }
 }
 
-/// Precomputed search strategy for [`PreparedNeedle`] and [`PreparedAsciiCiNeedle`].
-#[derive(Clone, Copy)]
-enum TwoWayStrategy {
-    Empty,
-    Single { byte: u8 },
-    TwoWayPeriodic { split: u64, period: u64 },
-    TwoWayAperiodic { split: u64, shift: u64 },
-}
-
-impl TwoWayStrategy {
-    #[inline]
-    fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
-        let needle_len = needle.len();
-        if needle_len == 0 {
-            return Self::Empty;
-        }
-        if needle_len == 1 {
-            return Self::Single {
-                byte: norm_byte::<IGNORE_ASCII_CASE>(needle[0]),
-            };
-        }
-        let (split_forward, period_forward) =
-            two_way_suffix_max::<IGNORE_ASCII_CASE>(needle, false);
-        let (split_reverse, period_reverse) = two_way_suffix_max::<IGNORE_ASCII_CASE>(needle, true);
-        let (split, period) = if split_forward > split_reverse {
-            (split_forward, period_forward)
-        } else {
-            (split_reverse, period_reverse)
-        };
-        let prefix_periodic = (0..split).all(|index| {
-            norm_byte::<IGNORE_ASCII_CASE>(needle[index])
-                == norm_byte::<IGNORE_ASCII_CASE>(needle[period + index])
-        });
-        if prefix_periodic {
-            Self::TwoWayPeriodic {
-                split: narrow(split),
-                period: narrow(period),
-            }
-        } else {
-            let shift = split.max(needle_len - split) + 1;
-            Self::TwoWayAperiodic {
-                split: narrow(split),
-                shift: narrow(shift),
-            }
-        }
-    }
-}
-
-/// Compute the second prefilter byte offset for [`SimdSubstringScanner`] once per prepared needle.
-#[inline]
-fn simd_second_offset<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> u64 {
-    if needle.len() <= 1 {
-        return 0;
-    }
-    let first = if IGNORE_ASCII_CASE {
-        needle[0].to_ascii_lowercase()
-    } else {
-        needle[0]
-    };
-    let offset = needle
-        .iter()
-        .rposition(|&b| {
-            let norm = if IGNORE_ASCII_CASE {
-                b.to_ascii_lowercase()
-            } else {
-                b
-            };
-            norm != first
-        })
-        .unwrap_or(needle.len() - 1);
-    narrow(offset)
-}
-
-/// Precomputed `O(1)`-copy search plan (`second_offset` + Crochemore-Perrin Two-Way factorization)
-/// that can be stored alongside an owned needle buffer without self-referential lifetimes.
+/// Precomputed `O(1)`-copy search plan (`second_offset`) that can be stored alongside an owned
+/// needle buffer without self-referential lifetimes.
 #[derive(Clone, Copy)]
 pub(crate) struct NeedlePlan {
     second_offset: u64,
-    strategy: TwoWayStrategy,
 }
 
 impl NeedlePlan {
-    /// Precompute the exact-match Two-Way + SIMD prefilter plan for `needle`.
+    /// Precompute the exact-match prefilter plan for `needle`.
     #[inline]
     #[must_use]
     pub(crate) fn exact(needle: &[u8]) -> Self {
         Self::new::<false>(needle)
     }
 
-    /// Precompute the Two-Way + SIMD prefilter plan for `needle` (exact or ASCII case-insensitive).
+    /// Precompute the prefilter plan for `needle` (exact or ASCII case-insensitive).
     #[inline]
     #[must_use]
     pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
         Self {
             second_offset: simd_second_offset::<IGNORE_ASCII_CASE>(needle),
-            strategy: TwoWayStrategy::new::<IGNORE_ASCII_CASE>(needle),
         }
     }
 }
 
-/// Stack-allocated substring matcher with precomputed Crochemore-Perrin Two-Way factorization
-/// (`O(n + m)` worst-case time, `O(1)` space, zero heap allocation). Parameterized by
-/// `IGNORE_ASCII_CASE` so exact and ASCII case-insensitive matchers share one canonical path.
+/// Stack-allocated substring matcher (`O(n + m)` worst-case time via linear-budget KMP fallback).
+/// Parameterized by `IGNORE_ASCII_CASE` so exact and ASCII case-insensitive matchers share one
+/// canonical path.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedSubstring<'a, const IGNORE_ASCII_CASE: bool> {
     needle: &'a [u8],
@@ -631,7 +556,11 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
             )
             .find(haystack);
         }
-        find_with_strategy::<IGNORE_ASCII_CASE>(haystack, self.needle, self.plan.strategy)
+        find_scalar::<IGNORE_ASCII_CASE>(
+            haystack,
+            self.needle,
+            u64_to_usize(self.plan.second_offset),
+        )
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
@@ -652,7 +581,11 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
                 .find(haystack)
             });
         }
-        find_with_strategy::<IGNORE_ASCII_CASE>(haystack, self.needle, self.plan.strategy)
+        find_scalar::<IGNORE_ASCII_CASE>(
+            haystack,
+            self.needle,
+            u64_to_usize(self.plan.second_offset),
+        )
     }
 
     /// Returns `true` iff the prepared needle occurs anywhere inside `haystack`.
@@ -687,49 +620,103 @@ impl<const IGNORE_ASCII_CASE: bool> AsRef<[u8]> for PreparedSubstring<'_, IGNORE
     }
 }
 
+/// Fast scalar two-byte prefilter scan for short haystacks, switching to KMP if false-positive
+/// verification comparisons exceed a linear budget (`O(n + m)` worst-case time).
 #[inline]
-fn find_with_strategy<const IGNORE_ASCII_CASE: bool>(
+fn find_scalar<const IGNORE_ASCII_CASE: bool>(
     haystack: &[u8],
     needle: &[u8],
-    strategy: TwoWayStrategy,
+    second_offset: usize,
 ) -> Option<usize> {
-    match strategy {
-        TwoWayStrategy::Empty => Some(0),
-        TwoWayStrategy::Single { byte } => haystack
+    let needle_len = needle.len();
+    if needle_len == 0 {
+        return Some(0);
+    }
+    let first = norm_byte::<IGNORE_ASCII_CASE>(needle[0]);
+    if needle_len == 1 {
+        return haystack
             .iter()
-            .position(|&b| norm_byte::<IGNORE_ASCII_CASE>(b) == byte),
-        TwoWayStrategy::TwoWayPeriodic { split, period } => {
-            find_substring_two_way::<IGNORE_ASCII_CASE, true>(
-                haystack,
-                needle,
-                u64_to_usize(split),
-                u64_to_usize(period),
-            )
-        }
-        TwoWayStrategy::TwoWayAperiodic { split, shift } => {
-            find_substring_two_way::<IGNORE_ASCII_CASE, false>(
-                haystack,
-                needle,
-                u64_to_usize(split),
-                u64_to_usize(shift),
-            )
+            .position(|&b| norm_byte::<IGNORE_ASCII_CASE>(b) == first);
+    }
+    let second = norm_byte::<IGNORE_ASCII_CASE>(needle[second_offset]);
+    let num_positions = haystack.len() - needle_len + 1;
+    let mut budget = haystack.len().saturating_mul(2).max(512);
+    for pos in 0..num_positions {
+        if norm_byte::<IGNORE_ASCII_CASE>(haystack[pos]) == first
+            && norm_byte::<IGNORE_ASCII_CASE>(haystack[pos + second_offset]) == second
+        {
+            let cand = &haystack[pos..pos + needle_len];
+            let eq = if IGNORE_ASCII_CASE {
+                cand.eq_ignore_ascii_case(needle)
+            } else {
+                cand == needle
+            };
+            if eq {
+                return Some(pos);
+            }
+            budget = budget.saturating_sub(needle_len);
+            if budget == 0 {
+                return find_kmp::<IGNORE_ASCII_CASE>(&haystack[pos + 1..], needle)
+                    .map(|r| pos + 1 + r);
+            }
         }
     }
+    None
+}
+
+/// Cold `O(n + m)` KMP substring fallback invoked only when adversarial false-positive
+/// verifications exhaust the linear prefilter budget.
+#[cold]
+#[inline(never)]
+fn find_kmp<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let m = needle.len();
+    if m == 0 {
+        return Some(0);
+    }
+    if m > haystack.len() {
+        return None;
+    }
+    let mut lps = vec![0u32; m];
+    let mut k = 0usize;
+    for i in 1..m {
+        let bi = norm_byte::<IGNORE_ASCII_CASE>(needle[i]);
+        while k > 0 && norm_byte::<IGNORE_ASCII_CASE>(needle[k]) != bi {
+            k = lps[k - 1] as usize;
+        }
+        if norm_byte::<IGNORE_ASCII_CASE>(needle[k]) == bi {
+            k += 1;
+        }
+        lps[i] = narrow(k);
+    }
+    let mut j = 0usize;
+    for (i, &b) in haystack.iter().enumerate() {
+        let nb = norm_byte::<IGNORE_ASCII_CASE>(b);
+        while j > 0 && norm_byte::<IGNORE_ASCII_CASE>(needle[j]) != nb {
+            j = lps[j - 1] as usize;
+        }
+        if norm_byte::<IGNORE_ASCII_CASE>(needle[j]) == nb {
+            j += 1;
+            if j == m {
+                return Some(i + 1 - m);
+            }
+        }
+    }
+    None
 }
 
 /// Outcome of verifying candidate lanes in [`SimdSubstringScanner::verify_mask`].
 enum VerifyStep {
     Found(usize),
     Continue,
-    /// False-positive verification work exceeded the linear budget; fall back to `TwoWayStrategy`
-    /// starting at this haystack byte offset.
+    /// False-positive verification work exceeded the linear budget; fall back to KMP starting at
+    /// this haystack byte offset.
     BudgetExhausted(usize),
 }
 
 /// Preloaded `fearless_simd` two-byte (or single-byte) substring scanner for large contiguous
 /// haystacks, parameterized by `IGNORE_ASCII_CASE` so exact and ASCII case-insensitive scans share
-/// one branchless 64B-unrolled kernel. Falls back to Crochemore-Perrin Two-Way if adversarial
-/// false-positive verifications exceed a linear budget, guaranteeing `O(n + m)` worst-case time.
+/// one branchless 64B-unrolled kernel. Falls back to KMP if adversarial false-positive
+/// verifications exceed a linear budget, guaranteeing `O(n + m)` worst-case time.
 #[derive(Clone, Copy)]
 pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
     simd: S,
@@ -737,7 +724,6 @@ pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: boo
     first: u8,
     second: u8,
     second_offset: u64,
-    strategy: TwoWayStrategy,
     v_first: u8x16<S>,
     v_first_mask: u8x16<S>,
     v_second: u8x16<S>,
@@ -785,7 +771,6 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             first,
             second,
             second_offset: plan.second_offset,
-            strategy: plan.strategy,
             v_first: u8x16::splat(simd, first),
             v_first_mask: u8x16::splat(simd, Self::case_mask(first)),
             v_second: u8x16::splat(simd, second),
@@ -794,11 +779,8 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     }
 
     #[inline]
-    fn find_two_way(&self, haystack: &[u8]) -> Option<usize> {
-        if self.needle.len() > haystack.len() {
-            return None;
-        }
-        find_with_strategy::<IGNORE_ASCII_CASE>(haystack, self.needle, self.strategy)
+    fn find_fallback(&self, haystack: &[u8]) -> Option<usize> {
+        find_kmp::<IGNORE_ASCII_CASE>(haystack, self.needle)
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
@@ -975,7 +957,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
                     VerifyStep::Found(hit) => return Some(hit),
                     VerifyStep::Continue => {}
                     VerifyStep::BudgetExhausted(resume) => {
-                        return self.find_two_way(&haystack[resume..]).map(|r| resume + r);
+                        return self.find_fallback(&haystack[resume..]).map(|r| resume + r);
                     }
                 }
             }
@@ -991,7 +973,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
                     VerifyStep::Found(hit) => return Some(hit),
                     VerifyStep::Continue => {}
                     VerifyStep::BudgetExhausted(resume) => {
-                        return self.find_two_way(&haystack[resume..]).map(|r| resume + r);
+                        return self.find_fallback(&haystack[resume..]).map(|r| resume + r);
                     }
                 }
             }
@@ -1062,111 +1044,18 @@ const fn norm_byte<const IGNORE_ASCII_CASE: bool>(byte: u8) -> u8 {
     }
 }
 
-/// Maximal suffix helper for Crochemore-Perrin Two-Way substring search.
+/// Compute the second prefilter byte offset for [`SimdSubstringScanner`] once per prepared needle.
 #[inline]
-fn two_way_suffix_max<const IGNORE_ASCII_CASE: bool>(
-    needle: &[u8],
-    reverse: bool,
-) -> (usize, usize) {
-    let needle_len = needle.len();
-    // The maximal suffix starts at `suffix_max + 1`, so -1 (stored as `usize::MAX`) means the
-    // whole needle; the `wrapping_add` and `wrapping_sub` calls below read it as -1.
-    let mut suffix_max = usize::MAX;
-    let mut candidate = 0usize;
-    let mut offset = 1usize;
-    let mut period = 1usize;
-    // `suffix_max + candidate + offset` (with `suffix_max` read as -1 initially) grows by at
-    // least 1 per iteration and stays below `2 * needle_len`, which bounds the loop.
-    let mut iterations = 0usize;
-    while candidate + offset < needle_len {
-        iterations += 1;
-        assert!(
-            iterations <= 2 * needle_len,
-            "the maximal-suffix scan runs at most 2 * needle_len steps"
-        );
-        let candidate_byte = norm_byte::<IGNORE_ASCII_CASE>(needle[candidate + offset]);
-        let suffix_byte = norm_byte::<IGNORE_ASCII_CASE>(needle[suffix_max.wrapping_add(offset)]);
-        let is_smaller = if reverse {
-            candidate_byte > suffix_byte
-        } else {
-            candidate_byte < suffix_byte
-        };
-        // The three cases of the maximal-suffix scan (Crochemore-Perrin): the candidate falls
-        // behind the current suffix (extend the period past it), ties it (advance within the
-        // period), or beats it (the candidate becomes the new maximal suffix).
-        if is_smaller {
-            candidate += offset;
-            offset = 1;
-            period = candidate.wrapping_sub(suffix_max);
-        } else if candidate_byte == suffix_byte {
-            if offset != period {
-                offset += 1;
-            } else {
-                candidate += period;
-                offset = 1;
-            }
-        } else {
-            suffix_max = candidate;
-            candidate = suffix_max + 1;
-            offset = 1;
-            period = 1;
-        }
+fn simd_second_offset<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> u64 {
+    if needle.len() <= 1 {
+        return 0;
     }
-    let split = suffix_max.wrapping_add(1);
-    assert!(
-        split < needle_len,
-        "the maximal suffix starts inside the needle"
-    );
-    assert!(period >= 1, "a period is at least one byte");
-    assert!(period <= needle_len, "a period never exceeds the needle");
-    (split, period)
-}
-
-/// Crochemore-Perrin Two-Way substring search (`PERIODIC` tracks `memory` across `step = period`;
-/// `!PERIODIC` keeps `memory = 0` and shifts by `step = max(split, len - split) + 1`).
-#[inline(always)]
-fn find_substring_two_way<const IGNORE_ASCII_CASE: bool, const PERIODIC: bool>(
-    haystack: &[u8],
-    needle: &[u8],
-    split: usize,
-    step: usize,
-) -> Option<usize> {
-    let needle_len = needle.len();
-    let position_max = haystack.len() - needle_len;
-    let mut position = 0usize;
-    let mut memory = 0usize;
-    while position <= position_max {
-        let floor = if PERIODIC { memory } else { 0 };
-        let mut right_index = split.max(floor);
-        while right_index < needle_len
-            && norm_byte::<IGNORE_ASCII_CASE>(needle[right_index])
-                == norm_byte::<IGNORE_ASCII_CASE>(haystack[position + right_index])
-        {
-            right_index += 1;
-        }
-        if right_index < needle_len {
-            position += right_index - split + 1;
-            if PERIODIC {
-                memory = 0;
-            }
-        } else {
-            let mut left_index = split;
-            while left_index > floor
-                && norm_byte::<IGNORE_ASCII_CASE>(needle[left_index - 1])
-                    == norm_byte::<IGNORE_ASCII_CASE>(haystack[position + left_index - 1])
-            {
-                left_index -= 1;
-            }
-            if left_index <= floor {
-                return Some(position);
-            }
-            position += step;
-            if PERIODIC {
-                memory = needle_len - step;
-            }
-        }
-    }
-    None
+    let first = norm_byte::<IGNORE_ASCII_CASE>(needle[0]);
+    let offset = needle
+        .iter()
+        .rposition(|&b| norm_byte::<IGNORE_ASCII_CASE>(b) != first)
+        .unwrap_or(needle.len() - 1);
+    narrow(offset)
 }
 
 /// Branchless 8-byte SWAR ASCII lowercase conversion across all `0..=255` byte values: converts

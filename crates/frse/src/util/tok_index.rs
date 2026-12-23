@@ -19,7 +19,9 @@
 
 use std::ops::Range;
 
-use super::wire::{PACKED_GROUP_SIZE, pack_lsb_u32, read_lsb_u32, unpack_lsb_u32};
+use super::wire::{
+    PACKED_GROUP_SIZE, WireReader, WireSink, pack_lsb_u32, read_lsb_u32, unpack_lsb_u32,
+};
 use super::{low_u32, narrow, u64_to_usize};
 use crate::errors::FrseError;
 
@@ -54,56 +56,15 @@ fn load_u64_at_bit(buf: &[u8], bit_pos: usize) -> u64 {
     word >> bit_rem
 }
 
-#[inline]
-fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(narrow::<u8, _>((v & 0x7F) | 0x80));
-        v >>= 7;
-    }
-    out.push(narrow(v));
-}
-
-#[inline]
-fn read_varint_u32(buf: &[u8], pos: &mut usize) -> Result<u32, FrseError> {
-    let mut val = 0u32;
-    let mut shift = 0u32;
-    for _ in 0..5 {
-        let Some(&b) = buf.get(*pos) else {
-            return Err(FrseError::Truncated {
-                expected: (*pos + 1) as u64,
-                actual: buf.len() as u64,
-            });
-        };
-        *pos += 1;
-        if shift == 28 && (b & 0xF0) != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex varint overflows u32",
-            });
-        }
-        val |= u32::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            if shift > 0 && b == 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "SymbolTokIndex non-canonical overlong varint",
-                });
-            }
-            return Ok(val);
-        }
-        shift += 7;
-    }
-    Err(FrseError::CorruptBlock {
-        detail: "SymbolTokIndex varint exceeds 5 bytes",
-    })
-}
-
 #[inline(always)]
 fn read_varint_u32_fast(buf: &[u8], pos: usize) -> u32 {
     let b0 = buf[pos];
     if b0 < 0x80 {
         return u32::from(b0);
     }
-    let mut p = pos;
-    read_varint_u32(buf, &mut p).expect("validated SymbolTokIndex varint")
+    WireReader::new(&buf[pos..])
+        .read_varint_u32()
+        .expect("validated SymbolTokIndex varint")
 }
 
 /// Write a single 64-row group's cumulative local token ends (`ends[0..n_g]`, monotonic) into
@@ -122,7 +83,7 @@ fn write_group_ends(ends: &[u32], out: &mut Vec<u8>) {
         .all(|(i, &e)| u64::from(e) == u64::from(ctc) * ((i + 1) as u64));
     if is_const {
         out.push(0u8);
-        write_varint_u32(ctc, out);
+        out.write_varint_u32(ctc);
         return;
     }
     let max_end = ends[n_g - 1];
@@ -323,8 +284,8 @@ fn unpack_ends_from_meta(
         });
     }
     if meta_over[pos] == 0 {
-        let mut p = pos + 1;
-        let ctc = read_varint_u32(&meta_over[..meta_len], &mut p)?;
+        let mut reader = WireReader::new(&meta_over[pos + 1..meta_len]);
+        let ctc = reader.read_varint_u32()?;
         let mut acc = 0u32;
         for slot in &mut out[..n_g] {
             acc = acc.checked_add(ctc).ok_or(FrseError::CorruptBlock {
@@ -332,7 +293,7 @@ fn unpack_ends_from_meta(
             })?;
             *slot = acc;
         }
-        return Ok(p);
+        return Ok(pos + 1 + reader.position());
     }
     let (is_lin, bw_u8, base, base_tc, min_delta) = parse_group_hdr(meta_over, pos);
     let tw = usize::from(bw_u8);
@@ -452,21 +413,9 @@ impl<'a> SymbolTokIndexView<'a> {
 
     /// Fully validate an untrusted `SymbolTokIndex` section and return `(view, total_tokens)`.
     pub(crate) fn validate(section: &'a [u8], num_rows: u32) -> Result<(Self, u32), FrseError> {
+        let view = Self::open_trusted(section, num_rows)?;
         if num_rows == 0 {
-            let view = Self::open_trusted(section, 0)?;
             return Ok((view, 0));
-        }
-        let Some(&mode) = section.first() else {
-            return Err(FrseError::Truncated {
-                expected: 1,
-                actual: 0,
-            });
-        };
-        if section.len() < SYMBOL_WIRE_TAIL_PAD {
-            return Err(FrseError::Truncated {
-                expected: SYMBOL_WIRE_TAIL_PAD as u64,
-                actual: section.len() as u64,
-            });
         }
         if section[section.len() - SYMBOL_WIRE_TAIL_PAD..]
             .iter()
@@ -476,20 +425,13 @@ impl<'a> SymbolTokIndexView<'a> {
                 detail: "SymbolTokIndex trailing pad bytes must be zero",
             });
         }
-        match mode {
-            MODE_CONSTANT => {
-                let view = Self::open_constant(section, num_rows)?;
-                Ok((view, view.total_tokens))
-            }
-            MODE_BLOCK_DIR => Self::validate_block_dir(section, num_rows),
-            _ => Err(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex unknown mode tag",
-            }),
+        match view.kind {
+            TokIndexKind::Empty | TokIndexKind::Constant(_) => Ok((view, view.total_tokens)),
+            TokIndexKind::BlockDir { .. } => Self::validate_block_dir(view, num_rows),
         }
     }
 
-    fn validate_block_dir(section: &'a [u8], num_rows: u32) -> Result<(Self, u32), FrseError> {
-        let view = Self::open_block_dir_trusted(section, num_rows)?;
+    fn validate_block_dir(view: Self, num_rows: u32) -> Result<(Self, u32), FrseError> {
         let header_total_tokens = view.total_tokens;
         let TokIndexKind::BlockDir {
             block_dir,
@@ -497,7 +439,7 @@ impl<'a> SymbolTokIndexView<'a> {
             num_groups,
         } = view.kind
         else {
-            unreachable!("open_block_dir_trusted always produces BlockDir");
+            unreachable!("validate_block_dir only called for BlockDir");
         };
         let num_groups = num_groups as usize;
         let meta_len = meta_over.len() - SYMBOL_WIRE_TAIL_PAD;

@@ -1074,7 +1074,7 @@ fn open_trusted_corrupt_framed_views_rejected_without_invalid_utf8() {
     assert_eq!(page.residual_mode(), frse::ResidualMode::Raw);
 
     let (rl_off, _rl_len) = wire_section_span(buf.as_bytes(), 1).unwrap();
-    assert_eq!(buf.as_bytes()[rl_off], 2, "ROW_LENS must use Indexed mode");
+    assert_eq!(buf.as_bytes()[rl_off], 1, "ROW_LENS must use Indexed mode");
 
     // Corrupt group 1's cumulative offset in ROW_LENS (entry 1 at rl_off + 1 + 8 + 4) so
     // `offset_at(66) - offset_at(0)` disagrees with the sum of individual row lengths.

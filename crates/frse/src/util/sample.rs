@@ -408,20 +408,11 @@ impl<'a, T: Copy> LongRowTiler<'a, T> {
         let tile_count = row.len().div_ceil(TRAINING_SAMPLE_CHUNK_BYTES_MAX);
         let init_tile = seed.wrapping_mul(7) % tile_count;
         let initial_tiles = plan.initial_tiles_for(row.len());
-        if initial_tiles == 1 {
-            let tile = row_tile(row, init_tile);
-            emit(tile, tag, init_tile == 0);
-            self.entries.push(LongRowEntry {
-                row,
-                init_tile: narrow(init_tile),
-                tile_count: narrow(tile_count),
-                step: 0,
-                next_k: 1,
-                tag,
-            });
-            return tile.len();
-        }
-        let step = tile_coprime_step(tile_count, (tile_count / initial_tiles).max(1));
+        let step = if initial_tiles > 1 {
+            tile_coprime_step(tile_count, (tile_count / initial_tiles).max(1))
+        } else {
+            0
+        };
         let mut added = 0usize;
         for k in 0..initial_tiles {
             let tile_idx = (init_tile + k * step) % tile_count;

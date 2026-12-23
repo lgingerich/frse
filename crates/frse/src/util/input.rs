@@ -471,36 +471,38 @@ impl<'a> SliceRows<'a> {
     }
 }
 
+macro_rules! impl_row_source_meta {
+    ($this:ident => $len:expr) => {
+        #[inline(always)]
+        fn len(&$this) -> usize {
+            $len
+        }
+        #[inline(always)]
+        fn has_nulls(&self) -> bool {
+            self.null_count > 0
+        }
+        #[inline(always)]
+        fn null_count(&self) -> usize {
+            self.null_count as usize
+        }
+        #[inline(always)]
+        fn total_raw_bytes(&self) -> Option<u32> {
+            Some(self.total_raw_bytes)
+        }
+        #[inline(always)]
+        fn validity_bitmap(&self) -> Option<&[u8]> {
+            self.validity.as_deref()
+        }
+    };
+}
+
 impl<'a> RowSource<'a> for SliceRows<'a> {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    #[inline(always)]
-    fn has_nulls(&self) -> bool {
-        self.null_count > 0
-    }
-
-    #[inline(always)]
-    fn null_count(&self) -> usize {
-        self.null_count as usize
-    }
+    impl_row_source_meta!(self => self.rows.len());
 
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         assert!(index < self.len(), "encoders only visit rows of the source");
         is_valid_bit(self.validity.as_deref(), index).then(|| self.rows[index])
-    }
-
-    #[inline(always)]
-    fn total_raw_bytes(&self) -> Option<u32> {
-        Some(self.total_raw_bytes)
-    }
-
-    #[inline(always)]
-    fn validity_bitmap(&self) -> Option<&[u8]> {
-        self.validity.as_deref()
     }
 
     fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
@@ -582,11 +584,8 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
         let (norm_validity, null_count) =
             normalize_validity_at(validity, validity_bit_offset, row_count)?;
         let validity_ref = norm_validity.as_deref();
-        let (previous_offset, total_bytes) = if validity_ref.is_none() {
-            validate_flat_offsets_nonnull(data.len(), first, byte_offsets)?
-        } else {
-            validate_flat_offsets_nullable(data.len(), first, byte_offsets, validity_ref)?
-        };
+        let (previous_offset, total_bytes) =
+            validate_flat_offsets(data.len(), first, byte_offsets, validity_ref)?;
         assert!(
             previous_offset <= data.len(),
             "every offset was checked against data"
@@ -604,20 +603,7 @@ impl<'a, O: ColumnOffset> FlatRows<'a, O> {
 }
 
 impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.row_count as usize
-    }
-
-    #[inline(always)]
-    fn has_nulls(&self) -> bool {
-        self.null_count > 0
-    }
-
-    #[inline(always)]
-    fn null_count(&self) -> usize {
-        self.null_count as usize
-    }
+    impl_row_source_meta!(self => self.row_count as usize);
 
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
@@ -628,16 +614,6 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
         let start = self.byte_offsets[index].to_usize_validated();
         let end = self.byte_offsets[index + 1].to_usize_validated();
         Some(&self.data[start..end])
-    }
-
-    #[inline(always)]
-    fn total_raw_bytes(&self) -> Option<u32> {
-        Some(self.total_raw_bytes)
-    }
-
-    #[inline(always)]
-    fn validity_bitmap(&self) -> Option<&[u8]> {
-        self.validity.as_deref()
     }
 
     fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
@@ -714,39 +690,6 @@ fn is_monotonic_slice<O: Copy + Ord>(offsets: &[O]) -> bool {
     !bad
 }
 
-fn validate_flat_offsets_nonnull<O: ColumnOffset>(
-    data_len: usize,
-    first: usize,
-    byte_offsets: &[O],
-) -> Result<(usize, u64), FrseError> {
-    // Since `byte_offsets[0] >= 0` was already checked, monotonicity implies every offset is
-    // non-negative and `<= byte_offsets.last()`.
-    if is_monotonic_slice(byte_offsets) {
-        let last = byte_offsets[byte_offsets.len() - 1].to_usize_validated();
-        if last > data_len {
-            return Err(FrseError::InvalidInput {
-                detail: "offset exceeds data buffer length",
-            });
-        }
-        let total_bytes = add_row_len(0, last - first)?;
-        return Ok((last, total_bytes));
-    }
-    // Cold error path: report the exact first invalid offset (negative vs non-monotonic).
-    let mut previous_offset = first;
-    for &offset in &byte_offsets[1..] {
-        let current_offset = offset.to_usize_checked().ok_or(FrseError::InvalidInput {
-            detail: "negative or out-of-range offset",
-        })?;
-        if current_offset < previous_offset {
-            return Err(FrseError::InvalidInput {
-                detail: "offsets must be monotonically non-decreasing",
-            });
-        }
-        previous_offset = current_offset;
-    }
-    unreachable!("is_monotonic_slice returned false so the scalar scan must fail")
-}
-
 fn sum_valid_monotonic_lengths<O: ColumnOffset>(byte_offsets: &[O], validity_bytes: &[u8]) -> u64 {
     let row_count = byte_offsets.len() - 1;
     let mut total_bytes = 0u64;
@@ -776,7 +719,7 @@ fn sum_valid_monotonic_lengths<O: ColumnOffset>(byte_offsets: &[O], validity_byt
     total_bytes
 }
 
-fn validate_flat_offsets_nullable<O: ColumnOffset>(
+fn validate_flat_offsets<O: ColumnOffset>(
     data_len: usize,
     first: usize,
     byte_offsets: &[O],
@@ -784,26 +727,30 @@ fn validate_flat_offsets_nullable<O: ColumnOffset>(
 ) -> Result<(usize, u64), FrseError> {
     if is_monotonic_slice(byte_offsets) {
         let last = byte_offsets[byte_offsets.len() - 1].to_usize_validated();
-        if last <= data_len {
-            let span_fits_limit = last - first <= BLOCK_UNCOMPRESSED_BYTES_MAX as usize;
-            if span_fits_limit && let Some(validity_bytes) = validity_ref {
-                // Every valid row sum is bounded by `last - first <= BLOCK_UNCOMPRESSED_BYTES_MAX`.
-                return Ok((
-                    last,
-                    sum_valid_monotonic_lengths(byte_offsets, validity_bytes),
-                ));
-            }
-            let mut total_bytes = 0u64;
-            let mut previous_offset = first;
-            for (row_index, &offset) in byte_offsets[1..].iter().enumerate() {
-                let current_offset = offset.to_usize_validated();
-                if is_valid_bit(validity_ref, row_index) {
-                    total_bytes = add_row_len(total_bytes, current_offset - previous_offset)?;
-                }
-                previous_offset = current_offset;
-            }
-            return Ok((last, total_bytes));
+        if last > data_len {
+            return Err(FrseError::InvalidInput {
+                detail: "offset exceeds data buffer length",
+            });
         }
+        let Some(validity_bytes) = validity_ref else {
+            return Ok((last, add_row_len(0, last - first)?));
+        };
+        if last - first <= BLOCK_UNCOMPRESSED_BYTES_MAX as usize {
+            return Ok((
+                last,
+                sum_valid_monotonic_lengths(byte_offsets, validity_bytes),
+            ));
+        }
+        let mut total_bytes = 0u64;
+        let mut previous_offset = first;
+        for (row_index, &offset) in byte_offsets[1..].iter().enumerate() {
+            let current_offset = offset.to_usize_validated();
+            if is_valid_bit(validity_ref, row_index) {
+                total_bytes = add_row_len(total_bytes, current_offset - previous_offset)?;
+            }
+            previous_offset = current_offset;
+        }
+        return Ok((last, total_bytes));
     }
     let mut previous_offset = first;
     let mut total_bytes = 0u64;
@@ -905,20 +852,7 @@ fn decode_validated_view<'a>(view: &'a [u8; 16], buffers: &'a [&'a [u8]]) -> &'a
 }
 
 impl<'a> RowSource<'a> for ViewRows<'a> {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.views.len()
-    }
-
-    #[inline(always)]
-    fn has_nulls(&self) -> bool {
-        self.null_count > 0
-    }
-
-    #[inline(always)]
-    fn null_count(&self) -> usize {
-        self.null_count as usize
-    }
+    impl_row_source_meta!(self => self.views.len());
 
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
@@ -927,16 +861,6 @@ impl<'a> RowSource<'a> for ViewRows<'a> {
             return None;
         }
         Some(decode_validated_view(&self.views[index], self.buffers))
-    }
-
-    #[inline(always)]
-    fn total_raw_bytes(&self) -> Option<u32> {
-        Some(self.total_raw_bytes)
-    }
-
-    #[inline(always)]
-    fn validity_bitmap(&self) -> Option<&[u8]> {
-        self.validity.as_deref()
     }
 
     fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {

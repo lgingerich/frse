@@ -760,10 +760,6 @@ pub(crate) fn unpack_lsb_u32(
                 *target = u32::from(byte);
             }
         }
-        9 => unpack_deltas_9_to_12::<9>(packed, count, out),
-        10 => unpack_deltas_9_to_12::<10>(packed, count, out),
-        11 => unpack_deltas_9_to_12::<11>(packed, count, out),
-        12 => unpack_deltas_9_to_12::<12>(packed, count, out),
         16 => {
             for (target, chunk) in out[..count]
                 .iter_mut()
@@ -888,74 +884,6 @@ fn unpack_deltas_octet<const W: usize>(
     }
 }
 
-/// Unpack `count` (`<= 64`) `W`-bit deltas (`W` in `{9, 10, 11, 12}`) with compile-time shifts
-/// and zero runtime division (4 lanes per `u64` load).
-#[inline]
-fn unpack_deltas_9_to_12<const W: usize>(
-    packed: &[u8],
-    count: usize,
-    out: &mut [u32; PACKED_GROUP_SIZE],
-) {
-    let need = (count * W).div_ceil(8);
-    let mut padded = [0u8; PACKED_GROUP_SIZE * 2];
-    let src: &[u8] = if packed.len() >= need + 8 {
-        packed
-    } else {
-        padded[..need].copy_from_slice(&packed[..need]);
-        &padded
-    };
-    let read64 = |off: usize| -> u64 {
-        u64::from_le_bytes(
-            *src[off..]
-                .first_chunk::<8>()
-                .expect("src carries >= 8 readable bytes past every 9..=12-bit chunk"),
-        )
-    };
-    let mask = (1u32 << W) - 1;
-    let target = &mut out[..count];
-    if W == 10 || W == 12 {
-        let stride = (4 * W) / 8;
-        let (chunks, tail) = target.as_chunks_mut::<4>();
-        for (idx, chunk) in chunks.iter_mut().enumerate() {
-            let w = read64(idx * stride);
-            chunk[0] = low_u32(w) & mask;
-            chunk[1] = low_u32(w >> W) & mask;
-            chunk[2] = low_u32(w >> (W * 2)) & mask;
-            chunk[3] = low_u32(w >> (W * 3)) & mask;
-        }
-        if !tail.is_empty() {
-            let mut w = read64(chunks.len() * stride);
-            for slot in tail {
-                *slot = low_u32(w) & mask;
-                w >>= W;
-            }
-        }
-    } else {
-        let half_byte = (4 * W) / 8;
-        let (chunks, tail) = target.as_chunks_mut::<8>();
-        for (idx, chunk) in chunks.iter_mut().enumerate() {
-            let base = idx * W;
-            let w0 = read64(base);
-            chunk[0] = low_u32(w0) & mask;
-            chunk[1] = low_u32(w0 >> W) & mask;
-            chunk[2] = low_u32(w0 >> (W * 2)) & mask;
-            chunk[3] = low_u32(w0 >> (W * 3)) & mask;
-            let w1 = read64(base + half_byte) >> 4;
-            chunk[4] = low_u32(w1) & mask;
-            chunk[5] = low_u32(w1 >> W) & mask;
-            chunk[6] = low_u32(w1 >> (W * 2)) & mask;
-            chunk[7] = low_u32(w1 >> (W * 3)) & mask;
-        }
-        if !tail.is_empty() {
-            let mut bit_off = chunks.len() * W * 8;
-            for slot in tail {
-                *slot = low_u32(read64(bit_off >> 3) >> (bit_off & BYTE_BIT_MASK)) & mask;
-                bit_off += W;
-            }
-        }
-    }
-}
-
 #[inline(always)]
 fn unpack_padded_lanes<const LANES: usize>(
     packed: &[u8],
@@ -966,12 +894,11 @@ fn unpack_padded_lanes<const LANES: usize>(
     let (chunks, tail) = out.as_chunks_mut::<LANES>();
     let mut bit_pos = 0usize;
     for chunk in chunks {
-        let word = u64::from_le_bytes(
+        let mut w = u64::from_le_bytes(
             *packed[bit_pos >> 3..]
                 .first_chunk::<8>()
                 .expect("padded packed slice carries >= 8 bytes past every lane"),
         ) >> (bit_pos & BYTE_BIT_MASK);
-        let mut w = word;
         for slot in chunk {
             *slot = low_u32(w) & mask;
             w >>= bit_width;
@@ -991,8 +918,8 @@ fn unpack_padded_lanes<const LANES: usize>(
     }
 }
 
-/// Unpack `count` (`<= 64`) LSB-first `bit_width`-bit deltas (`bit_width` in `13..=31`).
-/// Takes a zero-division multi-lane fast path when `packed` carries `+8B` trailing padding.
+/// Unpack `count` (`<= 64`) LSB-first `bit_width`-bit deltas (`bit_width` in `9..=31`),
+/// borrowing `packed` directly when `+8 B` tail pad is available or copying into a stack pad.
 #[inline]
 fn unpack_deltas_bit_packed(
     packed: &[u8],
@@ -1000,50 +927,22 @@ fn unpack_deltas_bit_packed(
     bit_width: u8,
     deltas: &mut [u32; PACKED_GROUP_SIZE],
 ) {
-    let bit_width_usize = usize::from(bit_width);
-    let mask = (1u64 << u32::from(bit_width)) - 1;
-    let mask_u32 = low_u32(mask);
-    if packed.len() >= (count * bit_width_usize).div_ceil(8) + 8 {
-        let target = &mut deltas[..count];
-        match bit_width {
-            13..=16 => unpack_padded_lanes::<3>(packed, bit_width_usize, mask_u32, target),
-            17..=28 => unpack_padded_lanes::<2>(packed, bit_width_usize, mask_u32, target),
-            _ => unpack_padded_lanes::<1>(packed, bit_width_usize, mask_u32, target),
-        }
-        return;
-    }
-    // Exact bulk lane limit: lane `i` has `(i * W) >> 3 + 8 <= packed.len()` iff
-    // `i * W < (packed.len() - 7) * 8`, i.e., `i < ceil((packed.len() - 7) * 8 / W)`.
-    let bulk_count = if packed.len() >= 8 {
-        ((packed.len() - 7) * 8)
-            .div_ceil(bit_width_usize)
-            .min(count)
+    let bw = usize::from(bit_width);
+    let need = (count * bw).div_ceil(8);
+    let mut padded = [0u8; PACKED_GROUP_SIZE * 4 + 8];
+    let src: &[u8] = if packed.len() >= need + 8 {
+        packed
     } else {
-        0
+        padded[..need].copy_from_slice(&packed[..need]);
+        &padded
     };
-    let mut bit_pos = 0usize;
-    for target in &mut deltas[..bulk_count] {
-        let byte_index = bit_pos >> 3;
-        let word = u64::from_le_bytes(
-            *packed[byte_index..]
-                .first_chunk::<8>()
-                .expect("bulk_count guarantees byte_index + 8 <= packed.len()"),
-        );
-        *target = low_u32((word >> (bit_pos & BYTE_BIT_MASK)) & mask);
-        bit_pos += bit_width_usize;
-    }
-    if bulk_count < count {
-        let tail_start = packed.len().saturating_sub(8);
-        let mut tail_bytes = [0u8; 8];
-        let tail_slice = &packed[tail_start..];
-        tail_bytes[..tail_slice.len()].copy_from_slice(tail_slice);
-        let tail_word = u64::from_le_bytes(tail_bytes);
-        let tail_bit_base = tail_start << 3;
-        for target in &mut deltas[bulk_count..count] {
-            let rel_shift = bit_pos - tail_bit_base;
-            *target = low_u32((tail_word >> rel_shift) & mask);
-            bit_pos += bit_width_usize;
-        }
+    let mask = low_u32((1u64 << u32::from(bit_width)) - 1);
+    let target = &mut deltas[..count];
+    match bit_width {
+        9..=12 => unpack_padded_lanes::<4>(src, bw, mask, target),
+        13..=18 => unpack_padded_lanes::<3>(src, bw, mask, target),
+        19..=28 => unpack_padded_lanes::<2>(src, bw, mask, target),
+        _ => unpack_padded_lanes::<1>(src, bw, mask, target),
     }
 }
 

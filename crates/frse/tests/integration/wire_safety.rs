@@ -1060,8 +1060,8 @@ fn rejects_radix_page_with_empty_exception_entry() {
     alphabet16[0] = b'a';
     alphabet16[1] = b'b';
     // 2 rows: row 0 = "" (len 0), row 1 = "ab" (len 2).
-    // ROW_LENS = MODE_SINGLE_GROUP, min=0, bw=2, deltas=[0, 2] => 0b0000_1000 = 0x08.
-    let row_lens = [1u8, 0x02, 0x08];
+    // ROW_LENS = MODE_INDEXED(1), dir=[(off=0, cum=0)], group=[min=0, bw=2, deltas=[0, 2]=0x08].
+    let row_lens = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x08];
     // Nibble16 payload: group_offset[0]=0, row 0 emits 0 bytes, row 1 "ab" -> nibbles (0, 1) = 0x10,
     // followed by 32 zero tail pad bytes (`RADIX_WIRE_TAIL_PAD`).
     let mut residuals = vec![0u8, 0, 0, 0, 0x10];
@@ -1151,8 +1151,8 @@ fn rejects_row_lz_page_with_trailing_zero_token() {
 fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
     let opts = DecodeOptions::default();
 
-    // 1. Constant [3, 3] encoded as MODE_SINGLE_GROUP (bit_width == 0) instead of MODE_CONSTANT.
-    let non_canon_single = [1u8, 0x40, 3];
+    // 1. Constant [3, 3] encoded as MODE_INDEXED (1 constant group) instead of MODE_CONSTANT.
+    let non_canon_single = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 3];
     let page_single = build_frse_v1_page(
         (1u16 << 2) | FLAG_ALL_ASCII,
         2,
@@ -1166,7 +1166,7 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
 
     // 2. Constant [0; 65] encoded as MODE_INDEXED with two constant-0 groups instead of MODE_CONSTANT.
     let mut non_canon_indexed = Vec::new();
-    non_canon_indexed.push(2u8); // MODE_INDEXED
+    non_canon_indexed.push(1u8); // MODE_INDEXED
     non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&0u32.to_le_bytes());
     non_canon_indexed.extend_from_slice(&1u32.to_le_bytes());
@@ -1180,10 +1180,10 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
 
     // 3. 64 rows: row 0 has len 200, rows 1..64 have len 0. Dense FoR (bw=8 -> 64 B) is strictly
     //    larger than Sparse FoR (2 + 1 + 1 = 4 B), so dense encoding must be rejected.
-    let mut dense_row_lens = vec![0u8; 2 + 64];
-    dense_row_lens[0] = 1; // MODE_SINGLE_GROUP
-    dense_row_lens[1] = 8; // min_code = 0, dense bit_width = 8
-    dense_row_lens[2] = 200; // lane 0 = 200, lanes 1..64 = 0
+    let mut dense_row_lens = vec![0u8; 1 + 8 + 1 + 64];
+    dense_row_lens[0] = 1; // MODE_INDEXED
+    dense_row_lens[9] = 8; // min_code = 0, dense bit_width = 8
+    dense_row_lens[10] = 200; // lane 0 = 200, lanes 1..64 = 0
     let payload = vec![b'a'; 200];
     let page_dense = build_frse_v1_page(
         (1u16 << 2) | FLAG_ALL_ASCII,
