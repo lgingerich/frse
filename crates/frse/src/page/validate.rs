@@ -835,9 +835,23 @@ fn finish_radix_validation(
     saw_clean_row: bool,
     check_ascii: bool,
 ) -> Result<(), FrseError> {
-    if running_packed != ctx.radix_view.payload.len() {
+    let expected_len = if running_packed == 0 {
+        0
+    } else {
+        running_packed + crate::codecs::radix::RADIX_WIRE_TAIL_PAD
+    };
+    if ctx.radix_view.payload.len() != expected_len {
         return Err(FrseError::CorruptBlock {
-            detail: "radix packed payload has unconsumed trailing bytes",
+            detail: "radix packed payload length does not match rows plus tail pad",
+        });
+    }
+    if running_packed > 0
+        && ctx.radix_view.payload[running_packed..]
+            .iter()
+            .any(|&b| b != 0)
+    {
+        return Err(FrseError::CorruptBlock {
+            detail: "radix packed payload trailing pad bytes must be zero",
         });
     }
     if let Some(ex) = ctx.exceptions
@@ -1167,10 +1181,11 @@ mod tests {
         let mut row_lens_wire = Vec::new();
         write_indexed_packed([4u32, 0].as_slice(), &mut row_lens_wire);
 
-        // 1 group (offset = 0) + 1 packed byte for row 0 ("00" -> 0x00).
+        // 1 group (offset = 0) + 1 packed byte for row 0 ("00" -> 0x00) + trailing zero pad.
         let mut res_wire = Vec::new();
         res_wire.extend_from_slice(&0u32.to_le_bytes());
         res_wire.push(0x00);
+        res_wire.extend_from_slice(&[0u8; crate::codecs::radix::RADIX_WIRE_TAIL_PAD]);
 
         let build_skel = |lens: &[u8], res: &[u8], raw_bytes: u32| {
             let mut wire = Vec::new();

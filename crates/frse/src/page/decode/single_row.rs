@@ -15,7 +15,7 @@ use crate::page::repr::{
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
-use crate::util::slop::{SIMD_SLOP, padded_tail_copy, simd_level};
+use crate::util::slop::{SIMD_SLOP, simd_level};
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 /// Bitmasks selecting the `len` inline payload bytes (bits `32..32 + 8 * len`) of a little-endian
@@ -376,12 +376,7 @@ fn gather_clean_radix_loop<S: Simd>(
                 let pstart =
                     ctx.radix_view.group_packed_offset(row_idx >> 6) + (row_idx & 63) * step;
                 let dst = &mut output[start + cp_len..];
-                if pstart + SIMD_SLOP <= payload.len() {
-                    decode(&payload[pstart..], dst);
-                } else {
-                    let padded = padded_tail_copy::<96>(&payload[pstart..pstart + step]);
-                    decode(&padded, dst);
-                }
+                decode(&payload[pstart..], dst);
             }
         },
     );

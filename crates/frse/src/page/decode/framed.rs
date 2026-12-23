@@ -17,8 +17,7 @@ use crate::page::repr::{
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::slop::{
-    PreloadedPrefix, SIMD_INLINE_COPY_MAX, SIMD_SLOP, copy_simd_inline, padded_tail_copy,
-    simd_level,
+    PreloadedPrefix, SIMD_INLINE_COPY_MAX, SIMD_SLOP, copy_simd_inline, simd_level,
 };
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
@@ -1089,10 +1088,8 @@ pub(in crate::page) fn scan_clean_direct_radix_const_len<S: Simd>(
                         continue;
                     }
                     let group_off = ctx.radix_view.group_packed_offset(g);
-                    let group_has_slop =
-                        group_off + (PACKED_GROUP_SIZE - 1) * step + SIMD_SLOP <= payload.len();
                     let mut bits = 0u64;
-                    if active == u64::MAX && group_has_slop {
+                    if active == u64::MAX {
                         let mut pstart = group_off;
                         for lane in 0..PACKED_GROUP_SIZE {
                             decode(&payload[pstart..], step, res_len, &mut row_buf[cp_len..]);
@@ -1101,28 +1098,12 @@ pub(in crate::page) fn scan_clean_direct_radix_const_len<S: Simd>(
                             }
                             pstart += step;
                         }
-                    } else if group_has_slop {
-                        while active != 0 {
-                            let lane = active.trailing_zeros() as usize;
-                            active &= active - 1;
-                            let pstart = group_off + lane * step;
-                            decode(&payload[pstart..], step, res_len, &mut row_buf[cp_len..]);
-                            if pred(&row_buf[..rlen]) {
-                                bits |= 1u64 << lane;
-                            }
-                        }
                     } else {
                         while active != 0 {
                             let lane = active.trailing_zeros() as usize;
                             active &= active - 1;
                             let pstart = group_off + lane * step;
-                            if pstart + SIMD_SLOP <= payload.len() {
-                                decode(&payload[pstart..], step, res_len, &mut row_buf[cp_len..]);
-                            } else {
-                                let padded =
-                                    padded_tail_copy::<96>(&payload[pstart..pstart + step]);
-                                decode(&padded, step, res_len, &mut row_buf[cp_len..]);
-                            }
+                            decode(&payload[pstart..], step, res_len, &mut row_buf[cp_len..]);
                             if pred(&row_buf[..rlen]) {
                                 bits |= 1u64 << lane;
                             }
@@ -1247,19 +1228,7 @@ fn decode_const_len_tail_rows<S: Simd, const HAS_PREFIX: bool>(
         }
         let dst = &mut output[write_off + cp_len..];
         if res_len + SIMD_SLOP <= dst.len() {
-            if packed_byte_off + SIMD_SLOP <= payload.len() {
-                decode_simd_row(&payload[packed_byte_off..], dst);
-            } else {
-                // `packed_byte_off + step <= payload.len() < packed_byte_off + SIMD_SLOP` guarantees
-                // `step < 64`, so a 96 B zero-padded stack copy gives >= 32 B SIMD load headroom.
-                debug_assert!(
-                    step < SIMD_SLOP,
-                    "hot tail copy requires step < SIMD_SLOP (64 B) for 96 B stack buffer"
-                );
-                let padded =
-                    padded_tail_copy::<96>(&payload[packed_byte_off..packed_byte_off + step]);
-                decode_simd_row(&padded, dst);
-            }
+            decode_simd_row(&payload[packed_byte_off..], dst);
         } else {
             decode_radix_row_scalar(
                 ctx.meta,
@@ -1304,12 +1273,9 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
                 let lane = row & 63;
                 let take = (PACKED_GROUP_SIZE - lane).min(range.end - row);
                 let mut packed_byte_off = ctx.radix_view.group_packed_offset(g) + lane * step;
-                let last_packed_byte_off = packed_byte_off + (take - 1) * step;
                 let last_dst_start = write_off + (take - 1) * rlen + cp_len;
                 let row_offs_chunk = &mut out.row_offsets[out_row + 1..out_row + 1 + take];
-                if last_packed_byte_off + SIMD_SLOP <= payload.len()
-                    && last_dst_start + res_len + SIMD_SLOP <= out_len
-                {
+                if last_dst_start + res_len + SIMD_SLOP <= out_len {
                     for off_slot in row_offs_chunk {
                         if HAS_PREFIX {
                             cp_vec.write(simd, pref, out.output, write_off);
@@ -1615,15 +1581,7 @@ fn decode_radix_row_with(
     let payload = ctx.radix_view.payload;
     let packed_len = pend - pstart;
     if res_len + SIMD_SLOP <= target.len() {
-        if pstart + SIMD_SLOP <= payload.len() {
-            simd_decode(&payload[pstart..], packed_len, res_len, target);
-        } else {
-            // `pend <= payload.len() < pstart + SIMD_SLOP`, so `packed_len < 64` and a 96-byte
-            // zero-padded stack copy gives >= 33 B of tail headroom for SIMD loads on tiny pages
-            // and the final rows of any Radix page.
-            let padded = padded_tail_copy::<96>(&payload[pstart..pend]);
-            simd_decode(&padded, packed_len, res_len, target);
-        }
+        simd_decode(&payload[pstart..], packed_len, res_len, target);
     } else {
         decode_radix_row_scalar(ctx.meta, &payload[pstart..pend], &mut target[..res_len]);
     }

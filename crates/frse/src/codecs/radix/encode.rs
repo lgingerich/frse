@@ -865,7 +865,8 @@ fn encode_pfor_with_sink<'a, S: PforSink>(
             sink.exception_data_bytes(),
         )
     };
-    if narrow::<u64, _>(sink.payload_len() + exception_wire) + sizes.meta_bytes
+    let tail_pad = usize::from(sink.payload_len() > 0) * super::RADIX_WIRE_TAIL_PAD;
+    if narrow::<u64, _>(sink.payload_len() + tail_pad + exception_wire) + sizes.meta_bytes
         >= sizes.ceiling_bytes
     {
         return None;
@@ -916,7 +917,7 @@ pub(crate) fn encode_with_pfor_exceptions_into<'a>(
     let dir_start = out.len();
     let group_count = rows.len().div_ceil(PACKED_GROUP_SIZE);
     let dir_bytes = group_count * size_of::<u32>();
-    out.reserve(dir_bytes + u64_to_usize(sizes.payload_estimate));
+    out.reserve(dir_bytes + u64_to_usize(sizes.payload_estimate) + super::RADIX_WIRE_TAIL_PAD);
     out.resize(dir_start + dir_bytes, 0);
     let payload_start = out.len();
     let sink = DirectPforSink {
@@ -946,6 +947,9 @@ pub(crate) fn encode_with_pfor_exceptions_into<'a>(
         next_group as usize, group_count,
         "every 64-row group offset must be written"
     );
+    if out.len() > payload_start {
+        out.extend_from_slice(&[0u8; super::RADIX_WIRE_TAIL_PAD]);
+    }
     let exceptions = if exception_ids.is_empty() {
         None
     } else {

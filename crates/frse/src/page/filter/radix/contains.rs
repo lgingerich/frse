@@ -20,7 +20,7 @@ use crate::page::repr::{ParsedRadixMeta, RadixGroupCtx};
 use crate::util::bitmap::pack_mask64_u8x16;
 use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner};
 use crate::util::indexed_packed::IndexedPackedU32;
-use crate::util::slop::{SIMD_SLOP, padded_tail_copy, simd_level};
+use crate::util::slop::{SIMD_SLOP, simd_level};
 use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{FastDivU32, narrow};
 
@@ -84,26 +84,6 @@ fn scan_tiled_group_contains(
     bits
 }
 
-/// Decode one clean `Radix64` row via `decode_radix64_simd`, using a 96-byte zero-padded stack
-/// copy only when `span.start + SIMD_SLOP > payload.len()` so SIMD loads never fall back to scalar.
-#[inline(always)]
-fn decode_radix64_row_simd<S: Simd>(
-    payload: &[u8],
-    span: Range<usize>,
-    res_len: usize,
-    r64_regs: Radix64SimdRegisters<S>,
-    alphabet: &Alphabet64,
-    dst: &mut [u8],
-) {
-    if span.start + SIMD_SLOP <= payload.len() {
-        decode_radix64_simd(payload, span, res_len, r64_regs, alphabet, dst);
-    } else {
-        let len = span.len();
-        let padded = padded_tail_copy::<96>(&payload[span]);
-        decode_radix64_simd(&padded, 0..len, res_len, r64_regs, alphabet, dst);
-    }
-}
-
 #[inline(always)]
 fn decode_radix64_lanes_into_buf<S: Simd>(
     payload: &[u8],
@@ -124,7 +104,7 @@ fn decode_radix64_lanes_into_buf<S: Simd>(
         if group_buf.len() < total_len + rlen + SIMD_SLOP {
             group_buf.resize(total_len + rlen + SIMD_SLOP, 0);
         }
-        decode_radix64_row_simd(
+        decode_radix64_simd(
             payload,
             ps..pe,
             rlen,
@@ -146,7 +126,11 @@ fn decode_radix64_lanes_into_buf<S: Simd>(
 /// Contiguous packed-payload range for a clean fixed-stride `Direct + Radix` scan.
 #[derive(Clone, Copy)]
 struct FlatConstLenRange<'a> {
+    /// Exact byte slice `[byte_start..byte_start + num_rows * step]` searched for candidates.
     payload: &'a [u8],
+    /// Full padded payload slice `&ctx.radix_view.payload[byte_start..]` (retains trailing
+    /// `RADIX_WIRE_TAIL_PAD` bytes for unconditional SIMD decode of any row in `0..num_rows`).
+    padded_payload: &'a [u8],
     g_start: u32,
     base_row: u32,
     num_rows: u32,
@@ -171,9 +155,11 @@ impl FramedScan<'_> {
             return None;
         }
         let byte_start = ctx.radix_view.group_packed_offset(g_start);
-        let payload = &ctx.radix_view.payload[byte_start..byte_start + num_rows * step];
+        let padded_payload = &ctx.radix_view.payload[byte_start..];
+        let payload = &padded_payload[..num_rows * step];
         Some(FlatConstLenRange {
             payload,
+            padded_payload,
             g_start: narrow(g_start),
             base_row: narrow(base_row),
             num_rows: narrow(num_rows),
@@ -205,7 +191,9 @@ impl FramedScan<'_> {
             let row_idx = base_row + local_row;
             let g = row_idx / PACKED_GROUP_SIZE;
             let lane = row_idx % PACKED_GROUP_SIZE;
-            if ((self.active_word(g) >> lane) & 1) != 0 && verify_row(payload, row_start..row_end) {
+            if ((self.active_word(g) >> lane) & 1) != 0
+                && verify_row(flat.padded_payload, row_start..row_end)
+            {
                 out[g - g_start] |= 1u64 << lane;
             }
             pos = row_end;
@@ -468,7 +456,7 @@ impl FramedScan<'_> {
                         |rem| needle_simd.find_candidate_byte(simd, rem),
                         #[inline(always)]
                         |payload, span| {
-                            decode_radix64_row_simd(
+                            decode_radix64_simd(
                                 payload, span, res_len, r64_regs, alphabet, row_buf,
                             );
                             scanner.contains(&row_buf[..res_len])
@@ -575,7 +563,14 @@ impl FramedScan<'_> {
                     continue;
                 }
                 let s = local_row * step;
-                decode_radix64_row_simd(payload, s..s + step, res_len, r64_regs, alphabet, row_buf);
+                decode_radix64_simd(
+                    flat.padded_payload,
+                    s..s + step,
+                    res_len,
+                    r64_regs,
+                    alphabet,
+                    row_buf,
+                );
                 if scanner.contains(&row_buf[..res_len]) {
                     out[g - g_start] |= 1u64 << lane;
                 }
@@ -593,7 +588,7 @@ impl FramedScan<'_> {
         (alphabet, scanner, row_buf): (&Alphabet64, &SimdSubstringScanner<'_, S, false>, &mut [u8]),
         out: &mut [u64],
     ) {
-        let payload = flat.payload;
+        let payload = flat.padded_payload;
         let base_row = flat.base_row as usize;
         let g_start = flat.g_start as usize;
         simd.vectorize(
@@ -617,14 +612,7 @@ impl FramedScan<'_> {
                         continue;
                     }
                     let s = local_row * step;
-                    decode_radix64_row_simd(
-                        payload,
-                        s..s + step,
-                        res_len,
-                        r64_regs,
-                        alphabet,
-                        row_buf,
-                    );
+                    decode_radix64_simd(payload, s..s + step, res_len, r64_regs, alphabet, row_buf);
                     if scanner.contains(&row_buf[..res_len]) {
                         out[g - g_start] |= 1u64 << lane;
                     }
@@ -737,7 +725,7 @@ impl FramedScan<'_> {
                                 let lane = active.trailing_zeros() as usize;
                                 active &= active - 1;
                                 let ps = base + lane * step;
-                                decode_radix64_row_simd(payload, ps..ps + step, res_len, r64_regs, alphabet, &mut group_buf[total_len..]);
+                                decode_radix64_simd(payload, ps..ps + step, res_len, r64_regs, alphabet, &mut group_buf[total_len..]);
                                 row_spans[count] = (u8::try_from(lane).expect("lane < 64"), total_len, total_len + res_len);
                                 count += 1;
                                 total_len += res_len;

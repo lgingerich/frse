@@ -1062,8 +1062,10 @@ fn rejects_radix_page_with_empty_exception_entry() {
     // 2 rows: row 0 = "" (len 0), row 1 = "ab" (len 2).
     // ROW_LENS = MODE_SINGLE_GROUP, min=0, bw=2, deltas=[0, 2] => 0b0000_1000 = 0x08.
     let row_lens = [1u8, 0x02, 0x08];
-    // Nibble16 payload: group_offset[0]=0, row 0 emits 0 bytes, row 1 "ab" -> nibbles (0, 1) = 0x10.
-    let residuals = [0u8, 0, 0, 0, 0x10];
+    // Nibble16 payload: group_offset[0]=0, row 0 emits 0 bytes, row 1 "ab" -> nibbles (0, 1) = 0x10,
+    // followed by 32 zero tail pad bytes (`RADIX_WIRE_TAIL_PAD`).
+    let mut residuals = vec![0u8, 0, 0, 0, 0x10];
+    residuals.resize(residuals.len() + 32, 0);
 
     // Baseline without exceptions opens and decodes ["", "ab"].
     let baseline = build_frse_v1_page(

@@ -332,20 +332,6 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         target.len() >= decoded_len,
         "the caller sized target for the decoded row"
     );
-    // The SIMD paths load 16 packed bytes and store 16 or 32 output bytes, past the row's end on
-    // a short row, so each also checks that both buffers have that much room (padding).
-    // Single-row callers may pass unpadded buffers, which take the scalar tail.
-    if decoded_len <= 16 && compressed.len() >= 16 && target.len() >= 16 {
-        let (first, _) = registers.unpack(u8x16::from_slice(simd, &compressed[0..16]));
-        first.store_slice(&mut target[0..16]);
-        return;
-    }
-    if decoded_len <= 32 && compressed.len() >= 16 && target.len() >= 32 {
-        let (first, second) = registers.unpack(u8x16::from_slice(simd, &compressed[0..16]));
-        first.store_slice(&mut target[0..16]);
-        second.store_slice(&mut target[16..32]);
-        return;
-    }
     let mut input_offset = 0usize;
     let mut out_offset = 0usize;
     // Full 32-byte steps stay inside the row, so the asserts above already imply the two capacity
@@ -362,26 +348,20 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
         input_offset += 16;
         out_offset += 32;
     }
-    if out_offset < decoded_len
-        && decoded_len - out_offset <= 16
-        && input_offset + 16 <= compressed.len()
-        && out_offset + 16 <= target.len()
-    {
-        let packed = u8x16::from_slice(simd, &compressed[input_offset..input_offset + 16]);
-        let (first, _) = registers.unpack(packed);
-        first.store_slice(&mut target[out_offset..out_offset + 16]);
-        return;
-    }
-    if out_offset < decoded_len
-        && decoded_len - out_offset <= 32
-        && input_offset + 16 <= compressed.len()
-        && out_offset + 32 <= target.len()
-    {
-        let packed = u8x16::from_slice(simd, &compressed[input_offset..input_offset + 16]);
-        let (first, second) = registers.unpack(packed);
-        first.store_slice(&mut target[out_offset..out_offset + 16]);
-        second.store_slice(&mut target[out_offset + 16..out_offset + 32]);
-        return;
+    let rem = decoded_len - out_offset;
+    if rem > 0 && rem <= 32 && input_offset + 16 <= compressed.len() {
+        let need_out = if rem <= 16 { 16 } else { 32 };
+        if out_offset + need_out <= target.len() {
+            let (first, second) = registers.unpack(u8x16::from_slice(
+                simd,
+                &compressed[input_offset..input_offset + 16],
+            ));
+            first.store_slice(&mut target[out_offset..out_offset + 16]);
+            if need_out == 32 {
+                second.store_slice(&mut target[out_offset + 16..out_offset + 32]);
+            }
+            return;
+        }
     }
     if out_offset < decoded_len {
         let digit_bytes = registers.digit_bytes();

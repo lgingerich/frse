@@ -42,6 +42,11 @@ use crate::util::{narrow, u64_to_usize};
 /// `inverse` entry for a byte outside the alphabet (every real digit is below 64).
 pub(crate) const NO_DIGIT: u8 = u8::MAX;
 
+/// Trailing zero-byte pad appended to non-empty Radix packed payloads so every SIMD load
+/// (`Nibble16`/`SkeletonNibble16` 16 B, `Radix64` 28 B) is unconditionally in-bounds without
+/// per-row tail copies.
+pub(crate) const RADIX_WIRE_TAIL_PAD: usize = 32;
+
 /// Mask of one 4-bit `Nibble16` / `SkeletonNibble16` digit. Digits pack low nibble first, so
 /// `packed_byte & NIBBLE_DIGIT_MASK` is the first of the two digits a byte holds.
 pub(super) const NIBBLE_DIGIT_MASK: u8 = 0x0F;
