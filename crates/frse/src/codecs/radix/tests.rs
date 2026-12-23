@@ -41,7 +41,10 @@ fn radix64_ceiling_check_agrees_with_encoder_at_every_ceiling() {
     let exact = payload.len() - 32 + 64 + exceptions.map_or(0, |exception| exception.wire_len());
     for ceiling in exact - 3..=exact + 3 {
         assert_eq!(
-            radix64_beats_ceiling(&source, &sizes(ceiling), &alphabet),
+            count_with_pfor_exceptions(&source, &sizes(ceiling), |row, sink| {
+                alphabet.try_encode_row(row, sink)
+            })
+            .is_some(),
             encoded(ceiling).is_some(),
             "ceiling {ceiling}, exact wire {exact}"
         );

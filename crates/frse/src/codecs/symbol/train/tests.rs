@@ -29,9 +29,6 @@ impl<'a> RowSource<'a> for CountingRows<'a> {
     fn null_count(&self) -> usize {
         self.1
     }
-    fn row(&self, i: usize) -> &'a [u8] {
-        self.0[i].unwrap_or(&[])
-    }
     fn row_opt(&self, i: usize) -> Option<&'a [u8]> {
         self.2.set(self.2.get() + 1);
         self.0[i]
@@ -793,9 +790,6 @@ impl<'a> RowSource<'a> for TiledRowsWithHeads<'a> {
     }
     fn null_count(&self) -> usize {
         0
-    }
-    fn row(&self, index: usize) -> &'a [u8] {
-        self.rows[index]
     }
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         Some(self.rows[index])

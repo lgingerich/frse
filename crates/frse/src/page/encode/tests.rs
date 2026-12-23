@@ -757,12 +757,9 @@ impl<'a> RowSource<'a> for SyntheticLargeRows<'a> {
     fn null_count(&self) -> usize {
         0
     }
-    fn row(&self, index: usize) -> &'a [u8] {
-        let s = index % self.distinct;
-        &self.backing[s..s + self.row_len]
-    }
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
-        Some(self.row(index))
+        let s = index % self.distinct;
+        Some(&self.backing[s..s + self.row_len])
     }
 }
 

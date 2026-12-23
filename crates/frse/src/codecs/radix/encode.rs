@@ -4,10 +4,9 @@
 use std::ops::ControlFlow;
 
 use super::{Alphabet, Alphabet16, Alphabet64, NO_DIGIT, RadixExceptions, SkeletonTemplate};
-use crate::util::bitmap::BITMAP_WORD_BITS;
 use crate::util::bytes::mask_popcount;
 use crate::util::input::{RowSource, try_for_each_row_batch};
-use crate::util::sample::golden_coprime_step;
+use crate::util::sample::{golden_coprime_step, visit_strided_rows};
 #[cfg(test)]
 use crate::util::shrink_if_oversized;
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -189,9 +188,12 @@ impl<const BUCKETS: usize, const SHIFT: u32> EntropyAccumulator<BUCKETS, SHIFT> 
     }
 }
 
-fn radix_entropy_stats_impl<const BUCKETS: usize, const SHIFT: u32>(
+/// Walk `sample.rows` via [`golden_coprime_step`] skipping consecutive whole-row repeats (so
+/// distribution shifts cannot fool the gate and sorted runs don't trip the 8-gram check),
+/// feeding each row into `on_row` until both bigram and 8-gram caps are reached.
+fn collect_entropy<const BUCKETS: usize, const SHIFT: u32>(
     sample: &RadixSample<'_>,
-    inverse: &[u8; 256],
+    mut on_row: impl FnMut(&mut EntropyAccumulator<BUCKETS, SHIFT>, &[u8]),
 ) -> RadixEntropyStats {
     let mut acc = EntropyAccumulator::<BUCKETS, SHIFT>::new();
     let n = sample.rows.len();
@@ -213,7 +215,7 @@ fn radix_entropy_stats_impl<const BUCKETS: usize, const SHIFT: u32>(
             continue;
         }
         prev_row = Some(row);
-        acc.push_row(row, inverse);
+        on_row(&mut acc, row);
         if (acc.bigrams as usize) >= ENTROPY_BIGRAMS_CAP
             && acc.eight_grams.len() >= ENTROPY_8GRAMS_CAP
         {
@@ -225,70 +227,41 @@ fn radix_entropy_stats_impl<const BUCKETS: usize, const SHIFT: u32>(
 
 /// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over
 /// `sample.rows` mapped through `alphabet` (`Alphabet16` uses 256 buckets, `Alphabet64` uses 4096).
-///
-/// Steps across `sample.rows` using [`golden_coprime_step`] so distribution shifts (e.g., first
-/// half high-entropy hex + second half low-entropy/structured) cannot fool the entropy gate.
 #[must_use]
 pub(crate) fn radix_entropy_stats<const N: usize>(
     sample: &RadixSample<'_>,
     alphabet: &Alphabet<N>,
 ) -> RadixEntropyStats {
+    let inv = alphabet.inverse();
     match N {
-        16 => radix_entropy_stats_impl::<256, 4>(sample, alphabet.inverse()),
-        64 => radix_entropy_stats_impl::<4096, 6>(sample, alphabet.inverse()),
+        16 => collect_entropy::<256, 4>(sample, |acc, row| acc.push_row(row, inv)),
+        64 => collect_entropy::<4096, 6>(sample, |acc, row| acc.push_row(row, inv)),
         _ => unreachable!("Alphabet<N> is only instantiated for N=16 and N=64"),
     }
 }
 
 /// Compute uncorrected Shannon bigram entropy (`H1 / 2` bpc) and 8-gram uniqueness over the
 /// extracted variable digits of skeleton-matching rows in `sample.rows`.
-///
-/// Steps across `sample.rows` using [`golden_coprime_step`] so distribution shifts cannot fool
-/// the entropy gate.
 #[must_use]
 pub(crate) fn skeleton_entropy_stats(
     sample: &RadixSample<'_>,
     skeleton: &SkeletonTemplate,
     alphabet: &Alphabet16,
 ) -> RadixEntropyStats {
-    let mut acc = EntropyAccumulator::<256, 4>::new();
-    let n = sample.rows.len();
-    if n == 0 {
-        return acc.finish();
-    }
     let total_len = usize::from(skeleton.total_len);
     let var_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
     let mut var_buf = [0u8; 64];
-    let inverse = alphabet.inverse();
-    let step = golden_coprime_step(n);
-    let mut idx = 0usize;
-    let mut prev_row: Option<&[u8]> = None;
-    for _ in 0..n {
-        let row = sample.rows[idx];
-        idx += step;
-        if idx >= n {
-            idx -= n;
-        }
-        if prev_row == Some(row) {
-            continue;
-        }
-        prev_row = Some(row);
-        if row.len() != total_len
-            || !matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
+    let inv = alphabet.inverse();
+    collect_entropy::<256, 4>(sample, |acc, row| {
+        if row.len() == total_len
+            && matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
         {
-            continue;
+            for (dst, &pos) in var_buf.iter_mut().zip(var_positions) {
+                *dst = row[usize::from(pos)];
+            }
+            acc.push_row(&var_buf[..var_positions.len()], inv);
         }
-        for (dst, &pos) in var_buf.iter_mut().zip(var_positions) {
-            *dst = row[usize::from(pos)];
-        }
-        acc.push_row(&var_buf[..var_positions.len()], inverse);
-        if (acc.bigrams as usize) >= ENTROPY_BIGRAMS_CAP
-            && acc.eight_grams.len() >= ENTROPY_8GRAMS_CAP
-        {
-            break;
-        }
-    }
-    acc.finish()
+    })
 }
 
 /// Byte-stream sink for radix bit-packers, shared by [`Vec<u8>`] (single-needle encoding),
@@ -522,53 +495,6 @@ fn all_in_alphabet(source: &[u8], inv: &[u8; 256]) -> bool {
     invalid & 0x80 == 0
 }
 
-#[inline(always)]
-fn pack_nibble16_16(c: &[u8; 16], inv: &[u8; 256]) -> Option<[u8; 8]> {
-    let d0 = inv[usize::from(c[0])];
-    let d1 = inv[usize::from(c[1])];
-    let d2 = inv[usize::from(c[2])];
-    let d3 = inv[usize::from(c[3])];
-    let d4 = inv[usize::from(c[4])];
-    let d5 = inv[usize::from(c[5])];
-    let d6 = inv[usize::from(c[6])];
-    let d7 = inv[usize::from(c[7])];
-    let d8 = inv[usize::from(c[8])];
-    let d9 = inv[usize::from(c[9])];
-    let d10 = inv[usize::from(c[10])];
-    let d11 = inv[usize::from(c[11])];
-    let d12 = inv[usize::from(c[12])];
-    let d13 = inv[usize::from(c[13])];
-    let d14 = inv[usize::from(c[14])];
-    let d15 = inv[usize::from(c[15])];
-    let invalid =
-        (d0 | d1 | d2 | d3) | (d4 | d5 | d6 | d7) | (d8 | d9 | d10 | d11) | (d12 | d13 | d14 | d15);
-    if invalid & 0x80 != 0 {
-        return None;
-    }
-    Some([
-        d0 | (d1 << 4),
-        d2 | (d3 << 4),
-        d4 | (d5 << 4),
-        d6 | (d7 << 4),
-        d8 | (d9 << 4),
-        d10 | (d11 << 4),
-        d12 | (d13 << 4),
-        d14 | (d15 << 4),
-    ])
-}
-
-#[inline(always)]
-fn pack_nibble16_4(c: &[u8; 4], inv: &[u8; 256]) -> Option<[u8; 2]> {
-    let d0 = inv[usize::from(c[0])];
-    let d1 = inv[usize::from(c[1])];
-    let d2 = inv[usize::from(c[2])];
-    let d3 = inv[usize::from(c[3])];
-    if (d0 | d1 | d2 | d3) & 0x80 != 0 {
-        return None;
-    }
-    Some([d0 | (d1 << 4), d2 | (d3 << 4)])
-}
-
 /// Pack up to 64 `Nibble16` source bytes into a stack `[u8; 32]` buffer, returning the packed byte
 /// count (`<= 32`) or `None` if any byte falls outside the alphabet.
 #[inline(always)]
@@ -578,101 +504,33 @@ fn pack_nibble16_short(source: &[u8], inv: &[u8; 256], buf: &mut [u8; 32]) -> Op
         "pack_nibble16_short handles at most 64 bytes"
     );
     let mut out = 0usize;
-    let (chunks16, rem16) = source.as_chunks::<16>();
-    for chunk in chunks16 {
-        let packed = pack_nibble16_16(chunk, inv)?;
-        buf[out..out + 8].copy_from_slice(&packed);
-        out += 8;
-    }
-    let (chunks4, rem4) = rem16.as_chunks::<4>();
-    for chunk in chunks4 {
-        let packed = pack_nibble16_4(chunk, inv)?;
-        buf[out..out + 2].copy_from_slice(&packed);
+    let mut invalid = 0u8;
+    let (chunks, rem) = source.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        let d0 = inv[usize::from(a)];
+        let d1 = inv[usize::from(b)];
+        let d2 = inv[usize::from(c)];
+        let d3 = inv[usize::from(d)];
+        invalid |= d0 | d1 | d2 | d3;
+        buf[out] = d0 | (d1 << 4);
+        buf[out + 1] = d2 | (d3 << 4);
         out += 2;
     }
-    match *rem4 {
-        [] => {}
-        [a] => {
-            let d0 = inv[usize::from(a)];
-            if d0 & 0x80 != 0 {
-                return None;
-            }
-            buf[out] = d0;
-            out += 1;
-        }
-        [a, b] => {
-            let d0 = inv[usize::from(a)];
-            let d1 = inv[usize::from(b)];
-            if (d0 | d1) & 0x80 != 0 {
-                return None;
-            }
-            buf[out] = d0 | (d1 << 4);
-            out += 1;
-        }
-        [a, b, c] => {
-            let d0 = inv[usize::from(a)];
-            let d1 = inv[usize::from(b)];
-            let d2 = inv[usize::from(c)];
-            if (d0 | d1 | d2) & 0x80 != 0 {
-                return None;
-            }
-            buf[out] = d0 | (d1 << 4);
-            buf[out + 1] = d2;
-            out += 2;
-        }
-        _ => unreachable!("remainder of as_chunks::<4> has length 0..=3"),
+    let (pairs, last) = rem.as_chunks::<2>();
+    for &[a, b] in pairs {
+        let d0 = inv[usize::from(a)];
+        let d1 = inv[usize::from(b)];
+        invalid |= d0 | d1;
+        buf[out] = d0 | (d1 << 4);
+        out += 1;
     }
-    Some(out)
-}
-
-#[inline(always)]
-fn pack_radix64_16(c: &[u8; 16], inv: &[u8; 256]) -> Option<[u8; 12]> {
-    let d0 = inv[usize::from(c[0])];
-    let d1 = inv[usize::from(c[1])];
-    let d2 = inv[usize::from(c[2])];
-    let d3 = inv[usize::from(c[3])];
-    let d4 = inv[usize::from(c[4])];
-    let d5 = inv[usize::from(c[5])];
-    let d6 = inv[usize::from(c[6])];
-    let d7 = inv[usize::from(c[7])];
-    let d8 = inv[usize::from(c[8])];
-    let d9 = inv[usize::from(c[9])];
-    let d10 = inv[usize::from(c[10])];
-    let d11 = inv[usize::from(c[11])];
-    let d12 = inv[usize::from(c[12])];
-    let d13 = inv[usize::from(c[13])];
-    let d14 = inv[usize::from(c[14])];
-    let d15 = inv[usize::from(c[15])];
-    let invalid =
-        (d0 | d1 | d2 | d3) | (d4 | d5 | d6 | d7) | (d8 | d9 | d10 | d11) | (d12 | d13 | d14 | d15);
-    if invalid & 0x80 != 0 {
-        return None;
+    if let &[a] = last {
+        let d0 = inv[usize::from(a)];
+        invalid |= d0;
+        buf[out] = d0;
+        out += 1;
     }
-    let p0 = u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12) | (u32::from(d3) << 18);
-    let p1 = u32::from(d4) | (u32::from(d5) << 6) | (u32::from(d6) << 12) | (u32::from(d7) << 18);
-    let p2 = u32::from(d8) | (u32::from(d9) << 6) | (u32::from(d10) << 12) | (u32::from(d11) << 18);
-    let p3 =
-        u32::from(d12) | (u32::from(d13) << 6) | (u32::from(d14) << 12) | (u32::from(d15) << 18);
-    let w0 = (u64::from(p0) | (u64::from(p1) << 24) | (u64::from(p2 & 0xFFFF) << 48)).to_le_bytes();
-    let w1 = ((p2 >> 16) | (p3 << 8)).to_le_bytes();
-    Some([
-        w0[0], w0[1], w0[2], w0[3], w0[4], w0[5], w0[6], w0[7], w1[0], w1[1], w1[2], w1[3],
-    ])
-}
-
-#[inline(always)]
-fn pack_radix64_4(c: &[u8; 4], inv: &[u8; 256]) -> Option<[u8; 3]> {
-    let d0 = inv[usize::from(c[0])];
-    let d1 = inv[usize::from(c[1])];
-    let d2 = inv[usize::from(c[2])];
-    let d3 = inv[usize::from(c[3])];
-    if (d0 | d1 | d2 | d3) & 0x80 != 0 {
-        return None;
-    }
-    let packed =
-        u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12) | (u32::from(d3) << 18);
-    let b = packed.to_le_bytes();
-    Some([b[0], b[1], b[2]])
+    (invalid & 0x80 == 0).then_some(out)
 }
 
 /// Pack up to 64 `Radix64` source bytes into a stack `[u8; 48]` buffer, returning the packed byte
@@ -684,56 +542,77 @@ fn pack_radix64_short(source: &[u8], inv: &[u8; 256], buf: &mut [u8; 48]) -> Opt
         "pack_radix64_short handles at most 64 bytes"
     );
     let mut out = 0usize;
-    let (chunks16, rem16) = source.as_chunks::<16>();
-    for chunk in chunks16 {
-        let packed = pack_radix64_16(chunk, inv)?;
-        buf[out..out + 12].copy_from_slice(&packed);
-        out += 12;
-    }
-    let (chunks4, rem4) = rem16.as_chunks::<4>();
-    for chunk in chunks4 {
-        let packed = pack_radix64_4(chunk, inv)?;
-        buf[out..out + 3].copy_from_slice(&packed);
+    let mut invalid = 0u8;
+    let (chunks, rem) = source.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        let d0 = inv[usize::from(a)];
+        let d1 = inv[usize::from(b)];
+        let d2 = inv[usize::from(c)];
+        let d3 = inv[usize::from(d)];
+        invalid |= d0 | d1 | d2 | d3;
+        let packed =
+            u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12) | (u32::from(d3) << 18);
+        let bytes = packed.to_le_bytes();
+        buf[out..out + 3].copy_from_slice(&bytes[..3]);
         out += 3;
     }
-    match *rem4 {
-        [] => {}
-        [a] => {
-            let d0 = inv[usize::from(a)];
-            if d0 & 0x80 != 0 {
-                return None;
-            }
-            buf[out] = d0;
-            out += 1;
+    if !rem.is_empty() {
+        let mut packed = 0u32;
+        for (i, &byte) in rem.iter().enumerate() {
+            let d = inv[usize::from(byte)];
+            invalid |= d;
+            packed |= u32::from(d) << (i * 6);
         }
-        [a, b] => {
-            let d0 = inv[usize::from(a)];
-            let d1 = inv[usize::from(b)];
-            if (d0 | d1) & 0x80 != 0 {
-                return None;
-            }
-            let bytes = (u32::from(d0) | (u32::from(d1) << 6)).to_le_bytes();
-            buf[out] = bytes[0];
-            buf[out + 1] = bytes[1];
-            out += 2;
-        }
-        [a, b, c] => {
-            let d0 = inv[usize::from(a)];
-            let d1 = inv[usize::from(b)];
-            let d2 = inv[usize::from(c)];
-            if (d0 | d1 | d2) & 0x80 != 0 {
-                return None;
-            }
-            let bytes =
-                (u32::from(d0) | (u32::from(d1) << 6) | (u32::from(d2) << 12)).to_le_bytes();
-            buf[out] = bytes[0];
-            buf[out + 1] = bytes[1];
-            buf[out + 2] = bytes[2];
-            out += 3;
-        }
-        _ => unreachable!("remainder of as_chunks::<4> has length 0..=3"),
+        let tail_bytes = (rem.len() * 6).div_ceil(8);
+        buf[out..out + tail_bytes].copy_from_slice(&packed.to_le_bytes()[..tail_bytes]);
+        out += tail_bytes;
     }
-    Some(out)
+    (invalid & 0x80 == 0).then_some(out)
+}
+
+/// Shared chunked alphabet-check + pack driver for [`Alphabet16`] (`BUF = 32`) and [`Alphabet64`]
+/// (`BUF = 48`), looking up `inv` once per byte and rolling back `sink` on any out-of-alphabet byte.
+#[inline(always)]
+fn try_encode_chunked<S: PayloadSink, const BUF: usize>(
+    source: &[u8],
+    inv: &[u8; 256],
+    packed_len: usize,
+    sink: &mut S,
+    pack_short: impl Fn(&[u8], &[u8; 256], &mut [u8; BUF]) -> Option<usize>,
+) -> bool {
+    if S::IS_COUNTING_ONLY {
+        if !all_in_alphabet(source, inv) {
+            return false;
+        }
+        sink.advance_counting(packed_len);
+        return true;
+    }
+    let mut buf = [0u8; BUF];
+    if source.len() <= 64 {
+        let Some(out_len) = pack_short(source, inv, &mut buf) else {
+            return false;
+        };
+        sink.extend_payload(&buf[..out_len]);
+        return true;
+    }
+    let start_len = sink.payload_len();
+    sink.reserve_payload(packed_len);
+    let (blocks64, rem64) = source.as_chunks::<64>();
+    for block in blocks64 {
+        let Some(out_len) = pack_short(block, inv, &mut buf) else {
+            sink.truncate_payload(start_len);
+            return false;
+        };
+        sink.extend_payload(&buf[..out_len]);
+    }
+    if !rem64.is_empty() {
+        let Some(out_len) = pack_short(rem64, inv, &mut buf) else {
+            sink.truncate_payload(start_len);
+            return false;
+        };
+        sink.extend_payload(&buf[..out_len]);
+    }
+    true
 }
 
 impl Alphabet16 {
@@ -750,40 +629,13 @@ impl Alphabet16 {
     /// and rolling back `sink` only if a byte falls outside the alphabet.
     #[inline]
     pub(crate) fn try_encode_row<S: PayloadSink>(&self, source: &[u8], sink: &mut S) -> bool {
-        let packed_len = source.len().div_ceil(2);
-        if S::IS_COUNTING_ONLY {
-            if !all_in_alphabet(source, &self.inverse) {
-                return false;
-            }
-            sink.advance_counting(packed_len);
-            return true;
-        }
-        let mut buf = [0u8; 32];
-        if source.len() <= 64 {
-            let Some(out_len) = pack_nibble16_short(source, &self.inverse, &mut buf) else {
-                return false;
-            };
-            sink.extend_payload(&buf[..out_len]);
-            return true;
-        }
-        let start_len = sink.payload_len();
-        sink.reserve_payload(packed_len);
-        let (blocks64, rem64) = source.as_chunks::<64>();
-        for block in blocks64 {
-            let Some(out_len) = pack_nibble16_short(block, &self.inverse, &mut buf) else {
-                sink.truncate_payload(start_len);
-                return false;
-            };
-            sink.extend_payload(&buf[..out_len]);
-        }
-        if !rem64.is_empty() {
-            let Some(out_len) = pack_nibble16_short(rem64, &self.inverse, &mut buf) else {
-                sink.truncate_payload(start_len);
-                return false;
-            };
-            sink.extend_payload(&buf[..out_len]);
-        }
-        true
+        try_encode_chunked::<S, 32>(
+            source,
+            &self.inverse,
+            source.len().div_ceil(2),
+            sink,
+            pack_nibble16_short,
+        )
     }
 }
 
@@ -801,40 +653,13 @@ impl Alphabet64 {
     /// and rolling back `sink` only if a byte falls outside the alphabet.
     #[inline]
     pub(crate) fn try_encode_row<S: PayloadSink>(&self, source: &[u8], sink: &mut S) -> bool {
-        let packed_len = (source.len() * 3).div_ceil(4);
-        if S::IS_COUNTING_ONLY {
-            if !all_in_alphabet(source, &self.inverse) {
-                return false;
-            }
-            sink.advance_counting(packed_len);
-            return true;
-        }
-        let mut buf = [0u8; 48];
-        if source.len() <= 64 {
-            let Some(out_len) = pack_radix64_short(source, &self.inverse, &mut buf) else {
-                return false;
-            };
-            sink.extend_payload(&buf[..out_len]);
-            return true;
-        }
-        let start_len = sink.payload_len();
-        sink.reserve_payload(packed_len);
-        let (blocks64, rem64) = source.as_chunks::<64>();
-        for block in blocks64 {
-            let Some(out_len) = pack_radix64_short(block, &self.inverse, &mut buf) else {
-                sink.truncate_payload(start_len);
-                return false;
-            };
-            sink.extend_payload(&buf[..out_len]);
-        }
-        if !rem64.is_empty() {
-            let Some(out_len) = pack_radix64_short(rem64, &self.inverse, &mut buf) else {
-                sink.truncate_payload(start_len);
-                return false;
-            };
-            sink.extend_payload(&buf[..out_len]);
-        }
-        true
+        try_encode_chunked::<S, 48>(
+            source,
+            &self.inverse,
+            (source.len() * 3).div_ceil(4),
+            sink,
+            pack_radix64_short,
+        )
     }
 }
 
@@ -1077,45 +902,6 @@ pub(crate) fn count_with_pfor_exceptions<'a>(
     })
 }
 
-/// Exact wire-byte check determining whether `Nibble16` with `alphabet` fits within the PFOR
-/// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
-pub(crate) fn nibble16_beats_ceiling<'a>(
-    rows: &dyn RowSource<'a>,
-    sizes: &PforSizes,
-    alphabet: &Alphabet16,
-) -> bool {
-    count_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))
-        .is_some()
-}
-
-/// Exact wire-byte check determining whether `SkeletonNibble16` fits within the PFOR exception
-/// budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
-pub(crate) fn skeleton_beats_ceiling<'a>(
-    rows: &dyn RowSource<'a>,
-    sizes: &PforSizes,
-    alphabet: &Alphabet16,
-    skeleton: &SkeletonTemplate,
-) -> bool {
-    count_with_pfor_exceptions(rows, sizes, |row, sink| {
-        skeleton.try_encode_row(row, alphabet, sink)
-    })
-    .is_some()
-}
-
-/// Exact wire-byte check determining whether `Radix64` with `alphabet` fits within the PFOR
-/// exception budget and strictly beats `sizes.ceiling_bytes`, without allocating the payload.
-///
-/// Returns `true` iff [`encode_with_pfor_exceptions_into`] with the same `rows` and `sizes`
-/// (`payload_estimate` only presizes, so it is ignored here) returns `Some`.
-pub(crate) fn radix64_beats_ceiling<'a>(
-    rows: &dyn RowSource<'a>,
-    sizes: &PforSizes,
-    alphabet: &Alphabet64,
-) -> bool {
-    count_with_pfor_exceptions(rows, sizes, |row, sink| alphabet.try_encode_row(row, sink))
-        .is_some()
-}
-
 /// Encode `rows` directly into `out` as `[group_offsets: [u32 LE; G]][packed_payload]` (zero
 /// intermediate payload copy and zero trailing SIMD padding), returning `Some(exceptions)` if
 /// exceptions fit within the PFOR budget and total wire bytes strictly beat `sizes.ceiling_bytes`.
@@ -1254,11 +1040,6 @@ impl RadixTelemetry {
         }
     }
 
-    #[inline]
-    pub(crate) fn reset(&mut self) {
-        *self = Self::new();
-    }
-
     /// Update `byte_mask` (with 64-byte chunked saturation once distinct bytes exceed
     /// `max_distinct`, capped at `max_row_bytes` per row), `tail_byte_mask` (last 8 bytes of
     /// non-empty rows), and `length_histogram` for one valid row. Returns the number of bytes
@@ -1292,108 +1073,6 @@ impl RadixTelemetry {
             }
         }
         scan_len
-    }
-}
-
-/// Running byte-budgeted state for [`RadixSample::from_source`].
-struct RadixSampleBuilder<'a> {
-    rows: Vec<&'a [u8]>,
-    telemetry: RadixTelemetry,
-    scanned_bytes: u32,
-}
-
-impl<'a> RadixSampleBuilder<'a> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            rows: Vec::with_capacity(capacity),
-            telemetry: RadixTelemetry::new(),
-            scanned_bytes: 0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.rows.clear();
-        self.telemetry.reset();
-        self.scanned_bytes = 0;
-    }
-
-    #[inline]
-    fn push(&mut self, row: &'a [u8]) {
-        self.rows.push(row);
-        let scan_len =
-            self.telemetry
-                .record_row(row, RADIX_SAMPLE_ROW_BYTES_MAX, RADIX64_DISTINCT_BYTES_MAX);
-        self.scanned_bytes += narrow::<u32, _>(scan_len);
-    }
-
-    #[inline]
-    fn budget_exhausted(&self) -> bool {
-        !self.rows.is_empty() && (self.scanned_bytes as usize) >= RADIX_SAMPLE_BYTES_MAX
-    }
-
-    fn finish(self) -> RadixSample<'a> {
-        RadixSample::from_telemetry(
-            self.rows,
-            self.telemetry.byte_mask,
-            self.telemetry.tail_byte_mask,
-            self.telemetry.length_histogram,
-        )
-    }
-}
-
-/// Sparse-NULL backfill skipping empty `""` rows, using the validity bitmap `u64` words when
-/// available so 99.9% NULL blocks avoid per-row null checks.
-fn backfill_sparse_radix_sample<'a>(
-    rows: &dyn RowSource<'a>,
-    sample_target: usize,
-    valid_count: usize,
-    builder: &mut RadixSampleBuilder<'a>,
-) {
-    builder.reset();
-    let valid_stride = (valid_count / sample_target).max(1);
-    let mut seen_valid = 0usize;
-    if let Some(bitmap) = rows.validity_bitmap() {
-        let row_count = rows.len();
-        let word_count = row_count.div_ceil(BITMAP_WORD_BITS);
-        for word_idx in 0..word_count {
-            let mut word = crate::util::bitmap::validity_word(Some(bitmap), word_idx, row_count);
-            let base = word_idx * BITMAP_WORD_BITS;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                let row_index = base + bit;
-                if row_index >= row_count {
-                    break;
-                }
-                let row = rows.row(row_index);
-                if row.is_empty() {
-                    continue;
-                }
-                if seen_valid.is_multiple_of(valid_stride) {
-                    builder.push(row);
-                    if builder.rows.len() >= sample_target || builder.budget_exhausted() {
-                        return;
-                    }
-                }
-                seen_valid += 1;
-            }
-        }
-        return;
-    }
-    for row_index in 0..rows.len() {
-        let Some(row) = rows.row_opt(row_index) else {
-            continue;
-        };
-        if row.is_empty() {
-            continue;
-        }
-        if seen_valid.is_multiple_of(valid_stride) {
-            builder.push(row);
-            if builder.rows.len() >= sample_target || builder.budget_exhausted() {
-                return;
-            }
-        }
-        seen_valid += 1;
     }
 }
 
@@ -1462,60 +1141,28 @@ impl<'a> RadixSample<'a> {
         }
     }
 
-    /// Collect a byte-budgeted stratified sample of up to [`RADIX_SAMPLE_ROWS_MAX`] valid rows
-    /// (capping per-row scanning at `512 B` and total scanned bytes at `128 KiB`).
+    /// Collect a byte-budgeted strided sample of up to [`RADIX_SAMPLE_ROWS_MAX`] valid rows
+    /// (capping per-row scanning at `512 B` and total scanned bytes at `128 KiB`), reusing
+    /// [`visit_strided_rows`] so both dense and sparse-NULL blocks stay fast and unbiased.
     #[must_use]
     pub(crate) fn from_source(rows: &dyn RowSource<'a>) -> Self {
-        let row_count = rows.len();
-        let valid_count = row_count - rows.null_count();
-        if valid_count == 0 {
-            return Self {
-                rows: Vec::new(),
-                byte_mask: [0u64; 4],
-                distinct_bytes: 0,
-                tail_byte_mask: [0u64; 4],
-                length_histogram: [0u16; 65],
-            };
-        }
+        let valid_count = rows.len() - rows.null_count();
         let sample_target = valid_count.min(RADIX_SAMPLE_ROWS_MAX);
-        let mut builder = RadixSampleBuilder::new(sample_target);
-        if row_count <= RADIX_SAMPLE_ROWS_MAX {
-            let _ = try_for_each_row_batch(rows, |_, batch| {
-                for &row_opt in batch {
-                    if let Some(row) = row_opt {
-                        builder.push(row);
-                        if builder.budget_exhausted() {
-                            return ControlFlow::Break(());
-                        }
-                    }
-                }
-                ControlFlow::Continue(())
-            });
-        } else {
-            // Smooth stratified sampling across `RADIX_SAMPLE_ROWS_MAX` disjoint strata with
-            // golden-ratio jitter: zero cliff at 1023 -> 1024 and immune to power-of-2 periodicity.
-            let strata = RADIX_SAMPLE_ROWS_MAX;
-            for k in 0..strata {
-                let lo = (k * row_count) / strata;
-                let hi = ((k + 1) * row_count) / strata;
-                let width = hi - lo;
-                let jitter =
-                    (((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) % width;
-                if let Some(row) = rows.row_opt(lo + jitter) {
-                    builder.push(row);
-                    if builder.budget_exhausted() {
-                        break;
-                    }
-                }
-            }
-        }
-        // On sparse-valid blocks (>85% NULLs), backfill non-empty valid rows via bitmap/scan.
-        let sample_short_of_valid_rows =
-            rows.has_nulls() && builder.rows.len() < sample_target.min(64);
-        if builder.rows.is_empty() || sample_short_of_valid_rows {
-            backfill_sparse_radix_sample(rows, sample_target, valid_count, &mut builder);
-        }
-        builder.finish()
+        let mut collected = Vec::with_capacity(sample_target);
+        let mut telemetry = RadixTelemetry::new();
+        let mut scanned_bytes = 0usize;
+        visit_strided_rows(rows, valid_count, sample_target, false, |_, _, row| {
+            collected.push(row);
+            scanned_bytes +=
+                telemetry.record_row(row, RADIX_SAMPLE_ROW_BYTES_MAX, RADIX64_DISTINCT_BYTES_MAX);
+            collected.len() >= sample_target || scanned_bytes >= RADIX_SAMPLE_BYTES_MAX
+        });
+        Self::from_telemetry(
+            collected,
+            telemetry.byte_mask,
+            telemetry.tail_byte_mask,
+            telemetry.length_histogram,
+        )
     }
 
     /// Convenience wrapper for unit tests over non-null slices.

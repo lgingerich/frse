@@ -1474,13 +1474,6 @@ impl<'a> RowSource<'a> for ConstPrefixStripped<'a, '_> {
         self.rows.null_count()
     }
     #[inline(always)]
-    fn row(&self, index: usize) -> &'a [u8] {
-        match self.row_opt(index) {
-            Some(row) => row,
-            None => &[],
-        }
-    }
-    #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         let row = self.rows.row_opt(index)?;
         let cp_len = self.cp_len as usize;
@@ -1615,13 +1608,6 @@ impl<'a> RowSource<'a> for Delta16Residuals<'a, '_> {
     #[inline(always)]
     fn null_count(&self) -> usize {
         self.rows.null_count()
-    }
-    #[inline(always)]
-    fn row(&self, index: usize) -> &'a [u8] {
-        match self.row_opt(index) {
-            Some(row) => row,
-            None => &[],
-        }
     }
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {

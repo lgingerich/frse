@@ -114,9 +114,6 @@ pub(crate) trait RowSource<'a> {
     /// Number of `NULL` rows (`0` iff `!self.has_nulls()`).
     fn null_count(&self) -> usize;
 
-    /// Borrow the byte slice of row `index` (always `&[]` for `NULL` rows).
-    fn row(&self, index: usize) -> &'a [u8];
-
     /// Borrow the byte slice of row `index` if valid, or `None` if `NULL` (checking bounds and
     /// validity once).
     fn row_opt(&self, index: usize) -> Option<&'a [u8]>;
@@ -351,11 +348,6 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
     }
 
     #[inline(always)]
-    fn row(&self, index: usize) -> &'a [u8] {
-        self[index]
-    }
-
-    #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         Some(self[index])
     }
@@ -496,14 +488,6 @@ impl<'a> RowSource<'a> for SliceRows<'a> {
     }
 
     #[inline(always)]
-    fn row(&self, index: usize) -> &'a [u8] {
-        match self.row_opt(index) {
-            Some(row) => row,
-            None => &[],
-        }
-    }
-
-    #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         assert!(index < self.len(), "encoders only visit rows of the source");
         is_valid_bit(self.validity.as_deref(), index).then(|| self.rows[index])
@@ -633,14 +617,6 @@ impl<'a, O: ColumnOffset> RowSource<'a> for FlatRows<'a, O> {
     #[inline(always)]
     fn null_count(&self) -> usize {
         self.null_count as usize
-    }
-
-    #[inline(always)]
-    fn row(&self, index: usize) -> &'a [u8] {
-        match self.row_opt(index) {
-            Some(row) => row,
-            None => &[],
-        }
     }
 
     #[inline(always)]
@@ -942,14 +918,6 @@ impl<'a> RowSource<'a> for ViewRows<'a> {
     #[inline(always)]
     fn null_count(&self) -> usize {
         self.null_count as usize
-    }
-
-    #[inline(always)]
-    fn row(&self, index: usize) -> &'a [u8] {
-        match self.row_opt(index) {
-            Some(row) => row,
-            None => &[],
-        }
     }
 
     #[inline(always)]
