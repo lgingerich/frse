@@ -1989,6 +1989,40 @@ mod tests {
         let parsed = ValidatedLayout::parse(&outer).expect("parse nested");
         assert!(matches!(parsed, ValidatedLayout::WholeDictionary { .. }));
     }
+
+    #[test]
+    fn rejects_synthetic_u32_max_header_and_section_overflows() {
+        // 1. Section length = u32::MAX overflows `cursor.checked_add(len)`.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&WIRE_MAGIC);
+        wire.push(WIRE_VERSION);
+        wire.push(1u8 << SLOT_RESIDUALS);
+        wire.extend_from_slice(&((ResidualMode::Raw as u16) << FLAG_RESIDUAL_SHIFT).to_le_bytes());
+        wire.extend_from_slice(&1u32.to_le_bytes());
+        wire.extend_from_slice(&1u32.to_le_bytes());
+        wire.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            ValidatedLayout::parse(&wire),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+
+        // 2. Constant page with num_rows = u32::MAX and total_raw_bytes = u32::MAX whose value
+        //    length does not divide total_raw_bytes -> rejected without allocation.
+        let mut cwire = Vec::new();
+        cwire.extend_from_slice(&WIRE_MAGIC);
+        cwire.push(WIRE_VERSION);
+        cwire.push(1u8 << SLOT_CONST_PREFIX);
+        let cflags = FLAG_CONSTANT | FLAG_HAS_CONST_PREFIX | FLAG_ALL_ASCII;
+        cwire.extend_from_slice(&cflags.to_le_bytes());
+        cwire.extend_from_slice(&u32::MAX.to_le_bytes());
+        cwire.extend_from_slice(&u32::MAX.to_le_bytes());
+        cwire.extend_from_slice(&2u32.to_le_bytes()); // len = 2 bytes ("ab")
+        cwire.extend_from_slice(b"ab");
+        assert!(matches!(
+            ValidatedLayout::parse(&cwire),
+            Err(FrseError::CorruptBlock { .. })
+        ));
+    }
 }
 
 #[cfg(kani)]

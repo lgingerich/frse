@@ -1020,6 +1020,13 @@ mod tests {
             check(x);
         }
     }
+
+    #[test]
+    fn folded_validity_rejects_u32_max_row_count_without_overflow_or_alloc() {
+        assert!(FoldedValidityView::validate(&[], u32::MAX).is_err());
+        assert!(FoldedValidityView::validate(&[0u8; 32], u32::MAX).is_err());
+        assert!(FoldedValidityView::open_trusted(&[0u8; 32], u32::MAX).is_err());
+    }
 }
 
 #[cfg(kani)]
