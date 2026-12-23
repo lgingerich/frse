@@ -181,7 +181,7 @@ fn plan_block_scaled_impl(
 
     // Tier 0: Post-prefix algebraic WholeDictionary gate.
     if whole_dictionary == WholeDictionaryCandidate::Included
-        && config.allow_whole_dictionary()
+        && config.whole_dictionary()
         && (config.force_whole_dictionary()
             || select_tier0_whole_dictionary(sample, config, target_row_count, target_raw_bytes))
     {
@@ -912,7 +912,7 @@ fn plan_tier1_radix(
         raw_cmp_baseline,
         config,
     );
-    let margin = config.indirection_margin_percent() as u64;
+    let margin = crate::config::INDIRECTION_MARGIN_PERCENT as u64;
 
     match (direct, delta16) {
         (Some(dir), Some(d16)) if dir.high_entropy && d16.high_entropy => {
@@ -1125,13 +1125,12 @@ fn should_pick_delta16_tier2(
     let w_direct = deferred_radix
         .direct_radix_wire
         .map_or(w_direct_sym, |r| w_direct_sym.min(r as f64));
-    // Require at least a 2% margin (or configured `indirection_margin_percent()`, 3% Balanced /
-    // 5% Fast) on top-level pages so `Direct` wins near-ties for 3-5x faster decode; `0%` on
-    // sorted-unique `dict_page`s.
+    // Require at least `INDIRECTION_MARGIN_PERCENT` (3%) on top-level pages so `Direct` wins
+    // near-ties for 3-5x faster decode; `0%` on sorted-unique `dict_page`s.
     let margin_pct = if is_sorted_unique {
         0
     } else {
-        config.indirection_margin_percent().max(2)
+        crate::config::INDIRECTION_MARGIN_PERCENT
     };
     w_delta16 < w_direct * ((100 - margin_pct) as f64 / 100.0)
 }

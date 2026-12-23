@@ -337,11 +337,12 @@ fn estimate_whole_dictionary(
                 config,
                 scratch,
             );
-            let compact_max_pct = 100 - config.anchor_compact_margin_percent();
             let flat_whole_page_wire = flat_dict_page_wire.saturating_add(mini_ids_wire);
-            let page_savings_ok = flat_dict_page_wire.saturating_sub(compact) * 100
-                >= flat_whole_page_wire * config.indirection_margin_percent();
-            if compact * 100 <= flat_dict_page_wire * compact_max_pct && page_savings_ok {
+            if wire_cost::whole_dict_compaction_beats_flat(
+                compact,
+                flat_dict_page_wire,
+                flat_whole_page_wire,
+            ) {
                 compact
             } else {
                 flat_dict_page_wire

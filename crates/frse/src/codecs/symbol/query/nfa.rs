@@ -184,6 +184,9 @@ pub(crate) struct NfaFilter {
     pub(super) u12_bloom_eligible: bool,
 }
 
+/// Single-bit lookup table for 16-lane SIMD bitset probes (`bit_lut[i] = 1 << (i & 7)`).
+const BIT_LUT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
 impl NfaFilter {
     /// Construct an empty, reusable [`NfaFilter`] ready for [`SymbolTable::rebuild_nfa_filter`].
     #[must_use]
@@ -246,7 +249,6 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn u8_simd<S: Simd>(&self, simd: S) -> U8NfaSimd<S> {
-        const BIT_LUT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         match self.anchor_count {
             0 => U8NfaSimd::Empty,
             1 => U8NfaSimd::One(u8x16::splat(simd, narrow(self.anchors[0]))),
@@ -280,7 +282,6 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn u12_simd<S: Simd>(&self, simd: S) -> U12NfaSimd<S> {
-        const BIT_LUT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         let kind = match self.anchor_count {
             0 => U12NfaKind::Empty,
             1 => U12NfaKind::One(u16x8::splat(simd, self.anchors[0])),

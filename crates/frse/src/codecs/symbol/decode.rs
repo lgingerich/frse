@@ -19,12 +19,8 @@ use std::ops::Range;
 use fearless_simd::{Simd, prelude::*, u8x16};
 
 use super::{PHRASE_LEN_MAX, SymbolTable, SymbolWidth, U12_META_LEN_SHIFT, u12_byte_offset};
-use crate::config::RESIDUAL_PADDING_BYTES;
 use crate::util::slop::{PreloadedPrefix, copy_simd_inline};
 use crate::util::u64_to_usize;
-
-// The `U12` fast paths read codes in 8-byte words; padding keeps a row's last word in the payload.
-const _: () = assert!(RESIDUAL_PADDING_BYTES >= size_of::<u64>());
 
 /// Mask applied to every phrase length before it advances an output offset. Lengths are at most
 /// `PHRASE_LEN_MAX` (16), so the mask is a no-op on valid tables, but it lets LLVM prove each

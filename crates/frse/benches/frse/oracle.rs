@@ -277,26 +277,26 @@ mod inner {
             (
                 "Dir+Radix",
                 base_cfg
-                    .with_whole_dictionary_enabled(false)
+                    .with_whole_dictionary(false)
                     .with_delta16_enabled(false),
             ),
             (
                 "Dir+Sym",
                 base_cfg
-                    .with_whole_dictionary_enabled(false)
+                    .with_whole_dictionary(false)
                     .with_delta16_enabled(false)
                     .with_radix_enabled(false),
             ),
             (
                 "D16+Radix",
                 base_cfg
-                    .with_whole_dictionary_enabled(false)
+                    .with_whole_dictionary(false)
                     .with_force_delta16(true),
             ),
             (
                 "D16+Sym",
                 base_cfg
-                    .with_whole_dictionary_enabled(false)
+                    .with_whole_dictionary(false)
                     .with_force_delta16(true)
                     .with_radix_enabled(false),
             ),
@@ -308,7 +308,7 @@ mod inner {
 
         let ablation_specs: [(&str, CodecConfig); 9] = [
             ("Full (Default)", base_cfg),
-            ("- WholeDict", base_cfg.with_whole_dictionary_enabled(false)),
+            ("- WholeDict", base_cfg.with_whole_dictionary(false)),
             (
                 "- Delta16",
                 CodecConfig::default().with_delta16_enabled(false),

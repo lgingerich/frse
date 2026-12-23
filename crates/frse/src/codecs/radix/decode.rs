@@ -5,14 +5,10 @@ use std::ops::Range;
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
 use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, PackedAlphabet, SkeletonTemplate};
-use crate::config::RESIDUAL_PADDING_BYTES;
 
 /// Packed bytes the 32-digit `Radix64` SIMD step reads from `input_offset`: two 16-byte loads at
 /// `input_offset` and `input_offset + 12`.
 const RADIX64_LOAD_WINDOW_BYTES: usize = 12 + 16;
-// Padding lets every row's last full SIMD step stay in the payload.
-const _: () = assert!(RESIDUAL_PADDING_BYTES >= RADIX64_LOAD_WINDOW_BYTES);
-const _: () = assert!(RESIDUAL_PADDING_BYTES >= 16);
 
 /// Preloaded `fearless_simd` LUT registers for hot `Nibble16` / `SkeletonNibble16` loops.
 #[derive(Clone, Copy)]

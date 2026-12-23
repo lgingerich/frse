@@ -1220,7 +1220,7 @@ pub fn run_real(args: &[String]) {
 
     #[cfg(feature = "ablation")]
     let config = config
-        .with_whole_dictionary_enabled(!no_whole_dict)
+        .with_whole_dictionary(!no_whole_dict)
         .with_prefix_framing_enabled(!no_prefix)
         .with_radix_enabled(!no_radix);
     #[cfg(not(feature = "ablation"))]

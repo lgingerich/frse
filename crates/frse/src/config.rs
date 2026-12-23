@@ -215,38 +215,6 @@ impl CodecConfig {
         self.store_validity
     }
 
-    /// Required wire-byte savings percentage for prefixed/indirect modes over `Direct`.
-    #[inline]
-    pub(crate) const fn indirection_margin_percent(&self) -> usize {
-        let _ = self;
-        3
-    }
-
-    /// Required wire-byte savings percentage for `U12` over `U8`.
-    #[inline]
-    pub(crate) const fn u12_margin_percent(&self) -> usize {
-        let _ = self;
-        3
-    }
-
-    /// Required wire-byte savings percentage for compressing a `WholeDictionary`'s embedded
-    /// dictionary page over zero-copy `Direct + Raw` to justify dictionary decode indirection.
-    #[inline]
-    pub(crate) const fn anchor_compact_margin_percent(&self) -> usize {
-        let _ = self;
-        12
-    }
-
-    /// Enable or disable Stage 1 `WholeDictionary` selection (benchmark ablation alias for
-    /// [`Self::with_whole_dictionary`]).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_whole_dictionary_enabled(self, enabled: bool) -> Self {
-        self.with_whole_dictionary(enabled)
-    }
-
     /// Enable or disable Stage 1 prefix framing (`Delta16`, benchmark ablation only).
     #[cfg(feature = "ablation")]
     #[doc(hidden)]
@@ -362,11 +330,6 @@ impl CodecConfig {
     }
 
     #[inline]
-    pub(crate) const fn allow_whole_dictionary(&self) -> bool {
-        self.whole_dictionary
-    }
-
-    #[inline]
     pub(crate) const fn force_whole_dictionary(&self) -> bool {
         #[cfg(feature = "ablation")]
         {
@@ -457,11 +420,15 @@ const SYMBOLS_MAX_DEFAULT: u16 = 4096;
 /// Default [`CodecConfig::train_rounds`].
 const TRAIN_ROUNDS_DEFAULT: u8 = 4;
 
-/// Zero bytes appended to every in-memory residual payload (`Symbol`, `Raw`, and radix packed
-/// bytes) so row decoders can take fixed-width loads past a row's last payload byte. Checked
-/// against the widest such load at its use sites (`codecs/radix/decode.rs`,
-/// `codecs/symbol/decode.rs`).
-pub(crate) const RESIDUAL_PADDING_BYTES: usize = 32;
+/// Required wire-byte savings percentage for prefixed/indirect modes over `Direct`.
+pub(crate) const INDIRECTION_MARGIN_PERCENT: usize = 3;
+
+/// Required wire-byte savings percentage for `U12` over `U8`.
+pub(crate) const U12_MARGIN_PERCENT: usize = 3;
+
+/// Required wire-byte savings percentage for compressing a `WholeDictionary`'s embedded
+/// dictionary page over zero-copy `Direct + Raw` to justify dictionary decode indirection.
+pub(crate) const ANCHOR_COMPACT_MARGIN_PERCENT: usize = 12;
 
 /// Maximum byte length of any single slice fed into the `SymbolTable` pair-merge trainer.
 ///
@@ -569,9 +536,9 @@ mod tests {
             (
                 cfg.symbols_max(),
                 cfg.train_rounds(),
-                cfg.indirection_margin_percent(),
-                cfg.u12_margin_percent(),
-                cfg.anchor_compact_margin_percent(),
+                super::INDIRECTION_MARGIN_PERCENT,
+                super::U12_MARGIN_PERCENT,
+                super::ANCHOR_COMPACT_MARGIN_PERCENT,
             ),
             (4096, 4, 3, 3, 12)
         );
@@ -592,7 +559,7 @@ mod ablation_tests {
                 _ => b"ap-south-1".as_slice(),
             })
             .collect();
-        let no_wd = CodecConfig::default().with_whole_dictionary_enabled(false);
+        let no_wd = CodecConfig::default().with_whole_dictionary(false);
         let enum_block = FrseCodec::with_config(no_wd)
             .encode(&enums)
             .expect("encode");

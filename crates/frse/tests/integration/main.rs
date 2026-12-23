@@ -85,13 +85,21 @@ pub(crate) fn bit_is_set(bitmap: &[u64], row_idx: usize) -> bool {
     ((bitmap[row_idx >> 6] >> (row_idx & 63)) & 1) != 0
 }
 
-/// Standard 3-tier codec configurations exercised by roundtrip and wire-safety tests.
+/// Standard codec configurations exercised by roundtrip and wire-safety tests (3 tiers under
+/// `ablation`, or the single default configuration otherwise to avoid redundant triple runs).
+#[cfg(feature = "ablation")]
 pub(crate) fn test_configs() -> [frse::CodecConfig; 3] {
     [
         test_config(256, 2),
         test_config(1024, 3),
         test_config(4096, 4),
     ]
+}
+
+/// Standard codec configuration exercised by roundtrip and wire-safety tests without `ablation`.
+#[cfg(not(feature = "ablation"))]
+pub(crate) fn test_configs() -> [frse::CodecConfig; 1] {
+    [frse::CodecConfig::default()]
 }
 
 /// Deterministic Knuth LCG PRNG for integration test fixtures.

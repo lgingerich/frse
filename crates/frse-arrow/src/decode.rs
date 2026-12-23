@@ -289,7 +289,7 @@ fn assert_byte_view_invariants(raw_views: &[u128], buffers: &[Buffer]) {
 
 /// Build a `StringViewArray` or `BinaryViewArray` from views and buffers already validated by
 /// this module (`VALIDATE_UTF8 = true` for `StringViewType`).
-#[allow(
+#[expect(
     unsafe_code,
     reason = "single-pass validation avoids arrow-array's per-row O(N) view re-validation in try_new"
 )]
@@ -510,7 +510,7 @@ impl ArrowByteOffset for i64 {
 /// Build a `StringArray`, `LargeStringArray`, `BinaryArray`, or `LargeBinaryArray` from buffers
 /// whose offsets, nulls, and (for UTF-8 types) UTF-8 validity were already validated by this
 /// module.
-#[allow(
+#[expect(
     unsafe_code,
     reason = "single-pass simdutf8/ASCII validation (or O(|dict|) WholeDictionary validation) avoids scalar std::str::from_utf8 and redundant offset/null re-checks in GenericByteArray::try_new"
 )]

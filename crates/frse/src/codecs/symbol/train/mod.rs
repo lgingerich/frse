@@ -370,7 +370,7 @@ fn build_schedule(scan: &ByteScan, options: &TrainOptions<'_>) -> StageSchedule 
         .map(|word| word.count_ones() as usize)
         .sum();
     let symbols_max = usize::from(options.config.symbols_max());
-    let margin_percent = options.config.u12_margin_percent();
+    let margin_percent = crate::config::U12_MARGIN_PERCENT;
     let u12_floor = u12_wire_floor(
         projected_raw,
         projected_valid_nonempty,

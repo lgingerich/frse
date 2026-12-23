@@ -1117,11 +1117,12 @@ fn emit_whole_dict_page_appending(
         let emitted =
             encode_framed_appending(&dict_rows, &dict_config, FLAG_SORTED_UNIQUE, scratch, out)?;
         let compact_len = out.len() - start;
-        let compact_max_pct = 100 - config.anchor_compact_margin_percent();
-        let page_savings_ok = flat_page_len.saturating_sub(compact_len) * 100
-            >= flat_whole_page_len * config.indirection_margin_percent();
         if emitted.is_direct_raw
-            || (compact_len * 100 <= flat_page_len * compact_max_pct && page_savings_ok)
+            || wire_cost::whole_dict_compaction_beats_flat(
+                compact_len,
+                flat_page_len,
+                flat_whole_page_len,
+            )
         {
             return Ok(());
         }

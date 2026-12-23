@@ -33,6 +33,22 @@ const INDEXED_PACKED_DIR_ENTRY_BYTES: usize = 8;
 /// embedded `dict_page` instead of zero-copy `Direct + Raw`.
 pub(super) const COMPACT_ANCHOR_MIN_BYTES: usize = 512;
 
+/// Returns `true` iff a compacted `WholeDictionary` `dict_page` (`compact_dict_wire`) saves enough
+/// over zero-copy `Direct + Raw` (`flat_dict_wire`) on both the dictionary itself and the whole
+/// page (`flat_whole_page_wire`) to justify dictionary decode indirection.
+#[inline]
+#[must_use]
+pub(super) const fn whole_dict_compaction_beats_flat(
+    compact_dict_wire: usize,
+    flat_dict_wire: usize,
+    flat_whole_page_wire: usize,
+) -> bool {
+    let compact_max_pct = 100 - crate::config::ANCHOR_COMPACT_MARGIN_PERCENT;
+    let page_savings_ok = flat_dict_wire.saturating_sub(compact_dict_wire) * 100
+        >= flat_whole_page_wire * crate::config::INDIRECTION_MARGIN_PERCENT;
+    compact_dict_wire * 100 <= flat_dict_wire * compact_max_pct && page_savings_ok
+}
+
 /// Blocks below this estimated uncompressed byte volume cap `SymbolTable::train` rounds to 2 via
 /// [`effective_block_config`].
 pub(super) const SMALL_BLOCK_BYTES_MAX: usize = 16 * 1024;
