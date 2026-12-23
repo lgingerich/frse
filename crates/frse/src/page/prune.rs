@@ -6,17 +6,11 @@ use std::ops::Bound;
 use super::decode::PageDecoder;
 use super::layout::ResidualLayout;
 use super::pattern::{LikeLenBounds, eval_like_prune};
-use super::repr::{
-    FramedPage, FrsePage, GroupLens, PageKind, PageValidity, ParsedRadixMeta, RawPayloadView,
-    WholeDictPage,
-};
+use super::repr::{FramedPage, FrsePage, PageKind, PageValidity, ParsedRadixMeta, WholeDictPage};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
-use crate::codecs::symbol::{SymbolTable, SymbolWidth, read_u12_token};
-use crate::util::bytes::{
-    ByteMask, is_empty_range, next_prefix_upper_bound, strip_prefix_from_bounds,
-};
-use crate::util::wire::PACKED_GROUP_SIZE;
+use crate::codecs::symbol::SymbolTable;
+use crate::util::bytes::{ByteMask, is_empty_range, strip_prefix_from_bounds};
 
 /// Strictly `O(1)` / `O(log D)` non-materializing pruning view returned by [`FrsePage::prune`].
 ///
@@ -450,12 +444,12 @@ fn framed_might_contain_range(
         {
             return true;
         }
-        if !prefix_domain_overlaps_range(cp, lower, upper) {
-            return false;
-        }
         let Some(stripped) = strip_prefix_from_bounds(cp, lower, upper) else {
             return false;
         };
+        if is_empty_range(stripped.0, stripped.1) {
+            return false;
+        }
         stripped
     } else {
         (lower, upper)
@@ -548,28 +542,6 @@ fn clean_radix_body_matches(
             b.is_empty() || skeleton.matches_row(b, alphabet)
         }
     })
-}
-
-/// True iff the set of all strings starting with non-empty `prefix` (`[prefix, next_prefix_ub)`)
-/// has non-empty intersection with `(lower, upper)`.
-fn prefix_domain_overlaps_range(prefix: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
-    let upper_ok = match upper {
-        Bound::Unbounded => true,
-        Bound::Included(hi) => prefix <= hi,
-        Bound::Excluded(hi) => prefix < hi,
-    };
-    if !upper_ok {
-        return false;
-    }
-    let mut ub_buf = Vec::new();
-    let Some(hi_cp) = next_prefix_upper_bound(prefix, &mut ub_buf) else {
-        // `prefix` is all `0xFF` bytes: strings starting with `prefix` are unbounded above.
-        return true;
-    };
-    match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) | Bound::Excluded(lo) => lo < hi_cp,
-    }
 }
 
 fn bounds_overlap_min_max(
@@ -685,52 +657,6 @@ impl MinMaxTracker {
     }
 
     #[inline]
-    fn finish_with_prefix(
-        self,
-        cp: &[u8],
-        has_empty_row: bool,
-        has_cp_only: bool,
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
-        if !self.has_any && !has_empty_row && !has_cp_only {
-            return None;
-        }
-        if cp.is_empty() {
-            let min = if has_empty_row || has_cp_only {
-                Vec::new()
-            } else {
-                self.min_val
-            };
-            let max = if self.has_any {
-                self.max_val
-            } else {
-                Vec::new()
-            };
-            return Some((min, max));
-        }
-        let prepend = |body: Vec<u8>| -> Vec<u8> {
-            let mut out = Vec::with_capacity(cp.len() + body.len());
-            out.extend_from_slice(cp);
-            out.extend_from_slice(&body);
-            out
-        };
-        let min = if has_empty_row {
-            Vec::new()
-        } else if has_cp_only {
-            cp.to_vec()
-        } else {
-            prepend(self.min_val)
-        };
-        let max = if self.has_any {
-            prepend(self.max_val)
-        } else if has_cp_only {
-            cp.to_vec()
-        } else {
-            Vec::new()
-        };
-        Some((min, max))
-    }
-
-    #[inline]
     fn into_pair(self) -> Option<(Vec<u8>, Vec<u8>)> {
         self.has_any.then_some((self.min_val, self.max_val))
     }
@@ -748,23 +674,7 @@ pub(super) fn compute_min_max(page: FrsePage<'_>) -> Option<(Vec<u8>, Vec<u8>)> 
         PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
             Some((Vec::new(), Vec::new()))
         }
-        PageKind::Framed(fp) => {
-            if fp.layout.delta16_prefix_lens().is_none() {
-                match fp.layout.residuals {
-                    ResidualLayout::Raw { payload } => {
-                        return compute_min_max_direct_raw(fp, payload);
-                    }
-                    ResidualLayout::Symbol {
-                        symbol_table,
-                        payload,
-                    } => {
-                        return compute_min_max_direct_symbol(fp, symbol_table, payload);
-                    }
-                    _ => {}
-                }
-            }
-            compute_min_max_framed_fallback(page, row_count)
-        }
+        PageKind::Framed(_) => compute_min_max_framed_fallback(page, row_count),
     }
 }
 
@@ -822,181 +732,6 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
         .row(max_id, &mut max_val)
         .expect("validated WholeDictionary max_id is in bounds");
     Some((min_val, max_val))
-}
-
-fn compute_min_max_direct_raw(
-    fp: FramedPage<'_>,
-    payload: super::layout::SectionSpan,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let row_count = fp.num_rows() as usize;
-    let row_lens = fp.row_lens().expect("validated Direct+Raw ROW_LENS");
-    let raw_view = fp.raw_view(payload).expect("validated Direct+Raw payload");
-    let cp = fp.const_prefix();
-    let validity = fp.validity();
-    let mut tracker = MinMaxTracker::new();
-    let mut has_empty_row = false;
-    let mut has_cp_only = false;
-
-    if cp.is_empty()
-        && let Some(clen) = row_lens.constant_value()
-    {
-        let stride = clen as usize;
-        if stride == 0 {
-            return Some((Vec::new(), Vec::new()));
-        }
-        if matches!(validity, PageValidity::AllValid) {
-            for slice in raw_view.data.chunks_exact(stride).take(row_count) {
-                tracker.update(slice);
-            }
-        } else {
-            let num_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
-            for g in 0..num_groups {
-                let mut mask = validity.word(g, row_count);
-                let base = g * PACKED_GROUP_SIZE;
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let off = (base + lane) * stride;
-                    tracker.update(&raw_view.data[off..off + stride]);
-                }
-            }
-        }
-        return tracker.into_pair();
-    }
-
-    let mut gbuf = GroupLens::new();
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    for g in 0..row_lens.group_count() {
-        let mut mask = validity.word(g, row_count);
-        if mask == 0 {
-            continue;
-        }
-        let _ = raw_view.unpack_group_offsets(g, row_lens, None, &mut gbuf, &mut raw_offs);
-        while mask != 0 {
-            let lane = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let start = raw_offs[lane];
-            let end = raw_offs[lane + 1];
-            if start == end {
-                if gbuf.rlens[lane] == 0 {
-                    has_empty_row = true;
-                } else {
-                    has_cp_only = true;
-                }
-            } else {
-                tracker.update(&raw_view.data[start..end]);
-            }
-        }
-    }
-    tracker.finish_with_prefix(cp, has_empty_row, has_cp_only)
-}
-
-#[inline(always)]
-fn tok0_strictly_between(
-    table: &SymbolTable,
-    is_u8: bool,
-    stream: &[u8],
-    tstart: usize,
-    tracker: &MinMaxTracker,
-) -> bool {
-    let tok0 = if is_u8 {
-        usize::from(stream[tstart])
-    } else {
-        read_u12_token(stream, tstart)
-    };
-    let p = table.any_phrase(tok0);
-    // Hot per-row min/max filter: debug-only guard for non-empty tracker bounds and phrase.
-    debug_assert!(
-        tracker.has_any
-            && !tracker.min_val.is_empty()
-            && !tracker.max_val.is_empty()
-            && !p.is_empty(),
-        "tok0_strictly_between requires non-empty tracker bounds and phrase"
-    );
-    let b0 = p[0];
-    if b0 > tracker.min_val[0] && b0 < tracker.max_val[0] {
-        return true;
-    }
-    let min_check = p.len().min(tracker.min_val.len());
-    let max_check = p.len().min(tracker.max_val.len());
-    p[..min_check] > tracker.min_val[..min_check] && p[..max_check] < tracker.max_val[..max_check]
-}
-
-fn compute_min_max_direct_symbol(
-    fp: FramedPage<'_>,
-    symbol_table: super::layout::SectionSpan,
-    payload: super::layout::SectionSpan,
-) -> Option<(Vec<u8>, Vec<u8>)> {
-    let row_count = fp.num_rows() as usize;
-    let row_lens = fp.row_lens().expect("validated Direct+Symbol ROW_LENS");
-    let sym_view = fp
-        .symbol_view(payload)
-        .expect("validated Direct+Symbol RESIDUALS");
-    let cp = fp.const_prefix();
-    let cp_len = fp.cp_len();
-    let cp_allows_empty = fp.layout.header.const_prefix_allows_empty();
-    let validity = fp.validity();
-
-    fp.with_symbol_table(symbol_table, |table| {
-        let is_u8 = matches!(table.width(), SymbolWidth::U8);
-        let stream = sym_view.stream;
-        let mut tracker = MinMaxTracker::new();
-        let mut has_empty_row = false;
-        let mut has_cp_only = false;
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        let mut rlens = [0u32; PACKED_GROUP_SIZE];
-        let mut row_buf = Vec::new();
-
-        for group_idx in 0..sym_view.tok_index.group_count() {
-            let mut mask = validity.word(group_idx, row_count);
-            if mask == 0 {
-                continue;
-            }
-            let _ = sym_view.unpack_group_tok_offsets(group_idx, &mut tok_offs);
-            let mut rlens_unpacked = false;
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let tok_start = tok_offs[lane];
-                let tok_end = tok_offs[lane + 1];
-                if tok_start == tok_end {
-                    match (cp.is_empty(), cp_allows_empty) {
-                        (true, _) => has_empty_row = true,
-                        (false, false) => has_cp_only = true,
-                        (false, true) => {
-                            if !rlens_unpacked {
-                                let _ = row_lens.unpack_group(group_idx, &mut rlens);
-                                rlens_unpacked = true;
-                            }
-                            has_empty_row |= rlens[lane] == 0;
-                            has_cp_only |= rlens[lane] != 0;
-                        }
-                    }
-                    continue;
-                }
-                if tracker.has_any
-                    && tok0_strictly_between(table, is_u8, stream, tok_start, &tracker)
-                {
-                    continue;
-                }
-                if !rlens_unpacked {
-                    let _ = row_lens.unpack_group(group_idx, &mut rlens);
-                    rlens_unpacked = true;
-                }
-                let body_len = RawPayloadView::row_res_len(rlens[lane], cp_len, 0);
-                if row_buf.len() < body_len {
-                    row_buf.resize(body_len, 0);
-                }
-                let written = table.decode_random_access_tokens(
-                    stream,
-                    tok_start..tok_end,
-                    &mut row_buf[..body_len],
-                );
-                tracker.update(&row_buf[..written]);
-            }
-        }
-        tracker.finish_with_prefix(cp, has_empty_row, has_cp_only)
-    })
 }
 
 fn compute_min_max_framed_fallback(

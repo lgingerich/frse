@@ -101,6 +101,24 @@ impl FramingCost {
         checksum_len: 0,
     };
 
+    fn for_source<'a>(rows: &dyn RowSource<'a>, config: &CodecConfig) -> Self {
+        let row_count = rows.len();
+        let null_count = rows.null_count();
+        let validity_len = if config.store_validity() && null_count > 0 && null_count < row_count {
+            match rows.validity_bitmap() {
+                Some(bitmap) => crate::util::bitmap::encoded_validity_wire_len(bitmap, row_count),
+                None => wire_cost::validity_wire_len(row_count, null_count, true),
+            }
+        } else {
+            0
+        };
+        Self {
+            has_validity: validity_len > 0,
+            validity_len,
+            checksum_len: wire_cost::checksum_wire_len(config.checksum()),
+        }
+    }
+
     fn total_for_sections(self, section_count: usize) -> u64 {
         (wire_cost::header_and_dir_wire_len(section_count) + self.validity_len + self.checksum_len)
             as u64
@@ -143,6 +161,29 @@ fn direct_raw_estimate(
     }
 }
 
+fn estimate_radix_fast(
+    sample: &AnchorSample<'_>,
+    radix: super::plan::Tier1RadixEstimate,
+    framing: FramingCost,
+) -> SizeEstimate {
+    let section_count = wire_cost::framed_section_count(FramedSectionSpec {
+        anchor_mode: radix.anchor_mode,
+        residual_mode: radix.residual_mode,
+        row_count: narrow(sample.row_count()),
+        prefix: FramedPrefixSpec::from_bool(radix.has_const_prefix),
+        has_validity_section: framing.has_validity,
+        has_exceptions: radix.has_exceptions,
+        has_raw_payload: false,
+    });
+    SizeEstimate {
+        estimated_bytes: framing.total_for_sections(section_count)
+            + sample.estimated_row_lens_wire() as u64
+            + radix.payload_and_aux_wire_bytes,
+        anchor_mode: radix.anchor_mode,
+        residual_mode: radix.residual_mode,
+    }
+}
+
 /// Estimate the compressed wire size and winning modes for `rows` using `encode_sample`.
 #[inline(never)]
 pub(super) fn estimate_source<'a>(
@@ -157,22 +198,8 @@ pub(super) fn estimate_source<'a>(
     ) -> Result<(), FrseError>,
 ) -> SizeEstimate {
     let row_count = rows.len();
-    let null_count = rows.null_count();
-    let validity_len = if config.store_validity() && null_count > 0 && null_count < row_count {
-        match rows.validity_bitmap() {
-            Some(bitmap) => crate::util::bitmap::encoded_validity_wire_len(bitmap, row_count),
-            None => wire_cost::validity_wire_len(row_count, null_count, true),
-        }
-    } else {
-        0
-    };
-    let framing = FramingCost {
-        has_validity: validity_len > 0,
-        validity_len,
-        checksum_len: wire_cost::checksum_wire_len(config.checksum()),
-    };
-
-    if null_count == row_count {
+    let framing = FramingCost::for_source(rows, config);
+    if rows.null_count() == row_count {
         return empty_estimate(
             row_count,
             FramingCost {
@@ -218,22 +245,7 @@ pub(super) fn estimate_source<'a>(
             &mut encode_sample,
         ),
         BlockPlan::Framed(FramedPlan::RadixFast(radix)) => {
-            let section_count = wire_cost::framed_section_count(FramedSectionSpec {
-                anchor_mode: radix.anchor_mode,
-                residual_mode: radix.residual_mode,
-                row_count: narrow(row_count),
-                prefix: FramedPrefixSpec::from_bool(radix.has_const_prefix),
-                has_validity_section: framing.has_validity,
-                has_exceptions: radix.has_exceptions,
-                has_raw_payload: false,
-            });
-            SizeEstimate {
-                estimated_bytes: framing.total_for_sections(section_count)
-                    + sample.estimated_row_lens_wire() as u64
-                    + radix.payload_and_aux_wire_bytes,
-                anchor_mode: radix.anchor_mode,
-                residual_mode: radix.residual_mode,
-            }
+            estimate_radix_fast(&sample, radix, framing)
         }
         BlockPlan::Framed(FramedPlan::Direct { .. } | FramedPlan::Delta16 { .. }) => {
             estimate_framed_sample(
