@@ -13,14 +13,17 @@
 
 mod framed;
 mod gather;
-mod pinned;
 mod single_row;
 #[cfg(test)]
 mod tests;
 mod views;
 mod whole_dict;
 
-pub use pinned::FrsePinnedPage;
+/// Reusable decoder handle over a borrowed [`FrsePage`].
+///
+/// Created via [`FrsePage::into_pinned`]. Alias for [`PageDecoder`], which caches unpacked
+/// `SymbolTable` and `RadixExceptions` metadata in a per-thread LRU cache.
+pub type FrsePinnedPage<'a> = PageDecoder<'a>;
 
 use std::ops::Range;
 
@@ -30,8 +33,7 @@ pub(in crate::page) use framed::{
 };
 pub(in crate::page) use gather::decode_indices_framed;
 use gather::{
-    checked_next_offset, collect_tile_ids, compact_masked_tile, count_tile_mask_bits,
-    decode_indices_whole_dict,
+    checked_next_offset, collect_tile_ids, compact_masked_tile, decode_indices_whole_dict,
 };
 pub(in crate::page) use single_row::decode_framed_row_from_group;
 use single_row::decode_framed_valid_row;
@@ -54,11 +56,10 @@ use crate::codecs::mini_block::IdRangeRun;
 use crate::errors::FrseError;
 use crate::util::bitmap::{
     BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, extract_validity_range,
-    is_valid_bit, word_tail_mask,
+    word_tail_mask,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::slop::{SIMD_SLOP, with_slop_vec};
-use crate::util::wire::PACKED_GROUP_SIZE;
 use crate::util::{narrow, u64_to_usize};
 
 /// Zero-copy decoding view returned by [`FrsePage::decode`].
@@ -71,6 +72,13 @@ impl<'a> PageDecoder<'a> {
     #[inline(always)]
     pub(super) const fn new(page: FrsePage<'a>) -> Self {
         Self { page }
+    }
+
+    /// Borrow the underlying [`FrsePage`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn page(&self) -> FrsePage<'a> {
+        self.page
     }
 
     /// Decode the entire page sequentially into reusable `output` and `row_offsets`.
@@ -526,9 +534,10 @@ impl<'a> PageDecoder<'a> {
             return Ok(MaskRangePlan::Tiled(fp, selected_count));
         }
         let mut selected_ids = Vec::with_capacity(selected_count);
-        for bit_idx in MaskBitIter::new(selection_mask, range_len) {
+        let _ = for_each_mask_bit(selection_mask, range_len, |bit_idx| {
             selected_ids.push(range.start + narrow::<u32, _>(bit_idx));
-        }
+            Ok(())
+        });
         Ok(MaskRangePlan::Sparse(selected_ids))
     }
 
@@ -890,7 +899,11 @@ impl<'a> PageDecoder<'a> {
             self.page.page_validity(),
             row_ids.len(),
             output,
-            row_ids.iter().map(|&id| id as usize),
+            |packer| {
+                for &id in row_ids {
+                    packer.push(id as usize);
+                }
+            },
         ))
     }
 
@@ -909,7 +922,12 @@ impl<'a> PageDecoder<'a> {
             self.page.page_validity(),
             selected_count,
             output,
-            MaskBitIter::new(selection_mask, row_count),
+            |packer| {
+                let _ = for_each_mask_bit(selection_mask, row_count, |bit| {
+                    packer.push(bit);
+                    Ok(())
+                });
+            },
         ))
     }
 
@@ -1217,17 +1235,16 @@ impl WholeDictView<'_> {
             return;
         }
         if let Some(flat) = self.flat {
-            let mut len_buf = [0u32; PACKED_GROUP_SIZE];
             let mut byte_pos = 0usize;
-            for g in 0..flat.lens.group_count() {
-                let base = narrow::<u32, _>(g * PACKED_GROUP_SIZE);
-                let glen = flat.lens.unpack_group(g, &mut len_buf);
-                for (lane, &len) in len_buf[..glen].iter().enumerate() {
+            let mut id = 0u32;
+            for_each_packed_range_chunk(flat.lens, 0..count as usize, |chunk| {
+                for &len in chunk {
                     let end = byte_pos + len as usize;
-                    visit(base + narrow::<u32, _>(lane), &flat.data[byte_pos..end]);
+                    visit(id, &flat.data[byte_pos..end]);
                     byte_pos = end;
+                    id += 1;
                 }
-            }
+            });
             return;
         }
         let mut data = Vec::new();
@@ -1253,6 +1270,97 @@ pub(in crate::page) struct RangeOut<'a> {
     pub(in crate::page) output: &'a mut [u8],
     pub(in crate::page) row_offsets: &'a mut [u32],
 }
+
+pub(in crate::page) enum RadixRegs<S: fearless_simd::Simd> {
+    Nibble16(crate::codecs::radix::NibbleSimdRegisters<S>),
+    SkeletonNibble16Fast {
+        nibble: crate::codecs::radix::NibbleSimdRegisters<S>,
+        skel: crate::codecs::radix::SkeletonSimdRegisters<S>,
+    },
+    SkeletonNibble16General(crate::codecs::radix::NibbleSimdRegisters<S>),
+    Radix64(crate::codecs::radix::Radix64SimdRegisters<S>),
+}
+
+impl<S: fearless_simd::Simd> RadixRegs<S> {
+    #[inline(always)]
+    pub(in crate::page) fn load(simd: S, meta: &super::repr::ParsedRadixMeta) -> Self {
+        use crate::codecs::radix::{
+            NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters,
+        };
+        match meta {
+            super::repr::ParsedRadixMeta::Nibble16 { alphabet } => {
+                Self::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
+            }
+            super::repr::ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
+                let nibble = NibbleSimdRegisters::load(simd, alphabet);
+                let skel = SkeletonSimdRegisters::load(simd, skeleton);
+                if skel.uses_fast_path() {
+                    Self::SkeletonNibble16Fast { nibble, skel }
+                } else {
+                    Self::SkeletonNibble16General(nibble)
+                }
+            }
+            super::repr::ParsedRadixMeta::Radix64 { alphabet } => {
+                Self::Radix64(Radix64SimdRegisters::load(simd, alphabet))
+            }
+        }
+    }
+}
+
+/// Dispatch a monomorphized SIMD row-decode closure for `(regs, meta)` without trait/visitor
+/// boilerplate.
+macro_rules! dispatch_radix_kernel {
+    ($simd:expr, $regs:expr, $meta:expr, |$decode:ident| $body:expr) => {
+        match ($regs, $meta) {
+            (&$crate::page::decode::RadixRegs::Nibble16(nibble), _) => {
+                let $decode = move |packed: &[u8], _plen: usize, res_len: usize, dst: &mut [u8]| {
+                    $crate::codecs::radix::decode_nibble16_simd(
+                        $simd, packed, res_len, nibble, dst,
+                    );
+                };
+                $body
+            }
+            (
+                &$crate::page::decode::RadixRegs::Radix64(r64),
+                $crate::page::repr::ParsedRadixMeta::Radix64 { alphabet },
+            ) => {
+                let $decode = move |packed: &[u8], plen: usize, res_len: usize, dst: &mut [u8]| {
+                    $crate::codecs::radix::decode_radix64_simd(
+                        packed,
+                        0..plen,
+                        res_len,
+                        r64,
+                        alphabet,
+                        dst,
+                    );
+                };
+                $body
+            }
+            (
+                &$crate::page::decode::RadixRegs::SkeletonNibble16Fast { nibble, skel },
+                $crate::page::repr::ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode =
+                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
+                        skeleton.decode_fast_simd($simd, packed, nibble, skel, dst);
+                    };
+                $body
+            }
+            (
+                &$crate::page::decode::RadixRegs::SkeletonNibble16General(nibble),
+                $crate::page::repr::ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
+            ) => {
+                let $decode =
+                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
+                        skeleton.decode_simd($simd, packed, nibble, dst);
+                    };
+                $body
+            }
+            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
+        }
+    };
+}
+pub(super) use dispatch_radix_kernel;
 
 const MASK_TILE_WORDS: usize = 4;
 const MASK_TILE_ROWS: usize = MASK_TILE_WORDS * BITMAP_WORD_BITS;
@@ -1303,7 +1411,7 @@ fn for_each_mask_tile(
         let tile_word_start = tile_rel >> BITMAP_WORD_SHIFT;
         let tile_words = tile_row_count.div_ceil(BITMAP_WORD_BITS);
         let tile_mask = &selection_mask[tile_word_start..tile_word_start + tile_words];
-        let tile_sel = count_tile_mask_bits(tile_mask, tile_row_count);
+        let (tile_sel, _) = count_mask_bits(tile_mask, tile_row_count)?;
         if tile_sel > 0 {
             let tile_start = range.start + narrow::<u32, _>(tile_rel);
             let tile_end = tile_start + narrow::<u32, _>(tile_row_count);
@@ -1364,62 +1472,38 @@ fn count_mask_bits(selection_mask: &[u64], row_count: usize) -> Result<(usize, b
     }
     let mut all_selected = true;
     let mut selected_count = 0usize;
-    for (word_idx, &word) in selection_mask.iter().take(required_words).enumerate() {
+    for (word_idx, &word) in selection_mask[..required_words].iter().enumerate() {
         let count = (row_count - word_idx * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
         let tail = word_tail_mask(count);
         let masked = word & tail;
-        if masked != tail {
-            all_selected = false;
-        }
+        all_selected &= masked == tail;
         selected_count += masked.count_ones() as usize;
     }
     Ok((selected_count, all_selected))
 }
 
-struct MaskBitIter<'a> {
-    mask: &'a [u64],
-    word_idx: u32,
-    required_words: u32,
-    row_count: u32,
-    bits: u64,
-}
-
-impl<'a> MaskBitIter<'a> {
-    #[inline]
-    fn new(mask: &'a [u64], row_count: usize) -> Self {
-        let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
-        assert!(
-            mask.len() >= required_words,
-            "selection_mask shorter than required_words"
-        );
-        Self {
-            mask,
-            word_idx: 0,
-            required_words: narrow(required_words),
-            row_count: narrow(row_count),
-            bits: 0,
+#[inline(always)]
+pub(super) fn for_each_mask_bit(
+    mask: &[u64],
+    row_count: usize,
+    mut visit: impl FnMut(usize) -> Result<(), FrseError>,
+) -> Result<(), FrseError> {
+    let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
+    assert!(
+        mask.len() >= required_words,
+        "selection_mask shorter than required_words"
+    );
+    for (w, &word) in mask[..required_words].iter().enumerate() {
+        let word_base = w * BITMAP_WORD_BITS;
+        let bits = (row_count - word_base).min(BITMAP_WORD_BITS);
+        let mut m = word & word_tail_mask(bits);
+        while m != 0 {
+            let lane = m.trailing_zeros() as usize;
+            m &= m - 1;
+            visit(word_base + lane)?;
         }
     }
-}
-
-impl Iterator for MaskBitIter<'_> {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        while self.bits == 0 {
-            if self.word_idx >= self.required_words {
-                return None;
-            }
-            let w = self.word_idx as usize;
-            let count = (self.row_count as usize - w * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-            self.bits = self.mask[w] & word_tail_mask(count);
-            self.word_idx += 1;
-        }
-        let bit = self.bits.trailing_zeros() as usize;
-        self.bits &= self.bits - 1;
-        Some((self.word_idx as usize - 1) * BITMAP_WORD_BITS + bit)
-    }
+    Ok(())
 }
 
 /// Fast byte-aligned / `u64`-shifted contiguous validity slice copy (avoids 1-bit-at-a-time
@@ -1435,29 +1519,20 @@ fn pack_validity_range(
     if count == 0 {
         return false;
     }
-    match validity {
-        PageValidity::AllValid => false,
+    let valid_count = match validity {
+        PageValidity::AllValid => return false,
         PageValidity::AllNull => {
             output.resize(count.div_ceil(8), 0);
-            true
+            return true;
         }
-        PageValidity::Bitmap(src) => {
-            let valid_count = extract_validity_range(src, range.start, count, output);
-            let any_null = valid_count < count as u64;
-            if !any_null {
-                output.clear();
-            }
-            any_null
-        }
-        PageValidity::Folded(fv) => {
-            let valid_count = fv.extract_range(range.start, count, output);
-            let any_null = valid_count < count as u64;
-            if !any_null {
-                output.clear();
-            }
-            any_null
-        }
+        PageValidity::Bitmap(src) => extract_validity_range(src, range.start, count, output),
+        PageValidity::Folded(fv) => fv.extract_range(range.start, count, output),
+    };
+    let any_null = valid_count < count as u64;
+    if !any_null {
+        output.clear();
     }
+    any_null
 }
 
 enum MaskRangePlan<'a> {
@@ -1467,26 +1542,24 @@ enum MaskRangePlan<'a> {
     Sparse(Vec<u32>),
 }
 
-#[inline(always)]
-fn pack_validity_bits_with(
-    count: usize,
-    output: &mut Vec<u8>,
-    row_ids: impl Iterator<Item = usize>,
-    is_valid: impl Fn(usize) -> bool,
-) -> bool {
-    output.resize(count.div_ceil(8), 0);
-    let mut any_null = false;
-    for (out_idx, row_idx) in row_ids.enumerate() {
-        if is_valid(row_idx) {
-            output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
+struct ValidityBitPacker<'a, 'b> {
+    validity: PageValidity<'a>,
+    output: &'b mut [u8],
+    out_idx: u64,
+    any_null: bool,
+}
+
+impl ValidityBitPacker<'_, '_> {
+    #[inline(always)]
+    fn push(&mut self, row_idx: usize) {
+        let out_idx = u64_to_usize(self.out_idx);
+        if self.validity.is_valid(row_idx) {
+            self.output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
         } else {
-            any_null = true;
+            self.any_null = true;
         }
+        self.out_idx += 1;
     }
-    if !any_null {
-        output.clear();
-    }
-    any_null
 }
 
 #[inline]
@@ -1494,7 +1567,7 @@ fn pack_validity_bits(
     validity: PageValidity<'_>,
     count: usize,
     output: &mut Vec<u8>,
-    row_ids: impl Iterator<Item = usize>,
+    for_each_id: impl FnOnce(&mut ValidityBitPacker<'_, '_>),
 ) -> bool {
     output.clear();
     if count == 0 {
@@ -1506,11 +1579,20 @@ fn pack_validity_bits(
             output.resize(count.div_ceil(8), 0);
             true
         }
-        PageValidity::Bitmap(src) => {
-            pack_validity_bits_with(count, output, row_ids, |r| is_valid_bit(Some(src), r))
-        }
-        PageValidity::Folded(fv) => {
-            pack_validity_bits_with(count, output, row_ids, |r| fv.is_valid(r))
+        PageValidity::Bitmap(_) | PageValidity::Folded(_) => {
+            output.resize(count.div_ceil(8), 0);
+            let mut packer = ValidityBitPacker {
+                validity,
+                output: output.as_mut_slice(),
+                out_idx: 0,
+                any_null: false,
+            };
+            for_each_id(&mut packer);
+            let any_null = packer.any_null;
+            if !any_null {
+                output.clear();
+            }
+            any_null
         }
     }
 }

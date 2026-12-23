@@ -3,18 +3,19 @@ use std::ops::Range;
 use fearless_simd::dispatch;
 
 use super::framed::{
-    Delta16SymSrc, FramedTileScratch, RadixRegs, decode_delta16_radix_tile,
+    Delta16SymSrc, FramedTileScratch, decode_delta16_radix_tile,
     decode_delta16_symbol_range_with_scratch, decode_direct_radix_const_len,
     decode_direct_radix_general_tile, decode_direct_row_lz_range, decode_direct_symbol_plain,
     decode_direct_symbol_prefixed,
 };
-use super::gather::{checked_next_offset, for_each_whole_dict_id};
-use super::single_row::{
-    GatherViewsSink, RowTargets, decode_framed_targets, make_german_view_padded,
-    make_inline_view_padded,
+use super::gather::{
+    checked_next_offset, collect_sparse_dict_ids_and_offsets, for_each_whole_dict_id,
+    precompute_gather_offsets,
 };
-use super::whole_dict::copy_flat_entry;
-use super::{PageDecoder, RangeOut};
+use super::single_row::{
+    RowTargets, decode_framed_targets, make_german_view_padded, make_inline_view_padded,
+};
+use super::{PageDecoder, RadixRegs, RangeOut, for_each_mask_bit};
 use crate::codecs::mini_block::{IdRangeRun, MiniBlockIdsView};
 use crate::codecs::symbol::{SymbolTable, SymbolWidth};
 use crate::errors::FrseError;
@@ -160,11 +161,9 @@ pub(super) fn compact_masked_tile_views(
     out_views: &mut Vec<u128>,
 ) -> Result<bool, FrseError> {
     let mut has_outlined = false;
-    let buf_shifted = u128::from(buffer_id) << 64;
-    super::gather::for_each_tile_mask_bit(tile_mask, tile_len, |local| {
+    for_each_mask_bit(tile_mask, tile_len, |local| {
         let s = tile_offs[local] as usize;
-        let e = tile_offs[local + 1] as usize;
-        let len = e - s;
+        let len = tile_offs[local + 1] as usize - s;
         if len == 0 {
             out_views.push(0u128);
             return Ok(());
@@ -180,21 +179,9 @@ pub(super) fn compact_masked_tile_views(
         }
         let dst_off = narrow::<u32, _>(output.len());
         let _ = checked_next_offset(output.len(), len)?;
-        output.extend_from_slice(&tile_data[s..e]);
-        let view = if len <= 12 {
-            make_inline_view_padded(tile_data, s, len)
-        } else {
-            has_outlined = true;
-            let prefix = u32::from_le_bytes(
-                *tile_data[s..]
-                    .first_chunk::<4>()
-                    .expect("outlined German-string row has len > 12 >= 4"),
-            );
-            u128::from(narrow::<u32, _>(len))
-                | (u128::from(prefix) << 32)
-                | buf_shifted
-                | (u128::from(dst_off) << 96)
-        };
+        output.extend_from_slice(&tile_data[s..s + len]);
+        let (view, outlined) = make_german_view_padded(tile_data, s, len, buffer_id, dst_off);
+        has_outlined |= outlined;
         out_views.push(view);
         Ok(())
     })?;
@@ -331,80 +318,9 @@ pub(super) struct IndicesViewsOut<'a> {
     pub(super) views: &'a mut Vec<u128>,
 }
 
-fn emit_sparse_flat_whole_dict_views(
-    validity: PageValidity<'_>,
-    ids_view: MiniBlockIdsView<'_>,
-    flat_bytes: &[u8],
-    dict_row_lens: IndexedPackedU32<'_>,
-    out: IndicesViewsOut<'_>,
-) -> Result<bool, FrseError> {
-    let mut total_bytes = 0usize;
-    let mut has_outlined = false;
-    for_each_whole_dict_id(validity, ids_view, out.row_ids, |did| {
-        if let Some(did) = did {
-            let len = dict_row_lens.value_at(did as usize) as usize;
-            has_outlined |= len > 12;
-            total_bytes = checked_next_offset(total_bytes, len)? as usize;
-        }
-        Ok(())
-    })?;
-    if total_bytes == 0 {
-        out.views.resize(out.row_ids.len(), 0u128);
-        return Ok(false);
-    }
-    if !has_outlined {
-        for_each_whole_dict_id(validity, ids_view, out.row_ids, |did| {
-            let view = match did {
-                Some(did) => {
-                    let (off, len) = dict_row_lens.offset_and_len_at(did as usize);
-                    if len == 0 {
-                        0u128
-                    } else {
-                        make_inline_view_padded(flat_bytes, off as usize, len as usize)
-                    }
-                }
-                None => 0u128,
-            };
-            out.views.push(view);
-            Ok(())
-        })?;
-        return Ok(false);
-    }
-    with_slop_vec(out.output, 0, total_bytes, |buf| {
-        let mut write_off = 0usize;
-        for_each_whole_dict_id(validity, ids_view, out.row_ids, |did| {
-            let view = match did {
-                Some(did) => {
-                    let (off, len) = dict_row_lens.offset_and_len_at(did as usize);
-                    let len = len as usize;
-                    if len == 0 {
-                        0u128
-                    } else {
-                        let _ =
-                            copy_flat_entry(flat_bytes, off as usize, len, buf, narrow(write_off));
-                        let (v, _) = make_german_view_padded(
-                            buf,
-                            write_off,
-                            len,
-                            out.buffer_id,
-                            narrow(write_off),
-                        );
-                        write_off += len;
-                        v
-                    }
-                }
-                None => 0u128,
-            };
-            out.views.push(view);
-            Ok(())
-        })
-    })?;
-    Ok(true)
-}
-
 /// Build power-of-two-padded German-string views (`u128`) for every entry in a flat (`Direct +
 /// Raw`) `WholeDictionary` `DICT_PAGE`, returning `Ok(true)` iff at least one entry has `len > 12`.
-pub(super) fn build_flat_dict_views(
+fn build_flat_dict_views(
     flat_bytes: &[u8],
     dict_row_lens: IndexedPackedU32<'_>,
     dict_count: usize,
@@ -448,17 +364,12 @@ pub(super) fn build_flat_dict_views(
     Ok(has_outlined)
 }
 
-/// Gather German-string views for `range` from power-of-two-padded `dict_views` using
-/// run-aware `MiniBlockIdsView::for_each_range_runs`.
-///
-/// If `buffer_id_patch != 0`, out-of-line views (`(view as u32) > 12`) have `buffer_id_patch`
-/// OR'd into bits `64..96`.
+/// Gather German-string views for `range` from power-of-two-padded `dict_views`.
 #[inline]
-pub(super) fn gather_dict_views_range(
+fn gather_dict_views_range(
     ids: MiniBlockIdsView<'_>,
     dict_views: &[u128],
     range: Range<usize>,
-    buffer_id_patch: u32,
     out_views: &mut Vec<u128>,
 ) {
     assert!(
@@ -466,40 +377,12 @@ pub(super) fn gather_dict_views_range(
         "dict_views length must be a power of two for bitmask indexing"
     );
     let mask = dict_views.len() - 1;
-    let buf_patch = u128::from(buffer_id_patch) << 64;
     ids.for_each_range_runs(range, |run| match run {
         IdRangeRun::Repeat { id, count } => {
-            let mut v = dict_views[(id as usize) & mask];
-            if buffer_id_patch != 0 && (v & 0xFFFF_FFFF) > 12 {
-                // `dict_views` carries `buffer_id == 0` when patching; debug-only on hot gather loop.
-                debug_assert_eq!(
-                    (v >> 64) & 0xFFFF_FFFF,
-                    0,
-                    "dict_views must have buffer_id == 0 when patching"
-                );
-                v |= buf_patch;
-            }
-            out_views.resize(out_views.len() + count, v);
+            out_views.resize(out_views.len() + count, dict_views[(id as usize) & mask]);
         }
         IdRangeRun::Slice(chunk) => {
-            if buffer_id_patch == 0 {
-                out_views.extend(chunk.iter().map(|&id| dict_views[(id as usize) & mask]));
-            } else {
-                out_views.extend(chunk.iter().map(|&id| {
-                    let v = dict_views[(id as usize) & mask];
-                    if (v & 0xFFFF_FFFF) > 12 {
-                        // `dict_views` carries `buffer_id == 0` when patching; debug-only on hot gather loop.
-                        debug_assert_eq!(
-                            (v >> 64) & 0xFFFF_FFFF,
-                            0,
-                            "dict_views must have buffer_id == 0 when patching"
-                        );
-                        v | buf_patch
-                    } else {
-                        v
-                    }
-                }));
-            }
+            out_views.extend(chunk.iter().map(|&id| dict_views[(id as usize) & mask]));
         }
     });
 }
@@ -507,12 +390,11 @@ pub(super) fn gather_dict_views_range(
 /// Gather German-string views for arbitrary `row_ids` from power-of-two-padded `dict_views`,
 /// returning `true` iff any emitted view is out-of-line (`len > 12`).
 #[inline]
-pub(super) fn gather_dict_views_indices(
+fn gather_dict_views_indices(
     validity: PageValidity<'_>,
     ids: MiniBlockIdsView<'_>,
     dict_views: &[u128],
     row_ids: &[u32],
-    buffer_id_patch: u32,
     out_views: &mut Vec<u128>,
 ) -> Result<bool, FrseError> {
     assert!(
@@ -520,24 +402,12 @@ pub(super) fn gather_dict_views_indices(
         "dict_views length must be a power of two for bitmask indexing"
     );
     let mask = dict_views.len() - 1;
-    let buf_patch = u128::from(buffer_id_patch) << 64;
     let mut has_outlined = false;
     for_each_whole_dict_id(validity, ids, row_ids, |did| {
         let view = match did {
             Some(did) => {
-                let mut v = dict_views[(did as usize) & mask];
-                if (v & 0xFFFF_FFFF) > 12 {
-                    has_outlined = true;
-                    if buffer_id_patch != 0 {
-                        // `dict_views` carries `buffer_id == 0` when patching; debug-only on hot gather loop.
-                        debug_assert_eq!(
-                            (v >> 64) & 0xFFFF_FFFF,
-                            0,
-                            "dict_views must have buffer_id == 0 when patching"
-                        );
-                        v |= buf_patch;
-                    }
-                }
+                let v = dict_views[(did as usize) & mask];
+                has_outlined |= (v & 0xFFFF_FFFF) > 12;
                 v
             }
             None => 0u128,
@@ -633,10 +503,48 @@ pub(super) fn try_decode_range_views_whole_dict_zero_exp(
     let r = range.start as usize..range.end as usize;
     let has_outlined = decode_whole_dict_views_with(wd, buffer_id, output, |dict_views| {
         out_views.reserve(range_len);
-        gather_dict_views_range(ids, dict_views, r, 0, out_views);
+        gather_dict_views_range(ids, dict_views, r, out_views);
         Ok(out_views.iter().any(|&v| (v & 0xFFFF_FFFF) > 12))
     })?;
     Ok(Some(has_outlined))
+}
+
+/// Shared hoisted gather-to-views kernel using `decode_framed_targets` (`RowTargets::Gather`)
+/// followed by `push_views_from_tile` while bytes are L1d-hot.
+fn gather_framed_views_with_offsets(
+    fp: FramedPage<'_>,
+    lens: IndexedPackedU32<'_>,
+    (row_ids, offsets): (&[u32], &[u32]),
+    (total_bytes, use_inline_only, base): (usize, bool, usize),
+    (buffer_id, output, out_views): (u32, &mut Vec<u8>, &mut Vec<u128>),
+) -> Result<(), FrseError> {
+    let plens = fp.delta16_prefix_lens()?;
+    let base_u32: u32 = narrow(base);
+    let mut run = |buf: &mut [u8]| -> Result<(), FrseError> {
+        decode_framed_targets(
+            fp,
+            lens,
+            plens,
+            RowTargets::Gather {
+                row_ids,
+                offsets,
+                output: buf,
+            },
+        )?;
+        let _ = push_views_from_tile(buf, offsets, &[], (base_u32, buffer_id), false, out_views);
+        Ok(())
+    };
+    if use_inline_only {
+        if total_bytes <= VIEW_TILE_MAX_BYTES {
+            let mut stack_buf = [0u8; VIEW_TILE_MAX_BYTES + SIMD_SLOP];
+            run(&mut stack_buf[..total_bytes + SIMD_SLOP])
+        } else {
+            let mut heap_buf = vec![0u8; total_bytes + SIMD_SLOP];
+            run(&mut heap_buf)
+        }
+    } else {
+        with_slop_vec(output, base, total_bytes, run)
+    }
 }
 
 pub(super) fn decode_indices_views_whole_dict(
@@ -658,36 +566,15 @@ pub(super) fn decode_indices_views_whole_dict(
     };
     if use_zero_exp {
         return decode_whole_dict_views_with(wd, out.buffer_id, out.output, |dict_views| {
-            gather_dict_views_indices(validity, ids_view, dict_views, out.row_ids, 0, out.views)
+            gather_dict_views_indices(validity, ids_view, dict_views, out.row_ids, out.views)
         });
     }
-    if let (Some(flat_bytes), _) = wd.flat_payload() {
-        return emit_sparse_flat_whole_dict_views(
-            validity,
-            ids_view,
-            flat_bytes,
-            wd.dict_row_lens()?,
-            out,
-        );
-    }
-    decode_indices_views_whole_dict_sparse_compressed(wd, validity, ids_view, out)
-}
-
-fn decode_indices_views_whole_dict_sparse_compressed(
-    wd: WholeDictPage<'_>,
-    validity: PageValidity<'_>,
-    ids_view: MiniBlockIdsView<'_>,
-    out: IndicesViewsOut<'_>,
-) -> Result<bool, FrseError> {
-    // Sparse compressed dictionary: hoist `decode_framed_targets` once over gathered dict IDs
-    // instead of re-opening `SymbolTable` / section views per row.
     let dict_fp = wd.dict_framed();
     let dict_row_lens = wd.dict_row_lens()?;
-    let dict_plens = dict_fp.delta16_prefix_lens()?;
     let mut dict_ids = Vec::with_capacity(out.row_ids.len());
     let mut offsets = Vec::with_capacity(out.row_ids.len() + 1);
     offsets.push(0u32);
-    let (pos, has_outlined) = super::gather::collect_sparse_dict_ids_and_offsets(
+    let (pos, has_outlined) = collect_sparse_dict_ids_and_offsets(
         validity,
         ids_view,
         dict_row_lens,
@@ -699,61 +586,14 @@ fn decode_indices_views_whole_dict_sparse_compressed(
         out.views.resize(out.row_ids.len(), 0u128);
         return Ok(false);
     }
-    let mut run = |buf: &mut [u8]| -> Result<(), FrseError> {
-        decode_framed_targets(
-            dict_fp,
-            dict_row_lens,
-            dict_plens,
-            RowTargets::Gather {
-                row_ids: &dict_ids,
-                offsets: &offsets,
-                output: &mut buf[..pos],
-            },
-        )?;
-        let _ = push_views_from_tile(buf, &offsets, &[], (0, out.buffer_id), false, out.views);
-        Ok(())
-    };
-    if !has_outlined {
-        let mut scratch = vec![0u8; pos + SIMD_SLOP];
-        run(&mut scratch)?;
-        return Ok(false);
-    }
-    with_slop_vec(out.output, 0, pos, run)?;
-    Ok(true)
-}
-
-pub(super) fn measure_gather_views(
-    validity: PageValidity<'_>,
-    lens: IndexedPackedU32<'_>,
-    row_ids: &[u32],
-) -> Result<(usize, bool), FrseError> {
-    if matches!(validity, PageValidity::AllValid)
-        && let Some(c) = lens.constant_value()
-    {
-        let total_u64 =
-            (row_ids.len() as u64)
-                .checked_mul(u64::from(c))
-                .ok_or(FrseError::OffsetOverflow {
-                    detail: "gathered output length exceeds u32::MAX",
-                })?;
-        let total = u32::try_from(total_u64).map_err(|_| FrseError::OffsetOverflow {
-            detail: "gathered output length exceeds u32::MAX",
-        })? as usize;
-        return Ok((total, c > 12));
-    }
-    let mut total = 0usize;
-    let mut has_outlined = false;
-    let mut cached_lens = super::single_row::GroupCachedLens::new(lens);
-    for &id in row_ids {
-        let row_idx = id as usize;
-        if !validity.is_valid(row_idx) {
-            continue;
-        }
-        let rlen = cached_lens.len_at(row_idx);
-        has_outlined |= rlen > 12;
-        total = checked_next_offset(total, rlen)? as usize;
-    }
-    Ok((total, has_outlined))
+    gather_framed_views_with_offsets(
+        dict_fp,
+        dict_row_lens,
+        (&dict_ids, &offsets),
+        (pos, !has_outlined, 0),
+        (out.buffer_id, out.output, out.views),
+    )?;
+    Ok(has_outlined)
 }
 
 #[derive(Clone, Copy)]
@@ -775,8 +615,10 @@ fn decode_indices_views_framed_impl(
         return Ok(false);
     }
     let lens = fp.row_lens()?;
-    let validity = fp.validity();
-    let (total_bytes, has_outlined) = measure_gather_views(validity, lens, out.row_ids)?;
+    let mut offsets = Vec::with_capacity(out.row_ids.len() + 1);
+    offsets.push(0u32);
+    let (total_bytes, has_outlined) =
+        precompute_gather_offsets(fp.validity(), lens, out.row_ids, 0, &mut offsets)?;
     if total_bytes == 0 {
         out.views.resize(out.views.len() + out.row_ids.len(), 0u128);
         return Ok(false);
@@ -793,48 +635,22 @@ fn decode_indices_views_framed_impl(
         }
         FramedGatherViewsMode::Append { inline_only: false } => false,
     };
-    let plens = fp.delta16_prefix_lens()?;
-    if use_inline_only {
-        decode_framed_targets(
-            fp,
-            lens,
-            plens,
-            RowTargets::GatherViews(GatherViewsSink {
-                validity,
-                lens,
-                row_ids: out.row_ids,
-                buffer_id: out.buffer_id,
-                base_offset: 0,
-                output: None,
-                out_views: out.views,
-            }),
-        )?;
-        return Ok(false);
-    }
     let base = match mode {
         FramedGatherViewsMode::Replace => 0,
+        FramedGatherViewsMode::Append { .. } if use_inline_only => 0,
         FramedGatherViewsMode::Append { .. } => {
             let base = out.output.len();
             let _ = checked_next_offset(base, total_bytes)?;
             base
         }
     };
-    with_slop_vec(out.output, base, total_bytes, |buf| {
-        decode_framed_targets(
-            fp,
-            lens,
-            plens,
-            RowTargets::GatherViews(GatherViewsSink {
-                validity,
-                lens,
-                row_ids: out.row_ids,
-                buffer_id: out.buffer_id,
-                base_offset: narrow(base),
-                output: Some(buf),
-                out_views: out.views,
-            }),
-        )
-    })?;
+    gather_framed_views_with_offsets(
+        fp,
+        lens,
+        (out.row_ids, &offsets),
+        (total_bytes, use_inline_only, base),
+        (out.buffer_id, out.output, out.views),
+    )?;
     Ok(has_outlined)
 }
 

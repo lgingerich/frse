@@ -2,11 +2,8 @@ use std::ops::{ControlFlow, Range};
 
 use fearless_simd::{Simd, dispatch, prelude::*, u8x16};
 
-use super::RangeOut;
-use crate::codecs::radix::{
-    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
-    decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
-};
+use super::{RadixRegs, RangeOut, dispatch_radix_kernel};
+use crate::codecs::radix::{decode_nibble16_scalar, decode_radix64_scalar};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
@@ -40,46 +37,17 @@ impl FramedTileScratch {
     }
 }
 
-/// Dispatch a monomorphized SIMD row-decode closure for `(regs, meta)` without trait/visitor
-/// boilerplate.
-macro_rules! dispatch_radix_kernel {
-    ($simd:expr, $regs:expr, $meta:expr, |$decode:ident| $body:expr) => {
-        match ($regs, $meta) {
-            (&RadixRegs::Nibble16(nibble), _) => {
-                let $decode = move |packed: &[u8], _plen: usize, res_len: usize, dst: &mut [u8]| {
-                    decode_nibble16_simd($simd, packed, res_len, nibble, dst);
-                };
-                $body
-            }
-            (&RadixRegs::Radix64(r64), ParsedRadixMeta::Radix64 { alphabet }) => {
-                let $decode = move |packed: &[u8], plen: usize, res_len: usize, dst: &mut [u8]| {
-                    decode_radix64_simd(packed, 0..plen, res_len, r64, alphabet, dst);
-                };
-                $body
-            }
-            (
-                &RadixRegs::SkeletonNibble16Fast { nibble, skel },
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => {
-                let $decode =
-                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
-                        skeleton.decode_fast_simd($simd, packed, nibble, skel, dst);
-                    };
-                $body
-            }
-            (
-                &RadixRegs::SkeletonNibble16General(nibble),
-                ParsedRadixMeta::SkeletonNibble16 { skeleton, .. },
-            ) => {
-                let $decode =
-                    move |packed: &[u8], _plen: usize, _res_len: usize, dst: &mut [u8]| {
-                        skeleton.decode_simd($simd, packed, nibble, dst);
-                    };
-                $body
-            }
-            _ => unreachable!("RadixRegs::load always matches ctx.meta"),
-        }
-    };
+/// Visit aligned 64-row packed groups covering `range`, yielding `(group_idx, lane, take)`.
+#[inline(always)]
+fn for_each_group_range(range: Range<usize>, mut visit: impl FnMut(usize, usize, usize)) {
+    let mut row = range.start;
+    while row < range.end {
+        let g = row >> 6;
+        let lane = row & 63;
+        let take = (PACKED_GROUP_SIZE - lane).min(range.end - row);
+        visit(g, lane, take);
+        row += take;
+    }
 }
 
 // ================================================================================================
@@ -175,13 +143,9 @@ pub(super) fn decode_direct_row_lz_range(
     let mut out_row = 0usize;
     let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
     let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    let mut cur = range.start;
-    while cur < range.end {
-        let g = cur >> 6;
-        let lane = cur & 63;
-        let glen = row_lens.unpack_group(g, &mut rlen_buf);
+    for_each_group_range(range, |g, lane, take| {
+        let _ = row_lens.unpack_group(g, &mut rlen_buf);
         let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-        let take = (glen - lane).min(range.end - cur);
         for idx in lane..lane + take {
             let rlen = rlen_buf[idx] as usize;
             if rlen > 0 {
@@ -201,8 +165,7 @@ pub(super) fn decode_direct_row_lz_range(
             out_row += 1;
             out.row_offsets[out_row] = narrow(write_off);
         }
-        cur += take;
-    }
+    });
     narrow(write_off)
 }
 
@@ -217,13 +180,9 @@ pub(super) fn decode_delta16_row_lz_range(
     let mut chain = Delta16Chain::new(cp, out);
     let mut gbuf = GroupLens::new();
     let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    let mut cur = range.start;
-    while cur < range.end {
-        let g = cur >> 6;
-        let lane = cur & 63;
-        let glen = gbuf.unpack(g, row_lens, Some(plens));
+    for_each_group_range(range, |g, lane, take| {
+        let _ = gbuf.unpack(g, row_lens, Some(plens));
         let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-        let take = (glen - lane).min(range.end - cur);
         for idx in lane..lane + take {
             chain.push_lane(
                 &gbuf,
@@ -236,8 +195,7 @@ pub(super) fn decode_delta16_row_lz_range(
                 },
             );
         }
-        cur += take;
-    }
+    });
     chain.written_u32()
 }
 
@@ -501,17 +459,13 @@ pub(super) fn decode_direct_raw_range(
     let cp_len: u32 = narrow(cp.len());
     let mut write_off = 0usize;
     let mut out_row = 0usize;
-    let mut row = range.start;
     let mut len_buf = [0u32; PACKED_GROUP_SIZE];
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = row_lens.unpack_group(g, &mut len_buf);
+    for_each_group_range(range, |g, lane, take| {
+        let _ = row_lens.unpack_group(g, &mut len_buf);
         let mut raw_pos = raw_view.group_offset(g, row_lens, None);
         for &rl in &len_buf[..lane] {
             raw_pos += RawPayloadView::row_res_len(rl, cp_len, 0);
         }
-        let take = (glen - lane).min(range.end - row);
         for &rlen_u32 in &len_buf[lane..lane + take] {
             let rlen = rlen_u32 as usize;
             if rlen > 0 {
@@ -527,8 +481,7 @@ pub(super) fn decode_direct_raw_range(
             out_row += 1;
             out.row_offsets[out_row] = narrow(write_off);
         }
-        row += take;
-    }
+    });
     narrow(write_off)
 }
 
@@ -541,15 +494,10 @@ pub(super) fn decode_delta16_raw_range(
     out: RangeOut<'_>,
 ) -> u32 {
     let mut chain = Delta16Chain::new(cp, out);
-    let mut row = range.start;
     let mut gbuf = GroupLens::new();
     let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen =
-            raw_view.unpack_group_offsets(g, row_lens, Some(plens), &mut gbuf, &mut raw_offs);
-        let take = (glen - lane).min(range.end - row);
+    for_each_group_range(range, |g, lane, take| {
+        let _ = raw_view.unpack_group_offsets(g, row_lens, Some(plens), &mut gbuf, &mut raw_offs);
         for idx in lane..lane + take {
             chain.push_lane(
                 &gbuf,
@@ -561,8 +509,7 @@ pub(super) fn decode_delta16_raw_range(
                 },
             );
         }
-        row += take;
-    }
+    });
     chain.written_u32()
 }
 
@@ -1021,15 +968,11 @@ pub(super) fn decode_delta16_symbol_lanes(
     range: Range<usize>,
     chain: &mut Delta16Chain<'_>,
 ) {
-    let mut row = range.start;
     let mut gbuf = GroupLens::new();
     let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = gbuf.unpack(g, src.row_lens, Some(src.plens));
+    for_each_group_range(range, |g, lane, take| {
+        let _ = gbuf.unpack(g, src.row_lens, Some(src.plens));
         let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-        let take = (glen - lane).min(range.end - row);
         for idx in lane..lane + take {
             chain.push_lane(
                 &gbuf,
@@ -1050,8 +993,7 @@ pub(super) fn decode_delta16_symbol_lanes(
                 },
             );
         }
-        row += take;
-    }
+    });
 }
 
 // ================================================================================================
@@ -1168,11 +1110,9 @@ pub(super) fn decode_direct_radix_const_len<S: Simd>(
     let _ = u32::try_from(total_bytes).expect("validated page decoded bytes fit in u32");
     let res_len = const_len.saturating_sub(ctx.cp_len()) as usize;
     if res_len == 0 {
-        let mut write_off = 0usize;
+        super::whole_dict::fill_repeated_bytes(ctx.cp, out.output, total_rows);
         let mut write_off_u32 = 0u32;
         for off_slot in &mut out.row_offsets[1..=total_rows] {
-            out.output[write_off..write_off + rlen].copy_from_slice(ctx.cp);
-            write_off += rlen;
             write_off_u32 += const_len;
             *off_slot = write_off_u32;
         }
@@ -1180,68 +1120,14 @@ pub(super) fn decode_direct_radix_const_len<S: Simd>(
     }
     let step = ctx.meta.packed_len_for_clean_row(res_len);
     let dims = (const_len, res_len, step);
-    if ctx.cp.is_empty() {
-        decode_direct_radix_const_len_inner::<S, false>(simd, regs, ctx, dims, range, out)
-    } else {
-        decode_direct_radix_const_len_inner::<S, true>(simd, regs, ctx, dims, range, out)
-    }
-}
-
-#[inline(never)]
-fn decode_direct_radix_const_len_inner<S: Simd, const HAS_PREFIX: bool>(
-    simd: S,
-    regs: &RadixRegs<S>,
-    ctx: RadixGroupCtx<'_>,
-    dims: (u32, usize, usize),
-    range: Range<usize>,
-    out: RangeOut<'_>,
-) -> u32 {
-    let (_, res_len, step) = dims;
     dispatch_radix_kernel!(simd, regs, ctx.meta, |decode| {
-        decode_direct_radix_const_len_with::<S, HAS_PREFIX>(
-            simd,
-            ctx,
-            dims,
-            range,
-            out,
-            move |packed, dst| decode(packed, step, res_len, dst),
-        )
-    })
-}
-
-#[inline(always)]
-fn decode_const_len_tail_rows<S: Simd, const HAS_PREFIX: bool>(
-    (simd, cp_vec): (S, PreloadedPrefix<S>),
-    ctx: RadixGroupCtx<'_>,
-    (const_len, res_len, step): (u32, usize, usize),
-    (mut packed_byte_off, mut write_off, mut write_off_u32): (usize, usize, u32),
-    (output, row_offs_chunk): (&mut [u8], &mut [u32]),
-    decode_simd_row: &mut impl FnMut(&[u8], &mut [u8]),
-) -> (usize, u32) {
-    let rlen = const_len as usize;
-    let pref = ctx.cp;
-    let cp_len = if HAS_PREFIX { pref.len() } else { 0 };
-    let payload = ctx.radix_view.payload;
-    for off_slot in row_offs_chunk {
-        if HAS_PREFIX {
-            cp_vec.write(simd, pref, output, write_off);
-        }
-        let dst = &mut output[write_off + cp_len..];
-        if res_len + SIMD_SLOP <= dst.len() {
-            decode_simd_row(&payload[packed_byte_off..], dst);
+        let mut row_fn = move |packed: &[u8], dst: &mut [u8]| decode(packed, step, res_len, dst);
+        if ctx.cp.is_empty() {
+            decode_direct_radix_const_len_with::<S, false>(simd, ctx, dims, range, out, &mut row_fn)
         } else {
-            decode_radix_row_scalar(
-                ctx.meta,
-                &payload[packed_byte_off..packed_byte_off + step],
-                &mut dst[..res_len],
-            );
+            decode_direct_radix_const_len_with::<S, true>(simd, ctx, dims, range, out, &mut row_fn)
         }
-        packed_byte_off += step;
-        write_off += rlen;
-        write_off_u32 += const_len;
-        *off_slot = write_off_u32;
-    }
-    (write_off, write_off_u32)
+    })
 }
 
 #[inline(never)]
@@ -1251,7 +1137,7 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
     (const_len, res_len, step): (u32, usize, usize),
     range: Range<usize>,
     out: RangeOut<'_>,
-    mut decode_simd_row: impl FnMut(&[u8], &mut [u8]),
+    decode_simd_row: &mut impl FnMut(&[u8], &mut [u8]),
 ) -> u32 {
     simd.vectorize(
         #[inline(always)]
@@ -1266,17 +1152,13 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
             };
             let payload = ctx.radix_view.payload;
             let out_len = out.output.len();
-            let (mut write_off, mut write_off_u32, mut out_row, mut row) =
-                (0usize, 0u32, 0usize, range.start);
-            while row < range.end {
-                let g = row >> 6;
-                let lane = row & 63;
-                let take = (PACKED_GROUP_SIZE - lane).min(range.end - row);
+            let (mut write_off, mut write_off_u32, mut out_row) = (0usize, 0u32, 0usize);
+            for_each_group_range(range, |g, lane, take| {
                 let mut packed_byte_off = ctx.radix_view.group_packed_offset(g) + lane * step;
                 let last_dst_start = write_off + (take - 1) * rlen + cp_len;
-                let row_offs_chunk = &mut out.row_offsets[out_row + 1..out_row + 1 + take];
+                let offs_slice = &mut out.row_offsets[out_row + 1..out_row + 1 + take];
                 if last_dst_start + res_len + SIMD_SLOP <= out_len {
-                    for off_slot in row_offs_chunk {
+                    for off_slot in offs_slice {
                         if HAS_PREFIX {
                             cp_vec.write(simd, pref, out.output, write_off);
                         }
@@ -1290,18 +1172,28 @@ fn decode_direct_radix_const_len_with<S: Simd, const HAS_PREFIX: bool>(
                         *off_slot = write_off_u32;
                     }
                 } else {
-                    (write_off, write_off_u32) = decode_const_len_tail_rows::<S, HAS_PREFIX>(
-                        (simd, cp_vec),
-                        ctx,
-                        (const_len, res_len, step),
-                        (packed_byte_off, write_off, write_off_u32),
-                        (out.output, row_offs_chunk),
-                        &mut decode_simd_row,
-                    );
+                    for off_slot in offs_slice {
+                        if HAS_PREFIX {
+                            cp_vec.write(simd, pref, out.output, write_off);
+                        }
+                        let dst = &mut out.output[write_off + cp_len..];
+                        if res_len + SIMD_SLOP <= dst.len() {
+                            decode_simd_row(&payload[packed_byte_off..], dst);
+                        } else {
+                            decode_radix_row_scalar(
+                                ctx.meta,
+                                &payload[packed_byte_off..packed_byte_off + step],
+                                &mut dst[..res_len],
+                            );
+                        }
+                        packed_byte_off += step;
+                        write_off += rlen;
+                        write_off_u32 += const_len;
+                        *off_slot = write_off_u32;
+                    }
                 }
                 out_row += take;
-                row += take;
-            }
+            });
             write_off_u32
         },
     )
@@ -1327,7 +1219,7 @@ pub(super) fn decode_delta16_radix_tile<S: Simd>(
     simd: S,
     regs: &RadixRegs<S>,
     ctx: RadixGroupCtx<'_>,
-    args: (
+    (row_lens, plens, rbuf, range): (
         IndexedPackedU32<'_>,
         IndexedPackedU32<'_>,
         &mut RadixGroupBuf,
@@ -1339,56 +1231,34 @@ pub(super) fn decode_delta16_radix_tile<S: Simd>(
         #[inline(always)]
         || {
             dispatch_radix_kernel!(simd, regs, ctx.meta, |decode| {
-                decode_delta16_radix_tile_with(ctx, args, out, |row, target| {
-                    decode_radix_row_with(ctx, row, target, |packed, plen, rlen, dst| {
-                        decode(packed, plen, rlen, dst);
-                    });
-                })
+                let mut chain = Delta16Chain::new(ctx.cp, out);
+                for_each_group_range(range, |g, lane, take| {
+                    let _ = rbuf.unpack(ctx, g, row_lens, Some(plens));
+                    let base = g * PACKED_GROUP_SIZE;
+                    for idx in lane..lane + take {
+                        chain.push_lane(
+                            &rbuf.lens,
+                            idx,
+                            |k, dst| ctx.decode_row_prefix(base + k, rbuf.spans[k], dst),
+                            |res_len, dst| {
+                                decode_radix_row_with(
+                                    ctx,
+                                    RadixRow {
+                                        id: narrow(base + idx),
+                                        span: rbuf.spans[idx],
+                                        res_len: narrow(res_len),
+                                    },
+                                    dst,
+                                    decode,
+                                );
+                            },
+                        );
+                    }
+                });
+                chain.written_u32()
             })
         },
     )
-}
-
-#[inline(always)]
-fn decode_delta16_radix_tile_with(
-    ctx: RadixGroupCtx<'_>,
-    (row_lens, plens, rbuf, range): (
-        IndexedPackedU32<'_>,
-        IndexedPackedU32<'_>,
-        &mut RadixGroupBuf,
-        Range<usize>,
-    ),
-    out: RangeOut<'_>,
-    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
-) -> u32 {
-    let mut chain = Delta16Chain::new(ctx.cp, out);
-    let mut row = range.start;
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = rbuf.unpack(ctx, g, row_lens, Some(plens));
-        let base = g * PACKED_GROUP_SIZE;
-        let take = (glen - lane).min(range.end - row);
-        for idx in lane..lane + take {
-            chain.push_lane(
-                &rbuf.lens,
-                idx,
-                |k, dst| ctx.decode_row_prefix(base + k, rbuf.spans[k], dst),
-                |res_len, dst| {
-                    decode_row(
-                        RadixRow {
-                            id: narrow(base + idx),
-                            span: rbuf.spans[idx],
-                            res_len: narrow(res_len),
-                        },
-                        dst,
-                    );
-                },
-            );
-        }
-        row += take;
-    }
-    chain.written_u32()
 }
 
 // ================================================================================================
@@ -1530,39 +1400,6 @@ pub(in crate::page) struct RadixRow {
     pub(in crate::page) res_len: u32,
 }
 
-pub(in crate::page) enum RadixRegs<S: Simd> {
-    Nibble16(NibbleSimdRegisters<S>),
-    SkeletonNibble16Fast {
-        nibble: NibbleSimdRegisters<S>,
-        skel: SkeletonSimdRegisters<S>,
-    },
-    SkeletonNibble16General(NibbleSimdRegisters<S>),
-    Radix64(Radix64SimdRegisters<S>),
-}
-
-impl<S: Simd> RadixRegs<S> {
-    #[inline(always)]
-    pub(in crate::page) fn load(simd: S, meta: &ParsedRadixMeta) -> Self {
-        match meta {
-            ParsedRadixMeta::Nibble16 { alphabet } => {
-                Self::Nibble16(NibbleSimdRegisters::load(simd, alphabet))
-            }
-            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-                let nibble = NibbleSimdRegisters::load(simd, alphabet);
-                let skel = SkeletonSimdRegisters::load(simd, skeleton);
-                if skel.uses_fast_path() {
-                    Self::SkeletonNibble16Fast { nibble, skel }
-                } else {
-                    Self::SkeletonNibble16General(nibble)
-                }
-            }
-            ParsedRadixMeta::Radix64 { alphabet } => {
-                Self::Radix64(Radix64SimdRegisters::load(simd, alphabet))
-            }
-        }
-    }
-}
-
 #[inline(always)]
 fn decode_radix_row_with(
     ctx: RadixGroupCtx<'_>,
@@ -1607,65 +1444,46 @@ pub(super) fn decode_direct_radix_general_tile<S: Simd>(
     simd: S,
     regs: &RadixRegs<S>,
     ctx: RadixGroupCtx<'_>,
-    args: (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
+    (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
     out: RangeOut<'_>,
 ) -> u32 {
     simd.vectorize(
         #[inline(always)]
         || {
             dispatch_radix_kernel!(simd, regs, ctx.meta, |decode| {
-                decode_direct_radix_general_tile_with(simd, ctx, args, out, |row, target| {
-                    decode_radix_row_with(ctx, row, target, |packed, plen, rlen, dst| {
-                        decode(packed, plen, rlen, dst);
-                    });
-                })
+                let pref = ctx.cp;
+                let cp_vec = PreloadedPrefix::new(simd, pref);
+                let (mut write_off, mut out_row) = (0usize, 0usize);
+                for_each_group_range(range, |g, lane, take| {
+                    let _ = rbuf.unpack(ctx, g, row_lens, None);
+                    let base = g * PACKED_GROUP_SIZE;
+                    for idx in lane..lane + take {
+                        let rlen = rbuf.lens.rlens[idx] as usize;
+                        if rlen > 0 {
+                            if !pref.is_empty() {
+                                cp_vec.write(simd, pref, out.output, write_off);
+                            }
+                            let res_len = rbuf.res_lens[idx];
+                            if res_len > 0 {
+                                decode_radix_row_with(
+                                    ctx,
+                                    RadixRow {
+                                        id: narrow(base + idx),
+                                        span: rbuf.spans[idx],
+                                        res_len,
+                                    },
+                                    &mut out.output[write_off + pref.len()..],
+                                    decode,
+                                );
+                            }
+                            write_off += rlen;
+                        }
+                        out_row += 1;
+                        out.row_offsets[out_row] = narrow(write_off);
+                    }
+                });
+                narrow(write_off)
             })
         },
     )
-}
-
-#[inline(always)]
-fn decode_direct_radix_general_tile_with<S: Simd>(
-    simd: S,
-    ctx: RadixGroupCtx<'_>,
-    (row_lens, rbuf, range): (IndexedPackedU32<'_>, &mut RadixGroupBuf, Range<usize>),
-    out: RangeOut<'_>,
-    mut decode_row: impl FnMut(RadixRow, &mut [u8]),
-) -> u32 {
-    let pref = ctx.cp;
-    let cp_vec = PreloadedPrefix::new(simd, pref);
-    let mut write_off = 0usize;
-    let mut out_row = 0usize;
-    let mut row = range.start;
-    while row < range.end {
-        let g = row >> 6;
-        let lane = row & 63;
-        let glen = rbuf.unpack(ctx, g, row_lens, None);
-        let take = (glen - lane).min(range.end - row);
-        for offset in 0..take {
-            let idx = lane + offset;
-            let rlen = rbuf.lens.rlens[idx] as usize;
-            if rlen > 0 {
-                if !pref.is_empty() {
-                    cp_vec.write(simd, pref, out.output, write_off);
-                }
-                let res_len = rbuf.res_lens[idx];
-                if res_len > 0 {
-                    decode_row(
-                        RadixRow {
-                            id: narrow(row + offset),
-                            span: rbuf.spans[idx],
-                            res_len,
-                        },
-                        &mut out.output[write_off + pref.len()..],
-                    );
-                }
-                write_off += rlen;
-            }
-            out_row += 1;
-            out.row_offsets[out_row] = narrow(write_off);
-        }
-        row += take;
-    }
-    narrow(write_off)
 }

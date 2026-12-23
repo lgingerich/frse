@@ -11,7 +11,7 @@ use crate::util::slop::SIMD_SLOP;
 // ================================================================================================
 
 #[inline(always)]
-pub(super) fn copy_flat_entry(
+fn copy_flat_entry(
     flat: &[u8],
     start: usize,
     len: usize,
@@ -21,17 +21,13 @@ pub(super) fn copy_flat_entry(
     let dst = write_off as usize;
     if len <= 16 && start + 16 <= flat.len() && dst + 16 <= output.len() {
         output[dst..dst + 16].copy_from_slice(&flat[start..start + 16]);
-        return write_off + narrow::<u32, _>(len);
-    }
-    if len <= 32 && start + 32 <= flat.len() && dst + 32 <= output.len() {
+    } else if len <= 32 && start + 32 <= flat.len() && dst + 32 <= output.len() {
         output[dst..dst + 32].copy_from_slice(&flat[start..start + 32]);
-        return write_off + narrow::<u32, _>(len);
-    }
-    if len <= 64 && start + 64 <= flat.len() && dst + 64 <= output.len() {
+    } else if len <= 64 && start + 64 <= flat.len() && dst + 64 <= output.len() {
         output[dst..dst + 64].copy_from_slice(&flat[start..start + 64]);
-        return write_off + narrow::<u32, _>(len);
+    } else {
+        output[dst..dst + len].copy_from_slice(&flat[start..start + len]);
     }
-    output[dst..dst + len].copy_from_slice(&flat[start..start + len]);
     write_off + narrow::<u32, _>(len)
 }
 
@@ -171,10 +167,12 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
         let (quads, tail) = chunk.as_chunks::<4>();
         let (off_quads, off_tail) = row_offs.as_chunks_mut::<4>();
         for (q, oq) in quads.iter().zip(off_quads.iter_mut()) {
-            let i0 = (q[0] as usize) & mask;
-            let i1 = (q[1] as usize) & mask;
-            let i2 = (q[2] as usize) & mask;
-            let i3 = (q[3] as usize) & mask;
+            let (i0, i1, i2, i3) = (
+                (q[0] as usize) & mask,
+                (q[1] as usize) & mask,
+                (q[2] as usize) & mask,
+                (q[3] as usize) & mask,
+            );
             if let Some(w) = dst.first_chunk_mut::<QUAD_WIN>() {
                 w[0..STRIDE].copy_from_slice(&self.table[i0]);
                 let p1 = usize::from(self.lens[i0] & len_bound_mask);
@@ -191,25 +189,34 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
                 oq[3] = write_off;
                 dst = &mut dst[adv..];
             } else {
-                for (&id, dst_off) in q.iter().zip(oq.iter_mut()) {
-                    let idx = (id as usize) & mask;
-                    let l = usize::from(self.lens[idx]);
-                    self.write_short_row(idx, l, dst);
-                    write_off = write_off.wrapping_add(u32::from(self.lens[idx]));
-                    dst = &mut dst[l..];
-                    *dst_off = write_off;
-                }
+                let (next_off, adv) = self.write_short_scalar(q, oq, dst, write_off);
+                write_off = next_off;
+                dst = &mut dst[adv..];
             }
         }
-        for (&id, dst_off) in tail.iter().zip(off_tail.iter_mut()) {
+        self.write_short_scalar(tail, off_tail, dst, write_off).0
+    }
+
+    #[inline(always)]
+    fn write_short_scalar(
+        &self,
+        ids: &[u32],
+        offs: &mut [u32],
+        mut dst: &mut [u8],
+        mut write_off: u32,
+    ) -> (u32, usize) {
+        let mask = CAP - 1;
+        let mut adv = 0usize;
+        for (&id, dst_off) in ids.iter().zip(offs.iter_mut()) {
             let idx = (id as usize) & mask;
             let l = usize::from(self.lens[idx]);
             self.write_short_row(idx, l, dst);
             write_off = write_off.wrapping_add(u32::from(self.lens[idx]));
             dst = &mut dst[l..];
+            adv += l;
             *dst_off = write_off;
         }
-        write_off
+        (write_off, adv)
     }
 
     #[inline(always)]
@@ -284,55 +291,6 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
     }
 }
 
-pub(super) enum DictBacking<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
-}
-
-impl DictBacking<'_> {
-    #[inline(always)]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Owned(v) => v,
-        }
-    }
-}
-
-pub(super) enum SmallDictTable {
-    None,
-    Table16(SmallTableData<256, 16>),
-    Table32(SmallTableData<128, 32>),
-}
-
-impl SmallDictTable {
-    pub(super) fn from_dict(dict: FlatDictSlice<'_>) -> Self {
-        let dict_count = dict.offsets.len() - 1;
-        if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
-            Self::Table16(SmallTableData::from_dict(dict))
-        } else if dict_count <= 128 && dict.data.len() <= dict_count.saturating_mul(40) {
-            Self::Table32(SmallTableData::from_dict(dict))
-        } else {
-            Self::None
-        }
-    }
-
-    #[inline]
-    pub(super) fn decode_range(
-        &self,
-        dict: FlatDictSlice<'_>,
-        ids: MiniBlockIdsView<'_>,
-        range: Range<u32>,
-        out: RangeOut<'_>,
-    ) -> u32 {
-        match self {
-            Self::Table16(data) => data.dispatch_range::<128>(dict, ids, range, out),
-            Self::Table32(data) => data.dispatch_range::<256>(dict, ids, range, out),
-            Self::None => gather_from_flat_dict_general(dict, ids, range, out),
-        }
-    }
-}
-
 /// Expand `range` from an already-materialized flat `(dict.data, dict.offsets)` table using the
 /// small-table / repeat-doubling gather kernels without re-decompressing `DICT_PAGE`.
 pub(super) fn decode_from_flat_dict_slice(
@@ -341,60 +299,13 @@ pub(super) fn decode_from_flat_dict_slice(
     range: Range<u32>,
     out: RangeOut<'_>,
 ) -> u32 {
-    SmallDictTable::from_dict(dict).decode_range(dict, ids, range, out)
-}
-
-/// Hoisted `WholeDictionary` decode state (unpacked offsets / materialized compressed dictionary
-/// plus optional 4 KiB L1D small-entry table), built once and reused across tiled range/view
-/// decodes instead of rebuilding per tile.
-pub(super) struct PreparedWholeDict<'a> {
-    ids: MiniBlockIdsView<'a>,
-    backing: DictBacking<'a>,
-    offsets: Vec<u32>,
-    small: SmallDictTable,
-}
-
-impl<'a> PreparedWholeDict<'a> {
-    pub(super) fn try_prepare(wd: WholeDictPage<'a>, total_rows: usize) -> Option<Self> {
-        let dict_count = wd.dict_count() as usize;
-        let ids = wd.ids_view().expect("trusted ids");
-        let (backing, offsets) = if let (Some(flat_bytes), _) = wd.flat_payload() {
-            if total_rows < (dict_count / 4).max(16) {
-                return None;
-            }
-            let dict_row_lens = wd.dict_row_lens().expect("trusted dict row_lens");
-            let mut offsets = Vec::new();
-            let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
-            (DictBacking::Borrowed(flat_bytes), offsets)
-        } else {
-            if total_rows < (dict_count / 2).max(16) {
-                return None;
-            }
-            let mut dict_data = Vec::new();
-            let mut dict_offsets = Vec::new();
-            PageDecoder::new(wd.dict_page()).all(&mut dict_data, &mut dict_offsets);
-            (DictBacking::Owned(dict_data), dict_offsets)
-        };
-        let dict = FlatDictSlice {
-            data: backing.as_slice(),
-            offsets: &offsets,
-        };
-        let small = SmallDictTable::from_dict(dict);
-        Some(Self {
-            ids,
-            backing,
-            offsets,
-            small,
-        })
-    }
-
-    #[inline]
-    pub(super) fn decode_range(&self, range: Range<u32>, out: RangeOut<'_>) -> u32 {
-        let dict = FlatDictSlice {
-            data: self.backing.as_slice(),
-            offsets: &self.offsets,
-        };
-        self.small.decode_range(dict, self.ids, range, out)
+    let dict_count = dict.offsets.len() - 1;
+    if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
+        SmallTableData::<256, 16>::from_dict(dict).dispatch_range::<128>(dict, ids, range, out)
+    } else if dict_count <= 128 && dict.data.len() <= dict_count.saturating_mul(40) {
+        SmallTableData::<128, 32>::from_dict(dict).dispatch_range::<256>(dict, ids, range, out)
+    } else {
+        gather_from_flat_dict_general(dict, ids, range, out)
     }
 }
 
@@ -459,12 +370,19 @@ pub(super) fn decode_whole_dictionary_range(
     out: RangeOut<'_>,
 ) -> u32 {
     let range_len = (range.end - range.start) as usize;
-    if let Some(prepared) = PreparedWholeDict::try_prepare(wd, range_len) {
-        return prepared.decode_range(range, out);
-    }
+    let dict_count = wd.dict_count() as usize;
     let ids = wd.ids_view().expect("trusted ids");
     if let (Some(flat_bytes), _) = wd.flat_payload() {
         let dict_row_lens = wd.dict_row_lens().expect("trusted dict row_lens");
+        if range_len >= (dict_count / 4).max(16) {
+            let mut offsets = Vec::new();
+            let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
+            let dict = FlatDictSlice {
+                data: flat_bytes,
+                offsets: &offsets,
+            };
+            return decode_from_flat_dict_slice(dict, ids, range, out);
+        }
         return decode_whole_dict_sparse_range(ids, range, out, |id, dst| {
             let (off, len) = dict_row_lens.offset_and_len_at(id as usize);
             let l = len as usize;
@@ -472,8 +390,16 @@ pub(super) fn decode_whole_dictionary_range(
             l
         });
     }
-
     let dict_page = wd.dict_page();
+    if range_len >= (dict_count / 2).max(16) {
+        let (mut dict_data, mut dict_offsets) = (Vec::new(), Vec::new());
+        PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
+        let dict = FlatDictSlice {
+            data: &dict_data,
+            offsets: &dict_offsets,
+        };
+        return decode_from_flat_dict_slice(dict, ids, range, out);
+    }
     decode_whole_dict_sparse_range(ids, range, out, |id, dst| {
         PageDecoder::new(dict_page)
             .row_into(id, dst)

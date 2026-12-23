@@ -2,20 +2,17 @@ use std::ops::ControlFlow;
 
 use fearless_simd::{Simd, dispatch};
 
-use crate::codecs::radix::{
-    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_simd,
-    decode_radix64_simd,
-};
+use super::{RadixRegs, dispatch_radix_kernel};
 use crate::codecs::row_lz::RowLzPayloadView;
 use crate::errors::FrseError;
 use crate::page::layout::{ResidualLayout, SectionSpan};
 use crate::page::repr::{
-    FramedPage, GroupLens, PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx,
-    RawPayloadView, delta16_backward_walk,
+    FramedPage, GroupLens, PageValidity, RadixGroupBuf, RadixGroupCtx, RawPayloadView,
+    delta16_backward_walk,
 };
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
-use crate::util::slop::{SIMD_SLOP, simd_level};
+use crate::util::slop::simd_level;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 /// Bitmasks selecting the `len` inline payload bytes (bits `32..32 + 8 * len`) of a little-endian
@@ -129,19 +126,6 @@ pub(in crate::page) fn decode_framed_row_from_group(
     }
 }
 
-/// Sink for single-pass `indices_views` gather over a `Framed` page, decoding each valid selected
-/// row directly into `output` (or an L1-hot stack buffer when all selected rows are inline) and
-/// emitting its 16-byte German-string view immediately while bytes are cache-hot.
-pub(super) struct GatherViewsSink<'a> {
-    pub(super) validity: PageValidity<'a>,
-    pub(super) lens: IndexedPackedU32<'a>,
-    pub(super) row_ids: &'a [u32],
-    pub(super) buffer_id: u32,
-    pub(super) base_offset: u32,
-    pub(super) output: Option<&'a mut [u8]>,
-    pub(super) out_views: &'a mut Vec<u128>,
-}
-
 /// 64-row group-cached length lookup over `IndexedPackedU32`, honoring constant-length pages.
 pub(super) struct GroupCachedLens<'a> {
     lens: IndexedPackedU32<'a>,
@@ -175,75 +159,7 @@ impl<'a> GroupCachedLens<'a> {
     }
 }
 
-impl GatherViewsSink<'_> {
-    #[inline]
-    fn for_each(self, decode_row: impl FnMut(usize, &mut [u8])) {
-        if let Some(buf) = self.output {
-            gather_views_loop::<false>(
-                (self.validity, self.lens),
-                self.row_ids,
-                (self.buffer_id, self.base_offset),
-                buf,
-                self.out_views,
-                decode_row,
-            );
-        } else {
-            let mut inline_scratch = [0u8; 16 + SIMD_SLOP];
-            gather_views_loop::<true>(
-                (self.validity, self.lens),
-                self.row_ids,
-                (self.buffer_id, self.base_offset),
-                &mut inline_scratch,
-                self.out_views,
-                decode_row,
-            );
-        }
-    }
-}
-
-#[inline(always)]
-fn gather_views_loop<const INLINE_ONLY: bool>(
-    (validity, lens): (PageValidity<'_>, IndexedPackedU32<'_>),
-    row_ids: &[u32],
-    (buffer_id, base_offset): (u32, u32),
-    buf: &mut [u8],
-    out_views: &mut Vec<u128>,
-    mut decode_row: impl FnMut(usize, &mut [u8]),
-) {
-    let mut cached_lens = GroupCachedLens::new(lens);
-    let mut write_off = 0usize;
-    for &id in row_ids {
-        let row_idx = id as usize;
-        if !validity.is_valid(row_idx) {
-            out_views.push(0u128);
-            continue;
-        }
-        let rlen = cached_lens.len_at(row_idx);
-        if rlen == 0 {
-            out_views.push(0u128);
-            continue;
-        }
-        if INLINE_ONLY {
-            assert!(rlen <= 12, "inline-only gather row must be <= 12 bytes");
-            decode_row(row_idx, &mut buf[..rlen]);
-            out_views.push(make_inline_view_padded(buf, 0, rlen));
-        } else {
-            decode_row(row_idx, &mut buf[write_off..write_off + rlen]);
-            let (view, _) = make_german_view_padded(
-                buf,
-                write_off,
-                rlen,
-                buffer_id,
-                base_offset + narrow::<u32, _>(write_off),
-            );
-            out_views.push(view);
-            write_off += rlen;
-        }
-    }
-}
-
-/// Target rows for the shared group-cached framed row decoder (single-row RA, `indices` gather,
-/// or single-pass `indices_views` gather).
+/// Target rows for the shared group-cached framed row decoder (single-row RA or `indices` gather).
 pub(super) enum RowTargets<'a> {
     Single {
         row_id: u32,
@@ -254,7 +170,6 @@ pub(super) enum RowTargets<'a> {
         offsets: &'a [u32],
         output: &'a mut [u8],
     },
-    GatherViews(GatherViewsSink<'a>),
 }
 
 impl RowTargets<'_> {
@@ -276,7 +191,6 @@ impl RowTargets<'_> {
                     }
                 }
             }
-            Self::GatherViews(sink) => sink.for_each(f),
         }
     }
 }
@@ -352,17 +266,18 @@ fn gather_clean_radix_loop<S: Simd>(
     ctx: RadixGroupCtx<'_>,
     (res_len, step): (usize, usize),
     (row_ids, offsets, output): (&[u32], &[u32], &mut [u8]),
-    mut decode: impl FnMut(&[u8], &mut [u8]),
+    mut decode: impl FnMut(&[u8], usize, usize, &mut [u8]),
 ) {
     let cp = ctx.cp;
     let cp_len = cp.len();
     let payload = ctx.radix_view.payload;
+    let base = offsets[0] as usize;
     simd.vectorize(
         #[inline(always)]
         || {
             for (i, &id) in row_ids.iter().enumerate() {
-                let start = offsets[i] as usize;
-                let end = offsets[i + 1] as usize;
+                let start = offsets[i] as usize - base;
+                let end = offsets[i + 1] as usize - base;
                 if end <= start {
                     continue;
                 }
@@ -375,8 +290,12 @@ fn gather_clean_radix_loop<S: Simd>(
                 let row_idx = id as usize;
                 let pstart =
                     ctx.radix_view.group_packed_offset(row_idx >> 6) + (row_idx & 63) * step;
-                let dst = &mut output[start + cp_len..];
-                decode(&payload[pstart..], dst);
+                decode(
+                    &payload[pstart..],
+                    step,
+                    res_len,
+                    &mut output[start + cp_len..],
+                );
             }
         },
     );
@@ -393,49 +312,16 @@ fn decode_direct_radix_const_len_gather(
     let res_len = (const_len as usize).saturating_sub(ctx.cp.len());
     let step = ctx.meta.packed_len_for_clean_row(res_len);
     dispatch!(simd_level(), simd => {
-        match ctx.meta {
-            ParsedRadixMeta::Nibble16 { alphabet } => {
-                let nibble = NibbleSimdRegisters::load(simd, alphabet);
-                gather_clean_radix_loop(
-                    simd,
-                    ctx,
-                    (res_len, step),
-                    (row_ids, offsets, output),
-                    |p, d| decode_nibble16_simd(simd, p, res_len, nibble, d),
-                );
-            }
-            ParsedRadixMeta::Radix64 { alphabet } => {
-                let r64 = Radix64SimdRegisters::load(simd, alphabet);
-                gather_clean_radix_loop(
-                    simd,
-                    ctx,
-                    (res_len, step),
-                    (row_ids, offsets, output),
-                    |p, d| decode_radix64_simd(p, 0..step, res_len, r64, alphabet, d),
-                );
-            }
-            ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
-                let nibble = NibbleSimdRegisters::load(simd, alphabet);
-                let skel = SkeletonSimdRegisters::load(simd, skeleton);
-                if skel.uses_fast_path() {
-                    gather_clean_radix_loop(
-                        simd,
-                        ctx,
-                        (res_len, step),
-                        (row_ids, offsets, output),
-                        |p, d| skeleton.decode_fast_simd(simd, p, nibble, skel, d),
-                    );
-                } else {
-                    gather_clean_radix_loop(
-                        simd,
-                        ctx,
-                        (res_len, step),
-                        (row_ids, offsets, output),
-                        |p, d| skeleton.decode_simd(simd, p, nibble, d),
-                    );
-                }
-            }
-        }
+        let regs = RadixRegs::load(simd, ctx.meta);
+        dispatch_radix_kernel!(simd, &regs, ctx.meta, |decode| {
+            gather_clean_radix_loop(
+                simd,
+                ctx,
+                (res_len, step),
+                (row_ids, offsets, output),
+                decode,
+            );
+        });
     });
 }
 
@@ -511,57 +397,6 @@ pub(super) fn decode_lz_targets(
     });
 }
 
-/// Shared `Direct + Symbol` (strict `O(1)` `tok_span_at`) and `Delta16 + Symbol` (group-cached)
-/// target decoder used by both [`PageDecoder`] and [`FrsePinnedPage`].
-#[inline(always)]
-pub(super) fn decode_symbol_targets_with(
-    cp: &[u8],
-    (lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
-    sym_view: crate::page::repr::SymbolPayloadView<'_>,
-    targets: RowTargets<'_>,
-    mut decode_prefix: impl FnMut(std::ops::Range<usize>, &mut [u8]),
-    mut decode_row: impl FnMut(std::ops::Range<usize>, &mut [u8]),
-) {
-    if plens.is_none() {
-        targets.for_each(|row_idx, dst| {
-            if dst.is_empty() {
-                return;
-            }
-            if !cp.is_empty() {
-                let take = cp.len().min(dst.len());
-                dst[..take].copy_from_slice(&cp[..take]);
-                if dst.len() <= cp.len() {
-                    return;
-                }
-            }
-            decode_row(sym_view.tok_span_at(row_idx), &mut dst[cp.len()..]);
-        });
-        return;
-    }
-    let mut cached_g = usize::MAX;
-    let mut gbuf = GroupLens::new();
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
-            if let Some(p) = plens {
-                let _ = gbuf.unpack(g, lens, Some(p));
-            }
-            let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        decode_framed_row_from_group(
-            cp,
-            &gbuf,
-            lane,
-            dst,
-            |k, d| decode_prefix(tok_offs[k]..tok_offs[k + 1], d),
-            |d| decode_row(tok_offs[lane]..tok_offs[lane + 1], d),
-        );
-    });
-}
-
 fn decode_framed_targets_symbol(
     fp: FramedPage<'_>,
     lens: IndexedPackedU32<'_>,
@@ -572,18 +407,55 @@ fn decode_framed_targets_symbol(
     let cp = fp.const_prefix();
     let sym_view = fp.symbol_view(payload)?;
     fp.with_symbol_table(symbol_table, |table| {
-        decode_symbol_targets_with(
-            cp,
-            (lens, plens),
-            sym_view,
-            targets,
-            |toks, d| {
-                let _ = table.decode_prefix_exact(sym_view.stream, toks, d);
-            },
-            |toks, d| {
-                let _ = table.decode_random_access_tokens(sym_view.stream, toks, d);
-            },
-        );
+        if plens.is_none() {
+            targets.for_each(|row_idx, dst| {
+                if dst.is_empty() {
+                    return;
+                }
+                if !cp.is_empty() {
+                    let take = cp.len().min(dst.len());
+                    dst[..take].copy_from_slice(&cp[..take]);
+                    if dst.len() <= cp.len() {
+                        return;
+                    }
+                }
+                let _ = table.decode_random_access_tokens(
+                    sym_view.stream,
+                    sym_view.tok_span_at(row_idx),
+                    &mut dst[cp.len()..],
+                );
+            });
+            return;
+        }
+        let mut cached_g = usize::MAX;
+        let mut gbuf = GroupLens::new();
+        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
+        targets.for_each(|row_idx, dst| {
+            let g = row_idx >> 6;
+            if g != cached_g {
+                let _ = gbuf.unpack(g, lens, plens);
+                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
+                cached_g = g;
+            }
+            let lane = row_idx & 63;
+            decode_framed_row_from_group(
+                cp,
+                &gbuf,
+                lane,
+                dst,
+                |k, d| {
+                    let _ =
+                        table.decode_prefix_exact(sym_view.stream, tok_offs[k]..tok_offs[k + 1], d);
+                },
+                |d| {
+                    let _ = table.decode_random_access_tokens(
+                        sym_view.stream,
+                        tok_offs[lane]..tok_offs[lane + 1],
+                        d,
+                    );
+                },
+            );
+        });
     });
     Ok(())
 }

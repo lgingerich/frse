@@ -102,7 +102,7 @@ impl<'a> FrsePage<'a> {
     /// inner metadata.
     #[inline]
     pub fn into_pinned(self) -> Result<FrsePinnedPage<'a>, FrseError> {
-        FrsePinnedPage::new(self)
+        Ok(PageDecoder::new(self))
     }
 
     /// Borrow a scalar per-row metadata and predicate view (`is_valid`, `byte_len`, `eq`).
