@@ -526,16 +526,14 @@ fn validate_indexed_groups(
     let mut all_equal = true;
     for group_index in 0..groups {
         let (wire_offset, dir_cum) = read_dir_entry(dir, group_index);
-        if wire_offset as usize != reader.position() {
-            return Err(FrseError::CorruptBlock {
-                detail: "indexed packed u32 directory wire offset mismatch",
-            });
-        }
-        if dir_cum != running_sum {
-            return Err(FrseError::CorruptBlock {
-                detail: "indexed packed u32 directory cumulative sum mismatch",
-            });
-        }
+        FrseError::ensure_corrupt(
+            wire_offset as usize == reader.position(),
+            "indexed packed u32 directory wire offset mismatch",
+        )?;
+        FrseError::ensure_corrupt(
+            dir_cum == running_sum,
+            "indexed packed u32 directory cumulative sum mismatch",
+        )?;
         let group_start = group_index * PACKED_GROUP_SIZE;
         let group_len = (count - group_start).min(PACKED_GROUP_SIZE);
         let group = parse_group(&mut reader, group_len)?;
@@ -564,11 +562,10 @@ fn validate_indexed_groups(
         }
     }
     reader.finish()?;
-    if all_equal {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-canonical indexed packed u32: constant array must use constant mode",
-        });
-    }
+    FrseError::ensure_corrupt(
+        !all_equal,
+        "non-canonical indexed packed u32: constant array must use constant mode",
+    )?;
     Ok(running_sum)
 }
 

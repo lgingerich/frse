@@ -377,12 +377,7 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         out_views: &mut Vec<u128>,
     ) -> Result<bool, FrseError> {
-        let row_count = self.page.row_count();
-        for &id in row_ids {
-            if id >= row_count {
-                return Err(FrseError::id_out_of_bounds(id));
-            }
-        }
+        FrseError::check_ids(row_ids, self.page.row_count())?;
         out_views.clear();
         if row_ids.is_empty() {
             output.clear();
@@ -440,12 +435,7 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        let row_count = self.page.row_count();
-        for &id in row_ids {
-            if id >= row_count {
-                return Err(FrseError::id_out_of_bounds(id));
-            }
-        }
+        FrseError::check_ids(row_ids, self.page.row_count())?;
         row_offsets.clear();
         row_offsets.reserve(row_ids.len() + 1);
         row_offsets.push(0);
@@ -889,12 +879,7 @@ impl<'a> PageDecoder<'a> {
         row_ids: &[u32],
         output: &mut Vec<u8>,
     ) -> Result<bool, FrseError> {
-        let row_count = self.page.row_count();
-        for &id in row_ids {
-            if id >= row_count {
-                return Err(FrseError::id_out_of_bounds(id));
-            }
-        }
+        FrseError::check_ids(row_ids, self.page.row_count())?;
         let mut it = row_ids.iter();
         Ok(pack_validity_bits(
             self.page.page_validity(),

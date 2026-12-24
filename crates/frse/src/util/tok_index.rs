@@ -278,11 +278,10 @@ fn unpack_ends_from_meta(
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> Result<usize, FrseError> {
     let meta_len = meta_over.len() - SYMBOL_WIRE_TAIL_PAD;
-    if pos >= meta_len {
-        return Err(FrseError::CorruptBlock {
-            detail: "SymbolTokIndex group meta_off out of bounds",
-        });
-    }
+    FrseError::ensure_corrupt(
+        pos < meta_len,
+        "SymbolTokIndex group meta_off out of bounds",
+    )?;
     if meta_over[pos] == 0 {
         let mut reader = WireReader::new(&meta_over[pos + 1..meta_len]);
         let ctc = reader.read_varint_u32()?;
@@ -297,11 +296,10 @@ fn unpack_ends_from_meta(
     }
     let (is_lin, bw_u8, base, base_tc, min_delta) = parse_group_hdr(meta_over, pos);
     let tw = usize::from(bw_u8);
-    if !((1..=24).contains(&tw) || (!is_lin && tw == 32)) {
-        return Err(FrseError::CorruptBlock {
-            detail: "SymbolTokIndex invalid group header bit width",
-        });
-    }
+    FrseError::ensure_corrupt(
+        (1..=24).contains(&tw) || (!is_lin && tw == 32),
+        "SymbolTokIndex invalid group header bit width",
+    )?;
     let next_pos = base + (n_g * tw).div_ceil(8);
     if next_pos > meta_len {
         return Err(FrseError::Truncated {
@@ -310,21 +308,19 @@ fn unpack_ends_from_meta(
         });
     }
     let rem_bits = (n_g * tw) & 7;
-    if rem_bits != 0 && (meta_over[next_pos - 1] >> rem_bits) != 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "SymbolTokIndex non-zero trailing padding bits",
-        });
-    }
+    FrseError::ensure_corrupt(
+        rem_bits == 0 || (meta_over[next_pos - 1] >> rem_bits) == 0,
+        "SymbolTokIndex non-zero trailing padding bits",
+    )?;
     unpack_lsb_u32(&meta_over[base..], n_g, bw_u8, out);
     if is_lin {
         let mut acc = min_delta.wrapping_add(base_tc);
         for slot in &mut out[..n_g] {
             let v = i64::from(acc) + i64::from(*slot);
-            if v < 0 || v > i64::from(u32::MAX) {
-                return Err(FrseError::CorruptBlock {
-                    detail: "SymbolTokIndex linear-slope end out of u32 range",
-                });
-            }
+            FrseError::ensure_corrupt(
+                (0..=i64::from(u32::MAX)).contains(&v),
+                "SymbolTokIndex linear-slope end out of u32 range",
+            )?;
             *slot = narrow(v);
             acc = acc.wrapping_add(base_tc);
         }
@@ -335,11 +331,10 @@ fn unpack_ends_from_meta(
 impl<'a> SymbolTokIndexView<'a> {
     #[inline]
     fn open_constant(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
-        if section.len() != CONSTANT_WIRE_LEN {
-            return Err(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex constant section length mismatch",
-            });
-        }
+        FrseError::ensure_corrupt(
+            section.len() == CONSTANT_WIRE_LEN,
+            "SymbolTokIndex constant section length mismatch",
+        )?;
         let ctc = u32::from_le_bytes([section[1], section[2], section[3], section[4]]);
         let total_tokens = u32::try_from(u64::from(ctc) * u64::from(num_rows)).map_err(|_| {
             FrseError::CorruptBlock {
@@ -385,11 +380,10 @@ impl<'a> SymbolTokIndexView<'a> {
     /// Open a trusted `SymbolTokIndex` section in `O(1)` time.
     pub(crate) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
         if num_rows == 0 {
-            if !section.is_empty() {
-                return Err(FrseError::CorruptBlock {
-                    detail: "empty SymbolTokIndex must have zero bytes",
-                });
-            }
+            FrseError::ensure_corrupt(
+                section.is_empty(),
+                "empty SymbolTokIndex must have zero bytes",
+            )?;
             return Ok(Self {
                 num_rows: 0,
                 total_tokens: 0,
@@ -417,14 +411,12 @@ impl<'a> SymbolTokIndexView<'a> {
         if num_rows == 0 {
             return Ok((view, 0));
         }
-        if section[section.len() - SYMBOL_WIRE_TAIL_PAD..]
-            .iter()
-            .any(|&b| b != 0)
-        {
-            return Err(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex trailing pad bytes must be zero",
-            });
-        }
+        FrseError::ensure_corrupt(
+            section[section.len() - SYMBOL_WIRE_TAIL_PAD..]
+                .iter()
+                .all(|&b| b == 0),
+            "SymbolTokIndex trailing pad bytes must be zero",
+        )?;
         match view.kind {
             TokIndexKind::Empty | TokIndexKind::Constant(_) => Ok((view, view.total_tokens)),
             TokIndexKind::BlockDir { .. } => Self::validate_block_dir(view, num_rows),
@@ -450,21 +442,19 @@ impl<'a> SymbolTokIndexView<'a> {
         let mut all_same_cnt = true;
         for g in 0..num_groups {
             let (tok_base, meta_off) = parse_dir_entry(block_dir, g);
-            if tok_base != expected_tok_base || meta_off as usize != expected_meta_off {
-                return Err(FrseError::CorruptBlock {
-                    detail: "SymbolTokIndex block_dir entry mismatch",
-                });
-            }
+            FrseError::ensure_corrupt(
+                tok_base == expected_tok_base && meta_off as usize == expected_meta_off,
+                "SymbolTokIndex block_dir entry mismatch",
+            )?;
             let n_g = ((num_rows as usize) - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
             expected_meta_off =
                 unpack_ends_from_meta(meta_over, meta_off as usize, n_g, &mut ends)?;
             let mut prev = 0u32;
             for &e in &ends[..n_g] {
-                if e < prev {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "SymbolTokIndex cumulative local_tok_ends are non-monotonic",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    e >= prev,
+                    "SymbolTokIndex cumulative local_tok_ends are non-monotonic",
+                )?;
                 let cnt = e - prev;
                 match first_row_cnt {
                     None => first_row_cnt = Some(cnt),
@@ -480,21 +470,18 @@ impl<'a> SymbolTokIndexView<'a> {
                         detail: "SymbolTokIndex cumulative token base overflows u32",
                     })?;
         }
-        if expected_meta_off != meta_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex trailing bytes in metadata",
-            });
-        }
-        if all_same_cnt {
-            return Err(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex constant token counts must use Mode 0",
-            });
-        }
-        if header_total_tokens != expected_tok_base {
-            return Err(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex header total_tokens mismatch",
-            });
-        }
+        FrseError::ensure_corrupt(
+            expected_meta_off == meta_len,
+            "SymbolTokIndex trailing bytes in metadata",
+        )?;
+        FrseError::ensure_corrupt(
+            !all_same_cnt,
+            "SymbolTokIndex constant token counts must use Mode 0",
+        )?;
+        FrseError::ensure_corrupt(
+            header_total_tokens == expected_tok_base,
+            "SymbolTokIndex header total_tokens mismatch",
+        )?;
         Ok((view, expected_tok_base))
     }
 

@@ -17,10 +17,10 @@ use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::narrow;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 
-pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage<'a>, FrseError> {
-    let layout = ValidatedLayout::parse_verified(bytes, opts.require_checksum)?;
-    let header = layout.header();
-
+fn check_block_limits(
+    header: super::layout::BlockHeader,
+    opts: &DecodeOptions,
+) -> Result<(), FrseError> {
     if header.num_rows > opts.rows_max {
         return Err(FrseError::LimitExceeded {
             detail: "block row count exceeds limit",
@@ -31,6 +31,12 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
             detail: "block uncompressed bytes exceed limit",
         });
     }
+    Ok(())
+}
+
+pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage<'a>, FrseError> {
+    let layout = ValidatedLayout::parse_verified(bytes, opts.require_checksum)?;
+    check_block_limits(layout.header(), opts)?;
 
     let page = FrsePage {
         bytes,
@@ -60,66 +66,54 @@ fn validate_validity_section(page: FrsePage<'_>) -> Result<(), FrseError> {
     let bitmap = section;
     let num_rows = page.row_count() as usize;
     let rem_bits = num_rows & 7;
-    if rem_bits != 0 && (bitmap[bitmap.len() - 1] >> rem_bits) != 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "validity bitmap has non-zero trailing padding bits",
-        });
-    }
+    FrseError::ensure_corrupt(
+        rem_bits == 0 || (bitmap[bitmap.len() - 1] >> rem_bits) == 0,
+        "validity bitmap has non-zero trailing padding bits",
+    )?;
     let ones: usize = bitmap.iter().map(|&b| b.count_ones() as usize).sum();
-    if ones == 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "all-null block must set FLAG_ALL_NULL without validity bitmap",
-        });
-    }
-    if ones == num_rows {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-null block cannot carry validity bitmap",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(
+        ones != 0,
+        "all-null block must set FLAG_ALL_NULL without validity bitmap",
+    )?;
+    FrseError::ensure_corrupt(
+        ones != num_rows,
+        "non-null block cannot carry validity bitmap",
+    )
 }
 
 fn validate_constant(cp: crate::page::repr::ConstantPage<'_>) -> Result<(), FrseError> {
     let val = cp.value();
     let header = cp.page.layout.header();
-    if header.all_ascii() && !val.is_ascii() {
-        return Err(FrseError::CorruptBlock {
-            detail: "all_ascii Constant page contains non-ASCII byte",
-        });
-    }
+    FrseError::ensure_corrupt(
+        !header.all_ascii() || val.is_ascii(),
+        "all_ascii Constant page contains non-ASCII byte",
+    )?;
     let validity = cp.validity();
     let n = header.num_rows as usize;
     let valid_count: u64 = match validity {
         crate::page::repr::PageValidity::AllValid => n as u64,
         crate::page::repr::PageValidity::AllNull => 0,
-        _ => {
-            let mut count = 0u64;
-            for g in 0..n.div_ceil(64) {
-                count += u64::from(validity.word(g, n).count_ones());
-            }
-            count
-        }
+        _ => (0..n.div_ceil(64))
+            .map(|g| u64::from(validity.word(g, n).count_ones()))
+            .sum(),
     };
     let expected = valid_count
         .checked_mul(val.len() as u64)
         .ok_or(FrseError::CorruptBlock {
             detail: "Constant page decoded byte sum overflows u64",
         })?;
-    if expected != u64::from(header.total_raw_bytes) {
-        return Err(FrseError::CorruptBlock {
-            detail: "Constant page decoded byte sum does not match header total_raw_bytes",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(
+        expected == u64::from(header.total_raw_bytes),
+        "Constant page decoded byte sum does not match header total_raw_bytes",
+    )
 }
 
 fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Result<(), FrseError> {
     let header = wd.page.layout.header();
-    if header.all_ascii() && !wd.dict_layout.header.all_ascii() {
-        return Err(FrseError::CorruptBlock {
-            detail: "all_ascii WholeDictionary requires all_ascii dict_page",
-        });
-    }
+    FrseError::ensure_corrupt(
+        !header.all_ascii() || wd.dict_layout.header.all_ascii(),
+        "all_ascii WholeDictionary requires all_ascii dict_page",
+    )?;
     let dict_page = wd.dict_page();
     let inner_opts = DecodeOptions {
         rows_max: opts.rows_max,
@@ -150,27 +144,23 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         for (lane, &dict_id) in id_buf[..group_len].iter().enumerate() {
             let entry_len = dict_lens[dict_id as usize];
             if !validity.is_valid(group_start + lane) {
-                if entry_len != 0 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "NULL row in WholeDictionary must reference empty anchor",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    entry_len == 0,
+                    "NULL row in WholeDictionary must reference empty anchor",
+                )?;
             } else {
                 running_bytes += u64::from(entry_len);
-                if running_bytes > u64::from(header.total_raw_bytes) {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "WholeDictionary decoded byte sum exceeds header total_raw_bytes",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    running_bytes <= u64::from(header.total_raw_bytes),
+                    "WholeDictionary decoded byte sum exceeds header total_raw_bytes",
+                )?;
             }
         }
     }
-    if running_bytes != u64::from(header.total_raw_bytes) {
-        return Err(FrseError::CorruptBlock {
-            detail: "WholeDictionary decoded byte sum does not match header total_raw_bytes",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(
+        running_bytes == u64::from(header.total_raw_bytes),
+        "WholeDictionary decoded byte sum does not match header total_raw_bytes",
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -223,18 +213,16 @@ impl<'a> ValidatedFramed<'a> {
                     continue;
                 }
                 if body_len == 0 {
-                    if plen != 0 {
-                        return Err(FrseError::CorruptBlock {
-                            detail: "exact const_prefix row must have zero Delta16 prefix_len",
-                        });
-                    }
+                    FrseError::ensure_corrupt(
+                        plen == 0,
+                        "exact const_prefix row must have zero Delta16 prefix_len",
+                    )?;
                     continue;
                 }
-                if plen > prev_body_len || plen > body_len {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "Delta16 prefix length exceeds previous or current row length",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    plen <= prev_body_len && plen <= body_len,
+                    "Delta16 prefix length exceeds previous or current row length",
+                )?;
                 prev_body_len = body_len;
                 total_residual_bytes += u64::from(body_len - plen);
             }
@@ -244,14 +232,10 @@ impl<'a> ValidatedFramed<'a> {
 
     fn validate_residuals(self, total_residual_bytes: u64) -> Result<(), FrseError> {
         match self.fp.layout.residuals {
-            ResidualLayout::Empty => {
-                if total_residual_bytes != 0 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "Empty residual mode cannot have non-zero residual bytes",
-                    });
-                }
-                Ok(())
-            }
+            ResidualLayout::Empty => FrseError::ensure_corrupt(
+                total_residual_bytes == 0,
+                "Empty residual mode cannot have non-zero residual bytes",
+            ),
             ResidualLayout::Raw { payload } => {
                 self.validate_raw_residuals(payload, total_residual_bytes)
             }
@@ -298,12 +282,10 @@ impl<'a> ValidatedFramed<'a> {
         total_residual_bytes: u64,
     ) -> Result<(), FrseError> {
         if total_residual_bytes == 0 {
-            if !payload.is_empty() {
-                return Err(FrseError::CorruptBlock {
-                    detail: "zero-byte Raw residual must omit payload section",
-                });
-            }
-            return Ok(());
+            return FrseError::ensure_corrupt(
+                payload.is_empty(),
+                "zero-byte Raw residual must omit payload section",
+            );
         }
         let raw = if self.fp.layout.raw_has_group_offsets() {
             let rv = RadixPayloadView::open_trusted(self.fp.slice(payload), self.fp.num_rows())?;
@@ -311,37 +293,32 @@ impl<'a> ValidatedFramed<'a> {
             let mut gbuf = GroupLens::new();
             let mut running = 0usize;
             for group_index in 0..self.row_lens.group_count() {
-                if rv.group_packed_offset(group_index) != running {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "Raw group_offsets mismatch",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    rv.group_packed_offset(group_index) == running,
+                    "Raw group_offsets mismatch",
+                )?;
                 let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
                 for lane in 0..group_len {
                     running +=
                         RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane]);
                 }
             }
-            if running as u64 != total_residual_bytes {
-                return Err(FrseError::CorruptBlock {
-                    detail: "Raw residual payload length does not match total residual bytes",
-                });
-            }
+            FrseError::ensure_corrupt(
+                running as u64 == total_residual_bytes,
+                "Raw residual payload length does not match total residual bytes",
+            )?;
             rv.payload
         } else {
             self.fp.slice(payload)
         };
-        if raw.len() as u64 != total_residual_bytes {
-            return Err(FrseError::CorruptBlock {
-                detail: "Raw residual payload length does not match total residual bytes",
-            });
-        }
-        if self.check_ascii() && !raw.is_ascii() {
-            return Err(FrseError::CorruptBlock {
-                detail: "all_ascii flag set with non-ASCII Raw residual bytes",
-            });
-        }
-        Ok(())
+        FrseError::ensure_corrupt(
+            raw.len() as u64 == total_residual_bytes,
+            "Raw residual payload length does not match total residual bytes",
+        )?;
+        FrseError::ensure_corrupt(
+            !self.check_ascii() || raw.is_ascii(),
+            "all_ascii flag set with non-ASCII Raw residual bytes",
+        )
     }
 
     fn validate_symbol_rows(
@@ -373,11 +350,10 @@ impl<'a> ValidatedFramed<'a> {
                 let tok_end = tok_offs[lane + 1];
                 let row_tokens = tok_end - tok_pos;
                 if res_len == 0 {
-                    if row_tokens != 0 {
-                        return Err(FrseError::CorruptBlock {
-                            detail: "non-empty symbol payload for empty residual",
-                        });
-                    }
+                    FrseError::ensure_corrupt(
+                        row_tokens == 0,
+                        "non-empty symbol payload for empty residual",
+                    )?;
                     continue;
                 }
                 let decoded = match (is_u12, check_non_ascii) {
@@ -404,11 +380,10 @@ impl<'a> ValidatedFramed<'a> {
                         bits,
                     )?,
                 };
-                if decoded != res_len as u64 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "symbol payload decoded length does not match row residual length",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    decoded == res_len as u64,
+                    "symbol payload decoded length does not match row residual length",
+                )?;
             }
         }
         Ok(())
@@ -425,21 +400,18 @@ impl<'a> ValidatedFramed<'a> {
         let mut sym_table = SymbolTable::empty();
         sym_table.reload_from_wire(&mut sym_reader)?;
         sym_reader.finish()?;
-        if sym_table.body_count() == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "Symbol block cannot have an empty symbol dictionary",
-            });
-        }
-        if self.prefix_lens.is_some() && sym_table.has_long_prefixes() {
-            return Err(FrseError::CorruptBlock {
-                detail: "Delta16 Symbol block cannot contain LongPrefix entries",
-            });
-        }
-        if !sym_table.is_lex_sorted() {
-            return Err(FrseError::CorruptBlock {
-                detail: "Symbol dictionary is not strictly lexicographically sorted",
-            });
-        }
+        FrseError::ensure_corrupt(
+            sym_table.body_count() != 0,
+            "Symbol block cannot have an empty symbol dictionary",
+        )?;
+        FrseError::ensure_corrupt(
+            !(self.prefix_lens.is_some() && sym_table.has_long_prefixes()),
+            "Delta16 Symbol block cannot contain LongPrefix entries",
+        )?;
+        FrseError::ensure_corrupt(
+            sym_table.is_lex_sorted(),
+            "Symbol dictionary is not strictly lexicographically sorted",
+        )?;
 
         let mut reader = WireReader::new(payload_section);
         let stream_len = reader.read_u32_le()? as usize;
@@ -449,19 +421,16 @@ impl<'a> ValidatedFramed<'a> {
             self.fp.num_rows(),
         )?;
         let expected_stream_bytes = sym_table.checked_payload_byte_len(total_tokens as usize)?;
-        if stream.len() != expected_stream_bytes {
-            return Err(FrseError::CorruptBlock {
-                detail: "Symbol stream byte length does not match total token count",
-            });
-        }
-        if sym_table.width() == SymbolWidth::U12
-            && (total_tokens & 1) == 1
-            && (stream[stream.len() - 1] >> 4) != 0
-        {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-zero padding nibble after trailing U12 symbol code",
-            });
-        }
+        FrseError::ensure_corrupt(
+            stream.len() == expected_stream_bytes,
+            "Symbol stream byte length does not match total token count",
+        )?;
+        FrseError::ensure_corrupt(
+            !(sym_table.width() == SymbolWidth::U12
+                && (total_tokens & 1) == 1
+                && (stream[stream.len() - 1] >> 4) != 0),
+            "non-zero padding nibble after trailing U12 symbol code",
+        )?;
         self.validate_symbol_rows(&sym_table, tok_index, stream)
     }
 
@@ -480,11 +449,10 @@ impl<'a> ValidatedFramed<'a> {
             let mut validated_exceptions = 0usize;
 
             for group_index in 0..self.row_lens.group_count() {
-                if ctx.radix_view.group_packed_offset(group_index) != running_packed {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "radix group_packed_offsets mismatch",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    ctx.radix_view.group_packed_offset(group_index) == running_packed,
+                    "radix group_packed_offsets mismatch",
+                )?;
                 let group_start = group_index * PACKED_GROUP_SIZE;
                 let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
                 let valid_word = ctx.validity.word(group_index, ctx.row_count as usize);
@@ -535,33 +503,24 @@ fn validate_zero_len_row(
     allows_empty: bool,
 ) -> Result<(), FrseError> {
     if !is_valid {
-        if row_len != 0 || plen != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "NULL row must have zero row_len and zero prefix_len",
-            });
-        }
-        return Ok(());
+        return FrseError::ensure_corrupt(
+            row_len == 0 && plen == 0,
+            "NULL row must have zero row_len and zero prefix_len",
+        );
     }
-    if cp_len > 0 && !allows_empty {
-        return Err(FrseError::CorruptBlock {
-            detail: "empty valid row forbidden without FLAG_CONST_PREFIX_ALLOWS_EMPTY",
-        });
-    }
-    if plen != 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "empty row must have zero Delta16 prefix_len",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(
+        cp_len == 0 || allows_empty,
+        "empty valid row forbidden without FLAG_CONST_PREFIX_ALLOWS_EMPTY",
+    )?;
+    FrseError::ensure_corrupt(plen == 0, "empty row must have zero Delta16 prefix_len")
 }
 
 #[inline]
 fn compute_framed_body_len(row_len: u32, cp_len: u32) -> Result<u32, FrseError> {
-    if row_len < cp_len {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-empty row_len smaller than const_prefix length",
-        });
-    }
+    FrseError::ensure_corrupt(
+        row_len >= cp_len,
+        "non-empty row_len smaller than const_prefix length",
+    )?;
     Ok(row_len - cp_len)
 }
 
@@ -571,43 +530,26 @@ fn validate_framed(
     opts: &DecodeOptions,
 ) -> Result<(), FrseError> {
     let header = fp.layout.header;
-    if header.num_rows > opts.rows_max {
-        return Err(FrseError::LimitExceeded {
-            detail: "block row count exceeds limit",
-        });
-    }
-    if header.total_raw_bytes > opts.decoded_bytes_max {
-        return Err(FrseError::LimitExceeded {
-            detail: "block uncompressed bytes exceed limit",
-        });
-    }
+    check_block_limits(header, opts)?;
     if header.num_rows == 0 {
-        if !matches!(fp.layout.residuals, ResidualLayout::Empty) {
-            return Err(FrseError::CorruptBlock {
-                detail: "empty framed block must use Empty residual mode",
-            });
-        }
-        return Ok(());
+        return FrseError::ensure_corrupt(
+            matches!(fp.layout.residuals, ResidualLayout::Empty),
+            "empty framed block must use Empty residual mode",
+        );
     }
-
-    let check_ascii = header.all_ascii();
-    if check_ascii && !fp.const_prefix().is_ascii() {
-        return Err(FrseError::CorruptBlock {
-            detail: "all_ascii flag set with non-ASCII const_prefix",
-        });
-    }
-
+    FrseError::ensure_corrupt(
+        !header.all_ascii() || fp.const_prefix().is_ascii(),
+        "all_ascii flag set with non-ASCII const_prefix",
+    )?;
     let (row_lens, true_sum) = IndexedPackedU32::validate(
         fp.slice(fp.layout.row_lens),
         header.num_rows,
         opts.decoded_bytes_max,
     )?;
-    if true_sum != header.total_raw_bytes {
-        return Err(FrseError::CorruptBlock {
-            detail: "ROW_LENS sum does not match header total_raw_bytes",
-        });
-    }
-
+    FrseError::ensure_corrupt(
+        true_sum == header.total_raw_bytes,
+        "ROW_LENS sum does not match header total_raw_bytes",
+    )?;
     let prefix_lens = match fp.layout.delta16_prefix_lens() {
         Some(span) => Some(
             IndexedPackedU32::validate(fp.slice(span), header.num_rows, header.total_raw_bytes)?.0,
@@ -622,17 +564,12 @@ fn validate_framed(
     let total_residual_bytes = vf.validate_lengths()?;
     vf.validate_residuals(total_residual_bytes)?;
     if header.sorted_unique() {
-        validate_sorted_unique(page, header.has_nulls())?;
+        validate_sorted_unique(page)?;
     }
     Ok(())
 }
 
-fn validate_sorted_unique(page: FrsePage<'_>, has_nulls: bool) -> Result<(), FrseError> {
-    if has_nulls {
-        return Err(FrseError::CorruptBlock {
-            detail: "SORTED_UNIQUE block cannot have NULL rows",
-        });
-    }
+fn validate_sorted_unique(page: FrsePage<'_>) -> Result<(), FrseError> {
     let count = page.row_count();
     if count <= 1 {
         return Ok(());
@@ -648,13 +585,11 @@ fn validate_sorted_unique(page: FrsePage<'_>, has_nulls: bool) -> Result<(), Frs
         let mut prev_in_chunk: Option<&[u8]> = None;
         for w in offsets.windows(2) {
             let cur = &data[w[0] as usize..w[1] as usize];
-            if prev_in_chunk.is_some_and(|p| p >= cur)
-                || (prev_in_chunk.is_none() && have_prev && prev.as_slice() >= cur)
-            {
-                return Err(FrseError::CorruptBlock {
-                    detail: "SORTED_UNIQUE entries are not strictly ascending",
-                });
-            }
+            FrseError::ensure_corrupt(
+                !(prev_in_chunk.is_some_and(|p| p >= cur)
+                    || (prev_in_chunk.is_none() && have_prev && prev.as_slice() >= cur)),
+                "SORTED_UNIQUE entries are not strictly ascending",
+            )?;
             prev_in_chunk = Some(cur);
         }
         if let Some(last) = prev_in_chunk {
@@ -674,12 +609,11 @@ fn validate_radix_clean_row(
     res_len: usize,
     running_packed: &mut usize,
 ) -> Result<(), FrseError> {
-    if let ParsedRadixMeta::SkeletonNibble16 { skeleton, .. } = meta
-        && res_len != usize::from(skeleton.total_len())
-    {
-        return Err(FrseError::CorruptBlock {
-            detail: "SkeletonNibble16 clean row length does not match template total_len",
-        });
+    if let ParsedRadixMeta::SkeletonNibble16 { skeleton, .. } = meta {
+        FrseError::ensure_corrupt(
+            res_len == usize::from(skeleton.total_len()),
+            "SkeletonNibble16 clean row length does not match template total_len",
+        )?;
     }
     let plen = meta.packed_len_for_clean_row(res_len);
     let packed_end = running_packed
@@ -701,11 +635,10 @@ fn validate_radix_clean_row(
             alphabet.is_canonical(slice, usize::from(skeleton.variable_len()), digits)
         }
     };
-    if !canonical {
-        return Err(FrseError::CorruptBlock {
-            detail: "non-canonical radix packed row digits or padding",
-        });
-    }
+    FrseError::ensure_corrupt(
+        canonical,
+        "non-canonical radix packed row digits or padding",
+    )?;
     *running_packed = packed_end;
     Ok(())
 }
@@ -716,27 +649,19 @@ fn validate_radix_exception_row(
     res_len: usize,
     check_ascii: bool,
 ) -> Result<(), FrseError> {
-    if !is_valid {
-        return Err(FrseError::CorruptBlock {
-            detail: "radix exception references a NULL row",
-        });
-    }
-    if res_len == 0 || raw_exc.is_empty() {
-        return Err(FrseError::CorruptBlock {
-            detail: "radix exception cannot reference an empty residual",
-        });
-    }
-    if raw_exc.len() != res_len {
-        return Err(FrseError::CorruptBlock {
-            detail: "radix exception byte length does not match row residual length",
-        });
-    }
-    if check_ascii && !raw_exc.is_ascii() {
-        return Err(FrseError::CorruptBlock {
-            detail: "all_ascii flag set with non-ASCII radix exception",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(is_valid, "radix exception references a NULL row")?;
+    FrseError::ensure_corrupt(
+        res_len != 0 && !raw_exc.is_empty(),
+        "radix exception cannot reference an empty residual",
+    )?;
+    FrseError::ensure_corrupt(
+        raw_exc.len() == res_len,
+        "radix exception byte length does not match row residual length",
+    )?;
+    FrseError::ensure_corrupt(
+        !check_ascii || raw_exc.is_ascii(),
+        "all_ascii flag set with non-ASCII radix exception",
+    )
 }
 
 fn finish_radix_validation(
@@ -751,27 +676,22 @@ fn finish_radix_validation(
     } else {
         running_packed + crate::codecs::radix::RADIX_WIRE_TAIL_PAD
     };
-    if ctx.radix_view.payload.len() != expected_len {
-        return Err(FrseError::CorruptBlock {
-            detail: "radix packed payload length does not match rows plus tail pad",
-        });
-    }
-    if running_packed > 0
-        && ctx.radix_view.payload[running_packed..]
-            .iter()
-            .any(|&b| b != 0)
-    {
-        return Err(FrseError::CorruptBlock {
-            detail: "radix packed payload trailing pad bytes must be zero",
-        });
-    }
-    if let Some(ex) = ctx.exceptions
-        && validated_exceptions != ex.len()
-    {
-        return Err(FrseError::CorruptBlock {
-            detail: "radix exception table contains unreferenced entries",
-        });
-    }
+    FrseError::ensure_corrupt(
+        ctx.radix_view.payload.len() == expected_len,
+        "radix packed payload length does not match rows plus tail pad",
+    )?;
+    FrseError::ensure_corrupt(
+        running_packed == 0
+            || ctx.radix_view.payload[running_packed..]
+                .iter()
+                .all(|&b| b == 0),
+        "radix packed payload trailing pad bytes must be zero",
+    )?;
+    FrseError::ensure_corrupt(
+        ctx.exceptions
+            .is_none_or(|ex| validated_exceptions == ex.len()),
+        "radix exception table contains unreferenced entries",
+    )?;
     if check_ascii && saw_clean_row {
         let meta_ascii = match ctx.meta {
             ParsedRadixMeta::Nibble16 { alphabet } => alphabet.is_ascii(),
@@ -780,11 +700,10 @@ fn finish_radix_validation(
                 alphabet.is_ascii() && skeleton.is_ascii()
             }
         };
-        if !meta_ascii {
-            return Err(FrseError::CorruptBlock {
-                detail: "all_ascii flag set with non-ASCII radix alphabet or skeleton",
-            });
-        }
+        FrseError::ensure_corrupt(
+            meta_ascii,
+            "all_ascii flag set with non-ASCII radix alphabet or skeleton",
+        )?;
     }
     Ok(())
 }

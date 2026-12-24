@@ -109,12 +109,41 @@ impl FrseError {
     }
 
     /// `Ok` iff `range` is a forward (`start <= end`) sub-range of `0..row_count`.
+    #[inline(always)]
     pub(crate) const fn check_range(range: &Range<u32>, row_count: u32) -> Result<(), Self> {
         if range.start <= range.end && range.end <= row_count {
             Ok(())
         } else {
             Err(Self::range_out_of_bounds(range))
         }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn ensure_corrupt(cond: bool, detail: &'static str) -> Result<(), Self> {
+        if cond {
+            Ok(())
+        } else {
+            Err(Self::CorruptBlock { detail })
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn ensure_input(cond: bool, detail: &'static str) -> Result<(), Self> {
+        if cond {
+            Ok(())
+        } else {
+            Err(Self::InvalidInput { detail })
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_ids(ids: &[u32], row_count: u32) -> Result<(), Self> {
+        for &id in ids {
+            if id >= row_count {
+                return Err(Self::id_out_of_bounds(id));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) const fn buffer_too_small(required: u64) -> Self {

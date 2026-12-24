@@ -578,25 +578,18 @@ impl ValidatedLayout {
         header: BlockHeader,
         dir: &[SectionSpan; SECTION_SLOTS],
     ) -> Result<Self, FrseError> {
-        let (required, allowed) = expected_section_masks(header)?;
-        if (header.section_mask & required) != required || (header.section_mask & !allowed) != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "section_mask does not match header mode and flags",
-            });
-        }
+        check_section_mask(header, "section_mask does not match header mode and flags")?;
         let validity = validate_validity_slot(bytes, header, dir)?;
         if header.is_constant() {
             let value = dir[SLOT_CONST_PREFIX];
             let max_bytes = u64::from(header.num_rows) * u64::from(value.len);
-            if header.total_raw_bytes == 0
-                || u64::from(header.total_raw_bytes) > max_bytes
-                || !header.total_raw_bytes.is_multiple_of(value.len)
-                || (!header.has_nulls() && u64::from(header.total_raw_bytes) != max_bytes)
-            {
-                return Err(FrseError::CorruptBlock {
-                    detail: "Constant page total_raw_bytes inconsistent with row count and value length",
-                });
-            }
+            FrseError::ensure_corrupt(
+                header.total_raw_bytes != 0
+                    && u64::from(header.total_raw_bytes) <= max_bytes
+                    && header.total_raw_bytes.is_multiple_of(value.len)
+                    && (header.has_nulls() || u64::from(header.total_raw_bytes) == max_bytes),
+                "Constant page total_raw_bytes inconsistent with row count and value length",
+            )?;
             return Ok(Self::Constant {
                 header,
                 validity,
@@ -811,16 +804,10 @@ fn parse_and_validate_dir(
             bytes[dir_pos + 3],
         ]);
         dir_pos += 4;
-        if len == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "present section slot must have non-zero length",
-            });
-        }
-        let Some(end) = cursor.checked_add(len) else {
-            return Err(FrseError::CorruptBlock {
-                detail: "section span offset + len overflow",
-            });
-        };
+        FrseError::ensure_corrupt(len != 0, "present section slot must have non-zero length")?;
+        let end = cursor.checked_add(len).ok_or(FrseError::CorruptBlock {
+            detail: "section span offset + len overflow",
+        })?;
         if end > body_len {
             return Err(FrseError::Truncated {
                 expected: u64::from(end),
@@ -841,6 +828,14 @@ fn parse_and_validate_dir(
     Ok(dir)
 }
 
+fn check_section_mask(header: BlockHeader, detail: &'static str) -> Result<(), FrseError> {
+    let (required, allowed) = expected_section_masks(header)?;
+    FrseError::ensure_corrupt(
+        (header.section_mask & required) == required && (header.section_mask & !allowed) == 0,
+        detail,
+    )
+}
+
 /// Declarative `(required_mask, allowed_mask)` of `section_mask` bits for `header`.
 ///
 /// Checking `(mask & required) == required && (mask & !allowed) == 0` validates every required
@@ -856,21 +851,18 @@ fn expected_section_masks(header: BlockHeader) -> Result<(u8, u8), FrseError> {
         return Ok((m, m));
     }
     if header.anchor_mode == AnchorMode::WholeDictionary {
-        if header.num_rows == 0 || header.all_null() {
-            return Err(FrseError::CorruptBlock {
-                detail: "WholeDictionary cannot be empty or all-null",
-            });
-        }
+        FrseError::ensure_corrupt(
+            header.num_rows != 0 && !header.all_null(),
+            "WholeDictionary cannot be empty or all-null",
+        )?;
         let m = val_bit | bit(SLOT_DICT_PAGE) | bit(SLOT_DICT_IDS);
         return Ok((m, m));
     }
-    let empty_or_all_null = header.num_rows == 0 || header.all_null();
-    if empty_or_all_null && (header.has_const_prefix() || header.anchor_mode == AnchorMode::Delta16)
-    {
-        return Err(FrseError::CorruptBlock {
-            detail: "empty or all-null block cannot carry const_prefix or Delta16",
-        });
-    }
+    FrseError::ensure_corrupt(
+        !((header.num_rows == 0 || header.all_null())
+            && (header.has_const_prefix() || header.anchor_mode == AnchorMode::Delta16)),
+        "empty or all-null block cannot carry const_prefix or Delta16",
+    )?;
     let mut req = val_bit;
     if header.has_const_prefix() {
         req |= bit(SLOT_CONST_PREFIX);
@@ -916,10 +908,11 @@ fn validate_validity_slot(
             span.slice(bytes),
             header.num_rows,
         )?;
-    } else if span.len as usize != (header.num_rows as usize).div_ceil(8) {
-        return Err(FrseError::CorruptBlock {
-            detail: "validity section length does not match row count",
-        });
+    } else {
+        FrseError::ensure_corrupt(
+            span.len as usize == (header.num_rows as usize).div_ceil(8),
+            "validity section length does not match row count",
+        )?;
     }
     Ok(Some(span))
 }
@@ -934,28 +927,23 @@ fn validate_whole_dictionary_layout(
     let ids = dir[SLOT_DICT_IDS];
     let dict_bytes = dict_page.slice(bytes);
     let (dict_header, dict_dir) = parse_header_and_dir(dict_bytes)?;
-    if dict_header.anchor_mode == AnchorMode::WholeDictionary {
-        return Err(FrseError::CorruptBlock {
-            detail: "WholeDictionary dict_page cannot be nested WholeDictionary",
-        });
-    }
-    if dict_header.is_constant()
-        || dict_header.has_nulls()
-        || dict_header.all_null()
-        || dict_header.has_checksum()
-        || !dict_header.sorted_unique()
-        || dict_header.num_rows == 0
-    {
-        return Err(FrseError::CorruptBlock {
-            detail: "WholeDictionary dict_page must be non-empty, FLAG_SORTED_UNIQUE Framed with no nulls or checksum",
-        });
-    }
-    let (req, allowed) = expected_section_masks(dict_header)?;
-    if (dict_header.section_mask & req) != req || (dict_header.section_mask & !allowed) != 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: "WholeDictionary dict_page section_mask mismatch",
-        });
-    }
+    FrseError::ensure_corrupt(
+        dict_header.anchor_mode != AnchorMode::WholeDictionary,
+        "WholeDictionary dict_page cannot be nested WholeDictionary",
+    )?;
+    FrseError::ensure_corrupt(
+        !dict_header.is_constant()
+            && !dict_header.has_nulls()
+            && !dict_header.all_null()
+            && !dict_header.has_checksum()
+            && dict_header.sorted_unique()
+            && dict_header.num_rows != 0,
+        "WholeDictionary dict_page must be non-empty, FLAG_SORTED_UNIQUE Framed with no nulls or checksum",
+    )?;
+    check_section_mask(
+        dict_header,
+        "WholeDictionary dict_page section_mask mismatch",
+    )?;
     let dict_layout = build_framed_layout(dict_header, None, &dict_dir);
     Ok(ValidatedLayout::WholeDictionary {
         header,
@@ -1251,23 +1239,22 @@ impl<'a> WireBlockBuilder<'a> {
 }
 
 #[cfg(test)]
-impl WireBlockBuilder<'_> {
-    fn build_vec(
-        capacity_hint: usize,
-        header: BlockHeader,
-        populate: impl FnOnce(&mut WireBlockBuilder<'_>) -> Result<(), FrseError>,
-    ) -> Result<Vec<u8>, FrseError> {
-        let mut out = Vec::new();
-        let mut builder = WireBlockBuilder::new_in(&mut out, capacity_hint, SECTION_SLOTS);
-        populate(&mut builder)?;
-        builder.finish(header)?;
-        Ok(out)
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WireBlockBuilder<'_> {
+        fn build_vec(
+            capacity_hint: usize,
+            header: BlockHeader,
+            populate: impl FnOnce(&mut WireBlockBuilder<'_>) -> Result<(), FrseError>,
+        ) -> Result<Vec<u8>, FrseError> {
+            let mut out = Vec::new();
+            let mut builder = WireBlockBuilder::new_in(&mut out, capacity_hint, SECTION_SLOTS);
+            populate(&mut builder)?;
+            builder.finish(header)?;
+            Ok(out)
+        }
+    }
 
     fn build_minimal_dict_page(num_entries: u32, raw_bytes: &[u8]) -> Vec<u8> {
         let hdr = BlockHeader::new(

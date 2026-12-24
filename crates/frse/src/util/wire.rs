@@ -188,18 +188,10 @@ impl<'a> WireReader<'a> {
         let mut shift = 0u32;
         for _ in 0..5 {
             let b = self.read_u8()?;
-            if shift == 28 && (b & 0xF0) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "varint overflows u32",
-                });
-            }
+            FrseError::ensure_corrupt(!(shift == 28 && (b & 0xF0) != 0), "varint overflows u32")?;
             val |= u32::from(b & 0x7F) << shift;
             if (b & 0x80) == 0 {
-                if shift > 0 && b == 0 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "non-canonical overlong varint",
-                    });
-                }
+                FrseError::ensure_corrupt(!(shift > 0 && b == 0), "non-canonical overlong varint")?;
                 return Ok(val);
             }
             shift += 7;
@@ -567,36 +559,17 @@ fn read_canonical_value_min(
     reader: &mut WireReader<'_>,
     value_min_code: u8,
 ) -> Result<u32, FrseError> {
-    match value_min_code {
-        0 => Ok(0u32),
-        1 => {
-            let value = u32::from(reader.read_u8()?);
-            if value == 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical packed integer base width",
-                });
-            }
-            Ok(value)
-        }
-        2 => {
-            let value = u32::from(reader.read_u16_le()?);
-            if value < 256 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical packed integer base width",
-                });
-            }
-            Ok(value)
-        }
-        _ => {
-            let value = reader.read_u32_le()?;
-            if value < 65_536 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical packed integer base width",
-                });
-            }
-            Ok(value)
-        }
-    }
+    let (value, min_valid) = match value_min_code {
+        0 => return Ok(0),
+        1 => (u32::from(reader.read_u8()?), 1u32),
+        2 => (u32::from(reader.read_u16_le()?), 256u32),
+        _ => (reader.read_u32_le()?, 65_536u32),
+    };
+    FrseError::ensure_corrupt(
+        value >= min_valid,
+        "non-canonical packed integer base width",
+    )?;
+    Ok(value)
 }
 
 /// Parse a single FOR mini-block group header from `reader` and validate structural bounds,
@@ -609,11 +582,10 @@ pub(super) fn parse_group<'a>(
     let header = reader.read_u8()?;
     let bit_width = header & 0x3F;
     let value_min_code = header >> 6;
-    if bit_width > PACKED_U32_BIT_WIDTH_MAX {
-        return Err(FrseError::CorruptBlock {
-            detail: "packed integer bit_width out of range",
-        });
-    }
+    FrseError::ensure_corrupt(
+        bit_width <= PACKED_U32_BIT_WIDTH_MAX,
+        "packed integer bit_width out of range",
+    )?;
     let value_min = read_canonical_value_min(reader, value_min_code)?;
     let packed_bytes = (group_len * usize::from(bit_width)).div_ceil(8);
     let packed = reader.read_bytes(packed_bytes)?;
@@ -697,11 +669,10 @@ fn unpack_deltas_checked<const VALIDATE: bool>(
     if VALIDATE {
         let tail_bits: u32 = narrow(total_bits & BYTE_BIT_MASK);
         // `tail_bits != 0` means `total_bits > 0`, so the short-circuit guards the last-byte index.
-        if tail_bits != 0 && packed[packed.len() - 1] >> tail_bits != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "packed integer group has non-zero padding bits",
-            });
-        }
+        FrseError::ensure_corrupt(
+            tail_bits == 0 || packed[packed.len() - 1] >> tail_bits == 0,
+            "packed integer group has non-zero padding bits",
+        )?;
     }
     unpack_lsb_u32(packed, count, bit_width, deltas);
     if !VALIDATE {
@@ -849,17 +820,11 @@ fn check_group_delta_max(
     delta_max: u32,
     width_detail: &'static str,
 ) -> Result<(), FrseError> {
-    if (delta_max >> (u32::from(bit_width) - 1)) == 0 {
-        return Err(FrseError::CorruptBlock {
-            detail: width_detail,
-        });
-    }
-    if value_min.checked_add(delta_max).is_none() {
-        return Err(FrseError::CorruptBlock {
-            detail: "packed integer value overflow",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt((delta_max >> (u32::from(bit_width) - 1)) != 0, width_detail)?;
+    FrseError::ensure_corrupt(
+        value_min.checked_add(delta_max).is_some(),
+        "packed integer value overflow",
+    )
 }
 
 /// Unpack one FOR mini-block group (`1 <= group_len <= 64`) into `out[..group_len]`, enforcing
@@ -886,11 +851,10 @@ pub(super) fn unpack_group_checked<const VALIDATE: bool>(
     if VALIDATE {
         // A canonical group's base is its minimum (some delta is zero), and its widest delta uses
         // the top bit.
-        if non_zero_count == group_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-canonical packed integer group: base is not the minimum",
-            });
-        }
+        FrseError::ensure_corrupt(
+            non_zero_count != group_len,
+            "non-canonical packed integer group: base is not the minimum",
+        )?;
         check_group_delta_max(
             value_min,
             bit_width,

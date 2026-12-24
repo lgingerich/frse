@@ -199,11 +199,10 @@ impl<'a> FoldedValidityView<'a> {
     /// Open in strict `O(1)` time, checking section framing and alignment without scanning blocks.
     #[inline]
     pub(crate) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
-        if num_rows == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "folded validity section forbidden for empty block",
-            });
-        }
+        FrseError::ensure_corrupt(
+            num_rows != 0,
+            "folded validity section forbidden for empty block",
+        )?;
         let num_blocks = (num_rows as usize).div_ceil(BITMAP_WORD_BITS);
         let tags_bytes = num_blocks.div_ceil(4);
         let sb_bytes = if num_blocks > 32 {
@@ -212,11 +211,10 @@ impl<'a> FoldedValidityView<'a> {
             0
         };
         let header_len = tags_bytes + sb_bytes;
-        if section.len() < header_len || !(section.len() - header_len).is_multiple_of(8) {
-            return Err(FrseError::CorruptBlock {
-                detail: "folded validity section length is invalid",
-            });
-        }
+        FrseError::ensure_corrupt(
+            section.len() >= header_len && (section.len() - header_len).is_multiple_of(8),
+            "folded validity section length is invalid",
+        )?;
         Ok(Self {
             tags: &section[..tags_bytes],
             sb_ranks: &section[tags_bytes..header_len],
@@ -230,49 +228,41 @@ impl<'a> FoldedValidityView<'a> {
         let view = Self::open_trusted(section, num_rows)?;
         let num_blocks = view.num_blocks as usize;
         let rem_tags = num_blocks & 3;
-        if rem_tags != 0 && (view.tags[view.tags.len() - 1] >> (rem_tags * 2)) != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "folded validity tags have non-zero trailing padding bits",
-            });
-        }
+        FrseError::ensure_corrupt(
+            rem_tags == 0 || (view.tags[view.tags.len() - 1] >> (rem_tags * 2)) == 0,
+            "folded validity tags have non-zero trailing padding bits",
+        )?;
         let expected_mixed = view.mixed_words.len() / 8;
         let mut mixed_seen = 0usize;
         let mut total_valid = 0usize;
         let n = num_rows as usize;
         for g in 0..num_blocks {
             if num_blocks > 32 && (g & 31) == 0 {
-                let sb = g >> 5;
-                let rank = view.sb_rank(sb);
-                if rank != mixed_seen {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "folded validity superblock rank mismatch",
-                    });
-                }
+                FrseError::ensure_corrupt(
+                    view.sb_rank(g >> 5) == mixed_seen,
+                    "folded validity superblock rank mismatch",
+                )?;
             }
             let block_len = (n - g * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
             let full_mask = word_tail_mask(block_len);
-            let tag = view.block_tag(g);
-            match tag {
+            match view.block_tag(g) {
                 0 => total_valid += block_len,
                 1 => {}
                 2 => {
-                    if mixed_seen >= expected_mixed {
-                        return Err(FrseError::CorruptBlock {
-                            detail: "folded validity mixed block count exceeds word array",
-                        });
-                    }
+                    FrseError::ensure_corrupt(
+                        mixed_seen < expected_mixed,
+                        "folded validity mixed block count exceeds word array",
+                    )?;
                     let word = view.mixed_word(mixed_seen);
                     mixed_seen += 1;
-                    if (word & !full_mask) != 0 {
-                        return Err(FrseError::CorruptBlock {
-                            detail: "folded validity mixed word has non-zero trailing bits",
-                        });
-                    }
-                    if word == 0 || word == full_mask {
-                        return Err(FrseError::CorruptBlock {
-                            detail: "folded validity mixed block must not be all-valid or all-null",
-                        });
-                    }
+                    FrseError::ensure_corrupt(
+                        (word & !full_mask) == 0,
+                        "folded validity mixed word has non-zero trailing bits",
+                    )?;
+                    FrseError::ensure_corrupt(
+                        word != 0 && word != full_mask,
+                        "folded validity mixed block must not be all-valid or all-null",
+                    )?;
                     total_valid += word.count_ones() as usize;
                 }
                 _ => {
@@ -282,16 +272,14 @@ impl<'a> FoldedValidityView<'a> {
                 }
             }
         }
-        if mixed_seen != expected_mixed {
-            return Err(FrseError::CorruptBlock {
-                detail: "folded validity mixed word array has trailing unused entries",
-            });
-        }
-        if total_valid == 0 || total_valid == n {
-            return Err(FrseError::CorruptBlock {
-                detail: "folded validity must contain both valid and NULL rows",
-            });
-        }
+        FrseError::ensure_corrupt(
+            mixed_seen == expected_mixed,
+            "folded validity mixed word array has trailing unused entries",
+        )?;
+        FrseError::ensure_corrupt(
+            total_valid != 0 && total_valid != n,
+            "folded validity must contain both valid and NULL rows",
+        )?;
         Ok(view)
     }
 
@@ -710,17 +698,16 @@ pub(super) fn normalize_validity_at(
     if row_count == 0 {
         return Ok((None, 0));
     }
-    let Some(end_bit) = bit_offset.checked_add(u64::from(row_count)) else {
-        return Err(FrseError::InvalidInput {
+    let end_bit = bit_offset
+        .checked_add(u64::from(row_count))
+        .ok_or(FrseError::InvalidInput {
             detail: "validity bitmap bit_offset overflow",
-        });
-    };
+        })?;
     let required_raw_bytes: usize = narrow(end_bit.div_ceil(8));
-    if raw.len() < required_raw_bytes {
-        return Err(FrseError::InvalidInput {
-            detail: "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
-        });
-    }
+    FrseError::ensure_input(
+        raw.len() >= required_raw_bytes,
+        "validity bitmap shorter than bit_offset + ceil(num_rows / 8)",
+    )?;
     let byte_offset: usize = narrow(bit_offset >> BYTE_SHIFT);
     let bit_shift: usize = narrow(bit_offset & BYTE_BIT_MASK as u64);
     let required_bytes = (row_count as usize).div_ceil(8);
