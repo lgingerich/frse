@@ -60,7 +60,7 @@ pub(super) fn decode_framed_range(
     out: RangeOut<'_>,
 ) -> Result<u32, FrseError> {
     let mut scratch = FramedTileScratch::default();
-    decode_framed_range_with_scratch(fp, range, out, &mut scratch, None, false)
+    decode_framed_range_with_scratch(fp, range, out, &mut scratch, None)
 }
 
 pub(in crate::page) fn decode_framed_range_with_scratch(
@@ -69,7 +69,6 @@ pub(in crate::page) fn decode_framed_range_with_scratch(
     out: RangeOut<'_>,
     scratch: &mut FramedTileScratch,
     sym_table: Option<&SymbolTable>,
-    strip_cp: bool,
 ) -> Result<u32, FrseError> {
     let row_lens = fp.row_lens()?;
     let cp = fp.const_prefix();
@@ -106,7 +105,6 @@ pub(in crate::page) fn decode_framed_range_with_scratch(
                 None => decode_direct_symbol_range(
                     (table, sym_view, row_lens),
                     cp,
-                    strip_cp,
                     r,
                     out,
                     &mut scratch.body_scratch,
@@ -521,7 +519,6 @@ pub(super) fn decode_delta16_raw_range(
 pub(super) fn decode_direct_symbol_range(
     (table, sym_view, row_lens): (&SymbolTable, SymbolPayloadView<'_>, IndexedPackedU32<'_>),
     cp: &[u8],
-    strip_cp: bool,
     range: Range<usize>,
     out: RangeOut<'_>,
     body_scratch: &mut Vec<u8>,
@@ -529,30 +526,21 @@ pub(super) fn decode_direct_symbol_range(
     let mut write_off = 0u32;
     let mut out_row = 0usize;
     let mut min_rlen = u32::MAX;
-    let cp_strip_u32: u32 = if strip_cp { narrow(cp.len()) } else { 0 };
     // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
     // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
     for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
         let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
-        if strip_cp {
-            for (slot, &rlen) in dst.iter_mut().zip(chunk) {
-                min_rlen = min_rlen.min(rlen);
-                write_off = write_off.wrapping_add(rlen.saturating_sub(cp_strip_u32));
-                *slot = write_off;
-            }
-        } else {
-            for (slot, &rlen) in dst.iter_mut().zip(chunk) {
-                min_rlen = min_rlen.min(rlen);
-                write_off = write_off.wrapping_add(rlen);
-                *slot = write_off;
-            }
+        for (slot, &rlen) in dst.iter_mut().zip(chunk) {
+            min_rlen = min_rlen.min(rlen);
+            write_off = write_off.wrapping_add(rlen);
+            *slot = write_off;
         }
         out_row += chunk.len();
     });
     if write_off == 0 {
         return 0;
     }
-    if cp.is_empty() || strip_cp {
+    if cp.is_empty() {
         decode_direct_symbol_plain(table, sym_view, range, out.output, out.row_offsets);
     } else {
         decode_direct_symbol_prefixed(

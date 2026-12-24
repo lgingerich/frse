@@ -415,14 +415,33 @@ impl<'a> FilterScope<'a> {
         let apply = |dst: &mut u64, active: u64| {
             *dst = if INVERT_DST { active & !*dst } else { active };
         };
-        if full_val && self.selection_mask.is_none() {
+        if self.selection_mask.is_none() {
             let (lo_mask, hi_mask) = self.boundary_masks();
-            for dst in out.iter_mut() {
-                apply(dst, u64::MAX);
+            if full_val {
+                for dst in out.iter_mut() {
+                    apply(dst, u64::MAX);
+                }
+                out[0] &= lo_mask;
+                out[out_words - 1] &= hi_mask;
+                return;
             }
-            out[0] &= lo_mask;
-            out[out_words - 1] &= hi_mask;
-            return;
+            if let PageValidity::Bitmap(src) = validity {
+                let (chunks, tail) = src[self.start_word() * 8..].as_chunks::<8>();
+                let full = out_words.min(chunks.len());
+                for (dst, chunk) in out[..full].iter_mut().zip(&chunks[..full]) {
+                    let raw = u64::from_le_bytes(*chunk);
+                    apply(dst, if WANT_NULL { !raw } else { raw });
+                }
+                if full < out_words {
+                    let mut buf = [0u8; 8];
+                    buf[..tail.len()].copy_from_slice(tail);
+                    let raw = u64::from_le_bytes(buf);
+                    apply(&mut out[full], if WANT_NULL { !raw } else { raw });
+                }
+                out[0] &= lo_mask;
+                out[out_words - 1] &= hi_mask;
+                return;
+            }
         }
         for (w, dst) in self.group_range().zip(out.iter_mut()) {
             let v = if full_val {

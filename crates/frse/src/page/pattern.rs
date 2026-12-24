@@ -571,12 +571,6 @@ impl AsciiSeg {
                 .iter()
                 .all(|&(pos, b)| byte_matches::<IGNORE_ASCII_CASE>(slice[pos as usize], b))
     }
-
-    #[inline]
-    fn as_pure_literal(&self) -> Option<&[u8]> {
-        (self.best_off == 0 && self.best_lit.len() == self.len as usize)
-            .then_some(self.best_lit.as_slice())
-    }
 }
 
 struct AsciiSegments {
@@ -607,22 +601,6 @@ impl AsciiSegments {
             min_len,
         })
     }
-}
-
-/// Result of simplifying a compiled matcher against a page's `const_prefix` on an ASCII page.
-pub(super) enum ConstPrefixAsciiOutcome {
-    /// No row on the page can match.
-    NoMatch,
-    /// Every non-empty row with exact byte length `len` matches.
-    ExactLen(u32),
-    /// Every row with byte length `>= len` matches (always `>= 2`).
-    MinLen(u32),
-    /// Every non-empty row matches.
-    AllNonEmpty,
-    /// Reduces to `ends_with(suffix)` with minimum total length `prefix_len + suffix.len()`.
-    EndsWith { prefix_len: u32, suffix: Vec<u8> },
-    /// Continue with remaining matcher starting at `cp_skip` bytes into each row.
-    Continue { cp_skip: u32 },
 }
 
 struct SimdAsciiSeg<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
@@ -798,150 +776,6 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
     #[must_use]
     pub(super) fn min_len(&self) -> usize {
         u64_to_usize(self.min_len)
-    }
-
-    /// Simplify an anchored leading segment (or single unanchored `%lit_{k}%` segment) against `cp`
-    /// on an all-ASCII page (where every `_` is 1 byte).
-    #[must_use]
-    pub(super) fn simplify_with_const_prefix_ascii(
-        &mut self,
-        cp: &[u8],
-    ) -> ConstPrefixAsciiOutcome {
-        if cp.is_empty() {
-            return ConstPrefixAsciiOutcome::Continue { cp_skip: 0 };
-        }
-        let cp_skip = if let Some(segs) = &mut self.segments
-            && segs.anchored_start
-            && segs.segments.first().is_some_and(|f| f.len() <= cp.len())
-        {
-            let first_len = segs.segments[0].len();
-            if !segs.segments[0].matches_anchored::<IGNORE_ASCII_CASE>(&cp[..first_len]) {
-                return ConstPrefixAsciiOutcome::NoMatch;
-            }
-            if segs.segments.len() == 1 {
-                return if segs.anchored_end {
-                    u32::try_from(first_len).map_or(
-                        ConstPrefixAsciiOutcome::NoMatch,
-                        ConstPrefixAsciiOutcome::ExactLen,
-                    )
-                } else {
-                    ConstPrefixAsciiOutcome::AllNonEmpty
-                };
-            }
-            if segs.segments.len() == 2
-                && segs.anchored_end
-                && let Some(suf) = segs.segments[1].as_pure_literal()
-                && let Ok(prefix_len) = u32::try_from(first_len)
-            {
-                return ConstPrefixAsciiOutcome::EndsWith {
-                    prefix_len,
-                    suffix: suf.to_vec(),
-                };
-            }
-            segs.segments.remove(0);
-            segs.anchored_start = false;
-            segs.min_len = segs
-                .min_len
-                .checked_sub(first_len as u64)
-                .expect("removed anchored prefix length <= segs.min_len");
-            if !self.tokens.is_empty() {
-                self.tokens.drain(0..first_len);
-            }
-            self.min_len = self.min_len.checked_sub(first_len as u64).expect("min_len");
-            first_len
-        } else {
-            self.strip_const_prefix_tokens(cp)
-        };
-        let cp_tail = &cp[cp_skip.min(cp.len())..];
-        if !cp_tail.is_empty()
-            && let Some(segs) = &self.segments
-            && !segs.anchored_start
-            && !segs.anchored_end
-            && let [seg] = segs.segments.as_slice()
-            && seg.best_off == 0
-            && !seg.best_lit.is_empty()
-            && seg.extra.is_empty()
-            && let Some(pos) =
-                PreparedSubstring::<IGNORE_ASCII_CASE>::new(&seg.best_lit).find(cp_tail)
-        {
-            return cp_skip
-                .checked_add(pos)
-                .and_then(|v| v.checked_add(seg.len()))
-                .and_then(|v| u32::try_from(v).ok())
-                .map_or(
-                    ConstPrefixAsciiOutcome::NoMatch,
-                    ConstPrefixAsciiOutcome::MinLen,
-                );
-        }
-        ConstPrefixAsciiOutcome::Continue {
-            cp_skip: u32::try_from(cp_skip).expect("const_prefix skip fits u32"),
-        }
-    }
-
-    /// If this `Tokens` matcher starts with `%lit%rest` where `lit` is already contained inside
-    /// `cp` (at byte range `pos..end1`), strip the leading `%lit` so every non-empty row can be
-    /// matched starting from byte offset `end1` with the remaining tokens.
-    #[must_use]
-    pub(super) fn strip_const_prefix_tokens(&mut self, cp: &[u8]) -> usize {
-        if cp.is_empty() || self.tokens.first() != Some(&LikeToken::AnySeq) {
-            return 0;
-        }
-        let mut lit = Vec::new();
-        let mut i = 1usize;
-        while i < self.tokens.len() {
-            if let LikeToken::Byte(b) = self.tokens[i] {
-                lit.push(b);
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if lit.is_empty() || self.tokens.get(i) != Some(&LikeToken::AnySeq) {
-            return 0;
-        }
-        let Some(pos) = PreparedSubstring::<IGNORE_ASCII_CASE>::new(&lit).find(cp) else {
-            return 0;
-        };
-        let end1 = pos + lit.len();
-        self.tokens.drain(0..i);
-        self.segments = AsciiSegments::from_tokens::<IGNORE_ASCII_CASE>(&self.tokens);
-        self.min_len = self
-            .min_len
-            .checked_sub(lit.len() as u64)
-            .expect("stripped literal length <= min_len");
-        end1
-    }
-
-    /// If this matcher is a pure unanchored 2-segment `%seg1%seg2%` pattern whose `seg1` is
-    /// already contained inside `cp`, return `Some((seg1_end_in_cp, seg2))` so callers can reduce
-    /// the query to `contains(seg2)` on non-empty rows whenever `seg2` cannot match inside or
-    /// straddle `cp[..seg1_end_in_cp]`.
-    #[must_use]
-    pub(super) fn two_seg_after_const_prefix(&self, cp: &[u8]) -> Option<(usize, &[u8])> {
-        if self.has_underscore || cp.is_empty() {
-            return None;
-        }
-        let segs = self.segments.as_ref()?;
-        if segs.anchored_start || segs.anchored_end || segs.segments.len() != 2 {
-            return None;
-        }
-        let seg1 = segs.segments[0].as_pure_literal()?;
-        let seg2 = segs.segments[1].as_pure_literal()?;
-        let pos = PreparedSubstring::<IGNORE_ASCII_CASE>::new(seg1).find(cp)?;
-        Some((pos + seg1.len(), seg2))
-    }
-
-    /// Returns the first non-empty literal segment when the pattern starts with `%<lit>...`,
-    /// allowing `Direct + Symbol` scans to skip `const_prefix` materialization when `<lit>` cannot
-    /// match inside or overlap `const_prefix`.
-    #[inline]
-    pub(super) fn leading_anyseq_literal(&self) -> Option<&[u8]> {
-        let segs = self.segments.as_ref()?;
-        if segs.anchored_start {
-            return None;
-        }
-        let first = segs.segments.first()?;
-        (first.best_off == 0 && !first.best_lit.is_empty()).then_some(first.best_lit.as_slice())
     }
 
     fn split_anchored_segments<T>(
