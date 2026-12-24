@@ -476,13 +476,6 @@ pub(crate) struct NeedlePlan {
 }
 
 impl NeedlePlan {
-    /// Precompute the exact-match prefilter plan for `needle`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn exact(needle: &[u8]) -> Self {
-        Self::new::<false>(needle)
-    }
-
     /// Precompute the prefilter plan for `needle` (exact or ASCII case-insensitive).
     #[inline]
     #[must_use]
@@ -503,6 +496,7 @@ pub(crate) struct PreparedSubstring<'a, const IGNORE_ASCII_CASE: bool> {
 }
 
 /// Exact-byte [`PreparedSubstring`] matcher.
+#[cfg(test)]
 pub(crate) type PreparedNeedle<'a> = PreparedSubstring<'a, false>;
 
 impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE> {
@@ -579,13 +573,6 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
         simd: S,
     ) -> SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE> {
         SimdSubstringScanner::from_plan(simd, self.needle, self.plan)
-    }
-
-    /// Borrow the underlying needle slice with its original lifetime.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn as_bytes(self) -> &'a [u8] {
-        self.needle
     }
 }
 

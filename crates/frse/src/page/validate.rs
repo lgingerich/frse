@@ -1002,7 +1002,7 @@ mod tests {
 
         // Craft a Direct + SkeletonNibble16 page with 2 valid rows:
         // row 0 has length 4 ("a-00"), row 1 has length 0 (canonical empty row, NO exception).
-        let alphabet = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
+        let alphabet = Alphabet16::from_bytes(b"0123456789abcdef");
         let mut template_bytes = [0u8; 64];
         template_bytes[0] = b'a';
         template_bytes[1] = b'-';

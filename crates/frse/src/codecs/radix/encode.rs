@@ -1215,7 +1215,7 @@ mod tests {
             &PforSizes {
                 total_raw_bytes: total_raw,
                 payload_estimate: total_raw / 2,
-                meta_bytes: (Alphabet16::WIRE_LEN + skeleton.wire_len()) as u64,
+                meta_bytes: (alphabet.wire_len() + skeleton.wire_len()) as u64,
                 ceiling_bytes: total_raw,
             },
             &mut wire,
@@ -1263,9 +1263,9 @@ mod tests {
     fn chunked_radix_packers_roundtrip_and_rollback_every_length_and_exception_offset() {
         use super::super::{decode_nibble16_scalar, decode_radix64_scalar};
 
-        let a16 = Alphabet16::from_digit_bytes(*b"0123456789abcdef");
-        let a64 = Alphabet64::from_digit_bytes(
-            *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        let a16 = Alphabet16::from_bytes(b"0123456789abcdef");
+        let a64 = Alphabet64::from_bytes(
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
         );
         for len in 0..=40usize {
             let row16: Vec<u8> = (0..len)

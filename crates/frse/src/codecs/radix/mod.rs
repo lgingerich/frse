@@ -26,7 +26,7 @@ pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
 use encode::{RadixEncoded, encode_with_pfor_exceptions};
 pub(crate) use query::{
     NibbleNeedleSimd, Radix64NeedleSimd, RadixByteProbe, SkeletonContainsPlan, eval_prefix_between,
-    eval_prefix_starts_with, eval_suffix_ends_with, nibble16_compressed_contains_simd,
+    eval_prefix_starts_with, eval_suffix_ends_with,
 };
 
 use crate::errors::FrseError;
@@ -53,10 +53,8 @@ pub(super) const RADIX64_DIGIT_MASK: u8 = 0x3F;
 /// Bounded `N`-byte alphabet (`16` for 4-bit nibbles, `64` for 6-bit radix) with inverse LUT
 /// (`255` = absent).
 #[derive(Debug, Clone)]
-///
-/// Fields are private: [`Alphabet::from_parts`] is the one constructor and asserts that `inverse`
-/// agrees with `digit_bytes`.
 pub(crate) struct Alphabet<const N: usize> {
+    digits: u8,
     digit_bytes: [u8; N],
     inverse: [u8; 256],
 }
@@ -65,45 +63,46 @@ pub(crate) type Alphabet16 = Alphabet<16>;
 pub(crate) type Alphabet64 = Alphabet<64>;
 
 impl<const N: usize> Alphabet<N> {
-    /// Bytes [`Self::write_wire`] writes: the `N` digit bytes.
-    pub(crate) const WIRE_LEN: usize = N;
+    /// Maximum bytes [`Self::write_wire`] writes: `[count: u8][digit_bytes: [u8; count]]`.
+    pub(crate) const WIRE_LEN: usize = 1 + N;
 
-    /// The one constructor. Asserts (O(256), once per alphabet) that every mapped byte's
-    /// `inverse` entry names a digit that decodes back to that byte.
-    fn from_parts(digit_bytes: [u8; N], inverse: [u8; 256]) -> Self {
-        for (byte, &digit) in inverse.iter().enumerate() {
-            if digit != NO_DIGIT {
-                assert_eq!(
-                    digit_bytes
-                        .get(usize::from(digit))
-                        .map(|&digit_byte| usize::from(digit_byte)),
-                    Some(byte),
-                    "inverse maps each alphabet byte to a digit that decodes back to it"
-                );
-            }
+    /// Construct from `1..=N` pairwise-distinct bytes.
+    #[must_use]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        assert!(
+            (1..=N).contains(&bytes.len()),
+            "radix alphabet must have 1..=N digits"
+        );
+        let mut digit_bytes = [0u8; N];
+        let mut inverse = [NO_DIGIT; 256];
+        for (digit, &byte) in bytes.iter().enumerate() {
+            assert_eq!(
+                inverse[usize::from(byte)],
+                NO_DIGIT,
+                "radix alphabet bytes must be pairwise distinct"
+            );
+            digit_bytes[digit] = byte;
+            inverse[usize::from(byte)] = narrow(digit);
         }
         Self {
+            digits: narrow(bytes.len()),
             digit_bytes,
             inverse,
         }
     }
 
+    /// Exact [`Self::write_wire`] byte length (`1 + digits`).
+    #[inline(always)]
     #[must_use]
-    pub(crate) fn from_digit_bytes(digit_bytes: [u8; N]) -> Self {
-        let mut inverse = [NO_DIGIT; 256];
-        for (digit, &byte) in digit_bytes.iter().enumerate() {
-            if inverse[usize::from(byte)] == NO_DIGIT {
-                inverse[usize::from(byte)] = narrow(digit);
-            }
-        }
-        Self::from_parts(digit_bytes, inverse)
+    pub(crate) const fn wire_len(&self) -> usize {
+        1 + self.digits as usize
     }
 
     /// True iff every byte in this alphabet is ASCII (`<= 0x7F`).
     #[inline]
     #[must_use]
     pub(crate) fn is_ascii(&self) -> bool {
-        self.digit_bytes.is_ascii()
+        self.digit_bytes[..self.digits()].is_ascii()
     }
 
     /// Digit-index -> decoded byte lookup table.
@@ -162,7 +161,7 @@ impl<const N: usize> Alphabet<N> {
                 digit += 1;
             }
         }
-        Self::from_digit_bytes(digit_bytes)
+        Self::from_bytes(&digit_bytes[..digit.max(1)])
     }
 
     /// True iff every byte in `slice` belongs to this alphabet.
@@ -174,18 +173,11 @@ impl<const N: usize> Alphabet<N> {
             .all(|&byte| self.inverse[usize::from(byte)] != NO_DIGIT)
     }
 
-    /// Leading run of pairwise-distinct entries in `raw` (`1..=N`).
-    fn digits_in(raw: &[u8; N]) -> usize {
-        let mut seen = [false; 256];
-        raw.iter()
-            .take_while(|&&byte| !std::mem::replace(&mut seen[usize::from(byte)], true))
-            .count()
-    }
-
-    /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
+    /// Number of canonical digits (`1..=N`).
+    #[inline(always)]
     #[must_use]
-    pub(crate) fn digits(&self) -> usize {
-        Self::digits_in(&self.digit_bytes)
+    pub(crate) const fn digits(&self) -> usize {
+        self.digits as usize
     }
 
     /// Smallest and largest byte value present in this canonical alphabet.
@@ -202,17 +194,32 @@ impl<const N: usize> Alphabet<N> {
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
-        out.extend_bytes(&self.digit_bytes);
+        out.push_byte(self.digits);
+        out.extend_bytes(&self.digit_bytes[..self.digits()]);
     }
 
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
-        let digit_bytes = reader.read_array::<N>()?;
-        let digits = Self::digits_in(&digit_bytes);
+        let count = usize::from(reader.read_u8()?);
         FrseError::ensure_corrupt(
-            digit_bytes[digits..].iter().all(|&byte| byte == 0),
-            "alphabet has non-zero entries after first duplicate",
+            (1..=N).contains(&count),
+            "radix alphabet digit count out of 1..=N range",
         )?;
-        Ok(Self::from_digit_bytes(digit_bytes))
+        let bytes = reader.read_bytes(count)?;
+        let mut digit_bytes = [0u8; N];
+        let mut inverse = [NO_DIGIT; 256];
+        for (digit, &byte) in bytes.iter().enumerate() {
+            FrseError::ensure_corrupt(
+                inverse[usize::from(byte)] == NO_DIGIT,
+                "radix alphabet contains duplicate byte",
+            )?;
+            digit_bytes[digit] = byte;
+            inverse[usize::from(byte)] = narrow(digit);
+        }
+        Ok(Self {
+            digits: narrow(count),
+            digit_bytes,
+            inverse,
+        })
     }
 }
 
@@ -341,40 +348,11 @@ impl Alphabet64 {
             _ => unreachable!("as_chunks::<3> remainder has length 0, 1, or 2"),
         }
     }
-}
-
-/// Uniform interface over fixed-width packed alphabets ([`Alphabet16`] at 4 bits/char and
-/// [`Alphabet64`] at 6 bits/char) for shared scalar query and first-byte inspection paths.
-pub(crate) trait PackedAlphabet {
-    /// Packed bytes holding the first `char_count` characters of a row.
-    fn packed_len(char_count: usize) -> usize;
-
-    /// Pack `raw` into `out` if every byte belongs to this alphabet; returns `false` without
-    /// writing if any byte is outside it.
-    fn try_pack_needle(&self, raw: &[u8], out: &mut Vec<u8>) -> bool;
-}
-
-impl PackedAlphabet for Alphabet16 {
+    /// Packed bytes holding `char_count` 6-bit digits.
     #[inline(always)]
-    fn packed_len(char_count: usize) -> usize {
-        char_count.div_ceil(2)
-    }
-
-    #[inline]
-    fn try_pack_needle(&self, raw: &[u8], out: &mut Vec<u8>) -> bool {
-        self.try_encode_row(raw, out).is_some()
-    }
-}
-
-impl PackedAlphabet for Alphabet64 {
-    #[inline(always)]
-    fn packed_len(char_count: usize) -> usize {
+    #[must_use]
+    pub(crate) const fn packed_len(char_count: usize) -> usize {
         (char_count * 6).div_ceil(8)
-    }
-
-    #[inline]
-    fn try_pack_needle(&self, raw: &[u8], out: &mut Vec<u8>) -> bool {
-        self.try_encode_row(raw, out).is_some()
     }
 }
 
@@ -608,7 +586,6 @@ impl RadixExceptions {
 /// reader's rules, and derives the scatter tables.
 pub(crate) struct SkeletonTemplate {
     total_len: u8,
-    template_bytes: [u8; 64],
     constant_mask: u64,
     variable_len: u8,
     variable_positions: [u8; 64],
@@ -666,7 +643,6 @@ impl SkeletonTemplate {
 
         Self {
             total_len,
-            template_bytes,
             constant_mask,
             variable_len: narrow(variable_len),
             variable_positions,
@@ -697,12 +673,12 @@ impl SkeletonTemplate {
         self.variable_len
     }
 
-    /// Constant template bytes for `0..total_len` (only positions with `is_constant_pos(pos)` are
-    /// meaningful).
+    /// Constant template bytes for `0..total_len` (0 at variable positions, exact byte at
+    /// constant positions — backed directly by `output_constant_values`).
     #[inline(always)]
     #[must_use]
     pub(crate) fn template_bytes(&self) -> &[u8] {
-        &self.template_bytes[..usize::from(self.total_len)]
+        &self.output_constant_values.as_flattened()[..usize::from(self.total_len)]
     }
 
     /// True iff byte position `pos` (`< total_len`) is a constant template byte.
@@ -735,7 +711,7 @@ impl SkeletonTemplate {
     pub(crate) fn byte_at(&self, packed: &[u8], alphabet: &Alphabet16, pos: usize) -> u8 {
         let src = self.output_source_indices[pos >> 4][pos & 15];
         if src == 64 {
-            self.template_bytes[pos]
+            self.template_bytes()[pos]
         } else {
             alphabet.byte_at(packed, usize::from(src))
         }
@@ -750,10 +726,11 @@ impl SkeletonTemplate {
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         out.push_byte(self.total_len);
         out.write_u64_le(self.constant_mask);
+        let tmpl = self.template_bytes();
         let mut remaining_mask = self.constant_mask;
         while remaining_mask != 0 {
             let position = remaining_mask.trailing_zeros() as usize;
-            out.push_byte(self.template_bytes[position]);
+            out.push_byte(tmpl[position]);
             remaining_mask &= remaining_mask - 1;
         }
     }
@@ -787,7 +764,7 @@ impl SkeletonTemplate {
     #[inline]
     #[must_use]
     pub(crate) fn is_ascii(&self) -> bool {
-        self.template_bytes.is_ascii()
+        self.template_bytes().is_ascii()
     }
 
     /// Exact `(min, max)` bounds on byte 0 of any row matching this skeleton template.
@@ -798,7 +775,7 @@ impl SkeletonTemplate {
             return None;
         }
         if (self.constant_mask & 1) != 0 {
-            let b = self.template_bytes[0];
+            let b = self.template_bytes()[0];
             Some((b, b))
         } else {
             Some(alphabet.min_max_byte())
@@ -809,10 +786,11 @@ impl SkeletonTemplate {
     #[inline]
     #[must_use]
     pub(crate) fn has_constant_byte_case<const IGNORE_ASCII_CASE: bool>(&self, byte: u8) -> bool {
+        let tmpl = self.template_bytes();
         let mut remaining_mask = self.constant_mask;
         while remaining_mask != 0 {
             let position = remaining_mask.trailing_zeros() as usize;
-            let tb = self.template_bytes[position];
+            let tb = tmpl[position];
             let matched = if IGNORE_ASCII_CASE {
                 tb.eq_ignore_ascii_case(&byte)
             } else {
@@ -833,10 +811,11 @@ impl SkeletonTemplate {
         if row.len() != usize::from(self.total_len) {
             return false;
         }
+        let tmpl = self.template_bytes();
         let mut remaining_mask = self.constant_mask;
         while remaining_mask != 0 {
             let position = remaining_mask.trailing_zeros() as usize;
-            if row[position] != self.template_bytes[position] {
+            if row[position] != tmpl[position] {
                 return false;
             }
             remaining_mask &= remaining_mask - 1;
@@ -864,10 +843,11 @@ impl SkeletonTemplate {
         if prefix.len() > usize::from(self.total_len) {
             return false;
         }
+        let tmpl = self.template_bytes();
         for (position, &byte) in prefix.iter().enumerate() {
             // A constant position must hold its template byte; a variable one, an alphabet byte.
             let byte_allowed = if ((self.constant_mask >> position) & 1) != 0 {
-                self.template_bytes[position] == byte
+                tmpl[position] == byte
             } else {
                 alphabet.inverse[usize::from(byte)] != NO_DIGIT
             };

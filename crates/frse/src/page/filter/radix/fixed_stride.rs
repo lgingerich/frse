@@ -61,21 +61,6 @@ pub(in crate::page::filter) fn scan_fixed_stride_groups_with<const FIXED_STEP: u
     scan_fixed_stride_groups_with_inner::<FIXED_STEP>(scan, ctx, step, out, pred);
 }
 
-#[inline(never)]
-pub(super) fn scan_fixed_stride_groups_with_simd<S: fearless_simd::Simd>(
-    simd: S,
-    scan: FramedScan<'_>,
-    ctx: RadixGroupCtx<'_>,
-    step: usize,
-    out: &mut [u64],
-    pred: impl FnMut(&[u8]) -> bool,
-) {
-    simd.vectorize(
-        #[inline(always)]
-        || scan_fixed_stride_groups_with_inner::<0>(scan, ctx, step, out, pred),
-    );
-}
-
 pub(super) fn scan_fixed_stride_eq_groups(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,

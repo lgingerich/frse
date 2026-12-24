@@ -20,7 +20,7 @@ use super::scan::{
 };
 use crate::codecs::Verdict;
 use crate::codecs::radix::{
-    Alphabet, NO_DIGIT, PackedAlphabet, RadixByteProbe, RadixExceptions, eval_prefix_between,
+    Alphabet, NO_DIGIT, RadixByteProbe, RadixExceptions, eval_prefix_between,
     eval_prefix_starts_with, eval_suffix_ends_with,
 };
 use crate::errors::FrseError;
@@ -112,18 +112,16 @@ fn try_pack_alphabet<const N: usize, const IGNORE_ASCII_CASE: bool>(
     needle: &[u8],
     folded: &mut Vec<u8>,
     packed: &mut Vec<u8>,
-) -> TryPackCi
-where
-    Alphabet<N>: PackedAlphabet,
-{
+    try_encode: impl FnOnce(&[u8], &mut Vec<u8>) -> Option<usize>,
+) -> TryPackCi {
     if !IGNORE_ASCII_CASE {
-        if alphabet.try_pack_needle(needle, packed) {
+        if try_encode(needle, packed).is_some() {
             TryPackCi::Packed
         } else {
             TryPackCi::Impossible
         }
     } else if alphabet.try_fold_ascii_ci(needle, folded) {
-        let ok = alphabet.try_pack_needle(folded, packed);
+        let ok = try_encode(folded, packed).is_some();
         assert!(ok, "try_fold_ascii_ci guarantees alphabet coverage");
         TryPackCi::Packed
     } else if !alphabet_covers_ci(alphabet, needle) {
@@ -141,12 +139,20 @@ pub(in crate::page::filter) fn try_pack_radix_eq_needle<const IGNORE_ASCII_CASE:
     packed.clear();
     let mut folded = Vec::new();
     match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => {
-            try_pack_alphabet::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded, packed)
-        }
-        ParsedRadixMeta::Radix64 { alphabet } => {
-            try_pack_alphabet::<64, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded, packed)
-        }
+        ParsedRadixMeta::Nibble16 { alphabet } => try_pack_alphabet::<16, IGNORE_ASCII_CASE>(
+            alphabet,
+            needle,
+            &mut folded,
+            packed,
+            |s, out| alphabet.try_encode_row(s, out),
+        ),
+        ParsedRadixMeta::Radix64 { alphabet } => try_pack_alphabet::<64, IGNORE_ASCII_CASE>(
+            alphabet,
+            needle,
+            &mut folded,
+            packed,
+            |s, out| alphabet.try_encode_row(s, out),
+        ),
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
             if needle.len() != usize::from(skeleton.total_len()) {
                 return TryPackCi::Impossible;
@@ -169,6 +175,7 @@ pub(in crate::page::filter) fn try_pack_radix_eq_needle<const IGNORE_ASCII_CASE:
                 &vars[..vcount],
                 &mut folded,
                 packed,
+                |s, out| alphabet.try_encode_row(s, out),
             )
         }
     }

@@ -122,7 +122,7 @@ impl PreparedRadix {
             PrebuiltRadix::Radix4(Radix4Candidate::SkeletonNibble16 { alphabet, skeleton }) => {
                 let valid_count = rows.len() - rows.null_count();
                 let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
-                let meta = extra + Alphabet16::WIRE_LEN + skeleton.wire_len() + group_offsets;
+                let meta = extra + alphabet.wire_len() + skeleton.wire_len() + group_offsets;
                 (meta < ceiling).then(|| Self {
                     sizes: mk_sizes((valid_count * per_row).min(total_raw), meta),
                     kind: PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton },
@@ -131,8 +131,9 @@ impl PreparedRadix {
             PrebuiltRadix::Radix4(Radix4Candidate::Nibble16 { alphabet, all_fit }) => {
                 let max_saving = exact_radix_saving(rows, 1);
                 let min_payload = total_raw - max_saving;
-                let meta = extra + Alphabet16::WIRE_LEN + group_offsets;
-                (max_saving > Alphabet16::WIRE_LEN && min_payload + meta < ceiling).then(|| Self {
+                let aw = alphabet.wire_len();
+                let meta = extra + aw + group_offsets;
+                (max_saving > aw && min_payload + meta < ceiling).then(|| Self {
                     sizes: mk_sizes(min_payload, meta),
                     kind: PreparedRadixKind::Nibble16 {
                         alphabet,
@@ -144,12 +145,15 @@ impl PreparedRadix {
                 // `ceil(6L / 8) == L - floor(L / 4)`, so every valid row saves `floor(L / 4)` B.
                 let max_saving = exact_radix_saving(rows, 2);
                 let min_payload = total_raw - max_saving;
-                let meta = extra + Alphabet64::WIRE_LEN + group_offsets;
-                (max_saving > Alphabet64::WIRE_LEN && min_payload + meta < ceiling).then(|| Self {
+                if max_saving <= 2 || min_payload + extra + group_offsets >= ceiling {
+                    return None;
+                }
+                let alphabet = refine_radix64_alphabet(cand, rows);
+                let aw = alphabet.wire_len();
+                let meta = extra + aw + group_offsets;
+                (max_saving > aw && min_payload + meta < ceiling).then(|| Self {
                     sizes: mk_sizes(min_payload, meta),
-                    kind: PreparedRadixKind::Radix64 {
-                        alphabet: refine_radix64_alphabet(cand, rows),
-                    },
+                    kind: PreparedRadixKind::Radix64 { alphabet },
                 })
             }
         }
@@ -1105,8 +1109,8 @@ mod tests {
 
     #[test]
     fn radix64_staged_matches_direct_across_clean_empty_and_pfor() {
-        let alphabet = Alphabet64::from_digit_bytes(
-            *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        let alphabet = Alphabet64::from_bytes(
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
         );
 
         // 1. Clean varied lengths (mod 4 = 0..3) + NULL at row 8.
@@ -1219,7 +1223,7 @@ mod tests {
         let total_raw: usize = refs.iter().map(|r| r.len()).sum();
 
         let sample = RadixSample::from_source(&src);
-        let alphabet = Alphabet16::from_digit_bytes(*HEX);
+        let alphabet = Alphabet16::from_bytes(HEX);
         let stats = radix_entropy_stats(&sample, &alphabet);
         assert!(
             stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
@@ -1266,9 +1270,7 @@ mod tests {
         let total_raw: usize = refs.iter().map(|r| r.len()).sum();
 
         let sample = RadixSample::from_source(&src);
-        let mut digit_bytes = [0u8; 16];
-        digit_bytes[..10].copy_from_slice(DIGITS);
-        let alphabet = Alphabet16::from_digit_bytes(digit_bytes);
+        let alphabet = Alphabet16::from_bytes(DIGITS);
         let stats = radix_entropy_stats(&sample, &alphabet);
         assert!(
             !stats.is_high_entropy(NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN),
@@ -1328,7 +1330,7 @@ mod tests {
         let total_raw: usize = refs.iter().map(|r| r.len()).sum();
 
         let sample = RadixSample::from_source(&src);
-        let alphabet = Alphabet16::from_digit_bytes(*HEX);
+        let alphabet = Alphabet16::from_bytes(HEX);
         let stats = radix_entropy_stats(&sample, &alphabet);
         assert!(
             stats.entropy_bpc < 1.0,
@@ -1391,10 +1393,8 @@ mod tests {
         const BASE10: &[u8; 10] = b"0123456789";
 
         let mut rng = 0xCAFE_BABE_1234_5678u64;
-        let hex_alpha = Alphabet16::from_digit_bytes(*HEX);
-        let mut b10_bytes = [0u8; 16];
-        b10_bytes[..10].copy_from_slice(BASE10);
-        let b10_alpha = Alphabet16::from_digit_bytes(b10_bytes);
+        let hex_alpha = Alphabet16::from_bytes(HEX);
+        let b10_alpha = Alphabet16::from_bytes(BASE10);
 
         // 1. Random hex -> passes Nibble16 gate (~4.0 bpc).
         let rand_hex: Vec<Vec<u8>> = (0..512)
@@ -1516,7 +1516,7 @@ mod tests {
         //    fast-path (~5.8+ bpc, where Renyi H2 would collapse on the "==" spike).
         const BASE64_EQ: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+=";
-        let b64_alpha = Alphabet64::from_digit_bytes(*BASE64_EQ);
+        let b64_alpha = Alphabet64::from_bytes(BASE64_EQ);
         let b64_eq: Vec<Vec<u8>> = (0..1024)
             .map(|_| {
                 let mut r = Vec::with_capacity(24);

@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use fearless_simd::{Simd, prelude::*, u8x16, u8x32, u32x4};
 
-use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, PackedAlphabet, SkeletonTemplate};
+use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, SkeletonTemplate};
 
 /// Packed bytes the 32-digit `Radix64` SIMD step reads from `input_offset`: two 16-byte loads at
 /// `input_offset` and `input_offset + 12`.
@@ -121,7 +121,7 @@ impl SkeletonTemplate {
             target.len() >= total_len,
             "the caller sized target for the decoded skeleton row"
         );
-        target[..total_len].copy_from_slice(&self.template_bytes[..total_len]);
+        target[..total_len].copy_from_slice(self.template_bytes());
         let digit_bytes = &alphabet.digit_bytes;
         let mut input_offset = 0usize;
         let mut var_index = 0usize;
@@ -193,6 +193,7 @@ impl SkeletonTemplate {
     }
 
     /// General pure `fearless_simd` decode of any skeleton-nibble row (`total_len <= 64`).
+    /// Callers pass a padded slice with `>= 32` readable bytes (`RADIX_WIRE_TAIL_PAD == 32`).
     #[inline(always)]
     pub(crate) fn decode_simd<S: Simd>(
         &self,
@@ -201,22 +202,15 @@ impl SkeletonTemplate {
         nibble_registers: NibbleSimdRegisters<S>,
         target: &mut [u8],
     ) {
-        let variable_len = usize::from(self.variable_len);
         let total_len = usize::from(self.total_len);
         let chunk_count = total_len.div_ceil(16);
-
-        let mut variable_buffer = [0u8; 64];
-        decode_nibble16_simd(
-            simd,
-            compressed_padded,
-            variable_len,
-            nibble_registers,
-            &mut variable_buffer,
-        );
-        let v0 = u8x16::from_slice(simd, &variable_buffer[0..16]);
-        let v1 = u8x16::from_slice(simd, &variable_buffer[16..32]);
-        let v2 = u8x16::from_slice(simd, &variable_buffer[32..48]);
-        let v3 = u8x16::from_slice(simd, &variable_buffer[48..64]);
+        let (v0, v1) = nibble_registers.unpack(u8x16::from_slice(simd, &compressed_padded[0..16]));
+        let (v2, v3) = if self.variable_len > 32 {
+            nibble_registers.unpack(u8x16::from_slice(simd, &compressed_padded[16..32]))
+        } else {
+            let zero = u8x16::splat(simd, 0);
+            (zero, zero)
+        };
         let offset32 = u8x16::splat(simd, 32);
 
         write_with_64b_scratch(target, chunk_count * 16, total_len, |out| {
@@ -225,9 +219,9 @@ impl SkeletonTemplate {
                     u8x16::from_slice(simd, &self.output_source_indices[chunk_index]);
                 // Two 16B `concat_swizzle_dyn_precise` lookups cover all 64 variable positions
                 // without a 32B `u8x32` split:
-                // - `idx in 0..32`: low returns `variable_buffer[idx]`, high sees `idx - 32 >= 224` -> 0.
-                // - `idx in 32..64`: low sees `idx >= 32` -> 0, high returns `variable_buffer[idx]`.
-                // - `idx == 64` (constant/tail sentinel): low sees `64 >= 32` -> 0, high sees `32 >= 32` -> 0.
+                // - `idx in 0..32`: low returns `v0/v1[idx]`, high sees `idx - 32 >= 224` -> 0.
+                // - `idx in 32..64`: low sees `idx >= 32` -> 0, high returns `v2/v3[idx - 32]`.
+                // - `idx == 64` (constant/tail sentinel): both return 0.
                 let scattered = v0.concat_swizzle_dyn_precise(v1, source_index)
                     | v2.concat_swizzle_dyn_precise(v3, source_index - offset32);
                 let constant_values =

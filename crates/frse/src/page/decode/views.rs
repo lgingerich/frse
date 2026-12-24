@@ -379,7 +379,7 @@ fn decode_whole_dict_views_with(
 ) -> Result<bool, FrseError> {
     let dict_count = wd.dict_count() as usize;
     let mut dict_views = Vec::new();
-    let (flat_bytes, dict_has_outlined) = if let (Some(flat), _) = wd.flat_payload() {
+    let (flat_bytes, dict_has_outlined, temp_buf) = if let (Some(flat), _) = wd.flat_payload() {
         let outlined = build_flat_dict_views(
             flat,
             wd.dict_row_lens()?,
@@ -387,16 +387,18 @@ fn decode_whole_dict_views_with(
             buffer_id,
             &mut dict_views,
         )?;
-        (Some(flat), outlined)
+        (Some(flat), outlined, None)
     } else {
+        let mut temp_buf = (output.capacity() == 0).then(Vec::new);
+        let dst = temp_buf.as_mut().unwrap_or(output);
         let outlined = PageDecoder::new(wd.dict_page()).range_views(
             0..wd.dict_count(),
             buffer_id,
-            output,
+            dst,
             &mut dict_views,
         )?;
         dict_views.resize(dict_count.next_power_of_two(), 0u128);
-        (None, outlined)
+        (None, outlined, temp_buf)
     };
     let gathered_outlined = gather(&dict_views)?;
     let has_outlined = dict_has_outlined && gathered_outlined;
@@ -405,7 +407,11 @@ fn decode_whole_dict_views_with(
         if has_outlined {
             output.extend_from_slice(flat);
         }
-    } else if !has_outlined {
+    } else if has_outlined {
+        if let Some(buf) = temp_buf {
+            *output = buf;
+        }
+    } else {
         output.clear();
     }
     Ok(has_outlined)
