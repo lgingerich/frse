@@ -598,9 +598,10 @@ impl FramedEmitCtx<'_, '_> {
         let (null_count, folded_validity) =
             push_optional_validity(rows, self.config, &mut builder)?;
         emit_row_lens_section(&row_out_offsets, &mut builder)?;
-        let mut aux = builder.start_section(SLOT_AUX);
-        write_indexed_packed(prefix_lens.as_slice(), aux.buf_mut());
-        aux.finish()?;
+        builder.write_section(SLOT_AUX, |buf| {
+            write_indexed_packed(prefix_lens.as_slice(), buf);
+            Ok(())
+        })?;
 
         let allows_empty =
             !cp.is_empty() && exact_cp.allows_empty(rows.has_nulls(), self.config.store_validity());
@@ -811,13 +812,14 @@ fn push_optional_validity<'a>(
         && (null_count as usize) < rows.len()
         && let Some(bitmap) = rows.validity_bitmap()
     {
-        let mut sec = builder.start_section(SLOT_VALIDITY);
-        if crate::util::bitmap::try_write_folded_validity(bitmap, rows.len(), sec.buf_mut()) {
-            sec.finish()?;
-            return Ok((null_count, true));
-        }
-        sec.buf_mut().extend_from_slice(bitmap);
-        sec.finish()?;
+        let folded = builder.write_section(SLOT_VALIDITY, |buf| {
+            if crate::util::bitmap::try_write_folded_validity(bitmap, rows.len(), buf) {
+                return Ok(true);
+            }
+            buf.extend_from_slice(bitmap);
+            Ok(false)
+        })?;
+        return Ok((null_count, folded));
     }
     Ok((null_count, false))
 }
@@ -827,9 +829,10 @@ fn emit_row_lens_section(
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<(), FrseError> {
     if row_out_offsets.len() > 1 {
-        let mut sec = builder.start_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_lens(row_out_offsets, sec.buf_mut());
-        sec.finish()?;
+        builder.write_section(SLOT_ROW_LENS, |buf| {
+            write_indexed_packed_u32_lens(row_out_offsets, buf);
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -851,9 +854,10 @@ fn finish_zero_payload_appending<'a>(
         flags |= FLAG_FOLDED_VALIDITY;
     }
     if row_count > 0 {
-        let mut sec = builder.start_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_constant(0, row_count, sec.buf_mut());
-        sec.finish()?;
+        builder.write_section(SLOT_ROW_LENS, |buf| {
+            write_indexed_packed_u32_constant(0, row_count, buf);
+            Ok(())
+        })?;
     }
     builder.finish(BlockHeader::new(
         AnchorMode::Direct,
@@ -943,16 +947,16 @@ fn encode_whole_dictionary_into<'a>(
     );
     let (null_count, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
 
-    let mut dict_sec = builder.start_section(SLOT_DICT_PAGE);
-    emit_whole_dict_page_appending(
-        (&anchor_offsets, &anchor_data),
-        ids_wire.len(),
-        all_ascii,
-        config,
-        scratch,
-        dict_sec.buf_mut(),
-    )?;
-    dict_sec.finish()?;
+    builder.write_section(SLOT_DICT_PAGE, |buf| {
+        emit_whole_dict_page_appending(
+            (&anchor_offsets, &anchor_data),
+            ids_wire.len(),
+            all_ascii,
+            config,
+            scratch,
+            buf,
+        )
+    })?;
 
     builder.push_section(SLOT_DICT_IDS, &ids_wire)?;
 

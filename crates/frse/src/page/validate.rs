@@ -190,6 +190,26 @@ impl<'a> ValidatedFramed<'a> {
         let cp_len = self.cp_len();
         let allows_empty = self.fp.layout.header.const_prefix_allows_empty();
         let is_delta16 = self.prefix_lens.is_some();
+        // O(1) validation for Direct Constant `row_lens` (prevents O(u32::MAX) CPU DoS on tiny pages).
+        if let Some(const_row_len) = self.row_lens.constant_value()
+            && !is_delta16
+        {
+            match validity {
+                crate::page::repr::PageValidity::AllNull => {
+                    validate_zero_len_row(false, const_row_len, 0, cp_len, allows_empty)?;
+                    return Ok(0);
+                }
+                crate::page::repr::PageValidity::AllValid => {
+                    if const_row_len == 0 {
+                        validate_zero_len_row(true, 0, 0, cp_len, allows_empty)?;
+                        return Ok(0);
+                    }
+                    let body_len = compute_framed_body_len(const_row_len, cp_len)?;
+                    return Ok(u64::from(body_len) * (num_rows as u64));
+                }
+                _ => {}
+            }
+        }
         let mut total_residual_bytes = 0u64;
         let mut gbuf = GroupLens::new();
         for group_index in 0..self.row_lens.group_count() {
@@ -248,6 +268,24 @@ impl<'a> ValidatedFramed<'a> {
         }
     }
 
+    fn for_each_group_res_lens(
+        self,
+        mut visit: impl FnMut(usize, &[usize]) -> Result<(), FrseError>,
+    ) -> Result<(), FrseError> {
+        let cp_len = self.cp_len();
+        let mut gbuf = GroupLens::new();
+        let mut res_lens = [0usize; PACKED_GROUP_SIZE];
+        for group_index in 0..self.row_lens.group_count() {
+            let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
+            for lane in 0..group_len {
+                res_lens[lane] =
+                    RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane]);
+            }
+            visit(group_index, &res_lens[..group_len])?;
+        }
+        Ok(())
+    }
+
     fn validate_row_lz_residuals(self, payload: SectionSpan) -> Result<(), FrseError> {
         if self.fp.num_rows() == 0 {
             return Ok(());
@@ -256,15 +294,10 @@ impl<'a> ValidatedFramed<'a> {
             RowLzPayloadView::validate_header(self.fp.slice(payload), self.fp.num_rows())?;
         let check_ascii = self.check_ascii();
         let dict_non_ascii = lz_view.build_dict_non_ascii_prefix(check_ascii);
-        let cp_len = self.cp_len();
-        let mut gbuf = GroupLens::new();
         let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        for group_index in 0..self.row_lens.group_count() {
-            let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
+        self.for_each_group_res_lens(|group_index, res_lens| {
             let _ = lz_view.unpack_group_offsets(group_index, &mut comp_offs);
-            for lane in 0..group_len {
-                let res_len =
-                    RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane]);
+            for (lane, &res_len) in res_lens.iter().enumerate() {
                 lz_view.validate_span(
                     comp_offs[lane]..comp_offs[lane + 1],
                     res_len,
@@ -272,8 +305,8 @@ impl<'a> ValidatedFramed<'a> {
                     dict_non_ascii.as_deref(),
                 )?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn validate_raw_residuals(
@@ -289,20 +322,15 @@ impl<'a> ValidatedFramed<'a> {
         }
         let raw = if self.fp.layout.raw_has_group_offsets() {
             let rv = RadixPayloadView::open_trusted(self.fp.slice(payload), self.fp.num_rows())?;
-            let cp_len = self.cp_len();
-            let mut gbuf = GroupLens::new();
             let mut running = 0usize;
-            for group_index in 0..self.row_lens.group_count() {
+            self.for_each_group_res_lens(|group_index, res_lens| {
                 FrseError::ensure_corrupt(
                     rv.group_packed_offset(group_index) == running,
                     "Raw group_offsets mismatch",
                 )?;
-                let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
-                for lane in 0..group_len {
-                    running +=
-                        RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane]);
-                }
-            }
+                running += res_lens.iter().sum::<usize>();
+                Ok(())
+            })?;
             FrseError::ensure_corrupt(
                 running as u64 == total_residual_bytes,
                 "Raw residual payload length does not match total residual bytes",
@@ -328,65 +356,52 @@ impl<'a> ValidatedFramed<'a> {
         stream: &[u8],
     ) -> Result<(), FrseError> {
         const EMPTY_BITS: [u64; 64] = [0u64; 64];
-        let non_ascii_bits = if self.check_ascii() && !sym_table.is_ascii() {
-            Some(sym_table.non_ascii_symbol_bitset())
-        } else {
-            None
-        };
+        let non_ascii_bits = (self.check_ascii() && !sym_table.is_ascii())
+            .then(|| sym_table.non_ascii_symbol_bitset());
         let check_non_ascii = non_ascii_bits.is_some();
         let bits = non_ascii_bits.as_ref().unwrap_or(&EMPTY_BITS);
-        let is_u12 = sym_table.width() == SymbolWidth::U12;
-        let cp_len = self.cp_len();
-        let allow_long_prefix = self.prefix_lens.is_none();
-        let mut gbuf = GroupLens::new();
+        let allow_lp = self.prefix_lens.is_none();
+        match (sym_table.width() == SymbolWidth::U12, check_non_ascii) {
+            (true, false) => self.validate_symbol_rows_with(tok_index, |s| {
+                sym_table.validate_tokens_u12::<false>(stream, s, allow_lp, bits)
+            }),
+            (true, true) => self.validate_symbol_rows_with(tok_index, |s| {
+                sym_table.validate_tokens_u12::<true>(stream, s, allow_lp, bits)
+            }),
+            (false, false) => self.validate_symbol_rows_with(tok_index, |s| {
+                sym_table.validate_tokens_u8::<false>(&stream[s], allow_lp, bits)
+            }),
+            (false, true) => self.validate_symbol_rows_with(tok_index, |s| {
+                sym_table.validate_tokens_u8::<true>(&stream[s], allow_lp, bits)
+            }),
+        }
+    }
+
+    fn validate_symbol_rows_with(
+        self,
+        tok_index: crate::util::tok_index::SymbolTokIndexView<'_>,
+        mut validate_span: impl FnMut(std::ops::Range<usize>) -> Result<u64, FrseError>,
+    ) -> Result<(), FrseError> {
         let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        for group_index in 0..self.row_lens.group_count() {
-            let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
+        self.for_each_group_res_lens(|group_index, res_lens| {
             let _ = tok_index.unpack_group_tok_offsets(group_index, &mut tok_offs);
-            for lane in 0..group_len {
-                let res_len =
-                    RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane]);
-                let tok_pos = tok_offs[lane];
-                let tok_end = tok_offs[lane + 1];
-                let row_tokens = tok_end - tok_pos;
+            for (lane, &res_len) in res_lens.iter().enumerate() {
+                let (tok_pos, tok_end) = (tok_offs[lane], tok_offs[lane + 1]);
                 if res_len == 0 {
                     FrseError::ensure_corrupt(
-                        row_tokens == 0,
+                        tok_end == tok_pos,
                         "non-empty symbol payload for empty residual",
                     )?;
                     continue;
                 }
-                let decoded = match (is_u12, check_non_ascii) {
-                    (true, false) => sym_table.validate_tokens_u12::<false>(
-                        stream,
-                        tok_pos..tok_end,
-                        allow_long_prefix,
-                        bits,
-                    )?,
-                    (true, true) => sym_table.validate_tokens_u12::<true>(
-                        stream,
-                        tok_pos..tok_end,
-                        allow_long_prefix,
-                        bits,
-                    )?,
-                    (false, false) => sym_table.validate_tokens_u8::<false>(
-                        &stream[tok_pos..tok_end],
-                        allow_long_prefix,
-                        bits,
-                    )?,
-                    (false, true) => sym_table.validate_tokens_u8::<true>(
-                        &stream[tok_pos..tok_end],
-                        allow_long_prefix,
-                        bits,
-                    )?,
-                };
+                let decoded = validate_span(tok_pos..tok_end)?;
                 FrseError::ensure_corrupt(
                     decoded == res_len as u64,
                     "symbol payload decoded length does not match row residual length",
                 )?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn validate_symbol_residuals(
@@ -436,54 +451,42 @@ impl<'a> ValidatedFramed<'a> {
 
     fn validate_radix_residuals(self) -> Result<(), FrseError> {
         let check_ascii = self.check_ascii();
-        let cp_len = self.cp_len();
         self.fp.with_radix_ctx(|ctx| -> Result<(), FrseError> {
             let digits = match ctx.meta {
                 ParsedRadixMeta::Nibble16 { alphabet }
                 | ParsedRadixMeta::SkeletonNibble16 { alphabet, .. } => alphabet.digits(),
                 ParsedRadixMeta::Radix64 { alphabet } => alphabet.digits(),
             };
-            let mut gbuf = GroupLens::new();
-            let mut running_packed = 0usize;
-            let mut saw_clean_row = false;
-            let mut validated_exceptions = 0usize;
-
-            for group_index in 0..self.row_lens.group_count() {
+            let (mut running_packed, mut saw_clean_row, mut validated_exceptions) =
+                (0usize, false, 0usize);
+            self.for_each_group_res_lens(|group_index, res_lens| {
                 FrseError::ensure_corrupt(
                     ctx.radix_view.group_packed_offset(group_index) == running_packed,
                     "radix group_packed_offsets mismatch",
                 )?;
                 let group_start = group_index * PACKED_GROUP_SIZE;
-                let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
                 let valid_word = ctx.validity.word(group_index, ctx.row_count as usize);
-
-                for lane in 0..group_len {
-                    let row_id = group_start + lane;
+                for (lane, &res_len) in res_lens.iter().enumerate() {
                     let is_valid = ((valid_word >> lane) & 1) != 0;
-                    let res_len = if gbuf.rlens[lane] == 0 {
-                        0
-                    } else {
-                        RawPayloadView::row_res_len(gbuf.rlens[lane], cp_len, gbuf.plens[lane])
-                    };
-                    if let Some(raw_exc) = ctx.exceptions.and_then(|ex| ex.get(narrow(row_id))) {
+                    if let Some(raw_exc) = ctx
+                        .exceptions
+                        .and_then(|ex| ex.get(narrow(group_start + lane)))
+                    {
                         validate_radix_exception_row(is_valid, raw_exc, res_len, check_ascii)?;
                         validated_exceptions += 1;
-                        continue;
+                    } else if is_valid && res_len != 0 {
+                        saw_clean_row = true;
+                        validate_radix_clean_row(
+                            ctx.meta,
+                            digits,
+                            ctx.radix_view.payload,
+                            res_len,
+                            &mut running_packed,
+                        )?;
                     }
-                    if !is_valid || res_len == 0 {
-                        continue;
-                    }
-                    saw_clean_row = true;
-                    validate_radix_clean_row(
-                        ctx.meta,
-                        digits,
-                        ctx.radix_view.payload,
-                        res_len,
-                        &mut running_packed,
-                    )?;
                 }
-            }
-
+                Ok(())
+            })?;
             finish_radix_validation(
                 ctx,
                 running_packed,
@@ -1137,13 +1140,17 @@ mod tests {
 
         let mut wire = Vec::new();
         let mut wb = WireBlockBuilder::new_appending(&mut wire, 64, 4);
-        let mut ls = wb.start_section(SLOT_ROW_LENS);
-        write_indexed_packed(row_lens, ls.buf_mut());
-        ls.finish().expect("lens");
+        wb.write_section(SLOT_ROW_LENS, |buf| {
+            write_indexed_packed(row_lens, buf);
+            Ok(())
+        })
+        .expect("lens");
         if let Some(plens) = aux_plens {
-            let mut ax = wb.start_section(SLOT_AUX);
-            write_indexed_packed(plens, ax.buf_mut());
-            ax.finish().expect("aux");
+            wb.write_section(SLOT_AUX, |buf| {
+                write_indexed_packed(plens, buf);
+                Ok(())
+            })
+            .expect("aux");
         }
         wb.push_section(SLOT_RESIDUALS, residuals).expect("res");
         if let Some(cp_bytes) = cp {
@@ -1226,9 +1233,11 @@ mod tests {
         crate::util::tok_index::write_symbol_tok_index(&[0, tok_count], &mut res_wire);
         let mut wire = Vec::new();
         let mut wb = WireBlockBuilder::new_appending(&mut wire, 128, 3);
-        let mut ls = wb.start_section(SLOT_ROW_LENS);
-        write_indexed_packed([row_len].as_slice(), ls.buf_mut());
-        ls.finish().expect("lens");
+        wb.write_section(SLOT_ROW_LENS, |buf| {
+            write_indexed_packed([row_len].as_slice(), buf);
+            Ok(())
+        })
+        .expect("lens");
         wb.push_section(SLOT_SYMBOL_TABLE, &table_wire)
             .expect("table");
         wb.push_section(SLOT_RESIDUALS, &res_wire).expect("res");
@@ -1306,9 +1315,12 @@ mod tests {
         // validate in O(1) time without iterating `u32::MAX` rows.
         let mut out = Vec::new();
         let mut builder = WireBlockBuilder::new_in(&mut out, 64, 1);
-        let mut sec = builder.start_section(SLOT_ROW_LENS);
-        write_indexed_packed_u32_constant(0, u32::MAX as usize, sec.buf_mut());
-        sec.finish().expect("write row_lens");
+        builder
+            .write_section(SLOT_ROW_LENS, |buf| {
+                write_indexed_packed_u32_constant(0, u32::MAX as usize, buf);
+                Ok(())
+            })
+            .expect("write row_lens");
         builder
             .finish(BlockHeader::new(
                 AnchorMode::Direct,

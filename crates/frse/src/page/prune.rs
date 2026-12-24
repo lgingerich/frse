@@ -29,24 +29,46 @@ impl<'a> PagePruner<'a> {
         self.page.row_count() > 0 && !self.page.all_null()
     }
 
-    /// Zero-false-negative point pruning for `= needle`.
-    #[must_use]
-    pub fn might_contain(&self, needle: &[u8]) -> bool {
-        if !self.has_valid_rows() || (self.page.is_ascii() && !needle.is_ascii()) {
+    #[inline]
+    fn prune_bytes(
+        &self,
+        needle: &[u8],
+        empty_matches: bool,
+        on_wd: impl FnOnce(WholeDictPage<'a>) -> bool,
+        on_const: impl FnOnce(&'a [u8]) -> bool,
+        on_framed: impl FnOnce(FramedPage<'a>) -> bool,
+    ) -> bool {
+        if !self.has_valid_rows() {
+            return false;
+        }
+        if empty_matches && needle.is_empty() {
+            return true;
+        }
+        if self.page.is_ascii() && !needle.is_ascii() {
             return false;
         }
         match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                // Conservative fallback to `true` on malformed trusted buffers.
-                wd.dict_count() > 0
-                    && wd
-                        .dict_page()
-                        .sorted_binary_search(needle)
-                        .map_or(true, |r| r.is_ok())
-            }
-            PageKind::Constant(cp) => cp.value() == needle,
-            PageKind::Framed(fp) => framed_might_match(fp, needle, false),
+            PageKind::WholeDict(wd) => wd.dict_count() > 0 && on_wd(wd),
+            PageKind::Constant(cp) => on_const(cp.value()),
+            PageKind::Framed(fp) => on_framed(fp),
         }
+    }
+
+    /// Zero-false-negative point pruning for `= needle`.
+    #[must_use]
+    pub fn might_contain(&self, needle: &[u8]) -> bool {
+        // Conservative fallback to `true` on malformed trusted buffers.
+        self.prune_bytes(
+            needle,
+            false,
+            |wd| {
+                wd.dict_page()
+                    .sorted_binary_search(needle)
+                    .map_or(true, |r| r.is_ok())
+            },
+            |val| val == needle,
+            |fp| framed_might_match(fp, needle, false),
+        )
     }
 
     /// Zero-false-negative range pruning for `lower..upper`.
@@ -57,7 +79,6 @@ impl<'a> PagePruner<'a> {
         }
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
-                // Conservative fallback on malformed trusted buffers.
                 wd.dict_count() > 0
                     && wd
                         .dict_page()
@@ -75,46 +96,27 @@ impl<'a> PagePruner<'a> {
     /// Zero-false-negative prefix pruning for `LIKE 'prefix%'`.
     #[must_use]
     pub fn might_contain_prefix(&self, prefix: &[u8]) -> bool {
-        if !self.has_valid_rows() {
-            return false;
-        }
-        if prefix.is_empty() {
-            return true;
-        }
-        if self.page.is_ascii() && !prefix.is_ascii() {
-            return false;
-        }
-        match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                // Conservative fallback on malformed trusted buffers.
-                wd.dict_count() > 0
-                    && wd
-                        .dict_page()
-                        .sorted_prefix_overlaps(prefix)
-                        .unwrap_or(true)
-            }
-            PageKind::Constant(cp) => cp.value().starts_with(prefix),
-            PageKind::Framed(fp) => framed_might_match(fp, prefix, true),
-        }
+        self.prune_bytes(
+            prefix,
+            true,
+            |wd| {
+                wd.dict_page()
+                    .sorted_prefix_overlaps(prefix)
+                    .unwrap_or(true)
+            },
+            |val| val.starts_with(prefix),
+            |fp| framed_might_match(fp, prefix, true),
+        )
     }
 
     fn might_contain_substring(&self, needle: &[u8]) -> bool {
-        if !self.has_valid_rows() {
-            return false;
-        }
-        if needle.is_empty() {
-            return true;
-        }
-        if self.page.is_ascii() && !needle.is_ascii() {
-            return false;
-        }
-        match self.page.kind() {
-            PageKind::WholeDict(wd) => {
-                PagePruner::new(wd.dict_page()).might_contain_substring(needle)
-            }
-            PageKind::Constant(cp) => cp.value().windows(needle.len()).any(|w| w == needle),
-            PageKind::Framed(fp) => framed_might_contain_substring(fp, needle),
-        }
+        self.prune_bytes(
+            needle,
+            true,
+            |wd| PagePruner::new(wd.dict_page()).might_contain_substring(needle),
+            |val| val.windows(needle.len()).any(|w| w == needle),
+            |fp| framed_might_contain_substring(fp, needle),
+        )
     }
 
     /// Zero-false-negative SQL `LIKE` pattern pruning.

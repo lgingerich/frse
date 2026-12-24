@@ -90,22 +90,8 @@ impl<'a> PageDecoder<'a> {
     /// # Panics
     /// Panics only if a trusted wire buffer contains corrupt inner payloads.
     pub fn all(&self, output: &mut Vec<u8>, row_offsets: &mut Vec<u32>) {
-        let row_count = self.page.row_count() as usize;
-        let total_raw = self.page.total_raw_bytes() as usize;
-        if row_count == 0 || total_raw == 0 {
-            output.clear();
-            resize_u32::<true>(row_offsets, row_count + 1);
-            return;
-        }
-        resize_u32::<false>(row_offsets, row_count + 1);
-        let written = with_slop_vec(output, 0, total_raw, |buf| {
-            self.decode_range_into(0..self.page.row_count(), buf, row_offsets)
-                .expect("total_raw_bytes and row_count + 1 are exact")
-        });
-        assert_eq!(
-            written as usize, total_raw,
-            "decoded byte count must match page total_raw_bytes"
-        );
+        self.range_impl::<false>(0..self.page.row_count(), output, row_offsets)
+            .expect("0..row_count is always in bounds");
     }
 
     /// Decode the entire page sequentially into caller-sized slices.
@@ -1000,7 +986,7 @@ impl WholeDictView<'_> {
     /// clearing both buffers first. Works for both flat and compressed dictionary encodings.
     #[inline]
     pub fn materialize_dict(&self, data: &mut Vec<u8>, offsets: &mut Vec<u32>) {
-        PageDecoder::new(self.dict_page).all(data, offsets);
+        PageDecoder::new(self.wd.dict_page()).all(data, offsets);
     }
 
     /// Expand all rows of this `WholeDictionary` page directly from a caller-materialized
@@ -1034,7 +1020,7 @@ impl WholeDictView<'_> {
                 detail: "dict_offsets must be monotonic, start at 0, and stay within dict_data",
             });
         }
-        let row_count = self.row_count as usize;
+        let row_count = self.row_count() as usize;
         if row_count == 0 {
             output.clear();
             resize_u32::<true>(row_offsets, 1);
@@ -1060,7 +1046,7 @@ impl WholeDictView<'_> {
                     offsets: dict_offsets,
                 },
                 self.ids,
-                0..self.row_count,
+                0..self.row_count(),
                 RangeOut {
                     output: buf,
                     row_offsets,
@@ -1091,7 +1077,7 @@ impl WholeDictView<'_> {
             }
         };
         self.ids
-            .for_each_range_runs(0..self.row_count as usize, |run| match run {
+            .for_each_range_runs(0..self.row_count() as usize, |run| match run {
                 IdRangeRun::Repeat { id, count } => add(id, count),
                 IdRangeRun::Slice(chunk) => {
                     for &id in chunk {
@@ -1134,7 +1120,7 @@ impl WholeDictView<'_> {
         let end = start
             .checked_add(group_size)
             .map_or(dict_count, |e| e.min(dict_count));
-        PageDecoder::new(self.dict_page).range(start..end, out_data, out_offsets)
+        PageDecoder::new(self.wd.dict_page()).range(start..end, out_data, out_offsets)
     }
 
     /// Decode dictionary entry `dictionary_id` into `buf` (clearing `buf` first).
@@ -1147,7 +1133,7 @@ impl WholeDictView<'_> {
         dictionary_id: u32,
         buf: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
-        let _ = PageDecoder::new(self.dict_page).row(dictionary_id, buf)?;
+        let _ = PageDecoder::new(self.wd.dict_page()).row(dictionary_id, buf)?;
         Ok(())
     }
 
@@ -1165,7 +1151,7 @@ impl WholeDictView<'_> {
         output: &mut Vec<u8>,
         offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
-        PageDecoder::new(self.dict_page).indices(dictionary_ids, output, offsets)
+        PageDecoder::new(self.wd.dict_page()).indices(dictionary_ids, output, offsets)
     }
 
     /// Visit every `(id, entry)` in ascending ID order.
@@ -1195,7 +1181,7 @@ impl WholeDictView<'_> {
         let mut start = 0u32;
         while start < count {
             let end = start.checked_add(64).map_or(count, |e| e.min(count));
-            PageDecoder::new(self.dict_page)
+            PageDecoder::new(self.wd.dict_page())
                 .range(start..end, &mut data, &mut offsets)
                 .expect("validated dict_page chunk range");
             for (i, w) in offsets.windows(2).enumerate() {
@@ -1597,19 +1583,7 @@ pub(super) fn try_with_materialized_dict<R>(
 }
 
 fn unpack_all_offsets(view: &IndexedPackedU32<'_>, count: usize, offsets: &mut Vec<u32>) -> u32 {
-    offsets.clear();
-    offsets.reserve(count + 1);
-    offsets.push(0);
-    let mut cum = 0u32;
-    let mut max_len = 0u32;
-    for_each_packed_range_chunk(*view, 0..count, |chunk| {
-        for &len in chunk {
-            max_len = max_len.max(len);
-            cum += len;
-            offsets.push(cum);
-        }
-    });
-    max_len
+    super::repr::unpack_packed_offsets(*view, count, offsets)
 }
 
 fn constant_range_byte_len(c: ConstantPage<'_>, range: Range<u32>) -> Result<usize, FrseError> {

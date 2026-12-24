@@ -358,22 +358,7 @@ impl<'a> FrsePage<'a> {
             }),
             (None, _) => None,
         };
-        let validity = if self.has_nulls() {
-            match self.validity_bitmap() {
-                Some(bitmap) => WholeDictValidity::FlatBitmap(bitmap),
-                None => WholeDictValidity::Folded,
-            }
-        } else {
-            WholeDictValidity::AllValid
-        };
-        Some(WholeDictView {
-            dict_page: wd.dict_page(),
-            dict_layout: wd.dict_layout,
-            flat,
-            ids,
-            validity,
-            row_count: self.row_count(),
-        })
+        Some(WholeDictView { wd, flat, ids })
     }
 
     #[inline(always)]
@@ -514,13 +499,6 @@ pub(super) struct FlatDictRef<'a> {
     pub(super) payload_offset: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum WholeDictValidity<'a> {
-    AllValid,
-    FlatBitmap(&'a [u8]),
-    Folded,
-}
-
 /// Zero-copy dictionary and ID view for [`AnchorMode::WholeDictionary`] pages.
 ///
 /// Exposes [`Self::flat_bytes_range`] relative to the start of the full [`FrsePage`] wire buffer
@@ -529,12 +507,9 @@ enum WholeDictValidity<'a> {
 /// (`Direct + Raw`).
 #[derive(Debug, Clone, Copy)]
 pub struct WholeDictView<'a> {
-    pub(super) dict_page: FrsePage<'a>,
-    pub(super) dict_layout: FramedLayout,
+    pub(super) wd: WholeDictPage<'a>,
     pub(super) flat: Option<FlatDictRef<'a>>,
     pub(super) ids: MiniBlockIdsView<'a>,
-    validity: WholeDictValidity<'a>,
-    pub(super) row_count: u32,
 }
 
 impl<'a> WholeDictView<'a> {
@@ -542,8 +517,8 @@ impl<'a> WholeDictView<'a> {
     /// (or freshly encoded) and is proven pure ASCII (`<= 0x7F`).
     #[inline(always)]
     #[must_use]
-    pub const fn is_validated_ascii(&self) -> bool {
-        self.dict_page.is_validated_ascii()
+    pub fn is_validated_ascii(&self) -> bool {
+        self.wd.dict_page().is_validated_ascii()
     }
 
     /// Returns `true` iff the embedded dictionary page is canonically validated and provably
@@ -551,14 +526,14 @@ impl<'a> WholeDictView<'a> {
     #[inline]
     #[must_use]
     pub fn is_validated_utf8(&self) -> bool {
-        self.dict_page.is_validated_utf8()
+        self.wd.dict_page().is_validated_utf8()
     }
 
     /// Number of unique sorted entries in the dictionary.
     #[inline(always)]
     #[must_use]
     pub const fn dictionary_count(&self) -> u32 {
-        self.dict_layout.header.num_rows
+        self.wd.dict_count()
     }
 
     /// Total uncompressed byte length across all unique entries in the embedded dictionary (`O(1)`
@@ -566,7 +541,7 @@ impl<'a> WholeDictView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn dictionary_total_bytes(&self) -> u32 {
-        self.dict_layout.header.total_raw_bytes
+        self.wd.dict_layout.header.total_raw_bytes
     }
 
     /// Byte range of the contiguous flat dictionary byte payload relative to the start of the
@@ -612,7 +587,7 @@ impl<'a> WholeDictView<'a> {
             "dictionary_offset index {index} exceeds dictionary_count {count}"
         );
         if index == count {
-            return Some(self.dict_layout.header.total_raw_bytes);
+            return Some(self.dictionary_total_bytes());
         }
         Some(flat.lens.offset_at(index as usize))
     }
@@ -628,20 +603,7 @@ impl<'a> WholeDictView<'a> {
         let Some(flat) = self.flat else {
             return false;
         };
-        let count = self.dictionary_count();
-        output.clear();
-        output.reserve(count as usize + 1);
-        output.push(0);
-        if count == 0 {
-            return true;
-        }
-        let mut cum = 0u32;
-        for_each_packed_range_chunk(flat.lens, 0..count as usize, |chunk| {
-            for &len in chunk {
-                cum += len;
-                output.push(cum);
-            }
-        });
+        let _ = unpack_packed_offsets(flat.lens, self.dictionary_count() as usize, output);
         true
     }
 
@@ -677,7 +639,7 @@ impl<'a> WholeDictView<'a> {
         buffer_id: u32,
         out_views: &mut Vec<u128>,
     ) -> Result<(), FrseError> {
-        FrseError::check_range(&range, self.row_count)?;
+        FrseError::check_range(&range, self.row_count())?;
         let dict_count = self.dictionary_count() as usize;
         if dict_views.len() < dict_count {
             return Err(FrseError::buffer_too_small(dict_count as u64));
@@ -741,7 +703,7 @@ impl<'a> WholeDictView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn row_count(&self) -> u32 {
-        self.row_count
+        self.wd.page.row_count()
     }
 
     /// Returns `true` iff this `WholeDictionary` page contains any `NULL` rows (including pages
@@ -749,7 +711,7 @@ impl<'a> WholeDictView<'a> {
     #[inline(always)]
     #[must_use]
     pub const fn has_nulls(&self) -> bool {
-        !matches!(self.validity, WholeDictValidity::AllValid)
+        self.wd.page.has_nulls()
     }
 
     /// Optional raw flat Arrow-compatible LSB-first validity bitmap (`None` when non-nullable or
@@ -757,11 +719,8 @@ impl<'a> WholeDictView<'a> {
     /// [`crate::PageDecoder::validity_range`] for any nullable page).
     #[inline(always)]
     #[must_use]
-    pub const fn validity_bitmap(&self) -> Option<&'a [u8]> {
-        match self.validity {
-            WholeDictValidity::FlatBitmap(bitmap) => Some(bitmap),
-            WholeDictValidity::AllValid | WholeDictValidity::Folded => None,
-        }
+    pub fn validity_bitmap(&self) -> Option<&'a [u8]> {
+        self.wd.page.validity_bitmap()
     }
 
     /// `O(1)` dictionary ID lookup for `row_id`.
@@ -770,7 +729,7 @@ impl<'a> WholeDictView<'a> {
     /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= self.row_count()`.
     #[inline]
     pub fn id_at(&self, row_id: u32) -> Result<u32, FrseError> {
-        if row_id >= self.row_count {
+        if row_id >= self.row_count() {
             return Err(FrseError::id_out_of_bounds(row_id));
         }
         Ok(self.ids.id_at(row_id as usize))
@@ -781,7 +740,7 @@ impl<'a> WholeDictView<'a> {
     /// # Errors
     /// Returns [`FrseError::BufferTooSmall`] if `output.len() < self.row_count()`.
     pub fn unpack_ids(&self, output: &mut [u32]) -> Result<(), FrseError> {
-        self.unpack_ids_range(0..self.row_count, output)
+        self.unpack_ids_range(0..self.row_count(), output)
     }
 
     /// Unpack dictionary IDs for `range` into `output[..range.len()]`.
@@ -790,7 +749,7 @@ impl<'a> WholeDictView<'a> {
     /// Returns [`FrseError::RangeOutOfBounds`] if `range` is inverted or exceeds
     /// `self.row_count()`, or [`FrseError::BufferTooSmall`] if `output.len() < range.len()`.
     pub fn unpack_ids_range(&self, range: Range<u32>, output: &mut [u32]) -> Result<(), FrseError> {
-        FrseError::check_range(&range, self.row_count)?;
+        FrseError::check_range(&range, self.row_count())?;
         let len = (range.end - range.start) as usize;
         if output.len() < len {
             return Err(FrseError::buffer_too_small(len as u64));
@@ -854,7 +813,7 @@ impl<'a> WholeDictView<'a> {
         output: &mut [T],
         convert: impl Fn(u32) -> T,
     ) -> Result<(), FrseError> {
-        FrseError::check_range(&range, self.row_count)?;
+        FrseError::check_range(&range, self.row_count())?;
         let len = (range.end - range.start) as usize;
         if output.len() < len {
             return Err(FrseError::buffer_too_small(len as u64));
@@ -870,7 +829,7 @@ impl<'a> WholeDictView<'a> {
         Ok(())
     }
 
-    /// Visit dictionary IDs in `range` in mini-block-aligned chunks of up to 1024 rows using a
+    /// Visit dictionary IDs in `range` in mini-block-aligned chunks of up to 64 rows using a
     /// stack buffer (zero heap allocation), short-circuiting if `visit` returns
     /// [`ControlFlow::Break`].
     ///
@@ -880,35 +839,12 @@ impl<'a> WholeDictView<'a> {
     pub fn try_for_each_id_chunk<B>(
         &self,
         range: Range<u32>,
-        mut visit: impl FnMut(&[u32]) -> ControlFlow<B>,
+        visit: impl FnMut(&[u32]) -> ControlFlow<B>,
     ) -> Result<ControlFlow<B>, FrseError> {
-        const CHUNK_ROWS: usize = 1024;
-        const CHUNK_ROWS_U32: u32 = 1024;
-        const MINI_BLOCK_ROWS_U32: u32 = 64;
-        const MINI_BLOCK_MASK_U32: u32 = MINI_BLOCK_ROWS_U32 - 1;
-
-        FrseError::check_range(&range, self.row_count)?;
-        let mut id_chunk = [0u32; CHUNK_ROWS];
-        let mut row_offset = range.start;
-        while row_offset < range.end {
-            // Overflow past `u32::MAX` exceeds `range.end <= u32::MAX`, so clamping to `range.end`
-            // is the exact mathematical `min(next_boundary, range.end)`.
-            let next_boundary = if (row_offset & MINI_BLOCK_MASK_U32) != 0 {
-                (row_offset & !MINI_BLOCK_MASK_U32)
-                    .checked_add(MINI_BLOCK_ROWS_U32)
-                    .unwrap_or(range.end)
-            } else {
-                row_offset.checked_add(CHUNK_ROWS_U32).unwrap_or(range.end)
-            };
-            let chunk_end = next_boundary.min(range.end);
-            let chunk_len = (chunk_end - row_offset) as usize;
-            self.unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])?;
-            if let ControlFlow::Break(value) = visit(&id_chunk[..chunk_len]) {
-                return Ok(ControlFlow::Break(value));
-            }
-            row_offset = chunk_end;
-        }
-        Ok(ControlFlow::Continue(()))
+        FrseError::check_range(&range, self.row_count())?;
+        Ok(self
+            .ids
+            .try_for_each_range_chunk(range.start as usize..range.end as usize, visit))
     }
 }
 
@@ -1156,6 +1092,26 @@ pub(super) enum PageKind<'a> {
 const PACKED_GROUP_SHIFT: usize = 6;
 const PACKED_GROUP_MASK: usize = PACKED_GROUP_SIZE - 1;
 const _: () = assert!(1 << PACKED_GROUP_SHIFT == PACKED_GROUP_SIZE);
+
+#[inline]
+pub(super) fn unpack_packed_offsets(
+    lens: IndexedPackedU32<'_>,
+    count: usize,
+    output: &mut Vec<u32>,
+) -> u32 {
+    output.clear();
+    output.reserve(count + 1);
+    output.push(0);
+    let (mut cum, mut max_len) = (0u32, 0u32);
+    for_each_packed_range_chunk(lens, 0..count, |chunk| {
+        for &len in chunk {
+            max_len = max_len.max(len);
+            cum += len;
+            output.push(cum);
+        }
+    });
+    max_len
+}
 
 #[inline]
 pub(super) fn for_each_packed_range_chunk(

@@ -878,9 +878,13 @@ impl<'a> MiniBlockIdsView<'a> {
         }
     }
 
-    /// Visit dictionary IDs for `range` in up-to-64-row chunks.
+    /// Visit dictionary IDs for `range` in up-to-64-row chunks, short-circuiting on `Break`.
     #[inline]
-    pub(crate) fn for_each_range_chunk(&self, range: Range<usize>, mut visit: impl FnMut(&[u32])) {
+    pub(crate) fn try_for_each_range_chunk<B>(
+        &self,
+        range: Range<usize>,
+        mut visit: impl FnMut(&[u32]) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
         assert!(
             range.start <= range.end && range.end <= self.row_count as usize,
             "for_each_range_chunk out of bounds"
@@ -892,9 +896,21 @@ impl<'a> MiniBlockIdsView<'a> {
             let lane = row & MINI_BLOCK_ROW_MASK;
             let group_len = self.unpack_group(group_index, &mut group_buf);
             let take = (group_len - lane).min(range.end - row);
-            visit(&group_buf[lane..lane + take]);
+            if let std::ops::ControlFlow::Break(b) = visit(&group_buf[lane..lane + take]) {
+                return std::ops::ControlFlow::Break(b);
+            }
             row += take;
         }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// Visit dictionary IDs for `range` in up-to-64-row chunks.
+    #[inline]
+    pub(crate) fn for_each_range_chunk(&self, range: Range<usize>, mut visit: impl FnMut(&[u32])) {
+        let _ = self.try_for_each_range_chunk(range, |chunk| {
+            visit(chunk);
+            std::ops::ControlFlow::<()>::Continue(())
+        });
     }
 
     /// Unpack dictionary IDs for `range` into `out[..range.len()]`.

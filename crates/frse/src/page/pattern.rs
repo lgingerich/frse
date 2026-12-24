@@ -50,91 +50,15 @@ pub(super) enum LikePattern {
     Complex(Vec<LikePreFilter>),
 }
 
-impl LikePattern {
-    /// Parse `pattern` under SQL `LIKE` semantics (`%` matches 0+ characters/bytes, `_` matches
-    /// 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte; trailing `\` is literal).
-    pub(super) fn parse(pattern: &[u8]) -> Self {
-        let mut current = Vec::new();
-        let mut segments: Vec<Vec<u8>> = Vec::new();
-        let mut underscore_count = 0usize;
-        let mut saw_percent = false;
-        let mut saw_wildcard = false;
-        let mut leading_wildcard = false;
-        let mut trailing_wildcard = false;
-
-        let mut bytes = pattern.iter().copied();
-        while let Some(byte) = bytes.next() {
-            match byte {
-                b'%' | b'_' => {
-                    if byte == b'_' {
-                        underscore_count += 1;
-                    } else {
-                        saw_percent = true;
-                    }
-                    if !saw_wildcard && current.is_empty() {
-                        leading_wildcard = true;
-                    }
-                    saw_wildcard = true;
-                    trailing_wildcard = true;
-                    if !current.is_empty() {
-                        segments.push(std::mem::take(&mut current));
-                    }
-                }
-                b'\\' => {
-                    trailing_wildcard = false;
-                    current.push(bytes.next().unwrap_or(b'\\'));
-                }
-                _ => {
-                    trailing_wildcard = false;
-                    current.push(byte);
-                }
-            }
-        }
-        if !current.is_empty() {
-            segments.push(current);
-        }
-
-        if underscore_count == 0 {
-            return classify_percent_only(
-                segments,
-                saw_wildcard,
-                leading_wildcard,
-                trailing_wildcard,
-            );
-        }
-        if segments.is_empty() {
-            return Self::CharLen {
-                min: narrow(underscore_count),
-                exact: !saw_percent,
-            };
-        }
-
-        Self::Complex(build_prefilters(
-            segments,
-            leading_wildcard,
-            trailing_wildcard,
-        ))
-    }
-}
-
-/// Byte-length lower bound derived from a wildcard SQL `LIKE` pattern (sound for both UTF-8 and
-/// arbitrary bytes because every `_` consumes at least 1 byte).
-#[derive(Debug, Clone, Copy)]
-pub(super) struct LikeLenBounds {
-    pub(super) min_bytes: u64,
-    pub(super) saw_percent: bool,
-}
-
-#[inline(always)]
-fn unescape_bytes(raw: &[u8], mut emit: impl FnMut(u8)) {
-    let mut it = raw.iter().copied();
-    while let Some(b) = it.next() {
-        emit(if b == b'\\' {
-            it.next().unwrap_or(b'\\')
-        } else {
-            b
-        });
-    }
+#[derive(Clone, Copy)]
+enum LikePart<'a> {
+    Lit {
+        bytes: &'a [u8],
+        is_leading: bool,
+        is_only: bool,
+    },
+    Percent,
+    Underscore,
 }
 
 #[inline]
@@ -147,27 +71,139 @@ fn unescape_like_segment<'a>(
     if !has_escape {
         return raw;
     }
+    let fill = |dst: &mut [u8]| -> usize {
+        let (mut it, mut n) = (raw.iter().copied(), 0usize);
+        while let Some(b) = it.next() {
+            dst[n] = if b == b'\\' {
+                it.next().unwrap_or(b'\\')
+            } else {
+                b
+            };
+            n += 1;
+        }
+        n
+    };
     if raw.len() <= stack.len() {
-        let mut out_len = 0usize;
-        unescape_bytes(raw, |b| {
-            stack[out_len] = b;
-            out_len += 1;
-        });
-        return &stack[..out_len];
+        let n = fill(stack);
+        return &stack[..n];
     }
-    heap.clear();
-    heap.reserve(raw.len());
-    unescape_bytes(raw, |b| heap.push(b));
+    heap.resize(raw.len(), 0);
+    let n = fill(heap);
+    heap.truncate(n);
     heap.as_slice()
 }
 
+/// Zero-allocation streaming SQL `LIKE` parser (`%`, `_`, `\`; trailing `\` is literal).
+#[inline]
+fn scan_like_pattern(
+    pattern: &[u8],
+    mut visit: impl FnMut(LikePart<'_>) -> std::ops::ControlFlow<bool>,
+) -> bool {
+    let mut stack = [0u8; 256];
+    let mut heap = Vec::new();
+    let (mut i, mut seg_start, mut seg_esc, mut saw_wc, len) =
+        (0usize, 0usize, false, false, pattern.len());
+    while i < len {
+        match pattern[i] {
+            b'%' | b'_' => {
+                if seg_start < i {
+                    let bytes = unescape_like_segment(
+                        &pattern[seg_start..i],
+                        seg_esc,
+                        &mut stack,
+                        &mut heap,
+                    );
+                    if let std::ops::ControlFlow::Break(v) = visit(LikePart::Lit {
+                        bytes,
+                        is_leading: !saw_wc,
+                        is_only: false,
+                    }) {
+                        return v;
+                    }
+                }
+                let kind = if pattern[i] == b'%' {
+                    LikePart::Percent
+                } else {
+                    LikePart::Underscore
+                };
+                if let std::ops::ControlFlow::Break(v) = visit(kind) {
+                    return v;
+                }
+                saw_wc = true;
+                i += 1;
+                seg_start = i;
+                seg_esc = false;
+            }
+            b'\\' => {
+                seg_esc = true;
+                i = (i + 2).min(len);
+            }
+            _ => i += 1,
+        }
+    }
+    if seg_start < len {
+        let bytes = unescape_like_segment(&pattern[seg_start..], seg_esc, &mut stack, &mut heap);
+        if let std::ops::ControlFlow::Break(v) = visit(LikePart::Lit {
+            bytes,
+            is_leading: !saw_wc,
+            is_only: !saw_wc,
+        }) {
+            return v;
+        }
+    }
+    true
+}
+
+impl LikePattern {
+    /// Parse `pattern` under SQL `LIKE` semantics (`%` matches 0+ characters/bytes, `_` matches
+    /// 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte; trailing `\` is literal).
+    pub(super) fn parse(pattern: &[u8]) -> Self {
+        let mut segments: Vec<Vec<u8>> = Vec::new();
+        let (mut underscores, mut saw_pct, mut saw_wc) = (0usize, false, false);
+        let (mut leading_wc, mut trailing_wc) = (false, false);
+        let _ = scan_like_pattern(pattern, |part| {
+            match part {
+                LikePart::Lit { bytes, .. } => {
+                    trailing_wc = false;
+                    segments.push(bytes.to_vec());
+                }
+                LikePart::Percent | LikePart::Underscore => {
+                    if matches!(part, LikePart::Underscore) {
+                        underscores += 1;
+                    } else {
+                        saw_pct = true;
+                    }
+                    if !saw_wc && segments.is_empty() {
+                        leading_wc = true;
+                    }
+                    saw_wc = true;
+                    trailing_wc = true;
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        if underscores == 0 {
+            return classify_percent_only(segments, saw_wc, leading_wc, trailing_wc);
+        }
+        if segments.is_empty() {
+            return Self::CharLen {
+                min: narrow(underscores),
+                exact: !saw_pct,
+            };
+        }
+        Self::Complex(build_prefilters(segments, leading_wc, trailing_wc))
+    }
+}
+
+/// Byte-length lower bound derived from a wildcard SQL `LIKE` pattern (sound for both UTF-8 and
+/// arbitrary bytes because every `_` consumes at least 1 byte).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LikeLenBounds {
+    pub(super) min_bytes: u64,
+    pub(super) saw_percent: bool,
+}
+
 /// Zero-allocation SQL `LIKE` pruning evaluator.
-///
-/// Streams unescaped literal terms directly out of `pattern` (zero heap allocation for unescaped
-/// patterns and escaped segments `<= 256` bytes):
-/// - If `pattern` has no unescaped `%` or `_`, invokes `exact(unescaped)`.
-/// - Otherwise invokes `term(seg, is_prefix)` for each non-empty literal segment (marking only a
-///   leading unescaped segment `is_prefix = true`), short-circuiting on `false`, then `len_ok`.
 #[inline]
 pub(super) fn eval_like_prune(
     pattern: &[u8],
@@ -175,67 +211,43 @@ pub(super) fn eval_like_prune(
     mut term: impl FnMut(&[u8], bool) -> bool,
     mut len_ok: impl FnMut(LikeLenBounds) -> bool,
 ) -> bool {
-    let mut stack = [0u8; 256];
-    let mut heap = Vec::new();
-    let mut i = 0usize;
-    let mut seg_start = 0usize;
-    let mut seg_has_escape = false;
-    let mut saw_wildcard = false;
-    let mut saw_percent = false;
-    let mut min_bytes = 0usize;
-    let len = pattern.len();
-
-    while i < len {
-        match pattern[i] {
-            b'%' | b'_' => {
-                let is_prefix = !saw_wildcard;
-                if seg_start < i {
-                    let seg = unescape_like_segment(
-                        &pattern[seg_start..i],
-                        seg_has_escape,
-                        &mut stack,
-                        &mut heap,
-                    );
-                    min_bytes += seg.len();
-                    if !term(seg, is_prefix) {
-                        return false;
-                    }
-                }
-                if pattern[i] == b'%' {
-                    saw_percent = true;
-                } else {
-                    min_bytes += 1;
-                }
-                saw_wildcard = true;
-                i += 1;
-                seg_start = i;
-                seg_has_escape = false;
+    let (mut saw_wc, mut saw_pct, mut min_bytes) = (false, false, 0usize);
+    let ok = scan_like_pattern(pattern, |part| match part {
+        LikePart::Lit {
+            bytes,
+            is_leading,
+            is_only,
+        } => {
+            if is_only {
+                return std::ops::ControlFlow::Break(exact(bytes));
             }
-            b'\\' => {
-                seg_has_escape = true;
-                i = (i + 2).min(len);
-            }
-            _ => {
-                i += 1;
+            min_bytes += bytes.len();
+            if term(bytes, is_leading) {
+                std::ops::ControlFlow::Continue(())
+            } else {
+                std::ops::ControlFlow::Break(false)
             }
         }
-    }
-
-    if !saw_wildcard {
-        let lit = unescape_like_segment(pattern, seg_has_escape, &mut stack, &mut heap);
-        return exact(lit);
-    }
-    if seg_start < len {
-        let seg =
-            unescape_like_segment(&pattern[seg_start..], seg_has_escape, &mut stack, &mut heap);
-        min_bytes += seg.len();
-        if !term(seg, false) {
-            return false;
+        LikePart::Percent => {
+            saw_wc = true;
+            saw_pct = true;
+            std::ops::ControlFlow::Continue(())
         }
+        LikePart::Underscore => {
+            saw_wc = true;
+            min_bytes += 1;
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    if !ok {
+        return false;
+    }
+    if !saw_wc {
+        return exact(b"");
     }
     len_ok(LikeLenBounds {
         min_bytes: min_bytes as u64,
-        saw_percent,
+        saw_percent: saw_pct,
     })
 }
 
@@ -324,30 +336,25 @@ enum LikeToken {
 
 /// Tokenize `pattern` into collapsed [`LikeToken`]s and return `(tokens, min_byte_len)`.
 fn tokenize_like(pattern: &[u8]) -> (Vec<LikeToken>, usize) {
-    let mut tokens = Vec::with_capacity(pattern.len());
-    let mut min_len = 0usize;
-    let mut bytes = pattern.iter().copied();
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'%' => {
+    let (mut tokens, mut min_len) = (Vec::with_capacity(pattern.len()), 0usize);
+    let _ = scan_like_pattern(pattern, |part| {
+        match part {
+            LikePart::Percent => {
                 if tokens.last() != Some(&LikeToken::AnySeq) {
                     tokens.push(LikeToken::AnySeq);
                 }
             }
-            b'_' => {
+            LikePart::Underscore => {
                 tokens.push(LikeToken::AnyChar);
                 min_len += 1;
             }
-            b'\\' => {
-                tokens.push(LikeToken::Byte(bytes.next().unwrap_or(b'\\')));
-                min_len += 1;
-            }
-            other => {
-                tokens.push(LikeToken::Byte(other));
-                min_len += 1;
+            LikePart::Lit { bytes, .. } => {
+                tokens.extend(bytes.iter().copied().map(LikeToken::Byte));
+                min_len += bytes.len();
             }
         }
-    }
+        std::ops::ControlFlow::Continue(())
+    });
     (tokens, min_len)
 }
 

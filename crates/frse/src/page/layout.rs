@@ -1017,89 +1017,6 @@ pub(super) struct WireBlockBuilder<'a> {
     section_mask: u8,
 }
 
-/// Typestate guard for writing directly into one wire section of a [`WireBlockBuilder`].
-///
-/// Mutably borrows the builder so sections cannot interleave, captures `(slot, start)` so callers
-/// cannot mismatch them, and truncates any uncommitted bytes on `Drop` if early-returned before
-/// [`Self::finish`].
-#[must_use = "call finish() to commit the section; dropping truncates uncommitted bytes"]
-pub(super) struct SectionWriter<'b, 'a> {
-    builder: &'b mut WireBlockBuilder<'a>,
-    slot: u8,
-    start: u64,
-    committed: bool,
-}
-
-impl SectionWriter<'_, '_> {
-    /// Starting byte offset of this section inside the underlying wire buffer.
-    #[inline(always)]
-    #[must_use]
-    pub(super) fn start(&self) -> usize {
-        u64_to_usize(self.start)
-    }
-
-    /// Number of bytes written to this section so far.
-    #[inline(always)]
-    #[must_use]
-    pub(super) fn len(&self) -> usize {
-        self.builder.buf.len() - self.start()
-    }
-
-    /// Direct mutable access to the underlying wire buffer for zero-copy section emission.
-    #[inline(always)]
-    pub(super) fn buf_mut(&mut self) -> &mut Vec<u8> {
-        self.builder.buf
-    }
-
-    /// Finalize this section, checking `u32` bounds and recording its [`SectionSpan`] (or leaving
-    /// `(0, 0)` if zero bytes were written).
-    pub(super) fn finish(mut self) -> Result<(), FrseError> {
-        let slot = usize::from(self.slot);
-        let start = self.start();
-        let base = u64_to_usize(self.builder.base_offset);
-        assert!(
-            start >= base + usize::from(self.builder.reserved_header_bytes)
-                && start <= self.builder.buf.len(),
-            "section start must lie within active payload range"
-        );
-        let written = self.builder.buf.len() - start;
-        if written == 0 {
-            self.committed = true;
-            return Ok(());
-        }
-        let rel_start = start - base;
-        let offset = u32::try_from(rel_start).map_err(|_| FrseError::LimitExceeded {
-            detail: "wire block exceeds 4 GiB limit",
-        })?;
-        let len = u32::try_from(written).map_err(|_| FrseError::LimitExceeded {
-            detail: "wire section exceeds 4 GiB limit",
-        })?;
-        if offset.checked_add(len).is_none() {
-            return Err(FrseError::LimitExceeded {
-                detail: "wire block exceeds 4 GiB limit",
-            });
-        }
-        assert!(
-            self.builder.section_mask < (1u8 << slot),
-            "sections must be written in strictly ascending slot order (slot {slot}, mask {:#x})",
-            self.builder.section_mask
-        );
-        self.builder.dir[slot] = SectionSpan { offset, len };
-        self.builder.section_mask |= 1u8 << slot;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for SectionWriter<'_, '_> {
-    #[inline]
-    fn drop(&mut self) {
-        if !self.committed {
-            self.builder.buf.truncate(u64_to_usize(self.start));
-        }
-    }
-}
-
 impl<'a> WireBlockBuilder<'a> {
     /// Clear `out` and reserve the header + `expected_slots` directory prefix at the start of
     /// `out` without shrinking `out`'s existing capacity.
@@ -1173,29 +1090,74 @@ impl<'a> WireBlockBuilder<'a> {
         self.buf
     }
 
-    /// Start writing directly into `slot`, returning a [`SectionWriter`] typestate guard that
-    /// commits on [`SectionWriter::finish`] and truncates uncommitted bytes if dropped early.
-    #[inline]
-    pub(super) fn start_section(&mut self, slot: usize) -> SectionWriter<'_, 'a> {
+    /// Write directly into `slot`, committing its [`SectionSpan`] iff `f` returns `Ok(Some(v))`
+    /// and wrote `> 0` bytes; truncating any uncommitted bytes on `Ok(None)` or `Err`.
+    pub(super) fn try_write_section<R>(
+        &mut self,
+        slot: usize,
+        f: impl FnOnce(&mut Vec<u8>) -> Result<Option<R>, FrseError>,
+    ) -> Result<Option<R>, FrseError> {
         assert!(slot < SECTION_SLOTS, "section slot out of range");
         assert!(
             self.dir[slot].is_empty(),
             "section slot {slot} already populated"
         );
-        let start = self.buf.len() as u64;
-        SectionWriter {
-            builder: self,
-            slot: narrow(slot),
-            start,
-            committed: false,
+        let start = self.buf.len();
+        let val = match f(self.buf) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                self.buf.truncate(start);
+                return Ok(None);
+            }
+            Err(e) => {
+                self.buf.truncate(start);
+                return Err(e);
+            }
+        };
+        let written = self.buf.len() - start;
+        if written > 0 {
+            let base = u64_to_usize(self.base_offset);
+            let offset = u32::try_from(start - base).map_err(|_| FrseError::LimitExceeded {
+                detail: "wire block exceeds 4 GiB limit",
+            })?;
+            let len = u32::try_from(written).map_err(|_| FrseError::LimitExceeded {
+                detail: "wire section exceeds 4 GiB limit",
+            })?;
+            if offset.checked_add(len).is_none() {
+                self.buf.truncate(start);
+                return Err(FrseError::LimitExceeded {
+                    detail: "wire block exceeds 4 GiB limit",
+                });
+            }
+            assert!(
+                self.section_mask < (1u8 << slot),
+                "sections must be written in strictly ascending slot order (slot {slot}, mask {:#x})",
+                self.section_mask
+            );
+            self.dir[slot] = SectionSpan { offset, len };
+            self.section_mask |= 1u8 << slot;
         }
+        Ok(Some(val))
+    }
+
+    /// Write directly into `slot`, committing its [`SectionSpan`] on `Ok` (or truncating on `Err`).
+    #[inline]
+    pub(super) fn write_section<R>(
+        &mut self,
+        slot: usize,
+        f: impl FnOnce(&mut Vec<u8>) -> Result<R, FrseError>,
+    ) -> Result<R, FrseError> {
+        Ok(self
+            .try_write_section(slot, |buf| f(buf).map(Some))?
+            .expect("write_section always returns Some on Ok"))
     }
 
     /// Append a non-empty section payload to `slot` (or record `(0, 0)` if `payload` is empty).
     pub(super) fn push_section(&mut self, slot: usize, payload: &[u8]) -> Result<(), FrseError> {
-        let mut sec = self.start_section(slot);
-        sec.buf_mut().extend_from_slice(payload);
-        sec.finish()
+        self.write_section(slot, |buf| {
+            buf.extend_from_slice(payload);
+            Ok(())
+        })
     }
 
     /// Compact any directory header slack, write the `16 + 4*k` header + directory, and append a
@@ -1621,20 +1583,27 @@ mod tests {
         // Deliberately under-reserve expected_slots = 1 to exercise expansion as well as compaction.
         let mut builder = WireBlockBuilder::new_in(&mut out, 128, 1);
 
-        let mut lens = builder.start_section(SLOT_ROW_LENS);
-        lens.buf_mut().extend_from_slice(b"rowlens");
-        lens.finish().expect("row_lens");
+        builder
+            .write_section(SLOT_ROW_LENS, |buf| {
+                buf.extend_from_slice(b"rowlens");
+                Ok(())
+            })
+            .expect("row_lens");
 
-        let empty = builder.start_section(SLOT_EXCEPTIONS);
-        empty.finish().expect("empty exceptions");
+        builder
+            .write_section(SLOT_EXCEPTIONS, |_| Ok(()))
+            .expect("empty exceptions");
         assert!(builder.dir[SLOT_EXCEPTIONS].is_empty());
 
-        // Dropping an uncommitted SectionWriter must truncate its uncommitted bytes automatically.
+        // Returning Ok(None) from try_write_section must truncate uncommitted bytes automatically.
         let len_before = builder.buf.len();
-        {
-            let mut aborted = builder.start_section(SLOT_RESIDUALS);
-            aborted.buf_mut().extend_from_slice(b"uncommitted_tail");
-        }
+        let aborted: Option<()> = builder
+            .try_write_section(SLOT_RESIDUALS, |buf| {
+                buf.extend_from_slice(b"uncommitted_tail");
+                Ok(None)
+            })
+            .expect("abort");
+        assert!(aborted.is_none());
         assert_eq!(builder.buf.len(), len_before);
         assert!(builder.dir[SLOT_RESIDUALS].is_empty());
 
@@ -1677,24 +1646,20 @@ mod tests {
     fn builder_new_appending_nests_dict_page_in_whole_dictionary() {
         let mut outer = Vec::new();
         let mut outer_b = WireBlockBuilder::new_in(&mut outer, 128, 2);
-        let mut dict_sec = outer_b.start_section(SLOT_DICT_PAGE);
-        {
-            let mut inner_b = WireBlockBuilder::new_appending(dict_sec.buf_mut(), 32, 2);
-            inner_b.push_section(SLOT_ROW_LENS, b"rl").expect("rl");
-            inner_b
-                .push_section(SLOT_RESIDUALS, b"hello")
-                .expect("hello");
-            inner_b
-                .finish(BlockHeader::new(
+        outer_b
+            .write_section(SLOT_DICT_PAGE, |buf| {
+                let mut inner_b = WireBlockBuilder::new_appending(buf, 32, 2);
+                inner_b.push_section(SLOT_ROW_LENS, b"rl")?;
+                inner_b.push_section(SLOT_RESIDUALS, b"hello")?;
+                inner_b.finish(BlockHeader::new(
                     AnchorMode::Direct,
                     ResidualMode::Raw,
                     FLAG_ALL_ASCII | FLAG_SORTED_UNIQUE,
                     1,
                     5,
                 ))
-                .expect("finish inner");
-        }
-        dict_sec.finish().expect("finish dict_page");
+            })
+            .expect("finish dict_page");
         outer_b.push_section(SLOT_DICT_IDS, b"ids").expect("ids");
         outer_b
             .finish(BlockHeader::new(

@@ -318,19 +318,22 @@ fn emit_radix_sections_into<'a>(
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let cp = builder.checkpoint();
-    let mut meta_sec = builder.start_section(SLOT_RADIX_META);
-    write_meta(meta_sec.buf_mut());
-    meta_sec.finish()?;
-
-    let mut res_sec = builder.start_section(SLOT_RESIDUALS);
-    let Some(exceptions) =
-        encode_with_pfor_exceptions_into(rows, sizes, res_sec.buf_mut(), try_encode_row)
+    builder.write_section(SLOT_RADIX_META, |buf| {
+        write_meta(buf);
+        Ok(())
+    })?;
+    let Some(exceptions) = builder.try_write_section(SLOT_RESIDUALS, |buf| {
+        Ok(encode_with_pfor_exceptions_into(
+            rows,
+            sizes,
+            buf,
+            try_encode_row,
+        ))
+    })?
     else {
-        drop(res_sec);
         builder.rollback(cp);
         return Ok(None);
     };
-    res_sec.finish()?;
 
     if meta.assert_no_exceptions {
         assert!(
@@ -341,9 +344,10 @@ fn emit_radix_sections_into<'a>(
     let has_exceptions = exceptions.is_some();
     let exc_ascii = exceptions.as_deref().is_none_or(RadixExceptions::is_ascii);
     if let Some(ex) = exceptions {
-        let mut exc_sec = builder.start_section(SLOT_EXCEPTIONS);
-        ex.write_wire(exc_sec.buf_mut());
-        exc_sec.finish()?;
+        builder.write_section(SLOT_EXCEPTIONS, |buf| {
+            ex.write_wire(buf);
+            Ok(())
+        })?;
     }
     Ok(Some(EmittedResidual::new(
         meta.mode,
@@ -592,12 +596,11 @@ fn emit_symbol_residual_section(
 ) -> Result<Option<usize>, FrseError> {
     token_offsets.clear();
     token_offsets.reserve(row_count + 1);
-    let result = (|| {
-        let mut sec = builder.start_section(SLOT_RESIDUALS);
-        let res_start = sec.start();
-        sec.buf_mut().extend_from_slice(&0u32.to_le_bytes());
-        let stream_start = sec.buf_mut().len();
-        if !encode_stream(token_offsets, sec.buf_mut()) {
+    let result = builder.try_write_section(SLOT_RESIDUALS, |buf| {
+        let res_start = buf.len();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let stream_start = buf.len();
+        if !encode_stream(token_offsets, buf) {
             return Ok(None);
         }
         assert_eq!(
@@ -605,22 +608,21 @@ fn emit_symbol_residual_section(
             row_count + 1,
             "symbol token_offsets must hold row_count + 1 cumulative entries"
         );
-        let stream_len = sec.buf_mut().len() - stream_start;
+        let stream_len = buf.len() - stream_start;
         if prefix_wire.saturating_add(4).saturating_add(stream_len) >= ceiling_wire {
             return Ok(None);
         }
         let stream_len_u32 = u32::try_from(stream_len).map_err(|_| FrseError::LimitExceeded {
             detail: "wire section exceeds 4 GiB limit",
         })?;
-        sec.buf_mut()[res_start..res_start + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
-        crate::util::tok_index::write_symbol_tok_index(token_offsets, sec.buf_mut());
-        let res_len = sec.len();
+        buf[res_start..res_start + 4].copy_from_slice(&stream_len_u32.to_le_bytes());
+        crate::util::tok_index::write_symbol_tok_index(token_offsets, buf);
+        let res_len = buf.len() - res_start;
         if prefix_wire.saturating_add(res_len) >= ceiling_wire {
             return Ok(None);
         }
-        sec.finish()?;
         Ok(Some(prefix_wire + res_len))
-    })();
+    });
     PageEncodeScratch::trim_offsets(token_offsets);
     result
 }
@@ -636,14 +638,15 @@ fn emit_symbol_sections_direct<'a>(
     token_offsets: &mut Vec<u32>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<(usize, usize, usize)>, FrseError> {
-    let mut sym_sec = builder.start_section(SLOT_SYMBOL_TABLE);
-    let sym_start = sym_sec.start();
-    symbol_table.write_wire(sym_sec.buf_mut());
-    let sym_len = sym_sec.len();
-    if sym_len >= ceiling_wire {
+    let Some((sym_start, sym_len)) = builder.try_write_section(SLOT_SYMBOL_TABLE, |buf| {
+        let start = buf.len();
+        symbol_table.write_wire(buf);
+        let len = buf.len() - start;
+        Ok((len < ceiling_wire).then_some((start, len)))
+    })?
+    else {
         return Ok(None);
-    }
-    sym_sec.finish()?;
+    };
     let Some(combined) = emit_symbol_residual_section(
         residuals.len(),
         sym_len,
@@ -1014,47 +1017,47 @@ pub(super) fn emit_raw_into<'a>(
     if total_residual_bytes == 0 {
         return Ok(EmittedResidual::new(ResidualMode::Raw, false, true));
     }
-    let mut sec = builder.start_section(SLOT_RESIDUALS);
-    let res_start = sec.start();
-    let row_count = residuals.len();
-    let dir_bytes = if raw_group_offsets {
-        wire_cost::group_offsets_wire_len(row_count)
-    } else {
-        0
-    };
-    let buf = sec.buf_mut();
-    buf.reserve(dir_bytes + total_residual_bytes);
-    if raw_group_offsets {
-        buf.resize(res_start + dir_bytes, 0);
-    }
-    const { assert!(crate::util::input::ROW_BATCH_SIZE == PACKED_GROUP_SIZE) };
-    let mut all_ascii = true;
-    let mut data_written = 0usize;
-    for_each_row_batch(residuals, |start, batch| {
+    let all_ascii = builder.write_section(SLOT_RESIDUALS, |buf| {
+        let res_start = buf.len();
+        let row_count = residuals.len();
+        let dir_bytes = if raw_group_offsets {
+            wire_cost::group_offsets_wire_len(row_count)
+        } else {
+            0
+        };
+        buf.reserve(dir_bytes + total_residual_bytes);
         if raw_group_offsets {
-            // Hot per-batch emit: debug-only check that batch starts align to 64-row groups.
-            debug_assert_eq!(
-                start % PACKED_GROUP_SIZE,
-                0,
-                "batch starts must align to 64-row group boundaries"
-            );
-            let group_index = start / PACKED_GROUP_SIZE;
-            let off_pos = res_start + group_index * size_of::<u32>();
-            buf[off_pos..off_pos + size_of::<u32>()]
-                .copy_from_slice(&narrow::<u32, _>(data_written).to_le_bytes());
+            buf.resize(res_start + dir_bytes, 0);
         }
-        for &row_opt in batch {
-            if let Some(row) = row_opt {
-                if all_ascii && !row.is_ascii() {
-                    all_ascii = false;
-                }
-                buf.extend_from_slice(row);
-                data_written += row.len();
+        const { assert!(crate::util::input::ROW_BATCH_SIZE == PACKED_GROUP_SIZE) };
+        let mut all_ascii = true;
+        let mut data_written = 0usize;
+        for_each_row_batch(residuals, |start, batch| {
+            if raw_group_offsets {
+                // Hot per-batch emit: debug-only check that batch starts align to 64-row groups.
+                debug_assert_eq!(
+                    start % PACKED_GROUP_SIZE,
+                    0,
+                    "batch starts must align to 64-row group boundaries"
+                );
+                let group_index = start / PACKED_GROUP_SIZE;
+                let off_pos = res_start + group_index * size_of::<u32>();
+                buf[off_pos..off_pos + size_of::<u32>()]
+                    .copy_from_slice(&narrow::<u32, _>(data_written).to_le_bytes());
             }
-        }
-    });
-    assert_eq!(data_written, total_residual_bytes, "Raw keeps every byte");
-    sec.finish()?;
+            for &row_opt in batch {
+                if let Some(row) = row_opt {
+                    if all_ascii && !row.is_ascii() {
+                        all_ascii = false;
+                    }
+                    buf.extend_from_slice(row);
+                    data_written += row.len();
+                }
+            }
+        });
+        assert_eq!(data_written, total_residual_bytes, "Raw keeps every byte");
+        Ok(all_ascii)
+    })?;
     Ok(EmittedResidual::new(ResidualMode::Raw, false, all_ascii))
 }
 
