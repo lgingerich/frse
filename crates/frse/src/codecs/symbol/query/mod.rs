@@ -26,17 +26,6 @@ use crate::codecs::{BetweenVerdict, Verdict};
 use crate::util::bytes::{ascii_lower_word, fast_slice_eq, lcp_len, lcp_len_case};
 use crate::util::narrow;
 
-/// Sentinel in `tok0_lcp` tables: token 0 starts with all of `target` (`cur_lcp == target.len()`).
-pub(crate) const TOK0_LCP_MATCHED: u8 = 254;
-/// Sentinel in `tok0_lcp` / `tok0_ord_lcp` / `tok0_max_lcp` tables: token 0 is undecided and
-/// callers must inspect remaining tokens.
-pub(crate) const TOK0_LCP_UNDECIDED: u8 = 255;
-/// Base offset for `Ordering::Greater` entries in `tok0_ord_lcp` tables (`0..126` = `Less(lcp)`,
-/// `126..252` = `Greater(lcp)`, `255` = `Undecided`).
-pub(crate) const TOK0_ORD_GT_BASE: u8 = 126;
-/// Sentinel in `tok0_ord_lcp` tables: token 0 is a prefix of `bound` (or `lcp >= 126`).
-pub(crate) const TOK0_ORD_UNDECIDED: u8 = 255;
-
 /// Lexicographic byte-slice comparison, optionally ASCII case-insensitive.
 #[inline(always)]
 pub(crate) fn cmp_bytes_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> Ordering {
@@ -514,92 +503,6 @@ impl SymbolTable {
                 head_be_case::<IGNORE_ASCII_CASE>(phrase)
             };
             check_needle_affix(entries, key, phrase.len().min(PHRASE_BYTES))
-        })
-    }
-
-    /// Build per-symbol first-token exact-LCP table for O(1) `Delta16 + Symbol` `eq` / `starts_with`.
-    ///
-    /// - `0..254`: exact `lcp(phrase, target)` decided by token 0 (`lcp < phrase.len() && lcp < target.len()`).
-    /// - `TOK0_LCP_MATCHED (254)`: `phrase` starts with all of `target` (`lcp == target.len()`).
-    /// - `TOK0_LCP_UNDECIDED (255)`: `phrase` is a strict prefix of `target` (or `lcp >= 254`).
-    #[must_use]
-    pub(crate) fn build_prefix_tok0_lcp<'v, const IGNORE_ASCII_CASE: bool>(
-        &self,
-        target: &[u8],
-        buffer: &'v mut Vec<u8>,
-    ) -> &'v [u8] {
-        let tlen = target.len();
-        self.fill_per_symbol(buffer, TOK0_LCP_UNDECIDED, |phrase| {
-            let lcp = lcp_len_case::<IGNORE_ASCII_CASE>(phrase, target);
-            if lcp == tlen {
-                TOK0_LCP_MATCHED
-            } else if lcp < phrase.len() && lcp < usize::from(TOK0_LCP_MATCHED) {
-                narrow(lcp)
-            } else {
-                TOK0_LCP_UNDECIDED
-            }
-        })
-    }
-
-    /// Build per-symbol first-token `(Ordering, lcp)` table for O(1) `Delta16 + Symbol` range scans.
-    ///
-    /// - `0..126`: `Ordering::Less` with exact `lcp = val`.
-    /// - `126..252`: `Ordering::Greater` with exact `lcp = val - 126`.
-    /// - `TOK0_ORD_UNDECIDED (255)`: `phrase` is a prefix of `bound` (or `lcp >= 126`).
-    #[must_use]
-    pub(crate) fn build_range_tok0_ord_lcp<'v>(
-        &self,
-        bound: &[u8],
-        buffer: &'v mut Vec<u8>,
-    ) -> &'v [u8] {
-        let blen = bound.len();
-        let max_lcp = usize::from(TOK0_ORD_GT_BASE);
-        self.fill_per_symbol(buffer, TOK0_ORD_UNDECIDED, |phrase| {
-            let check = phrase.len().min(blen);
-            let lcp = lcp_len(&phrase[..check], &bound[..check]);
-            if lcp < check {
-                if lcp < max_lcp {
-                    let lcp_u8: u8 = narrow(lcp);
-                    if phrase[lcp] < bound[lcp] {
-                        lcp_u8
-                    } else {
-                        TOK0_ORD_GT_BASE + lcp_u8
-                    }
-                } else {
-                    TOK0_ORD_UNDECIDED
-                }
-            } else if phrase.len() > blen && blen < max_lcp {
-                TOK0_ORD_GT_BASE + narrow::<u8, _>(blen)
-            } else {
-                TOK0_ORD_UNDECIDED
-            }
-        })
-    }
-
-    /// Build per-symbol first-token maximum-LCP table against sorted `sorted_needles` for O(1)
-    /// `Delta16 + Symbol` `IN`-list quarter rejection.
-    ///
-    /// - `0..255`: exact `max_{n in sorted_needles} lcp(phrase, n)` strictly `< phrase.len()`,
-    ///   meaning any row starting with this token disagrees with every needle at or before byte `val`.
-    /// - `TOK0_LCP_UNDECIDED (255)`: `phrase` is a prefix of at least one needle (or `max_lcp >= 255`).
-    #[must_use]
-    pub(crate) fn build_in_tok0_max_lcp<'v, const IGNORE_ASCII_CASE: bool>(
-        &self,
-        sorted_needles: &[&[u8]],
-        buffer: &'v mut Vec<u8>,
-    ) -> &'v [u8] {
-        if sorted_needles.is_empty() {
-            buffer.clear();
-            buffer.resize(self.table_capacity(), TOK0_LCP_UNDECIDED);
-            return buffer;
-        }
-        self.fill_per_symbol(buffer, TOK0_LCP_UNDECIDED, |phrase| {
-            let (max_lcp, _) = max_lcp_in_sorted::<IGNORE_ASCII_CASE>(phrase, sorted_needles);
-            if max_lcp < phrase.len() && max_lcp < usize::from(TOK0_LCP_UNDECIDED) {
-                narrow(max_lcp)
-            } else {
-                TOK0_LCP_UNDECIDED
-            }
         })
     }
 

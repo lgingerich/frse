@@ -28,7 +28,6 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 pub(super) struct QueryScratch {
     pub(super) packed_needle: Cell<Vec<u8>>,
     pub(super) decode_buf: Cell<Vec<u8>>,
-    pub(super) nfa_start: Cell<Vec<u8>>,
     pub(super) nfa_state: Cell<Vec<u32>>,
     pub(super) verdicts: Cell<Vec<Verdict>>,
     pub(super) tail_verdicts: Cell<Vec<Verdict>>,
@@ -43,7 +42,6 @@ impl QueryScratch {
         Self {
             packed_needle: Cell::new(Vec::new()),
             decode_buf: Cell::new(Vec::new()),
-            nfa_start: Cell::new(Vec::new()),
             nfa_state: Cell::new(Vec::new()),
             verdicts: Cell::new(Vec::new()),
             tail_verdicts: Cell::new(Vec::new()),

@@ -2,12 +2,10 @@ use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow};
 
 use super::scan::{
-    FramedScan, LenRange, bytes_eq, dispatch_symbol_verdicts, read_sym_tok,
-    unpack_group_and_filter_len, with_query_scratch,
+    FramedScan, LenRange, bytes_eq, dispatch_symbol_verdicts, unpack_group_and_filter_len,
+    with_query_scratch,
 };
-use crate::codecs::symbol::{
-    SuffixMatch, SymbolTable, SymbolWidth, TOK0_LCP_MATCHED, TOK0_ORD_GT_BASE, TOK0_ORD_UNDECIDED,
-};
+use crate::codecs::symbol::{SuffixMatch, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::decode::decode_framed_row_from_group;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
@@ -203,13 +201,13 @@ fn eval_delta16_between_anchor<O: Delta16GroupOps>(
     let s_len0 = (gbuf.rlens[q_start] - cp_len) as usize;
     let min_plen = quarter_min_plen_tail(&gbuf.plens, q_start, q_len) as usize;
     let (lo_ok, lo_state) = eval_delta16_bound_anchor(query.lower, false, |lo| {
-        ops.cmp_suffix_lcp_lo_plen0(q_start, s_len0, lo)
+        ops.cmp_suffix_lcp(q_start, s_len0, lo)
     });
     if !lo_ok && min_plen > lo_state.1 {
         return ControlFlow::Break(0);
     }
     let (hi_ok, hi_state) = eval_delta16_bound_anchor(query.upper, true, |hi| {
-        ops.cmp_suffix_lcp_hi_plen0(q_start, s_len0, hi)
+        ops.cmp_suffix_lcp(q_start, s_len0, hi)
     });
     if !hi_ok && min_plen > hi_state.1 {
         return ControlFlow::Break(0);
@@ -266,11 +264,7 @@ fn eval_delta16_between_tail<O: Delta16GroupOps>(
             Bound::Unbounded => true,
             Bound::Included(lo) | Bound::Excluded(lo) => {
                 let ord = delta16_step_bound(&mut lo_state, plen, s_len, lo, |rem| {
-                    if plen == 0 {
-                        ops.cmp_suffix_lcp_lo_plen0(lane, s_len, rem)
-                    } else {
-                        ops.cmp_suffix_lcp(lane, s_len, rem)
-                    }
+                    ops.cmp_suffix_lcp(lane, s_len, rem)
                 });
                 eval_lower_ord(query.lower, ord)
             }
@@ -279,11 +273,7 @@ fn eval_delta16_between_tail<O: Delta16GroupOps>(
             Bound::Unbounded => true,
             Bound::Included(hi) | Bound::Excluded(hi) => {
                 let ord = delta16_step_bound(&mut hi_state, plen, s_len, hi, |rem| {
-                    if plen == 0 {
-                        ops.cmp_suffix_lcp_hi_plen0(lane, s_len, rem)
-                    } else {
-                        ops.cmp_suffix_lcp(lane, s_len, rem)
-                    }
+                    ops.cmp_suffix_lcp(lane, s_len, rem)
                 });
                 eval_upper_ord(query.upper, ord)
             }
@@ -345,101 +335,27 @@ pub(super) const fn delta16_supports_lcp_scan(residuals: ResidualLayout) -> bool
 trait Delta16GroupOps {
     fn cmp_suffix_lcp(&self, lane: usize, s_len: usize, rem: &[u8]) -> (Ordering, usize);
 
-    #[inline(always)]
-    fn cmp_suffix_lcp_lo_plen0(
-        &self,
-        lane: usize,
-        s_len: usize,
-        bound: &[u8],
-    ) -> (Ordering, usize) {
-        self.cmp_suffix_lcp(lane, s_len, bound)
-    }
-
-    #[inline(always)]
-    fn cmp_suffix_lcp_hi_plen0(
-        &self,
-        lane: usize,
-        s_len: usize,
-        bound: &[u8],
-    ) -> (Ordering, usize) {
-        self.cmp_suffix_lcp(lane, s_len, bound)
-    }
-
     fn suffix_lcp<const IGNORE_ASCII_CASE: bool>(
         &self,
         lane: usize,
         s_len: usize,
         rem: &[u8],
     ) -> usize;
-
-    #[inline(always)]
-    fn suffix_lcp_plen0<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        lane: usize,
-        s_len: usize,
-        target: &[u8],
-    ) -> usize {
-        self.suffix_lcp::<IGNORE_ASCII_CASE>(lane, s_len, target)
-    }
 }
 
-#[inline(always)]
-fn eval_tok0_ord_lcp<const IS_U8: bool>(
-    table: &SymbolTable,
-    stream: &[u8],
-    toks: std::ops::Range<usize>,
-    tok0: &[u8],
-    bound: &[u8],
-) -> (Ordering, usize) {
-    if !tok0.is_empty() && toks.start < toks.end {
-        let v = tok0[read_sym_tok::<IS_U8>(stream, toks.start)];
-        if v < TOK0_ORD_GT_BASE {
-            return (Ordering::Less, usize::from(v));
-        }
-        if v < TOK0_ORD_UNDECIDED {
-            return (Ordering::Greater, usize::from(v - TOK0_ORD_GT_BASE));
-        }
-    }
-    table.early_exit_compare_lcp(stream, toks, bound)
-}
-
-struct Delta16SymbolGroup<'a, const IS_U8: bool> {
+struct Delta16SymbolGroup<'a> {
     table: &'a SymbolTable,
     stream: &'a [u8],
-    tok0_lo: &'a [u8],
-    tok0_hi: &'a [u8],
     tok_offs: [usize; PACKED_GROUP_SIZE + 1],
 }
 
-impl<const IS_U8: bool> Delta16GroupOps for Delta16SymbolGroup<'_, IS_U8> {
+impl Delta16GroupOps for Delta16SymbolGroup<'_> {
     #[inline(always)]
     fn cmp_suffix_lcp(&self, lane: usize, _: usize, rem: &[u8]) -> (Ordering, usize) {
         self.table.early_exit_compare_lcp(
             self.stream,
             self.tok_offs[lane]..self.tok_offs[lane + 1],
             rem,
-        )
-    }
-
-    #[inline(always)]
-    fn cmp_suffix_lcp_lo_plen0(&self, lane: usize, _: usize, bound: &[u8]) -> (Ordering, usize) {
-        eval_tok0_ord_lcp::<IS_U8>(
-            self.table,
-            self.stream,
-            self.tok_offs[lane]..self.tok_offs[lane + 1],
-            self.tok0_lo,
-            bound,
-        )
-    }
-
-    #[inline(always)]
-    fn cmp_suffix_lcp_hi_plen0(&self, lane: usize, _: usize, bound: &[u8]) -> (Ordering, usize) {
-        eval_tok0_ord_lcp::<IS_U8>(
-            self.table,
-            self.stream,
-            self.tok_offs[lane]..self.tok_offs[lane + 1],
-            self.tok0_hi,
-            bound,
         )
     }
 
@@ -455,27 +371,6 @@ impl<const IS_U8: bool> Delta16GroupOps for Delta16SymbolGroup<'_, IS_U8> {
             self.tok_offs[lane]..self.tok_offs[lane + 1],
             rem,
         )
-    }
-
-    #[inline(always)]
-    fn suffix_lcp_plen0<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        lane: usize,
-        _: usize,
-        target: &[u8],
-    ) -> usize {
-        let toks = self.tok_offs[lane]..self.tok_offs[lane + 1];
-        if !self.tok0_lo.is_empty() && toks.start < toks.end {
-            let v = self.tok0_lo[read_sym_tok::<IS_U8>(self.stream, toks.start)];
-            if v < TOK0_LCP_MATCHED {
-                return usize::from(v);
-            }
-            if v == TOK0_LCP_MATCHED {
-                return target.len();
-            }
-        }
-        self.table
-            .early_exit_lcp::<IGNORE_ASCII_CASE>(self.stream, toks, target)
     }
 }
 
@@ -538,7 +433,7 @@ fn delta16_prefix_word<O: Delta16GroupOps, const IGNORE_ASCII_CASE: bool>(
         let mut bits = 0u64;
         let (mut prev_lcp, start_off) = if gbuf.rlens[q_start] > cp_len {
             let s_len0 = (gbuf.rlens[q_start] - cp_len) as usize;
-            let lcp0 = ops.suffix_lcp_plen0::<IGNORE_ASCII_CASE>(q_start, s_len0, target);
+            let lcp0 = ops.suffix_lcp::<IGNORE_ASCII_CASE>(q_start, s_len0, target);
             let min_plen = quarter_min_plen_tail(&gbuf.plens, q_start, q_len) as usize;
             if lcp0 == target.len() {
                 if !target.is_empty() && min_plen >= target.len() {
@@ -563,11 +458,7 @@ fn delta16_prefix_word<O: Delta16GroupOps, const IGNORE_ASCII_CASE: bool>(
             let plen = gbuf.plens[lane] as usize;
             let s_len = (rlen - cp_len) as usize - plen;
             let cur_lcp = delta16_step_lcp(&mut prev_lcp, plen, target, |rem| {
-                if plen == 0 {
-                    ops.suffix_lcp_plen0::<IGNORE_ASCII_CASE>(lane, s_len, rem)
-                } else {
-                    ops.suffix_lcp::<IGNORE_ASCII_CASE>(lane, s_len, rem)
-                }
+                ops.suffix_lcp::<IGNORE_ASCII_CASE>(lane, s_len, rem)
             });
             if ((q_cand >> off) & 1) != 0 && cur_lcp == target.len() {
                 bits |= 1u64 << lane;
@@ -653,13 +544,6 @@ fn resolve_ends_with_delta16_symbol_undecided<const IGNORE_ASCII_CASE: bool>(
 trait Delta16WordEval: Copy {
     fn len_filter(self) -> Option<LenRange>;
 
-    fn build_tok0<'a>(
-        self,
-        table: &SymbolTable,
-        lo_buf: &'a mut Vec<u8>,
-        hi_buf: &'a mut Vec<u8>,
-    ) -> (&'a [u8], &'a [u8]);
-
     fn eval_word<G: Delta16GroupOps>(
         self,
         meta: (u64, usize, u32),
@@ -672,28 +556,6 @@ impl Delta16WordEval for BetweenQuery<'_> {
     #[inline(always)]
     fn len_filter(self) -> Option<LenRange> {
         None
-    }
-
-    #[inline]
-    fn build_tok0<'a>(
-        self,
-        table: &SymbolTable,
-        lo_buf: &'a mut Vec<u8>,
-        hi_buf: &'a mut Vec<u8>,
-    ) -> (&'a [u8], &'a [u8]) {
-        let lo = match self.lower {
-            Bound::Included(b) | Bound::Excluded(b) if !b.is_empty() => {
-                table.build_range_tok0_ord_lcp(b, lo_buf)
-            }
-            _ => &[],
-        };
-        let hi = match self.upper {
-            Bound::Included(b) | Bound::Excluded(b) if !b.is_empty() => {
-                table.build_range_tok0_ord_lcp(b, hi_buf)
-            }
-            _ => &[],
-        };
-        (lo, hi)
     }
 
     #[inline(always)]
@@ -717,19 +579,6 @@ impl<const IGNORE_ASCII_CASE: bool> Delta16WordEval for PrefixEval<'_, IGNORE_AS
     #[inline(always)]
     fn len_filter(self) -> Option<LenRange> {
         Some(self.len_range)
-    }
-
-    #[inline]
-    fn build_tok0<'a>(
-        self,
-        table: &SymbolTable,
-        lo_buf: &'a mut Vec<u8>,
-        _hi_buf: &'a mut Vec<u8>,
-    ) -> (&'a [u8], &'a [u8]) {
-        (
-            table.build_prefix_tok0_lcp::<IGNORE_ASCII_CASE>(self.target, lo_buf),
-            &[],
-        )
     }
 
     #[inline(always)]
@@ -773,23 +622,21 @@ impl FramedScan<'_> {
         }
     }
 
-    fn scan_delta16_symbol_width<E: Delta16WordEval, const IS_U8: bool>(
+    fn scan_delta16_symbol<E: Delta16WordEval>(
         self,
         (lens, plens, sym_view): (
             IndexedPackedU32<'_>,
             IndexedPackedU32<'_>,
             crate::page::repr::SymbolPayloadView<'_>,
         ),
-        (table, tok0_lo, tok0_hi): (&SymbolTable, &[u8], &[u8]),
+        table: &SymbolTable,
         eval: E,
         out: &mut [u64],
     ) {
         let cp_len = self.fp.cp_len();
-        let mut grp = Delta16SymbolGroup::<IS_U8> {
+        let mut grp = Delta16SymbolGroup {
             table,
             stream: sym_view.stream,
-            tok0_lo,
-            tok0_hi,
             tok_offs: [0usize; PACKED_GROUP_SIZE + 1],
         };
         self.scan_delta16_loop(
@@ -885,33 +732,7 @@ impl FramedScan<'_> {
             } => {
                 let sym_view = self.fp.symbol_view(payload)?;
                 self.fp.with_symbol_table(symbol_table, |table| {
-                    with_query_scratch(
-                        |s| &s.nfa_start,
-                        |lo_buf| {
-                            with_query_scratch(
-                                |s| &s.packed_needle,
-                                |hi_buf| {
-                                    let (tok0_lo, tok0_hi) = eval.build_tok0(table, lo_buf, hi_buf);
-                                    match table.width() {
-                                        SymbolWidth::U8 => self
-                                            .scan_delta16_symbol_width::<E, true>(
-                                                (lens, plens, sym_view),
-                                                (table, tok0_lo, tok0_hi),
-                                                eval,
-                                                out,
-                                            ),
-                                        SymbolWidth::U12 => self
-                                            .scan_delta16_symbol_width::<E, false>(
-                                                (lens, plens, sym_view),
-                                                (table, tok0_lo, tok0_hi),
-                                                eval,
-                                                out,
-                                            ),
-                                    }
-                                },
-                            );
-                        },
-                    );
+                    self.scan_delta16_symbol((lens, plens, sym_view), table, eval, out);
                 });
                 Ok(())
             }

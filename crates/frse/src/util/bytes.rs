@@ -911,20 +911,6 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         }
     }
 
-    /// Scan `haystack` in 64-byte SIMD chunks for a single-byte needle (`self.needle.len() == 1`),
-    /// invoking `on_hit_block(chunk_offset, mask64)` for each block with at least one match.
-    #[inline(always)]
-    pub(crate) fn scan_single_blocks64(
-        &self,
-        haystack: &[u8],
-        mut on_hit_block: impl FnMut(usize, u64),
-    ) {
-        self.scan_single_blocks64_until(haystack, |off, mask| {
-            on_hit_block(off, mask);
-            false
-        });
-    }
-
     #[inline(always)]
     fn find_single(&self, haystack: &[u8]) -> Option<usize> {
         let mut hit = None;

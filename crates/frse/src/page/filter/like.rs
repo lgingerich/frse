@@ -12,7 +12,7 @@ use crate::util::slop::simd_level;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
-const PROBE_WIN_ROWS: u32 = 8;
+const PROBE_SAMPLE_ROWS: usize = 32;
 const PROBE_MAX_BYTES: u64 = 128 * 1024;
 
 #[inline]
@@ -197,54 +197,49 @@ impl PageScan<'_> {
             return Ok(None);
         }
         let lens = fp.row_lens()?;
-        let starts = [
-            self.scope.start,
-            self.scope.start + span / 4,
-            self.scope.start + span / 2,
-            self.scope.start + (span / 4) * 3,
-        ];
-        let total_bytes: u64 = starts
-            .iter()
-            .map(|&s| {
-                let e = (s + PROBE_WIN_ROWS).min(self.scope.end);
-                u64::from(
-                    lens.offset_at(e as usize)
-                        .saturating_sub(lens.offset_at(s as usize)),
-                )
-            })
-            .sum();
-        if total_bytes > PROBE_MAX_BYTES {
+        let validity = self.page.page_validity();
+        let step = (span as usize / PROBE_SAMPLE_ROWS).max(1);
+        let mut ids = [0u32; PROBE_SAMPLE_ROWS];
+        let mut id_count = 0usize;
+        let mut total_bytes = 0u64;
+        for i in 0..PROBE_SAMPLE_ROWS {
+            let row = self.scope.start + crate::util::narrow::<u32, _>(i * step);
+            if !validity.is_valid(row as usize) {
+                continue;
+            }
+            total_bytes += u64::from(lens.value_at(row as usize));
+            if total_bytes > PROBE_MAX_BYTES {
+                return Ok(None);
+            }
+            ids[id_count] = row;
+            id_count += 1;
+        }
+        if id_count == 0 {
             return Ok(None);
         }
         let mut hits = [0u16; LIKE_PREFILTER_STAGES_MAX];
-        let mut tested = 0usize;
         let (mut buf, mut offs) = (Vec::new(), Vec::new());
-        let dec = PageDecoder::new(self.page);
-        for s in starts {
-            let e = (s + PROBE_WIN_ROWS).min(self.scope.end);
-            dec.range(s..e, &mut buf, &mut offs)?;
-            tested += offs.len().saturating_sub(1);
-            for (slot, &idx) in order.iter().enumerate() {
-                if let LikePreFilter::Contains(lit) = &prefilters[idx] {
-                    hits[slot] += crate::util::narrow::<u16, _>(
-                        offs.windows(2)
-                            .filter(|p| {
-                                bytes_contains(
-                                    &buf[p[0] as usize..p[1] as usize],
-                                    lit,
-                                    self.ignore_ascii_case,
-                                )
-                            })
-                            .count(),
-                    );
-                }
+        PageDecoder::new(self.page).indices(&ids[..id_count], &mut buf, &mut offs)?;
+        for (slot, &idx) in order.iter().enumerate() {
+            if let LikePreFilter::Contains(lit) = &prefilters[idx] {
+                hits[slot] = crate::util::narrow::<u16, _>(
+                    offs.windows(2)
+                        .filter(|p| {
+                            bytes_contains(
+                                &buf[p[0] as usize..p[1] as usize],
+                                lit,
+                                self.ignore_ascii_case,
+                            )
+                        })
+                        .count(),
+                );
             }
         }
-        Ok(Some((tested, hits)))
+        Ok(Some((id_count, hits)))
     }
 
-    /// Sample four 8-row windows (32 rows total) once to rank worthwhile `Contains` prefilters by
-    /// selectivity and drop high-selectivity (`> 75%`) stages before paying for full-page scans.
+    /// Sample up to 32 evenly-strided valid rows in one `indices` gather to rank worthwhile
+    /// `Contains` prefilters by selectivity and drop high-selectivity (`> 75%`) stages.
     fn order_contains_prefilters(
         self,
         fp: FramedPage<'_>,
@@ -264,8 +259,8 @@ impl PageScan<'_> {
                 count += 1;
             }
         }
-        if count == 0 {
-            return Ok((order, 0));
+        if count == 0 || !matches!(fp.layout.residuals, ResidualLayout::Symbol { .. }) {
+            return Ok((order, count));
         }
         let Some((tested, hits)) = self.sample_contains_hits(fp, prefilters, &order[..count])?
         else {
@@ -279,7 +274,8 @@ impl PageScan<'_> {
                 kept += 1;
             }
         }
-        ranked[..kept].sort_unstable_by_key(|&(h, _)| h);
+        // Rank fewest hits first, tie-breaking by original longest-first index.
+        ranked[..kept].sort_unstable_by_key(|&(h, idx)| (h, idx));
         for (slot, &(_, idx)) in ranked[..kept].iter().enumerate() {
             order[slot] = idx;
         }
