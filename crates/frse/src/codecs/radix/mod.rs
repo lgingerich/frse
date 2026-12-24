@@ -62,6 +62,7 @@ pub(crate) type Alphabet64 = Alphabet<64>;
 
 impl<const N: usize> Alphabet<N> {
     /// Maximum bytes [`Self::write_wire`] writes: `[count: u8][digit_bytes: [u8; count]]`.
+    #[cfg(test)]
     pub(crate) const WIRE_LEN: usize = 1 + N;
 
     /// Construct from `1..=N` pairwise-distinct bytes, returning `Err` on invalid count or duplicates.

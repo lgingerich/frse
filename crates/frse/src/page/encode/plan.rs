@@ -17,7 +17,7 @@ use super::wire_cost::{
     self, COMPACT_ANCHOR_MIN_BYTES, INDEXED_PACKED_CONSTANT_BYTES,
     for_each_delta16_group_row_stripped,
 };
-use crate::codecs::radix::{Alphabet16, Radix4Candidate, RadixSample};
+use crate::codecs::radix::{Radix4Candidate, RadixSample};
 use crate::codecs::symbol::{
     LONG_PREFIX_CAP_U8, LONG_PREFIX_CAP_U12, LongPrefixSavingsEstimate, estimate_sample_savings,
 };
@@ -396,13 +396,14 @@ fn estimate_tier2_long_prefix(
     )
 }
 
-/// Estimate wire bytes of `Direct + SkeletonNibble16` when a fixed-length skeleton survives
-/// post-`cp_len` (which `Delta16`'s variable-length prefix stripping would destroy).
-fn estimate_direct_skeleton_wire(
+/// Estimate `(direct_wire, delta16_wire)` for `SkeletonNibble16` (Direct-only) or `Nibble16`
+/// (both Direct and Delta16 when adjacent overlap is `>= 10%`).
+fn estimate_radix4_wires(
     sample: &AnchorSample<'_>,
-    cp_len: usize,
-    est_nonempty_body_rows: usize,
-) -> Option<f64> {
+    (cp_len, body_bytes, est_nonempty): (usize, usize, usize),
+    d16_saved_full: f64,
+    d16_aux: f64,
+) -> Option<(f64, f64)> {
     if !sample.tail_admits_radix() || sample.radix.rows.is_empty() {
         return None;
     }
@@ -413,24 +414,41 @@ fn estimate_direct_skeleton_wire(
         .map(|row| row.split_at(cp_len.min(row.len())).1)
         .collect();
     let rs = RadixSample::from_source(&body_rows.as_slice());
-    let Radix4Candidate::SkeletonNibble16 { skeleton, .. } =
-        Radix4Candidate::discover(&rs, &body_rows.as_slice())?
-    else {
-        return None;
-    };
-    let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
-    let wire = 4
-        + Alphabet16::WIRE_LEN
-        + skeleton.wire_len()
+    let base = 4
         + wire_cost::group_offsets_wire_len(sample.row_count())
-        + est_nonempty_body_rows * per_row
         + crate::codecs::radix::RADIX_WIRE_TAIL_PAD;
-    Some(wire as f64)
+    Some(
+        match Radix4Candidate::discover(&rs, &body_rows.as_slice())? {
+            Radix4Candidate::SkeletonNibble16 { alphabet, skeleton } => (
+                (base
+                    + alphabet.wire_len()
+                    + skeleton.wire_len()
+                    + est_nonempty * usize::from(skeleton.variable_len()).div_ceil(2))
+                    as f64,
+                f64::INFINITY,
+            ),
+            Radix4Candidate::Nibble16 { alphabet, .. } => {
+                let meta = (base + alphabet.wire_len()) as f64;
+                let sample_packed: usize = body_rows.iter().map(|r| r.len().div_ceil(2)).sum();
+                let sample_ne = body_rows.iter().filter(|r| !r.is_empty()).count().max(1);
+                let direct =
+                    meta + (sample_packed as f64) * (est_nonempty as f64) / (sample_ne as f64);
+                let d16 = if sample.post.delta16_saved_bytes * 10 < sample.post.sampled_body_bytes {
+                    f64::INFINITY
+                } else {
+                    meta + d16_aux
+                        + ((body_bytes as f64) - d16_saved_full).max(0.0) * 0.5
+                        + (est_nonempty as f64) * 0.25
+                };
+                (direct, d16)
+            }
+        },
+    )
 }
 
 fn should_pick_delta16_tier2(
     sample: &AnchorSample<'_>,
-    (cp_len, body_bytes, est_nonempty_body_rows): (usize, usize, usize),
+    body @ (cp_len, body_bytes, est_nonempty_body_rows): (usize, usize, usize),
     config: &CodecConfig,
     is_sorted_unique: bool,
 ) -> bool {
@@ -443,32 +461,34 @@ fn should_pick_delta16_tier2(
         false,
     );
     let d16_saved_full = d16_saved_bytes_full(sample, body_bytes);
-    let d16_plen_wire = sample.post.delta16_plen_wire_scaled as f64;
     let est_split_rows = (est_nonempty_body_rows as f64) * (sample.post.delta16_split_rows as f64)
         / (sample.post.sampled_nonempty_body_rows.max(1) as f64);
-    let split_frag_bytes = if is_sorted_unique {
+    let split_frag = if is_sorted_unique {
         0.0
     } else {
         est_split_rows * 0.5
     };
-    let d16_meaningful = d16_saved_full > d16_plen_wire + 4.0 + split_frag_bytes;
-    let w_delta16 = if d16_meaningful {
-        cp_overhead
-            + 4.0
-            + d16_plen_wire
-            + split_frag_bytes
-            + ((body_bytes as f64) - d16_saved_full).max(0.0) / c_sym
+    let d16_plen_overhead = 4.0 + (sample.post.delta16_plen_wire_scaled as f64);
+    let d16_aux = d16_plen_overhead + split_frag;
+    let w_delta16_sym = if d16_saved_full > d16_aux {
+        cp_overhead + d16_aux + ((body_bytes as f64) - d16_saved_full).max(0.0) / c_sym
     } else {
         f64::INFINITY
     };
     let w_direct_sym = cp_overhead
         + (lp.wire_bytes as f64)
         + ((body_bytes as f64) - (lp.saved_bytes as f64)).max(0.0) / c_sym;
-    let w_direct = config
-        .allow_radix()
-        .then(|| estimate_direct_skeleton_wire(sample, cp_len, est_nonempty_body_rows))
-        .flatten()
-        .map_or(w_direct_sym, |skel| w_direct_sym.min(cp_overhead + skel));
+    let (w_direct, w_delta16) = if config.allow_radix()
+        && let Some((d_r4, d16_r4)) =
+            estimate_radix4_wires(sample, body, d16_saved_full, d16_plen_overhead)
+    {
+        (
+            w_direct_sym.min(cp_overhead + d_r4),
+            w_delta16_sym.min(cp_overhead + d16_r4),
+        )
+    } else {
+        (w_direct_sym, w_delta16_sym)
+    };
     let margin_pct = usize::from(!is_sorted_unique) * crate::config::INDIRECTION_MARGIN_PERCENT;
     w_delta16 < w_direct * ((100 - margin_pct) as f64 / 100.0)
 }

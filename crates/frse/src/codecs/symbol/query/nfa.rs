@@ -644,7 +644,7 @@ impl NfaFilter {
         simd: S,
         tables: (&[u64; SYMBOLS_MAX], &[u8; SYMBOLS_MAX]),
         payload: &[u8],
-        bounds: (usize, usize),
+        (mut tok, bounds): (usize, (usize, usize)),
         mut match16: impl FnMut(S, u16x8<S>, u16x8<S>) -> Option<u64>,
     ) -> Option<usize> {
         simd.vectorize(
@@ -660,7 +660,7 @@ impl NfaFilter {
                         u8x16::from_slice(simd, chunk).swizzle_dyn(shuf).bitcast();
                     (words & even_mask) | ((words >> 4) & odd_mask)
                 };
-                let (mut tok, tok_end) = bounds;
+                let tok_end = bounds.1;
                 let mut byte_off = u12_byte_offset(tok);
                 while tok + 16 <= tok_end {
                     let c0 = payload[byte_off..]
@@ -708,10 +708,10 @@ impl NfaFilter {
         simd: S,
         tables: (&[u64; SYMBOLS_MAX], &[u8; SYMBOLS_MAX]),
         payload: &[u8],
-        bounds: (usize, usize),
+        scan: (usize, (usize, usize)),
         mut anchor_eq: impl FnMut(u16x8<S>) -> mask16x8<S>,
     ) -> Option<usize> {
-        self.scan_u12_simd::<S, false>(simd, tables, payload, bounds, move |_, v0, v1| {
+        self.scan_u12_simd::<S, false>(simd, tables, payload, scan, move |_, v0, v1| {
             let (m0, m1) = (anchor_eq(v0), anchor_eq(v1));
             (m0 | m1)
                 .any_true()
@@ -726,10 +726,10 @@ impl NfaFilter {
         &self,
         tables: (&[u64; SYMBOLS_MAX], &[u8; SYMBOLS_MAX]),
         payload: &[u8],
-        bounds: (usize, usize),
+        (mut tok, bounds): (usize, (usize, usize)),
     ) -> Option<usize> {
         let start_flags = tables.1;
-        let (mut tok, tok_end) = bounds;
+        let tok_end = bounds.1;
         let mut byte_off = u12_byte_offset(tok);
         while tok + 8 <= tok_end {
             let s = &payload[byte_off..byte_off + 12];
@@ -787,33 +787,31 @@ impl NfaFilter {
         if tokens.end - tile_base < 8 {
             return self.scan_short_inner::<false, SYMBOLS_MAX>(payload, tile_base..tokens.end, 0);
         }
+        let bounds = (tile_base, tokens.end);
         let mut tok = tile_base;
         if (tok & 1) != 0 {
-            if let Some(hit) = self.scan_anchor_scalar::<false, SYMBOLS_MAX>(
-                tables,
-                payload,
-                (tile_base, tokens.end),
-                tok..tok + 1,
-            ) {
+            if let Some(hit) =
+                self.scan_anchor_scalar::<false, SYMBOLS_MAX>(tables, payload, bounds, tok..tok + 1)
+            {
                 return Some(hit);
             }
             tok += 1;
         }
-        let bounds = (tok, tokens.end);
+        let scan = (tok, bounds);
         match *matcher {
             U12NfaSimd::One(s0) => {
-                self.scan_u12_eq(simd, tables, payload, bounds, move |v| v.simd_eq(s0))
+                self.scan_u12_eq(simd, tables, payload, scan, move |v| v.simd_eq(s0))
             }
-            U12NfaSimd::Two(s0, s1) => self.scan_u12_eq(simd, tables, payload, bounds, move |v| {
+            U12NfaSimd::Two(s0, s1) => self.scan_u12_eq(simd, tables, payload, scan, move |v| {
                 v.simd_eq(s0) | v.simd_eq(s1)
             }),
             U12NfaSimd::Four(s0, s1, s2, s3) => {
-                self.scan_u12_eq(simd, tables, payload, bounds, move |v| {
+                self.scan_u12_eq(simd, tables, payload, scan, move |v| {
                     (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
                 })
             }
             U12NfaSimd::Bloom(bloom) => {
-                self.scan_u12_simd::<S, true>(simd, tables, payload, bounds, move |s, v0, v1| {
+                self.scan_u12_simd::<S, true>(simd, tables, payload, scan, move |s, v0, v1| {
                     let zero = u8x16::splat(s, 0);
                     let (lo16, hi16) = (v0.narrow(v1), (v0 >> 4).narrow(v1 >> 4));
                     let b_lo = bloom.tbl_lo0.concat_swizzle_dyn(bloom.tbl_lo1, lo16 >> 3)
@@ -824,7 +822,7 @@ impl NfaFilter {
                     cand.any_true().then(|| cand.to_bitmask() & 0xFFFF)
                 })
             }
-            U12NfaSimd::Scalar => self.scan_u12_scalar(tables, payload, bounds),
+            U12NfaSimd::Scalar => self.scan_u12_scalar(tables, payload, scan),
         }
     }
 

@@ -802,7 +802,6 @@ fn rejects_delta16_symbol_with_long_prefixes() {
     sym_table.extend_from_slice(&1u16.to_le_bytes()); // prefix_count = 1
     sym_table.push(0u8); // len - 17 = 0 -> 17 B
     sym_table.extend_from_slice(long_prefix);
-    sym_table.push(1u8); // max_len = 1
     sym_table.push(1u8); // body phrase lens = [1]
     sym_table.push(b'a'); // body phrase bytes
 
@@ -862,7 +861,7 @@ fn rejects_symbol_block_with_zero_body_count_even_with_zero_tokens() {
     residuals.extend_from_slice(&[0u8; 16]); // SYMBOL_WIRE_TAIL_PAD
 
     // Baseline with body_count == 1 is accepted and decodes `"abc"`.
-    let valid_sym_table = [1u8, 0, 0, 1, 1, b'a'];
+    let valid_sym_table = [1u8, 0, 0, 1, b'a'];
     let valid = build_frse_v1_page(
         flags,
         1,
@@ -1056,9 +1055,7 @@ fn rejects_empty_page_without_all_ascii_and_non_empty_residuals_on_empty_or_all_
 #[test]
 fn rejects_radix_page_with_empty_exception_entry() {
     let opts = DecodeOptions::default();
-    let mut alphabet16 = [0u8; 16];
-    alphabet16[0] = b'a';
-    alphabet16[1] = b'b';
+    let alphabet16 = [2u8, b'a', b'b'];
     // 2 rows: row 0 = "" (len 0), row 1 = "ab" (len 2).
     // ROW_LENS = MODE_INDEXED(1), dir=[(off=0, cum=0)], group=[min=0, bw=2, deltas=[0, 2]=0x08].
     let row_lens = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x08];

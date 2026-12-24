@@ -79,10 +79,12 @@ pub(in crate::page) fn decode_framed_range_with_scratch(
         ResidualLayout::Empty => Ok(0),
         ResidualLayout::Raw { payload } => {
             let raw_view = fp.raw_view(payload)?;
-            Ok(match plens {
-                Some(plens) => decode_delta16_raw_range(raw_view, row_lens, plens, cp, r, out),
+            match plens {
+                Some(plens) => Ok(decode_delta16_raw_range(
+                    raw_view, row_lens, plens, cp, r, out,
+                )),
                 None => decode_direct_raw_range(raw_view, row_lens, cp, r, out),
-            })
+            }
         }
         ResidualLayout::Symbol {
             symbol_table,
@@ -494,18 +496,38 @@ fn accumulate_range_offsets(
     (write_off, min_rlen, out_row)
 }
 
-pub(super) fn decode_direct_raw_range(
+fn decode_direct_raw_range(
     raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
     cp: &[u8],
     range: Range<usize>,
     out: RangeOut<'_>,
-) -> u32 {
+) -> Result<u32, FrseError> {
     if cp.is_empty() {
-        let raw_start = row_lens.offset_at(range.start) as usize;
-        let raw_end = row_lens.offset_at(range.end) as usize;
-        out.output[..raw_end - raw_start].copy_from_slice(&raw_view.data[raw_start..raw_end]);
-        return accumulate_range_offsets(row_lens, range, out.row_offsets).0;
+        let (raw_start, raw_end) = (
+            row_lens.offset_at(range.start) as usize,
+            row_lens.offset_at(range.end) as usize,
+        );
+        let len = raw_end
+            .checked_sub(raw_start)
+            .ok_or(FrseError::CorruptBlock {
+                detail: "ROW_LENS range offsets are non-monotonic",
+            })?;
+        let (Some(src), Some(dst)) = (
+            raw_view.data.get(raw_start..raw_end),
+            out.output.get_mut(..len),
+        ) else {
+            return Err(FrseError::CorruptBlock {
+                detail: "Raw residual payload or output buffer shorter than ROW_LENS range",
+            });
+        };
+        dst.copy_from_slice(src);
+        let written = accumulate_range_offsets(row_lens, range, out.row_offsets).0;
+        FrseError::ensure_corrupt(
+            written as usize == len,
+            "ROW_LENS group cumulative offset disagrees with row lengths",
+        )?;
+        return Ok(written);
     }
     let cp_len: u32 = narrow(cp.len());
     let mut write_off = 0usize;
@@ -533,7 +555,7 @@ pub(super) fn decode_direct_raw_range(
             out.row_offsets[out_row] = narrow(write_off);
         }
     });
-    narrow(write_off)
+    Ok(narrow(write_off))
 }
 
 pub(super) fn decode_delta16_raw_range(

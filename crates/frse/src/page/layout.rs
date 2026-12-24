@@ -302,10 +302,7 @@ impl SectionSpan {
     #[inline(always)]
     #[must_use]
     pub(super) const fn opt_len(span: Option<Self>) -> u32 {
-        match span {
-            Some(s) => s.len,
-            None => 0,
-        }
+        if let Some(s) = span { s.len } else { 0 }
     }
 
     #[inline(always)]
@@ -377,7 +374,6 @@ impl BlockHeader {
         header_and_dir_bytes(self.section_mask.count_ones() as usize)
     }
 
-    /// Exact byte length of the trailing checksum (`4` or `0`).
     #[inline(always)]
     #[must_use]
     pub(super) const fn checksum_bytes(self) -> usize {
@@ -473,17 +469,12 @@ impl FramedLayout {
         self.delta16_prefix_lens
     }
 
-    /// Constant prefix byte slice (empty when `FLAG_HAS_CONST_PREFIX` is unset).
     #[inline(always)]
     #[must_use]
     pub(super) fn const_prefix_slice(self, bytes: &[u8]) -> &[u8] {
-        match self.const_prefix {
-            Some(span) => span.slice(bytes),
-            None => &[],
-        }
+        self.const_prefix.map_or(&[], |s| s.slice(bytes))
     }
 
-    /// Constant prefix length in bytes (`0` when `FLAG_HAS_CONST_PREFIX` is unset).
     #[inline(always)]
     #[must_use]
     pub(super) const fn const_prefix_len(self) -> u32 {
@@ -543,19 +534,11 @@ pub(super) enum ValidatedLayout {
 }
 
 impl ValidatedLayout {
-    /// Parse and validate the compact `16 + 4*k`-byte `FRSE` header + section directory (plus an
-    /// embedded `FramedLayout` when `FLAG_IS_WHOLE_DICT` is set) in strict `O(1)` time.
-    ///
-    /// Does not compute CRC32C or inspect inner section payloads (see [`Self::verify_checksum`]
-    /// and [`Self::parse_verified`] for CRC32C verification).
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, FrseError> {
         let (header, dir) = parse_header_and_dir(bytes)?;
         Self::finish_parse(bytes, header, &dir)
     }
 
-    /// Parse the outer header and directory, verify the trailing CRC32C checksum (before parsing
-    /// any embedded `WholeDictionary` `DICT_PAGE` bytes so payload corruption reports
-    /// [`FrseError::ChecksumMismatch`]), and finish validating the layout.
     pub(super) fn parse_verified(bytes: &[u8], require_checksum: bool) -> Result<Self, FrseError> {
         let (header, dir) = parse_header_and_dir(bytes)?;
         if header.has_checksum() {
@@ -572,7 +555,23 @@ impl ValidatedLayout {
         dir: &[SectionSpan; SECTION_SLOTS],
     ) -> Result<Self, FrseError> {
         check_section_mask(header, "section_mask does not match header mode and flags")?;
-        let validity = validate_validity_slot(bytes, header, dir)?;
+        let validity = if dir[SLOT_VALIDITY].is_empty() {
+            None
+        } else {
+            let span = dir[SLOT_VALIDITY];
+            if header.folded_validity() {
+                let _ = crate::util::bitmap::FoldedValidityView::open_trusted(
+                    span.slice(bytes),
+                    header.num_rows,
+                )?;
+            } else {
+                FrseError::ensure_corrupt(
+                    span.len as usize == (header.num_rows as usize).div_ceil(8),
+                    "validity section length does not match row count",
+                )?;
+            }
+            Some(span)
+        };
         if header.is_constant() {
             let value = dir[SLOT_CONST_PREFIX];
             let max_bytes = u64::from(header.num_rows) * u64::from(value.len);
@@ -589,14 +588,34 @@ impl ValidatedLayout {
                 value,
             });
         }
-        if header.anchor_mode == AnchorMode::WholeDictionary {
-            return validate_whole_dictionary_layout(bytes, header, validity, dir);
+        if header.anchor_mode != AnchorMode::WholeDictionary {
+            return Ok(Self::Framed(build_framed_layout(header, validity, dir)));
         }
-        Ok(Self::Framed(build_framed_layout(header, validity, dir)))
+        let (dict_page, ids) = (dir[SLOT_DICT_PAGE], dir[SLOT_DICT_IDS]);
+        let (dh, ddir) = parse_header_and_dir(dict_page.slice(bytes))?;
+        FrseError::ensure_corrupt(
+            dh.anchor_mode != AnchorMode::WholeDictionary,
+            "WholeDictionary dict_page cannot be nested WholeDictionary",
+        )?;
+        FrseError::ensure_corrupt(
+            !dh.is_constant()
+                && !dh.has_nulls()
+                && !dh.all_null()
+                && !dh.has_checksum()
+                && dh.sorted_unique()
+                && dh.num_rows != 0,
+            "WholeDictionary dict_page must be non-empty, FLAG_SORTED_UNIQUE Framed with no nulls or checksum",
+        )?;
+        check_section_mask(dh, "WholeDictionary dict_page section_mask mismatch")?;
+        Ok(Self::WholeDictionary {
+            header,
+            validity,
+            dict_page,
+            dict_layout: build_framed_layout(dh, None, &ddir),
+            ids,
+        })
     }
 
-    /// Verify the trailing CRC32C checksum over `bytes` (caller must have checked
-    /// `header.has_checksum()` and `bytes.len() >= header.header_and_dir_bytes() + CHECKSUM_BYTES`).
     pub(super) fn verify_checksum(bytes: &[u8]) -> Result<(), FrseError> {
         let body_len = bytes.len() - CHECKSUM_BYTES;
         let expected = u32::from_le_bytes(
@@ -653,24 +672,6 @@ impl ValidatedLayout {
     }
 }
 
-#[inline]
-const fn is_radix_mode(mode: ResidualMode) -> bool {
-    matches!(
-        mode,
-        ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
-    )
-}
-
-fn check_min_len(bytes: &[u8], expected: usize) -> Result<(), FrseError> {
-    if bytes.len() < expected {
-        return Err(FrseError::Truncated {
-            expected: expected as u64,
-            actual: bytes.len() as u64,
-        });
-    }
-    Ok(())
-}
-
 fn parse_header_and_dir(
     bytes: &[u8],
 ) -> Result<(BlockHeader, [SectionSpan; SECTION_SLOTS]), FrseError> {
@@ -679,13 +680,25 @@ fn parse_header_and_dir(
             detail: "wire block exceeds 4 GiB limit",
         });
     }
-    check_min_len(bytes, WIRE_HEADER_LEN)?;
+    let check_len = |expected: usize| -> Result<(), FrseError> {
+        if bytes.len() < expected {
+            return Err(FrseError::Truncated {
+                expected: expected as u64,
+                actual: bytes.len() as u64,
+            });
+        }
+        Ok(())
+    };
+    check_len(WIRE_HEADER_LEN)?;
     let header = parse_header(bytes)?;
-    let hdr_dir_len = header.header_and_dir_bytes();
-    let checksum_len = header.checksum_bytes();
-    check_min_len(bytes, hdr_dir_len + checksum_len)?;
-    let body_len: u32 = narrow(bytes.len() - checksum_len);
-    let dir = parse_and_validate_dir(bytes, header.section_mask, narrow(hdr_dir_len), body_len)?;
+    let (hdr_dir_len, checksum_len) = (header.header_and_dir_bytes(), header.checksum_bytes());
+    check_len(hdr_dir_len + checksum_len)?;
+    let dir = parse_and_validate_dir(
+        bytes,
+        header.section_mask,
+        narrow(hdr_dir_len),
+        narrow(bytes.len() - checksum_len),
+    )?;
     Ok((header, dir))
 }
 
@@ -731,7 +744,11 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
             || !header.all_ascii()
             || rm != ResidualMode::Empty);
     let flags_bad = (header.flags & FLAG_RESERVED_MASK) != 0
-        || (header.has_exceptions() && !is_radix_mode(rm))
+        || (header.has_exceptions()
+            && !matches!(
+                rm,
+                ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64
+            ))
         || (header.folded_validity() && (!header.has_nulls() || header.all_null()))
         || (header.const_prefix_allows_empty() && !header.has_const_prefix());
     let mode_bad = if header.is_constant() {
@@ -811,15 +828,9 @@ fn check_section_mask(header: BlockHeader, detail: &'static str) -> Result<(), F
 /// Checking `(mask & required) == required && (mask & !allowed) == 0` validates every required
 /// and forbidden slot across Constant, WholeDictionary, and Framed layouts in two bitwise ops.
 fn expected_section_masks(header: BlockHeader) -> Result<(u8, u8), FrseError> {
-    const fn bit(slot: usize) -> u8 {
-        1u8 << slot
-    }
-    fn bit_if(cond: bool, slot: usize) -> u8 {
-        u8::from(cond) << slot
-    }
-    let val_bit = bit_if(header.has_nulls() && !header.all_null(), SLOT_VALIDITY);
+    let val_bit = u8::from(header.has_nulls() && !header.all_null()) << SLOT_VALIDITY;
     if header.is_constant() {
-        let m = val_bit | bit(SLOT_CONST_PREFIX);
+        let m = val_bit | (1u8 << SLOT_CONST_PREFIX);
         return Ok((m, m));
     }
     if header.anchor_mode == AnchorMode::WholeDictionary {
@@ -827,7 +838,7 @@ fn expected_section_masks(header: BlockHeader) -> Result<(u8, u8), FrseError> {
             header.num_rows != 0 && !header.all_null(),
             "WholeDictionary cannot be empty or all-null",
         )?;
-        let m = val_bit | bit(SLOT_DICT_PAGE) | bit(SLOT_DICT_IDS);
+        let m = val_bit | (1u8 << SLOT_DICT_PAGE) | (1u8 << SLOT_DICT_IDS);
         return Ok((m, m));
     }
     FrseError::ensure_corrupt(
@@ -836,88 +847,24 @@ fn expected_section_masks(header: BlockHeader) -> Result<(u8, u8), FrseError> {
         "empty or all-null block cannot carry const_prefix or Delta16",
     )?;
     let has_rows = header.num_rows > 0;
-    let res_bit = bit_if(has_rows, SLOT_RESIDUALS);
+    let res_bit = u8::from(has_rows) << SLOT_RESIDUALS;
     let mut req = val_bit
-        | bit_if(header.has_const_prefix(), SLOT_CONST_PREFIX)
-        | bit_if(header.anchor_mode == AnchorMode::Delta16, SLOT_AUX)
-        | bit_if(has_rows, SLOT_ROW_LENS);
+        | (u8::from(header.has_const_prefix()) << SLOT_CONST_PREFIX)
+        | (u8::from(header.anchor_mode == AnchorMode::Delta16) << SLOT_AUX)
+        | (u8::from(has_rows) << SLOT_ROW_LENS);
     let mut opt = 0u8;
     match header.residual_mode {
         ResidualMode::Empty => {}
         ResidualMode::Raw => opt |= res_bit,
-        ResidualMode::Symbol => req |= bit(SLOT_SYMBOL_TABLE) | res_bit,
+        ResidualMode::Symbol => req |= (1u8 << SLOT_SYMBOL_TABLE) | res_bit,
         ResidualMode::Radix64 | ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 => {
-            req |=
-                bit(SLOT_RADIX_META) | res_bit | bit_if(header.has_exceptions(), SLOT_EXCEPTIONS);
+            req |= (1u8 << SLOT_RADIX_META)
+                | res_bit
+                | (u8::from(header.has_exceptions()) << SLOT_EXCEPTIONS);
         }
         ResidualMode::RowLz => req |= res_bit,
     }
     Ok((req, req | opt))
-}
-
-fn validate_validity_slot(
-    bytes: &[u8],
-    header: BlockHeader,
-    dir: &[SectionSpan; SECTION_SLOTS],
-) -> Result<Option<SectionSpan>, FrseError> {
-    let span = dir[SLOT_VALIDITY];
-    if span.is_empty() {
-        return Ok(None);
-    }
-    if header.folded_validity() {
-        let _ = crate::util::bitmap::FoldedValidityView::open_trusted(
-            span.slice(bytes),
-            header.num_rows,
-        )?;
-    } else {
-        FrseError::ensure_corrupt(
-            span.len as usize == (header.num_rows as usize).div_ceil(8),
-            "validity section length does not match row count",
-        )?;
-    }
-    Ok(Some(span))
-}
-
-fn validate_whole_dictionary_layout(
-    bytes: &[u8],
-    header: BlockHeader,
-    validity: Option<SectionSpan>,
-    dir: &[SectionSpan; SECTION_SLOTS],
-) -> Result<ValidatedLayout, FrseError> {
-    let dict_page = dir[SLOT_DICT_PAGE];
-    let ids = dir[SLOT_DICT_IDS];
-    let dict_bytes = dict_page.slice(bytes);
-    let (dict_header, dict_dir) = parse_header_and_dir(dict_bytes)?;
-    FrseError::ensure_corrupt(
-        dict_header.anchor_mode != AnchorMode::WholeDictionary,
-        "WholeDictionary dict_page cannot be nested WholeDictionary",
-    )?;
-    FrseError::ensure_corrupt(
-        !dict_header.is_constant()
-            && !dict_header.has_nulls()
-            && !dict_header.all_null()
-            && !dict_header.has_checksum()
-            && dict_header.sorted_unique()
-            && dict_header.num_rows != 0,
-        "WholeDictionary dict_page must be non-empty, FLAG_SORTED_UNIQUE Framed with no nulls or checksum",
-    )?;
-    check_section_mask(
-        dict_header,
-        "WholeDictionary dict_page section_mask mismatch",
-    )?;
-    let dict_layout = build_framed_layout(dict_header, None, &dict_dir);
-    Ok(ValidatedLayout::WholeDictionary {
-        header,
-        validity,
-        dict_page,
-        dict_layout,
-        ids,
-    })
-}
-
-#[inline]
-fn span_opt(span: SectionSpan) -> Option<SectionSpan> {
-    (!span.is_empty()).then_some(span)
 }
 
 fn build_framed_layout(
@@ -925,6 +872,7 @@ fn build_framed_layout(
     validity: Option<SectionSpan>,
     dir: &[SectionSpan; SECTION_SLOTS],
 ) -> FramedLayout {
+    let opt = |s: SectionSpan| (!s.is_empty()).then_some(s);
     let residuals = match header.residual_mode {
         ResidualMode::Empty => ResidualLayout::Empty,
         ResidualMode::Raw => ResidualLayout::Raw {
@@ -938,7 +886,7 @@ fn build_framed_layout(
             ResidualLayout::Radix {
                 mode: header.residual_mode,
                 meta: dir[SLOT_RADIX_META],
-                exceptions: span_opt(dir[SLOT_EXCEPTIONS]),
+                exceptions: opt(dir[SLOT_EXCEPTIONS]),
                 payload: dir[SLOT_RESIDUALS],
             }
         }
@@ -949,8 +897,8 @@ fn build_framed_layout(
     FramedLayout {
         header,
         validity,
-        const_prefix: span_opt(dir[SLOT_CONST_PREFIX]),
-        delta16_prefix_lens: span_opt(dir[SLOT_AUX]),
+        const_prefix: opt(dir[SLOT_CONST_PREFIX]),
+        delta16_prefix_lens: opt(dir[SLOT_AUX]),
         row_lens: dir[SLOT_ROW_LENS],
         residuals,
     }
