@@ -9,9 +9,7 @@ mod fixed_stride;
 
 pub(in crate::page::filter) use contains::can_use_direct_radix_contains;
 use contains::unpack_direct_radix_res_lens;
-use fixed_stride::{
-    scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups, try_scan_fixed_stride_affix_u16,
-};
+use fixed_stride::{scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups};
 
 use std::ops::Bound;
 
@@ -28,7 +26,7 @@ use crate::errors::FrseError;
 use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx};
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
 use crate::util::bytes::fast_slice_eq;
-use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
+use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
 // ================================================================================================
@@ -59,11 +57,13 @@ fn build_radix_first_probe(
     eval: impl Fn(&[u8], bool, bool) -> Verdict,
 ) -> RadixByteProbe {
     match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => RadixByteProbe::first_nibble16(alphabet, eval),
+        ParsedRadixMeta::Nibble16 { alphabet } => {
+            RadixByteProbe::build_nibble16(alphabet, true, eval)
+        }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
             RadixByteProbe::first_skeleton(alphabet, skeleton, eval)
         }
-        ParsedRadixMeta::Radix64 { alphabet } => RadixByteProbe::first_radix64(alphabet, eval),
+        ParsedRadixMeta::Radix64 { alphabet } => RadixByteProbe::build_radix64(alphabet, eval),
     }
 }
 
@@ -73,11 +73,15 @@ fn build_radix_last_probe(
     eval: impl Fn(&[u8], bool) -> Verdict,
 ) -> RadixByteProbe {
     match meta {
-        ParsedRadixMeta::Nibble16 { alphabet } => RadixByteProbe::last_nibble16(alphabet, eval),
+        ParsedRadixMeta::Nibble16 { alphabet } => {
+            RadixByteProbe::build_nibble16(alphabet, false, |s, exact, _| eval(s, exact))
+        }
         ParsedRadixMeta::SkeletonNibble16 { alphabet, skeleton } => {
             RadixByteProbe::last_skeleton(alphabet, skeleton, eval)
         }
-        ParsedRadixMeta::Radix64 { alphabet } => RadixByteProbe::last_radix64(alphabet, eval),
+        ParsedRadixMeta::Radix64 { alphabet } => {
+            RadixByteProbe::build_radix64(alphabet, |s, exact, _| eval(s, exact))
+        }
     }
 }
 
@@ -353,6 +357,7 @@ impl FramedScan<'_> {
         packed: &[u8],
         out: &mut [u64],
     ) {
+        let len_range = LenRange::exact(target_rlen);
         let row_count = self.fp.num_rows() as usize;
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
@@ -362,52 +367,16 @@ impl FramedScan<'_> {
             if active == 0 {
                 continue;
             }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            // Per-group fixed-stride fast path for nullable/mixed constant-length columns (e.g.
-            // Ethereum `to_address` where >95% of 64-row groups have 0 NULLs and 0 exceptions).
-            let mut matching_len = match lens.unpack_group_for_range(
-                g,
-                target_rlen,
-                target_rlen,
-                false,
-                &mut rlen_buf,
-            ) {
-                GroupRangeMatch::None => continue,
-                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All
-                    if glen == PACKED_GROUP_SIZE
-                        && ctx.validity.word_in_range(g) == u64::MAX
-                        && ctx.exceptions.is_none_or(|e| e.group_mask(g) == 0) =>
-                {
-                    let base = ctx.radix_view.group_packed_offset(g);
-                    let step = packed.len();
-                    let (mut mask, mut bits) = (active, 0u64);
-                    while mask != 0 {
-                        let lane = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let off = base + lane * step;
-                        if fast_slice_eq(&ctx.radix_view.payload[off..off + step], packed) {
-                            bits |= 1u64 << lane;
-                        }
-                    }
-                    *out_word = bits;
-                    continue;
-                }
-                GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
-                    rlen_buf[..glen].fill(target_rlen);
-                    active
-                }
-                GroupRangeMatch::Partial => {
-                    LenRange::exact(target_rlen).filter_active(active, &rlen_buf)
-                }
-            };
-            if matching_len == 0 {
+            let mut check = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+            if check == 0 {
                 continue;
             }
+            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
             let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
             let mut bits = 0u64;
-            while matching_len != 0 {
-                let lane = matching_len.trailing_zeros() as usize;
-                matching_len &= matching_len - 1;
+            while check != 0 {
+                let lane = check.trailing_zeros() as usize;
+                check &= check - 1;
                 let (ps, pe) = spans[lane];
                 if ps < pe
                     && fast_slice_eq(&ctx.radix_view.payload[ps as usize..pe as usize], packed)
@@ -660,14 +629,6 @@ impl FramedScan<'_> {
                 }
                 let res_len = (const_len - ctx.cp_len()) as usize;
                 let step = ctx.meta.packed_len_for_clean_row(res_len);
-                if try_scan_fixed_stride_affix_u16::<false, IGNORE_ASCII_CASE>(
-                    self,
-                    ctx,
-                    (step, res_len, body_prefix),
-                    out,
-                ) {
-                    return;
-                }
                 scan_fixed_stride_probe_groups::<false>(
                     self,
                     ctx,
@@ -757,14 +718,6 @@ impl FramedScan<'_> {
                     && res_len >= suffix.len()
                 {
                     let step = ctx.meta.packed_len_for_clean_row(res_len);
-                    if try_scan_fixed_stride_affix_u16::<true, IGNORE_ASCII_CASE>(
-                        self,
-                        ctx,
-                        (step, res_len, suffix),
-                        out,
-                    ) {
-                        return;
-                    }
                     scan_fixed_stride_probe_groups::<true>(
                         self,
                         ctx,

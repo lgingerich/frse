@@ -38,14 +38,9 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
     pattern_odd1: u8x16<S>,
     /// Mask applied to `v1` for 3–4-byte needles (`0x0F` for len 3, `0xFF` for len 4).
     even1_mask: u8x16<S>,
-    /// Preloaded SIMD registers for exact 2-byte (`needle.len() == 2`) and 3–4-byte `Nibble16`
-    /// matching: `d0_hi = d0 << 4`, `d1_lo = d1`, `d1_sentinel = d1 ^ 0x0F` (never matches `d1`
-    /// under `& 0x0F`).
+    /// Preloaded SIMD registers for 3–4-byte `Nibble16` odd-alignment high-nibble checks.
     len2_d0_hi: u8x16<S>,
-    len2_d1_lo: u8x16<S>,
-    len2_d1_sentinel: u8x16<S>,
     len2_hi_mask: u8x16<S>,
-    len2_lo_mask: u8x16<S>,
     /// Scalar copies of the splatted bytes above so tail loops never extract lanes via
     /// `<[u8; 16]>::from(...)[0]` on every call.
     s_pattern_even0: u8,
@@ -54,7 +49,6 @@ pub(crate) struct NibbleNeedleSimd<S: Simd> {
     s_pattern_odd1: u8,
     s_even1_mask: u8,
     s_d0_hi: u8,
-    s_d1_lo: u8,
     has_odd: bool,
     has_pair2: bool,
     verifier: NibbleVerifier,
@@ -98,13 +92,10 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         } else {
             0
         };
-        let (d0_hi, d1_lo) = if needle.len() >= 2 {
-            (
-                alphabet.inverse[usize::from(needle[0])] << 4,
-                alphabet.inverse[usize::from(needle[1])],
-            )
+        let d0_hi = if needle.len() >= 2 {
+            alphabet.inverse[usize::from(needle[0])] << 4
         } else {
-            (0, 0)
+            0
         };
         Self {
             pattern_even0: u8x16::splat(simd, pattern_even0),
@@ -113,17 +104,13 @@ impl<S: Simd> NibbleNeedleSimd<S> {
             pattern_odd1: u8x16::splat(simd, pattern_odd1),
             even1_mask: u8x16::splat(simd, even1_mask),
             len2_d0_hi: u8x16::splat(simd, d0_hi),
-            len2_d1_lo: u8x16::splat(simd, d1_lo),
-            len2_d1_sentinel: u8x16::splat(simd, d1_lo ^ NIBBLE_DIGIT_MASK),
             len2_hi_mask: u8x16::splat(simd, 0xF0),
-            len2_lo_mask: u8x16::splat(simd, NIBBLE_DIGIT_MASK),
             s_pattern_even0: pattern_even0,
             s_pattern_odd0: pattern_odd0,
             s_pattern_even1: pattern_even1,
             s_pattern_odd1: pattern_odd1,
             s_even1_mask: even1_mask,
             s_d0_hi: d0_hi,
-            s_d1_lo: d1_lo,
             has_odd,
             has_pair2,
             verifier: build_verifier(needle, alphabet),
@@ -237,45 +224,6 @@ impl<S: Simd> NibbleNeedleSimd<S> {
         )
     }
 
-    /// Exact SIMD match for a 2-byte `Nibble16` needle (`needle.len() == 2`).
-    #[inline(always)]
-    fn contains_len2_simd(&self, simd: S, compressed: &[u8], decoded_len: usize) -> bool {
-        let even_bytes = decoded_len / 2;
-        let odd_pairs = (decoded_len - 1) / 2;
-        if decoded_len == 32 && compressed.len() >= 16 {
-            let v0 = u8x16::from_slice(simd, &compressed[0..16]);
-            // Shift in `d1 ^ 0x0F` at lane 15 so the odd-aligned pair `(hi_15, lo_16)` can never
-            // false-match past the 32-nibble row end.
-            let v1 = v0.slide::<1>(self.len2_d1_sentinel);
-            let even = v0.simd_eq(self.pattern_even0);
-            let odd = (v0 & self.len2_hi_mask).simd_eq(self.len2_d0_hi)
-                & (v1 & self.len2_lo_mask).simd_eq(self.len2_d1_lo);
-            return (even | odd).any_true();
-        }
-        let mut pos = 0usize;
-        while pos + 16 <= odd_pairs {
-            let v0 = u8x16::from_slice(simd, &compressed[pos..pos + 16]);
-            let v1 = u8x16::from_slice(simd, &compressed[pos + 1..pos + 17]);
-            let even = v0.simd_eq(self.pattern_even0);
-            let odd = (v0 & self.len2_hi_mask).simd_eq(self.len2_d0_hi)
-                & (v1 & self.len2_lo_mask).simd_eq(self.len2_d1_lo);
-            if (even | odd).any_true() {
-                return true;
-            }
-            pos += 16;
-        }
-        let (pe, d0_hi, d1_lo) = (self.s_pattern_even0, self.s_d0_hi, self.s_d1_lo);
-        for i in pos..odd_pairs {
-            let b0 = compressed[i];
-            if b0 == pe
-                || ((b0 & 0xF0) == d0_hi && (compressed[i + 1] & NIBBLE_DIGIT_MASK) == d1_lo)
-            {
-                return true;
-            }
-        }
-        even_bytes > odd_pairs && compressed[even_bytes - 1] == pe
-    }
-
     /// Exact `O(n + m)` verification of a single packed `Nibble16` row after a prefilter hit.
     #[inline(always)]
     #[must_use]
@@ -334,9 +282,6 @@ fn build_verifier(needle: &[u8], alphabet: &Alphabet16) -> NibbleVerifier {
 
 /// Pure `fearless_simd` pre-filter + zero-allocation `O(n + m)` exact verifier for
 /// compressed-domain `Nibble16` `contains`.
-///
-/// Covers every compressed slice of length `>= 16` via a chunked 16B SIMD loop plus an overlapping
-/// trailing 16B window when `compressed.len() % 16 != 0`.
 #[inline(always)]
 #[must_use]
 pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
@@ -350,41 +295,11 @@ pub(crate) fn nibble16_compressed_contains_simd<S: Simd>(
     if decoded_len < needle.len() {
         return false;
     }
-    if needle.len() == 2 {
-        return pattern.contains_len2_simd(simd, compressed, decoded_len);
-    }
-    if needle.len() < 3 {
-        return nibble16_compressed_contains_covered(
-            simd,
-            compressed,
-            decoded_len,
-            needle,
-            alphabet,
-            &pattern.verifier,
-        );
-    }
-    if compressed.len() >= 16 && pattern.has_odd {
-        let (chunks, remainder) = compressed.as_chunks::<16>();
-        let scan_pair = |pattern_even: u8x16<S>, pattern_odd: u8x16<S>| -> bool {
-            let match_chunk = |vec: u8x16<S>| vec.simd_eq(pattern_even) | vec.simd_eq(pattern_odd);
-            let mut accum = match_chunk(u8x16::from_slice(simd, &chunks[0]));
-            for chunk in &chunks[1..] {
-                accum |= match_chunk(u8x16::from_slice(simd, chunk));
-            }
-            if !remainder.is_empty() {
-                accum |= match_chunk(u8x16::from_slice(
-                    simd,
-                    &compressed[compressed.len() - 16..],
-                ));
-            }
-            accum.any_true()
-        };
-        if !scan_pair(pattern.pattern_even0, pattern.pattern_odd0) {
-            return false;
-        }
-        if pattern.has_pair2 && !scan_pair(pattern.pattern_even1, pattern.pattern_odd1) {
-            return false;
-        }
+    if compressed.len() >= 16
+        && pattern.has_odd
+        && pattern.find_candidate_byte(simd, compressed).is_none()
+    {
+        return false;
     }
     nibble16_compressed_contains_covered(
         simd,
@@ -876,7 +791,8 @@ pub(crate) enum RadixByteProbe {
 }
 
 impl RadixByteProbe {
-    fn build_nibble16(
+    #[must_use]
+    pub(crate) fn build_nibble16(
         alphabet: &Alphabet16,
         single_exact: bool,
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
@@ -898,7 +814,11 @@ impl RadixByteProbe {
         collapse_probe(any, all, Self::Nibble16 { pair, single })
     }
 
-    fn build_radix64(alphabet: &Alphabet64, eval: impl Fn(&[u8], bool, bool) -> Verdict) -> Self {
+    #[must_use]
+    pub(crate) fn build_radix64(
+        alphabet: &Alphabet64,
+        eval: impl Fn(&[u8], bool, bool) -> Verdict,
+    ) -> Self {
         let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
         let mut lut = [Verdict::Reject; 64];
         let (mut any, mut all) = (false, true);
@@ -909,38 +829,6 @@ impl RadixByteProbe {
             lut[d0] = v;
         }
         collapse_probe(any, all, Self::Radix64 { lut })
-    }
-
-    #[must_use]
-    pub(crate) fn first_nibble16(
-        alphabet: &Alphabet16,
-        eval: impl Fn(&[u8], bool, bool) -> Verdict,
-    ) -> Self {
-        Self::build_nibble16(alphabet, true, eval)
-    }
-
-    #[must_use]
-    pub(crate) fn last_nibble16(
-        alphabet: &Alphabet16,
-        eval: impl Fn(&[u8], bool) -> Verdict,
-    ) -> Self {
-        Self::build_nibble16(alphabet, false, |s, exact, _| eval(s, exact))
-    }
-
-    #[must_use]
-    pub(crate) fn first_radix64(
-        alphabet: &Alphabet64,
-        eval: impl Fn(&[u8], bool, bool) -> Verdict,
-    ) -> Self {
-        Self::build_radix64(alphabet, eval)
-    }
-
-    #[must_use]
-    pub(crate) fn last_radix64(
-        alphabet: &Alphabet64,
-        eval: impl Fn(&[u8], bool) -> Verdict,
-    ) -> Self {
-        Self::build_radix64(alphabet, |s, exact, _| eval(s, exact))
     }
 
     fn build_skeleton_lut(

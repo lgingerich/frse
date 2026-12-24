@@ -192,8 +192,11 @@ impl FramedScan<'_> {
             pos = row_end;
         }
     }
-    #[inline(always)]
-    fn scan_direct_radix_clean_rows_inner(
+    /// Shared outer group + active-lane loop for compressed-domain `Direct + Radix` `contains`
+    /// kernels (`Nibble16`, `SkeletonNibble16`, `Radix64`), supporting optional non-overlapping
+    /// `const_prefix`.
+    #[inline(never)]
+    fn scan_direct_radix_clean_rows(
         self,
         ctx: RadixGroupCtx<'_>,
         lens: IndexedPackedU32<'_>,
@@ -227,43 +230,6 @@ impl FramedScan<'_> {
             }
             *out_word = bits;
         }
-    }
-
-    /// Shared outer group + active-lane loop for compressed-domain `Direct + Radix` `contains`
-    /// kernels (`Nibble16`, `SkeletonNibble16`, `Radix64`), supporting optional non-overlapping
-    /// `const_prefix`.
-    #[inline(never)]
-    fn scan_direct_radix_clean_rows(
-        self,
-        ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
-        min_res_len: u32,
-        out: &mut [u64],
-        check_clean_row: impl FnMut(usize, (usize, usize)) -> bool,
-    ) {
-        self.scan_direct_radix_clean_rows_inner(ctx, lens, min_res_len, out, check_clean_row);
-    }
-
-    #[inline(never)]
-    fn scan_direct_radix_clean_rows_simd<S: Simd>(
-        self,
-        simd: S,
-        (ctx, lens, min_res_len): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, u32),
-        out: &mut [u64],
-        check_clean_row: impl FnMut(usize, (usize, usize)) -> bool,
-    ) {
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                self.scan_direct_radix_clean_rows_inner(
-                    ctx,
-                    lens,
-                    min_res_len,
-                    out,
-                    check_clean_row,
-                );
-            },
-        );
     }
 
     /// Whole-buffer 64B-unrolled SIMD prefilter over a clean, fixed-stride `Nibble16` payload
@@ -344,21 +310,16 @@ impl FramedScan<'_> {
             }
             dispatch!(simd_level(), simd => {
                 let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
-                self.scan_direct_radix_clean_rows_simd(
-                    simd,
-                    (ctx, lens, min_len),
-                    out,
-                    |rlen, (ps, pe)| {
-                        nibble16_compressed_contains_simd(
-                            simd,
-                            &ctx.radix_view.payload[ps..pe],
-                            rlen,
-                            target,
-                            alphabet,
-                            &needle_simd,
-                        )
-                    },
-                );
+                self.scan_direct_radix_clean_rows(ctx, lens, min_len, out, |rlen, (ps, pe)| {
+                    nibble16_compressed_contains_simd(
+                        simd,
+                        &ctx.radix_view.payload[ps..pe],
+                        rlen,
+                        target,
+                        alphabet,
+                        &needle_simd,
+                    )
+                });
             });
             true
         } else {
@@ -592,7 +553,7 @@ impl FramedScan<'_> {
                         out,
                     );
                 } else {
-                    scan_fixed_stride_groups_with(self, ctx, step, out, |row| {
+                    scan_fixed_stride_groups_with::<0>(self, ctx, step, out, |row| {
                         nibble16_compressed_contains_simd(
                             simd,
                             row,
@@ -612,7 +573,7 @@ impl FramedScan<'_> {
             scan_fixed_stride_skeleton_u128(self, ctx, pairs, out);
             return;
         }
-        scan_fixed_stride_groups_with(self, ctx, step, out, |row| plan.matches_packed(row));
+        scan_fixed_stride_groups_with::<0>(self, ctx, step, out, |row| plan.matches_packed(row));
     }
 
     fn filter_contains_direct_skeleton<const IGNORE_ASCII_CASE: bool>(
