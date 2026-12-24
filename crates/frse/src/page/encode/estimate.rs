@@ -68,12 +68,20 @@ impl SizeEstimate {
     }
 }
 
+type SampleEncoder = fn(
+    &dyn RowSource<'_>,
+    &CodecConfig,
+    &mut PageEncodeScratch,
+    &mut Vec<u8>,
+) -> Result<(), crate::errors::FrseError>;
+
 /// Estimate the compressed wire size and winning modes for `rows`.
 #[inline(never)]
 pub(super) fn estimate_source<'a>(
     rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
+    encode_sample: SampleEncoder,
 ) -> SizeEstimate {
     let (row_count, null_count) = (rows.len(), rows.null_count());
     let checksum_len = usize::from(config.checksum()) * CHECKSUM_BYTES;
@@ -107,7 +115,7 @@ pub(super) fn estimate_source<'a>(
         && sample.sampled_bytes as usize == exact_total_raw
     {
         let mut wire = Vec::new();
-        if super::encode_source_into(rows, config, scratch, None, &mut wire).is_ok()
+        if encode_sample(rows, config, scratch, &mut wire).is_ok()
             && let Ok(layout) = ValidatedLayout::parse(&wire)
         {
             return SizeEstimate {
@@ -125,11 +133,16 @@ pub(super) fn estimate_source<'a>(
         false,
     ) {
         BlockPlan::WholeDictionary => {
-            estimate_whole_dictionary(&sample, &effective_config, framing, scratch)
+            estimate_whole_dictionary(&sample, &effective_config, framing, scratch, encode_sample)
         }
-        BlockPlan::Direct | BlockPlan::Delta16 => {
-            estimate_framed_sample(rows, &sample, &effective_config, framing, scratch)
-        }
+        BlockPlan::Direct | BlockPlan::Delta16 => estimate_framed_sample(
+            rows,
+            &sample,
+            &effective_config,
+            framing,
+            scratch,
+            encode_sample,
+        ),
     }
 }
 
@@ -147,10 +160,10 @@ fn encode_and_scale_framed_sample<'a>(
         usize,
     ),
     (has_val, framing_extra): (bool, usize),
-    scratch: &mut PageEncodeScratch,
+    (scratch, encode_sample): (&mut PageEncodeScratch, SampleEncoder),
 ) -> Option<(u64, FramedLayout)> {
     let mut wire = Vec::new();
-    super::encode_source_into(sample_rows, sample_cfg, scratch, None, &mut wire).ok()?;
+    encode_sample(sample_rows, sample_cfg, scratch, &mut wire).ok()?;
     let ValidatedLayout::Framed(fl) = ValidatedLayout::parse(&wire).ok()? else {
         return None;
     };
@@ -224,6 +237,7 @@ fn estimate_whole_dictionary(
     config: &CodecConfig,
     (has_val, framing_extra): (bool, usize),
     scratch: &mut PageEncodeScratch,
+    encode_sample: SampleEncoder,
 ) -> SizeEstimate {
     let (est_distinct_valid, est_unique_bytes) = sample.extrapolate_whole_dictionary_cardinality();
     let est_distinct = est_distinct_valid + usize::from(sample.has_nulls());
@@ -266,7 +280,7 @@ fn estimate_whole_dictionary(
                     dict_row_lens_wire,
                 ),
                 (false, 0),
-                scratch,
+                (scratch, encode_sample),
             )
             .map_or(flat_dict, |(bytes, _)| u64_to_usize(bytes));
             if wire_cost::whole_dict_compaction_beats_flat(
@@ -336,6 +350,7 @@ fn estimate_framed_sample<'a>(
     config: &CodecConfig,
     (has_val, framing_extra): (bool, usize),
     scratch: &mut PageEncodeScratch,
+    encode_sample: SampleEncoder,
 ) -> SizeEstimate {
     let (row_count, full_raw, row_lens_wire) = (
         sample.row_count(),
@@ -388,7 +403,7 @@ fn estimate_framed_sample<'a>(
             row_lens_wire,
         ),
         (has_val, framing_extra),
-        scratch,
+        (scratch, encode_sample),
     )
     .map_or_else(raw_fallback, |(estimated_bytes, fl)| SizeEstimate {
         estimated_bytes,

@@ -119,8 +119,27 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         dict_count,
     )?;
 
+    let dict_row_lens = wd.dict_row_lens()?;
+    if let Some(entry_len) = dict_row_lens.constant_value() {
+        if header.has_nulls() {
+            FrseError::ensure_corrupt(
+                entry_len == 0,
+                "NULL row in WholeDictionary must reference empty anchor",
+            )?;
+            return FrseError::ensure_corrupt(
+                header.total_raw_bytes == 0,
+                "WholeDictionary decoded byte sum does not match header total_raw_bytes",
+            );
+        }
+        return FrseError::ensure_corrupt(
+            u64::from(header.num_rows).checked_mul(u64::from(entry_len))
+                == Some(u64::from(header.total_raw_bytes)),
+            "WholeDictionary decoded byte sum does not match header total_raw_bytes",
+        );
+    }
+
     let mut dict_lens = Vec::with_capacity(dict_count as usize);
-    for_each_packed_range_chunk(wd.dict_row_lens()?, 0..dict_count as usize, |c| {
+    for_each_packed_range_chunk(dict_row_lens, 0..dict_count as usize, |c| {
         dict_lens.extend_from_slice(c);
     });
 
@@ -164,37 +183,34 @@ impl<'a> ValidatedFramed<'a> {
         if num_rows == 0 {
             return Ok(0);
         }
-        let validity = self.fp.validity();
-        let cp_len = self.fp.cp_len();
+        let (validity, cp_len) = (self.fp.validity(), self.fp.cp_len());
         let allows_empty = self.fp.layout.header.const_prefix_allows_empty();
         let is_delta16 = self.prefix_lens.is_some();
-        // O(1) validation for Direct Constant `row_lens` (prevents O(u32::MAX) CPU DoS on tiny pages).
-        if let Some(const_row_len) = self.row_lens.constant_value()
-            && !is_delta16
+        // O(1) validation for Constant `row_lens` (and Constant `prefix_lens` for Delta16),
+        // preventing O(u32::MAX) CPU DoS on tiny forged pages.
+        let const_plen = self.prefix_lens.map_or(Some(0u32), |p| p.constant_value());
+        if let (Some(clen), Some(cplen)) = (self.row_lens.constant_value(), const_plen)
+            && matches!(
+                validity,
+                crate::page::repr::PageValidity::AllNull
+                    | crate::page::repr::PageValidity::AllValid
+            )
         {
-            match validity {
-                crate::page::repr::PageValidity::AllNull => {
-                    validate_zero_len_row(false, const_row_len, 0, cp_len, allows_empty)?;
-                    return Ok(0);
-                }
-                crate::page::repr::PageValidity::AllValid => {
-                    if const_row_len == 0 {
-                        validate_zero_len_row(true, 0, 0, cp_len, allows_empty)?;
-                        return Ok(0);
-                    }
-                    let body_len =
-                        const_row_len
-                            .checked_sub(cp_len)
-                            .ok_or(FrseError::CorruptBlock {
-                                detail: "non-empty row_len smaller than const_prefix length",
-                            })?;
-                    return Ok(u64::from(body_len) * (num_rows as u64));
-                }
-                _ => {}
+            let all_valid = matches!(validity, crate::page::repr::PageValidity::AllValid);
+            if !all_valid || clen == 0 {
+                validate_zero_len_row(all_valid, clen, cplen, cp_len, allows_empty)?;
+                return Ok(0);
             }
+            let body_len = clen.checked_sub(cp_len).ok_or(FrseError::CorruptBlock {
+                detail: "non-empty row_len smaller than const_prefix length",
+            })?;
+            FrseError::ensure_corrupt(
+                cplen == 0,
+                "Delta16 prefix length exceeds previous or current row length",
+            )?;
+            return Ok(u64::from(body_len) * (num_rows as u64));
         }
-        let mut total_residual_bytes = 0u64;
-        let mut gbuf = GroupLens::new();
+        let (mut total_residual_bytes, mut gbuf) = (0u64, GroupLens::new());
         for group_index in 0..self.row_lens.group_count() {
             let group_len = gbuf.unpack(group_index, self.row_lens, self.prefix_lens);
             let valid_word = validity.word(group_index, num_rows);
@@ -245,9 +261,11 @@ impl<'a> ValidatedFramed<'a> {
             ResidualLayout::Symbol {
                 symbol_table,
                 payload,
-            } => self.validate_symbol_residuals(symbol_table, payload),
+            } => self.validate_symbol_residuals(symbol_table, payload, total_residual_bytes),
             ResidualLayout::Radix { .. } => self.validate_radix_residuals(),
-            ResidualLayout::RowLz { payload } => self.validate_row_lz_residuals(payload),
+            ResidualLayout::RowLz { payload } => {
+                self.validate_row_lz_residuals(payload, total_residual_bytes)
+            }
         }
     }
 
@@ -269,7 +287,11 @@ impl<'a> ValidatedFramed<'a> {
         Ok(())
     }
 
-    fn validate_row_lz_residuals(self, payload: SectionSpan) -> Result<(), FrseError> {
+    fn validate_row_lz_residuals(
+        self,
+        payload: SectionSpan,
+        total_residual_bytes: u64,
+    ) -> Result<(), FrseError> {
         if self.fp.num_rows() == 0 {
             return Ok(());
         }
@@ -279,6 +301,12 @@ impl<'a> ValidatedFramed<'a> {
             self.fp.num_rows(),
             check_ascii,
         )?;
+        if lz_view.is_stream_empty() {
+            return FrseError::ensure_corrupt(
+                total_residual_bytes == 0,
+                "zero-byte RowLz stream cannot decode non-zero residual bytes",
+            );
+        }
         let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
         self.for_each_group_res_lens(|group_index, res_lens| {
             let _ = lz_view.unpack_group_offsets(group_index, &mut comp_offs);
@@ -388,6 +416,7 @@ impl<'a> ValidatedFramed<'a> {
         self,
         symbol_table: SectionSpan,
         payload: SectionSpan,
+        total_residual_bytes: u64,
     ) -> Result<(), FrseError> {
         let sym_section = self.fp.slice(symbol_table);
         let payload_section = self.fp.slice(payload);
@@ -426,6 +455,12 @@ impl<'a> ValidatedFramed<'a> {
                 && (stream[stream.len() - 1] >> 4) != 0),
             "non-zero padding nibble after trailing U12 symbol code",
         )?;
+        if total_tokens == 0 {
+            return FrseError::ensure_corrupt(
+                total_residual_bytes == 0,
+                "zero-token Symbol payload cannot decode non-zero residual bytes",
+            );
+        }
         self.validate_symbol_rows(&sym_table, tok_index, stream)
     }
 
@@ -1291,5 +1326,78 @@ mod tests {
         let page = FrsePage::open(&out, &DecodeOptions::new()).expect("O(1) valid empty page");
         assert_eq!(page.row_count(), u32::MAX);
         assert_eq!(page.total_raw_bytes(), 0);
+    }
+
+    #[test]
+    fn open_huge_constant_zero_all_modes_is_o1() {
+        use crate::page::layout::{
+            AnchorMode, BlockHeader, FLAG_ALL_ASCII, FLAG_SORTED_UNIQUE, ResidualMode, SLOT_AUX,
+            SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE,
+            WireBlockBuilder,
+        };
+        use crate::util::indexed_packed::write_indexed_packed_u32_constant;
+
+        let build = |anchor, res, flags, rows: u32, sections: &[(usize, &[u8])]| {
+            let mut out = Vec::new();
+            let mut b = WireBlockBuilder::new_in(&mut out, 96, sections.len());
+            for &(slot, bytes) in sections {
+                b.push_section(slot, bytes).expect("push section");
+            }
+            b.finish(BlockHeader::new(anchor, res, flags, rows, 0))
+                .expect("finish");
+            out
+        };
+        let (mut const0, mut const0_1) = (Vec::new(), Vec::new());
+        write_indexed_packed_u32_constant(0, u32::MAX as usize, &mut const0);
+        write_indexed_packed_u32_constant(0, 1, &mut const0_1);
+
+        let dict = build(
+            AnchorMode::Direct,
+            ResidualMode::Empty,
+            FLAG_ALL_ASCII | FLAG_SORTED_UNIQUE,
+            1,
+            &[(SLOT_ROW_LENS, &const0_1)],
+        );
+        let wd = build(
+            AnchorMode::WholeDictionary,
+            ResidualMode::Empty,
+            FLAG_ALL_ASCII,
+            u32::MAX,
+            &[(SLOT_DICT_PAGE, &dict), (SLOT_DICT_IDS, &[0u8; 4])],
+        );
+        let mut lz_res = vec![0u8; 6];
+        lz_res.extend_from_slice(&const0);
+        let lz = build(
+            AnchorMode::Direct,
+            ResidualMode::RowLz,
+            FLAG_ALL_ASCII,
+            u32::MAX,
+            &[(SLOT_ROW_LENS, &const0), (SLOT_RESIDUALS, &lz_res)],
+        );
+        let d16 = build(
+            AnchorMode::Delta16,
+            ResidualMode::Raw,
+            FLAG_ALL_ASCII,
+            u32::MAX,
+            &[(SLOT_ROW_LENS, &const0), (SLOT_AUX, &const0)],
+        );
+        let mut sym_res = vec![0u8; 4];
+        sym_res.extend_from_slice(&const0);
+        sym_res.extend_from_slice(&[0u8; 16]);
+        let sym = build(
+            AnchorMode::Direct,
+            ResidualMode::Symbol,
+            FLAG_ALL_ASCII,
+            u32::MAX,
+            &[
+                (SLOT_ROW_LENS, &const0),
+                (SLOT_SYMBOL_TABLE, &[1u8, 0, 0, 1, b'a']),
+                (SLOT_RESIDUALS, &sym_res),
+            ],
+        );
+        for wire in [wd, lz, d16, sym] {
+            let page = FrsePage::open(&wire, &DecodeOptions::new()).expect("O(1) open");
+            assert_eq!(page.row_count(), u32::MAX);
+        }
     }
 }

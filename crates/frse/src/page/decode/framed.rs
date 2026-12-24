@@ -1103,7 +1103,7 @@ pub(super) fn decode_direct_radix_const_len<S: Simd>(
     let _ = u32::try_from(total_bytes).expect("validated page decoded bytes fit in u32");
     let res_len = const_len.saturating_sub(ctx.cp_len()) as usize;
     if res_len == 0 {
-        super::whole_dict::fill_repeated_bytes(ctx.cp, out.output, total_rows);
+        crate::util::bytes::fill_repeated_bytes(ctx.cp, out.output, total_rows);
         return super::fill_stepped_offsets(&mut out.row_offsets[1..=total_rows], 0, const_len);
     }
     let step = ctx.meta.packed_len_for_clean_row(res_len);

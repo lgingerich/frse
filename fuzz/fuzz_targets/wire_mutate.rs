@@ -230,9 +230,7 @@ fuzz_target!(|data: &[u8]| {
     page.decode().all(&mut out, &mut offs);
     let _ = page.decode().all_views(0, &mut vdata, &mut views);
 
-    let pinned = page
-        .into_pinned()
-        .expect("validated page must open into_pinned");
+    let pinned = page.decode();
     pinned.all(&mut out, &mut offs);
     let _ = pinned.all_views(0, &mut vdata, &mut views);
 

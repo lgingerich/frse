@@ -204,18 +204,13 @@ impl FramedScan<'_> {
             return Ok(());
         };
         if let Some(plens) = self.fp.delta16_prefix_lens()? {
-            if let ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } = self.fp.layout.residuals
-            {
-                return self.dispatch_prefix_delta16_symbol::<IGNORE_ASCII_CASE>(
-                    (symbol_table, payload),
-                    plens,
-                    len_range,
-                    body_target,
-                    out,
-                );
+            if self.dispatch_prefix_delta16::<IGNORE_ASCII_CASE>(
+                plens,
+                len_range,
+                body_target,
+                out,
+            )? {
+                return Ok(());
             }
         } else if self.filter_eq_or_prefix_direct_residual::<IS_PREFIX, IGNORE_ASCII_CASE>(
             target_len,

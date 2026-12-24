@@ -115,7 +115,7 @@ pub(in crate::page) fn decode_framed_row_from_group(
 pub(super) struct GroupCachedLens<'a> {
     lens: IndexedPackedU32<'a>,
     const_len: Option<u32>,
-    cached_group: usize,
+    cached_group: u32,
     buf: [u32; PACKED_GROUP_SIZE],
 }
 
@@ -125,7 +125,7 @@ impl<'a> GroupCachedLens<'a> {
         Self {
             lens,
             const_len: lens.constant_value(),
-            cached_group: usize::MAX,
+            cached_group: u32::MAX,
             buf: [0u32; PACKED_GROUP_SIZE],
         }
     }
@@ -136,9 +136,9 @@ impl<'a> GroupCachedLens<'a> {
             return c as usize;
         }
         let g = row_idx >> 6;
-        if g != self.cached_group {
+        if g != self.cached_group as usize {
             let _ = self.lens.unpack_group(g, &mut self.buf);
-            self.cached_group = g;
+            self.cached_group = narrow(g);
         }
         self.buf[row_idx & 63] as usize
     }
@@ -240,7 +240,7 @@ fn decode_group_cached_targets<S>(
     });
 }
 
-pub(super) fn decode_raw_targets(
+fn decode_raw_targets(
     cp: &[u8],
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
@@ -337,7 +337,7 @@ fn decode_direct_radix_const_len_gather(
     });
 }
 
-pub(super) fn decode_radix_targets(
+fn decode_radix_targets(
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,
@@ -370,7 +370,7 @@ pub(super) fn decode_radix_targets(
     );
 }
 
-pub(super) fn decode_lz_targets(
+fn decode_lz_targets(
     cp: &[u8],
     lens: IndexedPackedU32<'_>,
     plens: Option<IndexedPackedU32<'_>>,

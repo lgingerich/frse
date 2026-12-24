@@ -19,12 +19,6 @@ mod tests;
 mod views;
 mod whole_dict;
 
-/// Reusable decoder handle over a borrowed [`FrsePage`].
-///
-/// Created via [`FrsePage::into_pinned`]. Alias for [`PageDecoder`], which caches unpacked
-/// `SymbolTable` and `RadixExceptions` metadata in a per-thread LRU cache.
-pub type FrsePinnedPage<'a> = PageDecoder<'a>;
-
 use std::ops::Range;
 
 use framed::decode_framed_range;
@@ -43,7 +37,7 @@ use views::{
     decode_range_views_inline_scratch, decode_range_views_into, is_inline_only_o1,
     push_views_from_tile, try_decode_range_views_whole_dict_zero_exp,
 };
-use whole_dict::{decode_from_flat_dict_slice, decode_whole_dictionary_range, fill_repeated_bytes};
+use whole_dict::{decode_from_flat_dict_slice, decode_whole_dictionary_range};
 
 use super::layout::ResidualLayout;
 use super::repr::{
@@ -56,6 +50,7 @@ use crate::util::bitmap::{
     BITMAP_WORD_BITS, BITMAP_WORD_SHIFT, BYTE_BIT_MASK, BYTE_SHIFT, extract_validity_range,
     word_tail_mask,
 };
+use crate::util::bytes::fill_repeated_bytes;
 use crate::util::slop::{SIMD_SLOP, with_slop_vec};
 use crate::util::{narrow, u64_to_usize};
 

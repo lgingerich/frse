@@ -5,8 +5,8 @@ use super::scan::{FramedScan, LenRange, bytes_eq, eval_lanes, unpack_group_and_f
 use crate::codecs::symbol::{SuffixMatch, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::decode::decode_framed_row_from_group;
-use crate::page::layout::{DELTA16_GROUP_SIZE, SectionSpan};
-use crate::page::repr::GroupLens;
+use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
+use crate::page::repr::{GroupLens, RadixGroupBuf};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -176,16 +176,16 @@ fn eval_delta16_between_anchor(
     (q_start, q_len, q_active): (usize, usize, u16),
     gbuf: &GroupLens,
     query: BetweenQuery<'_>,
-    ops: &Delta16SymbolGroup<'_>,
+    cmp_suffix: &mut impl FnMut(usize, &[u8]) -> (Ordering, usize),
 ) -> ControlFlow<u64, BetweenAnchor> {
     let min_plen = quarter_min_plen_tail(&gbuf.plens, q_start, q_len) as usize;
     let (lo_ok, lo_state) =
-        eval_delta16_bound_anchor(query.lower, false, |lo| ops.cmp_suffix_lcp(q_start, lo));
+        eval_delta16_bound_anchor(query.lower, false, |lo| cmp_suffix(q_start, lo));
     if !lo_ok && min_plen > lo_state.1 {
         return ControlFlow::Break(0);
     }
     let (hi_ok, hi_state) =
-        eval_delta16_bound_anchor(query.upper, true, |hi| ops.cmp_suffix_lcp(q_start, hi));
+        eval_delta16_bound_anchor(query.upper, true, |hi| cmp_suffix(q_start, hi));
     if !hi_ok && min_plen > hi_state.1 {
         return ControlFlow::Break(0);
     }
@@ -211,7 +211,7 @@ fn eval_delta16_between_tail(
     gbuf: &GroupLens,
     query: BetweenQuery<'_>,
     (mut lo_state, mut hi_state): ((Ordering, usize), (Ordering, usize)),
-    ops: &Delta16SymbolGroup<'_>,
+    cmp_suffix: &mut impl FnMut(usize, &[u8]) -> (Ordering, usize),
 ) -> u64 {
     let mut bits = 0u64;
     for off in start_off..=last_off {
@@ -231,11 +231,11 @@ fn eval_delta16_between_tail(
         }
         let plen = gbuf.plens[lane] as usize;
         let s_len = (rlen - cp_len) as usize - plen;
-        let step = |bound: Bound<&[u8]>, is_upper: bool, st: &mut (Ordering, usize)| match bound {
+        let mut step = |bound: Bound<&[u8]>, is_upper: bool, st: &mut (Ordering, usize)| match bound
+        {
             Bound::Unbounded => true,
             Bound::Included(b) | Bound::Excluded(b) => {
-                let ord =
-                    delta16_step_bound(st, plen, s_len, b, |rem| ops.cmp_suffix_lcp(lane, rem));
+                let ord = delta16_step_bound(st, plen, s_len, b, |rem| cmp_suffix(lane, rem));
                 eval_bound_ord(bound, is_upper, ord)
             }
         };
@@ -253,12 +253,17 @@ fn delta16_between_word(
     (active, glen, cp_len): (u64, usize, u32),
     gbuf: &GroupLens,
     query: BetweenQuery<'_>,
-    ops: &Delta16SymbolGroup<'_>,
+    mut cmp_suffix: impl FnMut(usize, &[u8]) -> (Ordering, usize),
 ) -> u64 {
     for_each_delta16_quarter(active, glen, |q_start, q_len, q_active| {
         let last_off = (u16::BITS - 1 - q_active.leading_zeros()) as usize;
         let (mut bits, lo_state, hi_state, start_off) = if gbuf.rlens[q_start] > cp_len {
-            match eval_delta16_between_anchor((q_start, q_len, q_active), gbuf, query, ops) {
+            match eval_delta16_between_anchor(
+                (q_start, q_len, q_active),
+                gbuf,
+                query,
+                &mut cmp_suffix,
+            ) {
                 ControlFlow::Break(q_bits) => return q_bits,
                 ControlFlow::Continue((lo, hi, lane0_bit)) => (lane0_bit, lo, hi, 1usize),
             }
@@ -270,7 +275,7 @@ fn delta16_between_word(
             gbuf,
             query,
             (lo_state, hi_state),
-            ops,
+            &mut cmp_suffix,
         );
         bits
     })
@@ -305,17 +310,17 @@ impl Delta16SymbolGroup<'_> {
 }
 
 #[inline]
-fn delta16_prefix_word<const IGNORE_ASCII_CASE: bool>(
+fn delta16_prefix_word(
     (cand, glen, cp_len): (u64, usize, u32),
     gbuf: &GroupLens,
     target: &[u8],
-    ops: &Delta16SymbolGroup<'_>,
+    mut suffix_lcp: impl FnMut(usize, &[u8]) -> usize,
 ) -> u64 {
     for_each_delta16_quarter(cand, glen, |q_start, q_len, q_cand| {
         let last_off = (u16::BITS - 1 - q_cand.leading_zeros()) as usize;
         let mut bits = 0u64;
         let (mut prev_lcp, start_off) = if gbuf.rlens[q_start] > cp_len {
-            let lcp0 = ops.suffix_lcp::<IGNORE_ASCII_CASE>(q_start, target);
+            let lcp0 = suffix_lcp(q_start, target);
             let min_plen = quarter_min_plen_tail(&gbuf.plens, q_start, q_len) as usize;
             if lcp0 == target.len() {
                 if !target.is_empty() && min_plen >= target.len() {
@@ -337,9 +342,8 @@ fn delta16_prefix_word<const IGNORE_ASCII_CASE: bool>(
                 continue;
             }
             let plen = gbuf.plens[lane] as usize;
-            let cur_lcp = delta16_step_lcp(&mut prev_lcp, plen, target, |rem| {
-                ops.suffix_lcp::<IGNORE_ASCII_CASE>(lane, rem)
-            });
+            let cur_lcp =
+                delta16_step_lcp(&mut prev_lcp, plen, target, |rem| suffix_lcp(lane, rem));
             if ((q_cand >> off) & 1) != 0 && cur_lcp == target.len() {
                 bits |= 1u64 << lane;
             }
@@ -454,36 +458,118 @@ impl FramedScan<'_> {
         Ok(())
     }
 
-    pub(super) fn filter_between_delta16_symbol(
+    fn scan_delta16_radix(
         self,
-        sym: (SectionSpan, SectionSpan),
+        plens: IndexedPackedU32<'_>,
+        len_filter: Option<LenRange>,
+        out: &mut [u64],
+        mut eval_word: impl FnMut(
+            (u64, usize, u32),
+            &GroupLens,
+            &mut dyn FnMut(usize, &[u8]) -> (Ordering, usize),
+        ) -> u64,
+    ) -> Result<(), FrseError> {
+        let lens = self.fp.row_lens()?;
+        let cp_len = self.fp.cp_len();
+        self.fp.with_radix_ctx(|ctx| {
+            let mut rbuf = RadixGroupBuf::new();
+            for (g, out_word) in self.groups(out) {
+                let active = self.active_word(g);
+                if active == 0 {
+                    continue;
+                }
+                let cand = match len_filter {
+                    Some(lr) => {
+                        let c =
+                            unpack_group_and_filter_len(lens, lr, g, active, &mut rbuf.lens.rlens);
+                        if c == 0 {
+                            continue;
+                        }
+                        c
+                    }
+                    None => active,
+                };
+                let glen = rbuf.unpack(ctx, g, lens, Some(plens));
+                let gstart = g * PACKED_GROUP_SIZE;
+                let mut cmp = |lane: usize, rem: &[u8]| {
+                    ctx.row_cmp_lcp(
+                        gstart + lane,
+                        rbuf.res_lens[lane] as usize,
+                        rbuf.spans[lane],
+                        rem,
+                    )
+                };
+                *out_word |= eval_word((cand, glen, cp_len), &rbuf.lens, &mut cmp);
+            }
+        })
+    }
+
+    pub(super) fn filter_between_delta16(
+        self,
         plens: IndexedPackedU32<'_>,
         (lower, upper): (Bound<&[u8]>, Bound<&[u8]>),
         (empty_matches, exact_cp_matches): (bool, bool),
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
+    ) -> Result<bool, FrseError> {
         let query = BetweenQuery {
             lower,
             upper,
             empty_matches,
             exact_cp_matches,
         };
-        self.scan_delta16_symbol(sym, plens, None, out, |meta, gbuf, grp| {
-            delta16_between_word(meta, gbuf, query, grp)
-        })
+        match self.fp.layout.residuals {
+            ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } => self.scan_delta16_symbol(
+                (symbol_table, payload),
+                plens,
+                None,
+                out,
+                |meta, gbuf, grp| {
+                    delta16_between_word(meta, gbuf, query, |l, r| grp.cmp_suffix_lcp(l, r))
+                },
+            )?,
+            ResidualLayout::Radix { .. } => {
+                self.scan_delta16_radix(plens, None, out, |meta, gbuf, cmp| {
+                    delta16_between_word(meta, gbuf, query, cmp)
+                })?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
-    pub(super) fn dispatch_prefix_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
+    pub(super) fn dispatch_prefix_delta16<const IGNORE_ASCII_CASE: bool>(
         self,
-        sym: (SectionSpan, SectionSpan),
         plens: IndexedPackedU32<'_>,
         len_range: LenRange,
         target: &[u8],
         out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        self.scan_delta16_symbol(sym, plens, Some(len_range), out, |meta, gbuf, grp| {
-            delta16_prefix_word::<IGNORE_ASCII_CASE>(meta, gbuf, target, grp)
-        })
+    ) -> Result<bool, FrseError> {
+        match self.fp.layout.residuals {
+            ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } => self.scan_delta16_symbol(
+                (symbol_table, payload),
+                plens,
+                Some(len_range),
+                out,
+                |meta, gbuf, grp| {
+                    delta16_prefix_word(meta, gbuf, target, |l, r| {
+                        grp.suffix_lcp::<IGNORE_ASCII_CASE>(l, r)
+                    })
+                },
+            )?,
+            ResidualLayout::Radix { .. } if !IGNORE_ASCII_CASE => {
+                self.scan_delta16_radix(plens, Some(len_range), out, |meta, gbuf, cmp| {
+                    delta16_prefix_word(meta, gbuf, target, |l, r| cmp(l, r).1)
+                })?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     pub(super) fn filter_ends_with_delta16_symbol<const IGNORE_ASCII_CASE: bool>(

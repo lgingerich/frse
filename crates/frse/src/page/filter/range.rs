@@ -166,18 +166,13 @@ impl FramedScan<'_> {
 
         let exact_cp_matches = !cp.is_empty() && matches_bounds(cp, lower, upper);
         if let Some(plens) = self.fp.delta16_prefix_lens()? {
-            if let ResidualLayout::Symbol {
-                symbol_table,
-                payload,
-            } = self.fp.layout.residuals
-            {
-                return self.filter_between_delta16_symbol(
-                    (symbol_table, payload),
-                    plens,
-                    (body_lower, body_upper),
-                    (empty_matches, exact_cp_matches),
-                    out,
-                );
+            if self.filter_between_delta16(
+                plens,
+                (body_lower, body_upper),
+                (empty_matches, exact_cp_matches),
+                out,
+            )? {
+                return Ok(());
             }
         } else {
             match self.fp.layout.residuals {

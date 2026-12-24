@@ -244,8 +244,9 @@ impl PageScan<'_> {
         Ok(Some((id_count, hits)))
     }
 
-    /// Sample up to 32 evenly-strided valid rows in one `indices` gather to rank worthwhile
-    /// `Contains` prefilters by selectivity and drop high-selectivity (`> 75%`) stages.
+    /// Sample up to `PROBE_SAMPLE_ROWS` evenly-strided valid rows (capped at `PROBE_MAX_BYTES`)
+    /// to rank worthwhile `Contains` prefilters by selectivity and drop high-selectivity (`> 75%`)
+    /// stages.
     fn order_contains_prefilters(
         self,
         fp: FramedPage<'_>,

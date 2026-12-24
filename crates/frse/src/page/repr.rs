@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::num::NonZeroU64;
-use std::ops::{Bound, ControlFlow, Range};
+use std::ops::{ControlFlow, Range};
 
 use super::layout::{
     AnchorMode, DELTA16_GROUP_SIZE, FramedLayout, ResidualLayout, ResidualMode, SectionSpan,
@@ -19,13 +19,13 @@ use crate::codecs::row_lz::RowLzPayloadView;
 use crate::codecs::symbol::SymbolTable;
 use crate::errors::FrseError;
 use crate::util::bitmap::{FoldedValidityView, ValidityBits};
-use crate::util::bytes::{is_empty_range, lcp_len};
+use crate::util::bytes::lcp_len;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::{PACKED_GROUP_SIZE, WireReader};
 use crate::util::{narrow, shrink_if_oversized};
 
 const SYMBOL_TABLE_TLS_SLOTS: usize = 16;
-/// Maximum `[1] SYMBOL_TABLE` wire section size retained per slot in `PAGE_SYMBOL_TABLE`
+/// Maximum `[4] SYMBOL_TABLE` wire section size retained per slot in `PAGE_SYMBOL_TABLE`
 /// (`128 KiB`): covers all typical `U8` (~4 KiB) and `U12` (~30–80 KiB) dictionaries while
 /// preventing `LongPrefix`-heavy tables from pinning megabytes across 16 per-thread TLS slots.
 const SYMBOL_WIRE_TLS_BYTES_MAX: usize = 128 * 1024;
@@ -62,7 +62,7 @@ fn symbol_section_tag(section: &[u8]) -> u64 {
 }
 
 thread_local! {
-    /// Small 16-slot per-thread LRU cache of unpacked `SymbolTable`s keyed by `[1] SYMBOL_TABLE`
+    /// Small 16-slot per-thread LRU cache of unpacked `SymbolTable`s keyed by `[4] SYMBOL_TABLE`
     /// wire bytes (avoids multi-column thrashing when a worker thread scans several string columns
     /// concurrently; taken/returned via `Cell` so re-entrancy and unwinds stay safe).
     static PAGE_SYMBOL_TABLE: Cell<Vec<SymbolTableCacheEntry>> = const { Cell::new(Vec::new()) };
@@ -1217,7 +1217,7 @@ impl<'a> SymbolPayloadView<'a> {
     }
 }
 
-/// Zero-copy view over `[7] RESIDUALS` for `ResidualMode::Raw`, abstracting the optional
+/// Zero-copy view over `[5] RESIDUALS` for `ResidualMode::Raw`, abstracting the optional
 /// per-group `u32` offset directory used when `const_prefix` combines with zero-length rows.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RawPayloadView<'a> {
@@ -1308,7 +1308,7 @@ impl<'a> RawPayloadView<'a> {
     }
 }
 
-/// Parsed `[7] RESIDUALS` layout for `Radix` modes:
+/// Parsed `[5] RESIDUALS` layout for `Radix` modes:
 /// `group_packed_offsets: [u32 LE; G]` (`G = ceil(num_rows / 64)`) + raw packed payload.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RadixPayloadView<'a> {
@@ -1339,7 +1339,7 @@ impl<'a> RadixPayloadView<'a> {
     }
 }
 
-/// Parsed `[2] RADIX_META` + optional `[6] EXCEPTIONS`.
+/// Parsed `[3] RADIX_META` + optional `[6] EXCEPTIONS`.
 pub(super) enum ParsedRadixMeta {
     Nibble16 {
         alphabet: Alphabet16,
@@ -1574,7 +1574,7 @@ fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u
     cache.insert(0, entry);
 }
 
-/// Unpack `[1] SYMBOL_TABLE` into a reusable 16-slot per-thread LRU `SymbolTable` cache keyed by
+/// Unpack `[4] SYMBOL_TABLE` into a reusable 16-slot per-thread LRU `SymbolTable` cache keyed by
 /// wire bytes (zero heap allocation and zero reload on repeat queries across up to 16 concurrent
 /// columns per worker thread) and run `f(table_id, &symbol_table)`. Sections exceeding
 /// [`SYMBOL_WIRE_TLS_BYTES_MAX`] (128 KiB) bypass TLS retention and pass `None`.
@@ -2001,57 +2001,6 @@ impl FramedPage<'_> {
 }
 
 impl FrsePage<'_> {
-    fn row_matches_at(
-        self,
-        row_id: u32,
-        pred: impl FnOnce(&[u8]) -> bool,
-    ) -> Result<bool, FrseError> {
-        with_decode_scratch(|buf| {
-            super::decode::PageDecoder::new(self).row(row_id, buf)?;
-            Ok(pred(buf.as_slice()))
-        })
-    }
-
-    /// Return `true` iff at least one entry in this `SORTED_UNIQUE` `Framed` dictionary page falls
-    /// within `(lower, upper)`.
-    pub(super) fn sorted_range_overlaps(
-        self,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-    ) -> Result<bool, FrseError> {
-        let count = self.row_count();
-        if count == 0 || is_empty_range(lower, upper) {
-            return Ok(false);
-        }
-        let lo = match lower {
-            Bound::Unbounded => 0,
-            Bound::Included(k) => self.sorted_partition_point_lt(k)?,
-            Bound::Excluded(k) => self.sorted_partition_point_le(k)?,
-        };
-        if lo >= count {
-            return Ok(false);
-        }
-        match upper {
-            Bound::Unbounded => Ok(true),
-            Bound::Included(hi) => self.row_matches_at(lo, |row| row <= hi),
-            Bound::Excluded(hi) => self.row_matches_at(lo, |row| row < hi),
-        }
-    }
-
-    /// Return `true` iff at least one entry in this `SORTED_UNIQUE` `Framed` dictionary page
-    /// starts with `prefix`.
-    pub(super) fn sorted_prefix_overlaps(self, prefix: &[u8]) -> Result<bool, FrseError> {
-        let count = self.row_count();
-        if count == 0 || prefix.is_empty() {
-            return Ok(count != 0);
-        }
-        let pos = self.sorted_partition_point_lt(prefix)?;
-        if pos >= count {
-            return Ok(false);
-        }
-        self.row_matches_at(pos, |row| row.starts_with(prefix))
-    }
-
     /// First index `i` in `0..=dict_count` with `entry[i] >= target` (strictly sorted unique).
     #[inline]
     pub(super) fn sorted_partition_point_lt(self, target: &[u8]) -> Result<u32, FrseError> {

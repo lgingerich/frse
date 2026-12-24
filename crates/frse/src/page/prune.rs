@@ -6,7 +6,9 @@ use std::ops::{Bound, ControlFlow};
 use super::decode::PageDecoder;
 use super::layout::ResidualLayout;
 use super::pattern::eval_like_prune;
-use super::repr::{FramedPage, FrsePage, PageKind, ParsedRadixMeta, WholeDictPage};
+use super::repr::{
+    FramedPage, FrsePage, PageKind, ParsedRadixMeta, WholeDictPage, with_decode_scratch,
+};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
 use crate::util::bytes::{ByteMask, is_empty_range, strip_prefix_from_bounds};
@@ -79,10 +81,7 @@ impl<'a> PagePruner<'a> {
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
                 wd.dict_count() > 0
-                    && wd
-                        .dict_page()
-                        .sorted_range_overlaps(lower, upper)
-                        .unwrap_or(true)
+                    && sorted_range_overlaps(wd.dict_page(), lower, upper).unwrap_or(true)
             }
             PageKind::Constant(cp) => bounds_overlap_min_max(lower, upper, cp.value(), cp.value()),
             PageKind::Framed(fp) if matches!(fp.layout.residuals, ResidualLayout::Empty) => {
@@ -98,11 +97,7 @@ impl<'a> PagePruner<'a> {
         self.prune_bytes(
             prefix,
             true,
-            |wd| {
-                wd.dict_page()
-                    .sorted_prefix_overlaps(prefix)
-                    .unwrap_or(true)
-            },
+            |wd| sorted_prefix_overlaps(wd.dict_page(), prefix).unwrap_or(true),
             |val| val.starts_with(prefix),
             |fp| framed_might_match(fp, prefix, true),
         )
@@ -158,6 +153,56 @@ impl<'a> PagePruner<'a> {
             },
         )
     }
+}
+
+fn row_matches_at(
+    page: FrsePage<'_>,
+    row_id: u32,
+    pred: impl FnOnce(&[u8]) -> bool,
+) -> Result<bool, crate::errors::FrseError> {
+    with_decode_scratch(|buf| {
+        PageDecoder::new(page).row(row_id, buf)?;
+        Ok(pred(buf.as_slice()))
+    })
+}
+
+fn sorted_range_overlaps(
+    page: FrsePage<'_>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<bool, crate::errors::FrseError> {
+    let count = page.row_count();
+    if count == 0 || is_empty_range(lower, upper) {
+        return Ok(false);
+    }
+    let lo = match lower {
+        Bound::Unbounded => 0,
+        Bound::Included(k) => page.sorted_partition_point_lt(k)?,
+        Bound::Excluded(k) => page.sorted_partition_point_le(k)?,
+    };
+    if lo >= count {
+        return Ok(false);
+    }
+    match upper {
+        Bound::Unbounded => Ok(true),
+        Bound::Included(hi) => row_matches_at(page, lo, |row| row <= hi),
+        Bound::Excluded(hi) => row_matches_at(page, lo, |row| row < hi),
+    }
+}
+
+fn sorted_prefix_overlaps(
+    page: FrsePage<'_>,
+    prefix: &[u8],
+) -> Result<bool, crate::errors::FrseError> {
+    let count = page.row_count();
+    if count == 0 || prefix.is_empty() {
+        return Ok(count != 0);
+    }
+    let pos = page.sorted_partition_point_lt(prefix)?;
+    if pos >= count {
+        return Ok(false);
+    }
+    row_matches_at(page, pos, |row| row.starts_with(prefix))
 }
 
 #[inline(always)]

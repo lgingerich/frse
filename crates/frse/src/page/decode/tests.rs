@@ -853,7 +853,7 @@ fn non_monotonic_row_lens_mask_returns_corrupt_block() {
 }
 
 fn assert_pinned_range_and_bulk_parity(label: &str, page: crate::FrsePage<'_>) {
-    let pinned = page.into_pinned().expect("into_pinned");
+    let pinned = page.decode();
     let dec = page.decode();
     let n = page.row_count();
 
@@ -907,7 +907,7 @@ fn assert_pinned_range_and_bulk_parity(label: &str, page: crate::FrsePage<'_>) {
 fn assert_pinned_ra_and_indices_parity(label: &str, page: crate::FrsePage<'_>) {
     use crate::FrseError;
 
-    let pinned = page.into_pinned().expect("into_pinned");
+    let pinned = page.decode();
     let dec = page.decode();
     let n = page.row_count();
 
@@ -1061,7 +1061,7 @@ fn pinned_page_matches_page_decoder_on_constant_and_folded_validity() {
     assert!(const_null_buf.as_page().layout.header().is_constant());
     assert!(const_null_buf.as_page().layout.header().folded_validity());
     for page in [const_buf.as_page(), const_null_buf.as_page()] {
-        let pinned = page.into_pinned().expect("pin");
+        let pinned = page.decode();
         let (mut d1, mut o1, mut d2, mut o2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         page.decode().all(&mut d1, &mut o1);
         pinned.all(&mut d2, &mut o2);

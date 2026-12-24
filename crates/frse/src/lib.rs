@@ -101,7 +101,7 @@ pub use errors::FrseError;
 #[doc(hidden)]
 pub use page::{AnchorMode, ResidualMode};
 pub use page::{
-    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage, FrsePinnedPage,
-    PageDecoder, PageFilter, PagePruner, PageRows, SizeEstimate, WholeDictView,
+    DecodeOptions, EncodeInput, FrseBuf, FrseCodec, FrseEncoder, FrsePage, PageDecoder, PageFilter,
+    PagePruner, PageRows, SizeEstimate, WholeDictView,
 };
 pub use util::input::ColumnOffset;

@@ -24,7 +24,7 @@
 //! │   bit   7      FLAG_HAS_EXCEPTIONS           (1 = [6] EXCEPTIONS, Radix)    │
 //! │   bit   8      FLAG_ALL_ASCII                (1 = all valid bytes <= 0x7F)  │
 //! │   bit   9      FLAG_HAS_CHECKSUM             (1 = trailing 4B LE CRC32C)    │
-//! │   bit   10     FLAG_HAS_CONST_PREFIX         (1 = [3] CONST_PREFIX, Framed) │
+//! │   bit   10     FLAG_HAS_CONST_PREFIX         (1 = [7] CONST_PREFIX, Framed) │
 //! │   bit   11     FLAG_SORTED_UNIQUE            (1 = strictly sorted, Framed)  │
 //! │   bit   12     FLAG_CONSTANT                 (1 = zero-ID constant page)    │
 //! │   bit   13     FLAG_CONST_PREFIX_ALLOWS_EMPTY (only with HAS_CONST_PREFIX)  │
@@ -523,7 +523,7 @@ pub(super) enum ValidatedLayout {
         dict_layout: FramedLayout,
         ids: SectionSpan,
     },
-    /// Zero-ID constant page (`FLAG_CONSTANT`): every valid row equals `value` (`[3] CONST_PREFIX`),
+    /// Zero-ID constant page (`FLAG_CONSTANT`): every valid row equals `value` (`[7] CONST_PREFIX`),
     /// every NULL row (from optional `[0] VALIDITY`) is `NULL`.
     Constant {
         header: BlockHeader,

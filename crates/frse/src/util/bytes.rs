@@ -15,6 +15,27 @@ use crate::util::{narrow, u64_to_usize};
 /// so hash tables take their slot index from the top bits.
 pub(crate) const FIBONACCI_HASH_MULTIPLIER: u32 = 0x9E37_79B1;
 
+/// Repeat `entry` `count` times into `dst[..entry.len() * count]` via `O(log count)` doubling.
+#[inline]
+pub(crate) fn fill_repeated_bytes(entry: &[u8], dst: &mut [u8], count: usize) {
+    let len = entry.len();
+    let total = len * count;
+    if total == 0 {
+        return;
+    }
+    if len == 1 {
+        dst[..total].fill(entry[0]);
+        return;
+    }
+    dst[..len].copy_from_slice(entry);
+    let mut filled = len;
+    while filled < total {
+        let step = filled.min(total - filled);
+        dst.copy_within(0..step, filled);
+        filled += step;
+    }
+}
+
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
 #[must_use]

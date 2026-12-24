@@ -2,7 +2,7 @@ use std::ops::Bound;
 
 use crate::{bit_is_set, build_validity};
 use frse::{
-    CodecConfig, DecodeOptions, EncodeInput, FrseCodec, FrseEncoder, FrsePage, FrsePinnedPage,
+    CodecConfig, DecodeOptions, EncodeInput, FrseCodec, FrseEncoder, FrsePage, PageDecoder,
 };
 use proptest::prelude::*;
 
@@ -435,7 +435,7 @@ fn arbitrary_like_pattern() -> impl Strategy<Value = Vec<u8>> {
 }
 
 fn check_pinned_parity(
-    pinned: &FrsePinnedPage<'_>,
+    pinned: &PageDecoder<'_>,
     expected_col: &[Option<Vec<u8>>],
     range: std::ops::Range<u32>,
     indices: &[u32],
@@ -674,7 +674,7 @@ proptest! {
             (0..0, Vec::new())
         };
 
-        let pinned = roundtrip.into_pinned().unwrap();
+        let pinned = roundtrip.decode();
         check_pinned_parity(&pinned, &expected_col, sub_range.clone(), &indices)?;
 
         if num_rows > 0 {
@@ -964,7 +964,7 @@ proptest! {
     #[test]
     fn arbitrary_untrusted_bytes_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
         if let Ok(page) = FrsePage::open(&data, &DecodeOptions::default()) {
-            let _ = page.into_pinned();
+            let _ = page.decode();
         }
         if let Ok(page) = FrsePage::open_trusted(&data) {
             let _ = page.verify_checksum();

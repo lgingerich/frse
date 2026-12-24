@@ -63,6 +63,13 @@ pub(super) fn scan_fixed_stride_eq_groups(
             scan_fixed_stride_groups_with::<16>(scan, ctx, 16, out, |s| {
                 u128::from_ne_bytes(*s.first_chunk::<16>().expect("row len == 16")) == head
             });
+        } else if step == 32 {
+            let tail = u128::from_ne_bytes(*packed[16..].first_chunk::<16>().expect("len == 32"));
+            scan_fixed_stride_groups_with::<32>(scan, ctx, 32, out, |s| {
+                u128::from_ne_bytes(*s.first_chunk::<16>().expect("row len == 32")) == head
+                    && u128::from_ne_bytes(*s[16..].first_chunk::<16>().expect("row len == 32"))
+                        == tail
+            });
         } else if step <= 32 {
             let tail_off = step - 16;
             let tail =

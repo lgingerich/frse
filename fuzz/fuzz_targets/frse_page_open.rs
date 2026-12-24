@@ -62,12 +62,9 @@ fuzz_target!(|data: &[u8]| {
         let _ = page.decode().all_views(0, &mut vdata, &mut views);
         assert_eq!(views.len(), num_rows as usize);
 
-        // Pinned decoder must open without error on any validated page.
-        let pinned = page
-            .into_pinned()
-            .expect("validated page must open into_pinned");
-        pinned.all(&mut decoded_data, &mut decoded_offsets);
-        let _ = pinned.all_views(0, &mut vdata, &mut views);
+        let dec = page.decode();
+        dec.all(&mut decoded_data, &mut decoded_offsets);
+        let _ = dec.all_views(0, &mut vdata, &mut views);
 
         if let Some(wd) = page.whole_dictionary() {
             let mut ids = vec![0u32; num_rows as usize];

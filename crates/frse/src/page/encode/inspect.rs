@@ -155,7 +155,7 @@ impl AnchorSample<'_> {
         .min(self.valid_count())
     }
 
-    /// Estimated full-block `[4] ROW_LENS` (`IndexedPackedU32`) wire length (zero allocations).
+    /// Estimated full-block `[1] ROW_LENS` (`IndexedPackedU32`) wire length (zero allocations).
     #[inline]
     pub(super) fn estimated_row_lens_wire(&self) -> usize {
         let lens = wire_cost::MappedLens(&self.sample_slots, |&(valid, row)| {
@@ -169,8 +169,8 @@ impl AnchorSample<'_> {
         )
     }
 
-    /// Estimated full-block `MiniBlockIds` wire length using sampled 64-row constant runs and
-    /// Boyer-Moore sparse exception rates (capturing sorted runs and clustered NULLs).
+    /// Estimated full-block `MiniBlockIds` wire length using sampled 64-row constant runs
+    /// (capturing sorted runs and clustered NULLs).
     pub(super) fn estimate_whole_dict_ids_wire(&self, distinct_estimate: usize) -> usize {
         let total_groups = self.row_count().div_ceil(CHUNK_ROWS);
         let active_groups = self.active_group_count();
@@ -655,9 +655,7 @@ impl<'a> SampledChunks<'a> {
     }
 }
 
-/// Classify one non-empty chunk via Boyer-Moore majority vote: increments `*constant_chunks`
-/// when every element equals the first, otherwise pushes the fraction differing from the
-/// majority candidate into `exception_rates`.
+/// True iff the 64-row group `group_idx` contains at least one valid row.
 #[inline]
 fn group_has_valid<'a>(rows: &dyn RowSource<'a>, bitmap: Option<&[u8]>, group_idx: usize) -> bool {
     if bitmap.is_some() {

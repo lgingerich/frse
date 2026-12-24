@@ -132,6 +132,11 @@ impl<'a> RowLzPayloadView<'a> {
         })
     }
 
+    #[inline(always)]
+    pub(crate) const fn is_stream_empty(&self) -> bool {
+        self.stream.is_empty()
+    }
+
     /// Unpack compressed row lengths for 64-row group `group_index` into cumulative stream byte
     /// offsets `comp_offs[0..=glen]`, returning `glen`.
     #[inline]

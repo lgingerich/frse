@@ -226,8 +226,13 @@ impl<'a> EncodeInput<'a> {
 pub struct FrseEncoder {
     config: CodecConfig,
     scratch: PageEncodeScratch,
-    symbol_cache_enabled: bool,
-    symbol_cache: Option<Box<CachedSymbolTable>>,
+    symbol_cache: SymbolCacheState,
+}
+
+#[derive(Debug)]
+enum SymbolCacheState {
+    Disabled,
+    Enabled(Option<Box<CachedSymbolTable>>),
 }
 
 impl Default for FrseEncoder {
@@ -282,8 +287,7 @@ impl FrseEncoder {
         Self {
             config,
             scratch: PageEncodeScratch::default(),
-            symbol_cache_enabled: true,
-            symbol_cache: None,
+            symbol_cache: SymbolCacheState::Enabled(None),
         }
     }
 
@@ -294,10 +298,11 @@ impl FrseEncoder {
     #[inline]
     #[must_use]
     pub fn with_symbol_cache(mut self, enabled: bool) -> Self {
-        self.symbol_cache_enabled = enabled;
-        if !enabled {
-            self.symbol_cache = None;
-        }
+        self.symbol_cache = match (enabled, self.symbol_cache) {
+            (false, _) => SymbolCacheState::Disabled,
+            (true, SymbolCacheState::Enabled(c)) => SymbolCacheState::Enabled(c),
+            (true, SymbolCacheState::Disabled) => SymbolCacheState::Enabled(None),
+        };
         self
     }
 
@@ -306,14 +311,16 @@ impl FrseEncoder {
     /// Call this between unrelated columns when pooling one `FrseEncoder` on a worker thread.
     #[inline]
     pub fn reset_cache(&mut self) {
-        self.symbol_cache = None;
+        if let SymbolCacheState::Enabled(slot) = &mut self.symbol_cache {
+            *slot = None;
+        }
     }
 
     /// Return whether cross-page in-memory `SymbolTable` caching is enabled.
     #[inline]
     #[must_use]
     pub const fn symbol_cache_enabled(&self) -> bool {
-        self.symbol_cache_enabled
+        matches!(self.symbol_cache, SymbolCacheState::Enabled(_))
     }
 
     /// Return the active [`CodecConfig`].
@@ -367,6 +374,7 @@ impl FrseEncoder {
             &rows_source,
             &self.config,
             &mut self.scratch,
+            |r, c, s, out| encode_source_into(r, c, s, None, out),
         )))
     }
 
@@ -375,7 +383,10 @@ impl FrseEncoder {
         input: EncodeInput<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
-        let symbol_cache = self.symbol_cache_enabled.then_some(&mut self.symbol_cache);
+        let symbol_cache = match &mut self.symbol_cache {
+            SymbolCacheState::Enabled(slot) => Some(slot),
+            SymbolCacheState::Disabled => None,
+        };
         dispatch_encode_input!(input, |rows_source| encode_source_into(
             &rows_source,
             &self.config,

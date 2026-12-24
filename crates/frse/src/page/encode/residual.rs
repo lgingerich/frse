@@ -57,10 +57,10 @@ pub(super) struct RawResidualSpec {
     pub(super) group_offsets: bool,
 }
 
-/// Pre-discovered Radix candidate forwarded from Tier 1 or deferred across `Symbol` training so
-/// every `SkeletonNibble16` / `Nibble16` / `Radix64` path shares one sizing, counting, and
-/// emission pipeline.
-pub(super) enum PrebuiltRadix {
+/// Pre-discovered Radix candidate forwarded from fast-path discovery or deferred across `Symbol`
+/// training so every `SkeletonNibble16` / `Nibble16` / `Radix64` path shares one sizing,
+/// counting, and emission pipeline.
+enum PrebuiltRadix {
     Radix4(Radix4Candidate),
     Radix64(Radix64Candidate),
 }
@@ -107,7 +107,6 @@ impl PreparedRadix {
         candidate: PrebuiltRadix,
         rows: &dyn RowSource<'a>,
         budget: RadixBudget,
-        trust_all_fit: bool,
     ) -> Option<Self> {
         let total_raw = u64_to_usize(budget.total_bytes);
         let ceiling = u64_to_usize(budget.ceiling_bytes);
@@ -138,7 +137,7 @@ impl PreparedRadix {
                     sizes: mk_sizes(min_payload, meta),
                     kind: PreparedRadixKind::Nibble16 {
                         alphabet,
-                        assert_no_exceptions: trust_all_fit && all_fit,
+                        assert_no_exceptions: all_fit,
                     },
                 })
             }
@@ -338,7 +337,7 @@ pub(super) fn emit_or_defer_radix_step<'a>(
             extra_meta_bytes: budget.extra_meta_bytes,
         })));
     }
-    let Some(prepared) = PreparedRadix::prepare(candidate, residuals, budget, true) else {
+    let Some(prepared) = PreparedRadix::prepare(candidate, residuals, budget) else {
         return Ok(FastResidual::Deferred(None));
     };
     Ok(match prepared.emit_into(residuals, None, builder)? {
@@ -387,7 +386,7 @@ pub(super) fn emit_fast_residual_into<'a>(
 /// `rollback_cp` is `Some`, or `raw_wire` when `None`), staging into `stage_buf` when a prior
 /// branch is live so rollback happens only on a confirmed win.
 #[inline(never)]
-pub(super) fn try_emit_deferred_radix_into<'a>(
+fn try_emit_deferred_radix_into<'a>(
     residuals: &dyn RowSource<'a>,
     (total_residual_bytes, ceiling): (usize, usize),
     deferred_radix: DeferredRadix,
@@ -400,8 +399,7 @@ pub(super) fn try_emit_deferred_radix_into<'a>(
         ceiling_bytes: ceiling as u64,
         extra_meta_bytes: deferred_radix.extra_meta_bytes,
     };
-    let Some(prepared) = PreparedRadix::prepare(deferred_radix.candidate, residuals, budget, true)
-    else {
+    let Some(prepared) = PreparedRadix::prepare(deferred_radix.candidate, residuals, budget) else {
         return Ok(None);
     };
     let result = prepared.emit_into(
@@ -458,10 +456,10 @@ impl CachedSymbolTable {
 /// Deferred cache-population metadata kept until `DeferredRadix` and `RowLz` finish competing.
 struct PendingSymbolCache {
     symbol_table: Arc<SymbolTable>,
-    sym_start: usize,
-    sym_len: usize,
-    combined_wire: usize,
-    raw_bytes: usize,
+    sym_start: u64,
+    sym_len: u64,
+    combined_wire: u64,
+    raw_bytes: u64,
 }
 
 /// Mutable Stage 2 symbol-encoding context carrying trainer scratch and optional in-memory cache.
@@ -716,10 +714,10 @@ impl SymbolEmitCtx<'_> {
             let pending = (self.cache.is_some() && total_residual_bytes >= CACHED_SYMBOL_MIN_BYTES)
                 .then_some(PendingSymbolCache {
                     symbol_table,
-                    sym_start,
-                    sym_len,
-                    combined_wire,
-                    raw_bytes: total_residual_bytes,
+                    sym_start: sym_start as u64,
+                    sym_len: sym_len as u64,
+                    combined_wire: combined_wire as u64,
+                    raw_bytes: total_residual_bytes as u64,
                 });
             return Ok(Some((combined_wire, ascii, pending)));
         }
@@ -783,11 +781,12 @@ impl SymbolEmitCtx<'_> {
         }
         if let Some((_, all_ascii, pending)) = symbol_emitted {
             if let (Some(p), Some(slot)) = (pending, self.cache.as_deref_mut()) {
+                let (s, l) = (u64_to_usize(p.sym_start), u64_to_usize(p.sym_len));
                 *slot = Some(Box::new(CachedSymbolTable {
                     encoder: PreparedSymbolEncoder::from_table(p.symbol_table),
-                    table_wire: builder.buf()[p.sym_start..p.sym_start + p.sym_len].to_vec(),
-                    baseline_total_wire: p.combined_wire as u64,
-                    baseline_raw_bytes: p.raw_bytes as u64,
+                    table_wire: builder.buf()[s..s + l].to_vec(),
+                    baseline_total_wire: p.combined_wire,
+                    baseline_raw_bytes: p.raw_bytes,
                 }));
             }
             return Ok(EmittedResidual::new(ResidualMode::Symbol, false, all_ascii));
@@ -801,18 +800,16 @@ const ROW_LZ_MIN_TOTAL_BYTES: usize = 8 * 1024;
 /// Minimum average non-null row residual length (or sampled row length >= 256 B) to attempt `RowLz`.
 const ROW_LZ_MIN_AVG_LEN: usize = 96;
 const ROW_LZ_LONG_ROW_TRIGGER: usize = 256;
-pub(super) const ROW_LZ_DICT_MAX_BUDGET: usize = 24 * 1024;
+const ROW_LZ_DICT_MAX_BUDGET: usize = 24 * 1024;
 /// Minimum compression saving required for `RowLz` to replace an already-accepted `Symbol` branch
 /// (`5%`), preserving `Symbol`'s faster SIMD decode when ratio is within noise while still letting
 /// `RowLz` replace `Raw` at `0%` margin.
-pub(super) const ROW_LZ_OVER_SYMBOL_MAX_PCT: usize = 95;
+const ROW_LZ_OVER_SYMBOL_MAX_PCT: usize = 95;
 
-/// Single-source-of-truth eligibility predicate for `ResidualMode::RowLz`, shared by both
-/// Stage-2 emission and `FrseEncoder::estimate`.
+/// Eligibility predicate for `ResidualMode::RowLz`.
 #[inline]
-pub(super) fn row_lz_admits_rows<'a>(
+fn row_lz_admits_rows<'a>(
     rows: &dyn RowSource<'a>,
-    cp_len: usize,
     total_residual_bytes: usize,
     valid_rows: usize,
 ) -> bool {
@@ -825,12 +822,12 @@ pub(super) fn row_lz_admits_rows<'a>(
     let step = (rows.len() / 16).max(1);
     (0..rows.len()).step_by(step).take(16).any(|idx| {
         rows.row_opt(idx)
-            .is_some_and(|row| row.len().saturating_sub(cp_len) >= ROW_LZ_LONG_ROW_TRIGGER)
+            .is_some_and(|row| row.len() >= ROW_LZ_LONG_ROW_TRIGGER)
     })
 }
 
 /// Try encoding `residuals` with preset-dictionary `RowLz`, replacing any prior emitted `Symbol`
-/// branch (`rollback_cp`) iff the exact `[7] RESIDUALS` wire length beats `ceiling` by at least
+/// branch (`rollback_cp`) iff the exact `[5] RESIDUALS` wire length beats `ceiling` by at least
 /// `100 - ROW_LZ_OVER_SYMBOL_MAX_PCT` (or strictly beats `Raw` when `rollback_cp` is `None`).
 #[inline(never)]
 fn try_emit_row_lz_into<'a>(
@@ -848,9 +845,7 @@ fn try_emit_row_lz_into<'a>(
     }
     .min(u32::MAX as usize);
     let valid_rows = residuals.len().saturating_sub(residuals.null_count());
-    if !row_lz_admits_rows(residuals, 0, total_residual_bytes, valid_rows)
-        || effective_ceiling <= 16
-    {
+    if !row_lz_admits_rows(residuals, total_residual_bytes, valid_rows) || effective_ceiling <= 16 {
         return Ok(None);
     }
     let result = try_emit_row_lz_into_inner(
@@ -1534,7 +1529,6 @@ mod tests {
                     PrebuiltRadix::Radix64(cand),
                     &src,
                     RadixBudget::new(16_384 * 3, 16_384 * 3, 0),
-                    false,
                 )
                 .is_none(),
                 "3B_base64_16k must be rejected by exact sum(L/4) floor"
@@ -1595,7 +1589,6 @@ mod tests {
             PrebuiltRadix::Radix4(cand),
             &src,
             RadixBudget::new(total_raw_bytes, usize::MAX, 0),
-            false,
         )
         .expect("expected SkeletonNibble16 candidate")
         else {

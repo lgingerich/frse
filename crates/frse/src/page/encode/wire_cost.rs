@@ -224,8 +224,8 @@ pub(super) fn estimate_mini_block_ids_wire(
             * (packed_group_bytes(row_count.min(MINI_BLOCK_ROWS), bit_width) as f64))
             .round(),
     );
-    // bit_width <= 15 guarantees dict_count <= 32_768 <= MINI_CONST_U16_MAX_DICT (0xFFFE).
-    let const_stride = if bit_width <= 15 { 2 } else { 4 };
+    // bit_width <= 14 guarantees dict_count <= 16_384 <= MINI_CONST_U16_MAX_DICT (0x7FFE).
+    let const_stride = if bit_width <= 14 { 2 } else { 4 };
     let off_stride = if packed_estimate == 0 {
         0
     } else if packed_estimate <= usize::from(u16::MAX) {
@@ -241,14 +241,14 @@ pub(super) fn estimate_mini_block_ids_wire(
 // ================================================================================================
 
 /// Exact wire bytes of the per-group `u32` offset directory (`4 * ceil(row_count / 64)`)
-/// stored at the start of `[7] RESIDUALS` for `Radix` modes.
+/// stored at the start of `[5] RESIDUALS` for `Radix` modes.
 #[inline]
 #[must_use]
 pub(super) const fn group_offsets_wire_len(row_count: usize) -> usize {
     row_count.div_ceil(PACKED_GROUP_SIZE) * size_of::<u32>()
 }
 
-/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Raw`.
+/// Exact wire bytes of `[5] RESIDUALS` for `ResidualMode::Raw`.
 ///
 /// When `has_group_offsets` is true (`const_prefix` combined with zero-length NULL/empty rows)
 /// and `total_residual_bytes > 0`, a `4 * ceil(row_count / 64)`-byte per-group offset directory
@@ -269,7 +269,7 @@ pub(super) const fn raw_residual_wire_len(
     }
 }
 
-/// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::RowLz`:
+/// Exact wire bytes of `[5] RESIDUALS` for `ResidualMode::RowLz`:
 /// `dict_len (2) + dict_bytes + stream_len (4) + stream_bytes + offsets_wire_len`.
 #[inline]
 #[must_use]

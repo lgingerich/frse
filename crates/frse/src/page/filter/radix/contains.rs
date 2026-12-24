@@ -7,8 +7,8 @@ use super::fixed_stride::{
 };
 use super::{alphabet_covers_ci, fill_cp_res_lens, fold_alphabet_needle};
 use crate::codecs::radix::{
-    NibbleNeedleSimd, NibbleSimdRegisters, Radix64NeedleSimd, Radix64SimdRegisters,
-    SkeletonContainsPlan, decode_nibble16_simd, decode_radix64_simd,
+    NibbleNeedleSimd, NibbleSimdRegisters, RADIX_WIRE_TAIL_PAD, Radix64NeedleSimd,
+    Radix64SimdRegisters, SkeletonContainsPlan, decode_nibble16_simd, decode_radix64_simd,
 };
 use crate::errors::FrseError;
 use crate::page::filter::scan::{
@@ -249,21 +249,33 @@ impl FramedScan<'_> {
                     return;
                 }
             }
-            self.scan_radix_simd_contains_tiled(ctx, lens, (clean_const, min_len), finder, out);
+            self.scan_radix_simd_contains_tiled(
+                (ctx, lens),
+                (clean_const, min_len),
+                (target.len() >= 3).then_some(target),
+                finder,
+                out,
+            );
         } else if ci_covered {
             let finder = PreparedSubstring::<true>::new(needle);
             if clean_const.is_some_and(|(res_len, _)| res_len < needle.len()) {
                 return;
             }
-            self.scan_radix_simd_contains_tiled(ctx, lens, (clean_const, min_len), finder, out);
+            self.scan_radix_simd_contains_tiled(
+                (ctx, lens),
+                (clean_const, min_len),
+                None,
+                finder,
+                out,
+            );
         }
     }
 
     fn scan_radix_simd_contains_tiled<const CI: bool>(
         self,
-        ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
+        (ctx, lens): (RadixGroupCtx<'_>, IndexedPackedU32<'_>),
         (const_len, min_len): (Option<(usize, usize)>, u32),
+        packed_prefilter_target: Option<&[u8]>,
         finder: PreparedSubstring<'_, CI>,
         out: &mut [u64],
     ) {
@@ -276,11 +288,16 @@ impl FramedScan<'_> {
                     match ctx.meta {
                         ParsedRadixMeta::Nibble16 { alphabet } => {
                             let regs = NibbleSimdRegisters::load(simd, alphabet);
+                            let pat = packed_prefilter_target
+                                .map(|t| NibbleNeedleSimd::prepare(simd, t, alphabet));
                             self.scan_radix_tiled_with(
-                                ctx,
-                                lens,
+                                (ctx, lens),
                                 (const_len, min_len),
                                 group_buf,
+                                |slice| {
+                                    pat.as_ref()
+                                        .is_none_or(|p| p.find_candidate_byte(simd, slice).is_some())
+                                },
                                 |ps, _pe, rlen, dst| {
                                     decode_nibble16_simd(simd, &payload[ps..], rlen, regs, dst);
                                 },
@@ -290,11 +307,16 @@ impl FramedScan<'_> {
                         }
                         ParsedRadixMeta::Radix64 { alphabet } => {
                             let regs = Radix64SimdRegisters::load(simd, alphabet);
+                            let pat = packed_prefilter_target
+                                .map(|t| Radix64NeedleSimd::prepare(simd, t, alphabet));
                             self.scan_radix_tiled_with(
-                                ctx,
-                                lens,
+                                (ctx, lens),
                                 (const_len, min_len),
                                 group_buf,
+                                |slice| {
+                                    pat.as_ref()
+                                        .is_none_or(|p| p.find_candidate_byte(simd, slice).is_some())
+                                },
                                 |ps, pe, rlen, dst| {
                                     decode_radix64_simd(payload, ps..pe, rlen, regs, alphabet, dst);
                                 },
@@ -318,22 +340,23 @@ impl FramedScan<'_> {
     )]
     fn scan_radix_tiled_with(
         self,
-        ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
+        (ctx, lens): (RadixGroupCtx<'_>, IndexedPackedU32<'_>),
         (const_len, min_len): (Option<(usize, usize)>, u32),
         group_buf: &mut Vec<u8>,
+        may_match_packed: impl Fn(&[u8]) -> bool,
         mut decode_row: impl FnMut(usize, usize, usize, &mut [u8]),
         mut find_next: impl FnMut(&[u8]) -> Option<usize>,
         out: &mut [u64],
     ) {
         let mut row_spans = [(0u8, 0usize, 0usize); PACKED_GROUP_SIZE];
-        let min_len_usize = min_len as usize;
-        let len_range = LenRange::at_least_u32(min_len);
-        let (mut rlen_buf, mut res_lens) = ([0u32; PACKED_GROUP_SIZE], [0u32; PACKED_GROUP_SIZE]);
-        let mut rspans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+        let (min_len_usize, len_range) = (min_len as usize, LenRange::at_least_u32(min_len));
+        let (group_count, payload) = (lens.group_count(), ctx.radix_view.payload);
+        let payload_body_end = payload.len().saturating_sub(RADIX_WIRE_TAIL_PAD);
         if let Some((res_len, _)) = const_len {
-            let need = PACKED_GROUP_SIZE * res_len + SIMD_SLOP;
-            group_buf.resize(group_buf.len().max(need), 0);
+            group_buf.resize(
+                group_buf.len().max(PACKED_GROUP_SIZE * res_len + SIMD_SLOP),
+                0,
+            );
         }
         for (g, out_word) in self.groups(out) {
             let active = self.active_word(g);
@@ -341,6 +364,14 @@ impl FramedScan<'_> {
                 continue;
             }
             let (mut count, mut total_len) = (0usize, 0usize);
+            let mut emit = |lane: usize, ps: usize, pe: usize, rlen: usize, buf: &mut [u8]| {
+                if ps < pe && may_match_packed(&payload[ps..pe]) {
+                    decode_row(ps, pe, rlen, &mut buf[total_len..]);
+                    row_spans[count] = (narrow(lane), total_len, total_len + rlen);
+                    count += 1;
+                    total_len += rlen;
+                }
+            };
             if let Some((res_len, step)) = const_len {
                 let base = ctx.radix_view.group_packed_offset(g);
                 let mut mask = active;
@@ -348,45 +379,68 @@ impl FramedScan<'_> {
                     let lane = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     let ps = base + lane * step;
-                    decode_row(ps, ps + step, res_len, &mut group_buf[total_len..]);
-                    row_spans[count] = (narrow(lane), total_len, total_len + res_len);
-                    count += 1;
-                    total_len += res_len;
+                    emit(lane, ps, ps + step, res_len, group_buf);
                 }
             } else {
+                let g_start = ctx.radix_view.group_packed_offset(g);
+                let g_end = if g + 1 < group_count {
+                    ctx.radix_view.group_packed_offset(g + 1)
+                } else {
+                    payload_body_end
+                };
                 let clean = active & !ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
-                if clean == 0 {
+                if clean == 0 || g_end <= g_start || !may_match_packed(&payload[g_start..g_end]) {
                     continue;
                 }
-                let glen = lens.unpack_group(g, &mut rlen_buf);
-                let lr = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
-                let mut mask = len_range.filter_active(clean, lr);
-                if mask == 0 {
-                    continue;
-                }
-                let need = lr[..glen].iter().map(|&l| l as usize).sum::<usize>() + SIMD_SLOP;
-                group_buf.resize(group_buf.len().max(need), 0);
-                ctx.compute_group_spans(g, lr, &mut rspans);
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let (ps, pe) = (rspans[lane].0 as usize, rspans[lane].1 as usize);
-                    if ps < pe {
-                        let rlen = lr[lane] as usize;
-                        decode_row(ps, pe, rlen, &mut group_buf[total_len..]);
-                        row_spans[count] = (narrow(lane), total_len, total_len + rlen);
-                        count += 1;
-                        total_len += rlen;
-                    }
-                }
+                Self::decode_var_radix_group(
+                    (ctx, lens, g, clean, len_range),
+                    group_buf,
+                    &mut emit,
+                );
             }
-            *out_word = scan_tiled_group_contains(
-                group_buf,
-                total_len,
-                min_len_usize,
-                &row_spans[..count],
-                &mut find_next,
-            );
+            if count > 0 {
+                *out_word = scan_tiled_group_contains(
+                    group_buf,
+                    total_len,
+                    min_len_usize,
+                    &row_spans[..count],
+                    &mut find_next,
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn decode_var_radix_group(
+        (ctx, lens, g, clean, len_range): (
+            RadixGroupCtx<'_>,
+            IndexedPackedU32<'_>,
+            usize,
+            u64,
+            LenRange,
+        ),
+        group_buf: &mut Vec<u8>,
+        emit: &mut impl FnMut(usize, usize, usize, usize, &mut [u8]),
+    ) {
+        let (mut rlen_buf, mut res_lens, mut rspans) = (
+            [0u32; PACKED_GROUP_SIZE],
+            [0u32; PACKED_GROUP_SIZE],
+            [(0u32, 0u32); PACKED_GROUP_SIZE],
+        );
+        let glen = lens.unpack_group(g, &mut rlen_buf);
+        let lr = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
+        let mut mask = len_range.filter_active(clean, lr);
+        if mask == 0 {
+            return;
+        }
+        let need = lr[..glen].iter().map(|&l| l as usize).sum::<usize>() + SIMD_SLOP;
+        group_buf.resize(group_buf.len().max(need), 0);
+        ctx.compute_group_spans(g, lr, &mut rspans);
+        while mask != 0 {
+            let lane = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (ps, pe) = (rspans[lane].0 as usize, rspans[lane].1 as usize);
+            emit(lane, ps, pe, lr[lane] as usize, group_buf);
         }
     }
 

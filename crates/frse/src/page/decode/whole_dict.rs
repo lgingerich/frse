@@ -3,6 +3,7 @@ use std::ops::Range;
 use super::{FlatDictSlice, PageDecoder, RangeOut, try_with_materialized_dict};
 use crate::codecs::mini_block::{IdRangeRun, MiniBlockIdsView};
 use crate::page::repr::WholeDictPage;
+use crate::util::bytes::fill_repeated_bytes;
 use crate::util::narrow;
 use crate::util::slop::SIMD_SLOP;
 
@@ -29,27 +30,6 @@ fn copy_flat_entry(
         output[dst..dst + len].copy_from_slice(&flat[start..start + len]);
     }
     write_off + narrow::<u32, _>(len)
-}
-
-/// Repeat `entry` `count` times into `dst[..entry.len() * count]` via `O(log count)` doubling.
-#[inline]
-pub(super) fn fill_repeated_bytes(entry: &[u8], dst: &mut [u8], count: usize) {
-    let len = entry.len();
-    let total = len * count;
-    if total == 0 {
-        return;
-    }
-    if len == 1 {
-        dst[..total].fill(entry[0]);
-        return;
-    }
-    dst[..len].copy_from_slice(entry);
-    let mut filled = len;
-    while filled < total {
-        let step = filled.min(total - filled);
-        dst.copy_within(0..step, filled);
-        filled += step;
-    }
 }
 
 #[inline(always)]
