@@ -245,24 +245,22 @@ impl FramedScan<'_> {
         }
         let raw_view = self.fp.raw_view(payload)?;
         let step = const_len as usize;
-        let norm = |row: &[u8]| {
-            let w = u64::from_le_bytes(*row.first_chunk::<8>().expect("step >= 8"));
-            if IGNORE_ASCII_CASE {
-                crate::util::bytes::ascii_lower_word(w)
-            } else {
-                w
-            }
-        };
         match set.build_fast8_prefilter() {
             Fast8Prefilter::Small(anchors) if step >= 8 => {
                 self.scan_raw_const_len(raw_view.data, step, out, &mut |row| {
-                    Fast8Prefilter::may_match_small(anchors, norm(row)) && set.contains_cold(row)
+                    Fast8Prefilter::may_match_small(
+                        anchors,
+                        super::needle_set::read_word8::<IGNORE_ASCII_CASE>(row),
+                    ) && set.contains_cold(row)
                 });
             }
             Fast8Prefilter::Bloom { words, mask } if step >= 8 => {
                 self.scan_raw_const_len(raw_view.data, step, out, &mut |row| {
-                    Fast8Prefilter::may_match_bloom(&words, mask, norm(row))
-                        && set.contains_cold(row)
+                    Fast8Prefilter::may_match_bloom(
+                        &words,
+                        mask,
+                        super::needle_set::read_word8::<IGNORE_ASCII_CASE>(row),
+                    ) && set.contains_cold(row)
                 });
             }
             _ => {
@@ -565,7 +563,7 @@ fn scan_in_direct_radix_const_len(
     packed_set: &PackedNeedleSet,
     out: &mut [u64],
 ) {
-    let read8 = |c: &[u8]| u64::from_le_bytes(*c.first_chunk::<8>().expect("step >= 8"));
+    let read8 = super::needle_set::read_word8::<false>;
     match (packed_set.prefilter(), step) {
         (Fast8Prefilter::Small(anchors), 16) => {
             let a = *anchors;
@@ -657,7 +655,10 @@ fn eval_in_direct_symbol_row_width<const IS_U8: bool, const IGNORE_ASCII_CASE: b
         if row_buf.len() < blen + pad {
             row_buf.resize(blen + pad, 0);
         }
-        let _ = table.decode_random_access_tokens(stream, toks, &mut row_buf[..blen + pad]);
+        let decoded = table.decode_random_access_tokens(stream, toks, &mut row_buf[..blen + pad]);
+        if decoded != blen {
+            return false;
+        }
         match uniq {
             Some(bn) => bytes_eq(&row_buf[..blen], bn, IGNORE_ASCII_CASE),
             None => set.contains_after_prefilter(&row_buf[..blen]),

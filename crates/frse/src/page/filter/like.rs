@@ -302,6 +302,12 @@ impl PageScan<'_> {
         let mut has_cand = false;
         let total_rows = (self.scope.end - self.scope.start) as usize;
         let mut prev_hits = self.scope.max_active_rows();
+        // On plain non-ASCII `Direct + Raw` pages, `SimdLikeMatcher` must walk UTF-8 codepoints for
+        // `_` wildcards, so chaining additional SIMD byte prefilters still pays off even below 1/32.
+        let raw_non_ascii = !self.page.is_ascii()
+            && matches!(fp.layout.residuals, ResidualLayout::Raw { .. })
+            && fp.layout.delta16_prefix_lens().is_none()
+            && fp.const_prefix().is_empty();
         let mut run_stage = |pf: &LikePreFilter,
                              hc: &mut bool,
                              ph: &mut usize|
@@ -322,10 +328,6 @@ impl PageScan<'_> {
             }
             std::mem::swap(cand, scratch);
             *hc = true;
-            let raw_non_ascii = !self.page.is_ascii()
-                && matches!(fp.layout.residuals, ResidualLayout::Raw { .. })
-                && fp.layout.delta16_prefix_lens().is_none()
-                && fp.const_prefix().is_empty();
             if (!raw_non_ascii && hits.saturating_mul(32) < total_rows)
                 || (matches!(pf, LikePreFilter::Contains(_)) && hits.saturating_mul(2) > *ph)
             {

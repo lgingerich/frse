@@ -321,3 +321,63 @@ impl FramedScan<'_> {
         self.filter_rows(out, LenRange::ANY, |row| fast.matches(row))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_range_head_matches_exact_bounds_across_extremes_and_lengths() {
+        let lo_zeros = [0u8; 8];
+        let lo_zeros_long = [0u8; 9];
+        let hi_ff = [0xFFu8; 8];
+        let hi_ff_long = [0xFFu8; 9];
+        let bounds: &[Bound<&[u8]>] = &[
+            Bound::Unbounded,
+            Bound::Included(b""),
+            Bound::Excluded(b""),
+            Bound::Included(b"abc"),
+            Bound::Excluded(b"abc"),
+            Bound::Included(b"abcdefgh"),
+            Bound::Excluded(b"abcdefgh"),
+            Bound::Included(b"abcdefgh_extra"),
+            Bound::Excluded(b"abcdefgh_extra"),
+            Bound::Included(&lo_zeros),
+            Bound::Excluded(&lo_zeros),
+            Bound::Excluded(&lo_zeros_long),
+            Bound::Included(&hi_ff),
+            Bound::Excluded(&hi_ff),
+            Bound::Included(&hi_ff_long),
+            Bound::Excluded(&hi_ff_long),
+        ];
+        let rows: &[&[u8]] = &[
+            b"",
+            b"\x00",
+            &lo_zeros,
+            &lo_zeros_long,
+            b"abc",
+            b"abc\x00",
+            b"abcdefgg",
+            b"abcdefgh",
+            b"abcdefgh\x00",
+            b"abcdefgh_extr`",
+            b"abcdefgh_extra",
+            b"abcdefgh_extrb",
+            b"abcdefgi",
+            &hi_ff,
+            &hi_ff_long,
+        ];
+        for &lo in bounds {
+            for &hi in bounds {
+                let fast = FastRangeHead::new(lo, hi);
+                for &row in rows {
+                    assert_eq!(
+                        fast.matches(row),
+                        matches_bounds(row, lo, hi),
+                        "lo={lo:?} hi={hi:?} row={row:?}"
+                    );
+                }
+            }
+        }
+    }
+}

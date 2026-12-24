@@ -20,8 +20,8 @@ pub(crate) use nfa::{NFA_PATTERN_LEN_MAX, NfaFilter};
 use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow, Range};
 
+use super::SymbolTable;
 use super::decode::read_u12_token;
-use super::{SymbolTable, SymbolWidth};
 use crate::codecs::{Verdict, eval_prefix_between, eval_prefix_starts_with, eval_suffix_ends_with};
 use crate::util::bytes::{lcp_len, lcp_len_case, slices_eq_case as short_slices_eq_case};
 use crate::util::{narrow, partition_point_usize};
@@ -298,7 +298,10 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        if !ignore_ascii_case && !suffix.is_empty() {
+        if suffix.is_empty() {
+            return self.fill_per_symbol(buffer, Verdict::Reject, |_| Verdict::Accept);
+        }
+        if !ignore_ascii_case {
             buffer.clear();
             buffer.resize(self.table_capacity(), Verdict::Reject);
             let slen = suffix.len();
@@ -582,7 +585,7 @@ impl SymbolTable {
             out,
             &active_covers[..active_count],
             (&pos_counts[..pattern_len], &pos_len1[..pattern_len]),
-            (any_start_symbol, self.width == SymbolWidth::U8),
+            any_start_symbol,
         );
     }
 }
@@ -600,32 +603,25 @@ fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
     char_mask
 }
 
-/// Select the rarest pattern byte position across the dictionary (fewest covering anchor symbols
-/// within each SIMD tier, breaking ties against 1-byte fallback symbols which occur most often in
-/// the stream) and mark `ANCHOR_FLAG` in `start_flags`.
+/// Select the rarest pattern byte position across the dictionary (fewest covering anchor symbols,
+/// breaking ties against 1-byte fallback symbols which occur most often in the stream) and mark
+/// `ANCHOR_FLAG` in `start_flags`.
 fn populate_nfa_anchors(
     out: &mut NfaFilter,
     active_covers: &[(u16, u16)],
     (pos_counts, pos_len1): (&[u16], &[u16]),
-    (any_start_symbol, is_u8): (bool, bool),
+    any_start_symbol: bool,
 ) {
     let mut anchor_pos = 0usize;
     let mut min_count = u16::MAX;
-    let mut best_key = (u8::MAX, u16::MAX, u16::MAX);
+    let mut best_key = (u16::MAX, u16::MAX);
     for (k, (&count, &len1)) in pos_counts.iter().zip(pos_len1).enumerate() {
         if count == 0 {
             min_count = 0;
             anchor_pos = k;
             break;
         }
-        let tier = if count <= 4 {
-            0u8
-        } else if !is_u8 && count <= 22 {
-            1u8
-        } else {
-            2u8
-        };
-        let key = (tier, count, len1);
+        let key = (count, len1);
         if key < best_key {
             best_key = key;
             min_count = count;

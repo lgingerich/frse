@@ -867,7 +867,10 @@ impl<'a> FramedScan<'a> {
                 |s| &s.verdicts,
                 |vbuf| {
                     build_verdicts(table, vbuf);
-                    if all_reject_skip && vbuf.iter().all(|&v| v == Verdict::Reject) {
+                    if all_reject_skip
+                        && !vbuf.is_empty()
+                        && vbuf.iter().all(|&v| v == Verdict::Reject)
+                    {
                         return;
                     }
                     dispatch_symbol_verdict_table::<PROBE_LAST, TRACK_ZERO>(
@@ -966,6 +969,19 @@ fn dispatch_symbol_verdict_table<const PROBE_LAST: bool, const TRACK_ZERO: bool>
     out: &mut [u64],
     resolve: impl FnMut(usize, u64, &[u32; PACKED_GROUP_SIZE], &[usize; PACKED_GROUP_SIZE + 1]) -> u64,
 ) {
+    if vbuf.is_empty() {
+        if TRACK_ZERO {
+            dispatch_symbol_verdicts::<PROBE_LAST, TRACK_ZERO>(
+                scan,
+                (table, sym_view),
+                (len_filter, false),
+                out,
+                |_| (0, 0),
+                resolve,
+            );
+        }
+        return;
+    }
     match table.width() {
         SymbolWidth::U8 => {
             let v256 = vbuf

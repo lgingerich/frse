@@ -6,7 +6,7 @@ use crate::util::bytes::fast_slice_eq;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
-#[inline(never)]
+#[inline(always)]
 pub(in crate::page::filter) fn scan_fixed_stride_groups_with<const FIXED_STEP: usize>(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
@@ -416,6 +416,10 @@ fn try_scan_fixed_stride_skeleton_halves(
     pairs: &[(u128, u128)],
     out: &mut [u64],
 ) -> bool {
+    assert!(
+        (2..=4).contains(&pairs.len()),
+        "try_scan_fixed_stride_skeleton_halves expects 2..=4 pairs"
+    );
     let mut halves = [(false, 0u64, 0u64); 4];
     if !pairs
         .iter()
@@ -467,6 +471,9 @@ pub(super) fn scan_fixed_stride_skeleton_u128(
     pairs: &[(u128, u128)],
     out: &mut [u64],
 ) {
+    if pairs.is_empty() {
+        return;
+    }
     let load128 = |row: &[u8]| u128::from_le_bytes(*row.first_chunk::<16>().expect("step == 16"));
     let load64 =
         |row: &[u8], off: usize| u64::from_le_bytes(*row[off..].first_chunk::<8>().expect("len 8"));
@@ -519,4 +526,153 @@ pub(super) fn scan_fixed_stride_skeleton_u128(
         let w = load128(r);
         pairs.iter().any(|&(m, e)| (w & m) == e)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrseCodec;
+    use crate::page::filter::scan::FilterScope;
+    use crate::page::layout::ResidualMode;
+    use crate::page::repr::PageKind;
+
+    fn collect_bits(bitmap: &[u64], n: usize) -> Vec<bool> {
+        (0..n)
+            .map(|i| ((bitmap[i / 64] >> (i % 64)) & 1) != 0)
+            .collect()
+    }
+
+    #[test]
+    fn skeleton_u128_empty_pairs_emits_zero_matches() {
+        let owned: Vec<String> = (0..128u64)
+            .map(|i| {
+                format!(
+                    "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+                    i.wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF,
+                    (i * 17) & 0xFFFF,
+                    (i * 31) & 0x0FFF,
+                    (i * 13) & 0x0FFF,
+                    i.wrapping_mul(0xBF58_476D_1CE4) & 0xFFFF_FFFF_FFFF,
+                )
+            })
+            .collect();
+        let rows: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+        let buf = FrseCodec::default().encode(&rows).expect("encode skeleton");
+        let page = buf.as_page();
+        assert_eq!(page.residual_mode(), ResidualMode::SkeletonNibble16);
+        let PageKind::Framed(fp) = page.kind() else {
+            panic!("expected framed page");
+        };
+        let mut out = vec![0u64; 2];
+        fp.with_radix_ctx(|ctx| {
+            let scan = FramedScan {
+                fp,
+                scope: FilterScope {
+                    selection_mask: None,
+                    start: 0,
+                    end: 128,
+                },
+            };
+            scan_fixed_stride_skeleton_u128(scan, ctx, &[], &mut out);
+        })
+        .expect("radix ctx");
+        assert_eq!(out, vec![0u64, 0u64]);
+    }
+
+    #[test]
+    fn radix64_affix_and_len2_contains_across_all_mod4_alignments() {
+        const ALPH: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+        for res_len in 12..=15usize {
+            let mut owned: Vec<Vec<u8>> = Vec::with_capacity(140);
+            let mut st = 0x1234_5678_9ABC_DEF0u64 ^ (res_len as u64);
+            for i in 0..140usize {
+                let mut row = Vec::with_capacity(res_len);
+                for _ in 0..res_len {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    row.push(ALPH[crate::util::u64_to_usize(st & 63)]);
+                }
+                // Inject cross-row straddle pair: row i ends with 'Z', row i+1 starts with 'Q'.
+                if i == 10 {
+                    row[res_len - 1] = b'Z';
+                } else if i == 11 {
+                    row[0] = b'Q';
+                } else if i == 135 {
+                    row[res_len - 2..].copy_from_slice(b"ZQ");
+                }
+                owned.push(row);
+            }
+            let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            let buf = FrseCodec::default().encode(&rows).expect("encode radix64");
+            let page = buf.as_page();
+            assert_eq!(page.residual_mode(), ResidualMode::Radix64);
+            let mut bm = Vec::new();
+            let sample = &owned[3];
+            for k in [2usize, 3, 5] {
+                let pfx = &sample[..k];
+                page.filter().starts_with(pfx, &mut bm).expect("sw");
+                let want_sw: Vec<bool> = owned.iter().map(|r| r.starts_with(pfx)).collect();
+                assert_eq!(
+                    collect_bits(&bm, owned.len()),
+                    want_sw,
+                    "sw res={res_len} k={k}"
+                );
+
+                let sfx = &sample[res_len - k..];
+                page.filter().ends_with(sfx, &mut bm).expect("ew");
+                let want_ew: Vec<bool> = owned.iter().map(|r| r.ends_with(sfx)).collect();
+                assert_eq!(
+                    collect_bits(&bm, owned.len()),
+                    want_ew,
+                    "ew res={res_len} k={k}"
+                );
+            }
+            for needle in [b"ZQ".as_slice(), &sample[4..6], b"!!"] {
+                page.filter().contains(needle, &mut bm).expect("contains");
+                let want: Vec<bool> = owned
+                    .iter()
+                    .map(|r| r.windows(needle.len()).any(|w| w == needle))
+                    .collect();
+                assert_eq!(
+                    collect_bits(&bm, owned.len()),
+                    want,
+                    "contains res={res_len} needle={needle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nibble16_len2_flat_contains_rejects_cross_row_straddle_and_checks_tail() {
+        let mut owned: Vec<Vec<u8>> = (0..140u64)
+            .map(|i| {
+                let mut s = format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).into_bytes();
+                for b in &mut s {
+                    if *b == b'f' {
+                        *b = b'0';
+                    }
+                }
+                s
+            })
+            .collect();
+        // Force a cross-row straddle ("fe" spanning end of row 12 and start of row 13)
+        // plus a real match in the tail (row 139).
+        owned[12][15] = b'f';
+        owned[13][0] = b'e';
+        owned[139][14..16].copy_from_slice(b"fe");
+        let rows: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let buf = FrseCodec::default().encode(&rows).expect("encode nibble16");
+        assert_eq!(buf.as_page().residual_mode(), ResidualMode::Nibble16);
+        let mut bm = Vec::new();
+        buf.as_page()
+            .filter()
+            .contains(b"fe", &mut bm)
+            .expect("contains");
+        let want: Vec<bool> = owned
+            .iter()
+            .map(|r| r.windows(2).any(|w| w == b"fe"))
+            .collect();
+        assert_eq!(collect_bits(&bm, owned.len()), want);
+    }
 }

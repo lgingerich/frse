@@ -140,7 +140,7 @@ impl SymbolWidth {
 ///
 /// - `symbol_count == 0`: `0` (zero heap allocation for empty dictionaries).
 /// - `SymbolWidth::U8`: `256` (fixed 4.25 KiB L1d table).
-/// - `SymbolWidth::U12`: smallest tier in `{1024, 4096}` covering `symbol_count`.
+/// - `SymbolWidth::U12`: [`SYMBOLS_MAX`] (`4096`).
 #[inline]
 #[must_use]
 pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usize) -> usize {
@@ -164,7 +164,7 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
 
 /// Zero-escape phrase dictionary with compact L1d decode tables (`256`-entry 16B-stride
 /// `table16`/`lens_pad` = 4.25 KiB for `U8`, and OnPair-style packed `u12_meta` + `u12_bytes` =
-/// ~32–40 KiB active for `{1024, 4096}` `U12`) enabling zero-bounds-check safe-Rust indexing, plus
+/// ~32–40 KiB active for `U12`) enabling zero-bounds-check safe-Rust indexing, plus
 /// an optional token-0 `LongPrefix` tier (`17..=272 B` phrases at codes
 /// `body_count..(body_count + prefix_count)`).
 ///
@@ -409,8 +409,8 @@ impl SymbolTable {
         self.len_max > 1 || self.prefix_count > 0
     }
 
-    /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or a power-of-two tier
-    /// in `{1024, 4096}` for `U12`, covering `symbol_count()`).
+    /// Allocated padded table capacity (`0` if empty, `256` for `U8`, or [`SYMBOLS_MAX`] for
+    /// `U12`, covering `symbol_count()`).
     #[inline(always)]
     #[must_use]
     pub(crate) fn table_capacity(&self) -> usize {

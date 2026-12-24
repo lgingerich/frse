@@ -150,14 +150,38 @@ impl<'a> PagePruner<'a> {
                     self.might_contain_substring(seg)
                 }
             },
-            |bounds| {
-                const_len.map(u64::from).is_none_or(|clen| {
-                    bounds.min_bytes <= clen
-                        && (bounds.saw_percent || !all_ascii || bounds.min_bytes == clen)
-                })
-            },
+            |bounds| like_const_len_ok(const_len, all_ascii, bounds),
         )
     }
+}
+
+#[inline(always)]
+fn like_const_len_ok(
+    const_len: Option<u32>,
+    all_ascii: bool,
+    bounds: super::pattern::LikeLenBounds,
+) -> bool {
+    const_len.map(u64::from).is_none_or(|clen| {
+        bounds.min_bytes <= clen && (bounds.saw_percent || !all_ascii || bounds.min_bytes == clen)
+    })
+}
+
+#[inline(always)]
+fn symbol_table_might_match_body(
+    table: &crate::codecs::symbol::SymbolTable,
+    is_delta16: bool,
+    body: &[u8],
+    is_prefix: bool,
+) -> bool {
+    body.is_empty()
+        || (table.might_contain_bytes(body, false)
+            && (is_delta16
+                || !if is_prefix {
+                    table.build_lex_tok0_plan::<true>(body)
+                } else {
+                    table.build_lex_tok0_plan::<false>(body)
+                }
+                .is_empty()))
 }
 
 fn row_matches_at(
@@ -261,6 +285,9 @@ fn framed_symbol_might_contain_like(
     fp.with_symbol_table(symbol_table, |table| {
         let mut sub_mask: Option<ByteMask> = None;
         let check_match = |query: &[u8], is_prefix: bool| -> bool {
+            if is_prefix && query.is_empty() {
+                return true;
+            }
             if all_ascii && !query.is_ascii() {
                 return false;
             }
@@ -269,19 +296,12 @@ fn framed_symbol_might_contain_like(
             {
                 return false;
             }
-            let body = match strip_const_prefix_query(fp, cp, query, is_prefix) {
-                ControlFlow::Break(verdict) => return verdict,
-                ControlFlow::Continue(body) => body,
-            };
-            body.is_empty()
-                || (table.might_contain_bytes(body, false)
-                    && (is_delta16
-                        || !if is_prefix {
-                            table.build_lex_tok0_plan::<true>(body)
-                        } else {
-                            table.build_lex_tok0_plan::<false>(body)
-                        }
-                        .is_empty()))
+            match strip_const_prefix_query(fp, cp, query, is_prefix) {
+                ControlFlow::Break(verdict) => verdict,
+                ControlFlow::Continue(body) => {
+                    symbol_table_might_match_body(table, is_delta16, body, is_prefix)
+                }
+            }
         };
         eval_like_prune(
             pattern,
@@ -302,12 +322,7 @@ fn framed_symbol_might_contain_like(
                     mask.covers(seg, false)
                 }
             },
-            |bounds| {
-                const_len.map(u64::from).is_none_or(|clen| {
-                    bounds.min_bytes <= clen
-                        && (bounds.saw_percent || !all_ascii || bounds.min_bytes == clen)
-                })
-            },
+            |bounds| like_const_len_ok(const_len, all_ascii, bounds),
         )
     })
 }
@@ -339,18 +354,10 @@ fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool
                 }
             })
         }),
-        ResidualLayout::Symbol { symbol_table, .. } if !body.is_empty() => {
-            fp.with_symbol_table(symbol_table, |table| {
-                table.might_contain_bytes(body, false)
-                    && (is_delta16
-                        || !if is_prefix {
-                            table.build_lex_tok0_plan::<true>(body)
-                        } else {
-                            table.build_lex_tok0_plan::<false>(body)
-                        }
-                        .is_empty())
-            })
-        }
+        ResidualLayout::Symbol { symbol_table, .. } if !body.is_empty() => fp
+            .with_symbol_table(symbol_table, |table| {
+                symbol_table_might_match_body(table, is_delta16, body, is_prefix)
+            }),
         _ => true,
     }
 }

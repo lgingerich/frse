@@ -12,7 +12,10 @@ pub(super) const NEEDLE_HASH_SET_MIN: usize = 5;
 const EMPTY_SLOT_INDEX: u32 = u32::MAX;
 const HEAD_EMPTY: u64 = 0;
 const HEAD_MULTI: u64 = u64::MAX;
-const HEAD_MAX_NEEDLES: usize = (u32::MAX - 1) as usize;
+const CORE_MAX_NEEDLES: usize = (u32::MAX - 1) as usize;
+const HEAD16_MAX_NEEDLES: usize = 512;
+const HEAD16_CAP_MAX: usize = 1024;
+const _: () = assert!(HEAD16_MAX_NEEDLES < HEAD16_CAP_MAX);
 const HASH_K: u64 = 0x517C_C1B7_2722_0A95;
 
 #[inline(always)]
@@ -134,7 +137,7 @@ impl NeedleHashCore {
         for i in 0..count {
             lens.record(key_len(i));
         }
-        let (slots, mask) = if (NEEDLE_HASH_SET_MIN..HEAD_MAX_NEEDLES).contains(&count) {
+        let (slots, mask) = if (NEEDLE_HASH_SET_MIN..CORE_MAX_NEEDLES).contains(&count) {
             let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
             let mask = (cap - 1) as u64;
             let mask_usize = cap - 1;
@@ -194,7 +197,7 @@ impl NeedleHashCore {
 }
 
 #[inline(always)]
-fn read_word8<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u64 {
+pub(super) fn read_word8<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u64 {
     let w = u64::from_le_bytes(*bytes.first_chunk::<8>().expect("len >= 8"));
     if IGNORE_ASCII_CASE {
         ascii_lower_word(w)
@@ -251,7 +254,9 @@ impl Fast8Prefilter {
 
     #[inline(always)]
     pub(super) fn may_match_bloom(words: &[u64], mask: u64, word: u64) -> bool {
-        bloom_may_hit(words, mask, word)
+        let h = mix64(word);
+        let bits = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
+        (words[u64_to_usize(h & mask)] & bits) == bits
     }
 
     #[inline(always)]
@@ -271,12 +276,12 @@ impl Fast8Prefilter {
 }
 
 /// Fast `O(1)` membership set over borrowed byte slices for `IN (v1, ..., vK)` pushdown,
-/// with a 64-bit length bitmask, direct-mapped tagged 16-byte prefix table, and optional 8-byte
-/// head prefilter.
+/// with a 64-bit length bitmask, open-addressed tagged 16-byte prefix table, and lazy full-body
+/// hash table fallback.
 pub(super) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
     needles: &'a [&'a [u8]],
     core: NeedleHashCore,
-    /// Direct-mapped tagged head slots (`0` = empty, `u64::MAX` = collision, otherwise
+    /// Open-addressed tagged head slots (`0` = empty, `u64::MAX` = collision, otherwise
     /// `(hash & !0xFFFF_FFFF) | (idx + 1)`).
     head_slots: Vec<u64>,
     head_mask: u64,
@@ -284,12 +289,12 @@ pub(super) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
 
 fn build_head16_slots<const IGNORE_ASCII_CASE: bool>(needles: &[&[u8]]) -> (Vec<u64>, u64, bool) {
     let count = needles.len();
-    if !(1..=512).contains(&count) {
+    if !(1..=HEAD16_MAX_NEEDLES).contains(&count) {
         return (Vec::new(), 0, true);
     }
     let head_cap = (count.saturating_mul(4))
         .next_power_of_two()
-        .clamp(16, 1024);
+        .clamp(16, HEAD16_CAP_MAX);
     let head_mask = (head_cap - 1) as u64;
     let mask_usize = head_cap - 1;
     let mut head_slots = vec![HEAD_EMPTY; head_cap];
@@ -307,7 +312,13 @@ fn build_head16_slots<const IGNORE_ASCII_CASE: bool>(needles: &[&[u8]]) -> (Vec<
                 head_slots[pos] = tag | u64::from(narrow::<u32, _>(i) + 1);
                 break;
             }
-            if entry != HEAD_MULTI && ((entry ^ h) >> 32) == 0 {
+            if entry == HEAD_MULTI {
+                // Any lookup for this needle probes this slot first and falls back to `core`
+                // (guaranteed built because `HEAD_MULTI` sets `need_full_hash = true`), so
+                // stopping here prevents `O(K^2)` cascade pollution across adjacent buckets.
+                break;
+            }
+            if ((entry ^ h) >> 32) == 0 {
                 let prev = needles[head_slot_index(entry) as usize];
                 if prev.len() == s.len()
                     && slices_eq_case::<IGNORE_ASCII_CASE>(
@@ -473,13 +484,6 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
     }
 }
 
-#[inline(always)]
-fn bloom_may_hit(words: &[u64], mask: u64, key: u64) -> bool {
-    let h = mix64(key);
-    let bits = (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
-    (words[u64_to_usize(h & mask)] & bits) == bits
-}
-
 /// Owned `O(1)` membership set for compressed `Direct + Radix` `IN` needles, keying by
 /// `(decoded_row_len, packed_bytes)` with an 8-byte head prefilter.
 pub(super) struct PackedNeedleSet {
@@ -607,5 +611,47 @@ mod tests {
                 assert_eq!(ci.contains(&upper), want_ci);
             }
         }
+    }
+
+    #[test]
+    fn needle_set_head_multi_no_cascade_and_over_cap_and_fast8_modes() {
+        // 16 distinct needles sharing an identical 16-byte prefix and total length must poison
+        // only ONE `HEAD_MULTI` slot instead of cascading into adjacent buckets.
+        let shared: Vec<Vec<u8>> = (0..16usize)
+            .map(|i| format!("https://example.com/item-{i:04}").into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = shared.iter().map(Vec::as_slice).collect();
+        let set = NeedleSet::<false>::new(&refs);
+        let multi_slots = set.head_slots.iter().filter(|&&s| s == HEAD_MULTI).count();
+        assert_eq!(multi_slots, 1, "shared-prefix cluster must mark 1 slot");
+        for s in &shared {
+            assert!(set.contains(s));
+        }
+        assert!(!set.contains(b"https://example.com/item-9999"));
+
+        // Over `HEAD16_MAX_NEEDLES` (512) falls back cleanly to `NeedleHashCore`.
+        let many: Vec<Vec<u8>> = (0..520usize)
+            .map(|i| format!("row-{i:05}-payload-value").into_bytes())
+            .collect();
+        let many_refs: Vec<&[u8]> = many.iter().map(Vec::as_slice).collect();
+        let big = NeedleSet::<true>::new(&many_refs);
+        assert!(big.head_slots.is_empty());
+        assert!(big.contains(b"ROW-00519-PAYLOAD-VALUE"));
+        assert!(!big.contains(b"ROW-00999-PAYLOAD-VALUE"));
+
+        // `Fast8Prefilter` covers `Disabled` (< 8 B), `Small` (<= 4), and `Bloom` (> 4).
+        let short = NeedleSet::<false>::new(&[b"short", b"longer-than-eight"]);
+        assert!(matches!(
+            short.build_fast8_prefilter(),
+            Fast8Prefilter::Disabled
+        ));
+        let small = NeedleSet::<true>::new(&[b"AlphaBeta1", b"GammaDelta2"]);
+        let pf_small = small.build_fast8_prefilter();
+        assert!(matches!(pf_small, Fast8Prefilter::Small(_)));
+        assert!(pf_small.may_match::<true>(b"ALPHABETA1"));
+        assert!(!pf_small.may_match::<true>(b"zzzzzzzz"));
+        let pf_bloom = big.build_fast8_prefilter();
+        assert!(matches!(pf_bloom, Fast8Prefilter::Bloom { .. }));
+        assert!(pf_bloom.may_match::<true>(b"ROW-00007-PAYLOAD-VALUE"));
     }
 }

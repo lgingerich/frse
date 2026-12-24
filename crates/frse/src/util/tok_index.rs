@@ -597,8 +597,8 @@ impl<'a> SymbolTokIndexView<'a> {
                 let base = tok_base as usize;
                 tok_offs[0] = base;
                 let mut ends = [0u32; PACKED_GROUP_SIZE];
-                let _ =
-                    unpack_ends_from_meta::<false>(meta_over, meta_off as usize, glen, &mut ends);
+                unpack_ends_from_meta::<false>(meta_over, meta_off as usize, glen, &mut ends)
+                    .expect("unpack_ends_from_meta::<false> is infallible");
                 for (dst, &e) in tok_offs[1..=glen].iter_mut().zip(&ends[..glen]) {
                     *dst = base + (e as usize);
                 }

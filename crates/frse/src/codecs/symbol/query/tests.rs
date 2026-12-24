@@ -2,7 +2,7 @@ use super::nfa::{START_MASK, U12_TILE_TOKENS, U12NfaSimd};
 use proptest::prelude::*;
 
 use super::*;
-use crate::codecs::symbol::{SYMBOLS_MAX, symbol_table_capacity};
+use crate::codecs::symbol::{SYMBOLS_MAX, SymbolWidth, symbol_table_capacity};
 
 /// A `U8` table holding `phrases` (each `1..=16` bytes), padded like a trained one.
 fn table_of(phrases: &[Vec<u8>]) -> SymbolTable {

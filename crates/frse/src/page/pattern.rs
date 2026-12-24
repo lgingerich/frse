@@ -513,6 +513,7 @@ enum CompiledLikeInner {
 }
 
 /// Result of simplifying a complex SQL `LIKE` pattern against a page's non-empty ASCII `const_prefix`.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum ConstPrefixLikeOutcome {
     /// No row on the page can match (even if empty rows are present).
     NoMatch,
@@ -1518,6 +1519,73 @@ mod tests {
             &hex_buf,
             &hex_rows,
             &[b"%de_d%ef%", b"%zz_a%ef%", b"a%f", b"a%a"],
+            &[None],
+        );
+    }
+
+    #[test]
+    fn simplify_like_const_prefix_covers_all_outcomes() {
+        use ConstPrefixLikeOutcome as Out;
+        let cases: &[(&[u8], &[u8], bool, Out)] = &[
+            (b"a_%", b"", false, Out::Continue),
+            (b"%ab", b"ab", false, Out::Continue),
+            (b"xb%", b"ab", false, Out::NoMatch),
+            (b"a", b"ab", false, Out::NoMatch),
+            (b"a_", b"ab", false, Out::ExactLen(2)),
+            (b"AB", b"ab", false, Out::NoMatch),
+            (b"AB", b"ab", true, Out::ExactLen(2)),
+            (b"a_%", b"ab", false, Out::AllNonEmpty),
+            (b"A%", b"ab", true, Out::AllNonEmpty),
+            (
+                b"a_%bc",
+                b"ab",
+                false,
+                Out::EndsWith {
+                    prefix_len: 2,
+                    suffix: b"bc".to_vec(),
+                },
+            ),
+            (
+                b"A_%BC",
+                b"ab",
+                true,
+                Out::EndsWith {
+                    prefix_len: 2,
+                    suffix: b"BC".to_vec(),
+                },
+            ),
+            (b"a_%_bc", b"ab", false, Out::Continue),
+            (b"abc%", b"ab", false, Out::Continue),
+        ];
+        for (pat, cp, ci, want) in cases {
+            let got = if *ci {
+                simplify_like_const_prefix::<true>(pat, cp)
+            } else {
+                simplify_like_const_prefix::<false>(pat, cp)
+            };
+            assert_eq!(&got, want, "pat={pat:?} cp={cp:?} ci={ci}");
+        }
+    }
+
+    #[test]
+    fn simplify_like_const_prefix_with_empty_rows_matches_oracle() {
+        let mut owned: Vec<Option<Vec<u8>>> = Vec::new();
+        for i in 0..150usize {
+            owned.push(match i % 6 {
+                0 => Some(b"".to_vec()),
+                1 => Some(b"ab".to_vec()),
+                2 => Some(b"abc".to_vec()),
+                3 => Some(b"abbc".to_vec()),
+                4 => Some(b"abxbc".to_vec()),
+                _ => None,
+            });
+        }
+        let rows: Vec<Option<&[u8]>> = owned.iter().map(|r| r.as_deref()).collect();
+        let buf = encode_opt(&rows);
+        verify_page_like_patterns(
+            &buf,
+            &rows,
+            &[b"a_%", b"a_", b"A_", b"a_%bc", b"a_%ab", b"z_%"],
             &[None],
         );
     }
