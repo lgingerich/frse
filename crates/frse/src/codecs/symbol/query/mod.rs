@@ -20,10 +20,10 @@ pub(crate) use nfa::{NFA_PATTERN_LEN_MAX, NfaFilter};
 use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 
-use super::decode::{read_u12_token, unpack_u12_pair};
-use super::{SymbolTable, SymbolWidth, u12_byte_offset};
+use super::decode::read_u12_token;
+use super::{SymbolTable, SymbolWidth};
 use crate::codecs::{BetweenVerdict, Verdict};
-use crate::util::bytes::{ascii_lower_word, fast_slice_eq, lcp_len, lcp_len_case};
+use crate::util::bytes::{fast_slice_eq, lcp_len, lcp_len_case};
 use crate::util::narrow;
 
 /// Lexicographic byte-slice comparison, optionally ASCII case-insensitive.
@@ -151,61 +151,38 @@ impl NeedleAffixes {
     pub(crate) fn heads<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
         Self(build_sorted_needle_heads(
             targets,
-            head_be_case::<IGNORE_ASCII_CASE>,
+            affix_be_case::<false, IGNORE_ASCII_CASE>,
         ))
     }
 
     pub(crate) fn tails<const IGNORE_ASCII_CASE: bool>(targets: &[&[u8]]) -> Self {
         Self(build_sorted_needle_heads(
             targets,
-            rev_tail_be_case::<IGNORE_ASCII_CASE>,
+            affix_be_case::<true, IGNORE_ASCII_CASE>,
         ))
     }
 }
 
-/// Reversed last `<= 16` bytes of `bytes`, left-aligned in a big-endian `u128` (the last byte
-/// sits in bits `120..128`), optionally ASCII-lowercased.
+/// First (`!REV`) or reversed last (`REV`) `<= 16` bytes of `bytes`, left-aligned in a big-endian
+/// `u128`, optionally ASCII-lowercased.
 #[inline(always)]
-fn rev_tail_be_case<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
-    let mut rev = [0u8; PHRASE_BYTES];
+fn affix_be_case<const REV: bool, const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
+    let mut buf = [0u8; PHRASE_BYTES];
     let len = bytes.len().min(PHRASE_BYTES);
-    let tail = &bytes[bytes.len() - len..];
-    for i in 0..len {
-        let b = tail[len - 1 - i];
-        rev[i] = if IGNORE_ASCII_CASE {
-            b.to_ascii_lowercase()
+    let src = if REV {
+        &bytes[bytes.len() - len..]
+    } else {
+        &bytes[..len]
+    };
+    for (i, dst) in buf[..len].iter_mut().enumerate() {
+        let byte = src[if REV { len - 1 - i } else { i }];
+        *dst = if IGNORE_ASCII_CASE {
+            byte.to_ascii_lowercase()
         } else {
-            b
+            byte
         };
     }
-    u128::from_be_bytes(rev)
-}
-
-#[inline(always)]
-fn ascii_lower_u128_be(value: u128) -> u128 {
-    let mut bytes = value.to_be_bytes();
-    let lo = ascii_lower_word(u64::from_le_bytes(
-        *bytes[..8].first_chunk::<8>().expect("len 8"),
-    ));
-    let hi = ascii_lower_word(u64::from_le_bytes(
-        *bytes[8..].first_chunk::<8>().expect("len 8"),
-    ));
-    bytes[..8].copy_from_slice(&lo.to_le_bytes());
-    bytes[8..].copy_from_slice(&hi.to_le_bytes());
-    u128::from_be_bytes(bytes)
-}
-
-#[inline(always)]
-fn head_be_case<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
-    let mut head = [0u8; PHRASE_BYTES];
-    let len = bytes.len().min(PHRASE_BYTES);
-    head[..len].copy_from_slice(&bytes[..len]);
-    let raw = u128::from_be_bytes(head);
-    if IGNORE_ASCII_CASE {
-        ascii_lower_u128_be(raw)
-    } else {
-        raw
-    }
+    u128::from_be_bytes(buf)
 }
 
 /// Mask of the top `byte_count` bytes of a `u128` (`0..=16`).
@@ -429,6 +406,11 @@ impl SymbolTable {
         if needle.len() <= win {
             return Some((0, needle));
         }
+        let mut mask = *self.present_bytes();
+        mask.insert_slice(cp);
+        if !mask.covers(needle, ignore_ascii_case) {
+            return None;
+        }
         let mut freq = [0u32; 256];
         let norm = |b: u8| {
             usize::from(if ignore_ascii_case {
@@ -437,24 +419,9 @@ impl SymbolTable {
                 b
             })
         };
-        let body_count = usize::from(self.body_count);
-        for idx in 0..body_count {
-            for &b in self.phrase(idx) {
+        for idx in 0..usize::from(self.symbol_count()) {
+            for &b in self.any_phrase(idx) {
                 freq[norm(b)] += 1;
-            }
-        }
-        for &b in &self.prefix_bytes {
-            freq[norm(b)] += 1;
-        }
-        // Reject immediately if any byte of `needle` is absent from both the dictionary and `cp`.
-        let mut cp_present = [false; 256];
-        for &b in cp {
-            cp_present[norm(b)] = true;
-        }
-        for &b in needle {
-            let nb = norm(b);
-            if freq[nb] == 0 && !cp_present[nb] {
-                return None;
             }
         }
         let max_off = needle.len() - win;
@@ -497,11 +464,7 @@ impl SymbolTable {
     ) -> &'v [Verdict] {
         let entries = &*affixes.0;
         self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
-            let key = if IS_SUFFIX {
-                rev_tail_be_case::<IGNORE_ASCII_CASE>(phrase)
-            } else {
-                head_be_case::<IGNORE_ASCII_CASE>(phrase)
-            };
+            let key = affix_be_case::<IS_SUFFIX, IGNORE_ASCII_CASE>(phrase);
             check_needle_affix(entries, key, phrase.len().min(PHRASE_BYTES))
         })
     }
@@ -562,72 +525,41 @@ impl SymbolTable {
         }
         let accept_bit = 1u32 << (pattern_len - 1);
         let state_mask = accept_bit - 1;
-        let body_count = usize::from(self.body_count);
         let mut any_start_symbol = false;
-        let (mut pos_counts, mut pos_weights) =
-            ([0u16; NFA_PATTERN_LEN_MAX], [0u32; NFA_PATTERN_LEN_MAX]);
+        let mut pos_counts = [0u16; NFA_PATTERN_LEN_MAX];
         let mut active_covers = [(0u16, 0u16); 4096];
         let mut active_count = 0usize;
-        let mut record = |symbol_index: usize, phrase: &[u8]| {
-            let (mask, start_flag) =
-                build_symbol_nfa_entry(phrase, &char_mask, pattern_len, accept_bit, state_mask);
+        for symbol_index in 0..symbol_count {
+            let (mask, start_flag) = build_symbol_nfa_entry(
+                self.any_phrase(symbol_index),
+                &char_mask,
+                pattern_len,
+                accept_bit,
+                state_mask,
+            );
             out.nfa_masks[symbol_index] = mask;
             out.start_flags[symbol_index] = start_flag;
             if mask != 0 {
                 any_start_symbol |= (start_flag & START_MASK) != START_NONE;
-                let cm = nfa_cover_mask(mask, pattern_len);
+                let mut cm = nfa_cover_mask(mask, pattern_len);
                 active_covers[active_count] = (narrow(symbol_index), cm);
                 active_count += 1;
-                accumulate_cover_weights(symbol_index, cm, &mut pos_counts, &mut pos_weights);
+                while cm != 0 {
+                    pos_counts[cm.trailing_zeros() as usize] += 1;
+                    cm &= cm - 1;
+                }
             }
-        };
-        for symbol_index in 0..body_count {
-            record(symbol_index, self.phrase(symbol_index));
         }
-        for symbol_index in body_count..symbol_count {
-            record(symbol_index, self.long_prefix(symbol_index - body_count));
-        }
-        let anchors_info = populate_nfa_anchors(
-            &mut out.start_flags,
-            &active_covers[..active_count],
-            pattern_len,
-            (&pos_counts, &pos_weights),
-            any_start_symbol,
-        );
         out.char_mask = char_mask;
-        out.anchor_bloom_lo = anchors_info.bloom_lo;
-        out.anchors = anchors_info.anchors;
-        out.anchor_count = anchors_info.anchor_count;
         out.state_mask = state_mask;
         out.pattern_len = narrow(pattern_len);
-        out.anchor_pos = anchors_info.anchor_pos;
-        out.no_start_symbols = !any_start_symbol || anchors_info.min_count == 0;
+        populate_nfa_anchors(
+            out,
+            &active_covers[..active_count],
+            &pos_counts[..pattern_len],
+            any_start_symbol,
+        );
     }
-}
-
-#[inline(always)]
-fn accumulate_cover_weights(
-    symbol_index: usize,
-    mut bits: u16,
-    pos_counts: &mut [u16; NFA_PATTERN_LEN_MAX],
-    pos_weights: &mut [u32; NFA_PATTERN_LEN_MAX],
-) {
-    // Zipf-rank weight `8192 / (bucket * 64 + 16)` (`>= 1` for all `0..4096` symbols).
-    let w = 8192u32 / ((narrow::<u32, _>(symbol_index) & !63) + 16);
-    while bits != 0 {
-        let bit = bits.trailing_zeros() as usize;
-        pos_counts[bit] += 1;
-        pos_weights[bit] = pos_weights[bit].saturating_add(w);
-        bits &= bits - 1;
-    }
-}
-
-struct NfaAnchorsInfo {
-    anchor_pos: u8,
-    min_count: u16,
-    bloom_lo: [u8; 32],
-    anchors: [u16; 4],
-    anchor_count: u16,
 }
 
 fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
@@ -646,56 +578,36 @@ fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
 /// Select the rarest pattern byte position across the dictionary and mark `ANCHOR_FLAG` in
 /// `start_flags`, populating small-anchor codes and the 256-bit `U8` SIMD anchor bitset.
 fn populate_nfa_anchors(
-    start_flags: &mut [u8],
+    out: &mut NfaFilter,
     active_covers: &[(u16, u16)],
-    pattern_len: usize,
-    (pos_counts, pos_weights): (&[u16; NFA_PATTERN_LEN_MAX], &[u32; NFA_PATTERN_LEN_MAX]),
+    pos_counts: &[u16],
     any_start_symbol: bool,
-) -> NfaAnchorsInfo {
-    let mut anchor_pos = 0usize;
-    let mut min_count = u16::MAX;
-    let mut best_key = (u8::MAX, u32::MAX, u16::MAX);
-    for k in 0..pattern_len {
-        let count = pos_counts[k];
-        if count == 0 {
-            min_count = 0;
-            anchor_pos = k;
-            break;
-        }
-        // Prefer exact SIMD tiers (`<= 4` anchors) over scalar/bitset scanning.
-        let tier = u8::from(count > 4);
-        let key = (tier, pos_weights[k], count);
-        if key < best_key {
-            best_key = key;
-            min_count = count;
-            anchor_pos = k;
-        }
-    }
+) {
+    let (anchor_pos, &min_count) = pos_counts
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &c)| c)
+        .expect("pattern_len >= 1");
     let anchor_bit = 1u16 << anchor_pos;
-    let mut bloom_lo = [0u8; 32];
-    let mut anchors = [0u16; 4];
-    let mut anchor_count = 0u16;
-    if any_start_symbol && min_count > 0 {
+    out.anchor_bloom_lo = [0u8; 32];
+    out.anchors = [0u16; 4];
+    out.anchor_count = 0;
+    out.anchor_pos = narrow(anchor_pos);
+    out.no_start_symbols = !any_start_symbol || min_count == 0;
+    if !out.no_start_symbols {
         for &(sym_u16, cover) in active_covers {
             if (cover & anchor_bit) != 0 {
                 let symbol_index = usize::from(sym_u16);
-                start_flags[symbol_index] |= ANCHOR_FLAG;
-                let count = usize::from(anchor_count);
-                if count < anchors.len() {
-                    anchors[count] = sym_u16;
+                out.start_flags[symbol_index] |= ANCHOR_FLAG;
+                let count = usize::from(out.anchor_count);
+                if count < out.anchors.len() {
+                    out.anchors[count] = sym_u16;
                 }
-                anchor_count += 1;
+                out.anchor_count += 1;
                 let lo = symbol_index & 0xFF;
-                bloom_lo[lo >> 3] |= 1u8 << (lo & 7);
+                out.anchor_bloom_lo[lo >> 3] |= 1u8 << (lo & 7);
             }
         }
-    }
-    NfaAnchorsInfo {
-        anchor_pos: narrow(anchor_pos),
-        min_count,
-        bloom_lo,
-        anchors,
-        anchor_count,
     }
 }
 
@@ -825,27 +737,7 @@ fn try_for_each_symbol_phrase<T>(
             }
         }
         SymbolWidth::U12 => {
-            let Range {
-                start: mut token_index,
-                end: token_end,
-            } = tokens;
-            if token_index < token_end && (token_index & 1) != 0 {
-                visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
-                token_index += 1;
-            }
-            let mut byte_offset = u12_byte_offset(token_index);
-            while token_index + 2 <= token_end {
-                let (code0, code1) = unpack_u12_pair([
-                    payload[byte_offset],
-                    payload[byte_offset + 1],
-                    payload[byte_offset + 2],
-                ]);
-                visitor(symbol_table.phrase(code0))?;
-                visitor(symbol_table.phrase(code1))?;
-                byte_offset += 3;
-                token_index += 2;
-            }
-            if token_index < token_end {
+            for token_index in tokens {
                 visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
             }
         }
@@ -895,28 +787,6 @@ fn try_for_each_symbol_phrase_reverse<T>(
     ControlFlow::Continue(())
 }
 
-/// Inline single-phrase comparison + LCP step for [`SymbolTable::early_exit_compare_lcp`].
-#[inline(always)]
-fn cmp_phrase_lcp(
-    phrase: &[u8],
-    bound: &[u8],
-    bound_position: &mut usize,
-) -> ControlFlow<(Ordering, usize)> {
-    let remaining = bound.len() - *bound_position;
-    let check = phrase.len().min(remaining);
-    let p_slice = &phrase[..check];
-    let b_slice = &bound[*bound_position..*bound_position + check];
-    if !fast_slice_eq(p_slice, b_slice) {
-        let lcp = lcp_len(p_slice, b_slice);
-        return ControlFlow::Break((p_slice[lcp].cmp(&b_slice[lcp]), *bound_position + lcp));
-    }
-    *bound_position += check;
-    if phrase.len() > remaining {
-        return ControlFlow::Break((Ordering::Greater, *bound_position));
-    }
-    ControlFlow::Continue(())
-}
-
 #[inline(always)]
 fn short_slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
     if IGNORE_ASCII_CASE {
@@ -927,6 +797,45 @@ fn short_slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bo
 }
 
 impl SymbolTable {
+    /// Unified early-exit comparison + LCP over compressed `Symbol` tokens. When `STOP_AT_LEN` is
+    /// true, stops as soon as `target.len()` bytes match (for `starts_with` and `lcp`).
+    #[inline(always)]
+    fn early_exit_cmp_lcp<const IGNORE_ASCII_CASE: bool, const STOP_AT_LEN: bool>(
+        &self,
+        payload: &[u8],
+        tokens: Range<usize>,
+        target: &[u8],
+    ) -> (Ordering, usize) {
+        let mut pos = 0usize;
+        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
+            let remaining = target.len() - pos;
+            let check = phrase.len().min(remaining);
+            let (p_slice, t_slice) = (&phrase[..check], &target[pos..pos + check]);
+            if !short_slices_eq_case::<IGNORE_ASCII_CASE>(p_slice, t_slice) {
+                let lcp = lcp_len_case::<IGNORE_ASCII_CASE>(p_slice, t_slice);
+                let ord = if IGNORE_ASCII_CASE {
+                    p_slice[lcp]
+                        .to_ascii_lowercase()
+                        .cmp(&t_slice[lcp].to_ascii_lowercase())
+                } else {
+                    p_slice[lcp].cmp(&t_slice[lcp])
+                };
+                return ControlFlow::Break((ord, pos + lcp));
+            }
+            pos += check;
+            if STOP_AT_LEN && pos == target.len() {
+                return ControlFlow::Break((Ordering::Equal, pos));
+            }
+            if !STOP_AT_LEN && phrase.len() > remaining {
+                return ControlFlow::Break((Ordering::Greater, pos));
+            }
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Break(res) => res,
+            ControlFlow::Continue(()) => (pos.cmp(&target.len()), pos),
+        }
+    }
+
     /// Early-exit equality check over a compressed `Symbol` token range `tokens`.
     #[inline]
     pub(crate) fn early_exit_eq<const IGNORE_ASCII_CASE: bool>(
@@ -935,23 +844,9 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &[u8],
     ) -> bool {
-        let mut target_position = 0usize;
-        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
-            let len = phrase.len();
-            if target_position + len > target.len()
-                || !short_slices_eq_case::<IGNORE_ASCII_CASE>(
-                    phrase,
-                    &target[target_position..target_position + len],
-                )
-            {
-                return ControlFlow::Break(false);
-            }
-            target_position += len;
-            ControlFlow::Continue(())
-        }) {
-            ControlFlow::Break(result) => result,
-            ControlFlow::Continue(()) => target_position == target.len(),
-        }
+        self.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, false>(payload, tokens, target)
+            .0
+            == Ordering::Equal
     }
 
     /// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
@@ -962,24 +857,9 @@ impl SymbolTable {
         tokens: Range<usize>,
         prefix: &[u8],
     ) -> bool {
-        let mut prefix_position = 0usize;
-        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
-            let check = phrase.len().min(prefix.len() - prefix_position);
-            if !short_slices_eq_case::<IGNORE_ASCII_CASE>(
-                &phrase[..check],
-                &prefix[prefix_position..prefix_position + check],
-            ) {
-                return ControlFlow::Break(false);
-            }
-            prefix_position += check;
-            if prefix_position == prefix.len() {
-                return ControlFlow::Break(true);
-            }
-            ControlFlow::Continue(())
-        }) {
-            ControlFlow::Break(result) => result,
-            ControlFlow::Continue(()) => prefix_position == prefix.len(),
-        }
+        self.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(payload, tokens, prefix)
+            .1
+            == prefix.len()
     }
 
     /// Early-exit backward suffix check distinguishing `Match`, `Mismatch`, and `NeedPrefix`
@@ -1035,13 +915,7 @@ impl SymbolTable {
         tokens: Range<usize>,
         bound: &[u8],
     ) -> (Ordering, usize) {
-        let mut bound_position = 0usize;
-        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
-            cmp_phrase_lcp(phrase, bound, &mut bound_position)
-        }) {
-            ControlFlow::Break(res) => res,
-            ControlFlow::Continue(()) => (bound_position.cmp(&bound.len()), bound_position),
-        }
+        self.early_exit_cmp_lcp::<false, false>(payload, tokens, bound)
     }
 
     /// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`.
@@ -1052,7 +926,8 @@ impl SymbolTable {
         tokens: Range<usize>,
         bound: &[u8],
     ) -> Ordering {
-        self.early_exit_compare_lcp(payload, tokens, bound).0
+        self.early_exit_cmp_lcp::<false, false>(payload, tokens, bound)
+            .0
     }
 
     /// Early-exit longest common prefix length (exact or ASCII-CI) between a compressed `Symbol`
@@ -1064,33 +939,13 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &[u8],
     ) -> usize {
-        let mut matched = 0usize;
-        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
-            let check = phrase.len().min(target.len() - matched);
-            let p_slice = &phrase[..check];
-            let t_slice = &target[matched..matched + check];
-            if !short_slices_eq_case::<IGNORE_ASCII_CASE>(p_slice, t_slice) {
-                return ControlFlow::Break(
-                    matched + lcp_len_case::<IGNORE_ASCII_CASE>(p_slice, t_slice),
-                );
-            }
-            matched += check;
-            if matched == target.len() {
-                return ControlFlow::Break(matched);
-            }
-            ControlFlow::Continue(())
-        }) {
-            ControlFlow::Break(res) => res,
-            ControlFlow::Continue(()) => matched,
-        }
+        self.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(payload, tokens, target)
+            .1
     }
 
     /// Build a zero-allocation `O(log M)` first-token plan for exact equality (`!IS_PREFIX`) or
     /// `starts_with` (`IS_PREFIX`) on the strictly lex-sorted dictionary.
-    pub(crate) fn build_lex_tok0_plan<const IS_PREFIX: bool>(
-        &self,
-        query: &[u8],
-    ) -> LexPlan<LexTok0Plan> {
+    pub(crate) fn build_lex_tok0_plan<const IS_PREFIX: bool>(&self, query: &[u8]) -> LexPlan {
         let mut plan = LexTok0Plan::empty();
         if query.is_empty() || self.body_count == 0 {
             return LexPlan::Empty;
@@ -1113,47 +968,31 @@ impl SymbolTable {
             }
         }
         let mut overflowed = false;
-        let mut exact_tok = u16::MAX;
-        let max_prefix_len = if IS_PREFIX {
-            query.len() - 1
-        } else {
-            query.len()
-        };
+        let max_prefix_len = query.len() - usize::from(IS_PREFIX);
         if max_prefix_len > 0 {
             let full_len = if IS_PREFIX { usize::MAX } else { query.len() };
-            let mut col = LexPrefixCollector {
-                exact_tok: &mut exact_tok,
-                undecided: &mut plan.undecided,
-                overflowed: &mut overflowed,
-            };
             let body_cap = max_prefix_len.min(usize::from(super::PHRASE_LEN_MAX));
-            collect_lex_prefixes(
+            overflowed |= plan.collect_prefixes(
                 body_count,
                 |i| self.phrase(i),
                 &query[..body_cap],
                 (full_len, 0),
-                &mut col,
             );
-            if lp_count > 0 && max_prefix_len >= super::LONG_PREFIX_LEN_MIN {
+            if !overflowed && lp_count > 0 && max_prefix_len >= super::LONG_PREFIX_LEN_MIN {
                 let lp_cap = max_prefix_len.min(super::LONG_PREFIX_LEN_MAX);
-                collect_lex_prefixes(
+                overflowed |= plan.collect_prefixes(
                     lp_count,
                     |i| self.long_prefix(i),
                     &query[..lp_cap],
                     (full_len, self.body_count),
-                    &mut col,
                 );
             }
-        }
-        if !IS_PREFIX && exact_tok != u16::MAX {
-            plan.body_accept_lo = exact_tok;
-            plan.body_accept_hi = exact_tok;
         }
         if overflowed {
             LexPlan::Overflowed
         } else if plan.body_accept_lo > plan.body_accept_hi
             && plan.lp_accept_lo > plan.lp_accept_hi
-            && plan.undecided.is_empty()
+            && plan.undecided_len == 0
         {
             LexPlan::Empty
         } else {
@@ -1164,64 +1003,19 @@ impl SymbolTable {
 
 /// Outcome of building a zero-allocation `O(log M)` lex-sorted first-token plan.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum LexPlan<T> {
+pub(crate) enum LexPlan {
     /// No dictionary token can match or prefix the query (page can be pruned / rejected).
     Empty,
     /// More than 24 candidate prefix tokens matched; fall back to full verdict table.
     Overflowed,
     /// Ready to classify first tokens directly via `classify_tok0`.
-    Ready(T),
+    Ready(LexTok0Plan),
 }
 
-impl<T> LexPlan<T> {
+impl LexPlan {
     #[inline(always)]
     pub(crate) const fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Tok0UndecidedSet {
-    mask: u64,
-    toks: [u16; 24],
-    len: u8,
-}
-
-impl Tok0UndecidedSet {
-    const EMPTY: Self = Self {
-        mask: 0,
-        toks: [u16::MAX; 24],
-        len: 0,
-    };
-
-    #[inline(always)]
-    const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline(always)]
-    fn push(&mut self, tok_id: u16) -> bool {
-        let idx = usize::from(self.len);
-        if idx >= self.toks.len() {
-            return false;
-        }
-        self.toks[idx] = tok_id;
-        self.mask |= 1u64 << (tok_id & 63);
-        self.len += 1;
-        true
-    }
-
-    #[inline(always)]
-    fn classify_or_reject(&self, tok0: u16) -> Verdict {
-        if (self.mask & (1u64 << (tok0 & 63))) == 0 {
-            return Verdict::Reject;
-        }
-        for &cand in &self.toks[..usize::from(self.len)] {
-            if tok0 == cand {
-                return Verdict::Undecided;
-            }
-        }
-        Verdict::Reject
     }
 }
 
@@ -1233,7 +1027,9 @@ pub(crate) struct LexTok0Plan {
     body_accept_hi: u16,
     lp_accept_lo: u16,
     lp_accept_hi: u16,
-    undecided: Tok0UndecidedSet,
+    undecided_mask: u64,
+    undecided_toks: [u16; 24],
+    undecided_len: u8,
 }
 
 impl LexTok0Plan {
@@ -1244,7 +1040,9 @@ impl LexTok0Plan {
             body_accept_hi: 0,
             lp_accept_lo: u16::MAX,
             lp_accept_hi: 0,
-            undecided: Tok0UndecidedSet::EMPTY,
+            undecided_mask: 0,
+            undecided_toks: [u16::MAX; 24],
+            undecided_len: 0,
         }
     }
 
@@ -1253,10 +1051,68 @@ impl LexTok0Plan {
         if (tok0 >= self.body_accept_lo && tok0 <= self.body_accept_hi)
             || (tok0 >= self.lp_accept_lo && tok0 <= self.lp_accept_hi)
         {
-            Verdict::Accept
-        } else {
-            self.undecided.classify_or_reject(tok0)
+            return Verdict::Accept;
         }
+        if (self.undecided_mask & (1u64 << (tok0 & 63))) != 0
+            && self.undecided_toks[..usize::from(self.undecided_len)].contains(&tok0)
+        {
+            Verdict::Undecided
+        } else {
+            Verdict::Reject
+        }
+    }
+
+    fn collect_prefixes<'a>(
+        &mut self,
+        count: usize,
+        phrase: impl Fn(usize) -> &'a [u8],
+        mut probe: &[u8],
+        (full_needle_len, id_base): (usize, u16),
+    ) -> bool {
+        let mut hi = count;
+        while !probe.is_empty() && hi > 0 {
+            let (mut lo, mut r) = (0usize, hi);
+            while lo < r {
+                let mid = lo + ((r - lo) >> 1);
+                if phrase(mid) <= probe {
+                    lo = mid + 1;
+                } else {
+                    r = mid;
+                }
+            }
+            if lo == 0 {
+                break;
+            }
+            let idx = lo - 1;
+            let ph = phrase(idx);
+            if probe.starts_with(ph) {
+                let tok_id = id_base + narrow::<u16, _>(idx);
+                if ph.len() == full_needle_len {
+                    self.body_accept_lo = tok_id;
+                    self.body_accept_hi = tok_id;
+                } else {
+                    let slot = usize::from(self.undecided_len);
+                    if slot >= self.undecided_toks.len() {
+                        return true;
+                    }
+                    self.undecided_toks[slot] = tok_id;
+                    self.undecided_mask |= 1u64 << (tok_id & 63);
+                    self.undecided_len += 1;
+                }
+                if ph.len() <= 1 {
+                    break;
+                }
+                probe = &probe[..ph.len() - 1];
+            } else {
+                let lcp = lcp_len(ph, probe);
+                if lcp == 0 {
+                    break;
+                }
+                probe = &probe[..lcp];
+            }
+            hi = idx;
+        }
+        false
     }
 }
 
@@ -1288,57 +1144,4 @@ fn lex_prefix_range<'a>(
         }
     }
     Some((lo, l - 1))
-}
-
-struct LexPrefixCollector<'a> {
-    exact_tok: &'a mut u16,
-    undecided: &'a mut Tok0UndecidedSet,
-    overflowed: &'a mut bool,
-}
-
-fn collect_lex_prefixes<'a>(
-    count: usize,
-    phrase: impl Fn(usize) -> &'a [u8],
-    mut probe: &[u8],
-    (full_needle_len, id_base): (usize, u16),
-    col: &mut LexPrefixCollector<'_>,
-) {
-    let mut hi = count;
-    while !probe.is_empty() && hi > 0 {
-        let (mut lo, mut r) = (0usize, hi);
-        while lo < r {
-            let mid = lo + ((r - lo) >> 1);
-            if phrase(mid) <= probe {
-                lo = mid + 1;
-            } else {
-                r = mid;
-            }
-        }
-        if lo == 0 {
-            break;
-        }
-        let idx = lo - 1;
-        let ph = phrase(idx);
-        if probe.starts_with(ph) {
-            let tok_id = id_base + narrow::<u16, _>(idx);
-            if ph.len() == full_needle_len {
-                *col.exact_tok = tok_id;
-            } else if !col.undecided.push(tok_id) {
-                *col.overflowed = true;
-                break;
-            }
-            if ph.len() <= 1 {
-                break;
-            }
-            probe = &probe[..ph.len() - 1];
-            hi = idx;
-        } else {
-            let lcp = lcp_len(ph, probe);
-            if lcp == 0 {
-                break;
-            }
-            probe = &probe[..lcp];
-            hi = idx;
-        }
-    }
 }

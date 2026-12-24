@@ -631,7 +631,7 @@ fn u12_simd_nfa_matches_scalar_across_all_matcher_variants() {
             let matcher = nfa.u12_simd(simd);
             for start in [0usize, 1, 2, 17, 34, 35, 36, 60] {
                 for end in [start, (start + 10).min(codes.len()), codes.len()] {
-                    let expected = nfa.scan_short_find::<false>(&stream, start..end, 0);
+                    let expected = nfa.scan_tokens_find(&table, &stream, start..end, 0);
                     let got = nfa.scan_u12_find_simd(simd, &matcher, &stream, start..end, 0);
                     assert_eq!(got, expected, "needle={needle:?} range={start}..{end}");
                 }
@@ -710,12 +710,11 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
                     U12NfaSimd::One(_) => 0,
                     U12NfaSimd::Four(_, _, _, _) => 2,
                     U12NfaSimd::Scalar => 4,
-                    U12NfaSimd::Empty => 5,
                 };
                 assert_eq!(got_kind, expected_kind, "needle={needle:?}");
                 for start in [0usize, 1] {
                     for end in [codes.len(), match_start + 16, match_start + 15] {
-                        let expected = nfa.scan_short_find::<false>(&stream, start..end, 0);
+                        let expected = nfa.scan_tokens_find(&table, &stream, start..end, 0);
                         let got = nfa.scan_u12_find_simd(simd, &matcher, &stream, start..end, 0);
                         assert_eq!(
                             got, expected,

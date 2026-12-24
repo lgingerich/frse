@@ -245,9 +245,6 @@ impl<'a> FrsePage<'a> {
                     return false;
                 }
                 fp.with_symbol_table(symbol_table, |table| {
-                    if table.all_slots_utf8() {
-                        return true;
-                    }
                     fp.symbol_view(payload).is_ok_and(|sym_view| {
                         table.stream_all_phrases_utf8(sym_view.exact_stream())
                     })

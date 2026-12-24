@@ -26,26 +26,6 @@ pub(crate) trait WireSink {
     /// Total bytes written (or counted) so far; writers use it to assert their exact sizes.
     fn written_bytes(&self) -> u64;
 
-    /// Returns `true` if this sink only counts serialized bytes and ignores byte contents.
-    #[inline]
-    fn is_counting(&self) -> bool {
-        false
-    }
-
-    /// Advance a counting sink by `len` bytes without materializing the payload.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a sink that materializes bytes: callers must check [`Self::is_counting`] first,
-    /// or the written bytes would drift from the counted size.
-    #[inline]
-    fn skip_bytes(&mut self, _len: usize) {
-        assert!(
-            self.is_counting(),
-            "skip_bytes is only valid on a counting sink; callers check is_counting() first"
-        );
-    }
-
     #[inline]
     fn write_u16_le(&mut self, value: u16) {
         self.extend_bytes(&value.to_le_bytes());
@@ -108,16 +88,6 @@ impl WireSink for CountingSink {
     #[inline]
     fn written_bytes(&self) -> u64 {
         self.bytes_count
-    }
-
-    #[inline]
-    fn is_counting(&self) -> bool {
-        true
-    }
-
-    #[inline]
-    fn skip_bytes(&mut self, len: usize) {
-        self.bytes_count += len as u64;
     }
 }
 

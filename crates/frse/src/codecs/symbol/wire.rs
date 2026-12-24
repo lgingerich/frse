@@ -87,24 +87,10 @@ impl SymbolTable {
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
         self.assert_wire_rules();
         if self.body_count == 0 {
-            if out.is_counting() {
-                out.skip_bytes(size_of::<u16>());
-            } else {
-                out.write_u16_le(0);
-            }
+            out.write_u16_le(0);
             return;
         }
         let body_count = usize::from(self.body_count);
-        if out.is_counting() {
-            let body_wire = body_count + (0..body_count).map(|i| self.phrase_len(i)).sum::<usize>();
-            let long_prefix_wire = if self.prefix_count > 0 {
-                size_of::<u16>() + usize::from(self.prefix_count) + self.prefix_bytes.len()
-            } else {
-                0
-            };
-            out.skip_bytes(size_of::<u16>() + 2 + long_prefix_wire + body_wire);
-            return;
-        }
         out.write_u16_le(self.body_count);
         let mut width_tag = match self.width {
             SymbolWidth::U8 => 0u8,
@@ -259,7 +245,6 @@ impl SymbolTable {
             *self = Self::empty();
             return Ok(());
         };
-        let prev_width = self.width;
         let prev_body_count = usize::from(self.body_count);
         let body_count = body_lens.len();
         let prefix_count = prefix_lens_minus_17.len();
@@ -267,16 +252,10 @@ impl SymbolTable {
         let table_capacity = symbol_table_capacity(width, total_count);
         match width {
             SymbolWidth::U8 => {
-                self.reload_u8_body(
-                    table_capacity,
-                    prev_width,
-                    prev_body_count,
-                    body_lens,
-                    body_phrases,
-                );
+                self.reload_u8_body(table_capacity, prev_body_count, body_lens, body_phrases);
             }
             SymbolWidth::U12 => {
-                self.reload_u12_body(table_capacity, prev_width, body_lens, body_phrases);
+                self.reload_u12_body(table_capacity, body_lens, body_phrases);
             }
         }
         self.prefix_offsets.clear();
@@ -305,82 +284,87 @@ impl SymbolTable {
     fn reload_u8_body(
         &mut self,
         table_capacity: usize,
-        prev_width: SymbolWidth,
         prev_body_count: usize,
         raw_lens: &[u8],
         raw_bytes: &[u8],
     ) {
         let body_count = raw_lens.len();
-        if prev_width != SymbolWidth::U8 {
-            // Release U12 TLS backing buffers when a cached slot transitions back to U8.
-            self.u12_meta = Vec::new();
-            self.u12_bytes = Vec::new();
-            self.u12_body_bytes = 0;
+        let was_u8 = matches!(self.body, super::BodyTable::U8 { .. });
+        if !was_u8 {
+            self.body = super::BodyTable::U8 {
+                lens_pad: Vec::new(),
+                table16: Vec::new(),
+            };
         }
-        self.lens_pad.clear();
-        self.lens_pad.resize(table_capacity, 0);
-        if self.table16.len() < table_capacity {
-            self.table16.resize(table_capacity, [0u8; 16]);
+        let super::BodyTable::U8 { lens_pad, table16 } = &mut self.body else {
+            unreachable!("body just set to U8");
+        };
+        lens_pad.clear();
+        lens_pad.resize(table_capacity, 0);
+        if table16.len() < table_capacity {
+            table16.resize(table_capacity, [0u8; 16]);
         } else {
-            self.table16.truncate(table_capacity);
+            table16.truncate(table_capacity);
         }
-        self.lens_pad[..body_count].copy_from_slice(raw_lens);
+        lens_pad[..body_count].copy_from_slice(raw_lens);
         let mut offset = 0usize;
-        for symbol_index in 0..body_count {
-            let phrase_len = usize::from(raw_lens[symbol_index]);
-            let slot = &mut self.table16[symbol_index];
+        for (slot, &phrase_len_u8) in table16[..body_count].iter_mut().zip(raw_lens) {
+            let phrase_len = usize::from(phrase_len_u8);
             slot[..phrase_len].copy_from_slice(&raw_bytes[offset..offset + phrase_len]);
             slot[phrase_len..].fill(0);
             offset += phrase_len;
         }
-        let stale_end = if prev_width == SymbolWidth::U8 {
+        let stale_end = if was_u8 {
             prev_body_count.min(table_capacity)
         } else {
             table_capacity
         };
         if body_count < stale_end {
-            self.table16[body_count..stale_end].fill([0u8; 16]);
+            table16[body_count..stale_end].fill([0u8; 16]);
         }
-        self.u12_body_bytes = 0;
     }
 
-    fn reload_u12_body(
-        &mut self,
-        table_capacity: usize,
-        prev_width: SymbolWidth,
-        raw_lens: &[u8],
-        raw_bytes: &[u8],
-    ) {
+    fn reload_u12_body(&mut self, table_capacity: usize, raw_lens: &[u8], raw_bytes: &[u8]) {
         let body_count = raw_lens.len();
-        if prev_width == SymbolWidth::U8 || !self.lens_pad.is_empty() || !self.table16.is_empty() {
-            // Release unused U8 TLS backing buffers when a cached slot transitions to packed.
-            self.lens_pad = Vec::new();
-            self.table16 = Vec::new();
+        if !matches!(self.body, super::BodyTable::U12 { .. }) {
+            self.body = super::BodyTable::U12 {
+                meta: Vec::new(),
+                bytes: Vec::new(),
+                body_bytes: 0,
+            };
         }
-        if self.u12_meta.len() < table_capacity {
-            self.u12_meta.resize(table_capacity, 0);
+        let super::BodyTable::U12 {
+            meta,
+            bytes,
+            body_bytes,
+        } = &mut self.body
+        else {
+            unreachable!("body just set to U12");
+        };
+        if meta.len() < table_capacity {
+            meta.resize(table_capacity, 0);
         } else {
-            self.u12_meta.truncate(table_capacity);
+            meta.truncate(table_capacity);
         }
         let mut off = 0u32;
-        for (slot, &phrase_len) in self.u12_meta[..body_count].iter_mut().zip(raw_lens) {
+        for (slot, &phrase_len) in meta[..body_count].iter_mut().zip(raw_lens) {
             *slot = (u32::from(phrase_len) << U12_META_LEN_SHIFT) | off;
             off += u32::from(phrase_len);
         }
         if body_count < table_capacity {
-            self.u12_meta[body_count..table_capacity].fill(0);
+            meta[body_count..table_capacity].fill(0);
         }
-        // Reuse existing `u12_bytes` backing without re-zeroing the untouched tail beyond
+        // Reuse existing `bytes` backing without re-zeroing the untouched tail beyond
         // `raw_bytes.len() + 16`; valid codes only load inside `0..raw_bytes.len() + 16`.
         let bytes_cap = u12_bytes_capacity(table_capacity);
-        if self.u12_bytes.len() < bytes_cap {
-            self.u12_bytes.resize(bytes_cap, 0);
+        if bytes.len() < bytes_cap {
+            bytes.resize(bytes_cap, 0);
         } else {
-            self.u12_bytes.truncate(bytes_cap);
+            bytes.truncate(bytes_cap);
         }
-        self.u12_bytes[..raw_bytes.len()].copy_from_slice(raw_bytes);
-        self.u12_bytes[raw_bytes.len()..raw_bytes.len() + usize::from(PHRASE_LEN_MAX)].fill(0);
-        self.u12_body_bytes = narrow(raw_bytes.len());
+        bytes[..raw_bytes.len()].copy_from_slice(raw_bytes);
+        bytes[raw_bytes.len()..raw_bytes.len() + usize::from(PHRASE_LEN_MAX)].fill(0);
+        *body_bytes = narrow(raw_bytes.len());
     }
 
     #[inline(always)]
@@ -793,29 +777,26 @@ mod tests {
         slot.reload_from_wire(&mut r_u8).expect("reload U8");
         assert!(slot.present_bytes().covers(b"h", false));
         assert!(slot.stream_all_phrases_utf8(&[0, 1]));
-        assert!(slot.table16.capacity() >= 256);
-        assert!(slot.lens_pad.capacity() >= 256);
+        assert!(matches!(slot.body, super::super::BodyTable::U8 { .. }));
         assert!(slot.prefix_bytes.capacity() >= 1600);
 
-        // 2. Reload U12 non-UTF-8 without long prefixes: must release U8 buffers, shrink prefix
+        // 2. Reload U12 non-UTF-8 without long prefixes: must switch to U12 BodyTable, shrink prefix
         //    buffers, and invalidate both `present_bytes` and `utf8_info`.
         let mut r_u12 = WireReader::new(&u12_wire);
         slot.reload_from_wire(&mut r_u12).expect("reload U12");
         assert_eq!(slot.width(), SymbolWidth::U12);
-        assert_eq!(slot.table16.capacity(), 0);
-        assert_eq!(slot.lens_pad.capacity(), 0);
+        assert!(matches!(slot.body, super::super::BodyTable::U12 { .. }));
         assert!(slot.prefix_bytes.capacity() <= 256);
         assert!(!slot.present_bytes().covers(b"h", false));
         assert!(slot.present_bytes().covers(&[0xFF], false));
         assert!(!slot.stream_all_phrases_utf8(&[0, 0, 0]));
 
-        // 3. Reload back to U8 ASCII: must release U12 buffers and refresh lazy caches.
+        // 3. Reload back to U8 ASCII: must switch back to U8 BodyTable and refresh lazy caches.
         let mut r_u8_again = WireReader::new(&u8_wire);
         slot.reload_from_wire(&mut r_u8_again)
             .expect("reload back to U8");
         assert_eq!(slot.width(), SymbolWidth::U8);
-        assert_eq!(slot.u12_meta.capacity(), 0);
-        assert_eq!(slot.u12_bytes.capacity(), 0);
+        assert!(matches!(slot.body, super::super::BodyTable::U8 { .. }));
         assert!(slot.stream_all_phrases_utf8(&[0, 1]));
         assert!(slot.present_bytes().covers(b"h", false));
     }
