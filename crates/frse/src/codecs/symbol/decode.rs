@@ -211,10 +211,10 @@ impl SymbolTable {
         if self.body_count == 0 || quarters.iter().all(|(t, _)| t.is_empty()) {
             return;
         }
-        match self.width {
-            SymbolWidth::U8 => decode_lanes_codec::<U8Codec<'_>, 4>(self, payload, quarters),
-            SymbolWidth::U12 => decode_lanes_codec::<U12Codec<'_>, 4>(self, payload, quarters),
-        }
+        dispatch!(simd_level(), simd => match self.width {
+            SymbolWidth::U8 => decode_lanes_codec::<_, U8Codec<'_>, 4>(self, simd, payload, quarters),
+            SymbolWidth::U12 => decode_lanes_codec::<_, U12Codec<'_>, 4>(self, simd, payload, quarters),
+        });
     }
 
     /// 2-half interleaved zero-bounds-check decoder for `U8` and `U12` body-only streams.
@@ -231,10 +231,10 @@ impl SymbolTable {
         if self.body_count == 0 || halves.iter().all(|(t, _)| t.is_empty()) {
             return;
         }
-        match self.width {
-            SymbolWidth::U8 => decode_lanes_codec::<U8Codec<'_>, 2>(self, payload, halves),
-            SymbolWidth::U12 => decode_lanes_codec::<U12Codec<'_>, 2>(self, payload, halves),
-        }
+        dispatch!(simd_level(), simd => match self.width {
+            SymbolWidth::U8 => decode_lanes_codec::<_, U8Codec<'_>, 2>(self, simd, payload, halves),
+            SymbolWidth::U12 => decode_lanes_codec::<_, U12Codec<'_>, 2>(self, simd, payload, halves),
+        });
     }
 
     /// 2-half batched decoder for `U8` and `U12` streams carrying self-delimiting token-0
@@ -891,14 +891,15 @@ macro_rules! step_pair_quad {
             $codec.load_quad_at_byte($s0, $in_off),
             $codec.load_quad_at_byte($s1, $in_off),
         );
+        let (Some(w0), Some(w1)) = ($o0.first_chunk_mut::<128>(), $o1.first_chunk_mut::<128>())
+        else {
+            break;
+        };
         let (a0, a1) = emit_quad_interleaved2(
             $codec,
             $store,
             ($codec.unpack_quad(ch0, 0), $codec.unpack_quad(ch1, 0)),
-            (
-                $o0.first_chunk_mut::<128>().expect("len >= 128"),
-                $o1.first_chunk_mut::<128>().expect("len >= 128"),
-            ),
+            (w0, w1),
         );
         $o0 = &mut $o0[a0..];
         $o1 = &mut $o1[a1..];
@@ -906,34 +907,46 @@ macro_rules! step_pair_quad {
 }
 
 #[inline(never)]
-fn decode_lanes_codec<'a, C: SymCodec<'a>, const N: usize>(
+fn decode_lanes_codec<'a, S: Simd, C: SymCodec<'a>, const N: usize>(
     sym: &'a SymbolTable,
+    simd: S,
     payload: &[u8],
     mut lanes: [(Range<usize>, &mut [u8]); N],
 ) {
-    let codec = C::bind(sym);
-    for (tokens, out) in &mut lanes {
-        codec.peel_odd_start(payload, tokens, out);
-    }
-    let mut max_quads = usize::MAX;
-    let mut byte_starts = [0usize; N];
-    for (i, (tokens, _)) in lanes.iter().enumerate() {
-        max_quads = max_quads.min((tokens.end - tokens.start) / 4);
-        byte_starts[i] = codec.token_byte_offset(tokens.start);
-    }
-    let (decoded_tokens, offs) = {
-        let outs: [&mut [u8]; N] = lanes.each_mut().map(|(_, o)| &mut **o);
-        if codec.sym().len_max <= 8 {
-            decode_lanes_body_quads(codec, Store64, payload, (byte_starts, max_quads), outs)
-        } else {
-            decode_lanes_body_quads(codec, Store16, payload, (byte_starts, max_quads), outs)
-        }
-    };
-    for ((tokens, out), off) in lanes.into_iter().zip(offs) {
-        let tail = tokens.start + decoded_tokens..tokens.end;
-        codec.assert_even_tail(&tail);
-        let _ = decode_stream_codec(codec, payload, tail, &mut out[off..]);
-    }
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let codec = C::bind(sym);
+            for (tokens, out) in &mut lanes {
+                codec.peel_odd_start(payload, tokens, out);
+            }
+            let mut max_quads = usize::MAX;
+            let mut byte_starts = [0usize; N];
+            for (i, (tokens, _)) in lanes.iter().enumerate() {
+                max_quads = max_quads.min((tokens.end - tokens.start) / 4);
+                byte_starts[i] = codec.token_byte_offset(tokens.start);
+            }
+            let (decoded_tokens, offs) = {
+                let outs: [&mut [u8]; N] = lanes.each_mut().map(|(_, o)| &mut **o);
+                if codec.sym().len_max <= 8 {
+                    decode_lanes_body_quads(codec, Store64, payload, (byte_starts, max_quads), outs)
+                } else {
+                    decode_lanes_body_quads(
+                        codec,
+                        Store128(simd),
+                        payload,
+                        (byte_starts, max_quads),
+                        outs,
+                    )
+                }
+            };
+            for ((tokens, out), off) in lanes.into_iter().zip(offs) {
+                let tail = tokens.start + decoded_tokens..tokens.end;
+                codec.assert_even_tail(&tail);
+                let _ = decode_stream_codec(codec, payload, tail, &mut out[off..]);
+            }
+        },
+    );
 }
 
 #[inline(always)]
@@ -961,7 +974,7 @@ fn decode_lanes_body_quads<'a, C: SymCodec<'a>, W: CopyStore, const N: usize>(
                 it.next().expect("N=2 lane 1"),
             );
             let (s0, s1) = (streams[0], streams[1]);
-            while in_off + C::QUAD_LOAD_BYTES <= stream_len && o0.len().min(o1.len()) >= 128 {
+            while in_off + C::QUAD_LOAD_BYTES <= stream_len {
                 step_pair_quad!(codec, store, s0, s1, in_off, o0, o1);
                 in_off += C::QUAD_STEP_BYTES;
             }

@@ -676,6 +676,40 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             .map(|i| pos + i)
     }
 
+    /// Sweep `haystack` in a single 64-byte SIMD pass for a 1-byte needle, invoking
+    /// `on_hit(rel_base, mask)` for every non-empty 64-byte block (and tail).
+    #[inline(always)]
+    pub(crate) fn scan_single_blocks64(&self, haystack: &[u8], mut on_hit: impl FnMut(usize, u64)) {
+        let (chunks64, rem64) = haystack.as_chunks::<64>();
+        for (ci, chunk) in chunks64.iter().enumerate() {
+            let eq0 = self.eq_first_16(&chunk[0..16]);
+            let eq1 = self.eq_first_16(&chunk[16..32]);
+            let eq2 = self.eq_first_16(&chunk[32..48]);
+            let eq3 = self.eq_first_16(&chunk[48..64]);
+            if ((eq0 | eq1) | (eq2 | eq3)).any_true() {
+                on_hit(ci * 64, pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3));
+            }
+        }
+        let mut pos = chunks64.len() * 64;
+        let (chunks16, tail) = rem64.as_chunks::<16>();
+        for chunk in chunks16 {
+            let eq = self.eq_first_16(chunk);
+            if eq.any_true() {
+                on_hit(pos, eq.to_bitmask() & 0xFFFF);
+            }
+            pos += 16;
+        }
+        let mut tail_mask = 0u64;
+        for (i, &b) in tail.iter().enumerate() {
+            if norm_byte::<IGNORE_ASCII_CASE>(b) == self.first {
+                tail_mask |= 1u64 << i;
+            }
+        }
+        if tail_mask != 0 {
+            on_hit(pos, tail_mask);
+        }
+    }
+
     #[inline(always)]
     fn verify_or_fallback(
         &self,

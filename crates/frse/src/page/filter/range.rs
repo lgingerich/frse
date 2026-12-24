@@ -15,6 +15,117 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 // Range comparisons (`lt`, `le`, `gt`, `ge`, `between`)
 // ================================================================================================
 
+#[inline]
+fn pad_zero_be(bytes: &[u8]) -> u64 {
+    if let Some(&chunk) = bytes.first_chunk::<8>() {
+        u64::from_be_bytes(chunk)
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        u64::from_be_bytes(buf)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn matches_bounds_cold(row: &[u8], lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
+    matches_bounds(row, lower, upper)
+}
+
+/// Precomputed 64-bit big-endian head intervals for branch-light lexicographic range checks on
+/// rows of length `>= 8` (boundary ties and short rows take the `#[cold]` exact fallback).
+#[derive(Clone, Copy)]
+struct FastRangeHead<'a> {
+    possible_lo: u64,
+    possible_hi: u64,
+    accept_lo: u64,
+    accept_hi: u64,
+    lower: Bound<&'a [u8]>,
+    upper: Bound<&'a [u8]>,
+}
+
+impl<'a> FastRangeHead<'a> {
+    #[inline]
+    fn new(lower: Bound<&'a [u8]>, upper: Bound<&'a [u8]>) -> Self {
+        let (lo_p, lo_a) = match lower {
+            Bound::Unbounded => (0, Some(0)),
+            Bound::Included(b) => {
+                let h = pad_zero_be(b);
+                (
+                    h,
+                    if b.len() <= 8 {
+                        Some(h)
+                    } else {
+                        h.checked_add(1)
+                    },
+                )
+            }
+            Bound::Excluded(b) => {
+                let h = pad_zero_be(b);
+                (
+                    h,
+                    if b.len() < 8 {
+                        Some(h)
+                    } else {
+                        h.checked_add(1)
+                    },
+                )
+            }
+        };
+        let (hi_p, hi_a) = match upper {
+            Bound::Unbounded => (Some(u64::MAX), Some(u64::MAX)),
+            Bound::Included(b) => {
+                let h = pad_zero_be(b);
+                if b.len() < 8 {
+                    let prev = h.checked_sub(1);
+                    (prev, prev)
+                } else {
+                    (Some(h), h.checked_sub(1))
+                }
+            }
+            Bound::Excluded(b) => {
+                let h = pad_zero_be(b);
+                if b.len() <= 8 {
+                    let prev = h.checked_sub(1);
+                    (prev, prev)
+                } else {
+                    (Some(h), h.checked_sub(1))
+                }
+            }
+        };
+        let (possible_lo, possible_hi) = hi_p
+            .filter(|&hi| lo_p <= hi)
+            .map_or((1, 0), |hi| (lo_p, hi));
+        let (accept_lo, accept_hi) = lo_a
+            .zip(hi_a)
+            .filter(|&(lo, hi)| lo <= hi)
+            .unwrap_or((1, 0));
+        Self {
+            possible_lo,
+            possible_hi,
+            accept_lo,
+            accept_hi,
+            lower,
+            upper,
+        }
+    }
+
+    #[inline(always)]
+    fn matches(&self, row: &[u8]) -> bool {
+        let Some(&chunk) = row.first_chunk::<8>() else {
+            return matches_bounds_cold(row, self.lower, self.upper);
+        };
+        let w = u64::from_be_bytes(chunk);
+        if w < self.possible_lo || w > self.possible_hi {
+            return false;
+        }
+        if w >= self.accept_lo && w <= self.accept_hi {
+            return true;
+        }
+        matches_bounds_cold(row, self.lower, self.upper)
+    }
+}
+
 impl PageScan<'_> {
     pub(super) fn between(
         self,
@@ -201,6 +312,7 @@ impl FramedScan<'_> {
                 ResidualLayout::Empty | ResidualLayout::Raw { .. } => {}
             }
         }
-        self.filter_rows(out, LenRange::ANY, |row| matches_bounds(row, lower, upper))
+        let fast = FastRangeHead::new(lower, upper);
+        self.filter_rows(out, LenRange::ANY, |row| fast.matches(row))
     }
 }

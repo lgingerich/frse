@@ -193,8 +193,86 @@ impl NeedleHashCore {
     }
 }
 
+#[inline(always)]
+fn read_word8<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u64 {
+    let w = u64::from_le_bytes(*bytes.first_chunk::<8>().expect("len >= 8"));
+    if IGNORE_ASCII_CASE {
+        ascii_lower_word(w)
+    } else {
+        w
+    }
+}
+
+/// 8-byte head prefilter shared by [`NeedleSet`] (`Direct + Raw`) and [`PackedNeedleSet`]
+/// (`Direct + Radix`): 4-way register compare for `<= 4` needles, 2-bit register-blocked Bloom for
+/// `> 4` needles.
+pub(super) enum Fast8Prefilter {
+    Disabled,
+    Small([u64; 4]),
+    Bloom { words: Vec<u64>, mask: u64 },
+}
+
+impl Fast8Prefilter {
+    fn build<'a, const IGNORE_ASCII_CASE: bool>(
+        count: usize,
+        mut get: impl FnMut(usize) -> &'a [u8],
+    ) -> Self {
+        if count == 0 {
+            return Self::Disabled;
+        }
+        for i in 0..count {
+            if get(i).len() < 8 {
+                return Self::Disabled;
+            }
+        }
+        if count <= 4 {
+            let first = read_word8::<IGNORE_ASCII_CASE>(get(0));
+            let mut anchors = [first; 4];
+            for (i, slot) in anchors.iter_mut().enumerate().take(count).skip(1) {
+                *slot = read_word8::<IGNORE_ASCII_CASE>(get(i));
+            }
+            return Self::Small(anchors);
+        }
+        let bloom_words = (count.saturating_mul(2)).next_power_of_two().clamp(16, 512);
+        let mask = (bloom_words - 1) as u64;
+        let mut words = vec![0u64; bloom_words];
+        for i in 0..count {
+            let h = mix64(read_word8::<IGNORE_ASCII_CASE>(get(i)));
+            words[u64_to_usize(h & mask)] |=
+                (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
+        }
+        Self::Bloom { words, mask }
+    }
+
+    #[inline(always)]
+    pub(super) fn may_match_small(anchors: [u64; 4], word: u64) -> bool {
+        (word == anchors[0]) | (word == anchors[1]) | (word == anchors[2]) | (word == anchors[3])
+    }
+
+    #[inline(always)]
+    pub(super) fn may_match_bloom(words: &[u64], mask: u64, word: u64) -> bool {
+        bloom_may_hit(words, mask, word)
+    }
+
+    #[inline(always)]
+    pub(super) fn may_match<const IGNORE_ASCII_CASE: bool>(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Disabled => true,
+            Self::Small(anchors) => {
+                bytes.len() >= 8
+                    && Self::may_match_small(*anchors, read_word8::<IGNORE_ASCII_CASE>(bytes))
+            }
+            Self::Bloom { words, mask } => {
+                bytes.len() >= 8
+                    && Self::may_match_bloom(words, *mask, read_word8::<IGNORE_ASCII_CASE>(bytes))
+            }
+        }
+    }
+}
+
 /// Fast `O(1)` membership set over borrowed byte slices for `IN (v1, ..., vK)` pushdown,
-/// with a 64-bit length bitmask and direct-mapped tagged 16-byte prefix table.
+/// with a 64-bit length bitmask, direct-mapped tagged 16-byte prefix table, and optional 8-byte
+/// head prefilter.
 pub(super) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
     needles: &'a [&'a [u8]],
     core: NeedleHashCore,
@@ -204,55 +282,95 @@ pub(super) struct NeedleSet<'a, const IGNORE_ASCII_CASE: bool> {
     head_mask: u64,
 }
 
+fn build_head16_slots<const IGNORE_ASCII_CASE: bool>(needles: &[&[u8]]) -> (Vec<u64>, u64, bool) {
+    let count = needles.len();
+    if !(1..=512).contains(&count) {
+        return (Vec::new(), 0, true);
+    }
+    let head_cap = (count.saturating_mul(4))
+        .next_power_of_two()
+        .clamp(16, 1024);
+    let head_mask = (head_cap - 1) as u64;
+    let mask_usize = head_cap - 1;
+    let mut head_slots = vec![HEAD_EMPTY; head_cap];
+    let mut need_full_hash = false;
+    for (i, &s) in needles.iter().enumerate() {
+        let Ok(len_u32) = u32::try_from(s.len()) else {
+            return (Vec::new(), 0, true);
+        };
+        let h = hash_head16_len::<IGNORE_ASCII_CASE>(s, len_u32);
+        let tag = h & !0xFFFF_FFFF;
+        let mut pos = u64_to_usize(h) & mask_usize;
+        loop {
+            let entry = head_slots[pos];
+            if entry == HEAD_EMPTY {
+                head_slots[pos] = tag | u64::from(narrow::<u32, _>(i) + 1);
+                break;
+            }
+            if entry != HEAD_MULTI && ((entry ^ h) >> 32) == 0 {
+                let prev = needles[head_slot_index(entry) as usize];
+                if prev.len() == s.len()
+                    && slices_eq_case::<IGNORE_ASCII_CASE>(
+                        &prev[..s.len().min(16)],
+                        &s[..s.len().min(16)],
+                    )
+                {
+                    if !slices_eq_case::<IGNORE_ASCII_CASE>(prev, s) {
+                        head_slots[pos] = HEAD_MULTI;
+                        need_full_hash = true;
+                    }
+                    break;
+                }
+            }
+            pos = (pos + 1) & mask_usize;
+        }
+    }
+    (head_slots, head_mask, need_full_hash)
+}
+
 impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
     #[must_use]
     pub(super) fn new(needles: &'a [&'a [u8]]) -> Self {
-        let count = needles.len();
-        let is_dup = |i: usize, s: &[u8]| {
-            needles[i].len() == s.len() && slices_eq_case::<IGNORE_ASCII_CASE>(needles[i], s)
-        };
-        let core = NeedleHashCore::build(
-            count,
-            |i| needles[i].len(),
-            |i| needles[i],
-            |_, s| {
-                (
-                    fast_hash_bytes::<IGNORE_ASCII_CASE>(s),
-                    u32::try_from(s.len()).unwrap_or(u32::MAX),
-                )
-            },
-            is_dup,
-        );
-        let head_cap = (count.saturating_mul(4))
-            .next_power_of_two()
-            .clamp(16, 1024);
-        let head_mask = (head_cap - 1) as u64;
-        let mut head_slots = if count > 0 && count < HEAD_MAX_NEEDLES {
-            vec![HEAD_EMPTY; head_cap]
-        } else {
-            Vec::new()
-        };
-        if !head_slots.is_empty() {
-            for (i, &s) in needles.iter().enumerate() {
-                let Ok(len_u32) = u32::try_from(s.len()) else {
-                    head_slots.clear();
-                    break;
-                };
-                let h = hash_head16_len::<IGNORE_ASCII_CASE>(s, len_u32);
-                let slot = &mut head_slots[u64_to_usize(h & head_mask)];
-                if *slot == HEAD_EMPTY {
-                    *slot = (h & !0xFFFF_FFFF) | u64::from(narrow::<u32, _>(i) + 1);
-                } else if *slot != HEAD_MULTI && !is_dup(head_slot_index(*slot) as usize, s) {
-                    *slot = HEAD_MULTI;
-                }
-            }
+        let mut lens = LenFilter::EMPTY;
+        for &s in needles {
+            lens.record(s.len());
         }
+        let (head_slots, head_mask, need_full_hash) =
+            build_head16_slots::<IGNORE_ASCII_CASE>(needles);
+        let core = if need_full_hash {
+            NeedleHashCore::build(
+                needles.len(),
+                |i| needles[i].len(),
+                |i| needles[i],
+                |_, s| {
+                    (
+                        fast_hash_bytes::<IGNORE_ASCII_CASE>(s),
+                        u32::try_from(s.len()).unwrap_or(u32::MAX),
+                    )
+                },
+                |i, s| {
+                    needles[i].len() == s.len()
+                        && slices_eq_case::<IGNORE_ASCII_CASE>(needles[i], s)
+                },
+            )
+        } else {
+            NeedleHashCore {
+                slots: Vec::new(),
+                mask: 0,
+                lens,
+            }
+        };
         Self {
             needles,
             core,
             head_slots,
             head_mask,
         }
+    }
+
+    #[must_use]
+    pub(super) fn build_fast8_prefilter(&self) -> Fast8Prefilter {
+        Fast8Prefilter::build::<IGNORE_ASCII_CASE>(self.needles.len(), |i| self.needles[i])
     }
 
     #[inline(always)]
@@ -286,15 +404,25 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
         let flen = full_len as usize;
         if !self.head_slots.is_empty() {
             let h = hash_head16_len::<IGNORE_ASCII_CASE>(head, full_len);
-            let entry = self.head_slots[u64_to_usize(h & self.head_mask)];
-            if ((entry ^ h) >> 32) == 0 && entry != HEAD_EMPTY {
-                let bn = self.needles[head_slot_index(entry) as usize];
-                return bn.len() == flen
-                    && slices_eq_case::<IGNORE_ASCII_CASE>(head, &bn[..head.len()])
-                    && (flen <= 16 || verify_long(Some(bn)));
-            }
-            if entry != HEAD_MULTI {
-                return false;
+            let mask_usize = u64_to_usize(self.head_mask);
+            let mut pos = u64_to_usize(h) & mask_usize;
+            loop {
+                let entry = self.head_slots[pos];
+                if entry == HEAD_EMPTY {
+                    return false;
+                }
+                if entry == HEAD_MULTI {
+                    break;
+                }
+                if ((entry ^ h) >> 32) == 0 {
+                    let bn = self.needles[head_slot_index(entry) as usize];
+                    if bn.len() == flen
+                        && slices_eq_case::<IGNORE_ASCII_CASE>(head, &bn[..head.len()])
+                    {
+                        return flen <= 16 || verify_long(Some(bn));
+                    }
+                }
+                pos = (pos + 1) & mask_usize;
             }
         }
         if flen <= 16 {
@@ -323,6 +451,13 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
         self.contains_after_prefilter(candidate)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub(super) fn contains_cold(&self, candidate: &[u8]) -> bool {
+        self.contains(candidate)
+    }
+
     #[inline(never)]
     pub(super) fn contains_after_prefilter(&self, candidate: &[u8]) -> bool {
         let clen = u32::try_from(candidate.len()).unwrap_or(u32::MAX);
@@ -346,14 +481,13 @@ fn bloom_may_hit(words: &[u64], mask: u64, key: u64) -> bool {
 }
 
 /// Owned `O(1)` membership set for compressed `Direct + Radix` `IN` needles, keying by
-/// `(decoded_row_len, packed_bytes)` with a register-blocked 8-byte head Bloom prefilter.
+/// `(decoded_row_len, packed_bytes)` with an 8-byte head prefilter.
 pub(super) struct PackedNeedleSet {
     buf: Vec<u8>,
     /// `(start, end, decoded_rlen)` per entry.
     entries: Vec<(u32, u32, u32)>,
     core: NeedleHashCore,
-    bloom: Vec<u64>,
-    bloom_mask: u64,
+    prefilter: Fast8Prefilter,
 }
 
 impl PackedNeedleSet {
@@ -378,30 +512,15 @@ impl PackedNeedleSet {
                 &buf[es as usize..ee as usize] == s
             },
         );
-        let bloom_words = (count.saturating_mul(2)).next_power_of_two().clamp(16, 512);
-        let bloom_mask = (bloom_words - 1) as u64;
-        let mut bloom = if count > 0 {
-            vec![0u64; bloom_words]
-        } else {
-            Vec::new()
-        };
-        if !bloom.is_empty() {
-            for &(s, e, _) in &entries {
-                let Some(head) = buf[s as usize..e as usize].first_chunk::<8>() else {
-                    bloom.clear();
-                    break;
-                };
-                let h = mix64(u64::from_le_bytes(*head));
-                bloom[u64_to_usize(h & bloom_mask)] |=
-                    (1u64 << ((h >> 24) & 63)) | (1u64 << ((h >> 32) & 63));
-            }
-        }
+        let prefilter = Fast8Prefilter::build::<false>(count, |i| {
+            let (s, e, _) = entries[i];
+            &buf[s as usize..e as usize]
+        });
         Self {
             buf,
             entries,
             core,
-            bloom,
-            bloom_mask,
+            prefilter,
         }
     }
 
@@ -413,8 +532,8 @@ impl PackedNeedleSet {
 
     #[inline(always)]
     #[must_use]
-    pub(super) const fn has_bloom(&self) -> bool {
-        !self.bloom.is_empty()
+    pub(super) const fn prefilter(&self) -> &Fast8Prefilter {
+        &self.prefilter
     }
 
     #[inline(always)]
@@ -437,28 +556,13 @@ impl PackedNeedleSet {
 
     #[inline(always)]
     #[must_use]
-    pub(super) fn contains_bloom_8(&self, rlen: u32, packed: &[u8]) -> bool {
-        let head = u64::from_le_bytes(*packed.first_chunk::<8>().expect("step >= 8"));
-        bloom_may_hit(&self.bloom, self.bloom_mask, head)
-            && self.contains_after_prefilter(rlen, packed)
-    }
-
-    #[inline(always)]
-    #[must_use]
     pub(super) fn contains_known_len(&self, rlen: u32, packed: &[u8]) -> bool {
-        if !self.bloom.is_empty() {
-            let Some(head) = packed.first_chunk::<8>() else {
-                return false;
-            };
-            if !bloom_may_hit(&self.bloom, self.bloom_mask, u64::from_le_bytes(*head)) {
-                return false;
-            }
-        }
-        self.contains_after_prefilter(rlen, packed)
+        self.prefilter.may_match::<false>(packed) && self.contains_after_prefilter(rlen, packed)
     }
 
+    #[cold]
     #[inline(never)]
-    fn contains_after_prefilter(&self, rlen: u32, packed: &[u8]) -> bool {
+    pub(super) fn contains_after_prefilter(&self, rlen: u32, packed: &[u8]) -> bool {
         self.core.contains(
             self.entries.len(),
             || Self::packed_hash(packed, rlen),

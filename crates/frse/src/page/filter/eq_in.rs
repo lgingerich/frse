@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use super::delta16::{for_each_delta16_quarter, quarter_min_plen_tail};
-use super::needle_set::{NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet};
+use super::needle_set::{Fast8Prefilter, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet};
 use super::radix::{
     TryPackCi, clean_radix_const_res_len, scan_fixed_stride_groups_with, try_pack_radix_eq_needle,
 };
@@ -169,31 +169,14 @@ impl FramedScan<'_> {
                     out,
                 );
             }
-        } else {
-            match self.fp.layout.residuals {
-                ResidualLayout::Symbol { .. } => {
-                    return self.filter_in_direct_symbol::<IGNORE_ASCII_CASE>(
-                        lens,
-                        len_range,
-                        body_needles,
-                        out,
-                    );
-                }
-                ResidualLayout::Radix { .. } => {
-                    if self.filter_in_direct_radix::<IGNORE_ASCII_CASE>(lens, body_needles, out)? {
-                        return Ok(());
-                    }
-                }
-                ResidualLayout::RowLz { payload } => {
-                    return self.filter_in_direct_row_lz::<IGNORE_ASCII_CASE>(
-                        payload,
-                        len_range,
-                        body_needles,
-                        out,
-                    );
-                }
-                _ => {}
-            }
+        } else if self.filter_in_direct_residual::<IGNORE_ASCII_CASE>(
+            lens,
+            cp_len,
+            len_range,
+            body_needles,
+            out,
+        )? {
+            return Ok(());
         }
         out.fill(0);
         let set = NeedleSet::<IGNORE_ASCII_CASE>::new(needles);
@@ -201,6 +184,92 @@ impl FramedScan<'_> {
             return Ok(());
         };
         self.filter_rows(out, full_range, |row| set.contains(row))
+    }
+
+    fn filter_in_direct_residual<const IGNORE_ASCII_CASE: bool>(
+        self,
+        lens: IndexedPackedU32<'_>,
+        cp_len: u32,
+        len_range: LenRange,
+        body_needles: &[&[u8]],
+        out: &mut [u64],
+    ) -> Result<bool, FrseError> {
+        match self.fp.layout.residuals {
+            ResidualLayout::Symbol { .. } => {
+                self.filter_in_direct_symbol::<IGNORE_ASCII_CASE>(
+                    lens,
+                    len_range,
+                    body_needles,
+                    out,
+                )?;
+                Ok(true)
+            }
+            ResidualLayout::Radix { .. } => {
+                self.filter_in_direct_radix::<IGNORE_ASCII_CASE>(lens, body_needles, out)
+            }
+            ResidualLayout::RowLz { payload } => {
+                self.filter_in_direct_row_lz::<IGNORE_ASCII_CASE>(
+                    payload,
+                    len_range,
+                    body_needles,
+                    out,
+                )?;
+                Ok(true)
+            }
+            ResidualLayout::Raw { payload } if cp_len == 0 => {
+                if let Some(const_len) = lens.constant_value() {
+                    self.filter_in_direct_raw_const_len::<IGNORE_ASCII_CASE>(
+                        payload,
+                        const_len,
+                        body_needles,
+                        out,
+                    )?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn filter_in_direct_raw_const_len<const IGNORE_ASCII_CASE: bool>(
+        self,
+        payload: SectionSpan,
+        const_len: u32,
+        body_needles: &[&[u8]],
+        out: &mut [u64],
+    ) -> Result<(), FrseError> {
+        let set = NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles);
+        if !set.may_match_len(const_len as usize) {
+            return Ok(());
+        }
+        let raw_view = self.fp.raw_view(payload)?;
+        let step = const_len as usize;
+        let norm = |row: &[u8]| {
+            let w = u64::from_le_bytes(*row.first_chunk::<8>().expect("step >= 8"));
+            if IGNORE_ASCII_CASE {
+                crate::util::bytes::ascii_lower_word(w)
+            } else {
+                w
+            }
+        };
+        match set.build_fast8_prefilter() {
+            Fast8Prefilter::Small(anchors) if step >= 8 => {
+                self.scan_raw_const_len(raw_view.data, step, out, &mut |row| {
+                    Fast8Prefilter::may_match_small(anchors, norm(row)) && set.contains_cold(row)
+                });
+            }
+            Fast8Prefilter::Bloom { words, mask } if step >= 8 => {
+                self.scan_raw_const_len(raw_view.data, step, out, &mut |row| {
+                    Fast8Prefilter::may_match_bloom(&words, mask, norm(row))
+                        && set.contains_cold(row)
+                });
+            }
+            _ => {
+                self.scan_raw_const_len(raw_view.data, step, out, &mut |row| set.contains(row));
+            }
+        }
+        Ok(())
     }
 
     fn filter_in_direct_symbol<const IGNORE_ASCII_CASE: bool>(
@@ -220,7 +289,6 @@ impl FramedScan<'_> {
         let cp_len = self.fp.cp_len();
         let sym_view = self.fp.symbol_view(payload)?;
         let set = NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles);
-        let heads = NeedleAffixes::heads::<IGNORE_ASCII_CASE>(body_needles);
         let max_active = self.scope.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
             let use_verdicts = should_build_symbol_verdicts(max_active, table.symbol_count());
@@ -241,15 +309,17 @@ impl FramedScan<'_> {
                     with_query_scratch(
                         |s| &s.verdicts,
                         |head_v| {
-                            if use_verdicts
-                                && table
+                            if use_verdicts {
+                                let heads = NeedleAffixes::heads::<IGNORE_ASCII_CASE>(body_needles);
+                                if table
                                     .build_in_affix_verdicts::<false, IGNORE_ASCII_CASE>(
                                         &heads, head_v,
                                     )
                                     .iter()
                                     .all(|&v| v == Verdict::Reject)
-                            {
-                                return;
+                                {
+                                    return;
+                                }
                             }
                             let verdicts = if use_verdicts {
                                 (head_v.as_slice(), tail_v.as_slice())
@@ -370,23 +440,7 @@ impl FramedScan<'_> {
             if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
                 let const_len = cp_len + crate::util::narrow::<u32, _>(res_len);
                 if packed_set.may_match_rlen(const_len) {
-                    match (packed_set.has_bloom() && step >= 8, step) {
-                        (true, 16) => {
-                            scan_fixed_stride_groups_with::<16>(self, ctx, 16, out, |c| {
-                                packed_set.contains_bloom_8(const_len, c)
-                            })
-                        }
-                        (true, _) => {
-                            scan_fixed_stride_groups_with::<0>(self, ctx, step, out, |c| {
-                                packed_set.contains_bloom_8(const_len, c)
-                            })
-                        }
-                        (false, _) => {
-                            scan_fixed_stride_groups_with::<0>(self, ctx, step, out, |c| {
-                                packed_set.contains_known_len(const_len, c)
-                            })
-                        }
-                    }
+                    scan_in_direct_radix_const_len(self, ctx, (const_len, step), &packed_set, out);
                 }
                 return true;
             }
@@ -504,6 +558,51 @@ impl FramedScan<'_> {
     }
 }
 
+fn scan_in_direct_radix_const_len(
+    scan: FramedScan<'_>,
+    ctx: crate::page::repr::RadixGroupCtx<'_>,
+    (const_len, step): (u32, usize),
+    packed_set: &PackedNeedleSet,
+    out: &mut [u64],
+) {
+    let read8 = |c: &[u8]| u64::from_le_bytes(*c.first_chunk::<8>().expect("step >= 8"));
+    match (packed_set.prefilter(), step) {
+        (Fast8Prefilter::Small(anchors), 16) => {
+            let a = *anchors;
+            scan_fixed_stride_groups_with::<16>(scan, ctx, 16, out, |c| {
+                Fast8Prefilter::may_match_small(a, read8(c))
+                    && packed_set.contains_after_prefilter(const_len, c)
+            });
+        }
+        (Fast8Prefilter::Small(anchors), _) if step >= 8 => {
+            let a = *anchors;
+            scan_fixed_stride_groups_with::<0>(scan, ctx, step, out, |c| {
+                Fast8Prefilter::may_match_small(a, read8(c))
+                    && packed_set.contains_after_prefilter(const_len, c)
+            });
+        }
+        (Fast8Prefilter::Bloom { words, mask }, 16) => {
+            let m = *mask;
+            scan_fixed_stride_groups_with::<16>(scan, ctx, 16, out, |c| {
+                Fast8Prefilter::may_match_bloom(words, m, read8(c))
+                    && packed_set.contains_after_prefilter(const_len, c)
+            });
+        }
+        (Fast8Prefilter::Bloom { words, mask }, _) if step >= 8 => {
+            let m = *mask;
+            scan_fixed_stride_groups_with::<0>(scan, ctx, step, out, |c| {
+                Fast8Prefilter::may_match_bloom(words, m, read8(c))
+                    && packed_set.contains_after_prefilter(const_len, c)
+            });
+        }
+        _ => {
+            scan_fixed_stride_groups_with::<0>(scan, ctx, step, out, |c| {
+                packed_set.contains_known_len(const_len, c)
+            });
+        }
+    }
+}
+
 fn strip_in_body_needles<'n, const IGNORE_ASCII_CASE: bool>(
     fp: FramedPage<'_>,
     needles: &'n [&'n [u8]],
@@ -546,15 +645,22 @@ fn eval_in_direct_symbol_row_width<const IS_U8: bool, const IGNORE_ASCII_CASE: b
         prefix_len,
         head_buf,
     );
-    set.verify_head16(&head_buf[..prefix_len], blen_u32, |uniq| match uniq {
-        Some(bn) => table.early_exit_eq::<IGNORE_ASCII_CASE>(stream, toks, bn),
-        None => {
-            let pad = usize::from(PHRASE_LEN_MAX);
-            if row_buf.len() < blen + pad {
-                row_buf.resize(blen + pad, 0);
-            }
-            let _ = table.decode_random_access_tokens(stream, toks, &mut row_buf[..blen + pad]);
-            set.contains_after_prefilter(&row_buf[..blen])
+    set.verify_head16(&head_buf[..prefix_len], blen_u32, |uniq| {
+        if let Some(bn) = uniq
+            && blen <= 64
+        {
+            return table.early_exit_eq::<IGNORE_ASCII_CASE>(stream, toks, bn);
+        }
+        // After a 16-byte head + exact-length match on a long row (`> 64 B`), most candidates are
+        // full matches where quad-unrolled decode + SIMD `memcmp` beats token-by-token compare.
+        let pad = usize::from(PHRASE_LEN_MAX);
+        if row_buf.len() < blen + pad {
+            row_buf.resize(blen + pad, 0);
+        }
+        let _ = table.decode_random_access_tokens(stream, toks, &mut row_buf[..blen + pad]);
+        match uniq {
+            Some(bn) => bytes_eq(&row_buf[..blen], bn, IGNORE_ASCII_CASE),
+            None => set.contains_after_prefilter(&row_buf[..blen]),
         }
     })
 }

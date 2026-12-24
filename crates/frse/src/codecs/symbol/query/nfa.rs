@@ -681,13 +681,13 @@ impl NfaFilter {
                 };
                 let tok_end = bounds.1;
                 let mut byte_off = u12_byte_offset(tok);
-                while tok + 16 <= tok_end {
-                    let c0 = payload[byte_off..]
-                        .first_chunk::<16>()
-                        .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
-                    let c1 = payload[byte_off + 12..]
-                        .first_chunk::<16>()
-                        .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
+                while tok + 16 <= tok_end && byte_off + 28 <= payload.len() {
+                    let c0: &[u8; 16] = payload[byte_off..byte_off + 16]
+                        .try_into()
+                        .expect("byte_off + 28 <= payload.len()");
+                    let c1: &[u8; 16] = payload[byte_off + 12..byte_off + 28]
+                        .try_into()
+                        .expect("byte_off + 28 <= payload.len()");
                     if let Some(bits) = match16(simd, unpack8(c0), unpack8(c1))
                         && let Some(hit) = self.verify_bits::<false, SYMBOLS_MAX, CHECK_FLAG>(
                             tables, payload, bounds, tok, bits,
@@ -698,10 +698,10 @@ impl NfaFilter {
                     tok += 16;
                     byte_off += 24;
                 }
-                if tok + 8 <= tok_end {
-                    let c0 = payload[byte_off..]
-                        .first_chunk::<16>()
-                        .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
+                if tok + 8 <= tok_end && byte_off + 16 <= payload.len() {
+                    let c0: &[u8; 16] = payload[byte_off..byte_off + 16]
+                        .try_into()
+                        .expect("byte_off + 16 <= payload.len()");
                     let v0 = unpack8(c0);
                     if let Some(bits) = match16(simd, v0, v0)
                         && let Some(hit) = self.verify_bits::<false, SYMBOLS_MAX, CHECK_FLAG>(
@@ -750,7 +750,7 @@ impl NfaFilter {
         let start_flags = tables.1;
         let tok_end = bounds.1;
         let mut byte_off = u12_byte_offset(tok);
-        while tok + 8 <= tok_end {
+        while tok + 8 <= tok_end && byte_off + 12 <= payload.len() {
             let s = &payload[byte_off..byte_off + 12];
             let (c0, c1) = unpack_u12_pair([s[0], s[1], s[2]]);
             let (c2, c3) = unpack_u12_pair([s[3], s[4], s[5]]);
@@ -788,7 +788,7 @@ impl NfaFilter {
     /// SIMD-accelerated `U12` NFA scan with direct in-register unpack (zero stack tile) and
     /// outlined per-strategy kernels, returning the **exact** token index (relative to `payload`
     /// token 0) where a match completes, or `None`.
-    #[inline(never)]
+    #[inline]
     #[must_use]
     pub(crate) fn scan_u12_find_simd<S: Simd>(
         &self,

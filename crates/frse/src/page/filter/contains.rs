@@ -66,6 +66,54 @@ impl FramedScan<'_> {
     }
 
     #[inline(always)]
+    fn scan_contains_direct_raw_const_single<S: Simd, const CI: bool>(
+        self,
+        data: &[u8],
+        (byte_start, byte_end, step): (usize, usize, usize),
+        scanner: &SimdSubstringScanner<'_, S, CI>,
+        out: &mut [u64],
+    ) {
+        if step == 0 {
+            return;
+        }
+        let g_range = self.scope.group_range();
+        let (g_start, g_end) = (g_range.start, g_range.end);
+        let step_div = FastDivU32::new(narrow(step));
+        let linear_cap = step.saturating_mul(8);
+        let mut cur_row = step_div.div_usize(byte_start);
+        let mut cur_row_end = (cur_row + 1) * step;
+        scanner.scan_single_blocks64(&data[byte_start..byte_end], |rel_base, mut mask| {
+            let chunk_start = byte_start + rel_base;
+            let chunk_end = chunk_start + 64;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let abs_off = chunk_start + bit;
+                if abs_off >= cur_row_end {
+                    if step >= 16 && abs_off - cur_row_end < linear_cap {
+                        while cur_row_end <= abs_off {
+                            cur_row += 1;
+                            cur_row_end += step;
+                        }
+                    } else {
+                        cur_row = step_div.div_usize(abs_off);
+                        cur_row_end = (cur_row + 1) * step;
+                    }
+                }
+                let g = cur_row / PACKED_GROUP_SIZE;
+                let lane = cur_row % PACKED_GROUP_SIZE;
+                if g >= g_start && g < g_end && ((self.active_word(g) >> lane) & 1) != 0 {
+                    out[g - g_start] |= 1u64 << lane;
+                }
+                if cur_row_end < chunk_end {
+                    mask &= !((1u64 << (cur_row_end - chunk_start)) - 1);
+                } else {
+                    break;
+                }
+            }
+        });
+    }
+
+    #[inline(always)]
     fn scan_contains_direct_raw_const(
         self,
         data: &[u8],
@@ -182,12 +230,21 @@ impl FramedScan<'_> {
         dispatch!(simd_level(), simd => {
             let scanner = finder.scanner(simd);
             if let Some(const_len) = lens.constant_value() {
-                self.scan_contains_direct_raw_const(
-                    raw_view.data,
-                    (byte_start, byte_end, nlen, const_len as usize),
-                    |s| scanner.find(s),
-                    out,
-                );
+                if nlen == 1 {
+                    self.scan_contains_direct_raw_const_single(
+                        raw_view.data,
+                        (byte_start, byte_end, const_len as usize),
+                        &scanner,
+                        out,
+                    );
+                } else {
+                    self.scan_contains_direct_raw_const(
+                        raw_view.data,
+                        (byte_start, byte_end, nlen, const_len as usize),
+                        |s| scanner.find(s),
+                        out,
+                    );
+                }
             } else {
                 self.scan_contains_direct_raw_var(
                     lens,

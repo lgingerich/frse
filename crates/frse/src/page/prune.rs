@@ -129,6 +129,11 @@ impl<'a> PagePruner<'a> {
             });
         }
         let all_ascii = self.page.is_ascii();
+        if let PageKind::Framed(fp) = self.page.kind()
+            && let ResidualLayout::Symbol { symbol_table, .. } = fp.layout.residuals
+        {
+            return framed_symbol_might_contain_like(fp, symbol_table, all_ascii, pattern);
+        }
         let const_len = match self.page.kind() {
             PageKind::Framed(fp) => framed_const_len(fp),
             PageKind::WholeDict(wd) if wd.dict_count() == 0 => return false,
@@ -177,7 +182,11 @@ fn sorted_range_overlaps(
     }
     let lo = match lower {
         Bound::Unbounded => 0,
-        Bound::Included(k) => page.sorted_partition_point_lt(k)?,
+        Bound::Included(k) => match page.sorted_binary_search(k)? {
+            // `is_empty_range` already verified `k` satisfies `upper`, so an exact hit proves overlap.
+            Ok(_) => return Ok(true),
+            Err(i) => i,
+        },
         Bound::Excluded(k) => page.sorted_partition_point_le(k)?,
     };
     if lo >= count {
@@ -198,7 +207,10 @@ fn sorted_prefix_overlaps(
     if count == 0 || prefix.is_empty() {
         return Ok(count != 0);
     }
-    let pos = page.sorted_partition_point_lt(prefix)?;
+    let pos = match page.sorted_binary_search(prefix)? {
+        Ok(_) => return Ok(true),
+        Err(i) => i,
+    };
     if pos >= count {
         return Ok(false);
     }
@@ -235,6 +247,69 @@ fn strip_const_prefix_query<'a>(
         return ControlFlow::Break(true);
     }
     ControlFlow::Continue(body)
+}
+
+fn framed_symbol_might_contain_like(
+    fp: FramedPage<'_>,
+    symbol_table: super::layout::SectionSpan,
+    all_ascii: bool,
+    pattern: &[u8],
+) -> bool {
+    let const_len = framed_const_len(fp);
+    let cp = fp.const_prefix();
+    let is_delta16 = fp.layout.delta16_prefix_lens.is_some();
+    fp.with_symbol_table(symbol_table, |table| {
+        let mut sub_mask: Option<ByteMask> = None;
+        let check_match = |query: &[u8], is_prefix: bool| -> bool {
+            if all_ascii && !query.is_ascii() {
+                return false;
+            }
+            if let Some(clen) = const_len.map(|c| c as usize)
+                && ((!is_prefix && query.len() != clen) || (is_prefix && query.len() > clen))
+            {
+                return false;
+            }
+            let body = match strip_const_prefix_query(fp, cp, query, is_prefix) {
+                ControlFlow::Break(verdict) => return verdict,
+                ControlFlow::Continue(body) => body,
+            };
+            body.is_empty()
+                || (table.might_contain_bytes(body, false)
+                    && (is_delta16
+                        || !if is_prefix {
+                            table.build_lex_tok0_plan::<true>(body)
+                        } else {
+                            table.build_lex_tok0_plan::<false>(body)
+                        }
+                        .is_empty()))
+        };
+        eval_like_prune(
+            pattern,
+            |lit| check_match(lit, false),
+            |seg, is_prefix| {
+                if is_prefix {
+                    check_match(seg, true)
+                } else {
+                    if all_ascii && !seg.is_ascii() {
+                        return false;
+                    }
+                    if const_len.is_some_and(|c| seg.len() > c as usize) {
+                        return false;
+                    }
+                    let mask = sub_mask.get_or_insert_with(|| {
+                        ByteMask::from_slice(cp).union(*table.present_bytes())
+                    });
+                    mask.covers(seg, false)
+                }
+            },
+            |bounds| {
+                const_len.map(u64::from).is_none_or(|clen| {
+                    bounds.min_bytes <= clen
+                        && (bounds.saw_percent || !all_ascii || bounds.min_bytes == clen)
+                })
+            },
+        )
+    })
 }
 
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {

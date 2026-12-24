@@ -1034,22 +1034,27 @@ impl<'a> MiniBlockIdsView<'a> {
         ]
     }
 
-    /// Unpack `count` packed `2..=8`-bit IDs into four `u8x16` SIMD vectors in row order `0..63`.
+    /// Unpack `count` packed `2..=8`-bit IDs into four `u8x16` SIMD vectors in row order `0..63`,
+    /// with `W` hoisted as a compile-time constant outside the per-group filter loop.
     #[inline(always)]
-    fn unpack_u8_4x16<S: Simd>(&self, simd: S, group_start: usize, count: usize) -> [u8x16<S>; 4] {
-        let bw = usize::from(self.bit_width);
-        let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
-        if matches!(bw, 2 | 4 | 8) {
-            let full_bytes = (MINI_BLOCK_ROWS * bw) / 8;
+    fn unpack_u8_4x16<S: Simd, const W: usize>(
+        &self,
+        simd: S,
+        group_start: usize,
+        count: usize,
+    ) -> [u8x16<S>; 4] {
+        if matches!(W, 2 | 4 | 8) {
+            let full_bytes = (MINI_BLOCK_ROWS * W) / 8;
+            let mut tail_buf = [0u8; MINI_BLOCK_ROWS];
             let src: &[u8] = if count == MINI_BLOCK_ROWS {
                 &self.packed_data[group_start..group_start + full_bytes]
             } else {
-                let group_bytes = packed_group_bytes(count, bw);
-                u8_buf[..group_bytes]
+                let group_bytes = packed_group_bytes(count, W);
+                tail_buf[..group_bytes]
                     .copy_from_slice(&self.packed_data[group_start..group_start + group_bytes]);
-                &u8_buf[..full_bytes]
+                &tail_buf[..full_bytes]
             };
-            return match bw {
+            return match W {
                 2 => {
                     let p = u8x16::from_slice(simd, &src[0..16]);
                     let mask = u8x16::splat(simd, 0x03);
@@ -1081,8 +1086,9 @@ impl<'a> MiniBlockIdsView<'a> {
                 _ => Self::load_u8_4x16(simd, src),
             };
         }
+        let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
         let packed = &self.packed_data[group_start..];
-        match bw {
+        match W {
             3 => unpack_octets_u8::<3>(packed, count, &mut u8_buf),
             5 => unpack_octets_u8::<5>(packed, count, &mut u8_buf),
             6 => unpack_octets_u8::<6>(packed, count, &mut u8_buf),
@@ -1093,14 +1099,14 @@ impl<'a> MiniBlockIdsView<'a> {
     }
 
     #[inline(always)]
-    fn eval_packed_u8_64<S: Simd>(
+    fn eval_packed_u8_64<S: Simd, const W: usize>(
         &self,
         simd: S,
         group_start: usize,
         count: usize,
         mut eval16: impl FnMut(u8x16<S>) -> mask8x16<S>,
     ) -> u64 {
-        let [v0, v1, v2, v3] = self.unpack_u8_4x16(simd, group_start, count);
+        let [v0, v1, v2, v3] = self.unpack_u8_4x16::<S, W>(simd, group_start, count);
         pack_mask64_u8x16(simd, eval16(v0), eval16(v1), eval16(v2), eval16(v3))
     }
 
@@ -1175,11 +1181,25 @@ impl<'a> MiniBlockIdsView<'a> {
         pred: impl Fn(u32) -> bool + Copy,
     ) {
         dispatch!(simd_level(), simd => {
+            macro_rules! run_w {
+                ($w:literal, $eval:expr) => {
+                    self.filter_groups(active_rows, out_bitmap, base_excl, pred, |off, count, _| {
+                        self.eval_packed_u8_64::<_, $w>(simd, off, count, $eval)
+                    })
+                };
+            }
             macro_rules! run {
                 ($eval:expr) => {
-                    self.filter_groups(active_rows, out_bitmap, base_excl, pred, |off, count, _| {
-                        self.eval_packed_u8_64(simd, off, count, $eval)
-                    })
+                    match self.bit_width {
+                        2 => run_w!(2, $eval),
+                        3 => run_w!(3, $eval),
+                        4 => run_w!(4, $eval),
+                        5 => run_w!(5, $eval),
+                        6 => run_w!(6, $eval),
+                        7 => run_w!(7, $eval),
+                        8 => run_w!(8, $eval),
+                        _ => unreachable!("filter_u8_simd handles bit_width 2..=8"),
+                    }
                 };
             }
             simd.vectorize(#[inline(always)] || match simd_pred {

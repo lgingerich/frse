@@ -4,9 +4,8 @@ use std::ops::{Bound, ControlFlow};
 use super::scan::{FramedScan, LenRange, bytes_eq, eval_lanes, unpack_group_and_filter_len};
 use crate::codecs::symbol::{SuffixMatch, SymbolTable};
 use crate::errors::FrseError;
-use crate::page::decode::decode_framed_row_from_group;
 use crate::page::layout::{DELTA16_GROUP_SIZE, ResidualLayout, SectionSpan};
-use crate::page::repr::{GroupLens, RadixGroupBuf};
+use crate::page::repr::{GroupLens, RadixGroupBuf, delta16_backward_walk};
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
@@ -361,24 +360,65 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
     walk_buf: &mut Vec<u8>,
 ) -> bool {
     let rlen = gbuf.rlens[lane] as usize;
-    walk_buf.resize(rlen, 0);
-    decode_framed_row_from_group(
-        cp,
-        gbuf,
+    let cp_len = cp.len();
+    let plen = gbuf.plens[lane] as usize;
+    let (body_len, s_len) = (rlen - cp_len, rlen - cp_len - plen);
+    if body_len < suffix.len() {
+        let cp_need = suffix.len() - body_len;
+        if !bytes_eq(
+            &cp[cp_len - cp_need..],
+            &suffix[..cp_need],
+            IGNORE_ASCII_CASE,
+        ) {
+            return false;
+        }
+    }
+    let suf_end = suffix.len() - s_len;
+    if s_len > 0
+        && !table.early_exit_eq::<IGNORE_ASCII_CASE>(
+            stream,
+            tok_offs[lane]..tok_offs[lane + 1],
+            &suffix[suf_end..],
+        )
+    {
+        return false;
+    }
+    let need_from_prefix = suf_end.min(plen);
+    if need_from_prefix == 0 {
+        return true;
+    }
+    let check_start = plen - need_from_prefix;
+    delta16_backward_walk(
+        &gbuf.rlens,
+        &gbuf.plens,
+        crate::util::narrow(cp_len),
         lane,
-        &mut walk_buf[..rlen],
-        |k, d| {
-            let _ = table.decode_prefix_exact(stream, tok_offs[k]..tok_offs[k + 1], d);
+        plen,
+        |k, pk, needed| {
+            let (lo, hi) = (pk.max(check_start), needed);
+            if lo < hi {
+                let dec_len = hi - pk;
+                walk_buf.resize(dec_len, 0);
+                let _ = table.decode_prefix_exact(
+                    stream,
+                    tok_offs[k]..tok_offs[k + 1],
+                    &mut walk_buf[..dec_len],
+                );
+                let (suf_lo, suf_hi) = (suf_end - (plen - lo), suf_end - (plen - hi));
+                if !bytes_eq(
+                    &walk_buf[lo - pk..hi - pk],
+                    &suffix[suf_lo..suf_hi],
+                    IGNORE_ASCII_CASE,
+                ) {
+                    return ControlFlow::Break(false);
+                }
+            }
+            if pk <= check_start {
+                ControlFlow::Break(true)
+            } else {
+                ControlFlow::Continue(())
+            }
         },
-        |d| {
-            let _ =
-                table.decode_random_access_tokens(stream, tok_offs[lane]..tok_offs[lane + 1], d);
-        },
-    );
-    bytes_eq(
-        &walk_buf[rlen - suffix.len()..rlen],
-        suffix,
-        IGNORE_ASCII_CASE,
     )
 }
 

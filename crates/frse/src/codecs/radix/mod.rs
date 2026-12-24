@@ -12,8 +12,8 @@ mod query;
 
 pub(crate) use super::{eval_prefix_between, eval_prefix_starts_with, eval_suffix_ends_with};
 pub(crate) use decode::{
-    NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
-    decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
+    NibbleSimdRegisters, Radix64SimdRegisters, Radix64Unpack, SkeletonSimdRegisters,
+    decode_nibble16_scalar, decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
 };
 pub(crate) use encode::{
     NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforSizes, RADIX64_DISTINCT_BYTES_MAX,

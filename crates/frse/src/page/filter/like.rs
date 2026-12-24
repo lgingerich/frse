@@ -5,7 +5,10 @@ use super::scan::{LenRange, PageScan, bytes_contains, bytes_eq, with_query_scrat
 use crate::errors::FrseError;
 use crate::page::decode::PageDecoder;
 use crate::page::layout::ResidualLayout;
-use crate::page::pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
+use crate::page::pattern::{
+    CompiledLikeMatcher, ConstPrefixLikeOutcome, LikePattern, LikePreFilter,
+    simplify_like_const_prefix,
+};
 use crate::page::repr::{FramedPage, PageKind};
 use crate::util::bytes::PreparedSubstring;
 use crate::util::slop::simd_level;
@@ -319,7 +322,11 @@ impl PageScan<'_> {
             }
             std::mem::swap(cand, scratch);
             *hc = true;
-            if hits.saturating_mul(32) < total_rows
+            let raw_non_ascii = !self.page.is_ascii()
+                && matches!(fp.layout.residuals, ResidualLayout::Raw { .. })
+                && fp.layout.delta16_prefix_lens().is_none()
+                && fp.const_prefix().is_empty();
+            if (!raw_non_ascii && hits.saturating_mul(32) < total_rows)
                 || (matches!(pf, LikePreFilter::Contains(_)) && hits.saturating_mul(2) > *ph)
             {
                 return Ok(std::ops::ControlFlow::Break(Some(true)));
@@ -387,8 +394,47 @@ impl PageScan<'_> {
         fp: FramedPage<'_>,
         pattern: &[u8],
         prefilters: &[LikePreFilter],
-        out: &mut [u64],
+        out: &mut Vec<u64>,
     ) -> Result<(), FrseError> {
+        let cp = fp.const_prefix();
+        if self.page.is_ascii() && !cp.is_empty() {
+            match simplify_like_const_prefix::<IGNORE_ASCII_CASE>(pattern, cp) {
+                ConstPrefixLikeOutcome::NoMatch => return Ok(()),
+                ConstPrefixLikeOutcome::ExactLen(exact) => {
+                    return self
+                        .framed(fp)
+                        .filter_by_len_range::<false>(LenRange::exact(exact), out);
+                }
+                ConstPrefixLikeOutcome::AllNonEmpty => {
+                    return self.framed(fp).filter_nonempty_active(out);
+                }
+                ConstPrefixLikeOutcome::EndsWith { prefix_len, suffix } => {
+                    let Some(min_range) = (prefix_len as usize)
+                        .checked_add(suffix.len())
+                        .and_then(LenRange::at_least)
+                    else {
+                        return Ok(());
+                    };
+                    let lens = fp.row_lens()?;
+                    if lens.constant_value().is_some_and(|c| c < min_range.min) {
+                        return Ok(());
+                    }
+                    self.ends_with(&suffix, out)?;
+                    if lens.constant_value().is_none()
+                        && affixes_can_overlap(
+                            &cp[..prefix_len as usize],
+                            &suffix,
+                            IGNORE_ASCII_CASE,
+                        )
+                    {
+                        self.framed(fp)
+                            .filter_by_len_range::<true>(min_range, out)?;
+                    }
+                    return Ok(());
+                }
+                ConstPrefixLikeOutcome::Continue => {}
+            }
+        }
         let matcher =
             CompiledLikeMatcher::<IGNORE_ASCII_CASE>::compile(pattern, self.page.is_ascii());
         let Some(len_range) = LenRange::at_least(matcher.min_len()) else {

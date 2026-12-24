@@ -12,7 +12,10 @@ use contains::unpack_direct_radix_res_lens;
 pub(in crate::page::filter) use fixed_stride::{
     clean_radix_const_res_len, scan_fixed_stride_groups_with,
 };
-use fixed_stride::{scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups};
+use fixed_stride::{
+    scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups,
+    try_scan_fixed_stride_radix64_affix_u16,
+};
 
 use std::ops::Bound;
 
@@ -367,6 +370,29 @@ impl FramedScan<'_> {
         affix: &[u8],
         out: &mut [u64],
     ) {
+        if !IGNORE_ASCII_CASE && let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
+            let const_len = ctx.cp_len() + crate::util::narrow::<u32, _>(res_len);
+            if !len_range.matches(const_len) {
+                return;
+            }
+            if try_scan_fixed_stride_radix64_affix_u16::<IS_LAST>(
+                self,
+                ctx,
+                (res_len, step),
+                affix,
+                out,
+                |packed| {
+                    if IS_LAST {
+                        ctx.meta
+                            .clean_row_ends_with_case::<false>(packed, res_len, affix)
+                    } else {
+                        ctx.meta.clean_row_starts_with_case::<false>(packed, affix)
+                    }
+                },
+            ) {
+                return;
+            }
+        }
         let probe = if IS_LAST {
             build_radix_last_probe(ctx.meta, |tail, full| {
                 eval_suffix_ends_with::<IGNORE_ASCII_CASE>(tail, full, affix)

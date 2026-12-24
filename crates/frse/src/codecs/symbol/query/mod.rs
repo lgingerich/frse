@@ -163,26 +163,48 @@ impl NeedleAffixes {
     }
 }
 
+/// ASCII-lowercase every byte of a `u128` in parallel via two 64-bit SWAR ops.
+#[inline(always)]
+const fn ascii_lower_u128(v: u128) -> u128 {
+    let b = v.to_le_bytes();
+    let lo = crate::util::bytes::ascii_lower_word(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]));
+    let hi = crate::util::bytes::ascii_lower_word(u64::from_le_bytes([
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ]));
+    let (lb, hb) = (lo.to_le_bytes(), hi.to_le_bytes());
+    u128::from_le_bytes([
+        lb[0], lb[1], lb[2], lb[3], lb[4], lb[5], lb[6], lb[7], hb[0], hb[1], hb[2], hb[3], hb[4],
+        hb[5], hb[6], hb[7],
+    ])
+}
+
 /// First (`!REV`) or reversed last (`REV`) `<= 16` bytes of `bytes`, left-aligned in a big-endian
 /// `u128`, optionally ASCII-lowercased.
 #[inline(always)]
 fn affix_be_case<const REV: bool, const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u128 {
-    let mut buf = [0u8; PHRASE_BYTES];
     let len = bytes.len().min(PHRASE_BYTES);
+    if len == 0 {
+        return 0;
+    }
     let src = if REV {
         &bytes[bytes.len() - len..]
     } else {
         &bytes[..len]
     };
-    for (i, dst) in buf[..len].iter_mut().enumerate() {
-        let byte = src[if REV { len - 1 - i } else { i }];
-        *dst = if IGNORE_ASCII_CASE {
-            byte.to_ascii_lowercase()
-        } else {
-            byte
-        };
+    let mut buf = [0u8; PHRASE_BYTES];
+    buf[..len].copy_from_slice(src);
+    let raw = if REV {
+        u128::from_le_bytes(buf) << (8 * (PHRASE_BYTES - len))
+    } else {
+        u128::from_be_bytes(buf)
+    };
+    if IGNORE_ASCII_CASE {
+        ascii_lower_u128(raw)
+    } else {
+        raw
     }
-    u128::from_be_bytes(buf)
 }
 
 /// Mask of the top `byte_count` bytes of a `u128` (`0..=16`).
@@ -381,6 +403,29 @@ impl SymbolTable {
         Some((best_off, &needle[best_off..best_off + win]))
     }
 
+    /// Load body phrase `sym` as a left-aligned big-endian `u128` (zero-padded in low bytes) plus
+    /// its length (`0..=16`) with one 16-byte load from the padded body table.
+    #[inline(always)]
+    fn phrase_be(&self, sym: usize) -> (u128, usize) {
+        match &self.body {
+            super::BodyTable::Empty => (0, 0),
+            super::BodyTable::U8 { lens_pad, table16 } => {
+                let len = usize::from(lens_pad[sym]);
+                (
+                    u128::from_be_bytes(table16[sym]) & high_bytes_mask(len),
+                    len,
+                )
+            }
+            super::BodyTable::U12 { meta, bytes, .. } => {
+                let m = meta[sym];
+                let off = (m as usize) & super::U12_OFF_MASK;
+                let len = (m >> super::U12_META_LEN_SHIFT) as usize;
+                let raw = u128::from_be_bytes(*bytes[off..].first_chunk::<16>().expect("padded"));
+                (raw & high_bytes_mask(len), len)
+            }
+        }
+    }
+
     /// Build per-symbol first-token (`!IS_SUFFIX`) or last-token (`IS_SUFFIX`) [`Verdict`] table
     /// for `O(1)` `filter_in(targets)` rejection.
     #[must_use]
@@ -394,10 +439,32 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         let entries = &*affixes.0;
-        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
+        buffer.clear();
+        buffer.resize(self.table_capacity(), Verdict::Reject);
+        let body_count = usize::from(self.body_count);
+        for (sym, slot) in buffer.iter_mut().enumerate().take(body_count) {
+            let (raw_be, len) = self.phrase_be(sym);
+            let key = if len == 0 {
+                0
+            } else if IS_SUFFIX {
+                raw_be.swap_bytes() << (8 * (PHRASE_BYTES - len))
+            } else {
+                raw_be
+            };
+            let key = if IGNORE_ASCII_CASE {
+                ascii_lower_u128(key)
+            } else {
+                key
+            };
+            *slot = check_needle_affix(entries, key, len);
+        }
+        for pi in 0..usize::from(self.prefix_count) {
+            let phrase = self.long_prefix(pi);
             let key = affix_be_case::<IS_SUFFIX, IGNORE_ASCII_CASE>(phrase);
-            check_needle_affix(entries, key, phrase.len().min(PHRASE_BYTES))
-        })
+            buffer[body_count + pi] =
+                check_needle_affix(entries, key, phrase.len().min(PHRASE_BYTES));
+        }
+        buffer
     }
 
     /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain
@@ -458,6 +525,7 @@ impl SymbolTable {
         let state_mask = accept_bit - 1;
         let mut any_start_symbol = false;
         let mut pos_counts = [0u16; NFA_PATTERN_LEN_MAX];
+        let mut pos_weights = [0u32; NFA_PATTERN_LEN_MAX];
         let mut active_covers = [(0u16, 0u16); 4096];
         let mut active_count = 0usize;
         for symbol_index in 0..symbol_count {
@@ -475,8 +543,11 @@ impl SymbolTable {
                 let mut cm = nfa_cover_mask(mask, pattern_len);
                 active_covers[active_count] = (narrow(symbol_index), cm);
                 active_count += 1;
+                let w = ZIPF_WEIGHT_LUT[symbol_index >> 6];
                 while cm != 0 {
-                    pos_counts[cm.trailing_zeros() as usize] += 1;
+                    let bit = cm.trailing_zeros() as usize;
+                    pos_counts[bit] += 1;
+                    pos_weights[bit] = pos_weights[bit].saturating_add(w);
                     cm &= cm - 1;
                 }
             }
@@ -487,11 +558,24 @@ impl SymbolTable {
         populate_nfa_anchors(
             out,
             &active_covers[..active_count],
-            &pos_counts[..pattern_len],
-            any_start_symbol,
+            (&pos_counts[..pattern_len], &pos_weights[..pattern_len]),
+            (any_start_symbol, self.width == SymbolWidth::U8),
         );
     }
 }
+
+/// Precomputed Zipf-rank weights `8192 / (bucket * 64 + 16)` for `symbol_index >> 6` (`0..64`,
+/// covering all `0..4096` `U12` symbols) so anchor selection avoids hot low-index symbols.
+const ZIPF_WEIGHT_LUT: [u32; 64] = {
+    let mut lut = [0u32; 64];
+    let mut i = 0u32;
+    while i < 64 {
+        lut[i as usize] = 8192 / (i * 64 + 16);
+        i += 1;
+    }
+    lut
+};
+const _: () = assert!(ZIPF_WEIGHT_LUT[63] >= 1);
 
 fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
     let mut char_mask = [0u32; 256];
@@ -506,19 +590,38 @@ fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
     char_mask
 }
 
-/// Select the rarest pattern byte position across the dictionary and mark `ANCHOR_FLAG` in
-/// `start_flags`, populating small-anchor codes and the 256-bit `U8` SIMD anchor bitset.
+/// Select the rarest pattern byte position across the dictionary (Zipf-weighted within each SIMD
+/// anchor tier so hot low-index symbols never trigger frequent `verify_anchor` probes) and mark
+/// `ANCHOR_FLAG` in `start_flags`.
 fn populate_nfa_anchors(
     out: &mut NfaFilter,
     active_covers: &[(u16, u16)],
-    pos_counts: &[u16],
-    any_start_symbol: bool,
+    (pos_counts, pos_weights): (&[u16], &[u32]),
+    (any_start_symbol, is_u8): (bool, bool),
 ) {
-    let (anchor_pos, &min_count) = pos_counts
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &c)| c)
-        .expect("pattern_len >= 1");
+    let mut anchor_pos = 0usize;
+    let mut min_count = u16::MAX;
+    let mut best_key = (u8::MAX, u32::MAX, u16::MAX);
+    for (k, (&count, &weight)) in pos_counts.iter().zip(pos_weights).enumerate() {
+        if count == 0 {
+            min_count = 0;
+            anchor_pos = k;
+            break;
+        }
+        let tier = if count <= 4 {
+            0u8
+        } else if !is_u8 && count <= 22 {
+            1u8
+        } else {
+            2u8
+        };
+        let key = (tier, weight, count);
+        if key < best_key {
+            best_key = key;
+            min_count = count;
+            anchor_pos = k;
+        }
+    }
     let anchor_bit = 1u16 << anchor_pos;
     out.anchor_bloom_lo = [0u8; 32];
     out.u12_bloom_hi = [0u8; 32];
@@ -664,15 +767,38 @@ fn try_for_each_symbol_phrase<T>(
         visitor(symbol_table.any_phrase(code0))?;
         tokens.start += 1;
     }
-    match symbol_table.width {
-        SymbolWidth::U8 => {
+    match &symbol_table.body {
+        super::BodyTable::Empty => {}
+        super::BodyTable::U8 { lens_pad, table16 } => {
             for &code in &payload[tokens] {
-                visitor(symbol_table.phrase(usize::from(code)))?;
+                let c = usize::from(code);
+                visitor(&table16[c][..usize::from(lens_pad[c])])?;
             }
         }
-        SymbolWidth::U12 => {
-            for token_index in tokens {
-                visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
+        super::BodyTable::U12 { meta, bytes, .. } => {
+            let mut ti = tokens.start;
+            let end = tokens.end;
+            let phrase_at = |code: usize| {
+                let m = meta[code & (super::SYMBOLS_MAX - 1)];
+                let off = (m as usize) & super::U12_OFF_MASK;
+                let len = (m >> super::U12_META_LEN_SHIFT) as usize;
+                &bytes[off..off + len]
+            };
+            if ti < end && (ti & 1) != 0 {
+                visitor(phrase_at(read_u12_token(payload, ti)))?;
+                ti += 1;
+            }
+            let mut bo = super::u12_byte_offset(ti);
+            while ti + 2 <= end {
+                let (c0, c1) =
+                    super::decode::unpack_u12_pair([payload[bo], payload[bo + 1], payload[bo + 2]]);
+                visitor(phrase_at(c0))?;
+                visitor(phrase_at(c1))?;
+                ti += 2;
+                bo += 3;
+            }
+            if ti < end {
+                visitor(phrase_at(read_u12_token(payload, ti)))?;
             }
         }
     }
@@ -697,20 +823,23 @@ fn try_for_each_symbol_phrase_reverse<T>(
     } else {
         tokens.clone()
     };
-    match symbol_table.width {
-        SymbolWidth::U8 => {
+    match &symbol_table.body {
+        super::BodyTable::Empty => {}
+        super::BodyTable::U8 { lens_pad, table16 } => {
             for &code in payload[body_range].iter().rev() {
-                visitor(symbol_table.phrase(usize::from(code)))?;
+                let c = usize::from(code);
+                visitor(&table16[c][..usize::from(lens_pad[c])])?;
             }
         }
-        SymbolWidth::U12 => {
-            let Range {
-                start: token_start,
-                end: mut token_index,
-            } = body_range;
-            while token_index > token_start {
-                token_index -= 1;
-                visitor(symbol_table.phrase(read_u12_token(payload, token_index)))?;
+        super::BodyTable::U12 { meta, bytes, .. } => {
+            let mut ti = body_range.end;
+            let start = body_range.start;
+            while ti > start {
+                ti -= 1;
+                let m = meta[read_u12_token(payload, ti) & (super::SYMBOLS_MAX - 1)];
+                let off = (m as usize) & super::U12_OFF_MASK;
+                let len = (m >> super::U12_META_LEN_SHIFT) as usize;
+                visitor(&bytes[off..off + len])?;
             }
         }
     }
@@ -769,9 +898,20 @@ impl SymbolTable {
         tokens: Range<usize>,
         target: &[u8],
     ) -> bool {
-        self.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, false>(payload, tokens, target)
-            .0
-            == Ordering::Equal
+        let mut pos = 0usize;
+        match try_for_each_symbol_phrase(self, payload, tokens, |phrase| {
+            let len = phrase.len();
+            if pos + len > target.len()
+                || !short_slices_eq_case::<IGNORE_ASCII_CASE>(phrase, &target[pos..pos + len])
+            {
+                return ControlFlow::Break(false);
+            }
+            pos += len;
+            ControlFlow::Continue(())
+        }) {
+            ControlFlow::Break(result) => result,
+            ControlFlow::Continue(()) => pos == target.len(),
+        }
     }
 
     /// Early-exit backward suffix check distinguishing `Match`, `Mismatch`, and `NeedPrefix`

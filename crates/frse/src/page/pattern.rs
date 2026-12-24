@@ -504,8 +504,100 @@ enum CompiledLikeInner {
         require_end: bool,
         middle: Vec<ContigSeg>,
     },
-    /// General two-pointer token matcher for non-ASCII or interior-`_` patterns.
-    Tokens(Vec<LikeToken>),
+    /// General two-pointer token matcher for non-ASCII or interior-`_` patterns, with an optional
+    /// SIMD jump to the leading literal after an initial `%`.
+    Tokens {
+        tokens: Vec<LikeToken>,
+        lead_lit: Option<(Vec<u8>, bool)>,
+    },
+}
+
+/// Result of simplifying a complex SQL `LIKE` pattern against a page's non-empty ASCII `const_prefix`.
+pub(super) enum ConstPrefixLikeOutcome {
+    /// No row on the page can match (even if empty rows are present).
+    NoMatch,
+    /// Exactly the rows of byte length `exact` match.
+    ExactLen(u32),
+    /// Every non-empty valid row matches.
+    AllNonEmpty,
+    /// Equivalent to `ends_with(suffix)` intersected with `len >= prefix_len + suffix.len()`.
+    EndsWith { prefix_len: u32, suffix: Vec<u8> },
+    /// Cannot simplify into a single prefix/suffix/length primitive.
+    Continue,
+}
+
+#[inline(always)]
+fn like_token_matches_byte<const IGNORE_ASCII_CASE: bool>(tok: LikeToken, actual: u8) -> bool {
+    match tok {
+        LikeToken::AnyChar => true,
+        LikeToken::Byte(b) => {
+            if IGNORE_ASCII_CASE {
+                actual.eq_ignore_ascii_case(&b)
+            } else {
+                actual == b
+            }
+        }
+        LikeToken::AnySeq => false,
+    }
+}
+
+/// Try to collapse a `LikePattern::Complex` pattern against a non-empty `const_prefix` on an
+/// all-ASCII page (where every `_` matches exactly 1 byte).
+pub(super) fn simplify_like_const_prefix<const IGNORE_ASCII_CASE: bool>(
+    pattern: &[u8],
+    cp: &[u8],
+) -> ConstPrefixLikeOutcome {
+    if cp.is_empty() {
+        return ConstPrefixLikeOutcome::Continue;
+    }
+    let (tokens, _) = tokenize_like(pattern);
+    let lead_len = tokens
+        .iter()
+        .take_while(|&&t| t != LikeToken::AnySeq)
+        .count();
+    if lead_len == 0 {
+        return ConstPrefixLikeOutcome::Continue;
+    }
+    // Every non-empty row starts with `cp`, and `lead_len > 0` rejects empty rows.
+    let cmp_len = lead_len.min(cp.len());
+    if !tokens[..cmp_len]
+        .iter()
+        .zip(&cp[..cmp_len])
+        .all(|(&tok, &b)| like_token_matches_byte::<IGNORE_ASCII_CASE>(tok, b))
+    {
+        return ConstPrefixLikeOutcome::NoMatch;
+    }
+    if lead_len == tokens.len() {
+        return if lead_len == cp.len() {
+            u32::try_from(cp.len()).map_or(
+                ConstPrefixLikeOutcome::Continue,
+                ConstPrefixLikeOutcome::ExactLen,
+            )
+        } else if lead_len < cp.len() {
+            ConstPrefixLikeOutcome::NoMatch
+        } else {
+            ConstPrefixLikeOutcome::Continue
+        };
+    }
+    if lead_len > cp.len() {
+        return ConstPrefixLikeOutcome::Continue;
+    }
+    // `tokens[..lead_len]` matched `cp[..lead_len]` and `tokens[lead_len] == AnySeq`.
+    let tail = &tokens[lead_len + 1..];
+    if tail.is_empty() {
+        return ConstPrefixLikeOutcome::AllNonEmpty;
+    }
+    let mut suffix = Vec::with_capacity(tail.len());
+    for &tok in tail {
+        let LikeToken::Byte(b) = tok else {
+            return ConstPrefixLikeOutcome::Continue;
+        };
+        suffix.push(b);
+    }
+    ConstPrefixLikeOutcome::EndsWith {
+        prefix_len: narrow(lead_len),
+        suffix,
+    }
 }
 
 /// Reusable compiled SQL `LIKE` / `ILIKE` matcher for exact row verification.
@@ -533,7 +625,40 @@ enum SimdLikeMatcherInner<'a, S: Simd, const IGNORE_ASCII_CASE: bool> {
             u32,
         )>,
     },
-    Tokens(&'a [LikeToken]),
+    Tokens {
+        tokens: &'a [LikeToken],
+        lead_lit: Option<(
+            &'a [u8],
+            SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE>,
+            bool,
+        )>,
+    },
+}
+
+#[inline(always)]
+fn match_tokens_with_lead_lit<S: Simd, const IGNORE_ASCII_CASE: bool>(
+    haystack: &[u8],
+    tokens: &[LikeToken],
+    (lit, scanner, rest_has_anyseq): (&[u8], &SimdSubstringScanner<'_, S, IGNORE_ASCII_CASE>, bool),
+) -> bool {
+    if rest_has_anyseq {
+        return scanner
+            .find(haystack)
+            .is_some_and(|rel| like_tokens_match::<IGNORE_ASCII_CASE>(&haystack[rel..], tokens));
+    }
+    let rest = &tokens[1 + lit.len()..];
+    let mut pos = 0usize;
+    while pos + lit.len() <= haystack.len() {
+        let Some(rel) = scanner.find(&haystack[pos..]) else {
+            return false;
+        };
+        let after = pos + rel + lit.len();
+        if like_tokens_match::<IGNORE_ASCII_CASE>(&haystack[after..], rest) {
+            return true;
+        }
+        pos += rel + 1;
+    }
+    false
 }
 
 impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII_CASE> {
@@ -596,9 +721,14 @@ impl<S: Simd, const IGNORE_ASCII_CASE: bool> SimdLikeMatcher<'_, S, IGNORE_ASCII
                 }
                 true
             }
-            SimdLikeMatcherInner::Tokens(tokens) => {
-                like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens)
-            }
+            SimdLikeMatcherInner::Tokens {
+                tokens,
+                lead_lit: Some((lit, scanner, rest_has_anyseq)),
+            } => match_tokens_with_lead_lit(haystack, tokens, (lit, scanner, *rest_has_anyseq)),
+            SimdLikeMatcherInner::Tokens {
+                tokens,
+                lead_lit: None,
+            } => like_tokens_match::<IGNORE_ASCII_CASE>(haystack, tokens),
         }
     }
 }
@@ -634,7 +764,22 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                     middle: parts,
                 }
             }
-            None => CompiledLikeInner::Tokens(tokens),
+            None => {
+                let lead_lit = if tokens.first() == Some(&LikeToken::AnySeq) {
+                    let mut lit = Vec::new();
+                    for &tok in &tokens[1..] {
+                        let LikeToken::Byte(b) = tok else { break };
+                        lit.push(b);
+                    }
+                    (!lit.is_empty()).then(|| {
+                        let rest_has_anyseq = tokens[1 + lit.len()..].contains(&LikeToken::AnySeq);
+                        (lit, rest_has_anyseq)
+                    })
+                } else {
+                    None
+                };
+                CompiledLikeInner::Tokens { tokens, lead_lit }
+            }
         };
         Self {
             inner,
@@ -673,7 +818,16 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                     })
                     .collect(),
             },
-            CompiledLikeInner::Tokens(tokens) => SimdLikeMatcherInner::Tokens(tokens),
+            CompiledLikeInner::Tokens { tokens, lead_lit } => SimdLikeMatcherInner::Tokens {
+                tokens,
+                lead_lit: lead_lit.as_ref().map(|(lit, rest_has_anyseq)| {
+                    (
+                        lit.as_slice(),
+                        PreparedSubstring::<IGNORE_ASCII_CASE>::new(lit).scanner(simd),
+                        *rest_has_anyseq,
+                    )
+                }),
+            },
         };
         SimdLikeMatcher {
             inner,

@@ -5,7 +5,7 @@ use super::scan::{
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::PageKind;
-use crate::util::bytes::{fast_slice_eq, next_prefix_upper_bound};
+use crate::util::bytes::{fast_slice_eq, next_prefix_upper_bound, slices_eq_case};
 
 // ================================================================================================
 // Prefix / Suffix (`starts_with`, `ends_with`)
@@ -286,6 +286,19 @@ impl FramedScan<'_> {
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
+        if affix.len() == 1 {
+            let b = affix[0];
+            return self.filter_rows(out, len_range, |row| {
+                let actual = if IS_SUFFIX { row.last() } else { row.first() };
+                actual.is_some_and(|&a| {
+                    if IGNORE_ASCII_CASE {
+                        a.eq_ignore_ascii_case(&b)
+                    } else {
+                        a == b
+                    }
+                })
+            });
+        }
         self.filter_rows(out, len_range, |row| {
             let slice = if IS_SUFFIX {
                 row.len().checked_sub(affix.len()).map(|s| &row[s..])
@@ -294,7 +307,7 @@ impl FramedScan<'_> {
             };
             slice.is_some_and(|s| {
                 if IGNORE_ASCII_CASE {
-                    s.eq_ignore_ascii_case(affix)
+                    slices_eq_case::<true>(s, affix)
                 } else {
                     fast_slice_eq(s, affix)
                 }

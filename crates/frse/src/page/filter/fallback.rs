@@ -588,8 +588,8 @@ impl FramedScan<'_> {
         } else {
             LenRange::exact(min_or_exact_len)
         };
-        let probe_len = body_target.len().min(64);
-        let mut probe_buf = [0u8; 64];
+        let probe_len = body_target.len().min(16);
+        let mut probe_buf = [0u8; 16];
         let mut full_buf = Vec::new();
         self.scan_direct_row_lz_groups(payload, len_range, out, |lz_view, span, _| {
             let _ = lz_view.decode_span_prefix(span.clone(), &mut probe_buf[..probe_len]);
