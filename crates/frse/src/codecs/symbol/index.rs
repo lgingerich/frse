@@ -194,6 +194,25 @@ impl PhraseIndex {
         );
     }
 
+    #[inline(always)]
+    fn slot_matches<const FAST8: bool, T: PhraseTail + ?Sized>(
+        slot: &HashSlot,
+        word: u64,
+        source: &[u8],
+        position: usize,
+        tails: &T,
+    ) -> bool {
+        let phrase_len = usize::from(slot.len);
+        let remaining = source.len() - position;
+        if FAST8 && phrase_len > 8 {
+            phrase_len <= remaining
+                && word == slot.word
+                && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
+        } else {
+            (FAST8 || phrase_len <= remaining) && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
+        }
+    }
+
     #[inline(never)]
     fn match_overflow<const FAST8: bool, T: PhraseTail + ?Sized>(
         &self,
@@ -206,21 +225,10 @@ impl PhraseIndex {
         let remaining = source.len() - position;
         let span = &self.overflow[self.overflow_span[bucket].range()];
         if span.len() <= OVERFLOW_BINARY_SEARCH_MIN {
-            for slot in span {
-                let phrase_len = usize::from(slot.len);
-                let matched = if FAST8 && phrase_len > 8 {
-                    phrase_len <= remaining
-                        && word == slot.word
-                        && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
-                } else {
-                    (FAST8 || phrase_len <= remaining)
-                        && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
-                };
-                if matched {
-                    return Some((phrase_len, slot.code));
-                }
-            }
-            return None;
+            return span
+                .iter()
+                .find(|s| Self::slot_matches::<FAST8, _>(s, word, source, position, tails))
+                .map(|s| (usize::from(s.len), s.code));
         }
         let max_len =
             remaining
@@ -229,36 +237,36 @@ impl PhraseIndex {
         let min_len = usize::from(span[span.len() - 1].len);
         for target_len in (min_len..=max_len).rev() {
             let target_len_u8: u8 = narrow(target_len);
-            if !FAST8 || target_len <= 8 {
-                let key_word = word & LEN_MASK[target_len];
-                let idx = span.partition_point(|s| {
-                    (Reverse(s.len), s.word) < (Reverse(target_len_u8), key_word)
-                });
-                if let Some(slot) = span.get(idx)
-                    && slot.len == target_len_u8
-                    && slot.word == key_word
-                {
-                    return Some((target_len, slot.code));
-                }
+            let long = FAST8 && target_len > 8;
+            let key_word = if long {
+                word
             } else {
-                let target_tail = &source[position + 8..position + target_len];
-                let idx = span.partition_point(|s| {
-                    match Reverse(s.len)
-                        .cmp(&Reverse(target_len_u8))
-                        .then_with(|| s.word.cmp(&word))
-                    {
-                        Ordering::Less => true,
-                        Ordering::Greater => false,
-                        Ordering::Equal => tails.tail_slice(s) < target_tail,
-                    }
-                });
-                if let Some(slot) = span.get(idx)
-                    && slot.len == target_len_u8
-                    && slot.word == word
-                    && tails.tail_eq(slot, target_tail)
-                {
-                    return Some((target_len, slot.code));
-                }
+                word & LEN_MASK[target_len]
+            };
+            let target_tail = if long {
+                &source[position + 8..position + target_len]
+            } else {
+                &[]
+            };
+            let idx = span.partition_point(|s| {
+                Reverse(s.len)
+                    .cmp(&Reverse(target_len_u8))
+                    .then_with(|| s.word.cmp(&key_word))
+                    .then_with(|| {
+                        if long {
+                            tails.tail_slice(s).cmp(target_tail)
+                        } else {
+                            Ordering::Equal
+                        }
+                    })
+                    .is_lt()
+            });
+            if let Some(slot) = span.get(idx)
+                && slot.len == target_len_u8
+                && slot.word == key_word
+                && (!long || tails.tail_eq(slot, target_tail))
+            {
+                return Some((target_len, slot.code));
             }
         }
         None
@@ -281,23 +289,13 @@ impl PhraseIndex {
         {
             return None;
         }
-        let remaining = source.len() - position;
         let slots = &self.hash3[bucket];
         for slot in slots {
-            let phrase_len = usize::from(slot.len);
-            if phrase_len == 0 {
+            if slot.len == 0 {
                 break;
             }
-            let matched = if FAST8 && phrase_len > 8 {
-                phrase_len <= remaining
-                    && word == slot.word
-                    && tails.tail_eq(slot, &source[position + 8..position + phrase_len])
-            } else {
-                (FAST8 || phrase_len <= remaining)
-                    && ((word ^ slot.word) & LEN_MASK[phrase_len]) == 0
-            };
-            if matched {
-                return Some((phrase_len, slot.code));
+            if Self::slot_matches::<FAST8, _>(slot, word, source, position, tails) {
+                return Some((usize::from(slot.len), slot.code));
             }
         }
         if slots[3].has_overflow {
@@ -316,16 +314,11 @@ impl PhraseIndex {
         single: &[u16; 256],
         short2_lut: Short2Lut<'_>,
     ) -> (usize, u16) {
-        let word = u64::from_le_bytes([
-            source[position],
-            source[position + 1],
-            source[position + 2],
-            source[position + 3],
-            source[position + 4],
-            source[position + 5],
-            source[position + 6],
-            source[position + 7],
-        ]);
+        let word = u64::from_le_bytes(
+            *source[position..]
+                .first_chunk::<8>()
+                .expect("match_fast8_lut requires >= 8 remaining bytes"),
+        );
         if let Some(hit) = self.match_phrase::<true, _>(word, source, position, tails) {
             return hit;
         }
@@ -346,23 +339,17 @@ impl PhraseIndex {
         short2_lut: Short2Lut<'_>,
     ) -> (usize, u16) {
         let remaining = source.len() - position;
-        if remaining >= 3 {
+        if remaining >= 2 {
             let word = read_le_prefix8(&source[position..]);
-            if let Some(hit) = self.match_phrase::<false, [u8]>(word, source, position, &[]) {
+            if remaining >= 3
+                && let Some(hit) = self.match_phrase::<false, [u8]>(word, source, position, &[])
+            {
                 return hit;
             }
             let pair_code = short2_lut.get((word & 0xFFFF) as usize);
             if pair_code != u16::MAX {
                 return (2, pair_code);
             }
-        } else if remaining == 2 {
-            let key = usize::from(source[position]) | (usize::from(source[position + 1]) << 8);
-            let pair_code = short2_lut.get(key);
-            if pair_code != u16::MAX {
-                return (2, pair_code);
-            }
-        } else {
-            // One byte left: only a single-byte code fits.
         }
         (1, single[usize::from(source[position])])
     }
@@ -512,10 +499,8 @@ fn hash3_bucket(prefix3: u32, shift: u32, mask: usize) -> usize {
 
 #[inline(always)]
 fn read_le_prefix8(slice: &[u8]) -> u64 {
-    if slice.len() >= 8 {
-        u64::from_le_bytes([
-            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-        ])
+    if let Some(&chunk) = slice.first_chunk::<8>() {
+        u64::from_le_bytes(chunk)
     } else {
         let mut buffer = [0u8; 8];
         buffer[..slice.len()].copy_from_slice(slice);

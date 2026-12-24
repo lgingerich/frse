@@ -1017,9 +1017,10 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
         schedule,
         mined: None,
     };
-    let u8_gate_est = run_u8_stage(bpe, short2, u8_slice, &ctx);
     let eval = split.eval_samples(total_raw);
-    let expected_eval = evaluate_active(bpe, short2, SymbolWidth::U8, eval);
+    let eval_toks = train_slot_stage(bpe, short2, SymbolWidth::U8, u8_slice, &ctx);
+    let u8_gate_est = finish_stage_estimate(bpe, short2, SymbolWidth::U8, eval_toks, eval);
+    let expected_eval = finish_stage_estimate(bpe, short2, SymbolWidth::U8, None, eval);
     assert_eq!(u8_gate_est, expected_eval);
     let train_scale = (schedule.total_raw as f64) / f64::from(u8_slice.2);
     let stale_est = wire_estimate(

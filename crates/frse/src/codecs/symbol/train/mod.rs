@@ -61,17 +61,7 @@ impl EncodeScratch {
     }
 }
 
-#[inline]
-const fn bpe_rounds_for(train_rounds: u8) -> u8 {
-    match train_rounds {
-        0 => 0,
-        1 => 3,
-        2 => 5,
-        3 => 8,
-        4 => 10,
-        _ => 12,
-    }
-}
+const BPE_ROUNDS_TABLE: [u8; 6] = [0, 3, 5, 8, 10, 12];
 
 #[inline]
 fn stage_sample_budget(final_cap: usize, scanned_raw: usize) -> usize {
@@ -178,7 +168,7 @@ fn build_schedule(
         u12_floor,
         distinct_bytes: narrow(distinct_bytes),
         symbols_max: narrow(symbols_max),
-        bpe_rounds: bpe_rounds_for(config.train_rounds()),
+        bpe_rounds: BPE_ROUNDS_TABLE[usize::from(config.train_rounds().min(5))],
         margin_percent: narrow(margin_percent),
         allow_u12,
         mine_long_prefixes,
@@ -251,8 +241,10 @@ fn train_and_select_winner<'a>(
     scan: &ByteScan,
     schedule: StageSchedule,
 ) -> SymbolWidth {
-    let total_raw = u64_to_usize(schedule.total_raw);
-    let all_bytes = schedule.distinct_bytes == 256;
+    let (total_raw, all_bytes) = (
+        u64_to_usize(schedule.total_raw),
+        schedule.distinct_bytes == 256,
+    );
     if all_bytes && !schedule.allow_u12 {
         bpe.active.seed_singles(scan.present);
         return SymbolWidth::U8;
@@ -273,23 +265,25 @@ fn train_and_select_winner<'a>(
         bpe.active.seed_singles(scan.present);
         return SymbolWidth::U8;
     }
-    let mined = maybe_mine_long_prefixes(&split, schedule);
+    let mined = (schedule.mine_long_prefixes && !split.train.heads.is_empty())
+        .then(|| {
+            MinedCandidates::mine(
+                &split.train.heads,
+                long_prefix_min_hits(split.train.heads.len()),
+            )
+        })
+        .filter(|m| !m.is_empty());
     let ctx = StageCtx {
         split: &split,
         present: scan.present,
         schedule,
         mined: mined.as_ref(),
     };
+    let eval = split.eval_samples(total_raw);
     let u8_total_est = if all_bytes {
         bpe.active.seed_singles(scan.present);
-        let (eval_samples, _, eval_scale) = split.eval_samples(total_raw);
-        let eval_bytes: usize = eval_samples.iter().map(|r| r.len()).sum();
-        wire_estimate(
-            bpe.active.wire_len(),
-            SymbolWidth::U8,
-            eval_bytes,
-            eval_scale,
-        )
+        let eval_bytes: usize = eval.0.iter().map(|r| r.len()).sum();
+        wire_estimate(bpe.active.wire_len(), SymbolWidth::U8, eval_bytes, eval.2)
     } else {
         let sub;
         let train = if schedule.allow_u12 {
@@ -302,32 +296,20 @@ fn train_and_select_winner<'a>(
                 split.train.bytes,
             )
         };
-        let u8_est = run_u8_stage(bpe, short2, train, &ctx);
-        if !schedule.allow_u12
-            || !u12_beats_margin(
-                u8_est,
-                schedule.u12_floor,
-                usize::from(schedule.margin_percent),
-            )
-        {
+        let eval_toks = train_slot_stage(bpe, short2, SymbolWidth::U8, train, &ctx);
+        assert!(bpe.active.total_symbol_count() <= 256, "U8 count <= 256");
+        if !schedule.allow_u12 {
+            return SymbolWidth::U8;
+        }
+        let u8_est = finish_stage_estimate(bpe, short2, SymbolWidth::U8, eval_toks, eval);
+        let margin = usize::from(schedule.margin_percent);
+        if !u12_beats_margin(u8_est, schedule.u12_floor, margin) {
             return SymbolWidth::U8;
         }
         u8_est
     };
     std::mem::swap(&mut bpe.active, &mut bpe.u8_stash);
-    run_u12_and_select(bpe, short2, &ctx, u8_total_est)
-}
-
-fn maybe_mine_long_prefixes<'a>(
-    split: &TrainingSplit<'a>,
-    schedule: StageSchedule,
-) -> Option<MinedCandidates<'a>> {
-    if !schedule.mine_long_prefixes || split.train.heads.is_empty() {
-        return None;
-    }
-    let min_hits = long_prefix_min_hits(split.train.heads.len());
-    let mined = MinedCandidates::mine(&split.train.heads, min_hits);
-    (!mined.is_empty()).then_some(mined)
+    run_u12_and_select(bpe, short2, &ctx, eval, u8_total_est)
 }
 
 #[inline]
@@ -449,44 +431,25 @@ fn train_slot_stage<'a>(
     prune_and_attach_long_prefixes(bpe, short2, width, &cands, ctx.split, ctx.schedule)
 }
 
-fn evaluate_active(
+fn finish_stage_estimate(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     width: SymbolWidth,
+    eval_toks: Option<usize>,
     (eval_samples, eval_is_head, eval_scale): (&[&[u8]], &[bool], f64),
 ) -> u64 {
-    let eval_tokens = bpe.count_samples(short2, eval_samples, eval_is_head, true);
-    wire_estimate(bpe.active.wire_len(), width, eval_tokens, eval_scale)
-}
-
-fn run_u8_stage<'a>(
-    bpe: &mut BpeWorkspace,
-    short2: &mut Short2Scratch,
-    train: (&[&'a [u8]], &[bool], u32),
-    ctx: &StageCtx<'a>,
-) -> u64 {
-    let eval_toks = train_slot_stage(bpe, short2, SymbolWidth::U8, train, ctx);
-    assert!(
-        bpe.active.total_symbol_count() <= 256,
-        "U8 body + surviving LongPrefix count must fit in 256"
-    );
-    if !ctx.schedule.allow_u12 {
-        return 0;
-    }
-    let eval = ctx.split.eval_samples(u64_to_usize(ctx.schedule.total_raw));
-    match eval_toks {
-        Some(toks) => wire_estimate(bpe.active.wire_len(), SymbolWidth::U8, toks, eval.2),
-        None => evaluate_active(bpe, short2, SymbolWidth::U8, eval),
-    }
+    let toks =
+        eval_toks.unwrap_or_else(|| bpe.count_samples(short2, eval_samples, eval_is_head, true));
+    wire_estimate(bpe.active.wire_len(), width, toks, eval_scale)
 }
 
 fn run_u12_and_select<'a>(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     ctx: &StageCtx<'a>,
+    eval: (&[&[u8]], &[bool], f64),
     u8_total_est: u64,
 ) -> SymbolWidth {
-    let eval = ctx.split.eval_samples(u64_to_usize(ctx.schedule.total_raw));
     let train = (
         ctx.split.train.slices.as_slice(),
         ctx.split.train.is_head.as_slice(),
@@ -499,10 +462,7 @@ fn run_u12_and_select<'a>(
     } else {
         SymbolWidth::U12
     };
-    let active_total_est = match eval_toks {
-        Some(toks) => wire_estimate(bpe.active.wire_len(), active_width, toks, eval.2),
-        None => evaluate_active(bpe, short2, active_width, eval),
-    };
+    let active_total_est = finish_stage_estimate(bpe, short2, active_width, eval_toks, eval);
     let active_wins = if active_fits_u8 {
         active_total_est < u8_total_est
     } else {

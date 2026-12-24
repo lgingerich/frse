@@ -308,30 +308,6 @@ impl<'a> SampleCollector<'a> {
     }
 }
 
-/// Compute `(validation_budget, val_stride, row_disjoint)` for a training/validation split.
-fn validation_split_plan(
-    scanned_raw: usize,
-    valid_nonempty: usize,
-    train_budget: usize,
-    allow_validation: bool,
-) -> (usize, usize, bool) {
-    let row_disjoint = valid_nonempty >= ROW_DISJOINT_MIN_ROWS;
-    if !allow_validation
-        || scanned_raw <= train_budget
-        || (valid_nonempty < 6 && scanned_raw < 4 * 1024)
-    {
-        return (0, 0, row_disjoint);
-    }
-    let val_budget = (train_budget / 4).clamp(4 * 1024, VALIDATION_BUDGET_MAX);
-    let stride = coprime_stride(((train_budget + val_budget) / val_budget).max(4));
-    let val_stride = if row_disjoint {
-        stride.min(valid_nonempty)
-    } else {
-        stride
-    };
-    (val_budget, val_stride, row_disjoint)
-}
-
 /// Collect a chunk-aware coprime-strided training sample of `train_budget` bytes, plus a strictly
 /// disjoint out-of-sample validation split whenever `allow_validation` is true and training
 /// subsamples the target block.
@@ -343,25 +319,35 @@ pub(super) fn collect_training_and_validation_samples<'a>(
 ) -> TrainingSplit<'a> {
     let scanned_raw = u64_to_usize(scan.rows_raw);
     let valid_nonempty = u64_to_usize(scan.rows_valid_nonempty);
-    assert!(
-        valid_nonempty > 0,
-        "SymbolTable::train returns early when no row has bytes"
-    );
-    let (val_budget, val_stride, row_disjoint) =
-        validation_split_plan(scanned_raw, valid_nonempty, train_budget, allow_validation);
-    let combined_budget = train_budget + val_budget;
-    let mean_len = scanned_raw / valid_nonempty;
+    assert!(valid_nonempty > 0, "train returns early on empty input");
+    let row_disjoint = valid_nonempty >= ROW_DISJOINT_MIN_ROWS;
+    let (val_budget, val_stride) = if !allow_validation
+        || scanned_raw <= train_budget
+        || (valid_nonempty < 6 && scanned_raw < 4 * 1024)
+    {
+        (0, 0)
+    } else {
+        let vb = (train_budget / 4).clamp(4 * 1024, VALIDATION_BUDGET_MAX);
+        let s = coprime_stride(((train_budget + vb) / vb).max(4));
+        (
+            vb,
+            if row_disjoint {
+                s.min(valid_nonempty)
+            } else {
+                s
+            },
+        )
+    };
+    let (combined_budget, mean_len) = (train_budget + val_budget, scanned_raw / valid_nonempty);
     let target_items = combined_budget
         .div_ceil(mean_len.clamp(1, TRAINING_SAMPLE_CHUNK_BYTES_MAX))
         .max(1);
-    let hard_cap = combined_budget + 4096;
-    let train_cap = target_items.min(SYMBOLS_MAX) + 16;
     let val_cap = target_items
         .checked_div(val_stride)
         .map_or(0, |n| n.min(SYMBOLS_MAX) + 16);
     let mut collector = SampleCollector {
         split: TrainingSplit {
-            train: SamplePart::with_capacity(train_cap),
+            train: SamplePart::with_capacity(target_items.min(SYMBOLS_MAX) + 16),
             val: SamplePart::with_capacity(val_cap),
         },
         tiler: LongRowTiler::default(),
@@ -378,7 +364,7 @@ pub(super) fn collect_training_and_validation_samples<'a>(
         target_items,
         true,
         |pass, idx, row| {
-            let pass_cap = if pass == 0 { hard_cap } else { combined_budget };
+            let pass_cap = combined_budget + usize::from(pass == 0) * 4096;
             if pass > 0 && collector.split.total_bytes() >= combined_budget {
                 return true;
             }

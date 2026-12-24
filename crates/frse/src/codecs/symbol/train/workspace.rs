@@ -290,9 +290,6 @@ impl PairTable {
                 consider(self.slots[slot_idx as usize]);
             }
         }
-        if self.cands.is_empty() {
-            return 0;
-        }
         let cmp = |a: &(u32, u32), b: &(u32, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
         let select_cap = add_budget.saturating_mul(2);
         if self.cands.len() > select_cap {
@@ -511,15 +508,13 @@ pub(super) fn prune_selected_symbols(
     let mut singles = Vec::with_capacity(distinct_bytes);
     let mut multis: Vec<(usize, usize)> = Vec::with_capacity(active.spans.len());
     for (id, span) in active.spans.iter().enumerate() {
-        let phrase_len = span.len();
-        if phrase_len == 1 {
+        let len = span.len();
+        if len == 1 {
             singles.push(id);
-            continue;
-        }
-        if let Some(net_gain) =
-            multi_byte_net_gain(u64::from(counts[id]), phrase_len, train_scale, width)
+        } else if let Some(gain) =
+            multi_byte_net_gain(u64::from(counts[id]), len, train_scale, width)
         {
-            multis.push((f64_to_usize(net_gain * 100.0), id));
+            multis.push((f64_to_usize(gain * 100.0), id));
         }
     }
     assert_eq!(
@@ -528,8 +523,11 @@ pub(super) fn prune_selected_symbols(
         "every present byte keeps its single-byte fallback"
     );
     if singles.len() + multis.len() > final_cap {
-        multis.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        multis.truncate(final_cap - singles.len());
+        let keep = final_cap - singles.len();
+        let cmp =
+            |a: &(usize, usize), b: &(usize, usize)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        multis.select_nth_unstable_by(keep, cmp);
+        multis.truncate(keep);
     }
     singles.extend(multis.iter().map(|&(_, id)| id));
     assert!(

@@ -43,17 +43,20 @@ pub(super) const fn long_prefix_min_hits(sampled_nonempty: usize) -> usize {
     if scaled > floor { scaled } else { floor }
 }
 
+#[inline]
+const fn body_token_divisor(len: usize) -> usize {
+    if len <= PARENT_BRANCH_GUARD_LEN_MAX {
+        8
+    } else {
+        6
+    }
+}
+
 /// Conservative upper bound on body-only tokens needed to encode a repeated prefix fragment of
-/// length `len`: because `LongPrefix` strips candidates before body BPE runs, the body table never
-/// learns their substrings and over-counts `actual_body_tokens`. Repeated `<= 24 B` prefixes pack
-/// into at most `ceil(len / 8)` (2–3) body phrases and longer prefixes into `ceil(len / 6)`.
+/// length `len`.
 #[inline]
 pub(super) const fn capped_body_tokens(actual_body_tokens: usize, len: usize) -> usize {
-    let cap = if len <= PARENT_BRANCH_GUARD_LEN_MAX {
-        len.div_ceil(8)
-    } else {
-        len.div_ceil(6)
-    };
+    let cap = len.div_ceil(body_token_divisor(len));
     if actual_body_tokens < cap {
         actual_body_tokens
     } else {
@@ -233,10 +236,8 @@ pub(crate) fn estimate_sample_savings(
 fn est_body_tokens(len: u16) -> f64 {
     if len == 0 {
         0.0
-    } else if usize::from(len) <= PARENT_BRANCH_GUARD_LEN_MAX {
-        (f64::from(len) / 8.0).max(1.0)
     } else {
-        (f64::from(len) / 6.0).max(1.0)
+        (f64::from(len) / (body_token_divisor(usize::from(len)) as f64)).max(1.0)
     }
 }
 

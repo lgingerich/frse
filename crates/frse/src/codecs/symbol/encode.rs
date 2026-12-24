@@ -49,14 +49,157 @@ impl SymbolEncoderCore {
         }
     }
 
-    #[inline]
-    fn as_view<'a>(&'a self, index: &'a PhraseIndex, allow_long_prefixes: bool) -> EncodeView<'a> {
-        EncodeView {
-            core: self,
-            index,
-            long_prefixes: (allow_long_prefixes && !self.long_prefixes.is_empty())
-                .then_some(&self.long_prefixes),
+    #[inline(always)]
+    fn match_long_prefix(&self, row: &[u8]) -> Option<(usize, u16)> {
+        self.long_prefixes
+            .match_row(row, |pi| self.symbol_table.long_prefix(pi))
+            .map(|(plen, pi)| {
+                let code = self.symbol_table.body_count() + narrow::<u16, _>(pi);
+                assert!(
+                    code < self.symbol_table.symbol_count(),
+                    "long prefix code must be in bounds of SymbolTable::symbol_count()"
+                );
+                (plen, code)
+            })
+    }
+
+    #[inline(always)]
+    fn for_each_body_token<const CHECK: bool>(
+        &self,
+        index: &PhraseIndex,
+        source: &[u8],
+        short2: Short2Lut<'_>,
+        mut emit: impl FnMut(u16),
+    ) -> bool {
+        let body_count = self.symbol_table.body_count();
+        index
+            .try_for_each_match_with_len(
+                source,
+                &*self.symbol_table,
+                &self.single,
+                short2,
+                |_, c| {
+                    if CHECK {
+                        if c >= body_count {
+                            return ControlFlow::Break(());
+                        }
+                    } else {
+                        assert!(
+                            c < body_count,
+                            "body symbol encoder callers train on all bytes before encoding"
+                        );
+                    }
+                    emit(c);
+                    ControlFlow::Continue(())
+                },
+            )
+            .is_continue()
+    }
+
+    fn encode_rows_uniform<'r, const CHECK: bool>(
+        &self,
+        index: &PhraseIndex,
+        allow_long_prefixes: bool,
+        rows: &dyn RowSource<'r>,
+        short2: &mut Short2Scratch,
+        (row_token_offsets, payload): (&mut Vec<u32>, &mut Vec<u8>),
+    ) -> bool {
+        assert!(
+            row_token_offsets.is_empty(),
+            "callers pass a fresh offsets buffer so offsets start at token 0"
+        );
+        let base_len = payload.len();
+        let lut = short2.load_entries(&self.short2_entries);
+        let use_lp = allow_long_prefixes && !self.long_prefixes.is_empty();
+        let ok = match self.symbol_table.width {
+            SymbolWidth::U8 => self.encode_rows_inner::<false, CHECK>(
+                (index, use_lp),
+                rows,
+                lut,
+                (row_token_offsets, payload),
+            ),
+            SymbolWidth::U12 => self.encode_rows_inner::<true, CHECK>(
+                (index, use_lp),
+                rows,
+                lut,
+                (row_token_offsets, payload),
+            ),
+        };
+        if !ok {
+            return false;
         }
+        assert_eq!(
+            row_token_offsets.len(),
+            rows.len() + 1,
+            "one token offset per row plus the end offset"
+        );
+        let total_tokens = row_token_offsets[rows.len()] as usize;
+        assert_eq!(
+            payload.len() - base_len,
+            self.symbol_table.payload_byte_len(total_tokens),
+            "the payload holds exactly the packed tokens the end offset counts"
+        );
+        true
+    }
+
+    #[inline(never)]
+    fn encode_rows_inner<'a, const IS_U12: bool, const CHECK: bool>(
+        &self,
+        (index, use_lp): (&PhraseIndex, bool),
+        rows: &dyn RowSource<'a>,
+        lut: Short2Lut<'_>,
+        (row_token_offsets, payload): (&mut Vec<u32>, &mut Vec<u8>),
+    ) -> bool {
+        let (mut pending, mut total_tokens) = (None::<u16>, 0u32);
+        let emit = |code: u16, pend: &mut Option<u16>, toks: &mut u32, out: &mut Vec<u8>| {
+            *toks += 1;
+            if IS_U12 {
+                if let Some(first) = pend.take() {
+                    out.extend_from_slice(&[
+                        (first & 0xFF) as u8,
+                        ((first >> 8) as u8) | (((code & 0x0F) as u8) << 4),
+                        ((code >> 4) & 0xFF) as u8,
+                    ]);
+                } else {
+                    *pend = Some(code);
+                }
+            } else {
+                out.push((code & 0xFF) as u8);
+            }
+        };
+        let res = try_for_each_row_batch(rows, |_, batch| {
+            for &row_opt in batch {
+                row_token_offsets.push(total_tokens);
+                if let Some(row) = row_opt {
+                    let tail = if use_lp && let Some((plen, lp_code)) = self.match_long_prefix(row)
+                    {
+                        emit(lp_code, &mut pending, &mut total_tokens, payload);
+                        &row[plen..]
+                    } else {
+                        row
+                    };
+                    payload.reserve(if IS_U12 {
+                        tail.len().div_ceil(2) * 3
+                    } else {
+                        tail.len()
+                    });
+                    if !self.for_each_body_token::<CHECK>(index, tail, lut, |code| {
+                        emit(code, &mut pending, &mut total_tokens, payload);
+                    }) {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if res.is_break() {
+            return false;
+        }
+        row_token_offsets.push(total_tokens);
+        if let Some(code) = pending {
+            payload.extend_from_slice(&[(code & 0xFF) as u8, (code >> 8) as u8]);
+        }
+        true
     }
 }
 
@@ -72,8 +215,7 @@ impl PreparedSymbolEncoder {
     #[must_use]
     pub(crate) fn from_table(symbol_table: Arc<SymbolTable>) -> Self {
         let core = SymbolEncoderCore::from_table(symbol_table);
-        let body_count_u16 = core.symbol_table.body_count();
-        let buckets = usize::from(body_count_u16)
+        let buckets = usize::from(core.symbol_table.body_count())
             .next_power_of_two()
             .clamp(64, SYMBOLS_MAX);
         let mut index = PhraseIndex::with_buckets(buckets);
@@ -99,39 +241,30 @@ impl PreparedSymbolEncoder {
         allow_long_prefixes: bool,
         short2: &mut Short2Scratch,
     ) -> Option<(usize, usize)> {
-        const TARGET_ROWS: usize = 64;
-        const TARGET_BYTES: usize = 4 * 1024;
-        const MAX_VISITS: usize = 256;
         let n = rows.len();
         if n == 0 {
             return Some((0, 0));
         }
-        let view = self.core.as_view(&self.index, allow_long_prefixes);
+        let use_lp = allow_long_prefixes && !self.core.long_prefixes.is_empty();
         let lut = short2.load_entries(&self.core.short2_entries);
-        let step = (n / TARGET_ROWS).max(1);
+        let step = (n / 64).max(1);
         let (mut sample_raw, mut sample_tokens, mut sampled_rows, mut visits, mut idx) =
             (0usize, 0, 0, 0, 0);
-        while idx < n
-            && sampled_rows < TARGET_ROWS
-            && sample_raw < TARGET_BYTES
-            && visits < MAX_VISITS
-        {
+        while idx < n && sampled_rows < 64 && sample_raw < 4 * 1024 && visits < 256 {
             visits += 1;
             if let Some(row) = rows.row_opt(idx)
                 && !row.is_empty()
             {
-                let mut row_tokens = 0usize;
-                let tail = match view
-                    .long_prefixes
-                    .and_then(|lp| view.match_long_prefix(lp, row))
+                let (mut row_tokens, tail) =
+                    if use_lp && let Some((plen, _)) = self.core.match_long_prefix(row) {
+                        (1usize, &row[plen..])
+                    } else {
+                        (0usize, row)
+                    };
+                if !self
+                    .core
+                    .for_each_body_token::<true>(&self.index, tail, lut, |_| row_tokens += 1)
                 {
-                    Some((plen, _)) => {
-                        row_tokens = 1;
-                        &row[plen..]
-                    }
-                    None => row,
-                };
-                if !view.for_each_body_token::<true>(tail, lut, |_| row_tokens += 1) {
                     return None;
                 }
                 sample_raw += row.len();
@@ -155,9 +288,13 @@ impl PreparedSymbolEncoder {
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) -> bool {
-        self.core
-            .as_view(&self.index, allow_long_prefixes)
-            .encode_rows_uniform::<true>(rows, short2, row_token_offsets, payload)
+        self.core.encode_rows_uniform::<true>(
+            &self.index,
+            allow_long_prefixes,
+            rows,
+            short2,
+            (row_token_offsets, payload),
+        )
     }
 }
 
@@ -198,171 +335,14 @@ impl<'a> SymbolEncoder<'a> {
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) {
-        let ok = self
-            .core
-            .as_view(self.index, true)
-            .encode_rows_uniform::<false>(rows, self.short2, row_token_offsets, payload);
+        let ok = self.core.encode_rows_uniform::<false>(
+            self.index,
+            true,
+            rows,
+            self.short2,
+            (row_token_offsets, payload),
+        );
         assert!(ok, "freshly trained SymbolTable covers every byte in rows");
-    }
-}
-
-#[derive(Clone, Copy)]
-struct EncodeView<'a> {
-    core: &'a SymbolEncoderCore,
-    index: &'a PhraseIndex,
-    long_prefixes: Option<&'a PrefixHashMatcher>,
-}
-
-impl EncodeView<'_> {
-    #[inline(always)]
-    fn match_long_prefix(&self, lp: &PrefixHashMatcher, row: &[u8]) -> Option<(usize, u16)> {
-        lp.match_row(row, |pi| self.core.symbol_table.long_prefix(pi))
-            .map(|(plen, pi)| {
-                let code = self.core.symbol_table.body_count() + narrow::<u16, _>(pi);
-                assert!(
-                    code < self.core.symbol_table.symbol_count(),
-                    "long prefix code must be in bounds of SymbolTable::symbol_count()"
-                );
-                (plen, code)
-            })
-    }
-
-    #[inline(always)]
-    fn check_body_code<const CHECK: bool>(&self, code: u16) -> bool {
-        if CHECK {
-            code < self.core.symbol_table.body_count()
-        } else {
-            assert!(
-                code < self.core.symbol_table.body_count(),
-                "body symbol encoder callers train on all bytes before encoding"
-            );
-            true
-        }
-    }
-
-    #[inline(always)]
-    fn for_each_body_token<const CHECK: bool>(
-        &self,
-        source: &[u8],
-        short2: Short2Lut<'_>,
-        mut emit: impl FnMut(u16),
-    ) -> bool {
-        self.index
-            .try_for_each_match_with_len(
-                source,
-                &*self.core.symbol_table,
-                &self.core.single,
-                short2,
-                |_, code| {
-                    if !self.check_body_code::<CHECK>(code) {
-                        return ControlFlow::Break(());
-                    }
-                    emit(code);
-                    ControlFlow::Continue(())
-                },
-            )
-            .is_continue()
-    }
-
-    fn encode_rows_uniform<'r, const CHECK: bool>(
-        self,
-        rows: &dyn RowSource<'r>,
-        short2: &mut Short2Scratch,
-        row_token_offsets: &mut Vec<u32>,
-        payload: &mut Vec<u8>,
-    ) -> bool {
-        assert!(
-            row_token_offsets.is_empty(),
-            "callers pass a fresh offsets buffer so offsets start at token 0"
-        );
-        let base_len = payload.len();
-        let lut = short2.load_entries(&self.core.short2_entries);
-        let ok = match self.core.symbol_table.width {
-            SymbolWidth::U8 => {
-                self.encode_rows_inner::<false, CHECK>(rows, lut, row_token_offsets, payload)
-            }
-            SymbolWidth::U12 => {
-                self.encode_rows_inner::<true, CHECK>(rows, lut, row_token_offsets, payload)
-            }
-        };
-        if !ok {
-            return false;
-        }
-        assert_eq!(
-            row_token_offsets.len(),
-            rows.len() + 1,
-            "one token offset per row plus the end offset"
-        );
-        let total_tokens = row_token_offsets[rows.len()] as usize;
-        assert_eq!(
-            payload.len() - base_len,
-            self.core.symbol_table.payload_byte_len(total_tokens),
-            "the payload holds exactly the packed tokens the end offset counts"
-        );
-        true
-    }
-
-    #[inline(never)]
-    fn encode_rows_inner<'a, const IS_U12: bool, const CHECK: bool>(
-        &self,
-        rows: &dyn RowSource<'a>,
-        lut: Short2Lut<'_>,
-        row_token_offsets: &mut Vec<u32>,
-        payload: &mut Vec<u8>,
-    ) -> bool {
-        let lp = self.long_prefixes;
-        let mut pending: Option<u16> = None;
-        let mut total_tokens = 0u32;
-        let emit = |code: u16, pend: &mut Option<u16>, toks: &mut u32, out: &mut Vec<u8>| {
-            *toks += 1;
-            if IS_U12 {
-                if let Some(first) = pend.take() {
-                    out.extend_from_slice(&[
-                        (first & 0xFF) as u8,
-                        ((first >> 8) as u8) | (((code & 0x0F) as u8) << 4),
-                        ((code >> 4) & 0xFF) as u8,
-                    ]);
-                } else {
-                    *pend = Some(code);
-                }
-            } else {
-                out.push((code & 0xFF) as u8);
-            }
-        };
-        let res = try_for_each_row_batch(rows, |_, batch| {
-            for &row_opt in batch {
-                row_token_offsets.push(total_tokens);
-                if let Some(row) = row_opt {
-                    let tail = if let Some(lp) = lp
-                        && let Some((plen, lp_code)) = self.match_long_prefix(lp, row)
-                    {
-                        emit(lp_code, &mut pending, &mut total_tokens, payload);
-                        &row[plen..]
-                    } else {
-                        row
-                    };
-                    payload.reserve(if IS_U12 {
-                        tail.len().div_ceil(2) * 3
-                    } else {
-                        tail.len()
-                    });
-                    if !self.for_each_body_token::<CHECK>(tail, lut, |code| {
-                        emit(code, &mut pending, &mut total_tokens, payload);
-                    }) {
-                        return ControlFlow::Break(());
-                    }
-                }
-            }
-            ControlFlow::Continue(())
-        });
-        if res.is_break() {
-            return false;
-        }
-        row_token_offsets.push(total_tokens);
-        if let Some(code) = pending {
-            payload.extend_from_slice(&[(code & 0xFF) as u8, (code >> 8) as u8]);
-        }
-        true
     }
 }
 

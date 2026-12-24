@@ -156,20 +156,6 @@ fn run_lpm_round(
         stage.width.code_bytes(),
         round_scale,
     );
-    let added = materialize_lpm_phrases(bpe, live_ids, cand_n, add_budget);
-    if added > 0 {
-        Some(true)
-    } else {
-        (!visited_all).then_some(false)
-    }
-}
-
-fn materialize_lpm_phrases(
-    bpe: &mut BpeWorkspace,
-    live_ids: &mut Vec<u16>,
-    cand_n: usize,
-    add_budget: usize,
-) -> usize {
     let mut added = 0usize;
     for i in 0..cand_n {
         if added >= add_budget
@@ -184,7 +170,11 @@ fn materialize_lpm_phrases(
             added += 1;
         }
     }
-    added
+    if added > 0 {
+        Some(true)
+    } else {
+        (!visited_all).then_some(false)
+    }
 }
 
 fn scan_lpm<const COUNT_PAIRS: bool>(
@@ -249,6 +239,16 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
     }
 }
 
+#[inline]
+fn is_profitable_live(bpe: &BpeWorkspace, id: u16, train_scale: f64, width: SymbolWidth) -> bool {
+    let idx = usize::from(id);
+    let len = bpe.active.spans[idx].len();
+    len == 1
+        || (bpe.symbol_counts[idx] > 0
+            && multi_byte_net_gain(u64::from(bpe.symbol_counts[idx]), len, train_scale, width)
+                .is_some())
+}
+
 fn count_active_live(
     bpe: &BpeWorkspace,
     live_ids: &[u16],
@@ -257,19 +257,7 @@ fn count_active_live(
 ) -> usize {
     live_ids
         .iter()
-        .filter(|&&id| {
-            let idx = usize::from(id);
-            let len = bpe.active.spans[idx].len();
-            len == 1
-                || (bpe.symbol_counts[idx] > 0
-                    && multi_byte_net_gain(
-                        u64::from(bpe.symbol_counts[idx]),
-                        len,
-                        train_scale,
-                        width,
-                    )
-                    .is_some())
-        })
+        .filter(|&&id| is_profitable_live(bpe, id, train_scale, width))
         .count()
 }
 
@@ -295,22 +283,18 @@ fn prune_live_ids(
     let mut unprofitable: Vec<(u32, u16)> = live_ids
         .iter()
         .copied()
-        .filter(|&id| {
-            let idx = usize::from(id);
-            let len = bpe.active.spans[idx].len();
-            len > 1
-                && multi_byte_net_gain(u64::from(bpe.symbol_counts[idx]), len, train_scale, width)
-                    .is_none()
-        })
+        .filter(|&id| !is_profitable_live(bpe, id, train_scale, width))
         .map(|id| (bpe.symbol_counts[usize::from(id)], id))
         .collect();
-    unprofitable.sort_unstable();
-    let mut drop_ids: Vec<u16> = unprofitable[..excess.min(unprofitable.len())]
-        .iter()
-        .map(|&(_, id)| id)
-        .collect();
-    drop_ids.sort_unstable();
-    live_ids.retain(|id| drop_ids.binary_search(id).is_err());
+    if unprofitable.len() > excess {
+        unprofitable.select_nth_unstable(excess);
+        unprofitable.truncate(excess);
+    }
+    let mut drop_mask = vec![false; bpe.active.spans.len()];
+    for &(_, id) in &unprofitable {
+        drop_mask[usize::from(id)] = true;
+    }
+    live_ids.retain(|&id| !drop_mask[usize::from(id)]);
     assert!(
         live_ids.len() + add_budget <= SYMBOLS_MAX,
         "dropping unprofitable stepping stones leaves room for add_budget within SYMBOLS_MAX"
