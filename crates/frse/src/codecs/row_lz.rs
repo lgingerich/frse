@@ -54,8 +54,8 @@ const SEED_ROW_CAP_BYTES: usize = 4096;
 
 #[inline(always)]
 fn hash4_raw(bytes: &[u8], pos: usize) -> u32 {
-    let w = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-    w.wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
+    u32::from_le_bytes(*bytes[pos..].first_chunk::<4>().expect("4B in bounds"))
+        .wrapping_mul(FIBONACCI_HASH_MULTIPLIER)
 }
 
 #[inline(always)]
@@ -65,12 +65,14 @@ fn hash4_slot(h: u32, bits: u32) -> usize {
 
 #[inline(always)]
 fn hash6(bytes: &[u8], pos: usize) -> (usize, u32) {
-    let lo = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-    let hi = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]);
+    let lo = u32::from_le_bytes(*bytes[pos..].first_chunk::<4>().expect("6B in bounds"));
+    let hi = u16::from_le_bytes(*bytes[pos + 4..].first_chunk::<2>().expect("6B in bounds"));
     let mixed =
         lo.wrapping_mul(FIBONACCI_HASH_MULTIPLIER) ^ (u32::from(hi).wrapping_mul(2_246_822_519));
-    let fp = mixed.rotate_right(13) ^ lo;
-    ((mixed >> (32 - SEED_BITS)) as usize & SEED_MASK, fp)
+    (
+        (mixed >> (32 - SEED_BITS)) as usize & SEED_MASK,
+        mixed.rotate_right(13) ^ lo,
+    )
 }
 
 /// Borrowed zero-copy view of a validated `[7] RESIDUALS` section for `ResidualMode::RowLz`.
@@ -81,15 +83,9 @@ pub(crate) struct RowLzPayloadView<'a> {
     comp_lens: IndexedPackedU32<'a>,
 }
 
-struct RowLzSectionParts<'a> {
-    dict: &'a [u8],
-    stream: &'a [u8],
-    comp_wire: &'a [u8],
-}
-
 impl<'a> RowLzPayloadView<'a> {
     #[inline]
-    fn parse_section_parts(section: &'a [u8]) -> Result<RowLzSectionParts<'a>, FrseError> {
+    fn parse_section_parts(section: &'a [u8]) -> Result<[&'a [u8]; 3], FrseError> {
         let mut reader = WireReader::new(section);
         let dict_len = usize::from(reader.read_u16_le()?);
         FrseError::ensure_corrupt(
@@ -99,22 +95,17 @@ impl<'a> RowLzPayloadView<'a> {
         let dict = reader.read_bytes(dict_len)?;
         let stream_len = reader.read_u32_le()? as usize;
         let stream = reader.read_bytes(stream_len)?;
-        Ok(RowLzSectionParts {
-            dict,
-            stream,
-            comp_wire: reader.read_rest(),
-        })
+        Ok([dict, stream, reader.read_rest()])
     }
 
     /// Open in `O(1)` for trusted or already-validated pages.
     #[inline]
     pub(crate) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
-        let parts = Self::parse_section_parts(section)?;
-        let comp_lens = IndexedPackedU32::open_trusted(parts.comp_wire, num_rows)?;
+        let [dict, stream, comp_wire] = Self::parse_section_parts(section)?;
         Ok(Self {
-            dict: parts.dict,
-            stream: parts.stream,
-            comp_lens,
+            dict,
+            stream,
+            comp_lens: IndexedPackedU32::open_trusted(comp_wire, num_rows)?,
         })
     }
 
@@ -124,20 +115,19 @@ impl<'a> RowLzPayloadView<'a> {
         num_rows: u32,
         check_ascii: bool,
     ) -> Result<Self, FrseError> {
-        let parts = Self::parse_section_parts(section)?;
+        let [dict, stream, comp_wire] = Self::parse_section_parts(section)?;
         FrseError::ensure_corrupt(
-            !check_ascii || parts.dict.is_ascii(),
+            !check_ascii || dict.is_ascii(),
             "all_ascii flag set with non-ASCII RowLz preset dictionary",
         )?;
-        let (comp_lens, total_comp) =
-            IndexedPackedU32::validate(parts.comp_wire, num_rows, u32::MAX)?;
+        let (comp_lens, total_comp) = IndexedPackedU32::validate(comp_wire, num_rows, u32::MAX)?;
         FrseError::ensure_corrupt(
-            total_comp as usize == parts.stream.len(),
+            total_comp as usize == stream.len(),
             "RowLz stream length does not match sum of row compressed lengths",
         )?;
         Ok(Self {
-            dict: parts.dict,
-            stream: parts.stream,
+            dict,
+            stream,
             comp_lens,
         })
     }
@@ -561,7 +551,7 @@ impl RowLzScratch {
             return;
         }
         if row.len() < LZ_MIN_MATCH {
-            emit_final_literals(row, out);
+            emit_literals(row, 0, out);
             return;
         }
         let epoch = self.next_row_epoch();
@@ -602,7 +592,7 @@ impl RowLzScratch {
         }
 
         if anchor < row.len() {
-            emit_final_literals(&row[anchor..], out);
+            emit_literals(&row[anchor..], 0, out);
         }
     }
 }
@@ -619,8 +609,7 @@ fn push_ext_len(mut rem: usize, out: &mut Vec<u8>) {
 #[inline(always)]
 fn emit_literals(literals: &[u8], tok_m: u8, out: &mut Vec<u8>) {
     let lit_len = literals.len();
-    let tok_lit: u8 = if lit_len >= 15 { 15 } else { narrow(lit_len) };
-    out.push((tok_lit << 4) | tok_m);
+    out.push((narrow::<u8, _>(lit_len.min(15)) << 4) | tok_m);
     if lit_len >= 15 {
         push_ext_len(lit_len - 15, out);
     }
@@ -635,17 +624,11 @@ fn emit_sequence(literals: &[u8], dist: usize, match_len: usize, out: &mut Vec<u
         "emit_sequence requires match_len >= LZ_MIN_MATCH and 1 <= dist <= LZ_MAX_DIST"
     );
     let m_extra = match_len - LZ_MIN_MATCH;
-    let tok_m: u8 = if m_extra >= 15 { 15 } else { narrow(m_extra) };
-    emit_literals(literals, tok_m, out);
+    emit_literals(literals, narrow(m_extra.min(15)), out);
     out.extend_from_slice(&narrow::<u16, _>(dist).to_le_bytes());
     if m_extra >= 15 {
         push_ext_len(m_extra - 15, out);
     }
-}
-
-#[inline(always)]
-fn emit_final_literals(literals: &[u8], out: &mut Vec<u8>) {
-    emit_literals(literals, 0, out);
 }
 
 // ================================================================================================
@@ -869,58 +852,38 @@ fn decode_row_lz_core<const PREFIX: bool>(
 }
 
 #[inline]
-fn read_ext_len(
+fn validate_seq_len(
     comp: &[u8],
     ip: &mut usize,
+    nibble: u8,
     base: usize,
     max_total: usize,
 ) -> Result<usize, FrseError> {
-    let mut total = base;
-    loop {
-        FrseError::ensure_corrupt(*ip < comp.len(), "truncated RowLz extended length")?;
-        let b = comp[*ip];
-        *ip += 1;
-        total = total
-            .checked_add(usize::from(b))
-            .ok_or(FrseError::CorruptBlock {
-                detail: "RowLz extended length overflow",
-            })?;
-        FrseError::ensure_corrupt(
-            total <= max_total,
-            "RowLz sequence length exceeds row residual length",
-        )?;
-        if b != 255 {
-            return Ok(total);
+    let mut total = base + usize::from(nibble);
+    if nibble == 15 {
+        loop {
+            FrseError::ensure_corrupt(*ip < comp.len(), "truncated RowLz extended length")?;
+            let b = comp[*ip];
+            *ip += 1;
+            total = total
+                .checked_add(usize::from(b))
+                .ok_or(FrseError::CorruptBlock {
+                    detail: "RowLz extended length overflow",
+                })?;
+            FrseError::ensure_corrupt(
+                total <= max_total,
+                "RowLz sequence length exceeds row residual length",
+            )?;
+            if b != 255 {
+                break;
+            }
         }
     }
-}
-
-#[inline]
-fn validate_match_step(
-    token: u8,
-    comp: &[u8],
-    ip: &mut usize,
-    (op, expected_out_len): (usize, usize),
-    dict_len: usize,
-) -> Result<usize, FrseError> {
-    FrseError::ensure_corrupt(comp.len() - *ip >= 2, "truncated RowLz match offset")?;
-    let offset = usize::from(u16::from_le_bytes([comp[*ip], comp[*ip + 1]]));
-    *ip += 2;
     FrseError::ensure_corrupt(
-        offset != 0 && offset <= op.saturating_add(dict_len),
-        "RowLz match offset out of window bounds",
+        total <= max_total,
+        "RowLz sequence length exceeds row residual length",
     )?;
-    let m_code = usize::from(token & 0x0F);
-    let match_len = if m_code == 15 {
-        read_ext_len(comp, ip, LZ_MIN_MATCH + 15, expected_out_len - op)?
-    } else {
-        LZ_MIN_MATCH + m_code
-    };
-    FrseError::ensure_corrupt(
-        match_len <= expected_out_len - op,
-        "RowLz match length exceeds row residual length",
-    )?;
-    Ok(match_len)
+    Ok(total)
 }
 
 /// Strict zero-allocation `O(comp.len())` validator for one `RowLz` row.
@@ -940,15 +903,10 @@ fn validate_row_lz(
     while ip < clen {
         let token = comp[ip];
         ip += 1;
-        let lit_code = usize::from(token >> 4);
-        let lit_len = if lit_code == 15 {
-            read_ext_len(comp, &mut ip, 15, expected_out_len - op)?
-        } else {
-            lit_code
-        };
+        let lit_len = validate_seq_len(comp, &mut ip, token >> 4, 0, expected_out_len - op)?;
         FrseError::ensure_corrupt(
-            lit_len <= clen - ip && lit_len <= expected_out_len - op,
-            "RowLz literal run exceeds stream or row bounds",
+            lit_len <= clen - ip,
+            "RowLz literal run exceeds stream bounds",
         )?;
         FrseError::ensure_corrupt(
             !check_ascii || comp[ip..ip + lit_len].is_ascii(),
@@ -964,7 +922,24 @@ fn validate_row_lz(
             FrseError::ensure_corrupt(lit_len != 0, "empty terminal RowLz literal sequence")?;
             break;
         }
-        op += validate_match_step(token, comp, &mut ip, (op, expected_out_len), dict_len)?;
+        let Some(&off_bytes) = comp[ip..].first_chunk::<2>() else {
+            return Err(FrseError::CorruptBlock {
+                detail: "truncated RowLz match offset",
+            });
+        };
+        ip += 2;
+        let offset = usize::from(u16::from_le_bytes(off_bytes));
+        FrseError::ensure_corrupt(
+            offset != 0 && offset <= op.saturating_add(dict_len),
+            "RowLz match offset out of window bounds",
+        )?;
+        op += validate_seq_len(
+            comp,
+            &mut ip,
+            token & 0x0F,
+            LZ_MIN_MATCH,
+            expected_out_len - op,
+        )?;
     }
     FrseError::ensure_corrupt(
         op == expected_out_len,

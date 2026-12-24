@@ -110,7 +110,7 @@ impl SymbolTable {
         let scan = scan_present_bytes(rows);
         let symbol_table = if scan.rows_raw == 0 {
             if let Some(bpe) = scratch.bpe.as_deref_mut() {
-                bpe.clear_index();
+                bpe.index.clear(&mut bpe.index_build);
             }
             Arc::new(Self::empty())
         } else {
@@ -506,9 +506,10 @@ fn materialize_winner(bpe: &mut BpeWorkspace, width: SymbolWidth) -> Arc<SymbolT
     );
     let symbol_table = Arc::new(SymbolTable::from_flat(width, &raw_lens, &raw_bytes, lp));
     if symbol_table.len_max <= 2 {
-        bpe.clear_index();
+        bpe.index.clear(&mut bpe.index_build);
     } else {
-        bpe.rebuild_index_for_table(&symbol_table);
+        bpe.index
+            .rebuild_for_symbol_table(&mut bpe.index_build, &symbol_table);
     }
     symbol_table
 }

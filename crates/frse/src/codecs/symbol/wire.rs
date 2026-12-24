@@ -60,28 +60,22 @@ impl SymbolTable {
             body + lp <= max_syms && (lp == 0 || body > 0),
             "symbol table counts must fit width capacity and require body > 0 for LongPrefixes"
         );
-        if lp == 0 {
-            assert!(
-                self.prefix_offsets.is_empty() && self.prefix_bytes.is_empty(),
-                "empty LongPrefix tier must have empty buffers"
-            );
-        } else {
-            assert!(
+        assert!(
+            if lp == 0 {
+                self.prefix_offsets.is_empty() && self.prefix_bytes.is_empty()
+            } else {
                 self.prefix_offsets.len() == lp + 1
                     && self.prefix_offsets[0] == 0
                     && *self.prefix_offsets.last().expect("non-empty") as usize
-                        == self.prefix_bytes.len(),
-                "LongPrefix offsets must match prefix_count and prefix_bytes"
-            );
-            for w in self.prefix_offsets.windows(2) {
-                assert!(
-                    w[1] >= w[0]
-                        && (LONG_PREFIX_LEN_MIN..=LONG_PREFIX_LEN_MAX)
-                            .contains(&((w[1] - w[0]) as usize)),
-                    "long prefix lengths must be in 17..=272"
-                );
-            }
-        }
+                        == self.prefix_bytes.len()
+                    && self.prefix_offsets.windows(2).all(|w| {
+                        w[1] >= w[0]
+                            && (LONG_PREFIX_LEN_MIN..=LONG_PREFIX_LEN_MAX)
+                                .contains(&((w[1] - w[0]) as usize))
+                    })
+            },
+            "LongPrefix tier offsets, bytes, and lengths must be valid"
+        );
         let actual_len_max = (0..body).fold(0u8, |mx, i| {
             let len: u8 = narrow(self.phrase_len(i));
             assert!(
@@ -102,27 +96,21 @@ impl SymbolTable {
         }
         let body_count = usize::from(self.body_count);
         out.write_u16_le(self.body_count);
-        let mut width_tag = match self.width {
-            SymbolWidth::U8 => 0u8,
-            SymbolWidth::U12 => 1u8,
-        };
-        if self.prefix_count > 0 {
-            width_tag |= HAS_LONG_PREFIXES_FLAG;
-        }
+        let width_tag = u8::from(self.width == SymbolWidth::U12)
+            | (u8::from(self.prefix_count > 0) * HAS_LONG_PREFIXES_FLAG);
         out.push_byte(width_tag);
         if self.prefix_count > 0 {
             out.write_u16_le(self.prefix_count);
-            for pi in 0..usize::from(self.prefix_count) {
-                let len = (self.prefix_offsets[pi + 1] - self.prefix_offsets[pi]) as usize;
-                out.push_byte(narrow(len - LONG_PREFIX_LEN_MIN));
+            for w in self.prefix_offsets.windows(2) {
+                out.push_byte(narrow((w[1] - w[0]) as usize - LONG_PREFIX_LEN_MIN));
             }
             out.extend_bytes(&self.prefix_bytes);
         }
-        for symbol_index in 0..body_count {
-            out.push_byte(narrow(self.phrase_len(symbol_index)));
+        for i in 0..body_count {
+            out.push_byte(narrow(self.phrase_len(i)));
         }
-        for symbol_index in 0..body_count {
-            out.extend_bytes(self.phrase(symbol_index));
+        for i in 0..body_count {
+            out.extend_bytes(self.phrase(i));
         }
     }
 

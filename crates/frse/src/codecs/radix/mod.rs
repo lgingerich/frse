@@ -10,6 +10,7 @@ mod decode;
 mod encode;
 mod query;
 
+pub(crate) use super::{eval_prefix_between, eval_prefix_starts_with, eval_suffix_ends_with};
 pub(crate) use decode::{
     NibbleSimdRegisters, Radix64SimdRegisters, SkeletonSimdRegisters, decode_nibble16_scalar,
     decode_nibble16_simd, decode_radix64_scalar, decode_radix64_simd,
@@ -24,10 +25,7 @@ pub(crate) use encode::{
 pub(crate) use encode::{RADIX64_ENTROPY_BIGRAMS_MIN, RADIX64_ENTROPY_BPC_MIN};
 #[cfg(test)]
 use encode::{RadixEncoded, encode_with_pfor_exceptions};
-pub(crate) use query::{
-    NibbleNeedleSimd, Radix64NeedleSimd, RadixByteProbe, SkeletonContainsPlan, eval_prefix_between,
-    eval_prefix_starts_with, eval_suffix_ends_with,
-};
+pub(crate) use query::{NibbleNeedleSimd, Radix64NeedleSimd, RadixByteProbe, SkeletonContainsPlan};
 
 use crate::errors::FrseError;
 use crate::util::bitmap::{BYTE_BIT_MASK, BYTE_SHIFT};
@@ -66,29 +64,34 @@ impl<const N: usize> Alphabet<N> {
     /// Maximum bytes [`Self::write_wire`] writes: `[count: u8][digit_bytes: [u8; count]]`.
     pub(crate) const WIRE_LEN: usize = 1 + N;
 
-    /// Construct from `1..=N` pairwise-distinct bytes.
-    #[must_use]
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
-        assert!(
+    /// Construct from `1..=N` pairwise-distinct bytes, returning `Err` on invalid count or duplicates.
+    fn try_from_bytes(bytes: &[u8]) -> Result<Self, FrseError> {
+        FrseError::ensure_corrupt(
             (1..=N).contains(&bytes.len()),
-            "radix alphabet must have 1..=N digits"
-        );
+            "radix alphabet digit count out of 1..=N range",
+        )?;
         let mut digit_bytes = [0u8; N];
         let mut inverse = [NO_DIGIT; 256];
         for (digit, &byte) in bytes.iter().enumerate() {
-            assert_eq!(
-                inverse[usize::from(byte)],
-                NO_DIGIT,
-                "radix alphabet bytes must be pairwise distinct"
-            );
+            FrseError::ensure_corrupt(
+                inverse[usize::from(byte)] == NO_DIGIT,
+                "radix alphabet contains duplicate byte",
+            )?;
             digit_bytes[digit] = byte;
             inverse[usize::from(byte)] = narrow(digit);
         }
-        Self {
+        Ok(Self {
             digits: narrow(bytes.len()),
             digit_bytes,
             inverse,
-        }
+        })
+    }
+
+    /// Construct from `1..=N` pairwise-distinct bytes.
+    #[must_use]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self::try_from_bytes(bytes)
+            .expect("radix alphabet must have 1..=N pairwise-distinct digits")
     }
 
     /// Exact [`Self::write_wire`] byte length (`1 + digits`).
@@ -184,13 +187,10 @@ impl<const N: usize> Alphabet<N> {
     #[inline]
     #[must_use]
     pub(crate) fn min_max_byte(&self) -> (u8, u8) {
-        let mut lo = u8::MAX;
-        let mut hi = 0u8;
-        for &b in &self.digit_bytes[..self.digits()] {
-            lo = lo.min(b);
-            hi = hi.max(b);
-        }
-        (lo, hi)
+        self.digit_bytes[..self.digits()]
+            .iter()
+            .copied()
+            .fold((u8::MAX, 0u8), |(lo, hi), b| (lo.min(b), hi.max(b)))
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
@@ -204,22 +204,7 @@ impl<const N: usize> Alphabet<N> {
             (1..=N).contains(&count),
             "radix alphabet digit count out of 1..=N range",
         )?;
-        let bytes = reader.read_bytes(count)?;
-        let mut digit_bytes = [0u8; N];
-        let mut inverse = [NO_DIGIT; 256];
-        for (digit, &byte) in bytes.iter().enumerate() {
-            FrseError::ensure_corrupt(
-                inverse[usize::from(byte)] == NO_DIGIT,
-                "radix alphabet contains duplicate byte",
-            )?;
-            digit_bytes[digit] = byte;
-            inverse[usize::from(byte)] = narrow(digit);
-        }
-        Ok(Self {
-            digits: narrow(count),
-            digit_bytes,
-            inverse,
-        })
+        Self::try_from_bytes(reader.read_bytes(count)?)
     }
 }
 
@@ -509,30 +494,19 @@ impl RadixExceptions {
     /// `[exception_count: u32 LE][(gap: varint, len: varint); exception_count]`.
     fn write_wire_parts(row_ids: &[u32], byte_offsets: &[u32], out: &mut impl WireSink) {
         assert!(
-            !row_ids.is_empty(),
-            "an exception table is written only when some row is an exception"
-        );
-        assert_eq!(
-            byte_offsets.len(),
-            row_ids.len() + 1,
-            "one data offset per exception row plus the end"
+            !row_ids.is_empty() && byte_offsets.len() == row_ids.len() + 1,
+            "exception table must be non-empty with one offset per row plus end"
         );
         out.write_u32_le(narrow(row_ids.len()));
-        let mut prev: Option<u32> = None;
+        let mut next_expected = 0u32;
         for (i, &row_id) in row_ids.iter().enumerate() {
-            let gap = match prev {
-                None => row_id,
-                Some(p) => {
-                    assert!(
-                        row_id > p,
-                        "radix exception row_ids must be strictly ascending"
-                    );
-                    row_id - p - 1
-                }
-            };
-            prev = Some(row_id);
-            out.write_varint_u32(gap);
+            assert!(
+                row_id >= next_expected,
+                "radix exception row_ids must be strictly ascending"
+            );
+            out.write_varint_u32(row_id - next_expected);
             out.write_varint_u32(byte_offsets[i + 1] - byte_offsets[i]);
+            next_expected = row_id.saturating_add(1);
         }
     }
 
@@ -597,50 +571,28 @@ impl SkeletonTemplate {
     /// Build precomputed SIMD scatter tables from `(total_len, template_bytes, constant_mask)`.
     #[must_use]
     pub(crate) fn from_parts(total_len: u8, template_bytes: [u8; 64], constant_mask: u64) -> Self {
-        assert!(total_len >= 1, "a skeleton row is at least one byte");
         assert!(
-            total_len <= 64,
-            "constant_mask has one bit per byte of a <= 64-byte row"
+            (1..=64).contains(&total_len)
+                && (total_len == 64 || (constant_mask >> total_len) == 0)
+                && constant_mask.count_ones() < u32::from(total_len),
+            "skeleton requires 1..=64 len, in-range constant_mask, and >= 1 variable position"
         );
-        if total_len < 64 {
-            assert_eq!(
-                constant_mask >> total_len,
-                0,
-                "constant_mask sets no bits past total_len"
-            );
-        }
-        assert!(
-            constant_mask.count_ones() < u32::from(total_len),
-            "a skeleton has at least one variable position"
-        );
-        let mut variable_positions = [0u8; 64];
-        let mut variable_len = 0usize;
-        let mut output_source_indices = [[64u8; 16]; 4];
-        let mut output_constant_values = [[0u8; 16]; 4];
-
-        for (position, &template_byte) in template_bytes
+        let (mut variable_positions, mut variable_len) = ([0u8; 64], 0usize);
+        let (mut output_source_indices, mut output_constant_values) =
+            ([[64u8; 16]; 4], [[0u8; 16]; 4]);
+        for (pos, &template_byte) in template_bytes
             .iter()
             .enumerate()
             .take(usize::from(total_len))
         {
-            let chunk = position / 16;
-            let lane = position % 16;
-            if ((constant_mask >> position) & 1) != 0 {
-                output_source_indices[chunk][lane] = 64;
-                output_constant_values[chunk][lane] = template_byte;
+            if ((constant_mask >> pos) & 1) != 0 {
+                output_constant_values[pos / 16][pos % 16] = template_byte;
             } else {
-                output_source_indices[chunk][lane] = narrow(variable_len);
-                output_constant_values[chunk][lane] = 0;
-                variable_positions[variable_len] = narrow(position);
+                output_source_indices[pos / 16][pos % 16] = narrow(variable_len);
+                variable_positions[variable_len] = narrow(pos);
                 variable_len += 1;
             }
         }
-        assert_eq!(
-            variable_len,
-            usize::from(total_len) - constant_mask.count_ones() as usize,
-            "every non-constant position below total_len is a variable position"
-        );
-
         Self {
             total_len,
             constant_mask,
@@ -787,19 +739,17 @@ impl SkeletonTemplate {
     #[must_use]
     pub(crate) fn has_constant_byte_case<const IGNORE_ASCII_CASE: bool>(&self, byte: u8) -> bool {
         let tmpl = self.template_bytes();
-        let mut remaining_mask = self.constant_mask;
-        while remaining_mask != 0 {
-            let position = remaining_mask.trailing_zeros() as usize;
-            let tb = tmpl[position];
-            let matched = if IGNORE_ASCII_CASE {
+        let mut m = self.constant_mask;
+        while m != 0 {
+            let tb = tmpl[m.trailing_zeros() as usize];
+            if if IGNORE_ASCII_CASE {
                 tb.eq_ignore_ascii_case(&byte)
             } else {
                 tb == byte
-            };
-            if matched {
+            } {
                 return true;
             }
-            remaining_mask &= remaining_mask - 1;
+            m &= m - 1;
         }
         false
     }

@@ -436,13 +436,12 @@ impl SymbolTable {
         let BodyTable::U8 { lens_pad, table16 } = &self.body else {
             unreachable!("tables_u8 requires non-empty U8 BodyTable");
         };
-        let Some(table) = table16.first_chunk::<256>() else {
-            unreachable!("U8 table16 capacity must be 256");
-        };
-        let Some(lens) = lens_pad.first_chunk::<256>() else {
-            unreachable!("U8 lens_pad capacity must be 256");
-        };
-        (table, lens)
+        (
+            table16.first_chunk::<256>().expect("U8 table16 cap == 256"),
+            lens_pad
+                .first_chunk::<256>()
+                .expect("U8 lens_pad cap == 256"),
+        )
     }
 
     /// Fixed `SYMBOLS_MAX`-entry packed `U12` descriptor and byte arrays for zero-bounds-check
@@ -453,13 +452,13 @@ impl SymbolTable {
         let BodyTable::U12 { meta, bytes, .. } = &self.body else {
             unreachable!("tables_u12 requires non-empty U12 BodyTable");
         };
-        let Some(meta_arr) = meta.first_chunk::<SYMBOLS_MAX>() else {
-            unreachable!("u12_meta capacity must be SYMBOLS_MAX");
-        };
-        let Some(bytes_arr) = bytes.first_chunk::<U12_BYTES_LEN>() else {
-            unreachable!("u12_bytes capacity must be U12_BYTES_LEN");
-        };
-        (meta_arr, bytes_arr)
+        (
+            meta.first_chunk::<SYMBOLS_MAX>()
+                .expect("u12_meta cap == SYMBOLS_MAX"),
+            bytes
+                .first_chunk::<U12_BYTES_LEN>()
+                .expect("u12_bytes cap == U12_BYTES_LEN"),
+        )
     }
 
     /// Borrow the exact byte slice for body symbol `symbol_index` (`symbol_index < self.body_count`).
@@ -551,19 +550,9 @@ impl SymbolTable {
     /// (`body_count..symbol_count`) are strictly lexicographically sorted (`P[i] < P[i + 1]`).
     #[must_use]
     pub(crate) fn is_lex_sorted(&self) -> bool {
-        let body = usize::from(self.body_count);
-        for i in 1..body {
-            if self.phrase(i - 1) >= self.phrase(i) {
-                return false;
-            }
-        }
-        let lp = usize::from(self.prefix_count);
-        for j in 1..lp {
-            if self.long_prefix(j - 1) >= self.long_prefix(j) {
-                return false;
-            }
-        }
-        true
+        (1..usize::from(self.body_count)).all(|i| self.phrase(i - 1) < self.phrase(i))
+            && (1..usize::from(self.prefix_count))
+                .all(|j| self.long_prefix(j - 1) < self.long_prefix(j))
     }
 
     /// True iff every byte across all active body and `LongPrefix` phrases is ASCII (`<= 0x7F`).

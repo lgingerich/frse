@@ -2,9 +2,6 @@
 //! 1-byte compressed first/last verdict LUTs (`RadixFirstProbe`, `RadixLastProbe`), and
 //! delimiter-aligned compressed `SkeletonNibble16` substring matching (`SkeletonContainsPlan`).
 
-use std::cmp::Ordering;
-use std::ops::Bound;
-
 use fearless_simd::{Simd, mask8x16, prelude::*, u8x16};
 
 use super::{Alphabet16, Alphabet64, NIBBLE_DIGIT_MASK, RADIX64_DIGIT_MASK, SkeletonTemplate};
@@ -246,42 +243,29 @@ impl<S: Simd> Radix64NeedleSimd<S> {
         let d2 = inv[usize::from(needle[2])];
         // 4-phase 6-bit-in-3-bytes LSB-first layout:
         // byte0 = d0 | (d1[1:0] << 6), byte1 = d1[5:2] | (d2[3:0] << 4), byte2 = d2[5:4] | (d3 << 2).
-        let (phases0, phases1) = if needle.len() >= 4 {
+        let (p0, p1, p2) = (
+            (d0 | ((d1 & 0x03) << 6), 0xFF),
+            ((d0 >> 2) | ((d1 & 0x0F) << 4), 0xFF),
+            ((d0 >> 4) | (d1 << 2), 0xFF),
+        );
+        let (q0, q1) = (
+            ((d1 >> 2) | ((d2 & 0x0F) << 4), 0xFF),
+            ((d1 >> 4) | (d2 << 2), 0xFF),
+        );
+        let (p3, q2, q3) = if needle.len() >= 4 {
             let d3 = inv[usize::from(needle[3])];
             (
-                [
-                    (d0 | ((d1 & 0x03) << 6), 0xFF),
-                    ((d0 >> 2) | ((d1 & 0x0F) << 4), 0xFF),
-                    ((d0 >> 4) | (d1 << 2), 0xFF),
-                    (d1 | ((d2 & 0x03) << 6), 0xFF),
-                ],
-                [
-                    ((d1 >> 2) | ((d2 & 0x0F) << 4), 0xFF),
-                    ((d1 >> 4) | (d2 << 2), 0xFF),
-                    (d2 | ((d3 & 0x03) << 6), 0xFF),
-                    ((d2 >> 2) | ((d3 & 0x0F) << 4), 0xFF),
-                ],
+                (d1 | ((d2 & 0x03) << 6), 0xFF),
+                (d2 | ((d3 & 0x03) << 6), 0xFF),
+                ((d2 >> 2) | ((d3 & 0x0F) << 4), 0xFF),
             )
         } else {
-            (
-                [
-                    (d0 | ((d1 & 0x03) << 6), 0xFF),
-                    ((d0 >> 2) | ((d1 & 0x0F) << 4), 0xFF),
-                    ((d0 >> 4) | (d1 << 2), 0xFF),
-                    (d0 << 2, 0xFC),
-                ],
-                [
-                    ((d1 >> 2) | ((d2 & 0x0F) << 4), 0xFF),
-                    ((d1 >> 4) | (d2 << 2), 0xFF),
-                    (d2, 0x3F),
-                    (d1 | ((d2 & 0x03) << 6), 0xFF),
-                ],
-            )
+            ((d0 << 2, 0xFC), (d2, 0x3F), (d1 | ((d2 & 0x03) << 6), 0xFF))
         };
         let (mut s_lo0, mut s_hi0, mut s_lo1, mut s_hi1) =
             ([0u8; 16], [0u8; 16], [0u8; 16], [0u8; 16]);
-        fill_nibble_phase_luts(phases0, &mut s_lo0, &mut s_hi0);
-        fill_nibble_phase_luts(phases1, &mut s_lo1, &mut s_hi1);
+        fill_nibble_phase_luts([p0, p1, p2, p3], &mut s_lo0, &mut s_hi0);
+        fill_nibble_phase_luts([q0, q1, q2, q3], &mut s_lo1, &mut s_hi1);
         Self {
             lo_lut0: u8x16::from_slice(simd, &s_lo0),
             hi_lut0: u8x16::from_slice(simd, &s_hi0),
@@ -376,135 +360,35 @@ impl<S: Simd> Radix64NeedleSimd<S> {
 // Compressed-domain 1-byte first/last verdict LUTs for `Direct + Radix`
 // ================================================================================================
 
-#[inline]
-fn eval_prefix_bound(
-    pref: &[u8],
-    exact_len: bool,
-    strictly_longer: bool,
-    bound: Bound<&[u8]>,
-    is_upper: bool,
-) -> Verdict {
-    let (target, incl) = match bound {
-        Bound::Unbounded => return Verdict::Accept,
-        Bound::Included(b) => (b, true),
-        Bound::Excluded(b) => (b, false),
-    };
-    let on_lt = if is_upper {
-        Verdict::Accept
-    } else {
-        Verdict::Reject
-    };
-    let on_gt = if is_upper {
-        Verdict::Reject
-    } else {
-        Verdict::Accept
-    };
-    let m = pref.len().min(target.len());
-    match pref[..m].cmp(&target[..m]) {
-        Ordering::Less => on_lt,
-        Ordering::Greater => on_gt,
-        Ordering::Equal => match pref.len().cmp(&target.len()) {
-            Ordering::Greater => on_gt,
-            Ordering::Less => {
-                if exact_len {
-                    on_lt
-                } else {
-                    Verdict::Undecided
-                }
-            }
-            Ordering::Equal if exact_len => {
-                if incl {
-                    Verdict::Accept
-                } else {
-                    Verdict::Reject
-                }
-            }
-            Ordering::Equal if strictly_longer || (is_upper != incl) => on_gt,
-            Ordering::Equal => Verdict::Undecided,
-        },
-    }
+struct ProbeAcc {
+    any: bool,
+    all: bool,
 }
 
-/// Evaluate a row prefix `pref` against lexicographic `(lower, upper)` bounds.
-///
-/// - `exact_len`: `true` iff `pref` IS the entire row (`|row| == |pref|`).
-/// - `strictly_longer`: `true` iff the row is guaranteed to have strictly more bytes after `pref`
-///   (`|row| > |pref|`). Ignored when `exact_len` is `true`.
-#[inline]
-#[must_use]
-pub(crate) fn eval_prefix_between(
-    pref: &[u8],
-    exact_len: bool,
-    strictly_longer: bool,
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
-) -> Verdict {
-    let lo_v = eval_prefix_bound(pref, exact_len, strictly_longer, lower, false);
-    if lo_v == Verdict::Reject {
-        return Verdict::Reject;
+impl ProbeAcc {
+    const fn new() -> Self {
+        Self {
+            any: false,
+            all: true,
+        }
     }
-    let hi_v = eval_prefix_bound(pref, exact_len, strictly_longer, upper, true);
-    if hi_v == Verdict::Reject {
-        Verdict::Reject
-    } else if lo_v == Verdict::Accept && hi_v == Verdict::Accept {
-        Verdict::Accept
-    } else {
-        Verdict::Undecided
-    }
-}
 
-/// Evaluate a row prefix `pref` against `starts_with(prefix)` (exact or ASCII-CI).
-#[inline]
-#[must_use]
-pub(crate) fn eval_prefix_starts_with<const IGNORE_ASCII_CASE: bool>(
-    pref: &[u8],
-    exact_len: bool,
-    prefix: &[u8],
-) -> Verdict {
-    let m = pref.len().min(prefix.len());
-    if !slices_eq_case::<IGNORE_ASCII_CASE>(&pref[..m], &prefix[..m]) {
-        Verdict::Reject
-    } else if pref.len() >= prefix.len() {
-        Verdict::Accept
-    } else if exact_len {
-        Verdict::Reject
-    } else {
-        Verdict::Undecided
+    #[inline(always)]
+    fn record(&mut self, v: Verdict) -> Verdict {
+        self.any |= v != Verdict::Reject;
+        self.all &= v == Verdict::Accept;
+        v
     }
-}
 
-/// Evaluate a row suffix `tail` against `ends_with(suffix)` (exact or ASCII-CI).
-#[inline]
-#[must_use]
-pub(crate) fn eval_suffix_ends_with<const IGNORE_ASCII_CASE: bool>(
-    tail: &[u8],
-    is_full_row: bool,
-    suffix: &[u8],
-) -> Verdict {
-    let m = tail.len().min(suffix.len());
-    if !slices_eq_case::<IGNORE_ASCII_CASE>(&tail[tail.len() - m..], &suffix[suffix.len() - m..]) {
-        Verdict::Reject
-    } else if tail.len() >= suffix.len() {
-        Verdict::Accept
-    } else if is_full_row {
-        Verdict::Reject
-    } else {
-        Verdict::Undecided
-    }
-}
-
-#[inline(always)]
-fn collapse_probe(
-    any_possible: bool,
-    all_accept: bool,
-    fallback: RadixByteProbe,
-) -> RadixByteProbe {
-    if !any_possible {
-        RadixByteProbe::All(Verdict::Reject)
-    } else if all_accept {
-        RadixByteProbe::All(Verdict::Accept)
-    } else {
-        fallback
+    #[inline(always)]
+    fn finish(self, fallback: RadixByteProbe) -> RadixByteProbe {
+        if !self.any {
+            RadixByteProbe::All(Verdict::Reject)
+        } else if self.all {
+            RadixByteProbe::All(Verdict::Accept)
+        } else {
+            fallback
+        }
     }
 }
 
@@ -537,20 +421,18 @@ impl RadixByteProbe {
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
     ) -> Self {
         let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
-        let (mut pair, mut single) = ([Verdict::Reject; 256], [Verdict::Reject; 16]);
-        let (mut any, mut all) = (false, true);
-        let mut rec = |v: Verdict| {
-            any |= v != Verdict::Reject;
-            all &= v == Verdict::Accept;
-            v
-        };
+        let (mut pair, mut single, mut acc) = (
+            [Verdict::Reject; 256],
+            [Verdict::Reject; 16],
+            ProbeAcc::new(),
+        );
         for d0 in 0..digits {
-            single[d0] = rec(eval(&[db[d0]], single_exact, false));
+            single[d0] = acc.record(eval(&[db[d0]], single_exact, false));
             for d1 in 0..digits {
-                pair[d0 | (d1 << 4)] = rec(eval(&[db[d0], db[d1]], false, false));
+                pair[d0 | (d1 << 4)] = acc.record(eval(&[db[d0], db[d1]], false, false));
             }
         }
-        collapse_probe(any, all, Self::Nibble16 { pair, single })
+        acc.finish(Self::Nibble16 { pair, single })
     }
 
     #[must_use]
@@ -559,15 +441,11 @@ impl RadixByteProbe {
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
     ) -> Self {
         let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
-        let mut lut = [Verdict::Reject; 64];
-        let (mut any, mut all) = (false, true);
+        let (mut lut, mut acc) = ([Verdict::Reject; 64], ProbeAcc::new());
         for d0 in 0..digits {
-            let v = eval(&[db[d0]], false, false);
-            any |= v != Verdict::Reject;
-            all &= v == Verdict::Accept;
-            lut[d0] = v;
+            lut[d0] = acc.record(eval(&[db[d0]], false, false));
         }
-        collapse_probe(any, all, Self::Radix64 { lut })
+        acc.finish(Self::Radix64 { lut })
     }
 
     fn build_skeleton_lut(
@@ -581,25 +459,19 @@ impl RadixByteProbe {
         let mut buf = [0u8; 64];
         let len = template.len();
         buf[..len].copy_from_slice(template);
-        let mut lut = [Verdict::Reject; 256];
-        let (mut any, mut all) = (false, true);
-        let mut rec = |v: Verdict| {
-            any |= v != Verdict::Reject;
-            all &= v == Verdict::Accept;
-            v
-        };
+        let (mut lut, mut acc) = ([Verdict::Reject; 256], ProbeAcc::new());
         for d0 in 0..digits {
             buf[pos_lo] = db[d0];
             if let Some(p1) = pos_hi {
                 for d1 in 0..digits {
                     buf[p1] = db[d1];
-                    lut[d0 | (d1 << 4)] = rec(eval(&buf[..len]));
+                    lut[d0 | (d1 << 4)] = acc.record(eval(&buf[..len]));
                 }
             } else {
-                lut[d0] = rec(eval(&buf[..len]));
+                lut[d0] = acc.record(eval(&buf[..len]));
             }
         }
-        collapse_probe(any, all, Self::Skeleton { lut })
+        acc.finish(Self::Skeleton { lut })
     }
 
     #[must_use]

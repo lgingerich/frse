@@ -4,7 +4,7 @@
 //! ([`super::encode`]) so phrase lookup logic exists in exactly one place.
 
 use std::cmp::{Ordering, Reverse};
-use std::ops::{ControlFlow, Range};
+use std::ops::ControlFlow;
 
 use super::{LEN_MASK, PHRASE_LEN_MAX, SYMBOLS_MAX};
 use crate::util::bytes::FIBONACCI_HASH_MULTIPLIER;
@@ -31,27 +31,23 @@ pub(super) struct PhraseIndex {
     bucket_nonempty: [u64; BUCKET_BITMAP_WORDS],
     /// 4-way cache-line direct hash table keyed by first 3 bytes (sorted longest-first).
     hash3: Vec<[HashSlot; 4]>,
-    /// Each bucket's run of lossless `overflow` slots (touched only if `slots[3].has_overflow`).
-    overflow_span: Vec<OverflowSpan>,
     /// Flat overflow slots sorted longest-first within each bucket span.
     overflow: Vec<HashSlot>,
+    /// Each bucket's `(start, count)` span into `overflow` (touched only if `slots[3].has_overflow`).
+    overflow_span: Vec<(u16, u16)>,
     hash_shift: u32,
 }
 
 impl PhraseIndex {
     pub(super) fn with_buckets(bucket_count: usize) -> Self {
         assert!(
-            bucket_count.is_power_of_two(),
-            "PhraseIndex bucket_count must be a power of two"
-        );
-        assert!(
-            (64..=SYMBOLS_MAX).contains(&bucket_count),
-            "bucket_count must fit inside the fixed 64..=SYMBOLS_MAX bucket_nonempty bitmap"
+            bucket_count.is_power_of_two() && (64..=SYMBOLS_MAX).contains(&bucket_count),
+            "PhraseIndex bucket_count must be a power of two in 64..=SYMBOLS_MAX"
         );
         Self {
             bucket_nonempty: [0u64; BUCKET_BITMAP_WORDS],
             hash3: vec![[HashSlot::default(); 4]; bucket_count],
-            overflow_span: vec![OverflowSpan::default(); bucket_count],
+            overflow_span: vec![(0, 0); bucket_count],
             overflow: Vec::with_capacity(64),
             hash_shift: 32 - bucket_count.trailing_zeros(),
         }
@@ -62,7 +58,7 @@ impl PhraseIndex {
         for &bucket_u16 in &scratch.used3 {
             let bucket = usize::from(bucket_u16);
             self.hash3[bucket] = [HashSlot::default(); 4];
-            self.overflow_span[bucket] = OverflowSpan::default();
+            self.overflow_span[bucket] = (0, 0);
             self.bucket_nonempty[bucket >> 6] &= !(1u64 << (bucket & 63));
         }
         scratch.used3.clear();
@@ -82,8 +78,7 @@ impl PhraseIndex {
             "PhraseIndex bucket_count must be a power of two in 64..=SYMBOLS_MAX"
         );
         self.hash3.resize(target_buckets, [HashSlot::default(); 4]);
-        self.overflow_span
-            .resize(target_buckets, OverflowSpan::default());
+        self.overflow_span.resize(target_buckets, (0, 0));
         self.hash_shift = 32 - target_buckets.trailing_zeros();
     }
 
@@ -223,7 +218,9 @@ impl PhraseIndex {
         tails: &T,
     ) -> Option<(usize, u16)> {
         let remaining = source.len() - position;
-        let span = &self.overflow[self.overflow_span[bucket].range()];
+        let (ov_start, ov_count) = self.overflow_span[bucket];
+        let span =
+            &self.overflow[usize::from(ov_start)..usize::from(ov_start) + usize::from(ov_count)];
         if span.len() <= OVERFLOW_BINARY_SEARCH_MIN {
             return span
                 .iter()
@@ -383,7 +380,7 @@ impl PhraseIndex {
 
 fn finalize_overflow<T: PhraseTail + ?Sized>(
     overflow: &mut Vec<HashSlot>,
-    overflow_span: &mut [OverflowSpan],
+    overflow_span: &mut [(u16, u16)],
     hash3: &mut [[HashSlot; 4]],
     overflow_pending: &mut [(u16, HashSlot)],
     tails: &T,
@@ -412,11 +409,7 @@ fn finalize_overflow<T: PhraseTail + ?Sized>(
             overflow.push(overflow_pending[index].1);
             index += 1;
         }
-        let count = overflow.len() - start;
-        overflow_span[bucket] = OverflowSpan {
-            start: narrow(start),
-            count: narrow(count),
-        };
+        overflow_span[bucket] = (narrow(start), narrow(overflow.len() - start));
         hash3[bucket][3].has_overflow = true;
     }
     assert_eq!(
@@ -440,22 +433,6 @@ pub(super) struct HashSlot {
     /// On `slots[3]`: whether this bucket has lossless overflow entries in `overflow_span[bucket]`
     /// (a `bool` is one byte, so the slot stays 16 bytes).
     has_overflow: bool,
-}
-
-/// One bucket's run of slots in [`PhraseIndex::overflow`]: `count` slots from `start`.
-#[derive(Debug, Clone, Copy, Default)]
-struct OverflowSpan {
-    start: u16,
-    count: u16,
-}
-
-impl OverflowSpan {
-    /// The span as an index range into [`PhraseIndex::overflow`].
-    #[inline(always)]
-    fn range(self) -> Range<usize> {
-        let start = usize::from(self.start);
-        start..start + usize::from(self.count)
-    }
 }
 
 /// Zero-cost abstraction for comparing phrase tail bytes (`8..len`) against either a flat

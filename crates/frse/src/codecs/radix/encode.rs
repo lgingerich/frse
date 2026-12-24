@@ -582,6 +582,13 @@ pub(super) fn encode_with_pfor_exceptions<'a>(
     })
 }
 
+#[inline(always)]
+fn insert_bytes_mask(bytes: &[u8], mask: &mut [u64; 4]) {
+    for &byte in bytes {
+        mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+    }
+}
+
 /// Reusable row-level radix telemetry accumulator (byte mask, tail byte mask, and 0..=64 length
 /// histogram) shared by [`RadixSampleBuilder`] and `AnchorSampleTally`.
 pub(crate) struct RadixTelemetry {
@@ -618,16 +625,12 @@ impl RadixTelemetry {
         }
         if !row.is_empty() {
             let tail_start = row.len().saturating_sub(TAIL_MASK_BYTES);
-            for &byte in &row[tail_start..] {
-                self.tail_byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-            }
+            insert_bytes_mask(&row[tail_start..], &mut self.tail_byte_mask);
         }
         let scan_len = row.len().min(max_row_bytes);
         if !self.byte_mask_saturated {
             for chunk in row[..scan_len].chunks(64) {
-                for &byte in chunk {
-                    self.byte_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-                }
+                insert_bytes_mask(chunk, &mut self.byte_mask);
                 if mask_popcount(self.byte_mask) > max_distinct {
                     self.byte_mask_saturated = true;
                     break;
@@ -772,16 +775,15 @@ impl Radix4Candidate {
         let sample_count = sample.rows.len();
 
         // Check whether a single length in `SKELETON_LEN_MIN..=64` accounts for enough rows.
-        let mut best_len = 0usize;
-        let mut best_count = 0usize;
-        let length_counts = sample.length_histogram.iter().enumerate();
-        for (len, &count_u16) in length_counts.skip(SKELETON_LEN_MIN) {
-            let count = usize::from(count_u16);
-            if count > best_count {
-                best_count = count;
-                best_len = len;
-            }
-        }
+        let (best_len, best_count) = sample
+            .length_histogram
+            .iter()
+            .enumerate()
+            .skip(SKELETON_LEN_MIN)
+            .fold((0usize, 0usize), |best, (len, &c)| {
+                let c = usize::from(c);
+                if c > best.1 { (len, c) } else { best }
+            });
         let empty_count = usize::from(sample.length_histogram[0]);
         let skeleton_viable = best_count > 0
             && (best_count + empty_count) * 100 >= sample_count * SKELETON_ROWS_PERCENT_MIN;
@@ -812,9 +814,7 @@ impl Radix4Candidate {
         if sample.distinct_bytes < 16 {
             let mut full_mask = sample.byte_mask;
             if let Some(all_fit) = absorb_alphabet_mask::<16>(rows, &mut full_mask, 0, |row, m| {
-                for &b in row {
-                    m[usize::from(b >> 6)] |= 1u64 << (b & 63);
-                }
+                insert_bytes_mask(row, m);
                 true
             }) {
                 return Some(Self::Nibble16 {
@@ -934,9 +934,7 @@ pub(crate) fn refine_radix64_alphabet<'a>(
     }
     let mut full_mask = candidate.sample_mask;
     let _ = absorb_alphabet_mask::<64>(rows, &mut full_mask, usize::MAX, |row, m| {
-        for &byte in row {
-            m[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-        }
+        insert_bytes_mask(row, m);
         true
     });
     for (full_word, sample_word) in full_mask.iter().zip(candidate.sample_mask) {

@@ -1074,7 +1074,7 @@ fn pair_table_transitions_32k_to_131k_and_back_without_stale_slots() {
     }
     let found = bpe.pairs.collect_candidates(&spans, 64, 1.5, 1.0);
     assert_eq!(found, 1);
-    assert_eq!(bpe.pairs.cands()[0], (20, (300u32 << 16) | 301));
+    assert_eq!(bpe.pairs.cands[0], (20, (300u32 << 16) | 301));
 
     // 3. Shrink back to 32K (`live_count <= 256`): prior 131K slots (including slots >= 32K)
     //    must be wiped cleanly before `mask` narrows.
@@ -1084,7 +1084,7 @@ fn pair_table_transitions_32k_to_131k_and_back_without_stale_slots() {
     }
     let found_small = bpe.pairs.collect_candidates(&spans, 64, 1.5, 1.0);
     assert_eq!(found_small, 1);
-    assert_eq!(bpe.pairs.cands()[0], (18, (10u32 << 16) | 11));
+    assert_eq!(bpe.pairs.cands[0], (18, (10u32 << 16) | 11));
 
     // 4. Re-grow to 131K: no stale `(300, 301)` from step 2 may reappear!
     bpe.pairs.prepare_for_live(512);

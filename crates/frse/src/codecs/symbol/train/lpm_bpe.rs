@@ -164,7 +164,7 @@ fn run_lpm_round(
         {
             break;
         }
-        let (new_id, _, is_new) = bpe.materialize_pair(bpe.pairs.cands()[i].1);
+        let (new_id, _, is_new) = bpe.materialize_pair(bpe.pairs.cands[i].1);
         if is_new {
             live_ids.push(new_id);
             added += 1;

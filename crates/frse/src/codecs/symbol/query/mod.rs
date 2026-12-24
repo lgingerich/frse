@@ -22,7 +22,7 @@ use std::ops::{Bound, ControlFlow, Range};
 
 use super::decode::read_u12_token;
 use super::{SymbolTable, SymbolWidth};
-use crate::codecs::Verdict;
+use crate::codecs::{Verdict, eval_prefix_between, eval_prefix_starts_with, eval_suffix_ends_with};
 use crate::util::bytes::{lcp_len, lcp_len_case, slices_eq_case as short_slices_eq_case};
 use crate::util::narrow;
 
@@ -208,52 +208,6 @@ fn slices_eq_case(a: &[u8], b: &[u8], ignore_ascii_case: bool) -> bool {
     }
 }
 
-#[inline(always)]
-const fn verdict_from_match(matches: bool, accepts: bool) -> Verdict {
-    if !matches {
-        Verdict::Reject
-    } else if accepts {
-        Verdict::Accept
-    } else {
-        Verdict::Undecided
-    }
-}
-
-#[inline(always)]
-const fn upper_bound_verdict(
-    order: Ordering,
-    phrase_len: usize,
-    bound_len: usize,
-    inclusive: bool,
-) -> Verdict {
-    match order {
-        Ordering::Less => Verdict::Accept,
-        Ordering::Greater => Verdict::Reject,
-        Ordering::Equal if phrase_len > bound_len => Verdict::Reject,
-        Ordering::Equal if phrase_len == bound_len && !inclusive => Verdict::Reject,
-        // Even when `phrase_len == bound_len` under `<=`, subsequent tokens would make the row
-        // strictly greater than `bound`, so check row/remaining tokens.
-        Ordering::Equal => Verdict::Undecided,
-    }
-}
-
-#[inline(always)]
-const fn lower_bound_verdict(
-    order: Ordering,
-    phrase_len: usize,
-    bound_len: usize,
-    inclusive: bool,
-) -> Verdict {
-    match order {
-        Ordering::Greater => Verdict::Accept,
-        Ordering::Less => Verdict::Reject,
-        Ordering::Equal if phrase_len > bound_len || (inclusive && phrase_len == bound_len) => {
-            Verdict::Accept
-        }
-        Ordering::Equal => Verdict::Undecided,
-    }
-}
-
 impl SymbolTable {
     /// Fill `buffer[..symbol_count]` across both body phrases and `LongPrefix`es, padding unused
     /// table slots with `default`.
@@ -285,9 +239,15 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
-            let is_prefix = phrase.len() <= target.len()
-                && slices_eq_case(phrase, &target[..phrase.len()], ignore_ascii_case);
-            verdict_from_match(is_prefix, phrase.len() == target.len())
+            if phrase.len() > target.len()
+                || !slices_eq_case(phrase, &target[..phrase.len()], ignore_ascii_case)
+            {
+                Verdict::Reject
+            } else if phrase.len() == target.len() {
+                Verdict::Accept
+            } else {
+                Verdict::Undecided
+            }
         })
     }
 
@@ -300,15 +260,11 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
-            let check_len = phrase.len().min(prefix.len());
-            verdict_from_match(
-                slices_eq_case(
-                    &phrase[..check_len],
-                    &prefix[..check_len],
-                    ignore_ascii_case,
-                ),
-                phrase.len() >= prefix.len(),
-            )
+            if ignore_ascii_case {
+                eval_prefix_starts_with::<true>(phrase, false, prefix)
+            } else {
+                eval_prefix_starts_with::<false>(phrase, false, prefix)
+            }
         })
     }
 
@@ -321,15 +277,11 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
-            let check_len = phrase.len().min(suffix.len());
-            verdict_from_match(
-                slices_eq_case(
-                    &phrase[phrase.len() - check_len..],
-                    &suffix[suffix.len() - check_len..],
-                    ignore_ascii_case,
-                ),
-                phrase.len() >= suffix.len(),
-            )
+            if ignore_ascii_case {
+                eval_suffix_ends_with::<true>(phrase, false, suffix)
+            } else {
+                eval_suffix_ends_with::<false>(phrase, false, suffix)
+            }
         })
     }
 
@@ -342,30 +294,8 @@ impl SymbolTable {
         upper: Bound<&[u8]>,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        let eval = |phrase: &[u8], bound: Bound<&[u8]>, is_upper: bool| -> Verdict {
-            let (b, incl) = match bound {
-                Bound::Unbounded => return Verdict::Accept,
-                Bound::Included(s) => (s, true),
-                Bound::Excluded(s) => (s, false),
-            };
-            let check = phrase.len().min(b.len());
-            let ord = phrase[..check].cmp(&b[..check]);
-            if is_upper {
-                upper_bound_verdict(ord, phrase.len(), b.len(), incl)
-            } else {
-                lower_bound_verdict(ord, phrase.len(), b.len(), incl)
-            }
-        };
         self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
-            let lo_v = eval(phrase, lower, false);
-            if lo_v == Verdict::Reject {
-                return Verdict::Reject;
-            }
-            match (lo_v, eval(phrase, upper, true)) {
-                (_, Verdict::Reject) => Verdict::Reject,
-                (Verdict::Accept, Verdict::Accept) => Verdict::Accept,
-                _ => Verdict::Undecided,
-            }
+            eval_prefix_between(phrase, false, false, lower, upper)
         })
     }
 
@@ -977,15 +907,7 @@ impl LexTok0Plan {
     ) -> bool {
         let mut hi = count;
         while !probe.is_empty() && hi > 0 {
-            let (mut lo, mut r) = (0usize, hi);
-            while lo < r {
-                let mid = lo + ((r - lo) >> 1);
-                if phrase(mid) <= probe {
-                    lo = mid + 1;
-                } else {
-                    r = mid;
-                }
-            }
+            let lo = bsearch_partition(0, hi, |mid| phrase(mid) <= probe);
             if lo == 0 {
                 break;
             }
@@ -1022,32 +944,29 @@ impl LexTok0Plan {
     }
 }
 
+#[inline(always)]
+fn bsearch_partition(mut lo: usize, mut hi: usize, mut pred: impl FnMut(usize) -> bool) -> usize {
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 #[inline]
 fn lex_prefix_range<'a>(
     count: usize,
     phrase: impl Fn(usize) -> &'a [u8],
     prefix: &[u8],
 ) -> Option<(usize, usize)> {
-    let (mut lo, mut hi) = (0usize, count);
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if phrase(mid) < prefix {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
+    let lo = bsearch_partition(0, count, |mid| phrase(mid) < prefix);
     if lo >= count || !phrase(lo).starts_with(prefix) {
         return None;
     }
-    let (mut l, mut r) = (lo + 1, count);
-    while l < r {
-        let mid = l + ((r - l) >> 1);
-        if phrase(mid).starts_with(prefix) {
-            l = mid + 1;
-        } else {
-            r = mid;
-        }
-    }
-    Some((lo, l - 1))
+    let end = bsearch_partition(lo + 1, count, |mid| phrase(mid).starts_with(prefix));
+    Some((lo, end - 1))
 }

@@ -168,7 +168,7 @@ pub(super) struct PairTable {
     slots: Vec<PairSlot>,
     touched: Vec<u32>,
     dense: bool,
-    cands: Vec<(u32, u32)>,
+    pub(super) cands: Vec<(u32, u32)>,
     mask: u32,
     hash_shift: u32,
 }
@@ -240,11 +240,6 @@ impl PairTable {
         }
     }
 
-    #[inline]
-    pub(super) fn cands(&self) -> &[(u32, u32)] {
-        &self.cands
-    }
-
     /// Gate adjacent pairs by `count >= 2` and continuous Good-Turing wire cost, rank by frequency,
     /// and keep up to `2 * add_budget` candidates.
     pub(super) fn collect_candidates(
@@ -305,7 +300,7 @@ impl PairTable {
 #[derive(Debug)]
 pub(super) struct BpeWorkspace {
     pub(super) index: PhraseIndex,
-    index_build: IndexBuildScratch,
+    pub(super) index_build: IndexBuildScratch,
     pub(super) loaded_single: [u16; 256],
     pub(super) pairs: PairTable,
     dedup: HashMap<PhraseKey, u16, FastBytesBuildHasher>,
@@ -327,15 +322,6 @@ impl BpeWorkspace {
             u8_stash: CandidateTable::with_capacity(2048, 256),
             symbol_counts: Vec::with_capacity(512),
         }
-    }
-
-    pub(super) fn clear_index(&mut self) {
-        self.index.clear(&mut self.index_build);
-    }
-
-    pub(super) fn rebuild_index_for_table(&mut self, symbol_table: &super::super::SymbolTable) {
-        self.index
-            .rebuild_for_symbol_table(&mut self.index_build, symbol_table);
     }
 
     /// Rebuild `self.index`, `self.loaded_single`, and `short2` from `self.active`.
