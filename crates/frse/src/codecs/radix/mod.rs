@@ -156,16 +156,14 @@ impl<const N: usize> Alphabet<N> {
             "radix discovery caps the alphabet mask at N bytes"
         );
         let mut digit_bytes = [0u8; N];
-        let mut inverse = [NO_DIGIT; 256];
         let mut digit = 0usize;
         for byte in 0u8..=u8::MAX {
             if ((mask[usize::from(byte >> 6)] >> (byte & 63)) & 1) != 0 {
                 digit_bytes[digit] = byte;
-                inverse[usize::from(byte)] = narrow(digit);
                 digit += 1;
             }
         }
-        Self::from_parts(digit_bytes, inverse)
+        Self::from_digit_bytes(digit_bytes)
     }
 
     /// True iff every byte in `slice` belongs to this alphabet.
@@ -177,14 +175,18 @@ impl<const N: usize> Alphabet<N> {
             .all(|&byte| self.inverse[usize::from(byte)] != NO_DIGIT)
     }
 
+    /// Leading run of pairwise-distinct entries in `raw` (`1..=N`).
+    fn digits_in(raw: &[u8; N]) -> usize {
+        let mut seen = [false; 256];
+        raw.iter()
+            .take_while(|&&byte| !std::mem::replace(&mut seen[usize::from(byte)], true))
+            .count()
+    }
+
     /// Leading run of pairwise-distinct entries in `digit_bytes` (number of canonical digits).
     #[must_use]
     pub(crate) fn digits(&self) -> usize {
-        let mut seen = [false; 256];
-        self.digit_bytes
-            .iter()
-            .take_while(|&&byte| !std::mem::replace(&mut seen[usize::from(byte)], true))
-            .count()
+        Self::digits_in(&self.digit_bytes)
     }
 
     /// Smallest and largest byte value present in this canonical alphabet.
@@ -204,35 +206,13 @@ impl<const N: usize> Alphabet<N> {
         out.extend_bytes(&self.digit_bytes);
     }
 
-    /// Validate `raw` (`raw.len() == N`) and return `(digits, byte_mask)` for the leading
-    /// pairwise-distinct digits (`1..=N`), rejecting non-zero padding entries after the first
-    /// duplicate.
-    fn validate_wire_slice(raw: &[u8]) -> Result<(usize, [u64; 4]), FrseError> {
-        assert_eq!(raw.len(), N, "alphabet wire slice has exactly N bytes");
-        let mut mask = [0u64; 4];
-        let mut digits = 0usize;
-        while digits < N {
-            let byte = raw[digits];
-            let bit = 1u64 << (byte & 63);
-            let word = &mut mask[usize::from(byte >> 6)];
-            if (*word & bit) != 0 {
-                break;
-            }
-            *word |= bit;
-            digits += 1;
-        }
-        assert!(digits >= 1, "the first digit byte is never a duplicate");
-        if raw[digits..].iter().any(|&byte| byte != 0) {
-            return Err(FrseError::CorruptBlock {
-                detail: "alphabet has non-zero entries after first duplicate",
-            });
-        }
-        Ok((digits, mask))
-    }
-
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
         let digit_bytes = reader.read_array::<N>()?;
-        let _ = Self::validate_wire_slice(&digit_bytes)?;
+        let digits = Self::digits_in(&digit_bytes);
+        FrseError::ensure_corrupt(
+            digit_bytes[digits..].iter().all(|&byte| byte == 0),
+            "alphabet has non-zero entries after first duplicate",
+        )?;
         Ok(Self::from_digit_bytes(digit_bytes))
     }
 }
@@ -584,18 +564,16 @@ impl RadixExceptions {
         row_count: usize,
     ) -> Result<Self, FrseError> {
         let exception_count = reader.read_u32_le()? as usize;
-        if !(1..=row_count).contains(&exception_count) {
-            return Err(FrseError::CorruptBlock {
-                detail: "radix exception count must be in 1..=num_rows",
-            });
-        }
+        FrseError::ensure_corrupt(
+            (1..=row_count).contains(&exception_count),
+            "radix exception count must be in 1..=num_rows",
+        )?;
         // Every valid exception needs >= 2 varint bytes (gap + len) plus >= 1 data byte; checking
         // this before allocating bounds `exception_count <= reader.remaining() / 3` (no OOM).
-        if exception_count.saturating_mul(3) > reader.remaining() {
-            return Err(FrseError::CorruptBlock {
-                detail: "radix exception count exceeds wire payload",
-            });
-        }
+        FrseError::ensure_corrupt(
+            exception_count.saturating_mul(3) <= reader.remaining(),
+            "radix exception count exceeds wire payload",
+        )?;
         let mut row_ids = Vec::with_capacity(exception_count);
         let mut byte_offsets = Vec::with_capacity(exception_count + 1);
         byte_offsets.push(0u32);
@@ -604,17 +582,12 @@ impl RadixExceptions {
         for _ in 0..exception_count {
             let gap = u64::from(reader.read_varint_u32()?);
             let row_id = next_row_id + gap;
-            if row_id >= row_count as u64 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "radix exception row_id out of bounds",
-                });
-            }
+            FrseError::ensure_corrupt(
+                row_id < row_count as u64,
+                "radix exception row_id out of bounds",
+            )?;
             let entry_len = reader.read_varint_u32()?;
-            if entry_len == 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "radix exception entry cannot be empty",
-                });
-            }
+            FrseError::ensure_corrupt(entry_len > 0, "radix exception entry cannot be empty")?;
             row_ids.push(narrow(row_id));
             next_row_id = row_id + 1;
             total_bytes += u64::from(entry_len);
@@ -769,12 +742,10 @@ impl SkeletonTemplate {
         }
     }
 
-    /// Exact [`Self::write_wire`] size.
+    /// Exact [`Self::write_wire`] size (`total_len` + `constant_mask` + one byte per constant).
     #[must_use]
-    pub(crate) fn wire_len(&self) -> usize {
-        let mut sink = CountingSink::default();
-        self.write_wire(&mut sink);
-        u64_to_usize(sink.written_bytes())
+    pub(crate) const fn wire_len(&self) -> usize {
+        1 + size_of::<u64>() + self.constant_mask.count_ones() as usize
     }
 
     pub(crate) fn write_wire(&self, out: &mut impl WireSink) {
@@ -788,31 +759,21 @@ impl SkeletonTemplate {
         }
     }
 
-    /// Validate and read the `(total_len, constant_mask)` header shared by `read_wire` and
-    /// `skip_wire`.
-    fn read_wire_header(reader: &mut WireReader<'_>) -> Result<(u8, u64), FrseError> {
-        let total_len = reader.read_u8()?;
-        if !(1..=64).contains(&total_len) {
-            return Err(FrseError::CorruptBlock {
-                detail: "skeleton template total_len out of 1..=64 range",
-            });
-        }
-        let constant_mask = reader.read_u64_le()?;
-        if total_len < 64 && (constant_mask >> u32::from(total_len)) != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "skeleton const_mask sets bits past total_len",
-            });
-        }
-        if constant_mask.count_ones() == u32::from(total_len) {
-            return Err(FrseError::CorruptBlock {
-                detail: "skeleton template has zero variable positions",
-            });
-        }
-        Ok((total_len, constant_mask))
-    }
-
     pub(crate) fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, FrseError> {
-        let (total_len, constant_mask) = Self::read_wire_header(reader)?;
+        let total_len = reader.read_u8()?;
+        FrseError::ensure_corrupt(
+            (1..=64).contains(&total_len),
+            "skeleton template total_len out of 1..=64 range",
+        )?;
+        let constant_mask = reader.read_u64_le()?;
+        FrseError::ensure_corrupt(
+            total_len == 64 || (constant_mask >> u32::from(total_len)) == 0,
+            "skeleton const_mask sets bits past total_len",
+        )?;
+        FrseError::ensure_corrupt(
+            constant_mask.count_ones() < u32::from(total_len),
+            "skeleton template has zero variable positions",
+        )?;
         let mut template_bytes = [0u8; 64];
         let mut remaining_mask = constant_mask;
         while remaining_mask != 0 {
@@ -866,11 +827,10 @@ impl SkeletonTemplate {
         false
     }
 
-    /// True iff `row` matches this skeleton's exact length, constant delimiters, and variable
-    /// 4-bit alphabet `alphabet`.
+    /// True iff `row` has `total_len` bytes and matches every constant delimiter position.
     #[inline]
     #[must_use]
-    pub(crate) fn matches_row(&self, row: &[u8], alphabet: &Alphabet16) -> bool {
+    pub(super) fn matches_constants(&self, row: &[u8]) -> bool {
         if row.len() != usize::from(self.total_len) {
             return false;
         }
@@ -882,11 +842,20 @@ impl SkeletonTemplate {
             }
             remaining_mask &= remaining_mask - 1;
         }
-        self.variable_positions[..usize::from(self.variable_len)]
-            .iter()
-            .all(|&variable_position| {
-                alphabet.inverse[usize::from(row[usize::from(variable_position)])] != NO_DIGIT
-            })
+        true
+    }
+
+    /// True iff `row` matches this skeleton's exact length, constant delimiters, and variable
+    /// 4-bit alphabet `alphabet`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_row(&self, row: &[u8], alphabet: &Alphabet16) -> bool {
+        self.matches_constants(row)
+            && self.variable_positions[..usize::from(self.variable_len)]
+                .iter()
+                .all(|&variable_position| {
+                    alphabet.inverse[usize::from(row[usize::from(variable_position)])] != NO_DIGIT
+                })
     }
 
     /// True iff `prefix` can be a prefix of any row matching this skeleton and `alphabet`.

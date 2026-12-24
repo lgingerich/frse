@@ -778,6 +778,28 @@ impl<'a> MiniBlockIdsView<'a> {
         }
     }
 
+    #[inline(always)]
+    fn for_each_rle_run(
+        &self,
+        group_index: usize,
+        run_ids: &mut [u32; MINI_BLOCK_ROWS],
+        mut visit: impl FnMut(usize, usize, u32),
+    ) {
+        let (lens, ids_start) = self.rle_group_parts(group_index);
+        unpack_lsb_u32(
+            &self.packed_data[ids_start..],
+            lens.len(),
+            self.bit_width,
+            run_ids,
+        );
+        let mut pos = 0usize;
+        for (r, &len_m1) in lens.iter().enumerate() {
+            let run_len = usize::from(len_m1) + 1;
+            visit(pos, run_len, run_ids[r]);
+            pos += run_len;
+        }
+    }
+
     /// Materialize all dictionary IDs of 64-row group `group_index` into `out[..count]` and return
     /// `count` (`1..=64`).
     #[inline]
@@ -790,20 +812,10 @@ impl<'a> MiniBlockIdsView<'a> {
         match self.group_kind(group_index) {
             GroupKind::Constant(constant_id) => out[..count].fill(constant_id),
             GroupKind::Rle => {
-                let (lens, ids_start) = self.rle_group_parts(group_index);
                 let mut run_ids = [0u32; MINI_BLOCK_ROWS];
-                unpack_lsb_u32(
-                    &self.packed_data[ids_start..],
-                    lens.len(),
-                    self.bit_width,
-                    &mut run_ids,
-                );
-                let mut pos = 0usize;
-                for (r, &len_m1) in lens.iter().enumerate() {
-                    let run_len = usize::from(len_m1) + 1;
-                    out[pos..pos + run_len].fill(run_ids[r]);
-                    pos += run_len;
-                }
+                self.for_each_rle_run(group_index, &mut run_ids, |pos, run_len, id| {
+                    out[pos..pos + run_len].fill(id);
+                });
             }
             GroupKind::Packed => {
                 let start = self.group_offset(group_index);
@@ -845,30 +857,17 @@ impl<'a> MiniBlockIdsView<'a> {
             match self.group_kind(group_index) {
                 GroupKind::Constant(id) => visit(IdRangeRun::Repeat { id, count: take }),
                 GroupKind::Rle => {
-                    let (lens, ids_start) = self.rle_group_parts(group_index);
-                    unpack_lsb_u32(
-                        &self.packed_data[ids_start..],
-                        lens.len(),
-                        self.bit_width,
-                        &mut group_buf,
-                    );
                     let end_lane = lane + take;
-                    let mut pos = 0usize;
-                    for (r, &len_m1) in lens.iter().enumerate() {
-                        let run_end = pos + usize::from(len_m1) + 1;
+                    self.for_each_rle_run(group_index, &mut group_buf, |pos, run_len, id| {
                         let overlap_start = pos.max(lane);
-                        let overlap_end = run_end.min(end_lane);
+                        let overlap_end = (pos + run_len).min(end_lane);
                         if overlap_start < overlap_end {
                             visit(IdRangeRun::Repeat {
-                                id: group_buf[r],
+                                id,
                                 count: overlap_end - overlap_start,
                             });
                         }
-                        pos = run_end;
-                        if pos >= end_lane {
-                            break;
-                        }
-                    }
+                    });
                 }
                 GroupKind::Packed => {
                     let _ = self.unpack_group(group_index, &mut group_buf);
@@ -911,84 +910,83 @@ impl<'a> MiniBlockIdsView<'a> {
         });
     }
 
-    /// Load `count` packed `W`-bit IDs (`W` in `{2, 4, 8}`) as four `u8x16` SIMD vectors in
-    /// sequential row order `0..63`.
+    /// Unpack `count` packed `2..=8`-bit IDs into four `u8x16` SIMD vectors in row order `0..63`.
     #[inline(always)]
-    fn unpack_u8_simd_4x16<S: Simd, const W: usize>(
-        &self,
-        simd: S,
-        group_start: usize,
-        count: usize,
-    ) -> [u8x16<S>; 4] {
-        let full_bytes = (MINI_BLOCK_ROWS * W) / 8;
-        let mut pad = [0u8; MINI_BLOCK_ROWS];
-        let src: &[u8] = if count == MINI_BLOCK_ROWS {
-            &self.packed_data[group_start..group_start + full_bytes]
-        } else {
-            let group_bytes = packed_group_bytes(count, W);
-            pad[..group_bytes]
-                .copy_from_slice(&self.packed_data[group_start..group_start + group_bytes]);
-            &pad[..full_bytes]
-        };
-        match W {
-            2 => {
-                let p = u8x16::from_slice(simd, &src[0..16]);
-                let mask = u8x16::splat(simd, 0x03);
-                let (b0, b1, b2, b3) = (p & mask, (p >> 2) & mask, (p >> 4) & mask, p >> 6);
-                let lo01: u16x8<S> = b0.zip_low(b1).bitcast();
-                let lo23: u16x8<S> = b2.zip_low(b3).bitcast();
-                let hi01: u16x8<S> = b0.zip_high(b1).bitcast();
-                let hi23: u16x8<S> = b2.zip_high(b3).bitcast();
-                [
-                    lo01.zip_low(lo23).bitcast(),
-                    lo01.zip_high(lo23).bitcast(),
-                    hi01.zip_low(hi23).bitcast(),
-                    hi01.zip_high(hi23).bitcast(),
-                ]
-            }
-            4 => {
-                let mask = u8x16::splat(simd, 0x0F);
-                let p0 = u8x16::from_slice(simd, &src[0..16]);
-                let p1 = u8x16::from_slice(simd, &src[16..32]);
-                let (lo0, hi0) = (p0 & mask, p0 >> 4);
-                let (lo1, hi1) = (p1 & mask, p1 >> 4);
-                [
-                    lo0.zip_low(hi0),
-                    lo0.zip_high(hi0),
-                    lo1.zip_low(hi1),
-                    lo1.zip_high(hi1),
-                ]
-            }
-            8 => [
-                u8x16::from_slice(simd, &src[0..16]),
-                u8x16::from_slice(simd, &src[16..32]),
-                u8x16::from_slice(simd, &src[32..48]),
-                u8x16::from_slice(simd, &src[48..64]),
-            ],
-            _ => unreachable!(),
+    fn unpack_u8_4x16<S: Simd>(&self, simd: S, group_start: usize, count: usize) -> [u8x16<S>; 4] {
+        let bw = usize::from(self.bit_width);
+        let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
+        if matches!(bw, 2 | 4 | 8) {
+            let full_bytes = (MINI_BLOCK_ROWS * bw) / 8;
+            let src: &[u8] = if count == MINI_BLOCK_ROWS {
+                &self.packed_data[group_start..group_start + full_bytes]
+            } else {
+                let group_bytes = packed_group_bytes(count, bw);
+                u8_buf[..group_bytes]
+                    .copy_from_slice(&self.packed_data[group_start..group_start + group_bytes]);
+                &u8_buf[..full_bytes]
+            };
+            return match bw {
+                2 => {
+                    let p = u8x16::from_slice(simd, &src[0..16]);
+                    let mask = u8x16::splat(simd, 0x03);
+                    let (b0, b1, b2, b3) = (p & mask, (p >> 2) & mask, (p >> 4) & mask, p >> 6);
+                    let lo01: u16x8<S> = b0.zip_low(b1).bitcast();
+                    let lo23: u16x8<S> = b2.zip_low(b3).bitcast();
+                    let hi01: u16x8<S> = b0.zip_high(b1).bitcast();
+                    let hi23: u16x8<S> = b2.zip_high(b3).bitcast();
+                    [
+                        lo01.zip_low(lo23).bitcast(),
+                        lo01.zip_high(lo23).bitcast(),
+                        hi01.zip_low(hi23).bitcast(),
+                        hi01.zip_high(hi23).bitcast(),
+                    ]
+                }
+                4 => {
+                    let mask = u8x16::splat(simd, 0x0F);
+                    let p0 = u8x16::from_slice(simd, &src[0..16]);
+                    let p1 = u8x16::from_slice(simd, &src[16..32]);
+                    let (lo0, hi0) = (p0 & mask, p0 >> 4);
+                    let (lo1, hi1) = (p1 & mask, p1 >> 4);
+                    [
+                        lo0.zip_low(hi0),
+                        lo0.zip_high(hi0),
+                        lo1.zip_low(hi1),
+                        lo1.zip_high(hi1),
+                    ]
+                }
+                _ => [
+                    u8x16::from_slice(simd, &src[0..16]),
+                    u8x16::from_slice(simd, &src[16..32]),
+                    u8x16::from_slice(simd, &src[32..48]),
+                    u8x16::from_slice(simd, &src[48..64]),
+                ],
+            };
         }
+        let packed = &self.packed_data[group_start..];
+        match bw {
+            3 => unpack_octets_u8::<3>(packed, count, &mut u8_buf),
+            5 => unpack_octets_u8::<5>(packed, count, &mut u8_buf),
+            6 => unpack_octets_u8::<6>(packed, count, &mut u8_buf),
+            7 => unpack_octets_u8::<7>(packed, count, &mut u8_buf),
+            _ => unreachable!("unpack_u8_4x16 handles bit_width 2..=8"),
+        }
+        [
+            u8x16::from_slice(simd, &u8_buf[0..16]),
+            u8x16::from_slice(simd, &u8_buf[16..32]),
+            u8x16::from_slice(simd, &u8_buf[32..48]),
+            u8x16::from_slice(simd, &u8_buf[48..64]),
+        ]
     }
 
     #[inline(always)]
-    fn eval_packed_u8_64<S: Simd, const W: usize>(
+    fn eval_packed_u8_64<S: Simd>(
         &self,
         simd: S,
         group_start: usize,
         count: usize,
         mut eval16: impl FnMut(u8x16<S>) -> mask8x16<S>,
     ) -> u64 {
-        let [v0, v1, v2, v3] = if matches!(W, 2 | 4 | 8) {
-            self.unpack_u8_simd_4x16::<S, W>(simd, group_start, count)
-        } else {
-            let mut u8_buf = [0u8; MINI_BLOCK_ROWS];
-            unpack_octets_u8::<W>(&self.packed_data[group_start..], count, &mut u8_buf);
-            [
-                u8x16::from_slice(simd, &u8_buf[0..16]),
-                u8x16::from_slice(simd, &u8_buf[16..32]),
-                u8x16::from_slice(simd, &u8_buf[32..48]),
-                u8x16::from_slice(simd, &u8_buf[48..64]),
-            ]
-        };
+        let [v0, v1, v2, v3] = self.unpack_u8_4x16(simd, group_start, count);
         pack_mask64_u8x16(simd, eval16(v0), eval16(v1), eval16(v2), eval16(v3))
     }
 
@@ -1013,33 +1011,6 @@ impl<'a> MiniBlockIdsView<'a> {
         }
     }
 
-    #[inline(always)]
-    fn filter_u8_widths<S: Simd>(
-        &self,
-        simd: S,
-        (active_rows, out_bitmap): (ActiveRows<'_>, &mut [u64]),
-        pred: impl Fn(u32) -> bool + Copy,
-        mut eval16: impl FnMut(u8x16<S>) -> mask8x16<S>,
-    ) {
-        macro_rules! run_w {
-            ($w:literal) => {
-                self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
-                    self.eval_packed_u8_64::<_, $w>(simd, off, count, &mut eval16)
-                })
-            };
-        }
-        match self.bit_width {
-            2 => run_w!(2),
-            3 => run_w!(3),
-            4 => run_w!(4),
-            5 => run_w!(5),
-            6 => run_w!(6),
-            7 => run_w!(7),
-            8 => run_w!(8),
-            _ => unreachable!("filter_u8_widths only handles bit_width 2..=8"),
-        }
-    }
-
     fn filter_u8_simd(
         &self,
         simd_pred: U8SimdPred,
@@ -1047,39 +1018,38 @@ impl<'a> MiniBlockIdsView<'a> {
         out_bitmap: &mut [u64],
         pred: impl Fn(u32) -> bool + Copy,
     ) {
-        let target = (active_rows, out_bitmap);
         dispatch!(simd_level(), simd => {
             simd.vectorize(#[inline(always)] || match simd_pred {
                 U8SimdPred::Eq(t) => {
                     let tv = u8x16::splat(simd, t);
-                    self.filter_u8_widths(simd, target, pred, |v| v.simd_eq(tv));
+                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
+                        self.eval_packed_u8_64(simd, off, count, |v| v.simd_eq(tv))
+                    });
                 }
                 U8SimdPred::Range { lo, span } => {
                     let (lv, sv) = (u8x16::splat(simd, lo), u8x16::splat(simd, span));
-                    self.filter_u8_widths(simd, target, pred, |v| (v - lv).simd_lt(sv));
+                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
+                        self.eval_packed_u8_64(simd, off, count, |v| (v - lv).simd_lt(sv))
+                    });
                 }
                 U8SimdPred::Lut16(lut) => {
                     let (lv, ff) = (u8x16::from_slice(simd, &lut), u8x16::splat(simd, 0xFF));
-                    self.filter_u8_widths(simd, target, pred, |v| lv.swizzle_dyn(v).simd_eq(ff));
+                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
+                        self.eval_packed_u8_64(simd, off, count, |v| lv.swizzle_dyn(v).simd_eq(ff))
+                    });
                 }
                 U8SimdPred::Bitset32(bytes) => {
                     const BIT_LUT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
                     let tbl_lo = u8x16::from_slice(simd, &bytes[0..16]);
+                    let tbl_hi = u8x16::from_slice(simd, &bytes[16..32]);
                     let bit_lut = u8x16::from_slice(simd, &BIT_LUT);
                     let (mask_7, zero) = (u8x16::splat(simd, 7), u8x16::splat(simd, 0));
-                    if self.bit_width < 8 {
-                        self.filter_u8_widths(simd, target, pred, |v| {
-                            !(tbl_lo.swizzle_dyn(v >> 3) & bit_lut.swizzle_dyn(v & mask_7)).simd_eq(zero)
-                        });
-                    } else {
-                        let tbl_hi = u8x16::from_slice(simd, &bytes[16..32]);
-                        self.filter_groups(target.0, target.1, pred, |off, count, _| {
-                            self.eval_packed_u8_64::<_, 8>(simd, off, count, |v| {
-                                !(tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3) & bit_lut.swizzle_dyn(v & mask_7))
-                                    .simd_eq(zero)
-                            })
-                        });
-                    }
+                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
+                        self.eval_packed_u8_64(simd, off, count, |v| {
+                            !(tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3) & bit_lut.swizzle_dyn(v & mask_7))
+                                .simd_eq(zero)
+                        })
+                    });
                 }
             });
         });
@@ -1226,22 +1196,12 @@ impl<'a> MiniBlockIdsView<'a> {
                     }
                 }
                 GroupKind::Rle => {
-                    let (lens, ids_start) = self.rle_group_parts(group_index);
-                    unpack_lsb_u32(
-                        &self.packed_data[ids_start..],
-                        lens.len(),
-                        self.bit_width,
-                        &mut group_buf,
-                    );
                     let mut bits = 0u64;
-                    let mut pos = 0usize;
-                    for (r, &len_m1) in lens.iter().enumerate() {
-                        let run_len = usize::from(len_m1) + 1;
-                        if pred(group_buf[r]) {
+                    self.for_each_rle_run(group_index, &mut group_buf, |pos, run_len, id| {
+                        if pred(id) {
                             bits |= word_tail_mask(run_len) << pos;
                         }
-                        pos += run_len;
-                    }
+                    });
                     bits & active_bits
                 }
                 GroupKind::Packed => {

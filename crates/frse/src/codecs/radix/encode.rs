@@ -246,14 +246,11 @@ pub(crate) fn skeleton_entropy_stats(
     skeleton: &SkeletonTemplate,
     alphabet: &Alphabet16,
 ) -> RadixEntropyStats {
-    let total_len = usize::from(skeleton.total_len);
     let var_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
     let mut var_buf = [0u8; 64];
     let inv = alphabet.inverse();
     collect_entropy::<256, 4>(sample, |acc, row| {
-        if row.len() == total_len
-            && matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
-        {
+        if skeleton.matches_constants(row) {
             for (dst, &pos) in var_buf.iter_mut().zip(var_positions) {
                 *dst = row[usize::from(pos)];
             }
@@ -464,9 +461,7 @@ impl SkeletonTemplate {
         alphabet: &Alphabet16,
         out: &mut Vec<u8>,
     ) -> Option<usize> {
-        if row.len() != usize::from(self.total_len)
-            || !matches_constant_mask(row, &self.template_bytes, self.constant_mask)
-        {
+        if !self.matches_constants(row) {
             return None;
         }
         let variable_len = usize::from(self.variable_len);
@@ -945,10 +940,19 @@ impl Radix4Candidate {
                 all_fit: false,
             });
         }
-        if sample.distinct_bytes < 16
-            && let Some(exact) = discover_nibble16_exact(sample.byte_mask, rows)
-        {
-            return Some(exact);
+        if sample.distinct_bytes < 16 {
+            let mut full_mask = sample.byte_mask;
+            if let Some(all_fit) = absorb_alphabet_mask::<16>(rows, &mut full_mask, 0, |row, m| {
+                for &b in row {
+                    m[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                }
+                true
+            }) {
+                return Some(Self::Nibble16 {
+                    alphabet: Box::new(Alphabet16::from_mask(full_mask)),
+                    all_fit,
+                });
+            }
         }
 
         // Dirty-column PFOR fallback (17..=48 distinct sample bytes, or a clean sample with rare
@@ -980,42 +984,44 @@ fn discover_top_k_pfor<const N: usize>(sample_rows: &[&[u8]]) -> Option<Alphabet
     (covered * 100 >= sample_rows.len() * PFOR_COVERAGE_PERCENT_MIN).then_some(alphabet)
 }
 
-/// Exact full-block 4-bit alphabet scan: covers 100% of valid rows within `<= 16` distinct bytes,
-/// stopping early once all 16 slots fill.
-fn discover_nibble16_exact<'a>(
-    sample_mask: [u64; 4],
+/// Full-block alphabet-mask absorption shared by `Nibble16` exact discovery (`K = 16`,
+/// `max_outliers = 0`), `Radix64` refinement (`K = 64`, `max_outliers = usize::MAX`), and
+/// `SkeletonNibble16` variable absorption (`K = 16`, `max_outliers = valid / 16`).
+///
+/// Returns `Some(true)` if the full scan finished cleanly (`<= K` bytes), `Some(false)` if all `K`
+/// slots filled early (leaving remaining rows for PFOR encoding), or `None` if outliers exceeded
+/// `max_outliers`.
+fn absorb_alphabet_mask<'a, const K: u32>(
     rows: &dyn RowSource<'a>,
-) -> Option<Radix4Candidate> {
-    let mut full_mask = sample_mask;
-    if let ControlFlow::Break(result) = try_for_each_row_batch(rows, |_, batch| {
+    mask: &mut [u64; 4],
+    max_outliers: usize,
+    absorb_row: impl Fn(&[u8], &mut [u64; 4]) -> bool,
+) -> Option<bool> {
+    let mut outliers = 0usize;
+    match try_for_each_row_batch(rows, |_, batch| {
         for &row_opt in batch {
-            let Some(row) = row_opt else {
+            let Some(row) = row_opt.filter(|r| !r.is_empty()) else {
                 continue;
             };
-            for &byte in row {
-                full_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-            }
-            let pop = mask_popcount(full_mask);
-            if pop > 16 {
-                return ControlFlow::Break(None);
-            }
-            if pop == 16 {
-                // All 16 nibble slots are full; let `encode_with_pfor_exceptions_into` verify
-                // remaining rows in one pass.
-                return ControlFlow::Break(Some(Radix4Candidate::Nibble16 {
-                    alphabet: Box::new(Alphabet16::from_mask(full_mask)),
-                    all_fit: false,
-                }));
+            let mut next = *mask;
+            let row_ok = absorb_row(row, &mut next) && mask_popcount(next) <= K;
+            if row_ok {
+                *mask = next;
+                if mask_popcount(*mask) == K {
+                    return ControlFlow::Break(Some(false));
+                }
+            } else {
+                outliers += 1;
+                if outliers > max_outliers {
+                    return ControlFlow::Break(None);
+                }
             }
         }
         ControlFlow::Continue(())
     }) {
-        return result;
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => Some(true),
     }
-    Some(Radix4Candidate::Nibble16 {
-        alphabet: Box::new(Alphabet16::from_mask(full_mask)),
-        all_fit: true,
-    })
 }
 
 /// Sample-only `Radix64` discovery (zero full-block byte scan).
@@ -1058,23 +1064,11 @@ pub(crate) fn refine_radix64_alphabet<'a>(
         return candidate.alphabet;
     }
     let mut full_mask = candidate.sample_mask;
-    let _ = try_for_each_row_batch(rows, |_, batch| {
-        for &row_opt in batch {
-            let Some(row) = row_opt else {
-                continue;
-            };
-            let mut next_mask = full_mask;
-            for &byte in row {
-                next_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-            }
-            if mask_popcount(next_mask) <= 64 {
-                full_mask = next_mask;
-                if mask_popcount(full_mask) == 64 {
-                    return ControlFlow::Break(());
-                }
-            }
+    let _ = absorb_alphabet_mask::<64>(rows, &mut full_mask, usize::MAX, |row, m| {
+        for &byte in row {
+            m[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
         }
-        ControlFlow::Continue(())
+        true
     });
     for (full_word, sample_word) in full_mask.iter().zip(candidate.sample_mask) {
         assert_eq!(
@@ -1084,72 +1078,6 @@ pub(crate) fn refine_radix64_alphabet<'a>(
         );
     }
     Box::new(Alphabet64::from_mask(full_mask))
-}
-
-#[inline]
-fn matches_constant_mask(row: &[u8], template_bytes: &[u8; 64], mut constant_mask: u64) -> bool {
-    while constant_mask != 0 {
-        let position = constant_mask.trailing_zeros() as usize;
-        if row[position] != template_bytes[position] {
-            return false;
-        }
-        constant_mask &= constant_mask - 1;
-    }
-    true
-}
-
-/// Absorb any rare valid variable bytes up to 16 from clean skeleton-matching valid rows so
-/// clean columns never suffer spurious exceptions. Returns `false` if outliers exceed budget.
-fn absorb_skeleton_variable_bytes<'a>(
-    rows: &dyn RowSource<'a>,
-    skeleton: &SkeletonTemplate,
-    len: usize,
-    valid_count: usize,
-    variable_mask: &mut [u64; 4],
-) -> bool {
-    let scan_outliers_max = valid_count / PFOR_ROWS_DIVISOR;
-    let mut outliers = 0usize;
-    let variable_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
-    if let ControlFlow::Break(false) = try_for_each_row_batch(rows, |_, batch| {
-        for &row_opt in batch {
-            let Some(row) = row_opt.filter(|r| !r.is_empty()) else {
-                continue;
-            };
-            if row.len() != len
-                || !matches_constant_mask(row, &skeleton.template_bytes, skeleton.constant_mask)
-            {
-                outliers += 1;
-                if outliers > scan_outliers_max {
-                    return ControlFlow::Break(false);
-                }
-                continue;
-            }
-            let mut next_mask = *variable_mask;
-            for &variable_position in variable_positions {
-                let byte = row[usize::from(variable_position)];
-                next_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
-            }
-            if mask_popcount(next_mask) <= 16 {
-                *variable_mask = next_mask;
-                if mask_popcount(*variable_mask) == 16 {
-                    return ControlFlow::Break(true);
-                }
-            } else {
-                outliers += 1;
-                if outliers > scan_outliers_max {
-                    return ControlFlow::Break(false);
-                }
-            }
-        }
-        ControlFlow::Continue(())
-    }) {
-        return false;
-    }
-    assert!(
-        mask_popcount(*variable_mask) <= 16,
-        "only masks that fit a 4-bit alphabet are absorbed"
-    );
-    true
 }
 
 /// The positions of `len`-byte rows that hold one byte in at least
@@ -1204,43 +1132,30 @@ fn discover_skeleton<'a>(
     len: usize,
 ) -> Option<(Alphabet16, SkeletonTemplate)> {
     assert!(
-        len <= 64,
-        "skeleton lengths come from the 0..=64 length histogram"
-    );
-    assert!(
-        len >= SKELETON_LEN_MIN,
+        (SKELETON_LEN_MIN..=64).contains(&len),
         "discover only proposes length buckets SKELETON_LEN_MIN..=64"
     );
-    let matching_len: Vec<&[u8]> = sample
-        .iter()
-        .copied()
-        .filter(|row| row.len() == len)
-        .collect();
+    let matching_len: Vec<&[u8]> = sample.iter().copied().filter(|r| r.len() == len).collect();
     if matching_len.is_empty() {
         return None;
     }
     let (constant_mask, template_bytes, constant_count) =
         discover_skeleton_constants(&matching_len, len);
-    // `discover_skeleton_constants` asserts its positions lie inside the row, so
-    // `constant_count <= len`.
     if constant_count < SKELETON_CONSTANTS_MIN || len - constant_count < SKELETON_VARIABLES_MIN {
         return None;
     }
-
     let skeleton = SkeletonTemplate::from_parts(narrow(len), template_bytes, constant_mask);
-
-    // Collect variable-position byte frequencies across delimiter-matching sampled rows.
     let mut variable_mask = [0u64; 4];
     let mut variable_counts = [0u32; 256];
     let mut delimiter_matches = 0usize;
-    let variable_positions = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
+    let var_pos = &skeleton.variable_positions[..usize::from(skeleton.variable_len)];
     for &row in &matching_len {
-        if !matches_constant_mask(row, &template_bytes, constant_mask) {
+        if !skeleton.matches_constants(row) {
             continue;
         }
         delimiter_matches += 1;
-        for &variable_position in variable_positions {
-            let byte = row[usize::from(variable_position)];
+        for &pos in var_pos {
+            let byte = row[usize::from(pos)];
             variable_mask[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
             variable_counts[usize::from(byte)] += 1;
         }
@@ -1251,24 +1166,23 @@ fn discover_skeleton<'a>(
     {
         return None;
     }
-
     let valid_count = rows.len() - rows.null_count();
     let variable_distinct = mask_popcount(variable_mask);
     if variable_distinct <= 16 {
-        if variable_distinct < 16
-            && !absorb_skeleton_variable_bytes(
-                rows,
-                &skeleton,
-                len,
-                valid_count,
-                &mut variable_mask,
-            )
-        {
-            return None;
+        if variable_distinct < 16 {
+            let max_out = valid_count / PFOR_ROWS_DIVISOR;
+            absorb_alphabet_mask::<16>(rows, &mut variable_mask, max_out, |row, m| {
+                skeleton.matches_constants(row) && {
+                    for &pos in var_pos {
+                        let byte = row[usize::from(pos)];
+                        m[usize::from(byte >> 6)] |= 1u64 << (byte & 63);
+                    }
+                    true
+                }
+            })?;
         }
         return Some((Alphabet16::from_mask(variable_mask), skeleton));
     }
-
     if variable_distinct <= RADIX4_DISTINCT_BYTES_MAX && valid_count >= PFOR_ROWS_DIVISOR {
         let alphabet = Alphabet16::from_mask(top_k_mask::<16>(&variable_counts));
         let covered = sample
@@ -1279,7 +1193,6 @@ fn discover_skeleton<'a>(
             return Some((alphabet, skeleton));
         }
     }
-
     None
 }
 

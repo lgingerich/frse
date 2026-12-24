@@ -184,20 +184,12 @@ impl SkeletonTemplate {
     ) {
         let (variable_chunk0, variable_chunk1) =
             nibble_registers.unpack(u8x16::from_slice(simd, &compressed[0..16]));
-        let required_len = usize::from(skeleton_registers.chunk_count) * 16;
-        if target.len() >= required_len {
-            scatter_32var_chunks(variable_chunk0, variable_chunk1, skeleton_registers, target);
-        } else {
-            let mut scratch = [0u8; 64];
-            scatter_32var_chunks(
-                variable_chunk0,
-                variable_chunk1,
-                skeleton_registers,
-                &mut scratch,
-            );
-            let total_len = usize::from(self.total_len);
-            target[..total_len].copy_from_slice(&scratch[..total_len]);
-        }
+        write_with_64b_scratch(
+            target,
+            usize::from(skeleton_registers.chunk_count) * 16,
+            usize::from(self.total_len),
+            |out| scatter_32var_chunks(variable_chunk0, variable_chunk1, skeleton_registers, out),
+        );
     }
 
     /// General pure `fearless_simd` decode of any skeleton-nibble row (`total_len <= 64`).
@@ -212,7 +204,6 @@ impl SkeletonTemplate {
         let variable_len = usize::from(self.variable_len);
         let total_len = usize::from(self.total_len);
         let chunk_count = total_len.div_ceil(16);
-        let required_len = chunk_count * 16;
 
         let mut variable_buffer = [0u8; 64];
         decode_nibble16_simd(
@@ -228,7 +219,7 @@ impl SkeletonTemplate {
         let v3 = u8x16::from_slice(simd, &variable_buffer[48..64]);
         let offset32 = u8x16::splat(simd, 32);
 
-        let scatter = |out: &mut [u8]| {
+        write_with_64b_scratch(target, chunk_count * 16, total_len, |out| {
             for chunk_index in 0..chunk_count {
                 let source_index =
                     u8x16::from_slice(simd, &self.output_source_indices[chunk_index]);
@@ -244,14 +235,23 @@ impl SkeletonTemplate {
                 (scattered | constant_values)
                     .store_slice(&mut out[chunk_index * 16..chunk_index * 16 + 16]);
             }
-        };
-        if target.len() >= required_len {
-            scatter(target);
-        } else {
-            let mut scratch = [0u8; 64];
-            scatter(&mut scratch);
-            target[..total_len].copy_from_slice(&scratch[..total_len]);
-        }
+        });
+    }
+}
+
+#[inline(always)]
+fn write_with_64b_scratch(
+    target: &mut [u8],
+    required_len: usize,
+    total_len: usize,
+    write: impl FnOnce(&mut [u8]),
+) {
+    if target.len() >= required_len {
+        write(target);
+    } else {
+        let mut scratch = [0u8; 64];
+        write(&mut scratch);
+        target[..total_len].copy_from_slice(&scratch[..total_len]);
     }
 }
 
@@ -280,6 +280,22 @@ fn scatter_32var_chunks<S: Simd>(
     }
 }
 
+#[inline(always)]
+fn decode_nibble16_tail(compressed: &[u8], digit_bytes: &[u8; 16], target: &mut [u8]) {
+    let mut input_offset = 0usize;
+    let mut out_offset = 0usize;
+    while out_offset < target.len() {
+        let byte = compressed[input_offset];
+        input_offset += 1;
+        target[out_offset] = digit_bytes[usize::from(byte & NIBBLE_DIGIT_MASK)];
+        out_offset += 1;
+        if out_offset < target.len() {
+            target[out_offset] = digit_bytes[usize::from(byte >> 4)];
+            out_offset += 1;
+        }
+    }
+}
+
 /// Scalar `Nibble16` row decode using `alphabet.digit_bytes` (no SIMD dispatch).
 #[inline(always)]
 pub(crate) fn decode_nibble16_scalar(
@@ -296,19 +312,11 @@ pub(crate) fn decode_nibble16_scalar(
         target.len() >= decoded_len,
         "the caller sized target for the decoded row"
     );
-    let digit_bytes = &alphabet.digit_bytes;
-    let mut input_offset = 0usize;
-    let mut out_offset = 0usize;
-    while out_offset < decoded_len {
-        let byte = compressed[input_offset];
-        input_offset += 1;
-        target[out_offset] = digit_bytes[usize::from(byte & NIBBLE_DIGIT_MASK)];
-        out_offset += 1;
-        if out_offset < decoded_len {
-            target[out_offset] = digit_bytes[usize::from(byte >> 4)];
-            out_offset += 1;
-        }
-    }
+    decode_nibble16_tail(
+        compressed,
+        &alphabet.digit_bytes,
+        &mut target[..decoded_len],
+    );
 }
 
 /// Pure `fearless_simd` `Nibble16` row decode (`vqtbl1q_u8` + `zip`).
@@ -365,16 +373,11 @@ pub(crate) fn decode_nibble16_simd<S: Simd>(
     }
     if out_offset < decoded_len {
         let digit_bytes = registers.digit_bytes();
-        while out_offset < decoded_len {
-            let byte = compressed[input_offset];
-            input_offset += 1;
-            target[out_offset] = digit_bytes[usize::from(byte & NIBBLE_DIGIT_MASK)];
-            out_offset += 1;
-            if out_offset < decoded_len {
-                target[out_offset] = digit_bytes[usize::from(byte >> 4)];
-                out_offset += 1;
-            }
-        }
+        decode_nibble16_tail(
+            &compressed[input_offset..],
+            &digit_bytes,
+            &mut target[out_offset..decoded_len],
+        );
     }
 }
 
@@ -428,21 +431,6 @@ pub(crate) fn decode_radix64_simd<S: Simd>(
             .store_slice(&mut target[out_offset..out_offset + 32]);
         input_offset += 24;
         out_offset += 32;
-    }
-    while out_offset < decoded_len
-        && input_offset + 16 <= compressed_padded.len()
-        && out_offset + 16 <= target.len()
-    {
-        let indices0 = unpack.indices(&compressed_padded[input_offset..input_offset + 16]);
-        // Direct 16B 64-entry LUT lookup (`0..32` | `32..64`) avoids computing and discarding a
-        // duplicate upper 16B lane via 32B `concat_swizzle_dyn`.
-        let (lut0, lut1) = registers.low_half.split();
-        let (lut2, lut3) = registers.high_half.split();
-        let lo = lut0.concat_swizzle_dyn_precise(lut1, indices0);
-        let hi = lut2.concat_swizzle_dyn_precise(lut3, indices0 - u8x16::splat(indices0.simd, 32));
-        (lo | hi).store_slice(&mut target[out_offset..out_offset + 16]);
-        input_offset += 12;
-        out_offset += 16;
     }
     if out_offset < decoded_len {
         // The scalar tail needs six packed bits per remaining byte; fewer would silently decode
