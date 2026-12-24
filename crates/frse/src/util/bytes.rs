@@ -15,11 +15,6 @@ use crate::util::{narrow, u64_to_usize};
 /// so hash tables take their slot index from the top bits.
 pub(crate) const FIBONACCI_HASH_MULTIPLIER: u32 = 0x9E37_79B1;
 
-/// Minimum haystack length for [`PreparedNeedle::find`] and [`PreparedAsciiCiNeedle::find`] to
-/// dispatch into [`SimdSubstringScanner`]; shorter slices stay on Two-Way to avoid SIMD
-/// dispatch overhead.
-const SIMD_SUBSTRING_HAYSTACK_LEN_MIN: usize = 64;
-
 /// Fast 8-byte word-wise longest common prefix length.
 #[inline]
 #[must_use]
@@ -28,54 +23,28 @@ pub(crate) fn lcp_len(left: &[u8], right: &[u8]) -> usize {
 }
 
 /// Inline equality for two equal-length byte slices, avoiding libc `memcmp` call/stub overhead on
-/// short (`<= 16`-byte) phrases, needles, and packed radix slices.
+/// short (`<= 32`-byte) phrases, needles, and packed radix slices.
 #[inline(always)]
 #[must_use]
 pub(crate) fn fast_slice_eq(a: &[u8], b: &[u8]) -> bool {
     assert_eq!(a.len(), b.len(), "fast_slice_eq requires equal lengths");
+    macro_rules! eq_at {
+        ($ty:ty, $n:literal, $off:expr) => {
+            <$ty>::from_ne_bytes(*a[$off..].first_chunk::<$n>().expect("in bounds"))
+                == <$ty>::from_ne_bytes(*b[$off..].first_chunk::<$n>().expect("in bounds"))
+        };
+    }
     let len = a.len();
     match len {
         0 => true,
         1 => a[0] == b[0],
-        2 => {
-            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 2"))
-                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 2"))
-        }
-        3 => {
-            u16::from_ne_bytes(*a.first_chunk::<2>().expect("len == 3"))
-                == u16::from_ne_bytes(*b.first_chunk::<2>().expect("len == 3"))
-                && a[2] == b[2]
-        }
-        4..=7 => {
-            let tail = len - 4;
-            u32::from_ne_bytes(*a.first_chunk::<4>().expect("len >= 4"))
-                == u32::from_ne_bytes(*b.first_chunk::<4>().expect("len >= 4"))
-                && u32::from_ne_bytes(*a[tail..].first_chunk::<4>().expect("tail >= 4"))
-                    == u32::from_ne_bytes(*b[tail..].first_chunk::<4>().expect("tail >= 4"))
-        }
-        8..=15 => {
-            let tail = len - 8;
-            u64::from_ne_bytes(*a.first_chunk::<8>().expect("len >= 8"))
-                == u64::from_ne_bytes(*b.first_chunk::<8>().expect("len >= 8"))
-                && u64::from_ne_bytes(*a[tail..].first_chunk::<8>().expect("tail >= 8"))
-                    == u64::from_ne_bytes(*b[tail..].first_chunk::<8>().expect("tail >= 8"))
-        }
-        16 => {
-            u128::from_ne_bytes(*a.first_chunk::<16>().expect("len == 16"))
-                == u128::from_ne_bytes(*b.first_chunk::<16>().expect("len == 16"))
-        }
-        17..=32 => {
-            let tail = len - 16;
-            u128::from_ne_bytes(*a.first_chunk::<16>().expect("len >= 17"))
-                == u128::from_ne_bytes(*b.first_chunk::<16>().expect("len >= 17"))
-                && u128::from_ne_bytes(*a[tail..].first_chunk::<16>().expect("tail >= 16"))
-                    == u128::from_ne_bytes(*b[tail..].first_chunk::<16>().expect("tail >= 16"))
-        }
-        _ => {
-            let (&ah, ar) = a.split_first_chunk::<16>().expect("len > 32");
-            let (&bh, br) = b.split_first_chunk::<16>().expect("len > 32");
-            u128::from_ne_bytes(ah) == u128::from_ne_bytes(bh) && ar == br
-        }
+        2 => eq_at!(u16, 2, 0),
+        3 => eq_at!(u16, 2, 0) && a[2] == b[2],
+        4..=7 => eq_at!(u32, 4, 0) && eq_at!(u32, 4, len - 4),
+        8..=15 => eq_at!(u64, 8, 0) && eq_at!(u64, 8, len - 8),
+        16 => eq_at!(u128, 16, 0),
+        17..=32 => eq_at!(u128, 16, 0) && eq_at!(u128, 16, len - 16),
+        _ => eq_at!(u128, 16, 0) && a[16..] == b[16..],
     }
 }
 
@@ -272,21 +241,18 @@ impl ByteMask {
     #[inline]
     #[must_use]
     pub(crate) fn min_max_byte(&self) -> Option<(u8, u8)> {
-        let mut min_b = None;
-        for (wi, &w) in self.0.iter().enumerate() {
-            if w != 0 {
-                min_b = Some(narrow::<u8, _>(wi * 64 + w.trailing_zeros() as usize));
-                break;
-            }
-        }
-        let min_b = min_b?;
-        for (wi, &w) in self.0.iter().enumerate().rev() {
-            if w != 0 {
-                let max_b = narrow::<u8, _>(wi * 64 + (63 - w.leading_zeros() as usize));
-                return Some((min_b, max_b));
-            }
-        }
-        unreachable!("min_b was found so at least one word is non-zero")
+        let (min_wi, &min_w) = self.0.iter().enumerate().find(|&(_, &w)| w != 0)?;
+        let (max_wi, &max_w) = self
+            .0
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(_, &w)| w != 0)
+            .expect("min_w != 0 guarantees a non-zero word");
+        Some((
+            narrow::<u8, _>(min_wi * 64 + min_w.trailing_zeros() as usize),
+            narrow::<u8, _>(max_wi * 64 + (63 - max_w.leading_zeros() as usize)),
+        ))
     }
 
     /// True iff every byte in `needle` is present (with optional ASCII case folding for `A..=Z`
@@ -522,40 +488,27 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
     #[inline(always)]
     #[must_use]
     pub(crate) fn find_with_simd<S: Simd>(&self, simd: S, haystack: &[u8]) -> Option<usize> {
-        let needle_len = self.needle.len();
-        if needle_len > haystack.len() {
+        if self.needle.is_empty() {
+            return Some(0);
+        }
+        if self.needle.len() > haystack.len() {
             return None;
         }
-        if haystack.len() >= SIMD_SUBSTRING_HAYSTACK_LEN_MIN && needle_len != 0 {
-            return SimdSubstringScanner::<_, IGNORE_ASCII_CASE>::from_plan(
-                simd,
-                self.needle,
-                self.plan,
-            )
-            .find(haystack);
-        }
-        find_scalar::<IGNORE_ASCII_CASE>(
-            haystack,
-            self.needle,
-            u64_to_usize(self.plan.second_offset),
-        )
+        SimdSubstringScanner::<_, IGNORE_ASCII_CASE>::from_plan(simd, self.needle, self.plan)
+            .find(haystack)
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
     #[inline]
     #[must_use]
     pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
+        if self.needle.is_empty() {
+            return Some(0);
+        }
         if self.needle.len() > haystack.len() {
             return None;
         }
-        if haystack.len() >= SIMD_SUBSTRING_HAYSTACK_LEN_MIN && !self.needle.is_empty() {
-            return dispatch!(Level::new(), simd => self.find_with_simd(simd, haystack));
-        }
-        find_scalar::<IGNORE_ASCII_CASE>(
-            haystack,
-            self.needle,
-            u64_to_usize(self.plan.second_offset),
-        )
+        dispatch!(Level::new(), simd => self.find_with_simd(simd, haystack))
     }
 
     /// Returns `true` iff the prepared needle occurs anywhere inside `haystack`.
@@ -581,50 +534,6 @@ impl<const IGNORE_ASCII_CASE: bool> AsRef<[u8]> for PreparedSubstring<'_, IGNORE
     fn as_ref(&self) -> &[u8] {
         self.needle
     }
-}
-
-/// Fast scalar two-byte prefilter scan for short haystacks, switching to KMP if false-positive
-/// verification comparisons exceed a linear budget (`O(n + m)` worst-case time).
-#[inline]
-fn find_scalar<const IGNORE_ASCII_CASE: bool>(
-    haystack: &[u8],
-    needle: &[u8],
-    second_offset: usize,
-) -> Option<usize> {
-    let needle_len = needle.len();
-    if needle_len == 0 {
-        return Some(0);
-    }
-    let first = norm_byte::<IGNORE_ASCII_CASE>(needle[0]);
-    if needle_len == 1 {
-        return haystack
-            .iter()
-            .position(|&b| norm_byte::<IGNORE_ASCII_CASE>(b) == first);
-    }
-    let second = norm_byte::<IGNORE_ASCII_CASE>(needle[second_offset]);
-    let num_positions = haystack.len() - needle_len + 1;
-    let mut budget = haystack.len().saturating_mul(2).max(512);
-    for pos in 0..num_positions {
-        if norm_byte::<IGNORE_ASCII_CASE>(haystack[pos]) == first
-            && norm_byte::<IGNORE_ASCII_CASE>(haystack[pos + second_offset]) == second
-        {
-            let cand = &haystack[pos..pos + needle_len];
-            let eq = if IGNORE_ASCII_CASE {
-                cand.eq_ignore_ascii_case(needle)
-            } else {
-                cand == needle
-            };
-            if eq {
-                return Some(pos);
-            }
-            budget = budget.saturating_sub(needle_len);
-            if budget == 0 {
-                return find_kmp::<IGNORE_ASCII_CASE>(&haystack[pos + 1..], needle)
-                    .map(|r| pos + 1 + r);
-            }
-        }
-    }
-    None
 }
 
 /// Cold `O(n + m)` KMP substring fallback invoked only when adversarial false-positive
@@ -732,11 +641,6 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             v_second: u8x16::splat(simd, second),
             v_second_mask: u8x16::splat(simd, Self::case_mask(second)),
         }
-    }
-
-    #[inline]
-    fn find_fallback(&self, haystack: &[u8]) -> Option<usize> {
-        find_kmp::<IGNORE_ASCII_CASE>(haystack, self.needle)
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
@@ -850,12 +754,29 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
     }
 
     #[inline(always)]
+    fn verify_or_fallback(
+        &self,
+        haystack: &[u8],
+        base: usize,
+        mask: u64,
+        verify_budget: &mut usize,
+    ) -> Option<Option<usize>> {
+        match self.verify_mask(haystack, base, mask, verify_budget) {
+            VerifyStep::Found(hit) => Some(Some(hit)),
+            VerifyStep::Continue => None,
+            VerifyStep::BudgetExhausted(resume) => Some(
+                find_kmp::<IGNORE_ASCII_CASE>(&haystack[resume..], self.needle).map(|r| resume + r),
+            ),
+        }
+    }
+
+    #[inline(always)]
     fn find_multi(&self, haystack: &[u8]) -> Option<usize> {
         let needle_len = self.needle.len();
         let num_positions = haystack.len() - needle_len + 1;
         let second_offset = u64_to_usize(self.second_offset);
         // Bound cumulative false-positive verification comparisons to `O(haystack.len())`; once
-        // exhausted, fall back to linear-time Two-Way on the remaining suffix.
+        // exhausted, fall back to linear-time KMP on the remaining suffix.
         let mut verify_budget = haystack.len().saturating_mul(2).max(512);
         let (chunks0, rem0) = haystack[..num_positions].as_chunks::<64>();
         let (chunks1, rem1) =
@@ -867,12 +788,10 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             let eq3 = self.eq_pair_16(&c0[48..64], &c1[48..64]);
             if ((eq0 | eq1) | (eq2 | eq3)).any_true() {
                 let mask = pack_mask64_u8x16(self.simd, eq0, eq1, eq2, eq3);
-                match self.verify_mask(haystack, ci * 64, mask, &mut verify_budget) {
-                    VerifyStep::Found(hit) => return Some(hit),
-                    VerifyStep::Continue => {}
-                    VerifyStep::BudgetExhausted(resume) => {
-                        return self.find_fallback(&haystack[resume..]).map(|r| resume + r);
-                    }
+                if let Some(res) =
+                    self.verify_or_fallback(haystack, ci * 64, mask, &mut verify_budget)
+                {
+                    return res;
                 }
             }
         }
@@ -881,15 +800,15 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         let (rem1_16, _) = rem1.as_chunks::<16>();
         for (c0, c1) in rem0_16.iter().zip(rem1_16.iter()) {
             let eq = self.eq_pair_16(c0, c1);
-            if eq.any_true() {
-                let mask = eq.to_bitmask() & 0xFFFF;
-                match self.verify_mask(haystack, pos, mask, &mut verify_budget) {
-                    VerifyStep::Found(hit) => return Some(hit),
-                    VerifyStep::Continue => {}
-                    VerifyStep::BudgetExhausted(resume) => {
-                        return self.find_fallback(&haystack[resume..]).map(|r| resume + r);
-                    }
-                }
+            if eq.any_true()
+                && let Some(res) = self.verify_or_fallback(
+                    haystack,
+                    pos,
+                    eq.to_bitmask() & 0xFFFF,
+                    &mut verify_budget,
+                )
+            {
+                return res;
             }
             pos += 16;
         }

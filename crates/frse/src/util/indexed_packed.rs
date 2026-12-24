@@ -44,25 +44,17 @@ pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &m
     }
     let group_count = count.div_ceil(PACKED_GROUP_SIZE);
     let mut group_buf = [0u32; PACKED_GROUP_SIZE];
-    let first_end = count.min(PACKED_GROUP_SIZE);
-    let first_group = values.group(0..first_end, &mut group_buf);
-    let first = first_group[0];
-    let mut first_diff_group: Option<usize> = first_group.iter().any(|&v| v != first).then_some(0);
-    if first_diff_group.is_none() {
-        for g in 1..group_count {
-            let start = g * PACKED_GROUP_SIZE;
-            let end = (start + PACKED_GROUP_SIZE).min(count);
-            if values
-                .group(start..end, &mut group_buf)
-                .iter()
-                .any(|&v| v != first)
-            {
-                first_diff_group = Some(g);
-                break;
-            }
-        }
-    }
-    let Some(diff_g) = first_diff_group else {
+    let first = values.group(0..1, &mut group_buf)[0];
+    let Some(diff_g) = (0..group_count).find(|&g| {
+        let start = g * PACKED_GROUP_SIZE;
+        values
+            .group(
+                start..(start + PACKED_GROUP_SIZE).min(count),
+                &mut group_buf,
+            )
+            .iter()
+            .any(|&v| v != first)
+    }) else {
         write_indexed_packed_u32_constant(first, count, out);
         return;
     };
@@ -282,7 +274,11 @@ impl<'a> IndexedPackedU32<'a> {
             }
             IndexedMode::Indexed { dir, payload } => {
                 let wire_offset = read_dir_entry(dir, group_index).0 as usize;
-                unpack_single_group_trusted(&payload[wire_offset..], group_len, out);
+                let mut reader = WireReader::new(&payload[wire_offset..]);
+                let group = parse_group(&mut reader, group_len)
+                    .expect("trusted or validated IndexedPackedU32 group header");
+                unpack_group_checked::<false>(group, group_len, out)
+                    .expect("trusted or validated IndexedPackedU32 group payload");
                 group_len
             }
         }
@@ -419,15 +415,6 @@ fn read_dir_entry(dir: &[u8], group_index: usize) -> (u32, u32) {
     let wire_offset = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
     let cumulative_sum = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
     (wire_offset, cumulative_sum)
-}
-
-#[inline]
-fn unpack_single_group_trusted(raw: &[u8], group_len: usize, out: &mut [u32; PACKED_GROUP_SIZE]) {
-    let mut reader = WireReader::new(raw);
-    let group = parse_group(&mut reader, group_len)
-        .expect("trusted or validated IndexedPackedU32 group header");
-    unpack_group_checked::<false>(group, group_len, out)
-        .expect("trusted or validated IndexedPackedU32 group payload");
 }
 
 #[inline]

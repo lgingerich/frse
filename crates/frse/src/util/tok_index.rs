@@ -11,17 +11,15 @@
 //!   `[1u8][total_tokens: u32 LE][block_dir: G * 8 bytes (tok_base: u32 LE, meta_off: u32 LE)][meta][0u8; 16]`
 //!   Each group `g`'s metadata in `meta[meta_off..]` encodes `n_g = min(64, num_rows - 64*g)`
 //!   cumulative local token ends `ends[0..n_g]` (`ends[r] = sum_{i=0..=r} tok_count[i]`):
-//!   - `hdr == 0`: constant `ctc` tokens/row in this group, followed by `varint_u32(ctc)`.
 //!   - `hdr in 1..=24` or `hdr == 32`: raw `tw = hdr`-bit LSB-first packed `ends[0..n_g]`.
-//!   - `hdr = 0x80 | tw` (`tw in 1..=24`): fixed 3-byte linear-slope header
+//!   - `hdr = 0x80 | tw` (`tw in 0..=24`): fixed 3-byte linear-slope header
 //!     `(base_tc: u8, min_delta: i16 LE)` followed by `n_g` `tw`-bit LSB-first residuals
-//!     `res[0..n_g]`, where `ends[r] = ((r + 1) * base_tc + min_delta + res[r]) as u32`.
+//!     `res[0..n_g]` (`0` bytes when `tw == 0`), where
+//!     `ends[r] = ((r + 1) * base_tc + min_delta + res[r]) as u32`.
 
 use std::ops::Range;
 
-use super::wire::{
-    PACKED_GROUP_SIZE, WireReader, WireSink, pack_lsb_u32, read_lsb_u32, unpack_lsb_u32,
-};
+use super::wire::{PACKED_GROUP_SIZE, pack_lsb_u32, read_lsb_u32, unpack_lsb_u32};
 use super::{low_u32, narrow, u64_to_usize};
 use crate::errors::FrseError;
 
@@ -56,36 +54,15 @@ fn load_u64_at_bit(buf: &[u8], bit_pos: usize) -> u64 {
     word >> bit_rem
 }
 
-#[inline(always)]
-fn read_varint_u32_fast(buf: &[u8], pos: usize) -> u32 {
-    let b0 = buf[pos];
-    if b0 < 0x80 {
-        return u32::from(b0);
-    }
-    WireReader::new(&buf[pos..])
-        .read_varint_u32()
-        .expect("validated SymbolTokIndex varint")
-}
-
 /// Write a single 64-row group's cumulative local token ends (`ends[0..n_g]`, monotonic) into
-/// `out`, picking the smallest encoding among constant (`hdr=0`), raw bit-packed (`hdr=tw`), and
-/// linear-slope residual (`hdr=0x80|tw_lin`).
+/// `out`, picking the smaller encoding between raw bit-packed (`hdr=tw`) and linear-slope residual
+/// (`hdr=0x80|tw_lin`, with `tw_lin == 0` covering constant/exact-slope groups in 4 bytes).
 fn write_group_ends(ends: &[u32], out: &mut Vec<u8>) {
     let n_g = ends.len();
     assert!(
         (1..=PACKED_GROUP_SIZE).contains(&n_g),
         "tok_index group size must be in 1..=PACKED_GROUP_SIZE"
     );
-    let ctc = ends[0];
-    let is_const = ends
-        .iter()
-        .enumerate()
-        .all(|(i, &e)| u64::from(e) == u64::from(ctc) * ((i + 1) as u64));
-    if is_const {
-        out.push(0u8);
-        out.write_varint_u32(ctc);
-        return;
-    }
     let max_end = ends[n_g - 1];
     let raw_tw = if max_end >= (1u32 << 24) {
         32u8
@@ -109,19 +86,20 @@ fn write_group_ends(ends: &[u32], out: &mut Vec<u8>) {
         }
         let span = i64::from(max_d) - i64::from(min_d);
         if min_d >= i32::from(i16::MIN) && min_d <= i32::from(i16::MAX) && span < (1i64 << 24) {
-            let span_u32: u32 = narrow(span);
-            let lin_tw = bits_for_max(span_u32).max(1);
+            let lin_tw = bits_for_max(narrow(span));
             let lin_bytes = 4 + (n_g * usize::from(lin_tw)).div_ceil(8);
             if lin_bytes < raw_bytes {
                 out.push(0x80 | lin_tw);
                 out.push(narrow::<u8, _>(base_tc));
                 out.extend_from_slice(&narrow::<i16, _>(min_d).to_le_bytes());
-                let mut res = [0u32; PACKED_GROUP_SIZE];
-                for (i, &e) in ends.iter().enumerate() {
-                    let pred = narrow::<i32, _>(i + 1) * base_tc + min_d;
-                    res[i] = (e.cast_signed() - pred).cast_unsigned();
+                if lin_tw > 0 {
+                    let mut res = [0u32; PACKED_GROUP_SIZE];
+                    for (i, &e) in ends.iter().enumerate() {
+                        let pred = narrow::<i32, _>(i + 1) * base_tc + min_d;
+                        res[i] = (e.cast_signed() - pred).cast_unsigned();
+                    }
+                    pack_lsb_u32(&res[..n_g], lin_tw, out);
                 }
-                pack_lsb_u32(&res[..n_g], lin_tw, out);
                 return;
             }
         }
@@ -241,7 +219,9 @@ fn read_adjacent_ends(meta_over: &[u8], pos: usize, lane: usize) -> (u32, u32) {
     let (is_lin, bw_u8, payload_off, base_tc, min_delta) = parse_group_hdr(meta_over, pos);
     let bit_width = usize::from(bw_u8);
     let prev = lane - 1;
-    let (raw_prev, raw_cur) = if bit_width == 32 {
+    let (raw_prev, raw_cur) = if bit_width == 0 {
+        (0, 0)
+    } else if bit_width == 32 {
         let off = payload_off + prev * 4;
         let word = u64::from_le_bytes(
             *meta_over[off..]
@@ -263,11 +243,12 @@ fn read_adjacent_ends(meta_over: &[u8], pos: usize, lane: usize) -> (u32, u32) {
 
 #[inline(always)]
 fn read_single_end(meta_over: &[u8], pos: usize, lane: usize) -> u32 {
-    if meta_over[pos] == 0 {
-        return read_varint_u32_fast(meta_over, pos + 1).wrapping_mul(narrow::<u32, _>(lane + 1));
-    }
     let (is_lin, bw_u8, payload_off, base_tc, min_delta) = parse_group_hdr(meta_over, pos);
-    let raw = read_lsb_u32(&meta_over[payload_off..], bw_u8, lane);
+    let raw = if bw_u8 == 0 {
+        0
+    } else {
+        read_lsb_u32(&meta_over[payload_off..], bw_u8, lane)
+    };
     apply_linear(is_lin, lane, base_tc, min_delta, raw)
 }
 
@@ -282,22 +263,10 @@ fn unpack_ends_from_meta(
         pos < meta_len,
         "SymbolTokIndex group meta_off out of bounds",
     )?;
-    if meta_over[pos] == 0 {
-        let mut reader = WireReader::new(&meta_over[pos + 1..meta_len]);
-        let ctc = reader.read_varint_u32()?;
-        let mut acc = 0u32;
-        for slot in &mut out[..n_g] {
-            acc = acc.checked_add(ctc).ok_or(FrseError::CorruptBlock {
-                detail: "SymbolTokIndex constant group token count overflows u32",
-            })?;
-            *slot = acc;
-        }
-        return Ok(pos + 1 + reader.position());
-    }
     let (is_lin, bw_u8, base, base_tc, min_delta) = parse_group_hdr(meta_over, pos);
     let tw = usize::from(bw_u8);
     FrseError::ensure_corrupt(
-        (1..=24).contains(&tw) || (!is_lin && tw == 32),
+        (is_lin && tw <= 24) || (!is_lin && ((1..=24).contains(&tw) || tw == 32)),
         "SymbolTokIndex invalid group header bit width",
     )?;
     let next_pos = base + (n_g * tw).div_ceil(8);
@@ -562,12 +531,6 @@ impl<'a> SymbolTokIndexView<'a> {
                 let (tok_base, meta_off) = parse_dir_entry(block_dir, g);
                 let pos = meta_off as usize;
                 let base = tok_base as usize;
-                let hdr = meta_over[pos];
-                if hdr == 0 {
-                    let ctc = read_varint_u32_fast(meta_over, pos + 1) as usize;
-                    let s = base + lane * ctc;
-                    return s..s + ctc;
-                }
                 if lane == 0 {
                     let end = read_single_end(meta_over, pos, 0) as usize;
                     base..(base + end)
@@ -617,19 +580,9 @@ impl<'a> SymbolTokIndexView<'a> {
             } => {
                 let (tok_base, meta_off) = parse_dir_entry(block_dir, g);
                 let base = tok_base as usize;
-                let pos = meta_off as usize;
                 tok_offs[0] = base;
-                if meta_over[pos] == 0 {
-                    let ctc = read_varint_u32_fast(meta_over, pos + 1) as usize;
-                    let mut acc = base;
-                    for slot in &mut tok_offs[1..=glen] {
-                        acc += ctc;
-                        *slot = acc;
-                    }
-                    return glen;
-                }
                 let mut ends = [0u32; PACKED_GROUP_SIZE];
-                unpack_ends_from_meta(meta_over, pos, glen, &mut ends)
+                unpack_ends_from_meta(meta_over, meta_off as usize, glen, &mut ends)
                     .expect("validated SymbolTokIndex group");
                 for (dst, &e) in tok_offs[1..=glen].iter_mut().zip(&ends[..glen]) {
                     *dst = base + (e as usize);
@@ -751,8 +704,8 @@ mod tests {
             buf
         };
         // Mode 1 encoding a constant page must be rejected (canonicality).
-        assert!(SymbolTokIndexView::validate(&mode1(12, &[0u8, 3u8]), 4).is_err());
-        // Overlong LEB128 varint in hdr=0 group (`[0x80, 0x00]`).
+        assert!(SymbolTokIndexView::validate(&mode1(12, &[0x80, 3, 0, 0]), 4).is_err());
+        // Invalid raw bit width `0` (`hdr == 0` is forbidden).
         assert!(SymbolTokIndexView::validate(&mode1(0, &[0u8, 0x80, 0x00]), 2).is_err());
         // Non-zero trailing padding bits in raw bit-packed group (tw=1, n_g=3 -> 5 unused high bits).
         assert!(SymbolTokIndexView::validate(&mode1(1, &[1u8, 0b1000_0110]), 3).is_err());
