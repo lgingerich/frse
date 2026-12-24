@@ -358,7 +358,7 @@ fn multi_byte_net_gain_continuity_and_exact_u12_break_even() {
 fn u12_break_even_gate_skips_short_rows_and_high_compression_blocks() {
     // 1. Short-row 1M x 2B block: P_12_min = ceil(1.5 * 1M) = 1.5M, so U8 at ~1.0M skips U12.
     let floor_short = u12_wire_floor(2_000_000, 1_000_000, 64, false);
-    assert_eq!(floor_short, 1_500_000 + (4 + 128 + 3 * 193));
+    assert_eq!(floor_short, 1_500_000 + (3 + 128 + 3 * 193));
     assert!(!u12_beats_margin(1_050_000, floor_short, 3));
     assert!(!u12_beats_margin(1_500_000, floor_short, 0));
 
@@ -366,7 +366,7 @@ fn u12_break_even_gate_skips_short_rows_and_high_compression_blocks() {
     //    When U8 already achieves <= 100 KiB total, U12 cannot clear even 0% or 3% margin.
     let raw_1mib = 1024 * 1024u64;
     let floor_1mib = u12_wire_floor(raw_1mib, 8_192, 64, false);
-    assert_eq!(floor_1mib, 98_304 + (4 + 128 + 3 * 193));
+    assert_eq!(floor_1mib, 98_304 + (3 + 128 + 3 * 193));
     assert!(!u12_beats_margin(100_000, floor_1mib, 3));
     //    When U8 is 300 KiB, U12 is allowed to compete.
     assert!(u12_beats_margin(300_000, floor_1mib, 3));

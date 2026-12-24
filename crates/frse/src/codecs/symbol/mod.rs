@@ -170,7 +170,8 @@ pub(crate) const fn symbol_table_capacity(width: SymbolWidth, symbol_count: usiz
 ///
 /// Width-specific decode body storage: 4.25 KiB `table16`/`lens_pad` for `U8`, or OnPair-style
 /// packed `(meta, bytes)` for `U12`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 enum BodyTable {
     Empty,
     U8 {
@@ -184,8 +185,7 @@ enum BodyTable {
     },
 }
 
-/// Fields are private: every table is built by [`SymbolTable::new_u8`], [`SymbolTable::new_u12`],
-/// or [`SymbolTable::empty`], which assert the shape invariants the decode tables rely on.
+/// Fields are private: every table is built by [`SymbolTable::from_flat`] or [`SymbolTable::empty`].
 #[derive(Debug)]
 pub(crate) struct SymbolTable {
     width: SymbolWidth,
@@ -218,6 +218,7 @@ enum SymbolUtf8Info {
     NonUtf8(Box<[u64; 64]>),
 }
 
+#[cfg(test)]
 impl Clone for SymbolTable {
     fn clone(&self) -> Self {
         Self {
@@ -242,6 +243,7 @@ impl Clone for SymbolTable {
     }
 }
 
+#[cfg(test)]
 impl PartialEq for SymbolTable {
     fn eq(&self, other: &Self) -> bool {
         self.width == other.width
@@ -254,6 +256,7 @@ impl PartialEq for SymbolTable {
     }
 }
 
+#[cfg(test)]
 impl Eq for SymbolTable {}
 
 /// Byte offset of `U12` token `token_index` in a packed payload (12 bits per token).
@@ -264,151 +267,57 @@ pub(super) const fn u12_byte_offset(token_index: usize) -> usize {
     token_index * 3 / 2
 }
 
-/// Validate `long_prefixes` shape invariants and return `prefix_count`.
-fn validate_long_prefixes_shape(prefix_offsets: &[u32], prefix_bytes: &[u8]) -> usize {
-    if prefix_offsets.is_empty() {
-        assert!(
-            prefix_bytes.is_empty(),
-            "prefix_bytes must be empty when prefix_offsets is empty"
-        );
-        0usize
-    } else {
-        assert!(
-            prefix_offsets.len() >= 2,
-            "non-empty prefix_offsets must have at least one prefix"
-        );
-        assert_eq!(prefix_offsets[0], 0, "prefix_offsets must start at 0");
-        assert_eq!(
-            *prefix_offsets.last().expect("non-empty prefix_offsets") as usize,
-            prefix_bytes.len(),
-            "prefix_offsets last entry must match prefix_bytes length"
-        );
-        prefix_offsets.len() - 1
-    }
-}
-
-/// Validate shared `SymbolTable` shape invariants and return `(prefix_count, capacity)`.
-fn validate_table_shape(
-    width: SymbolWidth,
-    body_count: u16,
-    len_max: u8,
-    prefix_offsets: &[u32],
-    prefix_bytes: &[u8],
-) -> (usize, usize) {
-    let prefix_count = validate_long_prefixes_shape(prefix_offsets, prefix_bytes);
-    let body = usize::from(body_count);
-    if prefix_count > 0 {
-        assert!(
-            body > 0,
-            "a SymbolTable with long prefixes must have at least one body symbol"
-        );
-    }
-    let total_count = body + prefix_count;
-    assert!(
-        total_count <= SYMBOLS_MAX,
-        "a symbol table holds at most SYMBOLS_MAX phrases"
-    );
-    if width == SymbolWidth::U8 {
-        assert!(total_count <= 256, "U8 symbol codes are one byte");
-    }
-    assert!(
-        len_max <= PHRASE_LEN_MAX,
-        "a symbol phrase fits one 16-byte load"
-    );
-    assert_eq!(
-        body == 0,
-        len_max == 0,
-        "len_max is 0 exactly when the table is empty"
-    );
-    let capacity = symbol_table_capacity(width, total_count);
-    (prefix_count, capacity)
-}
-
 impl SymbolTable {
-    fn from_parts(
-        width: SymbolWidth,
-        body: BodyTable,
-        body_count: u16,
-        len_max: u8,
-        (prefix_offsets, prefix_bytes): (Vec<u32>, Vec<u8>),
-    ) -> Self {
-        let (prefix_count, capacity) =
-            validate_table_shape(width, body_count, len_max, &prefix_offsets, &prefix_bytes);
-        match &body {
-            BodyTable::Empty => assert!(capacity == 0, "Empty body requires body_count == 0"),
-            BodyTable::U8 { lens_pad, table16 } => {
-                assert!(width == SymbolWidth::U8 && capacity > 0);
-                assert_eq!(lens_pad.len(), capacity, "lens_pad matches U8 capacity");
-                assert_eq!(table16.len(), capacity, "table16 matches U8 capacity");
-            }
-            BodyTable::U12 {
-                meta,
-                bytes,
-                body_bytes,
-            } => {
-                assert!(width == SymbolWidth::U12 && capacity > 0);
-                assert_eq!(meta.len(), capacity, "u12_meta matches U12 capacity");
-                assert_eq!(
-                    bytes.len(),
-                    u12_bytes_capacity(capacity),
-                    "u12_bytes matches u12_bytes_capacity(tier)"
-                );
-                assert!(
-                    (*body_bytes as usize) + usize::from(PHRASE_LEN_MAX) <= bytes.len(),
-                    "u12_body_bytes leaves 16B tail padding"
-                );
-            }
-        }
+    /// Empty stub dictionary (zero heap allocation).
+    #[must_use]
+    pub(crate) fn empty() -> Self {
         Self {
-            width,
-            body,
-            body_count,
-            prefix_count: narrow(prefix_count),
-            prefix_offsets,
-            prefix_bytes,
-            len_max,
+            width: SymbolWidth::U8,
+            body: BodyTable::Empty,
+            body_count: 0,
+            prefix_count: 0,
+            prefix_offsets: Vec::new(),
+            prefix_bytes: Vec::new(),
+            len_max: 0,
             present_bytes: OnceLock::new(),
             utf8_info: OnceLock::new(),
         }
     }
 
+    /// Construct a `SymbolTable` from flat body `(raw_lens, raw_bytes)` and optional
+    /// `(prefix_offsets, prefix_bytes)`, populating the width-specific `U8`/`U12` decode tables.
     #[must_use]
-    fn new_u8(
-        lens_pad: Vec<u8>,
-        table16: Vec<[u8; 16]>,
-        body_count: u16,
-        len_max: u8,
-        long_prefixes: (Vec<u32>, Vec<u8>),
+    pub(super) fn from_flat(
+        width: SymbolWidth,
+        raw_lens: &[u8],
+        raw_bytes: &[u8],
+        (prefix_offsets, prefix_bytes): (Vec<u32>, Vec<u8>),
     ) -> Self {
-        let body = if body_count == 0 {
-            assert!(lens_pad.is_empty() && table16.is_empty());
-            BodyTable::Empty
-        } else {
-            BodyTable::U8 { lens_pad, table16 }
-        };
-        Self::from_parts(SymbolWidth::U8, body, body_count, len_max, long_prefixes)
-    }
-
-    #[must_use]
-    fn new_u12(
-        meta: Vec<u32>,
-        bytes: Vec<u8>,
-        body_bytes: u32,
-        body_count: u16,
-        len_max: u8,
-        long_prefixes: (Vec<u32>, Vec<u8>),
-    ) -> Self {
-        let body = if body_count == 0 {
-            assert!(meta.is_empty() && bytes.is_empty() && body_bytes == 0);
-            BodyTable::Empty
-        } else {
-            BodyTable::U12 {
-                meta,
-                bytes,
-                body_bytes,
-            }
-        };
-        Self::from_parts(SymbolWidth::U12, body, body_count, len_max, long_prefixes)
+        let mut table = Self::empty();
+        if raw_lens.is_empty() {
+            assert!(
+                raw_bytes.is_empty() && prefix_offsets.is_empty() && prefix_bytes.is_empty(),
+                "empty SymbolTable cannot carry phrase or prefix bytes"
+            );
+            return table;
+        }
+        let prefix_count = prefix_offsets.len().saturating_sub(1);
+        let total_count = raw_lens.len() + prefix_count;
+        let len_max = raw_lens.iter().copied().max().unwrap_or(0);
+        table.load_body(
+            width,
+            symbol_table_capacity(width, total_count),
+            raw_lens,
+            raw_bytes,
+        );
+        table.width = width;
+        table.body_count = narrow(raw_lens.len());
+        table.prefix_count = narrow(prefix_count);
+        table.prefix_offsets = prefix_offsets;
+        table.prefix_bytes = prefix_bytes;
+        table.len_max = len_max;
+        table.assert_wire_rules();
+        table
     }
 
     /// Test helper: construct a body-only `SymbolTable` from `table16`/`lens_pad` for either width.
@@ -432,7 +341,7 @@ impl SymbolTable {
     }
 
     /// Test helper: construct a `SymbolTable` with optional token-0 `LongPrefix`es from
-    /// `table16`/`lens_pad`, packing into `u12_meta`/`u12_bytes` when `width == SymbolWidth::U12`.
+    /// `table16`/`lens_pad`.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new_with_long_prefixes(
@@ -443,39 +352,15 @@ impl SymbolTable {
         len_max: u8,
         long_prefixes: (Vec<u32>, Vec<u8>),
     ) -> Self {
-        match width {
-            SymbolWidth::U8 => Self::new_u8(lens_pad, table16, body_count, len_max, long_prefixes),
-            SymbolWidth::U12 => {
-                let (_, capacity) = validate_table_shape(
-                    SymbolWidth::U12,
-                    body_count,
-                    len_max,
-                    &long_prefixes.0,
-                    &long_prefixes.1,
-                );
-                assert_eq!(lens_pad.len(), capacity);
-                assert_eq!(table16.len(), capacity);
-                let (u12_meta, u12_bytes, u12_body_bytes) = if body_count == 0 {
-                    (Vec::new(), Vec::new(), 0)
-                } else {
-                    pack_u12_from_table16(capacity, usize::from(body_count), &lens_pad, &table16)
-                };
-                Self::new_u12(
-                    u12_meta,
-                    u12_bytes,
-                    u12_body_bytes,
-                    body_count,
-                    len_max,
-                    long_prefixes,
-                )
-            }
+        let body = usize::from(body_count);
+        let raw_lens = &lens_pad[..body];
+        let mut raw_bytes = Vec::new();
+        for (i, &l) in raw_lens.iter().enumerate() {
+            raw_bytes.extend_from_slice(&table16[i][..usize::from(l)]);
         }
-    }
-
-    /// Empty stub dictionary (zero heap allocation).
-    #[must_use]
-    pub(crate) fn empty() -> Self {
-        Self::new_u8(Vec::new(), Vec::new(), 0, 0, (Vec::new(), Vec::new()))
+        let tbl = Self::from_flat(width, raw_lens, &raw_bytes, long_prefixes);
+        assert_eq!(tbl.len_max, len_max, "test len_max matches phrases");
+        tbl
     }
 
     /// Symbol code width.
@@ -807,24 +692,4 @@ impl SymbolTable {
     pub(crate) fn might_contain_bytes_ignore_ascii_case(&self, needle: &[u8]) -> bool {
         needle.is_empty() || self.present_bytes().covers(needle, true)
     }
-}
-
-/// Pack `table16`/`lens_pad` into `U12` `(u12_meta, u12_bytes, u12_body_bytes)`.
-#[cfg(test)]
-fn pack_u12_from_table16(
-    capacity: usize,
-    body: usize,
-    lens_pad: &[u8],
-    table16: &[[u8; 16]],
-) -> (Vec<u32>, Vec<u8>, u32) {
-    let mut u12_meta = vec![0u32; capacity];
-    let mut u12_bytes = vec![0u8; u12_bytes_capacity(capacity)];
-    let mut off = 0usize;
-    for i in 0..body {
-        let len = usize::from(lens_pad[i]);
-        u12_meta[i] = (u32::from(lens_pad[i]) << U12_META_LEN_SHIFT) | narrow::<u32, _>(off);
-        u12_bytes[off..off + len].copy_from_slice(&table16[i][..len]);
-        off += len;
-    }
-    (u12_meta, u12_bytes, narrow(off))
 }

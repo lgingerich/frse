@@ -23,10 +23,7 @@ use workspace::{BYTES_PER_SLOT, BpeWorkspace};
 
 use super::encode::SymbolEncoder;
 use super::index::Short2Scratch;
-use super::{
-    LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth, U12_META_LEN_SHIFT,
-    symbol_table_capacity, u12_bytes_capacity,
-};
+use super::{LONG_PREFIX_LEN_MAX, PHRASE_LEN_MAX, SymbolTable, SymbolWidth};
 use crate::config::CodecConfig;
 use crate::util::input::RowSource;
 use crate::util::sample::golden_coprime_step;
@@ -103,7 +100,7 @@ const fn u12_wire_floor(
         }
     };
     let d = distinct_bytes as u64;
-    SymbolWidth::U12.payload_byte_len(min_tokens) + 4 + 2 * d + 3 * (257 - d)
+    SymbolWidth::U12.payload_byte_len(min_tokens) + 3 + 2 * d + 3 * (257 - d)
 }
 
 #[inline]
@@ -172,7 +169,7 @@ fn build_schedule(
         distinct_bytes,
         mine_long_prefixes,
     );
-    let u8_singles_wire = 4 + 2 * (distinct_bytes as u64) + total_raw;
+    let u8_singles_wire = 3 + 2 * (distinct_bytes as u64) + total_raw;
     let allow_u12 =
         symbols_max > 256 && u12_beats_margin(u8_singles_wire, u12_floor, margin_percent);
     StageSchedule {
@@ -536,58 +533,19 @@ fn materialize_winner(bpe: &mut BpeWorkspace, width: SymbolWidth) -> Arc<SymbolT
             .bytes(&table.bytes)
             .cmp(table.spans[b].bytes(&table.bytes))
     });
-    let cap = symbol_table_capacity(width, table.total_symbol_count());
-    let mut len_max = 0u8;
+    let mut raw_lens = Vec::with_capacity(body_count);
+    let mut raw_bytes = Vec::with_capacity(table.bytes.len());
+    for &old in &ordered {
+        let span = table.spans[old];
+        raw_lens.push(narrow(span.len()));
+        raw_bytes.extend_from_slice(span.bytes(&table.bytes));
+    }
     let lp = (
         std::mem::take(&mut table.lp_offsets),
         std::mem::take(&mut table.lp_bytes),
     );
-    let symbol_table = match width {
-        SymbolWidth::U8 => {
-            let (mut lens_pad, mut table16) = (vec![0u8; cap], vec![[0u8; 16]; cap]);
-            for (id, &old) in ordered.iter().enumerate() {
-                let span = table.spans[old];
-                let l = span.len();
-                lens_pad[id] = narrow(l);
-                table16[id][..l].copy_from_slice(span.bytes(&table.bytes));
-                len_max = len_max.max(lens_pad[id]);
-            }
-            Arc::new(SymbolTable::new_u8(
-                lens_pad,
-                table16,
-                narrow(body_count),
-                len_max,
-                lp,
-            ))
-        }
-        SymbolWidth::U12 => {
-            let mut u12_meta = vec![0u32; cap];
-            let mut u12_bytes = if cap == 0 {
-                Vec::new()
-            } else {
-                vec![0u8; u12_bytes_capacity(cap)]
-            };
-            let mut off = 0usize;
-            for (id, &old) in ordered.iter().enumerate() {
-                let span = table.spans[old];
-                let (l, l_u8) = (span.len(), narrow::<u8, _>(span.len()));
-                u12_meta[id] = (u32::from(l_u8) << U12_META_LEN_SHIFT) | narrow::<u32, _>(off);
-                u12_bytes[off..off + l].copy_from_slice(span.bytes(&table.bytes));
-                off += l;
-                len_max = len_max.max(l_u8);
-            }
-            Arc::new(SymbolTable::new_u12(
-                u12_meta,
-                u12_bytes,
-                narrow(off),
-                narrow(body_count),
-                len_max,
-                lp,
-            ))
-        }
-    };
-    symbol_table.assert_wire_rules();
-    if len_max <= 2 {
+    let symbol_table = Arc::new(SymbolTable::from_flat(width, &raw_lens, &raw_bytes, lp));
+    if symbol_table.len_max <= 2 {
         bpe.clear_index();
     } else {
         bpe.rebuild_index_for_table(&symbol_table);

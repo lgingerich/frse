@@ -159,12 +159,12 @@ impl SymbolTable {
     ) {
         match self.width {
             SymbolWidth::U8 => {
-                decode_prefixed_direct_width::<S, HAS_LP, U8CodecSpec>(
+                decode_prefixed_direct_width::<S, HAS_LP, U8Codec<'_>>(
                     self, simd, src, out, next_group,
                 );
             }
             SymbolWidth::U12 => {
-                decode_prefixed_direct_width::<S, HAS_LP, U12CodecSpec>(
+                decode_prefixed_direct_width::<S, HAS_LP, U12Codec<'_>>(
                     self, simd, src, out, next_group,
                 );
             }
@@ -212,8 +212,8 @@ impl SymbolTable {
             return;
         }
         match self.width {
-            SymbolWidth::U8 => decode_lanes_codec::<U8CodecSpec, 4>(self, payload, quarters),
-            SymbolWidth::U12 => decode_lanes_codec::<U12CodecSpec, 4>(self, payload, quarters),
+            SymbolWidth::U8 => decode_lanes_codec::<U8Codec<'_>, 4>(self, payload, quarters),
+            SymbolWidth::U12 => decode_lanes_codec::<U12Codec<'_>, 4>(self, payload, quarters),
         }
     }
 
@@ -232,8 +232,8 @@ impl SymbolTable {
             return;
         }
         match self.width {
-            SymbolWidth::U8 => decode_lanes_codec::<U8CodecSpec, 2>(self, payload, halves),
-            SymbolWidth::U12 => decode_lanes_codec::<U12CodecSpec, 2>(self, payload, halves),
+            SymbolWidth::U8 => decode_lanes_codec::<U8Codec<'_>, 2>(self, payload, halves),
+            SymbolWidth::U12 => decode_lanes_codec::<U12Codec<'_>, 2>(self, payload, halves),
         }
     }
 
@@ -254,8 +254,12 @@ impl SymbolTable {
         }
         dispatch!(simd_level(), simd => {
             match self.width {
-                SymbolWidth::U8 => decode_two_half_lp_codec::<_, U8CodecSpec>(self, simd, payload, halves),
-                SymbolWidth::U12 => decode_two_half_lp_codec::<_, U12CodecSpec>(self, simd, payload, halves),
+                SymbolWidth::U8 => {
+                    decode_two_half_lp_codec::<_, U8Codec<'_>>(self, simd, payload, halves);
+                }
+                SymbolWidth::U12 => {
+                    decode_two_half_lp_codec::<_, U12Codec<'_>>(self, simd, payload, halves);
+                }
             }
         });
     }
@@ -287,6 +291,11 @@ impl SymbolTable {
 trait CopyStore: Copy {
     const WIDTH: usize;
     fn copy_fixed(self, src: &[u8], dst: &mut [u8]);
+
+    #[inline(always)]
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
+        dst.copy_from_slice(src);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -323,6 +332,11 @@ impl<S: Simd> CopyStore for Store128<S> {
     fn copy_fixed(self, src: &[u8], dst: &mut [u8]) {
         u8x16::from_slice(self.0, &src[..16]).store_slice(&mut dst[..16]);
     }
+
+    #[inline(always)]
+    fn copy_slice(self, src: &[u8], dst: &mut [u8]) {
+        copy_simd_inline(self.0, src, dst);
+    }
 }
 
 trait SymCodec<'a>: Copy {
@@ -332,6 +346,7 @@ trait SymCodec<'a>: Copy {
     const QUAD_LOAD_BYTES: usize;
     const QUAD_STEP_BYTES: usize;
 
+    fn bind(sym: &'a SymbolTable) -> Self;
     fn sym(self) -> &'a SymbolTable;
     fn read_token(self, payload: &[u8], token_index: usize) -> usize;
     fn token_byte_offset(self, token_index: usize) -> usize;
@@ -378,6 +393,11 @@ impl<'a> SymCodec<'a> for U8Codec<'a> {
 
     const QUAD_LOAD_BYTES: usize = 4;
     const QUAD_STEP_BYTES: usize = 4;
+
+    #[inline(always)]
+    fn bind(sym: &'a SymbolTable) -> Self {
+        sym.u8_codec()
+    }
 
     #[inline(always)]
     fn sym(self) -> &'a SymbolTable {
@@ -446,6 +466,11 @@ impl<'a> SymCodec<'a> for U12Codec<'a> {
 
     const QUAD_LOAD_BYTES: usize = 8;
     const QUAD_STEP_BYTES: usize = 6;
+
+    #[inline(always)]
+    fn bind(sym: &'a SymbolTable) -> Self {
+        sym.u12_codec()
+    }
 
     #[inline(always)]
     fn sym(self) -> &'a SymbolTable {
@@ -526,45 +551,20 @@ impl<'a> SymCodec<'a> for U12Codec<'a> {
     }
 }
 
-trait SymCodecSpec {
-    type Codec<'a>: SymCodec<'a>;
-    fn bind(sym: &SymbolTable) -> Self::Codec<'_>;
-}
-
-struct U8CodecSpec;
-impl SymCodecSpec for U8CodecSpec {
-    type Codec<'a> = U8Codec<'a>;
-
-    #[inline(always)]
-    fn bind(sym: &SymbolTable) -> U8Codec<'_> {
-        sym.u8_codec()
-    }
-}
-
-struct U12CodecSpec;
-impl SymCodecSpec for U12CodecSpec {
-    type Codec<'a> = U12Codec<'a>;
-
-    #[inline(always)]
-    fn bind(sym: &SymbolTable) -> U12Codec<'_> {
-        sym.u12_codec()
-    }
-}
-
 #[inline(always)]
-fn decode_prefixed_direct_width<S: Simd, const HAS_LP: bool, Spec: SymCodecSpec>(
-    sym: &SymbolTable,
+fn decode_prefixed_direct_width<'a, S: Simd, const HAS_LP: bool, C: SymCodec<'a>>(
+    sym: &'a SymbolTable,
     simd: S,
     src: (&[u8], &[u8]),
     out: (&mut [u8], &[u32]),
     next_group: impl FnMut(&mut [usize; 65]) -> usize,
 ) {
     if sym.len_max <= 8 {
-        decode_prefixed_direct_inner::<S, HAS_LP, Spec, Store64>(
+        decode_prefixed_direct_inner::<S, HAS_LP, C, Store64>(
             sym, simd, Store64, src, out, next_group,
         );
     } else {
-        decode_prefixed_direct_inner::<S, HAS_LP, Spec, Store128<S>>(
+        decode_prefixed_direct_inner::<S, HAS_LP, C, Store128<S>>(
             sym,
             simd,
             Store128(simd),
@@ -576,8 +576,8 @@ fn decode_prefixed_direct_width<S: Simd, const HAS_LP: bool, Spec: SymCodecSpec>
 }
 
 #[inline(never)]
-fn decode_prefixed_direct_inner<S: Simd, const HAS_LP: bool, Spec: SymCodecSpec, W: CopyStore>(
-    sym: &SymbolTable,
+fn decode_prefixed_direct_inner<'a, S: Simd, const HAS_LP: bool, C: SymCodec<'a>, W: CopyStore>(
+    sym: &'a SymbolTable,
     simd: S,
     store: W,
     (payload, cp): (&[u8], &[u8]),
@@ -622,7 +622,7 @@ fn decode_prefixed_direct_inner<S: Simd, const HAS_LP: bool, Spec: SymCodecSpec,
                         // Bind inside the per-row loop so `(meta, dict_bytes)` stay in registers
                         // across the quad loop instead of spilling across `next_group`.
                         let _ = decode_stream_store(
-                            Spec::bind(sym),
+                            C::bind(sym),
                             store,
                             payload,
                             rest_tokens,
@@ -766,6 +766,47 @@ fn decode_stream_codec<'a, C: SymCodec<'a>>(
 }
 
 #[inline(always)]
+fn emit_lp_or_body<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    code: usize,
+    out: &mut [u8],
+    pos: &mut usize,
+) {
+    let body_count = usize::from(codec.sym().body_count);
+    let p = *pos;
+    if code < body_count {
+        *pos = p + codec.emit_16_or_exact(code, out, p);
+    } else {
+        let prefix = codec.sym().long_prefix(code - body_count);
+        store.copy_slice(prefix, &mut out[p..p + prefix.len()]);
+        *pos = p + prefix.len();
+    }
+}
+
+#[inline(always)]
+fn emit_lp_quad<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    codes: [usize; 4],
+    clean: bool,
+    out: &mut [u8],
+) -> (usize, usize) {
+    if clean && let Some(w) = out.first_chunk_mut::<128>() {
+        return (4, emit_quad(codec, store, codes, w));
+    }
+    let body_count = usize::from(codec.sym().body_count);
+    let mut written = 0usize;
+    for (k, code) in codes.into_iter().enumerate() {
+        emit_lp_or_body(codec, store, code, out, &mut written);
+        if code >= body_count {
+            return (k + 1, written);
+        }
+    }
+    (4, written)
+}
+
+#[inline(always)]
 fn decode_stream_store<'a, C: SymCodec<'a>, W: CopyStore>(
     codec: C,
     store: W,
@@ -812,6 +853,38 @@ fn decode_stream_store<'a, C: SymCodec<'a>, W: CopyStore>(
     position
 }
 
+#[inline(always)]
+fn decode_lp_tail_stream<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    payload: &[u8],
+    tokens: Range<usize>,
+    mut target: &mut [u8],
+) {
+    let body_count = usize::from(codec.sym().body_count);
+    let mut tok = tokens.start;
+    while tok + 4 <= tokens.end {
+        let qc = codec.unpack_quad(
+            codec.load_quad_at_byte(payload, codec.token_byte_offset(tok)),
+            (tok & 1) * 4,
+        );
+        let clean = qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count;
+        let (k, w) = emit_lp_quad(codec, store, qc, clean, target);
+        target = &mut target[w..];
+        tok += k;
+    }
+    let mut written = 0usize;
+    for tok_idx in tok..tokens.end {
+        emit_lp_or_body(
+            codec,
+            store,
+            codec.read_token(payload, tok_idx),
+            target,
+            &mut written,
+        );
+    }
+}
+
 macro_rules! step_pair_quad {
     ($codec:expr, $store:expr, $s0:expr, $s1:expr, $in_off:expr, $o0:ident, $o1:ident) => {
         let (ch0, ch1) = (
@@ -833,12 +906,12 @@ macro_rules! step_pair_quad {
 }
 
 #[inline(never)]
-fn decode_lanes_codec<Spec: SymCodecSpec, const N: usize>(
-    sym: &SymbolTable,
+fn decode_lanes_codec<'a, C: SymCodec<'a>, const N: usize>(
+    sym: &'a SymbolTable,
     payload: &[u8],
     mut lanes: [(Range<usize>, &mut [u8]); N],
 ) {
-    let codec = Spec::bind(sym);
+    let codec = C::bind(sym);
     for (tokens, out) in &mut lanes {
         codec.peel_odd_start(payload, tokens, out);
     }
@@ -924,8 +997,8 @@ fn decode_lanes_body_quads<'a, C: SymCodec<'a>, W: CopyStore, const N: usize>(
 }
 
 #[inline(never)]
-fn decode_two_half_lp_codec<S: Simd, Spec: SymCodecSpec>(
-    sym: &SymbolTable,
+fn decode_two_half_lp_codec<'a, S: Simd, C: SymCodec<'a>>(
+    sym: &'a SymbolTable,
     simd: S,
     payload: &[u8],
     [(tokens0, out0), (tokens1, out1)]: [(Range<usize>, &mut [u8]); 2],
@@ -933,7 +1006,7 @@ fn decode_two_half_lp_codec<S: Simd, Spec: SymCodecSpec>(
     simd.vectorize(
         #[inline(always)]
         || {
-            let codec = Spec::bind(sym);
+            let codec = C::bind(sym);
             let store = Store128(simd);
             let body_count = usize::from(sym.body_count);
             let orig_lens = [out0.len(), out1.len()];
@@ -969,113 +1042,19 @@ fn decode_two_half_lp_codec<S: Simd, Spec: SymCodecSpec>(
                     tok0 += 4;
                     tok1 += 4;
                 } else {
-                    tok0 += emit_lp_half(simd, codec, c0, clean0, &mut o0);
-                    tok1 += emit_lp_half(simd, codec, c1, clean1, &mut o1);
+                    let (k0, w0) = emit_lp_quad(codec, store, c0, clean0, o0);
+                    o0 = &mut o0[w0..];
+                    tok0 += k0;
+                    let (k1, w1) = emit_lp_quad(codec, store, c1, clean1, o1);
+                    o1 = &mut o1[w1..];
+                    tok1 += k1;
                 }
             }
             let (off0, off1) = (orig_lens[0] - o0.len(), orig_lens[1] - o1.len());
-            decode_lp_tail_stream(simd, codec, payload, tok0..tokens0.end, &mut out0[off0..]);
-            decode_lp_tail_stream(simd, codec, payload, tok1..tokens1.end, &mut out1[off1..]);
+            decode_lp_tail_stream(codec, store, payload, tok0..tokens0.end, &mut out0[off0..]);
+            decode_lp_tail_stream(codec, store, payload, tok1..tokens1.end, &mut out1[off1..]);
         },
     );
-}
-
-#[inline(always)]
-fn emit_lp_half<'a, S: Simd, C: SymCodec<'a>>(
-    simd: S,
-    codec: C,
-    codes: [usize; 4],
-    clean: bool,
-    out: &mut &mut [u8],
-) -> usize {
-    let (consumed, adv) = if clean && let Some(w) = out.first_chunk_mut::<128>() {
-        (4, emit_quad(codec, Store128(simd), codes, w))
-    } else {
-        emit_lp_until_after_lp(simd, codec, codes, out)
-    };
-    let slice = std::mem::take(out);
-    *out = &mut slice[adv..];
-    consumed
-}
-
-#[inline(always)]
-fn emit_lp_until_after_lp<'a, S: Simd, C: SymCodec<'a>>(
-    simd: S,
-    codec: C,
-    codes: [usize; 4],
-    out: &mut [u8],
-) -> (usize, usize) {
-    let body_count = usize::from(codec.sym().body_count);
-    let mut written = 0usize;
-    for (k, code) in codes.into_iter().enumerate() {
-        emit_lp_or_body(simd, codec, code, out, &mut written);
-        if code >= body_count {
-            return (k + 1, written);
-        }
-    }
-    (4, written)
-}
-
-#[inline(always)]
-fn emit_lp_or_body<'a, S: Simd, C: SymCodec<'a>>(
-    simd: S,
-    codec: C,
-    code: usize,
-    out: &mut [u8],
-    pos: &mut usize,
-) {
-    let body_count = usize::from(codec.sym().body_count);
-    let p = *pos;
-    if code < body_count {
-        *pos = p + codec.emit_16_or_exact(code, out, p);
-    } else {
-        let prefix = codec.sym().long_prefix(code - body_count);
-        copy_simd_inline(simd, prefix, &mut out[p..p + prefix.len()]);
-        *pos = p + prefix.len();
-    }
-}
-
-#[inline(always)]
-fn decode_lp_tail_stream<'a, S: Simd, C: SymCodec<'a>>(
-    simd: S,
-    codec: C,
-    payload: &[u8],
-    tokens: Range<usize>,
-    mut target: &mut [u8],
-) {
-    if tokens.is_empty() {
-        return;
-    }
-    let store = Store128(simd);
-    let body_count = usize::from(codec.sym().body_count);
-    let mut tok = tokens.start;
-    while tok + 4 <= tokens.end {
-        let qc = codec.unpack_quad(
-            codec.load_quad_at_byte(payload, codec.token_byte_offset(tok)),
-            (tok & 1) * 4,
-        );
-        if qc[0].max(qc[1]).max(qc[2].max(qc[3])) < body_count
-            && let Some(window) = target.first_chunk_mut::<128>()
-        {
-            let adv = emit_quad(codec, store, qc, window);
-            target = &mut target[adv..];
-            tok += 4;
-        } else {
-            let (consumed, written) = emit_lp_until_after_lp(simd, codec, qc, target);
-            target = &mut target[written..];
-            tok += consumed;
-        }
-    }
-    let mut written = 0usize;
-    for tok_idx in tok..tokens.end {
-        emit_lp_or_body(
-            simd,
-            codec,
-            codec.read_token(payload, tok_idx),
-            target,
-            &mut written,
-        );
-    }
 }
 
 /// Branchless single 12-bit token read at arbitrary (even or odd) token index `token_index`.
@@ -1472,7 +1451,7 @@ mod tests {
         assert_eq!(reused, table);
         reused
             .reload_from_wire(&mut WireReader::new(&[
-                2, 0, 0, 3, 1, 3, b'x', b'a', b'b', b'c',
+                2, 0, 0, 1, 3, b'x', b'a', b'b', b'c',
             ]))
             .expect("reload U8");
         assert_eq!(
@@ -1480,7 +1459,7 @@ mod tests {
             (SymbolWidth::U8, &b"abc"[..])
         );
         reused
-            .reload_from_wire(&mut WireReader::new(&[2, 0, 1, 2, 2, 1, b'h', b'i', b'!']))
+            .reload_from_wire(&mut WireReader::new(&[2, 0, 1, 2, 1, b'h', b'i', b'!']))
             .expect("reload small U12");
         assert_eq!(
             (reused.table_capacity(), reused.phrase(0)),

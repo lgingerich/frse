@@ -362,18 +362,18 @@ impl<'a> ValidatedFramed<'a> {
         let check_non_ascii = non_ascii_bits.is_some();
         let bits = non_ascii_bits.as_ref().unwrap_or(&EMPTY_BITS);
         let allow_lp = self.prefix_lens.is_none();
-        match (sym_table.width() == SymbolWidth::U12, check_non_ascii) {
+        match (sym_table.width() == SymbolWidth::U8, check_non_ascii) {
             (true, false) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens_u12::<false>(stream, s, allow_lp, bits)
+                sym_table.validate_tokens::<true, false>(stream, s, allow_lp, bits)
             }),
             (true, true) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens_u12::<true>(stream, s, allow_lp, bits)
+                sym_table.validate_tokens::<true, true>(stream, s, allow_lp, bits)
             }),
             (false, false) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens_u8::<false>(&stream[s], allow_lp, bits)
+                sym_table.validate_tokens::<false, false>(stream, s, allow_lp, bits)
             }),
             (false, true) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens_u8::<true>(&stream[s], allow_lp, bits)
+                sym_table.validate_tokens::<false, true>(stream, s, allow_lp, bits)
             }),
         }
     }

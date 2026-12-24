@@ -99,7 +99,7 @@ impl CandidateTable {
         } else {
             size_of::<u16>() + self.prefix_count() + self.lp_bytes.len()
         };
-        4 + lp_wire + self.spans.len() + self.bytes.len()
+        3 + lp_wire + self.spans.len() + self.bytes.len()
     }
 
     /// Compact `self` in-place to strictly ascending `sorted_indices`.
