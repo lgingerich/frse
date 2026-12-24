@@ -14,16 +14,16 @@ use fixed_stride::{scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups};
 use std::ops::Bound;
 
 use super::scan::{
-    FramedScan, LenRange, bytes_eq, cmp_matches_bounds, matches_bounds,
+    FramedScan, LenRange, bytes_eq, cmp_matches_bounds, eval_lanes, matches_bounds,
     unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::radix::{
     Alphabet, NO_DIGIT, PackedAlphabet, RadixByteProbe, RadixExceptions, eval_prefix_between,
-    eval_prefix_eq_ci, eval_prefix_starts_with, eval_suffix_ends_with,
+    eval_prefix_starts_with, eval_suffix_ends_with,
 };
 use crate::errors::FrseError;
-use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupBuf, RadixGroupCtx};
+use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupCtx};
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
 use crate::util::bytes::fast_slice_eq;
 use crate::util::indexed_packed::IndexedPackedU32;
@@ -197,35 +197,32 @@ pub(super) fn fold_alphabet_needle<'a, const N: usize, const IGNORE_ASCII_CASE: 
 }
 
 #[inline(always)]
-pub(super) fn eval_first_probe_lanes(
+pub(super) fn eval_probe_lanes<const IS_LAST: bool>(
     ctx: RadixGroupCtx<'_>,
     probe: &RadixByteProbe,
     spans: &[(u32, u32); PACKED_GROUP_SIZE],
     lens_ref: &[u32; PACKED_GROUP_SIZE],
-    mut check: u64,
+    check: u64,
     mut verify_undecided: impl FnMut(&[u8], usize) -> bool,
 ) -> u64 {
-    let mut bits = 0u64;
-    while check != 0 {
-        let lane = check.trailing_zeros() as usize;
-        check &= check - 1;
+    eval_lanes(check, |lane| {
         let (ps, pe) = spans[lane];
         if ps >= pe {
-            continue;
+            return false;
         }
         let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
         let res_len = lens_ref[lane] as usize;
-        match probe.probe_first(packed, res_len) {
-            Verdict::Reject => {}
-            Verdict::Accept => bits |= 1u64 << lane,
-            Verdict::Undecided => {
-                if verify_undecided(packed, res_len) {
-                    bits |= 1u64 << lane;
-                }
-            }
+        let verdict = if IS_LAST {
+            probe.probe_last(packed, res_len)
+        } else {
+            probe.probe_first(packed, res_len)
+        };
+        match verdict {
+            Verdict::Reject => false,
+            Verdict::Accept => true,
+            Verdict::Undecided => verify_undecided(packed, res_len),
         }
-    }
-    bits
+    })
 }
 
 #[inline(always)]
@@ -240,59 +237,6 @@ pub(in crate::page::filter) fn unpack_radix_cp_spans<'a>(
     let lens_ref = unpack_direct_radix_res_lens(ctx, glen, rlen_buf, res_lens);
     ctx.compute_group_spans(g, lens_ref, spans);
     lens_ref
-}
-
-#[inline(always)]
-pub(super) fn eval_ends_with_radix_lanes<const IGNORE_ASCII_CASE: bool>(
-    ctx: RadixGroupCtx<'_>,
-    probe: &RadixByteProbe,
-    rbuf: &RadixGroupBuf,
-    base: usize,
-    mut check: u64,
-    suffix: &[u8],
-) -> u64 {
-    let mut bits = 0u64;
-    while check != 0 {
-        let lane = check.trailing_zeros() as usize;
-        check &= check - 1;
-        let res_len = rbuf.res_lens[lane] as usize;
-        let (ps, pe) = rbuf.spans[lane];
-        if res_len >= suffix.len() {
-            if ps >= pe {
-                continue;
-            }
-            let packed = &ctx.radix_view.payload[ps as usize..pe as usize];
-            match probe.probe_last(packed, res_len) {
-                Verdict::Reject => {}
-                Verdict::Accept => bits |= 1u64 << lane,
-                Verdict::Undecided => {
-                    if ctx
-                        .meta
-                        .clean_row_ends_with_case::<IGNORE_ASCII_CASE>(packed, res_len, suffix)
-                    {
-                        bits |= 1u64 << lane;
-                    }
-                }
-            }
-        } else {
-            let pref = ctx.cp;
-            let pref_need = suffix.len() - res_len;
-            if bytes_eq(
-                &pref[pref.len() - pref_need..],
-                &suffix[..pref_need],
-                IGNORE_ASCII_CASE,
-            ) && (res_len == 0
-                || ctx.row_starts_with_case::<IGNORE_ASCII_CASE>(
-                    base + lane,
-                    (ps, pe),
-                    &suffix[pref_need..],
-                ))
-            {
-                bits |= 1u64 << lane;
-            }
-        }
-    }
-    bits
 }
 
 // ================================================================================================
@@ -323,6 +267,42 @@ impl FramedScan<'_> {
         }
     }
 
+    fn scan_direct_radix_groups(
+        self,
+        (ctx, lens): (RadixGroupCtx<'_>, IndexedPackedU32<'_>),
+        (len_range, all_accept): (LenRange, bool),
+        out: &mut [u64],
+        mut eval_group: impl FnMut(
+            u64,
+            &[(u32, u32); PACKED_GROUP_SIZE],
+            &[u32; PACKED_GROUP_SIZE],
+        ) -> u64,
+    ) {
+        let row_count = self.fp.num_rows() as usize;
+        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
+        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
+        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let check = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
+            if check == 0 {
+                continue;
+            }
+            if all_accept {
+                let exc_mask = ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
+                *out_word = check & !exc_mask;
+                continue;
+            }
+            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
+            let lens_ref =
+                unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+            *out_word = eval_group(check, &spans, lens_ref);
+        }
+    }
+
     fn scan_eq_direct_radix_packed(
         self,
         ctx: RadixGroupCtx<'_>,
@@ -346,155 +326,107 @@ impl FramedScan<'_> {
             scan_fixed_stride_eq_groups(self, ctx, packed, out);
             return;
         }
-        self.scan_eq_direct_radix_general(ctx, lens, target_rlen, packed, out);
+        self.scan_direct_radix_groups(
+            (ctx, lens),
+            (LenRange::exact(target_rlen), false),
+            out,
+            |check, spans, _| {
+                eval_lanes(check, |lane| {
+                    let (ps, pe) = spans[lane];
+                    ps < pe
+                        && fast_slice_eq(&ctx.radix_view.payload[ps as usize..pe as usize], packed)
+                })
+            },
+        );
     }
 
-    fn scan_eq_direct_radix_general(
+    fn scan_affix_direct_radix<const IS_LAST: bool, const IGNORE_ASCII_CASE: bool>(
         self,
         ctx: RadixGroupCtx<'_>,
         lens: IndexedPackedU32<'_>,
-        target_rlen: u32,
-        packed: &[u8],
-        out: &mut [u64],
-    ) {
-        let len_range = LenRange::exact(target_rlen);
-        let row_count = self.fp.num_rows() as usize;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let mut check = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-            if check == 0 {
-                continue;
-            }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            let _ = unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-            let mut bits = 0u64;
-            while check != 0 {
-                let lane = check.trailing_zeros() as usize;
-                check &= check - 1;
-                let (ps, pe) = spans[lane];
-                if ps < pe
-                    && fast_slice_eq(&ctx.radix_view.payload[ps as usize..pe as usize], packed)
-                {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
-        }
-    }
-
-    fn scan_first_probe_direct_radix_general(
-        self,
-        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixByteProbe),
         len_range: LenRange,
-        out: &mut [u64],
-        mut verify_undecided: impl FnMut(&[u8], usize) -> bool,
-    ) {
-        let all_accept = probe.is_all_accept();
-        let row_count = self.fp.num_rows() as usize;
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let check = unpack_group_and_filter_len(lens, len_range, g, active, &mut rlen_buf);
-            if check == 0 {
-                continue;
-            }
-            if all_accept {
-                let exc_mask = ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
-                *out_word = check & !exc_mask;
-                continue;
-            }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            let lens_ref =
-                unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-            *out_word =
-                eval_first_probe_lanes(ctx, probe, &spans, lens_ref, check, &mut verify_undecided);
-        }
-    }
-
-    fn scan_eq_direct_radix_ambiguous_ci(
-        self,
-        ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
-        target_rlen: u32,
-        body_needle: &[u8],
+        affix: &[u8],
         out: &mut [u64],
     ) {
-        let probe = build_radix_first_probe(ctx.meta, |p, _, _| eval_prefix_eq_ci(p, body_needle));
+        let probe = if IS_LAST {
+            build_radix_last_probe(ctx.meta, |tail, full| {
+                eval_suffix_ends_with::<IGNORE_ASCII_CASE>(tail, full, affix)
+            })
+        } else {
+            build_radix_first_probe(ctx.meta, |p, ex, _| {
+                eval_prefix_starts_with::<IGNORE_ASCII_CASE>(p, ex, affix)
+            })
+        };
         if probe.is_all_reject() {
             return;
         }
+        let verify = |packed: &[u8], res_len: usize| {
+            if IS_LAST {
+                ctx.meta
+                    .clean_row_ends_with_case::<IGNORE_ASCII_CASE>(packed, res_len, affix)
+            } else {
+                ctx.meta
+                    .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, affix)
+            }
+        };
         if let Some(const_len) = clean_const_len(ctx, lens) {
-            if const_len != target_rlen {
+            if !len_range.matches(const_len) {
                 return;
             }
             let res_len = (const_len - ctx.cp_len()) as usize;
             let step = ctx.meta.packed_len_for_clean_row(res_len);
-            scan_fixed_stride_probe_groups::<false>(
+            scan_fixed_stride_probe_groups::<IS_LAST>(
                 self,
                 ctx,
                 &probe,
                 (step, res_len),
                 out,
-                |row| {
-                    ctx.meta
-                        .clean_row_starts_with_case::<true>(row, body_needle)
-                },
+                |packed| verify(packed, res_len),
             );
             return;
         }
-        self.scan_first_probe_direct_radix_general(
-            (ctx, lens, &probe),
-            LenRange::exact(target_rlen),
+        self.scan_direct_radix_groups(
+            (ctx, lens),
+            (len_range, probe.is_all_accept()),
             out,
-            |p, _| ctx.meta.clean_row_starts_with_case::<true>(p, body_needle),
+            |check, spans, lens_ref| {
+                eval_probe_lanes::<IS_LAST>(ctx, &probe, spans, lens_ref, check, verify)
+            },
         );
     }
 
-    pub(in crate::page::filter) fn filter_eq_direct_radix(
+    pub(in crate::page::filter) fn filter_eq_direct_radix<const IGNORE_ASCII_CASE: bool>(
         self,
         target_rlen: u32,
         body_needle: &[u8],
-        ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         self.fp.with_radix_ctx(|ctx| {
             with_query_scratch(
                 |s| &s.packed_needle,
-                |packed| {
-                    let state = if ignore_ascii_case {
-                        try_pack_radix_eq_needle::<true>(ctx.meta, body_needle, packed)
-                    } else {
-                        try_pack_radix_eq_needle::<false>(ctx.meta, body_needle, packed)
-                    };
-                    match state {
-                        TryPackCi::Packed => {
-                            self.scan_eq_direct_radix_packed(ctx, lens, target_rlen, packed, out);
-                        }
-                        TryPackCi::AmbiguousCase => self.scan_eq_direct_radix_ambiguous_ci(
+                |packed| match try_pack_radix_eq_needle::<IGNORE_ASCII_CASE>(
+                    ctx.meta,
+                    body_needle,
+                    packed,
+                ) {
+                    TryPackCi::Packed => {
+                        self.scan_eq_direct_radix_packed(ctx, lens, target_rlen, packed, out);
+                    }
+                    TryPackCi::AmbiguousCase => {
+                        self.scan_affix_direct_radix::<false, true>(
                             ctx,
                             lens,
-                            target_rlen,
+                            LenRange::exact(target_rlen),
                             body_needle,
                             out,
-                        ),
-                        TryPackCi::Impossible => {}
+                        );
                     }
+                    TryPackCi::Impossible => {}
                 },
             );
             self.patch_page_exceptions(ctx.exceptions, out, |raw| {
-                bytes_eq(raw, body_needle, ignore_ascii_case)
+                bytes_eq(raw, body_needle, IGNORE_ASCII_CASE)
             });
         })
     }
@@ -543,10 +475,16 @@ impl FramedScan<'_> {
             if check != 0 {
                 let lens_ref =
                     unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-                bits |=
-                    eval_first_probe_lanes(ctx, probe, &spans, lens_ref, check, |packed, rlen| {
+                bits |= eval_probe_lanes::<false>(
+                    ctx,
+                    probe,
+                    &spans,
+                    lens_ref,
+                    check,
+                    |packed, rlen| {
                         radix_clean_matches_bounds(ctx.meta, packed, rlen, body_lower, body_upper)
-                    });
+                    },
+                );
             }
             *out_word = bits;
         }
@@ -561,15 +499,18 @@ impl FramedScan<'_> {
         let lens = self.fp.row_lens()?;
         let cp_len = self.fp.cp_len();
         self.fp.with_radix_ctx(|ctx| {
+            let build_probe = || {
+                build_radix_first_probe(ctx.meta, |p, ex, sl| {
+                    eval_prefix_between(p, ex, sl, body_lower, body_upper)
+                })
+            };
             if let Some(const_len) = clean_const_len(ctx, lens) {
-                if const_len == 0 {
-                    if empty_matches {
-                        self.fill_all_active(out);
-                    }
-                    return;
-                }
-                if cp_len > 0 && const_len == cp_len {
-                    if exact_cp_matches {
+                if const_len == 0 || (cp_len > 0 && const_len == cp_len) {
+                    if if const_len == 0 {
+                        empty_matches
+                    } else {
+                        exact_cp_matches
+                    } {
                         self.fill_all_active(out);
                     }
                     return;
@@ -577,9 +518,7 @@ impl FramedScan<'_> {
                 if const_len > cp_len {
                     let res_len = (const_len - cp_len) as usize;
                     let step = ctx.meta.packed_len_for_clean_row(res_len);
-                    let probe = build_radix_first_probe(ctx.meta, |p, ex, sl| {
-                        eval_prefix_between(p, ex, sl, body_lower, body_upper)
-                    });
+                    let probe = build_probe();
                     scan_fixed_stride_probe_groups::<false>(
                         self,
                         ctx,
@@ -595,9 +534,7 @@ impl FramedScan<'_> {
                     return;
                 }
             }
-            let probe = build_radix_first_probe(ctx.meta, |p, ex, sl| {
-                eval_prefix_between(p, ex, sl, body_lower, body_upper)
-            });
+            let probe = build_probe();
             self.scan_between_direct_radix_general(
                 (ctx, lens, &probe),
                 (body_lower, body_upper),
@@ -610,139 +547,33 @@ impl FramedScan<'_> {
         })
     }
 
-    pub(in crate::page::filter) fn filter_starts_with_direct_radix<
+    pub(in crate::page::filter) fn filter_affix_direct_radix<
+        const IS_LAST: bool,
         const IGNORE_ASCII_CASE: bool,
     >(
         self,
-        body_prefix: &[u8],
+        affix: &[u8],
         min_rlen: u32,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
         self.fp.with_radix_ctx(|ctx| {
-            let probe = build_radix_first_probe(ctx.meta, |p, ex, _| {
-                eval_prefix_starts_with::<IGNORE_ASCII_CASE>(p, ex, body_prefix)
-            });
-            if let Some(const_len) = clean_const_len(ctx, lens) {
-                if const_len < min_rlen {
-                    return;
-                }
-                let res_len = (const_len - ctx.cp_len()) as usize;
-                let step = ctx.meta.packed_len_for_clean_row(res_len);
-                scan_fixed_stride_probe_groups::<false>(
-                    self,
-                    ctx,
-                    &probe,
-                    (step, res_len),
-                    out,
-                    |packed| {
-                        ctx.meta
-                            .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, body_prefix)
-                    },
-                );
-                return;
-            }
-            if !probe.is_all_reject() {
-                self.scan_first_probe_direct_radix_general(
-                    (ctx, lens, &probe),
-                    LenRange::at_least_u32(min_rlen),
-                    out,
-                    |packed, _| {
-                        ctx.meta
-                            .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, body_prefix)
-                    },
-                );
-            }
-            self.patch_page_exceptions(ctx.exceptions, out, |raw| {
-                raw.len() >= body_prefix.len()
-                    && bytes_eq(&raw[..body_prefix.len()], body_prefix, IGNORE_ASCII_CASE)
-            });
-        })
-    }
-
-    fn scan_ends_with_direct_radix_general<const IGNORE_ASCII_CASE: bool>(
-        self,
-        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixByteProbe),
-        (suffix, min_rlen, cp_len): (&[u8], u32, u32),
-        out: &mut [u64],
-    ) {
-        let len_range = LenRange::at_least_u32(min_rlen);
-        let row_count = self.fp.num_rows() as usize;
-        let mut rbuf = RadixGroupBuf::new();
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
-            if active == 0 {
-                continue;
-            }
-            let check =
-                unpack_group_and_filter_len(lens, len_range, g, active, &mut rbuf.lens.rlens);
-            if check == 0 {
-                continue;
-            }
-            let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            if cp_len == 0 {
-                rbuf.res_lens[..glen].copy_from_slice(&rbuf.lens.rlens[..glen]);
-            } else {
-                fill_cp_res_lens(cp_len, &rbuf.lens.rlens[..glen], &mut rbuf.res_lens);
-            }
-            ctx.compute_group_spans(g, &rbuf.res_lens, &mut rbuf.spans);
-            *out_word = eval_ends_with_radix_lanes::<IGNORE_ASCII_CASE>(
+            self.scan_affix_direct_radix::<IS_LAST, IGNORE_ASCII_CASE>(
                 ctx,
-                probe,
-                &rbuf,
-                g * PACKED_GROUP_SIZE,
-                check,
-                suffix,
+                lens,
+                LenRange::at_least_u32(min_rlen),
+                affix,
+                out,
             );
-        }
-    }
-
-    pub(in crate::page::filter) fn filter_ends_with_direct_radix<const IGNORE_ASCII_CASE: bool>(
-        self,
-        suffix: &[u8],
-        min_rlen: u32,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let lens = self.fp.row_lens()?;
-        let cp_len = self.fp.cp_len();
-        self.fp.with_radix_ctx(|ctx| {
-            let probe = build_radix_last_probe(ctx.meta, |tail, full| {
-                eval_suffix_ends_with::<IGNORE_ASCII_CASE>(tail, full, suffix)
-            });
-            if let Some(const_len) = clean_const_len(ctx, lens) {
-                if const_len < min_rlen {
-                    return;
-                }
-                let plen = cp_len as usize;
-                if let Some(res_len) = (const_len as usize).checked_sub(plen)
-                    && res_len >= suffix.len()
-                {
-                    let step = ctx.meta.packed_len_for_clean_row(res_len);
-                    scan_fixed_stride_probe_groups::<true>(
-                        self,
-                        ctx,
-                        &probe,
-                        (step, res_len),
-                        out,
-                        |packed| {
-                            ctx.meta.clean_row_ends_with_case::<IGNORE_ASCII_CASE>(
-                                packed, res_len, suffix,
-                            )
-                        },
-                    );
-                    return;
-                }
-            }
-            if !probe.is_all_reject() || cp_len > 0 {
-                self.scan_ends_with_direct_radix_general::<IGNORE_ASCII_CASE>(
-                    (ctx, lens, &probe),
-                    (suffix, min_rlen, cp_len),
-                    out,
-                );
-            }
             self.patch_page_exceptions(ctx.exceptions, out, |raw| {
-                raw.len() >= suffix.len()
-                    && bytes_eq(&raw[raw.len() - suffix.len()..], suffix, IGNORE_ASCII_CASE)
+                raw.len() >= affix.len() && {
+                    let slice = if IS_LAST {
+                        &raw[raw.len() - affix.len()..]
+                    } else {
+                        &raw[..affix.len()]
+                    };
+                    bytes_eq(slice, affix, IGNORE_ASCII_CASE)
+                }
             });
         })
     }

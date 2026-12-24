@@ -35,6 +35,7 @@ pub(super) struct QueryScratch {
     pub(super) like_cand: Cell<Vec<u64>>,
     pub(super) like_scratch: Cell<Vec<u64>>,
     pub(super) dict_hits: Cell<Vec<u64>>,
+    pub(super) fallback_bufs: Cell<Option<super::fallback::FallbackBuffers>>,
 }
 
 impl QueryScratch {
@@ -49,6 +50,7 @@ impl QueryScratch {
             like_cand: Cell::new(Vec::new()),
             like_scratch: Cell::new(Vec::new()),
             dict_hits: Cell::new(Vec::new()),
+            fallback_bufs: Cell::new(None),
         }
     }
 }
@@ -180,6 +182,41 @@ pub(super) fn with_query_scratch<T, R>(
         cell.set(buffer);
         result
     })
+}
+
+#[inline]
+pub(super) fn with_fallback_buffers<R>(
+    body: impl FnOnce(&mut super::fallback::FallbackBuffers) -> R,
+) -> R {
+    struct Guard(Option<super::fallback::FallbackBuffers>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut bufs) = self.0.take() {
+                bufs.shrink_oversized();
+                QUERY_SCRATCH.with(|s| s.fallback_bufs.set(Some(bufs)));
+            }
+        }
+    }
+    let mut bufs = QUERY_SCRATCH
+        .with(|s| s.fallback_bufs.take())
+        .unwrap_or_default();
+    bufs.clear();
+    let mut guard = Guard(Some(bufs));
+    body(guard.0.as_mut().expect("guard holds FallbackBuffers"))
+}
+
+/// Evaluate `f(lane)` over every set bit in `mask` and collect the matching bitmask.
+#[inline(always)]
+pub(super) fn eval_lanes(mut mask: u64, mut f: impl FnMut(usize) -> bool) -> u64 {
+    let mut bits = 0u64;
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if f(lane) {
+            bits |= 1u64 << lane;
+        }
+    }
+    bits
 }
 
 /// Inclusive row-length range prefilter applied before touching compressed residual payloads.
@@ -685,25 +722,35 @@ impl<'a> FramedScan<'a> {
         self.scope.fill_active_valid(self.fp.validity(), out);
     }
 
-    pub(super) fn filter_by_len_range(
+    pub(super) fn filter_by_len_range<const INTERSECT: bool>(
         self,
         len_range: LenRange,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         if len_range.is_any() {
-            self.fill_all_active(out);
+            if !INTERSECT {
+                self.fill_all_active(out);
+            }
             return Ok(());
         }
         let lens = self.fp.row_lens()?;
         if let Some(val) = lens.constant_value() {
-            if len_range.matches(val) {
+            if INTERSECT {
+                if !len_range.matches(val) {
+                    out.fill(0);
+                }
+            } else if len_range.matches(val) {
                 self.fill_all_active(out);
             }
             return Ok(());
         }
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g);
+            let active = if INTERSECT {
+                *out_word
+            } else {
+                self.active_word(g)
+            };
             if active == 0 {
                 continue;
             }
@@ -714,12 +761,23 @@ impl<'a> FramedScan<'a> {
                 false,
                 &mut rlen_buf,
             ) {
-                GroupRangeMatch::None => {}
+                GroupRangeMatch::None => {
+                    if INTERSECT {
+                        *out_word = 0;
+                    }
+                }
                 GroupRangeMatch::AllConst(_) | GroupRangeMatch::All => {
-                    *out_word |= active;
+                    if !INTERSECT {
+                        *out_word |= active;
+                    }
                 }
                 GroupRangeMatch::Partial => {
-                    *out_word |= len_range.filter_active(active, &rlen_buf);
+                    let matched = len_range.filter_active(active, &rlen_buf);
+                    if INTERSECT {
+                        *out_word = matched;
+                    } else {
+                        *out_word |= matched;
+                    }
                 }
             }
         }
@@ -733,7 +791,7 @@ impl<'a> FramedScan<'a> {
             self.fill_all_active(out);
             return Ok(());
         }
-        self.filter_by_len_range(LenRange::at_least_u32(1), out)
+        self.filter_by_len_range::<false>(LenRange::at_least_u32(1), out)
     }
 
     pub(super) fn run_symbol_verdict_query<
@@ -928,19 +986,13 @@ pub(super) fn dispatch_symbol_verdicts<const PROBE_LAST: bool, const TRACK_ZERO:
 
 #[inline(always)]
 pub(super) fn resolve_undecided_lanes(
-    mut undecided: u64,
+    undecided: u64,
     tok_offsets: &[usize; PACKED_GROUP_SIZE + 1],
     mut check: impl FnMut(usize, Range<usize>) -> bool,
 ) -> u64 {
-    let mut bits = 0u64;
-    while undecided != 0 {
-        let lane = undecided.trailing_zeros() as usize;
-        undecided &= undecided - 1;
-        if check(lane, tok_offsets[lane]..tok_offsets[lane + 1]) {
-            bits |= 1u64 << lane;
-        }
-    }
-    bits
+    eval_lanes(undecided, |lane| {
+        check(lane, tok_offsets[lane]..tok_offsets[lane + 1])
+    })
 }
 
 #[inline(always)]

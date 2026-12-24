@@ -1776,36 +1776,6 @@ impl<'a> RadixGroupCtx<'a> {
         }
     }
 
-    /// Early-exit prefix equality check (exact or ASCII-CI) for one radix row
-    /// (`expected.len() <= res_len`).
-    #[inline]
-    pub(super) fn row_starts_with_case<const IGNORE_ASCII_CASE: bool>(
-        self,
-        row_id: usize,
-        (pstart, pend): (u32, u32),
-        expected: &[u8],
-    ) -> bool {
-        if expected.is_empty() {
-            return true;
-        }
-        if pstart == pend {
-            return self
-                .exceptions
-                .and_then(|e| e.get(narrow(row_id)))
-                .is_some_and(|raw| {
-                    raw.len() >= expected.len()
-                        && if IGNORE_ASCII_CASE {
-                            raw[..expected.len()].eq_ignore_ascii_case(expected)
-                        } else {
-                            &raw[..expected.len()] == expected
-                        }
-                });
-        }
-        let packed = &self.radix_view.payload[pstart as usize..pend as usize];
-        self.meta
-            .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, expected)
-    }
-
     #[inline]
     pub(super) fn row_cmp_lcp(
         self,

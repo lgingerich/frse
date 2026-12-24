@@ -1,8 +1,8 @@
 use std::ops::{Bound, Range};
 
 use super::scan::{
-    FramedScan, LenRange, PageScan, cmp_matches_bounds, dispatch_symbol_verdicts, matches_bounds,
-    resolve_undecided_lanes, should_build_symbol_verdicts, with_query_scratch,
+    FramedScan, LenRange, PageScan, cmp_matches_bounds, dispatch_symbol_verdicts, eval_lanes,
+    matches_bounds, resolve_undecided_lanes, should_build_symbol_verdicts, with_query_scratch,
 };
 use crate::codecs::symbol::SymbolTable;
 use crate::codecs::{BetweenVerdict, Verdict};
@@ -53,30 +53,6 @@ impl PageScan<'_> {
     }
 }
 
-#[inline(always)]
-fn resolve_zero_token_lanes(
-    lens: IndexedPackedU32<'_>,
-    g: usize,
-    mut zero_mask: u64,
-    (empty_matches, exact_cp_matches): (bool, bool),
-    rlen_buf: &mut [u32; PACKED_GROUP_SIZE],
-) -> u64 {
-    let _ = lens.unpack_group(g, rlen_buf);
-    let mut bits = 0u64;
-    while zero_mask != 0 {
-        let lane = zero_mask.trailing_zeros() as usize;
-        zero_mask &= zero_mask - 1;
-        if if rlen_buf[lane] == 0 {
-            empty_matches
-        } else {
-            exact_cp_matches
-        } {
-            bits |= 1u64 << lane;
-        }
-    }
-    bits
-}
-
 #[derive(Clone, Copy)]
 enum ZeroTokAction {
     AlwaysReject,
@@ -115,11 +91,10 @@ impl ZeroTokAction {
         match self {
             Self::AlwaysReject => 0,
             Self::AlwaysAccept => zero_mask,
-            Self::EmptyOnly => {
-                resolve_zero_token_lanes(lens, g, zero_mask, (true, false), rlen_buf)
-            }
-            Self::ExactCpOnly => {
-                resolve_zero_token_lanes(lens, g, zero_mask, (false, true), rlen_buf)
+            Self::EmptyOnly | Self::ExactCpOnly => {
+                let want_empty = matches!(self, Self::EmptyOnly);
+                let _ = lens.unpack_group(g, rlen_buf);
+                eval_lanes(zero_mask, |lane| (rlen_buf[lane] == 0) == want_empty)
             }
         }
     }
@@ -134,16 +109,16 @@ impl FramedScan<'_> {
         out: &mut [u64],
     ) {
         let all_reject_skip = matches!(zero_action, ZeroTokAction::AlwaysReject);
-        let two_sided = match (body_lower, body_upper) {
-            (Bound::Included(lo), Bound::Included(hi)) => Some(((lo, true), (hi, true))),
-            (Bound::Included(lo), Bound::Excluded(hi)) => Some(((lo, true), (hi, false))),
-            (Bound::Excluded(lo), Bound::Included(hi)) => Some(((lo, false), (hi, true))),
-            (Bound::Excluded(lo), Bound::Excluded(hi)) => Some(((lo, false), (hi, false))),
-            _ => None,
-        };
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         let stream = sym_view.stream;
-        if let Some((lo_spec, hi_spec)) = two_sided {
+        fn bound_spec(b: Bound<&[u8]>) -> Option<(&[u8], bool)> {
+            match b {
+                Bound::Included(s) => Some((s, true)),
+                Bound::Excluded(s) => Some((s, false)),
+                Bound::Unbounded => None,
+            }
+        }
+        if let (Some(lo_spec), Some(hi_spec)) = (bound_spec(body_lower), bound_spec(body_upper)) {
             with_query_scratch(
                 |s| &s.between_verdicts,
                 |vbuf| {
@@ -268,7 +243,7 @@ impl FramedScan<'_> {
             let allows_empty = self.fp.layout.header.const_prefix_allows_empty();
             let Some(bounds) = strip_prefix_from_bounds(cp, lower, upper) else {
                 if empty_matches && allows_empty {
-                    return self.filter_by_len_range(LenRange::exact(0), out);
+                    return self.filter_by_len_range::<false>(LenRange::exact(0), out);
                 }
                 return Ok(());
             };

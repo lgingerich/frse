@@ -4,8 +4,8 @@ use super::delta16::{for_each_delta16_quarter, quarter_min_plen_tail};
 use super::needle_set::{HeadProbe, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet};
 use super::radix::{TryPackCi, try_pack_radix_eq_needle, unpack_radix_cp_spans};
 use super::scan::{
-    FramedScan, LenRange, PageScan, bytes_eq, read_sym_tok, resolve_undecided_lanes,
-    should_build_symbol_verdicts, unpack_group_and_filter_len, with_query_scratch,
+    FramedScan, LenRange, PageScan, bytes_eq, read_sym_tok, should_build_symbol_verdicts,
+    unpack_group_and_filter_len, with_query_scratch,
 };
 use crate::codecs::Verdict;
 use crate::codecs::symbol::{
@@ -51,9 +51,10 @@ impl PageScan<'_> {
             PageKind::Constant(cp) => {
                 self.fill_if(bytes_eq(cp.value(), needle, self.ignore_ascii_case), out)
             }
-            PageKind::Framed(fp) => self
-                .framed(fp)
-                .filter_eq(needle, self.ignore_ascii_case, out),
+            PageKind::Framed(fp) if self.ignore_ascii_case => {
+                self.framed(fp).filter_eq::<true>(needle, out)
+            }
+            PageKind::Framed(fp) => self.framed(fp).filter_eq::<false>(needle, out),
         }
     }
 
@@ -132,68 +133,9 @@ struct PreparedInBody<'b> {
 }
 
 impl FramedScan<'_> {
-    fn filter_eq_direct_symbol(
-        self,
-        target_len: u32,
-        body_needle: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
-    ) -> Result<(), FrseError> {
-        let lens = self.fp.row_lens()?;
-        self.run_symbol_verdict_query::<false, false, false>(
-            (
-                (!ignore_ascii_case).then_some(body_needle),
-                Some((lens, LenRange::exact(target_len))),
-                true,
-            ),
-            out,
-            |t, v| {
-                let _ = t.build_eq_verdicts(body_needle, ignore_ascii_case, v);
-            },
-            |t, s, _, und, _, _, offs| {
-                resolve_undecided_lanes(und, offs, |_, toks| {
-                    if ignore_ascii_case {
-                        t.early_exit_eq::<true>(s, toks, body_needle)
-                    } else {
-                        t.early_exit_eq::<false>(s, toks, body_needle)
-                    }
-                })
-            },
-        )
-    }
-
-    fn filter_eq_direct_residual(
-        self,
-        target_len: u32,
-        body_needle: &[u8],
-        ignore_ascii_case: bool,
-        out: &mut [u64],
-    ) -> Result<bool, FrseError> {
-        match self.fp.layout.residuals {
-            ResidualLayout::Symbol { .. } => {
-                self.filter_eq_direct_symbol(target_len, body_needle, ignore_ascii_case, out)?;
-            }
-            ResidualLayout::Radix { .. } => {
-                self.filter_eq_direct_radix(target_len, body_needle, ignore_ascii_case, out)?;
-            }
-            ResidualLayout::RowLz { payload } => {
-                self.filter_prefix_or_eq_direct_row_lz::<true>(
-                    payload,
-                    target_len,
-                    body_needle,
-                    ignore_ascii_case,
-                    out,
-                )?;
-            }
-            ResidualLayout::Empty | ResidualLayout::Raw { .. } => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    fn filter_eq(
+    fn filter_eq<const IGNORE_ASCII_CASE: bool>(
         self,
         needle: &[u8],
-        ignore_ascii_case: bool,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         let cp = self.fp.const_prefix();
@@ -201,7 +143,7 @@ impl FramedScan<'_> {
             if !cp.is_empty() && !self.fp.layout.header.const_prefix_allows_empty() {
                 return Ok(());
             }
-            return self.filter_by_len_range(LenRange::exact(0), out);
+            return self.filter_by_len_range::<false>(LenRange::exact(0), out);
         }
         let Ok(target_len) = u32::try_from(needle.len()) else {
             return Ok(());
@@ -212,10 +154,10 @@ impl FramedScan<'_> {
         }
         let body_needle = if cp.is_empty() {
             needle
-        } else if needle.len() < cp.len() || !bytes_eq(&needle[..cp.len()], cp, ignore_ascii_case) {
+        } else if needle.len() < cp.len() || !bytes_eq(&needle[..cp.len()], cp, IGNORE_ASCII_CASE) {
             return Ok(());
         } else if needle.len() == cp.len() {
-            return self.filter_by_len_range(LenRange::exact(target_len), out);
+            return self.filter_by_len_range::<false>(LenRange::exact(target_len), out);
         } else {
             &needle[cp.len()..]
         };
@@ -226,26 +168,28 @@ impl FramedScan<'_> {
                 payload,
             } = self.fp.layout.residuals
             {
-                return self.dispatch_prefix_delta16_symbol(
+                return self.dispatch_prefix_delta16_symbol::<IGNORE_ASCII_CASE>(
                     (symbol_table, payload),
                     plens,
                     LenRange::exact(target_len),
-                    (body_needle, ignore_ascii_case),
+                    body_needle,
                     out,
                 );
             }
-        } else if self.filter_eq_direct_residual(target_len, body_needle, ignore_ascii_case, out)? {
+        } else if self.filter_eq_or_prefix_direct_residual::<false, IGNORE_ASCII_CASE>(
+            target_len,
+            body_needle,
+            out,
+        )? {
             return Ok(());
         }
-        if ignore_ascii_case {
-            self.filter_rows(out, LenRange::exact(target_len), |row| {
+        self.filter_rows(out, LenRange::exact(target_len), |row| {
+            if IGNORE_ASCII_CASE {
                 row.eq_ignore_ascii_case(needle)
-            })
-        } else {
-            self.filter_rows(out, LenRange::exact(target_len), |row| {
+            } else {
                 fast_slice_eq(row, needle)
-            })
-        }
+            }
+        })
     }
 
     fn filter_in_values<const IGNORE_ASCII_CASE: bool>(
@@ -315,10 +259,10 @@ impl FramedScan<'_> {
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         if has_empty {
-            self.filter_by_len_range(LenRange::exact(0), out)?;
+            self.filter_by_len_range::<false>(LenRange::exact(0), out)?;
         }
         if has_exact_cp {
-            self.filter_by_len_range(LenRange::exact(cp_len), out)?;
+            self.filter_by_len_range::<false>(LenRange::exact(cp_len), out)?;
         }
         Ok(())
     }

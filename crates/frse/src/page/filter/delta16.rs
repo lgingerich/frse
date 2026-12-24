@@ -1,10 +1,7 @@
 use std::cmp::Ordering;
 use std::ops::{Bound, ControlFlow};
 
-use super::scan::{
-    FramedScan, LenRange, bytes_eq, dispatch_symbol_verdicts, unpack_group_and_filter_len,
-    with_query_scratch,
-};
+use super::scan::{FramedScan, LenRange, bytes_eq, eval_lanes, unpack_group_and_filter_len};
 use crate::codecs::symbol::{SuffixMatch, SymbolTable};
 use crate::errors::FrseError;
 use crate::page::decode::decode_framed_row_from_group;
@@ -443,22 +440,15 @@ fn resolve_ends_with_delta16_symbol_undecided<const IGNORE_ASCII_CASE: bool>(
         return bits;
     }
     let _ = gbuf.unpack(g, lens, Some(plens));
-    while need_prefix != 0 {
-        let lane = need_prefix.trailing_zeros() as usize;
-        need_prefix &= need_prefix - 1;
-        if gbuf.rlens[lane] < min_rlen {
-            continue;
-        }
-        if delta16_symbol_ends_with_across_prefix::<IGNORE_ASCII_CASE>(
-            (table, stream, cp, suffix),
-            (gbuf, tok_offs),
-            lane,
-            walk_buf,
-        ) {
-            bits |= 1u64 << lane;
-        }
-    }
-    bits
+    bits | eval_lanes(need_prefix, |lane| {
+        gbuf.rlens[lane] >= min_rlen
+            && delta16_symbol_ends_with_across_prefix::<IGNORE_ASCII_CASE>(
+                (table, stream, cp, suffix),
+                (gbuf, tok_offs),
+                lane,
+                walk_buf,
+            )
+    })
 }
 
 impl FramedScan<'_> {
@@ -521,64 +511,47 @@ impl FramedScan<'_> {
         })
     }
 
-    pub(super) fn dispatch_prefix_delta16_symbol(
+    pub(super) fn dispatch_prefix_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
         self,
         sym: (SectionSpan, SectionSpan),
         plens: IndexedPackedU32<'_>,
         len_range: LenRange,
-        (target, ignore_ascii_case): (&[u8], bool),
+        target: &[u8],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        if ignore_ascii_case {
-            self.scan_delta16_symbol(sym, plens, Some(len_range), out, |meta, gbuf, grp| {
-                delta16_prefix_word::<true>(meta, gbuf, target, grp)
-            })
-        } else {
-            self.scan_delta16_symbol(sym, plens, Some(len_range), out, |meta, gbuf, grp| {
-                delta16_prefix_word::<false>(meta, gbuf, target, grp)
-            })
-        }
+        self.scan_delta16_symbol(sym, plens, Some(len_range), out, |meta, gbuf, grp| {
+            delta16_prefix_word::<IGNORE_ASCII_CASE>(meta, gbuf, target, grp)
+        })
     }
 
     pub(super) fn filter_ends_with_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
         self,
-        (symbol_table, payload): (SectionSpan, SectionSpan),
         plens: IndexedPackedU32<'_>,
         suffix: &[u8],
         min_rlen: u32,
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         let lens = self.fp.row_lens()?;
-        let sym_view = self.fp.symbol_view(payload)?;
         let cp = self.fp.const_prefix();
-        self.fp.with_symbol_table(symbol_table, |table| {
-            with_query_scratch(
-                |s| &s.verdicts,
-                |vbuf| {
-                    let verdicts = table.build_suffix_verdicts(suffix, IGNORE_ASCII_CASE, vbuf);
-                    let mut gbuf = GroupLens::new();
-                    let mut walk_buf = Vec::new();
-                    dispatch_symbol_verdicts::<true, true>(
-                        self,
-                        (table, sym_view),
-                        (None, true),
-                        out,
-                        |tok| verdicts[tok].accept_undecided_bits(),
-                        |g, und, zero, _, offs| {
-                            resolve_ends_with_delta16_symbol_undecided::<IGNORE_ASCII_CASE>(
-                                (table, sym_view.stream, cp, suffix, min_rlen),
-                                (g, lens, plens),
-                                (&mut gbuf, offs),
-                                und,
-                                zero,
-                                &mut walk_buf,
-                            )
-                        },
-                    );
-                },
-            );
-        });
-        Ok(())
+        let mut gbuf = GroupLens::new();
+        let mut walk_buf = Vec::new();
+        self.run_symbol_verdict_query::<true, false, true>(
+            (None, None, false),
+            out,
+            |t, v| {
+                let _ = t.build_suffix_verdicts(suffix, IGNORE_ASCII_CASE, v);
+            },
+            |table, stream, g, und, zero, _, offs| {
+                resolve_ends_with_delta16_symbol_undecided::<IGNORE_ASCII_CASE>(
+                    (table, stream, cp, suffix, min_rlen),
+                    (g, lens, plens),
+                    (&mut gbuf, offs),
+                    und,
+                    zero,
+                    &mut walk_buf,
+                )
+            },
+        )
     }
 }
 

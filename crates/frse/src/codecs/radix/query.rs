@@ -720,20 +720,6 @@ pub(crate) fn eval_prefix_starts_with<const IGNORE_ASCII_CASE: bool>(
     }
 }
 
-/// Evaluate a row prefix `pref` against exact-length ASCII-CI equality (`rlen == target_rlen` is
-/// already checked by the caller).
-#[inline]
-#[must_use]
-pub(crate) fn eval_prefix_eq_ci(pref: &[u8], body_needle: &[u8]) -> Verdict {
-    if pref.len() > body_needle.len() || !pref.eq_ignore_ascii_case(&body_needle[..pref.len()]) {
-        Verdict::Reject
-    } else if pref.len() == body_needle.len() {
-        Verdict::Accept
-    } else {
-        Verdict::Undecided
-    }
-}
-
 /// Evaluate a row suffix `tail` against `ends_with(suffix)` (exact or ASCII-CI).
 #[inline]
 #[must_use]

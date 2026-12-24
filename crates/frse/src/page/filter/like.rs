@@ -1,15 +1,13 @@
 use fearless_simd::dispatch;
 
 use super::radix::can_use_direct_radix_contains;
-use super::scan::{FramedScan, LenRange, PageScan, bytes_contains, bytes_eq, with_query_scratch};
+use super::scan::{LenRange, PageScan, bytes_contains, bytes_eq, with_query_scratch};
 use crate::errors::FrseError;
 use crate::page::decode::PageDecoder;
 use crate::page::layout::ResidualLayout;
 use crate::page::pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::page::repr::{FramedPage, PageKind};
-use crate::util::indexed_packed::{GroupRangeMatch, IndexedPackedU32};
 use crate::util::slop::simd_level;
-use crate::util::wire::PACKED_GROUP_SIZE;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
 const PROBE_SAMPLE_ROWS: usize = 32;
@@ -32,25 +30,16 @@ fn affixes_can_overlap(pre: &[u8], suf: &[u8], ignore_ascii_case: bool) -> bool 
     (1..=max_k).any(|k| bytes_eq(&pre[pre.len() - k..], &suf[..k], ignore_ascii_case))
 }
 
-fn filter_out_min_len(
-    scan: FramedScan<'_>,
-    lens: IndexedPackedU32<'_>,
-    min_len: u32,
-    out: &mut [u64],
-) {
-    let min_range = LenRange::at_least_u32(min_len);
-    let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-    for (g, out_word) in scan.groups(out) {
-        if *out_word == 0 {
-            continue;
-        }
-        match lens.unpack_group_for_range(g, min_len, u32::MAX, false, &mut rlen_buf) {
-            GroupRangeMatch::All | GroupRangeMatch::AllConst(_) => {}
-            GroupRangeMatch::None => *out_word = 0,
-            GroupRangeMatch::Partial => {
-                *out_word = min_range.filter_active(*out_word, &rlen_buf);
-            }
-        }
+fn filter_affix_stage(
+    scan: PageScan<'_>,
+    is_end: bool,
+    lit: &[u8],
+    dst: &mut Vec<u64>,
+) -> Result<(), FrseError> {
+    if is_end {
+        scan.ends_with(lit, dst)
+    } else {
+        scan.starts_with(lit, dst)
     }
 }
 
@@ -98,15 +87,15 @@ impl PageScan<'_> {
         if self.page.is_ascii() && (!pre.is_ascii() || !suf.is_ascii()) {
             return Ok(());
         }
-        let Some(min_len) = pre
+        let Some(min_range) = pre
             .len()
             .checked_add(suf.len())
-            .and_then(|n| u32::try_from(n).ok())
+            .and_then(LenRange::at_least)
         else {
             return Ok(());
         };
         let lens = fp.row_lens()?;
-        if lens.constant_value().is_some_and(|c| c < min_len) {
+        if lens.constant_value().is_some_and(|c| c < min_range.min) {
             return Ok(());
         }
         let cp = fp.const_prefix();
@@ -118,11 +107,13 @@ impl PageScan<'_> {
                     return Ok(());
                 }
                 self.ends_with(suf, out)?;
-                if need_len_check {
-                    filter_out_min_len(self.framed(fp), lens, min_len, out);
-                }
-                return Ok(());
-            } else if !bytes_eq(&pre[..cp.len()], cp, self.ignore_ascii_case) {
+                return if need_len_check {
+                    self.framed(fp).filter_by_len_range::<true>(min_range, out)
+                } else {
+                    Ok(())
+                };
+            }
+            if !bytes_eq(&pre[..cp.len()], cp, self.ignore_ascii_case) {
                 return Ok(());
             }
         }
@@ -130,21 +121,15 @@ impl PageScan<'_> {
         with_query_scratch(
             |s| &s.like_cand,
             |cand| {
-                if ends_first {
-                    self.ends_with(suf, cand)?;
-                    if cand.iter().all(|&w| w == 0) {
-                        return Ok(());
-                    }
-                    self.with_aligned_mask(cand).starts_with(pre, out)?;
-                } else {
-                    self.starts_with(pre, cand)?;
-                    if cand.iter().all(|&w| w == 0) {
-                        return Ok(());
-                    }
-                    self.with_aligned_mask(cand).ends_with(suf, out)?;
+                let (first, second) = if ends_first { (suf, pre) } else { (pre, suf) };
+                filter_affix_stage(self, ends_first, first, cand)?;
+                if cand.iter().all(|&w| w == 0) {
+                    return Ok(());
                 }
+                filter_affix_stage(self.with_aligned_mask(cand), !ends_first, second, out)?;
                 if need_len_check {
-                    filter_out_min_len(self.framed(fp), lens, min_len, out);
+                    self.framed(fp)
+                        .filter_by_len_range::<true>(min_range, out)?;
                 }
                 Ok(())
             },
@@ -181,7 +166,7 @@ impl PageScan<'_> {
                 } else {
                     LenRange::at_least_u32(min_u32)
                 };
-                self.framed(fp).filter_by_len_range(len_range, out)
+                self.framed(fp).filter_by_len_range::<false>(len_range, out)
             }
         }
     }
