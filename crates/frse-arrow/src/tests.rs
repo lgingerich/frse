@@ -769,16 +769,11 @@ fn mask_to_arrays_match_take_across_whole_dictionary_and_framed() {
 /// `BinaryViewArray`, `DictionaryArray` (string & binary), range/take/mask, and NULLs
 /// (both partial NULLs and all-NULL).
 #[test]
-#[expect(
-    clippy::cognitive_complexity,
-    clippy::too_many_lines,
-    reason = "end-to-end Arrow roundtrip test covering all page array targets"
-)]
-fn encoder_arrow_and_page_arrow_ext_roundtrip() {
+fn encoder_arrow_and_page_arrow_ext_framed_roundtrip() {
     let mut encoder = FrseEncoder::new();
 
-    // 1. Framed nullable StringArray (sliced with unaligned NullBuffer bit offset) +
-    //    StringViewArray roundtrip, plus range / take / mask.
+    // Framed nullable StringArray (sliced with unaligned NullBuffer bit offset) +
+    // StringViewArray roundtrip, plus range / take / mask.
     let base_values = sample_nullable_strings();
     let full_strings = StringArray::from(base_values.clone());
     let sliced_strings = full_strings.slice(5, 100);
@@ -797,7 +792,6 @@ fn encoder_arrow_and_page_arrow_ext_roundtrip() {
     assert!(reused_wire.capacity() >= cap_before);
     let page = FrsePage::open(buf.as_bytes(), &frse::DecodeOptions::new()).unwrap();
 
-    // Verify both FrseBuf forwarding and FrsePage direct methods.
     assert!(
         FrsePageArrowExt::to_string_array(&buf)
             .unwrap()
@@ -814,13 +808,11 @@ fn encoder_arrow_and_page_arrow_ext_roundtrip() {
     assert!(page.to_dictionary_string_array().unwrap().is_none());
     assert!(page.to_dictionary_binary_array().unwrap().is_none());
 
-    // StringViewArray encode_arrow matches StringArray bit-for-bit.
     let full_views = StringViewArray::from(base_values.clone());
     let sliced_views = full_views.slice(5, 100);
     let views_buf = encoder.encode_arrow(&sliced_views).unwrap();
     assert_eq!(views_buf.as_bytes(), buf.as_bytes());
 
-    // Range, take, and mask on FrsePage.
     let range_expected = &expected[7..53];
     assert!(
         page.range_to_string_array(7..53)
@@ -854,8 +846,13 @@ fn encoder_arrow_and_page_arrow_ext_roundtrip() {
     let mask_sv = page.mask_to_string_view_array(&mask).unwrap();
     let mask_expected: Vec<Option<&str>> = mask_sa.iter().collect();
     assert_string_views_match(&mask_sv, &mask_expected);
+}
 
-    // 2. BinaryArray / LargeBinaryArray / BinaryViewArray with non-UTF-8 bytes & NULLs.
+#[test]
+fn encoder_arrow_and_page_arrow_ext_binary_and_null_roundtrip() {
+    let mut encoder = FrseEncoder::new();
+
+    // BinaryArray / LargeBinaryArray / BinaryViewArray with non-UTF-8 bytes & NULLs.
     let binary_values: Vec<Option<&[u8]>> = vec![
         Some(&[0xFF, 0xFE, 0x00, 0x80]),
         None,
@@ -886,7 +883,38 @@ fn encoder_arrow_and_page_arrow_ext_roundtrip() {
         Err(FrseArrowError::Arrow(_))
     ));
 
-    // 3. WholeDictionary: to_dictionary_string_array, to_dictionary_binary_array, views, mask.
+    // All-NULL and empty pages preserve exact null buffers and zero data buffers.
+    let all_null = StringArray::from(vec![Option::<&str>::None; 32]);
+    let null_buf = encoder.encode_arrow(&all_null).unwrap();
+    assert!(null_buf.as_page().all_null());
+    assert_eq!(
+        FrsePageArrowExt::to_string_array(&null_buf).unwrap(),
+        all_null
+    );
+    let null_views = FrsePageArrowExt::to_string_view_array(&null_buf).unwrap();
+    assert_eq!(null_views.len(), 32);
+    assert_eq!(null_views.null_count(), 32);
+    assert!(null_views.data_buffers().is_empty());
+
+    let empty = StringArray::from(Vec::<Option<&str>>::new());
+    let empty_buf = encoder.encode_arrow(&empty).unwrap();
+    assert_eq!(
+        FrsePageArrowExt::to_string_array(&empty_buf).unwrap().len(),
+        0
+    );
+    assert!(
+        FrsePageArrowExt::to_string_view_array(&empty_buf)
+            .unwrap()
+            .data_buffers()
+            .is_empty()
+    );
+}
+
+#[test]
+fn encoder_arrow_and_page_arrow_ext_whole_dict_roundtrip() {
+    let mut encoder = FrseEncoder::new();
+
+    // WholeDictionary: to_dictionary_string_array, to_dictionary_binary_array, views, mask.
     let mut dict_vals: Vec<Option<&str>> = vec![Some("region_us_east_1_primary"); 64];
     for row_index in 0..136usize {
         dict_vals.push(match row_index % 10 {
@@ -949,32 +977,6 @@ fn encoder_arrow_and_page_arrow_ext_roundtrip() {
     let dict_mask_sv = dict_page.mask_to_string_view_array(&dict_mask).unwrap();
     let dict_mask_exp: Vec<Option<&str>> = dict_mask_sa.iter().collect();
     assert_string_views_match(&dict_mask_sv, &dict_mask_exp);
-
-    // 4. All-NULL and empty pages preserve exact null buffers and zero data buffers.
-    let all_null = StringArray::from(vec![Option::<&str>::None; 32]);
-    let null_buf = encoder.encode_arrow(&all_null).unwrap();
-    assert!(null_buf.as_page().all_null());
-    assert_eq!(
-        FrsePageArrowExt::to_string_array(&null_buf).unwrap(),
-        all_null
-    );
-    let null_views = FrsePageArrowExt::to_string_view_array(&null_buf).unwrap();
-    assert_eq!(null_views.len(), 32);
-    assert_eq!(null_views.null_count(), 32);
-    assert!(null_views.data_buffers().is_empty());
-
-    let empty = StringArray::from(Vec::<Option<&str>>::new());
-    let empty_buf = encoder.encode_arrow(&empty).unwrap();
-    assert_eq!(
-        FrsePageArrowExt::to_string_array(&empty_buf).unwrap().len(),
-        0
-    );
-    assert!(
-        FrsePageArrowExt::to_string_view_array(&empty_buf)
-            .unwrap()
-            .data_buffers()
-            .is_empty()
-    );
 }
 
 #[test]
