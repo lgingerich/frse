@@ -126,7 +126,7 @@ impl<'a> PagePruner<'a> {
         if let PageKind::Constant(cp) = self.page.kind() {
             let matcher = super::pattern::CompiledLikeMatcher::<false>::compile(pattern);
             return fearless_simd::dispatch!(crate::util::slop::simd_level(), simd => {
-                matcher.scanner(simd, self.page.is_ascii()).matches(cp.value())
+                matcher.scanner(simd).matches(cp.value())
             });
         }
         let all_ascii = self.page.is_ascii();

@@ -354,14 +354,13 @@ impl PageScan<'_> {
                 self.filter_whole_dict_delegated(wd, out, |s, hits| s.like(pattern, hits))
             }
             PageKind::Constant(c) => {
-                let is_ascii = self.page.is_ascii();
                 let v = c.value();
                 let matches = if self.ignore_ascii_case {
                     let matcher = CompiledLikeMatcher::<true>::compile(pattern);
-                    dispatch!(simd_level(), simd => matcher.scanner(simd, is_ascii).matches(v))
+                    dispatch!(simd_level(), simd => matcher.scanner(simd).matches(v))
                 } else {
                     let matcher = CompiledLikeMatcher::<false>::compile(pattern);
-                    dispatch!(simd_level(), simd => matcher.scanner(simd, is_ascii).matches(v))
+                    dispatch!(simd_level(), simd => matcher.scanner(simd).matches(v))
                 };
                 self.fill_if(matches, out)
             }
@@ -402,9 +401,8 @@ impl PageScan<'_> {
                         } else {
                             self
                         };
-                        let is_ascii = self.page.is_ascii();
                         dispatch!(simd_level(), simd => {
-                            let simd_matcher = matcher.scanner(simd, is_ascii);
+                            let simd_matcher = matcher.scanner(simd);
                             final_scan.framed(fp).filter_rows_simd(simd, out, len_range, |row| {
                                 simd_matcher.matches(row)
                             })
