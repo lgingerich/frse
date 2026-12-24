@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{PageDecoder, RangeOut, unpack_all_offsets};
+use super::{FlatDictSlice, PageDecoder, RangeOut, try_with_materialized_dict};
 use crate::codecs::mini_block::{IdRangeRun, MiniBlockIdsView};
 use crate::page::repr::WholeDictPage;
 use crate::util::narrow;
@@ -29,12 +29,6 @@ fn copy_flat_entry(
         output[dst..dst + len].copy_from_slice(&flat[start..start + len]);
     }
     write_off + narrow::<u32, _>(len)
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct FlatDictSlice<'a> {
-    pub(super) data: &'a [u8],
-    pub(super) offsets: &'a [u32],
 }
 
 /// Repeat `entry` `count` times into `dst[..entry.len() * count]` via `O(log count)` doubling.
@@ -310,19 +304,24 @@ pub(super) fn decode_whole_dictionary_range(
     out: RangeOut<'_>,
 ) -> u32 {
     let range_len = (range.end - range.start) as usize;
-    let dict_count = wd.dict_count() as usize;
     let ids = wd.ids_view().expect("trusted ids");
+    if let Some(written) = try_with_materialized_dict(wd, range_len, (4, 2), (16, 16), |dict| {
+        decode_from_flat_dict_slice(
+            dict,
+            ids,
+            range.clone(),
+            RangeOut {
+                output: out.output,
+                row_offsets: out.row_offsets,
+            },
+        )
+    })
+    .expect("trusted dict_row_lens")
+    {
+        return written;
+    }
     if let (Some(flat_bytes), _) = wd.flat_payload() {
         let dict_row_lens = wd.dict_row_lens().expect("trusted dict row_lens");
-        if range_len >= (dict_count / 4).max(16) {
-            let mut offsets = Vec::new();
-            let _ = unpack_all_offsets(&dict_row_lens, dict_count, &mut offsets);
-            let dict = FlatDictSlice {
-                data: flat_bytes,
-                offsets: &offsets,
-            };
-            return decode_from_flat_dict_slice(dict, ids, range, out);
-        }
         return decode_whole_dict_sparse_range(ids, range, out, |id, dst| {
             let (off, len) = dict_row_lens.offset_and_len_at(id as usize);
             let l = len as usize;
@@ -331,15 +330,6 @@ pub(super) fn decode_whole_dictionary_range(
         });
     }
     let dict_page = wd.dict_page();
-    if range_len >= (dict_count / 2).max(16) {
-        let (mut dict_data, mut dict_offsets) = (Vec::new(), Vec::new());
-        PageDecoder::new(dict_page).all(&mut dict_data, &mut dict_offsets);
-        let dict = FlatDictSlice {
-            data: &dict_data,
-            offsets: &dict_offsets,
-        };
-        return decode_from_flat_dict_slice(dict, ids, range, out);
-    }
     decode_whole_dict_sparse_range(ids, range, out, |id, dst| {
         PageDecoder::new(dict_page)
             .row_into(id, dst)

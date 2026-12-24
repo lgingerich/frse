@@ -15,24 +15,6 @@ use crate::util::narrow;
 use crate::util::slop::simd_level;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
-/// Bitmasks selecting the `len` inline payload bytes (bits `32..32 + 8 * len`) of a little-endian
-/// 16-byte German-string view after shifting a 16-byte load left by 32 bits.
-const INLINE_VIEW_MASKS: [u128; 13] = [
-    0x0000_0000_0000_0000_0000_0000_0000_0000,
-    0x0000_0000_0000_0000_0000_00FF_0000_0000,
-    0x0000_0000_0000_0000_0000_FFFF_0000_0000,
-    0x0000_0000_0000_0000_00FF_FFFF_0000_0000,
-    0x0000_0000_0000_0000_FFFF_FFFF_0000_0000,
-    0x0000_0000_0000_00FF_FFFF_FFFF_0000_0000,
-    0x0000_0000_0000_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_0000_00FF_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_0000_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_00FF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0x0000_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-    0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000,
-];
-
 /// Build an inline (`len <= 12`) 16-byte little-endian German-string view on an unpadded tail.
 #[inline(always)]
 pub(super) fn make_inline_view_scalar(bytes: &[u8]) -> u128 {
@@ -54,7 +36,10 @@ pub(super) fn make_inline_view_scalar(bytes: &[u8]) -> u128 {
 pub(super) fn make_inline_view_padded(buf: &[u8], start: usize, len: usize) -> u128 {
     if let Some(chunk16) = buf.get(start..).and_then(|s| s.first_chunk::<16>()) {
         let word = u128::from_le_bytes(*chunk16);
-        u128::from(narrow::<u32, _>(len)) | ((word << 32) & INLINE_VIEW_MASKS[len])
+        // `len <= 12` guarantees `len * 8 <= 96 < 128`, so `((1 << (len * 8)) - 1) << 32` masks
+        // exactly the `len` inline payload bytes at bits `32..32 + 8 * len`.
+        let mask = ((1u128 << (len * 8)) - 1) << 32;
+        u128::from(narrow::<u32, _>(len)) | ((word << 32) & mask)
     } else {
         make_inline_view_scalar(&buf[start..start + len])
     }
@@ -225,6 +210,36 @@ pub(super) fn decode_framed_targets(
     }
 }
 
+#[inline]
+fn decode_group_cached_targets<S>(
+    (targets, cp): (RowTargets<'_>, &[u8]),
+    mut state: S,
+    mut unpack_group: impl FnMut(&mut S, usize),
+    get_gbuf: impl Fn(&S) -> &GroupLens,
+    (mut fill_prefix, mut fill_suffix): (
+        impl FnMut(&S, usize, usize, &mut [u8]),
+        impl FnMut(&S, usize, usize, &mut [u8]),
+    ),
+) {
+    let mut cached_g = usize::MAX;
+    targets.for_each(|row_idx, dst| {
+        let g = row_idx >> 6;
+        if g != cached_g {
+            unpack_group(&mut state, g);
+            cached_g = g;
+        }
+        let lane = row_idx & 63;
+        decode_framed_row_from_group(
+            cp,
+            get_gbuf(&state),
+            lane,
+            dst,
+            |k, d| fill_prefix(&state, g, k, d),
+            |d| fill_suffix(&state, row_idx, lane, d),
+        );
+    });
+}
+
 pub(super) fn decode_raw_targets(
     cp: &[u8],
     lens: IndexedPackedU32<'_>,
@@ -239,25 +254,22 @@ pub(super) fn decode_raw_targets(
         });
         return;
     }
-    let mut cached_g = usize::MAX;
-    let mut gbuf = GroupLens::new();
-    let mut raw_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
-            let _ = raw_view.unpack_group_offsets(g, lens, plens, &mut gbuf, &mut raw_offs);
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        decode_framed_row_from_group(
-            cp,
-            &gbuf,
-            lane,
-            dst,
-            |k, d| d.copy_from_slice(&raw_view.data[raw_offs[k]..raw_offs[k] + d.len()]),
-            |d| d.copy_from_slice(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]]),
-        );
-    });
+    decode_group_cached_targets(
+        (targets, cp),
+        (GroupLens::new(), [0usize; PACKED_GROUP_SIZE + 1]),
+        |(gbuf, raw_offs), g| {
+            let _ = raw_view.unpack_group_offsets(g, lens, plens, gbuf, raw_offs);
+        },
+        |(gbuf, _)| gbuf,
+        (
+            |(_, raw_offs), _, k, d| {
+                d.copy_from_slice(&raw_view.data[raw_offs[k]..raw_offs[k] + d.len()]);
+            },
+            |(_, raw_offs), _, lane, d| {
+                d.copy_from_slice(&raw_view.data[raw_offs[lane]..raw_offs[lane + 1]]);
+            },
+        ),
+    );
 }
 
 #[inline(always)]
@@ -344,25 +356,18 @@ pub(super) fn decode_radix_targets(
         decode_direct_radix_const_len_gather(ctx, const_len, row_ids, offsets, output);
         return;
     }
-    let mut cached_g = usize::MAX;
-    let mut rbuf = RadixGroupBuf::new();
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
+    decode_group_cached_targets(
+        (targets, ctx.cp),
+        RadixGroupBuf::new(),
+        |rbuf, g| {
             let _ = rbuf.unpack(ctx, g, lens, plens);
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        let base = g * PACKED_GROUP_SIZE;
-        decode_framed_row_from_group(
-            ctx.cp,
-            &rbuf.lens,
-            lane,
-            dst,
-            |k, d| ctx.decode_row_prefix(base + k, rbuf.spans[k], d),
-            |d| ctx.decode_row_prefix(row_idx, rbuf.spans[lane], d),
-        );
-    });
+        },
+        |rbuf| &rbuf.lens,
+        (
+            |rbuf, g, k, d| ctx.decode_row_prefix(g * PACKED_GROUP_SIZE + k, rbuf.spans[k], d),
+            |rbuf, row_idx, lane, d| ctx.decode_row_prefix(row_idx, rbuf.spans[lane], d),
+        ),
+    );
 }
 
 pub(super) fn decode_lz_targets(
@@ -372,29 +377,22 @@ pub(super) fn decode_lz_targets(
     lz_view: RowLzPayloadView<'_>,
     targets: RowTargets<'_>,
 ) {
-    let mut cached_g = usize::MAX;
-    let mut gbuf = GroupLens::new();
-    targets.for_each(|row_idx, dst| {
-        let g = row_idx >> 6;
-        if g != cached_g {
+    decode_group_cached_targets(
+        (targets, cp),
+        GroupLens::new(),
+        |gbuf, g| {
             if let Some(p) = plens {
                 let _ = gbuf.unpack(g, lens, Some(p));
             }
-            cached_g = g;
-        }
-        let lane = row_idx & 63;
-        let base = g * PACKED_GROUP_SIZE;
-        decode_framed_row_from_group(
-            cp,
-            &gbuf,
-            lane,
-            dst,
-            |k, d| {
-                let _ = lz_view.decode_row_prefix(base + k, d);
+        },
+        |gbuf| gbuf,
+        (
+            |_, g, k, d| {
+                let _ = lz_view.decode_row_prefix(g * PACKED_GROUP_SIZE + k, d);
             },
-            |d| lz_view.decode_row(row_idx, d),
-        );
-    });
+            |_, row_idx, _, d| lz_view.decode_row(row_idx, d),
+        ),
+    );
 }
 
 fn decode_framed_targets_symbol(
@@ -409,53 +407,42 @@ fn decode_framed_targets_symbol(
     fp.with_symbol_table(symbol_table, |table| {
         if plens.is_none() {
             targets.for_each(|row_idx, dst| {
-                if dst.is_empty() {
-                    return;
-                }
                 if !cp.is_empty() {
                     let take = cp.len().min(dst.len());
                     dst[..take].copy_from_slice(&cp[..take]);
-                    if dst.len() <= cp.len() {
-                        return;
-                    }
                 }
-                let _ = table.decode_random_access_tokens(
-                    sym_view.stream,
-                    sym_view.tok_span_at(row_idx),
-                    &mut dst[cp.len()..],
-                );
+                if dst.len() > cp.len() {
+                    let _ = table.decode_random_access_tokens(
+                        sym_view.stream,
+                        sym_view.tok_span_at(row_idx),
+                        &mut dst[cp.len()..],
+                    );
+                }
             });
             return;
         }
-        let mut cached_g = usize::MAX;
-        let mut gbuf = GroupLens::new();
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        targets.for_each(|row_idx, dst| {
-            let g = row_idx >> 6;
-            if g != cached_g {
+        decode_group_cached_targets(
+            (targets, cp),
+            (GroupLens::new(), [0usize; PACKED_GROUP_SIZE + 1]),
+            |(gbuf, tok_offs), g| {
                 let _ = gbuf.unpack(g, lens, plens);
-                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                cached_g = g;
-            }
-            let lane = row_idx & 63;
-            decode_framed_row_from_group(
-                cp,
-                &gbuf,
-                lane,
-                dst,
-                |k, d| {
+                let _ = sym_view.unpack_group_tok_offsets(g, tok_offs);
+            },
+            |(gbuf, _)| gbuf,
+            (
+                |(_, tok_offs), _, k, d| {
                     let _ =
                         table.decode_prefix_exact(sym_view.stream, tok_offs[k]..tok_offs[k + 1], d);
                 },
-                |d| {
+                |(_, tok_offs), _, lane, d| {
                     let _ = table.decode_random_access_tokens(
                         sym_view.stream,
                         tok_offs[lane]..tok_offs[lane + 1],
                         d,
                     );
                 },
-            );
-        });
+            ),
+        );
     });
     Ok(())
 }
