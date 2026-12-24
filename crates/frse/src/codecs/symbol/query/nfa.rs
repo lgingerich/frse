@@ -57,86 +57,25 @@ pub(crate) enum U8NfaSimd<S: Simd> {
     },
 }
 
-/// Preloaded 256-bit SIMD Bloom registers for [`U12NfaKind::Bloom`].
-#[derive(Clone, Copy)]
-pub(crate) struct U12BloomRegs<S: Simd> {
-    tbl_lo0: u8x16<S>,
-    tbl_lo1: u8x16<S>,
-    tbl_hi0: u8x16<S>,
-    tbl_hi1: u8x16<S>,
-    bit_lut: u8x16<S>,
-    mask_7: u8x16<S>,
-}
-
-/// Preloaded `fearless_simd` anchor-symbol predicate for `U12` [`NfaFilter`] scans when
+/// Preloaded `fearless_simd` anchor-symbol matcher for `U12` [`NfaFilter`] scans when
 /// `state == 0`.
+///
+/// Built once per page scan inside `dispatch!` and reused across every group and row.
 #[derive(Clone, Copy)]
-pub(super) enum U12NfaKind<S: Simd> {
+pub(crate) enum U12NfaSimd<S: Simd> {
     /// Zero anchor symbols (`no_start_symbols == true`): never matches from `state == 0`.
     Empty,
     /// Single anchor symbol (`1` `u16x8::simd_eq` per 8 unpacked tokens).
     One(u16x8<S>),
     /// Two to four anchor symbols (padded with repeats; `4` `u16x8::simd_eq` + `3` ORs per 8 tokens).
     Four(u16x8<S>, u16x8<S>, u16x8<S>, u16x8<S>),
-    /// Two-projection 256-bit SIMD Bloom filter (`code & 0xFF` and `code >> 4`) over 16 in-flight
-    /// `U12` tokens at a time. Used only when `pop_lo * pop_hi <= U12_BLOOM_MAX_PRODUCT`.
-    Bloom(U12BloomRegs<S>),
-    /// Too many anchors for the 2-projection Bloom filter; 8-way unrolled `start_flags`
-    /// OR-reduction directly over paired `U12` tokens (zero stack tile).
+    /// More than 4 anchors: 8-way unrolled `start_flags` OR-reduction directly over paired `U12`
+    /// tokens (zero stack tile).
     Scalar,
-}
-
-/// Preloaded `fearless_simd` anchor-symbol matcher for `U12` [`NfaFilter`] scans when `state == 0`.
-///
-/// Built once per page scan inside `dispatch!` and reused across every group and row.
-#[derive(Clone, Copy)]
-pub(crate) struct U12NfaSimd<S: Simd> {
-    pub(super) kind: U12NfaKind<S>,
 }
 
 #[cfg(test)]
 pub(super) const U12_TILE_TOKENS: usize = 64;
-
-/// Tier-specialized constants for unpacking 8 even-aligned `U12` tokens (12 bytes) directly into a
-/// `& (N - 1)` masked `u16x8<S>` register without a stack tile buffer.
-#[derive(Clone, Copy)]
-struct U12TierUnpack<S: Simd> {
-    shuf: u8x16<S>,
-    even_mask: u16x8<S>,
-    odd_mask: u16x8<S>,
-}
-
-impl<S: Simd> U12TierUnpack<S> {
-    #[inline(always)]
-    fn new(simd: S) -> Self {
-        const U12_SHUF: [u8; 16] = [0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11];
-        let m: u16 = narrow(SYMBOLS_MAX - 1);
-        let even_mask = [m, 0, m, 0, m, 0, m, 0];
-        let odd_mask = [0, m, 0, m, 0, m, 0, m];
-        Self {
-            shuf: u8x16::from_slice(simd, &U12_SHUF),
-            even_mask: u16x8::from_slice(simd, &even_mask),
-            odd_mask: u16x8::from_slice(simd, &odd_mask),
-        }
-    }
-
-    /// Unpack 8 even-aligned `U12` tokens from a 16-byte load (`chunk[0..12]` used) into a masked
-    /// `u16x8<S>` (`< N`).
-    #[inline(always)]
-    fn unpack8(self, simd: S, chunk: &[u8; 16]) -> u16x8<S> {
-        // Duplicate the middle byte of each 3-byte pair into two u16 lanes so even 12-bit codes
-        // sit at bits 0..12 and odd codes sit at bits 4..16.
-        let words: u16x8<S> = u8x16::from_slice(simd, chunk)
-            .swizzle_dyn(self.shuf)
-            .bitcast();
-        (words & self.even_mask) | ((words >> 4) & self.odd_mask)
-    }
-}
-
-/// Maximum `popcount(bloom_lo) * popcount(bloom_hi)` for [`U12NfaKind::Bloom`]:
-/// `512 / 65536 = 0.78%` per-token pass rate -> `>= 88%` of 16-token chunks skip with zero scalar
-/// table lookups (`FP_16 = 1 - (1 - 512/65536)^16 = 11.8%`, roughly `<= 22` random anchors).
-pub(super) const U12_BLOOM_MAX_PRODUCT: u32 = 512;
 
 /// Homomorphic compressed-symbol Shift-And NFA for compressed-domain `CONTAINS(needle)`.
 ///
@@ -159,11 +98,8 @@ pub(crate) struct NfaFilter {
     /// Per-byte bitmask of matching positions in the tracked `<= 16`-byte pattern (used by
     /// [`Self::eval_tail_state`] for `const_prefix` boundary crossings).
     pub(super) char_mask: [u32; 256],
-    /// 256-bit bitset of `code & 0xFF` for anchor symbols (exact for `U8`, low projection for
-    /// `U12`).
+    /// 256-bit exact bitset of anchor symbols for `U8`.
     pub(super) anchor_bloom_lo: [u8; 32],
-    /// 256-bit bitset of `code >> 4` for `U12` anchor symbols (high projection for `U12` Bloom).
-    pub(super) u12_bloom_hi: [u8; 32],
     /// First up to 4 anchor codes (valid when `anchor_count <= 4`).
     pub(super) anchors: [u16; 4],
     /// Number of symbols with `(start_flags[c] & ANCHOR_FLAG) != 0` (`0..=4096`).
@@ -181,8 +117,6 @@ pub(crate) struct NfaFilter {
     /// subsequent rebuilds clear only `symbol_count..prev_populated` instead of zeroing the full
     /// `SYMBOLS_MAX` tail.
     pub(super) populated: u16,
-    /// True when the `U12` 2-projection Bloom filter clears [`U12_BLOOM_MAX_PRODUCT`].
-    pub(super) u12_bloom_eligible: bool,
 }
 
 /// Single-bit lookup table for 16-lane SIMD bitset probes (`bit_lut[i] = 1 << (i & 7)`).
@@ -197,7 +131,6 @@ impl NfaFilter {
             start_flags: Vec::new(),
             char_mask: [0u32; 256],
             anchor_bloom_lo: [0u8; 32],
-            u12_bloom_hi: [0u8; 32],
             anchors: [0u16; 4],
             anchor_count: 0,
             state_mask: 0,
@@ -205,21 +138,18 @@ impl NfaFilter {
             anchor_pos: 0,
             no_start_symbols: false,
             populated: 0,
-            u12_bloom_eligible: false,
         }
     }
 
     pub(super) fn reset_empty(&mut self, char_mask: [u32; 256]) {
         self.char_mask = char_mask;
         self.anchor_bloom_lo = [0u8; 32];
-        self.u12_bloom_hi = [0u8; 32];
         self.anchors = [0u16; 4];
         self.anchor_count = 0;
         self.state_mask = 0;
         self.pattern_len = 0;
         self.anchor_pos = 0;
         self.no_start_symbols = false;
-        self.u12_bloom_eligible = false;
     }
 
     /// Length in bytes of the tracked pattern (`0..=16`).
@@ -269,29 +199,20 @@ impl NfaFilter {
         }
     }
 
-    /// Preload `fearless_simd` anchor-symbol registers and `U12` unpack constants for `U12` scans.
+    /// Preload `fearless_simd` anchor-symbol registers for `U12` scans.
     #[inline(always)]
     #[must_use]
     pub(crate) fn u12_simd<S: Simd>(&self, simd: S) -> U12NfaSimd<S> {
         let splat = |i: usize| u16x8::splat(simd, self.anchors[i]);
-        let kind = match self.anchor_count {
-            0 => U12NfaKind::Empty,
-            1 => U12NfaKind::One(splat(0)),
+        match self.anchor_count {
+            0 => U12NfaSimd::Empty,
+            1 => U12NfaSimd::One(splat(0)),
             2..=4 => {
                 let n = usize::from(self.anchor_count);
-                U12NfaKind::Four(splat(0), splat(1), splat(2.min(n - 1)), splat(n - 1))
+                U12NfaSimd::Four(splat(0), splat(1), splat(2.min(n - 1)), splat(n - 1))
             }
-            _ if self.u12_bloom_eligible => U12NfaKind::Bloom(U12BloomRegs {
-                tbl_lo0: u8x16::from_slice(simd, &self.anchor_bloom_lo[0..16]),
-                tbl_lo1: u8x16::from_slice(simd, &self.anchor_bloom_lo[16..32]),
-                tbl_hi0: u8x16::from_slice(simd, &self.u12_bloom_hi[0..16]),
-                tbl_hi1: u8x16::from_slice(simd, &self.u12_bloom_hi[16..32]),
-                bit_lut: u8x16::from_slice(simd, &BIT_LUT),
-                mask_7: u8x16::splat(simd, 7),
-            }),
-            _ => U12NfaKind::Scalar,
-        };
-        U12NfaSimd { kind }
+            _ => U12NfaSimd::Scalar,
+        }
     }
 
     /// Advance the Shift-And NFA byte-by-byte through `prefix` starting from state `0`, returning
@@ -394,7 +315,7 @@ impl NfaFilter {
 
     /// Verify every candidate anchor bit set in `bits` (relative to `tok_base`).
     #[inline(always)]
-    fn verify_bits<const IS_U8: bool, const N: usize, const CHECK_FLAG: bool>(
+    fn verify_bits<const IS_U8: bool, const N: usize>(
         &self,
         tables: (&[u64; N], &[u8; N]),
         payload: &[u8],
@@ -402,16 +323,12 @@ impl NfaFilter {
         tok_base: usize,
         mut bits: u64,
     ) -> Option<usize> {
-        let start_flags = tables.1;
         while bits != 0 {
             let tz = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let ti = tok_base + tz;
             let code = Self::read_tok::<IS_U8, N>(payload, ti);
-            if (!CHECK_FLAG || (start_flags[code] & ANCHOR_FLAG) != 0)
-                && let Some(hit) =
-                    self.verify_anchor::<IS_U8, N>(tables, payload, bounds, (ti, code))
-            {
+            if let Some(hit) = self.verify_anchor::<IS_U8, N>(tables, payload, bounds, (ti, code)) {
                 return Some(hit);
             }
         }
@@ -439,8 +356,7 @@ impl NfaFilter {
                 continue;
             }
             let bits = (m0.to_bitmask() & 0xFFFF) | ((m1.to_bitmask() & 0xFFFF) << 16);
-            if let Some(hit) =
-                self.verify_bits::<true, 256, false>(tables, compressed, bounds, pos, bits)
+            if let Some(hit) = self.verify_bits::<true, 256>(tables, compressed, bounds, pos, bits)
             {
                 return Some(hit);
             }
@@ -449,7 +365,7 @@ impl NfaFilter {
         if pos + 16 <= len {
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[pos..pos + 16]));
             if m0.any_true()
-                && let Some(hit) = self.verify_bits::<true, 256, false>(
+                && let Some(hit) = self.verify_bits::<true, 256>(
                     tables,
                     compressed,
                     bounds,
@@ -468,8 +384,8 @@ impl NfaFilter {
             let m0 = anchor_mask(u8x16::from_slice(simd, &compressed[tail_start..len]));
             if m0.any_true() {
                 let bits = (m0.to_bitmask() & 0xFFFF) & (u64::MAX << skip);
-                if let Some(hit) = self
-                    .verify_bits::<true, 256, false>(tables, compressed, bounds, tail_start, bits)
+                if let Some(hit) =
+                    self.verify_bits::<true, 256>(tables, compressed, bounds, tail_start, bits)
                 {
                     return Some(hit);
                 }
@@ -757,63 +673,6 @@ impl NfaFilter {
 
     /// Direct-register SIMD `u16x8` anchor-skip scan over packed `U12` tokens (`1..=4` anchor
     /// codes), unpacking 16 tokens per iteration into two `u16x8` registers with zero stack tile.
-    #[inline(always)]
-    fn scan_u12_stream_eq<S: Simd>(
-        &self,
-        simd: S,
-        tables: (&[u64; SYMBOLS_MAX], &[u8; SYMBOLS_MAX]),
-        payload: &[u8],
-        bounds: (usize, usize),
-        mut anchor_eq: impl FnMut(u16x8<S>) -> mask16x8<S>,
-    ) -> Option<usize> {
-        let unpack = U12TierUnpack::new(simd);
-        let tok_end = bounds.1;
-        let mut tok = match self.align_u12_even(tables, payload, bounds) {
-            Ok(t) => t,
-            Err(hit) => return Some(hit),
-        };
-        let mut byte_off = u12_byte_offset(tok);
-        while tok + 16 <= tok_end {
-            let c0 = payload[byte_off..]
-                .first_chunk::<16>()
-                .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
-            let c1 = payload[byte_off + 12..]
-                .first_chunk::<16>()
-                .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
-            let m0 = anchor_eq(unpack.unpack8(simd, c0));
-            let m1 = anchor_eq(unpack.unpack8(simd, c1));
-            if (m0 | m1).any_true() {
-                let bits = (m0.to_bitmask() & 0xFF) | ((m1.to_bitmask() & 0xFF) << 8);
-                if let Some(hit) = self
-                    .verify_bits::<false, SYMBOLS_MAX, false>(tables, payload, bounds, tok, bits)
-                {
-                    return Some(hit);
-                }
-            }
-            tok += 16;
-            byte_off += 24;
-        }
-        if tok + 8 <= tok_end {
-            let c0 = payload[byte_off..]
-                .first_chunk::<16>()
-                .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
-            let m0 = anchor_eq(unpack.unpack8(simd, c0));
-            if m0.any_true()
-                && let Some(hit) = self.verify_bits::<false, SYMBOLS_MAX, false>(
-                    tables,
-                    payload,
-                    bounds,
-                    tok,
-                    m0.to_bitmask() & 0xFF,
-                )
-            {
-                return Some(hit);
-            }
-            tok += 8;
-        }
-        self.scan_u12_scalar_tail(tables, payload, bounds, tok)
-    }
-
     #[inline(never)]
     fn scan_u12_eq<S: Simd>(
         &self,
@@ -825,25 +684,17 @@ impl NfaFilter {
     ) -> Option<usize> {
         simd.vectorize(
             #[inline(always)]
-            || self.scan_u12_stream_eq(simd, tables, payload, bounds, &mut anchor_eq),
-        )
-    }
-
-    /// Out-of-line direct-register two-projection 256-bit SIMD Bloom anchor-skip scan for `U12`.
-    #[inline(never)]
-    fn scan_u12_bloom<S: Simd>(
-        &self,
-        simd: S,
-        bloom: U12BloomRegs<S>,
-        tables: (&[u64; SYMBOLS_MAX], &[u8; SYMBOLS_MAX]),
-        payload: &[u8],
-        bounds: (usize, usize),
-    ) -> Option<usize> {
-        simd.vectorize(
-            #[inline(always)]
             || {
-                let unpack = U12TierUnpack::new(simd);
-                let zero = u8x16::splat(simd, 0);
+                const U12_SHUF: [u8; 16] = [0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11];
+                let m: u16 = narrow(SYMBOLS_MAX - 1);
+                let shuf = u8x16::from_slice(simd, &U12_SHUF);
+                let even_mask = u16x8::from_slice(simd, &[m, 0, m, 0, m, 0, m, 0]);
+                let odd_mask = u16x8::from_slice(simd, &[0, m, 0, m, 0, m, 0, m]);
+                let unpack8 = |chunk: &[u8; 16]| -> u16x8<S> {
+                    let words: u16x8<S> =
+                        u8x16::from_slice(simd, chunk).swizzle_dyn(shuf).bitcast();
+                    (words & even_mask) | ((words >> 4) & odd_mask)
+                };
                 let tok_end = bounds.1;
                 let mut tok = match self.align_u12_even(tables, payload, bounds) {
                     Ok(t) => t,
@@ -857,28 +708,36 @@ impl NfaFilter {
                     let c1 = payload[byte_off + 12..]
                         .first_chunk::<16>()
                         .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
-                    let (v0, v1) = (unpack.unpack8(simd, c0), unpack.unpack8(simd, c1));
-                    // `narrow` truncates each 12-bit lane to its low 8 bits, yielding
-                    // `code & 0xFF` and `(code >> 4) & 0xFF` for the 2-projection Bloom filter.
-                    let (lo16, hi16) = (v0.narrow(v1), (v0 >> 4).narrow(v1 >> 4));
-                    let b_lo = bloom.tbl_lo0.concat_swizzle_dyn(bloom.tbl_lo1, lo16 >> 3)
-                        & bloom.bit_lut.swizzle_dyn(lo16 & bloom.mask_7);
-                    let b_hi = bloom.tbl_hi0.concat_swizzle_dyn(bloom.tbl_hi1, hi16 >> 3)
-                        & bloom.bit_lut.swizzle_dyn(hi16 & bloom.mask_7);
-                    let cand = (!b_lo.simd_eq(zero)) & (!b_hi.simd_eq(zero));
-                    if cand.any_true()
-                        && let Some(hit) = self.verify_bits::<false, SYMBOLS_MAX, true>(
+                    let m0 = anchor_eq(unpack8(c0));
+                    let m1 = anchor_eq(unpack8(c1));
+                    if (m0 | m1).any_true() {
+                        let bits = (m0.to_bitmask() & 0xFF) | ((m1.to_bitmask() & 0xFF) << 8);
+                        if let Some(hit) = self
+                            .verify_bits::<false, SYMBOLS_MAX>(tables, payload, bounds, tok, bits)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                    tok += 16;
+                    byte_off += 24;
+                }
+                if tok + 8 <= tok_end {
+                    let c0 = payload[byte_off..]
+                        .first_chunk::<16>()
+                        .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 16 bytes");
+                    let m0 = anchor_eq(unpack8(c0));
+                    if m0.any_true()
+                        && let Some(hit) = self.verify_bits::<false, SYMBOLS_MAX>(
                             tables,
                             payload,
                             bounds,
                             tok,
-                            cand.to_bitmask() & 0xFFFF,
+                            m0.to_bitmask() & 0xFF,
                         )
                     {
                         return Some(hit);
                     }
-                    tok += 16;
-                    byte_off += 24;
+                    tok += 8;
                 }
                 self.scan_u12_scalar_tail(tables, payload, bounds, tok)
             },
@@ -985,18 +844,17 @@ impl NfaFilter {
             );
         }
         let bounds = (tile_base, tokens.end);
-        match matcher.kind {
-            U12NfaKind::Empty => None,
-            U12NfaKind::One(s0) => {
+        match *matcher {
+            U12NfaSimd::Empty => None,
+            U12NfaSimd::One(s0) => {
                 self.scan_u12_eq(simd, tables, payload, bounds, move |v| v.simd_eq(s0))
             }
-            U12NfaKind::Four(s0, s1, s2, s3) => {
+            U12NfaSimd::Four(s0, s1, s2, s3) => {
                 self.scan_u12_eq(simd, tables, payload, bounds, move |v| {
                     (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
                 })
             }
-            U12NfaKind::Bloom(bloom) => self.scan_u12_bloom(simd, bloom, tables, payload, bounds),
-            U12NfaKind::Scalar => self.scan_u12_scalar(tables, payload, bounds),
+            U12NfaSimd::Scalar => self.scan_u12_scalar(tables, payload, bounds),
         }
     }
 

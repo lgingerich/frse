@@ -1,4 +1,4 @@
-use super::nfa::{START_MASK, U12_TILE_TOKENS, U12NfaKind};
+use super::nfa::{START_MASK, U12_TILE_TOKENS, U12NfaSimd};
 use proptest::prelude::*;
 
 use super::*;
@@ -676,7 +676,7 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
         (b"abcdefg!ijklmnop", 17, 0),
         (b"abcdefg@ijklmnop", 19, 2),
         (b"abcdefg#ijklmnop", 23, 2),
-        (b"abcdefg%ijklmnop", 33, 3),
+        (b"abcdefg%ijklmnop", 33, 4),
         (b"abcdefg^ijklmnop", last_caret, 4),
     ];
     for (needle, anchor_code, expected_kind) in cases {
@@ -706,12 +706,11 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
             let stream = encode_tokens(SymbolWidth::U12, &codes);
             fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
                 let matcher = nfa.u12_simd(simd);
-                let got_kind = match matcher.kind {
-                    U12NfaKind::One(_) => 0,
-                    U12NfaKind::Four(_, _, _, _) => 2,
-                    U12NfaKind::Bloom(_) => 3,
-                    U12NfaKind::Scalar => 4,
-                    U12NfaKind::Empty => 5,
+                let got_kind = match matcher {
+                    U12NfaSimd::One(_) => 0,
+                    U12NfaSimd::Four(_, _, _, _) => 2,
+                    U12NfaSimd::Scalar => 4,
+                    U12NfaSimd::Empty => 5,
                 };
                 assert_eq!(got_kind, expected_kind, "needle={needle:?}");
                 for start in [0usize, 1] {

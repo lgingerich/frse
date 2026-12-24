@@ -14,7 +14,6 @@ mod tests;
 
 use nfa::{
     ANCHOR_FLAG, EXIT_NONZERO_FLAG, FINISH_FLAG, START_EMIT, START_HIT, START_MASK, START_NONE,
-    U12_BLOOM_MAX_PRODUCT,
 };
 pub(crate) use nfa::{NFA_PATTERN_LEN_MAX, NfaFilter};
 
@@ -44,14 +43,7 @@ pub(crate) fn cmp_bytes_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) 
     if !IGNORE_ASCII_CASE {
         return a.cmp(b);
     }
-    let lcp = lcp_len_case::<true>(a, b);
-    if lcp == a.len() || lcp == b.len() {
-        a.len().cmp(&b.len())
-    } else {
-        a[lcp]
-            .to_ascii_lowercase()
-            .cmp(&b[lcp].to_ascii_lowercase())
-    }
+    cmp_lcp_from::<true>(a, b, 0).0
 }
 
 /// Result of backward suffix matching over a `Delta16` row's suffix tokens.
@@ -297,16 +289,17 @@ const fn lower_bound_verdict(
 }
 
 impl SymbolTable {
-    /// Fill `verdicts[..symbol_count]` across both body phrases and `LongPrefix`es, padding
-    /// unused table slots with `Verdict::Reject`.
+    /// Fill `buffer[..symbol_count]` across both body phrases and `LongPrefix`es, padding unused
+    /// table slots with `default`.
     #[inline(always)]
-    fn fill_verdicts_all<'v>(
+    fn fill_per_symbol<'v, T: Copy>(
         &self,
-        buffer: &'v mut Vec<Verdict>,
-        mut on_phrase: impl FnMut(&[u8]) -> Verdict,
-    ) -> &'v [Verdict] {
+        buffer: &'v mut Vec<T>,
+        default: T,
+        mut on_phrase: impl FnMut(&[u8]) -> T,
+    ) -> &'v [T] {
         buffer.clear();
-        buffer.resize(self.table_capacity(), Verdict::Reject);
+        buffer.resize(self.table_capacity(), default);
         for (symbol_index, slot) in buffer
             .iter_mut()
             .enumerate()
@@ -325,7 +318,7 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        self.fill_verdicts_all(buffer, |phrase| {
+        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
             let is_prefix = phrase.len() <= target.len()
                 && slices_eq_case(phrase, &target[..phrase.len()], ignore_ascii_case);
             verdict_from_match(is_prefix, phrase.len() == target.len())
@@ -340,7 +333,7 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        self.fill_verdicts_all(buffer, |phrase| {
+        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
             let check_len = phrase.len().min(prefix.len());
             verdict_from_match(
                 slices_eq_case(
@@ -361,7 +354,7 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        self.fill_verdicts_all(buffer, |phrase| {
+        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
             let check_len = phrase.len().min(suffix.len());
             verdict_from_match(
                 slices_eq_case(
@@ -385,7 +378,7 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         let bound_len = bound.len();
-        self.fill_verdicts_all(buffer, |phrase| {
+        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
             let check_len = phrase.len().min(bound_len);
             let order = phrase[..check_len].cmp(&bound[..check_len]);
             if is_upper {
@@ -405,14 +398,7 @@ impl SymbolTable {
         (upper, upper_incl): (&[u8], bool),
         buffer: &'v mut Vec<BetweenVerdict>,
     ) -> &'v [BetweenVerdict] {
-        buffer.clear();
-        buffer.resize(self.table_capacity(), BetweenVerdict::Reject);
-        for (symbol_index, slot) in buffer
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count()))
-        {
-            let phrase = self.any_phrase(symbol_index);
+        self.fill_per_symbol(buffer, BetweenVerdict::Reject, |phrase| {
             let lo_check = phrase.len().min(lower.len());
             let lo_v = lower_bound_verdict(
                 phrase[..lo_check].cmp(&lower[..lo_check]),
@@ -421,7 +407,7 @@ impl SymbolTable {
                 lower_incl,
             );
             if lo_v == Verdict::Reject {
-                continue;
+                return BetweenVerdict::Reject;
             }
             let hi_check = phrase.len().min(upper.len());
             let hi_v = upper_bound_verdict(
@@ -430,15 +416,14 @@ impl SymbolTable {
                 upper.len(),
                 upper_incl,
             );
-            *slot = match (lo_v, hi_v) {
+            match (lo_v, hi_v) {
                 (Verdict::Reject, _) | (_, Verdict::Reject) => BetweenVerdict::Reject,
                 (Verdict::Accept, Verdict::Accept) => BetweenVerdict::Accept,
                 (Verdict::Undecided, Verdict::Accept) => BetweenVerdict::CheckLower,
                 (Verdict::Accept, Verdict::Undecided) => BetweenVerdict::CheckUpper,
                 (Verdict::Undecided, Verdict::Undecided) => BetweenVerdict::CheckBoth,
-            };
-        }
-        buffer
+            }
+        })
     }
 
     /// Select the rarest [`NFA_PATTERN_LEN_MAX`]-byte window of `needle` (preferring windows absent
@@ -489,13 +474,10 @@ impl SymbolTable {
         let mut best_key = (true, u32::MAX, u32::MAX);
         for off in offsets {
             let cand = &needle[off..off + win];
-            let in_cp = !cp.is_empty() && {
-                if ignore_ascii_case {
-                    cp.windows(win).any(|w| w.eq_ignore_ascii_case(cand))
-                } else {
-                    cp.windows(win).any(|w| w == cand)
-                }
-            };
+            let in_cp = !cp.is_empty()
+                && cp
+                    .windows(win)
+                    .any(|w| slices_eq_case(w, cand, ignore_ascii_case));
             let mut min_f = u32::MAX;
             let mut sum_f = 0u32;
             for &b in cand {
@@ -525,7 +507,7 @@ impl SymbolTable {
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
         let entries = &*affixes.0;
-        self.fill_verdicts_all(buffer, |phrase| {
+        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
             let key = if IS_SUFFIX {
                 rev_tail_be_case::<IGNORE_ASCII_CASE>(phrase)
             } else {
@@ -546,25 +528,17 @@ impl SymbolTable {
         target: &[u8],
         buffer: &'v mut Vec<u8>,
     ) -> &'v [u8] {
-        buffer.clear();
-        buffer.resize(self.table_capacity(), TOK0_LCP_UNDECIDED);
         let tlen = target.len();
-        for (sym, slot) in buffer
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count()))
-        {
-            let phrase = self.any_phrase(sym);
+        self.fill_per_symbol(buffer, TOK0_LCP_UNDECIDED, |phrase| {
             let lcp = lcp_len_case::<IGNORE_ASCII_CASE>(phrase, target);
-            *slot = if lcp == tlen {
+            if lcp == tlen {
                 TOK0_LCP_MATCHED
             } else if lcp < phrase.len() && lcp < usize::from(TOK0_LCP_MATCHED) {
                 narrow(lcp)
             } else {
                 TOK0_LCP_UNDECIDED
-            };
-        }
-        buffer
+            }
+        })
     }
 
     /// Build per-symbol first-token `(Ordering, lcp)` table for O(1) `Delta16 + Symbol` range scans.
@@ -578,19 +552,12 @@ impl SymbolTable {
         bound: &[u8],
         buffer: &'v mut Vec<u8>,
     ) -> &'v [u8] {
-        buffer.clear();
-        buffer.resize(self.table_capacity(), TOK0_ORD_UNDECIDED);
         let blen = bound.len();
         let max_lcp = usize::from(TOK0_ORD_GT_BASE);
-        for (sym, slot) in buffer
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count()))
-        {
-            let phrase = self.any_phrase(sym);
+        self.fill_per_symbol(buffer, TOK0_ORD_UNDECIDED, |phrase| {
             let check = phrase.len().min(blen);
             let lcp = lcp_len(&phrase[..check], &bound[..check]);
-            *slot = if lcp < check {
+            if lcp < check {
                 if lcp < max_lcp {
                     let lcp_u8: u8 = narrow(lcp);
                     if phrase[lcp] < bound[lcp] {
@@ -602,13 +569,11 @@ impl SymbolTable {
                     TOK0_ORD_UNDECIDED
                 }
             } else if phrase.len() > blen && blen < max_lcp {
-                let blen_u8: u8 = narrow(blen);
-                TOK0_ORD_GT_BASE + blen_u8
+                TOK0_ORD_GT_BASE + narrow::<u8, _>(blen)
             } else {
                 TOK0_ORD_UNDECIDED
-            };
-        }
-        buffer
+            }
+        })
     }
 
     /// Build per-symbol first-token maximum-LCP table against sorted `sorted_needles` for O(1)
@@ -623,25 +588,19 @@ impl SymbolTable {
         sorted_needles: &[&[u8]],
         buffer: &'v mut Vec<u8>,
     ) -> &'v [u8] {
-        buffer.clear();
-        buffer.resize(self.table_capacity(), TOK0_LCP_UNDECIDED);
         if sorted_needles.is_empty() {
+            buffer.clear();
+            buffer.resize(self.table_capacity(), TOK0_LCP_UNDECIDED);
             return buffer;
         }
-        for (sym, slot) in buffer
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(self.symbol_count()))
-        {
-            let phrase = self.any_phrase(sym);
+        self.fill_per_symbol(buffer, TOK0_LCP_UNDECIDED, |phrase| {
             let (max_lcp, _) = max_lcp_in_sorted::<IGNORE_ASCII_CASE>(phrase, sorted_needles);
-            *slot = if max_lcp < phrase.len() && max_lcp < usize::from(TOK0_LCP_UNDECIDED) {
+            if max_lcp < phrase.len() && max_lcp < usize::from(TOK0_LCP_UNDECIDED) {
                 narrow(max_lcp)
             } else {
                 TOK0_LCP_UNDECIDED
-            };
-        }
-        buffer
+            }
+        })
     }
 
     /// Build a homomorphic compressed-symbol Shift-And NFA for compressed-domain
@@ -730,18 +689,16 @@ impl SymbolTable {
             &active_covers[..active_count],
             pattern_len,
             (&pos_counts, &pos_weights),
-            (any_start_symbol, self.width == SymbolWidth::U8),
+            any_start_symbol,
         );
         out.char_mask = char_mask;
         out.anchor_bloom_lo = anchors_info.bloom_lo;
-        out.u12_bloom_hi = anchors_info.bloom_hi;
         out.anchors = anchors_info.anchors;
         out.anchor_count = anchors_info.anchor_count;
         out.state_mask = state_mask;
         out.pattern_len = narrow(pattern_len);
         out.anchor_pos = anchors_info.anchor_pos;
         out.no_start_symbols = !any_start_symbol || anchors_info.min_count == 0;
-        out.u12_bloom_eligible = anchors_info.u12_bloom_eligible;
     }
 }
 
@@ -766,10 +723,8 @@ struct NfaAnchorsInfo {
     anchor_pos: u8,
     min_count: u16,
     bloom_lo: [u8; 32],
-    bloom_hi: [u8; 32],
     anchors: [u16; 4],
     anchor_count: u16,
-    u12_bloom_eligible: bool,
 }
 
 fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
@@ -786,13 +741,13 @@ fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
 }
 
 /// Select the rarest pattern byte position across the dictionary and mark `ANCHOR_FLAG` in
-/// `start_flags`, populating small-anchor codes and 256-bit SIMD bitset/Bloom projections.
+/// `start_flags`, populating small-anchor codes and the 256-bit `U8` SIMD anchor bitset.
 fn populate_nfa_anchors(
     start_flags: &mut [u8],
     active_covers: &[(u16, u16)],
     pattern_len: usize,
     (pos_counts, pos_weights): (&[u16; NFA_PATTERN_LEN_MAX], &[u32; NFA_PATTERN_LEN_MAX]),
-    (any_start_symbol, is_u8): (bool, bool),
+    any_start_symbol: bool,
 ) -> NfaAnchorsInfo {
     let mut anchor_pos = 0usize;
     let mut min_count = u16::MAX;
@@ -804,15 +759,8 @@ fn populate_nfa_anchors(
             anchor_pos = k;
             break;
         }
-        // Preserve SIMD tier priority (exact `<= 4`, Bloom `<= 22`, scalar `> 22`) so Zipf
-        // weighting never demotes a SIMD-eligible anchor into scalar tile scanning.
-        let tier = if count <= 4 {
-            0u8
-        } else if !is_u8 && count <= 22 {
-            1u8
-        } else {
-            2u8
-        };
+        // Prefer exact SIMD tiers (`<= 4` anchors) over scalar/bitset scanning.
+        let tier = u8::from(count > 4);
         let key = (tier, pos_weights[k], count);
         if key < best_key {
             best_key = key;
@@ -822,7 +770,6 @@ fn populate_nfa_anchors(
     }
     let anchor_bit = 1u16 << anchor_pos;
     let mut bloom_lo = [0u8; 32];
-    let mut bloom_hi = [0u8; 32];
     let mut anchors = [0u16; 4];
     let mut anchor_count = 0u16;
     if any_start_symbol && min_count > 0 {
@@ -837,28 +784,15 @@ fn populate_nfa_anchors(
                 anchor_count += 1;
                 let lo = symbol_index & 0xFF;
                 bloom_lo[lo >> 3] |= 1u8 << (lo & 7);
-                if !is_u8 {
-                    let hi = (symbol_index >> 4) & 0xFF;
-                    bloom_hi[hi >> 3] |= 1u8 << (hi & 7);
-                }
             }
         }
     }
-    let u12_bloom_eligible = if !is_u8 && anchor_count > 4 {
-        let pop_lo: u32 = bloom_lo.iter().map(|b| b.count_ones()).sum();
-        let pop_hi: u32 = bloom_hi.iter().map(|b| b.count_ones()).sum();
-        pop_lo * pop_hi <= U12_BLOOM_MAX_PRODUCT
-    } else {
-        false
-    };
     NfaAnchorsInfo {
         anchor_pos: narrow(anchor_pos),
         min_count,
         bloom_lo,
-        bloom_hi,
         anchors,
         anchor_count,
-        u12_bloom_eligible,
     }
 }
 
