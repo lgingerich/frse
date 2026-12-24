@@ -109,12 +109,12 @@ fn post_cp_body(
     } else {
         0
     };
-    let est_nonempty_rows = sample.estimated_nonempty_rows();
+    let est_nonempty_rows = sample.scale_valid(sample.sampled_nonempty_count);
     if cp_len > 0 {
         (
             cp_len,
             target_raw_bytes.saturating_sub(est_nonempty_rows.saturating_mul(cp_len)),
-            sample.estimated_nonempty_body_rows(),
+            sample.scale_valid(sample.post.sampled_nonempty_body_rows),
         )
     } else {
         (0, target_raw_bytes, est_nonempty_rows)
@@ -247,8 +247,7 @@ fn estimate_framed_algebraic_floor(
         let leaders = est_nonempty_body_rows.div_ceil(DELTA16_GROUP_SIZE);
         let leader_bytes =
             (leaders as f64) * (body_bytes as f64) / (est_nonempty_body_rows.max(1) as f64);
-        let d16_saved_full = (body_bytes as f64) * (sample.post.delta16_saved_bytes as f64)
-            / (sample.post.sampled_body_bytes as f64);
+        let d16_saved_full = d16_saved_bytes_full(sample, body_bytes);
         let d16_res_bytes = ((body_bytes as f64) - d16_saved_full).max(leader_bytes);
         let d16_zero_full = (est_nonempty_body_rows as f64)
             * (sample.post.delta16_zero_suffix_rows as f64)
@@ -284,6 +283,12 @@ fn estimate_framed_algebraic_floor(
         f64::INFINITY
     };
     w_framed_direct.min(w_framed_delta16).min(w_framed_raw)
+}
+
+#[inline]
+fn d16_saved_bytes_full(sample: &AnchorSample<'_>, body_bytes: usize) -> f64 {
+    (body_bytes as f64) * (sample.post.delta16_saved_bytes as f64)
+        / (sample.post.sampled_body_bytes as f64)
 }
 
 /// Tier-0 algebraic decision: select `WholeDictionary` iff cardinality and unique bytes stay
@@ -438,8 +443,7 @@ fn should_pick_delta16_tier2(
         0.0,
         false,
     );
-    let d16_saved_full = (body_bytes as f64) * (sample.post.delta16_saved_bytes as f64)
-        / (sample.post.sampled_body_bytes as f64);
+    let d16_saved_full = d16_saved_bytes_full(sample, body_bytes);
     let d16_plen_wire = sample.post.delta16_plen_wire_scaled as f64;
     let est_split_rows = (est_nonempty_body_rows as f64) * (sample.post.delta16_split_rows as f64)
         / (sample.post.sampled_nonempty_body_rows.max(1) as f64);

@@ -496,17 +496,9 @@ impl FramedLayout {
     #[inline(always)]
     #[must_use]
     pub(super) const fn raw_has_group_offsets(self) -> bool {
-        match self.residuals {
-            ResidualLayout::Raw { payload } => {
-                self.header.has_const_prefix()
-                    && (self.header.has_nulls() || self.header.const_prefix_allows_empty())
-                    && !payload.is_empty()
-            }
-            ResidualLayout::Empty
-            | ResidualLayout::Symbol { .. }
-            | ResidualLayout::Radix { .. }
-            | ResidualLayout::RowLz { .. } => false,
-        }
+        matches!(self.residuals, ResidualLayout::Raw { payload } if !payload.is_empty())
+            && self.header.has_const_prefix()
+            && (self.header.has_nulls() || self.header.const_prefix_allows_empty())
     }
 
     /// Fixed per-block wire overhead in bytes (header/directory, optional checksum, constant
@@ -669,6 +661,16 @@ const fn is_radix_mode(mode: ResidualMode) -> bool {
     )
 }
 
+fn check_min_len(bytes: &[u8], expected: usize) -> Result<(), FrseError> {
+    if bytes.len() < expected {
+        return Err(FrseError::Truncated {
+            expected: expected as u64,
+            actual: bytes.len() as u64,
+        });
+    }
+    Ok(())
+}
+
 fn parse_header_and_dir(
     bytes: &[u8],
 ) -> Result<(BlockHeader, [SectionSpan; SECTION_SLOTS]), FrseError> {
@@ -677,22 +679,11 @@ fn parse_header_and_dir(
             detail: "wire block exceeds 4 GiB limit",
         });
     }
-    if bytes.len() < WIRE_HEADER_LEN {
-        return Err(FrseError::Truncated {
-            expected: WIRE_HEADER_LEN as u64,
-            actual: bytes.len() as u64,
-        });
-    }
+    check_min_len(bytes, WIRE_HEADER_LEN)?;
     let header = parse_header(bytes)?;
     let hdr_dir_len = header.header_and_dir_bytes();
     let checksum_len = header.checksum_bytes();
-    let min_len = hdr_dir_len + checksum_len;
-    if bytes.len() < min_len {
-        return Err(FrseError::Truncated {
-            expected: min_len as u64,
-            actual: bytes.len() as u64,
-        });
-    }
+    check_min_len(bytes, hdr_dir_len + checksum_len)?;
     let body_len: u32 = narrow(bytes.len() - checksum_len);
     let dir = parse_and_validate_dir(bytes, header.section_mask, narrow(hdr_dir_len), body_len)?;
     Ok((header, dir))
@@ -823,8 +814,10 @@ fn expected_section_masks(header: BlockHeader) -> Result<(u8, u8), FrseError> {
     const fn bit(slot: usize) -> u8 {
         1u8 << slot
     }
-    let has_validity = header.has_nulls() && !header.all_null();
-    let val_bit = if has_validity { bit(SLOT_VALIDITY) } else { 0 };
+    fn bit_if(cond: bool, slot: usize) -> u8 {
+        u8::from(cond) << slot
+    }
+    let val_bit = bit_if(header.has_nulls() && !header.all_null(), SLOT_VALIDITY);
     if header.is_constant() {
         let m = val_bit | bit(SLOT_CONST_PREFIX);
         return Ok((m, m));
@@ -843,32 +836,19 @@ fn expected_section_masks(header: BlockHeader) -> Result<(u8, u8), FrseError> {
         "empty or all-null block cannot carry const_prefix or Delta16",
     )?;
     let has_rows = header.num_rows > 0;
-    let res_bit = if has_rows { bit(SLOT_RESIDUALS) } else { 0 };
+    let res_bit = bit_if(has_rows, SLOT_RESIDUALS);
     let mut req = val_bit
-        | if header.has_const_prefix() {
-            bit(SLOT_CONST_PREFIX)
-        } else {
-            0
-        }
-        | if header.anchor_mode == AnchorMode::Delta16 {
-            bit(SLOT_AUX)
-        } else {
-            0
-        }
-        | if has_rows { bit(SLOT_ROW_LENS) } else { 0 };
+        | bit_if(header.has_const_prefix(), SLOT_CONST_PREFIX)
+        | bit_if(header.anchor_mode == AnchorMode::Delta16, SLOT_AUX)
+        | bit_if(has_rows, SLOT_ROW_LENS);
     let mut opt = 0u8;
     match header.residual_mode {
         ResidualMode::Empty => {}
         ResidualMode::Raw => opt |= res_bit,
         ResidualMode::Symbol => req |= bit(SLOT_SYMBOL_TABLE) | res_bit,
         ResidualMode::Radix64 | ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 => {
-            req |= bit(SLOT_RADIX_META)
-                | res_bit
-                | if header.has_exceptions() {
-                    bit(SLOT_EXCEPTIONS)
-                } else {
-                    0
-                };
+            req |=
+                bit(SLOT_RADIX_META) | res_bit | bit_if(header.has_exceptions(), SLOT_EXCEPTIONS);
         }
         ResidualMode::RowLz => req |= res_bit,
     }

@@ -55,22 +55,20 @@ pub(super) fn open<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<FrsePage
 }
 
 fn validate_validity_section(page: FrsePage<'_>) -> Result<(), FrseError> {
-    let Some(span) = page.layout.validity() else {
+    let Some(section) = page.layout.validity().map(|span| span.slice(page.bytes)) else {
         return Ok(());
     };
-    let section = span.slice(page.bytes);
     if page.layout.header().folded_validity() {
         let _ = FoldedValidityView::validate(section, page.row_count())?;
         return Ok(());
     }
-    let bitmap = section;
     let num_rows = page.row_count() as usize;
     let rem_bits = num_rows & 7;
     FrseError::ensure_corrupt(
-        rem_bits == 0 || (bitmap[bitmap.len() - 1] >> rem_bits) == 0,
+        rem_bits == 0 || (section[section.len() - 1] >> rem_bits) == 0,
         "validity bitmap has non-zero trailing padding bits",
     )?;
-    let ones: usize = bitmap.iter().map(|&b| b.count_ones() as usize).sum();
+    let ones: usize = section.iter().map(|&b| b.count_ones() as usize).sum();
     FrseError::ensure_corrupt(
         ones != 0,
         "all-null block must set FLAG_ALL_NULL without validity bitmap",
@@ -464,7 +462,18 @@ impl<'a> ValidatedFramed<'a> {
                         .exceptions
                         .and_then(|ex| ex.get(narrow(group_start + lane)))
                     {
-                        validate_radix_exception_row(is_valid, raw_exc, res_len, check_ascii)?;
+                        FrseError::ensure_corrupt(
+                            is_valid,
+                            "radix exception references a NULL row",
+                        )?;
+                        FrseError::ensure_corrupt(
+                            res_len != 0 && raw_exc.len() == res_len,
+                            "radix exception byte length does not match row residual length",
+                        )?;
+                        FrseError::ensure_corrupt(
+                            !check_ascii || raw_exc.is_ascii(),
+                            "all_ascii flag set with non-ASCII radix exception",
+                        )?;
                         validated_exceptions += 1;
                     } else if is_valid && res_len != 0 {
                         saw_clean_row = true;
@@ -632,27 +641,6 @@ fn validate_radix_clean_row(
     )?;
     *running_packed = packed_end;
     Ok(())
-}
-
-fn validate_radix_exception_row(
-    is_valid: bool,
-    raw_exc: &[u8],
-    res_len: usize,
-    check_ascii: bool,
-) -> Result<(), FrseError> {
-    FrseError::ensure_corrupt(is_valid, "radix exception references a NULL row")?;
-    FrseError::ensure_corrupt(
-        res_len != 0 && !raw_exc.is_empty(),
-        "radix exception cannot reference an empty residual",
-    )?;
-    FrseError::ensure_corrupt(
-        raw_exc.len() == res_len,
-        "radix exception byte length does not match row residual length",
-    )?;
-    FrseError::ensure_corrupt(
-        !check_ascii || raw_exc.is_ascii(),
-        "all_ascii flag set with non-ASCII radix exception",
-    )
 }
 
 fn finish_radix_validation(

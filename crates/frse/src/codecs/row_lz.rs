@@ -210,7 +210,7 @@ impl<'a> RowLzPayloadView<'a> {
 // Preset Dictionary Builder (Two-Occurrence Bidirectional Exact Substring Miner)
 // ================================================================================================
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct SeedSlot {
     fp: u32,
     count: u16,
@@ -218,17 +218,6 @@ struct SeedSlot {
     pos_a: u16,
     row_b: u16,
     pos_b: u16,
-}
-
-impl SeedSlot {
-    const EMPTY: Self = Self {
-        fp: 0,
-        count: 0,
-        row_a: 0,
-        pos_a: 0,
-        row_b: 0,
-        pos_b: 0,
-    };
 }
 
 fn collect_dict_sample<'a>(rows: &dyn RowSource<'a>) -> Vec<&'a [u8]> {
@@ -270,9 +259,9 @@ fn extend_seed_pair<'a>(a: &'a [u8], pos_a: usize, b: &'a [u8], pos_b: usize) ->
 
 fn mine_hot_seeds(sample: &[&[u8]], table: &mut Vec<SeedSlot>) -> Vec<SeedSlot> {
     if table.len() != SEED_SIZE {
-        table.resize(SEED_SIZE, SeedSlot::EMPTY);
+        table.resize(SEED_SIZE, SeedSlot::default());
     }
-    table.fill(SeedSlot::EMPTY);
+    table.fill(SeedSlot::default());
     for (ri, &row) in sample.iter().enumerate() {
         let mut p = 0usize;
         while p + 6 <= row.len() {
@@ -410,14 +399,10 @@ fn is_covered_in_dict(scratch_dict: &[u8], dict_ht: &[[u16; 2]], snippet: &[u8])
 // Fast 2-Way Dual-Hash LZ4 Row Encoder (O(1) Per-Row Reset, Zero-Alloc Per Row)
 // ================================================================================================
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct RowSlot {
     epoch: u32,
     pos: u32,
-}
-
-impl RowSlot {
-    const EMPTY: Self = Self { epoch: 0, pos: 0 };
 }
 
 /// Caller-owned reusable workspace & encoder for `RowLz` preset dictionary mining and row
@@ -437,7 +422,7 @@ impl RowLzScratch {
     pub(crate) fn new() -> Self {
         Self {
             dict_ht: vec![[0u16; 2]; DICT_HASH_SIZE],
-            row_ht: vec![[RowSlot::EMPTY; 2]; ROW_HASH_SIZE],
+            row_ht: vec![[RowSlot::default(); 2]; ROW_HASH_SIZE],
             seed_table: Vec::new(),
             dict_buf: Vec::new(),
             epoch: 0,
@@ -482,7 +467,7 @@ impl RowLzScratch {
     #[inline]
     fn next_row_epoch(&mut self) -> u32 {
         if self.epoch == u32::MAX {
-            self.row_ht.fill([RowSlot::EMPTY; 2]);
+            self.row_ht.fill([RowSlot::default(); 2]);
             self.epoch = 1;
         } else {
             self.epoch += 1;

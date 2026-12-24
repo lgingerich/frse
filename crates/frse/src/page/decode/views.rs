@@ -184,24 +184,20 @@ impl ViewsOut<'_> {
     #[inline(always)]
     fn check_tile_capacity(&self, write_off: usize, tile_bytes: usize) -> Result<usize, FrseError> {
         let dst_off = if self.inline_scratch { 0 } else { write_off };
-        if tile_bytes > self.exact_len as usize - write_off
-            || dst_off + tile_bytes + SIMD_SLOP > self.output.len()
-        {
-            return Err(FrseError::CorruptBlock {
-                detail: "decoded view tile length exceeds output buffer",
-            });
-        }
+        FrseError::ensure_corrupt(
+            tile_bytes <= self.exact_len as usize - write_off
+                && dst_off + tile_bytes + SIMD_SLOP <= self.output.len(),
+            "decoded view tile length exceeds output buffer",
+        )?;
         Ok(dst_off)
     }
 
     #[inline(always)]
     fn check_exact(&self, write_off: usize) -> Result<(), FrseError> {
-        if write_off != self.exact_len as usize {
-            return Err(FrseError::CorruptBlock {
-                detail: "decoded view byte length does not match range byte length",
-            });
-        }
-        Ok(())
+        FrseError::ensure_corrupt(
+            write_off == self.exact_len as usize,
+            "decoded view byte length does not match range byte length",
+        )
     }
 }
 
@@ -313,6 +309,15 @@ fn build_flat_dict_views(
     Ok(has_outlined)
 }
 
+#[inline(always)]
+fn dict_view_mask(dict_views: &[u128]) -> usize {
+    assert!(
+        dict_views.len().is_power_of_two(),
+        "dict_views length must be a power of two for bitmask indexing"
+    );
+    dict_views.len() - 1
+}
+
 /// Gather German-string views for `range` from power-of-two-padded `dict_views`.
 #[inline]
 fn gather_dict_views_range(
@@ -321,11 +326,7 @@ fn gather_dict_views_range(
     range: Range<usize>,
     out_views: &mut Vec<u128>,
 ) {
-    assert!(
-        dict_views.len().is_power_of_two(),
-        "dict_views length must be a power of two for bitmask indexing"
-    );
-    let mask = dict_views.len() - 1;
+    let mask = dict_view_mask(dict_views);
     ids.for_each_range_runs(range, |run| match run {
         IdRangeRun::Repeat { id, count } => {
             out_views.resize(out_views.len() + count, dict_views[(id as usize) & mask]);
@@ -346,21 +347,14 @@ fn gather_dict_views_indices(
     row_ids: &[u32],
     out_views: &mut Vec<u128>,
 ) -> Result<bool, FrseError> {
-    assert!(
-        dict_views.len().is_power_of_two(),
-        "dict_views length must be a power of two for bitmask indexing"
-    );
-    let mask = dict_views.len() - 1;
+    let mask = dict_view_mask(dict_views);
     let mut has_outlined = false;
     for_each_whole_dict_id(validity, ids, row_ids, |did| {
-        let view = match did {
-            Some(did) => {
-                let v = dict_views[(did as usize) & mask];
-                has_outlined |= (v & 0xFFFF_FFFF) > 12;
-                v
-            }
-            None => 0u128,
-        };
+        let view = did.map_or(0u128, |id| {
+            let v = dict_views[(id as usize) & mask];
+            has_outlined |= (v & 0xFFFF_FFFF) > 12;
+            v
+        });
         out_views.push(view);
         Ok(())
     })?;
@@ -607,11 +601,10 @@ fn decode_views_tiled_loop(
             },
         )?;
         let written = written_u32 as usize;
-        if written != tile_bytes {
-            return Err(FrseError::CorruptBlock {
-                detail: "decoded view tile byte length does not match planned tile length",
-            });
-        }
+        FrseError::ensure_corrupt(
+            written == tile_bytes,
+            "decoded view tile byte length does not match planned tile length",
+        )?;
         has_outlined |= push_views_from_tile(
             &views_out.output[dst_off..dst_off + written + SIMD_SLOP],
             offs,

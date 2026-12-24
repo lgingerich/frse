@@ -24,15 +24,7 @@ use crate::util::{FastDivU32, narrow};
 
 impl PageScan<'_> {
     pub(super) fn contains(self, needle: &[u8], out: &mut Vec<u64>) -> Result<(), FrseError> {
-        if !self.prepare_output(out) {
-            return Ok(());
-        }
-        if needle.is_empty() {
-            return self.all_active_valid(out);
-        }
-        // ASCII case folding only maps `A-Z <-> a-z` (`<= 0x7F`), so a non-ASCII byte can never match
-        // any byte of an all-ASCII page under either exact or ASCII case-insensitive comparison.
-        if self.page.is_ascii() && !needle.is_ascii() {
+        if !self.prepare_byte_query(needle, out)? {
             return Ok(());
         }
         match self.page.kind() {
@@ -129,15 +121,10 @@ impl FramedScan<'_> {
             let g = match cached_g {
                 Some(g) if abs_off < offs[glen] => g,
                 prev => {
-                    let (mut lo, mut hi) = (prev.unwrap_or(g_start), g_end);
-                    while lo + 1 < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        if (lens.group_cum(mid) as usize) <= abs_off {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
+                    let start = prev.unwrap_or(g_start);
+                    let lo = crate::util::partition_point_usize(start + 1, g_end, |mid| {
+                        (lens.group_cum(mid) as usize) <= abs_off
+                    }) - 1;
                     cached_g = Some(lo);
                     glen = raw_view.unpack_group_offsets(lo, lens, None, &mut gbuf, &mut offs);
                     cur_active = self.active_word(lo);

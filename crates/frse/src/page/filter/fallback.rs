@@ -292,28 +292,23 @@ impl FramedScan<'_> {
                         continue;
                     }
                     let base = ti * PACKED_GROUP_SIZE;
-                    let bits = if cand == u64::MAX {
+                    let mut eval_lane = |lane: usize| {
+                        pred(
+                            &tile_buf[tile_offs[base + lane] as usize
+                                ..tile_offs[base + lane + 1] as usize],
+                        )
+                    };
+                    out[tile_g_start + ti - g_base] = if cand == u64::MAX {
                         let mut b = 0u64;
                         for lane in 0..PACKED_GROUP_SIZE {
-                            let (s, e) = (
-                                tile_offs[base + lane] as usize,
-                                tile_offs[base + lane + 1] as usize,
-                            );
-                            if pred(&tile_buf[s..e]) {
+                            if eval_lane(lane) {
                                 b |= 1u64 << lane;
                             }
                         }
                         b
                     } else {
-                        eval_lanes(cand, |lane| {
-                            let (s, e) = (
-                                tile_offs[base + lane] as usize,
-                                tile_offs[base + lane + 1] as usize,
-                            );
-                            pred(&tile_buf[s..e])
-                        })
+                        eval_lanes(cand, eval_lane)
                     };
-                    out[tile_g_start + ti - g_base] = bits;
                 }
             },
         );
@@ -633,8 +628,16 @@ impl FramedScan<'_> {
             Bound::Unbounded => 0,
         };
         let max_need = bound_len(body_lower).max(bound_len(body_upper));
-        let mut probe_buf = [0u8; 64];
-        let mut full_buf = Vec::new();
+        let (mut probe_buf, mut full_buf) = ([0u8; 64], Vec::new());
+        let eval_slice = |s: &[u8], body_len: usize| {
+            eval_prefix_between(
+                s,
+                s.len() == body_len,
+                s.len() < body_len,
+                body_lower,
+                body_upper,
+            )
+        };
         self.scan_direct_row_lz_groups(payload, LenRange::ANY, out, |lz_view, span, rlen| {
             if rlen == 0 {
                 return empty_matches;
@@ -645,26 +648,14 @@ impl FramedScan<'_> {
             let body_len = (rlen - cp_len) as usize;
             let probe = max_need.min(body_len).min(probe_buf.len());
             let _ = lz_view.decode_span_prefix(span.clone(), &mut probe_buf[..probe]);
-            match eval_prefix_between(
-                &probe_buf[..probe],
-                probe == body_len,
-                probe < body_len,
-                body_lower,
-                body_upper,
-            ) {
+            match eval_slice(&probe_buf[..probe], body_len) {
                 Verdict::Accept => true,
                 Verdict::Reject => false,
                 Verdict::Undecided => {
                     let want = max_need.min(body_len);
                     let decoded =
                         decode_row_lz_slice(lz_view, span, want, want == body_len, &mut full_buf);
-                    eval_prefix_between(
-                        decoded,
-                        want == body_len,
-                        want < body_len,
-                        body_lower,
-                        body_upper,
-                    ) == Verdict::Accept
+                    eval_slice(decoded, body_len) == Verdict::Accept
                 }
             }
         })

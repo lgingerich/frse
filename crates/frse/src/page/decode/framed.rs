@@ -473,6 +473,27 @@ fn copy_slop_short<S: Simd>(
     }
 }
 
+#[inline(always)]
+fn accumulate_range_offsets(
+    row_lens: IndexedPackedU32<'_>,
+    range: Range<usize>,
+    row_offsets: &mut [u32],
+) -> (u32, u32, usize) {
+    let (mut write_off, mut min_rlen, mut out_row) = (0u32, u32::MAX, 0usize);
+    // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
+    // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
+    for_each_packed_range_chunk(row_lens, range, |chunk| {
+        let dst = &mut row_offsets[out_row + 1..out_row + 1 + chunk.len()];
+        for (slot, &rlen) in dst.iter_mut().zip(chunk) {
+            min_rlen = min_rlen.min(rlen);
+            write_off = write_off.wrapping_add(rlen);
+            *slot = write_off;
+        }
+        out_row += chunk.len();
+    });
+    (write_off, min_rlen, out_row)
+}
+
 pub(super) fn decode_direct_raw_range(
     raw_view: RawPayloadView<'_>,
     row_lens: IndexedPackedU32<'_>,
@@ -484,19 +505,7 @@ pub(super) fn decode_direct_raw_range(
         let raw_start = row_lens.offset_at(range.start) as usize;
         let raw_end = row_lens.offset_at(range.end) as usize;
         out.output[..raw_end - raw_start].copy_from_slice(&raw_view.data[raw_start..raw_end]);
-        let mut write_off = 0u32;
-        let mut out_row = 0usize;
-        // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
-        // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
-        for_each_packed_range_chunk(row_lens, range, |chunk| {
-            let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
-            for (slot, &rlen) in dst.iter_mut().zip(chunk) {
-                write_off = write_off.wrapping_add(rlen);
-                *slot = write_off;
-            }
-            out_row += chunk.len();
-        });
-        return write_off;
+        return accumulate_range_offsets(row_lens, range, out.row_offsets).0;
     }
     let cp_len: u32 = narrow(cp.len());
     let mut write_off = 0usize;
@@ -565,20 +574,8 @@ pub(super) fn decode_direct_symbol_range(
     out: RangeOut<'_>,
     body_scratch: &mut Vec<u8>,
 ) -> (u32, bool) {
-    let mut write_off = 0u32;
-    let mut out_row = 0usize;
-    let mut min_rlen = u32::MAX;
-    // Validated page total uncompressed bytes are bounded by `BLOCK_UNCOMPRESSED_BYTES_MAX <=
-    // u32::MAX`, so cumulative sums of `row_lens` never overflow `u32`.
-    for_each_packed_range_chunk(row_lens, range.clone(), |chunk| {
-        let dst = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
-        for (slot, &rlen) in dst.iter_mut().zip(chunk) {
-            min_rlen = min_rlen.min(rlen);
-            write_off = write_off.wrapping_add(rlen);
-            *slot = write_off;
-        }
-        out_row += chunk.len();
-    });
+    let (write_off, min_rlen, out_row) =
+        accumulate_range_offsets(row_lens, range.clone(), out.row_offsets);
     if write_off == 0 {
         return (0, false);
     }
@@ -647,29 +644,9 @@ pub(super) fn decode_direct_symbol_plain(
 /// symbol decoder `8 KiB` per half (~2,000+ tokens) with zero per-row `TOK_LENS` unpacking.
 const PREFIXED_TILE_BODY_MAX: usize = 16 * 1024;
 
-struct PrefixedTilePlan {
-    rel_end_row: u32,
-    body_bytes: u32,
-    /// `(mid_row_offset, mid_body_bytes)` split for 2-half SIMD decoding.
-    midpoint: Option<(u32, u32)>,
-}
-
-#[inline(always)]
-fn bsearch_first(mut lo: usize, mut hi: usize, mut pred: impl FnMut(usize) -> bool) -> usize {
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if pred(mid) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
-}
-
-/// Plan one L1D-bounded body tile over `row_offsets[start_rel..]` and compute its byte-balanced
-/// 2-half midpoint when the tile is large enough for 2-half SIMD decoding. When `no_empty` is
-/// true (`row_len >= cp_len` for every row), uses `O(log N)` binary searches over cumulative body
+/// Plan one L1D-bounded body tile over `row_offsets[start_rel..]`, returning
+/// `(rel_end, tile_body, midpoint)` for 2-half SIMD decoding. When `no_empty` is true
+/// (`row_len >= cp_len` for every row), uses `O(log N)` binary searches over cumulative body
 /// offsets instead of linear scans.
 #[inline]
 fn plan_prefixed_tile(
@@ -677,7 +654,7 @@ fn plan_prefixed_tile(
     cp_len: usize,
     start_rel: usize,
     no_empty: bool,
-) -> PrefixedTilePlan {
+) -> (usize, usize, Option<(usize, usize)>) {
     assert!(
         start_rel + 1 < row_offsets.len(),
         "plan_prefixed_tile requires non-empty remaining range"
@@ -686,32 +663,35 @@ fn plan_prefixed_tile(
     let (rel_end, tile_body, midpoint) = if no_empty {
         let base_off = row_offsets[start_rel] as usize;
         let body_at = |k: usize| (row_offsets[k] as usize - base_off) - (k - start_rel) * cp_len;
-        let rel_end = (bsearch_first(start_rel + 1, n + 1, |k| {
+        let rel_end = (crate::util::partition_point_usize(start_rel + 1, n + 1, |k| {
             body_at(k) <= PREFIXED_TILE_BODY_MAX
         }) - 1)
             .max(start_rel + 1);
         let tile_body = body_at(rel_end);
         let mid = (tile_body >= SYMBOL_2H_MIN_BYTES && rel_end - start_rel >= 2).then(|| {
-            let mlo = bsearch_first(start_rel + 1, rel_end, |k| body_at(k) < tile_body / 2);
+            let mlo = crate::util::partition_point_usize(start_rel + 1, rel_end, |k| {
+                body_at(k) < tile_body / 2
+            });
             (mlo - start_rel, body_at(mlo))
         });
         (rel_end, tile_body, mid)
     } else {
+        let row_body = |idx: usize| {
+            ((row_offsets[idx + 1] - row_offsets[idx]) as usize).saturating_sub(cp_len)
+        };
         let (mut rel_end, mut tile_body) = (start_rel, 0usize);
         while rel_end < n {
-            let body_len =
-                ((row_offsets[rel_end + 1] - row_offsets[rel_end]) as usize).saturating_sub(cp_len);
-            if rel_end > start_rel && tile_body + body_len > PREFIXED_TILE_BODY_MAX {
+            let bl = row_body(rel_end);
+            if rel_end > start_rel && tile_body + bl > PREFIXED_TILE_BODY_MAX {
                 break;
             }
-            tile_body += body_len;
+            tile_body += bl;
             rel_end += 1;
         }
         let mid = (tile_body >= SYMBOL_2H_MIN_BYTES && rel_end - start_rel >= 2).then(|| {
             let mut acc = 0usize;
             for i in 0..(rel_end - start_rel) {
-                acc += ((row_offsets[start_rel + i + 1] - row_offsets[start_rel + i]) as usize)
-                    .saturating_sub(cp_len);
+                acc += row_body(start_rel + i);
                 if acc >= tile_body / 2 {
                     return (i + 1, acc);
                 }
@@ -721,15 +701,9 @@ fn plan_prefixed_tile(
         (rel_end, tile_body, mid)
     };
     let tile_rows = rel_end - start_rel;
-    let midpoint = midpoint.and_then(|(mid_row, acc)| {
-        (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128)
-            .then_some((narrow(mid_row), narrow(acc)))
-    });
-    PrefixedTilePlan {
-        rel_end_row: narrow(rel_end),
-        body_bytes: narrow(tile_body),
-        midpoint,
-    }
+    let midpoint = midpoint
+        .filter(|&(mid_row, acc)| mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128);
+    (rel_end, tile_body, midpoint)
 }
 
 /// Scatter `const_prefix` + contiguous L1D-hot `body_buf` into `output` using inline SIMD copies
@@ -794,10 +768,8 @@ fn decode_direct_symbol_prefixed_tiled(
         let n = range.end - range.start;
         let mut rel = 0usize;
         while rel < n {
-            let plan = plan_prefixed_tile(out.row_offsets, cp.len(), rel, no_empty);
-            let rel_end = plan.rel_end_row as usize;
-            let tile_body = plan.body_bytes as usize;
-            let midpoint = plan.midpoint.map(|(r, b)| (r as usize, b as usize));
+            let (rel_end, tile_body, midpoint) =
+                plan_prefixed_tile(out.row_offsets, cp.len(), rel, no_empty);
             if rel_end == rel + 1 {
                 let row_start = out.row_offsets[rel] as usize;
                 let row_end = out.row_offsets[rel_end] as usize;

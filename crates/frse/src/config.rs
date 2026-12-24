@@ -82,6 +82,73 @@ impl Default for CodecConfig {
     }
 }
 
+#[cfg(feature = "ablation")]
+fn check_config_range(
+    field: &'static str,
+    min: u32,
+    max: u32,
+    actual: u32,
+) -> Result<(), FrseError> {
+    if actual < min || actual > max {
+        return Err(FrseError::InvalidConfig {
+            field,
+            min,
+            max,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+macro_rules! ablation_setter {
+    ($(#[$meta:meta])* $name:ident, $flag:ident, disable_when_false) => {
+        $(#[$meta])*
+        #[cfg(feature = "ablation")]
+        #[doc(hidden)]
+        #[inline]
+        #[must_use]
+        pub const fn $name(mut self, enabled: bool) -> Self {
+            if enabled {
+                self.ablation_disable &= !$flag;
+            } else {
+                self.ablation_disable |= $flag;
+            }
+            self
+        }
+    };
+    ($(#[$meta:meta])* $name:ident, $flag:ident, set_when_true) => {
+        $(#[$meta])*
+        #[cfg(feature = "ablation")]
+        #[doc(hidden)]
+        #[inline]
+        #[must_use]
+        pub const fn $name(mut self, force: bool) -> Self {
+            if force {
+                self.ablation_disable |= $flag;
+            } else {
+                self.ablation_disable &= !$flag;
+            }
+            self
+        }
+    };
+}
+
+macro_rules! ablation_allow {
+    ($name:ident, $mask:expr) => {
+        #[inline]
+        pub(crate) const fn $name(&self) -> bool {
+            #[cfg(feature = "ablation")]
+            {
+                (self.ablation_disable & ($mask)) == 0
+            }
+            #[cfg(not(feature = "ablation"))]
+            {
+                true
+            }
+        }
+    };
+}
+
 impl CodecConfig {
     /// Accepted values for [`Self::symbols_max`].
     pub const SYMBOLS_MAX_RANGE: RangeInclusive<u16> = 256..=4096;
@@ -96,14 +163,12 @@ impl CodecConfig {
     /// [`Self::SYMBOLS_MAX_RANGE`].
     #[cfg(feature = "ablation")]
     pub fn with_symbols_max(mut self, symbols_max: u16) -> Result<Self, FrseError> {
-        if !Self::SYMBOLS_MAX_RANGE.contains(&symbols_max) {
-            return Err(FrseError::InvalidConfig {
-                field: "symbols_max",
-                min: u32::from(*Self::SYMBOLS_MAX_RANGE.start()),
-                max: u32::from(*Self::SYMBOLS_MAX_RANGE.end()),
-                actual: u32::from(symbols_max),
-            });
-        }
+        check_config_range(
+            "symbols_max",
+            u32::from(*Self::SYMBOLS_MAX_RANGE.start()),
+            u32::from(*Self::SYMBOLS_MAX_RANGE.end()),
+            u32::from(symbols_max),
+        )?;
         self.symbols_max = symbols_max;
         Ok(self)
     }
@@ -115,14 +180,12 @@ impl CodecConfig {
     /// [`Self::TRAIN_ROUNDS_RANGE`].
     #[cfg(feature = "ablation")]
     pub fn with_train_rounds(mut self, train_rounds: u8) -> Result<Self, FrseError> {
-        if !Self::TRAIN_ROUNDS_RANGE.contains(&train_rounds) {
-            return Err(FrseError::InvalidConfig {
-                field: "train_rounds",
-                min: u32::from(*Self::TRAIN_ROUNDS_RANGE.start()),
-                max: u32::from(*Self::TRAIN_ROUNDS_RANGE.end()),
-                actual: u32::from(train_rounds),
-            });
-        }
+        check_config_range(
+            "train_rounds",
+            u32::from(*Self::TRAIN_ROUNDS_RANGE.start()),
+            u32::from(*Self::TRAIN_ROUNDS_RANGE.end()),
+            u32::from(train_rounds),
+        )?;
         self.train_rounds = train_rounds;
         Ok(self)
     }
@@ -215,119 +278,68 @@ impl CodecConfig {
         self.store_validity
     }
 
-    /// Enable or disable Stage 1 prefix framing (`Delta16`, benchmark ablation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_prefix_framing_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_PREFIX;
-        } else {
-            self.ablation_disable |= ABLATION_NO_PREFIX;
-        }
-        self
-    }
+    ablation_setter!(
+        /// Enable or disable Stage 1 prefix framing (`Delta16`, benchmark ablation only).
+        with_prefix_framing_enabled,
+        ABLATION_NO_PREFIX,
+        disable_when_false
+    );
+    ablation_setter!(
+        /// Enable or disable Stage 2 `Radix` residuals (`SkeletonNibble16`, `Nibble16`, `Radix64`,
+        /// benchmark ablation only).
+        with_radix_enabled,
+        ABLATION_NO_RADIX,
+        disable_when_false
+    );
+    ablation_setter!(
+        /// Enable or disable Stage 1 `const_prefix` stripping (benchmark ablation only).
+        with_const_prefix_enabled,
+        ABLATION_NO_CONST_PREFIX,
+        disable_when_false
+    );
+    ablation_setter!(
+        /// Enable or disable Stage 1 `Delta16` prefix coding (benchmark ablation only).
+        with_delta16_enabled,
+        ABLATION_NO_DELTA16,
+        disable_when_false
+    );
+    ablation_setter!(
+        /// Enable or disable Stage 2 Token-0 `LongPrefix` mining (benchmark ablation only).
+        with_long_prefix_enabled,
+        ABLATION_NO_LONG_PREFIX,
+        disable_when_false
+    );
+    ablation_setter!(
+        /// Force top-level framed pages onto `Delta16` (benchmark Oracle evaluation only).
+        with_force_delta16,
+        ABLATION_FORCE_DELTA16,
+        set_when_true
+    );
+    ablation_setter!(
+        /// Force top-level pages to try `WholeDictionary` regardless of the Tier-0 wire gate
+        /// (still subject to hard cardinality/byte caps; benchmark Oracle evaluation only).
+        with_force_whole_dictionary,
+        ABLATION_FORCE_WHOLE_DICT,
+        set_when_true
+    );
+    ablation_setter!(
+        /// Enable or disable Stage 2 `RowLz` residuals (benchmark ablation only).
+        with_row_lz_enabled,
+        ABLATION_NO_ROW_LZ,
+        disable_when_false
+    );
 
-    /// Enable or disable Stage 2 `Radix` residuals (`SkeletonNibble16`, `Nibble16`, `Radix64`,
-    /// benchmark ablation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_radix_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_RADIX;
-        } else {
-            self.ablation_disable |= ABLATION_NO_RADIX;
-        }
-        self
-    }
-
-    /// Enable or disable Stage 1 `const_prefix` stripping (benchmark ablation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_const_prefix_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_CONST_PREFIX;
-        } else {
-            self.ablation_disable |= ABLATION_NO_CONST_PREFIX;
-        }
-        self
-    }
-
-    /// Enable or disable Stage 1 `Delta16` prefix coding (benchmark ablation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_delta16_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_DELTA16;
-        } else {
-            self.ablation_disable |= ABLATION_NO_DELTA16;
-        }
-        self
-    }
-
-    /// Enable or disable Stage 2 Token-0 `LongPrefix` mining (benchmark ablation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_long_prefix_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_LONG_PREFIX;
-        } else {
-            self.ablation_disable |= ABLATION_NO_LONG_PREFIX;
-        }
-        self
-    }
-
-    /// Force top-level framed pages onto `Delta16` (benchmark Oracle evaluation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_force_delta16(mut self, force: bool) -> Self {
-        if force {
-            self.ablation_disable |= ABLATION_FORCE_DELTA16;
-        } else {
-            self.ablation_disable &= !ABLATION_FORCE_DELTA16;
-        }
-        self
-    }
-
-    /// Force top-level pages to try `WholeDictionary` regardless of the Tier-0 wire gate
-    /// (still subject to hard cardinality/byte caps; benchmark Oracle evaluation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_force_whole_dictionary(mut self, force: bool) -> Self {
-        if force {
-            self.ablation_disable |= ABLATION_FORCE_WHOLE_DICT;
-        } else {
-            self.ablation_disable &= !ABLATION_FORCE_WHOLE_DICT;
-        }
-        self
-    }
-
-    /// Enable or disable Stage 2 `RowLz` residuals (benchmark ablation only).
-    #[cfg(feature = "ablation")]
-    #[doc(hidden)]
-    #[inline]
-    #[must_use]
-    pub const fn with_row_lz_enabled(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.ablation_disable &= !ABLATION_NO_ROW_LZ;
-        } else {
-            self.ablation_disable |= ABLATION_NO_ROW_LZ;
-        }
-        self
-    }
+    ablation_allow!(
+        allow_const_prefix,
+        ABLATION_NO_PREFIX | ABLATION_NO_CONST_PREFIX
+    );
+    ablation_allow!(allow_delta16, ABLATION_NO_PREFIX | ABLATION_NO_DELTA16);
+    ablation_allow!(
+        allow_long_prefix,
+        ABLATION_NO_PREFIX | ABLATION_NO_LONG_PREFIX
+    );
+    ablation_allow!(allow_radix, ABLATION_NO_RADIX);
+    ablation_allow!(allow_row_lz, ABLATION_NO_ROW_LZ);
 
     #[inline]
     pub(crate) const fn force_whole_dictionary(&self) -> bool {
@@ -342,42 +354,6 @@ impl CodecConfig {
     }
 
     #[inline]
-    pub(crate) const fn allow_const_prefix(&self) -> bool {
-        #[cfg(feature = "ablation")]
-        {
-            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_CONST_PREFIX)) == 0
-        }
-        #[cfg(not(feature = "ablation"))]
-        {
-            true
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn allow_delta16(&self) -> bool {
-        #[cfg(feature = "ablation")]
-        {
-            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_DELTA16)) == 0
-        }
-        #[cfg(not(feature = "ablation"))]
-        {
-            true
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn allow_long_prefix(&self) -> bool {
-        #[cfg(feature = "ablation")]
-        {
-            (self.ablation_disable & (ABLATION_NO_PREFIX | ABLATION_NO_LONG_PREFIX)) == 0
-        }
-        #[cfg(not(feature = "ablation"))]
-        {
-            true
-        }
-    }
-
-    #[inline]
     pub(crate) const fn force_delta16(&self) -> bool {
         #[cfg(feature = "ablation")]
         {
@@ -386,30 +362,6 @@ impl CodecConfig {
         #[cfg(not(feature = "ablation"))]
         {
             false
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn allow_radix(&self) -> bool {
-        #[cfg(feature = "ablation")]
-        {
-            (self.ablation_disable & ABLATION_NO_RADIX) == 0
-        }
-        #[cfg(not(feature = "ablation"))]
-        {
-            true
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn allow_row_lz(&self) -> bool {
-        #[cfg(feature = "ablation")]
-        {
-            (self.ablation_disable & ABLATION_NO_ROW_LZ) == 0
-        }
-        #[cfg(not(feature = "ablation"))]
-        {
-            true
         }
     }
 }

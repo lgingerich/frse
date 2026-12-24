@@ -959,22 +959,19 @@ impl WholeDictView<'_> {
         row_offsets: &mut Vec<u32>,
     ) -> Result<(), FrseError> {
         let dict_count = self.dictionary_count() as usize;
-        if dict_offsets.len() != dict_count + 1
-            || dict_offsets[0] != 0
-            || dict_offsets[dict_count] as usize > dict_data.len()
-            || !dict_offsets.is_sorted()
-        {
-            return Err(FrseError::CorruptBlock {
-                detail: "dict_offsets must be monotonic, start at 0, and stay within dict_data",
-            });
-        }
+        FrseError::ensure_corrupt(
+            dict_offsets.len() == dict_count + 1
+                && dict_offsets[0] == 0
+                && dict_offsets[dict_count] as usize <= dict_data.len()
+                && dict_offsets.is_sorted(),
+            "dict_offsets must be monotonic, start at 0, and stay within dict_data",
+        )?;
         let row_count = self.row_count() as usize;
-        if row_count == 0 {
-            output.clear();
-            resize_u32::<true>(row_offsets, 1);
-            return Ok(());
-        }
-        let exact_u32 = self.checked_decoded_bytes(dict_offsets, dict_count)?;
+        let exact_u32 = if row_count == 0 {
+            0
+        } else {
+            self.checked_decoded_bytes(dict_offsets, dict_count)?
+        };
         if exact_u32 == 0 {
             output.clear();
             resize_u32::<true>(row_offsets, row_count + 1);
@@ -1033,11 +1030,7 @@ impl WholeDictView<'_> {
                     }
                 }
             });
-        if id_oob {
-            return Err(FrseError::CorruptBlock {
-                detail: "WholeDictionary ID out of bounds",
-            });
-        }
+        FrseError::ensure_corrupt(!id_oob, "WholeDictionary ID out of bounds")?;
         u32::try_from(total_bytes).map_err(|_| FrseError::OffsetOverflow {
             detail: "decoded WholeDictionary output exceeds u32::MAX",
         })
@@ -1322,13 +1315,7 @@ fn finish_views_result(
     output: &mut Vec<u8>,
     out_views: &[u128],
 ) -> Result<bool, FrseError> {
-    let has_outlined = match result {
-        Ok(outlined) => outlined,
-        Err(err) => {
-            output.clear();
-            return Err(err);
-        }
-    };
+    let has_outlined = result.inspect_err(|_| output.clear())?;
     assert_eq!(
         out_views.len(),
         expected_count,
@@ -1555,11 +1542,10 @@ fn constant_range_byte_len(c: ConstantPage<'_>, range: Range<u32>) -> Result<usi
 }
 
 fn fill_constant_copies(val: &[u8], dst: &mut [u8], count: usize) -> Result<(), FrseError> {
-    if dst.len() < count * val.len() {
-        return Err(FrseError::CorruptBlock {
-            detail: "Constant page decoded bytes exceed output buffer",
-        });
-    }
+    FrseError::ensure_corrupt(
+        dst.len() >= count * val.len(),
+        "Constant page decoded bytes exceed output buffer",
+    )?;
     fill_repeated_bytes(val, dst, count);
     Ok(())
 }

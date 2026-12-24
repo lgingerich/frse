@@ -1087,25 +1087,11 @@ fn base_flags(
     folded_validity: bool,
     has_checksum: bool,
 ) -> u16 {
-    let mut flags = 0u16;
-    if null_count > 0 {
-        flags |= FLAG_HAS_NULLS
-            | if null_count as usize == row_count {
-                FLAG_ALL_NULL
-            } else {
-                0
-            };
-    }
-    if all_ascii {
-        flags |= FLAG_ALL_ASCII;
-    }
-    if folded_validity {
-        flags |= FLAG_FOLDED_VALIDITY;
-    }
-    if has_checksum {
-        flags |= FLAG_HAS_CHECKSUM;
-    }
-    flags
+    (u16::from(null_count > 0) * FLAG_HAS_NULLS)
+        | (u16::from(null_count > 0 && null_count as usize == row_count) * FLAG_ALL_NULL)
+        | (u16::from(all_ascii) * FLAG_ALL_ASCII)
+        | (u16::from(folded_validity) * FLAG_FOLDED_VALIDITY)
+        | (u16::from(has_checksum) * FLAG_HAS_CHECKSUM)
 }
 
 // ================================================================================================

@@ -129,12 +129,6 @@ struct BetweenQuery<'a> {
     exact_cp_matches: bool,
 }
 
-struct BetweenAnchorState {
-    lo: (Ordering, u32),
-    hi: (Ordering, u32),
-    lane0_bit: u64,
-}
-
 /// Iterate each active 16-row `Delta16` quarter `(q_start, q_len, q_mask)` within a 64-row group.
 #[inline(always)]
 pub(super) fn for_each_delta16_quarter(
@@ -175,13 +169,15 @@ fn eval_delta16_bound_anchor(
     }
 }
 
+type BetweenAnchor = ((Ordering, usize), (Ordering, usize), u64);
+
 #[inline(always)]
 fn eval_delta16_between_anchor(
     (q_start, q_len, q_active): (usize, usize, u16),
     gbuf: &GroupLens,
     query: BetweenQuery<'_>,
     ops: &Delta16SymbolGroup<'_>,
-) -> ControlFlow<u64, BetweenAnchorState> {
+) -> ControlFlow<u64, BetweenAnchor> {
     let min_plen = quarter_min_plen_tail(&gbuf.plens, q_start, q_len) as usize;
     let (lo_ok, lo_state) =
         eval_delta16_bound_anchor(query.lower, false, |lo| ops.cmp_suffix_lcp(q_start, lo));
@@ -204,15 +200,9 @@ fn eval_delta16_between_anchor(
         if min_plen > need_lcp {
             return ControlFlow::Break(u64::from(q_active) << q_start);
         }
-        if (q_active & 1) != 0 {
-            lane0_bit = 1u64 << q_start;
-        }
+        lane0_bit = u64::from((q_active & 1) != 0) << q_start;
     }
-    ControlFlow::Continue(BetweenAnchorState {
-        lo: (lo_state.0, u32::try_from(lo_state.1).expect("LCP fits u32")),
-        hi: (hi_state.0, u32::try_from(hi_state.1).expect("LCP fits u32")),
-        lane0_bit,
-    })
+    ControlFlow::Continue((lo_state, hi_state, lane0_bit))
 }
 
 #[inline(always)]
@@ -270,20 +260,10 @@ fn delta16_between_word(
         let (mut bits, lo_state, hi_state, start_off) = if gbuf.rlens[q_start] > cp_len {
             match eval_delta16_between_anchor((q_start, q_len, q_active), gbuf, query, ops) {
                 ControlFlow::Break(q_bits) => return q_bits,
-                ControlFlow::Continue(st) => (
-                    st.lane0_bit,
-                    (st.lo.0, st.lo.1 as usize),
-                    (st.hi.0, st.hi.1 as usize),
-                    1usize,
-                ),
+                ControlFlow::Continue((lo, hi, lane0_bit)) => (lane0_bit, lo, hi, 1usize),
             }
         } else {
-            (
-                0u64,
-                (Ordering::Equal, 0usize),
-                (Ordering::Equal, 0usize),
-                0usize,
-            )
+            (0u64, (Ordering::Equal, 0), (Ordering::Equal, 0), 0usize)
         };
         bits |= eval_delta16_between_tail(
             (q_start, start_off, last_off, q_active, cp_len),
@@ -296,10 +276,10 @@ fn delta16_between_word(
     })
 }
 
-struct Delta16SymbolGroup<'a> {
-    table: &'a SymbolTable,
-    stream: &'a [u8],
-    tok_offs: [usize; PACKED_GROUP_SIZE + 1],
+pub(super) struct Delta16SymbolGroup<'a> {
+    pub(super) table: &'a SymbolTable,
+    pub(super) stream: &'a [u8],
+    pub(super) tok_offs: [usize; PACKED_GROUP_SIZE + 1],
 }
 
 impl Delta16SymbolGroup<'_> {
@@ -434,7 +414,7 @@ fn resolve_ends_with_delta16_symbol_undecided<const IGNORE_ASCII_CASE: bool>(
 }
 
 impl FramedScan<'_> {
-    fn scan_delta16_symbol(
+    pub(super) fn scan_delta16_symbol(
         self,
         (symbol_table, payload): (SectionSpan, SectionSpan),
         plens: IndexedPackedU32<'_>,
@@ -468,7 +448,7 @@ impl FramedScan<'_> {
                     None => (active, gbuf.unpack(g, lens, Some(plens))),
                 };
                 let _ = sym_view.unpack_group_tok_offsets(g, &mut grp.tok_offs);
-                *out_word = eval_word((cand, glen, cp_len), &gbuf, &grp);
+                *out_word |= eval_word((cand, glen, cp_len), &gbuf, &grp);
             }
         });
         Ok(())

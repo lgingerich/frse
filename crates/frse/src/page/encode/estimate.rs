@@ -358,10 +358,12 @@ fn estimate_framed_sample<'a>(
         .with_whole_dictionary(false)
         .with_store_validity(false)
         .with_checksum(false);
-    let active_slots = sample.active_slot_count();
-    let inactive_groups = row_count
-        .div_ceil(PACKED_GROUP_SIZE)
-        .saturating_sub(sample.active_group_count());
+    let (active_slots, inactive_groups) = (
+        sample.active_slot_count(),
+        row_count
+            .div_ceil(PACKED_GROUP_SIZE)
+            .saturating_sub(sample.active_group_count()),
+    );
     let full_nonempty = if sample.sampled_slots > 0 && sample.sampled_bytes > 0 {
         scale_bytes(
             sample.sampled_nonempty_count as usize,
@@ -371,7 +373,7 @@ fn estimate_framed_sample<'a>(
     } else {
         dims.2.min(sample.valid_count())
     };
-    let Some((estimated_bytes, fl)) = encode_and_scale_framed_sample(
+    encode_and_scale_framed_sample(
         &sub_src,
         &sample_cfg,
         dims,
@@ -384,14 +386,12 @@ fn estimate_framed_sample<'a>(
         ),
         (has_val, framing_extra),
         scratch,
-    ) else {
-        return raw_fallback();
-    };
-    SizeEstimate {
+    )
+    .map_or_else(raw_fallback, |(estimated_bytes, fl)| SizeEstimate {
         estimated_bytes,
         anchor_mode: fl.header.anchor_mode,
         residual_mode: fl.header.residual_mode,
-    }
+    })
 }
 
 #[cfg(test)]

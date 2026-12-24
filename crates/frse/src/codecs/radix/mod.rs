@@ -222,19 +222,16 @@ impl Alphabet16 {
     #[inline(always)]
     #[must_use]
     fn digit_mask_for_byte<const IGNORE_ASCII_CASE: bool>(&self, byte: u8) -> u16 {
-        let mut mask = 0u16;
-        let d = self.inverse[usize::from(byte)];
-        if d != NO_DIGIT {
-            mask |= 1u16 << d;
-        }
-        if IGNORE_ASCII_CASE && byte.is_ascii_alphabetic() {
-            let alt = byte ^ 0x20;
-            let d_alt = self.inverse[usize::from(alt)];
-            if d_alt != NO_DIGIT {
-                mask |= 1u16 << d_alt;
+        let bit = |b: u8| {
+            let d = self.inverse[usize::from(b)];
+            if d == NO_DIGIT { 0 } else { 1u16 << d }
+        };
+        bit(byte)
+            | if IGNORE_ASCII_CASE && byte.is_ascii_alphabetic() {
+                bit(byte ^ 0x20)
+            } else {
+                0
             }
-        }
-        mask
     }
 
     /// True iff `compressed` (`decoded_len.div_ceil(2)` bytes) holds `decoded_len` canonical 4-bit
@@ -312,24 +309,16 @@ impl Alphabet64 {
         // When `decoded_len % 4 == 3`, the final 3-byte group is in `chunks` with `b2 >> 2 == 0`
         // (verified by the `tail_bits == 2` check above), so checking `d3 < limit` holds whenever
         // `d0 < limit` holds.
-        let chunks_ok = chunks.iter().all(|&[b0, b1, b2]| {
-            let d0 = b0 & RADIX64_DIGIT_MASK;
-            let d1 = (b0 >> 6) | ((b1 & 0x0F) << 2);
-            let d2 = (b1 >> 4) | ((b2 & 0x03) << 4);
-            let d3 = b2 >> 2;
-            d0 < limit && d1 < limit && d2 < limit && d3 < limit
-        });
-        if !chunks_ok {
-            return false;
-        }
-        match remainder {
+        let ok = |d: u8| d < limit;
+        chunks.iter().all(|&[b0, b1, b2]| {
+            ok(b0 & RADIX64_DIGIT_MASK)
+                && ok((b0 >> 6) | ((b1 & 0x0F) << 2))
+                && ok((b1 >> 4) | ((b2 & 0x03) << 4))
+                && ok(b2 >> 2)
+        }) && match remainder {
             [] => true,
-            &[b0] => (b0 & RADIX64_DIGIT_MASK) < limit,
-            &[b0, b1] => {
-                let d0 = b0 & RADIX64_DIGIT_MASK;
-                let d1 = (b0 >> 6) | ((b1 & 0x0F) << 2);
-                d0 < limit && d1 < limit
-            }
+            &[b0] => ok(b0 & RADIX64_DIGIT_MASK),
+            &[b0, b1] => ok(b0 & RADIX64_DIGIT_MASK) && ok((b0 >> 6) | ((b1 & 0x0F) << 2)),
             _ => unreachable!("as_chunks::<3> remainder has length 0, 1, or 2"),
         }
     }

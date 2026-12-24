@@ -515,15 +515,6 @@ pub(crate) struct SimdSubstringScanner<'a, S: Simd, const IGNORE_ASCII_CASE: boo
 
 impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE> {
     #[inline(always)]
-    const fn normalize(byte: u8) -> u8 {
-        if IGNORE_ASCII_CASE {
-            byte.to_ascii_lowercase()
-        } else {
-            byte
-        }
-    }
-
-    #[inline(always)]
     const fn case_mask(normalized: u8) -> u8 {
         if IGNORE_ASCII_CASE && normalized.is_ascii_lowercase() {
             0x20
@@ -539,8 +530,8 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             !needle.is_empty(),
             "SimdSubstringScanner requires a non-empty needle"
         );
-        let first = Self::normalize(needle[0]);
-        let second = Self::normalize(needle[u64_to_usize(second_offset)]);
+        let first = norm_byte::<IGNORE_ASCII_CASE>(needle[0]);
+        let second = norm_byte::<IGNORE_ASCII_CASE>(needle[u64_to_usize(second_offset)]);
         Self {
             simd,
             needle,
@@ -660,7 +651,7 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             pos += 16;
         }
         tail.iter()
-            .position(|&b| Self::normalize(b) == self.first)
+            .position(|&b| norm_byte::<IGNORE_ASCII_CASE>(b) == self.first)
             .map(|i| pos + i)
     }
 
@@ -724,8 +715,8 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
             pos += 16;
         }
         while pos < num_positions {
-            if Self::normalize(haystack[pos]) == self.first
-                && Self::normalize(haystack[pos + second_offset]) == self.second
+            if norm_byte::<IGNORE_ASCII_CASE>(haystack[pos]) == self.first
+                && norm_byte::<IGNORE_ASCII_CASE>(haystack[pos + second_offset]) == self.second
                 && self.matches_full(&haystack[pos..pos + needle_len])
             {
                 return Some(pos);
@@ -887,16 +878,7 @@ pub(crate) fn lcp_len_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) ->
     let len_min = a.len().min(b.len());
     let mut offset = 0usize;
     while offset + 8 <= len_min {
-        let mut aw = u64::from_le_bytes(
-            *a[offset..]
-                .first_chunk::<8>()
-                .expect("offset + 8 <= len_min"),
-        );
-        let mut bw = u64::from_le_bytes(
-            *b[offset..]
-                .first_chunk::<8>()
-                .expect("offset + 8 <= len_min"),
-        );
+        let (mut aw, mut bw) = (read_u64_le(&a[offset..]), read_u64_le(&b[offset..]));
         if IGNORE_ASCII_CASE {
             aw = ascii_lower_word(aw);
             bw = ascii_lower_word(bw);

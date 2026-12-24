@@ -13,13 +13,7 @@ use crate::util::bytes::{fast_slice_eq, next_prefix_upper_bound};
 
 impl PageScan<'_> {
     pub(super) fn starts_with(self, prefix: &[u8], out: &mut Vec<u64>) -> Result<(), FrseError> {
-        if !self.prepare_output(out) {
-            return Ok(());
-        }
-        if prefix.is_empty() {
-            return self.all_active_valid(out);
-        }
-        if self.page.is_ascii() && !prefix.is_ascii() {
+        if !self.prepare_byte_query(prefix, out)? {
             return Ok(());
         }
         match self.page.kind() {
@@ -45,9 +39,11 @@ impl PageScan<'_> {
             }
             PageKind::Constant(cp) => {
                 let val = cp.value();
-                let matched = val.len() >= prefix.len()
-                    && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case);
-                self.fill_if(matched, out)
+                self.fill_if(
+                    val.len() >= prefix.len()
+                        && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case),
+                    out,
+                )
             }
             PageKind::Framed(fp) if self.ignore_ascii_case => self
                 .framed(fp)
@@ -59,13 +55,7 @@ impl PageScan<'_> {
     }
 
     pub(super) fn ends_with(self, suffix: &[u8], out: &mut Vec<u64>) -> Result<(), FrseError> {
-        if !self.prepare_output(out) {
-            return Ok(());
-        }
-        if suffix.is_empty() {
-            return self.all_active_valid(out);
-        }
-        if self.page.is_ascii() && !suffix.is_ascii() {
+        if !self.prepare_byte_query(suffix, out)? {
             return Ok(());
         }
         match self.page.kind() {
@@ -74,13 +64,15 @@ impl PageScan<'_> {
             }
             PageKind::Constant(cp) => {
                 let val = cp.value();
-                let matched = val.len() >= suffix.len()
-                    && bytes_eq(
-                        &val[val.len() - suffix.len()..],
-                        suffix,
-                        self.ignore_ascii_case,
-                    );
-                self.fill_if(matched, out)
+                self.fill_if(
+                    val.len() >= suffix.len()
+                        && bytes_eq(
+                            &val[val.len() - suffix.len()..],
+                            suffix,
+                            self.ignore_ascii_case,
+                        ),
+                    out,
+                )
             }
             PageKind::Framed(fp) if self.ignore_ascii_case => {
                 self.framed(fp).filter_ends_with::<true>(suffix, out)

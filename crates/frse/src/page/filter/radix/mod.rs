@@ -228,20 +228,6 @@ pub(super) fn eval_probe_lanes<const IS_LAST: bool>(
     })
 }
 
-#[inline(always)]
-fn unpack_radix_cp_spans<'a>(
-    ctx: RadixGroupCtx<'_>,
-    g: usize,
-    glen: usize,
-    rlen_buf: &'a [u32; PACKED_GROUP_SIZE],
-    res_lens: &'a mut [u32; PACKED_GROUP_SIZE],
-    spans: &mut [(u32, u32); PACKED_GROUP_SIZE],
-) -> &'a [u32; PACKED_GROUP_SIZE] {
-    let lens_ref = unpack_direct_radix_res_lens(ctx, glen, rlen_buf, res_lens);
-    ctx.compute_group_spans(g, lens_ref, spans);
-    lens_ref
-}
-
 // ================================================================================================
 // Compressed-domain `Direct + Radix` filters
 // ================================================================================================
@@ -298,8 +284,8 @@ impl FramedScan<'_> {
                 continue;
             }
             let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
-            let lens_ref =
-                unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
+            let lens_ref = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
+            ctx.compute_group_spans(g, lens_ref, &mut spans);
             *out_word |= eval_group(check, &spans, lens_ref);
         }
     }
@@ -338,6 +324,41 @@ impl FramedScan<'_> {
         );
     }
 
+    fn scan_radix_probe<const IS_LAST: bool>(
+        self,
+        ctx: RadixGroupCtx<'_>,
+        lens: IndexedPackedU32<'_>,
+        (len_range, probe): (LenRange, &RadixByteProbe),
+        out: &mut [u64],
+        mut verify: impl FnMut(&[u8], usize) -> bool,
+    ) {
+        if probe.is_all_reject() {
+            return;
+        }
+        if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
+            let const_len = ctx.cp_len() + crate::util::narrow::<u32, _>(res_len);
+            if len_range.matches(const_len) {
+                scan_fixed_stride_probe_groups::<IS_LAST>(
+                    self,
+                    ctx,
+                    probe,
+                    (step, res_len),
+                    out,
+                    |packed| verify(packed, res_len),
+                );
+            }
+            return;
+        }
+        self.scan_direct_radix_groups(
+            (ctx, lens),
+            (len_range, probe.is_all_accept()),
+            out,
+            |check, spans, lens_ref| {
+                eval_probe_lanes::<IS_LAST>(ctx, probe, spans, lens_ref, check, &mut verify)
+            },
+        );
+    }
+
     fn scan_affix_direct_radix<const IS_LAST: bool, const IGNORE_ASCII_CASE: bool>(
         self,
         ctx: RadixGroupCtx<'_>,
@@ -355,10 +376,7 @@ impl FramedScan<'_> {
                 eval_prefix_starts_with::<IGNORE_ASCII_CASE>(p, ex, affix)
             })
         };
-        if probe.is_all_reject() {
-            return;
-        }
-        let verify = |packed: &[u8], res_len: usize| {
+        self.scan_radix_probe::<IS_LAST>(ctx, lens, (len_range, &probe), out, |packed, res_len| {
             if IS_LAST {
                 ctx.meta
                     .clean_row_ends_with_case::<IGNORE_ASCII_CASE>(packed, res_len, affix)
@@ -366,30 +384,7 @@ impl FramedScan<'_> {
                 ctx.meta
                     .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, affix)
             }
-        };
-        if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
-            let const_len = ctx.cp_len() + crate::util::narrow::<u32, _>(res_len);
-            if !len_range.matches(const_len) {
-                return;
-            }
-            scan_fixed_stride_probe_groups::<IS_LAST>(
-                self,
-                ctx,
-                &probe,
-                (step, res_len),
-                out,
-                |packed| verify(packed, res_len),
-            );
-            return;
-        }
-        self.scan_direct_radix_groups(
-            (ctx, lens),
-            (len_range, probe.is_all_accept()),
-            out,
-            |check, spans, lens_ref| {
-                eval_probe_lanes::<IS_LAST>(ctx, &probe, spans, lens_ref, check, verify)
-            },
-        );
+        });
     }
 
     pub(in crate::page::filter) fn filter_eq_direct_radix<const IGNORE_ASCII_CASE: bool>(
@@ -455,42 +450,9 @@ impl FramedScan<'_> {
             let probe = build_radix_first_probe(ctx.meta, |p, ex, sl| {
                 eval_prefix_between(p, ex, sl, body_lower, body_upper)
             });
-            if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
-                scan_fixed_stride_probe_groups::<false>(
-                    self,
-                    ctx,
-                    &probe,
-                    (step, res_len),
-                    out,
-                    |packed| {
-                        radix_clean_matches_bounds(
-                            ctx.meta, packed, res_len, body_lower, body_upper,
-                        )
-                    },
-                );
-                return;
-            }
-            if !probe.is_all_reject() {
-                self.scan_direct_radix_groups(
-                    (ctx, lens),
-                    (body_range, probe.is_all_accept()),
-                    out,
-                    |check, spans, lens_ref| {
-                        eval_probe_lanes::<false>(
-                            ctx,
-                            &probe,
-                            spans,
-                            lens_ref,
-                            check,
-                            |packed, rlen| {
-                                radix_clean_matches_bounds(
-                                    ctx.meta, packed, rlen, body_lower, body_upper,
-                                )
-                            },
-                        )
-                    },
-                );
-            }
+            self.scan_radix_probe::<false>(ctx, lens, (body_range, &probe), out, |packed, rlen| {
+                radix_clean_matches_bounds(ctx.meta, packed, rlen, body_lower, body_upper)
+            });
             self.patch_page_exceptions(ctx.exceptions, out, |raw| {
                 matches_bounds(raw, body_lower, body_upper)
             });

@@ -270,11 +270,8 @@ fn assemble_mini_block_wire(
     }
     if !all_const {
         for &offset in off_dir {
-            if offset_u16 {
-                out.extend_from_slice(&narrow::<u16, u32>(offset).to_le_bytes());
-            } else {
-                out.extend_from_slice(&offset.to_le_bytes());
-            }
+            let bytes = offset.to_le_bytes();
+            out.extend_from_slice(&bytes[..off_stride]);
         }
         out.extend_from_slice(packed_buf);
         out.extend_from_slice(&[0u8; MINI_TAIL_PAD]);
@@ -946,25 +943,26 @@ impl<'a> MiniBlockIdsView<'a> {
         pred: impl Fn(u32) -> bool + Copy,
     ) {
         dispatch!(simd_level(), simd => {
+            macro_rules! run {
+                ($eval:expr) => {
+                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
+                        self.eval_packed_u8_64(simd, off, count, $eval)
+                    })
+                };
+            }
             simd.vectorize(#[inline(always)] || match simd_pred {
                 U8SimdPred::Empty | U8SimdPred::All => unreachable!("handled in filter_dispatch"),
                 U8SimdPred::Eq(t) => {
                     let tv = u8x16::splat(simd, t);
-                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
-                        self.eval_packed_u8_64(simd, off, count, |v| v.simd_eq(tv))
-                    });
+                    run!(|v| v.simd_eq(tv));
                 }
                 U8SimdPred::Range { lo, span } => {
                     let (lv, sv) = (u8x16::splat(simd, lo), u8x16::splat(simd, span));
-                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
-                        self.eval_packed_u8_64(simd, off, count, |v| (v - lv).simd_lt(sv))
-                    });
+                    run!(|v| (v - lv).simd_lt(sv));
                 }
                 U8SimdPred::Lut16(lut) => {
                     let (lv, ff) = (u8x16::from_slice(simd, &lut), u8x16::splat(simd, 0xFF));
-                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
-                        self.eval_packed_u8_64(simd, off, count, |v| lv.swizzle_dyn(v).simd_eq(ff))
-                    });
+                    run!(|v| lv.swizzle_dyn(v).simd_eq(ff));
                 }
                 U8SimdPred::Bitset32(bytes) => {
                     const BIT_LUT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -972,11 +970,9 @@ impl<'a> MiniBlockIdsView<'a> {
                     let tbl_hi = u8x16::from_slice(simd, &bytes[16..32]);
                     let bit_lut = u8x16::from_slice(simd, &BIT_LUT);
                     let (mask_7, zero) = (u8x16::splat(simd, 7), u8x16::splat(simd, 0));
-                    self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
-                        self.eval_packed_u8_64(simd, off, count, |v| {
-                            !(tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3) & bit_lut.swizzle_dyn(v & mask_7))
-                                .simd_eq(zero)
-                        })
+                    run!(|v| {
+                        !(tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3) & bit_lut.swizzle_dyn(v & mask_7))
+                            .simd_eq(zero)
                     });
                 }
             });

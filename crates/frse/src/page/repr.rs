@@ -608,27 +608,24 @@ impl<'a> WholeDictView<'a> {
         }
         out_views.reserve(len);
         let buf_patch = u128::from(buffer_id) << 64;
+        let patch = |id: u32| {
+            let v = dict_views[id as usize];
+            if buffer_id != 0 && (v & 0xffff_ffff) > 12 {
+                v | buf_patch
+            } else {
+                v
+            }
+        };
         self.ids
             .for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
                 crate::codecs::mini_block::IdRangeRun::Repeat { id, count } => {
-                    let mut view = dict_views[id as usize];
-                    if buffer_id != 0 && (view & 0xffff_ffff) > 12 {
-                        view |= buf_patch;
-                    }
-                    out_views.resize(out_views.len() + count, view);
+                    out_views.resize(out_views.len() + count, patch(id));
                 }
                 crate::codecs::mini_block::IdRangeRun::Slice(chunk) => {
                     if buffer_id == 0 {
                         out_views.extend(chunk.iter().map(|&id| dict_views[id as usize]));
                     } else {
-                        out_views.extend(chunk.iter().map(|&id| {
-                            let view = dict_views[id as usize];
-                            if (view & 0xffff_ffff) > 12 {
-                                view | buf_patch
-                            } else {
-                                view
-                            }
-                        }));
+                        out_views.extend(chunk.iter().map(|&id| patch(id)));
                     }
                 }
             });
@@ -882,13 +879,10 @@ impl<'a> FramedPage<'a> {
 
     #[inline(always)]
     pub(super) fn delta16_prefix_lens(self) -> Result<Option<IndexedPackedU32<'a>>, FrseError> {
-        match self.layout.delta16_prefix_lens() {
-            Some(span) => Ok(Some(IndexedPackedU32::open_trusted(
-                self.slice(span),
-                self.num_rows(),
-            )?)),
-            None => Ok(None),
-        }
+        self.layout
+            .delta16_prefix_lens()
+            .map(|span| IndexedPackedU32::open_trusted(self.slice(span), self.num_rows()))
+            .transpose()
     }
 
     #[inline(always)]

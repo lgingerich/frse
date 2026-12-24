@@ -24,7 +24,7 @@ use super::decode::read_u12_token;
 use super::{SymbolTable, SymbolWidth};
 use crate::codecs::{Verdict, eval_prefix_between, eval_prefix_starts_with, eval_suffix_ends_with};
 use crate::util::bytes::{lcp_len, lcp_len_case, slices_eq_case as short_slices_eq_case};
-use crate::util::narrow;
+use crate::util::{narrow, partition_point_usize};
 
 /// Lexicographic byte-slice comparison, optionally ASCII case-insensitive.
 #[inline(always)]
@@ -614,12 +614,8 @@ fn build_symbol_nfa_entry(
     } else {
         START_NONE
     };
-    if (emit | cont_mask) != 0 {
-        start_flag |= EXIT_NONZERO_FLAG;
-    }
-    if finish_mask != 0 {
-        start_flag |= FINISH_FLAG;
-    }
+    start_flag |= (u8::from((emit | cont_mask) != 0) * EXIT_NONZERO_FLAG)
+        | (u8::from(finish_mask != 0) * FINISH_FLAG);
     (mask, start_flag)
 }
 
@@ -907,7 +903,7 @@ impl LexTok0Plan {
     ) -> bool {
         let mut hi = count;
         while !probe.is_empty() && hi > 0 {
-            let lo = bsearch_partition(0, hi, |mid| phrase(mid) <= probe);
+            let lo = partition_point_usize(0, hi, |mid| phrase(mid) <= probe);
             if lo == 0 {
                 break;
             }
@@ -944,29 +940,16 @@ impl LexTok0Plan {
     }
 }
 
-#[inline(always)]
-fn bsearch_partition(mut lo: usize, mut hi: usize, mut pred: impl FnMut(usize) -> bool) -> usize {
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if pred(mid) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
-}
-
 #[inline]
 fn lex_prefix_range<'a>(
     count: usize,
     phrase: impl Fn(usize) -> &'a [u8],
     prefix: &[u8],
 ) -> Option<(usize, usize)> {
-    let lo = bsearch_partition(0, count, |mid| phrase(mid) < prefix);
+    let lo = partition_point_usize(0, count, |mid| phrase(mid) < prefix);
     if lo >= count || !phrase(lo).starts_with(prefix) {
         return None;
     }
-    let end = bsearch_partition(lo + 1, count, |mid| phrase(mid).starts_with(prefix));
+    let end = partition_point_usize(lo + 1, count, |mid| phrase(mid).starts_with(prefix));
     Some((lo, end - 1))
 }

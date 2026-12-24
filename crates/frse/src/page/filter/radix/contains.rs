@@ -177,34 +177,34 @@ impl FramedScan<'_> {
                 }
                 dispatch!(simd_level(), simd => {
                     let scanner = finder.scanner(simd);
+                    macro_rules! scan_flat {
+                        ($pat:expr, $decode:expr) => {
+                            self.scan_radix_flat_const_len(
+                                flat,
+                                step,
+                                |rem| $pat.find_candidate_byte(simd, rem),
+                                |payload, span| {
+                                    $decode(payload, span);
+                                    scanner.contains(&row_buf[..res_len])
+                                },
+                                out,
+                            )
+                        };
+                    }
                     match ctx.meta {
                         ParsedRadixMeta::Nibble16 { alphabet } => {
                             let pat = NibbleNeedleSimd::prepare(simd, target, alphabet);
                             let regs = NibbleSimdRegisters::load(simd, alphabet);
-                            self.scan_radix_flat_const_len(
-                                flat,
-                                step,
-                                |rem| pat.find_candidate_byte(simd, rem),
-                                |payload, span| {
-                                    decode_nibble16_simd(simd, &payload[span.start..], res_len, regs, row_buf);
-                                    scanner.contains(&row_buf[..res_len])
-                                },
-                                out,
-                            );
+                            scan_flat!(pat, |payload: &[u8], span: Range<usize>| {
+                                decode_nibble16_simd(simd, &payload[span.start..], res_len, regs, row_buf);
+                            });
                         }
                         ParsedRadixMeta::Radix64 { alphabet } => {
                             let pat = Radix64NeedleSimd::prepare(simd, target, alphabet);
                             let regs = Radix64SimdRegisters::load(simd, alphabet);
-                            self.scan_radix_flat_const_len(
-                                flat,
-                                step,
-                                |rem| pat.find_candidate_byte(simd, rem),
-                                |payload, span| {
-                                    decode_radix64_simd(payload, span, res_len, regs, alphabet, row_buf);
-                                    scanner.contains(&row_buf[..res_len])
-                                },
-                                out,
-                            );
+                            scan_flat!(pat, |payload: &[u8], span: Range<usize>| {
+                                decode_radix64_simd(payload, span, res_len, regs, alphabet, row_buf);
+                            });
                         }
                         ParsedRadixMeta::SkeletonNibble16 { .. } => {
                             unreachable!("scan_packed_flat_const_len only handles Nibble16/Radix64")

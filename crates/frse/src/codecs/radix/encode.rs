@@ -44,7 +44,6 @@ pub(crate) const RADIX64_DISTINCT_BYTES_MAX: u32 = 96;
 /// rows to admit one exception.
 /// Minimum valid row count needed to admit at least one PFOR exception (`1/16` budget).
 pub(crate) const PFOR_ROWS_DIVISOR: usize = 16;
-const _: () = assert!(PFOR_ROWS_DIVISOR as u64 == ExceptionBudget::VALID_ROWS_DIVISOR);
 /// Share of sampled rows a top-K alphabet (or a skeleton with one) must cover when the sample
 /// does not fit the alphabet exactly. The rest become PFOR exceptions, which may take at most
 /// 1/16 (6.25%) of valid rows, so 95% leaves a margin for sampling error.
@@ -95,14 +94,11 @@ impl RadixEntropyStats {
     #[inline]
     #[must_use]
     pub(crate) fn is_high_entropy(&self, min_bigrams: u32, min_bpc: f64) -> bool {
-        if self.bigrams < min_bigrams || self.entropy_bpc < min_bpc {
-            return false;
-        }
-        if self.eight_grams >= ENTROPY_8GRAMS_MIN {
-            return u64::from(self.distinct_eight_grams) * 100
-                >= u64::from(self.eight_grams) * ENTROPY_8GRAM_DISTINCT_PERCENT_MIN;
-        }
-        true
+        self.bigrams >= min_bigrams
+            && self.entropy_bpc >= min_bpc
+            && (self.eight_grams < ENTROPY_8GRAMS_MIN
+                || u64::from(self.distinct_eight_grams) * 100
+                    >= u64::from(self.eight_grams) * ENTROPY_8GRAM_DISTINCT_PERCENT_MIN)
     }
 }
 
@@ -431,32 +427,9 @@ pub(crate) struct PforSizes {
     pub(crate) ceiling_bytes: u64,
 }
 
-/// PFOR exception budget: exceptions may cover at most 1/16 (6.25%) of the valid rows and
-/// 1/10 of the raw bytes. Both divisions floor on purpose: a budget never rounds up.
-struct ExceptionBudget {
-    rows_max: u64,
-    bytes_max: u64,
-}
-
-impl ExceptionBudget {
-    const VALID_ROWS_DIVISOR: u64 = 16;
-    const RAW_BYTES_DIVISOR: u64 = 10;
-
-    fn new<'a>(rows: &dyn RowSource<'a>, total_raw_bytes: u64) -> Self {
-        let valid_count: u64 = narrow(rows.len() - rows.null_count());
-        Self {
-            rows_max: valid_count / Self::VALID_ROWS_DIVISOR,
-            bytes_max: total_raw_bytes / Self::RAW_BYTES_DIVISOR,
-        }
-    }
-
-    /// True iff one more exception row of `row_len` bytes fits after `exception_count` rows
-    /// holding `exception_bytes` bytes.
-    fn admits(&self, exception_count: usize, exception_bytes: usize, row_len: usize) -> bool {
-        narrow::<u64, _>(exception_count) < self.rows_max
-            && narrow::<u64, _>(exception_bytes + row_len) <= self.bytes_max
-    }
-}
+/// PFOR exception raw-byte budget: exceptions may cover at most `1/16` (6.25%) of valid rows and
+/// `1/10` of raw bytes (both floor divisions).
+const PFOR_BYTES_DIVISOR: u64 = 10;
 
 #[derive(Default)]
 struct PforExcAccum {
@@ -500,7 +473,8 @@ pub(crate) fn encode_with_pfor_exceptions_into<'a>(
     if body_ceiling == 0 {
         return None;
     }
-    let budget = ExceptionBudget::new(rows, sizes.total_raw_bytes);
+    let rows_max = narrow::<u64, _>(rows.len() - rows.null_count()) / (PFOR_ROWS_DIVISOR as u64);
+    let bytes_max = sizes.total_raw_bytes / PFOR_BYTES_DIVISOR;
     let dir_start = out.len();
     let group_count = rows.len().div_ceil(PACKED_GROUP_SIZE);
     let dir_bytes = group_count * size_of::<u32>();
@@ -520,7 +494,9 @@ pub(crate) fn encode_with_pfor_exceptions_into<'a>(
             if let Some(written) = try_encode_row(row, out) {
                 payload_len += written;
             } else {
-                if !budget.admits(exc.ids.len(), u64_to_usize(exc.data_bytes), row.len()) {
+                if narrow::<u64, _>(exc.ids.len()) >= rows_max
+                    || exc.data_bytes + narrow::<u64, _>(row.len()) > bytes_max
+                {
                     return ControlFlow::Break(());
                 }
                 exc.push(start + i, row);

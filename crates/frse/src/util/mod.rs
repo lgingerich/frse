@@ -126,6 +126,24 @@ impl FastDivU32 {
     }
 }
 
+/// First index in `lo..=hi` where `pred(mid)` becomes `false` (monotonic predicate on `lo..hi`).
+#[inline(always)]
+pub(crate) fn partition_point_usize(
+    mut lo: usize,
+    mut hi: usize,
+    mut pred: impl FnMut(usize) -> bool,
+) -> usize {
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Reclaim excess heap capacity from a finished `Vec` when slack exceeds `max(len/8, 256B)`.
 #[inline]
 pub(crate) fn shrink_if_oversized<T>(vec: &mut Vec<T>) {

@@ -566,6 +566,26 @@ impl<'a> PageScan<'a> {
         FramedScan::new(fp, self.scope)
     }
 
+    /// Common preamble for non-empty-matching byte queries (`starts_with`, `ends_with`, `contains`):
+    /// prepares `out`, resolves empty needles to `all_active_valid`, and rejects non-ASCII needles
+    /// on `all_ascii` pages. Returns `Ok(true)` iff the caller still needs to scan the page.
+    pub(super) fn prepare_byte_query(
+        self,
+        needle: &[u8],
+        out: &mut Vec<u64>,
+    ) -> Result<bool, FrseError> {
+        if !self.prepare_output(out) {
+            return Ok(false);
+        }
+        if needle.is_empty() {
+            self.all_active_valid(out)?;
+            return Ok(false);
+        }
+        // ASCII case folding only maps `A-Z <-> a-z` (`<= 0x7F`), so a non-ASCII byte can never
+        // match any byte of an all-ASCII page under exact or ASCII case-insensitive comparison.
+        Ok(!(self.page.is_ascii() && !needle.is_ascii()))
+    }
+
     /// Open `MiniBlockIdsView` + `ActiveRows` for a `WholeDictionary` page and project matching IDs.
     pub(super) fn project_whole_dict(
         self,

@@ -164,7 +164,7 @@ impl FramedScan<'_> {
             {
                 return self.filter_in_delta16_symbol::<IGNORE_ASCII_CASE>(
                     (symbol_table, payload),
-                    (lens, plens, len_range),
+                    (plens, len_range),
                     body_needles,
                     out,
                 );
@@ -257,15 +257,14 @@ impl FramedScan<'_> {
                                 (&[][..], &[][..])
                             };
                             let args = ((table, sym_view, lens), (cp_len, len_range), verdicts);
-                            match table.width() {
-                                SymbolWidth::U8 => self
-                                    .scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
-                                        args.0, args.1, args.2, &set, out,
-                                    ),
-                                SymbolWidth::U12 => self
-                                    .scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
-                                        args.0, args.1, args.2, &set, out,
-                                    ),
+                            if table.width() == SymbolWidth::U8 {
+                                self.scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
+                                    args.0, args.1, args.2, &set, out,
+                                );
+                            } else {
+                                self.scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
+                                    args.0, args.1, args.2, &set, out,
+                                );
                             }
                         },
                     );
@@ -476,45 +475,32 @@ impl FramedScan<'_> {
 
     fn filter_in_delta16_symbol<const IGNORE_ASCII_CASE: bool>(
         self,
-        (symbol_table, payload): (SectionSpan, SectionSpan),
-        (lens, plens, len_range): (IndexedPackedU32<'_>, IndexedPackedU32<'_>, LenRange),
+        sym: (SectionSpan, SectionSpan),
+        (plens, len_range): (IndexedPackedU32<'_>, LenRange),
         body_needles: &[&[u8]],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let cp_len_u32 = self.fp.cp_len();
         let mut sorted_bodies: Vec<&[u8]> = body_needles.to_vec();
         sorted_bodies.sort_unstable_by(|a, b| cmp_bytes_case::<IGNORE_ASCII_CASE>(a, b));
         sorted_bodies.dedup_by(|a, b| bytes_eq(a, b, IGNORE_ASCII_CASE));
-
         let set = NeedleSet::<IGNORE_ASCII_CASE>::new(&sorted_bodies);
-        let sym_view = self.fp.symbol_view(payload)?;
-        self.fp.with_symbol_table(symbol_table, |table| {
-            let mut gbuf = GroupLens::new();
-            let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-            let mut row_buf = Vec::new();
-            for (g, out_word) in self.groups(out) {
-                let active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
-                let len_cand =
-                    unpack_group_and_filter_len(lens, len_range, g, active, &mut gbuf.rlens);
-                if len_cand == 0 {
-                    continue;
-                }
-                let glen = plens.unpack_group(g, &mut gbuf.plens);
-                let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-                *out_word |= for_each_delta16_quarter(len_cand, glen, |q_start, q_len, q_cand| {
+        let mut row_buf = Vec::new();
+        self.scan_delta16_symbol(
+            sym,
+            plens,
+            Some(len_range),
+            out,
+            |(cand, glen, cp_len), gbuf, grp| {
+                for_each_delta16_quarter(cand, glen, |q_start, q_len, q_cand| {
                     Self::eval_in_delta16_quarter::<IGNORE_ASCII_CASE>(
-                        (q_start, q_len, q_cand, cp_len_u32),
-                        (table, sym_view.stream),
+                        (q_start, q_len, q_cand, cp_len),
+                        (grp.table, grp.stream),
                         (&sorted_bodies, &set),
-                        (&gbuf, &tok_offs, &mut row_buf),
+                        (gbuf, &grp.tok_offs, &mut row_buf),
                     )
-                });
-            }
-        });
-        Ok(())
+                })
+            },
+        )
     }
 }
 

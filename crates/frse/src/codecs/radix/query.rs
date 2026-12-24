@@ -360,35 +360,14 @@ impl<S: Simd> Radix64NeedleSimd<S> {
 // Compressed-domain 1-byte first/last verdict LUTs for `Direct + Radix`
 // ================================================================================================
 
-struct ProbeAcc {
-    any: bool,
-    all: bool,
-}
-
-impl ProbeAcc {
-    const fn new() -> Self {
-        Self {
-            any: false,
-            all: true,
-        }
-    }
-
-    #[inline(always)]
-    fn record(&mut self, v: Verdict) -> Verdict {
-        self.any |= v != Verdict::Reject;
-        self.all &= v == Verdict::Accept;
-        v
-    }
-
-    #[inline(always)]
-    fn finish(self, fallback: RadixByteProbe) -> RadixByteProbe {
-        if !self.any {
-            RadixByteProbe::All(Verdict::Reject)
-        } else if self.all {
-            RadixByteProbe::All(Verdict::Accept)
-        } else {
-            fallback
-        }
+#[inline(always)]
+fn finish_probe(any: bool, all: bool, fallback: RadixByteProbe) -> RadixByteProbe {
+    if !any {
+        RadixByteProbe::All(Verdict::Reject)
+    } else if all {
+        RadixByteProbe::All(Verdict::Accept)
+    } else {
+        fallback
     }
 }
 
@@ -421,18 +400,20 @@ impl RadixByteProbe {
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
     ) -> Self {
         let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
-        let (mut pair, mut single, mut acc) = (
-            [Verdict::Reject; 256],
-            [Verdict::Reject; 16],
-            ProbeAcc::new(),
-        );
+        let (mut pair, mut single, mut any, mut all) =
+            ([Verdict::Reject; 256], [Verdict::Reject; 16], false, true);
+        let mut rec = |v: Verdict| {
+            any |= v != Verdict::Reject;
+            all &= v == Verdict::Accept;
+            v
+        };
         for d0 in 0..digits {
-            single[d0] = acc.record(eval(&[db[d0]], single_exact, false));
+            single[d0] = rec(eval(&[db[d0]], single_exact, false));
             for d1 in 0..digits {
-                pair[d0 | (d1 << 4)] = acc.record(eval(&[db[d0], db[d1]], false, false));
+                pair[d0 | (d1 << 4)] = rec(eval(&[db[d0], db[d1]], false, false));
             }
         }
-        acc.finish(Self::Nibble16 { pair, single })
+        finish_probe(any, all, Self::Nibble16 { pair, single })
     }
 
     #[must_use]
@@ -441,11 +422,14 @@ impl RadixByteProbe {
         eval: impl Fn(&[u8], bool, bool) -> Verdict,
     ) -> Self {
         let (digits, db) = (alphabet.digits(), alphabet.digit_bytes());
-        let (mut lut, mut acc) = ([Verdict::Reject; 64], ProbeAcc::new());
+        let (mut lut, mut any, mut all) = ([Verdict::Reject; 64], false, true);
         for d0 in 0..digits {
-            lut[d0] = acc.record(eval(&[db[d0]], false, false));
+            let v = eval(&[db[d0]], false, false);
+            any |= v != Verdict::Reject;
+            all &= v == Verdict::Accept;
+            lut[d0] = v;
         }
-        acc.finish(Self::Radix64 { lut })
+        finish_probe(any, all, Self::Radix64 { lut })
     }
 
     fn build_skeleton_lut(
@@ -459,19 +443,24 @@ impl RadixByteProbe {
         let mut buf = [0u8; 64];
         let len = template.len();
         buf[..len].copy_from_slice(template);
-        let (mut lut, mut acc) = ([Verdict::Reject; 256], ProbeAcc::new());
+        let (mut lut, mut any, mut all) = ([Verdict::Reject; 256], false, true);
+        let mut rec = |v: Verdict| {
+            any |= v != Verdict::Reject;
+            all &= v == Verdict::Accept;
+            v
+        };
         for d0 in 0..digits {
             buf[pos_lo] = db[d0];
             if let Some(p1) = pos_hi {
                 for d1 in 0..digits {
                     buf[p1] = db[d1];
-                    lut[d0 | (d1 << 4)] = acc.record(eval(&buf[..len]));
+                    lut[d0 | (d1 << 4)] = rec(eval(&buf[..len]));
                 }
             } else {
-                lut[d0] = acc.record(eval(&buf[..len]));
+                lut[d0] = rec(eval(&buf[..len]));
             }
         }
-        acc.finish(Self::Skeleton { lut })
+        finish_probe(any, all, Self::Skeleton { lut })
     }
 
     #[must_use]

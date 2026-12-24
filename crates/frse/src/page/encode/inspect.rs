@@ -141,7 +141,7 @@ impl AnchorSample<'_> {
     }
 
     #[inline]
-    fn scale_valid(&self, sampled: u32) -> usize {
+    pub(super) fn scale_valid(&self, sampled: u32) -> usize {
         if self.sampled_valid_count == 0 {
             return 0;
         }
@@ -150,18 +150,6 @@ impl AnchorSample<'_> {
                 .round(),
         )
         .min(self.valid_count())
-    }
-
-    /// Estimated non-empty valid rows across the full block.
-    #[inline]
-    pub(super) fn estimated_nonempty_rows(&self) -> usize {
-        self.scale_valid(self.sampled_nonempty_count)
-    }
-
-    /// Estimated valid rows with non-empty post-`standard_cp_len` body across the full block.
-    #[inline]
-    pub(super) fn estimated_nonempty_body_rows(&self) -> usize {
-        self.scale_valid(self.post.sampled_nonempty_body_rows)
     }
 
     /// Estimated full-block `[4] ROW_LENS` (`IndexedPackedU32`) wire length (zero allocations).
@@ -311,12 +299,20 @@ impl<'a> AnchorSample<'a> {
             )
         };
         let sample_const_prefix = const_prefix.unwrap_or(&[]);
-        let standard_cp_len = resolve_standard_cp_len(
-            sample_const_prefix,
-            nonempty_count,
-            sampled_valid_count,
-            valid_count,
-        );
+        let standard_cp_len = if sample_const_prefix.len() >= 2 && sampled_valid_count > 0 {
+            let est_nonempty = f64_to_usize(
+                ((nonempty_count as f64) * (valid_count as f64) / (sampled_valid_count as f64))
+                    .round(),
+            )
+            .min(valid_count);
+            if wire_cost::const_prefix_clears_threshold(sample_const_prefix.len(), est_nonempty) {
+                sample_const_prefix.len()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let active_groups = (population_chunks as usize).min(rows.len().div_ceil(CHUNK_ROWS));
         let post = compute_post_prefix_stats(
             &sample_slots,
@@ -428,28 +424,6 @@ fn tally_sample_slots<'a>(
         incidence,
         const_prefix,
     )
-}
-
-#[inline]
-fn resolve_standard_cp_len(
-    sample_const_prefix: &[u8],
-    sampled_nonempty: u32,
-    sampled_valid: usize,
-    valid_count: usize,
-) -> usize {
-    let cp = sample_const_prefix.len();
-    if cp < 2 || sampled_valid == 0 {
-        return 0;
-    }
-    let est_nonempty = f64_to_usize(
-        ((sampled_nonempty as f64) * (valid_count as f64) / (sampled_valid as f64)).round(),
-    )
-    .min(valid_count);
-    if wire_cost::const_prefix_clears_threshold(cp, est_nonempty) {
-        cp
-    } else {
-        0
-    }
 }
 
 /// Post-`standard_cp_len` body byte entropy and `Delta16` telemetry accumulated in a single pass
