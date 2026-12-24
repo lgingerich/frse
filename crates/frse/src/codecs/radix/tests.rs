@@ -30,7 +30,7 @@ fn radix64_ceiling_check_agrees_with_encoder_at_every_ceiling() {
     };
     let encoded = |ceiling: usize| {
         encode_with_pfor_exceptions(&source, &sizes(ceiling), |row, out| {
-            alphabet.try_encode_row::<false>(row, out)
+            alphabet.try_encode_row(row, out)
         })
     };
     let RadixEncoded {
@@ -41,11 +41,8 @@ fn radix64_ceiling_check_agrees_with_encoder_at_every_ceiling() {
     let exact = payload.len() + 64 + exceptions.map_or(0, |exception| exception.wire_len());
     for ceiling in exact - 3..=exact + 3 {
         assert_eq!(
-            count_with_pfor_exceptions(&source, &sizes(ceiling), |row, out| {
-                alphabet.try_encode_row::<true>(row, out)
-            })
-            .is_some(),
             encoded(ceiling).is_some(),
+            ceiling > exact,
             "ceiling {ceiling}, exact wire {exact}"
         );
     }
@@ -150,7 +147,7 @@ fn skeleton_decode_row_simd_all_length_boundaries() {
         assert!(skeleton.matches_row(&row, &alphabet));
 
         let mut packed = Vec::new();
-        let encoded = skeleton.try_encode_row::<false>(&row, &alphabet, &mut packed);
+        let encoded = skeleton.try_encode_row(&row, &alphabet, &mut packed);
         assert!(encoded.is_some());
         packed.resize(packed.len() + 32, 0);
 
@@ -461,7 +458,6 @@ fn assert_pfor_matches(
     matches_fn: impl Fn(&[u8]) -> bool,
     encode_fn: impl Fn(&[u8], &mut Vec<u8>),
     try_alloc: impl FnMut(&[u8], &mut Vec<u8>) -> Option<usize>,
-    try_count: impl FnMut(&[u8], &mut Vec<u8>) -> Option<usize>,
 ) {
     use super::encode::TEST_RADIX_PADDING_BYTES;
     use crate::util::input::RowSource;
@@ -491,7 +487,6 @@ fn assert_pfor_matches(
         ceiling_bytes: u64::MAX,
     };
     let enc = encode_with_pfor_exceptions(source, &sizes, try_alloc).expect("pfor");
-    let cnt = count_with_pfor_exceptions(source, &sizes, try_count).expect("count");
     let exc = enc.exceptions.as_deref().expect("exceptions");
     let mut ref_group_off: Vec<u32> =
         (0..source.len().div_ceil(crate::util::wire::PACKED_GROUP_SIZE))
@@ -510,10 +505,6 @@ fn assert_pfor_matches(
             exc.data.as_slice()
         ),
         (exc_ids.as_slice(), exc_off.as_slice(), exc_data.as_slice())
-    );
-    assert_eq!(
-        (cnt.payload_bytes, cnt.exception_wire_bytes),
-        (narrow(ref_pay.len()), narrow(exc.wire_len()))
     );
 }
 
@@ -535,8 +526,7 @@ fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
         Alphabet16::WIRE_LEN,
         |r| hex.covers(r),
         |r, o| hex.encode(r, o),
-        |r, s| hex.try_encode_row::<false>(r, s),
-        |r, s| hex.try_encode_row::<true>(r, s),
+        |r, s| hex.try_encode_row(r, s),
     );
 
     // 2. SkeletonNibble16: wrong-len, bad-delimiter, mid-row and final variable-byte exceptions.
@@ -555,9 +545,8 @@ fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
         &sk_src,
         Alphabet16::WIRE_LEN + sk.wire_len(),
         |r| sk.matches_row(r, &hex),
-        |r, o| assert!(sk.try_encode_row::<false>(r, &hex, o).is_some()),
-        |r, s| sk.try_encode_row::<false>(r, &hex, s),
-        |r, s| sk.try_encode_row::<true>(r, &hex, s),
+        |r, o| assert!(sk.try_encode_row(r, &hex, o).is_some()),
+        |r, s| sk.try_encode_row(r, &hex, s),
     );
 
     // 3. Radix64: mod 4 in 0..4, mid-chunk and remainder exceptions.
@@ -577,8 +566,7 @@ fn try_encode_row_pfor_rollback_matches_two_pass_reference() {
         Alphabet64::WIRE_LEN,
         |r| b64.covers(r),
         |r, o| b64.encode(r, o),
-        |r, s| b64.try_encode_row::<false>(r, s),
-        |r, s| b64.try_encode_row::<true>(r, s),
+        |r, s| b64.try_encode_row(r, s),
     );
 }
 
@@ -700,10 +688,7 @@ fn skeleton_decode_simd_covers_all_64_var_positions_and_constants() {
             }
             let sk = SkeletonTemplate::from_parts(narrow(total_len), tpl, cm);
             let mut packed = Vec::new();
-            assert!(
-                sk.try_encode_row::<false>(&row, &hex, &mut packed)
-                    .is_some()
-            );
+            assert!(sk.try_encode_row(&row, &hex, &mut packed).is_some());
             let mut packed_padded = packed.clone();
             packed_padded.resize(packed.len() + 32, 0);
 

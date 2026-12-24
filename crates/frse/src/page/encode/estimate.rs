@@ -12,7 +12,7 @@
 //!   emitted `FRSE` wire layout (high-entropy Radix fast-paths inside `encode_sample` with zero BPE).
 
 use super::inspect::AnchorSample;
-use super::plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block};
+use super::plan::{BlockPlan, WholeDictionaryCandidate, plan_block};
 use super::scratch::PageEncodeScratch;
 use super::wire_cost::{
     self, COMPACT_ANCHOR_MIN_BYTES, INDEXED_PACKED_CONSTANT_BYTES, effective_block_config,
@@ -68,92 +68,6 @@ impl SizeEstimate {
     }
 }
 
-/// Target dimensions for scaling an encoded sample `Framed` page to full-block size.
-#[derive(Clone, Copy)]
-struct ScaleTarget {
-    full_rows: usize,
-    active_slots: usize,
-    inactive_groups: usize,
-    full_raw: usize,
-    full_nonempty: usize,
-    row_lens_wire: usize,
-}
-
-#[derive(Clone, Copy)]
-struct SampleDims {
-    rows: usize,
-    raw: usize,
-    nonempty: usize,
-}
-
-#[derive(Clone, Copy)]
-struct FramingCost {
-    has_validity: bool,
-    validity_len: usize,
-    checksum_len: usize,
-}
-
-impl FramingCost {
-    const NONE: Self = Self {
-        has_validity: false,
-        validity_len: 0,
-        checksum_len: 0,
-    };
-
-    fn for_source<'a>(rows: &dyn RowSource<'a>, config: &CodecConfig) -> Self {
-        let row_count = rows.len();
-        let null_count = rows.null_count();
-        let validity_len = if config.store_validity() && null_count > 0 && null_count < row_count {
-            match rows.validity_bitmap() {
-                Some(bitmap) => crate::util::bitmap::encoded_validity_wire_len(bitmap, row_count),
-                None => wire_cost::validity_wire_len(row_count, null_count, true),
-            }
-        } else {
-            0
-        };
-        Self {
-            has_validity: validity_len > 0,
-            validity_len,
-            checksum_len: usize::from(config.checksum()) * CHECKSUM_BYTES,
-        }
-    }
-
-    fn total_for_sections(self, section_count: usize) -> u64 {
-        (header_and_dir_bytes(section_count) + self.validity_len + self.checksum_len) as u64
-    }
-}
-
-fn empty_estimate(row_count: usize, framing: FramingCost) -> SizeEstimate {
-    let section_count = usize::from(row_count > 0) + usize::from(framing.has_validity);
-    SizeEstimate {
-        estimated_bytes: framing.total_for_sections(section_count)
-            + (usize::from(row_count > 0) * INDEXED_PACKED_CONSTANT_BYTES) as u64,
-        anchor_mode: AnchorMode::Direct,
-        residual_mode: ResidualMode::Empty,
-    }
-}
-
-fn direct_raw_estimate(
-    row_count: usize,
-    row_lens_wire: usize,
-    full_raw: usize,
-    framing: FramingCost,
-) -> SizeEstimate {
-    let slots = wire_cost::framed_section_count(
-        AnchorMode::Direct,
-        ResidualMode::Raw,
-        row_count,
-        false,
-        framing.has_validity,
-        true,
-    );
-    SizeEstimate {
-        estimated_bytes: framing.total_for_sections(slots) + (row_lens_wire + full_raw) as u64,
-        anchor_mode: AnchorMode::Direct,
-        residual_mode: ResidualMode::Raw,
-    }
-}
-
 /// Estimate the compressed wire size and winning modes for `rows`.
 #[inline(never)]
 pub(super) fn estimate_source<'a>(
@@ -161,24 +75,33 @@ pub(super) fn estimate_source<'a>(
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
 ) -> SizeEstimate {
-    let row_count = rows.len();
-    let framing = FramingCost::for_source(rows, config);
-    if rows.null_count() == row_count {
-        return empty_estimate(
-            row_count,
-            FramingCost {
-                has_validity: false,
-                validity_len: 0,
-                ..framing
-            },
-        );
+    let (row_count, null_count) = (rows.len(), rows.null_count());
+    let checksum_len = usize::from(config.checksum()) * CHECKSUM_BYTES;
+    let validity_len = if config.store_validity() && null_count > 0 && null_count < row_count {
+        rows.validity_bitmap().map_or_else(
+            || row_count.div_ceil(8),
+            |bm| crate::util::bitmap::encoded_validity_wire_len(bm, row_count),
+        )
+    } else {
+        0
+    };
+    let framing = (validity_len > 0, validity_len + checksum_len);
+    let empty = |has_val: bool, extra: usize| SizeEstimate {
+        estimated_bytes: (header_and_dir_bytes(usize::from(row_count > 0) + usize::from(has_val))
+            + extra
+            + usize::from(row_count > 0) * INDEXED_PACKED_CONSTANT_BYTES)
+            as u64,
+        anchor_mode: AnchorMode::Direct,
+        residual_mode: ResidualMode::Empty,
+    };
+    if null_count == row_count {
+        return empty(false, checksum_len);
     }
     let sample = AnchorSample::collect(rows);
     let exact_total_raw = sample.estimated_total_raw_bytes();
     if sample.valid_count() == 0 || exact_total_raw == 0 {
-        return empty_estimate(row_count, framing);
+        return empty(framing.0, framing.1);
     }
-
     // Exact full-block fast path for small blocks (`<= 512` rows and `<= 128 KiB`).
     if sample.sampled_slots as usize == row_count
         && sample.sampled_bytes as usize == exact_total_raw
@@ -194,7 +117,6 @@ pub(super) fn estimate_source<'a>(
             };
         }
     }
-
     let effective_config = effective_block_config(config, exact_total_raw);
     match plan_block(
         &sample,
@@ -204,20 +126,26 @@ pub(super) fn estimate_source<'a>(
         BlockPlan::WholeDictionary => {
             estimate_whole_dictionary(&sample, &effective_config, framing, scratch)
         }
-        BlockPlan::Framed(FramedPlan::Direct { .. } | FramedPlan::Delta16 { .. }) => {
+        BlockPlan::Direct | BlockPlan::Delta16 => {
             estimate_framed_sample(rows, &sample, &effective_config, framing, scratch)
         }
     }
 }
 
-/// Encode `sample_rows` with `sample_cfg` (with WD/validity/checksum disabled) and scale the
-/// resulting framed wire layout to `target`.
+/// Encode `sample_rows` (with WD/validity/checksum disabled) and scale the resulting `Framed` page
+/// to `(active_slots, inactive_groups, full_raw, full_nonempty, row_lens_wire)`.
 fn encode_and_scale_framed_sample<'a>(
     sample_rows: &dyn RowSource<'a>,
     sample_cfg: &CodecConfig,
-    dims: SampleDims,
-    target: ScaleTarget,
-    framing: FramingCost,
+    (s_rows, s_raw, s_nonempty): (usize, usize, usize),
+    (active_slots, inactive_groups, full_raw, full_nonempty, row_lens_wire): (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ),
+    (has_val, framing_extra): (bool, usize),
     scratch: &mut PageEncodeScratch,
 ) -> Option<(u64, FramedLayout)> {
     let mut wire = Vec::new();
@@ -225,110 +153,162 @@ fn encode_and_scale_framed_sample<'a>(
     let ValidatedLayout::Framed(fl) = ValidatedLayout::parse(&wire).ok()? else {
         return None;
     };
-    Some((scale_framed_page(&wire, fl, dims, target, framing), fl))
+    let row_scale = if s_rows > 0 {
+        (active_slots as f64) / (s_rows as f64)
+    } else {
+        1.0
+    };
+    let cp_len = fl.const_prefix.map_or(0, |s| s.len as usize);
+    let sample_res = s_raw.saturating_sub(s_nonempty.saturating_mul(cp_len));
+    let full_res = full_raw.saturating_sub(full_nonempty.saturating_mul(cp_len));
+    let byte_scale = if sample_res > 0 {
+        (full_res as f64) / (sample_res as f64)
+    } else if s_raw > 0 {
+        (full_raw as f64) / (s_raw as f64)
+    } else {
+        1.0
+    };
+    let scale_for_sec = |len: usize| {
+        if len <= INDEXED_PACKED_CONSTANT_BYTES && inactive_groups == 0 {
+            len
+        } else {
+            scale_bytes(len, row_scale) + inactive_groups * INACTIVE_FOR_GROUP_BYTES
+        }
+    };
+    let scale_stream_sec = |sec: &[u8], hdr_bytes: usize| {
+        let stream_len = sec
+            .get(hdr_bytes..)
+            .and_then(|s| s.first_chunk::<4>())
+            .map_or(0, |b| u32::from_le_bytes(*b) as usize);
+        let idx_len = sec.len().saturating_sub(hdr_bytes + 4 + stream_len);
+        hdr_bytes + 4 + scale_bytes(stream_len, byte_scale) + scale_for_sec(idx_len)
+    };
+    let res_bytes = match fl.residuals {
+        ResidualLayout::Empty => 0,
+        ResidualLayout::Raw { payload } => scale_bytes(payload.len as usize, byte_scale),
+        ResidualLayout::Radix {
+            meta,
+            exceptions,
+            payload,
+            ..
+        } => {
+            let exc_len = exceptions.map_or(0, |s| s.len as usize);
+            meta.len as usize + scale_bytes(payload.len as usize + exc_len, byte_scale)
+        }
+        ResidualLayout::Symbol {
+            symbol_table,
+            payload,
+        } => symbol_table.len as usize + scale_stream_sec(payload.slice(&wire), 0),
+        ResidualLayout::RowLz { payload } => {
+            let sec = payload.slice(&wire);
+            let dict_len = sec
+                .first_chunk::<2>()
+                .map_or(0, |b| usize::from(u16::from_le_bytes(*b)));
+            scale_stream_sec(sec, 2 + dict_len)
+        }
+    };
+    let d16_bytes = fl
+        .delta16_prefix_lens
+        .map_or(0, |s| scale_for_sec(s.len as usize));
+    let hdr_bytes = fl.header.header_and_dir_bytes() + 4 * usize::from(has_val);
+    let total = hdr_bytes + framing_extra + row_lens_wire + cp_len + d16_bytes + res_bytes;
+    Some((total as u64, fl))
 }
 
 fn estimate_whole_dictionary(
     sample: &AnchorSample<'_>,
     config: &CodecConfig,
-    framing: FramingCost,
+    (has_val, framing_extra): (bool, usize),
     scratch: &mut PageEncodeScratch,
 ) -> SizeEstimate {
     let (est_distinct_valid, est_unique_bytes) = sample.extrapolate_whole_dictionary_cardinality();
     let est_distinct = est_distinct_valid + usize::from(sample.has_nulls());
     let mini_ids_wire = sample.estimate_whole_dict_ids_wire(est_distinct);
     let dict_row_lens_wire = sample.estimate_unique_row_lens_wire(est_distinct);
-    let flat_dict_page_wire = wire_cost::flat_dict_page_wire_len(
+    let flat_dict = wire_cost::flat_dict_page_wire_len(
         narrow(est_distinct),
         dict_row_lens_wire,
         est_unique_bytes,
     );
-
     let dict_page_wire =
         if est_unique_bytes < COMPACT_ANCHOR_MIN_BYTES || sample.unique_rows.is_empty() {
-            flat_dict_page_wire
+            flat_dict
         } else {
             let mut sorted_unique = sample.unique_rows.clone();
             sorted_unique.sort_unstable();
             let dict_rows = SliceRows::new_at(&sorted_unique, None, 0)
                 .expect("deduplicated sample rows are valid");
-            let dict_config = effective_block_config(
+            let dict_cfg = effective_block_config(
                 &config
                     .with_whole_dictionary(false)
                     .with_store_validity(false)
                     .with_checksum(false),
                 est_unique_bytes,
             );
-            let dims = SampleDims {
-                rows: sorted_unique.len(),
-                raw: sample.unique_bytes as usize,
-                nonempty: sorted_unique.iter().filter(|r| !r.is_empty()).count(),
-            };
-            let target = ScaleTarget {
-                full_rows: est_distinct,
-                active_slots: est_distinct,
-                inactive_groups: 0,
-                full_raw: est_unique_bytes,
-                full_nonempty: est_distinct_valid,
-                row_lens_wire: dict_row_lens_wire,
-            };
+            let s_nonempty = sorted_unique.iter().filter(|r| !r.is_empty()).count();
             let compact = encode_and_scale_framed_sample(
                 &dict_rows,
-                &dict_config,
-                dims,
-                target,
-                FramingCost::NONE,
+                &dict_cfg,
+                (
+                    sorted_unique.len(),
+                    sample.unique_bytes as usize,
+                    s_nonempty,
+                ),
+                (
+                    est_distinct,
+                    0,
+                    est_unique_bytes,
+                    est_distinct_valid,
+                    dict_row_lens_wire,
+                ),
+                (false, 0),
                 scratch,
             )
-            .map_or(flat_dict_page_wire, |(bytes, _)| u64_to_usize(bytes));
-            let flat_whole_page_wire = flat_dict_page_wire.saturating_add(mini_ids_wire);
+            .map_or(flat_dict, |(bytes, _)| u64_to_usize(bytes));
             if wire_cost::whole_dict_compaction_beats_flat(
                 compact,
-                flat_dict_page_wire,
-                flat_whole_page_wire,
+                flat_dict,
+                flat_dict.saturating_add(mini_ids_wire),
             ) {
                 compact
             } else {
-                flat_dict_page_wire
+                flat_dict
             }
         };
-    let section_count = 2 + usize::from(framing.has_validity);
     SizeEstimate {
-        estimated_bytes: framing.total_for_sections(section_count)
-            + (dict_page_wire + mini_ids_wire) as u64,
+        estimated_bytes: (header_and_dir_bytes(2 + usize::from(has_val))
+            + framing_extra
+            + dict_page_wire
+            + mini_ids_wire) as u64,
         anchor_mode: AnchorMode::WholeDictionary,
         residual_mode: ResidualMode::Empty,
     }
 }
 
+type FramedSampleSlices<'a> = (Vec<&'a [u8]>, Option<Vec<u8>>, (usize, usize, usize));
+
 fn collect_framed_sample_slices<'a>(
     rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
-) -> (Vec<&'a [u8]>, Option<Vec<u8>>, SampleDims) {
+) -> FramedSampleSlices<'a> {
     let mut sub_slices: Vec<&'a [u8]> = Vec::with_capacity(sample.sample_slots.len());
     let mut sub_validity = vec![0u8; sample.sample_slots.len().div_ceil(8)];
-    let mut has_sample_nulls = false;
-    let mut raw = 0usize;
-    let mut nonempty = 0usize;
-
+    let (mut has_nulls, mut raw, mut nonempty) = (false, 0usize, 0usize);
     for (idx, &(is_valid, bytes)) in sample.sample_slots.iter().enumerate() {
         if is_valid {
             sub_validity[idx >> 3] |= 1u8 << (idx & 7);
             let slice = &bytes[..bytes.len().min(SAMPLE_ROW_CAP)];
-            if !slice.is_empty() {
-                raw += slice.len();
-                nonempty += 1;
-            }
+            raw += slice.len();
+            nonempty += usize::from(!slice.is_empty());
             sub_slices.push(slice);
         } else {
-            has_sample_nulls = true;
+            has_nulls = true;
             sub_slices.push(&[]);
         }
     }
-
     if raw == 0 {
         sub_slices.clear();
-        has_sample_nulls = false;
+        has_nulls = false;
         let mut empty_visits = 0usize;
         let _ = visit_strided_rows(rows, sample.valid_count(), 16, true, |_, _, row| {
             if row.is_empty() {
@@ -342,29 +322,35 @@ fn collect_framed_sample_slices<'a>(
             raw >= RARE_BLOB_BACKFILL_BUDGET
         });
     }
-    let dims = SampleDims {
-        rows: sub_slices.len(),
-        raw,
-        nonempty,
-    };
-    (sub_slices, has_sample_nulls.then_some(sub_validity), dims)
+    let dims = (sub_slices.len(), raw, nonempty);
+    (sub_slices, has_nulls.then_some(sub_validity), dims)
 }
 
 fn estimate_framed_sample<'a>(
     rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
     config: &CodecConfig,
-    framing: FramingCost,
+    (has_val, framing_extra): (bool, usize),
     scratch: &mut PageEncodeScratch,
 ) -> SizeEstimate {
-    let row_count = sample.row_count();
-    let full_raw = sample.estimated_total_raw_bytes();
-    let row_lens_wire = sample.estimated_row_lens_wire();
+    let (row_count, full_raw, row_lens_wire) = (
+        sample.row_count(),
+        sample.estimated_total_raw_bytes(),
+        sample.estimated_row_lens_wire(),
+    );
+    let raw_fallback = || SizeEstimate {
+        estimated_bytes: (header_and_dir_bytes(
+            usize::from(row_count > 0) + usize::from(has_val) + 1,
+        ) + framing_extra
+            + row_lens_wire
+            + full_raw) as u64,
+        anchor_mode: AnchorMode::Direct,
+        residual_mode: ResidualMode::Raw,
+    };
     let (sub_slices, sub_validity, dims) = collect_framed_sample_slices(rows, sample);
-    if dims.raw == 0 {
-        return direct_raw_estimate(row_count, row_lens_wire, full_raw, framing);
+    if dims.1 == 0 {
+        return raw_fallback();
     }
-
     let sub_src = SliceRows::new_at(&sub_slices, sub_validity.as_deref(), 0)
         .expect("sample slices are valid");
     let sample_cfg = config
@@ -382,135 +368,29 @@ fn estimate_framed_sample<'a>(
         )
         .min(sample.valid_count())
     } else {
-        dims.nonempty.min(sample.valid_count())
+        dims.2.min(sample.valid_count())
     };
-    let target = ScaleTarget {
-        full_rows: row_count,
-        active_slots,
-        inactive_groups,
-        full_raw,
-        full_nonempty,
-        row_lens_wire,
-    };
-    let Some((estimated_bytes, fl)) =
-        encode_and_scale_framed_sample(&sub_src, &sample_cfg, dims, target, framing, scratch)
-    else {
-        return direct_raw_estimate(row_count, row_lens_wire, full_raw, framing);
+    let Some((estimated_bytes, fl)) = encode_and_scale_framed_sample(
+        &sub_src,
+        &sample_cfg,
+        dims,
+        (
+            active_slots,
+            inactive_groups,
+            full_raw,
+            full_nonempty,
+            row_lens_wire,
+        ),
+        (has_val, framing_extra),
+        scratch,
+    ) else {
+        return raw_fallback();
     };
     SizeEstimate {
         estimated_bytes,
         anchor_mode: fl.header.anchor_mode,
         residual_mode: fl.header.residual_mode,
     }
-}
-
-fn scale_residual_section(
-    wire: &[u8],
-    residuals: ResidualLayout,
-    byte_scale: f64,
-    scale_for_section: impl Fn(usize) -> usize,
-) -> (usize, bool, bool) {
-    match residuals {
-        ResidualLayout::Empty => (0, false, false),
-        ResidualLayout::Raw { payload } => (
-            scale_bytes(payload.len as usize, byte_scale),
-            false,
-            payload.len > 0,
-        ),
-        ResidualLayout::Radix {
-            meta,
-            exceptions,
-            payload,
-            ..
-        } => {
-            let exc_len = exceptions.map_or(0, |s| s.len as usize);
-            let bytes = meta.len as usize + scale_bytes(payload.len as usize + exc_len, byte_scale);
-            (bytes, exceptions.is_some(), false)
-        }
-        ResidualLayout::Symbol {
-            symbol_table,
-            payload,
-        } => {
-            let sec = payload.slice(wire);
-            let stream_len = sec
-                .first_chunk::<4>()
-                .map_or(0, |b| u32::from_le_bytes(*b) as usize);
-            let tok_idx_len = sec.len().saturating_sub(4 + stream_len);
-            let bytes = symbol_table.len as usize
-                + 4
-                + scale_bytes(stream_len, byte_scale)
-                + scale_for_section(tok_idx_len);
-            (bytes, false, false)
-        }
-        ResidualLayout::RowLz { payload } => {
-            let sec = payload.slice(wire);
-            let dict_len = sec
-                .first_chunk::<2>()
-                .map_or(0, |b| usize::from(u16::from_le_bytes(*b)));
-            let hdr = 2 + dict_len;
-            let stream_len = sec
-                .get(hdr..)
-                .and_then(|s| s.first_chunk::<4>())
-                .map_or(0, |b| u32::from_le_bytes(*b) as usize);
-            let comp_lens_len = sec.len().saturating_sub(hdr + 4 + stream_len);
-            let bytes =
-                hdr + 4 + scale_bytes(stream_len, byte_scale) + scale_for_section(comp_lens_len);
-            (bytes, false, false)
-        }
-    }
-}
-
-/// Scale an encoded sample `Framed` page's wire sections to `target` dimensions.
-fn scale_framed_page(
-    wire: &[u8],
-    fl: FramedLayout,
-    dims: SampleDims,
-    target: ScaleTarget,
-    framing: FramingCost,
-) -> u64 {
-    let row_scale = if dims.rows > 0 {
-        (target.active_slots as f64) / (dims.rows as f64)
-    } else {
-        1.0
-    };
-    let cp_len = fl.const_prefix.map_or(0, |s| s.len as usize);
-    let sample_res = dims
-        .raw
-        .saturating_sub(dims.nonempty.saturating_mul(cp_len));
-    let full_res = target
-        .full_raw
-        .saturating_sub(target.full_nonempty.saturating_mul(cp_len));
-    let byte_scale = if sample_res > 0 {
-        (full_res as f64) / (sample_res as f64)
-    } else if dims.raw > 0 {
-        (target.full_raw as f64) / (dims.raw as f64)
-    } else {
-        1.0
-    };
-    let inactive_overhead = target.inactive_groups * INACTIVE_FOR_GROUP_BYTES;
-    let scale_for_section = |len: usize| -> usize {
-        if len <= INDEXED_PACKED_CONSTANT_BYTES && target.inactive_groups == 0 {
-            len
-        } else {
-            scale_bytes(len, row_scale) + inactive_overhead
-        }
-    };
-
-    let d16_bytes = fl
-        .delta16_prefix_lens
-        .map_or(0, |s| scale_for_section(s.len as usize));
-    let (res_bytes, has_exceptions, has_raw_payload) =
-        scale_residual_section(wire, fl.residuals, byte_scale, scale_for_section);
-    let body = target.row_lens_wire + cp_len + d16_bytes + res_bytes;
-    let section_count = wire_cost::framed_section_count(
-        fl.header.anchor_mode,
-        fl.header.residual_mode,
-        target.full_rows,
-        fl.const_prefix.is_some(),
-        framing.has_validity,
-        has_exceptions || has_raw_payload,
-    );
-    framing.total_for_sections(section_count) + body as u64
 }
 
 #[cfg(test)]
@@ -760,10 +640,7 @@ mod tests {
             &CodecConfig::default(),
             WholeDictionaryCandidate::Included,
         );
-        assert_eq!(
-            plan,
-            BlockPlan::Framed(FramedPlan::Direct { skip_symbol: false })
-        );
+        assert_eq!(plan, BlockPlan::Direct);
 
         let mut enc = FrseEncoder::new();
         let est = enc.estimate(EncodeInput::slices(&refs)).expect("estimate");

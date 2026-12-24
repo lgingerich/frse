@@ -9,7 +9,7 @@ use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
 };
 use crate::config::CodecConfig;
-use crate::page::layout::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode, header_and_dir_bytes};
+use crate::page::layout::{DELTA16_GROUP_SIZE, header_and_dir_bytes};
 use crate::util::bytes::lcp_len;
 use crate::util::wire::{
     CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
@@ -86,62 +86,8 @@ pub(super) const fn flat_dict_page_wire_len(
     row_lens_wire: usize,
     unique_bytes: usize,
 ) -> usize {
-    let raw_nonempty = unique_bytes > 0;
-    let slots = framed_section_count(
-        AnchorMode::Direct,
-        if raw_nonempty {
-            ResidualMode::Raw
-        } else {
-            ResidualMode::Empty
-        },
-        row_count as usize,
-        false,
-        false,
-        raw_nonempty,
-    );
+    let slots = (row_count > 0) as usize + (unique_bytes > 0) as usize;
     header_and_dir_bytes(slots) + row_lens_wire + unique_bytes
-}
-
-/// Number of present directory slots in a `Framed` block (`Direct` or `Delta16`).
-#[inline]
-#[must_use]
-pub(super) const fn framed_section_count(
-    anchor_mode: AnchorMode,
-    residual_mode: ResidualMode,
-    row_count: usize,
-    has_const_prefix: bool,
-    has_validity_section: bool,
-    has_extra_slot: bool,
-) -> usize {
-    let has_rows = row_count > 0;
-    let base = (has_validity_section as usize)
-        + (has_const_prefix as usize)
-        + (matches!(anchor_mode, AnchorMode::Delta16) as usize)
-        + (has_rows as usize);
-    base + match residual_mode {
-        ResidualMode::Empty => 0,
-        ResidualMode::Raw => has_extra_slot as usize,
-        ResidualMode::Symbol => 1 + (has_rows as usize),
-        ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
-            1 + (has_rows as usize) + (has_extra_slot as usize)
-        }
-        ResidualMode::RowLz => has_rows as usize,
-    }
-}
-
-/// Exact wire bytes of `[0] VALIDITY` for a block with `row_count` rows and `null_count` NULLs.
-#[inline]
-#[must_use]
-pub(super) const fn validity_wire_len(
-    row_count: usize,
-    null_count: usize,
-    store_validity: bool,
-) -> usize {
-    if store_validity && null_count > 0 && null_count < row_count {
-        row_count.div_ceil(8)
-    } else {
-        0
-    }
 }
 
 /// Zero-alloc [`PackedValues`] adapter mapping any slice `&[T]` to `u32` lengths via `F`.
@@ -255,37 +201,6 @@ pub(super) fn estimate_indexed_packed_scaled(
         false,
         full_count.div_ceil(PACKED_GROUP_SIZE),
     )
-}
-
-/// Exact wire bytes of a `Delta16 + Symbol` `IndexedPackedU32` token-count floor.
-///
-/// When `has_zero_suffix_rows` is true, every active 64-row group mixes `Delta16` leaders
-/// (`>= 1` token) with zero-suffix duplicate rows (`0` tokens), ruling out `mode = 0` (`Constant`)
-/// and requiring at least a `0..=1` FoR group per active group plus a `0..=0` group per inactive
-/// all-NULL group.
-#[inline]
-#[must_use]
-pub(super) const fn delta16_symbol_tok_counts_floor(
-    row_count: usize,
-    active_groups: usize,
-    has_zero_suffix_rows: bool,
-) -> usize {
-    if row_count == 0 {
-        return 0;
-    }
-    if !has_zero_suffix_rows {
-        return INDEXED_PACKED_CONSTANT_BYTES + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD;
-    }
-    let full_groups = row_count.div_ceil(PACKED_GROUP_SIZE);
-    let active = if active_groups < full_groups {
-        active_groups
-    } else {
-        full_groups
-    };
-    1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
-        + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
-        + (full_groups - active) * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
-        + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD
 }
 
 // ================================================================================================
@@ -416,11 +331,43 @@ mod tests {
     use super::*;
     use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
     use crate::page::layout::{
-        CHECKSUM_BYTES, FramedLayout, ResidualLayout, SLOT_DICT_IDS, SLOT_DICT_PAGE,
-        SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE,
-        SLOT_VALIDITY, ValidatedLayout,
+        AnchorMode, CHECKSUM_BYTES, FramedLayout, ResidualLayout, ResidualMode, SLOT_DICT_IDS,
+        SLOT_DICT_PAGE, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS,
+        SLOT_SYMBOL_TABLE, SLOT_VALIDITY, ValidatedLayout,
     };
     use crate::page::{EncodeInput, FrseCodec};
+
+    const fn framed_section_count(
+        anchor_mode: AnchorMode,
+        residual_mode: ResidualMode,
+        row_count: usize,
+        has_const_prefix: bool,
+        has_validity_section: bool,
+        has_extra_slot: bool,
+    ) -> usize {
+        let has_rows = row_count > 0;
+        let base = (has_validity_section as usize)
+            + (has_const_prefix as usize)
+            + (matches!(anchor_mode, AnchorMode::Delta16) as usize)
+            + (has_rows as usize);
+        base + match residual_mode {
+            ResidualMode::Empty => 0,
+            ResidualMode::Raw => has_extra_slot as usize,
+            ResidualMode::Symbol => 1 + (has_rows as usize),
+            ResidualMode::SkeletonNibble16 | ResidualMode::Nibble16 | ResidualMode::Radix64 => {
+                1 + (has_rows as usize) + (has_extra_slot as usize)
+            }
+            ResidualMode::RowLz => has_rows as usize,
+        }
+    }
+
+    const fn validity_wire_len(row_count: usize, null_count: usize, store_validity: bool) -> usize {
+        if store_validity && null_count > 0 && null_count < row_count {
+            row_count.div_ceil(8)
+        } else {
+            0
+        }
+    }
 
     const fn mini_block_ids_wire_len(
         row_count: usize,

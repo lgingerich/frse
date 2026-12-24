@@ -140,12 +140,6 @@ impl AnchorSample<'_> {
         )
     }
 
-    /// True iff `Inspect` visited every row of the block and knows the exact total raw byte count.
-    #[inline]
-    pub(super) fn is_full_block(&self) -> bool {
-        (self.sampled_slots as usize) >= self.row_count() && self.exact_total_raw_bytes.is_some()
-    }
-
     #[inline]
     fn scale_valid(&self, sampled: u32) -> usize {
         if self.sampled_valid_count == 0 {
@@ -301,23 +295,28 @@ impl<'a> AnchorSample<'a> {
 
         let sampled_valid_count = radix_rows.len();
         let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
-        let tally = AnchorSampleTally::from_slots(&sample_slots, sampled_valid_count);
+        let (
+            telemetry,
+            unique_rows,
+            (sampled_bytes, unique_bytes, constant_chunks, nonempty_count),
+            incidence,
+            const_prefix,
+        ) = tally_sample_slots(&sample_slots, sampled_valid_count);
         let valid_count = rows.len() - rows.null_count();
         let radix = if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
             RadixSample::from_source(rows)
         } else {
-            let t = &tally.telemetry;
             RadixSample::from_telemetry(
                 radix_rows,
-                t.byte_mask,
-                t.tail_byte_mask,
-                t.length_histogram,
+                telemetry.byte_mask,
+                telemetry.tail_byte_mask,
+                telemetry.length_histogram,
             )
         };
-        let sample_const_prefix = tally.const_prefix.unwrap_or(&[]);
+        let sample_const_prefix = const_prefix.unwrap_or(&[]);
         let standard_cp_len = resolve_standard_cp_len(
             sample_const_prefix,
-            tally.nonempty_count,
+            nonempty_count,
             sampled_valid_count,
             valid_count,
         );
@@ -338,19 +337,100 @@ impl<'a> AnchorSample<'a> {
             block_valid_count: narrow(valid_count),
             exact_total_raw_bytes,
             sampled_valid_count: narrow(sampled_valid_count),
-            sampled_bytes: tally.sampled_bytes,
+            sampled_bytes,
             chunk_count: narrow(chunk_count),
             population_chunks,
-            constant_chunks: tally.constant_chunks,
-            unique_rows: tally.unique_rows,
-            unique_bytes: tally.unique_bytes,
-            incidence: tally.incidence,
+            constant_chunks,
+            unique_rows,
+            unique_bytes,
+            incidence,
             sample_const_prefix,
             standard_cp_len: narrow(standard_cp_len),
-            sampled_nonempty_count: tally.nonempty_count,
+            sampled_nonempty_count: nonempty_count,
             post,
         }
     }
+}
+
+type SampleTallyOut<'a> = (
+    RadixTelemetry,
+    Vec<&'a [u8]>,
+    (u32, u32, u32, u32),
+    ChunkIncidence,
+    Option<&'a [u8]>,
+);
+
+fn tally_sample_slots<'a>(
+    sample_slots: &[SampleSlot<'a>],
+    valid_capacity: usize,
+) -> SampleTallyOut<'a> {
+    let mut telemetry = RadixTelemetry::new();
+    let mut unique_map: HashMap<SampleRowKey<'a>, (u16, u16), FastBytesBuildHasher> =
+        HashMap::with_capacity_and_hasher(valid_capacity, FastBytesBuildHasher);
+    let mut unique_rows = Vec::with_capacity(valid_capacity);
+    let (mut sampled_bytes, mut unique_bytes, mut constant_chunks, mut nonempty_count) =
+        (0u32, 0u32, 0u32, 0u32);
+    let (mut incidence, mut const_prefix) = (ChunkIncidence::default(), None::<&'a [u8]>);
+    for (chunk_idx, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
+        let chunk_id: u16 = narrow(chunk_idx);
+        if let Some(&(_, first)) = chunk.first()
+            && chunk[1..]
+                .iter()
+                .all(|&(_, row)| SampleRowKey(row) == SampleRowKey(first))
+        {
+            constant_chunks += 1;
+        }
+        for &(valid, row) in chunk {
+            if !valid {
+                continue;
+            }
+            let row_len: u32 = narrow(row.len());
+            sampled_bytes += row_len;
+            telemetry.record_row(
+                row,
+                TRAINING_SAMPLE_CHUNK_BYTES_MAX,
+                RADIX64_DISTINCT_BYTES_MAX,
+            );
+            if !row.is_empty() {
+                nonempty_count += 1;
+                const_prefix = Some(match const_prefix {
+                    None => row,
+                    Some(cp) if !cp.is_empty() => &cp[..lcp_len(cp, row)],
+                    Some(cp) => cp,
+                });
+            }
+            match unique_map.entry(SampleRowKey(row)) {
+                Entry::Occupied(mut slot) => {
+                    let (last_chunk, count) = slot.get_mut();
+                    if *last_chunk != chunk_id {
+                        *last_chunk = chunk_id;
+                        *count += 1;
+                        if *count == 2 {
+                            incidence.singleton_count -= 1;
+                            incidence.singleton_bytes -= row_len;
+                            incidence.doubleton_count += 1;
+                        } else if *count == 3 {
+                            incidence.doubleton_count -= 1;
+                        }
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert((chunk_id, 1));
+                    unique_rows.push(row);
+                    unique_bytes += row_len;
+                    incidence.singleton_count += 1;
+                    incidence.singleton_bytes += row_len;
+                }
+            }
+        }
+    }
+    (
+        telemetry,
+        unique_rows,
+        (sampled_bytes, unique_bytes, constant_chunks, nonempty_count),
+        incidence,
+        const_prefix,
+    )
 }
 
 #[inline]
@@ -383,7 +463,6 @@ pub(super) struct PostPrefixStats {
     pub(super) sampled_body_bytes: u32,
     pub(super) sampled_nonempty_body_rows: u32,
     pub(super) delta16_saved_bytes: u32,
-    pub(super) delta16_body_bytes: u32,
     pub(super) delta16_zero_suffix_rows: u32,
     pub(super) delta16_split_rows: u32,
     pub(super) delta16_plen_wire_scaled: u64,
@@ -419,7 +498,6 @@ fn compute_post_prefix_stats(
     let mut sampled_body_bytes = 0u32;
     let mut sampled_nonempty_body_rows = 0u32;
     let mut delta16_saved_bytes = 0u32;
-    let mut delta16_body_bytes = 0u32;
     let mut delta16_zero_suffix_rows = 0u32;
     let mut delta16_split_rows = 0u32;
     let mut d16_plens = Vec::with_capacity(sample_slots.len());
@@ -442,7 +520,6 @@ fn compute_post_prefix_stats(
                 sampled_body_bytes += narrow::<u32, _>(body.len());
                 sampled_nonempty_body_rows += 1;
                 delta16_saved_bytes += narrow::<u32, _>(plen);
-                delta16_body_bytes += narrow::<u32, _>(suffix_len);
                 delta16_zero_suffix_rows += u32::from(suffix_len == 0);
                 delta16_split_rows += u32::from(plen > 0 && suffix_len > 0);
                 if hist_total < SAMPLE_BYTES_MAX {
@@ -477,7 +554,6 @@ fn compute_post_prefix_stats(
         sampled_body_bytes,
         sampled_nonempty_body_rows,
         delta16_saved_bytes,
-        delta16_body_bytes,
         delta16_zero_suffix_rows,
         delta16_split_rows,
         delta16_plen_wire_scaled,
@@ -787,119 +863,12 @@ impl Hash for SampleRowKey<'_> {
     }
 }
 
-/// Running statistics [`AnchorSample::collect`] accumulates chunk by chunk.
-///
-/// Byte totals fit `u32`: they sum distinct rows of one block, which holds at most
-/// [`BLOCK_UNCOMPRESSED_BYTES_MAX`](crate::BLOCK_UNCOMPRESSED_BYTES_MAX) bytes.
-struct AnchorSampleTally<'a> {
-    telemetry: RadixTelemetry,
-    sampled_bytes: u32,
-    /// Distinct row -> (last chunk id, chunk incidence count). Uses [`FastBytesBuildHasher`] and
-    /// bounded `(len, head, mid, tail)` keys for rows `> 1 KiB`.
-    unique_map: HashMap<SampleRowKey<'a>, (u16, u16), FastBytesBuildHasher>,
-    /// Distinct rows in first-seen order (never iterated from `unique_map`).
-    unique_rows: Vec<&'a [u8]>,
-    unique_bytes: u32,
-    incidence: ChunkIncidence,
-    constant_chunks: u32,
-    const_prefix: Option<&'a [u8]>,
-    nonempty_count: u32,
-}
-
 /// Chunk-incidence counts of the distinct sample rows (Chao2 inputs).
 #[derive(Clone, Copy, Default)]
 struct ChunkIncidence {
-    /// Rows seen in exactly one chunk.
     singleton_count: u32,
-    /// Rows seen in exactly two chunks.
     doubleton_count: u32,
-    /// Byte volume of the singleton rows.
     singleton_bytes: u32,
-}
-
-impl<'a> AnchorSampleTally<'a> {
-    fn from_slots(sample_slots: &[SampleSlot<'a>], valid_capacity: usize) -> Self {
-        let mut tally = Self {
-            telemetry: RadixTelemetry::new(),
-            sampled_bytes: 0,
-            unique_map: HashMap::with_capacity_and_hasher(valid_capacity, FastBytesBuildHasher),
-            unique_rows: Vec::with_capacity(valid_capacity),
-            unique_bytes: 0,
-            incidence: ChunkIncidence::default(),
-            constant_chunks: 0,
-            const_prefix: None,
-            nonempty_count: 0,
-        };
-        for (chunk_index, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
-            tally.add_chunk(chunk, narrow(chunk_index));
-        }
-        assert!(
-            tally.unique_rows.len() <= valid_capacity,
-            "distinct rows are drawn from the valid sample rows"
-        );
-        tally
-    }
-
-    /// Add one sampled chunk (`chunk_id` is its position among the sampled chunks).
-    fn add_chunk(&mut self, chunk: &[SampleSlot<'a>], chunk_id: u16) {
-        if let Some(&(_, first)) = chunk.first()
-            && chunk[1..]
-                .iter()
-                .all(|&(_, row)| SampleRowKey(row) == SampleRowKey(first))
-        {
-            self.constant_chunks += 1;
-        }
-        for &(valid, row) in chunk {
-            if valid {
-                self.add_valid_row(row, chunk_id);
-            }
-        }
-    }
-
-    /// Add one valid row of chunk `chunk_id` to the byte, length, and distinct-row tallies.
-    fn add_valid_row(&mut self, row: &'a [u8], chunk_id: u16) {
-        let row_len: u32 = narrow(row.len());
-        self.sampled_bytes += row_len;
-        self.telemetry.record_row(
-            row,
-            TRAINING_SAMPLE_CHUNK_BYTES_MAX,
-            RADIX64_DISTINCT_BYTES_MAX,
-        );
-        if !row.is_empty() {
-            self.nonempty_count += 1;
-            match self.const_prefix {
-                None => self.const_prefix = Some(row),
-                Some(cp) if !cp.is_empty() => {
-                    let lcp = lcp_len(cp, row);
-                    self.const_prefix = Some(&cp[..lcp]);
-                }
-                Some(_) => {}
-            }
-        }
-        match self.unique_map.entry(SampleRowKey(row)) {
-            Entry::Occupied(mut slot) => {
-                let (last_chunk, count) = slot.get_mut();
-                if *last_chunk != chunk_id {
-                    *last_chunk = chunk_id;
-                    *count += 1; // At most `CHUNKS_MAX` (128): cannot overflow `u16`.
-                    if *count == 2 {
-                        self.incidence.singleton_count -= 1;
-                        self.incidence.singleton_bytes -= row_len;
-                        self.incidence.doubleton_count += 1;
-                    } else if *count == 3 {
-                        self.incidence.doubleton_count -= 1;
-                    }
-                }
-            }
-            Entry::Vacant(slot) => {
-                slot.insert((chunk_id, 1));
-                self.unique_rows.push(row);
-                self.unique_bytes += row_len;
-                self.incidence.singleton_count += 1;
-                self.incidence.singleton_bytes += row_len;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

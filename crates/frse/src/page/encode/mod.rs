@@ -28,7 +28,7 @@ pub use estimate::SizeEstimate;
 
 use estimate::estimate_source;
 use inspect::AnchorSample;
-use plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block_for_encode};
+use plan::{BlockPlan, WholeDictionaryCandidate, plan_block_for_encode};
 use residual::{
     CachedSymbolTable, DeferredRadix, EmittedResidual, FastResidual, PendingSymbolCache,
     RadixBudget, RawResidualSpec, SymbolEmitCtx, emit_fast_residual_into, emit_or_defer_radix_step,
@@ -475,37 +475,32 @@ fn encode_source_into<'a>(
         WholeDictionaryCandidate::Included,
         false,
     );
-    let framed_plan = match plan {
+    let is_delta16 = match plan {
         BlockPlan::WholeDictionary => {
             if encode_whole_dictionary_into(rows, &effective_config, scratch, out)? {
                 return Ok(());
             }
-            let BlockPlan::Framed(framed) = plan_block_for_encode(
-                &sample,
-                &effective_config,
-                WholeDictionaryCandidate::Excluded,
-                false,
-            ) else {
-                unreachable!("WholeDictionary disabled on fallback selection")
-            };
-            framed
+            matches!(
+                plan_block_for_encode(
+                    &sample,
+                    &effective_config,
+                    WholeDictionaryCandidate::Excluded,
+                    false,
+                ),
+                BlockPlan::Delta16
+            )
         }
-        BlockPlan::Framed(framed) => framed,
+        BlockPlan::Delta16 => true,
+        BlockPlan::Direct => false,
     };
 
-    let _ = encode_framed_plan_appending(
-        rows,
-        &sample,
-        framed_plan,
-        FramedEmitCtx {
-            config: &effective_config,
-            symbol_cache,
-            extra_flags: 0,
-            skip_symbol: false,
-            scratch,
-        },
-        out,
-    )?;
+    let _ = FramedEmitCtx {
+        config: &effective_config,
+        symbol_cache,
+        extra_flags: 0,
+        scratch,
+    }
+    .encode_framed_appending(rows, &sample, is_delta16, out)?;
     Ok(())
 }
 
@@ -514,31 +509,118 @@ struct FramedEmitCtx<'a, 'b> {
     config: &'a CodecConfig,
     symbol_cache: Option<&'b mut Option<Box<CachedSymbolTable>>>,
     extra_flags: u16,
-    skip_symbol: bool,
     scratch: &'b mut PageEncodeScratch,
 }
 
-#[inline(never)]
-fn encode_framed_plan_appending<'a>(
-    rows: &dyn RowSource<'a>,
-    sample: &AnchorSample<'a>,
-    plan: FramedPlan,
-    mut ctx: FramedEmitCtx<'_, '_>,
-    out: &mut Vec<u8>,
-) -> Result<bool, FrseError> {
-    match plan {
-        FramedPlan::Delta16 { skip_symbol } => {
-            ctx.skip_symbol = skip_symbol;
-            ctx.encode_delta16_appending(rows, sample, out)
-        }
-        FramedPlan::Direct { skip_symbol } => {
-            ctx.skip_symbol = skip_symbol;
-            ctx.encode_direct_appending(rows, sample, out)
-        }
-    }
-}
-
 impl FramedEmitCtx<'_, '_> {
+    #[inline(never)]
+    fn encode_framed_appending<'a>(
+        &mut self,
+        rows: &dyn RowSource<'a>,
+        sample: &AnchorSample<'a>,
+        is_delta16: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, FrseError> {
+        let exact_cp = if self.config.allow_const_prefix() && !sample.sample_const_prefix.is_empty()
+        {
+            detect_exact_const_prefix(rows, sample.sample_const_prefix)
+        } else {
+            ExactConstPrefix::EMPTY
+        };
+        let delta16_cp = if is_delta16
+            && exact_cp.clears_standard_threshold()
+            && delta16_const_prefix_worthwhile(exact_cp.nonempty_rows as usize, exact_cp.cp.len())
+        {
+            exact_cp.cp
+        } else {
+            &[]
+        };
+        let (row_out_offsets, delta16_anchors, total_raw_bytes, reserve_bytes) = if is_delta16 {
+            let a = encode_delta16_prefix_lens(rows, delta16_cp.len());
+            let raw = u64_to_usize(a.total_raw_bytes);
+            let res = u64_to_usize(a.total_residual_bytes);
+            (
+                a.row_out_offsets,
+                Some((a.prefix_lens, a.total_residual_bytes, a.all_ascii)),
+                raw,
+                res,
+            )
+        } else {
+            let (offsets, raw) = rows.collect_row_offsets();
+            (offsets, None, raw, raw)
+        };
+        if total_raw_bytes == 0 {
+            finish_zero_payload_appending(rows, self.config, self.extra_flags, out)?;
+            return Ok(false);
+        }
+        let expected_slots =
+            4 + usize::from(has_validity_section(rows, self.config)) + usize::from(is_delta16);
+        let mut builder =
+            WireBlockBuilder::new_appending(out, 64 + reserve_bytes / 2, expected_slots);
+        let (null_count, folded_validity) =
+            push_optional_validity(rows, self.config, &mut builder)?;
+        emit_row_lens_section(&row_out_offsets, &mut builder)?;
+
+        let (anchor_mode, emitted, all_ascii, used_cp) =
+            if let Some((prefix_lens, total_residual_bytes, d16_ascii)) = delta16_anchors {
+                let (em, used_cp) = self.emit_delta16_payload_and_prefix(
+                    rows,
+                    (&prefix_lens, total_residual_bytes),
+                    (exact_cp, delta16_cp, null_count),
+                    &mut builder,
+                )?;
+                (AnchorMode::Delta16, em, d16_ascii, used_cp)
+            } else {
+                let (em, used_cp) = self.emit_direct_payload_and_prefix(
+                    rows,
+                    sample,
+                    exact_cp,
+                    (null_count, total_raw_bytes),
+                    &mut builder,
+                )?;
+                let ascii = em.all_ascii;
+                (AnchorMode::Direct, em, ascii, used_cp)
+            };
+
+        self.finish_framed_header(
+            builder,
+            anchor_mode,
+            emitted,
+            (narrow(rows.len()), narrow(total_raw_bytes), all_ascii),
+            (null_count, folded_validity, used_cp),
+        )
+    }
+
+    #[inline(never)]
+    fn emit_delta16_payload_and_prefix<'a>(
+        &mut self,
+        rows: &dyn RowSource<'a>,
+        (prefix_lens, total_residual_bytes): (&[u32], u64),
+        (exact_cp, cp, null_count): (ExactConstPrefix<'a>, &'a [u8], u32),
+        builder: &mut WireBlockBuilder<'_>,
+    ) -> Result<(EmittedResidual, Option<bool>), FrseError> {
+        builder.write_section(SLOT_AUX, |buf| {
+            write_indexed_packed(prefix_lens, buf);
+            Ok(())
+        })?;
+        let allows_empty =
+            !cp.is_empty() && exact_cp.allows_empty(rows.has_nulls(), self.config.store_validity());
+        let raw = RawResidualSpec {
+            total_bytes: total_residual_bytes,
+            group_offsets: !cp.is_empty() && (null_count > 0 || allows_empty),
+        };
+        let view = StrippedRows {
+            rows,
+            cp_len: narrow(cp.len()),
+            prefix_lens: Some(prefix_lens),
+        };
+        let em = self.emit_delta16_residuals_into(&view, cp.len(), raw, builder)?;
+        if !cp.is_empty() {
+            builder.push_section(SLOT_CONST_PREFIX, cp)?;
+        }
+        Ok((em, (!cp.is_empty()).then_some(allows_empty)))
+    }
+
     #[inline(never)]
     fn emit_delta16_residuals_into<'a>(
         &mut self,
@@ -572,126 +654,30 @@ impl FramedEmitCtx<'_, '_> {
     }
 
     #[inline(never)]
-    fn encode_delta16_appending<'a>(
-        &mut self,
-        rows: &dyn RowSource<'a>,
-        sample: &AnchorSample<'a>,
-        out: &mut Vec<u8>,
-    ) -> Result<bool, FrseError> {
-        let row_count = rows.len();
-        let (exact_cp, cp) = delta16_const_prefix(rows, sample, self.config);
-        let Delta16Anchors {
-            prefix_lens,
-            row_out_offsets,
-            total_raw_bytes,
-            total_residual_bytes,
-            all_ascii,
-        } = encode_delta16_prefix_lens(rows, cp.len());
-        if total_raw_bytes == 0 {
-            finish_zero_payload_appending(rows, self.config, self.extra_flags, out)?;
-            return Ok(false);
-        }
-        let total_res = u64_to_usize(total_residual_bytes);
-        let expected_slots =
-            3 + usize::from(has_validity_section(rows, self.config)) + usize::from(!cp.is_empty());
-        let mut builder = WireBlockBuilder::new_appending(out, 64 + total_res / 2, expected_slots);
-        let (null_count, folded_validity) =
-            push_optional_validity(rows, self.config, &mut builder)?;
-        emit_row_lens_section(&row_out_offsets, &mut builder)?;
-        builder.write_section(SLOT_AUX, |buf| {
-            write_indexed_packed(prefix_lens.as_slice(), buf);
-            Ok(())
-        })?;
-
-        let allows_empty =
-            !cp.is_empty() && exact_cp.allows_empty(rows.has_nulls(), self.config.store_validity());
-        let raw = RawResidualSpec {
-            total_bytes: total_residual_bytes,
-            group_offsets: !cp.is_empty() && (null_count > 0 || allows_empty),
-        };
-        let residual_view = StrippedRows {
-            rows,
-            cp_len: narrow(cp.len()),
-            prefix_lens: Some(&prefix_lens),
-        };
-        let emitted =
-            self.emit_delta16_residuals_into(&residual_view, cp.len(), raw, &mut builder)?;
-        if !cp.is_empty() {
-            builder.push_section(SLOT_CONST_PREFIX, cp)?;
-        }
-
-        self.finish_framed_header(
-            builder,
-            emitted,
-            FramedHeaderMeta {
-                anchor_mode: AnchorMode::Delta16,
-                null_count,
-                folded_validity,
-                row_count: narrow(row_count),
-                total_raw_bytes: narrow(total_raw_bytes),
-                all_ascii,
-                const_prefix_allows_empty: (!cp.is_empty()).then_some(allows_empty),
-            },
-        )
-    }
-
-    #[inline(never)]
-    fn encode_direct_appending<'a>(
-        &mut self,
-        rows: &dyn RowSource<'a>,
-        sample: &AnchorSample<'a>,
-        out: &mut Vec<u8>,
-    ) -> Result<bool, FrseError> {
-        let row_count = rows.len();
-        let (row_out_offsets, total_raw_bytes) = rows.collect_row_offsets();
-        if total_raw_bytes == 0 {
-            finish_zero_payload_appending(rows, self.config, self.extra_flags, out)?;
-            return Ok(false);
-        }
-        let expected_slots = 4 + usize::from(has_validity_section(rows, self.config));
-        let mut builder =
-            WireBlockBuilder::new_appending(out, 64 + total_raw_bytes / 2, expected_slots);
-        let (null_count, folded_validity) =
-            push_optional_validity(rows, self.config, &mut builder)?;
-        emit_row_lens_section(&row_out_offsets, &mut builder)?;
-
-        let plan =
-            DirectConstPrefixPlan::build(rows, sample, self.config, null_count, total_raw_bytes);
-        let (emitted, used_cp) = self.emit_direct_payload_and_prefix(
-            rows,
-            sample,
-            &plan,
-            total_raw_bytes,
-            &mut builder,
-        )?;
-
-        let all_ascii = emitted.all_ascii;
-        self.finish_framed_header(
-            builder,
-            emitted,
-            FramedHeaderMeta {
-                anchor_mode: AnchorMode::Direct,
-                null_count,
-                folded_validity,
-                row_count: narrow(row_count),
-                total_raw_bytes: narrow(total_raw_bytes),
-                all_ascii,
-                const_prefix_allows_empty: used_cp,
-            },
-        )
-    }
-
-    #[inline(never)]
     fn emit_direct_payload_and_prefix<'a>(
         &mut self,
         rows: &dyn RowSource<'a>,
         sample: &AnchorSample<'a>,
-        plan: &DirectConstPrefixPlan<'a>,
-        total_raw_bytes: usize,
+        exact_cp: ExactConstPrefix<'a>,
+        (null_count, total_raw_bytes): (u32, usize),
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<(EmittedResidual, Option<bool>), FrseError> {
+        let cp = exact_cp.cp;
+        let standard = exact_cp.clears_standard_threshold();
+        let allows_empty =
+            !cp.is_empty() && exact_cp.allows_empty(rows.has_nulls(), self.config.store_validity());
+        let raw_group_offsets = !cp.is_empty() && (null_count > 0 || allows_empty);
+        let body_bytes =
+            total_raw_bytes - (exact_cp.nonempty_rows as usize).saturating_mul(cp.len());
+
         let deferred_radix = if self.config.allow_radix() && sample.tail_admits_radix() {
-            match plan.try_radix_fast_paths(rows, sample, total_raw_bytes, builder)? {
+            match try_direct_radix_fast_paths(
+                rows,
+                sample,
+                (cp, standard, allows_empty, raw_group_offsets),
+                (body_bytes, total_raw_bytes),
+                builder,
+            )? {
                 Ok(done) => return Ok(done),
                 Err(radix) => radix,
             }
@@ -700,21 +686,21 @@ impl FramedEmitCtx<'_, '_> {
         };
 
         let mine_lp = self.config.allow_long_prefix();
-        let (emitted, pending, used_cp) = if plan.standard {
+        let (emitted, pending, used_cp) = if standard {
             let stripped = StrippedRows {
                 rows,
-                cp_len: narrow(plan.cp.len()),
+                cp_len: narrow(cp.len()),
                 prefix_lens: None,
             };
             let raw = RawResidualSpec {
-                total_bytes: u64::from(plan.body_bytes),
-                group_offsets: plan.raw_group_offsets,
+                total_bytes: body_bytes as u64,
+                group_offsets: raw_group_offsets,
             };
             let (mut em, pending) =
                 self.emit_framed_residuals_into(&stripped, raw, mine_lp, deferred_radix, builder)?;
-            builder.push_section(SLOT_CONST_PREFIX, plan.cp)?;
-            em.all_ascii &= plan.cp.is_ascii();
-            (em, pending, Some(plan.allows_empty))
+            builder.push_section(SLOT_CONST_PREFIX, cp)?;
+            em.all_ascii &= cp.is_ascii();
+            (em, pending, Some(allows_empty))
         } else {
             let raw = RawResidualSpec {
                 total_bytes: total_raw_bytes as u64,
@@ -751,7 +737,6 @@ impl FramedEmitCtx<'_, '_> {
             scratch: self.scratch,
             cache: self.symbol_cache.as_deref_mut(),
             allow_long_prefixes: mine_long_prefixes,
-            skip_symbol: self.skip_symbol,
         };
         sym_ctx.emit_symbol_or_radix_or_raw_into(residuals, raw, deferred_radix, builder)
     }
@@ -759,36 +744,38 @@ impl FramedEmitCtx<'_, '_> {
     fn finish_framed_header(
         &self,
         builder: WireBlockBuilder<'_>,
+        anchor_mode: AnchorMode,
         emitted: EmittedResidual,
-        meta: FramedHeaderMeta,
+        (row_count, total_raw_bytes, all_ascii): (u32, u32, bool),
+        (null_count, folded_validity, const_prefix_allows_empty): (u32, bool, Option<bool>),
     ) -> Result<bool, FrseError> {
         let mut flags = base_flags(
-            meta.null_count,
-            meta.row_count as usize,
-            meta.all_ascii,
+            null_count,
+            row_count as usize,
+            all_ascii,
             self.config.checksum(),
         ) | self.extra_flags;
-        if let Some(allows_empty) = meta.const_prefix_allows_empty {
+        if let Some(allows_empty) = const_prefix_allows_empty {
             flags |= FLAG_HAS_CONST_PREFIX;
             if allows_empty {
                 flags |= FLAG_CONST_PREFIX_ALLOWS_EMPTY;
             }
         }
-        if meta.folded_validity {
+        if folded_validity {
             flags |= FLAG_FOLDED_VALIDITY;
         }
         if emitted.has_exceptions {
             flags |= FLAG_HAS_EXCEPTIONS;
         }
-        let is_direct_raw = meta.anchor_mode == AnchorMode::Direct
+        let is_direct_raw = anchor_mode == AnchorMode::Direct
             && emitted.mode == ResidualMode::Raw
-            && meta.const_prefix_allows_empty.is_none();
+            && const_prefix_allows_empty.is_none();
         builder.finish(BlockHeader::new(
-            meta.anchor_mode,
+            anchor_mode,
             emitted.mode,
             flags,
-            meta.row_count,
-            meta.total_raw_bytes,
+            row_count,
+            total_raw_bytes,
         ))?;
         Ok(is_direct_raw)
     }
@@ -1002,28 +989,23 @@ fn emit_whole_dict_page_appending(
         let dict_rows = FlatRows::new_at(data, offsets, None, 0)
             .expect("sorted whole-dictionary anchor offsets are valid");
         let sample = AnchorSample::collect(&dict_rows);
-        let BlockPlan::Framed(plan) = plan_block_for_encode(
-            &sample,
-            &dict_config,
-            WholeDictionaryCandidate::Excluded,
-            true,
-        ) else {
-            unreachable!("WholeDictionary excluded for dict_page")
-        };
+        let is_delta16 = matches!(
+            plan_block_for_encode(
+                &sample,
+                &dict_config,
+                WholeDictionaryCandidate::Excluded,
+                true,
+            ),
+            BlockPlan::Delta16
+        );
         let start = out.len();
-        let is_direct_raw = encode_framed_plan_appending(
-            &dict_rows,
-            &sample,
-            plan,
-            FramedEmitCtx {
-                config: &dict_config,
-                symbol_cache: None,
-                extra_flags: FLAG_SORTED_UNIQUE,
-                skip_symbol: false,
-                scratch,
-            },
-            out,
-        )?;
+        let is_direct_raw = FramedEmitCtx {
+            config: &dict_config,
+            symbol_cache: None,
+            extra_flags: FLAG_SORTED_UNIQUE,
+            scratch,
+        }
+        .encode_framed_appending(&dict_rows, &sample, is_delta16, out)?;
         if is_direct_raw
             || wire_cost::whole_dict_compaction_beats_flat(
                 out.len() - start,
@@ -1059,170 +1041,77 @@ fn emit_whole_dict_page_appending(
     ))
 }
 
-/// Detect an exact global `const_prefix` for `Delta16`, requiring it to clear both the standard
-/// threshold and the leader savings floor (`leaders * cp.len() > 4 + cp.len()`).
-fn delta16_const_prefix<'a>(
+/// Fast-path Radix priority order for `Direct` when the tail alphabet admits Radix:
+/// 1. `(const_prefix +) Radix4` (`SkeletonNibble16` / `Nibble16`, 4 bits/char).
+/// 2. `(const_prefix +) Radix64` (6 bits/char).
+fn try_direct_radix_fast_paths<'a>(
     rows: &dyn RowSource<'a>,
     sample: &AnchorSample<'a>,
-    config: &CodecConfig,
-) -> (ExactConstPrefix<'a>, &'a [u8]) {
-    let exact_cp = if config.allow_const_prefix() && !sample.sample_const_prefix.is_empty() {
-        detect_exact_const_prefix(rows, sample.sample_const_prefix)
+    (cp, standard, allows_empty, raw_group_offsets): (&'a [u8], bool, bool, bool),
+    (body_bytes, total_raw_bytes): (usize, usize),
+    builder: &mut WireBlockBuilder<'_>,
+) -> Result<DirectFastOutcome, FrseError> {
+    let budget = if cp.is_empty() {
+        RadixBudget::new(total_raw_bytes, total_raw_bytes, 0)
+    } else if standard {
+        RadixBudget::new(
+            body_bytes,
+            wire_cost::raw_residual_wire_len(rows.len(), body_bytes, raw_group_offsets),
+            0,
+        )
     } else {
-        ExactConstPrefix::EMPTY
+        RadixBudget::new(body_bytes, total_raw_bytes, 4 + cp.len())
     };
-    let cp = if exact_cp.clears_standard_threshold()
-        && delta16_const_prefix_worthwhile(exact_cp.nonempty_rows as usize, exact_cp.cp.len())
-    {
-        exact_cp.cp
-    } else {
-        &[]
+    let valid_count = rows.len() - rows.null_count();
+    let stripped = StrippedRows {
+        rows,
+        cp_len: narrow(cp.len()),
+        prefix_lens: None,
     };
-    (exact_cp, cp)
-}
-
-/// Verified `const_prefix` parameters for a `Direct` block emission.
-struct DirectConstPrefixPlan<'a> {
-    cp: &'a [u8],
-    standard: bool,
-    allows_empty: bool,
-    raw_group_offsets: bool,
-    body_bytes: u32,
-}
-
-impl<'a> DirectConstPrefixPlan<'a> {
-    fn build(
-        rows: &dyn RowSource<'a>,
-        sample: &AnchorSample<'a>,
-        config: &CodecConfig,
-        null_count: u32,
-        total_raw_bytes: usize,
-    ) -> Self {
-        let exact_cp = if config.allow_const_prefix() && !sample.sample_const_prefix.is_empty() {
-            detect_exact_const_prefix(rows, sample.sample_const_prefix)
-        } else {
-            ExactConstPrefix::EMPTY
-        };
-        let cp_allows_empty = !exact_cp.cp.is_empty()
-            && exact_cp.allows_empty(rows.has_nulls(), config.store_validity());
-        Self {
-            cp: exact_cp.cp,
-            standard: exact_cp.clears_standard_threshold(),
-            allows_empty: cp_allows_empty,
-            raw_group_offsets: !exact_cp.cp.is_empty() && (null_count > 0 || cp_allows_empty),
-            body_bytes: narrow(
-                total_raw_bytes
-                    - (exact_cp.nonempty_rows as usize).saturating_mul(exact_cp.cp.len()),
-            ),
+    let cp_stripped_sample =
+        (!cp.is_empty() && body_bytes > 0).then(|| RadixSample::from_source(&stripped));
+    let plain = RadixBudget::new(total_raw_bytes, total_raw_bytes, 0);
+    let mut deferred_radix = None;
+    for is_radix64 in [false, true] {
+        if is_radix64 && deferred_radix.is_some() {
+            break;
         }
-    }
-
-    #[inline]
-    fn radix_budget(&self, row_count: usize, total_raw_bytes: usize) -> RadixBudget {
-        if self.cp.is_empty() {
-            RadixBudget::new(total_raw_bytes, total_raw_bytes, 0)
-        } else if self.standard {
-            RadixBudget::new(
-                total_raw_bytes,
-                wire_cost::raw_residual_wire_len(
-                    row_count,
-                    self.body_bytes as usize,
-                    self.raw_group_offsets,
-                ),
-                0,
-            )
-        } else {
-            RadixBudget::new(total_raw_bytes, total_raw_bytes, 4 + self.cp.len())
-        }
-    }
-
-    fn emit_optional_cp(
-        &self,
-        emitted: &mut EmittedResidual,
-        builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<Option<bool>, FrseError> {
-        if self.cp.is_empty() {
-            return Ok(None);
-        }
-        builder.push_section(SLOT_CONST_PREFIX, self.cp)?;
-        emitted.all_ascii &= self.cp.is_ascii();
-        Ok(Some(self.allows_empty))
-    }
-
-    /// Fast-path Radix priority order when the tail alphabet admits Radix:
-    ///   1. `(const_prefix +) Radix4` (`SkeletonNibble16` / `Nibble16`, 4 bits/char).
-    ///   2. `(const_prefix +) Radix64` (6 bits/char).
-    fn try_radix_fast_paths(
-        &self,
-        rows: &dyn RowSource<'a>,
-        sample: &AnchorSample<'a>,
-        total_raw_bytes: usize,
-        builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<DirectFastOutcome, FrseError> {
-        let budget = self.radix_budget(rows.len(), total_raw_bytes);
-        let valid_count = rows.len() - rows.null_count();
-        let stripped = StrippedRows {
-            rows,
-            cp_len: narrow(self.cp.len()),
-            prefix_lens: None,
-        };
-        let cp_stripped_sample = (!self.cp.is_empty() && self.body_bytes > 0)
-            .then(|| RadixSample::from_source(&stripped));
-        let mut deferred_radix = None;
-        for is_radix64 in [false, true] {
-            if is_radix64 && deferred_radix.is_some() {
-                break;
-            }
-            let fast = if let Some(s) = cp_stripped_sample.as_ref() {
-                if s.tail_admits_radix(valid_count) {
-                    let cp_budget = RadixBudget {
-                        total_bytes: u64::from(self.body_bytes),
-                        ..budget
-                    };
-                    emit_or_defer_radix_step(&stripped, s, cp_budget, is_radix64, builder)?
-                } else {
-                    FastResidual::Deferred(None)
-                }
-            } else if self.cp.is_empty() {
-                let plain = RadixBudget::new(total_raw_bytes, total_raw_bytes, 0);
-                emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)?
+        let fast = if let Some(s) = cp_stripped_sample.as_ref() {
+            if s.tail_admits_radix(valid_count) {
+                emit_or_defer_radix_step(&stripped, s, budget, is_radix64, builder)?
             } else {
                 FastResidual::Deferred(None)
-            };
-            match fast {
-                FastResidual::Emitted(mut emitted) => {
-                    let used_cp = self.emit_optional_cp(&mut emitted, builder)?;
-                    return Ok(Ok((emitted, used_cp)));
-                }
-                FastResidual::Deferred(cand) if self.cp.is_empty() || self.standard => {
-                    deferred_radix = cand;
-                }
-                FastResidual::Deferred(None) => {
-                    let plain = RadixBudget::new(total_raw_bytes, total_raw_bytes, 0);
-                    match emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)?
-                    {
-                        FastResidual::Emitted(emitted) => return Ok(Ok((emitted, None))),
-                        FastResidual::Deferred(plain_cand) => deferred_radix = plain_cand,
-                    }
-                }
-                FastResidual::Deferred(Some(_)) => {}
             }
+        } else if cp.is_empty() {
+            emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)?
+        } else {
+            FastResidual::Deferred(None)
+        };
+        match fast {
+            FastResidual::Emitted(mut emitted) => {
+                let used_cp = if cp.is_empty() {
+                    None
+                } else {
+                    builder.push_section(SLOT_CONST_PREFIX, cp)?;
+                    emitted.all_ascii &= cp.is_ascii();
+                    Some(allows_empty)
+                };
+                return Ok(Ok((emitted, used_cp)));
+            }
+            FastResidual::Deferred(cand) if cp.is_empty() || standard => deferred_radix = cand,
+            FastResidual::Deferred(None) => {
+                match emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)? {
+                    FastResidual::Emitted(emitted) => return Ok(Ok((emitted, None))),
+                    FastResidual::Deferred(plain_cand) => deferred_radix = plain_cand,
+                }
+            }
+            FastResidual::Deferred(Some(_)) => {}
         }
-        Ok(Err(deferred_radix))
     }
+    Ok(Err(deferred_radix))
 }
 
 type DirectFastOutcome = Result<(EmittedResidual, Option<bool>), Option<DeferredRadix>>;
-
-struct FramedHeaderMeta {
-    anchor_mode: AnchorMode,
-    null_count: u32,
-    folded_validity: bool,
-    row_count: u32,
-    total_raw_bytes: u32,
-    all_ascii: bool,
-    const_prefix_allows_empty: Option<bool>,
-}
 
 #[inline]
 fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: bool) -> u16 {

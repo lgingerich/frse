@@ -14,10 +14,10 @@ use super::wire_cost;
 use crate::codecs::radix::{
     Alphabet16, Alphabet64, NIBBLE16_ENTROPY_BIGRAMS_MIN, NIBBLE16_ENTROPY_BPC_MIN, PforSizes,
     Radix4Candidate, Radix64Candidate, RadixExceptions, RadixSample, SkeletonTemplate,
-    count_with_pfor_exceptions, discover_radix64_sample, encode_with_pfor_exceptions_into,
-    radix_entropy_stats, refine_radix64_alphabet, skeleton_entropy_stats,
+    discover_radix64_sample, encode_with_pfor_exceptions_into, radix_entropy_stats,
+    refine_radix64_alphabet, skeleton_entropy_stats,
 };
-use crate::codecs::symbol::{PreparedSymbolEncoder, SymbolEncoder, SymbolTable};
+use crate::codecs::symbol::{PHRASE_LEN_MAX, PreparedSymbolEncoder, SymbolEncoder, SymbolTable};
 use crate::config::CodecConfig;
 use crate::errors::FrseError;
 use crate::page::layout::{
@@ -65,20 +65,22 @@ pub(super) enum PrebuiltRadix {
 }
 
 /// Prepared radix candidate with validated algebraic floor, refined alphabet, and [`PforSizes`].
-enum PreparedRadix {
+struct PreparedRadix {
+    sizes: PforSizes,
+    kind: PreparedRadixKind,
+}
+
+enum PreparedRadixKind {
     SkeletonNibble16 {
         alphabet: Box<Alphabet16>,
         skeleton: Box<SkeletonTemplate>,
-        sizes: PforSizes,
     },
     Nibble16 {
         alphabet: Box<Alphabet16>,
         assert_no_exceptions: bool,
-        sizes: PforSizes,
     },
     Radix64 {
         alphabet: Box<Alphabet64>,
-        sizes: PforSizes,
     },
 }
 
@@ -121,22 +123,21 @@ impl PreparedRadix {
                 let valid_count = rows.len() - rows.null_count();
                 let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
                 let meta = extra + Alphabet16::WIRE_LEN + skeleton.wire_len() + group_offsets;
-                (meta < ceiling).then(|| Self::SkeletonNibble16 {
-                    alphabet,
-                    skeleton,
+                (meta < ceiling).then(|| Self {
                     sizes: mk_sizes((valid_count * per_row).min(total_raw), meta),
+                    kind: PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton },
                 })
             }
             PrebuiltRadix::Radix4(Radix4Candidate::Nibble16 { alphabet, all_fit }) => {
                 let max_saving = exact_radix_saving(rows, 1);
                 let min_payload = total_raw - max_saving;
                 let meta = extra + Alphabet16::WIRE_LEN + group_offsets;
-                (max_saving > Alphabet16::WIRE_LEN && min_payload + meta < ceiling).then(|| {
-                    Self::Nibble16 {
+                (max_saving > Alphabet16::WIRE_LEN && min_payload + meta < ceiling).then(|| Self {
+                    sizes: mk_sizes(min_payload, meta),
+                    kind: PreparedRadixKind::Nibble16 {
                         alphabet,
                         assert_no_exceptions: trust_all_fit && all_fit,
-                        sizes: mk_sizes(min_payload, meta),
-                    }
+                    },
                 })
             }
             PrebuiltRadix::Radix64(cand) => {
@@ -144,87 +145,97 @@ impl PreparedRadix {
                 let max_saving = exact_radix_saving(rows, 2);
                 let min_payload = total_raw - max_saving;
                 let meta = extra + Alphabet64::WIRE_LEN + group_offsets;
-                (max_saving > Alphabet64::WIRE_LEN && min_payload + meta < ceiling).then(|| {
-                    Self::Radix64 {
+                (max_saving > Alphabet64::WIRE_LEN && min_payload + meta < ceiling).then(|| Self {
+                    sizes: mk_sizes(min_payload, meta),
+                    kind: PreparedRadixKind::Radix64 {
                         alphabet: refine_radix64_alphabet(cand, rows),
-                        sizes: mk_sizes(min_payload, meta),
-                    }
+                    },
                 })
             }
         }
     }
 
-    fn sizes(&self) -> &PforSizes {
-        match self {
-            Self::SkeletonNibble16 { sizes, .. }
-            | Self::Nibble16 { sizes, .. }
-            | Self::Radix64 { sizes, .. } => sizes,
-        }
-    }
-
-    fn section_meta(&self) -> RadixSectionMeta {
-        match self {
-            Self::SkeletonNibble16 {
-                alphabet, skeleton, ..
-            } => RadixSectionMeta {
-                mode: ResidualMode::SkeletonNibble16,
-                meta_ascii: alphabet.is_ascii() && skeleton.is_ascii(),
-                assert_no_exceptions: false,
-            },
-            Self::Nibble16 {
+    fn meta_and_ascii(&self) -> (ResidualMode, bool, bool) {
+        match &self.kind {
+            PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton } => (
+                ResidualMode::SkeletonNibble16,
+                alphabet.is_ascii() && skeleton.is_ascii(),
+                false,
+            ),
+            PreparedRadixKind::Nibble16 {
                 alphabet,
                 assert_no_exceptions,
-                ..
-            } => RadixSectionMeta {
-                mode: ResidualMode::Nibble16,
-                meta_ascii: alphabet.is_ascii(),
-                assert_no_exceptions: *assert_no_exceptions,
-            },
-            Self::Radix64 { alphabet, .. } => RadixSectionMeta {
-                mode: ResidualMode::Radix64,
-                meta_ascii: alphabet.is_ascii(),
-                assert_no_exceptions: false,
-            },
+            } => (
+                ResidualMode::Nibble16,
+                alphabet.is_ascii(),
+                *assert_no_exceptions,
+            ),
+            PreparedRadixKind::Radix64 { alphabet } => {
+                (ResidualMode::Radix64, alphabet.is_ascii(), false)
+            }
         }
     }
 
     fn write_meta(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::SkeletonNibble16 {
-                alphabet, skeleton, ..
-            } => {
+        match &self.kind {
+            PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton } => {
                 alphabet.write_wire(out);
                 skeleton.write_wire(out);
             }
-            Self::Nibble16 { alphabet, .. } => alphabet.write_wire(out),
-            Self::Radix64 { alphabet, .. } => alphabet.write_wire(out),
+            PreparedRadixKind::Nibble16 { alphabet, .. } => alphabet.write_wire(out),
+            PreparedRadixKind::Radix64 { alphabet } => alphabet.write_wire(out),
         }
     }
 
-    /// True iff exact packed payload + metadata + PFOR exceptions beat `sizes.ceiling_bytes`
-    /// without allocating the packed payload.
-    fn beats_ceiling<'a>(&self, rows: &dyn RowSource<'a>) -> bool {
-        let sizes = self.sizes();
-        match self {
-            Self::SkeletonNibble16 {
-                alphabet, skeleton, ..
-            } => count_with_pfor_exceptions(rows, sizes, |row, out| {
-                skeleton.try_encode_row::<true>(row, alphabet, out)
-            })
-            .is_some(),
-            Self::Nibble16 { alphabet, .. } => {
-                count_with_pfor_exceptions(rows, sizes, |row, out| {
-                    alphabet.try_encode_row::<true>(row, out)
+    fn encode_pfor<'a>(
+        &self,
+        rows: &dyn RowSource<'a>,
+        out: &mut Vec<u8>,
+    ) -> Option<Option<Box<RadixExceptions>>> {
+        match &self.kind {
+            PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton } => {
+                encode_with_pfor_exceptions_into(rows, &self.sizes, out, |row, buf| {
+                    skeleton.try_encode_row(row, alphabet, buf)
                 })
-                .is_some()
             }
-            Self::Radix64 { alphabet, .. } => {
-                count_with_pfor_exceptions(rows, sizes, |row, out| {
-                    alphabet.try_encode_row::<true>(row, out)
+            PreparedRadixKind::Nibble16 { alphabet, .. } => {
+                encode_with_pfor_exceptions_into(rows, &self.sizes, out, |row, buf| {
+                    alphabet.try_encode_row(row, buf)
                 })
-                .is_some()
+            }
+            PreparedRadixKind::Radix64 { alphabet } => {
+                encode_with_pfor_exceptions_into(rows, &self.sizes, out, |row, buf| {
+                    alphabet.try_encode_row(row, buf)
+                })
             }
         }
+    }
+
+    fn finish_exceptions(
+        &self,
+        exceptions: Option<Box<RadixExceptions>>,
+        builder: &mut WireBlockBuilder<'_>,
+    ) -> Result<EmittedResidual, FrseError> {
+        let (mode, meta_ascii, assert_no_exceptions) = self.meta_and_ascii();
+        if assert_no_exceptions {
+            assert!(
+                exceptions.is_none(),
+                "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
+            );
+        }
+        let has_exceptions = exceptions.is_some();
+        let exc_ascii = exceptions.as_deref().is_none_or(RadixExceptions::is_ascii);
+        if let Some(ex) = exceptions {
+            builder.write_section(SLOT_EXCEPTIONS, |buf| {
+                ex.write_wire(buf);
+                Ok(())
+            })?;
+        }
+        Ok(EmittedResidual::new(
+            mode,
+            has_exceptions,
+            meta_ascii && exc_ascii,
+        ))
     }
 
     /// Emit `SLOT_RADIX_META`, `SLOT_RESIDUALS`, and optional `SLOT_EXCEPTIONS` directly into
@@ -235,37 +246,41 @@ impl PreparedRadix {
         rows: &dyn RowSource<'a>,
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<Option<EmittedResidual>, FrseError> {
-        let sizes = self.sizes();
-        let meta = self.section_meta();
-        let write_meta = |out: &mut Vec<u8>| self.write_meta(out);
-        match self {
-            Self::SkeletonNibble16 {
-                alphabet, skeleton, ..
-            } => emit_radix_sections_into(
-                rows,
-                sizes,
-                meta,
-                write_meta,
-                |row, out| skeleton.try_encode_row::<false>(row, alphabet, out),
-                builder,
-            ),
-            Self::Nibble16 { alphabet, .. } => emit_radix_sections_into(
-                rows,
-                sizes,
-                meta,
-                write_meta,
-                |row, out| alphabet.try_encode_row::<false>(row, out),
-                builder,
-            ),
-            Self::Radix64 { alphabet, .. } => emit_radix_sections_into(
-                rows,
-                sizes,
-                meta,
-                write_meta,
-                |row, out| alphabet.try_encode_row::<false>(row, out),
-                builder,
-            ),
-        }
+        let cp = builder.checkpoint();
+        builder.write_section(SLOT_RADIX_META, |buf| {
+            self.write_meta(buf);
+            Ok(())
+        })?;
+        let Some(exceptions) =
+            builder.try_write_section(SLOT_RESIDUALS, |buf| Ok(self.encode_pfor(rows, buf)))?
+        else {
+            builder.rollback(cp);
+            return Ok(None);
+        };
+        Ok(Some(self.finish_exceptions(exceptions, builder)?))
+    }
+
+    /// Stage `SLOT_RESIDUALS` in `stage_buf`; if it strictly beats `self.sizes.ceiling_bytes`,
+    /// roll `builder` back to `rollback_cp` and emit all radix sections in a single encode pass.
+    #[inline(never)]
+    fn emit_staged_into<'a>(
+        &self,
+        rows: &dyn RowSource<'a>,
+        rollback_cp: BuilderCheckpoint,
+        stage_buf: &mut Vec<u8>,
+        builder: &mut WireBlockBuilder<'_>,
+    ) -> Result<Option<EmittedResidual>, FrseError> {
+        stage_buf.clear();
+        let Some(exceptions) = self.encode_pfor(rows, stage_buf) else {
+            return Ok(None);
+        };
+        builder.rollback(rollback_cp);
+        builder.write_section(SLOT_RADIX_META, |buf| {
+            self.write_meta(buf);
+            Ok(())
+        })?;
+        builder.push_section(SLOT_RESIDUALS, stage_buf)?;
+        Ok(Some(self.finish_exceptions(exceptions, builder)?))
     }
 }
 
@@ -297,63 +312,6 @@ impl EmittedResidual {
             all_ascii,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct RadixSectionMeta {
-    mode: ResidualMode,
-    meta_ascii: bool,
-    assert_no_exceptions: bool,
-}
-
-/// Emit `SLOT_RADIX_META`, `SLOT_RESIDUALS` (`[group_offsets][packed_payload]`), and optional
-/// `SLOT_EXCEPTIONS` directly into `builder`, rolling back via checkpoint if encoding fails or
-/// exceeds `sizes.ceiling_bytes`.
-fn emit_radix_sections_into<'a>(
-    rows: &dyn RowSource<'a>,
-    sizes: &PforSizes,
-    meta: RadixSectionMeta,
-    write_meta: impl FnOnce(&mut Vec<u8>),
-    try_encode_row: impl FnMut(&[u8], &mut Vec<u8>) -> Option<usize>,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<Option<EmittedResidual>, FrseError> {
-    let cp = builder.checkpoint();
-    builder.write_section(SLOT_RADIX_META, |buf| {
-        write_meta(buf);
-        Ok(())
-    })?;
-    let Some(exceptions) = builder.try_write_section(SLOT_RESIDUALS, |buf| {
-        Ok(encode_with_pfor_exceptions_into(
-            rows,
-            sizes,
-            buf,
-            try_encode_row,
-        ))
-    })?
-    else {
-        builder.rollback(cp);
-        return Ok(None);
-    };
-
-    if meta.assert_no_exceptions {
-        assert!(
-            exceptions.is_none(),
-            "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
-        );
-    }
-    let has_exceptions = exceptions.is_some();
-    let exc_ascii = exceptions.as_deref().is_none_or(RadixExceptions::is_ascii);
-    if let Some(ex) = exceptions {
-        builder.write_section(SLOT_EXCEPTIONS, |buf| {
-            ex.write_wire(buf);
-            Ok(())
-        })?;
-    }
-    Ok(Some(EmittedResidual::new(
-        meta.mode,
-        has_exceptions,
-        meta.meta_ascii && exc_ascii,
-    )))
 }
 
 /// A low-entropy radix candidate deferred from [`emit_fast_residual_into`] to compete against
@@ -448,15 +406,15 @@ pub(super) fn emit_fast_residual_into<'a>(
 }
 
 /// Try a deferred radix candidate against `ceiling` (the already-emitted branch wire size when
-/// `rollback_cp` is `Some`, or `raw_wire` when `None`), rolling `builder` back before emitting the
-/// winning radix sections so both payloads are never live simultaneously.
+/// `rollback_cp` is `Some`, or `raw_wire` when `None`), staging into `stage_buf` when a prior
+/// branch is live so rollback happens only on a confirmed win.
 #[inline(never)]
 pub(super) fn try_emit_deferred_radix_into<'a>(
     residuals: &dyn RowSource<'a>,
-    total_residual_bytes: usize,
-    ceiling: usize,
+    (total_residual_bytes, ceiling): (usize, usize),
     deferred_radix: DeferredRadix,
     rollback_cp: Option<BuilderCheckpoint>,
+    stage_buf: &mut Vec<u8>,
     builder: &mut WireBlockBuilder<'_>,
 ) -> Result<Option<EmittedResidual>, FrseError> {
     let budget = RadixBudget {
@@ -470,13 +428,11 @@ pub(super) fn try_emit_deferred_radix_into<'a>(
     };
     match rollback_cp {
         None => prepared.emit_into(residuals, builder),
-        Some(cp) if prepared.beats_ceiling(residuals) => {
-            builder.rollback(cp);
-            Ok(Some(prepared.emit_into(residuals, builder)?.expect(
-                "beats_ceiling computes the exact size encode_with_pfor_exceptions_into checks",
-            )))
+        Some(cp) => {
+            let result = prepared.emit_staged_into(residuals, cp, stage_buf, builder);
+            PageEncodeScratch::trim_row_lz_payload(stage_buf);
+            result
         }
-        Some(_) => Ok(None),
     }
 }
 
@@ -565,7 +521,38 @@ pub(super) struct SymbolEmitCtx<'a> {
     pub(super) scratch: &'a mut PageEncodeScratch,
     pub(super) cache: Option<&'a mut Option<Box<CachedSymbolTable>>>,
     pub(super) allow_long_prefixes: bool,
-    pub(super) skip_symbol: bool,
+}
+
+/// Exact wire lower bound proving `Symbol` (`SLOT_SYMBOL_TABLE` + `SLOT_RESIDUALS`) cannot beat
+/// `raw_wire` on tiny residual blocks (`<= 1 KiB`), skipping `SymbolTable::train` completely.
+fn tiny_symbol_cannot_amortize<'a>(
+    residuals: &dyn RowSource<'a>,
+    total_residual_bytes: usize,
+    raw_wire: usize,
+    allow_long_prefixes: bool,
+) -> bool {
+    if total_residual_bytes > 1024 {
+        return false;
+    }
+    let (mut mask, mut nonempty) = ([0u64; 4], 0usize);
+    for_each_row_batch(residuals, |_, batch| {
+        for row in batch.iter().flatten() {
+            if !row.is_empty() {
+                nonempty += 1;
+                for &b in *row {
+                    mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                }
+            }
+        }
+    });
+    let distinct: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+    let min_tokens = if allow_long_prefixes {
+        nonempty
+    } else {
+        nonempty.max(total_residual_bytes.div_ceil(usize::from(PHRASE_LEN_MAX)))
+    };
+    // Wire floor: 8 B table hdr + 2*distinct + 4 B stream_len + 8 B tok_index hdr + min_tokens.
+    20 + 2 * distinct + min_tokens >= raw_wire
 }
 
 #[inline]
@@ -750,7 +737,12 @@ impl SymbolEmitCtx<'_> {
         cp: BuilderCheckpoint,
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<Option<EmittedSymbol>, FrseError> {
-        if self.skip_symbol {
+        if tiny_symbol_cannot_amortize(
+            residuals,
+            total_residual_bytes,
+            raw_wire,
+            self.allow_long_prefixes,
+        ) {
             return Ok(None);
         }
         if let Some((combined_wire, ascii)) =
@@ -823,10 +815,10 @@ impl SymbolEmitCtx<'_> {
         if let Some(deferred) = deferred_radix
             && let Some(emitted) = try_emit_deferred_radix_into(
                 residuals,
-                total_residual_bytes,
-                ceiling,
+                (total_residual_bytes, ceiling),
                 deferred,
                 rollback_cp,
+                &mut self.scratch.row_lz_payload,
                 builder,
             )?
         {
@@ -1066,7 +1058,7 @@ mod tests {
     use super::*;
     use crate::util::input::SliceRows;
 
-    fn assert_beats_ceiling_agrees(
+    fn assert_staged_and_direct_agree(
         rows: &[&[u8]],
         validity: Option<&[u8]>,
         alphabet: &Alphabet64,
@@ -1077,6 +1069,7 @@ mod tests {
             .filter_map(|i| source.row_opt(i).map(<[u8]>::len))
             .sum();
         let lower_bound = (total_raw * 6) / 8 + Alphabet64::WIRE_LEN;
+        let mut stage_buf = Vec::new();
         for &ceiling in ceilings {
             let sizes = PforSizes {
                 total_raw_bytes: narrow(total_raw),
@@ -1084,23 +1077,34 @@ mod tests {
                 meta_bytes: narrow(Alphabet64::WIRE_LEN),
                 ceiling_bytes: narrow(ceiling),
             };
-            let prepared = PreparedRadix::Radix64 {
-                alphabet: Box::new(alphabet.clone()),
+            let prepared = PreparedRadix {
                 sizes,
+                kind: PreparedRadixKind::Radix64 {
+                    alphabet: Box::new(alphabet.clone()),
+                },
             };
-            let predicted = prepared.beats_ceiling(&source);
-            let mut wire = Vec::new();
-            let mut builder = WireBlockBuilder::new_in(&mut wire, 128, 4);
-            let encoded = prepared.emit_into(&source, &mut builder).expect("emit");
-            assert_eq!(predicted, encoded.is_some(), "ceiling={ceiling}");
-            if encoded.is_some() {
+            let mut direct_wire = Vec::new();
+            let mut direct_builder = WireBlockBuilder::new_in(&mut direct_wire, 128, 4);
+            let direct = prepared
+                .emit_into(&source, &mut direct_builder)
+                .expect("direct emit");
+
+            let mut staged_wire = Vec::new();
+            let mut staged_builder = WireBlockBuilder::new_in(&mut staged_wire, 128, 4);
+            let cp = staged_builder.checkpoint();
+            let staged = prepared
+                .emit_staged_into(&source, cp, &mut stage_buf, &mut staged_builder)
+                .expect("staged emit");
+            assert_eq!(direct.is_some(), staged.is_some(), "ceiling={ceiling}");
+            if direct.is_some() {
+                assert_eq!(direct_wire, staged_wire, "ceiling={ceiling}");
                 assert!(lower_bound < ceiling);
             }
         }
     }
 
     #[test]
-    fn radix64_beats_ceiling_matches_encoder_across_clean_empty_and_pfor() {
+    fn radix64_staged_matches_direct_across_clean_empty_and_pfor() {
         let alphabet = Alphabet64::from_digit_bytes(
             *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
         );
@@ -1124,7 +1128,7 @@ mod tests {
             .map(|l| (l * 6).div_ceil(8))
             .sum();
         let w = payload + Alphabet64::WIRE_LEN;
-        assert_beats_ceiling_agrees(
+        assert_staged_and_direct_agree(
             clean,
             Some(&val),
             &alphabet,
@@ -1132,7 +1136,7 @@ mod tests {
         );
 
         // 2. All-NULL rows.
-        assert_beats_ceiling_agrees(
+        assert_staged_and_direct_agree(
             &[b"!!!", b"@@@"],
             Some(&[0u8]),
             &alphabet,
@@ -1154,32 +1158,28 @@ mod tests {
         let reserved_hdr = crate::page::layout::header_and_dir_bytes(4);
         let mut probe_builder = WireBlockBuilder::new_in(&mut probe_wire, 128, 4);
         let group_dir = wire_cost::group_offsets_wire_len(src.len());
-        let emitted = PreparedRadix::Radix64 {
-            alphabet: Box::new(alphabet.clone()),
+        let emitted = PreparedRadix {
             sizes: probe,
+            kind: PreparedRadixKind::Radix64 {
+                alphabet: Box::new(alphabet.clone()),
+            },
         }
         .emit_into(&src, &mut probe_builder)
         .expect("emit");
-        assert!(matches!(
-            emitted,
-            Some(EmittedResidual {
-                mode: ResidualMode::Radix64,
-                ..
-            })
-        ));
+        assert_eq!(emitted.map(|e| e.mode), Some(ResidualMode::Radix64));
         // `probe_wire.len() - reserved_hdr` = meta (64) + group_dir + payload + exceptions;
         // subtract `group_dir` because `sizes.meta_bytes` in this unit test excludes `group_dir`.
         let exact_wire = (probe_wire.len() - reserved_hdr) - group_dir;
         let body_lower = 31 * (16usize * 6).div_ceil(8) + 8 + Alphabet64::WIRE_LEN;
         let mut ceilings = vec![0, Alphabet64::WIRE_LEN, Alphabet64::WIRE_LEN + 20];
         ceilings.extend((body_lower - 1)..=(exact_wire + 1));
-        assert_beats_ceiling_agrees(&with_exc, None, &alphabet, &ceilings);
+        assert_staged_and_direct_agree(&with_exc, None, &alphabet, &ceilings);
 
         // 4. Over-budget PFOR exceptions (2/16 > 1/16).
         let mut over: Vec<&[u8]> = vec![b"0123456789abcdef"; 16];
         over[0] = b"!";
         over[1] = b"@";
-        assert_beats_ceiling_agrees(&over, None, &alphabet, &[0, Alphabet64::WIRE_LEN, 100_000]);
+        assert_staged_and_direct_agree(&over, None, &alphabet, &[0, Alphabet64::WIRE_LEN, 100_000]);
     }
 
     fn splitmix64(state: &mut u64) -> u64 {
@@ -1645,13 +1645,17 @@ mod tests {
         let sample = RadixSample::from_source(&src);
         let cand = Radix4Candidate::discover(&sample, &src)
             .expect("sparse UUID sample should discover SkeletonNibble16");
-        let PreparedRadix::SkeletonNibble16 { sizes, .. } = PreparedRadix::prepare(
+        let PreparedRadix {
+            sizes,
+            kind: PreparedRadixKind::SkeletonNibble16 { .. },
+        } = PreparedRadix::prepare(
             PrebuiltRadix::Radix4(cand),
             &src,
             RadixBudget::new(total_raw_bytes, usize::MAX, 0),
             false,
         )
-        .expect("expected SkeletonNibble16 candidate") else {
+        .expect("expected SkeletonNibble16 candidate")
+        else {
             panic!("expected SkeletonNibble16 candidate");
         };
         assert!(
