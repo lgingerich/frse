@@ -87,11 +87,10 @@ fn fill_repeated_entry(
 pub(super) struct SmallTableData<const CAP: usize, const STRIDE: usize> {
     table: [[u8; STRIDE]; CAP],
     lens: [u8; CAP],
-    all_short: bool,
 }
 
 impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
-    fn from_dict(dict: FlatDictSlice<'_>) -> Self {
+    fn from_dict(dict: FlatDictSlice<'_>) -> Option<Self> {
         const {
             assert!(CAP.is_power_of_two());
             assert!(STRIDE < u8::MAX as usize);
@@ -103,24 +102,17 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
         );
         let mut table = [[0u8; STRIDE]; CAP];
         let mut lens = [0u8; CAP];
-        let mut all_short = true;
         for i in 0..dict_count {
             let s = dict.offsets[i] as usize;
             let e = dict.offsets[i + 1] as usize;
             let l = e - s;
-            if l <= STRIDE {
-                table[i][..l].copy_from_slice(&dict.data[s..e]);
-                lens[i] = narrow(l);
-            } else {
-                lens[i] = u8::MAX;
-                all_short = false;
+            if l > STRIDE {
+                return None;
             }
+            table[i][..l].copy_from_slice(&dict.data[s..e]);
+            lens[i] = narrow(l);
         }
-        Self {
-            table,
-            lens,
-            all_short,
-        }
+        Some(Self { table, lens })
     }
 
     #[inline(always)]
@@ -133,21 +125,6 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
     }
 
     #[inline(always)]
-    fn dispatch_range<const QUAD_WIN: usize>(
-        &self,
-        dict: FlatDictSlice<'_>,
-        ids: MiniBlockIdsView<'_>,
-        range: Range<u32>,
-        out: RangeOut<'_>,
-    ) -> u32 {
-        if self.all_short {
-            self.gather_range::<QUAD_WIN, true>(dict, ids, range, out)
-        } else {
-            self.gather_range::<QUAD_WIN, false>(dict, ids, range, out)
-        }
-    }
-
-    #[inline(always)]
     fn gather_all_short_slice<const QUAD_WIN: usize>(
         &self,
         chunk: &[u32],
@@ -155,13 +132,9 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
         row_offs: &mut [u32],
         mut write_off: u32,
     ) -> u32 {
-        assert!(
-            self.all_short,
-            "gather_all_short_slice requires all_short table"
-        );
         let mask = CAP - 1;
-        // `all_short` guarantees every `self.lens[i] <= STRIDE <= STRIDE * 2 - 1`, so masking
-        // is a value-preserving no-op that proves the upper bound to LLVM and elides bounds checks.
+        // Every `self.lens[i] <= STRIDE <= STRIDE * 2 - 1`, so masking is a value-preserving no-op
+        // that proves the upper bound to LLVM and elides bounds checks.
         let len_bound_mask = narrow::<u8, _>(STRIDE * 2 - 1);
         let mut dst = &mut output[write_off as usize..];
         let (quads, tail) = chunk.as_chunks::<4>();
@@ -219,37 +192,8 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
         (write_off, adv)
     }
 
-    #[inline(always)]
-    fn gather_mixed_slice(
+    fn gather_range<const QUAD_WIN: usize>(
         &self,
-        dict: FlatDictSlice<'_>,
-        chunk: &[u32],
-        output: &mut [u8],
-        row_offs: &mut [u32],
-        mut write_off: u32,
-    ) -> u32 {
-        let mask = CAP - 1;
-        for (&id, dst_off) in chunk.iter().zip(row_offs.iter_mut()) {
-            let idx = (id as usize) & mask;
-            let tag = self.lens[idx];
-            if tag != u8::MAX {
-                let l = usize::from(tag);
-                let dst = write_off as usize;
-                self.write_short_row(idx, l, &mut output[dst..]);
-                write_off = write_off.wrapping_add(u32::from(tag));
-            } else {
-                let s = dict.offsets[idx] as usize;
-                let e = dict.offsets[idx + 1] as usize;
-                write_off = copy_flat_entry(dict.data, s, e - s, output, write_off);
-            }
-            *dst_off = write_off;
-        }
-        write_off
-    }
-
-    fn gather_range<const QUAD_WIN: usize, const ALL_SHORT: bool>(
-        &self,
-        dict: FlatDictSlice<'_>,
         ids: MiniBlockIdsView<'_>,
         range: Range<u32>,
         mut out: RangeOut<'_>,
@@ -267,23 +211,13 @@ impl<const CAP: usize, const STRIDE: usize> SmallTableData<CAP, STRIDE> {
         ids.for_each_range_runs(range.start as usize..range.end as usize, |run| match run {
             IdRangeRun::Repeat { id, count } => {
                 let idx = (id as usize) & mask;
-                let tag = self.lens[idx];
-                let entry: &[u8] = if ALL_SHORT || tag != u8::MAX {
-                    &self.table[idx][..usize::from(tag)]
-                } else {
-                    let s = dict.offsets[idx] as usize;
-                    let e = dict.offsets[idx + 1] as usize;
-                    &dict.data[s..e]
-                };
+                let entry = &self.table[idx][..usize::from(self.lens[idx])];
                 fill_repeated_entry(entry, count, &mut out, &mut write_off, &mut out_row);
             }
             IdRangeRun::Slice(chunk) => {
                 let row_offs = &mut out.row_offsets[out_row + 1..out_row + 1 + chunk.len()];
-                write_off = if ALL_SHORT {
-                    self.gather_all_short_slice::<QUAD_WIN>(chunk, out.output, row_offs, write_off)
-                } else {
-                    self.gather_mixed_slice(dict, chunk, out.output, row_offs, write_off)
-                };
+                write_off =
+                    self.gather_all_short_slice::<QUAD_WIN>(chunk, out.output, row_offs, write_off);
                 out_row += chunk.len();
             }
         });
@@ -300,13 +234,19 @@ pub(super) fn decode_from_flat_dict_slice(
     out: RangeOut<'_>,
 ) -> u32 {
     let dict_count = dict.offsets.len() - 1;
-    if dict_count <= 256 && dict.data.len() <= dict_count.saturating_mul(20) {
-        SmallTableData::<256, 16>::from_dict(dict).dispatch_range::<128>(dict, ids, range, out)
-    } else if dict_count <= 128 && dict.data.len() <= dict_count.saturating_mul(40) {
-        SmallTableData::<128, 32>::from_dict(dict).dispatch_range::<256>(dict, ids, range, out)
-    } else {
-        gather_from_flat_dict_general(dict, ids, range, out)
+    if dict_count <= 256
+        && dict.data.len() <= dict_count.saturating_mul(16)
+        && let Some(tbl) = SmallTableData::<256, 16>::from_dict(dict)
+    {
+        return tbl.gather_range::<128>(ids, range, out);
     }
+    if dict_count <= 128
+        && dict.data.len() <= dict_count.saturating_mul(32)
+        && let Some(tbl) = SmallTableData::<128, 32>::from_dict(dict)
+    {
+        return tbl.gather_range::<256>(ids, range, out);
+    }
+    gather_from_flat_dict_general(dict, ids, range, out)
 }
 
 fn gather_from_flat_dict_general(

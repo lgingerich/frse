@@ -895,15 +895,12 @@ impl<'a> PageDecoder<'a> {
                 return Err(FrseError::id_out_of_bounds(id));
             }
         }
+        let mut it = row_ids.iter();
         Ok(pack_validity_bits(
             self.page.page_validity(),
             row_ids.len(),
             output,
-            |packer| {
-                for &id in row_ids {
-                    packer.push(id as usize);
-                }
-            },
+            || it.next().map(|&id| id as usize),
         ))
     }
 
@@ -918,15 +915,24 @@ impl<'a> PageDecoder<'a> {
     ) -> Result<bool, FrseError> {
         let row_count = self.page.row_count() as usize;
         let (selected_count, _) = count_mask_bits(selection_mask, row_count)?;
+        let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
+        let (mut wi, mut cur_word) = (0usize, 0u64);
         Ok(pack_validity_bits(
             self.page.page_validity(),
             selected_count,
             output,
-            |packer| {
-                let _ = for_each_mask_bit(selection_mask, row_count, |bit| {
-                    packer.push(bit);
-                    Ok(())
-                });
+            || loop {
+                if cur_word != 0 {
+                    let lane = cur_word.trailing_zeros() as usize;
+                    cur_word &= cur_word - 1;
+                    return Some((wi - 1) * BITMAP_WORD_BITS + lane);
+                }
+                if wi >= required_words {
+                    return None;
+                }
+                let bits = (row_count - wi * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
+                cur_word = selection_mask[wi] & word_tail_mask(bits);
+                wi += 1;
             },
         ))
     }
@@ -1542,32 +1548,12 @@ enum MaskRangePlan<'a> {
     Sparse(Vec<u32>),
 }
 
-struct ValidityBitPacker<'a, 'b> {
-    validity: PageValidity<'a>,
-    output: &'b mut [u8],
-    out_idx: u64,
-    any_null: bool,
-}
-
-impl ValidityBitPacker<'_, '_> {
-    #[inline(always)]
-    fn push(&mut self, row_idx: usize) {
-        let out_idx = u64_to_usize(self.out_idx);
-        if self.validity.is_valid(row_idx) {
-            self.output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
-        } else {
-            self.any_null = true;
-        }
-        self.out_idx += 1;
-    }
-}
-
 #[inline]
 fn pack_validity_bits(
     validity: PageValidity<'_>,
     count: usize,
     output: &mut Vec<u8>,
-    for_each_id: impl FnOnce(&mut ValidityBitPacker<'_, '_>),
+    mut next_row: impl FnMut() -> Option<usize>,
 ) -> bool {
     output.clear();
     if count == 0 {
@@ -1581,14 +1567,16 @@ fn pack_validity_bits(
         }
         PageValidity::Bitmap(_) | PageValidity::Folded(_) => {
             output.resize(count.div_ceil(8), 0);
-            let mut packer = ValidityBitPacker {
-                validity,
-                output: output.as_mut_slice(),
-                out_idx: 0,
-                any_null: false,
-            };
-            for_each_id(&mut packer);
-            let any_null = packer.any_null;
+            let mut out_idx = 0usize;
+            let mut any_null = false;
+            while let Some(row_idx) = next_row() {
+                if validity.is_valid(row_idx) {
+                    output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
+                } else {
+                    any_null = true;
+                }
+                out_idx += 1;
+            }
             if !any_null {
                 output.clear();
             }

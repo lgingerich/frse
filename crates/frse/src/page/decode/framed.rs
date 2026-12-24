@@ -102,13 +102,16 @@ pub(in crate::page) fn decode_framed_range_with_scratch(
                     out,
                     scratch,
                 ),
-                None => decode_direct_symbol_range(
-                    (table, sym_view, row_lens),
-                    cp,
-                    r,
-                    out,
-                    &mut scratch.body_scratch,
-                ),
+                None => {
+                    decode_direct_symbol_range(
+                        (table, sym_view, row_lens),
+                        cp,
+                        r,
+                        out,
+                        &mut scratch.body_scratch,
+                    )
+                    .0
+                }
             };
             Ok(match sym_table {
                 Some(table) => run(table),
@@ -522,7 +525,7 @@ pub(super) fn decode_direct_symbol_range(
     range: Range<usize>,
     out: RangeOut<'_>,
     body_scratch: &mut Vec<u8>,
-) -> u32 {
+) -> (u32, bool) {
     let mut write_off = 0u32;
     let mut out_row = 0usize;
     let mut min_rlen = u32::MAX;
@@ -538,7 +541,7 @@ pub(super) fn decode_direct_symbol_range(
         out_row += chunk.len();
     });
     if write_off == 0 {
-        return 0;
+        return (0, false);
     }
     if cp.is_empty() {
         decode_direct_symbol_plain(table, sym_view, range, out.output, out.row_offsets);
@@ -551,7 +554,7 @@ pub(super) fn decode_direct_symbol_range(
             body_scratch,
         );
     }
-    write_off
+    (write_off, out_row > 0 && min_rlen > 12)
 }
 
 /// Minimum output bytes to engage 4-way quarter-chunk parallel `Symbol` decoding (each quarter
