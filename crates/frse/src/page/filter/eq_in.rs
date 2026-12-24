@@ -435,10 +435,16 @@ impl FramedScan<'_> {
             else {
                 return false;
             };
-            if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
-                let const_len = cp_len + crate::util::narrow::<u32, _>(res_len);
+            if let Some(stride) = clean_radix_const_res_len(ctx, lens) {
+                let const_len = cp_len + stride.res_len_u32();
                 if packed_set.may_match_rlen(const_len) {
-                    scan_in_direct_radix_const_len(self, ctx, (const_len, step), &packed_set, out);
+                    scan_in_direct_radix_const_len(
+                        self,
+                        ctx,
+                        (const_len, stride.step()),
+                        &packed_set,
+                        out,
+                    );
                 }
                 return true;
             }

@@ -654,4 +654,145 @@ mod tests {
         assert!(matches!(pf_bloom, Fast8Prefilter::Bloom { .. }));
         assert!(pf_bloom.may_match::<true>(b"ROW-00007-PAYLOAD-VALUE"));
     }
+
+    fn verify_needle_set_invariants<const CI: bool>(
+        needles: &[Vec<u8>],
+        probes: &[Vec<u8>],
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        use proptest::prop_assert;
+        use proptest::prop_assert_eq;
+        use std::collections::HashMap;
+
+        let refs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
+        let set = NeedleSet::<CI>::new(&refs);
+        let prefilter = set.build_fast8_prefilter();
+
+        // 1. Structural invariants on `head_slots` when active (1..=HEAD16_MAX_NEEDLES).
+        if (1..=HEAD16_MAX_NEEDLES).contains(&refs.len()) && !set.head_slots.is_empty() {
+            let mut by_head: HashMap<(usize, Vec<u8>), Vec<Vec<u8>>> = HashMap::new();
+            for n in needles {
+                let mut head = n[..n.len().min(16)].to_vec();
+                let mut full = n.clone();
+                if CI {
+                    head.make_ascii_lowercase();
+                    full.make_ascii_lowercase();
+                }
+                let entry = by_head.entry((n.len(), head)).or_default();
+                if !entry.contains(&full) {
+                    entry.push(full);
+                }
+            }
+            let colliding_groups = by_head.values().filter(|v| v.len() >= 2).count();
+            let occupied = set.head_slots.iter().filter(|&&s| s != HEAD_EMPTY).count();
+            let multi_slots = set.head_slots.iter().filter(|&&s| s == HEAD_MULTI).count();
+            prop_assert!(
+                occupied < set.head_slots.len(),
+                "head_slots must retain >= 1 empty slot for probe termination"
+            );
+            prop_assert!(
+                occupied <= by_head.len(),
+                "occupied={occupied} must not exceed distinct (len,head16) groups={}",
+                by_head.len()
+            );
+            prop_assert!(
+                multi_slots <= colliding_groups,
+                "HEAD_MULTI slots={multi_slots} exceeded colliding groups={colliding_groups} (cascade bug)"
+            );
+        }
+
+        // 2. Functional equivalence against naive linear reference on all needles + probes.
+        for cand in needles.iter().chain(probes.iter()) {
+            let want = refs
+                .iter()
+                .any(|&n| n.len() == cand.len() && slices_eq_case::<CI>(n, cand));
+            prop_assert_eq!(set.contains(cand), want, "contains mismatch CI={}", CI);
+            if want {
+                prop_assert!(
+                    prefilter.may_match::<CI>(cand),
+                    "Fast8Prefilter false negative CI={}",
+                    CI
+                );
+            }
+            if let Ok(clen) = u32::try_from(cand.len()) {
+                let got_h16 =
+                    set.verify_head16(&cand[..cand.len().min(16)], clen, |uniq| match uniq {
+                        Some(bn) => slices_eq_case::<CI>(cand, bn),
+                        None => set.contains_after_prefilter(cand),
+                    });
+                prop_assert_eq!(got_h16, want, "verify_head16 mismatch CI={}", CI);
+            }
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn proptest_needle_set_adversarial_collisions_and_boundaries(
+            base_prefix in proptest::collection::vec(b'a'..=b'z', 32..=32),
+            extra_needles in proptest::collection::vec(
+                proptest::collection::vec(
+                    proptest::prop_oneof![
+                        proptest::strategy::Just(b'a'),
+                        proptest::strategy::Just(b'A'),
+                        proptest::strategy::Just(b'b'),
+                        proptest::strategy::Just(b'B'),
+                        proptest::strategy::Just(b'0'),
+                        proptest::strategy::Just(0xFFu8),
+                    ],
+                    0..=70,
+                ),
+                0..=24,
+            ),
+            cluster_size in 0usize..=8,
+            include_empty in proptest::prelude::any::<bool>(),
+            toggle_case in proptest::prelude::any::<bool>(),
+        ) {
+            let mut needles = extra_needles;
+            if include_empty {
+                needles.push(Vec::new());
+            }
+            // Boundary lengths + 3+ colliding 16B & 32B shared-prefix needles.
+            for &blen in &[0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+                let mut row = Vec::with_capacity(blen);
+                for i in 0..blen {
+                    row.push(base_prefix[i % 32]);
+                }
+                if toggle_case && !row.is_empty() {
+                    row[0] = row[0].to_ascii_uppercase();
+                }
+                needles.push(row);
+            }
+            for k in 0..cluster_size {
+                let mut s16 = base_prefix[..16].to_vec();
+                s16.extend_from_slice(&[b'x', b'0' + u8::try_from(k).expect("k < 9")]);
+                if k % 2 == 1 {
+                    s16[3] = s16[3].to_ascii_uppercase();
+                }
+                needles.push(s16);
+
+                let mut s32 = base_prefix.clone();
+                s32.extend_from_slice(&[b'y', b'0' + u8::try_from(k).expect("k < 9")]);
+                needles.push(s32);
+            }
+            let mut probes = vec![
+                Vec::new(),
+                base_prefix[..16].to_vec(),
+                base_prefix.clone(),
+                [base_prefix.as_slice(), b"y9"].concat(),
+                [base_prefix[..16].as_ref(), b"x9"].concat(),
+            ];
+            for n in needles.iter().take(12) {
+                probes.push(n.to_ascii_uppercase());
+                let mut flipped = n.clone();
+                if let Some(last) = flipped.last_mut() {
+                    *last ^= 0x01;
+                }
+                probes.push(flipped);
+            }
+            verify_needle_set_invariants::<false>(&needles, &probes)?;
+            verify_needle_set_invariants::<true>(&needles, &probes)?;
+        }
+    }
 }

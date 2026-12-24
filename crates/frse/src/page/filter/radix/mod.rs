@@ -301,13 +301,13 @@ impl FramedScan<'_> {
         packed: &[u8],
         out: &mut [u64],
     ) {
-        if let Some((res_len, expected_step)) = clean_radix_const_res_len(ctx, lens) {
-            if ctx.cp_len() + crate::util::narrow::<u32, _>(res_len) != target_rlen {
+        if let Some(stride) = clean_radix_const_res_len(ctx, lens) {
+            if ctx.cp_len() + stride.res_len_u32() != target_rlen {
                 return;
             }
             assert_eq!(
                 packed.len(),
-                expected_step,
+                stride.step(),
                 "packed radix needle length must match clean row step"
             );
             scan_fixed_stride_eq_groups(self, ctx, packed, out);
@@ -338,14 +338,15 @@ impl FramedScan<'_> {
         if probe.is_all_reject() {
             return;
         }
-        if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
-            let const_len = ctx.cp_len() + crate::util::narrow::<u32, _>(res_len);
+        if let Some(stride) = clean_radix_const_res_len(ctx, lens) {
+            let const_len = ctx.cp_len() + stride.res_len_u32();
             if len_range.matches(const_len) {
+                let res_len = stride.res_len();
                 scan_fixed_stride_probe_groups::<IS_LAST>(
                     self,
                     ctx,
                     probe,
-                    (step, res_len),
+                    stride,
                     out,
                     |packed| verify(packed, res_len),
                 );
@@ -370,15 +371,16 @@ impl FramedScan<'_> {
         affix: &[u8],
         out: &mut [u64],
     ) {
-        if !IGNORE_ASCII_CASE && let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
-            let const_len = ctx.cp_len() + crate::util::narrow::<u32, _>(res_len);
+        if !IGNORE_ASCII_CASE && let Some(stride) = clean_radix_const_res_len(ctx, lens) {
+            let const_len = ctx.cp_len() + stride.res_len_u32();
             if !len_range.matches(const_len) {
                 return;
             }
+            let res_len = stride.res_len();
             if try_scan_fixed_stride_radix64_affix_u16::<IS_LAST>(
                 self,
                 ctx,
-                (res_len, step),
+                stride,
                 affix,
                 out,
                 |packed| {

@@ -6,6 +6,30 @@ use crate::util::bytes::fast_slice_eq;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
+/// Non-empty clean fixed-stride radix row geometry (`res_len >= 1`, `step >= 1`).
+#[derive(Clone, Copy)]
+pub(in crate::page::filter) struct FixedStride {
+    res_len: u32,
+    step: u32,
+}
+
+impl FixedStride {
+    #[inline(always)]
+    pub(in crate::page::filter) const fn res_len_u32(self) -> u32 {
+        self.res_len
+    }
+
+    #[inline(always)]
+    pub(in crate::page::filter) const fn res_len(self) -> usize {
+        self.res_len as usize
+    }
+
+    #[inline(always)]
+    pub(in crate::page::filter) const fn step(self) -> usize {
+        self.step as usize
+    }
+}
+
 #[inline(always)]
 pub(in crate::page::filter) fn scan_fixed_stride_groups_with<const FIXED_STEP: usize>(
     scan: FramedScan<'_>,
@@ -26,6 +50,7 @@ fn scan_fixed_stride_groups_core<const FIXED_STEP: usize, const BRANCHLESS_16: b
     mut pred: impl FnMut(&[u8]) -> bool,
 ) {
     let step = if FIXED_STEP > 0 { FIXED_STEP } else { step_arg };
+    assert!(step >= 1, "fixed-stride scan requires step >= 1");
     let payload = ctx.radix_view.payload;
     for (g, out_word) in scan.groups(out) {
         let active = scan.active_word(g);
@@ -193,10 +218,11 @@ pub(super) fn scan_fixed_stride_probe_groups<const IS_LAST: bool>(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     probe: &RadixByteProbe,
-    (step, res_len): (usize, usize),
+    stride: FixedStride,
     out: &mut [u64],
     verify: impl FnMut(&[u8]) -> bool,
 ) {
+    let (step, res_len) = (stride.step(), stride.res_len());
     let idx = if IS_LAST { step - 1 } else { 0 };
     match probe {
         RadixByteProbe::All(Verdict::Reject) => {}
@@ -237,7 +263,7 @@ pub(super) fn scan_fixed_stride_probe_groups<const IS_LAST: bool>(
             );
         }
         RadixByteProbe::Radix64 { lut } => {
-            scan_fixed_stride_radix64_last_probe(scan, ctx, lut, (step, res_len), out, verify);
+            scan_fixed_stride_radix64_last_probe(scan, ctx, lut, stride, out, verify);
         }
     }
 }
@@ -246,10 +272,11 @@ fn scan_fixed_stride_radix64_last_probe(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     lut: &[Verdict; 64],
-    (step, res_len): (usize, usize),
+    stride: FixedStride,
     out: &mut [u64],
     verify: impl FnMut(&[u8]) -> bool,
 ) {
+    let (step, res_len) = (stride.step(), stride.res_len());
     assert!(step >= 1, "Radix64 last probe requires non-empty stride");
     let idx = step - 1;
     match res_len & 3 {
@@ -302,11 +329,12 @@ fn scan_fixed_stride_radix64_last_probe(
 pub(super) fn try_scan_fixed_stride_radix64_affix_u16<const IS_LAST: bool>(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
-    (res_len, step): (usize, usize),
+    stride: FixedStride,
     affix: &[u8],
     out: &mut [u64],
     mut verify: impl FnMut(&[u8]) -> bool,
 ) -> bool {
+    let (res_len, step) = (stride.res_len(), stride.step());
     let ParsedRadixMeta::Radix64 { alphabet } = ctx.meta else {
         return false;
     };
@@ -377,16 +405,20 @@ pub(super) fn try_scan_fixed_stride_radix64_affix_u16<const IS_LAST: bool>(
 pub(in crate::page::filter) fn clean_radix_const_res_len(
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
-) -> Option<(usize, usize)> {
+) -> Option<FixedStride> {
     if ctx.exceptions.is_some() || !matches!(ctx.validity, PageValidity::AllValid) {
         return None;
     }
-    let const_len = lens.constant_value()? as usize;
-    let res_len = const_len.checked_sub(ctx.cp_len() as usize)?;
-    if res_len == 0 {
+    let const_len = lens.constant_value()?;
+    let res_len = const_len.checked_sub(ctx.cp_len())?;
+    let step = ctx.meta.packed_len_for_clean_row(res_len as usize);
+    if res_len == 0 || step == 0 {
         return None;
     }
-    Some((res_len, ctx.meta.packed_len_for_clean_row(res_len)))
+    Some(FixedStride {
+        res_len,
+        step: crate::util::narrow(step),
+    })
 }
 
 #[inline]

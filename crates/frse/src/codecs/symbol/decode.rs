@@ -857,7 +857,10 @@ fn decode_stream_store<'a, C: SymCodec<'a>, W: CopyStore>(
     }
     while token_index < token_end {
         let phrase = codec.sym().phrase(codec.read_token(payload, token_index));
-        target[position..position + phrase.len()].copy_from_slice(phrase);
+        let Some(dst) = target.get_mut(position..position + phrase.len()) else {
+            break;
+        };
+        dst.copy_from_slice(phrase);
         position += phrase.len();
         token_index += 1;
     }

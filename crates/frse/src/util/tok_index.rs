@@ -204,19 +204,16 @@ fn apply_linear(is_lin: bool, lane: usize, base_tc: i32, min_delta: i32, raw: u3
     }
 }
 
-/// Read two adjacent cumulative local token ends `(ends[lane - 1], ends[lane])` (`lane >= 1`)
+/// Read two adjacent cumulative local token ends `(ends[prev_lane], ends[prev_lane + 1])`
 /// with a single header/slope parse and a single 64-bit load for `tw <= 24` or `tw == 32`.
 #[inline(always)]
-fn read_adjacent_ends(meta_over: &[u8], pos: usize, lane: usize) -> (u32, u32) {
-    // Debug-only on hot per-row token-span lookup; callers handle lane 0 separately.
-    debug_assert!(lane >= 1, "read_adjacent_ends requires lane >= 1");
+fn read_adjacent_ends(meta_over: &[u8], pos: usize, prev_lane: usize) -> (u32, u32) {
     let (is_lin, bw_u8, payload_off, base_tc, min_delta) = parse_group_hdr(meta_over, pos);
     let bit_width = usize::from(bw_u8);
-    let prev = lane - 1;
     let (raw_prev, raw_cur) = if bit_width == 0 {
         (0, 0)
     } else if bit_width == 32 {
-        let off = payload_off + prev * 4;
+        let off = payload_off + prev_lane * 4;
         let word = u64::from_le_bytes(
             *meta_over[off..]
                 .first_chunk::<8>()
@@ -226,12 +223,12 @@ fn read_adjacent_ends(meta_over: &[u8], pos: usize, lane: usize) -> (u32, u32) {
     } else {
         // `bit_width <= 24`: `2 * bit_width <= 48 <= 57` valid bits after `load_u64_at_bit`.
         let mask = (1u64 << bit_width) - 1;
-        let word = load_u64_at_bit(&meta_over[payload_off..], prev * bit_width);
+        let word = load_u64_at_bit(&meta_over[payload_off..], prev_lane * bit_width);
         (low_u32(word & mask), low_u32((word >> bit_width) & mask))
     };
     (
-        apply_linear(is_lin, prev, base_tc, min_delta, raw_prev),
-        apply_linear(is_lin, lane, base_tc, min_delta, raw_cur),
+        apply_linear(is_lin, prev_lane, base_tc, min_delta, raw_prev),
+        apply_linear(is_lin, prev_lane + 1, base_tc, min_delta, raw_cur),
     )
 }
 
@@ -550,7 +547,7 @@ impl<'a> SymbolTokIndexView<'a> {
                     let end = read_single_end(meta_over, pos, 0) as usize;
                     base..(base + end)
                 } else {
-                    let (start, end) = read_adjacent_ends(meta_over, pos, lane);
+                    let (start, end) = read_adjacent_ends(meta_over, pos, lane - 1);
                     (base + start as usize)..(base + end as usize)
                 }
             }

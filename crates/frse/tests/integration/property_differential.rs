@@ -970,4 +970,256 @@ proptest! {
             let _ = page.verify_checksum();
         }
     }
+
+    /// Adversarial differential property test across all `AnchorMode x ResidualMode` regimes
+    /// exercising boundary lengths `{0, 1, 15, 16, 17, 63, 64, 65}`, 3+ shared-16B/32B-prefix
+    /// `IN` clusters, empty needles/rows, mixed ASCII case, trivial `LIKE` patterns, and zero-FN
+    /// pruning invariants.
+    #[test]
+    fn adversarial_boundaries_collisions_and_pruning_match_reference(
+        seed in any::<u64>(),
+        regime_idx in 0usize..9,
+        toggle_case in any::<bool>(),
+    ) {
+        let mut st = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let (rows_owned, cfg): (Vec<Option<Vec<u8>>>, CodecConfig) = match regime_idx {
+            // 0: Direct + Raw (high-entropy boundary lengths {0,1,15,16,17,63,64,65})
+            0 => {
+                let lens = [0usize, 1, 15, 16, 17, 63, 64, 65];
+                let rows = (0..96usize)
+                    .map(|i| {
+                        if i % 19 == 0 {
+                            return None;
+                        }
+                        let l = lens[i % lens.len()];
+                        let mut v = Vec::with_capacity(l);
+                        for _ in 0..l {
+                            v.push((next_u64() & 0xFF) as u8);
+                        }
+                        Some(v)
+                    })
+                    .collect();
+                (rows, CodecConfig::default().with_whole_dictionary(false))
+            }
+            // 1: Direct + Symbol with const_prefix + empty rows + shared 16B/32B prefixes
+            1 => {
+                let cp = b"https://api.example.com/v1/items/";
+                let rows = (0..128usize)
+                    .map(|i| match i % 16 {
+                        0 => Some(Vec::new()),
+                        1 => None,
+                        k => Some(format!("{}item_{:04}_tail_{}", std::str::from_utf8(cp).unwrap(), i, k).into_bytes()),
+                    })
+                    .collect();
+                (rows, CodecConfig::default().with_whole_dictionary(false))
+            }
+            // 2: Delta16 + Symbol (sorted URLs)
+            2 => {
+                let mut rows: Vec<Vec<u8>> = (0..128usize)
+                    .map(|i| format!("https://cdn.example.org/org-{:02}/path/{:06}/res_{}.json", i / 16, i, i % 7).into_bytes())
+                    .collect();
+                rows.sort();
+                (rows.into_iter().map(Some).collect(), CodecConfig::default().with_whole_dictionary(false))
+            }
+            // 3: WholeDictionary (repeated boundary-length & shared-prefix values + empty)
+            3 => {
+                let pool = [
+                    b"".as_slice(),
+                    b"a",
+                    b"0123456789abcde",
+                    b"0123456789abcdef",
+                    b"0123456789abcdefG",
+                    b"0123456789abcdef0123456789abcdef_tail1",
+                    b"0123456789abcdef0123456789abcdef_tail2",
+                    b"0123456789abcdef0123456789abcdef_tail3",
+                ];
+                let rows = (0..128usize).map(|i| Some(pool[i % pool.len()].to_vec())).collect();
+                (rows, CodecConfig::default())
+            }
+            // 4: Radix64 fixed-stride across all res_len % 4 alignments
+            4 => {
+                const ALPH: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+                let res_len = 12 + usize::try_from(next_u64() % 4).unwrap();
+                let rows = (0..128usize)
+                    .map(|_| {
+                        let mut v = Vec::with_capacity(res_len);
+                        for _ in 0..res_len {
+                            v.push(ALPH[usize::try_from(next_u64() & 63).unwrap()]);
+                        }
+                        Some(v)
+                    })
+                    .collect();
+                (rows, CodecConfig::default().with_whole_dictionary(false))
+            }
+            // 5: Nibble16 fixed-stride hex
+            5 => {
+                let rows = (0..128usize)
+                    .map(|_| Some(format!("{:016x}", next_u64()).into_bytes()))
+                    .collect();
+                (rows, CodecConfig::default().with_whole_dictionary(false))
+            }
+            // 6: SkeletonNibble16 UUIDs
+            6 => {
+                let rows = (0..128usize)
+                    .map(|_| {
+                        let a = next_u64();
+                        let b = next_u64();
+                        Some(format!(
+                            "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+                            a & 0xFFFF_FFFF,
+                            (a >> 32) & 0xFFFF,
+                            (a >> 48) & 0x0FFF,
+                            b & 0x0FFF,
+                            (b >> 16) & 0xFFFF_FFFF_FFFF,
+                        ).into_bytes())
+                    })
+                    .collect();
+                (rows, CodecConfig::default().with_whole_dictionary(false))
+            }
+            // 7: RowLz (long repetitive JSON rows with intra-row matches)
+            7 => {
+                let rows = (0..64usize)
+                    .map(|i| {
+                        let org = format!("organization-{:03}", i % 19);
+                        let repo = format!("cloud-service-mesh-gateway-{:02}", i % 13);
+                        let mut s = format!(
+                            r#"{{"event_id":{i:06},"repository":"{org}/{repo}","url":"https://github.com/{org}/{repo}","commits":["#
+                        );
+                        for c in 0..6usize {
+                            let h = next_u64();
+                            if c > 0 {
+                                s.push(',');
+                            }
+                            s.push_str(&format!(
+                                r#"{{"sha":"{h:016x}","email":"bot@{org}.example.org","msg":"rollout {org}/{repo} shard {c}","url":"https://github.com/{org}/{repo}/commit/{h:016x}"}}"#
+                            ));
+                        }
+                        s.push_str("]}");
+                        Some(s.into_bytes())
+                    })
+                    .collect();
+                (rows, CodecConfig::default().with_whole_dictionary(false))
+            }
+            // 8: Constant page (non-empty)
+            _ => {
+                let val = b"constant_value_16B_plus_tail_ABC".to_vec();
+                (vec![Some(val); 64], CodecConfig::default())
+            }
+        };
+
+        let slices: Vec<&[u8]> = rows_owned.iter().map(|o| o.as_deref().unwrap_or(&[])).collect();
+        let mask: Vec<bool> = rows_owned.iter().map(Option::is_some).collect();
+        let validity = build_validity(&mask);
+        let mut input = EncodeInput::slices(&slices);
+        if mask.iter().any(|&v| !v) {
+            input = input.with_validity(&validity);
+        }
+        let buf = FrseCodec::with_config(cfg).encode_with(input).unwrap();
+        let page = buf.as_page();
+
+        // Build adversarial needle list: empty, boundary lengths, 3+ shared-16B/32B prefixes,
+        // and actual sampled rows (optionally case-toggled).
+        let base_sample = rows_owned
+            .iter()
+            .flatten()
+            .find(|r| r.len() >= 16)
+            .cloned()
+            .unwrap_or_else(|| b"0123456789abcdef0123456789abcdef".to_vec());
+        let mut in_owned: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"a".to_vec(),
+            base_sample[..base_sample.len().min(15)].to_vec(),
+            base_sample[..base_sample.len().min(16)].to_vec(),
+            base_sample.clone(),
+        ];
+        for suffix in [b"_c0", b"_c1", b"_c2", b"_c3"] {
+            let mut s16 = base_sample[..base_sample.len().min(16)].to_vec();
+            s16.extend_from_slice(suffix);
+            in_owned.push(s16);
+            let mut s32 = base_sample[..base_sample.len().min(32)].to_vec();
+            s32.extend_from_slice(suffix);
+            in_owned.push(s32);
+        }
+        for row in rows_owned.iter().flatten().step_by(17).take(6) {
+            let mut v = row.clone();
+            if toggle_case {
+                v.make_ascii_uppercase();
+            }
+            in_owned.push(v);
+        }
+        let in_refs: Vec<&[u8]> = in_owned.iter().map(Vec::as_slice).collect();
+        let mut bitmap = Vec::new();
+        let n = rows_owned.len();
+
+        let check_bm = |got: &[u64], pred: &dyn Fn(&[u8]) -> bool, label: &str| -> Result<(), TestCaseError> {
+            for (i, opt) in rows_owned.iter().enumerate() {
+                let want = opt.as_deref().is_some_and(pred);
+                prop_assert_eq!(
+                    bit_is_set(got, i),
+                    want,
+                    "{} regime={} row={}",
+                    label,
+                    regime_idx,
+                    i
+                );
+            }
+            Ok(())
+        };
+
+        // `in_values` exact & CI (exercises NeedleSet, SWAR in_affix verdicts, quad-decode, Radix).
+        page.filter().in_values(&in_refs, &mut bitmap).unwrap();
+        check_bm(&bitmap, &|r| in_refs.contains(&r), "in_cs")?;
+        page.filter().ignore_ascii_case().in_values(&in_refs, &mut bitmap).unwrap();
+        check_bm(&bitmap, &|r| in_refs.iter().any(|&x| r.eq_ignore_ascii_case(x)), "in_ci")?;
+
+        // Point/affix/contains/prune checks on empty + sampled needles.
+        for probe in [b"".as_slice(), base_sample.as_slice(), &base_sample[..base_sample.len().min(2)], &base_sample[base_sample.len().saturating_sub(3)..]] {
+            for ci in [false, true] {
+                let f = || if ci { page.filter().ignore_ascii_case() } else { page.filter() };
+                f().eq(probe, &mut bitmap).unwrap();
+                check_bm(&bitmap, &|r| if ci { r.eq_ignore_ascii_case(probe) } else { r == probe }, "eq")?;
+                if !ci && bitmap.iter().any(|&w| w != 0) {
+                    prop_assert!(page.prune().might_contain(probe), "prune might_contain FN");
+                }
+                f().starts_with(probe, &mut bitmap).unwrap();
+                check_bm(&bitmap, &|r| r.len() >= probe.len() && if ci { r[..probe.len()].eq_ignore_ascii_case(probe) } else { &r[..probe.len()] == probe }, "sw")?;
+                if !ci && bitmap.iter().any(|&w| w != 0) {
+                    prop_assert!(page.prune().might_contain_prefix(probe), "prune might_contain_prefix FN");
+                }
+                f().ends_with(probe, &mut bitmap).unwrap();
+                check_bm(&bitmap, &|r| r.len() >= probe.len() && if ci { r[r.len()-probe.len()..].eq_ignore_ascii_case(probe) } else { &r[r.len()-probe.len()..] == probe }, "ew")?;
+                f().contains(probe, &mut bitmap).unwrap();
+                check_bm(&bitmap, &|r| contains_oracle(r, probe, ci), "contains")?;
+            }
+        }
+
+        // Trivial & complex LIKE / ILIKE patterns + zero-FN `might_contain_like`.
+        let sub2 = &base_sample[..base_sample.len().min(2)];
+        let tail2 = &base_sample[base_sample.len().saturating_sub(2)..];
+        let pat_mid = [b"%".as_slice(), sub2, b"%"].concat();
+        let pat_affix = [sub2, b"%", tail2].concat();
+        for pat in [b"".as_slice(), b"%", b"%%", b"_", b"_%", b"%_", pat_mid.as_slice(), pat_affix.as_slice()] {
+            page.filter().like(pat, &mut bitmap).unwrap();
+            check_bm(&bitmap, &|r| like_matches_oracle(r, pat, false), "like")?;
+            if bitmap.iter().any(|&w| w != 0) {
+                prop_assert!(page.prune().might_contain_like(pat), "prune might_contain_like FN pat={:?}", pat);
+            }
+            page.filter().ignore_ascii_case().like(pat, &mut bitmap).unwrap();
+            check_bm(&bitmap, &|r| like_matches_oracle(r, pat, true), "ilike")?;
+        }
+
+        // Range filter + zero-FN `might_contain_range`.
+        let (lo, hi) = (Bound::Included(sub2), Bound::Included(base_sample.as_slice()));
+        page.filter().between(lo, hi, &mut bitmap).unwrap();
+        check_bm(&bitmap, &|r| r >= sub2 && r <= base_sample.as_slice(), "between")?;
+        if (0..n).any(|i| bit_is_set(&bitmap, i)) {
+            prop_assert!(page.prune().might_contain_range(lo, hi), "prune might_contain_range FN");
+        }
+    }
 }

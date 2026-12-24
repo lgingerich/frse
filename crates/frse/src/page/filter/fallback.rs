@@ -40,14 +40,27 @@ fn group_decoded_bytes(
     lens: IndexedPackedU32<'_>,
     g: usize,
     group_count: usize,
-    total_raw: u32,
-) -> usize {
-    let next = if g + 1 < group_count {
-        lens.group_cum(g + 1)
-    } else {
-        total_raw
-    };
-    (next - lens.group_cum(g)) as usize
+) -> Result<usize, FrseError> {
+    if g + 1 < group_count {
+        return lens
+            .group_cum(g + 1)
+            .checked_sub(lens.group_cum(g))
+            .map(|v| v as usize)
+            .ok_or(FrseError::CorruptBlock {
+                detail: "non-monotonic row_lens group cumulative sum",
+            });
+    }
+    let mut last_lens = [0u32; PACKED_GROUP_SIZE];
+    let glen = lens.unpack_group(g, &mut last_lens);
+    let mut sum = 0usize;
+    for &len in &last_lens[..glen] {
+        sum = sum
+            .checked_add(len as usize)
+            .ok_or(FrseError::CorruptBlock {
+                detail: "decoded group byte length overflow",
+            })?;
+    }
+    Ok(sum)
 }
 
 #[derive(Default)]
@@ -473,7 +486,6 @@ impl FramedScan<'_> {
     ) -> Result<(), FrseError> {
         let g_range = self.scope.group_range();
         let group_count = lens.group_count();
-        let total_raw = self.fp.layout.header.total_raw_bytes;
         let direct_sym = match (sym_table, self.fp.layout.residuals) {
             (Some(t), ResidualLayout::Symbol { payload, .. })
                 if self.fp.layout.delta16_prefix_lens().is_none() =>
@@ -498,7 +510,7 @@ impl FramedScan<'_> {
                     self.flush_dense_tile(simd, sym_table, (&mut tile, bufs), out, &mut pred)?;
                     continue;
                 }
-                let group_bytes = group_decoded_bytes(lens, g, group_count, total_raw);
+                let group_bytes = group_decoded_bytes(lens, g, group_count)?;
                 let out_idx = g - g_range.start;
                 if cand.count_ones() >= DENSE_GROUP_MIN_LANES
                     && group_bytes <= FILTER_TILE_BYTES_MAX

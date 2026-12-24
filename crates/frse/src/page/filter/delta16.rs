@@ -373,7 +373,11 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
             return false;
         }
     }
-    let suf_end = suffix.len() - s_len;
+    let Some(suf_end) = suffix.len().checked_sub(s_len) else {
+        // Only reachable on corrupt `open_trusted` pages where suffix tokens decoded fewer than
+        // `s_len` bytes (e.g., zeroed `SymbolTable`), causing `NeedPrefix` despite `s_len > suffix.len()`.
+        return false;
+    };
     if s_len > 0
         && !table.early_exit_eq::<IGNORE_ASCII_CASE>(
             stream,
@@ -399,11 +403,14 @@ fn delta16_symbol_ends_with_across_prefix<const IGNORE_ASCII_CASE: bool>(
             if lo < hi {
                 let dec_len = hi - pk;
                 walk_buf.resize(dec_len, 0);
-                let _ = table.decode_prefix_exact(
+                let decoded = table.decode_prefix_exact(
                     stream,
                     tok_offs[k]..tok_offs[k + 1],
                     &mut walk_buf[..dec_len],
                 );
+                if decoded < dec_len {
+                    return ControlFlow::Break(false);
+                }
                 let (suf_lo, suf_hi) = (suf_end - (plen - lo), suf_end - (plen - hi));
                 if !bytes_eq(
                     &walk_buf[lo - pk..hi - pk],

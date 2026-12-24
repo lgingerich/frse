@@ -129,42 +129,115 @@ fn sample_wires(rows_per_block: usize) -> Vec<(String, Vec<u8>)> {
     ));
     wires.push(("Framed/Sym".to_string(), pdict_block.into_inner()));
 
+    // Explicitly include Direct + RowLz (long repetitive JSON-like rows with intra-row matches).
+    let row_lz_storage: Vec<Vec<u8>> = (0..rows_per_block.max(64))
+        .map(|i| {
+            let org = format!("organization-{:03}", i % 19);
+            let repo = format!("cloud-service-mesh-gateway-{:02}", i % 13);
+            let mut s = format!(
+                r#"{{"event_id":{i:06},"repository":"{org}/{repo}","url":"https://github.com/{org}/{repo}","commits":["#
+            );
+            for c in 0..6usize {
+                let h = next_u64();
+                if c > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!(
+                    r#"{{"sha":"{h:016x}","email":"bot@{org}.example.org","msg":"rollout {org}/{repo} shard {c}","url":"https://github.com/{org}/{repo}/commit/{h:016x}"}}"#
+                ));
+            }
+            s.push_str("]}");
+            s.into_bytes()
+        })
+        .collect();
+    let row_lz_refs: Vec<&[u8]> = row_lz_storage.iter().map(Vec::as_slice).collect();
+    let row_lz_block = FrseCodec::with_config(CodecConfig::default().with_whole_dictionary(false))
+        .encode(&row_lz_refs)
+        .unwrap();
+    assert_eq!(row_lz_block.as_page().residual_mode(), ResidualMode::RowLz);
+    wires.push(("Direct/RowLz".to_string(), row_lz_block.into_inner()));
+
     wires
 }
 
-/// Exercise every public read/query path on a validated page to prove it can never panic.
-fn exercise_page_panic_free(page: FrsePage<'_>) {
-    let mut decoded_data = Vec::new();
-    let mut offsets = Vec::new();
-    page.decode().all(&mut decoded_data, &mut offsets);
-    assert_eq!(offsets.len(), page.row_count() as usize + 1);
+/// Exercise every public filter, prune, and single-row path to prove zero panics / OOBs.
+fn exercise_filter_prune_and_row_panic_free(page: FrsePage<'_>) {
+    use std::ops::Bound;
 
+    let n = page.row_count();
     let mut bitmap = Vec::new();
-    page.filter()
-        .eq(b"probe", &mut bitmap)
-        .expect("selection mask covers every row");
-    page.filter()
-        .starts_with(b"pr", &mut bitmap)
-        .expect("selection mask covers every row");
-    page.filter()
-        .lt(b"m", &mut bitmap)
-        .expect("selection mask covers every row");
-    page.filter()
-        .contains(b"abc", &mut bitmap)
-        .expect("selection mask covers every row");
+    let in_small: [&[u8]; 3] = [b"", b"probe", b"https://example.com/v1"];
+    let in_large_owned: Vec<Vec<u8>> = (0..20usize)
+        .map(|i| format!("https://example.com/item-{i:04}").into_bytes())
+        .collect();
+    let in_large: Vec<&[u8]> = in_large_owned.iter().map(Vec::as_slice).collect();
+
+    let _ = page.filter().eq(b"probe", &mut bitmap);
+    let _ = page.filter().ne(b"probe", &mut bitmap);
+    let _ = page.filter().ignore_ascii_case().eq(b"PROBE", &mut bitmap);
+    let _ = page.filter().in_values(&in_small, &mut bitmap);
+    let _ = page.filter().in_values(&in_large, &mut bitmap);
+    let _ = page
+        .filter()
+        .ignore_ascii_case()
+        .in_values(&in_large, &mut bitmap);
+    let _ = page.filter().starts_with(b"pr", &mut bitmap);
+    let _ = page.filter().ends_with(b"be", &mut bitmap);
+    let _ = page.filter().contains(b"abc", &mut bitmap);
+    let _ = page.filter().like(b"%abc%", &mut bitmap);
+    let _ = page.filter().like(b"%", &mut bitmap);
+    let _ = page
+        .filter()
+        .ignore_ascii_case()
+        .like(b"%ABC%", &mut bitmap);
+    let _ = page.filter().lt(b"m", &mut bitmap);
+    let _ = page.filter().between(
+        Bound::Included(b"a".as_slice()),
+        Bound::Excluded(b"z".as_slice()),
+        &mut bitmap,
+    );
 
     let _ = page.prune().might_contain(b"probe");
     let _ = page.prune().might_contain_prefix(b"pr");
+    let _ = page.prune().might_contain_prefix(b"");
+    let _ = page.prune().might_contain_range(
+        Bound::Included(b"a".as_slice()),
+        Bound::Included(b"z".as_slice()),
+    );
     let _ = page.prune().might_contain_like(b"%abc%");
+    let _ = page.prune().might_contain_like(b"%");
 
     let mut row_buf = Vec::new();
-    let step = (page.row_count() as usize / 16).max(1);
-    for row_idx in (0..page.row_count()).step_by(step) {
-        let _ = page.rows().byte_len(row_idx).unwrap();
-        page.decode().row(row_idx, &mut row_buf).unwrap();
-        let _ = page.rows().eq(row_idx, b"probe").unwrap();
-        let _ = page.rows().ne(row_idx, b"probe").unwrap();
+    let step = (n as usize / 16).max(1);
+    for row_idx in (0..n).step_by(step) {
+        let _ = page.rows().byte_len(row_idx);
+        let _ = page.decode().row(row_idx, &mut row_buf);
+        let _ = page.rows().eq(row_idx, b"probe");
+        let _ = page.rows().ne(row_idx, b"probe");
     }
+}
+
+/// Exercise every public read/query/prune path on a page to prove it never panics or reads OOB.
+fn exercise_page_panic_free(page: FrsePage<'_>) {
+    let n = page.row_count();
+    let mut decoded_data = Vec::new();
+    let mut offsets = Vec::new();
+    page.decode().all(&mut decoded_data, &mut offsets);
+    assert_eq!(offsets.len(), n as usize + 1);
+
+    let (mut range_data, mut range_offs, mut views) = (Vec::new(), Vec::new(), Vec::new());
+    let mid = n / 2;
+    let _ = page
+        .decode()
+        .range(0..mid, &mut range_data, &mut range_offs);
+    let _ = page
+        .decode()
+        .range(mid..n, &mut range_data, &mut range_offs);
+    let _ = page
+        .decode()
+        .range_views(0..mid, 0, &mut range_data, &mut views);
+
+    exercise_filter_prune_and_row_panic_free(page);
 }
 
 /// Truncated headers, bad magic/version, reserved flag bits, and trailing wire bytes are rejected
@@ -1241,4 +1314,139 @@ fn rejects_whole_dictionary_with_non_canonical_mini_block_sparse_or_rle() {
         FrsePage::open(&bad_rle, &opts),
         Err(FrseError::CorruptBlock { .. })
     ));
+}
+
+/// Adversarial multi-byte mutations, section-header corruptions, zeroed symbol counts, and
+/// `open_trusted` structural header/cross-section forgeries across all `AnchorMode x ResidualMode`
+/// combinations must never panic or read OOB on any filter, prune, or decode path.
+#[test]
+fn adversarial_wire_mutations_and_open_trusted_forgeries_never_panic() {
+    let mut rng_state = 0xD1B5_4A32_D192_ED03u64;
+    let mut next_u64 = || {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+    let opts = DecodeOptions::new();
+
+    for (name, wire) in sample_wires(96) {
+        // 1. Multi-byte random mutations across all sections through untrusted `FrsePage::open`.
+        for _ in 0..48 {
+            let mut mutated = wire.clone();
+            let flips = 2 + usize::try_from(next_u64() % 5).unwrap();
+            for _ in 0..flips {
+                let pos = usize::try_from(next_u64() % mutated.len() as u64).unwrap();
+                mutated[pos] ^= ((next_u64() & 0xFE) as u8) | 1;
+            }
+            if let Ok(page) = FrsePage::open(&mutated, &opts) {
+                exercise_page_panic_free(page);
+            }
+        }
+
+        // 2. Forged `total_raw_bytes` + flipped `FLAG_ALL_ASCII` through `FrsePage::open_trusted`.
+        for forged_total in [0u32, 12, u32::MAX] {
+            let mut mutated = wire.clone();
+            mutated[12..16].copy_from_slice(&forged_total.to_le_bytes());
+            if let Ok(page) = FrsePage::open_trusted(&mutated) {
+                // `filter`, `prune`, `rows`, and `decode().row` must never panic on forged header
+                // `total_raw_bytes` (`decode().all` explicitly documents panicking on corrupt
+                // `open_trusted` buffers whose inner lengths disagree with `total_raw_bytes`).
+                exercise_filter_prune_and_row_panic_free(page);
+            }
+        }
+        {
+            let mut mutated = wire.clone();
+            let flags = read_flags(&mutated) ^ FLAG_ALL_ASCII;
+            mutated[6..8].copy_from_slice(&flags.to_le_bytes());
+            if let Ok(page) = FrsePage::open_trusted(&mutated) {
+                exercise_page_panic_free(page);
+            }
+        }
+
+        // 3. Zeroed `SymbolTable` (`symbol_count = 0`, valid empty `[4] SYMBOL_TABLE` = `[0; 4]`)
+        //    on Symbol pages: rejected by `open`, and must never panic via `open_trusted` on any
+        //    filter, prune, or single-row path.
+        if let Some((sym_off, sym_len)) = crate::section_span(&wire, 4) {
+            let mut zero_sym = wire.clone();
+            let flags = read_flags(&wire) & !FLAG_HAS_CHECKSUM;
+            let num_rows = u32::from_le_bytes(wire[8..12].try_into().unwrap());
+            let total_raw = u32::from_le_bytes(wire[12..16].try_into().unwrap());
+            let mut sections: Vec<(u8, Vec<u8>)> = Vec::new();
+            for slot in 0u8..8 {
+                if let Some((off, len)) = crate::section_span(&wire, slot) {
+                    if slot == 4 {
+                        sections.push((4, vec![0u8, 0, 0, 0]));
+                    } else {
+                        sections.push((slot, wire[off..off + len].to_vec()));
+                    }
+                }
+            }
+            let sec_refs: Vec<(u8, &[u8])> =
+                sections.iter().map(|(s, b)| (*s, b.as_slice())).collect();
+            let forged = build_frse_v1_page(flags, num_rows, total_raw, &sec_refs);
+            assert!(
+                FrsePage::open(&forged, &opts).is_err(),
+                "{name}: zeroed symbol table must be rejected by open"
+            );
+            if let Ok(page) = FrsePage::open_trusted(&forged) {
+                exercise_filter_prune_and_row_panic_free(page);
+            }
+            if sym_len >= 4 {
+                zero_sym[sym_off..sym_off + 4].fill(0);
+                if let Ok(page) = FrsePage::open(&zero_sym, &opts) {
+                    exercise_page_panic_free(page);
+                }
+            }
+        }
+
+        // 4. Targeted section-header & group-metadata mutations in slots 1, 2, 5, 6 through `open`,
+        //    plus mismatched valid `MODE_CONSTANT` `row_lens` (`0` and `1`) through `open` & `open_trusted`.
+        for target_slot in [1u8, 2, 5, 6] {
+            if let Some((off, len)) = crate::section_span(&wire, target_slot) {
+                for delta_off in [0usize, 1, 4, 8, len.saturating_sub(1)] {
+                    if delta_off < len {
+                        let mut m = wire.clone();
+                        m[off + delta_off] ^= 0xFF;
+                        if let Ok(page) = FrsePage::open(&m, &opts) {
+                            exercise_page_panic_free(page);
+                        }
+                    }
+                }
+            }
+        }
+        if crate::section_span(&wire, 1).is_some()
+            && crate::section_span(&wire, 2).is_none()
+            && (read_flags(&wire) & 1) == 0
+        {
+            let flags = read_flags(&wire) & !FLAG_HAS_CHECKSUM;
+            let num_rows = u32::from_le_bytes(wire[8..12].try_into().unwrap());
+            let total_raw = u32::from_le_bytes(wire[12..16].try_into().unwrap());
+            for bad_len in [0u32, 1] {
+                let mut sections: Vec<(u8, Vec<u8>)> = Vec::new();
+                for slot in 0u8..8 {
+                    if let Some((off, len)) = crate::section_span(&wire, slot) {
+                        if slot == 1 {
+                            sections.push((1, indexed_packed_const(bad_len).to_vec()));
+                        } else {
+                            sections.push((slot, wire[off..off + len].to_vec()));
+                        }
+                    }
+                }
+                let sec_refs: Vec<(u8, &[u8])> =
+                    sections.iter().map(|(s, b)| (*s, b.as_slice())).collect();
+                let forged = build_frse_v1_page(flags, num_rows, total_raw, &sec_refs);
+                if let Ok(page) = FrsePage::open(&forged, &opts) {
+                    exercise_page_panic_free(page);
+                }
+                if let Ok(page) = FrsePage::open_trusted(&forged)
+                    && page.residual_mode() != ResidualMode::RowLz
+                {
+                    // `RowLz` inner LZ77 stream decode requires `row_lens` to match token output
+                    // length (enforced by `FrsePage::open`); all other framed modes stay panic-free.
+                    exercise_filter_prune_and_row_panic_free(page);
+                }
+            }
+        }
+    }
 }

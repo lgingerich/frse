@@ -722,3 +722,138 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
         }
     }
 }
+
+fn ref_in_affix_verdict<const IS_SUFFIX: bool>(
+    phrase: &[u8],
+    needles: &[&[u8]],
+    ci: bool,
+) -> Verdict {
+    let clen = phrase.len().min(16);
+    if clen == 0 {
+        return Verdict::Reject;
+    }
+    let p_affix = if IS_SUFFIX {
+        &phrase[phrase.len() - clen..]
+    } else {
+        &phrase[..clen]
+    };
+    let matched = needles.iter().any(|&n| {
+        n.len() >= clen && {
+            let n_affix = if IS_SUFFIX {
+                &n[n.len() - clen..]
+            } else {
+                &n[..clen]
+            };
+            slices_eq_case(p_affix, n_affix, ci)
+        }
+    });
+    if matched {
+        Verdict::Undecided
+    } else {
+        Verdict::Reject
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn proptest_swar_suffix_and_in_affix_verdicts_match_reference(
+        use_u12 in any::<bool>(),
+        odd_tail in any::<bool>(),
+        body_phrases in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B'), Just(b'z'), Just(0x80u8)],
+                1..=16,
+            ),
+            1..=20,
+        ),
+        long_phrases in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B')],
+                17..=40,
+            ),
+            0..=4,
+        ),
+        suffix in prop::collection::vec(
+            prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B'), Just(b'z'), Just(0x80u8)],
+            0..=40,
+        ),
+        in_needles in prop::collection::vec(
+            prop::collection::vec(
+                prop_oneof![Just(b'a'), Just(b'A'), Just(b'b'), Just(b'B'), Just(b'z')],
+                0..=40,
+            ),
+            0..=10,
+        ),
+    ) {
+        let width = if use_u12 { SymbolWidth::U12 } else { SymbolWidth::U8 };
+        let mut body = body_phrases;
+        if use_u12 && odd_tail && body.len() % 2 == 0 {
+            body.push(b"aB".to_vec());
+        }
+        let body_refs: Vec<&[u8]> = body.iter().map(Vec::as_slice).collect();
+        let long_refs: Vec<&[u8]> = long_phrases.iter().map(Vec::as_slice).collect();
+        let table = table_with_width_and_long_prefixes(width, &body_refs, &long_refs);
+        let sym_count = usize::from(table.symbol_count());
+        let mut buf = Vec::new();
+
+        // 1. `build_suffix_verdicts` exact & CI (empty suffix, 1..=16, 17..=40, LongPrefix).
+        for ci in [false, true] {
+            let got = table.build_suffix_verdicts(&suffix, ci, &mut buf);
+            prop_assert_eq!(got.len(), table.table_capacity());
+            for (idx, &v) in got.iter().enumerate().take(sym_count) {
+                let phrase = table.any_phrase(idx);
+                let want = if suffix.is_empty() {
+                    Verdict::Accept
+                } else if ci {
+                    eval_suffix_ends_with::<true>(phrase, false, &suffix)
+                } else {
+                    eval_suffix_ends_with::<false>(phrase, false, &suffix)
+                };
+                prop_assert_eq!(v, want, "suffix ci={} idx={}", ci, idx);
+            }
+            for &pad in &got[sym_count..] {
+                prop_assert_eq!(pad, Verdict::Reject);
+            }
+        }
+
+        // 2. `build_in_affix_verdicts` across all 4 (IS_SUFFIX, IGNORE_ASCII_CASE) modes.
+        let mut needles = in_needles;
+        needles.push(Vec::new());
+        if let Some(first) = body.first() {
+            needles.push(first.clone());
+            let mut ext16 = first.clone();
+            ext16.resize(16, b'a');
+            needles.push(ext16.clone());
+            let mut ext17 = ext16;
+            ext17.push(b'B');
+            needles.push(ext17);
+        }
+        let nrefs: Vec<&[u8]> = needles.iter().map(Vec::as_slice).collect();
+
+        let heads_cs = NeedleAffixes::heads::<false>(&nrefs);
+        let got_h_cs = table.build_in_affix_verdicts::<false, false>(&heads_cs, &mut buf);
+        for (idx, &v) in got_h_cs.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<false>(table.any_phrase(idx), &nrefs, false));
+        }
+
+        let heads_ci = NeedleAffixes::heads::<true>(&nrefs);
+        let got_h_ci = table.build_in_affix_verdicts::<false, true>(&heads_ci, &mut buf);
+        for (idx, &v) in got_h_ci.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<false>(table.any_phrase(idx), &nrefs, true));
+        }
+
+        let tails_cs = NeedleAffixes::tails::<false>(&nrefs);
+        let got_t_cs = table.build_in_affix_verdicts::<true, false>(&tails_cs, &mut buf);
+        for (idx, &v) in got_t_cs.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<true>(table.any_phrase(idx), &nrefs, false));
+        }
+
+        let tails_ci = NeedleAffixes::tails::<true>(&nrefs);
+        let got_t_ci = table.build_in_affix_verdicts::<true, true>(&tails_ci, &mut buf);
+        for (idx, &v) in got_t_ci.iter().enumerate().take(sym_count) {
+            prop_assert_eq!(v, ref_in_affix_verdict::<true>(table.any_phrase(idx), &nrefs, true));
+        }
+    }
+}

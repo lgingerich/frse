@@ -248,6 +248,23 @@ fn framed_const_len(fp: FramedPage<'_>) -> Option<u32> {
 }
 
 #[inline(always)]
+const fn const_len_matches_query(
+    const_len: Option<u32>,
+    query_len: usize,
+    is_prefix: bool,
+) -> bool {
+    let Some(clen) = const_len else {
+        return true;
+    };
+    let clen = clen as usize;
+    if is_prefix {
+        query_len <= clen
+    } else {
+        query_len == clen
+    }
+}
+
+#[inline(always)]
 fn strip_const_prefix_query<'a>(
     fp: FramedPage<'_>,
     cp: &[u8],
@@ -258,7 +275,7 @@ fn strip_const_prefix_query<'a>(
         return ControlFlow::Continue(query);
     }
     if query.is_empty() {
-        return ControlFlow::Break(fp.layout.header.const_prefix_allows_empty());
+        return ControlFlow::Break(is_prefix || fp.layout.header.const_prefix_allows_empty());
     }
     if is_prefix && query.len() <= cp.len() {
         return ControlFlow::Break(cp.starts_with(query));
@@ -288,11 +305,8 @@ fn framed_symbol_might_contain_like(
             if is_prefix && query.is_empty() {
                 return true;
             }
-            if all_ascii && !query.is_ascii() {
-                return false;
-            }
-            if let Some(clen) = const_len.map(|c| c as usize)
-                && ((!is_prefix && query.len() != clen) || (is_prefix && query.len() > clen))
+            if (all_ascii && !query.is_ascii())
+                || !const_len_matches_query(const_len, query.len(), is_prefix)
             {
                 return false;
             }
@@ -328,9 +342,7 @@ fn framed_symbol_might_contain_like(
 }
 
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
-    if let Some(clen) = framed_const_len(fp).map(|c| c as usize)
-        && ((!is_prefix && query.len() != clen) || (is_prefix && query.len() > clen))
-    {
+    if !const_len_matches_query(framed_const_len(fp), query.len(), is_prefix) {
         return false;
     }
     let body = match strip_const_prefix_query(fp, fp.const_prefix(), query, is_prefix) {

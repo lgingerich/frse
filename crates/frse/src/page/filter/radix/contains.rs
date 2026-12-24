@@ -3,7 +3,8 @@ use std::ops::Range;
 use fearless_simd::{Simd, dispatch, prelude::*, u8x16};
 
 use super::fixed_stride::{
-    clean_radix_const_res_len, scan_fixed_stride_groups_with, scan_fixed_stride_skeleton_u128,
+    FixedStride, clean_radix_const_res_len, scan_fixed_stride_groups_with,
+    scan_fixed_stride_skeleton_u128,
 };
 use super::{alphabet_covers_ci, fill_cp_res_lens, fold_alphabet_needle};
 use crate::codecs::radix::{
@@ -440,7 +441,8 @@ impl FramedScan<'_> {
         };
         if let Some(target) = target_opt {
             let finder = PreparedSubstring::<false>::new(target);
-            if let Some((res_len, step)) = clean_const {
+            if let Some(stride) = clean_const {
+                let (res_len, step) = (stride.res_len(), stride.step());
                 if res_len < target.len() {
                     return;
                 }
@@ -481,7 +483,7 @@ impl FramedScan<'_> {
             );
         } else if ci_covered {
             let finder = PreparedSubstring::<true>::new(needle);
-            if clean_const.is_some_and(|(res_len, _)| res_len < needle.len()) {
+            if clean_const.is_some_and(|s| s.res_len() < needle.len()) {
                 return;
             }
             self.scan_radix_simd_contains_tiled(
@@ -497,7 +499,7 @@ impl FramedScan<'_> {
     fn scan_radix_simd_contains_tiled<const CI: bool>(
         self,
         (ctx, lens): (RadixGroupCtx<'_>, IndexedPackedU32<'_>),
-        (const_len, min_len): (Option<(usize, usize)>, u32),
+        (const_len, min_len): (Option<FixedStride>, u32),
         packed_prefilter_target: Option<&[u8]>,
         finder: PreparedSubstring<'_, CI>,
         out: &mut [u64],
@@ -564,7 +566,7 @@ impl FramedScan<'_> {
     fn scan_radix_tiled_with(
         self,
         (ctx, lens): (RadixGroupCtx<'_>, IndexedPackedU32<'_>),
-        (const_len, min_len): (Option<(usize, usize)>, u32),
+        (const_len, min_len): (Option<FixedStride>, u32),
         group_buf: &mut Vec<u8>,
         may_match_packed: impl Fn(&[u8]) -> bool,
         mut decode_row: impl FnMut(usize, usize, usize, &mut [u8]),
@@ -575,9 +577,11 @@ impl FramedScan<'_> {
         let (min_len_usize, len_range) = (min_len as usize, LenRange::at_least_u32(min_len));
         let (group_count, payload) = (lens.group_count(), ctx.radix_view.payload);
         let payload_body_end = payload.len().saturating_sub(RADIX_WIRE_TAIL_PAD);
-        if let Some((res_len, _)) = const_len {
+        if let Some(stride) = const_len {
             group_buf.resize(
-                group_buf.len().max(PACKED_GROUP_SIZE * res_len + SIMD_SLOP),
+                group_buf
+                    .len()
+                    .max(PACKED_GROUP_SIZE * stride.res_len() + SIMD_SLOP),
                 0,
             );
         }
@@ -595,7 +599,8 @@ impl FramedScan<'_> {
                     total_len += rlen;
                 }
             };
-            if let Some((res_len, step)) = const_len {
+            if let Some(stride) = const_len {
+                let (res_len, step) = (stride.res_len(), stride.step());
                 let base = ctx.radix_view.group_packed_offset(g);
                 let mut mask = active;
                 while mask != 0 {
@@ -679,7 +684,7 @@ impl FramedScan<'_> {
         };
         let plan = SkeletonContainsPlan::build::<IGNORE_ASCII_CASE>(skeleton, alphabet, needle);
         let clean_const = clean_radix_const_res_len(ctx, lens)
-            .filter(|&(res_len, _)| res_len == usize::from(skeleton.total_len()));
+            .filter(|s| s.res_len() == usize::from(skeleton.total_len()));
         match plan {
             SkeletonContainsPlan::NoneClean => return,
             SkeletonContainsPlan::AllClean if clean_const.is_some() => {
@@ -697,7 +702,7 @@ impl FramedScan<'_> {
             }
             SkeletonContainsPlan::ExactU128(_) | SkeletonContainsPlan::MaskNibbles { .. } => {}
         }
-        if let Some((_, step)) = clean_const {
+        if let Some(step) = clean_const.map(FixedStride::step) {
             let mut folded = Vec::new();
             // When `> 4` template alignments exist (short delimiter-free needle >= 3 B on clean
             // unmasked const-stride), a single flat SIMD nibble prefilter beats per-alignment checks.
