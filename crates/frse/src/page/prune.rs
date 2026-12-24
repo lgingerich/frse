@@ -231,7 +231,7 @@ fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool
         }),
         ResidualLayout::Symbol { symbol_table, .. } if !body.is_empty() => {
             fp.with_symbol_table(symbol_table, |table| {
-                table.might_contain_bytes(body)
+                table.might_contain_bytes(body, false)
                     && (is_delta16 || symbol_first_token_might_match(table, body, is_prefix))
             })
         }

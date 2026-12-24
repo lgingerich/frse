@@ -217,9 +217,7 @@ impl FramedScan<'_> {
                             self.scan_radix_flat_const_len(
                                 flat,
                                 step,
-                                #[inline(always)]
                                 |rem| pat.find_candidate_byte(simd, rem),
-                                #[inline(always)]
                                 |payload, span| {
                                     decode_nibble16_simd(simd, &payload[span.start..], res_len, regs, row_buf);
                                     scanner.contains(&row_buf[..res_len])
@@ -233,9 +231,7 @@ impl FramedScan<'_> {
                             self.scan_radix_flat_const_len(
                                 flat,
                                 step,
-                                #[inline(always)]
                                 |rem| pat.find_candidate_byte(simd, rem),
-                                #[inline(always)]
                                 |payload, span| {
                                     decode_radix64_simd(payload, span, res_len, regs, alphabet, row_buf);
                                     scanner.contains(&row_buf[..res_len])
@@ -365,63 +361,56 @@ impl FramedScan<'_> {
     ) {
         let mut row_spans = [(0u8, 0usize, 0usize); PACKED_GROUP_SIZE];
         let min_len_usize = min_len as usize;
-        if let Some((res_len, step)) = const_len {
+        let len_range = LenRange::at_least_u32(min_len);
+        let (mut rlen_buf, mut res_lens) = ([0u32; PACKED_GROUP_SIZE], [0u32; PACKED_GROUP_SIZE]);
+        let mut rspans = [(0u32, 0u32); PACKED_GROUP_SIZE];
+        if let Some((res_len, _)) = const_len {
             let need = PACKED_GROUP_SIZE * res_len + SIMD_SLOP;
             group_buf.resize(group_buf.len().max(need), 0);
-            for (g, out_word) in self.groups(out) {
-                let mut active = self.active_word(g);
-                if active == 0 {
-                    continue;
-                }
+        }
+        for (g, out_word) in self.groups(out) {
+            let active = self.active_word(g);
+            if active == 0 {
+                continue;
+            }
+            let (mut count, mut total_len) = (0usize, 0usize);
+            if let Some((res_len, step)) = const_len {
                 let base = ctx.radix_view.group_packed_offset(g);
-                let (mut count, mut total_len) = (0usize, 0usize);
-                while active != 0 {
-                    let lane = active.trailing_zeros() as usize;
-                    active &= active - 1;
+                let mut mask = active;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
                     let ps = base + lane * step;
                     decode_row(ps, ps + step, res_len, &mut group_buf[total_len..]);
                     row_spans[count] = (narrow(lane), total_len, total_len + res_len);
                     count += 1;
                     total_len += res_len;
                 }
-                *out_word = scan_tiled_group_contains(
-                    group_buf,
-                    total_len,
-                    min_len_usize,
-                    &row_spans[..count],
-                    &mut find_next,
-                );
-            }
-            return;
-        }
-        let len_range = LenRange::at_least_u32(min_len);
-        let (mut rlen_buf, mut res_lens) = ([0u32; PACKED_GROUP_SIZE], [0u32; PACKED_GROUP_SIZE]);
-        let mut rspans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for (g, out_word) in self.groups(out) {
-            let active = self.active_word(g) & !ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
-            if active == 0 {
-                continue;
-            }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            let lr = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
-            let mut active = len_range.filter_active(active, lr);
-            if active == 0 {
-                continue;
-            }
-            let need = lr[..glen].iter().map(|&l| l as usize).sum::<usize>() + SIMD_SLOP;
-            group_buf.resize(group_buf.len().max(need), 0);
-            ctx.compute_group_spans(g, lr, &mut rspans);
-            let (mut count, mut total_len) = (0usize, 0usize);
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                let (ps, pe) = (rspans[lane].0 as usize, rspans[lane].1 as usize);
-                if ps < pe {
-                    let rlen = lr[lane] as usize;
-                    decode_row(ps, pe, rlen, &mut group_buf[total_len..]);
-                    row_spans[count] = (narrow(lane), total_len, total_len + rlen);
-                    count += 1;
-                    total_len += rlen;
+            } else {
+                let clean = active & !ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
+                if clean == 0 {
+                    continue;
+                }
+                let glen = lens.unpack_group(g, &mut rlen_buf);
+                let lr = unpack_direct_radix_res_lens(ctx, glen, &rlen_buf, &mut res_lens);
+                let mut mask = len_range.filter_active(clean, lr);
+                if mask == 0 {
+                    continue;
+                }
+                let need = lr[..glen].iter().map(|&l| l as usize).sum::<usize>() + SIMD_SLOP;
+                group_buf.resize(group_buf.len().max(need), 0);
+                ctx.compute_group_spans(g, lr, &mut rspans);
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let (ps, pe) = (rspans[lane].0 as usize, rspans[lane].1 as usize);
+                    if ps < pe {
+                        let rlen = lr[lane] as usize;
+                        decode_row(ps, pe, rlen, &mut group_buf[total_len..]);
+                        row_spans[count] = (narrow(lane), total_len, total_len + rlen);
+                        count += 1;
+                        total_len += rlen;
+                    }
                 }
             }
             *out_word = scan_tiled_group_contains(
@@ -524,26 +513,6 @@ impl FramedScan<'_> {
         });
     }
 
-    fn filter_contains_direct_radix_clean<const IGNORE_ASCII_CASE: bool>(
-        self,
-        ctx: RadixGroupCtx<'_>,
-        lens: IndexedPackedU32<'_>,
-        min_len: u32,
-        needle: &[u8],
-        out: &mut [u64],
-    ) {
-        match ctx.meta {
-            ParsedRadixMeta::Nibble16 { .. } | ParsedRadixMeta::Radix64 { .. } => {
-                self.filter_contains_direct_packed_radix::<IGNORE_ASCII_CASE>(
-                    ctx, lens, min_len, needle, out,
-                );
-            }
-            ParsedRadixMeta::SkeletonNibble16 { .. } => {
-                self.filter_contains_direct_skeleton::<IGNORE_ASCII_CASE>(ctx, lens, needle, out);
-            }
-        }
-    }
-
     pub(in crate::page::filter) fn filter_contains_direct_radix<const IGNORE_ASCII_CASE: bool>(
         self,
         needle: &[u8],
@@ -556,9 +525,18 @@ impl FramedScan<'_> {
         let exc_finder = PreparedSubstring::<IGNORE_ASCII_CASE>::new(needle);
 
         self.fp.with_radix_ctx(|ctx| {
-            self.filter_contains_direct_radix_clean::<IGNORE_ASCII_CASE>(
-                ctx, lens, min_len, needle, out,
-            );
+            match ctx.meta {
+                ParsedRadixMeta::Nibble16 { .. } | ParsedRadixMeta::Radix64 { .. } => {
+                    self.filter_contains_direct_packed_radix::<IGNORE_ASCII_CASE>(
+                        ctx, lens, min_len, needle, out,
+                    );
+                }
+                ParsedRadixMeta::SkeletonNibble16 { .. } => {
+                    self.filter_contains_direct_skeleton::<IGNORE_ASCII_CASE>(
+                        ctx, lens, needle, out,
+                    );
+                }
+            }
             if ctx.exceptions.is_some() {
                 dispatch!(simd_level(), simd => {
                     let scanner = exc_finder.scanner(simd);

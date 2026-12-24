@@ -88,7 +88,7 @@ pub(super) fn plan_block_for_encode(
     }
 }
 
-/// Run the zero-BPE algebraic planner over `sample`.
+#[cfg(test)]
 #[must_use]
 pub(super) fn plan_block(
     sample: &AnchorSample<'_>,

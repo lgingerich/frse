@@ -37,7 +37,7 @@ pub(super) const VIEW_TILE_ROWS: usize = 1024;
 
 /// Default L1d working-set ceiling for view tiles (`16 KiB` for `WholeDictionary`/`Raw`/`Radix`/
 /// `U8` Symbol where lookup tables are `<= 4 KiB`).
-const VIEW_TILE_MAX_BYTES: usize = 16 * 1024;
+pub(super) const VIEW_TILE_MAX_BYTES: usize = 16 * 1024;
 
 /// Tighter L1d view-tile ceiling for `U12` Symbol tables (`8 KiB`), keeping
 /// `u12_meta (16K) + active u12_bytes (~24K) + tile_out (8K) + tile_offs (4K) + out_views (8K) <= 60 KiB`
@@ -254,12 +254,10 @@ pub(super) fn decode_range_views_inline_scratch(
             views: out_views,
         },
     )?;
-    if has_outlined {
-        return Err(FrseError::CorruptBlock {
-            detail: "inline-only view range contained out-of-line row",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(
+        !has_outlined,
+        "inline-only view range contained out-of-line row",
+    )
 }
 
 pub(super) struct IndicesViewsOut<'a> {
@@ -390,11 +388,10 @@ fn decode_whole_dict_views_with(
         (Some(flat), outlined, None)
     } else {
         let mut temp_buf = (output.capacity() == 0).then(Vec::new);
-        let dst = temp_buf.as_mut().unwrap_or(output);
         let outlined = PageDecoder::new(wd.dict_page()).range_views(
             0..wd.dict_count(),
             buffer_id,
-            dst,
+            temp_buf.as_mut().unwrap_or(output),
             &mut dict_views,
         )?;
         dict_views.resize(dict_count.next_power_of_two(), 0u128);
@@ -407,12 +404,10 @@ fn decode_whole_dict_views_with(
         if has_outlined {
             output.extend_from_slice(flat);
         }
-    } else if has_outlined {
-        if let Some(buf) = temp_buf {
-            *output = buf;
-        }
-    } else {
+    } else if !has_outlined {
         output.clear();
+    } else if let Some(buf) = temp_buf {
+        *output = buf;
     }
     Ok(has_outlined)
 }
@@ -632,30 +627,13 @@ fn decode_views_tiled_loop(
     Ok(has_outlined)
 }
 
-#[inline]
-fn decode_framed_views_tiled(
-    row_lens: IndexedPackedU32<'_>,
-    (cp, tile_max_bytes): (&[u8], usize),
-    range: Range<usize>,
-    views_out: ViewsOut<'_>,
-    decode_tile: impl FnMut(Range<usize>, RangeOut<'_>) -> Result<(u32, bool), FrseError>,
-) -> Result<bool, FrseError> {
-    let range_end = range.end;
-    decode_views_tiled_loop(
-        range,
-        cp,
-        views_out,
-        |cur| plan_framed_view_tile(row_lens, cur, range_end, tile_max_bytes),
-        decode_tile,
-    )
-}
-
 fn decode_framed_radix_views(
     fp: FramedPage<'_>,
     (row_lens, plens): (IndexedPackedU32<'_>, Option<IndexedPackedU32<'_>>),
     (cp, all_out, r): (&[u8], bool, Range<usize>),
     views_out: ViewsOut<'_>,
 ) -> Result<bool, FrseError> {
+    let range_end = r.end;
     fp.with_radix_ctx(|ctx| {
         let const_clean = (plens.is_none()
             && ctx.exceptions.is_none()
@@ -666,16 +644,22 @@ fn decode_framed_radix_views(
         dispatch!(simd_level(), simd => {
             let regs = RadixRegs::load(simd, ctx.meta);
             let mut rbuf = RadixGroupBuf::new();
-            decode_framed_views_tiled(row_lens, (cp, VIEW_TILE_MAX_BYTES), r, views_out, |tile, out| {
-                let w = if let Some(p) = plens {
-                    decode_delta16_radix_tile(simd, &regs, ctx, (row_lens, p, &mut rbuf, tile), out)
-                } else if let Some(c) = const_clean {
-                    decode_direct_radix_const_len(simd, &regs, ctx, c, tile, out)
-                } else {
-                    decode_direct_radix_general_tile(simd, &regs, ctx, (row_lens, &mut rbuf, tile), out)
-                };
-                Ok((w, rad_all_out))
-            })
+            decode_views_tiled_loop(
+                r,
+                cp,
+                views_out,
+                |cur| plan_framed_view_tile(row_lens, cur, range_end, VIEW_TILE_MAX_BYTES),
+                |tile, out| {
+                    let w = if let Some(p) = plens {
+                        decode_delta16_radix_tile(simd, &regs, ctx, (row_lens, p, &mut rbuf, tile), out)
+                    } else if let Some(c) = const_clean {
+                        decode_direct_radix_const_len(simd, &regs, ctx, c, tile, out)
+                    } else {
+                        decode_direct_radix_general_tile(simd, &regs, ctx, (row_lens, &mut rbuf, tile), out)
+                    };
+                    Ok((w, rad_all_out))
+                },
+            )
         })
     })?
 }
@@ -694,7 +678,7 @@ fn decode_framed_range_views(
         && cp.len() > 12
         && matches!(fp.validity(), PageValidity::AllValid);
     let r = (range.start as usize)..(range.end as usize);
-    let default_cap = (cp, VIEW_TILE_MAX_BYTES);
+    let range_end = r.end;
     match fp.layout.residuals {
         ResidualLayout::Empty => {
             views_out.check_exact(0)?;
@@ -715,24 +699,19 @@ fn decode_framed_range_views(
                 } else {
                     VIEW_TILE_MAX_BYTES
                 };
-                decode_framed_views_tiled(row_lens, (cp, cap), r, views_out, |tile, out| {
-                    if plens.is_none() {
-                        Ok(decode_direct_symbol_range(
-                            (table, sym_view, row_lens),
-                            cp,
-                            tile,
-                            out,
-                            &mut scratch.body_scratch,
-                        ))
-                    } else {
-                        let w = decode_framed_range_with_scratch(
-                            fp,
-                            narrow(tile.start)..narrow(tile.end),
-                            out,
-                            &mut scratch,
-                            Some(table),
-                        )?;
-                        Ok((w, all_out))
+                let plan = |cur| plan_framed_view_tile(row_lens, cur, range_end, cap);
+                decode_views_tiled_loop(r, cp, views_out, plan, |tile, out| match plens {
+                    None => Ok(decode_direct_symbol_range(
+                        (table, sym_view, row_lens),
+                        cp,
+                        tile,
+                        out,
+                        &mut scratch.body_scratch,
+                    )),
+                    Some(_) => {
+                        let tr = narrow(tile.start)..narrow(tile.end);
+                        decode_framed_range_with_scratch(fp, tr, out, &mut scratch, Some(table))
+                            .map(|w| (w, all_out))
                     }
                 })
             })
@@ -742,15 +721,11 @@ fn decode_framed_range_views(
         }
         ResidualLayout::Raw { .. } | ResidualLayout::RowLz { .. } => {
             let mut scratch = FramedTileScratch::default();
-            decode_framed_views_tiled(row_lens, default_cap, r, views_out, |tile, out| {
-                let w = decode_framed_range_with_scratch(
-                    fp,
-                    narrow(tile.start)..narrow(tile.end),
-                    out,
-                    &mut scratch,
-                    None,
-                )?;
-                Ok((w, all_out))
+            let plan = |cur| plan_framed_view_tile(row_lens, cur, range_end, VIEW_TILE_MAX_BYTES);
+            decode_views_tiled_loop(r, cp, views_out, plan, |tile, out| {
+                let tr = narrow(tile.start)..narrow(tile.end);
+                decode_framed_range_with_scratch(fp, tr, out, &mut scratch, None)
+                    .map(|w| (w, all_out))
             })
         }
     }
@@ -839,12 +814,9 @@ pub(super) fn decode_constant_views(
             }
             ConstantRows::Indices(row_ids) => {
                 for &id in row_ids {
-                    if validity.is_valid(id as usize) {
-                        any_valid = true;
-                        out_views.push(val_view);
-                    } else {
-                        out_views.push(0u128);
-                    }
+                    let valid = validity.is_valid(id as usize);
+                    any_valid |= valid;
+                    out_views.push(if valid { val_view } else { 0u128 });
                 }
             }
         }

@@ -111,20 +111,13 @@ fn delta16_step_lcp(
 }
 
 #[inline(always)]
-fn eval_lower_ord(bound: Bound<&[u8]>, ord: Ordering) -> bool {
-    match bound {
-        Bound::Unbounded => true,
-        Bound::Included(_) => ord != Ordering::Less,
-        Bound::Excluded(_) => ord == Ordering::Greater,
-    }
-}
-
-#[inline(always)]
-fn eval_upper_ord(bound: Bound<&[u8]>, ord: Ordering) -> bool {
-    match bound {
-        Bound::Unbounded => true,
-        Bound::Included(_) => ord != Ordering::Greater,
-        Bound::Excluded(_) => ord == Ordering::Less,
+fn eval_bound_ord(bound: Bound<&[u8]>, is_upper: bool, ord: Ordering) -> bool {
+    match (bound, is_upper) {
+        (Bound::Unbounded, _) => true,
+        (Bound::Included(_), false) => ord != Ordering::Less,
+        (Bound::Excluded(_), false) => ord == Ordering::Greater,
+        (Bound::Included(_), true) => ord != Ordering::Greater,
+        (Bound::Excluded(_), true) => ord == Ordering::Less,
     }
 }
 
@@ -177,12 +170,7 @@ fn eval_delta16_bound_anchor(
             } else {
                 cmp_plen0(b)
             };
-            let ok = if is_upper {
-                eval_upper_ord(bound, res.0)
-            } else {
-                eval_lower_ord(bound, res.0)
-            };
-            (ok, res)
+            (eval_bound_ord(bound, is_upper, res.0), res)
         }
     }
 }
@@ -253,24 +241,16 @@ fn eval_delta16_between_tail(
         }
         let plen = gbuf.plens[lane] as usize;
         let s_len = (rlen - cp_len) as usize - plen;
-        let lo_ok = match query.lower {
+        let step = |bound: Bound<&[u8]>, is_upper: bool, st: &mut (Ordering, usize)| match bound {
             Bound::Unbounded => true,
-            Bound::Included(lo) | Bound::Excluded(lo) => {
-                let ord = delta16_step_bound(&mut lo_state, plen, s_len, lo, |rem| {
-                    ops.cmp_suffix_lcp(lane, rem)
-                });
-                eval_lower_ord(query.lower, ord)
+            Bound::Included(b) | Bound::Excluded(b) => {
+                let ord =
+                    delta16_step_bound(st, plen, s_len, b, |rem| ops.cmp_suffix_lcp(lane, rem));
+                eval_bound_ord(bound, is_upper, ord)
             }
         };
-        let hi_ok = match query.upper {
-            Bound::Unbounded => true,
-            Bound::Included(hi) | Bound::Excluded(hi) => {
-                let ord = delta16_step_bound(&mut hi_state, plen, s_len, hi, |rem| {
-                    ops.cmp_suffix_lcp(lane, rem)
-                });
-                eval_upper_ord(query.upper, ord)
-            }
-        };
+        let lo_ok = step(query.lower, false, &mut lo_state);
+        let hi_ok = step(query.upper, true, &mut hi_state);
         if ((q_active >> off) & 1) != 0 && lo_ok && hi_ok {
             bits |= 1u64 << lane;
         }

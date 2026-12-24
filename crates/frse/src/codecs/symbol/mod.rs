@@ -678,18 +678,11 @@ impl SymbolTable {
         self.present_bytes.get().is_some()
     }
 
-    /// True iff every byte in `needle` appears in at least one phrase of this dictionary.
+    /// True iff every byte in `needle` (or its ASCII case-equivalent when `ignore_ascii_case` is
+    /// true) appears in at least one phrase of this dictionary.
     #[inline]
     #[must_use]
-    pub(crate) fn might_contain_bytes(&self, needle: &[u8]) -> bool {
-        needle.is_empty() || self.present_bytes().covers(needle, false)
-    }
-
-    /// True iff every byte in `needle` has a case-equivalent byte (either ASCII case for ASCII
-    /// letters, exact for all other bytes) in at least one phrase of this dictionary.
-    #[inline]
-    #[must_use]
-    pub(crate) fn might_contain_bytes_ignore_ascii_case(&self, needle: &[u8]) -> bool {
-        needle.is_empty() || self.present_bytes().covers(needle, true)
+    pub(crate) fn might_contain_bytes(&self, needle: &[u8], ignore_ascii_case: bool) -> bool {
+        needle.is_empty() || self.present_bytes().covers(needle, ignore_ascii_case)
     }
 }

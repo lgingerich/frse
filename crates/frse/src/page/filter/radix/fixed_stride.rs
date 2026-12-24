@@ -6,8 +6,8 @@ use crate::util::bytes::fast_slice_eq;
 use crate::util::indexed_packed::IndexedPackedU32;
 use crate::util::wire::PACKED_GROUP_SIZE;
 
-#[inline(always)]
-fn scan_fixed_stride_groups_with_inner<const FIXED_STEP: usize>(
+#[inline(never)]
+pub(in crate::page::filter) fn scan_fixed_stride_groups_with<const FIXED_STEP: usize>(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     step_arg: usize,
@@ -48,17 +48,6 @@ fn scan_fixed_stride_groups_with_inner<const FIXED_STEP: usize>(
             })
         };
     }
-}
-
-#[inline(never)]
-pub(in crate::page::filter) fn scan_fixed_stride_groups_with<const FIXED_STEP: usize>(
-    scan: FramedScan<'_>,
-    ctx: RadixGroupCtx<'_>,
-    step: usize,
-    out: &mut [u64],
-    pred: impl FnMut(&[u8]) -> bool,
-) {
-    scan_fixed_stride_groups_with_inner::<FIXED_STEP>(scan, ctx, step, out, pred);
 }
 
 pub(super) fn scan_fixed_stride_eq_groups(

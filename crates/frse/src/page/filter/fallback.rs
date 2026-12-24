@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::ops::{Bound, Range};
 
 use fearless_simd::{Simd, dispatch};
@@ -6,6 +5,8 @@ use fearless_simd::{Simd, dispatch};
 use super::scan::{
     FramedScan, LenRange, bytes_eq, eval_lanes, unpack_group_and_filter_len, with_fallback_buffers,
 };
+use crate::codecs::Verdict;
+use crate::codecs::radix::eval_prefix_between;
 use crate::codecs::row_lz::{ROW_LZ_DECODE_PAD, RowLzPayloadView};
 use crate::codecs::symbol::{PHRASE_LEN_MAX, SymbolTable};
 use crate::errors::FrseError;
@@ -644,28 +645,28 @@ impl FramedScan<'_> {
             let body_len = (rlen - cp_len) as usize;
             let probe = max_need.min(body_len).min(probe_buf.len());
             let _ = lz_view.decode_span_prefix(span.clone(), &mut probe_buf[..probe]);
-            let lo_res = eval_probe_bound(&probe_buf[..probe], body_len, body_lower, true);
-            if lo_res == Some(false) {
-                return false;
+            match eval_prefix_between(
+                &probe_buf[..probe],
+                probe == body_len,
+                probe < body_len,
+                body_lower,
+                body_upper,
+            ) {
+                Verdict::Accept => true,
+                Verdict::Reject => false,
+                Verdict::Undecided => {
+                    let want = max_need.min(body_len);
+                    let decoded =
+                        decode_row_lz_slice(lz_view, span, want, want == body_len, &mut full_buf);
+                    eval_prefix_between(
+                        decoded,
+                        want == body_len,
+                        want < body_len,
+                        body_lower,
+                        body_upper,
+                    ) == Verdict::Accept
+                }
             }
-            let hi_res = eval_probe_bound(&probe_buf[..probe], body_len, body_upper, false);
-            if hi_res == Some(false) {
-                return false;
-            }
-            if lo_res == Some(true) && hi_res == Some(true) {
-                return true;
-            }
-            let want = max_need.min(body_len);
-            let decoded = decode_row_lz_slice(lz_view, span, want, want == body_len, &mut full_buf);
-            let lo_ok = lo_res.unwrap_or_else(|| {
-                eval_probe_bound(decoded, body_len, body_lower, true)
-                    .expect("full prefix decides lo")
-            });
-            lo_ok
-                && hi_res.unwrap_or_else(|| {
-                    eval_probe_bound(decoded, body_len, body_upper, false)
-                        .expect("full prefix decides hi")
-                })
         })
     }
 
@@ -754,35 +755,4 @@ fn decode_row_lz_slice<'b>(
         let _ = lz_view.decode_span_prefix(span, &mut buf[..want]);
     }
     &buf[..want]
-}
-
-#[inline(always)]
-fn eval_probe_bound(
-    pref: &[u8],
-    full_len: usize,
-    bound: Bound<&[u8]>,
-    is_lower: bool,
-) -> Option<bool> {
-    let (b, incl) = match bound {
-        Bound::Unbounded => return Some(true),
-        Bound::Included(b) => (b, true),
-        Bound::Excluded(b) => (b, false),
-    };
-    let m = pref.len().min(b.len());
-    let ord = match pref[..m].cmp(&b[..m]) {
-        Ordering::Equal if pref.len() < b.len() && pref.len() < full_len => return None,
-        Ordering::Equal => full_len.cmp(&b.len()),
-        other => other,
-    };
-    Some(if is_lower {
-        if incl {
-            ord != Ordering::Less
-        } else {
-            ord == Ordering::Greater
-        }
-    } else if incl {
-        ord != Ordering::Greater
-    } else {
-        ord == Ordering::Less
-    })
 }

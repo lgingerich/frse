@@ -256,22 +256,15 @@ impl FramedScan<'_> {
                             } else {
                                 (&[][..], &[][..])
                             };
+                            let args = ((table, sym_view, lens), (cp_len, len_range), verdicts);
                             match table.width() {
                                 SymbolWidth::U8 => self
                                     .scan_in_direct_symbol_width::<true, IGNORE_ASCII_CASE>(
-                                        (table, sym_view, lens),
-                                        (cp_len, len_range),
-                                        verdicts,
-                                        &set,
-                                        out,
+                                        args.0, args.1, args.2, &set, out,
                                     ),
                                 SymbolWidth::U12 => self
                                     .scan_in_direct_symbol_width::<false, IGNORE_ASCII_CASE>(
-                                        (table, sym_view, lens),
-                                        (cp_len, len_range),
-                                        verdicts,
-                                        &set,
-                                        out,
+                                        args.0, args.1, args.2, &set, out,
                                     ),
                             }
                         },
@@ -605,15 +598,15 @@ fn build_packed_radix_needle_set<const IGNORE_ASCII_CASE: bool>(
     let mut entries = Vec::with_capacity(body_needles.len());
     let mut tmp = Vec::new();
     for &bn in body_needles {
+        let Some(rlen) = u32::try_from(bn.len())
+            .ok()
+            .and_then(|l| cp_len.checked_add(l))
+        else {
+            continue;
+        };
         if bn.is_empty() {
             continue;
         }
-        let Ok(bn_len_u32) = u32::try_from(bn.len()) else {
-            continue;
-        };
-        let Some(rlen) = cp_len.checked_add(bn_len_u32) else {
-            continue;
-        };
         let packed = match try_pack_radix_eq_needle::<IGNORE_ASCII_CASE>(meta, bn, &mut tmp) {
             TryPackCi::Packed => true,
             TryPackCi::Impossible => false,

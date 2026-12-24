@@ -408,6 +408,16 @@ impl<'a> Delta16Chain<'a> {
     }
 }
 
+/// Copy `len` bytes from `src` to `dst`, using an inline SIMD loop for `16..=SIMD_INLINE_COPY_MAX`.
+#[inline(always)]
+fn copy_bytes_maybe_simd<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
+    if (16..=SIMD_INLINE_COPY_MAX).contains(&src.len()) {
+        copy_simd_inline(simd, src, dst);
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
 /// Copy `plen` non-overlapping prefix bytes from `output[pstart..]` into `output[body_start..]`.
 #[inline(always)]
 fn copy_delta16_prefix<S: Simd>(
@@ -418,25 +428,21 @@ fn copy_delta16_prefix<S: Simd>(
     plen: usize,
 ) {
     if plen <= 16 && body_start + 16 <= output.len() {
-        let v0 = u8x16::from_slice(simd, &output[pstart..pstart + 16]);
-        v0.store_slice(&mut output[body_start..body_start + 16]);
+        u8x16::from_slice(simd, &output[pstart..pstart + 16])
+            .store_slice(&mut output[body_start..body_start + 16]);
     } else if plen <= 32 && body_start + 32 <= output.len() {
-        let v0 = u8x16::from_slice(simd, &output[pstart..pstart + 16]);
-        let v1 = u8x16::from_slice(simd, &output[pstart + 16..pstart + 32]);
-        v0.store_slice(&mut output[body_start..body_start + 16]);
-        v1.store_slice(&mut output[body_start + 16..body_start + 32]);
+        u8x16::from_slice(simd, &output[pstart..pstart + 16])
+            .store_slice(&mut output[body_start..body_start + 16]);
+        u8x16::from_slice(simd, &output[pstart + 16..pstart + 32])
+            .store_slice(&mut output[body_start + 16..body_start + 32]);
     } else {
         // `pstart + plen <= body_start` by Delta16 invariant: split proves non-overlap.
         let (prev_part, cur_part) = output.split_at_mut(body_start);
-        if (16..=SIMD_INLINE_COPY_MAX).contains(&plen) {
-            copy_simd_inline(
-                simd,
-                &prev_part[pstart..pstart + plen],
-                &mut cur_part[..plen],
-            );
-        } else {
-            cur_part[..plen].copy_from_slice(&prev_part[pstart..pstart + plen]);
-        }
+        copy_bytes_maybe_simd(
+            simd,
+            &prev_part[pstart..pstart + plen],
+            &mut cur_part[..plen],
+        );
     }
 }
 
@@ -458,14 +464,12 @@ fn copy_slop_short<S: Simd>(
             .store_slice(&mut dst[dst_off..dst_off + 16]);
         u8x16::from_slice(simd, &src[src_off + 16..src_off + 32])
             .store_slice(&mut dst[dst_off + 16..dst_off + 32]);
-    } else if (16..=SIMD_INLINE_COPY_MAX).contains(&len) {
-        copy_simd_inline(
+    } else {
+        copy_bytes_maybe_simd(
             simd,
             &src[src_off..src_off + len],
             &mut dst[dst_off..dst_off + len],
         );
-    } else {
-        dst[dst_off..dst_off + len].copy_from_slice(&src[src_off..src_off + len]);
     }
 }
 
@@ -606,21 +610,15 @@ pub(super) fn decode_direct_symbol_plain(
 ) {
     let n = range.end - range.start;
     let total_out = row_offsets[n];
+    let offs = &row_offsets[..=n];
     if !table.has_long_prefixes() && total_out as usize >= SYMBOL_4Q_MIN_BYTES && n >= 4 {
-        let offs = &row_offsets[..=n];
         let q1 = offs.partition_point(|&off| off < total_out / 4);
         let q2 = q1 + offs[q1..].partition_point(|&off| off < total_out / 2);
         let q3 = q2 + offs[q2..].partition_point(|&off| off < (total_out / 4) * 3);
-        let b1 = row_offsets[q1] as usize;
-        let b2 = row_offsets[q2] as usize;
-        let b3 = row_offsets[q3] as usize;
-        let b4 = total_out as usize;
+        let [b1, b2, b3, b4] = [offs[q1], offs[q2], offs[q3], total_out].map(|v| v as usize);
         if b1 >= 128 && b2 - b1 >= 128 && b3 - b2 >= 128 && b4 - b3 >= 128 && b4 <= output.len() {
-            let t0 = sym_view.tok_offset_at(range.start);
-            let t1 = sym_view.tok_offset_at(range.start + q1);
-            let t2 = sym_view.tok_offset_at(range.start + q2);
-            let t3 = sym_view.tok_offset_at(range.start + q3);
-            let t4 = sym_view.tok_offset_at(range.end);
+            let [t0, t1, t2, t3, t4] =
+                [0, q1, q2, q3, n].map(|q| sym_view.tok_offset_at(range.start + q));
             let (o0, rest) = output.split_at_mut(b1);
             let (o1, rest) = rest.split_at_mut(b2 - b1);
             let (o2, o3) = rest.split_at_mut(b3 - b2);
@@ -635,15 +633,10 @@ pub(super) fn decode_direct_symbol_plain(
         .then(|| {
             // Byte-balanced midpoint split over monotonic `row_offsets[..=n]` so skewed/bimodal
             // or null-clustered pages keep both halves busy instead of draining single-stream.
-            let offs = &row_offsets[..=n];
             let mid_row = offs.partition_point(|&off| off < total_out / 2).min(n);
-            let mid_byte = row_offsets[mid_row] as usize;
-            (mid_byte >= 128
-                && mid_byte <= output.len()
-                && (total_out as usize)
-                    .checked_sub(mid_byte)
-                    .is_some_and(|rem| rem >= 128))
-            .then_some((mid_row, mid_byte))
+            let mid_byte = offs[mid_row] as usize;
+            (mid_byte >= 128 && mid_byte <= output.len() && (total_out as usize) - mid_byte >= 128)
+                .then_some((mid_row, mid_byte))
         })
         .flatten();
     decode_symbol_2h_or_span(table, sym_view, range, output, midpoint);
@@ -690,7 +683,7 @@ fn plan_prefixed_tile(
         "plan_prefixed_tile requires non-empty remaining range"
     );
     let n = row_offsets.len() - 1;
-    if no_empty {
+    let (rel_end, tile_body, midpoint) = if no_empty {
         let base_off = row_offsets[start_rel] as usize;
         let body_at = |k: usize| (row_offsets[k] as usize - base_off) - (k - start_rel) * cp_len;
         let rel_end = (bsearch_first(start_rel + 1, n + 1, |k| {
@@ -698,53 +691,40 @@ fn plan_prefixed_tile(
         }) - 1)
             .max(start_rel + 1);
         let tile_body = body_at(rel_end);
-        let tile_rows = rel_end - start_rel;
-        let midpoint = (tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2)
-            .then(|| {
-                let mlo = bsearch_first(start_rel + 1, rel_end, |k| body_at(k) < tile_body / 2);
-                let acc = body_at(mlo);
-                let mid_row = mlo - start_rel;
-                (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128)
-                    .then_some((narrow(mid_row), narrow(acc)))
-            })
-            .flatten();
-        return PrefixedTilePlan {
-            rel_end_row: narrow(rel_end),
-            body_bytes: narrow(tile_body),
-            midpoint,
-        };
-    }
-    let mut rel_end = start_rel;
-    let mut tile_body = 0usize;
-    while rel_end < n {
-        let row_len = (row_offsets[rel_end + 1] - row_offsets[rel_end]) as usize;
-        let body_len = row_len.saturating_sub(cp_len);
-        if rel_end > start_rel && tile_body + body_len > PREFIXED_TILE_BODY_MAX {
-            break;
-        }
-        tile_body += body_len;
-        rel_end += 1;
-    }
-    let tile_rows = rel_end - start_rel;
-    let midpoint = if tile_body >= SYMBOL_2H_MIN_BYTES && tile_rows >= 2 {
-        let target = tile_body / 2;
-        let mut acc = 0usize;
-        let mut mid = None;
-        for i in 0..tile_rows {
-            let row_len = (row_offsets[start_rel + i + 1] - row_offsets[start_rel + i]) as usize;
-            acc += row_len.saturating_sub(cp_len);
-            if acc >= target {
-                let mid_row = i + 1;
-                if mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128 {
-                    mid = Some((narrow(mid_row), narrow(acc)));
-                }
+        let mid = (tile_body >= SYMBOL_2H_MIN_BYTES && rel_end - start_rel >= 2).then(|| {
+            let mlo = bsearch_first(start_rel + 1, rel_end, |k| body_at(k) < tile_body / 2);
+            (mlo - start_rel, body_at(mlo))
+        });
+        (rel_end, tile_body, mid)
+    } else {
+        let (mut rel_end, mut tile_body) = (start_rel, 0usize);
+        while rel_end < n {
+            let body_len =
+                ((row_offsets[rel_end + 1] - row_offsets[rel_end]) as usize).saturating_sub(cp_len);
+            if rel_end > start_rel && tile_body + body_len > PREFIXED_TILE_BODY_MAX {
                 break;
             }
+            tile_body += body_len;
+            rel_end += 1;
         }
-        mid
-    } else {
-        None
+        let mid = (tile_body >= SYMBOL_2H_MIN_BYTES && rel_end - start_rel >= 2).then(|| {
+            let mut acc = 0usize;
+            for i in 0..(rel_end - start_rel) {
+                acc += ((row_offsets[start_rel + i + 1] - row_offsets[start_rel + i]) as usize)
+                    .saturating_sub(cp_len);
+                if acc >= tile_body / 2 {
+                    return (i + 1, acc);
+                }
+            }
+            (rel_end - start_rel, acc)
+        });
+        (rel_end, tile_body, mid)
     };
+    let tile_rows = rel_end - start_rel;
+    let midpoint = midpoint.and_then(|(mid_row, acc)| {
+        (mid_row < tile_rows && acc >= 128 && tile_body - acc >= 128)
+            .then_some((narrow(mid_row), narrow(acc)))
+    });
     PrefixedTilePlan {
         rel_end_row: narrow(rel_end),
         body_bytes: narrow(tile_body),
@@ -1130,12 +1110,7 @@ pub(super) fn decode_direct_radix_const_len<S: Simd>(
     let res_len = const_len.saturating_sub(ctx.cp_len()) as usize;
     if res_len == 0 {
         super::whole_dict::fill_repeated_bytes(ctx.cp, out.output, total_rows);
-        let mut write_off_u32 = 0u32;
-        for off_slot in &mut out.row_offsets[1..=total_rows] {
-            write_off_u32 += const_len;
-            *off_slot = write_off_u32;
-        }
-        return write_off_u32;
+        return super::fill_stepped_offsets(&mut out.row_offsets[1..=total_rows], 0, const_len);
     }
     let step = ctx.meta.packed_len_for_clean_row(res_len);
     let dims = (const_len, res_len, step);

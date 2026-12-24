@@ -62,19 +62,18 @@ fn fill_repeated_entry(
 ) {
     let len = entry.len();
     let start_row = *out_row;
-    let mut off = *write_off;
+    let off = *write_off;
     if len == 0 {
         out.row_offsets[start_row + 1..start_row + 1 + count].fill(off);
         *out_row = start_row + count;
         return;
     }
     fill_repeated_bytes(entry, &mut out.output[off as usize..], count);
-    let len_u32 = narrow::<u32, _>(len);
-    for slot in &mut out.row_offsets[start_row + 1..start_row + 1 + count] {
-        off += len_u32;
-        *slot = off;
-    }
-    *write_off = off;
+    *write_off = super::fill_stepped_offsets(
+        &mut out.row_offsets[start_row + 1..start_row + 1 + count],
+        off,
+        narrow(len),
+    );
     *out_row = start_row + count;
 }
 

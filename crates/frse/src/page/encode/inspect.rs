@@ -295,13 +295,10 @@ impl<'a> AnchorSample<'a> {
 
         let sampled_valid_count = radix_rows.len();
         let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
-        let (
-            telemetry,
-            unique_rows,
-            (sampled_bytes, unique_bytes, constant_chunks, nonempty_count),
-            incidence,
-            const_prefix,
-        ) = tally_sample_slots(&sample_slots, sampled_valid_count);
+        let (sampled_bytes, unique_bytes, constant_chunks, nonempty_count);
+        let (telemetry, unique_rows, counts, incidence, const_prefix) =
+            tally_sample_slots(&sample_slots, sampled_valid_count);
+        (sampled_bytes, unique_bytes, constant_chunks, nonempty_count) = counts;
         let valid_count = rows.len() - rows.null_count();
         let radix = if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
             RadixSample::from_source(rows)
@@ -494,12 +491,10 @@ fn compute_post_prefix_stats(
     active_groups: usize,
 ) -> PostPrefixStats {
     let mut byte_counts = [0u32; 256];
-    let mut hist_total = 0usize;
-    let mut sampled_body_bytes = 0u32;
-    let mut sampled_nonempty_body_rows = 0u32;
-    let mut delta16_saved_bytes = 0u32;
-    let mut delta16_zero_suffix_rows = 0u32;
-    let mut delta16_split_rows = 0u32;
+    let (mut hist_total, mut sampled_body_bytes, mut sampled_nonempty_body_rows) =
+        (0usize, 0u32, 0u32);
+    let (mut delta16_saved_bytes, mut delta16_zero_suffix_rows, mut delta16_split_rows) =
+        (0u32, 0u32, 0u32);
     let mut d16_plens = Vec::with_capacity(sample_slots.len());
 
     for group in sample_slots.chunks(DELTA16_GROUP_SIZE) {
@@ -722,16 +717,13 @@ fn collect_bitmap_guided_chunks<'a>(
     let k_target = c_eff.min(nonzero_groups);
     let mut out =
         SampledChunks::with_capacity(k_target * CHUNK_ROWS, nonzero_groups, exact_total_raw_bytes);
-    let mut seen_nonzero = 0usize;
-    let mut picked = 0usize;
-    let mut next_pick = 0usize;
+    let (mut seen_nonzero, mut picked, mut next_pick) = (0usize, 0usize, 0usize);
     for g in 0..total_groups {
         if !group_has_valid(rows, bitmap, g) {
             continue;
         }
         if seen_nonzero == next_pick {
-            let start = g * CHUNK_ROWS;
-            out.push_range(rows, start, start + CHUNK_ROWS);
+            out.push_range(rows, g * CHUNK_ROWS, (g + 1) * CHUNK_ROWS);
             picked += 1;
             if picked >= k_target {
                 break;

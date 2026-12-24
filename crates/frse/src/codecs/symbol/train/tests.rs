@@ -115,7 +115,7 @@ fn valid_nonempty_sampling_skewed_fallback() {
     );
     let mut scratch = EncodeScratch::default();
     let (tbl, _enc) = SymbolTable::train(&src2, &CodecConfig::default(), false, &mut scratch);
-    assert!(tbl.symbol_count() > 0 && s2.iter().all(|row| tbl.might_contain_bytes(row)));
+    assert!(tbl.symbol_count() > 0 && s2.iter().all(|row| tbl.might_contain_bytes(row, false)));
 }
 
 fn assert_train_width(rows: &[&[u8]], mine_long_prefixes: bool, want_w: SymbolWidth) {

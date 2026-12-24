@@ -243,47 +243,41 @@ impl PreparedRadix {
     }
 
     /// Emit `SLOT_RADIX_META`, `SLOT_RESIDUALS`, and optional `SLOT_EXCEPTIONS` directly into
-    /// `builder`, rolling back on failure or ceiling exceedance.
+    /// `builder` (when `staged` is `None`), or stage `SLOT_RESIDUALS` first and roll back to
+    /// `rollback_cp` only on a confirmed win (when `staged` is `Some`).
     #[inline(never)]
     fn emit_into<'a>(
         &self,
         rows: &dyn RowSource<'a>,
+        staged: Option<(BuilderCheckpoint, &mut Vec<u8>)>,
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<Option<EmittedResidual>, FrseError> {
-        let cp = builder.checkpoint();
-        builder.write_section(SLOT_RADIX_META, |buf| {
-            self.write_meta(buf);
-            Ok(())
-        })?;
-        let Some(exceptions) =
-            builder.try_write_section(SLOT_RESIDUALS, |buf| Ok(self.encode_pfor(rows, buf)))?
-        else {
-            builder.rollback(cp);
-            return Ok(None);
+        let exceptions = if let Some((rollback_cp, stage_buf)) = staged {
+            stage_buf.clear();
+            let Some(exceptions) = self.encode_pfor(rows, stage_buf) else {
+                return Ok(None);
+            };
+            builder.rollback(rollback_cp);
+            builder.write_section(SLOT_RADIX_META, |buf| {
+                self.write_meta(buf);
+                Ok(())
+            })?;
+            builder.push_section(SLOT_RESIDUALS, stage_buf)?;
+            exceptions
+        } else {
+            let cp = builder.checkpoint();
+            builder.write_section(SLOT_RADIX_META, |buf| {
+                self.write_meta(buf);
+                Ok(())
+            })?;
+            let Some(exceptions) =
+                builder.try_write_section(SLOT_RESIDUALS, |buf| Ok(self.encode_pfor(rows, buf)))?
+            else {
+                builder.rollback(cp);
+                return Ok(None);
+            };
+            exceptions
         };
-        Ok(Some(self.finish_exceptions(exceptions, builder)?))
-    }
-
-    /// Stage `SLOT_RESIDUALS` in `stage_buf`; if it strictly beats `self.sizes.ceiling_bytes`,
-    /// roll `builder` back to `rollback_cp` and emit all radix sections in a single encode pass.
-    #[inline(never)]
-    fn emit_staged_into<'a>(
-        &self,
-        rows: &dyn RowSource<'a>,
-        rollback_cp: BuilderCheckpoint,
-        stage_buf: &mut Vec<u8>,
-        builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<Option<EmittedResidual>, FrseError> {
-        stage_buf.clear();
-        let Some(exceptions) = self.encode_pfor(rows, stage_buf) else {
-            return Ok(None);
-        };
-        builder.rollback(rollback_cp);
-        builder.write_section(SLOT_RADIX_META, |buf| {
-            self.write_meta(buf);
-            Ok(())
-        })?;
-        builder.push_section(SLOT_RESIDUALS, stage_buf)?;
         Ok(Some(self.finish_exceptions(exceptions, builder)?))
     }
 }
@@ -363,7 +357,7 @@ pub(super) fn emit_or_defer_radix_step<'a>(
     let Some(prepared) = PreparedRadix::prepare(candidate, residuals, budget, true) else {
         return Ok(FastResidual::Deferred(None));
     };
-    Ok(match prepared.emit_into(residuals, builder)? {
+    Ok(match prepared.emit_into(residuals, None, builder)? {
         Some(emitted) => FastResidual::Emitted(emitted),
         None => FastResidual::Deferred(None),
     })
@@ -430,14 +424,15 @@ pub(super) fn try_emit_deferred_radix_into<'a>(
     else {
         return Ok(None);
     };
-    match rollback_cp {
-        None => prepared.emit_into(residuals, builder),
-        Some(cp) => {
-            let result = prepared.emit_staged_into(residuals, cp, stage_buf, builder);
-            PageEncodeScratch::trim_row_lz_payload(stage_buf);
-            result
-        }
+    let result = prepared.emit_into(
+        residuals,
+        rollback_cp.map(|cp| (cp, &mut *stage_buf)),
+        builder,
+    );
+    if rollback_cp.is_some() {
+        PageEncodeScratch::trim_row_lz_payload(stage_buf);
     }
+    result
 }
 
 /// Relative total-wire-ratio drift ceiling (`+15%` over the page that trained the cached table,
@@ -1090,14 +1085,14 @@ mod tests {
             let mut direct_wire = Vec::new();
             let mut direct_builder = WireBlockBuilder::new_in(&mut direct_wire, 128, 4);
             let direct = prepared
-                .emit_into(&source, &mut direct_builder)
+                .emit_into(&source, None, &mut direct_builder)
                 .expect("direct emit");
 
             let mut staged_wire = Vec::new();
             let mut staged_builder = WireBlockBuilder::new_in(&mut staged_wire, 128, 4);
             let cp = staged_builder.checkpoint();
             let staged = prepared
-                .emit_staged_into(&source, cp, &mut stage_buf, &mut staged_builder)
+                .emit_into(&source, Some((cp, &mut stage_buf)), &mut staged_builder)
                 .expect("staged emit");
             assert_eq!(direct.is_some(), staged.is_some(), "ceiling={ceiling}");
             if direct.is_some() {
@@ -1168,7 +1163,7 @@ mod tests {
                 alphabet: Box::new(alphabet.clone()),
             },
         }
-        .emit_into(&src, &mut probe_builder)
+        .emit_into(&src, None, &mut probe_builder)
         .expect("emit");
         assert_eq!(emitted.map(|e| e.mode), Some(ResidualMode::Radix64));
         // `probe_wire.len() - reserved_hdr` = meta (64) + group_dir + payload + exceptions;

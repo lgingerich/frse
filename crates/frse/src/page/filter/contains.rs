@@ -383,36 +383,28 @@ impl FramedScan<'_> {
     ) -> Result<bool, FrseError> {
         let sym_view = self.fp.symbol_view(payload)?;
         let lens = plens.map(|_| self.fp.row_lens()).transpose()?;
-        if needle.len() <= NFA_PATTERN_LEN_MAX {
-            let outcome = self.fp.with_symbol_table_id(symbol_table, |id, table| {
+        let run = |dst: &mut [u64], cand: Option<&mut Vec<u64>>| {
+            self.fp.with_symbol_table_id(symbol_table, |id, table| {
                 self.run_symbol_nfa_pass::<CI>(
                     (id, table),
                     (lens, plens, sym_view),
                     (needle, len_range.min),
-                    (out, None),
+                    (dst, cand),
                 )
-            });
-            return Ok(matches!(outcome, NfaOutcome::Done));
+            })
+        };
+        if needle.len() <= NFA_PATTERN_LEN_MAX {
+            return Ok(matches!(run(out, None), NfaOutcome::Done));
         }
         with_query_scratch(
             |s| &s.nfa_cand,
-            |cand| {
-                let outcome = self.fp.with_symbol_table_id(symbol_table, |id, table| {
-                    self.run_symbol_nfa_pass::<CI>(
-                        (id, table),
-                        (lens, plens, sym_view),
-                        (needle, len_range.min),
-                        (out, Some(cand)),
-                    )
-                });
-                match outcome {
-                    NfaOutcome::Done => Ok(true),
-                    NfaOutcome::Fallback => Ok(false),
-                    NfaOutcome::VerifyCandidates => {
-                        FramedScan::new(self.fp, self.scope.with_aligned_mask(cand))
-                            .filter_contains_rows_simd::<CI>(len_range, needle, out)?;
-                        Ok(true)
-                    }
+            |cand| match run(out, Some(cand)) {
+                NfaOutcome::Done => Ok(true),
+                NfaOutcome::Fallback => Ok(false),
+                NfaOutcome::VerifyCandidates => {
+                    FramedScan::new(self.fp, self.scope.with_aligned_mask(cand))
+                        .filter_contains_rows_simd::<CI>(len_range, needle, out)?;
+                    Ok(true)
                 }
             },
         )
@@ -639,15 +631,8 @@ fn symbol_table_covers_needle(
     needle: &[u8],
     ignore_ascii_case: bool,
 ) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
     if cp.is_empty() {
-        if ignore_ascii_case {
-            table.might_contain_bytes_ignore_ascii_case(needle)
-        } else {
-            table.might_contain_bytes(needle)
-        }
+        table.might_contain_bytes(needle, ignore_ascii_case)
     } else {
         let mut mask = *table.present_bytes();
         mask.insert_slice(cp);

@@ -227,13 +227,8 @@ impl<'a> EncodeInput<'a> {
 pub struct FrseEncoder {
     config: CodecConfig,
     scratch: PageEncodeScratch,
-    symbol_cache: SymbolCacheState,
-}
-
-#[derive(Debug)]
-enum SymbolCacheState {
-    Disabled,
-    Enabled(Option<Box<CachedSymbolTable>>),
+    symbol_cache_enabled: bool,
+    symbol_cache: Option<Box<CachedSymbolTable>>,
 }
 
 impl Default for FrseEncoder {
@@ -293,7 +288,8 @@ impl FrseEncoder {
         Self {
             config,
             scratch: PageEncodeScratch::default(),
-            symbol_cache: SymbolCacheState::Enabled(None),
+            symbol_cache_enabled: true,
+            symbol_cache: None,
         }
     }
 
@@ -304,11 +300,10 @@ impl FrseEncoder {
     #[inline]
     #[must_use]
     pub fn with_symbol_cache(mut self, enabled: bool) -> Self {
-        self.symbol_cache = match (enabled, self.symbol_cache) {
-            (false, _) => SymbolCacheState::Disabled,
-            (true, SymbolCacheState::Disabled) => SymbolCacheState::Enabled(None),
-            (true, existing @ SymbolCacheState::Enabled(_)) => existing,
-        };
+        self.symbol_cache_enabled = enabled;
+        if !enabled {
+            self.symbol_cache = None;
+        }
         self
     }
 
@@ -317,16 +312,14 @@ impl FrseEncoder {
     /// Call this between unrelated columns when pooling one `FrseEncoder` on a worker thread.
     #[inline]
     pub fn reset_cache(&mut self) {
-        if let SymbolCacheState::Enabled(slot) = &mut self.symbol_cache {
-            *slot = None;
-        }
+        self.symbol_cache = None;
     }
 
     /// Return whether cross-page in-memory `SymbolTable` caching is enabled.
     #[inline]
     #[must_use]
     pub const fn symbol_cache_enabled(&self) -> bool {
-        matches!(self.symbol_cache, SymbolCacheState::Enabled(_))
+        self.symbol_cache_enabled
     }
 
     /// Return the active [`CodecConfig`].
@@ -388,10 +381,7 @@ impl FrseEncoder {
         input: EncodeInput<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), FrseError> {
-        let symbol_cache = match &mut self.symbol_cache {
-            SymbolCacheState::Enabled(slot) => Some(slot),
-            SymbolCacheState::Disabled => None,
-        };
+        let symbol_cache = self.symbol_cache_enabled.then_some(&mut self.symbol_cache);
         dispatch_encode_input!(input, |rows_source| encode_source_into(
             &rows_source,
             &self.config,
@@ -686,7 +676,7 @@ impl FramedEmitCtx<'_, '_> {
         };
 
         let mine_lp = self.config.allow_long_prefix();
-        let (emitted, pending, used_cp) = if standard {
+        let (mut em, pending, used_cp) = if standard {
             let stripped = StrippedRows {
                 rows,
                 cp_len: narrow(cp.len()),
@@ -696,10 +686,9 @@ impl FramedEmitCtx<'_, '_> {
                 total_bytes: body_bytes as u64,
                 group_offsets: raw_group_offsets,
             };
-            let (mut em, pending) =
+            let (em, pending) =
                 self.emit_framed_residuals_into(&stripped, raw, mine_lp, deferred_radix, builder)?;
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
-            em.all_ascii &= cp.is_ascii();
             (em, pending, Some(allows_empty))
         } else {
             let raw = RawResidualSpec {
@@ -710,11 +699,13 @@ impl FramedEmitCtx<'_, '_> {
                 self.emit_framed_residuals_into(rows, raw, mine_lp, deferred_radix, builder)?;
             (em, pending, None)
         };
-
+        if used_cp.is_some() {
+            em.all_ascii &= cp.is_ascii();
+        }
         if let (Some(pending), Some(slot)) = (pending, self.symbol_cache.as_deref_mut()) {
             pending.commit(slot, builder.buf());
         }
-        Ok((emitted, used_cp))
+        Ok((em, used_cp))
     }
 
     #[inline(never)]
@@ -753,16 +744,16 @@ impl FramedEmitCtx<'_, '_> {
             null_count,
             row_count as usize,
             all_ascii,
+            folded_validity,
             self.config.checksum(),
         ) | self.extra_flags;
         if let Some(allows_empty) = const_prefix_allows_empty {
-            flags |= FLAG_HAS_CONST_PREFIX;
-            if allows_empty {
-                flags |= FLAG_CONST_PREFIX_ALLOWS_EMPTY;
-            }
-        }
-        if folded_validity {
-            flags |= FLAG_FOLDED_VALIDITY;
+            flags |= FLAG_HAS_CONST_PREFIX
+                | if allows_empty {
+                    FLAG_CONST_PREFIX_ALLOWS_EMPTY
+                } else {
+                    0
+                };
         }
         if emitted.has_exceptions {
             flags |= FLAG_HAS_EXCEPTIONS;
@@ -835,17 +826,14 @@ fn finish_zero_payload_appending<'a>(
     let expected_slots =
         usize::from(has_validity_section(rows, config)) + usize::from(row_count > 0);
     let mut builder = WireBlockBuilder::new_appending(out, 64, expected_slots);
-    let (stored_nulls, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
-    let mut flags = base_flags(stored_nulls, row_count, true, config.checksum()) | extra_flags;
-    if folded_validity {
-        flags |= FLAG_FOLDED_VALIDITY;
-    }
+    let (stored_nulls, folded) = push_optional_validity(rows, config, &mut builder)?;
     if row_count > 0 {
         builder.write_section(SLOT_ROW_LENS, |buf| {
             write_indexed_packed_u32_constant(0, row_count, buf);
             Ok(())
         })?;
     }
+    let flags = base_flags(stored_nulls, row_count, true, folded, config.checksum()) | extra_flags;
     builder.finish(BlockHeader::new(
         AnchorMode::Direct,
         ResidualMode::Empty,
@@ -864,17 +852,18 @@ fn finish_constant_into<'a>(
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
-    let has_val = has_validity_section(rows, config);
-    let expected_slots = 1 + usize::from(has_val);
+    let expected_slots = 1 + usize::from(has_validity_section(rows, config));
     let mut builder = WireBlockBuilder::new_in(out, 64 + value.len(), expected_slots);
-    let (stored_nulls, folded_validity) = push_optional_validity(rows, config, &mut builder)?;
+    let (stored_nulls, folded) = push_optional_validity(rows, config, &mut builder)?;
     builder.push_section(SLOT_CONST_PREFIX, value)?;
-    let mut flags = base_flags(stored_nulls, row_count, value.is_ascii(), config.checksum())
-        | FLAG_CONSTANT
+    let flags = base_flags(
+        stored_nulls,
+        row_count,
+        value.is_ascii(),
+        folded,
+        config.checksum(),
+    ) | FLAG_CONSTANT
         | FLAG_HAS_CONST_PREFIX;
-    if folded_validity {
-        flags |= FLAG_FOLDED_VALIDITY;
-    }
     builder.finish(BlockHeader::new(
         AnchorMode::Direct,
         ResidualMode::Empty,
@@ -947,10 +936,13 @@ fn encode_whole_dictionary_into<'a>(
 
     builder.push_section(SLOT_DICT_IDS, &ids_wire)?;
 
-    let mut flags = base_flags(null_count, row_count, all_ascii, config.checksum());
-    if folded_validity {
-        flags |= FLAG_FOLDED_VALIDITY;
-    }
+    let flags = base_flags(
+        null_count,
+        row_count,
+        all_ascii,
+        folded_validity,
+        config.checksum(),
+    );
     builder.finish(BlockHeader::new(
         AnchorMode::WholeDictionary,
         ResidualMode::Empty,
@@ -1035,7 +1027,7 @@ fn emit_whole_dict_page_appending(
         } else {
             ResidualMode::Empty
         },
-        base_flags(0, distinct, all_ascii, false) | FLAG_SORTED_UNIQUE,
+        base_flags(0, distinct, all_ascii, false, false) | FLAG_SORTED_UNIQUE,
         narrow(distinct),
         narrow(data.len()),
     ))
@@ -1114,16 +1106,27 @@ fn try_direct_radix_fast_paths<'a>(
 type DirectFastOutcome = Result<(EmittedResidual, Option<bool>), Option<DeferredRadix>>;
 
 #[inline]
-fn base_flags(null_count: u32, row_count: usize, all_ascii: bool, has_checksum: bool) -> u16 {
+fn base_flags(
+    null_count: u32,
+    row_count: usize,
+    all_ascii: bool,
+    folded_validity: bool,
+    has_checksum: bool,
+) -> u16 {
     let mut flags = 0u16;
     if null_count > 0 {
-        flags |= FLAG_HAS_NULLS;
-        if null_count as usize == row_count {
-            flags |= FLAG_ALL_NULL;
-        }
+        flags |= FLAG_HAS_NULLS
+            | if null_count as usize == row_count {
+                FLAG_ALL_NULL
+            } else {
+                0
+            };
     }
     if all_ascii {
         flags |= FLAG_ALL_ASCII;
+    }
+    if folded_validity {
+        flags |= FLAG_FOLDED_VALIDITY;
     }
     if has_checksum {
         flags |= FLAG_HAS_CHECKSUM;
@@ -1173,30 +1176,23 @@ impl<'a> RowSource<'a> for StrippedRows<'a, '_> {
     }
     fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
         let count = self.rows.fill_batch(start, out);
-        if count == 0 {
-            return 0;
-        }
         let cp_len = self.cp_len as usize;
-        match self.prefix_lens {
-            Some(plens) => {
-                for (slot, &plen) in out[..count].iter_mut().zip(&plens[start..start + count]) {
-                    if let Some(row) = slot {
-                        *row = if row.len() <= cp_len {
-                            &[]
-                        } else {
-                            &row[cp_len + plen as usize..]
-                        };
-                    }
+        let strip = |row: &'a [u8], plen: usize| {
+            if row.len() <= cp_len {
+                &[]
+            } else {
+                &row[cp_len + plen..]
+            }
+        };
+        if let Some(plens) = self.prefix_lens {
+            for (slot, &plen) in out[..count].iter_mut().zip(&plens[start..start + count]) {
+                if let Some(row) = slot {
+                    *row = strip(row, plen as usize);
                 }
             }
-            None => {
-                for row in out[..count].iter_mut().flatten() {
-                    *row = if row.len() <= cp_len {
-                        &[]
-                    } else {
-                        &row[cp_len..]
-                    };
-                }
+        } else {
+            for row in out[..count].iter_mut().flatten() {
+                *row = strip(row, 0);
             }
         }
         count

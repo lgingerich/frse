@@ -12,7 +12,7 @@
 //!   emitted `FRSE` wire layout (high-entropy Radix fast-paths inside `encode_sample` with zero BPE).
 
 use super::inspect::AnchorSample;
-use super::plan::{BlockPlan, WholeDictionaryCandidate, plan_block};
+use super::plan::{BlockPlan, WholeDictionaryCandidate, plan_block_for_encode};
 use super::scratch::PageEncodeScratch;
 use super::wire_cost::{
     self, COMPACT_ANCHOR_MIN_BYTES, INDEXED_PACKED_CONSTANT_BYTES, effective_block_config,
@@ -118,10 +118,11 @@ pub(super) fn estimate_source<'a>(
         }
     }
     let effective_config = effective_block_config(config, exact_total_raw);
-    match plan_block(
+    match plan_block_for_encode(
         &sample,
         &effective_config,
         WholeDictionaryCandidate::Included,
+        false,
     ) {
         BlockPlan::WholeDictionary => {
             estimate_whole_dictionary(&sample, &effective_config, framing, scratch)
@@ -396,6 +397,7 @@ fn estimate_framed_sample<'a>(
 #[cfg(test)]
 mod tests {
     use super::super::inspect::GOLDEN_RATIO_64;
+    use super::super::plan::plan_block;
     use super::*;
     use crate::util::input::SliceRows;
 

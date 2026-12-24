@@ -534,14 +534,14 @@ impl<'a> PageDecoder<'a> {
                         &mut tile_data,
                         &mut tile_offs,
                     )?;
-                    push_compact_mask_tile(
+                    out.push_compact(
                         (slice, tile_bytes, &tile_offs),
                         (tile_mask, tile_rows),
-                        (output, out),
+                        output,
                     )?;
                 } else {
                     collect_tile_ids(start, tile_mask, tile_rows, &mut sparse_ids);
-                    push_sparse_mask_tile(fp, &sparse_ids, output, out)?;
+                    out.push_sparse(fp, &sparse_ids, output)?;
                 }
             }
             tile_rel += tile_rows;
@@ -793,13 +793,12 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
     ) -> Result<bool, FrseError> {
         FrseError::check_ids(row_ids, self.page.row_count())?;
-        let mut it = row_ids.iter();
-        Ok(pack_validity_bits(
-            self.page.page_validity(),
-            row_ids.len(),
-            output,
-            || it.next().map(|&id| id as usize),
-        ))
+        pack_validity_with(self.page.page_validity(), row_ids.len(), output, |packer| {
+            for &id in row_ids {
+                packer.push(id as usize);
+            }
+            Ok(())
+        })
     }
 
     /// Gather the LSB-first validity bitmap for rows selected by `selection_mask` into `output`.
@@ -813,26 +812,17 @@ impl<'a> PageDecoder<'a> {
     ) -> Result<bool, FrseError> {
         let row_count = self.page.row_count() as usize;
         let (selected_count, _) = count_mask_bits(selection_mask, row_count)?;
-        let required_words = row_count.div_ceil(BITMAP_WORD_BITS);
-        let (mut wi, mut cur_word) = (0usize, 0u64);
-        Ok(pack_validity_bits(
+        pack_validity_with(
             self.page.page_validity(),
             selected_count,
             output,
-            || loop {
-                if cur_word != 0 {
-                    let lane = cur_word.trailing_zeros() as usize;
-                    cur_word &= cur_word - 1;
-                    return Some((wi - 1) * BITMAP_WORD_BITS + lane);
-                }
-                if wi >= required_words {
-                    return None;
-                }
-                let bits = (row_count - wi * BITMAP_WORD_BITS).min(BITMAP_WORD_BITS);
-                cur_word = selection_mask[wi] & word_tail_mask(bits);
-                wi += 1;
+            |packer| {
+                for_each_mask_bit(selection_mask, row_count, |idx| {
+                    packer.push(idx);
+                    Ok(())
+                })
             },
-        ))
+        )
     }
 
     // ============================================================================================
@@ -1274,65 +1264,62 @@ enum MaskOut<'a> {
     },
 }
 
-fn push_compact_mask_tile(
-    (slice, tile_bytes, tile_offs): (&[u8], usize, &[u32]),
-    (tile_mask, tile_rows): (&[u64], usize),
-    (output, out): (&mut Vec<u8>, &mut MaskOut<'_>),
-) -> Result<(), FrseError> {
-    match out {
-        MaskOut::Offsets(row_offsets) => compact_masked_tile(
-            (&slice[..tile_bytes], tile_offs),
-            tile_mask,
-            tile_rows,
-            output,
-            row_offsets,
-        ),
-        MaskOut::Views {
-            buffer_id,
-            inline_only,
-            has_outlined,
-            views,
-        } => {
-            *has_outlined |= compact_masked_tile_views(
-                (slice, tile_offs),
-                (tile_mask, tile_rows),
-                (*buffer_id, *inline_only),
+impl MaskOut<'_> {
+    fn push_compact(
+        &mut self,
+        (slice, tile_bytes, tile_offs): (&[u8], usize, &[u32]),
+        (tile_mask, tile_rows): (&[u64], usize),
+        output: &mut Vec<u8>,
+    ) -> Result<(), FrseError> {
+        match self {
+            Self::Offsets(offs) => compact_masked_tile(
+                (&slice[..tile_bytes], tile_offs),
+                tile_mask,
+                tile_rows,
                 output,
+                offs,
+            ),
+            Self::Views {
+                buffer_id,
+                inline_only,
+                has_outlined,
                 views,
-            )?;
-            Ok(())
+            } => {
+                *has_outlined |= compact_masked_tile_views(
+                    (slice, tile_offs),
+                    (tile_mask, tile_rows),
+                    (*buffer_id, *inline_only),
+                    output,
+                    views,
+                )?;
+                Ok(())
+            }
         }
     }
-}
 
-fn push_sparse_mask_tile(
-    fp: FramedPage<'_>,
-    sparse_ids: &[u32],
-    output: &mut Vec<u8>,
-    out: &mut MaskOut<'_>,
-) -> Result<(), FrseError> {
-    match out {
-        MaskOut::Offsets(row_offsets) => {
-            let base = output.len();
-            decode_indices_framed(fp, sparse_ids, base, output, row_offsets)
-        }
-        MaskOut::Views {
-            buffer_id,
-            inline_only,
-            has_outlined,
-            views,
-        } => {
-            *has_outlined |= decode_indices_views_framed(
-                fp,
-                IndicesViewsOut {
-                    row_ids: sparse_ids,
+    fn push_sparse(
+        &mut self,
+        fp: FramedPage<'_>,
+        row_ids: &[u32],
+        output: &mut Vec<u8>,
+    ) -> Result<(), FrseError> {
+        match self {
+            Self::Offsets(offs) => decode_indices_framed(fp, row_ids, output.len(), output, offs),
+            Self::Views {
+                buffer_id,
+                inline_only,
+                has_outlined,
+                views,
+            } => {
+                let out = IndicesViewsOut {
+                    row_ids,
                     buffer_id: *buffer_id,
                     output,
                     views,
-                },
-                Some(*inline_only),
-            )?;
-            Ok(())
+                };
+                *has_outlined |= decode_indices_views_framed(fp, out, Some(*inline_only))?;
+                Ok(())
+            }
         }
     }
 }
@@ -1458,41 +1445,53 @@ enum MaskRangePlan<'a> {
     Sparse(Vec<u32>),
 }
 
+struct ValidityPacker<'a> {
+    validity: PageValidity<'a>,
+    output: &'a mut [u8],
+    out_idx: u64,
+    any_null: bool,
+}
+
+impl ValidityPacker<'_> {
+    #[inline(always)]
+    fn push(&mut self, row_idx: usize) {
+        let idx = u64_to_usize(self.out_idx);
+        if self.validity.is_valid(row_idx) {
+            self.output[idx >> BYTE_SHIFT] |= 1u8 << (idx & BYTE_BIT_MASK);
+        } else {
+            self.any_null = true;
+        }
+        self.out_idx += 1;
+    }
+}
+
 #[inline]
-fn pack_validity_bits(
-    validity: PageValidity<'_>,
+fn pack_validity_with<'a>(
+    validity: PageValidity<'a>,
     count: usize,
     output: &mut Vec<u8>,
-    mut next_row: impl FnMut() -> Option<usize>,
-) -> bool {
+    visit_rows: impl FnOnce(&mut ValidityPacker<'_>) -> Result<(), FrseError>,
+) -> Result<bool, FrseError> {
     output.clear();
-    if count == 0 {
-        return false;
+    if count == 0 || matches!(validity, PageValidity::AllValid) {
+        return Ok(false);
     }
-    match validity {
-        PageValidity::AllValid => false,
-        PageValidity::AllNull => {
-            output.resize(count.div_ceil(8), 0);
-            true
-        }
-        PageValidity::Bitmap(_) | PageValidity::Folded(_) => {
-            output.resize(count.div_ceil(8), 0);
-            let mut out_idx = 0usize;
-            let mut any_null = false;
-            while let Some(row_idx) = next_row() {
-                if validity.is_valid(row_idx) {
-                    output[out_idx >> BYTE_SHIFT] |= 1u8 << (out_idx & BYTE_BIT_MASK);
-                } else {
-                    any_null = true;
-                }
-                out_idx += 1;
-            }
-            if !any_null {
-                output.clear();
-            }
-            any_null
-        }
+    output.resize(count.div_ceil(8), 0);
+    if matches!(validity, PageValidity::AllNull) {
+        return Ok(true);
     }
+    let mut packer = ValidityPacker {
+        validity,
+        output: output.as_mut_slice(),
+        out_idx: 0,
+        any_null: false,
+    };
+    visit_rows(&mut packer)?;
+    let any_null = packer.any_null;
+    if !any_null {
+        output.clear();
+    }
+    Ok(any_null)
 }
 
 /// Visit each 64-row validity word slice covering `range`, yielding `(word, full_mask, take)`.
