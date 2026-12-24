@@ -88,8 +88,7 @@ fn validate_constant(cp: crate::page::repr::ConstantPage<'_>) -> Result<(), Frse
         !header.all_ascii() || val.is_ascii(),
         "all_ascii Constant page contains non-ASCII byte",
     )?;
-    let validity = cp.validity();
-    let n = header.num_rows as usize;
+    let (validity, n) = (cp.validity(), header.num_rows as usize);
     let valid_count: u64 = match validity {
         crate::page::repr::PageValidity::AllValid => n as u64,
         crate::page::repr::PageValidity::AllNull => 0,
@@ -97,13 +96,8 @@ fn validate_constant(cp: crate::page::repr::ConstantPage<'_>) -> Result<(), Frse
             .map(|g| u64::from(validity.word(g, n).count_ones()))
             .sum(),
     };
-    let expected = valid_count
-        .checked_mul(val.len() as u64)
-        .ok_or(FrseError::CorruptBlock {
-            detail: "Constant page decoded byte sum overflows u64",
-        })?;
     FrseError::ensure_corrupt(
-        expected == u64::from(header.total_raw_bytes),
+        valid_count.checked_mul(val.len() as u64) == Some(u64::from(header.total_raw_bytes)),
         "Constant page decoded byte sum does not match header total_raw_bytes",
     )
 }
@@ -114,13 +108,11 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         !header.all_ascii() || wd.dict_layout.header.all_ascii(),
         "all_ascii WholeDictionary requires all_ascii dict_page",
     )?;
-    let dict_page = wd.dict_page();
     let inner_opts = DecodeOptions {
-        rows_max: opts.rows_max,
-        decoded_bytes_max: opts.decoded_bytes_max,
         require_checksum: false,
+        ..*opts
     };
-    validate_framed(dict_page, wd.dict_framed(), &inner_opts)?;
+    validate_framed(wd.dict_page(), wd.dict_framed(), &inner_opts)?;
 
     let dict_count = wd.dict_count();
     let ids = MiniBlockIdsView::validate(
@@ -129,15 +121,13 @@ fn validate_whole_dictionary(wd: WholeDictPage<'_>, opts: &DecodeOptions) -> Res
         dict_count,
     )?;
 
-    let dict_row_lens = wd.dict_row_lens()?;
-    let validity = wd.page.page_validity();
     let mut dict_lens = Vec::with_capacity(dict_count as usize);
-    for_each_packed_range_chunk(dict_row_lens, 0..dict_count as usize, |chunk| {
-        dict_lens.extend_from_slice(chunk);
+    for_each_packed_range_chunk(wd.dict_row_lens()?, 0..dict_count as usize, |c| {
+        dict_lens.extend_from_slice(c);
     });
 
-    let mut running_bytes = 0u64;
-    let mut id_buf = [0u32; MINI_BLOCK_ROWS];
+    let validity = wd.page.page_validity();
+    let (mut running_bytes, mut id_buf) = (0u64, [0u32; MINI_BLOCK_ROWS]);
     for group_index in 0..ids.group_count() {
         let group_start = group_index * MINI_BLOCK_ROWS;
         let group_len = ids.unpack_group(group_index, &mut id_buf);
@@ -359,22 +349,23 @@ impl<'a> ValidatedFramed<'a> {
         const EMPTY_BITS: [u64; 64] = [0u64; 64];
         let non_ascii_bits = (self.check_ascii() && !sym_table.is_ascii())
             .then(|| sym_table.non_ascii_symbol_bitset());
-        let check_non_ascii = non_ascii_bits.is_some();
         let bits = non_ascii_bits.as_ref().unwrap_or(&EMPTY_BITS);
         let allow_lp = self.prefix_lens.is_none();
-        match (sym_table.width() == SymbolWidth::U8, check_non_ascii) {
-            (true, false) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens::<true, false>(stream, s, allow_lp, bits)
-            }),
-            (true, true) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens::<true, true>(stream, s, allow_lp, bits)
-            }),
-            (false, false) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens::<false, false>(stream, s, allow_lp, bits)
-            }),
-            (false, true) => self.validate_symbol_rows_with(tok_index, |s| {
-                sym_table.validate_tokens::<false, true>(stream, s, allow_lp, bits)
-            }),
+        macro_rules! run {
+            ($u8:literal, $ascii:literal) => {
+                self.validate_symbol_rows_with(tok_index, |s| {
+                    sym_table.validate_tokens::<$u8, $ascii>(stream, s, allow_lp, bits)
+                })
+            };
+        }
+        match (
+            sym_table.width() == SymbolWidth::U8,
+            non_ascii_bits.is_some(),
+        ) {
+            (true, false) => run!(true, false),
+            (true, true) => run!(true, true),
+            (false, false) => run!(false, false),
+            (false, true) => run!(false, true),
         }
     }
 
@@ -554,12 +545,14 @@ fn validate_framed(
         true_sum == header.total_raw_bytes,
         "ROW_LENS sum does not match header total_raw_bytes",
     )?;
-    let prefix_lens = match fp.layout.delta16_prefix_lens() {
-        Some(span) => Some(
-            IndexedPackedU32::validate(fp.slice(span), header.num_rows, header.total_raw_bytes)?.0,
-        ),
-        None => None,
-    };
+    let prefix_lens = fp
+        .layout
+        .delta16_prefix_lens()
+        .map(|span| {
+            IndexedPackedU32::validate(fp.slice(span), header.num_rows, header.total_raw_bytes)
+                .map(|(v, _)| v)
+        })
+        .transpose()?;
     let vf = ValidatedFramed {
         fp,
         row_lens,
@@ -578,28 +571,22 @@ fn validate_sorted_unique(page: FrsePage<'_>) -> Result<(), FrseError> {
     if count <= 1 {
         return Ok(());
     }
-    let mut data = Vec::new();
-    let mut offsets = Vec::new();
-    let mut prev = Vec::new();
-    let mut have_prev = false;
+    let (mut data, mut offsets, mut prev) = (Vec::new(), Vec::new(), Option::<Vec<u8>>::None);
     let mut start = 0u32;
     while start < count {
         let end = start.checked_add(64).map_or(count, |e| e.min(count));
         PageDecoder::new(page).range(start..end, &mut data, &mut offsets)?;
-        let mut prev_in_chunk: Option<&[u8]> = None;
+        let mut last = prev.as_deref();
         for w in offsets.windows(2) {
             let cur = &data[w[0] as usize..w[1] as usize];
             FrseError::ensure_corrupt(
-                !(prev_in_chunk.is_some_and(|p| p >= cur)
-                    || (prev_in_chunk.is_none() && have_prev && prev.as_slice() >= cur)),
+                last.is_none_or(|p| p < cur),
                 "SORTED_UNIQUE entries are not strictly ascending",
             )?;
-            prev_in_chunk = Some(cur);
+            last = Some(cur);
         }
-        if let Some(last) = prev_in_chunk {
-            prev.clear();
-            prev.extend_from_slice(last);
-            have_prev = true;
+        if let Some(&[s, e]) = offsets.last_chunk::<2>() {
+            data[s as usize..e as usize].clone_into(prev.get_or_insert_with(Vec::new));
         }
         start = end;
     }

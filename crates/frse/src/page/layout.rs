@@ -606,12 +606,11 @@ impl ValidatedLayout {
     /// `header.has_checksum()` and `bytes.len() >= header.header_and_dir_bytes() + CHECKSUM_BYTES`).
     pub(super) fn verify_checksum(bytes: &[u8]) -> Result<(), FrseError> {
         let body_len = bytes.len() - CHECKSUM_BYTES;
-        let expected = u32::from_le_bytes([
-            bytes[body_len],
-            bytes[body_len + 1],
-            bytes[body_len + 2],
-            bytes[body_len + 3],
-        ]);
+        let expected = u32::from_le_bytes(
+            *bytes[body_len..]
+                .first_chunk::<4>()
+                .expect("checksum slice has 4 bytes"),
+        );
         let actual = ::crc32c::crc32c(&bytes[..body_len]);
         if actual != expected {
             return Err(FrseError::ChecksumMismatch { expected, actual });
@@ -702,31 +701,25 @@ fn parse_header(bytes: &[u8]) -> Result<BlockHeader, FrseError> {
     if bytes[0..4] != WIRE_MAGIC || bytes[4] != WIRE_VERSION {
         return Err(FrseError::InvalidHeader);
     }
-    let section_mask = bytes[5];
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    let is_whole_dict = (flags & FLAG_IS_WHOLE_DICT) != 0;
-    let prefix_delta16 = (flags & FLAG_PREFIX_DELTA16) != 0;
-    if is_whole_dict && prefix_delta16 {
-        return Err(FrseError::InvalidHeader);
-    }
-    let anchor_mode = if is_whole_dict {
-        AnchorMode::WholeDictionary
-    } else if prefix_delta16 {
-        AnchorMode::Delta16
-    } else {
-        AnchorMode::Direct
+    let anchor_mode = match (
+        (flags & FLAG_IS_WHOLE_DICT) != 0,
+        (flags & FLAG_PREFIX_DELTA16) != 0,
+    ) {
+        (true, true) => return Err(FrseError::InvalidHeader),
+        (true, false) => AnchorMode::WholeDictionary,
+        (false, true) => AnchorMode::Delta16,
+        (false, false) => AnchorMode::Direct,
     };
     let residual_mode =
         ResidualMode::from_tag(narrow((flags & FLAG_RESIDUAL_MASK) >> FLAG_RESIDUAL_SHIFT))?;
-    let num_rows = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let total_raw_bytes = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
     let header = BlockHeader {
-        section_mask,
+        section_mask: bytes[5],
         anchor_mode,
         residual_mode,
         flags,
-        num_rows,
-        total_raw_bytes,
+        num_rows: u32::from_le_bytes(*bytes[8..].first_chunk::<4>().expect("header >= 16")),
+        total_raw_bytes: u32::from_le_bytes(*bytes[12..].first_chunk::<4>().expect("header >= 16")),
     };
     validate_header_invariants(header)?;
     Ok(header)
@@ -749,39 +742,26 @@ fn validate_header_invariants(header: BlockHeader) -> Result<(), FrseError> {
         || (header.has_exceptions() && !is_radix_mode(rm))
         || (header.folded_validity() && (!header.has_nulls() || header.all_null()))
         || (header.const_prefix_allows_empty() && !header.has_const_prefix());
-    if empty_bad || all_null_bad || flags_bad {
-        return Err(FrseError::InvalidHeader);
-    }
-    if header.is_constant() {
-        let const_bad = header.num_rows == 0
+    let mode_bad = if header.is_constant() {
+        header.num_rows == 0
             || header.all_null()
             || header.anchor_mode != AnchorMode::Direct
             || rm != ResidualMode::Empty
             || !header.has_const_prefix()
             || header.sorted_unique()
             || header.const_prefix_allows_empty()
-            || header.has_exceptions();
-        return if const_bad {
-            Err(FrseError::InvalidHeader)
-        } else {
-            Ok(())
-        };
-    }
-    let mode_bad = match header.anchor_mode {
-        AnchorMode::WholeDictionary => {
-            rm != ResidualMode::Empty || header.has_const_prefix() || header.sorted_unique()
-        }
-        AnchorMode::Direct | AnchorMode::Delta16 => {
-            (header.anchor_mode == AnchorMode::Delta16 && rm == ResidualMode::Empty)
-                || (header.has_const_prefix() && rm == ResidualMode::Empty)
-                || (header.sorted_unique() && header.has_nulls())
-        }
-    };
-    if mode_bad {
-        Err(FrseError::InvalidHeader)
+            || header.has_exceptions()
+    } else if header.anchor_mode == AnchorMode::WholeDictionary {
+        rm != ResidualMode::Empty || header.has_const_prefix() || header.sorted_unique()
     } else {
-        Ok(())
+        (header.anchor_mode == AnchorMode::Delta16 && rm == ResidualMode::Empty)
+            || (header.has_const_prefix() && rm == ResidualMode::Empty)
+            || (header.sorted_unique() && header.has_nulls())
+    };
+    if empty_bad || all_null_bad || flags_bad || mode_bad {
+        return Err(FrseError::InvalidHeader);
     }
+    Ok(())
 }
 
 fn parse_and_validate_dir(
@@ -791,18 +771,16 @@ fn parse_and_validate_dir(
     body_len: u32,
 ) -> Result<[SectionSpan; SECTION_SLOTS], FrseError> {
     let mut dir = [SectionSpan::EMPTY; SECTION_SLOTS];
-    let mut dir_pos = WIRE_HEADER_LEN;
-    let mut cursor = hdr_dir_len;
+    let (mut dir_pos, mut cursor) = (WIRE_HEADER_LEN, hdr_dir_len);
     for (slot, dst) in dir.iter_mut().enumerate() {
         if (section_mask & (1u8 << slot)) == 0 {
             continue;
         }
-        let len = u32::from_le_bytes([
-            bytes[dir_pos],
-            bytes[dir_pos + 1],
-            bytes[dir_pos + 2],
-            bytes[dir_pos + 3],
-        ]);
+        let len = u32::from_le_bytes(
+            *bytes[dir_pos..]
+                .first_chunk::<4>()
+                .expect("directory length pre-checked"),
+        );
         dir_pos += 4;
         FrseError::ensure_corrupt(len != 0, "present section slot must have non-zero length")?;
         let end = cursor.checked_add(len).ok_or(FrseError::CorruptBlock {
@@ -1171,16 +1149,17 @@ impl<'a> WireBlockBuilder<'a> {
         // 1. Align payload start to the exact `16 + 4 * popcount(section_mask)` boundary.
         let actual_header_bytes = header_and_dir_bytes(count);
         let old_end = self.buf.len();
-        if actual_header_bytes < reserved {
-            let slack = reserved - actual_header_bytes;
+        if actual_header_bytes != reserved {
+            if actual_header_bytes > reserved {
+                self.buf
+                    .resize(old_end + (actual_header_bytes - reserved), 0);
+            }
             self.buf
                 .copy_within(base + reserved..old_end, base + actual_header_bytes);
-            self.buf.truncate(old_end - slack);
-        } else if actual_header_bytes > reserved {
-            let extra = actual_header_bytes - reserved;
-            self.buf.resize(old_end + extra, 0);
-            self.buf
-                .copy_within(base + reserved..old_end, base + actual_header_bytes);
+            if actual_header_bytes < reserved {
+                self.buf
+                    .truncate(old_end - (reserved - actual_header_bytes));
+            }
         }
 
         // 2. Enforce 4 GiB wire ceiling and write compact header + directory.

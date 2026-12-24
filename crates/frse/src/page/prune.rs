@@ -134,15 +134,8 @@ impl<'a> PagePruner<'a> {
         let all_ascii = self.page.is_ascii();
         let const_len = match self.page.kind() {
             PageKind::Framed(fp) => framed_const_len(fp),
-            PageKind::WholeDict(wd) => {
-                if wd.dict_count() == 0 {
-                    return false;
-                }
-                match wd.dict_page().kind() {
-                    PageKind::Framed(dfp) => framed_const_len(dfp),
-                    _ => None,
-                }
-            }
+            PageKind::WholeDict(wd) if wd.dict_count() == 0 => return false,
+            PageKind::WholeDict(wd) => framed_const_len(wd.dict_framed()),
             PageKind::Constant(_) => unreachable!(),
         };
         eval_like_prune(
@@ -256,16 +249,11 @@ fn first_byte_domain_overlaps(
         Bound::Included(hi) => [min_b].as_slice() <= hi,
         Bound::Excluded(hi) => [min_b].as_slice() < hi,
     };
-    if !upper_ok {
-        return false;
-    }
-    let Some(next_b) = max_b.checked_add(1) else {
-        return true;
-    };
-    match lower {
-        Bound::Unbounded => true,
-        Bound::Included(lo) | Bound::Excluded(lo) => lo < [next_b].as_slice(),
-    }
+    upper_ok
+        && max_b.checked_add(1).is_none_or(|next_b| match lower {
+            Bound::Unbounded => true,
+            Bound::Included(lo) | Bound::Excluded(lo) => lo < [next_b].as_slice(),
+        })
 }
 
 fn body_first_byte_bounds(fp: FramedPage<'_>) -> Option<(u8, u8)> {
@@ -376,12 +364,12 @@ fn bounds_overlap_min_max(
         Bound::Included(lo) => max_val >= lo,
         Bound::Excluded(lo) => max_val > lo,
     };
-    let upper_ok = match upper {
-        Bound::Unbounded => true,
-        Bound::Included(hi) => min_val <= hi,
-        Bound::Excluded(hi) => min_val < hi,
-    };
-    lower_ok && upper_ok
+    lower_ok
+        && match upper {
+            Bound::Unbounded => true,
+            Bound::Included(hi) => min_val <= hi,
+            Bound::Excluded(hi) => min_val < hi,
+        }
 }
 
 fn radix_might_contain_substring(
@@ -447,21 +435,23 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
             continue;
         }
         let glen = ids.unpack_group(g, &mut id_buf);
+        let (mut lo, mut hi) = (min_id, max_id);
         if matches!(validity, PageValidity::AllValid) {
             for &id in &id_buf[..glen] {
-                min_id = min_id.min(id);
-                max_id = max_id.max(id);
+                lo = lo.min(id);
+                hi = hi.max(id);
             }
             found |= glen > 0;
         } else {
             while mask != 0 {
                 let id = id_buf[mask.trailing_zeros() as usize];
+                lo = lo.min(id);
+                hi = hi.max(id);
                 mask &= mask - 1;
-                min_id = min_id.min(id);
-                max_id = max_id.max(id);
-                found = true;
             }
+            found = true;
         }
+        (min_id, max_id) = (lo, hi);
         if found && min_id == 0 && max_id == dict_count - 1 {
             break;
         }
@@ -498,15 +488,9 @@ fn compute_min_max_framed(page: FrsePage<'_>, row_count: usize) -> Option<(Vec<u
             let slice = &data[offsets[local] as usize..offsets[local + 1] as usize];
             match &mut bounds {
                 None => bounds = Some((slice.to_vec(), slice.to_vec())),
-                Some((min_v, max_v)) => {
-                    if slice < min_v.as_slice() {
-                        min_v.clear();
-                        min_v.extend_from_slice(slice);
-                    } else if slice > max_v.as_slice() {
-                        max_v.clear();
-                        max_v.extend_from_slice(slice);
-                    }
-                }
+                Some((min_v, _)) if slice < min_v.as_slice() => slice.clone_into(min_v),
+                Some((_, max_v)) if slice > max_v.as_slice() => slice.clone_into(max_v),
+                Some(_) => {}
             }
         }
         tile_start = tile_end;

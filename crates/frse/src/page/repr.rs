@@ -49,25 +49,10 @@ fn symbol_section_tag(section: &[u8]) -> u64 {
     let len = section.len();
     let mut h = (len as u64).wrapping_mul(K);
     if len >= 8 {
-        let head = u64::from_le_bytes(
-            section[..8]
-                .try_into()
-                .expect("len >= 8 has an 8-byte head"),
-        );
-        let mid_off = (len - 8) >> 1;
-        let mid = u64::from_le_bytes(
-            section[mid_off..mid_off + 8]
-                .try_into()
-                .expect("mid_off + 8 <= len"),
-        );
-        let tail = u64::from_le_bytes(
-            section[len - 8..]
-                .try_into()
-                .expect("len >= 8 has an 8-byte tail"),
-        );
-        h = (h ^ head).wrapping_mul(K);
-        h = (h.rotate_left(7) ^ mid).wrapping_mul(K);
-        h = (h.rotate_left(11) ^ tail).wrapping_mul(K);
+        let rd = |o: usize| u64::from_le_bytes(*section[o..].first_chunk::<8>().expect("len >= 8"));
+        h = (h ^ rd(0)).wrapping_mul(K);
+        h = (h.rotate_left(7) ^ rd((len - 8) >> 1)).wrapping_mul(K);
+        h = (h.rotate_left(11) ^ rd(len - 8)).wrapping_mul(K);
     } else {
         for &b in section {
             h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
@@ -1190,32 +1175,20 @@ impl<'a> SymbolPayloadView<'a> {
                 stream_len: 0,
             });
         }
-        if section.len() < size_of::<u32>() {
-            return Err(FrseError::Truncated {
-                expected: size_of::<u32>() as u64,
-                actual: section.len() as u64,
-            });
-        }
-        let stream_len_u32 = u32::from_le_bytes([section[0], section[1], section[2], section[3]]);
-        let tok_start = size_of::<u32>() + stream_len_u32 as usize;
-        if section.len() < tok_start {
-            return Err(FrseError::Truncated {
-                expected: tok_start as u64,
-                actual: section.len() as u64,
-            });
-        }
-        let tok_index = crate::util::tok_index::SymbolTokIndexView::open_trusted(
-            &section[tok_start..],
-            num_rows,
-        )?;
+        let mut reader = WireReader::new(section);
+        let stream_len = reader.read_u32_le()?;
+        let _ = reader.read_bytes(stream_len as usize)?;
+        let tok_rest = reader.read_rest();
+        let tok_index =
+            crate::util::tok_index::SymbolTokIndexView::open_trusted(tok_rest, num_rows)?;
         assert!(
-            section.len() - tok_start >= crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD,
+            tok_rest.len() >= crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD,
             "non-empty SymbolTokIndex guarantees >= SYMBOL_WIRE_TAIL_PAD readable tail bytes"
         );
         Ok(Self {
             tok_index,
             stream: &section[size_of::<u32>()..],
-            stream_len: stream_len_u32,
+            stream_len,
         })
     }
 
@@ -1263,21 +1236,15 @@ impl<'a> RawPayloadView<'a> {
         payload_span: SectionSpan,
     ) -> Result<Self, FrseError> {
         let section = payload_span.slice(bytes);
-        let cp_len = framed.const_prefix.map_or(0u32, |s| s.len);
-        if framed.raw_has_group_offsets() {
-            let rv = RadixPayloadView::open_trusted(section, framed.header.num_rows)?;
-            Ok(Self {
-                group_offsets: Some(rv),
-                data: rv.payload,
-                cp_len,
-            })
-        } else {
-            Ok(Self {
-                group_offsets: None,
-                data: section,
-                cp_len,
-            })
-        }
+        let group_offsets = framed
+            .raw_has_group_offsets()
+            .then(|| RadixPayloadView::open_trusted(section, framed.header.num_rows))
+            .transpose()?;
+        Ok(Self {
+            group_offsets,
+            data: group_offsets.map_or(section, |rv| rv.payload),
+            cp_len: framed.const_prefix_len(),
+        })
     }
 
     /// Byte offset inside `self.data` where 64-row group `group_index` begins.
@@ -1354,29 +1321,23 @@ pub(super) struct RadixPayloadView<'a> {
 impl<'a> RadixPayloadView<'a> {
     #[inline]
     pub(super) fn open_trusted(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
-        let group_count = (num_rows as usize).div_ceil(PACKED_GROUP_SIZE);
-        let dir_bytes = group_count * size_of::<u32>();
-        if section.len() < dir_bytes {
-            return Err(FrseError::Truncated {
-                expected: dir_bytes as u64,
-                actual: section.len() as u64,
-            });
-        }
+        let mut reader = WireReader::new(section);
+        let group_offsets_raw = reader
+            .read_bytes((num_rows as usize).div_ceil(PACKED_GROUP_SIZE) * size_of::<u32>())?;
         Ok(Self {
-            group_offsets_raw: &section[..dir_bytes],
-            payload: &section[dir_bytes..],
+            group_offsets_raw,
+            payload: reader.read_rest(),
         })
     }
 
     #[inline(always)]
     pub(super) fn group_packed_offset(&self, group_index: usize) -> usize {
         let off = group_index * size_of::<u32>();
-        u32::from_le_bytes([
-            self.group_offsets_raw[off],
-            self.group_offsets_raw[off + 1],
-            self.group_offsets_raw[off + 2],
-            self.group_offsets_raw[off + 3],
-        ]) as usize
+        u32::from_le_bytes(
+            *self.group_offsets_raw[off..]
+                .first_chunk::<4>()
+                .expect("group_index within directory"),
+        ) as usize
     }
 }
 
@@ -1452,6 +1413,29 @@ impl ParsedRadixMeta {
         }
     }
 
+    #[inline(always)]
+    fn clean_len(&self, res_len: usize) -> usize {
+        match self {
+            Self::SkeletonNibble16 { skeleton, .. } => usize::from(skeleton.total_len()),
+            _ => res_len,
+        }
+    }
+
+    #[inline]
+    fn clean_row_eq_at_case<const IGNORE_ASCII_CASE: bool>(
+        &self,
+        packed: &[u8],
+        start: usize,
+        expected: &[u8],
+    ) -> bool {
+        dispatch_clean_byte!(self, packed, |byte_at| {
+            expected
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| byte_eq_case::<IGNORE_ASCII_CASE>(byte_at(start + i), b))
+        })
+    }
+
     #[inline]
     pub(super) fn clean_row_starts_with_case<const IGNORE_ASCII_CASE: bool>(
         &self,
@@ -1463,12 +1447,7 @@ impl ParsedRadixMeta {
         {
             return false;
         }
-        dispatch_clean_byte!(self, packed, |byte_at| {
-            expected
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| byte_eq_case::<IGNORE_ASCII_CASE>(byte_at(i), b))
-        })
+        self.clean_row_eq_at_case::<IGNORE_ASCII_CASE>(packed, 0, expected)
     }
 
     #[inline]
@@ -1478,18 +1457,8 @@ impl ParsedRadixMeta {
         res_len: usize,
         expected: &[u8],
     ) -> bool {
-        let len = match self {
-            Self::SkeletonNibble16 { skeleton, .. } => usize::from(skeleton.total_len()),
-            _ => res_len,
-        };
-        let start = len - expected.len();
-        dispatch_clean_byte!(self, packed, |byte_at| {
-            expected
-                .iter()
-                .enumerate()
-                .rev()
-                .all(|(i, &b)| byte_eq_case::<IGNORE_ASCII_CASE>(byte_at(start + i), b))
-        })
+        let start = self.clean_len(res_len) - expected.len();
+        self.clean_row_eq_at_case::<IGNORE_ASCII_CASE>(packed, start, expected)
     }
 
     #[inline]
@@ -1499,10 +1468,7 @@ impl ParsedRadixMeta {
         res_len: usize,
         target: &[u8],
     ) -> (Ordering, usize) {
-        let len = match self {
-            Self::SkeletonNibble16 { skeleton, .. } => usize::from(skeleton.total_len()),
-            _ => res_len,
-        };
+        let len = self.clean_len(res_len);
         let check = len.min(target.len());
         dispatch_clean_byte!(self, packed, |byte_at| {
             for (i, &tb) in target[..check].iter().enumerate() {
@@ -1531,14 +1497,16 @@ fn with_page_radix_exceptions<R>(
         return Ok(f(None));
     };
     let section = span.slice(bytes);
-    if section.len() > RADIX_EXCEPTIONS_TLS_BYTES_MAX {
+    let parse_exc = || -> Result<RadixExceptions, FrseError> {
         let mut reader = WireReader::new(section);
-        let exceptions = RadixExceptions::read_wire(&mut reader, row_count as usize)?;
+        let ex = RadixExceptions::read_wire(&mut reader, row_count as usize)?;
         reader.finish()?;
-        return Ok(f(Some(&exceptions)));
+        Ok(ex)
+    };
+    if section.len() > RADIX_EXCEPTIONS_TLS_BYTES_MAX {
+        return Ok(f(Some(&parse_exc()?)));
     }
-    let cached = PAGE_RADIX_EXCEPTIONS.take();
-    match cached {
+    match PAGE_RADIX_EXCEPTIONS.take() {
         Some((cached_rows, wire, exceptions))
             if cached_rows == row_count && !wire.is_empty() && wire.as_slice() == section =>
         {
@@ -1547,13 +1515,11 @@ fn with_page_radix_exceptions<R>(
             Ok(result)
         }
         other => {
-            let mut reader = WireReader::new(section);
-            let exceptions = RadixExceptions::read_wire(&mut reader, row_count as usize)?;
-            reader.finish()?;
+            let exceptions = parse_exc()?;
             let result = f(Some(&exceptions));
-            let retain = section.len().saturating_add(exceptions.approx_heap_bytes())
-                <= RADIX_EXCEPTIONS_TLS_BYTES_MAX;
-            if retain {
+            if section.len().saturating_add(exceptions.approx_heap_bytes())
+                <= RADIX_EXCEPTIONS_TLS_BYTES_MAX
+            {
                 let mut wire = other.map_or_else(Vec::new, |(_, w, _)| w);
                 wire.clear();
                 wire.extend_from_slice(section);
@@ -1563,13 +1529,11 @@ fn with_page_radix_exceptions<R>(
                     shrink_if_oversized(&mut wire);
                 }
                 PAGE_RADIX_EXCEPTIONS.set(Some((row_count, wire, exceptions)));
-            } else if let Some((prev_rows, prev_wire, prev_ex)) = other
-                && prev_wire
-                    .capacity()
-                    .saturating_add(prev_ex.approx_heap_bytes())
+            } else if let Some(prev) = other
+                && prev.1.capacity().saturating_add(prev.2.approx_heap_bytes())
                     <= RADIX_EXCEPTIONS_TLS_BYTES_MAX
             {
-                PAGE_RADIX_EXCEPTIONS.set(Some((prev_rows, prev_wire, prev_ex)));
+                PAGE_RADIX_EXCEPTIONS.set(Some(prev));
             }
             Ok(result)
         }
@@ -2049,6 +2013,17 @@ impl FramedPage<'_> {
 }
 
 impl FrsePage<'_> {
+    fn row_matches_at(
+        self,
+        row_id: u32,
+        pred: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<bool, FrseError> {
+        with_decode_scratch(|buf| {
+            super::decode::PageDecoder::new(self).row(row_id, buf)?;
+            Ok(pred(buf.as_slice()))
+        })
+    }
+
     /// Return `true` iff at least one entry in this `SORTED_UNIQUE` `Framed` dictionary page falls
     /// within `(lower, upper)`.
     pub(super) fn sorted_range_overlaps(
@@ -2070,14 +2045,8 @@ impl FrsePage<'_> {
         }
         match upper {
             Bound::Unbounded => Ok(true),
-            Bound::Included(hi) | Bound::Excluded(hi) => with_decode_scratch(|buf| {
-                super::decode::PageDecoder::new(self).row(lo, buf)?;
-                Ok(match upper {
-                    Bound::Included(_) => buf.as_slice() <= hi,
-                    Bound::Excluded(_) => buf.as_slice() < hi,
-                    Bound::Unbounded => unreachable!(),
-                })
-            }),
+            Bound::Included(hi) => self.row_matches_at(lo, |row| row <= hi),
+            Bound::Excluded(hi) => self.row_matches_at(lo, |row| row < hi),
         }
     }
 
@@ -2085,20 +2054,14 @@ impl FrsePage<'_> {
     /// starts with `prefix`.
     pub(super) fn sorted_prefix_overlaps(self, prefix: &[u8]) -> Result<bool, FrseError> {
         let count = self.row_count();
-        if count == 0 {
-            return Ok(false);
-        }
-        if prefix.is_empty() {
-            return Ok(true);
+        if count == 0 || prefix.is_empty() {
+            return Ok(count != 0);
         }
         let pos = self.sorted_partition_point_lt(prefix)?;
         if pos >= count {
             return Ok(false);
         }
-        with_decode_scratch(|buf| {
-            super::decode::PageDecoder::new(self).row(pos, buf)?;
-            Ok(buf.starts_with(prefix))
-        })
+        self.row_matches_at(pos, |row| row.starts_with(prefix))
     }
 
     /// First index `i` in `0..=dict_count` with `entry[i] >= target` (strictly sorted unique).

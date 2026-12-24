@@ -7,7 +7,7 @@ use fearless_simd::Simd;
 #[cfg(test)]
 use fearless_simd::{Level, dispatch};
 
-use crate::util::bytes::{NeedlePlan, PreparedSubstring, SimdSubstringScanner, slices_eq_case};
+use crate::util::bytes::{PreparedSubstring, SimdSubstringScanner, slices_eq_case};
 use crate::util::{narrow, u64_to_usize};
 
 /// Necessary literal condition extracted from a complex SQL `LIKE` pattern.
@@ -65,54 +65,39 @@ enum LikePart<'a> {
 fn unescape_like_segment<'a>(
     raw: &'a [u8],
     has_escape: bool,
-    stack: &'a mut [u8; 256],
-    heap: &'a mut Vec<u8>,
+    scratch: &'a mut Vec<u8>,
 ) -> &'a [u8] {
     if !has_escape {
         return raw;
     }
-    let fill = |dst: &mut [u8]| -> usize {
-        let (mut it, mut n) = (raw.iter().copied(), 0usize);
-        while let Some(b) = it.next() {
-            dst[n] = if b == b'\\' {
-                it.next().unwrap_or(b'\\')
-            } else {
-                b
-            };
-            n += 1;
-        }
-        n
-    };
-    if raw.len() <= stack.len() {
-        let n = fill(stack);
-        return &stack[..n];
+    scratch.clear();
+    scratch.reserve(raw.len());
+    let mut it = raw.iter().copied();
+    while let Some(b) = it.next() {
+        scratch.push(if b == b'\\' {
+            it.next().unwrap_or(b'\\')
+        } else {
+            b
+        });
     }
-    heap.resize(raw.len(), 0);
-    let n = fill(heap);
-    heap.truncate(n);
-    heap.as_slice()
+    scratch.as_slice()
 }
 
-/// Zero-allocation streaming SQL `LIKE` parser (`%`, `_`, `\`; trailing `\` is literal).
+/// Streaming SQL `LIKE` parser (`%`, `_`, `\`; trailing `\` is literal).
 #[inline]
 fn scan_like_pattern(
     pattern: &[u8],
     mut visit: impl FnMut(LikePart<'_>) -> std::ops::ControlFlow<bool>,
 ) -> bool {
-    let mut stack = [0u8; 256];
-    let mut heap = Vec::new();
+    let mut scratch = Vec::new();
     let (mut i, mut seg_start, mut seg_esc, mut saw_wc, len) =
         (0usize, 0usize, false, false, pattern.len());
     while i < len {
         match pattern[i] {
             b'%' | b'_' => {
                 if seg_start < i {
-                    let bytes = unescape_like_segment(
-                        &pattern[seg_start..i],
-                        seg_esc,
-                        &mut stack,
-                        &mut heap,
-                    );
+                    let bytes =
+                        unescape_like_segment(&pattern[seg_start..i], seg_esc, &mut scratch);
                     if let std::ops::ControlFlow::Break(v) = visit(LikePart::Lit {
                         bytes,
                         is_leading: !saw_wc,
@@ -142,7 +127,7 @@ fn scan_like_pattern(
         }
     }
     if seg_start < len {
-        let bytes = unescape_like_segment(&pattern[seg_start..], seg_esc, &mut stack, &mut heap);
+        let bytes = unescape_like_segment(&pattern[seg_start..], seg_esc, &mut scratch);
         if let std::ops::ControlFlow::Break(v) = visit(LikePart::Lit {
             bytes,
             is_leading: !saw_wc,
@@ -390,17 +375,16 @@ fn find_next_like_byte<const IGNORE_ASCII_CASE: bool>(
     from: usize,
     expected: u8,
 ) -> Option<usize> {
-    let mut i = from;
-    if IGNORE_ASCII_CASE {
-        while i < haystack.len() && !haystack[i].eq_ignore_ascii_case(&expected) {
-            i += 1;
-        }
-    } else {
-        while i < haystack.len() && haystack[i] != expected {
-            i += 1;
-        }
-    }
-    (i < haystack.len()).then_some(i)
+    haystack[from..]
+        .iter()
+        .position(|&b| {
+            if IGNORE_ASCII_CASE {
+                b.eq_ignore_ascii_case(&expected)
+            } else {
+                b == expected
+            }
+        })
+        .map(|off| from + off)
 }
 
 /// Exact non-backtracking two-pointer SQL `LIKE` matcher (`O(|haystack| * |tokens|)` worst-case
@@ -482,18 +466,13 @@ fn like_tokens_match<const IGNORE_ASCII_CASE: bool>(haystack: &[u8], tokens: &[L
     tok_idx == tokens.len()
 }
 
-struct LiteralSeg {
-    bytes: Vec<u8>,
-    plan: NeedlePlan,
-}
-
 enum CompiledLikeInner {
     /// Underscore-free `%`-separated literal segments (linear time via SIMD substring search).
     Literals {
         prefix: Option<Vec<u8>>,
         suffix: Option<Vec<u8>>,
         require_end: bool,
-        middle: Vec<LiteralSeg>,
+        middle: Vec<Vec<u8>>,
     },
     /// General two-pointer token matcher for `_`-containing patterns (ASCII and UTF-8).
     Tokens(Vec<LikeToken>),
@@ -600,18 +579,11 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
             let suffix =
                 (anchored_end && !parts.is_empty()).then(|| parts.pop().expect("non-empty"));
             let require_end = anchored_end && suffix.is_none() && parts.is_empty();
-            let middle = parts
-                .into_iter()
-                .map(|bytes| {
-                    let plan = NeedlePlan::new::<IGNORE_ASCII_CASE>(&bytes);
-                    LiteralSeg { bytes, plan }
-                })
-                .collect();
             CompiledLikeInner::Literals {
                 prefix,
                 suffix,
                 require_end,
-                middle,
+                middle: parts,
             }
         };
         Self {
@@ -645,9 +617,8 @@ impl<const IGNORE_ASCII_CASE: bool> CompiledLikeMatcher<IGNORE_ASCII_CASE> {
                     .iter()
                     .map(|seg| {
                         (
-                            PreparedSubstring::<IGNORE_ASCII_CASE>::from_plan(&seg.bytes, seg.plan)
-                                .scanner(simd),
-                            narrow(seg.bytes.len()),
+                            PreparedSubstring::<IGNORE_ASCII_CASE>::new(seg).scanner(simd),
+                            narrow(seg.len()),
                         )
                     })
                     .collect(),

@@ -434,31 +434,13 @@ impl PrefixHashMatcher {
     }
 }
 
-/// Precomputed `O(1)`-copy search plan (`second_offset`) that can be stored alongside an owned
-/// needle buffer without self-referential lifetimes.
-#[derive(Clone, Copy)]
-pub(crate) struct NeedlePlan {
-    second_offset: u64,
-}
-
-impl NeedlePlan {
-    /// Precompute the prefilter plan for `needle` (exact or ASCII case-insensitive).
-    #[inline]
-    #[must_use]
-    pub(crate) fn new<const IGNORE_ASCII_CASE: bool>(needle: &[u8]) -> Self {
-        Self {
-            second_offset: simd_second_offset::<IGNORE_ASCII_CASE>(needle),
-        }
-    }
-}
-
 /// Stack-allocated substring matcher (`O(n + m)` worst-case time via linear-budget KMP fallback).
 /// Parameterized by `IGNORE_ASCII_CASE` so exact and ASCII case-insensitive matchers share one
 /// canonical path.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedSubstring<'a, const IGNORE_ASCII_CASE: bool> {
     needle: &'a [u8],
-    plan: NeedlePlan,
+    second_offset: u64,
 }
 
 /// Exact-byte [`PreparedSubstring`] matcher.
@@ -472,15 +454,8 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
     pub(crate) fn new(needle: &'a [u8]) -> Self {
         Self {
             needle,
-            plan: NeedlePlan::new::<IGNORE_ASCII_CASE>(needle),
+            second_offset: simd_second_offset::<IGNORE_ASCII_CASE>(needle),
         }
-    }
-
-    /// Rebind a previously computed [`NeedlePlan`] to its `needle` bytes in `O(1)`.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_plan(needle: &'a [u8], plan: NeedlePlan) -> Self {
-        Self { needle, plan }
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`, reusing an
@@ -494,8 +469,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
         if self.needle.len() > haystack.len() {
             return None;
         }
-        SimdSubstringScanner::<_, IGNORE_ASCII_CASE>::from_plan(simd, self.needle, self.plan)
-            .find(haystack)
+        self.scanner(simd).find(haystack)
     }
 
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
@@ -525,7 +499,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
         self,
         simd: S,
     ) -> SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE> {
-        SimdSubstringScanner::from_plan(simd, self.needle, self.plan)
+        SimdSubstringScanner::new(simd, self.needle, self.second_offset)
     }
 }
 
@@ -621,21 +595,21 @@ impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGN
         }
     }
 
-    /// Preload SIMD search registers reusing a precomputed [`NeedlePlan`].
+    /// Preload SIMD search registers for `needle` using its chosen second-byte offset.
     #[inline(always)]
-    fn from_plan(simd: S, needle: &'a [u8], plan: NeedlePlan) -> Self {
+    fn new(simd: S, needle: &'a [u8], second_offset: u64) -> Self {
         assert!(
             !needle.is_empty(),
             "SimdSubstringScanner requires a non-empty needle"
         );
         let first = Self::normalize(needle[0]);
-        let second = Self::normalize(needle[u64_to_usize(plan.second_offset)]);
+        let second = Self::normalize(needle[u64_to_usize(second_offset)]);
         Self {
             simd,
             needle,
             first,
             second,
-            second_offset: plan.second_offset,
+            second_offset,
             v_first: u8x16::splat(simd, first),
             v_first_mask: u8x16::splat(simd, Self::case_mask(first)),
             v_second: u8x16::splat(simd, second),
@@ -1151,7 +1125,7 @@ mod tests {
 
     impl<'a, S: Simd, const IGNORE_ASCII_CASE: bool> SimdSubstringScanner<'a, S, IGNORE_ASCII_CASE> {
         fn prepare(simd: S, needle: &'a [u8]) -> Self {
-            Self::from_plan(simd, needle, NeedlePlan::new::<IGNORE_ASCII_CASE>(needle))
+            PreparedSubstring::<IGNORE_ASCII_CASE>::new(needle).scanner(simd)
         }
     }
 
