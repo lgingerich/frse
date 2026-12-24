@@ -49,10 +49,12 @@ impl PageScan<'_> {
                     && bytes_eq(&val[..prefix.len()], prefix, self.ignore_ascii_case);
                 self.fill_if(matched, out)
             }
-            PageKind::Framed(fp) if self.ignore_ascii_case => {
-                self.framed(fp).filter_starts_with::<true>(prefix, out)
-            }
-            PageKind::Framed(fp) => self.framed(fp).filter_starts_with::<false>(prefix, out),
+            PageKind::Framed(fp) if self.ignore_ascii_case => self
+                .framed(fp)
+                .filter_eq_or_starts_with::<true, true>(prefix, out),
+            PageKind::Framed(fp) => self
+                .framed(fp)
+                .filter_eq_or_starts_with::<true, false>(prefix, out),
         }
     }
 
@@ -165,32 +167,47 @@ impl FramedScan<'_> {
         Ok(true)
     }
 
-    fn filter_starts_with<const IGNORE_ASCII_CASE: bool>(
+    pub(super) fn filter_eq_or_starts_with<const IS_PREFIX: bool, const IGNORE_ASCII_CASE: bool>(
         self,
-        prefix: &[u8],
+        target: &[u8],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let Some(len_range) = LenRange::at_least(prefix.len()) else {
+        let cp = self.fp.const_prefix();
+        if !IS_PREFIX && target.is_empty() {
+            if !cp.is_empty() && !self.fp.layout.header.const_prefix_allows_empty() {
+                return Ok(());
+            }
+            return self.filter_by_len_range::<false>(LenRange::exact(0), out);
+        }
+        let Ok(target_len) = u32::try_from(target.len()) else {
             return Ok(());
+        };
+        let len_range = if IS_PREFIX {
+            LenRange::at_least_u32(target_len)
+        } else {
+            LenRange::exact(target_len)
         };
         if self
             .fp
             .row_lens()?
             .constant_value()
-            .is_some_and(|c| c < len_range.min)
+            .is_some_and(|c| !len_range.matches(c))
         {
             return Ok(());
         }
-        let cp = self.fp.const_prefix();
-        let body_prefix = if cp.is_empty() {
-            prefix
-        } else if prefix.len() <= cp.len() {
-            if bytes_eq(&cp[..prefix.len()], prefix, IGNORE_ASCII_CASE) {
-                return self.filter_nonempty_active(out);
+        let body_target = if cp.is_empty() {
+            target
+        } else if target.len() <= cp.len() {
+            if IS_PREFIX {
+                if bytes_eq(&cp[..target.len()], target, IGNORE_ASCII_CASE) {
+                    return self.filter_nonempty_active(out);
+                }
+            } else if target.len() == cp.len() && bytes_eq(target, cp, IGNORE_ASCII_CASE) {
+                return self.filter_by_len_range::<false>(LenRange::exact(target_len), out);
             }
             return Ok(());
-        } else if bytes_eq(&prefix[..cp.len()], cp, IGNORE_ASCII_CASE) {
-            &prefix[cp.len()..]
+        } else if bytes_eq(&target[..cp.len()], cp, IGNORE_ASCII_CASE) {
+            &target[cp.len()..]
         } else {
             return Ok(());
         };
@@ -204,18 +221,18 @@ impl FramedScan<'_> {
                     (symbol_table, payload),
                     plens,
                     len_range,
-                    body_prefix,
+                    body_target,
                     out,
                 );
             }
-        } else if self.filter_eq_or_prefix_direct_residual::<true, IGNORE_ASCII_CASE>(
-            len_range.min,
-            body_prefix,
+        } else if self.filter_eq_or_prefix_direct_residual::<IS_PREFIX, IGNORE_ASCII_CASE>(
+            target_len,
+            body_target,
             out,
         )? {
             return Ok(());
         }
-        self.filter_affix_fallback::<false, IGNORE_ASCII_CASE>(prefix, len_range, out)
+        self.filter_affix_fallback::<false, IGNORE_ASCII_CASE>(target, len_range, out)
     }
 
     fn filter_ends_with<const IGNORE_ASCII_CASE: bool>(

@@ -215,7 +215,7 @@ pub(super) fn scan_fixed_stride_probe_groups<const IS_LAST: bool>(
 }
 
 #[inline]
-pub(super) fn clean_radix_const_res_len(
+pub(in crate::page::filter) fn clean_radix_const_res_len(
     ctx: RadixGroupCtx<'_>,
     lens: IndexedPackedU32<'_>,
 ) -> Option<(usize, usize)> {

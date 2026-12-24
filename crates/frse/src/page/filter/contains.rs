@@ -498,28 +498,22 @@ impl FramedScan<'_> {
                             }
                             let glen = gbuf.unpack(g, lens, Some(plens));
                             let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-                            let mut bits = 0u64;
-                            for q in 0..4usize {
-                                let q_start = q * DELTA16_GROUP_SIZE;
-                                if q_start >= glen {
-                                    break;
-                                }
-                                let q_active = active & (0xFFFFu64 << q_start);
-                                if q_active == 0 {
-                                    continue;
-                                }
-                                let q_stop = ((63 - q_active.leading_zeros() as usize) + 1)
-                                    .min((q_start + DELTA16_GROUP_SIZE).min(glen));
-                                bits |= scan_delta16_nfa_quarter::<IS_U8>(
-                                    cfg,
-                                    sym_view.stream,
-                                    (&gbuf.rlens, &gbuf.plens, &tok_offsets),
-                                    (q_start, q_stop, q_active),
-                                    (state_at, &mut dirty_hi),
-                                    &mut scan_tail,
-                                );
-                            }
-                            *out_word = bits;
+                            *out_word = super::delta16::for_each_delta16_quarter(
+                                active,
+                                glen,
+                                |q_start, _, q_cand| {
+                                    let q_stop =
+                                        q_start + (u16::BITS - q_cand.leading_zeros()) as usize;
+                                    scan_delta16_nfa_quarter::<IS_U8>(
+                                        cfg,
+                                        sym_view.stream,
+                                        (&gbuf.rlens, &gbuf.plens, &tok_offsets),
+                                        (q_start, q_stop, u64::from(q_cand) << q_start),
+                                        (state_at, &mut dirty_hi),
+                                        &mut scan_tail,
+                                    )
+                                },
+                            );
                         }
                     },
                 );

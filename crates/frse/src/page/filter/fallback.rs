@@ -55,13 +55,11 @@ pub(super) struct FallbackBuffers {
     tile_offs: Vec<u32>,
     decode_scratch: FramedTileScratch,
     sparse_ids: Vec<u32>,
-    sparse_meta: Vec<(u32, u8)>,
 }
 
 impl FallbackBuffers {
     pub(super) fn clear(&mut self) {
         self.sparse_ids.clear();
-        self.sparse_meta.clear();
     }
 
     pub(super) fn shrink_oversized(&mut self) {
@@ -69,7 +67,6 @@ impl FallbackBuffers {
         shrink_if_oversized(&mut self.tile_offs);
         self.decode_scratch.shrink_oversized();
         shrink_if_oversized(&mut self.sparse_ids);
-        shrink_if_oversized(&mut self.sparse_meta);
     }
 }
 
@@ -345,15 +342,15 @@ impl FramedScan<'_> {
         )?;
         let tile_buf = &bufs.tile_buf;
         let tile_offs = &bufs.tile_offs;
-        let sparse_meta = &bufs.sparse_meta;
+        let g_base = self.scope.group_range().start;
+        let sparse_ids = &bufs.sparse_ids;
         simd.vectorize(
             #[inline(always)]
             || {
-                for (idx, &(out_idx, lane)) in sparse_meta.iter().enumerate() {
-                    let s = tile_offs[idx] as usize;
-                    let e = tile_offs[idx + 1] as usize;
+                for (idx, &row_id) in sparse_ids.iter().enumerate() {
+                    let (s, e) = (tile_offs[idx] as usize, tile_offs[idx + 1] as usize);
                     if pred(&tile_buf[s..e]) {
-                        out[out_idx as usize] |= 1u64 << lane;
+                        out[((row_id as usize) >> 6) - g_base] |= 1u64 << (row_id & 63);
                     }
                 }
             },
@@ -366,7 +363,7 @@ impl FramedScan<'_> {
     fn push_sparse_group<S: Simd>(
         self,
         simd: S,
-        (lens, g, out_idx, mut cand): (IndexedPackedU32<'_>, usize, u32, u64),
+        (lens, g, mut cand): (IndexedPackedU32<'_>, usize, u64),
         (sparse_bytes, bufs): (&mut u32, &mut FallbackBuffers),
         out: &mut [u64],
         pred: &mut impl FnMut(&[u8]) -> bool,
@@ -386,7 +383,6 @@ impl FramedScan<'_> {
                 self.flush_sparse_batch(simd, (sparse_bytes, bufs), out, pred)?;
             }
             bufs.sparse_ids.push(narrow(base_row + lane));
-            bufs.sparse_meta.push((out_idx, narrow(lane)));
             *sparse_bytes = sparse_bytes.saturating_add(rlen);
         }
         Ok(())
@@ -531,8 +527,13 @@ impl FramedScan<'_> {
                         &mut pred,
                     );
                 } else {
-                    let scfg = (lens, g, narrow(out_idx), cand);
-                    self.push_sparse_group(simd, scfg, (&mut sparse_bytes, bufs), out, &mut pred)?;
+                    self.push_sparse_group(
+                        simd,
+                        (lens, g, cand),
+                        (&mut sparse_bytes, bufs),
+                        out,
+                        &mut pred,
+                    )?;
                 }
             }
             self.flush_dense_tile(simd, sym_table, (&mut tile, bufs), out, &mut pred)?;
@@ -565,7 +566,7 @@ impl FramedScan<'_> {
                 continue;
             }
             let _ = lz_view.unpack_group_offsets(g, &mut comp_offs);
-            *out_word = eval_lanes(active, |lane| {
+            *out_word |= eval_lanes(active, |lane| {
                 eval_row(
                     lz_view,
                     comp_offs[lane]..comp_offs[lane + 1],
@@ -603,23 +604,18 @@ impl FramedScan<'_> {
             ) {
                 return false;
             }
-            if body_target.len() <= probe_len {
-                return true;
-            }
-            let need = body_target.len() + if IS_PREFIX { 0 } else { ROW_LZ_DECODE_PAD };
-            if full_buf.len() < need {
-                full_buf.resize(need, 0);
-            }
-            if IS_PREFIX {
-                let _ = lz_view.decode_span_prefix(span, &mut full_buf[..body_target.len()]);
-            } else {
-                lz_view.decode_span_padded(span, &mut full_buf, body_target.len());
-            }
-            bytes_eq(
-                &full_buf[..body_target.len()],
-                body_target,
-                IGNORE_ASCII_CASE,
-            )
+            body_target.len() <= probe_len
+                || bytes_eq(
+                    decode_row_lz_slice(
+                        lz_view,
+                        span,
+                        body_target.len(),
+                        !IS_PREFIX,
+                        &mut full_buf,
+                    ),
+                    body_target,
+                    IGNORE_ASCII_CASE,
+                )
         })
     }
 
@@ -631,15 +627,11 @@ impl FramedScan<'_> {
         out: &mut [u64],
     ) -> Result<(), FrseError> {
         let cp_len = self.fp.cp_len();
-        let lo_len = match body_lower {
-            Bound::Included(b) | Bound::Excluded(b) => b.len(),
+        let bound_len = |b: Bound<&[u8]>| match b {
+            Bound::Included(s) | Bound::Excluded(s) => s.len(),
             Bound::Unbounded => 0,
         };
-        let hi_len = match body_upper {
-            Bound::Included(b) | Bound::Excluded(b) => b.len(),
-            Bound::Unbounded => 0,
-        };
-        let max_need = lo_len.max(hi_len);
+        let max_need = bound_len(body_lower).max(bound_len(body_upper));
         let mut probe_buf = [0u8; 64];
         let mut full_buf = Vec::new();
         self.scan_direct_row_lz_groups(payload, LenRange::ANY, out, |lz_view, span, rlen| {
@@ -664,18 +656,7 @@ impl FramedScan<'_> {
                 return true;
             }
             let want = max_need.min(body_len);
-            if want == body_len {
-                if full_buf.len() < want + ROW_LZ_DECODE_PAD {
-                    full_buf.resize(want + ROW_LZ_DECODE_PAD, 0);
-                }
-                lz_view.decode_span_padded(span, &mut full_buf, want);
-            } else {
-                if full_buf.len() < want {
-                    full_buf.resize(want, 0);
-                }
-                let _ = lz_view.decode_span_prefix(span, &mut full_buf[..want]);
-            }
-            let decoded = &full_buf[..want];
+            let decoded = decode_row_lz_slice(lz_view, span, want, want == body_len, &mut full_buf);
             let lo_ok = lo_res.unwrap_or_else(|| {
                 eval_probe_bound(decoded, body_len, body_lower, true)
                     .expect("full prefix decides lo")
@@ -753,6 +734,26 @@ impl FramedScan<'_> {
             });
         }
     }
+}
+
+#[inline(always)]
+fn decode_row_lz_slice<'b>(
+    lz_view: RowLzPayloadView<'_>,
+    span: Range<usize>,
+    want: usize,
+    is_full_row: bool,
+    buf: &'b mut Vec<u8>,
+) -> &'b [u8] {
+    let need = want + if is_full_row { ROW_LZ_DECODE_PAD } else { 0 };
+    if buf.len() < need {
+        buf.resize(need, 0);
+    }
+    if is_full_row {
+        lz_view.decode_span_padded(span, buf, want);
+    } else {
+        let _ = lz_view.decode_span_prefix(span, &mut buf[..want]);
+    }
+    &buf[..want]
 }
 
 #[inline(always)]

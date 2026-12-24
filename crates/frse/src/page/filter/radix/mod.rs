@@ -9,7 +9,9 @@ mod fixed_stride;
 
 pub(in crate::page::filter) use contains::can_use_direct_radix_contains;
 use contains::unpack_direct_radix_res_lens;
-pub(in crate::page::filter) use fixed_stride::scan_fixed_stride_groups_with;
+pub(in crate::page::filter) use fixed_stride::{
+    clean_radix_const_res_len, scan_fixed_stride_groups_with,
+};
 use fixed_stride::{scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups};
 
 use std::ops::Bound;
@@ -24,7 +26,7 @@ use crate::codecs::radix::{
     eval_prefix_starts_with, eval_suffix_ends_with,
 };
 use crate::errors::FrseError;
-use crate::page::repr::{PageValidity, ParsedRadixMeta, RadixGroupCtx};
+use crate::page::repr::{ParsedRadixMeta, RadixGroupCtx};
 use crate::util::bitmap::{BITMAP_WORD_MASK, BITMAP_WORD_SHIFT, set_bit};
 use crate::util::bytes::fast_slice_eq;
 use crate::util::indexed_packed::IndexedPackedU32;
@@ -33,13 +35,6 @@ use crate::util::wire::PACKED_GROUP_SIZE;
 // ================================================================================================
 // Compressed-domain `Direct + Radix` helpers
 // ================================================================================================
-
-#[inline(always)]
-fn clean_const_len(ctx: RadixGroupCtx<'_>, lens: IndexedPackedU32<'_>) -> Option<u32> {
-    (ctx.exceptions.is_none() && matches!(ctx.validity, PageValidity::AllValid))
-        .then(|| lens.constant_value())
-        .flatten()
-}
 
 #[inline]
 pub(super) fn fill_cp_res_lens(
@@ -234,7 +229,7 @@ pub(super) fn eval_probe_lanes<const IS_LAST: bool>(
 }
 
 #[inline(always)]
-pub(in crate::page::filter) fn unpack_radix_cp_spans<'a>(
+fn unpack_radix_cp_spans<'a>(
     ctx: RadixGroupCtx<'_>,
     g: usize,
     glen: usize,
@@ -250,8 +245,6 @@ pub(in crate::page::filter) fn unpack_radix_cp_spans<'a>(
 // ================================================================================================
 // Compressed-domain `Direct + Radix` filters
 // ================================================================================================
-
-type ByteBounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
 
 impl FramedScan<'_> {
     #[inline]
@@ -275,7 +268,7 @@ impl FramedScan<'_> {
         }
     }
 
-    fn scan_direct_radix_groups(
+    pub(in crate::page::filter) fn scan_direct_radix_groups(
         self,
         (ctx, lens): (RadixGroupCtx<'_>, IndexedPackedU32<'_>),
         (len_range, all_accept): (LenRange, bool),
@@ -301,13 +294,13 @@ impl FramedScan<'_> {
             }
             if all_accept {
                 let exc_mask = ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
-                *out_word = check & !exc_mask;
+                *out_word |= check & !exc_mask;
                 continue;
             }
             let glen = (row_count - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
             let lens_ref =
                 unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-            *out_word = eval_group(check, &spans, lens_ref);
+            *out_word |= eval_group(check, &spans, lens_ref);
         }
     }
 
@@ -319,13 +312,10 @@ impl FramedScan<'_> {
         packed: &[u8],
         out: &mut [u64],
     ) {
-        if let Some(const_len) = clean_const_len(ctx, lens) {
-            if const_len != target_rlen {
+        if let Some((res_len, expected_step)) = clean_radix_const_res_len(ctx, lens) {
+            if ctx.cp_len() + crate::util::narrow::<u32, _>(res_len) != target_rlen {
                 return;
             }
-            let expected_step = ctx
-                .meta
-                .packed_len_for_clean_row((const_len - ctx.cp_len()) as usize);
             assert_eq!(
                 packed.len(),
                 expected_step,
@@ -377,12 +367,11 @@ impl FramedScan<'_> {
                     .clean_row_starts_with_case::<IGNORE_ASCII_CASE>(packed, affix)
             }
         };
-        if let Some(const_len) = clean_const_len(ctx, lens) {
+        if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
+            let const_len = ctx.cp_len() + crate::util::narrow::<u32, _>(res_len);
             if !len_range.matches(const_len) {
                 return;
             }
-            let res_len = (const_len - ctx.cp_len()) as usize;
-            let step = ctx.meta.packed_len_for_clean_row(res_len);
             scan_fixed_stride_probe_groups::<IS_LAST>(
                 self,
                 ctx,
@@ -439,116 +428,69 @@ impl FramedScan<'_> {
         })
     }
 
-    fn scan_between_direct_radix_general(
-        self,
-        (ctx, lens, probe): (RadixGroupCtx<'_>, IndexedPackedU32<'_>, &RadixByteProbe),
-        (body_lower, body_upper): ByteBounds<'_>,
-        (empty_matches, exact_cp_matches): (bool, bool),
-        out: &mut [u64],
-    ) {
-        let cp_len = self.fp.cp_len();
-        let (all_reject, all_accept) = (probe.is_all_reject(), probe.is_all_accept());
-        if all_reject && !empty_matches && !exact_cp_matches {
-            return;
-        }
-        let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
-        let mut res_lens = [0u32; PACKED_GROUP_SIZE];
-        let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
-        for (g, out_word) in self.groups(out) {
-            let mut cand = self.active_word(g);
-            if cand == 0 {
-                continue;
-            }
-            let glen = lens.unpack_group(g, &mut rlen_buf);
-            let exc_mask = if all_accept {
-                ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g))
-            } else {
-                0u64
-            };
-            let (mut bits, mut check) = (0u64, 0u64);
-            while cand != 0 {
-                let lane = cand.trailing_zeros() as usize;
-                cand &= cand - 1;
-                let rlen = rlen_buf[lane];
-                if rlen == 0 {
-                    bits |= u64::from(empty_matches) << lane;
-                } else if cp_len > 0 && rlen == cp_len {
-                    bits |= u64::from(exact_cp_matches) << lane;
-                } else if all_accept {
-                    bits |= u64::from(((exc_mask >> lane) & 1) == 0) << lane;
-                } else if !all_reject {
-                    check |= 1u64 << lane;
-                }
-            }
-            if check != 0 {
-                let lens_ref =
-                    unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-                bits |= eval_probe_lanes::<false>(
-                    ctx,
-                    probe,
-                    &spans,
-                    lens_ref,
-                    check,
-                    |packed, rlen| {
-                        radix_clean_matches_bounds(ctx.meta, packed, rlen, body_lower, body_upper)
-                    },
-                );
-            }
-            *out_word = bits;
-        }
-    }
-
     pub(in crate::page::filter) fn filter_between_direct_radix(
         self,
         (body_lower, body_upper): (Bound<&[u8]>, Bound<&[u8]>),
         (empty_matches, exact_cp_matches): (bool, bool),
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let lens = self.fp.row_lens()?;
         let cp_len = self.fp.cp_len();
+        if empty_matches {
+            self.filter_by_len_range::<false>(LenRange::exact(0), out)?;
+        }
+        if exact_cp_matches {
+            self.filter_by_len_range::<false>(LenRange::exact(cp_len), out)?;
+        }
+        let Some(body_range) = LenRange::at_least(cp_len as usize + 1) else {
+            return Ok(());
+        };
+        let lens = self.fp.row_lens()?;
+        if lens
+            .constant_value()
+            .is_some_and(|c| !body_range.matches(c))
+        {
+            return Ok(());
+        }
         self.fp.with_radix_ctx(|ctx| {
-            let build_probe = || {
-                build_radix_first_probe(ctx.meta, |p, ex, sl| {
-                    eval_prefix_between(p, ex, sl, body_lower, body_upper)
-                })
-            };
-            if let Some(const_len) = clean_const_len(ctx, lens) {
-                if const_len == 0 || (cp_len > 0 && const_len == cp_len) {
-                    if if const_len == 0 {
-                        empty_matches
-                    } else {
-                        exact_cp_matches
-                    } {
-                        self.fill_all_active(out);
-                    }
-                    return;
-                }
-                if const_len > cp_len {
-                    let res_len = (const_len - cp_len) as usize;
-                    let step = ctx.meta.packed_len_for_clean_row(res_len);
-                    let probe = build_probe();
-                    scan_fixed_stride_probe_groups::<false>(
-                        self,
-                        ctx,
-                        &probe,
-                        (step, res_len),
-                        out,
-                        |packed| {
-                            radix_clean_matches_bounds(
-                                ctx.meta, packed, res_len, body_lower, body_upper,
-                            )
-                        },
-                    );
-                    return;
-                }
+            let probe = build_radix_first_probe(ctx.meta, |p, ex, sl| {
+                eval_prefix_between(p, ex, sl, body_lower, body_upper)
+            });
+            if let Some((res_len, step)) = clean_radix_const_res_len(ctx, lens) {
+                scan_fixed_stride_probe_groups::<false>(
+                    self,
+                    ctx,
+                    &probe,
+                    (step, res_len),
+                    out,
+                    |packed| {
+                        radix_clean_matches_bounds(
+                            ctx.meta, packed, res_len, body_lower, body_upper,
+                        )
+                    },
+                );
+                return;
             }
-            let probe = build_probe();
-            self.scan_between_direct_radix_general(
-                (ctx, lens, &probe),
-                (body_lower, body_upper),
-                (empty_matches, exact_cp_matches),
-                out,
-            );
+            if !probe.is_all_reject() {
+                self.scan_direct_radix_groups(
+                    (ctx, lens),
+                    (body_range, probe.is_all_accept()),
+                    out,
+                    |check, spans, lens_ref| {
+                        eval_probe_lanes::<false>(
+                            ctx,
+                            &probe,
+                            spans,
+                            lens_ref,
+                            check,
+                            |packed, rlen| {
+                                radix_clean_matches_bounds(
+                                    ctx.meta, packed, rlen, body_lower, body_upper,
+                                )
+                            },
+                        )
+                    },
+                );
+            }
             self.patch_page_exceptions(ctx.exceptions, out, |raw| {
                 matches_bounds(raw, body_lower, body_upper)
             });
