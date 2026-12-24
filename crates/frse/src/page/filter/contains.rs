@@ -317,7 +317,7 @@ impl FramedScan<'_> {
     ) -> NfaOutcome {
         let cp = self.fp.const_prefix();
         let is_exact = cand.is_none();
-        if self.active_rows_capped(1) == 0
+        if self.scope.active_rows_capped(1) == 0
             || (table.has_present_bytes() && !symbol_table_covers_needle(table, cp, needle, CI))
         {
             return NfaOutcome::Done;
@@ -533,7 +533,7 @@ impl FramedScan<'_> {
         let bytes_per_symbol = if window_len <= 2 { 96 } else { 16 };
         let min_active_bytes = usize::from(table.symbol_count()).saturating_mul(bytes_per_symbol);
         let nfa_min_rows = min_active_bytes.div_ceil(avg_row_len).max(4);
-        self.active_rows_capped(nfa_min_rows) >= nfa_min_rows
+        self.scope.active_rows_capped(nfa_min_rows) >= nfa_min_rows
     }
 
     fn run_direct_nfa_group_loop(

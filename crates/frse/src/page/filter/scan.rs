@@ -669,26 +669,6 @@ impl<'a> FramedScan<'a> {
     }
 
     #[inline(always)]
-    pub(super) const fn start_word(self) -> usize {
-        self.scope.start_word()
-    }
-
-    #[inline(always)]
-    pub(super) const fn row_range(self) -> (u32, u32) {
-        (self.scope.start, self.scope.end)
-    }
-
-    #[inline(always)]
-    pub(super) fn max_active_rows(self) -> usize {
-        self.scope.max_active_rows()
-    }
-
-    #[inline(always)]
-    pub(super) fn active_rows_capped(self, limit: usize) -> usize {
-        self.scope.active_rows_capped(limit)
-    }
-
-    #[inline(always)]
     pub(super) fn groups(self, out: &mut [u64]) -> impl Iterator<Item = (usize, &mut u64)> {
         self.scope.group_range().zip(out.iter_mut())
     }
@@ -802,7 +782,7 @@ impl<'a> FramedScan<'a> {
             unreachable!("run_symbol_verdict_query requires ResidualLayout::Symbol");
         };
         let sym_view = self.fp.symbol_view(payload)?;
-        let max_active = self.max_active_rows();
+        let max_active = self.scope.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
             let stream = sym_view.stream;
             if let Some(needle) = lex_needle {

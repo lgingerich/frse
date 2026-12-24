@@ -257,8 +257,8 @@ impl FramedScan<'_> {
         let Some(ex) = exceptions else {
             return;
         };
-        let (start_row, end_row) = self.row_range();
-        let base_row = self.start_word() << BITMAP_WORD_SHIFT;
+        let (start_row, end_row) = (self.scope.start, self.scope.end);
+        let base_row = self.scope.start_word() << BITMAP_WORD_SHIFT;
         for (row_idx, raw) in ex.iter_range(start_row, end_row) {
             let word_idx = row_idx >> BITMAP_WORD_SHIFT;
             let lane = row_idx & BITMAP_WORD_MASK;

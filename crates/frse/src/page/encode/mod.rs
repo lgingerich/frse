@@ -30,9 +30,8 @@ use estimate::estimate_source;
 use inspect::AnchorSample;
 use plan::{BlockPlan, WholeDictionaryCandidate, plan_block_for_encode};
 use residual::{
-    CachedSymbolTable, DeferredRadix, EmittedResidual, FastResidual, PendingSymbolCache,
-    RadixBudget, RawResidualSpec, SymbolEmitCtx, emit_fast_residual_into, emit_or_defer_radix_step,
-    emit_raw_into,
+    CachedSymbolTable, DeferredRadix, EmittedResidual, FastResidual, RadixBudget, RawResidualSpec,
+    SymbolEmitCtx, emit_fast_residual_into, emit_or_defer_radix_step, emit_raw_into,
 };
 use scratch::PageEncodeScratch;
 #[cfg(test)]
@@ -241,6 +240,13 @@ impl Default for FrseEncoder {
 macro_rules! dispatch_encode_input {
     ($input:expr, |$rows_source:ident| $body:expr) => {{
         let input = $input;
+        macro_rules! run_flat {
+            ($data:expr, $offsets:expr) => {{
+                let $rows_source =
+                    FlatRows::new_at($data, $offsets, input.validity, input.validity_bit_offset)?;
+                $body
+            }};
+        }
         match input.source {
             EncodeSource::Slices(rows) => {
                 let $rows_source =
@@ -248,21 +254,9 @@ macro_rules! dispatch_encode_input {
                 $body
             }
             EncodeSource::Offsets { data, byte_offsets } => match byte_offsets {
-                OffsetSlice::I32(offsets) => {
-                    let $rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    $body
-                }
-                OffsetSlice::U32(offsets) => {
-                    let $rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    $body
-                }
-                OffsetSlice::I64(offsets) => {
-                    let $rows_source =
-                        FlatRows::new_at(data, offsets, input.validity, input.validity_bit_offset)?;
-                    $body
-                }
+                OffsetSlice::I32(offsets) => run_flat!(data, offsets),
+                OffsetSlice::U32(offsets) => run_flat!(data, offsets),
+                OffsetSlice::I64(offsets) => run_flat!(data, offsets),
             },
             EncodeSource::Views { views, buffers } => {
                 let $rows_source =
@@ -604,43 +598,32 @@ impl FramedEmitCtx<'_, '_> {
             cp_len: narrow(cp.len()),
             prefix_lens: Some(prefix_lens),
         };
-        let em = self.emit_delta16_residuals_into(&view, cp.len(), raw, builder)?;
+        let em = if total_residual_bytes == 0 {
+            if cp.is_empty() {
+                EmittedResidual::EMPTY
+            } else {
+                emit_raw_into(&view, 0, raw.group_offsets, builder)?
+            }
+        } else {
+            let deferred_radix = if self.config.allow_radix() {
+                match emit_fast_residual_into(&view, None, raw, builder)? {
+                    FastResidual::Emitted(emitted) => {
+                        if !cp.is_empty() {
+                            builder.push_section(SLOT_CONST_PREFIX, cp)?;
+                        }
+                        return Ok((emitted, (!cp.is_empty()).then_some(allows_empty)));
+                    }
+                    FastResidual::Deferred(candidate) => candidate,
+                }
+            } else {
+                None
+            };
+            self.emit_framed_residuals_into(&view, raw, false, deferred_radix, builder)?
+        };
         if !cp.is_empty() {
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
         }
         Ok((em, (!cp.is_empty()).then_some(allows_empty)))
-    }
-
-    #[inline(never)]
-    fn emit_delta16_residuals_into<'a>(
-        &mut self,
-        residual_view: &StrippedRows<'a, '_>,
-        cp_len: usize,
-        raw: RawResidualSpec,
-        builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<EmittedResidual, FrseError> {
-        let total_res = u64_to_usize(raw.total_bytes);
-        if total_res == 0 {
-            return if cp_len > 0 {
-                emit_raw_into(residual_view, 0, raw.group_offsets, builder)
-            } else {
-                Ok(EmittedResidual::new(ResidualMode::Empty, false, true))
-            };
-        }
-        let deferred_radix = if self.config.allow_radix() {
-            match emit_fast_residual_into(residual_view, None, raw, builder)? {
-                FastResidual::Emitted(emitted) => return Ok(emitted),
-                FastResidual::Deferred(candidate) => candidate,
-            }
-        } else {
-            None
-        };
-        let (emitted, pending) =
-            self.emit_framed_residuals_into(residual_view, raw, false, deferred_radix, builder)?;
-        if let (Some(pending), Some(slot)) = (pending, self.symbol_cache.as_deref_mut()) {
-            pending.commit(slot, builder.buf());
-        }
-        Ok(emitted)
     }
 
     #[inline(never)]
@@ -676,7 +659,7 @@ impl FramedEmitCtx<'_, '_> {
         };
 
         let mine_lp = self.config.allow_long_prefix();
-        let (mut em, pending, used_cp) = if standard {
+        let (mut em, used_cp) = if standard {
             let stripped = StrippedRows {
                 rows,
                 cp_len: narrow(cp.len()),
@@ -686,24 +669,22 @@ impl FramedEmitCtx<'_, '_> {
                 total_bytes: body_bytes as u64,
                 group_offsets: raw_group_offsets,
             };
-            let (em, pending) =
+            let em =
                 self.emit_framed_residuals_into(&stripped, raw, mine_lp, deferred_radix, builder)?;
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
-            (em, pending, Some(allows_empty))
+            (em, Some(allows_empty))
         } else {
             let raw = RawResidualSpec {
                 total_bytes: total_raw_bytes as u64,
                 group_offsets: false,
             };
-            let (em, pending) =
-                self.emit_framed_residuals_into(rows, raw, mine_lp, deferred_radix, builder)?;
-            (em, pending, None)
+            (
+                self.emit_framed_residuals_into(rows, raw, mine_lp, deferred_radix, builder)?,
+                None,
+            )
         };
         if used_cp.is_some() {
             em.all_ascii &= cp.is_ascii();
-        }
-        if let (Some(pending), Some(slot)) = (pending, self.symbol_cache.as_deref_mut()) {
-            pending.commit(slot, builder.buf());
         }
         Ok((em, used_cp))
     }
@@ -716,12 +697,9 @@ impl FramedEmitCtx<'_, '_> {
         mine_long_prefixes: bool,
         deferred_radix: Option<DeferredRadix>,
         builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
+    ) -> Result<EmittedResidual, FrseError> {
         if raw.total_bytes == 0 {
-            return Ok((
-                emit_raw_into(residuals, 0, raw.group_offsets, builder)?,
-                None,
-            ));
+            return emit_raw_into(residuals, 0, raw.group_offsets, builder);
         }
         let mut sym_ctx = SymbolEmitCtx {
             config: self.config,
@@ -881,19 +859,15 @@ fn encode_whole_dictionary_into<'a>(
     out: &mut Vec<u8>,
 ) -> Result<bool, FrseError> {
     let row_count = rows.len();
-    let Some(dedup) = deduplicate_whole_dictionary_rows(rows) else {
+    let Some((anchor_data, anchor_offsets, ids, total_raw)) =
+        deduplicate_whole_dictionary_rows(rows)
+    else {
         return Ok(false);
     };
-    if dedup.total_raw == 0 {
+    if total_raw == 0 {
         finish_zero_payload_appending(rows, config, 0, out)?;
         return Ok(true);
     }
-    let SortedWholeDictionaryAnchors {
-        anchor_data,
-        anchor_offsets,
-        ids,
-        total_raw,
-    } = dedup.sort_and_materialize();
     let distinct = anchor_offsets.len() - 1;
     let stored_nulls = if config.store_validity() {
         rows.null_count()
@@ -1274,73 +1248,47 @@ fn detect_exact_const_prefix<'a>(
     }
 }
 
-struct WholeDictionaryDedup<'a> {
-    unique_rows: Vec<&'a [u8]>,
-    unique_bytes: u32,
-    ids: Vec<u32>,
+fn sort_and_materialize_anchors(
+    unique_rows: &[&[u8]],
+    unique_bytes: usize,
+    mut ids: Vec<u32>,
     total_raw: u32,
-}
-
-struct SortedWholeDictionaryAnchors {
-    anchor_data: Vec<u8>,
-    anchor_offsets: Vec<u32>,
-    ids: Vec<u32>,
-    total_raw: u32,
-}
-
-impl<'a> WholeDictionaryDedup<'a> {
-    /// Sort deduplicated `WholeDictionary` anchors in strict unsigned byte lexicographic order,
-    /// remap `ids`, and materialize `anchor_data`.
-    fn sort_and_materialize(mut self) -> SortedWholeDictionaryAnchors {
-        let distinct = self.unique_rows.len();
-        let unique_bytes = self.unique_bytes as usize;
-        let already_sorted = self.unique_rows.windows(2).all(|pair| pair[0] < pair[1]);
-
-        let mut anchor_data = Vec::with_capacity(unique_bytes + DECODE_BUFFER_PADDING as usize);
-        let mut anchor_offsets = Vec::with_capacity(distinct + 1);
-        anchor_offsets.push(0u32);
-        let mut push_anchor = |slice: &[u8]| {
-            anchor_data.extend_from_slice(slice);
-            anchor_offsets.push(narrow(anchor_data.len()));
-        };
-
-        if already_sorted {
-            for &slice in &self.unique_rows {
-                push_anchor(slice);
-            }
-        } else {
-            let mut order: Vec<u32> = (0..narrow::<u32, _>(distinct)).collect();
-            order.sort_unstable_by(|&l, &r| {
-                self.unique_rows[l as usize].cmp(self.unique_rows[r as usize])
-            });
-            let mut remap = vec![0u32; distinct];
-            for (new_id, &old_id) in order.iter().enumerate() {
-                remap[old_id as usize] = narrow(new_id);
-                push_anchor(self.unique_rows[old_id as usize]);
-            }
-            for row_anchor_id in &mut self.ids {
-                *row_anchor_id = remap[*row_anchor_id as usize];
-            }
+) -> (Vec<u8>, Vec<u32>, Vec<u32>, u32) {
+    let distinct = unique_rows.len();
+    let mut anchor_data = Vec::with_capacity(unique_bytes + DECODE_BUFFER_PADDING as usize);
+    let mut anchor_offsets = Vec::with_capacity(distinct + 1);
+    anchor_offsets.push(0u32);
+    let mut push_anchor = |slice: &[u8]| {
+        anchor_data.extend_from_slice(slice);
+        anchor_offsets.push(narrow(anchor_data.len()));
+    };
+    if unique_rows.windows(2).all(|pair| pair[0] < pair[1]) {
+        for &slice in unique_rows {
+            push_anchor(slice);
         }
-
-        assert_eq!(
-            anchor_data.len(),
-            unique_bytes,
-            "materializing anchors copies every unique anchor byte once"
-        );
-        assert_eq!(
-            anchor_offsets.len(),
-            distinct + 1,
-            "one offset per anchor plus the end"
-        );
-
-        SortedWholeDictionaryAnchors {
-            anchor_data,
-            anchor_offsets,
-            ids: self.ids,
-            total_raw: self.total_raw,
+    } else {
+        let mut order: Vec<u32> = (0..narrow::<u32, _>(distinct)).collect();
+        order.sort_unstable_by(|&l, &r| unique_rows[l as usize].cmp(unique_rows[r as usize]));
+        let mut remap = vec![0u32; distinct];
+        for (new_id, &old_id) in order.iter().enumerate() {
+            remap[old_id as usize] = narrow(new_id);
+            push_anchor(unique_rows[old_id as usize]);
+        }
+        for row_anchor_id in &mut ids {
+            *row_anchor_id = remap[*row_anchor_id as usize];
         }
     }
+    assert_eq!(
+        anchor_data.len(),
+        unique_bytes,
+        "materializing anchors copies every unique anchor byte once"
+    );
+    assert_eq!(
+        anchor_offsets.len(),
+        distinct + 1,
+        "one offset per anchor plus the end"
+    );
+    (anchor_data, anchor_offsets, ids, total_raw)
 }
 
 /// True iff the lower bound on `WholeDictionary` wire bytes (`unique_bytes` + bit-packed IDs
@@ -1380,9 +1328,9 @@ fn whole_dict_over_budget(
             ))
 }
 
-fn deduplicate_whole_dictionary_rows<'a>(
-    rows: &dyn RowSource<'a>,
-) -> Option<WholeDictionaryDedup<'a>> {
+type WholeDictRows = (Vec<u8>, Vec<u32>, Vec<u32>, u32);
+
+fn deduplicate_whole_dictionary_rows<'a>(rows: &dyn RowSource<'a>) -> Option<WholeDictRows> {
     let row_count = rows.len();
     let cap = row_count.min(512);
     let mut table: HashMap<&'a [u8], u32, FastBytesBuildHasher> =
@@ -1442,12 +1390,18 @@ fn deduplicate_whole_dictionary_rows<'a>(
     let rejects = aborted.is_break()
         || whole_dictionary_exceeds_raw(seen_valid, unique_rows.len(), unique_bytes, total)
         || (unique_rows.len() * 2 > seen_valid && unique_bytes * 4 > total * 3);
-    (!rejects).then(|| WholeDictionaryDedup {
-        unique_rows,
-        unique_bytes: narrow(unique_bytes),
+    if rejects {
+        return None;
+    }
+    if total_raw == 0 {
+        return Some((Vec::new(), Vec::new(), Vec::new(), 0));
+    }
+    Some(sort_and_materialize_anchors(
+        &unique_rows,
+        unique_bytes,
         ids,
         total_raw,
-    })
+    ))
 }
 
 /// [`encode_delta16_prefix_lens`] result.

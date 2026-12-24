@@ -221,7 +221,7 @@ impl FramedScan<'_> {
         let sym_view = self.fp.symbol_view(payload)?;
         let set = NeedleSet::<IGNORE_ASCII_CASE>::new(body_needles);
         let heads = NeedleAffixes::heads::<IGNORE_ASCII_CASE>(body_needles);
-        let max_active = self.max_active_rows();
+        let max_active = self.scope.max_active_rows();
         self.fp.with_symbol_table(symbol_table, |table| {
             let use_verdicts = should_build_symbol_verdicts(max_active, table.symbol_count());
             with_query_scratch(

@@ -378,7 +378,11 @@ impl BpeWorkspace {
         if reload {
             self.load_active(short2);
         }
-        let lp = PrefixHashMatcher::from_table(&self.active.lp_offsets, &self.active.lp_bytes);
+        let lp_get = |i: usize| {
+            &self.active.lp_bytes
+                [self.active.lp_offsets[i] as usize..self.active.lp_offsets[i + 1] as usize]
+        };
+        let lp = PrefixHashMatcher::build(self.active.lp_offsets.len().saturating_sub(1), lp_get);
         let lut = short2.lut();
         samples
             .iter()
@@ -386,8 +390,7 @@ impl BpeWorkspace {
             .map(|(&row, &head)| {
                 let (lp_tok, body) = if head
                     && !lp.is_empty()
-                    && let Some((plen, _)) =
-                        lp.match_table(row, &self.active.lp_offsets, &self.active.lp_bytes)
+                    && let Some((plen, _)) = lp.match_row(row, lp_get)
                 {
                     (1usize, &row[plen..])
                 } else {

@@ -276,14 +276,12 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
 /// Check a source's row count against [`BLOCK_ROWS_MAX`] and convert it to `u32` once, here at
 /// the encode boundary.
 fn checked_row_count(row_count: usize) -> Result<u32, FrseError> {
-    const LIMIT_EXCEEDED: FrseError = FrseError::LimitExceeded {
-        detail: "block row count exceeds BLOCK_ROWS_MAX",
-    };
-    let row_count = u32::try_from(row_count).map_err(|_| LIMIT_EXCEEDED)?;
-    if u64::from(row_count) > u64::from(BLOCK_ROWS_MAX) {
-        return Err(LIMIT_EXCEEDED);
-    }
-    Ok(row_count)
+    u32::try_from(row_count)
+        .ok()
+        .filter(|&n| u64::from(n) <= u64::from(BLOCK_ROWS_MAX))
+        .ok_or(FrseError::LimitExceeded {
+            detail: "block row count exceeds BLOCK_ROWS_MAX",
+        })
 }
 
 /// Add one valid row's `row_len` to the block's running `total_bytes`, rejecting a row or a block
@@ -298,12 +296,11 @@ fn add_row_len(total_bytes: u64, row_len: usize) -> Result<u64, FrseError> {
     }
     // Cannot overflow: both terms are at most `bytes_max` (a `u32`).
     let new_total = total_bytes + row_len as u64;
-    if new_total > bytes_max {
-        return Err(FrseError::LimitExceeded {
+    (new_total <= bytes_max)
+        .then_some(new_total)
+        .ok_or(FrseError::LimitExceeded {
             detail: "block uncompressed size exceeds BLOCK_UNCOMPRESSED_BYTES_MAX",
-        });
-    }
-    Ok(new_total)
+        })
 }
 
 /// Post-conditions every row source constructor establishes: the block fits the byte limit, the
@@ -640,6 +637,16 @@ fn validate_flat_offsets<O: ColumnOffset>(
 /// Maximum byte length stored inline in a 16-byte German-string view (`len <= 12`).
 const VIEW_INLINE_LEN_MAX: usize = 12;
 
+/// Read a little-endian `u32` field from a 16-byte German-string view as `usize`.
+#[inline(always)]
+fn view_u32(view: &[u8; 16], off: usize) -> usize {
+    u32::from_le_bytes(
+        *view[off..]
+            .first_chunk::<4>()
+            .expect("view field in bounds"),
+    ) as usize
+}
+
 /// Zero-copy 16-byte German-string view row source (Apache Arrow / Vortex / DuckDB layout) with
 /// validated buffer bounds and canonical nullability.
 pub(crate) struct ViewRows<'a> {
@@ -666,25 +673,19 @@ impl<'a> ViewRows<'a> {
             if !is_valid_bit(validity_ref, row_index) {
                 continue;
             }
-            let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
+            let len = view_u32(view, 0);
             if len > VIEW_INLINE_LEN_MAX {
-                let buf_idx = u32::from_le_bytes([view[8], view[9], view[10], view[11]]) as usize;
-                let offset = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
-                let Some(buf) = buffers.get(buf_idx) else {
-                    return Err(FrseError::InvalidInput {
+                let buf = buffers
+                    .get(view_u32(view, 8))
+                    .ok_or(FrseError::InvalidInput {
                         detail: "view buffer_index out of bounds",
-                    });
-                };
-                let Some(end) = offset.checked_add(len) else {
-                    return Err(FrseError::InvalidInput {
+                    })?;
+                let end = view_u32(view, 12)
+                    .checked_add(len)
+                    .ok_or(FrseError::InvalidInput {
                         detail: "view offset + length overflows",
-                    });
-                };
-                if end > buf.len() {
-                    return Err(FrseError::InvalidInput {
-                        detail: "view range exceeds data buffer length",
-                    });
-                }
+                    })?;
+                FrseError::ensure_input(end <= buf.len(), "view range exceeds data buffer length")?;
             }
             total_bytes = add_row_len(total_bytes, len)?;
         }
@@ -702,13 +703,12 @@ impl<'a> ViewRows<'a> {
 /// Decode one already-validated 16-byte German-string view to its borrowed byte slice.
 #[inline(always)]
 fn decode_validated_view<'a>(view: &'a [u8; 16], buffers: &'a [&'a [u8]]) -> &'a [u8] {
-    let len = u32::from_le_bytes([view[0], view[1], view[2], view[3]]) as usize;
+    let len = view_u32(view, 0);
     if len <= VIEW_INLINE_LEN_MAX {
         &view[4..4 + len]
     } else {
-        let buf_idx = u32::from_le_bytes([view[8], view[9], view[10], view[11]]) as usize;
-        let offset = u32::from_le_bytes([view[12], view[13], view[14], view[15]]) as usize;
-        &buffers[buf_idx][offset..offset + len]
+        let offset = view_u32(view, 12);
+        &buffers[view_u32(view, 8)][offset..offset + len]
     }
 }
 

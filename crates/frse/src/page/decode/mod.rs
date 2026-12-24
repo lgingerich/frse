@@ -793,12 +793,18 @@ impl<'a> PageDecoder<'a> {
         output: &mut Vec<u8>,
     ) -> Result<bool, FrseError> {
         FrseError::check_ids(row_ids, self.page.row_count())?;
-        pack_validity_with(self.page.page_validity(), row_ids.len(), output, |packer| {
-            for &id in row_ids {
-                packer.push(id as usize);
-            }
-            Ok(())
-        })
+        pack_validity_with(
+            self.page.page_validity(),
+            row_ids.len(),
+            output,
+            |v, out| {
+                let (mut idx, mut any_null) = (0usize, false);
+                for &id in row_ids {
+                    push_validity_bit(v, out, &mut idx, &mut any_null, id as usize);
+                }
+                Ok(any_null)
+            },
+        )
     }
 
     /// Gather the LSB-first validity bitmap for rows selected by `selection_mask` into `output`.
@@ -816,11 +822,13 @@ impl<'a> PageDecoder<'a> {
             self.page.page_validity(),
             selected_count,
             output,
-            |packer| {
+            |v, out| {
+                let (mut out_idx, mut any_null) = (0usize, false);
                 for_each_mask_bit(selection_mask, row_count, |idx| {
-                    packer.push(idx);
+                    push_validity_bit(v, out, &mut out_idx, &mut any_null, idx);
                     Ok(())
-                })
+                })?;
+                Ok(any_null)
             },
         )
     }
@@ -835,29 +843,10 @@ impl<'a> PageDecoder<'a> {
         }
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
-                let dict_count = wd.dict_count() as usize;
-                let ids_view = wd.ids_view()?;
-                let dict_lens_view = wd.dict_row_lens()?;
-                let range_len = (range.end - range.start) as usize;
-                let mut dict_lens = Vec::new();
-                let use_table = range_len >= (dict_count / 2).max(16);
-                if use_table {
-                    dict_lens.reserve(dict_count);
-                    for_each_packed_range_chunk(dict_lens_view, 0..dict_count, |chunk| {
-                        dict_lens.extend_from_slice(chunk);
-                    });
-                }
                 let mut total = 0usize;
-                ids_view.for_each_range_chunk(range.start as usize..range.end as usize, |chunk| {
-                    for &id in chunk {
-                        let entry_len = if use_table {
-                            dict_lens[id as usize]
-                        } else {
-                            dict_lens_view.value_at(id as usize)
-                        };
-                        total += entry_len as usize;
-                    }
-                });
+                wd.for_each_row_len_in_range(range.start as usize..range.end as usize, |len| {
+                    total += len as usize;
+                })?;
                 Ok(total)
             }
             PageKind::Constant(c) => constant_range_byte_len(c, range),
@@ -1445,32 +1434,28 @@ enum MaskRangePlan<'a> {
     Sparse(Vec<u32>),
 }
 
-struct ValidityPacker<'a> {
-    validity: PageValidity<'a>,
-    output: &'a mut [u8],
-    out_idx: u64,
-    any_null: bool,
-}
-
-impl ValidityPacker<'_> {
-    #[inline(always)]
-    fn push(&mut self, row_idx: usize) {
-        let idx = u64_to_usize(self.out_idx);
-        if self.validity.is_valid(row_idx) {
-            self.output[idx >> BYTE_SHIFT] |= 1u8 << (idx & BYTE_BIT_MASK);
-        } else {
-            self.any_null = true;
-        }
-        self.out_idx += 1;
+#[inline(always)]
+fn push_validity_bit(
+    validity: PageValidity<'_>,
+    out: &mut [u8],
+    out_idx: &mut usize,
+    any_null: &mut bool,
+    row_idx: usize,
+) {
+    if validity.is_valid(row_idx) {
+        out[*out_idx >> BYTE_SHIFT] |= 1u8 << (*out_idx & BYTE_BIT_MASK);
+    } else {
+        *any_null = true;
     }
+    *out_idx += 1;
 }
 
 #[inline]
-fn pack_validity_with<'a>(
-    validity: PageValidity<'a>,
+fn pack_validity_with(
+    validity: PageValidity<'_>,
     count: usize,
     output: &mut Vec<u8>,
-    visit_rows: impl FnOnce(&mut ValidityPacker<'_>) -> Result<(), FrseError>,
+    fill: impl FnOnce(PageValidity<'_>, &mut [u8]) -> Result<bool, FrseError>,
 ) -> Result<bool, FrseError> {
     output.clear();
     if count == 0 || matches!(validity, PageValidity::AllValid) {
@@ -1480,14 +1465,7 @@ fn pack_validity_with<'a>(
     if matches!(validity, PageValidity::AllNull) {
         return Ok(true);
     }
-    let mut packer = ValidityPacker {
-        validity,
-        output: output.as_mut_slice(),
-        out_idx: 0,
-        any_null: false,
-    };
-    visit_rows(&mut packer)?;
-    let any_null = packer.any_null;
+    let any_null = fill(validity, output.as_mut_slice())?;
     if !any_null {
         output.clear();
     }

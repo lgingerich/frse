@@ -39,12 +39,10 @@ pub(crate) const fn word_tail_mask(count: usize) -> u64 {
         count <= BITMAP_WORD_BITS,
         "a word tail covers at most one word"
     );
-    if count == BITMAP_WORD_BITS {
-        u64::MAX
-    } else if count == 0 {
+    if count == 0 {
         0
     } else {
-        (1u64 << count) - 1
+        u64::MAX >> (BITMAP_WORD_BITS - count)
     }
 }
 
@@ -163,20 +161,11 @@ pub(crate) fn validity_word_raw(validity_bytes: &[u8], word_index: usize) -> u64
 /// Return the `word_index`-th 64-bit validity word (`1` = valid, `0` = NULL or past `row_count`).
 #[inline(always)]
 pub(crate) fn validity_word(validity: Option<&[u8]>, word_index: usize, row_count: usize) -> u64 {
-    let base_row = word_index * BITMAP_WORD_BITS;
-    if base_row >= row_count {
-        return 0;
-    }
-    let remaining = row_count - base_row;
-    let mask = if remaining >= BITMAP_WORD_BITS {
-        u64::MAX
-    } else {
-        word_tail_mask(remaining)
-    };
     match validity {
-        None => mask,
-        Some(validity_bytes) => validity_word_raw(validity_bytes, word_index) & mask,
+        None => ValidityBits::AllValid,
+        Some(bm) => ValidityBits::Bitmap(bm),
     }
+    .word(word_index, row_count)
 }
 
 /// Zero-copy `O(1)` view over a per-64-row block-folded validity section (`FLAG_FOLDED_VALIDITY`).
@@ -360,16 +349,6 @@ impl<'a> FoldedValidityView<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn word(self, word_index: usize, row_count: usize) -> u64 {
-        let base_row = word_index * BITMAP_WORD_BITS;
-        if base_row >= row_count {
-            return 0;
-        }
-        let mask = word_tail_mask((row_count - base_row).min(BITMAP_WORD_BITS));
-        self.word_in_range(word_index) & mask
-    }
-
-    #[inline(always)]
     pub(crate) fn is_valid(self, row_idx: usize) -> bool {
         ((self.word_in_range(row_idx >> BITMAP_WORD_SHIFT) >> (row_idx & BITMAP_WORD_MASK)) & 1)
             != 0
@@ -517,12 +496,12 @@ impl ValidityBits<'_> {
 
     #[inline(always)]
     pub(crate) fn word(self, word_index: usize, row_count: usize) -> u64 {
-        match self {
-            Self::AllValid => validity_word(None, word_index, row_count),
-            Self::AllNull => 0,
-            Self::Bitmap(bitmap) => validity_word(Some(bitmap), word_index, row_count),
-            Self::Folded(fv) => fv.word(word_index, row_count),
+        let base_row = word_index * BITMAP_WORD_BITS;
+        if base_row >= row_count || matches!(self, Self::AllNull) {
+            return 0;
         }
+        self.word_in_range(word_index)
+            & word_tail_mask((row_count - base_row).min(BITMAP_WORD_BITS))
     }
 
     /// 64-bit validity word for an in-range group `word_index` (`word_index * 64 < end <= row_count`).
@@ -716,15 +695,15 @@ pub(super) fn normalize_validity_at(
 }
 
 fn popcount_bytes(bytes: &[u8]) -> u64 {
-    let mut ones = 0u64;
     let (words, remainder) = bytes.as_chunks::<8>();
-    for &word in words {
-        ones += u64::from(u64::from_le_bytes(word).count_ones());
-    }
-    for &byte in remainder {
-        ones += u64::from(byte.count_ones());
-    }
-    ones
+    words
+        .iter()
+        .map(|&w| u64::from(u64::from_le_bytes(w).count_ones()))
+        .sum::<u64>()
+        + remainder
+            .iter()
+            .map(|&b| u64::from(b.count_ones()))
+            .sum::<u64>()
 }
 
 /// Extract `count` LSB-first validity bits from `src` starting at `bit_offset` into `out`

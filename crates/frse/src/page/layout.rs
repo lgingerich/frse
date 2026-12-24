@@ -377,6 +377,7 @@ impl BlockHeader {
         header_and_dir_bytes(self.section_mask.count_ones() as usize)
     }
 
+    /// Exact byte length of the trailing checksum (`4` or `0`).
     #[inline(always)]
     #[must_use]
     pub(super) const fn checksum_bytes(self) -> usize {
@@ -841,31 +842,33 @@ fn expected_section_masks(header: BlockHeader) -> Result<(u8, u8), FrseError> {
             && (header.has_const_prefix() || header.anchor_mode == AnchorMode::Delta16)),
         "empty or all-null block cannot carry const_prefix or Delta16",
     )?;
-    let mut req = val_bit;
-    if header.has_const_prefix() {
-        req |= bit(SLOT_CONST_PREFIX);
-    }
-    if header.anchor_mode == AnchorMode::Delta16 {
-        req |= bit(SLOT_AUX);
-    }
-    if header.num_rows > 0 {
-        req |= bit(SLOT_ROW_LENS);
-    }
+    let has_rows = header.num_rows > 0;
+    let res_bit = if has_rows { bit(SLOT_RESIDUALS) } else { 0 };
+    let mut req = val_bit
+        | if header.has_const_prefix() {
+            bit(SLOT_CONST_PREFIX)
+        } else {
+            0
+        }
+        | if header.anchor_mode == AnchorMode::Delta16 {
+            bit(SLOT_AUX)
+        } else {
+            0
+        }
+        | if has_rows { bit(SLOT_ROW_LENS) } else { 0 };
     let mut opt = 0u8;
-    let res_bit = if header.num_rows > 0 {
-        bit(SLOT_RESIDUALS)
-    } else {
-        0
-    };
     match header.residual_mode {
         ResidualMode::Empty => {}
         ResidualMode::Raw => opt |= res_bit,
         ResidualMode::Symbol => req |= bit(SLOT_SYMBOL_TABLE) | res_bit,
         ResidualMode::Radix64 | ResidualMode::Nibble16 | ResidualMode::SkeletonNibble16 => {
-            req |= bit(SLOT_RADIX_META) | res_bit;
-            if header.has_exceptions() {
-                req |= bit(SLOT_EXCEPTIONS);
-            }
+            req |= bit(SLOT_RADIX_META)
+                | res_bit
+                | if header.has_exceptions() {
+                    bit(SLOT_EXCEPTIONS)
+                } else {
+                    0
+                };
         }
         ResidualMode::RowLz => req |= res_bit,
     }
@@ -1083,30 +1086,24 @@ impl<'a> WireBlockBuilder<'a> {
         let start = self.buf.len();
         let val = match f(self.buf) {
             Ok(Some(v)) => v,
-            Ok(None) => {
+            other => {
                 self.buf.truncate(start);
-                return Ok(None);
-            }
-            Err(e) => {
-                self.buf.truncate(start);
-                return Err(e);
+                return other;
             }
         };
         let written = self.buf.len() - start;
         if written > 0 {
             let base = u64_to_usize(self.base_offset);
-            let offset = u32::try_from(start - base).map_err(|_| FrseError::LimitExceeded {
-                detail: "wire block exceeds 4 GiB limit",
-            })?;
-            let len = u32::try_from(written).map_err(|_| FrseError::LimitExceeded {
-                detail: "wire section exceeds 4 GiB limit",
-            })?;
-            if offset.checked_add(len).is_none() {
+            let Some((offset, len)) = u32::try_from(start - base)
+                .ok()
+                .zip(u32::try_from(written).ok())
+                .filter(|&(o, l)| o.checked_add(l).is_some())
+            else {
                 self.buf.truncate(start);
                 return Err(FrseError::LimitExceeded {
                     detail: "wire block exceeds 4 GiB limit",
                 });
-            }
+            };
             assert!(
                 self.section_mask < (1u8 << slot),
                 "sections must be written in strictly ascending slot order (slot {slot}, mask {:#x})",

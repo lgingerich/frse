@@ -6,6 +6,7 @@ use super::decode::PageDecoder;
 use super::layout::ResidualLayout;
 use super::repr::{FramedPage, FrsePage, PageKind, for_each_packed_range_chunk};
 use crate::errors::FrseError;
+use crate::util::narrow;
 
 /// Zero-copy scalar per-row metadata and predicate view returned by [`FrsePage::rows`].
 #[derive(Debug, Clone, Copy)]
@@ -73,32 +74,14 @@ impl<'a> PageRows<'a> {
         let r = range.start as usize..range.end as usize;
         match self.page.kind() {
             PageKind::WholeDict(wd) => {
-                let dict_count = wd.dict_count() as usize;
-                let ids_view = wd.ids_view()?;
-                let dict_lens_view = wd.dict_row_lens()?;
-                let mut dict_lens = Vec::new();
-                let use_table = len >= (dict_count / 2).max(16);
-                if use_table {
-                    dict_lens.reserve(dict_count);
-                    for_each_packed_range_chunk(dict_lens_view, 0..dict_count, |chunk| {
-                        dict_lens.extend_from_slice(chunk);
-                    });
-                }
                 let mut out_pos = 0usize;
-                ids_view.for_each_range_chunk(r, |chunk| {
-                    for (dst, &id) in output[out_pos..out_pos + chunk.len()].iter_mut().zip(chunk) {
-                        *dst = if use_table {
-                            dict_lens[id as usize]
-                        } else {
-                            dict_lens_view.value_at(id as usize)
-                        };
-                    }
-                    out_pos += chunk.len();
-                });
+                wd.for_each_row_len_in_range(r, |row_len| {
+                    output[out_pos] = row_len;
+                    out_pos += 1;
+                })?;
             }
             PageKind::Constant(cp) => {
-                let vlen = cp.value_span.len;
-                let validity = cp.validity();
+                let (vlen, validity) = (cp.value_span.len, cp.validity());
                 match validity {
                     crate::page::repr::PageValidity::AllValid => output[..len].fill(vlen),
                     crate::page::repr::PageValidity::AllNull => output[..len].fill(0),
@@ -202,21 +185,19 @@ fn eq_framed(
         }
         _ => {}
     }
+    let dec = PageDecoder::new(page);
     if rlen <= ROW_LZ_EQ_STACK_BUF_BYTES {
         let mut stack_buf = [0u8; ROW_LZ_EQ_STACK_BUF_BYTES];
-        let written = PageDecoder::new(page)
-            .row_into(row_id, &mut stack_buf[..rlen])?
-            .unwrap_or(0) as usize;
-        return Ok(written == rlen && &stack_buf[..rlen] == needle);
+        return Ok(
+            dec.row_into(row_id, &mut stack_buf[..rlen])? == Some(narrow(rlen))
+                && &stack_buf[..rlen] == needle,
+        );
     }
     super::repr::with_decode_scratch(|buf| {
         if buf.len() < rlen {
             buf.resize(rlen, 0);
         }
-        let written = PageDecoder::new(page)
-            .row_into(row_id, &mut buf[..rlen])?
-            .unwrap_or(0) as usize;
-        Ok(written == rlen && &buf[..rlen] == needle)
+        Ok(dec.row_into(row_id, &mut buf[..rlen])? == Some(narrow(rlen)) && &buf[..rlen] == needle)
     })
 }
 

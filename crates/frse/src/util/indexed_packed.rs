@@ -10,11 +10,11 @@
 //!     canonical FoR groups.
 
 use crate::errors::FrseError;
-use crate::util::narrow;
 use crate::util::wire::{
     PACKED_GROUP_SIZE, PackedLens, PackedValues, WireReader, parse_group, read_group_lane,
     unpack_group_checked, write_constant_packed_group, write_packed_group_and_sum,
 };
+use crate::util::{low_u32, narrow};
 
 const MODE_CONSTANT: u8 = 0;
 const MODE_INDEXED: u8 = 1;
@@ -304,14 +304,7 @@ impl<'a> IndexedPackedU32<'a> {
         match self.mode {
             IndexedMode::Empty => GroupRangeMatch::None,
             IndexedMode::Constant(val) => {
-                if val >= min && val <= max_incl {
-                    if unpack_if_all {
-                        out[..group_len].fill(val);
-                    }
-                    GroupRangeMatch::AllConst(val)
-                } else {
-                    GroupRangeMatch::None
-                }
+                match_const_group(val, min, max_incl, unpack_if_all, &mut out[..group_len])
             }
             IndexedMode::Indexed { dir, payload } => {
                 let wire_offset = read_dir_entry(dir, group_index).0 as usize;
@@ -408,13 +401,30 @@ impl<'a> IndexedPackedU32<'a> {
 
 #[inline(always)]
 fn read_dir_entry(dir: &[u8], group_index: usize) -> (u32, u32) {
-    let off = group_index * DIR_ENTRY_BYTES;
-    let entry = *dir[off..]
-        .first_chunk::<DIR_ENTRY_BYTES>()
-        .expect("validated group_index is within directory bounds");
-    let wire_offset = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-    let cumulative_sum = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-    (wire_offset, cumulative_sum)
+    let w = u64::from_le_bytes(
+        *dir[group_index * DIR_ENTRY_BYTES..]
+            .first_chunk::<DIR_ENTRY_BYTES>()
+            .expect("validated group_index is within directory bounds"),
+    );
+    (low_u32(w), low_u32(w >> 32))
+}
+
+#[inline(always)]
+fn match_const_group(
+    val: u32,
+    min: u32,
+    max_incl: u32,
+    unpack_if_all: bool,
+    out: &mut [u32],
+) -> GroupRangeMatch {
+    if val >= min && val <= max_incl {
+        if unpack_if_all {
+            out.fill(val);
+        }
+        GroupRangeMatch::AllConst(val)
+    } else {
+        GroupRangeMatch::None
+    }
 }
 
 #[inline]
@@ -431,36 +441,24 @@ fn unpack_single_group_for_range_trusted(
         .expect("trusted or validated IndexedPackedU32 group header");
     let min_val = group.value_min;
     if group.bit_width == 0 {
-        return if min_val >= min && min_val <= max_incl {
-            if unpack_if_all {
-                out[..group_len].fill(min_val);
-            }
-            GroupRangeMatch::AllConst(min_val)
-        } else {
-            GroupRangeMatch::None
-        };
+        return match_const_group(min_val, min, max_incl, unpack_if_all, &mut out[..group_len]);
     }
-    let max_delta = if group.bit_width == 32 {
-        u32::MAX
-    } else {
-        (1u32 << group.bit_width) - 1
-    };
     // Every unpacked u32 value is bounded above by `u32::MAX`, so saturating at `u32::MAX` is an
     // exact sound upper bound on all elements in this FoR group.
-    let max_val = min_val.saturating_add(max_delta);
+    let max_val = min_val.saturating_add(u32::MAX >> (u32::BITS - u32::from(group.bit_width)));
     if min_val > max_incl || max_val < min {
         return GroupRangeMatch::None;
     }
-    if min_val >= min && max_val <= max_incl {
-        if unpack_if_all {
-            unpack_group_checked::<false>(group, group_len, out)
-                .expect("trusted or validated IndexedPackedU32 group payload");
-        }
-        return GroupRangeMatch::All;
+    let all = min_val >= min && max_val <= max_incl;
+    if !all || unpack_if_all {
+        unpack_group_checked::<false>(group, group_len, out)
+            .expect("trusted or validated IndexedPackedU32 group payload");
     }
-    unpack_group_checked::<false>(group, group_len, out)
-        .expect("trusted or validated IndexedPackedU32 group payload");
-    GroupRangeMatch::Partial
+    if all {
+        GroupRangeMatch::All
+    } else {
+        GroupRangeMatch::Partial
+    }
 }
 
 fn validate_indexed_groups(
@@ -488,17 +486,8 @@ fn validate_indexed_groups(
         let group_start = group_index * PACKED_GROUP_SIZE;
         let group_len = (count - group_start).min(PACKED_GROUP_SIZE);
         let group = parse_group(&mut reader, group_len)?;
-        if all_equal {
-            if group.bit_width != 0 {
-                all_equal = false;
-            } else if let Some(expected) = first_const {
-                if group.value_min != expected {
-                    all_equal = false;
-                }
-            } else {
-                first_const = Some(group.value_min);
-            }
-        }
+        all_equal &=
+            group.bit_width == 0 && *first_const.get_or_insert(group.value_min) == group.value_min;
         unpack_group_checked::<true>(group, group_len, &mut buf)?;
         let group_sum: u64 = buf[..group_len].iter().map(|&v| u64::from(v)).sum();
         running_sum = u32::try_from(u64::from(running_sum) + group_sum).map_err(|_| {

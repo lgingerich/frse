@@ -173,10 +173,10 @@ impl<'a> WireReader<'a> {
 
     #[inline]
     pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], FrseError> {
-        let slice = self.read_bytes(N)?;
-        let mut array = [0u8; N];
-        array.copy_from_slice(slice);
-        Ok(array)
+        Ok(*self
+            .read_bytes(N)?
+            .first_chunk::<N>()
+            .expect("read_bytes guarantees exact length N"))
     }
 
     #[inline]
@@ -244,14 +244,11 @@ impl<'a> WireReader<'a> {
 /// Canonical 2-bit base-width code for a group minimum `value_min`.
 #[inline]
 const fn value_min_code_of(value_min: u32) -> u8 {
-    if value_min == 0 {
-        0
-    } else if value_min < 256 {
-        1
-    } else if value_min < 65_536 {
-        2
-    } else {
-        3
+    match value_min {
+        0 => 0,
+        1..=255 => 1,
+        256..=65_535 => 2,
+        _ => 3,
     }
 }
 
@@ -259,13 +256,7 @@ const fn value_min_code_of(value_min: u32) -> u8 {
 #[inline]
 const fn value_min_code_bytes(value_min_code: u8) -> usize {
     assert!(value_min_code <= 3, "value_min_code is a 2-bit field");
-    match value_min_code {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        3 => 4,
-        _ => panic!("value_min_code <= 3 is asserted above"),
-    }
+    [0, 1, 2, 4][value_min_code as usize]
 }
 
 /// Minimal bit width (`0..=32`) able to represent `delta_max`.
@@ -426,15 +417,14 @@ pub(super) fn write_constant_packed_group(value: u32, out: &mut impl WireSink) {
 /// Write a single canonical dense FOR mini-block group (`1 <= count <= 64`) from `values` in two
 /// passes (pass 1: `min`, `max`, `sum`; pass 2: `deltas`, `or_acc`), returning the group's exact
 /// `u64` element sum.
-pub(super) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink) -> u64 {
+pub(crate) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink) -> u64 {
     let count = values.len();
     assert!(
         (1..=PACKED_GROUP_SIZE).contains(&count),
         "a packed group holds 1..=PACKED_GROUP_SIZE values"
     );
-    let mut value_min = values[0];
-    let mut value_max = values[0];
-    let mut group_sum = u64::from(values[0]);
+    let (mut value_min, mut value_max, mut group_sum) =
+        (values[0], values[0], u64::from(values[0]));
     for &value in &values[1..] {
         value_min = value_min.min(value);
         value_max = value_max.max(value);
@@ -454,13 +444,8 @@ pub(super) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink
         *target = delta;
         or_acc |= delta;
     }
-    let width_mask = if bit_width == 32 {
-        u32::MAX
-    } else {
-        (1u32 << u32::from(bit_width)) - 1
-    };
     assert!(
-        or_acc <= width_mask,
+        or_acc <= u32::MAX >> (u32::BITS - u32::from(bit_width)),
         "packed deltas must fit within derived bit_width"
     );
 
@@ -476,11 +461,6 @@ pub(super) fn write_packed_group_and_sum(values: &[u32], out: &mut impl WireSink
         "the written group matches the expected wire size"
     );
     group_sum
-}
-
-/// Write a single canonical dense FOR mini-block group (`1 <= count <= 64`) from `values`.
-pub(crate) fn write_packed_group(values: &[u32], out: &mut impl WireSink) {
-    let _ = write_packed_group_and_sum(values, out);
 }
 
 /// Parsed single FOR mini-block group header and borrowed delta slice.
@@ -770,7 +750,6 @@ pub(super) fn unpack_group_checked<const VALIDATE: bool>(
 pub(crate) fn read_lsb_u32(packed: &[u8], bit_width: u8, index: usize) -> u32 {
     let bit_pos = index * usize::from(bit_width);
     let byte_off = bit_pos >> 3;
-    let shift = bit_pos & BYTE_BIT_MASK;
     let word = if let Some(chunk) = packed.get(byte_off..).and_then(|s| s.first_chunk::<8>()) {
         u64::from_le_bytes(*chunk)
     } else {
@@ -779,12 +758,7 @@ pub(crate) fn read_lsb_u32(packed: &[u8], bit_width: u8, index: usize) -> u32 {
         buf[..tail.len()].copy_from_slice(tail);
         u64::from_le_bytes(buf)
     };
-    let mask = if bit_width == 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1u64 << u32::from(bit_width)) - 1
-    };
-    low_u32((word >> shift) & mask)
+    low_u32((word >> (bit_pos & BYTE_BIT_MASK)) & ((1u64 << u32::from(bit_width)) - 1))
 }
 
 /// Read a single lane (`0..group_len`) from a parsed FOR mini-block group in `O(1)` without
@@ -831,9 +805,9 @@ mod tests {
                     })
                     .collect();
                 let mut wire = Vec::new();
-                write_packed_group(&values, &mut wire);
+                let _ = write_packed_group_and_sum(&values, &mut wire);
                 let mut counter = CountingSink::default();
-                write_packed_group(&values, &mut counter);
+                let _ = write_packed_group_and_sum(&values, &mut counter);
                 assert_eq!(counter.written_bytes(), wire.len() as u64);
                 let decoded = decode_group(&wire, len).expect("group roundtrip");
                 assert_eq!(decoded, values, "bw={bit_width} len={len}");

@@ -216,9 +216,6 @@ impl<'a> FrsePage<'a> {
             PageKind::WholeDict(wd) => wd.dict_page().is_validated_utf8(),
             PageKind::Constant(cp) => std::str::from_utf8(cp.value()).is_ok(),
             PageKind::Framed(fp) => {
-                if fp.layout.delta16_prefix_lens.is_some() {
-                    return false;
-                }
                 let ResidualLayout::Symbol {
                     symbol_table,
                     payload,
@@ -226,14 +223,12 @@ impl<'a> FrsePage<'a> {
                 else {
                     return false;
                 };
-                if std::str::from_utf8(fp.const_prefix()).is_err() {
-                    return false;
-                }
-                fp.with_symbol_table(symbol_table, |table| {
-                    fp.symbol_view(payload).is_ok_and(|sym_view| {
-                        table.stream_all_phrases_utf8(sym_view.exact_stream())
+                fp.layout.delta16_prefix_lens.is_none()
+                    && std::str::from_utf8(fp.const_prefix()).is_ok()
+                    && fp.with_symbol_table(symbol_table, |table| {
+                        fp.symbol_view(payload)
+                            .is_ok_and(|v| table.stream_all_phrases_utf8(v.exact_stream()))
                     })
-                })
             }
         }
     }
@@ -327,7 +322,7 @@ impl<'a> FrsePage<'a> {
         }
     }
 
-    /// Borrow a zero-copy [`WholeDictView`] if this page uses [`AnchorMode::WholeDictionary`].
+    /// Zero-copy dictionary and ID view for [`AnchorMode::WholeDictionary`] pages.
     #[inline]
     #[must_use]
     pub fn whole_dictionary(&self) -> Option<WholeDictView<'a>> {
@@ -335,13 +330,14 @@ impl<'a> FrsePage<'a> {
             return None;
         };
         let ids = wd.ids_view().ok()?;
-        let flat = match wd.flat_payload() {
-            (Some(data), payload_offset) => Some(FlatDictRef {
+        let flat = if let (Some(data), payload_offset) = wd.flat_payload() {
+            Some(FlatDictRef {
                 data,
                 lens: wd.dict_row_lens().ok()?,
                 payload_offset,
-            }),
-            (None, _) => None,
+            })
+        } else {
+            None
         };
         Some(WholeDictView { wd, flat, ids })
     }
@@ -386,30 +382,6 @@ impl<'a> FrsePage<'a> {
     #[inline(always)]
     pub(super) fn is_row_valid(&self, row_id: usize) -> bool {
         self.page_validity().is_valid(row_id)
-    }
-}
-
-/// Extract zero-copy flat dictionary bytes and outer-page byte offset when `dict_layout` is an
-/// uncompressed `Direct + Raw` (or `Direct + Empty`) dictionary page with no constant prefix or
-/// auxiliary framing.
-#[inline]
-fn whole_dict_flat_payload(
-    dict_span: SectionSpan,
-    dict_bytes: &[u8],
-    dict_layout: FramedLayout,
-) -> (Option<&[u8]>, u32) {
-    if dict_layout.const_prefix.is_some() || dict_layout.delta16_prefix_lens.is_some() {
-        return (None, 0);
-    }
-    match dict_layout.residuals {
-        ResidualLayout::Raw { payload } => (
-            Some(payload.slice(dict_bytes)),
-            dict_span.offset + payload.offset,
-        ),
-        ResidualLayout::Empty => (Some(&[]), dict_span.offset + dict_span.len),
-        ResidualLayout::Symbol { .. }
-        | ResidualLayout::Radix { .. }
-        | ResidualLayout::RowLz { .. } => (None, 0),
     }
 }
 
@@ -536,10 +508,7 @@ impl<'a> WholeDictView<'a> {
     #[must_use]
     pub const fn flat_bytes_range(&self) -> Option<Range<usize>> {
         match self.flat {
-            Some(flat) => {
-                let start = flat.payload_offset as usize;
-                Some(start..start + flat.data.len())
-            }
+            Some(f) => Some(f.payload_offset as usize..f.payload_offset as usize + f.data.len()),
             None => None,
         }
     }
@@ -551,7 +520,7 @@ impl<'a> WholeDictView<'a> {
     #[must_use]
     pub const fn dictionary_data(&self) -> Option<&'a [u8]> {
         match self.flat {
-            Some(flat) => Some(flat.data),
+            Some(f) => Some(f.data),
             None => None,
         }
     }
@@ -1034,16 +1003,54 @@ impl<'a> WholeDictPage<'a> {
 
     #[inline(always)]
     pub(super) fn flat_payload(self) -> (Option<&'a [u8]>, u32) {
-        whole_dict_flat_payload(
-            self.dict_span,
-            self.dict_span.slice(self.page.bytes),
-            self.dict_layout,
-        )
+        if self.dict_layout.const_prefix.is_some() || self.dict_layout.delta16_prefix_lens.is_some()
+        {
+            return (None, 0);
+        }
+        let dict_bytes = self.dict_span.slice(self.page.bytes);
+        match self.dict_layout.residuals {
+            ResidualLayout::Raw { payload } => (
+                Some(payload.slice(dict_bytes)),
+                self.dict_span.offset + payload.offset,
+            ),
+            ResidualLayout::Empty => (Some(&[]), self.dict_span.offset + self.dict_span.len),
+            _ => (None, 0),
+        }
     }
 
     #[inline(always)]
     pub(super) fn dict_row_lens(self) -> Result<IndexedPackedU32<'a>, FrseError> {
         self.dict_framed().row_lens()
+    }
+
+    /// Visit the decoded byte length of every row in `range` (using a pre-unpacked table when
+    /// `range` is large enough to amortize `dict_count` unpacks).
+    pub(super) fn for_each_row_len_in_range(
+        self,
+        range: Range<usize>,
+        mut visit: impl FnMut(u32),
+    ) -> Result<(), FrseError> {
+        let dict_count = self.dict_count() as usize;
+        let ids_view = self.ids_view()?;
+        let dict_lens_view = self.dict_row_lens()?;
+        let mut dict_lens = Vec::new();
+        let use_table = range.len() >= (dict_count / 2).max(16);
+        if use_table {
+            dict_lens.reserve(dict_count);
+            for_each_packed_range_chunk(dict_lens_view, 0..dict_count, |chunk| {
+                dict_lens.extend_from_slice(chunk);
+            });
+        }
+        ids_view.for_each_range_chunk(range, |chunk| {
+            for &id in chunk {
+                visit(if use_table {
+                    dict_lens[id as usize]
+                } else {
+                    dict_lens_view.value_at(id as usize)
+                });
+            }
+        });
+        Ok(())
     }
 }
 
@@ -1482,6 +1489,17 @@ impl ParsedRadixMeta {
     }
 }
 
+/// Copy `section` into a reusable TLS wire buffer while capping retained capacity at `cap`.
+fn copy_bounded_wire(wire: &mut Vec<u8>, section: &[u8], cap: usize) {
+    wire.clear();
+    wire.extend_from_slice(section);
+    if wire.capacity() > cap {
+        *wire = section.to_vec();
+    } else {
+        shrink_if_oversized(wire);
+    }
+}
+
 /// Access optional `[6] EXCEPTIONS` via a thread-local cache keyed by `(row_count, wire bytes)`
 /// (zero heap allocation on repeat queries against the same page), capped at
 /// [`RADIX_EXCEPTIONS_TLS_BYTES_MAX`] (1 MiB) so oversized exception tables are never pinned in
@@ -1521,13 +1539,7 @@ fn with_page_radix_exceptions<R>(
                 <= RADIX_EXCEPTIONS_TLS_BYTES_MAX
             {
                 let mut wire = other.map_or_else(Vec::new, |(_, w, _)| w);
-                wire.clear();
-                wire.extend_from_slice(section);
-                if wire.capacity() > RADIX_EXCEPTIONS_TLS_BYTES_MAX {
-                    wire = section.to_vec();
-                } else {
-                    shrink_if_oversized(&mut wire);
-                }
+                copy_bounded_wire(&mut wire, section, RADIX_EXCEPTIONS_TLS_BYTES_MAX);
                 PAGE_RADIX_EXCEPTIONS.set(Some((row_count, wire, exceptions)));
             } else if let Some(prev) = other
                 && prev.1.capacity().saturating_add(prev.2.approx_heap_bytes())
@@ -1566,13 +1578,7 @@ fn reload_page_symbol_table(cache: &mut Vec<SymbolTableCacheEntry>, section: &[u
         id
     });
     entry.tag = tag;
-    entry.wire.clear();
-    entry.wire.extend_from_slice(section);
-    if entry.wire.capacity() > SYMBOL_WIRE_TLS_BYTES_MAX {
-        entry.wire = section.to_vec();
-    } else {
-        shrink_if_oversized(&mut entry.wire);
-    }
+    copy_bounded_wire(&mut entry.wire, section, SYMBOL_WIRE_TLS_BYTES_MAX);
     cache.insert(0, entry);
 }
 
@@ -1851,10 +1857,7 @@ fn bsearch_framed(
         let (ord, lcp) = cmp_lcp(leader, target);
         match ord {
             Ordering::Equal => return Ok(narrow(leader)),
-            Ordering::Less => {
-                lo = mid + 1;
-                matched = lcp;
-            }
+            Ordering::Less => (lo, matched) = (mid + 1, lcp),
             Ordering::Greater => hi = mid,
         }
     }

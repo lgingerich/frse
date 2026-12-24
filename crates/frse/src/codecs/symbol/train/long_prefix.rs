@@ -262,11 +262,11 @@ pub(super) fn strip_train_samples<'a>(
     is_head: &[bool],
     prefixes: &[&[u8]],
 ) -> (Vec<&'a [u8]>, usize) {
-    let matcher = PrefixHashMatcher::from_slices(prefixes);
+    let matcher = PrefixHashMatcher::build(prefixes.len(), |i| prefixes[i]);
     let mut out = Vec::with_capacity(samples.len());
     let mut total_bytes = 0usize;
     for (&slice, &head) in samples.iter().zip(is_head) {
-        let stripped = if head && let Some((plen, _)) = matcher.match_slices(slice, prefixes) {
+        let stripped = if head && let Some((plen, _)) = matcher.match_row(slice, |i| prefixes[i]) {
             &slice[plen..]
         } else {
             slice
@@ -300,10 +300,10 @@ pub(super) fn validation_prune<'a>(
         .iter()
         .map(|&p| capped_body_tokens(count_body_tokens(p), p.len()))
         .collect();
-    let matcher = PrefixHashMatcher::from_slices(candidates);
+    let matcher = PrefixHashMatcher::build(candidates.len(), |i| candidates[i]);
     let mut hits = vec![0u32; m];
     for &(head, _) in eval_heads {
-        if let Some((_, pi)) = matcher.match_slices(head, candidates) {
+        if let Some((_, pi)) = matcher.match_row(head, |i| candidates[i]) {
             hits[pi] += 1;
         }
     }

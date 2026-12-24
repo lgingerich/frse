@@ -13,7 +13,7 @@ use crate::page::layout::{DELTA16_GROUP_SIZE, header_and_dir_bytes};
 use crate::util::bytes::lcp_len;
 use crate::util::wire::{
     CountingSink, PACKED_GROUP_SIZE, PackedLens, PackedValues, WireSink, packed_group_wire_len,
-    write_packed_group,
+    write_packed_group_and_sum,
 };
 use crate::util::{f64_to_usize, u64_to_usize};
 
@@ -143,7 +143,7 @@ pub(super) fn estimate_indexed_packed_scaled_with_nulls(
             let first = *first_value.get_or_insert(group[0]);
             all_equal = group.iter().all(|&v| v == first);
         }
-        write_packed_group(group, &mut sink);
+        let _ = write_packed_group_and_sum(group, &mut sink);
     }
     let exact_full = sample_count == full_count;
     let missed_null_breaks_constant =

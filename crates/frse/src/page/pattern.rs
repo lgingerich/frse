@@ -2,6 +2,7 @@
 //! chaining, and exact non-backtracking candidate verification.
 
 use std::cmp::Reverse;
+use std::ops::ControlFlow;
 
 use fearless_simd::Simd;
 #[cfg(test)]
@@ -87,7 +88,7 @@ fn unescape_like_segment<'a>(
 #[inline]
 fn scan_like_pattern(
     pattern: &[u8],
-    mut visit: impl FnMut(LikePart<'_>) -> std::ops::ControlFlow<bool>,
+    mut visit: impl FnMut(LikePart<'_>) -> ControlFlow<bool>,
 ) -> bool {
     let mut scratch = Vec::new();
     let (mut i, mut seg_start, mut seg_esc, mut saw_wc, len) =
@@ -98,7 +99,7 @@ fn scan_like_pattern(
                 if seg_start < i {
                     let bytes =
                         unescape_like_segment(&pattern[seg_start..i], seg_esc, &mut scratch);
-                    if let std::ops::ControlFlow::Break(v) = visit(LikePart::Lit {
+                    if let ControlFlow::Break(v) = visit(LikePart::Lit {
                         bytes,
                         is_leading: !saw_wc,
                         is_only: false,
@@ -111,24 +112,18 @@ fn scan_like_pattern(
                 } else {
                     LikePart::Underscore
                 };
-                if let std::ops::ControlFlow::Break(v) = visit(kind) {
+                if let ControlFlow::Break(v) = visit(kind) {
                     return v;
                 }
-                saw_wc = true;
-                i += 1;
-                seg_start = i;
-                seg_esc = false;
+                (saw_wc, i, seg_start, seg_esc) = (true, i + 1, i + 1, false);
             }
-            b'\\' => {
-                seg_esc = true;
-                i = (i + 2).min(len);
-            }
+            b'\\' => (seg_esc, i) = (true, (i + 2).min(len)),
             _ => i += 1,
         }
     }
     if seg_start < len {
         let bytes = unescape_like_segment(&pattern[seg_start..], seg_esc, &mut scratch);
-        if let std::ops::ControlFlow::Break(v) = visit(LikePart::Lit {
+        if let ControlFlow::Break(v) = visit(LikePart::Lit {
             bytes,
             is_leading: !saw_wc,
             is_only: !saw_wc,
@@ -144,8 +139,8 @@ impl LikePattern {
     /// 1 UTF-8 character or 1 invalid byte, `\` escapes the next byte; trailing `\` is literal).
     pub(super) fn parse(pattern: &[u8]) -> Self {
         let mut segments: Vec<Vec<u8>> = Vec::new();
-        let (mut underscores, mut saw_pct, mut saw_wc) = (0usize, false, false);
-        let (mut leading_wc, mut trailing_wc) = (false, false);
+        let (mut underscores, mut saw_pct, mut saw_wc, mut leading_wc, mut trailing_wc) =
+            (0usize, false, false, false, false);
         let _ = scan_like_pattern(pattern, |part| {
             match part {
                 LikePart::Lit { bytes, .. } => {
@@ -154,18 +149,15 @@ impl LikePattern {
                 }
                 LikePart::Percent | LikePart::Underscore => {
                     if matches!(part, LikePart::Underscore) {
-                        underscores += 1;
+                        underscores += 1
                     } else {
-                        saw_pct = true;
+                        saw_pct = true
                     }
-                    if !saw_wc && segments.is_empty() {
-                        leading_wc = true;
-                    }
-                    saw_wc = true;
-                    trailing_wc = true;
+                    leading_wc |= !saw_wc && segments.is_empty();
+                    (saw_wc, trailing_wc) = (true, true);
                 }
             }
-            std::ops::ControlFlow::Continue(())
+            ControlFlow::Continue(())
         });
         if underscores == 0 {
             return classify_percent_only(segments, saw_wc, leading_wc, trailing_wc);
@@ -204,24 +196,22 @@ pub(super) fn eval_like_prune(
             is_only,
         } => {
             if is_only {
-                return std::ops::ControlFlow::Break(exact(bytes));
+                return ControlFlow::Break(exact(bytes));
             }
             min_bytes += bytes.len();
             if term(bytes, is_leading) {
-                std::ops::ControlFlow::Continue(())
+                ControlFlow::Continue(())
             } else {
-                std::ops::ControlFlow::Break(false)
+                ControlFlow::Break(false)
             }
         }
         LikePart::Percent => {
-            saw_wc = true;
-            saw_pct = true;
-            std::ops::ControlFlow::Continue(())
+            (saw_wc, saw_pct) = (true, true);
+            ControlFlow::Continue(())
         }
         LikePart::Underscore => {
-            saw_wc = true;
-            min_bytes += 1;
-            std::ops::ControlFlow::Continue(())
+            (saw_wc, min_bytes) = (true, min_bytes + 1);
+            ControlFlow::Continue(())
         }
     });
     if !ok {

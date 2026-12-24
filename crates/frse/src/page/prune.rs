@@ -438,15 +438,13 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
         let (mut lo, mut hi) = (min_id, max_id);
         if matches!(validity, PageValidity::AllValid) {
             for &id in &id_buf[..glen] {
-                lo = lo.min(id);
-                hi = hi.max(id);
+                (lo, hi) = (lo.min(id), hi.max(id));
             }
             found |= glen > 0;
         } else {
             while mask != 0 {
                 let id = id_buf[mask.trailing_zeros() as usize];
-                lo = lo.min(id);
-                hi = hi.max(id);
+                (lo, hi) = (lo.min(id), hi.max(id));
                 mask &= mask - 1;
             }
             found = true;

@@ -24,6 +24,7 @@ use crate::page::layout::{
     BuilderCheckpoint, ResidualMode, SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS,
     SLOT_SYMBOL_TABLE, WireBlockBuilder,
 };
+use crate::util::bytes::ByteMask;
 use crate::util::indexed_packed::write_indexed_packed_u32_lens;
 use crate::util::input::{RowSource, for_each_row_batch, try_for_each_row_batch};
 use crate::util::wire::PACKED_GROUP_SIZE;
@@ -252,24 +253,24 @@ impl PreparedRadix {
         staged: Option<(BuilderCheckpoint, &mut Vec<u8>)>,
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<Option<EmittedResidual>, FrseError> {
+        let write_meta = |b: &mut WireBlockBuilder<'_>| {
+            b.write_section(SLOT_RADIX_META, |buf| {
+                self.write_meta(buf);
+                Ok(())
+            })
+        };
         let exceptions = if let Some((rollback_cp, stage_buf)) = staged {
             stage_buf.clear();
             let Some(exceptions) = self.encode_pfor(rows, stage_buf) else {
                 return Ok(None);
             };
             builder.rollback(rollback_cp);
-            builder.write_section(SLOT_RADIX_META, |buf| {
-                self.write_meta(buf);
-                Ok(())
-            })?;
+            write_meta(builder)?;
             builder.push_section(SLOT_RESIDUALS, stage_buf)?;
             exceptions
         } else {
             let cp = builder.checkpoint();
-            builder.write_section(SLOT_RADIX_META, |buf| {
-                self.write_meta(buf);
-                Ok(())
-            })?;
+            write_meta(builder)?;
             let Some(exceptions) =
                 builder.try_write_section(SLOT_RESIDUALS, |buf| Ok(self.encode_pfor(rows, buf)))?
             else {
@@ -302,6 +303,8 @@ pub(super) struct EmittedResidual {
 }
 
 impl EmittedResidual {
+    pub(super) const EMPTY: Self = Self::new(ResidualMode::Empty, false, true);
+
     #[inline(always)]
     pub(super) const fn new(mode: ResidualMode, has_exceptions: bool, all_ascii: bool) -> Self {
         Self {
@@ -489,29 +492,13 @@ impl CachedSymbolTable {
     }
 }
 
-/// Deferred cache-population token returned when a freshly trained `SymbolTable` wins Stage 2.
-///
-/// Deferring [`CachedSymbolTable::from_trained`] until after `DeferredRadix` and `RowLz`
-/// finish competing guarantees rolled-back `Symbol` branches never pay the
-/// `PreparedSymbolEncoder` build cost or evict a valid cached table.
-pub(super) struct PendingSymbolCache {
+/// Deferred cache-population metadata kept until `DeferredRadix` and `RowLz` finish competing.
+struct PendingSymbolCache {
     symbol_table: Arc<SymbolTable>,
     sym_start: usize,
     sym_len: usize,
     combined_wire: usize,
     raw_bytes: usize,
-}
-
-impl PendingSymbolCache {
-    pub(super) fn commit(self, slot: &mut Option<Box<CachedSymbolTable>>, wire_buf: &[u8]) {
-        let table_wire = wire_buf[self.sym_start..self.sym_start + self.sym_len].to_vec();
-        *slot = Some(Box::new(CachedSymbolTable::from_trained(
-            self.symbol_table,
-            table_wire,
-            self.combined_wire,
-            self.raw_bytes,
-        )));
-    }
 }
 
 /// Mutable Stage 2 symbol-encoding context carrying trainer scratch and optional in-memory cache.
@@ -533,18 +520,14 @@ fn tiny_symbol_cannot_amortize<'a>(
     if total_residual_bytes > 1024 {
         return false;
     }
-    let (mut mask, mut nonempty) = ([0u64; 4], 0usize);
+    let (mut mask, mut nonempty) = (ByteMask::EMPTY, 0usize);
     for_each_row_batch(residuals, |_, batch| {
-        for row in batch.iter().flatten() {
-            if !row.is_empty() {
-                nonempty += 1;
-                for &b in *row {
-                    mask[usize::from(b >> 6)] |= 1u64 << (b & 63);
-                }
-            }
+        for row in batch.iter().flatten().filter(|r| !r.is_empty()) {
+            nonempty += 1;
+            mask.insert_slice(row);
         }
     });
-    let distinct: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+    let distinct = (0u8..=u8::MAX).filter(|&b| mask.contains(b)).count();
     let min_tokens = if allow_long_prefixes {
         nonempty
     } else {
@@ -791,7 +774,7 @@ impl SymbolEmitCtx<'_> {
         raw: RawResidualSpec,
         deferred_radix: Option<DeferredRadix>,
         builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
+    ) -> Result<EmittedResidual, FrseError> {
         let total_residual_bytes = u64_to_usize(raw.total_bytes);
         let raw_wire = wire_cost::raw_residual_wire_len(
             residuals.len(),
@@ -821,7 +804,7 @@ impl SymbolEmitCtx<'_> {
                 builder,
             )?
         {
-            return Ok((emitted, None));
+            return Ok(emitted);
         }
         if self.config.allow_row_lz()
             && let Some(emitted) = try_emit_row_lz_into(
@@ -833,18 +816,21 @@ impl SymbolEmitCtx<'_> {
                 builder,
             )?
         {
-            return Ok((emitted, None));
+            return Ok(emitted);
         }
         if let Some((_, all_ascii, pending)) = symbol_emitted {
-            return Ok((
-                EmittedResidual::new(ResidualMode::Symbol, false, all_ascii),
-                pending,
-            ));
+            if let (Some(p), Some(slot)) = (pending, self.cache.as_deref_mut()) {
+                let table_wire = builder.buf()[p.sym_start..p.sym_start + p.sym_len].to_vec();
+                *slot = Some(Box::new(CachedSymbolTable::from_trained(
+                    p.symbol_table,
+                    table_wire,
+                    p.combined_wire,
+                    p.raw_bytes,
+                )));
+            }
+            return Ok(EmittedResidual::new(ResidualMode::Symbol, false, all_ascii));
         }
-        Ok((
-            emit_raw_into(residuals, total_residual_bytes, raw.group_offsets, builder)?,
-            None,
-        ))
+        emit_raw_into(residuals, total_residual_bytes, raw.group_offsets, builder)
     }
 }
 

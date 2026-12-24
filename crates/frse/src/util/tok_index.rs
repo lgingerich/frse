@@ -35,11 +35,7 @@ const CONSTANT_WIRE_LEN: usize = 1 + size_of::<u32>() + SYMBOL_WIRE_TAIL_PAD;
 
 #[inline(always)]
 fn bits_for_max(max_val: u32) -> u8 {
-    if max_val == 0 {
-        0
-    } else {
-        narrow(u32::BITS - max_val.leading_zeros())
-    }
+    narrow(u32::BITS - max_val.leading_zeros())
 }
 
 #[inline(always)]
@@ -76,27 +72,25 @@ fn write_group_ends(ends: &[u32], out: &mut Vec<u8>) {
     // `e.cast_signed() - pred` cannot overflow `i32` and subtracting `min_d` keeps residuals >= 0.
     if max_end <= (i32::MAX as u32) {
         let base_tc = ((u64::from(max_end) + (n_g as u64 / 2)) / (n_g as u64)).min(255) as i32;
-        let mut min_d = i32::MAX;
-        let mut max_d = i32::MIN;
-        for (i, &e) in ends.iter().enumerate() {
-            let pred = narrow::<i32, _>(i + 1) * base_tc;
-            let d = e.cast_signed() - pred;
-            min_d = min_d.min(d);
-            max_d = max_d.max(d);
-        }
+        let (min_d, max_d) =
+            ends.iter()
+                .enumerate()
+                .fold((i32::MAX, i32::MIN), |(lo, hi), (i, &e)| {
+                    let d = e.cast_signed() - narrow::<i32, _>(i + 1) * base_tc;
+                    (lo.min(d), hi.max(d))
+                });
         let span = i64::from(max_d) - i64::from(min_d);
-        if min_d >= i32::from(i16::MIN) && min_d <= i32::from(i16::MAX) && span < (1i64 << 24) {
+        if (i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&min_d) && span < (1i64 << 24) {
             let lin_tw = bits_for_max(narrow(span));
-            let lin_bytes = 4 + (n_g * usize::from(lin_tw)).div_ceil(8);
-            if lin_bytes < raw_bytes {
+            if 4 + (n_g * usize::from(lin_tw)).div_ceil(8) < raw_bytes {
                 out.push(0x80 | lin_tw);
                 out.push(narrow::<u8, _>(base_tc));
                 out.extend_from_slice(&narrow::<i16, _>(min_d).to_le_bytes());
                 if lin_tw > 0 {
                     let mut res = [0u32; PACKED_GROUP_SIZE];
                     for (i, &e) in ends.iter().enumerate() {
-                        let pred = narrow::<i32, _>(i + 1) * base_tc + min_d;
-                        res[i] = (e.cast_signed() - pred).cast_unsigned();
+                        res[i] = (e.cast_signed() - (narrow::<i32, _>(i + 1) * base_tc + min_d))
+                            .cast_unsigned();
                     }
                     pack_lsb_u32(&res[..n_g], lin_tw, out);
                 }
@@ -425,11 +419,7 @@ impl<'a> SymbolTokIndexView<'a> {
                     "SymbolTokIndex cumulative local_tok_ends are non-monotonic",
                 )?;
                 let cnt = e - prev;
-                match first_row_cnt {
-                    None => first_row_cnt = Some(cnt),
-                    Some(c) if c != cnt => all_same_cnt = false,
-                    Some(_) => {}
-                }
+                all_same_cnt &= *first_row_cnt.get_or_insert(cnt) == cnt;
                 prev = e;
             }
             expected_tok_base =

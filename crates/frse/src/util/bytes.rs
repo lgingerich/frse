@@ -311,20 +311,15 @@ impl PrefixHashMatcher {
             "PrefixHashMatcher stores u16 indices with u16::MAX as empty sentinel"
         );
         let first = get(0);
-        assert!(
-            first.len() >= 4,
-            "PrefixHashMatcher requires prefixes of length >= 4"
-        );
-        let mut min_long_len = first.len();
-        let mut common = first.len();
-        for i in 1..count {
+        let (mut min_long_len, mut common) = (first.len(), first.len());
+        for i in 0..count {
             let p = get(i);
             assert!(
                 p.len() >= 4,
                 "PrefixHashMatcher requires prefixes of length >= 4"
             );
             min_long_len = min_long_len.min(p.len());
-            if common > 0 {
+            if common > 0 && i > 0 {
                 common = common.min(lcp_len(first, p));
             }
         }
@@ -335,17 +330,12 @@ impl PrefixHashMatcher {
         };
         let num_buckets = (count * 4).next_power_of_two().max(64);
         let mask: u32 = narrow(num_buckets - 1);
-        let mut buckets = vec![u16::MAX; num_buckets];
-        let mut next = vec![u16::MAX; count];
-        let mut head4 = vec![0u32; count];
-        let mut ids: Vec<usize> = (0..count).collect();
-        for &pi in &ids {
-            let chunk = *get(pi)[disc_off..]
-                .first_chunk::<4>()
-                .expect("disc_off + 4 <= min_long_len");
-            head4[pi] = u32::from_le_bytes(chunk);
-        }
+        let (mut buckets, mut next) = (vec![u16::MAX; num_buckets], vec![u16::MAX; count]);
+        let head4: Vec<u32> = (0..count)
+            .map(|pi| read_u32_le(&get(pi)[disc_off..]))
+            .collect();
         // Insert shortest first so prepending puts longest prefixes at bucket heads.
+        let mut ids: Vec<usize> = (0..count).collect();
         ids.sort_unstable_by_key(|&pi| get(pi).len());
         for pi in ids {
             let slot = (mix_head4(head4[pi]) & mask) as usize;
@@ -360,23 +350,6 @@ impl PrefixHashMatcher {
             disc_off: narrow(disc_off),
             min_long_len: narrow(min_long_len),
         }
-    }
-
-    /// Build from a slice of prefix slices.
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_slices(prefixes: &[&[u8]]) -> Self {
-        Self::build(prefixes.len(), |i| prefixes[i])
-    }
-
-    /// Build from a contiguous `(offsets, bytes)` prefix table (`offsets.len() == count + 1`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_table(offsets: &[u32], bytes: &[u8]) -> Self {
-        let count = offsets.len().saturating_sub(1);
-        Self::build(count, |i| {
-            &bytes[offsets[i] as usize..offsets[i + 1] as usize]
-        })
     }
 
     #[inline(always)]
@@ -396,11 +369,8 @@ impl PrefixHashMatcher {
         if self.buckets.is_empty() || row.len() < self.min_long_len as usize {
             return None;
         }
-        let off = self.disc_off as usize;
-        let chunk = row.get(off..)?.first_chunk::<4>()?;
-        let h4 = u32::from_le_bytes(*chunk);
-        let slot = (mix_head4(h4) & self.mask) as usize;
-        let mut idx = self.buckets[slot];
+        let h4 = u32::from_le_bytes(*row.get(self.disc_off as usize..)?.first_chunk::<4>()?);
+        let mut idx = self.buckets[(mix_head4(h4) & self.mask) as usize];
         while idx != u16::MAX {
             let pi = usize::from(idx);
             if self.head4[pi] == h4 {
@@ -412,25 +382,6 @@ impl PrefixHashMatcher {
             idx = self.next[pi];
         }
         None
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn match_slices(&self, row: &[u8], prefixes: &[&[u8]]) -> Option<(usize, usize)> {
-        self.match_row(row, |i| prefixes[i])
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn match_table(
-        &self,
-        row: &[u8],
-        offsets: &[u32],
-        bytes: &[u8],
-    ) -> Option<(usize, usize)> {
-        self.match_row(row, |i| {
-            &bytes[offsets[i] as usize..offsets[i + 1] as usize]
-        })
     }
 }
 
@@ -458,20 +409,6 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
         }
     }
 
-    /// First byte offset of the prepared needle inside `haystack`, or `None`, reusing an
-    /// already-dispatched SIMD token `simd` to avoid nested runtime dispatch.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn find_with_simd<S: Simd>(&self, simd: S, haystack: &[u8]) -> Option<usize> {
-        if self.needle.is_empty() {
-            return Some(0);
-        }
-        if self.needle.len() > haystack.len() {
-            return None;
-        }
-        self.scanner(simd).find(haystack)
-    }
-
     /// First byte offset of the prepared needle inside `haystack`, or `None`.
     #[inline]
     #[must_use]
@@ -482,7 +419,7 @@ impl<'a, const IGNORE_ASCII_CASE: bool> PreparedSubstring<'a, IGNORE_ASCII_CASE>
         if self.needle.len() > haystack.len() {
             return None;
         }
-        dispatch!(Level::new(), simd => self.find_with_simd(simd, haystack))
+        dispatch!(Level::new(), simd => self.scanner(simd).find(haystack))
     }
 
     /// Returns `true` iff the prepared needle occurs anywhere inside `haystack`.
@@ -1004,34 +941,30 @@ fn filter_frequent_head4<'a>(
     max_len: usize,
     min_hits: usize,
 ) -> Vec<(&'a [u8], u32)> {
-    let mut heads4: Vec<(u32, u32)> = Vec::new();
-    for (pos, &(row, _)) in train_heads.iter().enumerate() {
-        if row.len() >= min_len
-            && let Some(chunk) = row.first_chunk::<4>()
-        {
-            heads4.push((u32::from_le_bytes(*chunk), narrow(pos)));
-        }
-    }
+    let mut heads4: Vec<(u32, u32)> = train_heads
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &(row, _))| {
+            (row.len() >= min_len)
+                .then(|| {
+                    row.first_chunk::<4>()
+                        .map(|c| (u32::from_le_bytes(*c), narrow(pos)))
+                })
+                .flatten()
+        })
+        .collect();
     if heads4.len() < min_hits {
         return Vec::new();
     }
     heads4.sort_unstable_by_key(|&(h4, _)| h4);
-
-    let mut tagged: Vec<(&'a [u8], u32)> = Vec::new();
-    let mut run_start = 0usize;
-    while run_start < heads4.len() {
-        let key = heads4[run_start].0;
-        let mut run_end = run_start + 1;
-        while run_end < heads4.len() && heads4[run_end].0 == key {
-            run_end += 1;
-        }
-        if run_end - run_start >= min_hits {
-            for &(_, pos) in &heads4[run_start..run_end] {
+    let mut tagged = Vec::new();
+    for run in heads4.chunk_by(|a, b| a.0 == b.0) {
+        if run.len() >= min_hits {
+            tagged.extend(run.iter().map(|&(_, pos)| {
                 let (row, row_idx) = train_heads[pos as usize];
-                tagged.push((&row[..row.len().min(max_len)], row_idx));
-            }
+                (&row[..row.len().min(max_len)], row_idx)
+            }));
         }
-        run_start = run_end;
     }
     tagged
 }
@@ -1082,12 +1015,9 @@ pub(crate) fn mine_branch_intervals<'a>(
             stack.pop();
             let end: u32 = narrow(i + 1);
             if usize::from(s_h) >= min_len && (end - s_left) as usize >= min_hits {
-                let mut min_idx = u32::MAX;
-                let mut max_idx = 0u32;
-                for &(_, row_idx) in &tagged[s_left as usize..end as usize] {
-                    min_idx = min_idx.min(row_idx);
-                    max_idx = max_idx.max(row_idx);
-                }
+                let (min_idx, max_idx) = tagged[s_left as usize..end as usize]
+                    .iter()
+                    .fold((u32::MAX, 0u32), |(lo, hi), &(_, r)| (lo.min(r), hi.max(r)));
                 intervals.push(BranchInterval {
                     start: s_left,
                     end,
@@ -1476,21 +1406,21 @@ mod tests {
             b"https://bravo.example.com/",
             b"https://charlie.example.com/",
         ];
-        let matcher = PrefixHashMatcher::from_slices(&prefixes);
+        let matcher = PrefixHashMatcher::build(prefixes.len(), |i| prefixes[i]);
         assert_eq!(matcher.disc_off, 8);
         assert_eq!(
-            matcher.match_slices(b"https://alpha.example.com/api/v2/items", &prefixes),
+            matcher.match_row(b"https://alpha.example.com/api/v2/items", |i| prefixes[i]),
             Some((prefixes[1].len(), 1))
         );
         assert_eq!(
-            matcher.match_slices(b"https://alpha.example.com/other", &prefixes),
+            matcher.match_row(b"https://alpha.example.com/other", |i| prefixes[i]),
             Some((prefixes[0].len(), 0))
         );
         assert_eq!(
-            matcher.match_slices(b"https://bravo.example.com/index", &prefixes),
+            matcher.match_row(b"https://bravo.example.com/index", |i| prefixes[i]),
             Some((prefixes[2].len(), 2))
         );
-        assert_eq!(matcher.match_slices(b"unmatched", &prefixes), None);
+        assert_eq!(matcher.match_row(b"unmatched", |i| prefixes[i]), None);
     }
 
     #[test]
