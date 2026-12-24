@@ -1810,41 +1810,6 @@ impl<'a> RadixGroupCtx<'a> {
     }
 
     #[inline]
-    pub(super) fn row_lcp_case<const IGNORE_ASCII_CASE: bool>(
-        self,
-        row_id: usize,
-        res_len: usize,
-        (pstart, pend): (u32, u32),
-        target: &[u8],
-    ) -> usize {
-        let check = res_len.min(target.len());
-        if check == 0 {
-            return 0;
-        }
-        if pstart == pend {
-            let raw = self
-                .exceptions
-                .and_then(|e| e.get(narrow(row_id)))
-                .expect("validated non-empty radix exception row");
-            return if IGNORE_ASCII_CASE {
-                raw[..check]
-                    .iter()
-                    .zip(target[..check].iter())
-                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-                    .count()
-            } else {
-                lcp_len(&raw[..check], &target[..check])
-            };
-        }
-        let packed = &self.radix_view.payload[pstart as usize..pend as usize];
-        dispatch_clean_byte!(self.meta, packed, |byte_at| {
-            (0..check)
-                .take_while(|&i| byte_eq_case::<IGNORE_ASCII_CASE>(byte_at(i), target[i]))
-                .count()
-        })
-    }
-
-    #[inline]
     pub(super) fn row_cmp_lcp(
         self,
         row_id: usize,

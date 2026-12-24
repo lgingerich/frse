@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::delta16::{delta16_supports_lcp_scan, for_each_delta16_quarter, quarter_min_plen_tail};
+use super::delta16::{for_each_delta16_quarter, quarter_min_plen_tail};
 use super::needle_set::{HeadProbe, NEEDLE_HASH_SET_MIN, NeedleSet, PackedNeedleSet};
 use super::radix::{TryPackCi, try_pack_radix_eq_needle, unpack_radix_cp_spans};
 use super::scan::{
@@ -221,12 +221,16 @@ impl FramedScan<'_> {
         };
 
         if let Some(plens) = self.fp.delta16_prefix_lens()? {
-            if delta16_supports_lcp_scan(self.fp.layout.residuals) {
-                return self.dispatch_prefix_delta16(
+            if let ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } = self.fp.layout.residuals
+            {
+                return self.dispatch_prefix_delta16_symbol(
+                    (symbol_table, payload),
                     plens,
                     LenRange::exact(target_len),
-                    body_needle,
-                    ignore_ascii_case,
+                    (body_needle, ignore_ascii_case),
                     out,
                 );
             }

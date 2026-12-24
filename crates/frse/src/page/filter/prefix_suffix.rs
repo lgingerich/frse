@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use super::delta16::delta16_supports_lcp_scan;
 use super::scan::{
     FramedScan, LenRange, PageScan, bytes_eq, has_prefix_needle_overlap, resolve_undecided_lanes,
 };
@@ -217,12 +216,16 @@ impl FramedScan<'_> {
             return Ok(());
         };
         if let Some(plens) = self.fp.delta16_prefix_lens()? {
-            if delta16_supports_lcp_scan(self.fp.layout.residuals) {
-                return self.dispatch_prefix_delta16(
+            if let ResidualLayout::Symbol {
+                symbol_table,
+                payload,
+            } = self.fp.layout.residuals
+            {
+                return self.dispatch_prefix_delta16_symbol(
+                    (symbol_table, payload),
                     plens,
                     len_range,
-                    body_prefix,
-                    ignore_ascii_case,
+                    (body_prefix, ignore_ascii_case),
                     out,
                 );
             }
