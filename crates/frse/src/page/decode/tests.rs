@@ -767,8 +767,8 @@ fn open_trusted_forged_total_raw_bytes_mask_and_range_views_never_corrupt() {
 
 #[test]
 fn inline_only_tile_guards_return_corrupt_block() {
+    use super::MaskOut;
     use super::views::decode_range_views_inline_scratch;
-    use super::{MaskTile, MaskTileScratch};
     use crate::page::repr::PageKind;
     use crate::{CodecConfig, FrseCodec, FrseError};
 
@@ -786,35 +786,26 @@ fn inline_only_tile_guards_return_corrupt_block() {
     let PageKind::Framed(fp) = page.kind() else {
         panic!("expected framed page");
     };
-    let lens = fp.row_lens().expect("row_lens");
-    let mut scratch = MaskTileScratch {
-        tile_data: Vec::new(),
-        tile_offs: Vec::new(),
-        sparse_ids: Vec::with_capacity(256),
-    };
     let (mut data, mut views) = (Vec::new(), Vec::new());
     let dec = page.decode();
-    let masks: [([u64; 4], std::ops::Range<u32>, u32); 3] = [
-        ([u64::MAX, u64::MAX, u64::MAX, u64::MAX], 0..256, 256),
-        ([u64::MAX, u64::MAX, u64::MAX, 0xFF], 0..256, 200),
-        ([0xFF, 0, 0, 0], 256..512, 8),
+    let masks: [([u64; 4], std::ops::Range<u32>); 3] = [
+        ([u64::MAX, u64::MAX, u64::MAX, u64::MAX], 0..256),
+        ([u64::MAX, u64::MAX, u64::MAX, 0xFF], 0..256),
+        ([0xFF, 0, 0, 0], 256..512),
     ];
-    for (mask, tile_range, selected) in masks {
-        let tile_bytes =
-            lens.offset_at(tile_range.end as usize) - lens.offset_at(tile_range.start as usize);
+    for (mask, tile_range) in masks {
         assert!(matches!(
-            dec.mask_views_tile_step(
+            dec.decode_masked_tiles(
                 fp,
-                MaskTile {
-                    range: tile_range,
-                    mask: &mask,
-                    row_count: 256,
-                    selected,
-                    bytes: tile_bytes,
+                tile_range,
+                &mask,
+                &mut data,
+                &mut MaskOut::Views {
+                    buffer_id: 0,
+                    inline_only: true,
+                    has_outlined: false,
+                    views: &mut views,
                 },
-                (0, true),
-                &mut scratch,
-                (&mut data, &mut views),
             ),
             Err(FrseError::CorruptBlock { .. })
         ));

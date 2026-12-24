@@ -172,26 +172,16 @@ pub(super) fn decode_direct_row_lz_range(
 #[inline]
 fn decode_delta16_groups<S>(
     (cp, range, out): (&[u8], Range<usize>, RangeOut<'_>),
-    mut state: S,
-    mut unpack_group: impl FnMut(&mut S, usize),
+    state: S,
+    unpack_group: impl FnMut(&mut S, usize),
     get_gbuf: impl Fn(&S) -> &GroupLens,
-    (mut fill_prefix, mut fill_suffix): (
+    fill: (
         impl FnMut(&S, usize, usize, &mut [u8]),
         impl FnMut(&S, usize, usize, usize, &mut [u8]),
     ),
 ) -> u32 {
     let mut chain = Delta16Chain::new(cp, out);
-    for_each_group_range(range, |g, lane, take| {
-        unpack_group(&mut state, g);
-        for idx in lane..lane + take {
-            chain.push_lane(
-                get_gbuf(&state),
-                idx,
-                |k, dst| fill_prefix(&state, g, k, dst),
-                |res_len, dst| fill_suffix(&state, g, idx, res_len, dst),
-            );
-        }
-    });
+    chain.push_groups(range, state, unpack_group, get_gbuf, fill);
     chain.written_u32()
 }
 
@@ -243,6 +233,31 @@ impl<'a> Delta16Chain<'a> {
             out_row: 0,
             prev_body_start: None,
         }
+    }
+
+    #[inline]
+    pub(super) fn push_groups<S>(
+        &mut self,
+        range: Range<usize>,
+        mut state: S,
+        mut unpack_group: impl FnMut(&mut S, usize),
+        get_gbuf: impl Fn(&S) -> &GroupLens,
+        (mut fill_prefix, mut fill_suffix): (
+            impl FnMut(&S, usize, usize, &mut [u8]),
+            impl FnMut(&S, usize, usize, usize, &mut [u8]),
+        ),
+    ) {
+        for_each_group_range(range, |g, lane, take| {
+            unpack_group(&mut state, g);
+            for idx in lane..lane + take {
+                self.push_lane(
+                    get_gbuf(&state),
+                    idx,
+                    |k, dst| fill_prefix(&state, g, k, dst),
+                    |res_len, dst| fill_suffix(&state, g, idx, res_len, dst),
+                );
+            }
+        });
     }
 
     #[inline(always)]
@@ -968,32 +983,31 @@ pub(super) fn decode_delta16_symbol_lanes(
     range: Range<usize>,
     chain: &mut Delta16Chain<'_>,
 ) {
-    let mut gbuf = GroupLens::new();
-    let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-    for_each_group_range(range, |g, lane, take| {
-        let _ = gbuf.unpack(g, src.row_lens, Some(src.plens));
-        let _ = src.sym_view.unpack_group_tok_offsets(g, &mut tok_offs);
-        for idx in lane..lane + take {
-            chain.push_lane(
-                &gbuf,
-                idx,
-                |k, dst| {
-                    let _ = src.table.decode_prefix_exact(
-                        src.sym_view.stream,
-                        tok_offs[k]..tok_offs[k + 1],
-                        dst,
-                    );
-                },
-                |_res_len, dst| {
-                    src.table.decode_random_access_tokens(
-                        src.sym_view.stream,
-                        tok_offs[idx]..tok_offs[idx + 1],
-                        dst,
-                    );
-                },
-            );
-        }
-    });
+    chain.push_groups(
+        range,
+        (GroupLens::new(), [0usize; PACKED_GROUP_SIZE + 1]),
+        |(gbuf, tok_offs), g| {
+            let _ = gbuf.unpack(g, src.row_lens, Some(src.plens));
+            let _ = src.sym_view.unpack_group_tok_offsets(g, tok_offs);
+        },
+        |(gbuf, _)| gbuf,
+        (
+            |(_, tok_offs), _, k, dst| {
+                let _ = src.table.decode_prefix_exact(
+                    src.sym_view.stream,
+                    tok_offs[k]..tok_offs[k + 1],
+                    dst,
+                );
+            },
+            |(_, tok_offs), _, idx, _, dst| {
+                src.table.decode_random_access_tokens(
+                    src.sym_view.stream,
+                    tok_offs[idx]..tok_offs[idx + 1],
+                    dst,
+                );
+            },
+        ),
+    );
 }
 
 // ================================================================================================

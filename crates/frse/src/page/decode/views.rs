@@ -76,36 +76,22 @@ pub(super) fn push_views_from_tile(
     if tile_offsets.len() <= 1 {
         return false;
     }
-    let has_cp4 = cp.len() >= 4;
-    match (all_outlined, has_cp4) {
-        (true, true) => push_views_from_tile_impl::<true, true>(
-            tile_bytes,
-            tile_offsets,
-            cp,
-            base_and_buf,
-            out_views,
-        ),
-        (true, false) => push_views_from_tile_impl::<true, false>(
-            tile_bytes,
-            tile_offsets,
-            cp,
-            base_and_buf,
-            out_views,
-        ),
-        (false, true) => push_views_from_tile_impl::<false, true>(
-            tile_bytes,
-            tile_offsets,
-            cp,
-            base_and_buf,
-            out_views,
-        ),
-        (false, false) => push_views_from_tile_impl::<false, false>(
-            tile_bytes,
-            tile_offsets,
-            cp,
-            base_and_buf,
-            out_views,
-        ),
+    macro_rules! call {
+        ($a:literal, $c:literal) => {
+            push_views_from_tile_impl::<$a, $c>(
+                tile_bytes,
+                tile_offsets,
+                cp,
+                base_and_buf,
+                out_views,
+            )
+        };
+    }
+    match (all_outlined, cp.len() >= 4) {
+        (true, true) => call!(true, true),
+        (true, false) => call!(true, false),
+        (false, true) => call!(false, true),
+        (false, false) => call!(false, false),
     }
 }
 
@@ -393,7 +379,7 @@ fn decode_whole_dict_views_with(
 ) -> Result<bool, FrseError> {
     let dict_count = wd.dict_count() as usize;
     let mut dict_views = Vec::new();
-    let (flat_bytes, dict_has_outlined, temp_buf) = if let (Some(flat), _) = wd.flat_payload() {
+    let (flat_bytes, dict_has_outlined) = if let (Some(flat), _) = wd.flat_payload() {
         let outlined = build_flat_dict_views(
             flat,
             wd.dict_row_lens()?,
@@ -401,18 +387,16 @@ fn decode_whole_dict_views_with(
             buffer_id,
             &mut dict_views,
         )?;
-        (Some(flat), outlined, None)
+        (Some(flat), outlined)
     } else {
-        let mut temp_buf = (output.capacity() == 0).then(Vec::new);
-        let dst = temp_buf.as_mut().unwrap_or(output);
         let outlined = PageDecoder::new(wd.dict_page()).range_views(
             0..wd.dict_count(),
             buffer_id,
-            dst,
+            output,
             &mut dict_views,
         )?;
         dict_views.resize(dict_count.next_power_of_two(), 0u128);
-        (None, outlined, temp_buf)
+        (None, outlined)
     };
     let gathered_outlined = gather(&dict_views)?;
     let has_outlined = dict_has_outlined && gathered_outlined;
@@ -421,11 +405,7 @@ fn decode_whole_dict_views_with(
         if has_outlined {
             output.extend_from_slice(flat);
         }
-    } else if has_outlined {
-        if let Some(buf) = temp_buf {
-            *output = buf;
-        }
-    } else {
+    } else if !has_outlined {
         output.clear();
     }
     Ok(has_outlined)
@@ -724,13 +704,13 @@ fn decode_framed_range_views(
             let sym_view = fp.symbol_view(payload)?;
             fp.with_symbol_table(symbol_table, |table| {
                 let mut scratch = FramedTileScratch::default();
-                if plens.is_none() {
-                    let cap = if table.width() == SymbolWidth::U12 {
-                        U12_VIEW_TILE_MAX_BYTES
-                    } else {
-                        VIEW_TILE_MAX_BYTES
-                    };
-                    decode_framed_views_tiled(row_lens, (cp, cap), r, views_out, |tile, out| {
+                let cap = if plens.is_none() && table.width() == SymbolWidth::U12 {
+                    U12_VIEW_TILE_MAX_BYTES
+                } else {
+                    VIEW_TILE_MAX_BYTES
+                };
+                decode_framed_views_tiled(row_lens, (cp, cap), r, views_out, |tile, out| {
+                    if plens.is_none() {
                         Ok(decode_direct_symbol_range(
                             (table, sym_view, row_lens),
                             cp,
@@ -738,9 +718,7 @@ fn decode_framed_range_views(
                             out,
                             &mut scratch.body_scratch,
                         ))
-                    })
-                } else {
-                    decode_framed_views_tiled(row_lens, default_cap, r, views_out, |tile, out| {
+                    } else {
                         let w = decode_framed_range_with_scratch(
                             fp,
                             narrow(tile.start)..narrow(tile.end),
@@ -749,8 +727,8 @@ fn decode_framed_range_views(
                             Some(table),
                         )?;
                         Ok((w, all_out))
-                    })
-                }
+                    }
+                })
             })
         }
         ResidualLayout::Radix { .. } => {
@@ -780,7 +758,7 @@ pub(super) fn decode_range_views_into(
 ) -> Result<bool, FrseError> {
     match page.kind() {
         PageKind::Framed(fp) => decode_framed_range_views(page, fp, range, views_out),
-        PageKind::WholeDict(_) | PageKind::Constant(_) => {
+        PageKind::WholeDict(_) => {
             let decoder = PageDecoder::new(page);
             let range_end = range.end as usize;
             decode_views_tiled_loop(
@@ -802,28 +780,69 @@ pub(super) fn decode_range_views_into(
                 },
             )
         }
+        PageKind::Constant(_) => unreachable!("Constant pages take decode_constant_views"),
     }
 }
 
-#[inline(always)]
-fn decode_constant_views_with(
+pub(super) enum ConstantRows<'a> {
+    Range(Range<u32>),
+    Indices(&'a [u32]),
+}
+
+pub(super) fn decode_constant_views(
     c: ConstantPage<'_>,
-    count: usize,
+    rows: ConstantRows<'_>,
     buffer_id: u32,
     output: &mut Vec<u8>,
     out_views: &mut Vec<u128>,
-    fill_masked: impl FnOnce(PageValidity<'_>, u128, &mut Vec<u128>) -> bool,
 ) -> bool {
     let val = c.value();
     let (val_view, outlined) = make_german_view_padded(val, 0, val.len(), buffer_id, 0);
     let validity = c.validity();
-    let any_valid = if matches!(validity, PageValidity::AllValid) {
+    let count = match &rows {
+        ConstantRows::Range(r) => (r.end - r.start) as usize,
+        ConstantRows::Indices(ids) => ids.len(),
+    };
+    let mut any_valid = false;
+    if matches!(validity, PageValidity::AllValid) {
         out_views.resize(count, val_view);
-        count > 0
+        any_valid = count > 0;
     } else {
         out_views.reserve(count);
-        fill_masked(validity, val_view, out_views)
-    };
+        match rows {
+            ConstantRows::Range(range) => {
+                let _ = super::for_each_validity_word(
+                    validity,
+                    range,
+                    c.page.row_count() as usize,
+                    |w, mask, take| {
+                        if w == 0 {
+                            out_views.resize(out_views.len() + take, 0u128);
+                        } else if w == mask {
+                            any_valid = true;
+                            out_views.resize(out_views.len() + take, val_view);
+                        } else {
+                            any_valid = true;
+                            for i in 0..take {
+                                out_views.push(if ((w >> i) & 1) != 0 { val_view } else { 0u128 });
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+            }
+            ConstantRows::Indices(row_ids) => {
+                for &id in row_ids {
+                    if validity.is_valid(id as usize) {
+                        any_valid = true;
+                        out_views.push(val_view);
+                    } else {
+                        out_views.push(0u128);
+                    }
+                }
+            }
+        }
+    }
     output.clear();
     if outlined && any_valid {
         output.extend_from_slice(val);
@@ -831,70 +850,4 @@ fn decode_constant_views_with(
     } else {
         false
     }
-}
-
-pub(super) fn decode_constant_range_views(
-    c: ConstantPage<'_>,
-    range: Range<u32>,
-    buffer_id: u32,
-    output: &mut Vec<u8>,
-    out_views: &mut Vec<u128>,
-) -> bool {
-    let count = (range.end - range.start) as usize;
-    let num_rows = c.page.row_count() as usize;
-    decode_constant_views_with(
-        c,
-        count,
-        buffer_id,
-        output,
-        out_views,
-        |validity, val_view, views| {
-            let mut any = false;
-            let _ = super::for_each_validity_word(validity, range, num_rows, |w, mask, take| {
-                if w == 0 {
-                    views.resize(views.len() + take, 0u128);
-                } else if w == mask {
-                    any = true;
-                    views.resize(views.len() + take, val_view);
-                } else {
-                    any = true;
-                    let mut bits = w;
-                    for _ in 0..take {
-                        views.push(if (bits & 1) != 0 { val_view } else { 0u128 });
-                        bits >>= 1;
-                    }
-                }
-                Ok(())
-            });
-            any
-        },
-    )
-}
-
-pub(super) fn decode_constant_indices_views(
-    c: ConstantPage<'_>,
-    row_ids: &[u32],
-    buffer_id: u32,
-    output: &mut Vec<u8>,
-    out_views: &mut Vec<u128>,
-) -> bool {
-    decode_constant_views_with(
-        c,
-        row_ids.len(),
-        buffer_id,
-        output,
-        out_views,
-        |validity, val_view, views| {
-            let mut any = false;
-            for &id in row_ids {
-                if validity.is_valid(id as usize) {
-                    any = true;
-                    views.push(val_view);
-                } else {
-                    views.push(0u128);
-                }
-            }
-            any
-        },
-    )
 }
