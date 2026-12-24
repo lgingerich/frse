@@ -7,10 +7,9 @@
 //!   for byte-exact parity.
 //! - `WholeDictionary`: extrapolate cardinality/IDs and encode sorted unique sample rows to price
 //!   flat vs compacted `dict_page`.
-//! - Tier-1 `RadixFast`: return exact `CountingPforSink` sizing immediately (zero BPE).
-//! - Tier-2 `Direct` / `Delta16`: encode the NULL-aligned 64-row sample chunks (capping individual
+//! - `Direct` / `Delta16`: encode the NULL-aligned 64-row sample chunks (capping individual
 //!   giant blobs to 16 KiB) and scale row-proportional vs byte-proportional sections from the
-//!   emitted `FRSE` wire layout.
+//!   emitted `FRSE` wire layout (high-entropy Radix fast-paths inside `encode_sample` with zero BPE).
 
 use super::inspect::AnchorSample;
 use super::plan::{BlockPlan, FramedPlan, WholeDictionaryCandidate, plan_block};
@@ -156,28 +155,6 @@ fn direct_raw_estimate(
     }
 }
 
-fn estimate_radix_fast(
-    sample: &AnchorSample<'_>,
-    radix: super::plan::Tier1RadixEstimate,
-    framing: FramingCost,
-) -> SizeEstimate {
-    let section_count = wire_cost::framed_section_count(
-        radix.anchor_mode,
-        radix.residual_mode,
-        sample.row_count(),
-        radix.has_const_prefix,
-        framing.has_validity,
-        radix.has_exceptions,
-    );
-    SizeEstimate {
-        estimated_bytes: framing.total_for_sections(section_count)
-            + sample.estimated_row_lens_wire() as u64
-            + radix.payload_and_aux_wire_bytes,
-        anchor_mode: radix.anchor_mode,
-        residual_mode: radix.residual_mode,
-    }
-}
-
 /// Estimate the compressed wire size and winning modes for `rows` using `encode_sample`.
 #[inline(never)]
 pub(super) fn estimate_source<'a>(
@@ -238,9 +215,6 @@ pub(super) fn estimate_source<'a>(
             scratch,
             &mut encode_sample,
         ),
-        BlockPlan::Framed(FramedPlan::RadixFast(radix)) => {
-            estimate_radix_fast(&sample, radix, framing)
-        }
         BlockPlan::Framed(FramedPlan::Direct { .. } | FramedPlan::Delta16 { .. }) => {
             estimate_framed_sample(
                 rows,

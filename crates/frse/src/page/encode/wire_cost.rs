@@ -361,28 +361,6 @@ pub(super) const fn group_offsets_wire_len(row_count: usize) -> usize {
     row_count.div_ceil(PACKED_GROUP_SIZE) * size_of::<u32>()
 }
 
-/// Exact wire bytes of a `Radix` residual across `[2] RADIX_META`, `[6] EXCEPTIONS`, and
-/// `[7] RESIDUALS`: `meta_bytes + 4 * G + packed_payload_bytes (+ RADIX_WIRE_TAIL_PAD if non-empty) + exception_wire_bytes`.
-#[inline]
-#[must_use]
-pub(super) const fn radix_residual_wire_len(
-    row_count: usize,
-    meta_bytes: usize,
-    packed_payload_bytes: usize,
-    exception_wire_bytes: usize,
-) -> usize {
-    let tail_pad = if packed_payload_bytes > 0 {
-        crate::codecs::radix::RADIX_WIRE_TAIL_PAD
-    } else {
-        0
-    };
-    meta_bytes
-        + group_offsets_wire_len(row_count)
-        + packed_payload_bytes
-        + tail_pad
-        + exception_wire_bytes
-}
-
 /// Exact wire bytes of `[7] RESIDUALS` for `ResidualMode::Raw`.
 ///
 /// When `has_group_offsets` is true (`const_prefix` combined with zero-length NULL/empty rows)
@@ -530,7 +508,10 @@ mod tests {
                 let raw_packed_len = payload.len as usize - group_offsets_wire_len(row_count);
                 let packed_len =
                     raw_packed_len.saturating_sub(crate::codecs::radix::RADIX_WIRE_TAIL_PAD);
-                let expected = radix_residual_wire_len(row_count, meta_len, packed_len, exc_len);
+                let tail_pad =
+                    usize::from(packed_len > 0) * crate::codecs::radix::RADIX_WIRE_TAIL_PAD;
+                let expected =
+                    meta_len + group_offsets_wire_len(row_count) + packed_len + tail_pad + exc_len;
                 assert_eq!(
                     read_slot(bytes, SLOT_RADIX_META)
                         + read_slot(bytes, SLOT_EXCEPTIONS)
