@@ -110,84 +110,115 @@ impl PreparedRadix {
         let ceiling = u64_to_usize(budget.ceiling_bytes);
         let extra = budget.extra_meta_bytes as usize;
         let group_offsets = wire_cost::group_offsets_wire_len(rows.len());
+        let mk_sizes = |payload_est: usize, meta: usize| PforSizes {
+            total_raw_bytes: narrow(total_raw),
+            payload_estimate: narrow(payload_est),
+            meta_bytes: narrow(meta),
+            ceiling_bytes: narrow(ceiling),
+        };
         match candidate {
             PrebuiltRadix::Radix4(Radix4Candidate::SkeletonNibble16 { alphabet, skeleton }) => {
                 let valid_count = rows.len() - rows.null_count();
                 let per_row = usize::from(skeleton.variable_len()).div_ceil(2);
                 let meta = extra + Alphabet16::WIRE_LEN + skeleton.wire_len() + group_offsets;
-                if meta >= ceiling {
-                    return None;
-                }
-                Some(Self::SkeletonNibble16 {
+                (meta < ceiling).then(|| Self::SkeletonNibble16 {
                     alphabet,
                     skeleton,
-                    sizes: PforSizes {
-                        total_raw_bytes: narrow(total_raw),
-                        payload_estimate: narrow((valid_count * per_row).min(total_raw)),
-                        meta_bytes: narrow(meta),
-                        ceiling_bytes: narrow(ceiling),
-                    },
+                    sizes: mk_sizes((valid_count * per_row).min(total_raw), meta),
                 })
             }
             PrebuiltRadix::Radix4(Radix4Candidate::Nibble16 { alphabet, all_fit }) => {
                 let max_saving = exact_radix_saving(rows, 1);
                 let min_payload = total_raw - max_saving;
                 let meta = extra + Alphabet16::WIRE_LEN + group_offsets;
-                if max_saving <= Alphabet16::WIRE_LEN || min_payload + meta >= ceiling {
-                    return None;
-                }
-                Some(Self::Nibble16 {
-                    alphabet,
-                    assert_no_exceptions: trust_all_fit && all_fit,
-                    sizes: PforSizes {
-                        total_raw_bytes: narrow(total_raw),
-                        payload_estimate: narrow(min_payload),
-                        meta_bytes: narrow(meta),
-                        ceiling_bytes: narrow(ceiling),
-                    },
+                (max_saving > Alphabet16::WIRE_LEN && min_payload + meta < ceiling).then(|| {
+                    Self::Nibble16 {
+                        alphabet,
+                        assert_no_exceptions: trust_all_fit && all_fit,
+                        sizes: mk_sizes(min_payload, meta),
+                    }
                 })
             }
             PrebuiltRadix::Radix64(cand) => {
+                // `ceil(6L / 8) == L - floor(L / 4)`, so every valid row saves `floor(L / 4)` B.
                 let max_saving = exact_radix_saving(rows, 2);
                 let min_payload = total_raw - max_saving;
                 let meta = extra + Alphabet64::WIRE_LEN + group_offsets;
-                // `ceil(6L / 8) == L - floor(L / 4)`, so every valid row saves `floor(L / 4)` B.
-                if max_saving <= Alphabet64::WIRE_LEN || min_payload + meta >= ceiling {
-                    return None;
-                }
-                let alphabet = refine_radix64_alphabet(cand, rows);
-                Some(Self::Radix64 {
-                    alphabet,
-                    sizes: PforSizes {
-                        total_raw_bytes: narrow(total_raw),
-                        payload_estimate: narrow(min_payload),
-                        meta_bytes: narrow(meta),
-                        ceiling_bytes: narrow(ceiling),
-                    },
+                (max_saving > Alphabet64::WIRE_LEN && min_payload + meta < ceiling).then(|| {
+                    Self::Radix64 {
+                        alphabet: refine_radix64_alphabet(cand, rows),
+                        sizes: mk_sizes(min_payload, meta),
+                    }
                 })
             }
+        }
+    }
+
+    fn sizes(&self) -> &PforSizes {
+        match self {
+            Self::SkeletonNibble16 { sizes, .. }
+            | Self::Nibble16 { sizes, .. }
+            | Self::Radix64 { sizes, .. } => sizes,
+        }
+    }
+
+    fn section_meta(&self) -> RadixSectionMeta {
+        match self {
+            Self::SkeletonNibble16 {
+                alphabet, skeleton, ..
+            } => RadixSectionMeta {
+                mode: ResidualMode::SkeletonNibble16,
+                meta_ascii: alphabet.is_ascii() && skeleton.is_ascii(),
+                assert_no_exceptions: false,
+            },
+            Self::Nibble16 {
+                alphabet,
+                assert_no_exceptions,
+                ..
+            } => RadixSectionMeta {
+                mode: ResidualMode::Nibble16,
+                meta_ascii: alphabet.is_ascii(),
+                assert_no_exceptions: *assert_no_exceptions,
+            },
+            Self::Radix64 { alphabet, .. } => RadixSectionMeta {
+                mode: ResidualMode::Radix64,
+                meta_ascii: alphabet.is_ascii(),
+                assert_no_exceptions: false,
+            },
+        }
+    }
+
+    fn write_meta(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::SkeletonNibble16 {
+                alphabet, skeleton, ..
+            } => {
+                alphabet.write_wire(out);
+                skeleton.write_wire(out);
+            }
+            Self::Nibble16 { alphabet, .. } => alphabet.write_wire(out),
+            Self::Radix64 { alphabet, .. } => alphabet.write_wire(out),
         }
     }
 
     /// True iff exact packed payload + metadata + PFOR exceptions beat `sizes.ceiling_bytes`
     /// without allocating the packed payload.
     fn beats_ceiling<'a>(&self, rows: &dyn RowSource<'a>) -> bool {
+        let sizes = self.sizes();
         match self {
             Self::SkeletonNibble16 {
-                alphabet,
-                skeleton,
-                sizes,
+                alphabet, skeleton, ..
             } => count_with_pfor_exceptions(rows, sizes, |row, out| {
                 skeleton.try_encode_row::<true>(row, alphabet, out)
             })
             .is_some(),
-            Self::Nibble16 {
-                alphabet, sizes, ..
-            } => count_with_pfor_exceptions(rows, sizes, |row, out| {
-                alphabet.try_encode_row::<true>(row, out)
-            })
-            .is_some(),
-            Self::Radix64 { alphabet, sizes } => {
+            Self::Nibble16 { alphabet, .. } => {
+                count_with_pfor_exceptions(rows, sizes, |row, out| {
+                    alphabet.try_encode_row::<true>(row, out)
+                })
+                .is_some()
+            }
+            Self::Radix64 { alphabet, .. } => {
                 count_with_pfor_exceptions(rows, sizes, |row, out| {
                     alphabet.try_encode_row::<true>(row, out)
                 })
@@ -204,51 +235,33 @@ impl PreparedRadix {
         rows: &dyn RowSource<'a>,
         builder: &mut WireBlockBuilder<'_>,
     ) -> Result<Option<EmittedResidual>, FrseError> {
+        let sizes = self.sizes();
+        let meta = self.section_meta();
+        let write_meta = |out: &mut Vec<u8>| self.write_meta(out);
         match self {
             Self::SkeletonNibble16 {
-                alphabet,
-                skeleton,
-                sizes,
+                alphabet, skeleton, ..
             } => emit_radix_sections_into(
                 rows,
                 sizes,
-                RadixSectionMeta {
-                    mode: ResidualMode::SkeletonNibble16,
-                    meta_ascii: alphabet.is_ascii() && skeleton.is_ascii(),
-                    assert_no_exceptions: false,
-                },
-                |out| {
-                    alphabet.write_wire(out);
-                    skeleton.write_wire(out);
-                },
+                meta,
+                write_meta,
                 |row, out| skeleton.try_encode_row::<false>(row, alphabet, out),
                 builder,
             ),
-            Self::Nibble16 {
-                alphabet,
-                assert_no_exceptions,
-                sizes,
-            } => emit_radix_sections_into(
+            Self::Nibble16 { alphabet, .. } => emit_radix_sections_into(
                 rows,
                 sizes,
-                RadixSectionMeta {
-                    mode: ResidualMode::Nibble16,
-                    meta_ascii: alphabet.is_ascii(),
-                    assert_no_exceptions: *assert_no_exceptions,
-                },
-                |out| alphabet.write_wire(out),
+                meta,
+                write_meta,
                 |row, out| alphabet.try_encode_row::<false>(row, out),
                 builder,
             ),
-            Self::Radix64 { alphabet, sizes } => emit_radix_sections_into(
+            Self::Radix64 { alphabet, .. } => emit_radix_sections_into(
                 rows,
                 sizes,
-                RadixSectionMeta {
-                    mode: ResidualMode::Radix64,
-                    meta_ascii: alphabet.is_ascii(),
-                    assert_no_exceptions: false,
-                },
-                |out| alphabet.write_wire(out),
+                meta,
+                write_meta,
                 |row, out| alphabet.try_encode_row::<false>(row, out),
                 builder,
             ),
@@ -390,21 +403,6 @@ pub(super) fn emit_or_defer_radix_step<'a>(
     })
 }
 
-/// Try `Radix4` first and fall through to `Radix64` when no `Radix4` candidate emits or defers.
-pub(super) fn emit_or_defer_radix_into<'a>(
-    residuals: &dyn RowSource<'a>,
-    sample: &RadixSample<'_>,
-    budget: RadixBudget,
-    builder: &mut WireBlockBuilder<'_>,
-) -> Result<FastResidual, FrseError> {
-    match emit_or_defer_radix_step(residuals, sample, budget, false, builder)? {
-        FastResidual::Deferred(None) => {
-            emit_or_defer_radix_step(residuals, sample, budget, true, builder)
-        }
-        result => Ok(result),
-    }
-}
-
 /// Emit `residuals` directly into `builder` right away when they are empty or high-entropy
 /// `SkeletonNibble16` / `Nibble16` / `Radix64`; otherwise defer to `Symbol` training.
 #[inline(never)]
@@ -437,7 +435,12 @@ pub(super) fn emit_fast_residual_into<'a>(
         return Ok(FastResidual::Deferred(None));
     }
     let budget = RadixBudget::new(total_residual_bytes, ceiling_bytes, 0);
-    emit_or_defer_radix_into(residuals, sample, budget, builder)
+    match emit_or_defer_radix_step(residuals, sample, budget, false, builder)? {
+        FastResidual::Deferred(None) => {
+            emit_or_defer_radix_step(residuals, sample, budget, true, builder)
+        }
+        result => Ok(result),
+    }
 }
 
 /// Try a deferred radix candidate against `ceiling` (the already-emitted branch wire size when
@@ -809,39 +812,18 @@ impl SymbolEmitCtx<'_> {
             cp,
             builder,
         )?;
-        self.finish_symbol_or_radix_or_raw_into(
-            residuals,
-            (raw, raw_wire),
-            (symbol_emitted, deferred_radix, cp),
-            builder,
-        )
-    }
-
-    /// Shared post-Symbol MDL cascade (`DeferredRadix` -> `RowLz` -> kept `Symbol` -> `Raw`).
-    #[inline(never)]
-    fn finish_symbol_or_radix_or_raw_into<'a>(
-        &mut self,
-        residuals: &dyn RowSource<'a>,
-        (raw, raw_wire): (RawResidualSpec, usize),
-        (symbol_emitted, deferred_radix, cp): (
-            Option<EmittedSymbol>,
-            Option<DeferredRadix>,
-            BuilderCheckpoint,
-        ),
-        builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<(EmittedResidual, Option<PendingSymbolCache>), FrseError> {
-        let total_residual_bytes = u64_to_usize(raw.total_bytes);
         let ceiling = symbol_emitted
             .as_ref()
             .map_or(raw_wire, |&(wire, _, _)| wire);
         assert!(ceiling <= raw_wire, "a kept Symbol beats Raw");
+        let rollback_cp = symbol_emitted.is_some().then_some(cp);
         if let Some(deferred) = deferred_radix
             && let Some(emitted) = try_emit_deferred_radix_into(
                 residuals,
                 total_residual_bytes,
                 ceiling,
                 deferred,
-                symbol_emitted.is_some().then_some(cp),
+                rollback_cp,
                 builder,
             )?
         {
@@ -852,7 +834,7 @@ impl SymbolEmitCtx<'_> {
                 residuals,
                 total_residual_bytes,
                 ceiling,
-                symbol_emitted.is_some().then_some(cp),
+                rollback_cp,
                 self.scratch,
                 builder,
             )?

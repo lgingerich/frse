@@ -5,14 +5,10 @@
 //! [`crate::page::layout`], [`crate::codecs::mini_block`], and [`crate::util::indexed_packed`],
 //! and is locked by a byte-exact golden parity test against [`crate::FrseBuf::compressed_bytes`].
 
-#[cfg(test)]
-use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
 };
 use crate::config::CodecConfig;
-#[cfg(test)]
-use crate::page::layout::CHECKSUM_BYTES;
 use crate::page::layout::{AnchorMode, DELTA16_GROUP_SIZE, ResidualMode, header_and_dir_bytes};
 use crate::util::bytes::lcp_len;
 use crate::util::wire::{
@@ -71,6 +67,14 @@ pub(super) fn effective_block_config(
 #[must_use]
 pub(super) fn scale_bytes(bytes: usize, scale: f64) -> usize {
     f64_to_usize(((bytes as f64) * scale).round())
+}
+
+/// True iff a global `const_prefix` of length `cp_len` clears the standard wire break-even
+/// threshold (`cp_len >= 2` and `nonempty_rows * cp_len > 4 + cp_len + 16`).
+#[inline]
+#[must_use]
+pub(super) const fn const_prefix_clears_threshold(cp_len: usize, nonempty_rows: usize) -> bool {
+    cp_len >= 2 && nonempty_rows.saturating_mul(cp_len) > 4 + cp_len + 16
 }
 
 /// Exact wire bytes of an uncompressed zero-copy `Direct + Raw`/`Empty` embedded `dict_page`
@@ -278,44 +282,15 @@ pub(super) const fn delta16_symbol_tok_counts_floor(
     } else {
         full_groups
     };
-    let inactive = full_groups - active;
     1 + full_groups * INDEXED_PACKED_DIR_ENTRY_BYTES
         + active * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=1)
-        + inactive * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
+        + (full_groups - active) * packed_group_wire_len(PACKED_GROUP_SIZE, 0..=0)
         + crate::util::tok_index::SYMBOL_WIRE_TAIL_PAD
 }
 
 // ================================================================================================
 // MiniBlockIds (inline-sparse indexed wire layout)
 // ================================================================================================
-
-/// Exact `MiniBlockIds` wire length matching `MiniBlockIds::indexed_wire_len`.
-#[cfg(test)]
-#[inline]
-#[must_use]
-pub(super) const fn mini_block_ids_wire_len(
-    row_count: usize,
-    dict_count: usize,
-    packed_data_len: usize,
-) -> usize {
-    if dict_count <= 1 {
-        return MINI_BLOCK_HEADER_BYTES;
-    }
-    let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
-    let const_stride = if dict_count <= MINI_CONST_U16_MAX_DICT {
-        size_of::<u16>()
-    } else {
-        size_of::<u32>()
-    };
-    let off_stride = if packed_data_len == 0 {
-        0
-    } else if packed_data_len <= u16::MAX as usize {
-        size_of::<u16>()
-    } else {
-        size_of::<u32>()
-    };
-    MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_data_len
-}
 
 /// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
 #[must_use]
@@ -328,23 +303,20 @@ pub(super) fn estimate_mini_block_ids_wire(
     if bit_width == 0 || group_count == 0 {
         return MINI_BLOCK_HEADER_BYTES;
     }
-    let group_rows = row_count.min(MINI_BLOCK_ROWS);
-    let dense_group_bytes = packed_group_bytes(group_rows, bit_width);
     let packed_estimate = f64_to_usize(
-        ((group_count as f64) * (1.0 - constant_fraction) * (dense_group_bytes as f64)).round(),
+        ((group_count as f64)
+            * (1.0 - constant_fraction)
+            * (packed_group_bytes(row_count.min(MINI_BLOCK_ROWS), bit_width) as f64))
+            .round(),
     );
     // bit_width <= 15 guarantees dict_count <= 32_768 <= MINI_CONST_U16_MAX_DICT (0xFFFE).
-    let const_stride = if bit_width <= 15 {
-        size_of::<u16>()
-    } else {
-        size_of::<u32>()
-    };
+    let const_stride = if bit_width <= 15 { 2 } else { 4 };
     let off_stride = if packed_estimate == 0 {
         0
     } else if packed_estimate <= usize::from(u16::MAX) {
-        size_of::<u16>()
+        2
     } else {
-        size_of::<u32>()
+        4
     };
     MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_estimate
 }
@@ -442,12 +414,37 @@ pub(super) fn for_each_delta16_group_row_stripped<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
     use crate::page::layout::{
-        FramedLayout, ResidualLayout, SLOT_DICT_IDS, SLOT_DICT_PAGE, SLOT_EXCEPTIONS,
-        SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE, SLOT_VALIDITY,
-        ValidatedLayout,
+        CHECKSUM_BYTES, FramedLayout, ResidualLayout, SLOT_DICT_IDS, SLOT_DICT_PAGE,
+        SLOT_EXCEPTIONS, SLOT_RADIX_META, SLOT_RESIDUALS, SLOT_ROW_LENS, SLOT_SYMBOL_TABLE,
+        SLOT_VALIDITY, ValidatedLayout,
     };
     use crate::page::{EncodeInput, FrseCodec};
+
+    const fn mini_block_ids_wire_len(
+        row_count: usize,
+        dict_count: usize,
+        packed_data_len: usize,
+    ) -> usize {
+        if dict_count <= 1 {
+            return MINI_BLOCK_HEADER_BYTES;
+        }
+        let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
+        let const_stride = if dict_count <= MINI_CONST_U16_MAX_DICT {
+            2
+        } else {
+            4
+        };
+        let off_stride = if packed_data_len == 0 {
+            0
+        } else if packed_data_len <= u16::MAX as usize {
+            2
+        } else {
+            4
+        };
+        MINI_BLOCK_HEADER_BYTES + group_count * (const_stride + off_stride) + packed_data_len
+    }
 
     fn read_slot(bytes: &[u8], slot: usize) -> usize {
         let mask = bytes[5];

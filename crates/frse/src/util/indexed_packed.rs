@@ -72,26 +72,23 @@ pub(crate) fn write_indexed_packed<V: PackedValues + ?Sized>(values: &V, out: &m
     let payload_start = out.len();
     let mut cumulative_sum = 0u32;
     let const_group_sum = u64::from(first) * (PACKED_GROUP_SIZE as u64);
-    for group_index in 0..diff_g {
+    for group_index in 0..group_count {
         let wire_offset = u32::try_from(out.len() - payload_start)
             .expect("indexed packed u32 payload fits in u32");
         let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
         out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
         out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
-        write_constant_packed_group(first, out);
-        cumulative_sum = u32::try_from(u64::from(cumulative_sum) + const_group_sum)
-            .expect("indexed packed u32 cumulative sum fits in u32");
-    }
-    for group_index in diff_g..group_count {
-        let start = group_index * PACKED_GROUP_SIZE;
-        let end = (start + PACKED_GROUP_SIZE).min(count);
-        let wire_offset = u32::try_from(out.len() - payload_start)
-            .expect("indexed packed u32 payload fits in u32");
-        let entry_pos = dir_start + group_index * DIR_ENTRY_BYTES;
-        out[entry_pos..entry_pos + 4].copy_from_slice(&wire_offset.to_le_bytes());
-        out[entry_pos + 4..entry_pos + 8].copy_from_slice(&cumulative_sum.to_le_bytes());
-        let group = values.group(start..end, &mut group_buf);
-        let group_sum = write_packed_group_and_sum(group, out);
+        let group_sum = if group_index < diff_g {
+            write_constant_packed_group(first, out);
+            const_group_sum
+        } else {
+            let start = group_index * PACKED_GROUP_SIZE;
+            let group = values.group(
+                start..(start + PACKED_GROUP_SIZE).min(count),
+                &mut group_buf,
+            );
+            write_packed_group_and_sum(group, out)
+        };
         cumulative_sum = u32::try_from(u64::from(cumulative_sum) + group_sum)
             .expect("indexed packed u32 cumulative sum fits in u32");
     }
@@ -161,8 +158,21 @@ impl<'a> IndexedPackedU32<'a> {
             });
         };
         let mode = match tag {
-            MODE_CONSTANT => open_constant_mode(bytes)?,
-            MODE_INDEXED => open_indexed_mode(bytes, count)?,
+            MODE_CONSTANT => {
+                let mut r = WireReader::new(&bytes[1..]);
+                let val = r.read_u32_le()?;
+                r.finish()?;
+                IndexedMode::Constant(val)
+            }
+            MODE_INDEXED => {
+                let mut r = WireReader::new(&bytes[1..]);
+                let dir =
+                    r.read_bytes((count as usize).div_ceil(PACKED_GROUP_SIZE) * DIR_ENTRY_BYTES)?;
+                IndexedMode::Indexed {
+                    dir,
+                    payload: r.read_rest(),
+                }
+            }
             other => {
                 return Err(FrseError::InvalidTag {
                     field: "IndexedPackedU32",
@@ -343,6 +353,16 @@ impl<'a> IndexedPackedU32<'a> {
         }
     }
 
+    /// Unpack `group_index`, returning `(group_cum + sum(buf[..lanes]), buf[lanes])`.
+    #[inline]
+    fn group_prefix_sum(&self, group_index: usize, lanes: usize) -> (u32, u32) {
+        let mut buf = [0u32; PACKED_GROUP_SIZE];
+        let glen = self.unpack_group(group_index, &mut buf);
+        let take = lanes.min(glen);
+        let sum = self.group_cum(group_index) + buf[..take].iter().copied().sum::<u32>();
+        (sum, if lanes < glen { buf[lanes] } else { 0 })
+    }
+
     /// Return the cumulative sum of all elements strictly before `index` (`index <= self.len()`).
     #[inline]
     #[must_use]
@@ -351,22 +371,20 @@ impl<'a> IndexedPackedU32<'a> {
         if index == 0 {
             return 0;
         }
-        if index == self.count as usize {
-            return self.total_sum();
-        }
         match self.mode {
             IndexedMode::Empty => 0,
             IndexedMode::Constant(val) => narrow::<u32, _>(index) * val,
+            IndexedMode::Indexed { .. } if index == self.count as usize => {
+                self.group_prefix_sum(self.group_count() - 1, PACKED_GROUP_SIZE)
+                    .0
+            }
             IndexedMode::Indexed { .. } => {
-                let group_index = index / PACKED_GROUP_SIZE;
-                let lane = index % PACKED_GROUP_SIZE;
-                let base = self.group_cum(group_index);
+                let (g, lane) = (index / PACKED_GROUP_SIZE, index % PACKED_GROUP_SIZE);
                 if lane == 0 {
-                    return base;
+                    self.group_cum(g)
+                } else {
+                    self.group_prefix_sum(g, lane).0
                 }
-                let mut buf = [0u32; PACKED_GROUP_SIZE];
-                self.unpack_group(group_index, &mut buf);
-                base + buf[..lane].iter().copied().sum::<u32>()
             }
         }
     }
@@ -381,69 +399,15 @@ impl<'a> IndexedPackedU32<'a> {
             IndexedMode::Empty => unreachable!("index < 0 is impossible"),
             IndexedMode::Constant(val) => (narrow::<u32, _>(index) * val, val),
             IndexedMode::Indexed { .. } => {
-                let group_index = index / PACKED_GROUP_SIZE;
-                let lane = index % PACKED_GROUP_SIZE;
-                let base = self.group_cum(group_index);
+                let (g, lane) = (index / PACKED_GROUP_SIZE, index % PACKED_GROUP_SIZE);
                 if lane == 0 {
-                    return (base, self.value_at(index));
+                    (self.group_cum(g), self.value_at(index))
+                } else {
+                    self.group_prefix_sum(g, lane)
                 }
-                let mut buf = [0u32; PACKED_GROUP_SIZE];
-                self.unpack_group(group_index, &mut buf);
-                (base + buf[..lane].iter().copied().sum::<u32>(), buf[lane])
             }
         }
     }
-
-    /// Return the exact sum of all elements in `O(1)` time (unpacking at most the final group).
-    #[inline]
-    #[must_use]
-    fn total_sum(&self) -> u32 {
-        match self.mode {
-            IndexedMode::Empty => 0,
-            IndexedMode::Constant(val) => self.count * val,
-            IndexedMode::Indexed { .. } => {
-                let last_group = self.group_count() - 1;
-                let base = self.group_cum(last_group);
-                let mut buf = [0u32; PACKED_GROUP_SIZE];
-                let len = self.unpack_group(last_group, &mut buf);
-                base + buf[..len].iter().copied().sum::<u32>()
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn open_constant_mode<'a>(bytes: &'a [u8]) -> Result<IndexedMode<'a>, FrseError> {
-    if bytes.len() < 5 {
-        return Err(FrseError::Truncated {
-            expected: 5,
-            actual: bytes.len() as u64,
-        });
-    }
-    if bytes.len() > 5 {
-        return Err(FrseError::TrailingBytes {
-            remaining: (bytes.len() - 5) as u64,
-        });
-    }
-    Ok(IndexedMode::Constant(u32::from_le_bytes([
-        bytes[1], bytes[2], bytes[3], bytes[4],
-    ])))
-}
-
-#[inline(always)]
-fn open_indexed_mode<'a>(bytes: &'a [u8], count: u32) -> Result<IndexedMode<'a>, FrseError> {
-    let groups = (count as usize).div_ceil(PACKED_GROUP_SIZE);
-    let payload_start = 1 + groups * DIR_ENTRY_BYTES;
-    if bytes.len() < payload_start {
-        return Err(FrseError::Truncated {
-            expected: payload_start as u64,
-            actual: bytes.len() as u64,
-        });
-    }
-    Ok(IndexedMode::Indexed {
-        dir: &bytes[1..payload_start],
-        payload: &bytes[payload_start..],
-    })
 }
 
 #[inline(always)]
@@ -589,7 +553,7 @@ mod tests {
             assert_eq!(view.len(), count);
             assert_eq!(view.is_empty(), values.is_empty());
             assert_eq!(view.group_count(), values.len().div_ceil(PACKED_GROUP_SIZE));
-            assert_eq!(view.total_sum(), expected_sum);
+            assert_eq!(view.offset_at(values.len()), expected_sum);
 
             let mut running = 0u32;
             for (idx, &expected) in values.iter().enumerate() {

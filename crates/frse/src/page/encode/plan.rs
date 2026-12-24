@@ -280,7 +280,7 @@ fn estimate_framed_algebraic_floor(
     // Irreducible `Symbol` wire framing beyond `header_and_dir(3) + row_lens`:
     // `4` (SymbolTable header) + `2 * |Sigma|` (single-byte fallback entries) + `4` (`stream_len`)
     // + `5` (minimum constant `IndexedPackedU32` token-offset header).
-    let sym_base_overhead = 8 + 2 * (sample.body_distinct_bytes as usize);
+    let sym_base_overhead = 8 + 2 * (sample.post.body_distinct_bytes as usize);
     let sym_min_overhead = sym_base_overhead + 5;
 
     let w_framed_raw = (header_and_dir_bytes(2) + cp_overhead + row_lens_wire + body_bytes) as f64;
@@ -288,27 +288,27 @@ fn estimate_framed_algebraic_floor(
     let w_framed_direct =
         (framed_overhead + cp_overhead + row_lens_wire + sym_min_overhead) as f64 + direct_floor;
     let w_framed_delta16 = if config.allow_delta16()
-        && sample.delta16_saved_bytes > 0
-        && sample.sampled_body_bytes > 0
+        && sample.post.delta16_saved_bytes > 0
+        && sample.post.sampled_body_bytes > 0
     {
         let leaders = est_nonempty_body_rows.div_ceil(DELTA16_GROUP_SIZE);
         let leader_bytes =
             (leaders as f64) * (body_bytes as f64) / (est_nonempty_body_rows.max(1) as f64);
-        let d16_saved_full = (body_bytes as f64) * (sample.delta16_saved_bytes as f64)
-            / (sample.sampled_body_bytes as f64);
+        let d16_saved_full = (body_bytes as f64) * (sample.post.delta16_saved_bytes as f64)
+            / (sample.post.sampled_body_bytes as f64);
         let d16_res_bytes = ((body_bytes as f64) - d16_saved_full).max(leader_bytes);
         let d16_zero_full = (est_nonempty_body_rows as f64)
-            * (sample.delta16_zero_suffix_rows as f64)
-            / (sample.sampled_nonempty_body_rows.max(1) as f64);
+            * (sample.post.delta16_zero_suffix_rows as f64)
+            / (sample.post.sampled_nonempty_body_rows.max(1) as f64);
         let d16_nonempty_suffix_rows =
             ((est_nonempty_body_rows as f64) - d16_zero_full).max(leaders as f64);
-        let d16_plen_wire = sample.delta16_plen_wire_scaled as f64;
+        let d16_plen_wire = sample.post.delta16_plen_wire_scaled as f64;
         let w_d16_raw =
             (framed_overhead + cp_overhead + row_lens_wire) as f64 + d16_plen_wire + d16_res_bytes;
         let d16_tok_counts = wire_cost::delta16_symbol_tok_counts_floor(
             sample.row_count(),
             sample.active_group_count(),
-            sample.delta16_zero_suffix_rows > 0,
+            sample.post.delta16_zero_suffix_rows > 0,
         );
         let d16_sym_floor = (d16_res_bytes / c_upper).max(d16_nonempty_suffix_rows);
         let w_d16_sym = (framed_overhead
@@ -354,7 +354,7 @@ fn select_tier0_whole_dictionary(
     let dict_row_lens_est = sample.estimate_unique_row_lens_wire(est_total_distinct);
     let wd_overhead = 2 * header_and_dir_bytes(2);
 
-    if sample.standard_cp_len > 0 && sample.sampled_nonempty_body_rows == 0 {
+    if sample.standard_cp_len > 0 && sample.post.sampled_nonempty_body_rows == 0 {
         let w_wd_flat = wd_overhead + ids_wire_est + dict_row_lens_est + est_unique_bytes;
         return sample.sampled_nonempty_count >= 2 && w_wd_flat < target_raw_bytes;
     }
@@ -362,8 +362,8 @@ fn select_tier0_whole_dictionary(
     let body = PostCpBody::compute(sample, target_raw_bytes, config);
     let avg_body_len = (body.body_bytes as f64) / (body.est_nonempty_body_rows.max(1) as f64);
     let c_upper = tier0_compressibility_upper_bound(
-        sample.body_distinct_bytes,
-        sample.body_entropy_bits,
+        sample.post.body_distinct_bytes,
+        sample.post.body_entropy_bits,
         avg_body_len,
     );
     let w_framed = estimate_framed_algebraic_floor(sample, config, body, c_upper);
@@ -397,10 +397,10 @@ fn estimate_tier2_long_prefix(
     full_nonempty_body_rows: usize,
     config: &CodecConfig,
 ) -> LongPrefixSavingsEstimate {
-    if !config.allow_long_prefix() || sample.sampled_nonempty_body_rows < 3 {
+    if !config.allow_long_prefix() || sample.post.sampled_nonempty_body_rows < 3 {
         return LongPrefixSavingsEstimate::default();
     }
-    let total_nonempty = sample.sampled_nonempty_body_rows as usize;
+    let total_nonempty = sample.post.sampled_nonempty_body_rows as usize;
     let stride = (total_nonempty / TIER2_LP_HEADS_MAX).max(1);
     let mut heads: Vec<(&[u8], u32)> = Vec::with_capacity(total_nonempty.min(TIER2_LP_HEADS_MAX));
     let mut seen = 0usize;
@@ -471,7 +471,7 @@ fn symbol_cannot_amortize_exact(
     let delta16_drops_cp = is_delta16
         && cp_len > 0
         && !delta16_const_prefix_worthwhile(sample.sampled_nonempty_count as usize, cp_len);
-    if delta16_drops_cp && sample.sampled_nonempty_body_rows < sample.sampled_nonempty_count {
+    if delta16_drops_cp && sample.post.sampled_nonempty_body_rows < sample.sampled_nonempty_count {
         return false;
     }
     let effective_cp_len = if delta16_drops_cp { 0 } else { cp_len };
@@ -486,24 +486,24 @@ fn symbol_cannot_amortize_exact(
         } else {
             0
         };
-        (sample.delta16_body_bytes as usize).saturating_add(extra_leader_bytes)
+        (sample.post.delta16_body_bytes as usize).saturating_add(extra_leader_bytes)
     } else {
-        sample.sampled_body_bytes as usize
+        sample.post.sampled_body_bytes as usize
     };
     if res_bytes == 0 {
         return true;
     }
     let res_nonempty = if is_delta16 {
-        (sample.sampled_nonempty_body_rows - sample.delta16_zero_suffix_rows) as usize
+        (sample.post.sampled_nonempty_body_rows - sample.post.delta16_zero_suffix_rows) as usize
     } else {
-        sample.sampled_nonempty_body_rows as usize
+        sample.post.sampled_nonempty_body_rows as usize
     };
     let min_tokens = if !is_delta16 && config.allow_long_prefix() {
         res_nonempty
     } else {
         res_nonempty.max(res_bytes.div_ceil(usize::from(PHRASE_LEN_MAX)))
     };
-    let sym_wire_floor = 20 + 2 * (sample.body_distinct_bytes as usize) + min_tokens;
+    let sym_wire_floor = 20 + 2 * (sample.post.body_distinct_bytes as usize) + min_tokens;
     let raw_group_offsets = effective_cp_len > 0
         && (sample.has_nulls() || sample.sampled_nonempty_count < sample.sampled_valid_count);
     let raw_wire =
@@ -554,13 +554,15 @@ fn should_pick_delta16_tier2(
     let est_nonempty_body_rows = body.est_nonempty_body_rows as usize;
     let cp_overhead = if cp_len > 0 { (4 + cp_len) as f64 } else { 0.0 };
     let lp = estimate_tier2_long_prefix(sample, cp_len, est_nonempty_body_rows, config);
-    let c_sym =
-        tier2_symbol_compression_factor(sample.body_distinct_bytes, sample.body_entropy_bits);
-    let d16_saved_full = (body_bytes as f64) * (sample.delta16_saved_bytes as f64)
-        / (sample.sampled_body_bytes as f64);
-    let d16_plen_wire = sample.delta16_plen_wire_scaled as f64;
-    let est_split_rows = (est_nonempty_body_rows as f64) * (sample.delta16_split_rows as f64)
-        / (sample.sampled_nonempty_body_rows.max(1) as f64);
+    let c_sym = tier2_symbol_compression_factor(
+        sample.post.body_distinct_bytes,
+        sample.post.body_entropy_bits,
+    );
+    let d16_saved_full = (body_bytes as f64) * (sample.post.delta16_saved_bytes as f64)
+        / (sample.post.sampled_body_bytes as f64);
+    let d16_plen_wire = sample.post.delta16_plen_wire_scaled as f64;
+    let est_split_rows = (est_nonempty_body_rows as f64) * (sample.post.delta16_split_rows as f64)
+        / (sample.post.sampled_nonempty_body_rows.max(1) as f64);
     let split_frag_bytes = if is_sorted_unique {
         0.0
     } else {
@@ -603,8 +605,8 @@ fn plan_tier2_framed(
 ) -> FramedPlan {
     let body = PostCpBody::compute(sample, target_raw_bytes, config);
     let is_delta16 = config.allow_delta16()
-        && sample.delta16_saved_bytes > 0
-        && sample.sampled_body_bytes > 0
+        && sample.post.delta16_saved_bytes > 0
+        && sample.post.sampled_body_bytes > 0
         && body.body_bytes > 0
         && ((config.force_delta16() && !is_sorted_unique)
             || should_pick_delta16_tier2(sample, body, config, is_sorted_unique));
@@ -892,7 +894,7 @@ mod tests {
         let handle_sample =
             AnchorSample::collect(&SliceRows::new(&handle_refs, None).expect("rows"));
         assert!(
-            handle_sample.delta16_saved_bytes > 0 && handle_sample.delta16_split_rows > 0,
+            handle_sample.post.delta16_saved_bytes > 0 && handle_sample.post.delta16_split_rows > 0,
             "short-LCP handles must exercise mid-row Delta16 splits"
         );
         assert!(

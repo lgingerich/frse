@@ -172,14 +172,10 @@ pub(crate) fn for_each_row_batch<'a>(
     rows: &dyn RowSource<'a>,
     mut visit: impl FnMut(usize, &[Option<&'a [u8]>]),
 ) {
-    let row_count = rows.len();
-    let mut batch = [None; ROW_BATCH_SIZE];
-    let mut start = 0usize;
-    while start < row_count {
-        let count = rows.fill_batch(start, &mut batch);
-        visit(start, &batch[..count]);
-        start += count;
-    }
+    let _ = try_for_each_row_batch(rows, |start, batch| {
+        visit(start, batch);
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// Visit rows of `rows` in chunks of up to [`ROW_BATCH_SIZE`] (`64`) rows until `visit` returns
@@ -229,31 +225,27 @@ fn fill_batch_with_validity<'a, T>(
     mut decode: impl FnMut(T) -> &'a [u8],
 ) -> usize {
     let count = dst.len();
-    match validity {
-        None => {
-            for (d, item) in dst.iter_mut().zip(src) {
-                *d = Some(decode(item));
+    if let Some(bm) = validity {
+        if let Some(word) = aligned_batch_validity_word(bm, start, count, row_count) {
+            if word == 0 {
+                dst.fill(None);
+                return count;
             }
-        }
-        Some(bm) => {
-            if let Some(word) = aligned_batch_validity_word(bm, start, count, row_count) {
-                if word == 0 {
-                    dst.fill(None);
-                } else if word == word_tail_mask(count) {
-                    for (d, item) in dst.iter_mut().zip(src) {
-                        *d = Some(decode(item));
-                    }
-                } else {
-                    for (i, (d, item)) in dst.iter_mut().zip(src).enumerate() {
-                        *d = (((word >> i) & 1) != 0).then(|| decode(item));
-                    }
-                }
-            } else {
+            if word != word_tail_mask(count) {
                 for (i, (d, item)) in dst.iter_mut().zip(src).enumerate() {
-                    *d = is_valid_bit(Some(bm), start + i).then(|| decode(item));
+                    *d = (((word >> i) & 1) != 0).then(|| decode(item));
                 }
+                return count;
             }
+        } else {
+            for (i, (d, item)) in dst.iter_mut().zip(src).enumerate() {
+                *d = is_valid_bit(Some(bm), start + i).then(|| decode(item));
+            }
+            return count;
         }
+    }
+    for (d, item) in dst.iter_mut().zip(src) {
+        *d = Some(decode(item));
     }
     count
 }
@@ -320,42 +312,17 @@ impl<'a> RowSource<'a> for &[&'a [u8]] {
     fn len(&self) -> usize {
         <[&'a [u8]]>::len(self)
     }
-
     #[inline(always)]
     fn has_nulls(&self) -> bool {
         false
     }
-
     #[inline(always)]
     fn null_count(&self) -> usize {
         0
     }
-
     #[inline(always)]
     fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
         Some(self[index])
-    }
-
-    fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
-        let count = self.len().saturating_sub(start).min(out.len());
-        if count == 0 {
-            return 0;
-        }
-        for (dst, &row) in out[..count].iter_mut().zip(&self[start..start + count]) {
-            *dst = Some(row);
-        }
-        count
-    }
-
-    fn collect_row_offsets(&self) -> (Vec<u32>, usize) {
-        let mut row_out_offsets = Vec::with_capacity(self.len() + 1);
-        row_out_offsets.push(0u32);
-        let mut running_offset = 0u32;
-        row_out_offsets.extend(self.iter().map(|row| {
-            running_offset += narrow::<u32, _>(row.len());
-            running_offset
-        }));
-        (row_out_offsets, running_offset as usize)
     }
 }
 
@@ -725,16 +692,6 @@ fn validate_flat_offsets<O: ColumnOffset>(
                 sum_valid_monotonic_lengths(byte_offsets, validity_bytes),
             ));
         }
-        let mut total_bytes = 0u64;
-        let mut previous_offset = first;
-        for (row_index, &offset) in byte_offsets[1..].iter().enumerate() {
-            let current_offset = offset.to_usize_validated();
-            if is_valid_bit(validity_ref, row_index) {
-                total_bytes = add_row_len(total_bytes, current_offset - previous_offset)?;
-            }
-            previous_offset = current_offset;
-        }
-        return Ok((last, total_bytes));
     }
     let mut previous_offset = first;
     let mut total_bytes = 0u64;

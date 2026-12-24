@@ -83,19 +83,18 @@ impl<'a> MinedCandidates<'a> {
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.mined.is_empty()
+        self.mined.intervals.is_empty()
     }
 
     /// True iff `iv` is a `17..=24 B` candidate whose 16-byte prefix occurs `>= 3x` as often in
     /// the sorted sample (indicating byte 16 is a branching boundary better served by `table16`).
     fn fails_parent_branch_guard(&self, iv: BranchInterval) -> bool {
-        let h = iv.height();
+        let h = usize::from(iv.height);
         if !(LONG_PREFIX_LEN_MIN..=PARENT_BRANCH_GUARD_LEN_MAX).contains(&h) {
             return false;
         }
-        let slices = self.mined.slices();
-        let start = iv.start();
-        let end = iv.end();
+        let slices = &self.mined.slices;
+        let (start, end) = (iv.start as usize, iv.end as usize);
         let p16 = &slices[start][..usize::from(PHRASE_LEN_MAX)];
         let lo = slices[..start].partition_point(|s| &s[..16] < p16);
         let hi = end + slices[end..].partition_point(|s| &s[..16] <= p16);
@@ -124,8 +123,8 @@ impl<'a> MinedCandidates<'a> {
         min_span: u32,
         token_bytes: f64,
     ) -> (Vec<&'a [u8]>, usize, usize) {
-        let slices = self.mined.slices();
-        let intervals = self.mined.intervals();
+        let slices = &self.mined.slices;
+        let intervals = &self.mined.intervals;
         if max_prefixes == 0 || intervals.is_empty() {
             return (Vec::new(), 0, 0);
         }
@@ -133,7 +132,7 @@ impl<'a> MinedCandidates<'a> {
         let mut heap: BinaryHeap<(usize, Reverse<u32>)> =
             BinaryHeap::with_capacity(intervals.len());
         for (ci, &iv) in intervals.iter().enumerate() {
-            if iv.span() < min_span as usize || self.fails_parent_branch_guard(iv) {
+            if iv.span < min_span || self.fails_parent_branch_guard(iv) {
                 continue;
             }
             let gain = marginal_gain(iv, &covered_len, row_scale, token_bytes);
@@ -161,10 +160,9 @@ impl<'a> MinedCandidates<'a> {
                 heap.push((cur_q, Reverse(ci_u32)));
                 continue;
             }
-            let h: u16 = narrow(iv.height());
-            selected.push(&slices[iv.start()][..iv.height()]);
-            for slot in &mut covered_len[iv.start()..iv.end()] {
-                *slot = (*slot).max(h);
+            selected.push(&slices[iv.start as usize][..usize::from(iv.height)]);
+            for slot in &mut covered_len[iv.start as usize..iv.end as usize] {
+                *slot = (*slot).max(iv.height);
             }
         }
         let (sample_saved_bytes, sample_matched_rows) = covered_len
@@ -243,10 +241,10 @@ fn est_body_tokens(len: u16) -> f64 {
 }
 
 fn marginal_gain(iv: BranchInterval, covered_len: &[u16], row_scale: f64, token_bytes: f64) -> f64 {
-    let h: u16 = narrow(iv.height());
+    let h = iv.height;
     let est_h = est_body_tokens(h);
     let mut saved_tokens = 0.0f64;
-    for &cov in &covered_len[iv.start()..iv.end()] {
+    for &cov in &covered_len[iv.start as usize..iv.end as usize] {
         if cov == 0 {
             saved_tokens += (est_h - 1.0).max(1.0);
         } else if cov < h {

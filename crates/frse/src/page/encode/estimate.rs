@@ -19,7 +19,6 @@ use super::wire_cost::{
     scale_bytes,
 };
 use crate::config::CodecConfig;
-use crate::errors::FrseError;
 use crate::page::layout::{
     AnchorMode, CHECKSUM_BYTES, FramedLayout, ResidualLayout, ResidualMode, ValidatedLayout,
     header_and_dir_bytes,
@@ -155,18 +154,12 @@ fn direct_raw_estimate(
     }
 }
 
-/// Estimate the compressed wire size and winning modes for `rows` using `encode_sample`.
+/// Estimate the compressed wire size and winning modes for `rows`.
 #[inline(never)]
 pub(super) fn estimate_source<'a>(
     rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     scratch: &mut PageEncodeScratch,
-    mut encode_sample: impl FnMut(
-        &dyn RowSource<'_>,
-        &CodecConfig,
-        &mut PageEncodeScratch,
-        &mut Vec<u8>,
-    ) -> Result<(), FrseError>,
 ) -> SizeEstimate {
     let row_count = rows.len();
     let framing = FramingCost::for_source(rows, config);
@@ -191,7 +184,7 @@ pub(super) fn estimate_source<'a>(
         && sample.sampled_bytes as usize == exact_total_raw
     {
         let mut wire = Vec::new();
-        if encode_sample(rows, config, scratch, &mut wire).is_ok()
+        if super::encode_source_into(rows, config, scratch, None, &mut wire).is_ok()
             && let Ok(layout) = ValidatedLayout::parse(&wire)
         {
             return SizeEstimate {
@@ -208,24 +201,31 @@ pub(super) fn estimate_source<'a>(
         &effective_config,
         WholeDictionaryCandidate::Included,
     ) {
-        BlockPlan::WholeDictionary => estimate_whole_dictionary(
-            &sample,
-            &effective_config,
-            framing,
-            scratch,
-            &mut encode_sample,
-        ),
+        BlockPlan::WholeDictionary => {
+            estimate_whole_dictionary(&sample, &effective_config, framing, scratch)
+        }
         BlockPlan::Framed(FramedPlan::Direct { .. } | FramedPlan::Delta16 { .. }) => {
-            estimate_framed_sample(
-                rows,
-                &sample,
-                &effective_config,
-                framing,
-                scratch,
-                &mut encode_sample,
-            )
+            estimate_framed_sample(rows, &sample, &effective_config, framing, scratch)
         }
     }
+}
+
+/// Encode `sample_rows` with `sample_cfg` (with WD/validity/checksum disabled) and scale the
+/// resulting framed wire layout to `target`.
+fn encode_and_scale_framed_sample<'a>(
+    sample_rows: &dyn RowSource<'a>,
+    sample_cfg: &CodecConfig,
+    dims: SampleDims,
+    target: ScaleTarget,
+    framing: FramingCost,
+    scratch: &mut PageEncodeScratch,
+) -> Option<(u64, FramedLayout)> {
+    let mut wire = Vec::new();
+    super::encode_source_into(sample_rows, sample_cfg, scratch, None, &mut wire).ok()?;
+    let ValidatedLayout::Framed(fl) = ValidatedLayout::parse(&wire).ok()? else {
+        return None;
+    };
+    Some((scale_framed_page(&wire, fl, dims, target, framing), fl))
 }
 
 fn estimate_whole_dictionary(
@@ -233,12 +233,6 @@ fn estimate_whole_dictionary(
     config: &CodecConfig,
     framing: FramingCost,
     scratch: &mut PageEncodeScratch,
-    encode_sample: &mut impl FnMut(
-        &dyn RowSource<'_>,
-        &CodecConfig,
-        &mut PageEncodeScratch,
-        &mut Vec<u8>,
-    ) -> Result<(), FrseError>,
 ) -> SizeEstimate {
     let (est_distinct_valid, est_unique_bytes) = sample.extrapolate_whole_dictionary_cardinality();
     let est_distinct = est_distinct_valid + usize::from(sample.has_nulls());
@@ -265,33 +259,28 @@ fn estimate_whole_dictionary(
                     .with_checksum(false),
                 est_unique_bytes,
             );
-            let mut wire = Vec::new();
-            let compact = if encode_sample(&dict_rows, &dict_config, scratch, &mut wire).is_ok()
-                && let Ok(ValidatedLayout::Framed(fl)) = ValidatedLayout::parse(&wire)
-            {
-                let dims = SampleDims {
-                    rows: sorted_unique.len(),
-                    raw: sample.unique_bytes as usize,
-                    nonempty: sorted_unique.iter().filter(|r| !r.is_empty()).count(),
-                };
-                let target = ScaleTarget {
-                    full_rows: est_distinct,
-                    active_slots: est_distinct,
-                    inactive_groups: 0,
-                    full_raw: est_unique_bytes,
-                    full_nonempty: est_distinct_valid,
-                    row_lens_wire: dict_row_lens_wire,
-                };
-                u64_to_usize(scale_framed_page(
-                    &wire,
-                    fl,
-                    dims,
-                    target,
-                    FramingCost::NONE,
-                ))
-            } else {
-                flat_dict_page_wire
+            let dims = SampleDims {
+                rows: sorted_unique.len(),
+                raw: sample.unique_bytes as usize,
+                nonempty: sorted_unique.iter().filter(|r| !r.is_empty()).count(),
             };
+            let target = ScaleTarget {
+                full_rows: est_distinct,
+                active_slots: est_distinct,
+                inactive_groups: 0,
+                full_raw: est_unique_bytes,
+                full_nonempty: est_distinct_valid,
+                row_lens_wire: dict_row_lens_wire,
+            };
+            let compact = encode_and_scale_framed_sample(
+                &dict_rows,
+                &dict_config,
+                dims,
+                target,
+                FramingCost::NONE,
+                scratch,
+            )
+            .map_or(flat_dict_page_wire, |(bytes, _)| u64_to_usize(bytes));
             let flat_whole_page_wire = flat_dict_page_wire.saturating_add(mini_ids_wire);
             if wire_cost::whole_dict_compaction_beats_flat(
                 compact,
@@ -367,12 +356,6 @@ fn estimate_framed_sample<'a>(
     config: &CodecConfig,
     framing: FramingCost,
     scratch: &mut PageEncodeScratch,
-    encode_sample: &mut impl FnMut(
-        &dyn RowSource<'_>,
-        &CodecConfig,
-        &mut PageEncodeScratch,
-        &mut Vec<u8>,
-    ) -> Result<(), FrseError>,
 ) -> SizeEstimate {
     let row_count = sample.row_count();
     let full_raw = sample.estimated_total_raw_bytes();
@@ -388,14 +371,6 @@ fn estimate_framed_sample<'a>(
         .with_whole_dictionary(false)
         .with_store_validity(false)
         .with_checksum(false);
-    let mut wire = Vec::new();
-    let layout = encode_sample(&sub_src, &sample_cfg, scratch, &mut wire)
-        .ok()
-        .and_then(|()| ValidatedLayout::parse(&wire).ok());
-    let Some(ValidatedLayout::Framed(fl)) = layout else {
-        return direct_raw_estimate(row_count, row_lens_wire, full_raw, framing);
-    };
-
     let active_slots = sample.active_slot_count();
     let inactive_groups = row_count
         .div_ceil(PACKED_GROUP_SIZE)
@@ -417,8 +392,13 @@ fn estimate_framed_sample<'a>(
         full_nonempty,
         row_lens_wire,
     };
+    let Some((estimated_bytes, fl)) =
+        encode_and_scale_framed_sample(&sub_src, &sample_cfg, dims, target, framing, scratch)
+    else {
+        return direct_raw_estimate(row_count, row_lens_wire, full_raw, framing);
+    };
     SizeEstimate {
-        estimated_bytes: scale_framed_page(&wire, fl, dims, target, framing),
+        estimated_bytes,
         anchor_mode: fl.header.anchor_mode,
         residual_mode: fl.header.residual_mode,
     }

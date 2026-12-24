@@ -380,7 +380,6 @@ impl FrseEncoder {
             &rows_source,
             &self.config,
             &mut self.scratch,
-            |sub_rows, sub_cfg, sc, out| encode_source_into(sub_rows, sub_cfg, sc, None, out),
         )))
     }
 
@@ -494,47 +493,20 @@ fn encode_source_into<'a>(
         BlockPlan::Framed(framed) => framed,
     };
 
-    let mut ctx = FramedEmitCtx {
-        config: &effective_config,
-        symbol_cache,
-        extra_flags: 0,
-        skip_symbol: false,
-        scratch,
-    };
-    ctx.encode_framed_plan_appending(rows, framed_plan, &sample, out)?;
-    Ok(())
-}
-
-/// Encode a `Framed` block (`Delta16` or `Direct`) appending directly onto `out` (reused by both
-/// top-level blocks and `WholeDictionary`'s recursive `dict_page` with `FLAG_SORTED_UNIQUE`).
-/// Returns `true` iff the emitted page is plain `Direct + Raw` without `const_prefix`.
-#[inline(never)]
-fn encode_framed_appending<'a>(
-    rows: &dyn RowSource<'a>,
-    config: &CodecConfig,
-    extra_flags: u16,
-    scratch: &mut PageEncodeScratch,
-    out: &mut Vec<u8>,
-) -> Result<bool, FrseError> {
-    let sample = AnchorSample::collect(rows);
-    let effective_config = effective_block_config(config, sample.estimated_total_raw_bytes());
-    let is_sorted_unique = (extra_flags & FLAG_SORTED_UNIQUE) != 0;
-    let BlockPlan::Framed(plan) = plan_block_for_encode(
+    let _ = encode_framed_plan_appending(
+        rows,
         &sample,
-        &effective_config,
-        WholeDictionaryCandidate::Excluded,
-        is_sorted_unique,
-    ) else {
-        unreachable!("WholeDictionary excluded for framed encoding")
-    };
-    let mut ctx = FramedEmitCtx {
-        config: &effective_config,
-        symbol_cache: None,
-        extra_flags,
-        skip_symbol: false,
-        scratch,
-    };
-    ctx.encode_framed_plan_appending(rows, plan, &sample, out)
+        framed_plan,
+        FramedEmitCtx {
+            config: &effective_config,
+            symbol_cache,
+            extra_flags: 0,
+            skip_symbol: false,
+            scratch,
+        },
+        out,
+    )?;
+    Ok(())
 }
 
 /// Mutable framing + residual emission context for one `Framed` (`Delta16` or `Direct`) page.
@@ -546,33 +518,27 @@ struct FramedEmitCtx<'a, 'b> {
     scratch: &'b mut PageEncodeScratch,
 }
 
+#[inline(never)]
+fn encode_framed_plan_appending<'a>(
+    rows: &dyn RowSource<'a>,
+    sample: &AnchorSample<'a>,
+    plan: FramedPlan,
+    mut ctx: FramedEmitCtx<'_, '_>,
+    out: &mut Vec<u8>,
+) -> Result<bool, FrseError> {
+    match plan {
+        FramedPlan::Delta16 { skip_symbol } => {
+            ctx.skip_symbol = skip_symbol;
+            ctx.encode_delta16_appending(rows, sample, out)
+        }
+        FramedPlan::Direct { skip_symbol } => {
+            ctx.skip_symbol = skip_symbol;
+            ctx.encode_direct_appending(rows, sample, out)
+        }
+    }
+}
+
 impl FramedEmitCtx<'_, '_> {
-    #[inline(never)]
-    fn encode_framed_plan_appending<'a>(
-        &mut self,
-        rows: &dyn RowSource<'a>,
-        plan: FramedPlan,
-        sample: &AnchorSample<'a>,
-        out: &mut Vec<u8>,
-    ) -> Result<bool, FrseError> {
-        match plan {
-            FramedPlan::Delta16 { skip_symbol } => {
-                self.skip_symbol = skip_symbol;
-                self.encode_delta16_appending(rows, sample, out)
-            }
-            FramedPlan::Direct { skip_symbol } => {
-                self.skip_symbol = skip_symbol;
-                self.encode_direct_appending(rows, sample, out)
-            }
-        }
-    }
-
-    fn commit_pending_symbol(&mut self, pending: Option<PendingSymbolCache>, wire_buf: &[u8]) {
-        if let (Some(pending), Some(slot)) = (pending, self.symbol_cache.as_deref_mut()) {
-            pending.commit(slot, wire_buf);
-        }
-    }
-
     #[inline(never)]
     fn emit_delta16_residuals_into<'a>(
         &mut self,
@@ -599,7 +565,9 @@ impl FramedEmitCtx<'_, '_> {
         };
         let (emitted, pending) =
             self.emit_framed_residuals_into(residual_view, raw, false, deferred_radix, builder)?;
-        self.commit_pending_symbol(pending, builder.buf());
+        if let (Some(pending), Some(slot)) = (pending, self.symbol_cache.as_deref_mut()) {
+            pending.commit(slot, builder.buf());
+        }
         Ok(emitted)
     }
 
@@ -756,7 +724,9 @@ impl FramedEmitCtx<'_, '_> {
             (em, pending, None)
         };
 
-        self.commit_pending_symbol(pending, builder.buf());
+        if let (Some(pending), Some(slot)) = (pending, self.symbol_cache.as_deref_mut()) {
+            pending.commit(slot, builder.buf());
+        }
         Ok((emitted, used_cp))
     }
 
@@ -1018,15 +988,38 @@ fn emit_whole_dict_page_appending(
     let flat_whole_page_len = flat_page_len.saturating_add(ids_wire_len);
 
     if data.len() >= COMPACT_ANCHOR_MIN_BYTES {
-        let dict_config = config
-            .with_whole_dictionary(false)
-            .with_store_validity(false)
-            .with_checksum(false);
+        let dict_config = effective_block_config(
+            &config
+                .with_whole_dictionary(false)
+                .with_store_validity(false)
+                .with_checksum(false),
+            data.len(),
+        );
         let dict_rows = FlatRows::new_at(data, offsets, None, 0)
             .expect("sorted whole-dictionary anchor offsets are valid");
+        let sample = AnchorSample::collect(&dict_rows);
+        let BlockPlan::Framed(plan) = plan_block_for_encode(
+            &sample,
+            &dict_config,
+            WholeDictionaryCandidate::Excluded,
+            true,
+        ) else {
+            unreachable!("WholeDictionary excluded for dict_page")
+        };
         let start = out.len();
-        let is_direct_raw =
-            encode_framed_appending(&dict_rows, &dict_config, FLAG_SORTED_UNIQUE, scratch, out)?;
+        let is_direct_raw = encode_framed_plan_appending(
+            &dict_rows,
+            &sample,
+            plan,
+            FramedEmitCtx {
+                config: &dict_config,
+                symbol_cache: None,
+                extra_flags: FLAG_SORTED_UNIQUE,
+                skip_symbol: false,
+                scratch,
+            },
+            out,
+        )?;
         if is_direct_raw
             || wire_cost::whole_dict_compaction_beats_flat(
                 out.len() - start,
@@ -1177,21 +1170,18 @@ impl<'a> DirectConstPrefixPlan<'a> {
                 break;
             }
             let fast = if let Some(s) = cp_stripped_sample.as_ref() {
-                if !s.tail_admits_radix(valid_count) {
-                    FastResidual::Deferred(None)
-                } else {
+                if s.tail_admits_radix(valid_count) {
                     let cp_budget = RadixBudget {
                         total_bytes: u64::from(self.body_bytes),
                         ..budget
                     };
                     emit_or_defer_radix_step(&stripped, s, cp_budget, is_radix64, builder)?
+                } else {
+                    FastResidual::Deferred(None)
                 }
             } else if self.cp.is_empty() {
-                let plain_budget = RadixBudget {
-                    extra_meta_bytes: 0,
-                    ..budget
-                };
-                emit_or_defer_radix_step(rows, &sample.radix, plain_budget, is_radix64, builder)?
+                let plain = RadixBudget::new(total_raw_bytes, total_raw_bytes, 0);
+                emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)?
             } else {
                 FastResidual::Deferred(None)
             };
@@ -1200,23 +1190,18 @@ impl<'a> DirectConstPrefixPlan<'a> {
                     let used_cp = self.emit_optional_cp(&mut emitted, builder)?;
                     return Ok(Ok((emitted, used_cp)));
                 }
-                FastResidual::Deferred(cand) => {
-                    if self.cp.is_empty() || self.standard {
-                        deferred_radix = cand;
-                    } else if cand.is_none() {
-                        let plain_budget = RadixBudget::new(total_raw_bytes, total_raw_bytes, 0);
-                        match emit_or_defer_radix_step(
-                            rows,
-                            &sample.radix,
-                            plain_budget,
-                            is_radix64,
-                            builder,
-                        )? {
-                            FastResidual::Emitted(emitted) => return Ok(Ok((emitted, None))),
-                            FastResidual::Deferred(plain_cand) => deferred_radix = plain_cand,
-                        }
+                FastResidual::Deferred(cand) if self.cp.is_empty() || self.standard => {
+                    deferred_radix = cand;
+                }
+                FastResidual::Deferred(None) => {
+                    let plain = RadixBudget::new(total_raw_bytes, total_raw_bytes, 0);
+                    match emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)?
+                    {
+                        FastResidual::Emitted(emitted) => return Ok(Ok((emitted, None))),
+                        FastResidual::Deferred(plain_cand) => deferred_radix = plain_cand,
                     }
                 }
+                FastResidual::Deferred(Some(_)) => {}
             }
         }
         Ok(Err(deferred_radix))
@@ -1345,8 +1330,7 @@ impl ExactConstPrefix<'_> {
     #[inline]
     #[must_use]
     fn clears_standard_threshold(&self) -> bool {
-        let len = self.cp.len();
-        len >= 2 && (self.nonempty_rows as usize).saturating_mul(len) > 4 + len + 16
+        wire_cost::const_prefix_clears_threshold(self.cp.len(), self.nonempty_rows as usize)
     }
 
     /// Whether `FLAG_CONST_PREFIX_ALLOWS_EMPTY` must be set for `rows` under `store_validity`.
@@ -1426,24 +1410,24 @@ impl<'a> WholeDictionaryDedup<'a> {
         let mut anchor_data = Vec::with_capacity(unique_bytes + DECODE_BUFFER_PADDING as usize);
         let mut anchor_offsets = Vec::with_capacity(distinct + 1);
         anchor_offsets.push(0u32);
+        let mut push_anchor = |slice: &[u8]| {
+            anchor_data.extend_from_slice(slice);
+            anchor_offsets.push(narrow(anchor_data.len()));
+        };
 
         if already_sorted {
             for &slice in &self.unique_rows {
-                anchor_data.extend_from_slice(slice);
-                anchor_offsets.push(narrow(anchor_data.len()));
+                push_anchor(slice);
             }
         } else {
             let mut order: Vec<u32> = (0..narrow::<u32, _>(distinct)).collect();
-            order.sort_unstable_by(|&left_id, &right_id| {
-                self.unique_rows[left_id as usize].cmp(self.unique_rows[right_id as usize])
+            order.sort_unstable_by(|&l, &r| {
+                self.unique_rows[l as usize].cmp(self.unique_rows[r as usize])
             });
-
             let mut remap = vec![0u32; distinct];
             for (new_id, &old_id) in order.iter().enumerate() {
                 remap[old_id as usize] = narrow(new_id);
-                let slice = self.unique_rows[old_id as usize];
-                anchor_data.extend_from_slice(slice);
-                anchor_offsets.push(narrow(anchor_data.len()));
+                push_anchor(self.unique_rows[old_id as usize]);
             }
             for row_anchor_id in &mut self.ids {
                 *row_anchor_id = remap[*row_anchor_id as usize];

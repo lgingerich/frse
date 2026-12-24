@@ -181,23 +181,39 @@ fn visit_sparse_bitmap_rows<'a>(
     let groups = row_count.div_ceil(BITMAP_WORD_BITS);
     let strided_passes = stride.min(MAX_SPARSE_BITMAP_PASSES);
     let mut visited_phases = [0usize; MAX_SPARSE_BITMAP_PASSES];
-    for (pass, phase_slot) in visited_phases.iter_mut().enumerate().take(strided_passes) {
-        let phase = (pass * phase_step) % stride;
-        *phase_slot = phase;
-        let mut next_pick = phase;
+    let total_passes = strided_passes + usize::from(stride > MAX_SPARSE_BITMAP_PASSES);
+    for pass in 0..total_passes {
+        let is_fallback = pass == strided_passes;
+        let mut next_pick = if is_fallback {
+            0
+        } else {
+            let phase = (pass * phase_step) % stride;
+            visited_phases[pass] = phase;
+            phase
+        };
+        let used_phases = &visited_phases[..strided_passes];
         let mut valid_idx = 0usize;
         for g in 0..groups {
             let mut word = validity_word(Some(bm), g, row_count);
-            let pop = word.count_ones() as usize;
-            if valid_idx + pop <= next_pick {
-                valid_idx += pop;
-                continue;
+            if !is_fallback {
+                let pop = word.count_ones() as usize;
+                if valid_idx + pop <= next_pick {
+                    valid_idx += pop;
+                    continue;
+                }
             }
             while word != 0 {
                 let bit = word.trailing_zeros() as usize;
                 word &= word - 1;
-                if valid_idx == next_pick {
+                let pick = if is_fallback {
+                    !used_phases.contains(&(valid_idx % stride))
+                } else if valid_idx == next_pick {
                     next_pick += stride;
+                    true
+                } else {
+                    false
+                };
+                if pick {
                     let idx = g * BITMAP_WORD_BITS + bit;
                     if let Some(row) = rows.row_opt(idx)
                         && (!skip_empty || !row.is_empty())
@@ -208,28 +224,6 @@ fn visit_sparse_bitmap_rows<'a>(
                 }
                 valid_idx += 1;
             }
-        }
-    }
-    if stride <= MAX_SPARSE_BITMAP_PASSES {
-        return true;
-    }
-    let used_phases = &visited_phases[..strided_passes];
-    let mut valid_idx = 0usize;
-    for g in 0..groups {
-        let mut word = validity_word(Some(bm), g, row_count);
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
-            if !used_phases.contains(&(valid_idx % stride)) {
-                let idx = g * BITMAP_WORD_BITS + bit;
-                if let Some(row) = rows.row_opt(idx)
-                    && (!skip_empty || !row.is_empty())
-                    && visit(strided_passes, idx, row)
-                {
-                    return false;
-                }
-            }
-            valid_idx += 1;
         }
     }
     true
@@ -244,41 +238,29 @@ fn visit_sparse_scan_rows<'a>(
 ) -> bool {
     let row_count = rows.len();
     let step = target_items.clamp(1, population_count);
-    let mut acc = population_count - step;
     let mut skipped_any = false;
-    for idx in 0..row_count {
-        let Some(row) = rows.row_opt(idx) else {
-            continue;
-        };
-        if skip_empty && row.is_empty() {
-            continue;
-        }
-        acc += step;
-        if acc >= population_count {
-            acc -= population_count;
-            if visit(0, idx, row) {
+    for pass in 0..2usize {
+        let mut acc = population_count - step;
+        for idx in 0..row_count {
+            let Some(row) = rows.row_opt(idx) else {
+                continue;
+            };
+            if skip_empty && row.is_empty() {
+                continue;
+            }
+            acc += step;
+            let hit = acc >= population_count;
+            if hit {
+                acc -= population_count;
+            } else {
+                skipped_any = true;
+            }
+            if hit == (pass == 0) && visit(pass, idx, row) {
                 return false;
             }
-        } else {
-            skipped_any = true;
         }
-    }
-    if !skipped_any {
-        return true;
-    }
-    acc = population_count - step;
-    for idx in 0..row_count {
-        let Some(row) = rows.row_opt(idx) else {
-            continue;
-        };
-        if skip_empty && row.is_empty() {
-            continue;
-        }
-        acc += step;
-        if acc >= population_count {
-            acc -= population_count;
-        } else if visit(1, idx, row) {
-            return false;
+        if !skipped_any {
+            break;
         }
     }
     true

@@ -2,7 +2,7 @@ use fearless_simd::{Level, dispatch};
 
 use super::*;
 use crate::config::DECODE_BUFFER_PADDING;
-use crate::util::bytes::slice_contains;
+use crate::util::bytes::PreparedNeedle;
 use crate::util::input::SliceRows;
 
 /// The exception length array `[1, 255]` packs with a 1-byte base, which a `[0, max]`
@@ -258,7 +258,7 @@ fn nibble16_compressed_contains_simd_all_lengths_and_boundaries() {
                     &alphabet,
                     &pattern,
                 );
-                let want = slice_contains(row, needle);
+                let want = PreparedNeedle::new(needle).contains(row);
                 assert_eq!(
                     got, want,
                     "nibble16_compressed_contains_simd mismatch at row_len={row_len} \
