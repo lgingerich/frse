@@ -325,7 +325,7 @@ struct Delta16SymbolGroup<'a> {
 impl Delta16SymbolGroup<'_> {
     #[inline(always)]
     fn cmp_suffix_lcp(&self, lane: usize, rem: &[u8]) -> (Ordering, usize) {
-        self.table.early_exit_compare_lcp(
+        self.table.early_exit_cmp_lcp::<false, false>(
             self.stream,
             self.tok_offs[lane]..self.tok_offs[lane + 1],
             rem,
@@ -334,11 +334,13 @@ impl Delta16SymbolGroup<'_> {
 
     #[inline(always)]
     fn suffix_lcp<const IGNORE_ASCII_CASE: bool>(&self, lane: usize, rem: &[u8]) -> usize {
-        self.table.early_exit_lcp::<IGNORE_ASCII_CASE>(
-            self.stream,
-            self.tok_offs[lane]..self.tok_offs[lane + 1],
-            rem,
-        )
+        self.table
+            .early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(
+                self.stream,
+                self.tok_offs[lane]..self.tok_offs[lane + 1],
+                rem,
+            )
+            .1
     }
 }
 

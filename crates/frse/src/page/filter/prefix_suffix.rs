@@ -129,7 +129,12 @@ impl FramedScan<'_> {
                     |t, s, _, und, _, _, offs| {
                         resolve_undecided_lanes(und, offs, |_, toks| {
                             if IS_PREFIX {
-                                t.early_exit_starts_with::<IGNORE_ASCII_CASE>(s, toks, body_target)
+                                t.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(
+                                    s,
+                                    toks,
+                                    body_target,
+                                )
+                                .1 == body_target.len()
                             } else {
                                 t.early_exit_eq::<IGNORE_ASCII_CASE>(s, toks, body_target)
                             }
@@ -249,7 +254,8 @@ impl FramedScan<'_> {
                         },
                         |t, s, _, und, _, _, offs| {
                             resolve_undecided_lanes(und, offs, |_, toks| {
-                                t.early_exit_ends_with::<IGNORE_ASCII_CASE>(s, toks, suffix)
+                                t.early_exit_ends_with_status::<IGNORE_ASCII_CASE>(s, toks, suffix)
+                                    == crate::codecs::symbol::SuffixMatch::Match
                             })
                         },
                     );

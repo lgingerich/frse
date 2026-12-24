@@ -7,11 +7,11 @@ use std::cmp::Ordering;
 use std::num::NonZeroU64;
 use std::ops::{Bound, Range};
 
+use crate::codecs::Verdict;
 use crate::codecs::mini_block::MiniBlockIdsView;
 use crate::codecs::symbol::{
     NFA_PATTERN_LEN_MAX, NfaFilter, SymbolTable, SymbolWidth, read_u12_token,
 };
-use crate::codecs::{BetweenVerdict, Verdict};
 use crate::errors::FrseError;
 use crate::page::layout::ResidualLayout;
 use crate::page::repr::{FramedPage, FrsePage, PageValidity, SymbolPayloadView, WholeDictPage};
@@ -31,7 +31,6 @@ pub(super) struct QueryScratch {
     pub(super) nfa_state: Cell<Vec<u32>>,
     pub(super) verdicts: Cell<Vec<Verdict>>,
     pub(super) tail_verdicts: Cell<Vec<Verdict>>,
-    pub(super) between_verdicts: Cell<Vec<BetweenVerdict>>,
     pub(super) like_cand: Cell<Vec<u64>>,
     pub(super) like_scratch: Cell<Vec<u64>>,
     pub(super) nfa_cand: Cell<Vec<u64>>,
@@ -47,7 +46,6 @@ impl QueryScratch {
             nfa_state: Cell::new(Vec::new()),
             verdicts: Cell::new(Vec::new()),
             tail_verdicts: Cell::new(Vec::new()),
-            between_verdicts: Cell::new(Vec::new()),
             like_cand: Cell::new(Vec::new()),
             like_scratch: Cell::new(Vec::new()),
             nfa_cand: Cell::new(Vec::new()),
@@ -956,7 +954,7 @@ pub(super) fn scan_symbol_verdicts_core<
 }
 
 #[inline]
-pub(super) fn dispatch_symbol_verdicts<const PROBE_LAST: bool, const TRACK_ZERO: bool>(
+fn dispatch_symbol_verdicts<const PROBE_LAST: bool, const TRACK_ZERO: bool>(
     scan: FramedScan<'_>,
     (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
     (len_filter, use_classify): (LenFilter<'_>, bool),

@@ -18,12 +18,12 @@ use nfa::{
 pub(crate) use nfa::{NFA_PATTERN_LEN_MAX, NfaFilter};
 
 use std::cmp::Ordering;
-use std::ops::{ControlFlow, Range};
+use std::ops::{Bound, ControlFlow, Range};
 
 use super::decode::read_u12_token;
 use super::{SymbolTable, SymbolWidth};
-use crate::codecs::{BetweenVerdict, Verdict};
-use crate::util::bytes::{fast_slice_eq, lcp_len, lcp_len_case};
+use crate::codecs::Verdict;
+use crate::util::bytes::{lcp_len, lcp_len_case, slices_eq_case as short_slices_eq_case};
 use crate::util::narrow;
 
 /// Lexicographic byte-slice comparison, optionally ASCII case-insensitive.
@@ -333,61 +333,38 @@ impl SymbolTable {
         })
     }
 
-    /// Build per-symbol first-token [`Verdict`] table for one-sided range bounds
-    /// (`is_upper`: `lt`/`le`; `!is_upper`: `gt`/`ge`).
+    /// Build per-symbol first-token [`Verdict`] table for one- or two-sided range bounds
+    /// `(lower, upper)`.
     #[must_use]
-    pub(crate) fn build_bound_verdicts<'v>(
+    pub(crate) fn build_range_verdicts<'v>(
         &self,
-        bound: &[u8],
-        is_upper: bool,
-        inclusive: bool,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        let bound_len = bound.len();
-        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
-            let check_len = phrase.len().min(bound_len);
-            let order = phrase[..check_len].cmp(&bound[..check_len]);
+        let eval = |phrase: &[u8], bound: Bound<&[u8]>, is_upper: bool| -> Verdict {
+            let (b, incl) = match bound {
+                Bound::Unbounded => return Verdict::Accept,
+                Bound::Included(s) => (s, true),
+                Bound::Excluded(s) => (s, false),
+            };
+            let check = phrase.len().min(b.len());
+            let ord = phrase[..check].cmp(&b[..check]);
             if is_upper {
-                upper_bound_verdict(order, phrase.len(), bound_len, inclusive)
+                upper_bound_verdict(ord, phrase.len(), b.len(), incl)
             } else {
-                lower_bound_verdict(order, phrase.len(), bound_len, inclusive)
+                lower_bound_verdict(ord, phrase.len(), b.len(), incl)
             }
-        })
-    }
-
-    /// Build a 5-state per-symbol first-token [`BetweenVerdict`] table in one pass over the symbol
-    /// table for two-sided `BETWEEN` (`lower` and `upper` both bounded).
-    #[must_use]
-    pub(crate) fn build_between_verdicts<'v>(
-        &self,
-        (lower, lower_incl): (&[u8], bool),
-        (upper, upper_incl): (&[u8], bool),
-        buffer: &'v mut Vec<BetweenVerdict>,
-    ) -> &'v [BetweenVerdict] {
-        self.fill_per_symbol(buffer, BetweenVerdict::Reject, |phrase| {
-            let lo_check = phrase.len().min(lower.len());
-            let lo_v = lower_bound_verdict(
-                phrase[..lo_check].cmp(&lower[..lo_check]),
-                phrase.len(),
-                lower.len(),
-                lower_incl,
-            );
+        };
+        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
+            let lo_v = eval(phrase, lower, false);
             if lo_v == Verdict::Reject {
-                return BetweenVerdict::Reject;
+                return Verdict::Reject;
             }
-            let hi_check = phrase.len().min(upper.len());
-            let hi_v = upper_bound_verdict(
-                phrase[..hi_check].cmp(&upper[..hi_check]),
-                phrase.len(),
-                upper.len(),
-                upper_incl,
-            );
-            match (lo_v, hi_v) {
-                (Verdict::Reject, _) | (_, Verdict::Reject) => BetweenVerdict::Reject,
-                (Verdict::Accept, Verdict::Accept) => BetweenVerdict::Accept,
-                (Verdict::Undecided, Verdict::Accept) => BetweenVerdict::CheckLower,
-                (Verdict::Accept, Verdict::Undecided) => BetweenVerdict::CheckUpper,
-                (Verdict::Undecided, Verdict::Undecided) => BetweenVerdict::CheckBoth,
+            match (lo_v, eval(phrase, upper, true)) {
+                (_, Verdict::Reject) => Verdict::Reject,
+                (Verdict::Accept, Verdict::Accept) => Verdict::Accept,
+                _ => Verdict::Undecided,
             }
         })
     }
@@ -787,20 +764,11 @@ fn try_for_each_symbol_phrase_reverse<T>(
     ControlFlow::Continue(())
 }
 
-#[inline(always)]
-fn short_slices_eq_case<const IGNORE_ASCII_CASE: bool>(a: &[u8], b: &[u8]) -> bool {
-    if IGNORE_ASCII_CASE {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        fast_slice_eq(a, b)
-    }
-}
-
 impl SymbolTable {
     /// Unified early-exit comparison + LCP over compressed `Symbol` tokens. When `STOP_AT_LEN` is
     /// true, stops as soon as `target.len()` bytes match (for `starts_with` and `lcp`).
     #[inline(always)]
-    fn early_exit_cmp_lcp<const IGNORE_ASCII_CASE: bool, const STOP_AT_LEN: bool>(
+    pub(crate) fn early_exit_cmp_lcp<const IGNORE_ASCII_CASE: bool, const STOP_AT_LEN: bool>(
         &self,
         payload: &[u8],
         tokens: Range<usize>,
@@ -849,19 +817,6 @@ impl SymbolTable {
             == Ordering::Equal
     }
 
-    /// Early-exit prefix check over a compressed `Symbol` token range `tokens`.
-    #[inline]
-    pub(crate) fn early_exit_starts_with<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        payload: &[u8],
-        tokens: Range<usize>,
-        prefix: &[u8],
-    ) -> bool {
-        self.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(payload, tokens, prefix)
-            .1
-            == prefix.len()
-    }
-
     /// Early-exit backward suffix check distinguishing `Match`, `Mismatch`, and `NeedPrefix`
     /// (tokens matched the tail of `suffix` but had fewer than `suffix.len()` bytes).
     #[inline]
@@ -892,55 +847,6 @@ impl SymbolTable {
             ControlFlow::Break(result) => result,
             ControlFlow::Continue(()) => SuffixMatch::NeedPrefix,
         }
-    }
-
-    /// Early-exit backward suffix check over a compressed `Symbol` token range `tokens`.
-    #[inline]
-    pub(crate) fn early_exit_ends_with<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        payload: &[u8],
-        tokens: Range<usize>,
-        suffix: &[u8],
-    ) -> bool {
-        self.early_exit_ends_with_status::<IGNORE_ASCII_CASE>(payload, tokens, suffix)
-            == SuffixMatch::Match
-    }
-
-    /// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`,
-    /// returning both the [`Ordering`] and the exact longest common prefix length with `bound`.
-    #[inline]
-    pub(crate) fn early_exit_compare_lcp(
-        &self,
-        payload: &[u8],
-        tokens: Range<usize>,
-        bound: &[u8],
-    ) -> (Ordering, usize) {
-        self.early_exit_cmp_lcp::<false, false>(payload, tokens, bound)
-    }
-
-    /// Early-exit lexicographic comparison over a compressed `Symbol` token range `tokens`.
-    #[inline]
-    pub(crate) fn early_exit_compare(
-        &self,
-        payload: &[u8],
-        tokens: Range<usize>,
-        bound: &[u8],
-    ) -> Ordering {
-        self.early_exit_cmp_lcp::<false, false>(payload, tokens, bound)
-            .0
-    }
-
-    /// Early-exit longest common prefix length (exact or ASCII-CI) between a compressed `Symbol`
-    /// token range `tokens` and `target`.
-    #[inline]
-    pub(crate) fn early_exit_lcp<const IGNORE_ASCII_CASE: bool>(
-        &self,
-        payload: &[u8],
-        tokens: Range<usize>,
-        target: &[u8],
-    ) -> usize {
-        self.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(payload, tokens, target)
-            .1
     }
 
     /// Build a zero-allocation `O(log M)` first-token plan for exact equality (`!IS_PREFIX`) or

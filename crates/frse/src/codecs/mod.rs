@@ -34,30 +34,3 @@ impl Verdict {
         (code & 1, code >> 1)
     }
 }
-
-/// Five-way first-token verdict for two-sided `BETWEEN` queries on `Direct + Symbol` pages so
-/// boundary rows only compare against the bound(s) left undecided by token 0.
-///
-/// Discriminants `>= CheckLower` (`2..=4`) denote undecided boundary cases, relied upon by
-/// [`BetweenVerdict::accept_undecided_bits`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum BetweenVerdict {
-    Reject = 0,
-    Accept = 1,
-    CheckLower = 2,
-    CheckUpper = 3,
-    CheckBoth = 4,
-}
-
-impl BetweenVerdict {
-    /// Returns `(accept_bit, undecided_bit)` as `0`/`1` `u64` values without branches.
-    #[inline(always)]
-    pub(crate) const fn accept_undecided_bits(self) -> (u64, u64) {
-        let code = self as u8;
-        (
-            (code == Self::Accept as u8) as u64,
-            (code >= Self::CheckLower as u8) as u64,
-        )
-    }
-}

@@ -2009,7 +2009,11 @@ impl FramedPage<'_> {
                 let sym = self.symbol_view(payload)?;
                 Ok(self.with_symbol_table(symbol_table, |table| {
                     bsearch_framed(bounds, plens, body_target, |row, rhs| {
-                        table.early_exit_compare_lcp(sym.stream, sym.tok_span_at(row), rhs)
+                        table.early_exit_cmp_lcp::<false, false>(
+                            sym.stream,
+                            sym.tok_span_at(row),
+                            rhs,
+                        )
                     })
                 }))
             }

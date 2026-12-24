@@ -619,17 +619,6 @@ impl NfaFilter {
                     (words & even_mask) | ((words >> 4) & odd_mask)
                 };
                 let (mut tok, tok_end) = bounds;
-                if (tok & 1) != 0 {
-                    if let Some(hit) = self.scan_anchor_scalar::<false, SYMBOLS_MAX>(
-                        tables,
-                        payload,
-                        bounds,
-                        tok..tok + 1,
-                    ) {
-                        return Some(hit);
-                    }
-                    tok += 1;
-                }
                 let mut byte_off = u12_byte_offset(tok);
                 while tok + 16 <= tok_end {
                     let c0 = payload[byte_off..]
@@ -685,14 +674,6 @@ impl NfaFilter {
     ) -> Option<usize> {
         let start_flags = tables.1;
         let (mut tok, tok_end) = bounds;
-        if (tok & 1) != 0 {
-            if let Some(hit) =
-                self.scan_anchor_scalar::<false, SYMBOLS_MAX>(tables, payload, bounds, tok..tok + 1)
-            {
-                return Some(hit);
-            }
-            tok += 1;
-        }
         let mut byte_off = u12_byte_offset(tok);
         while tok + 8 <= tok_end {
             let s = &payload[byte_off..byte_off + 12];
@@ -750,7 +731,19 @@ impl NfaFilter {
         if tokens.end - tile_base < 8 {
             return self.scan_short_inner::<false, SYMBOLS_MAX>(payload, tile_base..tokens.end, 0);
         }
-        let bounds = (tile_base, tokens.end);
+        let mut tok = tile_base;
+        if (tok & 1) != 0 {
+            if let Some(hit) = self.scan_anchor_scalar::<false, SYMBOLS_MAX>(
+                tables,
+                payload,
+                (tile_base, tokens.end),
+                tok..tok + 1,
+            ) {
+                return Some(hit);
+            }
+            tok += 1;
+        }
+        let bounds = (tok, tokens.end);
         match *matcher {
             U12NfaSimd::One(s0) => {
                 self.scan_u12_eq(simd, tables, payload, bounds, move |v| v.simd_eq(s0))
@@ -847,16 +840,15 @@ impl NfaFilter {
         (start_pos, target_pos, min_read_pos): (usize, usize, usize),
         (mut state, state_at, dirty_hi, match_end): (u32, &mut [u32], &mut usize, &mut usize),
     ) -> (usize, u32, bool) {
-        let code_mask = if IS_U8 { 255 } else { SYMBOLS_MAX - 1 };
         let accept_bit = 1u32 << (self.pattern_len - 1);
         let mut pos = start_pos;
         let mut tok_idx = tokens.start;
         let mut matched_any = false;
         while tok_idx < tokens.end && pos < target_pos {
             let code = if IS_U8 {
-                usize::from(payload[tok_idx]) & code_mask
+                Self::read_tok::<true, 256>(payload, tok_idx)
             } else {
-                read_u12_token(payload, tok_idx) & code_mask
+                Self::read_tok::<false, SYMBOLS_MAX>(payload, tok_idx)
             };
             let mask = self.nfa_masks[code];
             let plen = symbol_table.any_phrase_len_width::<IS_U8>(code);
