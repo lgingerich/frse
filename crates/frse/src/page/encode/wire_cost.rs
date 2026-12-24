@@ -9,7 +9,6 @@
 use crate::codecs::mini_block::MINI_CONST_U16_MAX_DICT;
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
-    sparse_group_wire_len,
 };
 use crate::config::CodecConfig;
 #[cfg(test)]
@@ -324,7 +323,6 @@ pub(super) fn estimate_mini_block_ids_wire(
     row_count: usize,
     bit_width: usize,
     constant_fraction: f64,
-    chunk_exception_rates: &[f32],
 ) -> usize {
     let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
     if bit_width == 0 || group_count == 0 {
@@ -332,26 +330,11 @@ pub(super) fn estimate_mini_block_ids_wire(
     }
     let group_rows = row_count.min(MINI_BLOCK_ROWS);
     let dense_group_bytes = packed_group_bytes(group_rows, bit_width);
-    let nonconstant_bytes_average = if chunk_exception_rates.is_empty() || group_rows <= 1 {
-        dense_group_bytes as f64
-    } else {
-        let mut sum_bytes = 0.0f64;
-        for &exception_rate in chunk_exception_rates {
-            let exception_count = f64_to_usize(
-                ((group_rows as f64) * f64::from(exception_rate))
-                    .round()
-                    .clamp(1.0, (group_rows - 1) as f64),
-            );
-            let sparse_bytes = sparse_group_wire_len(exception_count, bit_width);
-            sum_bytes += dense_group_bytes.min(sparse_bytes) as f64;
-        }
-        sum_bytes / (chunk_exception_rates.len() as f64)
-    };
     let packed_estimate = f64_to_usize(
-        ((group_count as f64) * (1.0 - constant_fraction) * nonconstant_bytes_average).round(),
+        ((group_count as f64) * (1.0 - constant_fraction) * (dense_group_bytes as f64)).round(),
     );
-    // bit_width <= 14 guarantees dict_count <= 16_384 <= MINI_CONST_U16_MAX_DICT.
-    let const_stride = if bit_width <= 14 {
+    // bit_width <= 15 guarantees dict_count <= 32_768 <= MINI_CONST_U16_MAX_DICT (0xFFFE).
+    let const_stride = if bit_width <= 15 {
         size_of::<u16>()
     } else {
         size_of::<u32>()

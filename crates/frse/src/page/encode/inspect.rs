@@ -74,9 +74,6 @@ pub(super) struct AnchorSample<'a> {
     /// bitmap-guided on sparse-NULL blocks, else `row_count.div_ceil(CHUNK_ROWS)`).
     population_chunks: u32,
     pub(super) constant_chunks: u32,
-    /// Per-non-constant sampled chunk exception rate (fraction of rows differing from chunk mode)
-    /// used to estimate `MiniBlockIds::Sparse` wire savings in MDL pre-filtering.
-    pub(super) chunk_exception_rates: Vec<f32>,
     /// Distinct non-null sample rows in deterministic first-seen order (never iterated from
     /// `HashMap`).
     pub(super) unique_rows: Vec<&'a [u8]>,
@@ -228,12 +225,7 @@ impl AnchorSample<'_> {
         } else {
             (distinct_estimate - 1).ilog2() as usize + 1
         };
-        wire_cost::estimate_mini_block_ids_wire(
-            self.row_count(),
-            bit_width,
-            constant_fraction,
-            &self.chunk_exception_rates,
-        )
+        wire_cost::estimate_mini_block_ids_wire(self.row_count(), bit_width, constant_fraction)
     }
 
     /// Estimated `IndexedPackedU32` `ROW_LENS` wire length for `WholeDictionary`'s embedded
@@ -373,7 +365,6 @@ impl<'a> AnchorSample<'a> {
             chunk_count: narrow(chunk_count),
             population_chunks,
             constant_chunks: tally.constant_chunks,
-            chunk_exception_rates: tally.chunk_exception_rates,
             unique_rows: tally.unique_rows,
             unique_bytes: tally.unique_bytes,
             singleton_count: tally.incidence.singleton_count,
@@ -641,39 +632,6 @@ impl<'a> SampledChunks<'a> {
 /// Classify one non-empty chunk via Boyer-Moore majority vote: increments `*constant_chunks`
 /// when every element equals the first, otherwise pushes the fraction differing from the
 /// majority candidate into `exception_rates`.
-pub(super) fn record_chunk_majority<T: Copy + Eq>(
-    keys: impl ExactSizeIterator<Item = T> + Clone,
-    constant_chunks: &mut u32,
-    exception_rates: &mut Vec<f32>,
-) {
-    let len = keys.len();
-    assert!(len > 0, "sampled chunk must be non-empty");
-    let mut iter = keys.clone();
-    let first = iter.next().expect("checked non-empty");
-    let mut all_same = true;
-    let mut majority = first;
-    let mut balance = 1i32;
-    for key in iter {
-        if key != first {
-            all_same = false;
-        }
-        if balance == 0 {
-            majority = key;
-            balance = 1;
-        } else if key == majority {
-            balance += 1;
-        } else {
-            balance -= 1;
-        }
-    }
-    if all_same {
-        *constant_chunks += 1;
-    } else {
-        let exc = keys.filter(|&k| k != majority).count();
-        exception_rates.push((exc as f32) / (len as f32));
-    }
-}
-
 #[inline]
 fn group_has_valid<'a>(rows: &dyn RowSource<'a>, bitmap: Option<&[u8]>, group_idx: usize) -> bool {
     if bitmap.is_some() {
@@ -862,7 +820,6 @@ struct AnchorSampleTally<'a> {
     unique_bytes: u32,
     incidence: ChunkIncidence,
     constant_chunks: u32,
-    chunk_exception_rates: Vec<f32>,
     const_prefix: Option<&'a [u8]>,
     nonempty_count: u32,
 }
@@ -882,7 +839,7 @@ impl<'a> AnchorSampleTally<'a> {
     fn from_slots(
         sample_slots: &[SampleSlot<'a>],
         valid_capacity: usize,
-        chunk_capacity: usize,
+        _chunk_capacity: usize,
     ) -> Self {
         let mut tally = Self {
             telemetry: RadixTelemetry::new(),
@@ -896,7 +853,6 @@ impl<'a> AnchorSampleTally<'a> {
                 singleton_bytes: 0,
             },
             constant_chunks: 0,
-            chunk_exception_rates: Vec::with_capacity(chunk_capacity),
             const_prefix: None,
             nonempty_count: 0,
         };
@@ -912,11 +868,13 @@ impl<'a> AnchorSampleTally<'a> {
 
     /// Add one sampled chunk (`chunk_id` is its position among the sampled chunks).
     fn add_chunk(&mut self, chunk: &[SampleSlot<'a>], chunk_id: u16) {
-        record_chunk_majority(
-            chunk.iter().map(|&(_, row)| SampleRowKey(row)),
-            &mut self.constant_chunks,
-            &mut self.chunk_exception_rates,
-        );
+        if let Some(&(_, first)) = chunk.first()
+            && chunk[1..]
+                .iter()
+                .all(|&(_, row)| SampleRowKey(row) == SampleRowKey(first))
+        {
+            self.constant_chunks += 1;
+        }
         for &(valid, row) in chunk {
             if valid {
                 self.add_valid_row(row, chunk_id);

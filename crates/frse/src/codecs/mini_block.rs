@@ -1,7 +1,6 @@
-//! 64-row O(1) mini-block array storing dictionary IDs (constant-run RLE, sparse base+exceptions,
-//! or bit-packed) with a trailing 8-byte zero pad on non-empty payloads for branchless `u64` reads.
+//! 64-row O(1) mini-block array storing dictionary IDs (constant, run-length encoded, or
+//! bit-packed) with a trailing 8-byte zero pad on non-empty payloads for branchless `u64` reads.
 
-use std::cmp::Ordering;
 use std::ops::Range;
 
 use fearless_simd::{Simd, dispatch, mask8x16, prelude::*, u8x16, u16x8};
@@ -58,16 +57,14 @@ pub(crate) const fn group_row_count(row_count: usize, group_index: usize) -> usi
 /// Directory sentinels (`u32` and compact `u16` forms).
 const PACKED_GROUP: u32 = u32::MAX;
 const RLE_GROUP: u32 = u32::MAX - 1;
-const SPARSE_FLAG: u32 = 1u32 << 31;
 
 const PACKED_GROUP_U16: u16 = u16::MAX;
 const RLE_GROUP_U16: u16 = u16::MAX - 1;
-const SPARSE_FLAG_U16: u16 = 1u16 << 15;
 
 /// Maximum dictionary cardinality eligible for compact `[u16 LE; G]` `group_constant` entries:
-/// IDs are in `0..0x7FFE`, so `base_id | 0x8000 <= 0xFFFD` never collides with `RLE_GROUP_U16`
-/// or `PACKED_GROUP_U16`.
-pub(crate) const MINI_CONST_U16_MAX_DICT: usize = 0x7FFE;
+/// IDs are in `0..0xFFFE`, never colliding with `RLE_GROUP_U16` (`0xFFFE`) or `PACKED_GROUP_U16`
+/// (`0xFFFF`).
+pub(crate) const MINI_CONST_U16_MAX_DICT: usize = 0xFFFE;
 
 pub(crate) const INDEXED_HEADER_BYTES: usize = 4;
 
@@ -76,13 +73,14 @@ const MINI_FLAG_CONST_U16: u8 = 1 << 1;
 const MINI_FLAG_OFFSET_U16: u8 = 1 << 2;
 const MINI_FLAGS_KNOWN: u8 = MINI_FLAG_ALL_CONST | MINI_FLAG_CONST_U16 | MINI_FLAG_OFFSET_U16;
 
-// Proof that bit 31 of every valid dictionary ID is 0 under `BLOCK_UNCOMPRESSED_BYTES_MAX` (4 GiB).
+// Proof that every valid dictionary ID stays strictly below `RLE_GROUP` under
+// `BLOCK_UNCOMPRESSED_BYTES_MAX` (4 GiB).
 const _: () = {
     let max_bytes = BLOCK_UNCOMPRESSED_BYTES_MAX as u64;
     let short_count: u64 = 1 + 256 + 65_536 + 16_777_216;
     let short_bytes: u64 = 256 + 2 * 65_536 + 3 * 16_777_216;
     let max_distinct = short_count + (max_bytes - short_bytes) / 4;
-    assert!(max_distinct < (SPARSE_FLAG as u64) - 2);
+    assert!(max_distinct < (RLE_GROUP as u64));
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +88,6 @@ enum GroupKind {
     Constant(u32),
     Packed,
     Rle,
-    Sparse { base_id: u32, exception_mask: u64 },
 }
 
 /// Chunk yielded by [`MiniBlockIdsView::for_each_range_runs`] for fast `WholeDictionary` decode.
@@ -121,13 +118,6 @@ pub(crate) const fn packed_group_bytes(group_row_count: usize, bit_width: usize)
     (group_row_count * bit_width).div_ceil(8)
 }
 
-/// Inline wire bytes for one `Sparse` group inside `packed_data`: 8-byte `u64` exception mask
-/// followed immediately by `packed_group_bytes(exception_count, width)`.
-#[inline]
-pub(crate) const fn sparse_group_wire_len(exception_count: usize, width: usize) -> usize {
-    size_of::<u64>() + packed_group_bytes(exception_count, width)
-}
-
 #[inline]
 const fn rle_group_wire_len(num_runs: usize, width: usize) -> usize {
     1 + num_runs + packed_group_bytes(num_runs, width)
@@ -137,7 +127,6 @@ enum GroupPlan {
     Const(u32),
     Packed,
     Rle { num_runs: u8 },
-    Sparse { base_id: u32, exception_mask: u64 },
 }
 
 /// Encode `ids` (each `< id_count`) directly into the indexed `MiniBlockIds` wire format:
@@ -146,7 +135,7 @@ enum GroupPlan {
 /// Returns `None` if the packed payload + tail pad would exceed `u32::MAX`.
 pub(crate) fn encode_mini_block_ids(ids: &[u32], id_count: usize) -> Option<Vec<u8>> {
     assert!(
-        id_count < (SPARSE_FLAG as usize) - 1,
+        id_count <= RLE_GROUP as usize,
         "distinct anchor count fits below RLE_GROUP and PACKED_GROUP"
     );
     let bit_width = id_bit_width(id_count);
@@ -211,7 +200,6 @@ fn emit_planned_groups(
     out: &mut Vec<u8>,
 ) -> Option<()> {
     let packed_start = out.len();
-    let mut scratch = [0u32; MINI_BLOCK_ROWS];
     for (group_index, plan) in plans.into_iter().enumerate() {
         let row_start = group_index * MINI_BLOCK_ROWS;
         let group_ids = &ids[row_start..row_start + group_row_count(ids.len(), group_index)];
@@ -221,21 +209,6 @@ fn emit_planned_groups(
             GroupPlan::Rle { num_runs } => {
                 write_rle_group(group_ids, num_runs, bit_width, out);
                 (RLE_GROUP, group_offset)
-            }
-            GroupPlan::Sparse {
-                base_id,
-                exception_mask,
-            } => {
-                out.extend_from_slice(&exception_mask.to_le_bytes());
-                let mut exc_count = 0usize;
-                for (lane, &id) in group_ids.iter().enumerate() {
-                    if ((exception_mask >> lane) & 1) != 0 {
-                        scratch[exc_count] = id;
-                        exc_count += 1;
-                    }
-                }
-                pack_lsb_u32(&scratch[..exc_count], bit_width, out);
-                (base_id | SPARSE_FLAG, group_offset)
             }
             GroupPlan::Packed => {
                 pack_lsb_u32(group_ids, bit_width, out);
@@ -277,8 +250,6 @@ fn write_const_entry(
             PACKED_GROUP_U16
         } else if kind_or_const == RLE_GROUP {
             RLE_GROUP_U16
-        } else if (kind_or_const & SPARSE_FLAG) != 0 {
-            narrow::<u16, u32>(kind_or_const & !SPARSE_FLAG) | SPARSE_FLAG_U16
         } else {
             narrow::<u16, u32>(kind_or_const)
         };
@@ -334,25 +305,15 @@ fn plan_groups(ids: &[u32], id_count: usize, width: usize) -> (Vec<GroupPlan>, u
             continue;
         }
         let dense_bytes = packed_group_bytes(slice.len(), width);
-        let sparse_cand = find_sparse_candidate(slice, width);
-        let sparse_bytes = sparse_cand.map_or(usize::MAX, |(_, mask)| {
-            sparse_group_wire_len(mask.count_ones() as usize, width)
-        });
         let rle_bytes = if num_runs < slice.len() {
             rle_group_wire_len(num_runs, width)
         } else {
             usize::MAX
         };
-        if rle_bytes < dense_bytes && rle_bytes < sparse_bytes {
+        if rle_bytes < dense_bytes {
             packed_bytes += rle_bytes;
             plans.push(GroupPlan::Rle {
                 num_runs: narrow(num_runs),
-            });
-        } else if let Some((base_id, exception_mask)) = sparse_cand {
-            packed_bytes += sparse_bytes;
-            plans.push(GroupPlan::Sparse {
-                base_id,
-                exception_mask,
             });
         } else {
             packed_bytes += dense_bytes;
@@ -386,70 +347,6 @@ fn write_rle_group(group_ids: &[u32], num_runs: u8, bit_width: u8, out: &mut Vec
     out.push(num_runs);
     out.extend_from_slice(&run_lens[..r]);
     pack_lsb_u32(&run_ids[..r], bit_width, out);
-}
-
-/// Find the dominant ID in a 64-row non-constant group using a 3-slot Misra-Gries heavy-hitter
-/// summary (finds every ID occurring strictly more than 25% of the group in O(64) register ops).
-#[inline]
-fn find_sparse_candidate(slice: &[u32], width: usize) -> Option<(u32, u64)> {
-    let group_row_count = slice.len();
-    let dense_bytes = packed_group_bytes(group_row_count, width);
-    if group_row_count <= 1 || sparse_group_wire_len(1, width) >= dense_bytes {
-        return None;
-    }
-
-    let mut candidates = [0u32; 3];
-    let mut counts = [0u8; 3];
-    for &id in slice {
-        if let Some(slot) = (0..3).find(|&s| counts[s] > 0 && candidates[s] == id) {
-            counts[slot] += 1;
-        } else if let Some(slot) = counts.iter().position(|&c| c == 0) {
-            candidates[slot] = id;
-            counts[slot] = 1;
-        } else {
-            for count in &mut counts {
-                *count -= 1;
-            }
-        }
-    }
-
-    let mut exact_counts = [0usize; 3];
-    for &id in slice {
-        for slot in 0..3 {
-            if counts[slot] > 0 && id == candidates[slot] {
-                exact_counts[slot] += 1;
-            }
-        }
-    }
-    let mut best_id = 0u32;
-    let mut best_freq = 0usize;
-    for slot in 0..3 {
-        if counts[slot] == 0 {
-            continue;
-        }
-        let better = match exact_counts[slot].cmp(&best_freq) {
-            Ordering::Greater => true,
-            Ordering::Equal => exact_counts[slot] > 0 && candidates[slot] < best_id,
-            Ordering::Less => false,
-        };
-        if better {
-            best_freq = exact_counts[slot];
-            best_id = candidates[slot];
-        }
-    }
-    if best_freq == 0 || best_freq >= group_row_count {
-        return None;
-    }
-    if sparse_group_wire_len(group_row_count - best_freq, width) >= dense_bytes {
-        return None;
-    }
-    let mut exception_mask = 0u64;
-    for (lane, &id) in slice.iter().enumerate() {
-        if id != best_id {
-            exception_mask |= 1u64 << lane;
-        }
-    }
-    Some((best_id, exception_mask))
 }
 
 #[inline(always)]
@@ -643,9 +540,7 @@ impl<'a> MiniBlockIdsView<'a> {
             let kind_or_const = view.read_kind_or_const(group_index);
             let offset = view.group_offset(group_index);
             let count = group_row_count(row_count as usize, group_index);
-            let is_const = kind_or_const != PACKED_GROUP
-                && kind_or_const != RLE_GROUP
-                && (kind_or_const & SPARSE_FLAG) == 0;
+            let is_const = kind_or_const != PACKED_GROUP && kind_or_const != RLE_GROUP;
             if is_const {
                 if kind_or_const >= dict_count || offset != 0 {
                     return Err(FrseError::CorruptBlock {
@@ -661,10 +556,8 @@ impl<'a> MiniBlockIdsView<'a> {
             }
             state.expected_offset = narrow(if kind_or_const == PACKED_GROUP {
                 view.validate_packed_ids(offset, count, &mut state, false)?
-            } else if kind_or_const == RLE_GROUP {
-                view.validate_rle_group(count, offset, &mut state)?
             } else {
-                view.validate_sparse_group(count, kind_or_const & !SPARSE_FLAG, offset, &mut state)?
+                view.validate_rle_group(count, offset, &mut state)?
             });
         }
         if u64_to_usize(state.expected_offset) != payload_len {
@@ -744,49 +637,6 @@ impl<'a> MiniBlockIdsView<'a> {
         Ok(end)
     }
 
-    fn validate_sparse_group(
-        &self,
-        count: usize,
-        base_id: u32,
-        offset: usize,
-        state: &mut GroupValidateState,
-    ) -> Result<usize, FrseError> {
-        let payload_len = state.payload_len as usize;
-        if base_id >= state.dict_count {
-            return Err(FrseError::CorruptBlock {
-                detail: "invalid mini-block sparse group header",
-            });
-        }
-        let exc_start = offset
-            .checked_add(size_of::<u64>())
-            .ok_or(FrseError::CorruptBlock {
-                detail: "mini-block sparse mask offset overflow",
-            })?;
-        if exc_start > payload_len {
-            return Err(FrseError::Truncated {
-                expected: exc_start as u64,
-                actual: payload_len as u64,
-            });
-        }
-        let sparse_mask = read_le_u64(self.packed_data, offset);
-        let exception_count = sparse_mask.count_ones() as usize;
-        if sparse_mask == 0
-            || (sparse_mask & !word_tail_mask(count)) != 0
-            || exception_count >= count
-        {
-            return Err(FrseError::CorruptBlock {
-                detail: "invalid mini-block sparse exception mask",
-            });
-        }
-        let end = self.validate_packed_ids(exc_start, exception_count, state, true)?;
-        if state.buf[..exception_count].contains(&base_id) {
-            return Err(FrseError::CorruptBlock {
-                detail: "invalid mini-block sparse exception ID",
-            });
-        }
-        Ok(end)
-    }
-
     fn check_packed_span(
         &self,
         offset: usize,
@@ -830,8 +680,6 @@ impl<'a> MiniBlockIdsView<'a> {
                 PACKED_GROUP
             } else if raw == RLE_GROUP_U16 {
                 RLE_GROUP
-            } else if (raw & SPARSE_FLAG_U16) != 0 {
-                u32::from(raw & !SPARSE_FLAG_U16) | SPARSE_FLAG
             } else {
                 u32::from(raw)
             }
@@ -847,13 +695,6 @@ impl<'a> MiniBlockIdsView<'a> {
             GroupKind::Packed
         } else if kind_or_const == RLE_GROUP {
             GroupKind::Rle
-        } else if (kind_or_const & SPARSE_FLAG) != 0 {
-            let base_id = kind_or_const & !SPARSE_FLAG;
-            let exception_mask = read_le_u64(self.packed_data, self.group_offset(group_index));
-            GroupKind::Sparse {
-                base_id,
-                exception_mask,
-            }
         } else {
             GroupKind::Constant(kind_or_const)
         }
@@ -930,19 +771,6 @@ impl<'a> MiniBlockIdsView<'a> {
                 }
                 unreachable!("validated RLE group runs sum to group length")
             }
-            GroupKind::Sparse {
-                base_id,
-                exception_mask,
-            } => {
-                let lane_bit = 1u64 << lane;
-                if (exception_mask & lane_bit) == 0 {
-                    base_id
-                } else {
-                    let packed_lane = (exception_mask & (lane_bit - 1)).count_ones() as usize;
-                    let exc_start = self.group_offset(group_index) + size_of::<u64>();
-                    read_lsb_u32(&self.packed_data[exc_start..], self.bit_width, packed_lane)
-                }
-            }
             GroupKind::Packed => {
                 let start = self.group_offset(group_index);
                 read_lsb_u32(&self.packed_data[start..], self.bit_width, lane)
@@ -981,35 +809,12 @@ impl<'a> MiniBlockIdsView<'a> {
                 let start = self.group_offset(group_index);
                 unpack_lsb_u32(&self.packed_data[start..], count, self.bit_width, out);
             }
-            GroupKind::Sparse {
-                base_id,
-                exception_mask,
-            } => {
-                let mut exc_buf = [0u32; MINI_BLOCK_ROWS];
-                let exc_count = exception_mask.count_ones() as usize;
-                let exc_start = self.group_offset(group_index) + size_of::<u64>();
-                unpack_lsb_u32(
-                    &self.packed_data[exc_start..],
-                    exc_count,
-                    self.bit_width,
-                    &mut exc_buf,
-                );
-                out[..count].fill(base_id);
-                let mut mask = exception_mask;
-                let mut exc_idx = 0usize;
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    out[lane] = exc_buf[exc_idx];
-                    exc_idx += 1;
-                    mask &= mask - 1;
-                }
-            }
         }
         count
     }
 
     /// Visit dictionary IDs for `range` yielding [`IdRangeRun::Repeat`] for `Constant` and `Rle`
-    /// runs and [`IdRangeRun::Slice`] for `Packed` and `Sparse` groups.
+    /// runs and [`IdRangeRun::Slice`] for `Packed` groups.
     #[inline]
     pub(crate) fn for_each_range_runs(
         &self,
@@ -1065,7 +870,7 @@ impl<'a> MiniBlockIdsView<'a> {
                         }
                     }
                 }
-                GroupKind::Packed | GroupKind::Sparse { .. } => {
+                GroupKind::Packed => {
                     let _ = self.unpack_group(group_index, &mut group_buf);
                     visit(IdRangeRun::Slice(&group_buf[lane..lane + take]));
                 }
@@ -1192,26 +997,19 @@ impl<'a> MiniBlockIdsView<'a> {
         &self,
         active_rows: ActiveRows<'_>,
         out_bitmap: &mut [u64],
-        base_excl: bool,
         pred: impl Fn(u32) -> bool + Copy,
     ) {
         if self.bit_width == 0 {
             let fill = if pred(0) { u64::MAX } else { 0 };
-            self.filter_groups(active_rows, out_bitmap, base_excl, pred, |_, _, _| fill);
+            self.filter_groups(active_rows, out_bitmap, pred, |_, _, _| fill);
         } else {
             let h = u8::from(pred(0)) | (u8::from(pred(1)) << 1);
-            self.filter_groups(
-                active_rows,
-                out_bitmap,
-                base_excl,
-                pred,
-                |off, _, _| match h {
-                    0 => 0,
-                    1 => !read_le_u64(self.packed_data, off),
-                    2 => read_le_u64(self.packed_data, off),
-                    _ => u64::MAX,
-                },
-            );
+            self.filter_groups(active_rows, out_bitmap, pred, |off, _, _| match h {
+                0 => 0,
+                1 => !read_le_u64(self.packed_data, off),
+                2 => read_le_u64(self.packed_data, off),
+                _ => u64::MAX,
+            });
         }
     }
 
@@ -1219,13 +1017,13 @@ impl<'a> MiniBlockIdsView<'a> {
     fn filter_u8_widths<S: Simd>(
         &self,
         simd: S,
-        (active_rows, out_bitmap, base_excl): (ActiveRows<'_>, &mut [u64], bool),
+        (active_rows, out_bitmap): (ActiveRows<'_>, &mut [u64]),
         pred: impl Fn(u32) -> bool + Copy,
         mut eval16: impl FnMut(u8x16<S>) -> mask8x16<S>,
     ) {
         macro_rules! run_w {
             ($w:literal) => {
-                self.filter_groups(active_rows, out_bitmap, base_excl, pred, |off, count, _| {
+                self.filter_groups(active_rows, out_bitmap, pred, |off, count, _| {
                     self.eval_packed_u8_64::<_, $w>(simd, off, count, &mut eval16)
                 })
             };
@@ -1247,10 +1045,9 @@ impl<'a> MiniBlockIdsView<'a> {
         simd_pred: U8SimdPred,
         active_rows: ActiveRows<'_>,
         out_bitmap: &mut [u64],
-        base_excl: bool,
         pred: impl Fn(u32) -> bool + Copy,
     ) {
-        let target = (active_rows, out_bitmap, base_excl);
+        let target = (active_rows, out_bitmap);
         dispatch!(simd_level(), simd => {
             simd.vectorize(#[inline(always)] || match simd_pred {
                 U8SimdPred::Eq(t) => {
@@ -1276,7 +1073,7 @@ impl<'a> MiniBlockIdsView<'a> {
                         });
                     } else {
                         let tbl_hi = u8x16::from_slice(simd, &bytes[16..32]);
-                        self.filter_groups(target.0, target.1, target.2, pred, |off, count, _| {
+                        self.filter_groups(target.0, target.1, pred, |off, count, _| {
                             self.eval_packed_u8_64::<_, 8>(simd, off, count, |v| {
                                 !(tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3) & bit_lut.swizzle_dyn(v & mask_7))
                                     .simd_eq(zero)
@@ -1297,21 +1094,15 @@ impl<'a> MiniBlockIdsView<'a> {
     ) {
         let pred = |id: u32| id == target_id;
         match self.bit_width {
-            0..=1 => self.filter_groups_bit01(active_rows, out_bitmap, true, pred),
+            0..=1 => self.filter_groups_bit01(active_rows, out_bitmap, pred),
             2..=8 => {
                 let Ok(target_u8) = u8::try_from(target_id) else {
                     out_bitmap.fill(0);
                     return;
                 };
-                self.filter_u8_simd(
-                    U8SimdPred::Eq(target_u8),
-                    active_rows,
-                    out_bitmap,
-                    true,
-                    pred,
-                );
+                self.filter_u8_simd(U8SimdPred::Eq(target_u8), active_rows, out_bitmap, pred);
             }
-            _ => self.filter_groups_wide(active_rows, out_bitmap, true, pred),
+            _ => self.filter_groups_wide(active_rows, out_bitmap, pred),
         }
     }
 
@@ -1333,7 +1124,7 @@ impl<'a> MiniBlockIdsView<'a> {
         );
         let pred = |id: u32| id.wrapping_sub(lo) < span;
         match bw {
-            0..=1 => self.filter_groups_bit01(active_rows, out_bitmap, false, pred),
+            0..=1 => self.filter_groups_bit01(active_rows, out_bitmap, pred),
             2..=8 => {
                 let hi = id_range.end.min(1u32 << bw);
                 if lo >= hi {
@@ -1341,7 +1132,7 @@ impl<'a> MiniBlockIdsView<'a> {
                     return;
                 }
                 if lo == 0 && hi == (1u32 << bw) {
-                    self.filter_groups(active_rows, out_bitmap, false, pred, |_, _, _| u64::MAX);
+                    self.filter_groups(active_rows, out_bitmap, pred, |_, _, _| u64::MAX);
                     return;
                 }
                 self.filter_u8_simd(
@@ -1351,11 +1142,10 @@ impl<'a> MiniBlockIdsView<'a> {
                     },
                     active_rows,
                     out_bitmap,
-                    false,
                     pred,
                 );
             }
-            _ => self.filter_groups_wide(active_rows, out_bitmap, false, pred),
+            _ => self.filter_groups_wide(active_rows, out_bitmap, pred),
         }
     }
 
@@ -1371,11 +1161,11 @@ impl<'a> MiniBlockIdsView<'a> {
             word_idx < hit_bits.len() && ((hit_bits[word_idx] >> (id & 63)) & 1) != 0
         };
         match self.bit_width {
-            0..=1 => self.filter_groups_bit01(active_rows, out_bitmap, false, pred),
+            0..=1 => self.filter_groups_bit01(active_rows, out_bitmap, pred),
             2..=4 => {
                 let hit0 = hit_bits.first().copied().unwrap_or(0);
                 let lut = std::array::from_fn(|i| if ((hit0 >> i) & 1) != 0 { 0xFF } else { 0 });
-                self.filter_u8_simd(U8SimdPred::Lut16(lut), active_rows, out_bitmap, false, pred);
+                self.filter_u8_simd(U8SimdPred::Lut16(lut), active_rows, out_bitmap, pred);
             }
             5..=8 => {
                 let mut hit_bytes = [0u8; 32];
@@ -1386,11 +1176,10 @@ impl<'a> MiniBlockIdsView<'a> {
                     U8SimdPred::Bitset32(hit_bytes),
                     active_rows,
                     out_bitmap,
-                    false,
                     pred,
                 );
             }
-            _ => self.filter_groups_wide(active_rows, out_bitmap, false, pred),
+            _ => self.filter_groups_wide(active_rows, out_bitmap, pred),
         }
     }
 
@@ -1399,56 +1188,12 @@ impl<'a> MiniBlockIdsView<'a> {
         &self,
         active_rows: ActiveRows<'_>,
         out_bitmap: &mut [u64],
-        base_excl: bool,
         pred: impl Fn(u32) -> bool + Copy,
     ) {
-        self.filter_groups(
-            active_rows,
-            out_bitmap,
-            base_excl,
-            pred,
-            |off, count, buf| {
-                unpack_lsb_u32(&self.packed_data[off..], count, self.bit_width, buf);
-                pack_mask64_u32(buf, pred)
-            },
-        );
-    }
-
-    #[inline(never)]
-    fn eval_sparse_group(
-        &self,
-        group_index: usize,
-        (base_id, exception_mask, base_excl): (u32, u64, bool),
-        active_bits: u64,
-        group_buf: &mut [u32; MINI_BLOCK_ROWS],
-        pred: &impl Fn(u32) -> bool,
-    ) -> u64 {
-        let base_matches = pred(base_id);
-        if base_matches && base_excl {
-            return active_bits & !exception_mask;
-        }
-        let mut bits = if base_matches { !exception_mask } else { 0 };
-        if (active_bits & exception_mask) != 0 {
-            let exc_count = exception_mask.count_ones() as usize;
-            let exc_start = self.group_offset(group_index) + size_of::<u64>();
-            unpack_lsb_u32(
-                &self.packed_data[exc_start..],
-                exc_count,
-                self.bit_width,
-                group_buf,
-            );
-            let mut mask = exception_mask;
-            let mut exc_idx = 0usize;
-            while mask != 0 {
-                let lane = mask.trailing_zeros() as usize;
-                if pred(group_buf[exc_idx]) {
-                    bits |= 1u64 << lane;
-                }
-                exc_idx += 1;
-                mask &= mask - 1;
-            }
-        }
-        bits & active_bits
+        self.filter_groups(active_rows, out_bitmap, pred, |off, count, buf| {
+            unpack_lsb_u32(&self.packed_data[off..], count, self.bit_width, buf);
+            pack_mask64_u32(buf, pred)
+        });
     }
 
     #[inline(always)]
@@ -1456,7 +1201,6 @@ impl<'a> MiniBlockIdsView<'a> {
         &self,
         active_rows: ActiveRows<'_>,
         out_bitmap: &mut [u64],
-        base_excl: bool,
         pred: impl Fn(u32) -> bool,
         mut eval_packed: impl FnMut(usize, usize, &mut [u32; MINI_BLOCK_ROWS]) -> u64,
     ) {
@@ -1500,16 +1244,6 @@ impl<'a> MiniBlockIdsView<'a> {
                     }
                     bits & active_bits
                 }
-                GroupKind::Sparse {
-                    base_id,
-                    exception_mask,
-                } => self.eval_sparse_group(
-                    group_index,
-                    (base_id, exception_mask, base_excl),
-                    active_bits,
-                    &mut group_buf,
-                    &pred,
-                ),
                 GroupKind::Packed => {
                     eval_packed(self.group_offset(group_index), count, &mut group_buf) & active_bits
                 }
@@ -1657,7 +1391,7 @@ mod tests {
 
         let wire = encode_wire(&ids, 300);
         let view = MiniBlockIdsView::validate(&wire, 195, 300).expect("valid");
-        assert!(matches!(view.group_kind(1), GroupKind::Sparse { .. }));
+        assert_eq!(view.group_kind(1), GroupKind::Rle);
 
         assert!(matches!(
             MiniBlockIdsView::validate(&wire[..3], 195, 300),
@@ -1685,9 +1419,9 @@ mod tests {
         assert!(MiniBlockIdsView::validate(&bad_const_off, 195, 300).is_err());
 
         let packed_start = 4 + 4 * 4;
-        let mut bad_zero_mask = wire.clone();
-        bad_zero_mask[packed_start..packed_start + 8].copy_from_slice(&0u64.to_le_bytes());
-        assert!(MiniBlockIdsView::validate(&bad_zero_mask, 195, 300).is_err());
+        let mut bad_zero_runs = wire.clone();
+        bad_zero_runs[packed_start] = 0;
+        assert!(MiniBlockIdsView::validate(&bad_zero_runs, 195, 300).is_err());
 
         assert!(matches!(
             MiniBlockIdsView::validate(&wire[..packed_start + 4], 195, 300),
@@ -1737,15 +1471,6 @@ mod tests {
         let mut bad_sum = wire.clone();
         bad_sum[packed_start + 1] += 1;
         assert!(MiniBlockIdsView::validate(&bad_sum, 128, 74).is_err());
-
-        // Sparse wins RLE/Sparse tie in encoder.
-        let mut tie_ids = vec![0u32; 64];
-        tie_ids[0] = 1;
-        tie_ids[20] = 2;
-        tie_ids[63] = 3;
-        let tie_wire = encode_wire(&tie_ids, 200);
-        let tie_view = MiniBlockIdsView::validate(&tie_wire, 64, 200).expect("tie valid");
-        assert!(matches!(tie_view.group_kind(0), GroupKind::Sparse { .. }));
     }
 
     #[test]
