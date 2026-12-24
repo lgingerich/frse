@@ -74,6 +74,9 @@ pub(super) struct AnchorSample<'a> {
     /// bitmap-guided on sparse-NULL blocks, else `row_count.div_ceil(CHUNK_ROWS)`).
     population_chunks: u32,
     pub(super) constant_chunks: u32,
+    /// Per-non-constant sampled chunk exception rate (fraction differing from chunk mode) used to
+    /// price `MiniBlockIds::Sparse` in `WholeDictionary` MDL pre-filtering.
+    chunk_exception_rates: Vec<f32>,
     /// Distinct non-null sample rows in deterministic first-seen order (never iterated from
     /// `HashMap`).
     pub(super) unique_rows: Vec<&'a [u8]>,
@@ -187,7 +190,12 @@ impl AnchorSample<'_> {
         } else {
             0
         };
-        wire_cost::estimate_mini_block_ids_wire(self.row_count(), bit_width, constant_fraction)
+        wire_cost::estimate_mini_block_ids_wire(
+            self.row_count(),
+            bit_width,
+            constant_fraction,
+            &self.chunk_exception_rates,
+        )
     }
 
     /// Estimated `IndexedPackedU32` `ROW_LENS` wire length for `WholeDictionary`'s embedded
@@ -286,8 +294,8 @@ impl<'a> AnchorSample<'a> {
         let sampled_valid_count = radix_rows.len();
         let chunk_count = sample_slots.len().div_ceil(CHUNK_ROWS);
         let (sampled_bytes, unique_bytes, constant_chunks, nonempty_count);
-        let (telemetry, unique_rows, counts, incidence, const_prefix) =
-            tally_sample_slots(&sample_slots, sampled_valid_count);
+        let (telemetry, unique_rows, counts, incidence, const_prefix, chunk_exception_rates) =
+            tally_sample_slots(&sample_slots, sampled_valid_count, chunk_count);
         (sampled_bytes, unique_bytes, constant_chunks, nonempty_count) = counts;
         let valid_count = rows.len() - rows.null_count();
         let radix = if rows.has_nulls() && radix_rows.len() < valid_count.min(64) {
@@ -336,6 +344,7 @@ impl<'a> AnchorSample<'a> {
             chunk_count: narrow(chunk_count),
             population_chunks,
             constant_chunks,
+            chunk_exception_rates,
             unique_rows,
             unique_bytes,
             incidence,
@@ -353,28 +362,59 @@ type SampleTallyOut<'a> = (
     (u32, u32, u32, u32),
     ChunkIncidence,
     Option<&'a [u8]>,
+    Vec<f32>,
 );
+
+/// Classify one non-empty sampled chunk via Boyer-Moore majority vote: increments
+/// `*constant_chunks` when all rows match, else pushes the exception fraction into `rates`.
+fn record_chunk_majority(
+    chunk: &[SampleSlot<'_>],
+    constant_chunks: &mut u32,
+    rates: &mut Vec<f32>,
+) {
+    let Some(&(_, first)) = chunk.first() else {
+        return;
+    };
+    let (mut all_same, mut majority, mut balance) = (true, SampleRowKey(first), 1i32);
+    for &(_, row) in &chunk[1..] {
+        let key = SampleRowKey(row);
+        all_same &= key == SampleRowKey(first);
+        if balance == 0 {
+            majority = key;
+            balance = 1;
+        } else if key == majority {
+            balance += 1;
+        } else {
+            balance -= 1;
+        }
+    }
+    if all_same {
+        *constant_chunks += 1;
+    } else {
+        let exc = chunk
+            .iter()
+            .filter(|&&(_, row)| SampleRowKey(row) != majority)
+            .count();
+        rates.push((exc as f32) / (chunk.len() as f32));
+    }
+}
 
 fn tally_sample_slots<'a>(
     sample_slots: &[SampleSlot<'a>],
     valid_capacity: usize,
+    chunk_capacity: usize,
 ) -> SampleTallyOut<'a> {
     let mut telemetry = RadixTelemetry::new();
     let mut unique_map: HashMap<SampleRowKey<'a>, (u16, u16), FastBytesBuildHasher> =
         HashMap::with_capacity_and_hasher(valid_capacity, FastBytesBuildHasher);
     let mut unique_rows = Vec::with_capacity(valid_capacity);
+    let mut chunk_exception_rates = Vec::with_capacity(chunk_capacity);
     let (mut sampled_bytes, mut unique_bytes, mut constant_chunks, mut nonempty_count) =
         (0u32, 0u32, 0u32, 0u32);
     let (mut incidence, mut const_prefix) = (ChunkIncidence::default(), None::<&'a [u8]>);
     for (chunk_idx, chunk) in sample_slots.chunks(CHUNK_ROWS).enumerate() {
         let chunk_id: u16 = narrow(chunk_idx);
-        if let Some(&(_, first)) = chunk.first()
-            && chunk[1..]
-                .iter()
-                .all(|&(_, row)| SampleRowKey(row) == SampleRowKey(first))
-        {
-            constant_chunks += 1;
-        }
+        record_chunk_majority(chunk, &mut constant_chunks, &mut chunk_exception_rates);
         for &(valid, row) in chunk {
             if !valid {
                 continue;
@@ -425,6 +465,7 @@ fn tally_sample_slots<'a>(
         (sampled_bytes, unique_bytes, constant_chunks, nonempty_count),
         incidence,
         const_prefix,
+        chunk_exception_rates,
     )
 }
 

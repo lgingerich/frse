@@ -144,7 +144,7 @@ const fn rle_group_wire_len(num_runs: usize, width: usize) -> usize {
 }
 
 #[inline]
-const fn sparse_group_wire_len(exception_count: usize, width: usize) -> usize {
+pub(crate) const fn sparse_group_wire_len(exception_count: usize, width: usize) -> usize {
     size_of::<u64>() + packed_group_bytes(exception_count, width)
 }
 

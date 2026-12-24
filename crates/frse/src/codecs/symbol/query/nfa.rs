@@ -43,6 +43,10 @@ const PHRASE_HAS_FIRST_BYTE_BIT: u64 = 1u64 << 57;
 pub(crate) enum U8NfaSimd<S: Simd> {
     /// Single anchor symbol (`1` `simd_eq` per 16 tokens).
     One(u8x16<S>),
+    /// Two anchor symbols (`2` `simd_eq` + `1` OR per 16 tokens).
+    Two(u8x16<S>, u8x16<S>),
+    /// Three or four anchor symbols (`4` `simd_eq` + `3` ORs per 16 tokens).
+    Four(u8x16<S>, u8x16<S>, u8x16<S>, u8x16<S>),
     /// General 256-bit anchor bitset (`concat_swizzle_dyn` + `swizzle_dyn` bit lookup per 16 tokens).
     Bitset {
         tbl_lo: u8x16<S>,
@@ -205,16 +209,21 @@ impl NfaFilter {
     #[inline(always)]
     #[must_use]
     pub(crate) fn u8_simd<S: Simd>(&self, simd: S) -> U8NfaSimd<S> {
-        if self.anchor_count == 1 {
-            U8NfaSimd::One(u8x16::splat(simd, narrow(self.anchors[0])))
-        } else {
-            U8NfaSimd::Bitset {
+        let splat = |i: usize| u8x16::splat(simd, narrow(self.anchors[i]));
+        match self.anchor_count {
+            1 => U8NfaSimd::One(splat(0)),
+            2 => U8NfaSimd::Two(splat(0), splat(1)),
+            3..=4 => {
+                let n = usize::from(self.anchor_count);
+                U8NfaSimd::Four(splat(0), splat(1), splat(2), splat(n - 1))
+            }
+            _ => U8NfaSimd::Bitset {
                 tbl_lo: u8x16::from_slice(simd, &self.anchor_bloom_lo[0..16]),
                 tbl_hi: u8x16::from_slice(simd, &self.anchor_bloom_lo[16..32]),
                 bit_lut: u8x16::from_slice(simd, &BIT_LUT),
                 mask_7: u8x16::splat(simd, 7),
                 zero: u8x16::splat(simd, 0),
-            }
+            },
         }
     }
 
@@ -619,6 +628,16 @@ impl NfaFilter {
             || match *matcher {
                 U8NfaSimd::One(s0) => {
                     self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| v.simd_eq(s0))
+                }
+                U8NfaSimd::Two(s0, s1) => {
+                    self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                        v.simd_eq(s0) | v.simd_eq(s1)
+                    })
+                }
+                U8NfaSimd::Four(s0, s1, s2, s3) => {
+                    self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                        (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
+                    })
                 }
                 U8NfaSimd::Bitset {
                     tbl_lo,

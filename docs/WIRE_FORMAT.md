@@ -15,19 +15,23 @@ Page framing (length prefixes, page indices, row-group footers, and persisted pa
 Variable-length unsigned integer arrays share a unified 64-element FoR mini-block group (`group_len` in `1..=64`):
 
 - `hdr: u8 = (min_code << 6) | bw`:
-  - `bw = hdr & 0x3F` (`0..=32`): **Dense FoR group** with bit width `bw`. All other values are invalid.
+  - `bw = hdr & 0x3F`:
+    - `0..=32`: **Dense FoR group** with bit width `bw`.
+    - `63`: **Sparse FoR group** (`[k: u8, bw: u8, indices: [u8; k], packed: ceil(k * bw / 8)]`, where `1 <= k < group_len`, `1 <= bw <= 32`, `indices` are strictly ascending `< group_len`, and every exception delta is non-zero).
+    - All other values are invalid.
   - `min_code = hdr >> 6` (`0..=3`): LE byte width of group minimum `min`:
     - `0`: `min == 0` (`0` bytes)
     - `1`: `min: u8` (`1` byte, canonical `1..=255`)
     - `2`: `min: u16 LE` (`2` bytes, canonical `256..=65535`)
     - `3`: `min: u32 LE` (`4` bytes, canonical `>= 65536`)
 - `min`: `0`, `1`, `2`, or `4` bytes (LE).
-- `packed`: `ceil(group_len * bw / 8)` bytes of LSB-first bit-packed `(value - min)` deltas (`0` bytes when `bw == 0`).
+- `packed` (dense): `ceil(group_len * bw / 8)` bytes of LSB-first bit-packed `(value - min)` deltas (`0` bytes when `bw == 0`).
 - **Canonical rules:**
   1. `min` MUST use the minimal `min_code`.
   2. When `bw > 0`: at least one element in the group MUST have `delta == 0` (`min` is the true group minimum) and `max(delta) >= (1 << (bw - 1))` (`bw` is the exact minimal bit width).
-  3. Unused high bits in the final byte of `packed` (when `(group_len * bw) % 8 != 0`) MUST be `0`.
+  3. Unused high bits in the final byte of `packed` (when `(count * bw) % 8 != 0`) MUST be `0`.
   4. `min + max(delta)` MUST NOT overflow `u32::MAX`.
+  5. Sparse FoR (`bw == 63`) MUST be used if and only if `2 + k + ceil(k * bw / 8) < ceil(group_len * bw / 8)`.
 
 ### 1.2 Directory-Indexed Packed Integer Arrays (`IndexedPackedU32`)
 

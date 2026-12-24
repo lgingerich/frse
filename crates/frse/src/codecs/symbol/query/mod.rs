@@ -313,23 +313,47 @@ impl SymbolTable {
         if needle.len() <= win {
             return Some((0, needle));
         }
-        let mut mask = *self.present_bytes();
-        mask.insert_slice(cp);
-        if !mask.covers(needle, ignore_ascii_case) {
-            return None;
-        }
+        // Count symbol-table byte frequencies in one flat pass (without forcing the lazy
+        // `present_bytes` OnceLock) and reject immediately if any needle byte is absent.
         let mut freq = [0u32; 256];
-        let norm = |b: u8| {
-            usize::from(if ignore_ascii_case {
-                b.to_ascii_lowercase()
-            } else {
-                b
-            })
-        };
-        for idx in 0..usize::from(self.symbol_count()) {
-            for &b in self.any_phrase(idx) {
-                freq[norm(b)] += 1;
+        let mut count_bytes = |bytes: &[u8]| {
+            for &b in bytes {
+                freq[usize::from(b)] += 1;
             }
+        };
+        match &self.body {
+            super::BodyTable::Empty => {}
+            super::BodyTable::U8 { lens_pad, table16 } => {
+                let body = usize::from(self.body_count);
+                for (phrase, &len) in table16[..body].iter().zip(&lens_pad[..body]) {
+                    count_bytes(&phrase[..usize::from(len)]);
+                }
+            }
+            super::BodyTable::U12 {
+                bytes, body_bytes, ..
+            } => count_bytes(&bytes[..*body_bytes as usize]),
+        }
+        count_bytes(&self.prefix_bytes);
+        if ignore_ascii_case {
+            for upper in b'A'..=b'Z' {
+                let lower = upper | 0x20;
+                let total = freq[usize::from(upper)] + freq[usize::from(lower)];
+                freq[usize::from(upper)] = total;
+                freq[usize::from(lower)] = total;
+            }
+        }
+        let mut cp_present = [false; 256];
+        for &b in cp {
+            cp_present[usize::from(b)] = true;
+            if ignore_ascii_case && b.is_ascii_alphabetic() {
+                cp_present[usize::from(b ^ 0x20)] = true;
+            }
+        }
+        if needle
+            .iter()
+            .any(|&b| freq[usize::from(b)] == 0 && !cp_present[usize::from(b)])
+        {
+            return None;
         }
         let max_off = needle.len() - win;
         let offsets = [0, max_off / 4, max_off / 2, (max_off * 3) / 4, max_off];
@@ -344,7 +368,7 @@ impl SymbolTable {
             let mut min_f = u32::MAX;
             let mut sum_f = 0u32;
             for &b in cand {
-                let f = freq[norm(b)];
+                let f = freq[usize::from(b)];
                 min_f = min_f.min(f);
                 sum_f = sum_f.saturating_add(f);
             }

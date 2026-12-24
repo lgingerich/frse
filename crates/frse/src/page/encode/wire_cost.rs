@@ -7,6 +7,7 @@
 
 use crate::codecs::mini_block::{
     INDEXED_HEADER_BYTES as MINI_BLOCK_HEADER_BYTES, MINI_BLOCK_ROWS, packed_group_bytes,
+    sparse_group_wire_len,
 };
 use crate::config::CodecConfig;
 use crate::page::layout::{DELTA16_GROUP_SIZE, header_and_dir_bytes};
@@ -207,22 +208,39 @@ pub(super) fn estimate_indexed_packed_scaled(
 // MiniBlockIds (inline-sparse indexed wire layout)
 // ================================================================================================
 
-/// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering.
+/// Scaled `MiniBlockIds` wire estimate for `WholeDictionary` pre-filtering, accounting for
+/// `GroupKind::Sparse` savings on non-constant groups via sampled `chunk_exception_rates`.
 #[must_use]
 pub(super) fn estimate_mini_block_ids_wire(
     row_count: usize,
     bit_width: usize,
     constant_fraction: f64,
+    chunk_exception_rates: &[f32],
 ) -> usize {
     let group_count = row_count.div_ceil(MINI_BLOCK_ROWS);
     if bit_width == 0 || group_count == 0 {
         return MINI_BLOCK_HEADER_BYTES;
     }
+    let group_rows = row_count.min(MINI_BLOCK_ROWS);
+    let dense_group_bytes = packed_group_bytes(group_rows, bit_width);
+    let nonconstant_bytes_average = if chunk_exception_rates.is_empty() || group_rows <= 1 {
+        dense_group_bytes as f64
+    } else {
+        let sum_bytes: f64 = chunk_exception_rates
+            .iter()
+            .map(|&rate| {
+                let exc = f64_to_usize(
+                    ((group_rows as f64) * f64::from(rate))
+                        .round()
+                        .clamp(1.0, (group_rows - 1) as f64),
+                );
+                dense_group_bytes.min(sparse_group_wire_len(exc, bit_width)) as f64
+            })
+            .sum();
+        sum_bytes / (chunk_exception_rates.len() as f64)
+    };
     let packed_estimate = f64_to_usize(
-        ((group_count as f64)
-            * (1.0 - constant_fraction)
-            * (packed_group_bytes(row_count.min(MINI_BLOCK_ROWS), bit_width) as f64))
-            .round(),
+        ((group_count as f64) * (1.0 - constant_fraction) * nonconstant_bytes_average).round(),
     );
     // bit_width <= 14 guarantees dict_count <= 16_384 <= MINI_CONST_U16_MAX_DICT (0x7FFE).
     let const_stride = if bit_width <= 14 { 2 } else { 4 };

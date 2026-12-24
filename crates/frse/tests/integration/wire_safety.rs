@@ -1175,19 +1175,21 @@ fn rejects_non_canonical_row_lens_constant_mode_and_dense_for_group() {
         Err(FrseError::CorruptBlock { .. })
     ));
 
-    // 3. Out-of-range FoR bit_width (63 > 32) in ROW_LENS must be rejected.
-    let mut bad_bw_row_lens = vec![0u8; 1 + 8 + 1 + 64];
-    bad_bw_row_lens[0] = 1; // MODE_INDEXED
-    bad_bw_row_lens[9] = 63; // bit_width = 63 > 32
+    // 3. 64 rows: row 0 has len 200, rows 1..64 have len 0. Dense FoR (bw=8 -> 64 B) is strictly
+    //    larger than Sparse FoR (2 + 1 + 1 = 4 B), so dense encoding must be rejected.
+    let mut dense_row_lens = vec![0u8; 1 + 8 + 1 + 64];
+    dense_row_lens[0] = 1; // MODE_INDEXED
+    dense_row_lens[9] = 8; // min_code = 0, dense bit_width = 8
+    dense_row_lens[10] = 200; // lane 0 = 200, lanes 1..64 = 0
     let payload = vec![b'a'; 200];
-    let page_bad_bw = build_frse_v1_page(
+    let page_dense = build_frse_v1_page(
         (1u16 << 2) | FLAG_ALL_ASCII,
         64,
         200,
-        &[(1, &bad_bw_row_lens), (5, &payload)],
+        &[(1, &dense_row_lens), (5, &payload)],
     );
     assert!(matches!(
-        FrsePage::open(&page_bad_bw, &opts),
+        FrsePage::open(&page_dense, &opts),
         Err(FrseError::CorruptBlock { .. })
     ));
 }
