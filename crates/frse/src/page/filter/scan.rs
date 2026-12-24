@@ -452,8 +452,33 @@ impl<'a> FilterScope<'a> {
         };
         if self.selection_mask.is_none() && full_val {
             let (lo_mask, hi_mask) = self.boundary_masks();
-            for dst in out.iter_mut() {
-                apply(dst, u64::MAX);
+            if INVERT_DST {
+                for dst in out.iter_mut() {
+                    *dst = !*dst;
+                }
+            } else {
+                out.fill(u64::MAX);
+            }
+            out[0] &= lo_mask;
+            out[out_words - 1] &= hi_mask;
+            return;
+        }
+        if self.selection_mask.is_none()
+            && let PageValidity::Bitmap(bm) = validity
+        {
+            let (lo_mask, hi_mask) = self.boundary_masks();
+            let start_word = (self.start as usize) >> BITMAP_WORD_SHIFT;
+            let start_byte = start_word * 8;
+            let (chunks, _) = bm[start_byte..].as_chunks::<8>();
+            let full = out_words.min(chunks.len());
+            let (head, tail) = out.split_at_mut(full);
+            for (dst, &chunk) in head.iter_mut().zip(chunks) {
+                let raw = u64::from_le_bytes(chunk);
+                apply(dst, if WANT_NULL { !raw } else { raw });
+            }
+            for (i, dst) in tail.iter_mut().enumerate() {
+                let raw = validity.word_in_range(start_word + full + i);
+                apply(dst, if WANT_NULL { !raw } else { raw });
             }
             out[0] &= lo_mask;
             out[out_words - 1] &= hi_mask;

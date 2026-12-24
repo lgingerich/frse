@@ -5,11 +5,10 @@ use std::ops::{Bound, ControlFlow};
 
 use super::decode::PageDecoder;
 use super::layout::ResidualLayout;
-use super::pattern::{LikeLenBounds, eval_like_prune};
-use super::repr::{FramedPage, FrsePage, PageKind, PageValidity, ParsedRadixMeta, WholeDictPage};
+use super::pattern::eval_like_prune;
+use super::repr::{FramedPage, FrsePage, PageKind, ParsedRadixMeta, WholeDictPage};
 use crate::codecs::mini_block::MINI_BLOCK_ROWS;
 use crate::codecs::radix::{Alphabet16, SkeletonTemplate};
-use crate::codecs::symbol::SymbolTable;
 use crate::util::bytes::{ByteMask, is_empty_range, strip_prefix_from_bounds};
 
 /// Strictly `O(1)` / `O(log D)` non-materializing pruning view returned by [`FrsePage::prune`].
@@ -126,7 +125,10 @@ impl<'a> PagePruner<'a> {
             return false;
         }
         if let PageKind::Constant(cp) = self.page.kind() {
-            let matcher = super::pattern::CompiledLikeMatcher::<false>::compile(pattern);
+            let matcher = super::pattern::CompiledLikeMatcher::<false>::compile(
+                pattern,
+                self.page.is_ascii(),
+            );
             return fearless_simd::dispatch!(crate::util::slop::simd_level(), simd => {
                 matcher.scanner(simd).matches(cp.value())
             });
@@ -148,7 +150,12 @@ impl<'a> PagePruner<'a> {
                     self.might_contain_substring(seg)
                 }
             },
-            |bounds| like_len_bounds_ok(const_len, all_ascii, bounds),
+            |bounds| {
+                const_len.map(u64::from).is_none_or(|clen| {
+                    bounds.min_bytes <= clen
+                        && (bounds.saw_percent || !all_ascii || bounds.min_bytes == clen)
+                })
+            },
         )
     }
 }
@@ -157,14 +164,6 @@ impl<'a> PagePruner<'a> {
 fn framed_const_len(fp: FramedPage<'_>) -> Option<u32> {
     // Conservative fallback on malformed trusted buffers: returning `None` skips length pruning.
     fp.row_lens().ok().and_then(|l| l.constant_value())
-}
-
-#[inline(always)]
-fn like_len_bounds_ok(const_len: Option<u32>, all_ascii: bool, bounds: LikeLenBounds) -> bool {
-    let Some(clen) = const_len.map(u64::from) else {
-        return true;
-    };
-    bounds.min_bytes <= clen && (bounds.saw_percent || !all_ascii || bounds.min_bytes == clen)
 }
 
 #[inline(always)]
@@ -191,15 +190,6 @@ fn strip_const_prefix_query<'a>(
         return ControlFlow::Break(true);
     }
     ControlFlow::Continue(body)
-}
-
-#[inline]
-fn symbol_first_token_might_match(table: &SymbolTable, body: &[u8], is_prefix: bool) -> bool {
-    if is_prefix {
-        !table.build_lex_tok0_plan::<true>(body).is_empty()
-    } else {
-        !table.build_lex_tok0_plan::<false>(body).is_empty()
-    }
 }
 
 fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool {
@@ -232,7 +222,13 @@ fn framed_might_match(fp: FramedPage<'_>, query: &[u8], is_prefix: bool) -> bool
         ResidualLayout::Symbol { symbol_table, .. } if !body.is_empty() => {
             fp.with_symbol_table(symbol_table, |table| {
                 table.might_contain_bytes(body, false)
-                    && (is_delta16 || symbol_first_token_might_match(table, body, is_prefix))
+                    && (is_delta16
+                        || !if is_prefix {
+                            table.build_lex_tok0_plan::<true>(body)
+                        } else {
+                            table.build_lex_tok0_plan::<false>(body)
+                        }
+                        .is_empty())
             })
         }
         _ => true,
@@ -436,20 +432,13 @@ fn compute_min_max_whole_dict(wd: WholeDictPage<'_>) -> Option<(Vec<u8>, Vec<u8>
         }
         let glen = ids.unpack_group(g, &mut id_buf);
         let (mut lo, mut hi) = (min_id, max_id);
-        if matches!(validity, PageValidity::AllValid) {
-            for &id in &id_buf[..glen] {
-                (lo, hi) = (lo.min(id), hi.max(id));
-            }
-            found |= glen > 0;
-        } else {
-            while mask != 0 {
-                let id = id_buf[mask.trailing_zeros() as usize];
-                (lo, hi) = (lo.min(id), hi.max(id));
-                mask &= mask - 1;
-            }
-            found = true;
+        while mask != 0 {
+            let id = id_buf[mask.trailing_zeros() as usize];
+            (lo, hi) = (lo.min(id), hi.max(id));
+            mask &= mask - 1;
         }
-        (min_id, max_id) = (lo, hi);
+        let _ = glen;
+        (min_id, max_id, found) = (lo, hi, true);
         if found && min_id == 0 && max_id == dict_count - 1 {
             break;
         }

@@ -128,15 +128,18 @@ impl AnchorSample<'_> {
     /// Estimated total uncompressed byte volume of the sampled block (exact when `RowSource`
     /// reports `total_raw_bytes` or the full block was inspected).
     pub(super) fn estimated_total_raw_bytes(&self) -> usize {
-        if let Some(exact) = self.exact_total_raw_bytes {
-            return exact as usize;
-        }
-        if self.sampled_valid_count == 0 {
-            return 0;
-        }
-        scale_bytes(
-            self.sampled_bytes as usize,
-            (self.block_valid_count as f64) / (self.sampled_valid_count as f64),
+        self.exact_total_raw_bytes.map_or_else(
+            || {
+                if self.sampled_valid_count == 0 {
+                    0
+                } else {
+                    scale_bytes(
+                        self.sampled_bytes as usize,
+                        (self.block_valid_count as f64) / (self.sampled_valid_count as f64),
+                    )
+                }
+            },
+            |exact| exact as usize,
         )
     }
 
@@ -171,19 +174,18 @@ impl AnchorSample<'_> {
     pub(super) fn estimate_whole_dict_ids_wire(&self, distinct_estimate: usize) -> usize {
         let total_groups = self.row_count().div_ceil(CHUNK_ROWS);
         let active_groups = self.active_group_count();
-        let inactive_groups = total_groups - active_groups;
         let sampled_const_frac =
             f64::from(self.constant_chunks) / f64::from(self.chunk_count.max(1));
         let constant_fraction = if total_groups == 0 {
             1.0
         } else {
-            ((inactive_groups as f64) + (active_groups as f64) * sampled_const_frac)
+            (((total_groups - active_groups) as f64) + (active_groups as f64) * sampled_const_frac)
                 / (total_groups as f64)
         };
-        let bit_width = if distinct_estimate <= 1 {
-            0usize
-        } else {
+        let bit_width = if distinct_estimate > 1 {
             (distinct_estimate - 1).ilog2() as usize + 1
+        } else {
+            0
         };
         wire_cost::estimate_mini_block_ids_wire(self.row_count(), bit_width, constant_fraction)
     }

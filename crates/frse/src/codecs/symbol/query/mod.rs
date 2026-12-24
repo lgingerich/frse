@@ -497,10 +497,12 @@ fn populate_nfa_anchors(
         .expect("pattern_len >= 1");
     let anchor_bit = 1u16 << anchor_pos;
     out.anchor_bloom_lo = [0u8; 32];
+    out.u12_bloom_hi = [0u8; 32];
     out.anchors = [0u16; 4];
     out.anchor_count = 0;
     out.anchor_pos = narrow(anchor_pos);
     out.no_start_symbols = !any_start_symbol || min_count == 0;
+    out.u12_bloom_eligible = false;
     if !out.no_start_symbols {
         for &(sym_u16, cover) in active_covers {
             if (cover & anchor_bit) != 0 {
@@ -512,9 +514,14 @@ fn populate_nfa_anchors(
                 }
                 out.anchor_count += 1;
                 let lo = symbol_index & 0xFF;
+                let hi = symbol_index >> 4;
                 out.anchor_bloom_lo[lo >> 3] |= 1u8 << (lo & 7);
+                out.u12_bloom_hi[hi >> 3] |= 1u8 << (hi & 7);
             }
         }
+        let pop_lo: u32 = out.anchor_bloom_lo.iter().map(|b| b.count_ones()).sum();
+        let pop_hi: u32 = out.u12_bloom_hi.iter().map(|b| b.count_ones()).sum();
+        out.u12_bloom_eligible = pop_lo * pop_hi <= nfa::U12_BLOOM_MAX_PRODUCT;
     }
 }
 

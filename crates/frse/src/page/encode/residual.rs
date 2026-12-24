@@ -160,38 +160,6 @@ impl PreparedRadix {
         }
     }
 
-    fn meta_and_ascii(&self) -> (ResidualMode, bool, bool) {
-        match &self.kind {
-            PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton } => (
-                ResidualMode::SkeletonNibble16,
-                alphabet.is_ascii() && skeleton.is_ascii(),
-                false,
-            ),
-            PreparedRadixKind::Nibble16 {
-                alphabet,
-                assert_no_exceptions,
-            } => (
-                ResidualMode::Nibble16,
-                alphabet.is_ascii(),
-                *assert_no_exceptions,
-            ),
-            PreparedRadixKind::Radix64 { alphabet } => {
-                (ResidualMode::Radix64, alphabet.is_ascii(), false)
-            }
-        }
-    }
-
-    fn write_meta(&self, out: &mut Vec<u8>) {
-        match &self.kind {
-            PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton } => {
-                alphabet.write_wire(out);
-                skeleton.write_wire(out);
-            }
-            PreparedRadixKind::Nibble16 { alphabet, .. } => alphabet.write_wire(out),
-            PreparedRadixKind::Radix64 { alphabet } => alphabet.write_wire(out),
-        }
-    }
-
     fn encode_pfor<'a>(
         &self,
         rows: &dyn RowSource<'a>,
@@ -216,36 +184,6 @@ impl PreparedRadix {
         }
     }
 
-    fn finish_exceptions(
-        &self,
-        exceptions: Option<Box<RadixExceptions>>,
-        builder: &mut WireBlockBuilder<'_>,
-    ) -> Result<EmittedResidual, FrseError> {
-        let (mode, meta_ascii, assert_no_exceptions) = self.meta_and_ascii();
-        if assert_no_exceptions {
-            assert!(
-                exceptions.is_none(),
-                "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
-            );
-        }
-        let has_exceptions = exceptions.is_some();
-        let exc_ascii = exceptions.as_deref().is_none_or(RadixExceptions::is_ascii);
-        if let Some(ex) = exceptions {
-            builder.write_section(SLOT_EXCEPTIONS, |buf| {
-                ex.write_wire(buf);
-                Ok(())
-            })?;
-        }
-        Ok(EmittedResidual::new(
-            mode,
-            has_exceptions,
-            meta_ascii && exc_ascii,
-        ))
-    }
-
-    /// Emit `SLOT_RADIX_META`, `SLOT_RESIDUALS`, and optional `SLOT_EXCEPTIONS` directly into
-    /// `builder` (when `staged` is `None`), or stage `SLOT_RESIDUALS` first and roll back to
-    /// `rollback_cp` only on a confirmed win (when `staged` is `Some`).
     #[inline(never)]
     fn emit_into<'a>(
         &self,
@@ -255,7 +193,14 @@ impl PreparedRadix {
     ) -> Result<Option<EmittedResidual>, FrseError> {
         let write_meta = |b: &mut WireBlockBuilder<'_>| {
             b.write_section(SLOT_RADIX_META, |buf| {
-                self.write_meta(buf);
+                match &self.kind {
+                    PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton } => {
+                        alphabet.write_wire(buf);
+                        skeleton.write_wire(buf);
+                    }
+                    PreparedRadixKind::Nibble16 { alphabet, .. } => alphabet.write_wire(buf),
+                    PreparedRadixKind::Radix64 { alphabet } => alphabet.write_wire(buf),
+                }
                 Ok(())
             })
         };
@@ -279,7 +224,43 @@ impl PreparedRadix {
             };
             exceptions
         };
-        Ok(Some(self.finish_exceptions(exceptions, builder)?))
+        let (mode, meta_ascii, assert_no_exceptions) = match &self.kind {
+            PreparedRadixKind::SkeletonNibble16 { alphabet, skeleton } => (
+                ResidualMode::SkeletonNibble16,
+                alphabet.is_ascii() && skeleton.is_ascii(),
+                false,
+            ),
+            PreparedRadixKind::Nibble16 {
+                alphabet,
+                assert_no_exceptions,
+            } => (
+                ResidualMode::Nibble16,
+                alphabet.is_ascii(),
+                *assert_no_exceptions,
+            ),
+            PreparedRadixKind::Radix64 { alphabet } => {
+                (ResidualMode::Radix64, alphabet.is_ascii(), false)
+            }
+        };
+        if assert_no_exceptions {
+            assert!(
+                exceptions.is_none(),
+                "an exact full-block Nibble16 alphabet covers every valid row with no exceptions"
+            );
+        }
+        let has_exceptions = exceptions.is_some();
+        let exc_ascii = exceptions.as_deref().is_none_or(RadixExceptions::is_ascii);
+        if let Some(ex) = exceptions {
+            builder.write_section(SLOT_EXCEPTIONS, |buf| {
+                ex.write_wire(buf);
+                Ok(())
+            })?;
+        }
+        Ok(Some(EmittedResidual::new(
+            mode,
+            has_exceptions,
+            meta_ascii && exc_ascii,
+        )))
     }
 }
 
@@ -377,20 +358,16 @@ pub(super) fn emit_fast_residual_into<'a>(
 ) -> Result<FastResidual, FrseError> {
     let total_residual_bytes = u64_to_usize(raw.total_bytes);
     if total_residual_bytes == 0 {
-        return Ok(FastResidual::Emitted(EmittedResidual::new(
-            ResidualMode::Empty,
-            false,
-            true,
-        )));
+        return Ok(FastResidual::Emitted(EmittedResidual::EMPTY));
     }
     let ceiling_bytes =
         wire_cost::raw_residual_wire_len(residuals.len(), total_residual_bytes, raw.group_offsets);
-    let owned_sample;
+    let owned;
     let sample = match sample {
-        Some(sample) => sample,
+        Some(s) => s,
         None => {
-            owned_sample = RadixSample::from_source(residuals);
-            &owned_sample
+            owned = RadixSample::from_source(residuals);
+            &owned
         }
     };
     let valid_count = residuals.len() - residuals.null_count();
@@ -467,20 +444,6 @@ pub(super) struct CachedSymbolTable {
 }
 
 impl CachedSymbolTable {
-    fn from_trained(
-        symbol_table: Arc<SymbolTable>,
-        table_wire: Vec<u8>,
-        total_wire_bytes: usize,
-        raw_bytes: usize,
-    ) -> Self {
-        Self {
-            encoder: PreparedSymbolEncoder::from_table(symbol_table),
-            table_wire,
-            baseline_total_wire: total_wire_bytes as u64,
-            baseline_raw_bytes: raw_bytes as u64,
-        }
-    }
-
     #[inline]
     fn within_ratio(&self, total_wire_bytes: usize, raw_bytes: usize, num: u128) -> bool {
         // total_wire / raw <= (baseline_total_wire / baseline_raw) * (num / 100)
@@ -820,13 +783,12 @@ impl SymbolEmitCtx<'_> {
         }
         if let Some((_, all_ascii, pending)) = symbol_emitted {
             if let (Some(p), Some(slot)) = (pending, self.cache.as_deref_mut()) {
-                let table_wire = builder.buf()[p.sym_start..p.sym_start + p.sym_len].to_vec();
-                *slot = Some(Box::new(CachedSymbolTable::from_trained(
-                    p.symbol_table,
-                    table_wire,
-                    p.combined_wire,
-                    p.raw_bytes,
-                )));
+                *slot = Some(Box::new(CachedSymbolTable {
+                    encoder: PreparedSymbolEncoder::from_table(p.symbol_table),
+                    table_wire: builder.buf()[p.sym_start..p.sym_start + p.sym_len].to_vec(),
+                    baseline_total_wire: p.combined_wire as u64,
+                    baseline_raw_bytes: p.raw_bytes as u64,
+                }));
             }
             return Ok(EmittedResidual::new(ResidualMode::Symbol, false, all_ascii));
         }

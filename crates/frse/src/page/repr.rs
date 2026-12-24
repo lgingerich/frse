@@ -225,9 +225,9 @@ impl<'a> FrsePage<'a> {
                 };
                 fp.layout.delta16_prefix_lens.is_none()
                     && std::str::from_utf8(fp.const_prefix()).is_ok()
-                    && fp.with_symbol_table(symbol_table, |table| {
+                    && fp.with_symbol_table(symbol_table, |t| {
                         fp.symbol_view(payload)
-                            .is_ok_and(|v| table.stream_all_phrases_utf8(v.exact_stream()))
+                            .is_ok_and(|v| t.stream_all_phrases_utf8(v.exact_stream()))
                     })
             }
         }
@@ -540,10 +540,11 @@ impl<'a> WholeDictView<'a> {
             index <= count,
             "dictionary_offset index {index} exceeds dictionary_count {count}"
         );
-        if index == count {
-            return Some(self.dictionary_total_bytes());
-        }
-        Some(flat.lens.offset_at(index as usize))
+        Some(if index == count {
+            self.dictionary_total_bytes()
+        } else {
+            flat.lens.offset_at(index as usize)
+        })
     }
 
     /// Copy all `dictionary_count() + 1` cumulative byte offsets into `output` (clearing `output`
@@ -554,21 +555,18 @@ impl<'a> WholeDictView<'a> {
     /// Panics only if this page was opened via [`FrsePage::open_trusted`] on corrupt bytes.
     #[inline]
     pub fn copy_flat_dictionary_offsets(&self, output: &mut Vec<u32>) -> bool {
-        let Some(flat) = self.flat else {
-            return false;
-        };
-        let _ = unpack_packed_offsets(flat.lens, self.dictionary_count() as usize, output);
-        true
+        self.flat.is_some_and(|flat| {
+            let _ = unpack_packed_offsets(flat.lens, self.dictionary_count() as usize, output);
+            true
+        })
     }
 
     /// Restart group size for lazy per-group dictionary decoding (`16`, matching `Delta16`).
     #[inline(always)]
     #[must_use]
     pub const fn group_size(&self) -> u32 {
-        const {
-            assert!(DELTA16_GROUP_SIZE == 16);
-            16u32
-        }
+        const { assert!(DELTA16_GROUP_SIZE == 16) };
+        16
     }
 
     /// Unpack dictionary IDs for `range` in stack chunks and append patched 16-byte German-string
@@ -724,14 +722,9 @@ impl<'a> WholeDictView<'a> {
         range: Range<u32>,
         output: &mut [u8],
     ) -> Result<(), FrseError> {
-        if self.dictionary_count() > u32::from(u8::MAX) + 1 || self.ids.bit_width() > 8 {
-            return Err(FrseError::LimitExceeded {
-                detail: "dictionary IDs do not fit in u8",
-            });
-        }
-        // `bit_width <= 8` bounds every unpacked ID to `0..=255`, so taking the low byte is
-        // lossless and auto-vectorizes (`xtn`) without per-element narrowing checks.
-        self.unpack_ids_mapped_range(range, output, |id| id.to_le_bytes()[0])
+        self.unpack_ids_narrow_range(range, output, 8, "dictionary IDs do not fit in u8", |id| {
+            id.to_le_bytes()[0]
+        })
     }
 
     /// Unpack dictionary IDs for `range` directly into `u16` `output[..range.len()]`.
@@ -745,25 +738,29 @@ impl<'a> WholeDictView<'a> {
         range: Range<u32>,
         output: &mut [u16],
     ) -> Result<(), FrseError> {
-        if self.dictionary_count() > u32::from(u16::MAX) + 1 || self.ids.bit_width() > 16 {
-            return Err(FrseError::LimitExceeded {
-                detail: "dictionary IDs do not fit in u16",
-            });
-        }
-        // `bit_width <= 16` bounds every unpacked ID to `0..=65535`, so taking the low 16 bits is
-        // lossless and auto-vectorizes (`xtn`) without per-element narrowing checks.
-        self.unpack_ids_mapped_range(range, output, |id| {
-            let b = id.to_le_bytes();
-            u16::from_le_bytes([b[0], b[1]])
-        })
+        self.unpack_ids_narrow_range(
+            range,
+            output,
+            16,
+            "dictionary IDs do not fit in u16",
+            |id| {
+                let b = id.to_le_bytes();
+                u16::from_le_bytes([b[0], b[1]])
+            },
+        )
     }
 
-    fn unpack_ids_mapped_range<T>(
+    fn unpack_ids_narrow_range<T>(
         &self,
         range: Range<u32>,
         output: &mut [T],
+        max_bits: u8,
+        detail: &'static str,
         convert: impl Fn(u32) -> T,
     ) -> Result<(), FrseError> {
+        if self.dictionary_count() > (1u32 << max_bits) || self.ids.bit_width() > max_bits {
+            return Err(FrseError::LimitExceeded { detail });
+        }
         FrseError::check_range(&range, self.row_count())?;
         let len = (range.end - range.start) as usize;
         if output.len() < len {
@@ -1515,12 +1512,13 @@ fn with_page_radix_exceptions<R>(
         reader.finish()?;
         Ok(ex)
     };
-    if section.len() > RADIX_EXCEPTIONS_TLS_BYTES_MAX {
+    let total_len = section.len();
+    if total_len > RADIX_EXCEPTIONS_TLS_BYTES_MAX {
         return Ok(f(Some(&parse_exc()?)));
     }
     match PAGE_RADIX_EXCEPTIONS.take() {
         Some((cached_rows, wire, exceptions))
-            if cached_rows == row_count && !wire.is_empty() && wire.as_slice() == section =>
+            if cached_rows == row_count && wire.as_slice() == section =>
         {
             let result = f(Some(&exceptions));
             PAGE_RADIX_EXCEPTIONS.set(Some((row_count, wire, exceptions)));
@@ -1529,7 +1527,7 @@ fn with_page_radix_exceptions<R>(
         other => {
             let exceptions = parse_exc()?;
             let result = f(Some(&exceptions));
-            if section.len().saturating_add(exceptions.approx_heap_bytes())
+            if total_len.saturating_add(exceptions.approx_heap_bytes())
                 <= RADIX_EXCEPTIONS_TLS_BYTES_MAX
             {
                 let mut wire = other.map_or_else(Vec::new, |(_, w, _)| w);
@@ -1595,21 +1593,14 @@ fn with_page_symbol_table_id<R>(
     }
     let tag = symbol_section_tag(section);
     let mut cache = PAGE_SYMBOL_TABLE.take();
-    let hit_first = cache
-        .first()
-        .is_some_and(|e| e.tag == tag && e.wire.as_slice() == section);
-    if !hit_first {
-        if let Some(pos) = cache
-            .iter()
-            .skip(1)
-            .position(|e| e.tag == tag && e.wire.as_slice() == section)
-        {
+    let matches = |e: &SymbolTableCacheEntry| e.tag == tag && e.wire.as_slice() == section;
+    if !cache.first().is_some_and(matches) {
+        if let Some(pos) = cache.iter().skip(1).position(matches) {
             cache[..=pos + 1].rotate_right(1);
         } else {
             reload_page_symbol_table(&mut cache, section, tag);
         }
     }
-
     let result = f(Some(cache[0].id), &cache[0].table);
     PAGE_SYMBOL_TABLE.set(cache);
     result

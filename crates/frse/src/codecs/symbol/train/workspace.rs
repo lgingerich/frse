@@ -94,11 +94,8 @@ impl CandidateTable {
         if self.spans.is_empty() {
             return size_of::<u16>();
         }
-        let lp_wire = if self.lp_offsets.is_empty() {
-            0
-        } else {
-            size_of::<u16>() + self.prefix_count() + self.lp_bytes.len()
-        };
+        let lp_wire = usize::from(!self.lp_offsets.is_empty())
+            * (size_of::<u16>() + self.prefix_count() + self.lp_bytes.len());
         3 + lp_wire + self.spans.len() + self.bytes.len()
     }
 
@@ -199,12 +196,10 @@ impl PairTable {
 
     pub(super) fn prepare_for_live(&mut self, live_count: usize) {
         self.clear();
-        let target_size = if live_count <= 128 {
-            PAIR_TABLE_SIZE_SMALL
-        } else if live_count <= 256 {
-            PAIR_TABLE_SIZE_U8
-        } else {
-            PAIR_TABLE_SIZE_U12
+        let target_size = match live_count {
+            ..=128 => PAIR_TABLE_SIZE_SMALL,
+            129..=256 => PAIR_TABLE_SIZE_U8,
+            _ => PAIR_TABLE_SIZE_U12,
         };
         if self.slots.len() < target_size {
             self.slots.resize(target_size, PairSlot::EMPTY);

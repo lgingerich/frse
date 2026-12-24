@@ -7,11 +7,12 @@ use crate::page::decode::PageDecoder;
 use crate::page::layout::ResidualLayout;
 use crate::page::pattern::{CompiledLikeMatcher, LikePattern, LikePreFilter};
 use crate::page::repr::{FramedPage, PageKind};
+use crate::util::bytes::PreparedSubstring;
 use crate::util::slop::simd_level;
 
 const LIKE_PREFILTER_STAGES_MAX: usize = 4;
-const PROBE_SAMPLE_ROWS: usize = 32;
-const PROBE_MAX_BYTES: u64 = 128 * 1024;
+const PROBE_SAMPLE_ROWS: usize = 8;
+const PROBE_MAX_BYTES: u64 = 16 * 1024;
 
 #[inline]
 fn constant_matches_starts_and_ends(
@@ -192,10 +193,14 @@ impl PageScan<'_> {
             if !validity.is_valid(row as usize) {
                 continue;
             }
-            total_bytes += u64::from(lens.value_at(row as usize));
-            if total_bytes > PROBE_MAX_BYTES {
+            let rlen = u64::from(lens.value_at(row as usize));
+            if total_bytes + rlen > PROBE_MAX_BYTES {
+                if id_count >= 4 {
+                    break;
+                }
                 return Ok(None);
             }
+            total_bytes += rlen;
             ids[id_count] = row;
             id_count += 1;
         }
@@ -203,23 +208,39 @@ impl PageScan<'_> {
             return Ok(None);
         }
         let mut hits = [0u16; LIKE_PREFILTER_STAGES_MAX];
-        let (mut buf, mut offs) = (Vec::new(), Vec::new());
-        PageDecoder::new(self.page).indices(&ids[..id_count], &mut buf, &mut offs)?;
-        for (slot, &idx) in order.iter().enumerate() {
-            if let LikePreFilter::Contains(lit) = &prefilters[idx] {
-                hits[slot] = crate::util::narrow::<u16, _>(
-                    offs.windows(2)
-                        .filter(|p| {
-                            bytes_contains(
-                                &buf[p[0] as usize..p[1] as usize],
-                                lit,
-                                self.ignore_ascii_case,
-                            )
-                        })
-                        .count(),
-                );
-            }
-        }
+        with_query_scratch(
+            |s| &s.decode_buf,
+            |buf| {
+                with_query_scratch(
+                    |s| &s.nfa_state,
+                    |offs| {
+                        PageDecoder::new(self.page).indices(&ids[..id_count], buf, offs)?;
+                        dispatch!(simd_level(), simd => {
+                            macro_rules! scan_lit {
+                                ($ci:literal, $lit:expr) => {{
+                                    let f = PreparedSubstring::<$ci>::new($lit);
+                                    let sc = f.scanner(simd);
+                                    offs.windows(2)
+                                        .filter(|p| sc.contains(&buf[p[0] as usize..p[1] as usize]))
+                                        .count()
+                                }};
+                            }
+                            for (slot, &idx) in order.iter().enumerate() {
+                                if let LikePreFilter::Contains(lit) = &prefilters[idx] {
+                                    let n = if self.ignore_ascii_case {
+                                        scan_lit!(true, lit)
+                                    } else {
+                                        scan_lit!(false, lit)
+                                    };
+                                    hits[slot] = crate::util::narrow(n);
+                                }
+                            }
+                        });
+                        Ok::<(), FrseError>(())
+                    },
+                )
+            },
+        )?;
         Ok(Some((id_count, hits)))
     }
 
@@ -340,11 +361,12 @@ impl PageScan<'_> {
             }
             PageKind::Constant(c) => {
                 let v = c.value();
+                let is_ascii = self.page.is_ascii();
                 let matches = if self.ignore_ascii_case {
-                    let matcher = CompiledLikeMatcher::<true>::compile(pattern);
+                    let matcher = CompiledLikeMatcher::<true>::compile(pattern, is_ascii);
                     dispatch!(simd_level(), simd => matcher.scanner(simd).matches(v))
                 } else {
-                    let matcher = CompiledLikeMatcher::<false>::compile(pattern);
+                    let matcher = CompiledLikeMatcher::<false>::compile(pattern, is_ascii);
                     dispatch!(simd_level(), simd => matcher.scanner(simd).matches(v))
                 };
                 self.fill_if(matches, out)
@@ -366,7 +388,8 @@ impl PageScan<'_> {
         prefilters: &[LikePreFilter],
         out: &mut [u64],
     ) -> Result<(), FrseError> {
-        let matcher = CompiledLikeMatcher::<IGNORE_ASCII_CASE>::compile(pattern);
+        let matcher =
+            CompiledLikeMatcher::<IGNORE_ASCII_CASE>::compile(pattern, self.page.is_ascii());
         let Some(len_range) = LenRange::at_least(matcher.min_len()) else {
             return Ok(());
         };

@@ -193,8 +193,11 @@ fn encode_and_scale_framed_sample<'a>(
             payload,
             ..
         } => {
-            let exc_len = exceptions.map_or(0, |s| s.len as usize);
-            meta.len as usize + scale_bytes(payload.len as usize + exc_len, byte_scale)
+            meta.len as usize
+                + scale_bytes(
+                    payload.len as usize + exceptions.map_or(0, |s| s.len as usize),
+                    byte_scale,
+                )
         }
         ResidualLayout::Symbol {
             symbol_table,

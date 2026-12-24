@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc b70eda10b3e0090edb3f26a690740b26e09c965a85e9da466623cdc988182b2f # shrinks to phrases = [[97]], pattern = [97]
-cc b01b58e8fc6ce38ef67f1898cee08c1db7c548f7d3e8de5b45ae48d9ae39a126 # shrinks to phrases = [[0]], target = [], in_targets = []
-cc a564975e2c991f625c1ec0cb145367e3ad0b25b20134b578c25b8b1e68fb120d # shrinks to phrases = [[0]], needle = []

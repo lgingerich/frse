@@ -798,17 +798,29 @@ impl<'a> MiniBlockIdsView<'a> {
             out.len() >= range.len(),
             "unpack_range output buffer too small"
         );
-        let mut out_pos = 0usize;
-        self.for_each_range_runs(range, |run| match run {
-            IdRangeRun::Repeat { id, count } => {
-                out[out_pos..out_pos + count].fill(id);
-                out_pos += count;
+        if self.bit_width == 0 {
+            out[..range.len()].fill(0);
+            return;
+        }
+        let (mut row, mut out_pos) = (range.start, 0usize);
+        let mut group_buf = [0u32; MINI_BLOCK_ROWS];
+        while row < range.end {
+            let group_index = row >> MINI_BLOCK_ROW_SHIFT;
+            let lane = row & MINI_BLOCK_ROW_MASK;
+            let take =
+                (group_row_count(self.row_count as usize, group_index) - lane).min(range.end - row);
+            if lane == 0
+                && take == MINI_BLOCK_ROWS
+                && let Some(dst) = out[out_pos..].first_chunk_mut::<MINI_BLOCK_ROWS>()
+            {
+                let _ = self.unpack_group(group_index, dst);
+            } else {
+                let _ = self.unpack_group(group_index, &mut group_buf);
+                out[out_pos..out_pos + take].copy_from_slice(&group_buf[lane..lane + take]);
             }
-            IdRangeRun::Slice(slice) => {
-                out[out_pos..out_pos + slice.len()].copy_from_slice(slice);
-                out_pos += slice.len();
-            }
-        });
+            out_pos += take;
+            row += take;
+        }
     }
 
     #[inline(always)]

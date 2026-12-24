@@ -197,8 +197,7 @@ fn estimate_dict_page_payload_algebraic(
 
     let mut sorted_unique = sample.unique_rows.clone();
     sorted_unique.sort_unstable();
-    let mut d16_stripped = 0usize;
-    let mut d16_plens = Vec::with_capacity(sorted_unique.len());
+    let (mut d16_stripped, mut d16_plens) = (0usize, Vec::with_capacity(sorted_unique.len()));
     for group in sorted_unique.chunks(DELTA16_GROUP_SIZE) {
         for_each_delta16_group_row_stripped(
             group.len(),
@@ -465,19 +464,12 @@ fn should_pick_delta16_tier2(
     let w_direct_sym = cp_overhead
         + (lp.wire_bytes as f64)
         + ((body_bytes as f64) - (lp.saved_bytes as f64)).max(0.0) / c_sym;
-    let w_direct = if config.allow_radix()
-        && let Some(skel_wire) =
-            estimate_direct_skeleton_wire(sample, cp_len, est_nonempty_body_rows)
-    {
-        w_direct_sym.min(cp_overhead + skel_wire)
-    } else {
-        w_direct_sym
-    };
-    let margin_pct = if is_sorted_unique {
-        0
-    } else {
-        crate::config::INDIRECTION_MARGIN_PERCENT
-    };
+    let w_direct = config
+        .allow_radix()
+        .then(|| estimate_direct_skeleton_wire(sample, cp_len, est_nonempty_body_rows))
+        .flatten()
+        .map_or(w_direct_sym, |skel| w_direct_sym.min(cp_overhead + skel));
+    let margin_pct = usize::from(!is_sorted_unique) * crate::config::INDIRECTION_MARGIN_PERCENT;
     w_delta16 < w_direct * ((100 - margin_pct) as f64 / 100.0)
 }
 

@@ -668,9 +668,9 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
     assert_eq!(table.table_capacity(), SYMBOLS_MAX);
     let cases: [(&[u8], usize, u8); 5] = [
         (b"abcdefg!ijklmnop", 17, 0),
-        (b"abcdefg@ijklmnop", 19, 2),
+        (b"abcdefg@ijklmnop", 19, 1),
         (b"abcdefg#ijklmnop", 23, 2),
-        (b"abcdefg%ijklmnop", 33, 4),
+        (b"abcdefg%ijklmnop", 33, 3),
         (b"abcdefg^ijklmnop", last_caret, 4),
     ];
     for (needle, anchor_code, expected_kind) in cases {
@@ -702,7 +702,9 @@ fn u12_simd_nfa_finds_matches_straddling_tile_boundary() {
                 let matcher = nfa.u12_simd(simd);
                 let got_kind = match matcher {
                     U12NfaSimd::One(_) => 0,
+                    U12NfaSimd::Two(_, _) => 1,
                     U12NfaSimd::Four(_, _, _, _) => 2,
+                    U12NfaSimd::Bloom(_) => 3,
                     U12NfaSimd::Scalar => 4,
                 };
                 assert_eq!(got_kind, expected_kind, "needle={needle:?}");

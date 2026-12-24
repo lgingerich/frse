@@ -616,14 +616,13 @@ fn validate_flat_offsets<O: ColumnOffset>(
         let current_offset = offset.to_usize_checked().ok_or(FrseError::InvalidInput {
             detail: "negative or out-of-range offset",
         })?;
-        if current_offset < previous_offset {
+        if current_offset < previous_offset || current_offset > data_len {
             return Err(FrseError::InvalidInput {
-                detail: "offsets must be monotonically non-decreasing",
-            });
-        }
-        if current_offset > data_len {
-            return Err(FrseError::InvalidInput {
-                detail: "offset exceeds data buffer length",
+                detail: if current_offset < previous_offset {
+                    "offsets must be monotonically non-decreasing"
+                } else {
+                    "offset exceeds data buffer length"
+                },
             });
         }
         if is_valid_bit(validity_ref, row_index) {

@@ -448,7 +448,7 @@ fn encode_source_into<'a>(
 ) -> Result<(), FrseError> {
     out.clear();
     if rows.null_count() == rows.len() {
-        return finish_zero_payload_appending(rows, config, 0, out);
+        return finish_empty_or_constant(rows, config, 0, None, out);
     }
 
     let sample = AnchorSample::collect(rows);
@@ -520,21 +520,20 @@ impl FramedEmitCtx<'_, '_> {
             &[]
         };
         let (row_out_offsets, delta16_anchors, total_raw_bytes, reserve_bytes) = if is_delta16 {
-            let a = encode_delta16_prefix_lens(rows, delta16_cp.len());
-            let raw = u64_to_usize(a.total_raw_bytes);
-            let res = u64_to_usize(a.total_residual_bytes);
+            let (prefix_lens, row_out_offsets, raw, res, all_ascii) =
+                encode_delta16_prefix_lens(rows, delta16_cp.len());
             (
-                a.row_out_offsets,
-                Some((a.prefix_lens, a.total_residual_bytes, a.all_ascii)),
-                raw,
-                res,
+                row_out_offsets,
+                Some((prefix_lens, res, all_ascii)),
+                u64_to_usize(raw),
+                u64_to_usize(res),
             )
         } else {
             let (offsets, raw) = rows.collect_row_offsets();
             (offsets, None, raw, raw)
         };
         if total_raw_bytes == 0 {
-            finish_zero_payload_appending(rows, self.config, self.extra_flags, out)?;
+            finish_empty_or_constant(rows, self.config, self.extra_flags, None, out)?;
             return Ok(false);
         }
         let expected_slots =
@@ -605,20 +604,17 @@ impl FramedEmitCtx<'_, '_> {
                 emit_raw_into(&view, 0, raw.group_offsets, builder)?
             }
         } else {
-            let deferred_radix = if self.config.allow_radix() {
-                match emit_fast_residual_into(&view, None, raw, builder)? {
-                    FastResidual::Emitted(emitted) => {
-                        if !cp.is_empty() {
-                            builder.push_section(SLOT_CONST_PREFIX, cp)?;
-                        }
-                        return Ok((emitted, (!cp.is_empty()).then_some(allows_empty)));
-                    }
-                    FastResidual::Deferred(candidate) => candidate,
-                }
+            let fast = if self.config.allow_radix() {
+                emit_fast_residual_into(&view, None, raw, builder)?
             } else {
-                None
+                FastResidual::Deferred(None)
             };
-            self.emit_framed_residuals_into(&view, raw, false, deferred_radix, builder)?
+            match fast {
+                FastResidual::Emitted(emitted) => emitted,
+                FastResidual::Deferred(cand) => {
+                    self.emit_framed_residuals_into(&view, raw, false, cand, builder)?
+                }
+            }
         };
         if !cp.is_empty() {
             builder.push_section(SLOT_CONST_PREFIX, cp)?;
@@ -718,24 +714,16 @@ impl FramedEmitCtx<'_, '_> {
         (row_count, total_raw_bytes, all_ascii): (u32, u32, bool),
         (null_count, folded_validity, const_prefix_allows_empty): (u32, bool, Option<bool>),
     ) -> Result<bool, FrseError> {
-        let mut flags = base_flags(
+        let flags = base_flags(
             null_count,
             row_count as usize,
             all_ascii,
             folded_validity,
             self.config.checksum(),
-        ) | self.extra_flags;
-        if let Some(allows_empty) = const_prefix_allows_empty {
-            flags |= FLAG_HAS_CONST_PREFIX
-                | if allows_empty {
-                    FLAG_CONST_PREFIX_ALLOWS_EMPTY
-                } else {
-                    0
-                };
-        }
-        if emitted.has_exceptions {
-            flags |= FLAG_HAS_EXCEPTIONS;
-        }
+        ) | self.extra_flags
+            | (u16::from(const_prefix_allows_empty.is_some()) * FLAG_HAS_CONST_PREFIX)
+            | (u16::from(const_prefix_allows_empty == Some(true)) * FLAG_CONST_PREFIX_ALLOWS_EMPTY)
+            | (u16::from(emitted.has_exceptions) * FLAG_HAS_EXCEPTIONS);
         let is_direct_raw = anchor_mode == AnchorMode::Direct
             && emitted.mode == ResidualMode::Raw
             && const_prefix_allows_empty.is_none();
@@ -794,54 +782,48 @@ fn emit_row_lens_section(
 }
 
 #[inline(never)]
-fn finish_zero_payload_appending<'a>(
+fn finish_empty_or_constant<'a>(
     rows: &dyn RowSource<'a>,
     config: &CodecConfig,
     extra_flags: u16,
+    constant: Option<(&[u8], u32)>,
     out: &mut Vec<u8>,
 ) -> Result<(), FrseError> {
     let row_count = rows.len();
-    let expected_slots =
-        usize::from(has_validity_section(rows, config)) + usize::from(row_count > 0);
-    let mut builder = WireBlockBuilder::new_appending(out, 64, expected_slots);
+    let has_val = has_validity_section(rows, config);
+    let (extra_bytes, has_body) = match constant {
+        Some((v, _)) => (v.len(), true),
+        None => (0, row_count > 0),
+    };
+    let mut builder = WireBlockBuilder::new_appending(
+        out,
+        64 + extra_bytes,
+        usize::from(has_val) + usize::from(has_body),
+    );
     let (stored_nulls, folded) = push_optional_validity(rows, config, &mut builder)?;
-    if row_count > 0 {
-        builder.write_section(SLOT_ROW_LENS, |buf| {
-            write_indexed_packed_u32_constant(0, row_count, buf);
-            Ok(())
-        })?;
-    }
-    let flags = base_flags(stored_nulls, row_count, true, folded, config.checksum()) | extra_flags;
-    builder.finish(BlockHeader::new(
-        AnchorMode::Direct,
-        ResidualMode::Empty,
-        flags,
-        narrow(row_count),
-        0,
-    ))
-}
-
-#[inline(never)]
-fn finish_constant_into<'a>(
-    rows: &dyn RowSource<'a>,
-    config: &CodecConfig,
-    value: &[u8],
-    total_raw: u32,
-    out: &mut Vec<u8>,
-) -> Result<(), FrseError> {
-    let row_count = rows.len();
-    let expected_slots = 1 + usize::from(has_validity_section(rows, config));
-    let mut builder = WireBlockBuilder::new_in(out, 64 + value.len(), expected_slots);
-    let (stored_nulls, folded) = push_optional_validity(rows, config, &mut builder)?;
-    builder.push_section(SLOT_CONST_PREFIX, value)?;
+    let (all_ascii, total_raw, const_flags) = match constant {
+        Some((val, total)) => {
+            builder.push_section(SLOT_CONST_PREFIX, val)?;
+            (val.is_ascii(), total, FLAG_CONSTANT | FLAG_HAS_CONST_PREFIX)
+        }
+        None => {
+            if row_count > 0 {
+                builder.write_section(SLOT_ROW_LENS, |buf| {
+                    write_indexed_packed_u32_constant(0, row_count, buf);
+                    Ok(())
+                })?;
+            }
+            (true, 0, 0)
+        }
+    };
     let flags = base_flags(
         stored_nulls,
         row_count,
-        value.is_ascii(),
+        all_ascii,
         folded,
         config.checksum(),
-    ) | FLAG_CONSTANT
-        | FLAG_HAS_CONST_PREFIX;
+    ) | extra_flags
+        | const_flags;
     builder.finish(BlockHeader::new(
         AnchorMode::Direct,
         ResidualMode::Empty,
@@ -865,21 +847,17 @@ fn encode_whole_dictionary_into<'a>(
         return Ok(false);
     };
     if total_raw == 0 {
-        finish_zero_payload_appending(rows, config, 0, out)?;
+        finish_empty_or_constant(rows, config, 0, None, out)?;
         return Ok(true);
     }
     let distinct = anchor_offsets.len() - 1;
-    let stored_nulls = if config.store_validity() {
-        rows.null_count()
-    } else {
-        0
-    };
-    let valid_count = row_count - stored_nulls;
+    let valid_count = row_count - usize::from(config.store_validity()) * rows.null_count();
     let is_constant = (distinct == 1 || (distinct == 2 && anchor_offsets[1] == 0))
         && !anchor_data.is_empty()
         && (valid_count as u64).checked_mul(anchor_data.len() as u64) == Some(u64::from(total_raw));
     if is_constant {
-        finish_constant_into(rows, config, &anchor_data, total_raw, out)?;
+        out.clear();
+        finish_empty_or_constant(rows, config, 0, Some((&anchor_data, total_raw)), out)?;
         return Ok(true);
     }
     let Some(ids_wire) = encode_mini_block_ids(&ids, distinct) else {
@@ -1042,26 +1020,24 @@ fn try_direct_radix_fast_paths<'a>(
         if is_radix64 && deferred_radix.is_some() {
             break;
         }
-        let fast = if let Some(s) = cp_stripped_sample.as_ref() {
-            if s.tail_admits_radix(valid_count) {
+        let fast = match cp_stripped_sample.as_ref() {
+            Some(s) if s.tail_admits_radix(valid_count) => {
                 emit_or_defer_radix_step(&stripped, s, budget, is_radix64, builder)?
-            } else {
-                FastResidual::Deferred(None)
             }
-        } else if cp.is_empty() {
-            emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)?
-        } else {
-            FastResidual::Deferred(None)
+            None if cp.is_empty() => {
+                emit_or_defer_radix_step(rows, &sample.radix, plain, is_radix64, builder)?
+            }
+            _ => FastResidual::Deferred(None),
         };
         match fast {
             FastResidual::Emitted(mut emitted) => {
-                let used_cp = if cp.is_empty() {
-                    None
-                } else {
-                    builder.push_section(SLOT_CONST_PREFIX, cp)?;
+                let used_cp = (!cp.is_empty()).then(|| {
                     emitted.all_ascii &= cp.is_ascii();
-                    Some(allows_empty)
-                };
+                    allows_empty
+                });
+                if !cp.is_empty() {
+                    builder.push_section(SLOT_CONST_PREFIX, cp)?;
+                }
                 return Ok(Ok((emitted, used_cp)));
             }
             FastResidual::Deferred(cand) if cp.is_empty() || standard => deferred_radix = cand,
@@ -1297,30 +1273,11 @@ fn whole_dictionary_exceeds_raw(
     unique_bytes + mini_ids_floor >= seen_raw_bytes
 }
 
-#[inline]
-fn whole_dict_over_budget(
-    seen_valid: usize,
-    next_distinct: usize,
-    next_bytes: usize,
-    total_raw: u32,
-) -> bool {
-    next_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
-        || (seen_valid >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
-            && whole_dictionary_exceeds_raw(
-                seen_valid,
-                next_distinct,
-                next_bytes,
-                total_raw as usize,
-            ))
-}
-
 type WholeDictRows = (Vec<u8>, Vec<u32>, Vec<u32>, u32);
 
 fn deduplicate_whole_dictionary_rows<'a>(rows: &dyn RowSource<'a>) -> Option<WholeDictRows> {
-    let row_count = rows.len();
-    let cap = row_count.min(512);
-    let mut table: HashMap<&'a [u8], u32, FastBytesBuildHasher> =
-        HashMap::with_capacity_and_hasher(cap, FastBytesBuildHasher);
+    let (row_count, cap) = (rows.len(), rows.len().min(512));
+    let mut table = HashMap::with_capacity_and_hasher(cap, FastBytesBuildHasher);
     let mut unique_rows: Vec<&'a [u8]> = Vec::with_capacity(cap);
     let mut ids = Vec::with_capacity(row_count);
     let (mut unique_bytes, mut total_raw, mut seen_valid) = (0usize, 0u32, 0usize);
@@ -1330,10 +1287,10 @@ fn deduplicate_whole_dictionary_rows<'a>(rows: &dyn RowSource<'a>) -> Option<Who
         for &row_opt in batch {
             let Some(row) = row_opt else {
                 ids.push(*empty_anchor_id.get_or_insert_with(|| {
-                    let new_id: u32 = narrow(unique_rows.len());
-                    table.insert(&b""[..], new_id);
+                    let id: u32 = narrow(unique_rows.len());
+                    table.insert(&b""[..], id);
                     unique_rows.push(&b""[..]);
-                    new_id
+                    id
                 }));
                 continue;
             };
@@ -1349,22 +1306,26 @@ fn deduplicate_whole_dictionary_rows<'a>(rows: &dyn RowSource<'a>) -> Option<Who
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
                     let next_bytes = unique_bytes + row.len();
-                    if whole_dict_over_budget(
-                        seen_valid,
-                        unique_rows.len() + 1,
-                        next_bytes,
-                        total_raw,
-                    ) {
+                    let next_distinct = unique_rows.len() + 1;
+                    let over = next_bytes > WHOLE_DICTIONARY_ANCHOR_BYTES_MAX
+                        || (seen_valid >= WHOLE_DICTIONARY_FALLBACK_ROWS_MIN
+                            && whole_dictionary_exceeds_raw(
+                                seen_valid,
+                                next_distinct,
+                                next_bytes,
+                                total_raw as usize,
+                            ));
+                    if over {
                         return ControlFlow::Break(());
                     }
-                    let new_id: u32 = narrow(unique_rows.len());
-                    e.insert(new_id);
+                    let id: u32 = narrow(unique_rows.len());
+                    e.insert(id);
                     unique_rows.push(row);
                     unique_bytes = next_bytes;
                     if row.is_empty() {
-                        empty_anchor_id = Some(new_id);
+                        empty_anchor_id = Some(id);
                     }
-                    new_id
+                    id
                 }
             };
             last_row = Some((row, anchor_id));
@@ -1373,50 +1334,32 @@ fn deduplicate_whole_dictionary_rows<'a>(rows: &dyn RowSource<'a>) -> Option<Who
         ControlFlow::Continue(())
     });
     let total = total_raw as usize;
-    let rejects = aborted.is_break()
+    if aborted.is_break()
         || whole_dictionary_exceeds_raw(seen_valid, unique_rows.len(), unique_bytes, total)
-        || (unique_rows.len() * 2 > seen_valid && unique_bytes * 4 > total * 3);
-    if rejects {
+        || (unique_rows.len() * 2 > seen_valid && unique_bytes * 4 > total * 3)
+    {
         return None;
     }
-    if total_raw == 0 {
-        return Some((Vec::new(), Vec::new(), Vec::new(), 0));
-    }
-    Some(sort_and_materialize_anchors(
-        &unique_rows,
-        unique_bytes,
-        ids,
-        total_raw,
-    ))
-}
-
-/// [`encode_delta16_prefix_lens`] result.
-struct Delta16Anchors {
-    /// Per-row shared prefix length with the previous non-empty row in the same 16-row group
-    /// (`0` for NULL, empty, and group-leader rows).
-    prefix_lens: Vec<u32>,
-    /// Prefix-sum decoded row output offsets (`row_count + 1`).
-    row_out_offsets: Vec<u32>,
-    /// Total uncompressed row bytes (`row_out_offsets[row_count]`).
-    total_raw_bytes: u64,
-    /// Bytes left for Stage 2 residuals (`sum(row_len - plen)`).
-    total_residual_bytes: u64,
-    /// True iff every byte across all valid rows is ASCII (`<= 0x7F`).
-    all_ascii: bool,
+    Some(if total_raw == 0 {
+        (Vec::new(), Vec::new(), Vec::new(), 0)
+    } else {
+        sort_and_materialize_anchors(&unique_rows, unique_bytes, ids, total_raw)
+    })
 }
 
 /// Compute per-row `Delta16` shared prefix lengths (over post-`const_prefix` bodies), fused
-/// `row_out_offsets` (original full decoded lengths), total residual bytes, and `all_ascii` in a
-/// single pass over `rows`.
+/// `row_out_offsets` (original full decoded lengths), `(total_raw_bytes, total_residual_bytes)`,
+/// and `all_ascii` in a single pass over `rows`.
 #[inline(never)]
-fn encode_delta16_prefix_lens<'a>(rows: &dyn RowSource<'a>, cp_len: usize) -> Delta16Anchors {
+fn encode_delta16_prefix_lens<'a>(
+    rows: &dyn RowSource<'a>,
+    cp_len: usize,
+) -> (Vec<u32>, Vec<u32>, u64, u64, bool) {
     let row_count = rows.len();
     let mut prefix_lens = Vec::with_capacity(row_count);
     let mut row_out_offsets = Vec::with_capacity(row_count + 1);
     row_out_offsets.push(0u32);
-    let mut running_offset = 0u32;
-    let mut total_residual_bytes = 0usize;
-    let mut all_ascii = true;
+    let (mut running_offset, mut total_residual_bytes, mut all_ascii) = (0u32, 0usize, true);
 
     // `ROW_BATCH_SIZE` (64) is an exact multiple of `DELTA16_GROUP_SIZE` (16), so each batch
     // yields 1..=4 aligned 16-row Delta16 groups with one virtual `fill_batch` call per 64 rows.
@@ -1435,9 +1378,7 @@ fn encode_delta16_prefix_lens<'a>(rows: &dyn RowSource<'a>, cp_len: usize) -> De
                     };
                     running_offset += narrow::<u32, _>(row.len());
                     row_out_offsets.push(running_offset);
-                    if all_ascii && !row.is_ascii() {
-                        all_ascii = false;
-                    }
+                    all_ascii &= row.is_ascii();
                     prefix_lens.push(narrow(prefix_len));
                     if row.len() > cp_len {
                         total_residual_bytes += row.len() - cp_len - prefix_len;
@@ -1452,13 +1393,13 @@ fn encode_delta16_prefix_lens<'a>(rows: &dyn RowSource<'a>, cp_len: usize) -> De
         row_count + 1,
         "one offset per row plus sentinel"
     );
-    Delta16Anchors {
+    (
         prefix_lens,
         row_out_offsets,
-        total_raw_bytes: u64::from(running_offset),
-        total_residual_bytes: total_residual_bytes as u64,
+        u64::from(running_offset),
+        total_residual_bytes as u64,
         all_ascii,
-    }
+    )
 }
 
 #[cfg(test)]

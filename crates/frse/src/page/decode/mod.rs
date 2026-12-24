@@ -479,7 +479,13 @@ impl<'a> PageDecoder<'a> {
         // On compressed `Framed` pages (`Symbol`, `Radix`, `RowLz`), bulk SIMD tile decode runs
         // ~3-4x faster per row than scalar `indices` gather, while L1 compaction is ~30 GB/s.
         // Switch to adaptive 256-row tiled bulk-decode + compact once selectivity >= 25%.
-        if let Some(fp) = self.tiled_mask_framed_page(selected_count, range_len) {
+        if selected_count.saturating_mul(4) >= range_len
+            && let PageKind::Framed(fp) = self.page.kind()
+            && !matches!(
+                fp.layout.residuals,
+                ResidualLayout::Raw { .. } | ResidualLayout::Empty
+            )
+        {
             return Ok(MaskRangePlan::Tiled(fp, selected_count));
         }
         let mut selected_ids = Vec::with_capacity(selected_count);
@@ -684,32 +690,22 @@ impl<'a> PageDecoder<'a> {
     }
 
     #[inline]
-    fn tiled_mask_framed_page(
-        &self,
-        selected_count: usize,
-        range_len: usize,
-    ) -> Option<FramedPage<'a>> {
-        if selected_count.saturating_mul(4) < range_len {
-            return None;
-        }
-        match self.page.kind() {
-            PageKind::Framed(fp)
-                if !matches!(
-                    fp.layout.residuals,
-                    ResidualLayout::Raw { .. } | ResidualLayout::Empty
-                ) =>
-            {
-                Some(fp)
-            }
-            _ => None,
-        }
+    fn estimate_selected_bytes(&self, selected_count: usize) -> usize {
+        u64_to_usize(
+            (u64::from(self.page.total_raw_bytes()) * selected_count as u64)
+                / u64::from(self.page.row_count().max(1)),
+        )
     }
 
-    #[inline]
-    fn estimate_selected_bytes(&self, selected_count: usize) -> usize {
-        let est = (u64::from(self.page.total_raw_bytes()) * selected_count as u64)
-            / u64::from(self.page.row_count().max(1));
-        u64_to_usize(est)
+    #[inline(always)]
+    fn valid_row_len(&self, row_id: u32) -> Result<Option<u32>, FrseError> {
+        if row_id >= self.page.row_count() {
+            return Err(FrseError::id_out_of_bounds(row_id));
+        }
+        if !self.page.is_row_valid(row_id as usize) {
+            return Ok(None);
+        }
+        Ok(Some(self.page.byte_len(row_id)?))
     }
 
     /// Strict `O(|row_i|)` random-access decode of a single row into a reusable `Vec<u8>`.
@@ -721,19 +717,15 @@ impl<'a> PageDecoder<'a> {
     /// Returns [`FrseError::IdOutOfBounds`] if `row_id >= page.row_count()`.
     #[inline]
     pub fn row(&self, row_id: u32, output: &mut Vec<u8>) -> Result<bool, FrseError> {
-        if row_id >= self.page.row_count() {
-            return Err(FrseError::id_out_of_bounds(row_id));
-        }
-        output.clear();
-        if !self.page.is_row_valid(row_id as usize) {
+        let Some(len) = self.valid_row_len(row_id)? else {
+            output.clear();
             return Ok(false);
+        };
+        output.clear();
+        if len > 0 {
+            output.resize(len as usize, 0);
+            self.decode_valid_row_into(row_id as usize, output);
         }
-        let len = self.page.byte_len(row_id)? as usize;
-        if len == 0 {
-            return Ok(true);
-        }
-        output.resize(len, 0);
-        self.decode_valid_row_into(row_id as usize, output);
         Ok(true)
     }
 
@@ -747,13 +739,9 @@ impl<'a> PageDecoder<'a> {
     /// [`FrseError::BufferTooSmall`] if `output.len() < page.rows().byte_len(row_id)`.
     #[inline]
     pub fn row_into(&self, row_id: u32, output: &mut [u8]) -> Result<Option<u32>, FrseError> {
-        if row_id >= self.page.row_count() {
-            return Err(FrseError::id_out_of_bounds(row_id));
-        }
-        if !self.page.is_row_valid(row_id as usize) {
+        let Some(len) = self.valid_row_len(row_id)? else {
             return Ok(None);
-        }
-        let len = self.page.byte_len(row_id)?;
+        };
         if output.len() < len as usize {
             return Err(FrseError::buffer_too_small(u64::from(len)));
         }
@@ -798,9 +786,13 @@ impl<'a> PageDecoder<'a> {
             row_ids.len(),
             output,
             |v, out| {
-                let (mut idx, mut any_null) = (0usize, false);
-                for &id in row_ids {
-                    push_validity_bit(v, out, &mut idx, &mut any_null, id as usize);
+                let mut any_null = false;
+                for (i, &id) in row_ids.iter().enumerate() {
+                    if v.is_valid(id as usize) {
+                        out[i >> BYTE_SHIFT] |= 1u8 << (i & BYTE_BIT_MASK);
+                    } else {
+                        any_null = true;
+                    }
                 }
                 Ok(any_null)
             },
@@ -823,9 +815,14 @@ impl<'a> PageDecoder<'a> {
             selected_count,
             output,
             |v, out| {
-                let (mut out_idx, mut any_null) = (0usize, false);
+                let (mut i, mut any_null) = (0usize, false);
                 for_each_mask_bit(selection_mask, row_count, |idx| {
-                    push_validity_bit(v, out, &mut out_idx, &mut any_null, idx);
+                    if v.is_valid(idx) {
+                        out[i >> BYTE_SHIFT] |= 1u8 << (i & BYTE_BIT_MASK);
+                    } else {
+                        any_null = true;
+                    }
+                    i += 1;
                     Ok(())
                 })?;
                 Ok(any_null)
@@ -1421,22 +1418,6 @@ enum MaskRangePlan<'a> {
     Sparse(Vec<u32>),
 }
 
-#[inline(always)]
-fn push_validity_bit(
-    validity: PageValidity<'_>,
-    out: &mut [u8],
-    out_idx: &mut usize,
-    any_null: &mut bool,
-    row_idx: usize,
-) {
-    if validity.is_valid(row_idx) {
-        out[*out_idx >> BYTE_SHIFT] |= 1u8 << (*out_idx & BYTE_BIT_MASK);
-    } else {
-        *any_null = true;
-    }
-    *out_idx += 1;
-}
-
 #[inline]
 fn pack_validity_with(
     validity: PageValidity<'_>,
@@ -1639,7 +1620,7 @@ fn decode_constant_indices(
     let step_u32: u32 = narrow(val.len());
     if matches!(validity, PageValidity::AllValid) {
         output.resize(total, 0);
-        fill_constant_copies(val, output, row_ids.len())?;
+        fill_repeated_bytes(val, output, row_ids.len());
         let base = row_offsets.len();
         row_offsets.resize(base + row_ids.len(), 0);
         let _ = fill_stepped_offsets(&mut row_offsets[base..], 0, step_u32);

@@ -159,23 +159,13 @@ struct ValidatedFramed<'a> {
 }
 
 impl<'a> ValidatedFramed<'a> {
-    #[inline(always)]
-    const fn check_ascii(self) -> bool {
-        self.fp.layout.header.all_ascii()
-    }
-
-    #[inline(always)]
-    const fn cp_len(self) -> u32 {
-        self.fp.cp_len()
-    }
-
     fn validate_lengths(self) -> Result<u64, FrseError> {
         let num_rows = self.fp.num_rows() as usize;
         if num_rows == 0 {
             return Ok(0);
         }
         let validity = self.fp.validity();
-        let cp_len = self.cp_len();
+        let cp_len = self.fp.cp_len();
         let allows_empty = self.fp.layout.header.const_prefix_allows_empty();
         let is_delta16 = self.prefix_lens.is_some();
         // O(1) validation for Direct Constant `row_lens` (prevents O(u32::MAX) CPU DoS on tiny pages).
@@ -192,7 +182,12 @@ impl<'a> ValidatedFramed<'a> {
                         validate_zero_len_row(true, 0, 0, cp_len, allows_empty)?;
                         return Ok(0);
                     }
-                    let body_len = compute_framed_body_len(const_row_len, cp_len)?;
+                    let body_len =
+                        const_row_len
+                            .checked_sub(cp_len)
+                            .ok_or(FrseError::CorruptBlock {
+                                detail: "non-empty row_len smaller than const_prefix length",
+                            })?;
                     return Ok(u64::from(body_len) * (num_rows as u64));
                 }
                 _ => {}
@@ -208,31 +203,31 @@ impl<'a> ValidatedFramed<'a> {
                 if (lane & (DELTA16_GROUP_SIZE - 1)) == 0 {
                     prev_body_len = 0;
                 }
-                let is_valid = ((valid_word >> lane) & 1) != 0;
-                let row_len = gbuf.rlens[lane];
-                let plen = gbuf.plens[lane];
+                let (is_valid, row_len, plen) = (
+                    ((valid_word >> lane) & 1) != 0,
+                    gbuf.rlens[lane],
+                    gbuf.plens[lane],
+                );
                 if !is_valid || row_len == 0 {
                     validate_zero_len_row(is_valid, row_len, plen, cp_len, allows_empty)?;
                     continue;
                 }
-                let body_len = compute_framed_body_len(row_len, cp_len)?;
+                let body_len = row_len.checked_sub(cp_len).ok_or(FrseError::CorruptBlock {
+                    detail: "non-empty row_len smaller than const_prefix length",
+                })?;
                 if !is_delta16 {
                     total_residual_bytes += u64::from(body_len);
-                    continue;
-                }
-                if body_len == 0 {
+                } else {
                     FrseError::ensure_corrupt(
-                        plen == 0,
-                        "exact const_prefix row must have zero Delta16 prefix_len",
+                        (body_len == 0 && plen == 0)
+                            || (body_len != 0 && plen <= prev_body_len && plen <= body_len),
+                        "Delta16 prefix length exceeds previous or current row length",
                     )?;
-                    continue;
+                    if body_len != 0 {
+                        prev_body_len = body_len;
+                        total_residual_bytes += u64::from(body_len - plen);
+                    }
                 }
-                FrseError::ensure_corrupt(
-                    plen <= prev_body_len && plen <= body_len,
-                    "Delta16 prefix length exceeds previous or current row length",
-                )?;
-                prev_body_len = body_len;
-                total_residual_bytes += u64::from(body_len - plen);
             }
         }
         Ok(total_residual_bytes)
@@ -260,7 +255,7 @@ impl<'a> ValidatedFramed<'a> {
         self,
         mut visit: impl FnMut(usize, &[usize]) -> Result<(), FrseError>,
     ) -> Result<(), FrseError> {
-        let cp_len = self.cp_len();
+        let cp_len = self.fp.cp_len();
         let mut gbuf = GroupLens::new();
         let mut res_lens = [0usize; PACKED_GROUP_SIZE];
         for group_index in 0..self.row_lens.group_count() {
@@ -278,7 +273,7 @@ impl<'a> ValidatedFramed<'a> {
         if self.fp.num_rows() == 0 {
             return Ok(());
         }
-        let check_ascii = self.check_ascii();
+        let check_ascii = self.fp.layout.header.all_ascii();
         let lz_view = RowLzPayloadView::validate_header(
             self.fp.slice(payload),
             self.fp.num_rows(),
@@ -333,7 +328,7 @@ impl<'a> ValidatedFramed<'a> {
             "Raw residual payload length does not match total residual bytes",
         )?;
         FrseError::ensure_corrupt(
-            !self.check_ascii() || raw.is_ascii(),
+            !self.fp.layout.header.all_ascii() || raw.is_ascii(),
             "all_ascii flag set with non-ASCII Raw residual bytes",
         )
     }
@@ -345,14 +340,36 @@ impl<'a> ValidatedFramed<'a> {
         stream: &[u8],
     ) -> Result<(), FrseError> {
         const EMPTY_BITS: [u64; 64] = [0u64; 64];
-        let non_ascii_bits = (self.check_ascii() && !sym_table.is_ascii())
+        let non_ascii_bits = (self.fp.layout.header.all_ascii() && !sym_table.is_ascii())
             .then(|| sym_table.non_ascii_symbol_bitset());
         let bits = non_ascii_bits.as_ref().unwrap_or(&EMPTY_BITS);
         let allow_lp = self.prefix_lens.is_none();
+        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
         macro_rules! run {
             ($u8:literal, $ascii:literal) => {
-                self.validate_symbol_rows_with(tok_index, |s| {
-                    sym_table.validate_tokens::<$u8, $ascii>(stream, s, allow_lp, bits)
+                self.for_each_group_res_lens(|group_index, res_lens| {
+                    let _ = tok_index.unpack_group_tok_offsets(group_index, &mut tok_offs);
+                    for (lane, &res_len) in res_lens.iter().enumerate() {
+                        let (tok_pos, tok_end) = (tok_offs[lane], tok_offs[lane + 1]);
+                        if res_len == 0 {
+                            FrseError::ensure_corrupt(
+                                tok_end == tok_pos,
+                                "non-empty symbol payload for empty residual",
+                            )?;
+                            continue;
+                        }
+                        let decoded = sym_table.validate_tokens::<$u8, $ascii>(
+                            stream,
+                            tok_pos..tok_end,
+                            allow_lp,
+                            bits,
+                        )?;
+                        FrseError::ensure_corrupt(
+                            decoded == res_len as u64,
+                            "symbol payload decoded length does not match row residual length",
+                        )?;
+                    }
+                    Ok(())
                 })
             };
         }
@@ -365,33 +382,6 @@ impl<'a> ValidatedFramed<'a> {
             (false, false) => run!(false, false),
             (false, true) => run!(false, true),
         }
-    }
-
-    fn validate_symbol_rows_with(
-        self,
-        tok_index: crate::util::tok_index::SymbolTokIndexView<'_>,
-        mut validate_span: impl FnMut(std::ops::Range<usize>) -> Result<u64, FrseError>,
-    ) -> Result<(), FrseError> {
-        let mut tok_offs = [0usize; PACKED_GROUP_SIZE + 1];
-        self.for_each_group_res_lens(|group_index, res_lens| {
-            let _ = tok_index.unpack_group_tok_offsets(group_index, &mut tok_offs);
-            for (lane, &res_len) in res_lens.iter().enumerate() {
-                let (tok_pos, tok_end) = (tok_offs[lane], tok_offs[lane + 1]);
-                if res_len == 0 {
-                    FrseError::ensure_corrupt(
-                        tok_end == tok_pos,
-                        "non-empty symbol payload for empty residual",
-                    )?;
-                    continue;
-                }
-                let decoded = validate_span(tok_pos..tok_end)?;
-                FrseError::ensure_corrupt(
-                    decoded == res_len as u64,
-                    "symbol payload decoded length does not match row residual length",
-                )?;
-            }
-            Ok(())
-        })
     }
 
     fn validate_symbol_residuals(
@@ -440,7 +430,7 @@ impl<'a> ValidatedFramed<'a> {
     }
 
     fn validate_radix_residuals(self) -> Result<(), FrseError> {
-        let check_ascii = self.check_ascii();
+        let check_ascii = self.fp.layout.header.all_ascii();
         self.fp.with_radix_ctx(|ctx| -> Result<(), FrseError> {
             let digits = match ctx.meta {
                 ParsedRadixMeta::Nibble16 { alphabet }
@@ -517,15 +507,6 @@ fn validate_zero_len_row(
         "empty valid row forbidden without FLAG_CONST_PREFIX_ALLOWS_EMPTY",
     )?;
     FrseError::ensure_corrupt(plen == 0, "empty row must have zero Delta16 prefix_len")
-}
-
-#[inline]
-fn compute_framed_body_len(row_len: u32, cp_len: u32) -> Result<u32, FrseError> {
-    FrseError::ensure_corrupt(
-        row_len >= cp_len,
-        "non-empty row_len smaller than const_prefix length",
-    )?;
-    Ok(row_len - cp_len)
 }
 
 fn validate_framed(
