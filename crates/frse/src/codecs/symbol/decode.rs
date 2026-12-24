@@ -351,6 +351,7 @@ trait SymCodec<'a>: Copy {
     fn read_token(self, payload: &[u8], token_index: usize) -> usize;
     fn token_byte_offset(self, token_index: usize) -> usize;
     fn load_quad_at_byte<'b>(self, slice: &'b [u8], byte_off: usize) -> Self::QuadRef<'b>;
+    fn load_quad_opt<'b>(self, slice: &'b [u8], byte_off: usize) -> Option<Self::QuadRef<'b>>;
     fn unpack_quad(self, chunk: Self::QuadRef<'_>, bit_shift: usize) -> [usize; 4];
     fn load_entry(self, code: usize) -> Self::Entry;
     fn store_entry<W: CopyStore>(self, store: W, entry: Self::Entry, dst: &mut [u8]);
@@ -419,6 +420,11 @@ impl<'a> SymCodec<'a> for U8Codec<'a> {
         slice[byte_off..]
             .first_chunk::<4>()
             .expect("U8 quad load is within token range")
+    }
+
+    #[inline(always)]
+    fn load_quad_opt(self, slice: &[u8], byte_off: usize) -> Option<&[u8; 4]> {
+        slice.get(byte_off..)?.first_chunk::<4>()
     }
 
     #[inline(always)]
@@ -492,6 +498,11 @@ impl<'a> SymCodec<'a> for U12Codec<'a> {
         slice[byte_off..]
             .first_chunk::<8>()
             .expect("SYMBOL_WIRE_TAIL_PAD guarantees >= 8 readable bytes per U12 quad")
+    }
+
+    #[inline(always)]
+    fn load_quad_opt(self, slice: &[u8], byte_off: usize) -> Option<&[u8; 8]> {
+        slice.get(byte_off..)?.first_chunk::<8>()
     }
 
     #[inline(always)]
@@ -885,27 +896,6 @@ fn decode_lp_tail_stream<'a, C: SymCodec<'a>, W: CopyStore>(
     }
 }
 
-macro_rules! step_pair_quad {
-    ($codec:expr, $store:expr, $s0:expr, $s1:expr, $in_off:expr, $o0:ident, $o1:ident) => {
-        let (ch0, ch1) = (
-            $codec.load_quad_at_byte($s0, $in_off),
-            $codec.load_quad_at_byte($s1, $in_off),
-        );
-        let (Some(w0), Some(w1)) = ($o0.first_chunk_mut::<128>(), $o1.first_chunk_mut::<128>())
-        else {
-            break;
-        };
-        let (a0, a1) = emit_quad_interleaved2(
-            $codec,
-            $store,
-            ($codec.unpack_quad(ch0, 0), $codec.unpack_quad(ch1, 0)),
-            (w0, w1),
-        );
-        $o0 = &mut $o0[a0..];
-        $o1 = &mut $o1[a1..];
-    };
-}
-
 #[inline(never)]
 fn decode_lanes_codec<'a, S: Simd, C: SymCodec<'a>, const N: usize>(
     sym: &'a SymbolTable,
@@ -943,10 +933,62 @@ fn decode_lanes_codec<'a, S: Simd, C: SymCodec<'a>, const N: usize>(
             for ((tokens, out), off) in lanes.into_iter().zip(offs) {
                 let tail = tokens.start + decoded_tokens..tokens.end;
                 codec.assert_even_tail(&tail);
-                let _ = decode_stream_codec(codec, payload, tail, &mut out[off..]);
+                if codec.sym().len_max <= 8 {
+                    let _ = decode_stream_store(codec, Store64, payload, tail, &mut out[off..]);
+                } else {
+                    let _ =
+                        decode_stream_store(codec, Store128(simd), payload, tail, &mut out[off..]);
+                }
             }
         },
     );
+}
+
+#[inline(always)]
+fn decode_four_quarter_body_quads<'a, C: SymCodec<'a>, W: CopyStore>(
+    codec: C,
+    store: W,
+    [s0, s1, s2, s3]: [&[u8]; 4],
+    [mut o0, mut o1, mut o2, mut o3]: [&mut [u8]; 4],
+    stream_len: usize,
+) -> (usize, [usize; 4]) {
+    let mut in_off = 0usize;
+    while in_off + C::QUAD_LOAD_BYTES <= stream_len {
+        let (Some(ch0), Some(ch1), Some(ch2), Some(ch3)) = (
+            codec.load_quad_opt(s0, in_off),
+            codec.load_quad_opt(s1, in_off),
+            codec.load_quad_opt(s2, in_off),
+            codec.load_quad_opt(s3, in_off),
+        ) else {
+            break;
+        };
+        let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
+            o0.first_chunk_mut::<128>(),
+            o1.first_chunk_mut::<128>(),
+            o2.first_chunk_mut::<128>(),
+            o3.first_chunk_mut::<128>(),
+        ) else {
+            break;
+        };
+        let (a0, a1) = emit_quad_interleaved2(
+            codec,
+            store,
+            (codec.unpack_quad(ch0, 0), codec.unpack_quad(ch1, 0)),
+            (w0, w1),
+        );
+        let (a2, a3) = emit_quad_interleaved2(
+            codec,
+            store,
+            (codec.unpack_quad(ch2, 0), codec.unpack_quad(ch3, 0)),
+            (w2, w3),
+        );
+        o0 = &mut o0[a0..];
+        o1 = &mut o1[a1..];
+        o2 = &mut o2[a2..];
+        o3 = &mut o3[a3..];
+        in_off += C::QUAD_STEP_BYTES;
+    }
+    (in_off, [o0.len(), o1.len(), o2.len(), o3.len()])
 }
 
 #[inline(always)]
@@ -965,7 +1007,6 @@ fn decode_lanes_body_quads<'a, C: SymCodec<'a>, W: CopyStore, const N: usize>(
     let orig_lens: [usize; N] = std::array::from_fn(|i| outs[i].len());
     let mut in_off = 0usize;
     let mut rem_lens = [0usize; N];
-
     let mut it = outs.into_iter();
     match N {
         2 => {
@@ -975,31 +1016,42 @@ fn decode_lanes_body_quads<'a, C: SymCodec<'a>, W: CopyStore, const N: usize>(
             );
             let (s0, s1) = (streams[0], streams[1]);
             while in_off + C::QUAD_LOAD_BYTES <= stream_len {
-                step_pair_quad!(codec, store, s0, s1, in_off, o0, o1);
+                let (Some(ch0), Some(ch1), Some(w0), Some(w1)) = (
+                    codec.load_quad_opt(s0, in_off),
+                    codec.load_quad_opt(s1, in_off),
+                    o0.first_chunk_mut::<128>(),
+                    o1.first_chunk_mut::<128>(),
+                ) else {
+                    break;
+                };
+                let (a0, a1) = emit_quad_interleaved2(
+                    codec,
+                    store,
+                    (codec.unpack_quad(ch0, 0), codec.unpack_quad(ch1, 0)),
+                    (w0, w1),
+                );
+                o0 = &mut o0[a0..];
+                o1 = &mut o1[a1..];
                 in_off += C::QUAD_STEP_BYTES;
             }
             rem_lens[0] = o0.len();
             rem_lens[1] = o1.len();
         }
         4 => {
-            let (mut o0, mut o1, mut o2, mut o3) = (
-                it.next().expect("N=4 lane 0"),
-                it.next().expect("N=4 lane 1"),
-                it.next().expect("N=4 lane 2"),
-                it.next().expect("N=4 lane 3"),
+            let (off, rem) = decode_four_quarter_body_quads(
+                codec,
+                store,
+                [streams[0], streams[1], streams[2], streams[3]],
+                [
+                    it.next().expect("N=4 lane 0"),
+                    it.next().expect("N=4 lane 1"),
+                    it.next().expect("N=4 lane 2"),
+                    it.next().expect("N=4 lane 3"),
+                ],
+                stream_len,
             );
-            let (s0, s1, s2, s3) = (streams[0], streams[1], streams[2], streams[3]);
-            while in_off + C::QUAD_LOAD_BYTES <= stream_len
-                && o0.len().min(o1.len()).min(o2.len()).min(o3.len()) >= 128
-            {
-                step_pair_quad!(codec, store, s0, s1, in_off, o0, o1);
-                step_pair_quad!(codec, store, s2, s3, in_off, o2, o3);
-                in_off += C::QUAD_STEP_BYTES;
-            }
-            rem_lens[0] = o0.len();
-            rem_lens[1] = o1.len();
-            rem_lens[2] = o2.len();
-            rem_lens[3] = o3.len();
+            in_off = off;
+            rem_lens[..4].copy_from_slice(&rem);
         }
         _ => unreachable!("decode_lanes_body_quads only supports N = 2 or N = 4"),
     }
@@ -1030,26 +1082,22 @@ fn decode_two_half_lp_codec<'a, S: Simd, C: SymCodec<'a>>(
                 && tok1 + 4 <= tokens1.end
                 && o0.len().min(o1.len()) >= 128
             {
-                let c0 = codec.unpack_quad(
-                    codec.load_quad_at_byte(payload, codec.token_byte_offset(tok0)),
-                    (tok0 & 1) * 4,
-                );
-                let c1 = codec.unpack_quad(
-                    codec.load_quad_at_byte(payload, codec.token_byte_offset(tok1)),
-                    (tok1 & 1) * 4,
-                );
+                let (Some(ch0), Some(ch1)) = (
+                    codec.load_quad_opt(payload, codec.token_byte_offset(tok0)),
+                    codec.load_quad_opt(payload, codec.token_byte_offset(tok1)),
+                ) else {
+                    break;
+                };
+                let c0 = codec.unpack_quad(ch0, (tok0 & 1) * 4);
+                let c1 = codec.unpack_quad(ch1, (tok1 & 1) * 4);
                 let clean0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])) < body_count;
                 let clean1 = c1[0].max(c1[1]).max(c1[2].max(c1[3])) < body_count;
-                if clean0 && clean1 {
-                    let (a0, a1) = emit_quad_interleaved2(
-                        codec,
-                        store,
-                        (c0, c1),
-                        (
-                            o0.first_chunk_mut::<128>().expect("len >= 128"),
-                            o1.first_chunk_mut::<128>().expect("len >= 128"),
-                        ),
-                    );
+                if clean0
+                    && clean1
+                    && let (Some(w0), Some(w1)) =
+                        (o0.first_chunk_mut::<128>(), o1.first_chunk_mut::<128>())
+                {
+                    let (a0, a1) = emit_quad_interleaved2(codec, store, (c0, c1), (w0, w1));
                     o0 = &mut o0[a0..];
                     o1 = &mut o1[a1..];
                     tok0 += 4;

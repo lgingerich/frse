@@ -294,35 +294,18 @@ impl NfaFilter {
         }
     }
 
-    /// Verify a candidate anchor token at `anchor_idx` (`U8` or `U12`), returning the exact token
-    /// index where a match completes if one exists in `[anchor - k .. anchor + m - k)` clamped to
-    /// `token_start..token_end`.
+    /// Verify a candidate anchor token at `anchor_idx` (`U8` or `U12`) after inline L1d neighbor
+    /// pruning passes, returning the exact token index where a match completes in
+    /// `[anchor - k .. anchor + m - k)` clamped to `token_start..token_end`.
     #[cold]
     #[inline(never)]
-    fn verify_anchor<const IS_U8: bool, const N: usize>(
+    fn verify_anchor_walk<const IS_U8: bool, const N: usize>(
         &self,
         (nfa_masks, start_flags): (&[u64; N], &[u8; N]),
         payload: &[u8],
         (token_start, token_end): (usize, usize),
-        (anchor_idx, anchor_code): (usize, usize),
+        anchor_idx: usize,
     ) -> Option<usize> {
-        let anchor_flags = start_flags[anchor_code];
-        if (anchor_flags & START_MASK) >= START_HIT {
-            return Some(anchor_idx);
-        }
-        // L1d neighbor pruning: reject in 1 byte load when `anchor_code` needs an incoming state
-        // that `anchor_idx - 1` cannot produce, or needs a following token that does not exist.
-        if (anchor_flags & START_MASK) == START_NONE
-            && (anchor_idx == token_start
-                || (start_flags[Self::read_tok::<IS_U8, N>(payload, anchor_idx - 1)]
-                    & EXIT_NONZERO_FLAG)
-                    == 0)
-        {
-            return None;
-        }
-        if (anchor_flags & FINISH_FLAG) == 0 && anchor_idx + 1 >= token_end {
-            return None;
-        }
         let k = usize::from(self.anchor_pos);
         let m = usize::from(self.pattern_len);
         let floor = anchor_idx.saturating_sub(k).max(token_start);
@@ -347,6 +330,35 @@ impl NfaFilter {
             }
         }
         None
+    }
+
+    /// Inline L1d neighbor pruning before invoking the cold Shift-And walk: rejects ~99% of
+    /// false anchor hits in one `start_flags` byte load without spilling SIMD registers across a
+    /// cold call.
+    #[inline(always)]
+    fn verify_anchor<const IS_U8: bool, const N: usize>(
+        &self,
+        tables: NfaTables<'_, N>,
+        payload: &[u8],
+        bounds: (usize, usize),
+        (anchor_idx, anchor_code): (usize, usize),
+    ) -> Option<usize> {
+        let anchor_flags = tables.1[anchor_code];
+        if (anchor_flags & START_MASK) >= START_HIT {
+            return Some(anchor_idx);
+        }
+        if (anchor_flags & START_MASK) == START_NONE
+            && (anchor_idx == bounds.0
+                || (tables.1[Self::read_tok::<IS_U8, N>(payload, anchor_idx - 1)]
+                    & EXIT_NONZERO_FLAG)
+                    == 0)
+        {
+            return None;
+        }
+        if (anchor_flags & FINISH_FLAG) == 0 && anchor_idx + 1 >= bounds.1 {
+            return None;
+        }
+        self.verify_anchor_walk::<IS_U8, N>(tables, payload, bounds, anchor_idx)
     }
 
     /// Verify every candidate anchor bit set in `bits` (relative to `tok_base`).
@@ -618,38 +630,43 @@ impl NfaFilter {
         compressed: &[u8],
         state: u32,
     ) -> Option<usize> {
-        let (tables, pos) =
-            match self.prepare_nfa_scan::<true, 256>(compressed, 0..compressed.len(), state) {
-                ControlFlow::Break(res) => return res,
-                ControlFlow::Continue(ok) => ok,
-            };
         simd.vectorize(
             #[inline(always)]
-            || match *matcher {
-                U8NfaSimd::One(s0) => {
-                    self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| v.simd_eq(s0))
+            || {
+                let (tables, pos) = match self.prepare_nfa_scan::<true, 256>(
+                    compressed,
+                    0..compressed.len(),
+                    state,
+                ) {
+                    ControlFlow::Break(res) => return res,
+                    ControlFlow::Continue(ok) => ok,
+                };
+                match *matcher {
+                    U8NfaSimd::One(s0) => {
+                        self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| v.simd_eq(s0))
+                    }
+                    U8NfaSimd::Two(s0, s1) => {
+                        self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                            v.simd_eq(s0) | v.simd_eq(s1)
+                        })
+                    }
+                    U8NfaSimd::Four(s0, s1, s2, s3) => {
+                        self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                            (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
+                        })
+                    }
+                    U8NfaSimd::Bitset {
+                        tbl_lo,
+                        tbl_hi,
+                        bit_lut,
+                        mask_7,
+                        zero,
+                    } => self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
+                        let byte_val = tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3);
+                        let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
+                        !(byte_val & bit_mask).simd_eq(zero)
+                    }),
                 }
-                U8NfaSimd::Two(s0, s1) => {
-                    self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
-                        v.simd_eq(s0) | v.simd_eq(s1)
-                    })
-                }
-                U8NfaSimd::Four(s0, s1, s2, s3) => {
-                    self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
-                        (v.simd_eq(s0) | v.simd_eq(s1)) | (v.simd_eq(s2) | v.simd_eq(s3))
-                    })
-                }
-                U8NfaSimd::Bitset {
-                    tbl_lo,
-                    tbl_hi,
-                    bit_lut,
-                    mask_7,
-                    zero,
-                } => self.scan_u8_anchor_loop(simd, tables, compressed, pos, |v| {
-                    let byte_val = tbl_lo.concat_swizzle_dyn(tbl_hi, v >> 3);
-                    let bit_mask = bit_lut.swizzle_dyn(v & mask_7);
-                    !(byte_val & bit_mask).simd_eq(zero)
-                }),
             },
         )
     }

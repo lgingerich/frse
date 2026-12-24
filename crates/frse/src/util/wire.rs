@@ -610,7 +610,16 @@ pub(crate) fn unpack_lsb_u32(
         1 => unpack_deltas_octet::<1>(packed, count, out),
         2 => unpack_deltas_octet::<2>(packed, count, out),
         3 => unpack_deltas_octet::<3>(packed, count, out),
-        4 => unpack_deltas_octet::<4>(packed, count, out),
+        4 => {
+            let (pairs, rem) = out[..count].as_chunks_mut::<2>();
+            for (pair, &byte) in pairs.iter_mut().zip(packed.iter()) {
+                pair[0] = u32::from(byte & 0x0F);
+                pair[1] = u32::from(byte >> 4);
+            }
+            if let Some(last) = rem.first_mut() {
+                *last = u32::from(packed[pairs.len()] & 0x0F);
+            }
+        }
         5 => unpack_deltas_octet::<5>(packed, count, out),
         6 => unpack_deltas_octet::<6>(packed, count, out),
         7 => unpack_deltas_octet::<7>(packed, count, out),

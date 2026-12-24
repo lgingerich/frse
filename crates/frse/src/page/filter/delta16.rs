@@ -428,14 +428,17 @@ fn resolve_ends_with_delta16_symbol_undecided<const IGNORE_ASCII_CASE: bool>(
     (g, lens, plens): (usize, IndexedPackedU32<'_>, IndexedPackedU32<'_>),
     (gbuf, tok_offs): (&mut GroupLens, &[usize; PACKED_GROUP_SIZE + 1]),
     mut undecided: u64,
-    mut need_prefix: u64,
     walk_buf: &mut Vec<u8>,
 ) -> u64 {
-    let mut bits = 0u64;
+    let (mut bits, mut need_prefix) = (0u64, 0u64);
     while undecided != 0 {
         let lane = undecided.trailing_zeros() as usize;
         undecided &= undecided - 1;
         let toks = tok_offs[lane]..tok_offs[lane + 1];
+        if toks.is_empty() {
+            need_prefix |= 1u64 << lane;
+            continue;
+        }
         match table.early_exit_ends_with_status::<IGNORE_ASCII_CASE>(stream, toks, suffix) {
             SuffixMatch::Match => bits |= 1u64 << lane,
             SuffixMatch::Mismatch => {}
@@ -629,13 +632,12 @@ impl FramedScan<'_> {
             |t, v| {
                 let _ = t.build_suffix_verdicts(suffix, IGNORE_ASCII_CASE, v);
             },
-            |table, stream, g, und, zero, _, offs| {
+            |table, stream, g, und, _, offs| {
                 resolve_ends_with_delta16_symbol_undecided::<IGNORE_ASCII_CASE>(
                     (table, stream, cp, suffix, min_rlen),
                     (g, lens, plens),
                     (&mut gbuf, offs),
                     und,
-                    zero,
                     &mut walk_buf,
                 )
             },

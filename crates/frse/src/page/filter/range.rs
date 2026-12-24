@@ -234,15 +234,20 @@ impl FramedScan<'_> {
             |table, vbuf| {
                 let _ = table.build_range_verdicts(lower, upper, vbuf);
             },
-            |table, stream, g, und, zero, _, offs| {
-                zero_action.resolve_zero_mask(lens, g, zero, &mut rlen_buf)
-                    | resolve_undecided_lanes(und, offs, |_, toks| {
-                        cmp_matches_bounds(lower, upper, |bound| {
-                            table
-                                .early_exit_cmp_lcp::<false, false>(stream, toks.clone(), bound)
-                                .0
-                        })
+            |table, stream, g, und, _, offs| {
+                let mut zero = 0u64;
+                let hits = resolve_undecided_lanes(und, offs, |lane, toks| {
+                    if toks.is_empty() {
+                        zero |= 1u64 << lane;
+                        return false;
+                    }
+                    cmp_matches_bounds(lower, upper, |bound| {
+                        table
+                            .early_exit_cmp_lcp::<false, false>(stream, toks.clone(), bound)
+                            .0
                     })
+                });
+                hits | zero_action.resolve_zero_mask(lens, g, zero, &mut rlen_buf)
             },
         )
     }

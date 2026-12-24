@@ -246,46 +246,71 @@ fn read_single_end(meta_over: &[u8], pos: usize, lane: usize) -> u32 {
     apply_linear(is_lin, lane, base_tc, min_delta, raw)
 }
 
-fn unpack_ends_from_meta(
+fn unpack_ends_from_meta<const VALIDATE: bool>(
     meta_over: &[u8],
     pos: usize,
     n_g: usize,
     out: &mut [u32; PACKED_GROUP_SIZE],
 ) -> Result<usize, FrseError> {
     let meta_len = meta_over.len() - SYMBOL_WIRE_TAIL_PAD;
-    FrseError::ensure_corrupt(
-        pos < meta_len,
-        "SymbolTokIndex group meta_off out of bounds",
-    )?;
+    if VALIDATE {
+        FrseError::ensure_corrupt(
+            pos < meta_len,
+            "SymbolTokIndex group meta_off out of bounds",
+        )?;
+    }
     let (is_lin, bw_u8, base, base_tc, min_delta) = parse_group_hdr(meta_over, pos);
     let tw = usize::from(bw_u8);
-    FrseError::ensure_corrupt(
-        (is_lin && tw <= 24) || (!is_lin && ((1..=24).contains(&tw) || tw == 32)),
-        "SymbolTokIndex invalid group header bit width",
-    )?;
     let next_pos = base + (n_g * tw).div_ceil(8);
-    if next_pos > meta_len {
-        return Err(FrseError::Truncated {
-            expected: next_pos as u64,
-            actual: meta_len as u64,
-        });
+    if VALIDATE {
+        FrseError::ensure_corrupt(
+            (is_lin && tw <= 24) || (!is_lin && ((1..=24).contains(&tw) || tw == 32)),
+            "SymbolTokIndex invalid group header bit width",
+        )?;
+        if next_pos > meta_len {
+            return Err(FrseError::Truncated {
+                expected: next_pos as u64,
+                actual: meta_len as u64,
+            });
+        }
+        let rem_bits = (n_g * tw) & 7;
+        FrseError::ensure_corrupt(
+            rem_bits == 0 || (meta_over[next_pos - 1] >> rem_bits) == 0,
+            "SymbolTokIndex non-zero trailing padding bits",
+        )?;
     }
-    let rem_bits = (n_g * tw) & 7;
-    FrseError::ensure_corrupt(
-        rem_bits == 0 || (meta_over[next_pos - 1] >> rem_bits) == 0,
-        "SymbolTokIndex non-zero trailing padding bits",
-    )?;
+    if is_lin && bw_u8 == 0 {
+        let mut acc = min_delta.wrapping_add(base_tc);
+        for slot in &mut out[..n_g] {
+            if VALIDATE {
+                FrseError::ensure_corrupt(
+                    acc >= 0,
+                    "SymbolTokIndex linear-slope end out of u32 range",
+                )?;
+            }
+            *slot = acc.cast_unsigned();
+            acc = acc.wrapping_add(base_tc);
+        }
+        return Ok(next_pos);
+    }
     unpack_lsb_u32(&meta_over[base..], n_g, bw_u8, out);
     if is_lin {
         let mut acc = min_delta.wrapping_add(base_tc);
-        for slot in &mut out[..n_g] {
-            let v = i64::from(acc) + i64::from(*slot);
-            FrseError::ensure_corrupt(
-                (0..=i64::from(u32::MAX)).contains(&v),
-                "SymbolTokIndex linear-slope end out of u32 range",
-            )?;
-            *slot = narrow(v);
-            acc = acc.wrapping_add(base_tc);
+        if VALIDATE {
+            for slot in &mut out[..n_g] {
+                let v = i64::from(acc) + i64::from(*slot);
+                FrseError::ensure_corrupt(
+                    (0..=i64::from(u32::MAX)).contains(&v),
+                    "SymbolTokIndex linear-slope end out of u32 range",
+                )?;
+                *slot = narrow(v);
+                acc = acc.wrapping_add(base_tc);
+            }
+        } else {
+            for slot in &mut out[..n_g] {
+                *slot = acc.wrapping_add((*slot).cast_signed()).cast_unsigned();
+                acc = acc.wrapping_add(base_tc);
+            }
         }
     }
     Ok(next_pos)
@@ -411,7 +436,7 @@ impl<'a> SymbolTokIndexView<'a> {
             )?;
             let n_g = ((num_rows as usize) - g * PACKED_GROUP_SIZE).min(PACKED_GROUP_SIZE);
             expected_meta_off =
-                unpack_ends_from_meta(meta_over, meta_off as usize, n_g, &mut ends)?;
+                unpack_ends_from_meta::<true>(meta_over, meta_off as usize, n_g, &mut ends)?;
             let mut prev = 0u32;
             for &e in &ends[..n_g] {
                 FrseError::ensure_corrupt(
@@ -572,8 +597,8 @@ impl<'a> SymbolTokIndexView<'a> {
                 let base = tok_base as usize;
                 tok_offs[0] = base;
                 let mut ends = [0u32; PACKED_GROUP_SIZE];
-                unpack_ends_from_meta(meta_over, meta_off as usize, glen, &mut ends)
-                    .expect("validated SymbolTokIndex group");
+                let _ =
+                    unpack_ends_from_meta::<false>(meta_over, meta_off as usize, glen, &mut ends);
                 for (dst, &e) in tok_offs[1..=glen].iter_mut().zip(&ends[..glen]) {
                     *dst = base + (e as usize);
                 }

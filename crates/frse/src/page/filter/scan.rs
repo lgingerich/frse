@@ -814,7 +814,6 @@ impl<'a> FramedScan<'a> {
             &[u8],
             usize,
             u64,
-            u64,
             &[u32; PACKED_GROUP_SIZE],
             &[usize; PACKED_GROUP_SIZE + 1],
         ) -> u64,
@@ -846,7 +845,7 @@ impl<'a> FramedScan<'a> {
                                 plan.classify_tok0(crate::util::narrow(t))
                                     .accept_undecided_bits()
                             },
-                            |g, u, z, rl, o| resolve(table, stream, g, u, z, rl, o),
+                            |g, u, rl, o| resolve(table, stream, g, u, rl, o),
                         );
                         return;
                     }
@@ -860,7 +859,7 @@ impl<'a> FramedScan<'a> {
                     (len_filter, false),
                     out,
                     |_| (0, 0),
-                    |g, u, z, rl, o| resolve(table, stream, g, u, z, rl, o),
+                    |g, u, rl, o| resolve(table, stream, g, u, rl, o),
                 );
                 return;
             }
@@ -871,13 +870,13 @@ impl<'a> FramedScan<'a> {
                     if all_reject_skip && vbuf.iter().all(|&v| v == Verdict::Reject) {
                         return;
                     }
-                    dispatch_symbol_verdicts::<PROBE_LAST, TRACK_ZERO>(
+                    dispatch_symbol_verdict_table::<PROBE_LAST, TRACK_ZERO>(
                         self,
                         (table, sym_view),
-                        (len_filter, true),
+                        len_filter,
+                        vbuf,
                         out,
-                        |tok| vbuf[tok].accept_undecided_bits(),
-                        |g, u, z, rl, o| resolve(table, stream, g, u, z, rl, o),
+                        |g, u, rl, o| resolve(table, stream, g, u, rl, o),
                     );
                 },
             );
@@ -903,7 +902,6 @@ pub(super) fn scan_symbol_verdicts_core<
     mut resolve: impl FnMut(
         usize,
         u64,
-        u64,
         &[u32; PACKED_GROUP_SIZE],
         &[usize; PACKED_GROUP_SIZE + 1],
     ) -> u64,
@@ -924,22 +922,22 @@ pub(super) fn scan_symbol_verdicts_core<
             continue;
         }
         let _ = sym_view.unpack_group_tok_offsets(g, &mut tok_offsets);
-        let (mut bits, mut undecided, mut zero_mask) = (0u64, 0u64, 0u64);
+        let (mut bits, mut undecided) = (0u64, 0u64);
         let mut eval_lane = |lane: usize| {
             let s = tok_offsets[lane];
             let e = tok_offsets[lane + 1];
-            if s < e {
+            let (acc, und) = if s < e {
                 if USE_CLASSIFY {
                     let idx = if PROBE_LAST { e - 1 } else { s };
-                    let (acc, und) = classify(read_sym_tok::<IS_U8>(stream, idx));
-                    bits |= acc << lane;
-                    undecided |= und << lane;
+                    classify(read_sym_tok::<IS_U8>(stream, idx))
                 } else {
-                    undecided |= 1u64 << lane;
+                    (0, 1)
                 }
-            } else if TRACK_ZERO {
-                zero_mask |= 1u64 << lane;
-            }
+            } else {
+                (0, u64::from(TRACK_ZERO))
+            };
+            bits |= acc << lane;
+            undecided |= und << lane;
         };
         if USE_CLASSIFY && cand == u64::MAX {
             for lane in 0..PACKED_GROUP_SIZE {
@@ -952,10 +950,49 @@ pub(super) fn scan_symbol_verdicts_core<
                 eval_lane(lane);
             }
         }
-        if (undecided | zero_mask) != 0 {
-            bits |= resolve(g, undecided, zero_mask, &rlen_buf, &tok_offsets);
+        if undecided != 0 {
+            bits |= resolve(g, undecided, &rlen_buf, &tok_offsets);
         }
         *out_word = bits;
+    }
+}
+
+#[inline]
+fn dispatch_symbol_verdict_table<const PROBE_LAST: bool, const TRACK_ZERO: bool>(
+    scan: FramedScan<'_>,
+    (table, sym_view): (&SymbolTable, SymbolPayloadView<'_>),
+    len_filter: LenFilter<'_>,
+    vbuf: &[Verdict],
+    out: &mut [u64],
+    resolve: impl FnMut(usize, u64, &[u32; PACKED_GROUP_SIZE], &[usize; PACKED_GROUP_SIZE + 1]) -> u64,
+) {
+    match table.width() {
+        SymbolWidth::U8 => {
+            let v256 = vbuf
+                .first_chunk::<256>()
+                .expect("U8 verdict buffer has 256 slots");
+            scan_symbol_verdicts_core::<true, PROBE_LAST, true, TRACK_ZERO>(
+                scan,
+                sym_view,
+                len_filter,
+                out,
+                |tok| v256[tok & 0xFF].accept_undecided_bits(),
+                resolve,
+            );
+        }
+        SymbolWidth::U12 => {
+            let v4096 = vbuf
+                .first_chunk::<{ crate::codecs::symbol::SYMBOLS_MAX }>()
+                .expect("U12 verdict buffer has SYMBOLS_MAX slots");
+            scan_symbol_verdicts_core::<false, PROBE_LAST, true, TRACK_ZERO>(
+                scan,
+                sym_view,
+                len_filter,
+                out,
+                |tok| v4096[tok & (crate::codecs::symbol::SYMBOLS_MAX - 1)].accept_undecided_bits(),
+                resolve,
+            );
+        }
     }
 }
 
@@ -966,13 +1003,7 @@ fn dispatch_symbol_verdicts<const PROBE_LAST: bool, const TRACK_ZERO: bool>(
     (len_filter, use_classify): (LenFilter<'_>, bool),
     out: &mut [u64],
     classify: impl FnMut(usize) -> (u64, u64),
-    resolve: impl FnMut(
-        usize,
-        u64,
-        u64,
-        &[u32; PACKED_GROUP_SIZE],
-        &[usize; PACKED_GROUP_SIZE + 1],
-    ) -> u64,
+    resolve: impl FnMut(usize, u64, &[u32; PACKED_GROUP_SIZE], &[usize; PACKED_GROUP_SIZE + 1]) -> u64,
 ) {
     if !use_classify {
         scan_symbol_verdicts_core::<true, PROBE_LAST, false, TRACK_ZERO>(

@@ -120,7 +120,7 @@ impl FramedScan<'_> {
                             t.build_eq_verdicts(body_target, IGNORE_ASCII_CASE, v)
                         };
                     },
-                    |t, s, _, und, _, _, offs| {
+                    |t, s, _, und, _, offs| {
                         resolve_undecided_lanes(und, offs, |_, toks| {
                             if IS_PREFIX {
                                 t.early_exit_cmp_lcp::<IGNORE_ASCII_CASE, true>(
@@ -256,7 +256,7 @@ impl FramedScan<'_> {
                         |t, v| {
                             let _ = t.build_suffix_verdicts(suffix, IGNORE_ASCII_CASE, v);
                         },
-                        |t, s, _, und, _, _, offs| {
+                        |t, s, _, und, _, offs| {
                             resolve_undecided_lanes(und, offs, |_, toks| {
                                 t.early_exit_ends_with_status::<IGNORE_ASCII_CASE>(s, toks, suffix)
                                     == crate::codecs::symbol::SuffixMatch::Match

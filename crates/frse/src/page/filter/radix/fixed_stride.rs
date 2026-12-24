@@ -477,7 +477,7 @@ pub(super) fn scan_fixed_stride_skeleton_u128(
                 (load64(r, off) & m0) == e0
             });
         } else {
-            scan_fixed_stride_groups_core::<16, true>(scan, ctx, 16, out, |r| {
+            scan_fixed_stride_groups_core::<16, false>(scan, ctx, 16, out, |r| {
                 (load128(r) & p0.0) == p0.1
             });
         }

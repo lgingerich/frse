@@ -298,12 +298,39 @@ impl SymbolTable {
         ignore_ascii_case: bool,
         buffer: &'v mut Vec<Verdict>,
     ) -> &'v [Verdict] {
-        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
-            if ignore_ascii_case {
-                eval_suffix_ends_with::<true>(phrase, false, suffix)
-            } else {
-                eval_suffix_ends_with::<false>(phrase, false, suffix)
+        if !ignore_ascii_case && !suffix.is_empty() {
+            buffer.clear();
+            buffer.resize(self.table_capacity(), Verdict::Reject);
+            let slen = suffix.len();
+            let tail_len = slen.min(PHRASE_BYTES);
+            let mut tail_buf = [0u8; PHRASE_BYTES];
+            tail_buf[PHRASE_BYTES - tail_len..].copy_from_slice(&suffix[slen - tail_len..]);
+            let suffix_tail = u128::from_be_bytes(tail_buf);
+            let body_count = usize::from(self.body_count);
+            for (sym, slot) in buffer.iter_mut().enumerate().take(body_count) {
+                let (raw_be, len) = self.phrase_be(sym);
+                if len == 0 {
+                    continue;
+                }
+                let phrase_tail = raw_be >> (8 * (PHRASE_BYTES - len));
+                let check = len.min(slen);
+                let mask = u128::MAX >> (8 * (PHRASE_BYTES - check));
+                *slot = if ((phrase_tail ^ suffix_tail) & mask) != 0 {
+                    Verdict::Reject
+                } else if len >= slen {
+                    Verdict::Accept
+                } else {
+                    Verdict::Undecided
+                };
             }
+            for pi in 0..usize::from(self.prefix_count) {
+                buffer[body_count + pi] =
+                    eval_suffix_ends_with::<false>(self.long_prefix(pi), false, suffix);
+            }
+            return buffer;
+        }
+        self.fill_per_symbol(buffer, Verdict::Reject, |phrase| {
+            eval_suffix_ends_with::<true>(phrase, false, suffix)
         })
     }
 
@@ -525,17 +552,13 @@ impl SymbolTable {
         let state_mask = accept_bit - 1;
         let mut any_start_symbol = false;
         let mut pos_counts = [0u16; NFA_PATTERN_LEN_MAX];
-        let mut pos_weights = [0u32; NFA_PATTERN_LEN_MAX];
+        let mut pos_len1 = [0u16; NFA_PATTERN_LEN_MAX];
         let mut active_covers = [(0u16, 0u16); 4096];
         let mut active_count = 0usize;
         for symbol_index in 0..symbol_count {
-            let (mask, start_flag) = build_symbol_nfa_entry(
-                self.any_phrase(symbol_index),
-                &char_mask,
-                pattern_len,
-                accept_bit,
-                state_mask,
-            );
+            let phrase = self.any_phrase(symbol_index);
+            let (mask, start_flag) =
+                build_symbol_nfa_entry(phrase, &char_mask, pattern_len, accept_bit, state_mask);
             out.nfa_masks[symbol_index] = mask;
             out.start_flags[symbol_index] = start_flag;
             if mask != 0 {
@@ -543,11 +566,11 @@ impl SymbolTable {
                 let mut cm = nfa_cover_mask(mask, pattern_len);
                 active_covers[active_count] = (narrow(symbol_index), cm);
                 active_count += 1;
-                let w = ZIPF_WEIGHT_LUT[symbol_index >> 6];
+                let is_single = u16::from(phrase.len() == 1);
                 while cm != 0 {
                     let bit = cm.trailing_zeros() as usize;
                     pos_counts[bit] += 1;
-                    pos_weights[bit] = pos_weights[bit].saturating_add(w);
+                    pos_len1[bit] += is_single;
                     cm &= cm - 1;
                 }
             }
@@ -558,24 +581,11 @@ impl SymbolTable {
         populate_nfa_anchors(
             out,
             &active_covers[..active_count],
-            (&pos_counts[..pattern_len], &pos_weights[..pattern_len]),
+            (&pos_counts[..pattern_len], &pos_len1[..pattern_len]),
             (any_start_symbol, self.width == SymbolWidth::U8),
         );
     }
 }
-
-/// Precomputed Zipf-rank weights `8192 / (bucket * 64 + 16)` for `symbol_index >> 6` (`0..64`,
-/// covering all `0..4096` `U12` symbols) so anchor selection avoids hot low-index symbols.
-const ZIPF_WEIGHT_LUT: [u32; 64] = {
-    let mut lut = [0u32; 64];
-    let mut i = 0u32;
-    while i < 64 {
-        lut[i as usize] = 8192 / (i * 64 + 16);
-        i += 1;
-    }
-    lut
-};
-const _: () = assert!(ZIPF_WEIGHT_LUT[63] >= 1);
 
 fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
     let mut char_mask = [0u32; 256];
@@ -590,19 +600,19 @@ fn build_nfa_char_mask(pattern: &[u8], ignore_ascii_case: bool) -> [u32; 256] {
     char_mask
 }
 
-/// Select the rarest pattern byte position across the dictionary (Zipf-weighted within each SIMD
-/// anchor tier so hot low-index symbols never trigger frequent `verify_anchor` probes) and mark
-/// `ANCHOR_FLAG` in `start_flags`.
+/// Select the rarest pattern byte position across the dictionary (fewest covering anchor symbols
+/// within each SIMD tier, breaking ties against 1-byte fallback symbols which occur most often in
+/// the stream) and mark `ANCHOR_FLAG` in `start_flags`.
 fn populate_nfa_anchors(
     out: &mut NfaFilter,
     active_covers: &[(u16, u16)],
-    (pos_counts, pos_weights): (&[u16], &[u32]),
+    (pos_counts, pos_len1): (&[u16], &[u16]),
     (any_start_symbol, is_u8): (bool, bool),
 ) {
     let mut anchor_pos = 0usize;
     let mut min_count = u16::MAX;
-    let mut best_key = (u8::MAX, u32::MAX, u16::MAX);
-    for (k, (&count, &weight)) in pos_counts.iter().zip(pos_weights).enumerate() {
+    let mut best_key = (u8::MAX, u16::MAX, u16::MAX);
+    for (k, (&count, &len1)) in pos_counts.iter().zip(pos_len1).enumerate() {
         if count == 0 {
             min_count = 0;
             anchor_pos = k;
@@ -615,7 +625,7 @@ fn populate_nfa_anchors(
         } else {
             2u8
         };
-        let key = (tier, weight, count);
+        let key = (tier, count, len1);
         if key < best_key {
             best_key = key;
             min_count = count;
