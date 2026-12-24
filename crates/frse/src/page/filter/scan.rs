@@ -34,6 +34,7 @@ pub(super) struct QueryScratch {
     pub(super) between_verdicts: Cell<Vec<BetweenVerdict>>,
     pub(super) like_cand: Cell<Vec<u64>>,
     pub(super) like_scratch: Cell<Vec<u64>>,
+    pub(super) nfa_cand: Cell<Vec<u64>>,
     pub(super) dict_hits: Cell<Vec<u64>>,
     pub(super) fallback_bufs: Cell<Option<super::fallback::FallbackBuffers>>,
 }
@@ -49,6 +50,7 @@ impl QueryScratch {
             between_verdicts: Cell::new(Vec::new()),
             like_cand: Cell::new(Vec::new()),
             like_scratch: Cell::new(Vec::new()),
+            nfa_cand: Cell::new(Vec::new()),
             dict_hits: Cell::new(Vec::new()),
             fallback_bufs: Cell::new(None),
         }

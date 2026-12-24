@@ -21,36 +21,27 @@ const fn head_slot_index(entry: u64) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]]) - 1
 }
 
-/// Result of probing a row's leading bytes in the compact L1d head table.
-pub(super) enum HeadProbe<'a> {
-    /// No needle matches this head hash (exact reject).
-    Miss,
-    /// Exactly one needle hashed to this slot; caller verifies only that needle.
-    Unique(&'a [u8]),
-    /// Multiple needles share this head slot (or head table disabled); fall back to full set lookup.
-    Multi,
-}
-
 #[inline]
 #[must_use]
 fn fast_hash_bytes<const IGNORE_ASCII_CASE: bool>(bytes: &[u8]) -> u64 {
     let mut h = (bytes.len() as u64).wrapping_mul(HASH_K);
+    let step = |acc: u64, raw: [u8; 8]| {
+        let w = u64::from_le_bytes(raw);
+        let w = if IGNORE_ASCII_CASE {
+            ascii_lower_word(w)
+        } else {
+            w
+        };
+        (acc.rotate_left(5) ^ w).wrapping_mul(HASH_K)
+    };
     let (chunks, tail) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let mut w = u64::from_le_bytes(*chunk);
-        if IGNORE_ASCII_CASE {
-            w = ascii_lower_word(w);
-        }
-        h = (h.rotate_left(5) ^ w).wrapping_mul(HASH_K);
+    for &chunk in chunks {
+        h = step(h, chunk);
     }
     if !tail.is_empty() {
         let mut buf = [0u8; 8];
         buf[..tail.len()].copy_from_slice(tail);
-        let mut w = u64::from_le_bytes(buf);
-        if IGNORE_ASCII_CASE {
-            w = ascii_lower_word(w);
-        }
-        h = (h.rotate_left(5) ^ w).wrapping_mul(HASH_K);
+        h = step(h, buf);
     }
     mix64(h)
 }
@@ -64,20 +55,15 @@ const fn mix64(mut x: u64) -> u64 {
 
 #[inline(always)]
 fn hash_head16_len<const IGNORE_ASCII_CASE: bool>(bytes: &[u8], full_len: u32) -> u64 {
-    let (mut lo, mut hi) = if let Some(chunk) = bytes.first_chunk::<16>() {
-        let (lo_b, hi_b) = chunk.split_at(8);
-        (
-            u64::from_le_bytes(*lo_b.first_chunk::<8>().expect("8-byte half")),
-            u64::from_le_bytes(*hi_b.first_chunk::<8>().expect("8-byte half")),
-        )
+    let raw = if let Some(&chunk) = bytes.first_chunk::<16>() {
+        chunk
     } else {
         let mut buf = [0u8; 16];
         buf[..bytes.len()].copy_from_slice(bytes);
-        (
-            u64::from_le_bytes(*buf[..8].first_chunk::<8>().expect("8-byte half")),
-            u64::from_le_bytes(*buf[8..].first_chunk::<8>().expect("8-byte half")),
-        )
+        buf
     };
+    let [lo_b, hi_b] = *raw.as_chunks::<8>().0.first_chunk::<2>().expect("16 = 2x8");
+    let (mut lo, mut hi) = (u64::from_le_bytes(lo_b), u64::from_le_bytes(hi_b));
     if IGNORE_ASCII_CASE {
         lo = ascii_lower_word(lo);
         hi = ascii_lower_word(hi);
@@ -98,50 +84,6 @@ impl NeedleSlot {
         index: EMPTY_SLOT_INDEX,
         len: 0,
     };
-
-    #[inline(always)]
-    fn insert(
-        slots: &mut [Self],
-        mask: u64,
-        (hash, index, len): (u64, u32, u32),
-        mut is_dup: impl FnMut(usize) -> bool,
-    ) {
-        let mask_usize = u64_to_usize(mask);
-        let mut pos = u64_to_usize(hash) & mask_usize;
-        loop {
-            let slot = slots[pos];
-            if slot.index == EMPTY_SLOT_INDEX {
-                slots[pos] = Self { hash, index, len };
-                return;
-            }
-            if slot.hash == hash && slot.len == len && is_dup(slot.index as usize) {
-                return;
-            }
-            pos = (pos + 1) & mask_usize;
-        }
-    }
-
-    #[inline(always)]
-    fn probe(
-        slots: &[Self],
-        mask: u64,
-        hash: u64,
-        len: u32,
-        mut matches_entry: impl FnMut(usize) -> bool,
-    ) -> bool {
-        let mask_usize = u64_to_usize(mask);
-        let mut pos = u64_to_usize(hash) & mask_usize;
-        loop {
-            let slot = slots[pos];
-            if slot.index == EMPTY_SLOT_INDEX {
-                return false;
-            }
-            if slot.hash == hash && slot.len == len && matches_entry(slot.index as usize) {
-                return true;
-            }
-            pos = (pos + 1) & mask_usize;
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -195,19 +137,59 @@ impl NeedleHashCore {
         let (slots, mask) = if (NEEDLE_HASH_SET_MIN..HEAD_MAX_NEEDLES).contains(&count) {
             let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
             let mask = (cap - 1) as u64;
+            let mask_usize = cap - 1;
             let mut slots = vec![NeedleSlot::EMPTY; cap];
             for idx in 0..count {
                 let s = bytes_at(idx);
-                let (hash, len_u32) = hash_and_len(idx, s);
-                NeedleSlot::insert(&mut slots, mask, (hash, narrow(idx), len_u32), |i| {
-                    is_dup(i, s)
-                });
+                let (hash, len) = hash_and_len(idx, s);
+                let mut pos = u64_to_usize(hash) & mask_usize;
+                loop {
+                    let slot = slots[pos];
+                    if slot.index == EMPTY_SLOT_INDEX {
+                        slots[pos] = NeedleSlot {
+                            hash,
+                            index: narrow(idx),
+                            len,
+                        };
+                        break;
+                    }
+                    if slot.hash == hash && slot.len == len && is_dup(slot.index as usize, s) {
+                        break;
+                    }
+                    pos = (pos + 1) & mask_usize;
+                }
             }
             (slots, mask)
         } else {
             (Vec::new(), 0)
         };
         Self { slots, mask, lens }
+    }
+
+    #[inline(always)]
+    fn contains(
+        &self,
+        count: usize,
+        hash: impl FnOnce() -> u64,
+        len: u32,
+        mut matches_entry: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if self.slots.is_empty() {
+            return (0..count).any(matches_entry);
+        }
+        let h = hash();
+        let mask_usize = u64_to_usize(self.mask);
+        let mut pos = u64_to_usize(h) & mask_usize;
+        loop {
+            let slot = self.slots[pos];
+            if slot.index == EMPTY_SLOT_INDEX {
+                return false;
+            }
+            if slot.hash == h && slot.len == len && matches_entry(slot.index as usize) {
+                return true;
+            }
+            pos = (pos + 1) & mask_usize;
+        }
     }
 }
 
@@ -291,22 +273,34 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
         self.core.lens.may_match(len)
     }
 
-    /// 16-byte prefix probe returning `Miss`, the `Unique` needle sharing this head slot,
-    /// or `Multi` when multiple needles collide in this slot.
+    /// Probe the 16-byte head table on `head` (`head.len() == full_len.min(16)`): rejects misses
+    /// in `O(1)`, and when `full_len > 16` calls `verify_long(Some(unique_needle))` on a unique
+    /// slot hit or `verify_long(None)` on a multi-needle collision.
     #[inline(always)]
-    #[must_use]
-    pub(super) fn probe_head16(&self, prefix16: &[u8], full_len: u32) -> HeadProbe<'a> {
-        if self.head_slots.is_empty() {
-            return HeadProbe::Multi;
+    pub(super) fn verify_head16(
+        &self,
+        head: &[u8],
+        full_len: u32,
+        verify_long: impl FnOnce(Option<&'a [u8]>) -> bool,
+    ) -> bool {
+        let flen = full_len as usize;
+        if !self.head_slots.is_empty() {
+            let h = hash_head16_len::<IGNORE_ASCII_CASE>(head, full_len);
+            let entry = self.head_slots[u64_to_usize(h & self.head_mask)];
+            if ((entry ^ h) >> 32) == 0 && entry != HEAD_EMPTY {
+                let bn = self.needles[head_slot_index(entry) as usize];
+                return bn.len() == flen
+                    && slices_eq_case::<IGNORE_ASCII_CASE>(head, &bn[..head.len()])
+                    && (flen <= 16 || verify_long(Some(bn)));
+            }
+            if entry != HEAD_MULTI {
+                return false;
+            }
         }
-        let h = hash_head16_len::<IGNORE_ASCII_CASE>(prefix16, full_len);
-        let entry = self.head_slots[u64_to_usize(h & self.head_mask)];
-        if ((entry ^ h) >> 32) == 0 && entry != HEAD_EMPTY {
-            HeadProbe::Unique(self.needles[head_slot_index(entry) as usize])
-        } else if entry == HEAD_MULTI {
-            HeadProbe::Multi
+        if flen <= 16 {
+            self.contains_after_prefilter(head)
         } else {
-            HeadProbe::Miss
+            verify_long(None)
         }
     }
 
@@ -317,30 +311,30 @@ impl<'a, const IGNORE_ASCII_CASE: bool> NeedleSet<'a, IGNORE_ASCII_CASE> {
             return false;
         }
         if let Ok(clen) = u32::try_from(candidate.len()) {
-            match self.probe_head16(candidate, clen) {
-                HeadProbe::Miss => return false,
-                HeadProbe::Unique(bn) => {
-                    return bn.len() == candidate.len()
-                        && slices_eq_case::<IGNORE_ASCII_CASE>(candidate, bn);
-                }
-                HeadProbe::Multi => {}
-            }
+            return self.verify_head16(
+                &candidate[..candidate.len().min(16)],
+                clen,
+                |uniq| match uniq {
+                    Some(bn) => slices_eq_case::<IGNORE_ASCII_CASE>(candidate, bn),
+                    None => self.contains_after_prefilter(candidate),
+                },
+            );
         }
         self.contains_after_prefilter(candidate)
     }
 
     #[inline(never)]
     pub(super) fn contains_after_prefilter(&self, candidate: &[u8]) -> bool {
-        if self.core.slots.is_empty() {
-            return self.needles.iter().any(|&n| {
-                n.len() == candidate.len() && slices_eq_case::<IGNORE_ASCII_CASE>(candidate, n)
-            });
-        }
-        let hash = fast_hash_bytes::<IGNORE_ASCII_CASE>(candidate);
         let clen = u32::try_from(candidate.len()).unwrap_or(u32::MAX);
-        NeedleSlot::probe(&self.core.slots, self.core.mask, hash, clen, |i| {
-            slices_eq_case::<IGNORE_ASCII_CASE>(self.needles[i], candidate)
-        })
+        self.core.contains(
+            self.needles.len(),
+            || fast_hash_bytes::<IGNORE_ASCII_CASE>(candidate),
+            clen,
+            |i| {
+                let n = self.needles[i];
+                n.len() == candidate.len() && slices_eq_case::<IGNORE_ASCII_CASE>(n, candidate)
+            },
+        )
     }
 }
 
@@ -419,6 +413,12 @@ impl PackedNeedleSet {
 
     #[inline(always)]
     #[must_use]
+    pub(super) const fn has_bloom(&self) -> bool {
+        !self.bloom.is_empty()
+    }
+
+    #[inline(always)]
+    #[must_use]
     pub(super) fn min_rlen(&self) -> usize {
         u64_to_usize(self.core.lens.min)
     }
@@ -437,6 +437,14 @@ impl PackedNeedleSet {
 
     #[inline(always)]
     #[must_use]
+    pub(super) fn contains_bloom_8(&self, rlen: u32, packed: &[u8]) -> bool {
+        let head = u64::from_le_bytes(*packed.first_chunk::<8>().expect("step >= 8"));
+        bloom_may_hit(&self.bloom, self.bloom_mask, head)
+            && self.contains_after_prefilter(rlen, packed)
+    }
+
+    #[inline(always)]
+    #[must_use]
     pub(super) fn contains_known_len(&self, rlen: u32, packed: &[u8]) -> bool {
         if !self.bloom.is_empty() {
             let Some(head) = packed.first_chunk::<8>() else {
@@ -449,49 +457,15 @@ impl PackedNeedleSet {
         self.contains_after_prefilter(rlen, packed)
     }
 
-    #[inline]
-    #[must_use]
-    pub(super) fn scan_const_stride_64(
-        &self,
-        const_len: u32,
-        group_bytes: &[u8],
-        step: usize,
-    ) -> u64 {
-        let mut bits = 0u64;
-        if !self.bloom.is_empty() && step >= 8 {
-            let (words, mask) = (self.bloom.as_slice(), self.bloom_mask);
-            for (lane, chunk) in group_bytes.chunks_exact(step).enumerate() {
-                let w = u64::from_le_bytes(*chunk.first_chunk::<8>().expect("step >= 8"));
-                if bloom_may_hit(words, mask, w) && self.contains_after_prefilter(const_len, chunk)
-                {
-                    bits |= 1u64 << lane;
-                }
-            }
-        } else {
-            for (lane, chunk) in group_bytes.chunks_exact(step).enumerate() {
-                if self.contains_known_len(const_len, chunk) {
-                    bits |= 1u64 << lane;
-                }
-            }
-        }
-        bits
-    }
-
     #[inline(never)]
     fn contains_after_prefilter(&self, rlen: u32, packed: &[u8]) -> bool {
-        if self.core.slots.is_empty() {
-            return self.entries.iter().any(|&(s, e, erlen)| {
-                erlen == rlen && &self.buf[s as usize..e as usize] == packed
-            });
-        }
-        NeedleSlot::probe(
-            &self.core.slots,
-            self.core.mask,
-            Self::packed_hash(packed, rlen),
+        self.core.contains(
+            self.entries.len(),
+            || Self::packed_hash(packed, rlen),
             rlen,
             |i| {
-                let (s, e, _) = self.entries[i];
-                &self.buf[s as usize..e as usize] == packed
+                let (s, e, erlen) = self.entries[i];
+                erlen == rlen && &self.buf[s as usize..e as usize] == packed
             },
         )
     }

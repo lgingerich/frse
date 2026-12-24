@@ -9,6 +9,7 @@ mod fixed_stride;
 
 pub(in crate::page::filter) use contains::can_use_direct_radix_contains;
 use contains::unpack_direct_radix_res_lens;
+pub(in crate::page::filter) use fixed_stride::scan_fixed_stride_groups_with;
 use fixed_stride::{scan_fixed_stride_eq_groups, scan_fixed_stride_probe_groups};
 
 use std::ops::Bound;

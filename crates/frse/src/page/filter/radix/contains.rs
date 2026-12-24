@@ -13,7 +13,7 @@ use crate::codecs::radix::{
 };
 use crate::errors::FrseError;
 use crate::page::filter::scan::{
-    FramedScan, LenRange, has_prefix_needle_overlap, with_query_scratch,
+    FramedScan, LenRange, eval_lanes, has_prefix_needle_overlap, with_query_scratch,
 };
 use crate::page::repr::{ParsedRadixMeta, RadixGroupCtx};
 use crate::util::bytes::PreparedSubstring;
@@ -208,59 +208,93 @@ impl FramedScan<'_> {
         let mut res_lens = [0u32; PACKED_GROUP_SIZE];
         let mut spans = [(0u32, 0u32); PACKED_GROUP_SIZE];
         for (g, out_word) in self.groups(out) {
-            let mut active = self.active_word(g);
+            let active = self.active_word(g);
             if active == 0 {
                 continue;
             }
             let glen = lens.unpack_group(g, &mut rlen_buf);
             let lens_ref =
                 unpack_radix_cp_spans(ctx, g, glen, &rlen_buf, &mut res_lens, &mut spans);
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
+            *out_word = eval_lanes(active, |lane| {
                 let rlen = lens_ref[lane];
                 let (ps, pe) = spans[lane];
-                if rlen >= min_res_len
+                rlen >= min_res_len
                     && ps < pe
                     && check_clean_row(rlen as usize, (ps as usize, pe as usize))
-                {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
+            });
         }
     }
 
-    /// Whole-buffer 64B-unrolled SIMD prefilter over a clean, fixed-stride `Nibble16` payload
-    /// (`needle.len() >= 3`, `selection_mask.is_none()`), avoiding per-row SIMD setup, `ROW_LENS`
-    /// unpacking, and `compute_group_spans`.
+    /// Shared SIMD nibble-contains driver for both `Nibble16` (`IS_SKELETON = false`) and
+    /// delimiter-free `SkeletonNibble16` (`IS_SKELETON = true`): uses `flat_const_len` when clean
+    /// const-stride with `target.len() >= 3` and no selection mask, `fixed_stride` otherwise for
+    /// const-len, or `scan_direct_radix_clean_rows` for variable-len.
     #[inline(never)]
-    fn scan_nibble16_flat_const_len<S: Simd>(
+    fn scan_nibble16_simd_contains<const IS_SKELETON: bool>(
         self,
-        simd: S,
-        (ctx, step): (RadixGroupCtx<'_>, usize),
-        needle_simd: &NibbleNeedleSimd<S>,
-        mut verify_row: impl FnMut(&[u8]) -> bool,
+        (ctx, lens): (RadixGroupCtx<'_>, IndexedPackedU32<'_>),
+        (clean_const, min_len, fixed_row_len): (Option<(usize, usize)>, u32, usize),
+        (alphabet, target): (&crate::codecs::radix::Alphabet16, &[u8]),
+        mut extra_verify: impl FnMut(&[u8]) -> bool,
         out: &mut [u64],
     ) {
-        let Some(flat) = self.flat_const_len_range(ctx, step) else {
-            return;
-        };
-        simd.vectorize(
-            #[inline(always)]
-            || {
-                self.scan_radix_flat_const_len(
-                    flat,
-                    step,
-                    #[inline(always)]
-                    |rem| needle_simd.find_candidate_byte(simd, rem),
-                    #[inline(always)]
-                    |payload, span| verify_row(&payload[span]),
-                    out,
-                );
-            },
-        );
+        dispatch!(simd_level(), simd => {
+            let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
+            if let Some((res_len, step)) = clean_const {
+                let row_len = if IS_SKELETON { fixed_row_len } else { res_len };
+                if target.len() >= 3 && self.scope.selection_mask.is_none() {
+                    if let Some(flat) = self.flat_const_len_range(ctx, step) {
+                        simd.vectorize(
+                            #[inline(always)]
+                            || {
+                                self.scan_radix_flat_const_len(
+                                    flat,
+                                    step,
+                                    #[inline(always)]
+                                    |rem| needle_simd.find_candidate_byte(simd, rem),
+                                    #[inline(always)]
+                                    |payload, span| {
+                                        let row = &payload[span];
+                                        if IS_SKELETON {
+                                            extra_verify(row)
+                                        } else {
+                                            needle_simd.verify_row(
+                                                simd, row, row_len, target, alphabet,
+                                            )
+                                        }
+                                    },
+                                    out,
+                                );
+                            },
+                        );
+                    }
+                } else {
+                    scan_fixed_stride_groups_with_simd(simd, self, ctx, step, out, |row| {
+                        nibble16_compressed_contains_simd(
+                            simd,
+                            row,
+                            row_len,
+                            target,
+                            alphabet,
+                            &needle_simd,
+                        ) && (!IS_SKELETON || extra_verify(row))
+                    });
+                }
+                return;
+            }
+            self.scan_direct_radix_clean_rows(ctx, lens, min_len, out, |rlen, (ps, pe)| {
+                let packed = &ctx.radix_view.payload[ps..pe];
+                let row_len = if IS_SKELETON { fixed_row_len } else { rlen };
+                nibble16_compressed_contains_simd(
+                    simd,
+                    packed,
+                    row_len,
+                    target,
+                    alphabet,
+                    &needle_simd,
+                ) && (!IS_SKELETON || extra_verify(packed))
+            });
+        });
     }
 
     fn filter_contains_direct_nibble16<const IGNORE_ASCII_CASE: bool>(
@@ -276,55 +310,22 @@ impl FramedScan<'_> {
         };
         let clean_const = clean_radix_const_res_len(ctx, lens);
         let mut folded = Vec::new();
-        if let Some(target) =
+        let Some(target) =
             fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded)
-        {
-            if let Some((res_len, step)) = clean_const {
-                if res_len < target.len() {
-                    return true;
-                }
-                dispatch!(simd_level(), simd => {
-                    let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
-                    if target.len() >= 3 && self.scope.selection_mask.is_none() {
-                        self.scan_nibble16_flat_const_len(
-                            simd,
-                            (ctx, step),
-                            &needle_simd,
-                            |row| needle_simd.verify_row(simd, row, res_len, target, alphabet),
-                            out,
-                        );
-                    } else {
-                        scan_fixed_stride_groups_with_simd(simd, self, ctx, step, out, |row| {
-                            nibble16_compressed_contains_simd(
-                                simd,
-                                row,
-                                res_len,
-                                target,
-                                alphabet,
-                                &needle_simd,
-                            )
-                        });
-                    }
-                });
-                return true;
-            }
-            dispatch!(simd_level(), simd => {
-                let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
-                self.scan_direct_radix_clean_rows(ctx, lens, min_len, out, |rlen, (ps, pe)| {
-                    nibble16_compressed_contains_simd(
-                        simd,
-                        &ctx.radix_view.payload[ps..pe],
-                        rlen,
-                        target,
-                        alphabet,
-                        &needle_simd,
-                    )
-                });
-            });
-            true
-        } else {
-            !(IGNORE_ASCII_CASE && alphabet_covers_ci(alphabet, needle))
+        else {
+            return !(IGNORE_ASCII_CASE && alphabet_covers_ci(alphabet, needle));
+        };
+        if clean_const.is_some_and(|(res_len, _)| res_len < target.len()) {
+            return true;
         }
+        self.scan_nibble16_simd_contains::<false>(
+            (ctx, lens),
+            (clean_const, min_len, 0),
+            (alphabet, target),
+            |_| true,
+            out,
+        );
+        true
     }
 
     /// Whole-buffer 64B-unrolled 4-phase packed-byte SIMD prefilter over clean, fixed-stride
@@ -509,71 +510,16 @@ impl FramedScan<'_> {
         lens: IndexedPackedU32<'_>,
         out: &mut [u64],
     ) {
-        let cp_len = ctx.cp_len() as usize;
+        let cp_len = ctx.cp_len();
         let mut rlen_buf = [0u32; PACKED_GROUP_SIZE];
         for (g, out_word) in self.groups(out) {
-            let mut active = self.active_word(g);
+            let active = self.active_word(g) & !ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
             if active == 0 {
                 continue;
             }
             let _ = lens.unpack_group(g, &mut rlen_buf);
-            active &= !ctx.exceptions.map_or(0u64, |ex| ex.group_mask(g));
-            let mut bits = 0u64;
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
-                if (rlen_buf[lane] as usize) > cp_len {
-                    bits |= 1u64 << lane;
-                }
-            }
-            *out_word = bits;
+            *out_word = eval_lanes(active, |lane| rlen_buf[lane] > cp_len);
         }
-    }
-
-    fn scan_direct_skeleton_const_len(
-        self,
-        ctx: RadixGroupCtx<'_>,
-        (step, var_len): (usize, usize),
-        (alphabet, plan, simd_needle): (
-            &crate::codecs::radix::Alphabet16,
-            &SkeletonContainsPlan,
-            Option<&[u8]>,
-        ),
-        out: &mut [u64],
-    ) {
-        if let Some(target) = simd_needle {
-            dispatch!(simd_level(), simd => {
-                let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
-                if target.len() >= 3 && self.scope.selection_mask.is_none() {
-                    self.scan_nibble16_flat_const_len(
-                        simd,
-                        (ctx, step),
-                        &needle_simd,
-                        |row| plan.matches_packed(row),
-                        out,
-                    );
-                } else {
-                    scan_fixed_stride_groups_with::<0>(self, ctx, step, out, |row| {
-                        nibble16_compressed_contains_simd(
-                            simd,
-                            row,
-                            var_len,
-                            target,
-                            alphabet,
-                            &needle_simd,
-                        ) && plan.matches_packed(row)
-                    });
-                }
-            });
-            return;
-        }
-        if step == 16
-            && let Some(pairs) = plan.exact_u128_pairs()
-        {
-            scan_fixed_stride_skeleton_u128(self, ctx, pairs, out);
-            return;
-        }
-        scan_fixed_stride_groups_with::<0>(self, ctx, step, out, |row| plan.matches_packed(row));
     }
 
     fn filter_contains_direct_skeleton<const IGNORE_ASCII_CASE: bool>(
@@ -607,41 +553,35 @@ impl FramedScan<'_> {
         let mut folded = Vec::new();
         // When `> 4` template alignments exist (short delimiter-free needle), a single SIMD
         // nibble scan over the packed payload beats looping over `> 4` per-alignment checks.
-        let simd_needle: Option<&[u8]> = if !has_delim && plan.alignment_count() > 4 {
-            fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded)
-        } else {
-            None
-        };
-        let var_len = usize::from(skeleton.variable_len());
-        if let Some((_, step)) = clean_const {
-            self.scan_direct_skeleton_const_len(
-                ctx,
-                (step, var_len),
-                (alphabet, &plan, simd_needle),
+        if !has_delim
+            && plan.alignment_count() > 4
+            && let Some(target) =
+                fold_alphabet_needle::<16, IGNORE_ASCII_CASE>(alphabet, needle, &mut folded)
+        {
+            self.scan_nibble16_simd_contains::<true>(
+                (ctx, lens),
+                (clean_const, 0, usize::from(skeleton.variable_len())),
+                (alphabet, target),
+                |row| plan.matches_packed(row),
                 out,
             );
             return;
         }
-        if let Some(target) = simd_needle {
-            dispatch!(simd_level(), simd => {
-                let needle_simd = NibbleNeedleSimd::prepare(simd, target, alphabet);
-                self.scan_direct_radix_clean_rows(ctx, lens, 0, out, |_, (ps, pe)| {
-                    let packed = &ctx.radix_view.payload[ps..pe];
-                    nibble16_compressed_contains_simd(
-                        simd,
-                        packed,
-                        var_len,
-                        target,
-                        alphabet,
-                        &needle_simd,
-                    ) && plan.matches_packed(packed)
+        if let Some((_, step)) = clean_const {
+            if step == 16
+                && let Some(pairs) = plan.exact_u128_pairs()
+            {
+                scan_fixed_stride_skeleton_u128(self, ctx, pairs, out);
+            } else {
+                scan_fixed_stride_groups_with::<0>(self, ctx, step, out, |r| {
+                    plan.matches_packed(r)
                 });
-            });
-        } else {
-            self.scan_direct_radix_clean_rows(ctx, lens, 0, out, |_, (ps, pe)| {
-                plan.matches_packed(&ctx.radix_view.payload[ps..pe])
-            });
+            }
+            return;
         }
+        self.scan_direct_radix_clean_rows(ctx, lens, 0, out, |_, (ps, pe)| {
+            plan.matches_packed(&ctx.radix_view.payload[ps..pe])
+        });
     }
 
     fn filter_contains_direct_radix_clean<const IGNORE_ASCII_CASE: bool>(

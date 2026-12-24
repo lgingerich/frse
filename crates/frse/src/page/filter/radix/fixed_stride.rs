@@ -1,6 +1,6 @@
 use crate::codecs::Verdict;
 use crate::codecs::radix::RadixByteProbe;
-use crate::page::filter::scan::FramedScan;
+use crate::page::filter::scan::{FramedScan, eval_lanes};
 use crate::page::repr::{PageValidity, RadixGroupCtx};
 use crate::util::bytes::fast_slice_eq;
 use crate::util::indexed_packed::IndexedPackedU32;
@@ -17,13 +17,13 @@ fn scan_fixed_stride_groups_with_inner<const FIXED_STEP: usize>(
     let step = if FIXED_STEP > 0 { FIXED_STEP } else { step_arg };
     let payload = ctx.radix_view.payload;
     for (g, out_word) in scan.groups(out) {
-        let mut active = scan.active_word(g);
+        let active = scan.active_word(g);
         if active == 0 {
             continue;
         }
         let base = ctx.radix_view.group_packed_offset(g);
-        let mut bits = 0u64;
-        if active == u64::MAX {
+        *out_word = if active == u64::MAX {
+            let mut bits = 0u64;
             let group_slice = &payload[base..base + PACKED_GROUP_SIZE * step];
             if FIXED_STEP == 16 {
                 for (chunk_idx, quad) in group_slice.as_chunks::<64>().0.iter().enumerate() {
@@ -40,22 +40,18 @@ fn scan_fixed_stride_groups_with_inner<const FIXED_STEP: usize>(
                     }
                 }
             }
+            bits
         } else {
-            while active != 0 {
-                let lane = active.trailing_zeros() as usize;
-                active &= active - 1;
+            eval_lanes(active, |lane| {
                 let s = base + lane * step;
-                if pred(&payload[s..s + step]) {
-                    bits |= 1u64 << lane;
-                }
-            }
-        }
-        *out_word = bits;
+                pred(&payload[s..s + step])
+            })
+        };
     }
 }
 
 #[inline(never)]
-pub(super) fn scan_fixed_stride_groups_with<const FIXED_STEP: usize>(
+pub(in crate::page::filter) fn scan_fixed_stride_groups_with<const FIXED_STEP: usize>(
     scan: FramedScan<'_>,
     ctx: RadixGroupCtx<'_>,
     step: usize,
@@ -152,15 +148,11 @@ fn scan_fixed_stride_lut_groups(
                 undecided |= und << lane;
             }
         }
-        while undecided != 0 {
-            let lane = undecided.trailing_zeros() as usize;
-            undecided &= undecided - 1;
-            let s = base + lane * step;
-            if verify_undecided(&payload[s..s + step]) {
-                bits |= 1u64 << lane;
-            }
-        }
-        *out_word = bits;
+        *out_word = bits
+            | eval_lanes(undecided, |lane| {
+                let s = base + lane * step;
+                verify_undecided(&payload[s..s + step])
+            });
     }
 }
 
@@ -254,20 +246,17 @@ pub(super) fn clean_radix_const_res_len(
 }
 
 #[inline]
+const fn split_u128(v: u128) -> (u64, u64) {
+    let b = v.to_le_bytes();
+    (
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+    )
+}
+
+#[inline]
 const fn split_half_u64_pair((mask, exp): (u128, u128)) -> Option<(bool, u64, u64)> {
-    let (m_lo, m_hi) = (mask.to_le_bytes(), exp.to_le_bytes());
-    let lo_m = u64::from_le_bytes([
-        m_lo[0], m_lo[1], m_lo[2], m_lo[3], m_lo[4], m_lo[5], m_lo[6], m_lo[7],
-    ]);
-    let hi_m = u64::from_le_bytes([
-        m_lo[8], m_lo[9], m_lo[10], m_lo[11], m_lo[12], m_lo[13], m_lo[14], m_lo[15],
-    ]);
-    let lo_e = u64::from_le_bytes([
-        m_hi[0], m_hi[1], m_hi[2], m_hi[3], m_hi[4], m_hi[5], m_hi[6], m_hi[7],
-    ]);
-    let hi_e = u64::from_le_bytes([
-        m_hi[8], m_hi[9], m_hi[10], m_hi[11], m_hi[12], m_hi[13], m_hi[14], m_hi[15],
-    ]);
+    let ((lo_m, hi_m), (lo_e, hi_e)) = (split_u128(mask), split_u128(exp));
     if hi_m == 0 && hi_e == 0 {
         Some((false, lo_m, lo_e))
     } else if lo_m == 0 && lo_e == 0 {
