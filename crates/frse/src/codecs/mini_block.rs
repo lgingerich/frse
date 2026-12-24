@@ -123,12 +123,6 @@ const fn rle_group_wire_len(num_runs: usize, width: usize) -> usize {
     1 + num_runs + packed_group_bytes(num_runs, width)
 }
 
-enum GroupPlan {
-    Const(u32),
-    Packed,
-    Rle { num_runs: u8 },
-}
-
 /// Encode `ids` (each `< id_count`) directly into the indexed `MiniBlockIds` wire format:
 /// `[bit_width: u8][flags: u8][0, 0][group_constant][group_offsets][packed_data (+ 8B zero pad)]`.
 ///
@@ -146,21 +140,101 @@ pub(crate) fn encode_mini_block_ids(ids: &[u32], id_count: usize) -> Option<Vec<
         );
         return Some(vec![0u8; INDEXED_HEADER_BYTES]);
     }
-    let (plans, packed_bytes) = plan_groups(ids, id_count, usize::from(bit_width));
-    let padded_packed_len = if packed_bytes == 0 {
+    let width = usize::from(bit_width);
+    let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
+    let mut const_dir = Vec::with_capacity(group_count);
+    let mut off_dir = Vec::with_capacity(group_count);
+    let mut packed_buf = Vec::new();
+    let mut run_ids = [0u32; MINI_BLOCK_ROWS];
+    let mut run_lens = [0u8; MINI_BLOCK_ROWS];
+    for slice in ids.chunks(MINI_BLOCK_ROWS) {
+        let (num_runs, group_max) = collect_group_runs(slice, &mut run_ids, &mut run_lens);
+        assert!(
+            (group_max as usize) < id_count,
+            "every row id indexes the deduplicated anchors"
+        );
+        if num_runs == 1 {
+            const_dir.push(run_ids[0]);
+            off_dir.push(0);
+            continue;
+        }
+        let group_offset = u32::try_from(packed_buf.len()).ok()?;
+        let dense_bytes = packed_group_bytes(slice.len(), width);
+        let rle_bytes = if num_runs < slice.len() {
+            rle_group_wire_len(num_runs, width)
+        } else {
+            usize::MAX
+        };
+        if rle_bytes < dense_bytes {
+            packed_buf.push(narrow(num_runs));
+            packed_buf.extend_from_slice(&run_lens[..num_runs]);
+            pack_lsb_u32(&run_ids[..num_runs], bit_width, &mut packed_buf);
+            const_dir.push(RLE_GROUP);
+        } else {
+            pack_lsb_u32(slice, bit_width, &mut packed_buf);
+            const_dir.push(PACKED_GROUP);
+        }
+        off_dir.push(group_offset);
+    }
+    let padded_packed_len = if packed_buf.is_empty() {
         0
     } else {
-        packed_bytes.checked_add(MINI_TAIL_PAD)?
+        packed_buf.len().checked_add(MINI_TAIL_PAD)?
     };
     u32::try_from(padded_packed_len).ok()?;
+    Some(assemble_mini_block_wire(
+        bit_width,
+        id_count <= MINI_CONST_U16_MAX_DICT,
+        &const_dir,
+        &off_dir,
+        &packed_buf,
+    ))
+}
 
-    let const_u16 = id_count <= MINI_CONST_U16_MAX_DICT;
-    let all_const = padded_packed_len == 0;
+#[inline]
+fn collect_group_runs(
+    slice: &[u32],
+    run_ids: &mut [u32; MINI_BLOCK_ROWS],
+    run_lens: &mut [u8; MINI_BLOCK_ROWS],
+) -> (usize, u32) {
+    let mut cur_id = slice[0];
+    let mut cur_len = 1u8;
+    let mut num_runs = 0usize;
+    let mut group_max = cur_id;
+    for &id in &slice[1..] {
+        if id == cur_id {
+            cur_len += 1;
+        } else {
+            run_ids[num_runs] = cur_id;
+            run_lens[num_runs] = cur_len - 1;
+            num_runs += 1;
+            cur_id = id;
+            cur_len = 1;
+        }
+        group_max = group_max.max(id);
+    }
+    run_ids[num_runs] = cur_id;
+    run_lens[num_runs] = cur_len - 1;
+    (num_runs + 1, group_max)
+}
+
+fn assemble_mini_block_wire(
+    bit_width: u8,
+    const_u16: bool,
+    const_dir: &[u32],
+    off_dir: &[u32],
+    packed_buf: &[u8],
+) -> Vec<u8> {
+    let all_const = packed_buf.is_empty();
+    let padded_packed_len = if all_const {
+        0
+    } else {
+        packed_buf.len() + MINI_TAIL_PAD
+    };
     let offset_u16 = !all_const && padded_packed_len <= usize::from(u16::MAX);
     let flags = (u8::from(all_const) * MINI_FLAG_ALL_CONST)
         | (u8::from(offset_u16) * MINI_FLAG_OFFSET_U16)
         | (u8::from(const_u16) * MINI_FLAG_CONST_U16);
-    let group_count = plans.len();
     let const_stride = if const_u16 { 2 } else { 4 };
     let off_stride = if all_const {
         0
@@ -170,183 +244,33 @@ pub(crate) fn encode_mini_block_ids(ids: &[u32], id_count: usize) -> Option<Vec<
         4
     };
     let mut out = Vec::with_capacity(
-        INDEXED_HEADER_BYTES + group_count * (const_stride + off_stride) + padded_packed_len,
+        INDEXED_HEADER_BYTES + const_dir.len() * (const_stride + off_stride) + padded_packed_len,
     );
     out.extend_from_slice(&[bit_width, flags, 0, 0]);
-    out.resize(
-        INDEXED_HEADER_BYTES + group_count * (const_stride + off_stride),
-        0,
-    );
-    emit_planned_groups(
-        ids,
-        plans,
-        bit_width,
-        (const_u16, all_const, offset_u16),
-        (
-            INDEXED_HEADER_BYTES + group_count * const_stride,
-            packed_bytes,
-        ),
-        &mut out,
-    )?;
-    Some(out)
-}
-
-fn emit_planned_groups(
-    ids: &[u32],
-    plans: Vec<GroupPlan>,
-    bit_width: u8,
-    (const_u16, all_const, offset_u16): (bool, bool, bool),
-    (off_start, packed_bytes): (usize, usize),
-    out: &mut Vec<u8>,
-) -> Option<()> {
-    let packed_start = out.len();
-    for (group_index, plan) in plans.into_iter().enumerate() {
-        let row_start = group_index * MINI_BLOCK_ROWS;
-        let group_ids = &ids[row_start..row_start + group_row_count(ids.len(), group_index)];
-        let group_offset = u32::try_from(out.len() - packed_start).ok()?;
-        let (kind_or_const, emit_offset) = match plan {
-            GroupPlan::Const(first) => (first, 0u32),
-            GroupPlan::Rle { num_runs } => {
-                write_rle_group(group_ids, num_runs, bit_width, out);
-                (RLE_GROUP, group_offset)
-            }
-            GroupPlan::Packed => {
-                pack_lsb_u32(group_ids, bit_width, out);
-                (PACKED_GROUP, group_offset)
-            }
-        };
-        write_const_entry(
-            out,
-            INDEXED_HEADER_BYTES,
-            group_index,
-            const_u16,
-            kind_or_const,
-        );
-        if !all_const {
-            write_offset_entry(out, off_start, group_index, offset_u16, emit_offset);
+    for &entry in const_dir {
+        if const_u16 {
+            let encoded: u16 = match entry {
+                PACKED_GROUP => PACKED_GROUP_U16,
+                RLE_GROUP => RLE_GROUP_U16,
+                _ => narrow(entry),
+            };
+            out.extend_from_slice(&encoded.to_le_bytes());
+        } else {
+            out.extend_from_slice(&entry.to_le_bytes());
         }
     }
-    assert_eq!(
-        out.len() - packed_start,
-        packed_bytes,
-        "packed_data matches plan"
-    );
     if !all_const {
+        for &offset in off_dir {
+            if offset_u16 {
+                out.extend_from_slice(&narrow::<u16, u32>(offset).to_le_bytes());
+            } else {
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(packed_buf);
         out.extend_from_slice(&[0u8; MINI_TAIL_PAD]);
     }
-    Some(())
-}
-
-#[inline]
-fn write_const_entry(
-    out: &mut [u8],
-    const_start: usize,
-    group_index: usize,
-    const_u16: bool,
-    kind_or_const: u32,
-) {
-    if const_u16 {
-        let encoded: u16 = if kind_or_const == PACKED_GROUP {
-            PACKED_GROUP_U16
-        } else if kind_or_const == RLE_GROUP {
-            RLE_GROUP_U16
-        } else {
-            narrow::<u16, u32>(kind_or_const)
-        };
-        let pos = const_start + group_index * 2;
-        out[pos..pos + 2].copy_from_slice(&encoded.to_le_bytes());
-    } else {
-        let pos = const_start + group_index * 4;
-        out[pos..pos + 4].copy_from_slice(&kind_or_const.to_le_bytes());
-    }
-}
-
-#[inline]
-fn write_offset_entry(
-    out: &mut [u8],
-    off_start: usize,
-    group_index: usize,
-    offset_u16: bool,
-    offset: u32,
-) {
-    if offset_u16 {
-        let pos = off_start + group_index * 2;
-        out[pos..pos + 2].copy_from_slice(&narrow::<u16, u32>(offset).to_le_bytes());
-    } else {
-        let pos = off_start + group_index * 4;
-        out[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
-    }
-}
-
-fn plan_groups(ids: &[u32], id_count: usize, width: usize) -> (Vec<GroupPlan>, usize) {
-    let group_count = ids.len().div_ceil(MINI_BLOCK_ROWS);
-    let mut plans = Vec::with_capacity(group_count);
-    let mut packed_bytes = 0usize;
-    for group_index in 0..group_count {
-        let start = group_index * MINI_BLOCK_ROWS;
-        let slice = &ids[start..start + group_row_count(ids.len(), group_index)];
-        let first = slice[0];
-        let mut prev = first;
-        let mut num_runs = 1usize;
-        let mut group_max = first;
-        for &id in &slice[1..] {
-            if id != prev {
-                num_runs += 1;
-                prev = id;
-            }
-            group_max = group_max.max(id);
-        }
-        assert!(
-            (group_max as usize) < id_count,
-            "every row id indexes the deduplicated anchors"
-        );
-        if num_runs == 1 {
-            plans.push(GroupPlan::Const(first));
-            continue;
-        }
-        let dense_bytes = packed_group_bytes(slice.len(), width);
-        let rle_bytes = if num_runs < slice.len() {
-            rle_group_wire_len(num_runs, width)
-        } else {
-            usize::MAX
-        };
-        if rle_bytes < dense_bytes {
-            packed_bytes += rle_bytes;
-            plans.push(GroupPlan::Rle {
-                num_runs: narrow(num_runs),
-            });
-        } else {
-            packed_bytes += dense_bytes;
-            plans.push(GroupPlan::Packed);
-        }
-    }
-    (plans, packed_bytes)
-}
-
-fn write_rle_group(group_ids: &[u32], num_runs: u8, bit_width: u8, out: &mut Vec<u8>) {
-    let mut run_ids = [0u32; MINI_BLOCK_ROWS];
-    let mut run_lens = [0u8; MINI_BLOCK_ROWS];
-    let mut r = 0usize;
-    let mut cur_id = group_ids[0];
-    let mut cur_len = 1u8;
-    for &id in &group_ids[1..] {
-        if id == cur_id {
-            cur_len += 1;
-        } else {
-            run_ids[r] = cur_id;
-            run_lens[r] = cur_len - 1;
-            r += 1;
-            cur_id = id;
-            cur_len = 1;
-        }
-    }
-    run_ids[r] = cur_id;
-    run_lens[r] = cur_len - 1;
-    r += 1;
-    assert_eq!(r, usize::from(num_runs), "RLE run count matches plan");
-    out.push(num_runs);
-    out.extend_from_slice(&run_lens[..r]);
-    pack_lsb_u32(&run_ids[..r], bit_width, out);
+    out
 }
 
 #[inline(always)]
@@ -392,6 +316,17 @@ pub(crate) struct MiniBlockIdsView<'a> {
     packed_data: &'a [u8],
 }
 
+#[inline(always)]
+fn ensure_len(actual: usize, expected: usize) -> Result<(), FrseError> {
+    if actual < expected {
+        return Err(FrseError::Truncated {
+            expected: expected as u64,
+            actual: actual as u64,
+        });
+    }
+    Ok(())
+}
+
 impl<'a> MiniBlockIdsView<'a> {
     /// Open an indexed `MiniBlockIds` section in strict `O(1)` time (for trusted or CRC-verified
     /// wire buffers).
@@ -400,30 +335,21 @@ impl<'a> MiniBlockIdsView<'a> {
         row_count: u32,
         dict_count: u32,
     ) -> Result<Self, FrseError> {
-        if bytes.len() < INDEXED_HEADER_BYTES {
-            return Err(FrseError::Truncated {
-                expected: INDEXED_HEADER_BYTES as u64,
-                actual: bytes.len() as u64,
-            });
-        }
-        let bit_width = bytes[0];
-        let flags = bytes[1];
-        if (flags & !MINI_FLAGS_KNOWN) != 0 || bytes[2] != 0 || bytes[3] != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "invalid mini-block header flags",
-            });
-        }
-        if bit_width != id_bit_width(dict_count as usize) {
-            return Err(FrseError::CorruptBlock {
-                detail: "mini-block bit_width does not match the anchor count",
-            });
-        }
+        ensure_len(bytes.len(), INDEXED_HEADER_BYTES)?;
+        let (bit_width, flags) = (bytes[0], bytes[1]);
+        FrseError::ensure_corrupt(
+            (flags & !MINI_FLAGS_KNOWN) == 0 && bytes[2] == 0 && bytes[3] == 0,
+            "invalid mini-block header flags",
+        )?;
+        FrseError::ensure_corrupt(
+            bit_width == id_bit_width(dict_count as usize),
+            "mini-block bit_width does not match the anchor count",
+        )?;
         if bit_width == 0 {
-            if flags != 0 || bytes.len() != INDEXED_HEADER_BYTES {
-                return Err(FrseError::CorruptBlock {
-                    detail: "width-0 mini-block must have zero flags and no trailing bytes",
-                });
-            }
+            FrseError::ensure_corrupt(
+                flags == 0 && bytes.len() == INDEXED_HEADER_BYTES,
+                "width-0 mini-block must have zero flags and no trailing bytes",
+            )?;
             return Ok(Self {
                 row_count,
                 bit_width: 0,
@@ -444,18 +370,16 @@ impl<'a> MiniBlockIdsView<'a> {
         flags: u8,
     ) -> Result<Self, FrseError> {
         let expect_const_u16 = (dict_count as usize) <= MINI_CONST_U16_MAX_DICT;
-        if ((flags & MINI_FLAG_CONST_U16) != 0) != expect_const_u16 {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-canonical mini-block const directory width",
-            });
-        }
         let all_const = (flags & MINI_FLAG_ALL_CONST) != 0;
         let offset_u16 = (flags & MINI_FLAG_OFFSET_U16) != 0;
-        if all_const && offset_u16 {
-            return Err(FrseError::CorruptBlock {
-                detail: "mini-block ALL_CONST cannot combine with OFFSET_U16",
-            });
-        }
+        FrseError::ensure_corrupt(
+            ((flags & MINI_FLAG_CONST_U16) != 0) == expect_const_u16,
+            "non-canonical mini-block const directory width",
+        )?;
+        FrseError::ensure_corrupt(
+            !(all_const && offset_u16),
+            "mini-block ALL_CONST cannot combine with OFFSET_U16",
+        )?;
         let group_count = (row_count as usize).div_ceil(MINI_BLOCK_ROWS);
         let const_stride = if expect_const_u16 { 2 } else { 4 };
         let off_stride = if all_const {
@@ -467,28 +391,19 @@ impl<'a> MiniBlockIdsView<'a> {
         };
         let offset_start = INDEXED_HEADER_BYTES + group_count * const_stride;
         let packed_start = offset_start + group_count * off_stride;
-        if bytes.len() < packed_start {
-            return Err(FrseError::Truncated {
-                expected: packed_start as u64,
-                actual: bytes.len() as u64,
-            });
-        }
+        ensure_len(bytes.len(), packed_start)?;
         let packed_data = &bytes[packed_start..];
         if all_const {
-            if !packed_data.is_empty() {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-canonical mini-block ALL_CONST flag vs packed payload",
-                });
-            }
-        } else if packed_data.len() <= MINI_TAIL_PAD {
-            return Err(FrseError::Truncated {
-                expected: (packed_start + MINI_TAIL_PAD + 1) as u64,
-                actual: bytes.len() as u64,
-            });
-        } else if (packed_data.len() <= usize::from(u16::MAX)) != offset_u16 {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-canonical mini-block offset directory width",
-            });
+            FrseError::ensure_corrupt(
+                packed_data.is_empty(),
+                "non-canonical mini-block ALL_CONST flag vs packed payload",
+            )?;
+        } else {
+            ensure_len(bytes.len(), packed_start + MINI_TAIL_PAD + 1)?;
+            FrseError::ensure_corrupt(
+                (packed_data.len() <= usize::from(u16::MAX)) == offset_u16,
+                "non-canonical mini-block offset directory width",
+            )?;
         }
         Ok(Self {
             row_count,
@@ -501,19 +416,18 @@ impl<'a> MiniBlockIdsView<'a> {
     }
 
     /// Validate an untrusted indexed `MiniBlockIds` section with zero heap allocations:
-    /// checks header, directory widths/offsets, trailing zero pad, inline sparse masks, RLE
-    /// structure, zero trailing padding bits, exact payload coverage, and every ID `< dict_count`.
+    /// checks header, directory widths/offsets, trailing zero pad, RLE structure, zero trailing
+    /// padding bits, exact payload coverage, and every ID `< dict_count`.
     pub(crate) fn validate(
         bytes: &'a [u8],
         row_count: u32,
         dict_count: u32,
     ) -> Result<Self, FrseError> {
         let view = Self::open_trusted(bytes, row_count, dict_count)?;
-        if row_count > 0 && dict_count == 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-empty mini-block cannot reference empty dictionary",
-            });
-        }
+        FrseError::ensure_corrupt(
+            row_count == 0 || dict_count != 0,
+            "non-empty mini-block cannot reference empty dictionary",
+        )?;
         if view.bit_width == 0 {
             return Ok(view);
         }
@@ -521,50 +435,46 @@ impl<'a> MiniBlockIdsView<'a> {
             0
         } else {
             let tail = view.packed_data.len() - MINI_TAIL_PAD;
-            if view.packed_data[tail..].iter().any(|&b| b != 0) {
-                return Err(FrseError::CorruptBlock {
-                    detail: "mini-block trailing pad bytes must be zero",
-                });
-            }
+            FrseError::ensure_corrupt(
+                view.packed_data[tail..].iter().all(|&b| b == 0),
+                "mini-block trailing pad bytes must be zero",
+            )?;
             tail
         };
-        let width = usize::from(view.bit_width);
         let mut state = GroupValidateState {
             expected_offset: 0,
             payload_len: narrow(payload_len),
             dict_count,
-            ids_fill_width: (1u64 << width) == u64::from(dict_count),
+            ids_fill_width: (1u64 << usize::from(view.bit_width)) == u64::from(dict_count),
             buf: [0u32; MINI_BLOCK_ROWS],
         };
         for group_index in 0..view.group_count() {
-            let kind_or_const = view.read_kind_or_const(group_index);
             let offset = view.group_offset(group_index);
             let count = group_row_count(row_count as usize, group_index);
-            let is_const = kind_or_const != PACKED_GROUP && kind_or_const != RLE_GROUP;
-            if is_const {
-                if kind_or_const >= dict_count || offset != 0 {
-                    return Err(FrseError::CorruptBlock {
-                        detail: "invalid mini-block constant group entry",
+            match view.group_kind(group_index) {
+                GroupKind::Constant(id) => {
+                    FrseError::ensure_corrupt(
+                        id < dict_count && offset == 0,
+                        "invalid mini-block constant group entry",
+                    )?;
+                }
+                kind => {
+                    FrseError::ensure_corrupt(
+                        offset == u64_to_usize(state.expected_offset),
+                        "mini-block non-constant group offset mismatch",
+                    )?;
+                    state.expected_offset = narrow(if kind == GroupKind::Packed {
+                        view.validate_packed_ids(offset, count, &mut state, false)?
+                    } else {
+                        view.validate_rle_group(count, offset, &mut state)?
                     });
                 }
-                continue;
             }
-            if offset != u64_to_usize(state.expected_offset) {
-                return Err(FrseError::CorruptBlock {
-                    detail: "mini-block non-constant group offset mismatch",
-                });
-            }
-            state.expected_offset = narrow(if kind_or_const == PACKED_GROUP {
-                view.validate_packed_ids(offset, count, &mut state, false)?
-            } else {
-                view.validate_rle_group(count, offset, &mut state)?
-            });
         }
-        if u64_to_usize(state.expected_offset) != payload_len {
-            return Err(FrseError::CorruptBlock {
-                detail: "mini-block packed groups do not cover the packed payload",
-            });
-        }
+        FrseError::ensure_corrupt(
+            u64_to_usize(state.expected_offset) == payload_len,
+            "mini-block packed groups do not cover the packed payload",
+        )?;
         Ok(view)
     }
 
@@ -583,12 +493,10 @@ impl<'a> MiniBlockIdsView<'a> {
                 self.bit_width,
                 &mut state.buf,
             );
-            if !state.ids_fill_width && state.buf[..count].iter().any(|&id| id >= state.dict_count)
-            {
-                return Err(FrseError::CorruptBlock {
-                    detail: "mini-block packed ID out of anchor bounds",
-                });
-            }
+            FrseError::ensure_corrupt(
+                state.ids_fill_width || state.buf[..count].iter().all(|&id| id < state.dict_count),
+                "mini-block packed ID out of anchor bounds",
+            )?;
         }
         Ok(end)
     }
@@ -600,40 +508,27 @@ impl<'a> MiniBlockIdsView<'a> {
         state: &mut GroupValidateState,
     ) -> Result<usize, FrseError> {
         let payload_len = state.payload_len as usize;
-        if offset >= payload_len {
-            return Err(FrseError::Truncated {
-                expected: (offset + 1) as u64,
-                actual: payload_len as u64,
-            });
-        }
+        ensure_len(payload_len, offset + 1)?;
         let num_runs = usize::from(self.packed_data[offset]);
         let ids_start = offset + 1 + num_runs;
-        if num_runs < 2 || num_runs >= count {
-            return Err(FrseError::CorruptBlock {
-                detail: "mini-block RLE run count out of range",
-            });
-        }
-        if ids_start > payload_len {
-            return Err(FrseError::Truncated {
-                expected: ids_start as u64,
-                actual: payload_len as u64,
-            });
-        }
+        FrseError::ensure_corrupt(
+            num_runs >= 2 && num_runs < count,
+            "mini-block RLE run count out of range",
+        )?;
+        ensure_len(payload_len, ids_start)?;
         let total_rows: usize = self.packed_data[offset + 1..ids_start]
             .iter()
             .map(|&len_m1| usize::from(len_m1) + 1)
             .sum();
-        if total_rows != count {
-            return Err(FrseError::CorruptBlock {
-                detail: "mini-block RLE run lengths do not sum to group length",
-            });
-        }
+        FrseError::ensure_corrupt(
+            total_rows == count,
+            "mini-block RLE run lengths do not sum to group length",
+        )?;
         let end = self.validate_packed_ids(ids_start, num_runs, state, true)?;
-        if state.buf[..num_runs].windows(2).any(|w| w[0] == w[1]) {
-            return Err(FrseError::CorruptBlock {
-                detail: "mini-block RLE has equal adjacent run IDs",
-            });
-        }
+        FrseError::ensure_corrupt(
+            state.buf[..num_runs].windows(2).all(|w| w[0] != w[1]),
+            "mini-block RLE has equal adjacent run IDs",
+        )?;
         Ok(end)
     }
 
@@ -644,59 +539,41 @@ impl<'a> MiniBlockIdsView<'a> {
         payload_len: usize,
     ) -> Result<usize, FrseError> {
         let width = usize::from(self.bit_width);
-        let group_bytes = packed_group_bytes(count, width);
-        let Some(end) = offset.checked_add(group_bytes) else {
-            return Err(FrseError::CorruptBlock {
+        let end = offset.checked_add(packed_group_bytes(count, width)).ok_or(
+            FrseError::CorruptBlock {
                 detail: "mini-block packed offset overflow",
-            });
-        };
-        if end > payload_len {
-            return Err(FrseError::Truncated {
-                expected: end as u64,
-                actual: payload_len as u64,
-            });
-        }
+            },
+        )?;
+        ensure_len(payload_len, end)?;
         let trailing_bits = (count * width) & BYTE_BIT_MASK;
-        if trailing_bits != 0 && (self.packed_data[end - 1] >> trailing_bits) != 0 {
-            return Err(FrseError::CorruptBlock {
-                detail: "mini-block packed group has non-zero padding bits",
-            });
-        }
+        FrseError::ensure_corrupt(
+            trailing_bits == 0 || (self.packed_data[end - 1] >> trailing_bits) == 0,
+            "mini-block packed group has non-zero padding bits",
+        )?;
         Ok(end)
     }
 
     #[inline(always)]
-    fn read_kind_or_const(&self, group_index: usize) -> u32 {
+    fn group_kind(&self, group_index: usize) -> GroupKind {
         if self.bit_width == 0 {
-            return 0;
+            return GroupKind::Constant(0);
         }
         if (self.flags & MINI_FLAG_CONST_U16) != 0 {
             let off = group_index * 2;
-            let raw = u16::from_le_bytes([
+            match u16::from_le_bytes([
                 self.group_kind_or_const[off],
                 self.group_kind_or_const[off + 1],
-            ]);
-            if raw == PACKED_GROUP_U16 {
-                PACKED_GROUP
-            } else if raw == RLE_GROUP_U16 {
-                RLE_GROUP
-            } else {
-                u32::from(raw)
+            ]) {
+                PACKED_GROUP_U16 => GroupKind::Packed,
+                RLE_GROUP_U16 => GroupKind::Rle,
+                raw => GroupKind::Constant(u32::from(raw)),
             }
         } else {
-            read_le_u32(self.group_kind_or_const, group_index)
-        }
-    }
-
-    #[inline(always)]
-    fn group_kind(&self, group_index: usize) -> GroupKind {
-        let kind_or_const = self.read_kind_or_const(group_index);
-        if kind_or_const == PACKED_GROUP {
-            GroupKind::Packed
-        } else if kind_or_const == RLE_GROUP {
-            GroupKind::Rle
-        } else {
-            GroupKind::Constant(kind_or_const)
+            match read_le_u32(self.group_kind_or_const, group_index) {
+                PACKED_GROUP => GroupKind::Packed,
+                RLE_GROUP => GroupKind::Rle,
+                raw => GroupKind::Constant(raw),
+            }
         }
     }
 
@@ -920,10 +797,26 @@ impl<'a> MiniBlockIdsView<'a> {
             "unpack_range output buffer too small"
         );
         let mut out_pos = 0usize;
-        self.for_each_range_chunk(range, |chunk| {
-            out[out_pos..out_pos + chunk.len()].copy_from_slice(chunk);
-            out_pos += chunk.len();
+        self.for_each_range_runs(range, |run| match run {
+            IdRangeRun::Repeat { id, count } => {
+                out[out_pos..out_pos + count].fill(id);
+                out_pos += count;
+            }
+            IdRangeRun::Slice(slice) => {
+                out[out_pos..out_pos + slice.len()].copy_from_slice(slice);
+                out_pos += slice.len();
+            }
         });
+    }
+
+    #[inline(always)]
+    fn load_u8_4x16<S: Simd>(simd: S, src: &[u8]) -> [u8x16<S>; 4] {
+        [
+            u8x16::from_slice(simd, &src[0..16]),
+            u8x16::from_slice(simd, &src[16..32]),
+            u8x16::from_slice(simd, &src[32..48]),
+            u8x16::from_slice(simd, &src[48..64]),
+        ]
     }
 
     /// Unpack `count` packed `2..=8`-bit IDs into four `u8x16` SIMD vectors in row order `0..63`.
@@ -970,12 +863,7 @@ impl<'a> MiniBlockIdsView<'a> {
                         lo1.zip_high(hi1),
                     ]
                 }
-                _ => [
-                    u8x16::from_slice(simd, &src[0..16]),
-                    u8x16::from_slice(simd, &src[16..32]),
-                    u8x16::from_slice(simd, &src[32..48]),
-                    u8x16::from_slice(simd, &src[48..64]),
-                ],
+                _ => Self::load_u8_4x16(simd, src),
             };
         }
         let packed = &self.packed_data[group_start..];
@@ -986,12 +874,7 @@ impl<'a> MiniBlockIdsView<'a> {
             7 => unpack_octets_u8::<7>(packed, count, &mut u8_buf),
             _ => unreachable!("unpack_u8_4x16 handles bit_width 2..=8"),
         }
-        [
-            u8x16::from_slice(simd, &u8_buf[0..16]),
-            u8x16::from_slice(simd, &u8_buf[16..32]),
-            u8x16::from_slice(simd, &u8_buf[32..48]),
-            u8x16::from_slice(simd, &u8_buf[48..64]),
-        ]
+        Self::load_u8_4x16(simd, &u8_buf)
     }
 
     #[inline(always)]

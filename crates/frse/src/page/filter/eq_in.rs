@@ -503,8 +503,8 @@ impl FramedScan<'_> {
             let prefix_len = blen.min(16);
             let _ = lz_view.decode_span_prefix(span.clone(), &mut head_buf[..prefix_len]);
             set.verify_head16(&head_buf[..prefix_len], blen_u32, |uniq| {
-                row_buf.resize(blen, 0);
-                lz_view.decode_span(span, &mut row_buf[..blen]);
+                row_buf.resize(blen + crate::codecs::row_lz::ROW_LZ_DECODE_PAD, 0);
+                lz_view.decode_span_padded(span, &mut row_buf, blen);
                 match uniq {
                     Some(bn) => bytes_eq(&row_buf[..blen], bn, IGNORE_ASCII_CASE),
                     None => set.contains_after_prefilter(&row_buf[..blen]),

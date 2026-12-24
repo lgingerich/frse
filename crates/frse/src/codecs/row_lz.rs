@@ -92,11 +92,10 @@ impl<'a> RowLzPayloadView<'a> {
     fn parse_section_parts(section: &'a [u8]) -> Result<RowLzSectionParts<'a>, FrseError> {
         let mut reader = WireReader::new(section);
         let dict_len = usize::from(reader.read_u16_le()?);
-        if dict_len > LZ_DICT_MAX_LEN {
-            return Err(FrseError::CorruptBlock {
-                detail: "RowLz preset dictionary exceeds 32 KiB limit",
-            });
-        }
+        FrseError::ensure_corrupt(
+            dict_len <= LZ_DICT_MAX_LEN,
+            "RowLz preset dictionary exceeds 32 KiB limit",
+        )?;
         let dict = reader.read_bytes(dict_len)?;
         let stream_len = reader.read_u32_le()? as usize;
         let stream = reader.read_bytes(stream_len)?;
@@ -120,15 +119,22 @@ impl<'a> RowLzPayloadView<'a> {
     }
 
     /// Strict header + `IndexedPackedU32` validation returning a validated [`RowLzPayloadView`].
-    pub(crate) fn validate_header(section: &'a [u8], num_rows: u32) -> Result<Self, FrseError> {
+    pub(crate) fn validate_header(
+        section: &'a [u8],
+        num_rows: u32,
+        check_ascii: bool,
+    ) -> Result<Self, FrseError> {
         let parts = Self::parse_section_parts(section)?;
+        FrseError::ensure_corrupt(
+            !check_ascii || parts.dict.is_ascii(),
+            "all_ascii flag set with non-ASCII RowLz preset dictionary",
+        )?;
         let (comp_lens, total_comp) =
             IndexedPackedU32::validate(parts.comp_wire, num_rows, u32::MAX)?;
-        if total_comp as usize != parts.stream.len() {
-            return Err(FrseError::CorruptBlock {
-                detail: "RowLz stream length does not match sum of row compressed lengths",
-            });
-        }
+        FrseError::ensure_corrupt(
+            total_comp as usize == parts.stream.len(),
+            "RowLz stream length does not match sum of row compressed lengths",
+        )?;
         Ok(Self {
             dict: parts.dict,
             stream: parts.stream,
@@ -164,7 +170,7 @@ impl<'a> RowLzPayloadView<'a> {
     /// residual length).
     #[inline]
     pub(crate) fn decode_row(&self, row_id: usize, out: &mut [u8]) {
-        decode_row_lz(self.dict, self.row_comp_slice(row_id), out);
+        decode_row_lz_inner(self.dict, self.row_comp_slice(row_id), out, out.len());
     }
 
     /// Decode only the first `target.len()` bytes of one validated row (`row_id`), returning the
@@ -172,13 +178,6 @@ impl<'a> RowLzPayloadView<'a> {
     #[inline]
     pub(crate) fn decode_row_prefix(&self, row_id: usize, target: &mut [u8]) -> usize {
         decode_row_lz_prefix(self.dict, self.row_comp_slice(row_id), target)
-    }
-
-    /// Decode one validated row from a precomputed stream `span` (from
-    /// [`Self::unpack_group_offsets`]) into `out`.
-    #[inline]
-    pub(crate) fn decode_span(&self, span: Range<usize>, out: &mut [u8]) {
-        decode_row_lz(self.dict, &self.stream[span], out);
     }
 
     /// Decode one validated row from a precomputed stream `span` into `out_padded` (with at least
@@ -194,17 +193,11 @@ impl<'a> RowLzPayloadView<'a> {
         decode_row_lz_inner(self.dict, &self.stream[span], out_padded, expected_len);
     }
 
-    /// Decode only the first `target.len()` bytes of a precomputed stream `span` (from
-    /// [`Self::unpack_group_offsets`]), returning the number of bytes written.
+    /// Decode only the first `target.len()` bytes of a precomputed stream `span`, returning the
+    /// number of bytes written.
     #[inline]
     pub(crate) fn decode_span_prefix(&self, span: Range<usize>, target: &mut [u8]) -> usize {
         decode_row_lz_prefix(self.dict, &self.stream[span], target)
-    }
-
-    /// Build an optional non-ASCII prefix-sum array over the preset dictionary (`None` when the
-    /// dictionary is all ASCII or `!check_ascii`).
-    pub(crate) fn build_dict_non_ascii_prefix(&self, check_ascii: bool) -> Option<Vec<u32>> {
-        build_dict_non_ascii_prefix(self.dict, check_ascii)
     }
 
     /// Strict zero-allocation `O(span.len())` validator for one row's stream `span`.
@@ -213,14 +206,12 @@ impl<'a> RowLzPayloadView<'a> {
         span: Range<usize>,
         expected_out_len: usize,
         check_ascii: bool,
-        dict_non_ascii_prefix: Option<&[u32]>,
     ) -> Result<(), FrseError> {
         validate_row_lz(
             self.dict.len(),
             &self.stream[span],
             expected_out_len,
             check_ascii,
-            dict_non_ascii_prefix,
         )
     }
 }
@@ -626,21 +617,26 @@ fn push_ext_len(mut rem: usize, out: &mut Vec<u8>) {
 }
 
 #[inline(always)]
+fn emit_literals(literals: &[u8], tok_m: u8, out: &mut Vec<u8>) {
+    let lit_len = literals.len();
+    let tok_lit: u8 = if lit_len >= 15 { 15 } else { narrow(lit_len) };
+    out.push((tok_lit << 4) | tok_m);
+    if lit_len >= 15 {
+        push_ext_len(lit_len - 15, out);
+    }
+    out.extend_from_slice(literals);
+}
+
+#[inline(always)]
 fn emit_sequence(literals: &[u8], dist: usize, match_len: usize, out: &mut Vec<u8>) {
     // Debug-only on hot LZ encode sequence emitter; matcher guarantees valid match/distance.
     debug_assert!(
         match_len >= LZ_MIN_MATCH && (1..=LZ_MAX_DIST).contains(&dist),
         "emit_sequence requires match_len >= LZ_MIN_MATCH and 1 <= dist <= LZ_MAX_DIST"
     );
-    let lit_len = literals.len();
     let m_extra = match_len - LZ_MIN_MATCH;
-    let tok_lit: u8 = if lit_len >= 15 { 15 } else { narrow(lit_len) };
     let tok_m: u8 = if m_extra >= 15 { 15 } else { narrow(m_extra) };
-    out.push((tok_lit << 4) | tok_m);
-    if lit_len >= 15 {
-        push_ext_len(lit_len - 15, out);
-    }
-    out.extend_from_slice(literals);
+    emit_literals(literals, tok_m, out);
     out.extend_from_slice(&narrow::<u16, _>(dist).to_le_bytes());
     if m_extra >= 15 {
         push_ext_len(m_extra - 15, out);
@@ -649,13 +645,7 @@ fn emit_sequence(literals: &[u8], dist: usize, match_len: usize, out: &mut Vec<u
 
 #[inline(always)]
 fn emit_final_literals(literals: &[u8], out: &mut Vec<u8>) {
-    let lit_len = literals.len();
-    let tok_lit: u8 = if lit_len >= 15 { 15 } else { narrow(lit_len) };
-    out.push(tok_lit << 4);
-    if lit_len >= 15 {
-        push_ext_len(lit_len - 15, out);
-    }
-    out.extend_from_slice(literals);
+    emit_literals(literals, 0, out);
 }
 
 // ================================================================================================
@@ -689,8 +679,7 @@ fn copy_overlap(out: &mut [u8], dst: usize, src: usize, len: usize) {
 }
 
 /// Safe-Rust 16B/8B/4B wildcard copy from an external slice (`comp` or `dict`) into `out`,
-/// avoiding libc `memcpy` call overhead on short 1–48 B runs (including snippets at the very end
-/// of the preset dictionary where `sp + 16 > src.len()`) while keeping strict bounds safety.
+/// avoiding libc `memcpy` call overhead on short 1–48 B runs while keeping strict bounds safety.
 #[inline(always)]
 fn copy_wild_external(out: &mut [u8], op: usize, src: &[u8], sp: usize, len: usize) {
     if len <= 16 {
@@ -779,14 +768,6 @@ fn read_ext_len_trusted(comp: &[u8], ip: &mut usize, mut len: usize) -> usize {
             return len;
         }
     }
-}
-
-/// Decode one validated `RowLz` row (`comp`) into `out` (whose length MUST equal the exact
-/// decoded row residual length) using preset dictionary `dict`.
-#[inline]
-fn decode_row_lz(dict: &[u8], comp: &[u8], out: &mut [u8]) {
-    let expected_len = out.len();
-    decode_row_lz_inner(dict, comp, out, expected_len);
 }
 
 #[inline]
@@ -887,22 +868,6 @@ fn decode_row_lz_core<const PREFIX: bool>(
     out_byte_offset
 }
 
-/// Build an optional non-ASCII prefix-sum array over `dict` (`None` when `dict` is all ASCII or
-/// `!check_ascii`), allowing `O(1)` exact ASCII validation of preset-dict back-references.
-fn build_dict_non_ascii_prefix(dict: &[u8], check_ascii: bool) -> Option<Vec<u32>> {
-    if !check_ascii || dict.is_ascii() {
-        return None;
-    }
-    let mut pref = Vec::with_capacity(dict.len() + 1);
-    let mut acc = 0u32;
-    pref.push(0);
-    for &b in dict {
-        acc += u32::from(b > 0x7F);
-        pref.push(acc);
-    }
-    Some(pref)
-}
-
 #[inline]
 fn read_ext_len(
     comp: &[u8],
@@ -912,11 +877,7 @@ fn read_ext_len(
 ) -> Result<usize, FrseError> {
     let mut total = base;
     loop {
-        if *ip >= comp.len() {
-            return Err(FrseError::CorruptBlock {
-                detail: "truncated RowLz extended length",
-            });
-        }
+        FrseError::ensure_corrupt(*ip < comp.len(), "truncated RowLz extended length")?;
         let b = comp[*ip];
         *ip += 1;
         total = total
@@ -924,11 +885,10 @@ fn read_ext_len(
             .ok_or(FrseError::CorruptBlock {
                 detail: "RowLz extended length overflow",
             })?;
-        if total > max_total {
-            return Err(FrseError::CorruptBlock {
-                detail: "RowLz sequence length exceeds row residual length",
-            });
-        }
+        FrseError::ensure_corrupt(
+            total <= max_total,
+            "RowLz sequence length exceeds row residual length",
+        )?;
         if b != 255 {
             return Ok(total);
         }
@@ -941,43 +901,25 @@ fn validate_match_step(
     comp: &[u8],
     ip: &mut usize,
     (op, expected_out_len): (usize, usize),
-    (dict_len, dict_non_ascii_prefix): (usize, Option<&[u32]>),
+    dict_len: usize,
 ) -> Result<usize, FrseError> {
-    if comp.len() - *ip < 2 {
-        return Err(FrseError::CorruptBlock {
-            detail: "truncated RowLz match offset",
-        });
-    }
+    FrseError::ensure_corrupt(comp.len() - *ip >= 2, "truncated RowLz match offset")?;
     let offset = usize::from(u16::from_le_bytes([comp[*ip], comp[*ip + 1]]));
     *ip += 2;
-    if offset == 0 || offset > op.saturating_add(dict_len) {
-        return Err(FrseError::CorruptBlock {
-            detail: "RowLz match offset out of window bounds",
-        });
-    }
+    FrseError::ensure_corrupt(
+        offset != 0 && offset <= op.saturating_add(dict_len),
+        "RowLz match offset out of window bounds",
+    )?;
     let m_code = usize::from(token & 0x0F);
     let match_len = if m_code == 15 {
         read_ext_len(comp, ip, LZ_MIN_MATCH + 15, expected_out_len - op)?
     } else {
         LZ_MIN_MATCH + m_code
     };
-    if match_len > expected_out_len - op {
-        return Err(FrseError::CorruptBlock {
-            detail: "RowLz match length exceeds row residual length",
-        });
-    }
-    if offset > op
-        && let Some(pref) = dict_non_ascii_prefix
-    {
-        let dict_back = offset - op;
-        let dict_start = dict_len - dict_back;
-        let from_dict = match_len.min(dict_back);
-        if pref[dict_start + from_dict] != pref[dict_start] {
-            return Err(FrseError::CorruptBlock {
-                detail: "all_ascii flag set with non-ASCII RowLz dictionary reference",
-            });
-        }
-    }
+    FrseError::ensure_corrupt(
+        match_len <= expected_out_len - op,
+        "RowLz match length exceeds row residual length",
+    )?;
     Ok(match_len)
 }
 
@@ -987,19 +929,14 @@ fn validate_row_lz(
     comp: &[u8],
     expected_out_len: usize,
     check_ascii: bool,
-    dict_non_ascii_prefix: Option<&[u32]>,
 ) -> Result<(), FrseError> {
     if expected_out_len == 0 {
-        if !comp.is_empty() {
-            return Err(FrseError::CorruptBlock {
-                detail: "non-empty RowLz payload for empty residual",
-            });
-        }
-        return Ok(());
+        return FrseError::ensure_corrupt(
+            comp.is_empty(),
+            "non-empty RowLz payload for empty residual",
+        );
     }
-    let mut ip = 0usize;
-    let mut op = 0usize;
-    let clen = comp.len();
+    let (mut ip, mut op, clen) = (0usize, 0usize, comp.len());
     while ip < clen {
         let token = comp[ip];
         ip += 1;
@@ -1009,45 +946,30 @@ fn validate_row_lz(
         } else {
             lit_code
         };
-        if lit_len > clen - ip || lit_len > expected_out_len - op {
-            return Err(FrseError::CorruptBlock {
-                detail: "RowLz literal run exceeds stream or row bounds",
-            });
-        }
-        if check_ascii && !comp[ip..ip + lit_len].is_ascii() {
-            return Err(FrseError::CorruptBlock {
-                detail: "all_ascii flag set with non-ASCII RowLz literal",
-            });
-        }
+        FrseError::ensure_corrupt(
+            lit_len <= clen - ip && lit_len <= expected_out_len - op,
+            "RowLz literal run exceeds stream or row bounds",
+        )?;
+        FrseError::ensure_corrupt(
+            !check_ascii || comp[ip..ip + lit_len].is_ascii(),
+            "all_ascii flag set with non-ASCII RowLz literal",
+        )?;
         ip += lit_len;
         op += lit_len;
         if ip == clen {
-            if (token & 0x0F) != 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "non-zero match nibble on terminal RowLz literal sequence",
-                });
-            }
-            if lit_len == 0 {
-                return Err(FrseError::CorruptBlock {
-                    detail: "empty terminal RowLz literal sequence",
-                });
-            }
+            FrseError::ensure_corrupt(
+                (token & 0x0F) == 0,
+                "non-zero match nibble on terminal RowLz literal sequence",
+            )?;
+            FrseError::ensure_corrupt(lit_len != 0, "empty terminal RowLz literal sequence")?;
             break;
         }
-        op += validate_match_step(
-            token,
-            comp,
-            &mut ip,
-            (op, expected_out_len),
-            (dict_len, dict_non_ascii_prefix),
-        )?;
+        op += validate_match_step(token, comp, &mut ip, (op, expected_out_len), dict_len)?;
     }
-    if op != expected_out_len {
-        return Err(FrseError::CorruptBlock {
-            detail: "RowLz decoded length does not match row residual length",
-        });
-    }
-    Ok(())
+    FrseError::ensure_corrupt(
+        op == expected_out_len,
+        "RowLz decoded length does not match row residual length",
+    )
 }
 
 #[cfg(test)]
@@ -1090,9 +1012,9 @@ mod tests {
             scratch.encode_row(row, &mut comp);
             total_raw += row.len();
             total_comp += comp.len();
-            validate_row_lz(dict.len(), &comp, row.len(), true, None).expect("valid row_lz");
+            validate_row_lz(dict.len(), &comp, row.len(), true).expect("valid row_lz");
             out.resize(row.len(), 0xAA);
-            decode_row_lz(&dict, &comp, &mut out);
+            decode_row_lz_inner(&dict, &comp, &mut out, row.len());
             assert_eq!(out.as_slice(), row);
 
             // Check prefix decoding at several cutoffs including mid-match and mid-literal.
@@ -1126,38 +1048,31 @@ mod tests {
         enc.set_dict(dict);
         let mut comp = Vec::new();
         enc.encode_row(&giant, &mut comp);
-        validate_row_lz(dict.len(), &comp, giant.len(), true, None).expect("valid giant");
+        validate_row_lz(dict.len(), &comp, giant.len(), true).expect("valid giant");
         let mut out = vec![0u8; giant.len()];
-        decode_row_lz(dict, &comp, &mut out);
+        decode_row_lz_inner(dict, &comp, &mut out, giant.len());
         assert_eq!(out, giant);
 
-        // Reject offset = 0, out-of-window offset, non-zero terminal match nibble, non-ASCII dict ref.
-        assert!(validate_row_lz(0, &[0x10, b'a', 0, 0], 5, true, None).is_err());
-        assert!(validate_row_lz(0, &[0x10, b'a', 5, 0], 5, true, None).is_err());
-        assert!(validate_row_lz(0, &[0x11, b'a'], 1, true, None).is_err());
+        // Reject offset = 0, out-of-window offset, non-zero terminal match nibble, non-ASCII dict.
+        assert!(validate_row_lz(0, &[0x10, b'a', 0, 0], 5, true).is_err());
+        assert!(validate_row_lz(0, &[0x10, b'a', 5, 0], 5, true).is_err());
+        assert!(validate_row_lz(0, &[0x11, b'a'], 1, true).is_err());
         // Reject non-canonical trailing 0x00 token (empty terminal literal sequence).
-        assert!(validate_row_lz(4, &[0x00, 4, 0], 4, true, None).is_ok());
+        assert!(validate_row_lz(4, &[0x00, 4, 0], 4, true).is_ok());
         assert!(matches!(
-            validate_row_lz(4, &[0x00, 4, 0, 0x00], 4, true, None),
+            validate_row_lz(4, &[0x00, 4, 0, 0x00], 4, true),
             Err(FrseError::CorruptBlock {
                 detail: "empty terminal RowLz literal sequence"
             })
         ));
         let non_ascii_dict = b"caf\xC3\xA9_prefix";
-        let pref = build_dict_non_ascii_prefix(non_ascii_dict, true);
-        // Copy 6 bytes from dict offset 11 (includes 0xC3 0xA9): must fail check_ascii = true.
-        let bad_ascii_ref = [0x02u8, 11, 0]; // 0 lits, match_len = 6, offset = 11
-        assert!(
-            validate_row_lz(
-                non_ascii_dict.len(),
-                &bad_ascii_ref,
-                6,
-                true,
-                pref.as_deref()
-            )
-            .is_err()
-        );
-        assert!(validate_row_lz(non_ascii_dict.len(), &bad_ascii_ref, 6, false, None).is_ok());
+        let mut section = Vec::new();
+        section.extend_from_slice(&narrow::<u16, _>(non_ascii_dict.len()).to_le_bytes());
+        section.extend_from_slice(non_ascii_dict);
+        section.extend_from_slice(&0u32.to_le_bytes());
+        crate::util::indexed_packed::write_indexed_packed_u32_lens(&[0], &mut section);
+        assert!(RowLzPayloadView::validate_header(&section, 0, true).is_err());
+        assert!(RowLzPayloadView::validate_header(&section, 0, false).is_ok());
     }
 
     #[test]
@@ -1176,7 +1091,7 @@ mod tests {
         for &row in &page1_refs {
             comp.clear();
             scratch.encode_row(row, &mut comp);
-            validate_row_lz(dict1.len(), &comp, row.len(), true, None).expect("page1 valid");
+            validate_row_lz(dict1.len(), &comp, row.len(), true).expect("page1 valid");
         }
         // Reuse the exact same scratch tables with a 3-byte dict (< LZ_MIN_MATCH) and empty dict
         // on rows containing the exact bytes from page1's dict: must emit zero stale dict refs.
@@ -1185,10 +1100,10 @@ mod tests {
             for &row in &page1_refs {
                 comp.clear();
                 scratch.encode_row(row, &mut comp);
-                validate_row_lz(short_dict.len(), &comp, row.len(), true, None)
+                validate_row_lz(short_dict.len(), &comp, row.len(), true)
                     .expect("short-dict valid without stale dict_ht refs");
                 let mut out = vec![0u8; row.len()];
-                decode_row_lz(short_dict, &comp, &mut out);
+                decode_row_lz_inner(short_dict, &comp, &mut out, row.len());
                 assert_eq!(out.as_slice(), row);
             }
         }

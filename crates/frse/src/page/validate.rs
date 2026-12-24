@@ -290,10 +290,12 @@ impl<'a> ValidatedFramed<'a> {
         if self.fp.num_rows() == 0 {
             return Ok(());
         }
-        let lz_view =
-            RowLzPayloadView::validate_header(self.fp.slice(payload), self.fp.num_rows())?;
         let check_ascii = self.check_ascii();
-        let dict_non_ascii = lz_view.build_dict_non_ascii_prefix(check_ascii);
+        let lz_view = RowLzPayloadView::validate_header(
+            self.fp.slice(payload),
+            self.fp.num_rows(),
+            check_ascii,
+        )?;
         let mut comp_offs = [0usize; PACKED_GROUP_SIZE + 1];
         self.for_each_group_res_lens(|group_index, res_lens| {
             let _ = lz_view.unpack_group_offsets(group_index, &mut comp_offs);
@@ -302,7 +304,6 @@ impl<'a> ValidatedFramed<'a> {
                     comp_offs[lane]..comp_offs[lane + 1],
                     res_len,
                     check_ascii,
-                    dict_non_ascii.as_deref(),
                 )?;
             }
             Ok(())
