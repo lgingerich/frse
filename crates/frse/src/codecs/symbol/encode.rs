@@ -79,13 +79,7 @@ impl PreparedSymbolEncoder {
         let mut index = PhraseIndex::with_buckets(buckets);
         if core.symbol_table.len_max >= 3 {
             let mut scratch = IndexBuildScratch::new();
-            index.rebuild_from_phrases(
-                &mut scratch,
-                None,
-                (0..body_count_u16)
-                    .map(|code| (code, 0u32, core.symbol_table.phrase(usize::from(code)))),
-                &*core.symbol_table,
-            );
+            index.rebuild_for_symbol_table(&mut scratch, &core.symbol_table);
         }
         Self { core, index }
     }
@@ -113,8 +107,7 @@ impl PreparedSymbolEncoder {
             return Some((0, 0));
         }
         let view = self.core.as_view(&self.index, allow_long_prefixes);
-        let guard = short2.load_short2(&self.core.short2_entries);
-        let lut = guard.lut();
+        let lut = short2.load_entries(&self.core.short2_entries);
         let step = (n / TARGET_ROWS).max(1);
         let (mut sample_raw, mut sample_tokens, mut sampled_rows, mut visits, mut idx) =
             (0usize, 0, 0, 0, 0);
@@ -254,25 +247,21 @@ impl EncodeView<'_> {
         short2: Short2Lut<'_>,
         mut emit: impl FnMut(u16),
     ) -> bool {
-        let (tbl, single) = (&*self.core.symbol_table, &self.core.single);
-        let mut pos = 0usize;
-        while pos + 8 <= source.len() {
-            let (len, code) = self.index.match_fast8_lut(source, pos, tbl, single, short2);
-            if !self.check_body_code::<CHECK>(code) {
-                return false;
-            }
-            emit(code);
-            pos += len;
-        }
-        while pos < source.len() {
-            let (len, code) = self.index.match_tail_lut(source, pos, single, short2);
-            if !self.check_body_code::<CHECK>(code) {
-                return false;
-            }
-            emit(code);
-            pos += len;
-        }
-        true
+        self.index
+            .try_for_each_match_with_len(
+                source,
+                &*self.core.symbol_table,
+                &self.core.single,
+                short2,
+                |_, code| {
+                    if !self.check_body_code::<CHECK>(code) {
+                        return ControlFlow::Break(());
+                    }
+                    emit(code);
+                    ControlFlow::Continue(())
+                },
+            )
+            .is_continue()
     }
 
     fn encode_rows_uniform<'r, const CHECK: bool>(
@@ -287,21 +276,13 @@ impl EncodeView<'_> {
             "callers pass a fresh offsets buffer so offsets start at token 0"
         );
         let base_len = payload.len();
-        let guard = short2.load_short2(&self.core.short2_entries);
-        let lut = guard.lut();
-        let has_lp = self.long_prefixes.is_some();
-        let ok = match (self.core.symbol_table.width, has_lp) {
-            (SymbolWidth::U8, true) => {
-                self.encode_rows_inner::<false, true, CHECK>(rows, lut, row_token_offsets, payload)
+        let lut = short2.load_entries(&self.core.short2_entries);
+        let ok = match self.core.symbol_table.width {
+            SymbolWidth::U8 => {
+                self.encode_rows_inner::<false, CHECK>(rows, lut, row_token_offsets, payload)
             }
-            (SymbolWidth::U8, false) => {
-                self.encode_rows_inner::<false, false, CHECK>(rows, lut, row_token_offsets, payload)
-            }
-            (SymbolWidth::U12, true) => {
-                self.encode_rows_inner::<true, true, CHECK>(rows, lut, row_token_offsets, payload)
-            }
-            (SymbolWidth::U12, false) => {
-                self.encode_rows_inner::<true, false, CHECK>(rows, lut, row_token_offsets, payload)
+            SymbolWidth::U12 => {
+                self.encode_rows_inner::<true, CHECK>(rows, lut, row_token_offsets, payload)
             }
         };
         if !ok {
@@ -322,14 +303,14 @@ impl EncodeView<'_> {
     }
 
     #[inline(never)]
-    fn encode_rows_inner<'a, const IS_U12: bool, const HAS_LP: bool, const CHECK: bool>(
+    fn encode_rows_inner<'a, const IS_U12: bool, const CHECK: bool>(
         &self,
         rows: &dyn RowSource<'a>,
         lut: Short2Lut<'_>,
         row_token_offsets: &mut Vec<u32>,
         payload: &mut Vec<u8>,
     ) -> bool {
-        let lp = if HAS_LP { self.long_prefixes } else { None };
+        let lp = self.long_prefixes;
         let mut pending: Option<u16> = None;
         let mut total_tokens = 0u32;
         let emit = |code: u16, pend: &mut Option<u16>, toks: &mut u32, out: &mut Vec<u8>| {

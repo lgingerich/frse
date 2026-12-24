@@ -1293,14 +1293,6 @@ impl<'a> RowSource<'a> for StrippedRows<'a, '_> {
     fn validity_bitmap(&self) -> Option<&[u8]> {
         self.rows.validity_bitmap()
     }
-    #[inline(always)]
-    fn row_is_head(&self, index: usize) -> bool {
-        self.prefix_lens.is_some() || self.rows.row_is_head(index)
-    }
-    #[inline(always)]
-    fn all_rows_are_heads(&self) -> bool {
-        self.prefix_lens.is_some() || self.rows.all_rows_are_heads()
-    }
     fn fill_batch(&self, start: usize, out: &mut [Option<&'a [u8]>]) -> usize {
         let count = self.rows.fill_batch(start, out);
         if count == 0 {

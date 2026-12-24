@@ -1306,7 +1306,10 @@ pub(in crate::page) fn decode_symbol_2h_or_span(
             table.decode_two_half(sym_view.stream, halves);
         }
     } else if table.has_long_prefixes() {
-        table.decode_tokens_long_prefix(sym_view.stream, tok_start..tok_end, dst);
+        table.decode_two_half_long_prefix(
+            sym_view.stream,
+            [(tok_start..tok_end, dst), (0..0, &mut [])],
+        );
     } else {
         table.decode_tokens(sym_view.stream, tok_start..tok_end, dst);
     }

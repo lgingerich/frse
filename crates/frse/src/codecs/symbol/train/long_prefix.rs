@@ -65,27 +65,19 @@ pub(super) const fn capped_body_tokens(actual_body_tokens: usize, len: usize) ->
 /// sampling counts for greedy selection and coverage gating.
 pub(super) struct MinedCandidates<'a> {
     mined: MinedBranchIntervals<'a>,
-    source_row_count: u32,
     sampled_nonempty_count: u32,
 }
 
 impl<'a> MinedCandidates<'a> {
-    pub(super) fn mine(
-        train_heads: &[(&'a [u8], u32)],
-        source_row_count: u32,
-        min_hits: usize,
-    ) -> Self {
-        let sampled_nonempty_count: u32 = narrow(train_heads.len());
-        let mined = mine_branch_intervals(
-            train_heads,
-            LONG_PREFIX_LEN_MIN,
-            LONG_PREFIX_LEN_MAX,
-            min_hits,
-        );
+    pub(super) fn mine(train_heads: &[(&'a [u8], u32)], min_hits: usize) -> Self {
         Self {
-            mined,
-            source_row_count,
-            sampled_nonempty_count,
+            mined: mine_branch_intervals(
+                train_heads,
+                LONG_PREFIX_LEN_MIN,
+                LONG_PREFIX_LEN_MAX,
+                min_hits,
+            ),
+            sampled_nonempty_count: narrow(train_heads.len()),
         }
     }
 
@@ -112,25 +104,13 @@ impl<'a> MinedCandidates<'a> {
 
     /// Greedily select up to `max_prefixes` candidates by marginal net wire byte gain, accounting
     /// for nested prefixes via lazy heap re-evaluation.
-    ///
-    /// When `is_subsampled_probe` is true (`projected_raw > scanned_raw`, i.e., `rows` is a
-    /// chunked subsample whose payload savings will be scaled up to the full block), single-chunk
-    /// localized runs (`span < min_global_span`) are skipped so `Delta16` local runs never
-    /// fabricate `eval_scale ×` global savings in tournament probes. Full-block training passes
-    /// `is_subsampled_probe = false`, keeping every unbiased cluster.
     pub(super) fn select(
         &self,
         max_prefixes: usize,
         row_scale: f64,
-        is_subsampled_probe: bool,
         token_bytes: f64,
     ) -> Vec<&'a [u8]> {
-        let min_span = if is_subsampled_probe && self.source_row_count >= 32 {
-            narrow((self.source_row_count as usize / 4).clamp(16, 48))
-        } else {
-            0
-        };
-        self.select_with_coverage(max_prefixes, row_scale, min_span, token_bytes)
+        self.select_with_coverage(max_prefixes, row_scale, 0, token_bytes)
             .0
     }
 
@@ -231,7 +211,7 @@ pub(crate) fn estimate_sample_savings(
     if sample_heads.len() < min_hits || max_prefixes == 0 || full_nonempty_rows == 0 {
         return LongPrefixSavingsEstimate::default();
     }
-    let mined = MinedCandidates::mine(sample_heads, 0, min_hits);
+    let mined = MinedCandidates::mine(sample_heads, min_hits);
     if mined.is_empty() {
         return LongPrefixSavingsEstimate::default();
     }

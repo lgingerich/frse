@@ -48,12 +48,11 @@ fn valid_nonempty_sampling_single_pass_determinism() {
     let src = CountingRows::new(&o1);
     let scan = scan_present_bytes(&src);
     src.2.set(0);
-    let raw = u64_to_usize(scan.rows_raw);
     let train_budget = 32 * 1024;
-    let a = collect_training_and_validation_samples(&src, &scan, raw, train_budget, true);
+    let a = collect_training_and_validation_samples(&src, &scan, train_budget, true);
     // With 75% valid rows, coprime striding visits O(sample) rows, far below `src.len()`.
     assert!(src.2.get() < src.len());
-    let b = collect_training_and_validation_samples(&src, &scan, raw, train_budget, true);
+    let b = collect_training_and_validation_samples(&src, &scan, train_budget, true);
     assert_eq!(
         (&a.train.slices, &a.val.slices),
         (&b.train.slices, &b.val.slices)
@@ -104,8 +103,7 @@ fn valid_nonempty_sampling_skewed_fallback() {
     let src2 = CountingRows::new(&o2);
     let scan2 = scan_present_bytes(&src2);
     src2.2.set(0);
-    let raw2 = u64_to_usize(scan2.rows_raw);
-    let sp = collect_training_and_validation_samples(&src2, &scan2, raw2, 16 * 1024, true);
+    let sp = collect_training_and_validation_samples(&src2, &scan2, 16 * 1024, true);
     assert!(src2.2.get() <= src2.len() * 2);
     let mut seen = HashSet::new();
     assert!(
@@ -116,21 +114,14 @@ fn valid_nonempty_sampling_skewed_fallback() {
             .all(|&r| seen.insert(r))
     );
     let mut scratch = EncodeScratch::default();
-    let (tbl, _enc) =
-        SymbolTable::train_scaled(&src2, raw2, &CodecConfig::default(), false, &mut scratch);
+    let (tbl, _enc) = SymbolTable::train(&src2, &CodecConfig::default(), false, &mut scratch);
     assert!(tbl.symbol_count() > 0 && s2.iter().all(|row| tbl.might_contain_bytes(row)));
 }
 
-fn assert_train_width(
-    rows: &[&[u8]],
-    target: usize,
-    mine_long_prefixes: bool,
-    want_w: SymbolWidth,
-) {
+fn assert_train_width(rows: &[&[u8]], mine_long_prefixes: bool, want_w: SymbolWidth) {
     let cfg = CodecConfig::default();
     let mut scratch = EncodeScratch::default();
-    let (tbl, mut enc) =
-        SymbolTable::train_scaled(&rows, target, &cfg, mine_long_prefixes, &mut scratch);
+    let (tbl, mut enc) = SymbolTable::train(&rows, &cfg, mine_long_prefixes, &mut scratch);
     let (mut ref_off, mut ref_pay) = (Vec::new(), Vec::new());
     enc.encode_rows_uniform(&rows, &mut ref_off, &mut ref_pay);
     assert_eq!(tbl.width(), want_w);
@@ -150,8 +141,8 @@ fn train_scaled_selects_u8_u12_and_empty() {
         })
         .collect();
     let u8_r: Vec<&[u8]> = u8_s.iter().map(Vec::as_slice).collect();
-    assert_train_width(&u8_r, 8 * 1024, false, SymbolWidth::U8);
-    assert_train_width(&u8_r, 8 * 1024, true, SymbolWidth::U8);
+    assert_train_width(&u8_r, false, SymbolWidth::U8);
+    assert_train_width(&u8_r, true, SymbolWidth::U8);
 
     let vocab: Vec<Vec<u8>> = (0..320usize)
         .map(|id| {
@@ -165,7 +156,7 @@ fn train_scaled_selects_u8_u12_and_empty() {
             .concat()
         })
         .collect();
-    let u12_s: Vec<Vec<u8>> = (0..1024usize)
+    let u12_s: Vec<Vec<u8>> = (0..8192usize)
         .map(|i| {
             (0..4)
                 .map(|k| vocab[(i * 7 + k * 79) % vocab.len()].as_slice())
@@ -174,7 +165,7 @@ fn train_scaled_selects_u8_u12_and_empty() {
         })
         .collect();
     let u12_r: Vec<&[u8]> = u12_s.iter().map(Vec::as_slice).collect();
-    assert_train_width(&u12_r, 512 * 1024, false, SymbolWidth::U12);
+    assert_train_width(&u12_r, false, SymbolWidth::U12);
 
     let empty: &[&[u8]] = &[b"", b""];
     let mut scratch = EncodeScratch::default();
@@ -213,9 +204,7 @@ fn train_validation_split_is_row_disjoint_for_long_rows_and_falls_back_below_eig
     let long_vec: Vec<&[u8]> = long_owned.iter().map(Vec::as_slice).collect();
     let long_rows = long_vec.as_slice();
     let scan = scan_present_bytes(&long_rows);
-    let raw = u64_to_usize(scan.rows_raw);
-    let split =
-        collect_training_and_validation_samples(&long_rows, &scan, raw * 16, 128 * 1024, true);
+    let split = collect_training_and_validation_samples(&long_rows, &scan, 128 * 1024, true);
     assert!(split.train.bytes > 0 && split.val.bytes > 0);
     assert!(
         split.train.slices.len() + split.val.slices.len() > long_rows.len(),
@@ -242,9 +231,7 @@ fn train_validation_split_is_row_disjoint_for_long_rows_and_falls_back_below_eig
     let ten_vec: Vec<&[u8]> = ten_owned.iter().map(Vec::as_slice).collect();
     let ten_rows = ten_vec.as_slice();
     let scan10 = scan_present_bytes(&ten_rows);
-    let raw10 = u64_to_usize(scan10.rows_raw);
-    let split10 =
-        collect_training_and_validation_samples(&ten_rows, &scan10, raw10, 256 * 1024, true);
+    let split10 = collect_training_and_validation_samples(&ten_rows, &scan10, 256 * 1024, true);
     assert!(split10.train.bytes > 0 && split10.val.bytes > 0);
     let train10: HashSet<usize> = split10
         .train
@@ -265,8 +252,7 @@ fn train_validation_split_is_row_disjoint_for_long_rows_and_falls_back_below_eig
     let four_vec: Vec<&[u8]> = four_owned.iter().map(Vec::as_slice).collect();
     let four_rows = four_vec.as_slice();
     let scan4 = scan_present_bytes(&four_rows);
-    let raw4 = u64_to_usize(scan4.rows_raw);
-    let split4 = collect_training_and_validation_samples(&four_rows, &scan4, raw4, 96 * 1024, true);
+    let split4 = collect_training_and_validation_samples(&four_rows, &scan4, 96 * 1024, true);
     assert!(split4.train.bytes > 0 && split4.val.bytes > 0);
     let train_tiles: HashSet<&[u8]> = split4.train.slices.iter().copied().collect();
     let val_tiles: HashSet<&[u8]> = split4.val.slices.iter().copied().collect();
@@ -287,18 +273,12 @@ fn small_subsample_keeps_compact_row_disjoint_validation() {
     let small_vec: Vec<&[u8]> = small_owned.iter().map(Vec::as_slice).collect();
     let small_rows = small_vec.as_slice();
     let scan_small = scan_present_bytes(&small_rows);
-    let raw_small = u64_to_usize(scan_small.rows_raw);
-    let split_small = collect_training_and_validation_samples(
-        &small_rows,
-        &scan_small,
-        raw_small * 26,
-        stage_sample_budget(SYMBOLS_MAX, raw_small),
-        true,
-    );
+    let split_small =
+        collect_training_and_validation_samples(&small_rows, &scan_small, 16 * 1024, true);
     assert!(split_small.val.bytes > 0);
     assert!(
-        (split_small.train.bytes as usize) * 10 >= raw_small * 9,
-        "expected >= 90% of small subsample in train, got {} / {raw_small}",
+        split_small.train.bytes >= 16 * 1024,
+        "expected >= 16 KiB in train, got {}",
         split_small.train.bytes
     );
     let small_train: HashSet<&[u8]> = split_small.train.slices.iter().copied().collect();
@@ -328,17 +308,15 @@ fn lpm_bpe_u12_fills_close_to_final_cap_on_high_vocabulary_text() {
                 .join(&b'/')
         })
         .collect();
-    let rows_vec: Vec<&[u8]> = rows_owned.iter().map(Vec::as_slice).collect();
+    let rows_vec: Vec<&[u8]> = rows_owned
+        .iter()
+        .cycle()
+        .take(rows_owned.len() * 4)
+        .map(Vec::as_slice)
+        .collect();
     let rows = rows_vec.as_slice();
-    let total_raw: usize = rows.iter().map(|r| r.len()).sum();
     let mut scratch = EncodeScratch::default();
-    let (tbl, _enc) = SymbolTable::train_scaled(
-        &rows,
-        total_raw * 4,
-        &CodecConfig::default(),
-        false,
-        &mut scratch,
-    );
+    let (tbl, _enc) = SymbolTable::train(&rows, &CodecConfig::default(), false, &mut scratch);
     assert_eq!(tbl.width(), SymbolWidth::U12);
     assert!(
         usize::from(tbl.symbol_count()) >= 3900,
@@ -419,8 +397,7 @@ fn evenly_strided_long_row_tiling_covers_full_blob_and_trailing_tail() {
 
     let rows: &[&[u8]] = &[blob.as_slice()];
     let scan = scan_present_bytes(&rows);
-    let raw = u64_to_usize(scan.rows_raw);
-    let split = collect_training_and_validation_samples(&rows, &scan, raw, 64 * 1024, true);
+    let split = collect_training_and_validation_samples(&rows, &scan, 64 * 1024, true);
 
     let mut max_tile_id = 0usize;
     let mut saw_late_quarter = false;
@@ -449,14 +426,8 @@ fn evenly_strided_long_row_tiling_covers_full_blob_and_trailing_tail() {
     small_blob.resize(8 * tile_size + tail_len, b'z');
     let small_rows: &[&[u8]] = &[small_blob.as_slice()];
     let small_scan = scan_present_bytes(&small_rows);
-    let small_raw = u64_to_usize(small_scan.rows_raw);
-    let small_split = collect_training_and_validation_samples(
-        &small_rows,
-        &small_scan,
-        small_raw,
-        16 * 1024,
-        false,
-    );
+    let small_split =
+        collect_training_and_validation_samples(&small_rows, &small_scan, 16 * 1024, false);
     assert!(
         small_split
             .train
@@ -477,8 +448,7 @@ fn single_null_in_large_block_stays_o_sample() {
     let src = CountingRows::new(&opts);
     let scan = scan_present_bytes(&src);
     src.2.set(0);
-    let raw = u64_to_usize(scan.rows_raw);
-    let split = collect_training_and_validation_samples(&src, &scan, raw, 16 * 1024, false);
+    let split = collect_training_and_validation_samples(&src, &scan, 16 * 1024, false);
     assert!(split.train.bytes >= 16 * 1024);
     assert!(
         src.2.get() < 1500,
@@ -533,10 +503,8 @@ fn incompressible_fast_reject_skips_u12_on_random_binary_but_keeps_3k_vocab() {
     let random_refs: Vec<&[u8]> = random_owned.iter().map(Vec::as_slice).collect();
     assert!(is_incompressible_binary(&random_refs));
     let mut scratch = EncodeScratch::default();
-    let random_raw: usize = random_refs.iter().map(|r| r.len()).sum();
-    let (random_tbl, _) = SymbolTable::train_scaled(
+    let (random_tbl, _) = SymbolTable::train(
         &random_refs.as_slice(),
-        random_raw,
         &CodecConfig::default(),
         true,
         &mut scratch,
@@ -559,10 +527,8 @@ fn incompressible_fast_reject_skips_u12_on_random_binary_but_keeps_3k_vocab() {
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         assert!(!is_incompressible_binary(&refs));
         if vocab_size == 1_000 {
-            let raw: usize = refs.iter().map(|r| r.len()).sum();
-            let (tbl, _) = SymbolTable::train_scaled(
+            let (tbl, _) = SymbolTable::train(
                 &refs.as_slice(),
-                raw,
                 &CodecConfig::default(),
                 false,
                 &mut scratch,
@@ -575,12 +541,15 @@ fn incompressible_fast_reject_skips_u12_on_random_binary_but_keeps_3k_vocab() {
     // 3. A 3,000-token skewed random 16-byte binary vocabulary (all 256 bytes present) must
     //    both pass the bigram gate and train U12.
     let skewed_owned = make_random_binary_vocab_rows(3_000, 0x2468_ACE0_1357_9BDFu64, true);
-    let skewed_refs: Vec<&[u8]> = skewed_owned.iter().map(Vec::as_slice).collect();
+    let skewed_refs: Vec<&[u8]> = skewed_owned
+        .iter()
+        .cycle()
+        .take(skewed_owned.len() * 4)
+        .map(Vec::as_slice)
+        .collect();
     assert!(!is_incompressible_binary(&skewed_refs));
-    let skewed_raw: usize = skewed_refs.iter().map(|r| r.len()).sum();
-    let (skewed_tbl, _) = SymbolTable::train_scaled(
+    let (skewed_tbl, _) = SymbolTable::train(
         &skewed_refs.as_slice(),
-        skewed_raw * 4,
         &CodecConfig::default(),
         false,
         &mut scratch,
@@ -598,8 +567,7 @@ fn progressive_train_budget_covers_rows_uniformly() {
 
     let rows = rows_vec.as_slice();
     let scan = scan_present_bytes(&rows);
-    let raw = u64_to_usize(scan.rows_raw);
-    let split = collect_training_and_validation_samples(&rows, &scan, raw, 64 * 1024, true);
+    let split = collect_training_and_validation_samples(&rows, &scan, 64 * 1024, true);
 
     let mut seen_start = false;
     let mut seen_end = false;
@@ -665,13 +633,7 @@ fn u12_coalesced_vocab_promotes_to_u8_and_blocks_bogus_long_prefixes() {
     let total_raw: usize = rows.iter().map(|r| r.len()).sum();
 
     let mut scratch = EncodeScratch::default();
-    let (tbl, mut enc) = SymbolTable::train_scaled(
-        &rows,
-        total_raw,
-        &CodecConfig::default(),
-        false,
-        &mut scratch,
-    );
+    let (tbl, mut enc) = SymbolTable::train(&rows, &CodecConfig::default(), false, &mut scratch);
     assert_eq!(tbl.width(), SymbolWidth::U8);
     assert!(usize::from(tbl.symbol_count()) <= 256);
     let mut payload = Vec::new();
@@ -791,32 +753,6 @@ fn u12_full_long_prefix_strip_preserves_usage_and_roundtrips() {
     );
 }
 
-struct TiledRowsWithHeads<'a> {
-    rows: &'a [&'a [u8]],
-    is_head: &'a [bool],
-}
-
-impl<'a> RowSource<'a> for TiledRowsWithHeads<'a> {
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-    fn has_nulls(&self) -> bool {
-        false
-    }
-    fn null_count(&self) -> usize {
-        0
-    }
-    fn row_opt(&self, index: usize) -> Option<&'a [u8]> {
-        Some(self.rows[index])
-    }
-    fn row_is_head(&self, index: usize) -> bool {
-        self.is_head[index]
-    }
-    fn all_rows_are_heads(&self) -> bool {
-        false
-    }
-}
-
 fn make_tiled_long_row_probe_data(
     tiles_per_row: usize,
     sampled_heads: usize,
@@ -851,44 +787,23 @@ fn make_tiled_long_row_probe_data(
 
 #[test]
 fn tiled_long_row_probe_extrapolates_true_row_heads_without_bogus_long_prefixes() {
-    // 2,000 x 16 KiB rows (32 MiB total) tiled into 512 B slices where only 1 in 32 slices
-    // has `row_is_head == true`. Real savings of a 48 B head prefix are < 0.5%, so fixing
-    // `projected_valid_nonempty` and `heads_scale` must keep it below the 2.0% LongPrefix gate.
-    let (tiles_per_row, sampled_heads) = (32usize, 20usize);
-    let target_rows = 2_000u64;
-    let target_raw =
-        target_rows * (tiles_per_row as u64) * (TRAINING_SAMPLE_CHUNK_BYTES_MAX as u64);
-    let (owned, is_head) = make_tiled_long_row_probe_data(tiles_per_row, sampled_heads);
+    // 64 x 16 KiB rows (1 MiB total) where every row shares a 48 B head prefix (< 0.3% of raw
+    // bytes). `LongRowTiler` must mark only tile 0 as `is_head`, keeping LongPrefix below the 2% gate.
+    let (tiles_per_row, num_rows) = (32usize, 64usize);
+    let (tiles, _) = make_tiled_long_row_probe_data(tiles_per_row, num_rows);
+    let owned: Vec<Vec<u8>> = tiles
+        .chunks_exact(tiles_per_row)
+        .map(|chunk| chunk.concat())
+        .collect();
     let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-    let tiled = TiledRowsWithHeads {
-        rows: &refs,
-        is_head: &is_head,
-    };
+    let rows = refs.as_slice();
 
-    let scan = scan_present_bytes(&tiled);
-    assert_eq!(
-        scan.rows_valid_nonempty,
-        (sampled_heads * tiles_per_row) as u64
-    );
-    assert_eq!(scan.rows_valid_nonempty_heads, sampled_heads as u64);
+    let scan = scan_present_bytes(&rows);
+    assert_eq!(scan.rows_valid_nonempty, num_rows as u64);
 
     let cfg = CodecConfig::default();
-    let schedule = build_schedule(&scan, target_raw, &cfg, true);
-    assert_eq!(schedule.projected_valid_nonempty, target_rows);
-    assert_eq!(
-        schedule.u12_floor,
-        u12_wire_floor(
-            target_raw,
-            target_rows,
-            usize::from(schedule.distinct_bytes),
-            true,
-        )
-    );
-    assert!((heads_scale(sampled_heads, schedule) - 100.0).abs() < 1e-6);
-
     let mut scratch = EncodeScratch::default();
-    let (tbl, _) =
-        SymbolTable::train_scaled(&tiled, u64_to_usize(target_raw), &cfg, true, &mut scratch);
+    let (tbl, _) = SymbolTable::train(&rows, &cfg, true, &mut scratch);
     assert_eq!(tbl.prefix_count(), 0);
     assert!((0..usize::from(tbl.body_count())).any(|i| tbl.phrase(i).len() > 1));
 }
@@ -921,7 +836,7 @@ fn assert_bimodal_split_balanced(
     let rows = refs.as_slice();
     let scan = scan_present_bytes(&rows);
     let raw = u64_to_usize(scan.rows_raw);
-    let split = collect_training_and_validation_samples(&rows, &scan, raw, 256 * 1024, true);
+    let split = collect_training_and_validation_samples(&rows, &scan, 256 * 1024, true);
 
     assert_eq!(
         split
@@ -987,8 +902,7 @@ fn bimodal_outlier_blob_populates_both_train_and_validation_and_compresses_well(
         refs.insert(blob_idx, small_blob);
         let rows = refs.as_slice();
         let scan = scan_present_bytes(&rows);
-        let split =
-            collect_training_and_validation_samples(&rows, &scan, 160 * 1024, 16 * 1024, true);
+        let split = collect_training_and_validation_samples(&rows, &scan, 16 * 1024, true);
         let train_blob: usize = split
             .train
             .slices
@@ -1020,24 +934,24 @@ fn prune_selected_symbols_reports_pruned_hits_accurately() {
     let (p2, _, _) = bpe.materialize_pair((2u32 << 16) | 3u32); // ("c", "d") -> "cd"
     let mut counts = vec![0u32; bpe.active.spans.len()];
 
-    // Dropping a 0-hit phrase does not invalidate pre-prune token counts.
+    // Dropping a 0-hit phrase leaves all singles plus the profitable multi-byte phrase.
     counts[usize::from(p1)] = 10;
     counts[usize::from(p2)] = 0;
-    let (sel_clean, pruned_clean) =
+    let sel_clean =
         workspace::prune_selected_symbols(&bpe.active, &counts, 26, 256, 1.0, SymbolWidth::U8);
-    assert!(!pruned_clean && sel_clean.len() == 27);
+    assert_eq!(sel_clean.len(), 27);
 
-    // Dropping an unprofitable hit phrase (L=2, hits=2 at scale 1.0) sets `pruned_hits`.
+    // Dropping an unprofitable hit phrase (L=2, hits=2 at scale 1.0) still keeps only p1.
     counts[usize::from(p2)] = 2;
-    let (sel_unprof, pruned_unprof) =
+    let sel_unprof =
         workspace::prune_selected_symbols(&bpe.active, &counts, 26, 256, 1.0, SymbolWidth::U8);
-    assert!(pruned_unprof && sel_unprof.len() == 27);
+    assert_eq!(sel_unprof.len(), 27);
 
-    // Truncating profitable hit phrases to `final_cap` also sets `pruned_hits`.
+    // Truncating profitable hit phrases to `final_cap` caps total symbols at 27.
     counts[usize::from(p2)] = 10;
-    let (sel_trunc, pruned_trunc) =
+    let sel_trunc =
         workspace::prune_selected_symbols(&bpe.active, &counts, 26, 27, 1.0, SymbolWidth::U8);
-    assert!(pruned_trunc && sel_trunc.len() == 27);
+    assert_eq!(sel_trunc.len(), 27);
 }
 
 fn make_structured_log_rows(count: usize) -> Vec<Vec<u8>> {
@@ -1073,12 +987,12 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
     let rows = rows_refs.as_slice();
     let scan = scan_present_bytes(&rows);
     let cfg = CodecConfig::default();
-    let schedule = build_schedule(&scan, scan.rows_raw, &cfg, false);
+    let schedule = build_schedule(&scan, &cfg, false);
     assert!(schedule.allow_u12);
-    let scanned_raw = u64_to_usize(schedule.scanned_raw);
-    let u8_budget = stage_sample_budget(256, scanned_raw);
-    let budget = stage_sample_budget(usize::from(schedule.symbols_max), scanned_raw).max(u8_budget);
-    let split = collect_training_and_validation_samples(&rows, &scan, scanned_raw, budget, true);
+    let total_raw = u64_to_usize(schedule.total_raw);
+    let u8_budget = stage_sample_budget(256, total_raw);
+    let budget = stage_sample_budget(usize::from(schedule.symbols_max), total_raw).max(u8_budget);
+    let split = collect_training_and_validation_samples(&rows, &scan, budget, true);
     let (sub_rows, sub_heads, sub_bytes) = split.sub_stride_train(u8_budget);
     let u8_slice = (sub_rows.as_slice(), sub_heads.as_slice(), sub_bytes);
     let mut scratch = EncodeScratch::default();
@@ -1091,11 +1005,10 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
         distinct_bytes: schedule.distinct_bytes,
         final_cap: 256,
         rounds: schedule.bpe_rounds,
-        projected_raw: schedule.projected_raw,
+        total_raw: schedule.total_raw,
         width: SymbolWidth::U8,
     };
-    let (_sel, exact_toks) = run_lpm_bpe(bpe, short2, &stage);
-    assert!(exact_toks.is_none());
+    let _sel = run_lpm_bpe(bpe, short2, &stage);
     let unpruned_train_tokens: usize = bpe.symbol_counts.iter().map(|&c| c as usize).sum();
 
     let ctx = StageCtx {
@@ -1104,21 +1017,13 @@ fn u8_stage_recounts_pruned_table_when_prune_selected_symbols_drops_hit_phrases(
         schedule,
         mined: None,
     };
-    let (u8_gate_est, u8_eval_est) = run_u8_stage(bpe, short2, u8_slice, &ctx);
-    assert_eq!(Some(u8_gate_est), u8_eval_est);
-
-    let (eval_samples, eval_is_head, eval_scale, _) = split.eval_samples(scanned_raw);
-    let expected_eval = evaluate_candidate(
-        bpe,
-        short2,
-        true,
-        SymbolWidth::U8,
-        (eval_samples, eval_is_head, eval_scale),
-    );
+    let u8_gate_est = run_u8_stage(bpe, short2, u8_slice, &ctx);
+    let eval = split.eval_samples(total_raw);
+    let expected_eval = evaluate_active(bpe, short2, SymbolWidth::U8, eval);
     assert_eq!(u8_gate_est, expected_eval);
-    let train_scale = (schedule.projected_raw as f64) / f64::from(u8_slice.2);
+    let train_scale = (schedule.total_raw as f64) / f64::from(u8_slice.2);
     let stale_est = wire_estimate(
-        bpe.u8_stash.wire_len(),
+        bpe.active.wire_len(),
         SymbolWidth::U8,
         unpruned_train_tokens,
         train_scale,
@@ -1143,14 +1048,13 @@ fn scan_present_bytes_covers_all_lengths_and_byte_values() {
     let expected_nonempty = refs.iter().filter(|r| !r.is_empty()).count();
     assert_eq!(scan.rows_raw, expected_raw as u64);
     assert_eq!(scan.rows_valid_nonempty, expected_nonempty as u64);
-    assert_eq!(scan.rows_valid_nonempty_heads, expected_nonempty as u64);
     assert_eq!(scan.present, [u64::MAX; 4]);
 }
 
 #[test]
 fn pair_table_transitions_32k_to_131k_and_back_without_stale_slots() {
     let mut bpe = BpeWorkspace::new();
-    let lens = vec![1u8; 512];
+    let spans = vec![super::super::index::PhraseSpan::new(0, 1); 512];
 
     // 1. Start in 32K mode (`live_count <= 256`), push past dense threshold (> 8,192 distinct
     //    pairs) so dense-clear runs on growth.
@@ -1160,14 +1064,14 @@ fn pair_table_transitions_32k_to_131k_and_back_without_stale_slots() {
             bpe.pairs.inc(a, b);
         }
     }
-    assert!(bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0) == 0); // all count == 1
+    assert!(bpe.pairs.collect_candidates(&spans, 64, 1.5, 1.0) == 0); // all count == 1
 
     // 2. Grow to 131K (`live_count > 256`): all prior 32K slots must be wiped cleanly.
     bpe.pairs.prepare_for_live(400);
     for _ in 0..20 {
         bpe.pairs.inc(300, 301);
     }
-    let found = bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0);
+    let found = bpe.pairs.collect_candidates(&spans, 64, 1.5, 1.0);
     assert_eq!(found, 1);
     assert_eq!(bpe.pairs.cands()[0], (20, (300u32 << 16) | 301));
 
@@ -1177,11 +1081,11 @@ fn pair_table_transitions_32k_to_131k_and_back_without_stale_slots() {
     for _ in 0..18 {
         bpe.pairs.inc(10, 11);
     }
-    let found_small = bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0);
+    let found_small = bpe.pairs.collect_candidates(&spans, 64, 1.5, 1.0);
     assert_eq!(found_small, 1);
     assert_eq!(bpe.pairs.cands()[0], (18, (10u32 << 16) | 11));
 
     // 4. Re-grow to 131K: no stale `(300, 301)` from step 2 may reappear!
     bpe.pairs.prepare_for_live(512);
-    assert_eq!(bpe.pairs.collect_candidates(&lens, 64, 1.5, 1.0), 0);
+    assert_eq!(bpe.pairs.collect_candidates(&spans, 64, 1.5, 1.0), 0);
 }

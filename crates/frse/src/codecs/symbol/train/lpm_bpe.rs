@@ -1,6 +1,8 @@
 //! Deterministic geometric Longest-Prefix-Match BPE (`Geo-LPM-BPE`) trainer unified across
 //! both `U8` (`<= 256` phrases) and `U12` (`257..=SYMBOLS_MAX` phrases) symbol dictionaries.
 
+use std::ops::ControlFlow;
+
 use super::super::index::Short2Scratch;
 use super::super::{PHRASE_LEN_MAX, SYMBOLS_MAX, SymbolWidth};
 use super::sample::for_each_strided_budget;
@@ -21,17 +23,17 @@ pub(super) struct LpmBpeStage<'a> {
     pub(super) distinct_bytes: u16,
     pub(super) final_cap: u16,
     pub(super) rounds: u8,
-    pub(super) projected_raw: u64,
+    pub(super) total_raw: u64,
     pub(super) width: SymbolWidth,
 }
 
 /// Train a `U8` or `U12` symbol dictionary into `bpe.active` using geometric LPM-aligned BPE,
-/// returning `(selected_symbol_indices, exact_final_tokens)`.
+/// returning the selected symbol indices.
 pub(super) fn run_lpm_bpe(
     bpe: &mut BpeWorkspace,
     short2: &mut Short2Scratch,
     stage: &LpmBpeStage<'_>,
-) -> (Vec<usize>, Option<usize>) {
+) -> Vec<usize> {
     let final_cap = usize::from(stage.final_cap);
     let distinct_bytes = usize::from(stage.distinct_bytes);
     assert!(
@@ -43,7 +45,7 @@ pub(super) fn run_lpm_bpe(
     let mut live_ids: Vec<u16> = Vec::with_capacity(final_cap.clamp(256, SYMBOLS_MAX));
     live_ids.extend(0..narrow::<u16, _>(distinct_bytes));
     let (mut is_singles, mut force_full, mut counts_fresh) = (true, false, false);
-    let full_scale = (stage.projected_raw as f64) / f64::from(stage.train_bytes);
+    let full_scale = (stage.total_raw as f64) / f64::from(stage.train_bytes);
     let rounds = usize::from(stage.rounds);
     let max_rounds = if rounds == 0 {
         0
@@ -83,16 +85,14 @@ pub(super) fn run_lpm_bpe(
         bpe.active.spans.len(),
         "final LPM pass populates one count per active phrase"
     );
-    let final_tokens: usize = bpe.symbol_counts.iter().map(|&c| c as usize).sum();
-    let (selected, pruned_hits) = prune_selected_symbols(
+    prune_selected_symbols(
         &bpe.active,
         &bpe.symbol_counts,
         distinct_bytes,
         final_cap,
         full_scale,
         stage.width,
-    );
-    (selected, (!pruned_hits).then_some(final_tokens))
+    )
 }
 
 /// Returns `Some(true)` if new phrases were added, `Some(false)` to retry with full sample,
@@ -129,7 +129,7 @@ fn run_lpm_round(
     } else {
         visited_bytes
     } as f64;
-    let round_scale = (stage.projected_raw as f64) / denom;
+    let round_scale = (stage.total_raw as f64) / denom;
     let rem_slots =
         final_cap.saturating_sub(count_active_live(bpe, live_ids, round_scale, stage.width));
     if rem_slots == 0
@@ -151,7 +151,7 @@ fn run_lpm_round(
         stage.width,
     );
     let cand_n = bpe.pairs.collect_candidates(
-        &bpe.active_lens,
+        &bpe.active.spans,
         add_budget,
         stage.width.code_bytes(),
         round_scale,
@@ -228,16 +228,23 @@ fn scan_lpm<const COUNT_PAIRS: bool>(
         let phrase_len_max = usize::from(PHRASE_LEN_MAX);
         for_each_strided_budget(stage.train_samples, train_bytes, budget, |row| {
             let (mut prev, mut prev_len) = (TOKEN_SENTINEL, 0usize);
-            index.for_each_match_with_len(row, table_bytes, single, short2_lut, |len, code| {
-                counts[usize::from(code)] += 1;
-                if COUNT_PAIRS {
-                    if prev != TOKEN_SENTINEL && prev_len + len <= phrase_len_max {
-                        pairs.inc(prev, code);
+            let _ = index.try_for_each_match_with_len(
+                row,
+                table_bytes,
+                single,
+                short2_lut,
+                |len, code| {
+                    counts[usize::from(code)] += 1;
+                    if COUNT_PAIRS {
+                        if prev != TOKEN_SENTINEL && prev_len + len <= phrase_len_max {
+                            pairs.inc(prev, code);
+                        }
+                        prev = code;
+                        prev_len = len;
                     }
-                    prev = code;
-                    prev_len = len;
-                }
-            });
+                    ControlFlow::Continue(())
+                },
+            );
         })
     }
 }
@@ -252,7 +259,7 @@ fn count_active_live(
         .iter()
         .filter(|&&id| {
             let idx = usize::from(id);
-            let len = usize::from(bpe.active_lens[idx]);
+            let len = bpe.active.spans[idx].len();
             len == 1
                 || (bpe.symbol_counts[idx] > 0
                     && multi_byte_net_gain(
@@ -277,7 +284,7 @@ fn prune_live_ids(
     if evict_zero_hits {
         live_ids.retain(|&id| {
             let idx = usize::from(id);
-            bpe.active_lens[idx] == 1 || bpe.symbol_counts[idx] > 0
+            bpe.active.spans[idx].len() == 1 || bpe.symbol_counts[idx] > 0
         });
     }
     let max_keep = SYMBOLS_MAX.saturating_sub(add_budget);
@@ -290,7 +297,7 @@ fn prune_live_ids(
         .copied()
         .filter(|&id| {
             let idx = usize::from(id);
-            let len = usize::from(bpe.active_lens[idx]);
+            let len = bpe.active.spans[idx].len();
             len > 1
                 && multi_byte_net_gain(u64::from(bpe.symbol_counts[idx]), len, train_scale, width)
                     .is_none()

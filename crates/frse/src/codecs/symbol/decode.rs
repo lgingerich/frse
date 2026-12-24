@@ -37,6 +37,24 @@ impl SymbolTable {
         (tok0 >= body_count).then(|| self.long_prefix(tok0 - body_count))
     }
 
+    /// Copy a leading token-0 `LongPrefix` into `target` (advancing `tokens.start`), returning
+    /// bytes written (`0` if token 0 is a body phrase).
+    #[inline(always)]
+    fn copy_leading_long_prefix(
+        &self,
+        payload: &[u8],
+        tokens: &mut Range<usize>,
+        target: &mut [u8],
+    ) -> usize {
+        let Some(prefix) = self.peek_long_prefix(payload, tokens.start) else {
+            return 0;
+        };
+        let take = prefix.len().min(target.len());
+        target[..take].copy_from_slice(&prefix[..take]);
+        tokens.start += 1;
+        take
+    }
+
     /// Branchless single-row decoder for token range `tokens` into `target`, handling an optional
     /// token-0 `LongPrefix` (`code >= body_count`) when `self.has_long_prefixes()` is true.
     #[inline]
@@ -49,14 +67,7 @@ impl SymbolTable {
         if tokens.is_empty() || self.body_count == 0 {
             return 0;
         }
-        let written_prefix = if let Some(prefix) = self.peek_long_prefix(payload, tokens.start) {
-            let take = prefix.len().min(target.len());
-            target[..take].copy_from_slice(&prefix[..take]);
-            tokens.start += 1;
-            take
-        } else {
-            0
-        };
+        let written_prefix = self.copy_leading_long_prefix(payload, &mut tokens, target);
         written_prefix + self.decode_stream(payload, tokens, &mut target[written_prefix..])
     }
 
@@ -72,14 +83,7 @@ impl SymbolTable {
         if tokens.is_empty() || target.is_empty() || self.body_count == 0 {
             return 0;
         }
-        let written_prefix = if let Some(prefix) = self.peek_long_prefix(payload, tokens.start) {
-            let take = prefix.len().min(target.len());
-            target[..take].copy_from_slice(&prefix[..take]);
-            tokens.start += 1;
-            take
-        } else {
-            0
-        };
+        let written_prefix = self.copy_leading_long_prefix(payload, &mut tokens, target);
         let target_rest = &mut target[written_prefix..];
         if target_rest.is_empty() || tokens.is_empty() {
             return written_prefix;
@@ -128,30 +132,6 @@ impl SymbolTable {
         let _ = self.decode_stream(payload, tokens, target);
     }
 
-    /// Decode a contiguous span of tokens that may include self-delimiting token-0 `LongPrefix`
-    /// codes (`code >= body_count`) into `target`.
-    #[inline(never)]
-    pub(crate) fn decode_tokens_long_prefix(
-        &self,
-        payload: &[u8],
-        tokens: Range<usize>,
-        target: &mut [u8],
-    ) {
-        if tokens.is_empty() || self.body_count == 0 {
-            return;
-        }
-        dispatch!(simd_level(), simd => {
-            match self.width {
-                SymbolWidth::U8 => {
-                    decode_lp_tail_stream(simd, self.u8_codec(), payload, tokens, target);
-                }
-                SymbolWidth::U12 => {
-                    decode_lp_tail_stream(simd, self.u12_codec(), payload, tokens, target);
-                }
-            }
-        });
-    }
-
     /// Single-pass direct-to-output prefixed row decoder for `const_prefix`-framed rows.
     #[inline]
     pub(crate) fn decode_prefixed_direct(
@@ -173,49 +153,19 @@ impl SymbolTable {
     fn decode_prefixed_direct_lp<S: Simd, const HAS_LP: bool>(
         &self,
         simd: S,
-        (payload, cp): (&[u8], &[u8]),
+        src: (&[u8], &[u8]),
         out: (&mut [u8], &[u32]),
         next_group: impl FnMut(&mut [usize; 65]) -> usize,
     ) {
-        match (self.width, self.len_max <= 8) {
-            (SymbolWidth::U8, true) => {
-                decode_prefixed_direct_inner::<S, HAS_LP, U8CodecSpec, Store64>(
-                    self,
-                    simd,
-                    Store64,
-                    (payload, cp),
-                    out,
-                    next_group,
+        match self.width {
+            SymbolWidth::U8 => {
+                decode_prefixed_direct_width::<S, HAS_LP, U8CodecSpec>(
+                    self, simd, src, out, next_group,
                 );
             }
-            (SymbolWidth::U8, false) => {
-                decode_prefixed_direct_inner::<S, HAS_LP, U8CodecSpec, Store128<S>>(
-                    self,
-                    simd,
-                    Store128(simd),
-                    (payload, cp),
-                    out,
-                    next_group,
-                );
-            }
-            (SymbolWidth::U12, true) => {
-                decode_prefixed_direct_inner::<S, HAS_LP, U12CodecSpec, Store64>(
-                    self,
-                    simd,
-                    Store64,
-                    (payload, cp),
-                    out,
-                    next_group,
-                );
-            }
-            (SymbolWidth::U12, false) => {
-                decode_prefixed_direct_inner::<S, HAS_LP, U12CodecSpec, Store128<S>>(
-                    self,
-                    simd,
-                    Store128(simd),
-                    (payload, cp),
-                    out,
-                    next_group,
+            SymbolWidth::U12 => {
+                decode_prefixed_direct_width::<S, HAS_LP, U12CodecSpec>(
+                    self, simd, src, out, next_group,
                 );
             }
         }
@@ -390,10 +340,16 @@ trait SymCodec<'a>: Copy {
     fn load_entry(self, code: usize) -> Self::Entry;
     fn store_entry<W: CopyStore>(self, store: W, entry: Self::Entry, dst: &mut [u8]);
     fn entry_len_bounded(self, entry: Self::Entry) -> usize;
-    fn emit_16(self, code: usize, dst: &mut [u8]) -> usize;
     fn phrase_exact(self, code: usize) -> &'a [u8];
     fn peel_odd_start(self, payload: &[u8], tokens: &mut Range<usize>, out: &mut &mut [u8]);
     fn assert_even_tail(self, tail: &Range<usize>);
+
+    #[inline(always)]
+    fn emit_16(self, code: usize, dst: &mut [u8]) -> usize {
+        let entry = self.load_entry(code);
+        self.store_entry(Store16, entry, dst);
+        self.entry_len_bounded(entry)
+    }
 
     #[inline(always)]
     fn emit_16_or_exact(self, code: usize, dst: &mut [u8], pos: usize) -> usize {
@@ -463,13 +419,6 @@ impl<'a> SymCodec<'a> for U8Codec<'a> {
     #[inline(always)]
     fn entry_len_bounded(self, code: usize) -> usize {
         usize::from(self.lens[code] & PHRASE_LEN_BOUND_MASK)
-    }
-
-    #[inline(always)]
-    fn emit_16(self, code: usize, dst: &mut [u8]) -> usize {
-        let c = code & 0xFF;
-        dst[..16].copy_from_slice(&self.table[c]);
-        usize::from(self.lens[c])
     }
 
     #[inline(always)]
@@ -549,14 +498,6 @@ impl<'a> SymCodec<'a> for U12Codec<'a> {
     }
 
     #[inline(always)]
-    fn emit_16(self, code: usize, dst: &mut [u8]) -> usize {
-        let m = self.meta[code & (SYMBOLS_MAX - 1)];
-        let off = (m as usize) & U12_OFF_MASK;
-        dst[..16].copy_from_slice(&self.dict_bytes[off..off + 16]);
-        (m >> U12_META_LEN_SHIFT) as usize
-    }
-
-    #[inline(always)]
     fn phrase_exact(self, code: usize) -> &'a [u8] {
         let m = self.meta[code];
         let off = (m as usize) & U12_OFF_MASK;
@@ -607,6 +548,30 @@ impl SymCodecSpec for U12CodecSpec {
     #[inline(always)]
     fn bind(sym: &SymbolTable) -> U12Codec<'_> {
         sym.u12_codec()
+    }
+}
+
+#[inline(always)]
+fn decode_prefixed_direct_width<S: Simd, const HAS_LP: bool, Spec: SymCodecSpec>(
+    sym: &SymbolTable,
+    simd: S,
+    src: (&[u8], &[u8]),
+    out: (&mut [u8], &[u32]),
+    next_group: impl FnMut(&mut [usize; 65]) -> usize,
+) {
+    if sym.len_max <= 8 {
+        decode_prefixed_direct_inner::<S, HAS_LP, Spec, Store64>(
+            sym, simd, Store64, src, out, next_group,
+        );
+    } else {
+        decode_prefixed_direct_inner::<S, HAS_LP, Spec, Store128<S>>(
+            sym,
+            simd,
+            Store128(simd),
+            src,
+            out,
+            next_group,
+        );
     }
 }
 
@@ -1340,16 +1305,20 @@ mod tests {
             let fx = build_lp_stream_fixture(width, body_count, &lp_list);
             let tok_count = fx.tok_count as usize;
             let mut single_out = vec![0xA5u8; fx.expected.len()];
-            fx.table
-                .decode_tokens_long_prefix(&fx.payload, 0..tok_count, &mut single_out);
+            fx.table.decode_two_half_long_prefix(
+                &fx.payload,
+                [(0..tok_count, &mut single_out), (0..0, &mut [])],
+            );
             assert_eq!(single_out, fx.expected);
 
             for start_row in [1usize, 2, 3] {
                 let ts = fx.row_tok_ends[start_row] as usize;
                 let bs = fx.row_byte_ends[start_row] as usize;
                 let mut slice_out = vec![0xA5u8; fx.expected.len() - bs];
-                fx.table
-                    .decode_tokens_long_prefix(&fx.payload, ts..tok_count, &mut slice_out);
+                fx.table.decode_two_half_long_prefix(
+                    &fx.payload,
+                    [(ts..tok_count, &mut slice_out), (0..0, &mut [])],
+                );
                 assert_eq!(slice_out, &fx.expected[bs..]);
             }
 

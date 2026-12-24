@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+use std::ops::ControlFlow;
+
 use super::super::index::{IndexBuildScratch, PhraseIndex, PhraseSpan, Short2Lut, Short2Scratch};
 use super::super::{PHRASE_LEN_MAX, SymbolWidth};
 use crate::util::bytes::{FIBONACCI_HASH_MULTIPLIER, FastBytesBuildHasher, PrefixHashMatcher};
@@ -98,16 +100,6 @@ impl CandidateTable {
             size_of::<u16>() + self.prefix_count() + self.lp_bytes.len()
         };
         4 + lp_wire + self.spans.len() + self.bytes.len()
-    }
-
-    pub(super) fn copy_selected_from(&mut self, src: &Self, selected: &[usize]) {
-        self.clear();
-        for &old_index in selected {
-            let span = src.spans[old_index];
-            let target_offset = self.bytes.len();
-            self.bytes.extend_from_slice(span.bytes(&src.bytes));
-            self.spans.push(PhraseSpan::new(target_offset, span.len()));
-        }
     }
 
     /// Compact `self` in-place to strictly ascending `sorted_indices`.
@@ -257,7 +249,7 @@ impl PairTable {
     /// and keep up to `2 * add_budget` candidates.
     pub(super) fn collect_candidates(
         &mut self,
-        active_lens: &[u8],
+        active_spans: &[PhraseSpan],
         add_budget: usize,
         code_bytes: f64,
         train_scale: f64,
@@ -283,8 +275,8 @@ impl PairTable {
             if slot.count < min_cnt[2] {
                 return;
             }
-            let merged_len = usize::from(active_lens[(slot.key >> 16) as usize])
-                + usize::from(active_lens[(slot.key & 0xFFFF) as usize]);
+            let merged_len = active_spans[(slot.key >> 16) as usize].len()
+                + active_spans[(slot.key & 0xFFFF) as usize].len();
             if slot.count >= min_cnt[merged_len] {
                 cands.push((slot.count, slot.key));
             }
@@ -321,7 +313,6 @@ pub(super) struct BpeWorkspace {
     pub(super) pairs: PairTable,
     dedup: HashMap<PhraseKey, u16, FastBytesBuildHasher>,
     pub(super) active: CandidateTable,
-    pub(super) active_lens: Vec<u8>,
     pub(super) u8_stash: CandidateTable,
     pub(super) symbol_counts: Vec<u32>,
 }
@@ -336,27 +327,8 @@ impl BpeWorkspace {
             pairs: PairTable::new_u8(),
             dedup: HashMap::with_capacity_and_hasher(512, FastBytesBuildHasher),
             active: CandidateTable::with_capacity(2048, 512),
-            active_lens: Vec::with_capacity(512),
             u8_stash: CandidateTable::with_capacity(2048, 256),
             symbol_counts: Vec::with_capacity(512),
-        }
-    }
-
-    #[inline]
-    pub(super) fn table(&self, use_u8_stash: bool) -> &CandidateTable {
-        if use_u8_stash {
-            &self.u8_stash
-        } else {
-            &self.active
-        }
-    }
-
-    #[inline]
-    pub(super) fn table_mut(&mut self, use_u8_stash: bool) -> &mut CandidateTable {
-        if use_u8_stash {
-            &mut self.u8_stash
-        } else {
-            &mut self.active
         }
     }
 
@@ -365,75 +337,65 @@ impl BpeWorkspace {
     }
 
     pub(super) fn rebuild_index_for_table(&mut self, symbol_table: &super::super::SymbolTable) {
-        let body_count_u16 = symbol_table.body_count();
-        self.index.rebuild_from_phrases(
-            &mut self.index_build,
-            None,
-            (0..body_count_u16).map(|code| (code, 0u32, symbol_table.phrase(usize::from(code)))),
-            symbol_table,
-        );
+        self.index
+            .rebuild_for_symbol_table(&mut self.index_build, symbol_table);
     }
 
-    /// Rebuild `self.index`, `self.loaded_single`, and `short2` from `self.table(use_u8_stash)`.
-    pub(super) fn load_table(&mut self, use_u8_stash: bool, short2: &mut Short2Scratch) {
-        let table = if use_u8_stash {
-            &self.u8_stash
-        } else {
-            &self.active
-        };
-        table.populate_single(&mut self.loaded_single);
+    /// Rebuild `self.index`, `self.loaded_single`, and `short2` from `self.active`.
+    pub(super) fn load_active(&mut self, short2: &mut Short2Scratch) {
+        self.active.populate_single(&mut self.loaded_single);
         self.index.rebuild_from_phrases(
             &mut self.index_build,
             Some(short2),
-            table
-                .spans
-                .iter()
-                .enumerate()
-                .map(|(id, span)| (narrow(id), narrow(span.offset()), span.bytes(&table.bytes))),
-            table.bytes.as_slice(),
+            self.active.spans.iter().enumerate().map(|(id, span)| {
+                (
+                    narrow(id),
+                    narrow(span.offset()),
+                    span.bytes(&self.active.bytes),
+                )
+            }),
+            self.active.bytes.as_slice(),
         );
     }
 
     /// Count greedy longest-match body tokens using the currently loaded `self.index`/`short2`.
     #[inline(always)]
-    pub(super) fn count_body_tokens(
-        &self,
-        use_u8_stash: bool,
-        short2: Short2Lut<'_>,
-        source: &[u8],
-    ) -> usize {
+    pub(super) fn count_body_tokens(&self, short2: Short2Lut<'_>, source: &[u8]) -> usize {
         let mut tokens = 0usize;
-        self.index.for_each_match(
+        let _ = self.index.try_for_each_match_with_len(
             source,
-            self.table(use_u8_stash).bytes.as_slice(),
+            self.active.bytes.as_slice(),
             &self.loaded_single,
             short2,
-            |code| {
+            |_, code| {
                 assert_ne!(
                     code,
                     u16::MAX,
                     "every byte in probed input has a single-byte fallback"
                 );
                 tokens += 1;
+                ControlFlow::Continue(())
             },
         );
         tokens
     }
 
-    /// Load `self.table(use_u8_stash)` and count greedy tokens across `(samples, is_head)`.
+    /// Count greedy tokens across `(samples, is_head)` using the already-loaded `self.index` and
+    /// `short2` (or loading `self.active` first when `reload` is true).
     pub(super) fn count_samples(
         &mut self,
-        use_u8_stash: bool,
         short2: &mut Short2Scratch,
         samples: &[&[u8]],
         is_head: &[bool],
+        reload: bool,
     ) -> usize {
         if samples.is_empty() {
             return 0;
         }
-        self.load_table(use_u8_stash, short2);
-        let table = self.table(use_u8_stash);
-        let lp = PrefixHashMatcher::from_table(&table.lp_offsets, &table.lp_bytes);
+        if reload {
+            self.load_active(short2);
+        }
+        let lp = PrefixHashMatcher::from_table(&self.active.lp_offsets, &self.active.lp_bytes);
         let lut = short2.lut();
         samples
             .iter()
@@ -441,23 +403,22 @@ impl BpeWorkspace {
             .map(|(&row, &head)| {
                 let (lp_tok, body) = if head
                     && !lp.is_empty()
-                    && let Some((plen, _)) = lp.match_table(row, &table.lp_offsets, &table.lp_bytes)
+                    && let Some((plen, _)) =
+                        lp.match_table(row, &self.active.lp_offsets, &self.active.lp_bytes)
                 {
                     (1usize, &row[plen..])
                 } else {
                     (0usize, row)
                 };
-                lp_tok + self.count_body_tokens(use_u8_stash, lut, body)
+                lp_tok + self.count_body_tokens(lut, body)
             })
             .sum()
     }
 
-    /// Reset `active`, `active_lens`, `dedup`, and `loaded_single` with one single-byte phrase per
-    /// set bit in `present`.
+    /// Reset `active`, `dedup`, and `loaded_single` with one single-byte phrase per set bit in
+    /// `present`.
     pub(super) fn seed_active_singles(&mut self, present: [u64; 4], distinct_bytes: usize) {
         self.active.seed_singles(present);
-        self.active_lens.clear();
-        self.active_lens.resize(self.active.spans.len(), 1);
         self.dedup.clear();
         self.loaded_single.fill(TOKEN_SENTINEL);
         for (id, &byte) in self.active.bytes.iter().enumerate() {
@@ -502,7 +463,6 @@ impl BpeWorkspace {
                 let offset = self.active.bytes.len();
                 self.active.bytes.extend_from_slice(&tmp[..merged_len]);
                 self.active.spans.push(PhraseSpan::new(offset, merged_len));
-                self.active_lens.push(narrow(merged_len));
                 slot.insert(new_id);
                 (new_id, merged_len, true)
             }
@@ -539,7 +499,7 @@ pub(super) fn multi_byte_net_gain(
 }
 
 /// Select all single-byte fallbacks plus the top profitable multi-byte symbols fitting within
-/// `final_cap`. Returns `(selected, pruned_hits)`.
+/// `final_cap`.
 pub(super) fn prune_selected_symbols(
     active: &CandidateTable,
     counts: &[u32],
@@ -547,21 +507,19 @@ pub(super) fn prune_selected_symbols(
     final_cap: usize,
     train_scale: f64,
     width: SymbolWidth,
-) -> (Vec<usize>, bool) {
+) -> Vec<usize> {
     let mut singles = Vec::with_capacity(distinct_bytes);
     let mut multis: Vec<(usize, usize)> = Vec::with_capacity(active.spans.len());
-    let mut pruned_hits = false;
     for (id, span) in active.spans.iter().enumerate() {
         let phrase_len = span.len();
         if phrase_len == 1 {
             singles.push(id);
             continue;
         }
-        let hits = u64::from(counts[id]);
-        if let Some(net_gain) = multi_byte_net_gain(hits, phrase_len, train_scale, width) {
+        if let Some(net_gain) =
+            multi_byte_net_gain(u64::from(counts[id]), phrase_len, train_scale, width)
+        {
             multis.push((f64_to_usize(net_gain * 100.0), id));
-        } else if hits > 0 {
-            pruned_hits = true;
         }
     }
     assert_eq!(
@@ -572,12 +530,11 @@ pub(super) fn prune_selected_symbols(
     if singles.len() + multis.len() > final_cap {
         multis.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         multis.truncate(final_cap - singles.len());
-        pruned_hits = true;
     }
     singles.extend(multis.iter().map(|&(_, id)| id));
     assert!(
         singles.len() <= final_cap,
         "pruned selection fits within final_cap"
     );
-    (singles, pruned_hits)
+    singles
 }

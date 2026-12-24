@@ -128,22 +128,6 @@ pub(crate) trait RowSource<'a> {
         None
     }
 
-    /// True iff row `index` begins at byte 0 of an original row (as opposed to a mid-row tile
-    /// emitted by subsampled estimation). Always `true` for real columnar inputs.
-    #[inline(always)]
-    fn row_is_head(&self, _index: usize) -> bool {
-        true
-    }
-
-    /// True iff [`Self::row_is_head`] returns `true` for every row (`0..self.len()`).
-    ///
-    /// Allows sequential scanners over `&dyn RowSource<'a>` to skip per-row virtual `row_is_head`
-    /// calls on all real columnar inputs.
-    #[inline(always)]
-    fn all_rows_are_heads(&self) -> bool {
-        true
-    }
-
     /// Populate `out[..count]` with `self.row_opt(start..start + count)` in a single monomorphic
     /// pass, returning `count = self.len().saturating_sub(start).min(out.len())`.
     ///
